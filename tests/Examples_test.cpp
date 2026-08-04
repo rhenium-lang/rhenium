@@ -15,7 +15,7 @@
 
 namespace
 {
-	using namespace Rhenium::Native;
+	using namespace Rhenium;
 
 	struct Example
 	{
@@ -119,7 +119,7 @@ namespace
 		for (const Example& example: examples)
 		{
 			SCOPED_TRACE(example.name);
-			const std::string source_path = std::string("examples/native/") + example.name;
+			const std::string source_path = std::string("examples/") + example.name;
 			const std::string output_path = TemporaryPath();
 			CompileOptions    options;
 			options.input_name       = source_path;

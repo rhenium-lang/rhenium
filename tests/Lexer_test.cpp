@@ -9,7 +9,7 @@
 
 namespace
 {
-	using namespace Rhenium::Native;
+	using namespace Rhenium;
 
 	std::vector<TokenKind> Kinds(const TokenBuffer& buffer)
 	{

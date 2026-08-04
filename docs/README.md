@@ -15,8 +15,10 @@ home:
 - [`formatter.md`](formatter.md) defines formatting behavior and its CLI.
 - [`lsp.md`](lsp.md) documents the JSON-RPC language server and its exact
   capabilities.
+- [`../../../tools/vscode-rhenium/README.md`](../../../tools/vscode-rhenium/README.md)
+  documents the `.rhn` VS Code extension.
 - [`tooling.md`](tooling.md) lists build, test, run, and package targets.
-- [`../examples/native/README.md`](../examples/native/README.md) indexes the
+- [`../examples/README.md`](../examples/README.md) indexes the
   executable example corpus.
 
 The language reference and grammar describe accepted syntax, not a roadmap.

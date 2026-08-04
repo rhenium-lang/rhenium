@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct CompileOptions
 	{
@@ -42,4 +42,4 @@ namespace Rhenium::Native
 			std::vector<Diagnostic>& diagnostics
 		) const;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

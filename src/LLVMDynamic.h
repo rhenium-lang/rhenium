@@ -103,7 +103,7 @@
 	X(LLVMInitializeAArch64AsmPrinter)                                                             \
 	X(LLVMInitializeAArch64AsmParser)
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	class DynamicLLVMApi
 	{
@@ -125,4 +125,4 @@ namespace Rhenium::Native
 	};
 
 	DynamicLLVMApi& LLVM();
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

@@ -11,7 +11,7 @@
 
 namespace
 {
-	using namespace Rhenium::Native;
+	using namespace Rhenium;
 
 	std::string TemporaryPath()
 	{

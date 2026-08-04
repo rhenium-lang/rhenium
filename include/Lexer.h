@@ -4,7 +4,7 @@
 
 #include <string>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	class Lexer
 	{
@@ -35,4 +35,4 @@ namespace Rhenium::Native
 		std::uint32_t           m_line   = 1;
 		std::uint32_t           m_column = 1;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

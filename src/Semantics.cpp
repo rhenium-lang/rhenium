@@ -9,7 +9,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -2690,4 +2690,4 @@ namespace Rhenium::Native
 			}
 		);
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

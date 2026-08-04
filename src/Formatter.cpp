@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -465,4 +465,4 @@ namespace Rhenium::Native
 		}
 		return writer.Finish();
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

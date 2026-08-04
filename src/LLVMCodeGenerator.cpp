@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -1741,4 +1741,4 @@ namespace Rhenium::Native
 		}
 		return Backend(module, semantics, options).Run(object_path);
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

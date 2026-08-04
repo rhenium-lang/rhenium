@@ -4,7 +4,7 @@
 #include <cctype>
 #include <limits>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -173,4 +173,4 @@ namespace Rhenium::Native
 		result.valid = true;
 		return result;
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

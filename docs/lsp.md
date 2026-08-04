@@ -10,6 +10,10 @@ Start it with:
 run rhenium_lsp
 ```
 
+The repo-local [VS Code extension](../../../tools/vscode-rhenium/README.md)
+connects this protocol surface to `.rhn` documents and prefers the server
+installed by `rhenium_rpm`.
+
 The executable speaks framed LSP messages on stdin/stdout. Logs and protocol
 payloads are never mixed.
 

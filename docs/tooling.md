@@ -64,6 +64,21 @@ make test examples_test
 
 All C++ targets compile with `-Wall -Wextra -Wpedantic -Werror -fno-rtti`.
 
+## VS Code extension
+
+`//tools/vscode-rhenium:rhenium_vsix` packages syntax highlighting and a
+dependency-free LSP client for `.rhn` files. Its integration test uses a fake
+stdio server and covers diagnostics, completion, hover, navigation, rename,
+hierarchical symbols, and formatting conversion.
+
+```bash
+make test //tools/vscode-rhenium:extension_test
+make //tools/vscode-rhenium:rhenium_vsix --show-output
+```
+
+The extension prefers `rhenium-lsp`, then can build
+`:rhenium_lsp` through `make` for a source-tree development workflow.
+
 ## System dependencies and package
 
 `system-llvm` supplies LLVM headers and the runtime library location.

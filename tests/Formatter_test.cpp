@@ -8,7 +8,7 @@
 
 namespace
 {
-	using namespace Rhenium::Native;
+	using namespace Rhenium;
 
 	TEST(RheniumFormatter, IsParseStableIdempotentAndPreservesComments)
 	{

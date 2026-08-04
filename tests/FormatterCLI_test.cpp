@@ -15,7 +15,7 @@ namespace fs = std::filesystem;
 
 namespace
 {
-	using Rhenium::Native::RunFormatterCLI;
+	using Rhenium::RunFormatterCLI;
 
 	class TempDirectory
 	{

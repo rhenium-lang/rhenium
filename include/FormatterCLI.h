@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	int RunFormatterCLI(
 		const std::vector<std::string>& arguments,
@@ -12,4 +12,4 @@ namespace Rhenium::Native
 		std::ostream&                   standard_output,
 		std::ostream&                   standard_error
 	);
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

@@ -11,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -216,4 +216,4 @@ namespace Rhenium::Native
 			standard_output << result.llvm_ir;
 		return HasErrors(result.diagnostics) ? 1 : 0;
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

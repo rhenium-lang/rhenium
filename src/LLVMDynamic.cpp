@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -113,4 +113,4 @@ namespace Rhenium::Native
 		static DynamicLLVMApi api;
 		return api;
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

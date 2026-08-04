@@ -15,7 +15,7 @@ namespace fs = std::filesystem;
 
 namespace
 {
-	using Rhenium::Native::RunCompilerCLI;
+	using Rhenium::RunCompilerCLI;
 
 	class TempDirectory
 	{

@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	int RunCompilerCLI(
 		const std::vector<std::string>& arguments,
@@ -13,4 +13,4 @@ namespace Rhenium::Native
 		std::ostream&                   standard_error,
 		bool                            use_diagnostic_color = false
 	);
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

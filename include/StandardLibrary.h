@@ -2,7 +2,7 @@
 
 #include <string_view>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	enum class HostedIOFunction
 	{
@@ -103,4 +103,4 @@ namespace Rhenium::Native
 		const HostedIODescriptor* descriptor = DescribeHostedIOFunction(function);
 		return descriptor && descriptor->appends_newline;
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

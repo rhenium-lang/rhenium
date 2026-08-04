@@ -10,5 +10,5 @@ int main(int argc, char* argv[])
 	arguments.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
 	for (int index = 1; index < argc; ++index)
 		arguments.emplace_back(argv[index]);
-	return Rhenium::Native::RunFormatterCLI(arguments, std::cin, std::cout, std::cerr);
+	return Rhenium::RunFormatterCLI(arguments, std::cin, std::cout, std::cerr);
 }

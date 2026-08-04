@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct TypeSyntax
 	{
@@ -187,4 +187,4 @@ namespace Rhenium::Native
 		SourceSpan                         span;
 		std::vector<std::unique_ptr<Decl>> declarations;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

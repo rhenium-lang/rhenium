@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct Type
 	{
@@ -220,4 +220,4 @@ namespace Rhenium::Native
 		SemanticModel* m_model            = nullptr;
 		std::size_t    m_unresolved_count = 0;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

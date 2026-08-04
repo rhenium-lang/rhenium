@@ -28,7 +28,7 @@ Compile and run the Base64 example:
 
 ```bash
 rheniumc \
-  ./examples/native/base64_codec.rhn \
+  ./examples/base64_codec.rhn \
   -o /tmp/rhenium-base64
 /tmp/rhenium-base64
 ```
@@ -85,7 +85,7 @@ Important rules:
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
   endian-independent bit extraction.
 
-Ten executable programs live in [examples/native](examples/native/README.md),
+Ten executable programs live in [examples](examples/README.md),
 including Base64, CRC-32, UTF-8 validation, wildcard matching, and a compact
 regular-expression matcher. Every example is compiled, linked, and executed by
 the test suite.
@@ -100,4 +100,5 @@ the test suite.
 - [Hosted standard I/O](docs/standard_library.md)
 - [Formatter](docs/formatter.md)
 - [Language server](docs/lsp.md)
+- [VS Code extension](../../tools/vscode-rhenium/README.md)
 - [Build targets and validation](docs/tooling.md)

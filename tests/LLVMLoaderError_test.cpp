@@ -7,7 +7,7 @@
 
 namespace
 {
-	using namespace Rhenium::Native;
+	using namespace Rhenium;
 
 	TEST(RheniumLLVMLoader, ReportsAnUnavailableConfiguredLibrary)
 	{

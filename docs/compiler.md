@@ -82,10 +82,10 @@ not invoke a host linker.
 The public entry point is:
 
 ```cpp
-Rhenium::Native::CompileResult
-Rhenium::Native::Compiler::Compile(
+Rhenium::CompileResult
+Rhenium::Compiler::Compile(
     const std::string& source,
-    const Rhenium::Native::CompileOptions& options
+    const Rhenium::CompileOptions& options
 ) const;
 ```
 

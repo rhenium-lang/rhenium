@@ -25,7 +25,7 @@
 
 namespace fs = std::filesystem;
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -344,4 +344,4 @@ namespace Rhenium::Native
 		}
 		return check_only && needs_formatting ? 1 : 0;
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

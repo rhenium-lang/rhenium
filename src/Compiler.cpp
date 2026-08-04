@@ -19,7 +19,7 @@
 
 extern char** environ;
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -209,4 +209,4 @@ namespace Rhenium::Native
 		}
 		return true;
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

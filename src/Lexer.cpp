@@ -3,7 +3,7 @@
 #include <cctype>
 #include <unordered_map>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -452,4 +452,4 @@ namespace Rhenium::Native
 		);
 		return TokenBuffer{std::move(m_source), std::move(m_tokens), std::move(m_diagnostics)};
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

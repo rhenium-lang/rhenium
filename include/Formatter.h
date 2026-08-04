@@ -5,7 +5,7 @@
 
 #include <string>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	class Formatter
 	{
@@ -16,4 +16,4 @@ namespace Rhenium::Native
 			unsigned           line_length = 120
 		) const;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

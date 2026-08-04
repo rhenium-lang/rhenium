@@ -9,7 +9,7 @@
 
 namespace
 {
-	using namespace Rhenium::Native;
+	using namespace Rhenium;
 
 	struct Checked
 	{

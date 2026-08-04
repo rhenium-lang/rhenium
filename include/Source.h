@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct SourcePosition
 	{
@@ -101,4 +101,4 @@ namespace Rhenium::Native
 		std::string_view   source,
 		bool               use_color = false
 	);
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

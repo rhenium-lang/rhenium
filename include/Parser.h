@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct ParseResult
 	{
@@ -71,4 +71,4 @@ namespace Rhenium::Native
 		std::size_t             m_index = 0;
 		std::vector<Diagnostic> m_diagnostics;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

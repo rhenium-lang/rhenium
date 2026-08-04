@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct LLVMCodegenOptions
 	{
@@ -37,4 +37,4 @@ namespace Rhenium::Native
 			const std::optional<std::string>& object_path = std::nullopt
 		);
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

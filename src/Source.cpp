@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	namespace
 	{
@@ -317,4 +317,4 @@ namespace Rhenium::Native
 		);
 		return output.str();
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

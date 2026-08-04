@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	enum class TokenKind
 	{
@@ -107,4 +107,4 @@ namespace Rhenium::Native
 		std::vector<Token>      tokens;
 		std::vector<Diagnostic> diagnostics;
 	};
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

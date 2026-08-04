@@ -5,7 +5,7 @@
 #include <string_view>
 #include <vector>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	struct ParsedIntegerLiteral
 	{
@@ -24,4 +24,4 @@ namespace Rhenium::Native
 
 	ParsedIntegerLiteral ParseIntegerLiteral(std::string_view spelling);
 	DecodedByteLiteral   DecodeByteLiteral(std::string_view spelling);
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

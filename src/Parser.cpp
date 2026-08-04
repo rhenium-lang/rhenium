@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <limits>
 
-namespace Rhenium::Native
+namespace Rhenium
 {
 	Parser::Parser(const TokenBuffer& tokens)
 		: m_tokens(tokens)
@@ -944,4 +944,4 @@ namespace Rhenium::Native
 			default: return false;
 		}
 	}
-}  // namespace Rhenium::Native
+}  // namespace Rhenium

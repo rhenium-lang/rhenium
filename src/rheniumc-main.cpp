@@ -1,6 +1,9 @@
 #include "Compiler.h"
 #include "Source.h"
 
+#include <unistd.h>
+
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -44,6 +47,14 @@ namespace
 		if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
 			path.resize(dot);
 		return path + extension;
+	}
+
+	bool UseDiagnosticColor()
+	{
+		if (std::getenv("NO_COLOR") != nullptr)
+			return false;
+		const char* term = std::getenv("TERM");
+		return isatty(STDERR_FILENO) != 0 && (!term || std::string(term) != "dumb");
 	}
 }  // namespace
 
@@ -150,7 +161,8 @@ int main(int argc, char** argv)
 
 	CompileResult result = Compiler().Compile(*source, options);
 	for (const Diagnostic& diagnostic: result.diagnostics)
-		std::cerr << FormatDiagnostic(diagnostic, input_path) << '\n';
+		std::cerr << FormatDiagnostic(diagnostic, input_path, *source, UseDiagnosticColor())
+				  << '\n';
 	if (print_ir && !HasErrors(result.diagnostics))
 		std::cout << result.llvm_ir;
 	return HasErrors(result.diagnostics) ? 1 : 0;

@@ -1432,51 +1432,78 @@ namespace Rhenium::Native
 	ExpressionInfo TypeChecker::CheckBinary(const Expr& expression)
 	{
 		ExpressionInfo result;
-		ExpressionInfo left  = CheckExpression(*expression.first);
-		ExpressionInfo right = CheckExpression(*expression.second);
+		ExpressionInfo left           = CheckExpression(*expression.first);
+		ExpressionInfo right          = CheckExpression(*expression.second);
+		bool           operands_valid = true;
 		if (left.type.kind == Type::Kind::UntypedInteger && right.type.IsConcreteInteger())
-			MakeAssignable(*expression.first, left, right.type, "binary operand");
+			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
+			              && operands_valid;
 		if (right.type.kind == Type::Kind::UntypedInteger && left.type.IsConcreteInteger())
-			MakeAssignable(*expression.second, right, left.type, "binary operand");
+			operands_valid = MakeAssignable(*expression.second, right, left.type, "binary operand")
+			              && operands_valid;
+		if (!operands_valid || left.type.IsError() || right.type.IsError())
+		{
+			result.type = Type::Error();
+			return result;
+		}
 
 		if (expression.text == "&&" || expression.text == "||")
 		{
 			if (left.type != Type::Bool() || right.type != Type::Bool())
+			{
 				AddError(expression.span, "logical operators require two bool operands");
+				result.type = Type::Error();
+				return result;
+			}
 			result.type = Type::Bool();
 			return result;
 		}
 		if (IsComparison(expression.text))
 		{
 			if (left.type != right.type && !left.type.IsError() && !right.type.IsError())
+			{
 				AddError(
 					expression.span,
 					"comparison operands must have the same exact type",
 					"left is " + left.type.ToString() + ", right is " + right.type.ToString()
 				);
+				result.type = Type::Error();
+				return result;
+			}
 			result.type = Type::Bool();
 			return result;
 		}
 		if (IsShift(expression.text))
 		{
+			bool valid = true;
 			if (!left.type.IsConcreteInteger())
+			{
 				AddError(
 					expression.first->span,
 					"shift left operand must have a concrete integer type"
 				);
+				valid = false;
+			}
 			if (!right.type.IsInteger() || (right.type.IsConcreteInteger() && right.type.is_signed))
+			{
 				AddError(expression.second->span, "shift count must be an unsigned integer");
-			result.type = left.type;
+				valid = false;
+			}
+			result.type = valid ? left.type : Type::Error();
 			return result;
 		}
 		if (IsArithmetic(expression.text))
 		{
 			if (!left.type.IsConcreteInteger() || left.type != right.type)
+			{
 				AddError(
 					expression.span,
 					"integer operator requires operands of the same exact type",
 					"left is " + left.type.ToString() + ", right is " + right.type.ToString()
 				);
+				result.type = Type::Error();
+				return result;
+			}
 			result.type = left.type;
 			return result;
 		}

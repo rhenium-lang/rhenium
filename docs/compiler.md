@@ -43,6 +43,29 @@ The checker/prover split is intentional. A mixed-width expression such as
 `u8 + u32` is a type error. Failure to establish `index < slice.len` is a proof
 error. Both are fatal before code generation.
 
+## Diagnostics
+
+The command-line compiler renders every source-backed lexer, parser, type, and
+proof diagnostic with its original source span:
+
+```text
+example.rhn:2:12: error[type]: integer operator requires operands of the same exact type
+ 2 |     return narrow + wide;
+   |            ^~~~~~~~~~~~~
+   = note: left is u8, right is u16
+```
+
+The renderer uses byte offsets retained by the native AST, expands tabs for
+stable caret alignment, handles zero-width end-of-file errors, underlines
+multiline spans, and elides the middle of unusually large spans. Driver errors
+without a source location do not invent a `1:1` location. Terminal severity
+and caret colors are enabled when stderr is a terminal; setting `NO_COLOR`
+disables them.
+
+The source-aware `FormatDiagnostic` overload is shared by `rheniumc`,
+`rhenium-fmt`, and embedding tests. The LSP continues to publish the same
+structured source ranges so editors can render diagnostics natively.
+
 ## Mandatory proof gate
 
 The compiler performs lexing, parsing, exact type checking, and proof analysis

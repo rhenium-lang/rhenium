@@ -133,7 +133,7 @@ namespace
 			CompileResult result = Compiler().Compile(source, options);
 			for (const Diagnostic& diagnostic: result.diagnostics)
 				EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
-					<< FormatDiagnostic(diagnostic, source_path);
+					<< FormatDiagnostic(diagnostic, source_path, source);
 			ASSERT_TRUE(result.object_emitted);
 			ASSERT_TRUE(result.executable_linked);
 			const CapturedExecution execution = RunExecutable(output_path);

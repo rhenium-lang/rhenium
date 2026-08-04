@@ -59,6 +59,9 @@ rheniumc \
   --check "./program.rhn"
 ```
 
+Compiler errors include the source line and an exact caret/underline range.
+Colors are automatic on a terminal and can be disabled with `NO_COLOR`.
+
 Proof is mandatory for every native build. A `requires` clause is assumed in
 its function and proved at every call; any unresolved index, contract, divisor,
 shift, invariant, or raw-pointer obligation stops before LLVM IR generation.

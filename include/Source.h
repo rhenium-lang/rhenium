@@ -1,9 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <sstream>
 #include <string>
-#include <utility>
+#include <string_view>
 #include <vector>
 
 namespace Rhenium::Native
@@ -89,17 +88,12 @@ namespace Rhenium::Native
 		return false;
 	}
 
-	inline std::string FormatDiagnostic(const Diagnostic& diagnostic, const std::string& file_name)
-	{
-		std::ostringstream output;
-		output << file_name << ':' << diagnostic.span.begin.line << ':'
-			   << diagnostic.span.begin.column << ": "
-			   << DiagnosticSeverityName(diagnostic.severity) << '['
-			   << DiagnosticPhaseName(diagnostic.phase) << "]: " << diagnostic.message;
-		if (!diagnostic.detail.empty())
-		{
-			output << "\n  " << diagnostic.detail;
-		}
-		return output.str();
-	}
+	std::string FormatDiagnostic(const Diagnostic& diagnostic, const std::string& file_name);
+
+	std::string FormatDiagnostic(
+		const Diagnostic&  diagnostic,
+		const std::string& file_name,
+		std::string_view   source,
+		bool               use_color = false
+	);
 }  // namespace Rhenium::Native

@@ -1,0 +1,118 @@
+#include "Lexer.h"
+#include "Parser.h"
+#include "Semantics.h"
+#include "Source.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+namespace
+{
+	using namespace Rhenium::Native;
+
+	TEST(NativeDiagnostic, RendersTypeErrorsWithAnExactSourceUnderline)
+	{
+		const std::string source = R"rhn(u16 add(u8 narrow, u16 wide) {
+    return narrow + wide;
+}
+)rhn";
+		TokenBuffer       tokens = Lexer(source).Lex();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult parsed = Parser(tokens).ParseModule();
+		ASSERT_NE(parsed.module, nullptr);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+
+		EXPECT_EQ(
+			FormatDiagnostic(semantics.diagnostics.front(), "mixed_width.rhn", source),
+			R"diag(mixed_width.rhn:2:12: error[type]: integer operator requires operands of the same exact type
+ 2 |     return narrow + wide;
+   |            ^~~~~~~~~~~~~
+   = note: left is u8, right is u16)diag"
+		);
+	}
+
+	TEST(NativeDiagnostic, PlacesACaretAtEndOfFileForMissingSyntax)
+	{
+		const std::string source = R"rhn(i32 main() {
+    return 0i32;
+)rhn";
+		TokenBuffer       tokens = Lexer(source).Lex();
+		ParseResult       parsed = Parser(tokens).ParseModule();
+		ASSERT_EQ(parsed.diagnostics.size(), 1u);
+
+		EXPECT_EQ(
+			FormatDiagnostic(parsed.diagnostics.front(), "missing_brace.rhn", source),
+			"missing_brace.rhn:3:1: error[parser]: expected `}` to close block\n"
+			" 3 | \n"
+			"   | ^\n"
+			"   = note: found `end of file`"
+		);
+	}
+
+	TEST(NativeDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
+	{
+		const std::string source = "first\n\tsecond thing\nthird\n";
+		const Diagnostic  diagnostic{
+            DiagnosticSeverity::Warning,
+            DiagnosticPhase::Parser,
+            SourceSpan{
+					   SourcePosition{7, 2, 2},
+					   SourcePosition{25, 3, 6},
+					   },
+            "spans lines",
+            "first detail line\nsecond detail line",
+        };
+
+		EXPECT_EQ(
+			FormatDiagnostic(diagnostic, "multi.rhn", source),
+			R"diag(multi.rhn:2:2: warning[parser]: spans lines
+ 2 |     second thing
+   |     ^~~~~~~~~~~~
+ 3 | third
+   | ~~~~~
+   = note: first detail line
+   =       second detail line)diag"
+		);
+	}
+
+	TEST(NativeDiagnostic, ElidesTheMiddleOfVeryLargeSpans)
+	{
+		const std::string source = "one\ntwo\nthree\nfour\nfive\nsix\n";
+		const Diagnostic  diagnostic{
+            DiagnosticSeverity::Error,
+            DiagnosticPhase::Lexer,
+            SourceSpan{
+					   SourcePosition{0, 1, 1},
+					   SourcePosition{27, 6, 4},
+					   },
+            "large span",
+			 {  },
+        };
+		const std::string rendered = FormatDiagnostic(diagnostic, "large.rhn", source);
+		EXPECT_NE(rendered.find(" 1 | one"), std::string::npos);
+		EXPECT_NE(rendered.find("   | ..."), std::string::npos);
+		EXPECT_NE(rendered.find(" 6 | six"), std::string::npos);
+		EXPECT_EQ(rendered.find(" 3 | three"), std::string::npos);
+	}
+
+	TEST(NativeDiagnostic, SupportsColorAndSuppressesFakeDriverLocations)
+	{
+		const Diagnostic diagnostic{
+			DiagnosticSeverity::Error,
+			DiagnosticPhase::Driver,
+			SourceSpan{},
+			"native linker failed",
+			"exit status 1",
+		};
+		const std::string rendered =
+			FormatDiagnostic(diagnostic, "program.rhn", "i32 main() {}", true);
+		EXPECT_NE(rendered.find("\033[1;31merror[driver]\033[0m"), std::string::npos);
+		EXPECT_NE(rendered.find("program.rhn\033[0m: "), std::string::npos);
+		EXPECT_EQ(rendered.find("program.rhn:1:1"), std::string::npos);
+		EXPECT_EQ(rendered.find(" | "), std::string::npos);
+		EXPECT_NE(rendered.find("note\033[0m: exit status 1"), std::string::npos);
+	}
+}  // namespace

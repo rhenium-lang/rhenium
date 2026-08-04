@@ -26,7 +26,7 @@ i32 main() {
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		ASSERT_FALSE(HasErrors(semantics.diagnostics));
-		Prover().Prove(*parsed.module, semantics, true);
+		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
@@ -56,7 +56,7 @@ i32 main() {
 		ASSERT_FALSE(HasErrors(tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
-		Prover().Prove(*parsed.module, semantics, true);
+		Prover().Prove(*parsed.module, semantics);
 		ASSERT_FALSE(HasErrors(semantics.diagnostics));
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
@@ -101,7 +101,7 @@ i32 main() {
 		ASSERT_FALSE(HasErrors(tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
-		Prover().Prove(*parsed.module, semantics, true);
+		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
@@ -128,11 +128,12 @@ i32 main() {
 		ASSERT_FALSE(HasErrors(tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
-		Prover().Prove(*parsed.module, semantics, true);
+		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("alloca [256 x i8]"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("to i64"), std::string::npos);
 	}
@@ -155,7 +156,7 @@ i32 main() {
 		ASSERT_FALSE(HasErrors(tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
-		Prover().Prove(*parsed.module, semantics, true);
+		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});

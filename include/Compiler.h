@@ -16,12 +16,9 @@ namespace Rhenium::Native
 		std::optional<std::string> ir_path;
 		std::optional<std::string> object_path;
 		std::string                target_triple;
-		bool                       check_only    = false;
-		// Native emission is always proof-gated. This flag remains for source and
-		// command-line compatibility while the transitional driver is retired.
-		bool                       strict_proofs = true;
-		bool                       optimize      = true;
-		bool                       link          = true;
+		bool                       check_only = false;
+		bool                       optimize   = true;
+		bool                       link       = true;
 	};
 
 	struct CompileResult

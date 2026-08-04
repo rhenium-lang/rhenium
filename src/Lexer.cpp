@@ -12,7 +12,6 @@ namespace Rhenium::Native
 			{   "export",    TokenKind::KwExport},
 			{   "inline",    TokenKind::KwInline},
 			{   "extern",    TokenKind::KwExtern},
-			{       "fn",        TokenKind::KwFn},
 			{     "enum",      TokenKind::KwEnum},
 			{    "const",     TokenKind::KwConst},
 			{      "var",       TokenKind::KwVar},
@@ -29,8 +28,8 @@ namespace Rhenium::Native
 			{    "break",     TokenKind::KwBreak},
 			{ "continue",  TokenKind::KwContinue},
 			{    "guard",     TokenKind::KwGuard},
-			{   "switch",    TokenKind::KwSwitch},
-			{     "case",      TokenKind::KwCase},
+			{    "match",     TokenKind::KwMatch},
+			{      "lut",       TokenKind::KwLut},
 			{  "default",   TokenKind::KwDefault},
 			{     "true",      TokenKind::KwTrue},
 			{    "false",     TokenKind::KwFalse},
@@ -61,7 +60,6 @@ namespace Rhenium::Native
 			case TokenKind::KwExport: return "export";
 			case TokenKind::KwInline: return "inline";
 			case TokenKind::KwExtern: return "extern";
-			case TokenKind::KwFn: return "fn";
 			case TokenKind::KwEnum: return "enum";
 			case TokenKind::KwConst: return "const";
 			case TokenKind::KwVar: return "var";
@@ -78,8 +76,8 @@ namespace Rhenium::Native
 			case TokenKind::KwBreak: return "break";
 			case TokenKind::KwContinue: return "continue";
 			case TokenKind::KwGuard: return "guard";
-			case TokenKind::KwSwitch: return "switch";
-			case TokenKind::KwCase: return "case";
+			case TokenKind::KwMatch: return "match";
+			case TokenKind::KwLut: return "lut";
 			case TokenKind::KwDefault: return "default";
 			case TokenKind::KwTrue: return "true";
 			case TokenKind::KwFalse: return "false";
@@ -125,7 +123,7 @@ namespace Rhenium::Native
 			case TokenKind::OrOr: return "||";
 			case TokenKind::ShiftLeft: return "<<";
 			case TokenKind::ShiftRight: return ">>";
-			case TokenKind::Arrow: return "->";
+			case TokenKind::FatArrow: return "=>";
 			case TokenKind::DotDot: return "..";
 			case TokenKind::DotDotEqual: return "..=";
 		}
@@ -398,14 +396,7 @@ namespace Rhenium::Native
 						kind = TokenKind::Dot;
 					break;
 				case '+': kind = Match('=') ? TokenKind::PlusEqual : TokenKind::Plus; break;
-				case '-':
-					if (Match('='))
-						kind = TokenKind::MinusEqual;
-					else if (Match('>'))
-						kind = TokenKind::Arrow;
-					else
-						kind = TokenKind::Minus;
-					break;
+				case '-': kind = Match('=') ? TokenKind::MinusEqual : TokenKind::Minus; break;
 				case '*': kind = Match('=') ? TokenKind::StarEqual : TokenKind::Star; break;
 				case '/': kind = Match('=') ? TokenKind::SlashEqual : TokenKind::Slash; break;
 				case '%': kind = Match('=') ? TokenKind::PercentEqual : TokenKind::Percent; break;
@@ -423,7 +414,12 @@ namespace Rhenium::Native
 						kind = Match('=') ? TokenKind::PipeEqual : TokenKind::Pipe;
 					break;
 				case '!': kind = Match('=') ? TokenKind::BangEqual : TokenKind::Bang; break;
-				case '=': kind = Match('=') ? TokenKind::EqualEqual : TokenKind::Equal; break;
+				case '=':
+					if (Match('='))
+						kind = TokenKind::EqualEqual;
+					else
+						kind = Match('>') ? TokenKind::FatArrow : TokenKind::Equal;
+					break;
 				case '<':
 					if (Match('<'))
 						kind = Match('=') ? TokenKind::ShiftLeftEqual : TokenKind::ShiftLeft;

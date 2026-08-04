@@ -18,7 +18,6 @@ namespace
 				  "  --emit-ir[=PATH]     print IR or write it to PATH\n"
 				  "  --emit-obj[=PATH]    emit an object without linking\n"
 				  "  --check              parse, type-check, and prove only\n"
-				  "  --strict-proofs      accepted for compatibility; proofs are always required\n"
 				  "  --target TRIPLE      select an LLVM target triple\n"
 				  "  -O0 | -O2           select native codegen optimization\n";
 	}
@@ -77,11 +76,6 @@ int main(int argc, char** argv)
 		{
 			options.check_only = true;
 			options.link       = false;
-			continue;
-		}
-		if (argument == "--strict-proofs")
-		{
-			options.strict_proofs = true;
 			continue;
 		}
 		if (argument == "-O0")

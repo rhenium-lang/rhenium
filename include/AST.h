@@ -55,6 +55,7 @@ namespace Rhenium::Native
 			Index,
 			Member,
 			Range,
+			Lut,
 		};
 
 		Kind                               kind = Kind::Integer;
@@ -86,6 +87,7 @@ namespace Rhenium::Native
 			While,
 			For,
 			Guard,
+			Match,
 			Break,
 			Continue,
 		};
@@ -102,6 +104,9 @@ namespace Rhenium::Native
 		std::unique_ptr<Stmt>              then_branch;
 		std::unique_ptr<Stmt>              else_branch;
 		std::vector<std::unique_ptr<Stmt>> statements;
+		std::vector<std::unique_ptr<Expr>> patterns;
+		std::vector<std::unique_ptr<Stmt>> arms;
+		mutable bool                       exhaustive = false;
 
 		Stmt() = default;
 		explicit Stmt(Kind kind)

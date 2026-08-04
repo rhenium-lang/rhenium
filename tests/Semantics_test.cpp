@@ -17,7 +17,7 @@ namespace
 		SemanticModel semantics;
 	};
 
-	CheckedSource Check(std::string source, bool strict_proofs = true)
+	CheckedSource Check(std::string source)
 	{
 		CheckedSource result;
 		result.token_buffer = Lexer(std::move(source)).Lex();
@@ -28,7 +28,7 @@ namespace
 			result.semantics = TypeChecker().Check(*result.parse_result.module);
 			if (!HasErrors(result.semantics.diagnostics))
 			{
-				Prover().Prove(*result.parse_result.module, result.semantics, strict_proofs);
+				Prover().Prove(*result.parse_result.module, result.semantics);
 			}
 		}
 		return result;
@@ -51,6 +51,105 @@ u16 bad(u8 narrow, u16 wide) {
 )rhn");
 		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+	}
+
+	TEST(NativeSemantics, ChecksLookupTableRangesAndDefaults)
+	{
+		CheckedSource checked = Check(R"rhn(
+const u8 invalid = 0x80u8;
+const u8[256] inverse = lut(default = invalid) {
+    b'A'..=b'Z' => 0u8..=25u8;
+    b'a'..=b'z' => 26u8..=51u8;
+    b'0'..=b'9' => 52u8..=61u8;
+    b'+' => 62u8;
+    b'/' => 63u8;
+};
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.token_buffer.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+	}
+
+	TEST(NativeSemantics, RejectsInvalidLookupTableRanges)
+	{
+		CheckedSource checked = Check(R"rhn(
+const u8[8] bad = lut(default = 0u8) {
+    1usize..=3usize => 4u8..=5u8;
+    3usize => 7u8;
+};
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+	}
+
+	TEST(NativeSemantics, EnumMatchIsExhaustiveAndTerminates)
+	{
+		CheckedSource checked = Check(R"rhn(
+enum Choice: u8 { no, yes }
+
+i32 choose(Choice value) {
+    match value {
+        .no => { return 0i32; }
+        .yes => { return 1i32; }
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+	}
+
+	TEST(NativeSemantics, RejectsNonexhaustiveMatch)
+	{
+		CheckedSource checked = Check(R"rhn(
+i32 classify(u8 value) {
+    match value {
+        0u8 => { return 0i32; }
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+	}
+
+	TEST(NativeSemantics, MatchRangeRefinesIndexProof)
+	{
+		CheckedSource checked = Check(R"rhn(
+const u8[4] values = b"TN42";
+
+u8 select(u8 index) {
+    match index {
+        0u8..=3u8 => { return values[usize(index)]; }
+        _ => { return 0u8; }
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+	}
+
+	TEST(NativeSemantics, UnsignedWidthProvesAnArrayIndex)
+	{
+		CheckedSource checked = Check(R"rhn(
+const u8[64] values = lut(default = 7u8) {
+};
+
+u8 select(u8 byte) {
+    const u6 index = u6(byte);
+    return values[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(NativeSemantics, FullU64RangeMakesMatchExhaustive)
+	{
+		CheckedSource checked = Check(R"rhn(
+u64 identity(u64 value) {
+    match value {
+        0u64..=u64.max => { return value; }
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
 	}
 
 	TEST(NativeSemantics, ContextualizesUntypedLiteralsWithoutPromotingValues)
@@ -81,8 +180,7 @@ requires input.len > 0
 {
     return input[0usize];
 }
-)rhn",
-			true
+)rhn"
 		);
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_FALSE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
@@ -98,8 +196,7 @@ u8 at(const u8[] input, usize position) {
     }
     return input[position];
 }
-)rhn",
-			true
+)rhn"
 		);
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
@@ -111,8 +208,7 @@ u8 at(const u8[] input, usize position) {
 u8 unchecked(const u8[] input, usize position) {
     return input[position];
 }
-)rhn",
-			true
+)rhn"
 		);
 		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
@@ -144,8 +240,7 @@ const u8[0] empty = b"";
 i32 main() {
     return i32(first(empty));
 }
-)rhn",
-			true
+)rhn"
 		);
 		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
@@ -164,8 +259,7 @@ i32 count(u8 limit) {
     }
     return i32(index);
 }
-)rhn",
-			true
+)rhn"
 		);
 		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
@@ -272,6 +366,29 @@ const u8[] identity(const u8[] input) {
 )rhn");
 		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+	}
+
+	TEST(NativeSemantics, RejectsUnloweredAggregateAbiAndLocalSliceForms)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8[4] bad_return(u8[4] input) {
+    const u8[] local = input;
+    return input;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+	}
+
+	TEST(NativeSemantics, ParserRejectsLocalConstWithoutAnInitializer)
+	{
+		CheckedSource checked = Check(R"rhn(
+i32 main() {
+    const u8 missing;
+    return 0i32;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.parse_result.diagnostics));
 	}
 
 	TEST(NativeSemantics, ProvesContractCallsThroughSimplePureLengthHelpers)

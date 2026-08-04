@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Rhenium::Native
@@ -109,6 +110,7 @@ namespace Rhenium::Native
 	struct SemanticModel
 	{
 		std::unordered_map<const Expr*, ExpressionInfo> expressions;
+		std::unordered_map<const Stmt*, Type>           statement_types;
 		std::unordered_map<std::string, FunctionSymbol> functions;
 		std::unordered_map<std::string, GlobalSymbol>   globals;
 		std::unordered_map<std::string, EnumSymbol>     enums;
@@ -141,12 +143,18 @@ namespace Rhenium::Native
 		ExpressionInfo CheckCall(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckBinary(const Expr& expression);
 		ExpressionInfo CheckMember(const Expr& expression, const Type* expected);
-		bool           MakeAssignable(
-					  const Expr&        expression,
-					  ExpressionInfo&    value,
-					  const Type&        target,
-					  const std::string& context
-				  );
+		ExpressionInfo CheckLookupTable(const Expr& expression, const Type* expected);
+		std::optional<std::pair<std::uint64_t, std::uint64_t>> CheckConstantPattern(
+			const Expr&        expression,
+			const Type*        expected,
+			const std::string& context
+		);
+		bool MakeAssignable(
+			const Expr&        expression,
+			ExpressionInfo&    value,
+			const Type&        target,
+			const std::string& context
+		);
 		void AddError(
 			const SourceSpan&  span,
 			const std::string& message,
@@ -165,7 +173,7 @@ namespace Rhenium::Native
 	class Prover
 	{
 	public:
-		void Prove(const Module& module, SemanticModel& model, bool strict);
+		void Prove(const Module& module, SemanticModel& model);
 
 	private:
 		struct Facts
@@ -210,7 +218,6 @@ namespace Rhenium::Native
 			   );
 
 		SemanticModel* m_model            = nullptr;
-		bool           m_strict           = false;
 		std::size_t    m_unresolved_count = 0;
 	};
 }  // namespace Rhenium::Native

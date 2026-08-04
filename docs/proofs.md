@@ -29,14 +29,17 @@ The prover consumes the typed AST. Its abstract state currently tracks:
 
 - inclusive unsigned intervals for scalar paths;
 - exact constants from literals and enum cases;
+- declared unsigned-width domains, so `u6` proves an index into `T[64]`;
 - `index < slice.len` relations;
 - minimum known lengths;
 - facts introduced by contracts, conditions, and successful guards;
 - basic arithmetic interval propagation.
 
-It creates obligations for indexing, division/remainder, shifts, contract
-calls, and narrowing conversions. Diagnostics say “proof” rather than “type”
-so users know whether to change a declaration or establish a fact.
+It creates obligations for indexing, division/remainder, shifts, and contract
+calls. Diagnostics say “proof” rather than “type” so users know whether to
+change a declaration or establish a fact. Explicit integer conversions have
+the declared target-width bit semantics; a narrow type can then carry a useful
+range fact into later indexing proofs.
 
 Single-return, call-free helper functions have a checked proof summary. This
 lets contracts use arithmetic helpers such as `encoded_len(source.len)` without
@@ -106,8 +109,8 @@ The language requires every safe-language obligation to be proved. There is no
 relaxed emission mode: unresolved obligations are compiler errors and
 `Compiler::Compile` stops before LLVM. `LLVMCodeGenerator` separately requires
 `type_checked`, `proof_checked`, and `proof_complete`, preventing an embedding
-from bypassing the frontend gate. The legacy `--strict-proofs` option is
-accepted but does not weaken or strengthen this rule.
+from bypassing the frontend gate. Neither the command-line driver nor the
+embedding API exposes a relaxed proof mode.
 
 An editor may present an incomplete obligation as a provisional diagnostic
 while a file is being typed. That affects presentation only; it never grants

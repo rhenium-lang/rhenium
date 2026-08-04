@@ -64,7 +64,7 @@ namespace
 			{ "utf8_validate.rhn",   0},
 			{ "binary_search.rhn",   4},
 			{         "fnv1a.rhn",   0},
-			{    "bit_fields.rhn",  86},
+			{  "base64_codec.rhn",   0},
 			{ "parse_decimal.rhn", 255},
 		};
 
@@ -78,7 +78,6 @@ namespace
 			CompileOptions    options;
 			options.input_name       = source_path;
 			options.output_path      = output_path;
-			options.strict_proofs    = true;
 			const std::string source = Read(source_path);
 			for (std::size_t offset = 0;
 			     (offset = source.find("requires ", offset)) != std::string::npos;

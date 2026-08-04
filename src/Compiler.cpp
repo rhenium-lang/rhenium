@@ -113,7 +113,7 @@ namespace Rhenium::Native
 
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		if (!HasErrors(semantics.diagnostics))
-			Prover().Prove(*parsed.module, semantics, true);
+			Prover().Prove(*parsed.module, semantics);
 		Append(result.diagnostics, semantics.diagnostics);
 		if (HasErrors(result.diagnostics) || options.check_only)
 			return result;

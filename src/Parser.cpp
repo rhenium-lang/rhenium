@@ -86,7 +86,6 @@ namespace Rhenium::Native
 				case TokenKind::KwExport:
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
-				case TokenKind::KwFn:
 				case TokenKind::KwEnum:
 				case TokenKind::KwConst:
 				case TokenKind::Identifier: return;
@@ -168,10 +167,6 @@ namespace Rhenium::Native
 		}
 		while (consumed_modifier);
 
-		if (Match(TokenKind::KwFn))
-		{
-			return ParseFunctionDeclaration(is_export, is_inline, is_extern, true);
-		}
 		if (Match(TokenKind::KwEnum))
 		{
 			return ParseEnumDeclaration();
@@ -218,7 +213,7 @@ namespace Rhenium::Native
 		}
 		if (Check(TokenKind::Identifier) || Check(TokenKind::KwConst))
 		{
-			return ParseFunctionDeclaration(is_export, is_inline, is_extern, false);
+			return ParseFunctionDeclaration(is_export, is_inline, is_extern);
 		}
 		if (is_export || is_inline || is_extern)
 		{
@@ -279,18 +274,9 @@ namespace Rhenium::Native
 	{
 		const SourceSpan begin  = Previous().span;
 		auto             global = std::make_unique<GlobalDecl>();
-		if (Check(TokenKind::Identifier) && Peek(1).kind == TokenKind::Colon)
-		{
-			global->name = Advance().text;
-			Advance();
-			global->type = ParseType();
-		}
-		else
-		{
-			global->type      = ParseType();
-			const Token* name = Expect(TokenKind::Identifier, "expected global constant name");
-			global->name      = name == nullptr ? "<error>" : name->text;
-		}
+		global->type            = ParseType();
+		const Token* name       = Expect(TokenKind::Identifier, "expected global constant name");
+		global->name            = name == nullptr ? "<error>" : name->text;
 		Expect(TokenKind::Equal, "expected `=` in global constant declaration");
 		global->value       = ParseExpression();
 		const Token* end    = Expect(TokenKind::Semicolon, "expected `;` after global constant");
@@ -302,28 +288,22 @@ namespace Rhenium::Native
 		return declaration;
 	}
 
-	std::unique_ptr<Decl>
-	Parser::ParseFunctionDeclaration(bool is_export, bool is_inline, bool is_extern, bool has_fn)
+	std::unique_ptr<Decl> Parser::ParseFunctionDeclaration(
+		bool is_export,
+		bool is_inline,
+		bool is_extern
+	)
 	{
-		const SourceSpan begin    = has_fn ? Previous().span : Current().span;
+		const SourceSpan begin    = Current().span;
 		auto             function = std::make_unique<FunctionDecl>();
 		function->is_export       = is_export;
 		function->is_inline       = is_inline;
 		function->is_extern       = is_extern;
 
-		const bool stone_order =
-			has_fn && Check(TokenKind::Identifier) && Peek(1).kind == TokenKind::LeftParen;
-		if (stone_order)
-		{
-			function->name = Advance().text;
-		}
-		else
-		{
-			function->return_type = ParseType();
-			const Token* name =
-				Expect(TokenKind::Identifier, "expected function name after return type");
-			function->name = name == nullptr ? "<error>" : name->text;
-		}
+		function->return_type = ParseType();
+		const Token* name =
+			Expect(TokenKind::Identifier, "expected function name after return type");
+		function->name = name == nullptr ? "<error>" : name->text;
 
 		Expect(TokenKind::LeftParen, "expected `(` after function name");
 		if (!Check(TokenKind::RightParen))
@@ -335,12 +315,6 @@ namespace Rhenium::Native
 			while (Match(TokenKind::Comma) && !Check(TokenKind::RightParen));
 		}
 		Expect(TokenKind::RightParen, "expected `)` after function parameters");
-		if (stone_order)
-		{
-			Expect(TokenKind::Arrow, "expected `->` and return type after function parameters");
-			function->return_type = ParseType();
-		}
-
 		while (Match(TokenKind::KwRequires))
 		{
 			function->contracts.push_back(ParseExpression());
@@ -369,54 +343,6 @@ namespace Rhenium::Native
 
 	TypeSyntax Parser::ParseType()
 	{
-		// Prefix expression constructors. New
-		// Rhenium source uses the postfix branch below.
-		if (Match(TokenKind::LeftBracket))
-		{
-			const SourceSpan begin = Previous().span;
-			TypeSyntax       type;
-			if (Match(TokenKind::RightBracket))
-			{
-				type.kind     = TypeSyntax::Kind::Slice;
-				type.is_const = Match(TokenKind::KwConst);
-				type.element  = std::make_shared<TypeSyntax>(ParseType());
-				type.span     = SourceSpan::Join(begin, type.element->span);
-				return type;
-			}
-			const Token* length =
-				Expect(TokenKind::Integer, "expected array length or `]` in type");
-			std::string       digits = length == nullptr ? "0" : length->text;
-			const std::size_t suffix = digits.find_first_not_of("0123456789_");
-			if (suffix != std::string::npos)
-			{
-				digits.resize(suffix);
-			}
-			digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
-			try
-			{
-				type.array_length = digits.empty() ? 0 : std::stoull(digits);
-			}
-			catch (...)
-			{
-				Error(length == nullptr ? Current() : *length, "array length is too large");
-				type.array_length = 0;
-			}
-			Expect(TokenKind::RightBracket, "expected `]` after array length");
-			type.kind    = TypeSyntax::Kind::Array;
-			type.element = std::make_shared<TypeSyntax>(ParseType());
-			type.span    = SourceSpan::Join(begin, type.element->span);
-			return type;
-		}
-		if (Match(TokenKind::Star))
-		{
-			const SourceSpan begin = Previous().span;
-			TypeSyntax       type;
-			type.kind     = TypeSyntax::Kind::Pointer;
-			type.is_const = Match(TokenKind::KwConst);
-			type.element  = std::make_shared<TypeSyntax>(ParseType());
-			type.span     = SourceSpan::Join(begin, type.element->span);
-			return type;
-		}
 		const bool   leading_const = Match(TokenKind::KwConst);
 		const Token* name          = Expect(TokenKind::Identifier, "expected a type");
 		TypeSyntax   type          = TypeSyntax::Named(
@@ -500,18 +426,9 @@ namespace Rhenium::Native
 		}
 		while (consumed_qualifier);
 
-		if (Check(TokenKind::Identifier) && Peek(1).kind == TokenKind::Colon)
-		{
-			parameter.name = Advance().text;
-			Advance();
-			parameter.type = ParseType();
-		}
-		else
-		{
-			parameter.type    = ParseType();
-			const Token* name = Expect(TokenKind::Identifier, "expected parameter name");
-			parameter.name    = name == nullptr ? "<error>" : name->text;
-		}
+		parameter.type     = ParseType();
+		const Token* name  = Expect(TokenKind::Identifier, "expected parameter name");
+		parameter.name     = name == nullptr ? "<error>" : name->text;
 		parameter.span.end = Previous().span.end;
 		return parameter;
 	}
@@ -553,6 +470,8 @@ namespace Rhenium::Native
 			return ParseForStatement();
 		if (Match(TokenKind::KwGuard))
 			return ParseGuardStatement();
+		if (Match(TokenKind::KwMatch))
+			return ParseMatchStatement();
 		if (Match(TokenKind::KwReturn))
 			return ParseReturnStatement();
 		if (Match(TokenKind::KwBreak))
@@ -587,18 +506,9 @@ namespace Rhenium::Native
 		const SourceSpan begin     = Previous().span;
 		auto             statement = std::make_unique<Stmt>(Stmt::Kind::Variable);
 		statement->is_const        = is_const;
-		if (Check(TokenKind::Identifier) && Peek(1).kind == TokenKind::Colon)
-		{
-			statement->name = Advance().text;
-			Advance();
-			statement->type = ParseType();
-		}
-		else
-		{
-			statement->type   = ParseType();
-			const Token* name = Expect(TokenKind::Identifier, "expected variable name");
-			statement->name   = name == nullptr ? "<error>" : name->text;
-		}
+		statement->type            = ParseType();
+		const Token* name          = Expect(TokenKind::Identifier, "expected variable name");
+		statement->name            = name == nullptr ? "<error>" : name->text;
 		if (Match(TokenKind::Equal))
 		{
 			statement->expression = ParseExpression();
@@ -680,6 +590,41 @@ namespace Rhenium::Native
 		Expect(TokenKind::KwElse, "expected `else` after guard condition");
 		statement->else_branch = ParseBlock();
 		statement->span        = SourceSpan::Join(begin, statement->else_branch->span);
+		return statement;
+	}
+
+	std::unique_ptr<Stmt> Parser::ParseMatchStatement()
+	{
+		const SourceSpan begin         = Previous().span;
+		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::Match);
+		const bool       parenthesized = Match(TokenKind::LeftParen);
+		statement->expression          = ParseExpression();
+		if (parenthesized)
+			Expect(TokenKind::RightParen, "expected `)` after match value");
+		Expect(TokenKind::LeftBrace, "expected `{` before match arms");
+		bool saw_wildcard = false;
+		while (!AtEnd() && !Check(TokenKind::RightBrace))
+		{
+			std::unique_ptr<Expr> pattern;
+			if (Check(TokenKind::Identifier) && Current().text == "_")
+			{
+				saw_wildcard = true;
+				Advance();
+			}
+			else
+			{
+				if (saw_wildcard)
+					Error(Current(), "wildcard match arm must be last");
+				pattern = ParsePatternExpression();
+			}
+			Expect(TokenKind::FatArrow, "expected `=>` after match pattern");
+			statement->patterns.push_back(std::move(pattern));
+			statement->arms.push_back(ParseBlock());
+			Match(TokenKind::Comma);
+			Match(TokenKind::Semicolon);
+		}
+		const Token* close = Expect(TokenKind::RightBrace, "expected `}` after match arms");
+		statement->span = SourceSpan::Join(begin, close == nullptr ? Previous().span : close->span);
 		return statement;
 	}
 
@@ -862,6 +807,8 @@ namespace Rhenium::Native
 
 	std::unique_ptr<Expr> Parser::ParsePrimary()
 	{
+		if (Match(TokenKind::KwLut))
+			return ParseLutExpression();
 		const Token token = Current();
 		Expr::Kind  kind;
 		switch (token.kind)
@@ -905,6 +852,45 @@ namespace Rhenium::Native
 		expression->text       = token.text;
 		expression->bool_value = token.kind == TokenKind::KwTrue;
 		return expression;
+	}
+
+	std::unique_ptr<Expr> Parser::ParsePatternExpression()
+	{
+		auto expression = ParseExpression();
+		if (expression && (Match(TokenKind::DotDot) || Match(TokenKind::DotDotEqual)))
+		{
+			const Token operation = Previous();
+			auto        range     = std::make_unique<Expr>(Expr::Kind::Range, expression->span);
+			range->text           = operation.text;
+			range->first          = std::move(expression);
+			range->second         = ParseExpression();
+			if (range->second)
+				range->span = SourceSpan::Join(range->first->span, range->second->span);
+			return range;
+		}
+		return expression;
+	}
+
+	std::unique_ptr<Expr> Parser::ParseLutExpression()
+	{
+		const SourceSpan begin = Previous().span;
+		auto             table = std::make_unique<Expr>(Expr::Kind::Lut, begin);
+		Expect(TokenKind::LeftParen, "expected `(` after `lut`");
+		Expect(TokenKind::KwDefault, "expected `default` in lookup-table literal");
+		Expect(TokenKind::Equal, "expected `=` after lookup-table default");
+		table->first = ParseExpression();
+		Expect(TokenKind::RightParen, "expected `)` after lookup-table default");
+		Expect(TokenKind::LeftBrace, "expected `{` before lookup-table entries");
+		while (!AtEnd() && !Check(TokenKind::RightBrace))
+		{
+			table->arguments.push_back(ParsePatternExpression());
+			Expect(TokenKind::FatArrow, "expected `=>` in lookup-table entry");
+			table->arguments.push_back(ParsePatternExpression());
+			Expect(TokenKind::Semicolon, "expected `;` after lookup-table entry");
+		}
+		const Token* close = Expect(TokenKind::RightBrace, "expected `}` after lookup table");
+		table->span = SourceSpan::Join(begin, close == nullptr ? Previous().span : close->span);
+		return table;
 	}
 
 	int Parser::BinaryPrecedence(TokenKind kind) const

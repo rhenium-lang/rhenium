@@ -52,9 +52,8 @@ requires count <= 3 * (usize.max / 4)
 
 There is no `fn` marker and no result arrow. This is intentionally more
 familiar to C programmers than the original Stone sketch, while keeping the
-type separate from the declared name. During migration the parser also accepts
-the old `fn encoded_len(count: usize) -> usize` spelling; new source and
-documentation use only the canonical form.
+type separate from the declared name. Prefix memory types and name-before-type
+declarations are rejected rather than maintained as alternate spellings.
 
 Top-level declarations are functions, enums, compile-time constants, and—once
 the aggregate phase lands—`struct` declarations. There is no class declaration,
@@ -155,9 +154,10 @@ be rejected or placed behind a future explicit unsafe/FFI boundary, never
 silently treated as proved.
 
 The current proved subset therefore permits slices as parameters and
-array-to-slice call views, but rejects slice return types. Slice return ABI
-lowering and the proof that a returned view outlives the call will be enabled
-together.
+array-to-slice call views. It rejects local slice bindings, by-value array
+parameters, and array or slice return types. Their ABI lowering and the proof
+that every resulting view outlives its use will be enabled together rather
+than exposed as partially working syntax.
 
 ## 6. Aliasing and parameter direction
 
@@ -286,7 +286,7 @@ The language treats an unproved safety obligation as ill-formed. `rheniumc`
 always reports it as an error and returns before LLVM generation. The LLVM
 backend independently checks that both type checking and proof analysis
 completed, so an embedding cannot bypass the rule by calling codegen directly.
-`--strict-proofs` remains accepted only as a migration-compatible no-op.
+There is no relaxed proof option in either the command-line or embedding API.
 
 `while` invariants have the specified spelling:
 
@@ -345,12 +345,10 @@ const u8[256] inverse = lut(default = 0x80u8) {
 ```
 
 `lut` is a compile-time array constructor. Keys may be scalar constants or
-inclusive ranges; a ranged value must have the same cardinality. Duplicate,
-out-of-range, or uncovered keys without a default are compile errors. The
-result is an ordinary static array with no initialization function or hashing.
-
-The syntax and constant-evaluation rules are stable; parser/evaluator support
-is part of the next native frontend phase.
+inclusive or half-open ranges; a ranged value must have the same cardinality.
+Duplicate and out-of-range keys are compile errors. The required default fills
+every unlisted key. The result is an ordinary static array with no
+initialization function, hashing, or runtime work.
 
 ## 13. Matching
 
@@ -366,8 +364,8 @@ match (remaining) {
 
 An enum match must be exhaustive unless `_` is present. Integer matches require
 `_` unless static range analysis proves the listed patterns exhaustive. Match
-lowering does not allocate. Native parser/codegen support is scheduled with
-aggregate and lookup-table constant evaluation.
+lowering is direct control flow and does not allocate. A matched scalar or
+range also refines the prover facts within its arm.
 
 ## 14. Runtime and undefined behavior boundary
 
@@ -390,15 +388,16 @@ Implemented and tested end to end:
 - exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
 - arrays, slices, pointer syntax, `noalias`, and scalar `out` parameters;
 - local `const`/`var`, all augmented assignments, expressions and calls;
-- `if`, `while`, range-`for`, `guard`, `break`, `continue`, and return;
+- `if`, `while`, range-`for`, `guard`, exhaustive `match`, `break`, `continue`,
+  and return;
 - caller-checked `requires`, guards, short-circuit facts, loop invariants, and
   mandatory interval/relation proof diagnostics;
-- `.len`, enum shorthand, and `bits[A..B]`;
+- `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - LLVM IR verification, object emission, native linking, formatter, and LSP
   diagnostics/formatting.
 
 Specified and still migrating:
 
-- `lut`, `match`, structs, an explicit raw-pointer/FFI boundary, full escape
-  analysis, richer loop-invariant induction, cross-module imports, and native LSP
-  symbol navigation.
+- structs, an explicit raw-pointer/FFI boundary, full escape analysis, richer
+  loop-invariant induction, cross-module imports, and native LSP symbol
+  navigation.

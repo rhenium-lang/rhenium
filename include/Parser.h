@@ -37,8 +37,11 @@ namespace Rhenium::Native
 		std::unique_ptr<Decl> ParseDeclaration();
 		std::unique_ptr<Decl> ParseEnumDeclaration();
 		std::unique_ptr<Decl> ParseGlobalDeclaration();
-		std::unique_ptr<Decl>
-		ParseFunctionDeclaration(bool is_export, bool is_inline, bool is_extern, bool has_fn);
+		std::unique_ptr<Decl> ParseFunctionDeclaration(
+			bool is_export,
+			bool is_inline,
+			bool is_extern
+		);
 		TypeSyntax ParseType();
 		Parameter  ParseParameter();
 
@@ -49,6 +52,7 @@ namespace Rhenium::Native
 		std::unique_ptr<Stmt> ParseWhileStatement();
 		std::unique_ptr<Stmt> ParseForStatement();
 		std::unique_ptr<Stmt> ParseGuardStatement();
+		std::unique_ptr<Stmt> ParseMatchStatement();
 		std::unique_ptr<Stmt> ParseReturnStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();
 
@@ -58,6 +62,8 @@ namespace Rhenium::Native
 		std::unique_ptr<Expr> ParseUnary();
 		std::unique_ptr<Expr> ParsePostfix();
 		std::unique_ptr<Expr> ParsePrimary();
+		std::unique_ptr<Expr> ParsePatternExpression();
+		std::unique_ptr<Expr> ParseLutExpression();
 		int                   BinaryPrecedence(TokenKind kind) const;
 		bool                  IsAssignmentOperator(TokenKind kind) const;
 

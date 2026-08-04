@@ -1,0 +1,167 @@
+module examples.base64_codec;
+
+const u8[64] alphabet =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+const u8 invalid = 0x80u8;
+
+// This becomes an ordinary 256-byte static array in the native object.
+const u8[256] inverse = lut(default = invalid) {
+    b'A'..=b'Z' => 0u8..=25u8;
+    b'a'..=b'z' => 26u8..=51u8;
+    b'0'..=b'9' => 52u8..=61u8;
+    b'+' => 62u8;
+    b'/' => 63u8;
+};
+
+enum DecodeError: u8 {
+    none,
+    invalid_byte,
+    invalid_padding,
+    noncanonical_tail,
+}
+
+inline usize encoded_len(usize count)
+requires count <= 3usize * (usize.max / 4usize)
+{
+    return ((count + 2usize) / 3usize) * 4usize;
+}
+
+// The example operates on one complete Base64 quantum. The contracts are
+// caller obligations and become proof facts; they emit no checks here.
+usize encode(
+    noalias const u8[] source,
+    noalias u8[] destination
+)
+requires source.len == 3usize
+requires destination.len >= encoded_len(source.len)
+{
+    const u8 a = source[0usize];
+    const u8 b = source[1usize];
+    const u8 c = source[2usize];
+
+    const u6 i0 = u6((a & 0xfcu8) >> 2u8);
+    const u6 i1 = u6(((a & 0x03u8) << 4u8) | ((b & 0xf0u8) >> 4u8));
+    const u6 i2 = u6(((b & 0x0fu8) << 2u8) | ((c & 0xc0u8) >> 6u8));
+    const u6 i3 = u6(c & 0x3fu8);
+
+    // The u6 types themselves prove every alphabet access is in bounds.
+    destination[0usize] = alphabet[i0];
+    destination[1usize] = alphabet[i1];
+    destination[2usize] = alphabet[i2];
+    destination[3usize] = alphabet[i3];
+    return 4usize;
+}
+
+DecodeError decode(
+    noalias const u8[] source,
+    noalias u8[] destination,
+    out usize destination_len
+)
+requires source.len == 4usize
+requires destination.len >= 3usize
+{
+    const u8 c0 = source[0usize];
+    const u8 c1 = source[1usize];
+    const u8 c2 = source[2usize];
+    const u8 c3 = source[3usize];
+
+    if (c0 == b'=' || c1 == b'=') {
+        destination_len = 0usize;
+        return .invalid_padding;
+    }
+
+    // A u8 has range 0..255, so both table accesses are statically safe.
+    const u8 v0 = inverse[c0];
+    const u8 v1 = inverse[c1];
+    if (v0 == invalid || v1 == invalid) {
+        destination_len = 0usize;
+        return .invalid_byte;
+    }
+
+    const u32 prefix = (u32(v0) << 18u32) | (u32(v1) << 12u32);
+
+    match c2 {
+        b'=' => {
+            if (c3 != b'=') {
+                destination_len = 0usize;
+                return .invalid_padding;
+            }
+            if ((v1 & 0x0fu8) != 0u8) {
+                destination_len = 0usize;
+                return .noncanonical_tail;
+            }
+
+            destination[0usize] = prefix.bits[16..24];
+            destination_len = 1usize;
+            return .none;
+        }
+
+        _ => {
+            const u8 v2 = inverse[c2];
+            if (v2 == invalid) {
+                destination_len = 0usize;
+                return .invalid_byte;
+            }
+            const u32 first_three = prefix | (u32(v2) << 6u32);
+
+            match c3 {
+                b'=' => {
+                    if ((v2 & 0x03u8) != 0u8) {
+                        destination_len = 0usize;
+                        return .noncanonical_tail;
+                    }
+
+                    destination[0usize] = first_three.bits[16..24];
+                    destination[1usize] = first_three.bits[8..16];
+                    destination_len = 2usize;
+                    return .none;
+                }
+
+                _ => {
+                    const u8 v3 = inverse[c3];
+                    if (v3 == invalid) {
+                        destination_len = 0usize;
+                        return .invalid_byte;
+                    }
+                    const u32 all_four = first_three | u32(v3);
+
+                    destination[0usize] = all_four.bits[16..24];
+                    destination[1usize] = all_four.bits[8..16];
+                    destination[2usize] = all_four.bits[0..8];
+                    destination_len = 3usize;
+                    return .none;
+                }
+            }
+        }
+    }
+}
+
+const u8[3] plain = b"Man";
+
+i32 main() {
+    var u8[4] encoded;
+    var u8[3] decoded;
+
+    if (encode(plain, encoded) != 4usize) {
+        return 1i32;
+    }
+    if (encoded[0usize] != b'T'
+        || encoded[1usize] != b'W'
+        || encoded[2usize] != b'F'
+        || encoded[3usize] != b'u') {
+        return 2i32;
+    }
+
+    var usize decoded_len = 0usize;
+    if (decode(encoded, decoded, decoded_len) != DecodeError.none) {
+        return 3i32;
+    }
+    if (decoded_len != 3usize
+        || decoded[0usize] != b'M'
+        || decoded[1usize] != b'a'
+        || decoded[2usize] != b'n') {
+        return 4i32;
+    }
+    return 0i32;
+}

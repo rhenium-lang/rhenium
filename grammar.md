@@ -39,6 +39,7 @@ statement       ::= block
                   | while-stmt
                   | for-stmt
                   | guard-stmt
+                  | match-stmt
                   | return-stmt
                   | "break" ";"
                   | "continue" ";" ;
@@ -55,6 +56,8 @@ while-stmt      ::= "while" "("? expression ")"?
                     ("invariant" expression)? block ;
 for-stmt        ::= "for" "("? type IDENT "in" expression ")"? block ;
 guard-stmt      ::= "guard" "("? expression ")"? "else" block ;
+match-stmt      ::= "match" "("? expression ")"? "{" match-arm+ "}" ;
+match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;
 
 expression      ::= conditional ;
@@ -78,7 +81,11 @@ range           ::= expression (".." | "..=") expression ;
 member          ::= "." IDENT ;
 primary         ::= INTEGER | STRING | BYTE_STRING | BYTE_CHAR
                   | "true" | "false" | IDENT | "." IDENT
-                  | "(" expression ")" ;
+                  | "(" expression ")" | lut-expression ;
+
+lut-expression  ::= "lut" "(" "default" "=" expression ")" "{"
+                    lut-entry* "}" ;
+lut-entry       ::= (expression | range) "=>" (expression | range) ";" ;
 ```
 
 Type suffixes apply from left to right. Consequently `u8*[64]` is an array of
@@ -86,21 +93,14 @@ Type suffixes apply from left to right. Consequently `u8*[64]` is an array of
 array of 64 arrays of four bytes. The declared name never participates in the
 type grammar.
 
-The transition parser additionally accepts the inherited prefix types and
-Stone-order declarations such as `fn name(value: u8) -> u8`. Those forms are
-not canonical and may be removed after the copied tools and source corpus
-migrate.
+Prefix memory types, name-before-type declarations, `fn`, and result arrows are
+not part of the grammar. There is one declaration spelling, independent of the
+declared name.
 
-The following specified productions are reserved for the next frontend phase:
+The following aggregate production remains reserved for a later frontend
+phase:
 
 ```ebnf
-lut-expression  ::= "lut" "(" "default" "=" expression ")" "{"
-                    lut-entry* "}" ;
-lut-entry       ::= (expression | range) "=>" (expression | range) ";" ;
-
-match-stmt      ::= "match" "(" expression ")" "{" match-arm+ "}" ;
-match-arm       ::= (expression | range | "_") "=>" block ;
-
 struct-decl     ::= "struct" IDENT "{" field-decl* "}" ";"? ;
 field-decl      ::= type IDENT ";" ;
 ```

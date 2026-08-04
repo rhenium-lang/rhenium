@@ -1,0 +1,127 @@
+#pragma once
+
+#include <llvm-c/Analysis.h>
+#include <llvm-c/Core.h>
+#include <llvm-c/Target.h>
+#include <llvm-c/TargetMachine.h>
+
+#include <mutex>
+#include <string>
+
+#define RHENIUM_LLVM_C_API_FUNCTIONS(X)                                                           \
+	X(LLVMAddAttributeAtIndex)                                                                     \
+	X(LLVMAddFunction)                                                                             \
+	X(LLVMAddGlobal)                                                                               \
+	X(LLVMAddIncoming)                                                                             \
+	X(LLVMAppendBasicBlockInContext)                                                               \
+	X(LLVMArrayType2)                                                                              \
+	X(LLVMBuildAShr)                                                                               \
+	X(LLVMBuildAdd)                                                                                \
+	X(LLVMBuildAlloca)                                                                             \
+	X(LLVMBuildAnd)                                                                                \
+	X(LLVMBuildBr)                                                                                 \
+	X(LLVMBuildCall2)                                                                              \
+	X(LLVMBuildCondBr)                                                                             \
+	X(LLVMBuildGEP2)                                                                               \
+	X(LLVMBuildICmp)                                                                               \
+	X(LLVMBuildIntCast2)                                                                           \
+	X(LLVMBuildLShr)                                                                               \
+	X(LLVMBuildLoad2)                                                                              \
+	X(LLVMBuildMul)                                                                                \
+	X(LLVMBuildNeg)                                                                                \
+	X(LLVMBuildNot)                                                                                \
+	X(LLVMBuildOr)                                                                                 \
+	X(LLVMBuildPhi)                                                                                \
+	X(LLVMBuildRet)                                                                                \
+	X(LLVMBuildRetVoid)                                                                            \
+	X(LLVMBuildSDiv)                                                                               \
+	X(LLVMBuildSExt)                                                                               \
+	X(LLVMBuildSRem)                                                                               \
+	X(LLVMBuildShl)                                                                                \
+	X(LLVMBuildStore)                                                                              \
+	X(LLVMBuildSub)                                                                                \
+	X(LLVMBuildTrunc)                                                                              \
+	X(LLVMBuildUDiv)                                                                               \
+	X(LLVMBuildURem)                                                                               \
+	X(LLVMBuildUnreachable)                                                                        \
+	X(LLVMBuildXor)                                                                                \
+	X(LLVMBuildZExt)                                                                               \
+	X(LLVMConstArray2)                                                                             \
+	X(LLVMConstInt)                                                                                \
+	X(LLVMConstNull)                                                                               \
+	X(LLVMContextCreate)                                                                           \
+	X(LLVMContextDispose)                                                                          \
+	X(LLVMCopyStringRepOfTargetData)                                                               \
+	X(LLVMCreateBuilderInContext)                                                                  \
+	X(LLVMCreateEnumAttribute)                                                                     \
+	X(LLVMCreateTargetDataLayout)                                                                  \
+	X(LLVMCreateTargetMachine)                                                                     \
+	X(LLVMDisposeBuilder)                                                                          \
+	X(LLVMDisposeMessage)                                                                          \
+	X(LLVMDisposeModule)                                                                           \
+	X(LLVMDisposeTargetData)                                                                       \
+	X(LLVMDisposeTargetMachine)                                                                    \
+	X(LLVMFunctionType)                                                                            \
+	X(LLVMGetBasicBlockTerminator)                                                                 \
+	X(LLVMGetDefaultTargetTriple)                                                                  \
+	X(LLVMGetEnumAttributeKindForName)                                                             \
+	X(LLVMGetFirstInstruction)                                                                     \
+	X(LLVMGetInsertBlock)                                                                          \
+	X(LLVMGetIntTypeWidth)                                                                         \
+	X(LLVMGetParam)                                                                                \
+	X(LLVMGetTargetFromTriple)                                                                     \
+	X(LLVMGetTypeKind)                                                                             \
+	X(LLVMInt1TypeInContext)                                                                       \
+	X(LLVMInt64TypeInContext)                                                                      \
+	X(LLVMInt8TypeInContext)                                                                       \
+	X(LLVMIntTypeInContext)                                                                        \
+	X(LLVMModuleCreateWithNameInContext)                                                           \
+	X(LLVMPointerTypeInContext)                                                                    \
+	X(LLVMPositionBuilderAtEnd)                                                                    \
+	X(LLVMPositionBuilderBefore)                                                                   \
+	X(LLVMPrintModuleToString)                                                                     \
+	X(LLVMSetDataLayout)                                                                           \
+	X(LLVMSetGlobalConstant)                                                                       \
+	X(LLVMSetInitializer)                                                                          \
+	X(LLVMSetLinkage)                                                                              \
+	X(LLVMSetTarget)                                                                               \
+	X(LLVMSetUnnamedAddress)                                                                       \
+	X(LLVMSetValueName2)                                                                           \
+	X(LLVMTargetMachineEmitToFile)                                                                 \
+	X(LLVMTypeOf)                                                                                  \
+	X(LLVMVerifyModule)                                                                            \
+	X(LLVMVoidTypeInContext)                                                                       \
+	X(LLVMInitializeX86TargetInfo)                                                                 \
+	X(LLVMInitializeX86Target)                                                                     \
+	X(LLVMInitializeX86TargetMC)                                                                   \
+	X(LLVMInitializeX86AsmPrinter)                                                                 \
+	X(LLVMInitializeX86AsmParser)                                                                  \
+	X(LLVMInitializeAArch64TargetInfo)                                                             \
+	X(LLVMInitializeAArch64Target)                                                                 \
+	X(LLVMInitializeAArch64TargetMC)                                                               \
+	X(LLVMInitializeAArch64AsmPrinter)                                                             \
+	X(LLVMInitializeAArch64AsmParser)
+
+namespace Rhenium::Native
+{
+	class DynamicLLVMApi
+	{
+	public:
+		bool EnsureLoaded(std::string& error);
+		void InitializeTargets();
+
+#define RHENIUM_DECLARE_LLVM_FUNCTION(name) decltype(&::name) name = nullptr;
+		RHENIUM_LLVM_C_API_FUNCTIONS(RHENIUM_DECLARE_LLVM_FUNCTION)
+#undef RHENIUM_DECLARE_LLVM_FUNCTION
+
+	private:
+		void Load();
+
+		void*          m_library = nullptr;
+		std::once_flag m_load_once;
+		std::once_flag m_target_once;
+		std::string    m_load_error;
+	};
+
+	DynamicLLVMApi& LLVM();
+}  // namespace Rhenium::Native

@@ -22,7 +22,6 @@ namespace Rhenium::Native
 				case TokenKind::KwExport:
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
-				case TokenKind::KwFn:
 				case TokenKind::KwEnum:
 				case TokenKind::KwConst:
 				case TokenKind::KwVar:
@@ -39,8 +38,8 @@ namespace Rhenium::Native
 				case TokenKind::KwBreak:
 				case TokenKind::KwContinue:
 				case TokenKind::KwGuard:
-				case TokenKind::KwSwitch:
-				case TokenKind::KwCase:
+				case TokenKind::KwMatch:
+				case TokenKind::KwLut:
 				case TokenKind::KwDefault:
 				case TokenKind::KwTrue:
 				case TokenKind::KwFalse: return true;
@@ -81,7 +80,7 @@ namespace Rhenium::Native
 				case TokenKind::OrOr:
 				case TokenKind::ShiftLeft:
 				case TokenKind::ShiftRight:
-				case TokenKind::Arrow:
+				case TokenKind::FatArrow:
 				case TokenKind::Question:
 				case TokenKind::DotDot:
 				case TokenKind::DotDotEqual: return true;
@@ -204,6 +203,8 @@ namespace Rhenium::Native
 				spans.push_back(statement->type.span);
 			for (const auto& child: statement->statements)
 				CollectStatementTypeSpans(child.get(), spans);
+			for (const auto& arm: statement->arms)
+				CollectStatementTypeSpans(arm.get(), spans);
 			CollectStatementTypeSpans(statement->then_branch.get(), spans);
 			CollectStatementTypeSpans(statement->else_branch.get(), spans);
 		}
@@ -317,7 +318,7 @@ namespace Rhenium::Native
 			if (token.kind == TokenKind::LeftParen)
 			{
 				if (previous == TokenKind::KwIf || previous == TokenKind::KwWhile
-				    || previous == TokenKind::KwFor || previous == TokenKind::KwSwitch
+				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch
 				    || previous == TokenKind::KwGuard)
 					writer.Space();
 				writer.Text("(");

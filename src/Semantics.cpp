@@ -196,6 +196,16 @@ namespace Rhenium::Native
 				return Terminates(statement->then_branch.get())
 				    && Terminates(statement->else_branch.get());
 			}
+			if (statement->kind == Stmt::Kind::Match)
+			{
+				if (!statement->exhaustive || statement->arms.empty())
+					return false;
+				return std::all_of(
+					statement->arms.begin(),
+					statement->arms.end(),
+					[](const auto& arm) { return Terminates(arm.get()); }
+				);
+			}
 			return false;
 		}
 
@@ -210,6 +220,8 @@ namespace Rhenium::Native
 			}
 			for (const auto& child: statement->statements)
 				CollectAssignedNames(child.get(), names);
+			for (const auto& arm: statement->arms)
+				CollectAssignedNames(arm.get(), names);
 			CollectAssignedNames(statement->then_branch.get(), names);
 			CollectAssignedNames(statement->else_branch.get(), names);
 		}
@@ -538,18 +550,27 @@ namespace Rhenium::Native
 				symbol.declaration = &function;
 				symbol.name        = function.name;
 				symbol.return_type = ResolveType(function.return_type);
-				if (symbol.return_type.kind == Type::Kind::Slice)
+				if (symbol.return_type.kind == Type::Kind::Slice
+				    || symbol.return_type.kind == Type::Kind::Array)
 					AddError(
 						function.return_type.span,
-						"slice return types are not available in the proved native subset",
-						"the pointer/length return ABI and local-view escape proof must land "
-						"together"
+						"array and slice return types are not available in the proved native "
+						"subset",
+						"return a scalar or write through a proved slice/out parameter"
 					);
 				symbol.is_extern = function.is_extern;
 				symbol.is_export = function.is_export;
 				for (const Parameter& parameter: function.parameters)
 				{
 					Type type = ResolveType(parameter.type);
+					if (type.kind == Type::Kind::Void)
+						AddError(parameter.span, "parameter type cannot be void");
+					if (type.kind == Type::Kind::Array)
+						AddError(
+							parameter.span,
+							"by-value array parameters are not part of the native ABI",
+							"use `const T[]` or `T[]`; arrays convert to compatible slices at calls"
+						);
 					if (parameter.noalias && type.kind != Type::Kind::Slice
 					    && type.kind != Type::Kind::Pointer)
 					{
@@ -644,7 +665,21 @@ namespace Rhenium::Native
 				break;
 			case Stmt::Kind::Variable:
 				{
-					Type type = ResolveType(statement.type);
+					Type type                           = ResolveType(statement.type);
+					m_model.statement_types[&statement] = type;
+					if (statement.is_const && !statement.expression)
+						AddError(
+							statement.span,
+							"local `const` declaration requires an initializer"
+						);
+					if (type.kind == Type::Kind::Void)
+						AddError(statement.span, "local variable type cannot be void");
+					if (type.kind == Type::Kind::Slice)
+						AddError(
+							statement.span,
+							"local slice bindings are not available in the proved native subset",
+							"use slice parameters and pass arrays directly to slice parameters"
+						);
 					if (statement.expression)
 					{
 						ExpressionInfo value = CheckExpression(*statement.expression, &type);
@@ -794,6 +829,103 @@ namespace Rhenium::Native
 						AddError(statement.span, "guard `else` block must terminate control flow");
 					break;
 				}
+			case Stmt::Kind::Match:
+				{
+					ExpressionInfo value = CheckExpression(*statement.expression);
+					if ((!value.type.IsConcreteInteger() && value.type.kind != Type::Kind::Enum
+					     && value.type != Type::Bool())
+					    && !value.type.IsError())
+						AddError(
+							statement.expression->span,
+							"match value must be an integer, bool, or enum"
+						);
+
+					std::vector<std::pair<std::uint64_t, std::uint64_t>> coverage;
+					bool                                                 wildcard = false;
+					for (std::size_t index = 0; index < statement.arms.size(); ++index)
+					{
+						if (index >= statement.patterns.size() || !statement.patterns[index])
+						{
+							if (wildcard)
+								AddError(
+									statement.span,
+									"match contains more than one wildcard arm"
+								);
+							wildcard = true;
+						}
+						else if (auto bounds = CheckConstantPattern(
+									 *statement.patterns[index],
+									 &value.type,
+									 "match pattern"
+								 ))
+						{
+							for (const auto& previous: coverage)
+								if (bounds->first <= previous.second
+								    && previous.first <= bounds->second)
+									AddError(
+										statement.patterns[index]->span,
+										"overlapping or duplicate match pattern"
+									);
+							coverage.push_back(*bounds);
+						}
+						CheckStatement(*statement.arms[index]);
+					}
+
+					auto covers = [&](std::uint64_t candidate)
+					{
+						return std::any_of(
+							coverage.begin(),
+							coverage.end(),
+							[candidate](const auto& range)
+							{ return range.first <= candidate && candidate <= range.second; }
+						);
+					};
+					bool exhaustive = wildcard;
+					if (!exhaustive && value.type == Type::Bool())
+						exhaustive = covers(0) && covers(1);
+					if (!exhaustive && value.type.kind == Type::Kind::Enum)
+					{
+						const auto enumeration = m_model.enums.find(value.type.name);
+						exhaustive             = enumeration != m_model.enums.end();
+						if (enumeration != m_model.enums.end())
+							for (const auto& [name, enum_value]: enumeration->second.cases)
+							{
+								(void)name;
+								exhaustive = exhaustive && covers(enum_value);
+							}
+					}
+					if (!exhaustive && value.type.IsUnsignedInteger() && !coverage.empty())
+					{
+						std::sort(coverage.begin(), coverage.end());
+						const std::uint64_t maximum         = IntegerMaximum(value.type);
+						std::uint64_t       next            = 0;
+						bool                reached_maximum = false;
+						exhaustive                          = true;
+						for (const auto& range: coverage)
+						{
+							if (range.first > next)
+							{
+								exhaustive = false;
+								break;
+							}
+							if (range.second >= maximum)
+							{
+								reached_maximum = true;
+								break;
+							}
+							next = std::max(next, range.second + 1);
+						}
+						exhaustive = exhaustive && reached_maximum;
+					}
+					statement.exhaustive = exhaustive;
+					if (!exhaustive)
+						AddError(
+							statement.span,
+							"match is not exhaustive",
+							"add a final `_ => { ... }` arm or cover every value"
+						);
+					break;
+				}
 			case Stmt::Kind::Break:
 			case Stmt::Kind::Continue:
 				if (m_loop_depth == 0)
@@ -879,6 +1011,13 @@ namespace Rhenium::Native
 						result.type       = global->second.type;
 						result.is_lvalue  = true;
 						result.is_mutable = false;
+						if (global->second.declaration && global->second.declaration->value)
+						{
+							const ExpressionInfo* initializer =
+								m_model.Get(global->second.declaration->value.get());
+							if (initializer)
+								result.interval = initializer->interval;
+						}
 						break;
 					}
 					AddError(expression.span, "unknown name `" + expression.text + "`");
@@ -1038,8 +1177,104 @@ namespace Rhenium::Native
 					CheckExpression(*expression.second);
 				result.type = Type::Error();
 				break;
+			case Expr::Kind::Lut: result = CheckLookupTable(expression, expected); break;
 		}
 		m_model.expressions[&expression] = result;
+		return result;
+	}
+
+	std::optional<std::pair<std::uint64_t, std::uint64_t>> TypeChecker::CheckConstantPattern(
+		const Expr&        expression,
+		const Type*        expected,
+		const std::string& context
+	)
+	{
+		auto endpoint = [&](const Expr& value) -> std::optional<std::uint64_t>
+		{
+			ExpressionInfo info = CheckExpression(value, expected);
+			if (expected)
+				MakeAssignable(value, info, *expected, context);
+			else if ((!info.type.IsInteger()
+			          || (info.type.IsConcreteInteger() && info.type.is_signed))
+			         && !info.type.IsError())
+				AddError(value.span, context + " must use an unsigned constant");
+			if (!info.interval.known || info.interval.lower != info.interval.upper)
+			{
+				AddError(value.span, context + " must be a compile-time constant");
+				return std::nullopt;
+			}
+			return info.interval.lower;
+		};
+
+		if (expression.kind != Expr::Kind::Range)
+		{
+			const auto value = endpoint(expression);
+			return value ? std::optional(std::pair{*value, *value}) : std::nullopt;
+		}
+		if (!expression.first || !expression.second)
+			return std::nullopt;
+		const auto first = endpoint(*expression.first);
+		const auto last  = endpoint(*expression.second);
+		if (!first || !last)
+			return std::nullopt;
+		if (*first > *last || (expression.text == ".." && *first == *last))
+		{
+			AddError(expression.span, context + " has an empty or reversed range");
+			return std::nullopt;
+		}
+		return std::pair{*first, expression.text == ".." ? *last - 1 : *last};
+	}
+
+	ExpressionInfo TypeChecker::CheckLookupTable(const Expr& expression, const Type* expected)
+	{
+		ExpressionInfo result;
+		if (!expected || expected->kind != Type::Kind::Array || !expected->element)
+		{
+			AddError(
+				expression.span,
+				"lookup-table literal requires an expected array type",
+				"declare it as `const T[N] name = lut(...) { ... };`"
+			);
+			result.type = Type::Error();
+			return result;
+		}
+		result.type = *expected;
+		if (expression.first)
+		{
+			ExpressionInfo default_value =
+				CheckExpression(*expression.first, expected->element.get());
+			MakeAssignable(
+				*expression.first,
+				default_value,
+				*expected->element,
+				"lookup-table default"
+			);
+		}
+
+		std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+		for (std::size_t index = 0; index + 1 < expression.arguments.size(); index += 2)
+		{
+			const Expr& key        = *expression.arguments[index];
+			const Expr& value      = *expression.arguments[index + 1];
+			auto        key_bounds = CheckConstantPattern(key, nullptr, "lookup-table key");
+			auto        value_bounds =
+				CheckConstantPattern(value, expected->element.get(), "lookup-table value");
+			if (!key_bounds || !value_bounds)
+				continue;
+			if (key_bounds->second >= expected->array_length)
+				AddError(key.span, "lookup-table key is outside the destination array");
+			if (value.kind == Expr::Kind::Range
+			    && key_bounds->second - key_bounds->first
+			           != value_bounds->second - value_bounds->first)
+				AddError(
+					value.span,
+					"lookup-table key and value ranges have different cardinalities"
+				);
+			for (const auto& previous: keys)
+				if (key_bounds->first <= previous.second && previous.first <= key_bounds->second)
+					AddError(key.span, "duplicate or overlapping lookup-table key");
+			keys.push_back(*key_bounds);
+		}
 		return result;
 	}
 
@@ -1329,10 +1564,9 @@ namespace Rhenium::Native
 			m_scopes.pop_back();
 	}
 
-	void Prover::Prove(const Module& module, SemanticModel& model, bool strict)
+	void Prover::Prove(const Module& module, SemanticModel& model)
 	{
 		m_model            = &model;
-		m_strict           = strict;
 		m_unresolved_count = 0;
 		for (const auto& declaration: module.declarations)
 		{
@@ -1629,6 +1863,51 @@ namespace Rhenium::Native
 				}
 				RefineTrue(*statement.condition, facts);
 				break;
+			case Stmt::Kind::Match:
+				{
+					ProveExpression(*statement.expression, facts);
+					std::vector<Facts> live_arms;
+					for (std::size_t index = 0; index < statement.arms.size(); ++index)
+					{
+						Facts arm_facts = facts;
+						if (index < statement.patterns.size() && statement.patterns[index])
+						{
+							const Expr& pattern = *statement.patterns[index];
+							ProveExpression(pattern, arm_facts);
+							const std::string path = ExpressionPath(*statement.expression);
+							if (!path.empty())
+							{
+								if (pattern.kind == Expr::Kind::Range && pattern.first
+								    && pattern.second)
+								{
+									Interval first = Evaluate(*pattern.first, arm_facts);
+									Interval last  = Evaluate(*pattern.second, arm_facts);
+									if (first.known && last.known && first.lower == first.upper
+									    && last.lower == last.upper)
+										arm_facts.intervals[path] = Interval{
+											true,
+											first.lower,
+											pattern.text == ".." ? last.lower - 1 : last.lower
+										};
+								}
+								else
+								{
+									Interval exact = Evaluate(pattern, arm_facts);
+									if (exact.known && exact.lower == exact.upper)
+										arm_facts.intervals[path] = exact;
+								}
+							}
+						}
+						ProveStatement(*statement.arms[index], arm_facts);
+						if (!Terminates(statement.arms[index].get()))
+							live_arms.push_back(std::move(arm_facts));
+					}
+					if (live_arms.size() == 1)
+						facts = std::move(live_arms.front());
+					else if (live_arms.size() > 1)
+						facts = {};
+					break;
+				}
 			case Stmt::Kind::Break:
 			case Stmt::Kind::Continue: break;
 		}
@@ -1742,8 +2021,18 @@ namespace Rhenium::Native
 
 	Interval Prover::Evaluate(const Expr& expression, const Facts& facts) const
 	{
-		const ExpressionInfo* info               = m_model->Get(&expression);
-		auto                  fit_declared_width = [&](Interval value)
+		const ExpressionInfo* info            = m_model->Get(&expression);
+		auto                  declared_domain = [&]() -> Interval
+		{
+			if (!info)
+				return Interval::Unknown();
+			if (info->type == Type::Bool())
+				return Interval{true, 0, 1};
+			if (info->type.IsUnsignedInteger())
+				return Interval{true, 0, IntegerMaximum(info->type)};
+			return Interval::Unknown();
+		};
+		auto fit_declared_width = [&](Interval value)
 		{
 			if (!value.known || !info)
 				return value;
@@ -1757,7 +2046,7 @@ namespace Rhenium::Native
 		if (expression.kind == Expr::Kind::Name)
 		{
 			const auto found = facts.intervals.find(expression.text);
-			if (found != facts.intervals.end())
+			if (found != facts.intervals.end() && found->second.known)
 				return found->second;
 		}
 		if (expression.kind == Expr::Kind::Member && expression.text == "len" && expression.first)
@@ -1791,18 +2080,22 @@ namespace Rhenium::Native
 		if (expression.kind == Expr::Kind::Call && expression.arguments.size() == 1
 		    && expression.first && expression.first->kind == Expr::Kind::Name
 		    && m_model->functions.count(expression.first->text) == 0)
-			return fit_declared_width(Evaluate(*expression.arguments.front(), facts));
+		{
+			const Interval converted =
+				fit_declared_width(Evaluate(*expression.arguments.front(), facts));
+			return converted.known ? converted : declared_domain();
+		}
 		if (expression.kind == Expr::Kind::Unary && expression.first)
 		{
 			const Interval operand = Evaluate(*expression.first, facts);
 			if (expression.text == "!" && operand.known && operand.lower == operand.upper)
 				return Interval::Exact(operand.lower == 0 ? 1 : 0);
-			return Interval::Unknown();
+			return declared_domain();
 		}
 		if (info && info->interval.known)
 			return fit_declared_width(info->interval);
 		if (expression.kind != Expr::Kind::Binary || !expression.first || !expression.second)
-			return Interval::Unknown();
+			return declared_domain();
 		const Interval left  = Evaluate(*expression.first, facts);
 		const Interval right = Evaluate(*expression.second, facts);
 		if (!left.known || !right.known)
@@ -1880,7 +2173,7 @@ namespace Rhenium::Native
 			if (left.lower == left.upper && right.lower == right.upper && left.lower == right.lower)
 				return Interval::Exact(0);
 		}
-		return Interval::Unknown();
+		return declared_domain();
 	}
 
 	Interval Prover::EvaluateContract(
@@ -2316,7 +2609,7 @@ namespace Rhenium::Native
 		++m_unresolved_count;
 		m_model->diagnostics.push_back(
 			Diagnostic{
-				m_strict ? DiagnosticSeverity::Error : DiagnosticSeverity::Warning,
+				DiagnosticSeverity::Error,
 				DiagnosticPhase::Prover,
 				span,
 				message,

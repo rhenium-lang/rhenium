@@ -1,9 +1,8 @@
 # Rhenium documentation
 
-Rhenium is migrating from a literal the streaming frontend copy to the native `.rhn`
-language. Documentation is split deliberately so the copied implementation
-remains usable as a regression baseline without being mistaken for the new
-language.
+Rhenium began as a literal the streaming frontend copy and now has a native `.rhn` compiler.
+The bytecode generator, VM, dynamic runtime, runner, and REPL have been removed
+from this tree; `projects/the streaming frontend` remains the historical implementation.
 
 ## Native Rhenium (authoritative)
 
@@ -20,27 +19,21 @@ language.
 Code and automated tests are the source of truth when implementation-status
 details change.
 
-## Shared tooling during migration
+## Editor tooling
 
 - [`formatter.md`](formatter.md)
 - [`lsp.md`](lsp.md)
 - [`tooling.md`](tooling.md)
 
-The formatter and LSP dispatch `.rhn` documents through the native frontend;
-their copied `.sea`/Starlark behavior remains available until migration gates
-permit its removal.
+The formatter and LSP dispatch `.rhn` documents through the native frontend.
+They also retain parser/checker support for Starlark documents because the same
+server is used by repository build-file tooling. That auxiliary support has no
+execution engine and is not part of Rhenium language semantics.
 
-## Frontend notes
+## Auxiliary Starlark references
 
-The following copied documents describe the inherited dynamic AST, bytecode
-VM, embedding API, and editor-oriented Starlark checker. They are retained as
-historical/migration references and do not define native `.rhn` semantics:
+These copied documents describe the editor-oriented Starlark path and do not
+define native `.rhn` semantics:
 
-- `design.md`
-- `runtime_vm.md`
-- `embedding_api.md`
 - `type_checker.md`
 - `builtins.md`
-- the dated audit and coverage documents
-
-Native compiler targets do not depend on the inherited VM/runtime layer.

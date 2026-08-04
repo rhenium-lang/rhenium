@@ -42,7 +42,7 @@ export i32 main() {
 		EXPECT_EQ(parsed.module->declarations[1]->function->name, "main");
 	}
 
-	TEST(NativeFrontend, ParsesStoneOrderDuringMigration)
+	TEST(NativeFrontend, RejectsStoneOrderFunctionDeclarations)
 	{
 		const std::string source = R"rhn(
 fn encoded_len(n: usize) -> usize
@@ -55,9 +55,15 @@ requires n <= 1024usize
 		TokenBuffer tokens = Lexer(source).Lex();
 		ParseResult parsed = Parser(tokens).ParseModule();
 		EXPECT_FALSE(HasErrors(tokens.diagnostics));
-		EXPECT_FALSE(HasErrors(parsed.diagnostics));
-		ASSERT_EQ(parsed.module->declarations.size(), 1u);
-		EXPECT_EQ(parsed.module->declarations[0]->function->return_type.name, "usize");
+		EXPECT_TRUE(HasErrors(parsed.diagnostics));
+	}
+
+	TEST(NativeFrontend, RejectsPrefixMemoryTypes)
+	{
+		TokenBuffer tokens = Lexer("extern void consume([]const u8 source);").Lex();
+		ParseResult parsed = Parser(tokens).ParseModule();
+		EXPECT_FALSE(HasErrors(tokens.diagnostics));
+		EXPECT_TRUE(HasErrors(parsed.diagnostics));
 	}
 
 	TEST(NativeFrontend, RetainsTriviaAndParsesExplicitMemoryTypes)
@@ -138,5 +144,39 @@ const u8[2] marker = b"TN";
 		);
 		EXPECT_TRUE(parsed.module->declarations[0]->function->return_type.is_const);
 		ASSERT_NE(parsed.module->declarations[1]->global, nullptr);
+	}
+
+	TEST(NativeFrontend, ParsesLookupTablesAndMatchArms)
+	{
+		TokenBuffer tokens = Lexer(R"rhn(
+const u8[8] table = lut(default = 9u8) {
+    1usize..=3usize => 4u8..=6u8;
+    7usize => 8u8;
+};
+
+i32 classify(u8 value) {
+    match (value) {
+        4u8..=6u8 => { return 1i32; }
+        _ => { return 0i32; }
+    }
+}
+)rhn")
+		                         .Lex();
+		ParseResult parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		ASSERT_EQ(parsed.module->declarations.size(), 2u);
+		const Expr* table = parsed.module->declarations[0]->global->value.get();
+		ASSERT_NE(table, nullptr);
+		EXPECT_EQ(table->kind, Expr::Kind::Lut);
+		EXPECT_EQ(table->arguments.size(), 4u);
+		const Stmt* body = parsed.module->declarations[1]->function->body.get();
+		ASSERT_EQ(body->statements.size(), 1u);
+		const Stmt* match = body->statements.front().get();
+		EXPECT_EQ(match->kind, Stmt::Kind::Match);
+		ASSERT_EQ(match->patterns.size(), 2u);
+		EXPECT_NE(match->patterns[0], nullptr);
+		EXPECT_EQ(match->patterns[0]->kind, Expr::Kind::Range);
+		EXPECT_EQ(match->patterns[1], nullptr);
 	}
 }  // namespace

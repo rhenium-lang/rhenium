@@ -16,7 +16,7 @@ proof-gated rather than running in a relaxed example mode.
 | `utf8_validate.rhn` | byte classification and short-circuit bounds logic | 0 |
 | `binary_search.rhn` | logarithmic search and signed sentinel result | 4 |
 | `fnv1a.rhn` | native-width hashing and wrapping multiplication | 0 |
-| `bit_fields.rhn` | arbitrary-width `u24` and endian-neutral bit extraction | 86 |
+| `base64_codec.rhn` | proof-gated one-quantum Base64 codec with `u6`, `lut`, `match`, contracts, and bit extraction | 0 |
 | `parse_decimal.rhn` | enum errors, enum shorthand, and `out` parameter | 255 |
 
 The exit values make the examples testable without introducing a language

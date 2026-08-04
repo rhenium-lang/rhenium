@@ -1,5 +1,7 @@
 #include "LLVMCodeGenerator.h"
 
+#include "LLVMDynamic.h"
+
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Target.h>
@@ -21,30 +23,39 @@ namespace Rhenium::Native
 	{
 		struct ContextDisposer
 		{
-			void operator()(LLVMOpaqueContext* context) const { LLVMContextDispose(context); }
+			void operator()(LLVMOpaqueContext* context) const
+			{
+				LLVM().LLVMContextDispose(context);
+			}
 		};
 
 		struct ModuleDisposer
 		{
-			void operator()(LLVMOpaqueModule* module) const { LLVMDisposeModule(module); }
+			void operator()(LLVMOpaqueModule* module) const { LLVM().LLVMDisposeModule(module); }
 		};
 
 		struct BuilderDisposer
 		{
-			void operator()(LLVMOpaqueBuilder* builder) const { LLVMDisposeBuilder(builder); }
+			void operator()(LLVMOpaqueBuilder* builder) const
+			{
+				LLVM().LLVMDisposeBuilder(builder);
+			}
 		};
 
 		struct TargetMachineDisposer
 		{
 			void operator()(LLVMOpaqueTargetMachine* machine) const
 			{
-				LLVMDisposeTargetMachine(machine);
+				LLVM().LLVMDisposeTargetMachine(machine);
 			}
 		};
 
 		struct TargetDataDisposer
 		{
-			void operator()(LLVMOpaqueTargetData* data) const { LLVMDisposeTargetData(data); }
+			void operator()(LLVMOpaqueTargetData* data) const
+			{
+				LLVM().LLVMDisposeTargetData(data);
+			}
 		};
 
 		using ContextPtr       = std::unique_ptr<LLVMOpaqueContext, ContextDisposer>;
@@ -135,8 +146,8 @@ namespace Rhenium::Native
 
 		bool IsTerminated(LLVMBuilderRef builder)
 		{
-			LLVMBasicBlockRef block = LLVMGetInsertBlock(builder);
-			return block != nullptr && LLVMGetBasicBlockTerminator(block) != nullptr;
+			LLVMBasicBlockRef block = LLVM().LLVMGetInsertBlock(builder);
+			return block != nullptr && LLVM().LLVMGetBasicBlockTerminator(block) != nullptr;
 		}
 
 		class Backend
@@ -146,12 +157,14 @@ namespace Rhenium::Native
 				: m_ast(ast)
 				, m_semantics(semantics)
 				, m_options(std::move(options))
-				, m_context(LLVMContextCreate())
-				, m_module(LLVMModuleCreateWithNameInContext(
-					  m_options.module_name.c_str(),
-					  m_context.get()
-				  ))
-				, m_builder(LLVMCreateBuilderInContext(m_context.get()))
+				, m_context(LLVM().LLVMContextCreate())
+				, m_module(
+					  LLVM().LLVMModuleCreateWithNameInContext(
+						  m_options.module_name.c_str(),
+						  m_context.get()
+					  )
+				  )
+				, m_builder(LLVM().LLVMCreateBuilderInContext(m_context.get()))
 			{}
 
 			LLVMCodegenResult Run(const std::optional<std::string>& object_path)
@@ -180,7 +193,7 @@ namespace Rhenium::Native
 				if (!HasErrors(m_diagnostics))
 				{
 					char* verification_message = nullptr;
-					if (LLVMVerifyModule(
+					if (LLVM().LLVMVerifyModule(
 							m_module.get(),
 							LLVMReturnStatusAction,
 							&verification_message
@@ -195,22 +208,22 @@ namespace Rhenium::Native
 						);
 					}
 					if (verification_message)
-						LLVMDisposeMessage(verification_message);
+						LLVM().LLVMDisposeMessage(verification_message);
 				}
 				if (!HasErrors(m_diagnostics))
 				{
-					char* ir = LLVMPrintModuleToString(m_module.get());
+					char* ir = LLVM().LLVMPrintModuleToString(m_module.get());
 					if (ir)
 					{
 						result.llvm_ir = ir;
-						LLVMDisposeMessage(ir);
+						LLVM().LLVMDisposeMessage(ir);
 					}
 					if (object_path)
 					{
 						char*             error = nullptr;
 						std::vector<char> writable_path(object_path->begin(), object_path->end());
 						writable_path.push_back('\0');
-						if (LLVMTargetMachineEmitToFile(
+						if (LLVM().LLVMTargetMachineEmitToFile(
 								m_target_machine.get(),
 								m_module.get(),
 								writable_path.data(),
@@ -230,7 +243,7 @@ namespace Rhenium::Native
 							result.object_emitted = true;
 						}
 						if (error)
-							LLVMDisposeMessage(error);
+							LLVM().LLVMDisposeMessage(error);
 					}
 				}
 				result.target_triple = m_triple;
@@ -258,20 +271,14 @@ namespace Rhenium::Native
 
 			bool ConfigureTarget(LLVMCodegenResult& result)
 			{
-				if (LLVMInitializeNativeTarget() != 0 || LLVMInitializeNativeAsmPrinter() != 0
-				    || LLVMInitializeNativeAsmParser() != 0)
-				{
-					AddError(SourceSpan{}, "failed to initialize LLVM native target");
-					result.diagnostics = m_diagnostics;
-					return false;
-				}
+				LLVM().InitializeTargets();
 				if (m_options.target_triple.empty())
 				{
-					char* default_triple = LLVMGetDefaultTargetTriple();
+					char* default_triple = LLVM().LLVMGetDefaultTargetTriple();
 					m_triple =
 						default_triple == nullptr ? std::string{} : std::string(default_triple);
 					if (default_triple)
-						LLVMDisposeMessage(default_triple);
+						LLVM().LLVMDisposeMessage(default_triple);
 				}
 				else
 				{
@@ -279,7 +286,7 @@ namespace Rhenium::Native
 				}
 				LLVMTargetRef target = nullptr;
 				char*         error  = nullptr;
-				if (LLVMGetTargetFromTriple(m_triple.c_str(), &target, &error) != 0)
+				if (LLVM().LLVMGetTargetFromTriple(m_triple.c_str(), &target, &error) != 0)
 				{
 					AddError(
 						SourceSpan{},
@@ -287,19 +294,21 @@ namespace Rhenium::Native
 						error == nullptr ? std::string{} : std::string(error)
 					);
 					if (error)
-						LLVMDisposeMessage(error);
+						LLVM().LLVMDisposeMessage(error);
 					result.diagnostics = m_diagnostics;
 					return false;
 				}
-				m_target_machine.reset(LLVMCreateTargetMachine(
-					target,
-					m_triple.c_str(),
-					m_options.cpu.c_str(),
-					m_options.features.c_str(),
-					m_options.optimize ? LLVMCodeGenLevelAggressive : LLVMCodeGenLevelNone,
-					LLVMRelocPIC,
-					LLVMCodeModelDefault
-				));
+				m_target_machine.reset(
+					LLVM().LLVMCreateTargetMachine(
+						target,
+						m_triple.c_str(),
+						m_options.cpu.c_str(),
+						m_options.features.c_str(),
+						m_options.optimize ? LLVMCodeGenLevelAggressive : LLVMCodeGenLevelNone,
+						LLVMRelocPIC,
+						LLVMCodeModelDefault
+					)
+				);
 				if (!m_target_machine)
 				{
 					AddError(
@@ -309,13 +318,13 @@ namespace Rhenium::Native
 					result.diagnostics = m_diagnostics;
 					return false;
 				}
-				LLVMSetTarget(m_module.get(), m_triple.c_str());
-				m_target_data.reset(LLVMCreateTargetDataLayout(m_target_machine.get()));
-				char* layout = LLVMCopyStringRepOfTargetData(m_target_data.get());
+				LLVM().LLVMSetTarget(m_module.get(), m_triple.c_str());
+				m_target_data.reset(LLVM().LLVMCreateTargetDataLayout(m_target_machine.get()));
+				char* layout = LLVM().LLVMCopyStringRepOfTargetData(m_target_data.get());
 				if (layout)
 				{
-					LLVMSetDataLayout(m_module.get(), layout);
-					LLVMDisposeMessage(layout);
+					LLVM().LLVMSetDataLayout(m_module.get(), layout);
+					LLVM().LLVMDisposeMessage(layout);
 				}
 				return true;
 			}
@@ -324,30 +333,34 @@ namespace Rhenium::Native
 			{
 				switch (type.kind)
 				{
-					case Type::Kind::Void: return LLVMVoidTypeInContext(m_context.get());
-					case Type::Kind::Bool: return LLVMInt1TypeInContext(m_context.get());
+					case Type::Kind::Void: return LLVM().LLVMVoidTypeInContext(m_context.get());
+					case Type::Kind::Bool: return LLVM().LLVMInt1TypeInContext(m_context.get());
 					case Type::Kind::Integer:
 					case Type::Kind::Enum:
-						return LLVMIntTypeInContext(m_context.get(), type.bit_width);
+						return LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width);
 					case Type::Kind::Array:
-						return LLVMArrayType2(LowerType(*type.element), type.array_length);
+						return LLVM().LLVMArrayType2(LowerType(*type.element), type.array_length);
 					case Type::Kind::Slice:
-					case Type::Kind::Pointer: return LLVMPointerTypeInContext(m_context.get(), 0);
-					case Type::Kind::UntypedInteger: return LLVMInt64TypeInContext(m_context.get());
-					case Type::Kind::Error: return LLVMInt8TypeInContext(m_context.get());
+					case Type::Kind::Pointer:
+						return LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+					case Type::Kind::UntypedInteger:
+						return LLVM().LLVMInt64TypeInContext(m_context.get());
+					case Type::Kind::Error: return LLVM().LLVMInt8TypeInContext(m_context.get());
 				}
-				return LLVMInt8TypeInContext(m_context.get());
+				return LLVM().LLVMInt8TypeInContext(m_context.get());
 			}
 
 			void AddAttribute(LLVMValueRef function, unsigned index, const char* name)
 			{
-				const unsigned kind =
-					LLVMGetEnumAttributeKindForName(name, std::char_traits<char>::length(name));
+				const unsigned kind = LLVM().LLVMGetEnumAttributeKindForName(
+					name,
+					std::char_traits<char>::length(name)
+				);
 				if (kind != 0)
-					LLVMAddAttributeAtIndex(
+					LLVM().LLVMAddAttributeAtIndex(
 						function,
 						index,
-						LLVMCreateEnumAttribute(m_context.get(), kind, 0)
+						LLVM().LLVMCreateEnumAttribute(m_context.get(), kind, 0)
 					);
 			}
 
@@ -361,37 +374,46 @@ namespace Rhenium::Native
 					const auto        symbol = m_semantics.globals.find(global.name);
 					if (symbol == m_semantics.globals.end())
 						continue;
-					LLVMTypeRef  type  = LowerType(symbol->second.type);
-					LLVMValueRef value = LLVMAddGlobal(m_module.get(), type, global.name.c_str());
+					LLVMTypeRef  type = LowerType(symbol->second.type);
+					LLVMValueRef value =
+						LLVM().LLVMAddGlobal(m_module.get(), type, global.name.c_str());
 					LLVMValueRef initializer = EmitConstant(*global.value, symbol->second.type);
 					if (!initializer)
 					{
 						AddError(global.span, "global initializer is not a compile-time constant");
-						initializer = LLVMConstNull(type);
+						initializer = LLVM().LLVMConstNull(type);
 					}
-					LLVMSetInitializer(value, initializer);
-					LLVMSetGlobalConstant(value, 1);
-					LLVMSetLinkage(value, LLVMInternalLinkage);
+					LLVM().LLVMSetInitializer(value, initializer);
+					LLVM().LLVMSetGlobalConstant(value, 1);
+					LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
 					m_globals.emplace(global.name, value);
 				}
 			}
 
 			LLVMValueRef EmitConstant(const Expr& expression, const Type& expected)
 			{
+				const ExpressionInfo* constant_info = m_semantics.Get(&expression);
+				if ((expected.IsConcreteInteger() || expected.kind == Type::Kind::Enum
+				     || expected == Type::Bool())
+				    && constant_info && constant_info->interval.known
+				    && constant_info->interval.lower == constant_info->interval.upper)
+					return LLVM()
+					    .LLVMConstInt(LowerType(expected), constant_info->interval.lower, false);
 				if (expression.kind == Expr::Kind::Integer)
-					return LLVMConstInt(
+					return LLVM().LLVMConstInt(
 						LowerType(expected),
 						ParseIntegerValue(expression.text),
 						false
 					);
 				if (expression.kind == Expr::Kind::Bool)
-					return LLVMConstInt(LowerType(expected), expression.bool_value ? 1 : 0, false);
+					return LLVM()
+					    .LLVMConstInt(LowerType(expected), expression.bool_value ? 1 : 0, false);
 				if (expression.kind == Expr::Kind::ByteCharacter)
 				{
 					const std::vector<std::uint8_t> bytes = DecodeBytes(
 						"b\"" + expression.text.substr(2, expression.text.size() - 3) + "\""
 					);
-					return LLVMConstInt(
+					return LLVM().LLVMConstInt(
 						LowerType(expected),
 						bytes.empty() ? 0 : bytes.front(),
 						false
@@ -406,17 +428,80 @@ namespace Rhenium::Native
 					values.reserve(bytes.size());
 					LLVMTypeRef element_type = LowerType(*expected.element);
 					for (std::uint8_t byte: bytes)
-						values.push_back(LLVMConstInt(element_type, byte, false));
-					return LLVMConstArray2(element_type, values.data(), values.size());
+						values.push_back(LLVM().LLVMConstInt(element_type, byte, false));
+					return LLVM().LLVMConstArray2(element_type, values.data(), values.size());
 				}
 				if (expression.kind == Expr::Kind::Member
 				    || expression.kind == Expr::Kind::EnumShorthand)
 				{
 					const ExpressionInfo* info = m_semantics.Get(&expression);
 					if (info && info->interval.known)
-						return LLVMConstInt(LowerType(expected), info->interval.lower, false);
+						return LLVM()
+						    .LLVMConstInt(LowerType(expected), info->interval.lower, false);
+				}
+				if (expression.kind == Expr::Kind::Lut && expected.kind == Type::Kind::Array
+				    && expected.element && expression.first)
+				{
+					LLVMValueRef default_value = EmitConstant(*expression.first, *expected.element);
+					if (!default_value)
+						return nullptr;
+					std::vector<LLVMValueRef> values(
+						static_cast<std::size_t>(expected.array_length),
+						default_value
+					);
+					for (std::size_t index = 0; index + 1 < expression.arguments.size(); index += 2)
+					{
+						const Expr& key          = *expression.arguments[index];
+						const Expr& value        = *expression.arguments[index + 1];
+						auto        key_bounds   = ConstantBounds(key);
+						auto        value_bounds = ConstantBounds(value);
+						if (!key_bounds || !value_bounds || key_bounds->second >= values.size())
+							return nullptr;
+						for (std::uint64_t destination = key_bounds->first;
+						     destination <= key_bounds->second;
+						     ++destination)
+						{
+							const std::uint64_t source =
+								value.kind == Expr::Kind::Range
+									? value_bounds->first + destination - key_bounds->first
+									: value_bounds->first;
+							values[static_cast<std::size_t>(destination)] =
+								LLVM().LLVMConstInt(LowerType(*expected.element), source, false);
+						}
+					}
+					return LLVM().LLVMConstArray2(
+						LowerType(*expected.element),
+						values.data(),
+						values.size()
+					);
 				}
 				return nullptr;
+			}
+
+			std::optional<std::pair<std::uint64_t, std::uint64_t>> ConstantBounds(
+				const Expr& expression
+			) const
+			{
+				auto exact = [&](const Expr& value) -> std::optional<std::uint64_t>
+				{
+					const ExpressionInfo* info = m_semantics.Get(&value);
+					if (!info || !info->interval.known
+					    || info->interval.lower != info->interval.upper)
+						return std::nullopt;
+					return info->interval.lower;
+				};
+				if (expression.kind != Expr::Kind::Range)
+				{
+					auto value = exact(expression);
+					return value ? std::optional(std::pair{*value, *value}) : std::nullopt;
+				}
+				if (!expression.first || !expression.second)
+					return std::nullopt;
+				auto first = exact(*expression.first);
+				auto last  = exact(*expression.second);
+				if (!first || !last)
+					return std::nullopt;
+				return std::pair{*first, expression.text == ".." ? *last - 1 : *last};
 			}
 
 			void DeclareFunctions()
@@ -435,33 +520,44 @@ namespace Rhenium::Native
 					{
 						if (parameter.out)
 						{
-							parameters.push_back(LLVMPointerTypeInContext(m_context.get(), 0));
+							parameters.push_back(
+								LLVM().LLVMPointerTypeInContext(m_context.get(), 0)
+							);
 						}
 						else if (parameter.type.kind == Type::Kind::Slice)
 						{
-							parameters.push_back(LLVMPointerTypeInContext(m_context.get(), 0));
-							parameters.push_back(LLVMInt64TypeInContext(m_context.get()));
+							parameters.push_back(
+								LLVM().LLVMPointerTypeInContext(m_context.get(), 0)
+							);
+							parameters.push_back(LLVM().LLVMInt64TypeInContext(m_context.get()));
 						}
 						else
 						{
 							parameters.push_back(LowerType(parameter.type));
 						}
 					}
-					LLVMTypeRef function_type = LLVMFunctionType(
+					LLVMTypeRef function_type = LLVM().LLVMFunctionType(
 						LowerType(symbol.return_type),
 						parameters.data(),
 						parameters.size(),
 						false
 					);
-					LLVMValueRef value =
-						LLVMAddFunction(m_module.get(), function.name.c_str(), function_type);
+					LLVMValueRef value = LLVM().LLVMAddFunction(
+						m_module.get(),
+						function.name.c_str(),
+						function_type
+					);
 					m_functions.emplace(function.name, value);
 					m_function_types.emplace(function.name, function_type);
 					unsigned llvm_index = 0;
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
-						LLVMValueRef argument = LLVMGetParam(value, llvm_index);
-						LLVMSetValueName2(argument, parameter.name.c_str(), parameter.name.size());
+						LLVMValueRef argument = LLVM().LLVMGetParam(value, llvm_index);
+						LLVM().LLVMSetValueName2(
+							argument,
+							parameter.name.c_str(),
+							parameter.name.size()
+						);
 						if (parameter.noalias)
 							AddAttribute(value, llvm_index + 1, "noalias");
 						if (parameter.type.kind == Type::Kind::Slice && parameter.type.is_const)
@@ -469,9 +565,10 @@ namespace Rhenium::Native
 						++llvm_index;
 						if (parameter.type.kind == Type::Kind::Slice && !parameter.out)
 						{
-							LLVMValueRef      length      = LLVMGetParam(value, llvm_index);
+							LLVMValueRef      length      = LLVM().LLVMGetParam(value, llvm_index);
 							const std::string length_name = parameter.name + ".len";
-							LLVMSetValueName2(length, length_name.c_str(), length_name.size());
+							LLVM()
+								.LLVMSetValueName2(length, length_name.c_str(), length_name.size());
 							++llvm_index;
 						}
 					}
@@ -499,9 +596,12 @@ namespace Rhenium::Native
 					return;
 				m_current_symbol   = &symbol_it->second;
 				m_current_function = value_it->second;
-				m_entry_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "entry");
-				LLVMPositionBuilderAtEnd(m_builder.get(), m_entry_block);
+				m_entry_block      = LLVM().LLVMAppendBasicBlockInContext(
+                    m_context.get(),
+                    m_current_function,
+                    "entry"
+                );
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), m_entry_block);
 				m_scopes.clear();
 				m_break_targets.clear();
 				m_continue_targets.clear();
@@ -515,19 +615,20 @@ namespace Rhenium::Native
 					local.is_const = !parameter.out;
 					if (parameter.out)
 					{
-						local.address  = LLVMGetParam(m_current_function, llvm_index++);
+						local.address  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
 						local.is_const = false;
 					}
 					else if (parameter.type.kind == Type::Kind::Slice)
 					{
-						local.pointer = LLVMGetParam(m_current_function, llvm_index++);
-						local.length  = LLVMGetParam(m_current_function, llvm_index++);
+						local.pointer = LLVM().LLVMGetParam(m_current_function, llvm_index++);
+						local.length  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
 					}
 					else
 					{
-						LLVMValueRef argument = LLVMGetParam(m_current_function, llvm_index++);
-						local.address         = CreateAlloca(parameter.type, parameter.name);
-						LLVMBuildStore(m_builder.get(), argument, local.address);
+						LLVMValueRef argument =
+							LLVM().LLVMGetParam(m_current_function, llvm_index++);
+						local.address = CreateAlloca(parameter.type, parameter.name);
+						LLVM().LLVMBuildStore(m_builder.get(), argument, local.address);
 					}
 					m_scopes.back().emplace(parameter.name, local);
 				}
@@ -537,9 +638,9 @@ namespace Rhenium::Native
 				if (!IsTerminated(m_builder.get()))
 				{
 					if (m_current_symbol->return_type.kind == Type::Kind::Void)
-						LLVMBuildRetVoid(m_builder.get());
+						LLVM().LLVMBuildRetVoid(m_builder.get());
 					else
-						LLVMBuildUnreachable(m_builder.get());
+						LLVM().LLVMBuildUnreachable(m_builder.get());
 				}
 				PopScope();
 				m_current_symbol   = nullptr;
@@ -549,13 +650,13 @@ namespace Rhenium::Native
 
 			LLVMValueRef CreateAlloca(const Type& type, const std::string& name)
 			{
-				BuilderPtr   alloca_builder(LLVMCreateBuilderInContext(m_context.get()));
-				LLVMValueRef first = LLVMGetFirstInstruction(m_entry_block);
+				BuilderPtr   alloca_builder(LLVM().LLVMCreateBuilderInContext(m_context.get()));
+				LLVMValueRef first = LLVM().LLVMGetFirstInstruction(m_entry_block);
 				if (first)
-					LLVMPositionBuilderBefore(alloca_builder.get(), first);
+					LLVM().LLVMPositionBuilderBefore(alloca_builder.get(), first);
 				else
-					LLVMPositionBuilderAtEnd(alloca_builder.get(), m_entry_block);
-				return LLVMBuildAlloca(alloca_builder.get(), LowerType(type), name.c_str());
+					LLVM().LLVMPositionBuilderAtEnd(alloca_builder.get(), m_entry_block);
+				return LLVM().LLVMBuildAlloca(alloca_builder.get(), LowerType(type), name.c_str());
 			}
 
 			void EmitStatement(const Stmt& statement)
@@ -583,18 +684,16 @@ namespace Rhenium::Native
 							local.address  = CreateAlloca(type, statement.name);
 							if (statement.expression)
 							{
-								Value initializer = EmitExpression(*statement.expression);
-								if (initializer.value)
-									LLVMBuildStore(
-										m_builder.get(),
-										initializer.value,
-										local.address
-									);
+								Value        initializer = EmitExpression(*statement.expression);
+								LLVMValueRef value =
+									MaterializeValue(initializer, type, statement.expression->span);
+								if (value)
+									LLVM().LLVMBuildStore(m_builder.get(), value, local.address);
 							}
 							else
-								LLVMBuildStore(
+								LLVM().LLVMBuildStore(
 									m_builder.get(),
-									LLVMConstNull(LowerType(type)),
+									LLVM().LLVMConstNull(LowerType(type)),
 									local.address
 								);
 							m_scopes.back()[statement.name] = local;
@@ -606,16 +705,22 @@ namespace Rhenium::Native
 						break;
 					case Stmt::Kind::Assignment:
 						{
-							LLVMValueRef address = EmitAddress(*statement.condition);
-							Value        right   = EmitExpression(*statement.expression);
-							if (!address || !right.value)
+							LLVMValueRef          address = EmitAddress(*statement.condition);
+							Value                 right   = EmitExpression(*statement.expression);
+							const ExpressionInfo* target_info =
+								m_semantics.Get(statement.condition.get());
+							LLVMValueRef right_value = target_info ? MaterializeValue(
+																		 right,
+																		 target_info->type,
+																		 statement.expression->span
+																	 )
+							                                       : nullptr;
+							if (!address || !right_value || !target_info)
 								break;
-							LLVMValueRef value = right.value;
+							LLVMValueRef value = right_value;
 							if (statement.operation != "=")
 							{
-								const ExpressionInfo* target_info =
-									m_semantics.Get(statement.condition.get());
-								LLVMValueRef left = LLVMBuildLoad2(
+								LLVMValueRef left = LLVM().LLVMBuildLoad2(
 									m_builder.get(),
 									LowerType(target_info->type),
 									address,
@@ -629,7 +734,7 @@ namespace Rhenium::Native
 									"assign.value"
 								);
 							}
-							LLVMBuildStore(m_builder.get(), value, address);
+							LLVM().LLVMBuildStore(m_builder.get(), value, address);
 							break;
 						}
 					case Stmt::Kind::Return:
@@ -637,68 +742,100 @@ namespace Rhenium::Native
 						{
 							Value value = EmitExpression(*statement.expression);
 							if (value.value)
-								LLVMBuildRet(m_builder.get(), value.value);
+								LLVM().LLVMBuildRet(m_builder.get(), value.value);
 						}
 						else
-							LLVMBuildRetVoid(m_builder.get());
+							LLVM().LLVMBuildRetVoid(m_builder.get());
 						break;
 					case Stmt::Kind::If: EmitIf(statement); break;
 					case Stmt::Kind::While: EmitWhile(statement); break;
 					case Stmt::Kind::For: EmitFor(statement); break;
 					case Stmt::Kind::Guard: EmitGuard(statement); break;
+					case Stmt::Kind::Match: EmitMatch(statement); break;
 					case Stmt::Kind::Break:
 						if (!m_break_targets.empty())
-							LLVMBuildBr(m_builder.get(), m_break_targets.back());
+							LLVM().LLVMBuildBr(m_builder.get(), m_break_targets.back());
 						break;
 					case Stmt::Kind::Continue:
 						if (!m_continue_targets.empty())
-							LLVMBuildBr(m_builder.get(), m_continue_targets.back());
+							LLVM().LLVMBuildBr(m_builder.get(), m_continue_targets.back());
 						break;
 				}
 			}
 
+			LLVMValueRef MaterializeValue(
+				const Value&      value,
+				const Type&       expected,
+				const SourceSpan& span
+			)
+			{
+				if (value.value)
+					return value.value;
+				if (expected.kind == Type::Kind::Array && value.address)
+					return LLVM().LLVMBuildLoad2(
+						m_builder.get(),
+						LowerType(expected),
+						value.address,
+						"array.value"
+					);
+				AddError(span, "cannot materialize expression value for native lowering");
+				return nullptr;
+			}
+
 			void EmitIf(const Stmt& statement)
 			{
-				Value             condition = EmitExpression(*statement.condition);
-				LLVMBasicBlockRef then_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "if.then");
-				LLVMBasicBlockRef else_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "if.else");
-				LLVMBasicBlockRef merge_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "if.end");
-				LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
+				Value             condition  = EmitExpression(*statement.condition);
+				LLVMBasicBlockRef then_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"if.then"
+				);
+				LLVMBasicBlockRef else_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"if.else"
+				);
+				LLVMBasicBlockRef merge_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"if.end"
+				);
+				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
 				if (statement.then_branch)
 					EmitStatement(*statement.then_branch);
 				if (!IsTerminated(m_builder.get()))
-					LLVMBuildBr(m_builder.get(), merge_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), else_block);
+					LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), else_block);
 				if (statement.else_branch)
 					EmitStatement(*statement.else_branch);
 				if (!IsTerminated(m_builder.get()))
-					LLVMBuildBr(m_builder.get(), merge_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
+					LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
 			}
 
 			void EmitWhile(const Stmt& statement)
 			{
-				LLVMBasicBlockRef condition_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef condition_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"while.cond"
 				);
-				LLVMBasicBlockRef body_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef body_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"while.body"
 				);
-				LLVMBasicBlockRef end_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "while.end");
-				LLVMBuildBr(m_builder.get(), condition_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
+				LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"while.end"
+				);
+				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
 				Value condition = EmitExpression(*statement.condition);
-				LLVMBuildCondBr(m_builder.get(), condition.value, body_block, end_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
+				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, body_block, end_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
 				m_break_targets.push_back(end_block);
 				m_continue_targets.push_back(condition_block);
 				if (statement.then_branch)
@@ -706,8 +843,8 @@ namespace Rhenium::Native
 				m_continue_targets.pop_back();
 				m_break_targets.pop_back();
 				if (!IsTerminated(m_builder.get()))
-					LLVMBuildBr(m_builder.get(), condition_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 			}
 
 			void EmitFor(const Stmt& statement)
@@ -720,32 +857,44 @@ namespace Rhenium::Native
 				const Type   element_type = *sequence.type.element;
 				LLVMValueRef index_address =
 					CreateAlloca(Type::Integer(64, false, "usize"), statement.name + ".index");
-				LLVMBuildStore(
+				LLVM().LLVMBuildStore(
 					m_builder.get(),
-					LLVMConstInt(LLVMInt64TypeInContext(m_context.get()), 0, false),
+					LLVM().LLVMConstInt(LLVM().LLVMInt64TypeInContext(m_context.get()), 0, false),
 					index_address
 				);
-				LLVMBasicBlockRef condition_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "for.cond");
-				LLVMBasicBlockRef body_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "for.body");
-				LLVMBasicBlockRef latch_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "for.latch");
-				LLVMBasicBlockRef end_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "for.end");
-				LLVMBuildBr(m_builder.get(), condition_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
-				LLVMValueRef index = LLVMBuildLoad2(
+				LLVMBasicBlockRef condition_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"for.cond"
+				);
+				LLVMBasicBlockRef body_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"for.body"
+				);
+				LLVMBasicBlockRef latch_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"for.latch"
+				);
+				LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"for.end"
+				);
+				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
+				LLVMValueRef index = LLVM().LLVMBuildLoad2(
 					m_builder.get(),
-					LLVMInt64TypeInContext(m_context.get()),
+					LLVM().LLVMInt64TypeInContext(m_context.get()),
 					index_address,
 					"for.index"
 				);
 				LLVMValueRef test =
-					LLVMBuildICmp(m_builder.get(), LLVMIntULT, index, length, "for.test");
-				LLVMBuildCondBr(m_builder.get(), test, body_block, end_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
-				LLVMValueRef element_address = LLVMBuildGEP2(
+					LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntULT, index, length, "for.test");
+				LLVM().LLVMBuildCondBr(m_builder.get(), test, body_block, end_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
+				LLVMValueRef element_address = LLVM().LLVMBuildGEP2(
 					m_builder.get(),
 					LowerType(element_type),
 					pointer,
@@ -764,45 +913,128 @@ namespace Rhenium::Native
 				m_break_targets.pop_back();
 				PopScope();
 				if (!IsTerminated(m_builder.get()))
-					LLVMBuildBr(m_builder.get(), latch_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), latch_block);
-				LLVMValueRef old_index = LLVMBuildLoad2(
+					LLVM().LLVMBuildBr(m_builder.get(), latch_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), latch_block);
+				LLVMValueRef old_index = LLVM().LLVMBuildLoad2(
 					m_builder.get(),
-					LLVMInt64TypeInContext(m_context.get()),
+					LLVM().LLVMInt64TypeInContext(m_context.get()),
 					index_address,
 					"for.old"
 				);
-				LLVMValueRef next = LLVMBuildAdd(
+				LLVMValueRef next = LLVM().LLVMBuildAdd(
 					m_builder.get(),
 					old_index,
-					LLVMConstInt(LLVMInt64TypeInContext(m_context.get()), 1, false),
+					LLVM().LLVMConstInt(LLVM().LLVMInt64TypeInContext(m_context.get()), 1, false),
 					"for.next"
 				);
-				LLVMBuildStore(m_builder.get(), next, index_address);
-				LLVMBuildBr(m_builder.get(), condition_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+				LLVM().LLVMBuildStore(m_builder.get(), next, index_address);
+				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 			}
 
 			void EmitGuard(const Stmt& statement)
 			{
 				Value             condition  = EmitExpression(*statement.condition);
-				LLVMBasicBlockRef pass_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef pass_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"guard.pass"
 				);
-				LLVMBasicBlockRef fail_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef fail_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"guard.fail"
 				);
-				LLVMBuildCondBr(m_builder.get(), condition.value, pass_block, fail_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), fail_block);
+				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, pass_block, fail_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), fail_block);
 				if (statement.else_branch)
 					EmitStatement(*statement.else_branch);
 				if (!IsTerminated(m_builder.get()))
-					LLVMBuildUnreachable(m_builder.get());
-				LLVMPositionBuilderAtEnd(m_builder.get(), pass_block);
+					LLVM().LLVMBuildUnreachable(m_builder.get());
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), pass_block);
+			}
+
+			void EmitMatch(const Stmt& statement)
+			{
+				Value             subject   = EmitExpression(*statement.expression);
+				LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"match.end"
+				);
+				bool has_live_arm = false;
+				for (std::size_t index = 0; index < statement.arms.size(); ++index)
+				{
+					LLVMBasicBlockRef arm_block = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(),
+						m_current_function,
+						"match.arm"
+					);
+					const Expr*       pattern    = index < statement.patterns.size()
+					                                 ? statement.patterns[index].get()
+					                                 : nullptr;
+					LLVMBasicBlockRef next_block = nullptr;
+					if (pattern == nullptr)
+						LLVM().LLVMBuildBr(m_builder.get(), arm_block);
+					else
+					{
+						next_block = LLVM().LLVMAppendBasicBlockInContext(
+							m_context.get(),
+							m_current_function,
+							"match.next"
+						);
+						LLVMValueRef condition = nullptr;
+						if (pattern->kind == Expr::Kind::Range && pattern->first && pattern->second)
+						{
+							LLVMValueRef lower    = EmitConstant(*pattern->first, subject.type);
+							LLVMValueRef upper    = EmitConstant(*pattern->second, subject.type);
+							LLVMValueRef at_least = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								subject.type.is_signed ? LLVMIntSGE : LLVMIntUGE,
+								subject.value,
+								lower,
+								"match.lower"
+							);
+							LLVMValueRef below = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								pattern->text == ".."
+									? (subject.type.is_signed ? LLVMIntSLT : LLVMIntULT)
+									: (subject.type.is_signed ? LLVMIntSLE : LLVMIntULE),
+								subject.value,
+								upper,
+								"match.upper"
+							);
+							condition =
+								LLVM()
+									.LLVMBuildAnd(m_builder.get(), at_least, below, "match.range");
+						}
+						else
+							condition = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntEQ,
+								subject.value,
+								EmitConstant(*pattern, subject.type),
+								"match.equal"
+							);
+						LLVM().LLVMBuildCondBr(m_builder.get(), condition, arm_block, next_block);
+					}
+
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), arm_block);
+					EmitStatement(*statement.arms[index]);
+					if (!IsTerminated(m_builder.get()))
+					{
+						has_live_arm = true;
+						LLVM().LLVMBuildBr(m_builder.get(), end_block);
+					}
+					if (next_block == nullptr)
+						break;
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), next_block);
+				}
+				if (!IsTerminated(m_builder.get()))
+					LLVM().LLVMBuildUnreachable(m_builder.get());
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+				if (!has_live_arm)
+					LLVM().LLVMBuildUnreachable(m_builder.get());
 			}
 
 			Value EmitExpression(const Expr& expression)
@@ -813,15 +1045,15 @@ namespace Rhenium::Native
 				switch (expression.kind)
 				{
 					case Expr::Kind::Integer:
-						result.value = LLVMConstInt(
+						result.value = LLVM().LLVMConstInt(
 							LowerType(result.type),
 							ParseIntegerValue(expression.text),
 							false
 						);
 						break;
 					case Expr::Kind::Bool:
-						result.value = LLVMConstInt(
-							LLVMInt1TypeInContext(m_context.get()),
+						result.value = LLVM().LLVMConstInt(
+							LLVM().LLVMInt1TypeInContext(m_context.get()),
 							expression.bool_value ? 1 : 0,
 							false
 						);
@@ -831,7 +1063,7 @@ namespace Rhenium::Native
 							std::vector<std::uint8_t> bytes = DecodeBytes(
 								"b\"" + expression.text.substr(2, expression.text.size() - 3) + "\""
 							);
-							result.value = LLVMConstInt(
+							result.value = LLVM().LLVMConstInt(
 								LowerType(result.type),
 								bytes.empty() ? 0 : bytes.front(),
 								false
@@ -854,7 +1086,7 @@ namespace Rhenium::Native
 							{
 								Value pointer  = EmitExpression(*expression.first);
 								result.address = pointer.value;
-								result.value   = LLVMBuildLoad2(
+								result.value   = LLVM().LLVMBuildLoad2(
                                     m_builder.get(),
                                     LowerType(result.type),
                                     result.address,
@@ -864,12 +1096,14 @@ namespace Rhenium::Native
 							}
 							Value operand = EmitExpression(*expression.first);
 							if (expression.text == "!")
-								result.value = LLVMBuildNot(m_builder.get(), operand.value, "not");
+								result.value =
+									LLVM().LLVMBuildNot(m_builder.get(), operand.value, "not");
 							else if (expression.text == "~")
 								result.value =
-									LLVMBuildNot(m_builder.get(), operand.value, "bitnot");
+									LLVM().LLVMBuildNot(m_builder.get(), operand.value, "bitnot");
 							else if (expression.text == "-")
-								result.value = LLVMBuildNeg(m_builder.get(), operand.value, "neg");
+								result.value =
+									LLVM().LLVMBuildNeg(m_builder.get(), operand.value, "neg");
 							else
 								result.value = operand.value;
 							break;
@@ -883,7 +1117,7 @@ namespace Rhenium::Native
 							    && expression.first->text == "bits")
 								return EmitBits(expression, result.type);
 							result.address = EmitAddress(expression);
-							result.value   = LLVMBuildLoad2(
+							result.value   = LLVM().LLVMBuildLoad2(
                                 m_builder.get(),
                                 LowerType(result.type),
                                 result.address,
@@ -892,6 +1126,9 @@ namespace Rhenium::Native
 							break;
 						}
 					case Expr::Kind::Range: break;
+					case Expr::Kind::Lut:
+						result.value = EmitConstant(expression, result.type);
+						break;
 				}
 				return result;
 			}
@@ -911,15 +1148,15 @@ namespace Rhenium::Native
 					}
 					else if (type.kind == Type::Kind::Array)
 					{
-						result.length = LLVMConstInt(
-							LLVMInt64TypeInContext(m_context.get()),
+						result.length = LLVM().LLVMConstInt(
+							LLVM().LLVMInt64TypeInContext(m_context.get()),
 							type.array_length,
 							false
 						);
 					}
 					else if (local->address)
 					{
-						result.value = LLVMBuildLoad2(
+						result.value = LLVM().LLVMBuildLoad2(
 							m_builder.get(),
 							LowerType(type),
 							local->address,
@@ -933,13 +1170,13 @@ namespace Rhenium::Native
 				{
 					result.address = global->second;
 					if (type.kind == Type::Kind::Array)
-						result.length = LLVMConstInt(
-							LLVMInt64TypeInContext(m_context.get()),
+						result.length = LLVM().LLVMConstInt(
+							LLVM().LLVMInt64TypeInContext(m_context.get()),
 							type.array_length,
 							false
 						);
 					else
-						result.value = LLVMBuildLoad2(
+						result.value = LLVM().LLVMBuildLoad2(
 							m_builder.get(),
 							LowerType(type),
 							result.address,
@@ -958,7 +1195,8 @@ namespace Rhenium::Native
 				    && info->interval.known && expression.text != "len"
 				    && expression.text != "bits")
 				{
-					result.value = LLVMConstInt(LowerType(type), info->interval.lower, false);
+					result.value =
+						LLVM().LLVMConstInt(LowerType(type), info->interval.lower, false);
 					return result;
 				}
 				if (expression.text == "len")
@@ -974,25 +1212,30 @@ namespace Rhenium::Native
 
 			Value EmitString(const Expr& expression, const Type& type)
 			{
-				const std::vector<std::uint8_t> bytes     = DecodeBytes(expression.text);
-				LLVMTypeRef                     byte_type = LLVMInt8TypeInContext(m_context.get());
-				std::vector<LLVMValueRef>       values;
+				const std::vector<std::uint8_t> bytes = DecodeBytes(expression.text);
+				LLVMTypeRef               byte_type = LLVM().LLVMInt8TypeInContext(m_context.get());
+				std::vector<LLVMValueRef> values;
 				values.reserve(bytes.size());
 				for (std::uint8_t byte: bytes)
-					values.push_back(LLVMConstInt(byte_type, byte, false));
-				LLVMTypeRef  array_type  = LLVMArrayType2(byte_type, values.size());
-				LLVMValueRef initializer = LLVMConstArray2(byte_type, values.data(), values.size());
-				const std::string name   = ".rhenium.bytes." + std::to_string(m_string_counter++);
-				LLVMValueRef      global = LLVMAddGlobal(m_module.get(), array_type, name.c_str());
-				LLVMSetInitializer(global, initializer);
-				LLVMSetGlobalConstant(global, 1);
-				LLVMSetLinkage(global, LLVMPrivateLinkage);
-				LLVMSetUnnamedAddress(global, LLVMGlobalUnnamedAddr);
+					values.push_back(LLVM().LLVMConstInt(byte_type, byte, false));
+				LLVMTypeRef  array_type = LLVM().LLVMArrayType2(byte_type, values.size());
+				LLVMValueRef initializer =
+					LLVM().LLVMConstArray2(byte_type, values.data(), values.size());
+				const std::string name = ".rhenium.bytes." + std::to_string(m_string_counter++);
+				LLVMValueRef      global =
+					LLVM().LLVMAddGlobal(m_module.get(), array_type, name.c_str());
+				LLVM().LLVMSetInitializer(global, initializer);
+				LLVM().LLVMSetGlobalConstant(global, 1);
+				LLVM().LLVMSetLinkage(global, LLVMPrivateLinkage);
+				LLVM().LLVMSetUnnamedAddress(global, LLVMGlobalUnnamedAddr);
 				Value result;
 				result.type    = type;
 				result.address = global;
-				result.length =
-					LLVMConstInt(LLVMInt64TypeInContext(m_context.get()), values.size(), false);
+				result.length  = LLVM().LLVMConstInt(
+                    LLVM().LLVMInt64TypeInContext(m_context.get()),
+                    values.size(),
+                    false
+                );
 				return result;
 			}
 
@@ -1005,13 +1248,23 @@ namespace Rhenium::Native
 				Value result;
 				result.type = type;
 				if (expression.text == "==")
-					result.value =
-						LLVMBuildICmp(m_builder.get(), LLVMIntEQ, left.value, right.value, "eq");
+					result.value = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntEQ,
+						left.value,
+						right.value,
+						"eq"
+					);
 				else if (expression.text == "!=")
-					result.value =
-						LLVMBuildICmp(m_builder.get(), LLVMIntNE, left.value, right.value, "ne");
+					result.value = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntNE,
+						left.value,
+						right.value,
+						"ne"
+					);
 				else if (expression.text == "<")
-					result.value = LLVMBuildICmp(
+					result.value = LLVM().LLVMBuildICmp(
 						m_builder.get(),
 						left.type.is_signed ? LLVMIntSLT : LLVMIntULT,
 						left.value,
@@ -1019,7 +1272,7 @@ namespace Rhenium::Native
 						"lt"
 					);
 				else if (expression.text == "<=")
-					result.value = LLVMBuildICmp(
+					result.value = LLVM().LLVMBuildICmp(
 						m_builder.get(),
 						left.type.is_signed ? LLVMIntSLE : LLVMIntULE,
 						left.value,
@@ -1027,7 +1280,7 @@ namespace Rhenium::Native
 						"le"
 					);
 				else if (expression.text == ">")
-					result.value = LLVMBuildICmp(
+					result.value = LLVM().LLVMBuildICmp(
 						m_builder.get(),
 						left.type.is_signed ? LLVMIntSGT : LLVMIntUGT,
 						left.value,
@@ -1035,7 +1288,7 @@ namespace Rhenium::Native
 						"gt"
 					);
 				else if (expression.text == ">=")
-					result.value = LLVMBuildICmp(
+					result.value = LLVM().LLVMBuildICmp(
 						m_builder.get(),
 						left.type.is_signed ? LLVMIntSGE : LLVMIntUGE,
 						left.value,
@@ -1062,133 +1315,146 @@ namespace Rhenium::Native
 			)
 			{
 				if (operation == "+")
-					return LLVMBuildAdd(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildAdd(m_builder.get(), left, right, name);
 				if (operation == "-")
-					return LLVMBuildSub(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildSub(m_builder.get(), left, right, name);
 				if (operation == "*")
-					return LLVMBuildMul(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildMul(m_builder.get(), left, right, name);
 				if (operation == "/")
 				{
 					if (!type.is_signed)
-						return LLVMBuildUDiv(m_builder.get(), left, right, name);
+						return LLVM().LLVMBuildUDiv(m_builder.get(), left, right, name);
 					LLVMTypeRef wide_type =
-						LLVMIntTypeInContext(m_context.get(), type.bit_width + 1);
+						LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width + 1);
 					LLVMValueRef wide_left =
-						LLVMBuildSExt(m_builder.get(), left, wide_type, "sdiv.left");
+						LLVM().LLVMBuildSExt(m_builder.get(), left, wide_type, "sdiv.left");
 					LLVMValueRef wide_right =
-						LLVMBuildSExt(m_builder.get(), right, wide_type, "sdiv.right");
+						LLVM().LLVMBuildSExt(m_builder.get(), right, wide_type, "sdiv.right");
 					LLVMValueRef quotient =
-						LLVMBuildSDiv(m_builder.get(), wide_left, wide_right, "sdiv.wide");
-					return LLVMBuildTrunc(m_builder.get(), quotient, LowerType(type), name);
+						LLVM().LLVMBuildSDiv(m_builder.get(), wide_left, wide_right, "sdiv.wide");
+					return LLVM().LLVMBuildTrunc(m_builder.get(), quotient, LowerType(type), name);
 				}
 				if (operation == "%")
 				{
 					if (!type.is_signed)
-						return LLVMBuildURem(m_builder.get(), left, right, name);
+						return LLVM().LLVMBuildURem(m_builder.get(), left, right, name);
 					LLVMTypeRef wide_type =
-						LLVMIntTypeInContext(m_context.get(), type.bit_width + 1);
+						LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width + 1);
 					LLVMValueRef wide_left =
-						LLVMBuildSExt(m_builder.get(), left, wide_type, "srem.left");
+						LLVM().LLVMBuildSExt(m_builder.get(), left, wide_type, "srem.left");
 					LLVMValueRef wide_right =
-						LLVMBuildSExt(m_builder.get(), right, wide_type, "srem.right");
+						LLVM().LLVMBuildSExt(m_builder.get(), right, wide_type, "srem.right");
 					LLVMValueRef remainder =
-						LLVMBuildSRem(m_builder.get(), wide_left, wide_right, "srem.wide");
-					return LLVMBuildTrunc(m_builder.get(), remainder, LowerType(type), name);
+						LLVM().LLVMBuildSRem(m_builder.get(), wide_left, wide_right, "srem.wide");
+					return LLVM().LLVMBuildTrunc(m_builder.get(), remainder, LowerType(type), name);
 				}
 				if (operation == "&")
-					return LLVMBuildAnd(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildAnd(m_builder.get(), left, right, name);
 				if (operation == "|")
-					return LLVMBuildOr(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildOr(m_builder.get(), left, right, name);
 				if (operation == "^")
-					return LLVMBuildXor(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildXor(m_builder.get(), left, right, name);
 				if (operation == "<<")
 				{
-					if (LLVMTypeOf(right) != LowerType(type))
-						right = LLVMBuildIntCast2(
+					if (LLVM().LLVMTypeOf(right) != LowerType(type))
+						right = LLVM().LLVMBuildIntCast2(
 							m_builder.get(),
 							right,
 							LowerType(type),
 							false,
 							"shift.amount"
 						);
-					return LLVMBuildShl(m_builder.get(), left, right, name);
+					return LLVM().LLVMBuildShl(m_builder.get(), left, right, name);
 				}
 				if (operation == ">>")
 				{
-					if (LLVMTypeOf(right) != LowerType(type))
-						right = LLVMBuildIntCast2(
+					if (LLVM().LLVMTypeOf(right) != LowerType(type))
+						right = LLVM().LLVMBuildIntCast2(
 							m_builder.get(),
 							right,
 							LowerType(type),
 							false,
 							"shift.amount"
 						);
-					return type.is_signed ? LLVMBuildAShr(m_builder.get(), left, right, name)
-					                      : LLVMBuildLShr(m_builder.get(), left, right, name);
+					return type.is_signed
+					         ? LLVM().LLVMBuildAShr(m_builder.get(), left, right, name)
+					         : LLVM().LLVMBuildLShr(m_builder.get(), left, right, name);
 				}
 				return nullptr;
 			}
 
 			Value EmitShortCircuit(const Expr& expression)
 			{
-				Value             left   = EmitExpression(*expression.first);
-				LLVMBasicBlockRef origin = LLVMGetInsertBlock(m_builder.get());
-				LLVMBasicBlockRef rhs_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "logic.rhs");
-				LLVMBasicBlockRef merge_block =
-					LLVMAppendBasicBlockInContext(m_context.get(), m_current_function, "logic.end");
+				Value             left      = EmitExpression(*expression.first);
+				LLVMBasicBlockRef origin    = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVMBasicBlockRef rhs_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"logic.rhs"
+				);
+				LLVMBasicBlockRef merge_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"logic.end"
+				);
 				const bool is_and = expression.text == "&&";
 				if (is_and)
-					LLVMBuildCondBr(m_builder.get(), left.value, rhs_block, merge_block);
+					LLVM().LLVMBuildCondBr(m_builder.get(), left.value, rhs_block, merge_block);
 				else
-					LLVMBuildCondBr(m_builder.get(), left.value, merge_block, rhs_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), rhs_block);
+					LLVM().LLVMBuildCondBr(m_builder.get(), left.value, merge_block, rhs_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), rhs_block);
 				Value             right   = EmitExpression(*expression.second);
-				LLVMBasicBlockRef rhs_end = LLVMGetInsertBlock(m_builder.get());
-				LLVMBuildBr(m_builder.get(), merge_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
-				LLVMValueRef phi =
-					LLVMBuildPhi(m_builder.get(), LLVMInt1TypeInContext(m_context.get()), "logic");
-				LLVMValueRef shortcut =
-					LLVMConstInt(LLVMInt1TypeInContext(m_context.get()), is_and ? 0 : 1, false);
+				LLVMBasicBlockRef rhs_end = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
+				LLVMValueRef phi = LLVM().LLVMBuildPhi(
+					m_builder.get(),
+					LLVM().LLVMInt1TypeInContext(m_context.get()),
+					"logic"
+				);
+				LLVMValueRef shortcut = LLVM().LLVMConstInt(
+					LLVM().LLVMInt1TypeInContext(m_context.get()),
+					is_and ? 0 : 1,
+					false
+				);
 				LLVMValueRef      values[] = {shortcut, right.value};
 				LLVMBasicBlockRef blocks[] = {origin, rhs_end};
-				LLVMAddIncoming(phi, values, blocks, 2);
+				LLVM().LLVMAddIncoming(phi, values, blocks, 2);
 				return Value{Type::Bool(), phi, nullptr, nullptr};
 			}
 
 			Value EmitConditional(const Expr& expression, const Type& type)
 			{
 				Value             condition  = EmitExpression(*expression.first);
-				LLVMBasicBlockRef then_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef then_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"select.then"
 				);
-				LLVMBasicBlockRef else_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef else_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"select.else"
 				);
-				LLVMBasicBlockRef merge_block = LLVMAppendBasicBlockInContext(
+				LLVMBasicBlockRef merge_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
 					"select.end"
 				);
-				LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
+				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
 				Value             then_value = EmitExpression(*expression.second);
-				LLVMBasicBlockRef then_end   = LLVMGetInsertBlock(m_builder.get());
-				LLVMBuildBr(m_builder.get(), merge_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), else_block);
+				LLVMBasicBlockRef then_end   = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), else_block);
 				Value             else_value = EmitExpression(*expression.third);
-				LLVMBasicBlockRef else_end   = LLVMGetInsertBlock(m_builder.get());
-				LLVMBuildBr(m_builder.get(), merge_block);
-				LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
-				LLVMValueRef      phi = LLVMBuildPhi(m_builder.get(), LowerType(type), "select");
-				LLVMValueRef      values[] = {then_value.value, else_value.value};
+				LLVMBasicBlockRef else_end   = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
+				LLVMValueRef phi = LLVM().LLVMBuildPhi(m_builder.get(), LowerType(type), "select");
+				LLVMValueRef values[]      = {then_value.value, else_value.value};
 				LLVMBasicBlockRef blocks[] = {then_end, else_end};
-				LLVMAddIncoming(phi, values, blocks, 2);
+				LLVM().LLVMAddIncoming(phi, values, blocks, 2);
 				return Value{type, phi, nullptr, nullptr};
 			}
 
@@ -1202,17 +1468,17 @@ namespace Rhenium::Native
 					Value source = EmitExpression(*expression.arguments.front());
 					if (type == Type::Bool() && source.type != Type::Bool())
 					{
-						result.value = LLVMBuildICmp(
+						result.value = LLVM().LLVMBuildICmp(
 							m_builder.get(),
 							LLVMIntNE,
 							source.value,
-							LLVMConstNull(LowerType(source.type)),
+							LLVM().LLVMConstNull(LowerType(source.type)),
 							"to.bool"
 						);
 					}
 					else if (source.type == Type::Bool() && type != Type::Bool())
 					{
-						result.value = LLVMBuildZExt(
+						result.value = LLVM().LLVMBuildZExt(
 							m_builder.get(),
 							source.value,
 							LowerType(type),
@@ -1221,7 +1487,7 @@ namespace Rhenium::Native
 					}
 					else
 					{
-						result.value = LLVMBuildIntCast2(
+						result.value = LLVM().LLVMBuildIntCast2(
 							m_builder.get(),
 							source.value,
 							LowerType(type),
@@ -1251,7 +1517,7 @@ namespace Rhenium::Native
 						arguments.push_back(EmitExpression(*expression.arguments[index]).value);
 					}
 				}
-				result.value = LLVMBuildCall2(
+				result.value = LLVM().LLVMBuildCall2(
 					m_builder.get(),
 					m_function_types.at(name),
 					m_functions.at(name),
@@ -1269,15 +1535,16 @@ namespace Rhenium::Native
 				const std::uint64_t begin   = ParseIntegerValue(range.first->text);
 				LLVMValueRef        shifted = source.value;
 				if (begin != 0)
-					shifted = LLVMBuildLShr(
+					shifted = LLVM().LLVMBuildLShr(
 						m_builder.get(),
 						source.value,
-						LLVMConstInt(LowerType(source.type), begin, false),
+						LLVM().LLVMConstInt(LowerType(source.type), begin, false),
 						"bits.shift"
 					);
 				Value result;
-				result.type  = type;
-				result.value = LLVMBuildTrunc(m_builder.get(), shifted, LowerType(type), "bits");
+				result.type = type;
+				result.value =
+					LLVM().LLVMBuildTrunc(m_builder.get(), shifted, LowerType(type), "bits");
 				return result;
 			}
 
@@ -1300,10 +1567,11 @@ namespace Rhenium::Native
 				if (!sequence.type.element)
 					return nullptr;
 				LLVMValueRef index_value = index.value;
-				LLVMTypeRef  usize_type  = LLVMInt64TypeInContext(m_context.get());
-				if (index_value && LLVMGetTypeKind(LLVMTypeOf(index_value)) == LLVMIntegerTypeKind
-				    && LLVMGetIntTypeWidth(LLVMTypeOf(index_value)) != 64)
-					index_value = LLVMBuildIntCast2(
+				LLVMTypeRef  usize_type  = LLVM().LLVMInt64TypeInContext(m_context.get());
+				if (index_value
+				    && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(index_value)) == LLVMIntegerTypeKind
+				    && LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(index_value)) != 64)
+					index_value = LLVM().LLVMBuildIntCast2(
 						m_builder.get(),
 						index_value,
 						usize_type,
@@ -1312,10 +1580,13 @@ namespace Rhenium::Native
 					);
 				if (sequence.type.kind == Type::Kind::Array)
 				{
-					LLVMValueRef zero =
-						LLVMConstInt(LLVMInt64TypeInContext(m_context.get()), 0, false);
+					LLVMValueRef zero = LLVM().LLVMConstInt(
+						LLVM().LLVMInt64TypeInContext(m_context.get()),
+						0,
+						false
+					);
 					LLVMValueRef indices[] = {zero, index_value};
-					return LLVMBuildGEP2(
+					return LLVM().LLVMBuildGEP2(
 						m_builder.get(),
 						LowerType(sequence.type),
 						sequence.address,
@@ -1325,7 +1596,7 @@ namespace Rhenium::Native
 					);
 				}
 				LLVMValueRef pointer = SequencePointer(sequence);
-				return LLVMBuildGEP2(
+				return LLVM().LLVMBuildGEP2(
 					m_builder.get(),
 					LowerType(*sequence.type.element),
 					pointer,
@@ -1342,10 +1613,13 @@ namespace Rhenium::Native
 					return sequence.value;
 				if (sequence.type.kind == Type::Kind::Array && sequence.address)
 				{
-					LLVMValueRef zero =
-						LLVMConstInt(LLVMInt64TypeInContext(m_context.get()), 0, false);
+					LLVMValueRef zero = LLVM().LLVMConstInt(
+						LLVM().LLVMInt64TypeInContext(m_context.get()),
+						0,
+						false
+					);
 					LLVMValueRef indices[] = {zero, zero};
-					return LLVMBuildGEP2(
+					return LLVM().LLVMBuildGEP2(
 						m_builder.get(),
 						LowerType(sequence.type),
 						sequence.address,
@@ -1360,8 +1634,8 @@ namespace Rhenium::Native
 			LLVMValueRef SequenceLength(const Value& sequence) const
 			{
 				if (sequence.type.kind == Type::Kind::Array)
-					return LLVMConstInt(
-						LLVMInt64TypeInContext(m_context.get()),
+					return LLVM().LLVMConstInt(
+						LLVM().LLVMInt64TypeInContext(m_context.get()),
 						sequence.type.array_length,
 						false
 					);
@@ -1370,38 +1644,8 @@ namespace Rhenium::Native
 
 			Type ResolveStatementType(const Stmt& statement) const
 			{
-				if (statement.expression)
-				{
-					const ExpressionInfo* value = m_semantics.Get(statement.expression.get());
-					if (value && value->type.kind != Type::Kind::UntypedInteger)
-						return value->type;
-				}
-				if (statement.type.kind == TypeSyntax::Kind::Named)
-				{
-					if (statement.type.name == "bool")
-						return Type::Bool();
-					if (statement.type.name == "usize")
-						return Type::Integer(64, false, "usize");
-					if (statement.type.name == "isize")
-						return Type::Integer(64, true, "isize");
-					const auto enumeration = m_semantics.enums.find(statement.type.name);
-					if (enumeration != m_semantics.enums.end())
-						return enumeration->second.type;
-					if (statement.type.name.size() > 1)
-					{
-						try
-						{
-							return Type::Integer(
-								std::stoul(statement.type.name.substr(1)),
-								statement.type.name[0] == 'i',
-								statement.type.name
-							);
-						}
-						catch (...)
-						{}
-					}
-				}
-				return Type::Error();
+				const auto found = m_semantics.statement_types.find(&statement);
+				return found == m_semantics.statement_types.end() ? Type::Error() : found->second;
 			}
 
 			void PushScope() { m_scopes.emplace_back(); }
@@ -1465,6 +1709,21 @@ namespace Rhenium::Native
 		const std::optional<std::string>& object_path
 	)
 	{
+		std::string llvm_error;
+		if (!LLVM().EnsureLoaded(llvm_error))
+		{
+			LLVMCodegenResult result;
+			result.diagnostics.push_back(
+				Diagnostic{
+					DiagnosticSeverity::Error,
+					DiagnosticPhase::CodeGenerator,
+					SourceSpan{},
+					"failed to load LLVM",
+					std::move(llvm_error),
+				}
+			);
+			return result;
+		}
 		return Backend(module, semantics, options).Run(object_path);
 	}
 }  // namespace Rhenium::Native

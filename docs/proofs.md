@@ -1,0 +1,131 @@
+# Type checking and proof analysis
+
+Rhenium has two cooperating semantic passes with separate diagnostics and
+separate responsibilities.
+
+## Type checker
+
+The type checker resolves declarations and answers structural questions:
+
+- what declaration does a name denote?
+- what exact signedness and width does an expression have?
+- is an expression an lvalue, and may it be mutated?
+- do call arguments have the declared shapes and qualifiers?
+- do all reachable function paths return the declared type?
+- is an array, slice, pointer, enum, or bit projection used legally?
+
+It never widens `u8` to `u32`, equates `bool` with `u1`, or treats an enum as its
+underlying integer. An ideal unsuffixed literal may acquire a contextual type
+only when its value fits.
+
+Semantic facts are recorded in `SemanticModel`, including a `Type`, constant
+interval, and lvalue/mutability flags for each expression. Function, global,
+and enum tables are built before bodies are checked, so recursion and forward
+calls have stable symbols.
+
+## Prover
+
+The prover consumes the typed AST. Its abstract state currently tracks:
+
+- inclusive unsigned intervals for scalar paths;
+- exact constants from literals and enum cases;
+- `index < slice.len` relations;
+- minimum known lengths;
+- facts introduced by contracts, conditions, and successful guards;
+- basic arithmetic interval propagation.
+
+It creates obligations for indexing, division/remainder, shifts, contract
+calls, and narrowing conversions. Diagnostics say “proof” rather than “type”
+so users know whether to change a declaration or establish a fact.
+
+Single-return, call-free helper functions have a checked proof summary. This
+lets contracts use arithmetic helpers such as `encoded_len(source.len)` without
+executing them at runtime; the helper's own `requires` clauses must also be
+proved before its summary is used.
+
+```text
+type error: integer operator requires operands of the same exact type
+proof error: cannot establish that this index is in bounds
+proof error: cannot establish that divisor is nonzero
+contract error: cannot establish contract for call to `encode`
+```
+
+## Contracts
+
+Each `requires` expression is checked as bool. It is assumed at function entry
+and substituted at call sites:
+
+```rhenium
+u8 first(const u8[] input)
+requires input.len > 0
+{
+    return input[0usize];
+}
+```
+
+The proof discharges the index without generating code inside `first`.
+Call-site failure is a diagnostic, not an implicit conditional branch.
+
+## Branches and guards
+
+An `if` refines its true and false paths. At a join, intervals are conservatively
+widened to cover both live paths and relations survive only when both paths
+establish them. When one arm terminates, facts from the remaining arm flow
+directly onward. A `guard` requires a terminating failure block and carries its
+condition into all following statements:
+
+```rhenium
+guard position < input.len else {
+    return ParseError.end_of_input;
+}
+return input[position];
+```
+
+## Loops
+
+Range-`for` knows the element type and length-driven induction structure.
+Canonical counter loops receive interval refinement from their condition.
+An `invariant` supplies an induction fact:
+
+```rhenium
+while (cursor <= input.len)
+invariant cursor <= input.len
+{
+    // ...
+}
+```
+
+The prover first checks the invariant at loop entry. It then forgets values
+assigned by the loop, assumes the invariant and loop condition for an arbitrary
+iteration, and proves the invariant again on the back edge. It is not emitted
+as an assertion.
+
+## Strictness
+
+The language requires every safe-language obligation to be proved. There is no
+relaxed emission mode: unresolved obligations are compiler errors and
+`Compiler::Compile` stops before LLVM. `LLVMCodeGenerator` separately requires
+`type_checked`, `proof_checked`, and `proof_complete`, preventing an embedding
+from bypassing the frontend gate. The legacy `--strict-proofs` option is
+accepted but does not weaken or strengthen this rule.
+
+An editor may present an incomplete obligation as a provisional diagnostic
+while a file is being typed. That affects presentation only; it never grants
+permission to emit IR or an object.
+
+## No general borrow checker
+
+Aliasing is not inferred. `noalias` is a programmer promise. A focused escape
+analysis will reject direct views into dead automatic storage; it will not
+impose affine types, lifetime parameters, or Rust-style mutation rules on
+ordinary slices. Until pointer provenance and lifetime analysis exists, raw
+address-of, dereference, and pointer indexing remain outside the proved subset
+and cannot reach LLVM through the safe compiler path.
+
+## Current limitations
+
+The first prover is intentionally small and auditable. It does not yet solve
+nonlinear symbolic arithmetic, arbitrary signed intervals, disjunction-heavy
+loop invariants, or general interprocedural alias facts. Failure to solve is a
+compile error, never permission to insert a hidden runtime check or unchecked
+LLVM memory operation.

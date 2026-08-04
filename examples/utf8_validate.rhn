@@ -1,0 +1,48 @@
+module examples.utf8_validate;
+
+bool is_continuation(u8 byte) {
+    return (byte & 0xc0u8) == 0x80u8;
+}
+
+bool valid_utf8(const u8[] input)
+requires input.len <= usize.max - 4usize
+{
+    var usize index = 0usize;
+
+    while (index < input.len) {
+        const u8 first = input[index];
+        if (first < 0x80u8) {
+            index += 1usize;
+        } else if ((first & 0xe0u8) == 0xc0u8) {
+            if (index + 1usize >= input.len || !is_continuation(input[index + 1usize])) {
+                return false;
+            }
+            index += 2usize;
+        } else if ((first & 0xf0u8) == 0xe0u8) {
+            if (index + 2usize >= input.len
+                || !is_continuation(input[index + 1usize])
+                || !is_continuation(input[index + 2usize])) {
+                return false;
+            }
+            index += 3usize;
+        } else if ((first & 0xf8u8) == 0xf0u8) {
+            if (index + 3usize >= input.len
+                || !is_continuation(input[index + 1usize])
+                || !is_continuation(input[index + 2usize])
+                || !is_continuation(input[index + 3usize])) {
+                return false;
+            }
+            index += 4usize;
+        } else {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+const u8[11] sample = b"Rhenium \xe2\x9c\x93";
+
+i32 main() {
+    return valid_utf8(sample) ? 0i32 : 1i32;
+}

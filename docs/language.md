@@ -1,0 +1,404 @@
+# Rhenium language specification
+
+Status: working draft, native frontend revision 1.
+
+This document defines the intended language. The final section distinguishes
+features already accepted by `rheniumc` from syntax that is specified but
+still being migrated from the design sketch.
+
+## 1. Design goals
+
+Rhenium keeps C's direct execution model while making the properties most
+often hidden by C explicit:
+
+- every integer operation has a declared width and signedness;
+- integer promotions and implicit narrowing do not exist;
+- arrays own fixed storage, while slices are exactly pointer/length views;
+- aliasing promises are explicit with `noalias`;
+- contracts and static proofs replace implicit bounds checks;
+- bit extraction is independent of byte order and object representation;
+- normal compilation produces LLVM IR, native objects, and platform binaries.
+
+Rhenium is not an ownership language. It has no general borrow checker, no
+implicit heap ownership, and no standard container runtime. It performs a
+narrow escape analysis to prevent obvious views into expired automatic storage.
+
+## 2. Source files and modules
+
+UTF-8 source files use `.rhn`. Identifiers are currently ASCII letters, digits,
+and `_`, with a non-digit first character. `//` and `/* ... */` introduce line
+and block comments.
+
+A source file may begin with a dotted module declaration:
+
+```rhenium
+module text.search.wildcard;
+```
+
+Module names identify declarations and debug information. They do not run an
+initializer. Global `const` values must be compile-time values.
+
+## 3. Declaration style
+
+The canonical spelling puts types before names, including function results:
+
+```rhenium
+export inline usize encoded_len(usize count)
+requires count <= 3 * (usize.max / 4)
+{
+    return ((count + 2) / 3) * 4;
+}
+```
+
+There is no `fn` marker and no result arrow. This is intentionally more
+familiar to C programmers than the original Stone sketch, while keeping the
+type separate from the declared name. During migration the parser also accepts
+the old `fn encoded_len(count: usize) -> usize` spelling; new source and
+documentation use only the canonical form.
+
+Top-level declarations are functions, enums, compile-time constants, and—once
+the aggregate phase lands—`struct` declarations. There is no class declaration,
+inheritance, metaclass, or runtime type object.
+
+## 4. Integer and boolean types
+
+`uN` and `iN` are unsigned and two's-complement signed integers of exactly `N`
+bits, for `1 <= N <= 65535`. Examples include `u1`, `u6`, `i17`, and `u128`.
+`usize` and `isize` have the target pointer width.
+
+`bool` is a logical type with values `true` and `false`. Its LLVM
+representation is `i1`, but it is not assignment-compatible with `u1`.
+
+Integer literal suffixes select an exact type:
+
+```rhenium
+0xffu8
+17i24
+4096usize
+```
+
+An unsuffixed integer literal is an ideal compile-time integer. Context may
+specialize it when its value fits, so `var u8 count = 3;` and `count + 2` are
+valid. This is literal fitting, not an integer promotion. A runtime value of
+type `u8` is never silently widened or narrowed.
+
+```rhenium
+var u8 narrow = 1u8;
+var u32 wide = 2u32;
+
+wide = narrow;          // error
+wide = u32(narrow);     // explicit and valid
+narrow + wide;          // error: unequal operand types
+```
+
+There are no C integer promotions. Binary arithmetic and bitwise operators
+require identical concrete operand types. A shift preserves the type of its
+left operand; the shift count must be unsigned and less than that width.
+
+Unsigned and signed arithmetic has declared-width bit semantics. `+`, `-`, and
+`*` wrap modulo `2^N`; signed division and remainder are evaluated one bit
+wider and truncated, so the signed minimum divided by `-1` does not become LLVM
+poison. Division by zero remains a proof obligation. Shifts outside the declared
+width are proof errors. LLVM `nsw`/`nuw` flags are not inferred from the type
+alone.
+
+## 5. Arrays, slices, and pointers
+
+An array owns inline storage:
+
+```rhenium
+const u8[64] alphabet =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+```
+
+Its length is part of its type. No constructor, allocator, header, capacity,
+destructor, or reference count exists.
+
+Type constructors follow the base type and apply from left to right:
+
+```text
+u8              one byte
+u8[64]          array of 64 bytes
+u8[]            writable slice of bytes
+const u8[]      read-only slice of bytes
+u8*             pointer to byte
+u8*[64]         array of 64 pointers to byte
+u8[64]*         pointer to an array of 64 bytes
+u8[4][64]       array of 64 arrays of 4 bytes
+```
+
+Thus each suffix wraps the type already written to its left. This gives the
+useful composition of C declarators without putting the declared name inside a
+type grammar. For `u8[4][64] matrix`, `matrix[row][column]` has 64 rows of four
+bytes each.
+
+A slice is a non-owning view:
+
+```text
+u8[]          writable pointer and usize length
+const u8[]    read-only pointer and usize length
+```
+
+At the native ABI boundary a slice parameter is flattened into pointer and
+length arguments. `.len` returns its length. Passing an array to a compatible
+slice is an implicit view conversion; integer conversions remain explicit.
+
+Raw pointer types use `T*` and `const T*`. Address-of and dereference are `&x`
+and `*p`. Raw pointers are the future explicit escape hatch for persistent
+graphs, intrusive data structures, device memory, and unusual lifetime
+relationships. The current native compiler accepts pointer-shaped ABI types
+but rejects unproved raw dereferences and pointer indexing before LLVM emission.
+
+Rhenium does not enforce Rust-style exclusive borrowing. Local view escape
+analysis is deliberately narrow; constructs not covered by that analysis must
+be rejected or placed behind a future explicit unsafe/FFI boundary, never
+silently treated as proved.
+
+The current proved subset therefore permits slices as parameters and
+array-to-slice call views, but rejects slice return types. Slice return ABI
+lowering and the proof that a returned view outlives the call will be enabled
+together.
+
+## 6. Aliasing and parameter direction
+
+`noalias` is an explicit promise corresponding to C `restrict` and LLVM
+`noalias`:
+
+```rhenium
+usize encode(noalias const u8[] source, noalias u8[] destination)
+requires destination.len >= encoded_len(source.len)
+{
+    // ...
+}
+```
+
+The promise is made by the caller for the dynamic extent of the call. Violating
+it is invalid, even if the unoptimized program appears to work. The compiler
+does not infer `noalias` from ownership rules.
+
+`out` passes a mutable result location:
+
+```rhenium
+ParseError parse_decimal(const u8[] input, out u32 value) {
+    value = 0u32;
+    // ...
+}
+```
+
+At the native ABI this is a pointer parameter. A call must supply a mutable
+lvalue. `out` does not allocate and does not imply ownership.
+
+## 7. Variables and constants
+
+Local bindings use `const` or `var`:
+
+```rhenium
+const u8 tag = input[position];
+var usize position = 0usize;
+position += 1usize;
+```
+
+`const` requires an initializer and cannot be assigned again. `var` denotes a
+mutable object. Function parameters are immutable local values unless marked
+`out`; make an explicit `var` copy when an algorithm needs to mutate a
+parameter value.
+
+Augmented assignments perform the named operation at the lvalue's exact type:
+`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`. They are not
+aliases for plain assignment of the right operand.
+
+Expression statements evaluate for side effects and discard their result.
+There is no operand stack whose residual value can affect later control flow.
+
+## 8. Functions and control flow
+
+Functions use braces and semicolon-terminated simple statements:
+
+```rhenium
+u64 gcd(u64 first, u64 second) {
+    var u64 left = first;
+    var u64 right = second;
+    while (right != 0u64) {
+        const u64 remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    return left;
+}
+```
+
+Supported structured control flow is `if`/`else`, `while`, slice/array
+range-`for`, `guard`, `break`, `continue`, and `return`.
+
+```rhenium
+for (u8 byte in input) {
+    checksum += u32(byte);
+}
+```
+
+This lowers to a pointer/end or pointer/length induction loop. It never creates
+an iterator object and cannot be affected by a discarded call result.
+
+`guard` makes a success fact explicit:
+
+```rhenium
+guard position < input.len else {
+    return ParseError.end_of_input;
+}
+
+const u8 byte = input[position];
+```
+
+The `else` block must terminate. The success edge carries the condition into
+the prover.
+
+`extern` declares a native ABI function and has no body. `export` gives a
+definition external visibility. `inline` requests aggressive inlining but does
+not change semantics.
+
+## 9. Contracts and proofs
+
+`requires` is a caller obligation and a callee entry fact:
+
+```rhenium
+u8 first(const u8[] input)
+requires input.len > 0
+{
+    return input[0usize];
+}
+```
+
+It emits no conditional branch, trap, exception, or error return inside
+`first`. Every call must establish the substituted condition. An explicit
+runtime decision uses `guard` or `if` before the call.
+
+The prover owns obligations for:
+
+- array and slice indexes;
+- integer narrowing and arbitrary-width range fits;
+- division and remainder;
+- shift counts;
+- called-function contracts;
+- loop invariants;
+- local view escape.
+
+The language treats an unproved safety obligation as ill-formed. `rheniumc`
+always reports it as an error and returns before LLVM generation. The LLVM
+backend independently checks that both type checking and proof analysis
+completed, so an embedding cannot bypass the rule by calling codegen directly.
+`--strict-proofs` remains accepted only as a migration-compatible no-op.
+
+`while` invariants have the specified spelling:
+
+```rhenium
+while (index < input.len)
+invariant index <= input.len
+{
+    // ...
+}
+```
+
+An invariant is checked at entry and on the back edge, then assumed in the
+body. It is not a runtime assertion.
+
+## 10. Enums
+
+Enums have an explicit integer representation:
+
+```rhenium
+enum DecodeError: u8 {
+    none,
+    invalid_byte,
+    invalid_padding,
+}
+```
+
+Cases may be written `DecodeError.invalid_byte`. In a context that expects the
+enum, `.invalid_byte` is sufficient. An enum does not implicitly convert to its
+underlying integer; use an explicit conversion.
+
+## 11. Bit operations
+
+`value.bits[A..B]` extracts the half-open bit interval `[A, B)`. Bounds are
+compile-time values and must fit within the source width. The result is an
+unsigned integer of width `B - A`:
+
+```rhenium
+const u8 byte = header.bits[8..16];
+```
+
+Extraction is endian-independent and lowers to logical shift and truncation.
+It does not inspect object representation or type-pun through a union.
+
+## 12. Compile-time lookup tables
+
+The specified lookup-table expression is:
+
+```rhenium
+const u8[256] inverse = lut(default = 0x80u8) {
+    b'A'..=b'Z' => 0u8..=25u8;
+    b'a'..=b'z' => 26u8..=51u8;
+    b'0'..=b'9' => 52u8..=61u8;
+    b'+' => 62u8;
+    b'/' => 63u8;
+};
+```
+
+`lut` is a compile-time array constructor. Keys may be scalar constants or
+inclusive ranges; a ranged value must have the same cardinality. Duplicate,
+out-of-range, or uncovered keys without a default are compile errors. The
+result is an ordinary static array with no initialization function or hashing.
+
+The syntax and constant-evaluation rules are stable; parser/evaluator support
+is part of the next native frontend phase.
+
+## 13. Matching
+
+Exhaustive value selection uses `match`, with C-familiar braced arms:
+
+```rhenium
+match (remaining) {
+    0usize => { return written; }
+    1usize => { /* ... */ }
+    2usize => { /* ... */ }
+}
+```
+
+An enum match must be exhaustive unless `_` is present. Integer matches require
+`_` unless static range analysis proves the listed patterns exhaustive. Match
+lowering does not allocate. Native parser/codegen support is scheduled with
+aggregate and lookup-table constant evaluation.
+
+## 14. Runtime and undefined behavior boundary
+
+Native Rhenium has no VM, bytecode, dynamic `Object`, reference-counting
+runtime, exceptions, or implicit bounds checks. A freestanding program may
+have no runtime dependency at all. Hosted programs can declare C ABI functions
+with `extern` and link normal system libraries.
+
+Invalid `noalias` promises and violations across an explicitly unsafe/foreign
+boundary are outside safe-language semantics. Escaped dead views, unproved
+out-of-bounds accesses, raw-pointer accesses without an approved boundary, and
+all other unresolved safe-language obligations prevent LLVM emission. The
+compiler does not silently insert a bounds check or emit an unchecked GEP.
+
+## 15. Implementation status
+
+Implemented and tested end to end:
+
+- module, global constant, enum, function, and extern declarations;
+- exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
+- arrays, slices, pointer syntax, `noalias`, and scalar `out` parameters;
+- local `const`/`var`, all augmented assignments, expressions and calls;
+- `if`, `while`, range-`for`, `guard`, `break`, `continue`, and return;
+- caller-checked `requires`, guards, short-circuit facts, loop invariants, and
+  mandatory interval/relation proof diagnostics;
+- `.len`, enum shorthand, and `bits[A..B]`;
+- LLVM IR verification, object emission, native linking, formatter, and LSP
+  diagnostics/formatting.
+
+Specified and still migrating:
+
+- `lut`, `match`, structs, an explicit raw-pointer/FFI boundary, full escape
+  analysis, richer loop-invariant induction, cross-module imports, and native LSP
+  symbol navigation.

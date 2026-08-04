@@ -1,0 +1,179 @@
+#pragma once
+
+#include "Source.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace Rhenium::Native
+{
+	struct TypeSyntax
+	{
+		enum class Kind
+		{
+			Named,
+			Array,
+			Slice,
+			Pointer,
+		};
+
+		Kind                        kind = Kind::Named;
+		SourceSpan                  span;
+		std::string                 name;
+		std::uint64_t               array_length = 0;
+		bool                        is_const     = false;
+		std::shared_ptr<TypeSyntax> element;
+
+		static TypeSyntax Named(std::string name, SourceSpan span)
+		{
+			TypeSyntax type;
+			type.kind = Kind::Named;
+			type.name = std::move(name);
+			type.span = span;
+			return type;
+		}
+	};
+
+	struct Expr
+	{
+		enum class Kind
+		{
+			Integer,
+			Bool,
+			String,
+			ByteString,
+			ByteCharacter,
+			Name,
+			EnumShorthand,
+			Unary,
+			Binary,
+			Conditional,
+			Call,
+			Index,
+			Member,
+			Range,
+		};
+
+		Kind                               kind = Kind::Integer;
+		SourceSpan                         span;
+		std::string                        text;
+		bool                               bool_value = false;
+		std::unique_ptr<Expr>              first;
+		std::unique_ptr<Expr>              second;
+		std::unique_ptr<Expr>              third;
+		std::vector<std::unique_ptr<Expr>> arguments;
+
+		Expr() = default;
+		Expr(Kind kind, SourceSpan span)
+			: kind(kind)
+			, span(span)
+		{}
+	};
+
+	struct Stmt
+	{
+		enum class Kind
+		{
+			Block,
+			Variable,
+			Expression,
+			Assignment,
+			Return,
+			If,
+			While,
+			For,
+			Guard,
+			Break,
+			Continue,
+		};
+
+		Kind                               kind = Kind::Block;
+		SourceSpan                         span;
+		std::string                        name;
+		std::string                        operation;
+		TypeSyntax                         type;
+		bool                               is_const = false;
+		std::unique_ptr<Expr>              expression;
+		std::unique_ptr<Expr>              condition;
+		std::unique_ptr<Expr>              invariant;
+		std::unique_ptr<Stmt>              then_branch;
+		std::unique_ptr<Stmt>              else_branch;
+		std::vector<std::unique_ptr<Stmt>> statements;
+
+		Stmt() = default;
+		explicit Stmt(Kind kind)
+			: kind(kind)
+		{}
+	};
+
+	struct Parameter
+	{
+		SourceSpan  span;
+		std::string name;
+		TypeSyntax  type;
+		bool        noalias = false;
+		bool        out     = false;
+	};
+
+	struct FunctionDecl
+	{
+		SourceSpan                         span;
+		std::string                        name;
+		TypeSyntax                         return_type;
+		std::vector<Parameter>             parameters;
+		std::vector<std::unique_ptr<Expr>> contracts;
+		std::unique_ptr<Stmt>              body;
+		bool                               is_export = false;
+		bool                               is_inline = false;
+		bool                               is_extern = false;
+	};
+
+	struct EnumCase
+	{
+		SourceSpan            span;
+		std::string           name;
+		std::unique_ptr<Expr> value;
+	};
+
+	struct EnumDecl
+	{
+		SourceSpan            span;
+		std::string           name;
+		TypeSyntax            underlying_type;
+		std::vector<EnumCase> cases;
+	};
+
+	struct GlobalDecl
+	{
+		SourceSpan            span;
+		std::string           name;
+		TypeSyntax            type;
+		std::unique_ptr<Expr> value;
+	};
+
+	struct Decl
+	{
+		enum class Kind
+		{
+			Function,
+			Enum,
+			Global,
+		};
+
+		Kind                          kind = Kind::Function;
+		SourceSpan                    span;
+		std::unique_ptr<FunctionDecl> function;
+		std::unique_ptr<EnumDecl>     enumeration;
+		std::unique_ptr<GlobalDecl>   global;
+	};
+
+	struct Module
+	{
+		std::string                        name;
+		SourceSpan                         span;
+		std::vector<std::unique_ptr<Decl>> declarations;
+	};
+}  // namespace Rhenium::Native

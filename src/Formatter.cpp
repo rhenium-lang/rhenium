@@ -1,0 +1,370 @@
+#include "Formatter.h"
+
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <vector>
+
+namespace Rhenium::Native
+{
+	namespace
+	{
+		bool IsWord(TokenKind kind)
+		{
+			switch (kind)
+			{
+				case TokenKind::Identifier:
+				case TokenKind::Integer:
+				case TokenKind::String:
+				case TokenKind::ByteString:
+				case TokenKind::ByteCharacter:
+				case TokenKind::KwModule:
+				case TokenKind::KwExport:
+				case TokenKind::KwInline:
+				case TokenKind::KwExtern:
+				case TokenKind::KwFn:
+				case TokenKind::KwEnum:
+				case TokenKind::KwConst:
+				case TokenKind::KwVar:
+				case TokenKind::KwNoAlias:
+				case TokenKind::KwOut:
+				case TokenKind::KwRequires:
+				case TokenKind::KwInvariant:
+				case TokenKind::KwIf:
+				case TokenKind::KwElse:
+				case TokenKind::KwWhile:
+				case TokenKind::KwFor:
+				case TokenKind::KwIn:
+				case TokenKind::KwReturn:
+				case TokenKind::KwBreak:
+				case TokenKind::KwContinue:
+				case TokenKind::KwGuard:
+				case TokenKind::KwSwitch:
+				case TokenKind::KwCase:
+				case TokenKind::KwDefault:
+				case TokenKind::KwTrue:
+				case TokenKind::KwFalse: return true;
+				default: return false;
+			}
+		}
+
+		bool IsOperator(TokenKind kind)
+		{
+			switch (kind)
+			{
+				case TokenKind::Plus:
+				case TokenKind::Minus:
+				case TokenKind::Star:
+				case TokenKind::Slash:
+				case TokenKind::Percent:
+				case TokenKind::Ampersand:
+				case TokenKind::Pipe:
+				case TokenKind::Caret:
+				case TokenKind::Equal:
+				case TokenKind::Less:
+				case TokenKind::Greater:
+				case TokenKind::PlusEqual:
+				case TokenKind::MinusEqual:
+				case TokenKind::StarEqual:
+				case TokenKind::SlashEqual:
+				case TokenKind::PercentEqual:
+				case TokenKind::AmpersandEqual:
+				case TokenKind::PipeEqual:
+				case TokenKind::CaretEqual:
+				case TokenKind::ShiftLeftEqual:
+				case TokenKind::ShiftRightEqual:
+				case TokenKind::EqualEqual:
+				case TokenKind::BangEqual:
+				case TokenKind::LessEqual:
+				case TokenKind::GreaterEqual:
+				case TokenKind::AndAnd:
+				case TokenKind::OrOr:
+				case TokenKind::ShiftLeft:
+				case TokenKind::ShiftRight:
+				case TokenKind::Arrow:
+				case TokenKind::Question:
+				case TokenKind::DotDot:
+				case TokenKind::DotDotEqual: return true;
+				default: return false;
+			}
+		}
+
+		bool IsUnaryContext(TokenKind previous)
+		{
+			return previous == TokenKind::LeftParen || previous == TokenKind::LeftBracket
+			    || previous == TokenKind::Comma || previous == TokenKind::Equal
+			    || previous == TokenKind::Colon || IsOperator(previous)
+			    || previous == TokenKind::KwReturn;
+		}
+
+		class Writer
+		{
+		public:
+			void Indent()
+			{
+				if (!m_line_start)
+					return;
+				m_output.append(m_indent * 4, ' ');
+				m_line_start = false;
+			}
+
+			void Space()
+			{
+				if (!m_line_start && !m_output.empty() && m_output.back() != ' '
+				    && m_output.back() != '\n')
+					m_output.push_back(' ');
+			}
+
+			void Text(const std::string& text)
+			{
+				Indent();
+				m_output += text;
+			}
+
+			void NewLine(bool blank = false)
+			{
+				while (!m_output.empty() && m_output.back() == ' ')
+					m_output.pop_back();
+				if (m_output.empty() || m_output.back() != '\n')
+					m_output.push_back('\n');
+				if (blank && (m_output.size() < 2 || m_output[m_output.size() - 2] != '\n'))
+					m_output.push_back('\n');
+				m_line_start = true;
+			}
+
+			void Comment(const std::string& comment, bool inline_comment)
+			{
+				if (inline_comment)
+				{
+					Space();
+					Space();
+				}
+				else if (!m_line_start)
+				{
+					NewLine();
+				}
+				Text(comment);
+				NewLine();
+			}
+
+			bool LineStart() const { return m_line_start; }
+			void IncreaseIndent() { ++m_indent; }
+			void DecreaseIndent()
+			{
+				if (m_indent != 0)
+					--m_indent;
+			}
+			std::string Finish()
+			{
+				NewLine();
+				return std::move(m_output);
+			}
+
+		private:
+			std::string m_output;
+			unsigned    m_indent     = 0;
+			bool        m_line_start = true;
+		};
+
+		void EmitTriviaComments(Writer& writer, const std::string& trivia)
+		{
+			std::size_t index = 0;
+			while (index < trivia.size())
+			{
+				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '/')
+				{
+					const std::size_t end = trivia.find('\n', index);
+					writer.Comment(
+						trivia.substr(
+							index,
+							end == std::string::npos ? trivia.size() - index : end - index
+						),
+						!writer.LineStart()
+					);
+					index = end == std::string::npos ? trivia.size() : end + 1;
+					continue;
+				}
+				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '*')
+				{
+					const std::size_t close = trivia.find("*/", index + 2);
+					const std::size_t end = close == std::string::npos ? trivia.size() : close + 2;
+					writer.Comment(trivia.substr(index, end - index), !writer.LineStart());
+					index = end;
+					continue;
+				}
+				++index;
+			}
+		}
+
+		void CollectStatementTypeSpans(const Stmt* statement, std::vector<SourceSpan>& spans)
+		{
+			if (!statement)
+				return;
+			if (statement->kind == Stmt::Kind::Variable || statement->kind == Stmt::Kind::For)
+				spans.push_back(statement->type.span);
+			for (const auto& child: statement->statements)
+				CollectStatementTypeSpans(child.get(), spans);
+			CollectStatementTypeSpans(statement->then_branch.get(), spans);
+			CollectStatementTypeSpans(statement->else_branch.get(), spans);
+		}
+
+		std::vector<SourceSpan> CollectTypeSpans(const Module& module)
+		{
+			std::vector<SourceSpan> spans;
+			for (const auto& declaration: module.declarations)
+			{
+				if (declaration->function)
+				{
+					spans.push_back(declaration->function->return_type.span);
+					for (const Parameter& parameter: declaration->function->parameters)
+						spans.push_back(parameter.type.span);
+					CollectStatementTypeSpans(declaration->function->body.get(), spans);
+				}
+				if (declaration->global)
+					spans.push_back(declaration->global->type.span);
+				if (declaration->enumeration)
+					spans.push_back(declaration->enumeration->underlying_type.span);
+			}
+			return spans;
+		}
+
+		bool IsInType(const Token& token, const std::vector<SourceSpan>& spans)
+		{
+			for (const SourceSpan& span: spans)
+				if (token.span.begin.offset >= span.begin.offset
+				    && token.span.end.offset <= span.end.offset)
+					return true;
+			return false;
+		}
+	}  // namespace
+
+	std::string Formatter::Format(const TokenBuffer& tokens, const Module& module, unsigned) const
+	{
+		Writer                        writer;
+		const std::vector<SourceSpan> type_spans       = CollectTypeSpans(module);
+		TokenKind                     previous         = TokenKind::End;
+		bool                          previous_in_type = false;
+		unsigned                      brace_depth      = 0;
+		for (const Token& token: tokens.tokens)
+		{
+			EmitTriviaComments(writer, token.leading_trivia);
+			if (token.kind == TokenKind::End)
+				break;
+			const bool in_type = IsInType(token, type_spans);
+
+			if (token.kind == TokenKind::RightBrace)
+			{
+				if (!writer.LineStart())
+					writer.NewLine();
+				writer.DecreaseIndent();
+				if (brace_depth != 0)
+					--brace_depth;
+				writer.Text("}");
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::LeftBrace)
+			{
+				writer.Space();
+				writer.Text("{");
+				writer.NewLine();
+				writer.IncreaseIndent();
+				++brace_depth;
+				previous = token.kind;
+				continue;
+			}
+			if (previous == TokenKind::RightBrace)
+			{
+				if (token.kind == TokenKind::KwElse)
+					writer.Space();
+				else if (token.kind == TokenKind::Semicolon)
+				{
+					writer.Text(";");
+					writer.NewLine();
+					previous = token.kind;
+					continue;
+				}
+				else
+					writer.NewLine(brace_depth == 0);
+			}
+			if (token.kind == TokenKind::Semicolon)
+			{
+				writer.Text(";");
+				writer.NewLine();
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::Comma)
+			{
+				writer.Text(",");
+				writer.Space();
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::Dot)
+			{
+				writer.Text(".");
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::Colon)
+			{
+				writer.Text(":");
+				writer.Space();
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::LeftParen)
+			{
+				if (previous == TokenKind::KwIf || previous == TokenKind::KwWhile
+				    || previous == TokenKind::KwFor || previous == TokenKind::KwSwitch
+				    || previous == TokenKind::KwGuard)
+					writer.Space();
+				writer.Text("(");
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::RightParen || token.kind == TokenKind::LeftBracket
+			    || token.kind == TokenKind::RightBracket)
+			{
+				writer.Text(token.text);
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::Bang || token.kind == TokenKind::Tilde
+			    || ((token.kind == TokenKind::Minus || token.kind == TokenKind::Plus
+			         || token.kind == TokenKind::Star || token.kind == TokenKind::Ampersand)
+			        && IsUnaryContext(previous)))
+			{
+				if (previous == TokenKind::KwReturn)
+					writer.Space();
+				writer.Text(token.text);
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::Star && in_type)
+			{
+				writer.Text(token.text);
+				previous         = token.kind;
+				previous_in_type = true;
+				continue;
+			}
+			if (IsOperator(token.kind))
+			{
+				writer.Space();
+				writer.Text(token.text);
+				writer.Space();
+				previous = token.kind;
+				continue;
+			}
+			if ((IsWord(previous) || previous == TokenKind::RightParen) && IsWord(token.kind))
+				writer.Space();
+			if (previous_in_type && !in_type && IsWord(token.kind))
+				writer.Space();
+			writer.Text(token.text);
+			previous         = token.kind;
+			previous_in_type = in_type;
+		}
+		return writer.Finish();
+	}
+}  // namespace Rhenium::Native

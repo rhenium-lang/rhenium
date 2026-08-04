@@ -1,0 +1,20 @@
+module examples.fibonacci;
+
+u32 fibonacci(u32 count) {
+    var u32 previous = 0u32;
+    var u32 current = 1u32;
+    var u32 index = 0u32;
+
+    while (index < count) {
+        const u32 next = previous + current;
+        previous = current;
+        current = next;
+        index += 1u32;
+    }
+
+    return previous;
+}
+
+i32 main() {
+    return i32(fibonacci(10u32));
+}

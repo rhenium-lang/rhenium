@@ -1,0 +1,166 @@
+#include "LLVMCodeGenerator.h"
+#include "Lexer.h"
+#include "Parser.h"
+#include "Semantics.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+namespace
+{
+	using namespace Rhenium::Native;
+
+	TEST(NativeLLVMCodeGenerator, EmitsVerifiedIRWithRealAugmentedAssignment)
+	{
+		const std::string source = R"rhn(
+i32 main() {
+    var i32 value = 1i32;
+    value += 2i32;
+    return value;
+}
+)rhn";
+		TokenBuffer       tokens = Lexer(source).Lex();
+		ParseResult       parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics, true);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("define i32 @main"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("add i32"), std::string::npos);
+		EXPECT_EQ(generated.llvm_ir.find("OpCode"), std::string::npos);
+	}
+
+	TEST(NativeLLVMCodeGenerator, LowersSlicesAsPointerLengthArguments)
+	{
+		const std::string source = R"rhn(
+u8 first(noalias const u8[] input)
+requires input.len > 0
+{
+    return input[0usize];
+}
+
+const u8[3] data = b"abc";
+
+i32 main() {
+    return i32(first(data));
+}
+)rhn";
+		TokenBuffer       tokens = Lexer(source).Lex();
+		ParseResult       parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics, true);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(
+			generated.llvm_ir.find("define i8 @first(ptr noalias readonly"),
+			std::string::npos
+		);
+		EXPECT_NE(generated.llvm_ir.find("i64 %input.len"), std::string::npos);
+	}
+
+	TEST(NativeLLVMCodeGenerator, RefusesToRunWithoutACompletedProof)
+	{
+		TokenBuffer tokens = Lexer("i32 main() { return 0i32; }").Lex();
+		ParseResult parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_TRUE(semantics.type_checked);
+		ASSERT_FALSE(semantics.proof_checked);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		EXPECT_TRUE(HasErrors(generated.diagnostics));
+		EXPECT_TRUE(generated.llvm_ir.empty());
+		EXPECT_FALSE(generated.object_emitted);
+	}
+
+	TEST(NativeLLVMCodeGenerator, WidensSignedDivisionToAvoidMinimumOverflowPoison)
+	{
+		const std::string source = R"rhn(
+i8 divide(i8 left, i8 right)
+requires right != 0i8
+{
+    return left / right;
+}
+
+i32 main() {
+    return i32(divide(6i8, 2i8));
+}
+)rhn";
+		TokenBuffer       tokens = Lexer(source).Lex();
+		ParseResult       parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics, true);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("sext i8"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("sdiv i9"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("trunc i9"), std::string::npos);
+	}
+
+	TEST(NativeLLVMCodeGenerator, ZeroExtendsNarrowUnsignedIndexesForGep)
+	{
+		TokenBuffer tokens = Lexer(R"rhn(
+i32 select(u8 index) {
+    var u8[256] data;
+    return i32(data[index]);
+}
+
+i32 main() {
+    return select(200u8);
+}
+)rhn")
+		                         .Lex();
+		ParseResult parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics, true);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("to i64"), std::string::npos);
+	}
+
+	TEST(NativeLLVMCodeGenerator, ConvertsProvedShiftCountToTheLeftOperandWidth)
+	{
+		TokenBuffer tokens = Lexer(R"rhn(
+u32 shift(u32 value, u8 amount)
+requires amount < 32u8
+{
+    return value << amount;
+}
+
+i32 main() {
+    return i32(shift(3u32, 2u8));
+}
+)rhn")
+		                         .Lex();
+		ParseResult parsed = Parser(tokens).ParseModule();
+		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics, true);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("shl i32"), std::string::npos);
+	}
+}  // namespace

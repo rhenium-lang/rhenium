@@ -40,6 +40,60 @@ namespace
 		return WEXITSTATUS(status);
 	}
 
+	struct CapturedExecution
+	{
+		int         status = -1;
+		std::string standard_output;
+		std::string standard_error;
+	};
+
+	std::string ReadDescriptor(int descriptor)
+	{
+		std::string result;
+		char        buffer[256];
+		for (;;)
+		{
+			const ssize_t count = read(descriptor, buffer, sizeof(buffer));
+			if (count <= 0)
+				break;
+			result.append(buffer, static_cast<std::size_t>(count));
+		}
+		return result;
+	}
+
+	CapturedExecution RunExecutableCaptured(const std::string& path)
+	{
+		int output_pipe[2] = {-1, -1};
+		int error_pipe[2]  = {-1, -1};
+		EXPECT_EQ(pipe(output_pipe), 0);
+		EXPECT_EQ(pipe(error_pipe), 0);
+		const pid_t child = fork();
+		if (child == 0)
+		{
+			close(output_pipe[0]);
+			close(error_pipe[0]);
+			dup2(output_pipe[1], STDOUT_FILENO);
+			dup2(error_pipe[1], STDERR_FILENO);
+			close(output_pipe[1]);
+			close(error_pipe[1]);
+			execl(path.c_str(), path.c_str(), nullptr);
+			_exit(127);
+		}
+		CapturedExecution result;
+		if (child < 0)
+			return result;
+		close(output_pipe[1]);
+		close(error_pipe[1]);
+		result.standard_output = ReadDescriptor(output_pipe[0]);
+		result.standard_error  = ReadDescriptor(error_pipe[0]);
+		close(output_pipe[0]);
+		close(error_pipe[0]);
+		int status = 0;
+		if (waitpid(child, &status, 0) >= 0 && WIFEXITED(status))
+			result.status = WEXITSTATUS(status);
+		return result;
+	}
+
 	TEST(NativeCompiler, EmitsLinksAndRunsANativeExecutable)
 	{
 		const std::string output = TemporaryPath();
@@ -61,7 +115,50 @@ i32 main() {
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.object_emitted);
 		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(result.llvm_ir.find("declare i64 @write"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 3);
+		std::remove(output.c_str());
+	}
+
+	TEST(NativeCompiler, HostedIoWritesBytesAndPrintsLines)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "hosted_io.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+isize emit(const u8[] text) {
+    return write_stdout(text);
+}
+
+void emit_error_line(const u8[] text) {
+    eprint(text);
+}
+
+i32 main() {
+    if (emit(b"out") != 3isize) {
+        return 1i32;
+    }
+    print(b"line");
+    if (write_stderr(b"err") != 3isize) {
+        return 2i32;
+    }
+    emit_error_line(b"problem");
+    return 0i32;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
+																	  << diagnostic.detail;
+		ASSERT_TRUE(result.executable_linked);
+		const CapturedExecution execution = RunExecutableCaptured(output);
+		EXPECT_EQ(execution.status, 0);
+		EXPECT_EQ(execution.standard_output, "outline\n");
+		EXPECT_EQ(execution.standard_error, "errproblem\n");
+		EXPECT_NE(result.llvm_ir.find("declare i64 @write"), std::string::npos);
 		std::remove(output.c_str());
 	}
 

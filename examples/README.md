@@ -16,10 +16,10 @@ proof-gated rather than running in a relaxed example mode.
 | `utf8_validate.rhn` | byte classification and short-circuit bounds logic | 0 |
 | `binary_search.rhn` | logarithmic search and signed sentinel result | 4 |
 | `fnv1a.rhn` | native-width hashing and wrapping multiplication | 0 |
-| `base64_codec.rhn` | proof-gated one-quantum Base64 codec with `u6`, `lut`, `match`, contracts, and bit extraction | 0 |
+| `base64_codec.rhn` | arbitrary-length strict Base64 encode/decode with tails, `u6`, `lut`, contracts, bit extraction, and hosted output | 0 |
 | `parse_decimal.rhn` | enum errors, enum shorthand, and `out` parameter | 255 |
 
-The exit values make the examples testable without introducing a language
-runtime. Hosted applications may declare C ABI output functions with `extern`;
-a future tiny freestanding/hosted support library will provide ergonomic
-printing without reintroducing a VM.
+The exit values make every example testable without a VM. The Base64 example
+also writes its encoded and decoded data with predeclared `print`, and sends a
+status line to stderr with `eprint`; the test captures and checks both streams.
+These byte-oriented functions lower directly to the host `write` ABI.

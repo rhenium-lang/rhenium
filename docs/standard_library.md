@@ -1,0 +1,50 @@
+# Hosted standard I/O
+
+Rhenium's first standard-library surface is intentionally byte-oriented. The
+following functions are predeclared; source files call them without an
+`extern` declaration or import:
+
+```rhenium
+isize write_stdout(const u8[] bytes);
+isize write_stderr(const u8[] bytes);
+void print(const u8[] text);
+void eprint(const u8[] text);
+```
+
+A compatible byte array or byte-string literal converts to the slice parameter
+at a call; mutable and read-only byte slices are both accepted. The complete
+slice length is passed to the host, including embedded zero bytes.
+`write_stdout` writes to standard output and `write_stderr` writes to standard
+error. They return the host `write` result: a nonnegative byte count or a
+negative error result.
+
+`print` and `eprint` write the supplied bytes to standard output and standard
+error respectively, then write one newline. Their return type is `void`.
+
+```rhenium
+i32 main() {
+    print(b"hello from Rhenium");
+    eprint(b"diagnostic text");
+
+    if (write_stdout(b"no implicit newline") < 0isize) {
+        return 1i32;
+    }
+    return 0i32;
+}
+```
+
+These operations currently lower to the POSIX `write` function with file
+descriptors 1 and 2. Each `write_stdout` or `write_stderr` call is one write
+attempt; callers that need to recover from partial writes should inspect the
+returned count. `print` and `eprint` make one attempt for the text and one for
+the newline, and deliberately ignore write errors. Programs that use this
+hosted surface therefore have the normal system C library dependency. Programs
+that do not use it retain no Rhenium runtime or VM dependency.
+
+Formatting is not implemented yet. In particular, `print` does not currently
+accept multiple values, `{}` placeholders, format specifications, or arbitrary
+integer and enum arguments. A future formatting layer can build on the byte
+writer without changing its allocation-free ABI.
+
+The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and the host
+symbol `write` are reserved at top level.

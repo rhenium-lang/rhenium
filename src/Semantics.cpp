@@ -1,5 +1,7 @@
 #include "Semantics.h"
 
+#include "StandardLibrary.h"
+
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -496,6 +498,14 @@ namespace Rhenium::Native
 				continue;
 			}
 			const EnumDecl& enumeration = *declaration->enumeration;
+			if (IsHostedIOReservedName(enumeration.name))
+			{
+				AddError(
+					enumeration.span,
+					"top-level name `" + enumeration.name + "` is reserved by hosted I/O"
+				);
+				continue;
+			}
 			if (m_model.enums.count(enumeration.name) != 0)
 			{
 				AddError(enumeration.span, "duplicate enum declaration `" + enumeration.name + "`");
@@ -537,7 +547,15 @@ namespace Rhenium::Native
 			if (declaration->kind == Decl::Kind::Global && declaration->global)
 			{
 				const GlobalDecl& global = *declaration->global;
-				GlobalSymbol      symbol{&global, global.name, ResolveType(global.type)};
+				if (IsHostedIOReservedName(global.name))
+				{
+					AddError(
+						global.span,
+						"top-level name `" + global.name + "` is reserved by hosted I/O"
+					);
+					continue;
+				}
+				GlobalSymbol symbol{&global, global.name, ResolveType(global.type)};
 				if (!m_model.globals.emplace(global.name, std::move(symbol)).second)
 				{
 					AddError(global.span, "duplicate global declaration `" + global.name + "`");
@@ -546,7 +564,15 @@ namespace Rhenium::Native
 			else if (declaration->kind == Decl::Kind::Function && declaration->function)
 			{
 				const FunctionDecl& function = *declaration->function;
-				FunctionSymbol      symbol;
+				if (IsHostedIOReservedName(function.name))
+				{
+					AddError(
+						function.span,
+						"top-level name `" + function.name + "` is reserved by hosted I/O"
+					);
+					continue;
+				}
+				FunctionSymbol symbol;
 				symbol.declaration = &function;
 				symbol.name        = function.name;
 				symbol.return_type = ResolveType(function.return_type);
@@ -1314,6 +1340,39 @@ namespace Rhenium::Native
 			}
 			result.type     = target;
 			result.interval = source.interval;
+			return result;
+		}
+		if (IsHostedIOFunction(name))
+		{
+			const HostedIOFunction hosted_function = ClassifyHostedIOFunction(name);
+			if (expression.arguments.size() != 1)
+			{
+				AddError(
+					expression.span,
+					"wrong number of arguments in call to `" + name + "`",
+					"expected 1, got " + std::to_string(expression.arguments.size())
+				);
+				for (const auto& argument: expression.arguments)
+					CheckExpression(*argument);
+				result.type = Type::Error();
+				return result;
+			}
+			const Type     byte_type  = Type::Integer(8, false, "u8");
+			const Type     slice_type = Type::Slice(byte_type, true);
+			ExpressionInfo argument   = CheckExpression(*expression.arguments.front(), &slice_type);
+			const bool     compatible_sequence =
+				(argument.type.kind == Type::Kind::Array || argument.type.kind == Type::Kind::Slice)
+				&& argument.type.element && *argument.type.element == byte_type;
+			if (!compatible_sequence)
+				MakeAssignable(
+					*expression.arguments.front(),
+					argument,
+					slice_type,
+					"hosted I/O argument"
+				);
+			result.type = HostedIOAppendsNewline(hosted_function)
+			                ? Type::Void()
+			                : Type::Integer(64, true, "isize");
 			return result;
 		}
 

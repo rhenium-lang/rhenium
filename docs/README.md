@@ -10,6 +10,8 @@ from this tree; `projects/the streaming frontend` remains the historical impleme
 - [`../grammar.md`](../grammar.md) — parser grammar, including postfix types.
 - [`proofs.md`](proofs.md) — type checker, `requires`, guards, invariants, and
   the mandatory proof gate.
+- [`standard_library.md`](standard_library.md) — hosted stdout/stderr byte
+  output and the current `print`/`eprint` surface.
 - [`compiler.md`](compiler.md) — native frontend, LLVM lowering, packaging, and
   migration boundaries.
 - [`../examples/native/README.md`](../examples/native/README.md) — ten programs

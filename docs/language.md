@@ -374,6 +374,20 @@ runtime, exceptions, or implicit bounds checks. A freestanding program may
 have no runtime dependency at all. Hosted programs can declare C ABI functions
 with `extern` and link normal system libraries.
 
+Hosted builds also predeclare four byte-oriented output functions:
+
+```rhenium
+isize write_stdout(const u8[] bytes);
+isize write_stderr(const u8[] bytes);
+void print(const u8[] text);
+void eprint(const u8[] text);
+```
+
+The write functions return the host byte count; `print` and `eprint` append one
+newline. They lower directly to the system `write` ABI and do not introduce a
+VM, allocator, or dynamic value model. Formatting arguments and placeholders
+are not implemented yet. See [Hosted standard I/O](standard_library.md).
+
 Invalid `noalias` promises and violations across an explicitly unsafe/foreign
 boundary are outside safe-language semantics. Escaped dead views, unproved
 out-of-bounds accesses, raw-pointer accesses without an approved boundary, and
@@ -393,6 +407,7 @@ Implemented and tested end to end:
 - caller-checked `requires`, guards, short-circuit facts, loop invariants, and
   mandatory interval/relation proof diagnostics;
 - `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;
+- hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
 - LLVM IR verification, object emission, native linking, formatter, and LSP
   diagnostics/formatting.
 

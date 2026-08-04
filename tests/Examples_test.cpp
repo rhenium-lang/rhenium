@@ -18,6 +18,15 @@ namespace
 	{
 		const char* name;
 		int         expected_status;
+		const char* expected_stdout = "";
+		const char* expected_stderr = "";
+	};
+
+	struct CapturedExecution
+	{
+		int         status = -1;
+		std::string standard_output;
+		std::string standard_error;
 	};
 
 	std::string Read(const std::string& path)
@@ -37,36 +46,70 @@ namespace
 		return pattern.data();
 	}
 
-	int RunExecutable(const std::string& path)
+	std::string ReadDescriptor(int descriptor)
 	{
+		std::string result;
+		char        buffer[256];
+		for (;;)
+		{
+			const ssize_t count = read(descriptor, buffer, sizeof(buffer));
+			if (count <= 0)
+				break;
+			result.append(buffer, static_cast<std::size_t>(count));
+		}
+		return result;
+	}
+
+	CapturedExecution RunExecutable(const std::string& path)
+	{
+		int output_pipe[2] = {-1, -1};
+		int error_pipe[2]  = {-1, -1};
+		EXPECT_EQ(pipe(output_pipe), 0);
+		EXPECT_EQ(pipe(error_pipe), 0);
 		const pid_t child = fork();
 		if (child == 0)
 		{
+			close(output_pipe[0]);
+			close(error_pipe[0]);
+			dup2(output_pipe[1], STDOUT_FILENO);
+			dup2(error_pipe[1], STDERR_FILENO);
+			close(output_pipe[1]);
+			close(error_pipe[1]);
 			execl(path.c_str(), path.c_str(), nullptr);
 			_exit(127);
 		}
+		CapturedExecution result;
 		if (child < 0)
-			return -1;
+			return result;
+		close(output_pipe[1]);
+		close(error_pipe[1]);
+		result.standard_output = ReadDescriptor(output_pipe[0]);
+		result.standard_error  = ReadDescriptor(error_pipe[0]);
+		close(output_pipe[0]);
+		close(error_pipe[0]);
 		int status = 0;
-		if (waitpid(child, &status, 0) < 0 || !WIFEXITED(status))
-			return -1;
-		return WEXITSTATUS(status);
+		if (waitpid(child, &status, 0) >= 0 && WIFEXITED(status))
+			result.status = WEXITSTATUS(status);
+		return result;
 	}
 
 	TEST(NativeExamples, CompileLinkAndRun)
 	{
-		const Example examples[] = {
-			{           "gcd.rhn",   6},
-			{     "fibonacci.rhn",  55},
-			{"wildcard_match.rhn",   0},
-			{    "mini_regex.rhn",   0},
-			{         "crc32.rhn",  38},
-			{ "utf8_validate.rhn",   0},
-			{ "binary_search.rhn",   4},
-			{         "fnv1a.rhn",   0},
-			{  "base64_codec.rhn",   0},
-			{ "parse_decimal.rhn", 255},
-		};
+		const char*   base64_stdout = "Umhlbml1bSBjb250cmFjdHMgKyBMTFZNISEh\n"
+									  "Rhenium contracts + LLVM!!!\n";
+		const char*   base64_stderr = "base64 round trip ok\n";
+		const Example examples[]    = {
+            {"gcd.rhn", 6},
+            {"fibonacci.rhn", 55},
+            {"wildcard_match.rhn", 0},
+            {"mini_regex.rhn", 0},
+            {"crc32.rhn", 38},
+            {"utf8_validate.rhn", 0},
+            {"binary_search.rhn", 4},
+            {"fnv1a.rhn", 0},
+            {"base64_codec.rhn", 0, base64_stdout, base64_stderr},
+            {"parse_decimal.rhn", 255},
+        };
 
 		std::size_t contract_count  = 0;
 		std::size_t invariant_count = 0;
@@ -93,7 +136,10 @@ namespace
 					<< FormatDiagnostic(diagnostic, source_path);
 			ASSERT_TRUE(result.object_emitted);
 			ASSERT_TRUE(result.executable_linked);
-			EXPECT_EQ(RunExecutable(output_path), example.expected_status);
+			const CapturedExecution execution = RunExecutable(output_path);
+			EXPECT_EQ(execution.status, example.expected_status);
+			EXPECT_EQ(execution.standard_output, example.expected_stdout);
+			EXPECT_EQ(execution.standard_error, example.expected_stderr);
 			std::remove(output_path.c_str());
 		}
 		EXPECT_GE(contract_count, 8u);

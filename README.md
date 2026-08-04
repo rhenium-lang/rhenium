@@ -103,6 +103,7 @@ build does not encode the distro LLVM major-version SONAME. Set
 - [Grammar](grammar.md)
 - [Compiler architecture](docs/compiler.md)
 - [Type checking and proof model](docs/proofs.md)
+- [Hosted standard I/O](docs/standard_library.md)
 - [Native examples](examples/native/README.md)
 
 Source files use the `.rhn` extension. The name of the language and namespace is

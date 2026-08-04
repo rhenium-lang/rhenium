@@ -53,6 +53,53 @@ u16 bad(u8 narrow, u16 wide) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
+	TEST(NativeSemantics, HostedIoAcceptsOnlyByteSequences)
+	{
+		CheckedSource accepted = Check(R"rhn(
+const u8[5] text = b"hello";
+void show_mutable(u8[] text) {
+    print(text);
+}
+i32 main() {
+    var u8[5] mutable_text = b"hello";
+    show_mutable(mutable_text);
+    print(text);
+    eprint(b"error");
+    return write_stdout(text) == 5isize ? 0i32 : 1i32;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.token_buffer.diagnostics));
+		EXPECT_FALSE(HasErrors(accepted.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
+
+		CheckedSource rejected = Check(R"rhn(
+i32 main() {
+    print(7u8);
+    return 0i32;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(rejected.semantics.diagnostics));
+	}
+
+	TEST(NativeSemantics, HostedIoNamesCannotBeRedeclared)
+	{
+		CheckedSource function = Check(R"rhn(
+void print(const u8[] text) {
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(function.semantics.diagnostics));
+
+		CheckedSource global = Check(R"rhn(
+const u8 write = 0u8;
+)rhn");
+		EXPECT_TRUE(HasErrors(global.semantics.diagnostics));
+
+		CheckedSource enumeration = Check(R"rhn(
+enum eprint: u8 { value }
+)rhn");
+		EXPECT_TRUE(HasErrors(enumeration.semantics.diagnostics));
+	}
+
 	TEST(NativeSemantics, ChecksLookupTableRangesAndDefaults)
 	{
 		CheckedSource checked = Check(R"rhn(

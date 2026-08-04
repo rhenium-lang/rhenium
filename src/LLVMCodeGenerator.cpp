@@ -1,6 +1,7 @@
 #include "LLVMCodeGenerator.h"
 
 #include "LLVMDynamic.h"
+#include "StandardLibrary.h"
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
@@ -1463,6 +1464,8 @@ namespace Rhenium::Native
 				Value result;
 				result.type             = type;
 				const std::string& name = expression.first->text;
+				if (IsHostedIOFunction(name))
+					return EmitHostedIOCall(expression, type);
 				if (m_semantics.functions.count(name) == 0)
 				{
 					Value source = EmitExpression(*expression.arguments.front());
@@ -1525,6 +1528,85 @@ namespace Rhenium::Native
 					arguments.size(),
 					type.kind == Type::Kind::Void ? "" : "call"
 				);
+				return result;
+			}
+
+			Value EmitHostedIOCall(const Expr& expression, const Type& type)
+			{
+				Value result;
+				result.type = type;
+				const HostedIOFunction hosted_function =
+					ClassifyHostedIOFunction(expression.first->text);
+				Value        sequence = EmitExpression(*expression.arguments.front());
+				LLVMValueRef pointer  = SequencePointer(sequence);
+				LLVMValueRef length   = SequenceLength(sequence);
+				if (!m_host_write)
+				{
+					LLVMTypeRef parameters[] = {
+						LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+						LLVM().LLVMPointerTypeInContext(m_context.get(), 0),
+						LLVM().LLVMInt64TypeInContext(m_context.get()),
+					};
+					m_host_write_type = LLVM().LLVMFunctionType(
+						LLVM().LLVMInt64TypeInContext(m_context.get()),
+						parameters,
+						3,
+						false
+					);
+					m_host_write =
+						LLVM().LLVMAddFunction(m_module.get(), "write", m_host_write_type);
+				}
+				LLVMValueRef arguments[] = {
+					LLVM().LLVMConstInt(
+						LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+						HostedIOWritesToStderr(hosted_function) ? 2 : 1,
+						false
+					),
+					pointer,
+					length,
+				};
+				LLVMValueRef written = LLVM().LLVMBuildCall2(
+					m_builder.get(),
+					m_host_write_type,
+					m_host_write,
+					arguments,
+					3,
+					type.kind == Type::Kind::Void ? "" : "written"
+				);
+				if (HostedIOAppendsNewline(hosted_function))
+				{
+					if (!m_newline)
+					{
+						LLVMTypeRef  byte_type    = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMValueRef newline      = LLVM().LLVMConstInt(byte_type, '\n', false);
+						LLVMTypeRef  newline_type = LLVM().LLVMArrayType2(byte_type, 1);
+						m_newline =
+							LLVM().LLVMAddGlobal(m_module.get(), newline_type, ".rhenium.newline");
+						LLVM().LLVMSetInitializer(
+							m_newline,
+							LLVM().LLVMConstArray2(byte_type, &newline, 1)
+						);
+						LLVM().LLVMSetGlobalConstant(m_newline, 1);
+						LLVM().LLVMSetLinkage(m_newline, LLVMPrivateLinkage);
+						LLVM().LLVMSetUnnamedAddress(m_newline, LLVMGlobalUnnamedAddr);
+					}
+					LLVMValueRef newline_arguments[] = {
+						arguments[0],
+						m_newline,
+						LLVM()
+							.LLVMConstInt(LLVM().LLVMInt64TypeInContext(m_context.get()), 1, false),
+					};
+					LLVM().LLVMBuildCall2(
+						m_builder.get(),
+						m_host_write_type,
+						m_host_write,
+						newline_arguments,
+						3,
+						""
+					);
+					return result;
+				}
+				result.value = written;
 				return result;
 			}
 
@@ -1698,6 +1780,9 @@ namespace Rhenium::Native
 			const FunctionSymbol*                               m_current_symbol   = nullptr;
 			LLVMValueRef                                        m_current_function = nullptr;
 			LLVMBasicBlockRef                                   m_entry_block      = nullptr;
+			LLVMValueRef                                        m_host_write       = nullptr;
+			LLVMTypeRef                                         m_host_write_type  = nullptr;
+			LLVMValueRef                                        m_newline          = nullptr;
 			std::uint64_t                                       m_string_counter   = 0;
 		};
 	}  // namespace

@@ -72,7 +72,9 @@ dependency on LLVM's C++ ABI. Important lowering rules include:
   object or protocol;
 - `lut` expressions -> ordinary constant LLVM arrays with no initializer;
 - exhaustive `match` -> comparison branches and direct basic blocks;
-- `bits[A..B]` -> logical shift and truncation.
+- `bits[A..B]` -> logical shift and truncation;
+- predeclared `write_stdout`/`write_stderr` and `print`/`eprint` -> direct
+  calls to the host `write` function on file descriptors 1 and 2.
 
 The backend verifies every module with `LLVMVerifyModule`. Object output comes
 from `LLVMTargetMachineEmitToFile`; Clang is invoked only for final platform
@@ -96,6 +98,10 @@ and an argument vector rather than a shell command.
 `rheniumc` exposes that API. `RHENIUM_CC` selects the linker driver; the
 default prefers the pinned stack's Clang and then `/usr/bin/clang` for bootstrap
 developer hosts.
+
+The hosted output lowering is the only current standard-library hook. It is a
+small system ABI surface, not a Rhenium VM or object runtime; a program that
+does not call it has no dependency on it.
 
 ## LLVM and RPM integration
 

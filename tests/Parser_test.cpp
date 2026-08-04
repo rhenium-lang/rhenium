@@ -1,4 +1,3 @@
-#include "Lexer.h"
 #include "Parser.h"
 
 #include <gtest/gtest.h>
@@ -12,22 +11,19 @@ namespace
 
 	struct Parsed
 	{
-		TokenBuffer tokens;
 		ParseResult result;
 	};
 
 	Parsed Parse(std::string source)
 	{
 		Parsed parsed;
-		parsed.tokens = Lexer(std::move(source)).Lex();
-		parsed.result = Parser(parsed.tokens).ParseModule();
+		parsed.result = Parser(source).ParseModule();
 		return parsed;
 	}
 
 	TEST(RheniumParser, EmptyTranslationUnitIsValid)
 	{
 		Parsed parsed = Parse("");
-		ASSERT_FALSE(HasErrors(parsed.tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
 		ASSERT_NE(parsed.result.module, nullptr);
 		EXPECT_TRUE(parsed.result.module->declarations.empty());
@@ -44,7 +40,6 @@ Mode select(Mode input) {
 }
 )rhn";
 		Parsed            parsed = Parse(source);
-		ASSERT_FALSE(HasErrors(parsed.tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
 		const auto& declarations = parsed.result.module->declarations;
 		ASSERT_EQ(declarations.size(), 3u);
@@ -78,7 +73,6 @@ i32 all(const u8[] input) {
     match (index) { 0usize => { return 0i32; } _ => { return 2i32; } }
 }
 )rhn");
-		ASSERT_FALSE(HasErrors(parsed.tokens.diagnostics));
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
 		const Stmt& body = *parsed.result.module->declarations[1]->function->body;
 		ASSERT_EQ(body.statements.size(), 8u);
@@ -223,7 +217,7 @@ extern void sink(noalias const u8[] input, out usize written);
 		Parsed parsed = Parse(R"rhn(@@@
 i32 good() { return 0i32; }
 )rhn");
-		ASSERT_TRUE(HasErrors(parsed.tokens.diagnostics));
+		ASSERT_TRUE(HasErrors(parsed.result.diagnostics));
 		ASSERT_NE(parsed.result.module, nullptr);
 		ASSERT_EQ(parsed.result.module->declarations.size(), 1u);
 		EXPECT_EQ(parsed.result.module->declarations[0]->function->name, "good");

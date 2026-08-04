@@ -68,9 +68,10 @@ It normalizes:
 - long parenthesized parameter and argument groups into one item per line;
 - lookup-table entries, ranges, match arms, and control-flow headers.
 
-Leading line and block comments are retained from lexer trivia and placed at a
-stable indentation. Formatting the formatter's output again produces identical
-text for the tested language surface.
+Leading line and block comments are retained as source-backed lexer trivia and
+placed at a stable indentation. The formatter consumes the lexer incrementally;
+it does not build or retain a token buffer. Formatting the formatter's output
+again produces identical text for the tested language surface.
 
 If lexing or parsing fails, no rewrite occurs. The formatter prints the same
 file/line/source/caret diagnostic form as `rheniumc`, so an in-place request
@@ -82,7 +83,7 @@ cannot replace malformed input with a partial rendering.
 
 ```cpp
 std::string Formatter::Format(
-    const TokenBuffer& tokens,
+    std::string_view source,
     const Module& module,
     unsigned max_line_length = 120
 ) const;

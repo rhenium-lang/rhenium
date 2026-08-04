@@ -1,7 +1,6 @@
 #include "FormatterCLI.h"
 
 #include "Formatter.h"
-#include "Lexer.h"
 #include "Parser.h"
 #include "Source.h"
 
@@ -107,17 +106,14 @@ namespace Rhenium
 			std::ostream&      error
 		)
 		{
-			TokenBuffer tokens = Lexer(source).Lex();
-			ParseResult parsed = Parser(tokens).ParseModule();
-			if (HasErrors(tokens.diagnostics) || HasErrors(parsed.diagnostics) || !parsed.module)
+			ParseResult parsed = Parser(source).ParseModule();
+			if (HasErrors(parsed.diagnostics) || !parsed.module)
 			{
-				for (const Diagnostic& diagnostic: tokens.diagnostics)
-					error << FormatDiagnostic(diagnostic, name, source) << '\n';
 				for (const Diagnostic& diagnostic: parsed.diagnostics)
 					error << FormatDiagnostic(diagnostic, name, source) << '\n';
 				return std::nullopt;
 			}
-			return Formatter().Format(tokens, *parsed.module, line_length);
+			return Formatter().Format(source, *parsed.module, line_length);
 		}
 
 		bool WriteAll(int descriptor, std::string_view contents)

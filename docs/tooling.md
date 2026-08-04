@@ -36,8 +36,8 @@ run rhenium_lsp
 
 The package has focused GoogleTest targets for:
 
-- lexical coverage, literal decoding, parser shape/recovery, and source
-  diagnostics;
+- lexical coverage, zero-allocation million-line streaming, literal decoding,
+  parser shape/recovery, and source diagnostics;
 - exact typing, declaration validation, proof obligations, and proof-gated
   emission;
 - formatter behavior and every formatter CLI mode;
@@ -55,7 +55,8 @@ make test
 Useful focused commands include:
 
 ```bash
-make test parser_test
+make test frontend_allocation_test
+make test diagnostic_test
 make test semantics_test
 make test compiler_test
 make test formatter_cli_test

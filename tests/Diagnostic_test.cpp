@@ -1,4 +1,3 @@
-#include "Lexer.h"
 #include "Parser.h"
 #include "Semantics.h"
 #include "Source.h"
@@ -17,9 +16,7 @@ namespace
     return narrow + wide;
 }
 )rhn";
-		TokenBuffer       tokens = Lexer(source).Lex();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
-		ParseResult parsed = Parser(tokens).ParseModule();
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_NE(parsed.module, nullptr);
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
@@ -39,8 +36,7 @@ namespace
 		const std::string source = R"rhn(i32 main() {
     return 0i32;
 )rhn";
-		TokenBuffer       tokens = Lexer(source).Lex();
-		ParseResult       parsed = Parser(tokens).ParseModule();
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_EQ(parsed.diagnostics.size(), 1u);
 
 		EXPECT_EQ(

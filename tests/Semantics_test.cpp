@@ -1,4 +1,3 @@
-#include "Lexer.h"
 #include "Parser.h"
 #include "Semantics.h"
 
@@ -12,7 +11,6 @@ namespace
 
 	struct CheckedSource
 	{
-		TokenBuffer   token_buffer;
 		ParseResult   parse_result;
 		SemanticModel semantics;
 	};
@@ -20,10 +18,8 @@ namespace
 	CheckedSource Check(std::string source)
 	{
 		CheckedSource result;
-		result.token_buffer = Lexer(std::move(source)).Lex();
-		result.parse_result = Parser(result.token_buffer).ParseModule();
-		if (result.parse_result.module && !HasErrors(result.token_buffer.diagnostics)
-		    && !HasErrors(result.parse_result.diagnostics))
+		result.parse_result = Parser(source).ParseModule();
+		if (result.parse_result.module && !HasErrors(result.parse_result.diagnostics))
 		{
 			result.semantics = TypeChecker().Check(*result.parse_result.module);
 			if (!HasErrors(result.semantics.diagnostics))
@@ -68,7 +64,6 @@ i32 main() {
     return write_stdout(text) == 5isize ? 0i32 : 1i32;
 }
 )rhn");
-		EXPECT_FALSE(HasErrors(accepted.token_buffer.diagnostics));
 		EXPECT_FALSE(HasErrors(accepted.parse_result.diagnostics));
 		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
 
@@ -112,7 +107,6 @@ const u8[256] inverse = lut(default = invalid) {
     b'/' => 63u8;
 };
 )rhn");
-		EXPECT_FALSE(HasErrors(checked.token_buffer.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
@@ -213,7 +207,6 @@ i32 main() {
     return i32(count);
 }
 )rhn");
-		EXPECT_FALSE(HasErrors(checked.token_buffer.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}

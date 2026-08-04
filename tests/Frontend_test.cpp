@@ -30,9 +30,7 @@ export i32 main() {
 }
 )rhn";
 
-		TokenBuffer tokens = Lexer(source).Lex();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
-		ParseResult parsed = Parser(tokens).ParseModule();
+		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		ASSERT_NE(parsed.module, nullptr);
 		EXPECT_EQ(parsed.module->name, "tests.frontend");
@@ -52,17 +50,13 @@ requires n <= 1024usize
 }
 )rhn";
 
-		TokenBuffer tokens = Lexer(source).Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		EXPECT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult parsed = Parser(source).ParseModule();
 		EXPECT_TRUE(HasErrors(parsed.diagnostics));
 	}
 
 	TEST(RheniumFrontend, RejectsPrefixMemoryTypes)
 	{
-		TokenBuffer tokens = Lexer("extern void consume([]const u8 source);").Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		EXPECT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult parsed = Parser("extern void consume([]const u8 source);").ParseModule();
 		EXPECT_TRUE(HasErrors(parsed.diagnostics));
 	}
 
@@ -75,12 +69,12 @@ extern void consume(noalias const u8[] source, out usize written);
 const u8[4] magic = b"TN\0\1";
 )rhn";
 
-		TokenBuffer tokens = Lexer(source).Lex();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
-		ASSERT_FALSE(tokens.tokens.empty());
-		EXPECT_NE(tokens.tokens.front().leading_trivia.find("Views"), std::string::npos);
+		Lexer       lexer(source);
+		const Token first = lexer.Next();
+		ASSERT_FALSE(HasErrors(lexer.TakeDiagnostics()));
+		EXPECT_NE(first.leading_trivia.find("Views"), std::string_view::npos);
 
-		ParseResult parsed = Parser(tokens).ParseModule();
+		ParseResult parsed = Parser(source).ParseModule();
 		EXPECT_FALSE(HasErrors(parsed.diagnostics));
 		ASSERT_EQ(parsed.module->declarations.size(), 2u);
 		const Parameter& source_parameter = parsed.module->declarations[0]->function->parameters[0];
@@ -103,9 +97,7 @@ extern void shapes(
 );
 )rhn";
 
-		TokenBuffer tokens = Lexer(source).Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		ASSERT_EQ(parsed.module->declarations.size(), 1u);
 		const auto& parameters = parsed.module->declarations.front()->function->parameters;
@@ -128,13 +120,11 @@ extern void shapes(
 
 	TEST(RheniumFrontend, DistinguishesConstPointerResultFromGlobalConst)
 	{
-		TokenBuffer tokens = Lexer(R"rhn(
+		const std::string source = R"rhn(
 extern const u8* bytes();
 const u8[2] marker = b"TN";
-)rhn")
-		                         .Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		ASSERT_EQ(parsed.module->declarations.size(), 2u);
 		ASSERT_NE(parsed.module->declarations[0]->function, nullptr);
@@ -148,7 +138,7 @@ const u8[2] marker = b"TN";
 
 	TEST(RheniumFrontend, ParsesLookupTablesAndMatchArms)
 	{
-		TokenBuffer tokens = Lexer(R"rhn(
+		const std::string source = R"rhn(
 const u8[8] table = lut(default = 9u8) {
     1usize..=3usize => 4u8..=6u8;
     7usize => 8u8;
@@ -160,10 +150,8 @@ i32 classify(u8 value) {
         _ => { return 0i32; }
     }
 }
-)rhn")
-		                         .Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		ASSERT_EQ(parsed.module->declarations.size(), 2u);
 		const Expr* table = parsed.module->declarations[0]->global->value.get();

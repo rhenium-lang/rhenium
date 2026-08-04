@@ -27,6 +27,22 @@ Integer and byte literals are decoded once in `Literals.cpp`. Both semantic
 analysis and code generation consume that result, so spelling, suffix,
 overflow, and escape rules cannot drift between passes.
 
+The lexer and parser use a zero-allocation streaming frontend model. `Lexer` borrows
+one `std::string_view` and returns one trivially-copyable `Token` at a time.
+Token spelling and leading trivia are views into that source; neither is copied
+or separately allocated. Keywords come from a fixed compile-time table, not a
+runtime hash map. A successful lex therefore performs no heap allocation.
+Diagnostics own their messages only on an error path.
+
+`Parser` owns the lexer plus only its current and previous tokens. It does not
+retain a token vector, duplicate the source, or scan a materialized token array
+for lookahead. Valid-parse allocations belong to the resulting AST: nodes,
+owned identifier/literal spellings, and child collections. The formatter also
+walks a streaming lexer, and the language server does not cache a second token
+representation. Regression tests stream one million lines with zero lexer
+allocations and verify that adding one million lines of trivia does not change
+the parser's allocation count for an otherwise identical AST.
+
 Top-level declarations are collected before function bodies are checked. A
 single top-level namespace covers functions, globals, enums, and hosted names;
 cross-kind collisions are diagnosed before LLVM sees them. Expression entries

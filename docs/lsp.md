@@ -39,8 +39,11 @@ workspace-wide indexing.
 Every open or changed document is rebuilt as one coherent snapshot:
 
 ```text
-text -> tokens -> AST -> semantic model -> proof diagnostics -> symbol index
+text -> streaming lexer/parser -> AST -> semantic model -> proof diagnostics -> symbol index
 ```
+
+Tokens are transient source views. A document does not retain a duplicate
+source string or a token array after parsing.
 
 Lexer/parser errors stop semantic analysis. Type errors stop proof analysis.
 All available diagnostics are published in source order and labeled with their

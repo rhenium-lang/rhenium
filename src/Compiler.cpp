@@ -1,6 +1,5 @@
 #include "Compiler.h"
 
-#include "Lexer.h"
 #include "Parser.h"
 #include "Semantics.h"
 
@@ -101,12 +100,7 @@ namespace Rhenium
 	CompileResult Compiler::Compile(const std::string& source, const CompileOptions& options) const
 	{
 		CompileResult result;
-		TokenBuffer   tokens = Lexer(source).Lex();
-		Append(result.diagnostics, tokens.diagnostics);
-		if (HasErrors(result.diagnostics))
-			return result;
-
-		ParseResult parsed = Parser(tokens).ParseModule();
+		ParseResult   parsed = Parser(source).ParseModule();
 		Append(result.diagnostics, parsed.diagnostics);
 		if (HasErrors(result.diagnostics) || !parsed.module)
 			return result;

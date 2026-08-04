@@ -1,9 +1,9 @@
 #pragma once
 
 #include "AST.h"
-#include "Token.h"
 
 #include <string>
+#include <string_view>
 
 namespace Rhenium
 {
@@ -11,9 +11,9 @@ namespace Rhenium
 	{
 	public:
 		std::string Format(
-			const TokenBuffer& tokens,
-			const Module&      module,
-			unsigned           line_length = 120
+			std::string_view source,
+			const Module&    module,
+			unsigned         line_length = 120
 		) const;
 	};
 }  // namespace Rhenium

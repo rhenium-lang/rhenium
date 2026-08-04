@@ -1,10 +1,13 @@
 #pragma once
 
 #include "AST.h"
-#include "Token.h"
+#include "Lexer.h"
 
+#include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Rhenium
@@ -18,31 +21,38 @@ namespace Rhenium
 	class Parser
 	{
 	public:
-		explicit Parser(const TokenBuffer& tokens);
+		explicit Parser(std::string_view source);
+		template<std::size_t Size>
+		explicit Parser(const char (&source)[Size])
+			: Parser(std::string_view(source, Size - 1))
+		{}
+		Parser(std::string&&) = delete;
 
 		ParseResult ParseModule();
 
 	private:
-		const Token& Current() const;
-		const Token& Previous() const;
-		const Token& Peek(std::size_t lookahead) const;
-		bool         AtEnd() const;
-		bool         Check(TokenKind kind) const;
-		bool         Match(TokenKind kind);
-		const Token& Advance();
-		const Token* Expect(TokenKind kind, const std::string& message);
-		void Error(const Token& token, const std::string& message, const std::string& detail = {});
+		const Token&         Current() const;
+		const Token&         Previous() const;
+		bool                 AtEnd() const;
+		bool                 Check(TokenKind kind) const;
+		bool                 Match(TokenKind kind);
+		Token                Advance();
+		std::optional<Token> Expect(TokenKind kind, std::string_view message);
+		void Error(const Token& token, std::string_view message, std::string detail = {});
 		void SynchronizeDeclaration();
 
 		std::unique_ptr<Decl> ParseDeclaration();
 		std::unique_ptr<Decl> ParseEnumDeclaration();
-		std::unique_ptr<Decl> ParseGlobalDeclaration();
+		std::unique_ptr<Decl> ParseGlobalDeclaration(SourceSpan begin, TypeSyntax type, Token name);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
-			bool is_export,
-			bool is_inline,
-			bool is_extern
+			bool       is_export,
+			bool       is_inline,
+			bool       is_extern,
+			SourceSpan begin,
+			TypeSyntax return_type,
+			Token      name
 		);
-		TypeSyntax ParseType();
+		TypeSyntax ParseType(bool leading_const = false);
 		Parameter  ParseParameter();
 
 		std::unique_ptr<Stmt> ParseBlock();
@@ -67,8 +77,10 @@ namespace Rhenium
 		int                   BinaryPrecedence(TokenKind kind) const;
 		bool                  IsAssignmentOperator(TokenKind kind) const;
 
-		const TokenBuffer&      m_tokens;
-		std::size_t             m_index = 0;
+		Lexer                   m_lexer;
+		Token                   m_current;
+		Token                   m_previous;
+		std::size_t             m_consumed_tokens = 0;
 		std::vector<Diagnostic> m_diagnostics;
 	};
 }  // namespace Rhenium

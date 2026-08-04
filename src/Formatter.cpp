@@ -1,7 +1,7 @@
 #include "Formatter.h"
 
-#include <algorithm>
-#include <cctype>
+#include "Lexer.h"
+
 #include <string>
 #include <vector>
 
@@ -120,10 +120,10 @@ namespace Rhenium
 				}
 			}
 
-			void Text(const std::string& text)
+			void Text(std::string_view text)
 			{
 				Indent();
-				m_output += text;
+				m_output.append(text.data(), text.size());
 				m_column += static_cast<unsigned>(text.size());
 			}
 
@@ -144,7 +144,7 @@ namespace Rhenium
 				m_continuation_indent = continuation_indent;
 			}
 
-			void Comment(const std::string& comment, bool inline_comment)
+			void Comment(std::string_view comment, bool inline_comment)
 			{
 				if (inline_comment)
 				{
@@ -183,18 +183,17 @@ namespace Rhenium
 		};
 
 		bool ShouldWrapParenthesizedGroup(
-			const TokenBuffer& tokens,
-			std::size_t        open_index,
-			unsigned           current_column,
-			unsigned           max_line_length
+			Lexer    lexer,
+			unsigned current_column,
+			unsigned max_line_length
 		)
 		{
 			unsigned depth       = 0;
 			unsigned estimated   = current_column;
 			bool     has_content = false;
-			for (std::size_t index = open_index + 1; index < tokens.tokens.size(); ++index)
+			for (;;)
 			{
-				const Token& token = tokens.tokens[index];
+				const Token token = lexer.Next();
 				if (token.kind == TokenKind::End)
 					return false;
 				if (token.kind == TokenKind::LeftParen)
@@ -205,7 +204,7 @@ namespace Rhenium
 						return has_content && estimated > max_line_length;
 					--depth;
 				}
-				if (depth == 0 && token.leading_trivia.find("//") != std::string::npos)
+				if (depth == 0 && token.leading_trivia.find("//") != std::string_view::npos)
 					return true;
 				has_content  = true;
 				estimated   += static_cast<unsigned>(token.text.size()) + 1;
@@ -213,7 +212,7 @@ namespace Rhenium
 			return false;
 		}
 
-		void EmitTriviaComments(Writer& writer, const std::string& trivia)
+		void EmitTriviaComments(Writer& writer, std::string_view trivia)
 		{
 			std::size_t index = 0;
 			while (index < trivia.size())
@@ -224,17 +223,18 @@ namespace Rhenium
 					writer.Comment(
 						trivia.substr(
 							index,
-							end == std::string::npos ? trivia.size() - index : end - index
+							end == std::string_view::npos ? trivia.size() - index : end - index
 						),
 						!writer.LineStart()
 					);
-					index = end == std::string::npos ? trivia.size() : end + 1;
+					index = end == std::string_view::npos ? trivia.size() : end + 1;
 					continue;
 				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '*')
 				{
 					const std::size_t close = trivia.find("*/", index + 2);
-					const std::size_t end = close == std::string::npos ? trivia.size() : close + 2;
+					const std::size_t end =
+						close == std::string_view::npos ? trivia.size() : close + 2;
 					writer.Comment(trivia.substr(index, end - index), !writer.LineStart());
 					index = end;
 					continue;
@@ -288,12 +288,13 @@ namespace Rhenium
 	}  // namespace
 
 	std::string Formatter::Format(
-		const TokenBuffer& tokens,
-		const Module&      module,
-		unsigned           max_line_length
+		std::string_view source,
+		const Module&    module,
+		unsigned         max_line_length
 	) const
 	{
 		Writer                        writer;
+		Lexer                         lexer(source);
 		const std::vector<SourceSpan> type_spans           = CollectTypeSpans(module);
 		TokenKind                     previous             = TokenKind::End;
 		bool                          previous_in_type     = false;
@@ -301,9 +302,9 @@ namespace Rhenium
 		unsigned                      pending_conditionals = 0;
 		std::vector<bool>             wrapped_parentheses;
 		unsigned                      wrapped_depth = 0;
-		for (std::size_t token_index = 0; token_index < tokens.tokens.size(); ++token_index)
+		for (;;)
 		{
-			const Token& token = tokens.tokens[token_index];
+			const Token token = lexer.Next();
 			EmitTriviaComments(writer, token.leading_trivia);
 			if (token.kind == TokenKind::End)
 				break;
@@ -386,12 +387,8 @@ namespace Rhenium
 				    || previous == TokenKind::KwGuard)
 					writer.Space();
 				writer.Text("(");
-				const bool wrap = ShouldWrapParenthesizedGroup(
-					tokens,
-					token_index,
-					writer.Column(),
-					max_line_length
-				);
+				const bool wrap =
+					ShouldWrapParenthesizedGroup(lexer, writer.Column(), max_line_length);
 				wrapped_parentheses.push_back(wrap);
 				if (wrap)
 				{

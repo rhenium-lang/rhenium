@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,13 +26,13 @@ namespace Rhenium
 		std::string                 name;
 		std::uint64_t               array_length = 0;
 		bool                        is_const     = false;
-		std::shared_ptr<TypeSyntax> element;
+		std::unique_ptr<TypeSyntax> element;
 
-		static TypeSyntax Named(std::string name, SourceSpan span)
+		static TypeSyntax Named(std::string_view name, SourceSpan span)
 		{
 			TypeSyntax type;
 			type.kind = Kind::Named;
-			type.name = std::move(name);
+			type.name.assign(name);
 			type.span = span;
 			return type;
 		}

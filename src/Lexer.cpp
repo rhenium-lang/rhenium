@@ -1,13 +1,14 @@
 #include "Lexer.h"
 
 #include <cctype>
-#include <unordered_map>
+#include <string>
+#include <utility>
 
 namespace Rhenium
 {
 	namespace
 	{
-		const std::unordered_map<std::string, TokenKind> keywords = {
+		constexpr std::pair<std::string_view, TokenKind> keywords[] = {
 			{   "module",    TokenKind::KwModule},
 			{   "export",    TokenKind::KwExport},
 			{   "inline",    TokenKind::KwInline},
@@ -45,6 +46,16 @@ namespace Rhenium
 			return value == '_' || std::isalnum(static_cast<unsigned char>(value)) != 0;
 		}
 	}  // namespace
+
+	TokenKind Lexer::ClassifyIdentifier(std::string_view text)
+	{
+		for (const auto& [keyword, kind]: keywords)
+		{
+			if (text == keyword)
+				return kind;
+		}
+		return TokenKind::Identifier;
+	}
 
 	const char* TokenKindName(TokenKind kind)
 	{
@@ -172,20 +183,22 @@ namespace Rhenium
 		return SourcePosition{static_cast<std::uint32_t>(m_offset), m_line, m_column};
 	}
 
-	void Lexer::AddToken(TokenKind kind, SourcePosition begin, std::string leading_trivia)
+	Token Lexer::MakeToken(
+		TokenKind        kind,
+		SourcePosition   begin,
+		std::string_view leading_trivia
+	) const
 	{
 		const SourcePosition end = Position();
-		m_tokens.push_back(
-			Token{
-				kind,
-				SourceSpan{begin, end},
-				m_source.substr(begin.offset, end.offset - begin.offset),
-				std::move(leading_trivia),
-        }
-		);
+		return Token{
+			kind,
+			SourceSpan{begin, end},
+			m_source.substr(begin.offset, end.offset - begin.offset),
+			leading_trivia,
+		};
 	}
 
-	void Lexer::AddDiagnostic(SourcePosition begin, const std::string& message)
+	void Lexer::AddDiagnostic(SourcePosition begin, std::string message)
 	{
 		m_diagnostics.push_back(
 			Diagnostic{
@@ -198,7 +211,7 @@ namespace Rhenium
 		);
 	}
 
-	std::string Lexer::ConsumeTrivia()
+	std::string_view Lexer::ConsumeTrivia()
 	{
 		const std::size_t begin = m_offset;
 		for (;;)
@@ -240,22 +253,17 @@ namespace Rhenium
 		return m_source.substr(begin, m_offset - begin);
 	}
 
-	void Lexer::LexIdentifier(SourcePosition begin, std::string leading_trivia)
+	Token Lexer::LexIdentifier(SourcePosition begin, std::string_view leading_trivia)
 	{
 		while (IsIdentifierContinue(Peek()))
 		{
 			Advance();
 		}
-		const std::string text  = m_source.substr(begin.offset, m_offset - begin.offset);
-		const auto        found = keywords.find(text);
-		AddToken(
-			found == keywords.end() ? TokenKind::Identifier : found->second,
-			begin,
-			std::move(leading_trivia)
-		);
+		const std::string_view text = m_source.substr(begin.offset, m_offset - begin.offset);
+		return MakeToken(ClassifyIdentifier(text), begin, leading_trivia);
 	}
 
-	void Lexer::LexNumber(SourcePosition begin, std::string leading_trivia)
+	Token Lexer::LexNumber(SourcePosition begin, std::string_view leading_trivia)
 	{
 		if (m_source[begin.offset] == '0' && (Peek() == 'x' || Peek() == 'X'))
 		{
@@ -284,10 +292,11 @@ namespace Rhenium
 		{
 			Advance();
 		}
-		AddToken(TokenKind::Integer, begin, std::move(leading_trivia));
+		return MakeToken(TokenKind::Integer, begin, leading_trivia);
 	}
 
-	void Lexer::LexQuoted(SourcePosition begin, std::string leading_trivia, bool bytes, char quote)
+	Token
+	Lexer::LexQuoted(SourcePosition begin, std::string_view leading_trivia, bool bytes, char quote)
 	{
 		bool escaped = false;
 		while (!AtEnd())
@@ -305,13 +314,12 @@ namespace Rhenium
 			}
 			if (value == quote)
 			{
-				AddToken(
+				return MakeToken(
 					bytes ? (quote == '\'' ? TokenKind::ByteCharacter : TokenKind::ByteString)
 						  : TokenKind::String,
 					begin,
-					std::move(leading_trivia)
+					leading_trivia
 				);
-				return;
 			}
 			if (value == '\n' && quote == '\'')
 			{
@@ -319,32 +327,21 @@ namespace Rhenium
 			}
 		}
 		AddDiagnostic(begin, "unterminated quoted literal");
-		AddToken(
-			bytes ? TokenKind::ByteString : TokenKind::String,
-			begin,
-			std::move(leading_trivia)
-		);
+		return MakeToken(bytes ? TokenKind::ByteString : TokenKind::String, begin, leading_trivia);
 	}
 
-	TokenBuffer Lexer::Lex()
+	Token Lexer::Next()
 	{
-		while (!AtEnd())
+		for (;;)
 		{
-			std::string leading_trivia = ConsumeTrivia();
+			const std::string_view leading_trivia = ConsumeTrivia();
 			if (AtEnd())
 			{
-				m_tokens.push_back(
-					Token{
-						TokenKind::End,
-						SourceSpan{Position(), Position()},
-						{},
-						std::move(leading_trivia)
-                }
-				);
-				return TokenBuffer{
-					std::move(m_source),
-					std::move(m_tokens),
-					std::move(m_diagnostics)
+				return Token{
+					TokenKind::End,
+					SourceSpan{Position(), Position()},
+					{},
+					leading_trivia,
 				};
 			}
 
@@ -355,23 +352,17 @@ namespace Rhenium
 				if (value == 'b' && (Peek() == '\'' || Peek() == '"'))
 				{
 					const char quote = Advance();
-					LexQuoted(begin, std::move(leading_trivia), true, quote);
+					return LexQuoted(begin, leading_trivia, true, quote);
 				}
-				else
-				{
-					LexIdentifier(begin, std::move(leading_trivia));
-				}
-				continue;
+				return LexIdentifier(begin, leading_trivia);
 			}
 			if (std::isdigit(static_cast<unsigned char>(value)) != 0)
 			{
-				LexNumber(begin, std::move(leading_trivia));
-				continue;
+				return LexNumber(begin, leading_trivia);
 			}
 			if (value == '\'' || value == '"')
 			{
-				LexQuoted(begin, std::move(leading_trivia), false, value);
-				continue;
+				return LexQuoted(begin, leading_trivia, false, value);
 			}
 
 			TokenKind kind  = TokenKind::End;
@@ -439,17 +430,7 @@ namespace Rhenium
 				AddDiagnostic(begin, std::string("unexpected character `") + value + '`');
 				continue;
 			}
-			AddToken(kind, begin, std::move(leading_trivia));
+			return MakeToken(kind, begin, leading_trivia);
 		}
-
-		m_tokens.push_back(
-			Token{
-				TokenKind::End,
-				SourceSpan{Position(), Position()},
-				{},
-				{}
-        }
-		);
-		return TokenBuffer{std::move(m_source), std::move(m_tokens), std::move(m_diagnostics)};
 	}
 }  // namespace Rhenium

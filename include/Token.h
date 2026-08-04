@@ -2,8 +2,7 @@
 
 #include "Source.h"
 
-#include <string>
-#include <vector>
+#include <string_view>
 
 namespace Rhenium
 {
@@ -93,18 +92,11 @@ namespace Rhenium
 
 	struct Token
 	{
-		TokenKind   kind = TokenKind::End;
-		SourceSpan  span;
-		std::string text;
-		std::string leading_trivia;
+		TokenKind        kind = TokenKind::End;
+		SourceSpan       span;
+		std::string_view text;
+		std::string_view leading_trivia;
 	};
 
 	const char* TokenKindName(TokenKind kind);
-
-	struct TokenBuffer
-	{
-		std::string             source;
-		std::vector<Token>      tokens;
-		std::vector<Diagnostic> diagnostics;
-	};
 }  // namespace Rhenium

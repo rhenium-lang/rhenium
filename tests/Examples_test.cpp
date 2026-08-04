@@ -1,6 +1,5 @@
 #include "Compiler.h"
 #include "Formatter.h"
-#include "Lexer.h"
 #include "Parser.h"
 #include "Source.h"
 
@@ -125,12 +124,10 @@ namespace
 			options.input_name       = source_path;
 			options.output_path      = output_path;
 			const std::string source = Read(source_path);
-			TokenBuffer       tokens = Lexer(source).Lex();
-			ParseResult       parsed = Parser(tokens).ParseModule();
-			ASSERT_FALSE(HasErrors(tokens.diagnostics));
+			ParseResult       parsed = Parser(source).ParseModule();
 			ASSERT_FALSE(HasErrors(parsed.diagnostics));
 			ASSERT_NE(parsed.module, nullptr);
-			EXPECT_EQ(Formatter().Format(tokens, *parsed.module), source)
+			EXPECT_EQ(Formatter().Format(source, *parsed.module), source)
 				<< "example source must remain canonically formatted";
 			for (std::size_t offset = 0;
 			     (offset = source.find("requires ", offset)) != std::string::npos;

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -11,7 +12,28 @@ namespace
 {
 	using namespace Rhenium;
 
-	std::vector<TokenKind> Kinds(const TokenBuffer& buffer)
+	struct Lexed
+	{
+		std::vector<Token>      tokens;
+		std::vector<Diagnostic> diagnostics;
+	};
+
+	Lexed LexAll(std::string_view source)
+	{
+		Lexed result;
+		Lexer lexer(source);
+		for (;;)
+		{
+			Token token = lexer.Next();
+			result.tokens.push_back(token);
+			if (token.kind == TokenKind::End)
+				break;
+		}
+		result.diagnostics = lexer.TakeDiagnostics();
+		return result;
+	}
+
+	std::vector<TokenKind> Kinds(const Lexed& buffer)
 	{
 		std::vector<TokenKind> result;
 		for (const Token& token: buffer.tokens)
@@ -55,7 +77,7 @@ namespace
 		std::string source;
 		for (const auto& keyword: keywords)
 			source += std::string(keyword.first) + ' ';
-		const TokenBuffer buffer = Lexer(source).Lex();
+		const Lexed buffer = LexAll(source);
 		ASSERT_FALSE(HasErrors(buffer.diagnostics));
 		ASSERT_EQ(buffer.tokens.size(), keywords.size() + 1);
 		for (std::size_t index = 0; index < keywords.size(); ++index)
@@ -97,7 +119,7 @@ namespace
 			TokenKind::FatArrow,       TokenKind::DotDot,
 			TokenKind::DotDotEqual,    TokenKind::End,
 		};
-		const TokenBuffer buffer = Lexer(source).Lex();
+		const Lexed buffer = LexAll(source);
 		EXPECT_FALSE(HasErrors(buffer.diagnostics));
 		EXPECT_EQ(Kinds(buffer), expected);
 		for (const Token& token: buffer.tokens)
@@ -106,7 +128,7 @@ namespace
 
 	TEST(RheniumLexer, KeepsNumericSpellingForSemanticValidation)
 	{
-		const TokenBuffer buffer = Lexer("0 1_000 0xffu8 0XCA_FEusize 0b1010u6 42i17 7isize").Lex();
+		const Lexed buffer = LexAll("0 1_000 0xffu8 0XCA_FEusize 0b1010u6 42i17 7isize");
 		ASSERT_FALSE(HasErrors(buffer.diagnostics));
 		ASSERT_EQ(buffer.tokens.size(), 8u);
 		for (std::size_t index = 0; index + 1 < buffer.tokens.size(); ++index)
@@ -117,8 +139,7 @@ namespace
 
 	TEST(RheniumLexer, DistinguishesStringsByteStringsAndByteCharacters)
 	{
-		const TokenBuffer buffer =
-			Lexer(R"rhn("text\n" 'x' b"bytes\x00" b'\n' b'\'' "quote\"")rhn").Lex();
+		const Lexed buffer = LexAll(R"rhn("text\n" 'x' b"bytes\x00" b'\n' b'\'' "quote\"")rhn");
 		ASSERT_FALSE(HasErrors(buffer.diagnostics));
 		EXPECT_EQ(
 			Kinds(buffer),
@@ -137,7 +158,7 @@ namespace
 	TEST(RheniumLexer, RetainsAllLeadingTriviaOnTheFollowingToken)
 	{
 		const std::string source = "// first\n/* second\nline */  \n\tvalue // eof";
-		const TokenBuffer buffer = Lexer(source).Lex();
+		const Lexed       buffer = LexAll(source);
 		ASSERT_FALSE(HasErrors(buffer.diagnostics));
 		ASSERT_EQ(buffer.tokens.size(), 2u);
 		EXPECT_EQ(buffer.tokens.front().text, "value");
@@ -156,7 +177,7 @@ namespace
 				 {    "b'newline\n", "unterminated quoted literal"},
         })
 		{
-			const TokenBuffer buffer = Lexer(sample.first).Lex();
+			const Lexed buffer = LexAll(sample.first);
 			ASSERT_TRUE(HasErrors(buffer.diagnostics));
 			ASSERT_FALSE(buffer.diagnostics.empty());
 			EXPECT_NE(buffer.diagnostics.front().message.find(sample.second), std::string::npos);
@@ -166,7 +187,7 @@ namespace
 
 	TEST(RheniumLexer, ReportsUnexpectedBytesAndContinuesLexing)
 	{
-		const TokenBuffer buffer = Lexer("left @ right").Lex();
+		const Lexed buffer = LexAll("left @ right");
 		ASSERT_EQ(buffer.diagnostics.size(), 1u);
 		EXPECT_EQ(buffer.diagnostics.front().phase, DiagnosticPhase::Lexer);
 		EXPECT_NE(buffer.diagnostics.front().message.find("@"), std::string::npos);
@@ -177,7 +198,7 @@ namespace
 
 	TEST(RheniumLexer, EmptyInputStillProducesAStableEndToken)
 	{
-		const TokenBuffer buffer = Lexer("").Lex();
+		const Lexed buffer = LexAll("");
 		ASSERT_EQ(buffer.tokens.size(), 1u);
 		EXPECT_EQ(buffer.tokens.front().kind, TokenKind::End);
 		EXPECT_EQ(buffer.tokens.front().span.begin.offset, 0u);

@@ -1,4 +1,3 @@
-#include "Lexer.h"
 #include "Parser.h"
 #include "Semantics.h"
 
@@ -13,7 +12,6 @@ namespace
 
 	struct Checked
 	{
-		TokenBuffer   tokens;
 		ParseResult   parsed;
 		SemanticModel model;
 	};
@@ -21,10 +19,8 @@ namespace
 	Checked TypeCheck(std::string source)
 	{
 		Checked checked;
-		checked.tokens = Lexer(std::move(source)).Lex();
-		checked.parsed = Parser(checked.tokens).ParseModule();
-		if (!HasErrors(checked.tokens.diagnostics) && !HasErrors(checked.parsed.diagnostics)
-		    && checked.parsed.module)
+		checked.parsed = Parser(source).ParseModule();
+		if (!HasErrors(checked.parsed.diagnostics) && checked.parsed.module)
 			checked.model = TypeChecker().Check(*checked.parsed.module);
 		return checked;
 	}
@@ -48,7 +44,6 @@ namespace
 i17 signed_value(i17 value) { return value + 1i17; }
 u1 bit(bool flag) { return flag ? 1u1 : 0u1; }
 )rhn");
-		EXPECT_FALSE(HasErrors(checked.tokens.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.parsed.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.model.diagnostics));
 		EXPECT_TRUE(checked.model.type_checked);

@@ -1,5 +1,4 @@
 #include "LLVMCodeGenerator.h"
-#include "Lexer.h"
 #include "Parser.h"
 #include "Semantics.h"
 
@@ -20,9 +19,7 @@ i32 main() {
     return value;
 }
 )rhn";
-		TokenBuffer       tokens = Lexer(source).Lex();
-		ParseResult       parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		ASSERT_FALSE(HasErrors(semantics.diagnostics));
@@ -51,9 +48,7 @@ i32 main() {
     return i32(first(data));
 }
 )rhn";
-		TokenBuffer       tokens = Lexer(source).Lex();
-		ParseResult       parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		Prover().Prove(*parsed.module, semantics);
@@ -72,8 +67,7 @@ i32 main() {
 
 	TEST(RheniumLLVMCodeGenerator, RefusesToRunWithoutACompletedProof)
 	{
-		TokenBuffer tokens = Lexer("i32 main() { return 0i32; }").Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
+		ParseResult parsed = Parser("i32 main() { return 0i32; }").ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		ASSERT_TRUE(semantics.type_checked);
@@ -98,9 +92,7 @@ i32 main() {
     return i32(divide(6i8, 2i8));
 }
 )rhn";
-		TokenBuffer       tokens = Lexer(source).Lex();
-		ParseResult       parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		Prover().Prove(*parsed.module, semantics);
@@ -115,7 +107,7 @@ i32 main() {
 
 	TEST(RheniumLLVMCodeGenerator, ZeroExtendsNarrowUnsignedIndexesForGep)
 	{
-		TokenBuffer tokens = Lexer(R"rhn(
+		const std::string source = R"rhn(
 i32 select(u8 index) {
     var u8[256] data;
     return i32(data[index]);
@@ -124,10 +116,8 @@ i32 select(u8 index) {
 i32 main() {
     return select(200u8);
 }
-)rhn")
-		                         .Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		Prover().Prove(*parsed.module, semantics);
@@ -142,7 +132,7 @@ i32 main() {
 
 	TEST(RheniumLLVMCodeGenerator, ConvertsProvedShiftCountToTheLeftOperandWidth)
 	{
-		TokenBuffer tokens = Lexer(R"rhn(
+		const std::string source = R"rhn(
 u32 shift(u32 value, u8 amount)
 requires amount < 32u8
 {
@@ -152,10 +142,8 @@ requires amount < 32u8
 i32 main() {
     return i32(shift(3u32, 2u8));
 }
-)rhn")
-		                         .Lex();
-		ParseResult parsed = Parser(tokens).ParseModule();
-		ASSERT_FALSE(HasErrors(tokens.diagnostics));
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		SemanticModel semantics = TypeChecker().Check(*parsed.module);
 		Prover().Prove(*parsed.module, semantics);

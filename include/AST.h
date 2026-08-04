@@ -87,7 +87,6 @@ namespace Rhenium
 			If,
 			While,
 			For,
-			Guard,
 			Match,
 			Break,
 			Continue,

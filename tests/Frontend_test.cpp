@@ -23,7 +23,7 @@ requires left <= usize.max - right
 export i32 main() {
     var usize value = 1usize;
     value += 2usize;
-    guard (value == 3usize) else {
+    if (value != 3usize) {
         return 1i32;
     }
     return 0i32;

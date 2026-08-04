@@ -20,7 +20,7 @@ inline usize encoded_len(usize count) requires count <= 3usize * (usize.max / 4u
 inline usize decoded_capacity(usize count) {
     return(count / 4usize) * 3usize;
 } // Encode any byte slice. The destination contract is a caller obligation.
-// The explicit loop/guard relations are proof facts for every memory access;
+// The explicit loop/branch relations are proof facts for every memory access;
 // the compiler never inserts an implicit bounds check.
 
 usize encode(noalias const u8[] source, noalias u8[] destination) requires source.len <= 3usize * (usize.max / 4usize) requires destination.len >= encoded_len(
@@ -31,7 +31,7 @@ usize encode(noalias const u8[] source, noalias u8[] destination) requires sourc
     while (source_pos < source.len && source_pos + 2usize < source.len) {
         // This follows from the capacity contract. Spelling it here also gives
         // the deliberately small first prover a local relational fact.
-        guard destination_pos < destination.len && destination_pos + 3usize < destination.len else {
+        if (destination_pos >= destination.len || destination_pos + 3usize >= destination.len) {
             return destination_pos;
         }
         const u8 a = source[source_pos + 0usize];
@@ -50,7 +50,7 @@ usize encode(noalias const u8[] source, noalias u8[] destination) requires sourc
         destination_pos += 4usize;
     }
     if (source_pos < source.len) {
-        guard destination_pos < destination.len && destination_pos + 3usize < destination.len else {
+        if (destination_pos >= destination.len || destination_pos + 3usize >= destination.len) {
             return destination_pos;
         }
         const u8 a = source[source_pos];
@@ -85,11 +85,11 @@ DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usiz
     }
     while (source_pos < source.len) {
         // Divisibility and the four-byte cursor make this true for every
-        // conforming call; the guard exposes that fact to today's prover.
-        guard source_pos + 3usize < source.len else {
+        // conforming call; the branch exposes that fact to today's prover.
+        if (source_pos + 3usize >= source.len) {
             return.invalid_padding;
         }
-        guard destination_pos < destination.len && destination_pos + 2usize < destination.len else {
+        if (destination_pos >= destination.len || destination_pos + 2usize >= destination.len) {
             return.invalid_padding;
         }
         const u8 c0 = source[source_pos + 0usize];

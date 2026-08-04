@@ -3,8 +3,10 @@
 Every program in this directory is parsed, type-checked, lowered to verified
 LLVM IR, emitted as a native object, linked, and executed by
 `examples_test`. The test also requires the corpus to
-contain real `requires` clauses and loop invariants, and native emission is
-proof-gated rather than running in a relaxed example mode.
+contain real `requires` clauses, and native emission is proof-gated rather than
+running in a relaxed example mode. Focused semantic tests cover explicit loop
+invariants; examples do not add proof annotations merely to satisfy a feature
+quota.
 
 | Program | Demonstrates | Expected exit |
 | --- | --- | ---: |

@@ -682,7 +682,6 @@ namespace Rhenium
 					case Stmt::Kind::If: EmitIf(statement); break;
 					case Stmt::Kind::While: EmitWhile(statement); break;
 					case Stmt::Kind::For: EmitFor(statement); break;
-					case Stmt::Kind::Guard: EmitGuard(statement); break;
 					case Stmt::Kind::Match: EmitMatch(statement); break;
 					case Stmt::Kind::Break:
 						if (!m_break_targets.empty())
@@ -862,28 +861,6 @@ namespace Rhenium
 				LLVM().LLVMBuildStore(m_builder.get(), next, index_address);
 				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
-			}
-
-			void EmitGuard(const Stmt& statement)
-			{
-				Value             condition  = EmitExpression(*statement.condition);
-				LLVMBasicBlockRef pass_block = LLVM().LLVMAppendBasicBlockInContext(
-					m_context.get(),
-					m_current_function,
-					"guard.pass"
-				);
-				LLVMBasicBlockRef fail_block = LLVM().LLVMAppendBasicBlockInContext(
-					m_context.get(),
-					m_current_function,
-					"guard.fail"
-				);
-				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, pass_block, fail_block);
-				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), fail_block);
-				if (statement.else_branch)
-					EmitStatement(*statement.else_branch);
-				if (!IsTerminated(m_builder.get()))
-					LLVM().LLVMBuildUnreachable(m_builder.get());
-				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), pass_block);
 			}
 
 			void EmitMatch(const Stmt& statement)

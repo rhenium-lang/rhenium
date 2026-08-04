@@ -79,7 +79,7 @@ Important rules:
 - `T[]` is a pointer-and-length view. It does not own or allocate storage.
 - `noalias` is an explicit caller contract, and `out` passes a mutable result
   location.
-- `requires`, guards, branch facts, integer widths, and loop invariants feed the
+- `requires`, ordinary branch facts, integer widths, and loop invariants feed the
   prover. An unresolved bounds, divisor, shift, or call-contract obligation is
   a compile error.
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs

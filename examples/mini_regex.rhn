@@ -1,7 +1,7 @@
 module examples.mini_regex;
 // A deliberately small regular-expression engine: `.` and postfix `*`.
 bool match_here(const u8[] pattern, usize pattern_pos, const u8[] text, usize text_pos) requires pattern.len <= usize.max - 2usize requires text.len < usize.max {
-    guard pattern_pos < pattern.len else {
+    if (pattern_pos >= pattern.len) {
         return pattern_pos == pattern.len && text_pos == text.len;
     }
     const bool has_star = pattern_pos + 1usize < pattern.len && pattern[pattern_pos + 1usize] == b'*';

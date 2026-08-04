@@ -4,7 +4,7 @@ u32 crc32(const u8[] input) {
     for (u8 byte in input) {
         crc = crc ^ u32(byte);
         var u8 bit = 0u8;
-        while (bit < 8u8) invariant bit <= 8u8 {
+        while (bit < 8u8) {
             if ((crc & 1u32) != 0u32) {
                 crc = (crc >> 1u32) ^ 0xedb88320u32;
             } else {

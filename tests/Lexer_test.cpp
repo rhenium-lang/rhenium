@@ -64,7 +64,7 @@ namespace
              {"return", TokenKind::KwReturn},
              {"break", TokenKind::KwBreak},
              {"continue", TokenKind::KwContinue},
-             {"guard", TokenKind::KwGuard},
+             {"guard", TokenKind::Identifier},
              {"match", TokenKind::KwMatch},
              {"lut", TokenKind::KwLut},
              {"default", TokenKind::KwDefault},

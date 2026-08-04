@@ -113,8 +113,7 @@ namespace
             {"parse_decimal.rhn", 255},
         };
 
-		std::size_t contract_count  = 0;
-		std::size_t invariant_count = 0;
+		std::size_t contract_count = 0;
 		for (const Example& example: examples)
 		{
 			SCOPED_TRACE(example.name);
@@ -133,10 +132,6 @@ namespace
 			     (offset = source.find("requires ", offset)) != std::string::npos;
 			     ++offset)
 				++contract_count;
-			for (std::size_t offset = 0;
-			     (offset = source.find("invariant ", offset)) != std::string::npos;
-			     ++offset)
-				++invariant_count;
 			CompileResult result = Compiler().Compile(source, options);
 			for (const Diagnostic& diagnostic: result.diagnostics)
 				EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
@@ -150,6 +145,5 @@ namespace
 			std::remove(output_path.c_str());
 		}
 		EXPECT_GE(contract_count, 8u);
-		EXPECT_GE(invariant_count, 1u);
 	}
 }  // namespace

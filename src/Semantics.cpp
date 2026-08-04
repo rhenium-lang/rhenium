@@ -807,18 +807,6 @@ namespace Rhenium
 					PopScope();
 					break;
 				}
-			case Stmt::Kind::Guard:
-				{
-					const Type     bool_type = Type::Bool();
-					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
-					if (condition.type != Type::Bool() && !condition.type.IsError())
-						AddError(statement.condition->span, "guard condition must have type bool");
-					if (statement.else_branch)
-						CheckStatement(*statement.else_branch);
-					if (!Terminates(statement.else_branch.get()))
-						AddError(statement.span, "guard `else` block must terminate control flow");
-					break;
-				}
 			case Stmt::Kind::Match:
 				{
 					ExpressionInfo value = CheckExpression(*statement.expression);
@@ -1927,15 +1915,6 @@ namespace Rhenium
 					ForgetAssigned(facts, assigned);
 					break;
 				}
-			case Stmt::Kind::Guard:
-				ProveExpression(*statement.condition, facts);
-				if (statement.else_branch)
-				{
-					Facts failure = facts;
-					ProveStatement(*statement.else_branch, failure);
-				}
-				RefineTrue(*statement.condition, facts);
-				break;
 			case Stmt::Kind::Match:
 				{
 					ProveExpression(*statement.expression, facts);
@@ -2026,7 +2005,7 @@ namespace Rhenium
 			Obligation(
 				expression.span,
 				"cannot establish that this index is in bounds",
-				"add a `requires` clause, a terminating `guard`, or a loop invariant that proves "
+				"add a `requires` clause, a terminating branch, or a loop invariant that proves "
 				"the index is below `.len`"
 			);
 		}

@@ -226,12 +226,12 @@ requires input.len > 0
 		EXPECT_FALSE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(RheniumSemantics, GuardIntroducesAProofFact)
+	TEST(RheniumSemantics, TerminatingIfIntroducesAProofFact)
 	{
 		CheckedSource checked = Check(
 			R"rhn(
 u8 at(const u8[] input, usize position) {
-    guard position < input.len else {
+    if (position >= input.len) {
         return 0u8;
     }
     return input[position];
@@ -291,9 +291,9 @@ i32 main() {
 		CheckedSource checked = Check(
 			R"rhn(
 i32 count(u8 limit) {
-    var u8 index = 0u8;
+    var u8 index = 1u8;
     while (index < limit)
-    invariant index < limit
+    invariant index == 0u8
     {
         index += 1u8;
     }

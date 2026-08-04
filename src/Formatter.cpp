@@ -37,7 +37,6 @@ namespace Rhenium
 				case TokenKind::KwReturn:
 				case TokenKind::KwBreak:
 				case TokenKind::KwContinue:
-				case TokenKind::KwGuard:
 				case TokenKind::KwMatch:
 				case TokenKind::KwLut:
 				case TokenKind::KwDefault:
@@ -383,8 +382,7 @@ namespace Rhenium
 			if (token.kind == TokenKind::LeftParen)
 			{
 				if (previous == TokenKind::KwIf || previous == TokenKind::KwWhile
-				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch
-				    || previous == TokenKind::KwGuard)
+				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch)
 					writer.Space();
 				writer.Text("(");
 				const bool wrap =

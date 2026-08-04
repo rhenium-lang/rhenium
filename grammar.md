@@ -38,7 +38,6 @@ statement       ::= block
                   | if-stmt
                   | while-stmt
                   | for-stmt
-                  | guard-stmt
                   | match-stmt
                   | return-stmt
                   | "break" ";"
@@ -55,7 +54,6 @@ if-stmt         ::= "if" "("? expression ")"? block
 while-stmt      ::= "while" "("? expression ")"?
                     ("invariant" expression)? block ;
 for-stmt        ::= "for" "("? type IDENT "in" expression ")"? block ;
-guard-stmt      ::= "guard" "("? expression ")"? "else" block ;
 match-stmt      ::= "match" "("? expression ")"? "{" match-arm+ "}" ;
 match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;

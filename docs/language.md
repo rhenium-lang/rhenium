@@ -229,7 +229,7 @@ u64 gcd(u64 first, u64 second) {
 ```
 
 Supported structured control flow is `if`/`else`, `while`, slice/array
-range-`for`, `guard`, `break`, `continue`, and `return`.
+range-`for`, `break`, `continue`, and `return`.
 
 ```rhenium
 for (u8 byte in input) {
@@ -240,18 +240,20 @@ for (u8 byte in input) {
 This lowers to a pointer/end or pointer/length induction loop. It never creates
 an iterator object and cannot be affected by a discarded call result.
 
-`guard` makes a success fact explicit:
+An ordinary conditional contributes facts on both control-flow edges. When one
+edge terminates, the opposite fact remains available afterward:
 
 ```rhenium
-guard position < input.len else {
+if (position >= input.len) {
     return ParseError.end_of_input;
 }
 
 const u8 byte = input[position];
 ```
 
-The `else` block must terminate. The success edge carries the condition into
-the prover.
+Here the only path reaching the index has `position < input.len`. There is no
+separate proof-only branch statement; proof facts follow the same `if` edges
+that determine execution.
 
 `extern` declares a native ABI function and has no body. `export` gives a
 definition external visibility. `inline` requests aggressive inlining but does
@@ -271,7 +273,7 @@ requires input.len > 0
 
 It emits no conditional branch, trap, exception, or error return inside
 `first`. Every call must establish the substituted condition. An explicit
-runtime decision uses `guard` or `if` before the call.
+runtime decision uses `if` before the call.
 
 The prover owns obligations for:
 
@@ -292,15 +294,18 @@ There is no relaxed proof option in either the command-line or embedding API.
 `while` invariants have the specified spelling:
 
 ```rhenium
-while (index < input.len)
-invariant index <= input.len
+while (remaining != 0usize)
+invariant destination_pos <= destination.len
 {
     // ...
 }
 ```
 
-An invariant is checked at entry and on the back edge, then assumed in the
-body. It is not a runtime assertion.
+An invariant is checked at entry and on every back edge, then assumed in the
+body. It is not a runtime assertion. The loop condition is already known on
+the body edge and should not be repeated as an invariant; explicit invariants
+are reserved for additional inductive relations that automatic analysis cannot
+yet derive.
 
 ## 10. Enums
 
@@ -409,9 +414,9 @@ Implemented and tested end to end:
 - exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
 - arrays, slices, pointer syntax, `noalias`, and scalar `out` parameters;
 - local `const`/`var`, all augmented assignments, expressions and calls;
-- `if`, `while`, range-`for`, `guard`, exhaustive `match`, `break`, `continue`,
+- `if`, `while`, range-`for`, exhaustive `match`, `break`, `continue`,
   and return;
-- caller-checked `requires`, guards, short-circuit facts, loop invariants, and
+- caller-checked `requires`, branch and short-circuit facts, loop invariants, and
   mandatory interval/relation proof diagnostics;
 - `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;

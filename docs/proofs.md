@@ -32,7 +32,7 @@ The prover consumes the typed AST. Its abstract state currently tracks:
 - declared unsigned-width domains, so `u6` proves an index into `T[64]`;
 - `index < slice.len` relations;
 - minimum known lengths;
-- facts introduced by contracts, conditions, and successful guards;
+- facts introduced by contracts and control-flow conditions;
 - basic arithmetic interval propagation.
 
 It creates obligations for indexing, division/remainder, shifts, and contract
@@ -69,39 +69,42 @@ requires input.len > 0
 The proof discharges the index without generating code inside `first`.
 Call-site failure is a diagnostic, not an implicit conditional branch.
 
-## Branches and guards
+## Branches
 
 An `if` refines its true and false paths. At a join, intervals are conservatively
 widened to cover both live paths and relations survive only when both paths
 establish them. When one arm terminates, facts from the remaining arm flow
-directly onward. A `guard` requires a terminating failure block and carries its
-condition into all following statements:
+directly onward:
 
 ```rhenium
-guard position < input.len else {
+if (position >= input.len) {
     return ParseError.end_of_input;
 }
 return input[position];
 ```
 
+The prover has no special fact-introduction statement. Runtime facts arise from
+the same branches that govern execution.
+
 ## Loops
 
-Range-`for` knows the element type and length-driven induction structure.
-Canonical counter loops receive interval refinement from their condition.
-An `invariant` supplies an induction fact:
+Range-`for` knows the element type. Canonical counter loops receive interval
+refinement from their condition. An `invariant` supplies an additional
+induction fact:
 
 ```rhenium
-while (cursor <= input.len)
-invariant cursor <= input.len
+while (remaining != 0usize)
+invariant destination_pos <= destination.len
 {
     // ...
 }
 ```
 
-The prover first checks the invariant at loop entry. It then forgets values
-assigned by the loop, assumes the invariant and loop condition for an arbitrary
-iteration, and proves the invariant again on the back edge. It is not emitted
-as an assertion.
+The loop condition is already assumed on the body edge and should not be
+restated as an invariant. The prover first checks an explicit invariant at loop
+entry. It then forgets values assigned by the loop, assumes the invariant and
+loop condition for an arbitrary iteration, and proves the invariant again on
+the back edge. It is not emitted as an assertion.
 
 ## Strictness
 

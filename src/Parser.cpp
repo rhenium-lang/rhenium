@@ -482,8 +482,6 @@ namespace Rhenium
 			return ParseWhileStatement();
 		if (Match(TokenKind::KwFor))
 			return ParseForStatement();
-		if (Match(TokenKind::KwGuard))
-			return ParseGuardStatement();
 		if (Match(TokenKind::KwMatch))
 			return ParseMatchStatement();
 		if (Match(TokenKind::KwReturn))
@@ -594,20 +592,6 @@ namespace Rhenium
 			Expect(TokenKind::RightParen, "expected `)` after range-for clause");
 		statement->then_branch = ParseBlock();
 		statement->span        = SourceSpan::Join(begin, statement->then_branch->span);
-		return statement;
-	}
-
-	std::unique_ptr<Stmt> Parser::ParseGuardStatement()
-	{
-		const SourceSpan begin         = Previous().span;
-		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::Guard);
-		const bool       parenthesized = Match(TokenKind::LeftParen);
-		statement->condition           = ParseExpression();
-		if (parenthesized)
-			Expect(TokenKind::RightParen, "expected `)` after guard condition");
-		Expect(TokenKind::KwElse, "expected `else` after guard condition");
-		statement->else_branch = ParseBlock();
-		statement->span        = SourceSpan::Join(begin, statement->else_branch->span);
 		return statement;
 	}
 

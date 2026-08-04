@@ -8,6 +8,9 @@ home:
 - [`../grammar.md`](../grammar.md) is the parser-facing EBNF.
 - [`proofs.md`](proofs.md) describes the type checker/prover boundary and the
   facts the current prover can establish.
+- [`prover-architecture.md`](prover-architecture.md) audits the current prover
+  and defines the staged architecture for relational, interprocedural,
+  solver-backed, and theorem-level reasoning.
 - [`compiler.md`](compiler.md) describes the compilation pipeline, public C++
   API, LLVM boundary, object emission, and linking.
 - [`standard_library.md`](standard_library.md) defines the hosted byte-output

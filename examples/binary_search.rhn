@@ -5,7 +5,7 @@ isize binary_search(const u8[] values, u8 needle) requires values.len <= usize(i
     while (count != 0usize) {
         const usize step = count / 2usize;
         const usize middle = first + step;
-        guard middle < values.len else {
+        if (middle >= values.len) {
             return -1isize;
         }
         if (values[middle] < needle) {

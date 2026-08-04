@@ -1,10 +1,8 @@
 # Rhenium language specification
 
-Status: working draft, native frontend revision 1.
+Status: implemented language reference for Rhenium 0.2.
 
-This document defines the intended language. The final section distinguishes
-features already accepted by `rheniumc` from syntax that is specified but
-still being migrated from the design sketch.
+This document describes the syntax and semantics accepted by `rheniumc`.
 
 ## 1. Design goals
 
@@ -51,13 +49,13 @@ requires count <= 3 * (usize.max / 4)
 ```
 
 There is no `fn` marker and no result arrow. This is intentionally more
-familiar to C programmers than the original Stone sketch, while keeping the
-type separate from the declared name. Prefix memory types and name-before-type
+familiar to C programmers while keeping the type separate from the declared
+name. Prefix memory types and name-before-type
 declarations are rejected rather than maintained as alternate spellings.
 
-Top-level declarations are functions, enums, compile-time constants, and—once
-the aggregate phase lands—`struct` declarations. There is no class declaration,
-inheritance, metaclass, or runtime type object.
+Top-level declarations are functions, enums, and compile-time constants. There
+is no `struct` or class declaration, inheritance, metaclass, or runtime type
+object.
 
 ## 4. Integer and boolean types
 
@@ -80,6 +78,11 @@ An unsuffixed integer literal is an ideal compile-time integer. Context may
 specialize it when its value fits, so `var u8 count = 3;` and `count + 2` are
 valid. This is literal fitting, not an integer promotion. A runtime value of
 type `u8` is never silently widened or narrowed.
+
+The current literal decoder and proof interval domain represent magnitudes up
+to `u64.max`. Wider declared integer types still lower at their exact LLVM
+width, but constants or proofs that require a magnitude above that limit are
+rejected rather than truncated.
 
 ```rhenium
 var u8 narrow = 1u8;
@@ -143,15 +146,13 @@ length arguments. `.len` returns its length. Passing an array to a compatible
 slice is an implicit view conversion; integer conversions remain explicit.
 
 Raw pointer types use `T*` and `const T*`. Address-of and dereference are `&x`
-and `*p`. Raw pointers are the future explicit escape hatch for persistent
-graphs, intrusive data structures, device memory, and unusual lifetime
-relationships. The current native compiler accepts pointer-shaped ABI types
-but rejects unproved raw dereferences and pointer indexing before LLVM emission.
+and `*p`. Pointer-shaped ABI types are accepted, but address-of, dereference,
+and pointer indexing are outside the current proved subset and are rejected
+before LLVM emission.
 
 Rhenium does not enforce Rust-style exclusive borrowing. Local view escape
-analysis is deliberately narrow; constructs not covered by that analysis must
-be rejected or placed behind a future explicit unsafe/FFI boundary, never
-silently treated as proved.
+analysis is deliberately narrow; constructs it cannot establish are rejected,
+never silently treated as proved.
 
 The current proved subset therefore permits slices as parameters and
 array-to-slice call views. It rejects local slice bindings, by-value array
@@ -317,6 +318,10 @@ Cases may be written `DecodeError.invalid_byte`. In a context that expects the
 enum, `.invalid_byte` is sufficient. An enum does not implicitly convert to its
 underlying integer; use an explicit conversion.
 
+An explicit case value must be an integer literal whose suffix matches the
+underlying representation and whose value fits. Omitted values increment from
+the previous case, and overflow is a compile error.
+
 ## 11. Bit operations
 
 `value.bits[A..B]` extracts the half-open bit interval `[A, B)`. Bounds are
@@ -369,10 +374,11 @@ range also refines the prover facts within its arm.
 
 ## 14. Runtime and undefined behavior boundary
 
-Native Rhenium has no VM, bytecode, dynamic `Object`, reference-counting
-runtime, exceptions, or implicit bounds checks. A freestanding program may
-have no runtime dependency at all. Hosted programs can declare C ABI functions
-with `extern` and link normal system libraries.
+Rhenium lowers directly to LLVM IR and native objects. It has no dynamic value
+runtime, exceptions, allocator requirement, reference counting, or implicit
+bounds checks. A freestanding program may have no runtime dependency at all.
+Hosted programs can declare C ABI functions with `extern` and link normal
+system libraries.
 
 Hosted builds also predeclare four byte-oriented output functions:
 
@@ -384,9 +390,10 @@ void eprint(const u8[] text);
 ```
 
 The write functions return the host byte count; `print` and `eprint` append one
-newline. They lower directly to the system `write` ABI and do not introduce a
-VM, allocator, or dynamic value model. Formatting arguments and placeholders
-are not implemented yet. See [Hosted standard I/O](standard_library.md).
+newline. They lower directly to the system `write` ABI without an allocator or
+dynamic formatting model. Formatting arguments and placeholders are outside
+the current standard-library surface. See
+[Hosted standard I/O](standard_library.md).
 
 Invalid `noalias` promises and violations across an explicitly unsafe/foreign
 boundary are outside safe-language semantics. Escaped dead views, unproved
@@ -394,7 +401,7 @@ out-of-bounds accesses, raw-pointer accesses without an approved boundary, and
 all other unresolved safe-language obligations prevent LLVM emission. The
 compiler does not silently insert a bounds check or emit an unchecked GEP.
 
-## 15. Implementation status
+## 15. Supported surface and deliberate restrictions
 
 Implemented and tested end to end:
 
@@ -409,10 +416,11 @@ Implemented and tested end to end:
 - `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
 - LLVM IR verification, object emission, native linking, formatter, and LSP
-  diagnostics/formatting.
+  diagnostics, formatting, document symbols, hover, same-file navigation,
+  rename, and completion.
 
-Specified and still migrating:
-
-- structs, an explicit raw-pointer/FFI boundary, full escape analysis, richer
-  loop-invariant induction, cross-module imports, and native LSP symbol
-  navigation.
+The accepted grammar intentionally excludes structs, imports, and an unsafe
+raw-pointer boundary. Local slices, aggregate parameters/results, and raw
+pointer operations are rejected because their lifetime, ABI, or provenance
+proofs are not implemented. The prover also rejects obligations outside its
+documented interval/relation domain instead of emitting unchecked code.

@@ -13,17 +13,73 @@ namespace Rhenium::Native
 		EPrint,
 	};
 
+	struct HostedIODescriptor
+	{
+		HostedIOFunction function;
+		std::string_view name;
+		std::string_view signature;
+		std::string_view documentation;
+		bool             writes_to_stderr;
+		bool             appends_newline;
+	};
+
+	// clang-format off: keep each declaration readable as a six-field record.
+	inline constexpr HostedIODescriptor kHostedIOFunctions[] = {
+		{
+			HostedIOFunction::WriteStdout,
+			"write_stdout",
+			"isize write_stdout(const u8[] bytes)",
+			"Write bytes to standard output.",
+			false,
+			false,
+		},
+		{
+			HostedIOFunction::WriteStderr,
+			"write_stderr",
+			"isize write_stderr(const u8[] bytes)",
+			"Write bytes to standard error.",
+			true,
+			false,
+		},
+		{
+			HostedIOFunction::Print,
+			"print",
+			"void print(const u8[] bytes)",
+			"Write bytes and a newline to standard output.",
+			false,
+			true,
+		},
+		{
+			HostedIOFunction::EPrint,
+			"eprint",
+			"void eprint(const u8[] bytes)",
+			"Write bytes and a newline to standard error.",
+			true,
+			true,
+		},
+	};
+	// clang-format on
+
+	inline const HostedIODescriptor* FindHostedIOFunction(std::string_view name)
+	{
+		for (const HostedIODescriptor& descriptor: kHostedIOFunctions)
+			if (descriptor.name == name)
+				return &descriptor;
+		return nullptr;
+	}
+
+	inline const HostedIODescriptor* DescribeHostedIOFunction(HostedIOFunction function)
+	{
+		for (const HostedIODescriptor& descriptor: kHostedIOFunctions)
+			if (descriptor.function == function)
+				return &descriptor;
+		return nullptr;
+	}
+
 	inline HostedIOFunction ClassifyHostedIOFunction(std::string_view name)
 	{
-		if (name == "write_stdout")
-			return HostedIOFunction::WriteStdout;
-		if (name == "write_stderr")
-			return HostedIOFunction::WriteStderr;
-		if (name == "print")
-			return HostedIOFunction::Print;
-		if (name == "eprint")
-			return HostedIOFunction::EPrint;
-		return HostedIOFunction::None;
+		const HostedIODescriptor* descriptor = FindHostedIOFunction(name);
+		return descriptor ? descriptor->function : HostedIOFunction::None;
 	}
 
 	inline bool IsHostedIOFunction(std::string_view name)
@@ -38,11 +94,13 @@ namespace Rhenium::Native
 
 	inline bool HostedIOWritesToStderr(HostedIOFunction function)
 	{
-		return function == HostedIOFunction::WriteStderr || function == HostedIOFunction::EPrint;
+		const HostedIODescriptor* descriptor = DescribeHostedIOFunction(function);
+		return descriptor && descriptor->writes_to_stderr;
 	}
 
 	inline bool HostedIOAppendsNewline(HostedIOFunction function)
 	{
-		return function == HostedIOFunction::Print || function == HostedIOFunction::EPrint;
+		const HostedIODescriptor* descriptor = DescribeHostedIOFunction(function);
+		return descriptor && descriptor->appends_newline;
 	}
 }  // namespace Rhenium::Native

@@ -11,7 +11,7 @@ namespace
 {
 	using namespace Rhenium::Native;
 
-	TEST(NativeDiagnostic, RendersTypeErrorsWithAnExactSourceUnderline)
+	TEST(RheniumDiagnostic, RendersTypeErrorsWithAnExactSourceUnderline)
 	{
 		const std::string source = R"rhn(u16 add(u8 narrow, u16 wide) {
     return narrow + wide;
@@ -34,7 +34,7 @@ namespace
 		);
 	}
 
-	TEST(NativeDiagnostic, PlacesACaretAtEndOfFileForMissingSyntax)
+	TEST(RheniumDiagnostic, PlacesACaretAtEndOfFileForMissingSyntax)
 	{
 		const std::string source = R"rhn(i32 main() {
     return 0i32;
@@ -52,7 +52,7 @@ namespace
 		);
 	}
 
-	TEST(NativeDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
+	TEST(RheniumDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
 	{
 		const std::string source = "first\n\tsecond thing\nthird\n";
 		const Diagnostic  diagnostic{
@@ -78,7 +78,7 @@ namespace
 		);
 	}
 
-	TEST(NativeDiagnostic, ElidesTheMiddleOfVeryLargeSpans)
+	TEST(RheniumDiagnostic, ElidesTheMiddleOfVeryLargeSpans)
 	{
 		const std::string source = "one\ntwo\nthree\nfour\nfive\nsix\n";
 		const Diagnostic  diagnostic{
@@ -98,7 +98,7 @@ namespace
 		EXPECT_EQ(rendered.find(" 3 | three"), std::string::npos);
 	}
 
-	TEST(NativeDiagnostic, SupportsColorAndSuppressesFakeDriverLocations)
+	TEST(RheniumDiagnostic, SupportsColorAndSuppressesFakeDriverLocations)
 	{
 		const Diagnostic diagnostic{
 			DiagnosticSeverity::Error,

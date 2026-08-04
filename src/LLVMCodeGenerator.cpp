@@ -1,6 +1,7 @@
 #include "LLVMCodeGenerator.h"
 
 #include "LLVMDynamic.h"
+#include "Literals.h"
 #include "StandardLibrary.h"
 
 #include <llvm-c/Analysis.h>
@@ -64,86 +65,6 @@ namespace Rhenium::Native
 		using BuilderPtr       = std::unique_ptr<LLVMOpaqueBuilder, BuilderDisposer>;
 		using TargetMachinePtr = std::unique_ptr<LLVMOpaqueTargetMachine, TargetMachineDisposer>;
 		using TargetDataPtr    = std::unique_ptr<LLVMOpaqueTargetData, TargetDataDisposer>;
-
-		std::uint64_t ParseIntegerValue(std::string text)
-		{
-			text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
-			std::size_t suffix = text.size();
-			if (text.size() >= 5
-			    && (text.compare(text.size() - 5, 5, "usize") == 0
-			        || text.compare(text.size() - 5, 5, "isize") == 0))
-				suffix = text.size() - 5;
-			else
-			{
-				for (std::size_t index = text.size(); index > 0; --index)
-				{
-					if ((text[index - 1] == 'u' || text[index - 1] == 'i') && index < text.size())
-					{
-						suffix = index - 1;
-						break;
-					}
-				}
-			}
-			text.resize(suffix);
-			try
-			{
-				return std::stoull(text, nullptr, 0);
-			}
-			catch (...)
-			{
-				return 0;
-			}
-		}
-
-		int HexValue(char value)
-		{
-			if (value >= '0' && value <= '9')
-				return value - '0';
-			if (value >= 'a' && value <= 'f')
-				return value - 'a' + 10;
-			if (value >= 'A' && value <= 'F')
-				return value - 'A' + 10;
-			return 0;
-		}
-
-		std::vector<std::uint8_t> DecodeBytes(const std::string& literal)
-		{
-			std::vector<std::uint8_t> bytes;
-			if (literal.size() < 2)
-				return bytes;
-			std::size_t       index = literal[0] == 'b' ? 2 : 1;
-			const std::size_t end   = literal.size() - 1;
-			while (index < end)
-			{
-				unsigned char value = static_cast<unsigned char>(literal[index++]);
-				if (value == '\\' && index < end)
-				{
-					const char escape = literal[index++];
-					switch (escape)
-					{
-						case '0': value = 0; break;
-						case 'n': value = '\n'; break;
-						case 'r': value = '\r'; break;
-						case 't': value = '\t'; break;
-						case '\\': value = '\\'; break;
-						case '\'': value = '\''; break;
-						case '"': value = '"'; break;
-						case 'x':
-							if (index + 1 < end)
-							{
-								value = static_cast<unsigned char>(
-									(HexValue(literal[index]) << 4) | HexValue(literal[index + 1])
-								);
-								index += 2;
-							}
-							break;
-						default: value = static_cast<unsigned char>(escape); break;
-					}
-				}
-				bytes.push_back(value);
-			}
-			return bytes;
-		}
 
 		bool IsTerminated(LLVMBuilderRef builder)
 		{
@@ -321,6 +242,16 @@ namespace Rhenium::Native
 				}
 				LLVM().LLVMSetTarget(m_module.get(), m_triple.c_str());
 				m_target_data.reset(LLVM().LLVMCreateTargetDataLayout(m_target_machine.get()));
+				if (LLVM().LLVMPointerSize(m_target_data.get()) != 8)
+				{
+					AddError(
+						SourceSpan{},
+						"target `" + m_triple + "` does not use 64-bit pointers",
+						"the current usize/isize model supports only 64-bit target data layouts"
+					);
+					result.diagnostics = m_diagnostics;
+					return false;
+				}
 				char* layout = LLVM().LLVMCopyStringRepOfTargetData(m_target_data.get());
 				if (layout)
 				{
@@ -403,7 +334,7 @@ namespace Rhenium::Native
 				if (expression.kind == Expr::Kind::Integer)
 					return LLVM().LLVMConstInt(
 						LowerType(expected),
-						ParseIntegerValue(expression.text),
+						ParseIntegerLiteral(expression.text).value,
 						false
 					);
 				if (expression.kind == Expr::Kind::Bool)
@@ -411,9 +342,8 @@ namespace Rhenium::Native
 					    .LLVMConstInt(LowerType(expected), expression.bool_value ? 1 : 0, false);
 				if (expression.kind == Expr::Kind::ByteCharacter)
 				{
-					const std::vector<std::uint8_t> bytes = DecodeBytes(
-						"b\"" + expression.text.substr(2, expression.text.size() - 3) + "\""
-					);
+					const std::vector<std::uint8_t> bytes =
+						DecodeByteLiteral(expression.text).bytes;
 					return LLVM().LLVMConstInt(
 						LowerType(expected),
 						bytes.empty() ? 0 : bytes.front(),
@@ -424,8 +354,9 @@ namespace Rhenium::Native
 				     || expression.kind == Expr::Kind::String)
 				    && expected.kind == Type::Kind::Array && expected.element)
 				{
-					const std::vector<std::uint8_t> bytes = DecodeBytes(expression.text);
-					std::vector<LLVMValueRef>       values;
+					const std::vector<std::uint8_t> bytes =
+						DecodeByteLiteral(expression.text).bytes;
+					std::vector<LLVMValueRef> values;
 					values.reserve(bytes.size());
 					LLVMTypeRef element_type = LowerType(*expected.element);
 					for (std::uint8_t byte: bytes)
@@ -1048,7 +979,7 @@ namespace Rhenium::Native
 					case Expr::Kind::Integer:
 						result.value = LLVM().LLVMConstInt(
 							LowerType(result.type),
-							ParseIntegerValue(expression.text),
+							ParseIntegerLiteral(expression.text).value,
 							false
 						);
 						break;
@@ -1061,9 +992,8 @@ namespace Rhenium::Native
 						break;
 					case Expr::Kind::ByteCharacter:
 						{
-							std::vector<std::uint8_t> bytes = DecodeBytes(
-								"b\"" + expression.text.substr(2, expression.text.size() - 3) + "\""
-							);
+							std::vector<std::uint8_t> bytes =
+								DecodeByteLiteral(expression.text).bytes;
 							result.value = LLVM().LLVMConstInt(
 								LowerType(result.type),
 								bytes.empty() ? 0 : bytes.front(),
@@ -1213,7 +1143,7 @@ namespace Rhenium::Native
 
 			Value EmitString(const Expr& expression, const Type& type)
 			{
-				const std::vector<std::uint8_t> bytes = DecodeBytes(expression.text);
+				const std::vector<std::uint8_t> bytes = DecodeByteLiteral(expression.text).bytes;
 				LLVMTypeRef               byte_type = LLVM().LLVMInt8TypeInContext(m_context.get());
 				std::vector<LLVMValueRef> values;
 				values.reserve(bytes.size());
@@ -1614,7 +1544,7 @@ namespace Rhenium::Native
 			{
 				Value               source  = EmitExpression(*expression.first->first);
 				const Expr&         range   = *expression.second;
-				const std::uint64_t begin   = ParseIntegerValue(range.first->text);
+				const std::uint64_t begin   = ParseIntegerLiteral(range.first->text).value;
 				LLVMValueRef        shifted = source.value;
 				if (begin != 0)
 					shifted = LLVM().LLVMBuildLShr(

@@ -1,23 +1,18 @@
 #include "Semantics.h"
 
+#include "Literals.h"
 #include "StandardLibrary.h"
 
 #include <algorithm>
 #include <cctype>
 #include <limits>
 #include <sstream>
+#include <unordered_set>
 
 namespace Rhenium::Native
 {
 	namespace
 	{
-		struct ParsedInteger
-		{
-			bool          valid = false;
-			std::uint64_t value = 0;
-			std::string   suffix;
-		};
-
 		bool IsIntegerTypeName(const std::string& name)
 		{
 			if (name == "usize" || name == "isize")
@@ -58,106 +53,6 @@ namespace Rhenium::Native
 			return type.bit_width >= 64
 			         ? static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
 			         : ((std::uint64_t{1} << (type.bit_width - 1)) - 1);
-		}
-
-		ParsedInteger ParseInteger(const std::string& spelling)
-		{
-			ParsedInteger result;
-			std::string   text = spelling;
-			text.erase(std::remove(text.begin(), text.end(), '_'), text.end());
-
-			std::size_t suffix_begin = text.size();
-			if (text.size() >= 5 && text.compare(text.size() - 5, 5, "usize") == 0)
-			{
-				suffix_begin = text.size() - 5;
-			}
-			else if (text.size() >= 5 && text.compare(text.size() - 5, 5, "isize") == 0)
-			{
-				suffix_begin = text.size() - 5;
-			}
-			else
-			{
-				for (std::size_t index = text.size(); index > 0; --index)
-				{
-					const char value = text[index - 1];
-					if ((value == 'u' || value == 'i') && index < text.size())
-					{
-						const bool numeric_suffix = std::all_of(
-							text.begin() + static_cast<std::ptrdiff_t>(index),
-							text.end(),
-							[](char digit)
-							{ return std::isdigit(static_cast<unsigned char>(digit)) != 0; }
-						);
-						if (numeric_suffix)
-						{
-							suffix_begin = index - 1;
-						}
-						break;
-					}
-				}
-			}
-			result.suffix = text.substr(suffix_begin);
-			text.resize(suffix_begin);
-			try
-			{
-				std::size_t consumed = 0;
-				result.value         = std::stoull(text, &consumed, 0);
-				result.valid         = consumed == text.size();
-			}
-			catch (...)
-			{
-				result.valid = false;
-			}
-			return result;
-		}
-
-		std::size_t DecodedByteLength(const std::string& literal)
-		{
-			if (literal.size() < 2)
-			{
-				return 0;
-			}
-			std::size_t begin  = literal[0] == 'b' ? 2 : 1;
-			std::size_t end    = literal.size() - 1;
-			std::size_t length = 0;
-			for (std::size_t index = begin; index < end; ++index)
-			{
-				if (literal[index] == '\\' && index + 1 < end)
-				{
-					++index;
-					if (literal[index] == 'x' && index + 2 < end)
-					{
-						index += 2;
-					}
-				}
-				++length;
-			}
-			return length;
-		}
-
-		std::uint64_t DecodeByteCharacter(const std::string& literal)
-		{
-			if (literal.size() < 4)
-			{
-				return 0;
-			}
-			const std::size_t begin = literal[0] == 'b' ? 2 : 1;
-			if (literal[begin] != '\\')
-			{
-				return static_cast<unsigned char>(literal[begin]);
-			}
-			const char escape = literal[begin + 1];
-			switch (escape)
-			{
-				case '0': return 0;
-				case 'n': return '\n';
-				case 'r': return '\r';
-				case 't': return '\t';
-				case '\\': return '\\';
-				case '\'': return '\'';
-				case '"': return '"';
-				default: return static_cast<unsigned char>(escape);
-			}
 		}
 
 		bool IsComparison(const std::string& operation)
@@ -491,12 +386,32 @@ namespace Rhenium::Native
 
 	void TypeChecker::DeclareTopLevel(const Module& module)
 	{
+		std::unordered_set<std::string> names;
+		std::unordered_set<const Decl*> duplicate_declarations;
+		for (const auto& declaration: module.declarations)
+		{
+			const std::string* name = nullptr;
+			if (declaration->function)
+				name = &declaration->function->name;
+			else if (declaration->enumeration)
+				name = &declaration->enumeration->name;
+			else if (declaration->global)
+				name = &declaration->global->name;
+			if (name != nullptr && !names.insert(*name).second)
+			{
+				AddError(declaration->span, "duplicate top-level declaration `" + *name + "`");
+				duplicate_declarations.insert(declaration.get());
+			}
+		}
+
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind != Decl::Kind::Enum || !declaration->enumeration)
 			{
 				continue;
 			}
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
 			const EnumDecl& enumeration = *declaration->enumeration;
 			if (IsHostedIOReservedName(enumeration.name))
 			{
@@ -521,29 +436,63 @@ namespace Rhenium::Native
 				underlying = Type::Integer(32, false, "u32");
 			}
 			EnumSymbol symbol;
-			symbol.declaration = &enumeration;
-			symbol.name        = enumeration.name;
-			symbol.type        = Type::Enumeration(enumeration.name, underlying);
-			std::uint64_t next = 0;
+			symbol.declaration                = &enumeration;
+			symbol.name                       = enumeration.name;
+			symbol.type                       = Type::Enumeration(enumeration.name, underlying);
+			const std::uint64_t maximum       = IntegerMaximum(underlying);
+			std::uint64_t       next          = 0;
+			bool                next_is_valid = true;
 			for (const EnumCase& item: enumeration.cases)
 			{
-				if (item.value && item.value->kind == Expr::Kind::Integer)
+				if (item.value)
 				{
-					const ParsedInteger parsed = ParseInteger(item.value->text);
-					if (parsed.valid)
-						next = parsed.value;
+					if (item.value->kind != Expr::Kind::Integer)
+						AddError(item.value->span, "enum case value must be an integer literal");
+					else
+					{
+						const ParsedIntegerLiteral parsed = ParseIntegerLiteral(item.value->text);
+						if (!parsed.valid)
+							AddError(item.value->span, "invalid enum case value", parsed.error);
+						else
+						{
+							next          = parsed.value;
+							next_is_valid = true;
+							if (!parsed.suffix.empty())
+							{
+								const Type explicit_type =
+									ResolveType(TypeSyntax::Named(parsed.suffix, item.value->span));
+								if (!explicit_type.IsError() && explicit_type != underlying)
+									AddError(
+										item.value->span,
+										"enum case value suffix must match the underlying type",
+										"expected " + underlying.ToString() + ", got "
+											+ explicit_type.ToString()
+									);
+							}
+						}
+					}
+				}
+				if (!next_is_valid || next > maximum)
+				{
+					AddError(item.span, "enum case value does not fit " + underlying.ToString());
+					next = maximum;
 				}
 				if (!symbol.cases.emplace(item.name, next).second)
 				{
 					AddError(item.span, "duplicate enum case `" + item.name + "`");
 				}
-				++next;
+				if (next == maximum)
+					next_is_valid = false;
+				else
+					++next;
 			}
 			m_model.enums.emplace(enumeration.name, std::move(symbol));
 		}
 
 		for (const auto& declaration: module.declarations)
 		{
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
 			if (declaration->kind == Decl::Kind::Global && declaration->global)
 			{
 				const GlobalDecl& global = *declaration->global;
@@ -703,7 +652,7 @@ namespace Rhenium::Native
 					if (type.kind == Type::Kind::Slice)
 						AddError(
 							statement.span,
-							"local slice bindings are not available in the proved native subset",
+							"local slice bindings are not available in the proved language subset",
 							"use slice parameters and pass arrays directly to slice parameters"
 						);
 					if (statement.expression)
@@ -746,9 +695,24 @@ namespace Rhenium::Native
 					{
 						AddError(statement.condition->span, "assignment target is not mutable");
 					}
-					ExpressionInfo value = CheckExpression(*statement.expression, &target.type);
-					MakeAssignable(*statement.expression, value, target.type, "assignment");
-					if (statement.operation != "=" && target.type.kind != Type::Kind::Integer)
+					const bool shift_assignment =
+						statement.operation == "<<=" || statement.operation == ">>=";
+					ExpressionInfo value = CheckExpression(
+						*statement.expression,
+						shift_assignment ? nullptr : &target.type
+					);
+					if (shift_assignment)
+					{
+						if (!value.type.IsInteger()
+						    || (value.type.IsConcreteInteger() && value.type.is_signed))
+							AddError(
+								statement.expression->span,
+								"augmented-assignment shift count must be an unsigned integer"
+							);
+					}
+					else
+						MakeAssignable(*statement.expression, value, target.type, "assignment");
+					if (statement.operation != "=" && !target.type.IsConcreteInteger())
 					{
 						AddError(statement.span, "augmented assignment requires an integer lvalue");
 					}
@@ -971,12 +935,13 @@ namespace Rhenium::Native
 		{
 			case Expr::Kind::Integer:
 				{
-					const ParsedInteger parsed = ParseInteger(expression.text);
+					const ParsedIntegerLiteral parsed = ParseIntegerLiteral(expression.text);
 					if (!parsed.valid)
 					{
 						AddError(
 							expression.span,
-							"invalid or too-large integer literal `" + expression.text + "`"
+							"invalid integer literal `" + expression.text + "`",
+							parsed.error
 						);
 						result.type = Type::Error();
 						break;
@@ -1012,15 +977,37 @@ namespace Rhenium::Native
 				result.interval = Interval::Exact(expression.bool_value ? 1 : 0);
 				break;
 			case Expr::Kind::ByteCharacter:
-				result.type     = Type::Integer(8, false, "u8");
-				result.interval = Interval::Exact(DecodeByteCharacter(expression.text));
-				break;
+				{
+					const DecodedByteLiteral decoded = DecodeByteLiteral(expression.text);
+					if (!decoded.valid || decoded.bytes.size() != 1)
+					{
+						AddError(
+							expression.span,
+							"byte character literal must encode exactly one byte",
+							decoded.valid ? "got " + std::to_string(decoded.bytes.size()) + " bytes"
+										  : decoded.error
+						);
+						result.type = Type::Error();
+						break;
+					}
+					result.type     = Type::Integer(8, false, "u8");
+					result.interval = Interval::Exact(decoded.bytes.front());
+					break;
+				}
 			case Expr::Kind::ByteString:
 			case Expr::Kind::String:
-				result.type =
-					Type::Array(Type::Integer(8, false, "u8"), DecodedByteLength(expression.text));
-				result.type.is_const = true;
-				break;
+				{
+					const DecodedByteLiteral decoded = DecodeByteLiteral(expression.text);
+					if (!decoded.valid)
+					{
+						AddError(expression.span, "invalid string literal", decoded.error);
+						result.type = Type::Error();
+						break;
+					}
+					result.type = Type::Array(Type::Integer(8, false, "u8"), decoded.bytes.size());
+					result.type.is_const = true;
+					break;
+				}
 			case Expr::Kind::Name:
 				{
 					const Variable* variable = LookupVariable(expression.text);

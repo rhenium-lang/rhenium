@@ -1,103 +1,79 @@
-# Tooling and workflows
+# Build targets and validation
 
-## Build targets
+All targets are defined in `BUILD` and use the repository's
+normal C++ rules.
 
-Native compiler targets:
+## Libraries
 
-- `rhenium_native_frontend`
-- `rhenium_native_formatter`
-- `rhenium_llvm_codegen`
-- `rhenium_native_compiler`
-- `rheniumc`
+| Target | Responsibility |
+| --- | --- |
+| `:rhenium_frontend` | source handling, lexer, literals, AST, parser, type checker, prover, hosted declarations |
+| `:rhenium_codegen` | dynamic LLVM C API boundary, verified IR, object emission |
+| `:rhenium_formatter` | canonical token/AST formatter |
+| `:rhenium_compiler` | full compile and link driver |
+| `:rhenium_compiler_cli` | testable `rheniumc` option and stream adapter |
+| `:rhenium_formatter_cli` | testable formatter option, file, and stream adapter |
+| `:rhenium_lsp_lib` | document analysis, symbol index, JSON-RPC handlers, and stdio transport |
 
-Editor and packaging targets:
+## Executables
 
-- `rhenium_fmt`
-- `rhenium_lsp`
-- `rhenium_lsp_lib`
-- `rhenium_rpm`
+| Target | Installed name |
+| --- | --- |
+| `:rheniumc` | `rheniumc` |
+| `:rhenium_fmt` | `rhenium-fmt` |
+| `:rhenium_lsp` | `rhenium-lsp` |
 
-The `rhenium` library contains the retained parser, AST,
-formatter, and checker used for auxiliary Starlark editor support. It has no
-execution API or runtime object model.
-
-## Compile and run
-
-Build the compiler:
-
-```bash
-make
-```
-
-Compile a native executable:
-
-```bash
-rheniumc \
-  examples/native/wildcard_match.rhn \
-  -o /tmp/rhenium-wildcard
-/tmp/rhenium-wildcard
-```
-
-Other useful driver modes:
-
-```bash
-rheniumc --check program.rhn
-rheniumc --emit-ir program.rhn
-rheniumc --emit-obj=program.o program.rhn
-```
-
-All modes run mandatory type checking and proof analysis. Rhenium has no
-script runner or interpreter; running a program means compiling and linking a
-native executable.
-
-`RHENIUM_LLVM_LIBRARY=/path/to/libLLVM.so` selects an explicit LLVM shared
-library. Without it, the compiler resolves the unversioned `libLLVM.so` from
-the configured runtime paths and then known bootstrap SONAMEs.
-
-## Formatter and LSP
-
-Format a Rhenium file in place:
-
-```bash
-rhenium-fmt --inplace program.rhn
-```
-
-Build the stdio language server:
+Build or run them with `make`:
 
 ```bash
 make
+rheniumc --check ./source.rhn
+rhenium-fmt --check ./source.rhn
+run rhenium_lsp
 ```
-
-For `.rhn` documents, both tools use the native parser and semantic pipeline.
-The LSP publishes lexer, parser, type, and proof diagnostics; formatting is
-performed from the native token buffer and AST. The same binaries retain
-non-executing Starlark editor support for repository build files.
-
-## Native examples
-
-The corpus under `examples/native` contains ten programs covering arithmetic,
-control flow, slices, indexing proofs, contracts, loop invariants, bit
-operations, and native calls. `native_examples_test` compiles, links, and runs
-every program rather than merely checking its source.
 
 ## Tests
 
+The package has focused GoogleTest targets for:
+
+- lexical coverage, literal decoding, parser shape/recovery, and source
+  diagnostics;
+- exact typing, declaration validation, proof obligations, and proof-gated
+  emission;
+- formatter behavior and every formatter CLI mode;
+- LLVM lowering, target selection, compiler CLI modes, linking, and execution;
+- every example program, including captured stdout/stderr;
+- LSP lifecycle, diagnostics, UTF-16 ranges, formatting, symbols, hover,
+  navigation, rename, completion, URI handling, limits, and framing.
+
+Run the whole package:
+
 ```bash
-make test
-make test \
-  native_semantics_test \
-  native_llvm_codegen_test \
-  native_compiler_test \
-  native_examples_test
 make test
 ```
 
-## RPM
+Useful focused commands include:
+
+```bash
+make test parser_test
+make test semantics_test
+make test compiler_test
+make test formatter_cli_test
+make test examples_test
+```
+
+All C++ targets compile with `-Wall -Wextra -Wpedantic -Werror -fno-rtti`.
+
+## System dependencies and package
+
+`system-llvm` supplies LLVM headers and the runtime library location.
+GoogleTest and optional backward-cpp are external dependencies
+of their respective test/server targets.
 
 ```bash
 make
 ```
 
-The package installs the compiler, formatter, language server, and Starlark
-declaration stubs. It requires the pinned `system-llvm` package and the system
-runtime package. It installs no VM, REPL, or interpreted-script runner.
+The RPM installs version 0.2.0 under `/usr/local` and declares the
+system LLVM and platform runtime RPMs. It contains only the compiler,
+formatter, and language server.

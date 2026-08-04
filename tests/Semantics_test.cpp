@@ -42,7 +42,7 @@ namespace
 		return false;
 	}
 
-	TEST(NativeSemantics, RejectsImplicitIntegerPromotions)
+	TEST(RheniumSemantics, RejectsImplicitIntegerPromotions)
 	{
 		CheckedSource checked = Check(R"rhn(
 u16 bad(u8 narrow, u16 wide) {
@@ -53,7 +53,7 @@ u16 bad(u8 narrow, u16 wide) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
-	TEST(NativeSemantics, HostedIoAcceptsOnlyByteSequences)
+	TEST(RheniumSemantics, HostedIoAcceptsOnlyByteSequences)
 	{
 		CheckedSource accepted = Check(R"rhn(
 const u8[5] text = b"hello";
@@ -81,7 +81,7 @@ i32 main() {
 		EXPECT_TRUE(HasErrors(rejected.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, HostedIoNamesCannotBeRedeclared)
+	TEST(RheniumSemantics, HostedIoNamesCannotBeRedeclared)
 	{
 		CheckedSource function = Check(R"rhn(
 void print(const u8[] text) {
@@ -100,7 +100,7 @@ enum eprint: u8 { value }
 		EXPECT_TRUE(HasErrors(enumeration.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, ChecksLookupTableRangesAndDefaults)
+	TEST(RheniumSemantics, ChecksLookupTableRangesAndDefaults)
 	{
 		CheckedSource checked = Check(R"rhn(
 const u8 invalid = 0x80u8;
@@ -117,7 +117,7 @@ const u8[256] inverse = lut(default = invalid) {
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, RejectsInvalidLookupTableRanges)
+	TEST(RheniumSemantics, RejectsInvalidLookupTableRanges)
 	{
 		CheckedSource checked = Check(R"rhn(
 const u8[8] bad = lut(default = 0u8) {
@@ -129,7 +129,7 @@ const u8[8] bad = lut(default = 0u8) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
-	TEST(NativeSemantics, EnumMatchIsExhaustiveAndTerminates)
+	TEST(RheniumSemantics, EnumMatchIsExhaustiveAndTerminates)
 	{
 		CheckedSource checked = Check(R"rhn(
 enum Choice: u8 { no, yes }
@@ -144,7 +144,7 @@ i32 choose(Choice value) {
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, RejectsNonexhaustiveMatch)
+	TEST(RheniumSemantics, RejectsNonexhaustiveMatch)
 	{
 		CheckedSource checked = Check(R"rhn(
 i32 classify(u8 value) {
@@ -156,7 +156,7 @@ i32 classify(u8 value) {
 		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, MatchRangeRefinesIndexProof)
+	TEST(RheniumSemantics, MatchRangeRefinesIndexProof)
 	{
 		CheckedSource checked = Check(R"rhn(
 const u8[4] values = b"TN42";
@@ -171,7 +171,7 @@ u8 select(u8 index) {
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, UnsignedWidthProvesAnArrayIndex)
+	TEST(RheniumSemantics, UnsignedWidthProvesAnArrayIndex)
 	{
 		CheckedSource checked = Check(R"rhn(
 const u8[64] values = lut(default = 7u8) {
@@ -186,7 +186,7 @@ u8 select(u8 byte) {
 		EXPECT_TRUE(checked.semantics.proof_complete);
 	}
 
-	TEST(NativeSemantics, FullU64RangeMakesMatchExhaustive)
+	TEST(RheniumSemantics, FullU64RangeMakesMatchExhaustive)
 	{
 		CheckedSource checked = Check(R"rhn(
 u64 identity(u64 value) {
@@ -199,7 +199,7 @@ u64 identity(u64 value) {
 		EXPECT_TRUE(checked.semantics.proof_complete);
 	}
 
-	TEST(NativeSemantics, ContextualizesUntypedLiteralsWithoutPromotingValues)
+	TEST(RheniumSemantics, ContextualizesUntypedLiteralsWithoutPromotingValues)
 	{
 		CheckedSource checked = Check(R"rhn(
 u6 sextet(u8 byte) {
@@ -218,7 +218,7 @@ i32 main() {
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, ContractDischargesArrayIndexObligation)
+	TEST(RheniumSemantics, ContractDischargesArrayIndexObligation)
 	{
 		CheckedSource checked = Check(
 			R"rhn(
@@ -233,7 +233,7 @@ requires input.len > 0
 		EXPECT_FALSE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, GuardIntroducesAProofFact)
+	TEST(RheniumSemantics, GuardIntroducesAProofFact)
 	{
 		CheckedSource checked = Check(
 			R"rhn(
@@ -248,7 +248,7 @@ u8 at(const u8[] input, usize position) {
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
 
-	TEST(NativeSemantics, RejectsUnprovenIndex)
+	TEST(RheniumSemantics, RejectsUnprovenIndex)
 	{
 		CheckedSource checked = Check(
 			R"rhn(
@@ -261,7 +261,7 @@ u8 unchecked(const u8[] input, usize position) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, RejectsRawPointerAccessOutsideTheProvedSubset)
+	TEST(RheniumSemantics, RejectsRawPointerAccessOutsideTheProvedSubset)
 	{
 		CheckedSource checked = Check(R"rhn(
 u8 read(const u8* pointer) {
@@ -272,7 +272,7 @@ u8 read(const u8* pointer) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, RequiresIsAProvedCallerObligation)
+	TEST(RheniumSemantics, RequiresIsAProvedCallerObligation)
 	{
 		CheckedSource checked = Check(
 			R"rhn(
@@ -293,7 +293,7 @@ i32 main() {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, LoopInvariantMustHoldAtEntry)
+	TEST(RheniumSemantics, LoopInvariantMustHoldAtEntry)
 	{
 		CheckedSource checked = Check(
 			R"rhn(
@@ -312,7 +312,7 @@ i32 count(u8 limit) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, RangeForDoesNotReuseFirstIterationFacts)
+	TEST(RheniumSemantics, RangeForDoesNotReuseFirstIterationFacts)
 	{
 		CheckedSource checked = Check(R"rhn(
 void copy_bad(const u8[] source, u8[] destination) {
@@ -327,7 +327,7 @@ void copy_bad(const u8[] source, u8[] destination) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, WhileConditionIsProvedForEveryIteration)
+	TEST(RheniumSemantics, WhileConditionIsProvedForEveryIteration)
 	{
 		CheckedSource checked = Check(R"rhn(
 u8 scan_bad(const u8[] input)
@@ -344,7 +344,7 @@ requires input.len > 0
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, RejectsVariableShadowingThatWouldAmbiguateProofFacts)
+	TEST(RheniumSemantics, RejectsVariableShadowingThatWouldAmbiguateProofFacts)
 	{
 		CheckedSource checked = Check(R"rhn(
 i32 shadow(usize index) {
@@ -359,7 +359,7 @@ i32 shadow(usize index) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
-	TEST(NativeSemantics, OutCallInvalidatesTheWrittenValue)
+	TEST(RheniumSemantics, OutCallInvalidatesTheWrittenValue)
 	{
 		CheckedSource checked = Check(R"rhn(
 extern void change(out usize value);
@@ -376,7 +376,7 @@ requires input.len > 0
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, AugmentedDivisionCarriesTheSameProofObligation)
+	TEST(RheniumSemantics, AugmentedDivisionCarriesTheSameProofObligation)
 	{
 		CheckedSource checked = Check(R"rhn(
 u32 divide_bad(u32 divisor) {
@@ -389,7 +389,7 @@ u32 divide_bad(u32 divisor) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, FunctionResultIsNotMistakenForAConversion)
+	TEST(RheniumSemantics, FunctionResultIsNotMistakenForAConversion)
 	{
 		CheckedSource checked = Check(R"rhn(
 extern usize choose(usize hint);
@@ -404,7 +404,7 @@ requires input.len > 0
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(NativeSemantics, RejectsSliceReturnUntilEscapeProofAndAbiLandTogether)
+	TEST(RheniumSemantics, RejectsSliceReturnUntilEscapeProofAndAbiLandTogether)
 	{
 		CheckedSource checked = Check(R"rhn(
 const u8[] identity(const u8[] input) {
@@ -415,7 +415,7 @@ const u8[] identity(const u8[] input) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
-	TEST(NativeSemantics, RejectsUnloweredAggregateAbiAndLocalSliceForms)
+	TEST(RheniumSemantics, RejectsUnloweredAggregateAbiAndLocalSliceForms)
 	{
 		CheckedSource checked = Check(R"rhn(
 u8[4] bad_return(u8[4] input) {
@@ -427,7 +427,7 @@ u8[4] bad_return(u8[4] input) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
-	TEST(NativeSemantics, ParserRejectsLocalConstWithoutAnInitializer)
+	TEST(RheniumSemantics, ParserRejectsLocalConstWithoutAnInitializer)
 	{
 		CheckedSource checked = Check(R"rhn(
 i32 main() {
@@ -438,7 +438,7 @@ i32 main() {
 		EXPECT_TRUE(HasErrors(checked.parse_result.diagnostics));
 	}
 
-	TEST(NativeSemantics, ProvesContractCallsThroughSimplePureLengthHelpers)
+	TEST(RheniumSemantics, ProvesContractCallsThroughSimplePureLengthHelpers)
 	{
 		CheckedSource checked = Check(R"rhn(
 usize needed(usize count)

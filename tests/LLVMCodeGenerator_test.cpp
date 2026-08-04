@@ -11,7 +11,7 @@ namespace
 {
 	using namespace Rhenium::Native;
 
-	TEST(NativeLLVMCodeGenerator, EmitsVerifiedIRWithRealAugmentedAssignment)
+	TEST(RheniumLLVMCodeGenerator, EmitsVerifiedIRWithRealAugmentedAssignment)
 	{
 		const std::string source = R"rhn(
 i32 main() {
@@ -36,7 +36,7 @@ i32 main() {
 		EXPECT_EQ(generated.llvm_ir.find("OpCode"), std::string::npos);
 	}
 
-	TEST(NativeLLVMCodeGenerator, LowersSlicesAsPointerLengthArguments)
+	TEST(RheniumLLVMCodeGenerator, LowersSlicesAsPointerLengthArguments)
 	{
 		const std::string source = R"rhn(
 u8 first(noalias const u8[] input)
@@ -66,9 +66,11 @@ i32 main() {
 			std::string::npos
 		);
 		EXPECT_NE(generated.llvm_ir.find("i64 %input.len"), std::string::npos);
+		EXPECT_EQ(generated.llvm_ir.find("icmp"), std::string::npos)
+			<< "requires clauses are proof facts, not runtime checks";
 	}
 
-	TEST(NativeLLVMCodeGenerator, RefusesToRunWithoutACompletedProof)
+	TEST(RheniumLLVMCodeGenerator, RefusesToRunWithoutACompletedProof)
 	{
 		TokenBuffer tokens = Lexer("i32 main() { return 0i32; }").Lex();
 		ParseResult parsed = Parser(tokens).ParseModule();
@@ -83,7 +85,7 @@ i32 main() {
 		EXPECT_FALSE(generated.object_emitted);
 	}
 
-	TEST(NativeLLVMCodeGenerator, WidensSignedDivisionToAvoidMinimumOverflowPoison)
+	TEST(RheniumLLVMCodeGenerator, WidensSignedDivisionToAvoidMinimumOverflowPoison)
 	{
 		const std::string source = R"rhn(
 i8 divide(i8 left, i8 right)
@@ -111,7 +113,7 @@ i32 main() {
 		EXPECT_NE(generated.llvm_ir.find("trunc i9"), std::string::npos);
 	}
 
-	TEST(NativeLLVMCodeGenerator, ZeroExtendsNarrowUnsignedIndexesForGep)
+	TEST(RheniumLLVMCodeGenerator, ZeroExtendsNarrowUnsignedIndexesForGep)
 	{
 		TokenBuffer tokens = Lexer(R"rhn(
 i32 select(u8 index) {
@@ -138,7 +140,7 @@ i32 main() {
 		EXPECT_NE(generated.llvm_ir.find("to i64"), std::string::npos);
 	}
 
-	TEST(NativeLLVMCodeGenerator, ConvertsProvedShiftCountToTheLeftOperandWidth)
+	TEST(RheniumLLVMCodeGenerator, ConvertsProvedShiftCountToTheLeftOperandWidth)
 	{
 		TokenBuffer tokens = Lexer(R"rhn(
 u32 shift(u32 value, u8 amount)

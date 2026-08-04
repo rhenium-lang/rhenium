@@ -1,31 +1,26 @@
 module examples.parse_decimal;
-
 enum ParseError: u8 {
-    none,
-    empty,
-    invalid_byte,
+    none, empty, invalid_byte,
 }
 
 ParseError parse_decimal(const u8[] input, out u32 value) {
     if (input.len == 0usize) {
         value = 0u32;
-        return .empty;
+        return.empty;
     }
-
     var u32 result = 0u32;
     for (u8 byte in input) {
         if (byte < b'0' || byte > b'9') {
             value = 0u32;
-            return .invalid_byte;
+            return.invalid_byte;
         }
         result = result * 10u32 + u32(byte - b'0');
     }
     value = result;
-    return .none;
+    return.none;
 }
 
 const u8[4] digits = b"4095";
-
 i32 main() {
     var u32 value = 0u32;
     if (parse_decimal(digits, value) != ParseError.none) {

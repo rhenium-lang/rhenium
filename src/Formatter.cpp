@@ -103,32 +103,45 @@ namespace Rhenium::Native
 			{
 				if (!m_line_start)
 					return;
-				m_output.append(m_indent * 4, ' ');
-				m_line_start = false;
+				const unsigned spaces = (m_indent + m_continuation_indent) * 4;
+				m_output.append(spaces, ' ');
+				m_column              += spaces;
+				m_continuation_indent  = 0;
+				m_line_start           = false;
 			}
 
 			void Space()
 			{
 				if (!m_line_start && !m_output.empty() && m_output.back() != ' '
 				    && m_output.back() != '\n')
+				{
 					m_output.push_back(' ');
+					++m_column;
+				}
 			}
 
 			void Text(const std::string& text)
 			{
 				Indent();
 				m_output += text;
+				m_column += static_cast<unsigned>(text.size());
 			}
 
-			void NewLine(bool blank = false)
+			void NewLine(bool blank = false, unsigned continuation_indent = 0)
 			{
 				while (!m_output.empty() && m_output.back() == ' ')
+				{
 					m_output.pop_back();
+					if (m_column != 0)
+						--m_column;
+				}
 				if (m_output.empty() || m_output.back() != '\n')
 					m_output.push_back('\n');
 				if (blank && (m_output.size() < 2 || m_output[m_output.size() - 2] != '\n'))
 					m_output.push_back('\n');
-				m_line_start = true;
+				m_line_start          = true;
+				m_column              = 0;
+				m_continuation_indent = continuation_indent;
 			}
 
 			void Comment(const std::string& comment, bool inline_comment)
@@ -146,9 +159,11 @@ namespace Rhenium::Native
 				NewLine();
 			}
 
-			bool LineStart() const { return m_line_start; }
-			void IncreaseIndent() { ++m_indent; }
-			void DecreaseIndent()
+			bool     LineStart() const { return m_line_start; }
+			unsigned Column() const { return m_column; }
+			void     SetContinuationIndent(unsigned indent) { m_continuation_indent = indent; }
+			void     IncreaseIndent() { ++m_indent; }
+			void     DecreaseIndent()
 			{
 				if (m_indent != 0)
 					--m_indent;
@@ -161,9 +176,42 @@ namespace Rhenium::Native
 
 		private:
 			std::string m_output;
-			unsigned    m_indent     = 0;
-			bool        m_line_start = true;
+			unsigned    m_indent              = 0;
+			unsigned    m_continuation_indent = 0;
+			unsigned    m_column              = 0;
+			bool        m_line_start          = true;
 		};
+
+		bool ShouldWrapParenthesizedGroup(
+			const TokenBuffer& tokens,
+			std::size_t        open_index,
+			unsigned           current_column,
+			unsigned           max_line_length
+		)
+		{
+			unsigned depth       = 0;
+			unsigned estimated   = current_column;
+			bool     has_content = false;
+			for (std::size_t index = open_index + 1; index < tokens.tokens.size(); ++index)
+			{
+				const Token& token = tokens.tokens[index];
+				if (token.kind == TokenKind::End)
+					return false;
+				if (token.kind == TokenKind::LeftParen)
+					++depth;
+				else if (token.kind == TokenKind::RightParen)
+				{
+					if (depth == 0)
+						return has_content && estimated > max_line_length;
+					--depth;
+				}
+				if (depth == 0 && token.leading_trivia.find("//") != std::string::npos)
+					return true;
+				has_content  = true;
+				estimated   += static_cast<unsigned>(token.text.size()) + 1;
+			}
+			return false;
+		}
 
 		void EmitTriviaComments(Writer& writer, const std::string& trivia)
 		{
@@ -239,15 +287,23 @@ namespace Rhenium::Native
 		}
 	}  // namespace
 
-	std::string Formatter::Format(const TokenBuffer& tokens, const Module& module, unsigned) const
+	std::string Formatter::Format(
+		const TokenBuffer& tokens,
+		const Module&      module,
+		unsigned           max_line_length
+	) const
 	{
 		Writer                        writer;
-		const std::vector<SourceSpan> type_spans       = CollectTypeSpans(module);
-		TokenKind                     previous         = TokenKind::End;
-		bool                          previous_in_type = false;
-		unsigned                      brace_depth      = 0;
-		for (const Token& token: tokens.tokens)
+		const std::vector<SourceSpan> type_spans           = CollectTypeSpans(module);
+		TokenKind                     previous             = TokenKind::End;
+		bool                          previous_in_type     = false;
+		unsigned                      brace_depth          = 0;
+		unsigned                      pending_conditionals = 0;
+		std::vector<bool>             wrapped_parentheses;
+		unsigned                      wrapped_depth = 0;
+		for (std::size_t token_index = 0; token_index < tokens.tokens.size(); ++token_index)
 		{
+			const Token& token = tokens.tokens[token_index];
 			EmitTriviaComments(writer, token.leading_trivia);
 			if (token.kind == TokenKind::End)
 				break;
@@ -298,7 +354,10 @@ namespace Rhenium::Native
 			if (token.kind == TokenKind::Comma)
 			{
 				writer.Text(",");
-				writer.Space();
+				if (!wrapped_parentheses.empty() && wrapped_parentheses.back())
+					writer.NewLine(false, wrapped_depth);
+				else
+					writer.Space();
 				previous = token.kind;
 				continue;
 			}
@@ -310,6 +369,11 @@ namespace Rhenium::Native
 			}
 			if (token.kind == TokenKind::Colon)
 			{
+				if (pending_conditionals != 0)
+				{
+					writer.Space();
+					--pending_conditionals;
+				}
 				writer.Text(":");
 				writer.Space();
 				previous = token.kind;
@@ -322,11 +386,42 @@ namespace Rhenium::Native
 				    || previous == TokenKind::KwGuard)
 					writer.Space();
 				writer.Text("(");
+				const bool wrap = ShouldWrapParenthesizedGroup(
+					tokens,
+					token_index,
+					writer.Column(),
+					max_line_length
+				);
+				wrapped_parentheses.push_back(wrap);
+				if (wrap)
+				{
+					++wrapped_depth;
+					writer.NewLine(false, wrapped_depth);
+				}
 				previous = token.kind;
 				continue;
 			}
-			if (token.kind == TokenKind::RightParen || token.kind == TokenKind::LeftBracket
-			    || token.kind == TokenKind::RightBracket)
+			if (token.kind == TokenKind::RightParen)
+			{
+				if (!wrapped_parentheses.empty())
+				{
+					const bool wrapped = wrapped_parentheses.back();
+					wrapped_parentheses.pop_back();
+					if (wrapped)
+					{
+						if (wrapped_depth != 0)
+							--wrapped_depth;
+						if (!writer.LineStart())
+							writer.NewLine(false, wrapped_depth);
+						else
+							writer.SetContinuationIndent(wrapped_depth);
+					}
+				}
+				writer.Text(token.text);
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::LeftBracket || token.kind == TokenKind::RightBracket)
 			{
 				writer.Text(token.text);
 				previous = token.kind;
@@ -355,6 +450,8 @@ namespace Rhenium::Native
 				writer.Space();
 				writer.Text(token.text);
 				writer.Space();
+				if (token.kind == TokenKind::Question)
+					++pending_conditionals;
 				previous = token.kind;
 				continue;
 			}

@@ -1,18 +1,16 @@
 module examples.wildcard_match;
-
 // Matches `?` as one byte and `*` as any byte sequence.
-bool wildcard_match(const u8[] pattern, const u8[] text)
-requires pattern.len < usize.max
-requires text.len < usize.max
-{
+bool wildcard_match(const u8[] pattern, const u8[] text) requires pattern.len < usize.max requires text.len < usize.max {
     var usize pattern_pos = 0usize;
     var usize text_pos = 0usize;
     var usize star_pos = pattern.len;
     var usize retry_pos = 0usize;
-
     while (text_pos < text.len) {
-        if (pattern_pos < pattern.len
-            && (pattern[pattern_pos] == b'?' || pattern[pattern_pos] == text[text_pos])) {
+        if (
+            pattern_pos < pattern.len && (
+                pattern[pattern_pos] == b'?' || pattern[pattern_pos] == text[text_pos]
+            )
+        ) {
             pattern_pos += 1usize;
             text_pos += 1usize;
         } else if (pattern_pos < pattern.len && pattern[pattern_pos] == b'*') {
@@ -27,7 +25,6 @@ requires text.len < usize.max
             return false;
         }
     }
-
     while (pattern_pos < pattern.len && pattern[pattern_pos] == b'*') {
         pattern_pos += 1usize;
     }
@@ -36,7 +33,6 @@ requires text.len < usize.max
 
 const u8[9] pattern = b"src/*.rhn";
 const u8[16] path = b"src/compiler.rhn";
-
 i32 main() {
     if (wildcard_match(pattern, path)) {
         return 0i32;

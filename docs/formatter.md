@@ -1,159 +1,93 @@
-# Formatter
+# Rhenium formatter
 
-Primary files:
+`rhenium-fmt` is the canonical formatter for `.rhn` files. It uses the same
+lexer, token kinds, AST, parser, source spans, and diagnostic renderer as the
+compiler. Formatting is syntax-gated but not type-gated: a syntactically valid
+file can be formatted while its type or proof errors are still being edited.
 
-- `include/CodeFormatter.h`
-- `src/rhenium-fmt.cpp`
+## Commands
 
-## Overview
+Print one formatted file:
 
-Rhenium formatter is AST-based:
-
-1. parse source into AST
-2. emit canonical formatting from AST
-
-This means it is syntax-aware, not text-edit based.
-
-## CLI: `rhenium_fmt`
-
-Build/run:
-
-- `rhenium-fmt <args>`
-
-Options:
-
-- `--help`, `-h`
-- `--dry-run`, `-n`
-- `--inplace`, `-i`
-- `--files=<filelist>`
-- `--output-replacements-json` (currently accepted flag; output remains full formatted text flow)
-- `--line-length=<n>` or `--line-length <n>` (default `120`)
-
-Input style:
-
-- pass files directly as arguments
-- or pass file list via `--files=...` (one filename per line)
-
-## Formatting Rules
-
-Core style behavior:
-
-- 4-space indentation.
-- line-length-aware wrapping (`m_maxLineLength`).
-- preserve/emit explicit `elif` chains (no `else: if` rewrite).
-- keep augmented assignments (`+=`, etc.) as augmented operators.
-- preserve tuple semantics in binary expressions (avoid extra tuple parens).
-- format inline comments with two spaces before `#` when attached inline.
-- ensure at least one space after `#` for standalone comment node output.
-
-Multiline behavior:
-
-- call args, tuple/list/dict elements, load args, and def parameters wrap when width exceeds max or comments force multiline.
-- multiline tuple/call/load parameter lists emit trailing commas.
-
-## Load Formatting
-
-`load(...)` is kept single-line if under width threshold, otherwise rewritten as multiline block with trailing commas.
-
-## Style Examples (Before/After)
-
-### Multiline `load(...)` with trailing commas
-
-Before:
-
-```starlark
-load("system-llvm", "CcInfo", "ObjectArtifact", "SharedLibraryInfo",)
+```bash
+rhenium-fmt ./program.rhn
 ```
 
-After:
+Read from standard input:
 
-```starlark
-load(
-    "system-llvm",
-    "CcInfo",
-    "ObjectArtifact",
-    "SharedLibraryInfo",
-)
+```bash
+rhenium-fmt -
 ```
 
-### Call wrapping at configured line length
+Replace files atomically:
 
-Before:
-
-```starlark
-dep_include_dirs, dep_headers, dep_archives, dep_shared_libs, dep_link_flags, dep_compile_flags, dep_uses_cxx = _gather_dep_info(ctx.attrs.deps)
+```bash
+rhenium-fmt --in-place ./first.rhn ./second.rhn
 ```
 
-After (line-length aware, wrapped):
+Check formatting without writing:
 
-```starlark
-dep_include_dirs, dep_headers, dep_archives, dep_shared_libs, dep_link_flags, dep_compile_flags, dep_uses_cxx = _gather_dep_info(
-    ctx.attrs.deps,
-)
+```bash
+rhenium-fmt --check ./first.rhn ./second.rhn
 ```
 
-### Trailing commas in multiline tuple/call
+Read additional paths from a file, one complete path per line:
 
-Before:
-
-```starlark
-values = (
-    a,
-    b
-)
-result = fn(
-    x,
-    y
-)
+```bash
+rhenium-fmt --check --files ./sources.txt
 ```
 
-After:
+Spaces in paths are preserved. Empty lines are ignored. `--` ends option
+parsing, and `--line-length N` changes the preferred width from its default of
+120 columns.
 
-```starlark
-values = (
-    a,
-    b,
-)
-result = fn(
-    x,
-    y,
-)
+## Modes and exit status
+
+- Default mode accepts exactly one input and writes formatted text to stdout.
+- `--in-place` accepts multiple files, writes a same-directory temporary file,
+  preserves permission bits, and atomically renames it over the source.
+- `--check` accepts multiple inputs, writes nothing, and reports each file that
+  differs.
+- `--in-place` and `--check` are mutually exclusive. Standard input cannot be
+  used in place and may occur only once.
+
+Exit status is `0` for success, `1` for malformed source, I/O failure, or a
+check that found changes, and `2` for invalid command-line usage.
+
+## Canonical layout
+
+The formatter applies four-space block indentation and emits a final newline.
+It normalizes:
+
+- spacing between declaration types and names while preserving postfix type
+  composition such as `u8*[64] table` and `u8[64]* block`;
+- spaces around binary, conditional, and assignment operators;
+- compact unary operators such as `-value`, `~mask`, `&object`, and `*pointer`;
+- one space after commas and colons where they are not line-broken;
+- braces and semicolon-terminated statements onto stable lines;
+- long parenthesized parameter and argument groups into one item per line;
+- lookup-table entries, ranges, match arms, and control-flow headers.
+
+Leading line and block comments are retained from lexer trivia and placed at a
+stable indentation. Formatting the formatter's output again produces identical
+text for the tested language surface.
+
+If lexing or parsing fails, no rewrite occurs. The formatter prints the same
+file/line/source/caret diagnostic form as `rheniumc`, so an in-place request
+cannot replace malformed input with a partial rendering.
+
+## Library and LSP use
+
+`rhenium_formatter` exposes:
+
+```cpp
+std::string Formatter::Format(
+    const TokenBuffer& tokens,
+    const Module& module,
+    unsigned max_line_length = 120
+) const;
 ```
 
-### Inline comment spacing normalization
-
-Before:
-
-```starlark
-x = 1#note
-y = 2    #ok
-```
-
-After:
-
-```starlark
-x = 1  # note
-y = 2  # ok
-```
-
-## Formatter Limits / Notes
-
-- Formatting command exits with parse error if source is unsupported by parser.
-- LSP formatting endpoint currently always uses line length `120`.
-- Formatter is AST round-trip oriented; lexical trivia outside represented AST may be normalized.
-
-## Non-goals and Caveats
-
-Rhenium formatter is intentionally AST-normalizing, not token-preserving.
-
-Non-goals:
-
-- preserving exact original whitespace layout when AST-equivalent normalized output is preferred.
-- preserving all trivia placement exactly as typed.
-- acting as a no-op text rewriter for syntactically unusual but equivalent forms.
-
-Caveats:
-
-- comments are preserved where represented by parser nodes, but exact placement around rewritten multiline structures can change.
-- formatting can rewrite expression layout to satisfy line length and canonical structure rules.
-- output may differ from input even when semantics are unchanged; this is expected behavior.
+The command-line adapter is separately testable through `RunFormatterCLI`.
+The language server calls the same `Formatter`; its custom
+`rheniumLineLength` option is clamped to 40–400 columns.

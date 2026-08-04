@@ -9,7 +9,7 @@ namespace
 {
 	using namespace Rhenium::Native;
 
-	TEST(NativeLLVMLoader, ReportsAnUnavailableConfiguredLibrary)
+	TEST(RheniumLLVMLoader, ReportsAnUnavailableConfiguredLibrary)
 	{
 		ASSERT_EQ(setenv("RHENIUM_LLVM_LIBRARY", "/definitely/missing/libLLVM.so", 1), 0);
 		CompileOptions options;

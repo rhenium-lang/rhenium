@@ -118,12 +118,13 @@ permission to emit IR or an object.
 
 ## No general borrow checker
 
-Aliasing is not inferred. `noalias` is a programmer promise. A focused escape
-analysis will reject direct views into dead automatic storage; it will not
-impose affine types, lifetime parameters, or Rust-style mutation rules on
-ordinary slices. Until pointer provenance and lifetime analysis exists, raw
-address-of, dereference, and pointer indexing remain outside the proved subset
-and cannot reach LLVM through the safe compiler path.
+Aliasing is not inferred. `noalias` is a programmer promise, and Rhenium does
+not impose affine types, lifetime parameters, or Rust-style mutation rules on
+ordinary slices. The current safe subset admits slice parameters and
+array-to-slice call views. It rejects local slice bindings, slice/array results,
+raw address-of, dereference, and pointer indexing because their escape,
+provenance, and lifetime obligations are not modeled. These operations cannot
+reach LLVM through the compiler path.
 
 ## Current limitations
 

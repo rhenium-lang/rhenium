@@ -1,41 +1,24 @@
 # Rhenium documentation
 
-Rhenium began as a literal the streaming frontend copy and now has a native `.rhn` compiler.
-The bytecode generator, VM, dynamic runtime, runner, and REPL have been removed
-from this tree; `projects/the streaming frontend` remains the historical implementation.
+The documentation is split by responsibility so each fact has one canonical
+home:
 
-## Native Rhenium (authoritative)
+- [`language.md`](language.md) defines source-level semantics and the supported
+  language surface.
+- [`../grammar.md`](../grammar.md) is the parser-facing EBNF.
+- [`proofs.md`](proofs.md) describes the type checker/prover boundary and the
+  facts the current prover can establish.
+- [`compiler.md`](compiler.md) describes the compilation pipeline, public C++
+  API, LLVM boundary, object emission, and linking.
+- [`standard_library.md`](standard_library.md) defines the hosted byte-output
+  functions.
+- [`formatter.md`](formatter.md) defines formatting behavior and its CLI.
+- [`lsp.md`](lsp.md) documents the JSON-RPC language server and its exact
+  capabilities.
+- [`tooling.md`](tooling.md) lists build, test, run, and package targets.
+- [`../examples/native/README.md`](../examples/native/README.md) indexes the
+  executable example corpus.
 
-- [`language.md`](language.md) — exact-width language and canonical syntax.
-- [`../grammar.md`](../grammar.md) — parser grammar, including postfix types.
-- [`proofs.md`](proofs.md) — type checker, `requires`, guards, invariants, and
-  the mandatory proof gate.
-- [`standard_library.md`](standard_library.md) — hosted stdout/stderr byte
-  output and the current `print`/`eprint` surface.
-- [`compiler.md`](compiler.md) — native frontend, LLVM lowering, packaging, and
-  migration boundaries.
-- [`../examples/native/README.md`](../examples/native/README.md) — ten programs
-  compiled, linked, and executed by the test suite.
-  the streaming frontend and other toolchainsScript, and what was intentionally left behind.
-
-Code and automated tests are the source of truth when implementation-status
-details change.
-
-## Editor tooling
-
-- [`formatter.md`](formatter.md)
-- [`lsp.md`](lsp.md)
-- [`tooling.md`](tooling.md)
-
-The formatter and LSP dispatch `.rhn` documents through the native frontend.
-They also retain parser/checker support for Starlark documents because the same
-server is used by repository build-file tooling. That auxiliary support has no
-execution engine and is not part of Rhenium language semantics.
-
-## Auxiliary Starlark references
-
-These copied documents describe the editor-oriented Starlark path and do not
-define native `.rhn` semantics:
-
-- `type_checker.md`
-- `builtins.md`
+The language reference and grammar describe accepted syntax, not a roadmap.
+Deliberately unavailable operations are documented as compiler restrictions in
+the relevant semantic section.

@@ -1,152 +1,125 @@
 # Compiler architecture
 
-Rhenium is an ahead-of-time native compiler with a streaming parser,
-AST, diagnostics, formatter, and language-server structure. The project began
-as a complete copy so those patterns could be preserved while the language was
-redesigned. The copied bytecode generator, opcode stream, VM, dynamic object
-model, embedding runtime, script runner, and REPL have now been removed.
-
-The retained streaming frontend is used only for auxiliary Starlark
-editor features. It cannot execute source. Native `.rhn` files always take the
-pipeline below.
+Rhenium is an ahead-of-time compiler. The production path is deliberately
+linear and every consumer shares it:
 
 ```text
-source text
-    -> lossless token buffer
-    -> recursive-descent parser and owned AST
-    -> exact-width type checker
-    -> contract/range prover
-    -> LLVM C API lowering
-    -> LLVM module verifier
-    -> LLVM target-machine object writer
-    -> native Clang linker driver
+Lexer -> Parser -> TypeChecker -> Prover -> LLVMCodeGenerator -> linker
 ```
 
-## Frontend and semantic model
+The formatter stops after parsing and uses the token trivia plus AST. The
+language server runs through the prover for diagnostics, then builds its symbol
+index from that same AST and semantic model.
 
-`rhenium_native_frontend` contains:
+## Frontend
 
-- `Native::Lexer`, which retains trivia and stable byte/line/column spans;
-- `Native::Parser`, which accepts canonical C-like function headers and
-  left-to-right postfix type constructors;
-- the owned native AST;
-- `Native::TypeChecker`, responsible for exact types, names, mutability, and
-  control-flow legality;
-- `Native::Prover`, responsible for contracts, ranges, indexing, divisors,
-  shifts, and loop invariants.
+`rhenium_frontend` owns:
 
-Semantic results are stored against AST nodes. Tooling and code generation use
-the same resolved expression and local-declaration types and proof result
-instead of re-deriving them.
+- source positions, spans, diagnostics, and source-file loading;
+- tokenization with retained trivia;
+- the AST and recursive-descent parser;
+- validated integer and byte-literal decoding;
+- exact type resolution and expression typing;
+- interval/relation proof analysis;
+- canonical hosted-I/O declarations.
 
-The checker/prover split is intentional. A mixed-width expression such as
-`u8 + u32` is a type error. Failure to establish `index < slice.len` is a proof
-error. Both are fatal before code generation.
+Integer and byte literals are decoded once in `Literals.cpp`. Both semantic
+analysis and code generation consume that result, so spelling, suffix,
+overflow, and escape rules cannot drift between passes.
 
-## Diagnostics
-
-The command-line compiler renders every source-backed lexer, parser, type, and
-proof diagnostic with its original source span:
-
-```text
-example.rhn:2:12: error[type]: integer operator requires operands of the same exact type
- 2 |     return narrow + wide;
-   |            ^~~~~~~~~~~~~
-   = note: left is u8, right is u16
-```
-
-The renderer uses byte offsets retained by the native AST, expands tabs for
-stable caret alignment, handles zero-width end-of-file errors, underlines
-multiline spans, and elides the middle of unusually large spans. Driver errors
-without a source location do not invent a `1:1` location. Terminal severity
-and caret colors are enabled when stderr is a terminal; setting `NO_COLOR`
-disables them.
-
-The source-aware `FormatDiagnostic` overload is shared by `rheniumc`,
-`rhenium-fmt`, and embedding tests. The LSP continues to publish the same
-structured source ranges so editors can render diagnostics natively.
+Top-level declarations are collected before function bodies are checked. A
+single top-level namespace covers functions, globals, enums, and hosted names;
+cross-kind collisions are diagnosed before LLVM sees them. Expression entries
+in `SemanticModel` record their exact type, interval, lvalue state, and
+mutability.
 
 ## Mandatory proof gate
 
-The compiler performs lexing, parsing, exact type checking, and proof analysis
-for every mode, including `--emit-ir` and `--emit-obj`. LLVM lowering requires
-all three semantic completion flags and refuses direct backend calls with an
-incomplete proof model. There is no relaxed or unchecked emission mode.
+`Compiler::Compile` invokes the prover only after lexing, parsing, and type
+checking succeed. Code generation begins only when all three semantic flags are
+true:
 
-Function `requires` clauses are assumptions inside the callee and obligations
-at every call site. Guards and branch conditions refine the current fact set;
-loop invariants are checked at entry and across the backedge. Operations that
-are outside the currently proved safe subset, including unchecked raw-pointer
-dereferences, are rejected.
+```text
+type_checked && proof_checked && proof_complete
+```
+
+`LLVMCodeGenerator` checks this invariant independently. An embedding cannot
+skip the frontend and obtain IR from an unproved model. Contracts therefore
+remain compile-time facts: a `requires` clause emits no hidden branch, trap, or
+assertion in the callee.
+
+See [proofs.md](proofs.md) for the current fact domain and obligations.
 
 ## LLVM backend
 
-`rhenium_llvm_codegen` uses LLVM's C API, avoiding a
-dependency on LLVM's C++ ABI. Important lowering rules include:
+`rhenium_codegen` uses the LLVM C API (LLVM 19–22). LLVM headers are resolved
+by `Makefile` (`LLVM_CONFIG` / `LLVM_INCDIR`); the executable resolves the shared
+library at runtime. Set `RHENIUM_LLVM_LIBRARY` to an exact library path when a
+non-default installation is required.
 
-- `uN` and `iN` -> LLVM `iN` with declared-width semantics;
-- `bool` -> `i1`;
-- `T[N]` -> `[N x T]`;
-- slice parameters -> pointer plus `usize` length;
-- `out T` -> pointer to `T`;
-- `noalias` -> LLVM `noalias` parameter attributes;
-- read-only slices -> LLVM `readonly` parameter attributes;
-- slice `for` loops -> pointer/end-pointer-style induction, with no iterator
-  object or protocol;
-- `lut` expressions -> ordinary constant LLVM arrays with no initializer;
-- exhaustive `match` -> comparison branches and direct basic blocks;
-- `bits[A..B]` -> logical shift and truncation;
-- predeclared `write_stdout`/`write_stderr` and `print`/`eprint` -> direct
-  calls to the host `write` function on file descriptors 1 and 2.
+The backend:
 
-The backend verifies every module with `LLVMVerifyModule`. Object output comes
-from `LLVMTargetMachineEmitToFile`; Clang is invoked only for final platform
-linking and startup/runtime-library integration.
+- creates target-specific LLVM integer, array, pointer, and function types;
+- lowers slices to pointer/length argument pairs;
+- attaches `noalias` and read-only parameter attributes;
+- lowers scalar `out` parameters to pointers;
+- lowers arrays, strings, lookup tables, enums, bit extraction, calls, and all
+  structured control flow directly to LLVM;
+- emits range-`for` as a length-driven induction loop;
+- casts shift counts to the left operand width after proof;
+- widens signed division/remainder by one bit to avoid LLVM poison at
+  `min / -1`;
+- verifies the module with LLVM before returning IR or writing an object.
 
-The C API is resolved from `libLLVM.so` through a checked function table. This
-keeps a developer bootstrap build from recording a distro-specific LLVM SONAME
-in `DT_NEEDED`; the deployable RPM instead has an explicit `system-llvm`
-dependency. `RHENIUM_LLVM_LIBRARY` can select an exact library, and a missing
-library or symbol produces a code-generation diagnostic before any LLVM handle
-is created. X86 and AArch64 target registries are initialized explicitly, so
-object-only cross compilation does not depend on the host target initializer.
+The target implementation initializes x86 and AArch64 backends and currently
+requires a 64-bit target data layout, matching the implemented `usize`/`isize`
+model. With no target option it uses LLVM's host triple. `--target TRIPLE`
+selects another initialized 64-bit target; object-only cross compilation does
+not invoke a host linker.
 
-## Driver and embedding API
+## Driver and linking
 
-`Native::Compiler::Compile` is the native embedding surface. It can stop after
-checking, return verified LLVM IR, emit an object, or link an executable.
-Temporary objects are cleaned up and the linker is launched with `posix_spawnp`
-and an argument vector rather than a shell command.
+The public entry point is:
 
-`rheniumc` exposes that API. `RHENIUM_CC` selects the linker driver; the
-default prefers the pinned stack's Clang and then `/usr/bin/clang` for bootstrap
-developer hosts.
+```cpp
+Rhenium::Native::CompileResult
+Rhenium::Native::Compiler::Compile(
+    const std::string& source,
+    const Rhenium::Native::CompileOptions& options
+) const;
+```
 
-The hosted output lowering is the only current standard-library hook. It is a
-small system ABI surface, not a Rhenium VM or object runtime; a program that
-does not call it has no dependency on it.
+`CompileOptions` selects check-only operation, optimization, target triple,
+LLVM IR output, object output, and linked executable output. `CompileResult`
+contains the verified IR, ordered diagnostics, and explicit object/link status
+flags.
 
-## LLVM and RPM integration
+For linked output, the driver writes a private temporary object, launches a C
+compiler driver with `posix_spawnp`, waits for it, reports a driver diagnostic
+on failure, and removes the temporary object. `RHENIUM_CC` overrides the
+linker driver. Otherwise the pinned system Clang is preferred, followed by
+`/usr/bin/clang` and then `clang` on `PATH`.
 
-`system-llvm` supplies headers and the shared LLVM library. The
-`system-llvm` RPM pins LLVM, Clang, and LLD 22.1.7 under
-`/usr>`, with X86 and AArch64 targets. The distro LLVM
-configuration is a bootstrap path until that package is installed.
+## Command line
 
-`rhenium_rpm` installs:
+```text
+rheniumc [OPTIONS] INPUT.rhn
+```
 
-- `rheniumc`;
-- `rhenium-fmt`;
-- `rhenium-lsp`.
+`INPUT.rhn` may be `-` for standard input. Important modes are:
 
-It requires `system-llvm`; it does not contain or install an interpreter.
+- `--check`: lex, parse, type-check, and prove without LLVM work;
+- `--emit-ir`: print verified IR;
+- `--emit-ir=PATH`: write verified IR;
+- `--emit-obj` or `--emit-obj=PATH`: emit an object without linking;
+- `-o PATH`: choose the linked executable;
+- `--target TRIPLE`: choose an LLVM target;
+- `-O0` / `-O2`: select backend optimization.
 
-## Editor tooling boundary
+Contradictory modes are rejected before the input is read. Exit status is `0`
+for success, `1` for compilation/I/O failure, and `2` for invalid invocation.
 
-The formatter and LSP use the native token buffer, AST, checker, and prover for
-`.rhn` files. They also preserve streaming parsing and semantic indexing
-for repository Starlark files. That path is intentionally editor-only: it has
-no bytecode generator, runtime values, execution API, runner, or REPL.
-
-This split retains the valuable parser/LSP architecture without retaining the
-execution model Rhenium was created to replace.
+All frontend diagnostics use one source-aware renderer. It prints the file,
+line, column, semantic phase, source line, exact caret/underline, and notes;
+terminal color is enabled only for an interactive stderr and respects
+`NO_COLOR`.

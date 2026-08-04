@@ -79,6 +79,7 @@
 	X(LLVMPointerTypeInContext)                                                                    \
 	X(LLVMPositionBuilderAtEnd)                                                                    \
 	X(LLVMPositionBuilderBefore)                                                                   \
+	X(LLVMPointerSize)                                                                             \
 	X(LLVMPrintModuleToString)                                                                     \
 	X(LLVMSetDataLayout)                                                                           \
 	X(LLVMSetGlobalConstant)                                                                       \

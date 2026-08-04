@@ -1,15 +1,12 @@
 module examples.gcd;
-
 u64 gcd(u64 first, u64 second) {
     var u64 left = first;
     var u64 right = second;
-
     while (right != 0u64) {
         const u64 remainder = left % right;
         left = right;
         right = remainder;
     }
-
     return left;
 }
 

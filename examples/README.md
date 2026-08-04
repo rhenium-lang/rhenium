@@ -1,8 +1,8 @@
-# Native examples
+# Executable examples
 
 Every program in this directory is parsed, type-checked, lowered to verified
 LLVM IR, emitted as a native object, linked, and executed by
-`native_examples_test`. The test also requires the corpus to
+`examples_test`. The test also requires the corpus to
 contain real `requires` clauses and loop invariants, and native emission is
 proof-gated rather than running in a relaxed example mode.
 
@@ -19,7 +19,7 @@ proof-gated rather than running in a relaxed example mode.
 | `base64_codec.rhn` | arbitrary-length strict Base64 encode/decode with tails, `u6`, `lut`, contracts, bit extraction, and hosted output | 0 |
 | `parse_decimal.rhn` | enum errors, enum shorthand, and `out` parameter | 255 |
 
-The exit values make every example testable without a VM. The Base64 example
+The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a
 status line to stderr with `eprint`; the test captures and checks both streams.
 These byte-oriented functions lower directly to the host `write` ABI.

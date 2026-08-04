@@ -1,113 +1,103 @@
 # Rhenium
 
-Rhenium is a native systems language with a streaming parser, AST,
-formatter, diagnostics, and language-server architecture. Its execution model
-is deliberately C-like: values have fixed layouts, slices are pointer/length
-views, functions compile ahead of time, and LLVM emits ordinary native object
-files. There is no garbage collector, hidden allocator, iterator protocol, or
-dynamic object model in native Rhenium.
+Rhenium is a proof-gated systems language with C-familiar declarations,
+exact-width integers, explicit memory views, and ahead-of-time LLVM code
+generation. A source file reaches LLVM only after parsing, type checking, and
+safety proof complete without errors.
 
-The complete the streaming frontend tree was copied into this directory before migration so
-its parser and tooling structure could evolve in place. Rhenium no longer
-contains the copied bytecode generator, VM, dynamic object runtime, script
-runner, or REPL. The retained streaming parser and checker are auxiliary
-editor infrastructure for Starlark documents; `.rhn` compilation always uses
-the exact-width native frontend and proof pipeline.
-
-Contracts are part of the ordinary function header and are mandatory proof
-inputs, not optional documentation:
-
-```rhenium
-u8 first(const u8[] input)
-requires input.len > 0
-{
-    return input[0];
-}
+```text
+.rhn source -> lexer/parser -> typed AST -> prover -> verified LLVM IR
+                                                   -> object -> executable
 ```
 
-The callee assumes the condition; every call proves it. Failure to prove it is
-a compile error and no LLVM IR is produced.
+The compiler has one frontend and one backend. The formatter and language
+server consume the same lexer, AST, parser, semantic model, prover, and
+diagnostic types as the command-line compiler.
 
-## Try it
+## Quick start
 
-Build the native compiler:
+Build the tools:
 
 ```bash
 make
+  rhenium_fmt \
+  rhenium_lsp
 ```
 
-Compile and run one of the examples:
+Compile and run the Base64 example:
 
 ```bash
 rheniumc \
-  "./examples/native/wildcard_match.rhn" \
-  -o /tmp/rhenium-wildcard
-/tmp/rhenium-wildcard
+  ./examples/native/base64_codec.rhn \
+  -o /tmp/rhenium-base64
+/tmp/rhenium-base64
+```
+
+Check a program without emitting code:
+
+```bash
+rheniumc --check ./program.rhn
 ```
 
 Print verified LLVM IR:
 
 ```bash
-rheniumc \
-  --emit-ir "./examples/native/crc32.rhn"
+rheniumc --emit-ir ./program.rhn
 ```
 
-Check every proof obligation without emitting code:
+Format a file and run the complete test suite:
 
 ```bash
-rheniumc \
-  --check "./program.rhn"
+rhenium-fmt --in-place ./program.rhn
+make test
 ```
 
-Compiler errors include the source line and an exact caret/underline range.
-Colors are automatic on a terminal and can be disabled with `NO_COLOR`.
+## Language at a glance
 
-Proof is mandatory for every native build. A `requires` clause is assumed in
-its function and proved at every call; any unresolved index, contract, divisor,
-shift, invariant, or raw-pointer obligation stops before LLVM IR generation.
+```rhenium
+module examples.first;
 
-The compiler supports `--emit-ir=PATH`, `--emit-obj[=PATH]`, `--target`, `-O0`,
-and `-O2`. `RHENIUM_CC` selects the final linker driver.
+u8 first(noalias const u8[] input)
+requires input.len > 0usize
+{
+    return input[0usize];
+}
 
-## Current native pipeline
-
-```text
-.rhn source
-  -> lossless native lexer
-  -> recursive-descent parser and owned AST
-  -> exact-width type checker
-  -> range/contract prover
-  -> verified LLVM IR
-  -> LLVM target-machine object emission
-  -> native Clang link
+i32 main() {
+    const u8[3] bytes = b"abc";
+    print(bytes);
+    return i32(first(bytes));
+}
 ```
 
-Important build targets:
+Important rules:
 
-- `:rhenium_native_frontend` — lexer, AST, parser, type checker, and prover.
-- `:rhenium_native_formatter` — native formatter used by the shared CLI/LSP.
-- `:rhenium_llvm_codegen` — LLVM C API backend.
-- `:rhenium_native_compiler` — embeddable compile/link driver.
-- `:rheniumc` — command-line native compiler.
-- `:rhenium` — reusable parser/AST/checker support used by editor tooling.
+- `uN` and `iN` preserve their exact declared width; values are never promoted
+  implicitly.
+- Postfix type constructors apply left to right: `u8*[64]` is an array of 64
+  byte pointers, while `u8[64]*` is a pointer to a 64-byte array.
+- `T[]` is a pointer-and-length view. It does not own or allocate storage.
+- `noalias` is an explicit caller contract, and `out` passes a mutable result
+  location.
+- `requires`, guards, branch facts, integer widths, and loop invariants feed the
+  prover. An unresolved bounds, divisor, shift, or call-contract obligation is
+  a compile error.
+- `lut` builds static lookup tables at compile time; `bits[A..B]` performs
+  endian-independent bit extraction.
 
-LLVM is imported through `system-llvm`. The pinned RPM recipe is
-`system/build_scripts/rpm/SPECS/llvm.spec`; distro LLVM is only a bootstrap for
-developer machines where the pinned package has not yet been deployed. The
-compiler resolves the LLVM C API from `libLLVM.so` at runtime, so a bootstrap
-build does not encode the distro LLVM major-version SONAME. Set
-`RHENIUM_LLVM_LIBRARY` to test or select an explicit shared library.
-`rhenium_rpm` installs `rheniumc`, `rhenium-fmt`, and
-`rhenium-lsp` and declares the `system-llvm` runtime dependency.
+Ten executable programs live in [examples/native](examples/native/README.md),
+including Base64, CRC-32, UTF-8 validation, wildcard matching, and a compact
+regular-expression matcher. Every example is compiled, linked, and executed by
+the test suite.
 
 ## Documentation
 
-- [Language specification](docs/language.md)
-- [Grammar](grammar.md)
+- [Documentation index](docs/README.md)
+- [Language reference](docs/language.md)
+- [Canonical grammar](grammar.md)
+- [Type checking and proofs](docs/proofs.md)
 - [Compiler architecture](docs/compiler.md)
-- [Type checking and proof model](docs/proofs.md)
 - [Hosted standard I/O](docs/standard_library.md)
-- [Native examples](examples/native/README.md)
-
-Source files use the `.rhn` extension. The name of the language and namespace is
-Rhenium; “Stone” appears only when discussing the original design sketch.
+- [Formatter](docs/formatter.md)
+- [Language server](docs/lsp.md)
+- [Build targets and validation](docs/tooling.md)

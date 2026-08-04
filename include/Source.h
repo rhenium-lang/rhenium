@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <iosfwd>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -87,6 +89,9 @@ namespace Rhenium::Native
 		}
 		return false;
 	}
+
+	std::optional<std::string> ReadSource(std::istream& input);
+	std::optional<std::string> ReadSourceFile(const std::string& path);
 
 	std::string FormatDiagnostic(const Diagnostic& diagnostic, const std::string& file_name);
 

@@ -39,12 +39,11 @@ attempt; callers that need to recover from partial writes should inspect the
 returned count. `print` and `eprint` make one attempt for the text and one for
 the newline, and deliberately ignore write errors. Programs that use this
 hosted surface therefore have the normal system C library dependency. Programs
-that do not use it retain no Rhenium runtime or VM dependency.
+that do not use it retain no Rhenium runtime dependency.
 
-Formatting is not implemented yet. In particular, `print` does not currently
-accept multiple values, `{}` placeholders, format specifications, or arbitrary
-integer and enum arguments. A future formatting layer can build on the byte
-writer without changing its allocation-free ABI.
+This interface is byte output, not a formatting library. `print` accepts one
+byte sequence; it does not accept multiple values, `{}` placeholders, format
+specifications, integers, or enums.
 
 The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and the host
 symbol `write` are reserved at top level.

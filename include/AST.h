@@ -94,6 +94,7 @@ namespace Rhenium::Native
 
 		Kind                               kind = Kind::Block;
 		SourceSpan                         span;
+		SourceSpan                         name_span;
 		std::string                        name;
 		std::string                        operation;
 		TypeSyntax                         type;
@@ -117,6 +118,7 @@ namespace Rhenium::Native
 	struct Parameter
 	{
 		SourceSpan  span;
+		SourceSpan  name_span;
 		std::string name;
 		TypeSyntax  type;
 		bool        noalias = false;
@@ -126,6 +128,7 @@ namespace Rhenium::Native
 	struct FunctionDecl
 	{
 		SourceSpan                         span;
+		SourceSpan                         name_span;
 		std::string                        name;
 		TypeSyntax                         return_type;
 		std::vector<Parameter>             parameters;
@@ -139,6 +142,7 @@ namespace Rhenium::Native
 	struct EnumCase
 	{
 		SourceSpan            span;
+		SourceSpan            name_span;
 		std::string           name;
 		std::unique_ptr<Expr> value;
 	};
@@ -146,6 +150,7 @@ namespace Rhenium::Native
 	struct EnumDecl
 	{
 		SourceSpan            span;
+		SourceSpan            name_span;
 		std::string           name;
 		TypeSyntax            underlying_type;
 		std::vector<EnumCase> cases;
@@ -154,6 +159,7 @@ namespace Rhenium::Native
 	struct GlobalDecl
 	{
 		SourceSpan            span;
+		SourceSpan            name_span;
 		std::string           name;
 		TypeSyntax            type;
 		std::unique_ptr<Expr> value;

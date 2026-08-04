@@ -1,0 +1,203 @@
+#include "Lexer.h"
+#include "Parser.h"
+#include "Semantics.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <string_view>
+
+namespace
+{
+	using namespace Rhenium::Native;
+
+	struct Checked
+	{
+		TokenBuffer   tokens;
+		ParseResult   parsed;
+		SemanticModel model;
+	};
+
+	Checked TypeCheck(std::string source)
+	{
+		Checked checked;
+		checked.tokens = Lexer(std::move(source)).Lex();
+		checked.parsed = Parser(checked.tokens).ParseModule();
+		if (!HasErrors(checked.tokens.diagnostics) && !HasErrors(checked.parsed.diagnostics)
+		    && checked.parsed.module)
+			checked.model = TypeChecker().Check(*checked.parsed.module);
+		return checked;
+	}
+
+	bool HasMessage(const Checked& checked, std::string_view needle)
+	{
+		for (const Diagnostic& diagnostic: checked.model.diagnostics)
+			if (diagnostic.message.find(needle) != std::string::npos
+			    || diagnostic.detail.find(needle) != std::string::npos)
+				return true;
+		return false;
+	}
+
+	TEST(RheniumTypeChecker, AcceptsNonstandardIntegerWidthsWithoutPromotions)
+	{
+		Checked checked = TypeCheck(R"rhn(u24 combine(u24 high, u24 low) {
+    const u6 shift = 6u6;
+    const u24 mask = 63u24;
+    return (high << shift) | (low & mask);
+}
+i17 signed_value(i17 value) { return value + 1i17; }
+u1 bit(bool flag) { return flag ? 1u1 : 0u1; }
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.tokens.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(checked.model.type_checked);
+	}
+
+	TEST(RheniumTypeChecker, RejectsUnknownAndOutOfRangeIntegerTypes)
+	{
+		Checked checked = TypeCheck(R"rhn(u0 zero() { return 0; }
+u65536 too_wide() { return 0; }
+mystery unknown(mystery value) { return value; }
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "between 1 and 65535"));
+		EXPECT_TRUE(HasMessage(checked, "unknown type `mystery`"));
+	}
+
+	TEST(RheniumTypeChecker, ValidatesLiteralSpellingEscapesAndByteCardinality)
+	{
+		Checked checked = TypeCheck(R"rhn(const u8 bad_separator = 1__2u8;
+const u8 bad_escape = b'\q';
+const u8 too_many = b'ab';
+const u8[1] bad_hex = b"\xgg";
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "digit separators"));
+		EXPECT_TRUE(HasMessage(checked, "unknown escape"));
+		EXPECT_TRUE(HasMessage(checked, "exactly one byte"));
+		EXPECT_TRUE(HasMessage(checked, "non-hexadecimal"));
+	}
+
+	TEST(RheniumTypeChecker, UsesDecimalRatherThanCStyleOctalForLeadingZeroes)
+	{
+		Checked checked = TypeCheck("const u8 nine = 09u8;");
+		ASSERT_FALSE(HasErrors(checked.model.diagnostics));
+		const Expr*           value = checked.parsed.module->declarations[0]->global->value.get();
+		const ExpressionInfo* info  = checked.model.Get(value);
+		ASSERT_NE(info, nullptr);
+		ASSERT_TRUE(info->interval.known);
+		EXPECT_EQ(info->interval.lower, 9u);
+	}
+
+	TEST(RheniumTypeChecker, RejectsTopLevelNameCollisionsAcrossDeclarationKinds)
+	{
+		Checked checked = TypeCheck(R"rhn(const u8 duplicate = 1u8;
+u8 duplicate() { return 2u8; }
+enum duplicate: u8 { value }
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		std::size_t duplicate_count = 0;
+		for (const Diagnostic& diagnostic: checked.model.diagnostics)
+			if (diagnostic.message.find("duplicate top-level") != std::string::npos)
+				++duplicate_count;
+		EXPECT_EQ(duplicate_count, 2u);
+	}
+
+	TEST(RheniumTypeChecker, ValidatesEnumValuesAgainstTheirRepresentation)
+	{
+		Checked checked = TypeCheck(R"rhn(enum Overflow: u2 { a = 3u2, b }
+enum WrongSuffix: u8 { a = 1u16 }
+enum NotConstant: u8 { a = true }
+enum DuplicateCase: u8 { a, a }
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "does not fit u2"));
+		EXPECT_TRUE(HasMessage(checked, "suffix must match"));
+		EXPECT_TRUE(HasMessage(checked, "must be an integer literal"));
+		EXPECT_TRUE(HasMessage(checked, "duplicate enum case"));
+	}
+
+	TEST(RheniumTypeChecker, EnforcesMutabilityAndLvalueRules)
+	{
+		Checked checked = TypeCheck(R"rhn(i32 bad() {
+    const i32 fixed = 1i32;
+    fixed = 2i32;
+    1i32 = 2i32;
+    return fixed;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked, "not mutable"));
+		EXPECT_TRUE(HasMessage(checked, "not an lvalue"));
+	}
+
+	TEST(RheniumTypeChecker, ChecksCallArityTypesAndExplicitConversions)
+	{
+		Checked checked = TypeCheck(R"rhn(u16 widen(u16 value) { return value; }
+u16 bad(u8 narrow) {
+    widen();
+    widen(narrow);
+    widen(1u16, 2u16);
+    return widen(u16(narrow));
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "wrong number of arguments"));
+		EXPECT_TRUE(HasMessage(checked, "expected u16, got u8"));
+		const auto found = checked.model.functions.find("bad");
+		ASSERT_NE(found, checked.model.functions.end());
+		EXPECT_EQ(found->second.return_type.ToString(), "u16");
+	}
+
+	TEST(RheniumTypeChecker, EnforcesParameterQualifiersAndAggregateAbi)
+	{
+		Checked checked = TypeCheck(R"rhn(extern void bad_noalias(noalias u8 scalar);
+extern void bad_out(out u8[] bytes);
+extern void bad_array(u8[4] bytes);
+)rhn");
+		EXPECT_TRUE(HasMessage(checked, "`noalias` requires"));
+		EXPECT_TRUE(HasMessage(checked, "`out` currently requires"));
+		EXPECT_TRUE(HasMessage(checked, "by-value array parameters"));
+	}
+
+	TEST(RheniumTypeChecker, ChecksLoopControlAndFunctionTermination)
+	{
+		Checked checked = TypeCheck(R"rhn(i32 missing(bool condition) {
+    break;
+    continue;
+    if (condition) { return 1i32; }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked, "`break` used outside"));
+		EXPECT_TRUE(HasMessage(checked, "`continue` used outside"));
+		EXPECT_TRUE(HasMessage(checked, "not every path"));
+	}
+
+	TEST(RheniumTypeChecker, InfersSequenceMembersIndexesAndBitExtraction)
+	{
+		Checked checked = TypeCheck(R"rhn(u8 inspect(const u8[] bytes)
+requires bytes.len > 0usize
+{
+    const usize length = bytes.len;
+    const u8 first = bytes[0usize];
+    const u4 low = first.bits[0usize..4usize];
+    return u8(low);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.model.diagnostics));
+	}
+
+	TEST(RheniumTypeChecker, RejectsSignedIndexesAndInvalidBitRanges)
+	{
+		Checked checked = TypeCheck(R"rhn(u8 bad(const u8[] bytes, isize index) {
+	    const u8 value = bytes[index];
+	    var u8 shifted = value;
+	    shifted <<= 1i8;
+	    return value.bits[7usize..9usize];
+	}
+	)rhn");
+		EXPECT_TRUE(HasMessage(checked, "index must be an unsigned integer"));
+		EXPECT_TRUE(HasMessage(checked, "shift count must be an unsigned integer"));
+		EXPECT_TRUE(HasMessage(checked, "bit extraction bounds"));
+	}
+}  // namespace

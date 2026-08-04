@@ -9,7 +9,7 @@ namespace
 {
 	using namespace Rhenium::Native;
 
-	TEST(NativeFrontend, ParsesCStyleFunctionsContractsAndControlFlow)
+	TEST(RheniumFrontend, ParsesCStyleFunctionsContractsAndControlFlow)
 	{
 		const std::string source = R"rhn(
 module tests.frontend;
@@ -42,7 +42,7 @@ export i32 main() {
 		EXPECT_EQ(parsed.module->declarations[1]->function->name, "main");
 	}
 
-	TEST(NativeFrontend, RejectsStoneOrderFunctionDeclarations)
+	TEST(RheniumFrontend, RejectsFunctionKeywordAndResultArrowSyntax)
 	{
 		const std::string source = R"rhn(
 fn encoded_len(n: usize) -> usize
@@ -58,7 +58,7 @@ requires n <= 1024usize
 		EXPECT_TRUE(HasErrors(parsed.diagnostics));
 	}
 
-	TEST(NativeFrontend, RejectsPrefixMemoryTypes)
+	TEST(RheniumFrontend, RejectsPrefixMemoryTypes)
 	{
 		TokenBuffer tokens = Lexer("extern void consume([]const u8 source);").Lex();
 		ParseResult parsed = Parser(tokens).ParseModule();
@@ -66,7 +66,7 @@ requires n <= 1024usize
 		EXPECT_TRUE(HasErrors(parsed.diagnostics));
 	}
 
-	TEST(NativeFrontend, RetainsTriviaAndParsesExplicitMemoryTypes)
+	TEST(RheniumFrontend, RetainsTriviaAndParsesExplicitMemoryTypes)
 	{
 		const std::string source = R"rhn(
 // Views are pointer/length pairs.
@@ -89,7 +89,7 @@ const u8[4] magic = b"TN\0\1";
 		EXPECT_TRUE(source_parameter.type.is_const);
 	}
 
-	TEST(NativeFrontend, PostfixTypesComposeLeftToRightWithoutCDeclarators)
+	TEST(RheniumFrontend, PostfixTypesComposeLeftToRightWithoutCDeclarators)
 	{
 		const std::string source = R"rhn(
 extern void shapes(
@@ -126,7 +126,7 @@ extern void shapes(
 		EXPECT_EQ(parameters[6].type.element->array_length, 4u);
 	}
 
-	TEST(NativeFrontend, DistinguishesConstPointerResultFromGlobalConst)
+	TEST(RheniumFrontend, DistinguishesConstPointerResultFromGlobalConst)
 	{
 		TokenBuffer tokens = Lexer(R"rhn(
 extern const u8* bytes();
@@ -146,7 +146,7 @@ const u8[2] marker = b"TN";
 		ASSERT_NE(parsed.module->declarations[1]->global, nullptr);
 	}
 
-	TEST(NativeFrontend, ParsesLookupTablesAndMatchArms)
+	TEST(RheniumFrontend, ParsesLookupTablesAndMatchArms)
 	{
 		TokenBuffer tokens = Lexer(R"rhn(
 const u8[8] table = lut(default = 9u8) {

@@ -96,11 +96,3 @@ type grammar.
 Prefix memory types, name-before-type declarations, `fn`, and result arrows are
 not part of the grammar. There is one declaration spelling, independent of the
 declared name.
-
-The following aggregate production remains reserved for a later frontend
-phase:
-
-```ebnf
-struct-decl     ::= "struct" IDENT "{" field-decl* "}" ";"? ;
-field-decl      ::= type IDENT ";" ;
-```

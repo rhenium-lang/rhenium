@@ -1,7 +1,10 @@
 #include "Source.h"
 
 #include <algorithm>
+#include <fstream>
 #include <iomanip>
+#include <istream>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -212,6 +215,22 @@ namespace Rhenium::Native
 			return indexes;
 		}
 	}  // namespace
+
+	std::optional<std::string> ReadSource(std::istream& input)
+	{
+		std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+		if (!input.good() && !input.eof())
+			return std::nullopt;
+		return source;
+	}
+
+	std::optional<std::string> ReadSourceFile(const std::string& path)
+	{
+		std::ifstream input(path, std::ios::binary);
+		if (!input)
+			return std::nullopt;
+		return ReadSource(input);
+	}
 
 	std::string FormatDiagnostic(const Diagnostic& diagnostic, const std::string& file_name)
 	{

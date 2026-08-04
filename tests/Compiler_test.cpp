@@ -94,7 +94,7 @@ namespace
 		return result;
 	}
 
-	TEST(NativeCompiler, EmitsLinksAndRunsANativeExecutable)
+	TEST(RheniumCompiler, EmitsLinksAndRunsANativeExecutable)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;
@@ -120,7 +120,68 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
-	TEST(NativeCompiler, HostedIoWritesBytesAndPrintsLines)
+	TEST(RheniumCompiler, LowersEveryAugmentedAssignmentAtTheDeclaredWidth)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "augmented_matrix.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+i32 main() {
+    var u32 value = 10u32;
+    value += 6u32;
+    value -= 1u32;
+    value *= 3u32;
+    value /= 5u32;
+    value %= 7u32;
+    value |= 8u32;
+    value &= 14u32;
+    value ^= 3u32;
+    value <<= 1u8;
+    value >>= 2u8;
+    return i32(value);
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 4);
+		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, DiscardsNonVoidExpressionStatementResults)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "discarded_results.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+i32 side_effect_value() {
+    return 91i32;
+}
+
+i32 main() {
+    side_effect_value();
+    side_effect_value();
+    return 3i32;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 3);
+		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, HostedIoWritesBytesAndPrintsLines)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;
@@ -162,7 +223,7 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
-	TEST(NativeCompiler, RangeForIsALoweredPointerLoopWithoutIteratorRuntime)
+	TEST(RheniumCompiler, RangeForIsALoweredPointerLoopWithoutIteratorRuntime)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;
@@ -191,7 +252,7 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
-	TEST(NativeCompiler, NeverEmitsUncheckedMemoryAccess)
+	TEST(RheniumCompiler, NeverEmitsUncheckedMemoryAccess)
 	{
 		const std::string object = TemporaryPath();
 		CompileOptions    options;
@@ -212,7 +273,7 @@ u8 unchecked(const u8[] input, usize index) {
 		std::remove(object.c_str());
 	}
 
-	TEST(NativeCompiler, PostfixArrayDimensionsApplyLeftToRight)
+	TEST(RheniumCompiler, PostfixArrayDimensionsApplyLeftToRight)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;
@@ -237,7 +298,7 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
-	TEST(NativeCompiler, LocalArraysPreserveStorageAndCopySemantics)
+	TEST(RheniumCompiler, LocalArraysPreserveStorageAndCopySemantics)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;
@@ -265,7 +326,7 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
-	TEST(NativeCompiler, EmitsAnAArch64ObjectWithoutUsingTheHostTargetInitializer)
+	TEST(RheniumCompiler, EmitsAnAArch64ObjectWithoutUsingTheHostTargetInitializer)
 	{
 		const std::string object = TemporaryPath();
 		CompileOptions    options;
@@ -289,7 +350,26 @@ i32 value() {
 		std::remove(object.c_str());
 	}
 
-	TEST(NativeCompiler, LowersLookupTablesAndMatchWithoutRuntimeWork)
+	TEST(RheniumCompiler, RejectsTargetsWhosePointerWidthContradictsUsize)
+	{
+		const std::string object = TemporaryPath();
+		CompileOptions    options;
+		options.input_name    = "unsupported_pointer_width.rhn";
+		options.object_path   = object;
+		options.target_triple = "i686-unknown-linux-gnu";
+		options.link          = false;
+		CompileResult result  = Compiler().Compile("i32 main() { return 0i32; }", options);
+		EXPECT_TRUE(HasErrors(result.diagnostics));
+		EXPECT_FALSE(result.object_emitted);
+		ASSERT_FALSE(result.diagnostics.empty());
+		EXPECT_NE(
+			result.diagnostics.back().message.find("does not use 64-bit pointers"),
+			std::string::npos
+		);
+		std::remove(object.c_str());
+	}
+
+	TEST(RheniumCompiler, LowersLookupTablesAndMatchWithoutRuntimeWork)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;

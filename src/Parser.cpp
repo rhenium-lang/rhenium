@@ -230,6 +230,7 @@ namespace Rhenium::Native
 		auto             enumeration = std::make_unique<EnumDecl>();
 		const Token*     name        = Expect(TokenKind::Identifier, "expected enum name");
 		enumeration->name            = name == nullptr ? "<error>" : name->text;
+		enumeration->name_span       = name == nullptr ? Current().span : name->span;
 		if (Match(TokenKind::Colon))
 		{
 			enumeration->underlying_type = ParseType();
@@ -246,6 +247,7 @@ namespace Rhenium::Native
 			EnumCase     item;
 			item.span.begin = case_name == nullptr ? Current().span.begin : case_name->span.begin;
 			item.name       = case_name == nullptr ? "<error>" : case_name->text;
+			item.name_span  = case_name == nullptr ? Current().span : case_name->span;
 			if (Match(TokenKind::Equal))
 			{
 				item.value = ParseExpression();
@@ -277,6 +279,7 @@ namespace Rhenium::Native
 		global->type            = ParseType();
 		const Token* name       = Expect(TokenKind::Identifier, "expected global constant name");
 		global->name            = name == nullptr ? "<error>" : name->text;
+		global->name_span       = name == nullptr ? Current().span : name->span;
 		Expect(TokenKind::Equal, "expected `=` in global constant declaration");
 		global->value       = ParseExpression();
 		const Token* end    = Expect(TokenKind::Semicolon, "expected `;` after global constant");
@@ -303,7 +306,8 @@ namespace Rhenium::Native
 		function->return_type = ParseType();
 		const Token* name =
 			Expect(TokenKind::Identifier, "expected function name after return type");
-		function->name = name == nullptr ? "<error>" : name->text;
+		function->name      = name == nullptr ? "<error>" : name->text;
+		function->name_span = name == nullptr ? Current().span : name->span;
 
 		Expect(TokenKind::LeftParen, "expected `(` after function name");
 		if (!Check(TokenKind::RightParen))
@@ -426,10 +430,11 @@ namespace Rhenium::Native
 		}
 		while (consumed_qualifier);
 
-		parameter.type     = ParseType();
-		const Token* name  = Expect(TokenKind::Identifier, "expected parameter name");
-		parameter.name     = name == nullptr ? "<error>" : name->text;
-		parameter.span.end = Previous().span.end;
+		parameter.type      = ParseType();
+		const Token* name   = Expect(TokenKind::Identifier, "expected parameter name");
+		parameter.name      = name == nullptr ? "<error>" : name->text;
+		parameter.name_span = name == nullptr ? Current().span : name->span;
+		parameter.span.end  = Previous().span.end;
 		return parameter;
 	}
 
@@ -509,6 +514,7 @@ namespace Rhenium::Native
 		statement->type            = ParseType();
 		const Token* name          = Expect(TokenKind::Identifier, "expected variable name");
 		statement->name            = name == nullptr ? "<error>" : name->text;
+		statement->name_span       = name == nullptr ? Current().span : name->span;
 		if (Match(TokenKind::Equal))
 		{
 			statement->expression = ParseExpression();
@@ -568,8 +574,9 @@ namespace Rhenium::Native
 		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::For);
 		const bool       parenthesized = Match(TokenKind::LeftParen);
 		statement->type                = ParseType();
-		const Token* name = Expect(TokenKind::Identifier, "expected loop variable name");
-		statement->name   = name == nullptr ? "<error>" : name->text;
+		const Token* name    = Expect(TokenKind::Identifier, "expected loop variable name");
+		statement->name      = name == nullptr ? "<error>" : name->text;
+		statement->name_span = name == nullptr ? Current().span : name->span;
 		Expect(TokenKind::KwIn, "expected `in` in range-for statement");
 		statement->expression = ParseExpression();
 		if (parenthesized)

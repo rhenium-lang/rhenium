@@ -1,0 +1,239 @@
+#include "Lexer.h"
+#include "Parser.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <vector>
+
+namespace
+{
+	using namespace Rhenium::Native;
+
+	struct Parsed
+	{
+		TokenBuffer tokens;
+		ParseResult result;
+	};
+
+	Parsed Parse(std::string source)
+	{
+		Parsed parsed;
+		parsed.tokens = Lexer(std::move(source)).Lex();
+		parsed.result = Parser(parsed.tokens).ParseModule();
+		return parsed;
+	}
+
+	TEST(RheniumParser, EmptyTranslationUnitIsValid)
+	{
+		Parsed parsed = Parse("");
+		ASSERT_FALSE(HasErrors(parsed.tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		ASSERT_NE(parsed.result.module, nullptr);
+		EXPECT_TRUE(parsed.result.module->declarations.empty());
+	}
+
+	TEST(RheniumParser, RecordsExactDeclarationAndBindingNameSpans)
+	{
+		const std::string source = R"rhn(enum Mode: u8 { first, second }
+const Mode default_mode = .first;
+Mode select(Mode input) {
+    var Mode local = input;
+    for (Mode item in default_mode) { local = item; }
+    return local;
+}
+)rhn";
+		Parsed            parsed = Parse(source);
+		ASSERT_FALSE(HasErrors(parsed.tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const auto& declarations = parsed.result.module->declarations;
+		ASSERT_EQ(declarations.size(), 3u);
+		EXPECT_EQ(declarations[0]->enumeration->name_span.begin.offset, source.find("Mode"));
+		EXPECT_EQ(
+			declarations[0]->enumeration->cases[1].name_span.begin.offset,
+			source.find("second")
+		);
+		EXPECT_EQ(declarations[1]->global->name_span.begin.offset, source.find("default_mode"));
+		EXPECT_EQ(declarations[2]->function->name_span.begin.offset, source.find("select"));
+		EXPECT_EQ(
+			declarations[2]->function->parameters[0].name_span.begin.offset,
+			source.find("input")
+		);
+		const Stmt& body = *declarations[2]->function->body;
+		EXPECT_EQ(body.statements[0]->name_span.begin.offset, source.find("local"));
+		EXPECT_EQ(body.statements[1]->name_span.begin.offset, source.find("item"));
+	}
+
+	TEST(RheniumParser, RepresentsEveryStatementForm)
+	{
+		Parsed parsed = Parse(R"rhn(extern void consume(u8 value);
+i32 all(const u8[] input) {
+    var usize index = 0usize;
+    consume(input[index]);
+    index += 1usize;
+    if (true) { index = 0usize; } else if (false) { index = 1usize; } else { index = 2usize; }
+    while (index < input.len) invariant index <= input.len { break; }
+    for (u8 byte in input) { if (byte == 0u8) { continue; } }
+    guard index <= input.len else { return 1i32; }
+    match (index) { 0usize => { return 0i32; } _ => { return 2i32; } }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.tokens.diagnostics));
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Stmt& body = *parsed.result.module->declarations[1]->function->body;
+		ASSERT_EQ(body.statements.size(), 8u);
+		const std::vector<Stmt::Kind> expected = {
+			Stmt::Kind::Variable,
+			Stmt::Kind::Expression,
+			Stmt::Kind::Assignment,
+			Stmt::Kind::If,
+			Stmt::Kind::While,
+			Stmt::Kind::For,
+			Stmt::Kind::Guard,
+			Stmt::Kind::Match,
+		};
+		for (std::size_t index = 0; index < expected.size(); ++index)
+			EXPECT_EQ(body.statements[index]->kind, expected[index]);
+		EXPECT_EQ(body.statements[2]->operation, "+=");
+		EXPECT_NE(body.statements[3]->else_branch, nullptr);
+		EXPECT_EQ(body.statements[3]->else_branch->kind, Stmt::Kind::If);
+		EXPECT_NE(body.statements[4]->invariant, nullptr);
+		EXPECT_EQ(body.statements[7]->patterns.size(), 2u);
+		EXPECT_EQ(body.statements[7]->patterns[1], nullptr);
+	}
+
+	TEST(RheniumParser, AppliesTheDocumentedBinaryPrecedence)
+	{
+		Parsed parsed = Parse("i32 value() { return 1 + 2 * 3 << 1 == 7 && true || false; }");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Expr* expression =
+			parsed.result.module->declarations[0]->function->body->statements[0]->expression.get();
+		ASSERT_NE(expression, nullptr);
+		EXPECT_EQ(expression->text, "||");
+		ASSERT_NE(expression->first, nullptr);
+		EXPECT_EQ(expression->first->text, "&&");
+		ASSERT_NE(expression->first->first, nullptr);
+		EXPECT_EQ(expression->first->first->text, "==");
+		ASSERT_NE(expression->first->first->first, nullptr);
+		EXPECT_EQ(expression->first->first->first->text, "<<");
+		ASSERT_NE(expression->first->first->first->first, nullptr);
+		EXPECT_EQ(expression->first->first->first->first->text, "+");
+		EXPECT_EQ(expression->first->first->first->first->second->text, "*");
+	}
+
+	TEST(RheniumParser, ConditionalExpressionsAssociateToTheRight)
+	{
+		Parsed parsed = Parse("u8 choose(bool a, bool b) { return a ? 1u8 : b ? 2u8 : 3u8; }");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Expr* expression =
+			parsed.result.module->declarations[0]->function->body->statements[0]->expression.get();
+		ASSERT_EQ(expression->kind, Expr::Kind::Conditional);
+		ASSERT_NE(expression->third, nullptr);
+		EXPECT_EQ(expression->third->kind, Expr::Kind::Conditional);
+	}
+
+	TEST(RheniumParser, BuildsPostfixCallIndexMemberAndBitRangeTrees)
+	{
+		Parsed parsed = Parse(R"rhn(extern u32 source();
+u8 value(const u8[] bytes, usize index) {
+    source();
+    return bytes[index].bits[0usize..8usize];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Stmt& body = *parsed.result.module->declarations[1]->function->body;
+		ASSERT_EQ(body.statements[0]->expression->kind, Expr::Kind::Call);
+		const Expr* extraction = body.statements[1]->expression.get();
+		ASSERT_EQ(extraction->kind, Expr::Kind::Index);
+		ASSERT_EQ(extraction->first->kind, Expr::Kind::Member);
+		EXPECT_EQ(extraction->first->text, "bits");
+		ASSERT_EQ(extraction->first->first->kind, Expr::Kind::Index);
+		ASSERT_EQ(extraction->second->kind, Expr::Kind::Range);
+		EXPECT_EQ(extraction->second->text, "..");
+	}
+
+	TEST(RheniumParser, PreservesAllFunctionModifiersAndContracts)
+	{
+		Parsed parsed = Parse(R"rhn(export inline usize bounded(usize value)
+requires value > 0usize;
+requires value < usize.max
+{
+    return value;
+}
+extern void sink(noalias const u8[] input, out usize written);
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		ASSERT_EQ(parsed.result.module->declarations.size(), 2u);
+		const FunctionDecl& bounded = *parsed.result.module->declarations[0]->function;
+		EXPECT_TRUE(bounded.is_export);
+		EXPECT_TRUE(bounded.is_inline);
+		EXPECT_FALSE(bounded.is_extern);
+		EXPECT_EQ(bounded.contracts.size(), 2u);
+		const FunctionDecl& sink = *parsed.result.module->declarations[1]->function;
+		EXPECT_TRUE(sink.is_extern);
+		EXPECT_EQ(sink.body, nullptr);
+		EXPECT_TRUE(sink.parameters[0].noalias);
+		EXPECT_TRUE(sink.parameters[1].out);
+	}
+
+	TEST(RheniumParser, ParsesEveryAugmentedAssignmentOperator)
+	{
+		const std::vector<std::string> operations = {
+			"+=",
+			"-=",
+			"*=",
+			"/=",
+			"%=",
+			"&=",
+			"|=",
+			"^=",
+			"<<=",
+			">>=",
+		};
+		std::string source = "i32 update() { var i32 value = 1i32;";
+		for (const std::string& operation: operations)
+			source += " value " + operation + " 1i32;";
+		source        += " return value; }";
+		Parsed parsed  = Parse(source);
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const auto& statements = parsed.result.module->declarations[0]->function->body->statements;
+		ASSERT_EQ(statements.size(), operations.size() + 2);
+		for (std::size_t index = 0; index < operations.size(); ++index)
+		{
+			EXPECT_EQ(statements[index + 1]->kind, Stmt::Kind::Assignment);
+			EXPECT_EQ(statements[index + 1]->operation, operations[index]);
+		}
+	}
+
+	TEST(RheniumParser, RejectsWildcardArmsThatAreNotLast)
+	{
+		Parsed parsed = Parse(R"rhn(i32 classify(u8 value) {
+    match value {
+        _ => { return 0i32; }
+        1u8 => { return 1i32; }
+    }
+}
+)rhn");
+		ASSERT_TRUE(HasErrors(parsed.result.diagnostics));
+		EXPECT_NE(parsed.result.diagnostics.front().message.find("wildcard"), std::string::npos);
+	}
+
+	TEST(RheniumParser, RecoversAtTheNextTopLevelDeclaration)
+	{
+		Parsed parsed = Parse(R"rhn(@@@
+i32 good() { return 0i32; }
+)rhn");
+		ASSERT_TRUE(HasErrors(parsed.tokens.diagnostics));
+		ASSERT_NE(parsed.result.module, nullptr);
+		ASSERT_EQ(parsed.result.module->declarations.size(), 1u);
+		EXPECT_EQ(parsed.result.module->declarations[0]->function->name, "good");
+	}
+
+	TEST(RheniumParser, ReportsOversizedArrayLengthsWithoutThrowing)
+	{
+		Parsed parsed =
+			Parse("extern void use(u8[999999999999999999999999999999999999999999] value);");
+		ASSERT_TRUE(HasErrors(parsed.result.diagnostics));
+		EXPECT_NE(parsed.result.diagnostics.front().message.find("too large"), std::string::npos);
+	}
+}  // namespace

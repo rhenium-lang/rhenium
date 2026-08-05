@@ -39,7 +39,8 @@ workspace-wide indexing.
 Every open or changed document is rebuilt as one coherent snapshot:
 
 ```text
-text -> streaming lexer/parser -> AST -> semantic model -> proof diagnostics -> symbol index
+text -> streaming lexer/parser -> AST -> semantic model -> VerificationIR
+     -> IR verification/proof diagnostics -> symbol index
 ```
 
 Tokens are transient source views. A document does not retain a duplicate

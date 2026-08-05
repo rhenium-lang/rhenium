@@ -231,6 +231,15 @@ namespace Rhenium
 		Discard,
 	};
 
+	enum class VerificationInvariantRole : std::uint8_t
+	{
+		None,
+		Assume,
+		Entry,
+		BackEdge,
+		ContinueEdge,
+	};
+
 	struct VerificationValue
 	{
 		VerificationTypeId type;
@@ -263,7 +272,9 @@ namespace Rhenium
 		std::uint32_t          first_effect    = 0;
 		std::uint32_t          effect_count    = 0;
 		std::uint64_t          immediate       = 0;
-		bool                   in_wrapping      = false;
+		VerificationInvariantRole invariant_role = VerificationInvariantRole::None;
+		bool                   in_wrapping            = false;
+		bool                   is_augmented_assignment = false;
 	};
 
 	enum class VerificationEdgeKind : std::uint8_t

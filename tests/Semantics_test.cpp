@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace
@@ -23,24 +25,7 @@ namespace
 		{
 			result.semantics = TypeChecker().Check(*result.parse_result.module);
 			if (!HasErrors(result.semantics.diagnostics))
-			{
 				Prover().Prove(*result.parse_result.module, result.semantics);
-				EXPECT_TRUE(result.semantics.verification_ir_checked);
-				EXPECT_TRUE(result.semantics.verification_ir_supported);
-				EXPECT_TRUE(result.semantics.verification_ir_parity)
-					<< "old/new prover acceptance mismatch; old complete="
-					<< result.semantics.proof_complete << ", IR complete="
-					<< result.semantics.verification_ir_complete << ", IR unresolved="
-					<< result.semantics.verification_ir_unresolved_count << "\nfirst IR diagnostic: "
-					<< (result.semantics.verification_ir_diagnostics.empty()
-					        ? std::string("<none>")
-					        : result.semantics.verification_ir_diagnostics.front().message + " — "
-					              + result.semantics.verification_ir_diagnostics.front().detail + " @"
-					              + std::to_string(
-								result.semantics.verification_ir_diagnostics.front().span.begin.offset
-							))
-					<< "\nsource:\n" << source;
-			}
 		}
 		return result;
 	}
@@ -1581,5 +1566,46 @@ requires n < u32.max
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(unsafe.semantics, "cannot establish that this index is in bounds"));
+	}
+
+	TEST(RheniumSemantics, ChecksDeterministicTypedAstFuzzCases)
+	{
+		std::uint32_t state = 0x6d2b79f5u;
+		auto next = [&]()
+		{
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			return state;
+		};
+		for (std::size_t test_case = 0; test_case < 64; ++test_case)
+		{
+			const std::uint32_t left_bound  = next() & 15u;
+			const std::uint32_t right_bound = next() & 15u;
+			const std::uint32_t loop_bound  = next() & 15u;
+			const std::uint32_t return_add   = next() & 3u;
+			std::string source = "u4 fuzz(u4 left, u4 right, bool choose)";
+			if (left_bound != 15u)
+				source += " requires left <= " + std::to_string(left_bound) + "u4";
+			if (right_bound != 15u)
+				source += " requires right <= " + std::to_string(right_bound) + "u4";
+			source += " {\n"
+			          "    var u4 value = left;\n"
+			          "    if (choose && right <= " + std::to_string(right_bound)
+			        + "u4) { value = right; }\n"
+			          "    else { wrapping { value += right; } }\n"
+			          "    var u4 index = 0u4;\n"
+			          "    while (index < " + std::to_string(loop_bound) + "u4) {\n"
+			          "        index += 1u4;\n"
+			          "    }\n"
+			          "    return value + " + std::to_string(return_add) + "u4;\n"
+			          "}\n";
+
+			SCOPED_TRACE(test_case);
+			CheckedSource checked = Check(std::move(source));
+			ASSERT_FALSE(HasErrors(checked.parse_result.diagnostics));
+			EXPECT_FALSE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+			EXPECT_TRUE(checked.semantics.proof_checked);
+		}
 	}
 }  // namespace

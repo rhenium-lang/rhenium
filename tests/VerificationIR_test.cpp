@@ -74,6 +74,47 @@ namespace
 		));
 	}
 
+	bool HasIssue(const std::vector<VerificationIRIssue>& issues, std::string_view text)
+	{
+		return std::any_of(
+			issues.begin(),
+			issues.end(),
+			[&](const VerificationIRIssue& issue)
+			{ return issue.message.find(text) != std::string::npos; }
+		);
+	}
+
+	std::vector<std::string> EdgeSummary(
+		const VerificationModule&   module,
+		const VerificationFunction& function
+	)
+	{
+		auto name = [](VerificationEdgeKind kind)
+		{
+			switch (kind)
+			{
+				case VerificationEdgeKind::Normal: return "normal";
+				case VerificationEdgeKind::True: return "true";
+				case VerificationEdgeKind::False: return "false";
+				case VerificationEdgeKind::Case: return "case";
+				case VerificationEdgeKind::Default: return "default";
+				case VerificationEdgeKind::Break: return "break";
+				case VerificationEdgeKind::Continue: return "continue";
+				case VerificationEdgeKind::Goto: return "goto";
+			}
+			return "invalid";
+		};
+		std::vector<std::string> result;
+		result.reserve(function.edges.size());
+		for (const VerificationEdge& edge: function.edges)
+			result.push_back(
+				std::string(module.String(function.blocks[edge.from.value].name)) + " --"
+				+ name(edge.kind) + "--> "
+				+ std::string(module.String(function.blocks[edge.to.value].name))
+			);
+		return result;
+	}
+
 	TEST(RheniumVerificationIR, BuildsDenseCfgSsaAndSourceProvenance)
 	{
 		LoweredSource lowered = Lower(R"rhn(
@@ -157,6 +198,30 @@ again:
 		EXPECT_EQ(CountEdge(function, VerificationEdgeKind::Goto), 1u);
 		EXPECT_EQ(CountEdge(function, VerificationEdgeKind::Case), 1u);
 		EXPECT_EQ(CountEdge(function, VerificationEdgeKind::Default), 1u);
+		EXPECT_EQ(
+			EdgeSummary(lowered.verification.module, function),
+			(std::vector<std::string>{
+				"entry.0 --normal--> label.1",
+				"label.1 --normal--> while.header.2",
+				"while.header.2 --true--> while.body.3",
+				"while.header.2 --false--> while.exit.4",
+				"while.body.3 --true--> if.then.5",
+				"while.body.3 --false--> if.else.6",
+				"if.then.5 --continue--> while.header.2",
+				"if.else.6 --normal--> if.merge.7",
+				"if.merge.7 --true--> if.then.8",
+				"if.merge.7 --false--> if.else.9",
+				"if.then.8 --break--> while.exit.4",
+				"if.else.9 --normal--> if.merge.10",
+				"if.merge.10 --normal--> while.header.2",
+				"while.exit.4 --true--> if.then.11",
+				"while.exit.4 --false--> if.else.12",
+				"if.then.11 --goto--> label.1",
+				"if.else.12 --normal--> if.merge.13",
+				"if.merge.13 --case--> match.arm.15",
+				"if.merge.13 --default--> match.arm.16",
+			})
+		);
 	}
 
 	TEST(RheniumVerificationIR, LowersCForRangeForAndShortCircuitControlFlow)
@@ -286,6 +351,7 @@ u8 caller(u8 value, bool choose) {
 		caller.edges.front().to = BlockId::FromIndex(
 			static_cast<std::uint32_t>(caller.blocks.size() + 10)
 		);
+		caller.edges.front().kind = VerificationEdgeKind::Normal;
 		auto call = std::find_if(
 			caller.instructions.begin(),
 			caller.instructions.end(),
@@ -304,18 +370,142 @@ u8 caller(u8 value, bool choose) {
 		phi->phi_input_count = 1;
 
 		const std::vector<VerificationIRIssue> issues = VerifyVerificationIR(malformed);
-		auto has = [&](std::string_view needle)
-		{
-			return std::any_of(
-				issues.begin(),
-				issues.end(),
-				[&](const VerificationIRIssue& issue)
-				{ return issue.message.find(needle) != std::string::npos; }
-			);
-		};
-		EXPECT_TRUE(has("invalid destination"));
-		EXPECT_TRUE(has("call instruction occurs inside a wrapping region"));
-		EXPECT_TRUE(has("exactly one input per predecessor"));
+		EXPECT_TRUE(HasIssue(issues, "invalid destination"));
+		EXPECT_TRUE(HasIssue(issues, "one true and one false edge"));
+		EXPECT_TRUE(HasIssue(issues, "call instruction occurs inside a wrapping region"));
+		EXPECT_TRUE(HasIssue(issues, "exactly one input per predecessor"));
+	}
+
+	TEST(RheniumVerificationIR, VerifierRejectsInvalidIdsAndMissingProvenance)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u8 identity(u8 value) { return value; }
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+
+		VerificationModule malformed = lowered.verification.module;
+		VerificationFunction& function = malformed.functions.front();
+		malformed.origin = OriginId::Invalid();
+		ASSERT_GT(malformed.origins.size(), 1u);
+		malformed.origins.back().parent = OriginId::FromIndex(
+			static_cast<std::uint32_t>(malformed.origins.size() - 1)
+		);
+		function.return_type = VerificationTypeId::FromIndex(
+			static_cast<std::uint32_t>(malformed.types.size() + 1)
+		);
+		ASSERT_FALSE(function.symbols.empty());
+		function.symbols.front().place = PlaceId::FromIndex(
+			static_cast<std::uint32_t>(function.places.size() + 1)
+		);
+		ASSERT_FALSE(function.places.empty());
+		function.places.front().type = VerificationTypeId::Invalid();
+		ASSERT_FALSE(function.instructions.empty());
+		function.instructions.front().origin = OriginId::Invalid();
+		ASSERT_FALSE(function.values.empty());
+		function.values.front().type = VerificationTypeId::Invalid();
+
+		const std::vector<VerificationIRIssue> issues = VerifyVerificationIR(malformed);
+		EXPECT_TRUE(HasIssue(issues, "module has no valid source provenance"));
+		EXPECT_TRUE(HasIssue(issues, "source provenance has an invalid parent"));
+		EXPECT_TRUE(HasIssue(issues, "function has an invalid return type ID"));
+		EXPECT_TRUE(HasIssue(issues, "symbol has an invalid place ID"));
+		EXPECT_TRUE(HasIssue(issues, "place has an invalid type ID"));
+		EXPECT_TRUE(HasIssue(issues, "instruction has no valid source provenance"));
+		EXPECT_TRUE(HasIssue(issues, "SSA value has an invalid type"));
+	}
+
+	TEST(RheniumVerificationIR, VerifierRejectsMissingTerminatorsAndUseBeforeDefinition)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u8 order(u8 value)
+requires value < 253u8
+{
+    const u8 first = value + 1u8;
+    return first + 1u8;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+
+		VerificationModule malformed = lowered.verification.module;
+		VerificationFunction& function = malformed.functions.front();
+		function.blocks.front().terminator.kind = VerificationTerminatorKind::Invalid;
+		std::vector<VerificationInstruction*> additions;
+		for (VerificationInstruction& instruction: function.instructions)
+			if (instruction.operation == VerificationOperation::CheckedAdd)
+				additions.push_back(&instruction);
+		ASSERT_EQ(additions.size(), 2u);
+		ASSERT_GT(additions.front()->operand_count, 0u);
+		function.operands[additions.front()->first_operand] = additions.back()->result;
+
+		const std::vector<VerificationIRIssue> issues = VerifyVerificationIR(malformed);
+		EXPECT_TRUE(HasIssue(issues, "block has no terminator"));
+		EXPECT_TRUE(HasIssue(issues, "SSA operand does not dominate its use"));
+	}
+
+	TEST(RheniumVerificationIR, VerifierRejectsInvalidAugmentedAndInvariantMetadata)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+void count(u8 limit) {
+    var u8 index = 0u8;
+    while (index < limit)
+    invariant index <= limit
+    { index += 1u8; }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+
+		VerificationModule malformed = lowered.verification.module;
+		VerificationFunction& function = malformed.functions.front();
+		auto constant = std::find_if(
+			function.instructions.begin(),
+			function.instructions.end(),
+			[](const VerificationInstruction& instruction)
+			{ return instruction.operation == VerificationOperation::IntegerConstant; }
+		);
+		ASSERT_NE(constant, function.instructions.end());
+		constant->is_augmented_assignment = true;
+		constant->invariant_role = VerificationInvariantRole::Entry;
+		auto invariant = std::find_if(
+			function.instructions.begin(),
+			function.instructions.end(),
+			[](const VerificationInstruction& instruction)
+			{ return instruction.operation == VerificationOperation::LoopInvariant; }
+		);
+		ASSERT_NE(invariant, function.instructions.end());
+		invariant->invariant_role = VerificationInvariantRole::None;
+		invariant->operand_count = 0;
+
+		const std::vector<VerificationIRIssue> issues = VerifyVerificationIR(malformed);
+		EXPECT_TRUE(HasIssue(issues, "augmented-assignment marker is on an invalid operation"));
+		EXPECT_TRUE(HasIssue(issues, "non-invariant instruction has a loop-invariant role"));
+		EXPECT_TRUE(HasIssue(issues, "loop invariant has no edge role"));
+		EXPECT_TRUE(HasIssue(issues, "loop invariant must have one condition operand"));
+	}
+
+	TEST(RheniumVerificationIR, GivesShadowedLocalsDistinctDenseIdentities)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u8 shadow(u8 input) {
+    var u8 value = input;
+    {
+        var u8 value = 1u8;
+        value += 1u8;
+    }
+    return value;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+		const VerificationFunction& function = Function(lowered.verification.module, "shadow");
+		std::vector<PlaceId> value_places;
+		for (const VerificationSymbol& symbol: function.symbols)
+			if (lowered.verification.module.String(symbol.name) == "value")
+				value_places.push_back(symbol.place);
+		ASSERT_EQ(value_places.size(), 2u);
+		EXPECT_NE(value_places[0], value_places[1]);
 	}
 
 	TEST(RheniumVerificationIR, DumpIsDeterministicAcrossIndependentFrontends)

@@ -6,8 +6,9 @@ generation. A source file reaches LLVM only after parsing, type checking, and
 safety proof complete without errors.
 
 ```text
-.rhn source -> lexer/parser -> typed AST -> prover -> verified LLVM IR
-                                                   -> object -> executable
+.rhn source -> lexer/parser -> typed AST -> VerificationIR -> verifier/prover
+                                                             -> LLVM IR
+                                                             -> executable
 ```
 
 The compiler has one frontend and one backend. The formatter and language

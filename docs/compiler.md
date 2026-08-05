@@ -4,7 +4,8 @@ Rhenium is an ahead-of-time compiler. The production path is deliberately
 linear and every consumer shares it:
 
 ```text
-Lexer -> Parser -> TypeChecker -> Prover -> LLVMCodeGenerator -> linker
+Lexer -> Parser -> TypeChecker -> VerificationIR -> IR verifier -> Prover
+      -> LLVMCodeGenerator -> linker
 ```
 
 The formatter stops after parsing and uses the token trivia plus AST. The
@@ -20,7 +21,8 @@ index from that same AST and semantic model.
 - the AST and recursive-descent parser;
 - validated integer and byte-literal decoding;
 - exact type resolution and expression typing;
-- interval/relation proof analysis;
+- deterministic VerificationIR lowering and structural verification;
+- interval/relation proof analysis over VerificationIR;
 - canonical hosted-I/O declarations.
 
 Integer and byte literals are decoded once in `Literals.cpp`. Both semantic
@@ -51,13 +53,14 @@ cross-kind collisions are diagnosed before LLVM sees them. Expression entries
 in `SemanticModel` record their exact type, interval, resolved AST declaration
 identity, lvalue state, and mutability.
 
-Proof-relevant typed expressions are hash-consed into a compact term DAG. Its
-nodes use operation enums and child IDs rather than formatted expression
-strings; symbol nodes point to the resolved declaration, not its spelling.
-This makes lexical shadowing unambiguous and permits structural invalidation of
-facts when a declaration is assigned. The current fact maps are still
-hash-table based; replacing them with dense per-function tables remains a
-scalability step for the planned verification IR.
+Type-checked source is lowered to compact VerificationIR with dense semantic,
+CFG, SSA, place, region, and provenance IDs. The standalone verifier checks
+the IR before it reaches the prover. Proof terms use operation enums and child
+IDs rather than formatted expression strings; symbol terms use dense
+function/place identity. Lexical shadowing is unambiguous and writes
+structurally invalidate dependent terms. Fact states use sparse ID-indexed
+copy-on-write chunks from reusable paged arenas, with sorted inline relation
+sets instead of node-allocating term maps.
 
 ## Mandatory proof gate
 

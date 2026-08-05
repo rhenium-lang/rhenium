@@ -6,13 +6,13 @@
 #include "StandardLibrary.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <functional>
 #include <limits>
-#include <queue>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <utility>
 
 namespace Rhenium
@@ -24,6 +24,87 @@ namespace Rhenium
 		{
 			return id.IsValid() && id.value < size;
 		}
+
+		// Lowering maps are append-only and short-lived.  A flat open-addressed
+		// table keeps their storage contiguous and performs one allocation per
+		// growth instead of one allocation for every declaration, symbol, or label.
+		template<typename Key, typename Value, typename Hash = std::hash<Key>>
+		class FlatMap
+		{
+		public:
+			void Reserve(std::size_t entries)
+			{
+				if (entries == 0)
+					return;
+				std::size_t capacity = 16;
+				while (entries * 10 >= capacity * 7)
+					capacity *= 2;
+				if (capacity > m_slots.size())
+					Rehash(capacity);
+			}
+
+			const Value* Find(const Key& key) const
+			{
+				if (m_slots.empty())
+					return nullptr;
+				const std::size_t mask = m_slots.size() - 1;
+				std::size_t index = Hash{}(key) & mask;
+				for (;;)
+				{
+					const Slot& slot = m_slots[index];
+					if (!slot.occupied)
+						return nullptr;
+					if (slot.key == key)
+						return &slot.value;
+					index = (index + 1) & mask;
+				}
+			}
+
+			void Insert(const Key& key, const Value& value)
+			{
+				if (m_slots.empty() || (m_size + 1) * 10 >= m_slots.size() * 7)
+					Rehash(m_slots.empty() ? 16 : m_slots.size() * 2);
+				InsertWithoutGrowth(key, value);
+			}
+
+		private:
+			struct Slot
+			{
+				Key   key{};
+				Value value{};
+				bool  occupied = false;
+			};
+
+			void InsertWithoutGrowth(const Key& key, const Value& value)
+			{
+				const std::size_t mask = m_slots.size() - 1;
+				std::size_t index = Hash{}(key) & mask;
+				while (m_slots[index].occupied && !(m_slots[index].key == key))
+					index = (index + 1) & mask;
+				Slot& slot = m_slots[index];
+				if (!slot.occupied)
+				{
+					slot.occupied = true;
+					slot.key      = key;
+					++m_size;
+				}
+				slot.value = value;
+			}
+
+			void Rehash(std::size_t capacity)
+			{
+				std::vector<Slot> old;
+				old.swap(m_slots);
+				m_slots.resize(capacity);
+				m_size = 0;
+				for (const Slot& slot: old)
+					if (slot.occupied)
+						InsertWithoutGrowth(slot.key, slot.value);
+			}
+
+			std::vector<Slot> m_slots;
+			std::size_t       m_size = 0;
+		};
 
 		VerificationTypeKind LowerTypeKind(Type::Kind kind)
 		{
@@ -145,6 +226,19 @@ namespace Rhenium
 			return "normal";
 		}
 
+		const char* InvariantRoleName(VerificationInvariantRole role)
+		{
+			switch (role)
+			{
+				case VerificationInvariantRole::None: return "none";
+				case VerificationInvariantRole::Assume: return "assume";
+				case VerificationInvariantRole::Entry: return "entry";
+				case VerificationInvariantRole::BackEdge: return "back-edge";
+				case VerificationInvariantRole::ContinueEdge: return "continue-edge";
+			}
+			return "invalid";
+		}
+
 		struct TypeKey
 		{
 			VerificationTypeKind kind;
@@ -208,6 +302,38 @@ namespace Rhenium
 			{
 				BlockId break_target;
 				BlockId continue_target;
+				const Expr* invariant = nullptr;
+				bool check_invariant_on_continue = false;
+			};
+
+			class LoopStack
+			{
+			public:
+				bool empty() const { return m_size == 0; }
+				LoopTargets& back()
+				{
+					return m_size <= m_inline.size() ? m_inline[m_size - 1]
+					                                 : m_overflow.back();
+				}
+				void push_back(const LoopTargets& targets)
+				{
+					if (m_size < m_inline.size())
+						m_inline[m_size] = targets;
+					else
+						m_overflow.push_back(targets);
+					++m_size;
+				}
+				void pop_back()
+				{
+					if (m_size > m_inline.size())
+						m_overflow.pop_back();
+					--m_size;
+				}
+
+			private:
+				std::array<LoopTargets, 8> m_inline{};
+				std::vector<LoopTargets>   m_overflow;
+				std::size_t                m_size = 0;
 			};
 
 			OriginId NewOrigin(const SourceSpan& span, OriginKind kind, OriginId parent);
@@ -236,6 +362,11 @@ namespace Rhenium
 				std::size_t                           input_count
 			);
 			void AddEffect(InstructionId instruction, const VerificationEffect& effect);
+			void EmitInvariant(
+				const Expr&                 invariant,
+				VerificationInvariantRole role,
+				OriginId                    edge_origin
+			);
 			void TerminateJump(BlockId target, VerificationEdgeKind kind, OriginId origin);
 			void TerminateBranch(
 				ValueId condition,
@@ -245,9 +376,9 @@ namespace Rhenium
 				bool diagnose_impossible = false
 			);
 			void TerminateSwitch(
-				ValueId                         subject,
-				const std::vector<VerificationEdge>& edges,
-				OriginId                       origin
+				ValueId       subject,
+				std::uint32_t first_edge,
+				OriginId      origin
 			);
 			void TerminateReturn(ValueId value, OriginId origin);
 			void TerminateUnreachable(OriginId origin);
@@ -300,9 +431,9 @@ namespace Rhenium
 			std::uint32_t                   m_wrapping_depth = 0;
 			std::uint32_t                   m_condition_depth = 0;
 			RegionId                       m_unknown_region;
-			std::unordered_map<const void*, SymbolId> m_symbols;
-			std::unordered_map<const Stmt*, BlockId>  m_labels;
-			std::vector<LoopTargets>                  m_loops;
+			FlatMap<const void*, SymbolId> m_symbols;
+			FlatMap<const Stmt*, BlockId>  m_labels;
+			LoopStack                      m_loops;
 		};
 
 		class ModuleBuilder
@@ -354,6 +485,7 @@ namespace Rhenium
 					        && declaration->global->value))
 						++function_count;
 				m_result.module.functions.resize(function_count);
+				m_declaration_ids.Reserve(function_count);
 
 				std::uint32_t index = 0;
 				for (const auto& declaration: ast_module.declarations)
@@ -370,14 +502,14 @@ namespace Rhenium
 					if (is_function)
 					{
 						const FunctionDecl& function = *declaration->function;
-						m_function_ids.emplace(&function, id);
+						m_declaration_ids.Insert(&function, id);
 						lowered.name      = String(function.name);
 						lowered.is_extern = function.is_extern;
 						lowered.is_export = function.is_export;
 					}
 					else
 					{
-						m_global_ids.emplace(declaration->global.get(), id);
+						m_declaration_ids.Insert(declaration->global.get(), id);
 						lowered.name = String(std::string("$global.") + declaration->global->name);
 						lowered.is_global_initializer = true;
 					}
@@ -388,19 +520,23 @@ namespace Rhenium
 					if (declaration->kind == Decl::Kind::Function && declaration->function)
 					{
 						const FunctionDecl& function = *declaration->function;
-						const FunctionId id = m_function_ids.at(&function);
-						FunctionBuilder(*this, model, function, m_result.module.functions[id.value])
+						const FunctionId* id = m_declaration_ids.Find(&function);
+						if (!id)
+							continue;
+						FunctionBuilder(*this, model, function, m_result.module.functions[id->value])
 							.Build();
 					}
 					else if (declaration->kind == Decl::Kind::Global && declaration->global
 					         && declaration->global->value)
 					{
-						const FunctionId id = m_global_ids.at(declaration->global.get());
+						const FunctionId* id = m_declaration_ids.Find(declaration->global.get());
+						if (!id)
+							continue;
 						FunctionBuilder(
 							*this,
 							model,
 							*declaration->global,
-							m_result.module.functions[id.value]
+							m_result.module.functions[id->value]
 						).Build();
 					}
 				}
@@ -410,10 +546,25 @@ namespace Rhenium
 			VerificationStringId String(std::string_view text)
 			{
 				const std::size_t hash = std::hash<std::string_view>{}(text);
-				const auto        range = m_string_ids.equal_range(hash);
-				for (auto candidate = range.first; candidate != range.second; ++candidate)
-					if (m_result.module.String(candidate->second) == text)
-						return candidate->second;
+				if (m_string_slots.empty())
+					RehashStrings(16);
+				std::size_t mask = m_string_slots.size() - 1;
+				std::size_t slot_index = hash & mask;
+				while (m_string_slots[slot_index].occupied)
+				{
+					const StringSlot& slot = m_string_slots[slot_index];
+					if (slot.hash == hash && m_result.module.String(slot.id) == text)
+						return slot.id;
+					slot_index = (slot_index + 1) & mask;
+				}
+				if ((m_string_count + 1) * 10 >= m_string_slots.size() * 7)
+				{
+					RehashStrings(m_string_slots.size() * 2);
+					mask       = m_string_slots.size() - 1;
+					slot_index = hash & mask;
+					while (m_string_slots[slot_index].occupied)
+						slot_index = (slot_index + 1) & mask;
+				}
 				if (m_result.module.strings.size()
 				    >= std::numeric_limits<std::uint32_t>::max())
 					return VerificationStringId::Invalid();
@@ -431,7 +582,8 @@ namespace Rhenium
 				m_result.module.strings.push_back(
 					VerificationString{offset, static_cast<std::uint32_t>(text.size())}
 				);
-				m_string_ids.emplace(hash, id);
+				m_string_slots[slot_index] = StringSlot{hash, id, true};
+				++m_string_count;
 				return id;
 			}
 
@@ -450,9 +602,8 @@ namespace Rhenium
 					type.is_signed,
 					type.is_const,
 				};
-				const auto found = m_type_ids.find(key);
-				if (found != m_type_ids.end())
-					return found->second;
+				if (const VerificationTypeId* found = m_type_ids.Find(key))
+					return *found;
 				if (m_result.module.types.size() >= std::numeric_limits<std::uint32_t>::max())
 					return VerificationTypeId::Invalid();
 				const VerificationTypeId id = VerificationTypeId::FromIndex(
@@ -469,7 +620,7 @@ namespace Rhenium
 						key.is_const,
 					}
 				);
-				m_type_ids.emplace(key, id);
+				m_type_ids.Insert(key, id);
 				return id;
 			}
 
@@ -487,17 +638,43 @@ namespace Rhenium
 
 			FunctionId FunctionFor(const FunctionDecl* declaration) const
 			{
-				const auto found = m_function_ids.find(declaration);
-				return found == m_function_ids.end() ? FunctionId::Invalid() : found->second;
+				const FunctionId* found = m_declaration_ids.Find(declaration);
+				return found ? *found : FunctionId::Invalid();
 			}
 
 		private:
+			struct StringSlot
+			{
+				std::size_t          hash = 0;
+				VerificationStringId id;
+				bool                 occupied = false;
+			};
+
+			void RehashStrings(std::size_t capacity)
+			{
+				std::vector<StringSlot> old;
+				old.swap(m_string_slots);
+				m_string_slots.resize(capacity);
+				m_string_count = 0;
+				const std::size_t mask = capacity - 1;
+				for (const StringSlot& slot: old)
+				{
+					if (!slot.occupied)
+						continue;
+					std::size_t index = slot.hash & mask;
+					while (m_string_slots[index].occupied)
+						index = (index + 1) & mask;
+					m_string_slots[index] = slot;
+					++m_string_count;
+				}
+			}
+
 			friend class FunctionBuilder;
 			VerificationBuildResult m_result;
-			std::unordered_multimap<std::size_t, VerificationStringId> m_string_ids;
-			std::unordered_map<TypeKey, VerificationTypeId, TypeKeyHash> m_type_ids;
-			std::unordered_map<const FunctionDecl*, FunctionId> m_function_ids;
-			std::unordered_map<const GlobalDecl*, FunctionId>   m_global_ids;
+			std::vector<StringSlot> m_string_slots;
+			std::size_t             m_string_count = 0;
+			FlatMap<TypeKey, VerificationTypeId, TypeKeyHash> m_type_ids;
+			FlatMap<const void*, FunctionId>                  m_declaration_ids;
 		};
 
 		FunctionBuilder::FunctionBuilder(
@@ -568,11 +745,18 @@ namespace Rhenium
 			const BlockId id = BlockId::FromIndex(
 				static_cast<std::uint32_t>(m_function.blocks.size())
 			);
-			std::string name(prefix);
-			name.push_back('.');
-			name.append(std::to_string(m_block_counter++));
+			std::array<char, 64> name{};
+			std::copy(prefix.begin(), prefix.end(), name.begin());
+			name[prefix.size()] = '.';
+			const auto converted = std::to_chars(
+				name.data() + prefix.size() + 1,
+				name.data() + name.size(),
+				m_block_counter++
+			);
 			m_function.blocks.push_back(VerificationBlock{});
-			m_function.blocks.back().name   = String(name);
+			m_function.blocks.back().name = String(
+				std::string_view(name.data(), static_cast<std::size_t>(converted.ptr - name.data()))
+			);
 			m_function.blocks.back().origin = origin;
 			return id;
 		}
@@ -672,6 +856,26 @@ namespace Rhenium
 			++instruction.effect_count;
 		}
 
+		void FunctionBuilder::EmitInvariant(
+			const Expr&                 invariant,
+			VerificationInvariantRole role,
+			OriginId                    edge_origin
+		)
+		{
+			const ValueId value = LowerExpression(invariant, edge_origin);
+			const OriginId diagnostic_origin = role == VerificationInvariantRole::ContinueEdge
+			                                 ? edge_origin
+			                                 : m_function.values[value.value].origin;
+			const InstructionId instruction = Emit(
+				VerificationOperation::LoopInvariant,
+				VerificationTypeId::Invalid(),
+				diagnostic_origin,
+				&value,
+				1
+			);
+			m_function.instructions[instruction.value].invariant_role = role;
+		}
+
 		void FunctionBuilder::TerminateJump(
 			BlockId              target,
 			VerificationEdgeKind kind,
@@ -741,27 +945,25 @@ namespace Rhenium
 		}
 
 		void FunctionBuilder::TerminateSwitch(
-			ValueId subject,
-			const std::vector<VerificationEdge>& edges,
-			OriginId origin
+			ValueId       subject,
+			std::uint32_t first_edge,
+			OriginId      origin
 		)
 		{
 			if (!HasCurrent())
 				return;
 			VerificationBlock& block = m_function.blocks[m_current.value];
-			const std::uint32_t first = static_cast<std::uint32_t>(m_function.edges.size());
-			for (VerificationEdge edge: edges)
+			for (std::size_t index = first_edge; index < m_function.edges.size(); ++index)
 			{
-				edge.from      = m_current;
-				edge.condition = subject;
-				m_function.edges.push_back(edge);
+				m_function.edges[index].from      = m_current;
+				m_function.edges[index].condition = subject;
 			}
 			block.terminator = VerificationTerminator{
 				VerificationTerminatorKind::Switch,
 				subject,
 				origin,
-				first,
-				static_cast<std::uint32_t>(edges.size()),
+				first_edge,
+				static_cast<std::uint32_t>(m_function.edges.size() - first_edge),
 			};
 			m_current = BlockId::Invalid();
 		}
@@ -807,9 +1009,8 @@ namespace Rhenium
 		{
 			if (identity)
 			{
-				const auto found = m_symbols.find(identity);
-				if (found != m_symbols.end())
-					return found->second;
+				if (const SymbolId* found = m_symbols.Find(identity))
+					return *found;
 			}
 			const SymbolId symbol = SymbolId::FromIndex(
 				static_cast<std::uint32_t>(m_function.symbols.size())
@@ -854,7 +1055,7 @@ namespace Rhenium
 				}
 			);
 			if (identity)
-				m_symbols.emplace(identity, symbol);
+				m_symbols.Insert(identity, symbol);
 			return symbol;
 		}
 
@@ -863,9 +1064,8 @@ namespace Rhenium
 			const ExpressionInfo* info = m_model.Get(&expression);
 			if (!info || !info->symbol)
 				return SymbolId::Invalid();
-			const auto existing = m_symbols.find(info->symbol);
-			if (existing != m_symbols.end())
-				return existing->second;
+			if (const SymbolId* existing = m_symbols.Find(info->symbol))
+				return *existing;
 			for (const auto& [name, global]: m_model.globals)
 				if (global.symbol == info->symbol)
 					return EnsureSymbol(
@@ -1010,7 +1210,7 @@ namespace Rhenium
 					OriginKind::Statement,
 					m_function_origin
 				);
-				m_labels.emplace(statement, NewBlock("label", origin));
+				m_labels.Insert(statement, NewBlock("label", origin));
 			}
 			for (const auto& child: statement->statements)
 				RegisterLabels(child.get());
@@ -1460,12 +1660,12 @@ namespace Rhenium
 			const OriginId origin = NewOrigin(statement.span, OriginKind::Statement, parent);
 			if (statement.kind == Stmt::Kind::Label)
 			{
-				const auto label = m_labels.find(&statement);
-				if (label == m_labels.end())
+				const BlockId* label = m_labels.Find(&statement);
+				if (!label)
 					return;
 				if (HasCurrent())
-					TerminateJump(label->second, VerificationEdgeKind::Normal, origin);
-				SetCurrent(label->second);
+					TerminateJump(*label, VerificationEdgeKind::Normal, origin);
+				SetCurrent(*label);
 				return;
 			}
 			EnsureCurrent(origin);
@@ -1569,6 +1769,9 @@ namespace Rhenium
 								operands,
 								2
 							);
+							m_function.instructions[
+								m_function.values[value.value].definition.value
+							].is_augmented_assignment = true;
 						}
 						const ValueId store_operands[] = {target_value, value};
 						const ValueId* first_store_operand = simple_name ? &store_operands[1]
@@ -1627,27 +1830,38 @@ namespace Rhenium
 						const BlockId header = NewBlock("while.header", origin);
 						const BlockId body   = NewBlock("while.body", origin);
 						const BlockId exit   = NewBlock("while.exit", origin);
+						if (statement.invariant)
+							EmitInvariant(
+								*statement.invariant,
+								VerificationInvariantRole::Entry,
+								origin
+							);
 						TerminateJump(header, VerificationEdgeKind::Normal, origin);
 						SetCurrent(header);
 						if (statement.invariant)
-						{
-							const ValueId invariant = LowerExpression(*statement.invariant, origin);
-							Emit(
-								VerificationOperation::LoopInvariant,
-								VerificationTypeId::Invalid(),
-								origin,
-								&invariant,
-								1
+							EmitInvariant(
+								*statement.invariant,
+								VerificationInvariantRole::Assume,
+								origin
 							);
-						}
 						const ValueId condition = LowerCondition(*statement.condition, origin);
 						TerminateBranch(condition, body, exit, origin, true);
-						m_loops.push_back(LoopTargets{exit, header});
+						m_loops.push_back(
+							LoopTargets{exit, header, statement.invariant.get(), true}
+						);
 						SetCurrent(body);
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
 						if (HasCurrent())
+						{
+							if (statement.invariant)
+								EmitInvariant(
+									*statement.invariant,
+									VerificationInvariantRole::BackEdge,
+									origin
+								);
 							TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						}
 						m_loops.pop_back();
 						SetCurrent(exit);
 						break;
@@ -1704,7 +1918,7 @@ namespace Rhenium
 								RegionId::Invalid(),
 							}
 						);
-						m_loops.push_back(LoopTargets{exit, header});
+						m_loops.push_back(LoopTargets{exit, header, nullptr, false});
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
 						if (HasCurrent())
@@ -1721,19 +1935,20 @@ namespace Rhenium
 						const BlockId body      = NewBlock("for.body", origin);
 						const BlockId iteration = NewBlock("for.iteration", origin);
 						const BlockId exit      = NewBlock("for.exit", origin);
+						if (statement.invariant)
+							EmitInvariant(
+								*statement.invariant,
+								VerificationInvariantRole::Entry,
+								origin
+							);
 						TerminateJump(header, VerificationEdgeKind::Normal, origin);
 						SetCurrent(header);
 						if (statement.invariant)
-						{
-							const ValueId invariant = LowerExpression(*statement.invariant, origin);
-							Emit(
-								VerificationOperation::LoopInvariant,
-								VerificationTypeId::Invalid(),
-								origin,
-								&invariant,
-								1
+							EmitInvariant(
+								*statement.invariant,
+								VerificationInvariantRole::Assume,
+								origin
 							);
-						}
 						if (statement.condition)
 							TerminateBranch(
 								LowerCondition(*statement.condition, origin),
@@ -1744,7 +1959,9 @@ namespace Rhenium
 							);
 						else
 							TerminateJump(body, VerificationEdgeKind::Normal, origin);
-						m_loops.push_back(LoopTargets{exit, iteration});
+						m_loops.push_back(
+							LoopTargets{exit, iteration, statement.invariant.get(), false}
+						);
 						SetCurrent(body);
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
@@ -1754,7 +1971,15 @@ namespace Rhenium
 						if (statement.iteration)
 							LowerStatement(*statement.iteration, origin);
 						if (HasCurrent())
+						{
+							if (statement.invariant)
+								EmitInvariant(
+									*statement.invariant,
+									VerificationInvariantRole::BackEdge,
+									origin
+								);
 							TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						}
 						m_loops.pop_back();
 						SetCurrent(exit);
 						break;
@@ -1763,12 +1988,15 @@ namespace Rhenium
 					{
 						const ValueId subject = LowerExpression(*statement.expression, origin);
 						const BlockId merge = NewBlock("match.merge", origin);
-						std::vector<BlockId> arm_blocks;
-						std::vector<VerificationEdge> edges;
+						const std::uint32_t first_arm = static_cast<std::uint32_t>(
+							m_function.blocks.size()
+						);
+						const std::uint32_t first_edge = static_cast<std::uint32_t>(
+							m_function.edges.size()
+						);
 						for (std::size_t index = 0; index < statement.arms.size(); ++index)
 						{
 							const BlockId arm = NewBlock("match.arm", origin);
-							arm_blocks.push_back(arm);
 							VerificationEdge edge;
 							edge.to     = arm;
 							edge.origin = origin;
@@ -1793,12 +2021,12 @@ namespace Rhenium
 									                - (pattern.kind == Expr::Kind::Range
 									                   && pattern.text == "..");
 							}
-							edges.push_back(edge);
+							m_function.edges.push_back(edge);
 						}
-						TerminateSwitch(subject, edges, origin);
+						TerminateSwitch(subject, first_edge, origin);
 						for (std::size_t index = 0; index < statement.arms.size(); ++index)
 						{
-							SetCurrent(arm_blocks[index]);
+							SetCurrent(BlockId::FromIndex(first_arm + index));
 							LowerStatement(*statement.arms[index], origin);
 							if (HasCurrent())
 								TerminateJump(merge, VerificationEdgeKind::Normal, origin);
@@ -1812,20 +2040,28 @@ namespace Rhenium
 					break;
 				case Stmt::Kind::Continue:
 					if (!m_loops.empty())
+					{
+						if (m_loops.back().check_invariant_on_continue
+						    && m_loops.back().invariant)
+							EmitInvariant(
+								*m_loops.back().invariant,
+								VerificationInvariantRole::ContinueEdge,
+								origin
+							);
 						TerminateJump(
 							m_loops.back().continue_target,
 							VerificationEdgeKind::Continue,
 							origin
 						);
+					}
 					break;
 				case Stmt::Kind::Goto:
 					{
 						const auto target = m_model.jump_targets.find(&statement);
 						if (target != m_model.jump_targets.end())
 						{
-							const auto block = m_labels.find(target->second);
-							if (block != m_labels.end())
-								TerminateJump(block->second, VerificationEdgeKind::Goto, origin);
+							if (const BlockId* block = m_labels.Find(target->second))
+								TerminateJump(*block, VerificationEdgeKind::Goto, origin);
 						}
 						break;
 					}
@@ -1960,6 +2196,15 @@ namespace Rhenium
 			    || string.length > module.string_bytes.size() - string.offset)
 				issues.push_back(VerificationIRIssue{{}, "string table record is out of bounds"});
 		}
+		for (std::size_t index = 0; index < module.origins.size(); ++index)
+		{
+			const VerificationOrigin& origin = module.origins[index];
+			if (origin.parent
+			    && (!InRange(origin.parent, module.origins.size()) || origin.parent.value >= index))
+				issues.push_back(
+					VerificationIRIssue{origin.span, "source provenance has an invalid parent"}
+				);
+		}
 		for (const VerificationType& type: module.types)
 		{
 			if (type.element && !InRange(type.element, module.types.size()))
@@ -2031,13 +2276,21 @@ namespace Rhenium
 					issue(region.origin, "region has an invalid parent region ID");
 			}
 
-			std::vector<std::vector<BlockId>> predecessors(function.blocks.size());
-			std::vector<std::vector<BlockId>> successors(function.blocks.size());
-			std::vector<bool>                 instruction_seen(function.instructions.size(), false);
-			std::vector<std::uint32_t>        instruction_position(
+			struct OwnedEdge
+			{
+				std::uint32_t index = 0;
+				BlockId       owner;
+			};
+			std::vector<std::size_t> predecessor_counts(function.blocks.size(), 0);
+			std::vector<std::size_t> successor_counts(function.blocks.size(), 0);
+			std::vector<OwnedEdge>   owned_edges;
+			std::vector<bool>        edge_seen(function.edges.size(), false);
+			std::vector<bool>        instruction_seen(function.instructions.size(), false);
+			std::vector<std::uint32_t> instruction_position(
 				function.instructions.size(),
 				0
 			);
+			owned_edges.reserve(function.edges.size());
 			for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index)
 			{
 				const VerificationBlock& block = function.blocks[block_index];
@@ -2105,11 +2358,21 @@ namespace Rhenium
 				     || terminator.kind == VerificationTerminatorKind::Switch)
 				    && terminator.value && !InRange(terminator.value, function.values.size()))
 					issue(terminator.origin, "terminator uses an invalid SSA value");
+				std::uint32_t true_edges = 0;
+				std::uint32_t false_edges = 0;
+				std::uint32_t default_edges = 0;
 				for (std::uint32_t edge_index = terminator.first_edge;
 				     edge_index < terminator.first_edge + terminator.edge_count;
 				     ++edge_index)
 				{
 					const VerificationEdge& edge = function.edges[edge_index];
+					if (!InRange(edge.origin, module.origins.size()))
+						issue(block.origin, "CFG edge has no valid source provenance");
+					const bool first_owner = !edge_seen[edge_index];
+					if (!first_owner)
+						issue(edge.origin, "CFG edge occurs in more than one terminator range");
+					else
+						edge_seen[edge_index] = true;
 					if (edge.from.value != block_index)
 						issue(edge.origin, "CFG edge has the wrong source block");
 					if (!InRange(edge.to, function.blocks.size()))
@@ -2117,86 +2380,187 @@ namespace Rhenium
 						issue(edge.origin, "CFG edge has an invalid destination block");
 						continue;
 					}
-					successors[block_index].push_back(edge.to);
-					predecessors[edge.to.value].push_back(BlockId::FromIndex(block_index));
+					if (first_owner)
+					{
+						owned_edges.push_back(
+							OwnedEdge{edge_index, BlockId::FromIndex(block_index)}
+						);
+						++successor_counts[block_index];
+						++predecessor_counts[edge.to.value];
+					}
 					if ((edge.kind == VerificationEdgeKind::True
 					     || edge.kind == VerificationEdgeKind::False)
 					    && edge.condition != terminator.value)
 						issue(edge.origin, "conditional CFG edge does not use its branch condition");
+					if ((edge.kind == VerificationEdgeKind::Case
+					     || edge.kind == VerificationEdgeKind::Default)
+					    && edge.condition != terminator.value)
+						issue(edge.origin, "switch CFG edge does not use its subject value");
+					true_edges += edge.kind == VerificationEdgeKind::True;
+					false_edges += edge.kind == VerificationEdgeKind::False;
+					default_edges += edge.kind == VerificationEdgeKind::Default;
+					if (edge.kind == VerificationEdgeKind::Case
+					    && edge.case_lower > edge.case_upper)
+						issue(edge.origin, "switch case edge has an empty range");
 				}
+				if (terminator.kind == VerificationTerminatorKind::Branch
+				    && (true_edges != 1 || false_edges != 1))
+					issue(terminator.origin, "branch must have one true and one false edge");
+				if (terminator.kind == VerificationTerminatorKind::Switch && default_edges > 1)
+					issue(terminator.origin, "switch has more than one default edge");
 			}
+			for (std::size_t index = 0; index < edge_seen.size(); ++index)
+				if (!edge_seen[index])
+					issue(function.edges[index].origin, "CFG edge is not owned by any terminator");
 			for (std::size_t index = 0; index < instruction_seen.size(); ++index)
 				if (!instruction_seen[index])
 					issue(function.instructions[index].origin, "instruction is not owned by any block");
 
-			std::vector<bool> reachable(function.blocks.size(), false);
-			std::queue<BlockId> work;
-			reachable[function.entry.value] = true;
-			work.push(function.entry);
-			while (!work.empty())
+			const std::size_t block_count = function.blocks.size();
+			std::vector<std::size_t> predecessor_offsets(block_count + 1, 0);
+			std::vector<std::size_t> successor_offsets(block_count + 1, 0);
+			for (std::size_t block = 0; block < block_count; ++block)
 			{
-				const BlockId block = work.front();
-				work.pop();
-				for (BlockId successor: successors[block.value])
+				predecessor_offsets[block + 1] =
+					predecessor_offsets[block] + predecessor_counts[block];
+				successor_offsets[block + 1] =
+					successor_offsets[block] + successor_counts[block];
+			}
+			std::vector<BlockId> predecessor_nodes(owned_edges.size());
+			std::vector<BlockId> successor_nodes(owned_edges.size());
+			std::vector<std::size_t> predecessor_cursor = predecessor_offsets;
+			std::vector<std::size_t> successor_cursor = successor_offsets;
+			for (const OwnedEdge& owned: owned_edges)
+			{
+				const VerificationEdge& edge = function.edges[owned.index];
+				predecessor_nodes[predecessor_cursor[edge.to.value]++] = owned.owner;
+				successor_nodes[successor_cursor[owned.owner.value]++] = edge.to;
+			}
+
+			// Compute reverse postorder without recursion.  The old verifier kept a
+			// block_count-by-block_count dominance matrix; this flat graph plus an
+			// immediate-dominator tree is linear in CFG storage.
+			struct DfsFrame
+			{
+				BlockId     block;
+				std::size_t next_successor = 0;
+			};
+			std::vector<bool> reachable(block_count, false);
+			std::vector<DfsFrame> dfs;
+			std::vector<BlockId> reverse_postorder;
+			dfs.reserve(block_count);
+			reverse_postorder.reserve(block_count);
+			reachable[function.entry.value] = true;
+			dfs.push_back(DfsFrame{function.entry, successor_offsets[function.entry.value]});
+			while (!dfs.empty())
+			{
+				DfsFrame& frame = dfs.back();
+				const std::size_t end = successor_offsets[frame.block.value + 1];
+				if (frame.next_successor < end)
+				{
+					const BlockId successor = successor_nodes[frame.next_successor++];
 					if (!reachable[successor.value])
 					{
 						reachable[successor.value] = true;
-						work.push(successor);
+						dfs.push_back(
+							DfsFrame{successor, successor_offsets[successor.value]}
+						);
 					}
+					continue;
+				}
+				reverse_postorder.push_back(frame.block);
+				dfs.pop_back();
+			}
+			std::reverse(reverse_postorder.begin(), reverse_postorder.end());
+			const std::size_t NoOrder = std::numeric_limits<std::size_t>::max();
+			std::vector<std::size_t> rpo_index(block_count, NoOrder);
+			for (std::size_t index = 0; index < reverse_postorder.size(); ++index)
+				rpo_index[reverse_postorder[index].value] = index;
+
+			std::vector<BlockId> immediate_dominator(block_count, BlockId::Invalid());
+			immediate_dominator[function.entry.value] = function.entry;
+			auto intersect_dominators = [&](BlockId first, BlockId second)
+			{
+				while (first != second)
+				{
+					while (rpo_index[first.value] > rpo_index[second.value])
+						first = immediate_dominator[first.value];
+					while (rpo_index[second.value] > rpo_index[first.value])
+						second = immediate_dominator[second.value];
+				}
+				return first;
+			};
+			bool dominators_changed = true;
+			while (dominators_changed)
+			{
+				dominators_changed = false;
+				for (std::size_t order = 1; order < reverse_postorder.size(); ++order)
+				{
+					const BlockId block = reverse_postorder[order];
+					BlockId next = BlockId::Invalid();
+					for (std::size_t index = predecessor_offsets[block.value];
+					     index < predecessor_offsets[block.value + 1];
+					     ++index)
+					{
+						const BlockId predecessor = predecessor_nodes[index];
+						if (!reachable[predecessor.value]
+						    || !immediate_dominator[predecessor.value])
+							continue;
+						next = next ? intersect_dominators(predecessor, next) : predecessor;
+					}
+					if (next && immediate_dominator[block.value] != next)
+					{
+						immediate_dominator[block.value] = next;
+						dominators_changed = true;
+					}
+				}
 			}
 
-			const std::size_t block_count = function.blocks.size();
-			std::vector<std::vector<bool>> dominates(
-				block_count,
-				std::vector<bool>(block_count, true)
-			);
+			std::vector<std::size_t> child_counts(block_count, 0);
+			for (BlockId block: reverse_postorder)
+				if (block != function.entry && immediate_dominator[block.value])
+					++child_counts[immediate_dominator[block.value].value];
+			std::vector<std::size_t> child_offsets(block_count + 1, 0);
 			for (std::size_t block = 0; block < block_count; ++block)
-				if (!reachable[block] || block == function.entry.value)
-				{
-					std::fill(dominates[block].begin(), dominates[block].end(), false);
-					dominates[block][block] = true;
-				}
-			bool changed = true;
-			while (changed)
+				child_offsets[block + 1] = child_offsets[block] + child_counts[block];
+			std::vector<BlockId> children(reverse_postorder.empty() ? 0 : reverse_postorder.size() - 1);
+			std::vector<std::size_t> child_cursor = child_offsets;
+			for (BlockId block: reverse_postorder)
+				if (block != function.entry && immediate_dominator[block.value])
+					children[child_cursor[immediate_dominator[block.value].value]++] = block;
+
+			std::vector<std::size_t> dominator_preorder(block_count, NoOrder);
+			std::vector<std::size_t> dominator_postorder(block_count, NoOrder);
+			std::vector<DfsFrame> dominator_dfs;
+			std::size_t dominator_clock = 0;
+			dominator_preorder[function.entry.value] = dominator_clock++;
+			dominator_dfs.push_back(
+				DfsFrame{function.entry, child_offsets[function.entry.value]}
+			);
+			while (!dominator_dfs.empty())
 			{
-				changed = false;
-				for (std::size_t block = 0; block < block_count; ++block)
+				DfsFrame& frame = dominator_dfs.back();
+				const std::size_t end = child_offsets[frame.block.value + 1];
+				if (frame.next_successor < end)
 				{
-					if (!reachable[block] || block == function.entry.value)
-						continue;
-					std::vector<bool> next(block_count, true);
-					bool first = true;
-					for (BlockId predecessor: predecessors[block])
-					{
-						if (!reachable[predecessor.value])
-							continue;
-						if (first)
-						{
-							next  = dominates[predecessor.value];
-							first = false;
-						}
-						else
-							for (std::size_t candidate = 0; candidate < block_count; ++candidate)
-								next[candidate] = next[candidate]
-								               && dominates[predecessor.value][candidate];
-					}
-					if (first)
-						std::fill(next.begin(), next.end(), false);
-					next[block] = true;
-					if (next != dominates[block])
-					{
-						dominates[block] = std::move(next);
-						changed = true;
-					}
+					const BlockId child = children[frame.next_successor++];
+					dominator_preorder[child.value] = dominator_clock++;
+					dominator_dfs.push_back(DfsFrame{child, child_offsets[child.value]});
+					continue;
 				}
+				dominator_postorder[frame.block.value] = dominator_clock++;
+				dominator_dfs.pop_back();
 			}
 
 			auto value_dominates = [&](ValueId value, BlockId use_block, InstructionId use_instruction)
 			{
-				if (!InRange(value, function.values.size()))
+				if (!InRange(value, function.values.size())
+				    || !InRange(use_block, function.blocks.size()))
 					return false;
 				const VerificationValue& definition = function.values[value.value];
 				if (!InRange(definition.definition, function.instructions.size()))
+					return false;
+				if (!instruction_seen[definition.definition.value])
 					return false;
 				const BlockId definition_block = function.instructions[definition.definition.value].block;
 				if (!InRange(definition_block, function.blocks.size()))
@@ -2207,8 +2571,27 @@ namespace Rhenium
 					return !use_instruction
 					    || instruction_position[definition.definition.value]
 					         < instruction_position[use_instruction.value];
-				return static_cast<bool>(dominates[use_block.value][definition_block.value]);
+				return reachable[definition_block.value]
+				    && dominator_preorder[definition_block.value] <= dominator_preorder[use_block.value]
+				    && dominator_postorder[use_block.value]
+				           <= dominator_postorder[definition_block.value];
 			};
+
+			for (std::size_t block = 0; block < block_count; ++block)
+			{
+				const VerificationTerminator& terminator = function.blocks[block].terminator;
+				if (terminator.value
+				    && !value_dominates(
+					   terminator.value,
+					   BlockId::FromIndex(static_cast<std::uint32_t>(block)),
+					   InstructionId::Invalid()
+				   ))
+					issue(terminator.origin, "terminator SSA value does not dominate its use");
+			}
+
+			std::vector<std::uint32_t> cfg_predecessor_seen(block_count, 0);
+			std::vector<std::uint32_t> phi_predecessor_seen(block_count, 0);
+			std::uint32_t phi_generation = 0;
 
 			for (std::size_t instruction_index = 0;
 			     instruction_index < function.instructions.size();
@@ -2226,6 +2609,8 @@ namespace Rhenium
 						issue(instruction.origin, "value-producing instruction has no valid result");
 					else if (function.values[instruction.result.value].definition != instruction_id)
 						issue(instruction.origin, "SSA value points at a different definition");
+					else if (function.values[instruction.result.value].type != instruction.type)
+						issue(instruction.origin, "SSA value and instruction types disagree");
 					if (!InRange(instruction.type, module.types.size()))
 						issue(instruction.origin, "value-producing instruction has an invalid type");
 				}
@@ -2252,9 +2637,20 @@ namespace Rhenium
 					{
 						issue(instruction.origin, "phi input range is out of bounds");
 					}
-					else
+					else if (InRange(instruction.block, function.blocks.size()))
 					{
-						std::vector<BlockId> phi_predecessors;
+						if (++phi_generation == 0)
+						{
+							std::fill(cfg_predecessor_seen.begin(), cfg_predecessor_seen.end(), 0);
+							std::fill(phi_predecessor_seen.begin(), phi_predecessor_seen.end(), 0);
+							phi_generation = 1;
+						}
+						const std::size_t predecessor_begin =
+							predecessor_offsets[instruction.block.value];
+						const std::size_t predecessor_end =
+							predecessor_offsets[instruction.block.value + 1];
+						for (std::size_t index = predecessor_begin; index < predecessor_end; ++index)
+							cfg_predecessor_seen[predecessor_nodes[index].value] = phi_generation;
 						for (std::uint32_t input_index = instruction.first_phi_input;
 						     input_index
 						     < instruction.first_phi_input + instruction.phi_input_count;
@@ -2266,19 +2662,11 @@ namespace Rhenium
 								issue(instruction.origin, "phi has an invalid predecessor block");
 								continue;
 							}
-							if (std::find(
-									predecessors[instruction.block.value].begin(),
-									predecessors[instruction.block.value].end(),
-									input.predecessor
-								) == predecessors[instruction.block.value].end())
+							if (cfg_predecessor_seen[input.predecessor.value] != phi_generation)
 								issue(instruction.origin, "phi input block is not a CFG predecessor");
-							if (std::find(
-									phi_predecessors.begin(),
-									phi_predecessors.end(),
-									input.predecessor
-								) != phi_predecessors.end())
+							if (phi_predecessor_seen[input.predecessor.value] == phi_generation)
 								issue(instruction.origin, "phi contains a duplicate predecessor");
-							phi_predecessors.push_back(input.predecessor);
+							phi_predecessor_seen[input.predecessor.value] = phi_generation;
 							if (!value_dominates(
 									input.value,
 									input.predecessor,
@@ -2286,7 +2674,7 @@ namespace Rhenium
 								))
 								issue(instruction.origin, "phi input value does not dominate its edge");
 						}
-						if (phi_predecessors.size() != predecessors[instruction.block.value].size())
+						if (instruction.phi_input_count != predecessor_end - predecessor_begin)
 							issue(instruction.origin, "phi does not have exactly one input per predecessor");
 					}
 				}
@@ -2326,6 +2714,32 @@ namespace Rhenium
 					issue(instruction.origin, "checked arithmetic operation is marked as wrapping");
 				if (IsWrappingOperation(instruction.operation) && !instruction.in_wrapping)
 					issue(instruction.origin, "wrapping arithmetic operation lacks a wrapping region");
+				const bool augmented_operation =
+					instruction.operation == VerificationOperation::CheckedAdd
+					|| instruction.operation == VerificationOperation::WrappingAdd
+					|| instruction.operation == VerificationOperation::CheckedSubtract
+					|| instruction.operation == VerificationOperation::WrappingSubtract
+					|| instruction.operation == VerificationOperation::CheckedMultiply
+					|| instruction.operation == VerificationOperation::WrappingMultiply
+					|| instruction.operation == VerificationOperation::Divide
+					|| instruction.operation == VerificationOperation::Remainder
+					|| instruction.operation == VerificationOperation::BitAnd
+					|| instruction.operation == VerificationOperation::BitOr
+					|| instruction.operation == VerificationOperation::BitXor
+					|| instruction.operation == VerificationOperation::CheckedShiftLeft
+					|| instruction.operation == VerificationOperation::WrappingShiftLeft
+					|| instruction.operation == VerificationOperation::ShiftRight;
+				if (instruction.is_augmented_assignment && !augmented_operation)
+					issue(instruction.origin, "augmented-assignment marker is on an invalid operation");
+				if (instruction.operation == VerificationOperation::LoopInvariant)
+				{
+					if (instruction.invariant_role == VerificationInvariantRole::None)
+						issue(instruction.origin, "loop invariant has no edge role");
+					if (instruction.operand_count != 1)
+						issue(instruction.origin, "loop invariant must have one condition operand");
+				}
+				else if (instruction.invariant_role != VerificationInvariantRole::None)
+					issue(instruction.origin, "non-invariant instruction has a loop-invariant role");
 			}
 			for (std::size_t value_index = 0; value_index < function.values.size(); ++value_index)
 			{
@@ -2394,6 +2808,10 @@ namespace Rhenium
 						output << " ." << module.String(instruction.member);
 					if (instruction.in_wrapping)
 						output << " [wrapping]";
+					if (instruction.is_augmented_assignment)
+						output << " [augmented]";
+					if (instruction.invariant_role != VerificationInvariantRole::None)
+						output << " [invariant:" << InvariantRoleName(instruction.invariant_role) << "]";
 					for (std::uint32_t index = instruction.first_effect;
 					     index < instruction.first_effect + instruction.effect_count;
 					     ++index)

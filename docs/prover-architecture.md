@@ -1,16 +1,19 @@
 # Prover audit and target architecture
 
-Status: Phase 0 soundness closure implemented and audited on 2026-08-05;
-Phases 1 through 6 remain the forward architecture plan.
+Status: Phase 0 soundness closure and Phase 1 VerificationIR cutover completed
+and audited on 2026-08-05. Phases 2 through 6 remain the forward architecture
+plan.
 
 ## Executive assessment
 
-The current `Prover` is a typed-term relational interval checker over the AST
-with explicit proof states for control-flow edges and an internal place/region
-effect representation. It is useful for bounds, nonzero-divisor, shift-width,
-`requires`, and structured scalar helper-result obligations, but it is not yet
-a theorem prover or a full SSA verification IR. The confirmed stale-fact,
-contract-purity, and safe-call `noalias` defects now fail closed.
+The proof gate now elaborates the typed AST into a deterministic, compact
+VerificationIR and verifies that IR before analysis. The authoritative prover
+has no AST access. It is a typed-term relational interval checker over explicit
+basic blocks, SSA values, dense places, and place/region effects. It handles
+bounds, nonzero divisors, shift widths, `requires`, checked arithmetic, and
+structured scalar helper-result obligations, but it is not yet a general
+theorem prover or memory SSA implementation. The confirmed stale-fact,
+contract-purity, and safe-call `noalias` defects fail closed.
 
 Soundness repairs must precede more ambitious inference. A powerful solver
 cannot compensate for a control-flow model that omits a control-flow or write
@@ -19,10 +22,13 @@ edge.
 The target is a layered verifier:
 
 ```text
-typed AST and symbol IDs
+typed AST and resolved declarations
           |
           v
-verification IR: CFG + SSA + memory SSA + source provenance
+VerificationIR: dense IDs + CFG + SSA values + effects + provenance
+          |
+          v
+structural IR verifier
           |
           v
 obligations and function summaries
@@ -42,12 +48,25 @@ into one solver query.
 
 ## Current implementation
 
-The current frontend resolves every name expression to its AST declaration.
-The prover hash-conses proof-relevant typed AST expressions into a term DAG:
-symbol nodes contain that declaration identity, operation nodes contain an
-enum plus child IDs and checked-versus-wrapping semantics, and constants and
-conversions retain type information. It does not print, concatenate, or
-reparse expressions to identify facts.
+The frontend resolves every name expression to its declaration. A single
+lowering pass then assigns dense `FunctionId`, `SymbolId`, `BlockId`, `ValueId`,
+`PlaceId`, `RegionId`, type, string, instruction, edge, and origin IDs. The IR
+stores these records in contiguous tables. Append-only lowering lookups use
+flat open-addressed storage rather than node-allocating maps. Every
+proof-relevant instruction, terminator, edge, symbol, and block carries source
+provenance.
+
+Before proof, the structural verifier checks dense and valid IDs, terminators,
+edge ownership and predecessor sets, phi inputs, instruction ownership,
+use-before-definition, block dominance, types, effect ranges, checked/wrapping
+metadata, and provenance-parent ordering. Malformed IR never reaches abstract
+interpretation.
+
+The IR prover hash-conses proof-relevant SSA values and places into a flat term
+arena. Symbol terms use `(FunctionId, PlaceId)`, operation terms use enums and
+child IDs, and checked-versus-wrapping semantics remain explicit. It does not
+print, concatenate, or reparse expressions, and it cannot consult AST
+addresses.
 
 The current fact state contains:
 
@@ -61,8 +80,8 @@ The current fact state contains:
 - captured runtime-array length intervals and scalar sources;
 - explicit nonzero scalar-term facts;
 - condition and `requires` refinements;
-- conservative result inference through acyclic structured helper bodies,
-  including blocks, locals, assignments, branches, matches, and every return;
+- cached result inference through acyclic helper CFGs, including blocks,
+  locals, assignments, branches, matches, and every reachable return;
 - symbolic result upper bounds intersected across all reachable helper returns
   and rebound to stable, unwritten actual argument terms at calls.
 
@@ -73,25 +92,34 @@ length or captured runtime extent. For unsigned subtraction, a proved
 `0 <= left - right <= left`; the evaluator does not incorrectly take the
 Cartesian product of two independent operand intervals.
 
-Calls bind actual facts to formal declaration-term IDs. The same evaluator is
-then used for `requires` and body inference; contract substitution is not a
-parallel string/path evaluator.
+Calls bind actual facts to formal place-term IDs. The same evaluator is then
+used for `requires` and body inference; contract substitution is not a parallel
+string/path evaluator. One declaration summary is computed and cached rather
+than reinterpreting the body independently at every call site.
 
-The recursive AST walk emits obligations for indexes, non-wrapping arithmetic,
-value-preserving conversions, closed-enum validity, zero divisors, signed
-division overflow, shift counts, raw pointer operations, and called-function
-preconditions. A lexical
+IR instruction transfer emits obligations for indexes, non-wrapping
+arithmetic, value-preserving conversions, closed-enum validity, zero divisors,
+signed division overflow, shift counts, raw pointer operations, automatic
+allocation sizes, and called-function preconditions. A lexical
 `wrapping { ... }` block suppresses only overflow/conversion-preservation
 obligations; division-by-zero, shift-count, bounds, and memory obligations stay
 active. The type checker rejects every actual function call in that region.
 
-Branches carry and join complete edge states. Loops lower resolved assignments
-and calls to place/region effects, forget affected declaration identities,
-assume an optional user invariant, and analyze one arbitrary body iteration.
-Normal condition-false, `break`, and `continue` states remain distinct until
-their proper joins. Labels are keyed by resolved label AST identity; `goto`
-edges are iterated to a fixed point with delayed widening and a fail-closed
-budget fallback.
+Branches carry and join complete edge states. A bounded CFG worklist iterates
+loops and backward `goto` edges to a fixed point with delayed widening. Normal
+condition-false, `break`, `continue`, `goto`, case, and default edges remain
+explicit and join only at their real target blocks. Short-circuit and
+conditional expressions lower to blocks and phi values. Resolved stores and
+calls carry place/region effects, and writes invalidate every term that depends
+on the affected dense place. A fixed-point budget exhaustion fails closed.
+
+Fact tables are sparse ID-indexed copy-on-write chunks allocated from paged,
+per-prover arenas. Common relation sets stay in small inline arrays and spill
+only when needed; they remain sorted so joins and equality checks are linear.
+Proof-query caches and dependency traversals use generation-stamped dense
+scratch storage. Top-level function analyses reuse arena pages. These choices
+avoid per-fact map nodes, per-chunk smart-pointer control blocks, and repeated
+recursive walks over the same term DAG.
 
 Runtime-sized local arrays now carry a captured length interval. The prover
 checks their byte-size multiplication, and the LLVM backend gives them
@@ -99,8 +127,8 @@ structural lexical cleanup. This is a safe ownership mechanism, but it is not
 yet the general region/provenance/lifetime domain needed for arbitrary views or
 raw pointers.
 
-This design explains the current proof-only branches in Base64 and binary
-search. It cannot represent facts such as:
+The remaining precision limits are fact-domain limits, not missing source CFG.
+The current engine cannot yet represent facts such as:
 
 - `destination_pos * 3 == source_pos * 4`;
 - `source_pos % 4 == 0`;
@@ -239,36 +267,36 @@ are rejected.
 
 ### Control flow
 
-- The AST recursion is not a complete control-flow graph.
-- Loops have no fixed-point computation, widening/narrowing, or invariant
-  synthesis.
-- Control-flow states are still attached to the recursive AST walk rather than
-  stored as compact basic blocks and SSA values.
-- Backward `goto` edges use delayed interval widening and then a conservative
-  all-target fallback when the proof budget is exhausted; narrowing is not yet
-  implemented.
-- A `match` with multiple live arms drops the entire fact state rather than
-  joining it and does not accumulate exclusions from earlier patterns.
-- Unreachable states are not represented explicitly.
+- Every accepted source control-flow construct has explicit VerificationIR
+  blocks and edges. This includes short-circuit expressions, conditional
+  expressions, `break`, `continue`, C-style and range loops, `goto`, labels,
+  and `match` cases/defaults.
+- Loops and backward `goto` edges use a worklist fixed point and delayed
+  widening, but there is no narrowing, recurrence discovery, or automatic
+  invariant synthesis yet.
+- The current transfer joins one abstract state per block. It has no bounded
+  path disjunction and does not accumulate exclusions for a `match` default.
+- Unreachable blocks are represented and structurally verified, but carry no
+  proof input unless an edge reaches them.
 
 ### Names and expressions
 
-- AST declaration identity and hash-consed typed term IDs have replaced source
-  strings as proof keys; lexical shadowing is supported and covered by a stale-
-  fact regression.
-- The term DAG is currently scoped to one prover run and uses AST addresses as
-  symbol identity rather than dense, persistent semantic IDs.
+- Dense function/place identity and hash-consed typed term IDs are proof keys;
+  lexical shadowing is supported and covered by stale-fact regressions.
+- The term DAG is scoped to one prover run and uses only VerificationIR IDs,
+  never AST addresses or source spellings.
 - Terms preserve tree shape but do not yet canonicalize commutative operations,
   reassociate affine expressions, or apply algebraic congruence.
-- A branch still copies several `unordered_map<TermId, ...>` objects. This is
-  allocation-heavy and unsuitable for very large functions or million-line
-  workspaces; dense per-function states and deltas remain necessary.
+- Branch states share sparse ID chunks through arena-backed copy-on-write
+  tables. Relations use sorted inline storage. Relevant-fact slicing and
+  immutable state deltas could reduce copying further in very large CFGs.
 
 ### Functions
 
 - General declared postconditions do not exist.
-- Acyclic structured scalar helpers are reinterpreted for caller argument
-  ranges and parameter upper bounds. Numeric ranges are joined and relational
+- Acyclic scalar helper CFGs receive one cached declaration summary containing
+  result ranges, a reusable expression when safe, and parameter upper bounds.
+  Numeric ranges are joined and relational
   bounds are intersected across all reachable returns. Loops, `goto`,
   recursion, and unsupported constructs conservatively discard the inferred
   result bound. Parameters assigned by the helper and actual terms invalidated
@@ -278,8 +306,8 @@ are rejected.
   cannot combine those facts with `k + (n - k) == n` to derive
   `result <= floor(n / 2)`. This is a known precision gap, not a reason to add
   a `min`-specific AST rule.
-- Inferred summaries are not cached or represented as reusable symbolic
-  formulas, so repeated call sites repeat the AST abstract interpretation.
+- Summaries are cached for the prover run. They are not yet serialized for
+  incremental builds or represented as general relational formulas.
 - There are local place/region effect records, but no cached interprocedural
   frame or modified-region summary.
 - There is no call-graph SCC analysis for recursion or mutually recursive
@@ -287,17 +315,20 @@ are rejected.
 
 ### Proof search and diagnostics
 
-- The normalized typed term DAG supplies identity, structural dependency, and
-  simple constant-offset traversal, but it is not yet a complete verification
-  IR or logical normalization system.
+- VerificationIR and the normalized typed term DAG supply identity, explicit
+  control flow, structural dependency, and simple constant-offset traversal,
+  but not yet a general logical normalization system.
 - There is no congruence closure, rewrite engine, SAT/SMT backend, general
   induction, or lemma mechanism. A narrow abstract transfer currently
   synthesizes stable upper bounds for resolved unsigned variables whose loop
   writes are all non-increasing.
 - Failure reports the unmet obligation but no counterexample, relevant path,
   derived fact chain, or smallest missing precondition.
-- Regression tests cover every audited control-flow/effect defect,
-  checked/wrapping arithmetic, contract safety, and call-site disjointness.
+- Regression tests cover malformed IR, CFG edge kinds, phi/dominance failures,
+  shadowing, effects, every audited control-flow defect, checked/wrapping
+  arithmetic, contract safety, call-site disjointness, exact LSP provenance,
+  tiny-width exhaustive arithmetic, deterministic generated programs, and a
+  many-call scaling case.
   Any newly found soundness defect must gain a rejecting regression before its
   repair.
 
@@ -333,22 +364,19 @@ Explicit `invariant` remains an escape hatch for a genuinely additional
 inductive relation. The compiler should infer common invariants and may report
 a redundant annotation when an invariant is implied by the header facts.
 
-The interim AST prover now retains entry upper-bound and captured-length facts
-for an unsigned variable when every write on the loop AST is a recognized
-non-increasing transfer. It rejects the candidate on increasing, opaque,
-`out`, or potentially wrapping writes. Both `while` and C-style `for` use this
-rule; the latter sends `continue` through its iteration transfer before the
-next header. The future CFG prover should express the same behavior as ordinary
-abstract-interpretation fixed-point discovery rather than a special loop walk.
+The CFG prover retains entry upper-bound and captured-length facts for an
+unsigned place only when every reaching transfer preserves them. Increasing,
+opaque, `out`, or potentially wrapping writes invalidate the dependent terms.
+Both `while` and C-style `for` use ordinary edge transfer; the latter sends
+`continue` to its iteration block before the next header. Explicit invariants
+are checked on entry and every back/continue edge, then assumed at the header.
 
 ### Explicit jumps are joins
 
-`goto` introduces no proof fact. Every reference is resolved to a label AST
-identity. The prover joins fallthrough and all explicit predecessor states;
-backward edges iterate to a fixed point with delayed widening. If the fixed
-point budget is exhausted, every label target is analyzed as reachable with no
-path-specific facts. The target verification IR retains this behavior with
-compact basic blocks and SSA values.
+`goto` introduces no proof fact. Every reference lowers to a dense label block.
+The prover joins fallthrough and all explicit predecessor states; backward
+edges iterate to a fixed point with delayed widening. If the fixed-point budget
+is exhausted, proof is marked unsupported and compilation fails.
 
 ### Checked arithmetic is the default
 
@@ -363,11 +391,11 @@ obligations. Function calls are forbidden inside it so arithmetic mode cannot
 silently cross a summary or effect boundary; conversion syntax remains because
 its modular destination width is explicit at the operation.
 
-The verification IR must preserve this distinction with separate checked and
-wrapping operation kinds, rather than a mutable global option. Checked nodes
-generate fit assertions; wrapping nodes generate exact-width bit-vector terms.
-Call instructions can therefore be structurally rejected from a wrapping
-region during elaboration as a second defense behind type checking.
+VerificationIR preserves this distinction with separate checked and wrapping
+operation kinds, plus explicit wrapping provenance, rather than a mutable
+global option. Checked nodes generate fit assertions; wrapping nodes generate
+exact-width terms. The IR verifier structurally rejects calls in a wrapping
+region as a second defense behind type checking.
 
 ### Automatic storage and stack safety
 
@@ -412,41 +440,45 @@ checks or an ownership system. There should be no source-level unchecked
 
 ## Verification IR
 
-The typed AST should be elaborated once into a compact per-function
-verification IR before proof begins.
+The typed AST is elaborated once into compact per-function VerificationIR
+before proof begins. This is now the sole input to the proof engine.
 
 ### Identity and storage
 
-- Assign dense `FunctionId`, `SymbolId`, `ValueId`, `BlockId`, `PlaceId`, and
-  `RegionId` integers.
-- Allocate blocks, instructions, terms, and source-provenance records in
-  per-function arenas and contiguous vectors.
-- Hash-cons normalized logical terms so repeated expressions share storage.
-- Use dense or sparse ID-indexed fact tables and delta states instead of copied
-  string hash maps.
-- Preserve source spans and an origin chain on every lowered instruction and
-  proof term.
+- Dense `FunctionId`, `SymbolId`, `ValueId`, `BlockId`, `PlaceId`, and
+  `RegionId` integers are deterministic within a module.
+- Blocks, instructions, operands, phi inputs, edges, effects, strings, types,
+  and source-provenance records use flat contiguous tables.
+- Normalized logical terms are hash-consed in a flat term arena so repeated
+  expressions share storage.
+- Facts use sparse ID-indexed arena chunks and inline relation sets rather than
+  copied string or term hash maps.
+- Source spans and parented origins survive lowering into exact CLI and LSP
+  diagnostics.
 
-The current term DAG has already removed the shadowing restriction and
-path-string parsing. The verification IR must retain that property while
-replacing transient AST addresses and hash maps with dense, per-function IDs
-and states.
+The structural verifier independently checks the invariants above, including
+dominance and phi predecessor completeness. Human-readable dumps make CFG and
+provenance lowering deterministic and testable.
 
 ### Control flow and effects
 
-The IR must make all behavior explicit:
+The IR makes accepted behavior explicit:
 
 - basic blocks, conditional edges, phi values, return edges;
 - distinct normal, `break`, and `continue` loop edges;
 - `goto` edges and label blocks with all predecessors represented;
 - left-to-right short-circuit and conditional-expression blocks;
 - calls with read/write region effects;
-- loads, stores, slice origins/lengths, and memory SSA versions;
+- loads, stores, slice origins/lengths, and conservative place/region effects;
 - exact-width bit-vector operations matching LLVM lowering.
 
 Internal edge assumptions are generated from `if`, loop conditions, `match`,
 and `requires`. Internal assertions represent safety obligations. These are IR
 operations, not new source statements.
+
+Full memory SSA, offset/extent region relations, arbitrary-width abstract
+values, and solver-ready verification conditions remain later phases. Their
+absence is fail-closed and does not route proof back through the AST.
 
 ## Layered proof engine
 
@@ -643,15 +675,30 @@ program can violate a discharged memory-safety obligation. Raw pointers,
 general local views, and other operations whose provenance/lifetime proof is
 not implemented remain rejected before LLVM.
 
-### Phase 1: verification IR and parity
+### Phase 1: verification IR and parity — complete
 
-- Add dense semantic IDs, CFG, SSA, memory-effect placeholders, and provenance.
-- Lower checked and wrapping arithmetic to distinct verification operations;
-  reject calls structurally within wrapping regions.
-- Port the current interval and length checks to the new IR.
-- Preserve the implemented typed term identities and lexical shadowing while
-  replacing transient AST-address symbol IDs with dense semantic IDs.
-- Differentially compare old and new results only on the old sound subset.
+- Dense semantic IDs, CFG blocks/edges, SSA values and phi inputs,
+  place/region effects, and parented source provenance are implemented.
+- Every accepted control-flow construct lowers deterministically, including
+  short circuiting, conditional expressions, both loop forms, `break`,
+  `continue`, `goto`, labels, and `match`.
+- A standalone verifier checks IDs, ownership, terminators, predecessors, phi
+  completeness, dominance, types, effects, arithmetic metadata, and
+  provenance before proof.
+- Checked and wrapping arithmetic are distinct operations, and calls inside a
+  wrapping region are rejected structurally.
+- The interval, relation, length, nonzero, effect-invalidation, contract, and
+  helper-summary engine runs exclusively over VerificationIR.
+- Old/new differential testing covered the former sound subset before the
+  atomic cutover. The AST prover and migration telemetry have been deleted;
+  there is no fallback traversal.
+- Exact diagnostic ranges are tested through IR provenance into the LSP.
+  Tiny-width exhaustive checks, deterministic typed-program generation,
+  malformed-IR tests, CFG goldens, and a bounded many-call scaling regression
+  protect the cutover.
+- Lowering lookups are flat/open-addressed, proof terms and query scratch are
+  dense, relation joins are linear over sorted sets, dominance uses a compact
+  CFG/idom tree, and proof states use reusable paged arenas.
 
 ### Phase 2: relational inference and loops
 

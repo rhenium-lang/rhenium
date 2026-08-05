@@ -96,7 +96,7 @@ namespace
 			R"diag(condition.rhn:2:9: error[proof]: condition term is provably always false
  2 |     if (k < 0 || k > n) {
    |         ^~~~~
-   = note: left operand range is 0..4294967295; right operand range is exactly 0; therefore the comparison cannot be true)diag"
+   = note: left operand range is 0..4294967295; right operand range is exactly 0; reaching facts prove the right operand is less than or equal to the left operand; therefore `<` cannot be true)diag"
 		);
 	}
 
@@ -147,7 +147,7 @@ requires k <= n
 			R"diag(relation.rhn:4:9: error[proof]: condition term is provably always false
  4 |     if (k > n) {
    |         ^~~~~
-   = note: reaching facts prove the left operand is less than or equal to the right operand; therefore `>` cannot be true)diag"
+   = note: left operand range is 0..4294967295; right operand range is 0..4294967295; reaching facts prove the left operand is less than or equal to the right operand; therefore `>` cannot be true)diag"
 		);
 	}
 

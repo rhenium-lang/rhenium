@@ -5,8 +5,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -43,6 +46,17 @@ namespace
 			if (diagnostic.message.find(text) != std::string::npos)
 				return true;
 		return false;
+	}
+
+	const Diagnostic* FindProofMessage(
+		const VerificationProofResult& proof,
+		const std::string&             text
+	)
+	{
+		for (const Diagnostic& diagnostic: proof.diagnostics)
+			if (diagnostic.message == text)
+				return &diagnostic;
+		return nullptr;
 	}
 
 	TEST(RheniumVerificationProver, ProvesStraightLineRequiresAndBounds)
@@ -147,6 +161,48 @@ void clear(u8[] output) {
 		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
 	}
 
+	TEST(RheniumVerificationProver, InvalidatesFactsForOutParameterEffects)
+	{
+		ProvedSource proved = Prove(R"rhn(
+void replace(out usize value) {
+    value = 7usize;
+}
+
+u8 select(const u8[] values, usize index)
+requires index < values.len
+{
+    var usize position = index;
+    replace(position);
+    return values[position];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "index is in bounds"));
+	}
+
+	TEST(RheniumVerificationProver, PropagatesFalseShortCircuitFactsPastATerminatingBranch)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u32 append_digit(u32 result, u32 digit)
+requires digit <= 9u32
+{
+    const u32 limit = u32.max / 10u32;
+    if (result >= limit) {
+        if (result > limit || digit > u32.max % 10u32) {
+            return 0u32;
+        }
+        return result * 10u32 + digit;
+    }
+    return 0u32;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
+	}
+
 	TEST(RheniumVerificationProver, ReusesOneDeclarationSummaryAcrossManyCalls)
 	{
 		constexpr std::size_t CallCount = 512;
@@ -170,6 +226,150 @@ u8 many_calls(u8 value) {
 		EXPECT_EQ(proved.proof.statistics.function_summaries_computed, 2u);
 		EXPECT_LE(proved.proof.statistics.block_transfers, 8u);
 		EXPECT_LE(proved.proof.statistics.call_transfers, CallCount * 3u);
+		EXPECT_EQ(proved.proof.statistics.fixed_point_budget_exhaustions, 0u);
+		EXPECT_LE(proved.proof.statistics.terms_interned, CallCount * 4u + 128u);
+		EXPECT_LE(proved.proof.statistics.peak_fact_chunks, 64u);
+		EXPECT_LE(proved.proof.statistics.fact_arena_pages, 6u);
+	}
+
+	TEST(RheniumVerificationProver, PreservesExactAugmentedAssignmentDiagnosticOrigins)
+	{
+		ProvedSource proved = Prove(R"rhn(
+void unsafe(u8 value, u8 divisor, u8 amount) {
+    wrapping {
+        value /= divisor;
+        value %= divisor;
+        value <<= amount;
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		const Diagnostic* division = FindProofMessage(
+			proved.proof,
+			"cannot establish that augmented-assignment divisor is nonzero"
+		);
+		ASSERT_NE(division, nullptr);
+		const std::size_t first_assignment = proved.source.find("value /= divisor");
+		const std::size_t first_divisor = proved.source.find("divisor", first_assignment);
+		EXPECT_EQ(division->span.begin.offset, first_divisor);
+		EXPECT_EQ(division->span.end.offset, first_divisor + std::string_view("divisor").size());
+
+		const Diagnostic* shift = FindProofMessage(
+			proved.proof,
+			"cannot establish that augmented-assignment shift count is below the target width"
+		);
+		ASSERT_NE(shift, nullptr);
+		const std::size_t shift_assignment = proved.source.find("value <<= amount");
+		const std::size_t amount = proved.source.find("amount", shift_assignment);
+		EXPECT_EQ(shift->span.begin.offset, amount);
+		EXPECT_EQ(shift->span.end.offset, amount + std::string_view("amount").size());
+	}
+
+	TEST(RheniumVerificationProver, DistinguishesLoopInvariantEdgeDiagnostics)
+	{
+		auto expect_span = [](const ProvedSource& proved, const std::string& message, std::string_view text)
+		{
+			const Diagnostic* diagnostic = FindProofMessage(proved.proof, message);
+			ASSERT_NE(diagnostic, nullptr);
+			const std::size_t search_begin = text == "continue;"
+			                               ? 0
+			                               : proved.source.find("invariant ");
+			const std::size_t begin = proved.source.find(text, search_begin);
+			ASSERT_NE(begin, std::string::npos);
+			EXPECT_EQ(diagnostic->span.begin.offset, begin);
+			EXPECT_EQ(diagnostic->span.end.offset, begin + text.size());
+		};
+
+		ProvedSource entry = Prove(R"rhn(
+void entry_failure(u8 index) {
+    while (index < 2u8)
+    invariant index < 2u8
+    { return; }
+}
+)rhn");
+		expect_span(
+			entry,
+			"cannot establish loop invariant before the first iteration",
+			"index < 2u8"
+		);
+
+		ProvedSource back_edge = Prove(R"rhn(
+void back_edge_failure() {
+    var u8 index = 0u8;
+    while (index < 2u8)
+    invariant index < 2u8
+    { index = 2u8; }
+}
+)rhn");
+		expect_span(
+			back_edge,
+			"cannot establish loop invariant on the back edge",
+			"index < 2u8"
+		);
+
+		ProvedSource continue_edge = Prove(R"rhn(
+void continue_failure(bool take_edge) {
+    var u8 index = 0u8;
+    while (index < 2u8)
+    invariant index < 2u8
+    {
+        if (take_edge) {
+            index = 2u8;
+            continue;
+        }
+        return;
+    }
+}
+)rhn");
+		expect_span(
+			continue_edge,
+			"cannot establish loop invariant on `continue` edge",
+			"continue;"
+		);
+	}
+
+	TEST(RheniumVerificationProver, MatchesExhaustiveTinyWidthArithmetic)
+	{
+		std::string       source;
+		std::vector<bool> expected;
+		std::size_t       function_index = 0;
+		for (std::uint32_t width = 1; width <= 3; ++width)
+		{
+			const std::uint64_t maximum = (std::uint64_t{1} << width) - 1;
+			const std::string type = "u" + std::to_string(width);
+			for (std::uint64_t left_bound = 0; left_bound <= maximum; ++left_bound)
+				for (std::uint64_t right_bound = 0; right_bound <= maximum; ++right_bound)
+					for (const char operation: std::string("+-*"))
+					{
+						source += type + " tiny_" + std::to_string(function_index++) + "(" + type
+						        + " left, " + type + " right)";
+						if (left_bound < maximum)
+							source += " requires left <= " + std::to_string(left_bound) + type;
+						if (right_bound < maximum)
+							source += " requires right <= " + std::to_string(right_bound) + type;
+						source += " { return left ";
+						source.push_back(operation);
+						source += " right; }\n";
+
+						bool fits = false;
+						if (operation == '+')
+							fits = left_bound <= maximum - right_bound;
+						else if (operation == '-')
+							fits = right_bound == 0;
+						else
+							fits = right_bound == 0 || left_bound <= maximum / right_bound;
+						expected.push_back(fits);
+					}
+		}
+
+		ProvedSource proved = Prove(std::move(source));
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		std::vector<bool> actual;
+		for (const VerificationObligationOutcome& outcome: proved.proof.outcomes)
+			if (outcome.kind == VerificationObligationKind::ArithmeticFits)
+				actual.push_back(outcome.proved);
+		EXPECT_EQ(actual, expected);
 		EXPECT_EQ(proved.proof.statistics.fixed_point_budget_exhaustions, 0u);
 	}
 }  // namespace

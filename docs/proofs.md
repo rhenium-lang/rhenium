@@ -25,15 +25,22 @@ checked, so recursion and forward calls have stable symbols.
 
 ## Prover
 
-The prover consumes the typed AST and normalizes proof-relevant expressions
-into an interned term DAG. A term contains an operation enum, typed child term
-IDs, or the exact resolved AST declaration identity for a symbol. Facts never
-key expressions by reprinted source text, so two shadowed declarations named
-`value` remain distinct and an assignment invalidates every composite term
-that structurally depends on that declaration. Operation terms also retain
-whether the typed expression has checked or wrapping arithmetic semantics. A
-wrapping operation participates in affine-order reasoning only when reaching
-facts prove that this particular evaluation cannot wrap.
+After type checking, the frontend deterministically lowers the typed AST to
+VerificationIR. The IR assigns dense IDs to functions, symbols, places,
+regions, blocks, SSA values, instructions, effects, edges, types, strings, and
+source origins. A structural verifier checks terminators, predecessor/phi
+agreement, dominance, IDs, types, effects, checked/wrapping metadata, and
+provenance before proof begins. The proof engine consumes only this IR; it has
+no AST fallback.
+
+The prover normalizes proof-relevant SSA values and places into an interned
+term DAG. A term contains an operation enum, typed child term IDs, or a dense
+`(FunctionId, PlaceId)` identity. Facts never key expressions by reprinted
+source text or AST addresses, so two shadowed declarations named `value`
+remain distinct and an assignment invalidates every composite term that
+structurally depends on that place. Operation terms retain checked or wrapping
+arithmetic semantics. A wrapping operation participates in affine-order
+reasoning only when reaching facts prove that this evaluation cannot wrap.
 
 Its abstract state currently tracks:
 
@@ -57,9 +64,9 @@ conversions, division/remainder, shifts, and contract calls. Diagnostics say
 establish a fact. A proved value-preserving conversion can carry an existing
 range or length relation into the converted binding.
 
-The prover also interprets acyclic structured helper bodies over this abstract
-state. It follows blocks, local initializers and assignments, `if`/`else`,
-`match`, and returns, then joins the interval from every reachable return path.
+The prover also summarizes acyclic helper CFGs over this abstract state. It
+follows explicit blocks, assignments, branches, `match`, and returns, then
+joins the interval from every reachable return path.
 It also intersects symbolic parameter upper bounds that hold on every return.
 This is generic body analysis rather than recognition of functions such as
 `min`: any helper using those constructs can convey a result bound to its
@@ -69,7 +76,7 @@ make the inferred result conservatively fall back to its declared type range.
 Relational bounds are rebound only for parameters that the helper does not
 write and actual terms that the call does not invalidate.
 At a call, actual intervals, lengths, nonzero facts, and formal relations are
-bound to the callee's declaration-term IDs once. Contracts and body inference
+bound to the callee's place-term IDs once. Contracts and body inference
 then use the ordinary term evaluator; there is no second source-text or
 expression-reprinting substitution mechanism.
 

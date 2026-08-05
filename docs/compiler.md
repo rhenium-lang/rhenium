@@ -88,7 +88,9 @@ The backend:
 
 - creates target-specific LLVM integer, array, pointer, and function types;
 - lowers slices to pointer/length argument pairs;
-- attaches `noalias` and read-only parameter attributes;
+- gives non-exported definitions internal linkage and attaches `noalias` only
+  after safe-language call sites have passed origin-disjointness checking;
+- attaches read-only parameter attributes;
 - lowers scalar `out` parameters to pointers;
 - lowers arrays, strings, lookup tables, enums, bit extraction, calls, and all
   structured control flow directly to LLVM;

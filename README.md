@@ -80,15 +80,18 @@ Important rules:
 - `var T[count] values;` is a runtime-sized automatic owner: its call-free
   unsigned extent is proved, captured once, heap-backed today, and released on
   every scope exit without using a dynamic stack allocation.
-- `noalias` is an explicit caller contract, and `out` passes a mutable result
-  location.
+- `noalias` is a caller contract proved from argument origins at every
+  safe-language call; `export`/`extern` is the explicit foreign ABI boundary.
+  `out` passes a mutable result location that must be disjoint from every other
+  memory argument at the call.
 - `requires`, ordinary branch facts, integer widths, and loop invariants feed the
   prover. Ordinary arithmetic must be proved non-overflowing; `wrapping { ... }`
   is the explicit modulo region and forbids function calls. An unresolved
   bounds, divisor, shift, overflow, conversion, or call-contract obligation is
   a compile error.
-- `goto name;` and `name:` provide validated function-local jumps; targeted
-  labels are conservative prover joins, including on backward edges.
+- `goto name;` and `name:` provide validated function-local jumps. The prover
+  joins resolved predecessor states and iterates backward edges to a
+  fail-closed fixed point.
 - Range-`for` iterates arrays and slices directly. C-style
   `for (initializer; condition; iteration)` uses Rhenium declarations and
   sends `continue` through the iteration clause; common descending bounds are

@@ -292,8 +292,29 @@ requires value + 1usize <= limit
 		EXPECT_TRUE(accepted.semantics.proof_complete);
 	}
 
+	TEST(RheniumSemantics, ProvesExternContractExpressionsDefinedAtTheirDeclaration)
+	{
+		CheckedSource checked = Check(R"rhn(
+extern usize unsafe_foreign(usize value)
+requires value + 1usize > value;
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "`+` does not overflow"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
 	TEST(RheniumSemantics, ConditionalExpressionWritesInvalidateOverflowFacts)
 	{
+		CheckedSource bypassed = Check(R"rhn(
+extern bool replace(out u8 value);
+u8 increment_without_call() {
+    var u8 value = 0u8;
+    false && replace(value);
+    return value + 1u8;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bypassed.semantics.diagnostics));
+		EXPECT_TRUE(bypassed.semantics.proof_complete);
+
 		CheckedSource short_circuit = Check(R"rhn(
 extern bool replace(out u8 value);
 u8 increment_after_call() {
@@ -635,6 +656,59 @@ u8 read_bad(const u8[] input, usize index) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
+	TEST(RheniumSemantics, BreakExitDoesNotInheritAnInvariantItMayViolate)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 read_bad(const u8[] input, usize index)
+requires index < input.len
+{
+    while (true)
+    invariant index < input.len
+    {
+        index = input.len;
+        break;
+    }
+    return input[index];
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that this index is in bounds"));
+	}
+
+	TEST(RheniumSemantics, JoinsNormalAndBreakLoopExitsPrecisely)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 read(const u8[] input, usize index)
+requires input.len > 0usize
+{
+    while (index >= input.len) {
+        index = 0usize;
+        break;
+    }
+    return input[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, CForBreakExitDoesNotInheritAnInvariantItMayViolate)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 read_bad(const u8[] input, usize index)
+requires index < input.len
+{
+    for (; true;)
+    invariant index < input.len
+    {
+        index = input.len;
+        break;
+    }
+    return input[index];
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that this index is in bounds"));
+	}
+
 	TEST(RheniumSemantics, NestedLoopBreakDoesNotHideTheOuterNormalExitFact)
 	{
 		CheckedSource checked = Check(R"rhn(
@@ -702,6 +776,80 @@ access:
 )rhn");
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, GotoLabelsJoinEveryForwardPredecessorPrecisely)
+	{
+		CheckedSource checked = Check(R"rhn(
+const u8[2] data = b"ok";
+
+u8 read(bool jump) {
+    var usize index = 0usize;
+    if (jump) {
+        index = 1usize;
+        goto access;
+    }
+    index = 1usize;
+access:
+    return data[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, BackwardGotoEdgesReachAFixedPointBeforeProofChecking)
+	{
+		CheckedSource accepted = Check(R"rhn(
+const u8[2] data = b"ok";
+
+u8 read() {
+    var usize index = 0usize;
+again:
+    if (index == 0usize) {
+        index = 1usize;
+        goto again;
+    }
+    return data[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.semantics.proof_complete);
+
+		CheckedSource counted = Check(R"rhn(
+const u8[4] data = b"safe";
+
+u8 read() {
+    var usize index = 0usize;
+again:
+    if (index < 3usize) {
+        index += 1usize;
+        goto again;
+    }
+    return data[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(counted.semantics.diagnostics));
+		EXPECT_TRUE(counted.semantics.proof_complete);
+
+		CheckedSource rejected = Check(R"rhn(
+const u8[1] data = b"x";
+
+u8 read_bad() {
+    var usize index = 0usize;
+    var bool repeat = true;
+again:
+    if (repeat) {
+        index = 1usize;
+        repeat = false;
+        goto again;
+    }
+    return data[index];
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(rejected.semantics, "cannot establish that this index is in bounds")
+		);
 	}
 
 	TEST(RheniumSemantics, DistinguishesShadowedVariablesByAstIdentity)

@@ -191,9 +191,12 @@ requires value < usize.max
     return value;
 }
 extern void sink(noalias const u8[] input, out usize written);
+extern usize constrained(usize value)
+requires value > 0usize;
+requires value < usize.max;
 )rhn");
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
-		ASSERT_EQ(parsed.result.module->declarations.size(), 2u);
+		ASSERT_EQ(parsed.result.module->declarations.size(), 3u);
 		const FunctionDecl& bounded = *parsed.result.module->declarations[0]->function;
 		EXPECT_TRUE(bounded.is_export);
 		EXPECT_TRUE(bounded.is_inline);
@@ -204,6 +207,9 @@ extern void sink(noalias const u8[] input, out usize written);
 		EXPECT_EQ(sink.body, nullptr);
 		EXPECT_TRUE(sink.parameters[0].noalias);
 		EXPECT_TRUE(sink.parameters[1].out);
+		const FunctionDecl& constrained = *parsed.result.module->declarations[2]->function;
+		EXPECT_TRUE(constrained.is_extern);
+		EXPECT_EQ(constrained.contracts.size(), 2u);
 	}
 
 	TEST(RheniumParser, ParsesEveryAugmentedAssignmentOperator)

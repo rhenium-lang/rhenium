@@ -263,9 +263,14 @@ requires destination.len >= encoded_len(source.len)
 }
 ```
 
-The promise is made by the caller for the dynamic extent of the call. Violating
-it is invalid, even if the unoptimized program appears to work. The compiler
-does not infer `noalias` from ownership rules.
+The promise is made by the caller for the dynamic extent of the call. Every
+safe-language call proves the annotated argument disjoint from the other
+memory arguments using resolved storage origins. Distinct local owners,
+distinct globals, and disjointness inherited from an enclosing `noalias`
+parameter are accepted; repeated or unknown borrowed origins are compile
+errors. This is local origin analysis, not an ownership or borrow discipline.
+An `export` or `extern` declaration is the explicit foreign ABI boundary, and
+its non-Rhenium caller must honor the promise.
 
 `out` passes a mutable result location:
 
@@ -277,7 +282,11 @@ ParseError parse_decimal(const u8[] input, out u32 value) {
 ```
 
 At the native ABI this is a pointer parameter. A call must supply a mutable
-lvalue. `out` does not allocate and does not imply ownership.
+lvalue, and each `out` destination must be proved disjoint from every other
+memory argument. This local rule is required because the callee may assign the
+destination before using a fact reached through another formal; it is not a
+general borrow discipline. Distinctness propagates when enclosing `out`
+parameters are forwarded. `out` does not allocate or imply ownership.
 
 ## 7. Variables and constants
 
@@ -371,12 +380,11 @@ declarations following the target in the ordinary way. If a backward or
 outward jump ends a runtime-array lifetime, LLVM lowering releases that array
 before branching.
 
-Every targeted label is a prover join. The current verifier deliberately drops
-local facts and facts for any parameter assigned anywhere in the function. It
-retains entry domains and contracts only for parameters that remain unchanged.
-This is conservative: safe code may need restructuring, but a backward or
-alternate incoming jump can never reuse a stale bounds fact from lexical
-fallthrough.
+Every targeted label is a prover join keyed by the resolved label declaration.
+The verifier joins all fallthrough and `goto` predecessors and iterates
+backward edges to a fixed point before checking obligations. Delayed widening
+ensures convergence; exhausting the proof budget drops every path-specific
+fact at every target and therefore fails closed.
 
 ```rhenium
 for (u8 byte in input) {
@@ -578,11 +586,12 @@ dynamic formatting model. Formatting arguments and placeholders are outside
 the current standard-library surface. See
 [Hosted standard I/O](standard_library.md).
 
-Invalid `noalias` promises and violations across an explicitly unsafe/foreign
-boundary are outside safe-language semantics. Escaped dead views, unproved
-out-of-bounds accesses, raw-pointer accesses without an approved boundary, and
-all other unresolved safe-language obligations prevent LLVM emission. The
-compiler does not silently insert a bounds check or emit an unchecked GEP.
+Foreign callers that violate exported `noalias` or `out`-disjointness promises
+are outside safe-language semantics; Rhenium-to-Rhenium calls are checked.
+Escaped dead views, unproved out-of-bounds accesses, raw-pointer accesses
+without an approved boundary, and all other unresolved safe-language
+obligations prevent LLVM emission. The compiler does not silently insert a
+bounds check or emit an unchecked GEP.
 
 ## 15. Supported surface and deliberate restrictions
 

@@ -166,6 +166,122 @@ extern void bad_array(u8[4] bytes);
 		EXPECT_TRUE(HasMessage(checked, "by-value array parameters"));
 	}
 
+	TEST(RheniumTypeChecker, ProvesRequiredDisjointnessAtEverySafeLanguageCallSite)
+	{
+		Checked accepted = TypeCheck(R"rhn(
+void separate(noalias const u8[] source, noalias u8[] destination) {}
+
+void distinct_locals() {
+    const u8[1] source = b"x";
+    var u8[1] destination;
+    separate(source, destination);
+}
+
+void forward(noalias const u8[] source, noalias u8[] destination) {
+    separate(source, destination);
+}
+
+void write_pair(out u8 first, out u8 second) {
+    first = 1u8;
+    second = 2u8;
+}
+
+void distinct_out_locals() {
+    var u8 first = 0u8;
+    var u8 second = 0u8;
+    write_pair(first, second);
+}
+
+void forward_out(out u8 first, out u8 second) {
+    write_pair(first, second);
+}
+
+void write_with_view(out u8 value, u8[] bytes) {}
+
+void distinct_out_and_view() {
+    var u8 value = 0u8;
+    var u8[1] bytes;
+    write_with_view(value, bytes);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
+
+		Checked rejected = TypeCheck(R"rhn(
+void separate(noalias const u8[] source, noalias u8[] destination) {}
+
+void same_local() {
+    var u8[1] bytes;
+    separate(bytes, bytes);
+}
+
+void possibly_overlapping(const u8[] source, u8[] destination) {
+    separate(source, destination);
+}
+
+void write_pair(out u8 first, out u8 second) {}
+
+void same_out_local() {
+    var u8 value = 0u8;
+    write_pair(value, value);
+}
+
+void write_with_view(out u8 value, u8[] bytes) {}
+
+void out_aliases_view() {
+    var u8[1] bytes;
+    write_with_view(bytes[0usize], bytes);
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected, "cannot prove `noalias` arguments 1 and 2"));
+		EXPECT_TRUE(HasMessage(rejected, "cannot prove `out` arguments 1 and 2"));
+	}
+
+	TEST(RheniumTypeChecker, RequiresContractsAndExternContractsToBePureAndTyped)
+	{
+		Checked accepted = TypeCheck(R"rhn(
+bool below_ten(u32 value) {
+    return value < 10u32;
+}
+
+u32 bounded(u32 value)
+requires below_ten(value)
+{
+    return value;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
+
+		Checked rejected = TypeCheck(R"rhn(
+extern bool external_predicate();
+extern bool malformed_contract(u32 value) requires unknown < value;
+
+bool mutate(out u32 value) {
+    value = 0u32;
+    return true;
+}
+
+bool transitively_mutate(u32 value) {
+    return mutate(value);
+}
+
+bool unproved_totality(u32 value) {
+    while (value > 0u32) {
+        value -= 1u32;
+    }
+    return true;
+}
+
+u32 from_external(u32 value) requires external_predicate() { return value; }
+u32 from_out(u32 value) requires mutate(value) { return value; }
+u32 from_transitive_effect(u32 value) requires transitively_mutate(value) { return value; }
+u32 from_unproved_totality(u32 value) requires unproved_totality(value) { return value; }
+u32 from_io(u32 value) requires write_stdout(b"x") >= 0isize { return value; }
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected, "unknown name `unknown`"));
+		EXPECT_TRUE(HasMessage(rejected, "must call only pure, defined functions"));
+		EXPECT_TRUE(HasMessage(rejected, "`requires` expressions must be pure"));
+	}
+
 	TEST(RheniumTypeChecker, ChecksLoopControlAndFunctionTermination)
 	{
 		Checked checked = TypeCheck(R"rhn(i32 missing(bool condition) {

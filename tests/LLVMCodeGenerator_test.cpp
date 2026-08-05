@@ -110,6 +110,12 @@ requires input.len > 0
     return input[0usize];
 }
 
+export u8 exported_first(noalias const u8[] input)
+requires input.len > 0
+{
+    return input[0usize];
+}
+
 const u8[3] data = b"abc";
 
 i32 main() {
@@ -125,9 +131,14 @@ i32 main() {
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(
-			generated.llvm_ir.find("define i8 @first(ptr noalias readonly"),
+			generated.llvm_ir.find("define internal i8 @first(ptr noalias readonly"),
 			std::string::npos
 		);
+		EXPECT_NE(
+			generated.llvm_ir.find("define i8 @exported_first(ptr noalias readonly"),
+			std::string::npos
+		);
+		EXPECT_EQ(generated.llvm_ir.find("define internal i8 @exported_first"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("i64 %input.len"), std::string::npos);
 		EXPECT_EQ(generated.llvm_ir.find("icmp"), std::string::npos)
 			<< "requires clauses are proof facts, not runtime checks";

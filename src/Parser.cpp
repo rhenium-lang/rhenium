@@ -321,17 +321,27 @@ namespace Rhenium
 			while (Match(TokenKind::Comma) && !Check(TokenKind::RightParen));
 		}
 		Expect(TokenKind::RightParen, "expected `)` after function parameters");
+		bool extern_terminator_consumed = false;
 		while (Match(TokenKind::KwRequires))
 		{
 			function->contracts.push_back(ParseExpression());
-			Match(TokenKind::Semicolon);
+			const bool semicolon = Match(TokenKind::Semicolon);
+			if (is_extern && semicolon && !Check(TokenKind::KwRequires))
+			{
+				extern_terminator_consumed = true;
+				break;
+			}
 		}
 
 		if (is_extern)
 		{
-			std::optional<Token> end =
-				Expect(TokenKind::Semicolon, "expected `;` after extern function declaration");
-			function->span = SourceSpan::Join(begin, end ? end->span : Previous().span);
+			std::optional<Token> end = extern_terminator_consumed
+			                             ? std::optional<Token>(Previous())
+			                             : Expect(
+											   TokenKind::Semicolon,
+											   "expected `;` after extern function declaration"
+										   );
+			function->span           = SourceSpan::Join(begin, end ? end->span : Previous().span);
 		}
 		else
 		{

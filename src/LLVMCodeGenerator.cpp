@@ -511,6 +511,8 @@ namespace Rhenium
 						function.name.c_str(),
 						function_type
 					);
+					if (!function.is_export && !function.is_extern && function.name != "main")
+						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
 					m_functions.emplace(function.name, value);
 					m_function_types.emplace(function.name, function_type);
 					unsigned llvm_index = 0;

@@ -1,16 +1,16 @@
 # Prover audit and target architecture
 
-Status: design plan based on the Rhenium 0.2 implementation audited on
-2026-08-05.
+Status: Phase 0 soundness closure implemented and audited on 2026-08-05;
+Phases 1 through 6 remain the forward architecture plan.
 
 ## Executive assessment
 
-The current `Prover` is a typed-term relational interval checker over the AST.
-It is useful for bounds, nonzero-divisor, shift-width, `requires`, and
-structured scalar helper-result obligations, but it is not yet a theorem
-prover or a complete CFG analysis. The confirmed stale-fact defects in its AST
-walk now fail closed; `noalias` and contract purity remain explicit
-trust-boundary gaps described below.
+The current `Prover` is a typed-term relational interval checker over the AST
+with explicit proof states for control-flow edges and an internal place/region
+effect representation. It is useful for bounds, nonzero-divisor, shift-width,
+`requires`, and structured scalar helper-result obligations, but it is not yet
+a theorem prover or a full SSA verification IR. The confirmed stale-fact,
+contract-purity, and safe-call `noalias` defects now fail closed.
 
 Soundness repairs must precede more ambitious inference. A powerful solver
 cannot compensate for a control-flow model that omits a control-flow or write
@@ -85,11 +85,13 @@ preconditions. A lexical
 obligations; division-by-zero, shift-count, bounds, and memory obligations stay
 active. The type checker rejects every actual function call in that region.
 
-Branches copy the complete fact state and join selected maps. Loops forget
-declaration identities found by a syntactic assignment-and-`out`-call scan,
+Branches carry and join complete edge states. Loops lower resolved assignments
+and calls to place/region effects, forget affected declaration identities,
 assume an optional user invariant, and analyze one arbitrary body iteration.
-The condition is assumed false after a loop only when no `break` can provide
-an alternate exit.
+Normal condition-false, `break`, and `continue` states remain distinct until
+their proper joins. Labels are keyed by resolved label AST identity; `goto`
+edges are iterated to a fixed point with delayed widening and a fail-closed
+budget fallback.
 
 Runtime-sized local arrays now carry a captured length interval. The prover
 checks their byte-size multiplication, and the LLVM backend gives them
@@ -111,9 +113,9 @@ search. It cannot represent facts such as:
 ## Soundness and trust-boundary audit
 
 The original audit found four concrete control-flow/effect defects. All four
-now have conservative repairs and rejecting regression tests. The eventual CFG
-verification IR is still required to recover precision and replace syntax
-walks, but none of these confirmed stale-fact paths is accepted today.
+now have explicit edge/effect repairs and rejecting regression tests. The
+eventual CFG/SSA verification IR is still required for scale and stronger
+inference, but none of these confirmed stale-fact paths is accepted today.
 
 ### Resolved: loop exit through `break`
 
@@ -129,11 +131,11 @@ u8 bad(const u8[] input, usize position) {
 }
 ```
 
-The access is now rejected. The interim AST prover detects `break` edges for
-the current loop and conservatively withholds the negated condition from the
-merged post-loop state. A `break` in a nested loop does not suppress the outer
-loop's normal-exit fact. The verification IR still needs distinct exit states
-to recover precision when both normal and `break` exits exist.
+The access is now rejected. The prover records each `break` state for its
+innermost loop, keeps it separate from the condition-false state, and joins
+only the actual exits. A `break` in a nested loop does not affect the outer
+loop. This also preserves facts that genuinely hold on both normal and
+explicit exits.
 
 ### Resolved: effects in short-circuit and conditional expressions
 
@@ -152,12 +154,11 @@ requires input.len > 0usize
 }
 ```
 
-The prover now scans both conditional values and the conditional side of
-short-circuit expressions for declared `out` writes, then invalidates every
-dependent fact in the continuation. This is conservative because it also
-forgets the value on a bypass path, but the stale `position == 0` fact can no
-longer prove the access after `mutate`. The future CFG joins the bypass and
-evaluated edges precisely.
+The prover now evaluates the bypass and evaluated states separately. Only an
+actually selected short-circuit or conditional arm contributes effects, and
+the continuation receives the join of the reaching states. An `out` write is
+a resolved place effect, so the stale `position == 0` fact cannot survive a
+path that calls `mutate`.
 
 ### Resolved: incomplete loop write set
 
@@ -180,41 +181,42 @@ requires input.len > 0usize
 ```
 
 The second condition evaluation may index with an arbitrary value, and this
-program is now rejected. The interim scan recursively recognizes scalar names
-passed to declared `out` parameters in both the condition and body, and
-invalidates dependent interval and length facts before analyzing an arbitrary
-iteration and after loop exit. The verification IR should eventually replace
-this syntax walk with precise place/region effects.
+program is now rejected. Calls and stores lower to typed effects: scalar `out`
+arguments write a resolved place, indexed stores and writable slice/pointer
+arguments write a region, hosted I/O is observable, and an unresolved
+destination is an unknown write. Loop invalidation consumes those effect
+records rather than recognizing particular source spellings.
 
 ### Resolved: `continue` back edges
 
-Every `continue` now checks the invariant of its own innermost loop using the
-facts on that exact path. A failed check is a proof error, so a program cannot
-violate an invariant and then reuse it at the next header. An inner-loop
-`continue` does not spuriously check an outer invariant. The CFG still needs to
-join each valid continue state with the ordinary latch to infer invariants and
-postconditions precisely.
+Every `continue` records the facts on that exact edge and checks the invariant
+of its own innermost loop. A C-style loop joins those states before executing
+the iteration clause; a `while` checks them as direct header backedges. An
+inner-loop `continue` does not spuriously check an outer invariant.
 
-The next two items are broader specification/trust-boundary gaps. They are
-documented limitations today, but must become checked obligations or explicit
-unsafe boundaries before the safe subset can make a closed memory-safety claim.
+### Resolved for the current subset: alias promises
 
-### Trusted alias promises
+Every safe-language call proves each `noalias` memory argument disjoint from
+the other memory arguments. The current origin domain proves distinct local
+owners, distinct globals, and non-overlap propagated from an enclosing
+`noalias` parameter; unknown views and repeated origins are rejected before
+LLVM. Every `out` destination is likewise proved disjoint from every other
+memory argument, with the fact propagated through enclosing `out` formals.
+Non-exported functions have internal linkage. An `export` or `extern`
+declaration is the explicit foreign ABI boundary whose non-Rhenium caller must
+honor the published contract. General sub-slice offset/extent proofs remain a
+Phase 5 extension because sub-slice construction is not in the accepted safe
+subset.
 
-`noalias` is currently emitted as an LLVM optimization promise without a
-call-site disjointness proof. This matches the documented unsafe promise, but
-it means the safe-language memory guarantee depends on programmer discipline.
-The target safe subset should prove non-overlap from origins, offsets, and
-lengths. Unprovable foreign/raw-pointer cases should require an explicit unsafe
-boundary.
+### Resolved: contract definedness and purity
 
-### Partially resolved: contract definedness; effects remain
-
-The prover now checks indexing, arithmetic overflow, conversions, division,
-and shifts in a `requires` expression before assuming it. Short-circuit paths
-are respected. Contracts still have no enforced purity/effect restriction,
-however. A pure specification expression class and checked specification-call
-summaries remain necessary because contracts emit no runtime evaluation.
+The prover checks indexing, arithmetic overflow, conversions, division, and
+shifts in every `requires` expression before assuming it, including contracts
+on uncalled `extern` declarations. Short-circuit paths are respected. The type
+checker permits calls in contracts only to defined, transitively pure helpers;
+external calls, hosted I/O, recursion or loop/jump control flow without a
+totality proof, caller-visible writes, runtime allocation, and memory stores
+are rejected.
 
 ## Completeness and scalability gaps
 
@@ -240,15 +242,13 @@ summaries remain necessary because contracts emit no runtime evaluation.
 - The AST recursion is not a complete control-flow graph.
 - Loops have no fixed-point computation, widening/narrowing, or invariant
   synthesis.
-- `break` exits are conservative but lose precision when normal and explicit
-  exits coexist; `continue` invariants and conditional writes are soundly
-  checked but their edge states are not joined precisely.
-- Targeted labels are conservative joins that discard local/mutable facts;
-  arbitrary `goto` predecessors need CFG fixed-point analysis for precision.
+- Control-flow states are still attached to the recursive AST walk rather than
+  stored as compact basic blocks and SSA values.
+- Backward `goto` edges use delayed interval widening and then a conservative
+  all-target fallback when the proof budget is exhausted; narrowing is not yet
+  implemented.
 - A `match` with multiple live arms drops the entire fact state rather than
   joining it and does not accumulate exclusions from earlier patterns.
-- Ternary and short-circuit writes are conservatively invalidated rather than
-  merged with bypass-edge facts.
 - Unreachable states are not represented explicitly.
 
 ### Names and expressions
@@ -280,7 +280,8 @@ summaries remain necessary because contracts emit no runtime evaluation.
   a `min`-specific AST rule.
 - Inferred summaries are not cached or represented as reusable symbolic
   formulas, so repeated call sites repeat the AST abstract interpretation.
-- There is no effect, frame, alias, or modified-region summary.
+- There are local place/region effect records, but no cached interprocedural
+  frame or modified-region summary.
 - There is no call-graph SCC analysis for recursion or mutually recursive
   summaries.
 
@@ -295,9 +296,10 @@ summaries remain necessary because contracts emit no runtime evaluation.
   writes are all non-increasing.
 - Failure reports the unmet obligation but no counterexample, relevant path,
   derived fact chain, or smallest missing precondition.
-- Regression tests cover the resolved defects and checked/wrapping arithmetic,
-  but the remaining control-flow soundness defects need rejecting tests before
-  they are repaired.
+- Regression tests cover every audited control-flow/effect defect,
+  checked/wrapping arithmetic, contract safety, and call-site disjointness.
+  Any newly found soundness defect must gain a rejecting regression before its
+  repair.
 
 ## Source-language policy
 
@@ -341,13 +343,12 @@ abstract-interpretation fixed-point discovery rather than a special loop walk.
 
 ### Explicit jumps are joins
 
-`goto` introduces no proof fact. Every referenced label is an alternate-entry
-join. The interim AST prover safely resets local facts and facts for parameters
-assigned anywhere in the function, while retaining entry contracts for
-unchanged parameters. This handles both forward and backward jumps without
-reusing lexical fallthrough facts. The target CFG prover should instead join
-all predecessor states and iterate backward edges to a fixed point, recovering
-precision without weakening safety.
+`goto` introduces no proof fact. Every reference is resolved to a label AST
+identity. The prover joins fallthrough and all explicit predecessor states;
+backward edges iterate to a fixed point with delayed widening. If the fixed
+point budget is exhausted, every label target is analyzed as reachable with no
+path-specific facts. The target verification IR retains this behavior with
+compact basic blocks and SSA values.
 
 ### Checked arithmetic is the default
 
@@ -625,25 +626,22 @@ Key acceptance programs are:
 
 ## Delivery sequence
 
-### Phase 0: close soundness holes
+### Phase 0: close soundness holes — complete
 
-- Introduce explicit control-flow edge states, at least as an interim internal
-  CFG.
-- Preserve separate `break` exit semantics. The interim AST implementation is
-  sound but deliberately drops the normal-exit condition when a loop can
-  `break`; the CFG will recover a precise join.
-- Replace the interim conservative handling of `continue`, `goto`, `&&`, `||`,
-  and `?:` with explicit edge states and joins.
-- Replace the interim call-aware assigned-name scan with IR-level place and
-  region effects.
-- Retain the implemented contract-definedness checks and require contracts to
-  be pure.
-- Add the audit regressions before enabling more source features.
-- Either prove `noalias` calls or classify the promise as an explicit unsafe
-  boundary in the type system.
+- Explicit edge states cover branches, normal loop exits, `break`, `continue`,
+  resolved `goto`, short-circuit operators, and conditional expressions.
+- Calls and stores lower to internal place/region effect records; proof facts
+  are invalidated by resolved declaration identity.
+- Contract operations are proved defined and contract calls are transitively
+  pure.
+- Safe-language `noalias` call sites and `out` destinations prove disjoint
+  origins; `export`/`extern` is the documented foreign ABI boundary.
+- Rejecting and precision regressions cover every audited path.
 
-Exit criterion: no known accepted program can violate a discharged memory
-safety obligation.
+Exit criterion met for the currently accepted safe subset: no known accepted
+program can violate a discharged memory-safety obligation. Raw pointers,
+general local views, and other operations whose provenance/lifetime proof is
+not implemented remain rejected before LLVM.
 
 ### Phase 1: verification IR and parity
 
@@ -685,10 +683,11 @@ safety obligation.
 ### Phase 5: memory and alias proofs
 
 - Add regions, provenance, memory SSA, slice subranges, local escape proofs,
-  and checked `noalias` obligations.
+  and offset/extent-aware `noalias` obligations beyond whole-object origins.
 - Add target frame summaries, bounded automatic-array stack promotion, stack
   probing requirements, and recursion-depth/resource contracts.
-- Define the explicit unsafe/foreign boundary for facts that cannot be proved.
+- Extend the existing `extern`/`export` boundary with an explicit unsafe
+  boundary for raw-memory facts that cannot be proved.
 
 ### Phase 6: theorem-prover layer
 

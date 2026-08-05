@@ -250,65 +250,212 @@ namespace Rhenium
 			return false;
 		}
 
-		void CollectWrittenSymbols(
-			const Expr*               expression,
-			const SemanticModel&      model,
-			std::vector<const void*>& symbols
-		)
+		bool ContainsGoto(const Stmt* statement)
 		{
-			if (expression == nullptr)
-				return;
-			if (expression->kind == Expr::Kind::Call && expression->first
-			    && expression->first->kind == Expr::Kind::Name)
-			{
-				const auto function = model.functions.find(expression->first->text);
-				if (function != model.functions.end())
-					for (std::size_t index = 0; index < function->second.parameters.size()
-					                            && index < expression->arguments.size();
-					     ++index)
-						if (function->second.parameters[index].out
-						    && expression->arguments[index]->kind == Expr::Kind::Name)
-							if (const ExpressionInfo* argument =
-							        model.Get(expression->arguments[index].get());
-							    argument && argument->symbol)
-								symbols.push_back(argument->symbol);
-			}
-			CollectWrittenSymbols(expression->first.get(), model, symbols);
-			CollectWrittenSymbols(expression->second.get(), model, symbols);
-			CollectWrittenSymbols(expression->third.get(), model, symbols);
-			for (const auto& argument: expression->arguments)
-				CollectWrittenSymbols(argument.get(), model, symbols);
+			if (!statement)
+				return false;
+			if (statement->kind == Stmt::Kind::Goto)
+				return true;
+			for (const auto& child: statement->statements)
+				if (ContainsGoto(child.get()))
+					return true;
+			for (const auto& arm: statement->arms)
+				if (ContainsGoto(arm.get()))
+					return true;
+			return ContainsGoto(statement->initializer.get())
+			    || ContainsGoto(statement->iteration.get())
+			    || ContainsGoto(statement->then_branch.get())
+			    || ContainsGoto(statement->else_branch.get());
 		}
 
-		void CollectAssignedSymbols(
-			const Stmt*               statement,
-			std::vector<const void*>& symbols,
-			const SemanticModel&      model
+		enum class EffectKind : std::uint8_t
+		{
+			ReadRegion,
+			WritePlace,
+			WriteRegion,
+			Observable,
+			UnknownWrite,
+		};
+
+		struct Effect
+		{
+			EffectKind  kind;
+			const void* root;
+
+			bool operator==(const Effect& other) const
+			{
+				return kind == other.kind && root == other.root;
+			}
+		};
+
+		struct EffectSummary
+		{
+			std::vector<Effect> effects;
+
+			void Add(EffectKind kind, const void* root = nullptr)
+			{
+				const Effect effect{kind, root};
+				if (std::find(effects.begin(), effects.end(), effect) == effects.end())
+					effects.push_back(effect);
+			}
+
+			bool WritesPlace(const void* symbol) const
+			{
+				return symbol != nullptr
+				    && std::find(
+						   effects.begin(),
+						   effects.end(),
+						   Effect{EffectKind::WritePlace, symbol}
+					   ) != effects.end();
+			}
+
+			void AppendWrittenPlaces(std::vector<const void*>& symbols) const
+			{
+				for (const Effect& effect: effects)
+					if (effect.kind == EffectKind::WritePlace && effect.root
+					    && std::find(symbols.begin(), symbols.end(), effect.root) == symbols.end())
+						symbols.push_back(effect.root);
+			}
+		};
+
+		const Expr* RegionBase(const Expr* expression)
+		{
+			if (!expression)
+				return nullptr;
+			if (expression->kind == Expr::Kind::Name)
+				return expression;
+			if ((expression->kind == Expr::Kind::Index || expression->kind == Expr::Kind::Member)
+			    && expression->first)
+				return RegionBase(expression->first.get());
+			return nullptr;
+		}
+
+		const void* RegionRoot(const Expr* expression, const SemanticModel& model)
+		{
+			const Expr*           base = RegionBase(expression);
+			const ExpressionInfo* info = model.Get(base);
+			return info ? info->symbol : nullptr;
+		}
+
+		const FunctionSymbol* ResolvedFunctionSymbol(const Expr* call, const SemanticModel& model)
+		{
+			if (!call || call->kind != Expr::Kind::Call)
+				return nullptr;
+			const ExpressionInfo* info = model.Get(call);
+			const auto*           declaration =
+                info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
+			if (!declaration)
+				return nullptr;
+			const auto function = model.functions.find(declaration->name);
+			return function != model.functions.end() && function->second.declaration == declaration
+			         ? &function->second
+			         : nullptr;
+		}
+
+		void CollectExpressionEffects(
+			const Expr*          expression,
+			const SemanticModel& model,
+			EffectSummary&       summary,
+			bool                 recursive = true
 		)
 		{
-			if (statement == nullptr)
+			if (!expression)
 				return;
-			if (statement->kind == Stmt::Kind::Assignment && statement->condition
-			    && statement->condition->kind == Expr::Kind::Name)
+
+			if (recursive)
 			{
-				if (const ExpressionInfo* target = model.Get(statement->condition.get());
-				    target && target->symbol)
-					symbols.push_back(target->symbol);
+				CollectExpressionEffects(expression->first.get(), model, summary);
+				CollectExpressionEffects(expression->second.get(), model, summary);
+				CollectExpressionEffects(expression->third.get(), model, summary);
+				for (const auto& argument: expression->arguments)
+					CollectExpressionEffects(argument.get(), model, summary);
 			}
-			CollectWrittenSymbols(statement->expression.get(), model, symbols);
-			CollectWrittenSymbols(statement->condition.get(), model, symbols);
-			CollectWrittenSymbols(statement->invariant.get(), model, symbols);
-			CollectWrittenSymbols(statement->array_extent.get(), model, symbols);
+
+			if (expression->kind != Expr::Kind::Call || !expression->first
+			    || expression->first->kind != Expr::Kind::Name)
+				return;
+
+			const std::string& name = expression->first->text;
+			if (IsIntegerTypeName(name) || name == "bool" || model.enums.count(name) != 0)
+				return;
+			if (IsHostedIOFunction(name))
+			{
+				if (!expression->arguments.empty())
+					summary.Add(
+						EffectKind::ReadRegion,
+						RegionRoot(expression->arguments.front().get(), model)
+					);
+				summary.Add(EffectKind::Observable);
+				return;
+			}
+
+			const FunctionSymbol* function = ResolvedFunctionSymbol(expression, model);
+			if (!function)
+			{
+				summary.Add(EffectKind::UnknownWrite);
+				return;
+			}
+			for (std::size_t index = 0;
+			     index < function->parameters.size() && index < expression->arguments.size();
+			     ++index)
+			{
+				const ParameterSymbol& parameter = function->parameters[index];
+				const Expr*            argument  = expression->arguments[index].get();
+				const void*            root      = RegionRoot(argument, model);
+				if (parameter.out)
+				{
+					if (argument->kind == Expr::Kind::Name && root)
+						summary.Add(EffectKind::WritePlace, root);
+					else if (root)
+						summary.Add(EffectKind::WriteRegion, root);
+					else
+						summary.Add(EffectKind::UnknownWrite);
+				}
+				if (parameter.type.kind != Type::Kind::Slice
+				    && parameter.type.kind != Type::Kind::Pointer)
+					continue;
+				if (parameter.type.is_const)
+					summary.Add(EffectKind::ReadRegion, root);
+				else if (root)
+					summary.Add(EffectKind::WriteRegion, root);
+				else
+					summary.Add(EffectKind::UnknownWrite);
+			}
+		}
+
+		void CollectStatementEffects(
+			const Stmt*          statement,
+			const SemanticModel& model,
+			EffectSummary&       summary
+		)
+		{
+			if (!statement)
+				return;
+			if (statement->kind == Stmt::Kind::Assignment && statement->condition)
+			{
+				const Expr* target = statement->condition.get();
+				const void* root   = RegionRoot(target, model);
+				if (target->kind == Expr::Kind::Name && root)
+					summary.Add(EffectKind::WritePlace, root);
+				else if (root)
+					summary.Add(EffectKind::WriteRegion, root);
+				else
+					summary.Add(EffectKind::UnknownWrite);
+			}
+			CollectExpressionEffects(statement->expression.get(), model, summary);
+			CollectExpressionEffects(statement->condition.get(), model, summary);
+			CollectExpressionEffects(statement->invariant.get(), model, summary);
+			CollectExpressionEffects(statement->array_extent.get(), model, summary);
 			for (const auto& pattern: statement->patterns)
-				CollectWrittenSymbols(pattern.get(), model, symbols);
+				CollectExpressionEffects(pattern.get(), model, summary);
 			for (const auto& child: statement->statements)
-				CollectAssignedSymbols(child.get(), symbols, model);
+				CollectStatementEffects(child.get(), model, summary);
 			for (const auto& arm: statement->arms)
-				CollectAssignedSymbols(arm.get(), symbols, model);
-			CollectAssignedSymbols(statement->initializer.get(), symbols, model);
-			CollectAssignedSymbols(statement->iteration.get(), symbols, model);
-			CollectAssignedSymbols(statement->then_branch.get(), symbols, model);
-			CollectAssignedSymbols(statement->else_branch.get(), symbols, model);
+				CollectStatementEffects(arm.get(), model, summary);
+			CollectStatementEffects(statement->initializer.get(), model, summary);
+			CollectStatementEffects(statement->iteration.get(), model, summary);
+			CollectStatementEffects(statement->then_branch.get(), model, summary);
+			CollectStatementEffects(statement->else_branch.get(), model, summary);
 		}
 
 		enum class MonotonicWrite
@@ -339,34 +486,15 @@ namespace Rhenium
 			return info && info->symbol == symbol;
 		}
 
-		bool ExpressionWritesSymbol(
+		bool ExpressionWritesPlace(
 			const Expr*          expression,
 			const void*          symbol,
 			const SemanticModel& model
 		)
 		{
-			if (!expression)
-				return false;
-			if (expression->kind == Expr::Kind::Call && expression->first
-			    && expression->first->kind == Expr::Kind::Name)
-			{
-				const auto function = model.functions.find(expression->first->text);
-				if (function != model.functions.end())
-					for (std::size_t index = 0; index < function->second.parameters.size()
-					                            && index < expression->arguments.size();
-					     ++index)
-						if (function->second.parameters[index].out
-						    && IsResolvedSymbol(expression->arguments[index].get(), symbol, model))
-							return true;
-			}
-			if (ExpressionWritesSymbol(expression->first.get(), symbol, model)
-			    || ExpressionWritesSymbol(expression->second.get(), symbol, model)
-			    || ExpressionWritesSymbol(expression->third.get(), symbol, model))
-				return true;
-			for (const auto& argument: expression->arguments)
-				if (ExpressionWritesSymbol(argument.get(), symbol, model))
-					return true;
-			return false;
+			EffectSummary effects;
+			CollectExpressionEffects(expression, model, effects);
+			return effects.WritesPlace(symbol);
 		}
 
 		MonotonicWrite AnalyzeNonIncreasingWrites(
@@ -387,10 +515,10 @@ namespace Rhenium
 				);
 
 			MonotonicWrite result = MonotonicWrite::None;
-			if (ExpressionWritesSymbol(statement->expression.get(), symbol, model)
-			    || ExpressionWritesSymbol(statement->condition.get(), symbol, model)
-			    || ExpressionWritesSymbol(statement->invariant.get(), symbol, model)
-			    || ExpressionWritesSymbol(statement->array_extent.get(), symbol, model))
+			if (ExpressionWritesPlace(statement->expression.get(), symbol, model)
+			    || ExpressionWritesPlace(statement->condition.get(), symbol, model)
+			    || ExpressionWritesPlace(statement->invariant.get(), symbol, model)
+			    || ExpressionWritesPlace(statement->array_extent.get(), symbol, model))
 				return MonotonicWrite::Unknown;
 
 			if (statement->kind == Stmt::Kind::Assignment
@@ -419,7 +547,7 @@ namespace Rhenium
 			}
 
 			for (const auto& pattern: statement->patterns)
-				if (ExpressionWritesSymbol(pattern.get(), symbol, model))
+				if (ExpressionWritesPlace(pattern.get(), symbol, model))
 					return MonotonicWrite::Unknown;
 			for (const auto& child: statement->statements)
 				result = CombineWrites(
@@ -447,68 +575,6 @@ namespace Rhenium
 				result,
 				AnalyzeNonIncreasingWrites(statement->else_branch.get(), symbol, model, wrapping)
 			);
-		}
-
-		bool ContainsBreakForCurrentLoop(const Stmt* statement)
-		{
-			if (statement == nullptr)
-				return false;
-			if (statement->kind == Stmt::Kind::Break)
-				return true;
-			if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::RangeFor
-			    || statement->kind == Stmt::Kind::CFor)
-				return false;
-			for (const auto& child: statement->statements)
-				if (ContainsBreakForCurrentLoop(child.get()))
-					return true;
-			for (const auto& arm: statement->arms)
-				if (ContainsBreakForCurrentLoop(arm.get()))
-					return true;
-			return ContainsBreakForCurrentLoop(statement->initializer.get())
-			    || ContainsBreakForCurrentLoop(statement->iteration.get())
-			    || ContainsBreakForCurrentLoop(statement->then_branch.get())
-			    || ContainsBreakForCurrentLoop(statement->else_branch.get());
-		}
-
-		bool ContainsContinueForCurrentLoop(const Stmt* statement)
-		{
-			if (!statement)
-				return false;
-			if (statement->kind == Stmt::Kind::Continue)
-				return true;
-			if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::RangeFor
-			    || statement->kind == Stmt::Kind::CFor)
-				return false;
-			for (const auto& child: statement->statements)
-				if (ContainsContinueForCurrentLoop(child.get()))
-					return true;
-			for (const auto& arm: statement->arms)
-				if (ContainsContinueForCurrentLoop(arm.get()))
-					return true;
-			return ContainsContinueForCurrentLoop(statement->initializer.get())
-			    || ContainsContinueForCurrentLoop(statement->iteration.get())
-			    || ContainsContinueForCurrentLoop(statement->then_branch.get())
-			    || ContainsContinueForCurrentLoop(statement->else_branch.get());
-		}
-
-		void CollectGotoTargets(const Stmt* statement, std::vector<std::string_view>& targets)
-		{
-			if (statement == nullptr)
-				return;
-			if (statement->kind == Stmt::Kind::Goto)
-			{
-				const std::string_view name = statement->name;
-				if (std::find(targets.begin(), targets.end(), name) == targets.end())
-					targets.push_back(name);
-			}
-			for (const auto& child: statement->statements)
-				CollectGotoTargets(child.get(), targets);
-			for (const auto& arm: statement->arms)
-				CollectGotoTargets(arm.get(), targets);
-			CollectGotoTargets(statement->initializer.get(), targets);
-			CollectGotoTargets(statement->iteration.get(), targets);
-			CollectGotoTargets(statement->then_branch.get(), targets);
-			CollectGotoTargets(statement->else_branch.get(), targets);
 		}
 
 		std::optional<std::uint64_t> AutomaticElementSizeUpperBound(const Type& type)
@@ -707,7 +773,9 @@ namespace Rhenium
 		m_current_function = nullptr;
 		m_loop_depth       = 0;
 		m_wrapping_depth   = 0;
+		m_contract_depth   = 0;
 		DeclareTopLevel(module);
+		ComputeContractPurity();
 
 		PushScope();
 		for (const auto& declaration: module.declarations)
@@ -733,8 +801,7 @@ namespace Rhenium
 
 		for (const auto& declaration: module.declarations)
 		{
-			if (declaration->kind == Decl::Kind::Function && declaration->function
-			    && !declaration->function->is_extern)
+			if (declaration->kind == Decl::Kind::Function && declaration->function)
 			{
 				CheckFunction(*declaration->function);
 			}
@@ -1059,6 +1126,97 @@ namespace Rhenium
 		}
 	}
 
+	void TypeChecker::ComputeContractPurity()
+	{
+		for (auto& [name, function]: m_model.functions)
+		{
+			(void)name;
+			ComputeContractPurity(function);
+		}
+	}
+
+	bool TypeChecker::ComputeContractPurity(FunctionSymbol& function)
+	{
+		using Purity = FunctionSymbol::ContractPurity;
+		if (function.contract_purity == Purity::Pure)
+			return true;
+		if (function.contract_purity == Purity::Impure
+		    || function.contract_purity == Purity::Checking)
+			return false;
+
+		function.contract_purity = Purity::Checking;
+		bool pure = !function.is_extern && function.declaration && function.declaration->body;
+		for (const ParameterSymbol& parameter: function.parameters)
+			if (parameter.out
+			    || ((parameter.type.kind == Type::Kind::Slice
+			         || parameter.type.kind == Type::Kind::Pointer)
+			        && !parameter.type.is_const))
+				pure = false;
+		if (pure)
+			pure = ContractStatementsArePure(function.declaration->body.get());
+		function.contract_purity = pure ? Purity::Pure : Purity::Impure;
+		return pure;
+	}
+
+	bool TypeChecker::ContractExpressionsArePure(const Expr* expression)
+	{
+		if (!expression)
+			return true;
+		if (expression->kind == Expr::Kind::Call && expression->first
+		    && expression->first->kind == Expr::Kind::Name)
+		{
+			const std::string& name = expression->first->text;
+			if (!IsIntegerTypeName(name) && name != "bool" && m_model.enums.count(name) == 0)
+			{
+				if (IsHostedIOFunction(name))
+					return false;
+				auto function = m_model.functions.find(name);
+				if (function == m_model.functions.end() || !ComputeContractPurity(function->second))
+					return false;
+			}
+		}
+		if (!ContractExpressionsArePure(expression->first.get())
+		    || !ContractExpressionsArePure(expression->second.get())
+		    || !ContractExpressionsArePure(expression->third.get()))
+			return false;
+		for (const auto& argument: expression->arguments)
+			if (!ContractExpressionsArePure(argument.get()))
+				return false;
+		return true;
+	}
+
+	bool TypeChecker::ContractStatementsArePure(const Stmt* statement)
+	{
+		if (!statement)
+			return true;
+		if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::RangeFor
+		    || statement->kind == Stmt::Kind::CFor || statement->kind == Stmt::Kind::Goto
+		    || statement->kind == Stmt::Kind::Label)
+			return false;
+		if (statement->array_extent)
+			return false;
+		if (statement->kind == Stmt::Kind::Assignment && statement->condition
+		    && statement->condition->kind != Expr::Kind::Name)
+			return false;
+		if (!ContractExpressionsArePure(statement->expression.get())
+		    || !ContractExpressionsArePure(statement->condition.get())
+		    || !ContractExpressionsArePure(statement->invariant.get()))
+			return false;
+		for (const auto& pattern: statement->patterns)
+			if (!ContractExpressionsArePure(pattern.get()))
+				return false;
+		for (const auto& child: statement->statements)
+			if (!ContractStatementsArePure(child.get()))
+				return false;
+		for (const auto& arm: statement->arms)
+			if (!ContractStatementsArePure(arm.get()))
+				return false;
+		return ContractStatementsArePure(statement->initializer.get())
+		    && ContractStatementsArePure(statement->iteration.get())
+		    && ContractStatementsArePure(statement->then_branch.get())
+		    && ContractStatementsArePure(statement->else_branch.get());
+	}
+
 	void TypeChecker::CheckFunction(const FunctionDecl& function)
 	{
 		const auto found = m_model.functions.find(function.name);
@@ -1090,8 +1248,10 @@ namespace Rhenium
 		}
 		for (const auto& contract: function.contracts)
 		{
+			++m_contract_depth;
 			const Type     bool_type = Type::Bool();
 			ExpressionInfo condition = CheckExpression(*contract, &bool_type);
+			--m_contract_depth;
 			if (condition.type != Type::Bool() && !condition.type.IsError())
 			{
 				AddError(
@@ -1116,6 +1276,7 @@ namespace Rhenium
 		PopScope();
 		m_current_function = nullptr;
 		m_wrapping_depth   = 0;
+		m_contract_depth   = 0;
 	}
 
 	void TypeChecker::CollectJumps(const Stmt& statement, bool label_allowed)
@@ -1178,6 +1339,7 @@ namespace Rhenium
 				AddError(jump->name_span, "unknown label `" + jump->name + "`");
 				continue;
 			}
+			m_model.jump_targets[jump] = target;
 			if (jump->span.begin.offset >= target->span.begin.offset
 			    || function.body->kind != Stmt::Kind::Block)
 				continue;
@@ -1983,6 +2145,13 @@ namespace Rhenium
 			);
 		if (IsHostedIOFunction(name))
 		{
+			if (m_contract_depth != 0)
+				AddError(
+					expression.span,
+					"`requires` expressions must be pure",
+					"hosted I/O cannot be used in a contract because contracts emit no runtime "
+					"evaluation"
+				);
 			const HostedIOFunction hosted_function = ClassifyHostedIOFunction(name);
 			if (expression.arguments.size() != 1)
 			{
@@ -2027,6 +2196,14 @@ namespace Rhenium
 			return result;
 		}
 		const FunctionSymbol& symbol = function->second;
+		if (m_contract_depth != 0 && symbol.contract_purity != FunctionSymbol::ContractPurity::Pure)
+			AddError(
+				expression.span,
+				"`requires` expressions must call only pure, defined functions",
+				"`" + name
+					+ "` is external, recursive, has unproved loop/jump termination, writes "
+					  "through a caller-visible parameter, or transitively calls such a function"
+			);
 		if (expression.arguments.size() != symbol.parameters.size())
 		{
 			AddError(
@@ -2067,8 +2244,107 @@ namespace Rhenium
 				);
 			}
 		}
-		result.type = symbol.return_type;
+		CheckCallDisjointness(expression, symbol);
+		result.type   = symbol.return_type;
+		result.symbol = symbol.declaration;
 		return result;
+	}
+
+	void TypeChecker::CheckCallDisjointness(const Expr& call, const FunctionSymbol& function)
+	{
+		enum class OriginKind
+		{
+			Unknown,
+			Local,
+			Borrowed,
+			Global,
+		};
+		struct Origin
+		{
+			OriginKind  kind             = OriginKind::Unknown;
+			const void* symbol           = nullptr;
+			bool        contract_noalias = false;
+			bool        contract_out     = false;
+		};
+
+		auto origin_for = [&](const Expr& argument) -> Origin
+		{
+			const Expr* base = RegionBase(&argument);
+			const void* root = RegionRoot(&argument, m_model);
+			if (!base || !root)
+				return {};
+			const auto global = m_model.globals.find(base->text);
+			if (global != m_model.globals.end() && global->second.symbol == root)
+			{
+				return Origin{OriginKind::Global, root, false, false};
+			}
+			if (m_current_function)
+				for (const ParameterSymbol& parameter: m_current_function->parameters)
+					if (parameter.symbol == root)
+					{
+						const bool borrowed = parameter.out
+						                   || parameter.type.kind == Type::Kind::Slice
+						                   || parameter.type.kind == Type::Kind::Pointer;
+						return Origin{
+							borrowed ? OriginKind::Borrowed : OriginKind::Local,
+							root,
+							parameter.noalias,
+							parameter.out
+						};
+					}
+			const ExpressionInfo* info = m_model.Get(&argument);
+			if (argument.kind == Expr::Kind::Name && info
+			    && (info->type.kind == Type::Kind::Pointer || info->type.kind == Type::Kind::Slice))
+				return {};
+			return Origin{OriginKind::Local, root, false, false};
+		};
+		auto is_memory_parameter = [](const ParameterSymbol& parameter)
+		{
+			return parameter.out || parameter.type.kind == Type::Kind::Slice
+			    || parameter.type.kind == Type::Kind::Pointer;
+		};
+		auto disjoint = [](const Origin& left, const Origin& right, bool out_required)
+		{
+			if (!left.symbol || !right.symbol || left.kind == OriginKind::Unknown
+			    || right.kind == OriginKind::Unknown || left.symbol == right.symbol)
+				return false;
+			if (left.kind == OriginKind::Local || right.kind == OriginKind::Local)
+				return true;
+			if (left.kind == OriginKind::Global && right.kind == OriginKind::Global)
+				return true;
+			return left.contract_noalias || right.contract_noalias
+			    || (out_required && (left.contract_out || right.contract_out));
+		};
+
+		const std::size_t count = std::min(call.arguments.size(), function.parameters.size());
+		for (std::size_t left = 0; left < count; ++left)
+		{
+			if (!is_memory_parameter(function.parameters[left]))
+				continue;
+			for (std::size_t right = left + 1; right < count; ++right)
+			{
+				if (!is_memory_parameter(function.parameters[right]))
+					continue;
+				const bool noalias_required =
+					function.parameters[left].noalias || function.parameters[right].noalias;
+				const bool out_required =
+					function.parameters[left].out || function.parameters[right].out;
+				if (!noalias_required && !out_required)
+					continue;
+				const Origin left_origin  = origin_for(*call.arguments[left]);
+				const Origin right_origin = origin_for(*call.arguments[right]);
+				if (disjoint(left_origin, right_origin, out_required))
+					continue;
+				AddError(
+					call.span,
+					"cannot prove `" + std::string(noalias_required ? "noalias" : "out")
+						+ "` arguments " + std::to_string(left + 1) + " and "
+						+ std::to_string(right + 1) + " to `" + function.name + "` are disjoint",
+					"pass distinct local storage or propagate enclosing `noalias`/`out` "
+					"parameters; unproved writable aliases cannot reach LLVM"
+				);
+			}
+		}
 	}
 
 	ExpressionInfo TypeChecker::CheckBinary(const Expr& expression)
@@ -2475,10 +2751,12 @@ namespace Rhenium
 		m_model            = &model;
 		m_unresolved_count = 0;
 		m_wrapping_depth   = 0;
+		m_emit_obligations = true;
 		m_terms.clear();
 		m_term_ids.clear();
 		m_result_summary_stack.clear();
 		m_loop_contexts.clear();
+		m_goto_edges.clear();
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind == Decl::Kind::Global && declaration->global
@@ -2491,8 +2769,7 @@ namespace Rhenium
 					if (ExpressionInfo* info = model.Get(declaration->global->value.get()))
 						info->interval = value;
 			}
-			else if (declaration->kind == Decl::Kind::Function && declaration->function
-			         && !declaration->function->is_extern)
+			else if (declaration->kind == Decl::Kind::Function && declaration->function)
 				ProveFunction(*declaration->function);
 		}
 		model.proof_checked = true;
@@ -2536,24 +2813,39 @@ namespace Rhenium
 				);
 			RefineTrue(*contract, facts);
 		}
-		m_targeted_labels.clear();
-		CollectGotoTargets(function.body.get(), m_targeted_labels);
-		m_jump_facts = facts;
-		if (symbol != m_model->functions.end())
+		m_goto_edges.clear();
+		const bool has_goto = ContainsGoto(function.body.get());
+		if (has_goto)
 		{
-			std::vector<const void*> written_symbols;
-			CollectAssignedSymbols(function.body.get(), written_symbols, *m_model);
-			std::vector<const void*> writable_parameters;
-			for (const ParameterSymbol& parameter: symbol->second.parameters)
-				if (parameter.out
-				    || std::find(written_symbols.begin(), written_symbols.end(), parameter.symbol)
-				           != written_symbols.end())
-					writable_parameters.push_back(parameter.symbol);
-			ForgetAssigned(m_jump_facts, writable_parameters.data(), writable_parameters.size());
+			m_emit_obligations                       = false;
+			constexpr std::size_t maximum_iterations = 64;
+			for (std::size_t iteration = 0; iteration < maximum_iterations; ++iteration)
+			{
+				m_goto_iteration     = iteration;
+				m_goto_edges_changed = false;
+				Facts pass_facts     = facts;
+				ProveStatement(*function.body, pass_facts);
+				if (!m_goto_edges_changed)
+					break;
+				if (iteration + 1 == maximum_iterations)
+				{
+					// A finite proof budget must fail closed. An empty state retains
+					// declared type ranges but no path-specific fact.
+					for (const auto& [jump, label]: m_model->jump_targets)
+					{
+						if (jump->span.begin.offset >= function.body->span.begin.offset
+						    && jump->span.end.offset <= function.body->span.end.offset)
+							m_goto_edges[label] = {};
+					}
+				}
+			}
+			m_emit_obligations = true;
 		}
 		if (function.body)
 			ProveStatement(*function.body, facts);
-		m_wrapping_depth = 0;
+		m_goto_edges.clear();
+		m_emit_obligations = true;
+		m_wrapping_depth   = 0;
 		m_loop_contexts.clear();
 	}
 
@@ -2597,6 +2889,18 @@ namespace Rhenium
 
 	Prover::Facts Prover::JoinFacts(Facts left, const Facts& right) const
 	{
+		std::vector<std::pair<TermId, TermId>> common_length_bounds;
+		for (const auto& relation: left.less_than_length)
+			if (ProvesTermBelowLength(relation.first, relation.second, right))
+				common_length_bounds.push_back(relation);
+		for (const auto& relation: right.less_than_length)
+		{
+			const std::pair<TermId, TermId> candidate{relation.first, relation.second};
+			if (ProvesTermBelowLength(candidate.first, candidate.second, left)
+			    && std::find(common_length_bounds.begin(), common_length_bounds.end(), candidate)
+			           == common_length_bounds.end())
+				common_length_bounds.push_back(candidate);
+		}
 		for (auto iterator = left.intervals.begin(); iterator != left.intervals.end();)
 		{
 			const auto other = right.intervals.find(iterator->first);
@@ -2625,10 +2929,16 @@ namespace Rhenium
 			else
 				++relation;
 		}
-		for (auto& [path, minimum]: left.minimum_lengths)
+		for (auto minimum = left.minimum_lengths.begin(); minimum != left.minimum_lengths.end();)
 		{
-			const auto other = right.minimum_lengths.find(path);
-			minimum = other == right.minimum_lengths.end() ? 0 : std::min(minimum, other->second);
+			const auto other = right.minimum_lengths.find(minimum->first);
+			if (other == right.minimum_lengths.end())
+				minimum = left.minimum_lengths.erase(minimum);
+			else
+			{
+				minimum->second = std::min(minimum->second, other->second);
+				++minimum;
+			}
 		}
 		for (auto iterator = left.length_intervals.begin();
 		     iterator != left.length_intervals.end();)
@@ -2659,8 +2969,111 @@ namespace Rhenium
 			else
 				++nonzero;
 		}
+		for (const auto& relation: common_length_bounds)
+			left.less_than_length[relation.first] = relation.second;
 		ReduceFacts(left);
 		return left;
+	}
+
+	void Prover::MergeEdgeFacts(std::optional<Facts>& edge, const Facts& facts) const
+	{
+		if (edge)
+			*edge = JoinFacts(std::move(*edge), facts);
+		else
+			edge = facts;
+	}
+
+	bool Prover::FactsEqual(const Facts& left, const Facts& right) const
+	{
+		auto interval_maps_equal = [](const auto& first, const auto& second)
+		{
+			if (first.size() != second.size())
+				return false;
+			for (const auto& [term, interval]: first)
+			{
+				const auto found = second.find(term);
+				if (found == second.end() || interval.known != found->second.known
+				    || interval.lower != found->second.lower
+				    || interval.upper != found->second.upper)
+					return false;
+			}
+			return true;
+		};
+		auto vectors_equal_as_sets = [](const auto& first, const auto& second)
+		{
+			return std::all_of(
+					   first.begin(),
+					   first.end(),
+					   [&](const auto& value)
+					   { return std::find(second.begin(), second.end(), value) != second.end(); }
+				   )
+			    && std::all_of(
+					   second.begin(),
+					   second.end(),
+					   [&](const auto& value)
+					   { return std::find(first.begin(), first.end(), value) != first.end(); }
+				);
+		};
+		return interval_maps_equal(left.intervals, right.intervals)
+		    && left.less_than_length == right.less_than_length
+		    && vectors_equal_as_sets(left.less_equal, right.less_equal)
+		    && left.minimum_lengths == right.minimum_lengths
+		    && interval_maps_equal(left.length_intervals, right.length_intervals)
+		    && left.length_sources == right.length_sources
+		    && vectors_equal_as_sets(left.nonzero, right.nonzero);
+	}
+
+	Prover::Facts Prover::WidenFacts(const Facts& previous, Facts next) const
+	{
+		next = JoinFacts(previous, next);
+		for (const auto& [term, old_interval]: previous.intervals)
+		{
+			const auto current = next.intervals.find(term);
+			if (current != next.intervals.end()
+			    && (current->second.lower < old_interval.lower
+			        || current->second.upper > old_interval.upper))
+				next.intervals.erase(current);
+		}
+		for (const auto& [sequence, old_interval]: previous.length_intervals)
+		{
+			const auto current = next.length_intervals.find(sequence);
+			if (current != next.length_intervals.end()
+			    && (current->second.lower < old_interval.lower
+			        || current->second.upper > old_interval.upper))
+				next.length_intervals.erase(current);
+		}
+		for (const auto& [sequence, old_minimum]: previous.minimum_lengths)
+		{
+			const auto current = next.minimum_lengths.find(sequence);
+			if (current != next.minimum_lengths.end() && current->second < old_minimum)
+				next.minimum_lengths.erase(current);
+		}
+		ReduceFacts(next);
+		return next;
+	}
+
+	void Prover::MergeGotoEdge(const Stmt& jump, const Facts& facts)
+	{
+		const auto resolved = m_model->jump_targets.find(&jump);
+		if (resolved == m_model->jump_targets.end() || !resolved->second)
+			return;
+		const Stmt* label     = resolved->second;
+		auto [edge, inserted] = m_goto_edges.emplace(label, facts);
+		if (inserted)
+		{
+			m_goto_edges_changed = true;
+			return;
+		}
+		constexpr std::size_t widening_delay = 8;
+		Facts                 merged =
+            jump.span.begin.offset >= label->span.begin.offset && m_goto_iteration >= widening_delay
+								? WidenFacts(edge->second, facts)
+								: JoinFacts(edge->second, facts);
+		if (!FactsEqual(edge->second, merged))
+		{
+			edge->second         = std::move(merged);
+			m_goto_edges_changed = true;
+		}
 	}
 
 	Prover::ResultFlow Prover::InferResultFlow(
@@ -2741,11 +3154,17 @@ namespace Rhenium
 						InferredResult inferred_value;
 						if (statement.expression->kind == Expr::Kind::Call)
 							inferred_value = InferCallResult(*statement.expression, flow.facts);
-						const Interval           value = inferred_value.interval.known
-						                                   ? inferred_value.interval
-						                                   : Evaluate(*statement.expression, flow.facts);
+						const Interval value = inferred_value.interval.known
+						                         ? inferred_value.interval
+						                         : Evaluate(*statement.expression, flow.facts);
+						EffectSummary  effect_summary;
+						CollectExpressionEffects(
+							statement.expression.get(),
+							*m_model,
+							effect_summary
+						);
 						std::vector<const void*> written;
-						CollectWrittenSymbols(statement.expression.get(), *m_model, written);
+						effect_summary.AppendWrittenPlaces(written);
 						ForgetAssigned(flow.facts, written.data(), written.size());
 						flow.facts.intervals[variable] = value;
 						if (value.known && value.lower > 0)
@@ -2766,8 +3185,10 @@ namespace Rhenium
 				}
 			case Stmt::Kind::Expression:
 				{
+					EffectSummary effect_summary;
+					CollectExpressionEffects(statement.expression.get(), *m_model, effect_summary);
 					std::vector<const void*> written;
-					CollectWrittenSymbols(statement.expression.get(), *m_model, written);
+					effect_summary.AppendWrittenPlaces(written);
 					ForgetAssigned(flow.facts, written.data(), written.size());
 					return flow;
 				}
@@ -2781,9 +3202,11 @@ namespace Rhenium
 						right = inferred_right.interval.known
 						          ? inferred_right.interval
 						          : Evaluate(*statement.expression, flow.facts);
+					EffectSummary effect_summary;
+					CollectExpressionEffects(statement.expression.get(), *m_model, effect_summary);
+					CollectExpressionEffects(statement.condition.get(), *m_model, effect_summary);
 					std::vector<const void*> written;
-					CollectWrittenSymbols(statement.expression.get(), *m_model, written);
-					CollectWrittenSymbols(statement.condition.get(), *m_model, written);
+					effect_summary.AppendWrittenPlaces(written);
 					ForgetAssigned(flow.facts, written.data(), written.size());
 					if (!statement.condition || statement.condition->kind != Expr::Kind::Name)
 						return flow;
@@ -2887,9 +3310,11 @@ namespace Rhenium
 				}
 			case Stmt::Kind::If:
 				{
-					const Interval           condition = Evaluate(*statement.condition, flow.facts);
+					const Interval condition = Evaluate(*statement.condition, flow.facts);
+					EffectSummary  effect_summary;
+					CollectExpressionEffects(statement.condition.get(), *m_model, effect_summary);
 					std::vector<const void*> written;
-					CollectWrittenSymbols(statement.condition.get(), *m_model, written);
+					effect_summary.AppendWrittenPlaces(written);
 					ForgetAssigned(flow.facts, written.data(), written.size());
 
 					auto infer_branch = [&](const Stmt* branch, bool truth)
@@ -3061,11 +3486,10 @@ namespace Rhenium
 	{
 		if (call.kind != Expr::Kind::Call || !call.first || call.first->kind != Expr::Kind::Name)
 			return {};
-		const auto function = m_model->functions.find(call.first->text);
-		if (function == m_model->functions.end() || !function->second.declaration
-		    || !function->second.declaration->body)
+		const FunctionSymbol* function = ResolvedFunctionSymbol(&call, *m_model);
+		if (!function || !function->declaration || !function->declaration->body)
 			return {};
-		const FunctionDecl& declaration = *function->second.declaration;
+		const FunctionDecl& declaration = *function->declaration;
 		if (declaration.parameters.size() != call.arguments.size()
 		    || std::find(m_result_summary_stack.begin(), m_result_summary_stack.end(), &declaration)
 		           != m_result_summary_stack.end())
@@ -3087,14 +3511,16 @@ namespace Rhenium
 		}
 
 		std::vector<TermId> formal_candidates;
-		formal_candidates.resize(function->second.parameters.size());
+		formal_candidates.resize(function->parameters.size());
+		EffectSummary effect_summary;
+		CollectStatementEffects(declaration.body.get(), *m_model, effect_summary);
 		std::vector<const void*> written_parameters;
-		CollectAssignedSymbols(declaration.body.get(), written_parameters, *m_model);
+		effect_summary.AppendWrittenPlaces(written_parameters);
 		std::vector<TermId> stable_candidates;
-		stable_candidates.reserve(function->second.parameters.size());
-		for (std::size_t index = 0; index < function->second.parameters.size(); ++index)
+		stable_candidates.reserve(function->parameters.size());
+		for (std::size_t index = 0; index < function->parameters.size(); ++index)
 		{
-			const ParameterSymbol& parameter = function->second.parameters[index];
+			const ParameterSymbol& parameter = function->parameters[index];
 			if (parameter.out
 			    || std::find(written_parameters.begin(), written_parameters.end(), parameter.symbol)
 			           != written_parameters.end())
@@ -3109,8 +3535,10 @@ namespace Rhenium
 
 		InferredResult inferred;
 		inferred.interval = result.result;
+		EffectSummary call_effects;
+		CollectExpressionEffects(&call, *m_model, call_effects);
 		std::vector<const void*> written_arguments;
-		CollectWrittenSymbols(&call, *m_model, written_arguments);
+		call_effects.AppendWrittenPlaces(written_arguments);
 		for (std::size_t index = 0; index < formal_candidates.size(); ++index)
 			if (formal_candidates[index] != 0
 			    && std::find(
@@ -3142,17 +3570,18 @@ namespace Rhenium
 					bool reachable = true;
 					for (const auto& child: statement.statements)
 					{
-						if (!reachable)
+						if (child->kind == Stmt::Kind::Label)
 						{
-							if (child->kind != Stmt::Kind::Label
-							    || std::find(
-									   m_targeted_labels.begin(),
-									   m_targeted_labels.end(),
-									   child->name
-								   ) == m_targeted_labels.end())
+							const auto incoming = m_goto_edges.find(child.get());
+							if (!reachable && incoming == m_goto_edges.end())
 								continue;
+							if (incoming != m_goto_edges.end())
+								facts = reachable ? JoinFacts(std::move(facts), incoming->second)
+								                  : incoming->second;
 							reachable = true;
 						}
+						else if (!reachable)
+							continue;
 						ProveStatement(*child, facts);
 						if (Terminates(child.get()))
 							reachable = false;
@@ -3458,11 +3887,12 @@ namespace Rhenium
 							statement.invariant->span,
 							"cannot establish loop invariant before the first iteration"
 						);
+					EffectSummary loop_effects;
+					CollectStatementEffects(statement.then_branch.get(), *m_model, loop_effects);
+					CollectExpressionEffects(statement.condition.get(), *m_model, loop_effects);
 					std::vector<const void*> assigned;
-					CollectAssignedSymbols(statement.then_branch.get(), assigned, *m_model);
-					CollectWrittenSymbols(statement.condition.get(), *m_model, assigned);
-					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
-					Facts      body_facts = facts;
+					loop_effects.AppendWrittenPlaces(assigned);
+					Facts body_facts = facts;
 					ForgetLoopAssigned(
 						body_facts,
 						assigned.data(),
@@ -3477,10 +3907,15 @@ namespace Rhenium
 					// first-iteration facts. Check it after loop-assigned values have
 					// been forgotten and the invariant has been assumed.
 					ProveExpression(*statement.condition, body_facts);
+					Facts normal_exit = body_facts;
+					RefineFalse(*statement.condition, normal_exit);
 					RefineTrue(*statement.condition, body_facts);
-					m_loop_contexts.push_back(LoopProofContext{statement.invariant.get(), true});
+					m_loop_contexts.push_back(
+						LoopProofContext{statement.invariant.get(), true, {}, {}}
+					);
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
+					LoopProofContext loop = std::move(m_loop_contexts.back());
 					m_loop_contexts.pop_back();
 					if (statement.invariant && !Terminates(statement.then_branch.get())
 					    && !ProveCondition(*statement.invariant, body_facts))
@@ -3488,25 +3923,18 @@ namespace Rhenium
 							statement.invariant->span,
 							"cannot establish loop invariant on the back edge"
 						);
-					ForgetLoopAssigned(
-						facts,
-						assigned.data(),
-						assigned.size(),
-						statement.then_branch.get(),
-						nullptr,
-						statement.condition.get()
-					);
-					if (statement.invariant)
-						RefineTrue(*statement.invariant, facts);
-					if (!has_break)
-						RefineFalse(*statement.condition, facts);
+					facts = std::move(normal_exit);
+					if (loop.break_exit)
+						facts = JoinFacts(std::move(facts), *loop.break_exit);
 					break;
 				}
 			case Stmt::Kind::RangeFor:
 				{
 					ProveExpression(*statement.expression, facts);
+					EffectSummary loop_effects;
+					CollectStatementEffects(statement.then_branch.get(), *m_model, loop_effects);
 					std::vector<const void*> assigned;
-					CollectAssignedSymbols(statement.then_branch.get(), assigned, *m_model);
+					loop_effects.AppendWrittenPlaces(assigned);
 					Facts body_facts = facts;
 					ForgetAssigned(body_facts, assigned.data(), assigned.size());
 					const auto info = m_model->Get(statement.expression.get());
@@ -3517,8 +3945,11 @@ namespace Rhenium
 					m_loop_contexts.push_back(LoopProofContext{});
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
+					LoopProofContext loop = std::move(m_loop_contexts.back());
 					m_loop_contexts.pop_back();
 					ForgetAssigned(facts, assigned.data(), assigned.size());
+					if (loop.break_exit)
+						facts = JoinFacts(std::move(facts), *loop.break_exit);
 					break;
 				}
 			case Stmt::Kind::CFor:
@@ -3533,13 +3964,12 @@ namespace Rhenium
 							"cannot establish loop invariant before the first iteration"
 						);
 
+					EffectSummary loop_effects;
+					CollectStatementEffects(statement.then_branch.get(), *m_model, loop_effects);
+					CollectStatementEffects(statement.iteration.get(), *m_model, loop_effects);
+					CollectExpressionEffects(statement.condition.get(), *m_model, loop_effects);
 					std::vector<const void*> assigned;
-					CollectAssignedSymbols(statement.then_branch.get(), assigned, *m_model);
-					CollectAssignedSymbols(statement.iteration.get(), assigned, *m_model);
-					CollectWrittenSymbols(statement.condition.get(), *m_model, assigned);
-					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
-					const bool has_continue =
-						ContainsContinueForCurrentLoop(statement.then_branch.get());
+					loop_effects.AppendWrittenPlaces(assigned);
 					Facts header_facts = facts;
 					ForgetLoopAssigned(
 						header_facts,
@@ -3554,60 +3984,44 @@ namespace Rhenium
 					if (statement.condition)
 					{
 						ProveExpression(*statement.condition, header_facts);
+					}
+					std::optional<Facts> normal_exit;
+					if (statement.condition)
+					{
+						normal_exit = header_facts;
+						RefineFalse(*statement.condition, *normal_exit);
 						RefineTrue(*statement.condition, header_facts);
 					}
 
 					Facts body_facts = header_facts;
-					m_loop_contexts.push_back(LoopProofContext{statement.invariant.get(), false});
+					m_loop_contexts.push_back(
+						LoopProofContext{statement.invariant.get(), false, {}, {}}
+					);
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
+					LoopProofContext loop = std::move(m_loop_contexts.back());
 					m_loop_contexts.pop_back();
 
-					const bool has_back_edge =
-						!Terminates(statement.then_branch.get()) || has_continue;
-					if (has_back_edge)
+					std::optional<Facts> iteration_facts;
+					if (!Terminates(statement.then_branch.get()))
+						iteration_facts = body_facts;
+					if (loop.continue_back_edge)
+						MergeEdgeFacts(iteration_facts, *loop.continue_back_edge);
+					if (iteration_facts)
 					{
-						Facts iteration_facts = body_facts;
-						if (has_continue)
-						{
-							iteration_facts = header_facts;
-							std::vector<const void*> body_assigned;
-							CollectAssignedSymbols(
-								statement.then_branch.get(),
-								body_assigned,
-								*m_model
-							);
-							ForgetLoopAssigned(
-								iteration_facts,
-								body_assigned.data(),
-								body_assigned.size(),
-								statement.then_branch.get(),
-								nullptr,
-								nullptr
-							);
-						}
 						if (statement.iteration)
-							ProveStatement(*statement.iteration, iteration_facts);
+							ProveStatement(*statement.iteration, *iteration_facts);
 						if (statement.invariant
-						    && !ProveCondition(*statement.invariant, iteration_facts))
+						    && !ProveCondition(*statement.invariant, *iteration_facts))
 							Obligation(
 								statement.invariant->span,
 								"cannot establish loop invariant on the back edge"
 							);
 					}
 
-					ForgetLoopAssigned(
-						facts,
-						assigned.data(),
-						assigned.size(),
-						statement.then_branch.get(),
-						statement.iteration.get(),
-						statement.condition.get()
-					);
-					if (statement.invariant)
-						RefineTrue(*statement.invariant, facts);
-					if (statement.condition && !has_break)
-						RefineFalse(*statement.condition, facts);
+					if (loop.break_exit)
+						MergeEdgeFacts(normal_exit, *loop.break_exit);
+					facts = normal_exit ? std::move(*normal_exit) : Facts{};
 					if (statement.initializer
 					    && statement.initializer->kind == Stmt::Kind::Variable)
 					{
@@ -3661,22 +4075,25 @@ namespace Rhenium
 						facts = {};
 					break;
 				}
-			case Stmt::Kind::Break: break;
+			case Stmt::Kind::Break:
+				if (!m_loop_contexts.empty())
+					MergeEdgeFacts(m_loop_contexts.back().break_exit, facts);
+				break;
 			case Stmt::Kind::Continue:
-				if (!m_loop_contexts.empty() && m_loop_contexts.back().check_on_continue
-				    && m_loop_contexts.back().invariant
-				    && !ProveCondition(*m_loop_contexts.back().invariant, facts))
-					Obligation(
-						statement.span,
-						"cannot establish loop invariant on `continue` edge"
-					);
+				if (!m_loop_contexts.empty())
+				{
+					LoopProofContext& loop = m_loop_contexts.back();
+					if (loop.check_on_continue && loop.invariant
+					    && !ProveCondition(*loop.invariant, facts))
+						Obligation(
+							statement.span,
+							"cannot establish loop invariant on `continue` edge"
+						);
+					MergeEdgeFacts(loop.continue_back_edge, facts);
+				}
 				break;
-			case Stmt::Kind::Goto: break;
-			case Stmt::Kind::Label:
-				if (std::find(m_targeted_labels.begin(), m_targeted_labels.end(), statement.name)
-				    != m_targeted_labels.end())
-					facts = m_jump_facts;
-				break;
+			case Stmt::Kind::Goto: MergeGotoEdge(statement, facts); break;
+			case Stmt::Kind::Label: break;
 			case Stmt::Kind::Wrapping:
 				++m_wrapping_depth;
 				if (statement.then_branch)
@@ -3759,15 +4176,32 @@ namespace Rhenium
 		    && (expression.text == "&&" || expression.text == "||"))
 		{
 			ProveExpression(*expression.first, facts);
-			Facts right_facts = facts;
+			const Interval left_value   = Evaluate(*expression.first, facts);
+			Facts          bypass_facts = facts;
+			Facts          right_facts  = facts;
 			if (expression.text == "&&")
+			{
+				RefineFalse(*expression.first, bypass_facts);
 				RefineTrue(*expression.first, right_facts);
+			}
 			else
+			{
+				RefineTrue(*expression.first, bypass_facts);
 				RefineFalse(*expression.first, right_facts);
+			}
+			const bool exact = left_value.known && left_value.lower == left_value.upper;
+			const bool evaluates_right =
+				expression.text == "&&" ? left_value.lower != 0 : left_value.lower == 0;
+			if (exact && !evaluates_right)
+			{
+				facts = std::move(bypass_facts);
+				return;
+			}
 			ProveExpression(*expression.second, right_facts);
-			std::vector<const void*> written;
-			CollectWrittenSymbols(expression.second.get(), *m_model, written);
-			ForgetAssigned(facts, written.data(), written.size());
+			if (exact)
+				facts = evaluates_right ? std::move(right_facts) : std::move(bypass_facts);
+			else
+				facts = JoinFacts(std::move(bypass_facts), right_facts);
 			return;
 		}
 		if (expression.kind == Expr::Kind::Conditional && expression.first && expression.second
@@ -3775,16 +4209,32 @@ namespace Rhenium
 		{
 			DiagnoseImpossibleConditionTerms(*expression.first, facts);
 			ProveExpression(*expression.first, facts);
+			const Interval condition_value = Evaluate(*expression.first, facts);
+			if (condition_value.known && condition_value.lower == condition_value.upper)
+			{
+				Facts       selected_facts = facts;
+				const Expr* selected       = nullptr;
+				if (condition_value.lower != 0)
+				{
+					RefineTrue(*expression.first, selected_facts);
+					selected = expression.second.get();
+				}
+				else
+				{
+					RefineFalse(*expression.first, selected_facts);
+					selected = expression.third.get();
+				}
+				ProveExpression(*selected, selected_facts);
+				facts = std::move(selected_facts);
+				return;
+			}
 			Facts then_facts = facts;
 			RefineTrue(*expression.first, then_facts);
 			ProveExpression(*expression.second, then_facts);
 			Facts else_facts = facts;
 			RefineFalse(*expression.first, else_facts);
 			ProveExpression(*expression.third, else_facts);
-			std::vector<const void*> written;
-			CollectWrittenSymbols(expression.second.get(), *m_model, written);
-			CollectWrittenSymbols(expression.third.get(), *m_model, written);
-			ForgetAssigned(facts, written.data(), written.size());
+			facts = JoinFacts(std::move(then_facts), else_facts);
 			return;
 		}
 		if (expression.first)
@@ -3899,33 +4349,25 @@ namespace Rhenium
 		if (expression.kind == Expr::Kind::Call && expression.first
 		    && expression.first->kind == Expr::Kind::Name)
 		{
-			const auto function = m_model->functions.find(expression.first->text);
-			if (function != m_model->functions.end() && function->second.declaration)
+			const FunctionSymbol* function = ResolvedFunctionSymbol(&expression, *m_model);
+			if (function && function->declaration)
 			{
-				Facts call_facts = BindCallFacts(*function->second.declaration, expression, facts);
-				for (const auto& contract: function->second.declaration->contracts)
+				Facts call_facts = BindCallFacts(*function->declaration, expression, facts);
+				for (const auto& contract: function->declaration->contracts)
 				{
 					if (!ProveCondition(*contract, call_facts))
 						Obligation(
 							expression.span,
-							"cannot establish contract for call to `" + function->first + "`",
+							"cannot establish contract for call to `" + function->name + "`",
 							"required expression begins at line "
 								+ std::to_string(contract->span.begin.line)
 						);
 					RefineTrue(*contract, call_facts);
 				}
+				EffectSummary call_effects;
+				CollectExpressionEffects(&expression, *m_model, call_effects, false);
 				std::vector<const void*> written_arguments;
-				for (std::size_t index = 0; index < function->second.parameters.size()
-				                            && index < expression.arguments.size();
-				     ++index)
-				{
-					if (function->second.parameters[index].out
-					    && expression.arguments[index]->kind == Expr::Kind::Name)
-						if (const ExpressionInfo* argument =
-						        m_model->Get(expression.arguments[index].get());
-						    argument && argument->symbol)
-							written_arguments.push_back(argument->symbol);
-				}
+				call_effects.AppendWrittenPlaces(written_arguments);
 				ForgetAssigned(facts, written_arguments.data(), written_arguments.size());
 			}
 		}
@@ -4739,7 +5181,7 @@ namespace Rhenium
 				AnalyzeNonIncreasingWrites(iteration, symbol, *m_model)
 			);
 			if (writes != MonotonicWrite::NonIncreasing
-			    || ExpressionWritesSymbol(condition, symbol, *m_model))
+			    || ExpressionWritesPlace(condition, symbol, *m_model))
 				continue;
 
 			for (const auto& [term, interval]: facts.intervals)
@@ -4825,25 +5267,26 @@ namespace Rhenium
 			return index.known && index.upper < sequence->type.array_length;
 		const TermId sequence_term = TermFor(*expression.first);
 		const TermId index_term    = TermFor(*expression.second);
-		if (index_term != 0)
-		{
-			const auto relation = facts.less_than_length.find(index_term);
-			if (relation != facts.less_than_length.end() && relation->second == sequence_term)
-				return true;
-			for (const auto& [bounded_term, length_term]: facts.less_than_length)
-			{
-				if (length_term != sequence_term)
-					continue;
-				if (ProvesTermLessEqual(index_term, bounded_term, facts))
-					return true;
-			}
-		}
-		const Interval length = EvaluateLength(sequence_term, facts);
-		if (index.known && length.known && index.upper < length.lower)
+		return ProvesTermBelowLength(index_term, sequence_term, facts);
+	}
+
+	bool Prover::ProvesTermBelowLength(TermId index, TermId sequence, const Facts& facts) const
+	{
+		if (index == 0 || sequence == 0)
+			return false;
+		const auto direct = facts.less_than_length.find(index);
+		if (direct != facts.less_than_length.end() && direct->second == sequence)
 			return true;
-		const auto minimum = facts.minimum_lengths.find(sequence_term);
-		return index.known && minimum != facts.minimum_lengths.end()
-		    && index.upper < minimum->second;
+		for (const auto& [bounded_term, length_term]: facts.less_than_length)
+			if (length_term == sequence && ProvesTermLessEqual(index, bounded_term, facts))
+				return true;
+		const Interval index_value = EvaluateTerm(index, facts);
+		const Interval length      = EvaluateLength(sequence, facts);
+		if (index_value.known && length.known && index_value.upper < length.lower)
+			return true;
+		const auto minimum = facts.minimum_lengths.find(sequence);
+		return index_value.known && minimum != facts.minimum_lengths.end()
+		    && index_value.upper < minimum->second;
 	}
 
 	Interval Prover::EvaluateLength(TermId sequence, const Facts& facts) const
@@ -4872,6 +5315,8 @@ namespace Rhenium
 		const std::string& detail
 	)
 	{
+		if (!m_emit_obligations)
+			return;
 		++m_unresolved_count;
 		m_model->diagnostics.push_back(
 			Diagnostic{

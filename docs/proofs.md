@@ -119,8 +119,12 @@ requires input.len > 0
 The proof discharges the index without generating code inside `first`.
 Call-site failure is a diagnostic, not an implicit conditional branch.
 Operations within a contract are themselves proved defined before the contract
-is assumed. Short-circuit conditions contribute their normal path facts while
-that check is performed.
+is assumed, including on an uncalled `extern` declaration. Short-circuit
+conditions contribute their normal path facts while that check is performed.
+Contract calls must target defined, transitively pure and total helpers. Hosted
+I/O, external calls, recursion or loop/jump control flow without a totality
+proof, caller-visible writes, runtime allocation, and memory stores are
+rejected because `requires` emits no runtime evaluation.
 
 Contracts are processed in source order. A clause that already follows from
 the declared parameter types and preceding clauses is a proof error. For
@@ -294,12 +298,11 @@ formatted source strings do not participate. Calls through `out`, wrapping
 subtraction, increasing assignments, and unrecognized writes disable the
 inference conservatively.
 
-A loop condition is negated only on its normal condition-false exit. When a
-`while` contains a `break` for that loop, the current prover conservatively
-forgets the post-loop condition fact before merging exits. A `break` therefore
-cannot make an unsafe index appear proved merely because the loop header used
-the opposite comparison. Breaks belonging to nested loops do not affect the
-outer loop's normal exit.
+A loop condition is negated only on its normal condition-false exit. Every
+`break` records the facts on that exact edge, and the post-loop state joins the
+normal and explicit exits. A `break` therefore cannot inherit the negated
+condition or an invariant that its own path violated. Breaks belonging to
+nested loops do not affect the outer loop's exit state.
 
 ## Goto and labels
 
@@ -309,13 +312,12 @@ would bypass a local initialization. LLVM lowering uses one predeclared basic
 block per label, so forward and backward jumps share the same control-flow
 representation.
 
-The current AST prover treats every label referenced by a `goto` as an
-alternate-entry join. It restores entry domains and contracts for parameters
-that are never assigned in the function, but discards local facts and facts for
-assigned parameters. That intentionally trades precision for soundness until
-the verification IR supplies SSA values and fixed-point joins for arbitrary
-label predecessors. In particular, a backward `goto` cannot carry a stale
-local index proof into the next pass through a label.
+The prover resolves every `goto` to its label AST identity, joins all explicit
+and fallthrough predecessor states, and iterates backward edges to a fixed
+point before emitting diagnostics. Delayed widening guarantees convergence for
+growing cycles. If the fixed-point budget is exhausted, every target is
+reanalyzed as reachable with no path-specific facts, which can reject a valid
+program but cannot preserve a stale proof.
 
 ## Strictness
 
@@ -332,13 +334,25 @@ permission to emit IR or an object.
 
 ## No general borrow checker
 
-Aliasing is not inferred. `noalias` is a programmer promise, and Rhenium does
-not impose affine types, lifetime parameters, or Rust-style mutation rules on
-ordinary slices. The current safe subset admits slice parameters and
-array-to-slice call views. It rejects local slice bindings, slice/array results,
-raw address-of, dereference, and pointer indexing because their escape,
-provenance, and lifetime obligations are not modeled. These operations cannot
-reach LLVM through the compiler path.
+Rhenium does not impose affine types, lifetime parameters, or Rust-style
+mutation rules on ordinary slices. At every safe-language call, however, each
+`noalias` argument must have a statically disjoint origin from every other
+memory argument. Distinct local owners, distinct globals, and disjointness
+propagated from an enclosing `noalias` parameter are accepted; repeated or
+unknown borrowed origins are rejected. `export` and `extern` are explicit
+foreign ABI boundaries whose non-Rhenium side must honor the contract.
+
+The current safe subset admits slice parameters and array-to-slice call views.
+It rejects local slice bindings, slice/array results, raw address-of,
+dereference, and pointer indexing because their escape, provenance, and
+lifetime obligations are not modeled. These operations cannot reach LLVM
+through the compiler path.
+
+Each `out` destination must likewise have a distinct resolved origin from every
+other memory argument. Otherwise an assignment through one formal could
+invalidate scalar facts reached through another inside the callee. The rule
+propagates through enclosing `out` parameters and rejects repeated or unknown
+destinations.
 
 ## Current limitations
 

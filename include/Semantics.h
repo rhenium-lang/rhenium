@@ -94,12 +94,21 @@ namespace Rhenium
 
 	struct FunctionSymbol
 	{
+		enum class ContractPurity : std::uint8_t
+		{
+			Unknown,
+			Checking,
+			Pure,
+			Impure,
+		};
+
 		const FunctionDecl*          declaration = nullptr;
 		std::string                  name;
 		Type                         return_type;
 		std::vector<ParameterSymbol> parameters;
-		bool                         is_extern = false;
-		bool                         is_export = false;
+		bool                         is_extern       = false;
+		bool                         is_export       = false;
+		ContractPurity               contract_purity = ContractPurity::Unknown;
 	};
 
 	struct GlobalSymbol
@@ -122,6 +131,7 @@ namespace Rhenium
 	{
 		std::unordered_map<const Expr*, ExpressionInfo> expressions;
 		std::unordered_map<const Stmt*, Type>           statement_types;
+		std::unordered_map<const Stmt*, const Stmt*>    jump_targets;
 		std::unordered_map<std::string, FunctionSymbol> functions;
 		std::unordered_map<std::string, GlobalSymbol>   globals;
 		std::unordered_map<std::string, EnumSymbol>     enums;
@@ -150,6 +160,10 @@ namespace Rhenium
 		Type           ResolveType(const TypeSyntax& syntax);
 		Type           ResolveLocalType(const Stmt& statement);
 		void           DeclareTopLevel(const Module& module);
+		void           ComputeContractPurity();
+		bool           ComputeContractPurity(FunctionSymbol& function);
+		bool           ContractExpressionsArePure(const Expr* expression);
+		bool           ContractStatementsArePure(const Stmt* statement);
 		void           CheckFunction(const FunctionDecl& function);
 		void           CollectJumps(const Stmt& statement, bool label_allowed);
 		void           ValidateJumps(const FunctionDecl& function);
@@ -170,6 +184,7 @@ namespace Rhenium
 			const Type&        target,
 			const std::string& context
 		);
+		void CheckCallDisjointness(const Expr& call, const FunctionSymbol& function);
 		void AddError(
 			const SourceSpan&  span,
 			const std::string& message,
@@ -186,6 +201,7 @@ namespace Rhenium
 		const FunctionSymbol*                                  m_current_function = nullptr;
 		std::uint32_t                                          m_loop_depth       = 0;
 		std::uint32_t                                          m_wrapping_depth   = 0;
+		std::uint32_t                                          m_contract_depth   = 0;
 	};
 
 	class Prover
@@ -269,8 +285,10 @@ namespace Rhenium
 
 		struct LoopProofContext
 		{
-			const Expr* invariant         = nullptr;
-			bool        check_on_continue = true;
+			const Expr*          invariant         = nullptr;
+			bool                 check_on_continue = true;
+			std::optional<Facts> break_exit;
+			std::optional<Facts> continue_back_edge;
 		};
 
 		void           ProveFunction(const FunctionDecl& function);
@@ -285,6 +303,10 @@ namespace Rhenium
 				const std::vector<TermId>& result_bound_candidates
 			) const;
 		Facts JoinFacts(Facts left, const Facts& right) const;
+		void  MergeEdgeFacts(std::optional<Facts>& edge, const Facts& facts) const;
+		bool  FactsEqual(const Facts& left, const Facts& right) const;
+		Facts WidenFacts(const Facts& previous, Facts next) const;
+		void  MergeGotoEdge(const Stmt& jump, const Facts& facts);
 		void  ReduceFacts(Facts& facts) const;
 		Facts BindCallFacts(
 			const FunctionDecl& callee,
@@ -322,6 +344,7 @@ namespace Rhenium
 		) const;
 		bool   ProveCondition(const Expr& condition, const Facts& facts) const;
 		bool   ProveIndex(const Expr& expression, const Facts& facts) const;
+		bool   ProvesTermBelowLength(TermId index, TermId sequence, const Facts& facts) const;
 		TermId TermFor(const Expr& expression) const;
 		TermId SymbolTerm(const void* symbol, const Type& type) const;
 		TermId InternTerm(const ProofTerm& term) const;
@@ -333,13 +356,15 @@ namespace Rhenium
 		  );
 
 		SemanticModel*                                               m_model = nullptr;
-		Facts                                                        m_jump_facts;
-		std::vector<std::string_view>                                m_targeted_labels;
+		std::unordered_map<const Stmt*, Facts>                       m_goto_edges;
 		std::vector<LoopProofContext>                                m_loop_contexts;
 		mutable std::vector<ProofTerm>                               m_terms;
 		mutable std::unordered_map<ProofTerm, TermId, ProofTermHash> m_term_ids;
 		mutable std::vector<const FunctionDecl*>                     m_result_summary_stack;
-		std::size_t                                                  m_unresolved_count = 0;
-		std::uint32_t                                                m_wrapping_depth   = 0;
+		std::size_t                                                  m_unresolved_count   = 0;
+		std::size_t                                                  m_goto_iteration     = 0;
+		std::uint32_t                                                m_wrapping_depth     = 0;
+		bool                                                         m_goto_edges_changed = false;
+		bool                                                         m_emit_obligations   = true;
 	};
 }  // namespace Rhenium

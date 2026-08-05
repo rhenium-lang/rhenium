@@ -224,6 +224,13 @@ stack probing, and the thread's stack-size contract. Until those pieces exist,
 Rhenium promises fail-closed memory operations, not that every program can be
 proved never to exhaust every finite host resource.
 
+Extent-expression safety and allocation byte size are separate obligations.
+For example, on the current 64-bit target every successfully evaluated `u32`
+extent for `u32[count]` fits the byte-size domain. If `count + 1u32` itself is
+not proved non-wrapping, the compiler diagnoses that `+`; it does not add a
+misleading second allocation-size diagnostic. `usize`-wide extents still need
+a genuine upper bound when the element multiplication could overflow.
+
 A slice is a non-owning view:
 
 ```text
@@ -418,6 +425,13 @@ induction place when the assigned value proves the same bound, as with
 without restating them as an `invariant`. An increasing, potentially wrapping,
 or opaque write invalidates every dependent fact.
 
+For a loop with one static backedge, the prover can additionally infer paired
+positive fixed-step recurrences that start at zero. It combines the resulting
+affine ratio, quotient, and congruence facts with contracts and loop conditions,
+then narrows after widening. Conditional, inconsistent, wrapping, or
+multiple-backedge updates are not guessed; use a genuinely additional
+`invariant` when ordinary facts are insufficient.
+
 An ordinary conditional contributes facts on both control-flow edges. When one
 edge terminates, the opposite fact remains available afterward:
 
@@ -604,8 +618,9 @@ Implemented and tested end to end:
 - local `const`/`var`, all augmented assignments, expressions and calls;
 - `if`, `while`, C-style `for`, range-`for`, exhaustive `match`, `break`, `continue`,
   function-local `goto`/labels, lexical `wrapping` blocks, and return;
-- caller-checked `requires`, branch and short-circuit facts, loop invariants, and
-  mandatory interval/relation proof diagnostics;
+- caller-checked `requires`, branch and short-circuit facts, inferred
+  affine/bit/congruence loop relations, explicit additional loop invariants,
+  and mandatory proof diagnostics;
 - `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
 - LLVM IR verification, object emission, native linking, formatter, and LSP
@@ -616,4 +631,5 @@ The accepted grammar intentionally excludes structs, imports, and an unsafe
 raw-pointer boundary. Local slices, aggregate parameters/results, and raw
 pointer operations are rejected because their lifetime, ABI, or provenance
 proofs are not implemented. The prover also rejects obligations outside its
-documented interval/relation domain instead of emitting unchecked code.
+documented interval/affine/bit/congruence domain instead of emitting unchecked
+code.

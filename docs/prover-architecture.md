@@ -1,19 +1,21 @@
 # Prover audit and target architecture
 
-Status: Phase 0 soundness closure and Phase 1 VerificationIR cutover completed
-and audited on 2026-08-05. Phases 2 through 6 remain the forward architecture
-plan.
+Status: Phases 0 through 2 completed and audited on 2026-08-05. Phases 3
+through 6 remain the forward architecture plan.
 
 ## Executive assessment
 
-The proof gate now elaborates the typed AST into a deterministic, compact
+The proof gate elaborates the typed AST into a deterministic, compact
 VerificationIR and verifies that IR before analysis. The authoritative prover
-has no AST access. It is a typed-term relational interval checker over explicit
-basic blocks, SSA values, dense places, and place/region effects. It handles
-bounds, nonzero divisors, shift widths, `requires`, checked arithmetic, and
-structured scalar helper-result obligations, but it is not yet a general
-theorem prover or memory SSA implementation. The confirmed stale-fact,
-contract-purity, and safe-call `noalias` defects fail closed.
+has no AST access. It is a reduced-product abstract interpreter over typed
+terms, explicit basic blocks, SSA values, dense places, and place/region
+effects. It now combines intervals, affine inequalities/equalities, known
+bits, congruences, sequence-length facts, helper-result relations, widening,
+narrowing, and bounded recurrence discovery. It handles the Phase 2 Base64,
+binary-search, and complementary-minimum acceptance cases without proof-only
+branches. It is not yet a general theorem prover, SMT engine, or memory SSA
+implementation. The confirmed stale-fact, contract-purity, and safe-call
+`noalias` defects continue to fail closed.
 
 Soundness repairs must precede more ambitious inference. A powerful solver
 cannot compensate for a control-flow model that omits a control-flow or write
@@ -70,12 +72,19 @@ addresses.
 
 The current fact state contains:
 
-- inclusive unsigned `u64` intervals keyed by normalized term IDs;
-- structural `index < slice.len` relations;
-- transitive structural `left <= right` relations with constant-offset
-  comparison;
-- a reduced-product closure that propagates interval endpoints over retained
-  `left <= right` relations;
+- inclusive unsigned intervals keyed by normalized term IDs; endpoints use a
+  compact host word, while comparisons can bound an unsigned integer of any
+  declared width within the compiler's current `u64` literal-magnitude surface;
+- structural `index < slice.len` and `index <= slice.len` relations;
+- sorted `left <= right` and strict `left < right` relations;
+- normalized affine expressions with signed 128-bit intermediate constants,
+  a bounded difference-constraint/Fourier-Motzkin reduction, and equality
+  substitution;
+- known-zero/known-one masks for unsigned widths through 64 bits;
+- exact and modular congruences, including facts learned from `%` comparisons
+  and fixed-step loop updates;
+- a reduced product that exchanges interval, affine, known-bit, congruence,
+  and length information;
 - minimum slice lengths and slice-length intervals;
 - captured runtime-array length intervals and scalar sources;
 - explicit nonzero scalar-term facts;
@@ -106,12 +115,21 @@ obligations; division-by-zero, shift-count, bounds, and memory obligations stay
 active. The type checker rejects every actual function call in that region.
 
 Branches carry and join complete edge states. A bounded CFG worklist iterates
-loops and backward `goto` edges to a fixed point with delayed widening. Normal
+loops and backward `goto` edges to a fixed point with delayed widening, then
+performs sound forward-swept narrowing. Normal
 condition-false, `break`, `continue`, `goto`, case, and default edges remain
 explicit and join only at their real target blocks. Short-circuit and
 conditional expressions lower to blocks and phi values. Resolved stores and
 calls carry place/region effects, and writes invalidate every term that depends
 on the affected dense place. A fixed-point budget exhaustion fails closed.
+
+For a loop with one static backedge, the prover records uniform checked
+constant-step updates. When two unsigned cursors start at zero and advance by
+fixed positive amounts on every path, it derives their scaled equality,
+division form, and modular spacing. Candidate relations are admitted only
+after all incoming edges are represented. Conditional/nonuniform updates,
+multiple backedges, wrapping updates, and unsupported recurrences are rejected
+as candidates rather than guessed.
 
 Fact tables are sparse ID-indexed copy-on-write chunks allocated from paged,
 per-prover arenas. Common relation sets stay in small inline arrays and spill
@@ -121,22 +139,28 @@ scratch storage. Top-level function analyses reuse arena pages. These choices
 avoid per-fact map nodes, per-chunk smart-pointer control blocks, and repeated
 recursive walks over the same term DAG.
 
-Runtime-sized local arrays now carry a captured length interval. The prover
-checks their byte-size multiplication, and the LLVM backend gives them
+Runtime-sized local arrays carry a captured length interval. The prover checks
+extent arithmetic and byte-size multiplication as separate obligations. On
+the current 64-bit target, the declared `u32` domain alone proves that any
+successfully evaluated `u32` extent times a four-byte element fits `usize`;
+failure to prove arithmetic inside the extent therefore does not produce a
+second allocation-size diagnostic. The LLVM backend gives runtime arrays
 structural lexical cleanup. This is a safe ownership mechanism, but it is not
 yet the general region/provenance/lifetime domain needed for arbitrary views or
 raw pointers.
 
 The remaining precision limits are fact-domain limits, not missing source CFG.
-The current engine cannot yet represent facts such as:
+The current engine still cannot generally represent or infer:
 
-- `destination_pos * 3 == source_pos * 4`;
-- `source_pos % 4 == 0`;
-- `first + count <= values.len`;
-- `masked & 0x3f <= 63`;
-- a relation preserved across two induction variables;
+- interval endpoints or literal magnitudes above `u64.max`, despite preserving
+  wider declared LLVM integer widths;
+- general signed wrap-aware intervals;
+- nonlinear polynomial relations between independently varying terms;
+- bounded path disjunctions or complete disequality sets;
+- conditional, multi-backedge, nonzero-origin, or nonlinear recurrences;
 - a relational postcondition of a helper that contains a loop, `goto`, or
-  recursive call.
+  recursive call;
+- memory contents, sub-slice offsets, or general pointer provenance.
 
 ## Soundness and trust-boundary audit
 
@@ -251,14 +275,20 @@ are rejected.
 ### Fact domain
 
 - Unsigned intervals only; signed values are mostly unknown.
-- Magnitudes and facts stop at `u64`, despite wider source integer types.
+- Compact interval endpoints and source literals stop at `u64`, despite wider
+  source integer types. Comparisons can nevertheless place a wider unsigned
+  term inside a precise `u64`-bounded interval, and checked arithmetic then
+  uses the actual declared width.
 - No wrap-aware bit-vector intervals; a wrapping result that exceeds the
   nonnegative host interval is conservatively forgotten.
 - A wrapping affine operation is treated as its mathematical counterpart only
   when operand intervals prove that the concrete operation does not wrap.
-- No known-bit or mask reasoning for bitwise operators and shifts.
-- No congruence or divisibility reasoning.
-- No affine equalities, difference constraints, or general linear inequalities.
+- Known-bit masks currently cover unsigned widths through 64 bits.
+- Congruences use a compact `u64` modulus/residue and intentionally forget
+  unsupported wrapping or oversized forms.
+- Affine normalization supports checked add/subtract, constant multiply, and
+  constant left shift. Bounded elimination is deterministic and deliberately
+  incomplete once a state exceeds its constraint/term budgets.
 - Almost no disequality reasoning beyond `value != 0`.
 - No bounded disjunctions or path predicates.
 - No array-content, pointer-origin, provenance, or general alias model. Runtime
@@ -271,9 +301,14 @@ are rejected.
   blocks and edges. This includes short-circuit expressions, conditional
   expressions, `break`, `continue`, C-style and range loops, `goto`, labels,
   and `match` cases/defaults.
-- Loops and backward `goto` edges use a worklist fixed point and delayed
-  widening, but there is no narrowing, recurrence discovery, or automatic
-  invariant synthesis yet.
+- Loops and backward `goto` edges use a worklist fixed point, early delayed
+  widening, and bounded narrowing. Uniform fixed-step recurrences over one
+  static backedge produce affine and congruence candidates; all predecessors
+  are joined before a candidate is used.
+- Loop conditions, stable length bounds, checked monotone stores, and accepted
+  recurrences act as automatic invariant candidates. Explicit `invariant`
+  remains necessary for conditional, multiple-backedge, or unsupported
+  relations.
 - The current transfer joins one abstract state per block. It has no bounded
   path disjunction and does not accumulate exclusions for a `match` default.
 - Unreachable blocks are represented and structurally verified, but carry no
@@ -285,8 +320,10 @@ are rejected.
   lexical shadowing is supported and covered by stale-fact regressions.
 - The term DAG is scoped to one prover run and uses only VerificationIR IDs,
   never AST addresses or source spellings.
-- Terms preserve tree shape but do not yet canonicalize commutative operations,
-  reassociate affine expressions, or apply algebraic congruence.
+- Terms preserve tree shape. Proof queries normalize affine add/subtract,
+  constant multiply/shift, substitute proved equalities, and exploit modular
+  spacing, but there is not yet general commutative congruence closure or an
+  e-graph rewrite system.
 - Branch states share sparse ID chunks through arena-backed copy-on-write
   tables. Relations use sorted inline storage. Relevant-fact slicing and
   immutable state deltas could reduce copying further in very large CFGs.
@@ -301,11 +338,11 @@ are rejected.
   recursion, and unsupported constructs conservatively discard the inferred
   result bound. Parameters assigned by the helper and actual terms invalidated
   by an `out` effect are excluded from caller-relative bounds.
-- Helper-result bounds are currently independent. For example, interpreting
-  `min(k, n - k)` records `result <= k` and `result <= n - k`, but
-  cannot combine those facts with `k + (n - k) == n` to derive
-  `result <= floor(n / 2)`. This is a known precision gap, not a reason to add
-  a `min`-specific AST rule.
+- Helper-result bounds participate in the ordinary affine reduced product. For
+  example, `min(k, n - k)` records `result <= k` and
+  `result <= n - k`; together with the checked subtraction relation and the
+  declared `u32` domain, those generic facts prove `result + 1u32` from
+  `k <= n` alone. There is no `min` spelling or AST special case.
 - Summaries are cached for the prover run. They are not yet serialized for
   incremental builds or represented as general relational formulas.
 - There are local place/region effect records, but no cached interprocedural
@@ -316,19 +353,22 @@ are rejected.
 ### Proof search and diagnostics
 
 - VerificationIR and the normalized typed term DAG supply identity, explicit
-  control flow, structural dependency, and simple constant-offset traversal,
-  but not yet a general logical normalization system.
-- There is no congruence closure, rewrite engine, SAT/SMT backend, general
-  induction, or lemma mechanism. A narrow abstract transfer currently
-  synthesizes stable upper bounds for resolved unsigned variables whose loop
-  writes are all non-increasing.
+  control flow, structural dependency, affine normalization, bounded
+  elimination, and modular/known-bit reductions, but not yet a general logical
+  normalization system.
+- There is no general congruence-closure rewrite engine, SAT/SMT backend,
+  general induction, or lemma mechanism. The abstract interpreter synthesizes
+  stable monotone bounds and a conservative subset of paired fixed-step
+  recurrences.
 - Failure reports the unmet obligation but no counterexample, relevant path,
   derived fact chain, or smallest missing precondition.
 - Regression tests cover malformed IR, CFG edge kinds, phi/dominance failures,
   shadowing, effects, every audited control-flow defect, checked/wrapping
   arithmetic, contract safety, call-site disjointness, exact LSP provenance,
   tiny-width exhaustive arithmetic, deterministic generated programs, and a
-  many-call scaling case.
+  many-call scaling case, affine complementary bounds, allocation diagnostic
+  independence, known-bit contradictions, modular loop facts, safe narrowing,
+  and rejection of nonuniform recurrence candidates.
   Any newly found soundness defect must gain a rejecting regression before its
   repair.
 
@@ -476,8 +516,8 @@ Internal edge assumptions are generated from `if`, loop conditions, `match`,
 and `requires`. Internal assertions represent safety obligations. These are IR
 operations, not new source statements.
 
-Full memory SSA, offset/extent region relations, arbitrary-width abstract
-values, and solver-ready verification conditions remain later phases. Their
+Full memory SSA, offset/extent region relations, interval magnitudes above
+`u64.max`, and solver-ready verification conditions remain later work. Their
 absence is fail-closed and does not route proof back through the AST.
 
 ## Layered proof engine
@@ -512,25 +552,28 @@ and an interval can discharge a shift or array bound without invoking a solver.
 
 ### Loop invariant inference
 
-At each loop header:
+The implemented Phase 2 subset does the following at each loop header:
 
 1. Join every entry and back edge, including each `continue`.
 2. Iterate abstract transfer functions to a fixed point.
 3. Use widening for termination, followed by narrowing for precision.
 4. Derive recurrences from phi values and assignments.
-5. Generate candidate invariants from loop conditions, entry contracts,
-   bounds obligations, sequence lengths, affine recurrences, and congruences.
-6. Eliminate non-inductive candidates and prove survivors on every back edge.
+5. Generate bounded candidates from loop conditions, entry contracts,
+   sequence lengths, uniform affine recurrences, and congruences.
+6. Admit a recurrence only for one static backedge with the same checked
+   constant update on every path; otherwise forget it.
 7. Treat each `break` state as a separate exit; apply the negated condition
    only to the normal exit.
 
-This should infer Base64 cursor ratios and congruences, and the binary-search
-relation `first + count <= values.len`, without proof-only runtime branches.
+This infers the Base64 cursor ratios and congruences and the canonical
+half-open binary-search bounds without proof-only runtime branches. General
+candidate generation, induction, multiple-backedge recurrence solving, and
+counterexample-guided refinement remain later work.
 
 ### Solver fallback
 
-Unresolved verification conditions go through a backend-neutral incremental
-solver interface supporting, in stages:
+Phase 3 will send only unresolved verification conditions through a
+backend-neutral incremental solver interface supporting, in stages:
 
 - quantifier-free fixed-width bit vectors;
 - linear integer arithmetic used for non-wrapping range views;
@@ -645,7 +688,7 @@ Add several independent layers:
 Key acceptance programs are:
 
 - Base64 encode/decode with no proof-only bounds branches in its inner loops;
-- binary search with inferred `first + count <= values.len`;
+- half-open binary search with inferred `first <= middle < last <= values.len`;
 - UTF-8 validation using normal short-circuit `if` conditions;
 - CRC without a restated loop-condition invariant;
 - FNV/CRC-style modulo arithmetic confined to call-free `wrapping` regions;
@@ -700,32 +743,51 @@ not implemented remain rejected before LLVM.
   dense, relation joins are linear over sorted sets, dominance uses a compact
   CFG/idom tree, and proof states use reusable paged arenas.
 
-### Phase 2: relational inference and loops
+### Phase 2: relational inference and loops — complete
 
-- Add arbitrary-width intervals, known bits, congruences, difference
-  constraints, and affine equalities.
-- Combine relational return facts with normalized checked-arithmetic
-  equalities. The acceptance regression is `selected = min(k, n - k)` followed
-  by `selected + 1u32`, proved from `k <= n` alone for `u32`; the implementation
-  must be helper-agnostic and operate on typed proof terms.
-- Extend the existing worklist and delayed widening with narrowing, recurrence
-  analysis, and automatic invariant candidates.
-- Remove the temporary proof-only `if` branches from Base64 and binary search.
+- Compact intervals now refine unsigned terms of any declared width when the
+  bound is within the current `u64` literal surface. Known-bit masks,
+  congruences, strict/difference relations, normalized affine equalities, and
+  bounded linear elimination cooperate as a reduced product.
+- Relational helper-return facts combine with checked-arithmetic equalities.
+  The acceptance regression `selected = min(k, n - k)` followed by
+  `selected + 1u32` is proved from `k <= n` alone for `u32`. The implementation
+  is helper-agnostic and operates only on typed VerificationIR terms.
+- The worklist widens changing backedges early, then performs sound
+  forward-swept narrowing. A conservative recurrence pass infers paired,
+  exact-zero, positive fixed-step cursors for a single static backedge and
+  derives affine, quotient, and modular facts.
+- Base64 encode/decode and canonical half-open binary search contain no
+  proof-only bounds branches. Conditional/nonuniform recurrence tests remain
+  rejected, and the former wrapping-subtraction and edge-order regressions
+  remain covered.
+- Runtime-array extent arithmetic and byte-size fitting are independent
+  obligations. On the current 64-bit target, a `u32` extent multiplied by a
+  four-byte element is discharged from the declared domain, conditional on the
+  separate extent-expression proof, so an unproved checked add does not cause a
+  cascading allocation diagnostic.
+
+The source literal decoder still caps magnitudes at `u64.max`; replacing that
+surface and the compact endpoint representation is distinct from preserving
+arbitrary declared integer widths and remains documented as a language limit.
 
 ### Phase 3: solver-backed verification
 
 - Add normalized verification conditions and incremental bit-vector/linear
-  arithmetic queries.
+  arithmetic queries only as a fallback after the Phase 2 domains fail.
 - Add relevant-fact slicing, caching, budgets, countermodels, and proof traces.
+  The complementary-minimum and allocation-size cases are Phase 2 fast-path
+  obligations and must never depend on SMT availability.
 
 ### Phase 4: modular whole-AST summaries
 
 - Add `ensures`, effects/frame conditions, purity, SCC summary inference, and
   recursion measures.
 - Infer and cache relational summaries for private helpers while keeping
-  exported contracts stable. Phase 2 may initially obtain the complementary-
-  minimum proof by call-site interpretation; this phase must preserve it
-  without reinterpreting the callee.
+  exported contracts stable. Phase 2 obtains the complementary-minimum proof
+  by combining the cached helper bounds at the call site; this phase must
+  preserve it in a general relational summary without reinterpreting the
+  callee.
 
 ### Phase 5: memory and alias proofs
 

@@ -42,7 +42,9 @@ The package has focused GoogleTest targets for:
   emission;
 - deterministic VerificationIR lowering, malformed-IR rejection, CFG edge
   goldens, phi/dominance checks, exact provenance, exhaustive tiny-width
-  arithmetic, generated programs, and bounded prover scaling;
+  arithmetic, generated programs, affine complementary bounds, known bits,
+  congruences, recurrence/narrowing soundness, nonuniform-loop rejection,
+  allocation-diagnostic independence, and bounded prover scaling;
 - formatter behavior and every formatter CLI mode;
 - LLVM lowering, target selection, compiler CLI modes, linking, and execution;
 - every example program, including captured stdout/stderr;
@@ -96,7 +98,10 @@ sudo dnf install -y /path/printed/for/rhenium_rpm.rpm
 ```
 
 `make` only creates the package; it does not modify the host installation.
-The RPM currently has NEVRA `rhenium-0.2.0-4.<arch>` and installs under
+The documented package command uses the optimized mode so the installed
+compiler and continuously running language server do not inherit development
+code-generation overhead.
+The RPM currently has NEVRA `rhenium-0.2.0-5.<arch>` and installs under
 `/usr/local`. It declares the system LLVM and platform runtime RPMs and
 contains only the compiler, formatter, and language server.
 

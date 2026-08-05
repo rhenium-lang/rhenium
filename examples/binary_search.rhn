@@ -1,19 +1,16 @@
 module examples.binary_search;
 isize binary_search(const u8[] values, u8 needle) requires values.len <= usize(isize.max) {
     var usize first = 0usize;
-    var usize count = values.len;
-    while (count != 0usize) {
-        const usize step = count / 2usize;
-        const u65 wide_middle = u65(first) + u65(step);
-        if (wide_middle >= u65(values.len)) {
-            return -1isize;
-        }
-        const usize middle = usize(wide_middle);
-        if (values[middle] < needle) {
+    var usize last = values.len;
+    while (first < last) {
+        const usize span = last - first;
+        const usize step = span / 2usize;
+        const usize middle = first + step;
+        const u8 candidate = values[middle];
+        if (candidate < needle) {
             first = middle + 1usize;
-            count = (count - 1usize) / 2usize;
-        } else if (needle < values[middle]) {
-            count = step;
+        } else if (needle < candidate) {
+            last = middle;
         } else {
             return isize(middle);
         }

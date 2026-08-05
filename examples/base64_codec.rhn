@@ -20,8 +20,6 @@ inline usize encoded_len(usize count) requires count <= 3usize * (usize.max / 4u
 inline usize decoded_capacity(usize count) {
     return(count / 4usize) * 3usize;
 } // Encode any byte slice. The destination contract is a caller obligation.
-// The explicit loop/branch relations are proof facts for every memory access;
-// the compiler never inserts an implicit bounds check.
 
 usize encode(noalias const u8[] source, noalias u8[] destination) requires source.len <= 3usize * (usize.max / 4usize) requires destination.len >= encoded_len(
     source.len
@@ -29,11 +27,6 @@ usize encode(noalias const u8[] source, noalias u8[] destination) requires sourc
     var usize source_pos = 0usize;
     var usize destination_pos = 0usize;
     while (source_pos < source.len && source_pos + 2usize < source.len) {
-        // This follows from the capacity contract. Spelling it here also gives
-        // the deliberately small first prover a local relational fact.
-        if (destination_pos >= destination.len || destination_pos + 3usize >= destination.len) {
-            return destination_pos;
-        }
         const u8 a = source[source_pos + 0usize];
         const u8 b = source[source_pos + 1usize];
         const u8 c = source[source_pos + 2usize];
@@ -50,24 +43,21 @@ usize encode(noalias const u8[] source, noalias u8[] destination) requires sourc
         destination_pos += 4usize;
     }
     if (source_pos < source.len) {
-        if (destination_pos >= destination.len || destination_pos + 3usize >= destination.len) {
-            return destination_pos;
-        }
         const u8 a = source[source_pos];
         const u6 i0 = u6((a & 0xfcu8) >> 2u8);
         const u6 i1 = u6((a & 0x03u8) << 4u8);
-        destination[destination_pos + 0usize] = alphabet[i0];
-        destination[destination_pos + 1usize] = alphabet[i1];
+        var u8 second = alphabet[i1];
+        var u8 third = b'=';
         if (source_pos + 1usize < source.len) {
             const u8 b = source[source_pos + 1usize];
             const u6 i2 = u6((b & 0x0fu8) << 2u8);
-            destination[destination_pos + 1usize] = alphabet[u6(i1 | u6((b & 0xf0u8) >> 4u8))];
-            destination[destination_pos + 2usize] = alphabet[i2];
-            destination[destination_pos + 3usize] = b'=';
-        } else {
-            destination[destination_pos + 2usize] = b'=';
-            destination[destination_pos + 3usize] = b'=';
+            second = alphabet[u6(i1 | u6((b & 0xf0u8) >> 4u8))];
+            third = alphabet[i2];
         }
+        destination[destination_pos + 0usize] = alphabet[i0];
+        destination[destination_pos + 1usize] = second;
+        destination[destination_pos + 2usize] = third;
+        destination[destination_pos + 3usize] = b'=';
         destination_pos += 4usize;
     }
     return destination_pos;
@@ -84,14 +74,6 @@ DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usiz
         return.invalid_padding;
     }
     while (source_pos < source.len) {
-        // Divisibility and the four-byte cursor make this true for every
-        // conforming call; the branch exposes that fact to today's prover.
-        if (source_pos + 3usize >= source.len) {
-            return.invalid_padding;
-        }
-        if (destination_pos >= destination.len || destination_pos + 2usize >= destination.len) {
-            return.invalid_padding;
-        }
         const u8 c0 = source[source_pos + 0usize];
         const u8 c1 = source[source_pos + 1usize];
         const u8 c2 = source[source_pos + 2usize];

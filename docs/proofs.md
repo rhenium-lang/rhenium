@@ -44,14 +44,19 @@ reasoning only when reaching facts prove that this evaluation cannot wrap.
 
 Its abstract state currently tracks:
 
-- inclusive unsigned intervals for scalar terms;
+- inclusive unsigned intervals for scalar terms, including `u64`-bounded
+  refinements of values whose declared width is greater than 64 bits;
 - exact constants from literals and enum cases;
 - declared unsigned-width domains, so `u6` proves an index into `T[64]`;
-- `index < slice.len` relations;
-- transitive scalar `left <= right` relations, including small constant
-  offsets such as `cursor - 1 <= cursor`;
-- interval reduction across those relations, so `a <= b` propagates an upper
-  bound on `b` back to `a` and a lower bound on `a` forward to `b`;
+- `index < slice.len` and `index <= slice.len` relations;
+- sorted strict and non-strict scalar relations;
+- normalized affine expressions, equality substitution, and bounded
+  difference-constraint/Fourier-Motzkin elimination;
+- known-zero/known-one masks for unsigned values through 64 bits;
+- exact and modular congruences, including `%` refinements and fixed-step loop
+  spacing;
+- reduced-product propagation across interval, affine, bit, congruence, and
+  length domains;
 - minimum known lengths;
 - captured intervals and source relations for runtime-sized array lengths;
 - nonzero scalar-path facts;
@@ -79,6 +84,12 @@ At a call, actual intervals, lengths, nonzero facts, and formal relations are
 bound to the callee's place-term IDs once. Contracts and body inference
 then use the ordinary term evaluator; there is no second source-text or
 expression-reprinting substitution mechanism.
+
+Relational helper facts are not treated independently. If a helper result is
+bounded by both `k` and `n - k`, the affine reducer may combine those bounds
+with `k <= n`, the checked subtraction relation, and the declared integer
+domain. This is how the prover establishes the complementary-minimum theorem;
+there is no helper-name, source-text, or `min` AST special case.
 
 Facts from different abstract domains are combined by intersection. For
 example, refining `source.len < usize.max` cannot replace the exact length
@@ -238,7 +249,7 @@ directly from the extent expression, so `values[count]` needs no communicating
 guard. Runtime arrays are noncopyable owners, and only a temporary slice view
 may cross a call.
 
-### Known precision gap: complementary minima
+### Complementary minima
 
 The `u32` extent arithmetic below is mathematically safe with only `k <= n`:
 
@@ -253,23 +264,42 @@ most `floor(n / 2)`. For `u32`, `selected` is therefore at most
 On a 64-bit target, the corresponding `u32` array byte extent also fits
 `usize`; a narrower target must prove its separate allocation-size obligation.
 
-The current prover does not derive this combined relation. Its inferred helper
-summary records the two independent facts `selected <= k` and
-`selected <= n - k`; neither independently excludes `u32.max`. Consequently,
-it currently rejects the extent unless another fact supplies an individual
-strict upper bound. This accepted temporary contract is sufficient:
+Phase 2 derives this relation generically. The helper summary contributes
+`selected <= k` and `selected <= n - k`; affine normalization combines them
+with the checked relation for `n - k`, the contract `k <= n`, and the declared
+`u32` domain. `selected + 1u32`, the nonzero captured array length,
+`values[0u32]`, and `values[selected]` are therefore all proved without an
+extra maximum contract.
+
+The allocation-size check is deliberately separate from the checked-add
+obligation. On the current 64-bit target every successfully evaluated `u32`
+extent times a four-byte element fits `usize`. If the compiler cannot prove the
+`+` inside an extent, it reports that arithmetic error but does not cascade a
+second allocation-size error. A `usize`-wide or otherwise genuinely oversized
+extent must still establish its byte bound.
+
+The executable regression also covers the complete dynamic-programming loop:
 
 ```rhenium
+u32 choose(u32 n, u32 k)
 requires k <= n
-requires n < u32.max
+{
+    var u32 selected = min(k, n - k);
+    var u32[selected + 1u32] values;
+    values[0u32] = 1u32;
+    for (var u32 row = 0u32; row < n; row += 1u32) {
+        var u32 column = min(row + 1u32, selected);
+        for (; column > 0u32; column -= 1u32) {
+            wrapping { values[column] += values[column - 1u32]; }
+        }
+    }
+    return values[selected];
+}
 ```
 
-The second clause is a prover-precision bridge, not a mathematical requirement
-of the allocation. It excludes otherwise safe calls with `n == u32.max` and
-should be removed once the relational proof is implemented. Do not add a
-special rule for this function or inspect source spelling. The general solution
-must combine relational helper results, checked-arithmetic equalities such as
-`k + (n - k) == n`, and machine-width obligations over the typed proof terms.
+`row < n` proves both `row + 1u32` and the iteration increment; the inner
+condition proves the wrapping subtraction is mathematically exact for its
+index use. Only the binomial-value addition is intentionally modulo `u32`.
 
 ## Loops
 
@@ -304,6 +334,23 @@ Facts use dense VerificationIR function/place IDs; names, formatted source
 strings, and AST addresses do not participate. Calls through `out`, wrapping
 subtraction, increasing assignments, and unrecognized writes invalidate the
 dependent terms conservatively.
+
+For one static backedge, Phase 2 also records uniform checked constant-step
+updates. Two unsigned cursors that both start at zero and advance by fixed
+positive amounts on every path gain a scaled affine equality, exact quotient
+forms, and modular spacing. This proves the `3:4` encode and `4:3` decode cursor
+relations in the Base64 example. Widening is followed by bounded
+forward-swept narrowing: backward edges come from the previous complete state,
+forward edges use the already narrowed state, and every predecessor is joined
+before a refinement is admitted. This avoids both one-block-per-round latency
+and edge-order-dependent false proofs.
+
+The recurrence recognizer is deliberately conservative. Multiple backedges,
+conditional or unequal updates, wrapping updates, nonzero starting points, and
+nonlinear recurrences are not inferred. The ordinary proof can still succeed
+from condition/contract facts or an explicit additional `invariant`; otherwise
+the obligation fails closed. Phase 3 is a fallback for harder verification
+conditions, not a prerequisite for the Phase 2 recurrence fast path.
 
 A loop condition is negated only on its normal condition-false exit. Every
 `break` records the facts on that exact edge, and the post-loop state joins the
@@ -364,9 +411,12 @@ destinations.
 
 ## Current limitations
 
-The first prover is intentionally small and auditable. Its intervals represent
-nonnegative magnitudes through `u64`; signed-negative and wider facts are often
-rejected conservatively. It does not yet solve nonlinear symbolic arithmetic,
-arbitrary signed intervals, disjunction-heavy loop invariants, or general
-interprocedural alias facts. Failure to solve is a compile error, never
-permission to insert a hidden runtime check or unchecked LLVM operation.
+The prover remains bounded and auditable. Compact endpoints and source
+literals represent nonnegative magnitudes through `u64`; wider unsigned terms
+can be refined into that range and are checked against their real declared
+width, while signed-negative or truly larger endpoints are rejected
+conservatively. It does not yet solve nonlinear symbolic arithmetic, arbitrary
+signed intervals, conditional/multiple-backedge recurrences,
+disjunction-heavy loop invariants, or general interprocedural alias facts.
+Failure to solve is a compile error, never permission to insert a hidden
+runtime check or unchecked LLVM operation.

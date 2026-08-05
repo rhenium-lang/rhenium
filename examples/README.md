@@ -20,7 +20,7 @@ quota.
 | `fnv1a.rhn` | native-width hashing and wrapping multiplication | 0 |
 | `base64_codec.rhn` | arbitrary-length strict Base64 encode/decode with tails, `u6`, `lut`, contracts, bit extraction, and hosted output | 0 |
 | `parse_decimal.rhn` | checked multiply/add overflow, enum errors, and an `out` parameter | 255 |
-| `n_choose_k.rhn` | C-style loops, inferred descending bounds, runtime-sized arrays, reverse dynamic programming, and scoped cleanup | 0 |
+| `n_choose_k.rhn` | complementary affine bounds from `k <= n`, C-style loops, runtime-sized arrays, reverse dynamic programming, and scoped cleanup | 0 |
 
 The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a

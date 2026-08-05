@@ -7,16 +7,15 @@ u32 min(u32 a, u32 b) {
     }
 }
 
-u32 n_choose_k(u32 n, u32 k) requires k <= n requires n <= 34u32 {
+u32 n_choose_k(u32 n, u32 k) requires k <= n {
     var u32 selected = min(k, n - k);
     var u32[selected + 1u32] dp;
     dp[0u32] = 1u32;
-    for (var u32 row = 1u32; row < n + 1u32; row += 1u32) {
-        var u32 column = min(row, selected);
+    for (var u32 row = 0u32; row < n; row += 1u32) {
+        var u32 column = min(row + 1u32, selected);
         for (; column > 0u32; column -= 1u32) {
-            // With n <= 34 all partial sums fit u32. The prover does not yet
-            // carry quantified facts about array contents, so `wrapping`
-            // supplies explicit modulo semantics without changing this result.
+            // The prover does not yet carry quantified facts about array
+            // contents, so this addition explicitly has modulo-u32 semantics.
             wrapping {
                 dp[column] += dp[column - 1u32];
             }

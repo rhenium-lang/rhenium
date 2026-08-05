@@ -1098,6 +1098,70 @@ requires count < u32.max
 		EXPECT_TRUE(checked.semantics.proof_complete);
 	}
 
+	TEST(RheniumSemantics, CombinesComplementaryHelperBoundsForRuntimeExtent)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 lower_of(u32 first, u32 second) {
+    if (second < first) { return second; }
+    return first;
+}
+
+u32 choose_storage(u32 n, u32 k)
+requires k <= n
+{
+    var u32 selected = lower_of(k, n - k);
+    var u32[selected + 1u32] values;
+    values[0u32] = 1u32;
+    return values[selected];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, ProvesCompleteChooseKLoopFromItsEssentialContract)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 lower_of(u32 first, u32 second) {
+    if (second < first) { return second; }
+    return first;
+}
+
+u32 choose(u32 n, u32 k)
+requires k <= n
+{
+    var u32 selected = lower_of(k, n - k);
+    var u32[selected + 1u32] values;
+    values[0u32] = 1u32;
+    for (var u32 row = 0u32; row < n; row += 1u32) {
+        var u32 column = lower_of(row + 1u32, selected);
+        for (; column > 0u32; column -= 1u32) {
+            wrapping { values[column] += values[column - 1u32]; }
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, DoesNotCascadeAllocationSizeAfterExtentArithmeticFailure)
+	{
+		CheckedSource checked = Check(R"rhn(
+void unproved_extent(u32 count) {
+    var u32[count + 1u32] values;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `+` does not overflow"));
+		EXPECT_FALSE(HasMessage(
+			checked.semantics,
+			"runtime array allocation size fits usize"
+		));
+	}
+
 	TEST(RheniumSemantics, ChecksRuntimeArrayExtentAndAllocationSize)
 	{
 		CheckedSource signed_extent = Check(R"rhn(

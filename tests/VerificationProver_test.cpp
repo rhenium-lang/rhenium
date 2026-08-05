@@ -136,7 +136,6 @@ u32 minimum(u32 left, u32 right) {
 
 u32 choose(u32 count, u32 offset)
 requires offset <= count
-requires count < u32.max
 {
     var u32 selected = minimum(offset, count - offset);
     return selected + 1u32;
@@ -145,6 +144,144 @@ requires count < u32.max
 		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
 		EXPECT_TRUE(proved.proof.supported);
 		EXPECT_TRUE(proved.proof.complete);
+	}
+
+	TEST(RheniumVerificationProver, BoundsArbitraryWidthIntegersFromContracts)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u65 increment(u65 value)
+requires value <= 18446744073709551615u65
+{
+    return value + 1u65;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete);
+	}
+
+	TEST(RheniumVerificationProver, UsesKnownBitsToRejectImpossibleComparisons)
+	{
+		ProvedSource proved = Prove(R"rhn(
+void impossible(u8 value) {
+    if ((value | 0x80u8) < 0x80u8) {
+        return;
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "condition term is provably always false"));
+	}
+
+	TEST(RheniumVerificationProver, UsesKnownBitsToProveMaskedArrayIndexes)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u8 select_masked(u8 value) {
+    var u8[64] table;
+    return table[value & 0x3fu8];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
+	}
+
+	TEST(RheniumVerificationProver, PreservesCongruencesAcrossLoopRecurrences)
+	{
+		ProvedSource proved = Prove(R"rhn(
+void touch_even_slots() {
+    var u8[1] slot;
+    var u8 index = 0u8;
+    while (index < 20u8) {
+        slot[index % 2u8] = 1u8;
+        index += 2u8;
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
+		EXPECT_GT(proved.proof.statistics.narrowing_rounds, 0u);
+	}
+
+	TEST(RheniumVerificationProver, InfersScaledCursorRecurrencesAndRoundedCapacities)
+	{
+		ProvedSource proved = Prove(R"rhn(
+usize encoded_capacity(usize count)
+requires count <= 3usize * (usize.max / 4usize)
+{
+    return ((count + 2usize) / 3usize) * 4usize;
+}
+
+usize decoded_capacity(usize count) {
+    return (count / 4usize) * 3usize;
+}
+
+void encode_shape(const u8[] source, u8[] destination)
+requires source.len <= 3usize * (usize.max / 4usize)
+requires destination.len >= encoded_capacity(source.len)
+requires destination.len <= usize.max - 3usize
+{
+    var usize source_position = 0usize;
+    var usize destination_position = 0usize;
+    while (source_position < source.len && source_position + 2usize < source.len) {
+        destination[destination_position + 3usize] = source[source_position + 2usize];
+        source_position += 3usize;
+        destination_position += 4usize;
+    }
+    if (source_position < source.len) {
+        destination[destination_position + 3usize] = source[source_position];
+    }
+}
+
+void decode_shape(const u8[] source, u8[] destination)
+requires source.len <= usize.max - 3usize
+requires destination.len >= decoded_capacity(source.len)
+requires destination.len <= usize.max - 2usize
+{
+    if (source.len % 4usize != 0usize) { return; }
+    var usize source_position = 0usize;
+    var usize destination_position = 0usize;
+    while (source_position < source.len) {
+        destination[destination_position + 2usize] = source[source_position + 3usize];
+        source_position += 4usize;
+        destination_position += 3usize;
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
+		EXPECT_GT(proved.proof.statistics.narrowing_rounds, 0u);
+	}
+
+	TEST(RheniumVerificationProver, RejectsNonuniformCursorUpdates)
+	{
+		ProvedSource proved = Prove(R"rhn(
+void uneven(bool short_step, const u8[] source, u8[] destination)
+requires destination.len >= source.len
+{
+    var usize source_position = 0usize;
+    var usize destination_position = 0usize;
+    while (source_position + 1usize < source.len) {
+        if (short_step) {
+            destination_position += 1usize;
+        } else {
+            destination_position += 2usize;
+        }
+        destination[destination_position] = source[source_position];
+        source_position += 2usize;
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "index is in bounds"));
 	}
 
 	TEST(RheniumVerificationProver, CarriesLoopConditionFactsToCForIteration)

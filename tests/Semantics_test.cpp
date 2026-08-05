@@ -704,18 +704,32 @@ access:
 		EXPECT_TRUE(checked.semantics.proof_complete);
 	}
 
-	TEST(RheniumSemantics, RejectsVariableShadowingThatWouldAmbiguateProofFacts)
+	TEST(RheniumSemantics, DistinguishesShadowedVariablesByAstIdentity)
 	{
 		CheckedSource checked = Check(R"rhn(
-i32 shadow(usize index) {
-    if (index == 0) {
-        const usize index = 0;
-        return i32(index);
+u8 shadow(const u8[] input, usize index)
+requires index < input.len
+{
+    {
+        var usize index = 0;
+        index = 0;
     }
-    return 1;
+    return input[index];
 }
 )rhn");
-		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, StillRejectsDuplicateDeclarationsInOneScope)
+	{
+		CheckedSource checked = Check(R"rhn(
+void duplicate() {
+    var u8 value = 0u8;
+    var u8 value = 1u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "duplicate local declaration `value`"));
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
@@ -817,6 +831,32 @@ const u8[3] data = b"abc";
 
 i32 main() {
     return i32(last(data));
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, IntersectsRelationalAndConcreteLengthFactsAcrossContracts)
+	{
+		CheckedSource checked = Check(R"rhn(
+usize grow(usize count)
+requires count < usize.max
+{
+    return count + 1usize;
+}
+
+void consume(const u8[] source, const u8[] destination)
+requires source.len < usize.max
+requires destination.len >= grow(source.len)
+{
+}
+
+const u8[1] source = b"x";
+const u8[2] destination = b"xy";
+
+void caller() {
+    consume(source, destination);
 }
 )rhn");
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
@@ -977,6 +1017,186 @@ void bad(u32 count) {
 		EXPECT_EQ(
 			checked.semantics.diagnostics.front().message,
 			"runtime-sized array initializers are not implemented"
+		);
+	}
+
+	TEST(RheniumSemantics, InfersRuntimeArrayBoundsThroughStructuredHelpers)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 smaller(u32 left, u32 right) {
+    if (left > right) {
+        return right;
+    } else {
+        return left;
+    }
+}
+
+u32 select_for_array(u32 n, u32 k)
+requires k <= n
+requires n - k < u32.max - 1
+requires k < u32.max - 1
+{
+    var u32 selected = smaller(k, n - k);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    return values[selected];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, StructuredHelperSummaryJoinsEveryReturnPath)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 maybe_unbounded(bool choose_left, u32 left, u32 right) {
+    if (choose_left) {
+        return left;
+    }
+    return right;
+}
+
+void allocate(bool choose_left, u32 bounded)
+requires bounded < u32.max
+{
+    var u32 selected = maybe_unbounded(choose_left, bounded, u32.max);
+    var u8[selected + 1] values;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `+` does not overflow"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, StructuredHelperSummaryTracksLocalAssignments)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 clamp_to(u32 value, u32 limit) {
+    if (value > limit) {
+        value = limit;
+    }
+    return value;
+}
+
+void allocate(u32 value, u32 limit)
+requires value < u32.max
+requires limit < u32.max
+{
+    var u32 selected = clamp_to(value, limit);
+    var u8[selected + 1] values;
+    values[0] = 1;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, AssignmentInvalidatesCompositeAstTermBounds)
+	{
+		CheckedSource checked = Check(R"rhn(
+void allocate(u32 n, u32 k, u32 replacement)
+requires k <= n
+requires n - k < u32.max - 1
+{
+    k = replacement;
+    var u8[n - k + 1] values;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `-` does not overflow"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, WrappingOffsetsDoNotMasqueradeAsOrderedAstTerms)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 previous(const u8[] input, usize index)
+requires index < input.len
+{
+    wrapping {
+        return input[index - 1usize];
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that this index is in bounds"));
+		EXPECT_FALSE(HasMessage(checked.semantics, "cannot establish that `-` does not overflow"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, UsesWrappingAffineTermsWhenFactsProveTheyDoNotWrap)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 previous(const u8[] input, usize index)
+requires index > 0usize
+requires index < input.len
+{
+    wrapping {
+        return input[index - 1usize];
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, RejectsConditionContradictedByRequiresRelation)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 redundant(u32 n, u32 k)
+requires k <= n
+{
+    if (k > n) {
+        return 0;
+    }
+    return n - k;
+}
+)rhn");
+		ASSERT_TRUE(HasMessage(checked.semantics, "condition term is provably always false"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, BindsRelationalTermsIntoCalledContracts)
+	{
+		CheckedSource checked = Check(R"rhn(
+void ordered(u32 upper, u32 lower)
+requires lower <= upper
+{
+}
+
+void forward_order(u32 n, u32 k)
+requires k <= n
+{
+    ordered(n, k);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, ReportedChooseKProgramOnlyRejectsItsRedundantBranch)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 min(u32 a, u32 b) {
+    if (a > b) { return b; } else { return a; }
+}
+
+u32 n_choose_k(u32 n, u32 k)
+requires k <= n
+requires n - k < u32.max - 1
+requires k < u32.max - 1
+{
+    if (k > n) {
+        return 0;
+    }
+    var u32 _k = min(k, n - k);
+    var u32[_k + 1] dp;
+    dp[0] = 1;
+    return dp[_k];
+}
+)rhn");
+		ASSERT_EQ(checked.semantics.diagnostics.size(), 1u);
+		EXPECT_EQ(
+			checked.semantics.diagnostics.front().message,
+			"condition term is provably always false"
 		);
 	}
 }  // namespace

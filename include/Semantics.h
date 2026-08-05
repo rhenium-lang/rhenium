@@ -75,16 +75,19 @@ namespace Rhenium
 
 	struct ExpressionInfo
 	{
-		Type     type;
-		Interval interval;
-		bool     is_lvalue  = false;
-		bool     is_mutable = false;
+		Type        type;
+		Interval    interval;
+		const void* symbol      = nullptr;
+		bool        is_wrapping = false;
+		bool        is_lvalue   = false;
+		bool        is_mutable  = false;
 	};
 
 	struct ParameterSymbol
 	{
 		std::string name;
 		Type        type;
+		const void* symbol  = nullptr;
 		bool        noalias = false;
 		bool        out     = false;
 	};
@@ -104,6 +107,7 @@ namespace Rhenium
 		const GlobalDecl* declaration = nullptr;
 		std::string       name;
 		Type              type;
+		const void*       symbol = nullptr;
 	};
 
 	struct EnumSymbol
@@ -138,8 +142,9 @@ namespace Rhenium
 	private:
 		struct Variable
 		{
-			Type type;
-			bool is_mutable = false;
+			Type        type;
+			const void* symbol     = nullptr;
+			bool        is_mutable = false;
 		};
 
 		Type           ResolveType(const TypeSyntax& syntax);
@@ -189,71 +194,126 @@ namespace Rhenium
 		void Prove(const Module& module, SemanticModel& model);
 
 	private:
-		struct Facts
+		using TermId = std::uint32_t;
+
+		enum class TermOperation : std::uint8_t
 		{
-			std::unordered_map<std::string, Interval>        intervals;
-			std::unordered_map<std::string, std::string>     less_than_length;
-			std::vector<std::pair<std::string, std::string>> less_equal;
-			std::unordered_map<std::string, std::uint64_t>   minimum_lengths;
-			std::unordered_map<std::string, Interval>        length_intervals;
-			std::unordered_map<std::string, std::string>     length_sources;
-			std::vector<std::string>                         nonzero;
+			Invalid,
+			Symbol,
+			Constant,
+			Length,
+			Convert,
+			Negate,
+			BitNot,
+			Add,
+			Subtract,
+			Multiply,
+			Divide,
+			Remainder,
+			BitAnd,
+			BitOr,
+			BitXor,
+			ShiftLeft,
+			ShiftRight,
 		};
 
-		void     ProveFunction(const FunctionDecl& function);
-		void     ProveStatement(const Stmt& statement, Facts& facts);
-		void     ProveExpression(const Expr& expression, Facts& facts);
-		void     DiagnoseImpossibleConditionTerms(const Expr& condition, const Facts& facts);
-		Interval Evaluate(const Expr& expression, const Facts& facts) const;
-		Interval EvaluateLength(const std::string& path, const Facts& facts) const;
-		Interval EvaluateContract(
-			const Expr&         expression,
-			const Facts&        facts,
-			const FunctionDecl& callee,
-			const Expr&         call
-		) const;
-		void RefineTrue(const Expr& condition, Facts& facts) const;
-		void RefineFalse(const Expr& condition, Facts& facts) const;
-		void RefineComparison(
-			const Expr&        left,
-			const Expr&        right,
-			const std::string& operation,
-			Facts&             facts
-		) const;
-		bool ProvesBinaryResultFits(const Expr& expression, const Facts& facts) const;
-		bool ProvesLessEqual(const Expr& left, const Expr& right, const Facts& facts) const;
-		bool ProvesPathLessEqual(
-			std::string_view left,
-			std::string_view right,
-			const Facts&     facts
-		) const;
-		bool ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const;
+		struct ProofTerm
+		{
+			TermOperation operation   = TermOperation::Invalid;
+			TermId        left        = 0;
+			TermId        right       = 0;
+			const void*   symbol      = nullptr;
+			std::uint64_t value       = 0;
+			std::uint64_t type_tag    = 0;
+			bool          is_wrapping = false;
+
+			bool operator==(const ProofTerm& other) const
+			{
+				return operation == other.operation && left == other.left && right == other.right
+				    && symbol == other.symbol && value == other.value && type_tag == other.type_tag
+				    && is_wrapping == other.is_wrapping;
+			}
+		};
+
+		struct ProofTermHash
+		{
+			std::size_t operator()(const ProofTerm& term) const;
+		};
+
+		struct Facts
+		{
+			std::unordered_map<TermId, Interval>      intervals;
+			std::unordered_map<TermId, TermId>        less_than_length;
+			std::vector<std::pair<TermId, TermId>>    less_equal;
+			std::unordered_map<TermId, std::uint64_t> minimum_lengths;
+			std::unordered_map<TermId, Interval>      length_intervals;
+			std::unordered_map<TermId, TermId>        length_sources;
+			std::vector<TermId>                       nonzero;
+		};
+
+		struct ResultFlow
+		{
+			Facts    facts;
+			Interval result;
+			bool     has_result        = false;
+			bool     falls_through     = true;
+			bool     summary_supported = true;
+		};
+
+		void       ProveFunction(const FunctionDecl& function);
+		void       ProveStatement(const Stmt& statement, Facts& facts);
+		void       ProveExpression(const Expr& expression, Facts& facts);
+		void       DiagnoseImpossibleConditionTerms(const Expr& condition, const Facts& facts);
+		Interval   Evaluate(const Expr& expression, const Facts& facts) const;
+		Interval   InferCallResult(const Expr& call, const Facts& facts) const;
+		ResultFlow InferResultFlow(const Stmt& statement, const Facts& facts) const;
+		Facts      JoinFacts(Facts left, const Facts& right) const;
+		Facts      BindCallFacts(
+				 const FunctionDecl& callee,
+				 const Expr&         call,
+				 const Facts&        caller_facts
+			 ) const;
+		Interval EvaluateLength(TermId sequence, const Facts& facts) const;
+		void     RefineTrue(const Expr& condition, Facts& facts) const;
+		void     RefineFalse(const Expr& condition, Facts& facts) const;
+		void     RefineComparison(
+				const Expr&        left,
+				const Expr&        right,
+				const std::string& operation,
+				Facts&             facts
+			) const;
+		bool     ProvesBinaryResultFits(const Expr& expression, const Facts& facts) const;
+		bool     ProvesLessEqual(const Expr& left, const Expr& right, const Facts& facts) const;
+		bool     ProvesTermLessEqual(TermId left, TermId right, const Facts& facts) const;
+		Interval EvaluateTerm(TermId term, const Facts& facts) const;
+		bool     ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const;
 		bool ProvesConversionProducesValidEnum(const Expr& expression, const Facts& facts) const;
 		bool IsKnownNonzero(const Expr& expression, const Facts& facts) const;
 		void ForgetAssigned(
-			Facts&                  facts,
-			const std::string_view* names,
-			std::size_t             name_count
+			Facts&             facts,
+			const void* const* symbols,
+			std::size_t        symbol_count
 		) const;
-		bool ProveCondition(
-			const Expr&         condition,
-			const Facts&        facts,
-			const FunctionDecl* callee = nullptr,
-			const Expr*         call   = nullptr
-		) const;
-		bool        ProveIndex(const Expr& expression, const Facts& facts) const;
-		std::string ExpressionPath(const Expr& expression) const;
-		void        Obligation(
-				   const SourceSpan&  span,
-				   const std::string& message,
-				   const std::string& detail = {}
-			   );
+		bool   ProveCondition(const Expr& condition, const Facts& facts) const;
+		bool   ProveIndex(const Expr& expression, const Facts& facts) const;
+		TermId TermFor(const Expr& expression) const;
+		TermId SymbolTerm(const void* symbol, const Type& type) const;
+		TermId InternTerm(const ProofTerm& term) const;
+		bool   TermDependsOn(TermId term, const void* symbol) const;
+		void   Obligation(
+			  const SourceSpan&  span,
+			  const std::string& message,
+			  const std::string& detail = {}
+		  );
 
-		SemanticModel*                m_model = nullptr;
-		Facts                         m_jump_facts;
-		std::vector<std::string_view> m_targeted_labels;
-		std::vector<const Expr*>      m_loop_invariants;
-		std::size_t                   m_unresolved_count = 0;
-		std::uint32_t                 m_wrapping_depth   = 0;
+		SemanticModel*                                               m_model = nullptr;
+		Facts                                                        m_jump_facts;
+		std::vector<std::string_view>                                m_targeted_labels;
+		std::vector<const Expr*>                                     m_loop_invariants;
+		mutable std::vector<ProofTerm>                               m_terms;
+		mutable std::unordered_map<ProofTerm, TermId, ProofTermHash> m_term_ids;
+		mutable std::vector<const FunctionDecl*>                     m_result_summary_stack;
+		std::size_t                                                  m_unresolved_count = 0;
+		std::uint32_t                                                m_wrapping_depth   = 0;
 	};
 }  // namespace Rhenium

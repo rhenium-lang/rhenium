@@ -5,11 +5,12 @@ Status: design plan based on the Rhenium 0.2 implementation audited on
 
 ## Executive assessment
 
-The current `Prover` is a small unsigned interval and path-fact checker. It is
-useful for simple bounds, nonzero-divisor, shift-width, and `requires`
-obligations, but it is not yet a theorem prover or a complete CFG analysis. The
-confirmed stale-fact defects in its AST walk now fail closed; `noalias` and
-contract purity remain explicit trust-boundary gaps described below.
+The current `Prover` is a typed-term relational interval checker over the AST.
+It is useful for bounds, nonzero-divisor, shift-width, `requires`, and
+structured scalar helper-result obligations, but it is not yet a theorem
+prover or a complete CFG analysis. The confirmed stale-fact defects in its AST
+walk now fail closed; `noalias` and contract purity remain explicit
+trust-boundary gaps described below.
 
 Soundness repairs must precede more ambitious inference. A powerful solver
 cannot compensate for a control-flow model that omits a control-flow or write
@@ -41,17 +42,33 @@ into one solver query.
 
 ## Current implementation
 
+The current frontend resolves every name expression to its AST declaration.
+The prover hash-conses proof-relevant typed AST expressions into a term DAG:
+symbol nodes contain that declaration identity, operation nodes contain an
+enum plus child IDs and checked-versus-wrapping semantics, and constants and
+conversions retain type information. It does not print, concatenate, or
+reparse expressions to identify facts.
+
 The current fact state contains:
 
-- inclusive unsigned `u64` intervals keyed by source-name strings;
-- string-encoded `index < slice.len` relations;
-- transitive string-encoded `left <= right` relations with constant-offset
+- inclusive unsigned `u64` intervals keyed by normalized term IDs;
+- structural `index < slice.len` relations;
+- transitive structural `left <= right` relations with constant-offset
   comparison;
 - minimum slice lengths and slice-length intervals;
 - captured runtime-array length intervals and scalar sources;
-- explicit nonzero scalar-path facts;
+- explicit nonzero scalar-term facts;
 - condition and `requires` refinements;
-- a special summary for a call-free function whose body is exactly one return.
+- conservative result inference through acyclic structured helper bodies,
+  including blocks, locals, assignments, branches, matches, and every return.
+
+When multiple domains describe the same value, evaluation intersects them.
+Thus a broad relational refinement cannot overwrite a stronger static array
+length or captured runtime extent.
+
+Calls bind actual facts to formal declaration-term IDs. The same evaluator is
+then used for `requires` and body inference; contract substitution is not a
+parallel string/path evaluator.
 
 The recursive AST walk emits obligations for indexes, non-wrapping arithmetic,
 value-preserving conversions, closed-enum validity, zero divisors, signed
@@ -62,9 +79,10 @@ obligations; division-by-zero, shift-count, bounds, and memory obligations stay
 active. The type checker rejects every actual function call in that region.
 
 Branches copy the complete fact state and join selected maps. Loops forget
-names found by a syntactic assignment-and-`out`-call scan, assume an optional
-user invariant, and analyze one arbitrary body iteration. The condition is
-assumed false after a loop only when no `break` can provide an alternate exit.
+declaration identities found by a syntactic assignment-and-`out`-call scan,
+assume an optional user invariant, and analyze one arbitrary body iteration.
+The condition is assumed false after a loop only when no `break` can provide
+an alternate exit.
 
 Runtime-sized local arrays now carry a captured length interval. The prover
 checks their byte-size multiplication, and the LLVM backend gives them
@@ -80,7 +98,8 @@ search. It cannot represent facts such as:
 - `first + count <= values.len`;
 - `masked & 0x3f <= 63`;
 - a relation preserved across two induction variables;
-- a useful postcondition of a multi-statement helper.
+- a relational postcondition of a helper that contains a loop, `goto`, or
+  recursive call.
 
 ## Soundness and trust-boundary audit
 
@@ -198,6 +217,8 @@ summaries remain necessary because contracts emit no runtime evaluation.
 - Magnitudes and facts stop at `u64`, despite wider source integer types.
 - No wrap-aware bit-vector intervals; a wrapping result that exceeds the
   nonnegative host interval is conservatively forgotten.
+- A wrapping affine operation is treated as its mathematical counterpart only
+  when operand intervals prove that the concrete operation does not wrap.
 - No known-bit or mask reasoning for bitwise operators and shifts.
 - No congruence or divisibility reasoning.
 - No affine equalities, difference constraints, or general linear inequalities.
@@ -225,26 +246,34 @@ summaries remain necessary because contracts emit no runtime evaluation.
 
 ### Names and expressions
 
-- Facts use source strings instead of declaration and SSA value identities.
-- Shadowing is rejected solely to protect that representation.
-- Arithmetic paths are encoded by concatenating strings such as `index+3` and
-  reparsed by a small allocation-free decimal view parser.
-- A branch copies several `unordered_map<string, ...>` objects. This is both
+- AST declaration identity and hash-consed typed term IDs have replaced source
+  strings as proof keys; lexical shadowing is supported and covered by a stale-
+  fact regression.
+- The term DAG is currently scoped to one prover run and uses AST addresses as
+  symbol identity rather than dense, persistent semantic IDs.
+- Terms preserve tree shape but do not yet canonicalize commutative operations,
+  reassociate affine expressions, or apply algebraic congruence.
+- A branch still copies several `unordered_map<TermId, ...>` objects. This is
   allocation-heavy and unsuitable for very large functions or million-line
-  workspaces.
+  workspaces; dense per-function states and deltas remain necessary.
 
 ### Functions
 
-- General postconditions do not exist.
-- The only inferred result summary is a call-free, single-return expression.
+- General declared postconditions do not exist.
+- Acyclic structured scalar helpers are reinterpreted for caller argument
+  ranges, and all reachable returns are joined. Loops, `goto`, recursion, and
+  unsupported constructs conservatively discard the inferred result bound.
+- Inferred summaries are not cached or represented as reusable symbolic
+  formulas, so repeated call sites repeat the AST abstract interpretation.
 - There is no effect, frame, alias, or modified-region summary.
 - There is no call-graph SCC analysis for recursion or mutually recursive
   summaries.
-- Caller information cannot be used through a multi-statement pure helper.
 
 ### Proof search and diagnostics
 
-- There is no normalized logical term representation.
+- The normalized typed term DAG supplies identity, structural dependency, and
+  simple constant-offset traversal, but it is not yet a complete verification
+  IR or logical normalization system.
 - There is no congruence closure, rewrite engine, SAT/SMT backend, induction,
   or lemma mechanism.
 - Failure reports the unmet obligation but no counterexample, relevant path,
@@ -372,7 +401,10 @@ verification IR before proof begins.
 - Preserve source spans and an origin chain on every lowered instruction and
   proof term.
 
-This removes the shadowing restriction and avoids path-string parsing.
+The current term DAG has already removed the shadowing restriction and
+path-string parsing. The verification IR must retain that property while
+replacing transient AST addresses and hash maps with dense, per-function IDs
+and states.
 
 ### Control flow and effects
 
@@ -593,7 +625,8 @@ safety obligation.
 - Lower checked and wrapping arithmetic to distinct verification operations;
   reject calls structurally within wrapping regions.
 - Port the current interval and length checks to the new IR.
-- Remove source-name path maps and the shadowing restriction.
+- Preserve the implemented typed term identities and lexical shadowing while
+  replacing transient AST-address symbol IDs with dense semantic IDs.
 - Differentially compare old and new results only on the old sound subset.
 
 ### Phase 2: relational inference and loops

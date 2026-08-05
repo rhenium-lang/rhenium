@@ -48,8 +48,16 @@ allocate, regardless of intervening source size.
 Top-level declarations are collected before function bodies are checked. A
 single top-level namespace covers functions, globals, enums, and hosted names;
 cross-kind collisions are diagnosed before LLVM sees them. Expression entries
-in `SemanticModel` record their exact type, interval, lvalue state, and
-mutability.
+in `SemanticModel` record their exact type, interval, resolved AST declaration
+identity, lvalue state, and mutability.
+
+Proof-relevant typed expressions are hash-consed into a compact term DAG. Its
+nodes use operation enums and child IDs rather than formatted expression
+strings; symbol nodes point to the resolved declaration, not its spelling.
+This makes lexical shadowing unambiguous and permits structural invalidation of
+facts when a declaration is assigned. The current fact maps are still
+hash-table based; replacing them with dense per-function tables remains a
+scalability step for the planned verification IR.
 
 ## Mandatory proof gate
 

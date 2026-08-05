@@ -127,6 +127,8 @@ conversions use modulo-`2^N` semantics at the destination width. Signed
 `MIN / -1` also yields the declared-width modular result. Division or remainder
 by zero and a shift count greater than or equal to the left operand width remain
 proof errors: wrapping defines overflow, not otherwise undefined operations.
+When reaching facts prove that a wrapping operation does not actually wrap,
+the prover may also use its ordinary mathematical range and ordering facts.
 
 No function call is permitted anywhere inside a wrapping block, including
 hosted output and calls nested in another expression. A call could hide
@@ -335,6 +337,11 @@ the prover establishes is always false is a compile-time error, even when it is
 one side of a larger `&&` or `||`. Short-circuited terms that cannot execute are
 not diagnosed. In particular, `k < 0` is an error when `k` is `u32`; remove the
 impossible test rather than using it as unsigned input validation.
+
+Contract relations participate in the same check. After `requires k <= n`, an
+`if (k > n)` condition is contradictory and therefore an error; it is not a
+runtime validation path because the function may only be called when `k <= n`
+has already been established.
 
 ```rhenium
 retry:

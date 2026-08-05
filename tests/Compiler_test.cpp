@@ -499,6 +499,48 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
+	TEST(RheniumCompiler, CompilesStructuredHelperBoundsIntoANativeRuntimeArray)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "structured_helper_bounds.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+u32 smaller(u32 left, u32 right) {
+    if (left > right) {
+        return right;
+    } else {
+        return left;
+    }
+}
+
+u32 choose_value(u32 n, u32 k)
+requires k <= n
+requires n - k < u32.max - 1u32
+requires k < u32.max - 1u32
+{
+    var u32 selected = smaller(k, n - k);
+    var u32[selected + 1u32] values;
+    values[0u32] = 1u32;
+    values[selected] = 7u32;
+    return values[selected];
+}
+
+i32 main() {
+    return choose_value(10u32, 3u32) == 7u32 ? 0i32 : 1i32;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
+
 	TEST(RheniumCompiler, EmitsAnAArch64ObjectWithoutUsingTheHostTargetInitializer)
 	{
 		const std::string object = TemporaryPath();

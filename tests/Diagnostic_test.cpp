@@ -123,6 +123,34 @@ namespace
 		);
 	}
 
+	TEST(RheniumDiagnostic, ExplainsAConditionContradictedByAContractRelation)
+	{
+		const std::string source = R"rhn(u32 redundant(u32 n, u32 k)
+requires k <= n
+{
+    if (k > n) {
+        return 0;
+    }
+    return n - k;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_NE(parsed.module, nullptr);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+
+		EXPECT_EQ(
+			FormatDiagnostic(semantics.diagnostics.front(), "relation.rhn", source),
+			R"diag(relation.rhn:4:9: error[proof]: condition term is provably always false
+ 4 |     if (k > n) {
+   |         ^~~~~
+   = note: reaching facts prove the left operand is less than or equal to the right operand; therefore `>` cannot be true)diag"
+		);
+	}
+
 	TEST(RheniumDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
 	{
 		const std::string source = "first\n\tsecond thing\nthird\n";

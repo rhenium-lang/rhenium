@@ -19,15 +19,25 @@ underlying integer. An ideal unsuffixed literal may acquire a contextual type
 only when its value fits.
 
 Semantic facts are recorded in `SemanticModel`, including a `Type`, constant
-interval, and lvalue/mutability flags for each expression. Function, global,
-and enum tables are built before bodies are checked, so recursion and forward
-calls have stable symbols.
+interval, resolved declaration identity, and lvalue/mutability flags for each
+expression. Function, global, and enum tables are built before bodies are
+checked, so recursion and forward calls have stable symbols.
 
 ## Prover
 
-The prover consumes the typed AST. Its abstract state currently tracks:
+The prover consumes the typed AST and normalizes proof-relevant expressions
+into an interned term DAG. A term contains an operation enum, typed child term
+IDs, or the exact resolved AST declaration identity for a symbol. Facts never
+key expressions by reprinted source text, so two shadowed declarations named
+`value` remain distinct and an assignment invalidates every composite term
+that structurally depends on that declaration. Operation terms also retain
+whether the typed expression has checked or wrapping arithmetic semantics. A
+wrapping operation participates in affine-order reasoning only when reaching
+facts prove that this particular evaluation cannot wrap.
 
-- inclusive unsigned intervals for scalar paths;
+Its abstract state currently tracks:
+
+- inclusive unsigned intervals for scalar terms;
 - exact constants from literals and enum cases;
 - declared unsigned-width domains, so `u6` proves an index into `T[64]`;
 - `index < slice.len` relations;
@@ -45,10 +55,38 @@ conversions, division/remainder, shifts, and contract calls. Diagnostics say
 establish a fact. A proved value-preserving conversion can carry an existing
 range or length relation into the converted binding.
 
-Single-return, call-free helper functions have a checked proof summary. This
-lets contracts use arithmetic helpers such as `encoded_len(source.len)` without
-executing them at runtime; the helper's own `requires` clauses must also be
-proved before its summary is used.
+The prover also interprets acyclic structured helper bodies over this abstract
+state. It follows blocks, local initializers and assignments, `if`/`else`,
+`match`, and returns, then joins the interval from every reachable return path.
+This is generic body analysis rather than recognition of functions such as
+`min`: any helper using those constructs can convey a result bound to its
+caller. The helper's own `requires` clauses must be established before the
+summary is used. Loops, `goto`, recursion, and unsupported effects currently
+make the inferred result conservatively fall back to its declared type range.
+At a call, actual intervals, lengths, nonzero facts, and formal relations are
+bound to the callee's declaration-term IDs once. Contracts and body inference
+then use the ordinary term evaluator; there is no second source-text or
+expression-reprinting substitution mechanism.
+
+Facts from different abstract domains are combined by intersection. For
+example, refining `source.len < usize.max` cannot replace the exact length
+already supplied by a fixed-array argument; later contracts and helper calls
+continue to see the exact, stronger fact.
+
+For example, if both arguments of this helper are below `u32.max - 1`, every
+reachable return is below that limit as well:
+
+```rhenium
+u32 smaller(u32 left, u32 right) {
+    if (left > right) {
+        return right;
+    }
+    return left;
+}
+```
+
+Consequently, a caller can prove `smaller(a, b) + 1` without an annotation on
+`smaller`, provided its reaching facts bound both actual arguments.
 
 ```text
 type error: integer operator requires operands of the same exact type

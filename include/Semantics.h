@@ -139,6 +139,15 @@ namespace Rhenium
 		bool                                            type_checked   = false;
 		bool                                            proof_checked  = false;
 		bool                                            proof_complete = false;
+		// Phase-1 migration telemetry.  The AST prover remains authoritative
+		// until every program in the old sound subset agrees with the
+		// VerificationIR prover.
+		bool        verification_ir_checked          = false;
+		bool        verification_ir_supported        = false;
+		bool        verification_ir_complete         = false;
+		bool        verification_ir_parity           = false;
+		std::size_t verification_ir_unresolved_count = 0;
+		std::vector<Diagnostic> verification_ir_diagnostics;
 
 		const ExpressionInfo* Get(const Expr* expression) const;
 		ExpressionInfo*       Get(const Expr* expression);

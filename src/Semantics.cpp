@@ -2,6 +2,8 @@
 
 #include "Literals.h"
 #include "StandardLibrary.h"
+#include "VerificationIR.h"
+#include "VerificationProver.h"
 
 #include <algorithm>
 #include <cctype>
@@ -2748,6 +2750,29 @@ namespace Rhenium
 
 	void Prover::Prove(const Module& module, SemanticModel& model)
 	{
+		VerificationBuildResult verification = BuildVerificationIR(module, model);
+		model.diagnostics.insert(
+			model.diagnostics.end(),
+			std::make_move_iterator(verification.diagnostics.begin()),
+			std::make_move_iterator(verification.diagnostics.end())
+		);
+		for (VerificationIRIssue& issue: VerifyVerificationIR(verification.module))
+			model.diagnostics.push_back(
+				Diagnostic{
+					DiagnosticSeverity::Error,
+					DiagnosticPhase::Prover,
+					issue.span,
+					"internal verification IR invariant failed",
+					std::move(issue.message),
+				}
+			);
+		if (HasErrors(model.diagnostics))
+		{
+			model.proof_checked  = true;
+			model.proof_complete = false;
+			return;
+		}
+
 		m_model            = &model;
 		m_unresolved_count = 0;
 		m_wrapping_depth   = 0;
@@ -2775,6 +2800,15 @@ namespace Rhenium
 		model.proof_checked = true;
 		model.proof_complete =
 			model.type_checked && m_unresolved_count == 0 && !HasErrors(model.diagnostics);
+
+		VerificationProofResult verification_proof = ProveVerificationIR(verification.module);
+		model.verification_ir_checked          = verification_proof.checked;
+		model.verification_ir_supported        = verification_proof.supported;
+		model.verification_ir_complete         = verification_proof.complete;
+		model.verification_ir_unresolved_count = verification_proof.unresolved_count;
+		model.verification_ir_parity = verification_proof.supported
+		                             && verification_proof.complete == model.proof_complete;
+		model.verification_ir_diagnostics = std::move(verification_proof.diagnostics);
 	}
 
 	void Prover::ProveFunction(const FunctionDecl& function)

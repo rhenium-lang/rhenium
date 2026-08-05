@@ -25,6 +25,21 @@ namespace
 			if (!HasErrors(result.semantics.diagnostics))
 			{
 				Prover().Prove(*result.parse_result.module, result.semantics);
+				EXPECT_TRUE(result.semantics.verification_ir_checked);
+				EXPECT_TRUE(result.semantics.verification_ir_supported);
+				EXPECT_TRUE(result.semantics.verification_ir_parity)
+					<< "old/new prover acceptance mismatch; old complete="
+					<< result.semantics.proof_complete << ", IR complete="
+					<< result.semantics.verification_ir_complete << ", IR unresolved="
+					<< result.semantics.verification_ir_unresolved_count << "\nfirst IR diagnostic: "
+					<< (result.semantics.verification_ir_diagnostics.empty()
+					        ? std::string("<none>")
+					        : result.semantics.verification_ir_diagnostics.front().message + " — "
+					              + result.semantics.verification_ir_diagnostics.front().detail + " @"
+					              + std::to_string(
+								result.semantics.verification_ir_diagnostics.front().span.begin.offset
+							))
+					<< "\nsource:\n" << source;
 			}
 		}
 		return result;

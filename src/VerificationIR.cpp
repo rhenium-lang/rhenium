@@ -1,0 +1,2438 @@
+#include "VerificationIR.h"
+
+#include "AST.h"
+#include "Literals.h"
+#include "Semantics.h"
+#include "StandardLibrary.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <limits>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+
+namespace Rhenium
+{
+	namespace
+	{
+		template<typename Id>
+		bool InRange(Id id, std::size_t size)
+		{
+			return id.IsValid() && id.value < size;
+		}
+
+		VerificationTypeKind LowerTypeKind(Type::Kind kind)
+		{
+			switch (kind)
+			{
+				case Type::Kind::Error: return VerificationTypeKind::Error;
+				case Type::Kind::UntypedInteger: return VerificationTypeKind::UntypedInteger;
+				case Type::Kind::Void: return VerificationTypeKind::Void;
+				case Type::Kind::Bool: return VerificationTypeKind::Bool;
+				case Type::Kind::Integer: return VerificationTypeKind::Integer;
+				case Type::Kind::Array: return VerificationTypeKind::Array;
+				case Type::Kind::DynamicArray: return VerificationTypeKind::DynamicArray;
+				case Type::Kind::Slice: return VerificationTypeKind::Slice;
+				case Type::Kind::Pointer: return VerificationTypeKind::Pointer;
+				case Type::Kind::Enum: return VerificationTypeKind::Enum;
+			}
+			return VerificationTypeKind::Error;
+		}
+
+		bool ProducesValue(VerificationOperation operation)
+		{
+			switch (operation)
+			{
+				case VerificationOperation::Invalid:
+				case VerificationOperation::Store:
+				case VerificationOperation::Assume:
+				case VerificationOperation::LoopInvariant:
+				case VerificationOperation::Discard: return false;
+				default: return true;
+			}
+		}
+
+		bool IsCheckedOperation(VerificationOperation operation)
+		{
+			return operation == VerificationOperation::CheckedNegate
+			    || operation == VerificationOperation::CheckedAdd
+			    || operation == VerificationOperation::CheckedSubtract
+			    || operation == VerificationOperation::CheckedMultiply
+			    || operation == VerificationOperation::CheckedShiftLeft;
+		}
+
+		bool IsWrappingOperation(VerificationOperation operation)
+		{
+			return operation == VerificationOperation::WrappingNegate
+			    || operation == VerificationOperation::WrappingAdd
+			    || operation == VerificationOperation::WrappingSubtract
+			    || operation == VerificationOperation::WrappingMultiply
+			    || operation == VerificationOperation::WrappingShiftLeft;
+		}
+
+		const char* OperationName(VerificationOperation operation)
+		{
+			switch (operation)
+			{
+				case VerificationOperation::Invalid: return "invalid";
+				case VerificationOperation::Parameter: return "parameter";
+				case VerificationOperation::IntegerConstant: return "integer.constant";
+				case VerificationOperation::BoolConstant: return "bool.constant";
+				case VerificationOperation::ByteStringConstant: return "bytes.constant";
+				case VerificationOperation::StringConstant: return "string.constant";
+				case VerificationOperation::Load: return "load";
+				case VerificationOperation::Store: return "store";
+				case VerificationOperation::AllocateAutomatic: return "automatic.allocate";
+				case VerificationOperation::Length: return "length";
+				case VerificationOperation::Index: return "index";
+				case VerificationOperation::BitExtract: return "bit.extract";
+				case VerificationOperation::Member: return "member";
+				case VerificationOperation::Convert: return "convert";
+				case VerificationOperation::RawPointer: return "raw_pointer";
+				case VerificationOperation::LogicalNot: return "logical.not";
+				case VerificationOperation::BitNot: return "bit.not";
+				case VerificationOperation::CheckedNegate: return "checked.negate";
+				case VerificationOperation::WrappingNegate: return "wrapping.negate";
+				case VerificationOperation::CheckedAdd: return "checked.add";
+				case VerificationOperation::WrappingAdd: return "wrapping.add";
+				case VerificationOperation::CheckedSubtract: return "checked.subtract";
+				case VerificationOperation::WrappingSubtract: return "wrapping.subtract";
+				case VerificationOperation::CheckedMultiply: return "checked.multiply";
+				case VerificationOperation::WrappingMultiply: return "wrapping.multiply";
+				case VerificationOperation::Divide: return "divide";
+				case VerificationOperation::Remainder: return "remainder";
+				case VerificationOperation::BitAnd: return "bit.and";
+				case VerificationOperation::BitOr: return "bit.or";
+				case VerificationOperation::BitXor: return "bit.xor";
+				case VerificationOperation::CheckedShiftLeft: return "checked.shift_left";
+				case VerificationOperation::WrappingShiftLeft: return "wrapping.shift_left";
+				case VerificationOperation::ShiftRight: return "shift_right";
+				case VerificationOperation::Equal: return "equal";
+				case VerificationOperation::NotEqual: return "not_equal";
+				case VerificationOperation::Less: return "less";
+				case VerificationOperation::LessEqual: return "less_equal";
+				case VerificationOperation::Greater: return "greater";
+				case VerificationOperation::GreaterEqual: return "greater_equal";
+				case VerificationOperation::Call: return "call";
+				case VerificationOperation::Phi: return "phi";
+				case VerificationOperation::Assume: return "assume";
+				case VerificationOperation::LoopInvariant: return "loop.invariant";
+				case VerificationOperation::RangeHasNext: return "range.has_next";
+				case VerificationOperation::RangeElement: return "range.element";
+				case VerificationOperation::LookupTable: return "lookup_table";
+				case VerificationOperation::Discard: return "discard";
+			}
+			return "invalid";
+		}
+
+		const char* EdgeName(VerificationEdgeKind kind)
+		{
+			switch (kind)
+			{
+				case VerificationEdgeKind::Normal: return "normal";
+				case VerificationEdgeKind::True: return "true";
+				case VerificationEdgeKind::False: return "false";
+				case VerificationEdgeKind::Case: return "case";
+				case VerificationEdgeKind::Default: return "default";
+				case VerificationEdgeKind::Break: return "break";
+				case VerificationEdgeKind::Continue: return "continue";
+				case VerificationEdgeKind::Goto: return "goto";
+			}
+			return "normal";
+		}
+
+		struct TypeKey
+		{
+			VerificationTypeKind kind;
+			VerificationTypeId   element;
+			VerificationStringId name;
+			std::uint64_t         array_length;
+			std::uint32_t         bit_width;
+			bool                  is_signed;
+			bool                  is_const;
+
+			bool operator==(const TypeKey& other) const
+			{
+				return kind == other.kind && element == other.element && name == other.name
+				    && array_length == other.array_length && bit_width == other.bit_width
+				    && is_signed == other.is_signed && is_const == other.is_const;
+			}
+		};
+
+		struct TypeKeyHash
+		{
+			std::size_t operator()(const TypeKey& key) const
+			{
+				std::size_t value = static_cast<std::size_t>(key.kind);
+				auto mix = [&](std::uint64_t part)
+				{
+					value ^= static_cast<std::size_t>(part) + 0x9e3779b97f4a7c15ull
+					       + (value << 6) + (value >> 2);
+				};
+				mix(key.element.value);
+				mix(key.name.value);
+				mix(key.array_length);
+				mix(key.bit_width);
+				mix(key.is_signed);
+				mix(key.is_const);
+				return value;
+			}
+		};
+
+		class ModuleBuilder;
+
+		class FunctionBuilder
+		{
+		public:
+			FunctionBuilder(
+				ModuleBuilder&      owner,
+				const SemanticModel& model,
+				const FunctionDecl& declaration,
+				VerificationFunction& function
+			);
+			FunctionBuilder(
+				ModuleBuilder&       owner,
+				const SemanticModel& model,
+				const GlobalDecl&    declaration,
+				VerificationFunction& function
+			);
+
+			void Build();
+
+		private:
+			struct LoopTargets
+			{
+				BlockId break_target;
+				BlockId continue_target;
+			};
+
+			OriginId NewOrigin(const SourceSpan& span, OriginKind kind, OriginId parent);
+			BlockId  NewBlock(std::string_view prefix, OriginId origin);
+			void     SetCurrent(BlockId block) { m_current = block; }
+			void     EnsureCurrent(OriginId origin);
+			bool     HasCurrent() const { return InRange(m_current, m_function.blocks.size()); }
+			InstructionId Emit(
+				VerificationOperation operation,
+				VerificationTypeId    type,
+				OriginId              origin,
+				const ValueId*         operands = nullptr,
+				std::size_t            operand_count = 0
+			);
+			ValueId EmitValue(
+				VerificationOperation operation,
+				VerificationTypeId    type,
+				OriginId              origin,
+				const ValueId*         operands = nullptr,
+				std::size_t            operand_count = 0
+			);
+			ValueId EmitPhi(
+				VerificationTypeId                    type,
+				OriginId                              origin,
+				const VerificationPhiInput*           inputs,
+				std::size_t                           input_count
+			);
+			void AddEffect(InstructionId instruction, const VerificationEffect& effect);
+			void TerminateJump(BlockId target, VerificationEdgeKind kind, OriginId origin);
+			void TerminateBranch(
+				ValueId condition,
+				BlockId if_true,
+				BlockId if_false,
+				OriginId origin,
+				bool diagnose_impossible = false
+			);
+			void TerminateSwitch(
+				ValueId                         subject,
+				const std::vector<VerificationEdge>& edges,
+				OriginId                       origin
+			);
+			void TerminateReturn(ValueId value, OriginId origin);
+			void TerminateUnreachable(OriginId origin);
+
+			VerificationTypeId TypeFor(const Type& type);
+			VerificationTypeId TypeFor(const Expr& expression);
+			VerificationTypeId TypeFor(const Stmt& statement);
+			VerificationStringId String(std::string_view text);
+			FunctionId FunctionFor(const FunctionDecl* declaration) const;
+			SymbolId EnsureSymbol(
+				const void*             identity,
+				std::string_view        name,
+				const Type&             type,
+				VerificationSymbolKind kind,
+				OriginId                origin,
+				bool                    is_mutable,
+				bool                    noalias = false,
+				bool                    out = false
+			);
+			SymbolId SymbolForExpression(const Expr& expression, OriginId origin);
+			PlaceId  PlaceForExpression(const Expr& expression, OriginId origin);
+			RegionId RegionForExpression(const Expr& expression, OriginId origin);
+			RegionId UnknownRegion(OriginId origin);
+			ValueId  LoadExpressionPlace(const Expr& expression, OriginId origin);
+			void      RegisterParameters();
+			void      RegisterLabels(const Stmt* statement);
+			void      LowerStatement(const Stmt& statement, OriginId parent);
+			ValueId   LowerExpression(const Expr& expression, OriginId parent);
+			ValueId   LowerCondition(const Expr& expression, OriginId parent);
+			ValueId   LowerShortCircuit(const Expr& expression, OriginId origin);
+			ValueId   LowerConditional(const Expr& expression, OriginId origin);
+			ValueId   LowerCall(const Expr& expression, OriginId origin);
+			VerificationOperation UnaryOperation(const Expr& expression) const;
+			VerificationOperation BinaryOperation(const Expr& expression) const;
+			void AddCallEffects(
+				InstructionId        instruction,
+				const Expr&          expression,
+				const FunctionSymbol* callee,
+				OriginId             origin
+			);
+
+			ModuleBuilder&                  m_owner;
+			const SemanticModel&            m_model;
+			const FunctionDecl*             m_declaration = nullptr;
+			const GlobalDecl*               m_global      = nullptr;
+			VerificationFunction&           m_function;
+			BlockId                         m_current;
+			OriginId                        m_function_origin;
+			std::uint32_t                   m_block_counter  = 0;
+			std::uint32_t                   m_wrapping_depth = 0;
+			std::uint32_t                   m_condition_depth = 0;
+			RegionId                       m_unknown_region;
+			std::unordered_map<const void*, SymbolId> m_symbols;
+			std::unordered_map<const Stmt*, BlockId>  m_labels;
+			std::vector<LoopTargets>                  m_loops;
+		};
+
+		class ModuleBuilder
+		{
+		public:
+			VerificationBuildResult Build(const Module& ast_module, const SemanticModel& model)
+			{
+				m_result.module.origin = Origin(
+					ast_module.span,
+					OriginKind::Module,
+					OriginId::Invalid()
+				);
+				m_result.module.name = String(ast_module.name);
+				for (const auto& declaration: ast_module.declarations)
+				{
+					if (declaration->kind != Decl::Kind::Enum || !declaration->enumeration)
+						continue;
+					const EnumDecl& enumeration = *declaration->enumeration;
+					const auto      symbol      = model.enums.find(enumeration.name);
+					if (symbol == model.enums.end())
+						continue;
+					VerificationEnum lowered;
+					lowered.name       = String(enumeration.name);
+					lowered.type       = TypeFor(symbol->second.type);
+					lowered.origin     = Origin(
+						enumeration.span,
+						OriginKind::Global,
+						m_result.module.origin
+					);
+					lowered.first_case = static_cast<std::uint32_t>(
+						m_result.module.enum_case_values.size()
+					);
+					for (const EnumCase& item: enumeration.cases)
+					{
+						const auto value = symbol->second.cases.find(item.name);
+						if (value != symbol->second.cases.end())
+							m_result.module.enum_case_values.push_back(value->second);
+					}
+					lowered.case_count = static_cast<std::uint32_t>(
+						m_result.module.enum_case_values.size() - lowered.first_case
+					);
+					m_result.module.enums.push_back(lowered);
+				}
+
+				std::size_t function_count = 0;
+				for (const auto& declaration: ast_module.declarations)
+					if ((declaration->kind == Decl::Kind::Function && declaration->function)
+					    || (declaration->kind == Decl::Kind::Global && declaration->global
+					        && declaration->global->value))
+						++function_count;
+				m_result.module.functions.resize(function_count);
+
+				std::uint32_t index = 0;
+				for (const auto& declaration: ast_module.declarations)
+				{
+					const bool is_function =
+						declaration->kind == Decl::Kind::Function && declaration->function;
+					const bool is_global = declaration->kind == Decl::Kind::Global
+					                    && declaration->global && declaration->global->value;
+					if (!is_function && !is_global)
+						continue;
+					const FunctionId id = FunctionId::FromIndex(index++);
+					VerificationFunction& lowered = m_result.module.functions[id.value];
+					lowered.id        = id;
+					if (is_function)
+					{
+						const FunctionDecl& function = *declaration->function;
+						m_function_ids.emplace(&function, id);
+						lowered.name      = String(function.name);
+						lowered.is_extern = function.is_extern;
+						lowered.is_export = function.is_export;
+					}
+					else
+					{
+						m_global_ids.emplace(declaration->global.get(), id);
+						lowered.name = String(std::string("$global.") + declaration->global->name);
+						lowered.is_global_initializer = true;
+					}
+				}
+
+				for (const auto& declaration: ast_module.declarations)
+				{
+					if (declaration->kind == Decl::Kind::Function && declaration->function)
+					{
+						const FunctionDecl& function = *declaration->function;
+						const FunctionId id = m_function_ids.at(&function);
+						FunctionBuilder(*this, model, function, m_result.module.functions[id.value])
+							.Build();
+					}
+					else if (declaration->kind == Decl::Kind::Global && declaration->global
+					         && declaration->global->value)
+					{
+						const FunctionId id = m_global_ids.at(declaration->global.get());
+						FunctionBuilder(
+							*this,
+							model,
+							*declaration->global,
+							m_result.module.functions[id.value]
+						).Build();
+					}
+				}
+				return std::move(m_result);
+			}
+
+			VerificationStringId String(std::string_view text)
+			{
+				const std::size_t hash = std::hash<std::string_view>{}(text);
+				const auto        range = m_string_ids.equal_range(hash);
+				for (auto candidate = range.first; candidate != range.second; ++candidate)
+					if (m_result.module.String(candidate->second) == text)
+						return candidate->second;
+				if (m_result.module.strings.size()
+				    >= std::numeric_limits<std::uint32_t>::max())
+					return VerificationStringId::Invalid();
+				const VerificationStringId id = VerificationStringId::FromIndex(
+					static_cast<std::uint32_t>(m_result.module.strings.size())
+				);
+				const std::uint32_t offset = static_cast<std::uint32_t>(
+					m_result.module.string_bytes.size()
+				);
+				m_result.module.string_bytes.insert(
+					m_result.module.string_bytes.end(),
+					text.begin(),
+					text.end()
+				);
+				m_result.module.strings.push_back(
+					VerificationString{offset, static_cast<std::uint32_t>(text.size())}
+				);
+				m_string_ids.emplace(hash, id);
+				return id;
+			}
+
+			VerificationTypeId TypeFor(const Type& type)
+			{
+				const VerificationTypeId element = type.element ? TypeFor(*type.element)
+				                                                     : VerificationTypeId::Invalid();
+				const VerificationStringId name = type.name.empty() ? VerificationStringId::Invalid()
+				                                                        : String(type.name);
+				const TypeKey key{
+					LowerTypeKind(type.kind),
+					element,
+					name,
+					type.array_length,
+					type.bit_width,
+					type.is_signed,
+					type.is_const,
+				};
+				const auto found = m_type_ids.find(key);
+				if (found != m_type_ids.end())
+					return found->second;
+				if (m_result.module.types.size() >= std::numeric_limits<std::uint32_t>::max())
+					return VerificationTypeId::Invalid();
+				const VerificationTypeId id = VerificationTypeId::FromIndex(
+					static_cast<std::uint32_t>(m_result.module.types.size())
+				);
+				m_result.module.types.push_back(
+					VerificationType{
+						key.kind,
+						key.element,
+						key.name,
+						key.array_length,
+						key.bit_width,
+						key.is_signed,
+						key.is_const,
+					}
+				);
+				m_type_ids.emplace(key, id);
+				return id;
+			}
+
+			OriginId Origin(const SourceSpan& span, OriginKind kind, OriginId parent)
+			{
+				if (m_result.module.origins.size()
+				    >= std::numeric_limits<std::uint32_t>::max())
+					return OriginId::Invalid();
+				const OriginId id = OriginId::FromIndex(
+					static_cast<std::uint32_t>(m_result.module.origins.size())
+				);
+				m_result.module.origins.push_back(VerificationOrigin{span, parent, kind});
+				return id;
+			}
+
+			FunctionId FunctionFor(const FunctionDecl* declaration) const
+			{
+				const auto found = m_function_ids.find(declaration);
+				return found == m_function_ids.end() ? FunctionId::Invalid() : found->second;
+			}
+
+		private:
+			friend class FunctionBuilder;
+			VerificationBuildResult m_result;
+			std::unordered_multimap<std::size_t, VerificationStringId> m_string_ids;
+			std::unordered_map<TypeKey, VerificationTypeId, TypeKeyHash> m_type_ids;
+			std::unordered_map<const FunctionDecl*, FunctionId> m_function_ids;
+			std::unordered_map<const GlobalDecl*, FunctionId>   m_global_ids;
+		};
+
+		FunctionBuilder::FunctionBuilder(
+			ModuleBuilder&       owner,
+			const SemanticModel& model,
+			const FunctionDecl&  declaration,
+			VerificationFunction& function
+		)
+			: m_owner(owner)
+			, m_model(model)
+			, m_declaration(&declaration)
+			, m_function(function)
+		{}
+
+		FunctionBuilder::FunctionBuilder(
+			ModuleBuilder&       owner,
+			const SemanticModel& model,
+			const GlobalDecl&    declaration,
+			VerificationFunction& function
+		)
+			: m_owner(owner)
+			, m_model(model)
+			, m_global(&declaration)
+			, m_function(function)
+		{}
+
+		OriginId FunctionBuilder::NewOrigin(
+			const SourceSpan& span,
+			OriginKind       kind,
+			OriginId         parent
+		)
+		{
+			return m_owner.Origin(span, kind, parent);
+		}
+
+		VerificationStringId FunctionBuilder::String(std::string_view text)
+		{
+			return m_owner.String(text);
+		}
+
+		VerificationTypeId FunctionBuilder::TypeFor(const Type& type)
+		{
+			return m_owner.TypeFor(type);
+		}
+
+		VerificationTypeId FunctionBuilder::TypeFor(const Expr& expression)
+		{
+			const ExpressionInfo* info = m_model.Get(&expression);
+			return info ? TypeFor(info->type) : VerificationTypeId::Invalid();
+		}
+
+		VerificationTypeId FunctionBuilder::TypeFor(const Stmt& statement)
+		{
+			const auto found = m_model.statement_types.find(&statement);
+			return found == m_model.statement_types.end() ? VerificationTypeId::Invalid()
+			                                                 : TypeFor(found->second);
+		}
+
+		FunctionId FunctionBuilder::FunctionFor(const FunctionDecl* declaration) const
+		{
+			return m_owner.FunctionFor(declaration);
+		}
+
+		BlockId FunctionBuilder::NewBlock(std::string_view prefix, OriginId origin)
+		{
+			if (m_function.blocks.size() >= std::numeric_limits<std::uint32_t>::max())
+				return BlockId::Invalid();
+			const BlockId id = BlockId::FromIndex(
+				static_cast<std::uint32_t>(m_function.blocks.size())
+			);
+			std::string name(prefix);
+			name.push_back('.');
+			name.append(std::to_string(m_block_counter++));
+			m_function.blocks.push_back(VerificationBlock{});
+			m_function.blocks.back().name   = String(name);
+			m_function.blocks.back().origin = origin;
+			return id;
+		}
+
+		void FunctionBuilder::EnsureCurrent(OriginId origin)
+		{
+			if (!HasCurrent())
+				m_current = NewBlock("unreachable", origin);
+		}
+
+		InstructionId FunctionBuilder::Emit(
+			VerificationOperation operation,
+			VerificationTypeId    type,
+			OriginId              origin,
+			const ValueId*         operands,
+			std::size_t            operand_count
+		)
+		{
+			EnsureCurrent(origin);
+			const InstructionId id = InstructionId::FromIndex(
+				static_cast<std::uint32_t>(m_function.instructions.size())
+			);
+			VerificationInstruction instruction;
+			instruction.operation     = operation;
+			instruction.block         = m_current;
+			instruction.type          = type;
+			instruction.origin        = origin;
+			instruction.in_wrapping   = m_wrapping_depth != 0;
+			instruction.first_operand = static_cast<std::uint32_t>(m_function.operands.size());
+			instruction.operand_count = static_cast<std::uint32_t>(operand_count);
+			if (operand_count != 0)
+				m_function.operands.insert(
+					m_function.operands.end(),
+					operands,
+					operands + operand_count
+				);
+			if (ProducesValue(operation))
+			{
+				instruction.result = ValueId::FromIndex(
+					static_cast<std::uint32_t>(m_function.values.size())
+				);
+				m_function.values.push_back(VerificationValue{type, id, origin});
+			}
+			m_function.instructions.push_back(instruction);
+			VerificationBlock& block = m_function.blocks[m_current.value];
+			if (!block.first_instruction)
+				block.first_instruction = id;
+			if (block.last_instruction)
+				m_function.instructions[block.last_instruction.value].next = id;
+			block.last_instruction = id;
+			return id;
+		}
+
+		ValueId FunctionBuilder::EmitValue(
+			VerificationOperation operation,
+			VerificationTypeId    type,
+			OriginId              origin,
+			const ValueId*         operands,
+			std::size_t            operand_count
+		)
+		{
+			return m_function.instructions[
+				Emit(operation, type, origin, operands, operand_count).value
+			]
+				.result;
+		}
+
+		ValueId FunctionBuilder::EmitPhi(
+			VerificationTypeId          type,
+			OriginId                    origin,
+			const VerificationPhiInput* inputs,
+			std::size_t                 input_count
+		)
+		{
+			const InstructionId id = Emit(VerificationOperation::Phi, type, origin);
+			VerificationInstruction& instruction = m_function.instructions[id.value];
+			instruction.first_phi_input = static_cast<std::uint32_t>(m_function.phi_inputs.size());
+			instruction.phi_input_count = static_cast<std::uint32_t>(input_count);
+			if (input_count != 0)
+				m_function.phi_inputs.insert(
+					m_function.phi_inputs.end(),
+					inputs,
+					inputs + input_count
+				);
+			return instruction.result;
+		}
+
+		void FunctionBuilder::AddEffect(
+			InstructionId              instruction_id,
+			const VerificationEffect& effect
+		)
+		{
+			VerificationInstruction& instruction = m_function.instructions[instruction_id.value];
+			if (instruction.effect_count == 0)
+				instruction.first_effect = static_cast<std::uint32_t>(m_function.effects.size());
+			m_function.effects.push_back(effect);
+			++instruction.effect_count;
+		}
+
+		void FunctionBuilder::TerminateJump(
+			BlockId              target,
+			VerificationEdgeKind kind,
+			OriginId             origin
+		)
+		{
+			if (!HasCurrent())
+				return;
+			VerificationBlock& block = m_function.blocks[m_current.value];
+			const std::uint32_t first = static_cast<std::uint32_t>(m_function.edges.size());
+			m_function.edges.push_back(
+				VerificationEdge{m_current, target, ValueId::Invalid(), origin, kind, 0, 0}
+			);
+			block.terminator = VerificationTerminator{
+				VerificationTerminatorKind::Jump,
+				ValueId::Invalid(),
+				origin,
+				first,
+				1,
+			};
+			m_current = BlockId::Invalid();
+		}
+
+		void FunctionBuilder::TerminateBranch(
+			ValueId condition,
+			BlockId if_true,
+			BlockId if_false,
+			OriginId origin,
+			bool diagnose_impossible
+		)
+		{
+			if (!HasCurrent())
+				return;
+			VerificationBlock& block = m_function.blocks[m_current.value];
+			const std::uint32_t first = static_cast<std::uint32_t>(m_function.edges.size());
+			m_function.edges.push_back(
+				VerificationEdge{
+					m_current,
+					if_true,
+					condition,
+					origin,
+					VerificationEdgeKind::True,
+					0,
+					0,
+				}
+			);
+			m_function.edges.push_back(
+				VerificationEdge{
+					m_current,
+					if_false,
+					condition,
+					origin,
+					VerificationEdgeKind::False,
+					0,
+					0,
+				}
+			);
+			block.terminator = VerificationTerminator{
+				VerificationTerminatorKind::Branch,
+				condition,
+				origin,
+				first,
+				2,
+			};
+			block.terminator.diagnose_impossible = diagnose_impossible || m_condition_depth != 0;
+			m_current = BlockId::Invalid();
+		}
+
+		void FunctionBuilder::TerminateSwitch(
+			ValueId subject,
+			const std::vector<VerificationEdge>& edges,
+			OriginId origin
+		)
+		{
+			if (!HasCurrent())
+				return;
+			VerificationBlock& block = m_function.blocks[m_current.value];
+			const std::uint32_t first = static_cast<std::uint32_t>(m_function.edges.size());
+			for (VerificationEdge edge: edges)
+			{
+				edge.from      = m_current;
+				edge.condition = subject;
+				m_function.edges.push_back(edge);
+			}
+			block.terminator = VerificationTerminator{
+				VerificationTerminatorKind::Switch,
+				subject,
+				origin,
+				first,
+				static_cast<std::uint32_t>(edges.size()),
+			};
+			m_current = BlockId::Invalid();
+		}
+
+		void FunctionBuilder::TerminateReturn(ValueId value, OriginId origin)
+		{
+			if (!HasCurrent())
+				return;
+			m_function.blocks[m_current.value].terminator = VerificationTerminator{
+				VerificationTerminatorKind::Return,
+				value,
+				origin,
+				static_cast<std::uint32_t>(m_function.edges.size()),
+				0,
+			};
+			m_current = BlockId::Invalid();
+		}
+
+		void FunctionBuilder::TerminateUnreachable(OriginId origin)
+		{
+			if (!HasCurrent())
+				return;
+			m_function.blocks[m_current.value].terminator = VerificationTerminator{
+				VerificationTerminatorKind::Unreachable,
+				ValueId::Invalid(),
+				origin,
+				static_cast<std::uint32_t>(m_function.edges.size()),
+				0,
+			};
+			m_current = BlockId::Invalid();
+		}
+
+		SymbolId FunctionBuilder::EnsureSymbol(
+			const void*             identity,
+			std::string_view        name,
+			const Type&             type,
+			VerificationSymbolKind kind,
+			OriginId                origin,
+			bool                    is_mutable,
+			bool                    noalias,
+			bool                    out
+		)
+		{
+			if (identity)
+			{
+				const auto found = m_symbols.find(identity);
+				if (found != m_symbols.end())
+					return found->second;
+			}
+			const SymbolId symbol = SymbolId::FromIndex(
+				static_cast<std::uint32_t>(m_function.symbols.size())
+			);
+			const VerificationTypeId type_id = TypeFor(type);
+			VerificationPlaceKind place_kind = VerificationPlaceKind::Scalar;
+			if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+				place_kind = VerificationPlaceKind::Aggregate;
+			else if (type.kind == Type::Kind::Slice)
+				place_kind = VerificationPlaceKind::Slice;
+			else if (type.kind == Type::Kind::Pointer)
+				place_kind = VerificationPlaceKind::Pointer;
+			RegionId region;
+			if (place_kind != VerificationPlaceKind::Scalar)
+			{
+				region = RegionId::FromIndex(static_cast<std::uint32_t>(m_function.regions.size()));
+				VerificationRegionKind region_kind = VerificationRegionKind::Automatic;
+				if (kind == VerificationSymbolKind::Global)
+					region_kind = VerificationRegionKind::Global;
+				else if (kind == VerificationSymbolKind::Parameter)
+					region_kind = VerificationRegionKind::Parameter;
+				m_function.regions.push_back(
+					VerificationRegion{region_kind, symbol, RegionId::Invalid(), origin}
+				);
+			}
+			const PlaceId place = PlaceId::FromIndex(
+				static_cast<std::uint32_t>(m_function.places.size())
+			);
+			m_function.places.push_back(
+				VerificationPlace{symbol, type_id, region, origin, place_kind, is_mutable}
+			);
+			m_function.symbols.push_back(
+				VerificationSymbol{
+					String(name),
+					type_id,
+					origin,
+					place,
+					kind,
+					is_mutable,
+					noalias,
+					out,
+				}
+			);
+			if (identity)
+				m_symbols.emplace(identity, symbol);
+			return symbol;
+		}
+
+		SymbolId FunctionBuilder::SymbolForExpression(const Expr& expression, OriginId origin)
+		{
+			const ExpressionInfo* info = m_model.Get(&expression);
+			if (!info || !info->symbol)
+				return SymbolId::Invalid();
+			const auto existing = m_symbols.find(info->symbol);
+			if (existing != m_symbols.end())
+				return existing->second;
+			for (const auto& [name, global]: m_model.globals)
+				if (global.symbol == info->symbol)
+					return EnsureSymbol(
+						info->symbol,
+						name,
+						global.type,
+						VerificationSymbolKind::Global,
+						origin,
+						false
+					);
+			return SymbolId::Invalid();
+		}
+
+		PlaceId FunctionBuilder::PlaceForExpression(const Expr& expression, OriginId origin)
+		{
+			if (expression.kind == Expr::Kind::Name)
+			{
+				const SymbolId symbol = SymbolForExpression(expression, origin);
+				return InRange(symbol, m_function.symbols.size())
+				         ? m_function.symbols[symbol.value].place
+				         : PlaceId::Invalid();
+			}
+			if ((expression.kind == Expr::Kind::Index || expression.kind == Expr::Kind::Member)
+			    && expression.first)
+				return PlaceForExpression(*expression.first, origin);
+			return PlaceId::Invalid();
+		}
+
+		RegionId FunctionBuilder::RegionForExpression(const Expr& expression, OriginId origin)
+		{
+			const PlaceId place = PlaceForExpression(expression, origin);
+			return InRange(place, m_function.places.size()) ? m_function.places[place.value].region
+			                                                : RegionId::Invalid();
+		}
+
+		RegionId FunctionBuilder::UnknownRegion(OriginId origin)
+		{
+			if (m_unknown_region)
+				return m_unknown_region;
+			m_unknown_region = RegionId::FromIndex(
+				static_cast<std::uint32_t>(m_function.regions.size())
+			);
+			m_function.regions.push_back(
+				VerificationRegion{
+					VerificationRegionKind::Unknown,
+					SymbolId::Invalid(),
+					RegionId::Invalid(),
+					origin,
+				}
+			);
+			return m_unknown_region;
+		}
+
+		ValueId FunctionBuilder::LoadExpressionPlace(const Expr& expression, OriginId origin)
+		{
+			const PlaceId place = PlaceForExpression(expression, origin);
+			const InstructionId instruction = Emit(
+				VerificationOperation::Load,
+				TypeFor(expression),
+				origin
+			);
+			m_function.instructions[instruction.value].place = place;
+			if (InRange(place, m_function.places.size()))
+			{
+				m_function.instructions[instruction.value].region = m_function.places[place.value].region;
+				if (m_function.places[place.value].region)
+					AddEffect(
+						instruction,
+						VerificationEffect{
+							VerificationEffectKind::ReadRegion,
+							place,
+							m_function.places[place.value].region,
+						}
+					);
+			}
+			return m_function.instructions[instruction.value].result;
+		}
+
+		void FunctionBuilder::RegisterParameters()
+		{
+			if (!m_declaration)
+				return;
+			const auto found = m_model.functions.find(m_declaration->name);
+			if (found == m_model.functions.end())
+				return;
+			const FunctionSymbol& function = found->second;
+			for (std::size_t index = 0; index < function.parameters.size(); ++index)
+			{
+				const ParameterSymbol& parameter = function.parameters[index];
+				const Parameter& ast_parameter = m_declaration->parameters[index];
+				const OriginId origin = NewOrigin(
+					ast_parameter.span,
+					OriginKind::Synthesized,
+					m_function_origin
+				);
+				const SymbolId symbol = EnsureSymbol(
+					parameter.symbol,
+					parameter.name,
+					parameter.type,
+					VerificationSymbolKind::Parameter,
+					origin,
+					parameter.out || parameter.type.kind != Type::Kind::Slice,
+					parameter.noalias,
+					parameter.out
+				);
+				const InstructionId value_instruction = Emit(
+					VerificationOperation::Parameter,
+					TypeFor(parameter.type),
+					origin
+				);
+				m_function.instructions[value_instruction.value].immediate = index;
+				const ValueId value = m_function.instructions[value_instruction.value].result;
+				const InstructionId store = Emit(
+					VerificationOperation::Store,
+					VerificationTypeId::Invalid(),
+					origin,
+					&value,
+					1
+				);
+				m_function.instructions[store.value].place = m_function.symbols[symbol.value].place;
+				m_function.instructions[store.value].region =
+					m_function.places[m_function.symbols[symbol.value].place.value].region;
+				AddEffect(
+					store,
+					VerificationEffect{
+						VerificationEffectKind::WritePlace,
+						m_function.symbols[symbol.value].place,
+						m_function.instructions[store.value].region,
+					}
+				);
+			}
+		}
+
+		void FunctionBuilder::RegisterLabels(const Stmt* statement)
+		{
+			if (!statement)
+				return;
+			if (statement->kind == Stmt::Kind::Label)
+			{
+				const OriginId origin = NewOrigin(
+					statement->span,
+					OriginKind::Statement,
+					m_function_origin
+				);
+				m_labels.emplace(statement, NewBlock("label", origin));
+			}
+			for (const auto& child: statement->statements)
+				RegisterLabels(child.get());
+			for (const auto& arm: statement->arms)
+				RegisterLabels(arm.get());
+			RegisterLabels(statement->initializer.get());
+			RegisterLabels(statement->iteration.get());
+			RegisterLabels(statement->then_branch.get());
+			RegisterLabels(statement->else_branch.get());
+		}
+
+		VerificationOperation FunctionBuilder::UnaryOperation(const Expr& expression) const
+		{
+			if (expression.text == "!")
+				return VerificationOperation::LogicalNot;
+			if (expression.text == "~")
+				return VerificationOperation::BitNot;
+			if (expression.text == "-")
+				return m_wrapping_depth == 0 ? VerificationOperation::CheckedNegate
+				                             : VerificationOperation::WrappingNegate;
+			if (expression.text == "*" || expression.text == "&")
+				return VerificationOperation::RawPointer;
+			return VerificationOperation::Invalid;
+		}
+
+		VerificationOperation FunctionBuilder::BinaryOperation(const Expr& expression) const
+		{
+			if (expression.text == "+")
+				return m_wrapping_depth == 0 ? VerificationOperation::CheckedAdd
+				                             : VerificationOperation::WrappingAdd;
+			if (expression.text == "-")
+				return m_wrapping_depth == 0 ? VerificationOperation::CheckedSubtract
+				                             : VerificationOperation::WrappingSubtract;
+			if (expression.text == "*")
+				return m_wrapping_depth == 0 ? VerificationOperation::CheckedMultiply
+				                             : VerificationOperation::WrappingMultiply;
+			if (expression.text == "/") return VerificationOperation::Divide;
+			if (expression.text == "%") return VerificationOperation::Remainder;
+			if (expression.text == "&") return VerificationOperation::BitAnd;
+			if (expression.text == "|") return VerificationOperation::BitOr;
+			if (expression.text == "^") return VerificationOperation::BitXor;
+			if (expression.text == "<<")
+				return m_wrapping_depth == 0 ? VerificationOperation::CheckedShiftLeft
+				                             : VerificationOperation::WrappingShiftLeft;
+			if (expression.text == ">>") return VerificationOperation::ShiftRight;
+			if (expression.text == "==") return VerificationOperation::Equal;
+			if (expression.text == "!=") return VerificationOperation::NotEqual;
+			if (expression.text == "<") return VerificationOperation::Less;
+			if (expression.text == "<=") return VerificationOperation::LessEqual;
+			if (expression.text == ">") return VerificationOperation::Greater;
+			if (expression.text == ">=") return VerificationOperation::GreaterEqual;
+			return VerificationOperation::Invalid;
+		}
+
+		ValueId FunctionBuilder::LowerShortCircuit(const Expr& expression, OriginId origin)
+		{
+			const ValueId left = LowerExpression(*expression.first, origin);
+			const InstructionId constant_instruction = Emit(
+				VerificationOperation::BoolConstant,
+				TypeFor(expression),
+				origin
+			);
+			m_function.instructions[constant_instruction.value].immediate =
+				expression.text == "||" ? 1 : 0;
+			const ValueId constant = m_function.instructions[constant_instruction.value].result;
+			const BlockId left_end = m_current;
+			const BlockId right_block = NewBlock("short_circuit.rhs", origin);
+			const BlockId merge_block = NewBlock("short_circuit.merge", origin);
+			if (expression.text == "&&")
+				TerminateBranch(left, right_block, merge_block, origin);
+			else
+				TerminateBranch(left, merge_block, right_block, origin);
+
+			SetCurrent(right_block);
+			const ValueId right = LowerExpression(*expression.second, origin);
+			const BlockId right_end = m_current;
+			TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+
+			SetCurrent(merge_block);
+			const VerificationPhiInput inputs[] = {
+				{left_end, constant},
+				{right_end, right},
+			};
+			return EmitPhi(TypeFor(expression), origin, inputs, 2);
+		}
+
+		ValueId FunctionBuilder::LowerConditional(const Expr& expression, OriginId origin)
+		{
+			const ValueId condition = LowerCondition(*expression.first, origin);
+			const BlockId then_block = NewBlock("conditional.then", origin);
+			const BlockId else_block = NewBlock("conditional.else", origin);
+			const BlockId merge_block = NewBlock("conditional.merge", origin);
+			TerminateBranch(condition, then_block, else_block, origin, true);
+
+			SetCurrent(then_block);
+			const ValueId then_value = LowerExpression(*expression.second, origin);
+			const BlockId then_end = m_current;
+			TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+			SetCurrent(else_block);
+			const ValueId else_value = LowerExpression(*expression.third, origin);
+			const BlockId else_end = m_current;
+			TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+
+			SetCurrent(merge_block);
+			const VerificationPhiInput inputs[] = {
+				{then_end, then_value},
+				{else_end, else_value},
+			};
+			return EmitPhi(TypeFor(expression), origin, inputs, 2);
+		}
+
+		void FunctionBuilder::AddCallEffects(
+			InstructionId         instruction,
+			const Expr&           expression,
+			const FunctionSymbol* callee,
+			OriginId              origin
+		)
+		{
+			(void)origin;
+			if (!callee)
+			{
+				AddEffect(
+					instruction,
+					VerificationEffect{
+						VerificationEffectKind::UnknownWrite,
+						PlaceId::Invalid(),
+						RegionId::Invalid(),
+					}
+				);
+				return;
+			}
+			const std::size_t count = std::min(callee->parameters.size(), expression.arguments.size());
+			for (std::size_t index = 0; index < count; ++index)
+			{
+				const ParameterSymbol& parameter = callee->parameters[index];
+				const Expr& argument = *expression.arguments[index];
+				const PlaceId place   = PlaceForExpression(argument, origin);
+				const RegionId region = RegionForExpression(argument, origin);
+				if (parameter.out)
+					AddEffect(
+						instruction,
+						VerificationEffect{
+							!place ? VerificationEffectKind::UnknownWrite
+							: argument.kind == Expr::Kind::Name
+							  ? VerificationEffectKind::WritePlace
+							  : VerificationEffectKind::WriteRegion,
+							place,
+							region,
+						}
+					);
+				if (parameter.type.kind != Type::Kind::Slice
+				    && parameter.type.kind != Type::Kind::Pointer)
+					continue;
+				if (parameter.type.is_const)
+					AddEffect(
+						instruction,
+						VerificationEffect{
+							VerificationEffectKind::ReadRegion,
+							place,
+							region ? region : UnknownRegion(origin),
+						}
+					);
+				else if (region)
+					AddEffect(
+						instruction,
+						VerificationEffect{
+							VerificationEffectKind::WriteRegion,
+							place,
+							region,
+						}
+					);
+				else
+					AddEffect(
+						instruction,
+						VerificationEffect{
+							VerificationEffectKind::UnknownWrite,
+							place,
+							UnknownRegion(origin),
+						}
+					);
+			}
+		}
+
+		ValueId FunctionBuilder::LowerCall(const Expr& expression, OriginId origin)
+		{
+			std::vector<ValueId> arguments;
+			arguments.reserve(expression.arguments.size());
+			for (const auto& argument: expression.arguments)
+				arguments.push_back(LowerExpression(*argument, origin));
+
+			const ExpressionInfo* info = m_model.Get(&expression);
+			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
+			if (!declaration)
+			{
+				const InstructionId conversion = Emit(
+					VerificationOperation::Convert,
+					TypeFor(expression),
+					origin,
+					arguments.data(),
+					arguments.size()
+				);
+				return m_function.instructions[conversion.value].result;
+			}
+
+			const InstructionId call = Emit(
+				VerificationOperation::Call,
+				TypeFor(expression),
+				origin,
+				arguments.data(),
+				arguments.size()
+			);
+			m_function.instructions[call.value].callee = FunctionFor(declaration);
+			const auto callee = m_model.functions.find(declaration->name);
+			AddCallEffects(
+				call,
+				expression,
+				callee == m_model.functions.end() ? nullptr : &callee->second,
+				origin
+			);
+			return m_function.instructions[call.value].result;
+		}
+
+		ValueId FunctionBuilder::LowerExpression(const Expr& expression, OriginId parent)
+		{
+			const OriginId origin = NewOrigin(expression.span, OriginKind::Expression, parent);
+			EnsureCurrent(origin);
+			switch (expression.kind)
+			{
+				case Expr::Kind::Integer:
+				case Expr::Kind::ByteCharacter:
+				case Expr::Kind::EnumShorthand:
+					{
+						const InstructionId instruction = Emit(
+							VerificationOperation::IntegerConstant,
+							TypeFor(expression),
+							origin
+						);
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->interval.known && info->interval.lower == info->interval.upper)
+							m_function.instructions[instruction.value].immediate = info->interval.lower;
+						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::Bool:
+					{
+						const InstructionId instruction = Emit(
+							VerificationOperation::BoolConstant,
+							TypeFor(expression),
+							origin
+						);
+						m_function.instructions[instruction.value].immediate = expression.bool_value ? 1 : 0;
+						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::String:
+				case Expr::Kind::ByteString:
+					{
+						const VerificationOperation operation = expression.kind == Expr::Kind::String
+						                                               ? VerificationOperation::StringConstant
+						                                               : VerificationOperation::ByteStringConstant;
+						const InstructionId instruction = Emit(operation, TypeFor(expression), origin);
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->type.kind == Type::Kind::Array)
+							m_function.instructions[instruction.value].immediate = info->type.array_length;
+						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::Name: return LoadExpressionPlace(expression, origin);
+				case Expr::Kind::Unary:
+					{
+						const ValueId operand = LowerExpression(*expression.first, origin);
+						return EmitValue(UnaryOperation(expression), TypeFor(expression), origin, &operand, 1);
+					}
+				case Expr::Kind::Binary:
+					{
+						if (expression.text == "&&" || expression.text == "||")
+							return LowerShortCircuit(expression, origin);
+						const ValueId operands[] = {
+							LowerExpression(*expression.first, origin),
+							LowerExpression(*expression.second, origin),
+						};
+						return EmitValue(
+							BinaryOperation(expression),
+							TypeFor(expression),
+							origin,
+							operands,
+							2
+						);
+					}
+				case Expr::Kind::Conditional: return LowerConditional(expression, origin);
+				case Expr::Kind::Call:
+					{
+						if (expression.first && expression.first->kind == Expr::Kind::Name
+						    && IsHostedIOFunction(expression.first->text))
+						{
+							std::vector<ValueId> arguments;
+							for (const auto& argument: expression.arguments)
+								arguments.push_back(LowerExpression(*argument, origin));
+							const InstructionId call = Emit(
+								VerificationOperation::Call,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								arguments.size()
+							);
+							m_function.instructions[call.value].member = String(expression.first->text);
+							if (!expression.arguments.empty())
+								AddEffect(
+									call,
+									VerificationEffect{
+										VerificationEffectKind::ReadRegion,
+										PlaceForExpression(*expression.arguments.front(), origin),
+										[&]()
+										{
+											const RegionId region = RegionForExpression(
+												*expression.arguments.front(),
+												origin
+											);
+											return region ? region : UnknownRegion(origin);
+										}(),
+									}
+								);
+							AddEffect(
+								call,
+								VerificationEffect{
+									VerificationEffectKind::Observable,
+									PlaceId::Invalid(),
+									RegionId::Invalid(),
+								}
+							);
+							return m_function.instructions[call.value].result;
+						}
+						return LowerCall(expression, origin);
+					}
+				case Expr::Kind::Index:
+					{
+						if (expression.first && expression.first->kind == Expr::Kind::Member
+						    && expression.first->text == "bits" && expression.first->first
+						    && expression.second && expression.second->kind == Expr::Kind::Range
+						    && expression.second->first && expression.second->second)
+						{
+							const ValueId operands[] = {
+								LowerExpression(*expression.first->first, origin),
+								LowerExpression(*expression.second->first, origin),
+								LowerExpression(*expression.second->second, origin),
+							};
+							return EmitValue(
+								VerificationOperation::BitExtract,
+								TypeFor(expression),
+								origin,
+								operands,
+								3
+							);
+						}
+						const ValueId operands[] = {
+							LowerExpression(*expression.first, origin),
+							LowerExpression(*expression.second, origin),
+						};
+						const InstructionId instruction = Emit(
+							VerificationOperation::Index,
+							TypeFor(expression),
+							origin,
+							operands,
+							2
+						);
+						m_function.instructions[instruction.value].place = PlaceForExpression(expression, origin);
+						m_function.instructions[instruction.value].region = RegionForExpression(expression, origin);
+						AddEffect(
+							instruction,
+							VerificationEffect{
+								VerificationEffectKind::ReadRegion,
+								m_function.instructions[instruction.value].place,
+								m_function.instructions[instruction.value].region
+								    ? m_function.instructions[instruction.value].region
+								    : UnknownRegion(origin),
+							}
+						);
+						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::Member:
+					{
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->interval.known && info->interval.lower == info->interval.upper
+						    && expression.text != "len")
+						{
+							const InstructionId constant = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(expression),
+								origin
+							);
+							m_function.instructions[constant.value].immediate = info->interval.lower;
+							return m_function.instructions[constant.value].result;
+						}
+						const ValueId base = LowerExpression(*expression.first, origin);
+						const VerificationOperation operation = expression.text == "len"
+						                                               ? VerificationOperation::Length
+						                                               : VerificationOperation::Member;
+						const InstructionId instruction = Emit(
+							operation,
+							TypeFor(expression),
+							origin,
+							&base,
+							1
+						);
+						m_function.instructions[instruction.value].member = String(expression.text);
+						m_function.instructions[instruction.value].place = PlaceForExpression(expression, origin);
+						m_function.instructions[instruction.value].region = RegionForExpression(expression, origin);
+						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::Range:
+					{
+						const ValueId operands[] = {
+							LowerExpression(*expression.first, origin),
+							LowerExpression(*expression.second, origin),
+						};
+						return EmitValue(
+							VerificationOperation::Member,
+							TypeFor(expression),
+							origin,
+							operands,
+							2
+						);
+					}
+				case Expr::Kind::Lut:
+					{
+						const InstructionId instruction = Emit(
+							VerificationOperation::LookupTable,
+							TypeFor(expression),
+							origin
+						);
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->type.kind == Type::Kind::Array)
+							m_function.instructions[instruction.value].immediate = info->type.array_length;
+						return m_function.instructions[instruction.value].result;
+					}
+			}
+			return ValueId::Invalid();
+		}
+
+		ValueId FunctionBuilder::LowerCondition(const Expr& expression, OriginId parent)
+		{
+			++m_condition_depth;
+			const ValueId result = LowerExpression(expression, parent);
+			--m_condition_depth;
+			return result;
+		}
+
+		void FunctionBuilder::LowerStatement(const Stmt& statement, OriginId parent)
+		{
+			const OriginId origin = NewOrigin(statement.span, OriginKind::Statement, parent);
+			if (statement.kind == Stmt::Kind::Label)
+			{
+				const auto label = m_labels.find(&statement);
+				if (label == m_labels.end())
+					return;
+				if (HasCurrent())
+					TerminateJump(label->second, VerificationEdgeKind::Normal, origin);
+				SetCurrent(label->second);
+				return;
+			}
+			EnsureCurrent(origin);
+			switch (statement.kind)
+			{
+				case Stmt::Kind::Block:
+					for (const auto& child: statement.statements)
+						LowerStatement(*child, origin);
+					break;
+				case Stmt::Kind::Variable:
+					{
+						const auto type = m_model.statement_types.find(&statement);
+						if (type == m_model.statement_types.end())
+							break;
+						const SymbolId symbol = EnsureSymbol(
+							&statement,
+							statement.name,
+							type->second,
+							VerificationSymbolKind::Local,
+							origin,
+							!statement.is_const
+						);
+						const PlaceId place = m_function.symbols[symbol.value].place;
+						if (statement.array_extent)
+						{
+							const ValueId extent = LowerExpression(*statement.array_extent, origin);
+							const InstructionId allocation = Emit(
+								VerificationOperation::AllocateAutomatic,
+								TypeFor(statement),
+								origin,
+								&extent,
+								1
+							);
+							m_function.instructions[allocation.value].place = place;
+							m_function.instructions[allocation.value].region =
+								m_function.places[place.value].region;
+							AddEffect(
+								allocation,
+								VerificationEffect{
+									VerificationEffectKind::WriteRegion,
+									place,
+									m_function.instructions[allocation.value].region,
+								}
+							);
+						}
+						if (statement.expression)
+						{
+							const ValueId value = LowerExpression(*statement.expression, origin);
+							const InstructionId store = Emit(
+								VerificationOperation::Store,
+								VerificationTypeId::Invalid(),
+								origin,
+								&value,
+								1
+							);
+							m_function.instructions[store.value].place = place;
+							m_function.instructions[store.value].region =
+								m_function.places[place.value].region;
+							AddEffect(
+								store,
+								VerificationEffect{
+									VerificationEffectKind::WritePlace,
+									place,
+									m_function.instructions[store.value].region,
+								}
+							);
+						}
+						break;
+					}
+				case Stmt::Kind::Expression:
+					if (statement.expression)
+					{
+						const ValueId value = LowerExpression(*statement.expression, origin);
+						Emit(
+							VerificationOperation::Discard,
+							VerificationTypeId::Invalid(),
+							origin,
+							&value,
+							1
+						);
+					}
+					break;
+				case Stmt::Kind::Assignment:
+					if (statement.condition && statement.expression)
+					{
+						const PlaceId place = PlaceForExpression(*statement.condition, origin);
+						const bool simple_name = statement.condition->kind == Expr::Kind::Name;
+						ValueId target_value;
+						if (!simple_name || statement.operation != "=")
+							target_value = LowerExpression(*statement.condition, origin);
+						ValueId value = LowerExpression(*statement.expression, origin);
+						if (statement.operation != "=")
+						{
+							const ValueId operands[] = {target_value, value};
+							Expr synthetic(Expr::Kind::Binary, statement.span);
+							synthetic.text = statement.operation.substr(0, statement.operation.size() - 1);
+							value = EmitValue(
+								BinaryOperation(synthetic),
+								TypeFor(*statement.condition),
+								origin,
+								operands,
+								2
+							);
+						}
+						const ValueId store_operands[] = {target_value, value};
+						const ValueId* first_store_operand = simple_name ? &store_operands[1]
+						                                                 : store_operands;
+						const std::size_t store_operand_count = simple_name ? 1 : 2;
+						const InstructionId store = Emit(
+							VerificationOperation::Store,
+							VerificationTypeId::Invalid(),
+							origin,
+							first_store_operand,
+							store_operand_count
+						);
+						m_function.instructions[store.value].place = place;
+						if (InRange(place, m_function.places.size()))
+							m_function.instructions[store.value].region = m_function.places[place.value].region;
+						AddEffect(
+							store,
+							VerificationEffect{
+								simple_name ? VerificationEffectKind::WritePlace
+								            : VerificationEffectKind::WriteRegion,
+								place,
+								m_function.instructions[store.value].region,
+							}
+						);
+					}
+					break;
+				case Stmt::Kind::Return:
+					TerminateReturn(
+						statement.expression ? LowerExpression(*statement.expression, origin)
+						                     : ValueId::Invalid(),
+						origin
+					);
+					break;
+				case Stmt::Kind::If:
+					{
+						const ValueId condition = LowerCondition(*statement.condition, origin);
+						const BlockId then_block = NewBlock("if.then", origin);
+						const BlockId else_block = NewBlock("if.else", origin);
+						const BlockId merge_block = NewBlock("if.merge", origin);
+						TerminateBranch(condition, then_block, else_block, origin, true);
+						SetCurrent(then_block);
+						if (statement.then_branch)
+							LowerStatement(*statement.then_branch, origin);
+						if (HasCurrent())
+							TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+						SetCurrent(else_block);
+						if (statement.else_branch)
+							LowerStatement(*statement.else_branch, origin);
+						if (HasCurrent())
+							TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+						SetCurrent(merge_block);
+						break;
+					}
+				case Stmt::Kind::While:
+					{
+						const BlockId header = NewBlock("while.header", origin);
+						const BlockId body   = NewBlock("while.body", origin);
+						const BlockId exit   = NewBlock("while.exit", origin);
+						TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						SetCurrent(header);
+						if (statement.invariant)
+						{
+							const ValueId invariant = LowerExpression(*statement.invariant, origin);
+							Emit(
+								VerificationOperation::LoopInvariant,
+								VerificationTypeId::Invalid(),
+								origin,
+								&invariant,
+								1
+							);
+						}
+						const ValueId condition = LowerCondition(*statement.condition, origin);
+						TerminateBranch(condition, body, exit, origin, true);
+						m_loops.push_back(LoopTargets{exit, header});
+						SetCurrent(body);
+						if (statement.then_branch)
+							LowerStatement(*statement.then_branch, origin);
+						if (HasCurrent())
+							TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						m_loops.pop_back();
+						SetCurrent(exit);
+						break;
+					}
+				case Stmt::Kind::RangeFor:
+					{
+						const ValueId sequence = LowerExpression(*statement.expression, origin);
+						const ExpressionInfo* sequence_info = m_model.Get(statement.expression.get());
+						Type element_type = sequence_info && sequence_info->type.element
+						                  ? *sequence_info->type.element
+						                  : Type::Error();
+						const SymbolId symbol = EnsureSymbol(
+							&statement,
+							statement.name,
+							element_type,
+							VerificationSymbolKind::RangeVariable,
+							origin,
+							false
+						);
+						const BlockId header = NewBlock("range.header", origin);
+						const BlockId body   = NewBlock("range.body", origin);
+						const BlockId exit   = NewBlock("range.exit", origin);
+						TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						SetCurrent(header);
+						const ValueId has_next = EmitValue(
+							VerificationOperation::RangeHasNext,
+							TypeFor(Type::Bool()),
+							origin,
+							&sequence,
+							1
+						);
+						TerminateBranch(has_next, body, exit, origin);
+						SetCurrent(body);
+						const ValueId element = EmitValue(
+							VerificationOperation::RangeElement,
+							TypeFor(element_type),
+							origin,
+							&sequence,
+							1
+						);
+						const InstructionId store = Emit(
+							VerificationOperation::Store,
+							VerificationTypeId::Invalid(),
+							origin,
+							&element,
+							1
+						);
+						m_function.instructions[store.value].place = m_function.symbols[symbol.value].place;
+						AddEffect(
+							store,
+							VerificationEffect{
+								VerificationEffectKind::WritePlace,
+								m_function.symbols[symbol.value].place,
+								RegionId::Invalid(),
+							}
+						);
+						m_loops.push_back(LoopTargets{exit, header});
+						if (statement.then_branch)
+							LowerStatement(*statement.then_branch, origin);
+						if (HasCurrent())
+							TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						m_loops.pop_back();
+						SetCurrent(exit);
+						break;
+					}
+				case Stmt::Kind::CFor:
+					{
+						if (statement.initializer)
+							LowerStatement(*statement.initializer, origin);
+						const BlockId header    = NewBlock("for.header", origin);
+						const BlockId body      = NewBlock("for.body", origin);
+						const BlockId iteration = NewBlock("for.iteration", origin);
+						const BlockId exit      = NewBlock("for.exit", origin);
+						TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						SetCurrent(header);
+						if (statement.invariant)
+						{
+							const ValueId invariant = LowerExpression(*statement.invariant, origin);
+							Emit(
+								VerificationOperation::LoopInvariant,
+								VerificationTypeId::Invalid(),
+								origin,
+								&invariant,
+								1
+							);
+						}
+						if (statement.condition)
+							TerminateBranch(
+								LowerCondition(*statement.condition, origin),
+								body,
+								exit,
+								origin,
+								true
+							);
+						else
+							TerminateJump(body, VerificationEdgeKind::Normal, origin);
+						m_loops.push_back(LoopTargets{exit, iteration});
+						SetCurrent(body);
+						if (statement.then_branch)
+							LowerStatement(*statement.then_branch, origin);
+						if (HasCurrent())
+							TerminateJump(iteration, VerificationEdgeKind::Normal, origin);
+						SetCurrent(iteration);
+						if (statement.iteration)
+							LowerStatement(*statement.iteration, origin);
+						if (HasCurrent())
+							TerminateJump(header, VerificationEdgeKind::Normal, origin);
+						m_loops.pop_back();
+						SetCurrent(exit);
+						break;
+					}
+				case Stmt::Kind::Match:
+					{
+						const ValueId subject = LowerExpression(*statement.expression, origin);
+						const BlockId merge = NewBlock("match.merge", origin);
+						std::vector<BlockId> arm_blocks;
+						std::vector<VerificationEdge> edges;
+						for (std::size_t index = 0; index < statement.arms.size(); ++index)
+						{
+							const BlockId arm = NewBlock("match.arm", origin);
+							arm_blocks.push_back(arm);
+							VerificationEdge edge;
+							edge.to     = arm;
+							edge.origin = origin;
+							if (index >= statement.patterns.size() || !statement.patterns[index])
+								edge.kind = VerificationEdgeKind::Default;
+							else
+							{
+								edge.kind = VerificationEdgeKind::Case;
+								const Expr& pattern = *statement.patterns[index];
+								const Expr* first = pattern.kind == Expr::Kind::Range
+								                  ? pattern.first.get()
+								                  : &pattern;
+								const Expr* last = pattern.kind == Expr::Kind::Range
+								                 ? pattern.second.get()
+								                 : &pattern;
+								const ExpressionInfo* first_info = m_model.Get(first);
+								const ExpressionInfo* last_info  = m_model.Get(last);
+								if (first_info && first_info->interval.known)
+									edge.case_lower = first_info->interval.lower;
+								if (last_info && last_info->interval.known)
+									edge.case_upper = last_info->interval.upper
+									                - (pattern.kind == Expr::Kind::Range
+									                   && pattern.text == "..");
+							}
+							edges.push_back(edge);
+						}
+						TerminateSwitch(subject, edges, origin);
+						for (std::size_t index = 0; index < statement.arms.size(); ++index)
+						{
+							SetCurrent(arm_blocks[index]);
+							LowerStatement(*statement.arms[index], origin);
+							if (HasCurrent())
+								TerminateJump(merge, VerificationEdgeKind::Normal, origin);
+						}
+						SetCurrent(merge);
+						break;
+					}
+				case Stmt::Kind::Break:
+					if (!m_loops.empty())
+						TerminateJump(m_loops.back().break_target, VerificationEdgeKind::Break, origin);
+					break;
+				case Stmt::Kind::Continue:
+					if (!m_loops.empty())
+						TerminateJump(
+							m_loops.back().continue_target,
+							VerificationEdgeKind::Continue,
+							origin
+						);
+					break;
+				case Stmt::Kind::Goto:
+					{
+						const auto target = m_model.jump_targets.find(&statement);
+						if (target != m_model.jump_targets.end())
+						{
+							const auto block = m_labels.find(target->second);
+							if (block != m_labels.end())
+								TerminateJump(block->second, VerificationEdgeKind::Goto, origin);
+						}
+						break;
+					}
+				case Stmt::Kind::Label: break;
+				case Stmt::Kind::Wrapping:
+					++m_wrapping_depth;
+					if (statement.then_branch)
+						LowerStatement(*statement.then_branch, origin);
+					--m_wrapping_depth;
+					break;
+			}
+		}
+
+		void FunctionBuilder::Build()
+		{
+			if (m_global)
+			{
+				const auto symbol = m_model.globals.find(m_global->name);
+				if (symbol == m_model.globals.end() || !m_global->value)
+					return;
+				m_function.return_type = TypeFor(symbol->second.type);
+				m_function_origin = NewOrigin(
+					m_global->span,
+					OriginKind::Global,
+					m_owner.m_result.module.origin
+				);
+				m_function.origin = m_function_origin;
+				m_function.entry  = NewBlock("global.entry", m_function_origin);
+				SetCurrent(m_function.entry);
+				TerminateReturn(LowerExpression(*m_global->value, m_function_origin), m_function_origin);
+				return;
+			}
+			if (!m_declaration)
+				return;
+			const auto symbol = m_model.functions.find(m_declaration->name);
+			if (symbol == m_model.functions.end())
+				return;
+			m_function.return_type = TypeFor(symbol->second.return_type);
+			m_function_origin = NewOrigin(
+				m_declaration->span,
+				OriginKind::Function,
+				m_owner.m_result.module.origin
+			);
+			m_function.origin = m_function_origin;
+			m_function.entry = NewBlock("entry", m_function_origin);
+			SetCurrent(m_function.entry);
+			RegisterParameters();
+			RegisterLabels(m_declaration->body.get());
+			for (const auto& contract: m_declaration->contracts)
+			{
+				const OriginId contract_origin = NewOrigin(
+					contract->span,
+					OriginKind::Contract,
+					m_function_origin
+				);
+				const ValueId condition = LowerExpression(*contract, contract_origin);
+				Emit(
+					VerificationOperation::Assume,
+					VerificationTypeId::Invalid(),
+					contract_origin,
+					&condition,
+					1
+				);
+			}
+			if (m_declaration->body)
+				LowerStatement(*m_declaration->body, m_function_origin);
+			if (HasCurrent())
+			{
+				if (!m_declaration->body)
+					TerminateUnreachable(m_function_origin);
+				else if (symbol->second.return_type.kind == Type::Kind::Void)
+					TerminateReturn(ValueId::Invalid(), m_function_origin);
+				else
+					TerminateUnreachable(m_function_origin);
+			}
+		}
+
+		SourceSpan OriginSpan(
+			const VerificationModule& module,
+			OriginId                 origin
+		)
+		{
+			return InRange(origin, module.origins.size()) ? module.origins[origin.value].span
+			                                                : SourceSpan{};
+		}
+
+		void AddIssue(
+			std::vector<VerificationIRIssue>& issues,
+			const VerificationModule&         module,
+			OriginId                         origin,
+			std::string                      message
+		)
+		{
+			issues.push_back(VerificationIRIssue{OriginSpan(module, origin), std::move(message)});
+		}
+
+		bool TypeIsBool(const VerificationModule& module, VerificationTypeId type)
+		{
+			return InRange(type, module.types.size())
+			    && module.types[type.value].kind == VerificationTypeKind::Bool;
+		}
+	}  // namespace
+
+	std::string_view VerificationModule::String(VerificationStringId id) const
+	{
+		if (!InRange(id, strings.size()))
+			return {};
+		const VerificationString& record = strings[id.value];
+		if (record.offset > string_bytes.size()
+		    || record.length > string_bytes.size() - record.offset)
+			return {};
+		return std::string_view(string_bytes.data() + record.offset, record.length);
+	}
+
+	VerificationBuildResult BuildVerificationIR(const Module& module, const SemanticModel& model)
+	{
+		return ModuleBuilder().Build(module, model);
+	}
+
+	std::vector<VerificationIRIssue> VerifyVerificationIR(const VerificationModule& module)
+	{
+		std::vector<VerificationIRIssue> issues;
+		if (!InRange(module.origin, module.origins.size()))
+			issues.push_back(VerificationIRIssue{{}, "module has no valid source provenance"});
+		if (!InRange(module.name, module.strings.size()))
+			issues.push_back(VerificationIRIssue{{}, "module has an invalid name string ID"});
+
+		for (std::size_t index = 0; index < module.strings.size(); ++index)
+		{
+			const VerificationString& string = module.strings[index];
+			if (string.offset > module.string_bytes.size()
+			    || string.length > module.string_bytes.size() - string.offset)
+				issues.push_back(VerificationIRIssue{{}, "string table record is out of bounds"});
+		}
+		for (const VerificationType& type: module.types)
+		{
+			if (type.element && !InRange(type.element, module.types.size()))
+				issues.push_back(VerificationIRIssue{{}, "type has an invalid element type ID"});
+			if (type.name && !InRange(type.name, module.strings.size()))
+				issues.push_back(VerificationIRIssue{{}, "type has an invalid name string ID"});
+		}
+		for (const VerificationEnum& enumeration: module.enums)
+		{
+			if (!InRange(enumeration.name, module.strings.size()))
+				issues.push_back(VerificationIRIssue{{}, "enum has an invalid name string ID"});
+			if (!InRange(enumeration.type, module.types.size()))
+				AddIssue(issues, module, enumeration.origin, "enum has an invalid type ID");
+			if (enumeration.first_case > module.enum_case_values.size()
+			    || enumeration.case_count
+			           > module.enum_case_values.size() - enumeration.first_case)
+				AddIssue(issues, module, enumeration.origin, "enum case range is out of bounds");
+		}
+		for (std::size_t function_index = 0; function_index < module.functions.size(); ++function_index)
+		{
+			const VerificationFunction& function = module.functions[function_index];
+			auto issue = [&](OriginId origin, std::string message)
+			{
+				AddIssue(issues, module, origin, std::move(message));
+			};
+			if (!function.id || function.id.value != function_index)
+				issue(function.origin, "function IDs are not dense and ordered");
+			if (!InRange(function.name, module.strings.size()))
+				issue(function.origin, "function has an invalid name string ID");
+			if (!InRange(function.return_type, module.types.size()))
+				issue(function.origin, "function has an invalid return type ID");
+			if (!InRange(function.origin, module.origins.size()))
+				issue(function.origin, "function has no valid source provenance");
+			if (!InRange(function.entry, function.blocks.size()))
+			{
+				issue(function.origin, "defined function has no valid entry block");
+				continue;
+			}
+
+			for (std::size_t symbol_index = 0; symbol_index < function.symbols.size(); ++symbol_index)
+			{
+				const VerificationSymbol& symbol = function.symbols[symbol_index];
+				if (!InRange(symbol.name, module.strings.size()))
+					issue(symbol.origin, "symbol has an invalid name string ID");
+				if (!InRange(symbol.type, module.types.size()))
+					issue(symbol.origin, "symbol has an invalid type ID");
+				if (!InRange(symbol.place, function.places.size()))
+					issue(symbol.origin, "symbol has an invalid place ID");
+				else if (function.places[symbol.place.value].symbol.value != symbol_index)
+					issue(symbol.origin, "symbol and place identities disagree");
+				if (!InRange(symbol.origin, module.origins.size()))
+					issue(symbol.origin, "symbol has no valid source provenance");
+			}
+			for (const VerificationPlace& place: function.places)
+			{
+				if (!InRange(place.symbol, function.symbols.size()))
+					issue(place.origin, "place has an invalid symbol ID");
+				if (!InRange(place.type, module.types.size()))
+					issue(place.origin, "place has an invalid type ID");
+				if (place.region && !InRange(place.region, function.regions.size()))
+					issue(place.origin, "place has an invalid region ID");
+			}
+			for (const VerificationRegion& region: function.regions)
+			{
+				if (region.kind != VerificationRegionKind::Unknown
+				    && !InRange(region.root, function.symbols.size()))
+					issue(region.origin, "region has an invalid root symbol ID");
+				if (region.parent && !InRange(region.parent, function.regions.size()))
+					issue(region.origin, "region has an invalid parent region ID");
+			}
+
+			std::vector<std::vector<BlockId>> predecessors(function.blocks.size());
+			std::vector<std::vector<BlockId>> successors(function.blocks.size());
+			std::vector<bool>                 instruction_seen(function.instructions.size(), false);
+			std::vector<std::uint32_t>        instruction_position(
+				function.instructions.size(),
+				0
+			);
+			for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index)
+			{
+				const VerificationBlock& block = function.blocks[block_index];
+				if (!InRange(block.name, module.strings.size()))
+					issue(block.origin, "block has an invalid name string ID");
+				if (!InRange(block.origin, module.origins.size()))
+					issue(block.origin, "block has no valid source provenance");
+				InstructionId current = block.first_instruction;
+				InstructionId previous;
+				std::uint32_t position = 0;
+				while (current)
+				{
+					if (!InRange(current, function.instructions.size()))
+					{
+						issue(block.origin, "block instruction chain contains an invalid ID");
+						break;
+					}
+					if (instruction_seen[current.value])
+					{
+						issue(block.origin, "instruction occurs more than once in block chains");
+						break;
+					}
+					instruction_seen[current.value] = true;
+					instruction_position[current.value] = position++;
+					const VerificationInstruction& instruction = function.instructions[current.value];
+					if (instruction.block.value != block_index)
+						issue(instruction.origin, "instruction refers to the wrong containing block");
+					previous = current;
+					current  = instruction.next;
+				}
+				if (block.last_instruction != previous)
+					issue(block.origin, "block last-instruction link is inconsistent");
+
+				const VerificationTerminator& terminator = block.terminator;
+				if (terminator.kind == VerificationTerminatorKind::Invalid)
+					issue(block.origin, "block has no terminator");
+				if (!InRange(terminator.origin, module.origins.size()))
+					issue(block.origin, "terminator has no valid source provenance");
+				if (terminator.first_edge > function.edges.size()
+				    || terminator.edge_count > function.edges.size() - terminator.first_edge)
+				{
+					issue(terminator.origin, "terminator edge range is out of bounds");
+					continue;
+				}
+				const auto expected_edges = [&]() -> std::uint32_t
+				{
+					switch (terminator.kind)
+					{
+						case VerificationTerminatorKind::Jump: return 1;
+						case VerificationTerminatorKind::Branch: return 2;
+						case VerificationTerminatorKind::Return:
+						case VerificationTerminatorKind::Unreachable: return 0;
+						case VerificationTerminatorKind::Invalid:
+						case VerificationTerminatorKind::Switch: return terminator.edge_count;
+					}
+					return terminator.edge_count;
+				}();
+				if (terminator.edge_count != expected_edges)
+					issue(terminator.origin, "terminator has the wrong number of CFG edges");
+				if (terminator.kind == VerificationTerminatorKind::Branch
+				    && (!InRange(terminator.value, function.values.size())
+				        || !TypeIsBool(module, function.values[terminator.value.value].type)))
+					issue(terminator.origin, "branch condition is not a valid bool SSA value");
+				if ((terminator.kind == VerificationTerminatorKind::Return
+				     || terminator.kind == VerificationTerminatorKind::Switch)
+				    && terminator.value && !InRange(terminator.value, function.values.size()))
+					issue(terminator.origin, "terminator uses an invalid SSA value");
+				for (std::uint32_t edge_index = terminator.first_edge;
+				     edge_index < terminator.first_edge + terminator.edge_count;
+				     ++edge_index)
+				{
+					const VerificationEdge& edge = function.edges[edge_index];
+					if (edge.from.value != block_index)
+						issue(edge.origin, "CFG edge has the wrong source block");
+					if (!InRange(edge.to, function.blocks.size()))
+					{
+						issue(edge.origin, "CFG edge has an invalid destination block");
+						continue;
+					}
+					successors[block_index].push_back(edge.to);
+					predecessors[edge.to.value].push_back(BlockId::FromIndex(block_index));
+					if ((edge.kind == VerificationEdgeKind::True
+					     || edge.kind == VerificationEdgeKind::False)
+					    && edge.condition != terminator.value)
+						issue(edge.origin, "conditional CFG edge does not use its branch condition");
+				}
+			}
+			for (std::size_t index = 0; index < instruction_seen.size(); ++index)
+				if (!instruction_seen[index])
+					issue(function.instructions[index].origin, "instruction is not owned by any block");
+
+			std::vector<bool> reachable(function.blocks.size(), false);
+			std::queue<BlockId> work;
+			reachable[function.entry.value] = true;
+			work.push(function.entry);
+			while (!work.empty())
+			{
+				const BlockId block = work.front();
+				work.pop();
+				for (BlockId successor: successors[block.value])
+					if (!reachable[successor.value])
+					{
+						reachable[successor.value] = true;
+						work.push(successor);
+					}
+			}
+
+			const std::size_t block_count = function.blocks.size();
+			std::vector<std::vector<bool>> dominates(
+				block_count,
+				std::vector<bool>(block_count, true)
+			);
+			for (std::size_t block = 0; block < block_count; ++block)
+				if (!reachable[block] || block == function.entry.value)
+				{
+					std::fill(dominates[block].begin(), dominates[block].end(), false);
+					dominates[block][block] = true;
+				}
+			bool changed = true;
+			while (changed)
+			{
+				changed = false;
+				for (std::size_t block = 0; block < block_count; ++block)
+				{
+					if (!reachable[block] || block == function.entry.value)
+						continue;
+					std::vector<bool> next(block_count, true);
+					bool first = true;
+					for (BlockId predecessor: predecessors[block])
+					{
+						if (!reachable[predecessor.value])
+							continue;
+						if (first)
+						{
+							next  = dominates[predecessor.value];
+							first = false;
+						}
+						else
+							for (std::size_t candidate = 0; candidate < block_count; ++candidate)
+								next[candidate] = next[candidate]
+								               && dominates[predecessor.value][candidate];
+					}
+					if (first)
+						std::fill(next.begin(), next.end(), false);
+					next[block] = true;
+					if (next != dominates[block])
+					{
+						dominates[block] = std::move(next);
+						changed = true;
+					}
+				}
+			}
+
+			auto value_dominates = [&](ValueId value, BlockId use_block, InstructionId use_instruction)
+			{
+				if (!InRange(value, function.values.size()))
+					return false;
+				const VerificationValue& definition = function.values[value.value];
+				if (!InRange(definition.definition, function.instructions.size()))
+					return false;
+				const BlockId definition_block = function.instructions[definition.definition.value].block;
+				if (!InRange(definition_block, function.blocks.size()))
+					return false;
+				if (!reachable[use_block.value])
+					return true;
+				if (definition_block == use_block)
+					return !use_instruction
+					    || instruction_position[definition.definition.value]
+					         < instruction_position[use_instruction.value];
+				return static_cast<bool>(dominates[use_block.value][definition_block.value]);
+			};
+
+			for (std::size_t instruction_index = 0;
+			     instruction_index < function.instructions.size();
+			     ++instruction_index)
+			{
+				const InstructionId instruction_id = InstructionId::FromIndex(instruction_index);
+				const VerificationInstruction& instruction = function.instructions[instruction_index];
+				if (!InRange(instruction.origin, module.origins.size()))
+					issue(instruction.origin, "instruction has no valid source provenance");
+				if (!InRange(instruction.block, function.blocks.size()))
+					issue(instruction.origin, "instruction has an invalid block ID");
+				if (ProducesValue(instruction.operation))
+				{
+					if (!InRange(instruction.result, function.values.size()))
+						issue(instruction.origin, "value-producing instruction has no valid result");
+					else if (function.values[instruction.result.value].definition != instruction_id)
+						issue(instruction.origin, "SSA value points at a different definition");
+					if (!InRange(instruction.type, module.types.size()))
+						issue(instruction.origin, "value-producing instruction has an invalid type");
+				}
+				else if (instruction.result)
+					issue(instruction.origin, "non-value instruction unexpectedly defines an SSA value");
+				if (instruction.first_operand > function.operands.size()
+				    || instruction.operand_count
+				           > function.operands.size() - instruction.first_operand)
+					issue(instruction.origin, "instruction operand range is out of bounds");
+				else
+					for (std::uint32_t operand_index = instruction.first_operand;
+					     operand_index < instruction.first_operand + instruction.operand_count;
+					     ++operand_index)
+					{
+						const ValueId operand = function.operands[operand_index];
+						if (!value_dominates(operand, instruction.block, instruction_id))
+							issue(instruction.origin, "SSA operand does not dominate its use");
+					}
+				if (instruction.operation == VerificationOperation::Phi)
+				{
+					if (instruction.first_phi_input > function.phi_inputs.size()
+					    || instruction.phi_input_count
+					           > function.phi_inputs.size() - instruction.first_phi_input)
+					{
+						issue(instruction.origin, "phi input range is out of bounds");
+					}
+					else
+					{
+						std::vector<BlockId> phi_predecessors;
+						for (std::uint32_t input_index = instruction.first_phi_input;
+						     input_index
+						     < instruction.first_phi_input + instruction.phi_input_count;
+						     ++input_index)
+						{
+							const VerificationPhiInput& input = function.phi_inputs[input_index];
+							if (!InRange(input.predecessor, function.blocks.size()))
+							{
+								issue(instruction.origin, "phi has an invalid predecessor block");
+								continue;
+							}
+							if (std::find(
+									predecessors[instruction.block.value].begin(),
+									predecessors[instruction.block.value].end(),
+									input.predecessor
+								) == predecessors[instruction.block.value].end())
+								issue(instruction.origin, "phi input block is not a CFG predecessor");
+							if (std::find(
+									phi_predecessors.begin(),
+									phi_predecessors.end(),
+									input.predecessor
+								) != phi_predecessors.end())
+								issue(instruction.origin, "phi contains a duplicate predecessor");
+							phi_predecessors.push_back(input.predecessor);
+							if (!value_dominates(
+									input.value,
+									input.predecessor,
+									InstructionId::Invalid()
+								))
+								issue(instruction.origin, "phi input value does not dominate its edge");
+						}
+						if (phi_predecessors.size() != predecessors[instruction.block.value].size())
+							issue(instruction.origin, "phi does not have exactly one input per predecessor");
+					}
+				}
+				else if (instruction.phi_input_count != 0)
+					issue(instruction.origin, "non-phi instruction unexpectedly has phi inputs");
+				if (instruction.first_effect > function.effects.size()
+				    || instruction.effect_count > function.effects.size() - instruction.first_effect)
+					issue(instruction.origin, "instruction effect range is out of bounds");
+				else
+					for (std::uint32_t effect_index = instruction.first_effect;
+					     effect_index < instruction.first_effect + instruction.effect_count;
+					     ++effect_index)
+					{
+						const VerificationEffect& effect = function.effects[effect_index];
+						if (effect.kind == VerificationEffectKind::WritePlace
+						    && !InRange(effect.place, function.places.size()))
+							issue(instruction.origin, "write-place effect has an invalid place ID");
+						if ((effect.kind == VerificationEffectKind::ReadRegion
+						     || effect.kind == VerificationEffectKind::WriteRegion)
+						    && !InRange(effect.region, function.regions.size()))
+							issue(instruction.origin, "region effect has an invalid region ID");
+					}
+				if (instruction.place && !InRange(instruction.place, function.places.size()))
+					issue(instruction.origin, "instruction has an invalid place ID");
+				if (instruction.region && !InRange(instruction.region, function.regions.size()))
+					issue(instruction.origin, "instruction has an invalid region ID");
+				if (instruction.operation == VerificationOperation::Call)
+				{
+					if (instruction.in_wrapping)
+						issue(instruction.origin, "call instruction occurs inside a wrapping region");
+					if (!instruction.callee && !instruction.member)
+						issue(instruction.origin, "call has neither a callee function nor a hosted name");
+					if (instruction.callee && !InRange(instruction.callee, module.functions.size()))
+						issue(instruction.origin, "call has an invalid callee function ID");
+				}
+				if (IsCheckedOperation(instruction.operation) && instruction.in_wrapping)
+					issue(instruction.origin, "checked arithmetic operation is marked as wrapping");
+				if (IsWrappingOperation(instruction.operation) && !instruction.in_wrapping)
+					issue(instruction.origin, "wrapping arithmetic operation lacks a wrapping region");
+			}
+			for (std::size_t value_index = 0; value_index < function.values.size(); ++value_index)
+			{
+				const VerificationValue& value = function.values[value_index];
+				if (!InRange(value.definition, function.instructions.size()))
+					issue(value.origin, "SSA value has an invalid defining instruction");
+				if (!InRange(value.type, module.types.size()))
+					issue(value.origin, "SSA value has an invalid type");
+				if (!InRange(value.origin, module.origins.size()))
+					issue(value.origin, "SSA value has no valid source provenance");
+			}
+		}
+		return issues;
+	}
+
+	std::string DumpVerificationIR(const VerificationModule& module)
+	{
+		std::ostringstream output;
+		output << "verification_module " << module.String(module.name) << "\n";
+		for (const VerificationFunction& function: module.functions)
+		{
+			output << "function @" << module.String(function.name) << " f" << function.id.value;
+			if (function.is_extern)
+			{
+				output << " extern\n";
+				continue;
+			}
+			output << " {\n";
+			for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index)
+			{
+				const VerificationBlock& block = function.blocks[block_index];
+				output << "  b" << block_index << " " << module.String(block.name) << ":\n";
+				for (InstructionId instruction_id = block.first_instruction;
+				     instruction_id;
+				     instruction_id = function.instructions[instruction_id.value].next)
+				{
+					const VerificationInstruction& instruction =
+						function.instructions[instruction_id.value];
+					output << "    ";
+					if (instruction.result)
+						output << "v" << instruction.result.value << " = ";
+					output << OperationName(instruction.operation);
+					for (std::uint32_t index = instruction.first_operand;
+					     index < instruction.first_operand + instruction.operand_count;
+					     ++index)
+						output << (index == instruction.first_operand ? " " : ", ") << "v"
+						       << function.operands[index].value;
+					if (instruction.operation == VerificationOperation::Phi)
+						for (std::uint32_t index = instruction.first_phi_input;
+						     index < instruction.first_phi_input + instruction.phi_input_count;
+						     ++index)
+						{
+							const VerificationPhiInput& input = function.phi_inputs[index];
+							output << (index == instruction.first_phi_input ? " " : ", ") << "[b"
+							       << input.predecessor.value << ": v" << input.value.value << "]";
+						}
+					if (instruction.operation == VerificationOperation::IntegerConstant
+					    || instruction.operation == VerificationOperation::BoolConstant
+					    || instruction.operation == VerificationOperation::Parameter)
+						output << " " << instruction.immediate;
+					if (instruction.place)
+						output << " place" << instruction.place.value;
+					if (instruction.callee)
+						output << " @" << module.String(module.functions[instruction.callee.value].name);
+					else if (instruction.member)
+						output << " ." << module.String(instruction.member);
+					if (instruction.in_wrapping)
+						output << " [wrapping]";
+					for (std::uint32_t index = instruction.first_effect;
+					     index < instruction.first_effect + instruction.effect_count;
+					     ++index)
+						output << " effect" << static_cast<unsigned>(function.effects[index].kind);
+					output << "\n";
+				}
+				const VerificationTerminator& terminator = block.terminator;
+				output << "    ";
+				switch (terminator.kind)
+				{
+					case VerificationTerminatorKind::Invalid: output << "<invalid>"; break;
+					case VerificationTerminatorKind::Jump: output << "jump"; break;
+					case VerificationTerminatorKind::Branch:
+						output << "branch v" << terminator.value.value;
+						break;
+					case VerificationTerminatorKind::Switch:
+						output << "switch v" << terminator.value.value;
+						break;
+					case VerificationTerminatorKind::Return:
+						output << "return";
+						if (terminator.value)
+							output << " v" << terminator.value.value;
+						break;
+					case VerificationTerminatorKind::Unreachable: output << "unreachable"; break;
+				}
+				for (std::uint32_t edge_index = terminator.first_edge;
+				     edge_index < terminator.first_edge + terminator.edge_count;
+				     ++edge_index)
+				{
+					const VerificationEdge& edge = function.edges[edge_index];
+					output << (edge_index == terminator.first_edge ? " " : ", ") << EdgeName(edge.kind)
+					       << "->b" << edge.to.value;
+					if (edge.kind == VerificationEdgeKind::Case)
+						output << "[" << edge.case_lower << "..=" << edge.case_upper << "]";
+				}
+				output << "\n";
+			}
+			output << "}\n";
+		}
+		return output.str();
+	}
+}  // namespace Rhenium

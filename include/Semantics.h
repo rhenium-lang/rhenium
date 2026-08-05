@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -138,6 +139,8 @@ namespace Rhenium
 		Type           ResolveType(const TypeSyntax& syntax);
 		void           DeclareTopLevel(const Module& module);
 		void           CheckFunction(const FunctionDecl& function);
+		void           CollectJumps(const Stmt& statement, bool label_allowed);
+		void           ValidateJumps(const FunctionDecl& function);
 		void           CheckStatement(const Stmt& statement);
 		ExpressionInfo CheckExpression(const Expr& expression, const Type* expected = nullptr);
 		ExpressionInfo CheckCall(const Expr& expression, const Type* expected);
@@ -166,6 +169,8 @@ namespace Rhenium
 
 		SemanticModel                                          m_model;
 		std::vector<std::unordered_map<std::string, Variable>> m_scopes;
+		std::vector<const Stmt*>                               m_labels;
+		std::vector<const Stmt*>                               m_gotos;
 		const FunctionSymbol*                                  m_current_function = nullptr;
 		std::uint32_t                                          m_loop_depth       = 0;
 	};
@@ -202,7 +207,7 @@ namespace Rhenium
 			const std::string& operation,
 			Facts&             facts
 		) const;
-		void ForgetAssigned(Facts& facts, const std::vector<std::string>& names) const;
+		void ForgetAssigned(Facts& facts, const std::vector<std::string_view>& names) const;
 		bool ProveCondition(
 			const Expr&         condition,
 			const Facts&        facts,
@@ -217,7 +222,9 @@ namespace Rhenium
 				   const std::string& detail = {}
 			   );
 
-		SemanticModel* m_model            = nullptr;
-		std::size_t    m_unresolved_count = 0;
+		SemanticModel*                m_model = nullptr;
+		Facts                         m_jump_facts;
+		std::vector<std::string_view> m_targeted_labels;
+		std::size_t                   m_unresolved_count = 0;
 	};
 }  // namespace Rhenium

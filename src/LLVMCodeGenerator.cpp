@@ -537,6 +537,18 @@ namespace Rhenium
 				m_scopes.clear();
 				m_break_targets.clear();
 				m_continue_targets.clear();
+				m_label_blocks.clear();
+				if (function.body && function.body->kind == Stmt::Kind::Block)
+					for (const auto& statement: function.body->statements)
+						if (statement->kind == Stmt::Kind::Label)
+							m_label_blocks.emplace(
+								statement->name,
+								LLVM().LLVMAppendBasicBlockInContext(
+									m_context.get(),
+									m_current_function,
+									("label." + statement->name).c_str()
+								)
+							);
 				PushScope();
 
 				unsigned llvm_index = 0;
@@ -593,7 +605,7 @@ namespace Rhenium
 
 			void EmitStatement(const Stmt& statement)
 			{
-				if (IsTerminated(m_builder.get()))
+				if (IsTerminated(m_builder.get()) && statement.kind != Stmt::Kind::Label)
 					return;
 				switch (statement.kind)
 				{
@@ -601,9 +613,9 @@ namespace Rhenium
 						PushScope();
 						for (const auto& child: statement.statements)
 						{
+							if (IsTerminated(m_builder.get()) && child->kind != Stmt::Kind::Label)
+								continue;
 							EmitStatement(*child);
-							if (IsTerminated(m_builder.get()))
-								break;
 						}
 						PopScope();
 						break;
@@ -690,6 +702,27 @@ namespace Rhenium
 					case Stmt::Kind::Continue:
 						if (!m_continue_targets.empty())
 							LLVM().LLVMBuildBr(m_builder.get(), m_continue_targets.back());
+						break;
+					case Stmt::Kind::Goto:
+						if (const auto target = m_label_blocks.find(statement.name);
+						    target != m_label_blocks.end())
+							LLVM().LLVMBuildBr(m_builder.get(), target->second);
+						else
+							AddError(
+								statement.name_span,
+								"unknown goto target `" + statement.name + "`"
+							);
+						break;
+					case Stmt::Kind::Label:
+						if (const auto target = m_label_blocks.find(statement.name);
+						    target != m_label_blocks.end())
+						{
+							if (!IsTerminated(m_builder.get()))
+								LLVM().LLVMBuildBr(m_builder.get(), target->second);
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), target->second);
+						}
+						else
+							AddError(statement.name_span, "unknown label `" + statement.name + "`");
 						break;
 				}
 			}
@@ -1684,6 +1717,7 @@ namespace Rhenium
 			std::vector<std::unordered_map<std::string, Local>> m_scopes;
 			std::vector<LLVMBasicBlockRef>                      m_break_targets;
 			std::vector<LLVMBasicBlockRef>                      m_continue_targets;
+			std::unordered_map<std::string, LLVMBasicBlockRef>  m_label_blocks;
 			const FunctionSymbol*                               m_current_symbol   = nullptr;
 			LLVMValueRef                                        m_current_function = nullptr;
 			LLVMBasicBlockRef                                   m_entry_block      = nullptr;

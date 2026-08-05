@@ -106,6 +106,29 @@ entry. It then forgets values assigned by the loop, assumes the invariant and
 loop condition for an arbitrary iteration, and proves the invariant again on
 the back edge. It is not emitted as an assertion.
 
+A loop condition is negated only on its normal condition-false exit. When a
+`while` contains a `break` for that loop, the current prover conservatively
+forgets the post-loop condition fact before merging exits. A `break` therefore
+cannot make an unsafe index appear proved merely because the loop header used
+the opposite comparison. Breaks belonging to nested loops do not affect the
+outer loop's normal exit.
+
+## Goto and labels
+
+Labels are function-local control-flow joins. The type checker rejects unknown
+or duplicate targets, labels inside structured scopes, and forward jumps that
+would bypass a local initialization. LLVM lowering uses one predeclared basic
+block per label, so forward and backward jumps share the same control-flow
+representation.
+
+The current AST prover treats every label referenced by a `goto` as an
+alternate-entry join. It restores immutable parameter domains and function
+entry contracts, but discards local and mutable path facts. That intentionally
+trades precision for soundness until the verification IR supplies SSA values
+and fixed-point joins for arbitrary label predecessors. In particular, a
+backward `goto` cannot carry a stale local index proof into the next pass
+through a label.
+
 ## Strictness
 
 The language requires every safe-language obligation to be proved. There is no

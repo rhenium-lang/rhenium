@@ -229,7 +229,34 @@ u64 gcd(u64 first, u64 second) {
 ```
 
 Supported structured control flow is `if`/`else`, `while`, slice/array
-range-`for`, `break`, `continue`, and `return`.
+range-`for`, `break`, `continue`, and `return`. Function-local labels and
+explicit `goto` are also available for low-level state machines and cleanup
+paths:
+
+```rhenium
+retry:
+attempt += 1u32;
+if (attempt < limit) {
+    goto retry;
+}
+goto finished;
+
+finished:
+return attempt;
+```
+
+A label is in a namespace separate from variables and must be unique within
+its function. In the current safe subset, labels are direct children of the
+function body: a jump may leave structured control flow, but it cannot enter a
+nested block. A forward jump may not cross a local declaration, so no path can
+bypass initialization. Backward jumps are permitted and re-execute any
+declarations following the target in the ordinary way.
+
+Every targeted label is a prover join. The current verifier deliberately drops
+local and mutable path facts at that join while retaining immutable parameter
+domains and established entry contracts. This is conservative: safe code may
+need restructuring, but a backward or alternate incoming jump can never reuse
+a stale bounds fact from lexical fallthrough.
 
 ```rhenium
 for (u8 byte in input) {
@@ -305,7 +332,9 @@ An invariant is checked at entry and on every back edge, then assumed in the
 body. It is not a runtime assertion. The loop condition is already known on
 the body edge and should not be repeated as an invariant; explicit invariants
 are reserved for additional inductive relations that automatic analysis cannot
-yet derive.
+yet derive. Its negation is available after a normal condition-false exit. If
+the loop contains a `break`, the current verifier conservatively drops that
+post-loop fact because the merged exit may have come from the `break` edge.
 
 ## 10. Enums
 
@@ -415,7 +444,7 @@ Implemented and tested end to end:
 - arrays, slices, pointer syntax, `noalias`, and scalar `out` parameters;
 - local `const`/`var`, all augmented assignments, expressions and calls;
 - `if`, `while`, range-`for`, exhaustive `match`, `break`, `continue`,
-  and return;
+  function-local `goto`/labels, and return;
 - caller-checked `requires`, branch and short-circuit facts, loop invariants, and
   mandatory interval/relation proof diagnostics;
 - `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;

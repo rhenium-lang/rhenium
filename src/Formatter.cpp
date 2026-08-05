@@ -2,6 +2,7 @@
 
 #include "Lexer.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,7 @@ namespace Rhenium
 				case TokenKind::KwReturn:
 				case TokenKind::KwBreak:
 				case TokenKind::KwContinue:
+				case TokenKind::KwGoto:
 				case TokenKind::KwMatch:
 				case TokenKind::KwLut:
 				case TokenKind::KwDefault:
@@ -256,6 +258,20 @@ namespace Rhenium
 			CollectStatementTypeSpans(statement->else_branch.get(), spans);
 		}
 
+		void CollectLabelColons(const Stmt* statement, std::vector<std::size_t>& offsets)
+		{
+			if (statement == nullptr)
+				return;
+			if (statement->kind == Stmt::Kind::Label)
+				offsets.push_back(statement->span.end.offset);
+			for (const auto& child: statement->statements)
+				CollectLabelColons(child.get(), offsets);
+			for (const auto& arm: statement->arms)
+				CollectLabelColons(arm.get(), offsets);
+			CollectLabelColons(statement->then_branch.get(), offsets);
+			CollectLabelColons(statement->else_branch.get(), offsets);
+		}
+
 		std::vector<SourceSpan> CollectTypeSpans(const Module& module)
 		{
 			std::vector<SourceSpan> spans;
@@ -276,6 +292,16 @@ namespace Rhenium
 			return spans;
 		}
 
+		std::vector<std::size_t> CollectLabelColons(const Module& module)
+		{
+			std::vector<std::size_t> offsets;
+			for (const auto& declaration: module.declarations)
+				if (declaration->function)
+					CollectLabelColons(declaration->function->body.get(), offsets);
+			std::sort(offsets.begin(), offsets.end());
+			return offsets;
+		}
+
 		bool IsInType(const Token& token, const std::vector<SourceSpan>& spans)
 		{
 			for (const SourceSpan& span: spans)
@@ -292,15 +318,16 @@ namespace Rhenium
 		unsigned         max_line_length
 	) const
 	{
-		Writer                        writer;
-		Lexer                         lexer(source);
-		const std::vector<SourceSpan> type_spans           = CollectTypeSpans(module);
-		TokenKind                     previous             = TokenKind::End;
-		bool                          previous_in_type     = false;
-		unsigned                      brace_depth          = 0;
-		unsigned                      pending_conditionals = 0;
-		std::vector<bool>             wrapped_parentheses;
-		unsigned                      wrapped_depth = 0;
+		Writer                         writer;
+		Lexer                          lexer(source);
+		const std::vector<SourceSpan>  type_spans           = CollectTypeSpans(module);
+		const std::vector<std::size_t> label_colons         = CollectLabelColons(module);
+		TokenKind                      previous             = TokenKind::End;
+		bool                           previous_in_type     = false;
+		unsigned                       brace_depth          = 0;
+		unsigned                       pending_conditionals = 0;
+		std::vector<bool>              wrapped_parentheses;
+		unsigned                       wrapped_depth = 0;
 		for (;;)
 		{
 			const Token token = lexer.Next();
@@ -369,6 +396,17 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::Colon)
 			{
+				if (std::binary_search(
+						label_colons.begin(),
+						label_colons.end(),
+						token.span.end.offset
+					))
+				{
+					writer.Text(":");
+					writer.NewLine();
+					previous = token.kind;
+					continue;
+				}
 				if (pending_conditionals != 0)
 				{
 					writer.Space();

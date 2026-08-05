@@ -96,6 +96,20 @@ i32 main(){return combine(1i32,2i32,3i32,4i32);}
 		EXPECT_NE(formatted.find("(result > 0i32) ? ~result : +result"), std::string::npos);
 	}
 
+	TEST(RheniumFormatter, PlacesLabelsOnTheirOwnLinesAndFormatsGoto)
+	{
+		const std::string source =
+			R"rhn(i32 main(){var i32 value=0i32;again:value+=1i32;if(value<2i32){goto again;}return value;})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("again:\n    value += 1i32;"), std::string::npos);
+		EXPECT_NE(formatted.find("goto again;"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
 	TEST(RheniumFormatter, RetainsLineAndBlockCommentsAtStableIndentation)
 	{
 		const std::string source = R"rhn(/* module */

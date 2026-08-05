@@ -43,7 +43,7 @@ namespace
 
 	TEST(RheniumLexer, RecognizesEveryKeywordWithoutPrefixGuessing)
 	{
-		const std::array<std::pair<const char*, TokenKind>, 27> keywords = {
+		const std::array<std::pair<const char*, TokenKind>, 28> keywords = {
 			{
              {"module", TokenKind::KwModule},
              {"export", TokenKind::KwExport},
@@ -64,6 +64,7 @@ namespace
              {"return", TokenKind::KwReturn},
              {"break", TokenKind::KwBreak},
              {"continue", TokenKind::KwContinue},
+             {"goto", TokenKind::KwGoto},
              {"guard", TokenKind::Identifier},
              {"match", TokenKind::KwMatch},
              {"lut", TokenKind::KwLut},

@@ -486,6 +486,8 @@ namespace Rhenium
 			return ParseMatchStatement();
 		if (Match(TokenKind::KwReturn))
 			return ParseReturnStatement();
+		if (Match(TokenKind::KwGoto))
+			return ParseGotoStatement();
 		if (Match(TokenKind::KwBreak))
 		{
 			auto statement           = std::make_unique<Stmt>(Stmt::Kind::Break);
@@ -644,6 +646,18 @@ namespace Rhenium
 		return statement;
 	}
 
+	std::unique_ptr<Stmt> Parser::ParseGotoStatement()
+	{
+		const SourceSpan     begin  = Previous().span;
+		auto                 result = std::make_unique<Stmt>(Stmt::Kind::Goto);
+		std::optional<Token> name   = Expect(TokenKind::Identifier, "expected label after `goto`");
+		result->name                = name ? name->text : "<error>";
+		result->name_span           = name ? name->span : Current().span;
+		std::optional<Token> end    = Expect(TokenKind::Semicolon, "expected `;` after `goto`");
+		result->span                = SourceSpan::Join(begin, end ? end->span : Previous().span);
+		return result;
+	}
+
 	std::unique_ptr<Stmt> Parser::ParseExpressionOrAssignmentStatement()
 	{
 		auto expression = ParseExpression();
@@ -653,6 +667,14 @@ namespace Rhenium
 		}
 		auto statement        = std::make_unique<Stmt>();
 		statement->span.begin = expression->span.begin;
+		if (expression->kind == Expr::Kind::Name && Match(TokenKind::Colon))
+		{
+			statement->kind      = Stmt::Kind::Label;
+			statement->name      = expression->text;
+			statement->name_span = expression->span;
+			statement->span      = SourceSpan::Join(expression->span, Previous().span);
+			return statement;
+		}
 		if (IsAssignmentOperator(Current().kind))
 		{
 			statement->kind       = Stmt::Kind::Assignment;

@@ -61,10 +61,11 @@ and each message is limited to 2048 bytes.
 ## Symbols and navigation
 
 The symbol index records functions, globals, enums and enum cases, parameters,
-local bindings, and range-`for` variables. Declaration name spans are stored
-separately from whole declarations, allowing document symbols, selections,
-hover ranges, definition locations, and rename preparation to underline the
-identifier itself.
+local bindings, range-`for` variables, and function-local labels. Declaration
+name spans are stored separately from whole declarations, allowing document
+symbols, selections, hover ranges, definition locations, and rename
+preparation to underline the identifier itself. A `goto` reference resolves to
+its label even when the target appears later in the function.
 
 Resolution follows lexical scope and declaration order. References and rename
 are tied to the resolved symbol identity, so two equal spellings in different

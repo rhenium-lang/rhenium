@@ -337,6 +337,89 @@ requires input.len > 0
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
+	TEST(RheniumSemantics, BreakExitDoesNotInheritTheNegatedLoopCondition)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 read_bad(const u8[] input, usize index) {
+    while (index >= input.len) {
+        break;
+    }
+    return input[index];
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, NestedLoopBreakDoesNotHideTheOuterNormalExitFact)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 read(const u8[] input, usize index) {
+    while (index >= input.len) {
+        while (true) {
+            break;
+        }
+        return 0u8;
+    }
+    return input[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+	}
+
+	TEST(RheniumSemantics, LoopOutWritesInvalidateTheNextCondition)
+	{
+		CheckedSource checked = Check(R"rhn(
+extern void change(out usize value);
+
+u8 scan_bad(const u8[] input)
+requires input.len > 0usize
+{
+    var usize index = 0usize;
+    while (input[index] != 0u8) {
+        change(index);
+    }
+    return 0u8;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, GotoLabelJoinDiscardsMutableLocalFacts)
+	{
+		CheckedSource checked = Check(R"rhn(
+const u8[1] data = b"x";
+
+u8 read_bad(bool jump) {
+    var usize index = 0usize;
+    if (jump) {
+        index = 1usize;
+        goto access;
+    }
+access:
+    return data[index];
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, GotoLabelJoinPreservesImmutableEntryContracts)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 read(const u8[] input, usize index)
+requires index < input.len
+{
+    goto access;
+access:
+    return input[index];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
 	TEST(RheniumSemantics, RejectsVariableShadowingThatWouldAmbiguateProofFacts)
 	{
 		CheckedSource checked = Check(R"rhn(

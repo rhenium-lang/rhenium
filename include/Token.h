@@ -34,6 +34,7 @@ namespace Rhenium
 		KwReturn,
 		KwBreak,
 		KwContinue,
+		KwGoto,
 		KwMatch,
 		KwLut,
 		KwDefault,

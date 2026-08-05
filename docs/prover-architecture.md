@@ -11,8 +11,8 @@ obligations, but it is not yet a theorem prover and it is not currently sound
 for every control-flow and effect construct accepted by the language.
 
 Soundness repairs must precede more ambitious inference. A powerful solver
-cannot compensate for a control-flow model that omits a `break`, `continue`, or
-write edge.
+cannot compensate for a control-flow model that omits a control-flow or write
+edge.
 
 The target is a layered verifier:
 
@@ -51,8 +51,9 @@ The current fact state contains:
 The recursive AST walk emits obligations for indexes, zero divisors, shift
 counts, raw pointer operations, and called-function preconditions. Branches
 copy the complete fact state and join selected maps. Loops forget names found
-by a syntactic assignment scan, assume an optional user invariant, analyze one
-arbitrary body iteration, and then assume the loop condition is false on exit.
+by a syntactic assignment-and-`out`-call scan, assume an optional user
+invariant, and analyze one arbitrary body iteration. The condition is assumed
+false after a loop only when no `break` can provide an alternate exit.
 
 This design explains the current proof-only branches in Base64 and binary
 search. It cannot represent facts such as:
@@ -64,16 +65,18 @@ search. It cannot represent facts such as:
 - a relation preserved across two induction variables;
 - a useful postcondition of a multi-statement helper.
 
-## Confirmed soundness and trust-boundary defects
+## Soundness and trust-boundary audit
 
-The first four items are release blockers for a compiler claiming that
-successful proof implies memory safety. Minimal programs were checked with the
-current `rheniumc --check -`; each unsafe case was accepted.
+The original audit found four concrete control-flow/effect defects. The
+`break`-exit and loop-`out` cases are now fixed and retained as rejecting
+regression tests. Short-circuit/conditional effects and `continue` back edges
+remain release blockers for a compiler claiming that every successful proof
+implies memory safety.
 
-### Loop exit through `break`
+### Resolved: loop exit through `break`
 
-Every `while` exit is refined with the negation of the loop condition, even
-when execution can leave through `break`:
+The old implementation refined every `while` exit with the negation of the
+loop condition, even when execution could leave through `break`:
 
 ```rhenium
 u8 bad(const u8[] input, usize position) {
@@ -84,8 +87,11 @@ u8 bad(const u8[] input, usize position) {
 }
 ```
 
-The access is accepted because the post-loop state incorrectly assumes
-`position < input.len`.
+The access is now rejected. The interim AST prover detects `break` edges for
+the current loop and conservatively withholds the negated condition from the
+merged post-loop state. A `break` in a nested loop does not suppress the outer
+loop's normal-exit fact. The verification IR still needs distinct exit states
+to recover precision when both normal and `break` exits exist.
 
 ### Lost effects in short-circuit and conditional expressions
 
@@ -107,11 +113,11 @@ requires input.len > 0usize
 The stale `position == 0` fact proves the access after `mutate` may have
 changed it.
 
-### Incomplete loop write set
+### Resolved: incomplete loop write set
 
-The loop write scan sees only assignment statements to plain names. It does not
-see writes through `out` calls. A loop condition may consequently be proved
-with a value from before the first iteration:
+The old loop write scan saw only assignment statements to plain names and
+missed writes through `out` calls. A loop condition could consequently be
+proved with a value from before the first iteration:
 
 ```rhenium
 extern void mutate(out usize value);
@@ -127,7 +133,11 @@ requires input.len > 0usize
 }
 ```
 
-The second condition evaluation may index with an arbitrary value.
+The second condition evaluation may index with an arbitrary value, and this
+program is now rejected. The interim scan recursively recognizes scalar names
+passed to declared `out` parameters and invalidates dependent interval and
+length facts before analyzing an arbitrary iteration. The verification IR
+should eventually replace this syntax walk with precise place/region effects.
 
 ### Lost `continue` back edges
 
@@ -176,8 +186,11 @@ division, shifts, and called specification functions.
 - The AST recursion is not a complete control-flow graph.
 - Loops have no fixed-point computation, widening/narrowing, or invariant
   synthesis.
-- `break`, `continue`, return, and short-circuit expression edges are modeled
-  inconsistently.
+- `break` exits are conservative but lose precision when normal and explicit
+  exits coexist; `continue` and short-circuit expression edges remain
+  incomplete.
+- Targeted labels are conservative joins that discard local/mutable facts;
+  arbitrary `goto` predecessors need CFG fixed-point analysis for precision.
 - A `match` with multiple live arms drops the entire fact state rather than
   joining it and does not accumulate exclusions from earlier patterns.
 - Ternary and short-circuit side effects are not merged.
@@ -244,6 +257,15 @@ Explicit `invariant` remains an escape hatch for a genuinely additional
 inductive relation. The compiler should infer common invariants and may report
 a redundant annotation when an invariant is implied by the header facts.
 
+### Explicit jumps are joins
+
+`goto` introduces no proof fact. Every referenced label is an alternate-entry
+join. The interim AST prover safely resets local and mutable facts there while
+retaining immutable function-entry contracts; this handles both forward and
+backward jumps without reusing lexical fallthrough facts. The target CFG
+prover should instead join all predecessor states and iterate backward edges to
+a fixed point, recovering precision without weakening safety.
+
 ### Future specification surface
 
 Powerful modular verification needs a small specification language in addition
@@ -284,6 +306,7 @@ The IR must make all behavior explicit:
 
 - basic blocks, conditional edges, phi values, return edges;
 - distinct normal, `break`, and `continue` loop edges;
+- `goto` edges and label blocks with all predecessors represented;
 - left-to-right short-circuit and conditional-expression blocks;
 - calls with read/write region effects;
 - loads, stores, slice origins/lengths, and memory SSA versions;
@@ -442,7 +465,7 @@ condition rather than a runtime proof-only branch.
 Add several independent layers:
 
 - unit tests for each transfer function, join, widening, and abstract domain;
-- CFG tests for every normal/return/break/continue/short-circuit edge;
+- CFG tests for every normal/return/break/continue/goto/short-circuit edge;
 - regression tests for every confirmed unsound program in this audit;
 - exhaustive differential checking of tiny `u1` through `u4` programs against
   an interpreter, ensuring that every accepted obligation holds in every state;
@@ -461,8 +484,9 @@ Key acceptance programs are:
 - bit-mask proofs such as `(byte & 0x3fu8) < 64u8`;
 - multi-statement helpers summarized across calls;
 - overlapping `noalias` arguments rejected in safe code;
-- the `break`, `continue`, short-circuit-effect, and loop-`out` examples above
-  rejected until proved safe.
+- the unsafe `break` and loop-`out` examples above remain rejected;
+- equivalent `continue`, `goto`, and short-circuit-effect cases are rejected
+  unless every reaching state proves the obligation.
 
 ## Delivery sequence
 
@@ -470,8 +494,12 @@ Key acceptance programs are:
 
 - Introduce explicit control-flow edge states, at least as an interim internal
   CFG.
-- Model `break`, every `continue`, return, `&&`, `||`, and `?:` effects.
-- Replace syntactic assigned-name collection with call-aware effect analysis.
+- Preserve separate `break` exit semantics. The interim AST implementation is
+  sound but deliberately drops the normal-exit condition when a loop can
+  `break`; the CFG will recover a precise join.
+- Model every `continue`, return, `goto`, `&&`, `||`, and `?:` effect.
+- Replace the interim call-aware assigned-name scan with IR-level place and
+  region effects.
 - Require contracts to be pure and prove their definedness.
 - Add the audit regressions before enabling more source features.
 - Either prove `noalias` calls or classify the promise as an explicit unsafe

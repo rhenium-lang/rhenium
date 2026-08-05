@@ -168,6 +168,49 @@ extern void bad_array(u8[4] bytes);
 		EXPECT_TRUE(HasMessage(checked, "not every path"));
 	}
 
+	TEST(RheniumTypeChecker, ValidatesFunctionLocalGotoTargetsAndScopeEntry)
+	{
+		Checked accepted = TypeCheck(R"rhn(
+void valid(bool stop) {
+again:
+    if (stop) { goto done; }
+    goto again;
+done:
+    return;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
+
+		Checked rejected = TypeCheck(R"rhn(
+void missing() {
+    goto nowhere;
+}
+void duplicate() {
+same:
+same:
+    return;
+}
+void nested(bool condition) {
+    if (condition) {
+inside:
+        return;
+    }
+    goto inside;
+}
+void crosses_initialization() {
+    goto finished;
+    var u8 value = 1u8;
+finished:
+    return;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected, "unknown label `nowhere`"));
+		EXPECT_TRUE(HasMessage(rejected, "duplicate label `same`"));
+		EXPECT_TRUE(HasMessage(rejected, "nested inside structured control flow"));
+		EXPECT_TRUE(HasMessage(rejected, "crosses initialization of `value`"));
+	}
+
 	TEST(RheniumTypeChecker, InfersSequenceMembersIndexesAndBitExtraction)
 	{
 		Checked checked = TypeCheck(R"rhn(u8 inspect(const u8[] bytes)

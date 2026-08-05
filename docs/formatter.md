@@ -65,6 +65,8 @@ It normalizes:
 - compact unary operators such as `-value`, `~mask`, `&object`, and `*pointer`;
 - one space after commas and colons where they are not line-broken;
 - braces and semicolon-terminated statements onto stable lines;
+- labels onto their own indented lines and `goto` as an ordinary simple
+  statement;
 - long parenthesized parameter and argument groups into one item per line;
 - lookup-table entries, ranges, match arms, and control-flow headers.
 

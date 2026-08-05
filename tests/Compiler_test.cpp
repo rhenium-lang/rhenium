@@ -120,6 +120,37 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
+	TEST(RheniumCompiler, LowersForwardAndBackwardGotoToNativeControlFlow)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "goto.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+i32 main() {
+    var i32 value = 0i32;
+again:
+    value += 1i32;
+    if (value < 3i32) {
+        goto again;
+    }
+    goto done;
+    value = 99i32;
+done:
+    return value;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 3);
+		std::remove(output.c_str());
+	}
+
 	TEST(RheniumCompiler, LowersEveryAugmentedAssignmentAtTheDeclaredWidth)
 	{
 		const std::string output = TemporaryPath();

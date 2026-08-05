@@ -41,7 +41,9 @@ statement       ::= block
                   | match-stmt
                   | return-stmt
                   | "break" ";"
-                  | "continue" ";" ;
+                  | "continue" ";"
+                  | goto-stmt
+                  | label-stmt ;
 
 variable-decl   ::= ("const" | "var") type IDENT ("=" expression)? ";" ;
 assignment-stmt ::= expression assignment-op expression ";" ;
@@ -57,6 +59,8 @@ for-stmt        ::= "for" "("? type IDENT "in" expression ")"? block ;
 match-stmt      ::= "match" "("? expression ")"? "{" match-arm+ "}" ;
 match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;
+goto-stmt       ::= "goto" IDENT ";" ;
+label-stmt      ::= IDENT ":" ;
 
 expression      ::= conditional ;
 conditional     ::= logical-or ("?" expression ":" conditional)? ;

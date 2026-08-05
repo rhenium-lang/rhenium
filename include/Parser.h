@@ -63,6 +63,7 @@ namespace Rhenium
 		std::unique_ptr<Stmt> ParseForStatement();
 		std::unique_ptr<Stmt> ParseMatchStatement();
 		std::unique_ptr<Stmt> ParseReturnStatement();
+		std::unique_ptr<Stmt> ParseGotoStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();
 
 		std::unique_ptr<Expr> ParseExpression();

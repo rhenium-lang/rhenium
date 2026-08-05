@@ -82,6 +82,8 @@ Important rules:
 - `requires`, ordinary branch facts, integer widths, and loop invariants feed the
   prover. An unresolved bounds, divisor, shift, or call-contract obligation is
   a compile error.
+- `goto name;` and `name:` provide validated function-local jumps; targeted
+  labels are conservative prover joins, including on backward edges.
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
   endian-independent bit extraction.
 

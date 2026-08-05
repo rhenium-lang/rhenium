@@ -69,12 +69,14 @@ i32 all(const u8[] input) {
     if (true) { index = 0usize; } else if (false) { index = 1usize; } else { index = 2usize; }
     while (index < input.len) invariant index == 0usize { break; }
     for (u8 byte in input) { if (byte == 0u8) { continue; } }
+    goto finish;
+finish:
     match (index) { 0usize => { return 0i32; } _ => { return 2i32; } }
 }
 )rhn");
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
 		const Stmt& body = *parsed.result.module->declarations[1]->function->body;
-		ASSERT_EQ(body.statements.size(), 7u);
+		ASSERT_EQ(body.statements.size(), 9u);
 		const std::vector<Stmt::Kind> expected = {
 			Stmt::Kind::Variable,
 			Stmt::Kind::Expression,
@@ -82,6 +84,8 @@ i32 all(const u8[] input) {
 			Stmt::Kind::If,
 			Stmt::Kind::While,
 			Stmt::Kind::For,
+			Stmt::Kind::Goto,
+			Stmt::Kind::Label,
 			Stmt::Kind::Match,
 		};
 		for (std::size_t index = 0; index < expected.size(); ++index)
@@ -90,8 +94,10 @@ i32 all(const u8[] input) {
 		EXPECT_NE(body.statements[3]->else_branch, nullptr);
 		EXPECT_EQ(body.statements[3]->else_branch->kind, Stmt::Kind::If);
 		EXPECT_NE(body.statements[4]->invariant, nullptr);
-		EXPECT_EQ(body.statements[6]->patterns.size(), 2u);
-		EXPECT_EQ(body.statements[6]->patterns[1], nullptr);
+		EXPECT_EQ(body.statements[6]->name, "finish");
+		EXPECT_EQ(body.statements[7]->name, "finish");
+		EXPECT_EQ(body.statements[8]->patterns.size(), 2u);
+		EXPECT_EQ(body.statements[8]->patterns[1], nullptr);
 	}
 
 	TEST(RheniumParser, AppliesTheDocumentedBinaryPrecedence)

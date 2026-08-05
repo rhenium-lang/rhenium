@@ -79,7 +79,7 @@ namespace Rhenium
 				return false;
 			}
 			if (statement->kind == Stmt::Kind::Return || statement->kind == Stmt::Kind::Break
-			    || statement->kind == Stmt::Kind::Continue)
+			    || statement->kind == Stmt::Kind::Continue || statement->kind == Stmt::Kind::Goto)
 			{
 				return true;
 			}
@@ -106,7 +106,38 @@ namespace Rhenium
 			return false;
 		}
 
-		void CollectAssignedNames(const Stmt* statement, std::vector<std::string>& names)
+		void CollectWrittenNames(
+			const Expr*                    expression,
+			const SemanticModel&           model,
+			std::vector<std::string_view>& names
+		)
+		{
+			if (expression == nullptr)
+				return;
+			if (expression->kind == Expr::Kind::Call && expression->first
+			    && expression->first->kind == Expr::Kind::Name)
+			{
+				const auto function = model.functions.find(expression->first->text);
+				if (function != model.functions.end())
+					for (std::size_t index = 0; index < function->second.parameters.size()
+					                            && index < expression->arguments.size();
+					     ++index)
+						if (function->second.parameters[index].out
+						    && expression->arguments[index]->kind == Expr::Kind::Name)
+							names.push_back(expression->arguments[index]->text);
+			}
+			CollectWrittenNames(expression->first.get(), model, names);
+			CollectWrittenNames(expression->second.get(), model, names);
+			CollectWrittenNames(expression->third.get(), model, names);
+			for (const auto& argument: expression->arguments)
+				CollectWrittenNames(argument.get(), model, names);
+		}
+
+		void CollectAssignedNames(
+			const Stmt*                    statement,
+			std::vector<std::string_view>& names,
+			const SemanticModel&           model
+		)
 		{
 			if (statement == nullptr)
 				return;
@@ -115,12 +146,53 @@ namespace Rhenium
 			{
 				names.push_back(statement->condition->text);
 			}
+			CollectWrittenNames(statement->expression.get(), model, names);
+			CollectWrittenNames(statement->condition.get(), model, names);
+			CollectWrittenNames(statement->invariant.get(), model, names);
+			for (const auto& pattern: statement->patterns)
+				CollectWrittenNames(pattern.get(), model, names);
 			for (const auto& child: statement->statements)
-				CollectAssignedNames(child.get(), names);
+				CollectAssignedNames(child.get(), names, model);
 			for (const auto& arm: statement->arms)
-				CollectAssignedNames(arm.get(), names);
-			CollectAssignedNames(statement->then_branch.get(), names);
-			CollectAssignedNames(statement->else_branch.get(), names);
+				CollectAssignedNames(arm.get(), names, model);
+			CollectAssignedNames(statement->then_branch.get(), names, model);
+			CollectAssignedNames(statement->else_branch.get(), names, model);
+		}
+
+		bool ContainsBreakForCurrentLoop(const Stmt* statement)
+		{
+			if (statement == nullptr)
+				return false;
+			if (statement->kind == Stmt::Kind::Break)
+				return true;
+			if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::For)
+				return false;
+			for (const auto& child: statement->statements)
+				if (ContainsBreakForCurrentLoop(child.get()))
+					return true;
+			for (const auto& arm: statement->arms)
+				if (ContainsBreakForCurrentLoop(arm.get()))
+					return true;
+			return ContainsBreakForCurrentLoop(statement->then_branch.get())
+			    || ContainsBreakForCurrentLoop(statement->else_branch.get());
+		}
+
+		void CollectGotoTargets(const Stmt* statement, std::vector<std::string_view>& targets)
+		{
+			if (statement == nullptr)
+				return;
+			if (statement->kind == Stmt::Kind::Goto)
+			{
+				const std::string_view name = statement->name;
+				if (std::find(targets.begin(), targets.end(), name) == targets.end())
+					targets.push_back(name);
+			}
+			for (const auto& child: statement->statements)
+				CollectGotoTargets(child.get(), targets);
+			for (const auto& arm: statement->arms)
+				CollectGotoTargets(arm.get(), targets);
+			CollectGotoTargets(statement->then_branch.get(), targets);
+			CollectGotoTargets(statement->else_branch.get(), targets);
 		}
 
 		bool ContainsCall(const Expr* expression)
@@ -589,6 +661,9 @@ namespace Rhenium
 			return;
 		}
 		m_current_function = &found->second;
+		m_labels.clear();
+		m_gotos.clear();
+		ValidateJumps(function);
 		PushScope();
 		for (const ParameterSymbol& parameter: m_current_function->parameters)
 		{
@@ -626,6 +701,81 @@ namespace Rhenium
 		}
 		PopScope();
 		m_current_function = nullptr;
+	}
+
+	void TypeChecker::CollectJumps(const Stmt& statement, bool label_allowed)
+	{
+		if (statement.kind == Stmt::Kind::Label)
+		{
+			if (!label_allowed)
+				AddError(
+					statement.span,
+					"label `" + statement.name + "` is nested inside structured control flow",
+					"labels must be direct children of the function body so `goto` cannot enter a "
+					"nested scope"
+				);
+			for (const Stmt* previous: m_labels)
+				if (previous->name == statement.name)
+				{
+					AddError(statement.name_span, "duplicate label `" + statement.name + "`");
+					break;
+				}
+			m_labels.push_back(&statement);
+		}
+		else if (statement.kind == Stmt::Kind::Goto)
+			m_gotos.push_back(&statement);
+
+		for (const auto& child: statement.statements)
+			CollectJumps(*child, false);
+		for (const auto& arm: statement.arms)
+			CollectJumps(*arm, false);
+		if (statement.then_branch)
+			CollectJumps(*statement.then_branch, false);
+		if (statement.else_branch)
+			CollectJumps(*statement.else_branch, false);
+	}
+
+	void TypeChecker::ValidateJumps(const FunctionDecl& function)
+	{
+		if (!function.body)
+			return;
+		if (function.body->kind == Stmt::Kind::Block)
+			for (const auto& child: function.body->statements)
+				CollectJumps(*child, true);
+		else
+			CollectJumps(*function.body, false);
+
+		for (const Stmt* jump: m_gotos)
+		{
+			const Stmt* target = nullptr;
+			for (const Stmt* label: m_labels)
+				if (label->name == jump->name)
+				{
+					target = label;
+					break;
+				}
+			if (!target)
+			{
+				AddError(jump->name_span, "unknown label `" + jump->name + "`");
+				continue;
+			}
+			if (jump->span.begin.offset >= target->span.begin.offset
+			    || function.body->kind != Stmt::Kind::Block)
+				continue;
+			for (const auto& child: function.body->statements)
+			{
+				if (child->kind != Stmt::Kind::Variable
+				    || child->span.begin.offset <= jump->span.begin.offset
+				    || child->span.begin.offset >= target->span.begin.offset)
+					continue;
+				AddError(
+					jump->span,
+					"goto to `" + jump->name + "` crosses initialization of `" + child->name + "`",
+					"move the label before the declaration or restructure the control flow"
+				);
+				break;
+			}
+		}
 	}
 
 	void TypeChecker::CheckStatement(const Stmt& statement)
@@ -913,6 +1063,8 @@ namespace Rhenium
 															: "`continue` used outside a loop"
 					);
 				break;
+			case Stmt::Kind::Goto:
+			case Stmt::Kind::Label: break;
 		}
 	}
 
@@ -1665,6 +1817,17 @@ namespace Rhenium
 			// every call site gets a separate proof obligation below.
 			RefineTrue(*contract, facts);
 		}
+		m_targeted_labels.clear();
+		CollectGotoTargets(function.body.get(), m_targeted_labels);
+		m_jump_facts = facts;
+		if (symbol != m_model->functions.end())
+		{
+			std::vector<std::string_view> writable_parameters;
+			for (const ParameterSymbol& parameter: symbol->second.parameters)
+				if (parameter.out)
+					writable_parameters.push_back(parameter.name);
+			ForgetAssigned(m_jump_facts, writable_parameters);
+		}
 		if (function.body)
 			ProveStatement(*function.body, facts);
 	}
@@ -1674,13 +1837,27 @@ namespace Rhenium
 		switch (statement.kind)
 		{
 			case Stmt::Kind::Block:
-				for (const auto& child: statement.statements)
 				{
-					ProveStatement(*child, facts);
-					if (Terminates(child.get()))
-						break;
+					bool reachable = true;
+					for (const auto& child: statement.statements)
+					{
+						if (!reachable)
+						{
+							if (child->kind != Stmt::Kind::Label
+							    || std::find(
+									   m_targeted_labels.begin(),
+									   m_targeted_labels.end(),
+									   child->name
+								   ) == m_targeted_labels.end())
+								continue;
+							reachable = true;
+						}
+						ProveStatement(*child, facts);
+						if (Terminates(child.get()))
+							reachable = false;
+					}
+					break;
 				}
-				break;
 			case Stmt::Kind::Variable:
 				if (statement.expression)
 				{
@@ -1875,9 +2052,10 @@ namespace Rhenium
 							statement.invariant->span,
 							"cannot establish loop invariant before the first iteration"
 						);
-					std::vector<std::string> assigned;
-					CollectAssignedNames(statement.then_branch.get(), assigned);
-					Facts body_facts = facts;
+					std::vector<std::string_view> assigned;
+					CollectAssignedNames(statement.then_branch.get(), assigned, *m_model);
+					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
+					Facts      body_facts = facts;
 					ForgetAssigned(body_facts, assigned);
 					if (statement.invariant)
 						RefineTrue(*statement.invariant, body_facts);
@@ -1896,14 +2074,15 @@ namespace Rhenium
 					ForgetAssigned(facts, assigned);
 					if (statement.invariant)
 						RefineTrue(*statement.invariant, facts);
-					RefineFalse(*statement.condition, facts);
+					if (!has_break)
+						RefineFalse(*statement.condition, facts);
 					break;
 				}
 			case Stmt::Kind::For:
 				{
 					ProveExpression(*statement.expression, facts);
-					std::vector<std::string> assigned;
-					CollectAssignedNames(statement.then_branch.get(), assigned);
+					std::vector<std::string_view> assigned;
+					CollectAssignedNames(statement.then_branch.get(), assigned, *m_model);
 					Facts body_facts = facts;
 					ForgetAssigned(body_facts, assigned);
 					const auto info = m_model->Get(statement.expression.get());
@@ -1961,7 +2140,13 @@ namespace Rhenium
 					break;
 				}
 			case Stmt::Kind::Break:
-			case Stmt::Kind::Continue: break;
+			case Stmt::Kind::Continue:
+			case Stmt::Kind::Goto: break;
+			case Stmt::Kind::Label:
+				if (std::find(m_targeted_labels.begin(), m_targeted_labels.end(), statement.name)
+				    != m_targeted_labels.end())
+					facts = m_jump_facts;
+				break;
 		}
 	}
 
@@ -2057,7 +2242,7 @@ namespace Rhenium
 								+ std::to_string(contract->span.begin.line)
 						);
 				}
-				std::vector<std::string> written_arguments;
+				std::vector<std::string_view> written_arguments;
 				for (std::size_t index = 0; index < function->second.parameters.size()
 				                            && index < expression.arguments.size();
 				     ++index)
@@ -2515,21 +2700,31 @@ namespace Rhenium
 		}
 	}
 
-	void Prover::ForgetAssigned(Facts& facts, const std::vector<std::string>& names) const
+	void Prover::ForgetAssigned(Facts& facts, const std::vector<std::string_view>& names) const
 	{
 		auto depends_on = [&](const std::string& path)
 		{
-			for (const std::string& name: names)
+			for (const std::string_view name: names)
 			{
-				if (path == name || path.rfind(name + ".", 0) == 0 || path.rfind(name + "+", 0) == 0
-				    || path.rfind(name + "-", 0) == 0)
+				if (path == name
+				    || (path.size() > name.size() && path.compare(0, name.size(), name) == 0
+				        && (path[name.size()] == '.' || path[name.size()] == '+'
+				            || path[name.size()] == '-')))
 					return true;
 			}
 			return false;
 		};
 
-		for (const std::string& name: names)
-			facts.intervals.erase(name);
+		for (const std::string_view name: names)
+		{
+			const auto interval = std::find_if(
+				facts.intervals.begin(),
+				facts.intervals.end(),
+				[name](const auto& entry) { return entry.first == name; }
+			);
+			if (interval != facts.intervals.end())
+				facts.intervals.erase(interval);
+		}
 		for (auto relation = facts.less_than_length.begin();
 		     relation != facts.less_than_length.end();)
 		{

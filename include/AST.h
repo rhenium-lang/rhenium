@@ -90,6 +90,8 @@ namespace Rhenium
 			Match,
 			Break,
 			Continue,
+			Goto,
+			Label,
 		};
 
 		Kind                               kind = Kind::Block;

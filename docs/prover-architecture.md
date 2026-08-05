@@ -55,16 +55,23 @@ The current fact state contains:
 - structural `index < slice.len` relations;
 - transitive structural `left <= right` relations with constant-offset
   comparison;
+- a reduced-product closure that propagates interval endpoints over retained
+  `left <= right` relations;
 - minimum slice lengths and slice-length intervals;
 - captured runtime-array length intervals and scalar sources;
 - explicit nonzero scalar-term facts;
 - condition and `requires` refinements;
 - conservative result inference through acyclic structured helper bodies,
-  including blocks, locals, assignments, branches, matches, and every return.
+  including blocks, locals, assignments, branches, matches, and every return;
+- symbolic result upper bounds intersected across all reachable helper returns
+  and rebound to stable, unwritten actual argument terms at calls.
 
 When multiple domains describe the same value, evaluation intersects them.
 Thus a broad relational refinement cannot overwrite a stronger static array
-length or captured runtime extent.
+length or captured runtime extent. For unsigned subtraction, a proved
+`right <= left` relation supplies the correlated interval
+`0 <= left - right <= left`; the evaluator does not incorrectly take the
+Cartesian product of two independent operand intervals.
 
 Calls bind actual facts to formal declaration-term IDs. The same evaluator is
 then used for `requires` and body inference; contract substitution is not a
@@ -261,8 +268,11 @@ summaries remain necessary because contracts emit no runtime evaluation.
 
 - General declared postconditions do not exist.
 - Acyclic structured scalar helpers are reinterpreted for caller argument
-  ranges, and all reachable returns are joined. Loops, `goto`, recursion, and
-  unsupported constructs conservatively discard the inferred result bound.
+  ranges and parameter upper bounds. Numeric ranges are joined and relational
+  bounds are intersected across all reachable returns. Loops, `goto`,
+  recursion, and unsupported constructs conservatively discard the inferred
+  result bound. Parameters assigned by the helper and actual terms invalidated
+  by an `out` effect are excluded from caller-relative bounds.
 - Inferred summaries are not cached or represented as reusable symbolic
   formulas, so repeated call sites repeat the AST abstract interpretation.
 - There is no effect, frame, alias, or modified-region summary.

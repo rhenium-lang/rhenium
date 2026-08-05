@@ -86,6 +86,21 @@ namespace Rhenium
 			return lower <= upper ? Interval{true, lower, upper} : Interval::Unknown();
 		}
 
+		Interval NonnegativeDifferenceInterval(
+			const Interval& left,
+			const Interval& right,
+			bool            right_is_at_most_left
+		)
+		{
+			if (!left.known || !right.known || right.lower > left.upper)
+				return Interval::Unknown();
+			if (!right_is_at_most_left && left.lower < right.upper)
+				return Interval::Unknown();
+			const std::uint64_t lower = left.lower >= right.upper ? left.lower - right.upper : 0;
+			const std::uint64_t upper = left.upper - right.lower;
+			return lower <= upper ? Interval{true, lower, upper} : Interval::Unknown();
+		}
+
 		std::uint64_t ProofTypeTag(const Type& type)
 		{
 			return static_cast<std::uint64_t>(type.kind)
@@ -94,17 +109,22 @@ namespace Rhenium
 			     | (static_cast<std::uint64_t>(type.is_const) << 41);
 		}
 
+		bool TaggedIsUnsignedInteger(std::uint64_t tag)
+		{
+			const auto          kind           = static_cast<Type::Kind>(tag & 0xffu);
+			const bool          signed_integer = ((tag >> 40) & 1u) != 0;
+			const std::uint32_t width = static_cast<std::uint32_t>((tag >> 8) & 0xffffffffu);
+			return kind == Type::Kind::Integer && !signed_integer && width <= 64;
+		}
+
 		Interval TaggedDeclaredInterval(std::uint64_t tag)
 		{
 			const auto kind = static_cast<Type::Kind>(tag & 0xffu);
 			if (kind == Type::Kind::Bool)
 				return Interval{true, 0, 1};
-			const bool signed_integer = ((tag >> 40) & 1u) != 0;
-			if (kind != Type::Kind::Integer || signed_integer)
+			if (!TaggedIsUnsignedInteger(tag))
 				return Interval::Unknown();
 			const std::uint32_t width = static_cast<std::uint32_t>((tag >> 8) & 0xffffffffu);
-			if (width > 64)
-				return Interval::Unknown();
 			return Interval{true, 0, UnsignedMaximum(width)};
 		}
 
@@ -2214,7 +2234,7 @@ namespace Rhenium
 		}
 		if (expression.kind == Expr::Kind::Call && expression.arguments.size() == 1
 		    && expression.first && expression.first->kind == Expr::Kind::Name
-		    && (IsIntegerTypeName(expression.first->text)
+		    && (IsIntegerTypeName(expression.first->text) || expression.first->text == "bool"
 		        || m_model->enums.count(expression.first->text) != 0))
 		{
 			const TermId operand = TermFor(*expression.arguments.front());
@@ -2298,8 +2318,16 @@ namespace Rhenium
 		{
 			// A precondition emits no runtime evaluation in the callee. Its own
 			// operations must nevertheless be proved defined before it is assumed.
+			const std::size_t obligations_before = m_unresolved_count;
 			DiagnoseImpossibleConditionTerms(*contract, facts);
 			ProveExpression(*contract, facts);
+			if (m_unresolved_count == obligations_before && ProveCondition(*contract, facts))
+				Obligation(
+					contract->span,
+					"redundant `requires` clause",
+					"this condition already follows from the parameter types and preceding "
+					"`requires` clauses"
+				);
 			RefineTrue(*contract, facts);
 		}
 		m_targeted_labels.clear();
@@ -2321,6 +2349,44 @@ namespace Rhenium
 			ProveStatement(*function.body, facts);
 		m_wrapping_depth = 0;
 		m_loop_invariants.clear();
+	}
+
+	void Prover::ReduceFacts(Facts& facts) const
+	{
+		bool changed = false;
+		do
+		{
+			changed = false;
+			for (const auto& [left_term, right_term]: facts.less_equal)
+			{
+				auto left  = facts.intervals.find(left_term);
+				auto right = facts.intervals.find(right_term);
+				if (left == facts.intervals.end() || right == facts.intervals.end()
+				    || !left->second.known || !right->second.known)
+					continue;
+
+				const std::uint64_t left_upper = std::min(left->second.upper, right->second.upper);
+				if (left->second.lower <= left_upper && left_upper < left->second.upper)
+				{
+					left->second.upper = left_upper;
+					changed            = true;
+				}
+
+				const std::uint64_t right_lower = std::max(right->second.lower, left->second.lower);
+				if (right_lower <= right->second.upper && right_lower > right->second.lower)
+				{
+					right->second.lower = right_lower;
+					changed             = true;
+				}
+			}
+		}
+		while (changed);
+
+		for (const auto& [term, interval]: facts.intervals)
+			if (interval.known && interval.lower > 0
+			    && std::find(facts.nonzero.begin(), facts.nonzero.end(), term)
+			           == facts.nonzero.end())
+				facts.nonzero.push_back(term);
 	}
 
 	Prover::Facts Prover::JoinFacts(Facts left, const Facts& right) const
@@ -2387,10 +2453,15 @@ namespace Rhenium
 			else
 				++nonzero;
 		}
+		ReduceFacts(left);
 		return left;
 	}
 
-	Prover::ResultFlow Prover::InferResultFlow(const Stmt& statement, const Facts& input) const
+	Prover::ResultFlow Prover::InferResultFlow(
+		const Stmt&                statement,
+		const Facts&               input,
+		const std::vector<TermId>& result_bound_candidates
+	) const
 	{
 		auto merge_result = [](ResultFlow& destination, const ResultFlow& source)
 		{
@@ -2398,11 +2469,25 @@ namespace Rhenium
 				return;
 			if (!destination.has_result)
 			{
-				destination.result     = source.result;
-				destination.has_result = true;
+				destination.result              = source.result;
+				destination.result_upper_bounds = source.result_upper_bounds;
+				destination.has_result          = true;
 				return;
 			}
 			destination.result = JoinIntervals(destination.result, source.result);
+			for (auto bound = destination.result_upper_bounds.begin();
+			     bound != destination.result_upper_bounds.end();)
+			{
+				if (std::find(
+						source.result_upper_bounds.begin(),
+						source.result_upper_bounds.end(),
+						*bound
+					)
+				    == source.result_upper_bounds.end())
+					bound = destination.result_upper_bounds.erase(bound);
+				else
+					++bound;
+			}
 		};
 
 		ResultFlow flow;
@@ -2416,7 +2501,8 @@ namespace Rhenium
 					{
 						if (!flow.falls_through)
 							break;
-						ResultFlow child_flow = InferResultFlow(*child, flow.facts);
+						ResultFlow child_flow =
+							InferResultFlow(*child, flow.facts, result_bound_candidates);
 						merge_result(flow, child_flow);
 						flow.summary_supported =
 							flow.summary_supported && child_flow.summary_supported;
@@ -2446,7 +2532,12 @@ namespace Rhenium
 					}
 					if (statement.expression)
 					{
-						const Interval value = Evaluate(*statement.expression, flow.facts);
+						InferredResult inferred_value;
+						if (statement.expression->kind == Expr::Kind::Call)
+							inferred_value = InferCallResult(*statement.expression, flow.facts);
+						const Interval           value = inferred_value.interval.known
+						                                   ? inferred_value.interval
+						                                   : Evaluate(*statement.expression, flow.facts);
 						std::vector<const void*> written;
 						CollectWrittenSymbols(statement.expression.get(), *m_model, written);
 						ForgetAssigned(flow.facts, written.data(), written.size());
@@ -2459,6 +2550,9 @@ namespace Rhenium
 							flow.facts.less_equal.emplace_back(variable, source_term);
 							flow.facts.less_equal.emplace_back(source_term, variable);
 						}
+						for (TermId upper_bound: inferred_value.upper_bounds)
+							flow.facts.less_equal.emplace_back(variable, upper_bound);
+						ReduceFacts(flow.facts);
 					}
 					else if (type != m_model->statement_types.end())
 						flow.facts.intervals[variable] = DeclaredInterval(type->second);
@@ -2473,9 +2567,14 @@ namespace Rhenium
 				}
 			case Stmt::Kind::Assignment:
 				{
-					const Interval           right = statement.expression
-					                                   ? Evaluate(*statement.expression, flow.facts)
-					                                   : Interval::Unknown();
+					InferredResult inferred_right;
+					if (statement.expression && statement.expression->kind == Expr::Kind::Call)
+						inferred_right = InferCallResult(*statement.expression, flow.facts);
+					Interval right = Interval::Unknown();
+					if (statement.expression)
+						right = inferred_right.interval.known
+						          ? inferred_right.interval
+						          : Evaluate(*statement.expression, flow.facts);
 					std::vector<const void*> written;
 					CollectWrittenSymbols(statement.expression.get(), *m_model, written);
 					CollectWrittenSymbols(statement.condition.get(), *m_model, written);
@@ -2543,15 +2642,43 @@ namespace Rhenium
 							flow.facts.less_equal.emplace_back(target_term, source_term);
 							flow.facts.less_equal.emplace_back(source_term, target_term);
 						}
+						for (TermId upper_bound: inferred_right.upper_bounds)
+							if (!TermDependsOn(upper_bound, target_symbol))
+								flow.facts.less_equal.emplace_back(target_term, upper_bound);
 					}
+					ReduceFacts(flow.facts);
 					return flow;
 				}
 			case Stmt::Kind::Return:
-				flow.result     = statement.expression ? Evaluate(*statement.expression, flow.facts)
-				                                       : Interval::Unknown();
-				flow.has_result = statement.expression != nullptr;
-				flow.falls_through = false;
-				return flow;
+				{
+					InferredResult nested_result;
+					if (statement.expression && statement.expression->kind == Expr::Kind::Call)
+						nested_result = InferCallResult(*statement.expression, flow.facts);
+					flow.result = Interval::Unknown();
+					if (statement.expression)
+						flow.result = nested_result.interval.known
+						                ? nested_result.interval
+						                : Evaluate(*statement.expression, flow.facts);
+					flow.has_result    = statement.expression != nullptr;
+					flow.falls_through = false;
+					if (statement.expression)
+					{
+						const TermId result_term = TermFor(*statement.expression);
+						for (TermId candidate: result_bound_candidates)
+						{
+							const Interval candidate_value = EvaluateTerm(candidate, flow.facts);
+							bool proven = ProvesTermLessEqual(result_term, candidate, flow.facts)
+							           || (flow.result.known && candidate_value.known
+							               && flow.result.upper <= candidate_value.lower);
+							for (TermId upper_bound: nested_result.upper_bounds)
+								proven = proven
+								      || ProvesTermLessEqual(upper_bound, candidate, flow.facts);
+							if (proven)
+								flow.result_upper_bounds.push_back(candidate);
+						}
+					}
+					return flow;
+				}
 			case Stmt::Kind::If:
 				{
 					const Interval           condition = Evaluate(*statement.condition, flow.facts);
@@ -2567,7 +2694,7 @@ namespace Rhenium
 						else
 							RefineFalse(*statement.condition, branch_facts);
 						if (branch)
-							return InferResultFlow(*branch, branch_facts);
+							return InferResultFlow(*branch, branch_facts, result_bound_candidates);
 						ResultFlow passthrough;
 						passthrough.facts = std::move(branch_facts);
 						return passthrough;
@@ -2603,7 +2730,8 @@ namespace Rhenium
 						combined.facts = flow.facts;
 					for (const auto& arm: statement.arms)
 					{
-						ResultFlow arm_flow = InferResultFlow(*arm, flow.facts);
+						ResultFlow arm_flow =
+							InferResultFlow(*arm, flow.facts, result_bound_candidates);
 						combined.summary_supported =
 							combined.summary_supported && arm_flow.summary_supported;
 						merge_result(combined, arm_flow);
@@ -2620,7 +2748,11 @@ namespace Rhenium
 					return combined;
 				}
 			case Stmt::Kind::Wrapping:
-				return statement.then_branch ? InferResultFlow(*statement.then_branch, flow.facts)
+				return statement.then_branch ? InferResultFlow(
+												   *statement.then_branch,
+												   flow.facts,
+												   result_bound_candidates
+											   )
 				                             : flow;
 			case Stmt::Kind::Label: return flow;
 			case Stmt::Kind::While:
@@ -2714,22 +2846,23 @@ namespace Rhenium
 					break;
 				}
 		}
+		ReduceFacts(bound);
 		return bound;
 	}
 
-	Interval Prover::InferCallResult(const Expr& call, const Facts& facts) const
+	Prover::InferredResult Prover::InferCallResult(const Expr& call, const Facts& facts) const
 	{
 		if (call.kind != Expr::Kind::Call || !call.first || call.first->kind != Expr::Kind::Name)
-			return Interval::Unknown();
+			return {};
 		const auto function = m_model->functions.find(call.first->text);
 		if (function == m_model->functions.end() || !function->second.declaration
 		    || !function->second.declaration->body)
-			return Interval::Unknown();
+			return {};
 		const FunctionDecl& declaration = *function->second.declaration;
 		if (declaration.parameters.size() != call.arguments.size()
 		    || std::find(m_result_summary_stack.begin(), m_result_summary_stack.end(), &declaration)
 		           != m_result_summary_stack.end())
-			return Interval::Unknown();
+			return {};
 
 		m_result_summary_stack.push_back(&declaration);
 		struct PopSummary
@@ -2742,14 +2875,55 @@ namespace Rhenium
 		for (const auto& contract: declaration.contracts)
 		{
 			if (!ProveCondition(*contract, nested))
-				return Interval::Unknown();
+				return {};
 			RefineTrue(*contract, nested);
 		}
 
-		ResultFlow result = InferResultFlow(*declaration.body, nested);
+		std::vector<TermId> formal_candidates;
+		formal_candidates.resize(function->second.parameters.size());
+		std::vector<const void*> written_parameters;
+		CollectAssignedSymbols(declaration.body.get(), written_parameters, *m_model);
+		std::vector<TermId> stable_candidates;
+		stable_candidates.reserve(function->second.parameters.size());
+		for (std::size_t index = 0; index < function->second.parameters.size(); ++index)
+		{
+			const ParameterSymbol& parameter = function->second.parameters[index];
+			if (parameter.out
+			    || std::find(written_parameters.begin(), written_parameters.end(), parameter.symbol)
+			           != written_parameters.end())
+				continue;
+			formal_candidates[index] = SymbolTerm(parameter.symbol, parameter.type);
+			stable_candidates.push_back(formal_candidates[index]);
+		}
+
+		ResultFlow result = InferResultFlow(*declaration.body, nested, stable_candidates);
 		if (!result.summary_supported || !result.has_result || result.falls_through)
-			return Interval::Unknown();
-		return result.result;
+			return {};
+
+		InferredResult inferred;
+		inferred.interval = result.result;
+		std::vector<const void*> written_arguments;
+		CollectWrittenSymbols(&call, *m_model, written_arguments);
+		for (std::size_t index = 0; index < formal_candidates.size(); ++index)
+			if (formal_candidates[index] != 0
+			    && std::find(
+					   result.result_upper_bounds.begin(),
+					   result.result_upper_bounds.end(),
+					   formal_candidates[index]
+				   ) != result.result_upper_bounds.end())
+			{
+				const TermId actual             = TermFor(*call.arguments[index]);
+				const bool   actual_was_written = std::any_of(
+                    written_arguments.begin(),
+                    written_arguments.end(),
+                    [&](const void* symbol) { return TermDependsOn(actual, symbol); }
+                );
+				if (actual != 0 && !actual_was_written
+				    && std::find(inferred.upper_bounds.begin(), inferred.upper_bounds.end(), actual)
+				           == inferred.upper_bounds.end())
+					inferred.upper_bounds.push_back(actual);
+			}
+		return inferred;
 	}
 
 	void Prover::ProveStatement(const Stmt& statement, Facts& facts)
@@ -2820,7 +2994,12 @@ namespace Rhenium
 					if (statement.expression)
 					{
 						ProveExpression(*statement.expression, facts);
-						const Interval value      = Evaluate(*statement.expression, facts);
+						InferredResult inferred_value;
+						if (statement.expression->kind == Expr::Kind::Call)
+							inferred_value = InferCallResult(*statement.expression, facts);
+						const Interval value      = inferred_value.interval.known
+						                              ? inferred_value.interval
+						                              : Evaluate(*statement.expression, facts);
 						facts.intervals[variable] = value;
 						if (value.known && value.lower > 0)
 							facts.nonzero.push_back(variable);
@@ -2838,6 +3017,9 @@ namespace Rhenium
 							facts.less_equal.emplace_back(variable, source_term);
 							facts.less_equal.emplace_back(source_term, variable);
 						}
+						for (TermId upper_bound: inferred_value.upper_bounds)
+							facts.less_equal.emplace_back(variable, upper_bound);
+						ReduceFacts(facts);
 					}
 					else
 						facts.intervals.erase(variable);
@@ -2927,10 +3109,16 @@ namespace Rhenium
 					const ExpressionInfo* target        = m_model->Get(statement.condition.get());
 					const void*           target_symbol = target ? target->symbol : nullptr;
 					const TermId          target_term   = TermFor(*statement.condition);
-					const Interval        right         = Evaluate(*statement.expression, facts);
-					const bool right_nonzero = IsKnownNonzero(*statement.expression, facts);
-					const auto old           = facts.intervals.find(target_term);
-					Interval   next          = Interval::Unknown();
+					InferredResult        inferred_right;
+					if (statement.operation == "="
+					    && statement.expression->kind == Expr::Kind::Call)
+						inferred_right = InferCallResult(*statement.expression, facts);
+					const Interval right         = inferred_right.interval.known
+					                                 ? inferred_right.interval
+					                                 : Evaluate(*statement.expression, facts);
+					const bool     right_nonzero = IsKnownNonzero(*statement.expression, facts);
+					const auto     old           = facts.intervals.find(target_term);
+					Interval       next          = Interval::Unknown();
 					if (statement.operation != "=" && old != facts.intervals.end()
 					    && old->second.known && right.known)
 					{
@@ -2989,6 +3177,9 @@ namespace Rhenium
 							facts.less_equal.emplace_back(target_term, source_term);
 							facts.less_equal.emplace_back(source_term, target_term);
 						}
+						for (TermId upper_bound: inferred_right.upper_bounds)
+							if (!TermDependsOn(upper_bound, target_symbol))
+								facts.less_equal.emplace_back(target_term, upper_bound);
 					}
 					else if (next.known)
 						facts.intervals[target_term] = next;
@@ -2999,6 +3190,7 @@ namespace Rhenium
 						preserved_relations.begin(),
 						preserved_relations.end()
 					);
+					ReduceFacts(facts);
 				}
 				break;
 			case Stmt::Kind::Return:
@@ -3487,11 +3679,12 @@ namespace Rhenium
 					Interval{true, left.lower + right.lower, left.upper + right.upper}
 				);
 			case TermOperation::Subtract:
-				if (left.lower < right.upper)
-					return Interval::Unknown();
-				return fit_domain(
-					Interval{true, left.lower - right.upper, left.upper - right.lower}
-				);
+				return fit_domain(NonnegativeDifferenceInterval(
+					left,
+					right,
+					TaggedIsUnsignedInteger(node.type_tag)
+						&& ProvesTermLessEqual(node.right, node.left, facts)
+				));
 			case TermOperation::Multiply:
 				if (right.upper != 0
 				    && left.upper > std::numeric_limits<std::uint64_t>::max() / right.upper)
@@ -3606,7 +3799,12 @@ namespace Rhenium
 
 	bool Prover::ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const
 	{
-		if (expression.arguments.size() != 1)
+		if (expression.kind != Expr::Kind::Call || !expression.first
+		    || expression.first->kind != Expr::Kind::Name || expression.arguments.size() != 1)
+			return false;
+		const std::string& target_name = expression.first->text;
+		if (!IsIntegerTypeName(target_name) && target_name != "bool"
+		    && m_model->enums.count(target_name) == 0)
 			return false;
 		const ExpressionInfo* target_info = m_model->Get(&expression);
 		const ExpressionInfo* source_info = m_model->Get(expression.arguments.front().get());
@@ -3725,9 +3923,9 @@ namespace Rhenium
 		if (expression.kind == Expr::Kind::Call && expression.first
 		    && expression.first->kind == Expr::Kind::Name)
 		{
-			const Interval inferred = InferCallResult(expression, facts);
-			if (inferred.known)
-				return fit_declared_width(inferred);
+			const InferredResult inferred = InferCallResult(expression, facts);
+			if (inferred.interval.known)
+				return fit_declared_width(inferred.interval);
 		}
 		if (expression.kind == Expr::Kind::Call && expression.arguments.size() == 1
 		    && expression.first && expression.first->kind == Expr::Kind::Name
@@ -3780,11 +3978,11 @@ namespace Rhenium
 		}
 		if (expression.text == "-")
 		{
-			if (left.lower < right.upper)
-				return Interval::Unknown();
-			return fit_declared_width(
-				Interval{true, left.lower - right.upper, left.upper - right.lower}
-			);
+			return fit_declared_width(NonnegativeDifferenceInterval(
+				left,
+				right,
+				info && info->type.IsUnsignedInteger() && right_less_equal_left
+			));
 		}
 		if (expression.text == "*")
 		{
@@ -4095,6 +4293,7 @@ namespace Rhenium
 			facts.minimum_lengths[left_length] =
 				std::max(facts.minimum_lengths[left_length], length.lower);
 		}
+		ReduceFacts(facts);
 	}
 
 	void Prover::ForgetAssigned(

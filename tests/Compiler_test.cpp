@@ -517,11 +517,10 @@ u32 smaller(u32 left, u32 right) {
 
 u32 choose_value(u32 n, u32 k)
 requires k <= n
-requires n - k < u32.max - 1u32
-requires k < u32.max - 1u32
+requires n < u32.max
 {
     var u32 selected = smaller(k, n - k);
-    var u32[selected + 1u32] values;
+    var u32[n - k + 1u32] values;
     values[0u32] = 1u32;
     values[selected] = 7u32;
     return values[selected];

@@ -151,6 +151,32 @@ requires k <= n
 		);
 	}
 
+	TEST(RheniumDiagnostic, ExplainsARequiresClauseImpliedByEarlierClauses)
+	{
+		const std::string source = R"rhn(void constrained(u32 n, u32 k)
+requires k <= n
+requires n < u32.max
+requires k < u32.max
+{
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_NE(parsed.module, nullptr);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+
+		EXPECT_EQ(
+			FormatDiagnostic(semantics.diagnostics.front(), "redundant-requires.rhn", source),
+			R"diag(redundant-requires.rhn:4:10: error[proof]: redundant `requires` clause
+ 4 | requires k < u32.max
+   |          ^~~~~~~~~~~
+   = note: this condition already follows from the parameter types and preceding `requires` clauses)diag"
+		);
+	}
+
 	TEST(RheniumDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
 	{
 		const std::string source = "first\n\tsecond thing\nthird\n";

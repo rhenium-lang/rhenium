@@ -343,6 +343,13 @@ Contract relations participate in the same check. After `requires k <= n`, an
 runtime validation path because the function may only be called when `k <= n`
 has already been established.
 
+`requires` clauses are evaluated in source order. A clause is an error when it
+is already implied by the parameter types and preceding clauses. For example,
+after `requires k <= n` and `requires n < u32.max`, another
+`requires k < u32.max` is redundant. Ordered unsigned subtraction preserves
+the corresponding range fact, so those first two clauses also prove that
+`n - k + 1u32` cannot overflow.
+
 ```rhenium
 retry:
 attempt += 1u32;

@@ -281,9 +281,9 @@ requires value + 1usize > value
 		EXPECT_TRUE(HasMessage(rejected.semantics, "`+` does not overflow"));
 
 		CheckedSource accepted = Check(R"rhn(
-usize safe_contract(usize value)
+usize safe_contract(usize value, usize limit)
 requires value < usize.max
-requires value + 1usize > value
+requires value + 1usize <= limit
 {
     return value;
 }
@@ -1047,6 +1047,70 @@ requires k < u32.max - 1
 		EXPECT_TRUE(checked.semantics.proof_complete);
 	}
 
+	TEST(RheniumSemantics, InfersOrderedUnsignedSubtractionRange)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 choose_storage(u32 n, u32 k)
+requires k <= n
+requires n < u32.max
+{
+    var u32[n - k + 1u32] values;
+    values[0u32] = 1u32;
+    return values[0u32];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, OrderedSubtractionDoesNotInventAMissingUpperBound)
+	{
+		CheckedSource checked = Check(R"rhn(
+void allocate(u32 n, u32 k)
+requires k <= n
+{
+    var u32[n - k + 1u32] values;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `+` does not overflow"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, RejectsRequiresImpliedByEarlierRequires)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 smaller(u32 left, u32 right) {
+    if (left > right) { return right; } else { return left; }
+}
+
+u32 n_choose_k(u32 n, u32 k)
+requires k <= n
+requires n < u32.max
+requires k < u32.max
+{
+    var u32 selected = smaller(k, n - k);
+    var u32[n - k + 1u32] values;
+    values[0u32] = 1u32;
+    return values[selected];
+}
+)rhn");
+		ASSERT_EQ(checked.semantics.diagnostics.size(), 1u);
+		EXPECT_EQ(checked.semantics.diagnostics.front().message, "redundant `requires` clause");
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, RejectsRequiresImpliedByTheDeclaredType)
+	{
+		CheckedSource checked = Check(R"rhn(
+void constrained(u32 value)
+requires value <= u32.max
+{
+}
+)rhn");
+		ASSERT_EQ(checked.semantics.diagnostics.size(), 1u);
+		EXPECT_EQ(checked.semantics.diagnostics.front().message, "redundant `requires` clause");
+	}
+
 	TEST(RheniumSemantics, StructuredHelperSummaryJoinsEveryReturnPath)
 	{
 		CheckedSource checked = Check(R"rhn(
@@ -1079,16 +1143,57 @@ u32 clamp_to(u32 value, u32 limit) {
 }
 
 void allocate(u32 value, u32 limit)
-requires value < u32.max
 requires limit < u32.max
 {
     var u32 selected = clamp_to(value, limit);
-    var u8[selected + 1] values;
-    values[0] = 1;
+    var u8[limit + 1] values;
+    values[selected] = 1;
 }
 )rhn");
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, StructuredHelperBoundsMustHoldOnEveryReturnPath)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 choose_any(bool choose_left, u32 left, u32 right) {
+    if (choose_left) {
+        return left;
+    }
+    return right;
+}
+
+void write_selected(bool choose_left, u32 left, u32 right)
+requires right < u32.max
+{
+    var u32 selected = choose_any(choose_left, left, right);
+    var u8[right + 1u32] values;
+    values[selected] = 1u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that this index is in bounds"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, DoesNotRebindBoundsForMutatedHelperParameters)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 overwrite(u32 value) {
+    value = u32.max;
+    return value;
+}
+
+void write_selected(u32 limit)
+requires limit < u32.max
+{
+    var u32 selected = overwrite(limit);
+    var u8[limit + 1u32] values;
+    values[selected] = 1u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that this index is in bounds"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
 	TEST(RheniumSemantics, AssignmentInvalidatesCompositeAstTermBounds)

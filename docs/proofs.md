@@ -43,6 +43,8 @@ Its abstract state currently tracks:
 - `index < slice.len` relations;
 - transitive scalar `left <= right` relations, including small constant
   offsets such as `cursor - 1 <= cursor`;
+- interval reduction across those relations, so `a <= b` propagates an upper
+  bound on `b` back to `a` and a lower bound on `a` forward to `b`;
 - minimum known lengths;
 - captured intervals and source relations for runtime-sized array lengths;
 - nonzero scalar-path facts;
@@ -58,11 +60,14 @@ range or length relation into the converted binding.
 The prover also interprets acyclic structured helper bodies over this abstract
 state. It follows blocks, local initializers and assignments, `if`/`else`,
 `match`, and returns, then joins the interval from every reachable return path.
+It also intersects symbolic parameter upper bounds that hold on every return.
 This is generic body analysis rather than recognition of functions such as
 `min`: any helper using those constructs can convey a result bound to its
 caller. The helper's own `requires` clauses must be established before the
 summary is used. Loops, `goto`, recursion, and unsupported effects currently
 make the inferred result conservatively fall back to its declared type range.
+Relational bounds are rebound only for parameters that the helper does not
+write and actual terms that the call does not invalidate.
 At a call, actual intervals, lengths, nonzero facts, and formal relations are
 bound to the callee's declaration-term IDs once. Contracts and body inference
 then use the ordinary term evaluator; there is no second source-text or
@@ -86,7 +91,9 @@ u32 smaller(u32 left, u32 right) {
 ```
 
 Consequently, a caller can prove `smaller(a, b) + 1` without an annotation on
-`smaller`, provided its reaching facts bound both actual arguments.
+`smaller`, provided its reaching facts bound both actual arguments. It can also
+prove that the result is no greater than either argument, because that relation
+holds at every return.
 
 ```text
 type error: integer operator requires operands of the same exact type
@@ -99,7 +106,7 @@ contract error: cannot establish contract for call to `encode`
 ## Contracts
 
 Each `requires` expression is checked as bool. It is assumed at function entry
-and substituted at call sites:
+and formally bound to actual argument terms at call sites:
 
 ```rhenium
 u8 first(const u8[] input)
@@ -114,6 +121,23 @@ Call-site failure is a diagnostic, not an implicit conditional branch.
 Operations within a contract are themselves proved defined before the contract
 is assumed. Short-circuit conditions contribute their normal path facts while
 that check is performed.
+
+Contracts are processed in source order. A clause that already follows from
+the declared parameter types and preceding clauses is a proof error. For
+example, the last clause below is redundant:
+
+```rhenium
+void constrained(u32 n, u32 k)
+requires k <= n
+requires n < u32.max
+requires k < u32.max // error: already implied
+{
+}
+```
+
+For ordered unsigned subtraction, `b <= a` proves both definedness and the
+range `0 <= a - b <= a`. Thus `k <= n` together with `n < u32.max` is enough
+to prove that `n - k + 1u32` fits `u32`.
 
 ## Integer overflow and wrapping
 

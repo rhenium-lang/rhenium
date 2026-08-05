@@ -253,26 +253,38 @@ namespace Rhenium
 
 		struct ResultFlow
 		{
-			Facts    facts;
-			Interval result;
-			bool     has_result        = false;
-			bool     falls_through     = true;
-			bool     summary_supported = true;
+			Facts               facts;
+			Interval            result;
+			std::vector<TermId> result_upper_bounds;
+			bool                has_result        = false;
+			bool                falls_through     = true;
+			bool                summary_supported = true;
 		};
 
-		void       ProveFunction(const FunctionDecl& function);
-		void       ProveStatement(const Stmt& statement, Facts& facts);
-		void       ProveExpression(const Expr& expression, Facts& facts);
-		void       DiagnoseImpossibleConditionTerms(const Expr& condition, const Facts& facts);
-		Interval   Evaluate(const Expr& expression, const Facts& facts) const;
-		Interval   InferCallResult(const Expr& call, const Facts& facts) const;
-		ResultFlow InferResultFlow(const Stmt& statement, const Facts& facts) const;
-		Facts      JoinFacts(Facts left, const Facts& right) const;
-		Facts      BindCallFacts(
-				 const FunctionDecl& callee,
-				 const Expr&         call,
-				 const Facts&        caller_facts
-			 ) const;
+		struct InferredResult
+		{
+			Interval            interval;
+			std::vector<TermId> upper_bounds;
+		};
+
+		void           ProveFunction(const FunctionDecl& function);
+		void           ProveStatement(const Stmt& statement, Facts& facts);
+		void           ProveExpression(const Expr& expression, Facts& facts);
+		void           DiagnoseImpossibleConditionTerms(const Expr& condition, const Facts& facts);
+		Interval       Evaluate(const Expr& expression, const Facts& facts) const;
+		InferredResult InferCallResult(const Expr& call, const Facts& facts) const;
+		ResultFlow     InferResultFlow(
+				const Stmt&                statement,
+				const Facts&               facts,
+				const std::vector<TermId>& result_bound_candidates
+			) const;
+		Facts JoinFacts(Facts left, const Facts& right) const;
+		void  ReduceFacts(Facts& facts) const;
+		Facts BindCallFacts(
+			const FunctionDecl& callee,
+			const Expr&         call,
+			const Facts&        caller_facts
+		) const;
 		Interval EvaluateLength(TermId sequence, const Facts& facts) const;
 		void     RefineTrue(const Expr& condition, Facts& facts) const;
 		void     RefineFalse(const Expr& condition, Facts& facts) const;

@@ -3,6 +3,7 @@
 #include "AST.h"
 #include "Source.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@ namespace Rhenium
 			Bool,
 			Integer,
 			Array,
+			DynamicArray,
 			Slice,
 			Pointer,
 			Enum,
@@ -43,6 +45,7 @@ namespace Rhenium
 		static Type Bool();
 		static Type Integer(std::uint32_t width, bool is_signed, std::string name = {});
 		static Type Array(Type element, std::uint64_t length);
+		static Type DynamicArray(Type element);
 		static Type Slice(Type element, bool is_const);
 		static Type Pointer(Type element, bool is_const);
 		static Type Enumeration(std::string name, Type underlying);
@@ -51,7 +54,10 @@ namespace Rhenium
 		bool IsInteger() const { return kind == Kind::Integer || kind == Kind::UntypedInteger; }
 		bool IsConcreteInteger() const { return kind == Kind::Integer; }
 		bool IsUnsignedInteger() const { return kind == Kind::Integer && !is_signed; }
-		bool IsSequence() const { return kind == Kind::Array || kind == Kind::Slice; }
+		bool IsSequence() const
+		{
+			return kind == Kind::Array || kind == Kind::DynamicArray || kind == Kind::Slice;
+		}
 		std::string ToString() const;
 		bool        operator==(const Type& other) const;
 		bool        operator!=(const Type& other) const { return !(*this == other); }
@@ -137,6 +143,7 @@ namespace Rhenium
 		};
 
 		Type           ResolveType(const TypeSyntax& syntax);
+		Type           ResolveLocalType(const Stmt& statement);
 		void           DeclareTopLevel(const Module& module);
 		void           CheckFunction(const FunctionDecl& function);
 		void           CollectJumps(const Stmt& statement, bool label_allowed);
@@ -184,17 +191,21 @@ namespace Rhenium
 	private:
 		struct Facts
 		{
-			std::unordered_map<std::string, Interval>      intervals;
-			std::unordered_map<std::string, std::string>   less_than_length;
-			std::unordered_map<std::string, std::uint64_t> minimum_lengths;
-			std::unordered_map<std::string, Interval>      length_intervals;
-			std::vector<std::string>                       nonzero;
+			std::unordered_map<std::string, Interval>        intervals;
+			std::unordered_map<std::string, std::string>     less_than_length;
+			std::vector<std::pair<std::string, std::string>> less_equal;
+			std::unordered_map<std::string, std::uint64_t>   minimum_lengths;
+			std::unordered_map<std::string, Interval>        length_intervals;
+			std::unordered_map<std::string, std::string>     length_sources;
+			std::vector<std::string>                         nonzero;
 		};
 
 		void     ProveFunction(const FunctionDecl& function);
 		void     ProveStatement(const Stmt& statement, Facts& facts);
 		void     ProveExpression(const Expr& expression, Facts& facts);
+		void     DiagnoseImpossibleConditionTerms(const Expr& condition, const Facts& facts);
 		Interval Evaluate(const Expr& expression, const Facts& facts) const;
+		Interval EvaluateLength(const std::string& path, const Facts& facts) const;
 		Interval EvaluateContract(
 			const Expr&         expression,
 			const Facts&        facts,
@@ -210,10 +221,20 @@ namespace Rhenium
 			Facts&             facts
 		) const;
 		bool ProvesBinaryResultFits(const Expr& expression, const Facts& facts) const;
+		bool ProvesLessEqual(const Expr& left, const Expr& right, const Facts& facts) const;
+		bool ProvesPathLessEqual(
+			std::string_view left,
+			std::string_view right,
+			const Facts&     facts
+		) const;
 		bool ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const;
 		bool ProvesConversionProducesValidEnum(const Expr& expression, const Facts& facts) const;
 		bool IsKnownNonzero(const Expr& expression, const Facts& facts) const;
-		void ForgetAssigned(Facts& facts, const std::vector<std::string_view>& names) const;
+		void ForgetAssigned(
+			Facts&                  facts,
+			const std::string_view* names,
+			std::size_t             name_count
+		) const;
 		bool ProveCondition(
 			const Expr&         condition,
 			const Facts&        facts,

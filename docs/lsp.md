@@ -50,6 +50,17 @@ All available diagnostics are published in source order and labeled with their
 phase (`lexer`, `parser`, `type`, or `proof`). Closing a document removes its
 snapshot and publishes an empty diagnostic list.
 
+Proof analysis runs synchronously for every full-document `didOpen` and
+`didChange` snapshot. Proof failures therefore use the same exact compiler span
+as command-line diagnostics and are published as error-severity underlines; the
+diagnostic message includes the failed obligation and its remediation detail.
+Publications carry the source version, allowing clients to discard results from
+an older edit during rapid typing.
+
+This includes runtime-array obligations. While editing `var u64[count] values;`,
+an unbounded `usize count` is underlined at the extent until a contract or
+reaching `if` proves that the allocation byte count fits `usize`.
+
 LSP locations are computed from byte-based compiler spans with explicit UTF-8
 to UTF-16 conversion. Astral Unicode characters therefore occupy two LSP
 character units, while the compiler continues to preserve byte-exact source
@@ -66,6 +77,9 @@ name spans are stored separately from whole declarations, allowing document
 symbols, selections, hover ranges, definition locations, and rename
 preparation to underline the identifier itself. A `goto` reference resolves to
 its label even when the target appears later in the function.
+Names inside runtime array extents are ordinary expression references: hover,
+definition, references, and rename resolve `count` in `u8[count]` to the same
+parameter or local identity used elsewhere.
 
 Resolution follows lexical scope and declaration order. References and rename
 are tied to the resolved symbol identity, so two equal spellings in different

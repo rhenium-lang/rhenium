@@ -13,6 +13,7 @@
 	X(LLVMAddFunction)                                                                             \
 	X(LLVMAddGlobal)                                                                               \
 	X(LLVMAddIncoming)                                                                             \
+	X(LLVMABISizeOfType)                                                                           \
 	X(LLVMAppendBasicBlockInContext)                                                               \
 	X(LLVMArrayType2)                                                                              \
 	X(LLVMBuildAShr)                                                                               \

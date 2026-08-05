@@ -46,4 +46,6 @@ byte sequence; it does not accept multiple values, `{}` placeholders, format
 specifications, integers, or enums.
 
 The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and the host
-symbol `write` are reserved at top level.
+symbol `write` are reserved at top level. The automatic-storage lowering also
+reserves its host ABI symbols `calloc`, `free`, and `abort`; source cannot
+shadow an allocator or cleanup target selected by code generation.

@@ -74,6 +74,55 @@ namespace
 		EXPECT_NE(rendered.find("   |            ^~~~~~~~~~~"), std::string::npos);
 	}
 
+	TEST(RheniumDiagnostic, ExplainsAndUnderlinesAnImpossibleConditionTerm)
+	{
+		const std::string source = R"rhn(u32 classify(u32 n, u32 k) {
+    if (k < 0 || k > n) {
+        return 0u32;
+    }
+    return 1u32;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_NE(parsed.module, nullptr);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+
+		EXPECT_EQ(
+			FormatDiagnostic(semantics.diagnostics.front(), "condition.rhn", source),
+			R"diag(condition.rhn:2:9: error[proof]: condition term is provably always false
+ 2 |     if (k < 0 || k > n) {
+   |         ^~~~~
+   = note: left operand range is 0..4294967295; right operand range is exactly 0; therefore the comparison cannot be true)diag"
+		);
+	}
+
+	TEST(RheniumDiagnostic, UnderlinesAnUnprovedRuntimeAllocationExtent)
+	{
+		const std::string source = R"rhn(void allocate(usize count) {
+    var u64[count] values;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_NE(parsed.module, nullptr);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+
+		EXPECT_EQ(
+			FormatDiagnostic(semantics.diagnostics.front(), "allocation.rhn", source),
+			R"diag(allocation.rhn:2:13: error[proof]: cannot establish that runtime array allocation size fits usize
+ 2 |     var u64[count] values;
+   |             ^~~~~
+   = note: bound the extent so extent * element storage size is at most usize.max)diag"
+		);
+	}
+
 	TEST(RheniumDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
 	{
 		const std::string source = "first\n\tsecond thing\nthird\n";

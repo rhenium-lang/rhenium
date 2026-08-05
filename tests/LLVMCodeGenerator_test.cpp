@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <string_view>
 
 namespace
 {
@@ -225,5 +226,101 @@ i32 main() {
 		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("shl i32"), std::string::npos);
 		EXPECT_EQ(generated.llvm_ir.find("shl nuw i32"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, GivesRuntimeArraysAutomaticCleanupOnEveryExit)
+	{
+		const std::string source = R"rhn(
+u8 cleanup_paths(usize count, u8 mode)
+requires count > 0usize
+{
+    {
+        var u8[count] nested;
+        nested[0usize] = 1u8;
+    }
+    while (true) {
+        var u8[count] looped;
+        looped[0usize] = 2u8;
+        if (mode == 1u8) {
+            mode = 0u8;
+            continue;
+        }
+        if (mode == 2u8) { return looped[0usize]; }
+        break;
+    }
+retry:
+    var u8[count] jumped;
+    jumped[0usize] = 7u8;
+    if (mode == 3u8) {
+        mode = 0u8;
+        goto retry;
+    }
+    return jumped[0usize];
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		auto count_occurrences = [&](std::string_view text)
+		{
+			std::size_t count  = 0;
+			std::size_t offset = 0;
+			while ((offset = generated.llvm_ir.find(text, offset)) != std::string::npos)
+			{
+				++count;
+				offset += text.size();
+			}
+			return count;
+		};
+		EXPECT_EQ(count_occurrences("call ptr @calloc"), 3u);
+		EXPECT_EQ(count_occurrences("call void @free"), 6u);
+		EXPECT_EQ(count_occurrences("call void @abort"), 3u);
+		EXPECT_NE(
+			generated.llvm_ir.find("call void @free(ptr %nested.storage)"),
+			std::string::npos
+		);
+		EXPECT_NE(
+			generated.llvm_ir.find("call void @free(ptr %jumped.storage)\n  br label %label.retry"),
+			std::string::npos
+		) << "a backward goto must end the current automatic-array lifetime";
+	}
+
+	TEST(RheniumLLVMCodeGenerator, ConvertsRuntimeArraysToTemporarySliceArguments)
+	{
+		const std::string source = R"rhn(
+u8 first(const u8[] input)
+requires input.len > 0usize
+{
+    return input[0usize];
+}
+
+u8 allocate_and_call(usize count)
+requires count > 0usize
+{
+    var u8[count] values;
+    values[0usize] = 5u8;
+    return first(values);
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		const std::size_t call = generated.llvm_ir.find("call i8 @first(ptr %values.storage, i64");
+		const std::size_t cleanup = generated.llvm_ir.find("call void @free(ptr %values.storage)");
+		ASSERT_NE(call, std::string::npos);
+		ASSERT_NE(cleanup, std::string::npos);
+		EXPECT_LT(call, cleanup) << "the call-bounded slice view must be consumed before cleanup";
 	}
 }  // namespace

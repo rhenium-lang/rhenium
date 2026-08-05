@@ -92,6 +92,12 @@ namespace Rhenium
 		return IsHostedIOFunction(name) || name == "write";
 	}
 
+	inline bool IsRuntimeReservedName(std::string_view name)
+	{
+		return IsHostedIOReservedName(name) || name == "calloc" || name == "free"
+		    || name == "abort";
+	}
+
 	inline bool HostedIOWritesToStderr(HostedIOFunction function)
 	{
 		const HostedIODescriptor* descriptor = DescribeHostedIOFunction(function);

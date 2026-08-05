@@ -1,7 +1,7 @@
 # Prover audit and target architecture
 
 Status: design plan based on the Rhenium 0.2 implementation audited on
-2026-08-04.
+2026-08-05.
 
 ## Executive assessment
 
@@ -45,7 +45,10 @@ The current fact state contains:
 
 - inclusive unsigned `u64` intervals keyed by source-name strings;
 - string-encoded `index < slice.len` relations;
+- transitive string-encoded `left <= right` relations with constant-offset
+  comparison;
 - minimum slice lengths and slice-length intervals;
+- captured runtime-array length intervals and scalar sources;
 - explicit nonzero scalar-path facts;
 - condition and `requires` refinements;
 - a special summary for a call-free function whose body is exactly one return.
@@ -62,6 +65,12 @@ Branches copy the complete fact state and join selected maps. Loops forget
 names found by a syntactic assignment-and-`out`-call scan, assume an optional
 user invariant, and analyze one arbitrary body iteration. The condition is
 assumed false after a loop only when no `break` can provide an alternate exit.
+
+Runtime-sized local arrays now carry a captured length interval. The prover
+checks their byte-size multiplication, and the LLVM backend gives them
+structural lexical cleanup. This is a safe ownership mechanism, but it is not
+yet the general region/provenance/lifetime domain needed for arbitrary views or
+raw pointers.
 
 This design explains the current proof-only branches in Base64 and binary
 search. It cannot represent facts such as:
@@ -194,7 +203,9 @@ summaries remain necessary because contracts emit no runtime evaluation.
 - No affine equalities, difference constraints, or general linear inequalities.
 - Almost no disequality reasoning beyond `value != 0`.
 - No bounded disjunctions or path predicates.
-- No array-content, pointer-origin, provenance, lifetime, or alias model.
+- No array-content, pointer-origin, provenance, or general alias model. Runtime
+  automatic-array lifetime is handled structurally by type restrictions and
+  codegen scope cleanup rather than represented in proof facts.
 
 ### Control flow
 
@@ -216,8 +227,8 @@ summaries remain necessary because contracts emit no runtime evaluation.
 
 - Facts use source strings instead of declaration and SSA value identities.
 - Shadowing is rejected solely to protect that representation.
-- Arithmetic paths are encoded by concatenating strings such as `index+3`,
-  then reparsed with substring allocation and `stoull`.
+- Arithmetic paths are encoded by concatenating strings such as `index+3` and
+  reparsed by a small allocation-free decimal view parser.
 - A branch copies several `unordered_map<string, ...>` objects. This is both
   allocation-heavy and unsuitable for very large functions or million-line
   workspaces.
@@ -277,11 +288,12 @@ a redundant annotation when an invariant is implied by the header facts.
 ### Explicit jumps are joins
 
 `goto` introduces no proof fact. Every referenced label is an alternate-entry
-join. The interim AST prover safely resets local and mutable facts there while
-retaining immutable function-entry contracts; this handles both forward and
-backward jumps without reusing lexical fallthrough facts. The target CFG
-prover should instead join all predecessor states and iterate backward edges to
-a fixed point, recovering precision without weakening safety.
+join. The interim AST prover safely resets local facts and facts for parameters
+assigned anywhere in the function, while retaining entry contracts for
+unchanged parameters. This handles both forward and backward jumps without
+reusing lexical fallthrough facts. The target CFG prover should instead join
+all predecessor states and iterate backward edges to a fixed point, recovering
+precision without weakening safety.
 
 ### Checked arithmetic is the default
 
@@ -301,6 +313,32 @@ wrapping operation kinds, rather than a mutable global option. Checked nodes
 generate fit assertions; wrapping nodes generate exact-width bit-vector terms.
 Call instructions can therefore be structurally rejected from a wrapping
 region during elaboration as a second defense behind type checking.
+
+### Automatic storage and stack safety
+
+`var T[count] value;` promises automatic lexical lifetime, not a particular
+storage segment. The implemented conservative lowering is heap-backed:
+
+1. prove the call-free unsigned extent expression and prove
+   `extent * sizeof(T) <= usize.max`;
+2. evaluate and capture the extent once;
+3. allocate zeroed storage, aborting on failure for a nonzero extent;
+4. emit reverse-order cleanup on normal scope exit and every `return`, `break`,
+   `continue`, or lifetime-ending `goto` edge.
+
+This baseline never feeds an input-sized value to LLVM `alloca`. A stack
+promotion is valid only when proof computes a small target-specific maximum.
+It should reserve one fixed entry-block slot, even when the declaration is in a
+loop, so repeated iterations cannot grow the stack. Promotion must preserve
+the same captured length and cleanup-visible lifetime semantics.
+
+Do not conflate memory safety with a guarantee that a finite resource is
+inexhaustible. A full stack-availability proof needs target ABI frame sizes,
+compiler spill/prologue costs, a call-graph maximum, recursion or termination
+depth measures, thread stack-size contracts, and stack probing. Until those
+summaries exist, allocation or stack exhaustion is a fail-stop resource
+failure, while bounds, lifetime, and byte-size arithmetic remain mandatory
+compile-time proofs.
 
 ### Future specification surface
 
@@ -582,6 +620,8 @@ safety obligation.
 
 - Add regions, provenance, memory SSA, slice subranges, local escape proofs,
   and checked `noalias` obligations.
+- Add target frame summaries, bounded automatic-array stack promotion, stack
+  probing requirements, and recursion-depth/resource contracts.
 - Define the explicit unsafe/foreign boundary for facts that cannot be proved.
 
 ### Phase 6: theorem-prover layer

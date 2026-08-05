@@ -141,4 +141,17 @@ return value;}
 		ASSERT_FALSE(HasErrors(again_parsed.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again_parsed.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsRuntimeArrayExtentExpressionsIdempotently)
+	{
+		const std::string source =
+			R"rhn(u8 first(usize count)requires count>0usize{var u8[count+1usize]values;return values[0usize];})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("var u8[count + 1usize] values;"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

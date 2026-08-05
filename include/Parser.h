@@ -52,8 +52,11 @@ namespace Rhenium
 			TypeSyntax return_type,
 			Token      name
 		);
-		TypeSyntax ParseType(bool leading_const = false);
-		Parameter  ParseParameter();
+		TypeSyntax ParseType(
+			bool                   leading_const        = false,
+			std::unique_ptr<Expr>* runtime_array_extent = nullptr
+		);
+		Parameter ParseParameter();
 
 		std::unique_ptr<Stmt> ParseBlock();
 		std::unique_ptr<Stmt> ParseStatement();

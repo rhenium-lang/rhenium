@@ -77,6 +77,9 @@ Important rules:
 - Postfix type constructors apply left to right: `u8*[64]` is an array of 64
   byte pointers, while `u8[64]*` is a pointer to a 64-byte array.
 - `T[]` is a pointer-and-length view. It does not own or allocate storage.
+- `var T[count] values;` is a runtime-sized automatic owner: its call-free
+  unsigned extent is proved, captured once, heap-backed today, and released on
+  every scope exit without using a dynamic stack allocation.
 - `noalias` is an explicit caller contract, and `out` passes a mutable result
   location.
 - `requires`, ordinary branch facts, integer widths, and loop invariants feed the
@@ -89,7 +92,7 @@ Important rules:
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
   endian-independent bit extraction.
 
-Ten executable programs live in [examples](examples/README.md),
+Eleven executable programs live in [examples](examples/README.md),
 including Base64, CRC-32, UTF-8 validation, wildcard matching, and a compact
 regular-expression matcher. Every example is compiled, linked, and executed by
 the test suite.

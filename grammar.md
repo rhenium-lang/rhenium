@@ -29,6 +29,8 @@ requires-clause ::= "requires" expression ";"? ;
 
 type            ::= "const"? IDENT type-suffix* ;
 type-suffix     ::= "*" | "[" INTEGER? "]" ;
+local-type      ::= type
+                  | "const"? IDENT type-suffix* "[" expression "]" ;
 
 block           ::= "{" statement* "}" ;
 statement       ::= block
@@ -46,7 +48,7 @@ statement       ::= block
                   | wrapping-stmt
                   | label-stmt ;
 
-variable-decl   ::= ("const" | "var") type IDENT ("=" expression)? ";" ;
+variable-decl   ::= ("const" | "var") local-type IDENT ("=" expression)? ";" ;
 assignment-stmt ::= expression assignment-op expression ";" ;
 assignment-op   ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
                   | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
@@ -100,3 +102,10 @@ type grammar.
 Prefix memory types, name-before-type declarations, `fn`, and result arrows are
 not part of the grammar. There is one declaration spelling, independent of the
 declared name.
+
+The expression form of the final local `[...]` suffix denotes a runtime-sized
+automatic array when it is not a single integer literal. It is available only
+on a local `var`, may occur once, and must be the outermost suffix. The extent
+is parsed into the ordinary expression AST; semantic analysis requires it to
+be call-free and unsigned. Function parameters, results, globals, and reusable
+types therefore continue to use only literal fixed extents or `[]` slices.

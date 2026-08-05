@@ -11,15 +11,18 @@ often hidden by C explicit:
 
 - every integer operation has a declared width and signedness;
 - integer promotions and implicit narrowing do not exist;
-- arrays own fixed storage, while slices are exactly pointer/length views;
+- arrays own storage with a fixed or runtime-captured length, while slices are
+  exactly pointer/length views;
 - aliasing promises are explicit with `noalias`;
 - contracts and static proofs replace implicit bounds checks;
 - bit extraction is independent of byte order and object representation;
 - normal compilation produces LLVM IR, native objects, and platform binaries.
 
-Rhenium is not an ownership language. It has no general borrow checker, no
-implicit heap ownership, and no standard container runtime. It performs a
-narrow escape analysis to prevent obvious views into expired automatic storage.
+Rhenium is not an ownership language. It has no general borrow checker or
+standard container runtime. Runtime-sized local arrays are the one
+compiler-managed owner: they have an automatic lexical lifetime and cannot be
+copied. A narrow escape analysis prevents their temporary views, and other
+views, from outliving automatic storage.
 
 ## 2. Source files and modules
 
@@ -150,8 +153,9 @@ const u8[64] alphabet =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 ```
 
-Its length is part of its type. No constructor, allocator, header, capacity,
-destructor, or reference count exists.
+For a literal extent, the length is part of the type and the object owns inline
+storage. It has no constructor, allocator, header, capacity, destructor, or
+reference count.
 
 Type constructors follow the base type and apply from left to right:
 
@@ -170,6 +174,53 @@ Thus each suffix wraps the type already written to its left. This gives the
 useful composition of C declarators without putting the declared name inside a
 type grammar. For `u8[4][64] matrix`, `matrix[row][column]` has 64 rows of four
 bytes each.
+
+A final local array suffix may instead contain a runtime expression:
+
+```rhenium
+u32 n_choose_k(u32 n, u32 k) {
+    if (k > n) {
+        return 0u32;
+    }
+    var u32[k] dp;
+    // ...
+}
+```
+
+`var T[count] name;` declares a runtime-sized automatic array when `count` is
+not an integer literal. This is an owning local object, not a general
+first-class variable-length-array type. Its rules are:
+
+- the extent is a call-free unsigned integer expression, evaluated exactly
+  once at the declaration;
+- the extent is captured, so `name.len` does not change if a scalar used to
+  compute it is assigned later;
+- the runtime suffix must be the final, outermost suffix, while its element may
+  itself be a fixed array, as in `u8[4][rows]`;
+- the prover must establish that `extent * sizeof(T)` fits `usize`;
+- storage is zero-initialized, cannot be copied as a whole value, and is
+  released automatically on fallthrough, `return`, `break`, `continue`, and
+  every `goto` that ends its lexical lifetime;
+- passing it to a compatible slice parameter creates only a temporary view.
+
+The source-level guarantee is *automatic scoped storage*, not physical stack
+placement. The current backend deliberately obtains runtime-sized storage with
+`calloc`, terminates the process if a nonempty allocation cannot be satisfied,
+and emits `free` on every lifetime-ending control-flow edge. A zero extent is
+valid and remains safe even if the host allocator returns null for it.
+
+This avoids C VLA and raw `alloca` hazards: an input-controlled extent never
+moves the native stack pointer. A later optimization may promote an automatic
+array to a fixed entry-block stack slot only when the prover supplies a small
+worst-case byte bound. It must never emit an unbounded dynamic `alloca`, and it
+must not accumulate stack allocations by placing one in a loop.
+
+Stack exhaustion is a resource failure, distinct from an out-of-bounds memory
+access. A complete availability proof would additionally need per-function
+frame summaries, whole-call-chain bounds, recursion-depth contracts, target
+stack probing, and the thread's stack-size contract. Until those pieces exist,
+Rhenium promises fail-closed memory operations, not that every program can be
+proved never to exhaust every finite host resource.
 
 A slice is a non-owning view:
 
@@ -237,9 +288,11 @@ position += 1usize;
 ```
 
 `const` requires an initializer and cannot be assigned again. `var` denotes a
-mutable object. Function parameters are immutable local values unless marked
-`out`; make an explicit `var` copy when an algorithm needs to mutate a
-parameter value.
+mutable object. Scalar function parameters are mutable local values, matching
+the C-familiar spelling used by algorithms such as `k = min(k, n - k);`.
+Slice parameter bindings remain stable views; their elements are mutable only
+when the slice type is not `const`. An `out` parameter denotes the caller's
+mutable result location.
 
 Augmented assignments perform the named operation at the lvalue's exact type:
 `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`. They are not
@@ -276,6 +329,13 @@ range-`for`, `break`, `continue`, and `return`. Function-local labels and
 explicit `goto` are also available for low-level state machines and cleanup
 paths:
 
+Every evaluated boolean term in an `if`, `while`, conditional expression, or
+`requires` clause must be possible under the reaching proof facts. A term that
+the prover establishes is always false is a compile-time error, even when it is
+one side of a larger `&&` or `||`. Short-circuited terms that cannot execute are
+not diagnosed. In particular, `k < 0` is an error when `k` is `u32`; remove the
+impossible test rather than using it as unsigned input validation.
+
 ```rhenium
 retry:
 attempt += 1u32;
@@ -293,13 +353,16 @@ its function. In the current safe subset, labels are direct children of the
 function body: a jump may leave structured control flow, but it cannot enter a
 nested block. A forward jump may not cross a local declaration, so no path can
 bypass initialization. Backward jumps are permitted and re-execute any
-declarations following the target in the ordinary way.
+declarations following the target in the ordinary way. If a backward or
+outward jump ends a runtime-array lifetime, LLVM lowering releases that array
+before branching.
 
 Every targeted label is a prover join. The current verifier deliberately drops
-local and mutable path facts at that join while retaining immutable parameter
-domains and established entry contracts. This is conservative: safe code may
-need restructuring, but a backward or alternate incoming jump can never reuse
-a stale bounds fact from lexical fallthrough.
+local facts and facts for any parameter assigned anywhere in the function. It
+retains entry domains and contracts only for parameters that remain unchanged.
+This is conservative: safe code may need restructuring, but a backward or
+alternate incoming jump can never reuse a stale bounds fact from lexical
+fallthrough.
 
 ```rhenium
 for (u8 byte in input) {
@@ -348,6 +411,7 @@ runtime decision uses `if` before the call.
 The prover owns obligations for:
 
 - array and slice indexes;
+- runtime-array allocation-size arithmetic;
 - non-wrapping integer arithmetic and value-preserving conversions;
 - nonzero division and remainder, plus signed division overflow;
 - shift counts;
@@ -456,10 +520,11 @@ range also refines the prover facts within its arm.
 ## 14. Runtime and undefined behavior boundary
 
 Rhenium lowers directly to LLVM IR and native objects. It has no dynamic value
-runtime, exceptions, allocator requirement, reference counting, or implicit
-bounds checks. A freestanding program may have no runtime dependency at all.
-Hosted programs can declare C ABI functions with `extern` and link normal
-system libraries.
+runtime, exceptions, reference counting, or implicit bounds checks. A program
+that does not use runtime-sized automatic arrays has no allocator requirement;
+the current lowering of that opt-in feature uses the host `calloc`, `free`, and
+`abort` ABI. Hosted programs can declare C ABI functions with `extern` and link
+normal system libraries.
 
 Hosted builds also predeclare four byte-oriented output functions:
 
@@ -488,7 +553,8 @@ Implemented and tested end to end:
 
 - module, global constant, enum, function, and extern declarations;
 - exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
-- arrays, slices, pointer syntax, `noalias`, and scalar `out` parameters;
+- fixed and runtime-sized automatic arrays, slices, pointer syntax, `noalias`,
+  and scalar `out` parameters;
 - local `const`/`var`, all augmented assignments, expressions and calls;
 - `if`, `while`, range-`for`, exhaustive `match`, `break`, `continue`,
   function-local `goto`/labels, lexical `wrapping` blocks, and return;

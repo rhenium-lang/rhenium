@@ -142,4 +142,65 @@ namespace
 		EXPECT_EQ(small_result.module->declarations.size(), 1u);
 		EXPECT_EQ(large_result.module->declarations.size(), 1u);
 	}
+
+	TEST(RheniumFrontendAllocation, RuntimeExtentParsingAllocatesOnlyItsAstShape)
+	{
+		const std::string small = "void use(usize count) { var u8[count + 1usize] values; }\n";
+		std::string       large = "void use(usize count) { var u8[";
+		large.reserve(8'000'128);
+		for (std::size_t line = 0; line < 1'000'000; ++line)
+			large.append("/*gap*/\n");
+		large.append("count + 1usize] values; }\n");
+
+		ParseResult small_result;
+		std::size_t small_allocations;
+		{
+			AllocationScope measured;
+			small_result      = Parser(small).ParseModule();
+			small_allocations = measured.Count();
+		}
+
+		ParseResult large_result;
+		std::size_t large_allocations;
+		{
+			AllocationScope measured;
+			large_result      = Parser(large).ParseModule();
+			large_allocations = measured.Count();
+		}
+
+		ASSERT_FALSE(HasErrors(small_result.diagnostics));
+		ASSERT_FALSE(HasErrors(large_result.diagnostics));
+		EXPECT_EQ(small_allocations, large_allocations);
+		const Stmt& declaration =
+			*large_result.module->declarations[0]->function->body->statements[0];
+		ASSERT_NE(declaration.array_extent, nullptr);
+		EXPECT_EQ(declaration.array_extent->kind, Expr::Kind::Binary);
+	}
+
+	TEST(RheniumFrontendAllocation, FixedArrayLengthsDoNotAllocateDiscardedExpressions)
+	{
+		const std::string scalar_source = "void use() { var u8 value; }\n";
+		const std::string array_source  = "void use() { var u8[4] values; }\n";
+
+		ParseResult scalar_result;
+		std::size_t scalar_allocations;
+		{
+			AllocationScope measured;
+			scalar_result      = Parser(scalar_source).ParseModule();
+			scalar_allocations = measured.Count();
+		}
+
+		ParseResult array_result;
+		std::size_t array_allocations;
+		{
+			AllocationScope measured;
+			array_result      = Parser(array_source).ParseModule();
+			array_allocations = measured.Count();
+		}
+
+		ASSERT_FALSE(HasErrors(scalar_result.diagnostics));
+		ASSERT_FALSE(HasErrors(array_result.diagnostics));
+		EXPECT_EQ(array_allocations, scalar_allocations + 1u)
+			<< "the array's retained element TypeSyntax is its only extra allocation";
+	}
 }  // namespace

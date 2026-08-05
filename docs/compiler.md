@@ -41,7 +41,9 @@ owned identifier/literal spellings, and child collections. The formatter also
 walks a streaming lexer, and the language server does not cache a second token
 representation. Regression tests stream one million lines with zero lexer
 allocations and verify that adding one million lines of trivia does not change
-the parser's allocation count for an otherwise identical AST.
+the parser's allocation count for an otherwise identical AST. The same test is
+applied to runtime array extent expressions: only their expression AST nodes
+allocate, regardless of intervening source size.
 
 Top-level declarations are collected before function bodies are checked. A
 single top-level namespace covers functions, globals, enums, and hosted names;
@@ -82,6 +84,9 @@ The backend:
 - lowers scalar `out` parameters to pointers;
 - lowers arrays, strings, lookup tables, enums, bit extraction, calls, and all
   structured control flow directly to LLVM;
+- lowers runtime-sized automatic arrays to one `calloc`, a captured length, an
+  allocation-failure `abort`, and reverse-order `free` calls on every lexical
+  or explicit lifetime-ending edge;
 - emits range-`for` as a length-driven induction loop;
 - marks proved ordinary signed/unsigned arithmetic with `nsw`/`nuw` and leaves
   explicitly wrapping arithmetic unflagged;
@@ -89,6 +94,21 @@ The backend:
 - widens signed division/remainder by one bit to avoid LLVM poison at
   `min / -1`;
 - verifies the module with LLVM before returning IR or writing an object.
+
+Runtime array ownership is represented in the backend's lexical scope stack,
+separately from ordinary scalar locals. `return`, `break`, `continue`, and
+`goto` first emit cleanups down to the destination scope. A backward jump to a
+point before a declaration ends the old lifetime; reaching the declaration
+again creates a fresh allocation. Expression evaluation precedes return
+cleanup, so a returned scalar may be loaded from an array before its storage is
+released.
+
+No input-sized LLVM `alloca` is emitted. The language promises automatic
+lifetime, not stack placement; heap lowering is the safe baseline. A future
+stack-promotion pass may use a fixed entry-block slot only after proof of a
+small maximum byte count. Whole-stack availability requires target probing and
+call-chain/recursion summaries and is intentionally a separate resource-proof
+problem.
 
 The target implementation initializes x86 and AArch64 backends and currently
 requires a 64-bit target data layout, matching the implemented `usize`/`isize`

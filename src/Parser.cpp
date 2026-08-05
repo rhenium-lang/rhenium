@@ -1,7 +1,8 @@
 #include "Parser.h"
 
+#include "Literals.h"
+
 #include <iterator>
-#include <limits>
 
 namespace Rhenium
 {
@@ -13,25 +14,6 @@ namespace Rhenium
 			while (qualified->element && qualified->element->kind != TypeSyntax::Kind::Named)
 				qualified = qualified->element.get();
 			qualified->is_const = true;
-		}
-
-		bool ParseArrayLength(std::string_view text, std::uint64_t& value)
-		{
-			value          = 0;
-			bool saw_digit = false;
-			for (const char character: text)
-			{
-				if (character == '_')
-					continue;
-				if (character < '0' || character > '9')
-					break;
-				saw_digit                 = true;
-				const std::uint64_t digit = static_cast<std::uint64_t>(character - '0');
-				if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10)
-					return false;
-				value = value * 10 + digit;
-			}
-			return saw_digit;
 		}
 	}  // namespace
 
@@ -365,15 +347,22 @@ namespace Rhenium
 		return declaration;
 	}
 
-	TypeSyntax Parser::ParseType(bool leading_const)
+	TypeSyntax Parser::ParseType(bool leading_const, std::unique_ptr<Expr>* runtime_array_extent)
 	{
 		leading_const             = Match(TokenKind::KwConst) || leading_const;
 		std::optional<Token> name = Expect(TokenKind::Identifier, "expected a type");
 		TypeSyntax           type =
 			TypeSyntax::Named(name ? name->text : "<error>", name ? name->span : Current().span);
-		bool pending_const = leading_const;
+		bool pending_const      = leading_const;
+		bool saw_runtime_extent = false;
 		while (Check(TokenKind::Star) || Check(TokenKind::LeftBracket))
 		{
+			if (saw_runtime_extent)
+				Error(
+					Current(),
+					"a runtime-sized array must be the outermost type suffix",
+					"write the runtime extent in the final `[...]` suffix"
+				);
 			if (Match(TokenKind::Star))
 			{
 				TypeSyntax pointer;
@@ -400,12 +389,46 @@ namespace Rhenium
 				continue;
 			}
 
-			std::optional<Token> length =
-				Expect(TokenKind::Integer, "expected array length or `]` in type");
-			if (!length || !ParseArrayLength(length->text, sequence.array_length))
+			bool literal_extent = false;
+			if (Check(TokenKind::Integer))
 			{
-				Error(length ? *length : Current(), "array length is too large");
-				sequence.array_length = 0;
+				// The lexer is a small cursor over source views. Probe one token ahead so
+				// the overwhelmingly common fixed-array spelling does not allocate and
+				// immediately discard an integer Expr node.
+				Lexer lookahead = m_lexer;
+				literal_extent  = lookahead.Next().kind == TokenKind::RightBracket;
+			}
+			if (literal_extent)
+			{
+				const Token                length = Advance();
+				const ParsedIntegerLiteral parsed = ParseIntegerLiteral(length.text);
+				if (!parsed.valid)
+				{
+					Error(length, "invalid array length", parsed.error);
+					sequence.array_length = 0;
+				}
+				else
+					sequence.array_length = parsed.value;
+			}
+			else
+			{
+				std::unique_ptr<Expr> length = ParseExpression();
+				if (length)
+				{
+					saw_runtime_extent = true;
+					if (runtime_array_extent == nullptr)
+						Error(
+							Token{TokenKind::Identifier, length->span, {}, {}},
+							"runtime-sized arrays are available only for local automatic variables"
+						);
+					else if (*runtime_array_extent)
+						Error(
+							Token{TokenKind::Identifier, length->span, {}, {}},
+							"only one runtime-sized array dimension is currently supported"
+						);
+					else
+						*runtime_array_extent = std::move(length);
+				}
 			}
 			std::optional<Token> close =
 				Expect(TokenKind::RightBracket, "expected `]` after array length");
@@ -523,7 +546,7 @@ namespace Rhenium
 		const SourceSpan begin     = Previous().span;
 		auto             statement = std::make_unique<Stmt>(Stmt::Kind::Variable);
 		statement->is_const        = is_const;
-		statement->type            = ParseType();
+		statement->type            = ParseType(false, &statement->array_extent);
 		std::optional<Token> name  = Expect(TokenKind::Identifier, "expected variable name");
 		statement->name            = name ? name->text : "<error>";
 		statement->name_span       = name ? name->span : Current().span;

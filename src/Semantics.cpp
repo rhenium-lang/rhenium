@@ -281,6 +281,56 @@ namespace Rhenium
 			return false;
 		}
 
+		bool PathDependsOn(std::string_view path, std::string_view name)
+		{
+			return path == name
+			    || (path.size() > name.size() && path.compare(0, name.size(), name) == 0
+			        && (path[name.size()] == '.' || path[name.size()] == '+'
+			            || path[name.size()] == '-'));
+		}
+
+		std::optional<std::uint64_t> AutomaticElementSizeUpperBound(const Type& type)
+		{
+			auto rounded_integer_bytes = [](std::uint32_t bit_width) -> std::optional<std::uint64_t>
+			{
+				std::uint64_t bytes   = std::max<std::uint64_t>(1, (bit_width + 7u) / 8u);
+				std::uint64_t rounded = 1;
+				while (rounded < bytes)
+				{
+					if (rounded > std::numeric_limits<std::uint64_t>::max() / 2)
+						return std::nullopt;
+					rounded *= 2;
+				}
+				return rounded;
+			};
+
+			switch (type.kind)
+			{
+				case Type::Kind::Bool: return 1;
+				case Type::Kind::Integer:
+				case Type::Kind::Enum: return rounded_integer_bytes(type.bit_width);
+				case Type::Kind::Pointer: return 8;
+				case Type::Kind::Array:
+					{
+						if (!type.element)
+							return std::nullopt;
+						auto element = AutomaticElementSizeUpperBound(*type.element);
+						if (!element
+						    || (type.array_length != 0
+						        && *element > std::numeric_limits<std::uint64_t>::max()
+						                          / type.array_length))
+							return std::nullopt;
+						return *element * type.array_length;
+					}
+				case Type::Kind::Error:
+				case Type::Kind::UntypedInteger:
+				case Type::Kind::Void:
+				case Type::Kind::DynamicArray:
+				case Type::Kind::Slice: return std::nullopt;
+			}
+			return std::nullopt;
+		}
+
 		const Expr* ProofSummaryExpression(const FunctionDecl& function)
 		{
 			if (!function.body || function.body->kind != Stmt::Kind::Block
@@ -340,6 +390,14 @@ namespace Rhenium
 		return type;
 	}
 
+	Type Type::DynamicArray(Type element_type)
+	{
+		Type type;
+		type.kind    = Kind::DynamicArray;
+		type.element = std::make_shared<Type>(std::move(element_type));
+		return type;
+	}
+
 	Type Type::Slice(Type element_type, bool element_const)
 	{
 		Type type;
@@ -381,6 +439,7 @@ namespace Rhenium
 			case Kind::Array:
 				return (element ? element->ToString() : "<error>") + '['
 				     + std::to_string(array_length) + ']';
+			case Kind::DynamicArray: return (element ? element->ToString() : "<error>") + "[*]";
 			case Kind::Slice:
 				return std::string(is_const ? "const " : "")
 				     + (element ? element->ToString() : "<error>") + "[]";
@@ -409,6 +468,7 @@ namespace Rhenium
 			case Kind::Array:
 				return array_length == other.array_length && element && other.element
 				    && *element == *other.element;
+			case Kind::DynamicArray: return element && other.element && *element == *other.element;
 			case Kind::Slice:
 			case Kind::Pointer:
 				return is_const == other.is_const && element && other.element
@@ -528,6 +588,68 @@ namespace Rhenium
 		return Type::Error();
 	}
 
+	Type TypeChecker::ResolveLocalType(const Stmt& statement)
+	{
+		if (!statement.array_extent)
+			return ResolveType(statement.type);
+		if (statement.type.kind != TypeSyntax::Kind::Array || !statement.type.element)
+		{
+			AddError(
+				statement.type.span,
+				"runtime-sized array extent does not describe an outermost array"
+			);
+			return Type::Error();
+		}
+
+		Type element = ResolveType(*statement.type.element);
+		if (element.kind == Type::Kind::Void || element.kind == Type::Kind::Slice
+		    || element.kind == Type::Kind::DynamicArray)
+		{
+			AddError(
+				statement.type.element->span,
+				"runtime-sized array element type must have fixed inline storage",
+				"void, slices, and another runtime-sized array cannot be inline elements"
+			);
+			return Type::Error();
+		}
+
+		auto contains_function_call = [&](const auto& self, const Expr* expression) -> bool
+		{
+			if (expression == nullptr)
+				return false;
+			if (expression->kind == Expr::Kind::Call && expression->first
+			    && expression->first->kind == Expr::Kind::Name
+			    && !IsIntegerTypeName(expression->first->text)
+			    && m_model.enums.count(expression->first->text) == 0)
+				return true;
+			if (self(self, expression->first.get()) || self(self, expression->second.get())
+			    || self(self, expression->third.get()))
+				return true;
+			for (const auto& argument: expression->arguments)
+				if (self(self, argument.get()))
+					return true;
+			return false;
+		};
+		if (contains_function_call(contains_function_call, statement.array_extent.get()))
+			AddError(
+				statement.array_extent->span,
+				"runtime array extent must be call-free",
+				"compute a function result in a scalar local before declaring the array"
+			);
+
+		ExpressionInfo extent = CheckExpression(*statement.array_extent);
+		if (!extent.type.IsConcreteInteger() || extent.type.is_signed)
+		{
+			AddError(
+				statement.array_extent->span,
+				"runtime array extent must have an unsigned integer type",
+				"got " + extent.type.ToString()
+			);
+			return Type::Error();
+		}
+		return Type::DynamicArray(std::move(element));
+	}
+
 	void TypeChecker::DeclareTopLevel(const Module& module)
 	{
 		std::unordered_set<std::string> names;
@@ -557,11 +679,11 @@ namespace Rhenium
 			if (duplicate_declarations.count(declaration.get()) != 0)
 				continue;
 			const EnumDecl& enumeration = *declaration->enumeration;
-			if (IsHostedIOReservedName(enumeration.name))
+			if (IsRuntimeReservedName(enumeration.name))
 			{
 				AddError(
 					enumeration.span,
-					"top-level name `" + enumeration.name + "` is reserved by hosted I/O"
+					"top-level name `" + enumeration.name + "` is reserved by the runtime"
 				);
 				continue;
 			}
@@ -640,11 +762,11 @@ namespace Rhenium
 			if (declaration->kind == Decl::Kind::Global && declaration->global)
 			{
 				const GlobalDecl& global = *declaration->global;
-				if (IsHostedIOReservedName(global.name))
+				if (IsRuntimeReservedName(global.name))
 				{
 					AddError(
 						global.span,
-						"top-level name `" + global.name + "` is reserved by hosted I/O"
+						"top-level name `" + global.name + "` is reserved by the runtime"
 					);
 					continue;
 				}
@@ -657,11 +779,11 @@ namespace Rhenium
 			else if (declaration->kind == Decl::Kind::Function && declaration->function)
 			{
 				const FunctionDecl& function = *declaration->function;
-				if (IsHostedIOReservedName(function.name))
+				if (IsRuntimeReservedName(function.name))
 				{
 					AddError(
 						function.span,
-						"top-level name `" + function.name + "` is reserved by hosted I/O"
+						"top-level name `" + function.name + "` is reserved by the runtime"
 					);
 					continue;
 				}
@@ -741,7 +863,13 @@ namespace Rhenium
 		for (const ParameterSymbol& parameter: m_current_function->parameters)
 		{
 			if (!m_scopes.back()
-			         .emplace(parameter.name, Variable{parameter.type, parameter.out})
+			         .emplace(
+						 parameter.name,
+						 Variable{
+							 parameter.type,
+							 parameter.out || parameter.type.kind != Type::Kind::Slice
+						 }
+					 )
 			         .second)
 			{
 				AddError(function.span, "duplicate parameter `" + parameter.name + "`");
@@ -864,7 +992,7 @@ namespace Rhenium
 				break;
 			case Stmt::Kind::Variable:
 				{
-					Type type                           = ResolveType(statement.type);
+					Type type                           = ResolveLocalType(statement);
 					m_model.statement_types[&statement] = type;
 					if (statement.is_const && !statement.expression)
 						AddError(
@@ -879,10 +1007,30 @@ namespace Rhenium
 							"local slice bindings are not available in the proved language subset",
 							"use slice parameters and pass arrays directly to slice parameters"
 						);
+					if (type.kind == Type::Kind::DynamicArray && statement.is_const)
+						AddError(
+							statement.span,
+							"runtime-sized automatic arrays must be declared with `var`"
+						);
+					if (type.kind == Type::Kind::DynamicArray && statement.expression)
+						AddError(
+							statement.expression->span,
+							"runtime-sized array initializers are not implemented",
+							"the automatic array is zero-initialized"
+						);
 					if (statement.expression)
 					{
-						ExpressionInfo value = CheckExpression(*statement.expression, &type);
-						MakeAssignable(*statement.expression, value, type, "variable initializer");
+						ExpressionInfo value = CheckExpression(
+							*statement.expression,
+							type.kind == Type::Kind::DynamicArray ? nullptr : &type
+						);
+						if (type.kind != Type::Kind::DynamicArray)
+							MakeAssignable(
+								*statement.expression,
+								value,
+								type,
+								"variable initializer"
+							);
 					}
 					if (m_scopes.empty())
 						PushScope();
@@ -919,6 +1067,12 @@ namespace Rhenium
 					{
 						AddError(statement.condition->span, "assignment target is not mutable");
 					}
+					if (target.type.kind == Type::Kind::DynamicArray)
+						AddError(
+							statement.condition->span,
+							"runtime-sized automatic arrays cannot be assigned as whole values",
+							"assign elements or pass the array as a temporary slice view"
+						);
 					const bool shift_assignment =
 						statement.operation == "<<=" || statement.operation == ">>=";
 					ExpressionInfo value = CheckExpression(
@@ -1387,6 +1541,7 @@ namespace Rhenium
 					    || (index.type.IsConcreteInteger() && index.type.is_signed))
 						AddError(expression.second->span, "index must be an unsigned integer");
 					if ((sequence.type.kind != Type::Kind::Array
+					     && sequence.type.kind != Type::Kind::DynamicArray
 					     && sequence.type.kind != Type::Kind::Slice
 					     && sequence.type.kind != Type::Kind::Pointer)
 					    || !sequence.type.element)
@@ -1589,9 +1744,11 @@ namespace Rhenium
 			const Type     byte_type  = Type::Integer(8, false, "u8");
 			const Type     slice_type = Type::Slice(byte_type, true);
 			ExpressionInfo argument   = CheckExpression(*expression.arguments.front(), &slice_type);
-			const bool     compatible_sequence =
-				(argument.type.kind == Type::Kind::Array || argument.type.kind == Type::Kind::Slice)
-				&& argument.type.element && *argument.type.element == byte_type;
+			const bool     compatible_sequence = (argument.type.kind == Type::Kind::Array
+                                              || argument.type.kind == Type::Kind::DynamicArray
+                                              || argument.type.kind == Type::Kind::Slice)
+			                              && argument.type.element
+			                              && *argument.type.element == byte_type;
 			if (!compatible_sequence)
 				MakeAssignable(
 					*expression.arguments.front(),
@@ -1633,7 +1790,8 @@ namespace Rhenium
 				continue;
 			const ParameterSymbol& parameter      = symbol.parameters[index];
 			const bool             array_to_slice = parameter.type.kind == Type::Kind::Slice
-			                         && argument.type.kind == Type::Kind::Array
+			                         && (argument.type.kind == Type::Kind::Array
+			                             || argument.type.kind == Type::Kind::DynamicArray)
 			                         && parameter.type.element && argument.type.element
 			                         && *parameter.type.element == *argument.type.element
 			                         && (parameter.type.is_const || !argument.type.is_const);
@@ -1941,6 +2099,7 @@ namespace Rhenium
 		{
 			// A precondition emits no runtime evaluation in the callee. Its own
 			// operations must nevertheless be proved defined before it is assumed.
+			DiagnoseImpossibleConditionTerms(*contract, facts);
 			ProveExpression(*contract, facts);
 			RefineTrue(*contract, facts);
 		}
@@ -1949,11 +2108,15 @@ namespace Rhenium
 		m_jump_facts = facts;
 		if (symbol != m_model->functions.end())
 		{
+			std::vector<std::string_view> written_names;
+			CollectAssignedNames(function.body.get(), written_names, *m_model);
 			std::vector<std::string_view> writable_parameters;
 			for (const ParameterSymbol& parameter: symbol->second.parameters)
-				if (parameter.out)
+				if (parameter.out
+				    || std::find(written_names.begin(), written_names.end(), parameter.name)
+				           != written_names.end())
 					writable_parameters.push_back(parameter.name);
-			ForgetAssigned(m_jump_facts, writable_parameters);
+			ForgetAssigned(m_jump_facts, writable_parameters.data(), writable_parameters.size());
 		}
 		if (function.body)
 			ProveStatement(*function.body, facts);
@@ -1988,6 +2151,39 @@ namespace Rhenium
 					break;
 				}
 			case Stmt::Kind::Variable:
+				if (statement.array_extent)
+				{
+					ProveExpression(*statement.array_extent, facts);
+					const Interval extent = Evaluate(*statement.array_extent, facts);
+					facts.length_intervals[statement.name] = extent;
+					const std::string extent_path = ExpressionPath(*statement.array_extent);
+					if (!extent_path.empty() && facts.intervals.count(extent_path) != 0)
+						facts.length_sources[statement.name] = extent_path;
+					if (statement.array_extent->kind == Expr::Kind::Binary
+					    && statement.array_extent->text == "+" && statement.array_extent->first
+					    && statement.array_extent->second)
+					{
+						const std::string base  = ExpressionPath(*statement.array_extent->first);
+						const Interval addition = Evaluate(*statement.array_extent->second, facts);
+						if (!base.empty() && addition.known && addition.lower > 0)
+							facts.less_than_length[base] = statement.name;
+					}
+					const auto type = m_model->statement_types.find(&statement);
+					const auto element_size =
+						type != m_model->statement_types.end() && type->second.element
+							? AutomaticElementSizeUpperBound(*type->second.element)
+							: std::nullopt;
+					if (!extent.known || !element_size
+					    || (*element_size != 0
+					        && extent.upper
+					               > std::numeric_limits<std::uint64_t>::max() / *element_size))
+						Obligation(
+							statement.array_extent->span,
+							"cannot establish that runtime array allocation size fits usize",
+							"bound the extent so extent * element storage size is at most "
+							"usize.max"
+						);
+				}
 				if (statement.expression)
 				{
 					ProveExpression(*statement.expression, facts);
@@ -2004,6 +2200,11 @@ namespace Rhenium
 					const auto        relation    = facts.less_than_length.find(source_path);
 					if (relation != facts.less_than_length.end())
 						facts.less_than_length[statement.name] = relation->second;
+					if (!source_path.empty())
+					{
+						facts.less_equal.emplace_back(statement.name, source_path);
+						facts.less_equal.emplace_back(source_path, statement.name);
+					}
 				}
 				else
 					facts.intervals.erase(statement.name);
@@ -2050,14 +2251,18 @@ namespace Rhenium
 					const bool     shift_count_valid =
 						operation != "<<"
 						|| (target && amount.known && amount.upper < target->type.bit_width);
+					const bool relation_proves_subtraction =
+						operation == "-" && target && target->type.IsUnsignedInteger()
+						&& ProvesLessEqual(*statement.expression, *statement.condition, facts);
 					if (shift_count_valid
 					    && (!target || !target->type.IsConcreteInteger()
-					        || !NonnegativeBinaryResultFits(
-								operation,
-								target->type,
-								Evaluate(*statement.condition, facts),
-								Evaluate(*statement.expression, facts)
-							)))
+					        || (!relation_proves_subtraction
+					            && !NonnegativeBinaryResultFits(
+									operation,
+									target->type,
+									Evaluate(*statement.condition, facts),
+									Evaluate(*statement.expression, facts)
+								))))
 						Obligation(
 							statement.span,
 							"cannot establish that `" + statement.operation + "` does not overflow",
@@ -2085,74 +2290,81 @@ namespace Rhenium
 				if (statement.condition && statement.condition->kind == Expr::Kind::Name
 				    && statement.expression)
 				{
-					const std::string& name = statement.condition->text;
-					for (auto relation = facts.less_than_length.begin();
-					     relation != facts.less_than_length.end();)
+					const std::string& name          = statement.condition->text;
+					const Interval     right         = Evaluate(*statement.expression, facts);
+					const bool         right_nonzero = IsKnownNonzero(*statement.expression, facts);
+					const auto         old           = facts.intervals.find(name);
+					Interval           next          = Interval::Unknown();
+					if (statement.operation != "=" && old != facts.intervals.end()
+					    && old->second.known && right.known)
 					{
-						const bool depends_on_name = relation->first == name
-						                          || relation->first.rfind(name + ".", 0) == 0
-						                          || relation->first.rfind(name + "+", 0) == 0
-						                          || relation->first.rfind(name + "-", 0) == 0;
-						if (depends_on_name)
-							relation = facts.less_than_length.erase(relation);
-						else
-							++relation;
+						if (statement.operation == "+="
+						    && std::numeric_limits<std::uint64_t>::max() - old->second.upper
+						           >= right.upper)
+							next = Interval{
+								true,
+								old->second.lower + right.lower,
+								old->second.upper + right.upper
+							};
+						else if (statement.operation == "-=" && old->second.lower >= right.upper)
+							next = Interval{
+								true,
+								old->second.lower - right.upper,
+								old->second.upper - right.lower
+							};
+						else if (statement.operation == "*="
+						         && (right.upper == 0
+						             || old->second.upper
+						                    <= std::numeric_limits<std::uint64_t>::max()
+						                           / right.upper))
+							next = Interval{
+								true,
+								old->second.lower * right.lower,
+								old->second.upper * right.upper
+							};
 					}
-					const Interval right         = Evaluate(*statement.expression, facts);
-					const bool     right_nonzero = IsKnownNonzero(*statement.expression, facts);
-					const auto     old_nonzero =
-						std::find(facts.nonzero.begin(), facts.nonzero.end(), name);
-					if (old_nonzero != facts.nonzero.end())
-						facts.nonzero.erase(old_nonzero);
+					const ExpressionInfo* target = m_model->Get(statement.condition.get());
+					if (next.known && target
+					    && (target->type.IsConcreteInteger()
+					        || target->type.kind == Type::Kind::Enum)
+					    && !FitsPositiveBits(next.upper, PositiveValueBits(target->type)))
+						next = Interval::Unknown();
+					std::string                                      preserved_length_bound;
+					std::vector<std::pair<std::string, std::string>> preserved_relations;
+					if (statement.operation == "-=" && target && target->type.IsUnsignedInteger())
+					{
+						if (const auto relation = facts.less_than_length.find(name);
+						    relation != facts.less_than_length.end())
+							preserved_length_bound = relation->second;
+						for (const auto& relation: facts.less_equal)
+							if (relation.first == name)
+								preserved_relations.push_back(relation);
+					}
+
+					const std::string_view assigned[]{name};
+					ForgetAssigned(facts, assigned, 1);
 					if (statement.operation == "=")
 					{
 						facts.intervals[name] = right;
 						if (right_nonzero)
 							facts.nonzero.push_back(name);
-					}
-					else
-					{
-						const auto old  = facts.intervals.find(name);
-						Interval   next = Interval::Unknown();
-						if (old != facts.intervals.end() && old->second.known && right.known)
+						const std::string source_path = ExpressionPath(*statement.expression);
+						const bool source_uses_assigned_name = PathDependsOn(source_path, name);
+						if (!source_path.empty() && !source_uses_assigned_name)
 						{
-							if (statement.operation == "+="
-							    && std::numeric_limits<std::uint64_t>::max() - old->second.upper
-							           >= right.upper)
-								next = Interval{
-									true,
-									old->second.lower + right.lower,
-									old->second.upper + right.upper
-								};
-							else if (statement.operation == "-="
-							         && old->second.lower >= right.upper)
-								next = Interval{
-									true,
-									old->second.lower - right.upper,
-									old->second.upper - right.lower
-								};
-							else if (statement.operation == "*="
-							         && (right.upper == 0
-							             || old->second.upper
-							                    <= std::numeric_limits<std::uint64_t>::max()
-							                           / right.upper))
-								next = Interval{
-									true,
-									old->second.lower * right.lower,
-									old->second.upper * right.upper
-								};
+							facts.less_equal.emplace_back(name, source_path);
+							facts.less_equal.emplace_back(source_path, name);
 						}
-						const ExpressionInfo* target = m_model->Get(statement.condition.get());
-						if (next.known && target
-						    && (target->type.IsConcreteInteger()
-						        || target->type.kind == Type::Kind::Enum)
-						    && !FitsPositiveBits(next.upper, PositiveValueBits(target->type)))
-							next = Interval::Unknown();
-						if (next.known)
-							facts.intervals[name] = next;
-						else
-							facts.intervals.erase(name);
 					}
+					else if (next.known)
+						facts.intervals[name] = next;
+					if (!preserved_length_bound.empty())
+						facts.less_than_length[name] = std::move(preserved_length_bound);
+					facts.less_equal.insert(
+						facts.less_equal.end(),
+						preserved_relations.begin(),
+						preserved_relations.end()
+					);
 				}
 				break;
 			case Stmt::Kind::Return:
@@ -2161,6 +2373,7 @@ namespace Rhenium
 				break;
 			case Stmt::Kind::If:
 				{
+					DiagnoseImpossibleConditionTerms(*statement.condition, facts);
 					ProveExpression(*statement.condition, facts);
 					Facts then_facts = facts;
 					RefineTrue(*statement.condition, then_facts);
@@ -2212,6 +2425,19 @@ namespace Rhenium
 						else
 							++iterator;
 					}
+					for (auto relation = facts.less_equal.begin();
+					     relation != facts.less_equal.end();)
+					{
+						if (std::find(
+								else_facts.less_equal.begin(),
+								else_facts.less_equal.end(),
+								*relation
+							)
+						    == else_facts.less_equal.end())
+							relation = facts.less_equal.erase(relation);
+						else
+							++relation;
+					}
 					for (auto& [path, minimum]: facts.minimum_lengths)
 					{
 						const auto right = else_facts.minimum_lengths.find(path);
@@ -2235,6 +2461,16 @@ namespace Rhenium
 							++iterator;
 						}
 					}
+					for (auto iterator = facts.length_sources.begin();
+					     iterator != facts.length_sources.end();)
+					{
+						const auto right = else_facts.length_sources.find(iterator->first);
+						if (right == else_facts.length_sources.end()
+						    || right->second != iterator->second)
+							iterator = facts.length_sources.erase(iterator);
+						else
+							++iterator;
+					}
 					for (auto nonzero = facts.nonzero.begin(); nonzero != facts.nonzero.end();)
 					{
 						if (std::find(
@@ -2251,6 +2487,7 @@ namespace Rhenium
 				}
 			case Stmt::Kind::While:
 				{
+					DiagnoseImpossibleConditionTerms(*statement.condition, facts);
 					if (statement.invariant && !ProveCondition(*statement.invariant, facts))
 						Obligation(
 							statement.invariant->span,
@@ -2261,7 +2498,7 @@ namespace Rhenium
 					CollectWrittenNames(statement.condition.get(), *m_model, assigned);
 					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
 					Facts      body_facts = facts;
-					ForgetAssigned(body_facts, assigned);
+					ForgetAssigned(body_facts, assigned.data(), assigned.size());
 					if (statement.invariant)
 						RefineTrue(*statement.invariant, body_facts);
 					// The condition is evaluated at every loop header, not only with
@@ -2279,7 +2516,7 @@ namespace Rhenium
 							statement.invariant->span,
 							"cannot establish loop invariant on the back edge"
 						);
-					ForgetAssigned(facts, assigned);
+					ForgetAssigned(facts, assigned.data(), assigned.size());
 					if (statement.invariant)
 						RefineTrue(*statement.invariant, facts);
 					if (!has_break)
@@ -2292,7 +2529,7 @@ namespace Rhenium
 					std::vector<std::string_view> assigned;
 					CollectAssignedNames(statement.then_branch.get(), assigned, *m_model);
 					Facts body_facts = facts;
-					ForgetAssigned(body_facts, assigned);
+					ForgetAssigned(body_facts, assigned.data(), assigned.size());
 					const auto info = m_model->Get(statement.expression.get());
 					if (info && info->type.element && info->type.element->IsUnsignedInteger()
 					    && info->type.element->bit_width <= 64)
@@ -2302,7 +2539,7 @@ namespace Rhenium
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
 					m_loop_invariants.pop_back();
-					ForgetAssigned(facts, assigned);
+					ForgetAssigned(facts, assigned.data(), assigned.size());
 					break;
 				}
 			case Stmt::Kind::Match:
@@ -2374,6 +2611,60 @@ namespace Rhenium
 		}
 	}
 
+	void Prover::DiagnoseImpossibleConditionTerms(const Expr& condition, const Facts& facts)
+	{
+		if (condition.kind == Expr::Kind::Binary && condition.first && condition.second
+		    && (condition.text == "&&" || condition.text == "||"))
+		{
+			DiagnoseImpossibleConditionTerms(*condition.first, facts);
+			const Interval left = Evaluate(*condition.first, facts);
+			if (left.known && left.lower == left.upper)
+			{
+				const bool left_is_true = left.lower != 0;
+				if ((condition.text == "&&" && !left_is_true)
+				    || (condition.text == "||" && left_is_true))
+					return;
+			}
+
+			Facts right_facts = facts;
+			if (condition.text == "&&")
+				RefineTrue(*condition.first, right_facts);
+			else
+				RefineFalse(*condition.first, right_facts);
+			DiagnoseImpossibleConditionTerms(*condition.second, right_facts);
+			return;
+		}
+
+		if (condition.kind == Expr::Kind::Unary && condition.text == "!" && condition.first)
+			DiagnoseImpossibleConditionTerms(*condition.first, facts);
+
+		const Interval value = Evaluate(condition, facts);
+		if (!value.known || value.lower != 0 || value.upper != 0)
+			return;
+
+		std::string detail =
+			"this term cannot be true for any value allowed by the types and reaching "
+			"control-flow facts";
+		if (condition.kind == Expr::Kind::Binary && condition.first && condition.second
+		    && IsComparison(condition.text))
+		{
+			const Interval left     = Evaluate(*condition.first, facts);
+			const Interval right    = Evaluate(*condition.second, facts);
+			auto           describe = [](const Interval& interval)
+			{
+				if (!interval.known)
+					return std::string("unknown");
+				if (interval.lower == interval.upper)
+					return std::string("exactly ") + std::to_string(interval.lower);
+				return std::to_string(interval.lower) + ".." + std::to_string(interval.upper);
+			};
+			if (left.known && right.known)
+				detail = "left operand range is " + describe(left) + "; right operand range is "
+				       + describe(right) + "; therefore the comparison cannot be true";
+		}
+		Obligation(condition.span, "condition term is provably always false", detail);
+	}
+
 	void Prover::ProveExpression(const Expr& expression, Facts& facts)
 	{
 		if (expression.kind == Expr::Kind::Binary && expression.first && expression.second
@@ -2388,12 +2679,13 @@ namespace Rhenium
 			ProveExpression(*expression.second, right_facts);
 			std::vector<std::string_view> written;
 			CollectWrittenNames(expression.second.get(), *m_model, written);
-			ForgetAssigned(facts, written);
+			ForgetAssigned(facts, written.data(), written.size());
 			return;
 		}
 		if (expression.kind == Expr::Kind::Conditional && expression.first && expression.second
 		    && expression.third)
 		{
+			DiagnoseImpossibleConditionTerms(*expression.first, facts);
 			ProveExpression(*expression.first, facts);
 			Facts then_facts = facts;
 			RefineTrue(*expression.first, then_facts);
@@ -2404,7 +2696,7 @@ namespace Rhenium
 			std::vector<std::string_view> written;
 			CollectWrittenNames(expression.second.get(), *m_model, written);
 			CollectWrittenNames(expression.third.get(), *m_model, written);
-			ForgetAssigned(facts, written);
+			ForgetAssigned(facts, written.data(), written.size());
 			return;
 		}
 		if (expression.first)
@@ -2546,7 +2838,7 @@ namespace Rhenium
 					    && expression.arguments[index]->kind == Expr::Kind::Name)
 						written_arguments.push_back(expression.arguments[index]->text);
 				}
-				ForgetAssigned(facts, written_arguments);
+				ForgetAssigned(facts, written_arguments.data(), written_arguments.size());
 			}
 		}
 	}
@@ -2566,12 +2858,102 @@ namespace Rhenium
 			if (!amount.known || amount.upper >= info->type.bit_width)
 				return true;
 		}
+		if (expression.text == "-" && info->type.IsUnsignedInteger()
+		    && ProvesLessEqual(*expression.second, *expression.first, facts))
+			return true;
 		return NonnegativeBinaryResultFits(
 			expression.text,
 			info->type,
 			Evaluate(*expression.first, facts),
 			Evaluate(*expression.second, facts)
 		);
+	}
+
+	bool Prover::ProvesLessEqual(const Expr& left, const Expr& right, const Facts& facts) const
+	{
+		const Interval left_value  = Evaluate(left, facts);
+		const Interval right_value = Evaluate(right, facts);
+		if (left_value.known && right_value.known && left_value.upper <= right_value.lower)
+			return true;
+
+		const std::string left_path  = ExpressionPath(left);
+		const std::string right_path = ExpressionPath(right);
+		return ProvesPathLessEqual(left_path, right_path, facts);
+	}
+
+	bool Prover::ProvesPathLessEqual(
+		std::string_view left,
+		std::string_view right,
+		const Facts&     facts
+	) const
+	{
+		if (left.empty() || right.empty())
+			return false;
+
+		struct AffinePath
+		{
+			std::string_view base;
+			int              sign   = 0;
+			std::uint64_t    offset = 0;
+		};
+		auto split_offset = [](std::string_view path)
+		{
+			AffinePath        result{path, 0, 0};
+			const std::size_t operation = path.find_last_of("+-");
+			if (operation == std::string_view::npos || operation == 0
+			    || operation + 1 == path.size())
+				return result;
+			std::uint64_t offset = 0;
+			for (std::size_t index = operation + 1; index < path.size(); ++index)
+			{
+				const char digit = path[index];
+				if (digit < '0' || digit > '9'
+				    || offset > (std::numeric_limits<std::uint64_t>::max()
+				                 - static_cast<std::uint64_t>(digit - '0'))
+				                    / 10)
+					return result;
+				offset = offset * 10 + static_cast<std::uint64_t>(digit - '0');
+			}
+			result.base   = path.substr(0, operation);
+			result.sign   = offset == 0 ? 0 : path[operation] == '+' ? 1 : -1;
+			result.offset = offset;
+			return result;
+		};
+		auto same_base_less_equal =
+			[&](std::string_view candidate_left, std::string_view candidate_right)
+		{
+			const AffinePath lhs = split_offset(candidate_left);
+			const AffinePath rhs = split_offset(candidate_right);
+			if (lhs.base != rhs.base)
+				return false;
+			if (lhs.sign < rhs.sign)
+				return true;
+			if (lhs.sign > rhs.sign)
+				return false;
+			if (lhs.sign < 0)
+				return lhs.offset >= rhs.offset;
+			return lhs.offset <= rhs.offset;
+		};
+
+		std::vector<std::string_view> pending{left};
+		std::vector<std::string_view> visited;
+		while (!pending.empty())
+		{
+			const std::string_view current = pending.back();
+			pending.pop_back();
+			if (same_base_less_equal(current, right))
+				return true;
+			if (std::find(visited.begin(), visited.end(), current) != visited.end())
+				continue;
+			visited.push_back(current);
+			for (const auto& [relation_left, relation_right]: facts.less_equal)
+			{
+				if (!same_base_less_equal(current, relation_left))
+					continue;
+				pending.push_back(relation_right);
+			}
+		}
+		return false;
 	}
 
 	bool Prover::ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const
@@ -2690,10 +3072,7 @@ namespace Rhenium
 		}
 		if (expression.kind == Expr::Kind::Member && expression.text == "len" && expression.first)
 		{
-			const std::string path  = ExpressionPath(*expression.first);
-			const auto        found = facts.length_intervals.find(path);
-			if (found != facts.length_intervals.end())
-				return found->second;
+			return EvaluateLength(ExpressionPath(*expression.first), facts);
 		}
 		if (expression.kind == Expr::Kind::Call && expression.first
 		    && expression.first->kind == Expr::Kind::Name)
@@ -2884,9 +3263,9 @@ namespace Rhenium
 				const ExpressionInfo* actual_info = m_model->Get(&actual);
 				if (actual_info && actual_info->type.kind == Type::Kind::Array)
 					return Interval::Exact(actual_info->type.array_length);
-				const auto length = facts.length_intervals.find(ExpressionPath(actual));
-				if (length != facts.length_intervals.end())
-					return length->second;
+				const Interval length = EvaluateLength(ExpressionPath(actual), facts);
+				if (length.known)
+					return length;
 			}
 			return Interval::Unknown();
 		}
@@ -3068,6 +3447,26 @@ namespace Rhenium
 
 		const Interval    right_value  = Evaluate(*right, facts);
 		const std::string refined_path = ExpressionPath(*left);
+		const std::string right_path   = ExpressionPath(*right);
+		auto              record_less_equal =
+			[&](const std::string& relation_left, const std::string& relation_right)
+		{
+			if (relation_left.empty() || relation_right.empty())
+				return;
+			const std::pair<std::string, std::string> relation{relation_left, relation_right};
+			if (std::find(facts.less_equal.begin(), facts.less_equal.end(), relation)
+			    == facts.less_equal.end())
+				facts.less_equal.push_back(relation);
+		};
+		if (operation == "<" || operation == "<=")
+			record_less_equal(refined_path, right_path);
+		else if (operation == ">" || operation == ">=")
+			record_less_equal(right_path, refined_path);
+		else if (operation == "==")
+		{
+			record_less_equal(refined_path, right_path);
+			record_less_equal(right_path, refined_path);
+		}
 		if (!refined_path.empty() && right_value.known && right_value.lower == 0
 		    && right_value.upper == 0)
 		{
@@ -3188,28 +3587,31 @@ namespace Rhenium
 		}
 	}
 
-	void Prover::ForgetAssigned(Facts& facts, const std::vector<std::string_view>& names) const
+	void Prover::ForgetAssigned(
+		Facts&                  facts,
+		const std::string_view* names,
+		std::size_t             name_count
+	) const
 	{
 		auto depends_on = [&](const std::string& path)
 		{
-			for (const std::string_view name: names)
+			for (std::size_t index = 0; index < name_count; ++index)
 			{
-				if (path == name
-				    || (path.size() > name.size() && path.compare(0, name.size(), name) == 0
-				        && (path[name.size()] == '.' || path[name.size()] == '+'
-				            || path[name.size()] == '-')))
+				const std::string_view name = names[index];
+				if (PathDependsOn(path, name))
 					return true;
 			}
 			return false;
 		};
 
-		for (const std::string_view name: names)
+		for (std::size_t index = 0; index < name_count; ++index)
 		{
-			const auto interval = std::find_if(
-				facts.intervals.begin(),
-				facts.intervals.end(),
-				[name](const auto& entry) { return entry.first == name; }
-			);
+			const std::string_view name     = names[index];
+			const auto             interval = std::find_if(
+                facts.intervals.begin(),
+                facts.intervals.end(),
+                [name](const auto& entry) { return entry.first == name; }
+            );
 			if (interval != facts.intervals.end())
 				facts.intervals.erase(interval);
 		}
@@ -3218,6 +3620,13 @@ namespace Rhenium
 		{
 			if (depends_on(relation->first) || depends_on(relation->second))
 				relation = facts.less_than_length.erase(relation);
+			else
+				++relation;
+		}
+		for (auto relation = facts.less_equal.begin(); relation != facts.less_equal.end();)
+		{
+			if (depends_on(relation->first) || depends_on(relation->second))
+				relation = facts.less_equal.erase(relation);
 			else
 				++relation;
 		}
@@ -3234,6 +3643,13 @@ namespace Rhenium
 				length = facts.length_intervals.erase(length);
 			else
 				++length;
+		}
+		for (auto source = facts.length_sources.begin(); source != facts.length_sources.end();)
+		{
+			if (depends_on(source->first) || depends_on(source->second))
+				source = facts.length_sources.erase(source);
+			else
+				++source;
 		}
 		for (auto nonzero = facts.nonzero.begin(); nonzero != facts.nonzero.end();)
 		{
@@ -3265,6 +3681,20 @@ namespace Rhenium
 			    && IsKnownNonzero(*condition.first, facts))
 				return true;
 		}
+		if (!callee && !call && condition.kind == Expr::Kind::Binary && condition.first
+		    && condition.second)
+		{
+			if (condition.text == "<="
+			    && ProvesLessEqual(*condition.first, *condition.second, facts))
+				return true;
+			if (condition.text == ">="
+			    && ProvesLessEqual(*condition.second, *condition.first, facts))
+				return true;
+			if (condition.text == "=="
+			    && ProvesLessEqual(*condition.first, *condition.second, facts)
+			    && ProvesLessEqual(*condition.second, *condition.first, facts))
+				return true;
+		}
 		if (callee && call)
 		{
 			const Interval value = EvaluateContract(condition, facts, *callee, *call);
@@ -3293,40 +3723,39 @@ namespace Rhenium
 			const auto relation = facts.less_than_length.find(index_path);
 			if (relation != facts.less_than_length.end() && relation->second == sequence_path)
 				return true;
-			auto split_offset = [](const std::string& path)
-			{
-				std::pair<std::string, std::uint64_t> result{path, 0};
-				const std::size_t                     plus = path.find_last_of('+');
-				if (plus == std::string::npos || plus + 1 == path.size())
-					return result;
-				try
-				{
-					result.first  = path.substr(0, plus);
-					result.second = std::stoull(path.substr(plus + 1));
-				}
-				catch (...)
-				{
-					result = {path, 0};
-				}
-				return result;
-			};
-			const auto requested = split_offset(index_path);
 			for (const auto& [bounded_path, length_path]: facts.less_than_length)
 			{
 				if (length_path != sequence_path)
 					continue;
-				const auto bounded = split_offset(bounded_path);
-				if (bounded.first == requested.first && bounded.second >= requested.second)
+				if (ProvesPathLessEqual(index_path, bounded_path, facts))
 					return true;
 			}
 		}
-		const auto length = facts.length_intervals.find(sequence_path);
-		if (index.known && length != facts.length_intervals.end() && length->second.known
-		    && index.upper < length->second.lower)
+		const Interval length = EvaluateLength(sequence_path, facts);
+		if (index.known && length.known && index.upper < length.lower)
 			return true;
 		const auto minimum = facts.minimum_lengths.find(sequence_path);
 		return index.known && minimum != facts.minimum_lengths.end()
 		    && index.upper < minimum->second;
+	}
+
+	Interval Prover::EvaluateLength(const std::string& path, const Facts& facts) const
+	{
+		Interval result = Interval::Unknown();
+		if (const auto length = facts.length_intervals.find(path);
+		    length != facts.length_intervals.end())
+			result = length->second;
+		if (const auto source = facts.length_sources.find(path);
+		    source != facts.length_sources.end())
+			if (const auto value = facts.intervals.find(source->second);
+			    value != facts.intervals.end() && value->second.known)
+			{
+				if (!result.known)
+					return value->second;
+				result.lower = std::max(result.lower, value->second.lower);
+				result.upper = std::min(result.upper, value->second.upper);
+			}
+		return result;
 	}
 
 	std::string Prover::ExpressionPath(const Expr& expression) const

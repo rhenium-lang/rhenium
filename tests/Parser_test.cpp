@@ -252,6 +252,70 @@ i32 good() { return 0i32; }
 		Parsed parsed =
 			Parse("extern void use(u8[999999999999999999999999999999999999999999] value);");
 		ASSERT_TRUE(HasErrors(parsed.result.diagnostics));
-		EXPECT_NE(parsed.result.diagnostics.front().message.find("too large"), std::string::npos);
+		EXPECT_NE(
+			parsed.result.diagnostics.front().message.find("array length"),
+			std::string::npos
+		);
+		EXPECT_NE(parsed.result.diagnostics.front().detail.find("64-bit"), std::string::npos);
+	}
+
+	TEST(RheniumParser, DecodesFixedArrayLengthsWithTheSharedLiteralRules)
+	{
+		Parsed parsed = Parse(R"rhn(
+void arrays() {
+    var u8[0x10] hexadecimal;
+    var u8[0b100] binary;
+    var u8[1_024] separated;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const auto& statements = parsed.result.module->declarations[0]->function->body->statements;
+		ASSERT_EQ(statements.size(), 3u);
+		EXPECT_EQ(statements[0]->type.array_length, 16u);
+		EXPECT_EQ(statements[1]->type.array_length, 4u);
+		EXPECT_EQ(statements[2]->type.array_length, 1024u);
+	}
+
+	TEST(RheniumParser, KeepsRuntimeArrayExtentAsAnAstExpression)
+	{
+		Parsed parsed = Parse(R"rhn(
+u32 allocate(u32 count) {
+    var u32[count + 1u32] values;
+    return values.len == usize(count + 1u32) ? count : 0u32;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Stmt& declaration =
+			*parsed.result.module->declarations[0]->function->body->statements[0];
+		ASSERT_EQ(declaration.kind, Stmt::Kind::Variable);
+		ASSERT_NE(declaration.array_extent, nullptr);
+		EXPECT_EQ(declaration.array_extent->kind, Expr::Kind::Binary);
+		EXPECT_EQ(declaration.array_extent->text, "+");
+		ASSERT_NE(declaration.array_extent->first, nullptr);
+		EXPECT_EQ(declaration.array_extent->first->text, "count");
+		ASSERT_EQ(declaration.type.kind, TypeSyntax::Kind::Array);
+		ASSERT_NE(declaration.type.element, nullptr);
+		EXPECT_EQ(declaration.type.element->name, "u32");
+	}
+
+	TEST(RheniumParser, RestrictsRuntimeExtentsToTheOutermostLocalArrayDimension)
+	{
+		Parsed parameter = Parse("extern void bad(u32[count] values);");
+		ASSERT_TRUE(HasErrors(parameter.result.diagnostics));
+		EXPECT_NE(
+			parameter.result.diagnostics.front().message.find("only for local automatic variables"),
+			std::string::npos
+		);
+
+		Parsed inner = Parse(R"rhn(
+void bad(u32 count) {
+    var u32[count][4] values;
+}
+)rhn");
+		ASSERT_TRUE(HasErrors(inner.result.diagnostics));
+		EXPECT_NE(
+			inner.result.diagnostics.front().message.find("outermost type suffix"),
+			std::string::npos
+		);
 	}
 }  // namespace

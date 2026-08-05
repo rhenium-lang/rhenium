@@ -31,7 +31,10 @@ The prover consumes the typed AST. Its abstract state currently tracks:
 - exact constants from literals and enum cases;
 - declared unsigned-width domains, so `u6` proves an index into `T[64]`;
 - `index < slice.len` relations;
+- transitive scalar `left <= right` relations, including small constant
+  offsets such as `cursor - 1 <= cursor`;
 - minimum known lengths;
+- captured intervals and source relations for runtime-sized array lengths;
 - nonzero scalar-path facts;
 - facts introduced by contracts and control-flow conditions;
 - basic arithmetic interval propagation.
@@ -125,8 +128,42 @@ if (position >= input.len) {
 return input[position];
 ```
 
+A boolean term that is provably always false at the point where a control
+condition evaluates is an error. The check follows `&&`, `||`, and `!`, respects
+short-circuit reachability, and underlines the exact impossible term rather than
+the enclosing condition. For example, `value < 0` is rejected when `value` has
+type `u32`; its declared range begins at zero. Contradictions with facts from an
+enclosing branch are rejected in the same way.
+
 The prover has no special fact-introduction statement. Runtime facts arise from
 the same branches that govern execution.
+
+The same relational state proves unsigned subtraction after an early exit:
+
+```rhenium
+if (k > n) {
+    return 0u32;
+}
+const u32 remaining = n - k;
+```
+
+The reaching edge says `k <= n`, so no separate proof-only branch is needed.
+Assignments invalidate every relation that depends on the assigned value.
+
+## Runtime-sized automatic arrays
+
+A declaration such as `var u32[count] values;` contributes a captured length
+fact. The extent expression is proved before allocation, including overflow,
+division, conversion, indexing, and called-contract obligations inside it. The
+extent must also satisfy the allocation-size obligation
+`extent * sizeof(element) <= usize.max`.
+
+The extent is evaluated once. If `count` is later assigned, its live scalar
+facts no longer describe `values.len`; the captured interval remains. For
+`var u8[count + 1u32] values`, the prover derives `count < values.len`
+directly from the extent expression, so `values[count]` needs no communicating
+guard. Runtime arrays are noncopyable owners, and only a temporary slice view
+may cross a call.
 
 ## Loops
 
@@ -165,12 +202,12 @@ block per label, so forward and backward jumps share the same control-flow
 representation.
 
 The current AST prover treats every label referenced by a `goto` as an
-alternate-entry join. It restores immutable parameter domains and function
-entry contracts, but discards local and mutable path facts. That intentionally
-trades precision for soundness until the verification IR supplies SSA values
-and fixed-point joins for arbitrary label predecessors. In particular, a
-backward `goto` cannot carry a stale local index proof into the next pass
-through a label.
+alternate-entry join. It restores entry domains and contracts for parameters
+that are never assigned in the function, but discards local facts and facts for
+assigned parameters. That intentionally trades precision for soundness until
+the verification IR supplies SSA values and fixed-point joins for arbitrary
+label predecessors. In particular, a backward `goto` cannot carry a stale
+local index proof into the next pass through a label.
 
 ## Strictness
 

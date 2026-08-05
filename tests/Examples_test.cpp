@@ -111,6 +111,7 @@ namespace
             {"fnv1a.rhn", 0},
             {"base64_codec.rhn", 0, base64_stdout, base64_stderr},
             {"parse_decimal.rhn", 255},
+            {"n_choose_k.rhn", 0},
         };
 
 		std::size_t contract_count = 0;

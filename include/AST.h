@@ -102,6 +102,7 @@ namespace Rhenium
 		std::string                        operation;
 		TypeSyntax                         type;
 		bool                               is_const = false;
+		std::unique_ptr<Expr>              array_extent;
 		std::unique_ptr<Expr>              expression;
 		std::unique_ptr<Expr>              condition;
 		std::unique_ptr<Expr>              invariant;

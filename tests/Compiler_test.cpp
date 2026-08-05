@@ -406,6 +406,99 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
+	TEST(RheniumCompiler, RuntimeSizedArraysCompileRunAndCleanUpAcrossControlFlow)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "automatic_arrays.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+u8 cleanup_paths(usize count, u8 mode)
+requires count > 0usize
+{
+    {
+        var u8[count] nested;
+        nested[0usize] = 1u8;
+    }
+    while (true) {
+        var u8[count] looped;
+        looped[0usize] = 2u8;
+        if (mode == 1u8) {
+            mode = 0u8;
+            continue;
+        }
+        if (mode == 2u8) { return looped[0usize]; }
+        break;
+    }
+retry:
+    var u8[count] jumped;
+    jumped[0usize] = 7u8;
+    if (mode == 3u8) {
+        mode = 0u8;
+        goto retry;
+    }
+    return jumped[0usize];
+}
+
+u8 all_zero(usize count) {
+    var u8[count] values;
+    for (u8 value in values) {
+        if (value != 0u8) { return 1u8; }
+    }
+    return 0u8;
+}
+
+i32 main() {
+    if (all_zero(4096usize) != 0u8) { return 1i32; }
+    return i32(cleanup_paths(1048576usize, 3u8));
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
+																	  << diagnostic.detail;
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_NE(result.llvm_ir.find("call ptr @calloc"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("call void @free"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 7);
+		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, RuntimeOuterDimensionPreservesPostfixArrayLayout)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "runtime_matrix.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+u8 matrix_value(usize rows)
+requires rows > 0usize
+requires rows <= 4611686018427387903usize
+{
+    var u8[4][rows] matrix;
+    matrix[0usize][3usize] = 11u8;
+    return matrix[0usize][3usize];
+}
+
+i32 main() {
+    return i32(matrix_value(1024usize));
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
+																	  << diagnostic.detail;
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_NE(result.llvm_ir.find("call ptr @calloc(i64"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("getelementptr [4 x i8]"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 11);
+		std::remove(output.c_str());
+	}
+
 	TEST(RheniumCompiler, EmitsAnAArch64ObjectWithoutUsingTheHostTargetInitializer)
 	{
 		const std::string object = TemporaryPath();

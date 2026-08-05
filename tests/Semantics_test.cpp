@@ -101,6 +101,9 @@ const u8 write = 0u8;
 enum eprint: u8 { value }
 )rhn");
 		EXPECT_TRUE(HasErrors(enumeration.semantics.diagnostics));
+
+		CheckedSource allocator = Check("void calloc() {}");
+		EXPECT_TRUE(HasErrors(allocator.semantics.diagnostics));
 	}
 
 	TEST(RheniumSemantics, ChecksLookupTableRangesAndDefaults)
@@ -468,6 +471,60 @@ u8 at(const u8[] input, usize position) {
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 	}
 
+	TEST(RheniumSemantics, RejectsAnImpossibleUnsignedConditionTerm)
+	{
+		const std::string source  = R"rhn(
+u32 classify(u32 n, u32 k) {
+    if (k < 0 || k > n) {
+        return 0u32;
+    }
+    return 1u32;
+}
+)rhn";
+		CheckedSource     checked = Check(source);
+		ASSERT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		ASSERT_EQ(checked.semantics.diagnostics.size(), 1u);
+		const Diagnostic& diagnostic = checked.semantics.diagnostics.front();
+		EXPECT_EQ(diagnostic.phase, DiagnosticPhase::Prover);
+		EXPECT_EQ(diagnostic.message, "condition term is provably always false");
+		EXPECT_NE(diagnostic.detail.find("0..4294967295"), std::string::npos);
+		EXPECT_NE(diagnostic.detail.find("exactly 0"), std::string::npos);
+		const std::size_t begin = source.find("k < 0");
+		ASSERT_NE(begin, std::string::npos);
+		EXPECT_EQ(diagnostic.span.begin.offset, begin);
+		EXPECT_EQ(diagnostic.span.end.offset, begin + std::string_view("k < 0").size());
+	}
+
+	TEST(RheniumSemantics, RejectsAConditionContradictedByReachingFacts)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 classify(u32 value) {
+    if (value < 10u32) {
+        if (value >= 10u32) {
+            return 1u32;
+        }
+    }
+    return 0u32;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "condition term is provably always false"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, DoesNotInspectAShortCircuitedConditionTerm)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 classify(u32 value) {
+    if (true || value < 0u32) {
+        return 1u32;
+    }
+    return 0u32;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
 	TEST(RheniumSemantics, RejectsUnprovenIndex)
 	{
 		CheckedSource checked = Check(
@@ -764,5 +821,162 @@ i32 main() {
 )rhn");
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
 		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, RelationalExitFactsProveUnsignedSubtraction)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 difference(u32 n, u32 k) {
+    if (k > n) {
+        return 0u32;
+    }
+    return n - k;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, AssignmentInvalidatesRelationalExitFacts)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 difference(u32 n, u32 k, u32 replacement) {
+    if (k > n) {
+        return 0u32;
+    }
+    k = replacement;
+    return n - k;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `-` does not overflow"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, SupportsProvedRuntimeSizedAutomaticArrays)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 min(u32 a, u32 b) {
+    if (a > b) { return b; } else { return a; }
+}
+
+u32 n_choose_k_skeleton(u32 n, u32 k) {
+    if (k > n) {
+        return 0u32;
+    }
+    k = min(k, n - k);
+    var u32[k] dp;
+    if (k == 0u32) {
+        return 1u32;
+    }
+    dp[0u32] = 1u32;
+    return dp[0u32];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, RuntimeArrayLengthIsCapturedAtDeclaration)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 first(usize count) {
+    if (count == 0usize) {
+        return 0u8;
+    }
+    var u8[count] values;
+    count = 0usize;
+    values[0usize] = 9u8;
+    return values[0usize];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, InfersIndexesFromRuntimeExtentArithmetic)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 last_slot(u32 count)
+requires count < u32.max
+{
+    var u8[count + 1u32] values;
+    values[count] = 9u8;
+    return values[count];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, ChecksRuntimeArrayExtentAndAllocationSize)
+	{
+		CheckedSource signed_extent = Check(R"rhn(
+void bad(i32 count) {
+    var u8[count] values;
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(signed_extent.semantics, "extent must have an unsigned integer type")
+		);
+
+		CheckedSource called_extent = Check(R"rhn(
+usize size() { return 4usize; }
+void bad() {
+    var u8[size()] values;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(called_extent.semantics, "extent must be call-free"));
+
+		CheckedSource unbounded_bytes = Check(R"rhn(
+void bad(usize count) {
+    var u64[count] values;
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(unbounded_bytes.semantics, "runtime array allocation size fits usize")
+		);
+		EXPECT_TRUE(HasPhase(unbounded_bytes.semantics.diagnostics, DiagnosticPhase::Prover));
+
+		CheckedSource bounded_bytes = Check(R"rhn(
+void good(usize count)
+requires count <= 2305843009213693951usize
+{
+    var u64[count] values;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bounded_bytes.semantics.diagnostics));
+		EXPECT_TRUE(bounded_bytes.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, RuntimeSizedAutomaticArraysAreNotCopyableOwners)
+	{
+		CheckedSource checked = Check(R"rhn(
+void bad(u32 count) {
+    var u8[count] left;
+    var u8[count] right;
+    left = right;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(
+			checked.semantics,
+			"runtime-sized automatic arrays cannot be assigned as whole values"
+		));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+	}
+
+	TEST(RheniumSemantics, RuntimeArrayInitializerHasOneFocusedDiagnostic)
+	{
+		CheckedSource checked = Check(R"rhn(
+void bad(u32 count) {
+    var u8[count] values = 0u8;
+}
+)rhn");
+		ASSERT_EQ(checked.semantics.diagnostics.size(), 1u);
+		EXPECT_EQ(
+			checked.semantics.diagnostics.front().message,
+			"runtime-sized array initializers are not implemented"
+		);
 	}
 }  // namespace

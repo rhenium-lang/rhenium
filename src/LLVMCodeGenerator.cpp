@@ -191,6 +191,25 @@ namespace Rhenium
 				bool         is_const = false;
 			};
 
+			struct Cleanup
+			{
+				LLVMValueRef pointer            = nullptr;
+				std::size_t  declaration_offset = 0;
+			};
+
+			struct Scope
+			{
+				SourceSpan                             span;
+				std::unordered_map<std::string, Local> locals;
+				std::vector<Cleanup>                   cleanups;
+			};
+
+			struct BranchTarget
+			{
+				LLVMBasicBlockRef block       = nullptr;
+				std::size_t       scope_depth = 0;
+			};
+
 			bool ConfigureTarget(LLVMCodegenResult& result)
 			{
 				LLVM().InitializeTargets();
@@ -272,6 +291,7 @@ namespace Rhenium
 						return LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width);
 					case Type::Kind::Array:
 						return LLVM().LLVMArrayType2(LowerType(*type.element), type.array_length);
+					case Type::Kind::DynamicArray:
 					case Type::Kind::Slice:
 					case Type::Kind::Pointer:
 						return LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
@@ -550,10 +570,13 @@ namespace Rhenium
 				m_break_targets.clear();
 				m_continue_targets.clear();
 				m_label_blocks.clear();
+				m_label_offsets.clear();
 				m_wrapping_depth = 0;
 				if (function.body && function.body->kind == Stmt::Kind::Block)
 					for (const auto& statement: function.body->statements)
 						if (statement->kind == Stmt::Kind::Label)
+						{
+							m_label_offsets.emplace(statement->name, statement->span.begin.offset);
 							m_label_blocks.emplace(
 								statement->name,
 								LLVM().LLVMAppendBasicBlockInContext(
@@ -562,14 +585,15 @@ namespace Rhenium
 									("label." + statement->name).c_str()
 								)
 							);
-				PushScope();
+						}
+				PushScope(function.span);
 
 				unsigned llvm_index = 0;
 				for (const ParameterSymbol& parameter: m_current_symbol->parameters)
 				{
 					Local local;
 					local.type     = parameter.type;
-					local.is_const = !parameter.out;
+					local.is_const = !parameter.out && parameter.type.kind == Type::Kind::Slice;
 					if (parameter.out)
 					{
 						local.address  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
@@ -587,7 +611,7 @@ namespace Rhenium
 						local.address = CreateAlloca(parameter.type, parameter.name);
 						LLVM().LLVMBuildStore(m_builder.get(), argument, local.address);
 					}
-					m_scopes.back().emplace(parameter.name, local);
+					m_scopes.back().locals.emplace(parameter.name, local);
 				}
 
 				if (function.body)
@@ -616,6 +640,137 @@ namespace Rhenium
 				return LLVM().LLVMBuildAlloca(alloca_builder.get(), LowerType(type), name.c_str());
 			}
 
+			void DeclareAutomaticStorageRuntime()
+			{
+				if (m_calloc)
+					return;
+				LLVMTypeRef usize_type   = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef pointer_type = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+				LLVMTypeRef calloc_parameters[] = {usize_type, usize_type};
+				m_calloc_type = LLVM().LLVMFunctionType(pointer_type, calloc_parameters, 2, false);
+				m_calloc      = LLVM().LLVMAddFunction(m_module.get(), "calloc", m_calloc_type);
+				m_free_type   = LLVM().LLVMFunctionType(
+                    LLVM().LLVMVoidTypeInContext(m_context.get()),
+                    &pointer_type,
+                    1,
+                    false
+                );
+				m_free       = LLVM().LLVMAddFunction(m_module.get(), "free", m_free_type);
+				m_abort_type = LLVM().LLVMFunctionType(
+					LLVM().LLVMVoidTypeInContext(m_context.get()),
+					nullptr,
+					0,
+					false
+				);
+				m_abort = LLVM().LLVMAddFunction(m_module.get(), "abort", m_abort_type);
+				AddAttribute(m_abort, LLVMAttributeFunctionIndex, "noreturn");
+			}
+
+			Local EmitDynamicArray(const Stmt& statement, const Type& type)
+			{
+				DeclareAutomaticStorageRuntime();
+				Value        extent     = EmitExpression(*statement.array_extent);
+				LLVMTypeRef  usize_type = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMValueRef length     = extent.value;
+				if (LLVM().LLVMTypeOf(length) != usize_type)
+					length = LLVM().LLVMBuildIntCast2(
+						m_builder.get(),
+						length,
+						usize_type,
+						false,
+						statement.name.c_str()
+					);
+				const std::uint64_t abi_size = std::max<std::uint64_t>(
+					1,
+					LLVM().LLVMABISizeOfType(m_target_data.get(), LowerType(*type.element))
+				);
+				LLVMValueRef arguments[] = {
+					length,
+					LLVM().LLVMConstInt(usize_type, abi_size, false),
+				};
+				LLVMValueRef pointer = LLVM().LLVMBuildCall2(
+					m_builder.get(),
+					m_calloc_type,
+					m_calloc,
+					arguments,
+					2,
+					(statement.name + ".storage").c_str()
+				);
+
+				LLVMValueRef zero  = LLVM().LLVMConstInt(usize_type, 0, false);
+				LLVMValueRef empty = LLVM().LLVMBuildICmp(
+					m_builder.get(),
+					LLVMIntEQ,
+					length,
+					zero,
+					(statement.name + ".empty").c_str()
+				);
+				LLVMValueRef allocated = LLVM().LLVMBuildICmp(
+					m_builder.get(),
+					LLVMIntNE,
+					pointer,
+					LLVM().LLVMConstNull(LLVM().LLVMPointerTypeInContext(m_context.get(), 0)),
+					(statement.name + ".allocated").c_str()
+				);
+				LLVMValueRef available = LLVM().LLVMBuildOr(
+					m_builder.get(),
+					empty,
+					allocated,
+					(statement.name + ".available").c_str()
+				);
+				LLVMBasicBlockRef failure = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"allocation.failed"
+				);
+				LLVMBasicBlockRef success = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"allocation.ready"
+				);
+				LLVM().LLVMBuildCondBr(m_builder.get(), available, success, failure);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), failure);
+				LLVM().LLVMBuildCall2(m_builder.get(), m_abort_type, m_abort, nullptr, 0, "");
+				LLVM().LLVMBuildUnreachable(m_builder.get());
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), success);
+
+				m_scopes.back().cleanups.push_back(Cleanup{pointer, statement.span.begin.offset});
+				Local local;
+				local.type     = type;
+				local.pointer  = pointer;
+				local.length   = length;
+				local.is_const = false;
+				return local;
+			}
+
+			void EmitFree(LLVMValueRef pointer)
+			{
+				DeclareAutomaticStorageRuntime();
+				LLVM().LLVMBuildCall2(m_builder.get(), m_free_type, m_free, &pointer, 1, "");
+			}
+
+			void EmitCleanupsToDepth(std::size_t depth)
+			{
+				for (std::size_t index = m_scopes.size(); index > depth; --index)
+					for (auto cleanup = m_scopes[index - 1].cleanups.rbegin();
+					     cleanup != m_scopes[index - 1].cleanups.rend();
+					     ++cleanup)
+						EmitFree(cleanup->pointer);
+			}
+
+			void EmitGotoCleanups(std::size_t target_offset)
+			{
+				for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
+				{
+					const bool target_in_scope = scope->span.begin.offset <= target_offset
+					                          && target_offset < scope->span.end.offset;
+					for (auto cleanup = scope->cleanups.rbegin(); cleanup != scope->cleanups.rend();
+					     ++cleanup)
+						if (!target_in_scope || cleanup->declaration_offset > target_offset)
+							EmitFree(cleanup->pointer);
+				}
+			}
+
 			void EmitStatement(const Stmt& statement)
 			{
 				if (IsTerminated(m_builder.get()) && statement.kind != Stmt::Kind::Label)
@@ -623,7 +778,7 @@ namespace Rhenium
 				switch (statement.kind)
 				{
 					case Stmt::Kind::Block:
-						PushScope();
+						PushScope(statement.span);
 						for (const auto& child: statement.statements)
 						{
 							if (IsTerminated(m_builder.get()) && child->kind != Stmt::Kind::Label)
@@ -634,7 +789,13 @@ namespace Rhenium
 						break;
 					case Stmt::Kind::Variable:
 						{
-							Type  type = ResolveStatementType(statement);
+							Type type = ResolveStatementType(statement);
+							if (type.kind == Type::Kind::DynamicArray)
+							{
+								m_scopes.back().locals[statement.name] =
+									EmitDynamicArray(statement, type);
+								break;
+							}
 							Local local;
 							local.type     = type;
 							local.is_const = statement.is_const;
@@ -653,7 +814,7 @@ namespace Rhenium
 									LLVM().LLVMConstNull(LowerType(type)),
 									local.address
 								);
-							m_scopes.back()[statement.name] = local;
+							m_scopes.back().locals[statement.name] = local;
 							break;
 						}
 					case Stmt::Kind::Expression:
@@ -699,10 +860,16 @@ namespace Rhenium
 						{
 							Value value = EmitExpression(*statement.expression);
 							if (value.value)
+							{
+								EmitCleanupsToDepth(0);
 								LLVM().LLVMBuildRet(m_builder.get(), value.value);
+							}
 						}
 						else
+						{
+							EmitCleanupsToDepth(0);
 							LLVM().LLVMBuildRetVoid(m_builder.get());
+						}
 						break;
 					case Stmt::Kind::If: EmitIf(statement); break;
 					case Stmt::Kind::While: EmitWhile(statement); break;
@@ -710,16 +877,25 @@ namespace Rhenium
 					case Stmt::Kind::Match: EmitMatch(statement); break;
 					case Stmt::Kind::Break:
 						if (!m_break_targets.empty())
-							LLVM().LLVMBuildBr(m_builder.get(), m_break_targets.back());
+						{
+							EmitCleanupsToDepth(m_break_targets.back().scope_depth);
+							LLVM().LLVMBuildBr(m_builder.get(), m_break_targets.back().block);
+						}
 						break;
 					case Stmt::Kind::Continue:
 						if (!m_continue_targets.empty())
-							LLVM().LLVMBuildBr(m_builder.get(), m_continue_targets.back());
+						{
+							EmitCleanupsToDepth(m_continue_targets.back().scope_depth);
+							LLVM().LLVMBuildBr(m_builder.get(), m_continue_targets.back().block);
+						}
 						break;
 					case Stmt::Kind::Goto:
 						if (const auto target = m_label_blocks.find(statement.name);
 						    target != m_label_blocks.end())
+						{
+							EmitGotoCleanups(m_label_offsets.at(statement.name));
 							LLVM().LLVMBuildBr(m_builder.get(), target->second);
+						}
 						else
 							AddError(
 								statement.name_span,
@@ -819,8 +995,8 @@ namespace Rhenium
 				Value condition = EmitExpression(*statement.condition);
 				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, body_block, end_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
-				m_break_targets.push_back(end_block);
-				m_continue_targets.push_back(condition_block);
+				m_break_targets.push_back(BranchTarget{end_block, m_scopes.size()});
+				m_continue_targets.push_back(BranchTarget{condition_block, m_scopes.size()});
 				if (statement.then_branch)
 					EmitStatement(*statement.then_branch);
 				m_continue_targets.pop_back();
@@ -885,11 +1061,12 @@ namespace Rhenium
 					1,
 					"for.element"
 				);
-				PushScope();
-				m_scopes.back()[statement.name] =
+				const std::size_t outer_scope_depth = m_scopes.size();
+				PushScope(statement.then_branch ? statement.then_branch->span : statement.span);
+				m_scopes.back().locals[statement.name] =
 					Local{element_type, element_address, nullptr, nullptr, true};
-				m_break_targets.push_back(end_block);
-				m_continue_targets.push_back(latch_block);
+				m_break_targets.push_back(BranchTarget{end_block, outer_scope_depth});
+				m_continue_targets.push_back(BranchTarget{latch_block, outer_scope_depth});
 				if (statement.then_branch)
 					EmitStatement(*statement.then_branch);
 				m_continue_targets.pop_back();
@@ -1115,6 +1292,11 @@ namespace Rhenium
 							type.array_length,
 							false
 						);
+					}
+					else if (type.kind == Type::Kind::DynamicArray)
+					{
+						result.address = local->pointer;
+						result.length  = local->length;
 					}
 					else if (local->address)
 					{
@@ -1680,6 +1862,8 @@ namespace Rhenium
 				if (sequence.type.kind == Type::Kind::Slice
 				    || sequence.type.kind == Type::Kind::Pointer)
 					return sequence.value;
+				if (sequence.type.kind == Type::Kind::DynamicArray)
+					return sequence.address;
 				if (sequence.type.kind == Type::Kind::Array && sequence.address)
 				{
 					LLVMValueRef zero = LLVM().LLVMConstInt(
@@ -1717,15 +1901,23 @@ namespace Rhenium
 				return found == m_semantics.statement_types.end() ? Type::Error() : found->second;
 			}
 
-			void PushScope() { m_scopes.emplace_back(); }
-			void PopScope() { m_scopes.pop_back(); }
+			void PushScope(SourceSpan span = {}) { m_scopes.push_back(Scope{span, {}, {}}); }
+			void PopScope()
+			{
+				if (!m_scopes.empty() && !IsTerminated(m_builder.get()))
+					for (auto cleanup = m_scopes.back().cleanups.rbegin();
+					     cleanup != m_scopes.back().cleanups.rend();
+					     ++cleanup)
+						EmitFree(cleanup->pointer);
+				m_scopes.pop_back();
+			}
 
 			const Local* LookupLocal(const std::string& name) const
 			{
 				for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
 				{
-					const auto found = scope->find(name);
-					if (found != scope->end())
+					const auto found = scope->locals.find(name);
+					if (found != scope->locals.end())
 						return &found->second;
 				}
 				return nullptr;
@@ -1748,31 +1940,38 @@ namespace Rhenium
 				);
 			}
 
-			const Module&                                       m_ast;
-			const SemanticModel&                                m_semantics;
-			LLVMCodegenOptions                                  m_options;
-			ContextPtr                                          m_context;
-			ModulePtr                                           m_module;
-			BuilderPtr                                          m_builder;
-			TargetMachinePtr                                    m_target_machine;
-			TargetDataPtr                                       m_target_data;
-			std::string                                         m_triple;
-			std::vector<Diagnostic>                             m_diagnostics;
-			std::unordered_map<std::string, LLVMValueRef>       m_globals;
-			std::unordered_map<std::string, LLVMValueRef>       m_functions;
-			std::unordered_map<std::string, LLVMTypeRef>        m_function_types;
-			std::vector<std::unordered_map<std::string, Local>> m_scopes;
-			std::vector<LLVMBasicBlockRef>                      m_break_targets;
-			std::vector<LLVMBasicBlockRef>                      m_continue_targets;
-			std::unordered_map<std::string, LLVMBasicBlockRef>  m_label_blocks;
-			std::uint32_t                                       m_wrapping_depth   = 0;
-			const FunctionSymbol*                               m_current_symbol   = nullptr;
-			LLVMValueRef                                        m_current_function = nullptr;
-			LLVMBasicBlockRef                                   m_entry_block      = nullptr;
-			LLVMValueRef                                        m_host_write       = nullptr;
-			LLVMTypeRef                                         m_host_write_type  = nullptr;
-			LLVMValueRef                                        m_newline          = nullptr;
-			std::uint64_t                                       m_string_counter   = 0;
+			const Module&                                      m_ast;
+			const SemanticModel&                               m_semantics;
+			LLVMCodegenOptions                                 m_options;
+			ContextPtr                                         m_context;
+			ModulePtr                                          m_module;
+			BuilderPtr                                         m_builder;
+			TargetMachinePtr                                   m_target_machine;
+			TargetDataPtr                                      m_target_data;
+			std::string                                        m_triple;
+			std::vector<Diagnostic>                            m_diagnostics;
+			std::unordered_map<std::string, LLVMValueRef>      m_globals;
+			std::unordered_map<std::string, LLVMValueRef>      m_functions;
+			std::unordered_map<std::string, LLVMTypeRef>       m_function_types;
+			std::vector<Scope>                                 m_scopes;
+			std::vector<BranchTarget>                          m_break_targets;
+			std::vector<BranchTarget>                          m_continue_targets;
+			std::unordered_map<std::string, LLVMBasicBlockRef> m_label_blocks;
+			std::unordered_map<std::string, std::size_t>       m_label_offsets;
+			std::uint32_t                                      m_wrapping_depth   = 0;
+			const FunctionSymbol*                              m_current_symbol   = nullptr;
+			LLVMValueRef                                       m_current_function = nullptr;
+			LLVMBasicBlockRef                                  m_entry_block      = nullptr;
+			LLVMValueRef                                       m_host_write       = nullptr;
+			LLVMTypeRef                                        m_host_write_type  = nullptr;
+			LLVMValueRef                                       m_newline          = nullptr;
+			LLVMValueRef                                       m_calloc           = nullptr;
+			LLVMTypeRef                                        m_calloc_type      = nullptr;
+			LLVMValueRef                                       m_free             = nullptr;
+			LLVMTypeRef                                        m_free_type        = nullptr;
+			LLVMValueRef                                       m_abort            = nullptr;
+			LLVMTypeRef                                        m_abort_type       = nullptr;
+			std::uint64_t                                      m_string_counter   = 0;
 		};
 	}  // namespace
 

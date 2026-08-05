@@ -1,0 +1,24 @@
+module examples.n_choose_k;
+u32 n_choose_k(u32 n, u32 k) requires n <= 12u32 {
+    if (k > n) {
+        return 0u32;
+    }
+    var u32[k + 1u32] dp;
+    dp[0u32] = 1u32;
+    var u32 row = 0u32;
+    while (row < n) {
+        var u32 column = k;
+        while (column > 0u32) invariant column <= k {
+            wrapping {
+                dp[column] += dp[column - 1u32];
+            }
+            column -= 1u32;
+        }
+        row += 1u32;
+    }
+    return dp[k];
+}
+
+i32 main() {
+    return n_choose_k(10u32, 3u32) == 120u32 ? 0i32 : 1i32;
+}

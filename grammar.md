@@ -43,6 +43,7 @@ statement       ::= block
                   | "break" ";"
                   | "continue" ";"
                   | goto-stmt
+                  | wrapping-stmt
                   | label-stmt ;
 
 variable-decl   ::= ("const" | "var") type IDENT ("=" expression)? ";" ;
@@ -60,6 +61,7 @@ match-stmt      ::= "match" "("? expression ")"? "{" match-arm+ "}" ;
 match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;
 goto-stmt       ::= "goto" IDENT ";" ;
+wrapping-stmt   ::= "wrapping" block ;
 label-stmt      ::= IDENT ":" ;
 
 expression      ::= conditional ;

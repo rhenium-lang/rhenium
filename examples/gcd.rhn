@@ -11,5 +11,5 @@ u64 gcd(u64 first, u64 second) {
 }
 
 i32 main() {
-    return i32(gcd(48u64, 18u64));
+    return gcd(48u64, 18u64) == 6u64 ? 6i32 : 1i32;
 }

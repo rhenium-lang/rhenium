@@ -173,6 +173,7 @@ namespace Rhenium
 		std::vector<const Stmt*>                               m_gotos;
 		const FunctionSymbol*                                  m_current_function = nullptr;
 		std::uint32_t                                          m_loop_depth       = 0;
+		std::uint32_t                                          m_wrapping_depth   = 0;
 	};
 
 	class Prover
@@ -187,6 +188,7 @@ namespace Rhenium
 			std::unordered_map<std::string, std::string>   less_than_length;
 			std::unordered_map<std::string, std::uint64_t> minimum_lengths;
 			std::unordered_map<std::string, Interval>      length_intervals;
+			std::vector<std::string>                       nonzero;
 		};
 
 		void     ProveFunction(const FunctionDecl& function);
@@ -207,6 +209,10 @@ namespace Rhenium
 			const std::string& operation,
 			Facts&             facts
 		) const;
+		bool ProvesBinaryResultFits(const Expr& expression, const Facts& facts) const;
+		bool ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const;
+		bool ProvesConversionProducesValidEnum(const Expr& expression, const Facts& facts) const;
+		bool IsKnownNonzero(const Expr& expression, const Facts& facts) const;
 		void ForgetAssigned(Facts& facts, const std::vector<std::string_view>& names) const;
 		bool ProveCondition(
 			const Expr&         condition,
@@ -225,6 +231,8 @@ namespace Rhenium
 		SemanticModel*                m_model = nullptr;
 		Facts                         m_jump_facts;
 		std::vector<std::string_view> m_targeted_labels;
+		std::vector<const Expr*>      m_loop_invariants;
 		std::size_t                   m_unresolved_count = 0;
+		std::uint32_t                 m_wrapping_depth   = 0;
 	};
 }  // namespace Rhenium

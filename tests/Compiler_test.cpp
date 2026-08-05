@@ -131,7 +131,9 @@ i32 main() {
 i32 main() {
     var i32 value = 0i32;
 again:
-    value += 1i32;
+    wrapping {
+        value += 1i32;
+    }
     if (value < 3i32) {
         goto again;
     }
@@ -161,17 +163,19 @@ done:
 			R"rhn(
 i32 main() {
     var u32 value = 10u32;
-    value += 6u32;
-    value -= 1u32;
-    value *= 3u32;
-    value /= 5u32;
-    value %= 7u32;
-    value |= 8u32;
-    value &= 14u32;
-    value ^= 3u32;
-    value <<= 1u8;
-    value >>= 2u8;
-    return i32(value);
+    wrapping {
+        value += 6u32;
+        value -= 1u32;
+        value *= 3u32;
+        value /= 5u32;
+        value %= 7u32;
+        value |= 8u32;
+        value &= 14u32;
+        value ^= 3u32;
+        value <<= 1u8;
+        value >>= 2u8;
+        return i32(value);
+    }
 }
 )rhn",
 			options
@@ -181,6 +185,49 @@ i32 main() {
 				<< FormatDiagnostic(diagnostic, options.input_name);
 		ASSERT_TRUE(result.executable_linked);
 		EXPECT_EQ(RunExecutable(output), 4);
+		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, ExecutesWrappingArithmeticModuloTheDeclaredWidth)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "wrapping.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+u8 wrap_once() {
+    var u8 value = 255u8;
+    wrapping {
+        value += 1u8;
+    }
+    return value;
+}
+
+u8 wrap_signed_division() {
+    var i8 minimum = -127i8;
+    wrapping {
+        minimum -= 1i8;
+        return u8(minimum / -1i8);
+    }
+}
+
+i32 main() {
+    if (wrap_once() != 0u8) {
+        return 1i32;
+    }
+    return wrap_signed_division() == 128u8 ? 0i32 : 2i32;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_NE(result.llvm_ir.find("add i8"), std::string::npos);
+		EXPECT_EQ(result.llvm_ir.find("add nuw i8"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
 
@@ -267,7 +314,9 @@ const u8[3] values = b"\x01\x02\x03";
 i32 main() {
     var u8 total = 0u8;
     for (u8 value in values) {
-        total += value;
+        wrapping {
+            total += value;
+        }
     }
     return i32(total);
 }

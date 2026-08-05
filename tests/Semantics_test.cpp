@@ -38,6 +38,14 @@ namespace
 		return false;
 	}
 
+	bool HasMessage(const SemanticModel& model, const std::string& text)
+	{
+		for (const Diagnostic& diagnostic: model.diagnostics)
+			if (diagnostic.message.find(text) != std::string::npos)
+				return true;
+		return false;
+	}
+
 	TEST(RheniumSemantics, RejectsImplicitIntegerPromotions)
 	{
 		CheckedSource checked = Check(R"rhn(
@@ -172,7 +180,7 @@ const u8[64] values = lut(default = 7u8) {
 };
 
 u8 select(u8 byte) {
-    const u6 index = u6(byte);
+    const u6 index = u6(byte & 63u8);
     return values[index];
 }
 )rhn");
@@ -209,6 +217,225 @@ i32 main() {
 )rhn");
 		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+	}
+
+	TEST(RheniumSemantics, RequiresProofThatOrdinaryArithmeticCannotOverflow)
+	{
+		CheckedSource rejected = Check(R"rhn(
+usize encoded_len(usize count) {
+    return ((count + 2usize) / 3usize) * 4usize;
+}
+
+u8 subtract(u8 value) { return value - 1u8; }
+u8 multiply(u8 value) { return value * 2u8; }
+u8 shift(u8 value) { return value << 1u8; }
+u8 narrow(u16 value) { return u8(value); }
+u64 narrow_wide_bits(u65 value) { return u64(value.bits[0usize..65usize]); }
+i8 divide(i8 left, i8 right)
+requires right != 0i8
+{
+    return left / right;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected.semantics, "`+` does not overflow"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "`-` does not overflow"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "`*` does not overflow"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "`<<` does not overflow"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "conversion to `u8` preserves the value"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "conversion to `u64` preserves the value"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "signed division does not overflow"));
+	}
+
+	TEST(RheniumSemantics, ContractsAndTerminatingIfsProveNoOverflow)
+	{
+		CheckedSource checked = Check(R"rhn(
+usize encoded_len(usize count)
+requires count <= 3usize * (usize.max / 4usize)
+{
+    return ((count + 2usize) / 3usize) * 4usize;
+}
+
+u8 increment(u8 value) {
+    if (value > 254u8) {
+        return value;
+    }
+    return value + 1u8;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, ProvesContractExpressionsDefinedBeforeAssumingThem)
+	{
+		CheckedSource rejected = Check(R"rhn(
+usize unsafe_contract(usize value)
+requires value + 1usize > value
+{
+    return value;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected.semantics, "`+` does not overflow"));
+
+		CheckedSource accepted = Check(R"rhn(
+usize safe_contract(usize value)
+requires value < usize.max
+requires value + 1usize > value
+{
+    return value;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, ConditionalExpressionWritesInvalidateOverflowFacts)
+	{
+		CheckedSource short_circuit = Check(R"rhn(
+extern bool replace(out u8 value);
+u8 increment_after_call() {
+    var u8 value = 0u8;
+    true && replace(value);
+    return value + 1u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(short_circuit.semantics, "`+` does not overflow"));
+
+		CheckedSource conditional = Check(R"rhn(
+extern u8 replace(out u8 value);
+u8 increment_after_call() {
+    var u8 value = 0u8;
+    true ? replace(value) : 0u8;
+    return value + 1u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(conditional.semantics, "`+` does not overflow"));
+
+		CheckedSource loop_condition = Check(R"rhn(
+extern bool advance(out u8 value);
+u8 increment_after_loop() {
+    var u8 value = 0u8;
+    while (advance(value)) {
+    }
+    return value + 1u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(loop_condition.semantics, "`+` does not overflow"));
+	}
+
+	TEST(RheniumSemantics, EveryContinueEdgeMustReestablishTheLoopInvariant)
+	{
+		CheckedSource rejected = Check(R"rhn(
+u8 invalid_continue(bool take_edge) {
+    var u8 index = 0u8;
+    while (index < 2u8)
+    invariant index < 2u8
+    {
+        if (take_edge) {
+            index = 2u8;
+            continue;
+        }
+        return index;
+    }
+    return 0u8;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected.semantics, "loop invariant on `continue` edge"));
+
+		CheckedSource accepted = Check(R"rhn(
+u8 valid_continue(bool take_edge) {
+    var u8 index = 0u8;
+    while (index < 2u8)
+    invariant index < 2u8
+    {
+        if (take_edge) {
+            index = 1u8;
+            continue;
+        }
+        return index;
+    }
+    return 0u8;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, WrappingBlocksGiveArithmeticExplicitModuloSemantics)
+	{
+		CheckedSource checked = Check(R"rhn(
+u8 modular(u16 input) {
+    var u8 value = 255u8;
+    wrapping {
+        value += 1u8;
+        value -= 2u8;
+        value *= 3u8;
+        value <<= 1u8;
+        value = -value;
+        value = u8(input);
+    }
+    return value;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, EnumConversionsMustProduceADeclaredCase)
+	{
+		CheckedSource rejected = Check(R"rhn(
+enum Mode: u8 { idle, busy }
+Mode unknown(u8 value) { return Mode(value); }
+Mode invalid() { return Mode(2u8); }
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(rejected.semantics, "conversion to enum `Mode` produces a declared case")
+		);
+
+		CheckedSource accepted = Check(R"rhn(
+enum Mode: u8 { idle, busy }
+Mode exact() { return Mode(1u8); }
+Mode modular() {
+    wrapping {
+        return Mode(257u16);
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, WrappingDoesNotSuppressUndefinedOperationObligations)
+	{
+		CheckedSource rejected = Check(R"rhn(
+u8 modular(u8 value, u8 divisor, u8 amount) {
+    var u8 result = value;
+    wrapping {
+        result /= divisor;
+        result %= divisor;
+        result <<= amount;
+    }
+    return result;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected.semantics, "augmented-assignment divisor is nonzero"));
+		EXPECT_TRUE(HasMessage(rejected.semantics, "shift count is below the target width"));
+		EXPECT_FALSE(HasMessage(rejected.semantics, "does not overflow"));
+	}
+
+	TEST(RheniumSemantics, ChecksOverflowInGlobalInitializersAndAcceptsFittingLiterals)
+	{
+		CheckedSource rejected = Check(R"rhn(
+const u8 overflowed = 250u8 + 10u8;
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected.semantics, "`+` does not overflow"));
+
+		CheckedSource accepted = Check(R"rhn(
+const u8 fitted = u8(255);
+const bool truth = bool(255u8);
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.semantics.proof_complete);
 	}
 
 	TEST(RheniumSemantics, ContractDischargesArrayIndexObligation)

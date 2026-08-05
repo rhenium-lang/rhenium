@@ -55,6 +55,75 @@ namespace Rhenium
 			         : ((std::uint64_t{1} << (type.bit_width - 1)) - 1);
 		}
 
+		std::uint32_t PositiveValueBits(const Type& type)
+		{
+			if (type.kind == Type::Kind::Enum && type.element)
+				return PositiveValueBits(*type.element);
+			if (!type.IsConcreteInteger() && type.kind != Type::Kind::Enum)
+				return 0;
+			return type.bit_width - (type.is_signed ? 1u : 0u);
+		}
+
+		std::uint32_t BitLength(std::uint64_t value)
+		{
+			std::uint32_t bits = 0;
+			while (value != 0)
+			{
+				++bits;
+				value >>= 1;
+			}
+			return bits;
+		}
+
+		bool FitsPositiveBits(std::uint64_t value, std::uint32_t bits)
+		{
+			if (bits >= 64)
+				return true;
+			if (bits == 0)
+				return value == 0;
+			return value <= ((std::uint64_t{1} << bits) - 1);
+		}
+
+		bool NonnegativeBinaryResultFits(
+			std::string_view operation,
+			const Type&      type,
+			const Interval&  left,
+			const Interval&  right
+		)
+		{
+			if (!left.known || !right.known)
+				return false;
+			const std::uint32_t bits = PositiveValueBits(type);
+			if (!FitsPositiveBits(left.upper, bits))
+				return false;
+			if (operation == "<<")
+			{
+				if (left.upper == 0)
+					return true;
+				return right.upper <= std::numeric_limits<std::uint32_t>::max()
+				    && BitLength(left.upper) + static_cast<std::uint32_t>(right.upper) <= bits;
+			}
+			if (!FitsPositiveBits(right.upper, bits))
+				return false;
+			if (operation == "+")
+			{
+				if (std::numeric_limits<std::uint64_t>::max() - left.upper >= right.upper)
+					return FitsPositiveBits(left.upper + right.upper, bits);
+				return bits >= 65;
+			}
+			if (operation == "-")
+				return left.lower >= right.upper;
+			if (operation == "*")
+			{
+				if (left.upper == 0 || right.upper == 0)
+					return true;
+				if (left.upper <= std::numeric_limits<std::uint64_t>::max() / right.upper)
+					return FitsPositiveBits(left.upper * right.upper, bits);
+				return BitLength(left.upper) + BitLength(right.upper) <= bits;
+			}
+			return true;
+		}
+
 		bool IsComparison(const std::string& operation)
 		{
 			return operation == "==" || operation == "!=" || operation == "<" || operation == "<="
@@ -88,6 +157,8 @@ namespace Rhenium
 				return !statement->statements.empty()
 				    && Terminates(statement->statements.back().get());
 			}
+			if (statement->kind == Stmt::Kind::Wrapping)
+				return Terminates(statement->then_branch.get());
 			if (statement->kind == Stmt::Kind::If)
 			{
 				return Terminates(statement->then_branch.get())
@@ -364,6 +435,7 @@ namespace Rhenium
 		m_scopes.clear();
 		m_current_function = nullptr;
 		m_loop_depth       = 0;
+		m_wrapping_depth   = 0;
 		DeclareTopLevel(module);
 
 		PushScope();
@@ -661,6 +733,7 @@ namespace Rhenium
 			return;
 		}
 		m_current_function = &found->second;
+		m_wrapping_depth   = 0;
 		m_labels.clear();
 		m_gotos.clear();
 		ValidateJumps(function);
@@ -701,6 +774,7 @@ namespace Rhenium
 		}
 		PopScope();
 		m_current_function = nullptr;
+		m_wrapping_depth   = 0;
 	}
 
 	void TypeChecker::CollectJumps(const Stmt& statement, bool label_allowed)
@@ -1022,7 +1096,8 @@ namespace Rhenium
 								exhaustive = exhaustive && covers(enum_value);
 							}
 					}
-					if (!exhaustive && value.type.IsUnsignedInteger() && !coverage.empty())
+					if (!exhaustive && value.type.IsUnsignedInteger() && value.type.bit_width <= 64
+					    && !coverage.empty())
 					{
 						std::sort(coverage.begin(), coverage.end());
 						const std::uint64_t maximum         = IntegerMaximum(value.type);
@@ -1065,6 +1140,12 @@ namespace Rhenium
 				break;
 			case Stmt::Kind::Goto:
 			case Stmt::Kind::Label: break;
+			case Stmt::Kind::Wrapping:
+				++m_wrapping_depth;
+				if (statement.then_branch)
+					CheckStatement(*statement.then_branch);
+				--m_wrapping_depth;
+				break;
 		}
 	}
 
@@ -1102,7 +1183,7 @@ namespace Rhenium
 						TypeSyntax suffix = TypeSyntax::Named(parsed.suffix, expression.span);
 						result.type       = ResolveType(suffix);
 						if (result.type.IsConcreteInteger()
-						    && parsed.value > IntegerMaximum(result.type))
+						    && !FitsPositiveBits(parsed.value, PositiveValueBits(result.type)))
 						{
 							AddError(
 								expression.span,
@@ -1234,8 +1315,11 @@ namespace Rhenium
 								expression.span,
 								"integer unary operator requires an integer operand"
 							);
-						result.type     = operand.type;
-						result.interval = operand.interval;
+						result.type = operand.type;
+						if (expression.text == "+"
+						    || (expression.text == "-" && operand.interval.known
+						        && operand.interval.upper == 0))
+							result.interval = operand.interval;
 					}
 					break;
 				}
@@ -1292,8 +1376,9 @@ namespace Rhenium
 						const std::uint32_t width = static_cast<std::uint32_t>(
 							range_end.interval.lower - range_begin.interval.lower
 						);
-						result.type     = Type::Integer(width, false, "u" + std::to_string(width));
-						result.interval = Interval{true, 0, UnsignedMaximum(width)};
+						result.type = Type::Integer(width, false, "u" + std::to_string(width));
+						if (width <= 64)
+							result.interval = Interval{true, 0, UnsignedMaximum(width)};
 						break;
 					}
 					ExpressionInfo sequence = CheckExpression(*expression.first);
@@ -1465,10 +1550,27 @@ namespace Rhenium
 					"explicit conversion is only defined between integers, bool, and enums"
 				);
 			}
-			result.type     = target;
-			result.interval = source.interval;
+			result.type = target;
+			if (target == Type::Bool() && source.interval.known)
+			{
+				if (source.interval.upper == 0)
+					result.interval = Interval::Exact(0);
+				else if (source.interval.lower > 0)
+					result.interval = Interval::Exact(1);
+				else
+					result.interval = Interval{true, 0, 1};
+			}
+			else
+				result.interval = source.interval;
 			return result;
 		}
+		if (m_wrapping_depth != 0)
+			AddError(
+				expression.span,
+				"function calls are not allowed inside a `wrapping` block",
+				"evaluate the call before entering `wrapping`; explicit type conversions remain "
+				"available inside the block"
+			);
 		if (IsHostedIOFunction(name))
 		{
 			const HostedIOFunction hosted_function = ClassifyHostedIOFunction(name);
@@ -1668,7 +1770,16 @@ namespace Rhenium
 			{
 				TypeSyntax syntax = TypeSyntax::Named(owner, expression.first->span);
 				result.type       = ResolveType(syntax);
-				result.interval   = Interval::Exact(IntegerMaximum(result.type));
+				if (PositiveValueBits(result.type) > 64)
+				{
+					AddError(
+						expression.span,
+						"`" + owner + ".max` exceeds the current 64-bit constant domain"
+					);
+					result.type = Type::Error();
+				}
+				else
+					result.interval = Interval::Exact(IntegerMaximum(result.type));
 				return result;
 			}
 		}
@@ -1708,7 +1819,8 @@ namespace Rhenium
 		if (value.type.kind == Type::Kind::UntypedInteger
 		    && (target.IsConcreteInteger() || target.kind == Type::Kind::Enum))
 		{
-			if (value.interval.known && value.interval.upper > IntegerMaximum(target))
+			if (value.interval.known
+			    && !FitsPositiveBits(value.interval.upper, PositiveValueBits(target)))
 			{
 				AddError(expression.span, "integer literal does not fit " + target.ToString());
 				return false;
@@ -1781,10 +1893,22 @@ namespace Rhenium
 	{
 		m_model            = &model;
 		m_unresolved_count = 0;
+		m_wrapping_depth   = 0;
+		m_loop_invariants.clear();
 		for (const auto& declaration: module.declarations)
 		{
-			if (declaration->kind == Decl::Kind::Function && declaration->function
-			    && !declaration->function->is_extern)
+			if (declaration->kind == Decl::Kind::Global && declaration->global
+			    && declaration->global->value)
+			{
+				Facts facts;
+				ProveExpression(*declaration->global->value, facts);
+				const Interval value = Evaluate(*declaration->global->value, facts);
+				if (value.known && value.lower == value.upper)
+					if (ExpressionInfo* info = model.Get(declaration->global->value.get()))
+						info->interval = value;
+			}
+			else if (declaration->kind == Decl::Kind::Function && declaration->function
+			         && !declaration->function->is_extern)
 				ProveFunction(*declaration->function);
 		}
 		model.proof_checked = true;
@@ -1794,13 +1918,15 @@ namespace Rhenium
 
 	void Prover::ProveFunction(const FunctionDecl& function)
 	{
+		m_wrapping_depth = 0;
+		m_loop_invariants.clear();
 		Facts      facts;
 		const auto symbol = m_model->functions.find(function.name);
 		if (symbol != m_model->functions.end())
 		{
 			for (const ParameterSymbol& parameter: symbol->second.parameters)
 			{
-				if (parameter.type.IsUnsignedInteger())
+				if (parameter.type.IsUnsignedInteger() && parameter.type.bit_width <= 64)
 					facts.intervals[parameter.name] =
 						Interval{true, 0, IntegerMaximum(parameter.type)};
 				if (parameter.type.kind == Type::Kind::Slice)
@@ -1813,8 +1939,9 @@ namespace Rhenium
 		}
 		for (const auto& contract: function.contracts)
 		{
-			// A precondition is an entry fact. It is not evaluated in the callee;
-			// every call site gets a separate proof obligation below.
+			// A precondition emits no runtime evaluation in the callee. Its own
+			// operations must nevertheless be proved defined before it is assumed.
+			ProveExpression(*contract, facts);
 			RefineTrue(*contract, facts);
 		}
 		m_targeted_labels.clear();
@@ -1830,6 +1957,8 @@ namespace Rhenium
 		}
 		if (function.body)
 			ProveStatement(*function.body, facts);
+		m_wrapping_depth = 0;
+		m_loop_invariants.clear();
 	}
 
 	void Prover::ProveStatement(const Stmt& statement, Facts& facts)
@@ -1862,7 +1991,19 @@ namespace Rhenium
 				if (statement.expression)
 				{
 					ProveExpression(*statement.expression, facts);
-					facts.intervals[statement.name] = Evaluate(*statement.expression, facts);
+					const Interval value            = Evaluate(*statement.expression, facts);
+					facts.intervals[statement.name] = value;
+					if (value.known && value.lower > 0)
+						facts.nonzero.push_back(statement.name);
+					const Expr* relation_source = statement.expression.get();
+					if (relation_source->kind == Expr::Kind::Call
+					    && relation_source->arguments.size() == 1
+					    && ProvesConversionPreservesValue(*relation_source, facts))
+						relation_source = relation_source->arguments.front().get();
+					const std::string source_path = ExpressionPath(*relation_source);
+					const auto        relation    = facts.less_than_length.find(source_path);
+					if (relation != facts.less_than_length.end())
+						facts.less_than_length[statement.name] = relation->second;
 				}
 				else
 					facts.intervals.erase(statement.name);
@@ -1879,8 +2020,7 @@ namespace Rhenium
 				if (statement.expression
 				    && (statement.operation == "/=" || statement.operation == "%="))
 				{
-					const Interval divisor = Evaluate(*statement.expression, facts);
-					if (!divisor.known || divisor.lower == 0)
+					if (!IsKnownNonzero(*statement.expression, facts))
 						Obligation(
 							statement.expression->span,
 							"cannot establish that augmented-assignment divisor is nonzero"
@@ -1899,6 +2039,49 @@ namespace Rhenium
 							"target width"
 						);
 				}
+				if (m_wrapping_depth == 0 && statement.condition && statement.expression
+				    && (statement.operation == "+=" || statement.operation == "-="
+				        || statement.operation == "*=" || statement.operation == "<<="))
+				{
+					const ExpressionInfo* target = m_model->Get(statement.condition.get());
+					const std::string     operation =
+						statement.operation.substr(0, statement.operation.size() - 1);
+					const Interval amount = Evaluate(*statement.expression, facts);
+					const bool     shift_count_valid =
+						operation != "<<"
+						|| (target && amount.known && amount.upper < target->type.bit_width);
+					if (shift_count_valid
+					    && (!target || !target->type.IsConcreteInteger()
+					        || !NonnegativeBinaryResultFits(
+								operation,
+								target->type,
+								Evaluate(*statement.condition, facts),
+								Evaluate(*statement.expression, facts)
+							)))
+						Obligation(
+							statement.span,
+							"cannot establish that `" + statement.operation + "` does not overflow",
+							"ordinary augmented arithmetic must fit its declared type; establish a "
+							"bound or use `wrapping { ... }`"
+						);
+				}
+				if (m_wrapping_depth == 0 && statement.condition && statement.expression
+				    && statement.operation == "/=")
+				{
+					const ExpressionInfo* target = m_model->Get(statement.condition.get());
+					if (target && target->type.IsConcreteInteger() && target->type.is_signed)
+					{
+						const Interval dividend = Evaluate(*statement.condition, facts);
+						const Interval divisor  = Evaluate(*statement.expression, facts);
+						if (!dividend.known && !divisor.known)
+							Obligation(
+								statement.span,
+								"cannot establish that `/=` does not overflow",
+								"exclude the minimum-value divided by -1 case, or use `wrapping { "
+								"... }`"
+							);
+					}
+				}
 				if (statement.condition && statement.condition->kind == Expr::Kind::Name
 				    && statement.expression)
 				{
@@ -1915,9 +2098,18 @@ namespace Rhenium
 						else
 							++relation;
 					}
-					const Interval right = Evaluate(*statement.expression, facts);
+					const Interval right         = Evaluate(*statement.expression, facts);
+					const bool     right_nonzero = IsKnownNonzero(*statement.expression, facts);
+					const auto     old_nonzero =
+						std::find(facts.nonzero.begin(), facts.nonzero.end(), name);
+					if (old_nonzero != facts.nonzero.end())
+						facts.nonzero.erase(old_nonzero);
 					if (statement.operation == "=")
+					{
 						facts.intervals[name] = right;
+						if (right_nonzero)
+							facts.nonzero.push_back(name);
+					}
 					else
 					{
 						const auto old  = facts.intervals.find(name);
@@ -1954,7 +2146,7 @@ namespace Rhenium
 						if (next.known && target
 						    && (target->type.IsConcreteInteger()
 						        || target->type.kind == Type::Kind::Enum)
-						    && next.upper > IntegerMaximum(target->type))
+						    && !FitsPositiveBits(next.upper, PositiveValueBits(target->type)))
 							next = Interval::Unknown();
 						if (next.known)
 							facts.intervals[name] = next;
@@ -2043,6 +2235,18 @@ namespace Rhenium
 							++iterator;
 						}
 					}
+					for (auto nonzero = facts.nonzero.begin(); nonzero != facts.nonzero.end();)
+					{
+						if (std::find(
+								else_facts.nonzero.begin(),
+								else_facts.nonzero.end(),
+								*nonzero
+							)
+						    == else_facts.nonzero.end())
+							nonzero = facts.nonzero.erase(nonzero);
+						else
+							++nonzero;
+					}
 					break;
 				}
 			case Stmt::Kind::While:
@@ -2054,6 +2258,7 @@ namespace Rhenium
 						);
 					std::vector<std::string_view> assigned;
 					CollectAssignedNames(statement.then_branch.get(), assigned, *m_model);
+					CollectWrittenNames(statement.condition.get(), *m_model, assigned);
 					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
 					Facts      body_facts = facts;
 					ForgetAssigned(body_facts, assigned);
@@ -2064,9 +2269,12 @@ namespace Rhenium
 					// been forgotten and the invariant has been assumed.
 					ProveExpression(*statement.condition, body_facts);
 					RefineTrue(*statement.condition, body_facts);
+					m_loop_invariants.push_back(statement.invariant.get());
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
-					if (statement.invariant && !ProveCondition(*statement.invariant, body_facts))
+					m_loop_invariants.pop_back();
+					if (statement.invariant && !Terminates(statement.then_branch.get())
+					    && !ProveCondition(*statement.invariant, body_facts))
 						Obligation(
 							statement.invariant->span,
 							"cannot establish loop invariant on the back edge"
@@ -2086,11 +2294,14 @@ namespace Rhenium
 					Facts body_facts = facts;
 					ForgetAssigned(body_facts, assigned);
 					const auto info = m_model->Get(statement.expression.get());
-					if (info && info->type.element && info->type.element->IsUnsignedInteger())
+					if (info && info->type.element && info->type.element->IsUnsignedInteger()
+					    && info->type.element->bit_width <= 64)
 						body_facts.intervals[statement.name] =
 							Interval{true, 0, IntegerMaximum(*info->type.element)};
+					m_loop_invariants.push_back(nullptr);
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
+					m_loop_invariants.pop_back();
 					ForgetAssigned(facts, assigned);
 					break;
 				}
@@ -2139,13 +2350,26 @@ namespace Rhenium
 						facts = {};
 					break;
 				}
-			case Stmt::Kind::Break:
+			case Stmt::Kind::Break: break;
 			case Stmt::Kind::Continue:
+				if (!m_loop_invariants.empty() && m_loop_invariants.back()
+				    && !ProveCondition(*m_loop_invariants.back(), facts))
+					Obligation(
+						statement.span,
+						"cannot establish loop invariant on `continue` edge"
+					);
+				break;
 			case Stmt::Kind::Goto: break;
 			case Stmt::Kind::Label:
 				if (std::find(m_targeted_labels.begin(), m_targeted_labels.end(), statement.name)
 				    != m_targeted_labels.end())
 					facts = m_jump_facts;
+				break;
+			case Stmt::Kind::Wrapping:
+				++m_wrapping_depth;
+				if (statement.then_branch)
+					ProveStatement(*statement.then_branch, facts);
+				--m_wrapping_depth;
 				break;
 		}
 	}
@@ -2162,6 +2386,9 @@ namespace Rhenium
 			else
 				RefineFalse(*expression.first, right_facts);
 			ProveExpression(*expression.second, right_facts);
+			std::vector<std::string_view> written;
+			CollectWrittenNames(expression.second.get(), *m_model, written);
+			ForgetAssigned(facts, written);
 			return;
 		}
 		if (expression.kind == Expr::Kind::Conditional && expression.first && expression.second
@@ -2174,6 +2401,10 @@ namespace Rhenium
 			Facts else_facts = facts;
 			RefineFalse(*expression.first, else_facts);
 			ProveExpression(*expression.third, else_facts);
+			std::vector<std::string_view> written;
+			CollectWrittenNames(expression.second.get(), *m_model, written);
+			CollectWrittenNames(expression.third.get(), *m_model, written);
+			ForgetAssigned(facts, written);
 			return;
 		}
 		if (expression.first)
@@ -2184,6 +2415,71 @@ namespace Rhenium
 			ProveExpression(*expression.third, facts);
 		for (const auto& argument: expression.arguments)
 			ProveExpression(*argument, facts);
+
+		if (m_wrapping_depth == 0 && expression.kind == Expr::Kind::Binary
+		    && (expression.text == "+" || expression.text == "-" || expression.text == "*"
+		        || expression.text == "<<")
+		    && !ProvesBinaryResultFits(expression, facts))
+			Obligation(
+				expression.span,
+				"cannot establish that `" + expression.text + "` does not overflow",
+				"ordinary arithmetic must fit its declared type; establish a bound with `requires` "
+				"or a terminating `if`, or use `wrapping { ... }` for intentional modulo arithmetic"
+			);
+		if (m_wrapping_depth == 0 && expression.kind == Expr::Kind::Unary && expression.text == "-"
+		    && expression.first)
+		{
+			const ExpressionInfo* info    = m_model->Get(&expression);
+			const Interval        operand = Evaluate(*expression.first, facts);
+			const bool            safe    = info && info->type.IsConcreteInteger() && operand.known
+			               && (info->type.is_signed || operand.upper == 0);
+			if (!safe)
+				Obligation(
+					expression.span,
+					"cannot establish that unary `-` does not overflow",
+					"unsigned negation requires zero and signed negation must exclude the minimum "
+					"value; "
+					"use `wrapping { ... }` for intentional two's-complement negation"
+				);
+		}
+		if (m_wrapping_depth == 0 && expression.kind == Expr::Kind::Binary && expression.text == "/"
+		    && expression.first && expression.second)
+		{
+			const ExpressionInfo* info = m_model->Get(expression.first.get());
+			if (info && info->type.IsConcreteInteger() && info->type.is_signed)
+			{
+				const Interval dividend = Evaluate(*expression.first, facts);
+				const Interval divisor  = Evaluate(*expression.second, facts);
+				if (!dividend.known && !divisor.known)
+					Obligation(
+						expression.span,
+						"cannot establish that signed division does not overflow",
+						"exclude the minimum-value divided by -1 case, or use `wrapping { ... }`"
+					);
+			}
+		}
+		if (m_wrapping_depth == 0 && expression.kind == Expr::Kind::Call && expression.first
+		    && expression.first->kind == Expr::Kind::Name && expression.arguments.size() == 1
+		    && (IsIntegerTypeName(expression.first->text)
+		        || m_model->enums.count(expression.first->text) != 0)
+		    && !ProvesConversionPreservesValue(expression, facts))
+			Obligation(
+				expression.span,
+				"cannot establish that conversion to `" + expression.first->text
+					+ "` preserves the value",
+				"ordinary conversions may not truncate or change signedness outside `wrapping { "
+				"... }`"
+			);
+		if (expression.kind == Expr::Kind::Call && expression.first
+		    && expression.first->kind == Expr::Kind::Name && expression.arguments.size() == 1
+		    && m_model->enums.count(expression.first->text) != 0
+		    && !ProvesConversionProducesValidEnum(expression, facts))
+			Obligation(
+				expression.span,
+				"cannot establish that conversion to enum `" + expression.first->text
+					+ "` produces a declared case",
+				"enum values are closed; prove one case value even inside `wrapping { ... }`"
+			);
 
 		if (expression.kind == Expr::Kind::Index && !ProveIndex(expression, facts))
 		{
@@ -2206,8 +2502,7 @@ namespace Rhenium
 		if (expression.kind == Expr::Kind::Binary
 		    && (expression.text == "/" || expression.text == "%"))
 		{
-			const Interval divisor = Evaluate(*expression.second, facts);
-			if (!divisor.known || divisor.lower == 0)
+			if (!IsKnownNonzero(*expression.second, facts))
 				Obligation(expression.second->span, "cannot establish that divisor is nonzero");
 		}
 		if (expression.kind == Expr::Kind::Binary && IsShift(expression.text))
@@ -2256,6 +2551,113 @@ namespace Rhenium
 		}
 	}
 
+	bool Prover::ProvesBinaryResultFits(const Expr& expression, const Facts& facts) const
+	{
+		if (!expression.first || !expression.second)
+			return false;
+		const ExpressionInfo* info = m_model->Get(expression.first.get());
+		if (!info || !info->type.IsConcreteInteger())
+			return false;
+		if (expression.text == "<<")
+		{
+			const Interval amount = Evaluate(*expression.second, facts);
+			// Shift-count definedness has its own, more useful diagnostic. Do not
+			// report a second overflow failure until that prerequisite is known.
+			if (!amount.known || amount.upper >= info->type.bit_width)
+				return true;
+		}
+		return NonnegativeBinaryResultFits(
+			expression.text,
+			info->type,
+			Evaluate(*expression.first, facts),
+			Evaluate(*expression.second, facts)
+		);
+	}
+
+	bool Prover::ProvesConversionPreservesValue(const Expr& expression, const Facts& facts) const
+	{
+		if (expression.arguments.size() != 1)
+			return false;
+		const ExpressionInfo* target_info = m_model->Get(&expression);
+		const ExpressionInfo* source_info = m_model->Get(expression.arguments.front().get());
+		if (!target_info || !source_info)
+			return false;
+
+		const Type* target = &target_info->type;
+		const Type* source = &source_info->type;
+		if (target->kind == Type::Kind::Enum && target->element)
+			target = target->element.get();
+		if (source->kind == Type::Kind::Enum && source->element)
+			source = source->element.get();
+		if (*target == *source)
+			return true;
+		if (target->kind == Type::Kind::Bool)
+		{
+			if (source->kind == Type::Kind::Bool)
+				return true;
+			const Interval value = Evaluate(*expression.arguments.front(), facts);
+			return value.known && value.upper <= 1;
+		}
+		if (!target->IsConcreteInteger())
+			return false;
+		if (source->kind == Type::Kind::UntypedInteger)
+		{
+			const Interval value = Evaluate(*expression.arguments.front(), facts);
+			return value.known && FitsPositiveBits(value.upper, PositiveValueBits(*target));
+		}
+		if (source->kind == Type::Kind::Bool)
+			return PositiveValueBits(*target) >= 1;
+		if (!source->IsConcreteInteger())
+			return false;
+		if (source->is_signed == target->is_signed && target->bit_width >= source->bit_width)
+			return true;
+		if (!source->is_signed && target->is_signed && target->bit_width > source->bit_width)
+			return true;
+		const Interval value = Evaluate(*expression.arguments.front(), facts);
+		return value.known && FitsPositiveBits(value.upper, PositiveValueBits(*target));
+	}
+
+	bool Prover::ProvesConversionProducesValidEnum(const Expr& expression, const Facts& facts) const
+	{
+		if (!expression.first || expression.first->kind != Expr::Kind::Name
+		    || expression.arguments.size() != 1)
+			return false;
+		const auto target = m_model->enums.find(expression.first->text);
+		if (target == m_model->enums.end())
+			return false;
+		const ExpressionInfo* source = m_model->Get(expression.arguments.front().get());
+		if (source && source->type.kind == Type::Kind::Enum
+		    && source->type.name == expression.first->text)
+			return true;
+
+		const Interval value = Evaluate(*expression.arguments.front(), facts);
+		if (!value.known || value.lower != value.upper)
+			return false;
+		std::uint64_t candidate = value.lower;
+		if (m_wrapping_depth != 0 && target->second.type.bit_width < 64)
+			candidate &= UnsignedMaximum(target->second.type.bit_width);
+		for (const auto& [name, case_value]: target->second.cases)
+		{
+			(void)name;
+			if (candidate == case_value)
+				return true;
+		}
+		return false;
+	}
+
+	bool Prover::IsKnownNonzero(const Expr& expression, const Facts& facts) const
+	{
+		const Interval value = Evaluate(expression, facts);
+		if (value.known && value.lower > 0)
+			return true;
+		if (expression.kind == Expr::Kind::Unary && expression.first
+		    && (expression.text == "+" || expression.text == "-"))
+			return IsKnownNonzero(*expression.first, facts);
+		const std::string path = ExpressionPath(expression);
+		return !path.empty()
+		    && std::find(facts.nonzero.begin(), facts.nonzero.end(), path) != facts.nonzero.end();
+	}
+
 	Interval Prover::Evaluate(const Expr& expression, const Facts& facts) const
 	{
 		const ExpressionInfo* info            = m_model->Get(&expression);
@@ -2265,7 +2667,7 @@ namespace Rhenium
 				return Interval::Unknown();
 			if (info->type == Type::Bool())
 				return Interval{true, 0, 1};
-			if (info->type.IsUnsignedInteger())
+			if (info->type.IsUnsignedInteger() && info->type.bit_width <= 64)
 				return Interval{true, 0, IntegerMaximum(info->type)};
 			return Interval::Unknown();
 		};
@@ -2276,7 +2678,7 @@ namespace Rhenium
 			if (info->type == Type::Bool())
 				return value.upper <= 1 ? value : Interval::Unknown();
 			if ((info->type.IsConcreteInteger() || info->type.kind == Type::Kind::Enum)
-			    && value.upper > IntegerMaximum(info->type))
+			    && !FitsPositiveBits(value.upper, PositiveValueBits(info->type)))
 				return Interval::Unknown();
 			return value;
 		};
@@ -2327,6 +2729,8 @@ namespace Rhenium
 			const Interval operand = Evaluate(*expression.first, facts);
 			if (expression.text == "!" && operand.known && operand.lower == operand.upper)
 				return Interval::Exact(operand.lower == 0 ? 1 : 0);
+			if (expression.text == "+")
+				return fit_declared_width(operand);
 			return declared_domain();
 		}
 		if (info && info->interval.known)
@@ -2362,12 +2766,35 @@ namespace Rhenium
 				Interval{true, left.lower * right.lower, left.upper * right.upper}
 			);
 		}
+		if (expression.text == "/" && right.lower > 0 && left.lower == left.upper
+		    && right.lower == right.upper)
+			return fit_declared_width(Interval::Exact(left.lower / right.lower));
 		if (expression.text == "/" && right.lower > 0)
 			return fit_declared_width(
 				Interval{true, left.lower / right.upper, left.upper / right.lower}
 			);
+		if (expression.text == "%" && right.lower > 0 && left.lower == left.upper
+		    && right.lower == right.upper)
+			return fit_declared_width(Interval::Exact(left.lower % right.lower));
 		if (expression.text == "%" && right.lower > 0)
 			return fit_declared_width(Interval{true, 0, right.upper - 1});
+		if (expression.text == "&")
+			return fit_declared_width(Interval{true, 0, std::min(left.upper, right.upper)});
+		if (expression.text == "|" || expression.text == "^")
+		{
+			const std::uint32_t bits    = std::max(BitLength(left.upper), BitLength(right.upper));
+			const std::uint64_t maximum = bits >= 64 ? std::numeric_limits<std::uint64_t>::max()
+			                            : bits == 0  ? 0
+			                                         : (std::uint64_t{1} << bits) - 1;
+			return fit_declared_width(Interval{true, 0, maximum});
+		}
+		if (expression.text == ">>" && right.upper < 64)
+			return fit_declared_width(Interval{true, 0, left.upper >> right.lower});
+		if (expression.text == "<<" && right.upper < 64
+		    && left.upper <= (std::numeric_limits<std::uint64_t>::max() >> right.upper))
+			return fit_declared_width(
+				Interval{true, left.lower << right.lower, left.upper << right.upper}
+			);
 		if (expression.text == "<")
 		{
 			if (left.upper < right.lower)
@@ -2428,7 +2855,7 @@ namespace Rhenium
 			if (info->type == Type::Bool())
 				return value.upper <= 1 ? value : Interval::Unknown();
 			if ((info->type.IsConcreteInteger() || info->type.kind == Type::Kind::Enum)
-			    && value.upper > IntegerMaximum(info->type))
+			    && !FitsPositiveBits(value.upper, PositiveValueBits(info->type)))
 				return Interval::Unknown();
 			return value;
 		};
@@ -2520,12 +2947,35 @@ namespace Rhenium
 			return fit_declared_width(
 				Interval{true, left.lower * right.lower, left.upper * right.upper}
 			);
+		if (expression.text == "/" && right.lower > 0 && left.lower == left.upper
+		    && right.lower == right.upper)
+			return fit_declared_width(Interval::Exact(left.lower / right.lower));
 		if (expression.text == "/" && right.lower > 0)
 			return fit_declared_width(
 				Interval{true, left.lower / right.upper, left.upper / right.lower}
 			);
+		if (expression.text == "%" && right.lower > 0 && left.lower == left.upper
+		    && right.lower == right.upper)
+			return fit_declared_width(Interval::Exact(left.lower % right.lower));
 		if (expression.text == "%" && right.lower > 0)
 			return fit_declared_width(Interval{true, 0, right.upper - 1});
+		if (expression.text == "&")
+			return fit_declared_width(Interval{true, 0, std::min(left.upper, right.upper)});
+		if (expression.text == "|" || expression.text == "^")
+		{
+			const std::uint32_t bits    = std::max(BitLength(left.upper), BitLength(right.upper));
+			const std::uint64_t maximum = bits >= 64 ? std::numeric_limits<std::uint64_t>::max()
+			                            : bits == 0  ? 0
+			                                         : (std::uint64_t{1} << bits) - 1;
+			return fit_declared_width(Interval{true, 0, maximum});
+		}
+		if (expression.text == ">>" && right.upper < 64)
+			return fit_declared_width(Interval{true, 0, left.upper >> right.lower});
+		if (expression.text == "<<" && right.upper < 64
+		    && left.upper <= (std::numeric_limits<std::uint64_t>::max() >> right.upper))
+			return fit_declared_width(
+				Interval{true, left.lower << right.lower, left.upper << right.upper}
+			);
 		if (expression.text == "<" && left.upper < right.lower)
 			return Interval::Exact(1);
 		if (expression.text == "<=" && left.upper <= right.lower)
@@ -2616,42 +3066,80 @@ namespace Rhenium
 				operation = "<=";
 		}
 
-		const Interval right_value = Evaluate(*right, facts);
+		const Interval    right_value  = Evaluate(*right, facts);
+		const std::string refined_path = ExpressionPath(*left);
+		if (!refined_path.empty() && right_value.known && right_value.lower == 0
+		    && right_value.upper == 0)
+		{
+			const auto known = std::find(facts.nonzero.begin(), facts.nonzero.end(), refined_path);
+			if ((operation == "!=" || operation == "<" || operation == ">")
+			    && known == facts.nonzero.end())
+				facts.nonzero.push_back(refined_path);
+			else if (operation == "==" && known != facts.nonzero.end())
+				facts.nonzero.erase(known);
+		}
 		if (left->kind == Expr::Kind::Name && right_value.known)
 		{
-			Interval& value = facts.intervals[left->text];
-			if (!value.known)
+			Interval*             value     = nullptr;
+			const ExpressionInfo* left_info = m_model->Get(left);
+			auto                  existing  = facts.intervals.find(left->text);
+			if (existing != facts.intervals.end() && existing->second.known)
+				value = &existing->second;
+			else if (left_info && left_info->type.IsUnsignedInteger())
 			{
-				std::uint64_t         maximum   = std::numeric_limits<std::uint64_t>::max();
-				const ExpressionInfo* left_info = m_model->Get(left);
-				if (left_info && left_info->type.IsUnsignedInteger())
-					maximum = IntegerMaximum(left_info->type);
-				value = Interval{true, 0, maximum};
+				if (left_info->type.bit_width <= 64)
+					value = &facts.intervals
+					             .insert_or_assign(
+									 left->text,
+									 Interval{true, 0, IntegerMaximum(left_info->type)}
+								 )
+					             .first->second;
+				else if (operation == "<" || operation == "<=" || operation == "==")
+					value = &facts.intervals
+					             .insert_or_assign(left->text, Interval{true, 0, right_value.upper})
+					             .first->second;
 			}
-			if (operation == "<" && right_value.upper > 0)
-				value.upper = std::min(value.upper, right_value.upper - 1);
-			else if (operation == "<=")
-				value.upper = std::min(value.upper, right_value.upper);
-			else if (operation == ">"
+			else if (left_info && left_info->type.IsConcreteInteger() && left_info->type.is_signed)
+			{
+				if (operation == "==" && right_value.lower == right_value.upper)
+					value = &facts.intervals
+					             .insert_or_assign(left->text, Interval::Exact(right_value.lower))
+					             .first->second;
+				else if ((operation == ">" || operation == ">=") && left_info->type.bit_width <= 64)
+					value = &facts.intervals
+					             .insert_or_assign(
+									 left->text,
+									 Interval{true, 0, IntegerMaximum(left_info->type)}
+								 )
+					             .first->second;
+			}
+			if (value && operation == "<" && right_value.upper > 0)
+				value->upper = std::min(value->upper, right_value.upper - 1);
+			else if (value && operation == "<=")
+				value->upper = std::min(value->upper, right_value.upper);
+			else if (value && operation == ">"
 			         && right_value.lower < std::numeric_limits<std::uint64_t>::max())
-				value.lower = std::max(value.lower, right_value.lower + 1);
-			else if (operation == ">=")
-				value.lower = std::max(value.lower, right_value.lower);
-			else if (operation == "==")
+				value->lower = std::max(value->lower, right_value.lower + 1);
+			else if (value && operation == ">=")
+				value->lower = std::max(value->lower, right_value.lower);
+			else if (value && operation == "==")
 			{
-				value.lower = std::max(value.lower, right_value.lower);
-				value.upper = std::min(value.upper, right_value.upper);
+				value->lower = std::max(value->lower, right_value.lower);
+				value->upper = std::min(value->upper, right_value.upper);
 			}
-			else if (operation == "!=" && right_value.lower == 0 && right_value.upper == 0)
-				value.lower = std::max<std::uint64_t>(value.lower, 1);
+			else if (value && operation == "!=" && right_value.lower == 0 && right_value.upper == 0)
+				value->lower = std::max<std::uint64_t>(value->lower, 1);
 		}
 
 		auto length_path = [&](const Expr& expression) -> std::string
 		{
-			if (expression.kind != Expr::Kind::Member || expression.text != "len"
-			    || !expression.first)
+			const Expr* value = &expression;
+			if (value->kind == Expr::Kind::Call && value->arguments.size() == 1
+			    && ProvesConversionPreservesValue(*value, facts))
+				value = value->arguments.front().get();
+			if (value->kind != Expr::Kind::Member || value->text != "len" || !value->first)
 				return {};
-			return ExpressionPath(*expression.first);
+			return ExpressionPath(*value->first);
 		};
 		const std::string right_length = length_path(*right);
 		const std::string left_path    = ExpressionPath(*left);
@@ -2747,6 +3235,13 @@ namespace Rhenium
 			else
 				++length;
 		}
+		for (auto nonzero = facts.nonzero.begin(); nonzero != facts.nonzero.end();)
+		{
+			if (depends_on(*nonzero))
+				nonzero = facts.nonzero.erase(nonzero);
+			else
+				++nonzero;
+		}
 	}
 
 	bool Prover::ProveCondition(
@@ -2762,6 +3257,14 @@ namespace Rhenium
 		if (condition.kind == Expr::Kind::Binary && condition.text == "||")
 			return ProveCondition(*condition.first, facts, callee, call)
 			    || ProveCondition(*condition.second, facts, callee, call);
+		if (!callee && !call && condition.kind == Expr::Kind::Binary && condition.text == "!="
+		    && condition.first && condition.second)
+		{
+			const Interval right = Evaluate(*condition.second, facts);
+			if (right.known && right.lower == 0 && right.upper == 0
+			    && IsKnownNonzero(*condition.first, facts))
+				return true;
+		}
 		if (callee && call)
 		{
 			const Interval value = EvaluateContract(condition, facts, *callee, *call);

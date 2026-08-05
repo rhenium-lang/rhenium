@@ -203,6 +203,26 @@ extern void sink(noalias const u8[] input, out usize written);
 		}
 	}
 
+	TEST(RheniumParser, ParsesLexicalWrappingBlocks)
+	{
+		Parsed parsed = Parse(R"rhn(u8 increment(u8 input) {
+    var u8 value = input;
+    wrapping {
+        value += 1u8;
+    }
+    return value;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Stmt& body = *parsed.result.module->declarations[0]->function->body;
+		ASSERT_EQ(body.statements.size(), 3u);
+		ASSERT_EQ(body.statements[1]->kind, Stmt::Kind::Wrapping);
+		ASSERT_NE(body.statements[1]->then_branch, nullptr);
+		ASSERT_EQ(body.statements[1]->then_branch->kind, Stmt::Kind::Block);
+		ASSERT_EQ(body.statements[1]->then_branch->statements.size(), 1u);
+		EXPECT_EQ(body.statements[1]->then_branch->statements[0]->kind, Stmt::Kind::Assignment);
+	}
+
 	TEST(RheniumParser, RejectsWildcardArmsThatAreNotLast)
 	{
 		Parsed parsed = Parse(R"rhn(i32 classify(u8 value) {

@@ -60,6 +60,17 @@ mystery unknown(mystery value) { return value; }
 		EXPECT_TRUE(HasMessage(checked, "unknown type `mystery`"));
 	}
 
+	TEST(RheniumTypeChecker, DoesNotUnderApproximateWideIntegerMatchDomains)
+	{
+		Checked checked = TypeCheck(R"rhn(i32 classify(u65 value) {
+    match value {
+        0u65..=18446744073709551615u65 => { return 0i32; }
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked, "match is not exhaustive"));
+	}
+
 	TEST(RheniumTypeChecker, ValidatesLiteralSpellingEscapesAndByteCardinality)
 	{
 		Checked checked = TypeCheck(R"rhn(const u8 bad_separator = 1__2u8;
@@ -209,6 +220,49 @@ finished:
 		EXPECT_TRUE(HasMessage(rejected, "duplicate label `same`"));
 		EXPECT_TRUE(HasMessage(rejected, "nested inside structured control flow"));
 		EXPECT_TRUE(HasMessage(rejected, "crosses initialization of `value`"));
+	}
+
+	TEST(RheniumTypeChecker, ForbidsFunctionCallsButAllowsConversionsInsideWrappingBlocks)
+	{
+		Checked accepted = TypeCheck(R"rhn(
+extern u8 obtain();
+
+u8 converted(u16 input) {
+    const u8 obtained = obtain();
+    var u8 value = 0u8;
+    wrapping {
+        value = u8(input) + obtained;
+    }
+    return value;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
+
+		Checked     rejected    = TypeCheck(R"rhn(
+extern u8 obtain();
+u8 direct() {
+    wrapping {
+        return obtain();
+    }
+}
+u8 nested() {
+    wrapping {
+        return u8(obtain());
+    }
+}
+void hosted() {
+    wrapping {
+        print(b"not allowed");
+    }
+}
+)rhn");
+		std::size_t call_errors = 0;
+		for (const Diagnostic& diagnostic: rejected.model.diagnostics)
+			if (diagnostic.message.find("function calls are not allowed inside a `wrapping` block")
+			    != std::string::npos)
+				++call_errors;
+		EXPECT_EQ(call_errors, 3u);
+		EXPECT_FALSE(HasMessage(rejected, "explicit conversion requires"));
 	}
 
 	TEST(RheniumTypeChecker, InfersSequenceMembersIndexesAndBitExtraction)

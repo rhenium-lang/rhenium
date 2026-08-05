@@ -29,8 +29,75 @@ i32 main() {
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("define i32 @main"), std::string::npos);
-		EXPECT_NE(generated.llvm_ir.find("add i32"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("add nsw i32"), std::string::npos);
 		EXPECT_EQ(generated.llvm_ir.find("OpCode"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, RestoresNoWrapFlagsAfterALexicalWrappingBlock)
+	{
+		const std::string source = R"rhn(
+u8 three() {
+    var u8 value = 1u8;
+    wrapping {
+        value += 1u8;
+    }
+    value += 1u8;
+    return value;
+}
+
+i32 main() {
+    return three() == 3u8 ? 0i32 : 1i32;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("add i8"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("add nuw i8"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, HandlesBuilderFoldedConstantArithmeticBeforeFlagging)
+	{
+		const std::string source = "i32 main() { return 1i32 + 2i32; }";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("ret i32 3"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsProvedGlobalArithmeticAndNegativeConstantsExactly)
+	{
+		const std::string source = R"rhn(
+const u16 sum = 250u16 + 10u16;
+const i8 negative = -1i8;
+const bool truth = bool(2u8);
+
+i32 main() {
+    return sum == 260u16 && negative == -1i8 && truth ? 0i32 : 1i32;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("@sum = internal constant i16 260"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@negative = internal constant i8 -1"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@truth = internal constant i1 true"), std::string::npos);
 	}
 
 	TEST(RheniumLLVMCodeGenerator, LowersSlicesAsPointerLengthArguments)
@@ -79,13 +146,15 @@ i32 main() {
 		EXPECT_FALSE(generated.object_emitted);
 	}
 
-	TEST(RheniumLLVMCodeGenerator, WidensSignedDivisionToAvoidMinimumOverflowPoison)
+	TEST(RheniumLLVMCodeGenerator, WrappingSignedDivisionHasDefinedMinimumOverflowSemantics)
 	{
 		const std::string source = R"rhn(
 i8 divide(i8 left, i8 right)
 requires right != 0i8
 {
-    return left / right;
+    wrapping {
+        return left / right;
+    }
 }
 
 i32 main() {
@@ -136,11 +205,13 @@ i32 main() {
 u32 shift(u32 value, u8 amount)
 requires amount < 32u8
 {
-    return value << amount;
+    wrapping {
+        return value << amount;
+    }
 }
 
 i32 main() {
-    return i32(shift(3u32, 2u8));
+    return shift(3u32, 2u8) == 12u32 ? 0i32 : 1i32;
 }
 )rhn";
 		ParseResult       parsed = Parser(source).ParseModule();
@@ -153,5 +224,6 @@ i32 main() {
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("shl i32"), std::string::npos);
+		EXPECT_EQ(generated.llvm_ir.find("shl nuw i32"), std::string::npos);
 	}
 }  // namespace

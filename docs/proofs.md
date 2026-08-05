@@ -32,14 +32,15 @@ The prover consumes the typed AST. Its abstract state currently tracks:
 - declared unsigned-width domains, so `u6` proves an index into `T[64]`;
 - `index < slice.len` relations;
 - minimum known lengths;
+- nonzero scalar-path facts;
 - facts introduced by contracts and control-flow conditions;
 - basic arithmetic interval propagation.
 
-It creates obligations for indexing, division/remainder, shifts, and contract
-calls. Diagnostics say “proof” rather than “type” so users know whether to
-change a declaration or establish a fact. Explicit integer conversions have
-the declared target-width bit semantics; a narrow type can then carry a useful
-range fact into later indexing proofs.
+It creates obligations for indexing, arithmetic overflow, value-changing
+conversions, division/remainder, shifts, and contract calls. Diagnostics say
+“proof” rather than “type” so users know whether to change a declaration or
+establish a fact. A proved value-preserving conversion can carry an existing
+range or length relation into the converted binding.
 
 Single-return, call-free helper functions have a checked proof summary. This
 lets contracts use arithmetic helpers such as `encoded_len(source.len)` without
@@ -50,6 +51,7 @@ proved before its summary is used.
 type error: integer operator requires operands of the same exact type
 proof error: cannot establish that this index is in bounds
 proof error: cannot establish that divisor is nonzero
+proof error: cannot establish that `+` does not overflow
 contract error: cannot establish contract for call to `encode`
 ```
 
@@ -68,6 +70,46 @@ requires input.len > 0
 
 The proof discharges the index without generating code inside `first`.
 Call-site failure is a diagnostic, not an implicit conditional branch.
+Operations within a contract are themselves proved defined before the contract
+is assumed. Short-circuit conditions contribute their normal path facts while
+that check is performed.
+
+## Integer overflow and wrapping
+
+Outside an explicitly wrapping region, arithmetic means mathematical integer
+arithmetic constrained to the declared result type. The prover must establish:
+
+- `+`, `-`, `*`, unary `-`, and `<<` fit the result width;
+- signed division cannot evaluate `MIN / -1`;
+- an explicit integer/enum conversion preserves the source value (`bool(value)`
+  is the always-defined nonzero test);
+- conversion to an enum produces one of its declared cases, including inside a
+  wrapping region;
+- every divisor is nonzero and every shift count is below the left width.
+
+An unmet condition is a proof error. There are no implicit runtime overflow
+checks. Constants, `requires`, and facts from an ordinary terminating `if` can
+discharge the same obligation:
+
+```rhenium
+usize encoded_len(usize count)
+requires count <= 3usize * (usize.max / 4usize)
+{
+    return ((count + 2usize) / 3usize) * 4usize;
+}
+```
+
+`wrapping { ... }` changes only overflow and value-changing-conversion rules
+within its lexical block. Arithmetic then has declared-width modulo semantics.
+It does not waive nonzero-divisor, shift-count, indexing, contract, or memory
+obligations. Calls—including hosted calls and calls nested under a conversion—
+are type errors anywhere in the block; compute a call result before entering.
+Explicit type conversions remain permitted.
+
+This call barrier keeps the arithmetic mode locally auditable and prevents a
+small wrapping region from obscuring effects or arithmetic in another function.
+Nested structured statements inherit the mode; leaving the block restores
+ordinary checked arithmetic.
 
 ## Branches
 
@@ -103,8 +145,9 @@ invariant destination_pos <= destination.len
 The loop condition is already assumed on the body edge and should not be
 restated as an invariant. The prover first checks an explicit invariant at loop
 entry. It then forgets values assigned by the loop, assumes the invariant and
-loop condition for an arbitrary iteration, and proves the invariant again on
-the back edge. It is not emitted as an assertion.
+loop condition for an arbitrary iteration, and proves the invariant on every
+reaching `continue` edge and on the ordinary fallthrough back edge. It is not
+emitted as an assertion.
 
 A loop condition is negated only on its normal condition-false exit. When a
 `while` contains a `break` for that loop, the current prover conservatively
@@ -154,8 +197,9 @@ reach LLVM through the compiler path.
 
 ## Current limitations
 
-The first prover is intentionally small and auditable. It does not yet solve
-nonlinear symbolic arithmetic, arbitrary signed intervals, disjunction-heavy
-loop invariants, or general interprocedural alias facts. Failure to solve is a
-compile error, never permission to insert a hidden runtime check or unchecked
-LLVM memory operation.
+The first prover is intentionally small and auditable. Its intervals represent
+nonnegative magnitudes through `u64`; signed-negative and wider facts are often
+rejected conservatively. It does not yet solve nonlinear symbolic arithmetic,
+arbitrary signed intervals, disjunction-heavy loop invariants, or general
+interprocedural alias facts. Failure to solve is a compile error, never
+permission to insert a hidden runtime check or unchecked LLVM operation.

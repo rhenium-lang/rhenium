@@ -80,7 +80,9 @@ Important rules:
 - `noalias` is an explicit caller contract, and `out` passes a mutable result
   location.
 - `requires`, ordinary branch facts, integer widths, and loop invariants feed the
-  prover. An unresolved bounds, divisor, shift, or call-contract obligation is
+  prover. Ordinary arithmetic must be proved non-overflowing; `wrapping { ... }`
+  is the explicit modulo region and forbids function calls. An unresolved
+  bounds, divisor, shift, overflow, conversion, or call-contract obligation is
   a compile error.
 - `goto name;` and `name:` provide validated function-local jumps; targeted
   labels are conservative prover joins, including on backward edges.

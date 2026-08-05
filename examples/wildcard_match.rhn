@@ -17,7 +17,7 @@ bool wildcard_match(const u8[] pattern, const u8[] text) requires pattern.len < 
             star_pos = pattern_pos;
             pattern_pos += 1usize;
             retry_pos = text_pos;
-        } else if (star_pos != pattern.len) {
+        } else if (star_pos < pattern.len && retry_pos < text.len) {
             pattern_pos = star_pos + 1usize;
             retry_pos += 1usize;
             text_pos = retry_pos;

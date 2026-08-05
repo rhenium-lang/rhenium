@@ -92,6 +92,7 @@ namespace Rhenium
 			Continue,
 			Goto,
 			Label,
+			Wrapping,
 		};
 
 		Kind                               kind = Kind::Block;

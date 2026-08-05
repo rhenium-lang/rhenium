@@ -1,6 +1,6 @@
 module examples.parse_decimal;
 enum ParseError: u8 {
-    none, empty, invalid_byte,
+    none, empty, invalid_byte, overflow,
 }
 
 ParseError parse_decimal(const u8[] input, out u32 value) {
@@ -14,7 +14,17 @@ ParseError parse_decimal(const u8[] input, out u32 value) {
             value = 0u32;
             return.invalid_byte;
         }
-        result = result * 10u32 + u32(byte - b'0');
+        const u32 digit = u32(byte - b'0');
+        const u32 limit = u32.max / 10u32;
+        if (result >= limit) {
+            if (result > limit || digit > u32.max % 10u32) {
+                value = 0u32;
+                return.overflow;
+            }
+            result = result * 10u32 + digit;
+            continue;
+        }
+        result = result * 10u32 + digit;
     }
     value = result;
     return.none;
@@ -26,5 +36,7 @@ i32 main() {
     if (parse_decimal(digits, value) != ParseError.none) {
         return 1i32;
     }
-    return i32(u8(value));
+    wrapping {
+        return i32(u8(value));
+    }
 }

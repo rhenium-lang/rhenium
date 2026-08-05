@@ -39,6 +39,7 @@ namespace Rhenium
 				case TokenKind::KwBreak:
 				case TokenKind::KwContinue:
 				case TokenKind::KwGoto:
+				case TokenKind::KwWrapping:
 				case TokenKind::KwMatch:
 				case TokenKind::KwLut:
 				case TokenKind::KwDefault:

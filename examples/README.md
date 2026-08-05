@@ -11,15 +11,15 @@ quota.
 | Program | Demonstrates | Expected exit |
 | --- | --- | ---: |
 | `gcd.rhn` | Euclidean algorithm, mutable locals, remainder | 6 |
-| `fibonacci.rhn` | iterative recurrence and exact `u32` arithmetic | 55 |
+| `fibonacci.rhn` | iterative recurrence with an explicit modular `u32` region | 55 |
 | `wildcard_match.rhn` | practical `*`/`?` wildcard matcher over slices | 0 |
 | `mini_regex.rhn` | recursive `.`/`*` regular-expression matcher | 0 |
-| `crc32.rhn` | range-for, bitwise operations, shifts, CRC-32 | 38 |
+| `crc32.rhn` | range-for, bitwise operations, shifts, and explicit result truncation | 38 |
 | `utf8_validate.rhn` | byte classification and short-circuit bounds logic | 0 |
 | `binary_search.rhn` | logarithmic search and signed sentinel result | 4 |
 | `fnv1a.rhn` | native-width hashing and wrapping multiplication | 0 |
 | `base64_codec.rhn` | arbitrary-length strict Base64 encode/decode with tails, `u6`, `lut`, contracts, bit extraction, and hosted output | 0 |
-| `parse_decimal.rhn` | enum errors, enum shorthand, and `out` parameter | 255 |
+| `parse_decimal.rhn` | checked multiply/add overflow, enum errors, and an `out` parameter | 255 |
 
 The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a

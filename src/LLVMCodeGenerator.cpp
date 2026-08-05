@@ -350,6 +350,18 @@ namespace Rhenium
 						false
 					);
 				}
+				if (expression.kind == Expr::Kind::Unary && expression.first)
+				{
+					LLVMValueRef operand = EmitConstant(*expression.first, expected);
+					if (!operand)
+						return nullptr;
+					if (expression.text == "+")
+						return operand;
+					if (expression.text == "-")
+						return LLVM().LLVMConstNeg(operand);
+					if (expression.text == "!" || expression.text == "~")
+						return LLVM().LLVMConstNot(operand);
+				}
 				if ((expression.kind == Expr::Kind::ByteString
 				     || expression.kind == Expr::Kind::String)
 				    && expected.kind == Type::Kind::Array && expected.element)
@@ -538,6 +550,7 @@ namespace Rhenium
 				m_break_targets.clear();
 				m_continue_targets.clear();
 				m_label_blocks.clear();
+				m_wrapping_depth = 0;
 				if (function.body && function.body->kind == Stmt::Kind::Block)
 					for (const auto& statement: function.body->statements)
 						if (statement->kind == Stmt::Kind::Label)
@@ -723,6 +736,12 @@ namespace Rhenium
 						}
 						else
 							AddError(statement.name_span, "unknown label `" + statement.name + "`");
+						break;
+					case Stmt::Kind::Wrapping:
+						++m_wrapping_depth;
+						if (statement.then_branch)
+							EmitStatement(*statement.then_branch);
+						--m_wrapping_depth;
 						break;
 				}
 			}
@@ -1043,8 +1062,10 @@ namespace Rhenium
 								result.value =
 									LLVM().LLVMBuildNot(m_builder.get(), operand.value, "bitnot");
 							else if (expression.text == "-")
-								result.value =
-									LLVM().LLVMBuildNeg(m_builder.get(), operand.value, "neg");
+								result.value = MarkNoWrap(
+									LLVM().LLVMBuildNeg(m_builder.get(), operand.value, "neg"),
+									result.type
+								);
 							else
 								result.value = operand.value;
 							break;
@@ -1247,6 +1268,20 @@ namespace Rhenium
 				return result;
 			}
 
+			LLVMValueRef MarkNoWrap(LLVMValueRef instruction, const Type& type)
+			{
+				// LLVM's builder may fold constant arithmetic immediately. No-wrap
+				// flags belong to instructions, never to the resulting ConstantInt.
+				if (instruction && LLVM().LLVMIsAInstruction(instruction) && m_wrapping_depth == 0)
+				{
+					if (type.is_signed)
+						LLVM().LLVMSetNSW(instruction, 1);
+					else
+						LLVM().LLVMSetNUW(instruction, 1);
+				}
+				return instruction;
+			}
+
 			LLVMValueRef EmitIntegerOperation(
 				const std::string& operation,
 				LLVMValueRef       left,
@@ -1256,11 +1291,20 @@ namespace Rhenium
 			)
 			{
 				if (operation == "+")
-					return LLVM().LLVMBuildAdd(m_builder.get(), left, right, name);
+					return MarkNoWrap(
+						LLVM().LLVMBuildAdd(m_builder.get(), left, right, name),
+						type
+					);
 				if (operation == "-")
-					return LLVM().LLVMBuildSub(m_builder.get(), left, right, name);
+					return MarkNoWrap(
+						LLVM().LLVMBuildSub(m_builder.get(), left, right, name),
+						type
+					);
 				if (operation == "*")
-					return LLVM().LLVMBuildMul(m_builder.get(), left, right, name);
+					return MarkNoWrap(
+						LLVM().LLVMBuildMul(m_builder.get(), left, right, name),
+						type
+					);
 				if (operation == "/")
 				{
 					if (!type.is_signed)
@@ -1305,7 +1349,10 @@ namespace Rhenium
 							false,
 							"shift.amount"
 						);
-					return LLVM().LLVMBuildShl(m_builder.get(), left, right, name);
+					return MarkNoWrap(
+						LLVM().LLVMBuildShl(m_builder.get(), left, right, name),
+						type
+					);
 				}
 				if (operation == ">>")
 				{
@@ -1718,6 +1765,7 @@ namespace Rhenium
 			std::vector<LLVMBasicBlockRef>                      m_break_targets;
 			std::vector<LLVMBasicBlockRef>                      m_continue_targets;
 			std::unordered_map<std::string, LLVMBasicBlockRef>  m_label_blocks;
+			std::uint32_t                                       m_wrapping_depth   = 0;
 			const FunctionSymbol*                               m_current_symbol   = nullptr;
 			LLVMValueRef                                        m_current_function = nullptr;
 			LLVMBasicBlockRef                                   m_entry_block      = nullptr;

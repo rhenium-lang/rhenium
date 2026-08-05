@@ -2,8 +2,10 @@ module examples.fnv1a;
 u32 fnv1a(const u8[] input) {
     var u32 hash = 0x811c9dc5u32;
     for (u8 byte in input) {
-        hash = hash ^ u32(byte);
-        hash = hash * 0x01000193u32;
+        wrapping {
+            hash = hash ^ u32(byte);
+            hash = hash * 0x01000193u32;
+        }
     }
     return hash;
 }

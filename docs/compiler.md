@@ -62,7 +62,8 @@ type_checked && proof_checked && proof_complete
 `LLVMCodeGenerator` checks this invariant independently. An embedding cannot
 skip the frontend and obtain IR from an unproved model. Contracts therefore
 remain compile-time facts: a `requires` clause emits no hidden branch, trap, or
-assertion in the callee.
+assertion in the callee. The prover also establishes that ordinary arithmetic
+is non-wrapping before the backend may attach LLVM no-wrap promises.
 
 See [proofs.md](proofs.md) for the current fact domain and obligations.
 
@@ -82,6 +83,8 @@ The backend:
 - lowers arrays, strings, lookup tables, enums, bit extraction, calls, and all
   structured control flow directly to LLVM;
 - emits range-`for` as a length-driven induction loop;
+- marks proved ordinary signed/unsigned arithmetic with `nsw`/`nuw` and leaves
+  explicitly wrapping arithmetic unflagged;
 - casts shift counts to the left operand width after proof;
 - widens signed division/remainder by one bit to avoid LLVM poison at
   `min / -1`;

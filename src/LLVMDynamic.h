@@ -48,6 +48,8 @@
 	X(LLVMBuildZExt)                                                                               \
 	X(LLVMConstArray2)                                                                             \
 	X(LLVMConstInt)                                                                                \
+	X(LLVMConstNeg)                                                                                \
+	X(LLVMConstNot)                                                                                \
 	X(LLVMConstNull)                                                                               \
 	X(LLVMContextCreate)                                                                           \
 	X(LLVMContextDispose)                                                                          \
@@ -75,6 +77,7 @@
 	X(LLVMInt64TypeInContext)                                                                      \
 	X(LLVMInt8TypeInContext)                                                                       \
 	X(LLVMIntTypeInContext)                                                                        \
+	X(LLVMIsAInstruction)                                                                          \
 	X(LLVMModuleCreateWithNameInContext)                                                           \
 	X(LLVMPointerTypeInContext)                                                                    \
 	X(LLVMPositionBuilderAtEnd)                                                                    \
@@ -85,6 +88,8 @@
 	X(LLVMSetGlobalConstant)                                                                       \
 	X(LLVMSetInitializer)                                                                          \
 	X(LLVMSetLinkage)                                                                              \
+	X(LLVMSetNSW)                                                                                  \
+	X(LLVMSetNUW)                                                                                  \
 	X(LLVMSetTarget)                                                                               \
 	X(LLVMSetUnnamedAddress)                                                                       \
 	X(LLVMSetValueName2)                                                                           \

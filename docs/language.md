@@ -42,9 +42,9 @@ The canonical spelling puts types before names, including function results:
 
 ```rhenium
 export inline usize encoded_len(usize count)
-requires count <= 3 * (usize.max / 4)
+requires count <= 3usize * (usize.max / 4usize)
 {
-    return ((count + 2) / 3) * 4;
+    return ((count + 2usize) / 3usize) * 4usize;
 }
 ```
 
@@ -97,12 +97,49 @@ There are no C integer promotions. Binary arithmetic and bitwise operators
 require identical concrete operand types. A shift preserves the type of its
 left operand; the shift count must be unsigned and less than that width.
 
-Unsigned and signed arithmetic has declared-width bit semantics. `+`, `-`, and
-`*` wrap modulo `2^N`; signed division and remainder are evaluated one bit
-wider and truncated, so the signed minimum divided by `-1` does not become LLVM
-poison. Division by zero remains a proof obligation. Shifts outside the declared
-width are proof errors. LLVM `nsw`/`nuw` flags are not inferred from the type
-alone.
+Ordinary arithmetic is non-wrapping. The mathematical result of `+`, `-`, `*`,
+unary `-`, and left shift must fit the result's exact declared type on every
+reaching path. Signed division must exclude `MIN / -1`, and an explicit integer
+or enum conversion must preserve the source value. The prover may establish
+these facts from constants, exact widths, `requires`, and ordinary control-flow
+conditions.
+If it cannot, compilation fails before LLVM generation; Rhenium does not add a
+hidden trap or overflow branch.
+
+Intentional modular arithmetic is lexical and conspicuous:
+
+```rhenium
+u8 increment_modulo(u8 value) {
+    var u8 result = value;
+    wrapping {
+        result += 1u8;
+    }
+    return result;
+}
+```
+
+Within `wrapping { ... }`, integer addition, subtraction, multiplication, unary
+negation, left shift, their augmented forms, and value-changing integer/enum
+conversions use modulo-`2^N` semantics at the destination width. Signed
+`MIN / -1` also yields the declared-width modular result. Division or remainder
+by zero and a shift count greater than or equal to the left operand width remain
+proof errors: wrapping defines overflow, not otherwise undefined operations.
+
+No function call is permitted anywhere inside a wrapping block, including
+hosted output and calls nested in another expression. A call could hide
+arithmetic whose mode is not visible at the call site. Evaluate it before
+entering the block instead. Explicit type conversions such as `u8(wide)` are
+not function calls and remain available because conversion is one of the
+operations whose modular intent the block expresses.
+
+Conversion to `bool` is the always-defined test `value != 0`; conversion from
+`bool` preserves its `0` or `1` value. Neither is an overflow operation.
+
+After proof, ordinary add/subtract/multiply/negate/left-shift operations lower
+with LLVM `nsw` when signed and `nuw` when unsigned; the corresponding
+operations in a wrapping block carry neither promise. Right shifts and bitwise
+operations already produce an exact-width value and do not need an overflow
+mode.
 
 ## 5. Arrays, slices, and pointers
 
@@ -208,6 +245,12 @@ Augmented assignments perform the named operation at the lvalue's exact type:
 `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`. They are not
 aliases for plain assignment of the right operand.
 
+Use `wrapping { ... }` only around a region whose algorithm intentionally uses
+modular arithmetic, such as a hash or CRC. It is a lexical arithmetic mode, not
+an exception handler or a way to disable proof checking. Calls must be computed
+outside the region, and bounds, divisor, and shift-count obligations remain in
+force inside it.
+
 Expression statements evaluate for side effects and discard their result.
 There is no operand stack whose residual value can affect later control flow.
 
@@ -305,8 +348,8 @@ runtime decision uses `if` before the call.
 The prover owns obligations for:
 
 - array and slice indexes;
-- integer narrowing and arbitrary-width range fits;
-- division and remainder;
+- non-wrapping integer arithmetic and value-preserving conversions;
+- nonzero division and remainder, plus signed division overflow;
 - shift counts;
 - called-function contracts;
 - loop invariants;
@@ -329,12 +372,13 @@ invariant destination_pos <= destination.len
 ```
 
 An invariant is checked at entry and on every back edge, then assumed in the
-body. It is not a runtime assertion. The loop condition is already known on
-the body edge and should not be repeated as an invariant; explicit invariants
-are reserved for additional inductive relations that automatic analysis cannot
-yet derive. Its negation is available after a normal condition-false exit. If
-the loop contains a `break`, the current verifier conservatively drops that
-post-loop fact because the merged exit may have come from the `break` edge.
+body. This includes each `continue` edge. It is not a runtime assertion. The
+loop condition is already known on the body edge and should not be repeated as
+an invariant; explicit invariants are reserved for additional inductive
+relations that automatic analysis cannot yet derive. Its negation is available
+after a normal condition-false exit. If the loop contains a `break`, the current
+verifier conservatively drops that post-loop fact because the merged exit may
+have come from the `break` edge.
 
 ## 10. Enums
 
@@ -350,7 +394,10 @@ enum DecodeError: u8 {
 
 Cases may be written `DecodeError.invalid_byte`. In a context that expects the
 enum, `.invalid_byte` is sufficient. An enum does not implicitly convert to its
-underlying integer; use an explicit conversion.
+underlying integer; use an explicit conversion. Enums are closed: conversion to
+an enum must prove that the result is one of its declared cases. A wrapping
+conversion may truncate to the enum's representation width, but the resulting
+bit pattern must still name a case.
 
 An explicit case value must be an integer literal whose suffix matches the
 underlying representation and whose value fits. Omitted values increment from
@@ -444,7 +491,7 @@ Implemented and tested end to end:
 - arrays, slices, pointer syntax, `noalias`, and scalar `out` parameters;
 - local `const`/`var`, all augmented assignments, expressions and calls;
 - `if`, `while`, range-`for`, exhaustive `match`, `break`, `continue`,
-  function-local `goto`/labels, and return;
+  function-local `goto`/labels, lexical `wrapping` blocks, and return;
 - caller-checked `requires`, branch and short-circuit facts, loop invariants, and
   mandatory interval/relation proof diagnostics;
 - `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;

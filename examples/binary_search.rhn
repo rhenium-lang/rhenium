@@ -4,13 +4,14 @@ isize binary_search(const u8[] values, u8 needle) requires values.len <= usize(i
     var usize count = values.len;
     while (count != 0usize) {
         const usize step = count / 2usize;
-        const usize middle = first + step;
-        if (middle >= values.len) {
+        const u65 wide_middle = u65(first) + u65(step);
+        if (wide_middle >= u65(values.len)) {
             return -1isize;
         }
+        const usize middle = usize(wide_middle);
         if (values[middle] < needle) {
             first = middle + 1usize;
-            count = count - step - 1usize;
+            count = (count - 1usize) / 2usize;
         } else if (needle < values[middle]) {
             count = step;
         } else {
@@ -22,5 +23,5 @@ isize binary_search(const u8[] values, u8 needle) requires values.len <= usize(i
 
 const u8[8] sorted = b"\x03\x08\x0d\x15\x22\x37\x59\x90";
 i32 main() {
-    return i32(binary_search(sorted, 0x22u8));
+    return binary_search(sorted, 0x22u8) == 4isize ? 4i32 : 1i32;
 }

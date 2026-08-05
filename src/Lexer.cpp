@@ -29,6 +29,7 @@ namespace Rhenium
 			{    "break",     TokenKind::KwBreak},
 			{ "continue",  TokenKind::KwContinue},
 			{     "goto",      TokenKind::KwGoto},
+			{ "wrapping",  TokenKind::KwWrapping},
 			{    "match",     TokenKind::KwMatch},
 			{      "lut",       TokenKind::KwLut},
 			{  "default",   TokenKind::KwDefault},
@@ -87,6 +88,7 @@ namespace Rhenium
 			case TokenKind::KwBreak: return "break";
 			case TokenKind::KwContinue: return "continue";
 			case TokenKind::KwGoto: return "goto";
+			case TokenKind::KwWrapping: return "wrapping";
 			case TokenKind::KwMatch: return "match";
 			case TokenKind::KwLut: return "lut";
 			case TokenKind::KwDefault: return "default";

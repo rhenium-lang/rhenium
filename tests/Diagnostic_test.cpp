@@ -48,6 +48,32 @@ namespace
 		);
 	}
 
+	TEST(RheniumDiagnostic, RendersOverflowProofErrorsAtTheExactExpression)
+	{
+		const std::string source = R"rhn(u8 increment(u8 value) {
+    return value + 1u8;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_NE(parsed.module, nullptr);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(HasErrors(semantics.diagnostics));
+
+		const std::string rendered =
+			FormatDiagnostic(semantics.diagnostics.front(), "overflow.rhn", source);
+		EXPECT_NE(
+			rendered.find(
+				"overflow.rhn:2:12: error[proof]: cannot establish that `+` does not overflow"
+			),
+			std::string::npos
+		);
+		EXPECT_NE(rendered.find(" 2 |     return value + 1u8;"), std::string::npos);
+		EXPECT_NE(rendered.find("   |            ^~~~~~~~~~~"), std::string::npos);
+	}
+
 	TEST(RheniumDiagnostic, ExpandsTabsAndRendersMultilineSpansAndNotes)
 	{
 		const std::string source = "first\n\tsecond thing\nthird\n";

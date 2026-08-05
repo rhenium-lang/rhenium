@@ -110,6 +110,19 @@ i32 main(){return combine(1i32,2i32,3i32,4i32);}
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
 
+	TEST(RheniumFormatter, FormatsWrappingBlocksIdempotently)
+	{
+		const std::string source =
+			R"rhn(u8 increment(u8 value){wrapping{value+=1u8;}return value;})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("wrapping {\n        value += 1u8;\n    }"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
 	TEST(RheniumFormatter, RetainsLineAndBlockCommentsAtStableIndentation)
 	{
 		const std::string source = R"rhn(/* module */

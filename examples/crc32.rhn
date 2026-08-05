@@ -19,5 +19,8 @@ u32 crc32(const u8[] input) {
 const u8[9] check_text = b"123456789";
 i32 main() {
     // Standard CRC-32 is 0xcbf43926; return its low byte.
-    return i32(u8(crc32(check_text)));
+    const u32 checksum = crc32(check_text);
+    wrapping {
+        return i32(u8(checksum));
+    }
 }

@@ -488,6 +488,8 @@ namespace Rhenium
 			return ParseReturnStatement();
 		if (Match(TokenKind::KwGoto))
 			return ParseGotoStatement();
+		if (Match(TokenKind::KwWrapping))
+			return ParseWrappingStatement();
 		if (Match(TokenKind::KwBreak))
 		{
 			auto statement           = std::make_unique<Stmt>(Stmt::Kind::Break);
@@ -655,6 +657,15 @@ namespace Rhenium
 		result->name_span           = name ? name->span : Current().span;
 		std::optional<Token> end    = Expect(TokenKind::Semicolon, "expected `;` after `goto`");
 		result->span                = SourceSpan::Join(begin, end ? end->span : Previous().span);
+		return result;
+	}
+
+	std::unique_ptr<Stmt> Parser::ParseWrappingStatement()
+	{
+		const SourceSpan begin  = Previous().span;
+		auto             result = std::make_unique<Stmt>(Stmt::Kind::Wrapping);
+		result->then_branch     = ParseBlock();
+		result->span            = SourceSpan::Join(begin, result->then_branch->span);
 		return result;
 	}
 

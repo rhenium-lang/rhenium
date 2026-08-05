@@ -227,6 +227,39 @@ directly from the extent expression, so `values[count]` needs no communicating
 guard. Runtime arrays are noncopyable owners, and only a temporary slice view
 may cross a call.
 
+### Known precision gap: complementary minima
+
+The `u32` extent arithmetic below is mathematically safe with only `k <= n`:
+
+```rhenium
+var u32 selected = min(k, n - k);
+var u32[selected + 1u32] values;
+```
+
+Because `k` and `n - k` are nonnegative and sum to `n`, their minimum is at
+most `floor(n / 2)`. For `u32`, `selected` is therefore at most
+`2_147_483_647u32`, even when `n == u32.max`, and `selected + 1u32` fits.
+On a 64-bit target, the corresponding `u32` array byte extent also fits
+`usize`; a narrower target must prove its separate allocation-size obligation.
+
+The current prover does not derive this combined relation. Its inferred helper
+summary records the two independent facts `selected <= k` and
+`selected <= n - k`; neither independently excludes `u32.max`. Consequently,
+it currently rejects the extent unless another fact supplies an individual
+strict upper bound. This accepted temporary contract is sufficient:
+
+```rhenium
+requires k <= n
+requires n < u32.max
+```
+
+The second clause is a prover-precision bridge, not a mathematical requirement
+of the allocation. It excludes otherwise safe calls with `n == u32.max` and
+should be removed once the relational proof is implemented. Do not add a
+special rule for this function or inspect source spelling. The general solution
+must combine relational helper results, checked-arithmetic equalities such as
+`k + (n - k) == n`, and machine-width obligations over the typed proof terms.
+
 ## Loops
 
 Range-`for` knows the element type. Canonical `while` and C-style `for` counter

@@ -273,6 +273,11 @@ summaries remain necessary because contracts emit no runtime evaluation.
   recursion, and unsupported constructs conservatively discard the inferred
   result bound. Parameters assigned by the helper and actual terms invalidated
   by an `out` effect are excluded from caller-relative bounds.
+- Helper-result bounds are currently independent. For example, interpreting
+  `min(k, n - k)` records `result <= k` and `result <= n - k`, but
+  cannot combine those facts with `k + (n - k) == n` to derive
+  `result <= floor(n / 2)`. This is a known precision gap, not a reason to add
+  a `min`-specific AST rule.
 - Inferred summaries are not cached or represented as reusable symbolic
   formulas, so repeated call sites repeat the AST abstract interpretation.
 - There is no effect, frame, alias, or modified-region summary.
@@ -518,7 +523,8 @@ summary fixed point.
 A function summary should contain:
 
 - preconditions and definedness requirements;
-- return and `out` postconditions;
+- relational return and `out` postconditions over parameters, including
+  bounded conditional or disjunctive results;
 - read, write, allocation, and escape effects;
 - modified memory regions and frame conditions;
 - pointer/slice origin and non-overlap relations;
@@ -653,6 +659,10 @@ safety obligation.
 
 - Add arbitrary-width intervals, known bits, congruences, difference
   constraints, and affine equalities.
+- Combine relational return facts with normalized checked-arithmetic
+  equalities. The acceptance regression is `selected = min(k, n - k)` followed
+  by `selected + 1u32`, proved from `k <= n` alone for `u32`; the implementation
+  must be helper-agnostic and operate on typed proof terms.
 - Add worklist fixed points, widening/narrowing, recurrence analysis, and
   automatic invariant candidates.
 - Remove the temporary proof-only `if` branches from Base64 and binary search.
@@ -667,7 +677,10 @@ safety obligation.
 
 - Add `ensures`, effects/frame conditions, purity, SCC summary inference, and
   recursion measures.
-- Infer summaries for private helpers while keeping exported contracts stable.
+- Infer and cache relational summaries for private helpers while keeping
+  exported contracts stable. Phase 2 may initially obtain the complementary-
+  minimum proof by call-site interpretation; this phase must preserve it
+  without reinterpreting the callee.
 
 ### Phase 5: memory and alias proofs
 

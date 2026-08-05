@@ -7,7 +7,7 @@ normal C++ rules.
 
 | Target | Responsibility |
 | --- | --- |
-| `:rhenium_frontend` | source handling, lexer, literals, AST, parser, type checker, prover, hosted declarations |
+| `:rhenium_frontend` | source handling, lexer, literals, AST, parser, type checker, VerificationIR lowering/verifier, prover, hosted declarations |
 | `:rhenium_codegen` | dynamic LLVM C API boundary, verified IR, object emission |
 | `:rhenium_formatter` | canonical token/AST formatter |
 | `:rhenium_compiler` | full compile and link driver |
@@ -40,6 +40,9 @@ The package has focused GoogleTest targets for:
   parser shape/recovery, and source diagnostics;
 - exact typing, declaration validation, proof obligations, and proof-gated
   emission;
+- deterministic VerificationIR lowering, malformed-IR rejection, CFG edge
+  goldens, phi/dominance checks, exact provenance, exhaustive tiny-width
+  arithmetic, generated programs, and bounded prover scaling;
 - formatter behavior and every formatter CLI mode;
 - LLVM lowering, target selection, compiler CLI modes, linking, and execution;
 - every example program, including captured stdout/stderr;
@@ -58,6 +61,7 @@ Useful focused commands include:
 make test frontend_allocation_test
 make test diagnostic_test
 make test semantics_test
+make test verification_prover_test
 make test compiler_test
 make test formatter_cli_test
 make test examples_test
@@ -88,8 +92,21 @@ of their respective test/server targets.
 
 ```bash
 make
+sudo dnf install -y /path/printed/for/rhenium_rpm.rpm
 ```
 
-The RPM installs version 0.2.0 under `/usr/local` and declares the
-system LLVM and platform runtime RPMs. It contains only the compiler,
-formatter, and language server.
+`make` only creates the package; it does not modify the host installation.
+The RPM currently has NEVRA `rhenium-0.2.0-4.<arch>` and installs under
+`/usr/local`. It declares the system LLVM and platform runtime RPMs and
+contains only the compiler, formatter, and language server.
+
+When rebuilding the same version/release during development, use `reinstall`
+so DNF replaces the installed payload instead of reporting it as already
+installed:
+
+```bash
+sudo dnf reinstall -y /path/printed/for/rhenium_rpm.rpm
+rpm -q rhenium
+rpm -V rhenium
+rheniumc --help
+```

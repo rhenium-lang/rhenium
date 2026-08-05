@@ -288,22 +288,22 @@ invariant destination_pos <= destination.len
 ```
 
 The loop condition is already assumed on the body edge and should not be
-restated as an invariant. The prover first checks an explicit invariant at loop
-entry. It then forgets values assigned by the loop, assumes the invariant and
-loop condition for an arbitrary iteration, and proves the invariant on every
-reaching `continue` edge and on the ordinary fallthrough back edge. It is not
-emitted as an assertion.
+restated as an invariant. VerificationIR gives the header, body, iteration,
+normal exit, `break`, and `continue` paths explicit edges. The prover joins all
+reaching states and iterates the CFG to a fixed point. It first checks an
+explicit invariant on loop entry, assumes it at the header, and proves it on
+every reaching `continue` and ordinary fallthrough back edge. It is not emitted
+as a runtime assertion.
 
-The current abstract interpreter synthesizes a common descending-loop
-invariant directly from formal term facts. If an unsigned variable has an
-incoming upper-bound or array-length relation and every resolved write in the
-loop is non-increasing, that relation is retained at the arbitrary loop header.
-Recognized transfers include exact subtraction, bitwise AND, division,
-remainder, and right shift. The assignment transfer then proves the relation
-again on the back edge. This is declaration-identity and AST based; names and
-formatted source strings do not participate. Calls through `out`, wrapping
-subtraction, increasing assignments, and unrecognized writes disable the
-inference conservatively.
+The current abstract interpreter preserves common descending-loop relations
+through its ordinary store transfer. If an unsigned place has an incoming
+upper-bound or array-length relation and the assigned value proves the same
+bound, the relation reaches the next header fixed point. Exact subtraction,
+bitwise AND, division, remainder, and right shift can establish such bounds.
+Facts use dense VerificationIR function/place IDs; names, formatted source
+strings, and AST addresses do not participate. Calls through `out`, wrapping
+subtraction, increasing assignments, and unrecognized writes invalidate the
+dependent terms conservatively.
 
 A loop condition is negated only on its normal condition-false exit. Every
 `break` records the facts on that exact edge, and the post-loop state joins the
@@ -319,12 +319,13 @@ would bypass a local initialization. LLVM lowering uses one predeclared basic
 block per label, so forward and backward jumps share the same control-flow
 representation.
 
-The prover resolves every `goto` to its label AST identity, joins all explicit
-and fallthrough predecessor states, and iterates backward edges to a fixed
-point before emitting diagnostics. Delayed widening guarantees convergence for
-growing cycles. If the fixed-point budget is exhausted, every target is
-reanalyzed as reachable with no path-specific facts, which can reject a valid
-program but cannot preserve a stale proof.
+The parser/type checker resolves every `goto`, and lowering turns its target
+into a dense VerificationIR label block. The prover joins all explicit and
+fallthrough predecessor states and iterates backward edges to a fixed point
+before emitting diagnostics. Delayed widening guarantees convergence for
+growing cycles. Exhausting the fixed-point budget marks proof unsupported and
+stops compilation; it can reject a valid program but cannot preserve a stale
+proof.
 
 ## Strictness
 

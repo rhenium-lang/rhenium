@@ -708,8 +708,8 @@ not implemented remain rejected before LLVM.
   equalities. The acceptance regression is `selected = min(k, n - k)` followed
   by `selected + 1u32`, proved from `k <= n` alone for `u32`; the implementation
   must be helper-agnostic and operate on typed proof terms.
-- Add worklist fixed points, widening/narrowing, recurrence analysis, and
-  automatic invariant candidates.
+- Extend the existing worklist and delayed widening with narrowing, recurrence
+  analysis, and automatic invariant candidates.
 - Remove the temporary proof-only `if` branches from Base64 and binary search.
 
 ### Phase 3: solver-backed verification

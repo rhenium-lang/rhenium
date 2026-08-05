@@ -58,7 +58,16 @@ if-stmt         ::= "if" "("? expression ")"? block
                     ("else" (if-stmt | block))? ;
 while-stmt      ::= "while" "("? expression ")"?
                     ("invariant" expression)? block ;
-for-stmt        ::= "for" "("? type IDENT "in" expression ")"? block ;
+for-stmt        ::= range-for-stmt | c-for-stmt ;
+range-for-stmt  ::= "for" "("? type IDENT "in" expression ")"? block ;
+c-for-stmt      ::= "for" "(" c-for-init? ";" expression? ";"
+                    c-for-iteration? ")"
+                    ("invariant" expression)? block ;
+c-for-init      ::= ("const" | "var") local-type IDENT ("=" expression)?
+                  | assignment-clause
+                  | expression ;
+c-for-iteration ::= assignment-clause | expression ;
+assignment-clause ::= expression assignment-op expression ;
 match-stmt      ::= "match" "("? expression ")"? "{" match-arm+ "}" ;
 match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;

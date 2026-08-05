@@ -380,11 +380,11 @@ declarations following the target in the ordinary way. If a backward or
 outward jump ends a runtime-array lifetime, LLVM lowering releases that array
 before branching.
 
-Every targeted label is a prover join keyed by the resolved label declaration.
-The verifier joins all fallthrough and `goto` predecessors and iterates
-backward edges to a fixed point before checking obligations. Delayed widening
-ensures convergence; exhausting the proof budget drops every path-specific
-fact at every target and therefore fails closed.
+Every targeted label lowers to a distinct VerificationIR block. The prover
+joins all fallthrough and `goto` predecessors and iterates backward edges to a
+fixed point before checking obligations. Delayed widening ensures convergence;
+exhausting the proof budget marks verification unsupported and stops
+compilation.
 
 ```rhenium
 for (u8 byte in input) {
@@ -411,12 +411,12 @@ binding is scoped over all three clauses and the body. The iteration clause is
 an assignment or expression statement without a trailing semicolon. `continue`
 executes that clause before testing the condition again; `break` skips it.
 
-As with `while`, the condition is a proof fact on the body edge. The prover
-also retains an incoming upper bound for an unsigned induction variable when
-every resolved AST write in the loop is non-increasing, such as `index -= 1`
-or `index = index - 1`. This derives descending-loop bounds without restating
-them as an `invariant`. An increasing, potentially wrapping subtraction, or
-opaque write invalidates the candidate fact.
+As with `while`, the condition is a proof fact on the body edge. Ordinary
+VerificationIR store transfer retains an incoming upper bound for an unsigned
+induction place when the assigned value proves the same bound, as with
+`index -= 1` or `index = index - 1`. This derives descending-loop bounds
+without restating them as an `invariant`. An increasing, potentially wrapping,
+or opaque write invalidates every dependent fact.
 
 An ordinary conditional contributes facts on both control-flow edges. When one
 edge terminates, the opposite fact remains available afterward:

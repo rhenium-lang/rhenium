@@ -154,4 +154,21 @@ return value;}
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, KeepsCForClausesInOneCanonicalHeader)
+	{
+		const std::string source =
+			R"rhn(void visit(usize count){for(var usize index=0usize;index<count;index+=1usize){if(index==3usize){continue;}}for(;;){break;}})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(
+			formatted.find("for (var usize index = 0usize; index < count; index += 1usize) {"),
+			std::string::npos
+		);
+		EXPECT_NE(formatted.find("for (;;) {"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

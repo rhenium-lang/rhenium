@@ -203,4 +203,36 @@ namespace
 		EXPECT_EQ(array_allocations, scalar_allocations + 1u)
 			<< "the array's retained element TypeSyntax is its only extra allocation";
 	}
+
+	TEST(RheniumFrontendAllocation, CForDisambiguationDoesNotMaterializeLookaheadTokens)
+	{
+		const std::string small =
+			"void use(usize count) { for (var usize index = 0usize; index < count; index += "
+			"1usize) {} }\n";
+		std::string large = "void use(usize count) { for (var usize index = 0usize";
+		large.reserve(1'000'256);
+		for (std::size_t line = 0; line < 100'000; ++line)
+			large.append("/*gap*/\n");
+		large.append("; index < count; index += 1usize) {} }\n");
+
+		std::size_t small_allocations;
+		ParseResult small_result;
+		{
+			AllocationScope measured;
+			small_result      = Parser(small).ParseModule();
+			small_allocations = measured.Count();
+		}
+		std::size_t large_allocations;
+		ParseResult large_result;
+		{
+			AllocationScope measured;
+			large_result      = Parser(large).ParseModule();
+			large_allocations = measured.Count();
+		}
+
+		ASSERT_FALSE(HasErrors(small_result.diagnostics));
+		ASSERT_FALSE(HasErrors(large_result.diagnostics));
+		EXPECT_EQ(small_allocations, large_allocations)
+			<< "C-style for lookahead must remain a streaming lexer cursor";
+	}
 }  // namespace

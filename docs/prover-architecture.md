@@ -284,8 +284,10 @@ summaries remain necessary because contracts emit no runtime evaluation.
 - The normalized typed term DAG supplies identity, structural dependency, and
   simple constant-offset traversal, but it is not yet a complete verification
   IR or logical normalization system.
-- There is no congruence closure, rewrite engine, SAT/SMT backend, induction,
-  or lemma mechanism.
+- There is no congruence closure, rewrite engine, SAT/SMT backend, general
+  induction, or lemma mechanism. A narrow abstract transfer currently
+  synthesizes stable upper bounds for resolved unsigned variables whose loop
+  writes are all non-increasing.
 - Failure reports the unmet obligation but no counterexample, relevant path,
   derived fact chain, or smallest missing precondition.
 - Regression tests cover the resolved defects and checked/wrapping arithmetic,
@@ -323,6 +325,14 @@ communicate it to the prover.
 Explicit `invariant` remains an escape hatch for a genuinely additional
 inductive relation. The compiler should infer common invariants and may report
 a redundant annotation when an invariant is implied by the header facts.
+
+The interim AST prover now retains entry upper-bound and captured-length facts
+for an unsigned variable when every write on the loop AST is a recognized
+non-increasing transfer. It rejects the candidate on increasing, opaque,
+`out`, or potentially wrapping writes. Both `while` and C-style `for` use this
+rule; the latter sends `continue` through its iteration transfer before the
+next header. The future CFG prover should express the same behavior as ordinary
+abstract-interpretation fixed-point discovery rather than a special loop walk.
 
 ### Explicit jumps are joins
 

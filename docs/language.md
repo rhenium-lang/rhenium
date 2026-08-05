@@ -326,10 +326,10 @@ u64 gcd(u64 first, u64 second) {
 }
 ```
 
-Supported structured control flow is `if`/`else`, `while`, slice/array
-range-`for`, `break`, `continue`, and `return`. Function-local labels and
-explicit `goto` are also available for low-level state machines and cleanup
-paths:
+Supported structured control flow is `if`/`else`, `while`, C-style `for`,
+slice/array range-`for`, `break`, `continue`, and `return`. Function-local
+labels and explicit `goto` are also available for low-level state machines and
+cleanup paths:
 
 Every evaluated boolean term in an `if`, `while`, conditional expression, or
 `requires` clause must be possible under the reaching proof facts. A term that
@@ -386,6 +386,29 @@ for (u8 byte in input) {
 
 This lowers to a pointer/end or pointer/length induction loop. It never creates
 an iterator object and cannot be affected by a discarded call result.
+
+The C-style form uses Rhenium statements and declaration syntax inside the
+familiar three-clause header:
+
+```rhenium
+for (var usize index = 0usize; index < output.len; index += 1usize) {
+    output[index] = 0u8;
+}
+```
+
+The initializer may be empty, a `var`/`const` declaration, an assignment, or
+an expression statement. The Boolean condition and iteration statement are
+also optional, so `for (;;) { ... }` is an unconditional loop. An initializer
+binding is scoped over all three clauses and the body. The iteration clause is
+an assignment or expression statement without a trailing semicolon. `continue`
+executes that clause before testing the condition again; `break` skips it.
+
+As with `while`, the condition is a proof fact on the body edge. The prover
+also retains an incoming upper bound for an unsigned induction variable when
+every resolved AST write in the loop is non-increasing, such as `index -= 1`
+or `index = index - 1`. This derives descending-loop bounds without restating
+them as an `invariant`. An increasing, potentially wrapping subtraction, or
+opaque write invalidates the candidate fact.
 
 An ordinary conditional contributes facts on both control-flow edges. When one
 edge terminates, the opposite fact remains available afterward:
@@ -570,7 +593,7 @@ Implemented and tested end to end:
 - fixed and runtime-sized automatic arrays, slices, pointer syntax, `noalias`,
   and scalar `out` parameters;
 - local `const`/`var`, all augmented assignments, expressions and calls;
-- `if`, `while`, range-`for`, exhaustive `match`, `break`, `continue`,
+- `if`, `while`, C-style `for`, range-`for`, exhaustive `match`, `break`, `continue`,
   function-local `goto`/labels, lexical `wrapping` blocks, and return;
 - caller-checked `requires`, branch and short-circuit facts, loop invariants, and
   mandatory interval/relation proof diagnostics;

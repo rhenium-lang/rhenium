@@ -89,6 +89,10 @@ Important rules:
   a compile error.
 - `goto name;` and `name:` provide validated function-local jumps; targeted
   labels are conservative prover joins, including on backward edges.
+- Range-`for` iterates arrays and slices directly. C-style
+  `for (initializer; condition; iteration)` uses Rhenium declarations and
+  sends `continue` through the iteration clause; common descending bounds are
+  inferred without a repeated invariant.
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
   endian-independent bit extraction.
 

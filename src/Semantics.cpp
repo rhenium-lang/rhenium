@@ -298,14 +298,155 @@ namespace Rhenium
 			CollectWrittenSymbols(statement->expression.get(), model, symbols);
 			CollectWrittenSymbols(statement->condition.get(), model, symbols);
 			CollectWrittenSymbols(statement->invariant.get(), model, symbols);
+			CollectWrittenSymbols(statement->array_extent.get(), model, symbols);
 			for (const auto& pattern: statement->patterns)
 				CollectWrittenSymbols(pattern.get(), model, symbols);
 			for (const auto& child: statement->statements)
 				CollectAssignedSymbols(child.get(), symbols, model);
 			for (const auto& arm: statement->arms)
 				CollectAssignedSymbols(arm.get(), symbols, model);
+			CollectAssignedSymbols(statement->initializer.get(), symbols, model);
+			CollectAssignedSymbols(statement->iteration.get(), symbols, model);
 			CollectAssignedSymbols(statement->then_branch.get(), symbols, model);
 			CollectAssignedSymbols(statement->else_branch.get(), symbols, model);
+		}
+
+		enum class MonotonicWrite
+		{
+			None,
+			NonIncreasing,
+			Unknown,
+		};
+
+		MonotonicWrite CombineWrites(MonotonicWrite left, MonotonicWrite right)
+		{
+			if (left == MonotonicWrite::Unknown || right == MonotonicWrite::Unknown)
+				return MonotonicWrite::Unknown;
+			if (left == MonotonicWrite::NonIncreasing || right == MonotonicWrite::NonIncreasing)
+				return MonotonicWrite::NonIncreasing;
+			return MonotonicWrite::None;
+		}
+
+		bool IsResolvedSymbol(
+			const Expr*          expression,
+			const void*          symbol,
+			const SemanticModel& model
+		)
+		{
+			if (!expression || expression->kind != Expr::Kind::Name)
+				return false;
+			const ExpressionInfo* info = model.Get(expression);
+			return info && info->symbol == symbol;
+		}
+
+		bool ExpressionWritesSymbol(
+			const Expr*          expression,
+			const void*          symbol,
+			const SemanticModel& model
+		)
+		{
+			if (!expression)
+				return false;
+			if (expression->kind == Expr::Kind::Call && expression->first
+			    && expression->first->kind == Expr::Kind::Name)
+			{
+				const auto function = model.functions.find(expression->first->text);
+				if (function != model.functions.end())
+					for (std::size_t index = 0; index < function->second.parameters.size()
+					                            && index < expression->arguments.size();
+					     ++index)
+						if (function->second.parameters[index].out
+						    && IsResolvedSymbol(expression->arguments[index].get(), symbol, model))
+							return true;
+			}
+			if (ExpressionWritesSymbol(expression->first.get(), symbol, model)
+			    || ExpressionWritesSymbol(expression->second.get(), symbol, model)
+			    || ExpressionWritesSymbol(expression->third.get(), symbol, model))
+				return true;
+			for (const auto& argument: expression->arguments)
+				if (ExpressionWritesSymbol(argument.get(), symbol, model))
+					return true;
+			return false;
+		}
+
+		MonotonicWrite AnalyzeNonIncreasingWrites(
+			const Stmt*          statement,
+			const void*          symbol,
+			const SemanticModel& model,
+			bool                 wrapping = false
+		)
+		{
+			if (!statement)
+				return MonotonicWrite::None;
+			if (statement->kind == Stmt::Kind::Wrapping)
+				return AnalyzeNonIncreasingWrites(
+					statement->then_branch.get(),
+					symbol,
+					model,
+					true
+				);
+
+			MonotonicWrite result = MonotonicWrite::None;
+			if (ExpressionWritesSymbol(statement->expression.get(), symbol, model)
+			    || ExpressionWritesSymbol(statement->condition.get(), symbol, model)
+			    || ExpressionWritesSymbol(statement->invariant.get(), symbol, model)
+			    || ExpressionWritesSymbol(statement->array_extent.get(), symbol, model))
+				return MonotonicWrite::Unknown;
+
+			if (statement->kind == Stmt::Kind::Assignment
+			    && IsResolvedSymbol(statement->condition.get(), symbol, model))
+			{
+				const ExpressionInfo* target         = model.Get(statement->condition.get());
+				bool                  non_increasing = target && target->type.IsUnsignedInteger();
+				if (statement->operation == "=")
+				{
+					const Expr* value = statement->expression.get();
+					non_increasing =
+						non_increasing
+						&& (IsResolvedSymbol(value, symbol, model)
+					        || (value && value->kind == Expr::Kind::Binary && value->first
+					            && IsResolvedSymbol(value->first.get(), symbol, model)
+					            && (value->text == "&" || value->text == "/" || value->text == "%"
+					                || value->text == ">>" || (value->text == "-" && !wrapping))));
+				}
+				else
+					non_increasing =
+						non_increasing
+						&& (statement->operation == "&=" || statement->operation == "/="
+					        || statement->operation == "%=" || statement->operation == ">>="
+					        || (statement->operation == "-=" && !wrapping));
+				result = non_increasing ? MonotonicWrite::NonIncreasing : MonotonicWrite::Unknown;
+			}
+
+			for (const auto& pattern: statement->patterns)
+				if (ExpressionWritesSymbol(pattern.get(), symbol, model))
+					return MonotonicWrite::Unknown;
+			for (const auto& child: statement->statements)
+				result = CombineWrites(
+					result,
+					AnalyzeNonIncreasingWrites(child.get(), symbol, model, wrapping)
+				);
+			for (const auto& arm: statement->arms)
+				result = CombineWrites(
+					result,
+					AnalyzeNonIncreasingWrites(arm.get(), symbol, model, wrapping)
+				);
+			result = CombineWrites(
+				result,
+				AnalyzeNonIncreasingWrites(statement->initializer.get(), symbol, model, wrapping)
+			);
+			result = CombineWrites(
+				result,
+				AnalyzeNonIncreasingWrites(statement->iteration.get(), symbol, model, wrapping)
+			);
+			result = CombineWrites(
+				result,
+				AnalyzeNonIncreasingWrites(statement->then_branch.get(), symbol, model, wrapping)
+			);
+			return CombineWrites(
+				result,
+				AnalyzeNonIncreasingWrites(statement->else_branch.get(), symbol, model, wrapping)
+			);
 		}
 
 		bool ContainsBreakForCurrentLoop(const Stmt* statement)
@@ -314,7 +455,8 @@ namespace Rhenium
 				return false;
 			if (statement->kind == Stmt::Kind::Break)
 				return true;
-			if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::For)
+			if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::RangeFor
+			    || statement->kind == Stmt::Kind::CFor)
 				return false;
 			for (const auto& child: statement->statements)
 				if (ContainsBreakForCurrentLoop(child.get()))
@@ -322,8 +464,31 @@ namespace Rhenium
 			for (const auto& arm: statement->arms)
 				if (ContainsBreakForCurrentLoop(arm.get()))
 					return true;
-			return ContainsBreakForCurrentLoop(statement->then_branch.get())
+			return ContainsBreakForCurrentLoop(statement->initializer.get())
+			    || ContainsBreakForCurrentLoop(statement->iteration.get())
+			    || ContainsBreakForCurrentLoop(statement->then_branch.get())
 			    || ContainsBreakForCurrentLoop(statement->else_branch.get());
+		}
+
+		bool ContainsContinueForCurrentLoop(const Stmt* statement)
+		{
+			if (!statement)
+				return false;
+			if (statement->kind == Stmt::Kind::Continue)
+				return true;
+			if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::RangeFor
+			    || statement->kind == Stmt::Kind::CFor)
+				return false;
+			for (const auto& child: statement->statements)
+				if (ContainsContinueForCurrentLoop(child.get()))
+					return true;
+			for (const auto& arm: statement->arms)
+				if (ContainsContinueForCurrentLoop(arm.get()))
+					return true;
+			return ContainsContinueForCurrentLoop(statement->initializer.get())
+			    || ContainsContinueForCurrentLoop(statement->iteration.get())
+			    || ContainsContinueForCurrentLoop(statement->then_branch.get())
+			    || ContainsContinueForCurrentLoop(statement->else_branch.get());
 		}
 
 		void CollectGotoTargets(const Stmt* statement, std::vector<std::string_view>& targets)
@@ -340,6 +505,8 @@ namespace Rhenium
 				CollectGotoTargets(child.get(), targets);
 			for (const auto& arm: statement->arms)
 				CollectGotoTargets(arm.get(), targets);
+			CollectGotoTargets(statement->initializer.get(), targets);
+			CollectGotoTargets(statement->iteration.get(), targets);
 			CollectGotoTargets(statement->then_branch.get(), targets);
 			CollectGotoTargets(statement->else_branch.get(), targets);
 		}
@@ -977,6 +1144,10 @@ namespace Rhenium
 			CollectJumps(*child, false);
 		for (const auto& arm: statement.arms)
 			CollectJumps(*arm, false);
+		if (statement.initializer)
+			CollectJumps(*statement.initializer, false);
+		if (statement.iteration)
+			CollectJumps(*statement.iteration, false);
 		if (statement.then_branch)
 			CollectJumps(*statement.then_branch, false);
 		if (statement.else_branch)
@@ -1193,7 +1364,7 @@ namespace Rhenium
 					--m_loop_depth;
 					break;
 				}
-			case Stmt::Kind::For:
+			case Stmt::Kind::RangeFor:
 				{
 					ExpressionInfo sequence  = CheckExpression(*statement.expression);
 					Type           loop_type = ResolveType(statement.type);
@@ -1225,6 +1396,41 @@ namespace Rhenium
 							Variable{loop_type, &statement, false}
 						);
 					++m_loop_depth;
+					if (statement.then_branch)
+						CheckStatement(*statement.then_branch);
+					--m_loop_depth;
+					PopScope();
+					break;
+				}
+			case Stmt::Kind::CFor:
+				{
+					PushScope();
+					if (statement.initializer)
+						CheckStatement(*statement.initializer);
+					const Type bool_type = Type::Bool();
+					if (statement.condition)
+					{
+						ExpressionInfo condition =
+							CheckExpression(*statement.condition, &bool_type);
+						if (condition.type != bool_type && !condition.type.IsError())
+							AddError(
+								statement.condition->span,
+								"C-style for-loop condition must have type bool"
+							);
+					}
+					if (statement.invariant)
+					{
+						ExpressionInfo invariant =
+							CheckExpression(*statement.invariant, &bool_type);
+						if (invariant.type != bool_type && !invariant.type.IsError())
+							AddError(
+								statement.invariant->span,
+								"loop invariant must have type bool"
+							);
+					}
+					++m_loop_depth;
+					if (statement.iteration)
+						CheckStatement(*statement.iteration);
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
@@ -2272,7 +2478,7 @@ namespace Rhenium
 		m_terms.clear();
 		m_term_ids.clear();
 		m_result_summary_stack.clear();
-		m_loop_invariants.clear();
+		m_loop_contexts.clear();
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind == Decl::Kind::Global && declaration->global
@@ -2297,7 +2503,7 @@ namespace Rhenium
 	void Prover::ProveFunction(const FunctionDecl& function)
 	{
 		m_wrapping_depth = 0;
-		m_loop_invariants.clear();
+		m_loop_contexts.clear();
 		Facts      facts;
 		const auto symbol = m_model->functions.find(function.name);
 		if (symbol != m_model->functions.end())
@@ -2348,7 +2554,7 @@ namespace Rhenium
 		if (function.body)
 			ProveStatement(*function.body, facts);
 		m_wrapping_depth = 0;
-		m_loop_invariants.clear();
+		m_loop_contexts.clear();
 	}
 
 	void Prover::ReduceFacts(Facts& facts) const
@@ -2756,7 +2962,8 @@ namespace Rhenium
 				                             : flow;
 			case Stmt::Kind::Label: return flow;
 			case Stmt::Kind::While:
-			case Stmt::Kind::For:
+			case Stmt::Kind::RangeFor:
+			case Stmt::Kind::CFor:
 			case Stmt::Kind::Break:
 			case Stmt::Kind::Continue:
 			case Stmt::Kind::Goto: flow.summary_supported = false; return flow;
@@ -3154,13 +3361,29 @@ namespace Rhenium
 						next = Interval::Unknown();
 					TermId                                 preserved_length_bound = 0;
 					std::vector<std::pair<TermId, TermId>> preserved_relations;
-					if (statement.operation == "-=" && target && target->type.IsUnsignedInteger())
+					const TermId assignment_source_term = TermFor(*statement.expression);
+					const bool   plain_non_increasing =
+						statement.operation == "=" && assignment_source_term != 0
+						&& ProvesTermLessEqual(assignment_source_term, target_term, facts);
+					const bool augmented_non_increasing =
+						statement.operation == "&=" || statement.operation == "/="
+						|| statement.operation == "%=" || statement.operation == ">>="
+						|| (statement.operation == "-="
+					        && (m_wrapping_depth == 0
+					            || ProvesLessEqual(
+									*statement.expression,
+									*statement.condition,
+									facts
+								)));
+					if (target && target->type.IsUnsignedInteger()
+					    && (plain_non_increasing || augmented_non_increasing))
 					{
 						if (const auto relation = facts.less_than_length.find(target_term);
 						    relation != facts.less_than_length.end())
 							preserved_length_bound = relation->second;
 						for (const auto& relation: facts.less_equal)
-							if (relation.first == target_term)
+							if (relation.first == target_term
+							    && !TermDependsOn(relation.second, target_symbol))
 								preserved_relations.push_back(relation);
 					}
 
@@ -3240,7 +3463,14 @@ namespace Rhenium
 					CollectWrittenSymbols(statement.condition.get(), *m_model, assigned);
 					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
 					Facts      body_facts = facts;
-					ForgetAssigned(body_facts, assigned.data(), assigned.size());
+					ForgetLoopAssigned(
+						body_facts,
+						assigned.data(),
+						assigned.size(),
+						statement.then_branch.get(),
+						nullptr,
+						statement.condition.get()
+					);
 					if (statement.invariant)
 						RefineTrue(*statement.invariant, body_facts);
 					// The condition is evaluated at every loop header, not only with
@@ -3248,24 +3478,31 @@ namespace Rhenium
 					// been forgotten and the invariant has been assumed.
 					ProveExpression(*statement.condition, body_facts);
 					RefineTrue(*statement.condition, body_facts);
-					m_loop_invariants.push_back(statement.invariant.get());
+					m_loop_contexts.push_back(LoopProofContext{statement.invariant.get(), true});
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
-					m_loop_invariants.pop_back();
+					m_loop_contexts.pop_back();
 					if (statement.invariant && !Terminates(statement.then_branch.get())
 					    && !ProveCondition(*statement.invariant, body_facts))
 						Obligation(
 							statement.invariant->span,
 							"cannot establish loop invariant on the back edge"
 						);
-					ForgetAssigned(facts, assigned.data(), assigned.size());
+					ForgetLoopAssigned(
+						facts,
+						assigned.data(),
+						assigned.size(),
+						statement.then_branch.get(),
+						nullptr,
+						statement.condition.get()
+					);
 					if (statement.invariant)
 						RefineTrue(*statement.invariant, facts);
 					if (!has_break)
 						RefineFalse(*statement.condition, facts);
 					break;
 				}
-			case Stmt::Kind::For:
+			case Stmt::Kind::RangeFor:
 				{
 					ProveExpression(*statement.expression, facts);
 					std::vector<const void*> assigned;
@@ -3277,11 +3514,106 @@ namespace Rhenium
 					    && info->type.element->bit_width <= 64)
 						body_facts.intervals[SymbolTerm(&statement, *info->type.element)] =
 							Interval{true, 0, IntegerMaximum(*info->type.element)};
-					m_loop_invariants.push_back(nullptr);
+					m_loop_contexts.push_back(LoopProofContext{});
 					if (statement.then_branch)
 						ProveStatement(*statement.then_branch, body_facts);
-					m_loop_invariants.pop_back();
+					m_loop_contexts.pop_back();
 					ForgetAssigned(facts, assigned.data(), assigned.size());
+					break;
+				}
+			case Stmt::Kind::CFor:
+				{
+					if (statement.initializer)
+						ProveStatement(*statement.initializer, facts);
+					if (statement.condition)
+						DiagnoseImpossibleConditionTerms(*statement.condition, facts);
+					if (statement.invariant && !ProveCondition(*statement.invariant, facts))
+						Obligation(
+							statement.invariant->span,
+							"cannot establish loop invariant before the first iteration"
+						);
+
+					std::vector<const void*> assigned;
+					CollectAssignedSymbols(statement.then_branch.get(), assigned, *m_model);
+					CollectAssignedSymbols(statement.iteration.get(), assigned, *m_model);
+					CollectWrittenSymbols(statement.condition.get(), *m_model, assigned);
+					const bool has_break = ContainsBreakForCurrentLoop(statement.then_branch.get());
+					const bool has_continue =
+						ContainsContinueForCurrentLoop(statement.then_branch.get());
+					Facts header_facts = facts;
+					ForgetLoopAssigned(
+						header_facts,
+						assigned.data(),
+						assigned.size(),
+						statement.then_branch.get(),
+						statement.iteration.get(),
+						statement.condition.get()
+					);
+					if (statement.invariant)
+						RefineTrue(*statement.invariant, header_facts);
+					if (statement.condition)
+					{
+						ProveExpression(*statement.condition, header_facts);
+						RefineTrue(*statement.condition, header_facts);
+					}
+
+					Facts body_facts = header_facts;
+					m_loop_contexts.push_back(LoopProofContext{statement.invariant.get(), false});
+					if (statement.then_branch)
+						ProveStatement(*statement.then_branch, body_facts);
+					m_loop_contexts.pop_back();
+
+					const bool has_back_edge =
+						!Terminates(statement.then_branch.get()) || has_continue;
+					if (has_back_edge)
+					{
+						Facts iteration_facts = body_facts;
+						if (has_continue)
+						{
+							iteration_facts = header_facts;
+							std::vector<const void*> body_assigned;
+							CollectAssignedSymbols(
+								statement.then_branch.get(),
+								body_assigned,
+								*m_model
+							);
+							ForgetLoopAssigned(
+								iteration_facts,
+								body_assigned.data(),
+								body_assigned.size(),
+								statement.then_branch.get(),
+								nullptr,
+								nullptr
+							);
+						}
+						if (statement.iteration)
+							ProveStatement(*statement.iteration, iteration_facts);
+						if (statement.invariant
+						    && !ProveCondition(*statement.invariant, iteration_facts))
+							Obligation(
+								statement.invariant->span,
+								"cannot establish loop invariant on the back edge"
+							);
+					}
+
+					ForgetLoopAssigned(
+						facts,
+						assigned.data(),
+						assigned.size(),
+						statement.then_branch.get(),
+						statement.iteration.get(),
+						statement.condition.get()
+					);
+					if (statement.invariant)
+						RefineTrue(*statement.invariant, facts);
+					if (statement.condition && !has_break)
+						RefineFalse(*statement.condition, facts);
+					if (statement.initializer
+					    && statement.initializer->kind == Stmt::Kind::Variable)
+					{
+						const void* local[]{statement.initializer.get()};
+						ForgetAssigned(facts, local, 1);
+					}
 					break;
 				}
 			case Stmt::Kind::Match:
@@ -3331,8 +3663,9 @@ namespace Rhenium
 				}
 			case Stmt::Kind::Break: break;
 			case Stmt::Kind::Continue:
-				if (!m_loop_invariants.empty() && m_loop_invariants.back()
-				    && !ProveCondition(*m_loop_invariants.back(), facts))
+				if (!m_loop_contexts.empty() && m_loop_contexts.back().check_on_continue
+				    && m_loop_contexts.back().invariant
+				    && !ProveCondition(*m_loop_contexts.back().invariant, facts))
 					Obligation(
 						statement.span,
 						"cannot establish loop invariant on `continue` edge"
@@ -4360,6 +4693,79 @@ namespace Rhenium
 			else
 				++nonzero;
 		}
+	}
+
+	void Prover::ForgetLoopAssigned(
+		Facts&             facts,
+		const void* const* symbols,
+		std::size_t        symbol_count,
+		const Stmt*        body,
+		const Stmt*        iteration,
+		const Expr*        condition
+	) const
+	{
+		struct PreservedInterval
+		{
+			TermId   term;
+			Interval interval;
+		};
+		std::vector<PreservedInterval>         intervals;
+		std::vector<std::pair<TermId, TermId>> less_equal;
+		std::vector<std::pair<TermId, TermId>> less_than_length;
+		std::vector<const void*>               considered;
+		auto                                   depends_on_assigned = [&](TermId term)
+		{
+			for (std::size_t index = 0; index < symbol_count; ++index)
+				if (symbols[index] && TermDependsOn(term, symbols[index]))
+					return true;
+			return false;
+		};
+		auto is_symbol_term = [&](TermId term, const void* symbol)
+		{
+			return term != 0 && term < m_terms.size()
+			    && m_terms[term].operation == TermOperation::Symbol
+			    && m_terms[term].symbol == symbol;
+		};
+
+		for (std::size_t index = 0; index < symbol_count; ++index)
+		{
+			const void* symbol = symbols[index];
+			if (!symbol
+			    || std::find(considered.begin(), considered.end(), symbol) != considered.end())
+				continue;
+			considered.push_back(symbol);
+			const MonotonicWrite writes = CombineWrites(
+				AnalyzeNonIncreasingWrites(body, symbol, *m_model),
+				AnalyzeNonIncreasingWrites(iteration, symbol, *m_model)
+			);
+			if (writes != MonotonicWrite::NonIncreasing
+			    || ExpressionWritesSymbol(condition, symbol, *m_model))
+				continue;
+
+			for (const auto& [term, interval]: facts.intervals)
+				if (is_symbol_term(term, symbol) && interval.known)
+				{
+					const PreservedInterval preserved{
+						term,
+						Interval{true, 0, interval.upper}
+					};
+					intervals.push_back(preserved);
+				}
+			for (const auto& relation: facts.less_equal)
+				if (is_symbol_term(relation.first, symbol) && !depends_on_assigned(relation.second))
+					less_equal.push_back(relation);
+			for (const auto& relation: facts.less_than_length)
+				if (is_symbol_term(relation.first, symbol) && !depends_on_assigned(relation.second))
+					less_than_length.push_back(relation);
+		}
+
+		ForgetAssigned(facts, symbols, symbol_count);
+		for (const PreservedInterval& preserved: intervals)
+			facts.intervals[preserved.term] = preserved.interval;
+		facts.less_equal.insert(facts.less_equal.end(), less_equal.begin(), less_equal.end());
+		for (const auto& relation: less_than_length)
+			facts.less_than_length[relation.first] = relation.second;
+		ReduceFacts(facts);
 	}
 
 	bool Prover::ProveCondition(const Expr& condition, const Facts& facts) const

@@ -179,6 +179,17 @@ extern void bad_array(u8[4] bytes);
 		EXPECT_TRUE(HasMessage(checked, "not every path"));
 	}
 
+	TEST(RheniumTypeChecker, ChecksCForConditionsAndInitializerScope)
+	{
+		Checked checked = TypeCheck(R"rhn(void invalid() {
+    for (var u32 index = 0u32; index; index += 1u32) {}
+    index = 0u32;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked, "C-style for-loop condition must have type bool"));
+		EXPECT_TRUE(HasMessage(checked, "unknown name `index`"));
+	}
+
 	TEST(RheniumTypeChecker, ValidatesFunctionLocalGotoTargetsAndScopeEntry)
 	{
 		Checked accepted = TypeCheck(R"rhn(

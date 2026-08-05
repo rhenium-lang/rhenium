@@ -96,6 +96,9 @@ The backend:
   allocation-failure `abort`, and reverse-order `free` calls on every lexical
   or explicit lifetime-ending edge;
 - emits range-`for` as a length-driven induction loop;
+- emits C-style `for` as condition/body/iteration/exit blocks, with `continue`
+  targeting the iteration block and loop-initializer storage scoped through
+  the exit;
 - marks proved ordinary signed/unsigned arithmetic with `nsw`/`nuw` and leaves
   explicitly wrapping arithmetic unflagged;
 - casts shift counts to the left operand width after proof;

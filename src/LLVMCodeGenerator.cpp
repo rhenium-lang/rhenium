@@ -873,7 +873,8 @@ namespace Rhenium
 						break;
 					case Stmt::Kind::If: EmitIf(statement); break;
 					case Stmt::Kind::While: EmitWhile(statement); break;
-					case Stmt::Kind::For: EmitFor(statement); break;
+					case Stmt::Kind::RangeFor: EmitRangeFor(statement); break;
+					case Stmt::Kind::CFor: EmitCFor(statement); break;
 					case Stmt::Kind::Match: EmitMatch(statement); break;
 					case Stmt::Kind::Break:
 						if (!m_break_targets.empty())
@@ -1006,7 +1007,7 @@ namespace Rhenium
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 			}
 
-			void EmitFor(const Stmt& statement)
+			void EmitRangeFor(const Stmt& statement)
 			{
 				Value        sequence = EmitExpression(*statement.expression);
 				LLVMValueRef length   = SequenceLength(sequence);
@@ -1090,6 +1091,62 @@ namespace Rhenium
 				LLVM().LLVMBuildStore(m_builder.get(), next, index_address);
 				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+			}
+
+			void EmitCFor(const Stmt& statement)
+			{
+				PushScope(statement.span);
+				if (statement.initializer)
+					EmitStatement(*statement.initializer);
+				const std::size_t loop_scope_depth = m_scopes.size();
+				LLVMBasicBlockRef condition_block  = LLVM().LLVMAppendBasicBlockInContext(
+                    m_context.get(),
+                    m_current_function,
+                    "cfor.cond"
+                );
+				LLVMBasicBlockRef body_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"cfor.body"
+				);
+				LLVMBasicBlockRef iteration_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"cfor.iter"
+				);
+				LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"cfor.end"
+				);
+				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
+				if (statement.condition)
+				{
+					Value condition = EmitExpression(*statement.condition);
+					LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, body_block, end_block);
+				}
+				else
+					LLVM().LLVMBuildBr(m_builder.get(), body_block);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
+				m_break_targets.push_back(BranchTarget{end_block, loop_scope_depth});
+				m_continue_targets.push_back(BranchTarget{iteration_block, loop_scope_depth});
+				if (statement.then_branch)
+					EmitStatement(*statement.then_branch);
+				m_continue_targets.pop_back();
+				m_break_targets.pop_back();
+				if (!IsTerminated(m_builder.get()))
+					LLVM().LLVMBuildBr(m_builder.get(), iteration_block);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), iteration_block);
+				if (statement.iteration)
+					EmitStatement(*statement.iteration);
+				if (!IsTerminated(m_builder.get()))
+					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+				PopScope();
 			}
 
 			void EmitMatch(const Stmt& statement)

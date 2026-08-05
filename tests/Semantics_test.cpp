@@ -1304,4 +1304,119 @@ requires k < u32.max - 1
 			"condition term is provably always false"
 		);
 	}
+
+	TEST(RheniumSemantics, CForConditionProvesCanonicalIndexAndIncrement)
+	{
+		CheckedSource checked = Check(R"rhn(void clear(u8[] output) {
+    for (var usize index = 0usize; index < output.len; index += 1usize) {
+        output[index] = 0u8;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, CForContinueEdgesStillProveTheIterationClause)
+	{
+		CheckedSource bounded = Check(R"rhn(void skip(usize limit) {
+    for (var usize index = 0usize; index < limit; index += 1usize) {
+        continue;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bounded.semantics.diagnostics));
+
+		CheckedSource unbounded = Check(R"rhn(void unsafe() {
+    for (var u8 index = 0u8; true; index += 1u8) {
+        continue;
+    }
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(unbounded.semantics, "cannot establish that `+=` does not overflow")
+		);
+		EXPECT_TRUE(HasPhase(unbounded.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, InfersDescendingLoopUpperBoundWithoutRepeatedInvariant)
+	{
+		CheckedSource checked = Check(R"rhn(void fill(u32 limit, u32 start)
+requires start <= limit
+requires limit < u32.max
+{
+    var u32[limit + 1u32] values;
+    var u32 index = start;
+    while (index > 0u32) {
+        values[index] = values[index - 1u32];
+        index = index - 1u32;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(checked.semantics.proof_complete);
+	}
+
+	TEST(RheniumSemantics, DoesNotPreserveUpperBoundAcrossAnIncreasingLoopWrite)
+	{
+		CheckedSource checked = Check(R"rhn(void unsafe(u32 limit, u32 start)
+requires start <= limit
+requires limit < u32.max
+{
+    var u32[limit + 1u32] values;
+    var u32 index = start;
+    while (index > 0u32) {
+        values[index] = 0u32;
+        index += 1u32;
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that this index is in bounds"));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+	}
+
+	TEST(RheniumSemantics, ProvesSafeOptimizedChooseKLoopAndRejectsTheUnoptimizedBound)
+	{
+		CheckedSource safe = Check(R"rhn(u32 min(u32 a, u32 b) {
+    if (a > b) { return b; } else { return a; }
+}
+u32 choose(u32 n, u32 k)
+requires k <= n
+requires n < u32.max
+{
+    var u32 selected = min(k, n - k);
+    var u32[selected + 1u32] values;
+    values[0u32] = 1u32;
+    for (var u32 row = 1u32; row < n + 1u32; row += 1u32) {
+        var u32 column = min(row, selected);
+        for (; column > 0u32; column -= 1u32) {
+            wrapping { values[column] += values[column - 1u32]; }
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(safe.semantics.diagnostics));
+		EXPECT_TRUE(safe.semantics.proof_complete);
+
+		CheckedSource unsafe = Check(R"rhn(u32 min(u32 a, u32 b) {
+    if (a > b) { return b; } else { return a; }
+}
+void choose_storage(u32 n, u32 k)
+requires k <= n
+requires n < u32.max
+{
+    var u32 selected = min(k, n - k);
+    var u32[selected + 1u32] values;
+    var u32 row = 2u32;
+    var u32 column = min(row, k);
+    while (column > 0u32) {
+        values[column] = 0u32;
+        column -= 1u32;
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(unsafe.semantics, "cannot establish that this index is in bounds"));
+	}
 }  // namespace

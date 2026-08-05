@@ -1,22 +1,28 @@
 module examples.n_choose_k;
-u32 n_choose_k(u32 n, u32 k) requires n <= 12u32 {
-    if (k > n) {
-        return 0u32;
+u32 min(u32 a, u32 b) {
+    if (a > b) {
+        return b;
+    } else {
+        return a;
     }
-    var u32[k + 1u32] dp;
+}
+
+u32 n_choose_k(u32 n, u32 k) requires k <= n requires n <= 34u32 {
+    var u32 selected = min(k, n - k);
+    var u32[selected + 1u32] dp;
     dp[0u32] = 1u32;
-    var u32 row = 0u32;
-    while (row < n) {
-        var u32 column = k;
-        while (column > 0u32) invariant column <= k {
+    for (var u32 row = 1u32; row < n + 1u32; row += 1u32) {
+        var u32 column = min(row, selected);
+        for (; column > 0u32; column -= 1u32) {
+            // With n <= 34 all partial sums fit u32. The prover does not yet
+            // carry quantified facts about array contents, so `wrapping`
+            // supplies explicit modulo semantics without changing this result.
             wrapping {
                 dp[column] += dp[column - 1u32];
             }
-            column -= 1u32;
         }
-        row += 1u32;
     }
-    return dp[k];
+    return dp[selected];
 }
 
 i32 main() {

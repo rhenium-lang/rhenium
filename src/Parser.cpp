@@ -607,9 +607,12 @@ namespace Rhenium
 	std::unique_ptr<Stmt> Parser::ParseForStatement()
 	{
 		const SourceSpan begin         = Previous().span;
-		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::For);
 		const bool       parenthesized = Match(TokenKind::LeftParen);
-		statement->type                = ParseType();
+		if (parenthesized && IsCForClause())
+			return ParseCForStatement(begin);
+
+		auto statement            = std::make_unique<Stmt>(Stmt::Kind::RangeFor);
+		statement->type           = ParseType();
 		std::optional<Token> name = Expect(TokenKind::Identifier, "expected loop variable name");
 		statement->name           = name ? name->text : "<error>";
 		statement->name_span      = name ? name->span : Current().span;
@@ -617,6 +620,78 @@ namespace Rhenium
 		statement->expression = ParseExpression();
 		if (parenthesized)
 			Expect(TokenKind::RightParen, "expected `)` after range-for clause");
+		statement->then_branch = ParseBlock();
+		statement->span        = SourceSpan::Join(begin, statement->then_branch->span);
+		return statement;
+	}
+
+	bool Parser::IsCForClause() const
+	{
+		Lexer       lookahead   = m_lexer;
+		Token       token       = Current();
+		std::size_t parentheses = 0;
+		std::size_t brackets    = 0;
+		std::size_t braces      = 0;
+		for (;;)
+		{
+			if (token.kind == TokenKind::End)
+				return true;
+			const bool top_level = parentheses == 0 && brackets == 0 && braces == 0;
+			if (top_level && token.kind == TokenKind::KwIn)
+				return false;
+			if (top_level
+			    && (token.kind == TokenKind::Semicolon || token.kind == TokenKind::RightParen))
+				return true;
+
+			switch (token.kind)
+			{
+				case TokenKind::LeftParen: ++parentheses; break;
+				case TokenKind::RightParen:
+					if (parentheses != 0)
+						--parentheses;
+					break;
+				case TokenKind::LeftBracket: ++brackets; break;
+				case TokenKind::RightBracket:
+					if (brackets != 0)
+						--brackets;
+					break;
+				case TokenKind::LeftBrace: ++braces; break;
+				case TokenKind::RightBrace:
+					if (braces != 0)
+						--braces;
+					break;
+				default: break;
+			}
+			token = lookahead.Next();
+		}
+	}
+
+	std::unique_ptr<Stmt> Parser::ParseCForStatement(SourceSpan begin)
+	{
+		auto statement = std::make_unique<Stmt>(Stmt::Kind::CFor);
+		if (Match(TokenKind::Semicolon))
+		{
+			// Empty initializer.
+		}
+		else if (Match(TokenKind::KwConst))
+			statement->initializer = ParseVariableStatement(true);
+		else if (Match(TokenKind::KwVar))
+			statement->initializer = ParseVariableStatement(false);
+		else
+		{
+			statement->initializer = ParseExpressionOrAssignmentClause(false);
+			Expect(TokenKind::Semicolon, "expected `;` after for-loop initializer");
+		}
+
+		if (!Check(TokenKind::Semicolon))
+			statement->condition = ParseExpression();
+		Expect(TokenKind::Semicolon, "expected `;` after for-loop condition");
+
+		if (!Check(TokenKind::RightParen))
+			statement->iteration = ParseExpressionOrAssignmentClause(false);
+		Expect(TokenKind::RightParen, "expected `)` after C-style for-loop clauses");
+		if (Match(TokenKind::KwInvariant))
+			statement->invariant = ParseExpression();
 		statement->then_branch = ParseBlock();
 		statement->span        = SourceSpan::Join(begin, statement->then_branch->span);
 		return statement;
@@ -694,6 +769,16 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseExpressionOrAssignmentStatement()
 	{
+		auto statement = ParseExpressionOrAssignmentClause(true);
+		if (!statement || statement->kind == Stmt::Kind::Label)
+			return statement;
+		std::optional<Token> end = Expect(TokenKind::Semicolon, "expected `;` after expression");
+		statement->span.end      = end ? end->span.end : Previous().span.end;
+		return statement;
+	}
+
+	std::unique_ptr<Stmt> Parser::ParseExpressionOrAssignmentClause(bool allow_label)
+	{
 		auto expression = ParseExpression();
 		if (!expression)
 		{
@@ -701,7 +786,7 @@ namespace Rhenium
 		}
 		auto statement        = std::make_unique<Stmt>();
 		statement->span.begin = expression->span.begin;
-		if (expression->kind == Expr::Kind::Name && Match(TokenKind::Colon))
+		if (allow_label && expression->kind == Expr::Kind::Name && Match(TokenKind::Colon))
 		{
 			statement->kind      = Stmt::Kind::Label;
 			statement->name      = expression->text;
@@ -721,8 +806,8 @@ namespace Rhenium
 			statement->kind       = Stmt::Kind::Expression;
 			statement->expression = std::move(expression);
 		}
-		std::optional<Token> end = Expect(TokenKind::Semicolon, "expected `;` after expression");
-		statement->span.end      = end ? end->span.end : Previous().span.end;
+		statement->span.end =
+			statement->expression ? statement->expression->span.end : Previous().span.end;
 		return statement;
 	}
 

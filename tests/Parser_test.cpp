@@ -83,7 +83,7 @@ finish:
 			Stmt::Kind::Assignment,
 			Stmt::Kind::If,
 			Stmt::Kind::While,
-			Stmt::Kind::For,
+			Stmt::Kind::RangeFor,
 			Stmt::Kind::Goto,
 			Stmt::Kind::Label,
 			Stmt::Kind::Match,
@@ -98,6 +98,38 @@ finish:
 		EXPECT_EQ(body.statements[7]->name, "finish");
 		EXPECT_EQ(body.statements[8]->patterns.size(), 2u);
 		EXPECT_EQ(body.statements[8]->patterns[1], nullptr);
+	}
+
+	TEST(RheniumParser, DistinguishesRangeAndCStyleForLoopsWithoutBacktrackingTheAst)
+	{
+		Parsed parsed = Parse(R"rhn(void loops(const u8[] input) {
+    for (u8 byte in input) { if (byte == 0u8) { continue; } }
+    for (var usize index = 0usize; index < input.len; index += 1usize) {
+        if (input[index] == 0u8) { break; }
+    }
+    for (;;) { break; }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Stmt& body = *parsed.result.module->declarations[0]->function->body;
+		ASSERT_EQ(body.statements.size(), 3u);
+		EXPECT_EQ(body.statements[0]->kind, Stmt::Kind::RangeFor);
+		const Stmt& counted = *body.statements[1];
+		ASSERT_EQ(counted.kind, Stmt::Kind::CFor);
+		ASSERT_NE(counted.initializer, nullptr);
+		EXPECT_EQ(counted.initializer->kind, Stmt::Kind::Variable);
+		EXPECT_EQ(counted.initializer->name, "index");
+		ASSERT_NE(counted.condition, nullptr);
+		EXPECT_EQ(counted.condition->kind, Expr::Kind::Binary);
+		EXPECT_EQ(counted.condition->text, "<");
+		ASSERT_NE(counted.iteration, nullptr);
+		EXPECT_EQ(counted.iteration->kind, Stmt::Kind::Assignment);
+		EXPECT_EQ(counted.iteration->operation, "+=");
+		const Stmt& infinite = *body.statements[2];
+		EXPECT_EQ(infinite.kind, Stmt::Kind::CFor);
+		EXPECT_EQ(infinite.initializer, nullptr);
+		EXPECT_EQ(infinite.condition, nullptr);
+		EXPECT_EQ(infinite.iteration, nullptr);
 	}
 
 	TEST(RheniumParser, AppliesTheDocumentedBinaryPrecedence)

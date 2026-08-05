@@ -267,6 +267,12 @@ namespace Rhenium
 			std::vector<TermId> upper_bounds;
 		};
 
+		struct LoopProofContext
+		{
+			const Expr* invariant         = nullptr;
+			bool        check_on_continue = true;
+		};
+
 		void           ProveFunction(const FunctionDecl& function);
 		void           ProveStatement(const Stmt& statement, Facts& facts);
 		void           ProveExpression(const Expr& expression, Facts& facts);
@@ -306,6 +312,14 @@ namespace Rhenium
 			const void* const* symbols,
 			std::size_t        symbol_count
 		) const;
+		void ForgetLoopAssigned(
+			Facts&             facts,
+			const void* const* symbols,
+			std::size_t        symbol_count,
+			const Stmt*        body,
+			const Stmt*        iteration,
+			const Expr*        condition
+		) const;
 		bool   ProveCondition(const Expr& condition, const Facts& facts) const;
 		bool   ProveIndex(const Expr& expression, const Facts& facts) const;
 		TermId TermFor(const Expr& expression) const;
@@ -321,7 +335,7 @@ namespace Rhenium
 		SemanticModel*                                               m_model = nullptr;
 		Facts                                                        m_jump_facts;
 		std::vector<std::string_view>                                m_targeted_labels;
-		std::vector<const Expr*>                                     m_loop_invariants;
+		std::vector<LoopProofContext>                                m_loop_contexts;
 		mutable std::vector<ProofTerm>                               m_terms;
 		mutable std::unordered_map<ProofTerm, TermId, ProofTermHash> m_term_ids;
 		mutable std::vector<const FunctionDecl*>                     m_result_summary_stack;

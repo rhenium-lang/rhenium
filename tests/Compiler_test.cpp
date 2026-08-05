@@ -332,6 +332,50 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
+	TEST(RheniumCompiler, CForLowersContinueThroughIterationAndBreakToExit)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "c_for.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+u8 c_for_storage(usize count)
+requires count > 0usize
+{
+    var bool once = true;
+    for (var u8[count] values; once; once = false) {
+        values[0usize] = 7u8;
+    }
+    return 7u8;
+}
+
+i32 main() {
+    var u32 total = 0u32;
+    for (var u32 index = 0u32; index < 10u32; index += 1u32) {
+        if (index == 2u32) { continue; }
+        if (index == 8u32) { break; }
+        wrapping { total += index; }
+    }
+    for (;;) { break; }
+    if (c_for_storage(32usize) != 7u8) { return 2i32; }
+    return total == 26u32 ? 0i32 : 1i32;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_NE(result.llvm_ir.find("cfor.cond"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("cfor.iter"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("call ptr @calloc"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("call void @free"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
+
 	TEST(RheniumCompiler, NeverEmitsUncheckedMemoryAccess)
 	{
 		const std::string object = TemporaryPath();

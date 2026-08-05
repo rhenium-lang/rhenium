@@ -64,11 +64,14 @@ namespace Rhenium
 		std::unique_ptr<Stmt> ParseIfStatement();
 		std::unique_ptr<Stmt> ParseWhileStatement();
 		std::unique_ptr<Stmt> ParseForStatement();
+		std::unique_ptr<Stmt> ParseCForStatement(SourceSpan begin);
 		std::unique_ptr<Stmt> ParseMatchStatement();
 		std::unique_ptr<Stmt> ParseReturnStatement();
 		std::unique_ptr<Stmt> ParseGotoStatement();
 		std::unique_ptr<Stmt> ParseWrappingStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();
+		std::unique_ptr<Stmt> ParseExpressionOrAssignmentClause(bool allow_label);
+		bool                  IsCForClause() const;
 
 		std::unique_ptr<Expr> ParseExpression();
 		std::unique_ptr<Expr> ParseConditional();

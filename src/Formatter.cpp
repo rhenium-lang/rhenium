@@ -249,12 +249,14 @@ namespace Rhenium
 		{
 			if (!statement)
 				return;
-			if (statement->kind == Stmt::Kind::Variable || statement->kind == Stmt::Kind::For)
+			if (statement->kind == Stmt::Kind::Variable || statement->kind == Stmt::Kind::RangeFor)
 				spans.push_back(statement->type.span);
 			for (const auto& child: statement->statements)
 				CollectStatementTypeSpans(child.get(), spans);
 			for (const auto& arm: statement->arms)
 				CollectStatementTypeSpans(arm.get(), spans);
+			CollectStatementTypeSpans(statement->initializer.get(), spans);
+			CollectStatementTypeSpans(statement->iteration.get(), spans);
 			CollectStatementTypeSpans(statement->then_branch.get(), spans);
 			CollectStatementTypeSpans(statement->else_branch.get(), spans);
 		}
@@ -269,6 +271,8 @@ namespace Rhenium
 				CollectLabelColons(child.get(), offsets);
 			for (const auto& arm: statement->arms)
 				CollectLabelColons(arm.get(), offsets);
+			CollectLabelColons(statement->initializer.get(), offsets);
+			CollectLabelColons(statement->iteration.get(), offsets);
 			CollectLabelColons(statement->then_branch.get(), offsets);
 			CollectLabelColons(statement->else_branch.get(), offsets);
 		}
@@ -328,6 +332,7 @@ namespace Rhenium
 		unsigned                       brace_depth          = 0;
 		unsigned                       pending_conditionals = 0;
 		std::vector<bool>              wrapped_parentheses;
+		std::vector<bool>              for_parentheses;
 		unsigned                       wrapped_depth = 0;
 		for (;;)
 		{
@@ -375,7 +380,21 @@ namespace Rhenium
 			if (token.kind == TokenKind::Semicolon)
 			{
 				writer.Text(";");
-				writer.NewLine();
+				if (!for_parentheses.empty() && for_parentheses.back())
+				{
+					Lexer       lookahead = lexer;
+					const Token next      = lookahead.Next();
+					if (next.kind == TokenKind::Semicolon || next.kind == TokenKind::RightParen)
+					{
+						// Keep empty C-style for clauses compact: `for (;;)`.
+					}
+					else if (!wrapped_parentheses.empty() && wrapped_parentheses.back())
+						writer.NewLine(false, wrapped_depth);
+					else
+						writer.Space();
+				}
+				else
+					writer.NewLine();
 				previous = token.kind;
 				continue;
 			}
@@ -420,6 +439,7 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::LeftParen)
 			{
+				const bool for_header = previous == TokenKind::KwFor;
 				if (previous == TokenKind::KwIf || previous == TokenKind::KwWhile
 				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch)
 					writer.Space();
@@ -427,6 +447,7 @@ namespace Rhenium
 				const bool wrap =
 					ShouldWrapParenthesizedGroup(lexer, writer.Column(), max_line_length);
 				wrapped_parentheses.push_back(wrap);
+				for_parentheses.push_back(for_header);
 				if (wrap)
 				{
 					++wrapped_depth;
@@ -437,6 +458,8 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::RightParen)
 			{
+				if (!for_parentheses.empty())
+					for_parentheses.pop_back();
 				if (!wrapped_parentheses.empty())
 				{
 					const bool wrapped = wrapped_parentheses.back();

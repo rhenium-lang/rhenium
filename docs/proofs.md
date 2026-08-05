@@ -229,8 +229,10 @@ may cross a call.
 
 ## Loops
 
-Range-`for` knows the element type. Canonical counter loops receive interval
-refinement from their condition. An `invariant` supplies an additional
+Range-`for` knows the element type. Canonical `while` and C-style `for` counter
+loops receive interval refinement from their condition. A C-style `continue`
+edge flows through its iteration statement before returning to the condition.
+An `invariant` supplies an additional
 induction fact:
 
 ```rhenium
@@ -247,6 +249,17 @@ entry. It then forgets values assigned by the loop, assumes the invariant and
 loop condition for an arbitrary iteration, and proves the invariant on every
 reaching `continue` edge and on the ordinary fallthrough back edge. It is not
 emitted as an assertion.
+
+The current abstract interpreter synthesizes a common descending-loop
+invariant directly from formal term facts. If an unsigned variable has an
+incoming upper-bound or array-length relation and every resolved write in the
+loop is non-increasing, that relation is retained at the arbitrary loop header.
+Recognized transfers include exact subtraction, bitwise AND, division,
+remainder, and right shift. The assignment transfer then proves the relation
+again on the back edge. This is declaration-identity and AST based; names and
+formatted source strings do not participate. Calls through `out`, wrapping
+subtraction, increasing assignments, and unrecognized writes disable the
+inference conservatively.
 
 A loop condition is negated only on its normal condition-false exit. When a
 `while` contains a `break` for that loop, the current prover conservatively

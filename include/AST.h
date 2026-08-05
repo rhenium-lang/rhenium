@@ -86,7 +86,8 @@ namespace Rhenium
 			Return,
 			If,
 			While,
-			For,
+			RangeFor,
+			CFor,
 			Match,
 			Break,
 			Continue,
@@ -106,6 +107,8 @@ namespace Rhenium
 		std::unique_ptr<Expr>              expression;
 		std::unique_ptr<Expr>              condition;
 		std::unique_ptr<Expr>              invariant;
+		std::unique_ptr<Stmt>              initializer;
+		std::unique_ptr<Stmt>              iteration;
 		std::unique_ptr<Stmt>              then_branch;
 		std::unique_ptr<Stmt>              else_branch;
 		std::vector<std::unique_ptr<Stmt>> statements;

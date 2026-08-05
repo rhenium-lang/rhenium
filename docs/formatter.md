@@ -65,6 +65,8 @@ It normalizes:
 - compact unary operators such as `-value`, `~mask`, `&object`, and `*pointer`;
 - one space after commas and colons where they are not line-broken;
 - braces and semicolon-terminated statements onto stable lines;
+- C-style `for` separators within one header, wrapping the clauses only when
+  the configured line length requires it;
 - labels onto their own indented lines and `goto` as an ordinary simple
   statement;
 - lexical `wrapping { ... }` regions as ordinary nested blocks;

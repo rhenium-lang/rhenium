@@ -69,21 +69,50 @@ conversions, division/remainder, shifts, and contract calls. Diagnostics say
 establish a fact. A proved value-preserving conversion can carry an existing
 range or length relation into the converted binding.
 
-The prover also summarizes acyclic helper CFGs over this abstract state. It
-follows explicit blocks, assignments, branches, `match`, and returns, then
-joins the interval from every reachable return path.
-It also intersects symbolic parameter upper bounds that hold on every return.
-This is generic body analysis rather than recognition of functions such as
-`min`: any helper using those constructs can convey a result bound to its
-caller. The helper's own `requires` clauses must be established before the
-summary is used. Loops, `goto`, recursion, and unsupported effects currently
-make the inferred result conservatively fall back to its declared type range.
+The prover also summarizes acyclic helper CFGs over this abstract state. A
+single return expression is cached directly when it can be substituted. A
+small pure, total, scalar helper with several returns is cached as guarded
+results instead:
+
+```text
+month == 2 && is_leap_year(year) => result == 29
+month == 2                       => result == 28
+month in {4, 6, 9, 11}          => result == 30
+otherwise                       => result == 31
+```
+
+At a call, formal places are replaced by actual typed terms. If a guard is
+proved, its exact result is used. If guards remain undecided, the prover keeps
+the bounded conditional relation; it does not select an arm or discard the
+correlation. A later ordinary `if` may make that relation exact. The helper's
+own `requires` clauses must be established before the summary is used.
+
+This is generic VerificationIR analysis rather than recognition of functions
+such as `min` or calendar helpers. The guarded tier requires a scalar result,
+at most eight scalar parameters and eight result cases, a reachable acyclic
+CFG with only returns, branches, and jumps, and a function already proven
+transitively pure. Loops, `goto`, recursion, source-level stores, allocation,
+external calls, `out`, pointer/aggregate places, and unsupported effects fall
+back conservatively. Further limits of 64 blocks, 128 edges, 256 instructions,
+and 128 reachable result-term nodes bound compile time and memory. Path
+construction, source resolution, and each call-site rewrite also stop after
+128 term steps.
+
+The summary also intersects symbolic parameter upper bounds that hold on every
+return. Any helper using supported constructs can convey those bounds to its
+caller.
 Relational bounds are rebound only for parameters that the helper does not
 write and actual terms that the call does not invalidate.
 At a call, actual intervals, lengths, nonzero facts, and formal relations are
 bound to the callee's place-term IDs once. Contracts and body inference
 then use the ordinary term evaluator; there is no second source-text or
 expression-reprinting substitution mechanism.
+
+Each declaration summary is computed once and cached. Guarded records use
+inline fixed-capacity case storage and the shared term arena. Each call uses
+fixed-capacity substitution/rewrite scratch and never reanalyzes the callee
+body. A budget fallback is unknown and therefore may reject a program; it can
+never make an unresolved obligation pass.
 
 Relational helper facts are not treated independently. If a helper result is
 bounded by both `k` and `n - k`, the affine reducer may combine those bounds
@@ -417,6 +446,7 @@ can be refined into that range and are checked against their real declared
 width, while signed-negative or truly larger endpoints are rejected
 conservatively. It does not yet solve nonlinear symbolic arithmetic, arbitrary
 signed intervals, conditional/multiple-backedge recurrences,
-disjunction-heavy loop invariants, or general interprocedural alias facts.
+disjunction-heavy loop invariants beyond bounded scalar helper results, or
+general interprocedural alias facts.
 Failure to solve is a compile error, never permission to insert a hidden
 runtime check or unchecked LLVM operation.

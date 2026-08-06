@@ -59,6 +59,14 @@ namespace
 		return nullptr;
 	}
 
+	std::string ProofMessages(const ProvedSource& proved)
+	{
+		std::string result;
+		for (const Diagnostic& diagnostic: proved.proof.diagnostics)
+			result += FormatDiagnostic(diagnostic, "test.rhn", proved.source) + "\n";
+		return result;
+	}
+
 	TEST(RheniumVerificationProver, ProvesStraightLineRequiresAndBounds)
 	{
 		ProvedSource proved = Prove(R"rhn(
@@ -100,6 +108,319 @@ requires month != 2u8 || day <= 28u8 || day == 29u8 &&
 		EXPECT_TRUE(rejected.proof.supported);
 		EXPECT_FALSE(rejected.proof.complete);
 		EXPECT_TRUE(HasProofMessage(rejected.proof, "cannot establish contract"));
+	}
+
+	TEST(RheniumVerificationProver, SpecializesGuardedPureTotalHelpersAtCalls)
+	{
+		const std::string declarations = R"rhn(
+bool is_leap_year(u32 year) {
+    return year % 400u32 == 0u32 ||
+           year % 4u32 == 0u32 && year % 100u32 != 0u32;
+}
+
+u8 days_in_month(u32 year, u8 month)
+requires month >= 1u8
+requires month <= 12u8
+{
+    if (month == 2u8) {
+        return is_leap_year(year) ? 29u8 : 28u8;
+    }
+    if (month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8) {
+        return 30u8;
+    }
+    return 31u8;
+}
+
+void accept_date(u32 year, u8 month, u8 day)
+requires month >= 1u8
+requires month <= 12u8
+requires day >= 1u8
+requires day <= days_in_month(year, month)
+{
+}
+)rhn";
+
+		ProvedSource accepted = Prove(
+			declarations + "void caller() { accept_date(2024u32, 2u8, 29u8); }\n"
+		);
+		ASSERT_FALSE(HasErrors(accepted.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.proof.supported);
+		EXPECT_TRUE(accepted.proof.complete) << DumpVerificationIR(accepted.verification.module);
+		EXPECT_GT(accepted.proof.statistics.guarded_summaries_computed, 0u);
+		EXPECT_GE(accepted.proof.statistics.guarded_summary_cases, 4u)
+			<< "fallbacks=" << accepted.proof.statistics.guarded_summary_budget_fallbacks;
+
+		ProvedSource rejected = Prove(
+			declarations + "void caller() { accept_date(2023u32, 2u8, 29u8); }\n"
+		);
+		ASSERT_FALSE(HasErrors(rejected.semantics.diagnostics));
+		EXPECT_TRUE(rejected.proof.supported);
+		EXPECT_FALSE(rejected.proof.complete);
+		EXPECT_TRUE(HasProofMessage(rejected.proof, "cannot establish contract"));
+	}
+
+	TEST(RheniumVerificationProver, PreservesGuardedCallResultsAcrossAssignmentsAndIfs)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u8 boundary(bool lower) {
+    if (lower) { return 254u8; }
+    return 255u8;
+}
+
+u8 increment_lower(bool lower) {
+    const u8 selected = boundary(lower);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete)
+			<< ProofMessages(proved) << DumpVerificationIR(proved.verification.module);
+		EXPECT_EQ(proved.proof.statistics.guarded_summaries_computed, 1u);
+		EXPECT_EQ(proved.proof.statistics.guarded_summary_cases, 2u)
+			<< "fallbacks=" << proved.proof.statistics.guarded_summary_budget_fallbacks;
+
+		ProvedSource rejected = Prove(R"rhn(
+u8 boundary(bool lower) {
+    if (lower) { return 254u8; }
+    return 255u8;
+}
+
+u8 mismatched_branch(bool lower) {
+    const u8 selected = boundary(!lower);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(rejected.semantics.diagnostics));
+		EXPECT_FALSE(rejected.proof.complete);
+		EXPECT_TRUE(HasProofMessage(rejected.proof, "does not overflow"));
+	}
+
+	TEST(RheniumVerificationProver, RejectsOutWritesLoopsAllocationAndRecursion)
+	{
+		ProvedSource out_write = Prove(R"rhn(
+u8 with_write(bool lower, out u8 observed) {
+    if (lower) {
+        observed = 1u8;
+        return 254u8;
+    }
+    observed = 2u8;
+    return 255u8;
+}
+
+u8 use_write(bool lower) {
+    var u8 observed = 0u8;
+    const u8 selected = with_write(lower, observed);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(out_write.semantics.diagnostics));
+		EXPECT_FALSE(out_write.proof.complete);
+		EXPECT_TRUE(HasProofMessage(out_write.proof, "does not overflow"));
+
+		ProvedSource loop = Prove(R"rhn(
+u8 with_loop(bool lower) {
+    while (lower) { return 254u8; }
+    return 255u8;
+}
+
+u8 use_loop(bool lower) {
+    const u8 selected = with_loop(lower);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(loop.semantics.diagnostics));
+		EXPECT_FALSE(loop.proof.complete);
+		EXPECT_TRUE(HasProofMessage(loop.proof, "does not overflow"));
+
+		ProvedSource allocation = Prove(R"rhn(
+u8 with_allocation(bool lower, u8 count) {
+    var u8[count] scratch;
+    if (lower) { return 254u8; }
+    return 255u8;
+}
+
+u8 use_allocation(bool lower) {
+    const u8 selected = with_allocation(lower, 1u8);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(allocation.semantics.diagnostics));
+		EXPECT_FALSE(allocation.proof.complete);
+		EXPECT_TRUE(HasProofMessage(allocation.proof, "does not overflow"));
+
+		ProvedSource recursion = Prove(R"rhn(
+u8 recursive_choice(bool lower) {
+    if (lower) { return 254u8; }
+    return recursive_choice(true);
+}
+
+u8 use_recursion(bool lower) {
+    const u8 selected = recursive_choice(lower);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(recursion.semantics.diagnostics));
+		EXPECT_FALSE(recursion.proof.complete);
+		EXPECT_TRUE(HasProofMessage(recursion.proof, "does not overflow"));
+	}
+
+	TEST(RheniumVerificationProver, FallsBackWhenGuardedSummaryCaseBudgetIsExceeded)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u8 many_results(u8 selector) {
+    if (selector == 0u8) { return 0u8; }
+    if (selector == 1u8) { return 1u8; }
+    if (selector == 2u8) { return 2u8; }
+    if (selector == 3u8) { return 3u8; }
+    if (selector == 4u8) { return 4u8; }
+    if (selector == 5u8) { return 5u8; }
+    if (selector == 6u8) { return 6u8; }
+    if (selector == 7u8) { return 7u8; }
+    if (selector == 8u8) { return 8u8; }
+    return 255u8;
+}
+
+u8 use_many() {
+    return many_results(0u8) + 1u8;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
+		EXPECT_GT(proved.proof.statistics.guarded_summary_budget_fallbacks, 0u);
+	}
+
+	TEST(RheniumVerificationProver, FallsBackWhenGuardedSummaryCfgBudgetIsExceeded)
+	{
+		std::string source = R"rhn(
+u8 large_cfg(bool lower, u8 selector) {
+)rhn";
+		for (std::size_t branch = 0; branch < 65; ++branch)
+			source += "    if (selector == " + std::to_string(branch)
+			       + "u8) { if (lower) { return 254u8; } return 255u8; }\n";
+		source += R"rhn(
+    if (lower) { return 254u8; }
+    return 255u8;
+}
+
+u8 use_large_cfg(bool lower) {
+    const u8 selected = large_cfg(lower, 0u8);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn";
+
+		ProvedSource proved = Prove(std::move(source));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
+		EXPECT_GT(proved.proof.statistics.guarded_summary_budget_fallbacks, 0u);
+	}
+
+	TEST(RheniumVerificationProver, FallsBackWhenGuardedSummaryTermBudgetIsExceeded)
+	{
+		std::string source = R"rhn(
+u8 large_result(bool lower, u8 value) {
+    if (lower) {
+        return (value
+)rhn";
+		for (std::size_t term = 1; term <= 70; ++term)
+			source += " ^ " + std::to_string(term) + "u8";
+		source += R"rhn() & 127u8;
+    }
+    return 255u8;
+}
+
+u8 use_large_result(bool lower, u8 value) {
+    const u8 selected = large_result(lower, value);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn";
+
+		ProvedSource proved = Prove(std::move(source));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
+		EXPECT_GT(proved.proof.statistics.guarded_summary_budget_fallbacks, 0u);
+	}
+
+	TEST(RheniumVerificationProver, RejectsGuardedSummariesForLocalStoresAndExternalCalls)
+	{
+		ProvedSource local_store = Prove(R"rhn(
+u8 with_local_store(bool lower) {
+    const u8 marker = 0u8;
+    if (lower) { return 254u8; }
+    return marker == 0u8 ? 255u8 : marker;
+}
+
+u8 use_local_store(bool lower) {
+    const u8 selected = with_local_store(lower);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(local_store.semantics.diagnostics));
+		EXPECT_FALSE(local_store.proof.complete);
+		EXPECT_TRUE(HasProofMessage(local_store.proof, "does not overflow"));
+
+		ProvedSource external_call = Prove(R"rhn(
+extern u8 external_choice(bool lower);
+
+u8 forwards_external(bool lower) {
+    if (lower) { return 254u8; }
+    return external_choice(lower);
+}
+
+u8 use_external(bool lower) {
+    const u8 selected = forwards_external(lower);
+    if (lower) { return selected + 1u8; }
+    return selected;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(external_call.semantics.diagnostics));
+		EXPECT_FALSE(external_call.proof.complete);
+		EXPECT_TRUE(HasProofMessage(external_call.proof, "does not overflow"));
+	}
+
+	TEST(RheniumVerificationProver, CachesOneGuardedSummaryAcrossManyCalls)
+	{
+		constexpr std::size_t CallCount = 64;
+		std::string source = R"rhn(
+u8 boundary(bool lower) {
+    if (lower) { return 254u8; }
+    return 255u8;
+}
+
+u8 many_guarded_calls() {
+    var u8 result = 0u8;
+)rhn";
+		for (std::size_t call = 0; call < CallCount; ++call)
+			source += "    result = boundary(false);\n";
+		source += R"rhn(
+    return result;
+}
+)rhn";
+
+		ProvedSource proved = Prove(std::move(source));
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
+		EXPECT_EQ(proved.proof.statistics.function_summaries_computed, 2u);
+		EXPECT_EQ(proved.proof.statistics.guarded_summaries_computed, 1u);
+		EXPECT_EQ(proved.proof.statistics.guarded_summary_cases, 2u);
+		EXPECT_EQ(proved.proof.statistics.guarded_summary_budget_fallbacks, 0u);
+		EXPECT_GE(proved.proof.statistics.call_transfers, CallCount);
 	}
 
 	TEST(RheniumVerificationProver, UncertifiedReturnRangesDoNotPruneCallerBlocks)

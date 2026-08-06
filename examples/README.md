@@ -48,7 +48,8 @@ era has 146097 days and an ordinary century segment has 36524 days, so all leap
 corrections become checked additions. Intermediates are widened before doing
 calendar arithmetic, and the inferred maximum result is far below `u64.max`.
 
-The implementation exposed several current prover rough edges:
+The implementation exposed several prover rough edges. The first four remain
+useful targets for later relational work:
 
 - The usual branchless `(14 - month) / 12` adjustment gives a result correlated
   with `month`, but the prover does not preserve that quotient correlation. It
@@ -65,16 +66,30 @@ The implementation exposed several current prover rough edges:
   astronomical year zero and BCE dates would therefore need proof workarounds;
   this example states the honest current boundary and supports the full
   positive `u32` year range instead.
-- The most readable date contract would be
-  `requires day <= days_in_gregorian_month(year, month)`. A multi-return pure
-  helper currently has no substitutable result expression, however, so its
-  result retains only the declared return-type interval at a call. The prover
-  therefore cannot specialize February 2024 to exactly 29 days. The example
-  keeps the rule directly in two short-circuit clauses rather than adding a
-  runtime branch solely to communicate that fact.
 - This work exposed and fixed two verifier hazards. Uncertified lower bounds
   from a declaration-wide return summary could incorrectly prune reachable
   caller blocks, and call-site contract checking assumed every `requires`
   expression stayed in the callee entry block. Return-summary intervals no
   longer prune callers unless the result expression is substitutable, and
   short-circuit contract CFGs are now checked from their actual reaching facts.
+
+The calendar contract now uses the concise form
+`requires day <= days_in_gregorian_month(year, month)`. The helper is pure,
+total, scalar, and acyclic, so the prover caches four guarded results. A
+constant call selects an exact result; a symbolic call retains the conditional
+relation until normal control flow decides it. Implementing that tier exposed
+and fixed four additional issues:
+
+- Short-circuit lowering can create an acyclic edge to a numerically earlier
+  block, so block IDs cannot stand in for a topological order. Summary building
+  now uses a bounded Kahn traversal and rejects only real cycles.
+- A nested pure helper call initially remained an opaque SSA term in its
+  caller's path guard. Cached symbolic value sources now expand it without AST
+  access or per-call body analysis.
+- A plain `bool` used as an `if` condition was not recorded as exactly true or
+  false on its outgoing edges. Those ordinary edge facts now specialize a
+  conditional result after scalar assignment.
+- Congruence evaluation initially re-entered interval proof through a
+  conditional guard and could recurse through relation queries. Conditional
+  congruences and known bits now conservatively join both arms; the
+  generation-cached interval evaluator alone performs guard selection.

@@ -865,6 +865,11 @@ namespace Rhenium
 			LogicalNot,
 			LogicalAnd,
 			LogicalOr,
+			// Choice holds the two result arms for Conditional. Keeping the third
+			// operand in a second binary term preserves the compact, hash-consed
+			// term record instead of introducing per-summary expression objects.
+			Choice,
+			Conditional,
 			Add,
 			Subtract,
 			Multiply,
@@ -1405,6 +1410,7 @@ namespace Rhenium
 			explicit Facts(FactStorage& storage)
 				: intervals(storage.intervals)
 				, congruences(storage.congruences)
+				, value_sources(storage.terms)
 				, at_most_length(storage.terms)
 				, less_than_length(storage.terms)
 				, minimum_lengths(storage.lengths)
@@ -1414,6 +1420,10 @@ namespace Rhenium
 
 			CowTable<Interval>      intervals;
 			CowTable<Congruence>    congruences;
+			// A compact equality source for a place or opaque SSA value. This is
+			// primarily how a cached conditional call result remains correlated
+			// with the caller's later branches.
+			CowTable<TermId>        value_sources;
 			CowTable<TermId>        at_most_length;
 			CowTable<TermId>        less_than_length;
 			SmallVector<std::pair<TermId, TermId>, 32> less_equal;
@@ -1456,12 +1466,40 @@ namespace Rhenium
 			bool         result = false;
 		};
 
+		struct GuardedResultCase
+		{
+			TermId guard  = InvalidTerm;
+			TermId result = InvalidTerm;
+		};
+
+		struct BoundedTermRewrite
+		{
+			static constexpr std::size_t Capacity = 128;
+			std::array<std::pair<TermId, TermId>, Capacity> memo{};
+			std::size_t memo_size = 0;
+			std::size_t work      = 0;
+			bool        exhausted = false;
+
+			bool Spend()
+			{
+				if (work >= Capacity)
+				{
+					exhausted = true;
+					return false;
+				}
+				++work;
+				return true;
+			}
+		};
+
 		struct FunctionSummary
 		{
 			SmallVector<PlaceId, 8> upper_bound_parameters;
-			ValueId             expression_result;
-			bool                has_result = false;
-			bool                supported  = true;
+			SmallVector<GuardedResultCase, 8> guarded_results;
+			ValueId                       expression_result;
+			bool                          has_result       = false;
+			bool                          guarded_complete = false;
+			bool                          supported        = true;
 		};
 
 		class IRProver
@@ -1473,6 +1511,14 @@ namespace Rhenium
 			{
 				m_function_summaries.resize(module.functions.size());
 				m_function_summary_states.resize(module.functions.size(), 0);
+				for (std::size_t index = 0; index < module.types.size(); ++index)
+					if (module.types[index].kind == VerificationTypeKind::Bool)
+					{
+						m_bool_type = VerificationTypeId::FromIndex(
+							static_cast<std::uint32_t>(index)
+						);
+						break;
+					}
 				std::size_t term_capacity = 1;
 				for (const VerificationFunction& function: module.functions)
 					term_capacity += function.values.size() + function.places.size();
@@ -1621,6 +1667,12 @@ namespace Rhenium
 				const VerificationFunction& function,
 				const std::vector<BlockInput>& inputs
 			);
+			void ComputeGuardedResultSummary(
+				const VerificationFunction&    function,
+				const std::vector<BlockInput>&  inputs,
+				const SmallVector<PlaceId, 8>& stable_parameters,
+				FunctionSummary&                summary
+			);
 			const FunctionSummary& GetFunctionSummary(
 				const VerificationFunction& function
 			);
@@ -1639,6 +1691,31 @@ namespace Rhenium
 				TermId                       term,
 				FunctionId                   function,
 				const SmallVector<PlaceId, 8>& stable_parameters
+			) const;
+			TermId ResolveValueSources(
+				TermId             term,
+				const Facts&       facts,
+				BoundedTermRewrite& rewrite
+			) const;
+			TermId SubstituteSummaryTerm(
+				TermId              term,
+				FunctionId          function,
+				const Substitution& substitution,
+				BoundedTermRewrite& rewrite
+			) const;
+			TermId BooleanConstant(bool value) const;
+			TermId MakeLogicalNot(TermId term, BoundedTermRewrite& rewrite) const;
+			TermId MakeLogicalBinary(
+				TermOperation       operation,
+				TermId              left,
+				TermId              right,
+				BoundedTermRewrite& rewrite
+			) const;
+			TermId MakeConditional(
+				TermId              guard,
+				TermId              when_true,
+				TermId              when_false,
+				BoundedTermRewrite& rewrite
 			) const;
 			void ProcessCall(
 				const VerificationFunction&    function,
@@ -1660,6 +1737,7 @@ namespace Rhenium
 			VerificationProofResult      m_result;
 			std::vector<FunctionSummary> m_function_summaries;
 			std::vector<std::uint8_t>    m_function_summary_states;
+			VerificationTypeId           m_bool_type;
 			mutable std::vector<ProofIntervalCacheEntry> m_query_intervals;
 			mutable std::vector<ProofRelationCacheEntry> m_query_relations;
 			mutable std::uint32_t                    m_query_generation = 0;
@@ -1754,10 +1832,26 @@ namespace Rhenium
 			if (const Interval* interval = facts.intervals.Get(term_id))
 				if (interval->known && interval->lower == interval->upper)
 					return Congruence::Exact(interval->lower);
+			if (const TermId* source = facts.value_sources.Get(term_id))
+				if (*source != term_id)
+					return EvaluateCongruence(*source, facts);
 			if (term->operation == TermOperation::Constant)
 				return Congruence::Exact(term->value);
 			if (term->operation == TermOperation::Convert)
 				return EvaluateCongruence(term->left, facts);
+			if (term->operation == TermOperation::Conditional)
+			{
+				const Term* choice = m_terms.Get(term->right);
+				if (!choice || choice->operation != TermOperation::Choice)
+					return Congruence::Unknown();
+				// Do not recursively evaluate the guard here. Interval evaluation
+				// already selects a decidable arm with its generation-stamped cache;
+				// re-entering it from a relation's congruence query can form a cycle.
+				return JoinCongruences(
+					EvaluateCongruence(choice->left, facts),
+					EvaluateCongruence(choice->right, facts)
+				);
+			}
 			if (term->is_wrapping)
 				return Congruence::Unknown();
 
@@ -1871,6 +1965,9 @@ namespace Rhenium
 				return {};
 			const std::uint32_t width = type->bit_width;
 			const std::uint64_t mask  = UnsignedMaximum(width);
+			if (const TermId* source = facts.value_sources.Get(term_id))
+				if (*source != term_id)
+					return EvaluateKnownBits(*source, facts);
 			auto leaf_bits = [&]()
 			{
 				Interval interval = DeclaredInterval(*type);
@@ -1906,6 +2003,22 @@ namespace Rhenium
 			{
 				KnownBits operand = EvaluateKnownBits(term->left, facts);
 				return KnownBits{operand.known_zero_or_one, width, operand.one & mask, operand.zero & mask};
+			}
+			if (term->operation == TermOperation::Conditional)
+			{
+				const Term* choice = m_terms.Get(term->right);
+				if (!choice || choice->operation != TermOperation::Choice)
+					return leaf_bits();
+				const KnownBits when_true  = EvaluateKnownBits(choice->left, facts);
+				const KnownBits when_false = EvaluateKnownBits(choice->right, facts);
+				if (!when_true.known_zero_or_one || !when_false.known_zero_or_one)
+					return leaf_bits();
+				return KnownBits{
+					true,
+					width,
+					when_true.zero & when_false.zero & mask,
+					when_true.one & when_false.one & mask,
+				};
 			}
 			KnownBits left  = EvaluateKnownBits(term->left, facts);
 			KnownBits right = EvaluateKnownBits(term->right, facts);
@@ -2005,6 +2118,14 @@ namespace Rhenium
 					value = IntersectIntervals(value, *known);
 				return fit_domain(value);
 			}
+			if (const TermId* source = facts.value_sources.Get(term_id))
+				if (*source != term_id)
+				{
+					Interval value = EvaluateTerm(*source, facts, cache);
+					if (const Interval* known = facts.intervals.Get(term_id))
+						value = IntersectIntervals(value, *known);
+					return fit_domain(value);
+				}
 			if (const Interval* known = facts.intervals.Get(term_id))
 				if (known->known)
 					return fit_domain(*known);
@@ -2049,6 +2170,25 @@ namespace Rhenium
 				}
 				return Interval{true, 0, 1};
 			}
+			if (term->operation == TermOperation::Conditional)
+			{
+				const Term* choice = m_terms.Get(term->right);
+				if (!choice || choice->operation != TermOperation::Choice)
+					return Interval::Unknown();
+				const Interval guard = EvaluateTerm(term->left, facts, cache);
+				if (guard.known && guard.lower == guard.upper)
+					return fit_domain(EvaluateTerm(
+						guard.lower == 0 ? choice->right : choice->left,
+						facts,
+						cache
+					));
+				return fit_domain(JoinIntervals(
+					EvaluateTerm(choice->left, facts, cache),
+					EvaluateTerm(choice->right, facts, cache)
+				));
+			}
+			if (term->operation == TermOperation::Choice)
+				return Interval::Unknown();
 			if (term->left == InvalidTerm || term->right == InvalidTerm)
 				return Interval::Unknown();
 			const Interval left  = EvaluateTerm(term->left, facts, cache);
@@ -2673,6 +2813,12 @@ namespace Rhenium
 			const Term* term = m_terms.Get(condition);
 			if (!term)
 				return;
+			if (const VerificationType* type = Type(condition);
+			    type && type->kind == VerificationTypeKind::Bool)
+			{
+				facts.intervals.Set(condition, Interval::Exact(1));
+				facts.congruences.Set(condition, Congruence::Exact(1));
+			}
 			if (term->operation == TermOperation::LogicalNot)
 			{
 				RefineFalse(term->left, facts);
@@ -2697,6 +2843,12 @@ namespace Rhenium
 			const Term* term = m_terms.Get(condition);
 			if (!term)
 				return;
+			if (const VerificationType* type = Type(condition);
+			    type && type->kind == VerificationTypeKind::Bool)
+			{
+				facts.intervals.Set(condition, Interval::Exact(0));
+				facts.congruences.Set(condition, Congruence::Exact(0));
+			}
 			if (term->operation == TermOperation::LogicalNot)
 			{
 				RefineTrue(term->left, facts);
@@ -3720,6 +3872,13 @@ namespace Rhenium
 				else
 					left.congruences.Erase(term);
 			}
+			for (TermId term: left.value_sources.Keys())
+			{
+				const TermId* first  = left.value_sources.Get(term);
+				const TermId* second = right.value_sources.Get(term);
+				if (!first || !second || *first != *second)
+					left.value_sources.Erase(term);
+			}
 			for (TermId term: left.less_than_length.Keys())
 			{
 				const TermId* first  = left.less_than_length.Get(term);
@@ -3805,6 +3964,11 @@ namespace Rhenium
 				   }
 				   )
 			    && TablesEqual(
+				   left.value_sources,
+				   right.value_sources,
+				   std::equal_to<TermId>{}
+				   )
+			    && TablesEqual(
 					   left.at_most_length,
 					   right.at_most_length,
 					   std::equal_to<TermId>{}
@@ -3887,6 +4051,10 @@ namespace Rhenium
 				         && candidate->residue % old->modulus == old->residue % old->modulus)
 					result.congruences.Set(term, *candidate);
 			}
+			for (TermId term: next.value_sources.Keys())
+				if (!result.value_sources.Get(term))
+					if (const TermId* source = next.value_sources.Get(term))
+						result.value_sources.Set(term, *source);
 			for (const auto& relation: next.less_equal)
 				InsertSortedUnique(result.less_equal, relation);
 			for (const auto& relation: next.less_than)
@@ -3937,6 +4105,12 @@ namespace Rhenium
 			for (TermId term: facts.congruences.Keys())
 				if (depends(term))
 					facts.congruences.Erase(term);
+			for (TermId term: facts.value_sources.Keys())
+			{
+				const TermId* source = facts.value_sources.Get(term);
+				if (depends(term) || (source && depends(*source)))
+					facts.value_sources.Erase(term);
+			}
 			for (TermId term: facts.less_than_length.Keys())
 			{
 				const TermId* sequence = facts.less_than_length.Get(term);
@@ -4125,32 +4299,783 @@ namespace Rhenium
 			return bound;
 		}
 
+		TermId IRProver::ResolveValueSources(
+			TermId             term_id,
+			const Facts&       facts,
+			BoundedTermRewrite& rewrite
+		) const
+		{
+			if (term_id == InvalidTerm || rewrite.exhausted)
+				return InvalidTerm;
+			for (std::size_t index = 0; index < rewrite.memo_size; ++index)
+				if (rewrite.memo[index].first == term_id)
+					return rewrite.memo[index].second;
+			if (!rewrite.Spend())
+				return InvalidTerm;
+
+			TermId result = term_id;
+			if (const TermId* source = facts.value_sources.Get(term_id);
+			    source && *source != term_id)
+				result = ResolveValueSources(*source, facts, rewrite);
+			else
+			{
+				const Term* term = m_terms.Get(term_id);
+				if (!term)
+					result = InvalidTerm;
+				else
+				{
+					const TermId left = term->left == InvalidTerm
+					                      ? InvalidTerm
+					                      : ResolveValueSources(term->left, facts, rewrite);
+					const TermId right = term->right == InvalidTerm
+					                       ? InvalidTerm
+					                       : ResolveValueSources(term->right, facts, rewrite);
+					if ((term->left != InvalidTerm && left == InvalidTerm)
+					    || (term->right != InvalidTerm && right == InvalidTerm))
+						result = InvalidTerm;
+					else if (left != term->left || right != term->right)
+					{
+						Term rebuilt = *term;
+						rebuilt.left  = left;
+						rebuilt.right = right;
+						result = m_terms.Intern(rebuilt);
+					}
+				}
+			}
+			if (rewrite.memo_size < rewrite.memo.size())
+				rewrite.memo[rewrite.memo_size++] = {term_id, result};
+			else
+				rewrite.exhausted = true;
+			return rewrite.exhausted ? InvalidTerm : result;
+		}
+
+		TermId IRProver::SubstituteSummaryTerm(
+			TermId              term_id,
+			FunctionId          function,
+			const Substitution& substitution,
+			BoundedTermRewrite& rewrite
+		) const
+		{
+			if (term_id == InvalidTerm || rewrite.exhausted)
+				return InvalidTerm;
+			for (std::size_t index = 0; index < rewrite.memo_size; ++index)
+				if (rewrite.memo[index].first == term_id)
+					return rewrite.memo[index].second;
+			if (!rewrite.Spend())
+				return InvalidTerm;
+
+			const Term* term = m_terms.Get(term_id);
+			TermId result = InvalidTerm;
+			if (term && term->operation == TermOperation::Place)
+			{
+				if (term->function == function)
+					result = substitution.Find(term->function, term->place);
+			}
+			else if (term)
+			{
+				const TermId left = term->left == InvalidTerm
+				                      ? InvalidTerm
+				                      : SubstituteSummaryTerm(
+						                    term->left,
+						                    function,
+						                    substitution,
+						                    rewrite
+					                    );
+				const TermId right = term->right == InvalidTerm
+				                       ? InvalidTerm
+				                       : SubstituteSummaryTerm(
+						                     term->right,
+						                     function,
+						                     substitution,
+						                     rewrite
+					                     );
+				if ((term->left == InvalidTerm || left != InvalidTerm)
+				    && (term->right == InvalidTerm || right != InvalidTerm))
+				{
+					Term rebuilt = *term;
+					rebuilt.left  = left;
+					rebuilt.right = right;
+					result = m_terms.Intern(rebuilt);
+				}
+			}
+			if (rewrite.memo_size < rewrite.memo.size())
+				rewrite.memo[rewrite.memo_size++] = {term_id, result};
+			else
+				rewrite.exhausted = true;
+			return rewrite.exhausted ? InvalidTerm : result;
+		}
+
+		TermId IRProver::BooleanConstant(bool value) const
+		{
+			if (!m_bool_type)
+				return InvalidTerm;
+			return m_terms.Intern(Term{
+				TermOperation::Constant,
+				InvalidTerm,
+				InvalidTerm,
+				m_bool_type,
+				FunctionId::Invalid(),
+				PlaceId::Invalid(),
+				value ? 1u : 0u,
+				false,
+			});
+		}
+
+		TermId IRProver::MakeLogicalNot(TermId term_id, BoundedTermRewrite& rewrite) const
+		{
+			const Term* term = m_terms.Get(term_id);
+			if (!term || term->type != m_bool_type)
+				return InvalidTerm;
+			if (term->operation == TermOperation::Constant)
+				return BooleanConstant(term->value == 0);
+			if (term->operation == TermOperation::LogicalNot)
+				return term->left;
+			if (!rewrite.Spend())
+				return InvalidTerm;
+			return m_terms.Intern(Term{
+				TermOperation::LogicalNot,
+				term_id,
+				InvalidTerm,
+				m_bool_type,
+				term->function,
+				PlaceId::Invalid(),
+				0,
+				false,
+			});
+		}
+
+		TermId IRProver::MakeLogicalBinary(
+			TermOperation       operation,
+			TermId              left,
+			TermId              right,
+			BoundedTermRewrite& rewrite
+		) const
+		{
+			if (operation != TermOperation::LogicalAnd && operation != TermOperation::LogicalOr)
+				return InvalidTerm;
+			const Term* left_term  = m_terms.Get(left);
+			const Term* right_term = m_terms.Get(right);
+			if (!left_term || !right_term || left_term->type != m_bool_type
+			    || right_term->type != m_bool_type)
+				return InvalidTerm;
+			if (left == right)
+				return left;
+			auto constant = [](const Term* term) -> std::optional<bool>
+			{
+				return term->operation == TermOperation::Constant
+				         ? std::optional<bool>{term->value != 0}
+				         : std::nullopt;
+			};
+			const auto left_value  = constant(left_term);
+			const auto right_value = constant(right_term);
+			if (operation == TermOperation::LogicalAnd)
+			{
+				if ((left_value && !*left_value) || (right_value && !*right_value))
+					return BooleanConstant(false);
+				if (left_value && *left_value)
+					return right;
+				if (right_value && *right_value)
+					return left;
+			}
+			else
+			{
+				if ((left_value && *left_value) || (right_value && *right_value))
+					return BooleanConstant(true);
+				if (left_value && !*left_value)
+					return right;
+				if (right_value && !*right_value)
+					return left;
+			}
+			if (!rewrite.Spend())
+				return InvalidTerm;
+			return m_terms.Intern(Term{
+				operation,
+				left,
+				right,
+				m_bool_type,
+				left_term->function,
+				PlaceId::Invalid(),
+				0,
+				false,
+			});
+		}
+
+		TermId IRProver::MakeConditional(
+			TermId              guard,
+			TermId              when_true,
+			TermId              when_false,
+			BoundedTermRewrite& rewrite
+		) const
+		{
+			const Term* guard_term = m_terms.Get(guard);
+			const Term* true_term  = m_terms.Get(when_true);
+			const Term* false_term = m_terms.Get(when_false);
+			if (!guard_term || !true_term || !false_term || guard_term->type != m_bool_type
+			    || true_term->type != false_term->type)
+				return InvalidTerm;
+			if (guard_term->operation == TermOperation::Constant)
+				return guard_term->value == 0 ? when_false : when_true;
+			if (when_true == when_false)
+				return when_true;
+			if (!rewrite.Spend())
+				return InvalidTerm;
+			const TermId choice = m_terms.Intern(Term{
+				TermOperation::Choice,
+				when_true,
+				when_false,
+				true_term->type,
+				true_term->function,
+				PlaceId::Invalid(),
+				0,
+				false,
+			});
+			if (choice == InvalidTerm || !rewrite.Spend())
+				return InvalidTerm;
+			return m_terms.Intern(Term{
+				TermOperation::Conditional,
+				guard,
+				choice,
+				true_term->type,
+				true_term->function,
+				PlaceId::Invalid(),
+				0,
+				false,
+			});
+		}
+
 		bool IRProver::IsInstantiableResult(
 			TermId                       term_id,
 			FunctionId                   function,
 			const SmallVector<PlaceId, 8>& stable_parameters
 		) const
 		{
-			const Term* term = m_terms.Get(term_id);
-			if (!term)
-				return false;
-			if (term->operation == TermOperation::Constant
-			    || term->operation == TermOperation::Sequence)
+			static constexpr std::size_t MaxTerms = BoundedTermRewrite::Capacity;
+			std::array<TermId, MaxTerms> pending{};
+			std::array<TermId, MaxTerms> seen{};
+			std::size_t pending_count = 0;
+			std::size_t seen_count    = 0;
+			auto enqueue = [&](TermId candidate)
+			{
+				if (candidate == InvalidTerm)
+					return true;
+				if (std::find(seen.begin(), seen.begin() + seen_count, candidate)
+				    != seen.begin() + seen_count)
+					return true;
+				if (seen_count >= MaxTerms)
+					return false;
+				seen[seen_count++]       = candidate;
+				pending[pending_count++] = candidate;
 				return true;
-			if (term->operation == TermOperation::Place)
-				return term->function == function
-				    && std::find(stable_parameters.begin(), stable_parameters.end(), term->place)
-			           != stable_parameters.end();
-			if (term->operation == TermOperation::Invalid
-			    || term->operation == TermOperation::Opaque)
+			};
+			if (!enqueue(term_id))
 				return false;
-			if (term->left != InvalidTerm
-			    && !IsInstantiableResult(term->left, function, stable_parameters))
-				return false;
-			if (term->right != InvalidTerm
-			    && !IsInstantiableResult(term->right, function, stable_parameters))
-				return false;
-			return term->left != InvalidTerm || term->right != InvalidTerm;
+			while (pending_count != 0)
+			{
+				const Term* term = m_terms.Get(pending[--pending_count]);
+				if (!term)
+					return false;
+				switch (term->operation)
+				{
+					case TermOperation::Place:
+						if (term->function != function
+						    || std::find(
+							   stable_parameters.begin(),
+							   stable_parameters.end(),
+							   term->place
+						       ) == stable_parameters.end()
+						    || term->left != InvalidTerm || term->right != InvalidTerm)
+							return false;
+						break;
+					case TermOperation::Constant:
+					case TermOperation::Sequence:
+						if (term->left != InvalidTerm || term->right != InvalidTerm)
+							return false;
+						break;
+					case TermOperation::Length:
+					case TermOperation::Convert:
+					case TermOperation::Negate:
+					case TermOperation::BitNot:
+					case TermOperation::LogicalNot:
+						if (term->left == InvalidTerm || term->right != InvalidTerm
+						    || !enqueue(term->left))
+							return false;
+						break;
+					case TermOperation::Invalid:
+					case TermOperation::Opaque: return false;
+					default:
+						if (term->left == InvalidTerm || term->right == InvalidTerm
+						    || !enqueue(term->left) || !enqueue(term->right))
+							return false;
+						break;
+				}
+			}
+			return true;
+		}
+
+		void IRProver::ComputeGuardedResultSummary(
+			const VerificationFunction&    function,
+			const std::vector<BlockInput>&  inputs,
+			const SmallVector<PlaceId, 8>& stable_parameters,
+			FunctionSummary&                summary
+		)
+		{
+			static constexpr std::size_t MaxBlocks       = 64;
+			static constexpr std::size_t MaxEdges        = 128;
+			static constexpr std::size_t MaxInstructions = 256;
+			static constexpr std::size_t MaxParameters   = 8;
+			static constexpr std::size_t MaxCases        = 8;
+			static constexpr std::size_t MaxTerms        = BoundedTermRewrite::Capacity;
+
+			auto scalar_type = [&](VerificationTypeId type_id)
+			{
+				const VerificationType* type = Type(type_id);
+				return type && (type->kind == VerificationTypeKind::Bool
+				                || type->kind == VerificationTypeKind::Integer
+				                || type->kind == VerificationTypeKind::Enum);
+			};
+			if (summary.expression_result || !function.is_contract_pure || function.is_extern
+			    || function.is_global_initializer || !function.entry
+			    || !scalar_type(function.return_type))
+				return;
+
+			std::size_t parameter_count = 0;
+			for (const VerificationSymbol& symbol: function.symbols)
+			{
+				if (symbol.kind == VerificationSymbolKind::Global)
+					return;
+				if (symbol.kind != VerificationSymbolKind::Parameter)
+					continue;
+				++parameter_count;
+				if (symbol.out || !scalar_type(symbol.type))
+					return;
+			}
+			for (const VerificationPlace& place: function.places)
+				if (place.kind != VerificationPlaceKind::Scalar)
+					return;
+
+			const bool over_shape_budget = function.blocks.size() > MaxBlocks
+			                            || function.edges.size() > MaxEdges
+			                            || function.instructions.size() > MaxInstructions
+			                            || parameter_count > MaxParameters;
+			if (over_shape_budget)
+			{
+				++m_result.statistics.guarded_summary_budget_fallbacks;
+				return;
+			}
+
+			auto is_parameter_place = [&](PlaceId place)
+			{
+				return std::any_of(
+					function.symbols.begin(),
+					function.symbols.end(),
+					[&](const VerificationSymbol& symbol)
+					{
+						return symbol.kind == VerificationSymbolKind::Parameter
+						    && symbol.place == place;
+					}
+				);
+			};
+			for (const VerificationInstruction& instruction: function.instructions)
+			{
+				bool parameter_materialization = false;
+				switch (instruction.operation)
+				{
+					case VerificationOperation::AllocateAutomatic:
+					case VerificationOperation::ByteStringConstant:
+					case VerificationOperation::StringConstant:
+					case VerificationOperation::Index:
+					case VerificationOperation::BitExtract:
+					case VerificationOperation::Member:
+					case VerificationOperation::RawPointer:
+					case VerificationOperation::RangeHasNext:
+					case VerificationOperation::RangeElement:
+					case VerificationOperation::LookupTable: return;
+					case VerificationOperation::Store:
+						// A formal is represented by a synthesized self-store during IR
+						// lowering. Verify that exact shape rather than treating every
+						// synthesized store as harmless.
+						parameter_materialization = instruction.operand_count == 1
+						                         && OriginIs(instruction.origin, OriginKind::Synthesized)
+						                         && is_parameter_place(instruction.place)
+						                         && OperandTerm(function, instruction, 0)
+						                                == m_terms.Place(function.id, instruction.place);
+						if (!parameter_materialization)
+							return;
+						break;
+					case VerificationOperation::Load:
+						if (!InRange(instruction.place, function.places.size())
+						    || function.places[instruction.place.value].kind
+						           != VerificationPlaceKind::Scalar)
+							return;
+						break;
+					case VerificationOperation::Call:
+						if (!InRange(instruction.callee, m_module.functions.size()))
+							return;
+						{
+							const VerificationFunction& callee =
+								m_module.functions[instruction.callee.value];
+							if (callee.id == function.id || callee.is_extern
+							    || !callee.is_contract_pure)
+								return;
+						}
+						break;
+					default: break;
+				}
+				for (std::uint32_t effect_index = instruction.first_effect;
+				     effect_index < instruction.first_effect + instruction.effect_count;
+				     ++effect_index)
+				{
+					if (effect_index >= function.effects.size())
+						return;
+					const VerificationEffectKind kind = function.effects[effect_index].kind;
+					const bool matching_parameter_materialization =
+						parameter_materialization && kind == VerificationEffectKind::WritePlace
+						&& instruction.operation == VerificationOperation::Store
+						&& function.effects[effect_index].place == instruction.place;
+					if ((kind == VerificationEffectKind::WritePlace
+					     && !matching_parameter_materialization)
+					    || kind == VerificationEffectKind::WriteRegion
+					    || kind == VerificationEffectKind::Observable
+					    || kind == VerificationEffectKind::UnknownWrite)
+						return;
+				}
+			}
+
+			std::array<bool, MaxBlocks> structurally_reachable{};
+			std::array<BlockId, MaxBlocks> pending_blocks{};
+			std::size_t pending_begin = 0;
+			std::size_t pending_end   = 0;
+			std::size_t reachable_count = 0;
+			structurally_reachable[function.entry.value] = true;
+			pending_blocks[pending_end++] = function.entry;
+			while (pending_begin < pending_end)
+			{
+				const BlockId block_id = pending_blocks[pending_begin++];
+				++reachable_count;
+				const VerificationTerminator& terminator =
+					function.blocks[block_id.value].terminator;
+				if (terminator.kind != VerificationTerminatorKind::Jump
+				    && terminator.kind != VerificationTerminatorKind::Branch
+				    && terminator.kind != VerificationTerminatorKind::Return)
+					return;
+				if (terminator.kind == VerificationTerminatorKind::Return)
+				{
+					if (!InRange(terminator.value, function.values.size())
+					    || terminator.edge_count != 0)
+						return;
+					continue;
+				}
+				if ((terminator.kind == VerificationTerminatorKind::Jump
+				     && terminator.edge_count != 1)
+				    || (terminator.kind == VerificationTerminatorKind::Branch
+				        && (terminator.edge_count != 2
+				            || !InRange(terminator.value, function.values.size()))))
+					return;
+				std::size_t normal_edges = 0;
+				std::size_t true_edges   = 0;
+				std::size_t false_edges  = 0;
+				for (std::uint32_t edge_index = terminator.first_edge;
+				     edge_index < terminator.first_edge + terminator.edge_count;
+				     ++edge_index)
+				{
+					if (edge_index >= function.edges.size())
+						return;
+					const VerificationEdge& edge = function.edges[edge_index];
+					if (!InRange(edge.to, function.blocks.size())
+					    || edge.from != block_id
+					    || (edge.kind != VerificationEdgeKind::Normal
+					        && edge.kind != VerificationEdgeKind::True
+					        && edge.kind != VerificationEdgeKind::False))
+						return;
+					if (edge.kind == VerificationEdgeKind::Normal)
+						++normal_edges;
+					else if (edge.kind == VerificationEdgeKind::True)
+						++true_edges;
+					else
+						++false_edges;
+					if (!structurally_reachable[edge.to.value])
+					{
+						structurally_reachable[edge.to.value] = true;
+						pending_blocks[pending_end++] = edge.to;
+					}
+				}
+				if ((terminator.kind == VerificationTerminatorKind::Jump
+				     && (normal_edges != 1 || true_edges != 0 || false_edges != 0))
+				    || (terminator.kind == VerificationTerminatorKind::Branch
+				        && (normal_edges != 0 || true_edges != 1 || false_edges != 1)))
+					return;
+			}
+
+			// Block identifiers reflect construction order, not dominance order;
+			// short-circuit lowering deliberately creates forward semantic edges that
+			// can point to a numerically earlier merge block. Kahn ordering detects
+			// real cycles without mistaking those edges for loops.
+			std::array<std::uint16_t, MaxBlocks> indegree{};
+			for (const VerificationEdge& edge: function.edges)
+				if (InRange(edge.from, function.blocks.size())
+				    && InRange(edge.to, function.blocks.size())
+				    && structurally_reachable[edge.from.value]
+				    && structurally_reachable[edge.to.value])
+					++indegree[edge.to.value];
+			std::array<BlockId, MaxBlocks> topological_order{};
+			std::size_t topological_count = 0;
+			pending_begin = 0;
+			pending_end   = 0;
+			for (std::size_t block = 0; block < function.blocks.size(); ++block)
+				if (structurally_reachable[block] && indegree[block] == 0)
+					pending_blocks[pending_end++] = BlockId::FromIndex(
+						static_cast<std::uint32_t>(block)
+					);
+			while (pending_begin < pending_end)
+			{
+				const BlockId block = pending_blocks[pending_begin++];
+				topological_order[topological_count++] = block;
+				const VerificationTerminator& terminator = function.blocks[block.value].terminator;
+				for (std::uint32_t edge_index = terminator.first_edge;
+				     edge_index < terminator.first_edge + terminator.edge_count;
+				     ++edge_index)
+				{
+					const BlockId target = function.edges[edge_index].to;
+					if (--indegree[target.value] == 0)
+						pending_blocks[pending_end++] = target;
+				}
+			}
+			if (topological_count != reachable_count)
+				return;
+
+			++m_result.statistics.guarded_summaries_computed;
+			std::array<TermId, MaxBlocks> block_guards{};
+			std::array<TermId, MaxEdges>  edge_guards{};
+			block_guards.fill(InvalidTerm);
+			edge_guards.fill(InvalidTerm);
+			const TermId true_term = BooleanConstant(true);
+			if (true_term == InvalidTerm)
+				return;
+			block_guards[function.entry.value] = true_term;
+			std::array<std::optional<Facts>, MaxBlocks> exit_facts;
+			SmallVector<GuardedResultCase, MaxCases> cases;
+			BoundedTermRewrite path_terms;
+			bool failed = false;
+
+			auto resolved = [&](TermId term, const Facts& facts)
+			{
+				BoundedTermRewrite rewrite;
+				const TermId result = ResolveValueSources(term, facts, rewrite);
+				if (rewrite.exhausted)
+					failed = true;
+				return result;
+			};
+			auto add_case = [&](TermId guard, TermId result)
+			{
+				const Term* guard_term = m_terms.Get(guard);
+				const Term* result_term = m_terms.Get(result);
+				if (!guard_term || !result_term || guard_term->type != m_bool_type
+				    || result_term->type != function.return_type)
+				{
+					failed = true;
+					return;
+				}
+				if (guard_term->operation == TermOperation::Constant && guard_term->value == 0)
+					return;
+				for (GuardedResultCase& candidate: cases)
+					if (candidate.result == result)
+					{
+						candidate.guard = MakeLogicalBinary(
+							TermOperation::LogicalOr,
+							candidate.guard,
+							guard,
+							path_terms
+						);
+						failed = failed || candidate.guard == InvalidTerm;
+						return;
+					}
+				if (cases.size() >= MaxCases)
+				{
+					failed = true;
+					return;
+				}
+				cases.push_back(GuardedResultCase{guard, result});
+			};
+			auto propagate = [&](std::uint32_t edge_index, TermId guard)
+			{
+				if (guard == InvalidTerm || edge_index >= function.edges.size())
+				{
+					failed = true;
+					return;
+				}
+				edge_guards[edge_index] = guard;
+				const BlockId target = function.edges[edge_index].to;
+				TermId& target_guard = block_guards[target.value];
+				if (target_guard == InvalidTerm)
+					target_guard = guard;
+				else
+					target_guard = MakeLogicalBinary(
+						TermOperation::LogicalOr,
+						target_guard,
+						guard,
+						path_terms
+					);
+				failed = failed || target_guard == InvalidTerm;
+			};
+
+			for (std::size_t order_index = 0;
+			     order_index < topological_count && !failed;
+			     ++order_index)
+			{
+				const std::size_t block_index = topological_order[order_index].value;
+				if (!structurally_reachable[block_index]
+				    || block_guards[block_index] == InvalidTerm)
+					continue;
+				Facts facts = block_index < inputs.size() && inputs[block_index].facts
+				                ? *inputs[block_index].facts
+				                : InitialFacts(function);
+				const VerificationBlock& block = function.blocks[block_index];
+				for (InstructionId instruction_id = block.first_instruction;
+				     instruction_id;
+				     instruction_id = function.instructions[instruction_id.value].next)
+					ProcessInstruction(
+						function,
+						function.instructions[instruction_id.value],
+						facts,
+						false
+					);
+				exit_facts[block_index] = facts;
+
+				const VerificationTerminator& terminator = block.terminator;
+				if (terminator.kind == VerificationTerminatorKind::Return)
+				{
+					const VerificationValue& return_value = function.values[terminator.value.value];
+					const VerificationInstruction& definition =
+						function.instructions[return_value.definition.value];
+					if (definition.operation == VerificationOperation::Phi)
+					{
+						for (std::uint32_t input_index = definition.first_phi_input;
+						     input_index < definition.first_phi_input + definition.phi_input_count;
+						     ++input_index)
+						{
+							if (input_index >= function.phi_inputs.size())
+							{
+								failed = true;
+								break;
+							}
+							const VerificationPhiInput& input = function.phi_inputs[input_index];
+							TermId input_guard = InvalidTerm;
+							for (std::size_t edge_index = 0;
+							     edge_index < function.edges.size();
+							     ++edge_index)
+								if (function.edges[edge_index].from == input.predecessor
+								    && function.edges[edge_index].to.value == block_index
+								    && edge_guards[edge_index] != InvalidTerm)
+									input_guard = input_guard == InvalidTerm
+									                ? edge_guards[edge_index]
+									                : MakeLogicalBinary(
+										                  TermOperation::LogicalOr,
+										                  input_guard,
+										                  edge_guards[edge_index],
+										                  path_terms
+									                  );
+							if (input_guard == InvalidTerm
+							    || !InRange(input.predecessor, function.blocks.size())
+							    || !exit_facts[input.predecessor.value])
+							{
+								failed = true;
+								break;
+							}
+							add_case(
+								input_guard,
+								resolved(
+									m_terms.ForValue(function.id, input.value),
+									*exit_facts[input.predecessor.value]
+								)
+							);
+						}
+					}
+					else
+						add_case(
+							block_guards[block_index],
+							resolved(m_terms.ForValue(function.id, terminator.value), facts)
+						);
+					continue;
+				}
+
+				TermId condition = InvalidTerm;
+				if (terminator.kind == VerificationTerminatorKind::Branch)
+					condition = resolved(m_terms.ForValue(function.id, terminator.value), facts);
+				for (std::uint32_t edge_index = terminator.first_edge;
+				     edge_index < terminator.first_edge + terminator.edge_count;
+				     ++edge_index)
+				{
+					const VerificationEdge& edge = function.edges[edge_index];
+					TermId guard = block_guards[block_index];
+					if (edge.kind == VerificationEdgeKind::True)
+						guard = MakeLogicalBinary(
+							TermOperation::LogicalAnd,
+							guard,
+							condition,
+							path_terms
+						);
+					else if (edge.kind == VerificationEdgeKind::False)
+					{
+						const TermId negated = MakeLogicalNot(condition, path_terms);
+						guard = MakeLogicalBinary(
+							TermOperation::LogicalAnd,
+							guard,
+							negated,
+							path_terms
+						);
+					}
+					propagate(edge_index, guard);
+				}
+			}
+
+			for (const GuardedResultCase& item: cases)
+				if (!IsInstantiableResult(item.guard, function.id, stable_parameters)
+				    || !IsInstantiableResult(item.result, function.id, stable_parameters))
+					failed = true;
+
+			std::array<TermId, MaxTerms> seen{};
+			std::array<TermId, MaxTerms> pending{};
+			std::size_t seen_count = 0;
+			std::size_t pending_count = 0;
+			auto enqueue = [&](TermId term)
+			{
+				if (term == InvalidTerm
+				    || std::find(seen.begin(), seen.begin() + seen_count, term)
+				           != seen.begin() + seen_count)
+					return;
+				if (seen_count >= MaxTerms || pending_count >= MaxTerms)
+				{
+					failed = true;
+					return;
+				}
+				seen[seen_count++]       = term;
+				pending[pending_count++] = term;
+			};
+			for (const GuardedResultCase& item: cases)
+			{
+				enqueue(item.guard);
+				enqueue(item.result);
+			}
+			while (pending_count != 0 && !failed)
+			{
+				const Term* term = m_terms.Get(pending[--pending_count]);
+				if (!term)
+				{
+					failed = true;
+					break;
+				}
+				enqueue(term->left);
+				enqueue(term->right);
+			}
+
+			if (failed || path_terms.exhausted || cases.empty())
+			{
+				++m_result.statistics.guarded_summary_budget_fallbacks;
+				return;
+			}
+			summary.guarded_results = std::move(cases);
+			summary.guarded_complete = true;
+			m_result.statistics.guarded_summary_cases += summary.guarded_results.size();
 		}
 
 		FunctionSummary IRProver::ComputeFunctionSummary(
@@ -4231,7 +5156,9 @@ namespace Rhenium
 				if (!IsInstantiableResult(expression, function.id, stable_parameters))
 					summary.expression_result = ValueId::Invalid();
 			}
-			summary.has_result = summary_eligible && !first_return;
+			ComputeGuardedResultSummary(function, inputs, stable_parameters, summary);
+			summary.has_result = (summary_eligible && !first_return)
+			                  || summary.guarded_complete;
 			summary.supported  = summary_eligible;
 			return summary;
 		}
@@ -4242,7 +5169,12 @@ namespace Rhenium
 		{
 			if (!InRange(function.id, m_function_summaries.size()))
 			{
-				static const FunctionSummary unsupported{{}, ValueId::Invalid(), false, false};
+				static const FunctionSummary unsupported = []
+				{
+					FunctionSummary result;
+					result.supported = false;
+					return result;
+				}();
 				return unsupported;
 			}
 			std::uint8_t& state = m_function_summary_states[function.id.value];
@@ -4396,16 +5328,68 @@ namespace Rhenium
 			const FunctionSummary& summary = GetFunctionSummary(callee);
 			if (emit)
 				CheckCallContracts(function, instruction, callee, facts);
+			const Substitution substitution =
+				summary.expression_result || summary.guarded_complete
+				  ? BuildCallSubstitution(function, instruction, callee)
+				  : Substitution{};
 			TermId instantiated_result = InvalidTerm;
 			if (summary.expression_result)
-			{
-				const Substitution substitution =
-					BuildCallSubstitution(function, instruction, callee);
 				instantiated_result = m_terms.ForValue(
 					callee.id,
 					summary.expression_result,
 					substitution
 				);
+
+			if (instantiated_result == InvalidTerm && summary.guarded_complete)
+			{
+				SmallVector<GuardedResultCase, 8> possible;
+				BoundedTermRewrite substitution_rewrite;
+				for (const GuardedResultCase& guarded: summary.guarded_results)
+				{
+					const TermId guard = SubstituteSummaryTerm(
+						guarded.guard,
+						callee.id,
+						substitution,
+						substitution_rewrite
+					);
+					const TermId result = SubstituteSummaryTerm(
+						guarded.result,
+						callee.id,
+						substitution,
+						substitution_rewrite
+					);
+					if (guard == InvalidTerm || result == InvalidTerm)
+					{
+						possible.clear();
+						break;
+					}
+					if (ProveCondition(guard, facts))
+					{
+						instantiated_result = result;
+						break;
+					}
+					const Interval guard_value = EvaluateTerm(guard, facts);
+					if (guard_value.known && guard_value.upper == 0)
+						continue;
+					possible.push_back(GuardedResultCase{guard, result});
+				}
+				if (instantiated_result == InvalidTerm && !possible.empty()
+				    && !substitution_rewrite.exhausted)
+				{
+					instantiated_result = possible.back().result;
+					BoundedTermRewrite conditional_rewrite;
+					for (std::size_t index = possible.size() - 1; index != 0; --index)
+					{
+						instantiated_result = MakeConditional(
+							possible[index - 1].guard,
+							possible[index - 1].result,
+							instantiated_result,
+							conditional_rewrite
+						);
+						if (instantiated_result == InvalidTerm)
+							break;
+					}
+				}
 			}
 			if (call_term != InvalidTerm && summary.has_result)
 			{
@@ -4419,6 +5403,7 @@ namespace Rhenium
 				// future summary format carries a checkable certificate for it.
 				if (instantiated_result != InvalidTerm)
 				{
+					facts.value_sources.Set(call_term, instantiated_result);
 					InsertSortedUnique(
 						facts.less_equal,
 						std::pair<TermId, TermId>{call_term, instantiated_result}
@@ -5086,6 +6071,14 @@ namespace Rhenium
 				// assignment would erase bound length and relation facts at calls.
 				if (OriginIs(instruction.origin, OriginKind::Synthesized) && source == target)
 					return;
+				TermId symbolic_source = source;
+				if (!m_terms.IsStableExpression(source))
+				{
+					BoundedTermRewrite source_rewrite;
+					symbolic_source = ResolveValueSources(source, facts, source_rewrite);
+					if (symbolic_source == InvalidTerm)
+						symbolic_source = source;
+				}
 				const Interval value = EvaluateTerm(source, facts);
 				const bool nonzero   = IsKnownNonzero(source, facts);
 				const Congruence congruence = EvaluateCongruence(source, facts);
@@ -5185,16 +6178,44 @@ namespace Rhenium
 					facts.congruences.Set(target, congruence);
 				if (nonzero)
 					InsertSortedUnique(facts.nonzero, target);
-				if (source != InvalidTerm && m_terms.IsStableExpression(source)
-				    && !m_terms.DependsOn(source, dependency))
+				std::array<TermId, BoundedTermRewrite::Capacity> pending_terms{};
+				std::array<TermId, BoundedTermRewrite::Capacity> seen_terms{};
+				std::size_t pending_count = 0;
+				std::size_t seen_count = 0;
+				bool contains_conditional = false;
+				auto enqueue = [&](TermId term)
 				{
+					if (term == InvalidTerm || seen_count >= seen_terms.size()
+					    || std::find(seen_terms.begin(), seen_terms.begin() + seen_count, term)
+					           != seen_terms.begin() + seen_count)
+						return;
+					seen_terms[seen_count++]       = term;
+					pending_terms[pending_count++] = term;
+				};
+				enqueue(symbolic_source);
+				while (pending_count != 0 && !contains_conditional)
+				{
+					const Term* term = m_terms.Get(pending_terms[--pending_count]);
+					if (!term)
+						continue;
+					contains_conditional = term->operation == TermOperation::Conditional;
+					enqueue(term->left);
+					enqueue(term->right);
+				}
+				const TermId equality_source = contains_conditional ? symbolic_source : source;
+				if (equality_source != InvalidTerm
+				    && m_terms.IsStableExpression(equality_source)
+				    && !m_terms.DependsOn(equality_source, dependency))
+				{
+					if (contains_conditional)
+						facts.value_sources.Set(target, equality_source);
 					InsertSortedUnique(
 						facts.less_equal,
-						std::pair<TermId, TermId>{target, source}
+						std::pair<TermId, TermId>{target, equality_source}
 					);
 					InsertSortedUnique(
 						facts.less_equal,
-						std::pair<TermId, TermId>{source, target}
+						std::pair<TermId, TermId>{equality_source, target}
 					);
 				}
 				for (TermId upper: preserved_upper_bounds)

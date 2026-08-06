@@ -506,6 +506,10 @@ namespace Rhenium
 						lowered.name      = String(function.name);
 						lowered.is_extern = function.is_extern;
 						lowered.is_export = function.is_export;
+						const auto symbol = model.functions.find(function.name);
+						lowered.is_contract_pure = symbol != model.functions.end()
+						                         && symbol->second.contract_purity
+						                                == FunctionSymbol::ContractPurity::Pure;
 					}
 					else
 					{

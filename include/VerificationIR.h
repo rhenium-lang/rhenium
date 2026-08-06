@@ -364,6 +364,7 @@ namespace Rhenium
 		bool                                  is_extern = false;
 		bool                                  is_export = false;
 		bool                                  is_global_initializer = false;
+		bool                                  is_contract_pure = false;
 	};
 
 	struct VerificationModule

@@ -332,6 +332,55 @@ usize invoke() {
 		EXPECT_TRUE(writes_region);
 	}
 
+	TEST(RheniumVerificationIR, CarriesResolvedTransitivePurityIntoVerificationIR)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u8 pure_leaf(bool first) {
+    if (first) { return 1u8; }
+    return 2u8;
+}
+
+u8 pure_caller(bool first) {
+    return pure_leaf(first);
+}
+
+void writes_out(out u8 value) {
+    value = 1u8;
+}
+
+u8 calls_writer(bool first) {
+    var u8 value = 0u8;
+    writes_out(value);
+    return first ? value : 2u8;
+}
+
+u8 has_loop(bool first) {
+    while (first) { return 1u8; }
+    return 2u8;
+}
+
+u8 allocates(bool first, u8 count) {
+    var u8[count] bytes;
+    if (first) { return 1u8; }
+    return 2u8;
+}
+
+u8 recurses(bool first) {
+    if (first) { return 1u8; }
+    return recurses(true);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+		EXPECT_TRUE(Function(lowered.verification.module, "pure_leaf").is_contract_pure);
+		EXPECT_TRUE(Function(lowered.verification.module, "pure_caller").is_contract_pure);
+		EXPECT_FALSE(Function(lowered.verification.module, "writes_out").is_contract_pure);
+		EXPECT_FALSE(Function(lowered.verification.module, "calls_writer").is_contract_pure);
+		EXPECT_FALSE(Function(lowered.verification.module, "has_loop").is_contract_pure);
+		EXPECT_FALSE(Function(lowered.verification.module, "allocates").is_contract_pure);
+		EXPECT_FALSE(Function(lowered.verification.module, "recurses").is_contract_pure);
+	}
+
 	TEST(RheniumVerificationIR, VerifierRejectsMalformedCfgSsaAndWrappingCalls)
 	{
 		LoweredSource lowered = Lower(R"rhn(

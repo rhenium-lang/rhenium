@@ -1,7 +1,22 @@
 module examples.gregorian_to_julian_day;
-u64 gregorian_to_julian_day(u32 year, u8 month, u8 day) requires year >= 1u32 requires month >= 1u8 requires month <= 12u8 requires day >= 1u8 requires day <= 31u8 requires month != 2u8 || day <= 28u8 || day == 29u8 && (
-    year % 400u32 == 0u32 || year % 4u32 == 0u32 && year % 100u32 != 0u32
-) requires(month != 4u8 && month != 6u8 && month != 9u8 && month != 11u8) || day <= 30u8 {
+bool is_gregorian_leap_year(u32 year) {
+    return year % 400u32 == 0u32 || year % 4u32 == 0u32 && year % 100u32 != 0u32;
+}
+
+u8 days_in_gregorian_month(u32 year, u8 month) requires month >= 1u8 requires month <= 12u8 {
+    if (month == 2u8) {
+        return is_gregorian_leap_year(year) ? 29u8 : 28u8;
+    }
+    if (month == 4u8 || month == 6u8 || month == 9u8 || month == 11u8) {
+        return 30u8;
+    }
+    return 31u8;
+}
+
+u64 gregorian_to_julian_day(u32 year, u8 month, u8 day) requires year >= 1u32 requires month >= 1u8 requires month <= 12u8 requires day >= 1u8 requires day <= days_in_gregorian_month(
+    year,
+    month
+) {
     // A March-based calendar makes every month term nonnegative. Splitting the
     // shifted year into eras keeps the Gregorian leap correction additive.
     const u64 shifted_year = u64(year) + (month > 2u8 ? 4800u64 : 4799u64);

@@ -1,7 +1,7 @@
 # Prover audit and target architecture
 
-Status: Phases 0 through 2 completed and audited on 2026-08-05. Phases 3
-through 6 remain the forward architecture plan.
+Status: Phases 0 through 2 and the bounded guarded-helper summary tier are
+complete. Phases 3 through 6 remain the forward architecture plan.
 
 ## Executive assessment
 
@@ -89,8 +89,10 @@ The current fact state contains:
 - captured runtime-array length intervals and scalar sources;
 - explicit nonzero scalar-term facts;
 - condition and `requires` refinements;
-- cached exact result expressions when an acyclic helper can be safely
-  substituted at a call;
+- cached exact result expressions and compact guarded-result cases for pure,
+  total, acyclic scalar helpers;
+- arena-backed conditional value sources that retain a call result's bounded
+  relation to its arguments across scalar assignment and ordinary `if` edges;
 - symbolic result upper bounds intersected across all reachable helper returns
   and rebound to stable, unwritten actual argument terms at calls.
 
@@ -156,7 +158,8 @@ The current engine still cannot generally represent or infer:
   wider declared LLVM integer widths;
 - general signed wrap-aware intervals;
 - nonlinear polynomial relations between independently varying terms;
-- bounded path disjunctions or complete disequality sets;
+- general bounded path disjunctions or complete disequality sets beyond the
+  guarded-result cases cached for small scalar helpers;
 - conditional, multi-backedge, nonzero-origin, or nonlinear recurrences;
 - a relational postcondition of a helper that contains a loop, `goto`, or
   recursive call;
@@ -334,22 +337,39 @@ caller-visible writes, runtime allocation, and memory stores are rejected.
 ### Functions
 
 - General declared postconditions do not exist.
-- Acyclic scalar helper CFGs receive one cached declaration summary containing
-  a reusable exact expression when safe and parameter upper bounds intersected
-  across all reachable returns. Parameters assigned by the helper and actual
-  terms invalidated by an `out` effect are excluded from caller-relative
-  bounds. A non-substitutable result currently retains only its declared-type
-  interval at the caller. An earlier declaration-wide numeric interval could
-  carry an uncertified lower bound into a caller and incorrectly prune a
-  reachable edge; those ranges were removed until a future summary format can
-  attach a checkable relational certificate.
+- Acyclic scalar helper CFGs receive one cached declaration summary. A single
+  reusable result expression is retained when safe. Small multi-return helpers
+  additionally receive at most eight `(guard, result)` cases over a shared,
+  hash-consed term DAG. At a call, formal places are substituted with actual
+  terms once. A decidable guard selects an exact arm; otherwise the remaining
+  cases become one bounded conditional source rather than being guessed or
+  collapsed to an unrelated interval.
+- Guarded summaries are restricted to functions already marked transitively
+  pure and whose reachable CFG is structurally total and acyclic. The first
+  tier admits only scalar parameters/results and rejects source-level stores,
+  allocation, pointer/aggregate places, external or recursive calls, `out`,
+  loops, and unsupported effects. Synthesized parameter materialization is not
+  treated as a source-level write.
+- Summary construction has explicit limits: 64 blocks, 128 edges, 256
+  instructions, eight scalar parameters, eight guarded results, and 128
+  reachable term nodes. Path construction, symbolic-source resolution, and
+  each call-site rewrite are separately capped at 128 term steps. Exceeding any
+  limit returns unknown. Records use inline fixed-capacity storage and the
+  common term/fact arenas; calls use fixed rewrite scratch and never traverse
+  the callee body.
+- Parameters assigned by a helper and actual terms invalidated by an `out`
+  effect are excluded from caller-relative upper bounds. An earlier
+  declaration-wide numeric interval could carry an uncertified lower bound
+  into a caller and incorrectly prune a reachable edge; those ranges remain
+  removed unless a substitutable or guarded relational source certifies them.
 - Helper-result bounds participate in the ordinary affine reduced product. For
   example, `min(k, n - k)` records `result <= k` and
   `result <= n - k`; together with the checked subtraction relation and the
   declared `u32` domain, those generic facts prove `result + 1u32` from
   `k <= n` alone. There is no `min` spelling or AST special case.
-- Summaries are cached for the prover run. They are not yet serialized for
-  incremental builds or represented as general relational formulas.
+- Summaries are computed once per declaration and cached for the prover run.
+  They are not yet serialized for incremental builds or represented as general
+  relational formulas.
 - There are local place/region effect records, but no cached interprocedural
   frame or modified-region summary.
 - There is no call-graph SCC analysis for recursion or mutually recursive
@@ -776,6 +796,31 @@ The source literal decoder still caps magnitudes at `u64.max`; replacing that
 surface and the compact endpoint representation is distinct from preserving
 arbitrary declared integer widths and remains documented as a language limit.
 
+### Phase 2.5: bounded guarded helper results — complete
+
+- Pure, total, acyclic scalar helpers are summarized from VerificationIR as a
+  compact ordered set of guarded return terms. Numeric block identifiers are
+  not assumed to be topological: a bounded Kahn traversal accepts acyclic
+  short-circuit CFGs while rejecting real cycles.
+- Nested pure helpers are expanded through their cached summaries. Opaque call
+  SSA terms are resolved to hash-consed symbolic sources while the declaration
+  summary is built; there is no AST interpretation or source-text matching.
+- Calls use fixed-capacity formal-to-actual substitution. Proven guards select
+  an exact result. Undecided guards are retained as a conditional term whose
+  interval is the safe join of its arms and whose exact arm becomes visible
+  after later ordinary control-flow refinement.
+- Conditional sources survive scalar assignment in arena-backed fact tables.
+  Dependency invalidation removes them when a referenced mutable place is
+  written. Joins retain a source only when every incoming state has the same
+  relation.
+- The Gregorian example now states its date contract as
+  `day <= days_in_gregorian_month(year, month)`. Valid leap days compile,
+  invalid February and 30-day-month calls fail at compile time, and no
+  prover-only branch duplicates the helper's rules.
+- Budget, purity/effect, unknown-guard, wrong-arm, nested-helper, many-call
+  caching, and native Gregorian regressions cover the tier. A budget fallback
+  is unknown and can only reject; it cannot authorize LLVM emission.
+
 ### Phase 3: solver-backed verification
 
 - Add normalized verification conditions and incremental bit-vector/linear
@@ -788,11 +833,10 @@ arbitrary declared integer widths and remains documented as a language limit.
 
 - Add `ensures`, effects/frame conditions, purity, SCC summary inference, and
   recursion measures.
-- Infer and cache relational summaries for private helpers while keeping
-  exported contracts stable. Phase 2 obtains the complementary-minimum proof
-  by combining the cached helper bounds at the call site; this phase must
-  preserve it in a general relational summary without reinterpreting the
-  callee.
+- Generalize the bounded scalar guarded-result tier to relational summaries
+  for private helpers while keeping exported contracts stable. Phase 2 obtains
+  the complementary-minimum proof by combining cached helper bounds at the
+  call site; this phase must preserve it without reinterpreting the callee.
 
 ### Phase 5: memory and alias proofs
 

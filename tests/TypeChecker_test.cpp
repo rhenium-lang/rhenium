@@ -147,6 +147,52 @@ void bool() {}
 		EXPECT_TRUE(HasMessage(checked, "top-level name `bool` is reserved as a type name"));
 	}
 
+	TEST(RheniumTypeChecker, ValidatesTheImplementedForeignExportAbiSurface)
+	{
+		Checked valid = TypeCheck(R"rhn(
+module interop.math;
+enum Mode: u8 { disabled, enabled }
+export c u32 c_value(u32 value) { return value; }
+export c++ Mode cpp_value(Mode value) { return value; }
+)rhn");
+		ASSERT_FALSE(HasErrors(valid.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(valid.model.diagnostics));
+
+		Checked widths = TypeCheck(R"rhn(
+export c u24 wide(u24 value) { return value; }
+export c float16 half(float16 value) { return value; }
+)rhn");
+		ASSERT_FALSE(HasErrors(widths.parsed.diagnostics));
+		EXPECT_TRUE(HasMessage(widths, "supported foreign ABI representation"));
+		EXPECT_TRUE(HasMessage(widths, "8-, 16-, 32-, and 64-bit"));
+		EXPECT_TRUE(HasMessage(widths, "float16"));
+
+		Checked invalid_namespace = TypeCheck(R"rhn(
+module interop.namespace;
+export c++ u32 value(u32 input) { return input; }
+)rhn");
+		EXPECT_TRUE(HasMessage(invalid_namespace, "not a valid C++ namespace name"));
+
+		Checked invalid_case = TypeCheck(R"rhn(
+enum Mode: u8 { concept }
+export c++ Mode choose(Mode value) { return value; }
+)rhn");
+		EXPECT_TRUE(HasMessage(invalid_case, "not a valid C++ enumerator name"));
+
+		Checked declarations = TypeCheck(R"rhn(
+export extern u32 contradictory(u32 value);
+)rhn");
+		EXPECT_TRUE(HasMessage(declarations, "exported function must have a body"));
+		EXPECT_TRUE(HasMessage(declarations, "both `export` and `extern`"));
+
+		Checked collision = TypeCheck(R"rhn(
+module x;
+u32 _ZN1x3addEj(u32 value) { return value; }
+export c++ u32 add(u32 value) { return value; }
+)rhn");
+		EXPECT_TRUE(HasMessage(collision, "produced by multiple declarations"));
+	}
+
 	TEST(RheniumTypeChecker, DoesNotUnderApproximateWideIntegerMatchDomains)
 	{
 		Checked checked = TypeCheck(R"rhn(i32 classify(u65 value) {

@@ -265,9 +265,9 @@ owners, distinct globals, and non-overlap propagated from an enclosing
 `noalias` parameter; unknown views and repeated origins are rejected before
 LLVM. Every `out` destination is likewise proved disjoint from every other
 memory argument, with the fact propagated through enclosing `out` formals.
-Non-exported functions have internal linkage. An `export` or `extern`
-declaration is the explicit foreign ABI boundary whose non-Rhenium caller must
-honor the published contract. General sub-slice offset/extent proofs remain a
+Non-exported functions have internal linkage. An `export c`, `export c++`, or
+`extern` declaration is the explicit foreign ABI boundary whose non-Rhenium
+caller must honor the published contract. General sub-slice offset/extent proofs remain a
 Phase 5 extension because sub-slice construction is not in the accepted safe
 subset.
 

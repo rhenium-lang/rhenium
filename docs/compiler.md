@@ -5,7 +5,7 @@ linear and every consumer shares it:
 
 ```text
 Lexer -> Parser -> TypeChecker -> VerificationIR -> IR verifier -> Prover
-      -> LLVMCodeGenerator -> linker
+      -> LLVMCodeGenerator -> linker/archiver -> executable or library
 ```
 
 The formatter stops after parsing and uses the token trivia plus AST. The
@@ -101,8 +101,11 @@ The backend:
 - creates target-specific LLVM integer, IEEE `half`/`float`/`double`/`fp128`,
   array, pointer, and function types;
 - lowers slices to pointer/length argument pairs;
-- gives non-exported definitions internal linkage and attaches `noalias` only
+- gives non-exported definitions internal linkage, preserves C export names,
+  emits GCC/Clang Itanium names for C++ exports, and attaches `noalias` only
   after safe-language call sites have passed origin-disjointness checking;
+- adds target ABI sign/zero-extension attributes to narrow scalar foreign
+  arguments and results;
 - attaches read-only parameter attributes;
 - lowers scalar `out` parameters to pointers;
 - lowers arrays, strings, lookup tables, enums, bit extraction, calls, and all
@@ -167,15 +170,33 @@ Rhenium::Compiler::Compile(
 ```
 
 `CompileOptions` selects check-only operation, optimization, target triple,
-LLVM IR output, object output, and linked executable output. `CompileResult`
-contains the verified IR, ordered diagnostics, and explicit object/link status
-flags.
+LLVM IR output, object output, generated-header output, and a linked output kind
+(`Executable`, `StaticLibrary`, or `SharedLibrary`). `CompileResult` contains
+the verified IR, generated foreign header, ordered diagnostics, and explicit
+header/object/linked-output status flags. The legacy `executable_linked` flag
+remains true only for successful executable output.
 
-For linked output, the driver writes a private temporary object, launches a C
-compiler driver with `posix_spawnp`, waits for it, reports a driver diagnostic
-on failure, and removes the temporary object. `RHENIUM_CC` overrides the
-linker driver. Otherwise the pinned system Clang is preferred, followed by
-`/usr/bin/clang` and then `clang` on `PATH`.
+For executable or shared output, the driver writes a private temporary PIC
+object, launches a C compiler driver with `posix_spawnp`, waits for it, reports
+a driver diagnostic on failure, and removes the object. Shared output adds
+`-shared`. `RHENIUM_CC` overrides the linker driver. Otherwise the pinned
+system Clang is preferred, followed by `/usr/bin/clang` and then `clang` on
+`PATH`.
+
+Static-library output invokes `llvm-ar rcs` (or `RHENIUM_AR`) on the private
+object. It builds a temporary archive beside the destination and renames it
+over the requested path only after success. This avoids retaining a stale
+member from an earlier archive and avoids replacing a good archive when the
+archiver fails.
+
+Generated headers come directly from typed export declarations. C exports are
+wrapped in `extern "C"` for C++ readers; C++ exports are placed into nested
+module namespaces and use the same Itanium type encoder as LLVM symbol naming.
+That encoder keeps module components as source views and substitution entries
+as fixed-array structural records referencing the semantic types; it does not
+allocate maps or per-substitution strings.
+See [foreign-exports.md](foreign-exports.md) for the supported ABI types and
+caller obligations.
 
 The current driver does not collect target headers, calling conventions, or
 native link libraries from imported modules because source imports do not yet
@@ -194,7 +215,10 @@ rheniumc [OPTIONS] INPUT.rhn
 - `--emit-ir`: print verified IR;
 - `--emit-ir=PATH`: write verified IR;
 - `--emit-obj` or `--emit-obj=PATH`: emit an object without linking;
-- `-o PATH`: choose the linked executable;
+- `--emit-header` or `--emit-header=PATH`: generate a C/C++ declaration header;
+- `--static-library` or `--static-library=PATH`: build a static archive;
+- `--shared-library` or `--shared-library=PATH`: build a shared library;
+- `-o PATH`: choose the executable or library path;
 - `--target TRIPLE`: choose an LLVM target;
 - `-O0` / `-O2`: select backend optimization.
 

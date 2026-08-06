@@ -45,12 +45,12 @@ namespace Rhenium
 		std::unique_ptr<Decl> ParseEnumDeclaration();
 		std::unique_ptr<Decl> ParseGlobalDeclaration(SourceSpan begin, TypeSyntax type, Token name);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
-			bool       is_export,
-			bool       is_inline,
-			bool       is_extern,
-			SourceSpan begin,
-			TypeSyntax return_type,
-			Token      name
+			ExportLinkage export_linkage,
+			bool          is_inline,
+			bool          is_extern,
+			SourceSpan    begin,
+			TypeSyntax    return_type,
+			Token         name
 		);
 		TypeSyntax ParseType(
 			bool                   leading_const        = false,

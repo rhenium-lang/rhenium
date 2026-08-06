@@ -46,7 +46,8 @@ The package has focused GoogleTest targets for:
   congruences, recurrence/narrowing soundness, nonuniform-loop rejection,
   allocation-diagnostic independence, and bounded prover scaling;
 - formatter behavior and every formatter CLI mode;
-- LLVM lowering, target selection, compiler CLI modes, linking, and execution;
+- LLVM lowering, C/Itanium-C++ symbol emission, generated headers, target
+  selection, compiler CLI modes, archive/shared linking, and execution;
 - every example program, including captured stdout/stderr;
 - LSP lifecycle, diagnostics, UTF-16 ranges, formatting, symbols, hover,
   navigation, rename, completion, URI handling, limits, and framing.
@@ -64,7 +65,8 @@ make test frontend_allocation_test
 make test diagnostic_test
 make test semantics_test
 make test verification_prover_test
-make test compiler_test
+make test foreign_abi_test
+make test compiler_cli_test
 make test formatter_cli_test
 make test examples_test
 ```

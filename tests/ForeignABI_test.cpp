@@ -1,0 +1,133 @@
+#include "ForeignABI.h"
+#include "Parser.h"
+#include "Semantics.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+namespace
+{
+	using namespace Rhenium;
+
+	TEST(RheniumForeignABI, GeneratesGccCompatibleSymbolsAndACombinedHeader)
+	{
+		const std::string source = R"rhn(
+module example.math;
+
+enum Mode: u8 { off, on }
+
+export c u32 c_add(u32 left, u32 right) {
+    wrapping { return left + right; }
+}
+
+export c Mode c_echo(Mode value) {
+    return value;
+}
+
+export c++ u64 add(u32 left, u32 right) {
+    return u64(left) + u64(right);
+}
+
+export c++ u8 first(noalias const u8[] input)
+requires input.len > 0usize
+{
+    return input[0usize];
+}
+
+export c++ Mode toggle(Mode value) {
+    return value;
+}
+
+export c++ bool same(const u8* left, const u8* right) {
+    return true;
+}
+
+export c++ float128 quad(float128 value) {
+    return value;
+}
+
+export c++ void set(out u32 value) {
+    value = 7u32;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		for (const Diagnostic& diagnostic: semantics.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
+																	  << diagnostic.detail;
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+
+		EXPECT_EQ(ForeignSymbolName(parsed.module->name, semantics.functions.at("c_add")), "c_add");
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("c_echo")),
+			"c_echo"
+		);
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("add")),
+			"_ZN7example4math3addEjj"
+		);
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("first")),
+			"_ZN7example4math5firstEPKhm"
+		);
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("toggle")),
+			"_ZN7example4math6toggleENS0_4ModeE"
+		);
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("same")),
+			"_ZN7example4math4sameEPKhS2_"
+		);
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("quad")),
+			"_ZN7example4math4quadEg"
+		);
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, semantics.functions.at("set")),
+			"_ZN7example4math3setEPj"
+		);
+
+		const std::string header = GenerateForeignHeader(*parsed.module, semantics);
+		EXPECT_NE(header.find("extern \"C\""), std::string::npos);
+		EXPECT_NE(header.find("uint32_t c_add(uint32_t left, uint32_t right);"), std::string::npos);
+		EXPECT_NE(header.find("uint8_t c_echo(uint8_t value);"), std::string::npos);
+		EXPECT_NE(header.find("namespace example"), std::string::npos);
+		EXPECT_NE(header.find("namespace math"), std::string::npos);
+		EXPECT_NE(header.find("enum class Mode : uint8_t"), std::string::npos);
+		EXPECT_NE(header.find("uint64_t add(uint32_t left, uint32_t right);"), std::string::npos);
+		EXPECT_NE(
+			header.find("uint8_t first(const uint8_t* input, size_t input_len);"),
+			std::string::npos
+		);
+		EXPECT_NE(
+			header.find("bool same(const uint8_t* left, const uint8_t* right);"),
+			std::string::npos
+		);
+		EXPECT_NE(header.find("__float128 quad(__float128 value);"), std::string::npos);
+		EXPECT_NE(header.find("void set(uint32_t* value);"), std::string::npos);
+	}
+
+	TEST(RheniumForeignABI, KeepsFlattenedSliceLengthNamesUnique)
+	{
+		ParseResult parsed = Parser(R"rhn(
+export c u8 select(const u8[] data, usize data_len)
+requires data.len > 0usize
+{
+    return data[0usize];
+}
+)rhn")
+		                         .ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		const std::string header = GenerateForeignHeader(*parsed.module, semantics);
+		EXPECT_NE(
+			header.find(
+				"uint8_t select(const uint8_t* data, size_t data_length_0, size_t data_len);"
+			),
+			std::string::npos
+		);
+	}
+}  // namespace

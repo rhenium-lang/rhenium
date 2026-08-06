@@ -1,5 +1,6 @@
 #include "Compiler.h"
 
+#include "ForeignABI.h"
 #include "Parser.h"
 #include "Semantics.h"
 
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -95,6 +97,90 @@ namespace Rhenium
 				return "/usr/bin/clang";
 			return "clang";
 		}
+
+		std::string ArchiveDriver()
+		{
+			const char* configured = std::getenv("RHENIUM_AR");
+			if (configured && *configured)
+				return configured;
+			if (access("/usr/bin/llvm-ar", X_OK) == 0)
+				return "/usr/bin/llvm-ar";
+			if (access("/usr/bin/ar", X_OK) == 0)
+				return "/usr/bin/ar";
+			return "llvm-ar";
+		}
+
+		bool RunDriver(
+			const std::string&       driver,
+			std::vector<std::string> arguments_storage,
+			std::string_view         action,
+			std::vector<Diagnostic>& diagnostics
+		)
+		{
+			arguments_storage.insert(arguments_storage.begin(), driver);
+			std::vector<char*> arguments;
+			arguments.reserve(arguments_storage.size() + 1);
+			for (std::string& argument: arguments_storage)
+				arguments.push_back(argument.data());
+			arguments.push_back(nullptr);
+
+			pid_t     process = 0;
+			const int spawn_status =
+				posix_spawnp(&process, driver.c_str(), nullptr, nullptr, arguments.data(), environ);
+			if (spawn_status != 0)
+			{
+				DriverError(
+					diagnostics,
+					"failed to start native " + std::string(action) + " driver `" + driver + "`",
+					std::strerror(spawn_status)
+				);
+				return false;
+			}
+			int status = 0;
+			if (waitpid(process, &status, 0) < 0)
+			{
+				DriverError(
+					diagnostics,
+					"failed while waiting for native " + std::string(action),
+					std::strerror(errno)
+				);
+				return false;
+			}
+			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+			{
+				DriverError(
+					diagnostics,
+					"native " + std::string(action) + " failed",
+					WIFEXITED(status) ? "exit status " + std::to_string(WEXITSTATUS(status))
+									  : "terminated by a signal"
+				);
+				return false;
+			}
+			return true;
+		}
+
+		std::string TemporaryArchive(
+			const std::string&       output_path,
+			std::vector<Diagnostic>& diagnostics
+		)
+		{
+			const std::string template_path = output_path + ".tmp-XXXXXX";
+			std::vector<char> pattern(template_path.begin(), template_path.end());
+			pattern.push_back('\0');
+			const int descriptor = mkstemp(pattern.data());
+			if (descriptor < 0)
+			{
+				DriverError(
+					diagnostics,
+					"cannot create a temporary static library beside `" + output_path + "`",
+					std::strerror(errno)
+				);
+				return {};
+			}
+			close(descriptor);
+			std::remove(pattern.data());
+			return pattern.data();
+		}
 	}  // namespace
 
 	CompileResult Compiler::Compile(const std::string& source, const CompileOptions& options) const
@@ -132,16 +218,31 @@ namespace Rhenium
 		result.llvm_ir        = std::move(generated.llvm_ir);
 		result.object_emitted = generated.object_emitted;
 		Append(result.diagnostics, std::move(generated.diagnostics));
+		if (!HasErrors(result.diagnostics) && options.header_path)
+		{
+			result.foreign_header = GenerateForeignHeader(*parsed.module, semantics);
+			result.header_emitted =
+				WriteText(*options.header_path, result.foreign_header, result.diagnostics);
+		}
 		if (!HasErrors(result.diagnostics) && options.ir_path)
 			WriteText(*options.ir_path, result.llvm_ir, result.diagnostics);
 
 		if (!HasErrors(result.diagnostics) && options.link && object_path && result.object_emitted)
-			result.executable_linked = Link(
-				*object_path,
-				options.output_path,
-				generated.target_triple,
-				result.diagnostics
-			);
+		{
+			if (options.output_kind == LinkedOutputKind::StaticLibrary)
+				result.linked_output_emitted =
+					Archive(*object_path, options.output_path, result.diagnostics);
+			else
+				result.linked_output_emitted = Link(
+					*object_path,
+					options.output_path,
+					generated.target_triple,
+					options.output_kind == LinkedOutputKind::SharedLibrary,
+					result.diagnostics
+				);
+			result.executable_linked =
+				options.output_kind == LinkedOutputKind::Executable && result.linked_output_emitted;
+		}
 
 		if (temporary_object && object_path)
 			std::remove(object_path->c_str());
@@ -152,53 +253,45 @@ namespace Rhenium
 		const std::string&       object_path,
 		const std::string&       output_path,
 		const std::string&       target_triple,
+		bool                     shared,
 		std::vector<Diagnostic>& diagnostics
 	) const
 	{
 		const std::string        driver = LinkerDriver();
 		std::vector<std::string> arguments_storage;
-		arguments_storage.push_back(driver);
 		if (!target_triple.empty())
 			arguments_storage.push_back("--target=" + target_triple);
+		if (shared)
+			arguments_storage.push_back("-shared");
 		arguments_storage.push_back(object_path);
 		arguments_storage.push_back("-o");
 		arguments_storage.push_back(output_path);
-		std::vector<char*> arguments;
-		arguments.reserve(arguments_storage.size() + 1);
-		for (std::string& argument: arguments_storage)
-			arguments.push_back(argument.data());
-		arguments.push_back(nullptr);
+		return RunDriver(driver, std::move(arguments_storage), "linker", diagnostics);
+	}
 
-		pid_t     process = 0;
-		const int spawn_status =
-			posix_spawnp(&process, driver.c_str(), nullptr, nullptr, arguments.data(), environ);
-		if (spawn_status != 0)
+	bool Compiler::Archive(
+		const std::string&       object_path,
+		const std::string&       output_path,
+		std::vector<Diagnostic>& diagnostics
+	) const
+	{
+		const std::string temporary = TemporaryArchive(output_path, diagnostics);
+		if (temporary.empty())
+			return false;
+		const std::string driver = ArchiveDriver();
+		if (!RunDriver(driver, {"rcs", temporary, object_path}, "archiver", diagnostics))
 		{
-			DriverError(
-				diagnostics,
-				"failed to start native linker driver `" + driver + "`",
-				std::strerror(spawn_status)
-			);
+			std::remove(temporary.c_str());
 			return false;
 		}
-		int status = 0;
-		if (waitpid(process, &status, 0) < 0)
+		if (std::rename(temporary.c_str(), output_path.c_str()) != 0)
 		{
 			DriverError(
 				diagnostics,
-				"failed while waiting for native linker",
+				"cannot replace static library `" + output_path + "`",
 				std::strerror(errno)
 			);
-			return false;
-		}
-		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-		{
-			DriverError(
-				diagnostics,
-				"native linker failed",
-				WIFEXITED(status) ? "exit status " + std::to_string(WEXITSTATUS(status))
-								  : "terminated by a signal"
-			);
+			std::remove(temporary.c_str());
 			return false;
 		}
 		return true;

@@ -115,6 +115,7 @@ i32 main() {
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.object_emitted);
 		ASSERT_TRUE(result.executable_linked);
+		ASSERT_TRUE(result.linked_output_emitted);
 		EXPECT_EQ(result.llvm_ir.find("declare i64 @write"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 3);
 		std::remove(output.c_str());

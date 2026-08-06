@@ -44,7 +44,7 @@ initializer. Global `const` values must be compile-time values.
 The canonical spelling puts types before names, including function results:
 
 ```rhenium
-export inline usize encoded_len(usize count)
+export c inline usize encoded_len(usize count)
 requires count <= 3usize * (usize.max / 4usize)
 {
     return ((count + 2usize) / 3usize) * 4usize;
@@ -164,7 +164,9 @@ Rhenium provides four IEEE 754 binary floating-point types:
 `float32` and `float64` are the ordinary portable computation widths.
 `float16` and `float128` have the same language semantics, but their native ABI
 and whether arithmetic uses hardware or compiler-runtime support are target
-properties.
+properties. The implemented foreign-export subset supports `float32`,
+`float64`, and GCC/Clang `__float128`; it rejects `float16` until one generated
+declaration spelling works consistently in both C and C++ on a supported ABI.
 
 A bare `float8` is deliberately not a type. Eight-bit floating point has
 multiple incompatible exponent/significand encodings and exceptional-value
@@ -532,9 +534,25 @@ Here the only path reaching the index has `position < input.len`. There is no
 separate proof-only branch statement; proof facts follow the same `if` edges
 that determine execution.
 
-`extern` declares a native ABI function and has no body. `export` gives a
-definition external visibility. `inline` requests aggressive inlining but does
-not change semantics.
+`extern` declares a native C ABI function and has no body. Exported definitions
+select their foreign linkage explicitly:
+
+```rhenium
+export c u32 c_add(u32 left, u32 right) {
+    wrapping { return left + right; }
+}
+
+export c++ u64 add(u32 left, u32 right) {
+    return u64(left) + u64(right);
+}
+```
+
+Bare `export` remains a compatibility alias for `export c`. C linkage preserves
+the source symbol. C++ linkage uses the GCC/Clang Itanium ABI and maps a module
+such as `interop.math` to the nested namespace `interop::math`. The compiler
+can emit a joint C/C++ header and build static or shared libraries; see
+[C and C++ exports](foreign-exports.md). `inline` requests aggressive inlining
+but does not change semantics.
 
 ## 9. Contracts and proofs
 
@@ -696,7 +714,8 @@ bounds check or emit an unchecked GEP.
 
 Implemented and tested end to end:
 
-- module, global constant, enum, function, and extern declarations;
+- module, global constant, enum, function, extern, C-export, and Itanium
+  C++-export declarations;
 - exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
 - fixed and runtime-sized automatic arrays, slices, pointer syntax, `noalias`,
   and scalar `out` parameters;
@@ -721,5 +740,5 @@ code.
 
 A target-aware, Clang-backed C API import system is documented as a deferred
 design in [c-interop.md](c-interop.md). It is not accepted source syntax and is
-not scheduled for immediate implementation. Manual `extern` declarations
-remain the complete implemented foreign surface.
+not scheduled for immediate implementation. Manual C `extern` declarations
+and proved C/C++ exports are the implemented foreign surface.

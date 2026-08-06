@@ -10,6 +10,7 @@
 
 #define RHENIUM_LLVM_C_API_FUNCTIONS(X)                                                           \
 	X(LLVMAddAttributeAtIndex)                                                                     \
+	X(LLVMAddCallSiteAttribute)                                                                    \
 	X(LLVMAddFunction)                                                                             \
 	X(LLVMAddGlobal)                                                                               \
 	X(LLVMAddIncoming)                                                                             \

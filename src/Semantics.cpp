@@ -1,5 +1,6 @@
 #include "Semantics.h"
 
+#include "ForeignABI.h"
 #include "Literals.h"
 #include "StandardLibrary.h"
 #include "VerificationIR.h"
@@ -51,6 +52,104 @@ namespace Rhenium
 		{
 			return IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
 			    || name == "bool" || name == "void";
+		}
+
+		bool HasForeignEnumName(const Type& type, std::string& invalid_name)
+		{
+			if (type.kind == Type::Kind::Enum && !IsForeignIdentifier(type.name))
+			{
+				invalid_name = type.name;
+				return true;
+			}
+			return type.element && HasForeignEnumName(*type.element, invalid_name);
+		}
+
+		bool HasForeignEnumCase(
+			const Type&          type,
+			const SemanticModel& model,
+			std::string&         invalid_name
+		)
+		{
+			if (type.kind == Type::Kind::Enum)
+			{
+				const auto enumeration = model.enums.find(type.name);
+				if (enumeration != model.enums.end() && enumeration->second.declaration)
+					for (const EnumCase& item: enumeration->second.declaration->cases)
+						if (!IsForeignIdentifier(item.name))
+						{
+							invalid_name = item.name;
+							return true;
+						}
+			}
+			return type.element && HasForeignEnumCase(*type.element, model, invalid_name);
+		}
+
+		bool ModuleHasForeignKeywords(std::string_view module, std::string& invalid_name)
+		{
+			std::size_t begin = 0;
+			while (begin < module.size())
+			{
+				const std::size_t      dot = module.find('.', begin);
+				const std::size_t      end = dot == std::string_view::npos ? module.size() : dot;
+				const std::string_view component = module.substr(begin, end - begin);
+				if (!IsForeignIdentifier(component))
+				{
+					invalid_name.assign(component);
+					return true;
+				}
+				if (dot == std::string_view::npos)
+					break;
+				begin = dot + 1;
+			}
+			return false;
+		}
+
+		std::size_t ModuleComponentCount(std::string_view module)
+		{
+			if (module.empty())
+				return 0;
+			return static_cast<std::size_t>(std::count(module.begin(), module.end(), '.')) + 1;
+		}
+
+		std::size_t ForeignParameterCount(const FunctionSymbol& function)
+		{
+			std::size_t count = 0;
+			for (const ParameterSymbol& parameter: function.parameters)
+				count += parameter.type.kind == Type::Kind::Slice && !parameter.out ? 2 : 1;
+			return count;
+		}
+
+		std::size_t ManglingSubstitutionBound(const Type& type, std::size_t depth = 0)
+		{
+			if (depth >= 64)
+				return 65;
+			if (type.kind == Type::Kind::Enum)
+				return 1;
+			if (type.kind != Type::Kind::Pointer || !type.element)
+				return 0;
+			return 1 + (type.is_const ? 1 : 0)
+			     + ManglingSubstitutionBound(*type.element, depth + 1);
+		}
+
+		std::size_t ManglingSubstitutionBound(
+			const FunctionSymbol& function,
+			std::string_view      module
+		)
+		{
+			std::size_t count = ModuleComponentCount(module);
+			for (const ParameterSymbol& parameter: function.parameters)
+			{
+				if (parameter.out)
+					count += 1 + ManglingSubstitutionBound(parameter.type);
+				else if (parameter.type.kind == Type::Kind::Slice && parameter.type.element)
+					count += 1 + (parameter.type.is_const ? 1 : 0)
+					       + ManglingSubstitutionBound(*parameter.type.element);
+				else
+					count += ManglingSubstitutionBound(parameter.type);
+				if (count > 64)
+					return count;
+			}
+			return count;
 		}
 
 		std::uint64_t UnsignedMaximum(std::uint32_t width)
@@ -1040,8 +1139,8 @@ namespace Rhenium
 						"subset",
 						"return a scalar or write through a proved slice/out parameter"
 					);
-				symbol.is_extern = function.is_extern;
-				symbol.is_export = function.is_export;
+				symbol.is_extern      = function.is_extern;
+				symbol.export_linkage = function.export_linkage;
 				for (const Parameter& parameter: function.parameters)
 				{
 					Type type = ResolveType(parameter.type);
@@ -1060,8 +1159,7 @@ namespace Rhenium
 					}
 					if (parameter.out && type.kind != Type::Kind::Integer
 					    && type.kind != Type::Kind::Float && type.kind != Type::Kind::Bool
-					    && type.kind != Type::Kind::Enum
-					    && type.kind != Type::Kind::Pointer)
+					    && type.kind != Type::Kind::Enum && type.kind != Type::Kind::Pointer)
 					{
 						AddError(
 							parameter.span,
@@ -1079,6 +1177,112 @@ namespace Rhenium
 						}
 					);
 				}
+				if (function.export_linkage != ExportLinkage::None)
+				{
+					if (function.is_extern)
+						AddError(
+							function.span,
+							"a function cannot be both `export` and `extern`",
+							"export defines a foreign symbol; extern declares one supplied "
+						    "elsewhere"
+						);
+					if (!function.body)
+						AddError(
+							function.span,
+							"an exported function must have a body",
+							"use `extern` for a foreign function supplied by another object"
+						);
+					if (!IsForeignIdentifier(function.name))
+						AddError(
+							function.name_span,
+							"exported function name is not a valid C/C++ identifier",
+							"rename `" + function.name + "` at the foreign ABI boundary"
+						);
+					if (ForeignParameterCount(symbol) > 127)
+						AddError(
+							function.span,
+							"exported signature exceeds 127 flattened ABI parameters",
+							"each slice contributes its pointer and length"
+						);
+					if (function.export_linkage == ExportLinkage::Cxx)
+					{
+						std::string invalid_component;
+						if (ModuleHasForeignKeywords(module.name, invalid_component))
+							AddError(
+								function.span,
+								"module component `" + invalid_component
+									+ "` is not a valid C++ namespace name"
+							);
+						if (ModuleComponentCount(module.name) > 32)
+							AddError(
+								function.span,
+								"C++ export module nesting exceeds 32 components"
+							);
+						if (ManglingSubstitutionBound(symbol, module.name) > 64)
+							AddError(
+								function.span,
+								"C++ export signature exceeds the mangler complexity limit",
+								"reduce nested pointer qualifiers or split the interface"
+							);
+					}
+					std::string reason;
+					if (!IsForeignABIType(
+							symbol.return_type,
+							true,
+							false,
+							function.export_linkage,
+							reason
+						))
+						AddError(
+							function.return_type.span,
+							"exported result type has no supported foreign ABI representation",
+							reason
+						);
+					std::string invalid_enum;
+					if (function.export_linkage == ExportLinkage::Cxx
+					    && HasForeignEnumName(symbol.return_type, invalid_enum))
+						AddError(
+							function.return_type.span,
+							"enum `" + invalid_enum + "` is not a valid C++ type name"
+						);
+					if (function.export_linkage == ExportLinkage::Cxx
+					    && HasForeignEnumCase(symbol.return_type, m_model, invalid_enum))
+						AddError(
+							function.return_type.span,
+							"enum case `" + invalid_enum + "` is not a valid C++ enumerator name"
+						);
+					for (std::size_t index = 0; index < symbol.parameters.size(); ++index)
+					{
+						const ParameterSymbol& parameter = symbol.parameters[index];
+						reason.clear();
+						if (!IsForeignABIType(
+								parameter.type,
+								false,
+								true,
+								function.export_linkage,
+								reason
+							))
+							AddError(
+								function.parameters[index].type.span,
+								"exported parameter type has no supported foreign ABI "
+							    "representation",
+								reason
+							);
+						if (function.export_linkage == ExportLinkage::Cxx
+						    && HasForeignEnumName(parameter.type, invalid_enum))
+							AddError(
+								function.parameters[index].type.span,
+								"enum `" + invalid_enum + "` is not a valid C++ type name"
+							);
+						if (function.export_linkage == ExportLinkage::Cxx
+						    && HasForeignEnumCase(parameter.type, m_model, invalid_enum))
+							AddError(
+								function.parameters[index].type.span,
+								"enum case `" + invalid_enum
+									+ "` is not a valid C++ enumerator name"
+							);
+					}
+				}
 				if (!m_model.functions.emplace(function.name, std::move(symbol)).second)
 				{
 					AddError(
@@ -1087,6 +1291,41 @@ namespace Rhenium
 					);
 				}
 			}
+		}
+
+		std::unordered_map<std::string, std::string> native_symbols;
+		for (const auto& declaration: module.declarations)
+		{
+			std::string source_name;
+			std::string native_name;
+			SourceSpan  span;
+			if (declaration->function)
+			{
+				const auto symbol = m_model.functions.find(declaration->function->name);
+				if (symbol == m_model.functions.end())
+					continue;
+				source_name = declaration->function->name;
+				native_name = ForeignSymbolName(module.name, symbol->second);
+				span        = declaration->function->name_span;
+			}
+			else if (declaration->global)
+			{
+				if (m_model.globals.count(declaration->global->name) == 0)
+					continue;
+				source_name = declaration->global->name;
+				native_name = source_name;
+				span        = declaration->global->name_span;
+			}
+			else
+				continue;
+			const auto [previous, inserted] = native_symbols.emplace(native_name, source_name);
+			if (!inserted && previous->second != source_name)
+				AddError(
+					span,
+					"native symbol `" + native_name + "` is produced by multiple declarations",
+					"`" + source_name + "` collides with `" + previous->second
+						+ "` after foreign linkage naming"
+				);
 		}
 	}
 
@@ -2394,7 +2633,7 @@ namespace Rhenium
 	{
 		ExpressionInfo result;
 		const Type*    floating_expected =
-			expected && expected->IsConcreteFloat() ? expected : nullptr;
+            expected && expected->IsConcreteFloat() ? expected : nullptr;
 		ExpressionInfo left           = CheckExpression(*expression.first, floating_expected);
 		ExpressionInfo right          = CheckExpression(*expression.second, floating_expected);
 		bool           operands_valid = true;
@@ -2438,9 +2677,8 @@ namespace Rhenium
 			if (left.interval.known && left.interval.lower == left.interval.upper
 			    && right.interval.known && right.interval.lower == right.interval.upper)
 				result.interval = Interval::Exact(
-					expression.text == "&&"
-						? left.interval.lower != 0 && right.interval.lower != 0
-						: left.interval.lower != 0 || right.interval.lower != 0
+					expression.text == "&&" ? left.interval.lower != 0 && right.interval.lower != 0
+											: left.interval.lower != 0 || right.interval.lower != 0
 				);
 			return result;
 		}
@@ -2461,15 +2699,21 @@ namespace Rhenium
 			    && left.interval.lower == left.interval.upper && right.interval.known
 			    && right.interval.lower == right.interval.upper)
 			{
-				const std::uint64_t lhs = left.interval.lower;
-				const std::uint64_t rhs = right.interval.lower;
-				bool value = false;
-				if (expression.text == "==") value = lhs == rhs;
-				else if (expression.text == "!=") value = lhs != rhs;
-				else if (expression.text == "<") value = lhs < rhs;
-				else if (expression.text == "<=") value = lhs <= rhs;
-				else if (expression.text == ">") value = lhs > rhs;
-				else if (expression.text == ">=") value = lhs >= rhs;
+				const std::uint64_t lhs   = left.interval.lower;
+				const std::uint64_t rhs   = right.interval.lower;
+				bool                value = false;
+				if (expression.text == "==")
+					value = lhs == rhs;
+				else if (expression.text == "!=")
+					value = lhs != rhs;
+				else if (expression.text == "<")
+					value = lhs < rhs;
+				else if (expression.text == "<=")
+					value = lhs <= rhs;
+				else if (expression.text == ">")
+					value = lhs > rhs;
+				else if (expression.text == ">=")
+					value = lhs >= rhs;
 				result.interval = Interval::Exact(value);
 			}
 			return result;
@@ -2495,7 +2739,7 @@ namespace Rhenium
 			    && right.interval.known && right.interval.lower == right.interval.upper
 			    && right.interval.lower < left.type.bit_width)
 			{
-				const std::uint64_t value = left.interval.lower;
+				const std::uint64_t value  = left.interval.lower;
 				const std::uint64_t amount = right.interval.lower;
 				if (expression.text == ">>")
 					result.interval = Interval::Exact(value >> amount);
@@ -2548,9 +2792,9 @@ namespace Rhenium
 			if (left.interval.known && left.interval.lower == left.interval.upper
 			    && right.interval.known && right.interval.lower == right.interval.upper)
 			{
-				const std::uint64_t lhs = left.interval.lower;
-				const std::uint64_t rhs = right.interval.lower;
-				const std::uint64_t maximum = IntegerMaximum(result.type);
+				const std::uint64_t          lhs     = left.interval.lower;
+				const std::uint64_t          rhs     = right.interval.lower;
+				const std::uint64_t          maximum = IntegerMaximum(result.type);
 				std::optional<std::uint64_t> value;
 				if (expression.text == "+" && lhs <= maximum && rhs <= maximum - lhs)
 					value = lhs + rhs;
@@ -2734,8 +2978,8 @@ namespace Rhenium
 
 	void Prover::Prove(const Module& module, SemanticModel& model)
 	{
-		model.proof_checked  = true;
-		model.proof_complete = false;
+		model.proof_checked                  = true;
+		model.proof_complete                 = false;
 		VerificationBuildResult verification = BuildVerificationIR(module, model);
 		model.diagnostics.insert(
 			model.diagnostics.end(),

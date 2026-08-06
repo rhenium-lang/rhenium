@@ -332,6 +332,7 @@ namespace Rhenium
 		bool                           previous_in_type     = false;
 		unsigned                       brace_depth          = 0;
 		unsigned                       pending_conditionals = 0;
+		unsigned                       cxx_export_pluses    = 0;
 		std::vector<bool>              wrapped_parentheses;
 		std::vector<bool>              for_parentheses;
 		unsigned                       wrapped_depth = 0;
@@ -342,6 +343,23 @@ namespace Rhenium
 			if (token.kind == TokenKind::End)
 				break;
 			const bool in_type = IsInType(token, type_spans);
+			if (token.kind == TokenKind::Identifier && token.text == "c"
+			    && previous == TokenKind::KwExport)
+			{
+				Lexer       lookahead = lexer;
+				const Token first     = lookahead.Next();
+				const Token second    = lookahead.Next();
+				if (first.kind == TokenKind::Plus && second.kind == TokenKind::Plus)
+					cxx_export_pluses = 2;
+			}
+			if (token.kind == TokenKind::Plus && cxx_export_pluses != 0)
+			{
+				writer.Text("+");
+				if (--cxx_export_pluses == 0)
+					writer.Space();
+				previous = token.kind;
+				continue;
+			}
 
 			if (token.kind == TokenKind::RightBrace)
 			{

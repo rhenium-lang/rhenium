@@ -1,0 +1,26 @@
+module interop.math;
+enum Mode: u8 {
+    off, on,
+}
+
+export c u32 c_add(u32 left, u32 right) {
+    wrapping {
+        return left + right;
+    }
+}
+
+export c u8 first(noalias const u8[] bytes) requires bytes.len > 0usize {
+    return bytes[0usize];
+}
+
+export c Mode c_echo(Mode value) {
+    return value;
+}
+
+export c++ u64 add(u32 left, u32 right) {
+    return u64(left) + u64(right);
+}
+
+export c++ Mode echo(Mode value) {
+    return value;
+}

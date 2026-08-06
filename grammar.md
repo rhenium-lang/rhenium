@@ -21,7 +21,8 @@ enum-case       ::= IDENT ("=" expression)? ;
 function-decl   ::= function-modifier* type IDENT parameters
                     requires-clause*
                     (block | ";") ;
-function-modifier ::= "export" | "inline" | "extern" ;
+function-modifier ::= export-modifier | "inline" | "extern" ;
+export-modifier ::= "export" ("c" ("+" "+")?)? ;
 parameters      ::= "(" (parameter ("," parameter)* ","?)? ")" ;
 parameter       ::= parameter-qualifier* type IDENT ;
 parameter-qualifier ::= "noalias" | "out" ;
@@ -119,6 +120,9 @@ type grammar.
 Prefix memory types, name-before-type declarations, `fn`, and result arrows are
 not part of the grammar. There is one declaration spelling, independent of the
 declared name.
+
+Bare `export` and `export c` select C linkage. `export c++` selects the
+GCC/Clang Itanium C++ ABI and maps dotted module components to namespaces.
 
 The expression form of the final local `[...]` suffix denotes a runtime-sized
 automatic array when it is not a single integer literal. It is available only

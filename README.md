@@ -8,7 +8,7 @@ parsing, type checking, and safety proof complete without errors.
 ```text
 .rhn source -> lexer/parser -> typed AST -> VerificationIR -> verifier/prover
                                                              -> LLVM IR
-                                                             -> executable
+                                                             -> executable/library
 ```
 
 The compiler has one frontend and one backend. The formatter and language
@@ -44,6 +44,15 @@ Print verified LLVM IR:
 
 ```bash
 rheniumc --emit-ir ./program.rhn
+```
+
+Build the C/C++ export example as a static library and generated header:
+
+```bash
+rheniumc \
+  --static-library --emit-header=/tmp/foreign_exports.h \
+  -o /tmp/libforeign_exports.a \
+  ./examples/foreign_exports.rhn
 ```
 
 Format a file and run the complete test suite:
@@ -107,8 +116,10 @@ Important rules:
 
 Thirteen executable programs live in [examples](examples/README.md),
 including Base64, CRC-32, UTF-8 validation, wildcard matching, and a compact
-regular-expression matcher. Every example is compiled, linked, and executed by
-the test suite.
+regular-expression matcher. A separate source demonstrates C/C++ exports.
+Every executable is compiled, linked, and run; the foreign source is archived,
+included from generated C/C++ declarations, linked, and called by both host
+languages in the test suite.
 
 ## Documentation
 
@@ -117,6 +128,7 @@ the test suite.
 - [Canonical grammar](grammar.md)
 - [Type checking and proofs](docs/proofs.md)
 - [Compiler architecture](docs/compiler.md)
+- [C/C++ exports and native libraries](docs/foreign-exports.md)
 - [Deferred C API import architecture](docs/c-interop.md)
 - [Hosted standard I/O](docs/standard_library.md)
 - [Formatter](docs/formatter.md)

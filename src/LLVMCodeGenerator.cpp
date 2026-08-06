@@ -1,5 +1,6 @@
 #include "LLVMCodeGenerator.h"
 
+#include "ForeignABI.h"
 #include "LLVMDynamic.h"
 #include "Literals.h"
 #include "StandardLibrary.h"
@@ -106,6 +107,12 @@ namespace Rhenium
 				}
 				if (!ConfigureTarget(result))
 					return result;
+				if (!ValidateForeignTarget())
+				{
+					result.target_triple = m_triple;
+					result.diagnostics   = std::move(m_diagnostics);
+					return result;
+				}
 				DeclareGlobals();
 				DeclareFunctions();
 				if (!HasErrors(m_diagnostics))
@@ -174,6 +181,25 @@ namespace Rhenium
 			}
 
 		private:
+			bool ValidateForeignTarget()
+			{
+				for (const auto& declaration: m_ast.declarations)
+					if (declaration->function
+					    && declaration->function->export_linkage == ExportLinkage::Cxx
+					    && m_triple.find("linux") == std::string::npos)
+					{
+						AddError(
+							declaration->function->span,
+							"C++ exports currently require a 64-bit Linux LP64 target",
+							"the GCC/Clang Itanium mangler does not yet model `usize` and "
+							"`isize` on `"
+								+ m_triple + "`"
+						);
+						return false;
+					}
+				return true;
+			}
+
 			struct Value
 			{
 				Type         type;
@@ -325,6 +351,29 @@ namespace Rhenium
 						index,
 						LLVM().LLVMCreateEnumAttribute(m_context.get(), kind, 0)
 					);
+			}
+
+			void AddCallAttribute(LLVMValueRef call, unsigned index, const char* name)
+			{
+				const unsigned kind = LLVM().LLVMGetEnumAttributeKindForName(
+					name,
+					std::char_traits<char>::length(name)
+				);
+				if (kind != 0)
+					LLVM().LLVMAddCallSiteAttribute(
+						call,
+						index,
+						LLVM().LLVMCreateEnumAttribute(m_context.get(), kind, 0)
+					);
+			}
+
+			const char* ExtensionAttribute(const Type& type) const
+			{
+				if (type == Type::Bool()
+				    || ((type.kind == Type::Kind::Integer || type.kind == Type::Kind::Enum)
+				        && type.bit_width < 32))
+					return type.is_signed ? "signext" : "zeroext";
+				return nullptr;
 			}
 
 			void DeclareGlobals()
@@ -552,13 +601,14 @@ namespace Rhenium
 						parameters.size(),
 						false
 					);
-					LLVMValueRef value = LLVM().LLVMAddFunction(
-						m_module.get(),
-						function.name.c_str(),
-						function_type
-					);
-					if (!function.is_export && !function.is_extern && function.name != "main")
+					const std::string foreign_name = ForeignSymbolName(m_ast.name, symbol);
+					LLVMValueRef      value =
+						LLVM().LLVMAddFunction(m_module.get(), foreign_name.c_str(), function_type);
+					if (function.export_linkage == ExportLinkage::None && !function.is_extern
+					    && function.name != "main")
 						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
+					if (const char* extension = ExtensionAttribute(symbol.return_type))
+						AddAttribute(value, LLVMAttributeReturnIndex, extension);
 					m_functions.emplace(function.name, value);
 					m_function_types.emplace(function.name, function_type);
 					unsigned llvm_index = 0;
@@ -572,6 +622,9 @@ namespace Rhenium
 						);
 						if (parameter.noalias)
 							AddAttribute(value, llvm_index + 1, "noalias");
+						if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+							if (const char* extension = ExtensionAttribute(parameter.type))
+								AddAttribute(value, llvm_index + 1, extension);
 						if (parameter.type.kind == Type::Kind::Slice && parameter.type.is_const)
 							AddAttribute(value, llvm_index + 1, "readonly");
 						++llvm_index;
@@ -1893,6 +1946,17 @@ namespace Rhenium
 					arguments.size(),
 					type.kind == Type::Kind::Void ? "" : "call"
 				);
+				if (const char* extension = ExtensionAttribute(symbol.return_type))
+					AddCallAttribute(result.value, LLVMAttributeReturnIndex, extension);
+				unsigned llvm_index = 0;
+				for (const ParameterSymbol& parameter: symbol.parameters)
+				{
+					if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+						if (const char* extension = ExtensionAttribute(parameter.type))
+							AddCallAttribute(result.value, llvm_index + 1, extension);
+					llvm_index +=
+						parameter.type.kind == Type::Kind::Slice && !parameter.out ? 2 : 1;
+				}
 				return result;
 			}
 

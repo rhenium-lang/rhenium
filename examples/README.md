@@ -1,7 +1,7 @@
-# Executable examples
+# Examples
 
-Every program in this directory is parsed, type-checked, lowered to verified
-LLVM IR, emitted as a native object, linked, and executed by
+Every executable listed below is parsed, type-checked, lowered to verified LLVM
+IR, emitted as a native object, linked, and executed by
 `examples_test`. The test also requires the corpus to
 contain real `requires` clauses, and native emission is proof-gated rather than
 running in a relaxed example mode. Focused semantic tests cover explicit loop
@@ -23,6 +23,13 @@ quota.
 | `n_choose_k.rhn` | complementary affine bounds from `k <= n`, C-style loops, runtime-sized arrays, reverse dynamic programming, and scoped cleanup | 0 |
 | `gregorian_to_julian_day.rhn` | a contract-validated proleptic Gregorian date, widened calendar arithmetic, and no proof-only control flow | 0 |
 | `floating_point.rhn` | all four IEEE widths, exact-width literals, arithmetic, NaN/infinity comparison, and explicit integer conversion | 0 |
+
+`foreign_exports.rhn` is a library rather than an executable. It demonstrates
+explicit C and C++ exports, a flattened slice parameter, a C++ enum, and module
+namespace mangling. `compiler_cli_test` compiles it into a
+static archive and generated header, then compiles, links, and runs independent
+C and C++ consumers. The same target separately exercises shared-library
+generation and dynamic linking.
 
 The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a

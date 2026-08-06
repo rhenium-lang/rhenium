@@ -113,7 +113,7 @@ namespace Rhenium
 		Type                         return_type;
 		std::vector<ParameterSymbol> parameters;
 		bool                         is_extern       = false;
-		bool                         is_export       = false;
+		ExportLinkage                export_linkage  = ExportLinkage::None;
 		ContractPurity               contract_purity = ContractPurity::Unknown;
 	};
 

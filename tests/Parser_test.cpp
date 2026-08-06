@@ -213,7 +213,7 @@ requires value < usize.max;
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
 		ASSERT_EQ(parsed.result.module->declarations.size(), 3u);
 		const FunctionDecl& bounded = *parsed.result.module->declarations[0]->function;
-		EXPECT_TRUE(bounded.is_export);
+		EXPECT_EQ(bounded.export_linkage, ExportLinkage::C);
 		EXPECT_TRUE(bounded.is_inline);
 		EXPECT_FALSE(bounded.is_extern);
 		EXPECT_EQ(bounded.contracts.size(), 2u);
@@ -225,6 +225,35 @@ requires value < usize.max;
 		const FunctionDecl& constrained = *parsed.result.module->declarations[2]->function;
 		EXPECT_TRUE(constrained.is_extern);
 		EXPECT_EQ(constrained.contracts.size(), 2u);
+	}
+
+	TEST(RheniumParser, DistinguishesCAndCxxExportLinkage)
+	{
+		Parsed parsed = Parse(R"rhn(
+export u32 legacy_c(u32 value) { return value; }
+export c u32 explicit_c(u32 value) { return value; }
+export c++ u32 namespaced_cpp(u32 value) { return value; }
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		ASSERT_EQ(parsed.result.module->declarations.size(), 3u);
+		EXPECT_EQ(
+			parsed.result.module->declarations[0]->function->export_linkage,
+			ExportLinkage::C
+		);
+		EXPECT_EQ(
+			parsed.result.module->declarations[1]->function->export_linkage,
+			ExportLinkage::C
+		);
+		EXPECT_EQ(
+			parsed.result.module->declarations[2]->function->export_linkage,
+			ExportLinkage::Cxx
+		);
+	}
+
+	TEST(RheniumParser, DiagnosesIncompleteCxxExportSpelling)
+	{
+		Parsed parsed = Parse("export c+ u32 broken(u32 value) { return value; }");
+		EXPECT_TRUE(HasErrors(parsed.result.diagnostics));
 	}
 
 	TEST(RheniumParser, ParsesEveryAugmentedAssignmentOperator)

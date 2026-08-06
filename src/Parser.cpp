@@ -149,16 +149,29 @@ namespace Rhenium
 
 	std::unique_ptr<Decl> Parser::ParseDeclaration()
 	{
-		bool is_export = false;
-		bool is_inline = false;
-		bool is_extern = false;
-		bool consumed_modifier;
+		ExportLinkage export_linkage = ExportLinkage::None;
+		bool          is_inline      = false;
+		bool          is_extern      = false;
+		bool          consumed_modifier;
 		do
 		{
 			consumed_modifier = false;
 			if (Match(TokenKind::KwExport))
 			{
-				is_export         = true;
+				if (export_linkage != ExportLinkage::None)
+					Error(Previous(), "duplicate `export` modifier");
+				export_linkage = ExportLinkage::C;
+				if (Check(TokenKind::Identifier) && Current().text == "c")
+				{
+					Advance();
+					if (Match(TokenKind::Plus))
+					{
+						if (Match(TokenKind::Plus))
+							export_linkage = ExportLinkage::Cxx;
+						else
+							Error(Current(), "expected second `+` in `export c++`");
+					}
+				}
 				consumed_modifier = true;
 			}
 			else if (Match(TokenKind::KwInline))
@@ -176,6 +189,8 @@ namespace Rhenium
 
 		if (Match(TokenKind::KwEnum))
 		{
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+				Error(Previous(), "function modifiers cannot be applied to an enum");
 			return ParseEnumDeclaration();
 		}
 
@@ -194,7 +209,7 @@ namespace Rhenium
 				if (leading_const)
 					ApplyLeadingConst(type);
 				return ParseFunctionDeclaration(
-					is_export,
+					export_linkage,
 					is_inline,
 					is_extern,
 					begin,
@@ -205,7 +220,7 @@ namespace Rhenium
 
 			if (leading_const)
 			{
-				if (is_export || is_inline || is_extern)
+				if (export_linkage != ExportLinkage::None || is_inline || is_extern)
 					Error(*name, "function modifiers cannot be applied to a global constant");
 				return ParseGlobalDeclaration(begin, std::move(type), *name);
 			}
@@ -213,7 +228,7 @@ namespace Rhenium
 			Error(Current(), "expected `(` after function name");
 			return nullptr;
 		}
-		if (is_export || is_inline || is_extern)
+		if (export_linkage != ExportLinkage::None || is_inline || is_extern)
 		{
 			Error(Current(), "function modifier must be followed by a return type");
 			return nullptr;
@@ -294,18 +309,18 @@ namespace Rhenium
 	}
 
 	std::unique_ptr<Decl> Parser::ParseFunctionDeclaration(
-		bool       is_export,
-		bool       is_inline,
-		bool       is_extern,
-		SourceSpan begin,
-		TypeSyntax return_type,
-		Token      name
+		ExportLinkage export_linkage,
+		bool          is_inline,
+		bool          is_extern,
+		SourceSpan    begin,
+		TypeSyntax    return_type,
+		Token         name
 	)
 	{
-		auto function       = std::make_unique<FunctionDecl>();
-		function->is_export = is_export;
-		function->is_inline = is_inline;
-		function->is_extern = is_extern;
+		auto function            = std::make_unique<FunctionDecl>();
+		function->export_linkage = export_linkage;
+		function->is_inline      = is_inline;
+		function->is_extern      = is_extern;
 
 		function->return_type = std::move(return_type);
 		function->name        = name.text;

@@ -1,9 +1,10 @@
 # Deferred C API import architecture
 
-Status: design decision only. C API imports are not scheduled for immediate
-implementation, none of the syntax sketched below is currently accepted, and
-the existing `extern` boundary remains the complete implemented foreign
-surface.
+Status: import design only. C API imports are not scheduled for immediate
+implementation, and none of the import syntax sketched below is currently
+accepted. Exporting proved Rhenium definitions to C/C++, generating headers,
+and building native libraries are implemented separately; see
+[C and C++ exports](foreign-exports.md).
 
 ## Decision
 
@@ -23,10 +24,12 @@ the later region, provenance, and escape-analysis work.
 
 ## Current boundary
 
-`extern` currently declares one native ABI function manually. The LLVM backend
-can lower scalar, pointer-shaped, slice, and scalar-`out` parameters, while the
-host linker resolves symbols available from its default environment. This is
-enough for small known declarations such as hosted byte output.
+`extern` currently declares one native C ABI function manually. In the other
+direction, `export c` and `export c++` publish proved Rhenium definitions. The
+LLVM backend can lower scalar, pointer-shaped, slice, and scalar-`out`
+parameters, while the host linker resolves symbols available from its default
+environment. This is enough for small known declarations such as hosted byte
+output and for host code to consume Rhenium libraries.
 
 It is not a C header import mechanism. Rhenium currently has no:
 
@@ -40,8 +43,8 @@ It is not a C header import mechanism. Rhenium currently has no:
 - importer for macros, enum constants, inline functions, or attributes.
 
 The driver also does not yet collect native libraries from imported modules.
-It links the generated object with a C compiler driver and no module-supplied
-link arguments.
+Executable and shared-library links use a C compiler driver with no
+module-supplied link arguments; static-library output uses an archiver.
 
 ## Proposed pipeline
 

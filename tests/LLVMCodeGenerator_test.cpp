@@ -183,20 +183,69 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_FALSE(HasErrors(semantics.diagnostics));
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenOptions options;
+		options.optimize = false;
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, options);
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(
-			generated.llvm_ir.find("define internal i8 @first(ptr noalias readonly"),
+			generated.llvm_ir.find("define internal zeroext i8 @first(ptr noalias readonly"),
 			std::string::npos
 		);
 		EXPECT_NE(
-			generated.llvm_ir.find("define i8 @exported_first(ptr noalias readonly"),
+			generated.llvm_ir.find("define zeroext i8 @exported_first(ptr noalias readonly"),
 			std::string::npos
 		);
 		EXPECT_EQ(generated.llvm_ir.find("define internal i8 @exported_first"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("i64 %input.len"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("call zeroext i8 @first"), std::string::npos);
 		EXPECT_EQ(generated.llvm_ir.find("icmp"), std::string::npos)
 			<< "requires clauses are proof facts, not runtime checks";
+	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsCAndItaniumCxxExportSymbols)
+	{
+		const std::string source = R"rhn(
+module example.math;
+
+export c u32 c_identity(u32 value) { return value; }
+export c++ u32 identity(u32 value) { return value; }
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("define i32 @c_identity(i32"), std::string::npos);
+		EXPECT_NE(
+			generated.llvm_ir.find("define i32 @_ZN7example4math8identityEj(i32"),
+			std::string::npos
+		);
+		EXPECT_EQ(generated.llvm_ir.find("define internal i32 @c_identity"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, RejectsCxxExportsOutsideTheImplementedLp64LinuxAbi)
+	{
+		ParseResult parsed =
+			Parser("export c++ u32 value(u32 input) { return input; }").ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		LLVMCodegenOptions options;
+		options.target_triple = "x86_64-pc-windows-gnu";
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, options);
+		EXPECT_TRUE(HasErrors(generated.diagnostics));
+		ASSERT_FALSE(generated.diagnostics.empty());
+		EXPECT_NE(
+			generated.diagnostics.front().message.find("64-bit Linux LP64"),
+			std::string::npos
+		);
+		EXPECT_TRUE(generated.llvm_ir.empty());
 	}
 
 	TEST(RheniumLLVMCodeGenerator, RefusesToRunWithoutACompletedProof)
@@ -383,7 +432,8 @@ requires count > 0usize
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
-		const std::size_t call = generated.llvm_ir.find("call i8 @first(ptr %values.storage, i64");
+		const std::size_t call =
+			generated.llvm_ir.find("call zeroext i8 @first(ptr %values.storage, i64");
 		const std::size_t cleanup = generated.llvm_ir.find("call void @free(ptr %values.storage)");
 		ASSERT_NE(call, std::string::npos);
 		ASSERT_NE(cleanup, std::string::npos);

@@ -545,7 +545,7 @@ namespace Rhenium
 						m_declaration_ids.Insert(&function, id);
 						lowered.name      = String(function.name);
 						lowered.is_extern = function.is_extern;
-						lowered.is_export = function.is_export;
+						lowered.is_export = function.export_linkage != ExportLinkage::None;
 						const auto symbol = model.functions.find(function.name);
 						lowered.is_contract_pure = symbol != model.functions.end()
 						                         && symbol->second.contract_purity

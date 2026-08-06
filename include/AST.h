@@ -133,6 +133,13 @@ namespace Rhenium
 		bool        out     = false;
 	};
 
+	enum class ExportLinkage : std::uint8_t
+	{
+		None,
+		C,
+		Cxx,
+	};
+
 	struct FunctionDecl
 	{
 		SourceSpan                         span;
@@ -142,9 +149,9 @@ namespace Rhenium
 		std::vector<Parameter>             parameters;
 		std::vector<std::unique_ptr<Expr>> contracts;
 		std::unique_ptr<Stmt>              body;
-		bool                               is_export = false;
-		bool                               is_inline = false;
-		bool                               is_extern = false;
+		ExportLinkage                      export_linkage = ExportLinkage::None;
+		bool                               is_inline      = false;
+		bool                               is_extern      = false;
 	};
 
 	struct EnumCase

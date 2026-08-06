@@ -45,6 +45,22 @@ extern void use(noalias const u8[]bytes,u8*pointer,u8*[64]table,u8[64]*block);
 		EXPECT_EQ(Formatter().Format(formatted, *second_parsed.module), formatted);
 	}
 
+	TEST(RheniumFormatter, KeepsForeignExportLinkageCanonicalAndIdempotent)
+	{
+		const std::string source = R"rhn(
+export c u32 c_add(u32 left,u32 right){wrapping{return left+right;}}
+export c++ u64 cpp_add(u32 left,u32 right){return u64(left)+u64(right);}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("export c u32 c_add"), std::string::npos);
+		EXPECT_NE(formatted.find("export c++ u64 cpp_add"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
 	TEST(RheniumFormatter, FormatsLookupTablesAndMatchArmsIdempotently)
 	{
 		const std::string source = R"rhn(

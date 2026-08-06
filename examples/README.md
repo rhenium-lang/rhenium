@@ -67,8 +67,9 @@ The implementation exposed several current prover rough edges:
   positive `u32` year range instead.
 - The most readable date contract would be
   `requires day <= days_in_gregorian_month(year, month)`. A multi-return pure
-  helper currently has only a declaration-wide interval summary, however, so
-  the prover cannot specialize February 2024 to exactly 29 days. The example
+  helper currently has no substitutable result expression, however, so its
+  result retains only the declared return-type interval at a call. The prover
+  therefore cannot specialize February 2024 to exactly 29 days. The example
   keeps the rule directly in two short-circuit clauses rather than adding a
   runtime branch solely to communicate that fact.
 - This work exposed and fixed two verifier hazards. Uncertified lower bounds

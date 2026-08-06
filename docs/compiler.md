@@ -155,6 +155,11 @@ on failure, and removes the temporary object. `RHENIUM_CC` overrides the
 linker driver. Otherwise the pinned system Clang is preferred, followed by
 `/usr/bin/clang` and then `clang` on `PATH`.
 
+The current driver does not collect target headers, calling conventions, or
+native link libraries from imported modules because source imports do not yet
+exist. The deferred design for a target-stamped, Clang-generated C interface
+and module-owned link metadata is recorded in [c-interop.md](c-interop.md).
+
 ## Command line
 
 ```text

@@ -115,6 +115,7 @@ the test suite.
 - [Canonical grammar](grammar.md)
 - [Type checking and proofs](docs/proofs.md)
 - [Compiler architecture](docs/compiler.md)
+- [Deferred C API import architecture](docs/c-interop.md)
 - [Hosted standard I/O](docs/standard_library.md)
 - [Formatter](docs/formatter.md)
 - [Language server](docs/lsp.md)

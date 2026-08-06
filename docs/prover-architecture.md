@@ -846,6 +846,10 @@ arbitrary declared integer widths and remains documented as a language limit.
   probing requirements, and recursion-depth/resource contracts.
 - Extend the existing `extern`/`export` boundary with an explicit unsafe
   boundary for raw-memory facts that cannot be proved.
+- Revisit the deferred [C API import architecture](c-interop.md) only as a
+  separately scheduled interop milestone. Its narrow ABI/interface generator
+  may precede this phase, but direct safe foreign-memory access depends on the
+  provenance, lifetime, extent, and escape model above.
 
 ### Phase 6: theorem-prover layer
 

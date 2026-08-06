@@ -13,6 +13,8 @@ home:
   solver-backed, and theorem-level reasoning.
 - [`compiler.md`](compiler.md) describes the compilation pipeline, public C++
   API, LLVM boundary, object emission, and linking.
+- [`c-interop.md`](c-interop.md) records the deferred design for target-aware,
+  Clang-backed C API imports and the separate trusted/safe wrapper boundary.
 - [`standard_library.md`](standard_library.md) defines the hosted byte-output
   functions.
 - [`formatter.md`](formatter.md) defines formatting behavior and its CLI.
@@ -26,4 +28,5 @@ home:
 
 The language reference and grammar describe accepted syntax, not a roadmap.
 Deliberately unavailable operations are documented as compiler restrictions in
-the relevant semantic section.
+the relevant semantic section. The C interop document is explicitly a deferred
+architecture record and does not describe accepted syntax.

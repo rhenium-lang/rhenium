@@ -633,3 +633,8 @@ pointer operations are rejected because their lifetime, ABI, or provenance
 proofs are not implemented. The prover also rejects obligations outside its
 documented interval/affine/bit/congruence domain instead of emitting unchecked
 code.
+
+A target-aware, Clang-backed C API import system is documented as a deferred
+design in [c-interop.md](c-interop.md). It is not accepted source syntax and is
+not scheduled for immediate implementation. Manual `extern` declarations
+remain the complete implemented foreign surface.

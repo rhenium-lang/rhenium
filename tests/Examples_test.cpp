@@ -95,6 +95,15 @@ namespace
 		return result;
 	}
 
+	bool HasErrorContaining(const std::vector<Diagnostic>& diagnostics, const std::string& text)
+	{
+		for (const Diagnostic& diagnostic: diagnostics)
+			if (diagnostic.severity == DiagnosticSeverity::Error
+			    && diagnostic.message.find(text) != std::string::npos)
+				return true;
+		return false;
+	}
+
 	TEST(RheniumExamples, CompileLinkAndRun)
 	{
 		const char*   base64_stdout = "Umhlbml1bSBjb250cmFjdHMgKyBMTFZNISEh\n"
@@ -112,6 +121,7 @@ namespace
             {"base64_codec.rhn", 0, base64_stdout, base64_stderr},
             {"parse_decimal.rhn", 255},
             {"n_choose_k.rhn", 0},
+            {"gregorian_to_julian_day.rhn", 0},
         };
 
 		std::size_t contract_count = 0;
@@ -146,5 +156,45 @@ namespace
 			std::remove(output_path.c_str());
 		}
 		EXPECT_GE(contract_count, 8u);
+	}
+
+	TEST(RheniumExamples, GregorianJulianDayRejectsInvalidDatesAtCompileTime)
+	{
+		const std::string original = Read("examples/gregorian_to_julian_day.rhn");
+		struct InvalidDate
+		{
+			const char* valid_call;
+			const char* invalid_call;
+		};
+		const InvalidDate invalid_dates[] = {
+		    {"gregorian_to_julian_day(1u32, 1u8, 1u8)",
+		     "gregorian_to_julian_day(0u32, 1u8, 1u8)"},
+		    {"gregorian_to_julian_day(1970u32, 1u8, 1u8)",
+		     "gregorian_to_julian_day(1970u32, 0u8, 1u8)"},
+		    {"gregorian_to_julian_day(2000u32, 1u8, 1u8)",
+		     "gregorian_to_julian_day(2000u32, 13u8, 1u8)"},
+		    {"gregorian_to_julian_day(1582u32, 10u8, 15u8)",
+		     "gregorian_to_julian_day(1582u32, 10u8, 0u8)"},
+		    {"gregorian_to_julian_day(2024u32, 2u8, 29u8)",
+		     "gregorian_to_julian_day(2023u32, 2u8, 29u8)"},
+		    {"gregorian_to_julian_day(1900u32, 3u8, 1u8)",
+		     "gregorian_to_julian_day(1900u32, 4u8, 31u8)"},
+		};
+
+		for (const InvalidDate& invalid: invalid_dates)
+		{
+			SCOPED_TRACE(invalid.invalid_call);
+			std::string source   = original;
+			const auto  position = source.find(invalid.valid_call);
+			ASSERT_NE(position, std::string::npos);
+			source.replace(position, std::string(invalid.valid_call).size(), invalid.invalid_call);
+			CompileOptions options;
+			options.input_name = "gregorian_to_julian_day_invalid.rhn";
+			options.check_only = true;
+			const CompileResult result = Compiler().Compile(source, options);
+			EXPECT_TRUE(HasErrorContaining(result.diagnostics, "cannot establish contract"));
+			EXPECT_FALSE(result.object_emitted);
+			EXPECT_FALSE(result.executable_linked);
+		}
 	}
 }  // namespace

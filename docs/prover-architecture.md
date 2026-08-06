@@ -89,8 +89,8 @@ The current fact state contains:
 - captured runtime-array length intervals and scalar sources;
 - explicit nonzero scalar-term facts;
 - condition and `requires` refinements;
-- cached result inference through acyclic helper CFGs, including blocks,
-  locals, assignments, branches, matches, and every reachable return;
+- cached exact result expressions when an acyclic helper can be safely
+  substituted at a call;
 - symbolic result upper bounds intersected across all reachable helper returns
   and rebound to stable, unwritten actual argument terms at calls.
 
@@ -264,11 +264,14 @@ subset.
 
 The prover checks indexing, arithmetic overflow, conversions, division, and
 shifts in every `requires` expression before assuming it, including contracts
-on uncalled `extern` declarations. Short-circuit paths are respected. The type
-checker permits calls in contracts only to defined, transitively pure helpers;
-external calls, hosted I/O, recursion or loop/jump control flow without a
-totality proof, caller-visible writes, runtime allocation, and memory stores
-are rejected.
+on uncalled `extern` declarations. Short-circuit paths are respected both when
+proving a declaration and when rebinding its contract at every call site. A
+straight-line entry contract uses the allocation-free fast path; a
+short-circuit contract evaluates only the contract CFG and stops at its final
+`requires`, never reinterpreting the callee body. The type checker permits calls
+in contracts only to defined, transitively pure helpers; external calls, hosted
+I/O, recursion or loop/jump control flow without a totality proof,
+caller-visible writes, runtime allocation, and memory stores are rejected.
 
 ## Completeness and scalability gaps
 
@@ -332,12 +335,14 @@ are rejected.
 
 - General declared postconditions do not exist.
 - Acyclic scalar helper CFGs receive one cached declaration summary containing
-  result ranges, a reusable expression when safe, and parameter upper bounds.
-  Numeric ranges are joined and relational
-  bounds are intersected across all reachable returns. Loops, `goto`,
-  recursion, and unsupported constructs conservatively discard the inferred
-  result bound. Parameters assigned by the helper and actual terms invalidated
-  by an `out` effect are excluded from caller-relative bounds.
+  a reusable exact expression when safe and parameter upper bounds intersected
+  across all reachable returns. Parameters assigned by the helper and actual
+  terms invalidated by an `out` effect are excluded from caller-relative
+  bounds. A non-substitutable result currently retains only its declared-type
+  interval at the caller. An earlier declaration-wide numeric interval could
+  carry an uncertified lower bound into a caller and incorrectly prune a
+  reachable edge; those ranges were removed until a future summary format can
+  attach a checkable relational certificate.
 - Helper-result bounds participate in the ordinary affine reduced product. For
   example, `min(k, n - k)` records `result <= k` and
   `result <= n - k`; together with the checked subtraction relation and the

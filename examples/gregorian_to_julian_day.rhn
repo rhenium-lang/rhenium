@@ -1,0 +1,47 @@
+module examples.gregorian_to_julian_day;
+u64 gregorian_to_julian_day(u32 year, u8 month, u8 day) requires year >= 1u32 requires month >= 1u8 requires month <= 12u8 requires day >= 1u8 requires day <= 31u8 requires month != 2u8 || day <= 28u8 || day == 29u8 && (
+    year % 400u32 == 0u32 || year % 4u32 == 0u32 && year % 100u32 != 0u32
+) requires(month != 4u8 && month != 6u8 && month != 9u8 && month != 11u8) || day <= 30u8 {
+    // A March-based calendar makes every month term nonnegative. Splitting the
+    // shifted year into eras keeps the Gregorian leap correction additive.
+    const u64 shifted_year = u64(year) + (month > 2u8 ? 4800u64 : 4799u64);
+    const u64 shifted_month = month > 2u8 ? u64(month) - 3u64 : u64(month) + 9u64;
+    const u64 era = shifted_year / 400u64;
+    const u64 year_in_era = shifted_year % 400u64;
+    const u64 century_in_era = year_in_era / 100u64;
+    const u64 year_in_century = year_in_era % 100u64;
+    const u64 days_before_year = era * 146097u64 + century_in_era * 36524u64 + year_in_century * 365u64 + year_in_century / 4u64;
+    const u64 days_before_month = (153u64 * shifted_month + 2u64) / 5u64;
+    return days_before_year - 32045u64 + days_before_month + u64(day);
+}
+
+i32 main() {
+    if (gregorian_to_julian_day(1u32, 1u8, 1u8) != 1721426u64) {
+        return 1i32;
+    }
+    if (gregorian_to_julian_day(1582u32, 10u8, 15u8) != 2299161u64) {
+        return 2i32;
+    }
+    if (gregorian_to_julian_day(1900u32, 2u8, 28u8) != 2415079u64) {
+        return 3i32;
+    }
+    if (gregorian_to_julian_day(1900u32, 3u8, 1u8) != 2415080u64) {
+        return 4i32;
+    }
+    if (gregorian_to_julian_day(1970u32, 1u8, 1u8) != 2440588u64) {
+        return 5i32;
+    }
+    if (gregorian_to_julian_day(2000u32, 1u8, 1u8) != 2451545u64) {
+        return 6i32;
+    }
+    if (gregorian_to_julian_day(2000u32, 2u8, 29u8) != 2451604u64) {
+        return 7i32;
+    }
+    if (gregorian_to_julian_day(2024u32, 2u8, 29u8) != 2460370u64) {
+        return 8i32;
+    }
+    if (gregorian_to_julian_day(u32.max, 12u8, 31u8) != 1568706313669u64) {
+        return 9i32;
+    }
+    return 0i32;
+}

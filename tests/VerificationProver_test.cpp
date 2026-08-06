@@ -77,6 +77,69 @@ requires index < bytes.len
 		EXPECT_EQ(proved.proof.unresolved_count, 0u);
 	}
 
+	TEST(RheniumVerificationProver, ChecksShortCircuitContractsAtCalls)
+	{
+		const std::string declaration = R"rhn(
+void accept_date(u32 year, u8 month, u8 day)
+requires month != 2u8 || day <= 28u8 || day == 29u8 &&
+    (year % 400u32 == 0u32 || year % 4u32 == 0u32 && year % 100u32 != 0u32)
+{
+}
+)rhn";
+		ProvedSource accepted = Prove(
+			declaration + "void caller() { accept_date(2024u32, 2u8, 29u8); }\n"
+		);
+		ASSERT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.proof.supported);
+		EXPECT_TRUE(accepted.proof.complete) << DumpVerificationIR(accepted.verification.module);
+
+		ProvedSource rejected = Prove(
+			declaration + "void caller() { accept_date(2023u32, 2u8, 29u8); }\n"
+		);
+		ASSERT_FALSE(HasErrors(rejected.semantics.diagnostics));
+		EXPECT_TRUE(rejected.proof.supported);
+		EXPECT_FALSE(rejected.proof.complete);
+		EXPECT_TRUE(HasProofMessage(rejected.proof, "cannot establish contract"));
+	}
+
+	TEST(RheniumVerificationProver, UncertifiedReturnRangesDoNotPruneCallerBlocks)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u64 calendar_offset(u32 year, u8 month, u8 day)
+requires year >= 1u32
+requires month >= 1u8
+requires month <= 12u8
+{
+    const u64 shifted_year = u64(year) + (month > 2u8 ? 4800u64 : 4799u64);
+    const u64 shifted_month = month > 2u8 ? u64(month) - 3u64 : u64(month) + 9u64;
+    const u64 era = shifted_year / 400u64;
+    const u64 year_in_era = shifted_year % 400u64;
+    const u64 century_in_era = year_in_era / 100u64;
+    const u64 year_in_century = year_in_era % 100u64;
+    const u64 days_before_year = era * 146097u64 + century_in_era * 36524u64 +
+                                 year_in_century * 365u64 + year_in_century / 4u64;
+    const u64 days_before_month = (153u64 * shifted_month + 2u64) / 5u64;
+    return days_before_year - 32045u64 + days_before_month + u64(day);
+}
+
+void accept_positive(u8 value)
+requires value > 0u8
+{
+}
+
+void caller() {
+    if (calendar_offset(1u32, 1u8, 1u8) != 1721426u64) {
+        return;
+    }
+    accept_positive(0u8);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "cannot establish contract"));
+	}
+
 	TEST(RheniumVerificationProver, RejectsUnprovedCheckedOperations)
 	{
 		ProvedSource proved = Prove(R"rhn(

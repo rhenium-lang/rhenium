@@ -1458,7 +1458,6 @@ namespace Rhenium
 
 		struct FunctionSummary
 		{
-			Interval            interval;
 			SmallVector<PlaceId, 8> upper_bound_parameters;
 			ValueId             expression_result;
 			bool                has_result = false;
@@ -1602,12 +1601,14 @@ namespace Rhenium
 				const VerificationFunction& function,
 				BlockId                    block,
 				Facts                      facts,
-				bool                       emit
+				bool                       emit,
+				InstructionId              stop_after = InstructionId::Invalid()
 			);
 			std::vector<BlockInput> ComputeBlockInputs(const VerificationFunction& function);
 			std::vector<BlockInput> ComputeBlockInputs(
 				const VerificationFunction& function,
-				Facts                       entry_facts
+				Facts                       entry_facts,
+				InstructionId               stop_after = InstructionId::Invalid()
 			);
 			void AnalyzeFunction(const VerificationFunction& function, bool emit);
 			Facts BindCallFacts(
@@ -4204,17 +4205,14 @@ namespace Rhenium
 				    || !block.terminator.value)
 					continue;
 				const TermId result_term = m_terms.ForValue(function.id, block.terminator.value);
-				const Interval value = EvaluateTerm(result_term, facts);
 				if (first_return)
 				{
-					summary.interval               = value;
 					summary.upper_bound_parameters = stable_parameters;
 					summary.expression_result      = block.terminator.value;
 					first_return                    = false;
 				}
 				else
 				{
-					summary.interval = JoinIntervals(summary.interval, value);
 					summary.expression_result = ValueId::Invalid();
 				}
 				for (auto candidate = summary.upper_bound_parameters.begin();
@@ -4244,9 +4242,7 @@ namespace Rhenium
 		{
 			if (!InRange(function.id, m_function_summaries.size()))
 			{
-				static const FunctionSummary unsupported{
-					Interval::Unknown(), {}, ValueId::Invalid(), false, false
-				};
+				static const FunctionSummary unsupported{{}, ValueId::Invalid(), false, false};
 				return unsupported;
 			}
 			std::uint8_t& state = m_function_summary_states[function.id.value];
@@ -4295,41 +4291,83 @@ namespace Rhenium
 			const Facts&                   caller_facts
 		)
 		{
-			std::size_t remaining = static_cast<std::size_t>(std::count_if(
-				callee.instructions.begin(),
-				callee.instructions.end(),
-				[](const VerificationInstruction& instruction)
-				{ return instruction.operation == VerificationOperation::Assume; }
-			));
-			if (remaining == 0 || !InRange(callee.entry, callee.blocks.size()))
+			std::size_t contract_count = 0;
+			InstructionId last_contract = InstructionId::Invalid();
+			for (std::size_t index = 0; index < callee.instructions.size(); ++index)
+				if (callee.instructions[index].operation == VerificationOperation::Assume)
+				{
+					++contract_count;
+					last_contract = InstructionId::FromIndex(static_cast<std::uint32_t>(index));
+				}
+			if (contract_count == 0 || !InRange(callee.entry, callee.blocks.size()))
 				return;
 			++m_result.statistics.call_contracts_checked;
 			Facts facts = BindCallFacts(caller, call, callee, caller_facts);
 			const VerificationBlock& entry = callee.blocks[callee.entry.value];
-			for (InstructionId instruction_id = entry.first_instruction;
-			     instruction_id && remaining != 0;
+			std::size_t entry_contracts = 0;
+			for (InstructionId instruction_id = entry.first_instruction; instruction_id;
 			     instruction_id = callee.instructions[instruction_id.value].next)
+				if (callee.instructions[instruction_id.value].operation
+				    == VerificationOperation::Assume)
+					++entry_contracts;
+
+			auto check_block = [&](const VerificationBlock& block, Facts block_facts)
 			{
-				const VerificationInstruction& instruction =
-					callee.instructions[instruction_id.value];
-				if (instruction.operation == VerificationOperation::Assume
-				    && instruction.operand_count == 1)
+				std::size_t remaining = 0;
+				for (InstructionId instruction_id = block.first_instruction; instruction_id;
+				     instruction_id = callee.instructions[instruction_id.value].next)
+					if (callee.instructions[instruction_id.value].operation
+					    == VerificationOperation::Assume)
+						++remaining;
+				if (remaining == 0)
+					return std::size_t{0};
+				const std::size_t found = remaining;
+				for (InstructionId instruction_id = block.first_instruction; instruction_id;
+				     instruction_id = callee.instructions[instruction_id.value].next)
 				{
-					const TermId condition = OperandTerm(callee, instruction, 0);
-					Obligation(
-						VerificationObligationKind::RequiresClause,
-						call.origin,
-						ProveCondition(condition, facts),
-						"cannot establish contract for call to `"
-							+ std::string(m_module.String(callee.name)) + "`",
-						"required expression begins at line "
-							+ std::to_string(Span(instruction.origin).begin.line)
-					);
-					--remaining;
+					const VerificationInstruction& instruction =
+						callee.instructions[instruction_id.value];
+					if (instruction.operation == VerificationOperation::Assume
+					    && instruction.operand_count == 1)
+					{
+						const TermId condition = OperandTerm(callee, instruction, 0);
+						Obligation(
+							VerificationObligationKind::RequiresClause,
+							call.origin,
+							ProveCondition(condition, block_facts),
+							"cannot establish contract for call to `"
+								+ std::string(m_module.String(callee.name)) + "`",
+							"required expression begins at line "
+								+ std::to_string(Span(instruction.origin).begin.line)
+						);
+						--remaining;
+					}
+					ProcessInstruction(callee, instruction, block_facts, false);
+					if (remaining == 0)
+						break;
 				}
-				ProcessInstruction(callee, instruction, facts, false);
+				return found;
+			};
+
+			// Most contracts lower to a straight-line entry prefix. Keep that path
+			// allocation-free. Short-circuit contract expressions introduce CFG
+			// blocks, so evaluate those obligations from their actual reaching facts.
+			if (entry_contracts == contract_count)
+			{
+				(void)check_block(entry, std::move(facts));
+				return;
 			}
-			if (remaining != 0)
+
+			const std::vector<BlockInput> inputs =
+				ComputeBlockInputs(callee, std::move(facts), last_contract);
+			std::size_t checked = 0;
+			for (std::size_t block = 0; block < inputs.size(); ++block)
+			{
+				if (!inputs[block].facts)
+					continue;
+				checked += check_block(callee.blocks[block], *inputs[block].facts);
+			}
+			if (checked != contract_count)
 				m_result.supported = false;
 		}
 
@@ -4376,8 +4414,9 @@ namespace Rhenium
 				                                           : EvaluateTerm(instantiated_result, facts);
 				if (instantiated_interval.known)
 					facts.intervals.Set(call_term, instantiated_interval);
-				else if (summary.interval.known)
-					facts.intervals.Set(call_term, summary.interval);
+				// A non-substitutable result retains its declared-type interval. A
+				// declaration-wide lower bound must not prune caller CFG edges unless a
+				// future summary format carries a checkable certificate for it.
 				if (instantiated_result != InvalidTerm)
 				{
 					InsertSortedUnique(
@@ -5227,7 +5266,8 @@ namespace Rhenium
 			const VerificationFunction& function,
 			BlockId                    block_id,
 			Facts                      facts,
-			bool                       emit
+			bool                       emit,
+			InstructionId              stop_after
 		)
 		{
 			++m_result.statistics.block_transfers;
@@ -5235,10 +5275,13 @@ namespace Rhenium
 			if (!InRange(block_id, function.blocks.size()))
 				return result;
 			const VerificationBlock& block = function.blocks[block_id.value];
-			for (InstructionId instruction = block.first_instruction;
-			     instruction;
+			for (InstructionId instruction = block.first_instruction; instruction;
 			     instruction = function.instructions[instruction.value].next)
+			{
 				ProcessInstruction(function, function.instructions[instruction.value], facts, emit);
+				if (instruction == stop_after)
+					return result;
+			}
 			const VerificationTerminator& terminator = block.terminator;
 			if (terminator.kind == VerificationTerminatorKind::Return
 			    || terminator.kind == VerificationTerminatorKind::Unreachable)
@@ -5309,7 +5352,8 @@ namespace Rhenium
 
 		std::vector<IRProver::BlockInput> IRProver::ComputeBlockInputs(
 			const VerificationFunction& function,
-			Facts                       entry_facts
+			Facts                       entry_facts,
+			InstructionId               stop_after
 		)
 		{
 			std::vector<BlockInput> inputs(function.blocks.size());
@@ -5364,7 +5408,8 @@ namespace Rhenium
 					function,
 					block,
 					*inputs[block.value].facts,
-					false
+					false,
+					stop_after
 				);
 				for (auto& successor: transferred.successors)
 				{
@@ -5575,7 +5620,8 @@ namespace Rhenium
 							function,
 							BlockId::FromIndex(static_cast<std::uint32_t>(block_index)),
 							*inputs[block_index].facts,
-							false
+							false,
+							stop_after
 						);
 						for (auto& successor: transferred.successors)
 						{
@@ -5611,7 +5657,8 @@ namespace Rhenium
 							function,
 							BlockId::FromIndex(static_cast<std::uint32_t>(block_index)),
 							*inputs[block_index].facts,
-							false
+							false,
+							stop_after
 						);
 						for (auto& successor: transferred.successors)
 						{

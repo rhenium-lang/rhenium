@@ -21,8 +21,59 @@ quota.
 | `base64_codec.rhn` | arbitrary-length strict Base64 encode/decode with tails, `u6`, `lut`, contracts, bit extraction, and hosted output | 0 |
 | `parse_decimal.rhn` | checked multiply/add overflow, enum errors, and an `out` parameter | 255 |
 | `n_choose_k.rhn` | complementary affine bounds from `k <= n`, C-style loops, runtime-sized arrays, reverse dynamic programming, and scoped cleanup | 0 |
+| `gregorian_to_julian_day.rhn` | a contract-validated proleptic Gregorian date, widened calendar arithmetic, and no proof-only control flow | 0 |
 
 The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a
 status line to stderr with `eprint`; the test captures and checks both streams.
 These byte-oriented functions lower directly to the host `write` ABI.
+
+## Gregorian calendar design notes
+
+`gregorian_to_julian_day` accepts Common Era years `1u32..=u32.max` and returns
+the integer Julian Day Number as `u64`. Its contract rejects month zero, months
+after December, day zero, and days that do not exist in the selected month.
+The complete month-length and Gregorian leap-year rule is a caller obligation;
+it emits no runtime check inside the conversion. The native checks cover year
+1, the Gregorian reform date, an ordinary century, Unix epoch, leap days in
+years divisible by 400 and by 4, and `u32.max`. Negative compilation checks
+cover year zero, month zero and 13, day zero, a non-leap February 29, and April
+31.
+
+The conversion contains no proof-only branch. It uses a conditional expression
+to map January and February to the end of the preceding March-based year; both
+arms compute different calendar values. It then decomposes the year into
+400-year eras, centuries within an era, and years within a century. A Gregorian
+era has 146097 days and an ordinary century segment has 36524 days, so all leap
+corrections become checked additions. Intermediates are widened before doing
+calendar arithmetic, and the inferred maximum result is far below `u64.max`.
+
+The implementation exposed several current prover rough edges:
+
+- The usual branchless `(14 - month) / 12` adjustment gives a result correlated
+  with `month`, but the prover does not preserve that quotient correlation. It
+  consequently cannot prove the later shifted-month subtraction.
+- Naming `month > 2u8` as a local `bool` and selecting on that name currently
+  loses the comparison fact in the conditional arms. Repeating the predicate
+  in the two actual value selections retains the fact and proves `month - 3u64`
+  without an auxiliary statement branch.
+- The textbook term `year / 4 - year / 100 + year / 400` is safe, but the
+  current fact domain does not order quotients that share a numerator. The era
+  decomposition is an equally general mathematical formulation that needs no
+  proof annotation and produces only nonnegative additive terms.
+- Signed intervals remain deliberately weak. A compact API spanning
+  astronomical year zero and BCE dates would therefore need proof workarounds;
+  this example states the honest current boundary and supports the full
+  positive `u32` year range instead.
+- The most readable date contract would be
+  `requires day <= days_in_gregorian_month(year, month)`. A multi-return pure
+  helper currently has only a declaration-wide interval summary, however, so
+  the prover cannot specialize February 2024 to exactly 29 days. The example
+  keeps the rule directly in two short-circuit clauses rather than adding a
+  runtime branch solely to communicate that fact.
+- This work exposed and fixed two verifier hazards. Uncertified lower bounds
+  from a declaration-wide return summary could incorrectly prune reachable
+  caller blocks, and call-site contract checking assumed every `requires`
+  expression stayed in the callee entry block. Return-summary intervals no
+  longer prune callers unless the result expression is substitutable, and
+  short-circuit contract CFGs are now checked from their actual reaching facts.

@@ -1,0 +1,33 @@
+module examples.floating_point;
+float32 lerp(float32 start, float32 end, float32 weight) {
+    return start + (end - start) * weight;
+}
+
+float64 celsius_to_fahrenheit(float64 celsius) {
+    return celsius * 1.8 + 32.0;
+}
+
+float16 double_half(float16 value) {
+    return value * 2.0;
+}
+
+float128 square_quad(float128 value) {
+    return value * value;
+}
+
+void assign_quad(out float128 destination) {
+    destination = 3.0;
+}
+
+i32 main() {
+    const float32 midpoint = lerp(2.0, 6.0, .5);
+    const float64 boiling = celsius_to_fahrenheit(100.0);
+    const float64 converted_count = float64(7u32) / 2.0;
+    const float16 doubled_half = double_half(1.5);
+    var float128 quad_value = 0.0;
+    assign_quad(quad_value);
+    const float128 squared_quad = square_quad(quad_value);
+    const float64 infinity = 1.0 / 0.0;
+    const float64 not_a_number = 0.0 / 0.0;
+    return midpoint == 4.0 && boiling == 212.0 && converted_count == 3.5 && doubled_half == 3.0 && squared_quad == 9.0 && infinity > 1.0 && not_a_number != not_a_number ? 0i32 : 1i32;
+}

@@ -23,6 +23,14 @@
 	X(LLVMBuildBr)                                                                                 \
 	X(LLVMBuildCall2)                                                                              \
 	X(LLVMBuildCondBr)                                                                             \
+	X(LLVMBuildFAdd)                                                                               \
+	X(LLVMBuildFCmp)                                                                               \
+	X(LLVMBuildFDiv)                                                                               \
+	X(LLVMBuildFMul)                                                                               \
+	X(LLVMBuildFNeg)                                                                               \
+	X(LLVMBuildFPExt)                                                                              \
+	X(LLVMBuildFPTrunc)                                                                            \
+	X(LLVMBuildFSub)                                                                               \
 	X(LLVMBuildGEP2)                                                                               \
 	X(LLVMBuildICmp)                                                                               \
 	X(LLVMBuildIntCast2)                                                                           \
@@ -37,18 +45,21 @@
 	X(LLVMBuildRetVoid)                                                                            \
 	X(LLVMBuildSDiv)                                                                               \
 	X(LLVMBuildSExt)                                                                               \
+	X(LLVMBuildSIToFP)                                                                             \
 	X(LLVMBuildSRem)                                                                               \
 	X(LLVMBuildShl)                                                                                \
 	X(LLVMBuildStore)                                                                              \
 	X(LLVMBuildSub)                                                                                \
 	X(LLVMBuildTrunc)                                                                              \
 	X(LLVMBuildUDiv)                                                                               \
+	X(LLVMBuildUIToFP)                                                                             \
 	X(LLVMBuildURem)                                                                               \
 	X(LLVMBuildUnreachable)                                                                        \
 	X(LLVMBuildXor)                                                                                \
 	X(LLVMBuildZExt)                                                                               \
 	X(LLVMConstArray2)                                                                             \
 	X(LLVMConstInt)                                                                                \
+	X(LLVMConstRealOfStringAndSize)                                                                \
 	X(LLVMConstNeg)                                                                                \
 	X(LLVMConstNot)                                                                                \
 	X(LLVMConstNull)                                                                               \
@@ -64,6 +75,9 @@
 	X(LLVMDisposeModule)                                                                           \
 	X(LLVMDisposeTargetData)                                                                       \
 	X(LLVMDisposeTargetMachine)                                                                    \
+	X(LLVMDoubleTypeInContext)                                                                     \
+	X(LLVMFloatTypeInContext)                                                                      \
+	X(LLVMFP128TypeInContext)                                                                      \
 	X(LLVMFunctionType)                                                                            \
 	X(LLVMGetBasicBlockTerminator)                                                                 \
 	X(LLVMGetDefaultTargetTriple)                                                                  \
@@ -74,6 +88,7 @@
 	X(LLVMGetParam)                                                                                \
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTypeKind)                                                                             \
+	X(LLVMHalfTypeInContext)                                                                       \
 	X(LLVMInt1TypeInContext)                                                                       \
 	X(LLVMInt64TypeInContext)                                                                      \
 	X(LLVMInt8TypeInContext)                                                                       \

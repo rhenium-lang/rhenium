@@ -969,6 +969,7 @@ namespace Rhenium
 		switch (token.kind)
 		{
 			case TokenKind::Integer: kind = Expr::Kind::Integer; break;
+			case TokenKind::Float: kind = Expr::Kind::Float; break;
 			case TokenKind::KwTrue:
 			case TokenKind::KwFalse: kind = Expr::Kind::Bool; break;
 			case TokenKind::String: kind = Expr::Kind::String; break;

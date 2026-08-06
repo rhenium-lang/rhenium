@@ -32,6 +32,27 @@ namespace Rhenium
 			);
 		}
 
+		std::uint32_t FloatTypeWidth(std::string_view name)
+		{
+			if (name == "float16")
+				return 16;
+			if (name == "float32")
+				return 32;
+			if (name == "float64")
+				return 64;
+			if (name == "float128")
+				return 128;
+			return 0;
+		}
+
+		bool IsFloatTypeName(std::string_view name) { return FloatTypeWidth(name) != 0; }
+
+		bool IsBuiltinTypeName(const std::string& name)
+		{
+			return IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
+			    || name == "bool" || name == "void";
+		}
+
 		std::uint64_t UnsignedMaximum(std::uint32_t width)
 		{
 			return width >= 64 ? std::numeric_limits<std::uint64_t>::max()
@@ -254,7 +275,8 @@ namespace Rhenium
 				return;
 
 			const std::string& name = expression->first->text;
-			if (IsIntegerTypeName(name) || name == "bool" || model.enums.count(name) != 0)
+			if (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
+			    || name == "bool" || model.enums.count(name) != 0)
 				return;
 			if (IsHostedIOFunction(name))
 			{
@@ -475,6 +497,7 @@ namespace Rhenium
 				case Type::Kind::Bool: return 1;
 				case Type::Kind::Integer:
 				case Type::Kind::Enum: return rounded_integer_bytes(type.bit_width);
+				case Type::Kind::Float: return type.bit_width / 8u;
 				case Type::Kind::Pointer: return 8;
 				case Type::Kind::Array:
 					{
@@ -490,6 +513,7 @@ namespace Rhenium
 					}
 				case Type::Kind::Error:
 				case Type::Kind::UntypedInteger:
+				case Type::Kind::UntypedFloat:
 				case Type::Kind::Void:
 				case Type::Kind::DynamicArray:
 				case Type::Kind::Slice: return std::nullopt;
@@ -505,6 +529,14 @@ namespace Rhenium
 	{
 		Type type;
 		type.kind = Kind::UntypedInteger;
+		return type;
+	}
+
+	Type Type::UntypedFloat()
+	{
+		Type type;
+		type.kind = Kind::UntypedFloat;
+		type.name = "floating-point literal";
 		return type;
 	}
 
@@ -533,6 +565,17 @@ namespace Rhenium
 		type.is_signed = signedness;
 		type.name      = integer_name.empty() ? (signedness ? "i" : "u") + std::to_string(width)
 		                                      : std::move(integer_name);
+		return type;
+	}
+
+	Type Type::Float(std::uint32_t width)
+	{
+		if (width != 16 && width != 32 && width != 64 && width != 128)
+			return Error();
+		Type type;
+		type.kind      = Kind::Float;
+		type.bit_width = width;
+		type.name      = "float" + std::to_string(width);
 		return type;
 	}
 
@@ -588,9 +631,11 @@ namespace Rhenium
 		{
 			case Kind::Error: return "<error>";
 			case Kind::UntypedInteger: return "integer literal";
+			case Kind::UntypedFloat: return "floating-point literal";
 			case Kind::Void: return "void";
 			case Kind::Bool: return "bool";
 			case Kind::Integer: return name;
+			case Kind::Float: return name;
 			case Kind::Array:
 				return (element ? element->ToString() : "<error>") + '['
 				     + std::to_string(array_length) + ']';
@@ -616,9 +661,11 @@ namespace Rhenium
 		{
 			case Kind::Error: return true;
 			case Kind::UntypedInteger:
+			case Kind::UntypedFloat:
 			case Kind::Void:
 			case Kind::Bool: return true;
 			case Kind::Integer: return bit_width == other.bit_width && is_signed == other.is_signed;
+			case Kind::Float: return bit_width == other.bit_width;
 			case Kind::Enum: return name == other.name;
 			case Kind::Array:
 				return array_length == other.array_length && element && other.element
@@ -713,6 +760,18 @@ namespace Rhenium
 			return Type::Integer(64, false, "usize");
 		if (syntax.name == "isize")
 			return Type::Integer(64, true, "isize");
+		if (const std::uint32_t width = FloatTypeWidth(syntax.name))
+			return Type::Float(width);
+		if (syntax.name == "float8")
+		{
+			AddError(
+				syntax.span,
+				"`float8` does not identify a floating-point format",
+				"8-bit floating point has multiple incompatible encodings; a future type must name "
+				"its exponent and significand format explicitly"
+			);
+			return Type::Error();
+		}
 		if (IsIntegerTypeName(syntax.name))
 		{
 			try
@@ -776,6 +835,8 @@ namespace Rhenium
 			if (expression->kind == Expr::Kind::Call && expression->first
 			    && expression->first->kind == Expr::Kind::Name
 			    && !IsIntegerTypeName(expression->first->text)
+			    && !IsFloatTypeName(expression->first->text) && expression->first->text != "float8"
+			    && expression->first->text != "bool"
 			    && m_model.enums.count(expression->first->text) == 0)
 				return true;
 			if (self(self, expression->first.get()) || self(self, expression->second.get())
@@ -835,6 +896,14 @@ namespace Rhenium
 			if (duplicate_declarations.count(declaration.get()) != 0)
 				continue;
 			const EnumDecl& enumeration = *declaration->enumeration;
+			if (IsBuiltinTypeName(enumeration.name))
+			{
+				AddError(
+					enumeration.span,
+					"top-level name `" + enumeration.name + "` is reserved as a type name"
+				);
+				continue;
+			}
 			if (IsRuntimeReservedName(enumeration.name))
 			{
 				AddError(
@@ -918,6 +987,14 @@ namespace Rhenium
 			if (declaration->kind == Decl::Kind::Global && declaration->global)
 			{
 				const GlobalDecl& global = *declaration->global;
+				if (IsBuiltinTypeName(global.name))
+				{
+					AddError(
+						global.span,
+						"top-level name `" + global.name + "` is reserved as a type name"
+					);
+					continue;
+				}
 				if (IsRuntimeReservedName(global.name))
 				{
 					AddError(
@@ -935,6 +1012,14 @@ namespace Rhenium
 			else if (declaration->kind == Decl::Kind::Function && declaration->function)
 			{
 				const FunctionDecl& function = *declaration->function;
+				if (IsBuiltinTypeName(function.name))
+				{
+					AddError(
+						function.span,
+						"top-level name `" + function.name + "` is reserved as a type name"
+					);
+					continue;
+				}
 				if (IsRuntimeReservedName(function.name))
 				{
 					AddError(
@@ -974,7 +1059,8 @@ namespace Rhenium
 						AddError(parameter.span, "`noalias` requires a slice or pointer parameter");
 					}
 					if (parameter.out && type.kind != Type::Kind::Integer
-					    && type.kind != Type::Kind::Bool && type.kind != Type::Kind::Enum
+					    && type.kind != Type::Kind::Float && type.kind != Type::Kind::Bool
+					    && type.kind != Type::Kind::Enum
 					    && type.kind != Type::Kind::Pointer)
 					{
 						AddError(
@@ -1044,7 +1130,8 @@ namespace Rhenium
 		    && expression->first->kind == Expr::Kind::Name)
 		{
 			const std::string& name = expression->first->text;
-			if (!IsIntegerTypeName(name) && name != "bool" && m_model.enums.count(name) == 0)
+			if (!IsIntegerTypeName(name) && !IsFloatTypeName(name) && name != "float8"
+			    && name != "bool" && m_model.enums.count(name) == 0)
 			{
 				if (IsHostedIOFunction(name))
 					return false;
@@ -1345,9 +1432,24 @@ namespace Rhenium
 					}
 					else
 						MakeAssignable(*statement.expression, value, target.type, "assignment");
-					if (statement.operation != "=" && !target.type.IsConcreteInteger())
+					if (statement.operation != "=" && target.type.IsConcreteFloat())
 					{
-						AddError(statement.span, "augmented assignment requires an integer lvalue");
+						const bool supported =
+							statement.operation == "+=" || statement.operation == "-="
+							|| statement.operation == "*=" || statement.operation == "/=";
+						if (!supported)
+							AddError(
+								statement.span,
+								"floating-point augmented assignment supports only `+=`, `-=`, "
+								"`*=`, and `/=`"
+							);
+					}
+					else if (statement.operation != "=" && !target.type.IsConcreteInteger())
+					{
+						AddError(
+							statement.span,
+							"augmented assignment requires an integer or floating-point lvalue"
+						);
 					}
 					break;
 				}
@@ -1639,6 +1741,27 @@ namespace Rhenium
 					}
 					break;
 				}
+			case Expr::Kind::Float:
+				{
+					const ParsedFloatLiteral parsed = ParseFloatLiteral(expression.text);
+					if (!parsed.valid)
+					{
+						AddError(
+							expression.span,
+							"invalid floating-point literal `" + expression.text + "`",
+							parsed.error
+						);
+						result.type = Type::Error();
+						break;
+					}
+					if (parsed.bit_width != 0)
+						result.type = Type::Float(parsed.bit_width);
+					else if (expected && expected->IsConcreteFloat())
+						result.type = *expected;
+					else
+						result.type = Type::UntypedFloat();
+					break;
+				}
 			case Expr::Kind::Bool:
 				result.type     = Type::Bool();
 				result.interval = Interval::Exact(expression.bool_value ? 1 : 0);
@@ -1728,8 +1851,14 @@ namespace Rhenium
 				break;
 			case Expr::Kind::Unary:
 				{
+					const Type* operand_expected =
+						(expression.text == "+" || expression.text == "-") && expected
+								&& expected->IsConcreteFloat()
+							? expected
+							: nullptr;
 					ExpressionInfo operand =
-						expression.first ? CheckExpression(*expression.first) : ExpressionInfo{};
+						expression.first ? CheckExpression(*expression.first, operand_expected)
+										 : ExpressionInfo{};
 					if (expression.text == "!")
 					{
 						if (operand.type != Type::Bool() && !operand.type.IsError())
@@ -1756,7 +1885,7 @@ namespace Rhenium
 							result.is_mutable = !operand.type.is_const;
 						}
 					}
-					else
+					else if (expression.text == "~")
 					{
 						if (!operand.type.IsInteger())
 							AddError(
@@ -1769,9 +1898,30 @@ namespace Rhenium
 						        && operand.interval.upper == 0))
 							result.interval = operand.interval;
 					}
+					else
+					{
+						if (!operand.type.IsInteger() && !operand.type.IsFloat())
+							AddError(
+								expression.span,
+								"numeric unary operator requires an integer or floating-point "
+								"operand"
+							);
+						if (operand.type.kind == Type::Kind::UntypedFloat)
+							MakeAssignable(
+								*expression.first,
+								operand,
+								Type::Float(64),
+								"floating-point operand"
+							);
+						result.type = operand.type;
+						if (expression.text == "+"
+						    || (expression.text == "-" && operand.interval.known
+						        && operand.interval.upper == 0))
+							result.interval = operand.interval;
+					}
 					break;
 				}
-			case Expr::Kind::Binary: result = CheckBinary(expression); break;
+			case Expr::Kind::Binary: result = CheckBinary(expression, expected); break;
 			case Expr::Kind::Conditional:
 				{
 					const Type     bool_type = Type::Bool();
@@ -1979,7 +2129,8 @@ namespace Rhenium
 			return result;
 		}
 		const std::string& name = expression.first->text;
-		if (IsIntegerTypeName(name) || name == "bool" || m_model.enums.count(name) != 0)
+		if (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8" || name == "bool"
+		    || m_model.enums.count(name) != 0)
 		{
 			TypeSyntax syntax = TypeSyntax::Named(name, expression.first->span);
 			Type       target = ResolveType(syntax);
@@ -1989,19 +2140,33 @@ namespace Rhenium
 				result.type = Type::Error();
 				return result;
 			}
-			ExpressionInfo source = CheckExpression(*expression.arguments[0]);
-			if ((!source.type.IsInteger() && source.type.kind != Type::Kind::Enum
-			     && source.type != Type::Bool())
-			    || (!target.IsConcreteInteger() && target.kind != Type::Kind::Enum
-			        && target != Type::Bool()))
+			const Type*    source_expected = target.IsConcreteFloat() ? &target : nullptr;
+			ExpressionInfo source = CheckExpression(*expression.arguments[0], source_expected);
+			if (target.IsError())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			const bool source_integer = source.type.IsInteger()
+			                         || source.type.kind == Type::Kind::Enum
+			                         || source.type == Type::Bool();
+			const bool target_integer = target.IsConcreteInteger()
+			                         || target.kind == Type::Kind::Enum || target == Type::Bool();
+			const bool allowed = target.IsConcreteFloat() ? source_integer || source.type.IsFloat()
+			                                              : target_integer && source_integer;
+			if (!allowed)
 			{
 				AddError(
 					expression.span,
-					"explicit conversion is only defined between integers, bool, and enums"
+					"unsupported explicit conversion from " + source.type.ToString() + " to "
+						+ target.ToString(),
+					"integer, bool, and enum values may convert to floating point; floating-point "
+					"values may change floating width, but float-to-integer conversion requires a "
+					"future proved rounding operation"
 				);
 			}
 			result.type = target;
-			if (target == Type::Bool() && source.interval.known)
+			if (!target.IsConcreteFloat() && target == Type::Bool() && source.interval.known)
 			{
 				if (source.interval.upper == 0)
 					result.interval = Interval::Exact(0);
@@ -2010,7 +2175,7 @@ namespace Rhenium
 				else
 					result.interval = Interval{true, 0, 1};
 			}
-			else
+			else if (!target.IsConcreteFloat())
 				result.interval = source.interval;
 			return result;
 		}
@@ -2225,11 +2390,13 @@ namespace Rhenium
 		}
 	}
 
-	ExpressionInfo TypeChecker::CheckBinary(const Expr& expression)
+	ExpressionInfo TypeChecker::CheckBinary(const Expr& expression, const Type* expected)
 	{
 		ExpressionInfo result;
-		ExpressionInfo left           = CheckExpression(*expression.first);
-		ExpressionInfo right          = CheckExpression(*expression.second);
+		const Type*    floating_expected =
+			expected && expected->IsConcreteFloat() ? expected : nullptr;
+		ExpressionInfo left           = CheckExpression(*expression.first, floating_expected);
+		ExpressionInfo right          = CheckExpression(*expression.second, floating_expected);
 		bool           operands_valid = true;
 		if (left.type.kind == Type::Kind::UntypedInteger && right.type.IsConcreteInteger())
 			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
@@ -2237,6 +2404,22 @@ namespace Rhenium
 		if (right.type.kind == Type::Kind::UntypedInteger && left.type.IsConcreteInteger())
 			operands_valid = MakeAssignable(*expression.second, right, left.type, "binary operand")
 			              && operands_valid;
+		if (left.type.kind == Type::Kind::UntypedFloat && right.type.IsConcreteFloat())
+			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
+			              && operands_valid;
+		if (right.type.kind == Type::Kind::UntypedFloat && left.type.IsConcreteFloat())
+			operands_valid = MakeAssignable(*expression.second, right, left.type, "binary operand")
+			              && operands_valid;
+		if (left.type.kind == Type::Kind::UntypedFloat
+		    && right.type.kind == Type::Kind::UntypedFloat)
+		{
+			const Type default_type = Type::Float(64);
+			operands_valid = MakeAssignable(*expression.first, left, default_type, "binary operand")
+			              && operands_valid;
+			operands_valid =
+				MakeAssignable(*expression.second, right, default_type, "binary operand")
+				&& operands_valid;
+		}
 		if (!operands_valid || left.type.IsError() || right.type.IsError())
 		{
 			result.type = Type::Error();
@@ -2274,8 +2457,9 @@ namespace Rhenium
 				return result;
 			}
 			result.type = Type::Bool();
-			if (left.interval.known && left.interval.lower == left.interval.upper
-			    && right.interval.known && right.interval.lower == right.interval.upper)
+			if (!left.type.IsFloat() && left.interval.known
+			    && left.interval.lower == left.interval.upper && right.interval.known
+			    && right.interval.lower == right.interval.upper)
 			{
 				const std::uint64_t lhs = left.interval.lower;
 				const std::uint64_t rhs = right.interval.lower;
@@ -2323,6 +2507,33 @@ namespace Rhenium
 		}
 		if (IsArithmetic(expression.text))
 		{
+			if (left.type.IsFloat() || right.type.IsFloat())
+			{
+				if (!left.type.IsConcreteFloat() || left.type != right.type)
+				{
+					AddError(
+						expression.span,
+						"floating-point operator requires operands of the same exact type",
+						"left is " + left.type.ToString() + ", right is " + right.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (expression.text != "+" && expression.text != "-" && expression.text != "*"
+				    && expression.text != "/")
+				{
+					AddError(
+						expression.span,
+						"operator `" + expression.text
+							+ "` is not defined for floating-point values",
+						"floating-point arithmetic supports `+`, `-`, `*`, and `/`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = left.type;
+				return result;
+			}
 			if (!left.type.IsConcreteInteger() || left.type != right.type)
 			{
 				AddError(
@@ -2455,6 +2666,12 @@ namespace Rhenium
 			m_model.expressions[&expression] = value;
 			return true;
 		}
+		if (value.type.kind == Type::Kind::UntypedFloat && target.IsConcreteFloat())
+		{
+			value.type                       = target;
+			m_model.expressions[&expression] = value;
+			return true;
+		}
 		if (expression.kind == Expr::Kind::EnumShorthand && target.kind == Type::Kind::Enum)
 		{
 			const auto enumeration = m_model.enums.find(target.name);
@@ -2474,7 +2691,7 @@ namespace Rhenium
 			expression.span,
 			context + " has incompatible type",
 			"expected " + target.ToString() + ", got " + value.type.ToString()
-				+ "; Rhenium does not perform integer promotions or implicit width conversions"
+				+ "; Rhenium does not perform numeric promotions or implicit width conversions"
 		);
 		return false;
 	}

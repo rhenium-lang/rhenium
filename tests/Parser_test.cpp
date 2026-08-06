@@ -162,6 +162,21 @@ finish:
 		EXPECT_EQ(expression->third->kind, Expr::Kind::Conditional);
 	}
 
+	TEST(RheniumParser, PreservesFloatingPointLiteralSpellingInTheOrdinaryExpressionAst)
+	{
+		Parsed parsed =
+			Parse("float64 scale(float64 value) { return value * 1.25e-2float64 + .5; }");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Expr* expression =
+			parsed.result.module->declarations[0]->function->body->statements[0]->expression.get();
+		ASSERT_EQ(expression->kind, Expr::Kind::Binary);
+		ASSERT_EQ(expression->first->kind, Expr::Kind::Binary);
+		ASSERT_EQ(expression->first->second->kind, Expr::Kind::Float);
+		EXPECT_EQ(expression->first->second->text, "1.25e-2float64");
+		ASSERT_EQ(expression->second->kind, Expr::Kind::Float);
+		EXPECT_EQ(expression->second->text, ".5");
+	}
+
 	TEST(RheniumParser, BuildsPostfixCallIndexMemberAndBitRangeTrees)
 	{
 		Parsed parsed = Parse(R"rhn(extern u32 source();

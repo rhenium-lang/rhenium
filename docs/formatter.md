@@ -63,6 +63,8 @@ It normalizes:
   composition such as `u8*[64] table` and `u8[64]* block`;
 - spaces around binary, conditional, and assignment operators;
 - compact unary operators such as `-value`, `~mask`, `&object`, and `*pointer`;
+- floating literals, exponents, digit separators, and exact-width suffixes as
+  atomic tokens;
 - one space after commas and colons where they are not line-broken;
 - braces and semicolon-terminated statements onto stable lines;
 - C-style `for` separators within one header, wrapping the clauses only when

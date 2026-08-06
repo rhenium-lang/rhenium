@@ -60,7 +60,11 @@ Top-level declarations are functions, enums, and compile-time constants. There
 is no `struct` or class declaration, inheritance, metaclass, or runtime type
 object.
 
-## 4. Integer and boolean types
+Built-in type spellings are reserved at top level. A function, enum, or global
+therefore cannot shadow `bool`, `void`, an integer type such as `u32`, or a
+floating type such as `float64`.
+
+## 4. Integer, floating-point, and boolean types
 
 `uN` and `iN` are unsigned and two's-complement signed integers of exactly `N`
 bits, for `1 <= N <= 65535`. Examples include `u1`, `u6`, `i17`, and `u128`.
@@ -145,6 +149,87 @@ with LLVM `nsw` when signed and `nuw` when unsigned; the corresponding
 operations in a wrapping block carry neither promise. Right shifts and bitwise
 operations already produce an exact-width value and do not need an overflow
 mode.
+
+### Floating point
+
+Rhenium provides four IEEE 754 binary floating-point types:
+
+| Rhenium type | LLVM type | Format |
+| --- | --- | --- |
+| `float16` | `half` | binary16 |
+| `float32` | `float` | binary32 |
+| `float64` | `double` | binary64 |
+| `float128` | `fp128` | binary128 |
+
+`float32` and `float64` are the ordinary portable computation widths.
+`float16` and `float128` have the same language semantics, but their native ABI
+and whether arithmetic uses hardware or compiler-runtime support are target
+properties.
+
+A bare `float8` is deliberately not a type. Eight-bit floating point has
+multiple incompatible exponent/significand encodings and exceptional-value
+rules. If Rhenium adds those formats, each type will name its format rather
+than making `float8` target-dependent.
+
+Floating literals are decimal and contain either a decimal point or an
+exponent:
+
+```rhenium
+1.0
+.5float32
+6.022_140_76e23float64
+1e-9float128
+```
+
+The optional suffix is the complete destination type name: `f32`, `f64`, and
+`float8` are not aliases. An unsuffixed literal is an ideal floating constant.
+An enclosing variable, parameter, return, conditional, unary, or binary
+context specializes it to `float16`, `float32`, `float64`, or `float128`.
+Without a concrete floating context it defaults to `float64`. Decimal digit
+separators are accepted between digits. Hexadecimal floating literals are not
+currently accepted.
+
+Unary `+` and `-`, binary `+`, `-`, `*`, `/`, and all six comparisons operate
+on floating values. Both operands must have the same exact type. There are no
+implicit width changes, no implicit integer-to-float conversion, and no C
+usual arithmetic conversions:
+
+```rhenium
+var float32 single = 1.0;
+var float64 wide = 2.0float64;
+
+wide = single;                 // error
+wide = float64(single);        // explicit widening
+single + wide;                 // error
+single + 1u32;                 // error
+wide = float64(7u32) / 2.0;    // explicit integer conversion
+```
+
+`%`, shifts, and bitwise operators are not defined for floating values.
+Floating augmented assignment supports only `+=`, `-=`, `*=`, and `/=`.
+
+Explicit conversion between floating widths uses IEEE rounding when the
+destination is narrower and is exact when the destination can represent every
+source value. Explicit conversion from `bool`, an integer, or an enum to a
+floating type is always defined and may round. Floating-to-integer conversion
+is not yet accepted: LLVM's raw operation is invalid for NaN and out-of-range
+inputs, and Rhenium will not expose that undefined boundary until a named
+rounding operation has a corresponding finite/range proof rule.
+
+Floating arithmetic uses LLVM's ordinary IEEE operations with the default
+round-to-nearest, ties-to-even mode and no fast-math flags. Signed zero,
+subnormal values, infinities, and NaNs are preserved. Overflow produces an
+infinity and division by zero produces an infinity or NaN; neither is an
+integer-style proof error. `==`, `<`, `<=`, `>`, and `>=` are ordered, so they
+are false when either operand is NaN. `!=` is true when the operands are
+unordered, matching familiar C comparison behavior. A `wrapping` block does
+not change floating semantics.
+
+The current prover treats floating values and comparisons as opaque. It still
+proves the surrounding memory, integer, control-flow, call, and lifetime
+obligations, but it does not yet establish `requires` clauses from floating
+ranges or infer that a result is finite. Use integer/fixed-point quantities
+when a compile-time range proof is part of the interface today.
 
 ## 5. Arrays, slices, and pointers
 

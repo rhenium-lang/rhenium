@@ -22,6 +22,7 @@ quota.
 | `parse_decimal.rhn` | checked multiply/add overflow, enum errors, and an `out` parameter | 255 |
 | `n_choose_k.rhn` | complementary affine bounds from `k <= n`, C-style loops, runtime-sized arrays, reverse dynamic programming, and scoped cleanup | 0 |
 | `gregorian_to_julian_day.rhn` | a contract-validated proleptic Gregorian date, widened calendar arithmetic, and no proof-only control flow | 0 |
+| `floating_point.rhn` | all four IEEE widths, exact-width literals, arithmetic, NaN/infinity comparison, and explicit integer conversion | 0 |
 
 The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a

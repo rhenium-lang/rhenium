@@ -112,9 +112,11 @@ namespace Rhenium
 			{
 				case Type::Kind::Error: return VerificationTypeKind::Error;
 				case Type::Kind::UntypedInteger: return VerificationTypeKind::UntypedInteger;
+				case Type::Kind::UntypedFloat: return VerificationTypeKind::UntypedFloat;
 				case Type::Kind::Void: return VerificationTypeKind::Void;
 				case Type::Kind::Bool: return VerificationTypeKind::Bool;
 				case Type::Kind::Integer: return VerificationTypeKind::Integer;
+				case Type::Kind::Float: return VerificationTypeKind::Float;
 				case Type::Kind::Array: return VerificationTypeKind::Array;
 				case Type::Kind::DynamicArray: return VerificationTypeKind::DynamicArray;
 				case Type::Kind::Slice: return VerificationTypeKind::Slice;
@@ -155,6 +157,31 @@ namespace Rhenium
 			    || operation == VerificationOperation::WrappingShiftLeft;
 		}
 
+		VerificationOperation FloatingBinaryOperation(std::string_view operation)
+		{
+			if (operation == "+")
+				return VerificationOperation::FloatingAdd;
+			if (operation == "-")
+				return VerificationOperation::FloatingSubtract;
+			if (operation == "*")
+				return VerificationOperation::FloatingMultiply;
+			if (operation == "/")
+				return VerificationOperation::FloatingDivide;
+			if (operation == "==")
+				return VerificationOperation::FloatingEqual;
+			if (operation == "!=")
+				return VerificationOperation::FloatingNotEqual;
+			if (operation == "<")
+				return VerificationOperation::FloatingLess;
+			if (operation == "<=")
+				return VerificationOperation::FloatingLessEqual;
+			if (operation == ">")
+				return VerificationOperation::FloatingGreater;
+			if (operation == ">=")
+				return VerificationOperation::FloatingGreaterEqual;
+			return VerificationOperation::Invalid;
+		}
+
 		const char* OperationName(VerificationOperation operation)
 		{
 			switch (operation)
@@ -162,6 +189,7 @@ namespace Rhenium
 				case VerificationOperation::Invalid: return "invalid";
 				case VerificationOperation::Parameter: return "parameter";
 				case VerificationOperation::IntegerConstant: return "integer.constant";
+				case VerificationOperation::FloatConstant: return "float.constant";
 				case VerificationOperation::BoolConstant: return "bool.constant";
 				case VerificationOperation::ByteStringConstant: return "bytes.constant";
 				case VerificationOperation::StringConstant: return "string.constant";
@@ -173,7 +201,19 @@ namespace Rhenium
 				case VerificationOperation::BitExtract: return "bit.extract";
 				case VerificationOperation::Member: return "member";
 				case VerificationOperation::Convert: return "convert";
+				case VerificationOperation::FloatingConvert: return "float.convert";
 				case VerificationOperation::RawPointer: return "raw_pointer";
+				case VerificationOperation::FloatingNegate: return "float.negate";
+				case VerificationOperation::FloatingAdd: return "float.add";
+				case VerificationOperation::FloatingSubtract: return "float.subtract";
+				case VerificationOperation::FloatingMultiply: return "float.multiply";
+				case VerificationOperation::FloatingDivide: return "float.divide";
+				case VerificationOperation::FloatingEqual: return "float.equal";
+				case VerificationOperation::FloatingNotEqual: return "float.not_equal";
+				case VerificationOperation::FloatingLess: return "float.less";
+				case VerificationOperation::FloatingLessEqual: return "float.less_equal";
+				case VerificationOperation::FloatingGreater: return "float.greater";
+				case VerificationOperation::FloatingGreaterEqual: return "float.greater_equal";
 				case VerificationOperation::LogicalNot: return "logical.not";
 				case VerificationOperation::BitNot: return "bit.not";
 				case VerificationOperation::CheckedNegate: return "checked.negate";
@@ -1228,6 +1268,10 @@ namespace Rhenium
 
 		VerificationOperation FunctionBuilder::UnaryOperation(const Expr& expression) const
 		{
+			const ExpressionInfo* operand = m_model.Get(expression.first.get());
+			if (operand && operand->type.IsConcreteFloat())
+				return expression.text == "-" ? VerificationOperation::FloatingNegate
+				                              : VerificationOperation::Invalid;
 			if (expression.text == "!")
 				return VerificationOperation::LogicalNot;
 			if (expression.text == "~")
@@ -1242,6 +1286,9 @@ namespace Rhenium
 
 		VerificationOperation FunctionBuilder::BinaryOperation(const Expr& expression) const
 		{
+			const ExpressionInfo* left = m_model.Get(expression.first.get());
+			if (left && left->type.IsConcreteFloat())
+				return FloatingBinaryOperation(expression.text);
 			if (expression.text == "+")
 				return m_wrapping_depth == 0 ? VerificationOperation::CheckedAdd
 				                             : VerificationOperation::WrappingAdd;
@@ -1409,8 +1456,13 @@ namespace Rhenium
 			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
 			if (!declaration)
 			{
+				const ExpressionInfo*       result_info = m_model.Get(&expression);
+				const VerificationOperation operation =
+					result_info && result_info->type.IsConcreteFloat()
+						? VerificationOperation::FloatingConvert
+						: VerificationOperation::Convert;
 				const InstructionId conversion = Emit(
-					VerificationOperation::Convert,
+					operation,
 					TypeFor(expression),
 					origin,
 					arguments.data(),
@@ -1457,6 +1509,13 @@ namespace Rhenium
 							m_function.instructions[instruction.value].immediate = info->interval.lower;
 						return m_function.instructions[instruction.value].result;
 					}
+				case Expr::Kind::Float:
+					{
+						const InstructionId instruction =
+							Emit(VerificationOperation::FloatConstant, TypeFor(expression), origin);
+						m_function.instructions[instruction.value].member = String(expression.text);
+						return m_function.instructions[instruction.value].result;
+					}
 				case Expr::Kind::Bool:
 					{
 						const InstructionId instruction = Emit(
@@ -1483,6 +1542,8 @@ namespace Rhenium
 				case Expr::Kind::Unary:
 					{
 						const ValueId operand = LowerExpression(*expression.first, origin);
+						if (expression.text == "+")
+							return operand;
 						return EmitValue(UnaryOperation(expression), TypeFor(expression), origin, &operand, 1);
 					}
 				case Expr::Kind::Binary:
@@ -1766,8 +1827,14 @@ namespace Rhenium
 							const ValueId operands[] = {target_value, value};
 							Expr synthetic(Expr::Kind::Binary, statement.span);
 							synthetic.text = statement.operation.substr(0, statement.operation.size() - 1);
+							const ExpressionInfo* target_info =
+								m_model.Get(statement.condition.get());
+							const VerificationOperation operation =
+								target_info && target_info->type.IsConcreteFloat()
+									? FloatingBinaryOperation(synthetic.text)
+									: BinaryOperation(synthetic);
 							value = EmitValue(
-								BinaryOperation(synthetic),
+								operation,
 								TypeFor(*statement.condition),
 								origin,
 								operands,
@@ -2719,7 +2786,11 @@ namespace Rhenium
 				if (IsWrappingOperation(instruction.operation) && !instruction.in_wrapping)
 					issue(instruction.origin, "wrapping arithmetic operation lacks a wrapping region");
 				const bool augmented_operation =
-					instruction.operation == VerificationOperation::CheckedAdd
+					instruction.operation == VerificationOperation::FloatingAdd
+					|| instruction.operation == VerificationOperation::FloatingSubtract
+					|| instruction.operation == VerificationOperation::FloatingMultiply
+					|| instruction.operation == VerificationOperation::FloatingDivide
+					|| instruction.operation == VerificationOperation::CheckedAdd
 					|| instruction.operation == VerificationOperation::WrappingAdd
 					|| instruction.operation == VerificationOperation::CheckedSubtract
 					|| instruction.operation == VerificationOperation::WrappingSubtract

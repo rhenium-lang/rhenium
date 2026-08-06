@@ -21,9 +21,11 @@ namespace Rhenium
 		{
 			Error,
 			UntypedInteger,
+			UntypedFloat,
 			Void,
 			Bool,
 			Integer,
+			Float,
 			Array,
 			DynamicArray,
 			Slice,
@@ -41,9 +43,11 @@ namespace Rhenium
 
 		static Type Error();
 		static Type UntypedInteger();
+		static Type UntypedFloat();
 		static Type Void();
 		static Type Bool();
 		static Type Integer(std::uint32_t width, bool is_signed, std::string name = {});
+		static Type Float(std::uint32_t width);
 		static Type Array(Type element, std::uint64_t length);
 		static Type DynamicArray(Type element);
 		static Type Slice(Type element, bool is_const);
@@ -53,6 +57,8 @@ namespace Rhenium
 		bool IsError() const { return kind == Kind::Error; }
 		bool IsInteger() const { return kind == Kind::Integer || kind == Kind::UntypedInteger; }
 		bool IsConcreteInteger() const { return kind == Kind::Integer; }
+		bool IsFloat() const { return kind == Kind::Float || kind == Kind::UntypedFloat; }
+		bool IsConcreteFloat() const { return kind == Kind::Float; }
 		bool IsUnsignedInteger() const { return kind == Kind::Integer && !is_signed; }
 		bool IsSequence() const
 		{
@@ -170,7 +176,7 @@ namespace Rhenium
 		void           CheckStatement(const Stmt& statement);
 		ExpressionInfo CheckExpression(const Expr& expression, const Type* expected = nullptr);
 		ExpressionInfo CheckCall(const Expr& expression, const Type* expected);
-		ExpressionInfo CheckBinary(const Expr& expression);
+		ExpressionInfo CheckBinary(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckMember(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckLookupTable(const Expr& expression, const Type* expected);
 		std::optional<std::pair<std::uint64_t, std::uint64_t>> CheckConstantPattern(

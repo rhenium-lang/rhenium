@@ -65,6 +65,7 @@ namespace Rhenium
 			case TokenKind::End: return "end of file";
 			case TokenKind::Identifier: return "identifier";
 			case TokenKind::Integer: return "integer";
+			case TokenKind::Float: return "floating-point number";
 			case TokenKind::String: return "string";
 			case TokenKind::ByteString: return "byte string";
 			case TokenKind::ByteCharacter: return "byte character";
@@ -267,7 +268,14 @@ namespace Rhenium
 
 	Token Lexer::LexNumber(SourcePosition begin, std::string_view leading_trivia)
 	{
-		if (m_source[begin.offset] == '0' && (Peek() == 'x' || Peek() == 'X'))
+		bool floating = m_source[begin.offset] == '.';
+		bool decimal  = floating;
+		if (floating)
+		{
+			while (std::isdigit(static_cast<unsigned char>(Peek())) != 0 || Peek() == '_')
+				Advance();
+		}
+		else if (m_source[begin.offset] == '0' && (Peek() == 'x' || Peek() == 'X'))
 		{
 			Advance();
 			while (std::isxdigit(static_cast<unsigned char>(Peek())) != 0 || Peek() == '_')
@@ -285,16 +293,36 @@ namespace Rhenium
 		}
 		else
 		{
+			decimal = true;
 			while (std::isdigit(static_cast<unsigned char>(Peek())) != 0 || Peek() == '_')
 			{
 				Advance();
+			}
+			if (Peek() == '.' && Peek(1) != '.')
+			{
+				floating = true;
+				Advance();
+				while (std::isdigit(static_cast<unsigned char>(Peek())) != 0 || Peek() == '_')
+					Advance();
+			}
+		}
+		if (decimal && (floating || Peek() == 'e' || Peek() == 'E'))
+		{
+			if (Peek() == 'e' || Peek() == 'E')
+			{
+				floating = true;
+				Advance();
+				if (Peek() == '+' || Peek() == '-')
+					Advance();
+				while (std::isdigit(static_cast<unsigned char>(Peek())) != 0 || Peek() == '_')
+					Advance();
 			}
 		}
 		while (IsIdentifierContinue(Peek()))
 		{
 			Advance();
 		}
-		return MakeToken(TokenKind::Integer, begin, leading_trivia);
+		return MakeToken(floating ? TokenKind::Float : TokenKind::Integer, begin, leading_trivia);
 	}
 
 	Token
@@ -383,6 +411,8 @@ namespace Rhenium
 				case '?': kind = TokenKind::Question; break;
 				case '~': kind = TokenKind::Tilde; break;
 				case '.':
+					if (std::isdigit(static_cast<unsigned char>(Peek())) != 0)
+						return LexNumber(begin, leading_trivia);
 					if (Match('.'))
 						kind = Match('=') ? TokenKind::DotDotEqual : TokenKind::DotDot;
 					else

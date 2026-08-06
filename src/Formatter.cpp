@@ -16,6 +16,7 @@ namespace Rhenium
 			{
 				case TokenKind::Identifier:
 				case TokenKind::Integer:
+				case TokenKind::Float:
 				case TokenKind::String:
 				case TokenKind::ByteString:
 				case TokenKind::ByteCharacter:

@@ -116,6 +116,13 @@ allocation sizes, and called-function preconditions. A lexical
 obligations; division-by-zero, shift-count, bounds, and memory obligations stay
 active. The type checker rejects every actual function call in that region.
 
+IEEE floating constants, each arithmetic/comparison operation, and conversions
+use dedicated VerificationIR tags. Their results become unique opaque proof
+terms: the integer reduced product neither emits integer overflow/divisor
+obligations for them nor extracts integer ordering facts from them.
+Float-to-integer conversion remains outside the accepted type surface until
+finiteness, rounding, and destination-range obligations have a formal domain.
+
 Branches carry and join complete edge states. A bounded CFG worklist iterates
 loops and backward `goto` edges to a fixed point with delayed widening, then
 performs sound forward-swept narrowing. Normal
@@ -156,6 +163,7 @@ The current engine still cannot generally represent or infer:
 
 - interval endpoints or literal magnitudes above `u64.max`, despite preserving
   wider declared LLVM integer widths;
+- floating ranges, finiteness, NaN classification, and relations;
 - general signed wrap-aware intervals;
 - nonlinear polynomial relations between independently varying terms;
 - general bounded path disjunctions or complete disequality sets beyond the

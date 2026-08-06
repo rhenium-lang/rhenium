@@ -288,6 +288,39 @@ requires value < u8.max
 		}
 	}
 
+	TEST(RheniumVerificationIR, KeepsFloatingPointOperationsOpaqueToIntegerProofRules)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+float64 calculate(float64 left, float64 right) {
+    var float64 result = left + right;
+    result /= right;
+    return -result;
+}
+float32 convert(u32 value) { return float32(value); }
+bool compare(float64 left, float64 right) { return left < right; }
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+		const VerificationFunction& calculate = Function(lowered.verification.module, "calculate");
+		EXPECT_EQ(CountOperation(calculate, VerificationOperation::FloatConstant), 0u);
+		EXPECT_EQ(CountOperation(calculate, VerificationOperation::FloatingAdd), 1u);
+		EXPECT_EQ(CountOperation(calculate, VerificationOperation::FloatingDivide), 1u);
+		EXPECT_EQ(CountOperation(calculate, VerificationOperation::FloatingNegate), 1u);
+		EXPECT_EQ(CountOperation(calculate, VerificationOperation::CheckedAdd), 0u);
+		EXPECT_EQ(CountOperation(calculate, VerificationOperation::Divide), 0u);
+		const VerificationFunction& convert = Function(lowered.verification.module, "convert");
+		EXPECT_EQ(CountOperation(convert, VerificationOperation::FloatingConvert), 1u);
+		EXPECT_EQ(CountOperation(convert, VerificationOperation::Convert), 0u);
+		const VerificationFunction& compare = Function(lowered.verification.module, "compare");
+		EXPECT_EQ(CountOperation(compare, VerificationOperation::FloatingLess), 1u);
+		const std::string dump = DumpVerificationIR(lowered.verification.module);
+		EXPECT_NE(dump.find("float.add"), std::string::npos);
+		EXPECT_NE(dump.find("float.divide"), std::string::npos);
+		EXPECT_NE(dump.find("float.less"), std::string::npos);
+		EXPECT_NE(dump.find("float.convert"), std::string::npos);
+	}
+
 	TEST(RheniumVerificationIR, RecordsCallPlaceAndRegionEffects)
 	{
 		LoweredSource lowered = Lower(R"rhn(

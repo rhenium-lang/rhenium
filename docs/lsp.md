@@ -92,10 +92,11 @@ same-document operations; rename returns one `WorkspaceEdit` entry for that
 document. Invalid identifiers and hosted/type builtins cannot be renamed.
 
 Hover reports exact declarations and types for source symbols. It also covers
-the canonical hosted functions, `bool`, `void`, `usize`, `isize`, and valid
-`uN`/`iN` type names. Completion combines visible lexical declarations,
-hosted functions, builtin types, and language keywords without exposing names
-declared later in the same scope.
+the canonical hosted functions, `bool`, `void`, `usize`, `isize`,
+`float16`/`float32`/`float64`/`float128`, and valid `uN`/`iN` type names.
+Completion combines visible lexical declarations, hosted functions, builtin
+types, and language keywords without exposing names declared later in the same
+scope.
 
 ## Formatting
 

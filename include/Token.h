@@ -11,6 +11,7 @@ namespace Rhenium
 		End,
 		Identifier,
 		Integer,
+		Float,
 		String,
 		ByteString,
 		ByteCharacter,

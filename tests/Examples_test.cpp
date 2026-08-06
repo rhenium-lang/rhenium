@@ -122,6 +122,7 @@ namespace
             {"parse_decimal.rhn", 255},
             {"n_choose_k.rhn", 0},
             {"gregorian_to_julian_day.rhn", 0},
+            {"floating_point.rhn", 0},
         };
 
 		std::size_t contract_count = 0;

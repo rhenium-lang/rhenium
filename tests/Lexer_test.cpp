@@ -139,6 +139,31 @@ namespace
 		EXPECT_EQ(buffer.tokens[4].text, "0b1010u6");
 	}
 
+	TEST(RheniumLexer, DistinguishesDecimalFloatsFromIntegersMembersAndRanges)
+	{
+		const Lexed buffer = LexAll("0.0 1. .5 6.02e23 1e-9 1_000.25_0float32 1e3float128 1..=2");
+		ASSERT_FALSE(HasErrors(buffer.diagnostics));
+		EXPECT_EQ(
+			Kinds(buffer),
+			(std::vector<TokenKind>{
+				TokenKind::Float,
+				TokenKind::Float,
+				TokenKind::Float,
+				TokenKind::Float,
+				TokenKind::Float,
+				TokenKind::Float,
+				TokenKind::Float,
+				TokenKind::Integer,
+				TokenKind::DotDotEqual,
+				TokenKind::Integer,
+				TokenKind::End,
+			})
+		);
+		EXPECT_EQ(buffer.tokens[2].text, ".5");
+		EXPECT_EQ(buffer.tokens[5].text, "1_000.25_0float32");
+		EXPECT_STREQ(TokenKindName(TokenKind::Float), "floating-point number");
+	}
+
 	TEST(RheniumLexer, DistinguishesStringsByteStringsAndByteCharacters)
 	{
 		const Lexed buffer = LexAll(R"rhn("text\n" 'x' b"bytes\x00" b'\n' b'\'' "quote\"")rhn");

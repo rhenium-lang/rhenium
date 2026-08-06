@@ -56,6 +56,48 @@ namespace
 		}
 	}
 
+	TEST(RheniumLiterals, ParsesDecimalFloatingPointWidthsWithoutRoundingInTheFrontend)
+	{
+		struct Sample
+		{
+			const char*   spelling;
+			std::uint32_t width;
+			std::size_t   numeric_length;
+		};
+		for (const Sample& sample: {
+				 Sample{          "1.25",   0, 4},
+				 Sample{     ".5float16",  16, 2},
+				 Sample{"1_0.2_5float32",  32, 7},
+				 Sample{"6.02e23float64",  64, 7},
+				 Sample{  "1e-9float128", 128, 4},
+        })
+		{
+			const ParsedFloatLiteral parsed = ParseFloatLiteral(sample.spelling);
+			EXPECT_TRUE(parsed.valid) << sample.spelling << ": " << parsed.error;
+			EXPECT_EQ(parsed.bit_width, sample.width) << sample.spelling;
+			EXPECT_EQ(parsed.numeric_length, sample.numeric_length) << sample.spelling;
+		}
+	}
+
+	TEST(RheniumLiterals, RejectsMalformedFloatsAmbiguousFloat8AndAbbreviatedSuffixes)
+	{
+		for (const char* spelling: {
+				 "1e",
+				 "1e+",
+				 "1._0",
+				 ".float32",
+				 "1.0f32",
+				 "1.0float8",
+				 "1.0_float64",
+				 "1e_2",
+			 })
+		{
+			const ParsedFloatLiteral parsed = ParseFloatLiteral(spelling);
+			EXPECT_FALSE(parsed.valid) << spelling;
+			EXPECT_FALSE(parsed.error.empty()) << spelling;
+		}
+	}
+
 	TEST(RheniumLiterals, DecodesEveryDefinedByteEscapeOnce)
 	{
 		const DecodedByteLiteral decoded = DecodeByteLiteral(R"rhn(b"A\0\n\r\t\\\'\"\x7f")rhn");

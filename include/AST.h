@@ -43,6 +43,7 @@ namespace Rhenium
 		enum class Kind
 		{
 			Integer,
+			Float,
 			Bool,
 			String,
 			ByteString,

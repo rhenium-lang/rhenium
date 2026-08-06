@@ -14,9 +14,9 @@ The type checker resolves declarations and answers structural questions:
 - do all reachable function paths return the declared type?
 - is an array, slice, pointer, enum, or bit projection used legally?
 
-It never widens `u8` to `u32`, equates `bool` with `u1`, or treats an enum as its
-underlying integer. An ideal unsuffixed literal may acquire a contextual type
-only when its value fits.
+It never widens `u8` to `u32`, promotes `float32` to `float64`, equates `bool`
+with `u1`, or treats an enum as its underlying integer. An ideal unsuffixed
+literal may acquire a compatible contextual type.
 
 Semantic facts are recorded in `SemanticModel`, including a `Type`, constant
 interval, resolved declaration identity, and lvalue/mutability flags for each
@@ -450,3 +450,12 @@ disjunction-heavy loop invariants beyond bounded scalar helper results, or
 general interprocedural alias facts.
 Failure to solve is a compile error, never permission to insert a hidden
 runtime check or unchecked LLVM operation.
+
+Floating values currently form an explicit opaque domain in VerificationIR.
+IEEE arithmetic has no integer overflow or zero-divisor obligation because
+infinity and NaN are defined results, but the prover also does not infer
+floating ranges, finiteness, or comparison relations. Consequently a floating
+predicate may control ordinary runtime flow, while using that predicate to
+establish a compile-time call contract remains unsupported. Float-to-integer
+conversion is rejected by the type checker until those NaN and destination
+range obligations have formal proof rules.

@@ -1,8 +1,8 @@
 # Rhenium grammar
 
 This is the canonical braced grammar. `?`, `*`, and `+` have their usual EBNF
-meaning; quoted words are literal tokens. `IDENT`, `INTEGER`, `STRING`,
-`BYTE_STRING`, and `BYTE_CHAR` are lexer tokens.
+meaning; quoted words are literal tokens. `IDENT`, `INTEGER`, `FLOAT`,
+`STRING`, `BYTE_STRING`, and `BYTE_CHAR` are lexer tokens.
 
 ```ebnf
 module          ::= module-decl? declaration* EOF ;
@@ -94,7 +94,7 @@ call            ::= "(" (expression ("," expression)* ","?)? ")" ;
 index           ::= "[" (expression | range) "]" ;
 range           ::= expression (".." | "..=") expression ;
 member          ::= "." IDENT ;
-primary         ::= INTEGER | STRING | BYTE_STRING | BYTE_CHAR
+primary         ::= INTEGER | FLOAT | STRING | BYTE_STRING | BYTE_CHAR
                   | "true" | "false" | IDENT | "." IDENT
                   | "(" expression ")" | lut-expression ;
 
@@ -102,6 +102,14 @@ lut-expression  ::= "lut" "(" "default" "=" expression ")" "{"
                     lut-entry* "}" ;
 lut-entry       ::= (expression | range) "=>" (expression | range) ";" ;
 ```
+
+`FLOAT` is a decimal significand containing a decimal point or a decimal
+exponent, followed optionally by `float16`, `float32`, `float64`, or
+`float128`. Examples are `1.0`, `.5float32`, `1e6`, and
+`6.022_140_76e23float64`. A leading digit is optional only when the decimal
+point is present. Hexadecimal and binary floating-point literals are not part
+of the grammar. The lexer keeps `1..=2` as an integer, `..=`, and another
+integer rather than consuming the range punctuation as a decimal point.
 
 Type suffixes apply from left to right. Consequently `u8*[64]` is an array of
 64 pointers, `u8[64]*` is a pointer to one 64-byte array, and `u8[4][64]` is an

@@ -336,6 +336,7 @@ namespace Rhenium
 				case VerificationTypeKind::Bool: return 1;
 				case VerificationTypeKind::Integer:
 				case VerificationTypeKind::Enum: return rounded_integer_bytes(type.bit_width);
+				case VerificationTypeKind::Float: return type.bit_width / 8u;
 				case VerificationTypeKind::Pointer: return 8;
 				case VerificationTypeKind::Array:
 					{
@@ -349,6 +350,7 @@ namespace Rhenium
 					}
 				case VerificationTypeKind::Error:
 				case VerificationTypeKind::UntypedInteger:
+				case VerificationTypeKind::UntypedFloat:
 				case VerificationTypeKind::Void:
 				case VerificationTypeKind::DynamicArray:
 				case VerificationTypeKind::Slice: return std::nullopt;
@@ -1216,6 +1218,22 @@ namespace Rhenium
 					case VerificationOperation::IntegerConstant:
 					case VerificationOperation::BoolConstant:
 						term.operation = TermOperation::Constant;
+						break;
+					case VerificationOperation::FloatConstant:
+					case VerificationOperation::FloatingConvert:
+					case VerificationOperation::FloatingNegate:
+					case VerificationOperation::FloatingAdd:
+					case VerificationOperation::FloatingSubtract:
+					case VerificationOperation::FloatingMultiply:
+					case VerificationOperation::FloatingDivide:
+					case VerificationOperation::FloatingEqual:
+					case VerificationOperation::FloatingNotEqual:
+					case VerificationOperation::FloatingLess:
+					case VerificationOperation::FloatingLessEqual:
+					case VerificationOperation::FloatingGreater:
+					case VerificationOperation::FloatingGreaterEqual:
+						term.operation = TermOperation::Opaque;
+						term.value     = value.value;
 						break;
 					case VerificationOperation::ByteStringConstant:
 					case VerificationOperation::StringConstant:

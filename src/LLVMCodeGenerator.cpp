@@ -289,6 +289,15 @@ namespace Rhenium
 					case Type::Kind::Integer:
 					case Type::Kind::Enum:
 						return LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width);
+					case Type::Kind::Float:
+						switch (type.bit_width)
+						{
+							case 16: return LLVM().LLVMHalfTypeInContext(m_context.get());
+							case 32: return LLVM().LLVMFloatTypeInContext(m_context.get());
+							case 64: return LLVM().LLVMDoubleTypeInContext(m_context.get());
+							case 128: return LLVM().LLVMFP128TypeInContext(m_context.get());
+							default: return LLVM().LLVMDoubleTypeInContext(m_context.get());
+						}
 					case Type::Kind::Array:
 						return LLVM().LLVMArrayType2(LowerType(*type.element), type.array_length);
 					case Type::Kind::DynamicArray:
@@ -297,6 +306,8 @@ namespace Rhenium
 						return LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
 					case Type::Kind::UntypedInteger:
 						return LLVM().LLVMInt64TypeInContext(m_context.get());
+					case Type::Kind::UntypedFloat:
+						return LLVM().LLVMDoubleTypeInContext(m_context.get());
 					case Type::Kind::Error: return LLVM().LLVMInt8TypeInContext(m_context.get());
 				}
 				return LLVM().LLVMInt8TypeInContext(m_context.get());
@@ -342,8 +353,43 @@ namespace Rhenium
 				}
 			}
 
+			LLVMValueRef EmitFloatConstant(
+				const Expr& expression,
+				const Type& expected,
+				bool        negative = false
+			)
+			{
+				if (expression.kind == Expr::Kind::Unary && expression.first
+				    && (expression.text == "+" || expression.text == "-"))
+					return EmitFloatConstant(
+						*expression.first,
+						expected,
+						negative != (expression.text == "-")
+					);
+				if (expression.kind != Expr::Kind::Float)
+					return nullptr;
+				const ParsedFloatLiteral parsed = ParseFloatLiteral(expression.text);
+				if (!parsed.valid)
+					return nullptr;
+				std::string normalized;
+				normalized.reserve(parsed.numeric_length + (negative ? 1u : 0u));
+				if (negative)
+					normalized.push_back('-');
+				for (std::size_t index = 0; index < parsed.numeric_length; ++index)
+					if (expression.text[index] != '_')
+						normalized.push_back(expression.text[index]);
+				return LLVM().LLVMConstRealOfStringAndSize(
+					LowerType(expected),
+					normalized.data(),
+					normalized.size()
+				);
+			}
+
 			LLVMValueRef EmitConstant(const Expr& expression, const Type& expected)
 			{
+				if (expected.IsFloat())
+					if (LLVMValueRef value = EmitFloatConstant(expression, expected))
+						return value;
 				const ExpressionInfo* constant_info = m_semantics.Get(&expression);
 				if ((expected.IsConcreteInteger() || expected.kind == Type::Kind::Enum
 				     || expected == Type::Bool())
@@ -846,13 +892,21 @@ namespace Rhenium
 									address,
 									"assign.old"
 								);
-								value = EmitIntegerOperation(
-									statement.operation.substr(0, statement.operation.size() - 1),
-									left,
-									value,
-									target_info->type,
-									"assign.value"
-								);
+								const std::string operation =
+									statement.operation.substr(0, statement.operation.size() - 1);
+								value = target_info->type.IsConcreteFloat() ? EmitFloatingOperation(
+																				  operation,
+																				  left,
+																				  value,
+																				  "assign.value"
+																			  )
+								                                            : EmitIntegerOperation(
+																				  operation,
+																				  left,
+																				  value,
+																				  target_info->type,
+																				  "assign.value"
+																			  );
 							}
 							LLVM().LLVMBuildStore(m_builder.get(), value, address);
 							break;
@@ -1248,6 +1302,9 @@ namespace Rhenium
 							false
 						);
 						break;
+					case Expr::Kind::Float:
+						result.value = EmitFloatConstant(expression, result.type);
+						break;
 					case Expr::Kind::Bool:
 						result.value = LLVM().LLVMConstInt(
 							LLVM().LLVMInt1TypeInContext(m_context.get()),
@@ -1298,10 +1355,20 @@ namespace Rhenium
 								result.value =
 									LLVM().LLVMBuildNot(m_builder.get(), operand.value, "bitnot");
 							else if (expression.text == "-")
-								result.value = MarkNoWrap(
-									LLVM().LLVMBuildNeg(m_builder.get(), operand.value, "neg"),
-									result.type
-								);
+								result.value = result.type.IsConcreteFloat()
+								                 ? LLVM().LLVMBuildFNeg(
+													   m_builder.get(),
+													   operand.value,
+													   "fneg"
+												   )
+								                 : MarkNoWrap(
+													   LLVM().LLVMBuildNeg(
+														   m_builder.get(),
+														   operand.value,
+														   "neg"
+													   ),
+													   result.type
+												   );
 							else
 								result.value = operand.value;
 							break;
@@ -1450,6 +1517,12 @@ namespace Rhenium
 				Value right = EmitExpression(*expression.second);
 				Value result;
 				result.type = type;
+				if (left.type.IsConcreteFloat())
+				{
+					result.value =
+						EmitFloatingOperation(expression.text, left.value, right.value, "floating");
+					return result;
+				}
 				if (expression.text == "==")
 					result.value = LLVM().LLVMBuildICmp(
 						m_builder.get(),
@@ -1507,6 +1580,39 @@ namespace Rhenium
 						"binary"
 					);
 				return result;
+			}
+
+			LLVMValueRef EmitFloatingOperation(
+				const std::string& operation,
+				LLVMValueRef       left,
+				LLVMValueRef       right,
+				const char*        name
+			)
+			{
+				if (operation == "+")
+					return LLVM().LLVMBuildFAdd(m_builder.get(), left, right, name);
+				if (operation == "-")
+					return LLVM().LLVMBuildFSub(m_builder.get(), left, right, name);
+				if (operation == "*")
+					return LLVM().LLVMBuildFMul(m_builder.get(), left, right, name);
+				if (operation == "/")
+					return LLVM().LLVMBuildFDiv(m_builder.get(), left, right, name);
+				LLVMRealPredicate predicate;
+				if (operation == "==")
+					predicate = LLVMRealOEQ;
+				else if (operation == "!=")
+					predicate = LLVMRealUNE;
+				else if (operation == "<")
+					predicate = LLVMRealOLT;
+				else if (operation == "<=")
+					predicate = LLVMRealOLE;
+				else if (operation == ">")
+					predicate = LLVMRealOGT;
+				else if (operation == ">=")
+					predicate = LLVMRealOGE;
+				else
+					return nullptr;
+				return LLVM().LLVMBuildFCmp(m_builder.get(), predicate, left, right, name);
 			}
 
 			LLVMValueRef MarkNoWrap(LLVMValueRef instruction, const Type& type)
@@ -1697,7 +1803,38 @@ namespace Rhenium
 				if (m_semantics.functions.count(name) == 0)
 				{
 					Value source = EmitExpression(*expression.arguments.front());
-					if (type == Type::Bool() && source.type != Type::Bool())
+					if (type.IsConcreteFloat())
+					{
+						if (source.type.IsConcreteFloat())
+							result.value = source.type.bit_width == type.bit_width ? source.value
+							             : source.type.bit_width < type.bit_width
+							                 ? LLVM().LLVMBuildFPExt(
+												   m_builder.get(),
+												   source.value,
+												   LowerType(type),
+												   "float.extend"
+											   )
+							                 : LLVM().LLVMBuildFPTrunc(
+												   m_builder.get(),
+												   source.value,
+												   LowerType(type),
+												   "float.truncate"
+											   );
+						else
+							result.value = source.type.is_signed ? LLVM().LLVMBuildSIToFP(
+																	   m_builder.get(),
+																	   source.value,
+																	   LowerType(type),
+																	   "signed.to.float"
+																   )
+							                                     : LLVM().LLVMBuildUIToFP(
+																	   m_builder.get(),
+																	   source.value,
+																	   LowerType(type),
+																	   "unsigned.to.float"
+																   );
+					}
+					else if (type == Type::Bool() && source.type != Type::Bool())
 					{
 						result.value = LLVM().LLVMBuildICmp(
 							m_builder.get(),

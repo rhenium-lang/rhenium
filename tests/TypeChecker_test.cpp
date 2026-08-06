@@ -60,6 +60,93 @@ mystery unknown(mystery value) { return value; }
 		EXPECT_TRUE(HasMessage(checked, "unknown type `mystery`"));
 	}
 
+	TEST(RheniumTypeChecker, SupportsExactIeeeFloatWidthsArithmeticAndExplicitConversions)
+	{
+		Checked checked = TypeCheck(R"rhn(
+float16 half(float16 value) { return value + 1.0; }
+float32 single(float32 left, float32 right) {
+    var float32 result = left * right;
+    result += .5;
+    result /= 2.0;
+    return result;
+}
+float64 from_integer(u32 value) { return float64(value); }
+void assign(out float64 destination) { destination = 1.25; }
+float32 contextual_conversion() { return float32(1.25); }
+float64 widen(float32 value) { return float64(value); }
+float32 narrow(float64 value) { return float32(value); }
+float128 quad(float128 value) { return -value / 3.0; }
+bool ordered(float64 left, float64 right) { return left <= right && left != right; }
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(checked.model.type_checked);
+		EXPECT_EQ(checked.model.functions.at("half").return_type, Type::Float(16));
+		EXPECT_EQ(checked.model.functions.at("single").return_type, Type::Float(32));
+		EXPECT_EQ(checked.model.functions.at("from_integer").return_type, Type::Float(64));
+		EXPECT_EQ(checked.model.functions.at("contextual_conversion").return_type, Type::Float(32));
+		EXPECT_EQ(checked.model.functions.at("quad").return_type, Type::Float(128));
+		EXPECT_TRUE(Type::Float(8).IsError());
+	}
+
+	TEST(RheniumTypeChecker, RejectsImplicitFloatWidthsInvalidOperatorsAndUnprovedFloatToInteger)
+	{
+		Checked checked = TypeCheck(R"rhn(
+float64 implicit_width(float32 value) { return value; }
+float32 mixed_width(float32 left, float64 right) { return left + right; }
+float32 mixed_kind(float32 value, u32 count) { return value + count; }
+float32 remainder(float32 value) { return value % 2.0; }
+float32 bitwise(float32 value) { return value & 1.0; }
+float32 complement(float32 value) { return ~value; }
+u32 truncate(float32 value) { return u32(value); }
+void bad_augmented(float32 value) { value %= 2.0; }
+void bad_extent(float32 count) { var u8[count] bytes; }
+float8 ambiguous(float8 value) { return value; }
+float32 abbreviated() { return 1.0f32; }
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parsed.diagnostics));
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "expected float64, got float32"));
+		EXPECT_TRUE(HasMessage(checked, "same exact type"));
+		EXPECT_TRUE(HasMessage(checked, "operator `%` is not defined"));
+		EXPECT_TRUE(HasMessage(checked, "operator `&` is not defined"));
+		EXPECT_TRUE(HasMessage(checked, "integer unary operator"));
+		EXPECT_TRUE(HasMessage(checked, "float-to-integer conversion"));
+		EXPECT_TRUE(HasMessage(checked, "supports only `+=`, `-=`, `*=`, and `/=`"));
+		EXPECT_TRUE(HasMessage(checked, "runtime array extent must have an unsigned integer type"));
+		EXPECT_TRUE(HasMessage(checked, "does not identify a floating-point format"));
+		EXPECT_TRUE(HasMessage(checked, "invalid floating-point suffix `f32`"));
+	}
+
+	TEST(RheniumTypeChecker, DoesNotReuseIntegerIntervalsAcrossRoundedFloatConversions)
+	{
+		Checked checked = TypeCheck(R"rhn(
+bool rounded_values_compare() {
+    return float16(65535u16) == float16(65534u16);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(checked.model.diagnostics));
+		const Expr* comparison =
+			checked.parsed.module->declarations[0]->function->body->statements[0]->expression.get();
+		const ExpressionInfo* info = checked.model.Get(comparison);
+		ASSERT_NE(info, nullptr);
+		EXPECT_FALSE(info->interval.known);
+	}
+
+	TEST(RheniumTypeChecker, ReservesBuiltinTypeNamesAtTopLevel)
+	{
+		Checked checked = TypeCheck(R"rhn(
+enum float32: u8 { zero }
+const u32 u16 = 1u32;
+void bool() {}
+)rhn");
+		EXPECT_FALSE(HasErrors(checked.parsed.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "top-level name `float32` is reserved as a type name"));
+		EXPECT_TRUE(HasMessage(checked, "top-level name `u16` is reserved as a type name"));
+		EXPECT_TRUE(HasMessage(checked, "top-level name `bool` is reserved as a type name"));
+	}
+
 	TEST(RheniumTypeChecker, DoesNotUnderApproximateWideIntegerMatchDomains)
 	{
 		Checked checked = TypeCheck(R"rhn(i32 classify(u65 value) {

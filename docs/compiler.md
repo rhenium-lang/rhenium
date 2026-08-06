@@ -19,15 +19,18 @@ index from that same AST and semantic model.
 - source positions, spans, diagnostics, and source-file loading;
 - tokenization with retained trivia;
 - the AST and recursive-descent parser;
-- validated integer and byte-literal decoding;
+- validated integer, floating-point, and byte-literal decoding;
 - exact type resolution and expression typing;
 - deterministic VerificationIR lowering and structural verification;
 - interval/relation proof analysis over VerificationIR;
 - canonical hosted-I/O declarations.
 
-Integer and byte literals are decoded once in `Literals.cpp`. Both semantic
-analysis and code generation consume that result, so spelling, suffix,
-overflow, and escape rules cannot drift between passes.
+Integer, floating-point, and byte literals are decoded once in `Literals.cpp`.
+Both semantic analysis and code generation consume that result, so spelling,
+suffix, width, overflow, and escape rules cannot drift between passes. Valid
+float decoding records the numeric source extent and selected IEEE width
+without converting through a host C++ floating type; LLVM parses the
+separator-free decimal spelling directly at the destination IR width.
 
 The lexer and parser use a zero-allocation streaming frontend model. `Lexer` borrows
 one `std::string_view` and returns one trivially-copyable `Token` at a time.
@@ -62,6 +65,12 @@ structurally invalidate dependent terms. Fact states use sparse ID-indexed
 copy-on-write chunks from reusable paged arenas, with sorted inline relation
 sets instead of node-allocating term maps.
 
+Floating constants, each arithmetic/comparison operation, and conversions have
+distinct VerificationIR operation/type tags. The current integer prover maps
+their results to opaque terms, so it cannot accidentally impose integer
+overflow or nonzero-divisor obligations on IEEE operations or derive unsound
+integer facts from a floating comparison.
+
 ## Mandatory proof gate
 
 `Compiler::Compile` invokes the prover only after lexing, parsing, and type
@@ -89,7 +98,8 @@ non-default installation is required.
 
 The backend:
 
-- creates target-specific LLVM integer, array, pointer, and function types;
+- creates target-specific LLVM integer, IEEE `half`/`float`/`double`/`fp128`,
+  array, pointer, and function types;
 - lowers slices to pointer/length argument pairs;
 - gives non-exported definitions internal linkage and attaches `noalias` only
   after safe-language call sites have passed origin-disjointness checking;
@@ -106,10 +116,22 @@ The backend:
   the exit;
 - marks proved ordinary signed/unsigned arithmetic with `nsw`/`nuw` and leaves
   explicitly wrapping arithmetic unflagged;
+- emits floating arithmetic and ordered comparisons without fast-math flags,
+  and uses LLVM floating extend/truncate and signed/unsigned-integer-to-float
+  operations only for explicit source conversions;
 - casts shift counts to the left operand width after proof;
 - widens signed division/remainder by one bit to avoid LLVM poison at
   `min / -1`;
 - verifies the module with LLVM before returning IR or writing an object.
+
+`float128` arithmetic remains LLVM `fp128` all the way through object emission.
+LLVM may select target instructions or compiler-runtime helper calls, and the
+native compiler driver supplies those helpers while linking. Rhenium does not
+currently carry a parallel software binary128 implementation. If a future
+freestanding target lacks compatible helpers, the repository's `quad`
+implementation is a candidate source to copy and adapt into that target
+runtime; it must not become a compiler-side C++ dependency or a second set of
+constant-folding semantics.
 
 Runtime array ownership is represented in the backend's lexical scope stack,
 separately from ordinary scalar locals. `return`, `break`, `continue`, and

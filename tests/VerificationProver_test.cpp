@@ -479,6 +479,48 @@ u8 unsafe(u8 value, u8 divisor, u8 shift) {
 		EXPECT_TRUE(HasProofMessage(proved.proof, "shift count"));
 	}
 
+	TEST(RheniumVerificationProver, DoesNotApplyIntegerSafetyObligationsToIeeeArithmetic)
+	{
+		ProvedSource proved = Prove(R"rhn(
+float32 add(float32 left, float32 right) { return left + right; }
+float64 divide(float64 left, float64 right) { return left / right; }
+bool compare(float64 left, float64 right) { return left >= right; }
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		ASSERT_TRUE(proved.verification.diagnostics.empty());
+		EXPECT_TRUE(proved.proof.checked);
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
+		EXPECT_EQ(proved.proof.unresolved_count, 0u);
+		for (const VerificationObligationOutcome& outcome: proved.proof.outcomes)
+		{
+			EXPECT_NE(outcome.kind, VerificationObligationKind::ArithmeticFits);
+			EXPECT_NE(outcome.kind, VerificationObligationKind::DivisorNonzero);
+		}
+	}
+
+	TEST(RheniumVerificationProver, UsesFloatingElementSizeForAutomaticArraysAndBounds)
+	{
+		ProvedSource proved = Prove(R"rhn(
+float32 first(usize count)
+requires count > 0usize
+requires count <= usize.max / 4usize
+{
+    var float32[count] values;
+    values[0usize] = 1.0;
+    return values[0usize];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		ASSERT_TRUE(proved.verification.diagnostics.empty());
+		EXPECT_TRUE(proved.proof.checked);
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
+		EXPECT_EQ(proved.proof.unresolved_count, 0u);
+	}
+
 	TEST(RheniumVerificationProver, UsesTerminatingBranchesAsFacts)
 	{
 		ProvedSource proved = Prove(R"rhn(

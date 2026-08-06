@@ -111,6 +111,35 @@ namespace
 		EXPECT_TRUE(trivia_is_viewed);
 	}
 
+	TEST(RheniumFrontendAllocation, StreamsFloatingPointTokensWithoutAllocating)
+	{
+		std::string source;
+		source.reserve(100'000 * std::string_view("1_2.5e-1float32 ").size());
+		for (std::size_t index = 0; index < 100'000; ++index)
+			source.append("1_2.5e-1float32 ");
+
+		Lexer       lexer(source);
+		std::size_t token_count = 0;
+		bool        all_float   = true;
+		std::size_t allocations;
+		{
+			AllocationScope measured;
+			for (;;)
+			{
+				const Token token = lexer.Next();
+				if (token.kind == TokenKind::End)
+					break;
+				all_float = all_float && token.kind == TokenKind::Float;
+				++token_count;
+			}
+			allocations = measured.Count();
+		}
+		EXPECT_TRUE(lexer.TakeDiagnostics().empty());
+		EXPECT_EQ(token_count, 100'000u);
+		EXPECT_TRUE(all_float);
+		EXPECT_EQ(allocations, 0u);
+	}
+
 	TEST(RheniumFrontendAllocation, ParserAllocationCountDoesNotGrowWithTrivia)
 	{
 		const std::string small = "i32 main() { return 0i32; }\n";

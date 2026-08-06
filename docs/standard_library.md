@@ -44,6 +44,19 @@ that do not use it retain no Rhenium runtime dependency.
 This interface is byte output, not a formatting library. `print` accepts one
 byte sequence; it does not accept multiple values, `{}` placeholders, format
 specifications, integers, or enums.
+Floating-point formatting is likewise not yet part of the hosted surface.
+
+The planned first numeric-formatting primitive is deliberately smaller than a
+`printf`-style API: it will write a locale-independent, shortest round-tripping
+representation into a caller-supplied `u8[]` and return the written length (or
+an explicit destination-too-small result). It will not allocate, own a string,
+or hide output. The implementation should copy the audited allocation-free
+conversion core from the repository's Ryu implementation into the Rhenium
+runtime, adapted to Rhenium's spelling policy for signed zero, infinity, and
+NaN; Rhenium will not take a library dependency on the C++ wrapper. Binary16
+can use the same integer conversion machinery with its format parameters, and
+the generic path already provides the required binary128 shape. This remains a
+documented next step rather than unused runtime code in the compiler today.
 
 The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and the host
 symbol `write` are reserved at top level. The automatic-storage lowering also

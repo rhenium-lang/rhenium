@@ -111,6 +111,101 @@ namespace Rhenium
 		return result;
 	}
 
+	ParsedFloatLiteral ParseFloatLiteral(std::string_view spelling)
+	{
+		ParsedFloatLiteral result;
+		if (spelling.empty())
+		{
+			result.error = "floating-point literal is empty";
+			return result;
+		}
+
+		std::size_t cursor = 0;
+		auto        digits = [&](bool required) -> bool
+		{
+			bool saw_digit          = false;
+			bool previous_separator = false;
+			while (cursor < spelling.size())
+			{
+				const char character = spelling[cursor];
+				if (std::isdigit(static_cast<unsigned char>(character)) != 0)
+				{
+					saw_digit          = true;
+					previous_separator = false;
+					++cursor;
+					continue;
+				}
+				if (character != '_')
+					break;
+				if (!saw_digit || previous_separator)
+				{
+					result.error = "digit separators must appear between digits";
+					return false;
+				}
+				previous_separator = true;
+				++cursor;
+			}
+			if (previous_separator)
+			{
+				result.error = "digit separators must appear between digits";
+				return false;
+			}
+			if (required && !saw_digit)
+			{
+				result.error = "floating-point literal requires decimal digits";
+				return false;
+			}
+			return true;
+		};
+
+		const bool leading_dot = spelling.front() == '.';
+		if (!leading_dot && !digits(true))
+			return result;
+		bool saw_dot = false;
+		if (cursor < spelling.size() && spelling[cursor] == '.')
+		{
+			saw_dot = true;
+			++cursor;
+			if (!digits(leading_dot))
+				return result;
+		}
+		bool saw_exponent = false;
+		if (cursor < spelling.size() && (spelling[cursor] == 'e' || spelling[cursor] == 'E'))
+		{
+			saw_exponent = true;
+			++cursor;
+			if (cursor < spelling.size() && (spelling[cursor] == '+' || spelling[cursor] == '-'))
+				++cursor;
+			if (!digits(true))
+				return result;
+		}
+		if (!saw_dot && !saw_exponent)
+		{
+			result.error = "floating-point literal requires a decimal point or exponent";
+			return result;
+		}
+
+		result.numeric_length         = cursor;
+		const std::string_view suffix = spelling.substr(cursor);
+		if (suffix.empty())
+			result.bit_width = 0;
+		else if (suffix == "float16")
+			result.bit_width = 16;
+		else if (suffix == "float32")
+			result.bit_width = 32;
+		else if (suffix == "float64")
+			result.bit_width = 64;
+		else if (suffix == "float128")
+			result.bit_width = 128;
+		else
+		{
+			result.error = "invalid floating-point suffix `" + std::string(suffix) + "`";
+			return result;
+		}
+		result.valid = true;
+		return result;
+	}
+
 	DecodedByteLiteral DecodeByteLiteral(std::string_view spelling)
 	{
 		DecodedByteLiteral result;

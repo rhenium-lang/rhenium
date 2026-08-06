@@ -101,6 +101,61 @@ i32 main() {
 		EXPECT_NE(generated.llvm_ir.find("@truth = internal constant i1 true"), std::string::npos);
 	}
 
+	TEST(RheniumLLVMCodeGenerator, LowersEverySupportedIeeeWidthAndNumericConversion)
+	{
+		const std::string source = R"rhn(
+const float64 negative = -1.25float64;
+enum Flag: u8 { clear, set }
+
+float16 half_add(float16 left, float16 right) { return left + right; }
+float32 blend(float32 left, float32 right) {
+    var float32 result = (left + right) * .5;
+    result += .25;
+    return result;
+}
+float64 ratio(float64 left, float64 right) { return left / right; }
+float128 quad_multiply(float128 left, float128 right) { return left * right; }
+float64 widen(float32 value) { return float64(value); }
+float32 narrow(float64 value) { return float32(value); }
+float64 from_count(u32 value) { return float64(value); }
+float64 from_signed(i32 value) { return float64(value); }
+float32 from_bool(bool value) { return float32(value); }
+float32 from_flag(Flag value) { return float32(value); }
+float32 contextual_conversion() { return float32(1.25); }
+bool ordered(float64 left, float64 right) { return left < right; }
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("define internal half @half_add"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("define internal float @blend"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("define internal double @ratio"), std::string::npos);
+		EXPECT_NE(
+			generated.llvm_ir.find("define internal fp128 @quad_multiply"),
+			std::string::npos
+		);
+		EXPECT_NE(generated.llvm_ir.find("fadd float"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fdiv double"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fmul fp128"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fpext float"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fptrunc double"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("uitofp i32"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("sitofp i32"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("uitofp i1"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("uitofp i8"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fcmp olt double"), std::string::npos);
+		EXPECT_NE(
+			generated.llvm_ir.find("@negative = internal constant double -1.250000e+00"),
+			std::string::npos
+		);
+	}
+
 	TEST(RheniumLLVMCodeGenerator, LowersSlicesAsPointerLengthArguments)
 	{
 		const std::string source = R"rhn(

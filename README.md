@@ -1,9 +1,9 @@
 # Rhenium
 
 Rhenium is a proof-gated systems language with C-familiar declarations,
-exact-width integers, explicit memory views, and ahead-of-time LLVM code
-generation. A source file reaches LLVM only after parsing, type checking, and
-safety proof complete without errors.
+exact-width integers and IEEE floating-point values, explicit memory views,
+and ahead-of-time LLVM code generation. A source file reaches LLVM only after
+parsing, type checking, and safety proof complete without errors.
 
 ```text
 .rhn source -> lexer/parser -> typed AST -> VerificationIR -> verifier/prover
@@ -75,6 +75,8 @@ Important rules:
 
 - `uN` and `iN` preserve their exact declared width; values are never promoted
   implicitly.
+- `float16`, `float32`, `float64`, and `float128` preserve their exact IEEE
+  binary format; floating widths are never promoted implicitly.
 - Postfix type constructors apply left to right: `u8*[64]` is an array of 64
   byte pointers, while `u8[64]*` is a pointer to a 64-byte array.
 - `T[]` is a pointer-and-length view. It does not own or allocate storage.
@@ -103,7 +105,7 @@ Important rules:
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
   endian-independent bit extraction.
 
-Eleven executable programs live in [examples](examples/README.md),
+Thirteen executable programs live in [examples](examples/README.md),
 including Base64, CRC-32, UTF-8 validation, wildcard matching, and a compact
 regular-expression matcher. Every example is compiled, linked, and executed by
 the test suite.

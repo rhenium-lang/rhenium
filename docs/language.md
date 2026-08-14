@@ -642,6 +642,23 @@ backend independently checks that both type checking and proof analysis
 completed, so an embedding cannot bypass the rule by calling codegen directly.
 There is no relaxed proof option in either the command-line or embedding API.
 
+The prelude currently provides one specification-only mathematical predicate:
+
+```rhenium
+requires binomial_fits(n, k, u32.max)
+```
+
+`binomial_fits(row, column, limit)` means that the exact mathematical
+coefficient `row choose column` is at most `limit`. All three arguments must
+have the same concrete unsigned integer type of at most 64 bits. The predicate
+is false when `column > row`. It may appear only in `requires`; it has no
+runtime symbol and cannot be called from a function body. Constant calls are
+evaluated by the prover, while a callee may assume its caller-established
+predicate. The bounded Pascal-region rule combines it with ordinary relational
+facts, including `selected <= k` and `selected <= n - k`, to prove off-center
+dynamic programs whose row count is greater than the conservative all-columns
+bound.
+
 `while` invariants have the specified spelling:
 
 ```rhenium

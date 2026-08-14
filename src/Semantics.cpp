@@ -387,6 +387,8 @@ namespace Rhenium
 				summary.Add(EffectKind::Observable);
 				return;
 			}
+			if (IsSpecificationFunction(name))
+				return;
 
 			const FunctionSymbol* function = ResolvedFunctionSymbol(expression, model);
 			if (!function)
@@ -1385,9 +1387,13 @@ namespace Rhenium
 			{
 				if (IsHostedIOFunction(name))
 					return false;
-				auto function = m_model.functions.find(name);
-				if (function == m_model.functions.end() || !ComputeContractPurity(function->second))
-					return false;
+				if (!IsSpecificationFunction(name))
+				{
+					auto function = m_model.functions.find(name);
+					if (function == m_model.functions.end()
+					    || !ComputeContractPurity(function->second))
+						return false;
+				}
 			}
 		}
 		if (!ContractExpressionsArePure(expression->first.get())
@@ -2580,6 +2586,52 @@ namespace Rhenium
 				"evaluate the call before entering `wrapping`; explicit type conversions remain "
 				"available inside the block"
 			);
+		if (IsSpecificationFunction(name))
+		{
+			if (m_contract_depth == 0)
+				AddError(
+					expression.span,
+					"`" + name + "` is a specification-only function",
+					"use it in a `requires` clause; it has no runtime symbol or executable "
+					"evaluation"
+				);
+			if (expression.arguments.size() != 3)
+			{
+				AddError(
+					expression.span,
+					"wrong number of arguments in call to `" + name + "`",
+					"expected 3, got " + std::to_string(expression.arguments.size())
+				);
+				for (const auto& argument: expression.arguments)
+					CheckExpression(*argument);
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo count = CheckExpression(*expression.arguments[0]);
+			const bool valid_domain = count.type.IsConcreteInteger() && !count.type.is_signed
+			                       && count.type.bit_width <= 64;
+			if (!valid_domain)
+				AddError(
+					expression.arguments[0]->span,
+					"`binomial_fits` requires one unsigned integer type through 64 bits",
+					"the row, column, and limit arguments must have the same concrete type"
+				);
+			const Type* expected = valid_domain ? &count.type : nullptr;
+			for (std::size_t index = 1; index < expression.arguments.size(); ++index)
+			{
+				ExpressionInfo argument = CheckExpression(*expression.arguments[index], expected);
+				if (expected)
+					MakeAssignable(
+						*expression.arguments[index],
+						argument,
+						*expected,
+						"`binomial_fits` argument"
+					);
+			}
+			result.type     = Type::Bool();
+			result.interval = Interval{true, 0, 1};
+			return result;
+		}
 		if (IsHostedIOFunction(name))
 		{
 			if (m_contract_depth != 0)

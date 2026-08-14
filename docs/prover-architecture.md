@@ -305,9 +305,12 @@ caller-visible writes, runtime allocation, and memory stores are rejected.
   incomplete once a state exceeds its constraint/term budgets.
 - Almost no disequality reasoning beyond `value != 0`.
 - No bounded disjunctions or path predicates.
-- No array-content, pointer-origin, provenance, or general alias model. Runtime
-  automatic-array lifetime is handled structurally by type restrictions and
-  codegen scope cleanup rather than represented in proof facts.
+- Local automatic arrays have one conservative scalar-leaf interval per
+  region and a bounded Pascal-recurrence certificate. There is still no
+  general per-index array theory, pointer-origin, provenance, or alias model.
+  Runtime automatic-array lifetime is handled structurally by type
+  restrictions and codegen scope cleanup rather than represented in proof
+  facts.
 
 ### Control flow
 
@@ -603,6 +606,49 @@ half-open binary-search bounds without proof-only runtime branches. General
 candidate generation, induction, multiple-backedge recurrence solving, and
 counterexample-guided refinement remain later work.
 
+### Bounded array-region inference
+
+Array reasoning is layered so common local algorithms do not immediately pay
+for a general array theory or create one fact per element:
+
+1. Every non-escaping local array region carries at most one whole-region
+   interval. Zero-initialization starts it at `[0, 0]`; an indexed store joins
+   the stored value into that interval; an unknown or aliased write forgets it.
+   Indexed reads consume the shared interval. This proves uniform fills and
+   simple bounded accumulations with state proportional to regions, not array
+   length.
+2. A whole-region interval is deliberately not used to prove in-place Pascal
+   updates. Repeatedly joining `a[c] + a[c - 1]` would double the bound at every
+   abstract iteration and is too imprecise. A bounded recurrence recognizer
+   instead attaches one compact envelope certificate to a local region. Its
+   proof can be viewed as two segments around the descending cursor, but the
+   implementation stores only dense IR IDs and the recurrence descriptor,
+   never an entry for each index.
+3. The first schema is the Pascal envelope. It recognizes the IR shape
+   `a[c] = a[c] + a[c - 1]` under a checked `c > 0` descending loop, an unsigned
+   counted outer loop with an acyclic preheader, zero-initialized automatic
+   storage, and no competing writes or aliases. Each in-bounds descending
+   prefix updates a cell at most once per outer pass. Skipping any update can
+   only reduce nonnegative values, so the entire region is componentwise
+   bounded by the full Pascal row.
+4. The certificate evaluates mathematical binomial bounds in a fixed two-word
+   compiler integer and applies Pascal's identity as a checked recurrence
+   theorem. It authorizes an addition only when the resulting row fits the
+   element type. No runtime check is emitted and no source function name is
+   recognized. `binomial_fits(n, k, limit)` lowers to a dedicated formal term;
+   it is not a runtime call. Endpoint identities, symmetry, and monotonicity
+   justify a pair-specific bound when the region's maximum column is proved no
+   greater than both `k` and `n - k`.
+
+For `u32`, the declaration-wide conservative fast path is `n <= 34` because
+`binomial(34, 17) == 2_333_606_220`, while
+`binomial(35, 17) == 4_537_567_650 > u32.max`. The pair-specific refinement
+uses `requires binomial_fits(n, k, u32.max)` and the inferred complementary
+minimum bounds, so safe off-center pairs with larger `n` do not accept the
+all-columns restriction.
+The implementation has strict block, edge, instruction, and descriptor budgets
+and falls back to unknown when a CFG, alias, or update is not covered.
+
 ### Solver fallback
 
 Phase 3 will send only unresolved verification conditions through a
@@ -829,6 +875,25 @@ arbitrary declared integer widths and remains documented as a language limit.
   caching, and native Gregorian regressions cover the tier. A budget fallback
   is unknown and can only reject; it cannot authorize LLVM emission.
 
+### Phase 2.6: bounded local-array recurrences — complete
+
+- One arena-backed whole-region interval per local array now covers
+  zero-initialization, indexed-store joins, read propagation, CFG joins, and
+  effect invalidation.
+- The compact Pascal envelope recognizer described above is covered by
+  positive tests under the conservative central-coefficient bound and negative
+  tests for competing writes, hidden induction-variable writes, cyclic
+  preheaders, non-unit descending cursors, and excessive row bounds.
+- A conservative regression removes `wrapping` under `requires n <= 34`; the
+  native `n_choose_k` example uses the stronger pair-specific
+  `binomial_fits` contract. Both generate ordinary LLVM addition only after
+  the compile-time obligation is discharged.
+- `binomial_fits` is a specification-only formal IR term. Exact constant calls,
+  complementary-minimum relations, and pair-specific fit predicates are
+  covered without runtime code, per-index states, body reanalysis at call
+  sites, or source-name special cases. Nonautomatic and competing-write shapes
+  fail closed.
+
 ### Phase 3: solver-backed verification
 
 - Add normalized verification conditions and incremental bit-vector/linear
@@ -861,8 +926,9 @@ arbitrary declared integer widths and remains documented as a language limit.
 
 ### Phase 6: theorem-prover layer
 
-- Add specification functions, lemmas, controlled quantifiers, induction,
-  rewrite rules, and proof certificates.
+- Generalize the dedicated `binomial_fits` formal term into user-defined
+  specification functions, lemmas, controlled quantifiers, induction, rewrite
+  rules, and proof certificates.
 - Keep ordinary compilation automatic-first, deterministic, and fail-closed.
 
 ## Fundamental limit

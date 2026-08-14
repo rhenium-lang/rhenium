@@ -236,6 +236,7 @@ namespace Rhenium
 		LessEqual,
 		Greater,
 		GreaterEqual,
+		BinomialFits,
 		Call,
 		Phi,
 		Assume,

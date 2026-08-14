@@ -699,4 +699,48 @@ requires bytes.len > 0usize
 		EXPECT_TRUE(HasMessage(checked, "shift count must be an unsigned integer"));
 		EXPECT_TRUE(HasMessage(checked, "bit extraction bounds"));
 	}
+
+	TEST(RheniumTypeChecker, RestrictsBinomialFitsToUnsignedContracts)
+	{
+		Checked accepted = TypeCheck(R"rhn(
+u32 coefficient(u32 count, u32 choice)
+requires choice <= count
+requires binomial_fits(count, choice, u32.max)
+{
+    return 0;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
+
+		Checked rejected = TypeCheck(R"rhn(
+bool runtime_use(u32 count, u32 choice) {
+    return binomial_fits(count, choice, u32.max);
+}
+
+void signed_contract(i32 count, i32 choice)
+requires binomial_fits(count, choice, i32.max)
+{
+}
+
+void wrong_arity(u32 count)
+requires binomial_fits(count, count)
+{
+}
+
+void mixed_width(u32 count, u64 choice)
+requires binomial_fits(count, choice, u32.max)
+{
+}
+
+bool binomial_fits(u32 count, u32 choice, u32 limit) {
+    return false;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(rejected, "is a specification-only function"));
+		EXPECT_TRUE(HasMessage(rejected, "requires one unsigned integer type"));
+		EXPECT_TRUE(HasMessage(rejected, "expected 3, got 2"));
+		EXPECT_TRUE(HasMessage(rejected, "does not perform numeric promotions"));
+		EXPECT_TRUE(HasMessage(rejected, "top-level name `binomial_fits` is reserved"));
+	}
 }  // namespace

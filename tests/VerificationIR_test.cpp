@@ -610,6 +610,84 @@ u8 shadow(u8 input) {
 		EXPECT_NE(value_places[0], value_places[1]);
 	}
 
+	TEST(RheniumVerificationIR, LowersBinomialFitsAsAFormalSpecificationOperation)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u32 coefficient(u32 count, u32 choice)
+requires choice <= count
+requires binomial_fits(count, choice, u32.max)
+{
+    return 0;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+		const VerificationFunction& function = Function(
+			lowered.verification.module,
+			"coefficient"
+		);
+		EXPECT_EQ(CountOperation(function, VerificationOperation::BinomialFits), 1u);
+		EXPECT_EQ(CountOperation(function, VerificationOperation::Call), 0u);
+		const auto operation = std::find_if(
+			function.instructions.begin(),
+			function.instructions.end(),
+			[](const VerificationInstruction& instruction)
+			{ return instruction.operation == VerificationOperation::BinomialFits; }
+		);
+		ASSERT_NE(operation, function.instructions.end());
+		EXPECT_EQ(operation->operand_count, 3u);
+		EXPECT_NE(
+			DumpVerificationIR(lowered.verification.module).find("spec.binomial_fits"),
+			std::string::npos
+		);
+
+		VerificationModule malformed = lowered.verification.module;
+		VerificationFunction& malformed_function = malformed.functions.front();
+		auto malformed_operation = std::find_if(
+			malformed_function.instructions.begin(),
+			malformed_function.instructions.end(),
+			[](const VerificationInstruction& instruction)
+			{ return instruction.operation == VerificationOperation::BinomialFits; }
+		);
+		ASSERT_NE(malformed_operation, malformed_function.instructions.end());
+		malformed_operation->operand_count = 2;
+		EXPECT_TRUE(HasIssue(
+			VerifyVerificationIR(malformed),
+			"binomial-fit specification must have three operands"
+		));
+
+		malformed = lowered.verification.module;
+		VerificationFunction& outside_function = malformed.functions.front();
+		malformed_operation = std::find_if(
+			outside_function.instructions.begin(),
+			outside_function.instructions.end(),
+			[](const VerificationInstruction& instruction)
+			{ return instruction.operation == VerificationOperation::BinomialFits; }
+		);
+		ASSERT_NE(malformed_operation, outside_function.instructions.end());
+		malformed_operation->origin = outside_function.origin;
+		EXPECT_TRUE(HasIssue(
+			VerifyVerificationIR(malformed),
+			"binomial-fit operation occurs outside a contract"
+		));
+
+		malformed = lowered.verification.module;
+		VerificationFunction& typed_function = malformed.functions.front();
+		malformed_operation = std::find_if(
+			typed_function.instructions.begin(),
+			typed_function.instructions.end(),
+			[](const VerificationInstruction& instruction)
+			{ return instruction.operation == VerificationOperation::BinomialFits; }
+		);
+		ASSERT_NE(malformed_operation, typed_function.instructions.end());
+		const ValueId first_argument = typed_function.operands[malformed_operation->first_operand];
+		malformed_operation->type = typed_function.values[first_argument.value].type;
+		EXPECT_TRUE(HasIssue(
+			VerifyVerificationIR(malformed),
+			"binomial-fit specification has invalid types"
+		));
+	}
+
 	TEST(RheniumVerificationIR, DumpIsDeterministicAcrossIndependentFrontends)
 	{
 		const std::string source = R"rhn(

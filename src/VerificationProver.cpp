@@ -150,6 +150,37 @@ namespace Rhenium
 			return quotient;
 		}
 
+		std::optional<std::uint64_t> BoundedBinomialCoefficient(
+			std::uint64_t row,
+			std::uint64_t column,
+			std::uint64_t limit
+		)
+		{
+			if (column > row)
+				return std::nullopt;
+			column = std::min(column, row - column);
+			// C(68, 34) already exceeds u64.max; symmetry makes every
+			// column at or beyond 34 exceed any accepted limit domain.
+			if (column >= 34)
+				return std::nullopt;
+			WideUnsigned coefficient = WideUnsigned::From(1);
+			for (std::uint64_t index = 1; index <= column; ++index)
+			{
+				WideUnsigned product;
+				// When the exact intermediate no longer fits two words it is
+				// necessarily greater than the u64 comparison limit. Coefficients are
+				// monotone through the selected half-row, so no later step can recover.
+				if (!MultiplyWide(coefficient, row - column + index, product))
+					return std::nullopt;
+				coefficient = DivideWide(product, index);
+				if (coefficient.high != 0 || coefficient.low > limit)
+					return std::nullopt;
+			}
+			return coefficient.high == 0 && coefficient.low <= limit
+			         ? std::optional<std::uint64_t>(coefficient.low)
+			         : std::nullopt;
+		}
+
 		struct WideSigned
 		{
 			WideUnsigned magnitude;
@@ -867,9 +898,9 @@ namespace Rhenium
 			LogicalNot,
 			LogicalAnd,
 			LogicalOr,
-			// Choice holds the two result arms for Conditional. Keeping the third
-			// operand in a second binary term preserves the compact, hash-consed
-			// term record instead of introducing per-summary expression objects.
+			// Choice packs the remaining two children of ternary terms: conditional
+			// result arms or the column/limit arguments of BinomialFits. This keeps
+			// the hash-consed term record compact.
 			Choice,
 			Conditional,
 			Add,
@@ -888,6 +919,7 @@ namespace Rhenium
 			LessEqual,
 			Greater,
 			GreaterEqual,
+			BinomialFits,
 		};
 
 		struct Term
@@ -1298,6 +1330,22 @@ namespace Rhenium
 					case VerificationOperation::GreaterEqual:
 						term.operation = TermOperation::GreaterEqual;
 						break;
+					case VerificationOperation::BinomialFits:
+						term.operation = TermOperation::BinomialFits;
+						term.left      = operand(0);
+						term.right     = Intern(
+							Term{
+								TermOperation::Choice,
+								operand(1),
+								operand(2),
+								instruction.type,
+								function_id,
+								PlaceId::Invalid(),
+								0,
+								false,
+							}
+						);
+						break;
 					case VerificationOperation::Phi:
 						{
 							if (instruction.phi_input_count == 2)
@@ -1428,6 +1476,7 @@ namespace Rhenium
 			explicit Facts(FactStorage& storage)
 				: intervals(storage.intervals)
 				, congruences(storage.congruences)
+				, region_intervals(storage.intervals)
 				, value_sources(storage.terms)
 				, at_most_length(storage.terms)
 				, less_than_length(storage.terms)
@@ -1438,6 +1487,9 @@ namespace Rhenium
 
 			CowTable<Interval>      intervals;
 			CowTable<Congruence>    congruences;
+			// One conservative scalar-value interval per memory region. This is a
+			// deliberately bounded first tier: it does not create per-index facts.
+			CowTable<Interval>      region_intervals;
 			// A compact equality source for a place or opaque SSA value. This is
 			// primarily how a cached conditional call result remains correlated
 			// with the caller's later branches.
@@ -1520,6 +1572,22 @@ namespace Rhenium
 			bool                          supported        = true;
 		};
 
+		struct PascalEnvelope
+		{
+			ValueId            addition;
+			TermId             column_limit = InvalidTerm;
+			TermId             outer_limit  = InvalidTerm;
+			VerificationTypeId element_type;
+		};
+
+		struct PascalFunctionSummary
+		{
+			static constexpr std::size_t Capacity = 4;
+			std::uint32_t first    = 0;
+			std::uint8_t  count    = 0;
+			bool          computed = false;
+		};
+
 		class IRProver
 		{
 		public:
@@ -1529,6 +1597,7 @@ namespace Rhenium
 			{
 				m_function_summaries.resize(module.functions.size());
 				m_function_summary_states.resize(module.functions.size(), 0);
+				m_pascal_summaries.resize(module.functions.size());
 				for (std::size_t index = 0; index < module.types.size(); ++index)
 					if (module.types[index].kind == VerificationTypeKind::Bool)
 					{
@@ -1661,6 +1730,21 @@ namespace Rhenium
 				Facts&                         facts,
 				bool                           emit
 			);
+			PascalFunctionSummary BuildPascalSummary(
+				const VerificationFunction& function
+			);
+			const PascalFunctionSummary& GetPascalSummary(
+				const VerificationFunction& function
+			);
+			std::optional<std::uint64_t> PascalEnvelopeBound(
+				std::uint64_t row,
+				std::uint32_t width
+			) const;
+			std::optional<std::uint64_t> ProvePascalAddition(
+				const VerificationFunction&    function,
+				const VerificationInstruction& instruction,
+				const Facts&                   facts
+			);
 			TransferResult TransferBlock(
 				const VerificationFunction& function,
 				BlockId                    block,
@@ -1755,6 +1839,8 @@ namespace Rhenium
 			VerificationProofResult      m_result;
 			std::vector<FunctionSummary> m_function_summaries;
 			std::vector<std::uint8_t>    m_function_summary_states;
+			std::vector<PascalFunctionSummary> m_pascal_summaries;
+			SmallVector<PascalEnvelope, 16>    m_pascal_envelopes;
 			VerificationTypeId           m_bool_type;
 			mutable std::vector<ProofIntervalCacheEntry> m_query_intervals;
 			mutable std::vector<ProofRelationCacheEntry> m_query_relations;
@@ -2204,6 +2290,22 @@ namespace Rhenium
 					EvaluateTerm(choice->left, facts, cache),
 					EvaluateTerm(choice->right, facts, cache)
 				));
+			}
+			if (term->operation == TermOperation::BinomialFits)
+			{
+				const Term* arguments = m_terms.Get(term->right);
+				if (!arguments || arguments->operation != TermOperation::Choice)
+					return Interval::Unknown();
+				const Interval row = EvaluateTerm(term->left, facts, cache);
+				const Interval column = EvaluateTerm(arguments->left, facts, cache);
+				const Interval limit = EvaluateTerm(arguments->right, facts, cache);
+				if (row.known && row.lower == row.upper && column.known
+				    && column.lower == column.upper && limit.known
+				    && limit.lower == limit.upper)
+					return Interval::Exact(
+						BoundedBinomialCoefficient(row.lower, column.lower, limit.lower) ? 1 : 0
+					);
+				return Interval{true, 0, 1};
 			}
 			if (term->operation == TermOperation::Choice)
 				return Interval::Unknown();
@@ -3890,6 +3992,15 @@ namespace Rhenium
 				else
 					left.congruences.Erase(term);
 			}
+			for (TermId region: left.region_intervals.Keys())
+			{
+				const Interval* first  = left.region_intervals.Get(region);
+				const Interval* second = right.region_intervals.Get(region);
+				if (!first || !first->known || !second || !second->known)
+					left.region_intervals.Erase(region);
+				else
+					left.region_intervals.Set(region, JoinIntervals(*first, *second));
+			}
 			for (TermId term: left.value_sources.Keys())
 			{
 				const TermId* first  = left.value_sources.Get(term);
@@ -3981,6 +4092,7 @@ namespace Rhenium
 					       && first.residue == second.residue;
 				   }
 				   )
+			    && TablesEqual(left.region_intervals, right.region_intervals, interval_equal)
 			    && TablesEqual(
 				   left.value_sources,
 				   right.value_sources,
@@ -4023,6 +4135,14 @@ namespace Rhenium
 				if (old_interval && current
 				    && (current->lower < old_interval->lower || current->upper > old_interval->upper))
 					next.intervals.Erase(term);
+			}
+			for (TermId region: previous.region_intervals.Keys())
+			{
+				const Interval* old_interval = previous.region_intervals.Get(region);
+				const Interval* current      = next.region_intervals.Get(region);
+				if (old_interval && current
+				    && (current->lower < old_interval->lower || current->upper > old_interval->upper))
+					next.region_intervals.Erase(region);
 			}
 			for (TermId term: previous.length_intervals.Keys())
 			{
@@ -4068,6 +4188,16 @@ namespace Rhenium
 				         && candidate->modulus % old->modulus == 0
 				         && candidate->residue % old->modulus == old->residue % old->modulus)
 					result.congruences.Set(term, *candidate);
+			}
+			for (TermId region: next.region_intervals.Keys())
+			{
+				const Interval* candidate = next.region_intervals.Get(region);
+				const Interval* old       = previous.region_intervals.Get(region);
+				if (candidate && candidate->known)
+					result.region_intervals.Set(
+						region,
+						old && old->known ? IntersectIntervals(*old, *candidate) : *candidate
+					);
 			}
 			for (TermId term: next.value_sources.Keys())
 				if (!result.value_sources.Get(term))
@@ -4192,6 +4322,18 @@ namespace Rhenium
 					);
 				else if (type->kind == VerificationTypeKind::Array)
 					facts.length_intervals.Set(term, Interval::Exact(type->array_length));
+			}
+			for (const VerificationPlace& place: function.places)
+			{
+				if (place.kind != VerificationPlaceKind::Aggregate
+				    || !InRange(place.region, function.regions.size())
+				    || function.regions[place.region.value].kind
+				           != VerificationRegionKind::Automatic)
+					continue;
+				// Fixed automatic arrays have the same zero-initialization guarantee as
+				// runtime-sized automatic arrays. Nested arrays share their root region;
+				// the interval describes scalar leaves only.
+				facts.region_intervals.Set(place.region.value, Interval::Exact(0));
 			}
 			ReduceFacts(facts);
 			return facts;
@@ -5462,14 +5604,564 @@ namespace Rhenium
 			{
 				const VerificationEffect& effect = function.effects[effect_index];
 				if (effect.kind == VerificationEffectKind::WritePlace && effect.place)
+				{
 					ForgetPlace(
 						facts,
 						m_terms.BeginDependencyQuery(function.id, effect.place)
 					);
+					if (effect.region)
+						facts.region_intervals.Erase(effect.region.value);
+				}
+				else if (effect.kind == VerificationEffectKind::WriteRegion && effect.region)
+					facts.region_intervals.Erase(effect.region.value);
 				else if (effect.kind == VerificationEffectKind::UnknownWrite)
+				{
+					for (TermId region: facts.region_intervals.Keys())
+						facts.region_intervals.Erase(region);
 					m_result.supported = false;
+				}
 			}
 			ReduceFacts(facts);
+		}
+
+		std::optional<std::uint64_t> IRProver::PascalEnvelopeBound(
+			std::uint64_t row,
+			std::uint32_t width
+		) const
+		{
+			if (width == 0 || width > 64)
+				return std::nullopt;
+			return BoundedBinomialCoefficient(row, row / 2, UnsignedMaximum(width));
+		}
+
+		PascalFunctionSummary IRProver::BuildPascalSummary(
+			const VerificationFunction& function
+		)
+		{
+			PascalFunctionSummary summary;
+			summary.computed = true;
+			std::array<PascalEnvelope, PascalFunctionSummary::Capacity> envelopes{};
+			static constexpr std::size_t MaxBlocks       = 128;
+			static constexpr std::size_t MaxEdges        = 256;
+			static constexpr std::size_t MaxInstructions = 512;
+			if (function.blocks.size() > MaxBlocks || function.edges.size() > MaxEdges
+			    || function.instructions.size() > MaxInstructions)
+			{
+				++m_result.statistics.pascal_summary_budget_fallbacks;
+				return summary;
+			}
+
+			auto definition = [&](ValueId value) -> const VerificationInstruction*
+			{
+				if (!InRange(value, function.values.size()))
+					return nullptr;
+				const InstructionId id = function.values[value.value].definition;
+				return InRange(id, function.instructions.size())
+				         ? &function.instructions[id.value]
+				         : nullptr;
+			};
+			auto operand = [&](const VerificationInstruction& instruction, std::uint32_t index)
+			{
+				return index < instruction.operand_count
+				         ? function.operands[instruction.first_operand + index]
+				         : ValueId::Invalid();
+			};
+			auto term = [&](ValueId value) { return m_terms.ForValue(function.id, value); };
+			auto constant_is = [&](TermId candidate, std::uint64_t value)
+			{
+				const Term* node = m_terms.Get(candidate);
+				return node && node->operation == TermOperation::Constant && node->value == value;
+			};
+			auto jump_target = [&](BlockId block) -> BlockId
+			{
+				if (!InRange(block, function.blocks.size()))
+					return BlockId::Invalid();
+				const VerificationTerminator& terminator = function.blocks[block.value].terminator;
+				if (terminator.kind != VerificationTerminatorKind::Jump
+				    || terminator.edge_count != 1
+				    || terminator.first_edge >= function.edges.size())
+					return BlockId::Invalid();
+				return function.edges[terminator.first_edge].to;
+			};
+			auto branch_target = [&](BlockId block, VerificationEdgeKind kind) -> BlockId
+			{
+				if (!InRange(block, function.blocks.size()))
+					return BlockId::Invalid();
+				const VerificationTerminator& terminator = function.blocks[block.value].terminator;
+				if (terminator.kind != VerificationTerminatorKind::Branch
+				    || terminator.edge_count != 2)
+					return BlockId::Invalid();
+				BlockId result;
+				for (std::uint32_t index = terminator.first_edge;
+				     index < terminator.first_edge + terminator.edge_count;
+				     ++index)
+				{
+					if (index >= function.edges.size() || function.edges[index].kind != kind)
+						continue;
+					if (result)
+						return BlockId::Invalid();
+					result = function.edges[index].to;
+				}
+				return result;
+			};
+			auto sole_predecessor_is = [&](BlockId block, BlockId predecessor)
+			{
+				std::size_t count = 0;
+				bool matches = false;
+				for (const VerificationEdge& edge: function.edges)
+					if (edge.to == block)
+					{
+						++count;
+						matches = matches || edge.from == predecessor;
+					}
+				return count == 1 && matches;
+			};
+			auto other_of_two_predecessors = [&](BlockId block, BlockId known) -> BlockId
+			{
+				BlockId other;
+				std::size_t count = 0;
+				bool saw_known = false;
+				for (const VerificationEdge& edge: function.edges)
+					if (edge.to == block)
+					{
+						++count;
+						if (edge.from == known)
+							saw_known = true;
+						else if (!other)
+							other = edge.from;
+						else if (other != edge.from)
+							return BlockId::Invalid();
+					}
+				return count == 2 && saw_known && other ? other : BlockId::Invalid();
+			};
+			std::array<std::uint8_t, MaxBlocks> cyclic_block_cache{};
+			auto block_is_cyclic = [&](BlockId start)
+			{
+				if (!InRange(start, function.blocks.size()))
+					return true;
+				if (cyclic_block_cache[start.value] != 0)
+					return cyclic_block_cache[start.value] == 2;
+				auto remember = [&](bool cyclic)
+				{
+					cyclic_block_cache[start.value] = cyclic ? 2 : 1;
+					return cyclic;
+				};
+				std::array<bool, MaxBlocks> visited{};
+				std::array<BlockId, MaxBlocks> pending{};
+				std::size_t pending_count = 0;
+				bool malformed = false;
+				auto enqueue = [&](BlockId block)
+				{
+					if (!InRange(block, function.blocks.size()))
+					{
+						malformed = true;
+						return false;
+					}
+					if (block == start)
+						return true;
+					if (!visited[block.value])
+					{
+						visited[block.value] = true;
+						pending[pending_count++] = block;
+					}
+					return false;
+				};
+				for (const VerificationEdge& edge: function.edges)
+					if (edge.from == start && enqueue(edge.to))
+						return remember(true);
+				while (pending_count != 0)
+				{
+					const BlockId current = pending[--pending_count];
+					for (const VerificationEdge& edge: function.edges)
+						if (edge.from == current && enqueue(edge.to))
+							return remember(true);
+				}
+				return remember(malformed);
+			};
+
+			struct IndexedValue
+			{
+				PlaceId place;
+				RegionId region;
+				TermId sequence = InvalidTerm;
+				TermId index    = InvalidTerm;
+			};
+			auto indexed_value = [&](ValueId value) -> std::optional<IndexedValue>
+			{
+				const VerificationInstruction* instruction = definition(value);
+				if (!instruction || instruction->operation != VerificationOperation::Index
+				    || instruction->operand_count != 2 || !instruction->place
+				    || !instruction->region)
+					return std::nullopt;
+				return IndexedValue{
+					instruction->place,
+					instruction->region,
+					term(operand(*instruction, 0)),
+					term(operand(*instruction, 1)),
+				};
+			};
+			auto same_index = [&](const IndexedValue& left, const IndexedValue& right)
+			{
+				return left.place == right.place && left.region == right.region
+				    && left.sequence == right.sequence && left.index == right.index;
+			};
+			auto one_below = [&](TermId lower, TermId upper)
+			{
+				const Term* node = m_terms.Get(lower);
+				return node && node->operation == TermOperation::Subtract && !node->is_wrapping
+				    && node->left == upper && constant_is(node->right, 1);
+			};
+			auto delta_store = [&](BlockId block, TermOperation operation, std::uint64_t amount)
+				-> std::optional<PlaceId>
+			{
+				PlaceId matched;
+				for (const VerificationInstruction& instruction: function.instructions)
+				{
+					if (instruction.block != block
+					    || instruction.operation != VerificationOperation::Store
+					    || instruction.operand_count != 1 || !instruction.place)
+						continue;
+					const TermId target = m_terms.Place(function.id, instruction.place);
+					const Term* source = m_terms.Get(term(operand(instruction, 0)));
+					if (!source || source->operation != operation || source->is_wrapping
+					    || source->left != target || !constant_is(source->right, amount))
+						continue;
+					if (matched)
+						return std::nullopt;
+					matched = instruction.place;
+				}
+				return matched ? std::optional<PlaceId>(matched) : std::nullopt;
+			};
+			auto block_has_store = [&](BlockId block, PlaceId place, TermId source)
+			{
+				std::size_t count = 0;
+				for (const VerificationInstruction& instruction: function.instructions)
+					if (instruction.block == block
+					    && instruction.operation == VerificationOperation::Store
+					    && instruction.operand_count == 1 && instruction.place == place
+					    && term(operand(instruction, 0)) == source)
+						++count;
+				return count == 1;
+			};
+
+			for (const VerificationInstruction& addition: function.instructions)
+			{
+				if (addition.operation != VerificationOperation::CheckedAdd
+				    || addition.operand_count != 2 || !addition.result)
+					continue;
+				auto first  = indexed_value(operand(addition, 0));
+				auto second = indexed_value(operand(addition, 1));
+				if (!first || !second || first->region != second->region
+				    || first->place != second->place || first->sequence != second->sequence)
+					continue;
+				IndexedValue high = *first;
+				IndexedValue low  = *second;
+				if (!one_below(low.index, high.index))
+				{
+					std::swap(high, low);
+					if (!one_below(low.index, high.index))
+						continue;
+				}
+
+				const VerificationInstruction* update_store = nullptr;
+				for (const VerificationInstruction& instruction: function.instructions)
+				{
+					if (instruction.operation != VerificationOperation::Store
+					    || instruction.operand_count != 2
+					    || operand(instruction, 1) != addition.result)
+						continue;
+					auto target = indexed_value(operand(instruction, 0));
+					if (!target || !same_index(*target, high) || instruction.block != addition.block
+					    || update_store)
+					{
+						update_store = nullptr;
+						break;
+					}
+					update_store = &instruction;
+				}
+				if (!update_store)
+					continue;
+
+				const BlockId decrement_block = jump_target(addition.block);
+				const auto cursor_place = delta_store(
+					decrement_block,
+					TermOperation::Subtract,
+					1
+				);
+				if (!cursor_place
+				    || high.index != m_terms.Place(function.id, *cursor_place)
+				    || !sole_predecessor_is(decrement_block, addition.block))
+					continue;
+				const BlockId inner_header = jump_target(decrement_block);
+				if (!inner_header)
+					continue;
+				const VerificationTerminator& inner_terminator =
+					function.blocks[inner_header.value].terminator;
+				const Term* inner_condition = m_terms.Get(term(inner_terminator.value));
+				if (inner_terminator.kind != VerificationTerminatorKind::Branch
+				    || !inner_condition || inner_condition->operation != TermOperation::Greater
+				    || inner_condition->left != high.index
+				    || !constant_is(inner_condition->right, 0)
+				    || branch_target(inner_header, VerificationEdgeKind::True) != addition.block
+				    || !sole_predecessor_is(addition.block, inner_header))
+					continue;
+				const BlockId outer_body = other_of_two_predecessors(
+					inner_header,
+					decrement_block
+				);
+				if (!outer_body || jump_target(outer_body) != inner_header)
+					continue;
+				std::size_t cursor_initializations = 0;
+				for (const VerificationInstruction& instruction: function.instructions)
+					if (instruction.block == outer_body
+					    && instruction.operation == VerificationOperation::Store
+					    && instruction.operand_count == 1 && instruction.place == *cursor_place)
+					{
+						++cursor_initializations;
+					}
+				if (cursor_initializations != 1)
+					continue;
+
+				const BlockId inner_exit = branch_target(
+					inner_header,
+					VerificationEdgeKind::False
+				);
+				if (!inner_exit || !sole_predecessor_is(inner_exit, inner_header))
+					continue;
+				const BlockId outer_increment = jump_target(inner_exit);
+				const auto row_place = delta_store(
+					outer_increment,
+					TermOperation::Add,
+					1
+				);
+				if (!row_place || !sole_predecessor_is(outer_increment, inner_exit))
+					continue;
+				const BlockId outer_header = jump_target(outer_increment);
+				if (!outer_header)
+					continue;
+				const VerificationTerminator& outer_terminator =
+					function.blocks[outer_header.value].terminator;
+				const Term* outer_condition = m_terms.Get(term(outer_terminator.value));
+				const TermId row = m_terms.Place(function.id, *row_place);
+				if (outer_terminator.kind != VerificationTerminatorKind::Branch
+				    || !outer_condition || outer_condition->operation != TermOperation::Less
+				    || outer_condition->left != row
+				    || branch_target(outer_header, VerificationEdgeKind::True) != outer_body
+				    || !sole_predecessor_is(outer_body, outer_header))
+					continue;
+				const BlockId preheader = other_of_two_predecessors(
+					outer_header,
+					outer_increment
+				);
+				const TermId zero = m_terms.Intern(
+					Term{
+						TermOperation::Constant,
+						InvalidTerm,
+						InvalidTerm,
+						function.places[row_place->value].type,
+						function.id,
+						PlaceId::Invalid(),
+						0,
+						false,
+					}
+				);
+				if (!preheader || jump_target(preheader) != outer_header
+				    || block_is_cyclic(preheader)
+				    || !block_has_store(preheader, *row_place, zero))
+					continue;
+				std::size_t row_writes = 0;
+				std::size_t cursor_writes = 0;
+				for (const VerificationEffect& effect: function.effects)
+					if (effect.kind == VerificationEffectKind::WritePlace)
+					{
+						row_writes += effect.place == *row_place ? 1 : 0;
+						cursor_writes += effect.place == *cursor_place ? 1 : 0;
+					}
+				// The induction count and the once-per-pass update theorem both rely
+				// on these being the only writes to the two recurrence cursors.
+				if (row_writes != 2 || cursor_writes != 2 || *row_place == *cursor_place)
+					continue;
+
+				if (!InRange(high.region, function.regions.size())
+				    || function.regions[high.region.value].kind
+				           != VerificationRegionKind::Automatic
+				    || !InRange(high.place, function.places.size())
+				    || function.places[high.place.value].kind
+				           != VerificationPlaceKind::Aggregate)
+					continue;
+				TermId column_limit = InvalidTerm;
+				for (const VerificationInstruction& instruction: function.instructions)
+				{
+					if (instruction.operation != VerificationOperation::AllocateAutomatic
+					    || instruction.place != high.place || instruction.region != high.region
+					    || instruction.operand_count != 1)
+						continue;
+					const Term* extent = m_terms.Get(term(operand(instruction, 0)));
+					if (!extent || extent->operation != TermOperation::Add || extent->is_wrapping)
+						continue;
+					if (constant_is(extent->right, 1))
+						column_limit = extent->left;
+					else if (constant_is(extent->left, 1))
+						column_limit = extent->right;
+				}
+				const VerificationType* element_type = Type(addition.type);
+				const VerificationType* cursor_type = Type(
+					function.places[cursor_place->value].type
+				);
+				const VerificationType* row_type = Type(function.places[row_place->value].type);
+				if (!element_type || element_type->kind != VerificationTypeKind::Integer
+				    || element_type->is_signed || element_type->bit_width > 64
+				    || !cursor_type || cursor_type->kind != VerificationTypeKind::Integer
+				    || cursor_type->is_signed || !row_type
+				    || row_type->kind != VerificationTypeKind::Integer || row_type->is_signed)
+					continue;
+
+				const VerificationInstruction* seed_store = nullptr;
+				bool competing_write = false;
+				for (const VerificationInstruction& instruction: function.instructions)
+				{
+					for (std::uint32_t effect_index = instruction.first_effect;
+					     effect_index < instruction.first_effect + instruction.effect_count;
+					     ++effect_index)
+					{
+						if (effect_index >= function.effects.size())
+						{
+							competing_write = true;
+							break;
+						}
+						const VerificationEffect& effect = function.effects[effect_index];
+						if (effect.kind == VerificationEffectKind::UnknownWrite)
+						{
+							competing_write = true;
+							break;
+						}
+						if (effect.region != high.region
+						    || (effect.kind != VerificationEffectKind::WriteRegion
+						        && effect.kind != VerificationEffectKind::WritePlace))
+							continue;
+						if (&instruction == update_store
+						    || (instruction.operation == VerificationOperation::AllocateAutomatic
+						        && instruction.place == high.place))
+							continue;
+						if (instruction.operation == VerificationOperation::Store
+						    && instruction.operand_count == 2 && instruction.block == preheader)
+						{
+							auto target = indexed_value(operand(instruction, 0));
+							if (target && target->place == high.place
+							    && target->region == high.region && constant_is(target->index, 0)
+							    && constant_is(term(operand(instruction, 1)), 1) && !seed_store)
+							{
+								seed_store = &instruction;
+								continue;
+							}
+						}
+						competing_write = true;
+						break;
+					}
+					if (competing_write)
+						break;
+				}
+				if (competing_write || !seed_store)
+					continue;
+
+				if (summary.count >= PascalFunctionSummary::Capacity)
+				{
+					++m_result.statistics.pascal_summary_budget_fallbacks;
+					break;
+				}
+				envelopes[summary.count++] = PascalEnvelope{
+					addition.result,
+					column_limit,
+					outer_condition->right,
+					addition.type,
+				};
+			}
+			summary.first = static_cast<std::uint32_t>(m_pascal_envelopes.size());
+			for (std::size_t index = 0; index < summary.count; ++index)
+				m_pascal_envelopes.push_back(envelopes[index]);
+			m_result.statistics.pascal_summaries_recognized += summary.count;
+			return summary;
+		}
+
+		const PascalFunctionSummary& IRProver::GetPascalSummary(
+			const VerificationFunction& function
+		)
+		{
+			static const PascalFunctionSummary empty = []
+			{
+				PascalFunctionSummary value;
+				value.computed = true;
+				return value;
+			}();
+			if (!InRange(function.id, m_pascal_summaries.size()))
+				return empty;
+			PascalFunctionSummary& summary = m_pascal_summaries[function.id.value];
+			if (!summary.computed)
+				summary = BuildPascalSummary(function);
+			return summary;
+		}
+
+		std::optional<std::uint64_t> IRProver::ProvePascalAddition(
+			const VerificationFunction&    function,
+			const VerificationInstruction& instruction,
+			const Facts&                   facts
+		)
+		{
+			const PascalFunctionSummary& summary = GetPascalSummary(function);
+			for (std::size_t index = 0; index < summary.count; ++index)
+			{
+				const std::size_t envelope_index = summary.first + index;
+				if (envelope_index >= m_pascal_envelopes.size())
+					return std::nullopt;
+				const PascalEnvelope& envelope = m_pascal_envelopes[envelope_index];
+				if (envelope.addition != instruction.result)
+					continue;
+				const VerificationType* type = Type(envelope.element_type);
+				const Interval row_limit = EvaluateTerm(envelope.outer_limit, facts);
+				if (!type || !row_limit.known)
+					return std::nullopt;
+				if (const auto central = PascalEnvelopeBound(row_limit.upper, type->bit_width))
+					return central;
+				if (envelope.column_limit == InvalidTerm)
+					return std::nullopt;
+				for (TermId condition: facts.intervals.Keys())
+				{
+					const Interval* truth = facts.intervals.Get(condition);
+					const Term* predicate = m_terms.Get(condition);
+					if (!truth || !truth->known || truth->lower != 1 || truth->upper != 1
+					    || !predicate || predicate->operation != TermOperation::BinomialFits
+					    || predicate->left != envelope.outer_limit)
+						continue;
+					const Term* arguments = m_terms.Get(predicate->right);
+					if (!arguments || arguments->operation != TermOperation::Choice)
+						continue;
+					const TermId selected = arguments->left;
+					const Interval limit = EvaluateTerm(arguments->right, facts);
+					const Term* outer = m_terms.Get(envelope.outer_limit);
+					if (!limit.known || limit.lower != limit.upper
+					    || limit.upper > UnsignedMaximum(type->bit_width)
+					    || !outer
+					    || !ProvesTermLessEqual(selected, envelope.outer_limit, facts))
+						continue;
+					const TermId complement = m_terms.Intern(
+						Term{
+							TermOperation::Subtract,
+							envelope.outer_limit,
+							selected,
+							outer->type,
+							function.id,
+							PlaceId::Invalid(),
+							0,
+							false,
+						}
+					);
+					if (ProvesTermLessEqual(envelope.column_limit, selected, facts)
+					    && ProvesTermLessEqual(envelope.column_limit, complement, facts))
+						return limit.upper;
+				}
+				return std::nullopt;
+			}
+			return std::nullopt;
 		}
 
 		void IRProver::ProcessInstruction(
@@ -5693,15 +6385,26 @@ namespace Rhenium
 				// Shift-count definedness has its own, more useful obligation.  As
 				// with the original prover, avoid a cascading overflow diagnostic
 				// until that prerequisite is known.
-				const bool proved = !shift_defined
-				                 || (type
-				                     && (relational_subtraction || relational_successor
-				                         || NonnegativeBinaryResultFits(
+				bool proved = !shift_defined
+				           || (type
+				               && (relational_subtraction || relational_successor
+				                   || NonnegativeBinaryResultFits(
 											 instruction.operation,
 											 *type,
 											 EvaluateTerm(left_term, facts),
 											 amount
-										 )));
+										  )));
+				std::optional<std::uint64_t> pascal_bound;
+				if (!proved && instruction.operation == VerificationOperation::CheckedAdd)
+				{
+					pascal_bound = ProvePascalAddition(function, instruction, facts);
+					proved = pascal_bound.has_value();
+					if (pascal_bound && instruction.result)
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							Interval{true, 0, *pascal_bound}
+						);
+				}
 				if (proved && relational_successor && instruction.result)
 				{
 					const TermId result = m_terms.ForValue(function.id, instruction.result);
@@ -5719,6 +6422,8 @@ namespace Rhenium
 				}
 				if (emit)
 				{
+					if (pascal_bound)
+						++m_result.statistics.pascal_obligations_proved;
 					auto describe = [](const Interval& interval)
 					{
 						if (!interval.known)
@@ -6013,6 +6718,18 @@ namespace Rhenium
 						"add a `requires` clause, a terminating branch, or a loop invariant that proves "
 						"the index is below `.len`"
 					);
+				if (instruction.result && instruction.region)
+				{
+					const Interval* region_value =
+						facts.region_intervals.Get(instruction.region.value);
+					const VerificationType* element_type = Type(instruction.type);
+					if (region_value && region_value->known && element_type
+					    && DeclaredInterval(*element_type).known)
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							*region_value
+						);
+				}
 			}
 			if (instruction.operation == VerificationOperation::Phi && instruction.result)
 			{
@@ -6038,6 +6755,11 @@ namespace Rhenium
 				if (value.known)
 					facts.length_intervals.Set(place, value);
 				facts.length_sources.Set(place, extent);
+				if (instruction.region)
+				{
+					facts.region_intervals.Set(instruction.region.value, Interval::Exact(0));
+					++m_result.statistics.region_range_updates;
+				}
 				const Term* extent_term = m_terms.Get(extent);
 				if (extent_term && extent_term->operation == TermOperation::Add)
 				{
@@ -6076,6 +6798,28 @@ namespace Rhenium
 						"cannot establish that runtime array allocation size fits usize",
 						"bound the extent so extent * element storage size is at most usize.max"
 					);
+			}
+			if (instruction.operation == VerificationOperation::Store && instruction.region)
+			{
+				const TermId region = instruction.region.value;
+				if (instruction.operand_count == 2)
+				{
+					const TermId source = OperandTerm(function, instruction, 1);
+					const Interval value = EvaluateTerm(source, facts);
+					const Interval* previous = facts.region_intervals.Get(region);
+					if (previous && previous->known && value.known)
+					{
+						facts.region_intervals.Set(region, JoinIntervals(*previous, value));
+						++m_result.statistics.region_range_updates;
+					}
+					else
+						facts.region_intervals.Erase(region);
+				}
+				else if (instruction.operand_count == 1
+				         && InRange(instruction.place, function.places.size())
+				         && function.places[instruction.place.value].kind
+				                == VerificationPlaceKind::Aggregate)
+					facts.region_intervals.Erase(region);
 			}
 			if (instruction.operation == VerificationOperation::Store && instruction.place
 			    && instruction.operand_count == 1)

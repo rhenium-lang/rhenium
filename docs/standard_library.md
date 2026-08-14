@@ -1,4 +1,24 @@
-# Hosted standard I/O
+# Standard prelude and hosted I/O
+
+## Specification-only functions
+
+The prelude reserves this compile-time-only predicate:
+
+```rhenium
+bool binomial_fits(uN row, uN column, uN limit);
+```
+
+Here `uN` means one common concrete unsigned integer type through 64 bits, not
+a literal source type named `uN`. The predicate is true exactly when the
+mathematical binomial coefficient is no greater than `limit`, and false when
+`column > row`. It is legal only inside `requires`, emits no function or
+runtime work, and is represented as a formal VerificationIR operation rather
+than a call recognized by source text.
+Constant call sites are decided exactly with bounded two-word compiler
+arithmetic; oversized coefficients fail the predicate without constructing a
+large heap integer.
+
+## Hosted byte output
 
 Rhenium's first standard-library surface is intentionally byte-oriented. The
 following functions are predeclared; source files call them without an
@@ -58,7 +78,8 @@ can use the same integer conversion machinery with its format parameters, and
 the generic path already provides the required binary128 shape. This remains a
 documented next step rather than unused runtime code in the compiler today.
 
-The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and the host
-symbol `write` are reserved at top level. The automatic-storage lowering also
+The identifiers `binomial_fits`, `print`, `eprint`, `write_stdout`,
+`write_stderr`, and the host symbol `write` are reserved at top level. The
+automatic-storage lowering also
 reserves its host ABI symbols `calloc`, `free`, and `abort`; source cannot
 shadow an allocator or cleanup target selected by code generation.

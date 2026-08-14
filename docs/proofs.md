@@ -322,6 +322,7 @@ The executable regression also covers the complete dynamic-programming loop:
 ```rhenium
 u32 choose(u32 n, u32 k)
 requires k <= n
+requires binomial_fits(n, k, u32.max)
 {
     var u32 selected = min(k, n - k);
     var u32[selected + 1] values;
@@ -329,7 +330,7 @@ requires k <= n
     for (var u32 row = 0; row < n; row += 1) {
         var u32 column = min(row + 1, selected);
         for (; column > 0; column -= 1) {
-            wrapping { values[column] += values[column - 1]; }
+            values[column] += values[column - 1];
         }
     }
     return values[selected];
@@ -337,8 +338,16 @@ requires k <= n
 ```
 
 `row < n` proves both `row + 1` and the iteration increment; the inner
-condition proves the wrapping subtraction is mathematically exact for its
-index use. Only the binomial-value addition is intentionally modulo `u32`.
+condition proves the subtraction is exact for its index use. The region
+prover recognizes the name-independent descending adjacent-sum recurrence.
+Zero initialization and the single seed make every intermediate no larger
+than the corresponding full Pascal row. The specification predicate and the
+inferred `selected <= k` and `selected <= n - k` facts then prove every checked
+addition. This permits safe off-center calls such as `choose(100, 2)`, while
+rejecting `choose(35, 17)`. A simpler all-column API can instead state
+`requires n <= 34`: `binomial(34, 17)` fits `u32`, whereas row 35's central
+coefficient does not. Neither form emits a runtime overflow branch or modulo
+semantics.
 
 ## Loops
 

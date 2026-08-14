@@ -9,6 +9,7 @@ u32 min(u32 a, u32 b) {
 
 u32 n_choose_k(u32 n, u32 k)
 requires k <= n
+requires binomial_fits(n, k, u32.max)
 {
     var u32 selected = min(k, n - k);
     var u32[selected + 1] dp;
@@ -16,11 +17,7 @@ requires k <= n
     for (var u32 row = 0; row < n; row += 1) {
         var u32 column = min(row + 1, selected);
         for (; column > 0; column -= 1) {
-            // The prover does not yet carry quantified facts about array
-            // contents, so this addition explicitly has modulo-u32 semantics.
-            wrapping {
-                dp[column] += dp[column - 1];
-            }
+            dp[column] += dp[column - 1];
         }
     }
     return dp[selected];

@@ -25,6 +25,24 @@ namespace Rhenium
 			return id.IsValid() && id.value < size;
 		}
 
+		bool OriginHasKind(
+			const VerificationModule& module,
+			OriginId                 origin,
+			OriginKind               kind
+		)
+		{
+			for (std::size_t depth = 0;
+			     depth < module.origins.size() && InRange(origin, module.origins.size());
+			     ++depth)
+			{
+				const VerificationOrigin& current = module.origins[origin.value];
+				if (current.kind == kind)
+					return true;
+				origin = current.parent;
+			}
+			return false;
+		}
+
 		// Lowering maps are append-only and short-lived.  A flat open-addressed
 		// table keeps their storage contiguous and performs one allocation per
 		// growth instead of one allocation for every declaration, symbol, or label.
@@ -238,6 +256,7 @@ namespace Rhenium
 				case VerificationOperation::LessEqual: return "less_equal";
 				case VerificationOperation::Greater: return "greater";
 				case VerificationOperation::GreaterEqual: return "greater_equal";
+				case VerificationOperation::BinomialFits: return "spec.binomial_fits";
 				case VerificationOperation::Call: return "call";
 				case VerificationOperation::Phi: return "phi";
 				case VerificationOperation::Assume: return "assume";
@@ -1566,6 +1585,24 @@ namespace Rhenium
 				case Expr::Kind::Call:
 					{
 						if (expression.first && expression.first->kind == Expr::Kind::Name
+						    && IsSpecificationFunction(expression.first->text))
+						{
+							std::array<ValueId, 3> arguments{};
+							const std::size_t count = std::min(
+								expression.arguments.size(),
+								arguments.size()
+							);
+							for (std::size_t index = 0; index < count; ++index)
+								arguments[index] = LowerExpression(*expression.arguments[index], origin);
+							return EmitValue(
+								VerificationOperation::BinomialFits,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								count
+							);
+						}
+						if (expression.first && expression.first->kind == Expr::Kind::Name
 						    && IsHostedIOFunction(expression.first->text))
 						{
 							std::vector<ValueId> arguments;
@@ -2780,6 +2817,43 @@ namespace Rhenium
 						issue(instruction.origin, "call has neither a callee function nor a hosted name");
 					if (instruction.callee && !InRange(instruction.callee, module.functions.size()))
 						issue(instruction.origin, "call has an invalid callee function ID");
+				}
+				if (instruction.operation == VerificationOperation::BinomialFits)
+				{
+					if (instruction.operand_count != 3)
+						issue(instruction.origin, "binomial-fit specification must have three operands");
+					if (!OriginHasKind(module, instruction.origin, OriginKind::Contract))
+						issue(instruction.origin, "binomial-fit operation occurs outside a contract");
+					const VerificationType* result_type = InRange(instruction.type, module.types.size())
+					                                    ? &module.types[instruction.type.value]
+					                                    : nullptr;
+					VerificationTypeId argument_type;
+					bool valid_arguments = instruction.operand_count == 3
+					                    && instruction.first_operand <= function.operands.size()
+					                    && instruction.operand_count
+					                           <= function.operands.size() - instruction.first_operand;
+					for (std::uint32_t index = 0; valid_arguments && index < 3; ++index)
+					{
+						const ValueId value = function.operands[instruction.first_operand + index];
+						if (!InRange(value, function.values.size()))
+						{
+							valid_arguments = false;
+							break;
+						}
+						const VerificationTypeId type = function.values[value.value].type;
+						if (index == 0)
+							argument_type = type;
+						else
+							valid_arguments = type == argument_type;
+					}
+					const VerificationType* argument = InRange(argument_type, module.types.size())
+					                                 ? &module.types[argument_type.value]
+					                                 : nullptr;
+					if (!result_type || result_type->kind != VerificationTypeKind::Bool
+					    || !valid_arguments || !argument
+					    || argument->kind != VerificationTypeKind::Integer
+					    || argument->is_signed || argument->bit_width > 64)
+						issue(instruction.origin, "binomial-fit specification has invalid types");
 				}
 				if (IsCheckedOperation(instruction.operation) && instruction.in_wrapping)
 					issue(instruction.origin, "checked arithmetic operation is marked as wrapping");

@@ -613,6 +613,52 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
+	TEST(RheniumCompiler, ErasesBinomialSpecificationsAfterProvingPascalUpdates)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name  = "pascal_proof.rhn";
+		options.output_path = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+u32 lower(u32 left, u32 right) {
+    if (left < right) { return left; }
+    return right;
+}
+
+u32 coefficient(u32 count, u32 choice)
+requires choice <= count
+requires binomial_fits(count, choice, u32.max)
+{
+    var u32 selected = lower(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = lower(row + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected];
+}
+
+i32 main() {
+    return coefficient(10, 3) == 120 ? 0 : 1;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(result.llvm_ir.find("binomial_fits"), std::string::npos);
+		EXPECT_EQ(result.llvm_ir.find("llvm.uadd.with.overflow"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("add nuw i32"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
+
 	TEST(RheniumCompiler, EmitsAnAArch64ObjectWithoutUsingTheHostTargetInitializer)
 	{
 		const std::string object = TemporaryPath();

@@ -615,6 +615,335 @@ u8 select_masked(u8 value) {
 		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
 	}
 
+	TEST(RheniumVerificationProver, PropagatesOneSharedRangeForAutomaticArrayRegions)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u8 bounded(bool alternate, u8 index)
+requires index < 4
+{
+    var u8[4] values;
+    values[0] = 7;
+    if (alternate) {
+        values[1] = 9;
+    } else {
+        values[2] = 8;
+    }
+    return values[index] + 246;
+}
+
+u8 runtime_zero(usize count)
+requires count > 0
+requires count <= usize.max / 4
+{
+    var u32[count] values;
+    return u8(values[0] + 255);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
+		EXPECT_GT(proved.proof.statistics.region_range_updates, 0u);
+	}
+
+	TEST(RheniumVerificationProver, InvalidatesSharedArrayRangesAcrossWritingCalls)
+	{
+		ProvedSource proved = Prove(R"rhn(
+void replace_first(u8[] values)
+requires values.len > 0
+{
+    values[0] = 255;
+}
+
+u8 changed(u8 index)
+requires index < 4
+{
+    var u8[4] values;
+    values[0] = 1;
+    replace_first(values);
+    return values[index] + 1;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
+	}
+
+	TEST(RheniumVerificationProver, ProvesCanonicalPascalArrayRecurrenceUnderCentralBound)
+	{
+		ProvedSource proved = Prove(R"rhn(
+u32 smaller(u32 left, u32 right) {
+    if (left < right) { return left; }
+    return right;
+}
+
+u32 coefficient(u32 item_count, u32 selected_count)
+requires selected_count <= item_count
+requires item_count <= 34
+{
+    var u32 selected = smaller(selected_count, item_count - selected_count);
+    var u32[selected + 1] coefficients;
+    coefficients[0] = 1;
+    for (var u32 completed = 0; completed < item_count; completed += 1) {
+        var u32 cursor = smaller(completed + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            coefficients[cursor] += coefficients[cursor - 1];
+        }
+    }
+    return coefficients[selected];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete)
+			<< ProofMessages(proved) << DumpVerificationIR(proved.verification.module);
+		EXPECT_EQ(proved.proof.statistics.pascal_summaries_recognized, 1u);
+		EXPECT_EQ(proved.proof.statistics.pascal_obligations_proved, 1u);
+	}
+
+	TEST(RheniumVerificationProver, RejectsUnboundedOrNoncanonicalPascalUpdates)
+	{
+		const std::string helper = R"rhn(
+u32 smaller(u32 left, u32 right) {
+    if (left < right) { return left; }
+    return right;
+}
+)rhn";
+		ProvedSource excessive = Prove(helper + R"rhn(
+u32 excessive(u32 count, u32 choice)
+requires choice <= count
+requires count <= 35
+{
+    var u32 selected = smaller(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = smaller(row + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(excessive.semantics.diagnostics));
+		EXPECT_FALSE(excessive.proof.complete);
+		EXPECT_TRUE(HasProofMessage(excessive.proof, "does not overflow"));
+		EXPECT_FALSE(HasProofMessage(excessive.proof, "allocation size fits usize"));
+		EXPECT_EQ(excessive.proof.statistics.pascal_summaries_recognized, 1u);
+		EXPECT_EQ(excessive.proof.statistics.pascal_obligations_proved, 0u);
+
+		ProvedSource competing = Prove(helper + R"rhn(
+u32 competing(u32 count, u32 choice)
+requires choice <= count
+requires count <= 34
+{
+    var u32 selected = smaller(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    values[0] = 2;
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = smaller(row + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(competing.semantics.diagnostics));
+		EXPECT_FALSE(competing.proof.complete);
+		EXPECT_TRUE(HasProofMessage(competing.proof, "does not overflow"));
+		EXPECT_EQ(competing.proof.statistics.pascal_summaries_recognized, 0u);
+
+		ProvedSource stride = Prove(helper + R"rhn(
+u32 stride(u32 count, u32 choice)
+requires choice <= count
+requires count <= 34
+{
+    var u32 selected = smaller(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = smaller(row + 1, selected);
+        for (; cursor > 1; cursor -= 2) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(stride.semantics.diagnostics));
+		EXPECT_FALSE(stride.proof.complete);
+		EXPECT_TRUE(HasProofMessage(stride.proof, "does not overflow"));
+		EXPECT_EQ(stride.proof.statistics.pascal_summaries_recognized, 0u);
+
+		ProvedSource mutated_row = Prove(helper + R"rhn(
+u32 mutated_row(u32 count, u32 choice)
+requires choice <= count
+requires count <= 34
+{
+    var u32 selected = smaller(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    for (var u32 row = 0; row < count; row += 1) {
+        row = row;
+        var u32 cursor = smaller(row + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(mutated_row.semantics.diagnostics));
+		EXPECT_FALSE(mutated_row.proof.complete);
+		EXPECT_TRUE(HasProofMessage(mutated_row.proof, "does not overflow"));
+		EXPECT_EQ(mutated_row.proof.statistics.pascal_summaries_recognized, 0u);
+
+		ProvedSource repeated = Prove(helper + R"rhn(
+u32 repeated(u32 count, u32 choice, u32 passes)
+requires choice <= count
+requires count <= 34
+{
+    var u32 selected = smaller(choice, count - choice);
+    var u32[selected + 1] values;
+    for (var u32 pass = 0; pass < passes; pass += 1) {
+        values[0] = 1;
+        for (var u32 row = 0; row < count; row += 1) {
+            var u32 cursor = smaller(row + 1, selected);
+            for (; cursor > 0; cursor -= 1) {
+                values[cursor] += values[cursor - 1];
+            }
+        }
+    }
+    return values[selected];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(repeated.semantics.diagnostics));
+		EXPECT_FALSE(repeated.proof.complete);
+		EXPECT_TRUE(HasProofMessage(repeated.proof, "does not overflow"));
+		EXPECT_EQ(repeated.proof.statistics.pascal_summaries_recognized, 0u);
+
+		ProvedSource borrowed = Prove(helper + R"rhn(
+u32 borrowed(u32 count, u32 choice, u32[] values)
+requires choice <= count
+requires usize(choice) < values.len
+requires binomial_fits(count, choice, u32.max)
+{
+    values[0] = 1;
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = smaller(row + 1, choice);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[choice];
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(borrowed.semantics.diagnostics));
+		EXPECT_FALSE(borrowed.proof.complete);
+		EXPECT_TRUE(HasProofMessage(borrowed.proof, "does not overflow"));
+		EXPECT_EQ(borrowed.proof.statistics.pascal_summaries_recognized, 0u);
+	}
+
+	TEST(RheniumVerificationProver, UsesSpecificationBinomialFitsForOffCenterPairs)
+	{
+		const std::string declaration = R"rhn(
+u32 lower(u32 left, u32 right) {
+    if (left < right) { return left; }
+    return right;
+}
+
+u32 coefficient(u32 count, u32 choice)
+requires choice <= count
+requires binomial_fits(count, choice, u32.max)
+{
+    var u32 selected = lower(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = lower(row + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected];
+}
+)rhn";
+		ProvedSource accepted = Prove(
+			declaration + "u32 caller() { return coefficient(92682, 2); }\n"
+		);
+		ASSERT_FALSE(HasErrors(accepted.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.proof.supported);
+		EXPECT_TRUE(accepted.proof.complete)
+			<< ProofMessages(accepted) << DumpVerificationIR(accepted.verification.module);
+		EXPECT_EQ(accepted.proof.statistics.pascal_summaries_recognized, 1u);
+		EXPECT_EQ(accepted.proof.statistics.pascal_obligations_proved, 1u);
+
+		ProvedSource rejected = Prove(
+			declaration + "u32 caller() { return coefficient(92683, 2); }\n"
+		);
+		ASSERT_FALSE(HasErrors(rejected.semantics.diagnostics));
+		EXPECT_FALSE(rejected.proof.complete);
+		EXPECT_TRUE(HasProofMessage(rejected.proof, "cannot establish contract"));
+
+		ProvedSource outside_domain = Prove(R"rhn(
+u32 declared(u32 count, u32 choice)
+requires binomial_fits(count, choice, u32.max)
+{
+    return 0;
+}
+
+u32 caller() { return declared(2, 3); }
+)rhn");
+		ASSERT_FALSE(HasErrors(outside_domain.semantics.diagnostics));
+		EXPECT_FALSE(outside_domain.proof.complete);
+		EXPECT_TRUE(HasProofMessage(outside_domain.proof, "cannot establish contract"));
+	}
+
+	TEST(RheniumVerificationProver, PascalSummaryBudgetFailsClosed)
+	{
+		std::string source = R"rhn(
+u32 smaller(u32 left, u32 right) {
+    if (left < right) { return left; }
+    return right;
+}
+
+u32 oversized_proof(u32 count, u32 choice)
+requires choice <= count
+requires count <= 34
+{
+    var u32 selected = smaller(choice, count - choice);
+    var u32[selected + 1] values;
+    values[0] = 1;
+    var u32 padding = 0;
+)rhn";
+		for (std::size_t index = 0; index < 520; ++index)
+			source += "    padding = 0;\n";
+		source += R"rhn(
+    for (var u32 row = 0; row < count; row += 1) {
+        var u32 cursor = smaller(row + 1, selected);
+        for (; cursor > 0; cursor -= 1) {
+            values[cursor] += values[cursor - 1];
+        }
+    }
+    return values[selected] + padding;
+}
+)rhn";
+		ProvedSource proved = Prove(source);
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_FALSE(proved.proof.complete);
+		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
+		EXPECT_EQ(proved.proof.statistics.pascal_summaries_recognized, 0u);
+		EXPECT_GT(proved.proof.statistics.pascal_summary_budget_fallbacks, 0u);
+	}
+
 	TEST(RheniumVerificationProver, PreservesCongruencesAcrossLoopRecurrences)
 	{
 		ProvedSource proved = Prove(R"rhn(

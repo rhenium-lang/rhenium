@@ -8,6 +8,12 @@ running in a relaxed example mode. Focused semantic tests cover explicit loop
 invariants; examples do not add proof annotations merely to satisfy a feature
 quota.
 
+The integer examples normally leave literals unsuffixed when a declaration,
+argument, return type, or concrete operand determines the exact width. The
+Gregorian, `n_choose_k`, Fibonacci, and GCD programs are integration coverage
+for this contextual typing. Suffixes remain where they communicate independent
+width intent rather than merely repeating an already-known type.
+
 | Program | Demonstrates | Expected exit |
 | --- | --- | ---: |
 | `gcd.rhn` | Euclidean algorithm, mutable locals, remainder | 6 |
@@ -62,9 +68,9 @@ useful targets for later relational work:
 - The usual branchless `(14 - month) / 12` adjustment gives a result correlated
   with `month`, but the prover does not preserve that quotient correlation. It
   consequently cannot prove the later shifted-month subtraction.
-- Naming `month > 2u8` as a local `bool` and selecting on that name currently
+- Naming `month > 2` as a local `bool` and selecting on that name currently
   loses the comparison fact in the conditional arms. Repeating the predicate
-  in the two actual value selections retains the fact and proves `month - 3u64`
+  in the two actual value selections retains the fact and proves `month - 3`
   without an auxiliary statement branch.
 - The textbook term `year / 4 - year / 100 + year / 400` is safe, but the
   current fact domain does not order quotients that share a numerator. The era

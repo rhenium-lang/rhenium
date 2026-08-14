@@ -31,6 +31,51 @@ namespace
 		);
 	}
 
+	TEST(RheniumDiagnostic, UnderlinesAnUnrepresentableContextualLiteral)
+	{
+		const std::string source = R"rhn(u8 value() {
+    return 256;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+		EXPECT_EQ(
+			FormatDiagnostic(semantics.diagnostics.front(), "literal.rhn", source),
+			R"diag(literal.rhn:2:12: error[type]: integer literal `256` does not fit u8
+ 2 |     return 256;
+   |            ^~~)diag"
+		);
+	}
+
+	TEST(RheniumDiagnostic, ExplainsAnIntegerExpressionWithoutATypeContext)
+	{
+		const std::string source = R"rhn(void ambiguous() {
+    1 + 2;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_EQ(semantics.diagnostics.size(), 1u);
+		const std::string rendered =
+			FormatDiagnostic(semantics.diagnostics.front(), "ambiguous.rhn", source);
+		EXPECT_NE(
+			rendered.find(
+				"ambiguous.rhn:2:5: error[type]: cannot infer a concrete type for ideal integer "
+				"expression"
+			),
+			std::string::npos
+		);
+		EXPECT_NE(rendered.find(" 2 |     1 + 2;"), std::string::npos);
+		EXPECT_NE(rendered.find("   |     ^~~~~"), std::string::npos);
+		EXPECT_NE(
+			rendered.find("an expression statement provides no integer type"),
+			std::string::npos
+		);
+	}
+
 	TEST(RheniumDiagnostic, PlacesACaretAtEndOfFileForMissingSyntax)
 	{
 		const std::string source = R"rhn(i32 main() {

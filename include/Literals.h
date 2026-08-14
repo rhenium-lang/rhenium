@@ -10,8 +10,9 @@ namespace Rhenium
 {
 	struct ParsedIntegerLiteral
 	{
-		bool          valid = false;
-		std::uint64_t value = 0;
+		bool          valid          = false;
+		std::uint64_t value          = 0;
+		std::size_t   numeric_length = 0;
 		std::string   suffix;
 		std::string   error;
 	};

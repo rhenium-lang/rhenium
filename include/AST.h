@@ -63,6 +63,9 @@ namespace Rhenium
 		Kind                               kind = Kind::Integer;
 		SourceSpan                         span;
 		std::string                        text;
+		std::uint64_t                      integer_value         = 0;
+		std::uint32_t                      integer_suffix_offset = 0;
+		bool                               integer_literal_valid = false;
 		bool                               bool_value = false;
 		std::unique_ptr<Expr>              first;
 		std::unique_ptr<Expr>              second;
@@ -74,6 +77,13 @@ namespace Rhenium
 			: kind(kind)
 			, span(span)
 		{}
+
+		std::string_view IntegerSuffix() const
+		{
+			return kind == Kind::Integer && integer_suffix_offset <= text.size()
+			         ? std::string_view(text).substr(integer_suffix_offset)
+			         : std::string_view{};
+		}
 	};
 
 	struct Stmt

@@ -9,15 +9,15 @@ u32 min(u32 a, u32 b) {
 
 u32 n_choose_k(u32 n, u32 k) requires k <= n {
     var u32 selected = min(k, n - k);
-    var u32[selected + 1u32] dp;
-    dp[0u32] = 1u32;
-    for (var u32 row = 0u32; row < n; row += 1u32) {
-        var u32 column = min(row + 1u32, selected);
-        for (; column > 0u32; column -= 1u32) {
+    var u32[selected + 1] dp;
+    dp[0] = 1;
+    for (var u32 row = 0; row < n; row += 1) {
+        var u32 column = min(row + 1, selected);
+        for (; column > 0; column -= 1) {
             // The prover does not yet carry quantified facts about array
             // contents, so this addition explicitly has modulo-u32 semantics.
             wrapping {
-                dp[column] += dp[column - 1u32];
+                dp[column] += dp[column - 1];
             }
         }
     }
@@ -25,5 +25,5 @@ u32 n_choose_k(u32 n, u32 k) requires k <= n {
 }
 
 i32 main() {
-    return n_choose_k(10u32, 3u32) == 120u32 ? 0i32 : 1i32;
+    return n_choose_k(10, 3) == 120 ? 0 : 1;
 }

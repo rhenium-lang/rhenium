@@ -29,6 +29,28 @@ namespace
 		EXPECT_TRUE(parsed.result.module->declarations.empty());
 	}
 
+	TEST(RheniumParser, StoresDecodedIntegerMagnitudeAndSuffixBoundaryOnTheAst)
+	{
+		Parsed parsed = Parse(R"rhn(
+u32 suffixed() { return 4_294u32; }
+u32 ideal() { return 400; }
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Expr& suffixed =
+			*parsed.result.module->declarations[0]->function->body->statements[0]->expression;
+		EXPECT_TRUE(suffixed.integer_literal_valid);
+		EXPECT_EQ(suffixed.integer_value, 4294u);
+		EXPECT_EQ(suffixed.integer_suffix_offset, 5u);
+		EXPECT_EQ(suffixed.IntegerSuffix(), "u32");
+
+		const Expr& ideal =
+			*parsed.result.module->declarations[1]->function->body->statements[0]->expression;
+		EXPECT_TRUE(ideal.integer_literal_valid);
+		EXPECT_EQ(ideal.integer_value, 400u);
+		EXPECT_EQ(ideal.integer_suffix_offset, ideal.text.size());
+		EXPECT_TRUE(ideal.IntegerSuffix().empty());
+	}
+
 	TEST(RheniumParser, RecordsExactDeclarationAndBindingNameSpans)
 	{
 		const std::string source = R"rhn(enum Mode: u8 { first, second }

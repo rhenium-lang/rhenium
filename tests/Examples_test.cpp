@@ -168,18 +168,12 @@ namespace
 			const char* invalid_call;
 		};
 		const InvalidDate invalid_dates[] = {
-		    {"gregorian_to_julian_day(1u32, 1u8, 1u8)",
-		     "gregorian_to_julian_day(0u32, 1u8, 1u8)"},
-		    {"gregorian_to_julian_day(1970u32, 1u8, 1u8)",
-		     "gregorian_to_julian_day(1970u32, 0u8, 1u8)"},
-		    {"gregorian_to_julian_day(2000u32, 1u8, 1u8)",
-		     "gregorian_to_julian_day(2000u32, 13u8, 1u8)"},
-		    {"gregorian_to_julian_day(1582u32, 10u8, 15u8)",
-		     "gregorian_to_julian_day(1582u32, 10u8, 0u8)"},
-		    {"gregorian_to_julian_day(2024u32, 2u8, 29u8)",
-		     "gregorian_to_julian_day(2023u32, 2u8, 29u8)"},
-		    {"gregorian_to_julian_day(1900u32, 3u8, 1u8)",
-		     "gregorian_to_julian_day(1900u32, 4u8, 31u8)"},
+			{     "gregorian_to_julian_day(1, 1, 1)",     "gregorian_to_julian_day(0, 1, 1)"},
+			{  "gregorian_to_julian_day(1970, 1, 1)",  "gregorian_to_julian_day(1970, 0, 1)"},
+			{  "gregorian_to_julian_day(2000, 1, 1)", "gregorian_to_julian_day(2000, 13, 1)"},
+			{"gregorian_to_julian_day(1582, 10, 15)", "gregorian_to_julian_day(1582, 10, 0)"},
+			{ "gregorian_to_julian_day(2024, 2, 29)", "gregorian_to_julian_day(2023, 2, 29)"},
+			{  "gregorian_to_julian_day(1900, 3, 1)", "gregorian_to_julian_day(1900, 4, 31)"},
 		};
 
 		for (const InvalidDate& invalid: invalid_dates)

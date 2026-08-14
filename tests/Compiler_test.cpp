@@ -121,6 +121,34 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
+	TEST(RheniumCompiler, ContextualIntegerLiteralsCompileAndRunNatively)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "contextual-integers.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+bool is_gregorian_leap_year(u32 year) {
+    return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
+}
+
+i32 main() {
+    var u32 year = 2000;
+    var u32 total = (1 + 2) + (3 + 4);
+    return is_gregorian_leap_year(year) && total == 10 ? 0 : 1;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
+																	  << diagnostic.detail;
+		ASSERT_TRUE(result.linked_output_emitted);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
+
 	TEST(RheniumCompiler, LowersForwardAndBackwardGotoToNativeControlFlow)
 	{
 		const std::string output = TemporaryPath();

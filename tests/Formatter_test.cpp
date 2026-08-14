@@ -112,6 +112,23 @@ i32 main(){return combine(1i32,2i32,3i32,4i32);}
 		EXPECT_NE(formatted.find("(result > 0i32) ? ~result : +result"), std::string::npos);
 	}
 
+	TEST(RheniumFormatter, PreservesConciseUnsuffixedIntegerLiterals)
+	{
+		const std::string source =
+			R"rhn(bool leap(u32 year){return year%400==0||year%4==0&&year%100!=0;})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(
+			formatted.find("return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;"),
+			std::string::npos
+		);
+		EXPECT_EQ(formatted.find("400u32"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
 	TEST(RheniumFormatter, KeepsFloatingPointLiteralsAtomicAndIdempotent)
 	{
 		const std::string source =

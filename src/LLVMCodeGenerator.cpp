@@ -447,11 +447,8 @@ namespace Rhenium
 					return LLVM()
 					    .LLVMConstInt(LowerType(expected), constant_info->interval.lower, false);
 				if (expression.kind == Expr::Kind::Integer)
-					return LLVM().LLVMConstInt(
-						LowerType(expected),
-						ParseIntegerLiteral(expression.text).value,
-						false
-					);
+					return LLVM()
+					    .LLVMConstInt(LowerType(expected), expression.integer_value, false);
 				if (expression.kind == Expr::Kind::Bool)
 					return LLVM()
 					    .LLVMConstInt(LowerType(expected), expression.bool_value ? 1 : 0, false);
@@ -1349,12 +1346,16 @@ namespace Rhenium
 				switch (expression.kind)
 				{
 					case Expr::Kind::Integer:
-						result.value = LLVM().LLVMConstInt(
-							LowerType(result.type),
-							ParseIntegerLiteral(expression.text).value,
-							false
-						);
-						break;
+						{
+							const std::uint64_t value =
+								info && info->interval.known
+										&& info->interval.lower == info->interval.upper
+									? info->interval.lower
+									: expression.integer_value;
+							result.value =
+								LLVM().LLVMConstInt(LowerType(result.type), value, false);
+							break;
+						}
 					case Expr::Kind::Float:
 						result.value = EmitFloatConstant(expression, result.type);
 						break;
@@ -2043,7 +2044,10 @@ namespace Rhenium
 			{
 				Value               source  = EmitExpression(*expression.first->first);
 				const Expr&         range   = *expression.second;
-				const std::uint64_t begin   = ParseIntegerLiteral(range.first->text).value;
+				const ExpressionInfo* begin_info = m_semantics.Get(range.first.get());
+				const std::uint64_t   begin      = begin_info && begin_info->interval.known
+				                                     ? begin_info->interval.lower
+				                                     : range.first->integer_value;
 				LLVMValueRef        shifted = source.value;
 				if (begin != 0)
 					shifted = LLVM().LLVMBuildLShr(

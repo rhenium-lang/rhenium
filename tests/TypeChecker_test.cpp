@@ -49,6 +49,153 @@ u1 bit(bool flag) { return flag ? 1u1 : 0u1; }
 		EXPECT_TRUE(checked.model.type_checked);
 	}
 
+	TEST(RheniumTypeChecker, ContextuallyTypesIdealIntegerExpressionsRecursively)
+	{
+		Checked checked = TypeCheck(R"rhn(
+bool is_gregorian_leap_year(u32 year) {
+    return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
+}
+
+u32 identity(u32 value) { return value; }
+
+u32 nested() { return (1 + 2) + (3 + 4); }
+u32 nested_with_value(u32 value) { return value + (1 + 2); }
+u32 value_on_right(u32 value) { return (1 + 2) + value; }
+u32 argument() { return identity(1 + 2); }
+u32 converted() { return u32(1 + 2); }
+u32 selected(bool choose, u32 value) { return choose ? 1 : value; }
+i32 negative() { return -1; }
+
+void assignments(out u32 destination) {
+    destination = 1 + 2;
+    destination += 1;
+    destination <<= 1;
+}
+
+u8 first(const u8[] values) { return values[0]; }
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(checked.model.diagnostics));
+		ASSERT_TRUE(checked.model.type_checked);
+		for (const auto& [expression, information]: checked.model.expressions)
+		{
+			(void)expression;
+			EXPECT_NE(information.type.kind, Type::Kind::UntypedInteger);
+		}
+
+		const FunctionDecl& nested = *checked.parsed.module->declarations[2]->function;
+		const Expr*         sum    = nested.body->statements.front()->expression.get();
+		ASSERT_NE(sum, nullptr);
+		ASSERT_NE(sum->first, nullptr);
+		ASSERT_NE(sum->second, nullptr);
+		const Type u32_type = Type::Integer(32, false, "u32");
+		EXPECT_EQ(checked.model.Get(sum)->type, u32_type);
+		EXPECT_EQ(checked.model.Get(sum->first.get())->type, u32_type);
+		EXPECT_EQ(checked.model.Get(sum->second.get())->type, u32_type);
+		EXPECT_EQ(checked.model.Get(sum->first->first.get())->type, u32_type);
+		EXPECT_EQ(checked.model.Get(sum->first->second.get())->type, u32_type);
+
+		const FunctionDecl& first = *checked.parsed.module->declarations.back()->function;
+		const Expr*         index = first.body->statements.front()->expression->second.get();
+		ASSERT_NE(index, nullptr);
+		EXPECT_EQ(checked.model.Get(index)->type, Type::Integer(64, false, "usize"));
+	}
+
+	TEST(RheniumTypeChecker, RejectsAmbiguousOrUnrepresentableIdealIntegersWithoutPromotingValues)
+	{
+		Checked checked = TypeCheck(R"rhn(
+void ambiguous() { 1 + 2; }
+bool ambiguous_comparison() { return 1 < 2; }
+u8 too_large() { return 256; }
+u32 negative_unsigned() { return -1; }
+u8 outer_type_does_not_convert_operand(u16 value) { return value + 1; }
+u8 suffix_is_binding(u8 value) { return value + 1u16; }
+float64 untyped_integer_to_float() { return float64(1 + 2); }
+bool untyped_integer_to_bool() { return bool(1); }
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		EXPECT_TRUE(HasErrors(checked.model.diagnostics));
+		EXPECT_TRUE(
+			HasMessage(checked, "cannot infer a concrete type for ideal integer expression")
+		);
+		EXPECT_TRUE(HasMessage(checked, "ideal integer comparison operands"));
+		EXPECT_TRUE(HasMessage(checked, "literal `256` does not fit u8"));
+		EXPECT_TRUE(HasMessage(checked, "negative ideal integer expression"));
+		EXPECT_TRUE(HasMessage(checked, "expected u8, got u16"));
+		EXPECT_TRUE(HasMessage(checked, "same exact type"));
+		EXPECT_TRUE(
+			HasMessage(checked, "an explicit conversion to float64 provides no integer type")
+		);
+		EXPECT_TRUE(HasMessage(checked, "an explicit conversion to bool provides no integer type"));
+	}
+
+	TEST(RheniumTypeChecker, UsesUsizeForOtherwiseUntypedIntegerOnlyPositions)
+	{
+		Checked checked = TypeCheck(R"rhn(
+const u8[4] table = lut(default = 0) {
+    0..=3 => 0..=3;
+};
+
+u8 low_byte(u32 value) { return value.bits[0..8]; }
+
+void local_array() {
+    var u8[(1 + 2)] values;
+    values[0] = 1;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(checked.model.diagnostics));
+		const Type usize_type = Type::Integer(64, false, "usize");
+
+		const Expr& table = *checked.parsed.module->declarations[0]->global->value;
+		ASSERT_GE(table.arguments.size(), 2u);
+		const Expr& key_range = *table.arguments[0];
+		EXPECT_EQ(checked.model.Get(key_range.first.get())->type, usize_type);
+		EXPECT_EQ(checked.model.Get(key_range.second.get())->type, usize_type);
+
+		const Expr& extraction =
+			*checked.parsed.module->declarations[1]->function->body->statements[0]->expression;
+		const Expr& bit_range = *extraction.second;
+		EXPECT_EQ(checked.model.Get(bit_range.first.get())->type, usize_type);
+		EXPECT_EQ(checked.model.Get(bit_range.second.get())->type, usize_type);
+
+		const Stmt& local = *checked.parsed.module->declarations[2]->function->body->statements[0];
+		EXPECT_EQ(checked.model.Get(local.array_extent.get())->type, usize_type);
+	}
+
+	TEST(RheniumTypeChecker, ReportsOneErrorForAnInvalidContextualConditionalBranch)
+	{
+		Checked checked = TypeCheck(R"rhn(
+u8 selected(bool choose) { return choose ? 256 : 0; }
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		ASSERT_EQ(checked.model.diagnostics.size(), 1u);
+		EXPECT_TRUE(HasMessage(checked, "literal `256` does not fit u8"));
+	}
+
+	TEST(RheniumTypeChecker, DoesNotCascadeFailedIdealSpecializationDiagnostics)
+	{
+		Checked checked = TypeCheck(R"rhn(
+u8 converted() { return u8(256 + 0); }
+u8 indexed(const u8[] values) { return values[-1]; }
+u8 extracted(u16 value) { return value.bits[-1..8]; }
+void allocated() { var u8[-1] values; }
+void shifted(out u8 value) { value <<= -1; }
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		ASSERT_EQ(checked.model.diagnostics.size(), 5u);
+		EXPECT_TRUE(HasMessage(checked, "literal `256` does not fit u8"));
+		EXPECT_TRUE(HasMessage(checked, "negative ideal integer expression"));
+		EXPECT_FALSE(HasMessage(checked, "unsupported explicit conversion"));
+		EXPECT_FALSE(HasMessage(checked, "index must be an unsigned integer"));
+		EXPECT_FALSE(
+			HasMessage(checked, "runtime array extent must have an unsigned integer type")
+		);
+		EXPECT_FALSE(
+			HasMessage(checked, "augmented-assignment shift count must be an unsigned integer")
+		);
+	}
+
 	TEST(RheniumTypeChecker, RejectsUnknownAndOutOfRangeIntegerTypes)
 	{
 		Checked checked = TypeCheck(R"rhn(u0 zero() { return 0; }

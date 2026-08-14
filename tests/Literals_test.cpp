@@ -27,7 +27,9 @@ namespace
 			EXPECT_EQ(parsed.value, sample.second) << sample.first;
 		}
 		EXPECT_EQ(ParseIntegerLiteral("0xffu8").suffix, "u8");
+		EXPECT_EQ(ParseIntegerLiteral("0xffu8").numeric_length, 4u);
 		EXPECT_EQ(ParseIntegerLiteral("7isize").suffix, "isize");
+		EXPECT_EQ(ParseIntegerLiteral("7isize").numeric_length, 1u);
 	}
 
 	TEST(RheniumLiterals, AcceptsTheLargestRepresentableCompilerConstant)

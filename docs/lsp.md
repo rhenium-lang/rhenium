@@ -64,6 +64,13 @@ This includes runtime-array obligations. While editing `var u64[count] values;`,
 an unbounded `usize count` is underlined at the extent until a contract or
 reaching `if` proves that the allocation byte count fits `usize`.
 
+Contextual integer-literal failures are also immediate type diagnostics. For
+example, `return 256;` in a function returning `u8` underlines `256` because it
+does not fit, while a standalone `1 + 2;` underlines the whole expression
+because no concrete integer context exists. The language server uses the same
+AST specialization as command-line compilation; it does not guess a separate
+editor-only literal type.
+
 LSP locations are computed from byte-based compiler spans with explicit UTF-8
 to UTF-16 conversion. Astral Unicode characters therefore occupy two LSP
 character units, while the compiler continues to preserve byte-exact source

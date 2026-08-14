@@ -81,10 +81,65 @@ Integer literal suffixes select an exact type:
 4096usize
 ```
 
-An unsuffixed integer literal is an ideal compile-time integer. Context may
-specialize it when its value fits, so `var u8 count = 3;` and `count + 2` are
-valid. This is literal fitting, not an integer promotion. A runtime value of
-type `u8` is never silently widened or narrowed.
+An unsuffixed integer literal is an **ideal compile-time integer**. It has an
+exact mathematical value but no machine type until a unique surrounding
+context selects one. Contextual specialization is a property of literal
+expressions only; it is not an integer promotion.
+
+```rhenium
+bool is_gregorian_leap_year(u32 year) {
+    return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
+}
+
+var u8 count = 3;       // 3 specializes to u8
+count + 2;              // 2 specializes to u8; the result is u8
+2 + count;              // specialization is symmetric
+```
+
+The following contexts select a type for an ideal integer expression:
+
+- a typed global or local initializer;
+- the destination of an ordinary or augmented assignment;
+- a function result, argument, or explicit integer conversion;
+- the concrete operand of a unary, arithmetic, bitwise, shift, or comparison
+  expression;
+- the concrete branch of a conditional expression; and
+- an integer-only language position such as an otherwise-untyped subscript,
+  bit bound, or lookup-table key, where `usize` is the canonical fallback.
+
+Context propagates through an entire ideal expression, not merely to its root.
+Consequently `return 1 + 2;`, `value + (1 + 2)`, `(1 + 2) < value`, and
+`choose ? 1 : value` all use the surrounding concrete type. Every literal in
+that ideal subtree must fit the selected type. The arithmetic operations then
+execute in that exact type and retain their ordinary proof obligations.
+
+If no unique concrete type exists, compilation fails instead of choosing a
+default such as C's `int`:
+
+```rhenium
+void ambiguous() {
+    1 + 2; // error: no context determines an integer type
+}
+```
+
+A suffix is binding rather than a hint. It prevents contextual
+specialization, so `u32_value + 1u64` remains an exact-type error. Likewise,
+two concrete operands of different widths remain incompatible. A runtime
+value of type `u8` is never silently widened or narrowed.
+
+Converting to a non-integer type does not invent a source integer width.
+Write `float64(7u32)` when converting a concrete integer, use `7.0` for a
+floating literal, and use `true` rather than `bool(1)`. An ideal integer
+expression passed directly to a floating-point or boolean conversion is
+otherwise underconstrained and rejected.
+
+The selected type must represent each literal. Thus `var u8 byte = 255;` is
+valid, while `var u8 byte = 256;` and `byte + 300` are errors. Contextual
+typing does not weaken checked arithmetic: `u32_value + 1` still requires a
+proof that the `u32` addition cannot overflow. A negative ideal expression
+requires a signed context; comparing an unsigned value with `-1` is an error,
+while an unsigned comparison such as `value < 0` is diagnosed as an impossible
+condition by the prover.
 
 The current literal decoder and proof interval domain represent magnitudes up
 to `u64.max`. Wider declared integer types still lower at their exact LLVM
@@ -590,7 +645,7 @@ There is no relaxed proof option in either the command-line or embedding API.
 `while` invariants have the specified spelling:
 
 ```rhenium
-while (remaining != 0usize)
+while (remaining != 0)
 invariant destination_pos <= destination.len
 {
     // ...
@@ -625,9 +680,11 @@ an enum must prove that the result is one of its declared cases. A wrapping
 conversion may truncate to the enum's representation width, but the resulting
 bit pattern must still name a case.
 
-An explicit case value must be an integer literal whose suffix matches the
-underlying representation and whose value fits. Omitted values increment from
-the previous case, and overflow is a compile error.
+An explicit case value must be a single integer literal whose value fits the
+underlying representation. An unsuffixed value is specialized by that enum
+context; when a suffix is present, it must match the underlying representation
+exactly. Omitted values increment from the previous case, and overflow is a
+compile error.
 
 ## 11. Bit operations
 

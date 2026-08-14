@@ -1021,6 +1021,13 @@ namespace Rhenium
 		auto expression        = std::make_unique<Expr>(kind, token.span);
 		expression->text       = token.text;
 		expression->bool_value = token.kind == TokenKind::KwTrue;
+		if (token.kind == TokenKind::Integer)
+		{
+			const ParsedIntegerLiteral parsed = ParseIntegerLiteral(token.text);
+			expression->integer_literal_valid = parsed.valid;
+			expression->integer_value         = parsed.value;
+			expression->integer_suffix_offset = static_cast<std::uint32_t>(parsed.numeric_length);
+		}
 		return expression;
 	}
 

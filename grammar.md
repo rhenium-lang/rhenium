@@ -104,6 +104,14 @@ lut-expression  ::= "lut" "(" "default" "=" expression ")" "{"
 lut-entry       ::= (expression | range) "=>" (expression | range) ";" ;
 ```
 
+`INTEGER` includes an optional exact-width suffix such as `u8`, `i24`,
+`usize`, or `isize`. A suffixed token has that exact type. An unsuffixed token
+is an ideal integer constant whose concrete type is selected recursively from
+its semantic context; the parser does not insert a C-style default integer
+type. If no unique context exists, or the exact value does not fit the selected
+type, semantic analysis rejects the expression. Contextual literal fitting
+never converts or promotes a concrete runtime integer operand.
+
 `FLOAT` is a decimal significand containing a decimal point or a decimal
 exponent, followed optionally by `float16`, `float32`, `float64`, or
 `float128`. Examples are `1.0`, `.5float32`, `1e6`, and

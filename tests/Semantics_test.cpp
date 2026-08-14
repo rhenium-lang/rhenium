@@ -57,6 +57,48 @@ u16 bad(u8 narrow, u16 wide) {
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
+	TEST(RheniumSemantics, ContextualIntegerLiteralsRetainCheckedArithmeticProofs)
+	{
+		CheckedSource safe = Check(R"rhn(
+u32 increment(u32 value)
+requires value < u32.max
+{
+    return value + 1;
+}
+
+bool is_gregorian_leap_year(u32 year) {
+    return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(safe.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(safe.semantics.diagnostics));
+		EXPECT_TRUE(safe.semantics.proof_complete);
+
+		CheckedSource unsafe = Check(R"rhn(
+u32 increment(u32 value) {
+    return value + 1;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(unsafe.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(unsafe.semantics.diagnostics, DiagnosticPhase::Prover));
+		EXPECT_TRUE(HasMessage(unsafe.semantics, "cannot establish that `+` does not overflow"));
+	}
+
+	TEST(RheniumSemantics, UnsuffixedZeroStillExposesImpossibleUnsignedConditions)
+	{
+		CheckedSource checked = Check(R"rhn(
+u32 impossible(u32 value) {
+    if (value < 0) {
+        return 1;
+    }
+    return 0;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
+		EXPECT_TRUE(HasMessage(checked.semantics, "condition term is provably always false"));
+	}
+
 	TEST(RheniumSemantics, HostedIoAcceptsOnlyByteSequences)
 	{
 		CheckedSource accepted = Check(R"rhn(

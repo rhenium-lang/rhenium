@@ -25,12 +25,17 @@ index from that same AST and semantic model.
 - interval/relation proof analysis over VerificationIR;
 - canonical hosted-I/O declarations.
 
-Integer, floating-point, and byte literals are decoded once in `Literals.cpp`.
-Both semantic analysis and code generation consume that result, so spelling,
-suffix, width, overflow, and escape rules cannot drift between passes. Valid
-float decoding records the numeric source extent and selected IEEE width
-without converting through a host C++ floating type; LLVM parses the
-separator-free decimal spelling directly at the destination IR width.
+Integer literal magnitude and suffix boundaries are decoded when the parser
+creates the literal AST node. Semantic analysis consumes that compact parsed
+metadata and records the contextually selected concrete type for every ideal
+literal expression. VerificationIR and LLVM generation consume the semantic
+value and type rather than reparsing or guessing from source spelling, so
+suffix, width, and overflow rules cannot drift between passes. Floating-point
+and byte literals continue to use the shared validated decoders in
+`Literals.cpp`. Valid float decoding records the numeric source extent and
+selected IEEE width without converting through a host C++ floating type; LLVM
+parses the separator-free decimal spelling directly at the destination IR
+width.
 
 The lexer and parser use a zero-allocation streaming frontend model. `Lexer` borrows
 one `std::string_view` and returns one trivially-copyable `Token` at a time.

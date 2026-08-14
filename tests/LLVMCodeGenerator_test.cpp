@@ -77,6 +77,35 @@ i32 main() {
 		EXPECT_NE(generated.llvm_ir.find("ret i32 3"), std::string::npos);
 	}
 
+	TEST(RheniumLLVMCodeGenerator, LowersContextualIntegerTreesAtTheirSelectedWidth)
+	{
+		const std::string source = R"rhn(
+u32 sum() { return (1 + 2) + (3 + 4); }
+i32 minus_one() { return -1; }
+u8 middle_byte(u16 value) { return value.bits[1 + 1..8 + 2]; }
+i32 main() { return sum() == 10 && minus_one() == -1 ? 0 : 1; }
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("define internal i32 @sum"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("ret i32 10"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("define internal i32 @minus_one"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("ret i32 -1"), std::string::npos);
+		EXPECT_NE(
+			generated.llvm_ir.find("define internal zeroext i8 @middle_byte"),
+			std::string::npos
+		);
+		EXPECT_NE(generated.llvm_ir.find("lshr i16"), std::string::npos);
+		EXPECT_EQ(generated.llvm_ir.find("i64 10"), std::string::npos);
+	}
+
 	TEST(RheniumLLVMCodeGenerator, EmitsProvedGlobalArithmeticAndNegativeConstantsExactly)
 	{
 		const std::string source = R"rhn(

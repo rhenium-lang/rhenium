@@ -100,7 +100,8 @@ namespace Rhenium
 			return result;
 		}
 
-		result.suffix = std::string(spelling.substr(cursor));
+		result.numeric_length = cursor;
+		result.suffix         = std::string(spelling.substr(cursor));
 		if (!ValidIntegerSuffix(result.suffix))
 		{
 			result.error = "invalid integer suffix `" + result.suffix + "`";

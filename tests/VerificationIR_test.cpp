@@ -115,6 +115,26 @@ namespace
 		return result;
 	}
 
+	TEST(RheniumVerificationIR, ContextualIntegerExpressionsReachIrWithConcreteTypes)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u32 sum() { return (1 + 2) + (3 + 4); }
+u8 first(const u8[] values) { return values[0]; }
+u8 middle_byte(u16 value) { return value.bits[1 + 1..8 + 2]; }
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(lowered.verification.diagnostics.empty());
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+		for (const VerificationType& type: lowered.verification.module.types)
+			EXPECT_NE(type.kind, VerificationTypeKind::UntypedInteger);
+
+		const VerificationFunction& sum = Function(lowered.verification.module, "sum");
+		EXPECT_EQ(CountOperation(sum, VerificationOperation::CheckedAdd), 3u);
+		const VerificationFunction& first = Function(lowered.verification.module, "first");
+		EXPECT_EQ(CountOperation(first, VerificationOperation::Index), 1u);
+	}
+
 	TEST(RheniumVerificationIR, BuildsDenseCfgSsaAndSourceProvenance)
 	{
 		LoweredSource lowered = Lower(R"rhn(

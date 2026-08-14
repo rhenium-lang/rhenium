@@ -190,6 +190,16 @@ namespace Rhenium
 			const Type&        target,
 			const std::string& context
 		);
+		bool SpecializeIdealInteger(
+			const Expr&        expression,
+			const Type&        target,
+			const std::string& context
+		);
+		bool RequireConcreteInteger(
+			const Expr&        expression,
+			ExpressionInfo&    value,
+			const std::string& context
+		);
 		void CheckCallDisjointness(const Expr& call, const FunctionSymbol& function);
 		void AddError(
 			const SourceSpan&  span,

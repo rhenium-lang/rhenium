@@ -68,9 +68,9 @@ make test
 module examples.first;
 
 u8 first(noalias const u8[] input)
-requires input.len > 0usize
+requires input.len > 0
 {
-    return input[0usize];
+    return input[0];
 }
 
 i32 main() {
@@ -84,6 +84,9 @@ Important rules:
 
 - `uN` and `iN` preserve their exact declared width; values are never promoted
   implicitly.
+- An unsuffixed integer literal is an exact ideal constant and acquires a type
+  only from a unique declaration, operand, argument, return, or indexing
+  context. A suffix remains binding when explicit width intent matters.
 - `float16`, `float32`, `float64`, and `float128` preserve their exact IEEE
   binary format; floating widths are never promoted implicitly.
 - Postfix type constructors apply left to right: `u8*[64]` is an array of 64

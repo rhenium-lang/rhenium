@@ -954,6 +954,13 @@ namespace Rhenium
 			);
 
 		ExpressionInfo extent = CheckExpression(*statement.array_extent);
+		if (extent.type.kind == Type::Kind::UntypedInteger)
+		{
+			const Type usize_type = Type::Integer(64, false, "usize");
+			MakeAssignable(*statement.array_extent, extent, usize_type, "runtime array extent");
+		}
+		if (extent.type.IsError())
+			return Type::Error();
 		if (!extent.type.IsConcreteInteger() || extent.type.is_signed)
 		{
 			AddError(
@@ -1040,17 +1047,21 @@ namespace Rhenium
 						AddError(item.value->span, "enum case value must be an integer literal");
 					else
 					{
-						const ParsedIntegerLiteral parsed = ParseIntegerLiteral(item.value->text);
-						if (!parsed.valid)
-							AddError(item.value->span, "invalid enum case value", parsed.error);
+						if (!item.value->integer_literal_valid)
+							AddError(
+								item.value->span,
+								"invalid enum case value",
+								ParseIntegerLiteral(item.value->text).error
+							);
 						else
 						{
-							next          = parsed.value;
+							next                          = item.value->integer_value;
 							next_is_valid = true;
-							if (!parsed.suffix.empty())
+							const std::string_view suffix = item.value->IntegerSuffix();
+							if (!suffix.empty())
 							{
 								const Type explicit_type =
-									ResolveType(TypeSyntax::Named(parsed.suffix, item.value->span));
+									ResolveType(TypeSyntax::Named(suffix, item.value->span));
 								if (!explicit_type.IsError() && explicit_type != underlying)
 									AddError(
 										item.value->span,
@@ -1633,7 +1644,10 @@ namespace Rhenium
 				}
 			case Stmt::Kind::Expression:
 				if (statement.expression)
-					CheckExpression(*statement.expression);
+				{
+					ExpressionInfo value = CheckExpression(*statement.expression);
+					RequireConcreteInteger(*statement.expression, value, "an expression statement");
+				}
 				break;
 			case Stmt::Kind::Assignment:
 				{
@@ -1662,8 +1676,16 @@ namespace Rhenium
 					);
 					if (shift_assignment)
 					{
-						if (!value.type.IsInteger()
-						    || (value.type.IsConcreteInteger() && value.type.is_signed))
+						if (value.type.kind == Type::Kind::UntypedInteger)
+							MakeAssignable(
+								*statement.expression,
+								value,
+								target.type,
+								"augmented-assignment shift count"
+							);
+						if (!value.type.IsError()
+						    && (!value.type.IsInteger()
+						        || (value.type.IsConcreteInteger() && value.type.is_signed)))
 							AddError(
 								statement.expression->span,
 								"augmented-assignment shift count must be an unsigned integer"
@@ -1821,6 +1843,7 @@ namespace Rhenium
 			case Stmt::Kind::Match:
 				{
 					ExpressionInfo value = CheckExpression(*statement.expression);
+					RequireConcreteInteger(*statement.expression, value, "a match subject");
 					if ((!value.type.IsConcreteInteger() && value.type.kind != Type::Kind::Enum
 					     && value.type != Type::Bool())
 					    && !value.type.IsError())
@@ -1943,9 +1966,9 @@ namespace Rhenium
 		{
 			case Expr::Kind::Integer:
 				{
-					const ParsedIntegerLiteral parsed = ParseIntegerLiteral(expression.text);
-					if (!parsed.valid)
+					if (!expression.integer_literal_valid)
 					{
+						const ParsedIntegerLiteral parsed = ParseIntegerLiteral(expression.text);
 						AddError(
 							expression.span,
 							"invalid integer literal `" + expression.text + "`",
@@ -1954,8 +1977,9 @@ namespace Rhenium
 						result.type = Type::Error();
 						break;
 					}
-					result.interval = Interval::Exact(parsed.value);
-					if (parsed.suffix.empty())
+					result.interval               = Interval::Exact(expression.integer_value);
+					const std::string_view suffix = expression.IntegerSuffix();
+					if (suffix.empty())
 					{
 						result.type = Type::UntypedInteger();
 						if (expected
@@ -1963,14 +1987,26 @@ namespace Rhenium
 						        || expected->kind == Type::Kind::Enum))
 						{
 							result.type = *expected;
+							if (!FitsPositiveBits(
+									expression.integer_value,
+									PositiveValueBits(result.type)
+								))
+								AddError(
+									expression.span,
+									"integer literal `" + expression.text + "` does not fit "
+										+ result.type.ToString()
+								);
 						}
 					}
 					else
 					{
-						TypeSyntax suffix = TypeSyntax::Named(parsed.suffix, expression.span);
-						result.type       = ResolveType(suffix);
+						TypeSyntax suffix_type = TypeSyntax::Named(suffix, expression.span);
+						result.type            = ResolveType(suffix_type);
 						if (result.type.IsConcreteInteger()
-						    && !FitsPositiveBits(parsed.value, PositiveValueBits(result.type)))
+						    && !FitsPositiveBits(
+								expression.integer_value,
+								PositiveValueBits(result.type)
+							))
 						{
 							AddError(
 								expression.span,
@@ -2098,6 +2134,33 @@ namespace Rhenium
 					ExpressionInfo operand =
 						expression.first ? CheckExpression(*expression.first, operand_expected)
 										 : ExpressionInfo{};
+					if (expression.first && expected && expected->IsConcreteInteger()
+					    && operand.type.kind == Type::Kind::UntypedInteger
+					    && (expression.text == "+" || expression.text == "-"
+					        || expression.text == "~"))
+					{
+						const bool exact_zero = operand.interval.known
+						                     && operand.interval.lower == 0
+						                     && operand.interval.upper == 0;
+						if (expression.text == "-" && !expected->is_signed && !exact_zero)
+						{
+							AddError(
+								expression.span,
+								"negative ideal integer expression cannot be represented as "
+									+ expected->ToString(),
+								"use a signed contextual type; unsigned integer values begin at "
+								"zero"
+							);
+							operand.type = Type::Error();
+						}
+						else
+							MakeAssignable(
+								*expression.first,
+								operand,
+								*expected,
+								"unary expression"
+							);
+					}
 					if (expression.text == "!")
 					{
 						if (operand.type != Type::Bool() && !operand.type.IsError())
@@ -2167,9 +2230,44 @@ namespace Rhenium
 					ExpressionInfo condition = CheckExpression(*expression.first, &bool_type);
 					if (condition.type != Type::Bool() && !condition.type.IsError())
 						AddError(expression.first->span, "conditional test must have type bool");
-					ExpressionInfo then_value = CheckExpression(*expression.second, expected);
-					ExpressionInfo else_value =
-						CheckExpression(*expression.third, &then_value.type);
+					const Type* branch_expected =
+						expected && expected->IsConcreteInteger() ? nullptr : expected;
+					ExpressionInfo then_value =
+						CheckExpression(*expression.second, branch_expected);
+					ExpressionInfo else_value = CheckExpression(*expression.third, branch_expected);
+					if (then_value.type.kind == Type::Kind::UntypedInteger
+					    && else_value.type.kind == Type::Kind::UntypedInteger && expected
+					    && expected->IsConcreteInteger())
+					{
+						MakeAssignable(
+							*expression.second,
+							then_value,
+							*expected,
+							"conditional branch"
+						);
+						MakeAssignable(
+							*expression.third,
+							else_value,
+							*expected,
+							"conditional branch"
+						);
+					}
+					if (then_value.type.kind == Type::Kind::UntypedInteger
+					    && else_value.type.IsConcreteInteger())
+						MakeAssignable(
+							*expression.second,
+							then_value,
+							else_value.type,
+							"conditional branch"
+						);
+					if (else_value.type.kind == Type::Kind::UntypedInteger
+					    && then_value.type.IsConcreteInteger())
+						MakeAssignable(
+							*expression.third,
+							else_value,
+							then_value.type,
+							"conditional branch"
+						);
 					if (then_value.type != else_value.type && !then_value.type.IsError()
 					    && !else_value.type.IsError())
 						AddError(
@@ -2199,6 +2297,26 @@ namespace Rhenium
 						}
 						ExpressionInfo range_begin = CheckExpression(*expression.second->first);
 						ExpressionInfo range_end   = CheckExpression(*expression.second->second);
+						const Type     usize_type  = Type::Integer(64, false, "usize");
+						if (range_begin.type.kind == Type::Kind::UntypedInteger)
+							MakeAssignable(
+								*expression.second->first,
+								range_begin,
+								usize_type,
+								"bit extraction lower bound"
+							);
+						if (range_end.type.kind == Type::Kind::UntypedInteger)
+							MakeAssignable(
+								*expression.second->second,
+								range_end,
+								usize_type,
+								"bit extraction upper bound"
+							);
+						if (range_begin.type.IsError() || range_end.type.IsError())
+						{
+							result.type = Type::Error();
+							break;
+						}
 						if (!range_begin.interval.known || !range_end.interval.known
 						    || range_begin.interval.lower >= range_end.interval.lower
 						    || range_end.interval.lower > base.type.bit_width)
@@ -2220,8 +2338,14 @@ namespace Rhenium
 					}
 					ExpressionInfo sequence = CheckExpression(*expression.first);
 					ExpressionInfo index    = CheckExpression(*expression.second);
-					if (!index.type.IsInteger()
-					    || (index.type.IsConcreteInteger() && index.type.is_signed))
+					if (index.type.kind == Type::Kind::UntypedInteger)
+					{
+						const Type usize_type = Type::Integer(64, false, "usize");
+						MakeAssignable(*expression.second, index, usize_type, "subscript");
+					}
+					if (!index.type.IsError()
+					    && (!index.type.IsInteger()
+					        || (index.type.IsConcreteInteger() && index.type.is_signed)))
 						AddError(expression.second->span, "index must be an unsigned integer");
 					if ((sequence.type.kind != Type::Kind::Array
 					     && sequence.type.kind != Type::Kind::DynamicArray
@@ -2271,9 +2395,16 @@ namespace Rhenium
 			ExpressionInfo info = CheckExpression(value, expected);
 			if (expected)
 				MakeAssignable(value, info, *expected, context);
-			else if ((!info.type.IsInteger()
-			          || (info.type.IsConcreteInteger() && info.type.is_signed))
-			         && !info.type.IsError())
+			else if (info.type.kind == Type::Kind::UntypedInteger)
+			{
+				const Type usize_type = Type::Integer(64, false, "usize");
+				MakeAssignable(value, info, usize_type, context);
+			}
+			if (info.type.IsError())
+				return std::nullopt;
+			else if (!expected
+			         && (!info.type.IsInteger()
+			             || (info.type.IsConcreteInteger() && info.type.is_signed)))
 				AddError(value.span, context + " must use an unsigned constant");
 			if (!info.interval.known || info.interval.lower != info.interval.upper)
 			{
@@ -2383,6 +2514,30 @@ namespace Rhenium
 			ExpressionInfo source = CheckExpression(*expression.arguments[0], source_expected);
 			if (target.IsError())
 			{
+				result.type = Type::Error();
+				return result;
+			}
+			if (source.type.kind == Type::Kind::UntypedInteger
+			    && (target.IsConcreteInteger() || target.kind == Type::Kind::Enum))
+			{
+				if (!MakeAssignable(
+						*expression.arguments[0],
+						source,
+						target,
+						"explicit integer conversion"
+					))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+			}
+			if (source.type.kind == Type::Kind::UntypedInteger)
+			{
+				RequireConcreteInteger(
+					*expression.arguments[0],
+					source,
+					"an explicit conversion to " + target.ToString()
+				);
 				result.type = Type::Error();
 				return result;
 			}
@@ -2637,6 +2792,16 @@ namespace Rhenium
 		ExpressionInfo left           = CheckExpression(*expression.first, floating_expected);
 		ExpressionInfo right          = CheckExpression(*expression.second, floating_expected);
 		bool           operands_valid = true;
+		if (left.type.kind == Type::Kind::UntypedInteger
+		    && right.type.kind == Type::Kind::UntypedInteger && expected
+		    && expected->IsConcreteInteger())
+		{
+			operands_valid = MakeAssignable(*expression.first, left, *expected, "binary expression")
+			              && operands_valid;
+			operands_valid =
+				MakeAssignable(*expression.second, right, *expected, "binary expression")
+				&& operands_valid;
+		}
 		if (left.type.kind == Type::Kind::UntypedInteger && right.type.IsConcreteInteger())
 			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
 			              && operands_valid;
@@ -2684,6 +2849,17 @@ namespace Rhenium
 		}
 		if (IsComparison(expression.text))
 		{
+			if (left.type.kind == Type::Kind::UntypedInteger
+			    && right.type.kind == Type::Kind::UntypedInteger)
+			{
+				AddError(
+					expression.span,
+					"cannot infer a concrete type for ideal integer comparison operands",
+					"add a suffix to either operand or compare with a concrete integer value"
+				);
+				result.type = Type::Error();
+				return result;
+			}
 			if (left.type != right.type && !left.type.IsError() && !right.type.IsError())
 			{
 				AddError(
@@ -2720,6 +2896,23 @@ namespace Rhenium
 		}
 		if (IsShift(expression.text))
 		{
+			if (left.type.kind == Type::Kind::UntypedInteger
+			    && right.type.kind == Type::Kind::UntypedInteger)
+			{
+				result.type = Type::UntypedInteger();
+				if (left.interval.known && left.interval.lower == left.interval.upper
+				    && right.interval.known && right.interval.lower == right.interval.upper
+				    && right.interval.lower < 64)
+				{
+					const std::uint64_t value  = left.interval.lower;
+					const std::uint64_t amount = right.interval.lower;
+					if (expression.text == ">>")
+						result.interval = Interval::Exact(value >> amount);
+					else if (value <= (std::numeric_limits<std::uint64_t>::max() >> amount))
+						result.interval = Interval::Exact(value << amount);
+				}
+				return result;
+			}
 			bool valid = true;
 			if (!left.type.IsConcreteInteger())
 			{
@@ -2751,6 +2944,40 @@ namespace Rhenium
 		}
 		if (IsArithmetic(expression.text))
 		{
+			if (left.type.kind == Type::Kind::UntypedInteger
+			    && right.type.kind == Type::Kind::UntypedInteger)
+			{
+				result.type = Type::UntypedInteger();
+				if (left.interval.known && left.interval.lower == left.interval.upper
+				    && right.interval.known && right.interval.lower == right.interval.upper)
+				{
+					const std::uint64_t          lhs = left.interval.lower;
+					const std::uint64_t          rhs = right.interval.lower;
+					std::optional<std::uint64_t> value;
+					if (expression.text == "+"
+					    && lhs <= std::numeric_limits<std::uint64_t>::max() - rhs)
+						value = lhs + rhs;
+					else if (expression.text == "-" && lhs >= rhs)
+						value = lhs - rhs;
+					else if (expression.text == "*"
+					         && (rhs == 0
+					             || lhs <= std::numeric_limits<std::uint64_t>::max() / rhs))
+						value = lhs * rhs;
+					else if (expression.text == "/" && rhs != 0)
+						value = lhs / rhs;
+					else if (expression.text == "%" && rhs != 0)
+						value = lhs % rhs;
+					else if (expression.text == "&")
+						value = lhs & rhs;
+					else if (expression.text == "|")
+						value = lhs | rhs;
+					else if (expression.text == "^")
+						value = lhs ^ rhs;
+					if (value)
+						result.interval = Interval::Exact(*value);
+				}
+				return result;
+			}
 			if (left.type.IsFloat() || right.type.IsFloat())
 			{
 				if (!left.type.IsConcreteFloat() || left.type != right.type)
@@ -2886,6 +3113,153 @@ namespace Rhenium
 		return result;
 	}
 
+	bool TypeChecker::SpecializeIdealInteger(
+		const Expr&        expression,
+		const Type&        target,
+		const std::string& context
+	)
+	{
+		ExpressionInfo* info = m_model.Get(&expression);
+		if (!info)
+			return false;
+		if (info->type.IsError())
+			return false;
+		if (info->type == target)
+			return true;
+		if (info->type.kind != Type::Kind::UntypedInteger)
+			return false;
+		if (!target.IsConcreteInteger() && target.kind != Type::Kind::Enum)
+		{
+			AddError(
+				expression.span,
+				context + " does not provide an integer type",
+				"got " + target.ToString()
+			);
+			info->type = Type::Error();
+			return false;
+		}
+
+		bool valid      = true;
+		auto specialize = [&](const std::unique_ptr<Expr>& child)
+		{
+			if (!child)
+				return;
+			ExpressionInfo* child_info = m_model.Get(child.get());
+			if (child_info && child_info->type.kind == Type::Kind::UntypedInteger)
+				valid = SpecializeIdealInteger(*child, target, context) && valid;
+			else if (child_info && !child_info->type.IsError() && child_info->type != target)
+			{
+				AddError(
+					child->span,
+					context + " contains a concrete integer of a different type",
+					"expected " + target.ToString() + ", got " + child_info->type.ToString()
+				);
+				valid = false;
+			}
+		};
+
+		switch (expression.kind)
+		{
+			case Expr::Kind::Integer:
+				if (!FitsPositiveBits(expression.integer_value, PositiveValueBits(target)))
+				{
+					AddError(
+						expression.span,
+						"integer literal `" + expression.text + "` does not fit "
+							+ target.ToString()
+					);
+					valid = false;
+				}
+				break;
+			case Expr::Kind::Unary:
+				if (target.kind == Type::Kind::Enum)
+				{
+					AddError(
+						expression.span,
+						"an enum context accepts only a single unsuffixed integer literal"
+					);
+					valid = false;
+					break;
+				}
+				if (expression.text == "-" && !target.is_signed)
+				{
+					const ExpressionInfo* operand = m_model.Get(expression.first.get());
+					const bool            zero    = operand && operand->interval.known
+					               && operand->interval.lower == 0 && operand->interval.upper == 0;
+					if (!zero)
+					{
+						AddError(
+							expression.span,
+							"negative ideal integer expression cannot be represented as "
+								+ target.ToString(),
+							"use a signed contextual type; unsigned integer values begin at zero"
+						);
+						valid = false;
+					}
+				}
+				specialize(expression.first);
+				break;
+			case Expr::Kind::Binary:
+				if (target.kind == Type::Kind::Enum)
+				{
+					AddError(
+						expression.span,
+						"an enum context accepts only a single unsuffixed integer literal"
+					);
+					valid = false;
+					break;
+				}
+				specialize(expression.first);
+				specialize(expression.second);
+				break;
+			case Expr::Kind::Conditional:
+				if (target.kind == Type::Kind::Enum)
+				{
+					AddError(
+						expression.span,
+						"an enum context accepts only a single unsuffixed integer literal"
+					);
+					valid = false;
+					break;
+				}
+				specialize(expression.second);
+				specialize(expression.third);
+				break;
+			default:
+				AddError(
+					expression.span,
+					"cannot contextually type this ideal integer expression",
+					"add an explicit integer suffix"
+				);
+				valid = false;
+				break;
+		}
+
+		info->type = valid ? target : Type::Error();
+		return valid;
+	}
+
+	bool TypeChecker::RequireConcreteInteger(
+		const Expr&        expression,
+		ExpressionInfo&    value,
+		const std::string& context
+	)
+	{
+		if (value.type.kind != Type::Kind::UntypedInteger)
+			return !value.type.IsError();
+		AddError(
+			expression.span,
+			"cannot infer a concrete type for ideal integer expression",
+			context
+				+ " provides no integer type; add a suffix or use the expression in a typed "
+				  "initializer, assignment, argument, return, or operation with a concrete "
+				  "integer"
+		);
+		value.type                       = Type::Error();
+		m_model.expressions[&expression] = value;
+		return false;
+	}
+
 	bool TypeChecker::MakeAssignable(
 		const Expr&        expression,
 		ExpressionInfo&    value,
@@ -2900,15 +3274,10 @@ namespace Rhenium
 		if (value.type.kind == Type::Kind::UntypedInteger
 		    && (target.IsConcreteInteger() || target.kind == Type::Kind::Enum))
 		{
-			if (value.interval.known
-			    && !FitsPositiveBits(value.interval.upper, PositiveValueBits(target)))
-			{
-				AddError(expression.span, "integer literal does not fit " + target.ToString());
-				return false;
-			}
-			value.type                       = target;
-			m_model.expressions[&expression] = value;
-			return true;
+			const bool specialized = SpecializeIdealInteger(expression, target, context);
+			if (const ExpressionInfo* specialized_value = m_model.Get(&expression))
+				value = *specialized_value;
+			return specialized;
 		}
 		if (value.type.kind == Type::Kind::UntypedFloat && target.IsConcreteFloat())
 		{

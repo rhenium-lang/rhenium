@@ -16,7 +16,17 @@ The type checker resolves declarations and answers structural questions:
 
 It never widens `u8` to `u32`, promotes `float32` to `float64`, equates `bool`
 with `u1`, or treats an enum as its underlying integer. An ideal unsuffixed
-literal may acquire a compatible contextual type.
+integer literal may instead acquire a compatible contextual type. The type
+checker specializes ideal subtrees structurally on the AST, records the chosen
+type on every affected expression, and rejects any ideal integer expression
+that reaches a value boundary without a unique concrete type. This is
+bidirectional literal fitting, not a conversion between runtime values.
+
+Literal specialization happens before VerificationIR is built. VerificationIR
+therefore contains only concrete integer operations: `value + 1` has exactly
+the type of `value`, and its checked-add obligation is identical to the one for
+an explicitly suffixed literal. The prover never chooses a literal type and
+never falls back to a host integer type.
 
 Semantic facts are recorded in `SemanticModel`, including a `Type`, constant
 interval, resolved declaration identity, and lvalue/mutability flags for each
@@ -284,20 +294,20 @@ The `u32` extent arithmetic below is mathematically safe with only `k <= n`:
 
 ```rhenium
 var u32 selected = min(k, n - k);
-var u32[selected + 1u32] values;
+var u32[selected + 1] values;
 ```
 
 Because `k` and `n - k` are nonnegative and sum to `n`, their minimum is at
 most `floor(n / 2)`. For `u32`, `selected` is therefore at most
-`2_147_483_647u32`, even when `n == u32.max`, and `selected + 1u32` fits.
+`2_147_483_647`, even when `n == u32.max`, and `selected + 1` fits.
 On a 64-bit target, the corresponding `u32` array byte extent also fits
 `usize`; a narrower target must prove its separate allocation-size obligation.
 
 Phase 2 derives this relation generically. The helper summary contributes
 `selected <= k` and `selected <= n - k`; affine normalization combines them
 with the checked relation for `n - k`, the contract `k <= n`, and the declared
-`u32` domain. `selected + 1u32`, the nonzero captured array length,
-`values[0u32]`, and `values[selected]` are therefore all proved without an
+`u32` domain. `selected + 1`, the nonzero captured array length,
+`values[0]`, and `values[selected]` are therefore all proved without an
 extra maximum contract.
 
 The allocation-size check is deliberately separate from the checked-add
@@ -314,19 +324,19 @@ u32 choose(u32 n, u32 k)
 requires k <= n
 {
     var u32 selected = min(k, n - k);
-    var u32[selected + 1u32] values;
-    values[0u32] = 1u32;
-    for (var u32 row = 0u32; row < n; row += 1u32) {
-        var u32 column = min(row + 1u32, selected);
-        for (; column > 0u32; column -= 1u32) {
-            wrapping { values[column] += values[column - 1u32]; }
+    var u32[selected + 1] values;
+    values[0] = 1;
+    for (var u32 row = 0; row < n; row += 1) {
+        var u32 column = min(row + 1, selected);
+        for (; column > 0; column -= 1) {
+            wrapping { values[column] += values[column - 1]; }
         }
     }
     return values[selected];
 }
 ```
 
-`row < n` proves both `row + 1u32` and the iteration increment; the inner
+`row < n` proves both `row + 1` and the iteration increment; the inner
 condition proves the wrapping subtraction is mathematically exact for its
 index use. Only the binomial-value addition is intentionally modulo `u32`.
 

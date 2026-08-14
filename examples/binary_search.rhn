@@ -1,24 +1,24 @@
 module examples.binary_search;
 isize binary_search(const u8[] values, u8 needle) requires values.len <= usize(isize.max) {
-    var usize first = 0usize;
+    var usize first = 0;
     var usize last = values.len;
     while (first < last) {
         const usize span = last - first;
-        const usize step = span / 2usize;
+        const usize step = span / 2;
         const usize middle = first + step;
         const u8 candidate = values[middle];
         if (candidate < needle) {
-            first = middle + 1usize;
+            first = middle + 1;
         } else if (needle < candidate) {
             last = middle;
         } else {
             return isize(middle);
         }
     }
-    return -1isize;
+    return -1;
 }
 
 const u8[8] sorted = b"\x03\x08\x0d\x15\x22\x37\x59\x90";
 i32 main() {
-    return binary_search(sorted, 0x22u8) == 4isize ? 4i32 : 1i32;
+    return binary_search(sorted, 0x22) == 4 ? 4 : 1;
 }

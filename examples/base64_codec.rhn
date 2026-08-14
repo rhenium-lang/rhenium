@@ -1,84 +1,84 @@
 module examples.base64_codec;
 const u8[64] alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const u8 invalid = 0x80u8;
+const u8 invalid = 0x80;
 // This becomes an ordinary 256-byte static array in the native object.
 const u8[256] inverse = lut(default = invalid) {
-    b'A' ..= b'Z' => 0u8 ..= 25u8;
-    b'a' ..= b'z' => 26u8 ..= 51u8;
-    b'0' ..= b'9' => 52u8 ..= 61u8;
-    b'+' => 62u8;
-    b'/' => 63u8;
+    b'A' ..= b'Z' => 0 ..= 25;
+    b'a' ..= b'z' => 26 ..= 51;
+    b'0' ..= b'9' => 52 ..= 61;
+    b'+' => 62;
+    b'/' => 63;
 };
 enum DecodeError: u8 {
     none, invalid_byte, invalid_padding, noncanonical_tail,
 }
 
-inline usize encoded_len(usize count) requires count <= 3usize * (usize.max / 4usize) {
-    return((count + 2usize) / 3usize) * 4usize;
+inline usize encoded_len(usize count) requires count <= 3 * (usize.max / 4) {
+    return((count + 2) / 3) * 4;
 }
 
 inline usize decoded_capacity(usize count) {
-    return(count / 4usize) * 3usize;
+    return(count / 4) * 3;
 } // Encode any byte slice. The destination contract is a caller obligation.
 
-usize encode(noalias const u8[] source, noalias u8[] destination) requires source.len <= 3usize * (usize.max / 4usize) requires destination.len >= encoded_len(
+usize encode(noalias const u8[] source, noalias u8[] destination) requires source.len <= 3 * (usize.max / 4) requires destination.len >= encoded_len(
     source.len
-) requires destination.len <= usize.max - 3usize {
-    var usize source_pos = 0usize;
-    var usize destination_pos = 0usize;
-    while (source_pos < source.len && source_pos + 2usize < source.len) {
-        const u8 a = source[source_pos + 0usize];
-        const u8 b = source[source_pos + 1usize];
-        const u8 c = source[source_pos + 2usize];
-        const u6 i0 = u6((a & 0xfcu8) >> 2u8);
-        const u6 i1 = u6(((a & 0x03u8) << 4u8) | ((b & 0xf0u8) >> 4u8));
-        const u6 i2 = u6(((b & 0x0fu8) << 2u8) | ((c & 0xc0u8) >> 6u8));
-        const u6 i3 = u6(c & 0x3fu8);
+) requires destination.len <= usize.max - 3 {
+    var usize source_pos = 0;
+    var usize destination_pos = 0;
+    while (source_pos < source.len && source_pos + 2 < source.len) {
+        const u8 a = source[source_pos + 0];
+        const u8 b = source[source_pos + 1];
+        const u8 c = source[source_pos + 2];
+        const u6 i0 = u6((a & 0xfc) >> 2);
+        const u6 i1 = u6(((a & 0x03) << 4) | ((b & 0xf0) >> 4));
+        const u6 i2 = u6(((b & 0x0f) << 2) | ((c & 0xc0) >> 6));
+        const u6 i3 = u6(c & 0x3f);
         // The u6 values prove all alphabet accesses are in bounds.
-        destination[destination_pos + 0usize] = alphabet[i0];
-        destination[destination_pos + 1usize] = alphabet[i1];
-        destination[destination_pos + 2usize] = alphabet[i2];
-        destination[destination_pos + 3usize] = alphabet[i3];
-        source_pos += 3usize;
-        destination_pos += 4usize;
+        destination[destination_pos + 0] = alphabet[i0];
+        destination[destination_pos + 1] = alphabet[i1];
+        destination[destination_pos + 2] = alphabet[i2];
+        destination[destination_pos + 3] = alphabet[i3];
+        source_pos += 3;
+        destination_pos += 4;
     }
     if (source_pos < source.len) {
         const u8 a = source[source_pos];
-        const u6 i0 = u6((a & 0xfcu8) >> 2u8);
-        const u6 i1 = u6((a & 0x03u8) << 4u8);
+        const u6 i0 = u6((a & 0xfc) >> 2);
+        const u6 i1 = u6((a & 0x03) << 4);
         var u8 second = alphabet[i1];
         var u8 third = b'=';
-        if (source_pos + 1usize < source.len) {
-            const u8 b = source[source_pos + 1usize];
-            const u6 i2 = u6((b & 0x0fu8) << 2u8);
-            second = alphabet[u6(i1 | u6((b & 0xf0u8) >> 4u8))];
+        if (source_pos + 1 < source.len) {
+            const u8 b = source[source_pos + 1];
+            const u6 i2 = u6((b & 0x0f) << 2);
+            second = alphabet[u6(i1 | u6((b & 0xf0) >> 4))];
             third = alphabet[i2];
         }
-        destination[destination_pos + 0usize] = alphabet[i0];
-        destination[destination_pos + 1usize] = second;
-        destination[destination_pos + 2usize] = third;
-        destination[destination_pos + 3usize] = b'=';
-        destination_pos += 4usize;
+        destination[destination_pos + 0] = alphabet[i0];
+        destination[destination_pos + 1] = second;
+        destination[destination_pos + 2] = third;
+        destination[destination_pos + 3] = b'=';
+        destination_pos += 4;
     }
     return destination_pos;
 } // Decode an arbitrary number of complete Base64 quanta. Padding is accepted
 // only in the final quantum, and unused tail bits must be zero.
 
-DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usize destination_len) requires source.len <= usize.max - 3usize requires destination.len >= decoded_capacity(
+DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usize destination_len) requires source.len <= usize.max - 3 requires destination.len >= decoded_capacity(
     source.len
-) requires destination.len <= usize.max - 3usize {
-    var usize source_pos = 0usize;
-    var usize destination_pos = 0usize;
-    destination_len = 0usize;
-    if (source.len % 4usize != 0usize) {
+) requires destination.len <= usize.max - 3 {
+    var usize source_pos = 0;
+    var usize destination_pos = 0;
+    destination_len = 0;
+    if (source.len % 4 != 0) {
         return.invalid_padding;
     }
     while (source_pos < source.len) {
-        const u8 c0 = source[source_pos + 0usize];
-        const u8 c1 = source[source_pos + 1usize];
-        const u8 c2 = source[source_pos + 2usize];
-        const u8 c3 = source[source_pos + 3usize];
-        const bool final_quantum = source_pos + 4usize == source.len;
+        const u8 c0 = source[source_pos + 0];
+        const u8 c1 = source[source_pos + 1];
+        const u8 c2 = source[source_pos + 2];
+        const u8 c3 = source[source_pos + 3];
+        const bool final_quantum = source_pos + 4 == source.len;
         if (c0 == b'=' || c1 == b'=') {
             return.invalid_padding;
         } // A u8 has range 0..255, so these table accesses need no check.
@@ -87,33 +87,33 @@ DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usiz
         if (v0 == invalid || v1 == invalid) {
             return.invalid_byte;
         }
-        const u32 prefix = (u32(v0) << 18u32) | (u32(v1) << 12u32);
+        const u32 prefix = (u32(v0) << 18) | (u32(v1) << 12);
         if (c2 == b'=') {
             if (!final_quantum || c3 != b'=') {
                 return.invalid_padding;
             }
-            if ((v1 & 0x0fu8) != 0u8) {
+            if ((v1 & 0x0f) != 0) {
                 return.noncanonical_tail;
             }
             destination[destination_pos] = prefix.bits[16 .. 24];
-            destination_len = destination_pos + 1usize;
+            destination_len = destination_pos + 1;
             return.none;
         }
         const u8 v2 = inverse[c2];
         if (v2 == invalid) {
             return.invalid_byte;
         }
-        const u32 first_three = prefix | (u32(v2) << 6u32);
+        const u32 first_three = prefix | (u32(v2) << 6);
         if (c3 == b'=') {
             if (!final_quantum) {
                 return.invalid_padding;
             }
-            if ((v2 & 0x03u8) != 0u8) {
+            if ((v2 & 0x03) != 0) {
                 return.noncanonical_tail;
             }
-            destination[destination_pos + 0usize] = first_three.bits[16 .. 24];
-            destination[destination_pos + 1usize] = first_three.bits[8 .. 16];
-            destination_len = destination_pos + 2usize;
+            destination[destination_pos + 0] = first_three.bits[16 .. 24];
+            destination[destination_pos + 1] = first_three.bits[8 .. 16];
+            destination_len = destination_pos + 2;
             return.none;
         }
         const u8 v3 = inverse[c3];
@@ -121,11 +121,11 @@ DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usiz
             return.invalid_byte;
         }
         const u32 all_four = first_three | u32(v3);
-        destination[destination_pos + 0usize] = all_four.bits[16 .. 24];
-        destination[destination_pos + 1usize] = all_four.bits[8 .. 16];
-        destination[destination_pos + 2usize] = all_four.bits[0 .. 8];
-        source_pos += 4usize;
-        destination_pos += 3usize;
+        destination[destination_pos + 0] = all_four.bits[16 .. 24];
+        destination[destination_pos + 1] = all_four.bits[8 .. 16];
+        destination[destination_pos + 2] = all_four.bits[0 .. 8];
+        source_pos += 4;
+        destination_pos += 3;
     }
     destination_len = destination_pos;
     return.none;
@@ -135,14 +135,14 @@ bool bytes_equal(const u8[] left, const u8[] right) {
     if (left.len != right.len) {
         return false;
     }
-    var usize left_index = 0usize;
-    var usize right_index = 0usize;
+    var usize left_index = 0;
+    var usize right_index = 0;
     while (left_index < left.len && right_index < right.len) {
         if (left[left_index] != right[right_index]) {
             return false;
         }
-        left_index += 1usize;
-        right_index += 1usize;
+        left_index += 1;
+        right_index += 1;
     }
     return true;
 }
@@ -152,11 +152,11 @@ bool test_one_byte_tail() {
     const u8[4] expected = b"TQ==";
     var u8[4] encoded;
     var u8[3] decoded;
-    if (encode(plain, encoded) != 4usize || !bytes_equal(encoded, expected)) {
+    if (encode(plain, encoded) != 4 || !bytes_equal(encoded, expected)) {
         return false;
     }
-    var usize decoded_len = 0usize;
-    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 1usize && decoded[0usize] == b'M';
+    var usize decoded_len = 0;
+    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 1 && decoded[0] == b'M';
 }
 
 bool test_two_byte_tail() {
@@ -164,11 +164,11 @@ bool test_two_byte_tail() {
     const u8[4] expected = b"TWE=";
     var u8[4] encoded;
     var u8[3] decoded;
-    if (encode(plain, encoded) != 4usize || !bytes_equal(encoded, expected)) {
+    if (encode(plain, encoded) != 4 || !bytes_equal(encoded, expected)) {
         return false;
     }
-    var usize decoded_len = 0usize;
-    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 2usize && decoded[0usize] == b'M' && decoded[1usize] == b'a';
+    var usize decoded_len = 0;
+    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 2 && decoded[0] == b'M' && decoded[1] == b'a';
 }
 
 bool test_full_group_and_tail() {
@@ -176,11 +176,11 @@ bool test_full_group_and_tail() {
     const u8[8] expected = b"TWFueQ==";
     var u8[8] encoded;
     var u8[6] decoded;
-    if (encode(plain, encoded) != 8usize || !bytes_equal(encoded, expected)) {
+    if (encode(plain, encoded) != 8 || !bytes_equal(encoded, expected)) {
         return false;
     }
-    var usize decoded_len = 0usize;
-    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 4usize && decoded[0usize] == b'M' && decoded[1usize] == b'a' && decoded[2usize] == b'n' && decoded[3usize] == b'y';
+    var usize decoded_len = 0;
+    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 4 && decoded[0] == b'M' && decoded[1] == b'a' && decoded[2] == b'n' && decoded[3] == b'y';
 }
 
 bool test_invalid_input() {
@@ -190,7 +190,7 @@ bool test_invalid_input() {
     const u8[4] noncanonical_tail = b"TR==";
     const u8[3] incomplete_quantum = b"TQ=";
     var u8[6] decoded;
-    var usize decoded_len = 0usize;
+    var usize decoded_len = 0;
     return decode(invalid_byte, decoded, decoded_len) == DecodeError.invalid_byte && decode(
         invalid_padding,
         decoded,
@@ -208,23 +208,23 @@ i32 main() {
     var u8[36] encoded;
     var u8[27] decoded;
     if (encode(plain, encoded) != expected.len || !bytes_equal(encoded, expected)) {
-        return 1i32;
+        return 1;
     }
-    var usize decoded_len = 0usize;
+    var usize decoded_len = 0;
     if (decode(encoded, decoded, decoded_len) != DecodeError.none) {
-        return 2i32;
+        return 2;
     }
     if (decoded_len != plain.len || !bytes_equal(decoded, plain)) {
-        return 3i32;
+        return 3;
     }
     if (!test_one_byte_tail() || !test_two_byte_tail() || !test_full_group_and_tail()) {
-        return 4i32;
+        return 4;
     }
     if (!test_invalid_input()) {
-        return 5i32;
+        return 5;
     }
     print(encoded);
     print(decoded);
     eprint(b"base64 round trip ok");
-    return 0i32;
+    return 0;
 }

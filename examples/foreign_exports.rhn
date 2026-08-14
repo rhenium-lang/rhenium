@@ -9,8 +9,8 @@ export c u32 c_add(u32 left, u32 right) {
     }
 }
 
-export c u8 first(noalias const u8[] bytes) requires bytes.len > 0usize {
-    return bytes[0usize];
+export c u8 first(noalias const u8[] bytes) requires bytes.len > 0 {
+    return bytes[0];
 }
 
 export c Mode c_echo(Mode value) {

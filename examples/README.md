@@ -8,11 +8,13 @@ running in a relaxed example mode. Focused semantic tests cover explicit loop
 invariants; examples do not add proof annotations merely to satisfy a feature
 quota.
 
-The integer examples normally leave literals unsuffixed when a declaration,
-argument, return type, or concrete operand determines the exact width. The
-Gregorian, `n_choose_k`, Fibonacci, and GCD programs are integration coverage
-for this contextual typing. Suffixes remain where they communicate independent
-width intent rather than merely repeating an already-known type.
+All examples leave integer literals unsuffixed when a declaration, argument,
+return type, or concrete operand determines the exact width. This makes the
+whole corpus integration coverage for contextual typing across contracts,
+indexes, shifts, lookup tables, bit masks, calls, and control flow. The sole
+remaining suffixed integer literal is `7u32` in `float64(7u32)`, where the
+suffix deliberately specifies the concrete source width of a cross-domain
+conversion rather than repeating surrounding integer context.
 
 | Program | Demonstrates | Expected exit |
 | --- | --- | ---: |

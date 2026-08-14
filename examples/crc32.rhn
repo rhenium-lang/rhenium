@@ -1,16 +1,16 @@
 module examples.crc32;
 u32 crc32(const u8[] input) {
-    var u32 crc = 0xffffffffu32;
+    var u32 crc = 0xffffffff;
     for (u8 byte in input) {
         crc = crc ^ u32(byte);
-        var u8 bit = 0u8;
-        while (bit < 8u8) {
-            if ((crc & 1u32) != 0u32) {
-                crc = (crc >> 1u32) ^ 0xedb88320u32;
+        var u8 bit = 0;
+        while (bit < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xedb88320;
             } else {
-                crc = crc >> 1u32;
+                crc = crc >> 1;
             }
-            bit += 1u8;
+            bit += 1;
         }
     }
     return ~crc;

@@ -1,35 +1,35 @@
 module examples.mini_regex;
 // A deliberately small regular-expression engine: `.` and postfix `*`.
-bool match_here(const u8[] pattern, usize pattern_pos, const u8[] text, usize text_pos) requires pattern.len <= usize.max - 2usize requires text.len < usize.max {
+bool match_here(const u8[] pattern, usize pattern_pos, const u8[] text, usize text_pos) requires pattern.len <= usize.max - 2 requires text.len < usize.max {
     if (pattern_pos >= pattern.len) {
         return pattern_pos == pattern.len && text_pos == text.len;
     }
-    const bool has_star = pattern_pos + 1usize < pattern.len && pattern[pattern_pos + 1usize] == b'*';
+    const bool has_star = pattern_pos + 1 < pattern.len && pattern[pattern_pos + 1] == b'*';
     if (has_star) {
         var usize cursor = text_pos;
-        if (match_here(pattern, pattern_pos + 2usize, text, cursor)) {
+        if (match_here(pattern, pattern_pos + 2, text, cursor)) {
             return true;
         }
         while (cursor < text.len && (pattern[pattern_pos] == b'.' || pattern[pattern_pos] == text[cursor])) {
-            cursor += 1usize;
-            if (match_here(pattern, pattern_pos + 2usize, text, cursor)) {
+            cursor += 1;
+            if (match_here(pattern, pattern_pos + 2, text, cursor)) {
                 return true;
             }
         }
         return false;
     }
     if (text_pos < text.len && (pattern[pattern_pos] == b'.' || pattern[pattern_pos] == text[text_pos])) {
-        return match_here(pattern, pattern_pos + 1usize, text, text_pos + 1usize);
+        return match_here(pattern, pattern_pos + 1, text, text_pos + 1);
     }
     return false;
 }
 
-bool regex_match(const u8[] pattern, const u8[] text) requires pattern.len <= usize.max - 2usize requires text.len < usize.max {
-    return match_here(pattern, 0usize, text, 0usize);
+bool regex_match(const u8[] pattern, const u8[] text) requires pattern.len <= usize.max - 2 requires text.len < usize.max {
+    return match_here(pattern, 0, text, 0);
 }
 
 const u8[5] expression = b"ab.*z";
 const u8[12] candidate = b"ab-rhenium-z";
 i32 main() {
-    return regex_match(expression, candidate) ? 0i32 : 1i32;
+    return regex_match(expression, candidate) ? 0 : 1;
 }

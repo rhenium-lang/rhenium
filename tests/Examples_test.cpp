@@ -1,5 +1,7 @@
 #include "Compiler.h"
 #include "Formatter.h"
+#include "Lexer.h"
+#include "Literals.h"
 #include "Parser.h"
 #include "Source.h"
 
@@ -157,6 +159,49 @@ namespace
 			std::remove(output_path.c_str());
 		}
 		EXPECT_GE(contract_count, 8u);
+	}
+
+	TEST(RheniumExamples, UsesIntegerSuffixOnlyForAnIntentionalConversionSourceWidth)
+	{
+		const char* examples[] = {
+			"base64_codec.rhn",
+			"binary_search.rhn",
+			"crc32.rhn",
+			"fibonacci.rhn",
+			"floating_point.rhn",
+			"fnv1a.rhn",
+			"foreign_exports.rhn",
+			"gcd.rhn",
+			"gregorian_to_julian_day.rhn",
+			"mini_regex.rhn",
+			"n_choose_k.rhn",
+			"parse_decimal.rhn",
+			"utf8_validate.rhn",
+			"wildcard_match.rhn",
+		};
+		std::vector<std::string> suffixed_literals;
+		for (const char* example: examples)
+		{
+			const std::string source = Read(std::string("examples/") + example);
+			Lexer             lexer(source);
+			for (;;)
+			{
+				const Token token = lexer.Next();
+				if (token.kind == TokenKind::End)
+					break;
+				if (token.kind != TokenKind::Integer)
+					continue;
+				const ParsedIntegerLiteral literal = ParseIntegerLiteral(token.text);
+				ASSERT_TRUE(literal.valid) << example << ": " << token.text;
+				if (!literal.suffix.empty())
+					suffixed_literals.push_back(
+						std::string(example) + ":" + std::string(token.text)
+					);
+			}
+			EXPECT_TRUE(lexer.TakeDiagnostics().empty()) << example;
+		}
+
+		EXPECT_EQ(suffixed_literals, std::vector<std::string>({"floating_point.rhn:7u32"}));
 	}
 
 	TEST(RheniumExamples, GregorianJulianDayRejectsInvalidDatesAtCompileTime)

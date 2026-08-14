@@ -29,5 +29,5 @@ i32 main() {
     const float128 squared_quad = square_quad(quad_value);
     const float64 infinity = 1.0 / 0.0;
     const float64 not_a_number = 0.0 / 0.0;
-    return midpoint == 4.0 && boiling == 212.0 && converted_count == 3.5 && doubled_half == 3.0 && squared_quad == 9.0 && infinity > 1.0 && not_a_number != not_a_number ? 0i32 : 1i32;
+    return midpoint == 4.0 && boiling == 212.0 && converted_count == 3.5 && doubled_half == 3.0 && squared_quad == 9.0 && infinity > 1.0 && not_a_number != not_a_number ? 0 : 1;
 }

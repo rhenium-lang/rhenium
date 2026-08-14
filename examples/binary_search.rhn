@@ -1,5 +1,7 @@
 module examples.binary_search;
-isize binary_search(const u8[] values, u8 needle) requires values.len <= usize(isize.max) {
+isize binary_search(const u8[] values, u8 needle)
+requires values.len <= usize(isize.max)
+{
     var usize first = 0;
     var usize last = values.len;
     while (first < last) {

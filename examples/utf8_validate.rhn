@@ -3,7 +3,9 @@ bool is_continuation(u8 byte) {
     return(byte & 0xc0) == 0x80;
 }
 
-bool valid_utf8(const u8[] input) requires input.len <= usize.max - 4 {
+bool valid_utf8(const u8[] input)
+requires input.len <= usize.max - 4
+{
     var usize index = 0;
     while (index < input.len) {
         const u8 first = input[index];

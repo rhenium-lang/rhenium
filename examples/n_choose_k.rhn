@@ -7,7 +7,9 @@ u32 min(u32 a, u32 b) {
     }
 }
 
-u32 n_choose_k(u32 n, u32 k) requires k <= n {
+u32 n_choose_k(u32 n, u32 k)
+requires k <= n
+{
     var u32 selected = min(k, n - k);
     var u32[selected + 1] dp;
     dp[0] = 1;

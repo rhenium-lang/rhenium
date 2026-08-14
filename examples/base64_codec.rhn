@@ -13,7 +13,9 @@ enum DecodeError: u8 {
     none, invalid_byte, invalid_padding, noncanonical_tail,
 }
 
-inline usize encoded_len(usize count) requires count <= 3 * (usize.max / 4) {
+inline usize encoded_len(usize count)
+requires count <= 3 * (usize.max / 4)
+{
     return((count + 2) / 3) * 4;
 }
 
@@ -21,9 +23,11 @@ inline usize decoded_capacity(usize count) {
     return(count / 4) * 3;
 } // Encode any byte slice. The destination contract is a caller obligation.
 
-usize encode(noalias const u8[] source, noalias u8[] destination) requires source.len <= 3 * (usize.max / 4) requires destination.len >= encoded_len(
-    source.len
-) requires destination.len <= usize.max - 3 {
+usize encode(noalias const u8[] source, noalias u8[] destination)
+requires source.len <= 3 * (usize.max / 4)
+requires destination.len >= encoded_len(source.len)
+requires destination.len <= usize.max - 3
+{
     var usize source_pos = 0;
     var usize destination_pos = 0;
     while (source_pos < source.len && source_pos + 2 < source.len) {
@@ -64,9 +68,11 @@ usize encode(noalias const u8[] source, noalias u8[] destination) requires sourc
 } // Decode an arbitrary number of complete Base64 quanta. Padding is accepted
 // only in the final quantum, and unused tail bits must be zero.
 
-DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usize destination_len) requires source.len <= usize.max - 3 requires destination.len >= decoded_capacity(
-    source.len
-) requires destination.len <= usize.max - 3 {
+DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usize destination_len)
+requires source.len <= usize.max - 3
+requires destination.len >= decoded_capacity(source.len)
+requires destination.len <= usize.max - 3
+{
     var usize source_pos = 0;
     var usize destination_pos = 0;
     destination_len = 0;

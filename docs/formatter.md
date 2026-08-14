@@ -67,12 +67,16 @@ It normalizes:
   atomic tokens;
 - one space after commas and colons where they are not line-broken;
 - braces and semicolon-terminated statements onto stable lines;
+- every function `requires` clause onto its own line, with the function body
+  brace on the line after the final contract;
 - C-style `for` separators within one header, wrapping the clauses only when
   the configured line length requires it;
 - labels onto their own indented lines and `goto` as an ordinary simple
   statement;
 - lexical `wrapping { ... }` regions as ordinary nested blocks;
-- long parenthesized parameter and argument groups into one item per line;
+- long parenthesized parameter and argument groups into one item per line, in
+  the same open-group/item/close-group shape used by Black; a function body
+  brace follows a vertically wrapped parameter list on its own line;
 - lookup-table entries, ranges, match arms, and control-flow headers.
 
 Leading line and block comments are retained as source-backed lexer trivia and

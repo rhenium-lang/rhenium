@@ -100,6 +100,80 @@ i32 main(){return combine(1i32,2i32,3i32,4i32);}
 		EXPECT_NE(wide.find("combine(i32 first_value, i32 second_value"), std::string::npos);
 	}
 
+	TEST(RheniumFormatter, PlacesFunctionContractsAndTheirBodyBraceOnDedicatedLines)
+	{
+		const std::string source =
+			R"rhn(usize encode(noalias const u8[]source,noalias u8[]destination)requires source.len<=3*(usize.max/4)requires destination.len>=encoded_len(source.len)requires destination.len<=usize.max-3{return 0;})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_EQ(
+			formatted,
+			R"rhn(usize encode(noalias const u8[] source, noalias u8[] destination)
+requires source.len <= 3 * (usize.max / 4)
+requires destination.len >= encoded_len(source.len)
+requires destination.len <= usize.max - 3
+{
+    return 0;
+}
+)rhn"
+		);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
+	TEST(RheniumFormatter, PlacesExternFunctionContractsOnDedicatedLines)
+	{
+		const std::string source =
+			R"rhn(extern bool accepts(u32 value)requires value>0 requires value<u32.max;)rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_EQ(
+			formatted,
+			R"rhn(extern bool accepts(u32 value)
+requires value > 0
+requires value < u32.max;
+)rhn"
+		);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
+	TEST(RheniumFormatter, SeparatesBodyBraceAfterVerticallyWrappedFunctionParameters)
+	{
+		const std::string source =
+			R"rhn(usize copy(noalias const u8[]source,noalias u8[]destination){return source.len;})rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+
+		const std::string narrow = Formatter().Format(source, *parsed.module, 48);
+		EXPECT_EQ(
+			narrow,
+			R"rhn(usize copy(
+    noalias const u8[] source,
+    noalias u8[] destination
+)
+{
+    return source.len;
+}
+)rhn"
+		);
+		ParseResult again = Parser(narrow).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(narrow, *again.module, 48), narrow);
+
+		const std::string wide = Formatter().Format(source, *parsed.module, 120);
+		EXPECT_NE(
+			wide.find("usize copy(noalias const u8[] source, noalias u8[] destination) {"),
+			std::string::npos
+		);
+	}
+
 	TEST(RheniumFormatter, FormatsUnaryBinaryConditionalAndAssignmentOperatorsUnambiguously)
 	{
 		const std::string source =

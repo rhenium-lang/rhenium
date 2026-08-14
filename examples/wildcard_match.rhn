@@ -1,6 +1,9 @@
 module examples.wildcard_match;
 // Matches `?` as one byte and `*` as any byte sequence.
-bool wildcard_match(const u8[] pattern, const u8[] text) requires pattern.len < usize.max requires text.len < usize.max {
+bool wildcard_match(const u8[] pattern, const u8[] text)
+requires pattern.len < usize.max
+requires text.len < usize.max
+{
     var usize pattern_pos = 0;
     var usize text_pos = 0;
     var usize star_pos = pattern.len;

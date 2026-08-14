@@ -1,6 +1,9 @@
 module examples.mini_regex;
 // A deliberately small regular-expression engine: `.` and postfix `*`.
-bool match_here(const u8[] pattern, usize pattern_pos, const u8[] text, usize text_pos) requires pattern.len <= usize.max - 2 requires text.len < usize.max {
+bool match_here(const u8[] pattern, usize pattern_pos, const u8[] text, usize text_pos)
+requires pattern.len <= usize.max - 2
+requires text.len < usize.max
+{
     if (pattern_pos >= pattern.len) {
         return pattern_pos == pattern.len && text_pos == text.len;
     }
@@ -24,7 +27,10 @@ bool match_here(const u8[] pattern, usize pattern_pos, const u8[] text, usize te
     return false;
 }
 
-bool regex_match(const u8[] pattern, const u8[] text) requires pattern.len <= usize.max - 2 requires text.len < usize.max {
+bool regex_match(const u8[] pattern, const u8[] text)
+requires pattern.len <= usize.max - 2
+requires text.len < usize.max
+{
     return match_here(pattern, 0, text, 0);
 }
 

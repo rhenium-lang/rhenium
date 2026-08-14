@@ -3,7 +3,10 @@ bool is_gregorian_leap_year(u32 year) {
     return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
 }
 
-u8 days_in_gregorian_month(u32 year, u8 month) requires month >= 1 requires month <= 12 {
+u8 days_in_gregorian_month(u32 year, u8 month)
+requires month >= 1
+requires month <= 12
+{
     if (month == 2) {
         return is_gregorian_leap_year(year) ? 29 : 28;
     }
@@ -13,10 +16,13 @@ u8 days_in_gregorian_month(u32 year, u8 month) requires month >= 1 requires mont
     return 31;
 }
 
-u64 gregorian_to_julian_day(u32 year, u8 month, u8 day) requires year >= 1 requires month >= 1 requires month <= 12 requires day >= 1 requires day <= days_in_gregorian_month(
-    year,
-    month
-) {
+u64 gregorian_to_julian_day(u32 year, u8 month, u8 day)
+requires year >= 1
+requires month >= 1
+requires month <= 12
+requires day >= 1
+requires day <= days_in_gregorian_month(year, month)
+{
     // A March-based calendar makes every month term nonnegative. Splitting the
     // shifted year into eras keeps the Gregorian leap correction additive.
     const u64 shifted_year = u64(year) + (month > 2 ? 4800 : 4799);

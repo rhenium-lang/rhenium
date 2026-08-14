@@ -308,6 +308,35 @@ namespace Rhenium
 			return offsets;
 		}
 
+		const FunctionDecl* ConsumeFunctionBody(
+			const Module& module,
+			std::size_t&  declaration_index,
+			std::size_t   brace_offset
+		)
+		{
+			while (declaration_index < module.declarations.size())
+			{
+				const auto& declaration = module.declarations[declaration_index];
+				if (!declaration->function || !declaration->function->body)
+				{
+					++declaration_index;
+					continue;
+				}
+				const FunctionDecl& function   = *declaration->function;
+				const std::size_t   body_brace = function.body->span.begin.offset;
+				if (body_brace < brace_offset)
+				{
+					++declaration_index;
+					continue;
+				}
+				if (body_brace != brace_offset)
+					return nullptr;
+				++declaration_index;
+				return &function;
+			}
+			return nullptr;
+		}
+
 		bool IsInType(const Token& token, const std::vector<SourceSpan>& spans)
 		{
 			for (const SourceSpan& span: spans)
@@ -316,6 +345,12 @@ namespace Rhenium
 					return true;
 			return false;
 		}
+
+		struct ParenthesisLayout
+		{
+			bool wrapped    = false;
+			bool for_header = false;
+		};
 	}  // namespace
 
 	std::string Formatter::Format(
@@ -330,12 +365,13 @@ namespace Rhenium
 		const std::vector<std::size_t> label_colons         = CollectLabelColons(module);
 		TokenKind                      previous             = TokenKind::End;
 		bool                           previous_in_type     = false;
+		bool                           previous_parenthesis_wrapped = false;
 		unsigned                       brace_depth          = 0;
 		unsigned                       pending_conditionals = 0;
 		unsigned                       cxx_export_pluses    = 0;
-		std::vector<bool>              wrapped_parentheses;
-		std::vector<bool>              for_parentheses;
+		std::vector<ParenthesisLayout> parentheses;
 		unsigned                       wrapped_depth = 0;
+		std::size_t                    function_body_declaration = 0;
 		for (;;)
 		{
 			const Token token = lexer.Next();
@@ -374,7 +410,15 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::LeftBrace)
 			{
-				writer.Space();
+				const FunctionDecl* function_body =
+					ConsumeFunctionBody(module, function_body_declaration, token.span.begin.offset);
+				const bool separate_function_body =
+					function_body
+					&& (previous_parenthesis_wrapped || !function_body->contracts.empty());
+				if (separate_function_body && !writer.LineStart())
+					writer.NewLine();
+				else
+					writer.Space();
 				writer.Text("{");
 				writer.NewLine();
 				writer.IncreaseIndent();
@@ -399,7 +443,7 @@ namespace Rhenium
 			if (token.kind == TokenKind::Semicolon)
 			{
 				writer.Text(";");
-				if (!for_parentheses.empty() && for_parentheses.back())
+				if (!parentheses.empty() && parentheses.back().for_header)
 				{
 					Lexer       lookahead = lexer;
 					const Token next      = lookahead.Next();
@@ -407,7 +451,7 @@ namespace Rhenium
 					{
 						// Keep empty C-style for clauses compact: `for (;;)`.
 					}
-					else if (!wrapped_parentheses.empty() && wrapped_parentheses.back())
+					else if (parentheses.back().wrapped)
 						writer.NewLine(false, wrapped_depth);
 					else
 						writer.Space();
@@ -420,7 +464,7 @@ namespace Rhenium
 			if (token.kind == TokenKind::Comma)
 			{
 				writer.Text(",");
-				if (!wrapped_parentheses.empty() && wrapped_parentheses.back())
+				if (!parentheses.empty() && parentheses.back().wrapped)
 					writer.NewLine(false, wrapped_depth);
 				else
 					writer.Space();
@@ -465,8 +509,7 @@ namespace Rhenium
 				writer.Text("(");
 				const bool wrap =
 					ShouldWrapParenthesizedGroup(lexer, writer.Column(), max_line_length);
-				wrapped_parentheses.push_back(wrap);
-				for_parentheses.push_back(for_header);
+				parentheses.push_back(ParenthesisLayout{wrap, for_header});
 				if (wrap)
 				{
 					++wrapped_depth;
@@ -477,13 +520,12 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::RightParen)
 			{
-				if (!for_parentheses.empty())
-					for_parentheses.pop_back();
-				if (!wrapped_parentheses.empty())
+				if (!parentheses.empty())
 				{
-					const bool wrapped = wrapped_parentheses.back();
-					wrapped_parentheses.pop_back();
-					if (wrapped)
+					const ParenthesisLayout layout = parentheses.back();
+					parentheses.pop_back();
+					previous_parenthesis_wrapped = layout.wrapped;
+					if (layout.wrapped)
 					{
 						if (wrapped_depth != 0)
 							--wrapped_depth;
@@ -494,6 +536,15 @@ namespace Rhenium
 					}
 				}
 				writer.Text(token.text);
+				previous = token.kind;
+				continue;
+			}
+			if (token.kind == TokenKind::KwRequires)
+			{
+				if (!writer.LineStart())
+					writer.NewLine();
+				writer.Text(token.text);
+				writer.Space();
 				previous = token.kind;
 				continue;
 			}

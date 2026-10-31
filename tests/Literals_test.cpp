@@ -39,6 +39,18 @@ namespace
 		EXPECT_EQ(parsed.value, std::numeric_limits<std::uint64_t>::max());
 	}
 
+	TEST(RheniumLiterals, KeepsIntegerPrecisionAboveTheBinary64Mantissa)
+	{
+		for (const char* spelling: {
+				 "9007199254740993", "9_007_199_254_740_993u64", "0x20000000000001u64",
+			 })
+		{
+			const ParsedIntegerLiteral parsed = ParseIntegerLiteral(spelling);
+			ASSERT_TRUE(parsed.valid) << parsed.error;
+			EXPECT_EQ(parsed.value, UINT64_C(9007199254740993));
+		}
+	}
+
 	TEST(RheniumLiterals, RejectsOverflowInvalidDigitsSuffixesAndSeparators)
 	{
 		for (const char* spelling: {

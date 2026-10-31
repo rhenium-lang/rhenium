@@ -29,6 +29,57 @@ namespace
 		EXPECT_TRUE(parsed.result.module->declarations.empty());
 	}
 
+	TEST(RheniumParser, DiagnosesMissingParenthesizedOperandsWithoutDereferencingThem)
+	{
+		for (const std::string expression: {"(;)", "((;))", "(,)", "(return)"})
+		{
+			SCOPED_TRACE(expression);
+			Parsed parsed = Parse("i32 main() { return " + expression + "; }");
+			ASSERT_NE(parsed.result.module, nullptr);
+			EXPECT_TRUE(HasErrors(parsed.result.diagnostics));
+		}
+	}
+
+	TEST(RheniumParser, DiagnosesMissingIndexRangeOperandsWithoutDereferencingThem)
+	{
+		for (const std::string expression: {
+				 "values[0..]", "values[0..=]", "values[;..1]", "values[;..=1]",
+				 "values[0..", "values[0..=", "values[;..]", "values[;..=]",
+			 })
+		{
+			SCOPED_TRACE(expression);
+			Parsed parsed = Parse("i32 main(u8[] values) { return " + expression + "; }");
+			ASSERT_NE(parsed.result.module, nullptr);
+			EXPECT_TRUE(HasErrors(parsed.result.diagnostics));
+		}
+	}
+
+	TEST(RheniumParser, TruncatedEditsKeepOwnedDiagnosticsWithinTheSource)
+	{
+		for (const std::string source: {
+				 "i32 main(u8[] values) { return values[0..1].len; }",
+				 "i32 main() { return call((1 + 2), 3 ? 4 : 5); }",
+				 "i32 main() { var u8[count + 1] values; return 0; }",
+				 "i32 main() { return lut(default = 0) { 1..3 => 5; }; }",
+			 })
+		{
+			SCOPED_TRACE(source);
+			ASSERT_FALSE(HasErrors(Parse(source).result.diagnostics));
+			for (std::size_t end = 0; end <= source.size(); ++end)
+			{
+				SCOPED_TRACE(end);
+				Parsed parsed = Parse(source.substr(0, end));
+				ASSERT_NE(parsed.result.module, nullptr);
+				for (const Diagnostic& diagnostic: parsed.result.diagnostics)
+				{
+					EXPECT_LE(diagnostic.span.begin.offset, diagnostic.span.end.offset);
+					EXPECT_LE(diagnostic.span.end.offset, end);
+					EXPECT_FALSE(diagnostic.message.empty());
+				}
+			}
+		}
+	}
+
 	TEST(RheniumParser, StoresDecodedIntegerMagnitudeAndSuffixBoundaryOnTheAst)
 	{
 		Parsed parsed = Parse(R"rhn(

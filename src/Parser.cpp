@@ -941,7 +941,10 @@ namespace Rhenium
 					range->text           = operation.text;
 					range->first          = std::move(index);
 					range->second         = ParseExpression();
-					range->span = SourceSpan::Join(range->first->span, range->second->span);
+					range->span = SourceSpan::Join(
+						range->first ? range->first->span : operation.span,
+						range->second ? range->second->span : operation.span
+					);
 					index       = std::move(range);
 				}
 				std::optional<Token> close =

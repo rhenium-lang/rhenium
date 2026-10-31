@@ -3,10 +3,17 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -231,5 +238,46 @@ namespace
 		EXPECT_EQ(buffer.tokens.front().span.begin.offset, 0u);
 		EXPECT_EQ(buffer.tokens.front().span.begin.line, 1u);
 		EXPECT_EQ(buffer.tokens.front().span.begin.column, 1u);
+	}
+
+	TEST(RheniumLexer, BoundedViewsAtAGuardPageNeverReadTheirSentinel)
+	{
+#if defined(__linux__) || defined(__APPLE__)
+		const long page_size = sysconf(_SC_PAGESIZE);
+		ASSERT_GT(page_size, 0);
+		const auto bytes = static_cast<std::size_t>(page_size);
+		void* memory = mmap(nullptr, 2 * bytes, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		ASSERT_NE(memory, MAP_FAILED);
+		auto release = [bytes](void* value) { munmap(value, 2 * bytes); };
+		std::unique_ptr<void, decltype(release)> owner(memory, release);
+		char* end = static_cast<char*>(memory) + bytes;
+		ASSERT_EQ(mprotect(end, bytes, PROT_NONE), 0);
+		const std::string_view samples[] = {
+			"", "identifier", "9007199254740993", "0x", "0b", "1e+", ".", "..", "..=",
+			"/", "/*", "//", "\"", "\"\\", "b'", "'", "<<", "@", " ",
+			std::string_view("\0", 1),
+		};
+		for (const auto sample: samples)
+		{
+			SCOPED_TRACE(std::string(sample));
+			char* start = end - sample.size();
+			if (!sample.empty()) std::memcpy(start, sample.data(), sample.size());
+			Lexer lexer(std::string_view(start, sample.size()));
+			bool finished = false;
+			for (std::size_t step = 0; step < sample.size() + 2; ++step)
+			{
+				const Token token = lexer.Next();
+				EXPECT_LE(token.span.begin.offset, token.span.end.offset);
+				EXPECT_LE(token.span.end.offset, sample.size());
+				if (token.kind == TokenKind::End) { finished = true; break; }
+			}
+			EXPECT_TRUE(finished);
+			for (const auto& diagnostic: lexer.TakeDiagnostics())
+				EXPECT_LE(diagnostic.span.end.offset, sample.size());
+		}
+#else
+		GTEST_SKIP() << "Guard-page allocation is available on Linux and macOS";
+#endif
 	}
 }  // namespace

@@ -25,6 +25,7 @@ home:
 - [`../../../tools/vscode-rhenium/README.md`](../../../tools/vscode-rhenium/README.md)
   documents the `.rhn` VS Code extension.
 - [`tooling.md`](tooling.md) lists build, test, run, and package targets.
+  correctness/editor audit, regression evidence and remaining qualification.
 - [`../examples/README.md`](../examples/README.md) indexes the
   executable example corpus.
 

@@ -74,7 +74,10 @@ editor-only literal type.
 LSP locations are computed from byte-based compiler spans with explicit UTF-8
 to UTF-16 conversion. Astral Unicode characters therefore occupy two LSP
 character units, while the compiler continues to preserve byte-exact source
-offsets.
+offsets. Positions clamp to line content, excluding CRLF/LF, and never split a
+valid code point. Malformed UTF-8 advances one byte/replacement unit at a time
+in position mapping; this does not add source validation to the language.
+Empty compiler spans, including end-of-file errors, remain empty protocol ranges.
 
 To keep responses bounded, one publication contains at most 256 diagnostics
 and each message is limited to 2048 bytes.

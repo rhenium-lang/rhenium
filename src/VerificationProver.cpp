@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -9,6 +10,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -2140,6 +2142,8 @@ namespace Rhenium
 			}
 
 			VerificationProofResult Run();
+			void                    PrepareSpecSummaries();
+			VerificationProofResult RunOne(std::size_t function_index);
 
 		private:
 			struct BlockInput
@@ -12702,18 +12706,37 @@ namespace Rhenium
 			}
 		}
 
-		VerificationProofResult IRProver::Run()
+		void IRProver::PrepareSpecSummaries()
 		{
-			m_result.checked   = true;
-			m_result.supported = true;
-			// Precompute pure spec summaries first so symbolic unfolding in any function
-			// or lemma is declaration-order independent and read-only during queries.
 			for (const VerificationFunction& function: m_module.functions)
 				if (function.is_spec)
 				{
 					m_fact_storage.Reset();
 					(void)GetFunctionSummary(function);
 				}
+		}
+
+		VerificationProofResult IRProver::RunOne(std::size_t function_index)
+		{
+			m_result           = VerificationProofResult{};
+			m_result.checked   = true;
+			m_result.supported = true;
+			m_fact_storage.Reset();
+			AnalyzeFunction(m_module.functions[function_index], true);
+			m_result.statistics.terms_interned   = m_terms.Size();
+			m_result.statistics.peak_fact_chunks = m_fact_storage.PeakChunkCount();
+			m_result.statistics.fact_arena_pages = m_fact_storage.PageCount();
+			m_result.complete = m_result.supported && m_result.unresolved_count == 0;
+			return std::move(m_result);
+		}
+
+		VerificationProofResult IRProver::Run()
+		{
+			m_result.checked   = true;
+			m_result.supported = true;
+			// Precompute pure spec summaries first so symbolic unfolding in any function
+			// or lemma is declaration-order independent and read-only during queries.
+			PrepareSpecSummaries();
 			for (const VerificationFunction& function: m_module.functions)
 			{
 				if (function.is_imported)
@@ -12724,34 +12747,127 @@ namespace Rhenium
 				m_fact_storage.Reset();
 				AnalyzeFunction(function, true);
 			}
-			m_result.statistics.terms_interned   = m_terms.Size();
-			m_result.statistics.peak_fact_chunks = m_fact_storage.PeakChunkCount();
-			m_result.statistics.fact_arena_pages = m_fact_storage.PageCount();
+			m_result.statistics.terms_interned      = m_terms.Size();
+			m_result.statistics.peak_fact_chunks    = m_fact_storage.PeakChunkCount();
+			m_result.statistics.fact_arena_pages    = m_fact_storage.PageCount();
+			m_result.statistics.worker_threads_used = 1;
 			m_result.complete = m_result.supported && m_result.unresolved_count == 0;
 			return std::move(m_result);
 		}
 	}  // namespace
 
-	VerificationProofResult ProveVerificationIR(const VerificationModule& module)
+	VerificationProofResult ProveVerificationIR(
+		const VerificationModule& module,
+		unsigned                  max_threads
+	)
 	{
 		const std::vector<VerificationIRIssue> issues = VerifyVerificationIR(module);
-		if (issues.empty())
+		if (!issues.empty())
+		{
+			VerificationProofResult result;
+			for (const VerificationIRIssue& issue: issues)
+				result.diagnostics.push_back(
+					Diagnostic{
+						DiagnosticSeverity::Error,
+						DiagnosticPhase::Prover,
+						issue.span,
+						"internal verification IR invariant failed",
+						issue.message,
+					}
+				);
+			result.checked   = true;
+			result.supported = false;
+			result.complete  = false;
+			return result;
+		}
+
+		std::vector<std::size_t> work;
+		work.reserve(module.functions.size());
+		for (std::size_t idx = 0; idx < module.functions.size(); ++idx)
+			if (!module.functions[idx].is_imported && module.functions[idx].entry)
+				work.push_back(idx);
+
+		std::size_t worker_count = 1;
+		if (work.size() >= 4 && max_threads != 1)
+		{
+			if (max_threads > 1)
+				worker_count = std::min<std::size_t>(max_threads, work.size());
+			else
+			{
+				const unsigned    hw  = std::thread::hardware_concurrency();
+				const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 8u) : 1u;
+				worker_count          = std::min<std::size_t>(cap, work.size());
+			}
+		}
+		if (worker_count <= 1)
 			return IRProver(module).Run();
 
-		VerificationProofResult result;
-		for (const VerificationIRIssue& issue: issues)
-			result.diagnostics.push_back(
-				Diagnostic{
-					DiagnosticSeverity::Error,
-					DiagnosticPhase::Prover,
-					issue.span,
-					"internal verification IR invariant failed",
-					issue.message,
-				}
+		std::vector<VerificationProofResult> slot_results(work.size());
+		std::atomic<std::size_t>             next_slot{0};
+		auto worker_loop = [&]()
+		{
+			IRProver prover(module);
+			prover.PrepareSpecSummaries();
+			for (;;)
+			{
+				const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed);
+				if (slot >= work.size())
+					break;
+				slot_results[slot] = prover.RunOne(work[slot]);
+			}
+		};
+
+		std::vector<std::thread> workers;
+		workers.reserve(worker_count - 1);
+		for (std::size_t t = 1; t < worker_count; ++t)
+			workers.emplace_back(worker_loop);
+		worker_loop();
+		for (std::thread& t: workers)
+			t.join();
+
+		// Merge strictly in ascending function-ID order so diagnostics, outcomes,
+		// and completeness are 100% deterministic regardless of scheduling order.
+		VerificationProofResult merged;
+		merged.checked                        = true;
+		merged.supported                      = true;
+		merged.statistics.worker_threads_used = worker_count;
+		for (VerificationProofResult& slot: slot_results)
+		{
+			merged.diagnostics.insert(
+				merged.diagnostics.end(),
+				std::make_move_iterator(slot.diagnostics.begin()),
+				std::make_move_iterator(slot.diagnostics.end())
 			);
-		result.checked   = true;
-		result.supported = issues.empty();
-		result.complete  = false;
-		return result;
+			merged.outcomes.insert(
+				merged.outcomes.end(),
+				std::make_move_iterator(slot.outcomes.begin()),
+				std::make_move_iterator(slot.outcomes.end())
+			);
+			merged.unresolved_count += slot.unresolved_count;
+			merged.supported = merged.supported && slot.supported;
+			merged.statistics.functions_analyzed += slot.statistics.functions_analyzed;
+			merged.statistics.function_summaries_computed +=
+				slot.statistics.function_summaries_computed;
+			merged.statistics.guarded_summaries_computed +=
+				slot.statistics.guarded_summaries_computed;
+			merged.statistics.guarded_summary_cases += slot.statistics.guarded_summary_cases;
+			merged.statistics.guarded_summary_budget_fallbacks +=
+				slot.statistics.guarded_summary_budget_fallbacks;
+			merged.statistics.block_transfers += slot.statistics.block_transfers;
+			merged.statistics.call_transfers += slot.statistics.call_transfers;
+			merged.statistics.call_contracts_checked += slot.statistics.call_contracts_checked;
+			merged.statistics.fixed_point_budget_exhaustions +=
+				slot.statistics.fixed_point_budget_exhaustions;
+			merged.statistics.narrowing_rounds += slot.statistics.narrowing_rounds;
+			merged.statistics.region_range_updates += slot.statistics.region_range_updates;
+			merged.statistics.terms_interned =
+				std::max(merged.statistics.terms_interned, slot.statistics.terms_interned);
+			merged.statistics.peak_fact_chunks =
+				std::max(merged.statistics.peak_fact_chunks, slot.statistics.peak_fact_chunks);
+			merged.statistics.fact_arena_pages =
+				std::max(merged.statistics.fact_arena_pages, slot.statistics.fact_arena_pages);
+		}
+		merged.complete = merged.supported && merged.unresolved_count == 0;
+		return merged;
 	}
 }  // namespace Rhenium

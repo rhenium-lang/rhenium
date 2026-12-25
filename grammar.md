@@ -5,42 +5,48 @@ meaning; quoted words are literal tokens. `IDENT`, `INTEGER`, `FLOAT`,
 `STRING`, `BYTE_STRING`, and `BYTE_CHAR` are lexer tokens.
 
 ```ebnf
-module          ::= module-decl? declaration* EOF ;
+module          ::= module-decl? import-decl* declaration* EOF ;
 module-decl     ::= "module" qualified-name ";" ;
+import-decl     ::= "import" qualified-name ("as" IDENT)? ";" ;
 qualified-name ::= IDENT ("." IDENT)* ;
 
 declaration     ::= function-decl | enum-decl | struct-decl | union-decl | global-decl ;
 
-global-decl     ::= "const" type IDENT "=" expression ";" ;
+global-decl     ::= "pub"? "const" type IDENT "=" expression ";" ;
 
-struct-decl     ::= "consume"? "struct" IDENT "{"
+struct-decl     ::= "pub"? "consume"? "struct" IDENT "{"
                     (struct-field | struct-invariant)*
                     "}" ";"? ;
 struct-field    ::= "const"? type IDENT ";" ;
 struct-invariant ::= "invariant" expression ";" ;
 
-union-decl      ::= "union" IDENT "{" union-variant* "}" ";"? ;
+union-decl      ::= "pub"? "union" IDENT "{" union-variant* "}" ";"? ;
 union-variant   ::= "const"? type IDENT ";" ;
 
-enum-decl       ::= "enum" IDENT (":" type)? "{"
+enum-decl       ::= "pub"? "enum" IDENT (":" type)? "{"
                     enum-case (("," | ";") enum-case)* ("," | ";")?
                     "}" ";"? ;
 enum-case       ::= IDENT ("=" expression)? ;
 
-function-decl   ::= function-modifier* type IDENT parameters
-                    requires-clause*
+function-decl   ::= function-modifier* (type IDENT | "lemma" IDENT) parameters
+                    function-clause*
                     (block | ";") ;
-function-modifier ::= export-modifier | "inline" | "extern" ;
+function-modifier ::= "pub" | export-modifier | "inline" | "extern" | "spec" ;
 export-modifier ::= "export" ("c" ("++")?)? ;
 parameters      ::= "(" (parameter ("," parameter)* ","?)? ")" ;
 parameter       ::= parameter-qualifier* type IDENT ;
 parameter-qualifier ::= "noalias" | "out" | "consume" ;
-requires-clause ::= "requires" expression ";"? ;
+function-clause ::= "requires" expression ";"?
+                  | "ensures" expression ";"?
+                  | "modifies" (IDENT ("," IDENT)*)? ";"?
+                  | "reads" (IDENT ("," IDENT)*)? ";"?
+                  | "decreases" expression ";"? ;
 
-type            ::= "const"? IDENT type-suffix* ;
+type            ::= "const"? qualified-type-name type-suffix* ;
+qualified-type-name ::= IDENT ("." IDENT)? ;
 type-suffix     ::= "*" | "[" INTEGER? "]" ;
 local-type      ::= type
-                  | "const"? IDENT type-suffix* "[" expression "]" ;
+                  | "const"? qualified-type-name type-suffix* "[" expression "]" ;
 
 block           ::= "{" statement* "}" ;
 statement       ::= block
@@ -57,7 +63,10 @@ statement       ::= block
                   | goto-stmt
                   | wrapping-stmt
                   | defer-stmt
+                  | assert-stmt
                   | label-stmt ;
+
+assert-stmt     ::= "assert" expression ";" ;
 
 variable-decl   ::= local-type IDENT ("=" expression)? ";" ;
 assignment-stmt ::= expression assignment-op expression ";"
@@ -69,12 +78,14 @@ expression-stmt ::= expression ";" ;
 if-stmt         ::= "if" "("? expression ")"? block
                     ("else" (if-stmt | block))? ;
 while-stmt      ::= "while" "("? expression ")"?
-                    ("invariant" expression)? block ;
+                    loop-clause* block ;
 for-stmt        ::= range-for-stmt | c-for-stmt ;
 range-for-stmt  ::= "for" "("? type IDENT "in" expression ")"? block ;
 c-for-stmt      ::= "for" "(" c-for-init? ";" expression? ";"
                     c-for-iteration? ")"
-                    ("invariant" expression)? block ;
+                    loop-clause* block ;
+loop-clause     ::= "invariant" expression
+                  | "decreases" expression ;
 c-for-init      ::= local-type IDENT ("=" expression)?
                   | assignment-clause
                   | expression ;
@@ -111,10 +122,12 @@ member          ::= "." IDENT ;
 primary         ::= INTEGER | FLOAT | STRING | BYTE_STRING | BYTE_CHAR
                   | "true" | "false" | IDENT | "." IDENT
                   | ("sizeof" | "alignof") "(" type ")"
+                  | "old" "(" expression ")"
+                  | "forall" "(" type IDENT "in" range ")" expression
                   | compound-literal
                   | "(" expression ")" | lut-expression ;
 
-compound-literal ::= (IDENT ("[" INTEGER "]")*)? "{"
+compound-literal ::= (qualified-type-name ("[" INTEGER "]")*)? "{"
                      (compound-item ("," compound-item)* ","?)?
                      "}" ;
 compound-item    ::= ("." IDENT "=")? expression ;
@@ -185,3 +198,16 @@ fully proof-checked on every exit edge. `consume struct` declares a linear
 resource handle that cannot be leaked, discarded, or double-consumed; passing
 it to a `consume` parameter (directly or via `defer`), returning it, or moving
 it into a tagged `union` transfers ownership statically at compile time.
+
+`import a.b;` (default alias `b`) and `import a.b as alias;` bind public (`pub`)
+declarations from compiled `.rhi` module interfaces under `alias.Symbol` /
+`alias.Type`. Module declarations are private by default; `pub` exposes
+declarations into `.rhi` and requires all referenced types in public signatures
+to be `pub`.
+
+Function specifications accept `requires`, `ensures` (with contextual `result`
+and `old(...)` pre-state references), `modifies` / `reads` frame clauses, and
+`decreases` termination measures. Pure ghost `spec` functions, `lemma`
+declarations, bounded `forall (T v in lo..hi)` / `lo..=hi` quantifiers, and
+inline `assert` checkpoints are verified at compile time and erased completely
+before LLVM emission.

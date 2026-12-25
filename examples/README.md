@@ -24,11 +24,11 @@ conversion rather than repeating surrounding integer context.
 | `mini_regex.rhn` | recursive `.`/`*` regular-expression matcher | 0 |
 | `crc32.rhn` | range-for, bitwise operations, shifts, and explicit result truncation | 38 |
 | `utf8_validate.rhn` | byte classification and short-circuit bounds logic | 0 |
-| `binary_search.rhn` | logarithmic search and signed sentinel result | 4 |
+| `binary_search.rhn` | logarithmic search with functional `ensures`, `reads` frame, `decreases` termination, and opaque caller `assert`s | 4 |
 | `fnv1a.rhn` | native-width hashing and wrapping multiplication | 0 |
 | `base64_codec.rhn` | arbitrary-length strict Base64 encode/decode with tails, `u6`, `lut`, contracts, bit extraction, and hosted output | 0 |
 | `parse_decimal.rhn` | checked multiply/add overflow, enum errors, and an `out` parameter | 255 |
-| `n_choose_k.rhn` | complementary affine bounds, C-style loops, runtime-sized arrays, and compile-time Pascal-envelope overflow proof | 0 |
+| `n_choose_k.rhn` | user-defined ghost `spec choose_bounded`, inductive `lemma`s, `forall` loop invariants, runtime-sized arrays, and zero-runtime-overhead overflow proof | 0 |
 | `gregorian_to_julian_day.rhn` | a contract-validated proleptic Gregorian date, widened calendar arithmetic, and no proof-only control flow | 0 |
 | `floating_point.rhn` | all four IEEE widths, exact-width literals, arithmetic, NaN/infinity comparison, and explicit integer conversion | 0 |
 | `tlv_packet.rhn` | zero-copy TLV parser using `struct` invariants, tagged `union` payload `match`, half-open sub-slices, `defer`, and linear `consume` session handles | 0 |

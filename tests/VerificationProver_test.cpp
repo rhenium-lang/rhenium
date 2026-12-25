@@ -2432,4 +2432,94 @@ void check_opacity() {
 		EXPECT_FALSE(opaque.proof.complete);
 		EXPECT_TRUE(HasProofMessage(opaque.proof, "cannot establish `assert` condition"));
 	}
+
+	TEST(RheniumVerificationProver, ParallelVerificationMatchesSequentialDeterministically)
+	{
+		// Build a module with >8 independent functions, specs, lemmas, and both proved and
+		// failing functions to verify exact deterministic ordering across threads.
+		const std::string valid_source = R"rhn(
+spec u32 twice(u32 x) requires x <= 1000 { return x + x; }
+lemma twice_ge(u32 x) requires x <= 1000 ensures twice(x) >= x {}
+
+u32 f0(u32 x) requires x <= 500 ensures result == x + 1 { return x + 1; }
+u32 f1(u32 x) requires x <= 500 ensures result >= x { twice_ge(x); assert twice(x) >= x; return x; }
+u32 f2(const u8[] a, usize i) requires i < a.len { return u32(a[i]); }
+u32 f3(u32 a, u32 b) requires a <= 100 requires b <= 100 ensures result <= 200 { return a + b; }
+u32 f4(u32 n) requires n <= 50 {
+    u32 s = 0;
+    for (u32 i = 0; i < n; i++)
+    invariant i <= n
+    invariant s <= i
+    decreases n - i
+    {
+        s = i + 1;
+    }
+    return s;
+}
+u32 f5(u32 x) requires x <= 100 ensures result >= 1 { return f0(x); }
+u32 f6(u32 x, u32 y) requires y > 0 { return x / y; }
+u32 f7(i32 a, i32 b) requires a >= 0 requires b >= 0 requires b <= a { return u32(a - b); }
+)rhn";
+		ParseResult valid_p = Parser(valid_source).ParseModule();
+		ASSERT_FALSE(HasErrors(valid_p.diagnostics));
+		SemanticModel valid_s = TypeChecker().Check(*valid_p.module);
+		ASSERT_FALSE(HasErrors(valid_s.diagnostics));
+		VerificationBuildResult valid_ir = BuildVerificationIR(*valid_p.module, valid_s);
+		ASSERT_FALSE(HasErrors(valid_ir.diagnostics));
+
+		const VerificationProofResult seq = ProveVerificationIR(valid_ir.module, 1);
+		const VerificationProofResult par = ProveVerificationIR(valid_ir.module, 4);
+		EXPECT_TRUE(seq.complete);
+		EXPECT_TRUE(par.complete);
+		EXPECT_EQ(seq.statistics.worker_threads_used, 1u);
+		EXPECT_EQ(par.statistics.worker_threads_used, 4u);
+		EXPECT_EQ(par.statistics.functions_analyzed, seq.statistics.functions_analyzed);
+		ASSERT_EQ(par.outcomes.size(), seq.outcomes.size());
+		for (std::size_t i = 0; i < seq.outcomes.size(); ++i)
+		{
+			EXPECT_EQ(par.outcomes[i].kind, seq.outcomes[i].kind);
+			EXPECT_EQ(par.outcomes[i].span.begin.offset, seq.outcomes[i].span.begin.offset);
+			EXPECT_EQ(par.outcomes[i].proved, seq.outcomes[i].proved);
+		}
+		EXPECT_TRUE(par.diagnostics.empty());
+
+		// Module with multiple failing functions across 8 functions: diagnostics must match
+		// sequential order identically across repeated parallel runs.
+		const std::string mixed_source = R"rhn(
+u8 bad0(const u8[] a, usize i) { return a[i]; }
+u32 ok1(u32 x) requires x < 10 { return x + 1; }
+u32 bad2(u32 a, u32 b) { return a / b; }
+u32 ok3(u32 x) requires x < 10 { return x + 2; }
+u32 bad4(u32 a, u32 b) { return a + b; }
+u32 ok5(u32 x) requires x < 10 { return x + 3; }
+u32 bad6(u32 x) ensures result > 0 { return x; }
+u32 ok7(u32 x) requires x < 10 { return x + 4; }
+)rhn";
+		ParseResult mixed_p = Parser(mixed_source).ParseModule();
+		ASSERT_FALSE(HasErrors(mixed_p.diagnostics));
+		SemanticModel mixed_s = TypeChecker().Check(*mixed_p.module);
+		ASSERT_FALSE(HasErrors(mixed_s.diagnostics));
+		VerificationBuildResult mixed_ir = BuildVerificationIR(*mixed_p.module, mixed_s);
+		ASSERT_FALSE(HasErrors(mixed_ir.diagnostics));
+
+		const VerificationProofResult mixed_seq = ProveVerificationIR(mixed_ir.module, 1);
+		ASSERT_FALSE(mixed_seq.complete);
+		ASSERT_EQ(mixed_seq.diagnostics.size(), 4u);
+		for (int trial = 0; trial < 4; ++trial)
+		{
+			const VerificationProofResult mixed_par = ProveVerificationIR(mixed_ir.module, 4);
+			EXPECT_FALSE(mixed_par.complete);
+			EXPECT_EQ(mixed_par.statistics.worker_threads_used, 4u);
+			EXPECT_EQ(mixed_par.unresolved_count, mixed_seq.unresolved_count);
+			ASSERT_EQ(mixed_par.diagnostics.size(), mixed_seq.diagnostics.size());
+			for (std::size_t i = 0; i < mixed_seq.diagnostics.size(); ++i)
+			{
+				EXPECT_EQ(
+					mixed_par.diagnostics[i].span.begin.offset,
+					mixed_seq.diagnostics[i].span.begin.offset
+				);
+				EXPECT_EQ(mixed_par.diagnostics[i].message, mixed_seq.diagnostics[i].message);
+			}
+		}
+	}
 }  // namespace

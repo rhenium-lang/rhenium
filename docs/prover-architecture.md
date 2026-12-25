@@ -1,7 +1,12 @@
 # Prover audit and target architecture
 
-Status: Phases 0 through 2 and the bounded guarded-helper summary tier are
-complete. Phases 3 through 6 remain the forward architecture plan.
+Status: Phases 0 through 2.5, Pass 2 (signed+unsigned `i128` intervals and
+linear equivalence-class aliases), Pass 3 (`struct` invariants, tagged `union`s,
+sub-slices, lexical lifetimes, `defer`, linear `consume` handles), and Pass 4
+(`ensures`/`old`/`assert`, `modifies`/`reads`, `decreases`, pure `spec`,
+`lemma`, bounded `forall`, `.rhi` modular interfaces, parallel verification, and
+retirement of the hardcoded Pascal recognizer/`binomial_fits`) are complete.
+Tier-2 SMT fallback, content-addressed VC caching, and explicit `unsafe`
 
 ## Executive assessment
 
@@ -875,61 +880,51 @@ arbitrary declared integer widths and remains documented as a language limit.
   caching, and native Gregorian regressions cover the tier. A budget fallback
   is unknown and can only reject; it cannot authorize LLVM emission.
 
-### Phase 2.6: bounded local-array recurrences — complete
+### Phase 2.6 -> Pass 4: retired bespoke Pascal recognizer in favor of `spec`/`lemma`/`forall` — complete
 
-- One arena-backed whole-region interval per local array now covers
-  zero-initialization, indexed-store joins, read propagation, CFG joins, and
-  effect invalidation.
-- The compact Pascal envelope recognizer described above is covered by
-  positive tests under the conservative central-coefficient bound and negative
-  tests for competing writes, hidden induction-variable writes, cyclic
-  preheaders, non-unit descending cursors, and excessive row bounds.
-- A conservative regression removes `wrapping` under `requires n <= 34`; the
-  native `n_choose_k` example uses the stronger pair-specific
-  `binomial_fits` contract. Both generate ordinary LLVM addition only after
-  the compile-time obligation is discharged.
-- `binomial_fits` is a specification-only formal IR term. Exact constant calls,
-  complementary-minimum relations, and pair-specific fit predicates are
-  covered without runtime code, per-index states, body reanalysis at call
-  sites, or source-name special cases. Nonautomatic and competing-write shapes
-  fail closed.
+- The temporary ~530-line `BuildPascalSummary` recognizer and compiler-hardcoded
+  `binomial_fits` intrinsic have been retired and removed from the codebase.
+- `examples/n_choose_k.rhn` now proves the complete binomial DP using ordinary
+  user-defined `spec choose_bounded`, inductive `lemma`s, and bounded `forall`
+  loop invariants, emitting unchecked `add nuw i32` and zero ghost code.
+- `ensures` (with `result` and `old(...)`), `modifies`/`reads` frame clauses,
+  `decreases` termination proofs, inline `assert`, opaque-by-default contracts,
+  binary `.rhi` module interfaces, and parallel per-function verification
+  (isolated worker `IRProver` instances merged strictly in function-ID order)
+  are implemented and verified under `dev`, `@mode/opt`, and `@mode/opt-asan`.
 
-### Phase 3: solver-backed verification
+### Phase 3 (Roadmap Pass 5): solver-backed verification
 
 - Add normalized verification conditions and incremental bit-vector/linear
-  arithmetic queries only as a fallback after the Phase 2 domains fail.
-- Add relevant-fact slicing, caching, budgets, countermodels, and proof traces.
-  The complementary-minimum and allocation-size cases are Phase 2 fast-path
-  obligations and must never depend on SMT availability.
+  arithmetic queries only as a fallback after Tier-1 abstract interpretation
+  fails, with backward fact slicing, content-addressed VC caching, deterministic
+  `rlimit` budgets, and machine-readable counterexample diagnostics.
+  Complementary-minimum, binary-search, Base64, and allocation-size obligations
+  remain Tier-1 fast-path proofs and must never depend on SMT availability.
 
-### Phase 4: modular whole-AST summaries
+### Phase 4: modular whole-AST summaries & parallel verification — largely complete (Pass 4)
 
-- Add `ensures`, effects/frame conditions, purity, SCC summary inference, and
-  recursion measures.
-- Generalize the bounded scalar guarded-result tier to relational summaries
-  for private helpers while keeping exported contracts stable. Phase 2 obtains
-  the complementary-minimum proof by combining cached helper bounds at the
-  call site; this phase must preserve it without reinterpreting the callee.
+- `ensures`, `old(...)`, `modifies`/`reads` frame conditions, `decreases`
+  termination measures, opaque-by-default contracts, binary `.rhi` module
+  interfaces, and parallel per-function verification are complete.
+- Remaining: automatic relational summary inference for private helpers with
+  loops and SCC-level mutual-recursion termination.
 
-### Phase 5: memory and alias proofs
+### Phase 5: memory and alias proofs — partially complete (Pass 3)
 
-- Add regions, provenance, memory SSA, slice subranges, local escape proofs,
-  and offset/extent-aware `noalias` obligations beyond whole-object origins.
-- Add target frame summaries, bounded automatic-array stack promotion, stack
-  probing requirements, and recursion-depth/resource contracts.
-- Extend the existing `extern`/`export` boundary with an explicit unsafe
-  boundary for raw-memory facts that cannot be proved.
-- Revisit the deferred [C API import architecture](c-interop.md) only as a
-  separately scheduled interop milestone. Its narrow ABI/interface generator
-  may precede this phase, but direct safe foreign-memory access depends on the
-  provenance, lifetime, extent, and escape model above.
+- Half-open sub-slicing (`seq[start..end]`), local/returned/aggregate slices,
+  lexical lifetime/escape proofs, `defer`, and linear `consume` handles are
+  complete.
+- Remaining: general pointer provenance/memory SSA, static call-graph stack
+  frame summaries, fallible/caller-supplied allocation, explicit `unsafe`
+  blocks, and the deferred [C API import architecture](c-interop.md).
 
-### Phase 6: theorem-prover layer
+### Phase 6: theorem-prover layer — foundation complete (Pass 4c)
 
-- Generalize the dedicated `binomial_fits` formal term into user-defined
-  specification functions, lemmas, controlled quantifiers, induction, rewrite
-  rules, and proof certificates.
-- Keep ordinary compilation automatic-first, deterministic, and fail-closed.
+- User-defined `spec` functions, checked `lemma` declarations, and bounded
+  `forall` quantifiers have replaced `binomial_fits`.
+- Remaining: small separate proof-certificate checker kernel and expanded
+  translation validation.
 
 ## Fundamental limit
 

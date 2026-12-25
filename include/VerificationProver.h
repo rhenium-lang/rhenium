@@ -57,6 +57,7 @@ namespace Rhenium
 			std::size_t terms_interned                    = 0;
 			std::size_t peak_fact_chunks                  = 0;
 			std::size_t fact_arena_pages                  = 0;
+			std::size_t worker_threads_used               = 1;
 		};
 
 		std::vector<Diagnostic>                     diagnostics;
@@ -70,6 +71,12 @@ namespace Rhenium
 
 	// Proves the safety operations encoded in VerificationIR.  It has no AST
 	// access; every fact, control-flow edge, effect, and diagnostic location must
-	// come from the compact IR and its source provenance.
-	VerificationProofResult ProveVerificationIR(const VerificationModule& module);
+	// come from the compact IR and its source provenance.  When `max_threads` is
+	// 0 (default), independent non-imported functions are proved in parallel when
+	// there are at least four functions; `max_threads == 1` forces sequential
+	// execution.
+	VerificationProofResult ProveVerificationIR(
+		const VerificationModule& module,
+		unsigned                  max_threads = 0
+	);
 }  // namespace Rhenium

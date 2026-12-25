@@ -55,6 +55,18 @@ rheniumc \
   ./examples/foreign_exports.rhn
 ```
 
+Compile separate modules via binary `.rhi` interfaces or build multiple `.rhn`
+files in one command (topologically sorted automatically):
+
+```bash
+# Separate compilation via .rhi module interfaces
+rheniumc -O2 --emit-obj=bounds.o --emit-interface=ifaces/math.bounds.rhi bounds.rhn
+rheniumc -O2 -I ifaces -o app app.rhn bounds.o
+
+# Or compile and link multiple .rhn files directly
+rheniumc -O2 -o app app.rhn bounds.rhn
+```
+
 Format a file and run the complete test suite:
 
 ```bash
@@ -107,12 +119,25 @@ Important rules:
   safe-language call; `export`/`extern` is the explicit foreign ABI boundary.
   `out` passes a mutable result location that must be disjoint from every other
   memory argument at the call.
-- `requires`, ordinary branch facts, integer widths, affine relations, known
-  bits, congruences, inferred fixed-step recurrences, and explicit additional
-  loop invariants feed the prover. Ordinary arithmetic must be proved
-  non-overflowing; `wrapping { ... }` is the explicit modulo region and forbids
-  function calls. An unresolved bounds, divisor, shift, overflow, conversion,
-  or call-contract obligation is a compile error.
+- `requires`, `ensures` (with `result` and `old(...)`), `modifies`/`reads`
+  frame clauses, `decreases` termination measures, pure ghost `spec` functions,
+  checked `lemma` declarations, bounded `forall` quantifiers, inline `assert`
+  checkpoints, ordinary branch facts, signed+unsigned 128-bit intervals,
+  equivalence-class local aliases, affine relations, known bits, congruences,
+  inferred fixed-step recurrences, and multi-clause loop invariants feed the
+  prover. Independent non-imported functions are proved in parallel with
+  deterministic diagnostic ordering. Functions declaring `ensures` are verified
+  opaquely at call sites; all proof-only constructs (`spec`, `lemma`, `assert`,
+  contracts) erase completely before LLVM emission. Ordinary arithmetic must be
+  proved non-overflowing; `wrapping { ... }` is the explicit modulo region and
+  forbids function calls. An unresolved bounds, divisor, shift, overflow,
+  conversion, termination, frame, or contract obligation is a compile error.
+- Modules declare `module a.b;`, export public declarations with `pub`, and
+  import dependencies via `import a.b [as alias];`. Compact binary `.rhi`
+  interface files serialize only public signatures, layouts, contracts, `spec`
+  bodies, and deterministic FNV-1a dependency hashes—omitting private items and
+  runtime bodies so downstream modules verify purely against contracts without
+  re-proving imports.
 - `goto name;` and `name:` provide validated function-local jumps. The prover
   joins resolved predecessor states and iterates backward edges to a
   fail-closed fixed point.

@@ -54,12 +54,14 @@ reasoning only when reaching facts prove that this evaluation cannot wrap.
 
 Its abstract state currently tracks:
 
-- inclusive unsigned intervals for scalar terms, including `u64`-bounded
-  refinements of values whose declared width is greater than 64 bits;
-- exact constants from literals and enum cases;
-- declared unsigned-width domains, so `u6` proves an index into `T[64]`;
-- `index < slice.len` and `index <= slice.len` relations;
-- sorted strict and non-strict scalar relations;
+- inclusive signed and unsigned 128-bit intervals (`i128`) for scalar terms,
+  covering full signed and unsigned 64-bit integer ranges (`i64.min..=u64.max`)
+  and exact constants from literals, `.min`/`.max`, and enum cases;
+- flat depth-1 equivalence classes (`aliases`) for local copies so long alias
+  chains scale linearly (`O(N)`);
+- declared integer-width domains, so `u6` proves an index into `T[64]`;
+- `index < slice.len`, `index <= slice.len`, and sub-slice length relations;
+- sorted strict, non-strict, and constant-disequality scalar relations;
 - normalized affine expressions, equality substitution, and bounded
   difference-constraint/Fourier-Motzkin elimination;
 - known-zero/known-one masks for unsigned values through 64 bits;
@@ -67,17 +69,30 @@ Its abstract state currently tracks:
   spacing;
 - reduced-product propagation across interval, affine, bit, congruence, and
   length domains;
-- minimum known lengths;
-- captured intervals and source relations for runtime-sized array lengths;
+- element facts, bounded `forall` quantified predicates, and disjunctive
+  postcondition facts (such as `result < 0 || values[usize(result)] == needle`);
+- minimum known lengths and captured intervals/source relations for
+  runtime-sized array lengths;
 - nonzero scalar-path facts;
-- facts introduced by contracts and control-flow conditions;
-- basic arithmetic interval propagation.
+- facts introduced by `requires`, `ensures`, `old(...)`, `modifies` frame
+  preservation, `struct` invariants, `lemma` calls, `assert` checkpoints, and
+  control-flow conditions;
+- pure ghost `spec` summaries with symbolic unfolding and bounded constant
+  evaluation.
 
-It creates obligations for indexing, arithmetic overflow, value-changing
-conversions, division/remainder, shifts, and contract calls. Diagnostics say
-“proof” rather than “type” so users know whether to change a declaration or
-establish a fact. A proved value-preserving conversion can carry an existing
-range or length relation into the converted binding.
+Independent non-imported functions in a module are verified in parallel using
+isolated per-worker prover instances, merging outcomes and diagnostics strictly
+in ascending function-ID order for deterministic output. Functions imported via
+binary `.rhi` interfaces contribute only their contracts and `pub spec`
+definitions and are never re-proved by downstream consumers.
+
+It creates obligations for indexing, sub-slicing, arithmetic overflow,
+value-changing conversions, division/remainder, shifts, `struct` invariants,
+loop invariants, `decreases` termination measures, `requires` call contracts,
+`ensures` postconditions, and `assert` checkpoints. Diagnostics say “proof”
+rather than “type” so users know whether to change a declaration or establish a
+fact. A proved value-preserving conversion can carry an existing range or
+length relation into the converted binding.
 
 The prover also summarizes acyclic helper CFGs over this abstract state. A
 single return expression is cached directly when it can be substituted. A
@@ -317,37 +332,35 @@ extent times a four-byte element fits `usize`. If the compiler cannot prove the
 second allocation-size error. A `usize`-wide or otherwise genuinely oversized
 extent must still establish its byte bound.
 
-The executable regression also covers the complete dynamic-programming loop:
+The executable `examples/n_choose_k.rhn` regression proves the complete
+dynamic-programming loop without any hardcoded Pascal recognizer or compiler
+intrinsic. Instead, the source file defines a pure ghost `spec choose_bounded`
+with saturating addition, proves monotonicity and symmetry via checked
+inductive `lemma`s, and states the DP invariant with `forall`:
 
 ```rhenium
 u32 choose(u32 n, u32 k)
 requires k <= n
-requires binomial_fits(n, k, u32.max)
+requires choose_bounded(n, k, u64(u32.max) + 1) <= u64(u32.max)
+ensures u64(result) == choose_bounded(n, k, u64(u32.max) + 1)
 {
-    u32 selected = min(k, n - k);
-    u32[selected + 1] values;
-    values[0] = 1;
-    for (u32 row = 0; row < n; row += 1) {
-        u32 column = min(row + 1, selected);
-        for (; column > 0; column -= 1) {
-            values[column] += values[column - 1];
-        }
+    // ...
+    for (u32 row = 0; row < n; row += 1)
+    invariant row <= n
+    invariant forall (u32 c in 0..=selected)
+        c > row || u64(values[c]) == choose_bounded(row, c, cap)
+    decreases n - row
+    {
+        // ...
     }
     return values[selected];
 }
 ```
 
-`row < n` proves both `row + 1` and the iteration increment; the inner
-condition proves the subtraction is exact for its index use. The region
-prover recognizes the name-independent descending adjacent-sum recurrence.
-Zero initialization and the single seed make every intermediate no larger
-than the corresponding full Pascal row. The specification predicate and the
-inferred `selected <= k` and `selected <= n - k` facts then prove every checked
-addition. This permits safe off-center calls such as `choose(100, 2)`, while
-rejecting `choose(35, 17)`. A simpler all-column API can instead state
-`requires n <= 34`: `binomial(34, 17)` fits `u32`, whereas row 35's central
-coefficient does not. Neither form emits a runtime overflow branch or modulo
-semantics.
+Every `spec`, `lemma`, `forall`, and `assert` is checked at compile time and
+erased before LLVM emission. Safe off-center calls such as `choose(100, 2)`
+compile to ordinary unchecked `add nuw i32` instructions, while oversized calls
+such as `choose(35, 17)` are rejected at compile time.
 
 ## Loops
 
@@ -445,11 +458,11 @@ propagated from an enclosing `noalias` parameter are accepted; repeated or
 unknown borrowed origins are rejected. `export` and `extern` are explicit
 foreign ABI boundaries whose non-Rhenium side must honor the contract.
 
-The current safe subset admits slice parameters and array-to-slice call views.
-It rejects local slice bindings, slice/array results, raw address-of,
-dereference, and pointer indexing because their escape, provenance, and
-lifetime obligations are not modeled. These operations cannot reach LLVM
-through the compiler path.
+The current safe subset admits slice parameters, array-to-slice call views,
+half-open sub-slices (`seq[start..end]`), local slices, `out T[]` parameters,
+slice returns, and slices inside `struct` and tagged `union` values under
+lexical lifetime/escape proofs. Raw address-of, dereference, and pointer
+indexing remain rejected until an explicit `unsafe` boundary is added.
 
 Each `out` destination must likewise have a distinct resolved origin from every
 other memory argument. Otherwise an assignment through one formal could
@@ -459,14 +472,12 @@ destinations.
 
 ## Current limitations
 
-The prover remains bounded and auditable. Compact endpoints and source
-literals represent nonnegative magnitudes through `u64`; wider unsigned terms
-can be refined into that range and are checked against their real declared
-width, while signed-negative or truly larger endpoints are rejected
-conservatively. It does not yet solve nonlinear symbolic arithmetic, arbitrary
-signed intervals, conditional/multiple-backedge recurrences,
-disjunction-heavy loop invariants beyond bounded scalar helper results, or
-general interprocedural alias facts.
+The prover remains bounded and auditable. Signed and unsigned 128-bit interval
+endpoints cover the full `i64.min..=u64.max` range, while truly wider integer
+magnitudes beyond 64-bit source literals are handled conservatively. It does
+not yet invoke a Tier-2 SMT fallback solver for arbitrary nonlinear symbolic
+arithmetic, conditional/multiple-backedge recurrences, or general
+interprocedural pointer-aliasing facts.
 Failure to solve is a compile error, never permission to insert a hidden
 runtime check or unchecked LLVM operation.
 

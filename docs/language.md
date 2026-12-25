@@ -631,56 +631,129 @@ runtime decision uses `if` before the call.
 
 The prover owns obligations for:
 
-- array and slice indexes;
+- array and slice indexes and half-open sub-slice bounds;
 - runtime-array allocation-size arithmetic;
 - non-wrapping integer arithmetic and value-preserving conversions;
 - nonzero division and remainder, plus signed division overflow;
 - shift counts;
-- called-function contracts;
-- loop invariants;
-- local view escape.
+- called-function `requires` contracts, `ensures` postconditions (with
+  contextual `result` and `old(...)`), and inline `assert` checkpoints;
+- `modifies` / `reads` frame conditions;
+- `decreases` termination measures on loops and direct recursion;
+- `struct` invariants and multi-clause loop invariants (including bounded
+  `forall` quantifiers);
+- local view escape and linear `consume` handle ownership.
 
-The language treats an unproved safety obligation as ill-formed. `rheniumc`
-always reports it as an error and returns before LLVM generation. The LLVM
-backend independently checks that both type checking and proof analysis
-completed, so an embedding cannot bypass the rule by calling codegen directly.
-There is no relaxed proof option in either the command-line or embedding API.
+The language treats an unproved safety or specification obligation as
+ill-formed. `rheniumc` always reports it as an error and returns before LLVM
+generation. The LLVM backend independently checks that both type checking and
+proof analysis completed, so an embedding cannot bypass the rule by calling
+codegen directly. There is no relaxed proof option in either the command-line
+or embedding API.
 
-The prelude currently provides one specification-only mathematical predicate:
+### Functional specifications: `ensures`, `old`, `modifies`, `reads`, `decreases`
+
+Functions can declare postconditions, memory frames, and termination measures:
 
 ```rhenium
-requires binomial_fits(n, k, u32.max)
+isize binary_search(const u8[] values, u8 needle)
+requires values.len <= usize(isize.max)
+ensures result >= -1
+ensures result < isize(values.len)
+ensures result < 0 || values[usize(result)] == needle
+reads values
+{
+    usize first = 0;
+    usize last = values.len;
+    while (first < last)
+    invariant first <= last && last <= values.len
+    decreases last - first
+    {
+        // ...
+    }
+    return -1;
+}
 ```
 
-`binomial_fits(row, column, limit)` means that the exact mathematical
-coefficient `row choose column` is at most `limit`. All three arguments must
-have the same concrete unsigned integer type of at most 64 bits. The predicate
-is false when `column > row`. It may appear only in `requires`; it has no
-runtime symbol and cannot be called from a function body. Constant calls are
-evaluated by the prover, while a callee may assume its caller-established
-predicate. The bounded Pascal-region rule combines it with ordinary relational
-facts, including `selected <= k` and `selected <= n - k`, to prove off-center
-dynamic programs whose row count is greater than the conservative all-columns
-bound.
+- `ensures` is checked on every return path and assumed at call sites. Inside
+  `ensures`, `result` names the return value (for non-`void` functions) and
+  `old(expr)` refers to the entry-state value of an `out` parameter or mutable
+  location.
+- **Opaque-by-default contracts**: when a function declares `ensures` (or is
+  imported from another module via `.rhi`), callers verify strictly against its
+  declared `requires`/`ensures`/`modifies` contract and never depend on its
+  implementation body.
+- `modifies p1, p2` (or `modifies;` for none) restricts which writable slice,
+  pointer, or `out` parameters a function may mutate, letting callers preserve
+  facts across unmodified slices. `reads p1, g1` (or `reads;` for none)
+  similarly bounds read dependencies.
+- `decreases expr` requires an integer measure that is non-negative at entry
+  and strictly smaller on every loop iteration or recursive call.
+- `assert expr;` is a compile-time proof checkpoint checked against reaching
+  facts and erased completely before LLVM emission.
 
-`while` invariants have the specified spelling:
+### Pure ghost `spec` functions, `lemma`s, and bounded `forall`
+
+Programs express mathematical specifications directly in Rhenium without
+hardcoded compiler intrinsics:
+
+- `spec T name(...)` declares a pure, read-only, compile-time-only ghost
+  function usable inside contracts, invariants, `assert`s, `lemma`s, and other
+  `spec`s. Constant calls evaluate directly; symbolic calls unfold through
+  cached summaries and checked lemmas.
+- `lemma name(...) requires ... ensures ... { ... }` declares a verified proof
+  helper whose body is checked at compile time and whose `ensures` is assumed
+  at lemma call sites. Both `spec` and `lemma` declarations emit zero LLVM IR
+  or runtime code.
+- `forall (T v in lo..hi) pred` and `forall (T v in lo..=hi) pred` express
+  bounded universal quantifiers over integer ranges in contracts, loop
+  invariants, and `assert`s.
+
+Loops accept multiple `invariant` clauses and an optional `decreases` clause:
 
 ```rhenium
-while (remaining != 0)
-invariant destination_pos <= destination.len
+for (u32 j = 0; j <= limit; j += 1)
+invariant j <= limit + 1
+invariant forall (u32 c in 0..j) dp[c] == choose_bounded(row, c, cap)
+decreases limit + 1 - j
 {
     // ...
 }
 ```
 
-An invariant is checked at entry and on every back edge, then assumed in the
-body. This includes each `continue` edge. It is not a runtime assertion. The
-loop condition is already known on the body edge and should not be repeated as
-an invariant; explicit invariants are reserved for additional inductive
-relations that automatic analysis cannot yet derive. Its negation is available
-after a normal condition-false exit. If the loop contains a `break`, the current
-verifier conservatively drops that post-loop fact because the merged exit may
-have come from the `break` edge.
+Each invariant is checked at entry and on every back edge (`continue` and
+fallthrough), then assumed in the body. Invariants are proof-only and emit no
+runtime checks.
+
+### Modules, visibility (`pub`), `import`, and `.rhi` interfaces
+
+A file may begin with `module a.b;` followed by `import` declarations:
+
+```rhenium
+module demo.app;
+
+import math.bounds;        // binds alias `bounds`
+import core.util as u;     // binds explicit alias `u`
+```
+
+- Top-level declarations are module-private by default. Prefixing a function,
+  `spec`, `lemma`, `struct`, `consume struct`, `union`, `enum`, or `const`
+  global with `pub` exports it into the module's binary `.rhi` interface
+  (orthogonal to foreign `export c` / `export c++`). Public signatures cannot
+  expose private types.
+- Imported types and symbols are referenced qualified as `alias.Type`,
+  `alias.fn(...)`, `alias.Enum.Case`, `alias.Union.Variant(...)`, and
+  `alias.global`.
+- `rheniumc --emit-interface[=PATH]` emits a compact binary `.rhi` file
+  containing only public signatures, layouts, contracts, `spec` bodies, and a
+  deterministic 64-bit FNV-1a interface hash plus dependency hashes. Editing
+  private items or runtime function bodies preserves the interface hash, and
+  downstream modules verify purely against `.rhi` contracts without re-proving
+  imported modules.
+- Consumers pass `-I <dir>` / `--module-path <dir>` for separate compilation
+  and link `.o`/`.a` inputs, or pass multiple `.rhn` files directly to
+  `rheniumc` (which topologically sorts dependencies, rejects import cycles,
+  stages `.rhi` interfaces, and links the result).
 
 ## 10. Enums
 
@@ -792,11 +865,14 @@ bounds check or emit an unchecked GEP.
 
 Implemented and tested end to end:
 
-- module, global constant, `struct` (with `const` fields and checked
-  `invariant`s), linear `consume struct`, tagged `union`, enum, function,
-  extern, C-export, and Itanium C++-export declarations;
+- modules, `import a.b [as alias];`, `pub` visibility, compact binary `.rhi`
+  module interfaces with FNV-1a dependency hashing, and topologically sorted
+  multi-file compilation/linking;
+- global constants, `struct` (with `const` fields and checked `invariant`s),
+  linear `consume struct`, tagged `union`, enum, function, ghost `spec`,
+  checked `lemma`, `extern`, C-export, and Itanium C++-export declarations;
 - exact-width integers through `u65535`/`i65535`, `usize`, `isize`, signed
-  `.min`/`.max` constants, and bool;
+  `.min`/`.max` constants, signed+unsigned 128-bit prover intervals, and bool;
 - fixed and runtime-sized automatic arrays, local/returned/aggregate slices,
   half-open sub-slices (`seq[start..end]`) with lexical lifetime/escape proofs,
   pointer syntax, `noalias`, `out`, and linear `consume` parameters;
@@ -804,22 +880,25 @@ Implemented and tested end to end:
   literals (`{ .x = 1 }` / `Point{ ... }`), all augmented assignments,
   statement-only `++`/`--`, `sizeof`/`alignof`, expressions and calls;
 - `if`, `while`, C-style `for`, range-`for`, exhaustive value and tagged-union
-  payload `match`, `defer` (LIFO scope cleanup), `break`, `continue`,
-  function-local `goto`/labels, lexical `wrapping` blocks, and return;
-- caller-checked `requires`, struct `invariant`s, branch and short-circuit facts,
-  inferred affine/bit/congruence loop relations, explicit additional loop
-  invariants, and mandatory proof diagnostics;
+  payload `match`, `defer` (LIFO scope cleanup), `assert` proof checkpoints,
+  `break`, `continue`, function-local `goto`/labels, lexical `wrapping` blocks,
+  and return;
+- modular `requires`, `ensures` (with `result` and `old(...)`),
+  `modifies`/`reads` frame clauses, `decreases` termination measures, bounded
+  `forall` quantifiers, struct `invariant`s, multi-clause loop invariants,
+  opaque-by-default contract calls, parallel per-function verification, and
+  mandatory proof diagnostics;
 - `.len`, enum/union shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
 - LLVM IR verification, `-O2` optimization pipeline, object emission, native
   linking, formatter, and LSP diagnostics, formatting, document symbols, hover,
   same-file navigation, rename, and completion.
 
-The accepted grammar intentionally excludes imports and an unsafe raw-pointer
-boundary. By-value array parameters/results and raw pointer operations are
-rejected because their ABI or provenance proofs are not yet implemented. The
-prover also rejects obligations outside its documented
-interval/affine/bit/congruence domain instead of emitting unchecked code.
+The accepted grammar intentionally excludes an unsafe raw-pointer boundary.
+By-value array parameters/results and raw pointer operations are rejected
+because their ABI or provenance proofs are not yet implemented. The prover also
+rejects obligations outside its documented domain instead of emitting unchecked
+code.
 
 A target-aware, Clang-backed C API import system is documented as a deferred
 design in [c-interop.md](c-interop.md). It is not accepted source syntax and is

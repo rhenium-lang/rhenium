@@ -34,6 +34,9 @@ namespace Rhenium
 				case TokenKind::KwDefer:
 				case TokenKind::KwRequires:
 				case TokenKind::KwEnsures:
+				case TokenKind::KwModifies:
+				case TokenKind::KwReads:
+				case TokenKind::KwDecreases:
 				case TokenKind::KwInvariant:
 				case TokenKind::KwAssert:
 				case TokenKind::KwOld:
@@ -349,6 +352,7 @@ namespace Rhenium
 			CollectExpressionInlineBraces(source, statement->expression.get(), braces);
 			CollectExpressionInlineBraces(source, statement->condition.get(), braces);
 			CollectExpressionInlineBraces(source, statement->invariant.get(), braces);
+			CollectExpressionInlineBraces(source, statement->decreases.get(), braces);
 			for (const auto& pattern: statement->patterns)
 				CollectExpressionInlineBraces(source, pattern.get(), braces);
 			for (const auto& child: statement->statements)
@@ -395,6 +399,7 @@ namespace Rhenium
 			CollectExpressionTypeSpans(statement->expression.get(), spans);
 			CollectExpressionTypeSpans(statement->condition.get(), spans);
 			CollectExpressionTypeSpans(statement->invariant.get(), spans);
+			CollectExpressionTypeSpans(statement->decreases.get(), spans);
 			for (const auto& pattern: statement->patterns)
 				CollectExpressionTypeSpans(pattern.get(), spans);
 			for (const auto& child: statement->statements)
@@ -437,6 +442,7 @@ namespace Rhenium
 						CollectExpressionTypeSpans(contract.get(), spans);
 					for (const auto& ensure: declaration->function->ensures)
 						CollectExpressionTypeSpans(ensure.get(), spans);
+					CollectExpressionTypeSpans(declaration->function->decreases.get(), spans);
 					CollectStatementTypeSpans(declaration->function->body.get(), spans);
 				}
 				if (declaration->global)
@@ -654,7 +660,8 @@ namespace Rhenium
 				const bool separate_function_body =
 					function_body
 					&& (previous_parenthesis_wrapped || !function_body->contracts.empty()
-					    || !function_body->ensures.empty());
+					    || !function_body->ensures.empty() || function_body->has_modifies
+					    || function_body->has_reads || function_body->decreases);
 				if (separate_function_body && !writer.LineStart())
 					writer.NewLine();
 				else
@@ -786,12 +793,17 @@ namespace Rhenium
 				previous = token.kind;
 				continue;
 			}
-			if (token.kind == TokenKind::KwRequires || token.kind == TokenKind::KwEnsures)
+			if (token.kind == TokenKind::KwRequires || token.kind == TokenKind::KwEnsures
+			    || token.kind == TokenKind::KwModifies || token.kind == TokenKind::KwReads
+			    || token.kind == TokenKind::KwDecreases)
 			{
 				if (!writer.LineStart())
 					writer.NewLine();
 				writer.Text(token.text);
-				writer.Space();
+				Lexer       lookahead = lexer;
+				const Token next      = lookahead.Next();
+				if (next.kind != TokenKind::Semicolon)
+					writer.Space();
 				previous = token.kind;
 				continue;
 			}

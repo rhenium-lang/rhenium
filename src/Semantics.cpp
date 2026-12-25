@@ -315,6 +315,63 @@ namespace Rhenium
 			return operation == "<<" || operation == ">>";
 		}
 
+		const void* ResolveFrameRoot(
+			const Expr*                                         expression,
+			const SemanticModel&                                model,
+			const std::unordered_map<const void*, const void*>& view_param_origin
+		)
+		{
+			const Expr* current = expression;
+			while (current)
+			{
+				if (current->kind == Expr::Kind::Member || current->kind == Expr::Kind::Index)
+				{
+					current = current->first.get();
+					continue;
+				}
+				if (current->kind == Expr::Kind::Unary
+				    && (current->text == "*" || current->text == "&"))
+				{
+					current = current->first.get();
+					continue;
+				}
+				break;
+			}
+			if (!current)
+				return nullptr;
+			const ExpressionInfo* info = model.Get(current);
+			if (!info || !info->symbol)
+				return nullptr;
+			const void* sym = info->symbol;
+			for (int depth = 0; depth < 8; ++depth)
+			{
+				const auto it = view_param_origin.find(sym);
+				if (it == view_param_origin.end() || it->second == sym)
+					break;
+				sym = it->second;
+			}
+			return sym;
+		}
+
+		bool IsIndexOrDerefWrite(const Expr* expression)
+		{
+			const Expr* current = expression;
+			while (current)
+			{
+				if (current->kind == Expr::Kind::Index)
+					return true;
+				if (current->kind == Expr::Kind::Unary && current->text == "*")
+					return true;
+				if (current->kind == Expr::Kind::Member)
+				{
+					current = current->first.get();
+					continue;
+				}
+				break;
+			}
+			return false;
+		}
+
 		bool ExpressionMayHaveSideEffects(const Expr* expression)
 		{
 			if (!expression)
@@ -1914,6 +1971,106 @@ namespace Rhenium
 			}
 		}
 
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Function || !declaration->function)
+				continue;
+			const FunctionDecl& function = *declaration->function;
+			const auto          found    = m_model.functions.find(function.name);
+			if (found == m_model.functions.end() || found->second.declaration != &function)
+				continue;
+			FunctionSymbol& sym = found->second;
+			sym.has_modifies    = function.has_modifies;
+			sym.has_reads       = function.has_reads;
+			sym.has_decreases   = function.decreases != nullptr;
+			if (!function.has_modifies)
+			{
+				sym.modifies_mask = 0;
+				for (std::size_t pi = 0; pi < sym.parameters.size() && pi < 64; ++pi)
+				{
+					const ParameterSymbol& p = sym.parameters[pi];
+					if (p.out
+					    || ((p.type.kind == Type::Kind::Slice
+					         || p.type.kind == Type::Kind::Pointer)
+					        && !p.type.is_const))
+						sym.modifies_mask |= (std::uint64_t{1} << pi);
+				}
+			}
+			else
+			{
+				sym.modifies_mask = 0;
+				for (const auto& target: function.modifies)
+				{
+					if (!target)
+						continue;
+					bool matched = false;
+					for (std::size_t pi = 0; pi < sym.parameters.size(); ++pi)
+					{
+						const ParameterSymbol& p = sym.parameters[pi];
+						if (p.name != target->text)
+							continue;
+						matched = true;
+						const bool writable =
+							p.out
+							|| ((p.type.kind == Type::Kind::Slice
+							     || p.type.kind == Type::Kind::Pointer)
+							    && !p.type.is_const);
+						if (!writable)
+							AddError(
+								target->span,
+								"parameter `" + target->text
+									+ "` is not writable and cannot appear in `modifies`"
+							);
+						else if (pi < 64)
+							sym.modifies_mask |= (std::uint64_t{1} << pi);
+						break;
+					}
+					if (!matched)
+						AddError(
+							target->span,
+							"unknown parameter `" + target->text + "` in `modifies` clause"
+						);
+				}
+			}
+			if (!function.has_reads)
+			{
+				sym.reads_mask = ~std::uint64_t{0};
+			}
+			else
+			{
+				sym.reads_mask = sym.modifies_mask;
+				for (const auto& target: function.reads)
+				{
+					if (!target)
+						continue;
+					bool matched = false;
+					for (std::size_t pi = 0; pi < sym.parameters.size(); ++pi)
+					{
+						if (sym.parameters[pi].name != target->text)
+							continue;
+						matched = true;
+						if (pi < 64)
+							sym.reads_mask |= (std::uint64_t{1} << pi);
+						break;
+					}
+					if (!matched)
+					{
+						const auto g = m_model.globals.find(target->text);
+						if (g != m_model.globals.end())
+						{
+							matched = true;
+							sym.reads_globals.insert(g->second.symbol);
+						}
+					}
+					if (!matched)
+						AddError(
+							target->span,
+							"unknown parameter or global `" + target->text + "` in `reads` clause"
+						);
+				}
+			}
+		}
+
 		std::unordered_map<std::string, std::string> native_symbols;
 		for (const auto& declaration: module.declarations)
 		{
@@ -2591,8 +2748,24 @@ namespace Rhenium
 		m_ensures_depth           = 0;
 		m_assert_depth            = 0;
 		m_old_depth               = 0;
-		m_linear_terminated       = false;
+		m_allowed_modifies.clear();
+		m_allowed_reads.clear();
+		m_view_param_origin.clear();
+		m_enforce_modifies       = m_current_function->has_modifies;
+		m_enforce_reads          = m_current_function->has_reads;
+		m_in_plain_assign_target = false;
+		m_linear_terminated      = false;
 		m_checking_assignment_lhs = false;
+		for (std::size_t pi = 0; pi < m_current_function->parameters.size() && pi < 64; ++pi)
+		{
+			const void* psym = m_current_function->parameters[pi].symbol;
+			if ((m_current_function->modifies_mask & (std::uint64_t{1} << pi)) != 0)
+				m_allowed_modifies.insert(psym);
+			if ((m_current_function->reads_mask & (std::uint64_t{1} << pi)) != 0)
+				m_allowed_reads.insert(psym);
+		}
+		for (const void* gsym: m_current_function->reads_globals)
+			m_allowed_reads.insert(gsym);
 		ValidateJumps(function);
 		PushScope();
 		for (std::size_t pi = 0; pi < m_current_function->parameters.size(); ++pi)
@@ -2678,6 +2851,23 @@ namespace Rhenium
 			--m_ensures_depth;
 			--m_contract_depth;
 			PopScope();
+		}
+		if (function.decreases)
+		{
+			++m_contract_depth;
+			ExpressionInfo measure = CheckExpression(*function.decreases);
+			--m_contract_depth;
+			if (measure.type.kind == Type::Kind::UntypedInteger)
+			{
+				const Type usize_type = Type::Integer(64, false, "usize");
+				MakeAssignable(*function.decreases, measure, usize_type, "`decreases` measure");
+			}
+			if (!measure.type.IsError() && !measure.type.IsConcreteInteger())
+				AddError(
+					function.decreases->span,
+					"`decreases` measure must have an integer type",
+					"got " + measure.type.ToString()
+				);
 		}
 		if (function.body)
 		{
@@ -2888,7 +3078,15 @@ namespace Rhenium
 					m_var_decl_scope[&statement]    = scope_depth;
 					m_var_lifetime[&statement]      = 0;
 					if (statement.expression && TypeContainsSlice(type))
+					{
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
+						if (const void* root = ResolveFrameRoot(
+								statement.expression.get(),
+								m_model,
+								m_view_param_origin
+							))
+							m_view_param_origin[&statement] = root;
+					}
 					if (TypeContainsConsume(type))
 						RegisterLinearBinding(
 							&statement,
@@ -2948,11 +3146,38 @@ namespace Rhenium
 						break;
 					const bool replacing_name =
 						statement.operation == "=" && statement.condition->kind == Expr::Kind::Name;
-					const bool prev_lhs = m_checking_assignment_lhs;
+					const bool prev_lhs       = m_checking_assignment_lhs;
+					const bool prev_plain_tgt = m_in_plain_assign_target;
 					if (replacing_name)
 						m_checking_assignment_lhs = true;
-					ExpressionInfo target = CheckExpression(*statement.condition);
+					if (statement.operation == "=")
+						m_in_plain_assign_target = true;
+					ExpressionInfo target     = CheckExpression(*statement.condition);
 					m_checking_assignment_lhs = prev_lhs;
+					m_in_plain_assign_target  = prev_plain_tgt;
+					if (m_enforce_modifies && m_current_function)
+					{
+						if (const void* root = ResolveFrameRoot(
+								statement.condition.get(),
+								m_model,
+								m_view_param_origin
+							))
+						{
+							const bool through_view = IsIndexOrDerefWrite(statement.condition.get());
+							for (const ParameterSymbol& p: m_current_function->parameters)
+							{
+								if (p.symbol != root)
+									continue;
+								if ((p.out || through_view) && m_allowed_modifies.count(root) == 0)
+									AddError(
+										statement.condition->span,
+										"cannot modify parameter `" + p.name
+											+ "` not listed in `modifies`"
+									);
+								break;
+							}
+						}
+					}
 					if (!target.is_lvalue)
 					{
 						AddError(statement.condition->span, "assignment target is not an lvalue");
@@ -3033,12 +3258,20 @@ namespace Rhenium
 						MakeAssignable(*statement.expression, value, target.type, "assignment");
 						if (TypeContainsSlice(target.type))
 							if (const void* dst_root = RegionRoot(statement.condition.get(), m_model))
+							{
 								RecordViewFlow(
 									dst_root,
 									*statement.expression,
 									statement.span,
 									false
 								);
+								if (const void* src_root = ResolveFrameRoot(
+										statement.expression.get(),
+										m_model,
+										m_view_param_origin
+									))
+									m_view_param_origin[dst_root] = src_root;
+							}
 						if (replacing_name && target.symbol && TypeContainsConsume(target.type))
 						{
 							ConsumeLinearExpr(*statement.expression);
@@ -3189,6 +3422,28 @@ namespace Rhenium
 								"loop invariant must have type bool"
 							);
 					}
+					if (statement.decreases)
+					{
+						++m_contract_depth;
+						ExpressionInfo measure = CheckExpression(*statement.decreases);
+						--m_contract_depth;
+						if (measure.type.kind == Type::Kind::UntypedInteger)
+						{
+							const Type usize_type = Type::Integer(64, false, "usize");
+							MakeAssignable(
+								*statement.decreases,
+								measure,
+								usize_type,
+								"`decreases` measure"
+							);
+						}
+						if (!measure.type.IsError() && !measure.type.IsConcreteInteger())
+							AddError(
+								statement.decreases->span,
+								"`decreases` measure must have an integer type",
+								"got " + measure.type.ToString()
+							);
+					}
 					const auto entry_states = m_linear_states;
 					const bool entry_term   = m_linear_terminated;
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
@@ -3330,6 +3585,28 @@ namespace Rhenium
 							AddError(
 								statement.invariant->span,
 								"loop invariant must have type bool"
+							);
+					}
+					if (statement.decreases)
+					{
+						++m_contract_depth;
+						ExpressionInfo measure = CheckExpression(*statement.decreases);
+						--m_contract_depth;
+						if (measure.type.kind == Type::Kind::UntypedInteger)
+						{
+							const Type usize_type = Type::Integer(64, false, "usize");
+							MakeAssignable(
+								*statement.decreases,
+								measure,
+								usize_type,
+								"`decreases` measure"
+							);
+						}
+						if (!measure.type.IsError() && !measure.type.IsConcreteInteger())
+							AddError(
+								statement.decreases->span,
+								"`decreases` measure must have an integer type",
+								"got " + measure.type.ToString()
 							);
 					}
 					const auto entry_states = m_linear_states;
@@ -4067,6 +4344,12 @@ namespace Rhenium
 					const auto global = m_model.globals.find(expression.text);
 					if (global != m_model.globals.end())
 					{
+						if (m_enforce_reads && m_contract_depth == 0
+						    && m_allowed_reads.count(global->second.symbol) == 0)
+							AddError(
+								expression.span,
+								"cannot read global `" + expression.text + "` not listed in `reads`"
+							);
 						result.type       = global->second.type;
 						result.symbol     = global->second.symbol;
 						result.is_lvalue  = true;
@@ -4510,7 +4793,9 @@ namespace Rhenium
 							result.interval = Interval{true, 0, UnsignedMaximum(width)};
 						break;
 					}
-					ExpressionInfo sequence = CheckExpression(*expression.first);
+					const bool     was_plain_target = m_in_plain_assign_target;
+					m_in_plain_assign_target        = false;
+					ExpressionInfo sequence         = CheckExpression(*expression.first);
 					if (expression.second && expression.second->kind == Expr::Kind::Range)
 					{
 						if (expression.second->text != "..")
@@ -4566,9 +4851,34 @@ namespace Rhenium
 									: (!sequence.is_mutable || sequence.type.is_const);
 							result.type = Type::Slice(*sequence.type.element, element_const);
 						}
+						m_in_plain_assign_target = was_plain_target;
 						break;
 					}
-					ExpressionInfo index = CheckExpression(*expression.second);
+					ExpressionInfo index     = CheckExpression(*expression.second);
+					m_in_plain_assign_target = was_plain_target;
+					if (m_enforce_reads && m_contract_depth == 0 && !was_plain_target
+					    && m_current_function
+					    && (sequence.type.kind == Type::Kind::Slice
+					        || sequence.type.kind == Type::Kind::Pointer))
+					{
+						if (const void* root = ResolveFrameRoot(
+								expression.first.get(),
+								m_model,
+								m_view_param_origin
+							))
+						{
+							for (const ParameterSymbol& p: m_current_function->parameters)
+								if (p.symbol == root && m_allowed_reads.count(root) == 0)
+								{
+									AddError(
+										expression.span,
+										"cannot read parameter `" + p.name
+											+ "` not listed in `reads`"
+									);
+									break;
+								}
+						}
+					}
 					if (index.type.kind == Type::Kind::UntypedInteger)
 					{
 						const Type usize_type = Type::Integer(64, false, "usize");
@@ -5193,6 +5503,45 @@ namespace Rhenium
 					expression.arguments[index]->span,
 					"`out` argument must be a mutable lvalue"
 				);
+			}
+			if (m_current_function && m_contract_depth == 0)
+			{
+				const bool callee_modifies =
+					index < 64 && (symbol.modifies_mask & (std::uint64_t{1} << index)) != 0;
+				const bool callee_reads =
+					!symbol.has_reads
+					|| (index < 64 && (symbol.reads_mask & (std::uint64_t{1} << index)) != 0);
+				if (const void* root = ResolveFrameRoot(
+						expression.arguments[index].get(),
+						m_model,
+						m_view_param_origin
+					))
+				{
+					for (const ParameterSymbol& p: m_current_function->parameters)
+					{
+						if (p.symbol != root)
+							continue;
+						if (m_enforce_modifies && callee_modifies
+						    && (p.out || parameter.type.kind == Type::Kind::Slice
+						        || parameter.type.kind == Type::Kind::Pointer)
+						    && m_allowed_modifies.count(root) == 0)
+							AddError(
+								expression.arguments[index]->span,
+								"cannot pass parameter `" + p.name
+									+ "` to modifying call without listing it in `modifies`"
+							);
+						if (m_enforce_reads && callee_reads
+						    && (parameter.type.kind == Type::Kind::Slice
+						        || parameter.type.kind == Type::Kind::Pointer)
+						    && m_allowed_reads.count(root) == 0)
+							AddError(
+								expression.arguments[index]->span,
+								"cannot pass parameter `" + p.name
+									+ "` to reading call without listing it in `reads`"
+							);
+						break;
+					}
+				}
 			}
 			if (parameter.out && TypeContainsSlice(parameter.type))
 			{

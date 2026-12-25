@@ -156,6 +156,7 @@ namespace Rhenium
 				case VerificationOperation::Assert:
 				case VerificationOperation::EnsuresCheck:
 				case VerificationOperation::EnsuresClause:
+				case VerificationOperation::TerminationCheck:
 				case VerificationOperation::LoopInvariant:
 				case VerificationOperation::StructInvariant:
 				case VerificationOperation::Discard: return false;
@@ -271,6 +272,7 @@ namespace Rhenium
 				case VerificationOperation::EnsuresCheck: return "ensures.check";
 				case VerificationOperation::ReturnResult: return "return.result";
 				case VerificationOperation::EnsuresClause: return "ensures.clause";
+				case VerificationOperation::TerminationCheck: return "termination.check";
 				case VerificationOperation::LoopInvariant: return "loop.invariant";
 				case VerificationOperation::RangeHasNext: return "range.has_next";
 				case VerificationOperation::RangeElement: return "range.element";
@@ -382,7 +384,10 @@ namespace Rhenium
 				BlockId break_target;
 				BlockId continue_target;
 				const Expr* invariant = nullptr;
+				const Expr* decreases = nullptr;
+				PlaceId decreases_place;
 				bool check_invariant_on_continue = false;
+				bool check_decreases_on_continue = false;
 				std::size_t defer_scope_depth = 0;
 			};
 
@@ -459,6 +464,12 @@ namespace Rhenium
 				VerificationInvariantRole role,
 				OriginId                    edge_origin
 			);
+			void CollectDecreasesVariables(
+				const Expr*               expression,
+				std::vector<const void*>& symbols
+			) const;
+			PlaceId EmitDecreasesEntry(const Expr& measure, OriginId origin);
+			void EmitDecreasesCheck(const Expr& measure, PlaceId entry_place, OriginId origin);
 			void TerminateJump(BlockId target, VerificationEdgeKind kind, OriginId origin);
 			void TerminateBranch(
 				ValueId condition,
@@ -597,6 +608,7 @@ namespace Rhenium
 			bool                                          m_in_old          = false;
 			bool                                          m_in_ensures_body = false;
 			ValueId                                       m_ensures_result_value;
+			PlaceId                                       m_fn_decreases_place;
 		};
 
 		class ModuleBuilder
@@ -674,6 +686,11 @@ namespace Rhenium
 						lowered.is_contract_pure = symbol != model.functions.end()
 						                         && symbol->second.contract_purity
 						                                == FunctionSymbol::ContractPurity::Pure;
+						if (symbol != model.functions.end())
+						{
+							lowered.has_explicit_modifies = symbol->second.has_modifies;
+							lowered.modifies_mask         = symbol->second.modifies_mask;
+						}
 					}
 					else
 					{
@@ -1058,6 +1075,174 @@ namespace Rhenium
 				1
 			);
 			m_function.instructions[instruction.value].invariant_role = role;
+		}
+
+		void FunctionBuilder::CollectDecreasesVariables(
+			const Expr*               expression,
+			std::vector<const void*>& symbols
+		) const
+		{
+			if (!expression)
+				return;
+			if (expression->kind == Expr::Kind::Name)
+			{
+				const ExpressionInfo* info = m_model.Get(expression);
+				if (info && info->symbol
+				    && (info->type.IsConcreteInteger() || info->type.kind == Type::Kind::Slice))
+				{
+					if (m_symbols.Find(info->symbol)
+					    && std::find(symbols.begin(), symbols.end(), info->symbol) == symbols.end())
+						symbols.push_back(info->symbol);
+				}
+				return;
+			}
+			CollectDecreasesVariables(expression->first.get(), symbols);
+			CollectDecreasesVariables(expression->second.get(), symbols);
+			CollectDecreasesVariables(expression->third.get(), symbols);
+			for (const auto& arg: expression->arguments)
+				CollectDecreasesVariables(arg.get(), symbols);
+		}
+
+		PlaceId FunctionBuilder::EmitDecreasesEntry(const Expr& measure, OriginId origin)
+		{
+			const OriginId           dec_origin = NewOrigin(measure.span, OriginKind::Contract, origin);
+			std::vector<const void*> vars;
+			CollectDecreasesVariables(&measure, vars);
+			const std::size_t saved_bindings = m_invariant_bindings.size();
+			for (const void* var_sym: vars)
+			{
+				const SymbolId* orig_sym = m_symbols.Find(var_sym);
+				if (!orig_sym || !InRange(*orig_sym, m_function.symbols.size()))
+					continue;
+				const PlaceId orig_place = m_function.symbols[orig_sym->value].place;
+				if (!InRange(orig_place, m_function.places.size()))
+					continue;
+				const VerificationTypeId var_type_id = m_function.symbols[orig_sym->value].type;
+				const VerificationType&  vt          = m_owner.m_result.module.types[var_type_id.value];
+				Type                     snap_type;
+				if (vt.kind == VerificationTypeKind::Integer)
+					snap_type = Type::Integer(
+						vt.bit_width,
+						vt.is_signed,
+						std::string(m_owner.m_result.module.String(vt.name))
+					);
+				else if (vt.kind == VerificationTypeKind::Slice)
+					snap_type = Type::Slice(Type::Integer(8, false, "u8"), vt.is_const);
+				else
+					continue;
+				const std::string snap_name =
+					"$dec_snap."
+					+ std::string(m_owner.m_result.module.String(m_function.symbols[orig_sym->value].name));
+				const SymbolId snap_sym = EnsureSymbol(
+					nullptr,
+					snap_name,
+					snap_type,
+					VerificationSymbolKind::Local,
+					dec_origin,
+					false
+				);
+				const PlaceId       snap_place = m_function.symbols[snap_sym.value].place;
+				m_function.symbols[snap_sym.value].type = var_type_id;
+				m_function.places[snap_place.value].type = var_type_id;
+				const InstructionId load = Emit(VerificationOperation::Load, var_type_id, dec_origin);
+				m_function.instructions[load.value].place  = orig_place;
+				m_function.instructions[load.value].region = m_function.places[orig_place.value].region;
+				const ValueId       loaded = m_function.instructions[load.value].result;
+				const InstructionId store  = Emit(
+                    VerificationOperation::Store,
+                    VerificationTypeId::Invalid(),
+                    dec_origin,
+                    &loaded,
+                    1
+                );
+				m_function.instructions[store.value].place  = snap_place;
+				m_function.instructions[store.value].region = m_function.places[snap_place.value].region;
+				AddEffect(
+					store,
+					VerificationEffect{
+						VerificationEffectKind::WritePlace,
+						snap_place,
+						m_function.instructions[store.value].region,
+					}
+				);
+				const InstructionId snap_load =
+					Emit(VerificationOperation::Load, var_type_id, dec_origin);
+				m_function.instructions[snap_load.value].place = snap_place;
+				m_function.instructions[snap_load.value].region =
+					m_function.places[snap_place.value].region;
+				m_invariant_bindings.emplace_back(var_sym, m_function.instructions[snap_load.value].result);
+			}
+			const ValueId entry_val = LowerExpression(measure, dec_origin);
+			m_invariant_bindings.resize(saved_bindings);
+			if (!HasCurrent())
+				return PlaceId::Invalid();
+			const InstructionId nonneg = Emit(
+				VerificationOperation::TerminationCheck,
+				VerificationTypeId::Invalid(),
+				dec_origin,
+				&entry_val,
+				1
+			);
+			m_function.instructions[nonneg.value].immediate = 0;
+			const ExpressionInfo* measure_info = m_model.Get(&measure);
+			const Type            measure_type =
+				measure_info && !measure_info->type.IsError() ? measure_info->type
+				                                              : Type::Integer(64, false, "usize");
+			const SymbolId entry_sym = EnsureSymbol(
+				nullptr,
+				"$decreases.entry",
+				measure_type,
+				VerificationSymbolKind::Local,
+				dec_origin,
+				false
+			);
+			const PlaceId       entry_place = m_function.symbols[entry_sym.value].place;
+			const InstructionId store       = Emit(
+                VerificationOperation::Store,
+                VerificationTypeId::Invalid(),
+                dec_origin,
+                &entry_val,
+                1
+            );
+			m_function.instructions[store.value].place = entry_place;
+			AddEffect(
+				store,
+				VerificationEffect{
+					VerificationEffectKind::WritePlace,
+					entry_place,
+					RegionId::Invalid(),
+				}
+			);
+			return entry_place;
+		}
+
+		void FunctionBuilder::EmitDecreasesCheck(
+			const Expr& measure,
+			PlaceId     entry_place,
+			OriginId    origin
+		)
+		{
+			if (!entry_place || !HasCurrent())
+				return;
+			const OriginId dec_origin = NewOrigin(measure.span, OriginKind::Contract, origin);
+			const ValueId  next_val   = LowerExpression(measure, dec_origin);
+			if (!HasCurrent())
+				return;
+			const InstructionId old_load =
+				Emit(VerificationOperation::Load, TypeFor(measure), dec_origin);
+			m_function.instructions[old_load.value].place = entry_place;
+			const ValueId       operands[2]               = {
+                next_val,
+                m_function.instructions[old_load.value].result,
+            };
+			const InstructionId check = Emit(
+				VerificationOperation::TerminationCheck,
+				VerificationTypeId::Invalid(),
+				dec_origin,
+				operands,
+				2
+			);
+			m_function.instructions[check.value].immediate = 1;
 		}
 
 		void FunctionBuilder::TerminateJump(
@@ -2594,7 +2779,10 @@ namespace Rhenium
 				const Expr& argument = *expression.arguments[index];
 				const PlaceId place   = PlaceForExpression(argument, origin);
 				const RegionId region = RegionForExpression(argument, origin);
-				if (parameter.out)
+				const bool callee_modifies =
+					!callee->has_modifies
+					|| (index < 64 && (callee->modifies_mask & (std::uint64_t{1} << index)) != 0);
+				if (parameter.out && callee_modifies)
 				{
 					if (!place)
 						AddEffect(
@@ -2620,7 +2808,7 @@ namespace Rhenium
 				if (parameter.type.kind != Type::Kind::Slice
 				    && parameter.type.kind != Type::Kind::Pointer)
 					continue;
-				if (parameter.type.is_const)
+				if (parameter.type.is_const || !callee_modifies)
 					AddEffect(
 						instruction,
 						VerificationEffect{
@@ -2674,6 +2862,48 @@ namespace Rhenium
 					arguments.size()
 				);
 				return m_function.instructions[conversion.value].result;
+			}
+
+			if (declaration == m_declaration && m_declaration->decreases && m_fn_decreases_place)
+			{
+				const auto self_sym = m_model.functions.find(m_declaration->name);
+				if (self_sym != m_model.functions.end())
+				{
+					const std::size_t saved_bindings = m_invariant_bindings.size();
+					const std::size_t arg_count =
+						std::min(self_sym->second.parameters.size(), arguments.size());
+					for (std::size_t idx = 0; idx < arg_count; ++idx)
+						m_invariant_bindings.emplace_back(
+							self_sym->second.parameters[idx].symbol,
+							arguments[idx]
+						);
+					const OriginId rec_origin =
+						NewOrigin(m_declaration->decreases->span, OriginKind::Contract, origin);
+					const ValueId rec_measure =
+						LowerExpression(*m_declaration->decreases, rec_origin);
+					m_invariant_bindings.resize(saved_bindings);
+					if (HasCurrent())
+					{
+						const InstructionId old_load = Emit(
+							VerificationOperation::Load,
+							TypeFor(*m_declaration->decreases),
+							rec_origin
+						);
+						m_function.instructions[old_load.value].place = m_fn_decreases_place;
+						const ValueId operands[2] = {
+							rec_measure,
+							m_function.instructions[old_load.value].result,
+						};
+						const InstructionId check = Emit(
+							VerificationOperation::TerminationCheck,
+							VerificationTypeId::Invalid(),
+							origin,
+							operands,
+							2
+						);
+						m_function.instructions[check.value].immediate = 1;
+					}
+				}
 			}
 
 			const InstructionId call = Emit(
@@ -3647,20 +3877,28 @@ namespace Rhenium
 							);
 						const ValueId condition = LowerCondition(*statement.condition, origin);
 						TerminateBranch(condition, body, exit, origin, true);
+						SetCurrent(body);
+						PlaceId dec_place;
+						if (statement.decreases)
+							dec_place = EmitDecreasesEntry(*statement.decreases, origin);
 						m_loops.push_back(
 							LoopTargets{
 								exit,
 								header,
 								statement.invariant.get(),
+								statement.decreases.get(),
+								dec_place,
 								true,
+								statement.decreases != nullptr,
 								m_defer_scopes.size(),
 							}
 						);
-						SetCurrent(body);
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
 						if (HasCurrent())
 						{
+							if (statement.decreases && dec_place)
+								EmitDecreasesCheck(*statement.decreases, dec_place, origin);
 							if (statement.invariant)
 								EmitInvariant(
 									*statement.invariant,
@@ -3747,7 +3985,16 @@ namespace Rhenium
 							);
 						}
 						m_loops.push_back(
-							LoopTargets{exit, header, nullptr, false, m_defer_scopes.size()}
+							LoopTargets{
+								exit,
+								header,
+								nullptr,
+								nullptr,
+								PlaceId::Invalid(),
+								false,
+								false,
+								m_defer_scopes.size(),
+							}
 						);
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
@@ -3789,16 +4036,22 @@ namespace Rhenium
 							);
 						else
 							TerminateJump(body, VerificationEdgeKind::Normal, origin);
+						SetCurrent(body);
+						PlaceId dec_place;
+						if (statement.decreases)
+							dec_place = EmitDecreasesEntry(*statement.decreases, origin);
 						m_loops.push_back(
 							LoopTargets{
 								exit,
 								iteration,
 								statement.invariant.get(),
+								statement.decreases.get(),
+								dec_place,
+								false,
 								false,
 								m_defer_scopes.size(),
 							}
 						);
-						SetCurrent(body);
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
 						if (HasCurrent())
@@ -3808,6 +4061,8 @@ namespace Rhenium
 							LowerStatement(*statement.iteration, origin);
 						if (HasCurrent())
 						{
+							if (statement.decreases && dec_place)
+								EmitDecreasesCheck(*statement.decreases, dec_place, origin);
 							if (statement.invariant)
 								EmitInvariant(
 									*statement.invariant,
@@ -4119,6 +4374,13 @@ namespace Rhenium
 						EmitDefersToDepth(m_loops.back().defer_scope_depth, origin);
 						if (HasCurrent())
 						{
+							if (m_loops.back().check_decreases_on_continue
+							    && m_loops.back().decreases && m_loops.back().decreases_place)
+								EmitDecreasesCheck(
+									*m_loops.back().decreases,
+									m_loops.back().decreases_place,
+									origin
+								);
 							if (m_loops.back().check_invariant_on_continue
 							    && m_loops.back().invariant)
 								EmitInvariant(
@@ -4231,6 +4493,9 @@ namespace Rhenium
 			}
 			if (FunctionUsesOldOrEnsures())
 				RegisterEntrySnapshots();
+			if (m_declaration->decreases && m_declaration->body)
+				m_fn_decreases_place =
+					EmitDecreasesEntry(*m_declaration->decreases, m_function_origin);
 			if (m_declaration->body)
 				LowerStatement(*m_declaration->body, m_function_origin);
 			if (HasCurrent())
@@ -4843,6 +5108,12 @@ namespace Rhenium
 					issue(
 						instruction.origin,
 						"assert/ensures instruction must have one condition operand"
+					);
+				if (instruction.operation == VerificationOperation::TerminationCheck
+				    && instruction.operand_count != 1 && instruction.operand_count != 2)
+					issue(
+						instruction.origin,
+						"termination check must have one or two operands"
 					);
 				if (instruction.operation == VerificationOperation::BinomialFits)
 				{

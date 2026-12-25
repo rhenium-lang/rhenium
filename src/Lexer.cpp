@@ -23,6 +23,9 @@ namespace Rhenium
 			{    "defer",     TokenKind::KwDefer},
 			{ "requires",  TokenKind::KwRequires},
 			{  "ensures",   TokenKind::KwEnsures},
+			{ "modifies",  TokenKind::KwModifies},
+			{    "reads",     TokenKind::KwReads},
+			{"decreases", TokenKind::KwDecreases},
 			{"invariant", TokenKind::KwInvariant},
 			{   "assert",    TokenKind::KwAssert},
 			{      "old",       TokenKind::KwOld},
@@ -91,6 +94,9 @@ namespace Rhenium
 			case TokenKind::KwDefer: return "defer";
 			case TokenKind::KwRequires: return "requires";
 			case TokenKind::KwEnsures: return "ensures";
+			case TokenKind::KwModifies: return "modifies";
+			case TokenKind::KwReads: return "reads";
+			case TokenKind::KwDecreases: return "decreases";
 			case TokenKind::KwInvariant: return "invariant";
 			case TokenKind::KwAssert: return "assert";
 			case TokenKind::KwOld: return "old";

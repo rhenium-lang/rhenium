@@ -455,20 +455,59 @@ namespace Rhenium
 		}
 		Expect(TokenKind::RightParen, "expected `)` after function parameters");
 		bool extern_terminator_consumed = false;
-		while (Check(TokenKind::KwRequires) || Check(TokenKind::KwEnsures))
+		auto is_function_clause         = [&]()
 		{
-			const bool is_ensures = Match(TokenKind::KwEnsures);
-			if (!is_ensures)
-				Advance();
-			StructLiteralGuard guard(m_allow_struct_literal, false);
-			std::unique_ptr<Expr> clause = ParseExpression();
-			if (is_ensures)
-				function->ensures.push_back(std::move(clause));
-			else
-				function->contracts.push_back(std::move(clause));
+			return Check(TokenKind::KwRequires) || Check(TokenKind::KwEnsures)
+			    || Check(TokenKind::KwModifies) || Check(TokenKind::KwReads)
+			    || Check(TokenKind::KwDecreases);
+		};
+		while (is_function_clause())
+		{
+			if (Match(TokenKind::KwRequires))
+			{
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				function->contracts.push_back(ParseExpression());
+			}
+			else if (Match(TokenKind::KwEnsures))
+			{
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				function->ensures.push_back(ParseExpression());
+			}
+			else if (Match(TokenKind::KwModifies) || Match(TokenKind::KwReads))
+			{
+				const bool is_modifies = Previous().kind == TokenKind::KwModifies;
+				if (is_modifies)
+					function->has_modifies = true;
+				else
+					function->has_reads = true;
+				auto& targets = is_modifies ? function->modifies : function->reads;
+				if (Check(TokenKind::Identifier))
+				{
+					do
+					{
+						std::optional<Token> target =
+							Expect(TokenKind::Identifier, "expected target name in frame clause");
+						if (!target)
+							break;
+						auto expr  = std::make_unique<Expr>(Expr::Kind::Name, target->span);
+						expr->text = std::string(target->text);
+						targets.push_back(std::move(expr));
+					}
+					while (Match(TokenKind::Comma));
+				}
+			}
+			else if (Match(TokenKind::KwDecreases))
+			{
+				const Token        kw = Previous();
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				auto               measure = ParseExpression();
+				if (function->decreases)
+					Error(kw, "duplicate `decreases` clause on function");
+				else
+					function->decreases = std::move(measure);
+			}
 			const bool semicolon = Match(TokenKind::Semicolon);
-			if (is_extern && semicolon && !Check(TokenKind::KwRequires)
-			    && !Check(TokenKind::KwEnsures))
+			if (is_extern && semicolon && !is_function_clause())
 			{
 				extern_terminator_consumed = true;
 				break;
@@ -820,10 +859,28 @@ namespace Rhenium
 		}
 		if (parenthesized)
 			Expect(TokenKind::RightParen, "expected `)` after while condition");
-		if (Match(TokenKind::KwInvariant))
+		while (Check(TokenKind::KwInvariant) || Check(TokenKind::KwDecreases))
 		{
-			StructLiteralGuard guard(m_allow_struct_literal, false);
-			statement->invariant = ParseExpression();
+			if (Match(TokenKind::KwInvariant))
+			{
+				const Token        kw = Previous();
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				auto               inv = ParseExpression();
+				if (statement->invariant)
+					Error(kw, "duplicate `invariant` clause on loop");
+				else
+					statement->invariant = std::move(inv);
+			}
+			else if (Match(TokenKind::KwDecreases))
+			{
+				const Token        kw = Previous();
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				auto               dec = ParseExpression();
+				if (statement->decreases)
+					Error(kw, "duplicate `decreases` clause on loop");
+				else
+					statement->decreases = std::move(dec);
+			}
 		}
 		statement->then_branch = ParseBlock();
 		statement->span        = SourceSpan::Join(begin, statement->then_branch->span);
@@ -919,10 +976,28 @@ namespace Rhenium
 		if (!Check(TokenKind::RightParen))
 			statement->iteration = ParseExpressionOrAssignmentClause(false);
 		Expect(TokenKind::RightParen, "expected `)` after C-style for-loop clauses");
-		if (Match(TokenKind::KwInvariant))
+		while (Check(TokenKind::KwInvariant) || Check(TokenKind::KwDecreases))
 		{
-			StructLiteralGuard guard(m_allow_struct_literal, false);
-			statement->invariant = ParseExpression();
+			if (Match(TokenKind::KwInvariant))
+			{
+				const Token        kw = Previous();
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				auto               inv = ParseExpression();
+				if (statement->invariant)
+					Error(kw, "duplicate `invariant` clause on loop");
+				else
+					statement->invariant = std::move(inv);
+			}
+			else if (Match(TokenKind::KwDecreases))
+			{
+				const Token        kw = Previous();
+				StructLiteralGuard guard(m_allow_struct_literal, false);
+				auto               dec = ParseExpression();
+				if (statement->decreases)
+					Error(kw, "duplicate `decreases` clause on loop");
+				else
+					statement->decreases = std::move(dec);
+			}
 		}
 		statement->then_branch = ParseBlock();
 		statement->span        = SourceSpan::Join(begin, statement->then_branch->span);

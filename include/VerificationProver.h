@@ -23,6 +23,7 @@ namespace Rhenium
 		RequiresClause,
 		EnsuresClause,
 		Assert,
+		TerminationDecreases,
 		LoopInvariant,
 		StructInvariant,
 		PossibleCondition,

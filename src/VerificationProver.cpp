@@ -1610,6 +1610,7 @@ namespace Rhenium
 					case VerificationOperation::Assert:
 					case VerificationOperation::EnsuresCheck:
 					case VerificationOperation::EnsuresClause:
+					case VerificationOperation::TerminationCheck:
 					case VerificationOperation::LoopInvariant:
 					case VerificationOperation::StructInvariant:
 					case VerificationOperation::Discard:
@@ -2192,7 +2193,8 @@ namespace Rhenium
 				TermId              term,
 				FunctionId          function,
 				const Substitution& substitution,
-				BoundedTermRewrite& rewrite
+				BoundedTermRewrite& rewrite,
+				bool                keep_unmapped = false
 			) const;
 			TermId BooleanConstant(bool value) const;
 			TermId MakeLogicalNot(TermId term, BoundedTermRewrite& rewrite) const;
@@ -3742,6 +3744,40 @@ namespace Rhenium
 				const Interval diff_iv = EvaluateAffineExpression(diff, facts);
 				if (diff_iv.known && diff_iv.upper < 0)
 					return true;
+				if ((diff.constant.magnitude.IsZero() || diff.constant.negative)
+				    && diff.coefficients.size() == 2)
+				{
+					TermId pos_term = InvalidTerm;
+					TermId neg_term = InvalidTerm;
+					if (diff.coefficients[0].coefficient == 1
+					    && diff.coefficients[1].coefficient == -1)
+					{
+						pos_term = diff.coefficients[0].term;
+						neg_term = diff.coefficients[1].term;
+					}
+					else if (diff.coefficients[0].coefficient == -1
+					         && diff.coefficients[1].coefficient == 1)
+					{
+						pos_term = diff.coefficients[1].term;
+						neg_term = diff.coefficients[0].term;
+					}
+					if (pos_term != InvalidTerm && neg_term != InvalidTerm)
+					{
+						if (diff.constant.negative && !diff.constant.magnitude.IsZero()
+						    && ProvesTermLessEqual(pos_term, neg_term, facts))
+							return true;
+						if (std::binary_search(
+								facts.less_than.begin(),
+								facts.less_than.end(),
+								std::pair<TermId, TermId>{pos_term, neg_term}
+							))
+							return true;
+						for (const auto& relation: facts.less_than)
+							if (ProvesTermLessEqual(pos_term, relation.first, facts)
+							    && ProvesTermLessEqual(relation.second, neg_term, facts))
+								return true;
+					}
+				}
 			}
 			for (const auto& relation: facts.less_than)
 			{
@@ -5882,7 +5918,8 @@ namespace Rhenium
 			TermId              term_id,
 			FunctionId          function,
 			const Substitution& substitution,
-			BoundedTermRewrite& rewrite
+			BoundedTermRewrite& rewrite,
+			bool                keep_unmapped
 		) const
 		{
 			if (term_id == InvalidTerm || rewrite.exhausted)
@@ -5899,6 +5936,8 @@ namespace Rhenium
 			{
 				if (term->function == function)
 					result = substitution.Find(term->function, term->place);
+				if (result == InvalidTerm && keep_unmapped)
+					result = term_id;
 			}
 			else if (term)
 			{
@@ -5908,7 +5947,8 @@ namespace Rhenium
 						                    term->left,
 						                    function,
 						                    substitution,
-						                    rewrite
+						                    rewrite,
+						                    keep_unmapped
 					                    );
 				const TermId right = term->right == InvalidTerm
 				                       ? InvalidTerm
@@ -5916,7 +5956,8 @@ namespace Rhenium
 						                     term->right,
 						                     function,
 						                     substitution,
-						                     rewrite
+						                     rewrite,
+						                     keep_unmapped
 					                     );
 				if ((term->left == InvalidTerm || left != InvalidTerm)
 				    && (term->right == InvalidTerm || right != InvalidTerm))
@@ -9046,9 +9087,9 @@ namespace Rhenium
 				// (such as `old(x)` or a saved local copy) BEFORE `ReparentAliases` +
 				// `ForgetPlace` erase the place, so `x == old(x) + 1` is preserved.
 				TermId rewritten_canonical_source = canonical_source;
-				if (target_is_live && m_terms.DependsOn(canonical_source, dependency))
+				TermId saved_alias                = InvalidTerm;
+				if (target_is_live)
 				{
-					TermId saved_alias = InvalidTerm;
 					const TermId canonical_target = CanonicalAlias(target, facts);
 					if (canonical_target != target)
 						saved_alias = canonical_target;
@@ -9062,29 +9103,49 @@ namespace Rhenium
 								break;
 							}
 					}
-					if (saved_alias != InvalidTerm)
-					{
-						Substitution sub;
-						sub.Add(PlaceKey{function.id, instruction.place}, saved_alias);
-						BoundedTermRewrite self_rewrite;
-						const TermId       rewritten = SubstituteSummaryTerm(
-                            canonical_source,
-                            function.id,
-                            sub,
-                            self_rewrite
-                        );
-						if (rewritten != InvalidTerm && !m_terms.DependsOn(rewritten, dependency))
-							rewritten_canonical_source = rewritten;
-					}
+				}
+				if (target_is_live && saved_alias != InvalidTerm
+				    && m_terms.DependsOn(canonical_source, dependency))
+				{
+					Substitution sub;
+					sub.Add(PlaceKey{function.id, instruction.place}, saved_alias);
+					BoundedTermRewrite self_rewrite;
+					const TermId       rewritten = SubstituteSummaryTerm(
+                        canonical_source,
+                        function.id,
+                        sub,
+                        self_rewrite,
+                        true
+                    );
+					if (rewritten != InvalidTerm && !m_terms.DependsOn(rewritten, dependency))
+						rewritten_canonical_source = rewritten;
 				}
 				SmallVector<TermId, 16> preserved_upper_bounds;
 				SmallVector<TermId, 8>  preserved_lower_bounds;
 				SmallVector<TermId, 8>  preserved_strict_upper_bounds;
+				SmallVector<TermId, 8>  preserved_strict_lower_bounds;
 				{
+					auto resolve_bound = [&](TermId term) -> TermId
+					{
+						term = CanonicalAlias(term, facts);
+						if (m_terms.DependsOn(term, dependency) && saved_alias != InvalidTerm)
+						{
+							if (term == target)
+								return saved_alias;
+							Substitution sub;
+							sub.Add(PlaceKey{function.id, instruction.place}, saved_alias);
+							BoundedTermRewrite rw;
+							const TermId       rewritten =
+								SubstituteSummaryTerm(term, function.id, sub, rw, true);
+							if (rewritten != InvalidTerm && !m_terms.DependsOn(rewritten, dependency))
+								return rewritten;
+						}
+						return term;
+					};
 					for (const auto& rel: facts.less_equal)
 						if (CanonicalAlias(rel.second, facts) == canonical_source)
 						{
-							const TermId lb = CanonicalAlias(rel.first, facts);
+							const TermId lb = resolve_bound(rel.first);
 							if (m_terms.IsStableExpression(lb)
 							    && !m_terms.DependsOn(lb, dependency)
 							    && preserved_lower_bounds.size() < 8)
@@ -9093,7 +9154,7 @@ namespace Rhenium
 					for (const auto& rel: facts.less_than)
 						if (CanonicalAlias(rel.first, facts) == canonical_source)
 						{
-							const TermId ub = CanonicalAlias(rel.second, facts);
+							const TermId ub = resolve_bound(rel.second);
 							if (m_terms.IsStableExpression(ub)
 							    && !m_terms.DependsOn(ub, dependency)
 							    && preserved_strict_upper_bounds.size() < 8)
@@ -9109,16 +9170,36 @@ namespace Rhenium
 						const Term* r_const = m_terms.Get(source_node->right);
 						TermId      base    = InvalidTerm;
 						if (r_const && r_const->operation == TermOperation::Constant
-						    && !r_const->is_negative && r_const->value == 1)
+						    && !r_const->is_negative && r_const->value >= 1)
 							base = CanonicalAlias(source_node->left, facts);
 						else if (l_const && l_const->operation == TermOperation::Constant
-						         && !l_const->is_negative && l_const->value == 1)
+						         && !l_const->is_negative && l_const->value >= 1)
 							base = CanonicalAlias(source_node->right, facts);
 						if (base != InvalidTerm)
+						{
+							const TermId base_resolved = resolve_bound(base);
+							if (m_terms.IsStableExpression(base_resolved)
+							    && !m_terms.DependsOn(base_resolved, dependency)
+							    && preserved_strict_lower_bounds.size() < 8)
+								InsertSortedUnique(preserved_strict_lower_bounds, base_resolved);
+							for (const auto& rel: facts.less_equal)
+								if (CanonicalAlias(rel.second, facts) == base)
+								{
+									const TermId lb = resolve_bound(rel.first);
+									if (m_terms.IsStableExpression(lb)
+									    && !m_terms.DependsOn(lb, dependency)
+									    && preserved_strict_lower_bounds.size() < 8)
+										InsertSortedUnique(preserved_strict_lower_bounds, lb);
+								}
+						}
+						if ((r_const && r_const->operation == TermOperation::Constant
+						     && !r_const->is_negative && r_const->value == 1)
+						    || (l_const && l_const->operation == TermOperation::Constant
+						        && !l_const->is_negative && l_const->value == 1))
 							for (const auto& rel: facts.less_than)
 								if (CanonicalAlias(rel.first, facts) == base)
 								{
-									TermId ub = CanonicalAlias(rel.second, facts);
+									TermId ub = resolve_bound(rel.second);
 									if (m_terms.DependsOn(ub, dependency))
 									{
 										AffineExpression simplified;
@@ -9127,10 +9208,7 @@ namespace Rhenium
 										    && simplified.constant.magnitude.IsZero()
 										    && simplified.coefficients.size() == 1
 										    && simplified.coefficients[0].coefficient == 1)
-											ub = CanonicalAlias(
-												simplified.coefficients[0].term,
-												facts
-											);
+											ub = resolve_bound(simplified.coefficients[0].term);
 									}
 									if (m_terms.IsStableExpression(ub)
 									    && !m_terms.DependsOn(ub, dependency)
@@ -9227,7 +9305,19 @@ namespace Rhenium
 						preserved_slice_min_len = *min_len;
 					if (const TermId* len_src = facts.length_sources.Get(canonical_source))
 					{
-						const TermId canonical_len_src = CanonicalAlias(*len_src, facts);
+						TermId canonical_len_src = CanonicalAlias(*len_src, facts);
+						if (m_terms.DependsOn(canonical_len_src, dependency)
+						    && saved_alias != InvalidTerm)
+						{
+							Substitution sub;
+							sub.Add(PlaceKey{function.id, instruction.place}, saved_alias);
+							BoundedTermRewrite rw;
+							const TermId       rewritten =
+								SubstituteSummaryTerm(canonical_len_src, function.id, sub, rw, true);
+							if (rewritten != InvalidTerm
+							    && !m_terms.DependsOn(rewritten, dependency))
+								canonical_len_src = rewritten;
+						}
 						if (!m_terms.DependsOn(canonical_len_src, dependency))
 							preserved_slice_len_source = canonical_len_src;
 					}
@@ -9393,6 +9483,18 @@ namespace Rhenium
 							std::pair<TermId, TermId>{target, strict_upper}
 						);
 					}
+				for (TermId strict_lower: preserved_strict_lower_bounds)
+					if (strict_lower != target)
+					{
+						InsertSortedUnique(
+							facts.less_than,
+							std::pair<TermId, TermId>{strict_lower, target}
+						);
+						InsertSortedUnique(
+							facts.less_equal,
+							std::pair<TermId, TermId>{strict_lower, target}
+						);
+					}
 				if (preserved_length)
 					facts.less_than_length.Set(target, *preserved_length);
 				if (preserved_at_most_length)
@@ -9451,6 +9553,41 @@ namespace Rhenium
 						"postcondition declared at line "
 							+ std::to_string(Span(instruction.origin).begin.line)
 					);
+			}
+			if (instruction.operation == VerificationOperation::TerminationCheck)
+			{
+				if (instruction.immediate == 0 && instruction.operand_count == 1)
+				{
+					const TermId   measure = OperandTerm(function, instruction, 0);
+					const Interval iv      = EvaluateTerm(measure, facts);
+					const bool     proved  = iv.known && iv.lower >= 0;
+					if (emit)
+						Obligation(
+							VerificationObligationKind::TerminationDecreases,
+							instruction.origin,
+							proved,
+							"cannot establish that `decreases` measure is non-negative",
+							"use an unsigned measure or add a `requires` / `invariant` proving "
+							"measure >= 0"
+						);
+				}
+				else if (instruction.immediate == 1 && instruction.operand_count == 2)
+				{
+					const TermId   next_m  = OperandTerm(function, instruction, 0);
+					const TermId   old_m   = OperandTerm(function, instruction, 1);
+					const Interval next_iv = EvaluateTerm(next_m, facts);
+					const bool     proved  = next_iv.known && next_iv.lower >= 0
+					                  && ProveStrictLess(next_m, old_m, facts);
+					if (emit)
+						Obligation(
+							VerificationObligationKind::TerminationDecreases,
+							instruction.origin,
+							proved,
+							"cannot establish that `decreases` measure strictly decreases",
+							"ensure the termination measure is >= 0 and strictly smaller on every "
+							"iteration or recursive call"
+						);
+				}
 			}
 			if (instruction.operation == VerificationOperation::LoopInvariant
 			    && instruction.operand_count == 1)
@@ -9951,13 +10088,81 @@ namespace Rhenium
 			if (!emit)
 				return;
 			for (std::size_t block = 0; block < inputs.size(); ++block)
-				if (inputs[block].facts)
-					TransferBlock(
-						function,
-						BlockId::FromIndex(static_cast<std::uint32_t>(block)),
-						*inputs[block].facts,
-						true
-					);
+			{
+				if (!inputs[block].facts)
+					continue;
+				const BlockId     block_id        = BlockId::FromIndex(static_cast<std::uint32_t>(block));
+				const std::size_t prev_unresolved = m_result.unresolved_count;
+				const std::size_t prev_diags      = m_result.diagnostics.size();
+				const std::size_t prev_outcomes   = m_result.outcomes.size();
+				TransferBlock(function, block_id, *inputs[block].facts, true);
+				if (m_result.unresolved_count == prev_unresolved)
+					continue;
+				// Path-sensitive merge-point fallback: if an obligation at a forward
+				// merge block (e.g. `decreases high - low` after `if/else`) could not
+				// be proved from the joined facts, check whether EVERY reachable
+				// incoming CFG edge independently discharges every obligation in this
+				// block.
+				bool                     has_backedge = false;
+				SmallVector<BlockId, 8>  preds;
+				for (std::size_t pred = 0; pred < function.blocks.size(); ++pred)
+				{
+					const VerificationTerminator& term = function.blocks[pred].terminator;
+					for (std::uint32_t ei = term.first_edge; ei < term.first_edge + term.edge_count;
+					     ++ei)
+					{
+						if (ei >= function.edges.size() || function.edges[ei].to != block_id)
+							continue;
+						if (pred >= block)
+						{
+							has_backedge = true;
+							break;
+						}
+						if (inputs[pred].facts && preds.size() < 8
+						    && std::find(preds.begin(), preds.end(), BlockId::FromIndex(pred))
+						           == preds.end())
+							preds.push_back(BlockId::FromIndex(pred));
+					}
+					if (has_backedge)
+						break;
+				}
+				if (has_backedge || preds.size() < 2)
+					continue;
+				std::vector<Facts> incoming_edges;
+				for (BlockId pred: preds)
+				{
+					TransferResult tr = TransferBlock(function, pred, *inputs[pred.value].facts, false);
+					for (auto& succ: tr.successors)
+						if (succ.first == block_id)
+							incoming_edges.push_back(std::move(succ.second));
+				}
+				if (incoming_edges.size() < 2 || incoming_edges.size() > 8)
+					continue;
+				const std::size_t saved_unresolved = m_result.unresolved_count;
+				const std::size_t saved_diags      = m_result.diagnostics.size();
+				const std::size_t saved_outcomes   = m_result.outcomes.size();
+				bool              all_edges_proved = true;
+				for (const Facts& edge_facts: incoming_edges)
+				{
+					const std::size_t before = m_result.unresolved_count;
+					TransferBlock(function, block_id, edge_facts, true);
+					if (m_result.unresolved_count != before)
+					{
+						all_edges_proved = false;
+						break;
+					}
+				}
+				m_result.diagnostics.resize(saved_diags);
+				m_result.outcomes.resize(saved_outcomes);
+				m_result.unresolved_count = saved_unresolved;
+				if (all_edges_proved)
+				{
+					m_result.diagnostics.resize(prev_diags);
+					m_result.unresolved_count = prev_unresolved;
+					for (std::size_t oi = prev_outcomes; oi < m_result.outcomes.size(); ++oi)
+						m_result.outcomes[oi].proved = true;
+				}
+			}
 		}
 
 		VerificationProofResult IRProver::Run()

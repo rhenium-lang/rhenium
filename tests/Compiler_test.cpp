@@ -1476,4 +1476,54 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesModifiesReadsAndDecreasesTerminationEndToEnd)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass4b_frames_decreases.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+void write_a_only(u8[] a, u8[] b)
+requires a.len > 0
+modifies a
+reads;
+{
+    a[0] = 99;
+}
+
+u32 gcd(u32 a, u32 b)
+decreases b
+{
+    if (b == 0) {
+        return a;
+    }
+    return gcd(b, a % b);
+}
+
+i32 main() {
+    u8[2] a = { 1, 2 };
+    u8[2] b = { 33, 44 };
+    const u8 before = b[0];
+    write_a_only(a, b);
+    const u8 after = b[0];
+    assert after == before;
+    const u32 g = gcd(48, 18);
+    if (a[0] != 99 || g != 6) {
+        return 1;
+    }
+    return i32(after) - 33;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

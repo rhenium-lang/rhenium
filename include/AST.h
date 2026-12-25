@@ -134,6 +134,7 @@ namespace Rhenium
 		std::unique_ptr<Expr>              expression;
 		std::unique_ptr<Expr>              condition;
 		std::unique_ptr<Expr>              invariant;
+		std::unique_ptr<Expr>              decreases;
 		std::unique_ptr<Stmt>              initializer;
 		std::unique_ptr<Stmt>              iteration;
 		std::unique_ptr<Stmt>              then_branch;
@@ -176,8 +177,13 @@ namespace Rhenium
 		std::vector<Parameter>             parameters;
 		std::vector<std::unique_ptr<Expr>> contracts;
 		std::vector<std::unique_ptr<Expr>> ensures;
+		std::vector<std::unique_ptr<Expr>> modifies;
+		std::vector<std::unique_ptr<Expr>> reads;
+		std::unique_ptr<Expr>              decreases;
 		std::unique_ptr<Stmt>              body;
 		ExportLinkage                      export_linkage = ExportLinkage::None;
+		bool                               has_modifies   = false;
+		bool                               has_reads      = false;
 		bool                               is_inline      = false;
 		bool                               is_extern      = false;
 	};

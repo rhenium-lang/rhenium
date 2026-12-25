@@ -451,4 +451,26 @@ void bump(out u32 x)requires x<u32.max ensures x==old(x)+1{x=x+1;assert x==old(x
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsModifiesReadsAndDecreasesIdempotently)
+	{
+		const std::string source = R"rhn(
+void f(u8[] a,const u8[] b,usize n)modifies a reads b decreases n{while(n>0)decreases n{n=n-1;}}
+void g()modifies;reads;{}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(
+			formatted.find(
+				"void f(u8[] a, const u8[] b, usize n)\nmodifies a\nreads b\ndecreases n\n{\n"
+			),
+			std::string::npos
+		);
+		EXPECT_NE(formatted.find("decreases n {"), std::string::npos);
+		EXPECT_NE(formatted.find("modifies;\nreads;\n{\n}"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

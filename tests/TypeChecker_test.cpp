@@ -1526,4 +1526,127 @@ ensures x + 1
 		EXPECT_TRUE(HasMessage(bad_types, "`ensures` expression must have type bool"));
 		EXPECT_TRUE(HasMessage(bad_types, "`assert` expression must have type bool"));
 	}
+
+	TEST(RheniumTypeChecker, ValidatesModifiesReadsAndDecreasesClauses)
+	{
+		Checked ok = TypeCheck(R"rhn(
+const u8[4] k_lut = { 1, 2, 3, 4 };
+
+void helper_only_a(u8[] a, u8[] b)
+requires a.len > 0
+modifies a
+reads b
+{
+    if (b.len > 0) {
+        a[0] = b[0];
+    }
+}
+
+void caller(u8[] a, u8[] b)
+requires a.len > 0
+modifies a
+reads b, k_lut
+{
+    helper_only_a(a, b);
+    a[0] = k_lut[0];
+}
+
+void pure_empty(u8[] a)
+modifies;
+reads;
+{
+    u32 x = 0;
+    while (x < 4)
+    invariant x <= 4
+    decreases 4 - x
+    {
+        x = x + 1;
+    }
+}
+
+u32 gcd(u32 a, u32 b)
+decreases b
+{
+    if (b == 0) {
+        return a;
+    }
+    return gcd(b, a % b);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.model.diagnostics));
+
+		Checked bad_frame_decl = TypeCheck(R"rhn(
+void bad_decl(const u8[] ro, u32 val)
+modifies ro, val, missing
+reads nope
+{}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad_frame_decl, "parameter `ro` is not writable"));
+		EXPECT_TRUE(HasMessage(bad_frame_decl, "parameter `val` is not writable"));
+		EXPECT_TRUE(HasMessage(bad_frame_decl, "unknown parameter `missing` in `modifies`"));
+		EXPECT_TRUE(HasMessage(bad_frame_decl, "unknown parameter or global `nope` in `reads`"));
+
+		Checked bad_writes_and_reads = TypeCheck(R"rhn(
+const u8[2] k_secret = { 7, 8 };
+
+void writes_b(u8[] b)
+requires b.len > 0
+modifies b
+{
+    b[0] = 1;
+}
+
+void bad_mod(u8[] a, u8[] b, out u32 c)
+requires a.len > 1
+requires b.len > 0
+modifies a
+{
+    b[0] = 2;
+    u8[] alias_b = b[0..b.len];
+    alias_b[0] = 3;
+    c = 4;
+    writes_b(b);
+}
+
+u8 bad_read(const u8[] a, const u8[] b)
+requires a.len > 0
+requires b.len > 0
+reads a
+{
+    const u8 x = b[0];
+    const u8 y = k_secret[0];
+    return x + y;
+}
+
+void bad_dec(bool flag)
+decreases flag
+{
+    while (flag)
+    decreases flag
+    {}
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(bad_writes_and_reads, "cannot modify parameter `b` not listed in `modifies`")
+		);
+		EXPECT_TRUE(
+			HasMessage(bad_writes_and_reads, "cannot modify parameter `c` not listed in `modifies`")
+		);
+		EXPECT_TRUE(
+			HasMessage(
+				bad_writes_and_reads,
+				"cannot pass parameter `b` to modifying call without listing it in `modifies`"
+			)
+		);
+		EXPECT_TRUE(
+			HasMessage(bad_writes_and_reads, "cannot read parameter `b` not listed in `reads`")
+		);
+		EXPECT_TRUE(
+			HasMessage(bad_writes_and_reads, "cannot read global `k_secret` not listed in `reads`")
+		);
+		EXPECT_TRUE(
+			HasMessage(bad_writes_and_reads, "`decreases` measure must have an integer type")
+		);
+	}
 }  // namespace

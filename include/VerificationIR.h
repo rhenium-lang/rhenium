@@ -253,6 +253,7 @@ namespace Rhenium
 		EnsuresCheck,
 		ReturnResult,
 		EnsuresClause,
+		TerminationCheck,
 		LoopInvariant,
 		RangeHasNext,
 		RangeElement,
@@ -405,6 +406,8 @@ namespace Rhenium
 		bool                                  is_global_initializer = false;
 		bool                                  is_contract_pure = false;
 		bool                                  has_explicit_ensures = false;
+		bool                                  has_explicit_modifies = false;
+		std::uint64_t                         modifies_mask = ~std::uint64_t{0};
 	};
 
 	struct VerificationModule

@@ -132,6 +132,12 @@ namespace Rhenium
 		bool                         is_extern       = false;
 		ExportLinkage                export_linkage  = ExportLinkage::None;
 		ContractPurity               contract_purity = ContractPurity::Unknown;
+		bool                         has_modifies    = false;
+		std::uint64_t                modifies_mask   = 0;
+		bool                         has_reads       = false;
+		std::uint64_t                reads_mask      = 0;
+		std::unordered_set<const void*> reads_globals;
+		bool                         has_decreases   = false;
 	};
 
 	struct GlobalSymbol
@@ -391,7 +397,13 @@ namespace Rhenium
 		std::uint32_t                                          m_defer_depth      = 0;
 		std::uint32_t                                          m_defer_scope_depth = 0;
 		std::uint32_t                                          m_defer_loop_depth  = 0;
-		bool                                                   m_linear_terminated = false;
+		std::unordered_set<const void*>                        m_allowed_modifies;
+		std::unordered_set<const void*>                        m_allowed_reads;
+		std::unordered_map<const void*, const void*>           m_view_param_origin;
+		bool                                                   m_enforce_modifies        = false;
+		bool                                                   m_enforce_reads           = false;
+		bool                                                   m_in_plain_assign_target  = false;
+		bool                                                   m_linear_terminated       = false;
 		bool                                                   m_checking_assignment_lhs = false;
 	};
 

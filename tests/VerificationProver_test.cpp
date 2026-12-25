@@ -1551,6 +1551,9 @@ requires data.len <= usize(u32.max)
 		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
 		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
 		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
 		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
 
 		ProvedSource overflow = Prove("u8 bad(u8 x) { x++; return x; }");
@@ -1610,6 +1613,9 @@ u64 use_structs(u8 m) {
 		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
 		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
 		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
 		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
 
 		ProvedSource bad_ctor = Prove(R"rhn(
@@ -1688,6 +1694,9 @@ u32 known_payload() {
 		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
 		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
 		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
 		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
 
 		ProvedSource bad_inv = Prove(R"rhn(
@@ -1751,6 +1760,9 @@ u32 sum_tlv_first_bytes(const u8[] input) {
 		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
 		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
 		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
 		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
 
 		ProvedSource bad_order = Prove(R"rhn(
@@ -1818,6 +1830,9 @@ requires id >= 1 && id <= 200
 		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
 		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
 		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
 		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
 
 		ProvedSource bad_defer_oob = Prove(R"rhn(
@@ -1907,6 +1922,9 @@ requires arr.len <= usize(isize.max)
 		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
 		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
 		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
 		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
 
 		ProvedSource bad_ensures = Prove(R"rhn(
@@ -1949,5 +1967,136 @@ void caller() {
 )rhn");
 		EXPECT_FALSE(opaque_check.proof.complete);
 		EXPECT_TRUE(HasProofMessage(opaque_check.proof, "cannot establish `assert` condition"));
+	}
+
+	TEST(RheniumVerificationProver, ProvesModifiesFramePreservationAndDecreasesTermination)
+	{
+		ProvedSource ok = Prove(R"rhn(
+void touch_first(u8[] a, u8[] b)
+requires a.len > 0
+modifies a
+{
+    a[0] = 7;
+}
+
+void frame_preserves_unmodified_slice(noalias u8[] a, noalias u8[] b)
+requires a.len > 0
+requires b.len > 0
+{
+    const u8 before = b[0];
+    touch_first(a, b);
+    const u8 after = b[0];
+    assert after == before;
+}
+
+u32 gcd(u32 a, u32 b)
+decreases b
+{
+    if (b == 0) {
+        return a;
+    }
+    return gcd(b, a % b);
+}
+
+usize count_loops(usize n, const u8[] buf)
+requires n <= 1000
+{
+    usize i = 0;
+    while (i < n)
+    invariant i <= n
+    decreases n - i
+    {
+        i = i + 1;
+    }
+    for (usize j = 0; j < n; j++)
+    invariant j <= n
+    decreases n - j
+    {}
+    const u8[] cur = buf;
+    while (cur.len > 0)
+    decreases cur.len
+    {
+        cur = cur[1..cur.len];
+    }
+    return i;
+}
+
+isize binary_search_terminating(const u8[] values, u8 needle)
+requires values.len <= usize(isize.max)
+ensures result >= -1
+ensures result < isize(values.len)
+ensures result < 0 || values[usize(result)] == needle
+{
+    usize low = 0;
+    usize high = values.len;
+    while (low < high)
+    invariant low <= high && high <= values.len
+    decreases high - low
+    {
+        const usize mid = low + (high - low) / 2;
+        const u8 current = values[mid];
+        if (current == needle) {
+            return isize(mid);
+        }
+        if (current < needle) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return -1;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource bad_loop = Prove(R"rhn(
+void stuck(usize n) {
+    usize i = 0;
+    while (i < n)
+    invariant i <= n
+    decreases n - i
+    {}
+}
+)rhn");
+		EXPECT_FALSE(bad_loop.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_loop.proof, "cannot establish that `decreases` measure strictly decreases")
+		);
+
+		ProvedSource bad_neg = Prove(R"rhn(
+void neg(i32 x) {
+    while (x > -5)
+    decreases x
+    {
+        x = x - 1;
+    }
+}
+)rhn");
+		EXPECT_FALSE(bad_neg.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_neg.proof, "cannot establish that `decreases` measure is non-negative")
+		);
+
+		ProvedSource bad_rec = Prove(R"rhn(
+u32 infinite_rec(u32 n)
+decreases n
+{
+    if (n == 0) {
+        return 0;
+    }
+    return infinite_rec(n);
+}
+)rhn");
+		EXPECT_FALSE(bad_rec.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_rec.proof, "cannot establish that `decreases` measure strictly decreases")
+		);
 	}
 }  // namespace

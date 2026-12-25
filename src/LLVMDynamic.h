@@ -2,8 +2,10 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/Error.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 
 #include <mutex>
 #include <string>
@@ -69,11 +71,14 @@
 	X(LLVMCopyStringRepOfTargetData)                                                               \
 	X(LLVMCreateBuilderInContext)                                                                  \
 	X(LLVMCreateEnumAttribute)                                                                     \
+	X(LLVMCreatePassBuilderOptions)                                                                \
 	X(LLVMCreateTargetDataLayout)                                                                  \
 	X(LLVMCreateTargetMachine)                                                                     \
 	X(LLVMDisposeBuilder)                                                                          \
+	X(LLVMDisposeErrorMessage)                                                                     \
 	X(LLVMDisposeMessage)                                                                          \
 	X(LLVMDisposeModule)                                                                           \
+	X(LLVMDisposePassBuilderOptions)                                                               \
 	X(LLVMDisposeTargetData)                                                                       \
 	X(LLVMDisposeTargetMachine)                                                                    \
 	X(LLVMDoubleTypeInContext)                                                                     \
@@ -83,6 +88,7 @@
 	X(LLVMGetBasicBlockTerminator)                                                                 \
 	X(LLVMGetDefaultTargetTriple)                                                                  \
 	X(LLVMGetEnumAttributeKindForName)                                                             \
+	X(LLVMGetErrorMessage)                                                                         \
 	X(LLVMGetFirstInstruction)                                                                     \
 	X(LLVMGetInsertBlock)                                                                          \
 	X(LLVMGetIntTypeWidth)                                                                         \
@@ -101,6 +107,7 @@
 	X(LLVMPositionBuilderBefore)                                                                   \
 	X(LLVMPointerSize)                                                                             \
 	X(LLVMPrintModuleToString)                                                                     \
+	X(LLVMRunPasses)                                                                               \
 	X(LLVMSetDataLayout)                                                                           \
 	X(LLVMSetGlobalConstant)                                                                       \
 	X(LLVMSetInitializer)                                                                          \

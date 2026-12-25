@@ -7,8 +7,10 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/Error.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 
 #include <algorithm>
 #include <cctype>
@@ -61,11 +63,38 @@ namespace Rhenium
 			}
 		};
 
-		using ContextPtr       = std::unique_ptr<LLVMOpaqueContext, ContextDisposer>;
-		using ModulePtr        = std::unique_ptr<LLVMOpaqueModule, ModuleDisposer>;
-		using BuilderPtr       = std::unique_ptr<LLVMOpaqueBuilder, BuilderDisposer>;
-		using TargetMachinePtr = std::unique_ptr<LLVMOpaqueTargetMachine, TargetMachineDisposer>;
-		using TargetDataPtr    = std::unique_ptr<LLVMOpaqueTargetData, TargetDataDisposer>;
+		struct PassBuilderOptionsDisposer
+		{
+			void operator()(LLVMOpaquePassBuilderOptions* options) const
+			{
+				LLVM().LLVMDisposePassBuilderOptions(options);
+			}
+		};
+
+		using ContextPtr            = std::unique_ptr<LLVMOpaqueContext, ContextDisposer>;
+		using ModulePtr             = std::unique_ptr<LLVMOpaqueModule, ModuleDisposer>;
+		using BuilderPtr            = std::unique_ptr<LLVMOpaqueBuilder, BuilderDisposer>;
+		using TargetMachinePtr      = std::unique_ptr<LLVMOpaqueTargetMachine, TargetMachineDisposer>;
+		using TargetDataPtr         = std::unique_ptr<LLVMOpaqueTargetData, TargetDataDisposer>;
+		using PassBuilderOptionsPtr =
+			std::unique_ptr<LLVMOpaquePassBuilderOptions, PassBuilderOptionsDisposer>;
+
+		std::uint64_t MaskBits(std::uint64_t value, std::uint32_t width)
+		{
+			return width >= 64 ? value : (value & ((std::uint64_t{1} << width) - 1));
+		}
+
+		std::int64_t SignExtendBits(std::uint64_t value, std::uint32_t width)
+		{
+			const std::uint64_t masked = MaskBits(value, width);
+			if (width >= 64)
+				return static_cast<std::int64_t>(masked);
+			const std::uint64_t sign_bit = std::uint64_t{1} << (width - 1);
+			if ((masked & sign_bit) == 0)
+				return static_cast<std::int64_t>(masked);
+			const std::uint64_t extended = masked | (~std::uint64_t{0} << width);
+			return static_cast<std::int64_t>(extended);
+		}
 
 		bool IsTerminated(LLVMBuilderRef builder)
 		{
@@ -121,23 +150,31 @@ namespace Rhenium
 				}
 				if (!HasErrors(m_diagnostics))
 				{
-					char* verification_message = nullptr;
-					if (LLVM().LLVMVerifyModule(
+					VerifyModule("LLVM module verification failed");
+				}
+				if (!HasErrors(m_diagnostics) && m_options.optimize)
+				{
+					PassBuilderOptionsPtr pass_options(LLVM().LLVMCreatePassBuilderOptions());
+					if (LLVMErrorRef pass_error = LLVM().LLVMRunPasses(
 							m_module.get(),
-							LLVMReturnStatusAction,
-							&verification_message
-						)
-					    != 0)
+							"default<O2>",
+							m_target_machine.get(),
+							pass_options.get()
+						))
 					{
+						char* message = LLVM().LLVMGetErrorMessage(pass_error);
 						AddError(
 							SourceSpan{},
-							"LLVM module verification failed",
-							verification_message == nullptr ? std::string{}
-															: std::string(verification_message)
+							"LLVM optimization pipeline failed",
+							message == nullptr ? std::string{} : std::string(message)
 						);
+						if (message)
+							LLVM().LLVMDisposeErrorMessage(message);
 					}
-					if (verification_message)
-						LLVM().LLVMDisposeMessage(verification_message);
+					else
+					{
+						VerifyModule("LLVM optimized module verification failed");
+					}
 				}
 				if (!HasErrors(m_diagnostics))
 				{
@@ -181,6 +218,27 @@ namespace Rhenium
 			}
 
 		private:
+			void VerifyModule(const std::string& message)
+			{
+				char* verification_message = nullptr;
+				if (LLVM().LLVMVerifyModule(
+						m_module.get(),
+						LLVMReturnStatusAction,
+						&verification_message
+					)
+				    != 0)
+				{
+					AddError(
+						SourceSpan{},
+						message,
+						verification_message == nullptr ? std::string{}
+														: std::string(verification_message)
+					);
+				}
+				if (verification_message)
+					LLVM().LLVMDisposeMessage(verification_message);
+			}
+
 			bool ValidateForeignTarget()
 			{
 				for (const auto& declaration: m_ast.declarations)
@@ -397,8 +455,276 @@ namespace Rhenium
 					}
 					LLVM().LLVMSetInitializer(value, initializer);
 					LLVM().LLVMSetGlobalConstant(value, 1);
+					LLVM().LLVMSetInitializer(value, initializer);
+					LLVM().LLVMSetGlobalConstant(value, 1);
 					LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
 					m_globals.emplace(global.name, value);
+					m_global_initializers.emplace(global.name, initializer);
+					if (auto bits = EvaluateConstantBits(*global.value, symbol->second.type))
+						m_global_int_values.emplace(global.name, *bits);
+				}
+			}
+
+			std::optional<std::uint64_t> EvaluateConstantBits(
+				const Expr& expression,
+				const Type& expected
+			) const
+			{
+				if (expected != Type::Bool() && expected.kind != Type::Kind::Enum
+				    && (!expected.IsConcreteInteger() || expected.bit_width > 64))
+					return std::nullopt;
+				const std::uint32_t width =
+					expected == Type::Bool() ? 1u : expected.bit_width;
+				switch (expression.kind)
+				{
+					case Expr::Kind::Integer:
+						return MaskBits(expression.integer_value, width);
+					case Expr::Kind::Bool:
+						return expression.bool_value ? std::uint64_t{1} : std::uint64_t{0};
+					case Expr::Kind::ByteCharacter:
+						{
+							const std::vector<std::uint8_t> bytes =
+								DecodeByteLiteral(expression.text).bytes;
+							return bytes.empty() ? std::uint64_t{0}
+							                     : static_cast<std::uint64_t>(bytes.front());
+						}
+					case Expr::Kind::EnumShorthand:
+						{
+							const ExpressionInfo* info = m_semantics.Get(&expression);
+							return info && info->interval.known
+							         ? std::optional<std::uint64_t>(
+										   MaskBits(info->interval.lower, width)
+									   )
+							         : std::nullopt;
+						}
+					case Expr::Kind::Name:
+						{
+							const auto found = m_global_int_values.find(expression.text);
+							return found == m_global_int_values.end()
+							         ? std::nullopt
+							         : std::optional<std::uint64_t>(
+										   MaskBits(found->second, width)
+									   );
+						}
+					case Expr::Kind::Member:
+						{
+							const ExpressionInfo* info = m_semantics.Get(&expression);
+							if (info && info->interval.known
+							    && info->interval.lower == info->interval.upper)
+								return MaskBits(info->interval.lower, width);
+							if (expression.text == "len" && expression.first)
+							{
+								const ExpressionInfo* base = m_semantics.Get(expression.first.get());
+								if (base && base->type.kind == Type::Kind::Array)
+									return MaskBits(base->type.array_length, width);
+							}
+							return std::nullopt;
+						}
+					case Expr::Kind::Unary:
+						{
+							if (!expression.first)
+								return std::nullopt;
+							const ExpressionInfo* operand_info =
+								m_semantics.Get(expression.first.get());
+							const Type operand_type = operand_info ? operand_info->type : expected;
+							auto operand = EvaluateConstantBits(*expression.first, operand_type);
+							if (!operand)
+								return std::nullopt;
+							if (expression.text == "+")
+								return MaskBits(*operand, width);
+							if (expression.text == "-")
+								return MaskBits(std::uint64_t{0} - *operand, width);
+							if (expression.text == "!")
+								return *operand == 0 ? std::uint64_t{1} : std::uint64_t{0};
+							if (expression.text == "~")
+								return MaskBits(~(*operand), width);
+							return std::nullopt;
+						}
+					case Expr::Kind::Binary:
+						{
+							if (!expression.first || !expression.second)
+								return std::nullopt;
+							const ExpressionInfo* left_info =
+								m_semantics.Get(expression.first.get());
+							const ExpressionInfo* right_info =
+								m_semantics.Get(expression.second.get());
+							if (!left_info || !right_info)
+								return std::nullopt;
+							auto lhs = EvaluateConstantBits(*expression.first, left_info->type);
+							auto rhs = EvaluateConstantBits(*expression.second, right_info->type);
+							if (!lhs || !rhs)
+								return std::nullopt;
+							if (expression.text == "&&")
+								return (*lhs != 0 && *rhs != 0) ? 1 : 0;
+							if (expression.text == "||")
+								return (*lhs != 0 || *rhs != 0) ? 1 : 0;
+							const std::uint32_t op_width =
+								left_info->type == Type::Bool() ? 1u : left_info->type.bit_width;
+							const bool op_signed = left_info->type.is_signed;
+							if (expression.text == "==")
+								return MaskBits(*lhs, op_width) == MaskBits(*rhs, op_width) ? 1 : 0;
+							if (expression.text == "!=")
+								return MaskBits(*lhs, op_width) != MaskBits(*rhs, op_width) ? 1 : 0;
+							if (expression.text == "<" || expression.text == "<="
+							    || expression.text == ">" || expression.text == ">=")
+							{
+								if (op_signed)
+								{
+									const std::int64_t a = SignExtendBits(*lhs, op_width);
+									const std::int64_t b = SignExtendBits(*rhs, op_width);
+									if (expression.text == "<")
+										return a < b ? 1 : 0;
+									if (expression.text == "<=")
+										return a <= b ? 1 : 0;
+									if (expression.text == ">")
+										return a > b ? 1 : 0;
+									return a >= b ? 1 : 0;
+								}
+								const std::uint64_t a = MaskBits(*lhs, op_width);
+								const std::uint64_t b = MaskBits(*rhs, op_width);
+								if (expression.text == "<")
+									return a < b ? 1 : 0;
+								if (expression.text == "<=")
+									return a <= b ? 1 : 0;
+								if (expression.text == ">")
+									return a > b ? 1 : 0;
+								return a >= b ? 1 : 0;
+							}
+							if (expression.text == "+")
+								return MaskBits(*lhs + *rhs, width);
+							if (expression.text == "-")
+								return MaskBits(*lhs - *rhs, width);
+							if (expression.text == "*")
+								return MaskBits(*lhs * *rhs, width);
+							if (expression.text == "/")
+							{
+								if (op_signed)
+								{
+									const std::int64_t a = SignExtendBits(*lhs, op_width);
+									const std::int64_t b = SignExtendBits(*rhs, op_width);
+									if (b == 0)
+										return std::nullopt;
+									if (b == -1)
+										return MaskBits(std::uint64_t{0} - *lhs, width);
+									return MaskBits(static_cast<std::uint64_t>(a / b), width);
+								}
+								const std::uint64_t b = MaskBits(*rhs, op_width);
+								return b == 0 ? std::nullopt
+								              : std::optional<std::uint64_t>(
+													MaskBits(MaskBits(*lhs, op_width) / b, width)
+												);
+							}
+							if (expression.text == "%")
+							{
+								if (op_signed)
+								{
+									const std::int64_t a = SignExtendBits(*lhs, op_width);
+									const std::int64_t b = SignExtendBits(*rhs, op_width);
+									if (b == 0)
+										return std::nullopt;
+									if (b == -1)
+										return std::uint64_t{0};
+									return MaskBits(static_cast<std::uint64_t>(a % b), width);
+								}
+								const std::uint64_t b = MaskBits(*rhs, op_width);
+								return b == 0 ? std::nullopt
+								              : std::optional<std::uint64_t>(
+													MaskBits(MaskBits(*lhs, op_width) % b, width)
+												);
+							}
+							if (expression.text == "&")
+								return MaskBits(*lhs & *rhs, width);
+							if (expression.text == "|")
+								return MaskBits(*lhs | *rhs, width);
+							if (expression.text == "^")
+								return MaskBits(*lhs ^ *rhs, width);
+							if (expression.text == "<<")
+							{
+								if (*rhs >= width)
+									return std::nullopt;
+								return MaskBits(*lhs << *rhs, width);
+							}
+							if (expression.text == ">>")
+							{
+								if (*rhs >= width)
+									return std::nullopt;
+								if (op_signed)
+									return MaskBits(
+										static_cast<std::uint64_t>(
+											SignExtendBits(*lhs, op_width) >> *rhs
+										),
+										width
+									);
+								return MaskBits(MaskBits(*lhs, op_width) >> *rhs, width);
+							}
+							return std::nullopt;
+						}
+					case Expr::Kind::Conditional:
+						{
+							if (!expression.first || !expression.second || !expression.third)
+								return std::nullopt;
+							auto cond = EvaluateConstantBits(*expression.first, Type::Bool());
+							if (!cond)
+								return std::nullopt;
+							return EvaluateConstantBits(
+								*cond != 0 ? *expression.second : *expression.third,
+								expected
+							);
+						}
+					case Expr::Kind::Call:
+						{
+							if (expression.arguments.size() != 1)
+								return std::nullopt;
+							const ExpressionInfo* source_info =
+								m_semantics.Get(expression.arguments.front().get());
+							if (!source_info)
+								return std::nullopt;
+							auto source = EvaluateConstantBits(
+								*expression.arguments.front(),
+								source_info->type
+							);
+							if (!source)
+								return std::nullopt;
+							if (expected == Type::Bool())
+								return *source != 0 ? std::uint64_t{1} : std::uint64_t{0};
+							if (source_info->type == Type::Bool())
+								return *source != 0 ? std::uint64_t{1} : std::uint64_t{0};
+							if (source_info->type.is_signed)
+								return MaskBits(
+									static_cast<std::uint64_t>(
+										SignExtendBits(*source, source_info->type.bit_width)
+									),
+									width
+								);
+							return MaskBits(*source, width);
+						}
+					case Expr::Kind::Index:
+						{
+							if (expression.first && expression.first->kind == Expr::Kind::Member
+							    && expression.first->text == "bits" && expression.first->first
+							    && expression.second && expression.second->kind == Expr::Kind::Range
+							    && expression.second->first)
+							{
+								const ExpressionInfo* source_info =
+									m_semantics.Get(expression.first->first.get());
+								if (!source_info)
+									return std::nullopt;
+								auto source = EvaluateConstantBits(
+									*expression.first->first,
+									source_info->type
+								);
+								const ExpressionInfo* begin_info =
+									m_semantics.Get(expression.second->first.get());
+								const std::uint64_t begin = begin_info && begin_info->interval.known
+								                              ? begin_info->interval.lower
+								                              : expression.second->first->integer_value;
+								if (!source || begin >= 64)
+									return std::nullopt;
+								return MaskBits(*source >> begin, width);
+							}
+							return std::nullopt;
+						}
+					default: return std::nullopt;
 				}
 			}
 
@@ -415,6 +741,29 @@ namespace Rhenium
 						expected,
 						negative != (expression.text == "-")
 					);
+				if (expression.kind == Expr::Kind::Name)
+				{
+					const auto found = m_semantics.globals.find(expression.text);
+					if (found != m_semantics.globals.end() && found->second.declaration
+					    && found->second.declaration->value)
+						return EmitFloatConstant(
+							*found->second.declaration->value,
+							expected,
+							negative
+						);
+					return nullptr;
+				}
+				if (expression.kind == Expr::Kind::Conditional && expression.first
+				    && expression.second && expression.third)
+				{
+					if (auto cond = EvaluateConstantBits(*expression.first, Type::Bool()))
+						return EmitFloatConstant(
+							*cond != 0 ? *expression.second : *expression.third,
+							expected,
+							negative
+						);
+					return nullptr;
+				}
 				if (expression.kind != Expr::Kind::Float)
 					return nullptr;
 				const ParsedFloatLiteral parsed = ParseFloatLiteral(expression.text);
@@ -436,9 +785,26 @@ namespace Rhenium
 
 			LLVMValueRef EmitConstant(const Expr& expression, const Type& expected)
 			{
+				if (expression.kind == Expr::Kind::Name)
+				{
+					const auto found = m_global_initializers.find(expression.text);
+					if (found != m_global_initializers.end())
+						return found->second;
+				}
+				if (expression.kind == Expr::Kind::Conditional && expression.first
+				    && expression.second && expression.third)
+				{
+					if (auto cond = EvaluateConstantBits(*expression.first, Type::Bool()))
+						return EmitConstant(
+							*cond != 0 ? *expression.second : *expression.third,
+							expected
+						);
+				}
 				if (expected.IsFloat())
 					if (LLVMValueRef value = EmitFloatConstant(expression, expected))
 						return value;
+				if (auto bits = EvaluateConstantBits(expression, expected))
+					return LLVM().LLVMConstInt(LowerType(expected), *bits, false);
 				const ExpressionInfo* constant_info = m_semantics.Get(&expression);
 				if ((expected.IsConcreteInteger() || expected.kind == Type::Kind::Enum
 				     || expected == Type::Bool())
@@ -962,7 +1328,8 @@ namespace Rhenium
 							break;
 						}
 					case Stmt::Kind::Return:
-						if (statement.expression)
+						if (statement.expression
+						    && m_current_symbol->return_type.kind != Type::Kind::Void)
 						{
 							Value value = EmitExpression(*statement.expression);
 							if (value.value)
@@ -973,6 +1340,8 @@ namespace Rhenium
 						}
 						else
 						{
+							if (statement.expression)
+								EmitExpression(*statement.expression);
 							EmitCleanupsToDepth(0);
 							LLVM().LLVMBuildRetVoid(m_builder.get());
 						}
@@ -1683,6 +2052,62 @@ namespace Rhenium
 				return instruction;
 			}
 
+			LLVMValueRef EmitGuardedSignedDivision(
+				bool         is_remainder,
+				LLVMValueRef left,
+				LLVMValueRef right,
+				const Type&  type,
+				const char*  name
+			)
+			{
+				LLVMTypeRef  integer_type = LowerType(type);
+				LLVMValueRef minus_one =
+					LLVM().LLVMConstInt(integer_type, ~std::uint64_t{0}, true);
+				LLVMValueRef is_neg_one = LLVM().LLVMBuildICmp(
+					m_builder.get(),
+					LLVMIntEQ,
+					right,
+					minus_one,
+					is_remainder ? "srem.is_neg_one" : "sdiv.is_neg_one"
+				);
+				LLVMBasicBlockRef neg_one_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					is_remainder ? "srem.neg_one" : "sdiv.neg_one"
+				);
+				LLVMBasicBlockRef regular_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					is_remainder ? "srem.regular" : "sdiv.regular"
+				);
+				LLVMBasicBlockRef merge_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					is_remainder ? "srem.end" : "sdiv.end"
+				);
+				LLVM().LLVMBuildCondBr(m_builder.get(), is_neg_one, neg_one_block, regular_block);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), neg_one_block);
+				LLVMValueRef special = is_remainder
+				                         ? LLVM().LLVMConstNull(integer_type)
+				                         : LLVM().LLVMBuildNeg(m_builder.get(), left, "sdiv.neg");
+				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), regular_block);
+				LLVMValueRef regular =
+					is_remainder
+						? LLVM().LLVMBuildSRem(m_builder.get(), left, right, "srem.value")
+						: LLVM().LLVMBuildSDiv(m_builder.get(), left, right, "sdiv.value");
+				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
+				LLVMValueRef      phi      = LLVM().LLVMBuildPhi(m_builder.get(), integer_type, name);
+				LLVMValueRef      values[] = {special, regular};
+				LLVMBasicBlockRef blocks[] = {neg_one_block, regular_block};
+				LLVM().LLVMAddIncoming(phi, values, blocks, 2);
+				return phi;
+			}
+
 			LLVMValueRef EmitIntegerOperation(
 				const std::string& operation,
 				LLVMValueRef       left,
@@ -1710,29 +2135,15 @@ namespace Rhenium
 				{
 					if (!type.is_signed)
 						return LLVM().LLVMBuildUDiv(m_builder.get(), left, right, name);
-					LLVMTypeRef wide_type =
-						LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width + 1);
-					LLVMValueRef wide_left =
-						LLVM().LLVMBuildSExt(m_builder.get(), left, wide_type, "sdiv.left");
-					LLVMValueRef wide_right =
-						LLVM().LLVMBuildSExt(m_builder.get(), right, wide_type, "sdiv.right");
-					LLVMValueRef quotient =
-						LLVM().LLVMBuildSDiv(m_builder.get(), wide_left, wide_right, "sdiv.wide");
-					return LLVM().LLVMBuildTrunc(m_builder.get(), quotient, LowerType(type), name);
+					if (m_wrapping_depth == 0)
+						return LLVM().LLVMBuildSDiv(m_builder.get(), left, right, name);
+					return EmitGuardedSignedDivision(false, left, right, type, name);
 				}
 				if (operation == "%")
 				{
 					if (!type.is_signed)
 						return LLVM().LLVMBuildURem(m_builder.get(), left, right, name);
-					LLVMTypeRef wide_type =
-						LLVM().LLVMIntTypeInContext(m_context.get(), type.bit_width + 1);
-					LLVMValueRef wide_left =
-						LLVM().LLVMBuildSExt(m_builder.get(), left, wide_type, "srem.left");
-					LLVMValueRef wide_right =
-						LLVM().LLVMBuildSExt(m_builder.get(), right, wide_type, "srem.right");
-					LLVMValueRef remainder =
-						LLVM().LLVMBuildSRem(m_builder.get(), wide_left, wide_right, "srem.wide");
-					return LLVM().LLVMBuildTrunc(m_builder.get(), remainder, LowerType(type), name);
+					return EmitGuardedSignedDivision(true, left, right, type, name);
 				}
 				if (operation == "&")
 					return LLVM().LLVMBuildAnd(m_builder.get(), left, right, name);
@@ -2215,6 +2626,8 @@ namespace Rhenium
 			std::string                                        m_triple;
 			std::vector<Diagnostic>                            m_diagnostics;
 			std::unordered_map<std::string, LLVMValueRef>      m_globals;
+			std::unordered_map<std::string, LLVMValueRef>      m_global_initializers;
+			std::unordered_map<std::string, std::uint64_t>     m_global_int_values;
 			std::unordered_map<std::string, LLVMValueRef>      m_functions;
 			std::unordered_map<std::string, LLVMTypeRef>       m_function_types;
 			std::vector<Scope>                                 m_scopes;

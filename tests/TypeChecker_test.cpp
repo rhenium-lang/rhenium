@@ -743,4 +743,97 @@ bool binomial_fits(u32 count, u32 choice, u32 limit) {
 		EXPECT_TRUE(HasMessage(rejected, "does not perform numeric promotions"));
 		EXPECT_TRUE(HasMessage(rejected, "top-level name `binomial_fits` is reserved"));
 	}
+
+	TEST(RheniumTypeChecker, RejectsImmutableArraysPassedToMutableSliceParameters)
+	{
+		Checked accepted = TypeCheck(R"rhn(
+const u8[4] ro = b"abcd";
+void read_only(const u8[] bytes) {}
+void mutate(u8[] bytes) {}
+void caller() {
+    const u8[4] local_ro = b"abcd";
+    var u8[4] local_rw = b"abcd";
+    read_only(ro);
+    read_only(local_ro);
+    read_only(local_rw);
+    read_only(b"abcd");
+    mutate(local_rw);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(accepted.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
+
+		Checked global_rejected = TypeCheck(R"rhn(
+const u8[4] ro = b"abcd";
+void mutate(u8[] bytes) {}
+void caller() { mutate(ro); }
+)rhn");
+		EXPECT_TRUE(HasMessage(global_rejected, "cannot pass immutable array to mutable slice"));
+
+		Checked local_rejected = TypeCheck(R"rhn(
+void mutate(u8[] bytes) {}
+void caller() {
+    const u8[4] local_ro = b"abcd";
+    mutate(local_ro);
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(local_rejected, "cannot pass immutable array to mutable slice"));
+
+		Checked literal_rejected = TypeCheck(R"rhn(
+void mutate(u8[] bytes) {}
+void caller() { mutate(b"abcd"); }
+)rhn");
+		EXPECT_TRUE(HasMessage(literal_rejected, "cannot pass immutable array to mutable slice"));
+
+		Checked nested_rejected = TypeCheck(R"rhn(
+void mutate(u8[] bytes) {}
+void caller() {
+    const u8[4][2] rows = b"abcd";
+    mutate(rows[0]);
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(nested_rejected, "cannot pass immutable array to mutable slice"));
+	}
+
+	TEST(RheniumTypeChecker, RejectsReturningAnExpressionFromAVoidFunction)
+	{
+		Checked checked = TypeCheck(R"rhn(
+void helper() {}
+void first() { return helper(); }
+void second() { return print(b"ok"); }
+)rhn");
+		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
+		EXPECT_TRUE(HasMessage(checked, "void function cannot return a value"));
+	}
+
+	TEST(RheniumTypeChecker, ValidatesGlobalConstantInitializersInFrontend)
+	{
+		Checked valid = TypeCheck(R"rhn(
+const i32 a = -1;
+const i32 b = a;
+const float64 f = 1.25;
+const float64 g = -f;
+const u8[3] s = b"abc";
+const u8[3] t = s;
+)rhn");
+		EXPECT_FALSE(HasErrors(valid.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(valid.model.diagnostics));
+
+		Checked non_constant_call = TypeCheck(R"rhn(
+i32 runtime_value() { return 1; }
+const i32 bad = runtime_value();
+)rhn");
+		EXPECT_TRUE(HasMessage(non_constant_call, "global constant initializer cannot call"));
+
+		Checked forward_reference = TypeCheck(R"rhn(
+const i32 first = second;
+const i32 second = 1;
+)rhn");
+		EXPECT_TRUE(HasMessage(forward_reference, "before its declaration"));
+
+		Checked float_binary = TypeCheck(R"rhn(
+const float64 sum = 1.0 + 2.0;
+)rhn");
+		EXPECT_TRUE(HasMessage(float_binary, "global floating-point constant must be a literal"));
+	}
 }  // namespace

@@ -804,6 +804,7 @@ namespace Rhenium
 		ComputeContractPurity();
 
 		PushScope();
+		std::unordered_set<std::string> initialized_globals;
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind == Decl::Kind::Global && declaration->global
@@ -814,12 +815,17 @@ namespace Rhenium
 				{
 					ExpressionInfo value =
 						CheckExpression(*declaration->global->value, &symbol->second.type);
-					MakeAssignable(
-						*declaration->global->value,
-						value,
-						symbol->second.type,
-						"global constant initializer"
-					);
+					if (MakeAssignable(
+							*declaration->global->value,
+							value,
+							symbol->second.type,
+							"global constant initializer"
+						)
+					    && !value.type.IsError())
+					{
+						ValidateGlobalConstant(*declaration->global->value, initialized_globals);
+					}
+					initialized_globals.insert(declaration->global->name);
 				}
 			}
 		}
@@ -1725,6 +1731,16 @@ namespace Rhenium
 					break;
 				if (statement.expression)
 				{
+					if (m_current_function->return_type.kind == Type::Kind::Void)
+					{
+						CheckExpression(*statement.expression);
+						AddError(
+							statement.span,
+							"void function cannot return a value",
+							"evaluate the expression as a statement and use bare `return;`"
+						);
+						break;
+					}
 					ExpressionInfo value =
 						CheckExpression(*statement.expression, &m_current_function->return_type);
 					MakeAssignable(
@@ -2709,14 +2725,25 @@ namespace Rhenium
 			ExpressionInfo argument = CheckExpression(*expression.arguments[index], expected);
 			if (index >= count)
 				continue;
-			const ParameterSymbol& parameter      = symbol.parameters[index];
-			const bool             array_to_slice = parameter.type.kind == Type::Kind::Slice
-			                         && (argument.type.kind == Type::Kind::Array
-			                             || argument.type.kind == Type::Kind::DynamicArray)
-			                         && parameter.type.element && argument.type.element
-			                         && *parameter.type.element == *argument.type.element
-			                         && (parameter.type.is_const || !argument.type.is_const);
-			if (!array_to_slice)
+			const ParameterSymbol& parameter = symbol.parameters[index];
+			const bool             same_element_array_to_slice =
+				parameter.type.kind == Type::Kind::Slice
+				&& (argument.type.kind == Type::Kind::Array
+				    || argument.type.kind == Type::Kind::DynamicArray)
+				&& parameter.type.element && argument.type.element
+				&& *parameter.type.element == *argument.type.element;
+			if (same_element_array_to_slice)
+			{
+				const bool array_is_mutable = argument.is_mutable && !argument.type.is_const;
+				if (!parameter.type.is_const && !array_is_mutable)
+					AddError(
+						expression.arguments[index]->span,
+						"cannot pass immutable array to mutable slice parameter",
+						"expected " + parameter.type.ToString()
+							+ "; declare the array with `var` or accept `const` slice elements"
+					);
+			}
+			else
 			{
 				MakeAssignable(
 					*expression.arguments[index],
@@ -3309,6 +3336,150 @@ namespace Rhenium
 		);
 		value.type                       = Type::Error();
 		m_model.expressions[&expression] = value;
+		return false;
+	}
+
+	bool TypeChecker::ValidateGlobalConstant(
+		const Expr&                            expression,
+		const std::unordered_set<std::string>& initialized_globals
+	)
+	{
+		const ExpressionInfo* info = m_model.Get(&expression);
+		if (!info || info->type.IsError())
+			return false;
+		switch (expression.kind)
+		{
+			case Expr::Kind::Integer:
+			case Expr::Kind::Float:
+			case Expr::Kind::Bool:
+			case Expr::Kind::ByteCharacter:
+			case Expr::Kind::ByteString:
+			case Expr::Kind::String:
+			case Expr::Kind::EnumShorthand: return true;
+			case Expr::Kind::Name:
+				if (initialized_globals.count(expression.text) != 0)
+					return true;
+				if (m_model.globals.count(expression.text) != 0)
+				{
+					AddError(
+						expression.span,
+						"global constant initializer references `" + expression.text
+							+ "` before its declaration",
+						"declare referenced global constants earlier in the module"
+					);
+					return false;
+				}
+				AddError(
+					expression.span,
+					"global constant initializer must be a compile-time constant"
+				);
+				return false;
+			case Expr::Kind::Member:
+				if (expression.first && expression.first->kind == Expr::Kind::Name
+				    && (m_model.enums.count(expression.first->text) != 0
+				        || (expression.text == "max" && IsIntegerTypeName(expression.first->text))))
+					return true;
+				if (expression.text == "len" && expression.first)
+				{
+					const ExpressionInfo* base = m_model.Get(expression.first.get());
+					if (base && base->type.kind == Type::Kind::Array)
+						return ValidateGlobalConstant(*expression.first, initialized_globals);
+				}
+				AddError(
+					expression.span,
+					"global constant initializer must be a compile-time constant"
+				);
+				return false;
+			case Expr::Kind::Unary:
+				if ((expression.text == "+" || expression.text == "-" || expression.text == "!"
+				     || expression.text == "~")
+				    && expression.first)
+				{
+					return ValidateGlobalConstant(*expression.first, initialized_globals);
+				}
+				AddError(
+					expression.span,
+					"global constant initializer must be a compile-time constant"
+				);
+				return false;
+			case Expr::Kind::Binary:
+				{
+					if (!expression.first || !expression.second)
+						return false;
+					const ExpressionInfo* left  = m_model.Get(expression.first.get());
+					const ExpressionInfo* right = m_model.Get(expression.second.get());
+					if ((left && left->type.IsFloat()) || (right && right->type.IsFloat()))
+					{
+						AddError(
+							expression.span,
+							"global floating-point constant must be a literal, negation, or "
+							"reference to an earlier global constant",
+							"floating-point arithmetic is not constant-folded in global "
+							"initializers"
+						);
+						return false;
+					}
+					if (info->type.IsConcreteInteger() && info->type.bit_width > 64)
+					{
+						AddError(
+							expression.span,
+							"global constant binary arithmetic currently supports widths through "
+							"64 bits"
+						);
+						return false;
+					}
+					return ValidateGlobalConstant(*expression.first, initialized_globals)
+					    && ValidateGlobalConstant(*expression.second, initialized_globals);
+				}
+			case Expr::Kind::Conditional:
+				return expression.first && expression.second && expression.third
+				    && ValidateGlobalConstant(*expression.first, initialized_globals)
+				    && ValidateGlobalConstant(*expression.second, initialized_globals)
+				    && ValidateGlobalConstant(*expression.third, initialized_globals);
+			case Expr::Kind::Call:
+				if (expression.first && expression.first->kind == Expr::Kind::Name
+				    && expression.arguments.size() == 1)
+				{
+					const std::string& name = expression.first->text;
+					if (IsIntegerTypeName(name) || name == "bool"
+					    || m_model.enums.count(name) != 0)
+					{
+						const ExpressionInfo* source = m_model.Get(expression.arguments[0].get());
+						if (source && !source->type.IsFloat()
+						    && (!source->type.IsConcreteInteger() || source->type.bit_width <= 64)
+						    && (!info->type.IsConcreteInteger() || info->type.bit_width <= 64))
+							return ValidateGlobalConstant(
+								*expression.arguments[0],
+								initialized_globals
+							);
+					}
+				}
+				AddError(
+					expression.span,
+					"global constant initializer cannot call functions or perform unsupported "
+					"compile-time conversions",
+					"use literal constants, scalar conversions, or earlier global constants"
+				);
+				return false;
+			case Expr::Kind::Index:
+				if (expression.first && expression.first->kind == Expr::Kind::Member
+				    && expression.first->text == "bits" && expression.first->first)
+					return ValidateGlobalConstant(*expression.first->first, initialized_globals);
+				AddError(
+					expression.span,
+					"global constant initializer must be a compile-time constant"
+				);
+				return false;
+			case Expr::Kind::Lut:
+				return expression.first
+				    && ValidateGlobalConstant(*expression.first, initialized_globals);
+			case Expr::Kind::Range:
+				AddError(
+					expression.span,
+					"global constant initializer must be a compile-time constant"
+				);
+				return false;
+		}
 		return false;
 	}
 

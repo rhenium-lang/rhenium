@@ -88,11 +88,25 @@ namespace Rhenium
 			return pattern.data();
 		}
 
+		std::string PinnedTool(std::string_view tool)
+		{
+#if defined(RHENIUM_SYSTEM_BIN_DIR)
+			std::string path = std::string(RHENIUM_SYSTEM_BIN_DIR) + "/" + std::string(tool);
+			if (access(path.c_str(), X_OK) == 0)
+				return path;
+#else
+			(void)tool;
+#endif
+			return {};
+		}
+
 		std::string LinkerDriver()
 		{
 			const char* configured = std::getenv("RHENIUM_CC");
 			if (configured && *configured)
 				return configured;
+			if (std::string pinned = PinnedTool("clang"); !pinned.empty())
+				return pinned;
 			if (access("/usr/bin/clang", X_OK) == 0)
 				return "/usr/bin/clang";
 			return "clang";
@@ -103,6 +117,8 @@ namespace Rhenium
 			const char* configured = std::getenv("RHENIUM_AR");
 			if (configured && *configured)
 				return configured;
+			if (std::string pinned = PinnedTool("llvm-ar"); !pinned.empty())
+				return pinned;
 			if (access("/usr/bin/llvm-ar", X_OK) == 0)
 				return "/usr/bin/llvm-ar";
 			if (access("/usr/bin/ar", X_OK) == 0)
@@ -159,27 +175,32 @@ namespace Rhenium
 			return true;
 		}
 
-		std::string TemporaryArchive(
+		struct TemporaryArchiveLocation
+		{
+			std::string directory;
+			std::string archive;
+		};
+
+		TemporaryArchiveLocation TemporaryArchive(
 			const std::string&       output_path,
 			std::vector<Diagnostic>& diagnostics
 		)
 		{
-			const std::string template_path = output_path + ".tmp-XXXXXX";
+			const std::string template_path = output_path + ".dir-XXXXXX";
 			std::vector<char> pattern(template_path.begin(), template_path.end());
 			pattern.push_back('\0');
-			const int descriptor = mkstemp(pattern.data());
-			if (descriptor < 0)
+			char* created = mkdtemp(pattern.data());
+			if (created == nullptr)
 			{
 				DriverError(
 					diagnostics,
-					"cannot create a temporary static library beside `" + output_path + "`",
+					"cannot create a temporary directory beside `" + output_path + "`",
 					std::strerror(errno)
 				);
 				return {};
 			}
-			close(descriptor);
-			std::remove(pattern.data());
-			return pattern.data();
+			std::string directory(created);
+			return TemporaryArchiveLocation{directory, directory + "/archive.a"};
 		}
 	}  // namespace
 
@@ -275,25 +296,28 @@ namespace Rhenium
 		std::vector<Diagnostic>& diagnostics
 	) const
 	{
-		const std::string temporary = TemporaryArchive(output_path, diagnostics);
-		if (temporary.empty())
+		const TemporaryArchiveLocation temporary = TemporaryArchive(output_path, diagnostics);
+		if (temporary.archive.empty())
 			return false;
 		const std::string driver = ArchiveDriver();
-		if (!RunDriver(driver, {"rcs", temporary, object_path}, "archiver", diagnostics))
+		if (!RunDriver(driver, {"rcs", temporary.archive, object_path}, "archiver", diagnostics))
 		{
-			std::remove(temporary.c_str());
+			std::remove(temporary.archive.c_str());
+			rmdir(temporary.directory.c_str());
 			return false;
 		}
-		if (std::rename(temporary.c_str(), output_path.c_str()) != 0)
+		if (std::rename(temporary.archive.c_str(), output_path.c_str()) != 0)
 		{
 			DriverError(
 				diagnostics,
 				"cannot replace static library `" + output_path + "`",
 				std::strerror(errno)
 			);
-			std::remove(temporary.c_str());
+			std::remove(temporary.archive.c_str());
+			rmdir(temporary.directory.c_str());
 			return false;
 		}
+		rmdir(temporary.directory.c_str());
 		return true;
 	}
 }  // namespace Rhenium

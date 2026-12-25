@@ -11,6 +11,13 @@ namespace
 {
 	using namespace Rhenium;
 
+	LLVMCodegenOptions UnoptimizedOptions()
+	{
+		LLVMCodegenOptions options;
+		options.optimize = false;
+		return options;
+	}
+
 	TEST(RheniumLLVMCodeGenerator, EmitsVerifiedIRWithRealAugmentedAssignment)
 	{
 		const std::string source = R"rhn(
@@ -27,7 +34,8 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("define i32 @main"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("add nsw i32"), std::string::npos);
@@ -57,7 +65,8 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("add i8"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("add nuw i8"), std::string::npos);
@@ -92,7 +101,8 @@ i32 main() { return sum() == 10 && minus_one() == -1 ? 0 : 1; }
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("define internal i32 @sum"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("ret i32 10"), std::string::npos);
@@ -123,7 +133,8 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("@sum = internal constant i16 260"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("@negative = internal constant i8 -1"), std::string::npos);
@@ -160,7 +171,8 @@ bool ordered(float64 left, float64 right) { return left < right; }
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("define internal half @half_add"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("define internal float @blend"), std::string::npos);
@@ -312,11 +324,12 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
-		EXPECT_NE(generated.llvm_ir.find("sext i8"), std::string::npos);
-		EXPECT_NE(generated.llvm_ir.find("sdiv i9"), std::string::npos);
-		EXPECT_NE(generated.llvm_ir.find("trunc i9"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("icmp eq i8"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("sdiv i8"), std::string::npos);
+		EXPECT_EQ(generated.llvm_ir.find("sdiv i9"), std::string::npos);
 	}
 
 	TEST(RheniumLLVMCodeGenerator, ZeroExtendsNarrowUnsignedIndexesForGep)
@@ -337,7 +350,8 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("alloca [256 x i8]"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
@@ -365,7 +379,8 @@ i32 main() {
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(generated.llvm_ir.find("zext i8"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("shl i32"), std::string::npos);
@@ -409,7 +424,8 @@ retry:
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		auto count_occurrences = [&](std::string_view text)
 		{
@@ -459,7 +475,8 @@ requires count > 0usize
 		Prover().Prove(*parsed.module, semantics);
 		ASSERT_TRUE(semantics.proof_complete);
 
-		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		const std::size_t call =
 			generated.llvm_ir.find("call zeroext i8 @first(ptr %values.storage, i64");
@@ -467,5 +484,121 @@ requires count > 0usize
 		ASSERT_NE(call, std::string::npos);
 		ASSERT_NE(cleanup, std::string::npos);
 		EXPECT_LT(call, cleanup) << "the call-bounded slice view must be consumed before cleanup";
+	}
+
+	TEST(RheniumLLVMCodeGenerator, RunsLlvmO2MiddleEndPassesAndInlinesAlwaysInlineFunctions)
+	{
+		const std::string source = R"rhn(
+inline u32 add1(u32 value)
+requires value < u32.max
+{
+    return value + 1;
+}
+
+export c u32 compute(u32 value)
+requires value < u32.max
+{
+    var u32 next = add1(value);
+    return next;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenOptions options;
+		options.optimize = true;
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, options);
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_EQ(generated.llvm_ir.find("alloca"), std::string::npos)
+			<< "O2 mem2reg should promote scalar allocas";
+		EXPECT_EQ(generated.llvm_ir.find("call i32 @add1"), std::string::npos)
+			<< "O2 pass pipeline should inline `inline` functions";
+		EXPECT_NE(generated.llvm_ir.find("add nuw i32"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsNativeWidthSignedI64DivisionWithoutWideningToI65)
+	{
+		const std::string source = R"rhn(
+export c i64 checked_half(i64 value) {
+    return value / 2;
+}
+
+export c i64 wrap_div(i64 left, i64 right)
+requires right != 0
+{
+    wrapping {
+        return left / right;
+    }
+}
+
+export c i64 signed_rem(i64 left, i64 right)
+requires right != 0
+{
+    return left % right;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult unoptimized =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
+		ASSERT_FALSE(HasErrors(unoptimized.diagnostics));
+		EXPECT_EQ(unoptimized.llvm_ir.find("i65"), std::string::npos);
+		EXPECT_NE(unoptimized.llvm_ir.find("sdiv i64"), std::string::npos);
+		EXPECT_NE(unoptimized.llvm_ir.find("srem i64"), std::string::npos);
+
+		LLVMCodegenOptions optimized_options;
+		optimized_options.optimize = true;
+		LLVMCodegenResult optimized =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, optimized_options);
+		ASSERT_FALSE(HasErrors(optimized.diagnostics));
+		EXPECT_EQ(optimized.llvm_ir.find("i65"), std::string::npos);
+	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsGlobalConstantsReferencingEarlierSignedFloatAndArrayGlobals)
+	{
+		const std::string source = R"rhn(
+const i32 a = -1;
+const i32 b = a;
+const u32 c = 10;
+const u32 d = c + 5;
+const float64 f = 1.25;
+const float64 g = -f;
+const u8[3] s = b"abc";
+const u8[3] t = s;
+
+i32 main() {
+    return b == -1 && d == 15 && g == -1.25 && t[1] == b'b' ? 0 : 1;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("@b = internal constant i32 -1"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@d = internal constant i32 15"), std::string::npos);
+		EXPECT_NE(
+			generated.llvm_ir.find("@g = internal constant double -1.250000e+00"),
+			std::string::npos
+		);
+		EXPECT_NE(
+			generated.llvm_ir.find("@t = internal constant [3 x i8] c\"abc\""),
+			std::string::npos
+		);
 	}
 }  // namespace

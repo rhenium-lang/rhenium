@@ -11,6 +11,8 @@ home:
 - [`prover-architecture.md`](prover-architecture.md) audits the current prover
   and defines the staged architecture for relational, interprocedural,
   solver-backed, and theorem-level reasoning.
+  audit, verified defects checklist, fast-provable/C-closer design policy,
+  defect-elimination ladder, and pass-by-pass roadmap.
 - [`compiler.md`](compiler.md) describes the compilation pipeline, public C++
   API, LLVM boundary, object emission, and linking.
 - [`foreign-exports.md`](foreign-exports.md) defines implemented C/C++ export

@@ -126,6 +126,8 @@ namespace Rhenium
 			"typeof",
 			"typeof_unqual",
 			"while",
+			"xor",
+			"xor_eq",
 		};
 
 		struct ModuleParts

@@ -16,13 +16,14 @@ enum DecodeError: u8 {
 inline usize encoded_len(usize count)
 requires count <= 3 * (usize.max / 4)
 {
-    return((count + 2) / 3) * 4;
+    return ((count + 2) / 3) * 4;
 }
 
 inline usize decoded_capacity(usize count) {
-    return(count / 4) * 3;
-} // Encode any byte slice. The destination contract is a caller obligation.
+    return (count / 4) * 3;
+}
 
+// Encode any byte slice. The destination contract is a caller obligation.
 usize encode(noalias const u8[] source, noalias u8[] destination)
 requires source.len <= 3 * (usize.max / 4)
 requires destination.len >= encoded_len(source.len)
@@ -65,9 +66,10 @@ requires destination.len <= usize.max - 3
         destination_pos += 4;
     }
     return destination_pos;
-} // Decode an arbitrary number of complete Base64 quanta. Padding is accepted
-// only in the final quantum, and unused tail bits must be zero.
+}
 
+// Decode an arbitrary number of complete Base64 quanta. Padding is accepted
+// only in the final quantum, and unused tail bits must be zero.
 DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usize destination_len)
 requires source.len <= usize.max - 3
 requires destination.len >= decoded_capacity(source.len)
@@ -77,7 +79,7 @@ requires destination.len <= usize.max - 3
     var usize destination_pos = 0;
     destination_len = 0;
     if (source.len % 4 != 0) {
-        return.invalid_padding;
+        return .invalid_padding;
     }
     while (source_pos < source.len) {
         const u8 c0 = source[source_pos + 0];
@@ -86,45 +88,46 @@ requires destination.len <= usize.max - 3
         const u8 c3 = source[source_pos + 3];
         const bool final_quantum = source_pos + 4 == source.len;
         if (c0 == b'=' || c1 == b'=') {
-            return.invalid_padding;
-        } // A u8 has range 0..255, so these table accesses need no check.
+            return .invalid_padding;
+        }
+        // A u8 has range 0..255, so these table accesses need no check.
         const u8 v0 = inverse[c0];
         const u8 v1 = inverse[c1];
         if (v0 == invalid || v1 == invalid) {
-            return.invalid_byte;
+            return .invalid_byte;
         }
         const u32 prefix = (u32(v0) << 18) | (u32(v1) << 12);
         if (c2 == b'=') {
             if (!final_quantum || c3 != b'=') {
-                return.invalid_padding;
+                return .invalid_padding;
             }
             if ((v1 & 0x0f) != 0) {
-                return.noncanonical_tail;
+                return .noncanonical_tail;
             }
             destination[destination_pos] = prefix.bits[16 .. 24];
             destination_len = destination_pos + 1;
-            return.none;
+            return .none;
         }
         const u8 v2 = inverse[c2];
         if (v2 == invalid) {
-            return.invalid_byte;
+            return .invalid_byte;
         }
         const u32 first_three = prefix | (u32(v2) << 6);
         if (c3 == b'=') {
             if (!final_quantum) {
-                return.invalid_padding;
+                return .invalid_padding;
             }
             if ((v2 & 0x03) != 0) {
-                return.noncanonical_tail;
+                return .noncanonical_tail;
             }
             destination[destination_pos + 0] = first_three.bits[16 .. 24];
             destination[destination_pos + 1] = first_three.bits[8 .. 16];
             destination_len = destination_pos + 2;
-            return.none;
+            return .none;
         }
         const u8 v3 = inverse[c3];
         if (v3 == invalid) {
-            return.invalid_byte;
+            return .invalid_byte;
         }
         const u32 all_four = first_three | u32(v3);
         destination[destination_pos + 0] = all_four.bits[16 .. 24];
@@ -134,7 +137,7 @@ requires destination.len <= usize.max - 3
         destination_pos += 3;
     }
     destination_len = destination_pos;
-    return.none;
+    return .none;
 }
 
 bool bytes_equal(const u8[] left, const u8[] right) {

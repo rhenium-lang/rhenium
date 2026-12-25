@@ -76,10 +76,12 @@ namespace
 
 	std::string NativeCompiler(bool cxx)
 	{
-		const char* const pinned = cxx ? "/usr/bin/clang++"
-		                               : "/usr/bin/clang";
-		if (access(pinned, X_OK) == 0)
+#if defined(RHENIUM_SYSTEM_BIN_DIR)
+		const std::string pinned = std::string(RHENIUM_SYSTEM_BIN_DIR)
+		                         + (cxx ? "/clang++" : "/clang");
+		if (access(pinned.c_str(), X_OK) == 0)
 			return pinned;
+#endif
 		const char* const system = cxx ? "/usr/bin/g++" : "/usr/bin/cc";
 		return access(system, X_OK) == 0 ? system : cxx ? "c++" : "cc";
 	}
@@ -205,7 +207,7 @@ namespace
 			0
 		);
 		EXPECT_TRUE(fs::exists(executable));
-		EXPECT_NE(output.str().find("define i32 @main"), std::string::npos);
+		EXPECT_NE(output.str().find("@main()"), std::string::npos);
 		EXPECT_TRUE(error.str().empty());
 	}
 

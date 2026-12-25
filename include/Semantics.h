@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -199,6 +200,10 @@ namespace Rhenium
 			const Expr&        expression,
 			ExpressionInfo&    value,
 			const std::string& context
+		);
+		bool ValidateGlobalConstant(
+			const Expr&                            expression,
+			const std::unordered_set<std::string>& initialized_globals
 		);
 		void CheckCallDisjointness(const Expr& call, const FunctionSymbol& function);
 		void AddError(

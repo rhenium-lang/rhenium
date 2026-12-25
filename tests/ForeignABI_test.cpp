@@ -130,4 +130,28 @@ requires data.len > 0usize
 			std::string::npos
 		);
 	}
+
+	TEST(RheniumForeignABI, RejectsCxxAlternativeOperatorKeywordsOnExports)
+	{
+		EXPECT_FALSE(IsForeignIdentifier("xor"));
+		EXPECT_FALSE(IsForeignIdentifier("xor_eq"));
+
+		ParseResult parsed = Parser(R"rhn(
+export c++ u32 xor(u32 value) { return value; }
+export c u32 xor_eq(u32 value) { return value; }
+)rhn")
+		                         .ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		EXPECT_TRUE(HasErrors(semantics.diagnostics));
+		ASSERT_GE(semantics.diagnostics.size(), 2u);
+		EXPECT_NE(
+			semantics.diagnostics[0].message.find("not a valid C/C++ identifier"),
+			std::string::npos
+		);
+		EXPECT_NE(
+			semantics.diagnostics[1].message.find("not a valid C/C++ identifier"),
+			std::string::npos
+		);
+	}
 }  // namespace

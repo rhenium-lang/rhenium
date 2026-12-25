@@ -1,6 +1,6 @@
 module examples.utf8_validate;
 bool is_continuation(u8 byte) {
-    return(byte & 0xc0) == 0x80;
+    return (byte & 0xc0) == 0x80;
 }
 
 bool valid_utf8(const u8[] input)

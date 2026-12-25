@@ -292,4 +292,65 @@ return value;}
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, PreservesSpaceAfterReturnBeforeParenthesesAndEnumShorthand)
+	{
+		const std::string source = R"rhn(
+enum Status: u8 { ok, bad }
+Status check(u32 value) {
+    if ((value & 1) == 0) {
+        return.ok;
+    }
+    return.bad;
+}
+u32 scale(u32 count) {
+    return((count + 2) / 3) * 4;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("return .ok;"), std::string::npos);
+		EXPECT_NE(formatted.find("return .bad;"), std::string::npos);
+		EXPECT_NE(formatted.find("return ((count + 2) / 3) * 4;"), std::string::npos);
+		EXPECT_EQ(formatted.find("return."), std::string::npos);
+		EXPECT_EQ(formatted.find("return("), std::string::npos);
+
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
+	TEST(RheniumFormatter, KeepsStandaloneCommentsSeparateFromPrecedingClosingBraces)
+	{
+		const std::string source = R"rhn(
+u32 first() {
+    return 1;
+}
+
+// Doc line 1
+// Doc line 2
+u32 second(bool flag) {
+    if (flag) {
+        return 1;
+    }
+    // Nested standalone comment
+    return 2;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("}\n\n// Doc line 1\n// Doc line 2\nu32 second"), std::string::npos);
+		EXPECT_NE(
+			formatted.find("    }\n    // Nested standalone comment\n    return 2;"),
+			std::string::npos
+		);
+		EXPECT_EQ(formatted.find("} // Doc"), std::string::npos);
+		EXPECT_EQ(formatted.find("} // Nested"), std::string::npos);
+
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

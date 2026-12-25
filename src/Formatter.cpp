@@ -215,22 +215,44 @@ namespace Rhenium
 			return false;
 		}
 
-		void EmitTriviaComments(Writer& writer, std::string_view trivia)
+		bool EmitTriviaComments(
+			Writer&          writer,
+			std::string_view trivia,
+			unsigned         brace_depth,
+			bool             after_right_brace
+		)
 		{
-			std::size_t index = 0;
+			std::size_t index                      = 0;
+			bool        saw_newline                = false;
+			bool        emitted_standalone_comment = false;
 			while (index < trivia.size())
 			{
+				if (trivia[index] == '\n')
+				{
+					saw_newline = true;
+					++index;
+					continue;
+				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '/')
 				{
-					const std::size_t end = trivia.find('\n', index);
+					const std::size_t end            = trivia.find('\n', index);
+					const bool        inline_comment = !saw_newline && !writer.LineStart();
+					if (!inline_comment && !emitted_standalone_comment && after_right_brace
+					    && brace_depth == 0)
+						writer.NewLine(true);
+					else if (!inline_comment && !writer.LineStart())
+						writer.NewLine(false);
 					writer.Comment(
 						trivia.substr(
 							index,
 							end == std::string_view::npos ? trivia.size() - index : end - index
 						),
-						!writer.LineStart()
+						inline_comment
 					);
-					index = end == std::string_view::npos ? trivia.size() : end + 1;
+					if (saw_newline)
+						emitted_standalone_comment = true;
+					saw_newline = true;
+					index       = end == std::string_view::npos ? trivia.size() : end + 1;
 					continue;
 				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '*')
@@ -238,12 +260,22 @@ namespace Rhenium
 					const std::size_t close = trivia.find("*/", index + 2);
 					const std::size_t end =
 						close == std::string_view::npos ? trivia.size() : close + 2;
-					writer.Comment(trivia.substr(index, end - index), !writer.LineStart());
-					index = end;
+					const bool inline_comment = !saw_newline && !writer.LineStart();
+					if (!inline_comment && !emitted_standalone_comment && after_right_brace
+					    && brace_depth == 0)
+						writer.NewLine(true);
+					else if (!inline_comment && !writer.LineStart())
+						writer.NewLine(false);
+					writer.Comment(trivia.substr(index, end - index), inline_comment);
+					if (saw_newline)
+						emitted_standalone_comment = true;
+					saw_newline = true;
+					index       = end;
 					continue;
 				}
 				++index;
 			}
+			return emitted_standalone_comment;
 		}
 
 		void CollectStatementTypeSpans(const Stmt* statement, std::vector<SourceSpan>& spans)
@@ -337,13 +369,40 @@ namespace Rhenium
 			return nullptr;
 		}
 
-		bool IsInType(const Token& token, const std::vector<SourceSpan>& spans)
+		std::vector<SourceSpan> MergeTypeSpans(std::vector<SourceSpan> spans)
 		{
+			std::sort(
+				spans.begin(),
+				spans.end(),
+				[](const SourceSpan& left, const SourceSpan& right)
+				{
+					return left.begin.offset < right.begin.offset
+					    || (left.begin.offset == right.begin.offset
+					        && left.end.offset > right.end.offset);
+				}
+			);
+			std::vector<SourceSpan> merged;
+			merged.reserve(spans.size());
 			for (const SourceSpan& span: spans)
-				if (token.span.begin.offset >= span.begin.offset
-				    && token.span.end.offset <= span.end.offset)
-					return true;
-			return false;
+			{
+				if (merged.empty() || span.begin.offset > merged.back().end.offset)
+					merged.push_back(span);
+				else if (span.end.offset > merged.back().end.offset)
+					merged.back().end = span.end;
+			}
+			return merged;
+		}
+
+		bool IsInType(
+			const Token&                   token,
+			const std::vector<SourceSpan>& spans,
+			std::size_t&                   cursor
+		)
+		{
+			while (cursor < spans.size() && spans[cursor].end.offset <= token.span.begin.offset)
+				++cursor;
+			return cursor < spans.size() && token.span.begin.offset >= spans[cursor].begin.offset
+			    && token.span.end.offset <= spans[cursor].end.offset;
 		}
 
 		struct ParenthesisLayout
@@ -361,8 +420,9 @@ namespace Rhenium
 	{
 		Writer                         writer;
 		Lexer                          lexer(source);
-		const std::vector<SourceSpan>  type_spans           = CollectTypeSpans(module);
+		const std::vector<SourceSpan>  type_spans           = MergeTypeSpans(CollectTypeSpans(module));
 		const std::vector<std::size_t> label_colons         = CollectLabelColons(module);
+		std::size_t                    type_span_cursor     = 0;
 		TokenKind                      previous             = TokenKind::End;
 		bool                           previous_in_type     = false;
 		bool                           previous_parenthesis_wrapped = false;
@@ -375,10 +435,15 @@ namespace Rhenium
 		for (;;)
 		{
 			const Token token = lexer.Next();
-			EmitTriviaComments(writer, token.leading_trivia);
+			const bool  emitted_standalone_comment = EmitTriviaComments(
+                writer,
+                token.leading_trivia,
+                brace_depth,
+                previous == TokenKind::RightBrace
+            );
 			if (token.kind == TokenKind::End)
 				break;
-			const bool in_type = IsInType(token, type_spans);
+			const bool in_type = IsInType(token, type_spans, type_span_cursor);
 			if (token.kind == TokenKind::Identifier && token.text == "c"
 			    && previous == TokenKind::KwExport)
 			{
@@ -437,7 +502,7 @@ namespace Rhenium
 					previous = token.kind;
 					continue;
 				}
-				else
+				else if (!emitted_standalone_comment)
 					writer.NewLine(brace_depth == 0);
 			}
 			if (token.kind == TokenKind::Semicolon)
@@ -473,6 +538,8 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::Dot)
 			{
+				if (previous == TokenKind::KwReturn)
+					writer.Space();
 				writer.Text(".");
 				previous = token.kind;
 				continue;
@@ -504,7 +571,8 @@ namespace Rhenium
 			{
 				const bool for_header = previous == TokenKind::KwFor;
 				if (previous == TokenKind::KwIf || previous == TokenKind::KwWhile
-				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch)
+				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch
+				    || previous == TokenKind::KwReturn)
 					writer.Space();
 				writer.Text("(");
 				const bool wrap =

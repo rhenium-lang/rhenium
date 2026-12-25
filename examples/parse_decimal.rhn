@@ -6,20 +6,20 @@ enum ParseError: u8 {
 ParseError parse_decimal(const u8[] input, out u32 value) {
     if (input.len == 0) {
         value = 0;
-        return.empty;
+        return .empty;
     }
     var u32 result = 0;
     for (u8 byte in input) {
         if (byte < b'0' || byte > b'9') {
             value = 0;
-            return.invalid_byte;
+            return .invalid_byte;
         }
         const u32 digit = u32(byte - b'0');
         const u32 limit = u32.max / 10;
         if (result >= limit) {
             if (result > limit || digit > u32.max % 10) {
                 value = 0;
-                return.overflow;
+                return .overflow;
             }
             result = result * 10 + digit;
             continue;
@@ -27,7 +27,7 @@ ParseError parse_decimal(const u8[] input, out u32 value) {
         result = result * 10 + digit;
     }
     value = result;
-    return.none;
+    return .none;
 }
 
 const u8[4] digits = b"4095";

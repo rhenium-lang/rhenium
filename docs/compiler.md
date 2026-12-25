@@ -128,9 +128,12 @@ The backend:
   and uses LLVM floating extend/truncate and signed/unsigned-integer-to-float
   operations only for explicit source conversions;
 - casts shift counts to the left operand width after proof;
-- widens signed division/remainder by one bit to avoid LLVM poison at
-  `min / -1`;
-- verifies the module with LLVM before returning IR or writing an object.
+- lowers proved checked signed division directly at native width, and guards
+  wrapping signed division and signed remainder on `divisor == -1` at native
+  width instead of widening to `bit_width + 1`;
+- verifies the module with LLVM, runs LLVM's `default<O2>` middle-end pass
+  pipeline when optimization is enabled, and re-verifies before returning IR
+  or writing an object.
 
 `float128` arithmetic remains LLVM `fp128` all the way through object emission.
 LLVM may select target instructions or compiler-runtime helper calls, and the

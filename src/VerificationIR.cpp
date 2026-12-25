@@ -1557,7 +1557,27 @@ namespace Rhenium
 							m_function.instructions[instruction.value].immediate = info->type.array_length;
 						return m_function.instructions[instruction.value].result;
 					}
-				case Expr::Kind::Name: return LoadExpressionPlace(expression, origin);
+				case Expr::Kind::Name:
+					{
+						const ExpressionInfo* info   = m_model.Get(&expression);
+						const auto            global = m_model.globals.find(expression.text);
+						if (info && global != m_model.globals.end()
+						    && info->symbol == global->second.symbol && info->interval.known
+						    && info->interval.lower == info->interval.upper
+						    && (info->type.IsConcreteInteger() || info->type == Type::Bool()
+						        || info->type.kind == Type::Kind::Enum))
+						{
+							const VerificationOperation op =
+								info->type == Type::Bool()
+									? VerificationOperation::BoolConstant
+									: VerificationOperation::IntegerConstant;
+							const InstructionId instruction = Emit(op, TypeFor(expression), origin);
+							m_function.instructions[instruction.value].immediate =
+								info->interval.lower;
+							return m_function.instructions[instruction.value].result;
+						}
+						return LoadExpressionPlace(expression, origin);
+					}
 				case Expr::Kind::Unary:
 					{
 						const ValueId operand = LowerExpression(*expression.first, origin);

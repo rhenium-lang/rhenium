@@ -108,6 +108,46 @@ Completion combines visible lexical declarations, hosted functions, builtin
 types, and language keywords without exposing names declared later in the same
 scope.
 
+## Incomplete-edit completion
+
+When normal parsing reports syntax errors, completion may use the parser's retained
+partial AST for a temporary declaration index. It does not reparse a copied source,
+execute code, type-check the partial tree, or run the prover. Parameters, preceding
+locals and module declarations can remain available through missing expressions,
+unfinished calls/ranges, a trailing member separator and missing block closers.
+Inner declarations take precedence over equal outer names in both normal and
+recovered completion.
+
+Recovery borrows the current snapshot only for one request. Lexing the prefix
+identifies active scopes and rejects edits inside comments or unfinished quoted
+literals. Only scopes whose opening brace is still active at the cursor can extend
+to that cursor, including trailing whitespace at EOF. The extension belongs to the
+temporary index; stored AST spans and text never change. Parser placeholder names
+are excluded. Published diagnostics, formatting acceptance, definitions and rename
+continue to use the authoritative document analysis.
+
+Additional recovery is limited to 1 MiB of source, 16,384 prefix lexer steps,
+64 open delimiters, 16,384 AST traversal steps (including nullable child slots),
+and AST traversal depth 64. Actual AST depth is checked, so flat operator chains
+cannot bypass the recursion guard. Exceeding a bound, malformed prefix delimiters
+or prefix lexical errors leaves the existing builtin/keyword fallback. Syntax-error
+completion results set `isIncomplete`, whether recovery succeeds or falls back.
+These limits do not cap ordinary document parsing, type checking or proof work;
+they are not a process memory or wall-time budget.
+
+The temporary index is released before completion returns. There is no retained
+recovery cache or new document field. Repeated requests recompute recovery; future
+caching needs explicit revision/ownership and memory measurements.
+
+## Owning protocol messages
+
+Internal message delivery transfers owned JSON values. `LspSession::HandleMessage`
+moves its collected message array into serialization and releases it on return.
+It no longer deep-copies two response trees or retains the last tree until the next
+request. The public API still returns one owning string containing an array of
+responses/notifications. Framed stdio delivery consumes messages synchronously.
+No borrowed message escapes its callback, and the session remains thread-confined.
+
 ## Formatting
 
 Formatting requires a valid token stream and AST but does not require successful

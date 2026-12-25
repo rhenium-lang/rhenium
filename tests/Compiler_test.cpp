@@ -254,8 +254,38 @@ i32 main() {
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
 				<< FormatDiagnostic(diagnostic, options.input_name);
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("add i8"), std::string::npos);
-		EXPECT_EQ(result.llvm_ir.find("add nuw i8"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(
+            R"rhn(
+u8 wrap_once() {
+    var u8 value = 255u8;
+    wrapping {
+        value += 1u8;
+    }
+    return value;
+}
+
+u8 wrap_signed_division() {
+    var i8 minimum = -127i8;
+    wrapping {
+        minimum -= 1i8;
+        return u8(minimum / -1i8);
+    }
+}
+
+i32 main() {
+    if (wrap_once() != 0u8) {
+        return 1i32;
+    }
+    return wrap_signed_division() == 128u8 ? 0i32 : 2i32;
+}
+)rhn",
+            unoptimized
+        );
+		EXPECT_NE(unopt.llvm_ir.find("add i8"), std::string::npos);
+		EXPECT_EQ(unopt.llvm_ir.find("add nuw i8"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
@@ -326,7 +356,7 @@ i32 main() {
 		EXPECT_EQ(execution.status, 0);
 		EXPECT_EQ(execution.standard_output, "outline\n");
 		EXPECT_EQ(execution.standard_error, "errproblem\n");
-		EXPECT_NE(result.llvm_ir.find("declare i64 @write"), std::string::npos);
+		EXPECT_NE(result.llvm_ir.find("@write("), std::string::npos);
 		std::remove(output.c_str());
 	}
 
@@ -367,8 +397,7 @@ i32 main() {
 		CompileOptions    options;
 		options.input_name   = "c_for.rhn";
 		options.output_path  = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 u8 c_for_storage(usize count)
 requires count > 0usize
 {
@@ -390,17 +419,20 @@ i32 main() {
     if (c_for_storage(32usize) != 7u8) { return 2i32; }
     return total == 26u32 ? 0i32 : 1i32;
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
 				<< FormatDiagnostic(diagnostic, options.input_name);
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("cfor.cond"), std::string::npos);
-		EXPECT_NE(result.llvm_ir.find("cfor.iter"), std::string::npos);
-		EXPECT_NE(result.llvm_ir.find("call ptr @calloc"), std::string::npos);
-		EXPECT_NE(result.llvm_ir.find("call void @free"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_NE(unopt.llvm_ir.find("cfor.cond"), std::string::npos);
+		EXPECT_NE(unopt.llvm_ir.find("cfor.iter"), std::string::npos);
+		EXPECT_NE(unopt.llvm_ir.find("call ptr @calloc"), std::string::npos);
+		EXPECT_NE(unopt.llvm_ir.find("call void @free"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
@@ -432,21 +464,23 @@ u8 unchecked(const u8[] input, usize index) {
 		CompileOptions    options;
 		options.input_name   = "postfix_arrays.rhn";
 		options.output_path  = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 i32 main() {
     var u8[4][64] matrix;
     matrix[63][3] = 7;
     return i32(matrix[63][3]);
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("alloca [64 x [4 x i8]]"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_NE(unopt.llvm_ir.find("alloca [64 x [4 x i8]]"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 7);
 		std::remove(output.c_str());
 	}
@@ -457,8 +491,7 @@ i32 main() {
 		CompileOptions    options;
 		options.input_name   = "local_arrays.rhn";
 		options.output_path  = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 i32 main() {
     const u8[3] original = b"abc";
     var u8[3] copy = original;
@@ -467,14 +500,17 @@ i32 main() {
     assigned[1usize] = b'z';
     return i32(assigned[1usize]);
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("alloca [3 x i8]"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_NE(unopt.llvm_ir.find("alloca [3 x i8]"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 122);
 		std::remove(output.c_str());
 	}
@@ -485,8 +521,7 @@ i32 main() {
 		CompileOptions    options;
 		options.input_name   = "automatic_arrays.rhn";
 		options.output_path  = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 u8 cleanup_paths(usize count, u8 mode)
 requires count > 0usize
 {
@@ -526,15 +561,18 @@ i32 main() {
     if (all_zero(4096usize) != 0u8) { return 1i32; }
     return i32(cleanup_paths(1048576usize, 3u8));
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("call ptr @calloc"), std::string::npos);
-		EXPECT_NE(result.llvm_ir.find("call void @free"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_NE(unopt.llvm_ir.find("call ptr @calloc"), std::string::npos);
+		EXPECT_NE(unopt.llvm_ir.find("call void @free"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 7);
 		std::remove(output.c_str());
 	}
@@ -545,8 +583,7 @@ i32 main() {
 		CompileOptions    options;
 		options.input_name   = "runtime_matrix.rhn";
 		options.output_path  = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 u8 matrix_value(usize rows)
 requires rows > 0usize
 requires rows <= 4611686018427387903usize
@@ -559,15 +596,18 @@ requires rows <= 4611686018427387903usize
 i32 main() {
     return i32(matrix_value(1024usize));
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("call ptr @calloc(i64"), std::string::npos);
-		EXPECT_NE(result.llvm_ir.find("getelementptr [4 x i8]"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_NE(unopt.llvm_ir.find("call ptr @calloc(i64"), std::string::npos);
+		EXPECT_NE(unopt.llvm_ir.find("getelementptr [4 x i8]"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 11);
 		std::remove(output.c_str());
 	}
@@ -619,8 +659,7 @@ i32 main() {
 		CompileOptions    options;
 		options.input_name  = "pascal_proof.rhn";
 		options.output_path = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 u32 lower(u32 left, u32 right) {
     if (left < right) { return left; }
     return right;
@@ -645,16 +684,19 @@ requires binomial_fits(count, choice, u32.max)
 i32 main() {
     return coefficient(10, 3) == 120 ? 0 : 1;
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
 				<< FormatDiagnostic(diagnostic, options.input_name);
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_EQ(result.llvm_ir.find("binomial_fits"), std::string::npos);
-		EXPECT_EQ(result.llvm_ir.find("llvm.uadd.with.overflow"), std::string::npos);
-		EXPECT_NE(result.llvm_ir.find("add nuw i32"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_EQ(unopt.llvm_ir.find("binomial_fits"), std::string::npos);
+		EXPECT_EQ(unopt.llvm_ir.find("llvm.uadd.with.overflow"), std::string::npos);
+		EXPECT_NE(unopt.llvm_ir.find("add nuw i32"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
@@ -708,8 +750,7 @@ i32 value() {
 		CompileOptions    options;
 		options.input_name   = "lut_match.rhn";
 		options.output_path  = output;
-		CompileResult result = Compiler().Compile(
-			R"rhn(
+		const std::string source = R"rhn(
 const u8[8] mapping = lut(default = 9u8) {
     1usize..=3usize => 4u8..=6u8;
     7usize => 8u8;
@@ -722,15 +763,101 @@ i32 main() {
         _ => { return 1i32; }
     }
 }
-)rhn",
-			options
-		);
+)rhn";
+		CompileResult result = Compiler().Compile(source, options);
 		for (const Diagnostic& diagnostic: result.diagnostics)
 			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message << "\n"
 																	  << diagnostic.detail;
 		ASSERT_TRUE(result.executable_linked);
-		EXPECT_NE(result.llvm_ir.find("@mapping"), std::string::npos);
+		CompileOptions unoptimized = options;
+		unoptimized.optimize       = false;
+		unoptimized.link           = false;
+		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
+		EXPECT_NE(unopt.llvm_ir.find("@mapping"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 17);
 		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, WrappingSignedI64DivisionAndRemainderHandleMinDivMinusOneNatively)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "i64_sdiv_srem.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+export c i64 wrap_div(i64 left, i64 right)
+requires right != 0
+{
+    wrapping {
+        return left / right;
+    }
+}
+
+export c i64 safe_rem(i64 left, i64 right)
+requires right != 0
+{
+    return left % right;
+}
+
+i32 main() {
+    var i64 minimum = -9223372036854775807i64;
+    wrapping {
+        minimum -= 1i64;
+    }
+    if (wrap_div(minimum, -1i64) != minimum) {
+        return 1;
+    }
+    if (safe_rem(minimum, -1i64) != 0i64) {
+        return 2;
+    }
+    if (wrap_div(42i64, -7i64) != -6i64) {
+        return 3;
+    }
+    if (safe_rem(43i64, -7i64) != 1i64) {
+        return 4;
+    }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(result.llvm_ir.find("i65"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, RejectsConstGlobalAndLocalArraysPassedToMutableSlices)
+	{
+		CompileOptions options;
+		options.check_only = false;
+		options.link       = false;
+
+		const CompileResult global_const = Compiler().Compile(
+			R"rhn(
+const u8[4] ro = b"abcd";
+void smash(u8[] slice) requires slice.len > 0 { slice[0] = 0; }
+i32 main() { smash(ro); return 0; }
+)rhn",
+			options
+		);
+		EXPECT_TRUE(HasErrors(global_const.diagnostics));
+		EXPECT_FALSE(global_const.object_emitted);
+		EXPECT_TRUE(global_const.llvm_ir.empty());
+
+		const CompileResult local_const = Compiler().Compile(
+			R"rhn(
+void smash(u8[] slice) requires slice.len > 0 { slice[0] = 0; }
+i32 main() { const u8[4] bytes = b"abcd"; smash(bytes); return 0; }
+)rhn",
+			options
+		);
+		EXPECT_TRUE(HasErrors(local_const.diagnostics));
+		EXPECT_FALSE(local_const.object_emitted);
+		EXPECT_TRUE(local_const.llvm_ir.empty());
 	}
 }  // namespace

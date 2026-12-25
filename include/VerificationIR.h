@@ -119,6 +119,7 @@ namespace Rhenium
 		RangeVariable,
 		Global,
 		EntrySnapshot,
+		Quantifier,
 	};
 
 	struct VerificationSymbol
@@ -245,7 +246,9 @@ namespace Rhenium
 		LessEqual,
 		Greater,
 		GreaterEqual,
-		BinomialFits,
+		SpecCall,
+		LemmaCall,
+		Forall,
 		Call,
 		Phi,
 		Assume,
@@ -300,6 +303,7 @@ namespace Rhenium
 		PlaceId                place;
 		RegionId               region;
 		FunctionId             callee;
+		BlockId                sub_block;
 		VerificationStringId   member;
 		std::uint32_t          first_operand   = 0;
 		std::uint32_t          operand_count   = 0;
@@ -403,6 +407,8 @@ namespace Rhenium
 		std::vector<VerificationEdge>        edges;
 		bool                                  is_extern = false;
 		bool                                  is_export = false;
+		bool                                  is_spec = false;
+		bool                                  is_lemma = false;
 		bool                                  is_global_initializer = false;
 		bool                                  is_contract_pure = false;
 		bool                                  has_explicit_ensures = false;

@@ -671,277 +671,482 @@ requires index < 4
 		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
 	}
 
-	TEST(RheniumVerificationProver, ProvesCanonicalPascalArrayRecurrenceUnderCentralBound)
+	TEST(RheniumVerificationProver, EvaluatesPureSpecFunctionsAndFailsClosedOnBudgetOrMismatch)
 	{
-		ProvedSource proved = Prove(R"rhn(
-u32 smaller(u32 left, u32 right) {
-    if (left < right) { return left; }
-    return right;
+		const std::string spec_defs = R"rhn(
+spec u64 sat_add(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures result <= cap
+{
+    if (a > cap - b) {
+        return cap;
+    }
+    return a + b;
 }
 
-u32 coefficient(u32 item_count, u32 selected_count)
-requires selected_count <= item_count
-requires item_count <= 34
+spec u64 choose_bounded(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures result <= cap
+decreases n
 {
-    u32 selected = smaller(selected_count, item_count - selected_count);
-    u32[selected + 1] coefficients;
-    coefficients[0] = 1;
-    for (u32 completed = 0; completed < item_count; completed += 1) {
-        u32 cursor = smaller(completed + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            coefficients[cursor] += coefficients[cursor - 1];
-        }
+    if (k == 0 || k == n) {
+        return 1;
     }
-    return coefficients[selected];
+    return sat_add(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+u32 require_fits(u32 n, u32 k)
+requires k <= n
+requires choose_bounded(n, k, u64(u32.max) + 1) <= u64(u32.max)
+{
+    return 0;
+}
+)rhn";
+
+		ProvedSource accepted = Prove(spec_defs + R"rhn(
+u32 ok_caller() {
+    assert choose_bounded(10, 3, u64(u32.max) + 1) == 120;
+    return require_fits(10, 3);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(accepted.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(accepted.semantics.diagnostics));
+		EXPECT_TRUE(accepted.proof.supported);
+		EXPECT_TRUE(accepted.proof.complete) << ProofMessages(accepted);
+
+		ProvedSource overflow_rejected = Prove(spec_defs + R"rhn(
+u32 bad_caller() {
+    return require_fits(35, 17);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(overflow_rejected.semantics.diagnostics));
+		EXPECT_FALSE(overflow_rejected.proof.complete);
+		EXPECT_TRUE(HasProofMessage(overflow_rejected.proof, "cannot establish contract"));
+
+		ProvedSource domain_rejected = Prove(spec_defs + R"rhn(
+u32 domain_caller() {
+    return require_fits(2, 3);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(domain_rejected.semantics.diagnostics));
+		EXPECT_FALSE(domain_rejected.proof.complete);
+		EXPECT_TRUE(HasProofMessage(domain_rejected.proof, "cannot establish contract"));
+
+		// Step-budget fail-closed: deep concrete recursion beyond 65536 steps must not claim proof.
+		ProvedSource budget_fail_closed = Prove(R"rhn(
+spec u32 count_down(u32 n)
+decreases n
+{
+    if (n == 0) {
+        return 0;
+    }
+    return count_down(n - 1);
+}
+
+void deep_check() {
+    assert count_down(100000) == 0;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(budget_fail_closed.semantics.diagnostics));
+		EXPECT_FALSE(budget_fail_closed.proof.complete);
+		EXPECT_TRUE(HasProofMessage(budget_fail_closed.proof, "cannot establish `assert`"));
+	}
+
+	TEST(RheniumVerificationProver, ProvesInductiveLemmasWithSymbolicSpecUnfolding)
+	{
+		ProvedSource proved = Prove(R"rhn(
+spec u64 sat_add(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures result <= cap
+{
+    if (a > cap - b) {
+        return cap;
+    }
+    return a + b;
+}
+
+lemma sat_add_comm(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures sat_add(a, b, cap) == sat_add(b, a, cap)
+{
+    if (a > cap - b) {
+        return;
+    }
+}
+
+spec u64 choose_bounded(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures result <= cap
+decreases n
+{
+    if (k == 0 || k == n) {
+        return 1;
+    }
+    return sat_add(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma choose_symmetry(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures choose_bounded(n, k, cap) == choose_bounded(n, n - k, cap)
+decreases n
+{
+    if (k == 0) {
+        return;
+    }
+    if (k == n) {
+        return;
+    }
+    choose_symmetry(n - 1, k - 1, cap);
+    choose_symmetry(n - 1, k, cap);
+    sat_add_comm(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+void caller(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+{
+    choose_symmetry(n, k, cap);
+    assert choose_bounded(n, k, cap) == choose_bounded(n, n - k, cap);
 }
 )rhn");
 		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
 		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
 		EXPECT_TRUE(proved.proof.supported);
-		EXPECT_TRUE(proved.proof.complete)
-			<< ProofMessages(proved) << DumpVerificationIR(proved.verification.module);
-		EXPECT_EQ(proved.proof.statistics.pascal_summaries_recognized, 1u);
-		EXPECT_EQ(proved.proof.statistics.pascal_obligations_proved, 1u);
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
+
+		// A lemma with a false postcondition must be rejected.
+		ProvedSource bad_lemma = Prove(R"rhn(
+spec u32 bump(u32 x)
+requires x < u32.max
+{
+    return x + 1;
+}
+
+lemma wrong_lemma(u32 x)
+requires x < u32.max
+ensures bump(x) == x
+{
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(bad_lemma.semantics.diagnostics));
+		EXPECT_FALSE(bad_lemma.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_lemma.proof, "cannot establish `ensures`"));
 	}
 
-	TEST(RheniumVerificationProver, RejectsUnboundedOrNoncanonicalPascalUpdates)
+	TEST(RheniumVerificationProver, ProvesBoundedForallInvariantsAcrossArrayUpdates)
 	{
-		const std::string helper = R"rhn(
-u32 smaller(u32 left, u32 right) {
-    if (left < right) { return left; }
-    return right;
-}
-)rhn";
-		ProvedSource excessive = Prove(helper + R"rhn(
-u32 excessive(u32 count, u32 choice)
-requires choice <= count
-requires count <= 35
+		ProvedSource proved = Prove(R"rhn(
+u32 fill_and_read(u32 n)
+requires n > 0
+requires n < 1000
+ensures result == 7
 {
-    u32 selected = smaller(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = smaller(row + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
-        }
+    u32[n] buf;
+    assert forall (u32 i in 0..n) buf[i] == 0;
+    for (u32 i = 0; i < n; i += 1)
+    invariant i <= n
+    invariant forall (u32 j in 0..i) buf[j] == 7
+    decreases n - i
+    {
+        buf[i] = 7;
     }
-    return values[selected];
+    assert forall (u32 j in 0..n) buf[j] == 7;
+    return buf[n - 1];
 }
 )rhn");
-		ASSERT_FALSE(HasErrors(excessive.semantics.diagnostics));
-		EXPECT_FALSE(excessive.proof.complete);
-		EXPECT_TRUE(HasProofMessage(excessive.proof, "does not overflow"));
-		EXPECT_FALSE(HasProofMessage(excessive.proof, "allocation size fits usize"));
-		EXPECT_EQ(excessive.proof.statistics.pascal_summaries_recognized, 1u);
-		EXPECT_EQ(excessive.proof.statistics.pascal_obligations_proved, 0u);
-
-		ProvedSource competing = Prove(helper + R"rhn(
-u32 competing(u32 count, u32 choice)
-requires choice <= count
-requires count <= 34
-{
-    u32 selected = smaller(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    values[0] = 2;
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = smaller(row + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
-        }
-    }
-    return values[selected];
-}
-)rhn");
-		ASSERT_FALSE(HasErrors(competing.semantics.diagnostics));
-		EXPECT_FALSE(competing.proof.complete);
-		EXPECT_TRUE(HasProofMessage(competing.proof, "does not overflow"));
-		EXPECT_EQ(competing.proof.statistics.pascal_summaries_recognized, 0u);
-
-		ProvedSource stride = Prove(helper + R"rhn(
-u32 stride(u32 count, u32 choice)
-requires choice <= count
-requires count <= 34
-{
-    u32 selected = smaller(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = smaller(row + 1, selected);
-        for (; cursor > 1; cursor -= 2) {
-            values[cursor] += values[cursor - 1];
-        }
-    }
-    return values[selected];
-}
-)rhn");
-		ASSERT_FALSE(HasErrors(stride.semantics.diagnostics));
-		EXPECT_FALSE(stride.proof.complete);
-		EXPECT_TRUE(HasProofMessage(stride.proof, "does not overflow"));
-		EXPECT_EQ(stride.proof.statistics.pascal_summaries_recognized, 0u);
-
-		ProvedSource mutated_row = Prove(helper + R"rhn(
-u32 mutated_row(u32 count, u32 choice)
-requires choice <= count
-requires count <= 34
-{
-    u32 selected = smaller(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    for (u32 row = 0; row < count; row += 1) {
-        row = row;
-        u32 cursor = smaller(row + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
-        }
-    }
-    return values[selected];
-}
-)rhn");
-		ASSERT_FALSE(HasErrors(mutated_row.semantics.diagnostics));
-		EXPECT_FALSE(mutated_row.proof.complete);
-		EXPECT_TRUE(HasProofMessage(mutated_row.proof, "does not overflow"));
-		EXPECT_EQ(mutated_row.proof.statistics.pascal_summaries_recognized, 0u);
-
-		ProvedSource repeated = Prove(helper + R"rhn(
-u32 repeated(u32 count, u32 choice, u32 passes)
-requires choice <= count
-requires count <= 34
-{
-    u32 selected = smaller(choice, count - choice);
-    u32[selected + 1] values;
-    for (u32 pass = 0; pass < passes; pass += 1) {
-        values[0] = 1;
-        for (u32 row = 0; row < count; row += 1) {
-            u32 cursor = smaller(row + 1, selected);
-            for (; cursor > 0; cursor -= 1) {
-                values[cursor] += values[cursor - 1];
-            }
-        }
-    }
-    return values[selected];
-}
-)rhn");
-		ASSERT_FALSE(HasErrors(repeated.semantics.diagnostics));
-		EXPECT_FALSE(repeated.proof.complete);
-		EXPECT_TRUE(HasProofMessage(repeated.proof, "does not overflow"));
-		EXPECT_EQ(repeated.proof.statistics.pascal_summaries_recognized, 0u);
-
-		ProvedSource borrowed = Prove(helper + R"rhn(
-u32 borrowed(u32 count, u32 choice, u32[] values)
-requires choice <= count
-requires usize(choice) < values.len
-requires binomial_fits(count, choice, u32.max)
-{
-    values[0] = 1;
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = smaller(row + 1, choice);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
-        }
-    }
-    return values[choice];
-}
-)rhn");
-		ASSERT_FALSE(HasErrors(borrowed.semantics.diagnostics));
-		EXPECT_FALSE(borrowed.proof.complete);
-		EXPECT_TRUE(HasProofMessage(borrowed.proof, "does not overflow"));
-		EXPECT_EQ(borrowed.proof.statistics.pascal_summaries_recognized, 0u);
-	}
-
-	TEST(RheniumVerificationProver, UsesSpecificationBinomialFitsForOffCenterPairs)
-	{
-		const std::string declaration = R"rhn(
-u32 lower(u32 left, u32 right) {
-    if (left < right) { return left; }
-    return right;
-}
-
-u32 coefficient(u32 count, u32 choice)
-requires choice <= count
-requires binomial_fits(count, choice, u32.max)
-{
-    u32 selected = lower(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = lower(row + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
-        }
-    }
-    return values[selected];
-}
-)rhn";
-		ProvedSource accepted = Prove(
-			declaration + "u32 caller() { return coefficient(92682, 2); }\n"
-		);
-		ASSERT_FALSE(HasErrors(accepted.parsed.diagnostics));
-		ASSERT_FALSE(HasErrors(accepted.semantics.diagnostics));
-		EXPECT_TRUE(accepted.proof.supported);
-		EXPECT_TRUE(accepted.proof.complete)
-			<< ProofMessages(accepted) << DumpVerificationIR(accepted.verification.module);
-		EXPECT_EQ(accepted.proof.statistics.pascal_summaries_recognized, 1u);
-		EXPECT_EQ(accepted.proof.statistics.pascal_obligations_proved, 1u);
-
-		ProvedSource rejected = Prove(
-			declaration + "u32 caller() { return coefficient(92683, 2); }\n"
-		);
-		ASSERT_FALSE(HasErrors(rejected.semantics.diagnostics));
-		EXPECT_FALSE(rejected.proof.complete);
-		EXPECT_TRUE(HasProofMessage(rejected.proof, "cannot establish contract"));
-
-		ProvedSource outside_domain = Prove(R"rhn(
-u32 declared(u32 count, u32 choice)
-requires binomial_fits(count, choice, u32.max)
-{
-    return 0;
-}
-
-u32 caller() { return declared(2, 3); }
-)rhn");
-		ASSERT_FALSE(HasErrors(outside_domain.semantics.diagnostics));
-		EXPECT_FALSE(outside_domain.proof.complete);
-		EXPECT_TRUE(HasProofMessage(outside_domain.proof, "cannot establish contract"));
-	}
-
-	TEST(RheniumVerificationProver, PascalSummaryBudgetFailsClosed)
-	{
-		std::string source = R"rhn(
-u32 smaller(u32 left, u32 right) {
-    if (left < right) { return left; }
-    return right;
-}
-
-u32 oversized_proof(u32 count, u32 choice)
-requires choice <= count
-requires count <= 34
-{
-    u32 selected = smaller(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    u32 padding = 0;
-)rhn";
-		for (std::size_t index = 0; index < 520; ++index)
-			source += "    padding = 0;\n";
-		source += R"rhn(
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = smaller(row + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
-        }
-    }
-    return values[selected] + padding;
-}
-)rhn";
-		ProvedSource proved = Prove(source);
 		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
 		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
-		EXPECT_FALSE(proved.proof.complete);
-		EXPECT_TRUE(HasProofMessage(proved.proof, "does not overflow"));
-		EXPECT_EQ(proved.proof.statistics.pascal_summaries_recognized, 0u);
-		EXPECT_GT(proved.proof.statistics.pascal_summary_budget_fallbacks, 0u);
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
+
+		// Writing a wrong element must fail the forall invariant.
+		ProvedSource broken = Prove(R"rhn(
+void broken_fill(u32 n)
+requires n > 0
+requires n < 1000
+{
+    u32[n] buf;
+    for (u32 i = 0; i < n; i += 1)
+    invariant i <= n
+    invariant forall (u32 j in 0..i) buf[j] == 7
+    decreases n - i
+    {
+        buf[i] = 8;
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(broken.semantics.diagnostics));
+		EXPECT_FALSE(broken.proof.complete);
+		EXPECT_TRUE(HasProofMessage(broken.proof, "cannot establish loop invariant"));
+	}
+
+	TEST(RheniumVerificationProver, ProvesUserLevelBinomialDpWithSpecLemmaAndForall)
+	{
+		ProvedSource proved = Prove(R"rhn(
+spec u64 sat_add(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures result <= cap
+{
+    if (a > cap - b) {
+        return cap;
+    }
+    return a + b;
+}
+
+spec u64 choose_bounded(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures result <= cap
+decreases n
+{
+    if (k == 0 || k == n) {
+        return 1;
+    }
+    return sat_add(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma sat_add_comm(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures sat_add(a, b, cap) == sat_add(b, a, cap)
+{
+    if (a > cap - b) { return; }
+}
+
+lemma sat_add_ge_right(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures b <= sat_add(a, b, cap)
+{
+    if (a > cap - b) { return; }
+}
+
+lemma sat_add_monotone(u64 a1, u64 b1, u64 a2, u64 b2, u64 cap)
+requires a1 <= a2 && a2 <= cap
+requires b1 <= b2 && b2 <= cap
+ensures sat_add(a1, b1, cap) <= sat_add(a2, b2, cap)
+{
+    if (a1 > cap - b1) { return; }
+    if (a2 > cap - b2) { return; }
+}
+
+lemma sat_add_below_cap(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+requires sat_add(a, b, cap) < cap
+ensures a <= cap - b
+ensures a + b == sat_add(a, b, cap)
+{
+    if (a <= cap - b) { return; }
+}
+
+lemma choose_ge_one(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures choose_bounded(n, k, cap) >= 1
+decreases n
+{
+    if (k == 0 || k == n) { return; }
+    choose_ge_one(n - 1, k, cap);
+    sat_add_ge_right(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma choose_symmetry(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures choose_bounded(n, k, cap) == choose_bounded(n, n - k, cap)
+decreases n
+{
+    if (k == 0) { return; }
+    if (k == n) { return; }
+    choose_symmetry(n - 1, k - 1, cap);
+    choose_symmetry(n - 1, k, cap);
+    sat_add_comm(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma choose_row_step(u32 n, u32 k, u64 cap)
+requires k <= n
+requires n < u32.max
+requires cap >= 1
+ensures choose_bounded(n, k, cap) <= choose_bounded(n + 1, k, cap)
+{
+    if (k == 0) { return; }
+    sat_add_ge_right(
+        choose_bounded(n, k - 1, cap),
+        choose_bounded(n, k, cap),
+        cap
+    );
+}
+
+lemma choose_row_monotone(u32 r, u32 n, u32 k, u64 cap)
+requires k <= r
+requires r <= n
+requires cap >= 1
+ensures choose_bounded(r, k, cap) <= choose_bounded(n, k, cap)
+decreases n - r
+{
+    if (r == n) { return; }
+    choose_row_step(r, k, cap);
+    choose_row_monotone(r + 1, n, k, cap);
+}
+
+lemma choose_col_step(u32 n, u32 k, u64 cap)
+requires k <= n
+requires k < n - k
+requires cap >= 1
+ensures choose_bounded(n, k, cap) <= choose_bounded(n, k + 1, cap)
+decreases n
+{
+    if (k == 0) { choose_ge_one(n, 1, cap); return; }
+    if (k + 1 == n - k) { choose_symmetry(n, k, cap); return; }
+    assert n - k <= n - 1;
+    choose_col_step(n - 1, k - 1, cap);
+    choose_col_step(n - 1, k, cap);
+    sat_add_monotone(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        choose_bounded(n - 1, k, cap),
+        choose_bounded(n - 1, k + 1, cap),
+        cap
+    );
+}
+
+lemma choose_col_monotone(u32 n, u32 c, u32 k, u64 cap)
+requires c <= k
+requires k <= n
+requires k <= n - k
+requires cap >= 1
+ensures choose_bounded(n, c, cap) <= choose_bounded(n, k, cap)
+decreases k - c
+{
+    if (c == k) { return; }
+    assert c < n - k;
+    assert n - k <= n - c;
+    choose_col_step(n, c, cap);
+    choose_col_monotone(n, c + 1, k, cap);
+}
+
+lemma choose_min_eq(u32 n, u32 k, u32 selected, u64 cap)
+requires k <= n
+requires selected == k || selected == n - k
+requires cap >= 1
+ensures choose_bounded(n, selected, cap) == choose_bounded(n, k, cap)
+{
+    if (selected != k) { choose_symmetry(n, k, cap); return; }
+}
+
+lemma pascal_update_lemma(u32 n, u32 selected, u32 row, u32 column, u64 cap)
+requires selected <= n
+requires selected <= n - selected
+requires row < n
+requires 1 <= column && column <= selected && column <= row + 1
+requires cap == u64(u32.max) + 1
+requires choose_bounded(n, selected, cap) <= u64(u32.max)
+ensures (column <= row ? choose_bounded(row, column, cap) : 0)
+      + choose_bounded(row, column - 1, cap)
+      == choose_bounded(row + 1, column, cap)
+ensures choose_bounded(row + 1, column, cap) <= u64(u32.max)
+{
+    choose_row_monotone(row + 1, n, column, cap);
+    choose_col_monotone(n, column, selected, cap);
+    if (column <= row) {
+        assert choose_bounded(row + 1, column, cap)
+            == sat_add(
+                choose_bounded(row, column - 1, cap),
+                choose_bounded(row, column, cap),
+                cap
+            );
+        sat_add_below_cap(
+            choose_bounded(row, column - 1, cap),
+            choose_bounded(row, column, cap),
+            cap
+        );
+        return;
+    }
+}
+
+u32 min(u32 a, u32 b)
+ensures result <= a
+ensures result <= b
+ensures result == a || result == b
+{
+    if (a > b) { return b; } else { return a; }
+}
+
+u32 n_choose_k(u32 n, u32 k)
+requires k <= n
+requires choose_bounded(n, k, u64(u32.max) + 1) <= u64(u32.max)
+ensures u64(result) == choose_bounded(n, k, u64(u32.max) + 1)
+{
+    const u64 cap = u64(u32.max) + 1;
+    const u32 selected = min(k, n - k);
+    choose_min_eq(n, k, selected, cap);
+    u32[selected + 1] dp;
+    dp[0] = 1;
+    for (u32 row = 0; row < n; row += 1)
+    invariant row <= n
+    invariant forall (u32 c in 0..=selected)
+        u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0)
+    decreases n - row
+    {
+        u32 column = min(row + 1, selected);
+        for (; column > 0; column -= 1)
+        invariant column <= selected
+        invariant column <= row + 1
+        invariant forall (u32 c in 0..=column)
+            u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0)
+        invariant forall (u32 c in column + 1..=selected)
+            u64(dp[c]) == (c <= row + 1 ? choose_bounded(row + 1, c, cap) : 0)
+        decreases column
+        {
+            pascal_update_lemma(n, selected, row, column, cap);
+            dp[column] += dp[column - 1];
+        }
+    }
+    return dp[selected];
+}
+
+u32 caller() {
+    const u32 r = n_choose_k(10, 3);
+    assert r == 120;
+    return r;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << ProofMessages(proved);
 	}
 
 	TEST(RheniumVerificationProver, PreservesCongruencesAcrossLoopRecurrences)

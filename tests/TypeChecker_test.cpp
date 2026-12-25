@@ -702,48 +702,81 @@ requires bytes.len > 0usize
 		EXPECT_TRUE(HasMessage(checked, "bit extraction bounds"));
 	}
 
-	TEST(RheniumTypeChecker, RestrictsBinomialFitsToUnsignedContracts)
+	TEST(RheniumTypeChecker, EnforcesGhostOnlySpecLemmaAndForallRules)
 	{
 		Checked accepted = TypeCheck(R"rhn(
-u32 coefficient(u32 count, u32 choice)
-requires choice <= count
-requires binomial_fits(count, choice, u32.max)
+spec u64 tri(u32 n)
+decreases n
 {
-    return 0;
+    if (n == 0) {
+        return 0;
+    }
+    return tri(n - 1) + u64(n);
+}
+
+lemma tri_zero()
+ensures tri(0) == 0
+{
+}
+
+u32 check_arr(const u32[] xs)
+requires xs.len > 0
+requires forall (usize i in 0..xs.len) xs[i] <= 10
+ensures tri(0) == 0
+{
+    tri_zero();
+    assert forall (usize i in 0..xs.len) xs[i] <= 10;
+    return xs[0];
 }
 )rhn");
 		EXPECT_FALSE(HasErrors(accepted.parsed.diagnostics));
 		EXPECT_FALSE(HasErrors(accepted.model.diagnostics));
 
 		Checked rejected = TypeCheck(R"rhn(
-bool runtime_use(u32 count, u32 choice) {
-    return binomial_fits(count, choice, u32.max);
-}
+spec u32 pure_fn(u32 x) { return x; }
 
-void signed_contract(i32 count, i32 choice)
-requires binomial_fits(count, choice, i32.max)
+lemma id_lemma(u32 x)
+ensures pure_fn(x) == x
 {
 }
 
-void wrong_arity(u32 count)
-requires binomial_fits(count, count)
+u32 runtime_spec_call(u32 x) {
+    return pure_fn(x);
+}
+
+u32 runtime_lemma_value(u32 x) {
+    u32 y = id_lemma(x);
+    return y;
+}
+
+bool runtime_forall(const u32[] xs) {
+    return forall (usize i in 0..xs.len) xs[i] == 0;
+}
+
+void bad_forall_body(const u32[] xs)
+requires forall (usize i in 0..xs.len) xs[i]
 {
 }
 
-void mixed_width(u32 count, u64 choice)
-requires binomial_fits(count, choice, u32.max)
-{
+spec void void_spec() {
 }
 
-bool binomial_fits(u32 count, u32 choice, u32 limit) {
-    return false;
+spec u32 out_spec(out u32 x) {
+    return x;
+}
+
+spec u32 bad_rec(u32 n) {
+    if (n == 0) { return 0; }
+    return bad_rec(n - 1);
 }
 )rhn");
-		EXPECT_TRUE(HasMessage(rejected, "is a specification-only function"));
-		EXPECT_TRUE(HasMessage(rejected, "requires one unsigned integer type"));
-		EXPECT_TRUE(HasMessage(rejected, "expected 3, got 2"));
-		EXPECT_TRUE(HasMessage(rejected, "does not perform numeric promotions"));
-		EXPECT_TRUE(HasMessage(rejected, "top-level name `binomial_fits` is reserved"));
+		EXPECT_TRUE(HasMessage(rejected, "may only be called in specifications"));
+		EXPECT_TRUE(HasMessage(rejected, "lemma"));
+		EXPECT_TRUE(HasMessage(rejected, "`forall`"));
+		EXPECT_TRUE(HasMessage(rejected, "bool"));
+		EXPECT_TRUE(HasMessage(rejected, "void"));
+		EXPECT_TRUE(HasMessage(rejected, "out"));
+		EXPECT_TRUE(HasMessage(rejected, "decreases"));
 	}
 
 	TEST(RheniumTypeChecker, RejectsImmutableArraysPassedToMutableSliceParameters)

@@ -568,8 +568,6 @@ namespace Rhenium
 				summary.Add(EffectKind::Observable);
 				return;
 			}
-			if (IsSpecificationFunction(name))
-				return;
 
 			const FunctionSymbol* function = ResolvedFunctionSymbol(expression, model);
 			if (!function)
@@ -577,6 +575,8 @@ namespace Rhenium
 				summary.Add(EffectKind::UnknownWrite);
 				return;
 			}
+			if (function->is_spec || function->is_lemma)
+				return;
 			for (std::size_t index = 0;
 			     index < function->parameters.size() && index < expression->arguments.size();
 			     ++index)
@@ -626,7 +626,8 @@ namespace Rhenium
 			}
 			CollectExpressionEffects(statement->expression.get(), model, summary);
 			CollectExpressionEffects(statement->condition.get(), model, summary);
-			CollectExpressionEffects(statement->invariant.get(), model, summary);
+			for (const auto& invariant: statement->invariants)
+				CollectExpressionEffects(invariant.get(), model, summary);
 			CollectExpressionEffects(statement->array_extent.get(), model, summary);
 			for (const auto& pattern: statement->patterns)
 				CollectExpressionEffects(pattern.get(), model, summary);
@@ -699,9 +700,11 @@ namespace Rhenium
 			MonotonicWrite result = MonotonicWrite::None;
 			if (ExpressionWritesPlace(statement->expression.get(), symbol, model)
 			    || ExpressionWritesPlace(statement->condition.get(), symbol, model)
-			    || ExpressionWritesPlace(statement->invariant.get(), symbol, model)
 			    || ExpressionWritesPlace(statement->array_extent.get(), symbol, model))
 				return MonotonicWrite::Unknown;
+			for (const auto& invariant: statement->invariants)
+				if (ExpressionWritesPlace(invariant.get(), symbol, model))
+					return MonotonicWrite::Unknown;
 
 			if (statement->kind == Stmt::Kind::Assignment
 			    && IsResolvedSymbol(statement->condition.get(), symbol, model))
@@ -1784,7 +1787,15 @@ namespace Rhenium
 						"wrap foreign resources in a Rhenium helper returning a `consume struct`"
 					);
 				symbol.is_extern      = function.is_extern;
+				symbol.is_spec        = function.is_spec;
+				symbol.is_lemma       = function.is_lemma;
 				symbol.export_linkage = function.export_linkage;
+				if (function.is_spec && symbol.return_type.kind == Type::Kind::Void)
+					AddError(
+						function.return_type.span,
+						"`spec` function cannot have `void` return type",
+						"use `lemma` for ghost proof procedures without a return value"
+					);
 				for (const Parameter& parameter: function.parameters)
 				{
 					Type type = ResolveType(parameter.type);
@@ -1839,6 +1850,16 @@ namespace Rhenium
 							"invariants",
 							"foreign code cannot be proved to establish Rhenium lifetimes or "
 							"invariants"
+						);
+					if ((function.is_spec || function.is_lemma)
+					    && (parameter.out || parameter.is_consume
+					        || ((type.kind == Type::Kind::Slice || type.kind == Type::Kind::Pointer)
+					            && !type.is_const)))
+						AddError(
+							parameter.span,
+							std::string(function.is_spec ? "`spec`" : "`lemma`")
+								+ " parameters must be pure and read-only",
+							"remove `out`/`consume` or use `const` slice elements"
 						);
 					symbol.parameters.push_back(
 						ParameterSymbol{
@@ -2079,6 +2100,8 @@ namespace Rhenium
 			SourceSpan  span;
 			if (declaration->function)
 			{
+				if (declaration->function->is_spec || declaration->function->is_lemma)
+					continue;
 				const auto symbol = m_model.functions.find(declaration->function->name);
 				if (symbol == m_model.functions.end())
 					continue;
@@ -2121,11 +2144,17 @@ namespace Rhenium
 		using Purity = FunctionSymbol::ContractPurity;
 		if (function.contract_purity == Purity::Pure)
 			return true;
-		if (function.contract_purity == Purity::Impure
-		    || function.contract_purity == Purity::Checking)
+		if (function.contract_purity == Purity::Impure)
 			return false;
+		if (function.contract_purity == Purity::Checking)
+			return function.is_spec;
 
 		function.contract_purity = Purity::Checking;
+		if (function.is_lemma)
+		{
+			function.contract_purity = Purity::Impure;
+			return false;
+		}
 		bool pure = !function.is_extern && function.declaration && function.declaration->body;
 		for (const ParameterSymbol& parameter: function.parameters)
 			if (parameter.out
@@ -2152,13 +2181,10 @@ namespace Rhenium
 			{
 				if (IsHostedIOFunction(name))
 					return false;
-				if (!IsSpecificationFunction(name))
-				{
-					auto function = m_model.functions.find(name);
-					if (function == m_model.functions.end()
-					    || !ComputeContractPurity(function->second))
-						return false;
-				}
+				auto function = m_model.functions.find(name);
+				if (function == m_model.functions.end()
+				    || !ComputeContractPurity(function->second))
+					return false;
 			}
 		}
 		if (!ContractExpressionsArePure(expression->first.get())
@@ -2475,6 +2501,8 @@ namespace Rhenium
 					CollectExprLifetimeSources(*expression.first, sources, floor_depth);
 					return;
 				}
+			case Expr::Kind::Forall:
+				return;
 			case Expr::Kind::CompoundLiteral:
 				if (info->type.kind == Type::Kind::Array)
 				{
@@ -2706,9 +2734,11 @@ namespace Rhenium
 		    && statement->condition->kind != Expr::Kind::Name)
 			return false;
 		if (!ContractExpressionsArePure(statement->expression.get())
-		    || !ContractExpressionsArePure(statement->condition.get())
-		    || !ContractExpressionsArePure(statement->invariant.get()))
+		    || !ContractExpressionsArePure(statement->condition.get()))
 			return false;
+		for (const auto& invariant: statement->invariants)
+			if (!ContractExpressionsArePure(invariant.get()))
+				return false;
 		for (const auto& pattern: statement->patterns)
 			if (!ContractExpressionsArePure(pattern.get()))
 				return false;
@@ -2754,6 +2784,8 @@ namespace Rhenium
 		m_enforce_modifies       = m_current_function->has_modifies;
 		m_enforce_reads          = m_current_function->has_reads;
 		m_in_plain_assign_target = false;
+		m_in_lemma               = m_current_function->is_lemma;
+		m_in_expression_stmt     = false;
 		m_linear_terminated      = false;
 		m_checking_assignment_lhs = false;
 		for (std::size_t pi = 0; pi < m_current_function->parameters.size() && pi < 64; ++pi)
@@ -2871,7 +2903,18 @@ namespace Rhenium
 		}
 		if (function.body)
 		{
+			if (function.is_spec)
+			{
+				if (!ContractStatementsArePure(function.body.get()))
+					AddError(
+						function.span,
+						"`spec` function body must be pure and free of loops, jumps, and mutations"
+					);
+				++m_contract_depth;
+			}
 			CheckStatement(*function.body);
+			if (function.is_spec)
+				--m_contract_depth;
 			if (!m_linear_terminated)
 				CheckLinearExitScope(1, function.span, "function exit");
 			ValidateLifetimes();
@@ -2888,6 +2931,7 @@ namespace Rhenium
 		m_current_function = nullptr;
 		m_wrapping_depth   = 0;
 		m_contract_depth   = 0;
+		m_in_lemma         = false;
 	}
 
 	void TypeChecker::CollectJumps(const Stmt& statement, bool label_allowed)
@@ -3113,7 +3157,10 @@ namespace Rhenium
 			case Stmt::Kind::Expression:
 				if (statement.expression)
 				{
-					ExpressionInfo value = CheckExpression(*statement.expression);
+					const bool prev_expr_stmt = m_in_expression_stmt;
+					m_in_expression_stmt      = statement.expression->kind == Expr::Kind::Call;
+					ExpressionInfo value      = CheckExpression(*statement.expression);
+					m_in_expression_stmt      = prev_expr_stmt;
 					if (TypeContainsConsume(value.type))
 						AddError(
 							statement.expression->span,
@@ -3412,15 +3459,13 @@ namespace Rhenium
 					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
 					if (condition.type != Type::Bool() && !condition.type.IsError())
 						AddError(statement.condition->span, "while condition must have type bool");
-					if (statement.invariant)
+					for (const auto& inv_expr: statement.invariants)
 					{
-						ExpressionInfo invariant =
-							CheckExpression(*statement.invariant, &bool_type);
+						++m_contract_depth;
+						ExpressionInfo invariant = CheckExpression(*inv_expr, &bool_type);
+						--m_contract_depth;
 						if (invariant.type != Type::Bool() && !invariant.type.IsError())
-							AddError(
-								statement.invariant->span,
-								"loop invariant must have type bool"
-							);
+							AddError(inv_expr->span, "loop invariant must have type bool");
 					}
 					if (statement.decreases)
 					{
@@ -3577,15 +3622,13 @@ namespace Rhenium
 								"C-style for-loop condition must have type bool"
 							);
 					}
-					if (statement.invariant)
+					for (const auto& inv_expr: statement.invariants)
 					{
-						ExpressionInfo invariant =
-							CheckExpression(*statement.invariant, &bool_type);
+						++m_contract_depth;
+						ExpressionInfo invariant = CheckExpression(*inv_expr, &bool_type);
+						--m_contract_depth;
 						if (invariant.type != bool_type && !invariant.type.IsError())
-							AddError(
-								statement.invariant->span,
-								"loop invariant must have type bool"
-							);
+							AddError(inv_expr->span, "loop invariant must have type bool");
 					}
 					if (statement.decreases)
 					{
@@ -4975,6 +5018,66 @@ namespace Rhenium
 					result.signed_constant = inner.signed_constant;
 					break;
 				}
+			case Expr::Kind::Forall:
+				{
+					if (m_contract_depth == 0 && !m_in_lemma)
+						AddError(
+							expression.span,
+							"`forall` may only be used in specifications, contracts, invariants, "
+							"assertions, or lemmas"
+						);
+					Type var_type = expression.type_operand
+					                  ? ResolveType(*expression.type_operand)
+					                  : Type::Error();
+					if (!var_type.IsError() && !var_type.IsConcreteInteger())
+						AddError(
+							expression.type_operand ? expression.type_operand->span
+							                        : expression.span,
+							"`forall` bound variable must have a concrete integer type",
+							"got " + var_type.ToString()
+						);
+					if (expression.first)
+					{
+						ExpressionInfo lo = CheckExpression(
+							*expression.first,
+							var_type.IsConcreteInteger() ? &var_type : nullptr
+						);
+						if (var_type.IsConcreteInteger())
+							MakeAssignable(*expression.first, lo, var_type, "`forall` lower bound");
+					}
+					if (expression.second)
+					{
+						ExpressionInfo hi = CheckExpression(
+							*expression.second,
+							var_type.IsConcreteInteger() ? &var_type : nullptr
+						);
+						if (var_type.IsConcreteInteger())
+							MakeAssignable(*expression.second, hi, var_type, "`forall` upper bound");
+					}
+					PushScope();
+					const std::uint32_t depth = CurrentScopeDepth();
+					m_scopes.back().emplace(
+						expression.text,
+						Variable{var_type, &expression, false, depth}
+					);
+					++m_contract_depth;
+					if (expression.third)
+					{
+						const Type     bool_type = Type::Bool();
+						ExpressionInfo body      = CheckExpression(*expression.third, &bool_type);
+						if (body.type != bool_type && !body.type.IsError())
+							AddError(
+								expression.third->span,
+								"`forall` body must have type bool",
+								"got " + body.type.ToString()
+							);
+					}
+					--m_contract_depth;
+					PopScope();
+					result.type     = Type::Bool();
+					result.interval = Interval{true, 0, 1};
+					break;
+				}
 			case Expr::Kind::CompoundLiteral:
 				result = CheckCompoundLiteral(expression, expected);
 				break;
@@ -5325,60 +5428,16 @@ namespace Rhenium
 				"evaluate the call before entering `wrapping`; explicit type conversions remain "
 				"available inside the block"
 			);
-		if (IsSpecificationFunction(name))
-		{
-			if (m_contract_depth == 0)
-				AddError(
-					expression.span,
-					"`" + name + "` is a specification-only function",
-					"use it in a `requires` clause; it has no runtime symbol or executable "
-					"evaluation"
-				);
-			if (expression.arguments.size() != 3)
-			{
-				AddError(
-					expression.span,
-					"wrong number of arguments in call to `" + name + "`",
-					"expected 3, got " + std::to_string(expression.arguments.size())
-				);
-				for (const auto& argument: expression.arguments)
-					CheckExpression(*argument);
-				result.type = Type::Error();
-				return result;
-			}
-			ExpressionInfo count = CheckExpression(*expression.arguments[0]);
-			const bool valid_domain = count.type.IsConcreteInteger() && !count.type.is_signed
-			                       && count.type.bit_width <= 64;
-			if (!valid_domain)
-				AddError(
-					expression.arguments[0]->span,
-					"`binomial_fits` requires one unsigned integer type through 64 bits",
-					"the row, column, and limit arguments must have the same concrete type"
-				);
-			const Type* expected = valid_domain ? &count.type : nullptr;
-			for (std::size_t index = 1; index < expression.arguments.size(); ++index)
-			{
-				ExpressionInfo argument = CheckExpression(*expression.arguments[index], expected);
-				if (expected)
-					MakeAssignable(
-						*expression.arguments[index],
-						argument,
-						*expected,
-						"`binomial_fits` argument"
-					);
-			}
-			result.type     = Type::Bool();
-			result.interval = Interval{true, 0, 1};
-			return result;
-		}
 		if (IsHostedIOFunction(name))
 		{
-			if (m_contract_depth != 0)
+			if (m_contract_depth != 0 || m_in_lemma)
 				AddError(
 					expression.span,
-					"`requires` expressions must be pure",
-					"hosted I/O cannot be used in a contract because contracts emit no runtime "
-					"evaluation"
+					m_in_lemma || (m_current_function && m_current_function->is_spec)
+						? "specification and lemma expressions must be pure"
+						: "`requires` expressions must be pure",
+					"hosted I/O cannot be used in a contract, spec, or lemma because they emit no "
+					"runtime evaluation"
 				);
 			const HostedIOFunction hosted_function = ClassifyHostedIOFunction(name);
 			if (expression.arguments.size() != 1)
@@ -5423,7 +5482,34 @@ namespace Rhenium
 				CheckExpression(*argument);
 			return result;
 		}
-		const FunctionSymbol& symbol = function->second;
+		const FunctionSymbol& symbol       = function->second;
+		const bool            is_stmt_call = m_in_expression_stmt;
+		m_in_expression_stmt               = false;
+		if (symbol.is_spec && m_contract_depth == 0 && !m_in_lemma)
+			AddError(
+				expression.span,
+				"`spec` function `" + name
+					+ "` may only be called in specifications, contracts, assertions, or lemmas"
+			);
+		if (symbol.is_lemma)
+		{
+			if (!is_stmt_call || m_contract_depth != 0)
+				AddError(
+					expression.span,
+					"`lemma` `" + name + "` may only be invoked as a standalone proof statement"
+				);
+			else if (m_defer_depth != 0)
+				AddError(
+					expression.span,
+					"`lemma` `" + name + "` cannot be called inside `defer`"
+				);
+		}
+		if (m_in_lemma && !symbol.is_lemma && !symbol.is_spec
+		    && symbol.contract_purity != FunctionSymbol::ContractPurity::Pure)
+			AddError(
+				expression.span,
+				"lemmas may only call `spec` functions, other `lemma`s, or pure functions"
+			);
 		if (m_contract_depth != 0 && symbol.contract_purity != FunctionSymbol::ContractPurity::Pure)
 			AddError(
 				expression.span,
@@ -5431,6 +5517,12 @@ namespace Rhenium
 				"`" + name
 					+ "` is external, recursive, has unproved loop/jump termination, writes "
 					  "through a caller-visible parameter, or transitively calls such a function"
+			);
+		if (symbol.is_spec && m_current_function && symbol.declaration == m_current_function->declaration
+		    && !m_current_function->has_decreases)
+			AddError(
+				expression.span,
+				"recursive `spec` function `" + name + "` must declare a `decreases` measure"
 			);
 		if (expression.arguments.size() != symbol.parameters.size())
 		{
@@ -6771,6 +6863,7 @@ namespace Rhenium
 						return false;
 				return true;
 			case Expr::Kind::Old:
+			case Expr::Kind::Forall:
 			case Expr::Kind::Range:
 				AddError(
 					expression.span,

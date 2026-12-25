@@ -170,6 +170,8 @@ namespace Rhenium
 		ExportLinkage export_linkage = ExportLinkage::None;
 		bool          is_inline      = false;
 		bool          is_extern      = false;
+		bool          is_spec        = false;
+		bool          is_lemma       = false;
 		bool          consumed_modifier;
 		do
 		{
@@ -199,8 +201,42 @@ namespace Rhenium
 				is_extern         = true;
 				consumed_modifier = true;
 			}
+			else if (Match(TokenKind::KwSpec))
+			{
+				is_spec           = true;
+				consumed_modifier = true;
+			}
+			else if (Match(TokenKind::KwLemma))
+			{
+				is_lemma          = true;
+				consumed_modifier = true;
+			}
 		}
 		while (consumed_modifier);
+
+		if (is_lemma)
+		{
+			const SourceSpan lemma_begin = Previous().span;
+			if (is_spec)
+				Error(Previous(), "a declaration cannot be both `spec` and `lemma`");
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+				Error(Previous(), "`lemma` cannot be combined with `export`, `inline`, or `extern`");
+			std::optional<Token> name =
+				Expect(TokenKind::Identifier, "expected lemma name after `lemma`");
+			if (!name)
+				return nullptr;
+			TypeSyntax void_type = TypeSyntax::Named("void", lemma_begin);
+			return ParseFunctionDeclaration(
+				ExportLinkage::None,
+				false,
+				false,
+				false,
+				true,
+				lemma_begin,
+				std::move(void_type),
+				*name
+			);
+		}
 
 		if (Match(TokenKind::KwEnum))
 		{
@@ -247,10 +283,14 @@ namespace Rhenium
 			{
 				if (leading_const)
 					ApplyLeadingConst(type);
+				if (is_spec && (export_linkage != ExportLinkage::None || is_inline || is_extern))
+					Error(*name, "`spec` cannot be combined with `export`, `inline`, or `extern`");
 				return ParseFunctionDeclaration(
 					export_linkage,
 					is_inline,
 					is_extern,
+					is_spec,
+					false,
 					begin,
 					std::move(type),
 					*name
@@ -259,7 +299,7 @@ namespace Rhenium
 
 			if (leading_const)
 			{
-				if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+				if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 					Error(*name, "function modifiers cannot be applied to a global constant");
 				return ParseGlobalDeclaration(begin, std::move(type), *name);
 			}
@@ -267,7 +307,7 @@ namespace Rhenium
 			Error(Current(), "expected `(` after function name");
 			return nullptr;
 		}
-		if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+		if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 		{
 			Error(Current(), "function modifier must be followed by a return type");
 			return nullptr;
@@ -430,6 +470,8 @@ namespace Rhenium
 		ExportLinkage export_linkage,
 		bool          is_inline,
 		bool          is_extern,
+		bool          is_spec,
+		bool          is_lemma,
 		SourceSpan    begin,
 		TypeSyntax    return_type,
 		Token         name
@@ -439,6 +481,8 @@ namespace Rhenium
 		function->export_linkage = export_linkage;
 		function->is_inline      = is_inline;
 		function->is_extern      = is_extern;
+		function->is_spec        = is_spec;
+		function->is_lemma       = is_lemma;
 
 		function->return_type = std::move(return_type);
 		function->name        = name.text;
@@ -863,13 +907,10 @@ namespace Rhenium
 		{
 			if (Match(TokenKind::KwInvariant))
 			{
-				const Token        kw = Previous();
 				StructLiteralGuard guard(m_allow_struct_literal, false);
 				auto               inv = ParseExpression();
-				if (statement->invariant)
-					Error(kw, "duplicate `invariant` clause on loop");
-				else
-					statement->invariant = std::move(inv);
+				if (inv)
+					statement->invariants.push_back(std::move(inv));
 			}
 			else if (Match(TokenKind::KwDecreases))
 			{
@@ -980,13 +1021,10 @@ namespace Rhenium
 		{
 			if (Match(TokenKind::KwInvariant))
 			{
-				const Token        kw = Previous();
 				StructLiteralGuard guard(m_allow_struct_literal, false);
 				auto               inv = ParseExpression();
-				if (statement->invariant)
-					Error(kw, "duplicate `invariant` clause on loop");
-				else
-					statement->invariant = std::move(inv);
+				if (inv)
+					statement->invariants.push_back(std::move(inv));
 			}
 			else if (Match(TokenKind::KwDecreases))
 			{
@@ -1322,6 +1360,33 @@ namespace Rhenium
 			auto             explicit_type =
 				std::make_unique<TypeSyntax>(ParseType(false, nullptr));
 			return ParseCompoundLiteral(begin, std::move(explicit_type));
+		}
+		if (Match(TokenKind::KwForall))
+		{
+			const Token kw         = Previous();
+			auto        expression = std::make_unique<Expr>(Expr::Kind::Forall, kw.span);
+			Expect(TokenKind::LeftParen, "expected `(` after `forall`");
+			expression->type_operand = std::make_unique<TypeSyntax>(ParseType(false, nullptr));
+			std::optional<Token> var =
+				Expect(TokenKind::Identifier, "expected bound variable name in `forall`");
+			expression->text = var ? std::string(var->text) : "<error>";
+			Expect(TokenKind::KwIn, "expected `in` in `forall` binder");
+			expression->first = ParseExpression();
+			if (Match(TokenKind::DotDotEqual))
+				expression->bool_value = true;
+			else
+			{
+				Expect(TokenKind::DotDot, "expected `..` or `..=` in `forall` range");
+				expression->bool_value = false;
+			}
+			expression->second = ParseExpression();
+			Expect(TokenKind::RightParen, "expected `)` after `forall` binder");
+			expression->third = ParseExpression();
+			expression->span  = SourceSpan::Join(
+                kw.span,
+                expression->third ? expression->third->span : Previous().span
+            );
+			return expression;
 		}
 		if (Match(TokenKind::KwOld))
 		{

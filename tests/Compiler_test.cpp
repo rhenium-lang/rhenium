@@ -653,32 +653,243 @@ i32 main() {
 		std::remove(output.c_str());
 	}
 
-	TEST(RheniumCompiler, ErasesBinomialSpecificationsAfterProvingPascalUpdates)
+	TEST(RheniumCompiler, ErasesSpecLemmaAndForallAfterProvingUserBinomialDp)
 	{
 		const std::string output = TemporaryPath();
 		CompileOptions    options;
-		options.input_name  = "pascal_proof.rhn";
+		options.input_name  = "n_choose_k_proof.rhn";
 		options.output_path = output;
 		const std::string source = R"rhn(
-u32 lower(u32 left, u32 right) {
-    if (left < right) { return left; }
-    return right;
+spec u64 sat_add(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures result <= cap
+{
+    if (a > cap - b) { return cap; }
+    return a + b;
 }
 
-u32 coefficient(u32 count, u32 choice)
-requires choice <= count
-requires binomial_fits(count, choice, u32.max)
+spec u64 choose_bounded(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures result <= cap
+decreases n
 {
-    u32 selected = lower(choice, count - choice);
-    u32[selected + 1] values;
-    values[0] = 1;
-    for (u32 row = 0; row < count; row += 1) {
-        u32 cursor = lower(row + 1, selected);
-        for (; cursor > 0; cursor -= 1) {
-            values[cursor] += values[cursor - 1];
+    if (k == 0 || k == n) { return 1; }
+    return sat_add(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma sat_add_comm(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures sat_add(a, b, cap) == sat_add(b, a, cap)
+{
+    if (a > cap - b) { return; }
+}
+
+lemma sat_add_ge_right(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+ensures b <= sat_add(a, b, cap)
+{
+    if (a > cap - b) { return; }
+}
+
+lemma sat_add_monotone(u64 a1, u64 b1, u64 a2, u64 b2, u64 cap)
+requires a1 <= a2 && a2 <= cap
+requires b1 <= b2 && b2 <= cap
+ensures sat_add(a1, b1, cap) <= sat_add(a2, b2, cap)
+{
+    if (a1 > cap - b1) { return; }
+    if (a2 > cap - b2) { return; }
+}
+
+lemma sat_add_below_cap(u64 a, u64 b, u64 cap)
+requires a <= cap
+requires b <= cap
+requires sat_add(a, b, cap) < cap
+ensures a <= cap - b
+ensures a + b == sat_add(a, b, cap)
+{
+    if (a <= cap - b) { return; }
+}
+
+lemma choose_ge_one(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures choose_bounded(n, k, cap) >= 1
+decreases n
+{
+    if (k == 0 || k == n) { return; }
+    choose_ge_one(n - 1, k, cap);
+    sat_add_ge_right(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma choose_symmetry(u32 n, u32 k, u64 cap)
+requires k <= n
+requires cap >= 1
+ensures choose_bounded(n, k, cap) == choose_bounded(n, n - k, cap)
+decreases n
+{
+    if (k == 0) { return; }
+    if (k == n) { return; }
+    choose_symmetry(n - 1, k - 1, cap);
+    choose_symmetry(n - 1, k, cap);
+    sat_add_comm(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        cap
+    );
+}
+
+lemma choose_row_step(u32 n, u32 k, u64 cap)
+requires k <= n
+requires n < u32.max
+requires cap >= 1
+ensures choose_bounded(n, k, cap) <= choose_bounded(n + 1, k, cap)
+{
+    if (k == 0) { return; }
+    sat_add_ge_right(
+        choose_bounded(n, k - 1, cap),
+        choose_bounded(n, k, cap),
+        cap
+    );
+}
+
+lemma choose_row_monotone(u32 r, u32 n, u32 k, u64 cap)
+requires k <= r
+requires r <= n
+requires cap >= 1
+ensures choose_bounded(r, k, cap) <= choose_bounded(n, k, cap)
+decreases n - r
+{
+    if (r == n) { return; }
+    choose_row_step(r, k, cap);
+    choose_row_monotone(r + 1, n, k, cap);
+}
+
+lemma choose_col_step(u32 n, u32 k, u64 cap)
+requires k <= n
+requires k < n - k
+requires cap >= 1
+ensures choose_bounded(n, k, cap) <= choose_bounded(n, k + 1, cap)
+decreases n
+{
+    if (k == 0) { choose_ge_one(n, 1, cap); return; }
+    if (k + 1 == n - k) { choose_symmetry(n, k, cap); return; }
+    assert n - k <= n - 1;
+    choose_col_step(n - 1, k - 1, cap);
+    choose_col_step(n - 1, k, cap);
+    sat_add_monotone(
+        choose_bounded(n - 1, k - 1, cap),
+        choose_bounded(n - 1, k, cap),
+        choose_bounded(n - 1, k, cap),
+        choose_bounded(n - 1, k + 1, cap),
+        cap
+    );
+}
+
+lemma choose_col_monotone(u32 n, u32 c, u32 k, u64 cap)
+requires c <= k
+requires k <= n
+requires k <= n - k
+requires cap >= 1
+ensures choose_bounded(n, c, cap) <= choose_bounded(n, k, cap)
+decreases k - c
+{
+    if (c == k) { return; }
+    assert c < n - k;
+    assert n - k <= n - c;
+    choose_col_step(n, c, cap);
+    choose_col_monotone(n, c + 1, k, cap);
+}
+
+lemma choose_min_eq(u32 n, u32 k, u32 selected, u64 cap)
+requires k <= n
+requires selected == k || selected == n - k
+requires cap >= 1
+ensures choose_bounded(n, selected, cap) == choose_bounded(n, k, cap)
+{
+    if (selected != k) { choose_symmetry(n, k, cap); return; }
+}
+
+lemma pascal_update_lemma(u32 n, u32 selected, u32 row, u32 column, u64 cap)
+requires selected <= n
+requires selected <= n - selected
+requires row < n
+requires 1 <= column && column <= selected && column <= row + 1
+requires cap == u64(u32.max) + 1
+requires choose_bounded(n, selected, cap) <= u64(u32.max)
+ensures (column <= row ? choose_bounded(row, column, cap) : 0)
+      + choose_bounded(row, column - 1, cap)
+      == choose_bounded(row + 1, column, cap)
+ensures choose_bounded(row + 1, column, cap) <= u64(u32.max)
+{
+    choose_row_monotone(row + 1, n, column, cap);
+    choose_col_monotone(n, column, selected, cap);
+    if (column <= row) {
+        assert choose_bounded(row + 1, column, cap)
+            == sat_add(
+                choose_bounded(row, column - 1, cap),
+                choose_bounded(row, column, cap),
+                cap
+            );
+        sat_add_below_cap(
+            choose_bounded(row, column - 1, cap),
+            choose_bounded(row, column, cap),
+            cap
+        );
+        return;
+    }
+}
+
+u32 min(u32 a, u32 b)
+ensures result <= a
+ensures result <= b
+ensures result == a || result == b
+{
+    if (a > b) { return b; } else { return a; }
+}
+
+u32 coefficient(u32 n, u32 k)
+requires k <= n
+requires choose_bounded(n, k, u64(u32.max) + 1) <= u64(u32.max)
+ensures u64(result) == choose_bounded(n, k, u64(u32.max) + 1)
+{
+    const u64 cap = u64(u32.max) + 1;
+    const u32 selected = min(k, n - k);
+    choose_min_eq(n, k, selected, cap);
+    u32[selected + 1] dp;
+    dp[0] = 1;
+    for (u32 row = 0; row < n; row += 1)
+    invariant row <= n
+    invariant forall (u32 c in 0..=selected)
+        u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0)
+    decreases n - row
+    {
+        u32 column = min(row + 1, selected);
+        for (; column > 0; column -= 1)
+        invariant column <= selected
+        invariant column <= row + 1
+        invariant forall (u32 c in 0..=column)
+            u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0)
+        invariant forall (u32 c in column + 1..=selected)
+            u64(dp[c]) == (c <= row + 1 ? choose_bounded(row + 1, c, cap) : 0)
+        decreases column
+        {
+            pascal_update_lemma(n, selected, row, column, cap);
+            dp[column] += dp[column - 1];
         }
     }
-    return values[selected];
+    return dp[selected];
 }
 
 i32 main() {
@@ -694,7 +905,9 @@ i32 main() {
 		unoptimized.optimize       = false;
 		unoptimized.link           = false;
 		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
-		EXPECT_EQ(unopt.llvm_ir.find("binomial_fits"), std::string::npos);
+		EXPECT_EQ(unopt.llvm_ir.find("choose_bounded"), std::string::npos);
+		EXPECT_EQ(unopt.llvm_ir.find("sat_add"), std::string::npos);
+		EXPECT_EQ(unopt.llvm_ir.find("pascal_update_lemma"), std::string::npos);
 		EXPECT_EQ(unopt.llvm_ir.find("llvm.uadd.with.overflow"), std::string::npos);
 		EXPECT_NE(unopt.llvm_ir.find("add nuw i32"), std::string::npos);
 		EXPECT_EQ(RunExecutable(output), 0);
@@ -913,6 +1126,23 @@ requires b <= a
     return a - b;
 }
 
+bool check_i32_pair(const i32[] values, i32 a, i32 b)
+requires values.len == 2
+{
+    return values[0] == a && values[1] == b;
+}
+
+bool check_i64_values(const i64[] values, i64 expected_first)
+requires values.len == 2
+{
+    if (values[0] != expected_first) { return false; }
+    const i64 val = values[1];
+    if (val < 30i64) { return false; }
+    if (div_pos(val, 4i64) != 25i64) { return false; }
+    if (sub_pos(val, 30i64) != 70i64) { return false; }
+    return true;
+}
+
 i32 main() {
     i8[3] samples;
     samples[0] = g_min8;
@@ -925,16 +1155,12 @@ i32 main() {
     i32[2] mins;
     mins[0] = i32.min;
     mins[1] = g_next32;
-    if (mins[0] != g_min32 || mins[1] != -2147483647) { return 4; }
+    if (!check_i32_pair(mins, g_min32, -2147483647)) { return 4; }
 
     i64[2] big;
     big[0] = i64.min;
     big[1] = 100i64;
-    if (big[0] != g_min64) { return 5; }
-    const i64 val = big[1];
-    if (val < 30i64) { return 6; }
-    if (div_pos(val, 4i64) != 25i64) { return 7; }
-    if (sub_pos(val, 30i64) != 70i64) { return 8; }
+    if (!check_i64_values(big, g_min64)) { return 5; }
     return 0;
 }
 )rhn",
@@ -988,6 +1214,12 @@ requires start <= 100
     return total;
 }
 
+bool check_metrics(const usize[] metrics, usize a, usize b, usize c)
+requires metrics.len == 3
+{
+    return metrics[0] == a && metrics[1] == b && metrics[2] == c;
+}
+
 i32 main() {
     u8[6] values;
     values[0] = 2;
@@ -1006,7 +1238,7 @@ i32 main() {
     metrics[0] = k_header_bytes;
     metrics[1] = sizeof(u128);
     metrics[2] = alignof(u64);
-    if (metrics[0] != 24 || metrics[1] != 16 || metrics[2] != 8) {
+    if (!check_metrics(metrics, 24, 16, 8)) {
         return 3;
     }
     return 0;

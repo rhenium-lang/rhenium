@@ -130,6 +130,8 @@ namespace Rhenium
 		std::vector<ParameterSymbol> parameters;
 		const void*                  result_symbol   = nullptr;
 		bool                         is_extern       = false;
+		bool                         is_spec         = false;
+		bool                         is_lemma        = false;
 		ExportLinkage                export_linkage  = ExportLinkage::None;
 		ContractPurity               contract_purity = ContractPurity::Unknown;
 		bool                         has_modifies    = false;
@@ -403,6 +405,8 @@ namespace Rhenium
 		bool                                                   m_enforce_modifies        = false;
 		bool                                                   m_enforce_reads           = false;
 		bool                                                   m_in_plain_assign_target  = false;
+		bool                                                   m_in_lemma                = false;
+		bool                                                   m_in_expression_stmt      = false;
 		bool                                                   m_linear_terminated       = false;
 		bool                                                   m_checking_assignment_lhs = false;
 	};

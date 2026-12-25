@@ -50,6 +50,8 @@ namespace Rhenium
 			ExportLinkage export_linkage,
 			bool          is_inline,
 			bool          is_extern,
+			bool          is_spec,
+			bool          is_lemma,
 			SourceSpan    begin,
 			TypeSyntax    return_type,
 			Token         name

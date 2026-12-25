@@ -473,4 +473,24 @@ void g()modifies;reads;{}
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsSpecLemmaForallAndMultipleInvariantsIdempotently)
+	{
+		const std::string source = R"rhn(
+spec u32 id_spec(u32 x){return x;}
+lemma id_lem(u32 x)ensures id_spec(x)==x{}
+void fill(u32[] xs)requires forall(usize i in 0..xs.len)xs[i]==0{for(usize i=0;i<xs.len;i+=1)invariant i<=xs.len invariant forall(usize j in 0..i)xs[j]==1 decreases xs.len-i{xs[i]=1;}}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("spec u32 id_spec(u32 x) {"), std::string::npos);
+		EXPECT_NE(formatted.find("lemma id_lem(u32 x)\nensures id_spec(x) == x\n{\n}"), std::string::npos);
+		EXPECT_NE(formatted.find("forall (usize i in 0 .. xs.len) xs[i] == 0"), std::string::npos);
+		EXPECT_NE(formatted.find("invariant i <= xs.len"), std::string::npos);
+		EXPECT_NE(formatted.find("invariant forall (usize j in 0 .. i) xs[j] == 1"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

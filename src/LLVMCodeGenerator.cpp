@@ -1262,6 +1262,8 @@ namespace Rhenium
 					if (declaration->kind != Decl::Kind::Function || !declaration->function)
 						continue;
 					const FunctionDecl& function  = *declaration->function;
+					if (function.is_spec || function.is_lemma)
+						continue;
 					const auto          symbol_it = m_semantics.functions.find(function.name);
 					if (symbol_it == m_semantics.functions.end())
 						continue;
@@ -1340,7 +1342,8 @@ namespace Rhenium
 				for (const auto& declaration: m_ast.declarations)
 				{
 					if (declaration->kind != Decl::Kind::Function || !declaration->function
-					    || declaration->function->is_extern)
+					    || declaration->function->is_extern || declaration->function->is_spec
+					    || declaration->function->is_lemma)
 						continue;
 					EmitFunction(*declaration->function);
 				}
@@ -1629,7 +1632,19 @@ namespace Rhenium
 						}
 					case Stmt::Kind::Expression:
 						if (statement.expression)
+						{
+							const ExpressionInfo* expr_info =
+								m_semantics.Get(statement.expression.get());
+							if (statement.expression->kind == Expr::Kind::Call && expr_info
+							    && expr_info->symbol)
+							{
+								const auto* decl =
+									static_cast<const FunctionDecl*>(expr_info->symbol);
+								if (decl && (decl->is_lemma || decl->is_spec))
+									break;
+							}
 							EmitExpression(*statement.expression);
+						}
 						break;
 					case Stmt::Kind::Assignment:
 						{
@@ -2409,7 +2424,8 @@ namespace Rhenium
 							false
 						);
 						break;
-					case Expr::Kind::Old: break;
+					case Expr::Kind::Old:
+					case Expr::Kind::Forall: break;
 					case Expr::Kind::CompoundLiteral:
 						return EmitCompoundLiteral(expression, result.type);
 				}

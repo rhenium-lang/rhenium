@@ -13,6 +13,9 @@ namespace Rhenium
 			{   "export",    TokenKind::KwExport},
 			{   "inline",    TokenKind::KwInline},
 			{   "extern",    TokenKind::KwExtern},
+			{     "spec",      TokenKind::KwSpec},
+			{    "lemma",     TokenKind::KwLemma},
+			{   "forall",    TokenKind::KwForall},
 			{     "enum",      TokenKind::KwEnum},
 			{   "struct",    TokenKind::KwStruct},
 			{    "union",     TokenKind::KwUnion},
@@ -84,6 +87,9 @@ namespace Rhenium
 			case TokenKind::KwExport: return "export";
 			case TokenKind::KwInline: return "inline";
 			case TokenKind::KwExtern: return "extern";
+			case TokenKind::KwSpec: return "spec";
+			case TokenKind::KwLemma: return "lemma";
+			case TokenKind::KwForall: return "forall";
 			case TokenKind::KwEnum: return "enum";
 			case TokenKind::KwStruct: return "struct";
 			case TokenKind::KwUnion: return "union";

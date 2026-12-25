@@ -24,6 +24,9 @@ namespace Rhenium
 				case TokenKind::KwExport:
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
+				case TokenKind::KwSpec:
+				case TokenKind::KwLemma:
+				case TokenKind::KwForall:
 				case TokenKind::KwEnum:
 				case TokenKind::KwStruct:
 				case TokenKind::KwUnion:
@@ -351,7 +354,8 @@ namespace Rhenium
 			CollectExpressionInlineBraces(source, statement->array_extent.get(), braces);
 			CollectExpressionInlineBraces(source, statement->expression.get(), braces);
 			CollectExpressionInlineBraces(source, statement->condition.get(), braces);
-			CollectExpressionInlineBraces(source, statement->invariant.get(), braces);
+			for (const auto& invariant: statement->invariants)
+				CollectExpressionInlineBraces(source, invariant.get(), braces);
 			CollectExpressionInlineBraces(source, statement->decreases.get(), braces);
 			for (const auto& pattern: statement->patterns)
 				CollectExpressionInlineBraces(source, pattern.get(), braces);
@@ -398,7 +402,8 @@ namespace Rhenium
 			CollectExpressionTypeSpans(statement->array_extent.get(), spans);
 			CollectExpressionTypeSpans(statement->expression.get(), spans);
 			CollectExpressionTypeSpans(statement->condition.get(), spans);
-			CollectExpressionTypeSpans(statement->invariant.get(), spans);
+			for (const auto& invariant: statement->invariants)
+				CollectExpressionTypeSpans(invariant.get(), spans);
 			CollectExpressionTypeSpans(statement->decreases.get(), spans);
 			for (const auto& pattern: statement->patterns)
 				CollectExpressionTypeSpans(pattern.get(), spans);
@@ -758,7 +763,7 @@ namespace Rhenium
 				const bool for_header = previous == TokenKind::KwFor;
 				if (previous == TokenKind::KwIf || previous == TokenKind::KwWhile
 				    || previous == TokenKind::KwFor || previous == TokenKind::KwMatch
-				    || previous == TokenKind::KwReturn)
+				    || previous == TokenKind::KwReturn || previous == TokenKind::KwForall)
 					writer.Space();
 				writer.Text("(");
 				const bool wrap =

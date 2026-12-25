@@ -54,9 +54,6 @@ namespace Rhenium
 			std::size_t fixed_point_budget_exhaustions    = 0;
 			std::size_t narrowing_rounds                  = 0;
 			std::size_t region_range_updates              = 0;
-			std::size_t pascal_summaries_recognized       = 0;
-			std::size_t pascal_summary_budget_fallbacks   = 0;
-			std::size_t pascal_obligations_proved         = 0;
 			std::size_t terms_interned                    = 0;
 			std::size_t peak_fact_chunks                  = 0;
 			std::size_t fact_arena_pages                  = 0;

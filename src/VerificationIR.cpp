@@ -25,24 +25,6 @@ namespace Rhenium
 			return id.IsValid() && id.value < size;
 		}
 
-		bool OriginHasKind(
-			const VerificationModule& module,
-			OriginId                 origin,
-			OriginKind               kind
-		)
-		{
-			for (std::size_t depth = 0;
-			     depth < module.origins.size() && InRange(origin, module.origins.size());
-			     ++depth)
-			{
-				const VerificationOrigin& current = module.origins[origin.value];
-				if (current.kind == kind)
-					return true;
-				origin = current.parent;
-			}
-			return false;
-		}
-
 		// Lowering maps are append-only and short-lived.  A flat open-addressed
 		// table keeps their storage contiguous and performs one allocation per
 		// growth instead of one allocation for every declaration, symbol, or label.
@@ -159,6 +141,7 @@ namespace Rhenium
 				case VerificationOperation::TerminationCheck:
 				case VerificationOperation::LoopInvariant:
 				case VerificationOperation::StructInvariant:
+				case VerificationOperation::LemmaCall:
 				case VerificationOperation::Discard: return false;
 				default: return true;
 			}
@@ -264,7 +247,9 @@ namespace Rhenium
 				case VerificationOperation::LessEqual: return "less_equal";
 				case VerificationOperation::Greater: return "greater";
 				case VerificationOperation::GreaterEqual: return "greater_equal";
-				case VerificationOperation::BinomialFits: return "spec.binomial_fits";
+				case VerificationOperation::SpecCall: return "spec.call";
+				case VerificationOperation::LemmaCall: return "lemma.call";
+				case VerificationOperation::Forall: return "spec.forall";
 				case VerificationOperation::Call: return "call";
 				case VerificationOperation::Phi: return "phi";
 				case VerificationOperation::Assume: return "assume";
@@ -381,14 +366,14 @@ namespace Rhenium
 		private:
 			struct LoopTargets
 			{
-				BlockId break_target;
-				BlockId continue_target;
-				const Expr* invariant = nullptr;
-				const Expr* decreases = nullptr;
-				PlaceId decreases_place;
-				bool check_invariant_on_continue = false;
-				bool check_decreases_on_continue = false;
-				std::size_t defer_scope_depth = 0;
+				BlockId                                   break_target;
+				BlockId                                   continue_target;
+				const std::vector<std::unique_ptr<Expr>>* invariants = nullptr;
+				const Expr*                               decreases  = nullptr;
+				PlaceId                                   decreases_place;
+				bool                                      check_invariant_on_continue = false;
+				bool                                      check_decreases_on_continue = false;
+				std::size_t                               defer_scope_depth           = 0;
 			};
 
 			struct DeferEntry
@@ -463,6 +448,11 @@ namespace Rhenium
 				const Expr&                 invariant,
 				VerificationInvariantRole role,
 				OriginId                    edge_origin
+			);
+			void EmitInvariants(
+				const std::vector<std::unique_ptr<Expr>>& invariants,
+				VerificationInvariantRole                 role,
+				OriginId                                  edge_origin
 			);
 			void CollectDecreasesVariables(
 				const Expr*               expression,
@@ -682,6 +672,8 @@ namespace Rhenium
 						lowered.name      = String(function.name);
 						lowered.is_extern = function.is_extern;
 						lowered.is_export = function.export_linkage != ExportLinkage::None;
+						lowered.is_spec   = function.is_spec;
+						lowered.is_lemma  = function.is_lemma;
 						const auto symbol = model.functions.find(function.name);
 						lowered.is_contract_pure = symbol != model.functions.end()
 						                         && symbol->second.contract_purity
@@ -1075,6 +1067,17 @@ namespace Rhenium
 				1
 			);
 			m_function.instructions[instruction.value].invariant_role = role;
+		}
+
+		void FunctionBuilder::EmitInvariants(
+			const std::vector<std::unique_ptr<Expr>>& invariants,
+			VerificationInvariantRole                 role,
+			OriginId                                  edge_origin
+		)
+		{
+			for (const auto& invariant: invariants)
+				if (invariant && HasCurrent())
+					EmitInvariant(*invariant, role, edge_origin);
 		}
 
 		void FunctionBuilder::CollectDecreasesVariables(
@@ -1827,9 +1830,11 @@ namespace Rhenium
 					return false;
 				if (expr_has_old(expr_has_old, stmt->expression.get())
 				    || expr_has_old(expr_has_old, stmt->condition.get())
-				    || expr_has_old(expr_has_old, stmt->invariant.get())
 				    || expr_has_old(expr_has_old, stmt->array_extent.get()))
 					return true;
+				for (const auto& invariant: stmt->invariants)
+					if (expr_has_old(expr_has_old, invariant.get()))
+						return true;
 				for (const auto& child: stmt->statements)
 					if (self(self, child.get()))
 						return true;
@@ -1850,11 +1855,102 @@ namespace Rhenium
 			if (found == m_model.functions.end())
 				return;
 			const FunctionSymbol& function = found->second;
+
+			auto expr_mutates = [&](const auto& self, const Expr* expr, const void* sym) -> bool
+			{
+				if (!expr)
+					return false;
+				if (expr->kind == Expr::Kind::Unary && expr->text == "&" && expr->first)
+				{
+					const Expr* base = expr->first.get();
+					while (base && (base->kind == Expr::Kind::Member
+					                || base->kind == Expr::Kind::Index))
+						base = base->first.get();
+					if (base)
+						if (const ExpressionInfo* info = m_model.Get(base);
+						    info && info->symbol == sym)
+							return true;
+				}
+				if (expr->kind == Expr::Kind::Call)
+				{
+					const ExpressionInfo* info = m_model.Get(expr);
+					const auto* callee_decl =
+						info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
+					if (callee_decl)
+					{
+						const auto callee_it = m_model.functions.find(callee_decl->name);
+						if (callee_it != m_model.functions.end())
+						{
+							const std::size_t n = std::min(
+								callee_it->second.parameters.size(),
+								expr->arguments.size()
+							);
+							for (std::size_t i = 0; i < n; ++i)
+								if (callee_it->second.parameters[i].out)
+								{
+									const Expr* base = expr->arguments[i].get();
+									while (base && (base->kind == Expr::Kind::Member
+									                || base->kind == Expr::Kind::Index))
+										base = base->first.get();
+									if (base)
+										if (const ExpressionInfo* ai = m_model.Get(base);
+										    ai && ai->symbol == sym)
+											return true;
+								}
+						}
+					}
+				}
+				if (self(self, expr->first.get(), sym) || self(self, expr->second.get(), sym)
+				    || self(self, expr->third.get(), sym))
+					return true;
+				for (const auto& arg: expr->arguments)
+					if (self(self, arg.get(), sym))
+						return true;
+				for (const auto& item: expr->initializers)
+					if (self(self, item.value.get(), sym))
+						return true;
+				return false;
+			};
+			auto stmt_mutates = [&](const auto& self, const Stmt* stmt, const void* sym) -> bool
+			{
+				if (!stmt)
+					return false;
+				if (stmt->kind == Stmt::Kind::Assignment && stmt->condition)
+				{
+					const Expr* base = stmt->condition.get();
+					while (base && (base->kind == Expr::Kind::Member
+					                || base->kind == Expr::Kind::Index))
+						base = base->first.get();
+					if (base)
+						if (const ExpressionInfo* info = m_model.Get(base);
+						    info && info->symbol == sym)
+							return true;
+				}
+				if (expr_mutates(expr_mutates, stmt->condition.get(), sym)
+				    || expr_mutates(expr_mutates, stmt->expression.get(), sym))
+					return true;
+				if (self(self, stmt->then_branch.get(), sym)
+				    || self(self, stmt->else_branch.get(), sym)
+				    || self(self, stmt->initializer.get(), sym)
+				    || self(self, stmt->iteration.get(), sym))
+					return true;
+				for (const auto& s: stmt->statements)
+					if (self(self, s.get(), sym))
+						return true;
+				for (const auto& arm: stmt->arms)
+					if (self(self, arm.get(), sym))
+						return true;
+				return false;
+			};
+
 			for (std::size_t index = 0; index < function.parameters.size(); ++index)
 			{
 				const ParameterSymbol& parameter     = function.parameters[index];
 				const Parameter&       ast_parameter = m_declaration->parameters[index];
-				const SymbolId*        orig_sym      = m_symbols.Find(parameter.symbol);
+				if (!parameter.out
+				    && !stmt_mutates(stmt_mutates, m_declaration->body.get(), parameter.symbol))
+					continue;
+				const SymbolId* orig_sym = m_symbols.Find(parameter.symbol);
 				if (!orig_sym || !InRange(*orig_sym, m_function.symbols.size()))
 					continue;
 				const PlaceId  orig_place = m_function.symbols[orig_sym->value].place;
@@ -2730,10 +2826,17 @@ namespace Rhenium
 		ValueId FunctionBuilder::LowerConditional(const Expr& expression, OriginId origin)
 		{
 			const ValueId condition = LowerCondition(*expression.first, origin);
+			const BlockId branch_block = m_current;
 			const BlockId then_block = NewBlock("conditional.then", origin);
 			const BlockId else_block = NewBlock("conditional.else", origin);
 			const BlockId merge_block = NewBlock("conditional.merge", origin);
-			TerminateBranch(condition, then_block, else_block, origin, true);
+			TerminateBranch(
+				condition,
+				then_block,
+				else_block,
+				origin,
+				!m_in_ensures_body && !m_in_old
+			);
 
 			SetCurrent(then_block);
 			const ValueId then_value = LowerExpression(*expression.second, origin);
@@ -2749,7 +2852,12 @@ namespace Rhenium
 				{then_end, then_value},
 				{else_end, else_value},
 			};
-			return EmitPhi(TypeFor(expression), origin, inputs, 2);
+			const ValueId phi = EmitPhi(TypeFor(expression), origin, inputs, 2);
+			if (InRange(phi, m_function.values.size())
+			    && InRange(m_function.values[phi.value].definition, m_function.instructions.size()))
+				m_function.instructions[m_function.values[phi.value].definition.value].sub_block =
+					branch_block;
+			return phi;
 		}
 
 		void FunctionBuilder::AddCallEffects(
@@ -2904,6 +3012,31 @@ namespace Rhenium
 						m_function.instructions[check.value].immediate = 1;
 					}
 				}
+			}
+
+			if (declaration->is_spec)
+			{
+				const InstructionId call = Emit(
+					VerificationOperation::SpecCall,
+					TypeFor(expression),
+					origin,
+					arguments.data(),
+					arguments.size()
+				);
+				m_function.instructions[call.value].callee = FunctionFor(declaration);
+				return m_function.instructions[call.value].result;
+			}
+			if (declaration->is_lemma)
+			{
+				const InstructionId call = Emit(
+					VerificationOperation::LemmaCall,
+					VerificationTypeId::Invalid(),
+					origin,
+					arguments.data(),
+					arguments.size()
+				);
+				m_function.instructions[call.value].callee = FunctionFor(declaration);
+				return ValueId::Invalid();
 			}
 
 			const InstructionId call = Emit(
@@ -3132,24 +3265,6 @@ namespace Rhenium
 								m_function.instructions[instruction.value].immediate =
 									call_info->interval.lower;
 							return m_function.instructions[instruction.value].result;
-						}
-						if (expression.first && expression.first->kind == Expr::Kind::Name
-						    && IsSpecificationFunction(expression.first->text))
-						{
-							std::array<ValueId, 3> arguments{};
-							const std::size_t count = std::min(
-								expression.arguments.size(),
-								arguments.size()
-							);
-							for (std::size_t index = 0; index < count; ++index)
-								arguments[index] = LowerExpression(*expression.arguments[index], origin);
-							return EmitValue(
-								VerificationOperation::BinomialFits,
-								TypeFor(expression),
-								origin,
-								arguments.data(),
-								count
-							);
 						}
 						if (expression.first && expression.first->kind == Expr::Kind::Name
 						    && IsHostedIOFunction(expression.first->text))
@@ -3403,6 +3518,59 @@ namespace Rhenium
 						m_in_old             = saved_old;
 						return value;
 					}
+				case Expr::Kind::Forall:
+					{
+						if (!expression.first || !expression.second || !expression.third)
+							return ValueId::Invalid();
+						const ValueId lo = LowerExpression(*expression.first, origin);
+						const ValueId hi = LowerExpression(*expression.second, origin);
+						Type          var_type = Type::Error();
+						if (const ExpressionInfo* lo_info = m_model.Get(expression.first.get()))
+							var_type = lo_info->type;
+						else if (const ExpressionInfo* hi_info = m_model.Get(expression.second.get()))
+							var_type = hi_info->type;
+						const SymbolId var_symbol = EnsureSymbol(
+							&expression,
+							expression.text,
+							var_type,
+							VerificationSymbolKind::Quantifier,
+							origin,
+							false
+						);
+						const PlaceId var_place =
+							InRange(var_symbol, m_function.symbols.size())
+								? m_function.symbols[var_symbol.value].place
+								: PlaceId::Invalid();
+						const BlockId saved_current = m_current;
+						const BlockId body_block    = NewBlock("forall.body", origin);
+						SetCurrent(body_block);
+						const ValueId body_cond = LowerExpression(*expression.third, origin);
+						if (HasCurrent())
+						{
+							Emit(
+								VerificationOperation::EnsuresClause,
+								VerificationTypeId::Invalid(),
+								origin,
+								&body_cond,
+								1
+							);
+							TerminateUnreachable(origin);
+						}
+						m_current = saved_current;
+						const ValueId       operands[2] = {lo, hi};
+						const InstructionId forall_inst = Emit(
+							VerificationOperation::Forall,
+							TypeFor(expression),
+							origin,
+							operands,
+							2
+						);
+						m_function.instructions[forall_inst.value].place     = var_place;
+						m_function.instructions[forall_inst.value].sub_block = body_block;
+						m_function.instructions[forall_inst.value].immediate =
+							expression.bool_value ? 1 : 0;
+						return m_function.instructions[forall_inst.value].result;
+					}
 				case Expr::Kind::CompoundLiteral:
 					{
 						const ExpressionInfo* info = m_model.Get(&expression);
@@ -3640,13 +3808,14 @@ namespace Rhenium
 					if (statement.expression)
 					{
 						const ValueId value = LowerExpression(*statement.expression, origin);
-						Emit(
-							VerificationOperation::Discard,
-							VerificationTypeId::Invalid(),
-							origin,
-							&value,
-							1
-						);
+						if (value)
+							Emit(
+								VerificationOperation::Discard,
+								VerificationTypeId::Invalid(),
+								origin,
+								&value,
+								1
+							);
 					}
 					break;
 				case Stmt::Kind::Assignment:
@@ -3861,17 +4030,17 @@ namespace Rhenium
 						const BlockId header = NewBlock("while.header", origin);
 						const BlockId body   = NewBlock("while.body", origin);
 						const BlockId exit   = NewBlock("while.exit", origin);
-						if (statement.invariant)
-							EmitInvariant(
-								*statement.invariant,
+						if (!statement.invariants.empty())
+							EmitInvariants(
+								statement.invariants,
 								VerificationInvariantRole::Entry,
 								origin
 							);
 						TerminateJump(header, VerificationEdgeKind::Normal, origin);
 						SetCurrent(header);
-						if (statement.invariant)
-							EmitInvariant(
-								*statement.invariant,
+						if (!statement.invariants.empty())
+							EmitInvariants(
+								statement.invariants,
 								VerificationInvariantRole::Assume,
 								origin
 							);
@@ -3885,7 +4054,7 @@ namespace Rhenium
 							LoopTargets{
 								exit,
 								header,
-								statement.invariant.get(),
+								&statement.invariants,
 								statement.decreases.get(),
 								dec_place,
 								true,
@@ -3899,9 +4068,9 @@ namespace Rhenium
 						{
 							if (statement.decreases && dec_place)
 								EmitDecreasesCheck(*statement.decreases, dec_place, origin);
-							if (statement.invariant)
-								EmitInvariant(
-									*statement.invariant,
+							if (!statement.invariants.empty())
+								EmitInvariants(
+									statement.invariants,
 									VerificationInvariantRole::BackEdge,
 									origin
 								);
@@ -4012,17 +4181,17 @@ namespace Rhenium
 						const BlockId body      = NewBlock("for.body", origin);
 						const BlockId iteration = NewBlock("for.iteration", origin);
 						const BlockId exit      = NewBlock("for.exit", origin);
-						if (statement.invariant)
-							EmitInvariant(
-								*statement.invariant,
+						if (!statement.invariants.empty())
+							EmitInvariants(
+								statement.invariants,
 								VerificationInvariantRole::Entry,
 								origin
 							);
 						TerminateJump(header, VerificationEdgeKind::Normal, origin);
 						SetCurrent(header);
-						if (statement.invariant)
-							EmitInvariant(
-								*statement.invariant,
+						if (!statement.invariants.empty())
+							EmitInvariants(
+								statement.invariants,
 								VerificationInvariantRole::Assume,
 								origin
 							);
@@ -4044,7 +4213,7 @@ namespace Rhenium
 							LoopTargets{
 								exit,
 								iteration,
-								statement.invariant.get(),
+								&statement.invariants,
 								statement.decreases.get(),
 								dec_place,
 								false,
@@ -4063,9 +4232,9 @@ namespace Rhenium
 						{
 							if (statement.decreases && dec_place)
 								EmitDecreasesCheck(*statement.decreases, dec_place, origin);
-							if (statement.invariant)
-								EmitInvariant(
-									*statement.invariant,
+							if (!statement.invariants.empty())
+								EmitInvariants(
+									statement.invariants,
 									VerificationInvariantRole::BackEdge,
 									origin
 								);
@@ -4382,9 +4551,9 @@ namespace Rhenium
 									origin
 								);
 							if (m_loops.back().check_invariant_on_continue
-							    && m_loops.back().invariant)
-								EmitInvariant(
-									*m_loops.back().invariant,
+							    && m_loops.back().invariants && !m_loops.back().invariants->empty())
+								EmitInvariants(
+									*m_loops.back().invariants,
 									VerificationInvariantRole::ContinueEdge,
 									origin
 								);
@@ -5115,42 +5284,40 @@ namespace Rhenium
 						instruction.origin,
 						"termination check must have one or two operands"
 					);
-				if (instruction.operation == VerificationOperation::BinomialFits)
+				if (instruction.sub_block
+				    && !InRange(instruction.sub_block, function.blocks.size()))
+					issue(instruction.origin, "instruction has an invalid sub-block ID");
+				if (instruction.operation == VerificationOperation::SpecCall)
 				{
-					if (instruction.operand_count != 3)
-						issue(instruction.origin, "binomial-fit specification must have three operands");
-					if (!OriginHasKind(module, instruction.origin, OriginKind::Contract))
-						issue(instruction.origin, "binomial-fit operation occurs outside a contract");
-					const VerificationType* result_type = InRange(instruction.type, module.types.size())
-					                                    ? &module.types[instruction.type.value]
-					                                    : nullptr;
-					VerificationTypeId argument_type;
-					bool valid_arguments = instruction.operand_count == 3
-					                    && instruction.first_operand <= function.operands.size()
-					                    && instruction.operand_count
-					                           <= function.operands.size() - instruction.first_operand;
-					for (std::uint32_t index = 0; valid_arguments && index < 3; ++index)
-					{
-						const ValueId value = function.operands[instruction.first_operand + index];
-						if (!InRange(value, function.values.size()))
-						{
-							valid_arguments = false;
-							break;
-						}
-						const VerificationTypeId type = function.values[value.value].type;
-						if (index == 0)
-							argument_type = type;
-						else
-							valid_arguments = type == argument_type;
-					}
-					const VerificationType* argument = InRange(argument_type, module.types.size())
-					                                 ? &module.types[argument_type.value]
-					                                 : nullptr;
-					if (!result_type || result_type->kind != VerificationTypeKind::Bool
-					    || !valid_arguments || !argument
-					    || argument->kind != VerificationTypeKind::Integer
-					    || argument->is_signed || argument->bit_width > 64)
-						issue(instruction.origin, "binomial-fit specification has invalid types");
+					if (!instruction.callee
+					    || !InRange(instruction.callee, module.functions.size())
+					    || !module.functions[instruction.callee.value].is_spec)
+						issue(instruction.origin, "spec call must target a declared spec function");
+				}
+				if (instruction.operation == VerificationOperation::LemmaCall)
+				{
+					if (!instruction.callee
+					    || !InRange(instruction.callee, module.functions.size())
+					    || !module.functions[instruction.callee.value].is_lemma)
+						issue(instruction.origin, "lemma call must target a declared lemma");
+					if (instruction.result)
+						issue(instruction.origin, "lemma call unexpectedly produces an SSA value");
+				}
+				if (instruction.operation == VerificationOperation::Forall)
+				{
+					if (instruction.operand_count != 2)
+						issue(instruction.origin, "forall specification must have two bound operands");
+					if (!instruction.place || !InRange(instruction.place, function.places.size()))
+						issue(instruction.origin, "forall specification has no valid quantifier place");
+					if (!instruction.sub_block
+					    || !InRange(instruction.sub_block, function.blocks.size()))
+						issue(instruction.origin, "forall specification has no valid body block");
+					const VerificationType* result_type =
+						InRange(instruction.type, module.types.size())
+							? &module.types[instruction.type.value]
+							: nullptr;
+					if (!result_type || result_type->kind != VerificationTypeKind::Bool)
+						issue(instruction.origin, "forall specification must have bool type");
 				}
 				if (IsCheckedOperation(instruction.operation) && instruction.in_wrapping)
 					issue(instruction.origin, "checked arithmetic operation is marked as wrapping");
@@ -5218,6 +5385,10 @@ namespace Rhenium
 		for (const VerificationFunction& function: module.functions)
 		{
 			output << "function @" << module.String(function.name) << " f" << function.id.value;
+			if (function.is_spec)
+				output << " spec";
+			else if (function.is_lemma)
+				output << " lemma";
 			if (function.is_extern)
 			{
 				output << " extern\n";
@@ -5259,6 +5430,10 @@ namespace Rhenium
 						       << instruction.immediate;
 					if (instruction.place)
 						output << " place" << instruction.place.value;
+					if (instruction.operation == VerificationOperation::Forall
+					    && instruction.sub_block)
+						output << " body=b" << instruction.sub_block.value
+						       << (instruction.immediate != 0 ? " [inclusive]" : " [exclusive]");
 					if (instruction.callee)
 						output << " @" << module.String(module.functions[instruction.callee.value].name);
 					else if (instruction.member)

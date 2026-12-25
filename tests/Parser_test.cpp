@@ -166,7 +166,7 @@ finish:
 		EXPECT_EQ(body.statements[2]->operation, "+=");
 		EXPECT_NE(body.statements[3]->else_branch, nullptr);
 		EXPECT_EQ(body.statements[3]->else_branch->kind, Stmt::Kind::If);
-		EXPECT_NE(body.statements[4]->invariant, nullptr);
+		EXPECT_FALSE(body.statements[4]->invariants.empty());
 		EXPECT_EQ(body.statements[6]->name, "finish");
 		EXPECT_EQ(body.statements[7]->name, "finish");
 		EXPECT_EQ(body.statements[8]->patterns.size(), 2u);

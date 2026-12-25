@@ -13,29 +13,6 @@ namespace Rhenium
 		EPrint,
 	};
 
-	enum class SpecificationFunction
-	{
-		None,
-		BinomialFits,
-	};
-
-	struct SpecificationDescriptor
-	{
-		SpecificationFunction function;
-		std::string_view       name;
-		std::string_view       signature;
-		std::string_view       documentation;
-	};
-
-	inline constexpr SpecificationDescriptor kSpecificationFunctions[] = {
-		{
-			SpecificationFunction::BinomialFits,
-			"binomial_fits",
-			"bool binomial_fits(uN row, uN column, uN limit)",
-			"Compile-time predicate that the mathematical binomial coefficient is at most limit.",
-		},
-	};
-
 	struct HostedIODescriptor
 	{
 		HostedIOFunction function;
@@ -110,27 +87,6 @@ namespace Rhenium
 		return ClassifyHostedIOFunction(name) != HostedIOFunction::None;
 	}
 
-	inline SpecificationFunction ClassifySpecificationFunction(std::string_view name)
-	{
-		for (const SpecificationDescriptor& descriptor: kSpecificationFunctions)
-			if (descriptor.name == name)
-				return descriptor.function;
-		return SpecificationFunction::None;
-	}
-
-	inline const SpecificationDescriptor* FindSpecificationFunction(std::string_view name)
-	{
-		for (const SpecificationDescriptor& descriptor: kSpecificationFunctions)
-			if (descriptor.name == name)
-				return &descriptor;
-		return nullptr;
-	}
-
-	inline bool IsSpecificationFunction(std::string_view name)
-	{
-		return ClassifySpecificationFunction(name) != SpecificationFunction::None;
-	}
-
 	inline bool IsHostedIOReservedName(std::string_view name)
 	{
 		return IsHostedIOFunction(name) || name == "write";
@@ -138,8 +94,7 @@ namespace Rhenium
 
 	inline bool IsRuntimeReservedName(std::string_view name)
 	{
-		return IsHostedIOReservedName(name) || IsSpecificationFunction(name)
-		    || name == "calloc" || name == "free"
+		return IsHostedIOReservedName(name) || name == "calloc" || name == "free"
 		    || name == "abort";
 	}
 

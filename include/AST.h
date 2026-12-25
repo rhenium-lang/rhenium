@@ -61,6 +61,7 @@ namespace Rhenium
 			Sizeof,
 			Alignof,
 			Old,
+			Forall,
 			CompoundLiteral,
 		};
 
@@ -133,7 +134,7 @@ namespace Rhenium
 		std::unique_ptr<Expr>              array_extent;
 		std::unique_ptr<Expr>              expression;
 		std::unique_ptr<Expr>              condition;
-		std::unique_ptr<Expr>              invariant;
+		std::vector<std::unique_ptr<Expr>> invariants;
 		std::unique_ptr<Expr>              decreases;
 		std::unique_ptr<Stmt>              initializer;
 		std::unique_ptr<Stmt>              iteration;
@@ -186,6 +187,8 @@ namespace Rhenium
 		bool                               has_reads      = false;
 		bool                               is_inline      = false;
 		bool                               is_extern      = false;
+		bool                               is_spec        = false;
+		bool                               is_lemma       = false;
 	};
 
 	struct EnumCase

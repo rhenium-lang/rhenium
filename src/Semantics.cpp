@@ -1697,9 +1697,10 @@ namespace Rhenium
 					continue;
 				}
 				FunctionSymbol symbol;
-				symbol.declaration = &function;
-				symbol.name        = function.name;
-				symbol.return_type = ResolveType(function.return_type);
+				symbol.declaration   = &function;
+				symbol.name          = function.name;
+				symbol.return_type   = ResolveType(function.return_type);
+				symbol.result_symbol = &function.return_type;
 				if (symbol.return_type.kind == Type::Kind::Array)
 					AddError(
 						function.return_type.span,
@@ -2452,6 +2453,46 @@ namespace Rhenium
 		}
 	}
 
+	void TypeChecker::ValidateOldSubtree(const Expr* expression)
+	{
+		if (!expression)
+			return;
+		if (expression->kind == Expr::Kind::Name)
+		{
+			const ExpressionInfo* info = m_model.Get(expression);
+			if (info && info->symbol && m_current_function)
+			{
+				if (info->symbol == m_current_function->result_symbol)
+				{
+					AddError(
+						expression->span,
+						"`old(...)` cannot reference `result`",
+						"`result` is the function return value, not an entry value"
+					);
+					return;
+				}
+				const auto scope_it = m_var_decl_scope.find(info->symbol);
+				if (scope_it != m_var_decl_scope.end() && scope_it->second > 1)
+				{
+					AddError(
+						expression->span,
+						"`old(...)` cannot reference local variable `" + expression->text + "`",
+						"`old(...)` may only reference function parameters and global constants"
+					);
+					return;
+				}
+			}
+			return;
+		}
+		ValidateOldSubtree(expression->first.get());
+		ValidateOldSubtree(expression->second.get());
+		ValidateOldSubtree(expression->third.get());
+		for (const auto& argument: expression->arguments)
+			ValidateOldSubtree(argument.get());
+		for (const auto& item: expression->initializers)
+			ValidateOldSubtree(item.value.get());
+	}
+
 	void TypeChecker::CheckStructInvariants(const Module& module)
 	{
 		for (const auto& declaration: module.declarations)
@@ -2547,6 +2588,9 @@ namespace Rhenium
 		m_defer_depth             = 0;
 		m_defer_scope_depth       = 0;
 		m_defer_loop_depth        = 0;
+		m_ensures_depth           = 0;
+		m_assert_depth            = 0;
+		m_old_depth               = 0;
 		m_linear_terminated       = false;
 		m_checking_assignment_lhs = false;
 		ValidateJumps(function);
@@ -2601,6 +2645,39 @@ namespace Rhenium
 					"got " + condition.type.ToString()
 				);
 			}
+		}
+		if (!function.ensures.empty())
+		{
+			PushScope();
+			if (m_current_function->return_type.kind != Type::Kind::Void
+			    && !m_current_function->return_type.IsError())
+				m_scopes.back().emplace(
+					"result",
+					Variable{
+						m_current_function->return_type,
+						m_current_function->result_symbol,
+						false,
+						1
+					}
+				);
+			++m_contract_depth;
+			++m_ensures_depth;
+			const Type bool_type = Type::Bool();
+			for (const auto& ensure: function.ensures)
+			{
+				if (!ensure)
+					continue;
+				ExpressionInfo condition = CheckExpression(*ensure, &bool_type);
+				if (condition.type != Type::Bool() && !condition.type.IsError())
+					AddError(
+						ensure->span,
+						"`ensures` expression must have type bool",
+						"got " + condition.type.ToString()
+					);
+			}
+			--m_ensures_depth;
+			--m_contract_depth;
+			PopScope();
 		}
 		if (function.body)
 		{
@@ -3832,6 +3909,23 @@ namespace Rhenium
 					m_linear_terminated = prev_term;
 				}
 				break;
+			case Stmt::Kind::Assert:
+				if (statement.condition)
+				{
+					++m_contract_depth;
+					++m_assert_depth;
+					const Type     bool_type = Type::Bool();
+					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
+					--m_assert_depth;
+					--m_contract_depth;
+					if (condition.type != Type::Bool() && !condition.type.IsError())
+						AddError(
+							statement.condition->span,
+							"`assert` expression must have type bool",
+							"got " + condition.type.ToString()
+						);
+				}
+				break;
 		}
 	}
 
@@ -3987,6 +4081,16 @@ namespace Rhenium
 								result.signed_constant = initializer->signed_constant;
 							}
 						}
+						break;
+					}
+					if (m_ensures_depth > 0 && expression.text == "result" && m_current_function
+					    && m_current_function->return_type.kind == Type::Kind::Void)
+					{
+						AddError(
+							expression.span,
+							"`result` is not available in `ensures` of a `void` function"
+						);
+						result.type = Type::Error();
 						break;
 					}
 					AddError(expression.span, "unknown name `" + expression.text + "`");
@@ -4533,6 +4637,32 @@ namespace Rhenium
 					}
 					result.type     = Type::Integer(64, false, "usize");
 					result.interval = Interval::Exact(is_sizeof ? layout->size : layout->align);
+					break;
+				}
+			case Expr::Kind::Old:
+				{
+					if (m_ensures_depth == 0 && m_assert_depth == 0)
+						AddError(
+							expression.span,
+							"`old(...)` may only be used inside `ensures` or `assert`"
+						);
+					if (m_old_depth > 0)
+						AddError(
+							expression.span,
+							"nested `old(...)` expressions are not allowed"
+						);
+					if (!expression.first)
+					{
+						result.type = Type::Error();
+						break;
+					}
+					++m_old_depth;
+					ExpressionInfo inner = CheckExpression(*expression.first, expected);
+					--m_old_depth;
+					ValidateOldSubtree(expression.first.get());
+					result.type            = inner.type;
+					result.interval        = inner.interval;
+					result.signed_constant = inner.signed_constant;
 					break;
 				}
 			case Expr::Kind::CompoundLiteral:
@@ -6291,6 +6421,7 @@ namespace Rhenium
 					if (!item.value || !ValidateGlobalConstant(*item.value, initialized_globals))
 						return false;
 				return true;
+			case Expr::Kind::Old:
 			case Expr::Kind::Range:
 				AddError(
 					expression.span,

@@ -1445,4 +1445,85 @@ void bad_defer() {
 		EXPECT_TRUE(HasMessage(bad_defer_and_types, "nested `defer` statements are not allowed"));
 		EXPECT_TRUE(HasMessage(bad_defer_and_types, "arrays cannot hold linear `consume` types"));
 	}
+
+	TEST(RheniumTypeChecker, ValidatesEnsuresResultOldAndAssertContracts)
+	{
+		Checked ok = TypeCheck(R"rhn(
+u32 inc(u32 x)
+requires x < u32.max
+ensures result == x + 1
+{
+    u32 result = x + 1;
+    assert result == old(x) + 1;
+    return result;
+}
+
+void bump(out u32 x)
+requires x < u32.max
+ensures x == old(x) + 1
+{
+    x = x + 1;
+    assert x == old(x) + 1;
+}
+
+extern u32 ext_len(const u8[] s)
+ensures result <= u32.max;
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.model.diagnostics));
+
+		Checked void_result = TypeCheck(R"rhn(
+void bad()
+ensures result == 0
+{}
+)rhn");
+		EXPECT_TRUE(HasMessage(void_result, "`result`"));
+
+		Checked bad_old = TypeCheck(R"rhn(
+u32 in_requires(u32 x)
+requires old(x) > 0
+{
+    return x;
+}
+
+u32 in_runtime(u32 x) {
+    return old(x);
+}
+
+u32 nested_old(u32 x)
+ensures result == old(old(x))
+{
+    return x;
+}
+
+u32 old_of_result(u32 x)
+ensures old(result) == x
+{
+    return x;
+}
+
+void old_of_local(u32 x) {
+    u32 local = x;
+    assert old(local) == x;
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(bad_old, "`old(...)` may only be used inside `ensures` or `assert`")
+		);
+		EXPECT_TRUE(HasMessage(bad_old, "nested `old(...)`"));
+		EXPECT_TRUE(HasMessage(bad_old, "`old(...)` cannot reference `result`"));
+		EXPECT_TRUE(HasMessage(bad_old, "cannot reference local variable"));
+
+		Checked bad_types = TypeCheck(R"rhn(
+void impure(out u32 x) { x = 1; }
+u32 f(u32 x)
+ensures x + 1
+{
+    assert x;
+    return x;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad_types, "`ensures` expression must have type bool"));
+		EXPECT_TRUE(HasMessage(bad_types, "`assert` expression must have type bool"));
+	}
 }  // namespace

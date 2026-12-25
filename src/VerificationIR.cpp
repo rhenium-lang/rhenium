@@ -153,6 +153,9 @@ namespace Rhenium
 				case VerificationOperation::Invalid:
 				case VerificationOperation::Store:
 				case VerificationOperation::Assume:
+				case VerificationOperation::Assert:
+				case VerificationOperation::EnsuresCheck:
+				case VerificationOperation::EnsuresClause:
 				case VerificationOperation::LoopInvariant:
 				case VerificationOperation::StructInvariant:
 				case VerificationOperation::Discard: return false;
@@ -264,6 +267,10 @@ namespace Rhenium
 				case VerificationOperation::Call: return "call";
 				case VerificationOperation::Phi: return "phi";
 				case VerificationOperation::Assume: return "assume";
+				case VerificationOperation::Assert: return "assert";
+				case VerificationOperation::EnsuresCheck: return "ensures.check";
+				case VerificationOperation::ReturnResult: return "return.result";
+				case VerificationOperation::EnsuresClause: return "ensures.clause";
 				case VerificationOperation::LoopInvariant: return "loop.invariant";
 				case VerificationOperation::RangeHasNext: return "range.has_next";
 				case VerificationOperation::RangeElement: return "range.element";
@@ -547,6 +554,10 @@ namespace Rhenium
 				RegionId      region
 			);
 			void      RegisterParameters();
+			bool      FunctionUsesOldOrEnsures() const;
+			void      RegisterEntrySnapshots();
+			void      EmitEnsuresChecks(ValueId return_value, OriginId origin);
+			void      EmitEnsuresContractBlock();
 			void      RegisterLabels(const Stmt* statement);
 			void      LowerStatement(const Stmt& statement, OriginId parent);
 			ValueId   LowerExpression(const Expr& expression, OriginId parent);
@@ -578,10 +589,14 @@ namespace Rhenium
 			RegionId                       m_unknown_region;
 			FlatMap<const void*, SymbolId>                m_symbols;
 			FlatMap<std::uint64_t, PlaceId>               m_field_places;
+			FlatMap<std::uint32_t, PlaceId>               m_entry_snapshots;
 			FlatMap<const Stmt*, BlockId>                 m_labels;
 			std::vector<std::pair<const void*, ValueId>>  m_invariant_bindings;
 			std::vector<DeferScope>                       m_defer_scopes;
 			LoopStack                                     m_loops;
+			bool                                          m_in_old          = false;
+			bool                                          m_in_ensures_body = false;
+			ValueId                                       m_ensures_result_value;
 		};
 
 		class ModuleBuilder
@@ -1227,6 +1242,7 @@ namespace Rhenium
 					type_id,
 					origin,
 					place,
+					PlaceId::Invalid(),
 					kind,
 					is_mutable,
 					noalias,
@@ -1433,12 +1449,29 @@ namespace Rhenium
 
 		PlaceId FunctionBuilder::PlaceForExpression(const Expr& expression, OriginId origin)
 		{
+			if (expression.kind == Expr::Kind::Old && expression.first)
+			{
+				const bool saved_old = m_in_old;
+				m_in_old             = true;
+				const PlaceId result = PlaceForExpression(*expression.first, origin);
+				m_in_old             = saved_old;
+				return result;
+			}
 			if (expression.kind == Expr::Kind::Name)
 			{
 				const SymbolId symbol = SymbolForExpression(expression, origin);
-				return InRange(symbol, m_function.symbols.size())
-				         ? m_function.symbols[symbol.value].place
-				         : PlaceId::Invalid();
+				if (!InRange(symbol, m_function.symbols.size()))
+					return PlaceId::Invalid();
+				const PlaceId base = m_function.symbols[symbol.value].place;
+				const bool    use_snapshot =
+					m_in_old
+					|| (m_in_ensures_body
+					    && m_function.symbols[symbol.value].kind == VerificationSymbolKind::Parameter
+					    && !m_function.symbols[symbol.value].out);
+				if (use_snapshot)
+					if (const PlaceId* snap = m_entry_snapshots.Find(base.value))
+						return *snap;
+				return base;
 			}
 			if (expression.kind == Expr::Kind::Member && expression.first)
 			{
@@ -1578,6 +1611,182 @@ namespace Rhenium
 						);
 				}
 			}
+		}
+
+		bool FunctionBuilder::FunctionUsesOldOrEnsures() const
+		{
+			if (!m_declaration)
+				return false;
+			if (!m_declaration->ensures.empty())
+				return true;
+			auto expr_has_old = [](const auto& self, const Expr* expr) -> bool
+			{
+				if (!expr)
+					return false;
+				if (expr->kind == Expr::Kind::Old)
+					return true;
+				if (self(self, expr->first.get()) || self(self, expr->second.get())
+				    || self(self, expr->third.get()))
+					return true;
+				for (const auto& arg: expr->arguments)
+					if (self(self, arg.get()))
+						return true;
+				for (const auto& item: expr->initializers)
+					if (self(self, item.value.get()))
+						return true;
+				return false;
+			};
+			auto stmt_has_old = [&](const auto& self, const Stmt* stmt) -> bool
+			{
+				if (!stmt)
+					return false;
+				if (expr_has_old(expr_has_old, stmt->expression.get())
+				    || expr_has_old(expr_has_old, stmt->condition.get())
+				    || expr_has_old(expr_has_old, stmt->invariant.get())
+				    || expr_has_old(expr_has_old, stmt->array_extent.get()))
+					return true;
+				for (const auto& child: stmt->statements)
+					if (self(self, child.get()))
+						return true;
+				for (const auto& arm: stmt->arms)
+					if (self(self, arm.get()))
+						return true;
+				return self(self, stmt->initializer.get()) || self(self, stmt->iteration.get())
+				    || self(self, stmt->then_branch.get()) || self(self, stmt->else_branch.get());
+			};
+			return stmt_has_old(stmt_has_old, m_declaration->body.get());
+		}
+
+		void FunctionBuilder::RegisterEntrySnapshots()
+		{
+			if (!m_declaration)
+				return;
+			const auto found = m_model.functions.find(m_declaration->name);
+			if (found == m_model.functions.end())
+				return;
+			const FunctionSymbol& function = found->second;
+			for (std::size_t index = 0; index < function.parameters.size(); ++index)
+			{
+				const ParameterSymbol& parameter     = function.parameters[index];
+				const Parameter&       ast_parameter = m_declaration->parameters[index];
+				const SymbolId*        orig_sym      = m_symbols.Find(parameter.symbol);
+				if (!orig_sym || !InRange(*orig_sym, m_function.symbols.size()))
+					continue;
+				const PlaceId  orig_place = m_function.symbols[orig_sym->value].place;
+				const OriginId origin =
+					NewOrigin(ast_parameter.span, OriginKind::Synthesized, m_function_origin);
+				const std::string snap_name = "$old." + parameter.name;
+				const SymbolId    snap_sym  = EnsureSymbol(
+                    nullptr,
+                    snap_name,
+                    parameter.type,
+                    VerificationSymbolKind::EntrySnapshot,
+                    origin,
+                    false
+                );
+				m_function.symbols[snap_sym.value].snapshot_of = orig_place;
+				const PlaceId snap_place                       = m_function.symbols[snap_sym.value].place;
+				m_entry_snapshots.Insert(orig_place.value, snap_place);
+				if (parameter.type.kind == Type::Kind::Struct
+				    || parameter.type.kind == Type::Kind::Union)
+				{
+					CopyAggregatePlace(parameter.type, snap_place, orig_place, origin);
+				}
+				const InstructionId load =
+					Emit(VerificationOperation::Load, TypeFor(parameter.type), origin);
+				m_function.instructions[load.value].place = orig_place;
+				if (InRange(orig_place, m_function.places.size()))
+					m_function.instructions[load.value].region =
+						m_function.places[orig_place.value].region;
+				const ValueId       loaded = m_function.instructions[load.value].result;
+				const InstructionId store  = Emit(
+                    VerificationOperation::Store,
+                    VerificationTypeId::Invalid(),
+                    origin,
+                    &loaded,
+                    1
+                );
+				m_function.instructions[store.value].place = snap_place;
+				m_function.instructions[store.value].region =
+					m_function.places[snap_place.value].region;
+				AddEffect(
+					store,
+					VerificationEffect{
+						VerificationEffectKind::WritePlace,
+						snap_place,
+						m_function.instructions[store.value].region,
+					}
+				);
+			}
+		}
+
+		void FunctionBuilder::EmitEnsuresChecks(ValueId return_value, OriginId origin)
+		{
+			if (!m_declaration || m_declaration->ensures.empty() || !HasCurrent())
+				return;
+			const ValueId saved_result = m_ensures_result_value;
+			const bool    saved_body   = m_in_ensures_body;
+			m_ensures_result_value     = return_value;
+			m_in_ensures_body          = true;
+			for (const auto& ensure: m_declaration->ensures)
+			{
+				const OriginId check_origin =
+					NewOrigin(ensure->span, OriginKind::Contract, origin);
+				const ValueId condition = LowerExpression(*ensure, check_origin);
+				if (HasCurrent())
+					Emit(
+						VerificationOperation::EnsuresCheck,
+						VerificationTypeId::Invalid(),
+						check_origin,
+						&condition,
+						1
+					);
+			}
+			m_in_ensures_body      = saved_body;
+			m_ensures_result_value = saved_result;
+		}
+
+		void FunctionBuilder::EmitEnsuresContractBlock()
+		{
+			if (!m_declaration || m_declaration->ensures.empty())
+				return;
+			const auto symbol = m_model.functions.find(m_declaration->name);
+			if (symbol == m_model.functions.end())
+				return;
+			const BlockId saved_current = m_current;
+			const ValueId saved_result  = m_ensures_result_value;
+			const bool    saved_body    = m_in_ensures_body;
+			const BlockId contract_block = NewBlock("ensures.contract", m_function_origin);
+			m_function.ensures_block     = contract_block;
+			SetCurrent(contract_block);
+			m_in_ensures_body = false;
+			if (symbol->second.return_type.kind != Type::Kind::Void)
+				m_ensures_result_value = EmitValue(
+					VerificationOperation::ReturnResult,
+					m_function.return_type,
+					m_function_origin
+				);
+			else
+				m_ensures_result_value = ValueId::Invalid();
+			for (const auto& ensure: m_declaration->ensures)
+			{
+				const OriginId clause_origin =
+					NewOrigin(ensure->span, OriginKind::Contract, m_function_origin);
+				const ValueId condition = LowerExpression(*ensure, clause_origin);
+				if (HasCurrent())
+					Emit(
+						VerificationOperation::EnsuresClause,
+						VerificationTypeId::Invalid(),
+						clause_origin,
+						&condition,
+						1
+					);
+			}
+			if (HasCurrent())
+				TerminateUnreachable(m_function_origin);
+			m_in_ensures_body      = saved_body;
+			m_ensures_result_value = saved_result;
+			m_current              = saved_current;
 		}
 
 		void FunctionBuilder::EmitStructInvariantsForValues(
@@ -2580,6 +2789,10 @@ namespace Rhenium
 				case Expr::Kind::Name:
 					{
 						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->symbol && m_declaration
+						    && info->symbol == &m_declaration->return_type
+						    && m_ensures_result_value)
+							return m_ensures_result_value;
 						if (info && info->symbol)
 						{
 							for (auto it = m_invariant_bindings.rbegin();
@@ -2949,6 +3162,16 @@ namespace Rhenium
 							m_function.instructions[instruction.value].immediate =
 								info->interval.lower;
 						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::Old:
+					{
+						if (!expression.first)
+							return ValueId::Invalid();
+						const bool saved_old = m_in_old;
+						m_in_old             = true;
+						const ValueId value  = LowerExpression(*expression.first, origin);
+						m_in_old             = saved_old;
+						return value;
 					}
 				case Expr::Kind::CompoundLiteral:
 					{
@@ -3377,7 +3600,10 @@ namespace Rhenium
 							                     : ValueId::Invalid();
 						EmitDefersToDepth(0, origin);
 						if (HasCurrent())
+						{
+							EmitEnsuresChecks(ret_val, origin);
 							TerminateReturn(ret_val, origin);
+						}
 						break;
 					}
 				case Stmt::Kind::If:
@@ -3933,6 +4159,22 @@ namespace Rhenium
 							DeferEntry{statement.then_branch.get(), statement.span.begin.offset}
 						);
 					break;
+				case Stmt::Kind::Assert:
+					if (statement.condition)
+					{
+						const OriginId assert_origin =
+							NewOrigin(statement.condition->span, OriginKind::Contract, origin);
+						const ValueId condition = LowerExpression(*statement.condition, assert_origin);
+						if (HasCurrent())
+							Emit(
+								VerificationOperation::Assert,
+								VerificationTypeId::Invalid(),
+								assert_origin,
+								&condition,
+								1
+							);
+					}
+					break;
 			}
 		}
 
@@ -3987,6 +4229,8 @@ namespace Rhenium
 					1
 				);
 			}
+			if (FunctionUsesOldOrEnsures())
+				RegisterEntrySnapshots();
 			if (m_declaration->body)
 				LowerStatement(*m_declaration->body, m_function_origin);
 			if (HasCurrent())
@@ -3994,9 +4238,17 @@ namespace Rhenium
 				if (!m_declaration->body)
 					TerminateUnreachable(m_function_origin);
 				else if (symbol->second.return_type.kind == Type::Kind::Void)
+				{
+					EmitEnsuresChecks(ValueId::Invalid(), m_function_origin);
 					TerminateReturn(ValueId::Invalid(), m_function_origin);
+				}
 				else
 					TerminateUnreachable(m_function_origin);
+			}
+			if (!m_declaration->ensures.empty())
+			{
+				m_function.has_explicit_ensures = true;
+				EmitEnsuresContractBlock();
 			}
 		}
 
@@ -4104,6 +4356,8 @@ namespace Rhenium
 				issue(function.origin, "defined function has no valid entry block");
 				continue;
 			}
+			if (function.ensures_block && !InRange(function.ensures_block, function.blocks.size()))
+				issue(function.origin, "function has an invalid ensures contract block");
 
 			for (std::size_t symbol_index = 0; symbol_index < function.symbols.size(); ++symbol_index)
 			{
@@ -4582,6 +4836,14 @@ namespace Rhenium
 				if (instruction.operation == VerificationOperation::SubSlice
 				    && instruction.operand_count != 3)
 					issue(instruction.origin, "subslice instruction must have three operands");
+				if ((instruction.operation == VerificationOperation::Assert
+				     || instruction.operation == VerificationOperation::EnsuresCheck
+				     || instruction.operation == VerificationOperation::EnsuresClause)
+				    && instruction.operand_count != 1)
+					issue(
+						instruction.origin,
+						"assert/ensures instruction must have one condition operand"
+					);
 				if (instruction.operation == VerificationOperation::BinomialFits)
 				{
 					if (instruction.operand_count != 3)

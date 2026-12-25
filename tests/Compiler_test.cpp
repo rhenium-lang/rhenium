@@ -1407,4 +1407,73 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesEnsuresOldAndAssertWithZeroRuntimeCode)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass4a_contracts.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+void bump(out u32 x)
+requires x < u32.max
+ensures x == old(x) + 1
+{
+    x = x + 1;
+    assert x == old(x) + 1;
+}
+
+isize binary_search(const u8[] values, u8 needle)
+requires values.len <= usize(isize.max)
+ensures result >= -1
+ensures result < isize(values.len)
+ensures result < 0 || values[usize(result)] == needle
+{
+    usize low = 0;
+    usize high = values.len;
+    while (low < high)
+    invariant low <= high && high <= values.len
+    {
+        const usize mid = low + (high - low) / 2;
+        const u8 current = values[mid];
+        if (current == needle) {
+            return isize(mid);
+        }
+        if (current < needle) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return -1;
+}
+
+i32 main() {
+    u32 counter = 41;
+    bump(counter);
+    assert counter == 42;
+    const u8[5] sorted = { 2, 5, 9, 14, 27 };
+    const isize hit = binary_search(sorted, 14);
+    const isize miss = binary_search(sorted, 15);
+    if (hit < 0 || miss >= 0) {
+        return 1;
+    }
+    const u8 found = sorted[usize(hit)];
+    assert found == 14;
+    return i32(found - 14) + i32(counter - 42);
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(result.llvm_ir.find("assert"), std::string::npos);
+		EXPECT_EQ(result.llvm_ir.find("ensures"), std::string::npos);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

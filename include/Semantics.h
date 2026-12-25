@@ -128,6 +128,7 @@ namespace Rhenium
 		std::string                  name;
 		Type                         return_type;
 		std::vector<ParameterSymbol> parameters;
+		const void*                  result_symbol   = nullptr;
 		bool                         is_extern       = false;
 		ExportLinkage                export_linkage  = ExportLinkage::None;
 		ContractPurity               contract_purity = ContractPurity::Unknown;
@@ -287,6 +288,7 @@ namespace Rhenium
 		ExpressionInfo CheckMember(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckCompoundLiteral(const Expr& expression, const Type* expected);
 		void           CheckStructInvariants(const Module& module);
+		void           ValidateOldSubtree(const Expr* expression);
 		bool           TypeContainsInvariants(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
 		bool           TypeContainsConsume(const Type& type) const;
@@ -383,6 +385,9 @@ namespace Rhenium
 		std::uint32_t                                          m_loop_depth       = 0;
 		std::uint32_t                                          m_wrapping_depth   = 0;
 		std::uint32_t                                          m_contract_depth   = 0;
+		std::uint32_t                                          m_ensures_depth    = 0;
+		std::uint32_t                                          m_assert_depth     = 0;
+		std::uint32_t                                          m_old_depth        = 0;
 		std::uint32_t                                          m_defer_depth      = 0;
 		std::uint32_t                                          m_defer_scope_depth = 0;
 		std::uint32_t                                          m_defer_loop_depth  = 0;

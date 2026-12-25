@@ -431,4 +431,24 @@ void run(){Handle h={.fd=1};defer close_h(h);defer{u32 x=h.fd;}}
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsEnsuresOldAndAssertIdempotently)
+	{
+		const std::string source = R"rhn(
+void bump(out u32 x)requires x<u32.max ensures x==old(x)+1{x=x+1;assert x==old(x)+1;}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(
+			formatted.find(
+				"void bump(out u32 x)\nrequires x < u32.max\nensures x == old(x) + 1\n{\n"
+			),
+			std::string::npos
+		);
+		EXPECT_NE(formatted.find("assert x == old(x) + 1;"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

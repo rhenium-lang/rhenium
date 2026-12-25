@@ -21,6 +21,8 @@ namespace Rhenium
 		SubSliceInBounds,
 		RawPointerSafety,
 		RequiresClause,
+		EnsuresClause,
+		Assert,
 		LoopInvariant,
 		StructInvariant,
 		PossibleCondition,

@@ -60,6 +60,7 @@ namespace Rhenium
 			Lut,
 			Sizeof,
 			Alignof,
+			Old,
 			CompoundLiteral,
 		};
 
@@ -119,6 +120,7 @@ namespace Rhenium
 			Label,
 			Wrapping,
 			Defer,
+			Assert,
 		};
 
 		Kind                               kind = Kind::Block;
@@ -173,6 +175,7 @@ namespace Rhenium
 		TypeSyntax                         return_type;
 		std::vector<Parameter>             parameters;
 		std::vector<std::unique_ptr<Expr>> contracts;
+		std::vector<std::unique_ptr<Expr>> ensures;
 		std::unique_ptr<Stmt>              body;
 		ExportLinkage                      export_linkage = ExportLinkage::None;
 		bool                               is_inline      = false;

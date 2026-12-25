@@ -1778,6 +1778,7 @@ namespace Rhenium
 								}
 							);
 						break;
+					case Stmt::Kind::Assert: break;
 				}
 			}
 
@@ -2408,6 +2409,7 @@ namespace Rhenium
 							false
 						);
 						break;
+					case Expr::Kind::Old: break;
 					case Expr::Kind::CompoundLiteral:
 						return EmitCompoundLiteral(expression, result.type);
 				}

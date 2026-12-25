@@ -1832,4 +1832,122 @@ void bad(u8[] log) {
 			HasProofMessage(bad_defer_oob.proof, "cannot establish that this index is in bounds")
 		);
 	}
+
+	TEST(RheniumVerificationProver, ProvesEnsuresOldAssertAndOpaqueModularCalls)
+	{
+		ProvedSource ok = Prove(R"rhn(
+u32 inc_mutating_param(u32 a)
+requires a < u32.max
+ensures result == a + 1
+{
+    a = a + 1;
+    return a;
+}
+
+void bump(out u32 x)
+requires x < u32.max
+ensures x == old(x) + 1
+{
+    x = x + 1;
+}
+
+void bump_twice(out u32 x)
+requires x <= u32.max - 2
+ensures x == old(x) + 2
+{
+    bump(x);
+    assert x == old(x) + 1;
+    bump(x);
+}
+
+isize binary_search(const u8[] values, u8 needle)
+requires values.len <= usize(isize.max)
+ensures result >= -1
+ensures result < isize(values.len)
+ensures result < 0 || values[usize(result)] == needle
+{
+    usize low = 0;
+    usize high = values.len;
+    while (low < high)
+    invariant low <= high && high <= values.len
+    {
+        const usize mid = low + (high - low) / 2;
+        const u8 current = values[mid];
+        if (current == needle) {
+            return isize(mid);
+        }
+        if (current < needle) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return -1;
+}
+
+u8 find_or_zero(const u8[] arr, u8 target)
+requires arr.len <= usize(isize.max)
+{
+    u32 x = 10;
+    bump_twice(x);
+    assert x == 12;
+    const u32 y = inc_mutating_param(x);
+    assert y == 13;
+
+    const isize idx = binary_search(arr, target);
+    if (idx >= 0) {
+        const u8 found = arr[usize(idx)];
+        assert found == target;
+        return found;
+    }
+    return 0;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource bad_ensures = Prove(R"rhn(
+u32 broken_ensures(bool flag)
+ensures result > 0
+{
+    if (flag) {
+        return 1;
+    }
+    return 0;
+}
+)rhn");
+		EXPECT_FALSE(bad_ensures.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_ensures.proof, "cannot establish `ensures` postcondition")
+		);
+
+		ProvedSource bad_assert = Prove(R"rhn(
+void broken_assert(u32 x) {
+    assert x > 0;
+}
+)rhn");
+		EXPECT_FALSE(bad_assert.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_assert.proof, "cannot establish `assert` condition"));
+
+		// Opacity check: when a callee declares `ensures`, callers may only rely on
+		// the declared contract, not unstated details of the callee's body.
+		ProvedSource opaque_check = Prove(R"rhn(
+u32 returns_five()
+ensures result >= 1
+{
+    return 5;
+}
+
+void caller() {
+    const u32 v = returns_five();
+    assert v >= 1;
+    assert v == 5;
+}
+)rhn");
+		EXPECT_FALSE(opaque_check.proof.complete);
+		EXPECT_TRUE(HasProofMessage(opaque_check.proof, "cannot establish `assert` condition"));
+	}
 }  // namespace

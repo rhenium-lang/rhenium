@@ -455,12 +455,20 @@ namespace Rhenium
 		}
 		Expect(TokenKind::RightParen, "expected `)` after function parameters");
 		bool extern_terminator_consumed = false;
-		while (Match(TokenKind::KwRequires))
+		while (Check(TokenKind::KwRequires) || Check(TokenKind::KwEnsures))
 		{
+			const bool is_ensures = Match(TokenKind::KwEnsures);
+			if (!is_ensures)
+				Advance();
 			StructLiteralGuard guard(m_allow_struct_literal, false);
-			function->contracts.push_back(ParseExpression());
+			std::unique_ptr<Expr> clause = ParseExpression();
+			if (is_ensures)
+				function->ensures.push_back(std::move(clause));
+			else
+				function->contracts.push_back(std::move(clause));
 			const bool semicolon = Match(TokenKind::Semicolon);
-			if (is_extern && semicolon && !Check(TokenKind::KwRequires))
+			if (is_extern && semicolon && !Check(TokenKind::KwRequires)
+			    && !Check(TokenKind::KwEnsures))
 			{
 				extern_terminator_consumed = true;
 				break;
@@ -720,6 +728,8 @@ namespace Rhenium
 			return ParseWrappingStatement();
 		if (Match(TokenKind::KwDefer))
 			return ParseDeferStatement();
+		if (Match(TokenKind::KwAssert))
+			return ParseAssertStatement();
 		if (Match(TokenKind::KwBreak))
 		{
 			auto statement           = std::make_unique<Stmt>(Stmt::Kind::Break);
@@ -1002,6 +1012,16 @@ namespace Rhenium
 		return result;
 	}
 
+	std::unique_ptr<Stmt> Parser::ParseAssertStatement()
+	{
+		const SourceSpan begin = Previous().span;
+		auto             result = std::make_unique<Stmt>(Stmt::Kind::Assert);
+		result->condition       = ParseExpression();
+		std::optional<Token> end = Expect(TokenKind::Semicolon, "expected `;` after `assert`");
+		result->span = SourceSpan::Join(begin, end ? end->span : Previous().span);
+		return result;
+	}
+
 	std::unique_ptr<Stmt> Parser::ParseExpressionOrAssignmentStatement()
 	{
 		auto statement = ParseExpressionOrAssignmentClause(true);
@@ -1227,6 +1247,17 @@ namespace Rhenium
 			auto             explicit_type =
 				std::make_unique<TypeSyntax>(ParseType(false, nullptr));
 			return ParseCompoundLiteral(begin, std::move(explicit_type));
+		}
+		if (Match(TokenKind::KwOld))
+		{
+			const Token op         = Previous();
+			auto        expression = std::make_unique<Expr>(Expr::Kind::Old, op.span);
+			expression->text       = op.text;
+			Expect(TokenKind::LeftParen, "expected `(` after `old`");
+			expression->first = ParseExpression();
+			std::optional<Token> close = Expect(TokenKind::RightParen, "expected `)` after `old`");
+			expression->span = SourceSpan::Join(op.span, close ? close->span : Previous().span);
+			return expression;
 		}
 		if (Match(TokenKind::KwSizeof) || Match(TokenKind::KwAlignof))
 		{

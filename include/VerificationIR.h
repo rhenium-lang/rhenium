@@ -118,6 +118,7 @@ namespace Rhenium
 		Local,
 		RangeVariable,
 		Global,
+		EntrySnapshot,
 	};
 
 	struct VerificationSymbol
@@ -126,6 +127,7 @@ namespace Rhenium
 		VerificationTypeId   type;
 		OriginId             origin;
 		PlaceId              place;
+		PlaceId              snapshot_of;
 		VerificationSymbolKind kind = VerificationSymbolKind::Local;
 		bool                    is_mutable = false;
 		bool                    noalias    = false;
@@ -247,6 +249,10 @@ namespace Rhenium
 		Call,
 		Phi,
 		Assume,
+		Assert,
+		EnsuresCheck,
+		ReturnResult,
+		EnsuresClause,
 		LoopInvariant,
 		RangeHasNext,
 		RangeElement,
@@ -383,6 +389,7 @@ namespace Rhenium
 		VerificationTypeId     return_type;
 		OriginId               origin;
 		BlockId                entry;
+		BlockId                ensures_block;
 		std::vector<VerificationSymbol>      symbols;
 		std::vector<VerificationPlace>       places;
 		std::vector<VerificationRegion>      regions;
@@ -397,6 +404,7 @@ namespace Rhenium
 		bool                                  is_export = false;
 		bool                                  is_global_initializer = false;
 		bool                                  is_contract_pure = false;
+		bool                                  has_explicit_ensures = false;
 	};
 
 	struct VerificationModule

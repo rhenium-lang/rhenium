@@ -33,7 +33,10 @@ namespace Rhenium
 				case TokenKind::KwConsume:
 				case TokenKind::KwDefer:
 				case TokenKind::KwRequires:
+				case TokenKind::KwEnsures:
 				case TokenKind::KwInvariant:
+				case TokenKind::KwAssert:
+				case TokenKind::KwOld:
 				case TokenKind::KwIf:
 				case TokenKind::KwElse:
 				case TokenKind::KwWhile:
@@ -367,6 +370,8 @@ namespace Rhenium
 				{
 					for (const auto& contract: declaration->function->contracts)
 						CollectExpressionInlineBraces(source, contract.get(), braces);
+					for (const auto& ensure: declaration->function->ensures)
+						CollectExpressionInlineBraces(source, ensure.get(), braces);
 					CollectStatementInlineBraces(source, declaration->function->body.get(), braces);
 				}
 				if (declaration->global)
@@ -430,6 +435,8 @@ namespace Rhenium
 						spans.push_back(parameter.type.span);
 					for (const auto& contract: declaration->function->contracts)
 						CollectExpressionTypeSpans(contract.get(), spans);
+					for (const auto& ensure: declaration->function->ensures)
+						CollectExpressionTypeSpans(ensure.get(), spans);
 					CollectStatementTypeSpans(declaration->function->body.get(), spans);
 				}
 				if (declaration->global)
@@ -646,7 +653,8 @@ namespace Rhenium
 					ConsumeFunctionBody(module, function_body_declaration, token.span.begin.offset);
 				const bool separate_function_body =
 					function_body
-					&& (previous_parenthesis_wrapped || !function_body->contracts.empty());
+					&& (previous_parenthesis_wrapped || !function_body->contracts.empty()
+					    || !function_body->ensures.empty());
 				if (separate_function_body && !writer.LineStart())
 					writer.NewLine();
 				else
@@ -778,7 +786,7 @@ namespace Rhenium
 				previous = token.kind;
 				continue;
 			}
-			if (token.kind == TokenKind::KwRequires)
+			if (token.kind == TokenKind::KwRequires || token.kind == TokenKind::KwEnsures)
 			{
 				if (!writer.LineStart())
 					writer.NewLine();

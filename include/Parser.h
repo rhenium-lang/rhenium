@@ -71,6 +71,7 @@ namespace Rhenium
 		std::unique_ptr<Stmt> ParseWrappingStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentClause(bool allow_label);
+		bool                  IsVariableDeclarationStart() const;
 		bool                  IsCForClause() const;
 
 		std::unique_ptr<Expr> ParseExpression();

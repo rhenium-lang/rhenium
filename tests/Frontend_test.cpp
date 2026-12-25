@@ -21,7 +21,7 @@ requires left <= usize.max - right
 }
 
 export i32 main() {
-    var usize value = 1usize;
+    usize value = 1usize;
     value += 2usize;
     if (value != 3usize) {
         return 1i32;

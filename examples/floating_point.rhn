@@ -24,7 +24,7 @@ i32 main() {
     const float64 boiling = celsius_to_fahrenheit(100.0);
     const float64 converted_count = float64(7u32) / 2.0;
     const float16 doubled_half = double_half(1.5);
-    var float128 quad_value = 0.0;
+    float128 quad_value = 0.0;
     assign_quad(quad_value);
     const float128 squared_quad = square_quad(quad_value);
     const float64 infinity = 1.0 / 0.0;

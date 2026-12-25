@@ -92,7 +92,7 @@ Important rules:
 - Postfix type constructors apply left to right: `u8*[64]` is an array of 64
   byte pointers, while `u8[64]*` is a pointer to a 64-byte array.
 - `T[]` is a pointer-and-length view. It does not own or allocate storage.
-- `var T[count] values;` is a runtime-sized automatic owner: its call-free
+- `T[count] values;` is a runtime-sized automatic owner: its call-free
   unsigned extent is proved, captured once, heap-backed today, and released on
   every scope exit without using a dynamic stack allocation.
 - `noalias` is a caller contract proved from argument origins at every

@@ -29,8 +29,8 @@ requires source.len <= 3 * (usize.max / 4)
 requires destination.len >= encoded_len(source.len)
 requires destination.len <= usize.max - 3
 {
-    var usize source_pos = 0;
-    var usize destination_pos = 0;
+    usize source_pos = 0;
+    usize destination_pos = 0;
     while (source_pos < source.len && source_pos + 2 < source.len) {
         const u8 a = source[source_pos + 0];
         const u8 b = source[source_pos + 1];
@@ -51,8 +51,8 @@ requires destination.len <= usize.max - 3
         const u8 a = source[source_pos];
         const u6 i0 = u6((a & 0xfc) >> 2);
         const u6 i1 = u6((a & 0x03) << 4);
-        var u8 second = alphabet[i1];
-        var u8 third = b'=';
+        u8 second = alphabet[i1];
+        u8 third = b'=';
         if (source_pos + 1 < source.len) {
             const u8 b = source[source_pos + 1];
             const u6 i2 = u6((b & 0x0f) << 2);
@@ -75,8 +75,8 @@ requires source.len <= usize.max - 3
 requires destination.len >= decoded_capacity(source.len)
 requires destination.len <= usize.max - 3
 {
-    var usize source_pos = 0;
-    var usize destination_pos = 0;
+    usize source_pos = 0;
+    usize destination_pos = 0;
     destination_len = 0;
     if (source.len % 4 != 0) {
         return .invalid_padding;
@@ -144,8 +144,8 @@ bool bytes_equal(const u8[] left, const u8[] right) {
     if (left.len != right.len) {
         return false;
     }
-    var usize left_index = 0;
-    var usize right_index = 0;
+    usize left_index = 0;
+    usize right_index = 0;
     while (left_index < left.len && right_index < right.len) {
         if (left[left_index] != right[right_index]) {
             return false;
@@ -159,36 +159,36 @@ bool bytes_equal(const u8[] left, const u8[] right) {
 bool test_one_byte_tail() {
     const u8[1] plain = b"M";
     const u8[4] expected = b"TQ==";
-    var u8[4] encoded;
-    var u8[3] decoded;
+    u8[4] encoded;
+    u8[3] decoded;
     if (encode(plain, encoded) != 4 || !bytes_equal(encoded, expected)) {
         return false;
     }
-    var usize decoded_len = 0;
+    usize decoded_len = 0;
     return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 1 && decoded[0] == b'M';
 }
 
 bool test_two_byte_tail() {
     const u8[2] plain = b"Ma";
     const u8[4] expected = b"TWE=";
-    var u8[4] encoded;
-    var u8[3] decoded;
+    u8[4] encoded;
+    u8[3] decoded;
     if (encode(plain, encoded) != 4 || !bytes_equal(encoded, expected)) {
         return false;
     }
-    var usize decoded_len = 0;
+    usize decoded_len = 0;
     return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 2 && decoded[0] == b'M' && decoded[1] == b'a';
 }
 
 bool test_full_group_and_tail() {
     const u8[4] plain = b"Many";
     const u8[8] expected = b"TWFueQ==";
-    var u8[8] encoded;
-    var u8[6] decoded;
+    u8[8] encoded;
+    u8[6] decoded;
     if (encode(plain, encoded) != 8 || !bytes_equal(encoded, expected)) {
         return false;
     }
-    var usize decoded_len = 0;
+    usize decoded_len = 0;
     return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 4 && decoded[0] == b'M' && decoded[1] == b'a' && decoded[2] == b'n' && decoded[3] == b'y';
 }
 
@@ -198,8 +198,8 @@ bool test_invalid_input() {
     const u8[8] early_padding = b"TQ==TQ==";
     const u8[4] noncanonical_tail = b"TR==";
     const u8[3] incomplete_quantum = b"TQ=";
-    var u8[6] decoded;
-    var usize decoded_len = 0;
+    u8[6] decoded;
+    usize decoded_len = 0;
     return decode(invalid_byte, decoded, decoded_len) == DecodeError.invalid_byte && decode(
         invalid_padding,
         decoded,
@@ -214,12 +214,12 @@ bool test_invalid_input() {
 const u8[27] plain = b"Rhenium contracts + LLVM!!!";
 const u8[36] expected = b"Umhlbml1bSBjb250cmFjdHMgKyBMTFZNISEh";
 i32 main() {
-    var u8[36] encoded;
-    var u8[27] decoded;
+    u8[36] encoded;
+    u8[27] decoded;
     if (encode(plain, encoded) != expected.len || !bytes_equal(encoded, expected)) {
         return 1;
     }
-    var usize decoded_len = 0;
+    usize decoded_len = 0;
     if (decode(encoded, decoded, decoded_len) != DecodeError.none) {
         return 2;
     }

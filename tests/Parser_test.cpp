@@ -59,7 +59,7 @@ namespace
 		for (const std::string source: {
 				 "i32 main(u8[] values) { return values[0..1].len; }",
 				 "i32 main() { return call((1 + 2), 3 ? 4 : 5); }",
-				 "i32 main() { var u8[count + 1] values; return 0; }",
+				 "i32 main() { u8[count + 1] values; return 0; }",
 				 "i32 main() { return lut(default = 0) { 1..3 => 5; }; }",
 			 })
 		{
@@ -107,7 +107,7 @@ u32 ideal() { return 400; }
 		const std::string source = R"rhn(enum Mode: u8 { first, second }
 const Mode default_mode = .first;
 Mode select(Mode input) {
-    var Mode local = input;
+    Mode local = input;
     for (Mode item in default_mode) { local = item; }
     return local;
 }
@@ -136,7 +136,7 @@ Mode select(Mode input) {
 	{
 		Parsed parsed = Parse(R"rhn(extern void consume(u8 value);
 i32 all(const u8[] input) {
-    var usize index = 0usize;
+    usize index = 0usize;
     consume(input[index]);
     index += 1usize;
     if (true) { index = 0usize; } else if (false) { index = 1usize; } else { index = 2usize; }
@@ -177,7 +177,7 @@ finish:
 	{
 		Parsed parsed = Parse(R"rhn(void loops(const u8[] input) {
     for (u8 byte in input) { if (byte == 0u8) { continue; } }
-    for (var usize index = 0usize; index < input.len; index += 1usize) {
+    for (usize index = 0usize; index < input.len; index += 1usize) {
         if (input[index] == 0u8) { break; }
     }
     for (;;) { break; }
@@ -343,7 +343,7 @@ export c++ u32 namespaced_cpp(u32 value) { return value; }
 			"<<=",
 			">>=",
 		};
-		std::string source = "i32 update() { var i32 value = 1i32;";
+		std::string source = "i32 update() { i32 value = 1i32;";
 		for (const std::string& operation: operations)
 			source += " value " + operation + " 1i32;";
 		source        += " return value; }";
@@ -361,7 +361,7 @@ export c++ u32 namespaced_cpp(u32 value) { return value; }
 	TEST(RheniumParser, ParsesLexicalWrappingBlocks)
 	{
 		Parsed parsed = Parse(R"rhn(u8 increment(u8 input) {
-    var u8 value = input;
+    u8 value = input;
     wrapping {
         value += 1u8;
     }
@@ -418,9 +418,9 @@ i32 good() { return 0i32; }
 	{
 		Parsed parsed = Parse(R"rhn(
 void arrays() {
-    var u8[0x10] hexadecimal;
-    var u8[0b100] binary;
-    var u8[1_024] separated;
+    u8[0x10] hexadecimal;
+    u8[0b100] binary;
+    u8[1_024] separated;
 }
 )rhn");
 		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
@@ -435,7 +435,7 @@ void arrays() {
 	{
 		Parsed parsed = Parse(R"rhn(
 u32 allocate(u32 count) {
-    var u32[count + 1u32] values;
+    u32[count + 1u32] values;
     return values.len == usize(count + 1u32) ? count : 0u32;
 }
 )rhn");
@@ -464,7 +464,7 @@ u32 allocate(u32 count) {
 
 		Parsed inner = Parse(R"rhn(
 void bad(u32 count) {
-    var u32[count][4] values;
+    u32[count][4] values;
 }
 )rhn");
 		ASSERT_TRUE(HasErrors(inner.result.diagnostics));
@@ -472,5 +472,66 @@ void bad(u32 count) {
 			inner.result.diagnostics.front().message.find("outermost type suffix"),
 			std::string::npos
 		);
+	}
+
+	TEST(RheniumParser, PlacesBitwiseOperatorsAboveComparisons)
+	{
+		Parsed parsed = Parse("bool test(u32 a, u32 b) { return a & 0x0f == 0 && a | b != 0; }");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const Expr* expr =
+			parsed.result.module->declarations[0]->function->body->statements[0]->expression.get();
+		ASSERT_NE(expr, nullptr);
+		EXPECT_EQ(expr->text, "&&");
+		ASSERT_NE(expr->first, nullptr);
+		EXPECT_EQ(expr->first->text, "==");
+		ASSERT_NE(expr->first->first, nullptr);
+		EXPECT_EQ(expr->first->first->text, "&");
+		ASSERT_NE(expr->second, nullptr);
+		EXPECT_EQ(expr->second->text, "!=");
+		ASSERT_NE(expr->second->first, nullptr);
+		EXPECT_EQ(expr->second->first->text, "|");
+	}
+
+	TEST(RheniumParser, ParsesBareDeclarationsStatementIncrementDecrementAndSizeofAlignof)
+	{
+		Parsed parsed = Parse(R"rhn(
+usize demo(usize n) {
+    u32 x = 0;
+    const u32 limit = 10;
+    u32[4] fixed;
+    u8* ptr;
+    for (usize i = 0; i < n; i++) {
+        x++;
+        x--;
+    }
+    return sizeof(u32[4]) + alignof(const u8[]);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		const auto& statements = parsed.result.module->declarations[0]->function->body->statements;
+		ASSERT_EQ(statements.size(), 6u);
+		EXPECT_EQ(statements[0]->kind, Stmt::Kind::Variable);
+		EXPECT_FALSE(statements[0]->is_const);
+		EXPECT_EQ(statements[1]->kind, Stmt::Kind::Variable);
+		EXPECT_TRUE(statements[1]->is_const);
+		EXPECT_EQ(statements[2]->kind, Stmt::Kind::Variable);
+		EXPECT_EQ(statements[3]->kind, Stmt::Kind::Variable);
+		EXPECT_EQ(statements[3]->type.kind, TypeSyntax::Kind::Pointer);
+		ASSERT_EQ(statements[4]->kind, Stmt::Kind::CFor);
+		ASSERT_NE(statements[4]->iteration, nullptr);
+		EXPECT_EQ(statements[4]->iteration->kind, Stmt::Kind::Assignment);
+		EXPECT_EQ(statements[4]->iteration->operation, "++");
+
+		const Expr* ret = statements[5]->expression.get();
+		ASSERT_NE(ret, nullptr);
+		ASSERT_EQ(ret->kind, Expr::Kind::Binary);
+		EXPECT_EQ(ret->first->kind, Expr::Kind::Sizeof);
+		EXPECT_EQ(ret->second->kind, Expr::Kind::Alignof);
+
+		Parsed prefix_inc = Parse("void bad(u32 x) { ++x; }");
+		EXPECT_TRUE(HasErrors(prefix_inc.result.diagnostics));
+
+		Parsed subexpr_inc = Parse("u32 bad(u32 x) { return x++; }");
+		EXPECT_TRUE(HasErrors(subexpr_inc.result.diagnostics));
 	}
 }  // namespace

@@ -164,13 +164,10 @@ namespace Rhenium
 				if (Check(TokenKind::Identifier) && Current().text == "c")
 				{
 					Advance();
-					if (Match(TokenKind::Plus))
-					{
-						if (Match(TokenKind::Plus))
-							export_linkage = ExportLinkage::Cxx;
-						else
-							Error(Current(), "expected second `+` in `export c++`");
-					}
+					if (Match(TokenKind::PlusPlus))
+						export_linkage = ExportLinkage::Cxx;
+					else if (Match(TokenKind::Plus))
+						Error(Current(), "expected second `+` in `export c++`");
 				}
 				consumed_modifier = true;
 			}
@@ -518,11 +515,48 @@ namespace Rhenium
 		return block;
 	}
 
+	bool Parser::IsVariableDeclarationStart() const
+	{
+		if (!Check(TokenKind::Identifier))
+			return false;
+		Lexer lookahead = m_lexer;
+		Token token     = lookahead.Next();
+		for (;;)
+		{
+			if (token.kind == TokenKind::Star)
+			{
+				token = lookahead.Next();
+				continue;
+			}
+			if (token.kind == TokenKind::LeftBracket)
+			{
+				std::size_t depth = 1;
+				while (depth != 0)
+				{
+					token = lookahead.Next();
+					if (token.kind == TokenKind::End)
+						return false;
+					if (token.kind == TokenKind::LeftBracket)
+						++depth;
+					else if (token.kind == TokenKind::RightBracket)
+						--depth;
+				}
+				token = lookahead.Next();
+				continue;
+			}
+			break;
+		}
+		if (token.kind != TokenKind::Identifier)
+			return false;
+		const Token after_name = lookahead.Next();
+		return after_name.kind == TokenKind::Equal || after_name.kind == TokenKind::Semicolon;
+	}
+
 	std::unique_ptr<Stmt> Parser::ParseStatement()
 	{
 		if (Match(TokenKind::KwConst))
 			return ParseVariableStatement(true);
-		if (Match(TokenKind::KwVar))
+		if (IsVariableDeclarationStart())
 			return ParseVariableStatement(false);
 		if (Match(TokenKind::KwIf))
 			return ParseIfStatement();
@@ -566,12 +600,14 @@ namespace Rhenium
 		return ParseExpressionOrAssignmentStatement();
 	}
 
-	std::unique_ptr<Stmt> Parser::ParseVariableStatement(bool is_const)
+	std::unique_ptr<Stmt> Parser::ParseVariableStatement(bool leading_const)
 	{
-		const SourceSpan begin     = Previous().span;
+		const SourceSpan begin     = leading_const ? Previous().span : Current().span;
 		auto             statement = std::make_unique<Stmt>(Stmt::Kind::Variable);
-		statement->is_const        = is_const;
-		statement->type            = ParseType(false, &statement->array_extent);
+		statement->type            = ParseType(leading_const, &statement->array_extent);
+		const bool view_or_pointer = statement->type.kind == TypeSyntax::Kind::Slice
+		                          || statement->type.kind == TypeSyntax::Kind::Pointer;
+		statement->is_const        = leading_const && !view_or_pointer;
 		std::optional<Token> name  = Expect(TokenKind::Identifier, "expected variable name");
 		statement->name            = name ? name->text : "<error>";
 		statement->name_span       = name ? name->span : Current().span;
@@ -579,7 +615,7 @@ namespace Rhenium
 		{
 			statement->expression = ParseExpression();
 		}
-		else if (is_const)
+		else if (statement->is_const)
 		{
 			Error(Current(), "a `const` declaration requires an initializer");
 		}
@@ -700,7 +736,7 @@ namespace Rhenium
 		}
 		else if (Match(TokenKind::KwConst))
 			statement->initializer = ParseVariableStatement(true);
-		else if (Match(TokenKind::KwVar))
+		else if (IsVariableDeclarationStart())
 			statement->initializer = ParseVariableStatement(false);
 		else
 		{
@@ -819,6 +855,15 @@ namespace Rhenium
 			statement->span      = SourceSpan::Join(expression->span, Previous().span);
 			return statement;
 		}
+		if (Match(TokenKind::PlusPlus) || Match(TokenKind::MinusMinus))
+		{
+			const Token op       = Previous();
+			statement->kind      = Stmt::Kind::Assignment;
+			statement->operation = op.text;
+			statement->condition = std::move(expression);
+			statement->span      = SourceSpan::Join(statement->condition->span, op.span);
+			return statement;
+		}
 		if (IsAssignmentOperator(Current().kind))
 		{
 			statement->kind       = Stmt::Kind::Assignment;
@@ -888,6 +933,16 @@ namespace Rhenium
 
 	std::unique_ptr<Expr> Parser::ParseUnary()
 	{
+		if (Check(TokenKind::PlusPlus) || Check(TokenKind::MinusMinus))
+		{
+			const Token operation = Advance();
+			Error(
+				operation,
+				"increment and decrement operators are statements, not expressions",
+				"use postfix statement form `x++;` or `x--;`"
+			);
+			return ParseUnary();
+		}
 		if (Check(TokenKind::Plus) || Check(TokenKind::Minus) || Check(TokenKind::Bang)
 		    || Check(TokenKind::Tilde) || Check(TokenKind::Ampersand) || Check(TokenKind::Star))
 		{
@@ -982,6 +1037,25 @@ namespace Rhenium
 	{
 		if (Match(TokenKind::KwLut))
 			return ParseLutExpression();
+		if (Match(TokenKind::KwSizeof) || Match(TokenKind::KwAlignof))
+		{
+			const Token op         = Previous();
+			auto        expression = std::make_unique<Expr>(
+                op.kind == TokenKind::KwSizeof ? Expr::Kind::Sizeof : Expr::Kind::Alignof,
+                op.span
+            );
+			expression->text = op.text;
+			Expect(TokenKind::LeftParen, "expected `(` after `" + std::string(op.text) + "`");
+			const bool leading_const = Match(TokenKind::KwConst);
+			expression->type_operand =
+				std::make_unique<TypeSyntax>(ParseType(leading_const, nullptr));
+			std::optional<Token> close = Expect(
+				TokenKind::RightParen,
+				"expected `)` after type in `" + std::string(op.text) + "`"
+			);
+			expression->span = SourceSpan::Join(op.span, close ? close->span : Previous().span);
+			return expression;
+		}
 		const Token token = Current();
 		Expr::Kind  kind;
 		switch (token.kind)
@@ -1080,15 +1154,15 @@ namespace Rhenium
 		{
 			case TokenKind::OrOr: return 1;
 			case TokenKind::AndAnd: return 2;
-			case TokenKind::Pipe: return 3;
-			case TokenKind::Caret: return 4;
-			case TokenKind::Ampersand: return 5;
 			case TokenKind::EqualEqual:
-			case TokenKind::BangEqual: return 6;
+			case TokenKind::BangEqual: return 3;
 			case TokenKind::Less:
 			case TokenKind::LessEqual:
 			case TokenKind::Greater:
-			case TokenKind::GreaterEqual: return 7;
+			case TokenKind::GreaterEqual: return 4;
+			case TokenKind::Pipe: return 5;
+			case TokenKind::Caret: return 6;
+			case TokenKind::Ampersand: return 7;
 			case TokenKind::ShiftLeft:
 			case TokenKind::ShiftRight: return 8;
 			case TokenKind::Plus:

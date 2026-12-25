@@ -103,7 +103,7 @@ namespace
 		CompileResult result = Compiler().Compile(
 			R"rhn(
 i32 main() {
-    var i32 value = 1i32;
+    i32 value = 1i32;
     value += 2i32;
     return value;
 }
@@ -134,8 +134,8 @@ bool is_gregorian_leap_year(u32 year) {
 }
 
 i32 main() {
-    var u32 year = 2000;
-    var u32 total = (1 + 2) + (3 + 4);
+    u32 year = 2000;
+    u32 total = (1 + 2) + (3 + 4);
     return is_gregorian_leap_year(year) && total == 10 ? 0 : 1;
 }
 )rhn",
@@ -158,7 +158,7 @@ i32 main() {
 		CompileResult result = Compiler().Compile(
 			R"rhn(
 i32 main() {
-    var i32 value = 0i32;
+    i32 value = 0i32;
 again:
     wrapping {
         value += 1i32;
@@ -191,7 +191,7 @@ done:
 		CompileResult result = Compiler().Compile(
 			R"rhn(
 i32 main() {
-    var u32 value = 10u32;
+    u32 value = 10u32;
     wrapping {
         value += 6u32;
         value -= 1u32;
@@ -226,7 +226,7 @@ i32 main() {
 		CompileResult result = Compiler().Compile(
 			R"rhn(
 u8 wrap_once() {
-    var u8 value = 255u8;
+    u8 value = 255u8;
     wrapping {
         value += 1u8;
     }
@@ -234,7 +234,7 @@ u8 wrap_once() {
 }
 
 u8 wrap_signed_division() {
-    var i8 minimum = -127i8;
+    i8 minimum = -127i8;
     wrapping {
         minimum -= 1i8;
         return u8(minimum / -1i8);
@@ -260,7 +260,7 @@ i32 main() {
 		const CompileResult unopt  = Compiler().Compile(
             R"rhn(
 u8 wrap_once() {
-    var u8 value = 255u8;
+    u8 value = 255u8;
     wrapping {
         value += 1u8;
     }
@@ -268,7 +268,7 @@ u8 wrap_once() {
 }
 
 u8 wrap_signed_division() {
-    var i8 minimum = -127i8;
+    i8 minimum = -127i8;
     wrapping {
         minimum -= 1i8;
         return u8(minimum / -1i8);
@@ -371,7 +371,7 @@ i32 main() {
 const u8[3] values = b"\x01\x02\x03";
 
 i32 main() {
-    var u8 total = 0u8;
+    u8 total = 0u8;
     for (u8 value in values) {
         wrapping {
             total += value;
@@ -401,16 +401,16 @@ i32 main() {
 u8 c_for_storage(usize count)
 requires count > 0usize
 {
-    var bool once = true;
-    for (var u8[count] values; once; once = false) {
+    bool once = true;
+    for (u8[count] values; once; once = false) {
         values[0usize] = 7u8;
     }
     return 7u8;
 }
 
 i32 main() {
-    var u32 total = 0u32;
-    for (var u32 index = 0u32; index < 10u32; index += 1u32) {
+    u32 total = 0u32;
+    for (u32 index = 0u32; index < 10u32; index += 1u32) {
         if (index == 2u32) { continue; }
         if (index == 8u32) { break; }
         wrapping { total += index; }
@@ -466,7 +466,7 @@ u8 unchecked(const u8[] input, usize index) {
 		options.output_path  = output;
 		const std::string source = R"rhn(
 i32 main() {
-    var u8[4][64] matrix;
+    u8[4][64] matrix;
     matrix[63][3] = 7;
     return i32(matrix[63][3]);
 }
@@ -494,8 +494,8 @@ i32 main() {
 		const std::string source = R"rhn(
 i32 main() {
     const u8[3] original = b"abc";
-    var u8[3] copy = original;
-    var u8[3] assigned;
+    u8[3] copy = original;
+    u8[3] assigned;
     assigned = copy;
     assigned[1usize] = b'z';
     return i32(assigned[1usize]);
@@ -526,11 +526,11 @@ u8 cleanup_paths(usize count, u8 mode)
 requires count > 0usize
 {
     {
-        var u8[count] nested;
+        u8[count] nested;
         nested[0usize] = 1u8;
     }
     while (true) {
-        var u8[count] looped;
+        u8[count] looped;
         looped[0usize] = 2u8;
         if (mode == 1u8) {
             mode = 0u8;
@@ -540,7 +540,7 @@ requires count > 0usize
         break;
     }
 retry:
-    var u8[count] jumped;
+    u8[count] jumped;
     jumped[0usize] = 7u8;
     if (mode == 3u8) {
         mode = 0u8;
@@ -550,7 +550,7 @@ retry:
 }
 
 u8 all_zero(usize count) {
-    var u8[count] values;
+    u8[count] values;
     for (u8 value in values) {
         if (value != 0u8) { return 1u8; }
     }
@@ -588,7 +588,7 @@ u8 matrix_value(usize rows)
 requires rows > 0usize
 requires rows <= 4611686018427387903usize
 {
-    var u8[4][rows] matrix;
+    u8[4][rows] matrix;
     matrix[0usize][3usize] = 11u8;
     return matrix[0usize][3usize];
 }
@@ -632,8 +632,8 @@ u32 choose_value(u32 n, u32 k)
 requires k <= n
 requires n < u32.max
 {
-    var u32 selected = smaller(k, n - k);
-    var u32[n - k + 1u32] values;
+    u32 selected = smaller(k, n - k);
+    u32[n - k + 1u32] values;
     values[0u32] = 1u32;
     values[selected] = 7u32;
     return values[selected];
@@ -669,11 +669,11 @@ u32 coefficient(u32 count, u32 choice)
 requires choice <= count
 requires binomial_fits(count, choice, u32.max)
 {
-    var u32 selected = lower(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = lower(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = lower(row + 1, selected);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = lower(row + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -801,10 +801,10 @@ requires right != 0
 }
 
 i32 main() {
-    var i64[4] lhs;
-    var i64[4] rhs;
-    var i64[4] expected_q;
-    var i64[4] expected_r;
+    i64[4] lhs;
+    i64[4] rhs;
+    i64[4] expected_q;
+    i64[4] expected_r;
     lhs[0] = i64.min;
     rhs[0] = -1i64;
     expected_q[0] = i64.min;
@@ -821,7 +821,7 @@ i32 main() {
     rhs[3] = 7i64;
     expected_q[3] = -6i64;
     expected_r[3] = -1i64;
-    for (var usize i = 0; i < 4; i += 1) {
+    for (usize i = 0; i < 4; i += 1) {
         const i64 d = rhs[i];
         if (d == 0i64) {
             return 9;
@@ -914,7 +914,7 @@ requires b <= a
 }
 
 i32 main() {
-    var i8[3] samples;
+    i8[3] samples;
     samples[0] = g_min8;
     samples[1] = 0i8;
     samples[2] = 127i8;
@@ -922,12 +922,12 @@ i32 main() {
     if (classify_i8(samples[1]) != 0) { return 2; }
     if (classify_i8(samples[2]) != 127) { return 3; }
 
-    var i32[2] mins;
+    i32[2] mins;
     mins[0] = i32.min;
     mins[1] = g_next32;
     if (mins[0] != g_min32 || mins[1] != -2147483647) { return 4; }
 
-    var i64[2] big;
+    i64[2] big;
     big[0] = i64.min;
     big[1] = 100i64;
     if (big[0] != g_min64) { return 5; }
@@ -935,6 +935,80 @@ i32 main() {
     if (val < 30i64) { return 6; }
     if (div_pos(val, 4i64) != 25i64) { return 7; }
     if (sub_pos(val, 30i64) != 70i64) { return 8; }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
+
+	TEST(RheniumCompiler, CompilesLinksAndRunsPass3aSyntaxFeatures)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass3a_exec.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+const usize k_header_bytes = sizeof(u32[4]) + alignof(const u8[]);
+
+u32 count_even_bytes(const u8[] data)
+requires data.len <= 100
+{
+    usize count = 0;
+    for (usize i = 0; i < data.len; i++)
+    invariant count <= 100
+    {
+        if (data[i] & 1 == 0 && count < 100) {
+            count++;
+        }
+    }
+    return u32(count);
+}
+
+u32 drain_sum(u32 start)
+requires start <= 100
+{
+    u32 remaining = start;
+    u32 total = 0;
+    while (remaining > 0)
+    invariant remaining <= start && total <= 10000
+    {
+        remaining--;
+        if (total <= 9900) {
+            total += remaining;
+        }
+    }
+    return total;
+}
+
+i32 main() {
+    u8[6] values;
+    values[0] = 2;
+    values[1] = 3;
+    values[2] = 4;
+    values[3] = 5;
+    values[4] = 6;
+    values[5] = 7;
+    if (count_even_bytes(values) != 3) {
+        return 1;
+    }
+    if (drain_sum(5) != 10) {
+        return 2;
+    }
+    usize[3] metrics;
+    metrics[0] = k_header_bytes;
+    metrics[1] = sizeof(u128);
+    metrics[2] = alignof(u64);
+    if (metrics[0] != 24 || metrics[1] != 16 || metrics[2] != 8) {
+        return 3;
+    }
     return 0;
 }
 )rhn",

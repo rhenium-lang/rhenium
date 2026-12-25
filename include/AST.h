@@ -58,6 +58,8 @@ namespace Rhenium
 			Member,
 			Range,
 			Lut,
+			Sizeof,
+			Alignof,
 		};
 
 		Kind                               kind = Kind::Integer;
@@ -70,6 +72,7 @@ namespace Rhenium
 		std::unique_ptr<Expr>              first;
 		std::unique_ptr<Expr>              second;
 		std::unique_ptr<Expr>              third;
+		std::unique_ptr<TypeSyntax>        type_operand;
 		std::vector<std::unique_ptr<Expr>> arguments;
 
 		Expr() = default;

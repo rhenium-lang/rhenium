@@ -148,7 +148,7 @@ namespace
 	TEST(RheniumDiagnostic, UnderlinesAnUnprovedRuntimeAllocationExtent)
 	{
 		const std::string source = R"rhn(void allocate(usize count) {
-    var u64[count] values;
+    u64[count] values;
 }
 )rhn";
 		ParseResult       parsed = Parser(source).ParseModule();
@@ -161,9 +161,9 @@ namespace
 
 		EXPECT_EQ(
 			FormatDiagnostic(semantics.diagnostics.front(), "allocation.rhn", source),
-			R"diag(allocation.rhn:2:13: error[proof]: cannot establish that runtime array allocation size fits usize
- 2 |     var u64[count] values;
-   |             ^~~~~
+			R"diag(allocation.rhn:2:9: error[proof]: cannot establish that runtime array allocation size fits usize
+ 2 |     u64[count] values;
+   |         ^~~~~
    = note: bound the extent so extent * element storage size is at most usize.max)diag"
 		);
 	}

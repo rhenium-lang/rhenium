@@ -211,7 +211,7 @@ extern bool mutate(out usize value);
 u8 bad(const u8[] input)
 requires input.len > 0usize
 {
-    var usize position = 0usize;
+    usize position = 0usize;
     true && mutate(position);
     return input[position];
 }
@@ -235,7 +235,7 @@ extern void mutate(out usize value);
 u8 bad(const u8[] input)
 requires input.len > 0usize
 {
-    var usize position = 0usize;
+    usize position = 0usize;
     while (input[position] != 0u8) {
         mutate(position);
     }
@@ -475,7 +475,7 @@ region as a second defense behind type checking.
 
 ### Automatic storage and stack safety
 
-`var T[count] value;` promises automatic lexical lifetime, not a particular
+`T[count] value;` promises automatic lexical lifetime, not a particular
 storage segment. The implemented conservative lowering is heap-backed:
 
 1. prove the call-free unsigned extent expression and prove

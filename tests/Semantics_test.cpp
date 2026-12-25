@@ -107,7 +107,7 @@ void show_mutable(u8[] text) {
     print(text);
 }
 i32 main() {
-    var u8[5] mutable_text = b"hello";
+    u8[5] mutable_text = b"hello";
     show_mutable(mutable_text);
     print(text);
     eprint(b"error");
@@ -255,7 +255,7 @@ u6 sextet(u8 byte) {
 }
 
 i32 main() {
-    var u8 count = 1;
+    u8 count = 1;
     count += 2;
     return i32(count);
 }
@@ -349,7 +349,7 @@ requires value + 1usize > value;
 		CheckedSource bypassed = Check(R"rhn(
 extern bool replace(out u8 value);
 u8 increment_without_call() {
-    var u8 value = 0u8;
+    u8 value = 0u8;
     false && replace(value);
     return value + 1u8;
 }
@@ -360,7 +360,7 @@ u8 increment_without_call() {
 		CheckedSource short_circuit = Check(R"rhn(
 extern bool replace(out u8 value);
 u8 increment_after_call() {
-    var u8 value = 0u8;
+    u8 value = 0u8;
     true && replace(value);
     return value + 1u8;
 }
@@ -370,7 +370,7 @@ u8 increment_after_call() {
 		CheckedSource conditional = Check(R"rhn(
 extern u8 replace(out u8 value);
 u8 increment_after_call() {
-    var u8 value = 0u8;
+    u8 value = 0u8;
     true ? replace(value) : 0u8;
     return value + 1u8;
 }
@@ -380,7 +380,7 @@ u8 increment_after_call() {
 		CheckedSource loop_condition = Check(R"rhn(
 extern bool advance(out u8 value);
 u8 increment_after_loop() {
-    var u8 value = 0u8;
+    u8 value = 0u8;
     while (advance(value)) {
     }
     return value + 1u8;
@@ -393,7 +393,7 @@ u8 increment_after_loop() {
 	{
 		CheckedSource rejected = Check(R"rhn(
 u8 invalid_continue(bool take_edge) {
-    var u8 index = 0u8;
+    u8 index = 0u8;
     while (index < 2u8)
     invariant index < 2u8
     {
@@ -410,7 +410,7 @@ u8 invalid_continue(bool take_edge) {
 
 		CheckedSource accepted = Check(R"rhn(
 u8 valid_continue(bool take_edge) {
-    var u8 index = 0u8;
+    u8 index = 0u8;
     while (index < 2u8)
     invariant index < 2u8
     {
@@ -431,7 +431,7 @@ u8 valid_continue(bool take_edge) {
 	{
 		CheckedSource checked = Check(R"rhn(
 u8 modular(u16 input) {
-    var u8 value = 255u8;
+    u8 value = 255u8;
     wrapping {
         value += 1u8;
         value -= 2u8;
@@ -475,7 +475,7 @@ Mode modular() {
 	{
 		CheckedSource rejected = Check(R"rhn(
 u8 modular(u8 value, u8 divisor, u8 amount) {
-    var u8 result = value;
+    u8 result = value;
     wrapping {
         result /= divisor;
         result %= divisor;
@@ -638,7 +638,7 @@ i32 main() {
 		CheckedSource checked = Check(
 			R"rhn(
 i32 count(u8 limit) {
-    var u8 index = 1u8;
+    u8 index = 1u8;
     while (index < limit)
     invariant index == 0u8
     {
@@ -656,7 +656,7 @@ i32 count(u8 limit) {
 	{
 		CheckedSource checked = Check(R"rhn(
 void copy_bad(const u8[] source, u8[] destination) {
-    var usize index = 0;
+    usize index = 0;
     for (u8 byte in source) {
         destination[index] = byte;
         index += 1;
@@ -673,7 +673,7 @@ void copy_bad(const u8[] source, u8[] destination) {
 u8 scan_bad(const u8[] input)
 requires input.len > 0
 {
-    var usize index = 0;
+    usize index = 0;
     while (input[index] != 0u8) {
         index += 1;
     }
@@ -775,7 +775,7 @@ extern void change(out usize value);
 u8 scan_bad(const u8[] input)
 requires input.len > 0usize
 {
-    var usize index = 0usize;
+    usize index = 0usize;
     while (input[index] != 0u8) {
         change(index);
     }
@@ -792,7 +792,7 @@ requires input.len > 0usize
 const u8[1] data = b"x";
 
 u8 read_bad(bool jump) {
-    var usize index = 0usize;
+    usize index = 0usize;
     if (jump) {
         index = 1usize;
         goto access;
@@ -826,7 +826,7 @@ access:
 const u8[2] data = b"ok";
 
 u8 read(bool jump) {
-    var usize index = 0usize;
+    usize index = 0usize;
     if (jump) {
         index = 1usize;
         goto access;
@@ -846,7 +846,7 @@ access:
 const u8[2] data = b"ok";
 
 u8 read() {
-    var usize index = 0usize;
+    usize index = 0usize;
 again:
     if (index == 0usize) {
         index = 1usize;
@@ -862,7 +862,7 @@ again:
 const u8[4] data = b"safe";
 
 u8 read() {
-    var usize index = 0usize;
+    usize index = 0usize;
 again:
     if (index < 3usize) {
         index += 1usize;
@@ -878,8 +878,8 @@ again:
 const u8[1] data = b"x";
 
 u8 read_bad() {
-    var usize index = 0usize;
-    var bool repeat = true;
+    usize index = 0usize;
+    bool repeat = true;
 again:
     if (repeat) {
         index = 1usize;
@@ -901,7 +901,7 @@ u8 shadow(const u8[] input, usize index)
 requires index < input.len
 {
     {
-        var usize index = 0;
+        usize index = 0;
         index = 0;
     }
     return input[index];
@@ -915,8 +915,8 @@ requires index < input.len
 	{
 		CheckedSource checked = Check(R"rhn(
 void duplicate() {
-    var u8 value = 0u8;
-    var u8 value = 1u8;
+    u8 value = 0u8;
+    u8 value = 1u8;
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(checked.semantics, "duplicate local declaration `value`"));
@@ -931,7 +931,7 @@ extern void change(out usize value);
 u8 read_bad(const u8[] input)
 requires input.len > 0
 {
-    var usize index = 0;
+    usize index = 0;
     change(index);
     return input[index];
 }
@@ -944,7 +944,7 @@ requires input.len > 0
 	{
 		CheckedSource checked = Check(R"rhn(
 u32 divide_bad(u32 divisor) {
-    var u32 value = 8;
+    u32 value = 8;
     value /= divisor;
     return value;
 }
@@ -1095,7 +1095,7 @@ u32 n_choose_k_skeleton(u32 n, u32 k) {
         return 0u32;
     }
     k = min(k, n - k);
-    var u32[k] dp;
+    u32[k] dp;
     if (k == 0u32) {
         return 1u32;
     }
@@ -1115,7 +1115,7 @@ u8 first(usize count) {
     if (count == 0usize) {
         return 0u8;
     }
-    var u8[count] values;
+    u8[count] values;
     count = 0usize;
     values[0usize] = 9u8;
     return values[0usize];
@@ -1131,7 +1131,7 @@ u8 first(usize count) {
 u8 last_slot(u32 count)
 requires count < u32.max
 {
-    var u8[count + 1u32] values;
+    u8[count + 1u32] values;
     values[count] = 9u8;
     return values[count];
 }
@@ -1151,8 +1151,8 @@ u32 lower_of(u32 first, u32 second) {
 u32 choose_storage(u32 n, u32 k)
 requires k <= n
 {
-    var u32 selected = lower_of(k, n - k);
-    var u32[selected + 1u32] values;
+    u32 selected = lower_of(k, n - k);
+    u32[selected + 1u32] values;
     values[0u32] = 1u32;
     return values[selected];
 }
@@ -1173,11 +1173,11 @@ u32 lower_of(u32 first, u32 second) {
 u32 choose(u32 n, u32 k)
 requires k <= n
 {
-    var u32 selected = lower_of(k, n - k);
-    var u32[selected + 1u32] values;
+    u32 selected = lower_of(k, n - k);
+    u32[selected + 1u32] values;
     values[0u32] = 1u32;
-    for (var u32 row = 0u32; row < n; row += 1u32) {
-        var u32 column = lower_of(row + 1u32, selected);
+    for (u32 row = 0u32; row < n; row += 1u32) {
+        u32 column = lower_of(row + 1u32, selected);
         for (; column > 0u32; column -= 1u32) {
             wrapping { values[column] += values[column - 1u32]; }
         }
@@ -1194,7 +1194,7 @@ requires k <= n
 	{
 		CheckedSource checked = Check(R"rhn(
 void unproved_extent(u32 count) {
-    var u32[count + 1u32] values;
+    u32[count + 1u32] values;
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `+` does not overflow"));
@@ -1208,7 +1208,7 @@ void unproved_extent(u32 count) {
 	{
 		CheckedSource signed_extent = Check(R"rhn(
 void bad(i32 count) {
-    var u8[count] values;
+    u8[count] values;
 }
 )rhn");
 		EXPECT_TRUE(
@@ -1218,14 +1218,14 @@ void bad(i32 count) {
 		CheckedSource called_extent = Check(R"rhn(
 usize size() { return 4usize; }
 void bad() {
-    var u8[size()] values;
+    u8[size()] values;
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(called_extent.semantics, "extent must be call-free"));
 
 		CheckedSource unbounded_bytes = Check(R"rhn(
 void bad(usize count) {
-    var u64[count] values;
+    u64[count] values;
 }
 )rhn");
 		EXPECT_TRUE(
@@ -1237,7 +1237,7 @@ void bad(usize count) {
 void good(usize count)
 requires count <= 2305843009213693951usize
 {
-    var u64[count] values;
+    u64[count] values;
 }
 )rhn");
 		EXPECT_FALSE(HasErrors(bounded_bytes.semantics.diagnostics));
@@ -1248,8 +1248,8 @@ requires count <= 2305843009213693951usize
 	{
 		CheckedSource checked = Check(R"rhn(
 void bad(u32 count) {
-    var u8[count] left;
-    var u8[count] right;
+    u8[count] left;
+    u8[count] right;
     left = right;
 }
 )rhn");
@@ -1264,7 +1264,7 @@ void bad(u32 count) {
 	{
 		CheckedSource checked = Check(R"rhn(
 void bad(u32 count) {
-    var u8[count] values = 0u8;
+    u8[count] values = 0u8;
 }
 )rhn");
 		ASSERT_EQ(checked.semantics.diagnostics.size(), 1u);
@@ -1290,8 +1290,8 @@ requires k <= n
 requires n - k < u32.max - 1
 requires k < u32.max - 1
 {
-    var u32 selected = smaller(k, n - k);
-    var u32[selected + 1] values;
+    u32 selected = smaller(k, n - k);
+    u32[selected + 1] values;
     values[0] = 1;
     return values[selected];
 }
@@ -1308,7 +1308,7 @@ u32 choose_storage(u32 n, u32 k)
 requires k <= n
 requires n < u32.max
 {
-    var u32[n - k + 1u32] values;
+    u32[n - k + 1u32] values;
     values[0u32] = 1u32;
     return values[0u32];
 }
@@ -1323,7 +1323,7 @@ requires n < u32.max
 void allocate(u32 n, u32 k)
 requires k <= n
 {
-    var u32[n - k + 1u32] values;
+    u32[n - k + 1u32] values;
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `+` does not overflow"));
@@ -1342,8 +1342,8 @@ requires k <= n
 requires n < u32.max
 requires k < u32.max
 {
-    var u32 selected = smaller(k, n - k);
-    var u32[n - k + 1u32] values;
+    u32 selected = smaller(k, n - k);
+    u32[n - k + 1u32] values;
     values[0u32] = 1u32;
     return values[selected];
 }
@@ -1378,8 +1378,8 @@ u32 maybe_unbounded(bool choose_left, u32 left, u32 right) {
 void allocate(bool choose_left, u32 bounded)
 requires bounded < u32.max
 {
-    var u32 selected = maybe_unbounded(choose_left, bounded, u32.max);
-    var u8[selected + 1] values;
+    u32 selected = maybe_unbounded(choose_left, bounded, u32.max);
+    u8[selected + 1] values;
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `+` does not overflow"));
@@ -1399,8 +1399,8 @@ u32 clamp_to(u32 value, u32 limit) {
 void allocate(u32 value, u32 limit)
 requires limit < u32.max
 {
-    var u32 selected = clamp_to(value, limit);
-    var u8[limit + 1] values;
+    u32 selected = clamp_to(value, limit);
+    u8[limit + 1] values;
     values[selected] = 1;
 }
 )rhn");
@@ -1421,8 +1421,8 @@ u32 choose_any(bool choose_left, u32 left, u32 right) {
 void write_selected(bool choose_left, u32 left, u32 right)
 requires right < u32.max
 {
-    var u32 selected = choose_any(choose_left, left, right);
-    var u8[right + 1u32] values;
+    u32 selected = choose_any(choose_left, left, right);
+    u8[right + 1u32] values;
     values[selected] = 1u8;
 }
 )rhn");
@@ -1441,8 +1441,8 @@ u32 overwrite(u32 value) {
 void write_selected(u32 limit)
 requires limit < u32.max
 {
-    var u32 selected = overwrite(limit);
-    var u8[limit + 1u32] values;
+    u32 selected = overwrite(limit);
+    u8[limit + 1u32] values;
     values[selected] = 1u8;
 }
 )rhn");
@@ -1458,7 +1458,7 @@ requires k <= n
 requires n - k < u32.max - 1
 {
     k = replacement;
-    var u8[n - k + 1] values;
+    u8[n - k + 1] values;
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(checked.semantics, "cannot establish that `-` does not overflow"));
@@ -1546,8 +1546,8 @@ requires k < u32.max - 1
     if (k > n) {
         return 0;
     }
-    var u32 _k = min(k, n - k);
-    var u32[_k + 1] dp;
+    u32 _k = min(k, n - k);
+    u32[_k + 1] dp;
     dp[0] = 1;
     return dp[_k];
 }
@@ -1562,7 +1562,7 @@ requires k < u32.max - 1
 	TEST(RheniumSemantics, CForConditionProvesCanonicalIndexAndIncrement)
 	{
 		CheckedSource checked = Check(R"rhn(void clear(u8[] output) {
-    for (var usize index = 0usize; index < output.len; index += 1usize) {
+    for (usize index = 0usize; index < output.len; index += 1usize) {
         output[index] = 0u8;
     }
 }
@@ -1575,7 +1575,7 @@ requires k < u32.max - 1
 	TEST(RheniumSemantics, CForContinueEdgesStillProveTheIterationClause)
 	{
 		CheckedSource bounded = Check(R"rhn(void skip(usize limit) {
-    for (var usize index = 0usize; index < limit; index += 1usize) {
+    for (usize index = 0usize; index < limit; index += 1usize) {
         continue;
     }
 }
@@ -1583,7 +1583,7 @@ requires k < u32.max - 1
 		EXPECT_FALSE(HasErrors(bounded.semantics.diagnostics));
 
 		CheckedSource unbounded = Check(R"rhn(void unsafe() {
-    for (var u8 index = 0u8; true; index += 1u8) {
+    for (u8 index = 0u8; true; index += 1u8) {
         continue;
     }
 }
@@ -1600,8 +1600,8 @@ requires k < u32.max - 1
 requires start <= limit
 requires limit < u32.max
 {
-    var u32[limit + 1u32] values;
-    var u32 index = start;
+    u32[limit + 1u32] values;
+    u32 index = start;
     while (index > 0u32) {
         values[index] = values[index - 1u32];
         index = index - 1u32;
@@ -1618,8 +1618,8 @@ requires limit < u32.max
 requires start <= limit
 requires limit < u32.max
 {
-    var u32[limit + 1u32] values;
-    var u32 index = start;
+    u32[limit + 1u32] values;
+    u32 index = start;
     while (index > 0u32) {
         values[index] = 0u32;
         index += 1u32;
@@ -1639,11 +1639,11 @@ u32 choose(u32 n, u32 k)
 requires k <= n
 requires n < u32.max
 {
-    var u32 selected = min(k, n - k);
-    var u32[selected + 1u32] values;
+    u32 selected = min(k, n - k);
+    u32[selected + 1u32] values;
     values[0u32] = 1u32;
-    for (var u32 row = 1u32; row < n + 1u32; row += 1u32) {
-        var u32 column = min(row, selected);
+    for (u32 row = 1u32; row < n + 1u32; row += 1u32) {
+        u32 column = min(row, selected);
         for (; column > 0u32; column -= 1u32) {
             wrapping { values[column] += values[column - 1u32]; }
         }
@@ -1661,10 +1661,10 @@ void choose_storage(u32 n, u32 k)
 requires k <= n
 requires n < u32.max
 {
-    var u32 selected = min(k, n - k);
-    var u32[selected + 1u32] values;
-    var u32 row = 2u32;
-    var u32 column = min(row, k);
+    u32 selected = min(k, n - k);
+    u32[selected + 1u32] values;
+    u32 row = 2u32;
+    u32 column = min(row, k);
     while (column > 0u32) {
         values[column] = 0u32;
         column -= 1u32;
@@ -1696,11 +1696,11 @@ requires n < u32.max
 			if (right_bound != 15u)
 				source += " requires right <= " + std::to_string(right_bound) + "u4";
 			source += " {\n"
-			          "    var u4 value = left;\n"
+			          "    u4 value = left;\n"
 			          "    if (choose && right <= " + std::to_string(right_bound)
 			        + "u4) { value = right; }\n"
 			          "    else { wrapping { value += right; } }\n"
-			          "    var u4 index = 0u4;\n"
+			          "    u4 index = 0u4;\n"
 			          "    while (index < " + std::to_string(loop_bound) + "u4) {\n"
 			          "        index += 1u4;\n"
 			          "    }\n"

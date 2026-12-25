@@ -26,7 +26,6 @@ namespace Rhenium
 				case TokenKind::KwExtern:
 				case TokenKind::KwEnum:
 				case TokenKind::KwConst:
-				case TokenKind::KwVar:
 				case TokenKind::KwNoAlias:
 				case TokenKind::KwOut:
 				case TokenKind::KwRequires:
@@ -44,6 +43,8 @@ namespace Rhenium
 				case TokenKind::KwMatch:
 				case TokenKind::KwLut:
 				case TokenKind::KwDefault:
+				case TokenKind::KwSizeof:
+				case TokenKind::KwAlignof:
 				case TokenKind::KwTrue:
 				case TokenKind::KwFalse: return true;
 				default: return false;
@@ -278,12 +279,31 @@ namespace Rhenium
 			return emitted_standalone_comment;
 		}
 
+		void CollectExpressionTypeSpans(const Expr* expression, std::vector<SourceSpan>& spans)
+		{
+			if (!expression)
+				return;
+			if (expression->type_operand)
+				spans.push_back(expression->type_operand->span);
+			CollectExpressionTypeSpans(expression->first.get(), spans);
+			CollectExpressionTypeSpans(expression->second.get(), spans);
+			CollectExpressionTypeSpans(expression->third.get(), spans);
+			for (const auto& argument: expression->arguments)
+				CollectExpressionTypeSpans(argument.get(), spans);
+		}
+
 		void CollectStatementTypeSpans(const Stmt* statement, std::vector<SourceSpan>& spans)
 		{
 			if (!statement)
 				return;
 			if (statement->kind == Stmt::Kind::Variable || statement->kind == Stmt::Kind::RangeFor)
 				spans.push_back(statement->type.span);
+			CollectExpressionTypeSpans(statement->array_extent.get(), spans);
+			CollectExpressionTypeSpans(statement->expression.get(), spans);
+			CollectExpressionTypeSpans(statement->condition.get(), spans);
+			CollectExpressionTypeSpans(statement->invariant.get(), spans);
+			for (const auto& pattern: statement->patterns)
+				CollectExpressionTypeSpans(pattern.get(), spans);
 			for (const auto& child: statement->statements)
 				CollectStatementTypeSpans(child.get(), spans);
 			for (const auto& arm: statement->arms)
@@ -320,10 +340,15 @@ namespace Rhenium
 					spans.push_back(declaration->function->return_type.span);
 					for (const Parameter& parameter: declaration->function->parameters)
 						spans.push_back(parameter.type.span);
+					for (const auto& contract: declaration->function->contracts)
+						CollectExpressionTypeSpans(contract.get(), spans);
 					CollectStatementTypeSpans(declaration->function->body.get(), spans);
 				}
 				if (declaration->global)
+				{
 					spans.push_back(declaration->global->type.span);
+					CollectExpressionTypeSpans(declaration->global->value.get(), spans);
+				}
 				if (declaration->enumeration)
 					spans.push_back(declaration->enumeration->underlying_type.span);
 			}
@@ -428,7 +453,7 @@ namespace Rhenium
 		bool                           previous_parenthesis_wrapped = false;
 		unsigned                       brace_depth          = 0;
 		unsigned                       pending_conditionals = 0;
-		unsigned                       cxx_export_pluses    = 0;
+		bool                           cxx_export_plus_plus = false;
 		std::vector<ParenthesisLayout> parentheses;
 		unsigned                       wrapped_depth = 0;
 		std::size_t                    function_body_declaration = 0;
@@ -448,17 +473,20 @@ namespace Rhenium
 			    && previous == TokenKind::KwExport)
 			{
 				Lexer       lookahead = lexer;
-				const Token first     = lookahead.Next();
-				const Token second    = lookahead.Next();
-				if (first.kind == TokenKind::Plus && second.kind == TokenKind::Plus)
-					cxx_export_pluses = 2;
+				const Token next      = lookahead.Next();
+				if (next.kind == TokenKind::PlusPlus)
+					cxx_export_plus_plus = true;
 			}
-			if (token.kind == TokenKind::Plus && cxx_export_pluses != 0)
+			if (token.kind == TokenKind::PlusPlus || token.kind == TokenKind::MinusMinus)
 			{
-				writer.Text("+");
-				if (--cxx_export_pluses == 0)
+				writer.Text(token.text);
+				if (token.kind == TokenKind::PlusPlus && cxx_export_plus_plus)
+				{
+					cxx_export_plus_plus = false;
 					writer.Space();
-				previous = token.kind;
+				}
+				previous         = token.kind;
+				previous_in_type = false;
 				continue;
 			}
 
@@ -619,7 +647,8 @@ namespace Rhenium
 			if (token.kind == TokenKind::LeftBracket || token.kind == TokenKind::RightBracket)
 			{
 				writer.Text(token.text);
-				previous = token.kind;
+				previous         = token.kind;
+				previous_in_type = in_type;
 				continue;
 			}
 			if (token.kind == TokenKind::Bang || token.kind == TokenKind::Tilde

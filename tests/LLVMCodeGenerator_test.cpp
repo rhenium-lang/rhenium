@@ -22,7 +22,7 @@ namespace
 	{
 		const std::string source = R"rhn(
 i32 main() {
-    var i32 value = 1i32;
+    i32 value = 1i32;
     value += 2i32;
     return value;
 }
@@ -46,7 +46,7 @@ i32 main() {
 	{
 		const std::string source = R"rhn(
 u8 three() {
-    var u8 value = 1u8;
+    u8 value = 1u8;
     wrapping {
         value += 1u8;
     }
@@ -149,7 +149,7 @@ enum Flag: u8 { clear, set }
 
 float16 half_add(float16 left, float16 right) { return left + right; }
 float32 blend(float32 left, float32 right) {
-    var float32 result = (left + right) * .5;
+    float32 result = (left + right) * .5;
     result += .25;
     return result;
 }
@@ -336,7 +336,7 @@ i32 main() {
 	{
 		const std::string source = R"rhn(
 i32 select(u8 index) {
-    var u8[256] data;
+    u8[256] data;
     return i32(data[index]);
 }
 
@@ -394,11 +394,11 @@ u8 cleanup_paths(usize count, u8 mode)
 requires count > 0usize
 {
     {
-        var u8[count] nested;
+        u8[count] nested;
         nested[0usize] = 1u8;
     }
     while (true) {
-        var u8[count] looped;
+        u8[count] looped;
         looped[0usize] = 2u8;
         if (mode == 1u8) {
             mode = 0u8;
@@ -408,7 +408,7 @@ requires count > 0usize
         break;
     }
 retry:
-    var u8[count] jumped;
+    u8[count] jumped;
     jumped[0usize] = 7u8;
     if (mode == 3u8) {
         mode = 0u8;
@@ -463,7 +463,7 @@ requires input.len > 0usize
 u8 allocate_and_call(usize count)
 requires count > 0usize
 {
-    var u8[count] values;
+    u8[count] values;
     values[0usize] = 5u8;
     return first(values);
 }
@@ -498,7 +498,7 @@ requires value < u32.max
 export c u32 compute(u32 value)
 requires value < u32.max
 {
-    var u32 next = add1(value);
+    u32 next = add1(value);
     return next;
 }
 )rhn";

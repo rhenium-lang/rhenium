@@ -60,7 +60,7 @@ diagnostic message includes the failed obligation and its remediation detail.
 Publications carry the source version, allowing clients to discard results from
 an older edit during rapid typing.
 
-This includes runtime-array obligations. While editing `var u64[count] values;`,
+This includes runtime-array obligations. While editing `u64[count] values;`,
 an unbounded `usize count` is underlined at the extent until a contract or
 reaching `if` proves that the allocation byte count fits `usize`.
 

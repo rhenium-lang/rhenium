@@ -488,6 +488,16 @@ namespace Rhenium
 							return bytes.empty() ? std::uint64_t{0}
 							                     : static_cast<std::uint64_t>(bytes.front());
 						}
+					case Expr::Kind::Sizeof:
+					case Expr::Kind::Alignof:
+						{
+							const ExpressionInfo* info = m_semantics.Get(&expression);
+							return info && info->interval.known
+							         ? std::optional<std::uint64_t>(
+										   MaskBits(info->interval.lower, width)
+									   )
+							         : std::nullopt;
+						}
 					case Expr::Kind::EnumShorthand:
 						{
 							const ExpressionInfo* info = m_semantics.Get(&expression);
@@ -1296,16 +1306,37 @@ namespace Rhenium
 					case Stmt::Kind::Assignment:
 						{
 							LLVMValueRef          address = EmitAddress(*statement.condition);
-							Value                 right   = EmitExpression(*statement.expression);
 							const ExpressionInfo* target_info =
 								m_semantics.Get(statement.condition.get());
-							LLVMValueRef right_value = target_info ? MaterializeValue(
-																		 right,
-																		 target_info->type,
-																		 statement.expression->span
-																	 )
-							                                       : nullptr;
-							if (!address || !right_value || !target_info)
+							if (!address || !target_info)
+								break;
+							if (statement.operation == "++" || statement.operation == "--")
+							{
+								LLVMValueRef left = LLVM().LLVMBuildLoad2(
+									m_builder.get(),
+									LowerType(target_info->type),
+									address,
+									"step.old"
+								);
+								LLVMValueRef one =
+									LLVM().LLVMConstInt(LowerType(target_info->type), 1, false);
+								LLVMValueRef value = EmitIntegerOperation(
+									statement.operation == "++" ? "+" : "-",
+									left,
+									one,
+									target_info->type,
+									"step.value"
+								);
+								LLVM().LLVMBuildStore(m_builder.get(), value, address);
+								break;
+							}
+							Value        right       = EmitExpression(*statement.expression);
+							LLVMValueRef right_value = MaterializeValue(
+								right,
+								target_info->type,
+								statement.expression->span
+							);
+							if (!right_value)
 								break;
 							LLVMValueRef value = right_value;
 							if (statement.operation != "=")
@@ -1836,6 +1867,14 @@ namespace Rhenium
 					case Expr::Kind::Range: break;
 					case Expr::Kind::Lut:
 						result.value = EmitConstant(expression, result.type);
+						break;
+					case Expr::Kind::Sizeof:
+					case Expr::Kind::Alignof:
+						result.value = LLVM().LLVMConstInt(
+							LowerType(result.type),
+							info && info->interval.known ? info->interval.lower : 0,
+							false
+						);
 						break;
 				}
 				return result;

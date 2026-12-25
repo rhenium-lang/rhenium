@@ -174,8 +174,8 @@ namespace
 
 	TEST(RheniumFrontendAllocation, RuntimeExtentParsingAllocatesOnlyItsAstShape)
 	{
-		const std::string small = "void use(usize count) { var u8[count + 1usize] values; }\n";
-		std::string       large = "void use(usize count) { var u8[";
+		const std::string small = "void use(usize count) { u8[count + 1usize] values; }\n";
+		std::string       large = "void use(usize count) { u8[";
 		large.reserve(8'000'128);
 		for (std::size_t line = 0; line < 1'000'000; ++line)
 			large.append("/*gap*/\n");
@@ -208,8 +208,8 @@ namespace
 
 	TEST(RheniumFrontendAllocation, FixedArrayLengthsDoNotAllocateDiscardedExpressions)
 	{
-		const std::string scalar_source = "void use() { var u8 value; }\n";
-		const std::string array_source  = "void use() { var u8[4] values; }\n";
+		const std::string scalar_source = "void use() { u8 value; }\n";
+		const std::string array_source  = "void use() { u8[4] values; }\n";
 
 		ParseResult scalar_result;
 		std::size_t scalar_allocations;
@@ -236,9 +236,9 @@ namespace
 	TEST(RheniumFrontendAllocation, CForDisambiguationDoesNotMaterializeLookaheadTokens)
 	{
 		const std::string small =
-			"void use(usize count) { for (var usize index = 0usize; index < count; index += "
+			"void use(usize count) { for (usize index = 0usize; index < count; index += "
 			"1usize) {} }\n";
-		std::string large = "void use(usize count) { for (var usize index = 0usize";
+		std::string large = "void use(usize count) { for (usize index = 0usize";
 		large.reserve(1'000'256);
 		for (std::size_t line = 0; line < 100'000; ++line)
 			large.append("/*gap*/\n");

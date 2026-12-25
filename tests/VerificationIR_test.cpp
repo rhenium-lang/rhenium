@@ -188,7 +188,7 @@ requires value < u8.max
 	{
 		LoweredSource lowered = Lower(R"rhn(
 u8 flow(u8 limit) {
-    var u8 value = 0u8;
+    u8 value = 0u8;
 again:
     while (value < limit) {
         value += 1u8;
@@ -248,8 +248,8 @@ again:
 	{
 		LoweredSource lowered = Lower(R"rhn(
 u8 scan(const u8[] bytes, u8 limit) {
-    var u8 result = 0u8;
-    for (var u8 index = 0u8; index < limit; index += 1u8) {
+    u8 result = 0u8;
+    for (u8 index = 0u8; index < limit; index += 1u8) {
         if (index != 0u8 && result == 0u8) { result = index; }
     }
     for (u8 byte in bytes) {
@@ -279,7 +279,7 @@ u8 scan(const u8[] bytes, u8 limit) {
 u8 arithmetic(u8 value)
 requires value < u8.max
 {
-    var u8 result = value + 1u8;
+    u8 result = value + 1u8;
     wrapping {
         result += 1u8;
         result <<= 1u8;
@@ -312,7 +312,7 @@ requires value < u8.max
 	{
 		LoweredSource lowered = Lower(R"rhn(
 float64 calculate(float64 left, float64 right) {
-    var float64 result = left + right;
+    float64 result = left + right;
     result /= right;
     return -result;
 }
@@ -348,8 +348,8 @@ void fill(noalias u8[] destination, out usize written) {
     written = destination.len;
 }
 usize invoke() {
-    var u8[4] bytes;
-    var usize count = 0usize;
+    u8[4] bytes;
+    usize count = 0usize;
     fill(bytes, count);
     return count;
 }
@@ -402,7 +402,7 @@ void writes_out(out u8 value) {
 }
 
 u8 calls_writer(bool first) {
-    var u8 value = 0u8;
+    u8 value = 0u8;
     writes_out(value);
     return first ? value : 2u8;
 }
@@ -413,7 +413,7 @@ u8 has_loop(bool first) {
 }
 
 u8 allocates(bool first, u8 count) {
-    var u8[count] bytes;
+    u8[count] bytes;
     if (first) { return 1u8; }
     return 2u8;
 }
@@ -550,7 +550,7 @@ requires value < 253u8
 	{
 		LoweredSource lowered = Lower(R"rhn(
 void count(u8 limit) {
-    var u8 index = 0u8;
+    u8 index = 0u8;
     while (index < limit)
     invariant index <= limit
     { index += 1u8; }
@@ -591,9 +591,9 @@ void count(u8 limit) {
 	{
 		LoweredSource lowered = Lower(R"rhn(
 u8 shadow(u8 input) {
-    var u8 value = input;
+    u8 value = input;
     {
-        var u8 value = 1u8;
+        u8 value = 1u8;
         value += 1u8;
     }
     return value;

@@ -15,7 +15,6 @@ namespace Rhenium
 			{   "extern",    TokenKind::KwExtern},
 			{     "enum",      TokenKind::KwEnum},
 			{    "const",     TokenKind::KwConst},
-			{      "var",       TokenKind::KwVar},
 			{  "noalias",   TokenKind::KwNoAlias},
 			{      "out",       TokenKind::KwOut},
 			{ "requires",  TokenKind::KwRequires},
@@ -33,6 +32,8 @@ namespace Rhenium
 			{    "match",     TokenKind::KwMatch},
 			{      "lut",       TokenKind::KwLut},
 			{  "default",   TokenKind::KwDefault},
+			{   "sizeof",    TokenKind::KwSizeof},
+			{  "alignof",   TokenKind::KwAlignof},
 			{     "true",      TokenKind::KwTrue},
 			{    "false",     TokenKind::KwFalse},
 		};
@@ -75,7 +76,6 @@ namespace Rhenium
 			case TokenKind::KwExtern: return "extern";
 			case TokenKind::KwEnum: return "enum";
 			case TokenKind::KwConst: return "const";
-			case TokenKind::KwVar: return "var";
 			case TokenKind::KwNoAlias: return "noalias";
 			case TokenKind::KwOut: return "out";
 			case TokenKind::KwRequires: return "requires";
@@ -93,6 +93,8 @@ namespace Rhenium
 			case TokenKind::KwMatch: return "match";
 			case TokenKind::KwLut: return "lut";
 			case TokenKind::KwDefault: return "default";
+			case TokenKind::KwSizeof: return "sizeof";
+			case TokenKind::KwAlignof: return "alignof";
 			case TokenKind::KwTrue: return "true";
 			case TokenKind::KwFalse: return "false";
 			case TokenKind::LeftParen: return "(";
@@ -119,6 +121,8 @@ namespace Rhenium
 			case TokenKind::Equal: return "=";
 			case TokenKind::Less: return "<";
 			case TokenKind::Greater: return ">";
+			case TokenKind::PlusPlus: return "++";
+			case TokenKind::MinusMinus: return "--";
 			case TokenKind::PlusEqual: return "+=";
 			case TokenKind::MinusEqual: return "-=";
 			case TokenKind::StarEqual: return "*=";
@@ -418,8 +422,18 @@ namespace Rhenium
 					else
 						kind = TokenKind::Dot;
 					break;
-				case '+': kind = Match('=') ? TokenKind::PlusEqual : TokenKind::Plus; break;
-				case '-': kind = Match('=') ? TokenKind::MinusEqual : TokenKind::Minus; break;
+				case '+':
+					if (Match('='))
+						kind = TokenKind::PlusEqual;
+					else
+						kind = Match('+') ? TokenKind::PlusPlus : TokenKind::Plus;
+					break;
+				case '-':
+					if (Match('='))
+						kind = TokenKind::MinusEqual;
+					else
+						kind = Match('-') ? TokenKind::MinusMinus : TokenKind::Minus;
+					break;
 				case '*': kind = Match('=') ? TokenKind::StarEqual : TokenKind::Star; break;
 				case '/': kind = Match('=') ? TokenKind::SlashEqual : TokenKind::Slash; break;
 				case '%': kind = Match('=') ? TokenKind::PercentEqual : TokenKind::Percent; break;

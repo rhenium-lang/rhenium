@@ -213,7 +213,7 @@ u8 with_write(bool lower, out u8 observed) {
 }
 
 u8 use_write(bool lower) {
-    var u8 observed = 0u8;
+    u8 observed = 0u8;
     const u8 selected = with_write(lower, observed);
     if (lower) { return selected + 1u8; }
     return selected;
@@ -241,7 +241,7 @@ u8 use_loop(bool lower) {
 
 		ProvedSource allocation = Prove(R"rhn(
 u8 with_allocation(bool lower, u8 count) {
-    var u8[count] scratch;
+    u8[count] scratch;
     if (lower) { return 254u8; }
     return 255u8;
 }
@@ -403,7 +403,7 @@ u8 boundary(bool lower) {
 }
 
 u8 many_guarded_calls() {
-    var u8 result = 0u8;
+    u8 result = 0u8;
 )rhn";
 		for (std::size_t call = 0; call < CallCount; ++call)
 			source += "    result = boundary(false);\n";
@@ -465,8 +465,8 @@ void caller() {
 	{
 		ProvedSource proved = Prove(R"rhn(
 u8 unsafe(u8 value, u8 divisor, u8 shift) {
-    var u8 sum = value + 1u8;
-    var u8 quotient = sum / divisor;
+    u8 sum = value + 1u8;
+    u8 quotient = sum / divisor;
     return quotient << shift;
 }
 )rhn");
@@ -507,7 +507,7 @@ float32 first(usize count)
 requires count > 0usize
 requires count <= usize.max / 4usize
 {
-    var float32[count] values;
+    float32[count] values;
     values[0usize] = 1.0;
     return values[0usize];
 }
@@ -563,7 +563,7 @@ u32 minimum(u32 left, u32 right) {
 u32 choose(u32 count, u32 offset)
 requires offset <= count
 {
-    var u32 selected = minimum(offset, count - offset);
+    u32 selected = minimum(offset, count - offset);
     return selected + 1u32;
 }
 )rhn");
@@ -605,7 +605,7 @@ void impossible(u8 value) {
 	{
 		ProvedSource proved = Prove(R"rhn(
 u8 select_masked(u8 value) {
-    var u8[64] table;
+    u8[64] table;
     return table[value & 0x3fu8];
 }
 )rhn");
@@ -621,7 +621,7 @@ u8 select_masked(u8 value) {
 u8 bounded(bool alternate, u8 index)
 requires index < 4
 {
-    var u8[4] values;
+    u8[4] values;
     values[0] = 7;
     if (alternate) {
         values[1] = 9;
@@ -635,7 +635,7 @@ u8 runtime_zero(usize count)
 requires count > 0
 requires count <= usize.max / 4
 {
-    var u32[count] values;
+    u32[count] values;
     return u8(values[0] + 255);
 }
 )rhn");
@@ -658,7 +658,7 @@ requires values.len > 0
 u8 changed(u8 index)
 requires index < 4
 {
-    var u8[4] values;
+    u8[4] values;
     values[0] = 1;
     replace_first(values);
     return values[index] + 1;
@@ -683,11 +683,11 @@ u32 coefficient(u32 item_count, u32 selected_count)
 requires selected_count <= item_count
 requires item_count <= 34
 {
-    var u32 selected = smaller(selected_count, item_count - selected_count);
-    var u32[selected + 1] coefficients;
+    u32 selected = smaller(selected_count, item_count - selected_count);
+    u32[selected + 1] coefficients;
     coefficients[0] = 1;
-    for (var u32 completed = 0; completed < item_count; completed += 1) {
-        var u32 cursor = smaller(completed + 1, selected);
+    for (u32 completed = 0; completed < item_count; completed += 1) {
+        u32 cursor = smaller(completed + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             coefficients[cursor] += coefficients[cursor - 1];
         }
@@ -717,11 +717,11 @@ u32 excessive(u32 count, u32 choice)
 requires choice <= count
 requires count <= 35
 {
-    var u32 selected = smaller(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = smaller(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = smaller(row + 1, selected);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = smaller(row + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -741,12 +741,12 @@ u32 competing(u32 count, u32 choice)
 requires choice <= count
 requires count <= 34
 {
-    var u32 selected = smaller(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = smaller(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
     values[0] = 2;
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = smaller(row + 1, selected);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = smaller(row + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -764,11 +764,11 @@ u32 stride(u32 count, u32 choice)
 requires choice <= count
 requires count <= 34
 {
-    var u32 selected = smaller(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = smaller(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = smaller(row + 1, selected);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = smaller(row + 1, selected);
         for (; cursor > 1; cursor -= 2) {
             values[cursor] += values[cursor - 1];
         }
@@ -786,12 +786,12 @@ u32 mutated_row(u32 count, u32 choice)
 requires choice <= count
 requires count <= 34
 {
-    var u32 selected = smaller(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = smaller(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
-    for (var u32 row = 0; row < count; row += 1) {
+    for (u32 row = 0; row < count; row += 1) {
         row = row;
-        var u32 cursor = smaller(row + 1, selected);
+        u32 cursor = smaller(row + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -809,12 +809,12 @@ u32 repeated(u32 count, u32 choice, u32 passes)
 requires choice <= count
 requires count <= 34
 {
-    var u32 selected = smaller(choice, count - choice);
-    var u32[selected + 1] values;
-    for (var u32 pass = 0; pass < passes; pass += 1) {
+    u32 selected = smaller(choice, count - choice);
+    u32[selected + 1] values;
+    for (u32 pass = 0; pass < passes; pass += 1) {
         values[0] = 1;
-        for (var u32 row = 0; row < count; row += 1) {
-            var u32 cursor = smaller(row + 1, selected);
+        for (u32 row = 0; row < count; row += 1) {
+            u32 cursor = smaller(row + 1, selected);
             for (; cursor > 0; cursor -= 1) {
                 values[cursor] += values[cursor - 1];
             }
@@ -835,8 +835,8 @@ requires usize(choice) < values.len
 requires binomial_fits(count, choice, u32.max)
 {
     values[0] = 1;
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = smaller(row + 1, choice);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = smaller(row + 1, choice);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -862,11 +862,11 @@ u32 coefficient(u32 count, u32 choice)
 requires choice <= count
 requires binomial_fits(count, choice, u32.max)
 {
-    var u32 selected = lower(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = lower(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = lower(row + 1, selected);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = lower(row + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -918,16 +918,16 @@ u32 oversized_proof(u32 count, u32 choice)
 requires choice <= count
 requires count <= 34
 {
-    var u32 selected = smaller(choice, count - choice);
-    var u32[selected + 1] values;
+    u32 selected = smaller(choice, count - choice);
+    u32[selected + 1] values;
     values[0] = 1;
-    var u32 padding = 0;
+    u32 padding = 0;
 )rhn";
 		for (std::size_t index = 0; index < 520; ++index)
 			source += "    padding = 0;\n";
 		source += R"rhn(
-    for (var u32 row = 0; row < count; row += 1) {
-        var u32 cursor = smaller(row + 1, selected);
+    for (u32 row = 0; row < count; row += 1) {
+        u32 cursor = smaller(row + 1, selected);
         for (; cursor > 0; cursor -= 1) {
             values[cursor] += values[cursor - 1];
         }
@@ -948,8 +948,8 @@ requires count <= 34
 	{
 		ProvedSource proved = Prove(R"rhn(
 void touch_even_slots() {
-    var u8[1] slot;
-    var u8 index = 0u8;
+    u8[1] slot;
+    u8 index = 0u8;
     while (index < 20u8) {
         slot[index % 2u8] = 1u8;
         index += 2u8;
@@ -980,8 +980,8 @@ requires source.len <= 3usize * (usize.max / 4usize)
 requires destination.len >= encoded_capacity(source.len)
 requires destination.len <= usize.max - 3usize
 {
-    var usize source_position = 0usize;
-    var usize destination_position = 0usize;
+    usize source_position = 0usize;
+    usize destination_position = 0usize;
     while (source_position < source.len && source_position + 2usize < source.len) {
         destination[destination_position + 3usize] = source[source_position + 2usize];
         source_position += 3usize;
@@ -998,8 +998,8 @@ requires destination.len >= decoded_capacity(source.len)
 requires destination.len <= usize.max - 2usize
 {
     if (source.len % 4usize != 0usize) { return; }
-    var usize source_position = 0usize;
-    var usize destination_position = 0usize;
+    usize source_position = 0usize;
+    usize destination_position = 0usize;
     while (source_position < source.len) {
         destination[destination_position + 2usize] = source[source_position + 3usize];
         source_position += 4usize;
@@ -1020,8 +1020,8 @@ requires destination.len <= usize.max - 2usize
 void uneven(bool short_step, const u8[] source, u8[] destination)
 requires destination.len >= source.len
 {
-    var usize source_position = 0usize;
-    var usize destination_position = 0usize;
+    usize source_position = 0usize;
+    usize destination_position = 0usize;
     while (source_position + 1usize < source.len) {
         if (short_step) {
             destination_position += 1usize;
@@ -1043,7 +1043,7 @@ requires destination.len >= source.len
 	{
 		ProvedSource proved = Prove(R"rhn(
 void clear(u8[] output) {
-    for (var usize index = 0usize; index < output.len; index += 1usize) {
+    for (usize index = 0usize; index < output.len; index += 1usize) {
         output[index] = 0u8;
     }
 }
@@ -1063,7 +1063,7 @@ void replace(out usize value) {
 u8 select(const u8[] values, usize index)
 requires index < values.len
 {
-    var usize position = index;
+    usize position = index;
     replace(position);
     return values[position];
 }
@@ -1101,7 +1101,7 @@ requires digit <= 9u32
 		std::string source = R"rhn(
 u8 identity(u8 value) { return value; }
 u8 many_calls(u8 value) {
-    var u8 result = value;
+    u8 result = value;
 )rhn";
 		for (std::size_t call = 0; call < CallCount; ++call)
 			source += "    result = identity(result);\n";
@@ -1187,7 +1187,7 @@ void entry_failure(u8 index) {
 
 		ProvedSource back_edge = Prove(R"rhn(
 void back_edge_failure() {
-    var u8 index = 0u8;
+    u8 index = 0u8;
     while (index < 2u8)
     invariant index < 2u8
     { index = 2u8; }
@@ -1201,7 +1201,7 @@ void back_edge_failure() {
 
 		ProvedSource continue_edge = Prove(R"rhn(
 void continue_failure(bool take_edge) {
-    var u8 index = 0u8;
+    u8 index = 0u8;
     while (index < 2u8)
     invariant index < 2u8
     {
@@ -1509,7 +1509,7 @@ i32 abs_i8(i8 x) {
 		source += "u32 mutate_after_alias(u32 x, bool take) requires x <= 100 {\n";
 		source += "    const u32 a0 = x;\n";
 		source += "    const u32 a1 = a0;\n";
-		source += "    var u32 joined = 5;\n";
+		source += "    u32 joined = 5;\n";
 		source += "    if (take) { joined = a1; }\n";
 		source += "    x = 1000000;\n";
 		source += "    return a1 + joined;\n";
@@ -1523,5 +1523,38 @@ i32 abs_i8(i8 x) {
 		EXPECT_TRUE(proved.proof.complete);
 		EXPECT_EQ(proved.proof.statistics.fixed_point_budget_exhaustions, 0u);
 		EXPECT_LE(proved.proof.statistics.peak_fact_chunks, 256u);
+	}
+
+	TEST(RheniumVerificationProver, ProvesStatementIncrementDecrementAndBitwisePrecedence)
+	{
+		ProvedSource ok = Prove(R"rhn(
+u32 count_even(const u8[] data)
+requires data.len <= usize(u32.max)
+{
+    u32 count = 0;
+    for (usize i = 0; i < data.len; i++) {
+        if (data[i] & 1 == 0 && count < u32.max) {
+            count++;
+        }
+    }
+    usize left = data.len;
+    while (left > 0) {
+        left--;
+    }
+    u8 byte = 255;
+    wrapping {
+        byte++;
+    }
+    return count;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		EXPECT_TRUE(ok.proof.supported);
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource overflow = Prove("u8 bad(u8 x) { x++; return x; }");
+		EXPECT_FALSE(overflow.proof.complete);
+		EXPECT_TRUE(HasProofMessage(overflow.proof, "does not overflow"));
 	}
 }  // namespace

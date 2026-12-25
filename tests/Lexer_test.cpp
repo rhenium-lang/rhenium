@@ -50,7 +50,7 @@ namespace
 
 	TEST(RheniumLexer, RecognizesEveryKeywordWithoutPrefixGuessing)
 	{
-		const std::array<std::pair<const char*, TokenKind>, 29> keywords = {
+		const std::array<std::pair<const char*, TokenKind>, 31> keywords = {
 			{
              {"module", TokenKind::KwModule},
              {"export", TokenKind::KwExport},
@@ -58,7 +58,7 @@ namespace
              {"extern", TokenKind::KwExtern},
              {"enum", TokenKind::KwEnum},
              {"const", TokenKind::KwConst},
-             {"var", TokenKind::KwVar},
+             {"var", TokenKind::Identifier},
              {"noalias", TokenKind::KwNoAlias},
              {"out", TokenKind::KwOut},
              {"requires", TokenKind::KwRequires},
@@ -77,6 +77,8 @@ namespace
              {"match", TokenKind::KwMatch},
              {"lut", TokenKind::KwLut},
              {"default", TokenKind::KwDefault},
+             {"sizeof", TokenKind::KwSizeof},
+             {"alignof", TokenKind::KwAlignof},
              {"true", TokenKind::KwTrue},
              {"false", TokenKind::KwFalse},
              {"module_name", TokenKind::Identifier},
@@ -101,7 +103,7 @@ namespace
 	{
 		const std::string            source   = R"rhn(( ) { } [ ] , ; : . ?
 + - * / % & | ^ ~ ! = < >
-+= -= *= /= %= &= |= ^= <<= >>= == != <= >= && || << >> => .. ..=
+++ -- += -= *= /= %= &= |= ^= <<= >>= == != <= >= && || << >> => .. ..=
 )rhn";
 		const std::vector<TokenKind> expected = {
 			TokenKind::LeftParen,      TokenKind::RightParen,
@@ -116,6 +118,7 @@ namespace
 			TokenKind::Caret,          TokenKind::Tilde,
 			TokenKind::Bang,           TokenKind::Equal,
 			TokenKind::Less,           TokenKind::Greater,
+			TokenKind::PlusPlus,       TokenKind::MinusMinus,
 			TokenKind::PlusEqual,      TokenKind::MinusEqual,
 			TokenKind::StarEqual,      TokenKind::SlashEqual,
 			TokenKind::PercentEqual,   TokenKind::AmpersandEqual,

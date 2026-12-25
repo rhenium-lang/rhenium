@@ -9,7 +9,7 @@ requires text.len < usize.max
     }
     const bool has_star = pattern_pos + 1 < pattern.len && pattern[pattern_pos + 1] == b'*';
     if (has_star) {
-        var usize cursor = text_pos;
+        usize cursor = text_pos;
         if (match_here(pattern, pattern_pos + 2, text, cursor)) {
             return true;
         }

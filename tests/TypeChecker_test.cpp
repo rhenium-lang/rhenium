@@ -139,7 +139,7 @@ const u8[4] table = lut(default = 0) {
 u8 low_byte(u32 value) { return value.bits[0..8]; }
 
 void local_array() {
-    var u8[(1 + 2)] values;
+    u8[(1 + 2)] values;
     values[0] = 1;
 }
 )rhn");
@@ -179,7 +179,7 @@ u8 selected(bool choose) { return choose ? 256 : 0; }
 u8 converted() { return u8(256 + 0); }
 u8 indexed(const u8[] values) { return values[-1]; }
 u8 extracted(u16 value) { return value.bits[-1..8]; }
-void allocated() { var u8[-1] values; }
+void allocated() { u8[-1] values; }
 void shifted(out u8 value) { value <<= -1; }
 )rhn");
 		ASSERT_FALSE(HasErrors(checked.parsed.diagnostics));
@@ -212,7 +212,7 @@ mystery unknown(mystery value) { return value; }
 		Checked checked = TypeCheck(R"rhn(
 float16 half(float16 value) { return value + 1.0; }
 float32 single(float32 left, float32 right) {
-    var float32 result = left * right;
+    float32 result = left * right;
     result += .5;
     result /= 2.0;
     return result;
@@ -247,7 +247,7 @@ float32 bitwise(float32 value) { return value & 1.0; }
 float32 complement(float32 value) { return ~value; }
 u32 truncate(float32 value) { return u32(value); }
 void bad_augmented(float32 value) { value %= 2.0; }
-void bad_extent(float32 count) { var u8[count] bytes; }
+void bad_extent(float32 count) { u8[count] bytes; }
 float8 ambiguous(float8 value) { return value; }
 float32 abbreviated() { return 1.0f32; }
 )rhn");
@@ -453,7 +453,7 @@ void separate(noalias const u8[] source, noalias u8[] destination) {}
 
 void distinct_locals() {
     const u8[1] source = b"x";
-    var u8[1] destination;
+    u8[1] destination;
     separate(source, destination);
 }
 
@@ -467,8 +467,8 @@ void write_pair(out u8 first, out u8 second) {
 }
 
 void distinct_out_locals() {
-    var u8 first = 0u8;
-    var u8 second = 0u8;
+    u8 first = 0u8;
+    u8 second = 0u8;
     write_pair(first, second);
 }
 
@@ -479,8 +479,8 @@ void forward_out(out u8 first, out u8 second) {
 void write_with_view(out u8 value, u8[] bytes) {}
 
 void distinct_out_and_view() {
-    var u8 value = 0u8;
-    var u8[1] bytes;
+    u8 value = 0u8;
+    u8[1] bytes;
     write_with_view(value, bytes);
 }
 )rhn");
@@ -490,7 +490,7 @@ void distinct_out_and_view() {
 void separate(noalias const u8[] source, noalias u8[] destination) {}
 
 void same_local() {
-    var u8[1] bytes;
+    u8[1] bytes;
     separate(bytes, bytes);
 }
 
@@ -501,14 +501,14 @@ void possibly_overlapping(const u8[] source, u8[] destination) {
 void write_pair(out u8 first, out u8 second) {}
 
 void same_out_local() {
-    var u8 value = 0u8;
+    u8 value = 0u8;
     write_pair(value, value);
 }
 
 void write_with_view(out u8 value, u8[] bytes) {}
 
 void out_aliases_view() {
-    var u8[1] bytes;
+    u8[1] bytes;
     write_with_view(bytes[0usize], bytes);
 }
 )rhn");
@@ -578,7 +578,7 @@ u32 from_io(u32 value) requires write_stdout(b"x") >= 0isize { return value; }
 	TEST(RheniumTypeChecker, ChecksCForConditionsAndInitializerScope)
 	{
 		Checked checked = TypeCheck(R"rhn(void invalid() {
-    for (var u32 index = 0u32; index; index += 1u32) {}
+    for (u32 index = 0u32; index; index += 1u32) {}
     index = 0u32;
 }
 )rhn");
@@ -618,7 +618,7 @@ inside:
 }
 void crosses_initialization() {
     goto finished;
-    var u8 value = 1u8;
+    u8 value = 1u8;
 finished:
     return;
 }
@@ -636,7 +636,7 @@ extern u8 obtain();
 
 u8 converted(u16 input) {
     const u8 obtained = obtain();
-    var u8 value = 0u8;
+    u8 value = 0u8;
     wrapping {
         value = u8(input) + obtained;
     }
@@ -690,7 +690,7 @@ requires bytes.len > 0usize
 	{
 		Checked checked = TypeCheck(R"rhn(u8 bad(const u8[] bytes, isize index) {
 	    const u8 value = bytes[index];
-	    var u8 shifted = value;
+	    u8 shifted = value;
 	    shifted <<= 1i8;
 	    return value.bits[7usize..9usize];
 	}
@@ -752,7 +752,7 @@ void read_only(const u8[] bytes) {}
 void mutate(u8[] bytes) {}
 void caller() {
     const u8[4] local_ro = b"abcd";
-    var u8[4] local_rw = b"abcd";
+    u8[4] local_rw = b"abcd";
     read_only(ro);
     read_only(local_ro);
     read_only(local_rw);
@@ -890,5 +890,70 @@ i32 incomplete(i8 value) {
 }
 )rhn");
 		EXPECT_TRUE(HasMessage(non_exhaustive, "match is not exhaustive"));
+	}
+
+	TEST(RheniumTypeChecker, EvaluatesSizeofAlignofAndValidatesStatementRules)
+	{
+		Checked valid = TypeCheck(R"rhn(
+const usize s_bool = sizeof(bool);
+const usize s_u8 = sizeof(u8);
+const usize s_u24 = sizeof(u24);
+const usize s_u64 = sizeof(u64);
+const usize s_u128 = sizeof(u128);
+const usize s_f32 = sizeof(float32);
+const usize s_f128 = sizeof(float128);
+const usize s_ptr = sizeof(const u8*);
+const usize s_slice = sizeof(const u8[]);
+const usize s_arr = sizeof(u32[8]);
+const usize a_u24 = alignof(u24);
+const usize a_u128 = alignof(u128);
+const usize a_slice = alignof(u8[]);
+const usize a_arr = alignof(u32[8]);
+
+void step(u32 x) {
+    x++;
+    x--;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(valid.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(valid.model.diagnostics));
+		auto global_value = [&](std::size_t index)
+		{
+			const Expr* expr = valid.parsed.module->declarations[index]->global->value.get();
+			const ExpressionInfo* info = valid.model.Get(expr);
+			return info && info->interval.known ? info->interval.lower : 999999u;
+		};
+		EXPECT_EQ(global_value(0), 1u);   // sizeof(bool)
+		EXPECT_EQ(global_value(1), 1u);   // sizeof(u8)
+		EXPECT_EQ(global_value(2), 4u);   // sizeof(u24)
+		EXPECT_EQ(global_value(3), 8u);   // sizeof(u64)
+		EXPECT_EQ(global_value(4), 16u);  // sizeof(u128)
+		EXPECT_EQ(global_value(5), 4u);   // sizeof(float32)
+		EXPECT_EQ(global_value(6), 16u);  // sizeof(float128)
+		EXPECT_EQ(global_value(7), 8u);   // sizeof(const u8*)
+		EXPECT_EQ(global_value(8), 16u);  // sizeof(const u8[])
+		EXPECT_EQ(global_value(9), 32u);  // sizeof(u32[8])
+		EXPECT_EQ(global_value(10), 4u);  // alignof(u24)
+		EXPECT_EQ(global_value(11), 16u); // alignof(u128)
+		EXPECT_EQ(global_value(12), 8u);  // alignof(u8[])
+		EXPECT_EQ(global_value(13), 4u);  // alignof(u32[8])
+
+		Checked bad_sizeof = TypeCheck("const usize bad = sizeof(void);");
+		EXPECT_TRUE(HasMessage(bad_sizeof, "`sizeof` is not defined for type `void`"));
+
+		Checked bad_noop = TypeCheck("void f(u32 a, u32 b) { a + b; }");
+		EXPECT_TRUE(HasMessage(bad_noop, "expression statement has no effect"));
+
+		Checked bad_inc = TypeCheck(R"rhn(
+void bad(float64 f, i1 tiny) {
+    const u32 c = 1;
+    c++;
+    f++;
+    tiny++;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad_inc, "assignment target is not mutable"));
+		EXPECT_TRUE(HasMessage(bad_inc, "concrete integer lvalue"));
+		EXPECT_TRUE(HasMessage(bad_inc, "step `1` does not fit i1"));
 	}
 }  // namespace

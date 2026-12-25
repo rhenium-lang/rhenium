@@ -225,6 +225,65 @@ namespace Rhenium
 			return negative ? -static_cast<Int128>(magnitude) : static_cast<Int128>(magnitude);
 		}
 
+		struct TypeLayout
+		{
+			std::uint64_t size  = 0;
+			std::uint64_t align = 0;
+		};
+
+		std::optional<TypeLayout> ComputeTypeLayout(const Type& type)
+		{
+			switch (type.kind)
+			{
+				case Type::Kind::Bool: return TypeLayout{1, 1};
+				case Type::Kind::Integer:
+				case Type::Kind::Enum:
+					{
+						if (type.bit_width == 0)
+							return std::nullopt;
+						if (type.bit_width <= 8)
+							return TypeLayout{1, 1};
+						if (type.bit_width <= 16)
+							return TypeLayout{2, 2};
+						if (type.bit_width <= 32)
+							return TypeLayout{4, 4};
+						if (type.bit_width <= 64)
+							return TypeLayout{8, 8};
+						if (type.bit_width <= 128)
+							return TypeLayout{16, 16};
+						const std::uint64_t bytes = (static_cast<std::uint64_t>(type.bit_width) + 7u) / 8u;
+						const std::uint64_t aligned = ((bytes + 15u) / 16u) * 16u;
+						return TypeLayout{aligned, 16};
+					}
+				case Type::Kind::Float:
+					{
+						const std::uint64_t bytes = type.bit_width / 8u;
+						return bytes == 0 ? std::nullopt : std::optional<TypeLayout>(TypeLayout{bytes, bytes});
+					}
+				case Type::Kind::Pointer: return TypeLayout{8, 8};
+				case Type::Kind::Slice: return TypeLayout{16, 8};
+				case Type::Kind::Array:
+					{
+						if (!type.element)
+							return std::nullopt;
+						const auto element = ComputeTypeLayout(*type.element);
+						if (!element)
+							return std::nullopt;
+						if (element->size != 0
+						    && type.array_length
+						           > std::numeric_limits<std::uint64_t>::max() / element->size)
+							return std::nullopt;
+						return TypeLayout{type.array_length * element->size, element->align};
+					}
+				case Type::Kind::Void:
+				case Type::Kind::Error:
+				case Type::Kind::UntypedInteger:
+				case Type::Kind::UntypedFloat:
+				case Type::Kind::DynamicArray: return std::nullopt;
+			}
+			return std::nullopt;
+		}
+
 		bool IsComparison(const std::string& operation)
 		{
 			return operation == "==" || operation == "!=" || operation == "<" || operation == "<="
@@ -240,6 +299,22 @@ namespace Rhenium
 		bool IsShift(const std::string& operation)
 		{
 			return operation == "<<" || operation == ">>";
+		}
+
+		bool ExpressionMayHaveSideEffects(const Expr* expression)
+		{
+			if (!expression)
+				return false;
+			if (expression->kind == Expr::Kind::Call)
+				return true;
+			if (ExpressionMayHaveSideEffects(expression->first.get())
+			    || ExpressionMayHaveSideEffects(expression->second.get())
+			    || ExpressionMayHaveSideEffects(expression->third.get()))
+				return true;
+			for (const auto& argument: expression->arguments)
+				if (ExpressionMayHaveSideEffects(argument.get()))
+					return true;
+			return false;
 		}
 
 		bool Terminates(const Stmt* statement)
@@ -1646,7 +1721,7 @@ namespace Rhenium
 					if (type.kind == Type::Kind::DynamicArray && statement.is_const)
 						AddError(
 							statement.span,
-							"runtime-sized automatic arrays must be declared with `var`"
+							"runtime-sized automatic arrays cannot be `const`"
 						);
 					if (type.kind == Type::Kind::DynamicArray && statement.expression)
 						AddError(
@@ -1688,12 +1763,28 @@ namespace Rhenium
 				if (statement.expression)
 				{
 					ExpressionInfo value = CheckExpression(*statement.expression);
-					RequireConcreteInteger(*statement.expression, value, "an expression statement");
+					if (!ExpressionMayHaveSideEffects(statement.expression.get())
+					    && !value.type.IsError())
+					{
+						if (value.type.kind == Type::Kind::UntypedInteger)
+							RequireConcreteInteger(
+								*statement.expression,
+								value,
+								"an expression statement"
+							);
+						else
+							AddError(
+								statement.expression->span,
+								"expression statement has no effect",
+								"only function calls, assignments, and `++`/`--` are allowed as "
+								"statements"
+							);
+					}
 				}
 				break;
 			case Stmt::Kind::Assignment:
 				{
-					if (!statement.condition || !statement.expression)
+					if (!statement.condition)
 						break;
 					ExpressionInfo target = CheckExpression(*statement.condition);
 					if (!target.is_lvalue)
@@ -1710,6 +1801,24 @@ namespace Rhenium
 							"runtime-sized automatic arrays cannot be assigned as whole values",
 							"assign elements or pass the array as a temporary slice view"
 						);
+					if (statement.operation == "++" || statement.operation == "--")
+					{
+						if (!target.type.IsError() && !target.type.IsConcreteInteger())
+							AddError(
+								statement.span,
+								"increment and decrement require a concrete integer lvalue"
+							);
+						else if (!target.type.IsError()
+						         && !FitsPositiveBits(1, PositiveValueBits(target.type)))
+							AddError(
+								statement.span,
+								"increment and decrement step `1` does not fit "
+									+ target.type.ToString()
+							);
+						break;
+					}
+					if (!statement.expression)
+						break;
 					const bool shift_assignment =
 						statement.operation == "<<=" || statement.operation == ">>=";
 					ExpressionInfo value = CheckExpression(
@@ -2584,6 +2693,36 @@ namespace Rhenium
 				result.type = Type::Error();
 				break;
 			case Expr::Kind::Lut: result = CheckLookupTable(expression, expected); break;
+			case Expr::Kind::Sizeof:
+			case Expr::Kind::Alignof:
+				{
+					const bool is_sizeof = expression.kind == Expr::Kind::Sizeof;
+					if (!expression.type_operand)
+					{
+						result.type = Type::Error();
+						break;
+					}
+					const Type target = ResolveType(*expression.type_operand);
+					if (target.IsError())
+					{
+						result.type = Type::Error();
+						break;
+					}
+					const auto layout = ComputeTypeLayout(target);
+					if (!layout)
+					{
+						AddError(
+							expression.span,
+							std::string(is_sizeof ? "`sizeof`" : "`alignof`")
+								+ " is not defined for type `" + target.ToString() + "`"
+						);
+						result.type = Type::Error();
+						break;
+					}
+					result.type     = Type::Integer(64, false, "usize");
+					result.interval = Interval::Exact(is_sizeof ? layout->size : layout->align);
+					break;
+				}
 		}
 		result.is_wrapping               = m_wrapping_depth != 0;
 		m_model.expressions[&expression] = result;
@@ -3662,7 +3801,9 @@ namespace Rhenium
 			case Expr::Kind::ByteCharacter:
 			case Expr::Kind::ByteString:
 			case Expr::Kind::String:
-			case Expr::Kind::EnumShorthand: return true;
+			case Expr::Kind::EnumShorthand:
+			case Expr::Kind::Sizeof:
+			case Expr::Kind::Alignof: return true;
 			case Expr::Kind::Name:
 				if (initialized_globals.count(expression.text) != 0)
 					return true;

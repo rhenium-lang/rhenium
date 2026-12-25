@@ -1814,6 +1814,20 @@ namespace Rhenium
 							m_function.instructions[instruction.value].immediate = info->type.array_length;
 						return m_function.instructions[instruction.value].result;
 					}
+				case Expr::Kind::Sizeof:
+				case Expr::Kind::Alignof:
+					{
+						const InstructionId instruction = Emit(
+							VerificationOperation::IntegerConstant,
+							TypeFor(expression),
+							origin
+						);
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->interval.known)
+							m_function.instructions[instruction.value].immediate =
+								info->interval.lower;
+						return m_function.instructions[instruction.value].result;
+					}
 			}
 			return ValueId::Invalid();
 		}
@@ -1920,25 +1934,35 @@ namespace Rhenium
 					}
 					break;
 				case Stmt::Kind::Assignment:
-					if (statement.condition && statement.expression)
+					if (statement.condition
+					    && (statement.expression || statement.operation == "++"
+					        || statement.operation == "--"))
 					{
 						const PlaceId place = PlaceForExpression(*statement.condition, origin);
 						const bool simple_name = statement.condition->kind == Expr::Kind::Name;
 						ValueId target_value;
 						if (!simple_name || statement.operation != "=")
 							target_value = LowerExpression(*statement.condition, origin);
-						ValueId value = LowerExpression(*statement.expression, origin);
-						if (statement.operation != "=")
+						ValueId value;
+						if (statement.operation == "++" || statement.operation == "--")
 						{
-							const ValueId operands[] = {target_value, value};
-							Expr synthetic(Expr::Kind::Binary, statement.span);
-							synthetic.text = statement.operation.substr(0, statement.operation.size() - 1);
-							const ExpressionInfo* target_info =
-								m_model.Get(statement.condition.get());
+							const InstructionId one = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(*statement.condition),
+								origin
+							);
+							m_function.instructions[one.value].immediate = 1;
+							const ValueId operands[] = {
+								target_value,
+								m_function.instructions[one.value].result,
+							};
+							const bool is_inc = statement.operation == "++";
 							const VerificationOperation operation =
-								target_info && target_info->type.IsConcreteFloat()
-									? FloatingBinaryOperation(synthetic.text)
-									: BinaryOperation(synthetic);
+								m_wrapping_depth != 0
+									? (is_inc ? VerificationOperation::WrappingAdd
+									          : VerificationOperation::WrappingSubtract)
+									: (is_inc ? VerificationOperation::CheckedAdd
+									          : VerificationOperation::CheckedSubtract);
 							value = EmitValue(
 								operation,
 								TypeFor(*statement.condition),
@@ -1949,6 +1973,33 @@ namespace Rhenium
 							m_function.instructions[
 								m_function.values[value.value].definition.value
 							].is_augmented_assignment = true;
+						}
+						else
+						{
+							value = LowerExpression(*statement.expression, origin);
+							if (statement.operation != "=")
+							{
+								const ValueId operands[] = {target_value, value};
+								Expr synthetic(Expr::Kind::Binary, statement.span);
+								synthetic.text =
+									statement.operation.substr(0, statement.operation.size() - 1);
+								const ExpressionInfo* target_info =
+									m_model.Get(statement.condition.get());
+								const VerificationOperation operation =
+									target_info && target_info->type.IsConcreteFloat()
+										? FloatingBinaryOperation(synthetic.text)
+										: BinaryOperation(synthetic);
+								value = EmitValue(
+									operation,
+									TypeFor(*statement.condition),
+									origin,
+									operands,
+									2
+								);
+								m_function.instructions[
+									m_function.values[value.value].definition.value
+								].is_augmented_assignment = true;
+							}
 						}
 						const ValueId store_operands[] = {target_value, value};
 						const ValueId* first_store_operand = simple_name ? &store_operands[1]

@@ -12,7 +12,7 @@ namespace
 	TEST(RheniumFormatter, IsParseStableIdempotentAndPreservesComments)
 	{
 		const std::string source = R"rhn(module formatting.test; // module comment
-i32 main(){var i32 x=1i32;x+=2i32; // keep this
+i32 main(){i32 x=1i32;x+=2i32; // keep this
 if(x==3i32){return 0i32;}else{return -1i32;}})rhn";
 		ParseResult       parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
@@ -177,7 +177,7 @@ requires value < u32.max;
 	TEST(RheniumFormatter, FormatsUnaryBinaryConditionalAndAssignmentOperatorsUnambiguously)
 	{
 		const std::string source =
-			R"rhn(i32 calculate(i32 value){var i32 result=-value;result<<=1u8;result=(result>0i32)?~result:+result;return result;})rhn";
+			R"rhn(i32 calculate(i32 value){i32 result=-value;result<<=1u8;result=(result>0i32)?~result:+result;return result;})rhn";
 		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		const std::string formatted = Formatter().Format(source, *parsed.module);
@@ -206,7 +206,7 @@ requires value < u32.max;
 	TEST(RheniumFormatter, KeepsFloatingPointLiteralsAtomicAndIdempotent)
 	{
 		const std::string source =
-			R"rhn(float64 scale(float64 value){var float64 result=value*1.25e-2float64+.5;result/=2.0;return result;})rhn";
+			R"rhn(float64 scale(float64 value){float64 result=value*1.25e-2float64+.5;result/=2.0;return result;})rhn";
 		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		const std::string formatted = Formatter().Format(source, *parsed.module);
@@ -220,7 +220,7 @@ requires value < u32.max;
 	TEST(RheniumFormatter, PlacesLabelsOnTheirOwnLinesAndFormatsGoto)
 	{
 		const std::string source =
-			R"rhn(i32 main(){var i32 value=0i32;again:value+=1i32;if(value<2i32){goto again;}return value;})rhn";
+			R"rhn(i32 main(){i32 value=0i32;again:value+=1i32;if(value<2i32){goto again;}return value;})rhn";
 		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		const std::string formatted = Formatter().Format(source, *parsed.module);
@@ -247,7 +247,7 @@ requires value < u32.max;
 	TEST(RheniumFormatter, RetainsLineAndBlockCommentsAtStableIndentation)
 	{
 		const std::string source = R"rhn(/* module */
-i32 main(){/* body */var i32 value=0i32;// inline
+i32 main(){/* body */i32 value=0i32;// inline
 // standalone
 return value;}
 )rhn";
@@ -266,11 +266,11 @@ return value;}
 	TEST(RheniumFormatter, FormatsRuntimeArrayExtentExpressionsIdempotently)
 	{
 		const std::string source =
-			R"rhn(u8 first(usize count)requires count>0usize{var u8[count+1usize]values;return values[0usize];})rhn";
+			R"rhn(u8 first(usize count)requires count>0usize{u8[count+1usize]values;return values[0usize];})rhn";
 		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		const std::string formatted = Formatter().Format(source, *parsed.module);
-		EXPECT_NE(formatted.find("var u8[count + 1usize] values;"), std::string::npos);
+		EXPECT_NE(formatted.find("u8[count + 1usize] values;"), std::string::npos);
 		ParseResult again = Parser(formatted).ParseModule();
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
@@ -279,12 +279,12 @@ return value;}
 	TEST(RheniumFormatter, KeepsCForClausesInOneCanonicalHeader)
 	{
 		const std::string source =
-			R"rhn(void visit(usize count){for(var usize index=0usize;index<count;index+=1usize){if(index==3usize){continue;}}for(;;){break;}})rhn";
+			R"rhn(void visit(usize count){for(usize index=0usize;index<count;index+=1usize){if(index==3usize){continue;}}for(;;){break;}})rhn";
 		ParseResult parsed = Parser(source).ParseModule();
 		ASSERT_FALSE(HasErrors(parsed.diagnostics));
 		const std::string formatted = Formatter().Format(source, *parsed.module);
 		EXPECT_NE(
-			formatted.find("for (var usize index = 0usize; index < count; index += 1usize) {"),
+			formatted.find("for (usize index = 0usize; index < count; index += 1usize) {"),
 			std::string::npos
 		);
 		EXPECT_NE(formatted.find("for (;;) {"), std::string::npos);
@@ -348,6 +348,25 @@ u32 second(bool flag) {
 		);
 		EXPECT_EQ(formatted.find("} // Doc"), std::string::npos);
 		EXPECT_EQ(formatted.find("} // Nested"), std::string::npos);
+
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
+
+	TEST(RheniumFormatter, FormatsBareDeclarationsIncrementDecrementAndSizeofAlignof)
+	{
+		const std::string source = R"rhn(
+export c++ usize demo(usize n){u32 x=0;for(usize i=0;i<n;i++){x++;x--;}return sizeof(const u8*)+alignof(u64);}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("export c++ usize demo(usize n) {"), std::string::npos);
+		EXPECT_NE(formatted.find("for (usize i = 0; i < n; i++) {"), std::string::npos);
+		EXPECT_NE(formatted.find("x++;"), std::string::npos);
+		EXPECT_NE(formatted.find("x--;"), std::string::npos);
+		EXPECT_NE(formatted.find("return sizeof(const u8*) + alignof(u64);"), std::string::npos);
 
 		ParseResult again = Parser(formatted).ParseModule();
 		ASSERT_FALSE(HasErrors(again.diagnostics));

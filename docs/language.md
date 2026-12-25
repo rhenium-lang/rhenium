@@ -91,7 +91,7 @@ bool is_gregorian_leap_year(u32 year) {
     return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
 }
 
-var u8 count = 3;       // 3 specializes to u8
+u8 count = 3;           // 3 specializes to u8
 count + 2;              // 2 specializes to u8; the result is u8
 2 + count;              // specialization is symmetric
 ```
@@ -133,8 +133,8 @@ floating literal, and use `true` rather than `bool(1)`. An ideal integer
 expression passed directly to a floating-point or boolean conversion is
 otherwise underconstrained and rejected.
 
-The selected type must represent each literal. Thus `var u8 byte = 255;` is
-valid, while `var u8 byte = 256;` and `byte + 300` are errors. Contextual
+The selected type must represent each literal. Thus `u8 byte = 255;` is
+valid, while `u8 byte = 256;` and `byte + 300` are errors. Contextual
 typing does not weaken checked arithmetic: `u32_value + 1` still requires a
 proof that the `u32` addition cannot overflow. A negative ideal expression
 requires a signed context; comparing an unsigned value with `-1` is an error,
@@ -147,8 +147,8 @@ width, but constants or proofs that require a magnitude above that limit are
 rejected rather than truncated.
 
 ```rhenium
-var u8 narrow = 1u8;
-var u32 wide = 2u32;
+u8 narrow = 1u8;
+u32 wide = 2u32;
 
 wide = narrow;          // error
 wide = u32(narrow);     // explicit and valid
@@ -172,7 +172,7 @@ Intentional modular arithmetic is lexical and conspicuous:
 
 ```rhenium
 u8 increment_modulo(u8 value) {
-    var u8 result = value;
+    u8 result = value;
     wrapping {
         result += 1u8;
     }
@@ -252,8 +252,8 @@ implicit width changes, no implicit integer-to-float conversion, and no C
 usual arithmetic conversions:
 
 ```rhenium
-var float32 single = 1.0;
-var float64 wide = 2.0float64;
+float32 single = 1.0;
+float64 wide = 2.0float64;
 
 wide = single;                 // error
 wide = float64(single);        // explicit widening
@@ -326,12 +326,12 @@ u32 n_choose_k(u32 n, u32 k) {
     if (k > n) {
         return 0u32;
     }
-    var u32[k] dp;
+    u32[k] dp;
     // ...
 }
 ```
 
-`var T[count] name;` declares a runtime-sized automatic array when `count` is
+`T[count] name;` declares a runtime-sized automatic array when `count` is
 not an integer literal. This is an owning local object, not a general
 first-class variable-length-array type. Its rules are:
 
@@ -439,33 +439,37 @@ parameters are forwarded. `out` does not allocate or imply ownership.
 
 ## 7. Variables and constants
 
-Local bindings use `const` or `var`:
+Local bindings are mutable by default and use `const` for immutable bindings:
 
 ```rhenium
 const u8 tag = input[position];
-var usize position = 0usize;
-position += 1usize;
+usize position = 0usize;
+position++;
 ```
 
-`const` requires an initializer and cannot be assigned again. `var` denotes a
-mutable object. Scalar function parameters are mutable local values, matching
-the C-familiar spelling used by algorithms such as `k = min(k, n - k);`.
-Slice parameter bindings remain stable views; their elements are mutable only
-when the slice type is not `const`. An `out` parameter denotes the caller's
-mutable result location.
+`const` requires an initializer and cannot be assigned again. For pointer and
+slice declarations (`const T*` and `const T[]`), `const` makes the pointee or
+elements read-only while leaving the local binding rebindable, matching C.
+Scalar function parameters are mutable local values, matching the C-familiar
+spelling used by algorithms such as `k = min(k, n - k);`. Slice parameter
+bindings remain stable views; their elements are mutable only when the slice
+type is not `const`. An `out` parameter denotes the caller's mutable result
+location.
 
 Augmented assignments perform the named operation at the lvalue's exact type:
-`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`. They are not
-aliases for plain assignment of the right operand.
+`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, and `>>=`. Statement-only
+postfix `++` and `--` increment or decrement a mutable concrete integer lvalue
+by `1` (checked by default, wrapping inside `wrapping { ... }`) and are never
+permitted as subexpressions.
 
-Use `wrapping { ... }` only around a region whose algorithm intentionally uses
-modular arithmetic, such as a hash or CRC. It is a lexical arithmetic mode, not
-an exception handler or a way to disable proof checking. Calls must be computed
-outside the region, and bounds, divisor, and shift-count obligations remain in
-force inside it.
+Bitwise `&`, `^`, and `|` have higher precedence than relational and equality
+comparisons, so `flags & mask == 0` parses as `(flags & mask) == 0`.
+`sizeof(T)` and `alignof(T)` evaluate at compile time to exact `usize` byte
+sizes and alignments.
 
-Expression statements evaluate for side effects and discard their result.
-There is no operand stack whose residual value can affect later control flow.
+Expression statements must contain a side-effecting call; pure no-op
+expressions such as `a * b;` are rejected. There is no operand stack whose
+residual value can affect later control flow.
 
 ## 8. Functions and control flow
 
@@ -473,8 +477,8 @@ Functions use braces and semicolon-terminated simple statements:
 
 ```rhenium
 u64 gcd(u64 first, u64 second) {
-    var u64 left = first;
-    var u64 right = second;
+    u64 left = first;
+    u64 right = second;
     while (right != 0u64) {
         const u64 remainder = left % right;
         left = right;
@@ -548,12 +552,12 @@ The C-style form uses Rhenium statements and declaration syntax inside the
 familiar three-clause header:
 
 ```rhenium
-for (var usize index = 0usize; index < output.len; index += 1usize) {
+for (usize index = 0usize; index < output.len; index++) {
     output[index] = 0u8;
 }
 ```
 
-The initializer may be empty, a `var`/`const` declaration, an assignment, or
+The initializer may be empty, a local declaration, an assignment, or
 an expression statement. The Boolean condition and iteration statement are
 also optional, so `for (;;) { ... }` is an unconditional loop. An initializer
 binding is scoped over all three clauses and the body. The iteration clause is
@@ -793,7 +797,8 @@ Implemented and tested end to end:
 - exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
 - fixed and runtime-sized automatic arrays, slices, pointer syntax, `noalias`,
   and scalar `out` parameters;
-- local `const`/`var`, all augmented assignments, expressions and calls;
+- local mutable and `const` declarations, all augmented assignments,
+  statement-only `++`/`--`, `sizeof`/`alignof`, expressions and calls;
 - `if`, `while`, C-style `for`, range-`for`, exhaustive `match`, `break`, `continue`,
   function-local `goto`/labels, lexical `wrapping` blocks, and return;
 - caller-checked `requires`, branch and short-circuit facts, inferred

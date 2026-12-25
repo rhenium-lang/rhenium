@@ -22,7 +22,7 @@ function-decl   ::= function-modifier* type IDENT parameters
                     requires-clause*
                     (block | ";") ;
 function-modifier ::= export-modifier | "inline" | "extern" ;
-export-modifier ::= "export" ("c" ("+" "+")?)? ;
+export-modifier ::= "export" ("c" ("++")?)? ;
 parameters      ::= "(" (parameter ("," parameter)* ","?)? ")" ;
 parameter       ::= parameter-qualifier* type IDENT ;
 parameter-qualifier ::= "noalias" | "out" ;
@@ -49,8 +49,9 @@ statement       ::= block
                   | wrapping-stmt
                   | label-stmt ;
 
-variable-decl   ::= ("const" | "var") local-type IDENT ("=" expression)? ";" ;
-assignment-stmt ::= expression assignment-op expression ";" ;
+variable-decl   ::= local-type IDENT ("=" expression)? ";" ;
+assignment-stmt ::= expression assignment-op expression ";"
+                  | expression ("++" | "--") ";" ;
 assignment-op   ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
                   | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 expression-stmt ::= expression ";" ;
@@ -64,11 +65,12 @@ range-for-stmt  ::= "for" "("? type IDENT "in" expression ")"? block ;
 c-for-stmt      ::= "for" "(" c-for-init? ";" expression? ";"
                     c-for-iteration? ")"
                     ("invariant" expression)? block ;
-c-for-init      ::= ("const" | "var") local-type IDENT ("=" expression)?
+c-for-init      ::= local-type IDENT ("=" expression)?
                   | assignment-clause
                   | expression ;
 c-for-iteration ::= assignment-clause | expression ;
-assignment-clause ::= expression assignment-op expression ;
+assignment-clause ::= expression assignment-op expression
+                    | expression ("++" | "--") ;
 match-stmt      ::= "match" "("? expression ")"? "{" match-arm+ "}" ;
 match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;
@@ -79,12 +81,12 @@ label-stmt      ::= IDENT ":" ;
 expression      ::= conditional ;
 conditional     ::= logical-or ("?" expression ":" conditional)? ;
 logical-or      ::= logical-and ("||" logical-and)* ;
-logical-and     ::= bit-or ("&&" bit-or)* ;
+logical-and     ::= equality ("&&" equality)* ;
+equality        ::= relational (("==" | "!=") relational)* ;
+relational      ::= bit-or (("<" | "<=" | ">" | ">=") bit-or)* ;
 bit-or          ::= bit-xor ("|" bit-xor)* ;
 bit-xor         ::= bit-and ("^" bit-and)* ;
-bit-and         ::= equality ("&" equality)* ;
-equality        ::= relational (("==" | "!=") relational)* ;
-relational      ::= shift (("<" | "<=" | ">" | ">=") shift)* ;
+bit-and         ::= shift ("&" shift)* ;
 shift           ::= additive (("<<" | ">>") additive)* ;
 additive        ::= multiplicative (("+" | "-") multiplicative)* ;
 multiplicative  ::= unary (("*" | "/" | "%") unary)* ;
@@ -97,6 +99,7 @@ range           ::= expression (".." | "..=") expression ;
 member          ::= "." IDENT ;
 primary         ::= INTEGER | FLOAT | STRING | BYTE_STRING | BYTE_CHAR
                   | "true" | "false" | IDENT | "." IDENT
+                  | ("sizeof" | "alignof") "(" type ")"
                   | "(" expression ")" | lut-expression ;
 
 lut-expression  ::= "lut" "(" "default" "=" expression ")" "{"
@@ -134,7 +137,20 @@ GCC/Clang Itanium C++ ABI and maps dotted module components to namespaces.
 
 The expression form of the final local `[...]` suffix denotes a runtime-sized
 automatic array when it is not a single integer literal. It is available only
-on a local `var`, may occur once, and must be the outermost suffix. The extent
-is parsed into the ordinary expression AST; semantic analysis requires it to
-be call-free and unsigned. Function parameters, results, globals, and reusable
-types therefore continue to use only literal fixed extents or `[]` slices.
+on a mutable local declaration, may occur once, and must be the outermost
+suffix. The extent is parsed into the ordinary expression AST; semantic
+analysis requires it to be call-free and unsigned. Function parameters,
+results, globals, and reusable types therefore continue to use only literal
+fixed extents or `[]` slices.
+
+Local declarations omit `var`: `T name = init;` declares a mutable local and
+`const T name = init;` declares an immutable local (for pointer and slice
+types, `const T*` and `const T[]` mark the pointee or elements read-only while
+keeping the local binding itself rebindable, matching C). Pure expression
+statements without side effects (such as `a * b;`) are rejected by semantic
+analysis, keeping `T* p;` unambiguous in a context-free streaming parser.
+
+Postfix `++` and `--` are statement-only forms (including C-style `for`
+iteration clauses) and are not expressions, avoiding evaluation-order hazards.
+Bitwise `&`, `^`, and `|` bind tighter than relational and equality
+comparisons so `flags & mask == 0` parses as `(flags & mask) == 0`.

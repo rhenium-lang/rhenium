@@ -11,11 +11,11 @@ u32 n_choose_k(u32 n, u32 k)
 requires k <= n
 requires binomial_fits(n, k, u32.max)
 {
-    var u32 selected = min(k, n - k);
-    var u32[selected + 1] dp;
+    u32 selected = min(k, n - k);
+    u32[selected + 1] dp;
     dp[0] = 1;
-    for (var u32 row = 0; row < n; row += 1) {
-        var u32 column = min(row + 1, selected);
+    for (u32 row = 0; row < n; row += 1) {
+        u32 column = min(row + 1, selected);
         for (; column > 0; column -= 1) {
             dp[column] += dp[column - 1];
         }

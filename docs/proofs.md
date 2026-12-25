@@ -275,7 +275,7 @@ Assignments invalidate every relation that depends on the assigned value.
 
 ## Runtime-sized automatic arrays
 
-A declaration such as `var u32[count] values;` contributes a captured length
+A declaration such as `u32[count] values;` contributes a captured length
 fact. The extent expression is proved before allocation, including overflow,
 division, conversion, indexing, and called-contract obligations inside it. The
 extent must also satisfy the allocation-size obligation
@@ -283,7 +283,7 @@ extent must also satisfy the allocation-size obligation
 
 The extent is evaluated once. If `count` is later assigned, its live scalar
 facts no longer describe `values.len`; the captured interval remains. For
-`var u8[count + 1u32] values`, the prover derives `count < values.len`
+`u8[count + 1u32] values`, the prover derives `count < values.len`
 directly from the extent expression, so `values[count]` needs no communicating
 guard. Runtime arrays are noncopyable owners, and only a temporary slice view
 may cross a call.
@@ -293,8 +293,8 @@ may cross a call.
 The `u32` extent arithmetic below is mathematically safe with only `k <= n`:
 
 ```rhenium
-var u32 selected = min(k, n - k);
-var u32[selected + 1] values;
+u32 selected = min(k, n - k);
+u32[selected + 1] values;
 ```
 
 Because `k` and `n - k` are nonnegative and sum to `n`, their minimum is at
@@ -324,11 +324,11 @@ u32 choose(u32 n, u32 k)
 requires k <= n
 requires binomial_fits(n, k, u32.max)
 {
-    var u32 selected = min(k, n - k);
-    var u32[selected + 1] values;
+    u32 selected = min(k, n - k);
+    u32[selected + 1] values;
     values[0] = 1;
-    for (var u32 row = 0; row < n; row += 1) {
-        var u32 column = min(row + 1, selected);
+    for (u32 row = 0; row < n; row += 1) {
+        u32 column = min(row + 1, selected);
         for (; column > 0; column -= 1) {
             values[column] += values[column - 1];
         }

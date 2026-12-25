@@ -22,7 +22,6 @@ namespace Rhenium
 		KwExtern,
 		KwEnum,
 		KwConst,
-		KwVar,
 		KwNoAlias,
 		KwOut,
 		KwRequires,
@@ -40,6 +39,8 @@ namespace Rhenium
 		KwMatch,
 		KwLut,
 		KwDefault,
+		KwSizeof,
+		KwAlignof,
 		KwTrue,
 		KwFalse,
 
@@ -69,6 +70,8 @@ namespace Rhenium
 		Less,
 		Greater,
 
+		PlusPlus,
+		MinusMinus,
 		PlusEqual,
 		MinusEqual,
 		StarEqual,

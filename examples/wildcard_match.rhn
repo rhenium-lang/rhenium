@@ -4,10 +4,10 @@ bool wildcard_match(const u8[] pattern, const u8[] text)
 requires pattern.len < usize.max
 requires text.len < usize.max
 {
-    var usize pattern_pos = 0;
-    var usize text_pos = 0;
-    var usize star_pos = pattern.len;
-    var usize retry_pos = 0;
+    usize pattern_pos = 0;
+    usize text_pos = 0;
+    usize star_pos = pattern.len;
+    usize retry_pos = 0;
     while (text_pos < text.len) {
         if (
             pattern_pos < pattern.len && (

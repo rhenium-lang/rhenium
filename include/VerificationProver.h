@@ -18,6 +18,7 @@ namespace Rhenium
 		ConversionPreservesValue,
 		ConversionProducesValidEnum,
 		IndexInBounds,
+		SubSliceInBounds,
 		RawPointerSafety,
 		RequiresClause,
 		LoopInvariant,

@@ -202,6 +202,7 @@ namespace Rhenium
 		AllocateAutomatic,
 		Length,
 		Index,
+		SubSlice,
 		BitExtract,
 		Member,
 		Convert,

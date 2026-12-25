@@ -1700,4 +1700,91 @@ MaybeDate bad() {
 		EXPECT_FALSE(bad_inv.proof.complete);
 		EXPECT_TRUE(HasProofMessage(bad_inv.proof, "cannot establish struct invariant for `Date`"));
 	}
+
+	TEST(RheniumVerificationProver, ProvesSubSliceBoundsDerivedLengthsAndLoopRebinding)
+	{
+		ProvedSource ok = Prove(R"rhn(
+struct NonEmpty {
+    const u8[] data;
+    invariant data.len > 0;
+}
+
+u8 head_after_skip(const u8[] data, usize skip)
+requires skip < data.len
+{
+    const u8[] tail = data[skip..data.len];
+    NonEmpty ne = { .data = tail };
+    return ne.data[0];
+}
+
+u8 first_of_window(const u8[] data, usize pos, usize len)
+requires len > 0
+requires pos <= data.len
+requires len <= data.len - pos
+{
+    const u8[] win = data[pos..pos + len];
+    return win[0];
+}
+
+u32 sum_tlv_first_bytes(const u8[] input) {
+    const u8[] cur = input;
+    u32 total = 0;
+    while (cur.len >= 2) {
+        const u8 n = cur[1];
+        const usize need = 2 + usize(n);
+        if (cur.len < need) {
+            break;
+        }
+        const u8[] payload = cur[2..need];
+        if (payload.len > 0) {
+            const u32 first = u32(payload[0]);
+            if (total <= u32.max - first) {
+                total += first;
+            }
+        }
+        cur = cur[need..cur.len];
+    }
+    return total;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource bad_order = Prove(R"rhn(
+const u8[] bad(const u8[] data, usize a, usize b)
+requires a <= data.len
+requires b <= data.len
+{
+    return data[b..a];
+}
+)rhn");
+		EXPECT_FALSE(bad_order.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_order.proof, "cannot establish that this sub-slice range is in bounds")
+		);
+
+		ProvedSource bad_end = Prove(R"rhn(
+const u8[] bad(const u8[] data, usize n) {
+    return data[0..n];
+}
+)rhn");
+		EXPECT_FALSE(bad_end.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_end.proof, "cannot establish that this sub-slice range is in bounds")
+		);
+
+		ProvedSource bad_empty = Prove(R"rhn(
+u8 bad(const u8[] data, usize skip)
+requires skip <= data.len
+{
+    const u8[] tail = data[skip..data.len];
+    return tail[0];
+}
+)rhn");
+		EXPECT_FALSE(bad_empty.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_empty.proof, "cannot establish that this index is in bounds"));
+	}
 }  // namespace

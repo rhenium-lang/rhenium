@@ -1350,12 +1350,11 @@ namespace Rhenium
 				Type field_type = ResolveType(field.type);
 				if (field_type.kind == Type::Kind::Void)
 					AddError(field.type.span, "struct field type cannot be void");
-				else if (field_type.kind == Type::Kind::Slice
-				         || field_type.kind == Type::Kind::DynamicArray)
+				else if (field_type.kind == Type::Kind::DynamicArray)
 					AddError(
 						field.type.span,
 						"struct field must have fixed inline storage",
-						"slice fields require lifetime proofs (Pass 3d)"
+						"runtime-sized arrays cannot be struct fields; use a slice `T[]`"
 					);
 				const std::uint32_t field_index =
 					static_cast<std::uint32_t>(symbol.fields.size());
@@ -1389,12 +1388,11 @@ namespace Rhenium
 			for (const UnionVariant& variant: tagged_union.variants)
 			{
 				Type variant_type = ResolveType(variant.type);
-				if (variant_type.kind == Type::Kind::Slice
-				    || variant_type.kind == Type::Kind::DynamicArray)
+				if (variant_type.kind == Type::Kind::DynamicArray)
 					AddError(
 						variant.type.span,
 						"union variant must have fixed inline storage",
-						"slice payloads require lifetime proofs (Pass 3d)"
+						"runtime-sized arrays cannot be union variants; use a slice `T[]`"
 					);
 				const std::uint32_t tag = static_cast<std::uint32_t>(symbol.variants.size());
 				if (!symbol.variant_indices.emplace(variant.name, tag).second)
@@ -1481,7 +1479,7 @@ namespace Rhenium
 					if (type.kind == Type::Kind::Array && type.element)
 						return check_self(check_self, *type.element);
 					return !type.IsError() && type.kind != Type::Kind::Void
-					    && type.kind != Type::Kind::Slice && type.kind != Type::Kind::DynamicArray;
+					    && type.kind != Type::Kind::DynamicArray;
 				};
 
 				if (s_it != m_model.structs.end())
@@ -1638,6 +1636,12 @@ namespace Rhenium
 					continue;
 				}
 				GlobalSymbol symbol{&global, global.name, ResolveType(global.type), &global};
+				if (TypeContainsSlice(symbol.type))
+					AddError(
+						global.type.span,
+						"global constants cannot contain slices",
+						"declare a fixed array `const T[N]` and view it as a slice at use sites"
+					);
 				if (!m_model.globals.emplace(global.name, std::move(symbol)).second)
 				{
 					AddError(global.span, "duplicate global declaration `" + global.name + "`");
@@ -1666,19 +1670,24 @@ namespace Rhenium
 				symbol.declaration = &function;
 				symbol.name        = function.name;
 				symbol.return_type = ResolveType(function.return_type);
-				if (symbol.return_type.kind == Type::Kind::Slice
-				    || symbol.return_type.kind == Type::Kind::Array)
+				if (symbol.return_type.kind == Type::Kind::Array)
 					AddError(
 						function.return_type.span,
-						"array and slice return types are not available in the proved native "
-						"subset",
-						"return a scalar or write through a proved slice/out parameter"
+						"by-value array return types are not part of the native ABI",
+						"return a slice, struct, union, or scalar, or write through a slice/out "
+						"parameter"
 					);
 				if (function.is_extern && TypeContainsInvariants(symbol.return_type))
 					AddError(
 						function.return_type.span,
 						"extern function cannot return a struct with invariants",
 						"foreign code cannot be proved to establish Rhenium struct invariants"
+					);
+				else if (function.is_extern && TypeContainsSlice(symbol.return_type))
+					AddError(
+						function.return_type.span,
+						"extern function cannot return a slice or aggregate containing slices",
+						"foreign code cannot be proved to establish Rhenium slice lifetimes"
 					);
 				symbol.is_extern      = function.is_extern;
 				symbol.export_linkage = function.export_linkage;
@@ -1701,19 +1710,24 @@ namespace Rhenium
 					if (parameter.out && type.kind != Type::Kind::Integer
 					    && type.kind != Type::Kind::Float && type.kind != Type::Kind::Bool
 					    && type.kind != Type::Kind::Enum && type.kind != Type::Kind::Pointer
-					    && type.kind != Type::Kind::Struct && type.kind != Type::Kind::Union)
+					    && type.kind != Type::Kind::Struct && type.kind != Type::Kind::Union
+					    && type.kind != Type::Kind::Slice)
 					{
 						AddError(
 							parameter.span,
-							"`out` currently requires a scalar, struct, union, or raw-pointer type",
-							"slice and array out-parameter ABI lowering is not implemented"
+							"`out` currently requires a scalar, slice, struct, union, or "
+							"raw-pointer type",
+							"array out-parameter ABI lowering is not implemented"
 						);
 					}
-					if (function.is_extern && parameter.out && TypeContainsInvariants(type))
+					if (function.is_extern && parameter.out
+					    && (TypeContainsInvariants(type) || TypeContainsSlice(type)))
 						AddError(
 							parameter.span,
-							"extern function `out` parameter cannot write a struct with invariants",
-							"foreign code cannot be proved to establish Rhenium struct invariants"
+							"extern function `out` parameter cannot write a slice or struct with "
+							"invariants",
+							"foreign code cannot be proved to establish Rhenium lifetimes or "
+							"invariants"
 						);
 					symbol.parameters.push_back(
 						ParameterSymbol{
@@ -1966,6 +1980,279 @@ namespace Rhenium
 		return false;
 	}
 
+	bool TypeChecker::TypeContainsSlice(const Type& type) const
+	{
+		if (type.kind == Type::Kind::Slice)
+			return true;
+		if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+		    && type.element)
+			return TypeContainsSlice(*type.element);
+		if (type.kind == Type::Kind::Struct)
+		{
+			const auto found = m_model.structs.find(type.name);
+			if (found == m_model.structs.end())
+				return false;
+			for (const StructFieldSymbol& field: found->second.fields)
+				if (TypeContainsSlice(field.type))
+					return true;
+			return false;
+		}
+		if (type.kind == Type::Kind::Union)
+		{
+			const auto found = m_model.unions.find(type.name);
+			if (found == m_model.unions.end())
+				return false;
+			for (const UnionVariantSymbol& variant: found->second.variants)
+				if (TypeContainsSlice(variant.type))
+					return true;
+			return false;
+		}
+		return false;
+	}
+
+	std::uint32_t TypeChecker::CurrentScopeDepth() const
+	{
+		return static_cast<std::uint32_t>(m_scopes.size());
+	}
+
+	void TypeChecker::CollectExprLifetimeSources(
+		const Expr&               expression,
+		std::vector<const void*>& sources,
+		std::uint32_t&            floor_depth
+	) const
+	{
+		const ExpressionInfo* info = m_model.Get(&expression);
+		if (!info || info->type.IsError())
+			return;
+		switch (expression.kind)
+		{
+			case Expr::Kind::ByteString:
+			case Expr::Kind::String: return;
+			case Expr::Kind::Name:
+				{
+					const auto global = m_model.globals.find(expression.text);
+					if (global != m_model.globals.end() && global->second.symbol == info->symbol)
+						return;
+					if (!info->symbol)
+						return;
+					const auto scope_it = m_var_decl_scope.find(info->symbol);
+					const std::uint32_t scope =
+						scope_it != m_var_decl_scope.end() ? scope_it->second : CurrentScopeDepth();
+					if (info->type.kind == Type::Kind::Array
+					    || info->type.kind == Type::Kind::DynamicArray)
+					{
+						floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, scope));
+						return;
+					}
+					if (TypeContainsSlice(info->type))
+						sources.push_back(info->symbol);
+					return;
+				}
+			case Expr::Kind::Index:
+				{
+					if (!expression.first)
+						return;
+					const ExpressionInfo* seq_info = m_model.Get(expression.first.get());
+					if (!seq_info)
+						return;
+					if (seq_info->type.kind == Type::Kind::Slice)
+					{
+						CollectExprLifetimeSources(*expression.first, sources, floor_depth);
+						return;
+					}
+					if (seq_info->type.kind == Type::Kind::Array
+					    || seq_info->type.kind == Type::Kind::DynamicArray)
+					{
+						// Sub-slicing an array or indexing into an array whose elements contain slices.
+						if (expression.second && expression.second->kind == Expr::Kind::Range)
+							CollectExprLifetimeSources(*expression.first, sources, floor_depth);
+						else
+							CollectExprLifetimeSources(*expression.first, sources, floor_depth);
+					}
+					return;
+				}
+			case Expr::Kind::Member:
+				{
+					if (!expression.first)
+						return;
+					if (info->type.kind == Type::Kind::Array
+					    || info->type.kind == Type::Kind::DynamicArray)
+					{
+						// Inline array field inside a struct/array: check if backed by a slice or global.
+						const Expr* cur = expression.first.get();
+						bool        via_slice = false;
+						while (cur)
+						{
+							const ExpressionInfo* ci = m_model.Get(cur);
+							if (ci && ci->type.kind == Type::Kind::Slice)
+							{
+								CollectExprLifetimeSources(*cur, sources, floor_depth);
+								via_slice = true;
+								break;
+							}
+							if (cur->kind == Expr::Kind::Member || cur->kind == Expr::Kind::Index)
+								cur = cur->first.get();
+							else
+								break;
+						}
+						if (!via_slice)
+						{
+							const Expr* base = RegionBase(&expression);
+							const void* root = RegionRoot(&expression, m_model);
+							if (base && root)
+							{
+								const auto g = m_model.globals.find(base->text);
+								if (g != m_model.globals.end() && g->second.symbol == root)
+									return;
+								const auto sc = m_var_decl_scope.find(root);
+								const std::uint32_t depth = sc != m_var_decl_scope.end()
+								                              ? sc->second
+								                              : CurrentScopeDepth();
+								floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, depth));
+							}
+							else
+								floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, CurrentScopeDepth()));
+						}
+						return;
+					}
+					CollectExprLifetimeSources(*expression.first, sources, floor_depth);
+					return;
+				}
+			case Expr::Kind::CompoundLiteral:
+				if (info->type.kind == Type::Kind::Array)
+				{
+					floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, CurrentScopeDepth()));
+					for (const Expr::InitializerItem& item: expression.initializers)
+						if (item.value)
+							CollectExprLifetimeSources(*item.value, sources, floor_depth);
+					return;
+				}
+				for (const Expr::InitializerItem& item: expression.initializers)
+					if (item.value)
+					{
+						const ExpressionInfo* item_info = m_model.Get(item.value.get());
+						if (item_info
+						    && (TypeContainsSlice(item_info->type)
+						        || item_info->type.kind == Type::Kind::Array
+						        || item_info->type.kind == Type::Kind::DynamicArray))
+							CollectExprLifetimeSources(*item.value, sources, floor_depth);
+					}
+				return;
+			case Expr::Kind::Conditional:
+				if (expression.second)
+					CollectExprLifetimeSources(*expression.second, sources, floor_depth);
+				if (expression.third)
+					CollectExprLifetimeSources(*expression.third, sources, floor_depth);
+				return;
+			case Expr::Kind::Call:
+				for (const auto& argument: expression.arguments)
+				{
+					if (!argument)
+						continue;
+					const ExpressionInfo* arg_info = m_model.Get(argument.get());
+					if (arg_info
+					    && (TypeContainsSlice(arg_info->type)
+					        || arg_info->type.kind == Type::Kind::Array
+					        || arg_info->type.kind == Type::Kind::DynamicArray))
+						CollectExprLifetimeSources(*argument, sources, floor_depth);
+				}
+				return;
+			default: return;
+		}
+	}
+
+	void TypeChecker::RecordViewFlow(
+		const void*       dst,
+		const Expr&       source_expr,
+		const SourceSpan& span,
+		bool              is_return
+	)
+	{
+		std::vector<const void*> sources;
+		std::uint32_t            floor_depth = 0;
+		CollectExprLifetimeSources(source_expr, sources, floor_depth);
+		if (sources.empty())
+			m_lifetime_edges.push_back(LifetimeEdge{dst, nullptr, floor_depth, span, is_return});
+		else
+			for (const void* src: sources)
+				m_lifetime_edges.push_back(LifetimeEdge{dst, src, floor_depth, span, is_return});
+	}
+
+	void TypeChecker::ValidateLifetimes()
+	{
+		bool changed = true;
+		for (std::size_t iter = 0; changed && iter <= m_lifetime_edges.size() + 2; ++iter)
+		{
+			changed = false;
+			for (const LifetimeEdge& edge: m_lifetime_edges)
+			{
+				if (edge.is_return || !edge.dst)
+					continue;
+				std::uint32_t candidate = edge.floor_depth;
+				if (edge.src)
+				{
+					const auto it = m_var_lifetime.find(edge.src);
+					if (it != m_var_lifetime.end())
+						candidate = std::max(candidate, it->second);
+				}
+				std::uint32_t& dst_life = m_var_lifetime[edge.dst];
+				if (candidate > dst_life)
+				{
+					dst_life = candidate;
+					changed  = true;
+				}
+			}
+		}
+
+		std::unordered_set<std::uint64_t> reported;
+		auto span_key = [](const SourceSpan& s) -> std::uint64_t
+		{
+			return (static_cast<std::uint64_t>(s.begin.offset) << 32) | s.end.offset;
+		};
+		for (const LifetimeEdge& edge: m_lifetime_edges)
+		{
+			std::uint32_t effective = edge.floor_depth;
+			if (edge.src)
+			{
+				const auto it = m_var_lifetime.find(edge.src);
+				if (it != m_var_lifetime.end())
+					effective = std::max(effective, it->second);
+			}
+			if (edge.is_return)
+			{
+				if (effective > 1 && reported.insert(span_key(edge.span)).second)
+					AddError(
+						edge.span,
+						"cannot return a slice or view backed by local or automatic storage",
+						"returned slices may only reference global constants or caller slice "
+						"parameters"
+					);
+				continue;
+			}
+			if (!edge.dst)
+				continue;
+			const auto sc = m_var_decl_scope.find(edge.dst);
+			if (sc == m_var_decl_scope.end())
+				continue;
+			if (effective > sc->second && reported.insert(span_key(edge.span)).second)
+			{
+				if (sc->second <= 1)
+					AddError(
+						edge.span,
+						"cannot store a view of local storage into an `out` parameter",
+						"the local storage ends before the caller can observe the `out` view"
+					);
+				else
+					AddError(
+						edge.span,
+						"slice or view would outlive its backing local storage",
+						"a view referencing an inner-scope buffer cannot be stored in an "
+						"outer-scope variable"
+					);
+			}
+		}
+	}
+
 	void TypeChecker::CheckStructInvariants(const Module& module)
 	{
 		for (const auto& declaration: module.declarations)
@@ -2051,17 +2338,23 @@ namespace Rhenium
 		m_wrapping_depth   = 0;
 		m_labels.clear();
 		m_gotos.clear();
+		m_var_decl_scope.clear();
+		m_var_lifetime.clear();
+		m_lifetime_edges.clear();
 		ValidateJumps(function);
 		PushScope();
 		for (const ParameterSymbol& parameter: m_current_function->parameters)
 		{
+			m_var_decl_scope[parameter.symbol] = 1;
+			m_var_lifetime[parameter.symbol]   = 1;
 			if (!m_scopes.back()
 			         .emplace(
 						 parameter.name,
 						 Variable{
 							 parameter.type,
 							 parameter.symbol,
-							 parameter.out || parameter.type.kind != Type::Kind::Slice
+							 parameter.out || parameter.type.kind != Type::Kind::Slice,
+							 1
 						 }
 					 )
 			         .second)
@@ -2087,6 +2380,7 @@ namespace Rhenium
 		if (function.body)
 		{
 			CheckStatement(*function.body);
+			ValidateLifetimes();
 			if (m_current_function->return_type.kind != Type::Kind::Void
 			    && !Terminates(function.body.get()))
 			{
@@ -2203,12 +2497,6 @@ namespace Rhenium
 						);
 					if (type.kind == Type::Kind::Void)
 						AddError(statement.span, "local variable type cannot be void");
-					if (type.kind == Type::Kind::Slice)
-						AddError(
-							statement.span,
-							"local slice bindings are not available in the proved language subset",
-							"use slice parameters and pass arrays directly to slice parameters"
-						);
 					if (type.kind == Type::Kind::DynamicArray && statement.is_const)
 						AddError(
 							statement.span,
@@ -2220,17 +2508,32 @@ namespace Rhenium
 							"runtime-sized array initializers are not implemented",
 							"the automatic array is zero-initialized"
 						);
-					if (type.kind == Type::Kind::DynamicArray && TypeContainsInvariants(type))
+					if (type.kind == Type::Kind::DynamicArray
+					    && (TypeContainsInvariants(type) || TypeContainsSlice(type)))
 						AddError(
 							statement.span,
-							"runtime-sized array elements cannot require struct invariants",
-							"zero-initialized runtime arrays cannot establish struct invariants"
+							"runtime-sized array elements cannot require struct invariants or "
+							"contain slices",
+							"zero-initialized runtime arrays cannot establish struct invariants "
+							"or non-null views"
+						);
+					else if (!statement.expression && type.kind == Type::Kind::Slice)
+						AddError(
+							statement.span,
+							"local slice variable `" + statement.name
+								+ "` requires an explicit initializer"
 						);
 					else if (!statement.expression && type.kind == Type::Kind::Union)
 						AddError(
 							statement.span,
 							"tagged union variable `" + statement.name
 								+ "` requires an explicit initializer"
+						);
+					else if (!statement.expression && TypeContainsSlice(type))
+						AddError(
+							statement.span,
+							"variable of type `" + type.ToString()
+								+ "` contains a slice and requires an explicit initializer"
 						);
 					else if (!statement.expression && TypeContainsInvariants(type))
 						AddError(
@@ -2255,6 +2558,11 @@ namespace Rhenium
 					}
 					if (m_scopes.empty())
 						PushScope();
+					const std::uint32_t scope_depth = CurrentScopeDepth();
+					m_var_decl_scope[&statement]    = scope_depth;
+					m_var_lifetime[&statement]      = 0;
+					if (statement.expression && TypeContainsSlice(type))
+						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (m_scopes.back().count(statement.name) != 0)
 					{
 						AddError(
@@ -2265,7 +2573,7 @@ namespace Rhenium
 					else
 						m_scopes.back().emplace(
 							statement.name,
-							Variable{type, &statement, !statement.is_const}
+							Variable{type, &statement, !statement.is_const, scope_depth}
 						);
 					break;
 				}
@@ -2353,7 +2661,17 @@ namespace Rhenium
 							);
 					}
 					else
+					{
 						MakeAssignable(*statement.expression, value, target.type, "assignment");
+						if (TypeContainsSlice(target.type))
+							if (const void* dst_root = RegionRoot(statement.condition.get(), m_model))
+								RecordViewFlow(
+									dst_root,
+									*statement.expression,
+									statement.span,
+									false
+								);
+					}
 					if (statement.operation != "=" && target.type.IsConcreteFloat())
 					{
 						const bool supported =
@@ -2398,6 +2716,8 @@ namespace Rhenium
 						m_current_function->return_type,
 						"return value"
 					);
+					if (TypeContainsSlice(m_current_function->return_type))
+						RecordViewFlow(nullptr, *statement.expression, statement.span, true);
 				}
 				else if (m_current_function->return_type.kind != Type::Kind::Void)
 				{
@@ -2459,6 +2779,11 @@ namespace Rhenium
 						);
 					}
 					PushScope();
+					const std::uint32_t loop_scope = CurrentScopeDepth();
+					m_var_decl_scope[&statement]   = loop_scope;
+					m_var_lifetime[&statement]     = 0;
+					if (TypeContainsSlice(loop_type))
+						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (m_scopes.back().count(statement.name) != 0)
 						AddError(
 							statement.span,
@@ -2467,7 +2792,7 @@ namespace Rhenium
 					else
 						m_scopes.back().emplace(
 							statement.name,
-							Variable{loop_type, &statement, false}
+							Variable{loop_type, &statement, false, loop_scope}
 						);
 					++m_loop_depth;
 					if (statement.then_branch)
@@ -2643,11 +2968,21 @@ namespace Rhenium
 							PushScope();
 							if (!is_void && binding_expr && binding_expr->text != "_")
 							{
+								const std::uint32_t arm_scope   = CurrentScopeDepth();
+								m_var_decl_scope[binding_expr]  = arm_scope;
+								m_var_lifetime[binding_expr]    = 0;
+								if (TypeContainsSlice(variant.type))
+									RecordViewFlow(
+										binding_expr,
+										*statement.expression,
+										binding_expr->span,
+										false
+									);
 								arm_info.binding_name   = binding_expr->text;
 								arm_info.binding_symbol = binding_expr;
 								m_scopes.back().emplace(
 									binding_expr->text,
-									Variable{variant.type, binding_expr, false}
+									Variable{variant.type, binding_expr, false, arm_scope}
 								);
 							}
 							arm_infos[index] = std::move(arm_info);
@@ -3355,7 +3690,64 @@ namespace Rhenium
 						break;
 					}
 					ExpressionInfo sequence = CheckExpression(*expression.first);
-					ExpressionInfo index    = CheckExpression(*expression.second);
+					if (expression.second && expression.second->kind == Expr::Kind::Range)
+					{
+						if (expression.second->text != "..")
+							AddError(
+								expression.second->span,
+								"sub-slice ranges must be half-open `[start..end]`"
+							);
+						const Type     usize_type = Type::Integer(64, false, "usize");
+						ExpressionInfo start_info = CheckExpression(*expression.second->first);
+						ExpressionInfo end_info   = CheckExpression(*expression.second->second);
+						if (start_info.type.kind == Type::Kind::UntypedInteger)
+							MakeAssignable(
+								*expression.second->first,
+								start_info,
+								usize_type,
+								"sub-slice start"
+							);
+						if (end_info.type.kind == Type::Kind::UntypedInteger)
+							MakeAssignable(
+								*expression.second->second,
+								end_info,
+								usize_type,
+								"sub-slice end"
+							);
+						if (!start_info.type.IsError()
+						    && (!start_info.type.IsInteger()
+						        || (start_info.type.IsConcreteInteger()
+						            && start_info.type.is_signed)))
+							AddError(
+								expression.second->first->span,
+								"sub-slice start must be an unsigned integer"
+							);
+						if (!end_info.type.IsError()
+						    && (!end_info.type.IsInteger()
+						        || (end_info.type.IsConcreteInteger() && end_info.type.is_signed)))
+							AddError(
+								expression.second->second->span,
+								"sub-slice end must be an unsigned integer"
+							);
+						if (!sequence.type.IsSequence() || !sequence.type.element)
+						{
+							AddError(
+								expression.first->span,
+								"sub-slicing requires an array or slice"
+							);
+							result.type = Type::Error();
+						}
+						else
+						{
+							const bool element_const =
+								sequence.type.kind == Type::Kind::Slice
+									? sequence.type.is_const
+									: (!sequence.is_mutable || sequence.type.is_const);
+							result.type = Type::Slice(*sequence.type.element, element_const);
+						}
+						break;
+					}
+					ExpressionInfo index = CheckExpression(*expression.second);
 					if (index.type.kind == Type::Kind::UntypedInteger)
 					{
 						const Type usize_type = Type::Integer(64, false, "usize");
@@ -3931,6 +4323,29 @@ namespace Rhenium
 					"`out` argument must be a mutable lvalue"
 				);
 			}
+			if (parameter.out && TypeContainsSlice(parameter.type))
+			{
+				if (const void* dst_root = RegionRoot(expression.arguments[index].get(), m_model))
+				{
+					for (std::size_t other = 0; other < count; ++other)
+					{
+						if (other == index)
+							continue;
+						const ExpressionInfo* other_info =
+							m_model.Get(expression.arguments[other].get());
+						if (other_info
+						    && (TypeContainsSlice(other_info->type)
+						        || other_info->type.kind == Type::Kind::Array
+						        || other_info->type.kind == Type::Kind::DynamicArray))
+							RecordViewFlow(
+								dst_root,
+								*expression.arguments[other],
+								expression.arguments[index]->span,
+								false
+							);
+					}
+				}
+			}
 		}
 		CheckCallDisjointness(expression, symbol);
 		result.type   = symbol.return_type;
@@ -3949,22 +4364,69 @@ namespace Rhenium
 		};
 		struct Origin
 		{
-			OriginKind  kind             = OriginKind::Unknown;
-			const void* symbol           = nullptr;
-			bool        contract_noalias = false;
-			bool        contract_out     = false;
+			OriginKind  kind                 = OriginKind::Unknown;
+			const void* symbol               = nullptr;
+			bool        contract_noalias     = false;
+			bool        contract_out         = false;
+			bool        unaliased_local_slot = false;
+			bool        is_slice             = false;
 		};
 
-		auto origin_for = [&](const Expr& argument) -> Origin
+		auto type_contains_array = [&](const auto& self, const Type& type) -> bool
 		{
+			if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+				return true;
+			if (type.kind == Type::Kind::Struct)
+			{
+				const auto found = m_model.structs.find(type.name);
+				if (found == m_model.structs.end())
+					return false;
+				for (const StructFieldSymbol& field: found->second.fields)
+					if (self(self, field.type))
+						return true;
+				return false;
+			}
+			if (type.kind == Type::Kind::Union)
+			{
+				const auto found = m_model.unions.find(type.name);
+				if (found == m_model.unions.end())
+					return false;
+				for (const UnionVariantSymbol& variant: found->second.variants)
+					if (self(self, variant.type))
+						return true;
+				return false;
+			}
+			return false;
+		};
+
+		auto is_direct_member_chain = [&](const Expr& argument) -> bool
+		{
+			const Expr* cur = &argument;
+			while (cur)
+			{
+				if (cur->kind == Expr::Kind::Name)
+					return true;
+				if (cur->kind == Expr::Kind::Member && cur->first)
+					cur = cur->first.get();
+				else
+					return false;
+			}
+			return false;
+		};
+
+		auto origin_for = [&](const Expr& argument, bool is_out_param) -> Origin
+		{
+			const ExpressionInfo* arg_info = m_model.Get(&argument);
+			const bool            arg_is_slice =
+				arg_info && arg_info->type.kind == Type::Kind::Slice;
 			const Expr* base = RegionBase(&argument);
 			const void* root = RegionRoot(&argument, m_model);
 			if (!base || !root)
-				return {};
+				return Origin{OriginKind::Unknown, nullptr, false, false, false, arg_is_slice};
 			const auto global = m_model.globals.find(base->text);
 			if (global != m_model.globals.end() && global->second.symbol == root)
 			{
-				return Origin{OriginKind::Global, root, false, false};
+				return Origin{OriginKind::Global, root, false, false, false, arg_is_slice};
 			}
 			if (m_current_function)
 				for (const ParameterSymbol& parameter: m_current_function->parameters)
@@ -3973,18 +4435,27 @@ namespace Rhenium
 						const bool borrowed = parameter.out
 						                   || parameter.type.kind == Type::Kind::Slice
 						                   || parameter.type.kind == Type::Kind::Pointer;
+						const bool unaliased_slot =
+							is_out_param && !borrowed && is_direct_member_chain(argument)
+							&& !type_contains_array(type_contains_array, parameter.type);
 						return Origin{
 							borrowed ? OriginKind::Borrowed : OriginKind::Local,
 							root,
 							parameter.noalias,
-							parameter.out
+							parameter.out,
+							unaliased_slot,
+							arg_is_slice
 						};
 					}
-			const ExpressionInfo* info = m_model.Get(&argument);
-			if (argument.kind == Expr::Kind::Name && info
-			    && (info->type.kind == Type::Kind::Pointer || info->type.kind == Type::Kind::Slice))
-				return {};
-			return Origin{OriginKind::Local, root, false, false};
+			const ExpressionInfo* base_info = m_model.Get(base);
+			if (is_out_param && is_direct_member_chain(argument) && base_info
+			    && !type_contains_array(type_contains_array, base_info->type))
+				return Origin{OriginKind::Local, root, false, false, true, arg_is_slice};
+			if (argument.kind == Expr::Kind::Name && arg_info
+			    && (arg_info->type.kind == Type::Kind::Pointer
+			        || arg_info->type.kind == Type::Kind::Slice))
+				return Origin{OriginKind::Unknown, root, false, false, false, arg_is_slice};
+			return Origin{OriginKind::Local, root, false, false, false, arg_is_slice};
 		};
 		auto is_memory_parameter = [](const ParameterSymbol& parameter)
 		{
@@ -3993,8 +4464,14 @@ namespace Rhenium
 		};
 		auto disjoint = [](const Origin& left, const Origin& right, bool out_required)
 		{
+			if (left.symbol && right.symbol && left.symbol == right.symbol)
+				return false;
+			if (left.unaliased_local_slot && right.is_slice)
+				return true;
+			if (right.unaliased_local_slot && left.is_slice)
+				return true;
 			if (!left.symbol || !right.symbol || left.kind == OriginKind::Unknown
-			    || right.kind == OriginKind::Unknown || left.symbol == right.symbol)
+			    || right.kind == OriginKind::Unknown)
 				return false;
 			if (left.kind == OriginKind::Local || right.kind == OriginKind::Local)
 				return true;
@@ -4019,8 +4496,10 @@ namespace Rhenium
 					function.parameters[left].out || function.parameters[right].out;
 				if (!noalias_required && !out_required)
 					continue;
-				const Origin left_origin  = origin_for(*call.arguments[left]);
-				const Origin right_origin = origin_for(*call.arguments[right]);
+				const Origin left_origin =
+					origin_for(*call.arguments[left], function.parameters[left].out);
+				const Origin right_origin =
+					origin_for(*call.arguments[right], function.parameters[right].out);
 				if (disjoint(left_origin, right_origin, out_required))
 					continue;
 				AddError(
@@ -5073,6 +5552,38 @@ namespace Rhenium
 		if (value.type == target || value.type.IsError() || target.IsError())
 		{
 			return true;
+		}
+		if (target.kind == Type::Kind::Slice && target.element
+		    && (value.type.kind == Type::Kind::Array || value.type.kind == Type::Kind::DynamicArray)
+		    && value.type.element && *value.type.element == *target.element)
+		{
+			if (!target.is_const && (!value.is_mutable || value.type.is_const))
+			{
+				AddError(
+					expression.span,
+					"cannot create mutable slice from immutable array",
+					"array storage is `const`, while destination requires `" + target.ToString()
+						+ "`"
+				);
+				return false;
+			}
+			return true;
+		}
+		if (target.kind == Type::Kind::Slice && value.type.kind == Type::Kind::Slice
+		    && target.element && value.type.element && *target.element == *value.type.element)
+		{
+			if (target.is_const && !value.type.is_const)
+				return true;
+			if (!target.is_const && value.type.is_const)
+			{
+				AddError(
+					expression.span,
+					"cannot convert read-only slice to mutable slice",
+					"source is `" + value.type.ToString() + "`, while destination requires `"
+						+ target.ToString() + "`"
+				);
+				return false;
+			}
 		}
 		if (value.type.kind == Type::Kind::UntypedInteger
 		    && (target.IsConcreteInteger() || target.kind == Type::Kind::Enum))

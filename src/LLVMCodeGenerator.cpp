@@ -399,8 +399,8 @@ namespace Rhenium
 								return found->second;
 							return LLVM().LLVMInt8TypeInContext(m_context.get());
 						}
+					case Type::Kind::Slice: return SliceStructType();
 					case Type::Kind::DynamicArray:
-					case Type::Kind::Slice:
 					case Type::Kind::Pointer:
 						return LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
 					case Type::Kind::UntypedInteger:
@@ -410,6 +410,23 @@ namespace Rhenium
 					case Type::Kind::Error: return LLVM().LLVMInt8TypeInContext(m_context.get());
 				}
 				return LLVM().LLVMInt8TypeInContext(m_context.get());
+			}
+
+			LLVMTypeRef SliceStructType() const
+			{
+				LLVMTypeRef fields[2] = {
+					LLVM().LLVMPointerTypeInContext(m_context.get(), 0),
+					LLVM().LLVMInt64TypeInContext(m_context.get()),
+				};
+				return LLVM().LLVMStructTypeInContext(m_context.get(), fields, 2, 0);
+			}
+
+			LLVMValueRef PackSlice(LLVMValueRef pointer, LLVMValueRef length)
+			{
+				LLVMValueRef slice = LLVM().LLVMGetUndef(SliceStructType());
+				slice = LLVM().LLVMBuildInsertValue(m_builder.get(), slice, pointer, 0, "slice.ptr");
+				slice = LLVM().LLVMBuildInsertValue(m_builder.get(), slice, length, 1, "slice.len");
+				return slice;
 			}
 
 			void AddAttribute(LLVMValueRef function, unsigned index, const char* name)
@@ -1292,7 +1309,8 @@ namespace Rhenium
 						if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
 							if (const char* extension = ExtensionAttribute(parameter.type))
 								AddAttribute(value, llvm_index + 1, extension);
-						if (parameter.type.kind == Type::Kind::Slice && parameter.type.is_const)
+						if (!parameter.out && parameter.type.kind == Type::Kind::Slice
+						    && parameter.type.is_const)
 							AddAttribute(value, llvm_index + 1, "readonly");
 						++llvm_index;
 						if (parameter.type.kind == Type::Kind::Slice && !parameter.out)
@@ -1734,6 +1752,26 @@ namespace Rhenium
 				const SourceSpan& span
 			)
 			{
+				if (expected.kind == Type::Kind::Slice)
+				{
+					if (value.type.kind == Type::Kind::Slice && value.value
+					    && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(value.value))
+					           == LLVMStructTypeKind)
+						return value.value;
+					LLVMValueRef ptr = SequencePointer(value);
+					LLVMValueRef len = SequenceLength(value);
+					if (ptr && len)
+						return PackSlice(ptr, len);
+					if (value.address)
+						return LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							SliceStructType(),
+							value.address,
+							"slice.value"
+						);
+					AddError(span, "cannot materialize slice value for native lowering");
+					return nullptr;
+				}
 				if (value.value)
 					return value.value;
 				if ((expected.kind == Type::Kind::Array || expected.kind == Type::Kind::Struct
@@ -2262,6 +2300,51 @@ namespace Rhenium
 							if (expression.first->kind == Expr::Kind::Member
 							    && expression.first->text == "bits")
 								return EmitBits(expression, result.type);
+							if (expression.second && expression.second->kind == Expr::Kind::Range
+							    && expression.second->first && expression.second->second)
+							{
+								Value       sequence  = EmitExpression(*expression.first);
+								Value       start_val = EmitExpression(*expression.second->first);
+								Value       end_val   = EmitExpression(*expression.second->second);
+								LLVMTypeRef usize_type =
+									LLVM().LLVMInt64TypeInContext(m_context.get());
+								auto to_usize = [&](LLVMValueRef v, const char* name)
+								{
+									if (v
+									    && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(v))
+									           == LLVMIntegerTypeKind
+									    && LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(v)) != 64)
+										return LLVM().LLVMBuildIntCast2(
+											m_builder.get(),
+											v,
+											usize_type,
+											false,
+											name
+										);
+									return v;
+								};
+								LLVMValueRef start_i64 =
+									to_usize(start_val.value, "subslice.start");
+								LLVMValueRef end_i64  = to_usize(end_val.value, "subslice.end");
+								LLVMValueRef base_ptr = SequencePointer(sequence);
+								LLVMValueRef sub_ptr  = LLVM().LLVMBuildGEP2(
+                                    m_builder.get(),
+                                    LowerType(*result.type.element),
+                                    base_ptr,
+                                    &start_i64,
+                                    1,
+                                    "subslice.ptr"
+                                );
+								LLVMValueRef sub_len = LLVM().LLVMBuildSub(
+									m_builder.get(),
+									end_i64,
+									start_i64,
+									"subslice.len"
+								);
+								LLVM().LLVMSetNUW(sub_len, 1);
+								result.value = PackSlice(sub_ptr, sub_len);
+								break;
+							}
 							result.address = EmitAddress(expression);
 							if (result.type.kind == Type::Kind::Array)
 								result.length = LLVM().LLVMConstInt(
@@ -2306,8 +2389,20 @@ namespace Rhenium
 					result.address = local->address;
 					if (type.kind == Type::Kind::Slice)
 					{
-						result.value  = local->pointer;
-						result.length = local->length;
+						if (local->pointer)
+						{
+							result.value  = local->pointer;
+							result.length = local->length;
+						}
+						else if (local->address)
+						{
+							result.value = LLVM().LLVMBuildLoad2(
+								m_builder.get(),
+								SliceStructType(),
+								local->address,
+								expression.text.c_str()
+							);
+						}
 					}
 					else if (type.kind == Type::Kind::Array)
 					{
@@ -3286,8 +3381,38 @@ namespace Rhenium
 
 			LLVMValueRef SequencePointer(const Value& sequence)
 			{
-				if (sequence.type.kind == Type::Kind::Slice
-				    || sequence.type.kind == Type::Kind::Pointer)
+				if (sequence.type.kind == Type::Kind::Slice)
+				{
+					if (sequence.value)
+					{
+						if (LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(sequence.value))
+						    == LLVMStructTypeKind)
+							return LLVM().LLVMBuildExtractValue(
+								m_builder.get(),
+								sequence.value,
+								0,
+								"slice.ptr"
+							);
+						return sequence.value;
+					}
+					if (sequence.address)
+					{
+						LLVMValueRef loaded = LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							SliceStructType(),
+							sequence.address,
+							"slice.load"
+						);
+						return LLVM().LLVMBuildExtractValue(
+							m_builder.get(),
+							loaded,
+							0,
+							"slice.ptr"
+						);
+					}
+					return nullptr;
+				}
+				if (sequence.type.kind == Type::Kind::Pointer)
 					return sequence.value;
 				if (sequence.type.kind == Type::Kind::DynamicArray)
 					return sequence.address;
@@ -3320,7 +3445,7 @@ namespace Rhenium
 				return nullptr;
 			}
 
-			LLVMValueRef SequenceLength(const Value& sequence) const
+			LLVMValueRef SequenceLength(const Value& sequence)
 			{
 				if (sequence.type.kind == Type::Kind::Array)
 					return LLVM().LLVMConstInt(
@@ -3328,6 +3453,36 @@ namespace Rhenium
 						sequence.type.array_length,
 						false
 					);
+				if (sequence.type.kind == Type::Kind::Slice)
+				{
+					if (sequence.length)
+						return sequence.length;
+					if (sequence.value
+					    && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(sequence.value))
+					           == LLVMStructTypeKind)
+						return LLVM().LLVMBuildExtractValue(
+							m_builder.get(),
+							sequence.value,
+							1,
+							"slice.len"
+						);
+					if (sequence.address)
+					{
+						LLVMValueRef loaded = LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							SliceStructType(),
+							sequence.address,
+							"slice.load"
+						);
+						return LLVM().LLVMBuildExtractValue(
+							m_builder.get(),
+							loaded,
+							1,
+							"slice.len"
+						);
+					}
+					return nullptr;
+				}
 				return sequence.length;
 			}
 

@@ -219,6 +219,7 @@ namespace Rhenium
 				case VerificationOperation::AllocateAutomatic: return "automatic.allocate";
 				case VerificationOperation::Length: return "length";
 				case VerificationOperation::Index: return "index";
+				case VerificationOperation::SubSlice: return "subslice";
 				case VerificationOperation::BitExtract: return "bit.extract";
 				case VerificationOperation::Member: return "member";
 				case VerificationOperation::Convert: return "convert";
@@ -2753,6 +2754,25 @@ namespace Rhenium
 								3
 							);
 						}
+						if (expression.second && expression.second->kind == Expr::Kind::Range
+						    && expression.second->first && expression.second->second)
+						{
+							const ValueId operands[] = {
+								LowerExpression(*expression.first, origin),
+								LowerExpression(*expression.second->first, origin),
+								LowerExpression(*expression.second->second, origin),
+							};
+							const InstructionId instruction = Emit(
+								VerificationOperation::SubSlice,
+								TypeFor(expression),
+								origin,
+								operands,
+								3
+							);
+							m_function.instructions[instruction.value].region =
+								RegionForExpression(*expression.first, origin);
+							return m_function.instructions[instruction.value].result;
+						}
 						const ValueId operands[] = {
 							LowerExpression(*expression.first, origin),
 							LowerExpression(*expression.second, origin),
@@ -4465,6 +4485,9 @@ namespace Rhenium
 					if (instruction.callee && !InRange(instruction.callee, module.functions.size()))
 						issue(instruction.origin, "call has an invalid callee function ID");
 				}
+				if (instruction.operation == VerificationOperation::SubSlice
+				    && instruction.operand_count != 3)
+					issue(instruction.origin, "subslice instruction must have three operands");
 				if (instruction.operation == VerificationOperation::BinomialFits)
 				{
 					if (instruction.operand_count != 3)

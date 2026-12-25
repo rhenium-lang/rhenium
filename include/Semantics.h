@@ -233,9 +233,19 @@ namespace Rhenium
 	private:
 		struct Variable
 		{
-			Type        type;
-			const void* symbol     = nullptr;
-			bool        is_mutable = false;
+			Type          type;
+			const void*   symbol     = nullptr;
+			bool          is_mutable = false;
+			std::uint32_t decl_scope = 0;
+		};
+
+		struct LifetimeEdge
+		{
+			const void*   dst         = nullptr;
+			const void*   src         = nullptr;
+			std::uint32_t floor_depth = 0;
+			SourceSpan    span;
+			bool          is_return   = false;
 		};
 
 		Type           ResolveType(const TypeSyntax& syntax);
@@ -256,6 +266,20 @@ namespace Rhenium
 		ExpressionInfo CheckCompoundLiteral(const Expr& expression, const Type* expected);
 		void           CheckStructInvariants(const Module& module);
 		bool           TypeContainsInvariants(const Type& type) const;
+		bool           TypeContainsSlice(const Type& type) const;
+		std::uint32_t  CurrentScopeDepth() const;
+		void           CollectExprLifetimeSources(
+			const Expr&               expression,
+			std::vector<const void*>& sources,
+			std::uint32_t&            floor_depth
+		) const;
+		void           RecordViewFlow(
+			const void*       dst,
+			const Expr&       source_expr,
+			const SourceSpan& span,
+			bool              is_return
+		);
+		void           ValidateLifetimes();
 		struct ConstantRange
 		{
 			std::uint64_t lower          = 0;
@@ -302,6 +326,9 @@ namespace Rhenium
 
 		SemanticModel                                          m_model;
 		std::vector<std::unordered_map<std::string, Variable>> m_scopes;
+		std::unordered_map<const void*, std::uint32_t>         m_var_decl_scope;
+		std::unordered_map<const void*, std::uint32_t>         m_var_lifetime;
+		std::vector<LifetimeEdge>                              m_lifetime_edges;
 		std::vector<const Stmt*>                               m_labels;
 		std::vector<const Stmt*>                               m_gotos;
 		const FunctionSymbol*                                  m_current_function = nullptr;

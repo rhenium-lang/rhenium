@@ -126,6 +126,7 @@
 	X(LLVMSetValueName2)                                                                           \
 	X(LLVMStructCreateNamed)                                                                       \
 	X(LLVMStructSetBody)                                                                           \
+	X(LLVMStructTypeInContext)                                                                     \
 	X(LLVMTargetMachineEmitToFile)                                                                 \
 	X(LLVMTypeOf)                                                                                  \
 	X(LLVMVerifyModule)                                                                            \

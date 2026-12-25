@@ -439,9 +439,11 @@ u16 bad(u8 narrow) {
 	{
 		Checked checked = TypeCheck(R"rhn(extern void bad_noalias(noalias u8 scalar);
 extern void bad_out(out u8[] bytes);
+void bad_out_array(out u8[4] bytes) {}
 extern void bad_array(u8[4] bytes);
 )rhn");
 		EXPECT_TRUE(HasMessage(checked, "`noalias` requires"));
+		EXPECT_TRUE(HasMessage(checked, "extern function `out` parameter cannot write a slice"));
 		EXPECT_TRUE(HasMessage(checked, "`out` currently requires"));
 		EXPECT_TRUE(HasMessage(checked, "by-value array parameters"));
 	}
@@ -1120,5 +1122,141 @@ struct Node { MaybeNode next; }
 union MaybeNode { void nil; Node some; }
 )rhn");
 		EXPECT_TRUE(HasMessage(cycle, "recursive"));
+	}
+
+	TEST(RheniumTypeChecker, ValidatesSubSlicesLocalSlicesAndLexicalLifetimeEscapeProofs)
+	{
+		Checked valid = TypeCheck(R"rhn(
+const u8[4] k_magic = b"TUNG";
+
+struct Frame {
+    u8 tag;
+    const u8[] payload;
+}
+
+union ParseFrame {
+    void incomplete;
+    Frame ok;
+}
+
+const u8[] magic_prefix() {
+    return k_magic[0..2];
+}
+
+const u8[] tail_slice(const u8[] buf, usize skip)
+requires skip <= buf.len
+{
+    const u8[] cur = buf[skip..buf.len];
+    return cur;
+}
+
+ParseFrame parse_one(const u8[] buf, out const u8[] rest) {
+    if (buf.len < 2) {
+        rest = buf;
+        return .incomplete;
+    }
+    const u8 tag = buf[0];
+    const usize n = usize(buf[1]);
+    if (buf.len < 2 + n) {
+        rest = buf;
+        return .incomplete;
+    }
+    rest = buf[2 + n..buf.len];
+    return ParseFrame.ok({ .tag = tag, .payload = buf[2..2 + n] });
+}
+
+void local_array_view_does_not_escape() {
+    u8[8] buf;
+    u8[] win = buf[1..5];
+    win[0] = 7;
+    const u8[] ro = win[0..2];
+    u8 x = ro[0];
+    win[1] = x;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(valid.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(valid.model.diagnostics));
+
+		Checked bad_range_and_const = TypeCheck(R"rhn(
+const u8[4] k_ro = b"abcd";
+const u8[] k_global_slice = k_ro;
+
+void bad(const u8[] input) {
+    const u8[] incl = input[0..=2];
+    u8[] mut_from_ro = k_ro;
+    u8[] mut_from_const_slice = input;
+    u8[] mut_from_sub = k_ro[0..2];
+    const u8[] uninit;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad_range_and_const, "global constants cannot contain slices"));
+		EXPECT_TRUE(HasMessage(bad_range_and_const, "sub-slice ranges must be half-open"));
+		EXPECT_TRUE(
+			HasMessage(bad_range_and_const, "cannot create mutable slice from immutable array")
+		);
+		EXPECT_TRUE(
+			HasMessage(bad_range_and_const, "cannot convert read-only slice to mutable slice")
+		);
+		EXPECT_TRUE(
+			HasMessage(bad_range_and_const, "local slice variable `uninit` requires an explicit initializer")
+		);
+
+		Checked escape_return = TypeCheck(R"rhn(
+struct Frame { u8 tag; const u8[] payload; }
+const u8[] bad_ret() {
+    u8[4] local = { 1, 2, 3, 4 };
+    return local[0..2];
+}
+Frame bad_struct_ret() {
+    u8[4] local = { 1, 2, 3, 4 };
+    return { .tag = 1, .payload = local[0..2] };
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(
+				escape_return,
+				"cannot return a slice or view backed by local or automatic storage"
+			)
+		);
+
+		Checked escape_scope = TypeCheck(R"rhn(
+u8 bad_inner(const u8[] input) {
+    const u8[] outer = input;
+    if (input.len > 0) {
+        u8[4] inner = { 1, 2, 3, 4 };
+        outer = inner[0..2];
+    }
+    return outer[0];
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(escape_scope, "slice or view would outlive its backing local storage")
+		);
+
+		Checked escape_out = TypeCheck(R"rhn(
+void bad_out(out const u8[] dst) {
+    u8[4] local = { 1, 2, 3, 4 };
+    dst = local[0..2];
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(
+				escape_out,
+				"cannot store a view of local storage into an `out` parameter"
+			)
+		);
+
+		Checked escape_param_struct_array = TypeCheck(R"rhn(
+struct Box { u8[4] bytes; }
+const u8[] bad_box(Box b) {
+    return b.bytes[0..2];
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(
+				escape_param_struct_array,
+				"cannot return a slice or view backed by local or automatic storage"
+			)
+		);
 	}
 }  // namespace

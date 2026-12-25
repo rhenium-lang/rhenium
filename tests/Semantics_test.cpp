@@ -968,15 +968,24 @@ requires input.len > 0
 		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::Prover));
 	}
 
-	TEST(RheniumSemantics, RejectsSliceReturnUntilEscapeProofAndAbiLandTogether)
+	TEST(RheniumSemantics, AllowsParamSliceReturnAndRejectsLocalArrayEscape)
 	{
-		CheckedSource checked = Check(R"rhn(
+		CheckedSource valid = Check(R"rhn(
 const u8[] identity(const u8[] input) {
     return input;
 }
 )rhn");
-		EXPECT_TRUE(HasErrors(checked.semantics.diagnostics));
-		EXPECT_TRUE(HasPhase(checked.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+		EXPECT_FALSE(HasErrors(valid.semantics.diagnostics));
+		EXPECT_TRUE(valid.semantics.proof_complete);
+
+		CheckedSource escaping = Check(R"rhn(
+const u8[] bad() {
+    u8[4] local = { 1, 2, 3, 4 };
+    return local[0..2];
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(escaping.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(escaping.semantics.diagnostics, DiagnosticPhase::TypeChecker));
 	}
 
 	TEST(RheniumSemantics, RejectsUnloweredAggregateAbiAndLocalSliceForms)

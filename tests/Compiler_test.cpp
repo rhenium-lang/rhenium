@@ -1215,4 +1215,98 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesLinksAndRunsSubSlicesLocalSlicesAndZeroCopyFrameParser)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass3d_subslices.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+struct Frame {
+    u8 tag;
+    const u8[] payload;
+}
+
+union ParseFrame {
+    void incomplete;
+    Frame ok;
+}
+
+ParseFrame parse_next(const u8[] input, out const u8[] rest) {
+    if (input.len < 2) {
+        rest = input;
+        return .incomplete;
+    }
+    const u8 tag = input[0];
+    const usize n = usize(input[1]);
+    const usize total = 2 + n;
+    if (input.len < total) {
+        rest = input;
+        return .incomplete;
+    }
+    rest = input[total..input.len];
+    return ParseFrame.ok({ .tag = tag, .payload = input[2..total] });
+}
+
+u32 sum_bytes(const u8[] s) {
+    u32 acc = 0;
+    for (u8 b in s) {
+        if (acc <= u32.max - u32(b)) {
+            acc += u32(b);
+        }
+    }
+    return acc;
+}
+
+void fill_window(u8[] buf, u8 v)
+requires buf.len >= 4
+{
+    u8[] mid = buf[1..3];
+    mid[0] = v;
+    mid[1] = v;
+}
+
+i32 main() {
+    const u8[9] packet = { 10, 3, 1, 2, 3, 20, 2, 40, 50 };
+    const u8[] cur = packet[0..9];
+    u64 checksum = 0;
+    while (cur.len > 0) {
+        const u8[] next = cur;
+        ParseFrame res = parse_next(cur, next);
+        match res {
+            .incomplete => { return 1; }
+            .ok(f) => {
+                const u64 part = u64(f.tag) + u64(sum_bytes(f.payload));
+                if (checksum <= u64.max - part) {
+                    checksum += part;
+                }
+            }
+        }
+        cur = next;
+    }
+    // Frame 1: 10 + (1 + 2 + 3) = 16; Frame 2: 20 + (40 + 50) = 110; total = 126.
+    if (checksum != 126) {
+        return 2;
+    }
+
+    u8[4] scratch = { 1, 2, 3, 4 };
+    fill_window(scratch, 9);
+    if (scratch[0] != 1 || scratch[1] != 9 || scratch[2] != 9 || scratch[3] != 4) {
+        return 3;
+    }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

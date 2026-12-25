@@ -169,3 +169,9 @@ Postfix `++` and `--` are statement-only forms (including C-style `for`
 iteration clauses) and are not expressions, avoiding evaluation-order hazards.
 Bitwise `&`, `^`, and `|` bind tighter than relational and equality
 comparisons so `flags & mask == 0` parses as `(flags & mask) == 0`.
+
+Sub-slicing uses half-open ranges `seq[start..end]` on arrays, runtime arrays,
+and slices, preserving element `const`-ness and proving `start <= end <= seq.len`.
+Local slices, `out T[]` parameters, slice returns, and slices inside `struct`
+and `union` values are statically checked by lexical lifetime/escape analysis
+so no view can outlive its backing array.

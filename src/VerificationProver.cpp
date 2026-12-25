@@ -538,6 +538,7 @@ namespace Rhenium
 				case VerificationTypeKind::Enum: return rounded_integer_bytes(type.bit_width);
 				case VerificationTypeKind::Float: return type.bit_width / 8u;
 				case VerificationTypeKind::Pointer: return 8;
+				case VerificationTypeKind::Slice: return 16;
 				case VerificationTypeKind::Struct:
 				case VerificationTypeKind::Union: return type.byte_size;
 				case VerificationTypeKind::Array:
@@ -554,8 +555,7 @@ namespace Rhenium
 				case VerificationTypeKind::UntypedInteger:
 				case VerificationTypeKind::UntypedFloat:
 				case VerificationTypeKind::Void:
-				case VerificationTypeKind::DynamicArray:
-				case VerificationTypeKind::Slice: return std::nullopt;
+				case VerificationTypeKind::DynamicArray: return std::nullopt;
 			}
 			return std::nullopt;
 		}
@@ -1702,6 +1702,7 @@ namespace Rhenium
 						}
 					case VerificationOperation::AllocateAutomatic:
 					case VerificationOperation::Index:
+					case VerificationOperation::SubSlice:
 					case VerificationOperation::BitExtract:
 					case VerificationOperation::ConstructAggregate:
 					case VerificationOperation::ConstructUnion:
@@ -2316,8 +2317,23 @@ namespace Rhenium
 			if (const Interval* length = facts.length_intervals.Get(sequence))
 				result = *length;
 			if (const TermId* source = facts.length_sources.Get(sequence))
-				if (const Interval* value = facts.intervals.Get(CanonicalAlias(*source, facts)))
+			{
+				const TermId canonical_source = CanonicalAlias(*source, facts);
+				if (const Interval* value = facts.intervals.Get(canonical_source))
 					result = IntersectIntervals(result, *value);
+				else if (const Term* src_node = m_terms.Get(canonical_source))
+				{
+					if (src_node->operation == TermOperation::Constant)
+						result = IntersectIntervals(
+							result,
+							Interval::Exact(ConstantTermValue(*src_node))
+						);
+					else if (src_node->operation == TermOperation::Place
+					         || src_node->operation == TermOperation::Opaque)
+						if (const VerificationType* t = Type(canonical_source))
+							result = IntersectIntervals(result, DeclaredInterval(*t));
+				}
+			}
 			if (const std::uint64_t* minimum = facts.minimum_lengths.Get(sequence))
 				result = IntersectIntervals(
 					result,
@@ -3248,6 +3264,48 @@ namespace Rhenium
 						return true;
 				}
 			}
+			const AffineExpression diff = NormalizeAffineWithEqualities(left, right, facts);
+			if (diff.valid)
+			{
+				if (diff.coefficients.empty()
+				    && (diff.constant.negative || diff.constant.magnitude.IsZero()))
+					return true;
+				if (!diff.coefficients.empty())
+				{
+					const auto constant_val = WideSignedToInt128(diff.constant);
+					if (constant_val)
+					{
+						Int128 upper   = *constant_val;
+						bool   bounded = true;
+						for (const AffineCoefficient& coeff: diff.coefficients)
+						{
+							const Interval iv = EvaluateTerm(coeff.term, facts, cache);
+							if (!iv.known)
+							{
+								bounded = false;
+								break;
+							}
+							const Int128 extreme = coeff.coefficient > 0 ? iv.upper : iv.lower;
+							const auto   prod =
+								Mul128(static_cast<Int128>(coeff.coefficient), extreme);
+							if (!prod)
+							{
+								bounded = false;
+								break;
+							}
+							const auto sum = Add128(upper, *prod);
+							if (!sum)
+							{
+								bounded = false;
+								break;
+							}
+							upper = *sum;
+						}
+						if (bounded && upper <= 0)
+							return true;
+					}
+				}
+			}
 			return false;
 			}();
 			m_query_relations[cache_index].result = result;
@@ -3266,16 +3324,24 @@ namespace Rhenium
 		}
 
 		bool IRProver::ProvesTermAtMostLength(
-			TermId          term,
-			TermId          sequence,
-			const Facts&    facts,
-			ProofQueryCache&
+			TermId           term,
+			TermId           sequence,
+			const Facts&     facts,
+			ProofQueryCache& cache
 		) const
 		{
 			if (term == InvalidTerm || sequence == InvalidTerm)
 				return false;
 			term     = CanonicalAlias(term, facts);
 			sequence = CanonicalAlias(sequence, facts);
+			auto is_sequence_length = [&](TermId candidate)
+			{
+				const Term* node = m_terms.Get(CanonicalAlias(candidate, facts));
+				return node && node->operation == TermOperation::Length
+				    && CanonicalAlias(node->left, facts) == sequence;
+			};
+			if (is_sequence_length(term))
+				return true;
 			if (const TermId* direct = facts.at_most_length.Get(term))
 				if (CanonicalAlias(*direct, facts) == sequence)
 					return true;
@@ -3294,6 +3360,22 @@ namespace Rhenium
 				if (const TermId* length = facts.less_than_length.Get(bounded))
 					if (CanonicalAlias(*length, facts) == sequence && proves_bound(bounded))
 						return true;
+			for (const auto& bound: facts.less_equal)
+				if (is_sequence_length(bound.second) && proves_bound(bound.first))
+					return true;
+			for (const auto& strict: facts.less_than)
+				if (is_sequence_length(strict.second) && proves_bound(strict.first))
+					return true;
+			const Interval term_iv = EvaluateTerm(term, facts, cache);
+			if (term_iv.known && term_iv.lower >= 0)
+			{
+				const Interval len_iv = EvaluateLength(sequence, facts);
+				if (len_iv.known && term_iv.upper <= len_iv.lower)
+					return true;
+				if (const std::uint64_t* min_len = facts.minimum_lengths.Get(sequence))
+					if (term_iv.upper <= static_cast<Int128>(*min_len))
+						return true;
+			}
 			return false;
 		}
 
@@ -5836,6 +5918,7 @@ namespace Rhenium
 					case VerificationOperation::ByteStringConstant:
 					case VerificationOperation::StringConstant:
 					case VerificationOperation::Index:
+					case VerificationOperation::SubSlice:
 					case VerificationOperation::BitExtract:
 					case VerificationOperation::Member:
 					case VerificationOperation::RawPointer:
@@ -7795,6 +7878,257 @@ namespace Rhenium
 						);
 				}
 			}
+			if (instruction.operation == VerificationOperation::SubSlice
+			    && instruction.operand_count == 3)
+			{
+				const TermId sequence = CanonicalAlias(OperandTerm(function, instruction, 0), facts);
+				const TermId start    = CanonicalAlias(OperandTerm(function, instruction, 1), facts);
+				const TermId end      = CanonicalAlias(OperandTerm(function, instruction, 2), facts);
+				const VerificationType* sequence_type = Type(sequence);
+				const Interval start_iv = EvaluateTerm(start, facts);
+				const Interval end_iv   = EvaluateTerm(end, facts);
+
+				VerificationTypeId usize_type = VerificationTypeId::Invalid();
+				for (std::size_t idx = 0; idx < m_module.types.size(); ++idx)
+				{
+					const VerificationType& t = m_module.types[idx];
+					if (t.kind == VerificationTypeKind::Integer && !t.is_signed
+					    && t.bit_width == 64 && m_module.String(t.name) == "usize")
+					{
+						usize_type = VerificationTypeId::FromIndex(static_cast<std::uint32_t>(idx));
+						break;
+					}
+				}
+				const Term* start_node = m_terms.Get(start);
+				const Term* end_node   = m_terms.Get(end);
+				if (!usize_type)
+					usize_type = end_node ? end_node->type : VerificationTypeId::Invalid();
+
+				auto as_usize = [&](TermId t, const Term* node) -> TermId
+				{
+					if (!node || !usize_type || node->type == usize_type)
+						return t;
+					if (node->operation == TermOperation::Constant && !node->is_negative)
+						return m_terms.Intern(Term{
+							TermOperation::Constant,
+							InvalidTerm,
+							InvalidTerm,
+							usize_type,
+							function.id,
+							PlaceId::Invalid(),
+							node->value,
+							false,
+						});
+					return m_terms.Intern(Term{
+						TermOperation::Convert,
+						t,
+						InvalidTerm,
+						usize_type,
+						function.id,
+						PlaceId::Invalid(),
+						0,
+						false,
+					});
+				};
+				const TermId start_usize = as_usize(start, start_node);
+				const TermId end_usize   = as_usize(end, end_node);
+				const TermId seq_len     = usize_type ? m_terms.Intern(Term{
+                                                        TermOperation::Length,
+                                                        sequence,
+                                                        InvalidTerm,
+                                                        usize_type,
+                                                        function.id,
+                                                        PlaceId::Invalid(),
+                                                        0,
+                                                        false,
+                                                    })
+				                                      : InvalidTerm;
+
+				const bool start_le_end =
+					ProvesTermLessEqual(start, end, facts)
+					|| (start_usize != start || end_usize != end
+					        ? ProvesTermLessEqual(start_usize, end_usize, facts)
+					        : false)
+					|| (start_iv.known && end_iv.known && start_iv.upper <= end_iv.lower);
+				const Interval seq_len_iv = EvaluateLength(sequence, facts);
+				bool           end_le_len = false;
+				if (sequence_type)
+				{
+					if (sequence_type->kind == VerificationTypeKind::Array)
+						end_le_len = end_iv.known && end_iv.lower >= 0
+						          && end_iv.upper
+						                 <= static_cast<Int128>(sequence_type->array_length);
+					else
+						end_le_len =
+							ProvesTermAtMostLength(end, sequence, facts)
+							|| (seq_len != InvalidTerm && ProvesTermLessEqual(end, seq_len, facts))
+							|| (end_usize != end
+							    && (ProvesTermAtMostLength(end_usize, sequence, facts)
+							        || (seq_len != InvalidTerm
+							            && ProvesTermLessEqual(end_usize, seq_len, facts))))
+							|| (end_iv.known && end_iv.lower >= 0 && seq_len_iv.known
+							    && end_iv.upper <= seq_len_iv.lower);
+				}
+				const bool proved = start_le_end && end_le_len;
+				if (emit)
+				{
+					const char* detail =
+						!start_le_end
+							? "add a `requires` clause, branch, or invariant proving `start <= end`"
+							: "add a `requires` clause, branch, or invariant proving `end <= .len`";
+					Obligation(
+						VerificationObligationKind::SubSliceInBounds,
+						instruction.origin,
+						proved,
+						"cannot establish that this sub-slice range is in bounds",
+						detail
+					);
+				}
+				if (instruction.result)
+				{
+					const TermId result_term = m_terms.ForValue(function.id, instruction.result);
+					const bool   end_is_seq_len =
+						end_node && end_node->operation == TermOperation::Length
+						&& CanonicalAlias(end_node->left, facts) == sequence;
+					bool start_lt_end =
+						(start_iv.known && end_iv.known && start_iv.upper < end_iv.lower)
+						|| (end_is_seq_len && ProvesTermBelowLength(start, sequence, facts));
+					if (!start_lt_end)
+					{
+						for (const auto& lt: facts.less_than)
+						{
+							if ((ProvesTermLessEqual(start, lt.first, facts)
+							     && ProvesTermLessEqual(lt.second, end, facts))
+							    || (ProvesTermLessEqual(start_usize, lt.first, facts)
+							        && ProvesTermLessEqual(lt.second, end_usize, facts)))
+							{
+								start_lt_end = true;
+								break;
+							}
+						}
+					}
+
+					TermId   diff_term = InvalidTerm;
+					Interval len_iv    = Interval::Unknown();
+					const AffineExpression diff_affine =
+						NormalizeAffineWithEqualities(end_usize, start_usize, facts);
+					if (diff_affine.valid && diff_affine.coefficients.empty()
+					    && !diff_affine.constant.negative
+					    && diff_affine.constant.magnitude.high == 0)
+					{
+						const std::uint64_t exact = diff_affine.constant.magnitude.low;
+						if (usize_type)
+							diff_term = m_terms.Intern(Term{
+								TermOperation::Constant,
+								InvalidTerm,
+								InvalidTerm,
+								usize_type,
+								function.id,
+								PlaceId::Invalid(),
+								exact,
+								false,
+							});
+						len_iv = Interval::Exact(static_cast<Int128>(exact));
+					}
+					else if (diff_affine.valid && diff_affine.coefficients.size() == 1
+					         && diff_affine.coefficients[0].coefficient == 1
+					         && diff_affine.constant.magnitude.IsZero())
+					{
+						diff_term = CanonicalAlias(diff_affine.coefficients[0].term, facts);
+						len_iv    = EvaluateTerm(diff_term, facts);
+					}
+					else
+					{
+						if (start_iv.known && start_iv.lower == 0 && start_iv.upper == 0)
+							diff_term = end_usize;
+						else if (usize_type)
+							diff_term = m_terms.Intern(Term{
+								TermOperation::Subtract,
+								end_usize,
+								start_usize,
+								usize_type,
+								function.id,
+								PlaceId::Invalid(),
+								0,
+								false,
+							});
+						if (end_iv.known && start_iv.known)
+						{
+							const auto lo = Sub128(end_iv.lower, start_iv.upper);
+							const auto hi = Sub128(end_iv.upper, start_iv.lower);
+							if (lo && hi)
+								len_iv = Interval{
+									true,
+									std::max<Int128>(0, *lo),
+									std::max<Int128>(0, *hi),
+								};
+						}
+					}
+
+					if (!len_iv.known && start_le_end)
+						len_iv = Interval{
+							true,
+							0,
+							static_cast<Int128>(std::numeric_limits<std::uint64_t>::max()),
+						};
+					if (len_iv.known)
+					{
+						if (len_iv.lower < 0)
+							len_iv.lower = 0;
+						if (start_lt_end && len_iv.lower < 1)
+							len_iv.lower = 1;
+						if (sequence_type && sequence_type->kind == VerificationTypeKind::Array)
+							len_iv = IntersectIntervals(
+								len_iv,
+								Interval{
+									true,
+									0,
+									static_cast<Int128>(sequence_type->array_length),
+								}
+							);
+						else if (seq_len_iv.known && seq_len_iv.upper >= 0)
+							len_iv = IntersectIntervals(
+								len_iv,
+								Interval{true, 0, seq_len_iv.upper}
+							);
+						if (len_iv.known)
+							facts.length_intervals.Set(result_term, len_iv);
+					}
+					if (start_lt_end)
+						facts.minimum_lengths.Set(result_term, 1);
+					if (diff_term != InvalidTerm)
+						facts.length_sources.Set(result_term, diff_term);
+					if (usize_type)
+					{
+						const TermId result_len = m_terms.Intern(Term{
+							TermOperation::Length,
+							result_term,
+							InvalidTerm,
+							usize_type,
+							function.id,
+							PlaceId::Invalid(),
+							0,
+							false,
+						});
+						if (diff_term != InvalidTerm && diff_term != result_len)
+						{
+							InsertSortedUnique(
+								facts.less_equal,
+								std::pair<TermId, TermId>{result_len, diff_term}
+							);
+							InsertSortedUnique(
+								facts.less_equal,
+								std::pair<TermId, TermId>{diff_term, result_len}
+							);
+						}
+						if (seq_len != InvalidTerm && seq_len != result_len)
+							InsertSortedUnique(
+								facts.less_equal,
+								std::pair<TermId, TermId>{result_len, seq_len}
+							);
+					}
+				}
+			}
 			if (instruction.operation == VerificationOperation::Phi && instruction.result)
 			{
 				Interval joined = Interval::Unknown();
@@ -7883,8 +8217,10 @@ namespace Rhenium
 				}
 				else if (instruction.operand_count == 1
 				         && InRange(instruction.place, function.places.size())
-				         && function.places[instruction.place.value].kind
-				                == VerificationPlaceKind::Aggregate)
+				         && (function.places[instruction.place.value].kind
+				                 == VerificationPlaceKind::Aggregate
+				             || function.places[instruction.place.value].kind
+				                    == VerificationPlaceKind::Slice))
 					facts.region_intervals.Erase(region);
 			}
 			if (instruction.operation == VerificationOperation::Store && instruction.place
@@ -8088,12 +8424,103 @@ namespace Rhenium
 						if (!m_terms.DependsOn(*sequence, dependency)
 						    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
 							preserved_at_most_length = CanonicalAlias(*sequence, facts);
+				const VerificationType* target_type = Type(target);
+				const bool              is_slice_store =
+					target_type && target_type->kind == VerificationTypeKind::Slice;
+				Interval                     preserved_slice_len = Interval::Unknown();
+				std::optional<std::uint64_t> preserved_slice_min_len;
+				std::optional<TermId>        preserved_slice_len_source;
+				VerificationTypeId           slice_usize_type = VerificationTypeId::Invalid();
+				if (is_slice_store)
+				{
+					for (std::size_t idx = 0; idx < m_module.types.size(); ++idx)
+					{
+						const VerificationType& t = m_module.types[idx];
+						if (t.kind == VerificationTypeKind::Integer && !t.is_signed
+						    && t.bit_width == 64 && m_module.String(t.name) == "usize")
+						{
+							slice_usize_type =
+								VerificationTypeId::FromIndex(static_cast<std::uint32_t>(idx));
+							break;
+						}
+					}
+					preserved_slice_len = EvaluateLength(canonical_source, facts);
+					if (const std::uint64_t* min_len =
+					        facts.minimum_lengths.Get(canonical_source))
+						preserved_slice_min_len = *min_len;
+					if (const TermId* len_src = facts.length_sources.Get(canonical_source))
+					{
+						const TermId canonical_len_src = CanonicalAlias(*len_src, facts);
+						if (!m_terms.DependsOn(canonical_len_src, dependency))
+							preserved_slice_len_source = canonical_len_src;
+					}
+					else if (const VerificationType* src_type = Type(canonical_source))
+					{
+						if ((src_type->kind == VerificationTypeKind::Slice
+						     || src_type->kind == VerificationTypeKind::DynamicArray)
+						    && slice_usize_type
+						    && !m_terms.DependsOn(canonical_source, dependency))
+						{
+							preserved_slice_len_source = m_terms.Intern(Term{
+								TermOperation::Length,
+								canonical_source,
+								InvalidTerm,
+								slice_usize_type,
+								function.id,
+								PlaceId::Invalid(),
+								0,
+								false,
+							});
+						}
+					}
+				}
 				if (target_is_live)
 				{
 					ReparentAliases(facts, target);
 					ForgetPlace(facts, dependency);
 				}
 				facts.live_places.Set(target, 1);
+				if (is_slice_store)
+				{
+					if (preserved_slice_len.known)
+						facts.length_intervals.Set(target, preserved_slice_len);
+					if (preserved_slice_min_len)
+						facts.minimum_lengths.Set(target, *preserved_slice_min_len);
+					if (preserved_slice_len_source)
+					{
+						facts.length_sources.Set(target, *preserved_slice_len_source);
+						if (slice_usize_type)
+						{
+							const TermId target_len = m_terms.Intern(Term{
+								TermOperation::Length,
+								target,
+								InvalidTerm,
+								slice_usize_type,
+								function.id,
+								PlaceId::Invalid(),
+								0,
+								false,
+							});
+							if (target_len != *preserved_slice_len_source)
+							{
+								InsertSortedUnique(
+									facts.less_equal,
+									std::pair<TermId, TermId>{
+										target_len,
+										*preserved_slice_len_source,
+									}
+								);
+								InsertSortedUnique(
+									facts.less_equal,
+									std::pair<TermId, TermId>{
+										*preserved_slice_len_source,
+										target_len,
+									}
+								);
+							}
+						}
+					}
+				}
 				if (value.known)
 					facts.intervals.Set(target, value);
 				if (congruence.known)

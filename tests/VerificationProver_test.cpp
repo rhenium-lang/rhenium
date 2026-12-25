@@ -1264,4 +1264,264 @@ void continue_failure(bool take_edge) {
 		EXPECT_EQ(actual, expected);
 		EXPECT_EQ(proved.proof.statistics.fixed_point_budget_exhaustions, 0u);
 	}
+
+	TEST(RheniumVerificationProver, ProvesSignedArithmeticDivisionsNegationsConversionsAndMatches)
+	{
+		ProvedSource proved = Prove(R"rhn(
+i64 div_pos(i64 a, i64 b)
+requires a >= 0
+requires b > 0
+{
+    return a / b;
+}
+
+i64 div_pos_swapped(i64 a, i64 b)
+requires 0 <= a
+requires 0 < b
+{
+    return a / b;
+}
+
+i64 sub_pos(i64 a, i64 b)
+requires a >= 0
+requires b >= 0
+requires b <= a
+{
+    return a - b;
+}
+
+i32 neg_without_min(i32 a)
+requires a != i32.min
+{
+    return -a;
+}
+
+i32 div_without_neg_one(i32 a, i32 b)
+requires b != 0
+requires b != -1
+{
+    return a / b;
+}
+
+i32 div_without_min(i32 a, i32 b)
+requires a != -2147483648
+requires b != 0
+{
+    return a / b;
+}
+
+u32 signed_to_unsigned(i32 a)
+requires a >= 0
+{
+    return u32(a);
+}
+
+i8 narrow_signed(i32 a)
+requires a >= -128
+requires a <= 127
+{
+    return i8(a);
+}
+
+i32 bounded_signed_math(i32 a, i32 b)
+requires a >= -100
+requires a <= 100
+requires b >= -50
+requires b <= 50
+{
+    const i32 sum = a + b;
+    const i32 diff = a - b;
+    const i32 prod = a * b;
+    return (sum + diff) + prod;
+}
+
+i32 signed_shift(i8 x)
+requires x >= -16
+requires x <= 15
+{
+    return i32(x << 3u8) + i32(x >> 2u8);
+}
+
+i32 abs_i8(i8 x) {
+    match x {
+        -128..=-1 => { return -i32(x); }
+        0 => { return 0; }
+        1..=127 => { return i32(x); }
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete) << DumpVerificationIR(proved.verification.module);
+	}
+
+	TEST(RheniumVerificationProver, RejectsUnsafeSignedOverflowUnderflowDivisionAndConversions)
+	{
+		ProvedSource neg_min = Prove("i32 f(i32 a) { return -a; }");
+		EXPECT_FALSE(neg_min.proof.complete);
+		EXPECT_TRUE(HasProofMessage(neg_min.proof, "unary `-` does not overflow"));
+
+		ProvedSource div_min = Prove("i32 f(i32 a, i32 b) requires b != 0 { return a / b; }");
+		EXPECT_FALSE(div_min.proof.complete);
+		EXPECT_TRUE(HasProofMessage(div_min.proof, "signed division does not overflow"));
+
+		ProvedSource sub_overflow =
+			Prove("i64 f(i64 a, i64 b) requires b <= a { return a - b; }");
+		EXPECT_FALSE(sub_overflow.proof.complete);
+		EXPECT_TRUE(HasProofMessage(sub_overflow.proof, "`-` does not overflow"));
+
+		ProvedSource add_underflow =
+			Prove("i32 f(i32 a, i32 b) requires a <= 0 requires b <= 0 { return a + b; }");
+		EXPECT_FALSE(add_underflow.proof.complete);
+		EXPECT_TRUE(HasProofMessage(add_underflow.proof, "`+` does not overflow"));
+
+		ProvedSource neg_to_unsigned = Prove("u32 f(i32 a) { return u32(a); }");
+		EXPECT_FALSE(neg_to_unsigned.proof.complete);
+		EXPECT_TRUE(HasProofMessage(neg_to_unsigned.proof, "conversion to `u32` preserves"));
+
+		ProvedSource narrow_oob =
+			Prove("i8 f(i32 a) requires a >= -129 requires a <= 127 { return i8(a); }");
+		EXPECT_FALSE(narrow_oob.proof.complete);
+		EXPECT_TRUE(HasProofMessage(narrow_oob.proof, "conversion to `i8` preserves"));
+	}
+
+	TEST(RheniumVerificationProver, MatchesExhaustiveTinyWidthSignedArithmeticAndDivision)
+	{
+		std::string       source;
+		std::vector<bool> expected_arith;
+		std::vector<bool> expected_div;
+		std::size_t       function_index = 0;
+
+		// Exhaustively check i2 ([-2, 1]) and i3 ([-4, 3]) across all sub-intervals
+		// [l_lo, l_hi] x [r_lo, r_hi] for +, -, *, unary -, and signed division.
+		for (std::uint32_t width = 2; width <= 3; ++width)
+		{
+			const std::int64_t minimum = -(std::int64_t{1} << (width - 1));
+			const std::int64_t maximum = (std::int64_t{1} << (width - 1)) - 1;
+			const std::string  type    = "i" + std::to_string(width);
+
+			for (std::int64_t lo = minimum; lo <= maximum; ++lo)
+				for (std::int64_t hi = lo; hi <= maximum; ++hi)
+				{
+					source += type + " neg_" + std::to_string(function_index++) + "(" + type
+					        + " x)";
+					if (lo > minimum)
+						source += " requires x >= " + std::to_string(lo) + type;
+					if (hi < maximum)
+						source += " requires x <= " + std::to_string(hi) + type;
+					source += " { return -x; }\n";
+					expected_arith.push_back(lo > minimum);
+				}
+
+			for (std::int64_t l_lo = minimum; l_lo <= maximum; ++l_lo)
+				for (std::int64_t l_hi = l_lo; l_hi <= maximum; ++l_hi)
+					for (std::int64_t r_lo = minimum; r_lo <= maximum; ++r_lo)
+						for (std::int64_t r_hi = r_lo; r_hi <= maximum; ++r_hi)
+						{
+							// Restrict to binary ops on i2 (all 10x10 intervals) and
+							// representative bounds on i3 so the test stays fast (<200 ms).
+							if (width == 3 && ((l_lo != minimum && l_lo != 0 && l_lo != l_hi)
+							                   || (r_lo != minimum && r_lo != 0 && r_lo != r_hi)))
+								continue;
+							auto emit_requires = [&](std::string& out)
+							{
+								if (l_lo > minimum)
+									out += " requires a >= " + std::to_string(l_lo) + type;
+								if (l_hi < maximum)
+									out += " requires a <= " + std::to_string(l_hi) + type;
+								if (r_lo > minimum)
+									out += " requires b >= " + std::to_string(r_lo) + type;
+								if (r_hi < maximum)
+									out += " requires b <= " + std::to_string(r_hi) + type;
+							};
+							for (const char op: std::string("+-*"))
+							{
+								source += type + " bin_" + std::to_string(function_index++) + "("
+								        + type + " a, " + type + " b)";
+								emit_requires(source);
+								source += " { return a ";
+								source.push_back(op);
+								source += " b; }\n";
+
+								bool all_fit = true;
+								for (std::int64_t a = l_lo; a <= l_hi && all_fit; ++a)
+									for (std::int64_t b = r_lo; b <= r_hi && all_fit; ++b)
+									{
+										const std::int64_t r = op == '+' ? a + b
+										                     : op == '-' ? a - b
+										                                 : a * b;
+										if (r < minimum || r > maximum)
+											all_fit = false;
+									}
+								expected_arith.push_back(all_fit);
+							}
+							if (r_lo > 0 || r_hi < 0)
+							{
+								source += type + " div_" + std::to_string(function_index++) + "("
+								        + type + " a, " + type + " b)";
+								emit_requires(source);
+								source += " { return a / b; }\n";
+								const bool has_min_div_neg1 =
+									(l_lo <= minimum && minimum <= l_hi)
+									&& (r_lo <= -1 && -1 <= r_hi);
+								expected_div.push_back(!has_min_div_neg1);
+							}
+						}
+		}
+
+		ProvedSource proved = Prove(std::move(source));
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		std::vector<bool> actual_arith;
+		std::vector<bool> actual_div;
+		for (const VerificationObligationOutcome& outcome: proved.proof.outcomes)
+		{
+			if (outcome.kind == VerificationObligationKind::ArithmeticFits)
+				actual_arith.push_back(outcome.proved);
+			else if (outcome.kind == VerificationObligationKind::SignedDivisionFits)
+				actual_div.push_back(outcome.proved);
+		}
+		EXPECT_EQ(actual_arith, expected_arith);
+		EXPECT_EQ(actual_div, expected_div);
+		EXPECT_EQ(proved.proof.statistics.fixed_point_budget_exhaustions, 0u);
+	}
+
+	TEST(RheniumVerificationProver, ProvesLongLocalAliasChainsInLinearTimeAndBoundedMemory)
+	{
+		constexpr std::size_t AliasCount = 512;
+		std::string           source;
+		source += "u32 arithmetic_aliases(u32 x) requires x <= 100 {\n";
+		source += "    const u32 v0 = x;\n";
+		for (std::size_t i = 1; i < AliasCount; ++i)
+			source += "    const u32 v" + std::to_string(i) + " = v" + std::to_string(i - 1) + ";\n";
+		source += "    return v" + std::to_string(AliasCount - 1) + " + 1;\n";
+		source += "}\n\n";
+
+		source += "u8 slice_aliases(const u8[] data, usize index) requires index < data.len {\n";
+		source += "    const usize i0 = index;\n";
+		for (std::size_t i = 1; i < AliasCount; ++i)
+			source += "    const usize i" + std::to_string(i) + " = i" + std::to_string(i - 1)
+			        + ";\n";
+		source += "    return data[i" + std::to_string(AliasCount - 1) + "];\n";
+		source += "}\n\n";
+
+		source += "u32 mutate_after_alias(u32 x, bool take) requires x <= 100 {\n";
+		source += "    const u32 a0 = x;\n";
+		source += "    const u32 a1 = a0;\n";
+		source += "    var u32 joined = 5;\n";
+		source += "    if (take) { joined = a1; }\n";
+		source += "    x = 1000000;\n";
+		source += "    return a1 + joined;\n";
+		source += "}\n";
+
+		ProvedSource proved = Prove(std::move(source));
+		ASSERT_FALSE(HasErrors(proved.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(proved.semantics.diagnostics));
+		ASSERT_TRUE(proved.verification.diagnostics.empty());
+		EXPECT_TRUE(proved.proof.supported);
+		EXPECT_TRUE(proved.proof.complete);
+		EXPECT_EQ(proved.proof.statistics.fixed_point_budget_exhaustions, 0u);
+		EXPECT_LE(proved.proof.statistics.peak_fact_chunks, 256u);
+	}
 }  // namespace

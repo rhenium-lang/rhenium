@@ -836,4 +836,59 @@ const float64 sum = 1.0 + 2.0;
 )rhn");
 		EXPECT_TRUE(HasMessage(float_binary, "global floating-point constant must be a literal"));
 	}
+
+	TEST(RheniumTypeChecker, SupportsIntegerMinConstantsAndMinimumSignedLiterals)
+	{
+		Checked valid = TypeCheck(R"rhn(
+const u8 min_u8 = u8.min;
+const u64 min_u64 = u64.min;
+const usize min_usize = usize.min;
+const u128 min_u128 = u128.min;
+const i1 min_i1 = i1.min;
+const i8 min_i8 = i8.min;
+const i32 min_i32 = i32.min;
+const i64 min_i64 = i64.min;
+const isize min_isize = isize.min;
+const i1 lit_i1 = -1i1;
+const i8 lit_i8 = -128i8;
+const i32 lit_i32 = -2147483648;
+const i32 lit_i32_s = -2147483648i32;
+const i64 lit_i64 = -9223372036854775808;
+const i64 lit_i64_s = -9223372036854775808i64;
+const i8 conv_min = i8(-128);
+const i32 derived = min_i32 + 1;
+
+i32 classify(i8 value) {
+    match value {
+        -128..=-1 => { return -1; }
+        0 => { return 0; }
+        1..=127 => { return 1; }
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(valid.parsed.diagnostics));
+		EXPECT_FALSE(HasErrors(valid.model.diagnostics));
+
+		Checked out_of_range = TypeCheck(R"rhn(
+const i8 bad_i8 = -129i8;
+const i32 bad_i32 = -2147483649;
+const i64 bad_i64 = -9223372036854775809i64;
+const u8 bad_u8 = -1u8;
+const i128 bad_min = i128.min;
+)rhn");
+		EXPECT_TRUE(HasMessage(out_of_range, "does not fit i8"));
+		EXPECT_TRUE(HasMessage(out_of_range, "does not fit i32"));
+		EXPECT_TRUE(HasMessage(out_of_range, "does not fit i64"));
+		EXPECT_TRUE(HasMessage(out_of_range, "cannot be represented as u8"));
+		EXPECT_TRUE(HasMessage(out_of_range, "`i128.min` exceeds the current 64-bit constant domain"));
+
+		Checked non_exhaustive = TypeCheck(R"rhn(
+i32 incomplete(i8 value) {
+    match value {
+        -127..=127 => { return 0; }
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(non_exhaustive, "match is not exhaustive"));
+	}
 }  // namespace

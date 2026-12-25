@@ -801,21 +801,37 @@ requires right != 0
 }
 
 i32 main() {
-    var i64 minimum = -9223372036854775807i64;
-    wrapping {
-        minimum -= 1i64;
-    }
-    if (wrap_div(minimum, -1i64) != minimum) {
-        return 1;
-    }
-    if (safe_rem(minimum, -1i64) != 0i64) {
-        return 2;
-    }
-    if (wrap_div(42i64, -7i64) != -6i64) {
-        return 3;
-    }
-    if (safe_rem(43i64, -7i64) != 1i64) {
-        return 4;
+    var i64[4] lhs;
+    var i64[4] rhs;
+    var i64[4] expected_q;
+    var i64[4] expected_r;
+    lhs[0] = i64.min;
+    rhs[0] = -1i64;
+    expected_q[0] = i64.min;
+    expected_r[0] = 0i64;
+    lhs[1] = 42i64;
+    rhs[1] = -7i64;
+    expected_q[1] = -6i64;
+    expected_r[1] = 0i64;
+    lhs[2] = 43i64;
+    rhs[2] = -7i64;
+    expected_q[2] = -6i64;
+    expected_r[2] = 1i64;
+    lhs[3] = -43i64;
+    rhs[3] = 7i64;
+    expected_q[3] = -6i64;
+    expected_r[3] = -1i64;
+    for (var usize i = 0; i < 4; i += 1) {
+        const i64 d = rhs[i];
+        if (d == 0i64) {
+            return 9;
+        }
+        if (wrap_div(lhs[i], d) != expected_q[i]) {
+            return 1;
+        }
+        if (safe_rem(lhs[i], d) != expected_r[i]) {
+            return 2;
+        }
     }
     return 0;
 }
@@ -859,5 +875,76 @@ i32 main() { const u8[4] bytes = b"abcd"; smash(bytes); return 0; }
 		EXPECT_TRUE(HasErrors(local_const.diagnostics));
 		EXPECT_FALSE(local_const.object_emitted);
 		EXPECT_TRUE(local_const.llvm_ir.empty());
+	}
+
+	TEST(RheniumCompiler, CompilesLinksAndRunsSignedMinLiteralsAndNegativeMatch)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "signed_min_exec.rhn";
+		options.output_path  = output;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+const i8 g_min8 = -128i8;
+const i32 g_min32 = -2147483648;
+const i32 g_next32 = g_min32 + 1;
+const i64 g_min64 = -9223372036854775808;
+
+i32 classify_i8(i8 x) {
+    match x {
+        -128..=-1 => { return -i32(x); }
+        0 => { return 0; }
+        1..=127 => { return i32(x); }
+    }
+}
+
+i64 div_pos(i64 a, i64 b)
+requires a >= 0
+requires b > 0
+{
+    return a / b;
+}
+
+i64 sub_pos(i64 a, i64 b)
+requires a >= 0
+requires b >= 0
+requires b <= a
+{
+    return a - b;
+}
+
+i32 main() {
+    var i8[3] samples;
+    samples[0] = g_min8;
+    samples[1] = 0i8;
+    samples[2] = 127i8;
+    if (classify_i8(samples[0]) != 128) { return 1; }
+    if (classify_i8(samples[1]) != 0) { return 2; }
+    if (classify_i8(samples[2]) != 127) { return 3; }
+
+    var i32[2] mins;
+    mins[0] = i32.min;
+    mins[1] = g_next32;
+    if (mins[0] != g_min32 || mins[1] != -2147483647) { return 4; }
+
+    var i64[2] big;
+    big[0] = i64.min;
+    big[1] = 100i64;
+    if (big[0] != g_min64) { return 5; }
+    const i64 val = big[1];
+    if (val < 30i64) { return 6; }
+    if (div_pos(val, 4i64) != 25i64) { return 7; }
+    if (sub_pos(val, 30i64) != 70i64) { return 8; }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
 	}
 }  // namespace

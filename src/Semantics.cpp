@@ -16,6 +16,9 @@ namespace Rhenium
 {
 	namespace
 	{
+		__extension__ using Int128  = __int128;
+		__extension__ using UInt128 = unsigned __int128;
+
 		bool IsIntegerTypeName(const std::string& name)
 		{
 			if (name == "usize" || name == "isize")
@@ -193,6 +196,33 @@ namespace Rhenium
 			if (bits == 0)
 				return value == 0;
 			return value <= ((std::uint64_t{1} << bits) - 1);
+		}
+
+		bool FitsNegativeMagnitude(std::uint64_t magnitude, const Type& target)
+		{
+			if (magnitude == 0)
+				return true;
+			if (!target.IsConcreteInteger() || !target.is_signed)
+				return false;
+			if (target.bit_width > 64)
+				return true;
+			if (target.bit_width == 64)
+				return magnitude <= (std::uint64_t{1} << 63);
+			return magnitude <= (std::uint64_t{1} << (target.bit_width - 1));
+		}
+
+		std::optional<Int128> ExactWideConstant(const ExpressionInfo& info)
+		{
+			if (info.signed_constant.known)
+				return static_cast<Int128>(info.signed_constant.value);
+			if (info.interval.known && info.interval.lower == info.interval.upper)
+				return static_cast<Int128>(info.interval.lower);
+			return std::nullopt;
+		}
+
+		Int128 BoundToWide(std::uint64_t magnitude, bool negative)
+		{
+			return negative ? -static_cast<Int128>(magnitude) : static_cast<Int128>(magnitude);
 		}
 
 		bool IsComparison(const std::string& operation)
@@ -1874,8 +1904,8 @@ namespace Rhenium
 							"match value must be an integer, bool, or enum"
 						);
 
-					std::vector<std::pair<std::uint64_t, std::uint64_t>> coverage;
-					bool                                                 wildcard = false;
+					std::vector<std::pair<Int128, Int128>> coverage;
+					bool                                   wildcard = false;
 					for (std::size_t index = 0; index < statement.arms.size(); ++index)
 					{
 						if (index >= statement.patterns.size() || !statement.patterns[index])
@@ -1893,19 +1923,20 @@ namespace Rhenium
 									 "match pattern"
 								 ))
 						{
+							const Int128 lower = BoundToWide(bounds->lower, bounds->lower_negative);
+							const Int128 upper = BoundToWide(bounds->upper, bounds->upper_negative);
 							for (const auto& previous: coverage)
-								if (bounds->first <= previous.second
-								    && previous.first <= bounds->second)
+								if (lower <= previous.second && previous.first <= upper)
 									AddError(
 										statement.patterns[index]->span,
 										"overlapping or duplicate match pattern"
 									);
-							coverage.push_back(*bounds);
+							coverage.emplace_back(lower, upper);
 						}
 						CheckStatement(*statement.arms[index]);
 					}
 
-					auto covers = [&](std::uint64_t candidate)
+					auto covers = [&](Int128 candidate)
 					{
 						return std::any_of(
 							coverage.begin(),
@@ -1925,17 +1956,20 @@ namespace Rhenium
 							for (const auto& [name, enum_value]: enumeration->second.cases)
 							{
 								(void)name;
-								exhaustive = exhaustive && covers(enum_value);
+								exhaustive = exhaustive && covers(static_cast<Int128>(enum_value));
 							}
 					}
-					if (!exhaustive && value.type.IsUnsignedInteger() && value.type.bit_width <= 64
+					if (!exhaustive && value.type.IsConcreteInteger() && value.type.bit_width <= 64
 					    && !coverage.empty())
 					{
 						std::sort(coverage.begin(), coverage.end());
-						const std::uint64_t maximum         = IntegerMaximum(value.type);
-						std::uint64_t       next            = 0;
-						bool                reached_maximum = false;
-						exhaustive                          = true;
+						const Int128 minimum = value.type.is_signed
+						                         ? -(Int128{1} << (value.type.bit_width - 1))
+						                         : Int128{0};
+						const Int128 maximum = static_cast<Int128>(IntegerMaximum(value.type));
+						Int128       next    = minimum;
+						bool         reached_maximum = false;
+						exhaustive                   = true;
 						for (const auto& range: coverage)
 						{
 							if (range.first > next)
@@ -1948,7 +1982,8 @@ namespace Rhenium
 								reached_maximum = true;
 								break;
 							}
-							next = std::max(next, range.second + 1);
+							if (range.second + 1 > next)
+								next = range.second + 1;
 						}
 						exhaustive = exhaustive && reached_maximum;
 					}
@@ -2118,7 +2153,10 @@ namespace Rhenium
 							const ExpressionInfo* initializer =
 								m_model.Get(global->second.declaration->value.get());
 							if (initializer)
-								result.interval = initializer->interval;
+							{
+								result.interval        = initializer->interval;
+								result.signed_constant = initializer->signed_constant;
+							}
 						}
 						break;
 					}
@@ -2148,6 +2186,121 @@ namespace Rhenium
 				break;
 			case Expr::Kind::Unary:
 				{
+					if (expression.text == "-" && expression.first
+					    && expression.first->kind == Expr::Kind::Integer)
+					{
+						const Expr&    literal = *expression.first;
+						ExpressionInfo child_info;
+						child_info.is_wrapping = m_wrapping_depth != 0;
+						if (!literal.integer_literal_valid)
+						{
+							const ParsedIntegerLiteral parsed = ParseIntegerLiteral(literal.text);
+							AddError(
+								literal.span,
+								"invalid integer literal `" + literal.text + "`",
+								parsed.error
+							);
+							child_info.type              = Type::Error();
+							m_model.expressions[&literal] = child_info;
+							result.type                  = Type::Error();
+							break;
+						}
+						child_info.interval           = Interval::Exact(literal.integer_value);
+						const std::string_view suffix = literal.IntegerSuffix();
+						if (!suffix.empty())
+						{
+							TypeSyntax suffix_type = TypeSyntax::Named(suffix, literal.span);
+							child_info.type        = ResolveType(suffix_type);
+							if (child_info.type.IsError())
+								result.type = Type::Error();
+							else if (!child_info.type.is_signed && literal.integer_value != 0)
+							{
+								AddError(
+									expression.span,
+									"negative integer literal `-" + literal.text
+										+ "` cannot be represented as "
+										+ child_info.type.ToString(),
+									"use a signed integer type; unsigned integer values begin at "
+									"zero"
+								);
+								result.type = Type::Error();
+							}
+							else if (!FitsNegativeMagnitude(literal.integer_value, child_info.type))
+							{
+								AddError(
+									expression.span,
+									"integer literal `-" + literal.text + "` does not fit "
+										+ child_info.type.ToString()
+								);
+								result.type = Type::Error();
+							}
+							else
+							{
+								result.type = child_info.type;
+								if (literal.integer_value == 0)
+									result.interval = Interval::Exact(0);
+								else if (child_info.type.bit_width <= 64)
+									result.signed_constant = SignedConstant::Exact(
+										static_cast<std::int64_t>(
+											std::uint64_t{0} - literal.integer_value
+										)
+									);
+							}
+						}
+						else if (expected && expected->IsConcreteInteger())
+						{
+							if (!expected->is_signed && literal.integer_value != 0)
+							{
+								AddError(
+									expression.span,
+									"negative ideal integer expression cannot be represented as "
+										+ expected->ToString(),
+									"use a signed contextual type; unsigned integer values begin "
+									"at zero"
+								);
+								child_info.type = Type::Error();
+								result.type     = Type::Error();
+							}
+							else if (!FitsNegativeMagnitude(literal.integer_value, *expected))
+							{
+								AddError(
+									expression.span,
+									"integer literal `-" + literal.text + "` does not fit "
+										+ expected->ToString()
+								);
+								child_info.type = Type::Error();
+								result.type     = Type::Error();
+							}
+							else
+							{
+								child_info.type = *expected;
+								result.type     = *expected;
+								if (literal.integer_value == 0)
+									result.interval = Interval::Exact(0);
+								else if (expected->bit_width <= 64)
+									result.signed_constant = SignedConstant::Exact(
+										static_cast<std::int64_t>(
+											std::uint64_t{0} - literal.integer_value
+										)
+									);
+							}
+						}
+						else
+						{
+							child_info.type = Type::UntypedInteger();
+							result.type     = Type::UntypedInteger();
+							if (literal.integer_value == 0)
+								result.interval = Interval::Exact(0);
+							else if (literal.integer_value <= (std::uint64_t{1} << 63))
+								result.signed_constant = SignedConstant::Exact(
+									static_cast<std::int64_t>(
+										std::uint64_t{0} - literal.integer_value
+									)
+								);
+						}
+						m_model.expressions[&literal] = child_info;
+						break;
+					}
 					const Type* operand_expected =
 						(expression.text == "+" || expression.text == "-") && expected
 								&& expected->IsConcreteFloat()
@@ -2217,10 +2370,6 @@ namespace Rhenium
 								"integer unary operator requires an integer operand"
 							);
 						result.type = operand.type;
-						if (expression.text == "+"
-						    || (expression.text == "-" && operand.interval.known
-						        && operand.interval.upper == 0))
-							result.interval = operand.interval;
 					}
 					else
 					{
@@ -2238,10 +2387,45 @@ namespace Rhenium
 								"floating-point operand"
 							);
 						result.type = operand.type;
-						if (expression.text == "+"
-						    || (expression.text == "-" && operand.interval.known
-						        && operand.interval.upper == 0))
-							result.interval = operand.interval;
+						if (expression.text == "+")
+						{
+							result.interval        = operand.interval;
+							result.signed_constant = operand.signed_constant;
+						}
+						else if (expression.text == "-")
+						{
+							if (operand.interval.known && operand.interval.upper == 0)
+								result.interval = operand.interval;
+							else if (operand.signed_constant.known
+							         && operand.signed_constant.value < 0)
+							{
+								const std::uint64_t magnitude =
+									std::uint64_t{0}
+									- static_cast<std::uint64_t>(operand.signed_constant.value);
+								if (!result.type.IsConcreteInteger()
+								    || FitsPositiveBits(magnitude, PositiveValueBits(result.type)))
+									result.interval = Interval::Exact(magnitude);
+							}
+							else if (operand.interval.known
+							         && operand.interval.lower == operand.interval.upper
+							         && operand.interval.lower > 0)
+							{
+								const bool fits =
+									result.type.IsConcreteInteger()
+										? (result.type.is_signed && result.type.bit_width <= 64
+										   && FitsNegativeMagnitude(
+											   operand.interval.lower,
+											   result.type
+										   ))
+										: (operand.interval.lower <= (std::uint64_t{1} << 63));
+								if (fits)
+									result.signed_constant = SignedConstant::Exact(
+										static_cast<std::int64_t>(
+											std::uint64_t{0} - operand.interval.lower
+										)
+									);
+							}
+						}
 					}
 					break;
 				}
@@ -2406,13 +2590,13 @@ namespace Rhenium
 		return result;
 	}
 
-	std::optional<std::pair<std::uint64_t, std::uint64_t>> TypeChecker::CheckConstantPattern(
+	std::optional<TypeChecker::ConstantRange> TypeChecker::CheckConstantPattern(
 		const Expr&        expression,
 		const Type*        expected,
 		const std::string& context
 	)
 	{
-		auto endpoint = [&](const Expr& value) -> std::optional<std::uint64_t>
+		auto endpoint = [&](const Expr& value) -> std::optional<Int128>
 		{
 			ExpressionInfo info = CheckExpression(value, expected);
 			if (expected)
@@ -2428,18 +2612,31 @@ namespace Rhenium
 			         && (!info.type.IsInteger()
 			             || (info.type.IsConcreteInteger() && info.type.is_signed)))
 				AddError(value.span, context + " must use an unsigned constant");
-			if (!info.interval.known || info.interval.lower != info.interval.upper)
+			const auto constant = ExactWideConstant(info);
+			if (!constant)
 			{
 				AddError(value.span, context + " must be a compile-time constant");
 				return std::nullopt;
 			}
-			return info.interval.lower;
+			return *constant;
+		};
+
+		auto to_range = [](Int128 lower, Int128 upper) -> ConstantRange
+		{
+			ConstantRange range;
+			range.lower_negative = lower < 0;
+			range.lower = lower < 0 ? static_cast<std::uint64_t>(-lower)
+			                        : static_cast<std::uint64_t>(lower);
+			range.upper_negative = upper < 0;
+			range.upper = upper < 0 ? static_cast<std::uint64_t>(-upper)
+			                        : static_cast<std::uint64_t>(upper);
+			return range;
 		};
 
 		if (expression.kind != Expr::Kind::Range)
 		{
 			const auto value = endpoint(expression);
-			return value ? std::optional(std::pair{*value, *value}) : std::nullopt;
+			return value ? std::optional(to_range(*value, *value)) : std::nullopt;
 		}
 		if (!expression.first || !expression.second)
 			return std::nullopt;
@@ -2452,7 +2649,7 @@ namespace Rhenium
 			AddError(expression.span, context + " has an empty or reversed range");
 			return std::nullopt;
 		}
-		return std::pair{*first, expression.text == ".." ? *last - 1 : *last};
+		return to_range(*first, expression.text == ".." ? *last - 1 : *last);
 	}
 
 	ExpressionInfo TypeChecker::CheckLookupTable(const Expr& expression, const Type* expected)
@@ -2489,21 +2686,25 @@ namespace Rhenium
 			auto        key_bounds = CheckConstantPattern(key, nullptr, "lookup-table key");
 			auto        value_bounds =
 				CheckConstantPattern(value, expected->element.get(), "lookup-table value");
-			if (!key_bounds || !value_bounds)
+			if (!key_bounds || !value_bounds || key_bounds->lower_negative
+			    || key_bounds->upper_negative)
 				continue;
-			if (key_bounds->second >= expected->array_length)
+			if (key_bounds->upper >= expected->array_length)
 				AddError(key.span, "lookup-table key is outside the destination array");
-			if (value.kind == Expr::Kind::Range
-			    && key_bounds->second - key_bounds->first
-			           != value_bounds->second - value_bounds->first)
+			const Int128 key_span =
+				static_cast<Int128>(key_bounds->upper) - static_cast<Int128>(key_bounds->lower);
+			const Int128 value_span =
+				BoundToWide(value_bounds->upper, value_bounds->upper_negative)
+				- BoundToWide(value_bounds->lower, value_bounds->lower_negative);
+			if (value.kind == Expr::Kind::Range && key_span != value_span)
 				AddError(
 					value.span,
 					"lookup-table key and value ranges have different cardinalities"
 				);
 			for (const auto& previous: keys)
-				if (key_bounds->first <= previous.second && previous.first <= key_bounds->second)
+				if (key_bounds->lower <= previous.second && previous.first <= key_bounds->upper)
 					AddError(key.span, "duplicate or overlapping lookup-table key");
-			keys.push_back(*key_bounds);
+			keys.emplace_back(key_bounds->lower, key_bounds->upper);
 		}
 		return result;
 	}
@@ -2582,17 +2783,33 @@ namespace Rhenium
 				);
 			}
 			result.type = target;
-			if (!target.IsConcreteFloat() && target == Type::Bool() && source.interval.known)
+			if (!target.IsConcreteFloat() && target == Type::Bool())
 			{
-				if (source.interval.upper == 0)
-					result.interval = Interval::Exact(0);
-				else if (source.interval.lower > 0)
-					result.interval = Interval::Exact(1);
-				else
-					result.interval = Interval{true, 0, 1};
+				if (source.signed_constant.known)
+					result.interval = Interval::Exact(source.signed_constant.value != 0 ? 1 : 0);
+				else if (source.interval.known)
+				{
+					if (source.interval.upper == 0)
+						result.interval = Interval::Exact(0);
+					else if (source.interval.lower > 0)
+						result.interval = Interval::Exact(1);
+					else
+						result.interval = Interval{true, 0, 1};
+				}
 			}
 			else if (!target.IsConcreteFloat())
+			{
 				result.interval = source.interval;
+				if (source.signed_constant.known && source.signed_constant.value < 0
+				    && target.IsConcreteInteger() && target.is_signed && target.bit_width <= 64)
+				{
+					const std::uint64_t magnitude =
+						std::uint64_t{0}
+						- static_cast<std::uint64_t>(source.signed_constant.value);
+					if (FitsNegativeMagnitude(magnitude, target))
+						result.signed_constant = source.signed_constant;
+				}
+			}
 			return result;
 		}
 		if (m_wrapping_depth != 0)
@@ -2950,27 +3167,25 @@ namespace Rhenium
 				return result;
 			}
 			result.type = Type::Bool();
-			if (!left.type.IsFloat() && left.interval.known
-			    && left.interval.lower == left.interval.upper && right.interval.known
-			    && right.interval.lower == right.interval.upper)
-			{
-				const std::uint64_t lhs   = left.interval.lower;
-				const std::uint64_t rhs   = right.interval.lower;
-				bool                value = false;
-				if (expression.text == "==")
-					value = lhs == rhs;
-				else if (expression.text == "!=")
-					value = lhs != rhs;
-				else if (expression.text == "<")
-					value = lhs < rhs;
-				else if (expression.text == "<=")
-					value = lhs <= rhs;
-				else if (expression.text == ">")
-					value = lhs > rhs;
-				else if (expression.text == ">=")
-					value = lhs >= rhs;
-				result.interval = Interval::Exact(value);
-			}
+			if (!left.type.IsFloat())
+				if (const auto lhs = ExactWideConstant(left), rhs = ExactWideConstant(right);
+				    lhs && rhs)
+				{
+					bool value = false;
+					if (expression.text == "==")
+						value = *lhs == *rhs;
+					else if (expression.text == "!=")
+						value = *lhs != *rhs;
+					else if (expression.text == "<")
+						value = *lhs < *rhs;
+					else if (expression.text == "<=")
+						value = *lhs <= *rhs;
+					else if (expression.text == ">")
+						value = *lhs > *rhs;
+					else if (expression.text == ">=")
+						value = *lhs >= *rhs;
+					result.interval = Interval::Exact(value);
+				}
 			return result;
 		}
 		if (IsShift(expression.text))
@@ -3095,8 +3310,36 @@ namespace Rhenium
 				return result;
 			}
 			result.type = left.type;
-			if (left.interval.known && left.interval.lower == left.interval.upper
-			    && right.interval.known && right.interval.lower == right.interval.upper)
+			if (result.type.is_signed && result.type.bit_width <= 64)
+			{
+				if (const auto lhs = ExactWideConstant(left), rhs = ExactWideConstant(right);
+				    lhs && rhs)
+				{
+					const Int128          minimum = -(Int128{1} << (result.type.bit_width - 1));
+					const Int128          maximum = static_cast<Int128>(IntegerMaximum(result.type));
+					std::optional<Int128> value;
+					if (expression.text == "+")
+						value = *lhs + *rhs;
+					else if (expression.text == "-")
+						value = *lhs - *rhs;
+					else if (expression.text == "*")
+						value = *lhs * *rhs;
+					else if (expression.text == "/" && *rhs != 0)
+						value = *lhs / *rhs;
+					else if (expression.text == "%" && *rhs != 0)
+						value = *lhs % *rhs;
+					if (value && *value >= minimum && *value <= maximum)
+					{
+						if (*value >= 0)
+							result.interval = Interval::Exact(static_cast<std::uint64_t>(*value));
+						else
+							result.signed_constant =
+								SignedConstant::Exact(static_cast<std::int64_t>(*value));
+					}
+				}
+			}
+			else if (left.interval.known && left.interval.lower == left.interval.upper
+			         && right.interval.known && right.interval.lower == right.interval.upper)
 			{
 				const std::uint64_t          lhs     = left.interval.lower;
 				const std::uint64_t          rhs     = right.interval.lower;
@@ -3157,6 +3400,8 @@ namespace Rhenium
 			{
 				TypeSyntax syntax = TypeSyntax::Named(owner, expression.first->span);
 				result.type       = ResolveType(syntax);
+				if (result.type.IsError())
+					return result;
 				if (PositiveValueBits(result.type) > 64)
 				{
 					AddError(
@@ -3167,6 +3412,31 @@ namespace Rhenium
 				}
 				else
 					result.interval = Interval::Exact(IntegerMaximum(result.type));
+				return result;
+			}
+			if (expression.text == "min" && IsIntegerTypeName(owner))
+			{
+				TypeSyntax syntax = TypeSyntax::Named(owner, expression.first->span);
+				result.type       = ResolveType(syntax);
+				if (result.type.IsError())
+					return result;
+				if (!result.type.is_signed)
+					result.interval = Interval::Exact(0);
+				else if (result.type.bit_width > 64)
+				{
+					AddError(
+						expression.span,
+						"`" + owner + ".min` exceeds the current 64-bit constant domain"
+					);
+					result.type = Type::Error();
+				}
+				else
+				{
+					const std::uint64_t magnitude = std::uint64_t{1} << (result.type.bit_width - 1);
+					result.signed_constant        = SignedConstant::Exact(
+                        static_cast<std::int64_t>(std::uint64_t{0} - magnitude)
+                    );
+				}
 				return result;
 			}
 		}
@@ -3258,6 +3528,43 @@ namespace Rhenium
 						"an enum context accepts only a single unsuffixed integer literal"
 					);
 					valid = false;
+					break;
+				}
+				if (expression.text == "-" && expression.first
+				    && expression.first->kind == Expr::Kind::Integer)
+				{
+					const Expr&     literal    = *expression.first;
+					ExpressionInfo* child_info = m_model.Get(&literal);
+					if (!target.is_signed && literal.integer_value != 0)
+					{
+						AddError(
+							expression.span,
+							"negative ideal integer expression cannot be represented as "
+								+ target.ToString(),
+							"use a signed contextual type; unsigned integer values begin at zero"
+						);
+						valid = false;
+					}
+					else if (!FitsNegativeMagnitude(literal.integer_value, target))
+					{
+						AddError(
+							expression.span,
+							"integer literal `-" + literal.text + "` does not fit "
+								+ target.ToString()
+						);
+						valid = false;
+					}
+					if (child_info)
+						child_info->type = valid ? target : Type::Error();
+					if (valid)
+					{
+						if (literal.integer_value == 0)
+							info->interval = Interval::Exact(0);
+						else if (target.bit_width <= 64)
+							info->signed_constant = SignedConstant::Exact(
+								static_cast<std::int64_t>(std::uint64_t{0} - literal.integer_value)
+							);
+					}
 					break;
 				}
 				if (expression.text == "-" && !target.is_signed)
@@ -3377,7 +3684,8 @@ namespace Rhenium
 			case Expr::Kind::Member:
 				if (expression.first && expression.first->kind == Expr::Kind::Name
 				    && (m_model.enums.count(expression.first->text) != 0
-				        || (expression.text == "max" && IsIntegerTypeName(expression.first->text))))
+				        || ((expression.text == "max" || expression.text == "min")
+				            && IsIntegerTypeName(expression.first->text))))
 					return true;
 				if (expression.text == "len" && expression.first)
 				{

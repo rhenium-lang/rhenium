@@ -1562,24 +1562,59 @@ namespace Rhenium
 						const ExpressionInfo* info   = m_model.Get(&expression);
 						const auto            global = m_model.globals.find(expression.text);
 						if (info && global != m_model.globals.end()
-						    && info->symbol == global->second.symbol && info->interval.known
-						    && info->interval.lower == info->interval.upper
+						    && info->symbol == global->second.symbol
 						    && (info->type.IsConcreteInteger() || info->type == Type::Bool()
 						        || info->type.kind == Type::Kind::Enum))
 						{
-							const VerificationOperation op =
-								info->type == Type::Bool()
-									? VerificationOperation::BoolConstant
-									: VerificationOperation::IntegerConstant;
-							const InstructionId instruction = Emit(op, TypeFor(expression), origin);
-							m_function.instructions[instruction.value].immediate =
-								info->interval.lower;
-							return m_function.instructions[instruction.value].result;
+							if (info->signed_constant.known && info->signed_constant.value < 0)
+							{
+								const InstructionId instruction = Emit(
+									VerificationOperation::IntegerConstant,
+									TypeFor(expression),
+									origin
+								);
+								m_function.instructions[instruction.value].immediate =
+									std::uint64_t{0}
+									- static_cast<std::uint64_t>(info->signed_constant.value);
+								m_function.instructions[instruction.value].immediate_negative =
+									true;
+								return m_function.instructions[instruction.value].result;
+							}
+							if (info->interval.known && info->interval.lower == info->interval.upper)
+							{
+								const VerificationOperation op =
+									info->type == Type::Bool()
+										? VerificationOperation::BoolConstant
+										: VerificationOperation::IntegerConstant;
+								const InstructionId instruction =
+									Emit(op, TypeFor(expression), origin);
+								m_function.instructions[instruction.value].immediate =
+									info->interval.lower;
+								return m_function.instructions[instruction.value].result;
+							}
 						}
 						return LoadExpressionPlace(expression, origin);
 					}
 				case Expr::Kind::Unary:
 					{
+						if (expression.text == "-" && expression.first
+						    && expression.first->kind == Expr::Kind::Integer)
+						{
+							const ExpressionInfo* info = m_model.Get(&expression);
+							if (info && info->type.IsConcreteInteger())
+							{
+								const InstructionId constant = Emit(
+									VerificationOperation::IntegerConstant,
+									TypeFor(expression),
+									origin
+								);
+								m_function.instructions[constant.value].immediate =
+									expression.first->integer_value;
+								m_function.instructions[constant.value].immediate_negative =
+									expression.first->integer_value != 0;
+								return m_function.instructions[constant.value].result;
+							}
+						}
 						const ValueId operand = LowerExpression(*expression.first, origin);
 						if (expression.text == "+")
 							return operand;
@@ -1712,6 +1747,20 @@ namespace Rhenium
 				case Expr::Kind::Member:
 					{
 						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->signed_constant.known && info->signed_constant.value < 0
+						    && expression.text != "len")
+						{
+							const InstructionId constant = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(expression),
+								origin
+							);
+							m_function.instructions[constant.value].immediate =
+								std::uint64_t{0}
+								- static_cast<std::uint64_t>(info->signed_constant.value);
+							m_function.instructions[constant.value].immediate_negative = true;
+							return m_function.instructions[constant.value].result;
+						}
 						if (info && info->interval.known && info->interval.lower == info->interval.upper
 						    && expression.text != "len")
 						{
@@ -2142,12 +2191,42 @@ namespace Rhenium
 								                 : &pattern;
 								const ExpressionInfo* first_info = m_model.Get(first);
 								const ExpressionInfo* last_info  = m_model.Get(last);
-								if (first_info && first_info->interval.known)
+								if (first_info && first_info->signed_constant.known
+								    && first_info->signed_constant.value < 0)
+								{
+									edge.case_lower =
+										std::uint64_t{0}
+										- static_cast<std::uint64_t>(
+											first_info->signed_constant.value
+										);
+									edge.case_lower_negative = true;
+								}
+								else if (first_info && first_info->interval.known)
 									edge.case_lower = first_info->interval.lower;
-								if (last_info && last_info->interval.known)
-									edge.case_upper = last_info->interval.upper
-									                - (pattern.kind == Expr::Kind::Range
-									                   && pattern.text == "..");
+								const bool exclusive =
+									pattern.kind == Expr::Kind::Range && pattern.text == "..";
+								if (last_info && last_info->signed_constant.known
+								    && last_info->signed_constant.value < 0)
+								{
+									edge.case_upper =
+										(std::uint64_t{0}
+										 - static_cast<std::uint64_t>(
+											 last_info->signed_constant.value
+										 ))
+										+ (exclusive ? 1u : 0u);
+									edge.case_upper_negative = true;
+								}
+								else if (last_info && last_info->interval.known)
+								{
+									if (exclusive && last_info->interval.upper == 0)
+									{
+										edge.case_upper          = 1;
+										edge.case_upper_negative = true;
+									}
+									else
+										edge.case_upper =
+											last_info->interval.upper - (exclusive ? 1u : 0u);
+								}
 							}
 							m_function.edges.push_back(edge);
 						}
@@ -2527,9 +2606,17 @@ namespace Rhenium
 					true_edges += edge.kind == VerificationEdgeKind::True;
 					false_edges += edge.kind == VerificationEdgeKind::False;
 					default_edges += edge.kind == VerificationEdgeKind::Default;
-					if (edge.kind == VerificationEdgeKind::Case
-					    && edge.case_lower > edge.case_upper)
-						issue(edge.origin, "switch case edge has an empty range");
+					if (edge.kind == VerificationEdgeKind::Case)
+					{
+						const bool empty_range =
+							edge.case_lower_negative != edge.case_upper_negative
+								? (!edge.case_lower_negative && edge.case_upper_negative)
+								: (edge.case_lower_negative
+								       ? edge.case_lower < edge.case_upper
+								       : edge.case_lower > edge.case_upper);
+						if (empty_range)
+							issue(edge.origin, "switch case edge has an empty range");
+					}
 				}
 				if (terminator.kind == VerificationTerminatorKind::Branch
 				    && (true_edges != 1 || false_edges != 1))
@@ -2968,7 +3055,8 @@ namespace Rhenium
 					if (instruction.operation == VerificationOperation::IntegerConstant
 					    || instruction.operation == VerificationOperation::BoolConstant
 					    || instruction.operation == VerificationOperation::Parameter)
-						output << " " << instruction.immediate;
+						output << " " << (instruction.immediate_negative ? "-" : "")
+						       << instruction.immediate;
 					if (instruction.place)
 						output << " place" << instruction.place.value;
 					if (instruction.callee)
@@ -3014,7 +3102,9 @@ namespace Rhenium
 					output << (edge_index == terminator.first_edge ? " " : ", ") << EdgeName(edge.kind)
 					       << "->b" << edge.to.value;
 					if (edge.kind == VerificationEdgeKind::Case)
-						output << "[" << edge.case_lower << "..=" << edge.case_upper << "]";
+						output << "[" << (edge.case_lower_negative ? "-" : "") << edge.case_lower
+						       << "..=" << (edge.case_upper_negative ? "-" : "") << edge.case_upper
+						       << "]";
 				}
 				output << "\n";
 			}

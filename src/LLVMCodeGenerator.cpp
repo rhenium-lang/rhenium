@@ -509,6 +509,11 @@ namespace Rhenium
 					case Expr::Kind::Member:
 						{
 							const ExpressionInfo* info = m_semantics.Get(&expression);
+							if (info && info->signed_constant.known)
+								return MaskBits(
+									static_cast<std::uint64_t>(info->signed_constant.value),
+									width
+								);
 							if (info && info->interval.known
 							    && info->interval.lower == info->interval.upper)
 								return MaskBits(info->interval.lower, width);
@@ -907,8 +912,11 @@ namespace Rhenium
 				auto exact = [&](const Expr& value) -> std::optional<std::uint64_t>
 				{
 					const ExpressionInfo* info = m_semantics.Get(&value);
-					if (!info || !info->interval.known
-					    || info->interval.lower != info->interval.upper)
+					if (!info)
+						return std::nullopt;
+					if (info->signed_constant.known)
+						return static_cast<std::uint64_t>(info->signed_constant.value);
+					if (!info->interval.known || info->interval.lower != info->interval.upper)
 						return std::nullopt;
 					return info->interval.lower;
 				};
@@ -1753,6 +1761,18 @@ namespace Rhenium
 					case Expr::Kind::Member: return EmitMember(expression, result.type);
 					case Expr::Kind::Unary:
 						{
+							if (expression.text == "-" && expression.first
+							    && expression.first->kind == Expr::Kind::Integer
+							    && result.type.IsConcreteInteger())
+							{
+								LLVMValueRef positive = LLVM().LLVMConstInt(
+									LowerType(result.type),
+									expression.first->integer_value,
+									false
+								);
+								result.value = LLVM().LLVMConstNeg(positive);
+								break;
+							}
 							if (expression.text == "&")
 							{
 								result.value = EmitAddress(*expression.first);
@@ -1885,12 +1905,23 @@ namespace Rhenium
 				result.type                = type;
 				const ExpressionInfo* info = m_semantics.Get(&expression);
 				if ((type.kind == Type::Kind::Enum || type.IsConcreteInteger()) && info
-				    && info->interval.known && expression.text != "len"
-				    && expression.text != "bits")
+				    && expression.text != "len" && expression.text != "bits")
 				{
-					result.value =
-						LLVM().LLVMConstInt(LowerType(type), info->interval.lower, false);
-					return result;
+					if (info->signed_constant.known && info->signed_constant.value < 0)
+					{
+						result.value = LLVM().LLVMConstInt(
+							LowerType(type),
+							static_cast<std::uint64_t>(info->signed_constant.value),
+							true
+						);
+						return result;
+					}
+					if (info->interval.known)
+					{
+						result.value =
+							LLVM().LLVMConstInt(LowerType(type), info->interval.lower, false);
+						return result;
+					}
 				}
 				if (expression.text == "len")
 				{

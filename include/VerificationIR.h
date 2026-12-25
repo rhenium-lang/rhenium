@@ -291,6 +291,7 @@ namespace Rhenium
 		VerificationInvariantRole invariant_role = VerificationInvariantRole::None;
 		bool                   in_wrapping            = false;
 		bool                   is_augmented_assignment = false;
+		bool                   immediate_negative     = false;
 	};
 
 	enum class VerificationEdgeKind : std::uint8_t
@@ -311,9 +312,11 @@ namespace Rhenium
 		BlockId             to;
 		ValueId             condition;
 		OriginId            origin;
-		VerificationEdgeKind kind       = VerificationEdgeKind::Normal;
-		std::uint64_t        case_lower = 0;
-		std::uint64_t        case_upper = 0;
+		VerificationEdgeKind kind                = VerificationEdgeKind::Normal;
+		std::uint64_t        case_lower          = 0;
+		std::uint64_t        case_upper          = 0;
+		bool                 case_lower_negative = false;
+		bool                 case_upper_negative = false;
 	};
 
 	enum class VerificationTerminatorKind : std::uint8_t

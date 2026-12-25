@@ -80,14 +80,24 @@ namespace Rhenium
 		static Interval Exact(std::uint64_t value) { return Interval{true, value, value}; }
 	};
 
+	struct SignedConstant
+	{
+		bool         known = false;
+		std::int64_t value = 0;
+
+		static SignedConstant Unknown() { return {}; }
+		static SignedConstant Exact(std::int64_t value) { return SignedConstant{true, value}; }
+	};
+
 	struct ExpressionInfo
 	{
-		Type        type;
-		Interval    interval;
-		const void* symbol      = nullptr;
-		bool        is_wrapping = false;
-		bool        is_lvalue   = false;
-		bool        is_mutable  = false;
+		Type           type;
+		Interval       interval;
+		SignedConstant signed_constant;
+		const void*    symbol      = nullptr;
+		bool           is_wrapping = false;
+		bool           is_lvalue   = false;
+		bool           is_mutable  = false;
 	};
 
 	struct ParameterSymbol
@@ -179,8 +189,16 @@ namespace Rhenium
 		ExpressionInfo CheckCall(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckBinary(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckMember(const Expr& expression, const Type* expected);
-		ExpressionInfo CheckLookupTable(const Expr& expression, const Type* expected);
-		std::optional<std::pair<std::uint64_t, std::uint64_t>> CheckConstantPattern(
+		struct ConstantRange
+		{
+			std::uint64_t lower          = 0;
+			std::uint64_t upper          = 0;
+			bool          lower_negative = false;
+			bool          upper_negative = false;
+		};
+
+		ExpressionInfo               CheckLookupTable(const Expr& expression, const Type* expected);
+		std::optional<ConstantRange> CheckConstantPattern(
 			const Expr&        expression,
 			const Type*        expected,
 			const std::string& context

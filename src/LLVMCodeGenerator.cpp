@@ -392,6 +392,13 @@ namespace Rhenium
 								return found->second;
 							return LLVM().LLVMInt8TypeInContext(m_context.get());
 						}
+					case Type::Kind::Union:
+						{
+							const auto found = m_union_types.find(type.name);
+							if (found != m_union_types.end())
+								return found->second;
+							return LLVM().LLVMInt8TypeInContext(m_context.get());
+						}
 					case Type::Kind::DynamicArray:
 					case Type::Kind::Slice:
 					case Type::Kind::Pointer:
@@ -452,6 +459,14 @@ namespace Rhenium
 						LLVM().LLVMStructCreateNamed(m_context.get(), name.c_str())
 					);
 				}
+				for (const auto& [name, symbol]: m_semantics.unions)
+				{
+					(void)symbol;
+					m_union_types.emplace(
+						name,
+						LLVM().LLVMStructCreateNamed(m_context.get(), name.c_str())
+					);
+				}
 				for (const auto& [name, symbol]: m_semantics.structs)
 				{
 					std::vector<LLVMTypeRef> field_types;
@@ -462,6 +477,29 @@ namespace Rhenium
 						m_struct_types.at(name),
 						field_types.data(),
 						static_cast<unsigned>(field_types.size()),
+						0
+					);
+				}
+				for (const auto& [name, symbol]: m_semantics.unions)
+				{
+					std::vector<LLVMTypeRef> body;
+					body.push_back(LLVM().LLVMIntTypeInContext(m_context.get(), symbol.tag_bit_width));
+					if (symbol.payload_size != 0)
+					{
+						const std::uint64_t unit_bytes =
+							std::clamp<std::uint64_t>(symbol.payload_align, 1, 16);
+						const std::uint64_t unit_count =
+							(symbol.payload_size + unit_bytes - 1) / unit_bytes;
+						LLVMTypeRef unit_type = LLVM().LLVMIntTypeInContext(
+							m_context.get(),
+							static_cast<unsigned>(unit_bytes * 8u)
+						);
+						body.push_back(LLVM().LLVMArrayType2(unit_type, unit_count));
+					}
+					LLVM().LLVMStructSetBody(
+						m_union_types.at(name),
+						body.data(),
+						static_cast<unsigned>(body.size()),
 						0
 					);
 				}
@@ -519,6 +557,48 @@ namespace Rhenium
 				return nullptr;
 			}
 
+			LLVMValueRef BuildUnionConstant(
+				const UnionSymbol& tagged,
+				std::uint32_t      tag,
+				LLVMValueRef       payload_const
+			)
+			{
+				LLVMTypeRef  i8_type  = LLVM().LLVMInt8TypeInContext(m_context.get());
+				LLVMTypeRef  tag_type = LLVM().LLVMIntTypeInContext(m_context.get(), tagged.tag_bit_width);
+				LLVMValueRef tag_val  = LLVM().LLVMConstInt(tag_type, tag, false);
+				if (tagged.payload_size == 0)
+					return LLVM().LLVMConstNamedStruct(m_union_types.at(tagged.name), &tag_val, 1);
+
+				std::vector<LLVMValueRef> parts;
+				parts.push_back(tag_val);
+				const std::uint64_t tag_bytes = tagged.tag_bit_width / 8u;
+				if (tagged.payload_offset > tag_bytes)
+					parts.push_back(
+						LLVM().LLVMConstNull(
+							LLVM().LLVMArrayType2(i8_type, tagged.payload_offset - tag_bytes)
+						)
+					);
+				std::uint64_t written = tagged.payload_offset;
+				if (payload_const)
+				{
+					parts.push_back(payload_const);
+					written += LLVM().LLVMABISizeOfType(
+						m_target_data.get(),
+						LLVM().LLVMTypeOf(payload_const)
+					);
+				}
+				if (tagged.size > written)
+					parts.push_back(
+						LLVM().LLVMConstNull(LLVM().LLVMArrayType2(i8_type, tagged.size - written))
+					);
+				return LLVM().LLVMConstStructInContext(
+					m_context.get(),
+					parts.data(),
+					static_cast<unsigned>(parts.size()),
+					1
+				);
+			}
+
 			void DeclareGlobals()
 			{
 				for (const auto& declaration: m_ast.declarations)
@@ -529,17 +609,22 @@ namespace Rhenium
 					const auto        symbol = m_semantics.globals.find(global.name);
 					if (symbol == m_semantics.globals.end())
 						continue;
-					LLVMTypeRef  type = LowerType(symbol->second.type);
-					LLVMValueRef value =
-						LLVM().LLVMAddGlobal(m_module.get(), type, global.name.c_str());
+					LLVMTypeRef  type        = LowerType(symbol->second.type);
 					LLVMValueRef initializer = EmitConstant(*global.value, symbol->second.type);
 					if (!initializer)
 					{
 						AddError(global.span, "global initializer is not a compile-time constant");
 						initializer = LLVM().LLVMConstNull(type);
 					}
-					LLVM().LLVMSetInitializer(value, initializer);
-					LLVM().LLVMSetGlobalConstant(value, 1);
+					LLVMTypeRef  global_type = LLVM().LLVMTypeOf(initializer);
+					LLVMValueRef value =
+						LLVM().LLVMAddGlobal(m_module.get(), global_type, global.name.c_str());
+					if (symbol->second.type.kind == Type::Kind::Union)
+					{
+						if (const auto u = m_semantics.unions.find(symbol->second.type.name);
+						    u != m_semantics.unions.end() && u->second.align > 1)
+							LLVM().LLVMSetAlignment(value, static_cast<unsigned>(u->second.align));
+					}
 					LLVM().LLVMSetInitializer(value, initializer);
 					LLVM().LLVMSetGlobalConstant(value, 1);
 					LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
@@ -955,6 +1040,34 @@ namespace Rhenium
 						values.push_back(LLVM().LLVMConstInt(element_type, byte, false));
 					return LLVM().LLVMConstArray2(element_type, values.data(), values.size());
 				}
+				if (expected.kind == Type::Kind::Union)
+				{
+					const auto union_it = m_semantics.unions.find(expected.name);
+					if (union_it == m_semantics.unions.end())
+						return nullptr;
+					const UnionSymbol&    tagged = union_it->second;
+					const ExpressionInfo* info   = m_semantics.Get(&expression);
+					if (!info || !info->interval.known)
+						return nullptr;
+					const std::uint32_t tag = static_cast<std::uint32_t>(info->interval.lower);
+					if (tag >= tagged.variants.size())
+						return nullptr;
+					const UnionVariantSymbol& variant = tagged.variants[tag];
+					if (variant.type.kind == Type::Kind::Void)
+						return BuildUnionConstant(tagged, tag, nullptr);
+					const Expr* payload_expr = nullptr;
+					if (expression.kind == Expr::Kind::Call && expression.arguments.size() == 1)
+						payload_expr = expression.arguments[0].get();
+					else if (expression.kind == Expr::Kind::CompoundLiteral
+					         && expression.initializers.size() == 1)
+						payload_expr = expression.initializers[0].value.get();
+					if (!payload_expr)
+						return nullptr;
+					LLVMValueRef payload_const = EmitConstant(*payload_expr, variant.type);
+					if (!payload_const)
+						return nullptr;
+					return BuildUnionConstant(tagged, tag, payload_const);
+				}
 				if (expression.kind == Expr::Kind::Member)
 				{
 					if (const Expr* field_expr = ResolveConstantStructFieldExpr(expression))
@@ -1000,16 +1113,30 @@ namespace Rhenium
 							if (!fields[field_index])
 								return nullptr;
 						}
-						return LLVM().LLVMConstNamedStruct(
-							LowerType(expected),
+						bool exact_types = true;
+						for (std::size_t index = 0; index < fields.size(); ++index)
+							if (LLVM().LLVMTypeOf(fields[index])
+							    != LowerType(structure.fields[index].type))
+								exact_types = false;
+						if (exact_types)
+							return LLVM().LLVMConstNamedStruct(
+								LowerType(expected),
+								fields.data(),
+								static_cast<unsigned>(fields.size())
+							);
+						return LLVM().LLVMConstStructInContext(
+							m_context.get(),
 							fields.data(),
-							static_cast<unsigned>(fields.size())
+							static_cast<unsigned>(fields.size()),
+							0
 						);
 					}
 					if (expected.kind == Type::Kind::Array && expected.element)
 					{
 						std::vector<LLVMValueRef> values;
 						values.reserve(expression.initializers.size());
+						LLVMTypeRef expected_elem = LowerType(*expected.element);
+						bool        uniform       = true;
 						for (const Expr::InitializerItem& item: expression.initializers)
 						{
 							if (!item.value)
@@ -1017,12 +1144,21 @@ namespace Rhenium
 							LLVMValueRef element = EmitConstant(*item.value, *expected.element);
 							if (!element)
 								return nullptr;
+							if (LLVM().LLVMTypeOf(element) != expected_elem)
+								uniform = false;
 							values.push_back(element);
 						}
-						return LLVM().LLVMConstArray2(
-							LowerType(*expected.element),
+						if (uniform)
+							return LLVM().LLVMConstArray2(
+								expected_elem,
+								values.data(),
+								values.size()
+							);
+						return LLVM().LLVMConstStructInContext(
+							m_context.get(),
 							values.data(),
-							values.size()
+							static_cast<unsigned>(values.size()),
+							1
 						);
 					}
 				}
@@ -1600,13 +1736,16 @@ namespace Rhenium
 			{
 				if (value.value)
 					return value.value;
-				if ((expected.kind == Type::Kind::Array || expected.kind == Type::Kind::Struct)
+				if ((expected.kind == Type::Kind::Array || expected.kind == Type::Kind::Struct
+				     || expected.kind == Type::Kind::Union)
 				    && value.address)
 					return LLVM().LLVMBuildLoad2(
 						m_builder.get(),
 						LowerType(expected),
 						value.address,
-						expected.kind == Type::Kind::Struct ? "struct.value" : "array.value"
+						expected.kind == Type::Kind::Struct  ? "struct.value"
+						: expected.kind == Type::Kind::Union ? "union.value"
+						                                     : "array.value"
 					);
 				AddError(span, "cannot materialize expression value for native lowering");
 				return nullptr;
@@ -1821,7 +1960,119 @@ namespace Rhenium
 
 			void EmitMatch(const Stmt& statement)
 			{
-				Value             subject   = EmitExpression(*statement.expression);
+				Value subject = EmitExpression(*statement.expression);
+				if (subject.type.kind == Type::Kind::Union)
+				{
+					const auto union_it = m_semantics.unions.find(subject.type.name);
+					const auto arms_it  = m_semantics.union_match_arms.find(&statement);
+					if (union_it == m_semantics.unions.end()
+					    || arms_it == m_semantics.union_match_arms.end())
+						return;
+					const UnionSymbol& tagged          = union_it->second;
+					LLVMTypeRef        union_llvm_type = LowerType(subject.type);
+					LLVMValueRef       subject_addr    = subject.address;
+					if (!subject_addr)
+					{
+						subject_addr = CreateAlloca(subject.type, "match.union");
+						LLVMValueRef val =
+							MaterializeValue(subject, subject.type, statement.expression->span);
+						if (val)
+							LLVM().LLVMBuildStore(m_builder.get(), val, subject_addr);
+					}
+					LLVMValueRef tag_ptr = LLVM().LLVMBuildStructGEP2(
+						m_builder.get(),
+						union_llvm_type,
+						subject_addr,
+						0,
+						"union.tag.ptr"
+					);
+					LLVMTypeRef  tag_type =
+						LLVM().LLVMIntTypeInContext(m_context.get(), tagged.tag_bit_width);
+					LLVMValueRef tag_val =
+						LLVM().LLVMBuildLoad2(m_builder.get(), tag_type, tag_ptr, "union.tag");
+					LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(),
+						m_current_function,
+						"match.end"
+					);
+					bool has_live_arm = false;
+					for (std::size_t index = 0; index < statement.arms.size(); ++index)
+					{
+						LLVMBasicBlockRef arm_block = LLVM().LLVMAppendBasicBlockInContext(
+							m_context.get(),
+							m_current_function,
+							"match.arm"
+						);
+						const std::optional<UnionMatchArmInfo>& arm_info =
+							index < arms_it->second.size() ? arms_it->second[index]
+							                               : std::optional<UnionMatchArmInfo>{};
+						LLVMBasicBlockRef next_block = nullptr;
+						if (!arm_info)
+						{
+							LLVM().LLVMBuildBr(m_builder.get(), arm_block);
+						}
+						else
+						{
+							next_block = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(),
+								m_current_function,
+								"match.next"
+							);
+							LLVMValueRef expected_tag =
+								LLVM().LLVMConstInt(tag_type, arm_info->tag, false);
+							LLVMValueRef matches = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntEQ,
+								tag_val,
+								expected_tag,
+								"match.tag"
+							);
+							LLVM().LLVMBuildCondBr(m_builder.get(), matches, arm_block, next_block);
+						}
+						LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), arm_block);
+						PushScope(statement.arms[index]->span);
+						if (arm_info && arm_info->has_payload && !arm_info->binding_name.empty())
+						{
+							LLVMValueRef payload_slot = LLVM().LLVMBuildStructGEP2(
+								m_builder.get(),
+								union_llvm_type,
+								subject_addr,
+								1,
+								"union.payload.ptr"
+							);
+							LLVMValueRef loaded = LLVM().LLVMBuildLoad2(
+								m_builder.get(),
+								LowerType(arm_info->payload_type),
+								payload_slot,
+								arm_info->binding_name.c_str()
+							);
+							LLVMValueRef binding_addr =
+								CreateAlloca(arm_info->payload_type, arm_info->binding_name);
+							LLVM().LLVMBuildStore(m_builder.get(), loaded, binding_addr);
+							Local local;
+							local.type     = arm_info->payload_type;
+							local.address  = binding_addr;
+							local.is_const = true;
+							m_scopes.back().locals[arm_info->binding_name] = local;
+						}
+						EmitStatement(*statement.arms[index]);
+						PopScope();
+						if (!IsTerminated(m_builder.get()))
+						{
+							has_live_arm = true;
+							LLVM().LLVMBuildBr(m_builder.get(), end_block);
+						}
+						if (next_block == nullptr)
+							break;
+						LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), next_block);
+					}
+					if (!IsTerminated(m_builder.get()))
+						LLVM().LLVMBuildUnreachable(m_builder.get());
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+					if (!has_live_arm)
+						LLVM().LLVMBuildUnreachable(m_builder.get());
+					return;
+				}
 				LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
@@ -2103,11 +2354,74 @@ namespace Rhenium
 				return result;
 			}
 
+			Value EmitUnionConstruction(
+				const UnionSymbol& tagged,
+				std::uint32_t      tag,
+				const Expr*        payload_expr
+			)
+			{
+				Value result;
+				result.type             = tagged.type;
+				LLVMTypeRef  union_type = LowerType(tagged.type);
+				LLVMValueRef storage    = CreateAlloca(tagged.type, "union.init");
+				LLVM().LLVMBuildStore(m_builder.get(), LLVM().LLVMConstNull(union_type), storage);
+				LLVMValueRef tag_ptr = LLVM().LLVMBuildStructGEP2(
+					m_builder.get(),
+					union_type,
+					storage,
+					0,
+					"union.tag.ptr"
+				);
+				LLVMTypeRef tag_type =
+					LLVM().LLVMIntTypeInContext(m_context.get(), tagged.tag_bit_width);
+				LLVM().LLVMBuildStore(
+					m_builder.get(),
+					LLVM().LLVMConstInt(tag_type, tag, false),
+					tag_ptr
+				);
+				if (payload_expr && tag < tagged.variants.size()
+				    && tagged.variants[tag].type.kind != Type::Kind::Void)
+				{
+					Value        payload = EmitExpression(*payload_expr);
+					LLVMValueRef val =
+						MaterializeValue(payload, tagged.variants[tag].type, payload_expr->span);
+					if (val)
+					{
+						LLVMValueRef payload_ptr = LLVM().LLVMBuildStructGEP2(
+							m_builder.get(),
+							union_type,
+							storage,
+							1,
+							"union.payload.ptr"
+						);
+						LLVM().LLVMBuildStore(m_builder.get(), val, payload_ptr);
+					}
+				}
+				result.address = storage;
+				result.value   = LLVM().LLVMBuildLoad2(
+                    m_builder.get(),
+                    union_type,
+                    storage,
+                    "union.value"
+                );
+				return result;
+			}
+
 			Value EmitMember(const Expr& expression, const Type& type)
 			{
 				Value result;
 				result.type                = type;
 				const ExpressionInfo* info = m_semantics.Get(&expression);
+				if (type.kind == Type::Kind::Union && info && info->interval.known)
+				{
+					const auto union_it = m_semantics.unions.find(type.name);
+					if (union_it != m_semantics.unions.end())
+						return EmitUnionConstruction(
+							union_it->second,
+							static_cast<std::uint32_t>(info->interval.lower),
+							nullptr
+						);
+				}
 				if ((type.kind == Type::Kind::Enum || type.IsConcreteInteger()) && info
 				    && expression.text != "len" && expression.text != "bits")
 				{
@@ -2201,6 +2515,19 @@ namespace Rhenium
 			{
 				Value result;
 				result.type = type;
+				if (type.kind == Type::Kind::Union)
+				{
+					const auto            union_it = m_semantics.unions.find(type.name);
+					const ExpressionInfo* info     = m_semantics.Get(&expression);
+					if (union_it != m_semantics.unions.end() && info && info->interval.known
+					    && expression.initializers.size() == 1)
+						return EmitUnionConstruction(
+							union_it->second,
+							static_cast<std::uint32_t>(info->interval.lower),
+							expression.initializers[0].value.get()
+						);
+					return result;
+				}
 				if (type.kind == Type::Kind::Struct)
 				{
 					const auto struct_it = m_semantics.structs.find(type.name);
@@ -2640,7 +2967,24 @@ namespace Rhenium
 			Value EmitCall(const Expr& expression, const Type& type)
 			{
 				Value result;
-				result.type             = type;
+				result.type = type;
+				if (type.kind == Type::Kind::Union && expression.arguments.size() == 1
+				    && expression.first
+				    && (expression.first->kind == Expr::Kind::EnumShorthand
+				        || (expression.first->kind == Expr::Kind::Member && expression.first->first
+				            && expression.first->first->kind == Expr::Kind::Name
+				            && m_semantics.unions.count(expression.first->first->text) != 0)))
+				{
+					const auto            union_it = m_semantics.unions.find(type.name);
+					const ExpressionInfo* info     = m_semantics.Get(&expression);
+					if (union_it != m_semantics.unions.end() && info && info->interval.known)
+						return EmitUnionConstruction(
+							union_it->second,
+							static_cast<std::uint32_t>(info->interval.lower),
+							expression.arguments[0].get()
+						);
+					return result;
+				}
 				const std::string& name = expression.first->text;
 				if (IsHostedIOFunction(name))
 					return EmitHostedIOCall(expression, type);
@@ -3046,6 +3390,7 @@ namespace Rhenium
 			std::unordered_map<std::string, LLVMValueRef>      m_global_initializers;
 			std::unordered_map<std::string, std::uint64_t>     m_global_int_values;
 			std::unordered_map<std::string, LLVMTypeRef>       m_struct_types;
+			std::unordered_map<std::string, LLVMTypeRef>       m_union_types;
 			std::unordered_map<std::string, LLVMValueRef>      m_functions;
 			std::unordered_map<std::string, LLVMTypeRef>       m_function_types;
 			std::vector<Scope>                                 m_scopes;

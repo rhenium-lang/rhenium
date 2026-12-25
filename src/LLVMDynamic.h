@@ -67,6 +67,7 @@
 	X(LLVMConstInt)                                                                                \
 	X(LLVMConstNamedStruct)                                                                        \
 	X(LLVMConstRealOfStringAndSize)                                                                \
+	X(LLVMConstStructInContext)                                                                    \
 	X(LLVMConstNeg)                                                                                \
 	X(LLVMConstNot)                                                                                \
 	X(LLVMConstNull)                                                                               \
@@ -113,6 +114,7 @@
 	X(LLVMPointerSize)                                                                             \
 	X(LLVMPrintModuleToString)                                                                     \
 	X(LLVMRunPasses)                                                                               \
+	X(LLVMSetAlignment)                                                                            \
 	X(LLVMSetDataLayout)                                                                           \
 	X(LLVMSetGlobalConstant)                                                                       \
 	X(LLVMSetInitializer)                                                                          \

@@ -391,4 +391,20 @@ Point make(){Point p={.x=1,.y=2};u8[3] arr=u8[3]{1,2,3};return Point{.x=p.x,.y=i
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsTaggedUnionsAndPayloadMatchIdempotently)
+	{
+		const std::string source = R"rhn(
+union Res{void empty;u32 ok;}
+u32 f(Res r){match(r){.empty=>{return 0;}.ok(v)=>{return v;}}}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("union Res {\n    void empty;\n    u32 ok;\n}"), std::string::npos);
+		EXPECT_NE(formatted.find(".ok(v) => {"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

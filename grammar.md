@@ -9,7 +9,7 @@ module          ::= module-decl? declaration* EOF ;
 module-decl     ::= "module" qualified-name ";" ;
 qualified-name ::= IDENT ("." IDENT)* ;
 
-declaration     ::= function-decl | enum-decl | struct-decl | global-decl ;
+declaration     ::= function-decl | enum-decl | struct-decl | union-decl | global-decl ;
 
 global-decl     ::= "const" type IDENT "=" expression ";" ;
 
@@ -18,6 +18,9 @@ struct-decl     ::= "struct" IDENT "{"
                     "}" ";"? ;
 struct-field    ::= "const"? type IDENT ";" ;
 struct-invariant ::= "invariant" expression ";" ;
+
+union-decl      ::= "union" IDENT "{" union-variant* "}" ";"? ;
+union-variant   ::= "const"? type IDENT ";" ;
 
 enum-decl       ::= "enum" IDENT (":" type)? "{"
                     enum-case (("," | ";") enum-case)* ("," | ";")?

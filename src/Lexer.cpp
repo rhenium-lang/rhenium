@@ -15,6 +15,7 @@ namespace Rhenium
 			{   "extern",    TokenKind::KwExtern},
 			{     "enum",      TokenKind::KwEnum},
 			{   "struct",    TokenKind::KwStruct},
+			{    "union",     TokenKind::KwUnion},
 			{    "const",     TokenKind::KwConst},
 			{  "noalias",   TokenKind::KwNoAlias},
 			{      "out",       TokenKind::KwOut},
@@ -77,6 +78,7 @@ namespace Rhenium
 			case TokenKind::KwExtern: return "extern";
 			case TokenKind::KwEnum: return "enum";
 			case TokenKind::KwStruct: return "struct";
+			case TokenKind::KwUnion: return "union";
 			case TokenKind::KwConst: return "const";
 			case TokenKind::KwNoAlias: return "noalias";
 			case TokenKind::KwOut: return "out";

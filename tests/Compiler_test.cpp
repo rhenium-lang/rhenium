@@ -1121,4 +1121,98 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesLinksAndRunsTaggedUnionsAndPayloadMatch)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass3c_unions.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+enum ParseError: u8 {
+    overflow,
+    invalid_digit,
+}
+
+struct Date {
+    const u16 year;
+    u8 month;
+    u8 day;
+    invariant month >= 1 && month <= 12;
+    invariant day >= 1 && day <= 31;
+}
+
+union Value {
+    void none;
+    u32 number;
+    Date date;
+    ParseError error;
+}
+
+const Value k_none = .none;
+const Value k_num = Value.number(42);
+const Value[2] k_table = { .none, Value.error(.overflow) };
+
+Value try_make_date(u16 y, u8 m, u8 d) {
+    if (m < 1 || m > 12 || d < 1 || d > 31) {
+        return .error(.invalid_digit);
+    }
+    return Value.date({ .year = y, .month = m, .day = d });
+}
+
+void write_number(out Value dst, u32 n) {
+    dst = { .number = n };
+}
+
+u32 score(Value v) {
+    match v {
+        .none => { return 10; }
+        .number(n) => { return n; }
+        .date(d) => { return u32(12 - d.month) + u32(d.day); }
+        .error(e) => {
+            match e {
+                .overflow => { return 100; }
+                .invalid_digit => { return 200; }
+            }
+        }
+    }
+}
+
+i32 main() {
+    if (score(k_none) != 10) {
+        return 1;
+    }
+    if (score(k_num) != 42) {
+        return 2;
+    }
+    if (score(k_table[0]) != 10 || score(k_table[1]) != 100) {
+        return 3;
+    }
+    Value good = try_make_date(2026, 5, 20);
+    Value bad = try_make_date(2026, 99, 1);
+    if (score(good) != 27 || score(bad) != 200) {
+        return 4;
+    }
+    write_number(good, 77);
+    if (score(good) != 77) {
+        return 5;
+    }
+    usize[2] metrics = { sizeof(Value), alignof(Value) };
+    if (metrics[0] != 8 || metrics[1] != 4) {
+        return 6;
+    }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

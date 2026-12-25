@@ -282,6 +282,13 @@ namespace Rhenium
 							return std::nullopt;
 						return TypeLayout{found->second.size, found->second.align};
 					}
+				case Type::Kind::Union:
+					{
+						const auto found = model.unions.find(type.name);
+						if (found == model.unions.end() || !found->second.layout_valid)
+							return std::nullopt;
+						return TypeLayout{found->second.size, found->second.align};
+					}
 				case Type::Kind::Void:
 				case Type::Kind::Error:
 				case Type::Kind::UntypedInteger:
@@ -735,7 +742,8 @@ namespace Rhenium
 				case Type::Kind::Void:
 				case Type::Kind::DynamicArray:
 				case Type::Kind::Slice:
-				case Type::Kind::Struct: return std::nullopt;
+				case Type::Kind::Struct:
+				case Type::Kind::Union: return std::nullopt;
 			}
 			return std::nullopt;
 		}
@@ -852,6 +860,14 @@ namespace Rhenium
 		return type;
 	}
 
+	Type Type::TaggedUnion(std::string union_name)
+	{
+		Type type;
+		type.kind = Kind::Union;
+		type.name = std::move(union_name);
+		return type;
+	}
+
 	std::string Type::ToString() const
 	{
 		switch (kind)
@@ -874,7 +890,8 @@ namespace Rhenium
 				return std::string(is_const ? "const " : "")
 				     + (element ? element->ToString() : "<error>") + '*';
 			case Kind::Enum:
-			case Kind::Struct: return name;
+			case Kind::Struct:
+			case Kind::Union: return name;
 		}
 		return "<error>";
 	}
@@ -895,7 +912,8 @@ namespace Rhenium
 			case Kind::Integer: return bit_width == other.bit_width && is_signed == other.is_signed;
 			case Kind::Float: return bit_width == other.bit_width;
 			case Kind::Enum:
-			case Kind::Struct: return name == other.name;
+			case Kind::Struct:
+			case Kind::Union: return name == other.name;
 			case Kind::Array:
 				return array_length == other.array_length && element && other.element
 				    && *element == *other.element;
@@ -1041,6 +1059,11 @@ namespace Rhenium
 		{
 			return structure->second.type;
 		}
+		const auto tagged_union = m_model.unions.find(syntax.name);
+		if (tagged_union != m_model.unions.end())
+		{
+			return tagged_union->second.type;
+		}
 		AddError(syntax.span, "unknown type `" + syntax.name + "`");
 		return Type::Error();
 	}
@@ -1129,6 +1152,8 @@ namespace Rhenium
 				name = &declaration->enumeration->name;
 			else if (declaration->structure)
 				name = &declaration->structure->name;
+			else if (declaration->tagged_union)
+				name = &declaration->tagged_union->name;
 			else if (declaration->global)
 				name = &declaration->global->name;
 			if (name != nullptr && !names.insert(*name).second)
@@ -1268,7 +1293,42 @@ namespace Rhenium
 				AddError(structure.span, "duplicate struct declaration `" + structure.name + "`");
 		}
 
-		// Resolve struct fields.
+		// Register union names first so structs and unions may reference each other in any order.
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Union || !declaration->tagged_union)
+				continue;
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
+			const UnionDecl& tagged_union = *declaration->tagged_union;
+			if (IsBuiltinTypeName(tagged_union.name))
+			{
+				AddError(
+					tagged_union.span,
+					"top-level name `" + tagged_union.name + "` is reserved as a type name"
+				);
+				continue;
+			}
+			if (IsRuntimeReservedName(tagged_union.name))
+			{
+				AddError(
+					tagged_union.span,
+					"top-level name `" + tagged_union.name + "` is reserved by the runtime"
+				);
+				continue;
+			}
+			UnionSymbol symbol;
+			symbol.declaration = &tagged_union;
+			symbol.name        = tagged_union.name;
+			symbol.type        = Type::TaggedUnion(tagged_union.name);
+			if (!m_model.unions.emplace(tagged_union.name, std::move(symbol)).second)
+				AddError(
+					tagged_union.span,
+					"duplicate union declaration `" + tagged_union.name + "`"
+				);
+		}
+
+		// Resolve struct fields and union variants.
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
@@ -1310,36 +1370,109 @@ namespace Rhenium
 			}
 		}
 
-		// Detect recursive value structs and compute C LP64 struct layouts + transitive invariants.
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Union || !declaration->tagged_union)
+				continue;
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
+			const UnionDecl& tagged_union = *declaration->tagged_union;
+			auto             found        = m_model.unions.find(tagged_union.name);
+			if (found == m_model.unions.end())
+				continue;
+			UnionSymbol& symbol = found->second;
+			if (tagged_union.variants.empty())
+				AddError(
+					tagged_union.span,
+					"union `" + tagged_union.name + "` must declare at least one variant"
+				);
+			for (const UnionVariant& variant: tagged_union.variants)
+			{
+				Type variant_type = ResolveType(variant.type);
+				if (variant_type.kind == Type::Kind::Slice
+				    || variant_type.kind == Type::Kind::DynamicArray)
+					AddError(
+						variant.type.span,
+						"union variant must have fixed inline storage",
+						"slice payloads require lifetime proofs (Pass 3d)"
+					);
+				const std::uint32_t tag = static_cast<std::uint32_t>(symbol.variants.size());
+				if (!symbol.variant_indices.emplace(variant.name, tag).second)
+					AddError(
+						variant.name_span,
+						"duplicate variant `" + variant.name + "` in union `" + tagged_union.name
+							+ "`"
+					);
+				symbol.variants.push_back(
+					UnionVariantSymbol{variant.name, std::move(variant_type), tag}
+				);
+			}
+			symbol.tag_bit_width =
+				symbol.variants.size() <= 256u ? 8u : symbol.variants.size() <= 65536u ? 16u : 32u;
+		}
+
+		// Detect recursive value structs/unions and compute C LP64 layouts + transitive invariants.
 		{
 			std::unordered_map<std::string, std::uint8_t> state;
-			auto compute_struct = [&](const auto& self, StructSymbol& symbol) -> bool
+			auto align_up = [](std::uint64_t value, std::uint64_t alignment)
+				-> std::optional<std::uint64_t>
 			{
-				const std::uint8_t current = state[symbol.name];
+				if (alignment == 0)
+					return std::nullopt;
+				const std::uint64_t rem = value % alignment;
+				if (rem == 0)
+					return value;
+				const std::uint64_t pad = alignment - rem;
+				if (value > std::numeric_limits<std::uint64_t>::max() - pad)
+					return std::nullopt;
+				return value + pad;
+			};
+			auto compute_aggregate = [&](const auto& self, const std::string& name) -> bool
+			{
+				const std::uint8_t current = state[name];
+				const auto         s_it    = m_model.structs.find(name);
+				const auto         u_it    = m_model.unions.find(name);
 				if (current == 2)
-					return symbol.layout_valid;
+				{
+					if (s_it != m_model.structs.end())
+						return s_it->second.layout_valid;
+					if (u_it != m_model.unions.end())
+						return u_it->second.layout_valid;
+					return false;
+				}
 				if (current == 1)
 				{
+					const SourceSpan span =
+						s_it != m_model.structs.end() && s_it->second.declaration
+							? s_it->second.declaration->span
+						: u_it != m_model.unions.end() && u_it->second.declaration
+							? u_it->second.declaration->span
+							: SourceSpan{};
 					AddError(
-						symbol.declaration ? symbol.declaration->span : SourceSpan{},
-						"recursive struct type `" + symbol.name + "` has infinite size"
+						span,
+						std::string(s_it != m_model.structs.end() ? "recursive struct type `"
+						                                          : "recursive union type `")
+							+ name + "` has infinite size"
 					);
 					return false;
 				}
-				state[symbol.name] = 1;
-				std::uint64_t offset             = 0;
-				std::uint64_t max_align          = 1;
-				bool          valid              = !symbol.fields.empty();
-				bool          contains_invariant = symbol.has_invariants;
-
-				auto check_nested_type = [&](const auto& check_self, const Type& type) -> bool
+				state[name] = 1;
+				bool contains_invariant = false;
+				auto check_nested_type  = [&](const auto& check_self, const Type& type) -> bool
 				{
 					if (type.kind == Type::Kind::Struct)
 					{
 						auto nested = m_model.structs.find(type.name);
-						if (nested == m_model.structs.end())
+						if (nested == m_model.structs.end() || !self(self, type.name))
 							return false;
-						if (!self(self, nested->second))
+						contains_invariant =
+							contains_invariant || nested->second.contains_invariants;
+						return true;
+					}
+					if (type.kind == Type::Kind::Union)
+					{
+						auto nested = m_model.unions.find(type.name);
+						if (nested == m_model.unions.end() || !self(self, type.name))
 							return false;
 						contains_invariant =
 							contains_invariant || nested->second.contains_invariants;
@@ -1351,66 +1484,133 @@ namespace Rhenium
 					    && type.kind != Type::Kind::Slice && type.kind != Type::Kind::DynamicArray;
 				};
 
-				for (StructFieldSymbol& field: symbol.fields)
+				if (s_it != m_model.structs.end())
 				{
-					if (!check_nested_type(check_nested_type, field.type))
+					StructSymbol& symbol = s_it->second;
+					contains_invariant   = symbol.has_invariants;
+					std::uint64_t offset    = 0;
+					std::uint64_t max_align = 1;
+					bool          valid     = !symbol.fields.empty();
+					for (StructFieldSymbol& field: symbol.fields)
 					{
-						valid = false;
-						continue;
-					}
-					const auto layout = ComputeTypeLayout(field.type, m_model);
-					if (!layout || layout->align == 0)
-					{
-						valid = false;
-						continue;
-					}
-					const std::uint64_t rem = offset % layout->align;
-					if (rem != 0)
-					{
-						const std::uint64_t pad = layout->align - rem;
-						if (offset > std::numeric_limits<std::uint64_t>::max() - pad)
+						if (!check_nested_type(check_nested_type, field.type))
 						{
 							valid = false;
 							continue;
 						}
-						offset += pad;
+						const auto layout = ComputeTypeLayout(field.type, m_model);
+						if (!layout || layout->align == 0)
+						{
+							valid = false;
+							continue;
+						}
+						const auto aligned_offset = align_up(offset, layout->align);
+						if (!aligned_offset)
+						{
+							valid = false;
+							continue;
+						}
+						offset       = *aligned_offset;
+						field.offset = offset;
+						if (offset > std::numeric_limits<std::uint64_t>::max() - layout->size)
+						{
+							valid = false;
+							continue;
+						}
+						offset += layout->size;
+						if (layout->align > max_align)
+							max_align = layout->align;
 					}
-					field.offset = offset;
-					if (offset > std::numeric_limits<std::uint64_t>::max() - layout->size)
+					if (valid)
 					{
-						valid = false;
-						continue;
-					}
-					offset += layout->size;
-					if (layout->align > max_align)
-						max_align = layout->align;
-				}
-				if (valid)
-				{
-					const std::uint64_t tail_rem = offset % max_align;
-					if (tail_rem != 0)
-					{
-						const std::uint64_t pad = max_align - tail_rem;
-						if (offset > std::numeric_limits<std::uint64_t>::max() - pad)
+						const auto total = align_up(offset, max_align);
+						if (!total)
 							valid = false;
 						else
-							offset += pad;
+							offset = *total;
 					}
+					symbol.size                = valid ? offset : 0;
+					symbol.align               = valid ? max_align : 1;
+					symbol.layout_valid        = valid;
+					symbol.contains_invariants = contains_invariant;
+					state[name]                = 2;
+					return valid;
 				}
-				symbol.size                = valid ? offset : 0;
-				symbol.align               = valid ? max_align : 1;
-				symbol.layout_valid        = valid;
-				symbol.contains_invariants = contains_invariant;
-				state[symbol.name]         = 2;
-				return valid;
+				if (u_it != m_model.unions.end())
+				{
+					UnionSymbol&        symbol    = u_it->second;
+					const std::uint64_t tag_bytes = symbol.tag_bit_width / 8u;
+					std::uint64_t       payload_size  = 0;
+					std::uint64_t       payload_align = 1;
+					bool                valid         = !symbol.variants.empty();
+					for (const UnionVariantSymbol& variant: symbol.variants)
+					{
+						if (variant.type.kind == Type::Kind::Void)
+							continue;
+						if (!check_nested_type(check_nested_type, variant.type))
+						{
+							valid = false;
+							continue;
+						}
+						const auto layout = ComputeTypeLayout(variant.type, m_model);
+						if (!layout || layout->align == 0)
+						{
+							valid = false;
+							continue;
+						}
+						if (layout->size > payload_size)
+							payload_size = layout->size;
+						if (layout->align > payload_align)
+							payload_align = layout->align;
+					}
+					std::uint64_t total_size     = 0;
+					std::uint64_t total_align    = std::max(tag_bytes, payload_align);
+					std::uint64_t payload_offset = tag_bytes;
+					if (valid)
+					{
+						if (payload_size == 0)
+						{
+							total_size  = tag_bytes;
+							total_align = tag_bytes;
+						}
+						else
+						{
+							const auto p_off = align_up(tag_bytes, payload_align);
+							const auto p_sz  = align_up(payload_size, payload_align);
+							if (!p_off || !p_sz
+							    || *p_off > std::numeric_limits<std::uint64_t>::max() - *p_sz)
+								valid = false;
+							else
+							{
+								payload_offset   = *p_off;
+								payload_size     = *p_sz;
+								const auto total = align_up(payload_offset + payload_size, total_align);
+								if (!total)
+									valid = false;
+								else
+									total_size = *total;
+							}
+						}
+					}
+					symbol.payload_size        = valid ? payload_size : 0;
+					symbol.payload_align       = valid ? payload_align : 1;
+					symbol.payload_offset      = valid ? payload_offset : 0;
+					symbol.size                = valid ? total_size : 0;
+					symbol.align               = valid ? total_align : 1;
+					symbol.layout_valid        = valid;
+					symbol.contains_invariants = contains_invariant;
+					state[name]                = 2;
+					return valid;
+				}
+				state[name] = 2;
+				return false;
 			};
 			for (const auto& declaration: module.declarations)
 			{
-				if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
-					continue;
-				auto found = m_model.structs.find(declaration->structure->name);
-				if (found != m_model.structs.end())
-					compute_struct(compute_struct, found->second);
+				if (declaration->kind == Decl::Kind::Struct && declaration->structure)
+					compute_aggregate(compute_aggregate, declaration->structure->name);
+				else if (declaration->kind == Decl::Kind::Union && declaration->tagged_union)
+					compute_aggregate(compute_aggregate, declaration->tagged_union->name);
 			}
 		}
 
@@ -1501,11 +1701,11 @@ namespace Rhenium
 					if (parameter.out && type.kind != Type::Kind::Integer
 					    && type.kind != Type::Kind::Float && type.kind != Type::Kind::Bool
 					    && type.kind != Type::Kind::Enum && type.kind != Type::Kind::Pointer
-					    && type.kind != Type::Kind::Struct)
+					    && type.kind != Type::Kind::Struct && type.kind != Type::Kind::Union)
 					{
 						AddError(
 							parameter.span,
-							"`out` currently requires a scalar, struct, or raw-pointer type",
+							"`out` currently requires a scalar, struct, union, or raw-pointer type",
 							"slice and array out-parameter ABI lowering is not implemented"
 						);
 					}
@@ -1754,6 +1954,11 @@ namespace Rhenium
 		{
 			const auto found = m_model.structs.find(type.name);
 			return found != m_model.structs.end() && found->second.contains_invariants;
+		}
+		if (type.kind == Type::Kind::Union)
+		{
+			const auto found = m_model.unions.find(type.name);
+			return found != m_model.unions.end() && found->second.contains_invariants;
 		}
 		if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
 		    && type.element)
@@ -2020,6 +2225,12 @@ namespace Rhenium
 							statement.span,
 							"runtime-sized array elements cannot require struct invariants",
 							"zero-initialized runtime arrays cannot establish struct invariants"
+						);
+					else if (!statement.expression && type.kind == Type::Kind::Union)
+						AddError(
+							statement.span,
+							"tagged union variable `" + statement.name
+								+ "` requires an explicit initializer"
 						);
 					else if (!statement.expression && TypeContainsInvariants(type))
 						AddError(
@@ -2304,12 +2515,176 @@ namespace Rhenium
 				{
 					ExpressionInfo value = CheckExpression(*statement.expression);
 					RequireConcreteInteger(*statement.expression, value, "a match subject");
+					if (value.type.kind == Type::Kind::Union)
+					{
+						const auto union_it = m_model.unions.find(value.type.name);
+						if (union_it == m_model.unions.end())
+							break;
+						const UnionSymbol&                            tagged = union_it->second;
+						std::vector<bool>                             covered(tagged.variants.size(), false);
+						std::vector<std::optional<UnionMatchArmInfo>> arm_infos(statement.arms.size());
+						bool                                          wildcard = false;
+						for (std::size_t index = 0; index < statement.arms.size(); ++index)
+						{
+							if (index >= statement.patterns.size() || !statement.patterns[index])
+							{
+								if (wildcard)
+									AddError(
+										statement.span,
+										"match contains more than one wildcard arm"
+									);
+								wildcard = true;
+								CheckStatement(*statement.arms[index]);
+								continue;
+							}
+							const Expr& pattern = *statement.patterns[index];
+							std::string variant_name;
+							const Expr* binding_expr = nullptr;
+							bool        has_call     = false;
+							bool        valid_shape  = false;
+							auto resolve_target = [&](const Expr& head) -> bool
+							{
+								if (head.kind == Expr::Kind::EnumShorthand)
+								{
+									variant_name = head.text;
+									return true;
+								}
+								if (head.kind == Expr::Kind::Member && head.first
+								    && head.first->kind == Expr::Kind::Name)
+								{
+									if (head.first->text != tagged.name)
+									{
+										AddError(
+											head.span,
+											"match pattern union `" + head.first->text
+												+ "` does not match subject type `" + tagged.name
+												+ "`"
+										);
+										return false;
+									}
+									variant_name = head.text;
+									return true;
+								}
+								return false;
+							};
+							if (pattern.kind == Expr::Kind::Call && pattern.first)
+							{
+								has_call    = true;
+								valid_shape = resolve_target(*pattern.first);
+								if (valid_shape)
+								{
+									if (pattern.arguments.size() != 1
+									    || !pattern.arguments[0]
+									    || pattern.arguments[0]->kind != Expr::Kind::Name)
+									{
+										AddError(
+											pattern.span,
+											"union payload pattern must bind a single identifier "
+											"such as `.variant(value)` or `.variant(_)`"
+										);
+										valid_shape = false;
+									}
+									else
+										binding_expr = pattern.arguments[0].get();
+								}
+							}
+							else
+								valid_shape = resolve_target(pattern);
+
+							if (!valid_shape)
+							{
+								if (!HasErrors(m_model.diagnostics))
+									AddError(
+										pattern.span,
+										"invalid match pattern for tagged union `" + tagged.name
+											+ "`",
+										"use `.variant`, `.variant(name)`, or `_`"
+									);
+								CheckStatement(*statement.arms[index]);
+								continue;
+							}
+							const auto var_it = tagged.variant_indices.find(variant_name);
+							if (var_it == tagged.variant_indices.end())
+							{
+								AddError(
+									pattern.span,
+									"union `" + tagged.name + "` has no variant `" + variant_name
+										+ "`"
+								);
+								CheckStatement(*statement.arms[index]);
+								continue;
+							}
+							const UnionVariantSymbol& variant = tagged.variants[var_it->second];
+							if (covered[variant.tag])
+								AddError(
+									pattern.span,
+									"duplicate match arm for union variant `" + variant.name + "`"
+								);
+							covered[variant.tag] = true;
+							const bool is_void   = variant.type.kind == Type::Kind::Void;
+							if (is_void && has_call)
+								AddError(
+									pattern.span,
+									"void variant `" + variant.name + "` carries no payload"
+								);
+							else if (!is_void && !has_call)
+								AddError(
+									pattern.span,
+									"variant `" + variant.name + "` carries payload type `"
+										+ variant.type.ToString() + "`",
+									"bind it with `." + variant.name + "(value)` or discard with `."
+										+ variant.name + "(_)`"
+								);
+
+							UnionMatchArmInfo arm_info;
+							arm_info.tag          = variant.tag;
+							arm_info.has_payload  = !is_void;
+							arm_info.payload_type = variant.type;
+							PushScope();
+							if (!is_void && binding_expr && binding_expr->text != "_")
+							{
+								arm_info.binding_name   = binding_expr->text;
+								arm_info.binding_symbol = binding_expr;
+								m_scopes.back().emplace(
+									binding_expr->text,
+									Variable{variant.type, binding_expr, false}
+								);
+							}
+							arm_infos[index] = std::move(arm_info);
+							CheckStatement(*statement.arms[index]);
+							PopScope();
+						}
+						m_model.union_match_arms[&statement] = std::move(arm_infos);
+
+						bool exhaustive = wildcard;
+						if (!exhaustive)
+						{
+							exhaustive = true;
+							std::string missing;
+							for (std::size_t idx = 0; idx < tagged.variants.size(); ++idx)
+								if (!covered[idx])
+								{
+									exhaustive = false;
+									if (!missing.empty())
+										missing += ", ";
+									missing += "." + tagged.variants[idx].name;
+								}
+							if (!exhaustive)
+								AddError(
+									statement.span,
+									"match on union `" + tagged.name + "` is not exhaustive",
+									"missing variant(s): " + missing
+								);
+						}
+						statement.exhaustive = exhaustive;
+						break;
+					}
 					if ((!value.type.IsConcreteInteger() && value.type.kind != Type::Kind::Enum
 					     && value.type != Type::Bool())
 					    && !value.type.IsError())
 						AddError(
 							statement.expression->span,
-							"match value must be an integer, bool, or enum"
+							"match value must be an integer, bool, enum, or union"
 						);
 
 					std::vector<std::pair<Int128, Int128>> coverage;
@@ -2585,10 +2960,39 @@ namespace Rhenium
 						break;
 					}
 				}
+				if (expected && expected->kind == Type::Kind::Union)
+				{
+					const auto tagged = m_model.unions.find(expected->name);
+					if (tagged != m_model.unions.end())
+					{
+						const auto var_it = tagged->second.variant_indices.find(expression.text);
+						if (var_it != tagged->second.variant_indices.end())
+						{
+							const UnionVariantSymbol& variant =
+								tagged->second.variants[var_it->second];
+							if (variant.type.kind != Type::Kind::Void)
+							{
+								AddError(
+									expression.span,
+									"union variant `" + expression.text
+										+ "` requires a payload of type `"
+										+ variant.type.ToString() + "`",
+									"construct it with `." + expression.text + "(value)` or `{ ."
+										+ expression.text + " = value }`"
+								);
+								result.type = Type::Error();
+								break;
+							}
+							result.type     = *expected;
+							result.interval = Interval::Exact(variant.tag);
+							break;
+						}
+					}
+				}
 				AddError(
 					expression.span,
-					"cannot resolve enum shorthand `." + expression.text
-						+ "` without a matching enum context"
+					"cannot resolve enum or union shorthand `." + expression.text
+						+ "` without a matching context"
 				);
 				result.type = Type::Error();
 				break;
@@ -3150,9 +3554,119 @@ namespace Rhenium
 		return result;
 	}
 
-	ExpressionInfo TypeChecker::CheckCall(const Expr& expression, const Type*)
+	ExpressionInfo TypeChecker::CheckCall(const Expr& expression, const Type* expected)
 	{
 		ExpressionInfo result;
+		// Tagged union variant constructors: `Union.variant(payload)` and `.variant(payload)`.
+		if (expression.first && expression.first->kind == Expr::Kind::EnumShorthand)
+		{
+			if (!expected || expected->kind != Type::Kind::Union)
+			{
+				AddError(
+					expression.span,
+					"shorthand union constructor `." + expression.first->text
+						+ "(...)` requires an expected union type"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const auto tagged = m_model.unions.find(expected->name);
+			if (tagged == m_model.unions.end())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			const auto var_it = tagged->second.variant_indices.find(expression.first->text);
+			if (var_it == tagged->second.variant_indices.end())
+			{
+				AddError(
+					expression.first->span,
+					"union `" + expected->name + "` has no variant `" + expression.first->text + "`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const UnionVariantSymbol& variant = tagged->second.variants[var_it->second];
+			if (variant.type.kind == Type::Kind::Void)
+			{
+				AddError(
+					expression.span,
+					"void variant `" + variant.name + "` takes no payload argument",
+					"use `." + variant.name + "`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (expression.arguments.size() != 1)
+			{
+				AddError(
+					expression.span,
+					"union variant constructor `" + variant.name + "` requires exactly one argument"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo payload = CheckExpression(*expression.arguments[0], &variant.type);
+			MakeAssignable(
+				*expression.arguments[0],
+				payload,
+				variant.type,
+				"union variant `" + variant.name + "` payload"
+			);
+			result.type     = *expected;
+			result.interval = Interval::Exact(variant.tag);
+			return result;
+		}
+		if (expression.first && expression.first->kind == Expr::Kind::Member
+		    && expression.first->first && expression.first->first->kind == Expr::Kind::Name)
+		{
+			const auto tagged = m_model.unions.find(expression.first->first->text);
+			if (tagged != m_model.unions.end())
+			{
+				const auto var_it = tagged->second.variant_indices.find(expression.first->text);
+				if (var_it == tagged->second.variant_indices.end())
+				{
+					AddError(
+						expression.first->span,
+						"union `" + tagged->second.name + "` has no variant `"
+							+ expression.first->text + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const UnionVariantSymbol& variant = tagged->second.variants[var_it->second];
+				if (variant.type.kind == Type::Kind::Void)
+				{
+					AddError(
+						expression.span,
+						"void variant `" + variant.name + "` takes no payload argument",
+						"use `" + tagged->second.name + "." + variant.name + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (expression.arguments.size() != 1)
+				{
+					AddError(
+						expression.span,
+						"union variant constructor `" + tagged->second.name + "." + variant.name
+							+ "` requires exactly one argument"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo payload = CheckExpression(*expression.arguments[0], &variant.type);
+				MakeAssignable(
+					*expression.arguments[0],
+					payload,
+					variant.type,
+					"union variant `" + variant.name + "` payload"
+				);
+				result.type     = tagged->second.type;
+				result.interval = Interval::Exact(variant.tag);
+				return result;
+			}
+		}
 		if (!expression.first || expression.first->kind != Expr::Kind::Name)
 		{
 			AddError(
@@ -3837,6 +4351,39 @@ namespace Rhenium
 				}
 				return result;
 			}
+			const auto tagged = m_model.unions.find(owner);
+			if (tagged != m_model.unions.end())
+			{
+				const auto var_it = tagged->second.variant_indices.find(expression.text);
+				if (var_it == tagged->second.variant_indices.end())
+				{
+					AddError(
+						expression.span,
+						"union `" + owner + "` has no variant `" + expression.text + "`"
+					);
+					result.type = Type::Error();
+				}
+				else
+				{
+					const UnionVariantSymbol& variant = tagged->second.variants[var_it->second];
+					if (variant.type.kind != Type::Kind::Void)
+					{
+						AddError(
+							expression.span,
+							"union variant `" + owner + "." + expression.text
+								+ "` requires a payload of type `" + variant.type.ToString() + "`",
+							"construct it with `" + owner + "." + expression.text + "(value)`"
+						);
+						result.type = Type::Error();
+					}
+					else
+					{
+						result.type     = tagged->second.type;
+						result.interval = Interval::Exact(variant.tag);
+					}
+				}
+				return result;
+			}
 			if (expression.text == "max" && IsIntegerTypeName(owner))
 			{
 				TypeSyntax syntax = TypeSyntax::Named(owner, expression.first->span);
@@ -3914,6 +4461,17 @@ namespace Rhenium
 			AddError(
 				expression.span,
 				"struct `" + base.type.name + "` has no field `" + expression.text + "`"
+			);
+			result.type = Type::Error();
+			return result;
+		}
+		if (base.type.kind == Type::Kind::Union)
+		{
+			AddError(
+				expression.span,
+				"cannot access variant `" + expression.text + "` of tagged union `"
+					+ base.type.name + "` directly",
+				"use `match` to inspect the active variant safely"
 			);
 			result.type = Type::Error();
 			return result;
@@ -4058,6 +4616,69 @@ namespace Rhenium
 						CheckExpression(*expression.initializers[index].value);
 			}
 			result.type = target;
+			return result;
+		}
+		if (target.kind == Type::Kind::Union)
+		{
+			const auto found = m_model.unions.find(target.name);
+			if (found == m_model.unions.end())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			const UnionSymbol& tagged = found->second;
+			if (expression.initializers.size() != 1
+			    || expression.initializers[0].field_name.empty())
+			{
+				AddError(
+					expression.span,
+					"tagged union compound literal must initialize exactly one designated variant "
+					"such as `{ .variant = value }`"
+				);
+				for (const Expr::InitializerItem& item: expression.initializers)
+					if (item.value)
+						CheckExpression(*item.value);
+				result.type = Type::Error();
+				return result;
+			}
+			const Expr::InitializerItem& item = expression.initializers[0];
+			const auto var_it = tagged.variant_indices.find(item.field_name);
+			if (var_it == tagged.variant_indices.end())
+			{
+				AddError(
+					item.name_span,
+					"union `" + tagged.name + "` has no variant `" + item.field_name + "`"
+				);
+				if (item.value)
+					CheckExpression(*item.value);
+				result.type = Type::Error();
+				return result;
+			}
+			const UnionVariantSymbol& variant = tagged.variants[var_it->second];
+			if (variant.type.kind == Type::Kind::Void)
+			{
+				AddError(
+					item.name_span,
+					"void variant `" + variant.name + "` carries no payload",
+					"use `." + variant.name + "` or `" + tagged.name + "." + variant.name + "`"
+				);
+				if (item.value)
+					CheckExpression(*item.value);
+				result.type = Type::Error();
+				return result;
+			}
+			if (item.value)
+			{
+				ExpressionInfo value = CheckExpression(*item.value, &variant.type);
+				MakeAssignable(
+					*item.value,
+					value,
+					variant.type,
+					"union variant `" + variant.name + "` payload"
+				);
+			}
+			result.type     = target;
+			result.interval = Interval::Exact(variant.tag);
 			return result;
 		}
 		if (target.kind == Type::Kind::Array && target.element)
@@ -4317,6 +4938,7 @@ namespace Rhenium
 			case Expr::Kind::Member:
 				if (expression.first && expression.first->kind == Expr::Kind::Name
 				    && (m_model.enums.count(expression.first->text) != 0
+				        || m_model.unions.count(expression.first->text) != 0
 				        || ((expression.text == "max" || expression.text == "min")
 				            && IsIntegerTypeName(expression.first->text))))
 					return true;
@@ -4384,6 +5006,12 @@ namespace Rhenium
 				    && ValidateGlobalConstant(*expression.second, initialized_globals)
 				    && ValidateGlobalConstant(*expression.third, initialized_globals);
 			case Expr::Kind::Call:
+				if (expression.first && expression.arguments.size() == 1
+				    && (expression.first->kind == Expr::Kind::EnumShorthand
+				        || (expression.first->kind == Expr::Kind::Member && expression.first->first
+				            && expression.first->first->kind == Expr::Kind::Name
+				            && m_model.unions.count(expression.first->first->text) != 0)))
+					return ValidateGlobalConstant(*expression.arguments[0], initialized_globals);
 				if (expression.first && expression.first->kind == Expr::Kind::Name
 				    && expression.arguments.size() == 1)
 				{

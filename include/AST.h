@@ -212,6 +212,22 @@ namespace Rhenium
 		std::vector<std::unique_ptr<Expr>> invariants;
 	};
 
+	struct UnionVariant
+	{
+		SourceSpan  span;
+		SourceSpan  name_span;
+		std::string name;
+		TypeSyntax  type;
+	};
+
+	struct UnionDecl
+	{
+		SourceSpan                span;
+		SourceSpan                name_span;
+		std::string               name;
+		std::vector<UnionVariant> variants;
+	};
+
 	struct GlobalDecl
 	{
 		SourceSpan            span;
@@ -228,6 +244,7 @@ namespace Rhenium
 			Function,
 			Enum,
 			Struct,
+			Union,
 			Global,
 		};
 
@@ -236,6 +253,7 @@ namespace Rhenium
 		std::unique_ptr<FunctionDecl> function;
 		std::unique_ptr<EnumDecl>     enumeration;
 		std::unique_ptr<StructDecl>   structure;
+		std::unique_ptr<UnionDecl>    tagged_union;
 		std::unique_ptr<GlobalDecl>   global;
 	};
 

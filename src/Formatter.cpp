@@ -26,6 +26,7 @@ namespace Rhenium
 				case TokenKind::KwExtern:
 				case TokenKind::KwEnum:
 				case TokenKind::KwStruct:
+				case TokenKind::KwUnion:
 				case TokenKind::KwConst:
 				case TokenKind::KwNoAlias:
 				case TokenKind::KwOut:
@@ -430,6 +431,11 @@ namespace Rhenium
 						spans.push_back(field.type.span);
 					for (const auto& invariant: declaration->structure->invariants)
 						CollectExpressionTypeSpans(invariant.get(), spans);
+				}
+				if (declaration->tagged_union)
+				{
+					for (const UnionVariant& variant: declaration->tagged_union->variants)
+						spans.push_back(variant.type.span);
 				}
 			}
 			return spans;

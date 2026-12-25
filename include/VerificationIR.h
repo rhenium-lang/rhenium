@@ -71,6 +71,7 @@ namespace Rhenium
 		Pointer,
 		Enum,
 		Struct,
+		Union,
 	};
 
 	struct VerificationType
@@ -250,6 +251,9 @@ namespace Rhenium
 		RangeElement,
 		LookupTable,
 		ConstructAggregate,
+		ConstructUnion,
+		UnionTag,
+		UnionPayload,
 		StructInvariant,
 		Discard,
 	};

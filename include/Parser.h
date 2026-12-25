@@ -44,6 +44,7 @@ namespace Rhenium
 		std::unique_ptr<Decl> ParseDeclaration();
 		std::unique_ptr<Decl> ParseEnumDeclaration();
 		std::unique_ptr<Decl> ParseStructDeclaration();
+		std::unique_ptr<Decl> ParseUnionDeclaration();
 		std::unique_ptr<Decl> ParseGlobalDeclaration(SourceSpan begin, TypeSyntax type, Token name);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
 			ExportLinkage export_linkage,

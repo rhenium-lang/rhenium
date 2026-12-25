@@ -1042,4 +1042,83 @@ void bad(usize n) {
 		EXPECT_TRUE(HasMessage(uninit_inv, "runtime-sized array elements cannot require struct invariants"));
 		EXPECT_TRUE(HasMessage(uninit_inv, "extern function cannot return a struct with invariants"));
 	}
+
+	TEST(RheniumTypeChecker, ValidatesTaggedUnionsLayoutsExhaustiveMatchAndErrors)
+	{
+		Checked valid = TypeCheck(R"rhn(
+union EmptyOrWord {
+    void none;
+    u32 word;
+}
+
+union UnitOnly {
+    void a;
+    void b;
+}
+
+const usize s_eow = sizeof(EmptyOrWord);
+const usize a_eow = alignof(EmptyOrWord);
+const usize s_unit = sizeof(UnitOnly);
+const EmptyOrWord k_none = .none;
+const EmptyOrWord k_word = EmptyOrWord.word(42);
+const EmptyOrWord k_lit = { .word = 7 };
+
+u32 inspect(EmptyOrWord v) {
+    match v {
+        .none => { return 0; }
+        .word(x) => { return x; }
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(valid.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(valid.model.diagnostics));
+		auto global_value = [&](std::size_t decl_index)
+		{
+			const Expr* expr = valid.parsed.module->declarations[decl_index]->global->value.get();
+			const ExpressionInfo* info = valid.model.Get(expr);
+			return info && info->interval.known ? info->interval.lower : 999999u;
+		};
+		EXPECT_EQ(global_value(2), 8u); // u8 tag(0) + pad(3) + u32(4) = 8
+		EXPECT_EQ(global_value(3), 4u); // alignof = 4
+		EXPECT_EQ(global_value(4), 1u); // unit-only union = 1 byte tag
+
+		Checked bad = TypeCheck(R"rhn(
+union Res {
+    void none;
+    u32 ok;
+    u8 err;
+}
+
+u32 direct_access(Res r) {
+    return r.ok;
+}
+
+u32 non_exhaustive(Res r) {
+    match r {
+        .none => { return 0; }
+        .ok(v) => { return v; }
+    }
+}
+
+u32 wrong_arity(Res r) {
+    Res uninit;
+    match r {
+        .none(x) => { return 0; }
+        .ok => { return 1; }
+        .err(e) => { return u32(e); }
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad, "cannot access variant `ok` of tagged union `Res` directly"));
+		EXPECT_TRUE(HasMessage(bad, "match on union `Res` is not exhaustive"));
+		EXPECT_TRUE(HasMessage(bad, "tagged union variable `uninit` requires an explicit initializer"));
+		EXPECT_TRUE(HasMessage(bad, "void variant `none` carries no payload"));
+		EXPECT_TRUE(HasMessage(bad, "variant `ok` carries payload type `u32`"));
+
+		Checked cycle = TypeCheck(R"rhn(
+struct Node { MaybeNode next; }
+union MaybeNode { void nil; Node some; }
+)rhn");
+		EXPECT_TRUE(HasMessage(cycle, "recursive"));
+	}
 }  // namespace

@@ -585,4 +585,35 @@ requires flag
 		EXPECT_EQ(stmts[3]->kind, Stmt::Kind::While);
 		EXPECT_EQ(stmts[3]->condition->kind, Expr::Kind::Name);
 	}
+
+	TEST(RheniumParser, ParsesTaggedUnionsConstructorsAndPayloadMatchArms)
+	{
+		Parsed parsed = Parse(R"rhn(
+union ParseResult {
+    void empty;
+    u32 ok;
+    u8 err;
+};
+
+u32 unpack(ParseResult res) {
+    ParseResult a = .empty;
+    ParseResult b = ParseResult.ok(42);
+    ParseResult c = { .err = 7 };
+    match res {
+        .empty => { return 0; }
+        .ok(v) => { return v; }
+        ParseResult.err(_) => { return 1; }
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		ASSERT_EQ(parsed.result.module->declarations.size(), 2u);
+		const Decl& first = *parsed.result.module->declarations[0];
+		ASSERT_EQ(first.kind, Decl::Kind::Union);
+		ASSERT_NE(first.tagged_union, nullptr);
+		EXPECT_EQ(first.tagged_union->name, "ParseResult");
+		ASSERT_EQ(first.tagged_union->variants.size(), 3u);
+		EXPECT_EQ(first.tagged_union->variants[0].type.name, "void");
+		EXPECT_EQ(first.tagged_union->variants[0].name, "empty");
+	}
 }  // namespace

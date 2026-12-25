@@ -1647,4 +1647,57 @@ Date bad(Date d) {
 		EXPECT_FALSE(bad_out_field.proof.complete);
 		EXPECT_TRUE(HasProofMessage(bad_out_field.proof, "cannot establish struct invariant for `Date`"));
 	}
+
+	TEST(RheniumVerificationProver, ProvesTaggedUnionPayloadsAndStructInvariantsAcrossMatch)
+	{
+		ProvedSource ok = Prove(R"rhn(
+struct Date {
+    const u16 year;
+    u8 month;
+    u8 day;
+    invariant month >= 1 && month <= 12;
+    invariant day >= 1 && day <= 31;
+}
+
+union MaybeDate {
+    void none;
+    Date some;
+}
+
+union MaybeU32 {
+    void none;
+    u32 some;
+}
+
+u8 remaining_or_zero(MaybeDate m) {
+    match m {
+        .none => { return 0; }
+        .some(d) => { return 12 - d.month; }
+    }
+}
+
+u32 known_payload() {
+    MaybeU32 v = MaybeU32.some(42);
+    match v {
+        .none => { return 0; }
+        .some(n) => { return 100 - n; }
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource bad_inv = Prove(R"rhn(
+struct Date { u8 month; invariant month >= 1 && month <= 12; }
+union MaybeDate { void none; Date some; }
+MaybeDate bad() {
+    return MaybeDate.some({ .month = 99 });
+}
+)rhn");
+		EXPECT_FALSE(bad_inv.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_inv.proof, "cannot establish struct invariant for `Date`"));
+	}
 }  // namespace

@@ -33,6 +33,7 @@ namespace Rhenium
 			Pointer,
 			Enum,
 			Struct,
+			Union,
 		};
 
 		Kind                  kind         = Kind::Error;
@@ -56,6 +57,7 @@ namespace Rhenium
 		static Type Pointer(Type element, bool is_const);
 		static Type Enumeration(std::string name, Type underlying);
 		static Type Structure(std::string name);
+		static Type TaggedUnion(std::string name);
 
 		bool IsError() const { return kind == Kind::Error; }
 		bool IsInteger() const { return kind == Kind::Integer || kind == Kind::UntypedInteger; }
@@ -169,15 +171,51 @@ namespace Rhenium
 		bool                                          contains_invariants = false;
 	};
 
+	struct UnionVariantSymbol
+	{
+		std::string   name;
+		Type          type;
+		std::uint32_t tag = 0;
+	};
+
+	struct UnionSymbol
+	{
+		const UnionDecl*                              declaration = nullptr;
+		std::string                                   name;
+		Type                                          type;
+		std::vector<UnionVariantSymbol>               variants;
+		std::unordered_map<std::string, std::uint32_t> variant_indices;
+		std::uint32_t                                 tag_bit_width       = 8;
+		std::uint64_t                                 payload_size        = 0;
+		std::uint64_t                                 payload_align       = 1;
+		std::uint64_t                                 payload_offset      = 0;
+		std::uint64_t                                 size                = 0;
+		std::uint64_t                                 align               = 1;
+		bool                                          layout_valid        = false;
+		bool                                          contains_invariants = false;
+	};
+
+	struct UnionMatchArmInfo
+	{
+		std::uint32_t tag            = 0;
+		bool          has_payload    = false;
+		std::string   binding_name;
+		const void*   binding_symbol = nullptr;
+		Type          payload_type;
+	};
+
 	struct SemanticModel
 	{
 		std::unordered_map<const Expr*, ExpressionInfo> expressions;
 		std::unordered_map<const Stmt*, Type>           statement_types;
 		std::unordered_map<const Stmt*, const Stmt*>    jump_targets;
+		std::unordered_map<const Stmt*, std::vector<std::optional<UnionMatchArmInfo>>>
+		                                                union_match_arms;
 		std::unordered_map<std::string, FunctionSymbol> functions;
 		std::unordered_map<std::string, GlobalSymbol>   globals;
 		std::unordered_map<std::string, EnumSymbol>     enums;
 		std::unordered_map<std::string, StructSymbol>   structs;
+		std::unordered_map<std::string, UnionSymbol>    unions;
 		std::vector<Diagnostic>                         diagnostics;
 		bool                                            type_checked   = false;
 		bool                                            proof_checked  = false;

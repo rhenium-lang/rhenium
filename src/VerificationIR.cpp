@@ -141,6 +141,7 @@ namespace Rhenium
 				case Type::Kind::Pointer: return VerificationTypeKind::Pointer;
 				case Type::Kind::Enum: return VerificationTypeKind::Enum;
 				case Type::Kind::Struct: return VerificationTypeKind::Struct;
+				case Type::Kind::Union: return VerificationTypeKind::Union;
 			}
 			return VerificationTypeKind::Error;
 		}
@@ -267,6 +268,9 @@ namespace Rhenium
 				case VerificationOperation::RangeElement: return "range.element";
 				case VerificationOperation::LookupTable: return "lookup_table";
 				case VerificationOperation::ConstructAggregate: return "aggregate.construct";
+				case VerificationOperation::ConstructUnion: return "union.construct";
+				case VerificationOperation::UnionTag: return "union.tag";
+				case VerificationOperation::UnionPayload: return "union.payload";
 				case VerificationOperation::StructInvariant: return "struct.invariant";
 				case VerificationOperation::Discard: return "discard";
 			}
@@ -475,6 +479,14 @@ namespace Rhenium
 				OriginId    origin,
 				bool        parent_mutable
 			);
+			void     CreateUnionSubPlaces(
+				SymbolId    symbol,
+				PlaceId     parent_place,
+				RegionId    parent_region,
+				const Type& type,
+				OriginId    origin,
+				bool        parent_mutable
+			);
 			PlaceId  FieldPlace(PlaceId parent, std::uint32_t field_index) const;
 			PlaceId  PlaceForExpression(const Expr& expression, OriginId origin);
 			RegionId RegionForExpression(const Expr& expression, OriginId origin);
@@ -485,6 +497,20 @@ namespace Rhenium
 				PlaceId     target_place,
 				ValueId     source_value,
 				const Expr* source_expr,
+				OriginId    origin
+			);
+			void     StoreUnionPlace(
+				const Type& type,
+				PlaceId     target_place,
+				ValueId     source_value,
+				const Expr* source_expr,
+				PlaceId     explicit_source_place,
+				OriginId    origin
+			);
+			void     CopyAggregatePlace(
+				const Type& type,
+				PlaceId     dst_place,
+				PlaceId     src_place,
 				OriginId    origin
 			);
 			void     EmitStructInvariantsForValues(
@@ -708,6 +734,12 @@ namespace Rhenium
 				{
 					const auto found = m_model->structs.find(type.name);
 					if (found != m_model->structs.end() && found->second.layout_valid)
+						byte_size = found->second.size;
+				}
+				else if (type.kind == Type::Kind::Union && m_model)
+				{
+					const auto found = m_model->unions.find(type.name);
+					if (found != m_model->unions.end() && found->second.layout_valid)
 						byte_size = found->second.size;
 				}
 				const TypeKey key{
@@ -1138,7 +1170,7 @@ namespace Rhenium
 			const VerificationTypeId type_id = TypeFor(type);
 			VerificationPlaceKind place_kind = VerificationPlaceKind::Scalar;
 			if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray
-			    || type.kind == Type::Kind::Struct)
+			    || type.kind == Type::Kind::Struct || type.kind == Type::Kind::Union)
 				place_kind = VerificationPlaceKind::Aggregate;
 			else if (type.kind == Type::Kind::Slice)
 				place_kind = VerificationPlaceKind::Slice;
@@ -1188,7 +1220,92 @@ namespace Rhenium
 				m_symbols.Insert(identity, symbol);
 			if (type.kind == Type::Kind::Struct)
 				CreateStructFieldPlaces(symbol, place, region, type, origin, is_mutable);
+			else if (type.kind == Type::Kind::Union)
+				CreateUnionSubPlaces(symbol, place, region, type, origin, is_mutable);
 			return symbol;
+		}
+
+		void FunctionBuilder::CreateUnionSubPlaces(
+			SymbolId    symbol,
+			PlaceId     parent_place,
+			RegionId    parent_region,
+			const Type& type,
+			OriginId    origin,
+			bool        parent_mutable
+		)
+		{
+			const auto found = m_model.unions.find(type.name);
+			if (found == m_model.unions.end())
+				return;
+			const UnionSymbol& tagged = found->second;
+			const Type tag_type =
+				Type::Integer(tagged.tag_bit_width, false, "u" + std::to_string(tagged.tag_bit_width));
+			const PlaceId tag_place =
+				PlaceId::FromIndex(static_cast<std::uint32_t>(m_function.places.size()));
+			m_function.places.push_back(
+				VerificationPlace{
+					symbol,
+					TypeFor(tag_type),
+					parent_region,
+					origin,
+					parent_place,
+					0,
+					VerificationPlaceKind::Scalar,
+					parent_mutable,
+				}
+			);
+			m_field_places.Insert(static_cast<std::uint64_t>(parent_place.value) << 32, tag_place);
+
+			for (const UnionVariantSymbol& variant: tagged.variants)
+			{
+				if (variant.type.kind == Type::Kind::Void)
+					continue;
+				VerificationPlaceKind var_kind = VerificationPlaceKind::Scalar;
+				if (variant.type.kind == Type::Kind::Array || variant.type.kind == Type::Kind::Struct
+				    || variant.type.kind == Type::Kind::Union
+				    || variant.type.kind == Type::Kind::DynamicArray)
+					var_kind = VerificationPlaceKind::Aggregate;
+				else if (variant.type.kind == Type::Kind::Slice)
+					var_kind = VerificationPlaceKind::Slice;
+				else if (variant.type.kind == Type::Kind::Pointer)
+					var_kind = VerificationPlaceKind::Pointer;
+				const std::uint32_t sub_index = 1u + variant.tag;
+				const PlaceId       var_place =
+					PlaceId::FromIndex(static_cast<std::uint32_t>(m_function.places.size()));
+				m_function.places.push_back(
+					VerificationPlace{
+						symbol,
+						TypeFor(variant.type),
+						parent_region,
+						origin,
+						parent_place,
+						sub_index,
+						var_kind,
+						parent_mutable,
+					}
+				);
+				const std::uint64_t key =
+					(static_cast<std::uint64_t>(parent_place.value) << 32) | sub_index;
+				m_field_places.Insert(key, var_place);
+				if (variant.type.kind == Type::Kind::Struct)
+					CreateStructFieldPlaces(
+						symbol,
+						var_place,
+						parent_region,
+						variant.type,
+						origin,
+						parent_mutable
+					);
+				else if (variant.type.kind == Type::Kind::Union)
+					CreateUnionSubPlaces(
+						symbol,
+						var_place,
+						parent_region,
+						variant.type,
+						origin,
+						parent_mutable
+					);
+			}
 		}
 
 		void FunctionBuilder::CreateStructFieldPlaces(
@@ -1207,6 +1324,7 @@ namespace Rhenium
 			{
 				VerificationPlaceKind field_kind = VerificationPlaceKind::Scalar;
 				if (field.type.kind == Type::Kind::Array || field.type.kind == Type::Kind::Struct
+				    || field.type.kind == Type::Kind::Union
 				    || field.type.kind == Type::Kind::DynamicArray)
 					field_kind = VerificationPlaceKind::Aggregate;
 				else if (field.type.kind == Type::Kind::Slice)
@@ -1234,6 +1352,15 @@ namespace Rhenium
 				m_field_places.Insert(key, field_place);
 				if (field.type.kind == Type::Kind::Struct)
 					CreateStructFieldPlaces(
+						symbol,
+						field_place,
+						parent_region,
+						field.type,
+						origin,
+						field_mutable
+					);
+				else if (field.type.kind == Type::Kind::Union)
+					CreateUnionSubPlaces(
 						symbol,
 						field_place,
 						parent_region,
@@ -1552,17 +1679,23 @@ namespace Rhenium
 			if (found == m_model.structs.end() || !target_place)
 				return;
 			const StructSymbol& structure = found->second;
-			const VerificationInstruction* source_def =
-				InRange(source_value, m_function.values.size())
-				    && InRange(
-						m_function.values[source_value.value].definition,
-						m_function.instructions.size()
-					)
-				    ? &m_function.instructions[m_function.values[source_value.value].definition.value]
-				    : nullptr;
-			const bool from_aggregate =
-				source_def && source_def->operation == VerificationOperation::ConstructAggregate
-				&& source_def->operand_count == structure.fields.size();
+			bool          from_aggregate       = false;
+			std::uint32_t source_first_operand = 0;
+			if (InRange(source_value, m_function.values.size())
+			    && InRange(
+					m_function.values[source_value.value].definition,
+					m_function.instructions.size()
+				))
+			{
+				const VerificationInstruction& def =
+					m_function.instructions[m_function.values[source_value.value].definition.value];
+				if (def.operation == VerificationOperation::ConstructAggregate
+				    && def.operand_count == structure.fields.size())
+				{
+					from_aggregate       = true;
+					source_first_operand = def.first_operand;
+				}
+			}
 			const PlaceId source_place =
 				source_expr && IsDirectPlaceChain(*source_expr)
 					? PlaceForExpression(*source_expr, origin)
@@ -1577,7 +1710,7 @@ namespace Rhenium
 				const Expr* field_expr = nullptr;
 				if (from_aggregate)
 				{
-					field_value = m_function.operands[source_def->first_operand + field.index];
+					field_value = m_function.operands[source_first_operand + field.index];
 				}
 				else if (source_place)
 				{
@@ -1670,6 +1803,12 @@ namespace Rhenium
 					}
 					StoreStructPlace(field.type, dst_field, field_value, field_expr, origin);
 				}
+				else if (field.type.kind == Type::Kind::Union)
+				{
+					const PlaceId src_field =
+						source_place ? FieldPlace(source_place, field.index) : PlaceId::Invalid();
+					StoreUnionPlace(field.type, dst_field, field_value, nullptr, src_field, origin);
+				}
 				else
 				{
 					const InstructionId store = Emit(
@@ -1717,6 +1856,338 @@ namespace Rhenium
 					origin,
 					true
 				);
+		}
+
+		void FunctionBuilder::CopyAggregatePlace(
+			const Type& type,
+			PlaceId     dst_place,
+			PlaceId     src_place,
+			OriginId    origin
+		)
+		{
+			if (!dst_place || !src_place)
+				return;
+			if (type.kind == Type::Kind::Struct)
+			{
+				const auto found = m_model.structs.find(type.name);
+				if (found == m_model.structs.end())
+					return;
+				for (const StructFieldSymbol& field: found->second.fields)
+				{
+					const PlaceId d = FieldPlace(dst_place, field.index);
+					const PlaceId s = FieldPlace(src_place, field.index);
+					if (!d || !s)
+						continue;
+					if (field.type.kind == Type::Kind::Struct
+					    || field.type.kind == Type::Kind::Union)
+						CopyAggregatePlace(field.type, d, s, origin);
+					else
+					{
+						const InstructionId load =
+							Emit(VerificationOperation::Load, TypeFor(field.type), origin);
+						m_function.instructions[load.value].place = s;
+						const ValueId       val = m_function.instructions[load.value].result;
+						const InstructionId st  = Emit(
+                            VerificationOperation::Store,
+                            VerificationTypeId::Invalid(),
+                            origin,
+                            &val,
+                            1
+                        );
+						m_function.instructions[st.value].place = d;
+						AddEffect(
+							st,
+							VerificationEffect{
+								VerificationEffectKind::WritePlace,
+								d,
+								RegionId::Invalid(),
+							}
+						);
+					}
+				}
+			}
+			else if (type.kind == Type::Kind::Union)
+			{
+				const auto found = m_model.unions.find(type.name);
+				if (found == m_model.unions.end())
+					return;
+				const UnionSymbol& tagged = found->second;
+				const Type         tag_type =
+					Type::Integer(tagged.tag_bit_width, false, "u" + std::to_string(tagged.tag_bit_width));
+				const PlaceId dst_tag = FieldPlace(dst_place, 0);
+				const PlaceId src_tag = FieldPlace(src_place, 0);
+				if (dst_tag && src_tag)
+				{
+					const InstructionId load =
+						Emit(VerificationOperation::Load, TypeFor(tag_type), origin);
+					m_function.instructions[load.value].place = src_tag;
+					const ValueId       val = m_function.instructions[load.value].result;
+					const InstructionId st  = Emit(
+                        VerificationOperation::Store,
+                        VerificationTypeId::Invalid(),
+                        origin,
+                        &val,
+                        1
+                    );
+					m_function.instructions[st.value].place = dst_tag;
+					AddEffect(
+						st,
+						VerificationEffect{
+							VerificationEffectKind::WritePlace,
+							dst_tag,
+							RegionId::Invalid(),
+						}
+					);
+				}
+				for (const UnionVariantSymbol& variant: tagged.variants)
+				{
+					if (variant.type.kind == Type::Kind::Void)
+						continue;
+					const PlaceId d = FieldPlace(dst_place, 1u + variant.tag);
+					const PlaceId s = FieldPlace(src_place, 1u + variant.tag);
+					if (!d || !s)
+						continue;
+					if (variant.type.kind == Type::Kind::Struct
+					    || variant.type.kind == Type::Kind::Union)
+						CopyAggregatePlace(variant.type, d, s, origin);
+					else
+					{
+						const InstructionId load =
+							Emit(VerificationOperation::Load, TypeFor(variant.type), origin);
+						m_function.instructions[load.value].place = s;
+						const ValueId       val = m_function.instructions[load.value].result;
+						const InstructionId st  = Emit(
+                            VerificationOperation::Store,
+                            VerificationTypeId::Invalid(),
+                            origin,
+                            &val,
+                            1
+                        );
+						m_function.instructions[st.value].place = d;
+						AddEffect(
+							st,
+							VerificationEffect{
+								VerificationEffectKind::WritePlace,
+								d,
+								RegionId::Invalid(),
+							}
+						);
+					}
+				}
+			}
+		}
+
+		void FunctionBuilder::StoreUnionPlace(
+			const Type& type,
+			PlaceId     target_place,
+			ValueId     source_value,
+			const Expr* source_expr,
+			PlaceId     explicit_source_place,
+			OriginId    origin
+		)
+		{
+			const auto found = m_model.unions.find(type.name);
+			if (found == m_model.unions.end() || !target_place)
+				return;
+			const UnionSymbol& tagged = found->second;
+			const Type         tag_type =
+				Type::Integer(tagged.tag_bit_width, false, "u" + std::to_string(tagged.tag_bit_width));
+			const PlaceId tag_place = FieldPlace(target_place, 0);
+
+			bool          from_construct_union = false;
+			std::uint32_t construct_tag        = 0;
+			std::uint32_t construct_op_count   = 0;
+			std::uint32_t construct_first_op   = 0;
+			if (InRange(source_value, m_function.values.size())
+			    && InRange(
+					m_function.values[source_value.value].definition,
+					m_function.instructions.size()
+				))
+			{
+				const VerificationInstruction& def =
+					m_function.instructions[m_function.values[source_value.value].definition.value];
+				if (def.operation == VerificationOperation::ConstructUnion)
+				{
+					from_construct_union = true;
+					construct_tag        = static_cast<std::uint32_t>(def.immediate);
+					construct_op_count   = def.operand_count;
+					construct_first_op   = def.first_operand;
+				}
+			}
+			const PlaceId source_place =
+				explicit_source_place
+					? explicit_source_place
+					: (source_expr && IsDirectPlaceChain(*source_expr)
+					       ? PlaceForExpression(*source_expr, origin)
+					       : PlaceId::Invalid());
+
+			if (from_construct_union)
+			{
+				const std::uint32_t tag = construct_tag;
+				if (tag_place)
+				{
+					const InstructionId tag_const =
+						Emit(VerificationOperation::IntegerConstant, TypeFor(tag_type), origin);
+					m_function.instructions[tag_const.value].immediate = tag;
+					const ValueId       tag_val = m_function.instructions[tag_const.value].result;
+					const InstructionId st      = Emit(
+                        VerificationOperation::Store,
+                        VerificationTypeId::Invalid(),
+                        origin,
+                        &tag_val,
+                        1
+                    );
+					m_function.instructions[st.value].place = tag_place;
+					AddEffect(
+						st,
+						VerificationEffect{
+							VerificationEffectKind::WritePlace,
+							tag_place,
+							RegionId::Invalid(),
+						}
+					);
+				}
+				if (tag < tagged.variants.size()
+				    && tagged.variants[tag].type.kind != Type::Kind::Void
+				    && construct_op_count == 1)
+				{
+					const PlaceId payload_place = FieldPlace(target_place, 1u + tag);
+					const ValueId payload_val   = m_function.operands[construct_first_op];
+					const Type&   payload_type  = tagged.variants[tag].type;
+					if (payload_place)
+					{
+						if (payload_type.kind == Type::Kind::Struct)
+							StoreStructPlace(payload_type, payload_place, payload_val, nullptr, origin);
+						else if (payload_type.kind == Type::Kind::Union)
+							StoreUnionPlace(
+								payload_type,
+								payload_place,
+								payload_val,
+								nullptr,
+								PlaceId::Invalid(),
+								origin
+							);
+						else
+						{
+							const InstructionId st = Emit(
+								VerificationOperation::Store,
+								VerificationTypeId::Invalid(),
+								origin,
+								&payload_val,
+								1
+							);
+							m_function.instructions[st.value].place = payload_place;
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::WritePlace,
+									payload_place,
+									RegionId::Invalid(),
+								}
+							);
+						}
+					}
+				}
+			}
+			else if (source_place)
+			{
+				CopyAggregatePlace(type, target_place, source_place, origin);
+			}
+			else
+			{
+				if (tag_place)
+				{
+					const ValueId tag_val = EmitValue(
+						VerificationOperation::UnionTag,
+						TypeFor(tag_type),
+						origin,
+						&source_value,
+						1
+					);
+					const InstructionId st = Emit(
+						VerificationOperation::Store,
+						VerificationTypeId::Invalid(),
+						origin,
+						&tag_val,
+						1
+					);
+					m_function.instructions[st.value].place = tag_place;
+					AddEffect(
+						st,
+						VerificationEffect{
+							VerificationEffectKind::WritePlace,
+							tag_place,
+							RegionId::Invalid(),
+						}
+					);
+				}
+				for (const UnionVariantSymbol& variant: tagged.variants)
+				{
+					if (variant.type.kind == Type::Kind::Void)
+						continue;
+					const PlaceId payload_place = FieldPlace(target_place, 1u + variant.tag);
+					if (!payload_place)
+						continue;
+					const InstructionId extract = Emit(
+						VerificationOperation::UnionPayload,
+						TypeFor(variant.type),
+						origin,
+						&source_value,
+						1
+					);
+					m_function.instructions[extract.value].immediate = variant.tag;
+					const ValueId payload_val = m_function.instructions[extract.value].result;
+					if (variant.type.kind == Type::Kind::Struct)
+						StoreStructPlace(variant.type, payload_place, payload_val, nullptr, origin);
+					else if (variant.type.kind == Type::Kind::Union)
+						StoreUnionPlace(
+							variant.type,
+							payload_place,
+							payload_val,
+							nullptr,
+							PlaceId::Invalid(),
+							origin
+						);
+					else
+					{
+						const InstructionId st = Emit(
+							VerificationOperation::Store,
+							VerificationTypeId::Invalid(),
+							origin,
+							&payload_val,
+							1
+						);
+						m_function.instructions[st.value].place = payload_place;
+						AddEffect(
+							st,
+							VerificationEffect{
+								VerificationEffectKind::WritePlace,
+								payload_place,
+								RegionId::Invalid(),
+							}
+						);
+					}
+				}
+			}
+
+			const InstructionId root_store = Emit(
+				VerificationOperation::Store,
+				VerificationTypeId::Invalid(),
+				origin,
+				&source_value,
+				1
+			);
+			m_function.instructions[root_store.value].place = target_place;
+			m_function.instructions[root_store.value].region =
+				m_function.places[target_place.value].region;
+			AddEffect(
+				root_store,
+				VerificationEffect{
+					VerificationEffectKind::WritePlace,
+					target_place,
+					m_function.instructions[root_store.value].region,
+				}
+			);
 		}
 
 		void FunctionBuilder::AddRecursivePlaceWriteEffects(
@@ -2037,12 +2508,25 @@ namespace Rhenium
 				case Expr::Kind::ByteCharacter:
 				case Expr::Kind::EnumShorthand:
 					{
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (expression.kind == Expr::Kind::EnumShorthand && info
+						    && info->type.kind == Type::Kind::Union)
+						{
+							const InstructionId instruction = Emit(
+								VerificationOperation::ConstructUnion,
+								TypeFor(expression),
+								origin
+							);
+							if (info->interval.known)
+								m_function.instructions[instruction.value].immediate =
+									info->interval.lower;
+							return m_function.instructions[instruction.value].result;
+						}
 						const InstructionId instruction = Emit(
 							VerificationOperation::IntegerConstant,
 							TypeFor(expression),
 							origin
 						);
-						const ExpressionInfo* info = m_model.Get(&expression);
 						if (info && info->interval.known && info->interval.lower == info->interval.upper)
 							m_function.instructions[instruction.value].immediate = info->interval.lower;
 						return m_function.instructions[instruction.value].result;
@@ -2166,6 +2650,29 @@ namespace Rhenium
 				case Expr::Kind::Conditional: return LowerConditional(expression, origin);
 				case Expr::Kind::Call:
 					{
+						const ExpressionInfo* call_info = m_model.Get(&expression);
+						if (call_info && call_info->type.kind == Type::Kind::Union
+						    && expression.arguments.size() == 1
+						    && expression.first
+						    && (expression.first->kind == Expr::Kind::EnumShorthand
+						        || (expression.first->kind == Expr::Kind::Member
+						            && expression.first->first
+						            && expression.first->first->kind == Expr::Kind::Name
+						            && m_model.unions.count(expression.first->first->text) != 0)))
+						{
+							const ValueId payload = LowerExpression(*expression.arguments[0], origin);
+							const InstructionId instruction = Emit(
+								VerificationOperation::ConstructUnion,
+								TypeFor(expression),
+								origin,
+								&payload,
+								1
+							);
+							if (call_info->interval.known)
+								m_function.instructions[instruction.value].immediate =
+									call_info->interval.lower;
+							return m_function.instructions[instruction.value].result;
+						}
 						if (expression.first && expression.first->kind == Expr::Kind::Name
 						    && IsSpecificationFunction(expression.first->text))
 						{
@@ -2274,6 +2781,20 @@ namespace Rhenium
 				case Expr::Kind::Member:
 					{
 						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->type.kind == Type::Kind::Union && expression.first
+						    && expression.first->kind == Expr::Kind::Name
+						    && m_model.unions.count(expression.first->text) != 0)
+						{
+							const InstructionId instruction = Emit(
+								VerificationOperation::ConstructUnion,
+								TypeFor(expression),
+								origin
+							);
+							if (info->interval.known)
+								m_function.instructions[instruction.value].immediate =
+									info->interval.lower;
+							return m_function.instructions[instruction.value].result;
+						}
 						if (info && info->signed_constant.known && info->signed_constant.value < 0
 						    && expression.text != "len")
 						{
@@ -2442,6 +2963,24 @@ namespace Rhenium
 								);
 							return constructed;
 						}
+						if (info->type.kind == Type::Kind::Union
+						    && expression.initializers.size() == 1
+						    && expression.initializers[0].value)
+						{
+							const ValueId payload =
+								LowerExpression(*expression.initializers[0].value, origin);
+							const InstructionId instruction = Emit(
+								VerificationOperation::ConstructUnion,
+								TypeFor(expression),
+								origin,
+								&payload,
+								1
+							);
+							if (info->interval.known)
+								m_function.instructions[instruction.value].immediate =
+									info->interval.lower;
+							return m_function.instructions[instruction.value].result;
+						}
 						std::vector<ValueId> elements;
 						elements.reserve(expression.initializers.size());
 						for (const Expr::InitializerItem& item: expression.initializers)
@@ -2532,6 +3071,15 @@ namespace Rhenium
 									place,
 									value,
 									statement.expression.get(),
+									origin
+								);
+							else if (type->second.kind == Type::Kind::Union)
+								StoreUnionPlace(
+									type->second,
+									place,
+									value,
+									statement.expression.get(),
+									PlaceId::Invalid(),
 									origin
 								);
 							else
@@ -2646,6 +3194,20 @@ namespace Rhenium
 								place,
 								value,
 								statement.expression.get(),
+								origin
+							);
+							if (statement.condition->kind == Expr::Kind::Member)
+								EmitEnclosingStructInvariantChecks(*statement.condition, origin);
+						}
+						else if (simple_name && target_info
+						         && target_info->type.kind == Type::Kind::Union && place)
+						{
+							StoreUnionPlace(
+								target_info->type,
+								place,
+								value,
+								statement.expression.get(),
+								PlaceId::Invalid(),
 								origin
 							);
 							if (statement.condition->kind == Expr::Kind::Member)
@@ -2843,6 +3405,15 @@ namespace Rhenium
 								nullptr,
 								origin
 							);
+						else if (element_type.kind == Type::Kind::Union)
+							StoreUnionPlace(
+								element_type,
+								m_function.symbols[symbol.value].place,
+								element,
+								nullptr,
+								PlaceId::Invalid(),
+								origin
+							);
 						else
 						{
 							const InstructionId store = Emit(
@@ -2931,6 +3502,207 @@ namespace Rhenium
 					}
 				case Stmt::Kind::Match:
 					{
+						const ExpressionInfo* subject_info = m_model.Get(statement.expression.get());
+						if (subject_info && subject_info->type.kind == Type::Kind::Union)
+						{
+							const auto union_it = m_model.unions.find(subject_info->type.name);
+							const auto arms_it  = m_model.union_match_arms.find(&statement);
+							if (union_it == m_model.unions.end()
+							    || arms_it == m_model.union_match_arms.end())
+								break;
+							const UnionSymbol& tagged = union_it->second;
+							const Type         tag_type = Type::Integer(
+                                tagged.tag_bit_width,
+                                false,
+                                "u" + std::to_string(tagged.tag_bit_width)
+                            );
+							const bool    is_direct = IsDirectPlaceChain(*statement.expression);
+							const PlaceId subject_place =
+								is_direct ? PlaceForExpression(*statement.expression, origin)
+								          : PlaceId::Invalid();
+							const ValueId subject_val = LowerExpression(*statement.expression, origin);
+							ValueId       tag_val;
+							if (subject_place)
+							{
+								const PlaceId tag_place = FieldPlace(subject_place, 0);
+								if (tag_place)
+								{
+									const InstructionId load =
+										Emit(VerificationOperation::Load, TypeFor(tag_type), origin);
+									m_function.instructions[load.value].place = tag_place;
+									tag_val = m_function.instructions[load.value].result;
+								}
+							}
+							if (!tag_val)
+								tag_val = EmitValue(
+									VerificationOperation::UnionTag,
+									TypeFor(tag_type),
+									origin,
+									&subject_val,
+									1
+								);
+							const BlockId       merge = NewBlock("match.merge", origin);
+							const std::uint32_t first_arm =
+								static_cast<std::uint32_t>(m_function.blocks.size());
+							const std::uint32_t first_edge =
+								static_cast<std::uint32_t>(m_function.edges.size());
+							for (std::size_t index = 0; index < statement.arms.size(); ++index)
+							{
+								const BlockId    arm = NewBlock("match.arm", origin);
+								VerificationEdge edge;
+								edge.to     = arm;
+								edge.origin = origin;
+								if (index >= arms_it->second.size() || !arms_it->second[index])
+									edge.kind = VerificationEdgeKind::Default;
+								else
+								{
+									edge.kind       = VerificationEdgeKind::Case;
+									edge.case_lower = arms_it->second[index]->tag;
+									edge.case_upper = arms_it->second[index]->tag;
+								}
+								m_function.edges.push_back(edge);
+							}
+							TerminateSwitch(tag_val, first_edge, origin);
+							for (std::size_t index = 0; index < statement.arms.size(); ++index)
+							{
+								SetCurrent(BlockId::FromIndex(first_arm + index));
+								if (index < arms_it->second.size() && arms_it->second[index]
+								    && arms_it->second[index]->has_payload
+								    && !arms_it->second[index]->binding_name.empty())
+								{
+									const UnionMatchArmInfo& arm_info = *arms_it->second[index];
+									const SymbolId           bind_sym = EnsureSymbol(
+                                        arm_info.binding_symbol,
+                                        arm_info.binding_name,
+                                        arm_info.payload_type,
+                                        VerificationSymbolKind::Local,
+                                        origin,
+                                        false
+                                    );
+									const PlaceId bind_place =
+										m_function.symbols[bind_sym.value].place;
+									const PlaceId src_payload_place =
+										subject_place
+											? FieldPlace(subject_place, 1u + arm_info.tag)
+											: PlaceId::Invalid();
+									if (src_payload_place)
+									{
+										if (arm_info.payload_type.kind == Type::Kind::Struct)
+										{
+											CopyAggregatePlace(
+												arm_info.payload_type,
+												bind_place,
+												src_payload_place,
+												origin
+											);
+											const auto struct_it =
+												m_model.structs.find(arm_info.payload_type.name);
+											if (struct_it != m_model.structs.end()
+											    && struct_it->second.contains_invariants)
+												EmitStructInvariantsForPlace(
+													arm_info.payload_type,
+													bind_place,
+													VerificationInvariantRole::Assume,
+													origin,
+													true
+												);
+										}
+										else if (arm_info.payload_type.kind == Type::Kind::Union)
+										{
+											CopyAggregatePlace(
+												arm_info.payload_type,
+												bind_place,
+												src_payload_place,
+												origin
+											);
+										}
+										else
+										{
+											const InstructionId load = Emit(
+												VerificationOperation::Load,
+												TypeFor(arm_info.payload_type),
+												origin
+											);
+											m_function.instructions[load.value].place =
+												src_payload_place;
+											const ValueId val =
+												m_function.instructions[load.value].result;
+											const InstructionId st = Emit(
+												VerificationOperation::Store,
+												VerificationTypeId::Invalid(),
+												origin,
+												&val,
+												1
+											);
+											m_function.instructions[st.value].place = bind_place;
+											AddEffect(
+												st,
+												VerificationEffect{
+													VerificationEffectKind::WritePlace,
+													bind_place,
+													RegionId::Invalid(),
+												}
+											);
+										}
+									}
+									else
+									{
+										const InstructionId extract = Emit(
+											VerificationOperation::UnionPayload,
+											TypeFor(arm_info.payload_type),
+											origin,
+											&subject_val,
+											1
+										);
+										m_function.instructions[extract.value].immediate =
+											arm_info.tag;
+										const ValueId payload_val =
+											m_function.instructions[extract.value].result;
+										if (arm_info.payload_type.kind == Type::Kind::Struct)
+											StoreStructPlace(
+												arm_info.payload_type,
+												bind_place,
+												payload_val,
+												nullptr,
+												origin
+											);
+										else if (arm_info.payload_type.kind == Type::Kind::Union)
+											StoreUnionPlace(
+												arm_info.payload_type,
+												bind_place,
+												payload_val,
+												nullptr,
+												PlaceId::Invalid(),
+												origin
+											);
+										else
+										{
+											const InstructionId st = Emit(
+												VerificationOperation::Store,
+												VerificationTypeId::Invalid(),
+												origin,
+												&payload_val,
+												1
+											);
+											m_function.instructions[st.value].place = bind_place;
+											AddEffect(
+												st,
+												VerificationEffect{
+													VerificationEffectKind::WritePlace,
+													bind_place,
+													RegionId::Invalid(),
+												}
+											);
+										}
+									}
+								}
+								LowerStatement(*statement.arms[index], origin);
+								if (HasCurrent())
+									TerminateJump(merge, VerificationEdgeKind::Normal, origin);
+							}
+							SetCurrent(merge);
+							break;
+						}
 						const ValueId subject = LowerExpression(*statement.expression, origin);
 						const BlockId merge = NewBlock("match.merge", origin);
 						const std::uint32_t first_arm = static_cast<std::uint32_t>(

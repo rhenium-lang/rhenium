@@ -538,7 +538,8 @@ namespace Rhenium
 				case VerificationTypeKind::Enum: return rounded_integer_bytes(type.bit_width);
 				case VerificationTypeKind::Float: return type.bit_width / 8u;
 				case VerificationTypeKind::Pointer: return 8;
-				case VerificationTypeKind::Struct: return type.byte_size;
+				case VerificationTypeKind::Struct:
+				case VerificationTypeKind::Union: return type.byte_size;
 				case VerificationTypeKind::Array:
 					{
 						auto element = AutomaticElementSizeUpperBound(type.element, module);
@@ -1637,10 +1638,73 @@ namespace Rhenium
 							term.value     = value.value;
 							break;
 						}
+					case VerificationOperation::UnionTag:
+						{
+							if (instruction.operand_count == 1)
+							{
+								const ValueId base_val =
+									function.operands[instruction.first_operand];
+								if (InRange(base_val, function.values.size()))
+								{
+									const InstructionId def_id =
+										function.values[base_val.value].definition;
+									if (InRange(def_id, function.instructions.size()))
+									{
+										const VerificationInstruction& def =
+											function.instructions[def_id.value];
+										if (def.operation
+										    == VerificationOperation::ConstructUnion)
+										{
+											term.operation = TermOperation::Constant;
+											term.value     = def.immediate;
+											break;
+										}
+									}
+								}
+							}
+							term.operation = TermOperation::Opaque;
+							term.value     = value.value;
+							break;
+						}
+					case VerificationOperation::UnionPayload:
+						{
+							if (instruction.operand_count == 1)
+							{
+								const ValueId base_val =
+									function.operands[instruction.first_operand];
+								if (InRange(base_val, function.values.size()))
+								{
+									const InstructionId def_id =
+										function.values[base_val.value].definition;
+									if (InRange(def_id, function.instructions.size()))
+									{
+										const VerificationInstruction& def =
+											function.instructions[def_id.value];
+										if (def.operation
+										        == VerificationOperation::ConstructUnion
+										    && def.immediate == instruction.immediate
+										    && def.operand_count == 1)
+										{
+											memo = ForValue(
+												function_id,
+												function.operands[def.first_operand],
+												substitution,
+												substitution_generation
+											);
+											return memo;
+										}
+									}
+								}
+							}
+							term.operation = TermOperation::Opaque;
+							term.value     = value.value;
+							break;
+						}
 					case VerificationOperation::AllocateAutomatic:
 					case VerificationOperation::Index:
 					case VerificationOperation::BitExtract:
 					case VerificationOperation::ConstructAggregate:
+					case VerificationOperation::ConstructUnion:
 					case VerificationOperation::Call:
 					case VerificationOperation::RangeHasNext:
 					case VerificationOperation::RangeElement:

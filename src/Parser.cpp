@@ -103,6 +103,7 @@ namespace Rhenium
 				case TokenKind::KwExtern:
 				case TokenKind::KwEnum:
 				case TokenKind::KwStruct:
+				case TokenKind::KwUnion:
 				case TokenKind::KwConst:
 				case TokenKind::Identifier: return;
 				default: Advance(); break;
@@ -211,6 +212,12 @@ namespace Rhenium
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
 				Error(Previous(), "function modifiers cannot be applied to a struct");
 			return ParseStructDeclaration();
+		}
+		if (Match(TokenKind::KwUnion))
+		{
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+				Error(Previous(), "function modifiers cannot be applied to a union");
+			return ParseUnionDeclaration();
 		}
 
 		const SourceSpan begin         = Current().span;
@@ -347,6 +354,40 @@ namespace Rhenium
 		declaration->kind    = Decl::Kind::Struct;
 		declaration->span    = structure->span;
 		declaration->structure = std::move(structure);
+		return declaration;
+	}
+
+	std::unique_ptr<Decl> Parser::ParseUnionDeclaration()
+	{
+		const SourceSpan     begin        = Previous().span;
+		auto                 tagged_union = std::make_unique<UnionDecl>();
+		std::optional<Token> name         = Expect(TokenKind::Identifier, "expected union name");
+		tagged_union->name                = name ? name->text : "<error>";
+		tagged_union->name_span           = name ? name->span : Current().span;
+		Expect(TokenKind::LeftBrace, "expected `{` before union body");
+		while (!AtEnd() && !Check(TokenKind::RightBrace))
+		{
+			const SourceSpan variant_begin = Current().span;
+			const bool       leading_const = Match(TokenKind::KwConst);
+			UnionVariant     variant;
+			variant.type = ParseType(leading_const, nullptr);
+			std::optional<Token> variant_name =
+				Expect(TokenKind::Identifier, "expected union variant name");
+			variant.name      = variant_name ? variant_name->text : "<error>";
+			variant.name_span = variant_name ? variant_name->span : Current().span;
+			std::optional<Token> end =
+				Expect(TokenKind::Semicolon, "expected `;` after union variant");
+			variant.span = SourceSpan::Join(variant_begin, end ? end->span : Previous().span);
+			tagged_union->variants.push_back(std::move(variant));
+		}
+		std::optional<Token> close =
+			Expect(TokenKind::RightBrace, "expected `}` after union declaration");
+		Match(TokenKind::Semicolon);
+		tagged_union->span        = SourceSpan::Join(begin, close ? close->span : Previous().span);
+		auto declaration          = std::make_unique<Decl>();
+		declaration->kind         = Decl::Kind::Union;
+		declaration->span         = tagged_union->span;
+		declaration->tagged_union = std::move(tagged_union);
 		return declaration;
 	}
 

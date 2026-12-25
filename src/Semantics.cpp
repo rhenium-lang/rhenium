@@ -1289,6 +1289,7 @@ namespace Rhenium
 			symbol.name           = structure.name;
 			symbol.type           = Type::Structure(structure.name);
 			symbol.has_invariants = !structure.invariants.empty();
+			symbol.is_consume     = structure.is_consume;
 			if (!m_model.structs.emplace(structure.name, std::move(symbol)).second)
 				AddError(structure.span, "duplicate struct declaration `" + structure.name + "`");
 		}
@@ -1456,6 +1457,7 @@ namespace Rhenium
 				}
 				state[name] = 1;
 				bool contains_invariant = false;
+				bool contains_consume   = false;
 				auto check_nested_type  = [&](const auto& check_self, const Type& type) -> bool
 				{
 					if (type.kind == Type::Kind::Struct)
@@ -1465,6 +1467,7 @@ namespace Rhenium
 							return false;
 						contains_invariant =
 							contains_invariant || nested->second.contains_invariants;
+						contains_consume = contains_consume || nested->second.is_consume;
 						return true;
 					}
 					if (type.kind == Type::Kind::Union)
@@ -1474,6 +1477,7 @@ namespace Rhenium
 							return false;
 						contains_invariant =
 							contains_invariant || nested->second.contains_invariants;
+						contains_consume = contains_consume || nested->second.contains_consume;
 						return true;
 					}
 					if (type.kind == Type::Kind::Array && type.element)
@@ -1489,13 +1493,32 @@ namespace Rhenium
 					std::uint64_t offset    = 0;
 					std::uint64_t max_align = 1;
 					bool          valid     = !symbol.fields.empty();
-					for (StructFieldSymbol& field: symbol.fields)
+					for (std::size_t fi = 0; fi < symbol.fields.size(); ++fi)
 					{
+						StructFieldSymbol& field = symbol.fields[fi];
+						const bool prev_consume  = contains_consume;
+						contains_consume         = false;
 						if (!check_nested_type(check_nested_type, field.type))
 						{
-							valid = false;
+							contains_consume = prev_consume;
+							valid            = false;
 							continue;
 						}
+						if (contains_consume)
+						{
+							const SourceSpan field_span =
+								symbol.declaration && fi < symbol.declaration->fields.size()
+									? symbol.declaration->fields[fi].type.span
+									: SourceSpan{};
+							AddError(
+								field_span,
+								"struct field `" + field.name
+									+ "` cannot have linear `consume` type",
+								"wrap linear handles in a tagged `union` or manage them directly"
+							);
+							valid = false;
+						}
+						contains_consume = prev_consume;
 						const auto layout = ComputeTypeLayout(field.type, m_model);
 						if (!layout || layout->align == 0)
 						{
@@ -1597,6 +1620,7 @@ namespace Rhenium
 					symbol.align               = valid ? total_align : 1;
 					symbol.layout_valid        = valid;
 					symbol.contains_invariants = contains_invariant;
+					symbol.contains_consume    = contains_consume;
 					state[name]                = 2;
 					return valid;
 				}
@@ -1641,6 +1665,12 @@ namespace Rhenium
 						global.type.span,
 						"global constants cannot contain slices",
 						"declare a fixed array `const T[N]` and view it as a slice at use sites"
+					);
+				if (TypeContainsConsume(symbol.type))
+					AddError(
+						global.type.span,
+						"global constants cannot have linear `consume` type",
+						"linear handles must be created and consumed within function scopes"
 					);
 				if (!m_model.globals.emplace(global.name, std::move(symbol)).second)
 				{
@@ -1689,6 +1719,12 @@ namespace Rhenium
 						"extern function cannot return a slice or aggregate containing slices",
 						"foreign code cannot be proved to establish Rhenium slice lifetimes"
 					);
+				else if (function.is_extern && TypeContainsConsume(symbol.return_type))
+					AddError(
+						function.return_type.span,
+						"extern function cannot return a linear `consume` type",
+						"wrap foreign resources in a Rhenium helper returning a `consume struct`"
+					);
 				symbol.is_extern      = function.is_extern;
 				symbol.export_linkage = function.export_linkage;
 				for (const Parameter& parameter: function.parameters)
@@ -1720,6 +1756,23 @@ namespace Rhenium
 							"array out-parameter ABI lowering is not implemented"
 						);
 					}
+					if (parameter.is_consume && !TypeContainsConsume(type))
+						AddError(
+							parameter.span,
+							"`consume` parameter qualifier requires a linear `consume` struct or "
+							"union type"
+						);
+					if (parameter.is_consume && (parameter.out || parameter.noalias))
+						AddError(
+							parameter.span,
+							"`consume` cannot be combined with `out` or `noalias`"
+						);
+					if (parameter.out && TypeContainsConsume(type))
+						AddError(
+							parameter.span,
+							"`out` parameters cannot have linear `consume` type",
+							"return the linear handle or a tagged union instead"
+						);
 					if (function.is_extern && parameter.out
 					    && (TypeContainsInvariants(type) || TypeContainsSlice(type)))
 						AddError(
@@ -1735,7 +1788,8 @@ namespace Rhenium
 							std::move(type),
 							&parameter,
 							parameter.noalias,
-							parameter.out
+							parameter.out,
+							parameter.is_consume
 						}
 					);
 				}
@@ -2008,6 +2062,151 @@ namespace Rhenium
 			return false;
 		}
 		return false;
+	}
+
+	bool TypeChecker::TypeContainsConsume(const Type& type) const
+	{
+		if (type.kind == Type::Kind::Struct)
+		{
+			const auto found = m_model.structs.find(type.name);
+			return found != m_model.structs.end() && found->second.is_consume;
+		}
+		if (type.kind == Type::Kind::Union)
+		{
+			const auto found = m_model.unions.find(type.name);
+			return found != m_model.unions.end() && found->second.contains_consume;
+		}
+		if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+		    && type.element)
+			return TypeContainsConsume(*type.element);
+		return false;
+	}
+
+	void TypeChecker::RegisterLinearBinding(
+		const void*   symbol,
+		std::string   name,
+		Type          type,
+		SourceSpan    span,
+		std::uint32_t decl_scope,
+		LinearState   initial_state
+	)
+	{
+		if (!symbol || !TypeContainsConsume(type))
+			return;
+		m_linear_states[symbol] = LinearBinding{
+			std::move(name),
+			std::move(type),
+			span,
+			decl_scope,
+			0,
+			initial_state,
+		};
+	}
+
+	void TypeChecker::ConsumeLinearExpr(const Expr& expression)
+	{
+		if (expression.kind != Expr::Kind::Name)
+			return;
+		const ExpressionInfo* info = m_model.Get(&expression);
+		if (!info || !info->symbol)
+			return;
+		const auto it = m_linear_states.find(info->symbol);
+		if (it == m_linear_states.end())
+			return;
+		LinearBinding& binding = it->second;
+		if (binding.state == LinearState::Consumed)
+			return;
+		if (binding.state == LinearState::Borrowed)
+		{
+			AddError(
+				expression.span,
+				"cannot consume borrowed linear parameter `" + binding.name + "`",
+				"mark the parameter `consume` to transfer ownership into this function"
+			);
+			return;
+		}
+		if (binding.state == LinearState::Deferred)
+		{
+			AddError(
+				expression.span,
+				"linear variable `" + binding.name
+					+ "` is already scheduled for consumption by `defer`",
+				"remove either the manual consumption or the `defer` statement"
+			);
+			return;
+		}
+		if (m_defer_depth > 0)
+		{
+			binding.state       = LinearState::Deferred;
+			binding.defer_scope = m_defer_scope_depth;
+		}
+		else
+		{
+			binding.state = LinearState::Consumed;
+		}
+	}
+
+	void TypeChecker::CheckLinearExitScope(
+		std::uint32_t     scope_depth,
+		const SourceSpan& span,
+		const char*       context
+	)
+	{
+		for (auto& [sym, binding]: m_linear_states)
+		{
+			(void)sym;
+			if (binding.state == LinearState::Deferred && binding.defer_scope >= scope_depth)
+				binding.state = LinearState::Consumed;
+		}
+		for (auto& [sym, binding]: m_linear_states)
+		{
+			(void)sym;
+			if (binding.decl_scope == scope_depth && binding.state == LinearState::Live)
+			{
+				AddError(
+					binding.span.begin.offset != 0 ? binding.span : span,
+					"linear variable `" + binding.name + "` of type `" + binding.type.ToString()
+						+ "` was not consumed before " + context,
+					"pass `" + binding.name
+						+ "` to a `consume` parameter, schedule cleanup with `defer`, or return it"
+				);
+				binding.state = LinearState::Consumed;
+			}
+		}
+	}
+
+	void TypeChecker::CheckLinearReturn(const SourceSpan& span)
+	{
+		for (const auto& [sym, binding]: m_linear_states)
+		{
+			(void)sym;
+			if (binding.state == LinearState::Live)
+				AddError(
+					span,
+					"linear variable `" + binding.name + "` of type `" + binding.type.ToString()
+						+ "` must be consumed before returning",
+					"pass `" + binding.name + "` to a `consume` parameter or add `defer` cleanup"
+				);
+		}
+	}
+
+	void TypeChecker::CheckLinearLoopExit(
+		std::uint32_t     loop_scope_depth,
+		const SourceSpan& span,
+		const char*       keyword
+	)
+	{
+		for (const auto& [sym, binding]: m_linear_states)
+		{
+			(void)sym;
+			if (binding.decl_scope > loop_scope_depth && binding.state == LinearState::Live)
+				AddError(
+					span,
+					"linear variable `" + binding.name + "` of type `" + binding.type.ToString()
+						+ "` must be consumed before `" + keyword + "`",
+					"pass `" + binding.name + "` to a `consume` parameter or add `defer` cleanup"
+				);
+		}
 	}
 
 	std::uint32_t TypeChecker::CurrentScopeDepth() const
@@ -2301,7 +2500,7 @@ namespace Rhenium
 			return true;
 		if (statement->kind == Stmt::Kind::While || statement->kind == Stmt::Kind::RangeFor
 		    || statement->kind == Stmt::Kind::CFor || statement->kind == Stmt::Kind::Goto
-		    || statement->kind == Stmt::Kind::Label)
+		    || statement->kind == Stmt::Kind::Label || statement->kind == Stmt::Kind::Defer)
 			return false;
 		if (statement->array_extent)
 			return false;
@@ -2341,21 +2540,47 @@ namespace Rhenium
 		m_var_decl_scope.clear();
 		m_var_lifetime.clear();
 		m_lifetime_edges.clear();
+		m_linear_states.clear();
+		m_loop_scope_depths.clear();
+		m_loop_entry_states.clear();
+		m_loop_break_states.clear();
+		m_defer_depth             = 0;
+		m_defer_scope_depth       = 0;
+		m_defer_loop_depth        = 0;
+		m_linear_terminated       = false;
+		m_checking_assignment_lhs = false;
 		ValidateJumps(function);
 		PushScope();
-		for (const ParameterSymbol& parameter: m_current_function->parameters)
+		for (std::size_t pi = 0; pi < m_current_function->parameters.size(); ++pi)
 		{
+			const ParameterSymbol& parameter = m_current_function->parameters[pi];
+			const SourceSpan       param_span =
+				pi < function.parameters.size() ? function.parameters[pi].span : function.span;
 			m_var_decl_scope[parameter.symbol] = 1;
 			m_var_lifetime[parameter.symbol]   = 1;
+			const bool is_linear = TypeContainsConsume(parameter.type);
+			const bool is_mutable =
+				parameter.out
+				|| (parameter.type.kind != Type::Kind::Slice && (!is_linear || parameter.is_consume));
+			if (is_linear)
+			{
+				const LinearState init_state =
+					!parameter.is_consume                   ? LinearState::Borrowed
+					: parameter.type.kind == Type::Kind::Struct ? LinearState::SinkParam
+					                                            : LinearState::Live;
+				RegisterLinearBinding(
+					parameter.symbol,
+					parameter.name,
+					parameter.type,
+					param_span,
+					1,
+					init_state
+				);
+			}
 			if (!m_scopes.back()
 			         .emplace(
 						 parameter.name,
-						 Variable{
-							 parameter.type,
-							 parameter.symbol,
-							 parameter.out || parameter.type.kind != Type::Kind::Slice,
-							 1
-						 }
+						 Variable{parameter.type, parameter.symbol, is_mutable, 1}
 					 )
 			         .second)
 			{
@@ -2380,6 +2605,8 @@ namespace Rhenium
 		if (function.body)
 		{
 			CheckStatement(*function.body);
+			if (!m_linear_terminated)
+				CheckLinearExitScope(1, function.span, "function exit");
 			ValidateLifetimes();
 			if (m_current_function->return_type.kind != Type::Kind::Void
 			    && !Terminates(function.body.get()))
@@ -2462,13 +2689,16 @@ namespace Rhenium
 				continue;
 			for (const auto& child: function.body->statements)
 			{
-				if (child->kind != Stmt::Kind::Variable
+				if ((child->kind != Stmt::Kind::Variable && child->kind != Stmt::Kind::Defer)
 				    || child->span.begin.offset <= jump->span.begin.offset
 				    || child->span.begin.offset >= target->span.begin.offset)
 					continue;
 				AddError(
 					jump->span,
-					"goto to `" + jump->name + "` crosses initialization of `" + child->name + "`",
+					child->kind == Stmt::Kind::Defer
+						? "goto to `" + jump->name + "` crosses a `defer` statement"
+						: "goto to `" + jump->name + "` crosses initialization of `" + child->name
+							  + "`",
 					"move the label before the declaration or restructure the control flow"
 				);
 				break;
@@ -2484,6 +2714,8 @@ namespace Rhenium
 				PushScope();
 				for (const auto& child: statement.statements)
 					CheckStatement(*child);
+				if (!m_linear_terminated)
+					CheckLinearExitScope(CurrentScopeDepth(), statement.span, "scope exit");
 				PopScope();
 				break;
 			case Stmt::Kind::Variable:
@@ -2497,6 +2729,13 @@ namespace Rhenium
 						);
 					if (type.kind == Type::Kind::Void)
 						AddError(statement.span, "local variable type cannot be void");
+					if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+					    && type.element && TypeContainsConsume(*type.element))
+						AddError(
+							statement.span,
+							"arrays cannot hold linear `consume` types",
+							"manage linear handles in individual variables or tagged unions"
+						);
 					if (type.kind == Type::Kind::DynamicArray && statement.is_const)
 						AddError(
 							statement.span,
@@ -2535,6 +2774,12 @@ namespace Rhenium
 							"variable of type `" + type.ToString()
 								+ "` contains a slice and requires an explicit initializer"
 						);
+					else if (!statement.expression && TypeContainsConsume(type))
+						AddError(
+							statement.span,
+							"linear variable `" + statement.name
+								+ "` requires an explicit initializer"
+						);
 					else if (!statement.expression && TypeContainsInvariants(type))
 						AddError(
 							statement.span,
@@ -2549,12 +2794,16 @@ namespace Rhenium
 							type.kind == Type::Kind::DynamicArray ? nullptr : &type
 						);
 						if (type.kind != Type::Kind::DynamicArray)
+						{
 							MakeAssignable(
 								*statement.expression,
 								value,
 								type,
 								"variable initializer"
 							);
+							if (TypeContainsConsume(type))
+								ConsumeLinearExpr(*statement.expression);
+						}
 					}
 					if (m_scopes.empty())
 						PushScope();
@@ -2563,6 +2812,15 @@ namespace Rhenium
 					m_var_lifetime[&statement]      = 0;
 					if (statement.expression && TypeContainsSlice(type))
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
+					if (TypeContainsConsume(type))
+						RegisterLinearBinding(
+							&statement,
+							statement.name,
+							type,
+							statement.span,
+							scope_depth,
+							LinearState::Live
+						);
 					if (m_scopes.back().count(statement.name) != 0)
 					{
 						AddError(
@@ -2581,6 +2839,13 @@ namespace Rhenium
 				if (statement.expression)
 				{
 					ExpressionInfo value = CheckExpression(*statement.expression);
+					if (TypeContainsConsume(value.type))
+						AddError(
+							statement.expression->span,
+							"linear value of type `" + value.type.ToString()
+								+ "` cannot be discarded",
+							"bind it to a variable and pass it to a `consume` parameter or `defer`"
+						);
 					if (!ExpressionMayHaveSideEffects(statement.expression.get())
 					    && !value.type.IsError())
 					{
@@ -2604,7 +2869,13 @@ namespace Rhenium
 				{
 					if (!statement.condition)
 						break;
+					const bool replacing_name =
+						statement.operation == "=" && statement.condition->kind == Expr::Kind::Name;
+					const bool prev_lhs = m_checking_assignment_lhs;
+					if (replacing_name)
+						m_checking_assignment_lhs = true;
 					ExpressionInfo target = CheckExpression(*statement.condition);
+					m_checking_assignment_lhs = prev_lhs;
 					if (!target.is_lvalue)
 					{
 						AddError(statement.condition->span, "assignment target is not an lvalue");
@@ -2612,6 +2883,26 @@ namespace Rhenium
 					else if (!target.is_mutable)
 					{
 						AddError(statement.condition->span, "assignment target is not mutable");
+					}
+					if (replacing_name && target.symbol && TypeContainsConsume(target.type))
+					{
+						const auto lin_it = m_linear_states.find(target.symbol);
+						if (lin_it != m_linear_states.end())
+						{
+							if (lin_it->second.state == LinearState::Live)
+								AddError(
+									statement.condition->span,
+									"cannot overwrite unconsumed linear variable `"
+										+ lin_it->second.name + "`",
+									"consume `" + lin_it->second.name + "` before reassigning it"
+								);
+							else if (lin_it->second.state == LinearState::Deferred)
+								AddError(
+									statement.condition->span,
+									"cannot overwrite linear variable `" + lin_it->second.name
+										+ "` scheduled for consumption by `defer`"
+								);
+						}
 					}
 					if (target.type.kind == Type::Kind::DynamicArray)
 						AddError(
@@ -2671,6 +2962,14 @@ namespace Rhenium
 									statement.span,
 									false
 								);
+						if (replacing_name && target.symbol && TypeContainsConsume(target.type))
+						{
+							ConsumeLinearExpr(*statement.expression);
+							const auto lin_it = m_linear_states.find(target.symbol);
+							if (lin_it != m_linear_states.end()
+							    && lin_it->second.state != LinearState::Borrowed)
+								lin_it->second.state = LinearState::Live;
+						}
 					}
 					if (statement.operation != "=" && target.type.IsConcreteFloat())
 					{
@@ -2694,6 +2993,8 @@ namespace Rhenium
 					break;
 				}
 			case Stmt::Kind::Return:
+				if (m_defer_depth > 0)
+					AddError(statement.span, "`return` is not allowed inside `defer`");
 				if (m_current_function == nullptr)
 					break;
 				if (statement.expression)
@@ -2706,6 +3007,7 @@ namespace Rhenium
 							"void function cannot return a value",
 							"evaluate the expression as a statement and use bare `return;`"
 						);
+						m_linear_terminated = true;
 						break;
 					}
 					ExpressionInfo value =
@@ -2718,11 +3020,16 @@ namespace Rhenium
 					);
 					if (TypeContainsSlice(m_current_function->return_type))
 						RecordViewFlow(nullptr, *statement.expression, statement.span, true);
+					if (TypeContainsConsume(m_current_function->return_type))
+						ConsumeLinearExpr(*statement.expression);
 				}
 				else if (m_current_function->return_type.kind != Type::Kind::Void)
 				{
 					AddError(statement.span, "non-void function must return a value");
 				}
+				if (m_defer_depth == 0)
+					CheckLinearReturn(statement.span);
+				m_linear_terminated = true;
 				break;
 			case Stmt::Kind::If:
 				{
@@ -2730,10 +3037,63 @@ namespace Rhenium
 					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
 					if (condition.type != Type::Bool() && !condition.type.IsError())
 						AddError(statement.condition->span, "if condition must have type bool");
+					const auto before_states = m_linear_states;
+					const bool before_term   = m_linear_terminated;
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
+					const auto then_states = m_linear_states;
+					const bool then_term   = m_linear_terminated;
+
+					m_linear_states     = before_states;
+					m_linear_terminated = before_term;
 					if (statement.else_branch)
 						CheckStatement(*statement.else_branch);
+					const auto else_states = m_linear_states;
+					const bool else_term   = m_linear_terminated;
+
+					if (then_term && else_term)
+					{
+						m_linear_terminated = true;
+					}
+					else if (then_term)
+					{
+						m_linear_states     = else_states;
+						m_linear_terminated = false;
+					}
+					else if (else_term)
+					{
+						m_linear_states     = then_states;
+						m_linear_terminated = false;
+					}
+					else
+					{
+						m_linear_states     = before_states;
+						m_linear_terminated = false;
+						for (auto& [sym, binding]: m_linear_states)
+						{
+							const auto t_it = then_states.find(sym);
+							const auto e_it = else_states.find(sym);
+							if (t_it == then_states.end() || e_it == else_states.end())
+								continue;
+							if (t_it->second.state != e_it->second.state)
+							{
+								AddError(
+									statement.span,
+									"linear variable `" + binding.name
+										+ "` is consumed on one branch of `if` but not the other",
+									"consume `" + binding.name
+										+ "` consistently on every non-returning branch, or use "
+										  "`defer`"
+								);
+								binding.state = LinearState::Consumed;
+							}
+							else
+							{
+								binding.state       = t_it->second.state;
+								binding.defer_scope = t_it->second.defer_scope;
+							}
+						}
+					}
 					break;
 				}
 			case Stmt::Kind::While:
@@ -2752,10 +3112,44 @@ namespace Rhenium
 								"loop invariant must have type bool"
 							);
 					}
+					const auto entry_states = m_linear_states;
+					const bool entry_term   = m_linear_terminated;
+					m_loop_scope_depths.push_back(CurrentScopeDepth());
+					m_loop_entry_states.push_back(entry_states);
+					m_loop_break_states.emplace_back();
 					++m_loop_depth;
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
+					if (!m_linear_terminated)
+						for (const auto& [sym, entry]: entry_states)
+						{
+							const auto cur = m_linear_states.find(sym);
+							if (cur != m_linear_states.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"outer linear variable `" + entry.name
+										+ "` cannot change consumption state across loop "
+										  "iterations"
+								);
+						}
+					for (const auto& brk: m_loop_break_states.back())
+						for (const auto& [sym, entry]: entry_states)
+						{
+							const auto cur = brk.find(sym);
+							if (cur != brk.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"linear variable `" + entry.name
+										+ "` is consumed on a `break` path from `while` but not "
+										  "on normal exit"
+								);
+						}
+					m_loop_scope_depths.pop_back();
+					m_loop_entry_states.pop_back();
+					m_loop_break_states.pop_back();
+					m_linear_states     = entry_states;
+					m_linear_terminated = entry_term;
 					break;
 				}
 			case Stmt::Kind::RangeFor:
@@ -2778,6 +3172,8 @@ namespace Rhenium
 								+ loop_type.ToString()
 						);
 					}
+					const auto entry_states = m_linear_states;
+					const bool entry_term   = m_linear_terminated;
 					PushScope();
 					const std::uint32_t loop_scope = CurrentScopeDepth();
 					m_var_decl_scope[&statement]   = loop_scope;
@@ -2794,11 +3190,43 @@ namespace Rhenium
 							statement.name,
 							Variable{loop_type, &statement, false, loop_scope}
 						);
+					m_loop_scope_depths.push_back(loop_scope);
+					m_loop_entry_states.push_back(entry_states);
+					m_loop_break_states.emplace_back();
 					++m_loop_depth;
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
+					if (!m_linear_terminated)
+						for (const auto& [sym, entry]: entry_states)
+						{
+							const auto cur = m_linear_states.find(sym);
+							if (cur != m_linear_states.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"outer linear variable `" + entry.name
+										+ "` cannot change consumption state across loop "
+										  "iterations"
+								);
+						}
+					for (const auto& brk: m_loop_break_states.back())
+						for (const auto& [sym, entry]: entry_states)
+						{
+							const auto cur = brk.find(sym);
+							if (cur != brk.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"linear variable `" + entry.name
+										+ "` is consumed on a `break` path from `for` but not on "
+										  "normal exit"
+								);
+						}
+					m_loop_scope_depths.pop_back();
+					m_loop_entry_states.pop_back();
+					m_loop_break_states.pop_back();
 					PopScope();
+					m_linear_states     = entry_states;
+					m_linear_terminated = entry_term;
 					break;
 				}
 			case Stmt::Kind::CFor:
@@ -2827,12 +3255,48 @@ namespace Rhenium
 								"loop invariant must have type bool"
 							);
 					}
+					const auto entry_states = m_linear_states;
+					const bool entry_term   = m_linear_terminated;
+					m_loop_scope_depths.push_back(CurrentScopeDepth());
+					m_loop_entry_states.push_back(entry_states);
+					m_loop_break_states.emplace_back();
 					++m_loop_depth;
 					if (statement.iteration)
 						CheckStatement(*statement.iteration);
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
+					if (!m_linear_terminated)
+						for (const auto& [sym, entry]: entry_states)
+						{
+							const auto cur = m_linear_states.find(sym);
+							if (cur != m_linear_states.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"outer linear variable `" + entry.name
+										+ "` cannot change consumption state across loop "
+										  "iterations"
+								);
+						}
+					for (const auto& brk: m_loop_break_states.back())
+						for (const auto& [sym, entry]: entry_states)
+						{
+							const auto cur = brk.find(sym);
+							if (cur != brk.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"linear variable `" + entry.name
+										+ "` is consumed on a `break` path from `for` but not on "
+										  "normal exit"
+								);
+						}
+					m_loop_scope_depths.pop_back();
+					m_loop_entry_states.pop_back();
+					m_loop_break_states.pop_back();
+					m_linear_states     = entry_states;
+					m_linear_terminated = entry_term;
+					if (!m_linear_terminated)
+						CheckLinearExitScope(CurrentScopeDepth(), statement.span, "for-loop exit");
 					PopScope();
 					break;
 				}
@@ -2846,11 +3310,19 @@ namespace Rhenium
 						if (union_it == m_model.unions.end())
 							break;
 						const UnionSymbol&                            tagged = union_it->second;
+						if (tagged.contains_consume)
+							ConsumeLinearExpr(*statement.expression);
+						const auto before_match_states = m_linear_states;
+						const bool before_match_term   = m_linear_terminated;
+						std::vector<std::unordered_map<const void*, LinearBinding>> arm_end_states;
+						bool all_arms_terminate = !statement.arms.empty();
 						std::vector<bool>                             covered(tagged.variants.size(), false);
 						std::vector<std::optional<UnionMatchArmInfo>> arm_infos(statement.arms.size());
 						bool                                          wildcard = false;
 						for (std::size_t index = 0; index < statement.arms.size(); ++index)
 						{
+							m_linear_states     = before_match_states;
+							m_linear_terminated = before_match_term;
 							if (index >= statement.patterns.size() || !statement.patterns[index])
 							{
 								if (wildcard)
@@ -2860,6 +3332,11 @@ namespace Rhenium
 									);
 								wildcard = true;
 								CheckStatement(*statement.arms[index]);
+								if (!m_linear_terminated)
+								{
+									all_arms_terminate = false;
+									arm_end_states.push_back(m_linear_states);
+								}
 								continue;
 							}
 							const Expr& pattern = *statement.patterns[index];
@@ -2965,6 +3442,14 @@ namespace Rhenium
 							arm_info.tag          = variant.tag;
 							arm_info.has_payload  = !is_void;
 							arm_info.payload_type = variant.type;
+							if (!is_void && binding_expr && binding_expr->text == "_"
+							    && TypeContainsConsume(variant.type))
+								AddError(
+									binding_expr->span,
+									"cannot discard linear payload of variant `" + variant.name
+										+ "` with `_`",
+									"bind the payload to a variable and consume it in this arm"
+								);
 							PushScope();
 							if (!is_void && binding_expr && binding_expr->text != "_")
 							{
@@ -2978,18 +3463,96 @@ namespace Rhenium
 										binding_expr->span,
 										false
 									);
+								if (TypeContainsConsume(variant.type))
+									RegisterLinearBinding(
+										binding_expr,
+										binding_expr->text,
+										variant.type,
+										binding_expr->span,
+										arm_scope,
+										LinearState::Live
+									);
 								arm_info.binding_name   = binding_expr->text;
 								arm_info.binding_symbol = binding_expr;
 								m_scopes.back().emplace(
 									binding_expr->text,
-									Variable{variant.type, binding_expr, false, arm_scope}
+									Variable{
+										variant.type,
+										binding_expr,
+										TypeContainsConsume(variant.type),
+										arm_scope
+									}
 								);
 							}
 							arm_infos[index] = std::move(arm_info);
 							CheckStatement(*statement.arms[index]);
+							if (!m_linear_terminated)
+							{
+								CheckLinearExitScope(
+									CurrentScopeDepth(),
+									statement.arms[index]->span,
+									"match arm exit"
+								);
+								all_arms_terminate = false;
+								arm_end_states.push_back(m_linear_states);
+							}
 							PopScope();
 						}
 						m_model.union_match_arms[&statement] = std::move(arm_infos);
+
+						if (wildcard && tagged.contains_consume)
+							for (std::size_t idx = 0; idx < tagged.variants.size(); ++idx)
+								if (!covered[idx] && TypeContainsConsume(tagged.variants[idx].type))
+									AddError(
+										statement.span,
+										"wildcard `_` arm cannot discard linear variant `."
+											+ tagged.variants[idx].name + "` of union `"
+											+ tagged.name + "`",
+										"match `." + tagged.variants[idx].name
+											+ "(value)` explicitly and consume its payload"
+									);
+
+						if (all_arms_terminate)
+						{
+							m_linear_states     = before_match_states;
+							m_linear_terminated = true;
+						}
+						else if (!arm_end_states.empty())
+						{
+							m_linear_states     = before_match_states;
+							m_linear_terminated = false;
+							for (auto& [sym, binding]: m_linear_states)
+							{
+								const auto first_it = arm_end_states.front().find(sym);
+								if (first_it == arm_end_states.front().end())
+									continue;
+								bool mismatch = false;
+								for (std::size_t ai = 1; ai < arm_end_states.size(); ++ai)
+								{
+									const auto other_it = arm_end_states[ai].find(sym);
+									if (other_it != arm_end_states[ai].end()
+									    && other_it->second.state != first_it->second.state)
+									{
+										mismatch = true;
+										break;
+									}
+								}
+								if (mismatch)
+								{
+									AddError(
+										statement.span,
+										"linear variable `" + binding.name
+											+ "` is consumed on some `match` arms but not others"
+									);
+									binding.state = LinearState::Consumed;
+								}
+								else
+								{
+									binding.state       = first_it->second.state;
+									binding.defer_scope = first_it->second.defer_scope;
+								}
+							}
+						}
 
 						bool exhaustive = wildcard;
 						if (!exhaustive)
@@ -3024,6 +3587,10 @@ namespace Rhenium
 
 					std::vector<std::pair<Int128, Int128>> coverage;
 					bool                                   wildcard = false;
+					const auto before_match_states = m_linear_states;
+					const bool before_match_term   = m_linear_terminated;
+					std::vector<std::unordered_map<const void*, LinearBinding>> arm_end_states;
+					bool all_arms_terminate = !statement.arms.empty();
 					for (std::size_t index = 0; index < statement.arms.size(); ++index)
 					{
 						if (index >= statement.patterns.size() || !statement.patterns[index])
@@ -3051,7 +3618,55 @@ namespace Rhenium
 									);
 							coverage.emplace_back(lower, upper);
 						}
+						m_linear_states     = before_match_states;
+						m_linear_terminated = before_match_term;
 						CheckStatement(*statement.arms[index]);
+						if (!m_linear_terminated)
+						{
+							all_arms_terminate = false;
+							arm_end_states.push_back(m_linear_states);
+						}
+					}
+					if (all_arms_terminate)
+					{
+						m_linear_states     = before_match_states;
+						m_linear_terminated = true;
+					}
+					else if (!arm_end_states.empty())
+					{
+						m_linear_states     = before_match_states;
+						m_linear_terminated = false;
+						for (auto& [sym, binding]: m_linear_states)
+						{
+							const auto first_it = arm_end_states.front().find(sym);
+							if (first_it == arm_end_states.front().end())
+								continue;
+							bool mismatch = false;
+							for (std::size_t ai = 1; ai < arm_end_states.size(); ++ai)
+							{
+								const auto other_it = arm_end_states[ai].find(sym);
+								if (other_it != arm_end_states[ai].end()
+								    && other_it->second.state != first_it->second.state)
+								{
+									mismatch = true;
+									break;
+								}
+							}
+							if (mismatch)
+							{
+								AddError(
+									statement.span,
+									"linear variable `" + binding.name
+										+ "` is consumed on some `match` arms but not others"
+								);
+								binding.state = LinearState::Consumed;
+							}
+							else
+							{
+								binding.state       = first_it->second.state;
+								binding.defer_scope = first_it->second.defer_scope;
+							}
+						}
 					}
 
 					auto covers = [&](Int128 candidate)
@@ -3116,20 +3731,106 @@ namespace Rhenium
 				}
 			case Stmt::Kind::Break:
 			case Stmt::Kind::Continue:
-				if (m_loop_depth == 0)
+				if (m_defer_depth > 0 && m_loop_depth <= m_defer_loop_depth)
+					AddError(
+						statement.span,
+						statement.kind == Stmt::Kind::Break
+							? "`break` cannot leave a `defer` body"
+							: "`continue` cannot leave a `defer` body"
+					);
+				else if (m_loop_depth == 0)
 					AddError(
 						statement.span,
 						statement.kind == Stmt::Kind::Break ? "`break` used outside a loop"
 															: "`continue` used outside a loop"
 					);
+				else if (!m_loop_scope_depths.empty())
+				{
+					const char* kw = statement.kind == Stmt::Kind::Break ? "break" : "continue";
+					CheckLinearLoopExit(m_loop_scope_depths.back(), statement.span, kw);
+					if (statement.kind == Stmt::Kind::Continue && !m_loop_entry_states.empty())
+					{
+						for (const auto& [sym, entry]: m_loop_entry_states.back())
+						{
+							const auto cur = m_linear_states.find(sym);
+							if (cur != m_linear_states.end() && cur->second.state != entry.state)
+								AddError(
+									statement.span,
+									"outer linear variable `" + entry.name
+										+ "` cannot change consumption state before `continue`"
+								);
+						}
+					}
+					else if (statement.kind == Stmt::Kind::Break && !m_loop_break_states.empty())
+					{
+						m_loop_break_states.back().push_back(m_linear_states);
+					}
+					m_linear_terminated = true;
+				}
 				break;
 			case Stmt::Kind::Goto:
-			case Stmt::Kind::Label: break;
+				if (m_defer_depth > 0)
+					AddError(statement.span, "`goto` is not allowed inside `defer`");
+				else if (const auto target_it = m_model.jump_targets.find(&statement);
+				         target_it != m_model.jump_targets.end())
+				{
+					const std::size_t target_offset = target_it->second->span.begin.offset;
+					for (const auto& [sym, binding]: m_linear_states)
+					{
+						(void)sym;
+						if (binding.state == LinearState::Live
+						    && (binding.decl_scope > 2
+						        || binding.span.begin.offset > target_offset))
+							AddError(
+								statement.span,
+								"linear variable `" + binding.name
+									+ "` must be consumed before `goto " + statement.name + "`"
+							);
+					}
+				}
+				m_linear_terminated = true;
+				break;
+			case Stmt::Kind::Label:
+				if (m_defer_depth > 0)
+					AddError(statement.span, "labels are not allowed inside `defer`");
+				m_linear_terminated = false;
+				break;
 			case Stmt::Kind::Wrapping:
 				++m_wrapping_depth;
 				if (statement.then_branch)
 					CheckStatement(*statement.then_branch);
 				--m_wrapping_depth;
+				break;
+			case Stmt::Kind::Defer:
+				if (m_defer_depth > 0)
+				{
+					AddError(statement.span, "nested `defer` statements are not allowed");
+					break;
+				}
+				if (statement.then_branch && statement.then_branch->kind == Stmt::Kind::Variable)
+				{
+					AddError(
+						statement.then_branch->span,
+						"variable declaration cannot be the direct body of `defer`",
+						"wrap it in a block `defer { ... }`"
+					);
+					break;
+				}
+				{
+					const std::uint32_t prev_scope = m_defer_scope_depth;
+					const std::uint32_t prev_loop  = m_defer_loop_depth;
+					const bool          prev_term  = m_linear_terminated;
+					++m_defer_depth;
+					m_defer_scope_depth = CurrentScopeDepth();
+					m_defer_loop_depth  = m_loop_depth;
+					m_linear_terminated = false;
+					if (statement.then_branch)
+						CheckStatement(*statement.then_branch);
+					--m_defer_depth;
+					m_defer_scope_depth = prev_scope;
+					m_defer_loop_depth  = prev_loop;
+					m_linear_terminated = prev_term;
+				}
 				break;
 		}
 	}
@@ -3257,6 +3958,16 @@ namespace Rhenium
 						result.symbol     = variable->symbol;
 						result.is_lvalue  = true;
 						result.is_mutable = variable->is_mutable;
+						if (!m_checking_assignment_lhs && variable->symbol)
+						{
+							const auto lin_it = m_linear_states.find(variable->symbol);
+							if (lin_it != m_linear_states.end()
+							    && lin_it->second.state == LinearState::Consumed)
+								AddError(
+									expression.span,
+									"use of consumed linear variable `" + expression.text + "`"
+								);
+						}
 						break;
 					}
 					const auto global = m_model.globals.find(expression.text);
@@ -3628,6 +4339,12 @@ namespace Rhenium
 							"conditional branches must have the same exact type"
 						);
 					result.type = then_value.type;
+					if (TypeContainsConsume(result.type))
+						AddError(
+							expression.span,
+							"linear `consume` values cannot be selected with `?:`",
+							"use an `if`/`else` statement instead"
+						);
 					break;
 				}
 			case Expr::Kind::Call: result = CheckCall(expression, expected); break;
@@ -4054,6 +4771,8 @@ namespace Rhenium
 					variant.type,
 					"union variant `" + variant.name + "` payload"
 				);
+				if (TypeContainsConsume(variant.type))
+					ConsumeLinearExpr(*expression.arguments[0]);
 				result.type     = tagged->second.type;
 				result.interval = Interval::Exact(variant.tag);
 				return result;
@@ -4283,6 +5002,8 @@ namespace Rhenium
 			);
 		}
 		const std::size_t count = std::min(expression.arguments.size(), symbol.parameters.size());
+		std::unordered_set<const void*> consumed_call_symbols;
+		std::unordered_set<const void*> borrowed_call_symbols;
 		for (std::size_t index = 0; index < expression.arguments.size(); ++index)
 		{
 			const Type*    expected = index < count ? &symbol.parameters[index].type : nullptr;
@@ -4290,6 +5011,26 @@ namespace Rhenium
 			if (index >= count)
 				continue;
 			const ParameterSymbol& parameter = symbol.parameters[index];
+			if (parameter.is_consume)
+			{
+				if (argument.symbol && borrowed_call_symbols.count(argument.symbol) != 0)
+					AddError(
+						expression.arguments[index]->span,
+						"linear variable cannot be both borrowed and consumed in the same call"
+					);
+				if (argument.symbol)
+					consumed_call_symbols.insert(argument.symbol);
+				ConsumeLinearExpr(*expression.arguments[index]);
+			}
+			else if (TypeContainsConsume(parameter.type) && argument.symbol)
+			{
+				if (consumed_call_symbols.count(argument.symbol) != 0)
+					AddError(
+						expression.arguments[index]->span,
+						"linear variable cannot be both borrowed and consumed in the same call"
+					);
+				borrowed_call_symbols.insert(argument.symbol);
+			}
 			const bool             same_element_array_to_slice =
 				parameter.type.kind == Type::Kind::Slice
 				&& (argument.type.kind == Type::Kind::Array
@@ -4519,8 +5260,24 @@ namespace Rhenium
 		ExpressionInfo result;
 		const Type*    floating_expected =
             expected && expected->IsConcreteFloat() ? expected : nullptr;
-		ExpressionInfo left           = CheckExpression(*expression.first, floating_expected);
-		ExpressionInfo right          = CheckExpression(*expression.second, floating_expected);
+		const bool equality_op = expression.text == "==" || expression.text == "!=";
+		ExpressionInfo left;
+		ExpressionInfo right;
+		if (equality_op && expression.first && expression.first->kind == Expr::Kind::EnumShorthand
+		    && expression.second && expression.second->kind != Expr::Kind::EnumShorthand)
+		{
+			right = CheckExpression(*expression.second, floating_expected);
+			const Type* left_expected =
+				right.type.kind == Type::Kind::Enum ? &right.type : floating_expected;
+			left = CheckExpression(*expression.first, left_expected);
+		}
+		else
+		{
+			left = CheckExpression(*expression.first, floating_expected);
+			const Type* right_expected =
+				equality_op && left.type.kind == Type::Kind::Enum ? &left.type : floating_expected;
+			right = CheckExpression(*expression.second, right_expected);
+		}
 		bool           operands_valid = true;
 		if (left.type.kind == Type::Kind::UntypedInteger
 		    && right.type.kind == Type::Kind::UntypedInteger && expected
@@ -5155,6 +5912,8 @@ namespace Rhenium
 					variant.type,
 					"union variant `" + variant.name + "` payload"
 				);
+				if (TypeContainsConsume(variant.type))
+					ConsumeLinearExpr(*item.value);
 			}
 			result.type     = target;
 			result.interval = Interval::Exact(variant.tag);

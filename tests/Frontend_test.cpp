@@ -56,7 +56,7 @@ requires n <= 1024usize
 
 	TEST(RheniumFrontend, RejectsPrefixMemoryTypes)
 	{
-		ParseResult parsed = Parser("extern void consume([]const u8 source);").ParseModule();
+		ParseResult parsed = Parser("extern void accept([]const u8 source);").ParseModule();
 		EXPECT_TRUE(HasErrors(parsed.diagnostics));
 	}
 
@@ -64,7 +64,7 @@ requires n <= 1024usize
 	{
 		const std::string source = R"rhn(
 // Views are pointer/length pairs.
-extern void consume(noalias const u8[] source, out usize written);
+extern void accept(noalias const u8[] source, out usize written);
 
 const u8[4] magic = b"TN\0\1";
 )rhn";

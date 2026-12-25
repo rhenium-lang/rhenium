@@ -134,10 +134,10 @@ Mode select(Mode input) {
 
 	TEST(RheniumParser, RepresentsEveryStatementForm)
 	{
-		Parsed parsed = Parse(R"rhn(extern void consume(u8 value);
+		Parsed parsed = Parse(R"rhn(extern void accept(u8 value);
 i32 all(const u8[] input) {
     usize index = 0usize;
-    consume(input[index]);
+    accept(input[index]);
     index += 1usize;
     if (true) { index = 0usize; } else if (false) { index = 1usize; } else { index = 2usize; }
     while (index < input.len) invariant index == 0usize { break; }

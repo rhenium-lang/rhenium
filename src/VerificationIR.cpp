@@ -376,6 +376,19 @@ namespace Rhenium
 				BlockId continue_target;
 				const Expr* invariant = nullptr;
 				bool check_invariant_on_continue = false;
+				std::size_t defer_scope_depth = 0;
+			};
+
+			struct DeferEntry
+			{
+				const Stmt* body               = nullptr;
+				std::size_t declaration_offset = 0;
+			};
+
+			struct DeferScope
+			{
+				SourceSpan              span;
+				std::vector<DeferEntry> entries;
 			};
 
 			class LoopStack
@@ -549,6 +562,8 @@ namespace Rhenium
 				const FunctionSymbol* callee,
 				OriginId             origin
 			);
+			void EmitDefersToDepth(std::size_t depth, OriginId origin);
+			void EmitGotoDefers(std::size_t target_offset, OriginId origin);
 
 			ModuleBuilder&                  m_owner;
 			const SemanticModel&            m_model;
@@ -565,6 +580,7 @@ namespace Rhenium
 			FlatMap<std::uint64_t, PlaceId>               m_field_places;
 			FlatMap<const Stmt*, BlockId>                 m_labels;
 			std::vector<std::pair<const void*, ValueId>>  m_invariant_bindings;
+			std::vector<DeferScope>                       m_defer_scopes;
 			LoopStack                                     m_loops;
 		};
 
@@ -3026,6 +3042,43 @@ namespace Rhenium
 			return result;
 		}
 
+		void FunctionBuilder::EmitDefersToDepth(std::size_t depth, OriginId origin)
+		{
+			std::vector<const Stmt*> pending;
+			for (std::size_t idx = m_defer_scopes.size(); idx > depth; --idx)
+			{
+				const auto& entries = m_defer_scopes[idx - 1].entries;
+				for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+					if (it->body)
+						pending.push_back(it->body);
+			}
+			for (const Stmt* body: pending)
+			{
+				if (!HasCurrent())
+					break;
+				LowerStatement(*body, origin);
+			}
+		}
+
+		void FunctionBuilder::EmitGotoDefers(std::size_t target_offset, OriginId origin)
+		{
+			std::vector<const Stmt*> pending;
+			for (auto scope = m_defer_scopes.rbegin(); scope != m_defer_scopes.rend(); ++scope)
+			{
+				const bool target_in_scope = scope->span.begin.offset <= target_offset
+				                          && target_offset < scope->span.end.offset;
+				for (auto it = scope->entries.rbegin(); it != scope->entries.rend(); ++it)
+					if (it->body && (!target_in_scope || it->declaration_offset > target_offset))
+						pending.push_back(it->body);
+			}
+			for (const Stmt* body: pending)
+			{
+				if (!HasCurrent())
+					break;
+				LowerStatement(*body, origin);
+			}
+		}
+
 		void FunctionBuilder::LowerStatement(const Stmt& statement, OriginId parent)
 		{
 			const OriginId origin = NewOrigin(statement.span, OriginKind::Statement, parent);
@@ -3043,8 +3096,12 @@ namespace Rhenium
 			switch (statement.kind)
 			{
 				case Stmt::Kind::Block:
+					m_defer_scopes.push_back(DeferScope{statement.span, {}});
 					for (const auto& child: statement.statements)
 						LowerStatement(*child, origin);
+					if (HasCurrent())
+						EmitDefersToDepth(m_defer_scopes.size() - 1, origin);
+					m_defer_scopes.pop_back();
 					break;
 				case Stmt::Kind::Variable:
 					{
@@ -3314,12 +3371,15 @@ namespace Rhenium
 					}
 					break;
 				case Stmt::Kind::Return:
-					TerminateReturn(
-						statement.expression ? LowerExpression(*statement.expression, origin)
-						                     : ValueId::Invalid(),
-						origin
-					);
-					break;
+					{
+						const ValueId ret_val =
+							statement.expression ? LowerExpression(*statement.expression, origin)
+							                     : ValueId::Invalid();
+						EmitDefersToDepth(0, origin);
+						if (HasCurrent())
+							TerminateReturn(ret_val, origin);
+						break;
+					}
 				case Stmt::Kind::If:
 					{
 						const ValueId condition = LowerCondition(*statement.condition, origin);
@@ -3362,7 +3422,13 @@ namespace Rhenium
 						const ValueId condition = LowerCondition(*statement.condition, origin);
 						TerminateBranch(condition, body, exit, origin, true);
 						m_loops.push_back(
-							LoopTargets{exit, header, statement.invariant.get(), true}
+							LoopTargets{
+								exit,
+								header,
+								statement.invariant.get(),
+								true,
+								m_defer_scopes.size(),
+							}
 						);
 						SetCurrent(body);
 						if (statement.then_branch)
@@ -3454,7 +3520,9 @@ namespace Rhenium
 								}
 							);
 						}
-						m_loops.push_back(LoopTargets{exit, header, nullptr, false});
+						m_loops.push_back(
+							LoopTargets{exit, header, nullptr, false, m_defer_scopes.size()}
+						);
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
 						if (HasCurrent())
@@ -3496,7 +3564,13 @@ namespace Rhenium
 						else
 							TerminateJump(body, VerificationEdgeKind::Normal, origin);
 						m_loops.push_back(
-							LoopTargets{exit, iteration, statement.invariant.get(), false}
+							LoopTargets{
+								exit,
+								iteration,
+								statement.invariant.get(),
+								false,
+								m_defer_scopes.size(),
+							}
 						);
 						SetCurrent(body);
 						if (statement.then_branch)
@@ -3803,23 +3877,35 @@ namespace Rhenium
 					}
 				case Stmt::Kind::Break:
 					if (!m_loops.empty())
-						TerminateJump(m_loops.back().break_target, VerificationEdgeKind::Break, origin);
+					{
+						EmitDefersToDepth(m_loops.back().defer_scope_depth, origin);
+						if (HasCurrent())
+							TerminateJump(
+								m_loops.back().break_target,
+								VerificationEdgeKind::Break,
+								origin
+							);
+					}
 					break;
 				case Stmt::Kind::Continue:
 					if (!m_loops.empty())
 					{
-						if (m_loops.back().check_invariant_on_continue
-						    && m_loops.back().invariant)
-							EmitInvariant(
-								*m_loops.back().invariant,
-								VerificationInvariantRole::ContinueEdge,
+						EmitDefersToDepth(m_loops.back().defer_scope_depth, origin);
+						if (HasCurrent())
+						{
+							if (m_loops.back().check_invariant_on_continue
+							    && m_loops.back().invariant)
+								EmitInvariant(
+									*m_loops.back().invariant,
+									VerificationInvariantRole::ContinueEdge,
+									origin
+								);
+							TerminateJump(
+								m_loops.back().continue_target,
+								VerificationEdgeKind::Continue,
 								origin
 							);
-						TerminateJump(
-							m_loops.back().continue_target,
-							VerificationEdgeKind::Continue,
-							origin
-						);
+						}
 					}
 					break;
 				case Stmt::Kind::Goto:
@@ -3827,8 +3913,10 @@ namespace Rhenium
 						const auto target = m_model.jump_targets.find(&statement);
 						if (target != m_model.jump_targets.end())
 						{
-							if (const BlockId* block = m_labels.Find(target->second))
-								TerminateJump(*block, VerificationEdgeKind::Goto, origin);
+							EmitGotoDefers(target->second->span.begin.offset, origin);
+							if (HasCurrent())
+								if (const BlockId* block = m_labels.Find(target->second))
+									TerminateJump(*block, VerificationEdgeKind::Goto, origin);
 						}
 						break;
 					}
@@ -3838,6 +3926,12 @@ namespace Rhenium
 					if (statement.then_branch)
 						LowerStatement(*statement.then_branch, origin);
 					--m_wrapping_depth;
+					break;
+				case Stmt::Kind::Defer:
+					if (!m_defer_scopes.empty() && statement.then_branch)
+						m_defer_scopes.back().entries.push_back(
+							DeferEntry{statement.then_branch.get(), statement.span.begin.offset}
+						);
 					break;
 			}
 		}

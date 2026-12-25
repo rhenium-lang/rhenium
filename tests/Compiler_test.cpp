@@ -1309,4 +1309,102 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesLinksAndRunsDeferLifoAndLinearConsumeHandles)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass3e_defer_consume.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+consume struct Token {
+    u8 code;
+    invariant code > 0;
+}
+
+union MaybeToken {
+    void none;
+    Token ok;
+}
+
+void push_log(u8[] log, out usize pos, u8 value) {
+    if (pos < log.len) {
+        log[pos] = value;
+        pos++;
+    }
+}
+
+void release_token(consume Token tok, u8[] log, out usize pos) {
+    push_log(log, pos, tok.code);
+}
+
+MaybeToken make_token(u8 code) {
+    if (code == 0) {
+        return .none;
+    }
+    return MaybeToken.ok({ .code = code });
+}
+
+u8 return_before_defer(out u8 observed) {
+    u8 result = 10;
+    observed = 0;
+    defer {
+        observed = result + 5;
+        result = 99;
+    }
+    return result;
+}
+
+void test_lifo_and_loops(u8[] log, out usize pos) {
+    pos = 0;
+    {
+        MaybeToken mt = make_token(30);
+        match mt {
+            .none => {}
+            .ok(tok) => {
+                defer release_token(tok, log, pos);
+                defer push_log(log, pos, 20);
+                defer push_log(log, pos, 10);
+            }
+        }
+    }
+    for (u8 i = 1; i <= 3; i++) {
+        defer push_log(log, pos, i);
+        if (i == 2) {
+            break;
+        }
+    }
+}
+
+i32 main() {
+    u8 observed = 0;
+    const u8 ret = return_before_defer(observed);
+    if (ret != 10 || observed != 15) {
+        return 1;
+    }
+
+    u8[8] log;
+    usize pos = 0;
+    test_lifo_and_loops(log, pos);
+    // Block defers run LIFO: 10, 20, 30. Loop runs i=1 (defer 1), i=2 break (defer 2).
+    if (pos != 5) {
+        return 2;
+    }
+    if (log[0] != 10 || log[1] != 20 || log[2] != 30 || log[3] != 1 || log[4] != 2) {
+        return 3;
+    }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

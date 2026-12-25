@@ -19,6 +19,8 @@ namespace Rhenium
 			{    "const",     TokenKind::KwConst},
 			{  "noalias",   TokenKind::KwNoAlias},
 			{      "out",       TokenKind::KwOut},
+			{  "consume",   TokenKind::KwConsume},
+			{    "defer",     TokenKind::KwDefer},
 			{ "requires",  TokenKind::KwRequires},
 			{"invariant", TokenKind::KwInvariant},
 			{       "if",        TokenKind::KwIf},
@@ -82,6 +84,8 @@ namespace Rhenium
 			case TokenKind::KwConst: return "const";
 			case TokenKind::KwNoAlias: return "noalias";
 			case TokenKind::KwOut: return "out";
+			case TokenKind::KwConsume: return "consume";
+			case TokenKind::KwDefer: return "defer";
 			case TokenKind::KwRequires: return "requires";
 			case TokenKind::KwInvariant: return "invariant";
 			case TokenKind::KwIf: return "if";

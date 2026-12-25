@@ -1045,7 +1045,7 @@ requires count < usize.max
     return count + 1usize;
 }
 
-void consume(const u8[] source, const u8[] destination)
+void accept(const u8[] source, const u8[] destination)
 requires source.len < usize.max
 requires destination.len >= grow(source.len)
 {
@@ -1055,7 +1055,7 @@ const u8[1] source = b"x";
 const u8[2] destination = b"xy";
 
 void caller() {
-    consume(source, destination);
+    accept(source, destination);
 }
 )rhn");
 		EXPECT_FALSE(HasErrors(checked.semantics.diagnostics));

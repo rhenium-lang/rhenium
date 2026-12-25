@@ -118,6 +118,7 @@ namespace Rhenium
 			Goto,
 			Label,
 			Wrapping,
+			Defer,
 		};
 
 		Kind                               kind = Kind::Block;
@@ -152,8 +153,9 @@ namespace Rhenium
 		SourceSpan  name_span;
 		std::string name;
 		TypeSyntax  type;
-		bool        noalias = false;
-		bool        out     = false;
+		bool        noalias    = false;
+		bool        out        = false;
+		bool        is_consume = false;
 	};
 
 	enum class ExportLinkage : std::uint8_t
@@ -210,6 +212,7 @@ namespace Rhenium
 		std::string                        name;
 		std::vector<StructField>           fields;
 		std::vector<std::unique_ptr<Expr>> invariants;
+		bool                               is_consume = false;
 	};
 
 	struct UnionVariant

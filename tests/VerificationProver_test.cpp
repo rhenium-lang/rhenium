@@ -1787,4 +1787,49 @@ requires skip <= data.len
 		EXPECT_FALSE(bad_empty.proof.complete);
 		EXPECT_TRUE(HasProofMessage(bad_empty.proof, "cannot establish that this index is in bounds"));
 	}
+
+	TEST(RheniumVerificationProver, ProvesObligationsInsideDeferredCleanupBodies)
+	{
+		ProvedSource ok = Prove(R"rhn(
+consume struct Guard {
+    u32 id;
+    invariant id >= 1 && id <= 255;
+}
+
+void release(consume Guard g, u8[] log, usize slot)
+requires slot < log.len
+{
+    log[slot] = u8(g.id - 1);
+}
+
+u32 scoped_cleanup(u8[] log, u32 id)
+requires log.len >= 2
+requires id >= 1 && id <= 200
+{
+    Guard g = { .id = id };
+    defer release(g, log, 0);
+    defer {
+        log[1] = 42;
+    }
+    return g.id - 1;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource bad_defer_oob = Prove(R"rhn(
+void bad(u8[] log) {
+    defer {
+        log[0] = 1;
+    }
+}
+)rhn");
+		EXPECT_FALSE(bad_defer_oob.proof.complete);
+		EXPECT_TRUE(
+			HasProofMessage(bad_defer_oob.proof, "cannot establish that this index is in bounds")
+		);
+	}
 }  // namespace

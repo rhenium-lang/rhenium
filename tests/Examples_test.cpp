@@ -125,6 +125,7 @@ namespace
             {"n_choose_k.rhn", 0},
             {"gregorian_to_julian_day.rhn", 0},
             {"floating_point.rhn", 0},
+            {"tlv_packet.rhn", 0},
         };
 
 		std::size_t contract_count = 0;
@@ -176,6 +177,7 @@ namespace
 			"mini_regex.rhn",
 			"n_choose_k.rhn",
 			"parse_decimal.rhn",
+			"tlv_packet.rhn",
 			"utf8_validate.rhn",
 			"wildcard_match.rhn",
 		};

@@ -91,7 +91,15 @@ Important rules:
   binary format; floating widths are never promoted implicitly.
 - Postfix type constructors apply left to right: `u8*[64]` is an array of 64
   byte pointers, while `u8[64]*` is a pointer to a 64-byte array.
-- `T[]` is a pointer-and-length view. It does not own or allocate storage.
+- `T[]` is a pointer-and-length view; half-open `seq[start..end]` sub-slicing,
+  local/returned slices, and slices inside `struct` and tagged `union` values
+  are statically checked by lexical lifetime/escape analysis.
+- `struct` declarations support C LP64 layout, `const` fields, contextual and
+  typed compound literals, and prover-checked `invariant` clauses; tagged
+  `union` values require exhaustive payload `match`.
+- `defer` executes cleanup statements in LIFO order across every scope exit,
+  and `consume struct` / `consume` parameters enforce linear resource ownership
+  against leaks and double-close at compile time.
 - `T[count] values;` is a runtime-sized automatic owner: its call-free
   unsigned extent is proved, captured once, heap-backed today, and released on
   every scope exit without using a dynamic stack allocation.
@@ -117,9 +125,10 @@ Important rules:
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
   endian-independent bit extraction.
 
-Thirteen executable programs live in [examples](examples/README.md),
-including Base64, CRC-32, UTF-8 validation, wildcard matching, and a compact
-regular-expression matcher. A separate source demonstrates C/C++ exports.
+Fourteen executable programs live in [examples](examples/README.md),
+including Base64, CRC-32, UTF-8 validation, wildcard matching, a zero-copy TLV
+packet parser with linear session handles, and a compact regular-expression
+matcher. A separate source demonstrates C/C++ exports.
 Every executable is compiled, linked, and run; the foreign source is archived,
 included from generated C/C++ declarations, linked, and called by both host
 languages in the test suite.

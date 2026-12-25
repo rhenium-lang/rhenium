@@ -278,7 +278,15 @@ namespace Rhenium
 
 			struct Cleanup
 			{
+				enum class Kind : std::uint8_t
+				{
+					Free,
+					Defer,
+				};
+
+				Kind         kind               = Kind::Free;
 				LLVMValueRef pointer            = nullptr;
+				const Stmt*  defer_body         = nullptr;
 				std::size_t  declaration_offset = 0;
 			};
 
@@ -1520,7 +1528,9 @@ namespace Rhenium
 				LLVM().LLVMBuildUnreachable(m_builder.get());
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), success);
 
-				m_scopes.back().cleanups.push_back(Cleanup{pointer, statement.span.begin.offset});
+				m_scopes.back().cleanups.push_back(
+					Cleanup{Cleanup::Kind::Free, pointer, nullptr, statement.span.begin.offset}
+				);
 				Local local;
 				local.type     = type;
 				local.pointer  = pointer;
@@ -1535,17 +1545,29 @@ namespace Rhenium
 				LLVM().LLVMBuildCall2(m_builder.get(), m_free_type, m_free, &pointer, 1, "");
 			}
 
+			void EmitCleanup(const Cleanup& cleanup)
+			{
+				if (cleanup.kind == Cleanup::Kind::Free)
+					EmitFree(cleanup.pointer);
+				else if (cleanup.defer_body && !IsTerminated(m_builder.get()))
+					EmitStatement(*cleanup.defer_body);
+			}
+
 			void EmitCleanupsToDepth(std::size_t depth)
 			{
+				std::vector<Cleanup> pending;
 				for (std::size_t index = m_scopes.size(); index > depth; --index)
-					for (auto cleanup = m_scopes[index - 1].cleanups.rbegin();
-					     cleanup != m_scopes[index - 1].cleanups.rend();
-					     ++cleanup)
-						EmitFree(cleanup->pointer);
+				{
+					const auto& cleanups = m_scopes[index - 1].cleanups;
+					pending.insert(pending.end(), cleanups.rbegin(), cleanups.rend());
+				}
+				for (const Cleanup& cleanup: pending)
+					EmitCleanup(cleanup);
 			}
 
 			void EmitGotoCleanups(std::size_t target_offset)
 			{
+				std::vector<Cleanup> pending;
 				for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
 				{
 					const bool target_in_scope = scope->span.begin.offset <= target_offset
@@ -1553,8 +1575,10 @@ namespace Rhenium
 					for (auto cleanup = scope->cleanups.rbegin(); cleanup != scope->cleanups.rend();
 					     ++cleanup)
 						if (!target_in_scope || cleanup->declaration_offset > target_offset)
-							EmitFree(cleanup->pointer);
+							pending.push_back(*cleanup);
 				}
+				for (const Cleanup& cleanup: pending)
+					EmitCleanup(cleanup);
 			}
 
 			void EmitStatement(const Stmt& statement)
@@ -1742,6 +1766,17 @@ namespace Rhenium
 						if (statement.then_branch)
 							EmitStatement(*statement.then_branch);
 						--m_wrapping_depth;
+						break;
+					case Stmt::Kind::Defer:
+						if (!m_scopes.empty() && statement.then_branch)
+							m_scopes.back().cleanups.push_back(
+								Cleanup{
+									Cleanup::Kind::Defer,
+									nullptr,
+									statement.then_branch.get(),
+									statement.span.begin.offset,
+								}
+							);
 						break;
 				}
 			}
@@ -3495,11 +3530,17 @@ namespace Rhenium
 			void PushScope(SourceSpan span = {}) { m_scopes.push_back(Scope{span, {}, {}}); }
 			void PopScope()
 			{
-				if (!m_scopes.empty() && !IsTerminated(m_builder.get()))
-					for (auto cleanup = m_scopes.back().cleanups.rbegin();
-					     cleanup != m_scopes.back().cleanups.rend();
-					     ++cleanup)
-						EmitFree(cleanup->pointer);
+				if (m_scopes.empty())
+					return;
+				std::vector<Cleanup> pending;
+				if (!IsTerminated(m_builder.get()))
+				{
+					const auto& cleanups = m_scopes.back().cleanups;
+					pending.assign(cleanups.rbegin(), cleanups.rend());
+				}
+				m_scopes.back().cleanups.clear();
+				for (const Cleanup& cleanup: pending)
+					EmitCleanup(cleanup);
 				m_scopes.pop_back();
 			}
 

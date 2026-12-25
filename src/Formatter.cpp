@@ -30,6 +30,8 @@ namespace Rhenium
 				case TokenKind::KwConst:
 				case TokenKind::KwNoAlias:
 				case TokenKind::KwOut:
+				case TokenKind::KwConsume:
+				case TokenKind::KwDefer:
 				case TokenKind::KwRequires:
 				case TokenKind::KwInvariant:
 				case TokenKind::KwIf:
@@ -302,49 +304,61 @@ namespace Rhenium
 			std::vector<std::size_t> right;
 		};
 
-		void CollectExpressionInlineBraces(const Expr* expression, InlineBraces& braces)
+		void CollectExpressionInlineBraces(
+			std::string_view source,
+			const Expr*      expression,
+			InlineBraces&    braces
+		)
 		{
 			if (!expression)
 				return;
 			if (expression->kind == Expr::Kind::CompoundLiteral)
 			{
-				const std::size_t left_begin =
+				std::size_t left_begin =
 					expression->type_operand ? expression->type_operand->span.end.offset
 					                         : expression->span.begin.offset;
-				braces.left.push_back(left_begin);
+				while (left_begin < source.size() && source[left_begin] != '{'
+				       && left_begin < expression->span.end.offset)
+					++left_begin;
+				if (left_begin < source.size() && source[left_begin] == '{')
+					braces.left.push_back(left_begin);
 				if (expression->span.end.offset > 0)
 					braces.right.push_back(expression->span.end.offset - 1);
 			}
-			CollectExpressionInlineBraces(expression->first.get(), braces);
-			CollectExpressionInlineBraces(expression->second.get(), braces);
-			CollectExpressionInlineBraces(expression->third.get(), braces);
+			CollectExpressionInlineBraces(source, expression->first.get(), braces);
+			CollectExpressionInlineBraces(source, expression->second.get(), braces);
+			CollectExpressionInlineBraces(source, expression->third.get(), braces);
 			for (const auto& argument: expression->arguments)
-				CollectExpressionInlineBraces(argument.get(), braces);
+				CollectExpressionInlineBraces(source, argument.get(), braces);
 			for (const auto& item: expression->initializers)
-				CollectExpressionInlineBraces(item.value.get(), braces);
+				CollectExpressionInlineBraces(source, item.value.get(), braces);
 		}
 
-		void CollectStatementInlineBraces(const Stmt* statement, InlineBraces& braces)
+		void CollectStatementInlineBraces(
+			std::string_view source,
+			const Stmt*      statement,
+			InlineBraces&    braces
+		)
 		{
 			if (!statement)
 				return;
-			CollectExpressionInlineBraces(statement->array_extent.get(), braces);
-			CollectExpressionInlineBraces(statement->expression.get(), braces);
-			CollectExpressionInlineBraces(statement->condition.get(), braces);
-			CollectExpressionInlineBraces(statement->invariant.get(), braces);
+			CollectExpressionInlineBraces(source, statement->array_extent.get(), braces);
+			CollectExpressionInlineBraces(source, statement->expression.get(), braces);
+			CollectExpressionInlineBraces(source, statement->condition.get(), braces);
+			CollectExpressionInlineBraces(source, statement->invariant.get(), braces);
 			for (const auto& pattern: statement->patterns)
-				CollectExpressionInlineBraces(pattern.get(), braces);
+				CollectExpressionInlineBraces(source, pattern.get(), braces);
 			for (const auto& child: statement->statements)
-				CollectStatementInlineBraces(child.get(), braces);
+				CollectStatementInlineBraces(source, child.get(), braces);
 			for (const auto& arm: statement->arms)
-				CollectStatementInlineBraces(arm.get(), braces);
-			CollectStatementInlineBraces(statement->initializer.get(), braces);
-			CollectStatementInlineBraces(statement->iteration.get(), braces);
-			CollectStatementInlineBraces(statement->then_branch.get(), braces);
-			CollectStatementInlineBraces(statement->else_branch.get(), braces);
+				CollectStatementInlineBraces(source, arm.get(), braces);
+			CollectStatementInlineBraces(source, statement->initializer.get(), braces);
+			CollectStatementInlineBraces(source, statement->iteration.get(), braces);
+			CollectStatementInlineBraces(source, statement->then_branch.get(), braces);
+			CollectStatementInlineBraces(source, statement->else_branch.get(), braces);
 		}
 
-		InlineBraces CollectInlineBraces(const Module& module)
+		InlineBraces CollectInlineBraces(std::string_view source, const Module& module)
 		{
 			InlineBraces braces;
 			for (const auto& declaration: module.declarations)
@@ -352,14 +366,14 @@ namespace Rhenium
 				if (declaration->function)
 				{
 					for (const auto& contract: declaration->function->contracts)
-						CollectExpressionInlineBraces(contract.get(), braces);
-					CollectStatementInlineBraces(declaration->function->body.get(), braces);
+						CollectExpressionInlineBraces(source, contract.get(), braces);
+					CollectStatementInlineBraces(source, declaration->function->body.get(), braces);
 				}
 				if (declaration->global)
-					CollectExpressionInlineBraces(declaration->global->value.get(), braces);
+					CollectExpressionInlineBraces(source, declaration->global->value.get(), braces);
 				if (declaration->structure)
 					for (const auto& invariant: declaration->structure->invariants)
-						CollectExpressionInlineBraces(invariant.get(), braces);
+						CollectExpressionInlineBraces(source, invariant.get(), braces);
 			}
 			std::sort(braces.left.begin(), braces.left.end());
 			std::sort(braces.right.begin(), braces.right.end());
@@ -533,7 +547,7 @@ namespace Rhenium
 		Lexer                          lexer(source);
 		const std::vector<SourceSpan>  type_spans           = MergeTypeSpans(CollectTypeSpans(module));
 		const std::vector<std::size_t> label_colons         = CollectLabelColons(module);
-		const InlineBraces             inline_braces        = CollectInlineBraces(module);
+		const InlineBraces             inline_braces        = CollectInlineBraces(source, module);
 		std::vector<bool>              brace_is_inline;
 		std::size_t                    type_span_cursor     = 0;
 		TokenKind                      previous             = TokenKind::End;
@@ -607,18 +621,11 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::LeftBrace)
 			{
-				const bool is_inline =
-					!inline_braces.left.empty()
-					&& (std::binary_search(
-							inline_braces.left.begin(),
-							inline_braces.left.end(),
-							token.span.begin.offset
-						)
-					    || previous == TokenKind::Equal || previous == TokenKind::KwReturn
-					    || previous == TokenKind::Comma || previous == TokenKind::LeftParen
-					    || previous == TokenKind::Question || previous == TokenKind::Colon
-					    || (previous == TokenKind::LeftBrace && previous_inline_brace)
-					    || previous_in_type);
+				const bool is_inline = std::binary_search(
+					inline_braces.left.begin(),
+					inline_braces.left.end(),
+					token.span.begin.offset
+				);
 				if (is_inline)
 				{
 					if (previous == TokenKind::KwReturn

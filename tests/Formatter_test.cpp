@@ -407,4 +407,28 @@ u32 f(Res r){match(r){.empty=>{return 0;}.ok(v)=>{return v;}}}
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsConsumeStructsParametersAndDeferStatementsIdempotently)
+	{
+		const std::string source = R"rhn(
+enum Mode: u8 { fast, safe, }
+consume struct Handle{u32 fd;}
+void close_h(consume Handle h){}
+void run(){Handle h={.fd=1};defer close_h(h);defer{u32 x=h.fd;}}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(
+			formatted.find("enum Mode: u8 {\n    fast, safe,\n}\n\nconsume struct Handle"),
+			std::string::npos
+		);
+		EXPECT_NE(formatted.find("consume struct Handle {\n    u32 fd;\n}"), std::string::npos);
+		EXPECT_NE(formatted.find("void close_h(consume Handle h) {"), std::string::npos);
+		EXPECT_NE(formatted.find("defer close_h(h);"), std::string::npos);
+		EXPECT_NE(formatted.find("defer {\n        u32 x = h.fd;\n    }"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

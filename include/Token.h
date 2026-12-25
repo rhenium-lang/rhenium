@@ -26,6 +26,8 @@ namespace Rhenium
 		KwConst,
 		KwNoAlias,
 		KwOut,
+		KwConsume,
+		KwDefer,
 		KwRequires,
 		KwInvariant,
 		KwIf,

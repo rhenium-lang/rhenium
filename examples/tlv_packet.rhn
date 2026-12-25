@@ -1,0 +1,170 @@
+module examples.tlv_packet;
+enum FrameKind: u8 {
+    header, data, checksum,
+}
+
+struct FrameHeader {
+    const u8 version;
+    FrameKind kind;
+    u16 length;
+    invariant version == 1;
+}
+
+struct Frame {
+    FrameHeader header;
+    const u8[] payload;
+}
+
+union ParseResult {
+    void truncated;
+    void bad_version;
+    void bad_kind;
+    Frame ok;
+}
+
+consume struct ParseSession {
+    u32 session_id;
+    u32 frames_seen;
+    invariant session_id > 0;
+}
+
+union OpenSession {
+    void invalid_id;
+    ParseSession ok;
+}
+
+OpenSession open_session(u32 id) {
+    if (id == 0) {
+        return .invalid_id;
+    }
+    return OpenSession.ok({ .session_id = id, .frames_seen = 0 });
+}
+
+void close_session(consume ParseSession session, out u32 final_count) {
+    final_count = session.frames_seen;
+}
+
+u32 session_seed(ParseSession session) {
+    return session.session_id - 1;
+}
+
+u16 read_u16_be(const u8[] bytes)
+requires bytes.len >= 2
+{
+    return (u16(bytes[0]) << 8) | u16(bytes[1]);
+}
+
+ParseResult parse_next(const u8[] stream, out const u8[] rest) {
+    if (stream.len < 4) {
+        rest = stream;
+        return .truncated;
+    }
+    const u8 version = stream[0];
+    if (version != 1) {
+        rest = stream;
+        return .bad_version;
+    }
+    FrameKind kind = .header;
+    match stream[1] {
+        0 => {
+            kind = .header;
+        }
+        1 => {
+            kind = .data;
+        }
+        2 => {
+            kind = .checksum;
+        }
+        _ => {
+            rest = stream;
+            return .bad_kind;
+        }
+    }
+    const u16 payload_len = read_u16_be(stream[2 .. 4]);
+    const usize total = 4 + usize(payload_len);
+    if (stream.len < total) {
+        rest = stream;
+        return .truncated;
+    }
+    rest = stream[total .. stream.len];
+    FrameHeader header = { .version = version, .kind = kind, .length = payload_len };
+    Frame frame = { .header = header, .payload = stream[4 .. total] };
+    return ParseResult.ok(frame);
+}
+
+u32 process_stream(const u8[] packet, u32 session_id, out u32 decoded_frames) {
+    decoded_frames = 0;
+    OpenSession opened = open_session(session_id);
+    match opened {
+        .invalid_id => {
+            return 0;
+        }
+        .ok(session) => {
+            defer close_session(session, decoded_frames);
+            const u8[] cur = packet;
+            u32 checksum = session_seed(session);
+            while (cur.len > 0) {
+                const u8[] next = cur;
+                ParseResult step = parse_next(cur, next);
+                match step {
+                    .truncated => {
+                        return 0;
+                    }
+                    .bad_version => {
+                        return 0;
+                    }
+                    .bad_kind => {
+                        return 0;
+                    }
+                    .ok(frame) => {
+                        if (session.frames_seen < u32.max) {
+                            session.frames_seen++;
+                        }
+                        if (frame.header.kind == .data) {
+                            for (u8 byte in frame.payload) {
+                                wrapping {
+                                    checksum = checksum * 31 + u32(byte);
+                                }
+                            }
+                        } else if (frame.header.kind == .checksum && frame.payload.len >= 2) {
+                            const u32 expected = u32(read_u16_be(frame.payload[0 .. 2]));
+                            if (checksum & 0xffff != expected) {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                cur = next;
+            }
+            return checksum;
+        }
+    }
+}
+
+i32 main() {
+    // Frame 1: header (v=1, kind=0, len=1, payload={7})
+    // Frame 2: data   (v=1, kind=1, len=3, payload={'a'=97, 'b'=98, 'c'=99})
+    //   seed = 1 - 1 = 0 -> ((0*31 + 97)*31 + 98)*31 + 99 = 96354 = 0x17862 -> low16 = 0x7862
+    // Frame 3: checksum (v=1, kind=2, len=2, payload={0x78, 0x62})
+    const u8[18] packet = { 1, 0, 0, 1, 7, 1, 1, 0, 3, 97, 98, 99, 1, 2, 0, 2, 0x78, 0x62 };
+    u32 frames = 0;
+    const u32 checksum = process_stream(packet, 1, frames);
+    if (checksum != 96354 || frames != 3) {
+        return 1;
+    }
+    // Invalid session id must fail cleanly via tagged union without leaking handles.
+    u32 empty_frames = 99;
+    if (process_stream(packet, 0, empty_frames) != 0 || empty_frames != 0) {
+        return 2;
+    }
+    // Truncated packet must still trigger defer close_session on early return.
+    u32 partial_frames = 0;
+    if (process_stream(packet[0 .. 14], 1, partial_frames) != 0 || partial_frames != 2) {
+        return 3;
+    }
+    usize[2] header_layout = { sizeof(FrameHeader), alignof(FrameHeader) };
+    if (header_layout[0] != 4 || header_layout[1] != 2) {
+        return 4;
+    }
+    return 0;
+}

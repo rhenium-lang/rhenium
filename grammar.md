@@ -13,7 +13,7 @@ declaration     ::= function-decl | enum-decl | struct-decl | union-decl | globa
 
 global-decl     ::= "const" type IDENT "=" expression ";" ;
 
-struct-decl     ::= "struct" IDENT "{"
+struct-decl     ::= "consume"? "struct" IDENT "{"
                     (struct-field | struct-invariant)*
                     "}" ";"? ;
 struct-field    ::= "const"? type IDENT ";" ;
@@ -34,7 +34,7 @@ function-modifier ::= export-modifier | "inline" | "extern" ;
 export-modifier ::= "export" ("c" ("++")?)? ;
 parameters      ::= "(" (parameter ("," parameter)* ","?)? ")" ;
 parameter       ::= parameter-qualifier* type IDENT ;
-parameter-qualifier ::= "noalias" | "out" ;
+parameter-qualifier ::= "noalias" | "out" | "consume" ;
 requires-clause ::= "requires" expression ";"? ;
 
 type            ::= "const"? IDENT type-suffix* ;
@@ -56,6 +56,7 @@ statement       ::= block
                   | "continue" ";"
                   | goto-stmt
                   | wrapping-stmt
+                  | defer-stmt
                   | label-stmt ;
 
 variable-decl   ::= local-type IDENT ("=" expression)? ";" ;
@@ -85,6 +86,7 @@ match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;
 goto-stmt       ::= "goto" IDENT ";" ;
 wrapping-stmt   ::= "wrapping" block ;
+defer-stmt      ::= "defer" (block | statement) ;
 label-stmt      ::= IDENT ":" ;
 
 expression      ::= conditional ;
@@ -175,3 +177,11 @@ and slices, preserving element `const`-ness and proving `start <= end <= seq.len
 Local slices, `out T[]` parameters, slice returns, and slices inside `struct`
 and `union` values are statically checked by lexical lifetime/escape analysis
 so no view can outlive its backing array.
+
+`defer` registers a statement or block to execute in LIFO order on every exit
+from the enclosing lexical scope (fallthrough, `return` after evaluating the
+return expression, `break`, `continue`, and outward/backward `goto`), and is
+fully proof-checked on every exit edge. `consume struct` declares a linear
+resource handle that cannot be leaked, discarded, or double-consumed; passing
+it to a `consume` parameter (directly or via `defer`), returning it, or moving
+it into a tagged `union` transfers ownership statically at compile time.

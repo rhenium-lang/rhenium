@@ -56,9 +56,9 @@ familiar to C programmers while keeping the type separate from the declared
 name. Prefix memory types and name-before-type
 declarations are rejected rather than maintained as alternate spellings.
 
-Top-level declarations are functions, enums, and compile-time constants. There
-is no `struct` or class declaration, inheritance, metaclass, or runtime type
-object.
+Top-level declarations are functions, structs (`struct` and linear `consume struct`),
+tagged unions (`union`), enums, and compile-time constants. There is no
+inheritance, metaclass, or runtime type object.
 
 Built-in type spellings are reserved at top level. A function, enum, or global
 therefore cannot shadow `bool`, `void`, an integer type such as `u32`, or a
@@ -393,11 +393,11 @@ Rhenium does not enforce Rust-style exclusive borrowing. Local view escape
 analysis is deliberately narrow; constructs it cannot establish are rejected,
 never silently treated as proved.
 
-The current proved subset therefore permits slices as parameters and
-array-to-slice call views. It rejects local slice bindings, by-value array
-parameters, and array or slice return types. Their ABI lowering and the proof
-that every resulting view outlives its use will be enabled together rather
-than exposed as partially working syntax.
+Local slices, `out T[]` parameters, slice returns, sub-slicing (`seq[start..end]`),
+and slices inside `struct` and tagged `union` values are checked by lexical
+lifetime/escape analysis so no view can outlive its backing array. By-value
+array parameters and returns remain outside the native ABI; pass or return a
+slice or struct instead.
 
 ## 6. Aliasing and parameter direction
 
@@ -792,30 +792,34 @@ bounds check or emit an unchecked GEP.
 
 Implemented and tested end to end:
 
-- module, global constant, enum, function, extern, C-export, and Itanium
-  C++-export declarations;
-- exact-width integers through `u65535`/`i65535`, `usize`, `isize`, and bool;
-- fixed and runtime-sized automatic arrays, slices, pointer syntax, `noalias`,
-  and scalar `out` parameters;
-- local mutable and `const` declarations, all augmented assignments,
+- module, global constant, `struct` (with `const` fields and checked
+  `invariant`s), linear `consume struct`, tagged `union`, enum, function,
+  extern, C-export, and Itanium C++-export declarations;
+- exact-width integers through `u65535`/`i65535`, `usize`, `isize`, signed
+  `.min`/`.max` constants, and bool;
+- fixed and runtime-sized automatic arrays, local/returned/aggregate slices,
+  half-open sub-slices (`seq[start..end]`) with lexical lifetime/escape proofs,
+  pointer syntax, `noalias`, `out`, and linear `consume` parameters;
+- local mutable and `const` declarations, contextual and typed compound
+  literals (`{ .x = 1 }` / `Point{ ... }`), all augmented assignments,
   statement-only `++`/`--`, `sizeof`/`alignof`, expressions and calls;
-- `if`, `while`, C-style `for`, range-`for`, exhaustive `match`, `break`, `continue`,
+- `if`, `while`, C-style `for`, range-`for`, exhaustive value and tagged-union
+  payload `match`, `defer` (LIFO scope cleanup), `break`, `continue`,
   function-local `goto`/labels, lexical `wrapping` blocks, and return;
-- caller-checked `requires`, branch and short-circuit facts, inferred
-  affine/bit/congruence loop relations, explicit additional loop invariants,
-  and mandatory proof diagnostics;
-- `.len`, enum shorthand, `bits[A..B]`, and compile-time `lut` arrays;
+- caller-checked `requires`, struct `invariant`s, branch and short-circuit facts,
+  inferred affine/bit/congruence loop relations, explicit additional loop
+  invariants, and mandatory proof diagnostics;
+- `.len`, enum/union shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
-- LLVM IR verification, object emission, native linking, formatter, and LSP
-  diagnostics, formatting, document symbols, hover, same-file navigation,
-  rename, and completion.
+- LLVM IR verification, `-O2` optimization pipeline, object emission, native
+  linking, formatter, and LSP diagnostics, formatting, document symbols, hover,
+  same-file navigation, rename, and completion.
 
-The accepted grammar intentionally excludes structs, imports, and an unsafe
-raw-pointer boundary. Local slices, aggregate parameters/results, and raw
-pointer operations are rejected because their lifetime, ABI, or provenance
-proofs are not implemented. The prover also rejects obligations outside its
-documented interval/affine/bit/congruence domain instead of emitting unchecked
-code.
+The accepted grammar intentionally excludes imports and an unsafe raw-pointer
+boundary. By-value array parameters/results and raw pointer operations are
+rejected because their ABI or provenance proofs are not yet implemented. The
+prover also rejects obligations outside its documented
+interval/affine/bit/congruence domain instead of emitting unchecked code.
 
 A target-aware, Clang-backed C API import system is documented as a deferred
 design in [c-interop.md](c-interop.md). It is not accepted source syntax and is

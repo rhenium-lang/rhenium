@@ -1259,4 +1259,190 @@ const u8[] bad_box(Box b) {
 			)
 		);
 	}
+
+	TEST(RheniumTypeChecker, ValidatesDeferAndLinearConsumeHandleRules)
+	{
+		Checked valid = TypeCheck(R"rhn(
+consume struct Handle {
+    u32 fd;
+    invariant fd > 0;
+}
+
+union OpenResult {
+    void failed;
+    Handle ok;
+}
+
+OpenResult open_handle(u32 fd) {
+    if (fd == 0) {
+        return .failed;
+    }
+    return OpenResult.ok({ .fd = fd });
+}
+
+void close_handle(consume Handle h) {
+}
+
+u32 peek_fd(Handle h) {
+    return h.fd;
+}
+
+Handle transfer(consume Handle h) {
+    return h;
+}
+
+u32 ok_workflow(u32 fd, bool early) {
+    OpenResult res = open_handle(fd);
+    match res {
+        .failed => { return 0; }
+        .ok(h) => {
+            defer close_handle(h);
+            const u32 id = peek_fd(h);
+            if (early) {
+                return id;
+            }
+            return id + h.fd;
+        }
+    }
+}
+
+u32 ok_move_and_reinit(u32 fd) {
+    Handle a = { .fd = fd };
+    Handle b = transfer(a);
+    close_handle(b);
+    b = { .fd = fd };
+    close_handle(b);
+    return fd;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(valid.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(valid.model.diagnostics));
+
+		Checked leak_exit = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void bad() {
+    Handle h = { .fd = 1 };
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(leak_exit, "was not consumed before scope exit"));
+
+		Checked leak_return = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+u32 bad(bool early) {
+    Handle h = { .fd = 1 };
+    if (early) {
+        return 0;
+    }
+    close_h(h);
+    return 1;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(leak_return, "must be consumed before returning"));
+
+		Checked double_consume = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+void bad() {
+    Handle h = { .fd = 1 };
+    close_h(h);
+    close_h(h);
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(double_consume, "use of consumed linear variable `h`"));
+
+		Checked defer_double_consume = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+void bad() {
+    Handle h = { .fd = 1 };
+    defer close_h(h);
+    close_h(h);
+}
+)rhn");
+		EXPECT_TRUE(
+			HasMessage(defer_double_consume, "already scheduled for consumption by `defer`")
+		);
+
+		Checked discard_and_overwrite = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+Handle make() { return { .fd = 1 }; }
+void close_h(consume Handle h) {}
+void bad() {
+    make();
+    Handle h = make();
+    h = make();
+    close_h(h);
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(discard_and_overwrite, "cannot be discarded"));
+		EXPECT_TRUE(HasMessage(discard_and_overwrite, "cannot overwrite unconsumed linear variable"));
+
+		Checked branch_and_borrow = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+void steal(Handle h) {
+    close_h(h);
+}
+void branch_mismatch(bool c) {
+    Handle h = { .fd = 1 };
+    if (c) {
+        close_h(h);
+    }
+}
+void loop_consume(bool c) {
+    Handle h = { .fd = 1 };
+    while (c) {
+        close_h(h);
+    }
+    close_h(h);
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(branch_and_borrow, "cannot consume borrowed linear parameter"));
+		EXPECT_TRUE(
+			HasMessage(branch_and_borrow, "is consumed on one branch of `if` but not the other")
+		);
+		EXPECT_TRUE(
+			HasMessage(branch_and_borrow, "cannot change consumption state across loop iterations")
+		);
+
+		Checked wildcard_union = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+union Res { void none; Handle ok; }
+void bad_payload(Res r) {
+    match r {
+        .none => {}
+        .ok(_) => {}
+    }
+}
+void bad_wild(consume Res r) {
+    match r {
+        .none => {}
+        _ => {}
+    }
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(wildcard_union, "cannot discard linear payload"));
+		EXPECT_TRUE(HasMessage(wildcard_union, "wildcard `_` arm cannot discard linear variant"));
+
+		Checked bad_defer_and_types = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+struct Wrapper { Handle h; }
+const Handle k_bad = { .fd = 1 };
+void bad_qual(consume u32 x, out Handle h) {}
+void bad_defer() {
+    u32 x = 0;
+    defer return;
+    defer defer x++;
+    Handle[2] arr;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "cannot have linear `consume` type"));
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "global constants cannot have linear"));
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "`consume` parameter qualifier requires"));
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "`out` parameters cannot have linear"));
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "`return` is not allowed inside `defer`"));
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "nested `defer` statements are not allowed"));
+		EXPECT_TRUE(HasMessage(bad_defer_and_types, "arrays cannot hold linear `consume` types"));
+	}
 }  // namespace

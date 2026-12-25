@@ -43,7 +43,7 @@ namespace Rhenium
 
 		std::unique_ptr<Decl> ParseDeclaration();
 		std::unique_ptr<Decl> ParseEnumDeclaration();
-		std::unique_ptr<Decl> ParseStructDeclaration();
+		std::unique_ptr<Decl> ParseStructDeclaration(bool is_consume, SourceSpan begin);
 		std::unique_ptr<Decl> ParseUnionDeclaration();
 		std::unique_ptr<Decl> ParseGlobalDeclaration(SourceSpan begin, TypeSyntax type, Token name);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
@@ -71,6 +71,7 @@ namespace Rhenium
 		std::unique_ptr<Stmt> ParseReturnStatement();
 		std::unique_ptr<Stmt> ParseGotoStatement();
 		std::unique_ptr<Stmt> ParseWrappingStatement();
+		std::unique_ptr<Stmt> ParseDeferStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentClause(bool allow_label);
 		bool                  IsVariableDeclarationStart() const;

@@ -31,6 +31,7 @@ conversion rather than repeating surrounding integer context.
 | `n_choose_k.rhn` | complementary affine bounds, C-style loops, runtime-sized arrays, and compile-time Pascal-envelope overflow proof | 0 |
 | `gregorian_to_julian_day.rhn` | a contract-validated proleptic Gregorian date, widened calendar arithmetic, and no proof-only control flow | 0 |
 | `floating_point.rhn` | all four IEEE widths, exact-width literals, arithmetic, NaN/infinity comparison, and explicit integer conversion | 0 |
+| `tlv_packet.rhn` | zero-copy TLV parser using `struct` invariants, tagged `union` payload `match`, half-open sub-slices, `defer`, and linear `consume` session handles | 0 |
 
 `foreign_exports.rhn` is a library rather than an executable. It demonstrates
 explicit C and C++ exports, a flattened slice parameter, a C++ enum, and module

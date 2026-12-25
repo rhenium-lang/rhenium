@@ -681,6 +681,12 @@ namespace Rhenium
 							reason = "struct `" + type.name + "` has no valid layout";
 							return false;
 						}
+						if (found->second.is_consume)
+						{
+							reason = "linear `consume` struct `" + type.name
+							       + "` has no supported foreign ABI representation";
+							return false;
+						}
 						for (const StructFieldSymbol& field: found->second.fields)
 						{
 							if (!IsForeignIdentifier(field.name))

@@ -102,6 +102,7 @@ namespace Rhenium
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
 				case TokenKind::KwEnum:
+				case TokenKind::KwConsume:
 				case TokenKind::KwStruct:
 				case TokenKind::KwUnion:
 				case TokenKind::KwConst:
@@ -207,11 +208,23 @@ namespace Rhenium
 				Error(Previous(), "function modifiers cannot be applied to an enum");
 			return ParseEnumDeclaration();
 		}
+		if (Match(TokenKind::KwConsume))
+		{
+			const SourceSpan consume_begin = Previous().span;
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+				Error(Previous(), "function modifiers cannot be applied to a struct");
+			if (!Match(TokenKind::KwStruct))
+			{
+				Error(Current(), "expected `struct` after `consume`");
+				return nullptr;
+			}
+			return ParseStructDeclaration(true, consume_begin);
+		}
 		if (Match(TokenKind::KwStruct))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
 				Error(Previous(), "function modifiers cannot be applied to a struct");
-			return ParseStructDeclaration();
+			return ParseStructDeclaration(false, Previous().span);
 		}
 		if (Match(TokenKind::KwUnion))
 		{
@@ -312,10 +325,10 @@ namespace Rhenium
 		return declaration;
 	}
 
-	std::unique_ptr<Decl> Parser::ParseStructDeclaration()
+	std::unique_ptr<Decl> Parser::ParseStructDeclaration(bool is_consume, SourceSpan begin)
 	{
-		const SourceSpan     begin     = Previous().span;
 		auto                 structure = std::make_unique<StructDecl>();
+		structure->is_consume          = is_consume;
 		std::optional<Token> name      = Expect(TokenKind::Identifier, "expected struct name");
 		structure->name                = name ? name->text : "<error>";
 		structure->name_span           = name ? name->span : Current().span;
@@ -590,6 +603,11 @@ namespace Rhenium
 				parameter.out      = true;
 				consumed_qualifier = true;
 			}
+			else if (Match(TokenKind::KwConsume))
+			{
+				parameter.is_consume = true;
+				consumed_qualifier   = true;
+			}
 		}
 		while (consumed_qualifier);
 
@@ -700,6 +718,8 @@ namespace Rhenium
 			return ParseGotoStatement();
 		if (Match(TokenKind::KwWrapping))
 			return ParseWrappingStatement();
+		if (Match(TokenKind::KwDefer))
+			return ParseDeferStatement();
 		if (Match(TokenKind::KwBreak))
 		{
 			auto statement           = std::make_unique<Stmt>(Stmt::Kind::Break);
@@ -969,6 +989,16 @@ namespace Rhenium
 		auto             result = std::make_unique<Stmt>(Stmt::Kind::Wrapping);
 		result->then_branch     = ParseBlock();
 		result->span            = SourceSpan::Join(begin, result->then_branch->span);
+		return result;
+	}
+
+	std::unique_ptr<Stmt> Parser::ParseDeferStatement()
+	{
+		const SourceSpan begin  = Previous().span;
+		auto             result = std::make_unique<Stmt>(Stmt::Kind::Defer);
+		result->then_branch     = Check(TokenKind::LeftBrace) ? ParseBlock() : ParseStatement();
+		result->span =
+			SourceSpan::Join(begin, result->then_branch ? result->then_branch->span : begin);
 		return result;
 	}
 

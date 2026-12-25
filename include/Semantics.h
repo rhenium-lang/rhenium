@@ -108,9 +108,10 @@ namespace Rhenium
 	{
 		std::string name;
 		Type        type;
-		const void* symbol  = nullptr;
-		bool        noalias = false;
-		bool        out     = false;
+		const void* symbol     = nullptr;
+		bool        noalias    = false;
+		bool        out        = false;
+		bool        is_consume = false;
 	};
 
 	struct FunctionSymbol
@@ -169,6 +170,7 @@ namespace Rhenium
 		bool                                          layout_valid        = false;
 		bool                                          has_invariants      = false;
 		bool                                          contains_invariants = false;
+		bool                                          is_consume          = false;
 	};
 
 	struct UnionVariantSymbol
@@ -193,6 +195,7 @@ namespace Rhenium
 		std::uint64_t                                 align               = 1;
 		bool                                          layout_valid        = false;
 		bool                                          contains_invariants = false;
+		bool                                          contains_consume    = false;
 	};
 
 	struct UnionMatchArmInfo
@@ -248,6 +251,25 @@ namespace Rhenium
 			bool          is_return   = false;
 		};
 
+		enum class LinearState : std::uint8_t
+		{
+			Live,
+			Deferred,
+			Consumed,
+			Borrowed,
+			SinkParam,
+		};
+
+		struct LinearBinding
+		{
+			std::string   name;
+			Type          type;
+			SourceSpan    span;
+			std::uint32_t decl_scope  = 0;
+			std::uint32_t defer_scope = 0;
+			LinearState   state       = LinearState::Live;
+		};
+
 		Type           ResolveType(const TypeSyntax& syntax);
 		Type           ResolveLocalType(const Stmt& statement);
 		void           DeclareTopLevel(const Module& module);
@@ -267,6 +289,27 @@ namespace Rhenium
 		void           CheckStructInvariants(const Module& module);
 		bool           TypeContainsInvariants(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
+		bool           TypeContainsConsume(const Type& type) const;
+		void           RegisterLinearBinding(
+			const void*       symbol,
+			std::string       name,
+			Type              type,
+			SourceSpan        span,
+			std::uint32_t     decl_scope,
+			LinearState       initial_state
+		);
+		void           ConsumeLinearExpr(const Expr& expression);
+		void           CheckLinearExitScope(
+			std::uint32_t     scope_depth,
+			const SourceSpan& span,
+			const char*       context
+		);
+		void           CheckLinearReturn(const SourceSpan& span);
+		void           CheckLinearLoopExit(
+			std::uint32_t     loop_scope_depth,
+			const SourceSpan& span,
+			const char*       keyword
+		);
 		std::uint32_t  CurrentScopeDepth() const;
 		void           CollectExprLifetimeSources(
 			const Expr&               expression,
@@ -329,12 +372,22 @@ namespace Rhenium
 		std::unordered_map<const void*, std::uint32_t>         m_var_decl_scope;
 		std::unordered_map<const void*, std::uint32_t>         m_var_lifetime;
 		std::vector<LifetimeEdge>                              m_lifetime_edges;
+		std::unordered_map<const void*, LinearBinding>         m_linear_states;
+		std::vector<std::uint32_t>                             m_loop_scope_depths;
+		std::vector<std::unordered_map<const void*, LinearBinding>> m_loop_entry_states;
+		std::vector<std::vector<std::unordered_map<const void*, LinearBinding>>>
+		                                                       m_loop_break_states;
 		std::vector<const Stmt*>                               m_labels;
 		std::vector<const Stmt*>                               m_gotos;
 		const FunctionSymbol*                                  m_current_function = nullptr;
 		std::uint32_t                                          m_loop_depth       = 0;
 		std::uint32_t                                          m_wrapping_depth   = 0;
 		std::uint32_t                                          m_contract_depth   = 0;
+		std::uint32_t                                          m_defer_depth      = 0;
+		std::uint32_t                                          m_defer_scope_depth = 0;
+		std::uint32_t                                          m_defer_loop_depth  = 0;
+		bool                                                   m_linear_terminated = false;
+		bool                                                   m_checking_assignment_lhs = false;
 	};
 
 	class Prover

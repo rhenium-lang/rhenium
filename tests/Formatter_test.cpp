@@ -372,4 +372,23 @@ export c++ usize demo(usize n){u32 x=0;for(usize i=0;i<n;i++){x++;x--;}return si
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsStructsAndInlineCompoundLiteralsIdempotently)
+	{
+		const std::string source = R"rhn(
+struct Point{const i32 x;i32 y;invariant x>=0;}
+Point make(){Point p={.x=1,.y=2};u8[3] arr=u8[3]{1,2,3};return Point{.x=p.x,.y=i32(arr[0])};}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("struct Point {\n    const i32 x;\n    i32 y;\n    invariant x >= 0;\n}"), std::string::npos);
+		EXPECT_NE(formatted.find("Point p = { .x = 1, .y = 2 };"), std::string::npos);
+		EXPECT_NE(formatted.find("u8[3] arr = u8[3]{ 1, 2, 3 };"), std::string::npos);
+		EXPECT_NE(formatted.find("return Point{ .x = p.x, .y = i32(arr[0]) };"), std::string::npos);
+
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

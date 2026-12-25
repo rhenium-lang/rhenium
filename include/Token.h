@@ -21,6 +21,7 @@ namespace Rhenium
 		KwInline,
 		KwExtern,
 		KwEnum,
+		KwStruct,
 		KwConst,
 		KwNoAlias,
 		KwOut,

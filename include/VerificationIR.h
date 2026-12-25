@@ -70,6 +70,7 @@ namespace Rhenium
 		Slice,
 		Pointer,
 		Enum,
+		Struct,
 	};
 
 	struct VerificationType
@@ -78,6 +79,7 @@ namespace Rhenium
 		VerificationTypeId   element;
 		VerificationStringId name;
 		std::uint64_t         array_length = 0;
+		std::uint64_t         byte_size    = 0;
 		std::uint32_t         bit_width    = 0;
 		bool                  is_signed    = false;
 		bool                  is_const     = false;
@@ -85,8 +87,9 @@ namespace Rhenium
 		bool operator==(const VerificationType& other) const
 		{
 			return kind == other.kind && element == other.element && name == other.name
-			    && array_length == other.array_length && bit_width == other.bit_width
-			    && is_signed == other.is_signed && is_const == other.is_const;
+			    && array_length == other.array_length && byte_size == other.byte_size
+			    && bit_width == other.bit_width && is_signed == other.is_signed
+			    && is_const == other.is_const;
 		}
 	};
 
@@ -142,8 +145,10 @@ namespace Rhenium
 		VerificationTypeId    type;
 		RegionId              region;
 		OriginId              origin;
-		VerificationPlaceKind kind       = VerificationPlaceKind::Scalar;
-		bool                  is_mutable = false;
+		PlaceId               parent;
+		std::uint32_t         field_index = std::numeric_limits<std::uint32_t>::max();
+		VerificationPlaceKind kind        = VerificationPlaceKind::Scalar;
+		bool                  is_mutable  = false;
 	};
 
 	enum class VerificationRegionKind : std::uint8_t
@@ -244,6 +249,8 @@ namespace Rhenium
 		RangeHasNext,
 		RangeElement,
 		LookupTable,
+		ConstructAggregate,
+		StructInvariant,
 		Discard,
 	};
 
@@ -254,6 +261,7 @@ namespace Rhenium
 		Entry,
 		BackEdge,
 		ContinueEdge,
+		StructCheck,
 	};
 
 	struct VerificationValue

@@ -1021,4 +1021,104 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesLinksAndRunsStructsInvariantsAndCompoundLiterals)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass3b_structs.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+struct Date {
+    const u16 year;
+    u8 month;
+    u8 day;
+    invariant month >= 1 && month <= 12;
+    invariant day >= 1 && day <= 31;
+}
+
+struct Span {
+    Date start;
+    Date end;
+}
+
+const Date k_epoch = { .year = 1970, .month = 1, .day = 1 };
+const u32[3] k_weights = { 10, 20, 30 };
+
+u8 remaining_months(Date d) {
+    return 12 - d.month;
+}
+
+Date make_date(u16 y, u8 m, u8 d)
+requires m >= 1 && m <= 12
+requires d >= 1 && d <= 31
+{
+    return { .year = y, .month = m, .day = d };
+}
+
+void bump_month(out Date target) {
+    target = { .year = 2026, .month = 11, .day = 25 };
+}
+
+u32 sum_slice(const u32[] vals)
+requires vals.len <= 10
+{
+    u32 acc = 0;
+    for (usize i = 0; i < vals.len; i++)
+    invariant acc <= 1000
+    {
+        const u32 v = vals[i];
+        if (v <= 100 && acc <= 900) {
+            acc += v;
+        }
+    }
+    return acc;
+}
+
+i32 main() {
+    Date d = make_date(2026, 4, 10);
+    if (remaining_months(d) != 8) {
+        return 1;
+    }
+    d.month = 10;
+    if (remaining_months(d) != 2) {
+        return 2;
+    }
+    Span s = {
+        .start = k_epoch,
+        .end = Date{ .year = 2026, .month = 12, .day = 31 },
+    };
+    if (s.start.year != 1970 || s.end.month != 12) {
+        return 3;
+    }
+    bump_month(d);
+    if (d.month != 11 || d.day != 25) {
+        return 4;
+    }
+    Date[2] list = { k_epoch, d };
+    if (list[0].year != 1970 || list[1].month != 11) {
+        return 5;
+    }
+    u64 total = u64(sum_slice(u32[3]{ 5, 15, 25 })) + u64(sum_slice(k_weights));
+    if (total != 105) {
+        return 6;
+    }
+    usize[3] layout = { sizeof(Date), alignof(Date), sizeof(Span) };
+    if (layout[0] != 4 || layout[1] != 2 || layout[2] != 8) {
+        return 7;
+    }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

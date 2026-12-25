@@ -534,4 +534,55 @@ usize demo(usize n) {
 		Parsed subexpr_inc = Parse("u32 bad(u32 x) { return x++; }");
 		EXPECT_TRUE(HasErrors(subexpr_inc.result.diagnostics));
 	}
+
+	TEST(RheniumParser, ParsesStructsCompoundLiteralsAndDisambiguatesControlFlowBraces)
+	{
+		Parsed parsed = Parse(R"rhn(
+struct Date {
+    const u16 year;
+    u8 month;
+    u8 day;
+    invariant month >= 1 && month <= 12;
+    invariant day >= 1 && day <= 31;
+};
+
+Date make_date(bool flag)
+requires flag
+{
+    Date d = { .year = 2026, .month = 5, .day = 15 };
+    u8[3] arr = u8[3]{ 1, 2, 3 };
+    if flag {
+        return Date{ .year = 2026, .month = 6, .day = 1 };
+    }
+    while flag {
+        break;
+    }
+    return { 2026, 1, 1 };
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		ASSERT_EQ(parsed.result.module->declarations.size(), 2u);
+		const Decl& first = *parsed.result.module->declarations[0];
+		ASSERT_EQ(first.kind, Decl::Kind::Struct);
+		ASSERT_NE(first.structure, nullptr);
+		EXPECT_EQ(first.structure->name, "Date");
+		ASSERT_EQ(first.structure->fields.size(), 3u);
+		EXPECT_TRUE(first.structure->fields[0].is_const);
+		EXPECT_FALSE(first.structure->fields[1].is_const);
+		ASSERT_EQ(first.structure->invariants.size(), 2u);
+
+		const auto& stmts = parsed.result.module->declarations[1]->function->body->statements;
+		ASSERT_EQ(stmts.size(), 5u);
+		ASSERT_EQ(stmts[0]->expression->kind, Expr::Kind::CompoundLiteral);
+		EXPECT_EQ(stmts[0]->expression->type_operand, nullptr);
+		EXPECT_EQ(stmts[0]->expression->initializers.size(), 3u);
+		EXPECT_EQ(stmts[0]->expression->initializers[0].field_name, "year");
+		ASSERT_EQ(stmts[1]->expression->kind, Expr::Kind::CompoundLiteral);
+		ASSERT_NE(stmts[1]->expression->type_operand, nullptr);
+		EXPECT_EQ(stmts[1]->expression->type_operand->kind, TypeSyntax::Kind::Array);
+		EXPECT_EQ(stmts[2]->kind, Stmt::Kind::If);
+		EXPECT_EQ(stmts[2]->condition->kind, Expr::Kind::Name);
+		EXPECT_EQ(stmts[3]->kind, Stmt::Kind::While);
+		EXPECT_EQ(stmts[3]->condition->kind, Expr::Kind::Name);
+	}
 }  // namespace

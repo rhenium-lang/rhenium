@@ -9,7 +9,9 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace Rhenium
 {
@@ -340,6 +342,7 @@ namespace Rhenium
 						m_output += type.bit_width == 32 ? 'f' : type.bit_width == 64 ? 'd' : 'g';
 						break;
 					case Type::Kind::Enum: EncodeEnum(type); break;
+					case Type::Kind::Struct: EncodeEnum(type); break;
 					case Type::Kind::Pointer:
 						if (type.element)
 							EncodePointer(*type.element, type.is_const);
@@ -382,6 +385,7 @@ namespace Rhenium
 					return cxx          ? type.name
 					     : type.element ? RenderType(*type.element, false)
 					                    : "uint32_t";
+				case Type::Kind::Struct: return type.name;
 				case Type::Kind::Pointer:
 					return std::string(type.is_const ? "const " : "")
 					     + (type.element ? RenderType(*type.element, cxx) : "void") + "*";
@@ -439,11 +443,97 @@ namespace Rhenium
 			}
 		}
 
-		bool ContainsEnum(const Type& type, std::string_view name)
+		bool ContainsEnum(
+			const Type&                      type,
+			const SemanticModel&             semantics,
+			std::string_view                 name,
+			std::unordered_set<std::string>& seen_structs
+		)
 		{
 			if (type.kind == Type::Kind::Enum && type.name == name)
 				return true;
-			return type.element && ContainsEnum(*type.element, name);
+			if (type.kind == Type::Kind::Struct && seen_structs.insert(type.name).second)
+			{
+				const auto found = semantics.structs.find(type.name);
+				if (found != semantics.structs.end())
+					for (const StructFieldSymbol& field: found->second.fields)
+						if (ContainsEnum(field.type, semantics, name, seen_structs))
+							return true;
+			}
+			return type.element && ContainsEnum(*type.element, semantics, name, seen_structs);
+		}
+
+		void CollectUsedStructs(
+			const Type&                  type,
+			const SemanticModel&         semantics,
+			std::vector<std::string>&    order,
+			std::unordered_set<std::string>& visited
+		)
+		{
+			if (type.kind == Type::Kind::Struct)
+			{
+				if (!visited.insert(type.name).second)
+					return;
+				const auto found = semantics.structs.find(type.name);
+				if (found != semantics.structs.end())
+					for (const StructFieldSymbol& field: found->second.fields)
+						CollectUsedStructs(field.type, semantics, order, visited);
+				order.push_back(type.name);
+				return;
+			}
+			if (type.element)
+				CollectUsedStructs(*type.element, semantics, order, visited);
+		}
+
+		std::string RenderFieldDeclaration(const StructFieldSymbol& field, bool cxx)
+		{
+			std::vector<std::uint64_t> dimensions;
+			const Type*                base = &field.type;
+			while (base->kind == Type::Kind::Array && base->element)
+			{
+				dimensions.push_back(base->array_length);
+				base = base->element.get();
+			}
+			std::string result = RenderType(*base, cxx) + " " + field.name;
+			for (std::uint64_t length: dimensions)
+				result += "[" + std::to_string(length) + "]";
+			return result + ";";
+		}
+
+		void AppendStructDefinitions(
+			std::string&         output,
+			const SemanticModel& semantics,
+			ExportLinkage        linkage,
+			bool                 cxx
+		)
+		{
+			std::vector<std::string>        order;
+			std::unordered_set<std::string> visited;
+			for (const auto& [function_name, function]: semantics.functions)
+			{
+				(void)function_name;
+				if (function.export_linkage != linkage)
+					continue;
+				CollectUsedStructs(function.return_type, semantics, order, visited);
+				for (const ParameterSymbol& parameter: function.parameters)
+					CollectUsedStructs(parameter.type, semantics, order, visited);
+			}
+			for (const std::string& struct_name: order)
+			{
+				const auto found = semantics.structs.find(struct_name);
+				if (found == semantics.structs.end())
+					continue;
+				if (cxx)
+					output += "struct " + struct_name + " {\n";
+				else
+					output += "typedef struct " + struct_name + " {\n";
+				for (const StructFieldSymbol& field: found->second.fields)
+					output += "    " + RenderFieldDeclaration(field, cxx) + "\n";
+				if (cxx)
+					output += "};\n\n";
+				else
+					output += "} " + struct_name + ";\n\n";
+			}
 		}
 
 		bool CxxExportUsesEnum(const SemanticModel& semantics, std::string_view name)
@@ -453,10 +543,11 @@ namespace Rhenium
 				(void)function_name;
 				if (function.export_linkage != ExportLinkage::Cxx)
 					continue;
-				if (ContainsEnum(function.return_type, name))
+				std::unordered_set<std::string> seen;
+				if (ContainsEnum(function.return_type, semantics, name, seen))
 					return true;
 				for (const ParameterSymbol& parameter: function.parameters)
-					if (ContainsEnum(parameter.type, name))
+					if (ContainsEnum(parameter.type, semantics, name, seen))
 						return true;
 			}
 			return false;
@@ -509,11 +600,14 @@ namespace Rhenium
 		}
 
 		bool IsForeignABITypeImpl(
-			const Type&  type,
-			bool         allow_void,
-			bool         allow_slice,
-			std::string& reason,
-			std::size_t  depth
+			const Type&          type,
+			bool                 allow_void,
+			bool                 allow_slice,
+			bool                 behind_pointer,
+			bool                 allow_array,
+			const SemanticModel* semantics,
+			std::string&         reason,
+			std::size_t          depth
 		)
 		{
 			if (depth > 64)
@@ -542,21 +636,105 @@ namespace Rhenium
 					return false;
 				case Type::Kind::Enum:
 					return type.element
-					    && IsForeignABITypeImpl(*type.element, false, false, reason, depth + 1);
+					    && IsForeignABITypeImpl(
+							*type.element,
+							false,
+							false,
+							true,
+							false,
+							semantics,
+							reason,
+							depth + 1
+						);
+				case Type::Kind::Array:
+					if (!allow_array || !type.element)
+					{
+						reason = "arrays are only supported inside exported structs";
+						return false;
+					}
+					return IsForeignABITypeImpl(
+						*type.element,
+						false,
+						false,
+						true,
+						true,
+						semantics,
+						reason,
+						depth + 1
+					);
+				case Type::Kind::Struct:
+					if (!behind_pointer)
+					{
+						reason = "exported structs must be passed via slice, `out`, or pointer";
+						return false;
+					}
+					if (!IsForeignIdentifier(type.name))
+					{
+						reason = "struct `" + type.name + "` is not a valid C/C++ identifier";
+						return false;
+					}
+					if (semantics != nullptr)
+					{
+						const auto found = semantics->structs.find(type.name);
+						if (found == semantics->structs.end() || !found->second.layout_valid)
+						{
+							reason = "struct `" + type.name + "` has no valid layout";
+							return false;
+						}
+						for (const StructFieldSymbol& field: found->second.fields)
+						{
+							if (!IsForeignIdentifier(field.name))
+							{
+								reason = "struct field `" + field.name
+								       + "` is not a valid C/C++ identifier";
+								return false;
+							}
+							if (!IsForeignABITypeImpl(
+									field.type,
+									false,
+									false,
+									true,
+									true,
+									semantics,
+									reason,
+									depth + 1
+								))
+								return false;
+						}
+					}
+					return true;
 				case Type::Kind::Pointer:
 					if (!type.element)
 					{
 						reason = "pointer has no element type";
 						return false;
 					}
-					return IsForeignABITypeImpl(*type.element, true, false, reason, depth + 1);
+					return IsForeignABITypeImpl(
+						*type.element,
+						true,
+						false,
+						true,
+						false,
+						semantics,
+						reason,
+						depth + 1
+					);
 				case Type::Kind::Slice:
 					if (!allow_slice || !type.element)
 					{
 						reason = "slices are supported only as foreign function parameters";
 						return false;
 					}
-					return IsForeignABITypeImpl(*type.element, false, false, reason, depth + 1);
+					return IsForeignABITypeImpl(
+						*type.element,
+						false,
+						false,
+						true,
+						false,
+						semantics,
+						reason,
+						depth + 1
+					);
 				default: reason = "type has no stable C ABI representation"; return false;
 			}
 		}
@@ -574,14 +752,25 @@ namespace Rhenium
 	}
 
 	bool IsForeignABIType(
-		const Type& type,
-		bool        allow_void,
-		bool        allow_slice,
+		const Type&          type,
+		bool                 allow_void,
+		bool                 allow_slice,
 		ExportLinkage,
-		std::string& reason
+		std::string&         reason,
+		const SemanticModel* semantics,
+		bool                 behind_pointer
 	)
 	{
-		return IsForeignABITypeImpl(type, allow_void, allow_slice, reason, 0);
+		return IsForeignABITypeImpl(
+			type,
+			allow_void,
+			allow_slice,
+			behind_pointer,
+			false,
+			semantics,
+			reason,
+			0
+		);
 	}
 
 	std::string ForeignSymbolName(std::string_view module_name, const FunctionSymbol& function)
@@ -626,6 +815,7 @@ namespace Rhenium
 		if (has_c_exports)
 		{
 			output += "#if defined(__cplusplus)\nextern \"C\" {\n#endif\n\n";
+			AppendStructDefinitions(output, semantics, ExportLinkage::C, false);
 			for (const auto& declaration: module.declarations)
 			{
 				if (!declaration->function
@@ -679,6 +869,7 @@ namespace Rhenium
 				}
 				output += "};\n\n";
 			}
+			AppendStructDefinitions(output, semantics, ExportLinkage::Cxx, true);
 			for (const auto& declaration: module.declarations)
 			{
 				if (!declaration->function

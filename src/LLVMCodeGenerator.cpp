@@ -142,6 +142,7 @@ namespace Rhenium
 					result.diagnostics   = std::move(m_diagnostics);
 					return result;
 				}
+				DeclareStructs();
 				DeclareGlobals();
 				DeclareFunctions();
 				if (!HasErrors(m_diagnostics))
@@ -384,6 +385,13 @@ namespace Rhenium
 						}
 					case Type::Kind::Array:
 						return LLVM().LLVMArrayType2(LowerType(*type.element), type.array_length);
+					case Type::Kind::Struct:
+						{
+							const auto found = m_struct_types.find(type.name);
+							if (found != m_struct_types.end())
+								return found->second;
+							return LLVM().LLVMInt8TypeInContext(m_context.get());
+						}
 					case Type::Kind::DynamicArray:
 					case Type::Kind::Slice:
 					case Type::Kind::Pointer:
@@ -431,6 +439,83 @@ namespace Rhenium
 				    || ((type.kind == Type::Kind::Integer || type.kind == Type::Kind::Enum)
 				        && type.bit_width < 32))
 					return type.is_signed ? "signext" : "zeroext";
+				return nullptr;
+			}
+
+			void DeclareStructs()
+			{
+				for (const auto& [name, symbol]: m_semantics.structs)
+				{
+					(void)symbol;
+					m_struct_types.emplace(
+						name,
+						LLVM().LLVMStructCreateNamed(m_context.get(), name.c_str())
+					);
+				}
+				for (const auto& [name, symbol]: m_semantics.structs)
+				{
+					std::vector<LLVMTypeRef> field_types;
+					field_types.reserve(symbol.fields.size());
+					for (const StructFieldSymbol& field: symbol.fields)
+						field_types.push_back(LowerType(field.type));
+					LLVM().LLVMStructSetBody(
+						m_struct_types.at(name),
+						field_types.data(),
+						static_cast<unsigned>(field_types.size()),
+						0
+					);
+				}
+			}
+
+			const Expr* ResolveConstantStructFieldExpr(const Expr& expression) const
+			{
+				if (expression.kind != Expr::Kind::Member || !expression.first)
+					return nullptr;
+				const ExpressionInfo* base_info = m_semantics.Get(expression.first.get());
+				if (!base_info || base_info->type.kind != Type::Kind::Struct)
+					return nullptr;
+				const auto struct_it = m_semantics.structs.find(base_info->type.name);
+				if (struct_it == m_semantics.structs.end())
+					return nullptr;
+				const auto field_it = struct_it->second.field_indices.find(expression.text);
+				if (field_it == struct_it->second.field_indices.end())
+					return nullptr;
+				const std::uint32_t target_index = field_it->second;
+
+				const Expr* base_expr = expression.first.get();
+				for (int depth = 0; depth < 32 && base_expr; ++depth)
+				{
+					if (base_expr->kind == Expr::Kind::Name)
+					{
+						const auto g = m_semantics.globals.find(base_expr->text);
+						if (g != m_semantics.globals.end() && g->second.declaration
+						    && g->second.declaration->value)
+						{
+							base_expr = g->second.declaration->value.get();
+							continue;
+						}
+						return nullptr;
+					}
+					if (base_expr->kind == Expr::Kind::Member)
+					{
+						base_expr = ResolveConstantStructFieldExpr(*base_expr);
+						continue;
+					}
+					break;
+				}
+				if (!base_expr || base_expr->kind != Expr::Kind::CompoundLiteral)
+					return nullptr;
+				for (std::size_t index = 0; index < base_expr->initializers.size(); ++index)
+				{
+					const Expr::InitializerItem& item = base_expr->initializers[index];
+					if (item.field_name.empty())
+					{
+						if (index == target_index)
+							return item.value.get();
+					}
+					else if (item.field_name == expression.text)
+						return item.value.get();
+				}
 				return nullptr;
 			}
 
@@ -533,6 +618,8 @@ namespace Rhenium
 								if (base && base->type.kind == Type::Kind::Array)
 									return MaskBits(base->type.array_length, width);
 							}
+							if (const Expr* field_expr = ResolveConstantStructFieldExpr(expression))
+								return EvaluateConstantBits(*field_expr, expected);
 							return std::nullopt;
 						}
 					case Expr::Kind::Unary:
@@ -868,13 +955,76 @@ namespace Rhenium
 						values.push_back(LLVM().LLVMConstInt(element_type, byte, false));
 					return LLVM().LLVMConstArray2(element_type, values.data(), values.size());
 				}
-				if (expression.kind == Expr::Kind::Member
-				    || expression.kind == Expr::Kind::EnumShorthand)
+				if (expression.kind == Expr::Kind::Member)
+				{
+					if (const Expr* field_expr = ResolveConstantStructFieldExpr(expression))
+						return EmitConstant(*field_expr, expected);
+					const ExpressionInfo* info = m_semantics.Get(&expression);
+					if (info && info->interval.known)
+						return LLVM()
+						    .LLVMConstInt(LowerType(expected), info->interval.lower, false);
+				}
+				if (expression.kind == Expr::Kind::EnumShorthand)
 				{
 					const ExpressionInfo* info = m_semantics.Get(&expression);
 					if (info && info->interval.known)
 						return LLVM()
 						    .LLVMConstInt(LowerType(expected), info->interval.lower, false);
+				}
+				if (expression.kind == Expr::Kind::CompoundLiteral)
+				{
+					if (expected.kind == Type::Kind::Struct)
+					{
+						const auto struct_it = m_semantics.structs.find(expected.name);
+						if (struct_it == m_semantics.structs.end())
+							return nullptr;
+						const StructSymbol&       structure = struct_it->second;
+						std::vector<LLVMValueRef> fields(structure.fields.size(), nullptr);
+						for (std::size_t index = 0; index < expression.initializers.size(); ++index)
+						{
+							const Expr::InitializerItem& item = expression.initializers[index];
+							if (!item.value)
+								return nullptr;
+							std::size_t field_index = index;
+							if (!item.field_name.empty())
+							{
+								const auto it = structure.field_indices.find(item.field_name);
+								if (it == structure.field_indices.end())
+									return nullptr;
+								field_index = it->second;
+							}
+							if (field_index >= fields.size())
+								return nullptr;
+							fields[field_index] =
+								EmitConstant(*item.value, structure.fields[field_index].type);
+							if (!fields[field_index])
+								return nullptr;
+						}
+						return LLVM().LLVMConstNamedStruct(
+							LowerType(expected),
+							fields.data(),
+							static_cast<unsigned>(fields.size())
+						);
+					}
+					if (expected.kind == Type::Kind::Array && expected.element)
+					{
+						std::vector<LLVMValueRef> values;
+						values.reserve(expression.initializers.size());
+						for (const Expr::InitializerItem& item: expression.initializers)
+						{
+							if (!item.value)
+								return nullptr;
+							LLVMValueRef element = EmitConstant(*item.value, *expected.element);
+							if (!element)
+								return nullptr;
+							values.push_back(element);
+						}
+						return LLVM().LLVMConstArray2(
+							LowerType(*expected.element),
+							values.data(),
+							values.size()
+						);
+					}
 				}
 				if (expression.kind == Expr::Kind::Lut && expected.kind == Type::Kind::Array
 				    && expected.element && expression.first)
@@ -1370,11 +1520,16 @@ namespace Rhenium
 						if (statement.expression
 						    && m_current_symbol->return_type.kind != Type::Kind::Void)
 						{
-							Value value = EmitExpression(*statement.expression);
-							if (value.value)
+							Value        value = EmitExpression(*statement.expression);
+							LLVMValueRef materialized = MaterializeValue(
+								value,
+								m_current_symbol->return_type,
+								statement.expression->span
+							);
+							if (materialized)
 							{
 								EmitCleanupsToDepth(0);
-								LLVM().LLVMBuildRet(m_builder.get(), value.value);
+								LLVM().LLVMBuildRet(m_builder.get(), materialized);
 							}
 						}
 						else
@@ -1445,12 +1600,13 @@ namespace Rhenium
 			{
 				if (value.value)
 					return value.value;
-				if (expected.kind == Type::Kind::Array && value.address)
+				if ((expected.kind == Type::Kind::Array || expected.kind == Type::Kind::Struct)
+				    && value.address)
 					return LLVM().LLVMBuildLoad2(
 						m_builder.get(),
 						LowerType(expected),
 						value.address,
-						"array.value"
+						expected.kind == Type::Kind::Struct ? "struct.value" : "array.value"
 					);
 				AddError(span, "cannot materialize expression value for native lowering");
 				return nullptr;
@@ -1856,12 +2012,19 @@ namespace Rhenium
 							    && expression.first->text == "bits")
 								return EmitBits(expression, result.type);
 							result.address = EmitAddress(expression);
-							result.value   = LLVM().LLVMBuildLoad2(
-                                m_builder.get(),
-                                LowerType(result.type),
-                                result.address,
-                                "index.value"
-                            );
+							if (result.type.kind == Type::Kind::Array)
+								result.length = LLVM().LLVMConstInt(
+									LLVM().LLVMInt64TypeInContext(m_context.get()),
+									result.type.array_length,
+									false
+								);
+							else
+								result.value = LLVM().LLVMBuildLoad2(
+									m_builder.get(),
+									LowerType(result.type),
+									result.address,
+									"index.value"
+								);
 							break;
 						}
 					case Expr::Kind::Range: break;
@@ -1876,6 +2039,8 @@ namespace Rhenium
 							false
 						);
 						break;
+					case Expr::Kind::CompoundLiteral:
+						return EmitCompoundLiteral(expression, result.type);
 				}
 				return result;
 			}
@@ -1970,6 +2135,146 @@ namespace Rhenium
 				}
 				if (expression.text == "bits")
 					return EmitExpression(*expression.first);
+				if (expression.first)
+				{
+					const ExpressionInfo* base_info = m_semantics.Get(expression.first.get());
+					if (base_info && base_info->type.kind == Type::Kind::Struct)
+					{
+						const auto struct_it = m_semantics.structs.find(base_info->type.name);
+						if (struct_it != m_semantics.structs.end())
+						{
+							const auto field_it =
+								struct_it->second.field_indices.find(expression.text);
+							if (field_it != struct_it->second.field_indices.end())
+							{
+								if (base_info->is_lvalue)
+								{
+									result.address = EmitAddress(expression);
+									if (result.address)
+									{
+										if (type.kind == Type::Kind::Array)
+											result.length = LLVM().LLVMConstInt(
+												LLVM().LLVMInt64TypeInContext(m_context.get()),
+												type.array_length,
+												false
+											);
+										else
+											result.value = LLVM().LLVMBuildLoad2(
+												m_builder.get(),
+												LowerType(type),
+												result.address,
+												("field." + expression.text).c_str()
+											);
+									}
+									return result;
+								}
+								Value base_value = EmitExpression(*expression.first);
+								LLVMValueRef agg = MaterializeValue(
+									base_value,
+									base_info->type,
+									expression.first->span
+								);
+								if (agg)
+								{
+									result.value = LLVM().LLVMBuildExtractValue(
+										m_builder.get(),
+										agg,
+										field_it->second,
+										("extract." + expression.text).c_str()
+									);
+									if (type.kind == Type::Kind::Array)
+										result.length = LLVM().LLVMConstInt(
+											LLVM().LLVMInt64TypeInContext(m_context.get()),
+											type.array_length,
+											false
+										);
+								}
+								return result;
+							}
+						}
+					}
+				}
+				return result;
+			}
+
+			Value EmitCompoundLiteral(const Expr& expression, const Type& type)
+			{
+				Value result;
+				result.type = type;
+				if (type.kind == Type::Kind::Struct)
+				{
+					const auto struct_it = m_semantics.structs.find(type.name);
+					if (struct_it == m_semantics.structs.end())
+						return result;
+					const StructSymbol&      structure = struct_it->second;
+					std::vector<const Expr*> field_exprs(structure.fields.size(), nullptr);
+					for (std::size_t index = 0; index < expression.initializers.size(); ++index)
+					{
+						const Expr::InitializerItem& item        = expression.initializers[index];
+						std::size_t                  field_index = index;
+						if (!item.field_name.empty())
+						{
+							const auto it = structure.field_indices.find(item.field_name);
+							if (it == structure.field_indices.end())
+								continue;
+							field_index = it->second;
+						}
+						if (field_index < field_exprs.size())
+							field_exprs[field_index] = item.value.get();
+					}
+					LLVMValueRef aggregate = LLVM().LLVMGetUndef(LowerType(type));
+					for (std::size_t index = 0; index < structure.fields.size(); ++index)
+					{
+						if (!field_exprs[index])
+							continue;
+						Value        field_val = EmitExpression(*field_exprs[index]);
+						LLVMValueRef materialized = MaterializeValue(
+							field_val,
+							structure.fields[index].type,
+							field_exprs[index]->span
+						);
+						if (!materialized)
+							continue;
+						aggregate = LLVM().LLVMBuildInsertValue(
+							m_builder.get(),
+							aggregate,
+							materialized,
+							static_cast<unsigned>(index),
+							"struct.init"
+						);
+					}
+					result.value = aggregate;
+					return result;
+				}
+				if (type.kind == Type::Kind::Array && type.element)
+				{
+					LLVMValueRef aggregate = LLVM().LLVMGetUndef(LowerType(type));
+					for (std::size_t index = 0; index < expression.initializers.size(); ++index)
+					{
+						const Expr::InitializerItem& item = expression.initializers[index];
+						if (!item.value)
+							continue;
+						Value        elem_val = EmitExpression(*item.value);
+						LLVMValueRef materialized =
+							MaterializeValue(elem_val, *type.element, item.value->span);
+						if (!materialized)
+							continue;
+						aggregate = LLVM().LLVMBuildInsertValue(
+							m_builder.get(),
+							aggregate,
+							materialized,
+							static_cast<unsigned>(index),
+							"array.init"
+						);
+					}
+					result.value  = aggregate;
+					result.length = LLVM().LLVMConstInt(
+						LLVM().LLVMInt64TypeInContext(m_context.get()),
+						type.array_length,
+						false
+					);
+					return result;
+				}
 				return result;
 			}
 
@@ -2314,15 +2619,19 @@ namespace Rhenium
 				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
 				Value             then_value = EmitExpression(*expression.second);
-				LLVMBasicBlockRef then_end   = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVMValueRef      then_val =
+					MaterializeValue(then_value, type, expression.second->span);
+				LLVMBasicBlockRef then_end = LLVM().LLVMGetInsertBlock(m_builder.get());
 				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), else_block);
 				Value             else_value = EmitExpression(*expression.third);
-				LLVMBasicBlockRef else_end   = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVMValueRef      else_val =
+					MaterializeValue(else_value, type, expression.third->span);
+				LLVMBasicBlockRef else_end = LLVM().LLVMGetInsertBlock(m_builder.get());
 				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
-				LLVMValueRef phi = LLVM().LLVMBuildPhi(m_builder.get(), LowerType(type), "select");
-				LLVMValueRef values[]      = {then_value.value, else_value.value};
+				LLVMValueRef      phi      = LLVM().LLVMBuildPhi(m_builder.get(), LowerType(type), "select");
+				LLVMValueRef      values[] = {then_val, else_val};
 				LLVMBasicBlockRef blocks[] = {then_end, else_end};
 				LLVM().LLVMAddIncoming(phi, values, blocks, 2);
 				return Value{type, phi, nullptr, nullptr};
@@ -2417,7 +2726,12 @@ namespace Rhenium
 					}
 					else
 					{
-						arguments.push_back(EmitExpression(*expression.arguments[index]).value);
+						Value arg_val = EmitExpression(*expression.arguments[index]);
+						arguments.push_back(MaterializeValue(
+							arg_val,
+							parameter.type,
+							expression.arguments[index]->span
+						));
 					}
 				}
 				result.value = LLVM().LLVMBuildCall2(
@@ -2556,6 +2870,30 @@ namespace Rhenium
 				}
 				if (expression.kind == Expr::Kind::Unary && expression.text == "*")
 					return EmitExpression(*expression.first).value;
+				if (expression.kind == Expr::Kind::Member && expression.first)
+				{
+					const ExpressionInfo* base_info = m_semantics.Get(expression.first.get());
+					if (base_info && base_info->type.kind == Type::Kind::Struct)
+					{
+						LLVMValueRef base_address = EmitAddress(*expression.first);
+						if (!base_address)
+							return nullptr;
+						const auto struct_it = m_semantics.structs.find(base_info->type.name);
+						if (struct_it == m_semantics.structs.end())
+							return nullptr;
+						const auto field_it =
+							struct_it->second.field_indices.find(expression.text);
+						if (field_it == struct_it->second.field_indices.end())
+							return nullptr;
+						return LLVM().LLVMBuildStructGEP2(
+							m_builder.get(),
+							LowerType(base_info->type),
+							base_address,
+							field_it->second,
+							("field." + expression.text).c_str()
+						);
+					}
+				}
 				if (expression.kind != Expr::Kind::Index)
 					return nullptr;
 				Value sequence = EmitExpression(*expression.first);
@@ -2609,22 +2947,31 @@ namespace Rhenium
 					return sequence.value;
 				if (sequence.type.kind == Type::Kind::DynamicArray)
 					return sequence.address;
-				if (sequence.type.kind == Type::Kind::Array && sequence.address)
+				if (sequence.type.kind == Type::Kind::Array)
 				{
-					LLVMValueRef zero = LLVM().LLVMConstInt(
-						LLVM().LLVMInt64TypeInContext(m_context.get()),
-						0,
-						false
-					);
-					LLVMValueRef indices[] = {zero, zero};
-					return LLVM().LLVMBuildGEP2(
-						m_builder.get(),
-						LowerType(sequence.type),
-						sequence.address,
-						indices,
-						2,
-						"array.data"
-					);
+					LLVMValueRef array_address = sequence.address;
+					if (!array_address && sequence.value)
+					{
+						array_address = CreateAlloca(sequence.type, "array.tmp");
+						LLVM().LLVMBuildStore(m_builder.get(), sequence.value, array_address);
+					}
+					if (array_address)
+					{
+						LLVMValueRef zero = LLVM().LLVMConstInt(
+							LLVM().LLVMInt64TypeInContext(m_context.get()),
+							0,
+							false
+						);
+						LLVMValueRef indices[] = {zero, zero};
+						return LLVM().LLVMBuildGEP2(
+							m_builder.get(),
+							LowerType(sequence.type),
+							array_address,
+							indices,
+							2,
+							"array.data"
+						);
+					}
 				}
 				return nullptr;
 			}
@@ -2698,6 +3045,7 @@ namespace Rhenium
 			std::unordered_map<std::string, LLVMValueRef>      m_globals;
 			std::unordered_map<std::string, LLVMValueRef>      m_global_initializers;
 			std::unordered_map<std::string, std::uint64_t>     m_global_int_values;
+			std::unordered_map<std::string, LLVMTypeRef>       m_struct_types;
 			std::unordered_map<std::string, LLVMValueRef>      m_functions;
 			std::unordered_map<std::string, LLVMTypeRef>       m_function_types;
 			std::vector<Scope>                                 m_scopes;

@@ -32,6 +32,7 @@ namespace Rhenium
 			Slice,
 			Pointer,
 			Enum,
+			Struct,
 		};
 
 		Kind                  kind         = Kind::Error;
@@ -54,6 +55,7 @@ namespace Rhenium
 		static Type Slice(Type element, bool is_const);
 		static Type Pointer(Type element, bool is_const);
 		static Type Enumeration(std::string name, Type underlying);
+		static Type Structure(std::string name);
 
 		bool IsError() const { return kind == Kind::Error; }
 		bool IsInteger() const { return kind == Kind::Integer || kind == Kind::UntypedInteger; }
@@ -144,6 +146,29 @@ namespace Rhenium
 		std::unordered_map<std::string, std::uint64_t> cases;
 	};
 
+	struct StructFieldSymbol
+	{
+		std::string   name;
+		Type          type;
+		std::uint32_t index    = 0;
+		std::uint64_t offset   = 0;
+		bool          is_const = false;
+	};
+
+	struct StructSymbol
+	{
+		const StructDecl*                             declaration = nullptr;
+		std::string                                   name;
+		Type                                          type;
+		std::vector<StructFieldSymbol>                fields;
+		std::unordered_map<std::string, std::uint32_t> field_indices;
+		std::uint64_t                                 size                = 0;
+		std::uint64_t                                 align               = 0;
+		bool                                          layout_valid        = false;
+		bool                                          has_invariants      = false;
+		bool                                          contains_invariants = false;
+	};
+
 	struct SemanticModel
 	{
 		std::unordered_map<const Expr*, ExpressionInfo> expressions;
@@ -152,6 +177,7 @@ namespace Rhenium
 		std::unordered_map<std::string, FunctionSymbol> functions;
 		std::unordered_map<std::string, GlobalSymbol>   globals;
 		std::unordered_map<std::string, EnumSymbol>     enums;
+		std::unordered_map<std::string, StructSymbol>   structs;
 		std::vector<Diagnostic>                         diagnostics;
 		bool                                            type_checked   = false;
 		bool                                            proof_checked  = false;
@@ -189,6 +215,9 @@ namespace Rhenium
 		ExpressionInfo CheckCall(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckBinary(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckMember(const Expr& expression, const Type* expected);
+		ExpressionInfo CheckCompoundLiteral(const Expr& expression, const Type* expected);
+		void           CheckStructInvariants(const Module& module);
+		bool           TypeContainsInvariants(const Type& type) const;
 		struct ConstantRange
 		{
 			std::uint64_t lower          = 0;

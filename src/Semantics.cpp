@@ -231,7 +231,7 @@ namespace Rhenium
 			std::uint64_t align = 0;
 		};
 
-		std::optional<TypeLayout> ComputeTypeLayout(const Type& type)
+		std::optional<TypeLayout> ComputeTypeLayout(const Type& type, const SemanticModel& model)
 		{
 			switch (type.kind)
 			{
@@ -266,7 +266,7 @@ namespace Rhenium
 					{
 						if (!type.element)
 							return std::nullopt;
-						const auto element = ComputeTypeLayout(*type.element);
+						const auto element = ComputeTypeLayout(*type.element, model);
 						if (!element)
 							return std::nullopt;
 						if (element->size != 0
@@ -274,6 +274,13 @@ namespace Rhenium
 						           > std::numeric_limits<std::uint64_t>::max() / element->size)
 							return std::nullopt;
 						return TypeLayout{type.array_length * element->size, element->align};
+					}
+				case Type::Kind::Struct:
+					{
+						const auto found = model.structs.find(type.name);
+						if (found == model.structs.end() || !found->second.layout_valid)
+							return std::nullopt;
+						return TypeLayout{found->second.size, found->second.align};
 					}
 				case Type::Kind::Void:
 				case Type::Kind::Error:
@@ -313,6 +320,9 @@ namespace Rhenium
 				return true;
 			for (const auto& argument: expression->arguments)
 				if (ExpressionMayHaveSideEffects(argument.get()))
+					return true;
+			for (const auto& item: expression->initializers)
+				if (ExpressionMayHaveSideEffects(item.value.get()))
 					return true;
 			return false;
 		}
@@ -472,6 +482,8 @@ namespace Rhenium
 				CollectExpressionEffects(expression->third.get(), model, summary);
 				for (const auto& argument: expression->arguments)
 					CollectExpressionEffects(argument.get(), model, summary);
+				for (const auto& item: expression->initializers)
+					CollectExpressionEffects(item.value.get(), model, summary);
 			}
 
 			if (expression->kind != Expr::Kind::Call || !expression->first
@@ -722,7 +734,8 @@ namespace Rhenium
 				case Type::Kind::UntypedFloat:
 				case Type::Kind::Void:
 				case Type::Kind::DynamicArray:
-				case Type::Kind::Slice: return std::nullopt;
+				case Type::Kind::Slice:
+				case Type::Kind::Struct: return std::nullopt;
 			}
 			return std::nullopt;
 		}
@@ -831,6 +844,14 @@ namespace Rhenium
 		return type;
 	}
 
+	Type Type::Structure(std::string struct_name)
+	{
+		Type type;
+		type.kind = Kind::Struct;
+		type.name = std::move(struct_name);
+		return type;
+	}
+
 	std::string Type::ToString() const
 	{
 		switch (kind)
@@ -852,7 +873,8 @@ namespace Rhenium
 			case Kind::Pointer:
 				return std::string(is_const ? "const " : "")
 				     + (element ? element->ToString() : "<error>") + '*';
-			case Kind::Enum: return name;
+			case Kind::Enum:
+			case Kind::Struct: return name;
 		}
 		return "<error>";
 	}
@@ -872,7 +894,8 @@ namespace Rhenium
 			case Kind::Bool: return true;
 			case Kind::Integer: return bit_width == other.bit_width && is_signed == other.is_signed;
 			case Kind::Float: return bit_width == other.bit_width;
-			case Kind::Enum: return name == other.name;
+			case Kind::Enum:
+			case Kind::Struct: return name == other.name;
 			case Kind::Array:
 				return array_length == other.array_length && element && other.element
 				    && *element == *other.element;
@@ -935,6 +958,8 @@ namespace Rhenium
 			}
 		}
 		PopScope();
+
+		CheckStructInvariants(module);
 
 		for (const auto& declaration: module.declarations)
 		{
@@ -1010,6 +1035,11 @@ namespace Rhenium
 		if (enumeration != m_model.enums.end())
 		{
 			return enumeration->second.type;
+		}
+		const auto structure = m_model.structs.find(syntax.name);
+		if (structure != m_model.structs.end())
+		{
+			return structure->second.type;
 		}
 		AddError(syntax.span, "unknown type `" + syntax.name + "`");
 		return Type::Error();
@@ -1097,6 +1127,8 @@ namespace Rhenium
 				name = &declaration->function->name;
 			else if (declaration->enumeration)
 				name = &declaration->enumeration->name;
+			else if (declaration->structure)
+				name = &declaration->structure->name;
 			else if (declaration->global)
 				name = &declaration->global->name;
 			if (name != nullptr && !names.insert(*name).second)
@@ -1203,6 +1235,185 @@ namespace Rhenium
 			m_model.enums.emplace(enumeration.name, std::move(symbol));
 		}
 
+		// Register struct names first so fields may reference structs declared later.
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
+				continue;
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
+			const StructDecl& structure = *declaration->structure;
+			if (IsBuiltinTypeName(structure.name))
+			{
+				AddError(
+					structure.span,
+					"top-level name `" + structure.name + "` is reserved as a type name"
+				);
+				continue;
+			}
+			if (IsRuntimeReservedName(structure.name))
+			{
+				AddError(
+					structure.span,
+					"top-level name `" + structure.name + "` is reserved by the runtime"
+				);
+				continue;
+			}
+			StructSymbol symbol;
+			symbol.declaration    = &structure;
+			symbol.name           = structure.name;
+			symbol.type           = Type::Structure(structure.name);
+			symbol.has_invariants = !structure.invariants.empty();
+			if (!m_model.structs.emplace(structure.name, std::move(symbol)).second)
+				AddError(structure.span, "duplicate struct declaration `" + structure.name + "`");
+		}
+
+		// Resolve struct fields.
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
+				continue;
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
+			const StructDecl& structure = *declaration->structure;
+			auto              found     = m_model.structs.find(structure.name);
+			if (found == m_model.structs.end())
+				continue;
+			StructSymbol& symbol = found->second;
+			if (structure.fields.empty())
+				AddError(
+					structure.span,
+					"struct `" + structure.name + "` must declare at least one field"
+				);
+			for (const StructField& field: structure.fields)
+			{
+				Type field_type = ResolveType(field.type);
+				if (field_type.kind == Type::Kind::Void)
+					AddError(field.type.span, "struct field type cannot be void");
+				else if (field_type.kind == Type::Kind::Slice
+				         || field_type.kind == Type::Kind::DynamicArray)
+					AddError(
+						field.type.span,
+						"struct field must have fixed inline storage",
+						"slice fields require lifetime proofs (Pass 3d)"
+					);
+				const std::uint32_t field_index =
+					static_cast<std::uint32_t>(symbol.fields.size());
+				if (!symbol.field_indices.emplace(field.name, field_index).second)
+					AddError(
+						field.name_span,
+						"duplicate field `" + field.name + "` in struct `" + structure.name + "`"
+					);
+				symbol.fields.push_back(
+					StructFieldSymbol{field.name, std::move(field_type), field_index, 0, field.is_const}
+				);
+			}
+		}
+
+		// Detect recursive value structs and compute C LP64 struct layouts + transitive invariants.
+		{
+			std::unordered_map<std::string, std::uint8_t> state;
+			auto compute_struct = [&](const auto& self, StructSymbol& symbol) -> bool
+			{
+				const std::uint8_t current = state[symbol.name];
+				if (current == 2)
+					return symbol.layout_valid;
+				if (current == 1)
+				{
+					AddError(
+						symbol.declaration ? symbol.declaration->span : SourceSpan{},
+						"recursive struct type `" + symbol.name + "` has infinite size"
+					);
+					return false;
+				}
+				state[symbol.name] = 1;
+				std::uint64_t offset             = 0;
+				std::uint64_t max_align          = 1;
+				bool          valid              = !symbol.fields.empty();
+				bool          contains_invariant = symbol.has_invariants;
+
+				auto check_nested_type = [&](const auto& check_self, const Type& type) -> bool
+				{
+					if (type.kind == Type::Kind::Struct)
+					{
+						auto nested = m_model.structs.find(type.name);
+						if (nested == m_model.structs.end())
+							return false;
+						if (!self(self, nested->second))
+							return false;
+						contains_invariant =
+							contains_invariant || nested->second.contains_invariants;
+						return true;
+					}
+					if (type.kind == Type::Kind::Array && type.element)
+						return check_self(check_self, *type.element);
+					return !type.IsError() && type.kind != Type::Kind::Void
+					    && type.kind != Type::Kind::Slice && type.kind != Type::Kind::DynamicArray;
+				};
+
+				for (StructFieldSymbol& field: symbol.fields)
+				{
+					if (!check_nested_type(check_nested_type, field.type))
+					{
+						valid = false;
+						continue;
+					}
+					const auto layout = ComputeTypeLayout(field.type, m_model);
+					if (!layout || layout->align == 0)
+					{
+						valid = false;
+						continue;
+					}
+					const std::uint64_t rem = offset % layout->align;
+					if (rem != 0)
+					{
+						const std::uint64_t pad = layout->align - rem;
+						if (offset > std::numeric_limits<std::uint64_t>::max() - pad)
+						{
+							valid = false;
+							continue;
+						}
+						offset += pad;
+					}
+					field.offset = offset;
+					if (offset > std::numeric_limits<std::uint64_t>::max() - layout->size)
+					{
+						valid = false;
+						continue;
+					}
+					offset += layout->size;
+					if (layout->align > max_align)
+						max_align = layout->align;
+				}
+				if (valid)
+				{
+					const std::uint64_t tail_rem = offset % max_align;
+					if (tail_rem != 0)
+					{
+						const std::uint64_t pad = max_align - tail_rem;
+						if (offset > std::numeric_limits<std::uint64_t>::max() - pad)
+							valid = false;
+						else
+							offset += pad;
+					}
+				}
+				symbol.size                = valid ? offset : 0;
+				symbol.align               = valid ? max_align : 1;
+				symbol.layout_valid        = valid;
+				symbol.contains_invariants = contains_invariant;
+				state[symbol.name]         = 2;
+				return valid;
+			};
+			for (const auto& declaration: module.declarations)
+			{
+				if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
+					continue;
+				auto found = m_model.structs.find(declaration->structure->name);
+				if (found != m_model.structs.end())
+					compute_struct(compute_struct, found->second);
+			}
+		}
+
 		for (const auto& declaration: module.declarations)
 		{
 			if (duplicate_declarations.count(declaration.get()) != 0)
@@ -1263,6 +1474,12 @@ namespace Rhenium
 						"subset",
 						"return a scalar or write through a proved slice/out parameter"
 					);
+				if (function.is_extern && TypeContainsInvariants(symbol.return_type))
+					AddError(
+						function.return_type.span,
+						"extern function cannot return a struct with invariants",
+						"foreign code cannot be proved to establish Rhenium struct invariants"
+					);
 				symbol.is_extern      = function.is_extern;
 				symbol.export_linkage = function.export_linkage;
 				for (const Parameter& parameter: function.parameters)
@@ -1283,14 +1500,21 @@ namespace Rhenium
 					}
 					if (parameter.out && type.kind != Type::Kind::Integer
 					    && type.kind != Type::Kind::Float && type.kind != Type::Kind::Bool
-					    && type.kind != Type::Kind::Enum && type.kind != Type::Kind::Pointer)
+					    && type.kind != Type::Kind::Enum && type.kind != Type::Kind::Pointer
+					    && type.kind != Type::Kind::Struct)
 					{
 						AddError(
 							parameter.span,
-							"`out` currently requires a scalar or raw-pointer type",
-							"slice and aggregate out-parameter ABI lowering is not implemented"
+							"`out` currently requires a scalar, struct, or raw-pointer type",
+							"slice and array out-parameter ABI lowering is not implemented"
 						);
 					}
+					if (function.is_extern && parameter.out && TypeContainsInvariants(type))
+						AddError(
+							parameter.span,
+							"extern function `out` parameter cannot write a struct with invariants",
+							"foreign code cannot be proved to establish Rhenium struct invariants"
+						);
 					symbol.parameters.push_back(
 						ParameterSymbol{
 							parameter.name,
@@ -1355,7 +1579,9 @@ namespace Rhenium
 							true,
 							false,
 							function.export_linkage,
-							reason
+							reason,
+							&m_model,
+							false
 						))
 						AddError(
 							function.return_type.span,
@@ -1384,7 +1610,9 @@ namespace Rhenium
 								false,
 								true,
 								function.export_linkage,
-								reason
+								reason,
+								&m_model,
+								parameter.out
 							))
 							AddError(
 								function.parameters[index].type.span,
@@ -1514,7 +1742,65 @@ namespace Rhenium
 		for (const auto& argument: expression->arguments)
 			if (!ContractExpressionsArePure(argument.get()))
 				return false;
+		for (const auto& item: expression->initializers)
+			if (!ContractExpressionsArePure(item.value.get()))
+				return false;
 		return true;
+	}
+
+	bool TypeChecker::TypeContainsInvariants(const Type& type) const
+	{
+		if (type.kind == Type::Kind::Struct)
+		{
+			const auto found = m_model.structs.find(type.name);
+			return found != m_model.structs.end() && found->second.contains_invariants;
+		}
+		if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+		    && type.element)
+			return TypeContainsInvariants(*type.element);
+		return false;
+	}
+
+	void TypeChecker::CheckStructInvariants(const Module& module)
+	{
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
+				continue;
+			const StructDecl& structure = *declaration->structure;
+			const auto        found     = m_model.structs.find(structure.name);
+			if (found == m_model.structs.end() || structure.invariants.empty())
+				continue;
+			PushScope();
+			for (std::size_t index = 0; index < structure.fields.size(); ++index)
+			{
+				const StructField& field = structure.fields[index];
+				if (index < found->second.fields.size())
+					m_scopes.back().emplace(
+						field.name,
+						Variable{found->second.fields[index].type, &field, false}
+					);
+			}
+			++m_contract_depth;
+			const Type bool_type = Type::Bool();
+			for (const auto& invariant: structure.invariants)
+			{
+				ExpressionInfo condition = CheckExpression(*invariant, &bool_type);
+				if (condition.type != Type::Bool() && !condition.type.IsError())
+					AddError(
+						invariant->span,
+						"struct `invariant` expression must have type bool",
+						"got " + condition.type.ToString()
+					);
+				if (!ContractExpressionsArePure(invariant.get()))
+					AddError(
+						invariant->span,
+						"struct `invariant` expression must be pure and call-free"
+					);
+			}
+			--m_contract_depth;
+			PopScope();
+		}
 	}
 
 	bool TypeChecker::ContractStatementsArePure(const Stmt* statement)
@@ -1728,6 +2014,19 @@ namespace Rhenium
 							statement.expression->span,
 							"runtime-sized array initializers are not implemented",
 							"the automatic array is zero-initialized"
+						);
+					if (type.kind == Type::Kind::DynamicArray && TypeContainsInvariants(type))
+						AddError(
+							statement.span,
+							"runtime-sized array elements cannot require struct invariants",
+							"zero-initialized runtime arrays cannot establish struct invariants"
+						);
+					else if (!statement.expression && TypeContainsInvariants(type))
+						AddError(
+							statement.span,
+							"variable of type `" + type.ToString()
+								+ "` contains struct invariants and requires an explicit "
+								  "initializer"
 						);
 					if (statement.expression)
 					{
@@ -2708,7 +3007,7 @@ namespace Rhenium
 						result.type = Type::Error();
 						break;
 					}
-					const auto layout = ComputeTypeLayout(target);
+					const auto layout = ComputeTypeLayout(target, m_model);
 					if (!layout)
 					{
 						AddError(
@@ -2723,6 +3022,9 @@ namespace Rhenium
 					result.interval = Interval::Exact(is_sizeof ? layout->size : layout->align);
 					break;
 				}
+			case Expr::Kind::CompoundLiteral:
+				result = CheckCompoundLiteral(expression, expected);
+				break;
 		}
 		result.is_wrapping               = m_wrapping_depth != 0;
 		m_model.expressions[&expression] = result;
@@ -3593,10 +3895,200 @@ namespace Rhenium
 			result.type = base.type;
 			return result;
 		}
+		if (base.type.kind == Type::Kind::Struct)
+		{
+			const auto found = m_model.structs.find(base.type.name);
+			if (found != m_model.structs.end())
+			{
+				const auto field_it = found->second.field_indices.find(expression.text);
+				if (field_it != found->second.field_indices.end())
+				{
+					const StructFieldSymbol& field = found->second.fields[field_it->second];
+					result.type                    = field.type;
+					result.is_lvalue               = base.is_lvalue;
+					result.is_mutable =
+						base.is_lvalue && base.is_mutable && !field.is_const;
+					return result;
+				}
+			}
+			AddError(
+				expression.span,
+				"struct `" + base.type.name + "` has no field `" + expression.text + "`"
+			);
+			result.type = Type::Error();
+			return result;
+		}
 		AddError(
 			expression.span,
 			"type `" + base.type.ToString() + "` has no member `" + expression.text + "`"
 		);
+		result.type = Type::Error();
+		return result;
+	}
+
+	ExpressionInfo TypeChecker::CheckCompoundLiteral(
+		const Expr& expression,
+		const Type* expected
+	)
+	{
+		ExpressionInfo result;
+		Type           target = Type::Error();
+		if (expression.type_operand)
+			target = ResolveType(*expression.type_operand);
+		else if (expected)
+			target = *expected;
+		else
+		{
+			AddError(
+				expression.span,
+				"compound literal requires an expected struct or fixed array type",
+				"provide a typed destination or write an explicit type prefix such as `Point{ ... }`"
+			);
+			result.type = Type::Error();
+			return result;
+		}
+		if (target.IsError())
+		{
+			result.type = Type::Error();
+			return result;
+		}
+		if (target.kind == Type::Kind::Struct)
+		{
+			const auto found = m_model.structs.find(target.name);
+			if (found == m_model.structs.end())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			const StructSymbol& structure = found->second;
+			bool                has_designated = false;
+			bool                has_positional = false;
+			for (const Expr::InitializerItem& item: expression.initializers)
+			{
+				if (item.field_name.empty())
+					has_positional = true;
+				else
+					has_designated = true;
+			}
+			if (has_designated && has_positional)
+			{
+				AddError(
+					expression.span,
+					"cannot mix designated and positional initializers in a struct literal"
+				);
+				for (const Expr::InitializerItem& item: expression.initializers)
+					if (item.value)
+						CheckExpression(*item.value);
+				result.type = Type::Error();
+				return result;
+			}
+			if (has_designated)
+			{
+				std::vector<bool> initialized(structure.fields.size(), false);
+				for (const Expr::InitializerItem& item: expression.initializers)
+				{
+					const auto field_it = structure.field_indices.find(item.field_name);
+					if (field_it == structure.field_indices.end())
+					{
+						AddError(
+							item.name_span,
+							"struct `" + structure.name + "` has no field `" + item.field_name + "`"
+						);
+						if (item.value)
+							CheckExpression(*item.value);
+						continue;
+					}
+					const std::uint32_t field_index = field_it->second;
+					if (initialized[field_index])
+						AddError(
+							item.name_span,
+							"duplicate initializer for field `" + item.field_name + "`"
+						);
+					initialized[field_index] = true;
+					if (item.value)
+					{
+						const StructFieldSymbol& field = structure.fields[field_index];
+						ExpressionInfo           value = CheckExpression(*item.value, &field.type);
+						MakeAssignable(
+							*item.value,
+							value,
+							field.type,
+							"struct field `" + field.name + "` initializer"
+						);
+					}
+				}
+				for (std::size_t index = 0; index < structure.fields.size(); ++index)
+				{
+					if (!initialized[index])
+						AddError(
+							expression.span,
+							"missing initializer for field `" + structure.fields[index].name
+								+ "` of struct `" + structure.name + "`"
+						);
+				}
+			}
+			else
+			{
+				if (expression.initializers.size() != structure.fields.size())
+					AddError(
+						expression.span,
+						"struct `" + structure.name + "` expects "
+							+ std::to_string(structure.fields.size()) + " field initializer(s), got "
+							+ std::to_string(expression.initializers.size())
+					);
+				const std::size_t count =
+					std::min(expression.initializers.size(), structure.fields.size());
+				for (std::size_t index = 0; index < count; ++index)
+				{
+					const Expr::InitializerItem& item  = expression.initializers[index];
+					const StructFieldSymbol&     field = structure.fields[index];
+					if (item.value)
+					{
+						ExpressionInfo value = CheckExpression(*item.value, &field.type);
+						MakeAssignable(
+							*item.value,
+							value,
+							field.type,
+							"struct field `" + field.name + "` initializer"
+						);
+					}
+				}
+				for (std::size_t index = count; index < expression.initializers.size(); ++index)
+					if (expression.initializers[index].value)
+						CheckExpression(*expression.initializers[index].value);
+			}
+			result.type = target;
+			return result;
+		}
+		if (target.kind == Type::Kind::Array && target.element)
+		{
+			for (const Expr::InitializerItem& item: expression.initializers)
+			{
+				if (!item.field_name.empty())
+					AddError(item.name_span, "array compound literal cannot use field designators");
+				if (item.value)
+				{
+					ExpressionInfo value = CheckExpression(*item.value, target.element.get());
+					MakeAssignable(*item.value, value, *target.element, "array element initializer");
+				}
+			}
+			if (expression.initializers.size() != target.array_length)
+				AddError(
+					expression.span,
+					"array literal has " + std::to_string(expression.initializers.size())
+						+ " element(s), expected " + std::to_string(target.array_length)
+				);
+			result.type = target;
+			return result;
+		}
+		AddError(
+			expression.span,
+			"compound literal cannot initialize type `" + target.ToString() + "`",
+			"compound literals initialize struct or fixed array types"
+		);
+		for (const Expr::InitializerItem& item: expression.initializers)
+			if (item.value)
+				CheckExpression(*item.value);
 		result.type = Type::Error();
 		return result;
 	}
@@ -3834,6 +4326,12 @@ namespace Rhenium
 					if (base && base->type.kind == Type::Kind::Array)
 						return ValidateGlobalConstant(*expression.first, initialized_globals);
 				}
+				if (expression.first)
+				{
+					const ExpressionInfo* base = m_model.Get(expression.first.get());
+					if (base && base->type.kind == Type::Kind::Struct)
+						return ValidateGlobalConstant(*expression.first, initialized_globals);
+				}
 				AddError(
 					expression.span,
 					"global constant initializer must be a compile-time constant"
@@ -3922,6 +4420,11 @@ namespace Rhenium
 			case Expr::Kind::Lut:
 				return expression.first
 				    && ValidateGlobalConstant(*expression.first, initialized_globals);
+			case Expr::Kind::CompoundLiteral:
+				for (const Expr::InitializerItem& item: expression.initializers)
+					if (!item.value || !ValidateGlobalConstant(*item.value, initialized_globals))
+						return false;
+				return true;
 			case Expr::Kind::Range:
 				AddError(
 					expression.span,

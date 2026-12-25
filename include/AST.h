@@ -60,6 +60,15 @@ namespace Rhenium
 			Lut,
 			Sizeof,
 			Alignof,
+			CompoundLiteral,
+		};
+
+		struct InitializerItem
+		{
+			SourceSpan            span;
+			SourceSpan            name_span;
+			std::string           field_name;
+			std::unique_ptr<Expr> value;
 		};
 
 		Kind                               kind = Kind::Integer;
@@ -74,6 +83,7 @@ namespace Rhenium
 		std::unique_ptr<Expr>              third;
 		std::unique_ptr<TypeSyntax>        type_operand;
 		std::vector<std::unique_ptr<Expr>> arguments;
+		std::vector<InitializerItem>       initializers;
 
 		Expr() = default;
 		Expr(Kind kind, SourceSpan span)
@@ -184,6 +194,24 @@ namespace Rhenium
 		std::vector<EnumCase> cases;
 	};
 
+	struct StructField
+	{
+		SourceSpan  span;
+		SourceSpan  name_span;
+		std::string name;
+		TypeSyntax  type;
+		bool        is_const = false;
+	};
+
+	struct StructDecl
+	{
+		SourceSpan                         span;
+		SourceSpan                         name_span;
+		std::string                        name;
+		std::vector<StructField>           fields;
+		std::vector<std::unique_ptr<Expr>> invariants;
+	};
+
 	struct GlobalDecl
 	{
 		SourceSpan            span;
@@ -199,6 +227,7 @@ namespace Rhenium
 		{
 			Function,
 			Enum,
+			Struct,
 			Global,
 		};
 
@@ -206,6 +235,7 @@ namespace Rhenium
 		SourceSpan                    span;
 		std::unique_ptr<FunctionDecl> function;
 		std::unique_ptr<EnumDecl>     enumeration;
+		std::unique_ptr<StructDecl>   structure;
 		std::unique_ptr<GlobalDecl>   global;
 	};
 

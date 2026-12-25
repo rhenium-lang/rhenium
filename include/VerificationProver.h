@@ -21,6 +21,7 @@ namespace Rhenium
 		RawPointerSafety,
 		RequiresClause,
 		LoopInvariant,
+		StructInvariant,
 		PossibleCondition,
 		NonredundantRequires,
 		AutomaticExtentFits,

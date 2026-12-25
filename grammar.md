@@ -9,9 +9,15 @@ module          ::= module-decl? declaration* EOF ;
 module-decl     ::= "module" qualified-name ";" ;
 qualified-name ::= IDENT ("." IDENT)* ;
 
-declaration     ::= function-decl | enum-decl | global-decl ;
+declaration     ::= function-decl | enum-decl | struct-decl | global-decl ;
 
 global-decl     ::= "const" type IDENT "=" expression ";" ;
+
+struct-decl     ::= "struct" IDENT "{"
+                    (struct-field | struct-invariant)*
+                    "}" ";"? ;
+struct-field    ::= "const"? type IDENT ";" ;
+struct-invariant ::= "invariant" expression ";" ;
 
 enum-decl       ::= "enum" IDENT (":" type)? "{"
                     enum-case (("," | ";") enum-case)* ("," | ";")?
@@ -100,7 +106,13 @@ member          ::= "." IDENT ;
 primary         ::= INTEGER | FLOAT | STRING | BYTE_STRING | BYTE_CHAR
                   | "true" | "false" | IDENT | "." IDENT
                   | ("sizeof" | "alignof") "(" type ")"
+                  | compound-literal
                   | "(" expression ")" | lut-expression ;
+
+compound-literal ::= (IDENT ("[" INTEGER "]")*)? "{"
+                     (compound-item ("," compound-item)* ","?)?
+                     "}" ;
+compound-item    ::= ("." IDENT "=")? expression ;
 
 lut-expression  ::= "lut" "(" "default" "=" expression ")" "{"
                     lut-entry* "}" ;

@@ -956,4 +956,90 @@ void bad(float64 f, i1 tiny) {
 		EXPECT_TRUE(HasMessage(bad_inc, "concrete integer lvalue"));
 		EXPECT_TRUE(HasMessage(bad_inc, "step `1` does not fit i1"));
 	}
+
+	TEST(RheniumTypeChecker, ValidatesStructLayoutsInvariantsConstFieldsAndCompoundLiterals)
+	{
+		Checked valid = TypeCheck(R"rhn(
+struct Padded {
+    u8 tag;
+    u32 value;
+    u8 tail;
+}
+
+struct Date {
+    const u16 year;
+    u8 month;
+    u8 day;
+    invariant month >= 1 && month <= 12;
+}
+
+const usize s_padded = sizeof(Padded);
+const usize a_padded = alignof(Padded);
+const usize s_date = sizeof(Date);
+const usize a_date = alignof(Date);
+const Date k_epoch = { .year = 1970, .month = 1, .day = 1 };
+const u8[3] k_bytes = { 1, 2, 3 };
+const u16 k_epoch_year = k_epoch.year;
+
+Date advance(Date d) {
+    d.month = 2;
+    return d;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(valid.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(valid.model.diagnostics));
+		auto global_value = [&](std::size_t decl_index)
+		{
+			const Expr* expr = valid.parsed.module->declarations[decl_index]->global->value.get();
+			const ExpressionInfo* info = valid.model.Get(expr);
+			return info && info->interval.known ? info->interval.lower : 999999u;
+		};
+		EXPECT_EQ(global_value(2), 12u); // u8(0) + pad(3) + u32(4) + u8(8) + tailpad(3) = 12
+		EXPECT_EQ(global_value(3), 4u);  // alignof(Padded) = 4
+		EXPECT_EQ(global_value(4), 4u);  // u16(0) + u8(2) + u8(3) = 4
+		EXPECT_EQ(global_value(5), 2u);  // alignof(Date) = 2
+
+		Checked const_field = TypeCheck(R"rhn(
+struct Date { const u16 year; u8 month; }
+void bad(Date d) { d.year = 2027; }
+)rhn");
+		EXPECT_TRUE(HasMessage(const_field, "assignment target is not mutable"));
+
+		Checked recursive = TypeCheck(R"rhn(
+struct A { B b; }
+struct B { A a; }
+)rhn");
+		EXPECT_TRUE(HasMessage(recursive, "recursive struct type"));
+
+		Checked empty_struct = TypeCheck("struct Empty {}");
+		EXPECT_TRUE(HasMessage(empty_struct, "must declare at least one field"));
+
+		Checked bad_literals = TypeCheck(R"rhn(
+struct Pair { u32 a; u32 b; }
+void bad() {
+    Pair p1 = { .a = 1, 2 };
+    Pair p2 = { .a = 1 };
+    Pair p3 = { .a = 1, .a = 2, .b = 3 };
+    Pair p4 = { .a = 1, .c = 2 };
+    u8[3] arr = { 1, 2 };
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(bad_literals, "cannot mix designated and positional"));
+		EXPECT_TRUE(HasMessage(bad_literals, "missing initializer for field `b`"));
+		EXPECT_TRUE(HasMessage(bad_literals, "duplicate initializer for field `a`"));
+		EXPECT_TRUE(HasMessage(bad_literals, "has no field `c`"));
+		EXPECT_TRUE(HasMessage(bad_literals, "array literal has 2 element(s), expected 3"));
+
+		Checked uninit_inv = TypeCheck(R"rhn(
+struct Pos { u32 v; invariant v > 0; }
+extern Pos foreign_make();
+void bad(usize n) {
+    Pos p;
+    Pos[n] arr;
+}
+)rhn");
+		EXPECT_TRUE(HasMessage(uninit_inv, "contains struct invariants and requires an explicit initializer"));
+		EXPECT_TRUE(HasMessage(uninit_inv, "runtime-sized array elements cannot require struct invariants"));
+		EXPECT_TRUE(HasMessage(uninit_inv, "extern function cannot return a struct with invariants"));
+	}
 }  // namespace

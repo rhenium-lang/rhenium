@@ -26,6 +26,7 @@
 	X(LLVMBuildBr)                                                                                 \
 	X(LLVMBuildCall2)                                                                              \
 	X(LLVMBuildCondBr)                                                                             \
+	X(LLVMBuildExtractValue)                                                                       \
 	X(LLVMBuildFAdd)                                                                               \
 	X(LLVMBuildFCmp)                                                                               \
 	X(LLVMBuildFDiv)                                                                               \
@@ -36,6 +37,7 @@
 	X(LLVMBuildFSub)                                                                               \
 	X(LLVMBuildGEP2)                                                                               \
 	X(LLVMBuildICmp)                                                                               \
+	X(LLVMBuildInsertValue)                                                                        \
 	X(LLVMBuildIntCast2)                                                                           \
 	X(LLVMBuildLShr)                                                                               \
 	X(LLVMBuildLoad2)                                                                              \
@@ -52,6 +54,7 @@
 	X(LLVMBuildSRem)                                                                               \
 	X(LLVMBuildShl)                                                                                \
 	X(LLVMBuildStore)                                                                              \
+	X(LLVMBuildStructGEP2)                                                                         \
 	X(LLVMBuildSub)                                                                                \
 	X(LLVMBuildTrunc)                                                                              \
 	X(LLVMBuildUDiv)                                                                               \
@@ -62,6 +65,7 @@
 	X(LLVMBuildZExt)                                                                               \
 	X(LLVMConstArray2)                                                                             \
 	X(LLVMConstInt)                                                                                \
+	X(LLVMConstNamedStruct)                                                                        \
 	X(LLVMConstRealOfStringAndSize)                                                                \
 	X(LLVMConstNeg)                                                                                \
 	X(LLVMConstNot)                                                                                \
@@ -95,6 +99,7 @@
 	X(LLVMGetParam)                                                                                \
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTypeKind)                                                                             \
+	X(LLVMGetUndef)                                                                                \
 	X(LLVMHalfTypeInContext)                                                                       \
 	X(LLVMInt1TypeInContext)                                                                       \
 	X(LLVMInt64TypeInContext)                                                                      \
@@ -117,6 +122,8 @@
 	X(LLVMSetTarget)                                                                               \
 	X(LLVMSetUnnamedAddress)                                                                       \
 	X(LLVMSetValueName2)                                                                           \
+	X(LLVMStructCreateNamed)                                                                       \
+	X(LLVMStructSetBody)                                                                           \
 	X(LLVMTargetMachineEmitToFile)                                                                 \
 	X(LLVMTypeOf)                                                                                  \
 	X(LLVMVerifyModule)                                                                            \

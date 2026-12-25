@@ -154,4 +154,47 @@ export c u32 xor_eq(u32 value) { return value; }
 			std::string::npos
 		);
 	}
+
+	TEST(RheniumForeignABI, EmitsStructDefinitionsForPointerSliceAndOutExports)
+	{
+		ParseResult parsed = Parser(R"rhn(
+module geo;
+
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+export c void set_point(out Point dst, i32 x, i32 y) {
+    dst = { .x = x, .y = y };
+}
+
+export c++ i32 first_x(const Point[] pts)
+requires pts.len > 0
+{
+    return pts[0].x;
+}
+)rhn")
+		                         .ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		const std::string header = GenerateForeignHeader(*parsed.module, semantics);
+		EXPECT_NE(header.find("typedef struct Point {"), std::string::npos);
+		EXPECT_NE(header.find("void set_point(Point* dst, int32_t x, int32_t y);"), std::string::npos);
+		EXPECT_NE(header.find("struct Point {"), std::string::npos);
+		EXPECT_NE(
+			header.find("int32_t first_x(const Point* pts, size_t pts_len);"),
+			std::string::npos
+		);
+
+		ParseResult by_val = Parser(R"rhn(
+struct Point { i32 x; }
+export c Point bad() { return { .x = 1 }; }
+)rhn")
+		                         .ParseModule();
+		ASSERT_FALSE(HasErrors(by_val.diagnostics));
+		SemanticModel by_val_sem = TypeChecker().Check(*by_val.module);
+		EXPECT_TRUE(HasErrors(by_val_sem.diagnostics));
+	}
 }  // namespace

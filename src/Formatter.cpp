@@ -25,6 +25,7 @@ namespace Rhenium
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
 				case TokenKind::KwEnum:
+				case TokenKind::KwStruct:
 				case TokenKind::KwConst:
 				case TokenKind::KwNoAlias:
 				case TokenKind::KwOut:
@@ -290,6 +291,78 @@ namespace Rhenium
 			CollectExpressionTypeSpans(expression->third.get(), spans);
 			for (const auto& argument: expression->arguments)
 				CollectExpressionTypeSpans(argument.get(), spans);
+			for (const auto& item: expression->initializers)
+				CollectExpressionTypeSpans(item.value.get(), spans);
+		}
+
+		struct InlineBraces
+		{
+			std::vector<std::size_t> left;
+			std::vector<std::size_t> right;
+		};
+
+		void CollectExpressionInlineBraces(const Expr* expression, InlineBraces& braces)
+		{
+			if (!expression)
+				return;
+			if (expression->kind == Expr::Kind::CompoundLiteral)
+			{
+				const std::size_t left_begin =
+					expression->type_operand ? expression->type_operand->span.end.offset
+					                         : expression->span.begin.offset;
+				braces.left.push_back(left_begin);
+				if (expression->span.end.offset > 0)
+					braces.right.push_back(expression->span.end.offset - 1);
+			}
+			CollectExpressionInlineBraces(expression->first.get(), braces);
+			CollectExpressionInlineBraces(expression->second.get(), braces);
+			CollectExpressionInlineBraces(expression->third.get(), braces);
+			for (const auto& argument: expression->arguments)
+				CollectExpressionInlineBraces(argument.get(), braces);
+			for (const auto& item: expression->initializers)
+				CollectExpressionInlineBraces(item.value.get(), braces);
+		}
+
+		void CollectStatementInlineBraces(const Stmt* statement, InlineBraces& braces)
+		{
+			if (!statement)
+				return;
+			CollectExpressionInlineBraces(statement->array_extent.get(), braces);
+			CollectExpressionInlineBraces(statement->expression.get(), braces);
+			CollectExpressionInlineBraces(statement->condition.get(), braces);
+			CollectExpressionInlineBraces(statement->invariant.get(), braces);
+			for (const auto& pattern: statement->patterns)
+				CollectExpressionInlineBraces(pattern.get(), braces);
+			for (const auto& child: statement->statements)
+				CollectStatementInlineBraces(child.get(), braces);
+			for (const auto& arm: statement->arms)
+				CollectStatementInlineBraces(arm.get(), braces);
+			CollectStatementInlineBraces(statement->initializer.get(), braces);
+			CollectStatementInlineBraces(statement->iteration.get(), braces);
+			CollectStatementInlineBraces(statement->then_branch.get(), braces);
+			CollectStatementInlineBraces(statement->else_branch.get(), braces);
+		}
+
+		InlineBraces CollectInlineBraces(const Module& module)
+		{
+			InlineBraces braces;
+			for (const auto& declaration: module.declarations)
+			{
+				if (declaration->function)
+				{
+					for (const auto& contract: declaration->function->contracts)
+						CollectExpressionInlineBraces(contract.get(), braces);
+					CollectStatementInlineBraces(declaration->function->body.get(), braces);
+				}
+				if (declaration->global)
+					CollectExpressionInlineBraces(declaration->global->value.get(), braces);
+				if (declaration->structure)
+					for (const auto& invariant: declaration->structure->invariants)
+						CollectExpressionInlineBraces(invariant.get(), braces);
+			}
+			std::sort(braces.left.begin(), braces.left.end());
+			std::sort(braces.right.begin(), braces.right.end());
+			return braces;
 		}
 
 		void CollectStatementTypeSpans(const Stmt* statement, std::vector<SourceSpan>& spans)
@@ -351,6 +424,13 @@ namespace Rhenium
 				}
 				if (declaration->enumeration)
 					spans.push_back(declaration->enumeration->underlying_type.span);
+				if (declaration->structure)
+				{
+					for (const StructField& field: declaration->structure->fields)
+						spans.push_back(field.type.span);
+					for (const auto& invariant: declaration->structure->invariants)
+						CollectExpressionTypeSpans(invariant.get(), spans);
+				}
 			}
 			return spans;
 		}
@@ -447,9 +527,12 @@ namespace Rhenium
 		Lexer                          lexer(source);
 		const std::vector<SourceSpan>  type_spans           = MergeTypeSpans(CollectTypeSpans(module));
 		const std::vector<std::size_t> label_colons         = CollectLabelColons(module);
+		const InlineBraces             inline_braces        = CollectInlineBraces(module);
+		std::vector<bool>              brace_is_inline;
 		std::size_t                    type_span_cursor     = 0;
 		TokenKind                      previous             = TokenKind::End;
 		bool                           previous_in_type     = false;
+		bool                           previous_inline_brace = false;
 		bool                           previous_parenthesis_wrapped = false;
 		unsigned                       brace_depth          = 0;
 		unsigned                       pending_conditionals = 0;
@@ -492,17 +575,60 @@ namespace Rhenium
 
 			if (token.kind == TokenKind::RightBrace)
 			{
+				const bool is_inline = !brace_is_inline.empty() && brace_is_inline.back();
+				if (!brace_is_inline.empty())
+					brace_is_inline.pop_back();
+				if (is_inline)
+				{
+					if (previous != TokenKind::LeftBrace)
+						writer.Space();
+					writer.Text("}");
+					previous              = token.kind;
+					previous_inline_brace = true;
+					previous_in_type      = false;
+					continue;
+				}
 				if (!writer.LineStart())
 					writer.NewLine();
 				writer.DecreaseIndent();
 				if (brace_depth != 0)
 					--brace_depth;
 				writer.Text("}");
-				previous = token.kind;
+				previous              = token.kind;
+				previous_inline_brace = false;
+				previous_in_type      = false;
 				continue;
 			}
 			if (token.kind == TokenKind::LeftBrace)
 			{
+				const bool is_inline =
+					!inline_braces.left.empty()
+					&& (std::binary_search(
+							inline_braces.left.begin(),
+							inline_braces.left.end(),
+							token.span.begin.offset
+						)
+					    || previous == TokenKind::Equal || previous == TokenKind::KwReturn
+					    || previous == TokenKind::Comma || previous == TokenKind::LeftParen
+					    || previous == TokenKind::Question || previous == TokenKind::Colon
+					    || (previous == TokenKind::LeftBrace && previous_inline_brace)
+					    || previous_in_type);
+				if (is_inline)
+				{
+					if (previous == TokenKind::KwReturn
+					    || (previous == TokenKind::LeftBrace && previous_inline_brace))
+						writer.Space();
+					writer.Text("{");
+					Lexer       lookahead = lexer;
+					const Token next      = lookahead.Next();
+					if (next.kind != TokenKind::RightBrace)
+						writer.Space();
+					brace_is_inline.push_back(true);
+					previous              = token.kind;
+					previous_inline_brace = true;
+					previous_in_type      = false;
+					continue;
+				}
 				const FunctionDecl* function_body =
 					ConsumeFunctionBody(module, function_body_declaration, token.span.begin.offset);
 				const bool separate_function_body =
@@ -516,10 +642,13 @@ namespace Rhenium
 				writer.NewLine();
 				writer.IncreaseIndent();
 				++brace_depth;
-				previous = token.kind;
+				brace_is_inline.push_back(false);
+				previous              = token.kind;
+				previous_inline_brace = false;
+				previous_in_type      = false;
 				continue;
 			}
-			if (previous == TokenKind::RightBrace)
+			if (previous == TokenKind::RightBrace && !previous_inline_brace)
 			{
 				if (token.kind == TokenKind::KwElse)
 					writer.Space();
@@ -533,6 +662,7 @@ namespace Rhenium
 				else if (!emitted_standalone_comment)
 					writer.NewLine(brace_depth == 0);
 			}
+			previous_inline_brace = false;
 			if (token.kind == TokenKind::Semicolon)
 			{
 				writer.Text(";");

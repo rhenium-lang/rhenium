@@ -538,6 +538,7 @@ namespace Rhenium
 				case VerificationTypeKind::Enum: return rounded_integer_bytes(type.bit_width);
 				case VerificationTypeKind::Float: return type.bit_width / 8u;
 				case VerificationTypeKind::Pointer: return 8;
+				case VerificationTypeKind::Struct: return type.byte_size;
 				case VerificationTypeKind::Array:
 					{
 						auto element = AutomaticElementSizeUpperBound(type.element, module);
@@ -1599,12 +1600,47 @@ namespace Rhenium
 					case VerificationOperation::Store:
 					case VerificationOperation::Assume:
 					case VerificationOperation::LoopInvariant:
+					case VerificationOperation::StructInvariant:
 					case VerificationOperation::Discard:
 					case VerificationOperation::Invalid: return InvalidTerm;
+					case VerificationOperation::Member:
+						{
+							if (instruction.operand_count == 1)
+							{
+								const ValueId base_val =
+									function.operands[instruction.first_operand];
+								if (InRange(base_val, function.values.size()))
+								{
+									const InstructionId def_id =
+										function.values[base_val.value].definition;
+									if (InRange(def_id, function.instructions.size()))
+									{
+										const VerificationInstruction& def =
+											function.instructions[def_id.value];
+										if (def.operation
+										        == VerificationOperation::ConstructAggregate
+										    && instruction.immediate < def.operand_count)
+										{
+											memo = ForValue(
+												function_id,
+												function.operands[def.first_operand
+												                  + instruction.immediate],
+												substitution,
+												substitution_generation
+											);
+											return memo;
+										}
+									}
+								}
+							}
+							term.operation = TermOperation::Opaque;
+							term.value     = value.value;
+							break;
+						}
 					case VerificationOperation::AllocateAutomatic:
 					case VerificationOperation::Index:
 					case VerificationOperation::BitExtract:
-					case VerificationOperation::Member:
+					case VerificationOperation::ConstructAggregate:
 					case VerificationOperation::Call:
 					case VerificationOperation::RangeHasNext:
 					case VerificationOperation::RangeElement:
@@ -5102,6 +5138,31 @@ namespace Rhenium
 			for (std::size_t place_index = 0; place_index < function.places.size(); ++place_index)
 			{
 				const VerificationPlace& place = function.places[place_index];
+				if (place.parent && InRange(place.symbol, function.symbols.size()))
+				{
+					const VerificationSymbolKind sym_kind =
+						function.symbols[place.symbol.value].kind;
+					if (sym_kind == VerificationSymbolKind::Parameter
+					    || sym_kind == VerificationSymbolKind::Global)
+					{
+						const TermId field_term = m_terms.Place(
+							function.id,
+							PlaceId::FromIndex(static_cast<std::uint32_t>(place_index))
+						);
+						facts.live_places.Set(field_term, 1);
+						if (const VerificationType* field_type = Type(place.type))
+						{
+							const Interval domain = DeclaredInterval(*field_type);
+							if (domain.known)
+								facts.intervals.Set(field_term, domain);
+							if (field_type->kind == VerificationTypeKind::Array)
+								facts.length_intervals.Set(
+									field_term,
+									Interval::Exact(static_cast<Int128>(field_type->array_length))
+								);
+						}
+					}
+				}
 				if (place.kind != VerificationPlaceKind::Aggregate
 				    || !InRange(place.region, function.regions.size())
 				    || function.regions[place.region.value].kind
@@ -5158,30 +5219,24 @@ namespace Rhenium
 			Facts bound(m_fact_storage);
 			SmallVector<TermId, 16> actual_terms;
 			SmallVector<TermId, 16> formal_terms;
-			std::uint32_t parameter_index = 0;
-			for (const VerificationSymbol& symbol: callee.symbols)
+			auto bind_leaf = [&](PlaceId formal_place, VerificationTypeId formal_type_id, TermId actual)
 			{
-				if (symbol.kind != VerificationSymbolKind::Parameter)
-					continue;
-				if (parameter_index >= call.operand_count)
-					break;
-				const ValueId argument = caller.operands[call.first_operand + parameter_index++];
-				const TermId  actual   = CanonicalAlias(m_terms.ForValue(caller.id, argument), caller_facts);
-				const TermId  formal   = m_terms.Place(callee.id, symbol.place);
+				const TermId canonical_actual = CanonicalAlias(actual, caller_facts);
+				const TermId formal           = m_terms.Place(callee.id, formal_place);
 				bound.live_places.Set(formal, 1);
-				actual_terms.push_back(actual);
+				actual_terms.push_back(canonical_actual);
 				formal_terms.push_back(formal);
 
-				Interval value = EvaluateTerm(actual, caller_facts);
-				const VerificationType* parameter_type = Type(symbol.type);
+				Interval                value          = EvaluateTerm(canonical_actual, caller_facts);
+				const VerificationType* parameter_type = Type(formal_type_id);
 				if (!value.known && parameter_type)
 					value = DeclaredInterval(*parameter_type);
 				if (value.known)
 					bound.intervals.Set(formal, value);
-				if (IsKnownNonzero(actual, caller_facts))
+				if (IsKnownNonzero(canonical_actual, caller_facts))
 					InsertSortedUnique(bound.nonzero, formal);
 				for (const auto& entry: caller_facts.not_equal_const)
-					if (entry.first == actual)
+					if (entry.first == canonical_actual)
 						InsertSortedUnique(
 							bound.not_equal_const,
 							std::pair<TermId, Int128>{formal, entry.second}
@@ -5191,12 +5246,93 @@ namespace Rhenium
 				    || (parameter_type->kind != VerificationTypeKind::Slice
 				        && parameter_type->kind != VerificationTypeKind::Array
 				        && parameter_type->kind != VerificationTypeKind::DynamicArray))
-					continue;
-				const Interval length = EvaluateLength(actual, caller_facts);
+					return;
+				const Interval length = EvaluateLength(canonical_actual, caller_facts);
 				if (length.known)
 					bound.length_intervals.Set(formal, length);
-				if (const std::uint64_t* minimum = caller_facts.minimum_lengths.Get(actual))
+				if (const std::uint64_t* minimum =
+				        caller_facts.minimum_lengths.Get(canonical_actual))
 					bound.minimum_lengths.Set(formal, *minimum);
+			};
+
+			auto find_child_place = [](const VerificationFunction& fn,
+			                           PlaceId                     parent,
+			                           std::uint32_t               field_index) -> PlaceId
+			{
+				for (std::size_t idx = 0; idx < fn.places.size(); ++idx)
+					if (fn.places[idx].parent == parent
+					    && fn.places[idx].field_index == field_index)
+						return PlaceId::FromIndex(static_cast<std::uint32_t>(idx));
+				return PlaceId::Invalid();
+			};
+
+			auto bind_recursive = [&](const auto&        self,
+			                          PlaceId            formal_place,
+			                          VerificationTypeId formal_type_id,
+			                          ValueId            actual_value,
+			                          PlaceId            actual_place) -> void
+			{
+				const VerificationType* formal_type = Type(formal_type_id);
+				if (formal_type && formal_type->kind == VerificationTypeKind::Struct)
+				{
+					const VerificationInstruction* def =
+						InRange(actual_value, caller.values.size())
+						    && InRange(
+								caller.values[actual_value.value].definition,
+								caller.instructions.size()
+							)
+						    ? &caller.instructions
+								  [caller.values[actual_value.value].definition.value]
+						    : nullptr;
+					if (!actual_place && def && def->operation == VerificationOperation::Load)
+						actual_place = def->place;
+					for (std::size_t idx = 0; idx < callee.places.size(); ++idx)
+					{
+						if (callee.places[idx].parent != formal_place)
+							continue;
+						const PlaceId child_formal =
+							PlaceId::FromIndex(static_cast<std::uint32_t>(idx));
+						const std::uint32_t field_idx = callee.places[idx].field_index;
+						ValueId             child_val;
+						PlaceId             child_actual_place;
+						if (def && def->operation == VerificationOperation::ConstructAggregate
+						    && field_idx < def->operand_count)
+							child_val = caller.operands[def->first_operand + field_idx];
+						else if (actual_place)
+							child_actual_place =
+								find_child_place(caller, actual_place, field_idx);
+						self(
+							self,
+							child_formal,
+							callee.places[idx].type,
+							child_val,
+							child_actual_place
+						);
+					}
+					return;
+				}
+				const TermId actual_term =
+					actual_value       ? m_terms.ForValue(caller.id, actual_value)
+					: actual_place     ? m_terms.Place(caller.id, actual_place)
+					                   : InvalidTerm;
+				bind_leaf(formal_place, formal_type_id, actual_term);
+			};
+
+			std::uint32_t parameter_index = 0;
+			for (const VerificationSymbol& symbol: callee.symbols)
+			{
+				if (symbol.kind != VerificationSymbolKind::Parameter)
+					continue;
+				if (parameter_index >= call.operand_count)
+					break;
+				const ValueId argument = caller.operands[call.first_operand + parameter_index++];
+				bind_recursive(
+					bind_recursive,
+					symbol.place,
+					symbol.type,
+					argument,
+					PlaceId::Invalid()
+				);
 			}
 
 			for (std::size_t left = 0; left < actual_terms.size(); ++left)
@@ -7003,6 +7139,11 @@ namespace Rhenium
 					default: return "assignment";
 				}
 			};
+			if (instruction.operation == VerificationOperation::Load && instruction.place)
+			{
+				facts.live_places.Set(m_terms.Place(function.id, instruction.place), 1);
+				return;
+			}
 			if (instruction.operation == VerificationOperation::CheckedAdd
 			    || instruction.operation == VerificationOperation::CheckedSubtract
 			    || instruction.operation == VerificationOperation::CheckedMultiply
@@ -8004,6 +8145,30 @@ namespace Rhenium
 						message
 					);
 				}
+			}
+			if (instruction.operation == VerificationOperation::StructInvariant
+			    && instruction.operand_count == 1)
+			{
+				const TermId condition = OperandTerm(function, instruction, 0);
+				if (instruction.invariant_role == VerificationInvariantRole::Assume)
+				{
+					RefineTrue(condition, facts);
+					return;
+				}
+				if (emit)
+				{
+					const std::string struct_name =
+						instruction.member ? std::string(m_module.String(instruction.member))
+						                   : std::string("<struct>");
+					Obligation(
+						VerificationObligationKind::StructInvariant,
+						instruction.origin,
+						ProveCondition(condition, facts),
+						"cannot establish struct invariant for `" + struct_name + "`",
+						"struct invariant declared at line " + std::to_string(instruction.immediate)
+					);
+				}
+				return;
 			}
 			if (instruction.operation == VerificationOperation::Call)
 				ProcessCall(function, instruction, facts, emit);

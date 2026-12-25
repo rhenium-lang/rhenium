@@ -43,6 +43,7 @@ namespace Rhenium
 
 		std::unique_ptr<Decl> ParseDeclaration();
 		std::unique_ptr<Decl> ParseEnumDeclaration();
+		std::unique_ptr<Decl> ParseStructDeclaration();
 		std::unique_ptr<Decl> ParseGlobalDeclaration(SourceSpan begin, TypeSyntax type, Token name);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
 			ExportLinkage export_linkage,
@@ -72,6 +73,7 @@ namespace Rhenium
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentClause(bool allow_label);
 		bool                  IsVariableDeclarationStart() const;
+		bool                  IsTypedCompoundLiteralStart() const;
 		bool                  IsCForClause() const;
 
 		std::unique_ptr<Expr> ParseExpression();
@@ -80,6 +82,10 @@ namespace Rhenium
 		std::unique_ptr<Expr> ParseUnary();
 		std::unique_ptr<Expr> ParsePostfix();
 		std::unique_ptr<Expr> ParsePrimary();
+		std::unique_ptr<Expr> ParseCompoundLiteral(
+			SourceSpan                  begin,
+			std::unique_ptr<TypeSyntax> explicit_type
+		);
 		std::unique_ptr<Expr> ParsePatternExpression();
 		std::unique_ptr<Expr> ParseLutExpression();
 		int                   BinaryPrecedence(TokenKind kind) const;
@@ -88,7 +94,8 @@ namespace Rhenium
 		Lexer                   m_lexer;
 		Token                   m_current;
 		Token                   m_previous;
-		std::size_t             m_consumed_tokens = 0;
+		std::size_t             m_consumed_tokens      = 0;
+		bool                    m_allow_struct_literal = true;
 		std::vector<Diagnostic> m_diagnostics;
 	};
 }  // namespace Rhenium

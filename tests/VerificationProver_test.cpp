@@ -1557,4 +1557,94 @@ requires data.len <= usize(u32.max)
 		EXPECT_FALSE(overflow.proof.complete);
 		EXPECT_TRUE(HasProofMessage(overflow.proof, "does not overflow"));
 	}
+
+	TEST(RheniumVerificationProver, ProvesStructFieldsCopiesContractsAndInvariants)
+	{
+		ProvedSource ok = Prove(R"rhn(
+struct Date {
+    const u16 year;
+    u8 month;
+    u8 day;
+    invariant month >= 1 && month <= 12;
+    invariant day >= 1 && day <= 31;
+}
+
+struct Range {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+}
+
+const Date k_epoch = { .year = 1970, .month = 1, .day = 1 };
+
+u8 months_left(Date d) {
+    return 12 - d.month;
+}
+
+u32 span(Range r) {
+    return r.hi - r.lo;
+}
+
+u32 ordered_diff(Range r)
+requires r.hi <= 100
+{
+    return r.hi - r.lo;
+}
+
+u64 use_structs(u8 m) {
+    if (m < 1 || m > 12) {
+        return 0;
+    }
+    Date d = { .year = 2026, .month = m, .day = 15 };
+    Date copy = d;
+    if (copy.month < 12) {
+        copy.month++;
+    }
+    Range r = { .lo = 10, .hi = 50 };
+    const u32 d1 = ordered_diff(r);
+    const u32 d2 = ordered_diff(Range{ .lo = 5, .hi = 25 });
+    return u64(months_left(copy)) + u64(span(r)) + u64(d1) + u64(d2);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		EXPECT_TRUE(ok.proof.complete) << DumpVerificationIR(ok.verification.module);
+
+		ProvedSource bad_ctor = Prove(R"rhn(
+struct Date { u8 month; invariant month >= 1 && month <= 12; }
+Date bad() { return { .month = 13 }; }
+)rhn");
+		EXPECT_FALSE(bad_ctor.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_ctor.proof, "cannot establish struct invariant for `Date`"));
+
+		ProvedSource bad_mutate = Prove(R"rhn(
+struct Date { u8 month; invariant month >= 1 && month <= 12; }
+Date bad(Date d, u8 next) {
+    d.month = next;
+    return d;
+}
+)rhn");
+		EXPECT_FALSE(bad_mutate.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_mutate.proof, "cannot establish struct invariant for `Date`"));
+
+		ProvedSource bad_global = Prove(R"rhn(
+struct Date { u8 month; invariant month >= 1 && month <= 12; }
+const Date k_bad = { .month = 0 };
+)rhn");
+		EXPECT_FALSE(bad_global.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_global.proof, "cannot establish struct invariant for `Date`"));
+
+		ProvedSource bad_out_field = Prove(R"rhn(
+struct Date { u8 month; invariant month >= 1 && month <= 12; }
+void smash(out u8 x) { x = 0; }
+Date bad(Date d) {
+    smash(d.month);
+    return d;
+}
+)rhn");
+		EXPECT_FALSE(bad_out_field.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_out_field.proof, "cannot establish struct invariant for `Date`"));
+	}
 }  // namespace

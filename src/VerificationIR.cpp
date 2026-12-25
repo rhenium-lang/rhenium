@@ -140,6 +140,7 @@ namespace Rhenium
 				case Type::Kind::Slice: return VerificationTypeKind::Slice;
 				case Type::Kind::Pointer: return VerificationTypeKind::Pointer;
 				case Type::Kind::Enum: return VerificationTypeKind::Enum;
+				case Type::Kind::Struct: return VerificationTypeKind::Struct;
 			}
 			return VerificationTypeKind::Error;
 		}
@@ -152,6 +153,7 @@ namespace Rhenium
 				case VerificationOperation::Store:
 				case VerificationOperation::Assume:
 				case VerificationOperation::LoopInvariant:
+				case VerificationOperation::StructInvariant:
 				case VerificationOperation::Discard: return false;
 				default: return true;
 			}
@@ -264,6 +266,8 @@ namespace Rhenium
 				case VerificationOperation::RangeHasNext: return "range.has_next";
 				case VerificationOperation::RangeElement: return "range.element";
 				case VerificationOperation::LookupTable: return "lookup_table";
+				case VerificationOperation::ConstructAggregate: return "aggregate.construct";
+				case VerificationOperation::StructInvariant: return "struct.invariant";
 				case VerificationOperation::Discard: return "discard";
 			}
 			return "invalid";
@@ -294,6 +298,7 @@ namespace Rhenium
 				case VerificationInvariantRole::Entry: return "entry";
 				case VerificationInvariantRole::BackEdge: return "back-edge";
 				case VerificationInvariantRole::ContinueEdge: return "continue-edge";
+				case VerificationInvariantRole::StructCheck: return "struct-check";
 			}
 			return "invalid";
 		}
@@ -304,6 +309,7 @@ namespace Rhenium
 			VerificationTypeId   element;
 			VerificationStringId name;
 			std::uint64_t         array_length;
+			std::uint64_t         byte_size;
 			std::uint32_t         bit_width;
 			bool                  is_signed;
 			bool                  is_const;
@@ -311,8 +317,9 @@ namespace Rhenium
 			bool operator==(const TypeKey& other) const
 			{
 				return kind == other.kind && element == other.element && name == other.name
-				    && array_length == other.array_length && bit_width == other.bit_width
-				    && is_signed == other.is_signed && is_const == other.is_const;
+				    && array_length == other.array_length && byte_size == other.byte_size
+				    && bit_width == other.bit_width && is_signed == other.is_signed
+				    && is_const == other.is_const;
 			}
 		};
 
@@ -329,6 +336,7 @@ namespace Rhenium
 				mix(key.element.value);
 				mix(key.name.value);
 				mix(key.array_length);
+				mix(key.byte_size);
 				mix(key.bit_width);
 				mix(key.is_signed);
 				mix(key.is_const);
@@ -458,10 +466,46 @@ namespace Rhenium
 				bool                    out = false
 			);
 			SymbolId SymbolForExpression(const Expr& expression, OriginId origin);
+			bool     IsDirectPlaceChain(const Expr& expression) const;
+			void     CreateStructFieldPlaces(
+				SymbolId    symbol,
+				PlaceId     parent_place,
+				RegionId    parent_region,
+				const Type& type,
+				OriginId    origin,
+				bool        parent_mutable
+			);
+			PlaceId  FieldPlace(PlaceId parent, std::uint32_t field_index) const;
 			PlaceId  PlaceForExpression(const Expr& expression, OriginId origin);
 			RegionId RegionForExpression(const Expr& expression, OriginId origin);
 			RegionId UnknownRegion(OriginId origin);
 			ValueId  LoadExpressionPlace(const Expr& expression, OriginId origin);
+			void     StoreStructPlace(
+				const Type& type,
+				PlaceId     target_place,
+				ValueId     source_value,
+				const Expr* source_expr,
+				OriginId    origin
+			);
+			void     EmitStructInvariantsForValues(
+				const StructSymbol&         structure,
+				const std::vector<ValueId>& field_values,
+				VerificationInvariantRole   role,
+				OriginId                    origin
+			);
+			void     EmitStructInvariantsForPlace(
+				const Type&               type,
+				PlaceId                   place,
+				VerificationInvariantRole role,
+				OriginId                  origin,
+				bool                      recursive
+			);
+			void     EmitEnclosingStructInvariantChecks(const Expr& target, OriginId origin);
+			void     AddRecursivePlaceWriteEffects(
+				InstructionId instruction,
+				PlaceId       place,
+				RegionId      region
+			);
 			void      RegisterParameters();
 			void      RegisterLabels(const Stmt* statement);
 			void      LowerStatement(const Stmt& statement, OriginId parent);
@@ -490,9 +534,11 @@ namespace Rhenium
 			std::uint32_t                   m_wrapping_depth = 0;
 			std::uint32_t                   m_condition_depth = 0;
 			RegionId                       m_unknown_region;
-			FlatMap<const void*, SymbolId> m_symbols;
-			FlatMap<const Stmt*, BlockId>  m_labels;
-			LoopStack                      m_loops;
+			FlatMap<const void*, SymbolId>                m_symbols;
+			FlatMap<std::uint64_t, PlaceId>               m_field_places;
+			FlatMap<const Stmt*, BlockId>                 m_labels;
+			std::vector<std::pair<const void*, ValueId>>  m_invariant_bindings;
+			LoopStack                                     m_loops;
 		};
 
 		class ModuleBuilder
@@ -500,6 +546,7 @@ namespace Rhenium
 		public:
 			VerificationBuildResult Build(const Module& ast_module, const SemanticModel& model)
 			{
+				m_model = &model;
 				m_result.module.origin = Origin(
 					ast_module.span,
 					OriginKind::Module,
@@ -656,11 +703,19 @@ namespace Rhenium
 				                                                     : VerificationTypeId::Invalid();
 				const VerificationStringId name = type.name.empty() ? VerificationStringId::Invalid()
 				                                                        : String(type.name);
+				std::uint64_t byte_size = 0;
+				if (type.kind == Type::Kind::Struct && m_model)
+				{
+					const auto found = m_model->structs.find(type.name);
+					if (found != m_model->structs.end() && found->second.layout_valid)
+						byte_size = found->second.size;
+				}
 				const TypeKey key{
 					LowerTypeKind(type.kind),
 					element,
 					name,
 					type.array_length,
+					byte_size,
 					type.bit_width,
 					type.is_signed,
 					type.is_const,
@@ -678,6 +733,7 @@ namespace Rhenium
 						key.element,
 						key.name,
 						key.array_length,
+						key.byte_size,
 						key.bit_width,
 						key.is_signed,
 						key.is_const,
@@ -733,6 +789,7 @@ namespace Rhenium
 			}
 
 			friend class FunctionBuilder;
+			const SemanticModel*    m_model = nullptr;
 			VerificationBuildResult m_result;
 			std::vector<StringSlot> m_string_slots;
 			std::size_t             m_string_count = 0;
@@ -1080,7 +1137,8 @@ namespace Rhenium
 			);
 			const VerificationTypeId type_id = TypeFor(type);
 			VerificationPlaceKind place_kind = VerificationPlaceKind::Scalar;
-			if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+			if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray
+			    || type.kind == Type::Kind::Struct)
 				place_kind = VerificationPlaceKind::Aggregate;
 			else if (type.kind == Type::Kind::Slice)
 				place_kind = VerificationPlaceKind::Slice;
@@ -1103,7 +1161,16 @@ namespace Rhenium
 				static_cast<std::uint32_t>(m_function.places.size())
 			);
 			m_function.places.push_back(
-				VerificationPlace{symbol, type_id, region, origin, place_kind, is_mutable}
+				VerificationPlace{
+					symbol,
+					type_id,
+					region,
+					origin,
+					PlaceId::Invalid(),
+					std::numeric_limits<std::uint32_t>::max(),
+					place_kind,
+					is_mutable,
+				}
 			);
 			m_function.symbols.push_back(
 				VerificationSymbol{
@@ -1119,7 +1186,85 @@ namespace Rhenium
 			);
 			if (identity)
 				m_symbols.Insert(identity, symbol);
+			if (type.kind == Type::Kind::Struct)
+				CreateStructFieldPlaces(symbol, place, region, type, origin, is_mutable);
 			return symbol;
+		}
+
+		void FunctionBuilder::CreateStructFieldPlaces(
+			SymbolId    symbol,
+			PlaceId     parent_place,
+			RegionId    parent_region,
+			const Type& type,
+			OriginId    origin,
+			bool        parent_mutable
+		)
+		{
+			const auto found = m_model.structs.find(type.name);
+			if (found == m_model.structs.end())
+				return;
+			for (const StructFieldSymbol& field: found->second.fields)
+			{
+				VerificationPlaceKind field_kind = VerificationPlaceKind::Scalar;
+				if (field.type.kind == Type::Kind::Array || field.type.kind == Type::Kind::Struct
+				    || field.type.kind == Type::Kind::DynamicArray)
+					field_kind = VerificationPlaceKind::Aggregate;
+				else if (field.type.kind == Type::Kind::Slice)
+					field_kind = VerificationPlaceKind::Slice;
+				else if (field.type.kind == Type::Kind::Pointer)
+					field_kind = VerificationPlaceKind::Pointer;
+				const PlaceId field_place = PlaceId::FromIndex(
+					static_cast<std::uint32_t>(m_function.places.size())
+				);
+				const bool field_mutable = parent_mutable && !field.is_const;
+				m_function.places.push_back(
+					VerificationPlace{
+						symbol,
+						TypeFor(field.type),
+						parent_region,
+						origin,
+						parent_place,
+						field.index,
+						field_kind,
+						field_mutable,
+					}
+				);
+				const std::uint64_t key =
+					(static_cast<std::uint64_t>(parent_place.value) << 32) | field.index;
+				m_field_places.Insert(key, field_place);
+				if (field.type.kind == Type::Kind::Struct)
+					CreateStructFieldPlaces(
+						symbol,
+						field_place,
+						parent_region,
+						field.type,
+						origin,
+						field_mutable
+					);
+			}
+		}
+
+		PlaceId FunctionBuilder::FieldPlace(PlaceId parent, std::uint32_t field_index) const
+		{
+			if (!parent)
+				return PlaceId::Invalid();
+			const std::uint64_t key =
+				(static_cast<std::uint64_t>(parent.value) << 32) | field_index;
+			const PlaceId* found = m_field_places.Find(key);
+			return found ? *found : PlaceId::Invalid();
+		}
+
+		bool FunctionBuilder::IsDirectPlaceChain(const Expr& expression) const
+		{
+			if (expression.kind == Expr::Kind::Name)
+				return true;
+			if (expression.kind == Expr::Kind::Member && expression.first)
+			{
+				const ExpressionInfo* base = m_model.Get(expression.first.get());
+				return base && base->type.kind == Type::Kind::Struct
+				    && IsDirectPlaceChain(*expression.first);
+			}
+			return false;
 		}
 
 		SymbolId FunctionBuilder::SymbolForExpression(const Expr& expression, OriginId origin)
@@ -1151,8 +1296,25 @@ namespace Rhenium
 				         ? m_function.symbols[symbol.value].place
 				         : PlaceId::Invalid();
 			}
-			if ((expression.kind == Expr::Kind::Index || expression.kind == Expr::Kind::Member)
-			    && expression.first)
+			if (expression.kind == Expr::Kind::Member && expression.first)
+			{
+				const ExpressionInfo* base = m_model.Get(expression.first.get());
+				if (base && base->type.kind == Type::Kind::Struct
+				    && IsDirectPlaceChain(*expression.first))
+				{
+					const PlaceId parent = PlaceForExpression(*expression.first, origin);
+					const auto    found  = m_model.structs.find(base->type.name);
+					if (parent && found != m_model.structs.end())
+					{
+						const auto field_it = found->second.field_indices.find(expression.text);
+						if (field_it != found->second.field_indices.end())
+							if (const PlaceId field_place = FieldPlace(parent, field_it->second))
+								return field_place;
+					}
+				}
+				return PlaceForExpression(*expression.first, origin);
+			}
+			if (expression.kind == Expr::Kind::Index && expression.first)
 				return PlaceForExpression(*expression.first, origin);
 			return PlaceId::Invalid();
 		}
@@ -1259,6 +1421,322 @@ namespace Rhenium
 						m_function.instructions[store.value].region,
 					}
 				);
+				if (!parameter.out && parameter.type.kind == Type::Kind::Struct)
+				{
+					const auto struct_it = m_model.structs.find(parameter.type.name);
+					if (struct_it != m_model.structs.end() && struct_it->second.contains_invariants)
+						EmitStructInvariantsForPlace(
+							parameter.type,
+							m_function.symbols[symbol.value].place,
+							VerificationInvariantRole::Assume,
+							origin,
+							true
+						);
+				}
+			}
+		}
+
+		void FunctionBuilder::EmitStructInvariantsForValues(
+			const StructSymbol&         structure,
+			const std::vector<ValueId>& field_values,
+			VerificationInvariantRole   role,
+			OriginId                    origin
+		)
+		{
+			if (!structure.declaration || structure.declaration->invariants.empty())
+				return;
+			const std::size_t saved = m_invariant_bindings.size();
+			const std::size_t count =
+				std::min(structure.declaration->fields.size(), field_values.size());
+			for (std::size_t index = 0; index < count; ++index)
+				m_invariant_bindings.emplace_back(
+					&structure.declaration->fields[index],
+					field_values[index]
+				);
+			for (const auto& invariant: structure.declaration->invariants)
+			{
+				const OriginId inv_origin =
+					role == VerificationInvariantRole::Assume
+						? NewOrigin(invariant->span, OriginKind::Contract, origin)
+						: origin;
+				const ValueId       condition   = LowerExpression(*invariant, inv_origin);
+				const InstructionId instruction = Emit(
+					VerificationOperation::StructInvariant,
+					VerificationTypeId::Invalid(),
+					inv_origin,
+					&condition,
+					1
+				);
+				m_function.instructions[instruction.value].invariant_role = role;
+				m_function.instructions[instruction.value].member         = String(structure.name);
+				m_function.instructions[instruction.value].immediate = invariant->span.begin.line;
+			}
+			m_invariant_bindings.resize(saved);
+		}
+
+		void FunctionBuilder::EmitStructInvariantsForPlace(
+			const Type&               type,
+			PlaceId                   place,
+			VerificationInvariantRole role,
+			OriginId                  origin,
+			bool                      recursive
+		)
+		{
+			if (type.kind != Type::Kind::Struct || !place)
+				return;
+			const auto found = m_model.structs.find(type.name);
+			if (found == m_model.structs.end())
+				return;
+			const StructSymbol& structure = found->second;
+			if (recursive)
+			{
+				for (const StructFieldSymbol& field: structure.fields)
+				{
+					if (field.type.kind == Type::Kind::Struct)
+						if (const PlaceId child = FieldPlace(place, field.index))
+							EmitStructInvariantsForPlace(field.type, child, role, origin, true);
+				}
+			}
+			if (!structure.has_invariants)
+				return;
+			std::vector<ValueId> field_values;
+			field_values.reserve(structure.fields.size());
+			for (const StructFieldSymbol& field: structure.fields)
+			{
+				const PlaceId       child = FieldPlace(place, field.index);
+				const InstructionId load =
+					Emit(VerificationOperation::Load, TypeFor(field.type), origin);
+				m_function.instructions[load.value].place = child;
+				if (InRange(child, m_function.places.size()))
+					m_function.instructions[load.value].region =
+						m_function.places[child.value].region;
+				field_values.push_back(m_function.instructions[load.value].result);
+			}
+			EmitStructInvariantsForValues(structure, field_values, role, origin);
+		}
+
+		void FunctionBuilder::EmitEnclosingStructInvariantChecks(
+			const Expr& target,
+			OriginId    origin
+		)
+		{
+			const Expr* current = &target;
+			while (current && current->kind == Expr::Kind::Member && current->first)
+			{
+				const ExpressionInfo* base_info = m_model.Get(current->first.get());
+				if (base_info && base_info->type.kind == Type::Kind::Struct
+				    && IsDirectPlaceChain(*current->first))
+				{
+					const PlaceId parent_place = PlaceForExpression(*current->first, origin);
+					EmitStructInvariantsForPlace(
+						base_info->type,
+						parent_place,
+						VerificationInvariantRole::StructCheck,
+						origin,
+						false
+					);
+				}
+				current = current->first.get();
+			}
+		}
+
+		void FunctionBuilder::StoreStructPlace(
+			const Type& type,
+			PlaceId     target_place,
+			ValueId     source_value,
+			const Expr* source_expr,
+			OriginId    origin
+		)
+		{
+			const auto found = m_model.structs.find(type.name);
+			if (found == m_model.structs.end() || !target_place)
+				return;
+			const StructSymbol& structure = found->second;
+			const VerificationInstruction* source_def =
+				InRange(source_value, m_function.values.size())
+				    && InRange(
+						m_function.values[source_value.value].definition,
+						m_function.instructions.size()
+					)
+				    ? &m_function.instructions[m_function.values[source_value.value].definition.value]
+				    : nullptr;
+			const bool from_aggregate =
+				source_def && source_def->operation == VerificationOperation::ConstructAggregate
+				&& source_def->operand_count == structure.fields.size();
+			const PlaceId source_place =
+				source_expr && IsDirectPlaceChain(*source_expr)
+					? PlaceForExpression(*source_expr, origin)
+					: PlaceId::Invalid();
+
+			for (const StructFieldSymbol& field: structure.fields)
+			{
+				const PlaceId dst_field = FieldPlace(target_place, field.index);
+				if (!dst_field)
+					continue;
+				ValueId field_value;
+				const Expr* field_expr = nullptr;
+				if (from_aggregate)
+				{
+					field_value = m_function.operands[source_def->first_operand + field.index];
+				}
+				else if (source_place)
+				{
+					const PlaceId src_field = FieldPlace(source_place, field.index);
+					if (src_field)
+					{
+						const InstructionId load =
+							Emit(VerificationOperation::Load, TypeFor(field.type), origin);
+						m_function.instructions[load.value].place = src_field;
+						if (InRange(src_field, m_function.places.size()))
+							m_function.instructions[load.value].region =
+								m_function.places[src_field.value].region;
+						field_value = m_function.instructions[load.value].result;
+					}
+				}
+				if (!field_value)
+				{
+					const InstructionId extract = Emit(
+						VerificationOperation::Member,
+						TypeFor(field.type),
+						origin,
+						&source_value,
+						1
+					);
+					m_function.instructions[extract.value].member    = String(field.name);
+					m_function.instructions[extract.value].immediate = field.index;
+					field_value = m_function.instructions[extract.value].result;
+				}
+				if (field.type.kind == Type::Kind::Struct)
+				{
+					if (source_place)
+					{
+						const PlaceId src_field = FieldPlace(source_place, field.index);
+						if (src_field)
+						{
+							// Copy nested struct fields directly by recursive place copy.
+							const VerificationInstruction* nested_def =
+								InRange(field_value, m_function.values.size())
+								    ? &m_function.instructions
+										  [m_function.values[field_value.value].definition.value]
+								    : nullptr;
+							(void)nested_def;
+							auto copy_nested = [&](const auto& self,
+							                       const Type& nested_type,
+							                       PlaceId     dst_p,
+							                       PlaceId     src_p) -> void
+							{
+								const auto nested_it = m_model.structs.find(nested_type.name);
+								if (nested_it == m_model.structs.end())
+									return;
+								for (const StructFieldSymbol& nf: nested_it->second.fields)
+								{
+									const PlaceId d = FieldPlace(dst_p, nf.index);
+									const PlaceId s = FieldPlace(src_p, nf.index);
+									if (!d || !s)
+										continue;
+									if (nf.type.kind == Type::Kind::Struct)
+										self(self, nf.type, d, s);
+									else
+									{
+										const InstructionId l = Emit(
+											VerificationOperation::Load,
+											TypeFor(nf.type),
+											origin
+										);
+										m_function.instructions[l.value].place = s;
+										const ValueId v = m_function.instructions[l.value].result;
+										const InstructionId st = Emit(
+											VerificationOperation::Store,
+											VerificationTypeId::Invalid(),
+											origin,
+											&v,
+											1
+										);
+										m_function.instructions[st.value].place = d;
+										AddEffect(
+											st,
+											VerificationEffect{
+												VerificationEffectKind::WritePlace,
+												d,
+												RegionId::Invalid(),
+											}
+										);
+									}
+								}
+							};
+							copy_nested(copy_nested, field.type, dst_field, src_field);
+							continue;
+						}
+					}
+					StoreStructPlace(field.type, dst_field, field_value, field_expr, origin);
+				}
+				else
+				{
+					const InstructionId store = Emit(
+						VerificationOperation::Store,
+						VerificationTypeId::Invalid(),
+						origin,
+						&field_value,
+						1
+					);
+					m_function.instructions[store.value].place = dst_field;
+					AddEffect(
+						store,
+						VerificationEffect{
+							VerificationEffectKind::WritePlace,
+							dst_field,
+							RegionId::Invalid(),
+						}
+					);
+				}
+			}
+
+			const InstructionId root_store = Emit(
+				VerificationOperation::Store,
+				VerificationTypeId::Invalid(),
+				origin,
+				&source_value,
+				1
+			);
+			m_function.instructions[root_store.value].place = target_place;
+			m_function.instructions[root_store.value].region =
+				m_function.places[target_place.value].region;
+			AddEffect(
+				root_store,
+				VerificationEffect{
+					VerificationEffectKind::WritePlace,
+					target_place,
+					m_function.instructions[root_store.value].region,
+				}
+			);
+			if (!from_aggregate && !source_place && structure.contains_invariants)
+				EmitStructInvariantsForPlace(
+					type,
+					target_place,
+					VerificationInvariantRole::Assume,
+					origin,
+					true
+				);
+		}
+
+		void FunctionBuilder::AddRecursivePlaceWriteEffects(
+			InstructionId instruction,
+			PlaceId       place,
+			RegionId      region
+		)
+		{
+			AddEffect(
+				instruction,
+				VerificationEffect{VerificationEffectKind::WritePlace, place, region}
+			);
+			for (std::size_t index = 0; index < m_function.places.size(); ++index)
+			{
+				if (m_function.places[index].parent == place)
+					AddRecursivePlaceWriteEffects(
+						instruction,
+						PlaceId::FromIndex(static_cast<std::uint32_t>(index)),
+						RegionId::Invalid()
+					);
 			}
 		}
 
@@ -1420,17 +1898,28 @@ namespace Rhenium
 				const PlaceId place   = PlaceForExpression(argument, origin);
 				const RegionId region = RegionForExpression(argument, origin);
 				if (parameter.out)
-					AddEffect(
-						instruction,
-						VerificationEffect{
-							!place ? VerificationEffectKind::UnknownWrite
-							: argument.kind == Expr::Kind::Name
-							  ? VerificationEffectKind::WritePlace
-							  : VerificationEffectKind::WriteRegion,
-							place,
-							region,
-						}
-					);
+				{
+					if (!place)
+						AddEffect(
+							instruction,
+							VerificationEffect{
+								VerificationEffectKind::UnknownWrite,
+								place,
+								region,
+							}
+						);
+					else if (IsDirectPlaceChain(argument))
+						AddRecursivePlaceWriteEffects(instruction, place, region);
+					else
+						AddEffect(
+							instruction,
+							VerificationEffect{
+								VerificationEffectKind::WriteRegion,
+								place,
+								region,
+							}
+						);
+				}
 				if (parameter.type.kind != Type::Kind::Slice
 				    && parameter.type.kind != Type::Kind::Pointer)
 					continue;
@@ -1505,7 +1994,37 @@ namespace Rhenium
 				callee == m_model.functions.end() ? nullptr : &callee->second,
 				origin
 			);
-			return m_function.instructions[call.value].result;
+			const ValueId call_result = m_function.instructions[call.value].result;
+			if (callee != m_model.functions.end())
+			{
+				const std::size_t count =
+					std::min(callee->second.parameters.size(), expression.arguments.size());
+				for (std::size_t index = 0; index < count; ++index)
+				{
+					const ParameterSymbol& parameter = callee->second.parameters[index];
+					if (!parameter.out)
+						continue;
+					const Expr&           argument = *expression.arguments[index];
+					const ExpressionInfo* arg_info = m_model.Get(&argument);
+					if (arg_info && arg_info->type.kind == Type::Kind::Struct
+					    && IsDirectPlaceChain(argument))
+					{
+						const auto struct_it = m_model.structs.find(arg_info->type.name);
+						if (struct_it != m_model.structs.end()
+						    && struct_it->second.contains_invariants)
+							EmitStructInvariantsForPlace(
+								arg_info->type,
+								PlaceForExpression(argument, origin),
+								VerificationInvariantRole::Assume,
+								origin,
+								true
+							);
+					}
+					if (argument.kind == Expr::Kind::Member)
+						EmitEnclosingStructInvariantChecks(argument, origin);
+				}
+			}
+			return call_result;
 		}
 
 		ValueId FunctionBuilder::LowerExpression(const Expr& expression, OriginId parent)
@@ -1559,8 +2078,16 @@ namespace Rhenium
 					}
 				case Expr::Kind::Name:
 					{
-						const ExpressionInfo* info   = m_model.Get(&expression);
-						const auto            global = m_model.globals.find(expression.text);
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->symbol)
+						{
+							for (auto it = m_invariant_bindings.rbegin();
+							     it != m_invariant_bindings.rend();
+							     ++it)
+								if (it->first == info->symbol)
+									return it->second;
+						}
+						const auto global = m_model.globals.find(expression.text);
 						if (info && global != m_model.globals.end()
 						    && info->symbol == global->second.symbol
 						    && (info->type.IsConcreteInteger() || info->type == Type::Bool()
@@ -1772,6 +2299,28 @@ namespace Rhenium
 							m_function.instructions[constant.value].immediate = info->interval.lower;
 							return m_function.instructions[constant.value].result;
 						}
+						if (expression.first)
+						{
+							const ExpressionInfo* base_info = m_model.Get(expression.first.get());
+							if (base_info && base_info->type.kind == Type::Kind::Struct
+							    && IsDirectPlaceChain(*expression.first))
+							{
+								const PlaceId field_place = PlaceForExpression(expression, origin);
+								if (field_place)
+								{
+									const InstructionId load = Emit(
+										VerificationOperation::Load,
+										TypeFor(expression),
+										origin
+									);
+									m_function.instructions[load.value].place = field_place;
+									if (InRange(field_place, m_function.places.size()))
+										m_function.instructions[load.value].region =
+											m_function.places[field_place.value].region;
+									return m_function.instructions[load.value].result;
+								}
+							}
+						}
 						const ValueId base = LowerExpression(*expression.first, origin);
 						const VerificationOperation operation = expression.text == "len"
 						                                               ? VerificationOperation::Length
@@ -1786,6 +2335,22 @@ namespace Rhenium
 						m_function.instructions[instruction.value].member = String(expression.text);
 						m_function.instructions[instruction.value].place = PlaceForExpression(expression, origin);
 						m_function.instructions[instruction.value].region = RegionForExpression(expression, origin);
+						if (expression.first)
+						{
+							const ExpressionInfo* base_info = m_model.Get(expression.first.get());
+							if (base_info && base_info->type.kind == Type::Kind::Struct)
+							{
+								const auto struct_it = m_model.structs.find(base_info->type.name);
+								if (struct_it != m_model.structs.end())
+								{
+									const auto field_it =
+										struct_it->second.field_indices.find(expression.text);
+									if (field_it != struct_it->second.field_indices.end())
+										m_function.instructions[instruction.value].immediate =
+											field_it->second;
+								}
+							}
+						}
 						return m_function.instructions[instruction.value].result;
 					}
 				case Expr::Kind::Range:
@@ -1827,6 +2392,68 @@ namespace Rhenium
 							m_function.instructions[instruction.value].immediate =
 								info->interval.lower;
 						return m_function.instructions[instruction.value].result;
+					}
+				case Expr::Kind::CompoundLiteral:
+					{
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (!info)
+							return ValueId::Invalid();
+						if (info->type.kind == Type::Kind::Struct)
+						{
+							const auto found = m_model.structs.find(info->type.name);
+							if (found == m_model.structs.end())
+								return ValueId::Invalid();
+							const StructSymbol&  structure = found->second;
+							std::vector<ValueId> field_values(
+								structure.fields.size(),
+								ValueId::Invalid()
+							);
+							for (std::size_t index = 0; index < expression.initializers.size();
+							     ++index)
+							{
+								const Expr::InitializerItem& item = expression.initializers[index];
+								if (!item.value)
+									continue;
+								std::size_t field_index = index;
+								if (!item.field_name.empty())
+								{
+									const auto it = structure.field_indices.find(item.field_name);
+									if (it == structure.field_indices.end())
+										continue;
+									field_index = it->second;
+								}
+								if (field_index < field_values.size())
+									field_values[field_index] =
+										LowerExpression(*item.value, origin);
+							}
+							const ValueId constructed = EmitValue(
+								VerificationOperation::ConstructAggregate,
+								TypeFor(expression),
+								origin,
+								field_values.data(),
+								field_values.size()
+							);
+							if (structure.has_invariants)
+								EmitStructInvariantsForValues(
+									structure,
+									field_values,
+									VerificationInvariantRole::StructCheck,
+									origin
+								);
+							return constructed;
+						}
+						std::vector<ValueId> elements;
+						elements.reserve(expression.initializers.size());
+						for (const Expr::InitializerItem& item: expression.initializers)
+							if (item.value)
+								elements.push_back(LowerExpression(*item.value, origin));
+						return EmitValue(
+							VerificationOperation::ConstructAggregate,
+							TypeFor(expression),
+							origin,
+							elements.data(),
+							elements.size()
+						);
 					}
 			}
 			return ValueId::Invalid();
@@ -1899,24 +2526,35 @@ namespace Rhenium
 						if (statement.expression)
 						{
 							const ValueId value = LowerExpression(*statement.expression, origin);
-							const InstructionId store = Emit(
-								VerificationOperation::Store,
-								VerificationTypeId::Invalid(),
-								origin,
-								&value,
-								1
-							);
-							m_function.instructions[store.value].place = place;
-							m_function.instructions[store.value].region =
-								m_function.places[place.value].region;
-							AddEffect(
-								store,
-								VerificationEffect{
-									VerificationEffectKind::WritePlace,
+							if (type->second.kind == Type::Kind::Struct)
+								StoreStructPlace(
+									type->second,
 									place,
-									m_function.instructions[store.value].region,
-								}
-							);
+									value,
+									statement.expression.get(),
+									origin
+								);
+							else
+							{
+								const InstructionId store = Emit(
+									VerificationOperation::Store,
+									VerificationTypeId::Invalid(),
+									origin,
+									&value,
+									1
+								);
+								m_function.instructions[store.value].place = place;
+								m_function.instructions[store.value].region =
+									m_function.places[place.value].region;
+								AddEffect(
+									store,
+									VerificationEffect{
+										VerificationEffectKind::WritePlace,
+										place,
+										m_function.instructions[store.value].region,
+									}
+								);
+							}
 						}
 						break;
 					}
@@ -1939,7 +2577,8 @@ namespace Rhenium
 					        || statement.operation == "--"))
 					{
 						const PlaceId place = PlaceForExpression(*statement.condition, origin);
-						const bool simple_name = statement.condition->kind == Expr::Kind::Name;
+						const bool    simple_name = IsDirectPlaceChain(*statement.condition);
+						const ExpressionInfo* target_info = m_model.Get(statement.condition.get());
 						ValueId target_value;
 						if (!simple_name || statement.operation != "=")
 							target_value = LowerExpression(*statement.condition, origin);
@@ -1983,8 +2622,6 @@ namespace Rhenium
 								Expr synthetic(Expr::Kind::Binary, statement.span);
 								synthetic.text =
 									statement.operation.substr(0, statement.operation.size() - 1);
-								const ExpressionInfo* target_info =
-									m_model.Get(statement.condition.get());
 								const VerificationOperation operation =
 									target_info && target_info->type.IsConcreteFloat()
 										? FloatingBinaryOperation(synthetic.text)
@@ -2001,29 +2638,97 @@ namespace Rhenium
 								].is_augmented_assignment = true;
 							}
 						}
-						const ValueId store_operands[] = {target_value, value};
-						const ValueId* first_store_operand = simple_name ? &store_operands[1]
-						                                                 : store_operands;
-						const std::size_t store_operand_count = simple_name ? 1 : 2;
-						const InstructionId store = Emit(
-							VerificationOperation::Store,
-							VerificationTypeId::Invalid(),
-							origin,
-							first_store_operand,
-							store_operand_count
-						);
-						m_function.instructions[store.value].place = place;
-						if (InRange(place, m_function.places.size()))
-							m_function.instructions[store.value].region = m_function.places[place.value].region;
-						AddEffect(
-							store,
-							VerificationEffect{
-								simple_name ? VerificationEffectKind::WritePlace
-								            : VerificationEffectKind::WriteRegion,
+						if (simple_name && target_info
+						    && target_info->type.kind == Type::Kind::Struct && place)
+						{
+							StoreStructPlace(
+								target_info->type,
 								place,
-								m_function.instructions[store.value].region,
+								value,
+								statement.expression.get(),
+								origin
+							);
+							if (statement.condition->kind == Expr::Kind::Member)
+								EmitEnclosingStructInvariantChecks(*statement.condition, origin);
+						}
+						else
+						{
+							const ValueId store_operands[] = {target_value, value};
+							const ValueId* first_store_operand = simple_name ? &store_operands[1]
+							                                                 : store_operands;
+							const std::size_t store_operand_count = simple_name ? 1 : 2;
+							const InstructionId store = Emit(
+								VerificationOperation::Store,
+								VerificationTypeId::Invalid(),
+								origin,
+								first_store_operand,
+								store_operand_count
+							);
+							m_function.instructions[store.value].place = place;
+							if (InRange(place, m_function.places.size()))
+								m_function.instructions[store.value].region =
+									m_function.places[place.value].region;
+							AddEffect(
+								store,
+								VerificationEffect{
+									simple_name ? VerificationEffectKind::WritePlace
+									            : VerificationEffectKind::WriteRegion,
+									place,
+									m_function.instructions[store.value].region,
+								}
+							);
+							if (simple_name && statement.condition->kind == Expr::Kind::Member)
+								EmitEnclosingStructInvariantChecks(*statement.condition, origin);
+							else if (!simple_name && statement.condition->kind == Expr::Kind::Member
+							         && statement.condition->first)
+							{
+								const ExpressionInfo* base_info =
+									m_model.Get(statement.condition->first.get());
+								if (base_info && base_info->type.kind == Type::Kind::Struct)
+								{
+									const auto found = m_model.structs.find(base_info->type.name);
+									if (found != m_model.structs.end()
+									    && found->second.has_invariants)
+									{
+										const StructSymbol& structure = found->second;
+										const ValueId       base_val  = LowerExpression(
+                                            *statement.condition->first,
+                                            origin
+                                        );
+										std::vector<ValueId> field_values;
+										field_values.reserve(structure.fields.size());
+										for (const StructFieldSymbol& field: structure.fields)
+										{
+											if (field.name == statement.condition->text)
+												field_values.push_back(value);
+											else
+											{
+												const InstructionId extract = Emit(
+													VerificationOperation::Member,
+													TypeFor(field.type),
+													origin,
+													&base_val,
+													1
+												);
+												m_function.instructions[extract.value].member =
+													String(field.name);
+												m_function.instructions[extract.value].immediate =
+													field.index;
+												field_values.push_back(
+													m_function.instructions[extract.value].result
+												);
+											}
+										}
+										EmitStructInvariantsForValues(
+											structure,
+											field_values,
+											VerificationInvariantRole::StructCheck,
+											origin
+										);
+									}
+								}
 							}
-						);
+						}
 					}
 					break;
 				case Stmt::Kind::Return:
@@ -2130,22 +2835,34 @@ namespace Rhenium
 							&sequence,
 							1
 						);
-						const InstructionId store = Emit(
-							VerificationOperation::Store,
-							VerificationTypeId::Invalid(),
-							origin,
-							&element,
-							1
-						);
-						m_function.instructions[store.value].place = m_function.symbols[symbol.value].place;
-						AddEffect(
-							store,
-							VerificationEffect{
-								VerificationEffectKind::WritePlace,
+						if (element_type.kind == Type::Kind::Struct)
+							StoreStructPlace(
+								element_type,
 								m_function.symbols[symbol.value].place,
-								RegionId::Invalid(),
-							}
-						);
+								element,
+								nullptr,
+								origin
+							);
+						else
+						{
+							const InstructionId store = Emit(
+								VerificationOperation::Store,
+								VerificationTypeId::Invalid(),
+								origin,
+								&element,
+								1
+							);
+							m_function.instructions[store.value].place =
+								m_function.symbols[symbol.value].place;
+							AddEffect(
+								store,
+								VerificationEffect{
+									VerificationEffectKind::WritePlace,
+									m_function.symbols[symbol.value].place,
+									RegionId::Invalid(),
+								}
+							);
+						}
 						m_loops.push_back(LoopTargets{exit, header, nullptr, false});
 						if (statement.then_branch)
 							LowerStatement(*statement.then_branch, origin);
@@ -3044,6 +3761,16 @@ namespace Rhenium
 						issue(instruction.origin, "loop invariant has no edge role");
 					if (instruction.operand_count != 1)
 						issue(instruction.origin, "loop invariant must have one condition operand");
+				}
+				else if (instruction.operation == VerificationOperation::StructInvariant)
+				{
+					if (instruction.invariant_role == VerificationInvariantRole::None)
+						issue(instruction.origin, "struct invariant has no role");
+					if (instruction.operand_count != 1)
+						issue(
+							instruction.origin,
+							"struct invariant must have one condition operand"
+						);
 				}
 				else if (instruction.invariant_role != VerificationInvariantRole::None)
 					issue(instruction.origin, "non-invariant instruction has a loop-invariant role");

@@ -561,6 +561,18 @@ namespace Rhenium
 					}
 					if (base_expr->kind == Expr::Kind::Member)
 					{
+						const auto resolved_g = m_semantics.resolved_globals.find(base_expr);
+						if (resolved_g != m_semantics.resolved_globals.end())
+						{
+							const auto g = m_semantics.globals.find(resolved_g->second);
+							if (g != m_semantics.globals.end() && g->second.declaration
+							    && g->second.declaration->value)
+							{
+								base_expr = g->second.declaration->value.get();
+								continue;
+							}
+							return nullptr;
+						}
 						base_expr = ResolveConstantStructFieldExpr(*base_expr);
 						continue;
 					}
@@ -626,6 +638,46 @@ namespace Rhenium
 
 			void DeclareGlobals()
 			{
+				for (const auto& iface: m_semantics.imported_modules)
+				{
+					if (!iface || !iface->module)
+						continue;
+					for (const auto& declaration: iface->module->declarations)
+					{
+						if (declaration->kind != Decl::Kind::Global || !declaration->global)
+							continue;
+						const GlobalDecl& global = *declaration->global;
+						const std::string key    = iface->alias + "." + global.name;
+						const auto        symbol = m_semantics.globals.find(key);
+						if (symbol == m_semantics.globals.end())
+							continue;
+						LLVMTypeRef type = LowerType(symbol->second.type);
+						LLVMValueRef initializer =
+							global.value ? EmitConstant(*global.value, symbol->second.type)
+							             : nullptr;
+						LLVMTypeRef global_type =
+							initializer ? LLVM().LLVMTypeOf(initializer) : type;
+						LLVMValueRef value = LLVM().LLVMAddGlobal(
+							m_module.get(),
+							global_type,
+							symbol->second.link_name.c_str()
+						);
+						if (symbol->second.type.kind == Type::Kind::Union)
+						{
+							if (const auto u = m_semantics.unions.find(symbol->second.type.name);
+							    u != m_semantics.unions.end() && u->second.align > 1)
+								LLVM().LLVMSetAlignment(value, static_cast<unsigned>(u->second.align));
+						}
+						LLVM().LLVMSetGlobalConstant(value, 1);
+						LLVM().LLVMSetLinkage(value, LLVMExternalLinkage);
+						m_globals.emplace(key, value);
+						if (initializer)
+							m_global_initializers.emplace(key, initializer);
+						if (global.value)
+							if (auto bits = EvaluateConstantBits(*global.value, symbol->second.type))
+								m_global_int_values.emplace(key, *bits);
+					}
+				}
 				for (const auto& declaration: m_ast.declarations)
 				{
 					if (declaration->kind != Decl::Kind::Global || !declaration->global)
@@ -642,8 +694,11 @@ namespace Rhenium
 						initializer = LLVM().LLVMConstNull(type);
 					}
 					LLVMTypeRef  global_type = LLVM().LLVMTypeOf(initializer);
-					LLVMValueRef value =
-						LLVM().LLVMAddGlobal(m_module.get(), global_type, global.name.c_str());
+					LLVMValueRef value       = LLVM().LLVMAddGlobal(
+                        m_module.get(),
+                        global_type,
+                        symbol->second.link_name.c_str()
+                    );
 					if (symbol->second.type.kind == Type::Kind::Union)
 					{
 						if (const auto u = m_semantics.unions.find(symbol->second.type.name);
@@ -652,7 +707,8 @@ namespace Rhenium
 					}
 					LLVM().LLVMSetInitializer(value, initializer);
 					LLVM().LLVMSetGlobalConstant(value, 1);
-					LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
+					if (!global.is_pub)
+						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
 					m_globals.emplace(global.name, value);
 					m_global_initializers.emplace(global.name, initializer);
 					if (auto bits = EvaluateConstantBits(*global.value, symbol->second.type))
@@ -704,7 +760,11 @@ namespace Rhenium
 						}
 					case Expr::Kind::Name:
 						{
-							const auto found = m_global_int_values.find(expression.text);
+							const auto rg  = m_semantics.resolved_globals.find(&expression);
+							const auto key = rg != m_semantics.resolved_globals.end()
+							                   ? rg->second
+							                   : expression.text;
+							const auto found = m_global_int_values.find(key);
 							return found == m_global_int_values.end()
 							         ? std::nullopt
 							         : std::optional<std::uint64_t>(
@@ -713,6 +773,13 @@ namespace Rhenium
 						}
 					case Expr::Kind::Member:
 						{
+							if (const auto rg = m_semantics.resolved_globals.find(&expression);
+							    rg != m_semantics.resolved_globals.end())
+							{
+								const auto found = m_global_int_values.find(rg->second);
+								if (found != m_global_int_values.end())
+									return MaskBits(found->second, width);
+							}
 							const ExpressionInfo* info = m_semantics.Get(&expression);
 							if (info && info->signed_constant.known)
 								return MaskBits(
@@ -953,17 +1020,33 @@ namespace Rhenium
 						expected,
 						negative != (expression.text == "-")
 					);
-				if (expression.kind == Expr::Kind::Name)
+				if (expression.kind == Expr::Kind::Name || expression.kind == Expr::Kind::Member)
 				{
-					const auto found = m_semantics.globals.find(expression.text);
-					if (found != m_semantics.globals.end() && found->second.declaration
-					    && found->second.declaration->value)
-						return EmitFloatConstant(
-							*found->second.declaration->value,
-							expected,
-							negative
-						);
-					return nullptr;
+					const auto rg = m_semantics.resolved_globals.find(&expression);
+					if (rg != m_semantics.resolved_globals.end())
+					{
+						const auto found = m_semantics.globals.find(rg->second);
+						if (found != m_semantics.globals.end() && found->second.declaration
+						    && found->second.declaration->value)
+							return EmitFloatConstant(
+								*found->second.declaration->value,
+								expected,
+								negative
+							);
+						return nullptr;
+					}
+					if (expression.kind == Expr::Kind::Name)
+					{
+						const auto found = m_semantics.globals.find(expression.text);
+						if (found != m_semantics.globals.end() && found->second.declaration
+						    && found->second.declaration->value)
+							return EmitFloatConstant(
+								*found->second.declaration->value,
+								expected,
+								negative
+							);
+						return nullptr;
+					}
 				}
 				if (expression.kind == Expr::Kind::Conditional && expression.first
 				    && expression.second && expression.third)
@@ -1095,6 +1178,13 @@ namespace Rhenium
 				}
 				if (expression.kind == Expr::Kind::Member)
 				{
+					if (const auto rg = m_semantics.resolved_globals.find(&expression);
+					    rg != m_semantics.resolved_globals.end())
+					{
+						const auto found = m_global_initializers.find(rg->second);
+						if (found != m_global_initializers.end())
+							return found->second;
+					}
 					if (const Expr* field_expr = ResolveConstantStructFieldExpr(expression))
 						return EmitConstant(*field_expr, expected);
 					const ExpressionInfo* info = m_semantics.Get(&expression);
@@ -1257,17 +1347,11 @@ namespace Rhenium
 
 			void DeclareFunctions()
 			{
-				for (const auto& declaration: m_ast.declarations)
+				auto declare_one = [&](const std::string& key, const FunctionSymbol& symbol)
 				{
-					if (declaration->kind != Decl::Kind::Function || !declaration->function)
-						continue;
-					const FunctionDecl& function  = *declaration->function;
-					if (function.is_spec || function.is_lemma)
-						continue;
-					const auto          symbol_it = m_semantics.functions.find(function.name);
-					if (symbol_it == m_semantics.functions.end())
-						continue;
-					const FunctionSymbol&    symbol = symbol_it->second;
+					if (!symbol.declaration || symbol.is_spec || symbol.is_lemma)
+						return;
+					const FunctionDecl&      function = *symbol.declaration;
 					std::vector<LLVMTypeRef> parameters;
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
@@ -1295,16 +1379,17 @@ namespace Rhenium
 						parameters.size(),
 						false
 					);
-					const std::string foreign_name = ForeignSymbolName(m_ast.name, symbol);
-					LLVMValueRef      value =
-						LLVM().LLVMAddFunction(m_module.get(), foreign_name.c_str(), function_type);
-					if (function.export_linkage == ExportLinkage::None && !function.is_extern
+					const std::string& native_name = symbol.link_name;
+					LLVMValueRef       value =
+						LLVM().LLVMAddFunction(m_module.get(), native_name.c_str(), function_type);
+					if (!symbol.is_imported && !symbol.is_pub
+					    && function.export_linkage == ExportLinkage::None && !function.is_extern
 					    && function.name != "main")
 						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
 					if (const char* extension = ExtensionAttribute(symbol.return_type))
 						AddAttribute(value, LLVMAttributeReturnIndex, extension);
-					m_functions.emplace(function.name, value);
-					m_function_types.emplace(function.name, function_type);
+					m_functions.emplace(key, value);
+					m_function_types.emplace(key, function_type);
 					unsigned llvm_index = 0;
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
@@ -1332,8 +1417,27 @@ namespace Rhenium
 							++llvm_index;
 						}
 					}
-					if (function.is_inline)
+					if (!symbol.is_imported && function.is_inline)
 						AddAttribute(value, LLVMAttributeFunctionIndex, "alwaysinline");
+				};
+				for (const auto& iface: m_semantics.imported_modules)
+					if (iface && iface->module)
+						for (const auto& declaration: iface->module->declarations)
+							if (declaration->kind == Decl::Kind::Function && declaration->function)
+							{
+								const std::string key =
+									iface->alias + "." + declaration->function->name;
+								const auto symbol_it = m_semantics.functions.find(key);
+								if (symbol_it != m_semantics.functions.end())
+									declare_one(key, symbol_it->second);
+							}
+				for (const auto& declaration: m_ast.declarations)
+				{
+					if (declaration->kind != Decl::Kind::Function || !declaration->function)
+						continue;
+					const auto symbol_it = m_semantics.functions.find(declaration->function->name);
+					if (symbol_it != m_semantics.functions.end())
+						declare_one(declaration->function->name, symbol_it->second);
 				}
 			}
 
@@ -2558,7 +2662,24 @@ namespace Rhenium
 			Value EmitMember(const Expr& expression, const Type& type)
 			{
 				Value result;
-				result.type                = type;
+				result.type = type;
+				if (const auto rg = m_semantics.resolved_globals.find(&expression);
+				    rg != m_semantics.resolved_globals.end())
+				{
+					const auto global = m_globals.find(rg->second);
+					if (global != m_globals.end())
+					{
+						result.address = global->second;
+						if (type.kind != Type::Kind::Array)
+							result.value = LLVM().LLVMBuildLoad2(
+								m_builder.get(),
+								LowerType(type),
+								global->second,
+								"global.value"
+							);
+						return result;
+					}
+				}
 				const ExpressionInfo* info = m_semantics.Get(&expression);
 				if (type.kind == Type::Kind::Union && info && info->interval.known)
 				{
@@ -3116,12 +3237,11 @@ namespace Rhenium
 			{
 				Value result;
 				result.type = type;
+				const auto resolved_call = m_semantics.resolved_calls.find(&expression);
 				if (type.kind == Type::Kind::Union && expression.arguments.size() == 1
-				    && expression.first
+				    && resolved_call == m_semantics.resolved_calls.end() && expression.first
 				    && (expression.first->kind == Expr::Kind::EnumShorthand
-				        || (expression.first->kind == Expr::Kind::Member && expression.first->first
-				            && expression.first->first->kind == Expr::Kind::Name
-				            && m_semantics.unions.count(expression.first->first->text) != 0)))
+				        || expression.first->kind == Expr::Kind::Member))
 				{
 					const auto            union_it = m_semantics.unions.find(type.name);
 					const ExpressionInfo* info     = m_semantics.Get(&expression);
@@ -3133,8 +3253,10 @@ namespace Rhenium
 						);
 					return result;
 				}
-				const std::string& name = expression.first->text;
-				if (IsHostedIOFunction(name))
+				const std::string name = resolved_call != m_semantics.resolved_calls.end()
+				                           ? resolved_call->second
+				                           : expression.first->text;
+				if (resolved_call == m_semantics.resolved_calls.end() && IsHostedIOFunction(name))
 					return EmitHostedIOCall(expression, type);
 				if (m_semantics.functions.count(name) == 0)
 				{
@@ -3364,6 +3486,12 @@ namespace Rhenium
 					return EmitExpression(*expression.first).value;
 				if (expression.kind == Expr::Kind::Member && expression.first)
 				{
+					if (const auto rg = m_semantics.resolved_globals.find(&expression);
+					    rg != m_semantics.resolved_globals.end())
+					{
+						const auto global = m_globals.find(rg->second);
+						return global == m_globals.end() ? nullptr : global->second;
+					}
 					const ExpressionInfo* base_info = m_semantics.Get(expression.first.get());
 					if (base_info && base_info->type.kind == Type::Kind::Struct)
 					{

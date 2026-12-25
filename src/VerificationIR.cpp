@@ -349,16 +349,18 @@ namespace Rhenium
 		{
 		public:
 			FunctionBuilder(
-				ModuleBuilder&      owner,
-				const SemanticModel& model,
-				const FunctionDecl& declaration,
-				VerificationFunction& function
+				ModuleBuilder&        owner,
+				const SemanticModel&  model,
+				const FunctionDecl&   declaration,
+				VerificationFunction& function,
+				std::string           symbol_key = {}
 			);
 			FunctionBuilder(
-				ModuleBuilder&       owner,
-				const SemanticModel& model,
-				const GlobalDecl&    declaration,
-				VerificationFunction& function
+				ModuleBuilder&        owner,
+				const SemanticModel&  model,
+				const GlobalDecl&     declaration,
+				VerificationFunction& function,
+				std::string           symbol_key = {}
 			);
 
 			void Build();
@@ -514,6 +516,17 @@ namespace Rhenium
 			RegionId RegionForExpression(const Expr& expression, OriginId origin);
 			RegionId UnknownRegion(OriginId origin);
 			ValueId  LoadExpressionPlace(const Expr& expression, OriginId origin);
+			ValueId  LowerConstantStructExpr(
+				const Type& type,
+				const Expr& expr,
+				OriginId    origin,
+				unsigned    depth = 0
+			);
+			ValueId  LowerGlobalStructConstant(
+				const GlobalSymbol& global,
+				OriginId            origin,
+				unsigned            depth = 0
+			);
 			void     StoreStructPlace(
 				const Type& type,
 				PlaceId     target_place,
@@ -581,6 +594,7 @@ namespace Rhenium
 			const SemanticModel&            m_model;
 			const FunctionDecl*             m_declaration = nullptr;
 			const GlobalDecl*               m_global      = nullptr;
+			std::string                     m_symbol_key;
 			VerificationFunction&           m_function;
 			BlockId                         m_current;
 			OriginId                        m_function_origin;
@@ -613,16 +627,13 @@ namespace Rhenium
 					OriginId::Invalid()
 				);
 				m_result.module.name = String(ast_module.name);
-				for (const auto& declaration: ast_module.declarations)
+				auto register_enum = [&](const EnumDecl& enumeration, const std::string& key)
 				{
-					if (declaration->kind != Decl::Kind::Enum || !declaration->enumeration)
-						continue;
-					const EnumDecl& enumeration = *declaration->enumeration;
-					const auto      symbol      = model.enums.find(enumeration.name);
+					const auto symbol = model.enums.find(key);
 					if (symbol == model.enums.end())
-						continue;
+						return;
 					VerificationEnum lowered;
-					lowered.name       = String(enumeration.name);
+					lowered.name       = String(key);
 					lowered.type       = TypeFor(symbol->second.type);
 					lowered.origin     = Origin(
 						enumeration.span,
@@ -642,9 +653,25 @@ namespace Rhenium
 						m_result.module.enum_case_values.size() - lowered.first_case
 					);
 					m_result.module.enums.push_back(lowered);
-				}
+				};
+				for (const auto& iface: model.imported_modules)
+					if (iface && iface->module)
+						for (const auto& declaration: iface->module->declarations)
+							if (declaration->kind == Decl::Kind::Enum && declaration->enumeration)
+								register_enum(
+									*declaration->enumeration,
+									iface->alias + "." + declaration->enumeration->name
+								);
+				for (const auto& declaration: ast_module.declarations)
+					if (declaration->kind == Decl::Kind::Enum && declaration->enumeration)
+						register_enum(*declaration->enumeration, declaration->enumeration->name);
 
 				std::size_t function_count = 0;
+				for (const auto& iface: model.imported_modules)
+					if (iface && iface->module)
+						for (const auto& declaration: iface->module->declarations)
+							if (declaration->kind == Decl::Kind::Function && declaration->function)
+								++function_count;
 				for (const auto& declaration: ast_module.declarations)
 					if ((declaration->kind == Decl::Kind::Function && declaration->function)
 					    || (declaration->kind == Decl::Kind::Global && declaration->global
@@ -654,6 +681,37 @@ namespace Rhenium
 				m_declaration_ids.Reserve(function_count);
 
 				std::uint32_t index = 0;
+				for (const auto& iface: model.imported_modules)
+				{
+					if (!iface || !iface->module)
+						continue;
+					for (const auto& declaration: iface->module->declarations)
+					{
+						if (declaration->kind != Decl::Kind::Function || !declaration->function)
+							continue;
+						const FunctionDecl&   function = *declaration->function;
+						const std::string     key      = iface->alias + "." + function.name;
+						const FunctionId      id       = FunctionId::FromIndex(index++);
+						VerificationFunction& lowered  = m_result.module.functions[id.value];
+						lowered.id                     = id;
+						m_declaration_ids.Insert(&function, id);
+						lowered.name        = String(key);
+						lowered.is_imported = true;
+						lowered.is_extern   = !function.is_spec && !function.is_lemma;
+						lowered.is_export   = function.export_linkage != ExportLinkage::None;
+						lowered.is_spec     = function.is_spec;
+						lowered.is_lemma    = function.is_lemma;
+						const auto symbol   = model.functions.find(key);
+						lowered.is_contract_pure = symbol != model.functions.end()
+						                        && symbol->second.contract_purity
+						                               == FunctionSymbol::ContractPurity::Pure;
+						if (symbol != model.functions.end())
+						{
+							lowered.has_explicit_modifies = symbol->second.has_modifies;
+							lowered.modifies_mask         = symbol->second.modifies_mask;
+						}
+					}
+				}
 				for (const auto& declaration: ast_module.declarations)
 				{
 					const bool is_function =
@@ -692,6 +750,24 @@ namespace Rhenium
 					}
 				}
 
+				for (const auto& iface: model.imported_modules)
+					if (iface && iface->module)
+						for (const auto& declaration: iface->module->declarations)
+							if (declaration->kind == Decl::Kind::Function && declaration->function)
+							{
+								const FunctionDecl& function = *declaration->function;
+								const FunctionId*   id       = m_declaration_ids.Find(&function);
+								if (!id)
+									continue;
+								FunctionBuilder(
+									*this,
+									model,
+									function,
+									m_result.module.functions[id->value],
+									iface->alias + "." + function.name
+								)
+									.Build();
+							}
 				for (const auto& declaration: ast_module.declarations)
 				{
 					if (declaration->kind == Decl::Kind::Function && declaration->function)
@@ -700,7 +776,13 @@ namespace Rhenium
 						const FunctionId* id = m_declaration_ids.Find(&function);
 						if (!id)
 							continue;
-						FunctionBuilder(*this, model, function, m_result.module.functions[id->value])
+						FunctionBuilder(
+							*this,
+							model,
+							function,
+							m_result.module.functions[id->value],
+							function.name
+						)
 							.Build();
 					}
 					else if (declaration->kind == Decl::Kind::Global && declaration->global
@@ -713,7 +795,8 @@ namespace Rhenium
 							*this,
 							model,
 							*declaration->global,
-							m_result.module.functions[id->value]
+							m_result.module.functions[id->value],
+							declaration->global->name
 						).Build();
 					}
 				}
@@ -871,26 +954,30 @@ namespace Rhenium
 		};
 
 		FunctionBuilder::FunctionBuilder(
-			ModuleBuilder&       owner,
-			const SemanticModel& model,
-			const FunctionDecl&  declaration,
-			VerificationFunction& function
+			ModuleBuilder&        owner,
+			const SemanticModel&  model,
+			const FunctionDecl&   declaration,
+			VerificationFunction& function,
+			std::string           symbol_key
 		)
 			: m_owner(owner)
 			, m_model(model)
 			, m_declaration(&declaration)
+			, m_symbol_key(symbol_key.empty() ? declaration.name : std::move(symbol_key))
 			, m_function(function)
 		{}
 
 		FunctionBuilder::FunctionBuilder(
-			ModuleBuilder&       owner,
-			const SemanticModel& model,
-			const GlobalDecl&    declaration,
-			VerificationFunction& function
+			ModuleBuilder&        owner,
+			const SemanticModel&  model,
+			const GlobalDecl&     declaration,
+			VerificationFunction& function,
+			std::string           symbol_key
 		)
 			: m_owner(owner)
 			, m_model(model)
 			, m_global(&declaration)
+			, m_symbol_key(symbol_key.empty() ? declaration.name : std::move(symbol_key))
 			, m_function(function)
 		{}
 
@@ -1608,6 +1695,8 @@ namespace Rhenium
 				return true;
 			if (expression.kind == Expr::Kind::Member && expression.first)
 			{
+				if (m_model.resolved_globals.count(&expression) != 0)
+					return true;
 				const ExpressionInfo* base = m_model.Get(expression.first.get());
 				return base && base->type.kind == Type::Kind::Struct
 				    && IsDirectPlaceChain(*expression.first);
@@ -1663,6 +1752,12 @@ namespace Rhenium
 			}
 			if (expression.kind == Expr::Kind::Member && expression.first)
 			{
+				if (m_model.resolved_globals.count(&expression) != 0)
+				{
+					const SymbolId symbol = SymbolForExpression(expression, origin);
+					if (InRange(symbol, m_function.symbols.size()))
+						return m_function.symbols[symbol.value].place;
+				}
 				const ExpressionInfo* base = m_model.Get(expression.first.get());
 				if (base && base->type.kind == Type::Kind::Struct
 				    && IsDirectPlaceChain(*expression.first))
@@ -1738,7 +1833,7 @@ namespace Rhenium
 		{
 			if (!m_declaration)
 				return;
-			const auto found = m_model.functions.find(m_declaration->name);
+			const auto found = m_model.functions.find(m_symbol_key);
 			if (found == m_model.functions.end())
 				return;
 			const FunctionSymbol& function = found->second;
@@ -1851,7 +1946,7 @@ namespace Rhenium
 		{
 			if (!m_declaration)
 				return;
-			const auto found = m_model.functions.find(m_declaration->name);
+			const auto found = m_model.functions.find(m_symbol_key);
 			if (found == m_model.functions.end())
 				return;
 			const FunctionSymbol& function = found->second;
@@ -1878,7 +1973,10 @@ namespace Rhenium
 						info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
 					if (callee_decl)
 					{
-						const auto callee_it = m_model.functions.find(callee_decl->name);
+						const auto rc        = m_model.resolved_calls.find(expr);
+						const auto callee_it = m_model.functions.find(
+							rc != m_model.resolved_calls.end() ? rc->second : callee_decl->name
+						);
 						if (callee_it != m_model.functions.end())
 						{
 							const std::size_t n = std::min(
@@ -2031,7 +2129,7 @@ namespace Rhenium
 		{
 			if (!m_declaration || m_declaration->ensures.empty())
 				return;
-			const auto symbol = m_model.functions.find(m_declaration->name);
+			const auto symbol = m_model.functions.find(m_symbol_key);
 			if (symbol == m_model.functions.end())
 				return;
 			const BlockId saved_current = m_current;
@@ -2204,7 +2302,7 @@ namespace Rhenium
 				}
 			}
 			const PlaceId source_place =
-				source_expr && IsDirectPlaceChain(*source_expr)
+				!from_aggregate && source_expr && IsDirectPlaceChain(*source_expr)
 					? PlaceForExpression(*source_expr, origin)
 					: PlaceId::Invalid();
 
@@ -2974,7 +3072,7 @@ namespace Rhenium
 
 			if (declaration == m_declaration && m_declaration->decreases && m_fn_decreases_place)
 			{
-				const auto self_sym = m_model.functions.find(m_declaration->name);
+				const auto self_sym = m_model.functions.find(m_symbol_key);
 				if (self_sym != m_model.functions.end())
 				{
 					const std::size_t saved_bindings = m_invariant_bindings.size();
@@ -3047,7 +3145,10 @@ namespace Rhenium
 				arguments.size()
 			);
 			m_function.instructions[call.value].callee = FunctionFor(declaration);
-			const auto callee = m_model.functions.find(declaration->name);
+			const auto rc     = m_model.resolved_calls.find(&expression);
+			const auto callee = m_model.functions.find(
+				rc != m_model.resolved_calls.end() ? rc->second : declaration->name
+			);
 			AddCallEffects(
 				call,
 				expression,
@@ -3085,6 +3186,87 @@ namespace Rhenium
 				}
 			}
 			return call_result;
+		}
+
+		ValueId FunctionBuilder::LowerConstantStructExpr(
+			const Type& type,
+			const Expr& expr,
+			OriginId    origin,
+			unsigned    depth
+		)
+		{
+			if (depth > 16 || type.kind != Type::Kind::Struct)
+				return ValueId::Invalid();
+			if (expr.kind == Expr::Kind::Name || expr.kind == Expr::Kind::Member)
+			{
+				const auto rg = m_model.resolved_globals.find(&expr);
+				const auto g  = m_model.globals.find(
+                    rg != m_model.resolved_globals.end()
+                        ? rg->second
+                        : (expr.kind == Expr::Kind::Name ? expr.text : std::string{})
+                );
+				if (g != m_model.globals.end())
+					return LowerGlobalStructConstant(g->second, origin, depth + 1);
+				return ValueId::Invalid();
+			}
+			if (expr.kind != Expr::Kind::CompoundLiteral)
+				return ValueId::Invalid();
+			const auto found = m_model.structs.find(type.name);
+			if (found == m_model.structs.end())
+				return ValueId::Invalid();
+			const StructSymbol&  structure = found->second;
+			std::vector<ValueId> field_values(structure.fields.size(), ValueId::Invalid());
+			for (std::size_t index = 0; index < expr.initializers.size(); ++index)
+			{
+				const Expr::InitializerItem& item = expr.initializers[index];
+				if (!item.value)
+					continue;
+				std::size_t field_index = index;
+				if (!item.field_name.empty())
+				{
+					const auto it = structure.field_indices.find(item.field_name);
+					if (it == structure.field_indices.end())
+						continue;
+					field_index = it->second;
+				}
+				if (field_index < field_values.size())
+				{
+					const Type& ftype = structure.fields[field_index].type;
+					ValueId     fv    = ftype.kind == Type::Kind::Struct
+					                      ? LowerConstantStructExpr(
+                                                ftype,
+                                                *item.value,
+                                                origin,
+                                                depth + 1
+                                            )
+					                      : ValueId::Invalid();
+					if (!fv)
+						fv = LowerExpression(*item.value, origin);
+					field_values[field_index] = fv;
+				}
+			}
+			for (const ValueId fv: field_values)
+				if (!fv)
+					return ValueId::Invalid();
+			return EmitValue(
+				VerificationOperation::ConstructAggregate,
+				TypeFor(type),
+				origin,
+				field_values.data(),
+				field_values.size()
+			);
+		}
+
+		ValueId FunctionBuilder::LowerGlobalStructConstant(
+			const GlobalSymbol& global,
+			OriginId            origin,
+			unsigned            depth
+		)
+		{
+			if (depth > 16 || global.type.kind != Type::Kind::Struct || !global.declaration
+			    || !global.declaration->value)
+				return ValueId::Invalid();
+			return LowerConstantStructExpr(global.type, *global.declaration->value, origin, depth);
 		}
 
 		ValueId FunctionBuilder::LowerExpression(const Expr& expression, OriginId parent)
@@ -3164,7 +3346,10 @@ namespace Rhenium
 								if (it->first == info->symbol)
 									return it->second;
 						}
-						const auto global = m_model.globals.find(expression.text);
+						const auto rg     = m_model.resolved_globals.find(&expression);
+						const auto global = m_model.globals.find(
+							rg != m_model.resolved_globals.end() ? rg->second : expression.text
+						);
 						if (info && global != m_model.globals.end()
 						    && info->symbol == global->second.symbol
 						    && (info->type.IsConcreteInteger() || info->type == Type::Bool()
@@ -3196,6 +3381,14 @@ namespace Rhenium
 									info->interval.lower;
 								return m_function.instructions[instruction.value].result;
 							}
+						}
+						if (info && global != m_model.globals.end()
+						    && info->symbol == global->second.symbol
+						    && info->type.kind == Type::Kind::Struct)
+						{
+							if (const ValueId folded =
+							        LowerGlobalStructConstant(global->second, origin))
+								return folded;
 						}
 						return LoadExpressionPlace(expression, origin);
 					}
@@ -3375,9 +3568,63 @@ namespace Rhenium
 				case Expr::Kind::Member:
 					{
 						const ExpressionInfo* info = m_model.Get(&expression);
+						if (m_model.resolved_globals.count(&expression) != 0)
+						{
+							const auto rg     = m_model.resolved_globals.find(&expression);
+							const auto global = rg != m_model.resolved_globals.end()
+							                      ? m_model.globals.find(rg->second)
+							                      : m_model.globals.end();
+							if (info
+							    && (info->type.IsConcreteInteger() || info->type == Type::Bool()
+							        || info->type.kind == Type::Kind::Enum))
+							{
+								if (info->signed_constant.known && info->signed_constant.value < 0)
+								{
+									const InstructionId instruction = Emit(
+										VerificationOperation::IntegerConstant,
+										TypeFor(expression),
+										origin
+									);
+									m_function.instructions[instruction.value].immediate =
+										std::uint64_t{0}
+										- static_cast<std::uint64_t>(info->signed_constant.value);
+									m_function.instructions[instruction.value].immediate_negative =
+										true;
+									return m_function.instructions[instruction.value].result;
+								}
+								if (info->interval.known
+								    && info->interval.lower == info->interval.upper)
+								{
+									const VerificationOperation op =
+										info->type == Type::Bool()
+											? VerificationOperation::BoolConstant
+											: VerificationOperation::IntegerConstant;
+									const InstructionId instruction =
+										Emit(op, TypeFor(expression), origin);
+									m_function.instructions[instruction.value].immediate =
+										info->interval.lower;
+									return m_function.instructions[instruction.value].result;
+								}
+							}
+							if (info && global != m_model.globals.end()
+							    && info->type.kind == Type::Kind::Struct)
+							{
+								if (const ValueId folded =
+								        LowerGlobalStructConstant(global->second, origin))
+									return folded;
+							}
+							return LoadExpressionPlace(expression, origin);
+						}
 						if (info && info->type.kind == Type::Kind::Union && expression.first
-						    && expression.first->kind == Expr::Kind::Name
-						    && m_model.unions.count(expression.first->text) != 0)
+						    && ((expression.first->kind == Expr::Kind::Name
+						         && m_model.unions.count(expression.first->text) != 0)
+						        || (expression.first->kind == Expr::Kind::Member
+						            && expression.first->first
+						            && expression.first->first->kind == Expr::Kind::Name
+						            && m_model.unions.count(
+										   expression.first->first->text + "."
+										   + expression.first->text
+									   ) != 0)))
 						{
 							const InstructionId instruction = Emit(
 								VerificationOperation::ConstructUnion,
@@ -4613,7 +4860,7 @@ namespace Rhenium
 		{
 			if (m_global)
 			{
-				const auto symbol = m_model.globals.find(m_global->name);
+				const auto symbol = m_model.globals.find(m_symbol_key);
 				if (symbol == m_model.globals.end() || !m_global->value)
 					return;
 				m_function.return_type = TypeFor(symbol->second.type);
@@ -4630,7 +4877,7 @@ namespace Rhenium
 			}
 			if (!m_declaration)
 				return;
-			const auto symbol = m_model.functions.find(m_declaration->name);
+			const auto symbol = m_model.functions.find(m_symbol_key);
 			if (symbol == m_model.functions.end())
 				return;
 			m_function.return_type = TypeFor(symbol->second.return_type);

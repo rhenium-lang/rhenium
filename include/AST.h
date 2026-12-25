@@ -185,6 +185,7 @@ namespace Rhenium
 		ExportLinkage                      export_linkage = ExportLinkage::None;
 		bool                               has_modifies   = false;
 		bool                               has_reads      = false;
+		bool                               is_pub         = false;
 		bool                               is_inline      = false;
 		bool                               is_extern      = false;
 		bool                               is_spec        = false;
@@ -206,6 +207,7 @@ namespace Rhenium
 		std::string           name;
 		TypeSyntax            underlying_type;
 		std::vector<EnumCase> cases;
+		bool                  is_pub = false;
 	};
 
 	struct StructField
@@ -225,6 +227,7 @@ namespace Rhenium
 		std::vector<StructField>           fields;
 		std::vector<std::unique_ptr<Expr>> invariants;
 		bool                               is_consume = false;
+		bool                               is_pub     = false;
 	};
 
 	struct UnionVariant
@@ -241,6 +244,7 @@ namespace Rhenium
 		SourceSpan                name_span;
 		std::string               name;
 		std::vector<UnionVariant> variants;
+		bool                      is_pub = false;
 	};
 
 	struct GlobalDecl
@@ -250,6 +254,7 @@ namespace Rhenium
 		std::string           name;
 		TypeSyntax            type;
 		std::unique_ptr<Expr> value;
+		bool                  is_pub = false;
 	};
 
 	struct Decl
@@ -272,10 +277,21 @@ namespace Rhenium
 		std::unique_ptr<GlobalDecl>   global;
 	};
 
+	struct ImportDecl
+	{
+		SourceSpan  span;
+		SourceSpan  module_span;
+		SourceSpan  alias_span;
+		std::string module_name;
+		std::string alias;
+		bool        has_explicit_alias = false;
+	};
+
 	struct Module
 	{
 		std::string                        name;
 		SourceSpan                         span;
+		std::vector<ImportDecl>            imports;
 		std::vector<std::unique_ptr<Decl>> declarations;
 	};
 }  // namespace Rhenium

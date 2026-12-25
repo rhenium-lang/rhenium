@@ -7703,33 +7703,71 @@ namespace Rhenium
 					const VerificationType* ptype = Type(sym.type);
 					if (!ptype || ptype->kind != VerificationTypeKind::Struct)
 						continue;
-					PlaceId actual_place;
-					if (InRange(arg_val, caller.values.size())
-					    && InRange(
-							caller.values[arg_val.value].definition,
-							caller.instructions.size()
-						))
+					const VerificationInstruction* def =
+						InRange(arg_val, caller.values.size())
+						    && InRange(
+								caller.values[arg_val.value].definition,
+								caller.instructions.size()
+							)
+						    ? &caller.instructions
+								  [caller.values[arg_val.value].definition.value]
+						    : nullptr;
+					auto bind_sub_fields = [&](const auto&                    self,
+					                           PlaceId                        formal_parent,
+					                           const VerificationInstruction* actual_def,
+					                           PlaceId                        actual_parent) -> void
 					{
-						const VerificationInstruction& def =
-							caller.instructions[caller.values[arg_val.value].definition.value];
-						if (def.operation == VerificationOperation::Load)
-							actual_place = def.place;
-					}
-					if (actual_place)
+						if (!actual_parent && actual_def
+						    && actual_def->operation == VerificationOperation::Load)
+							actual_parent = actual_def->place;
 						for (std::size_t pi = 0; pi < callee.places.size(); ++pi)
-							if (callee.places[pi].parent == sym.place)
-								if (PlaceId actual_child = find_child_place(
-										caller,
-										actual_place,
-										callee.places[pi].field_index
-									))
+						{
+							if (callee.places[pi].parent != formal_parent)
+								continue;
+							const PlaceId formal_child =
+								PlaceId::FromIndex(static_cast<std::uint32_t>(pi));
+							const std::uint32_t field_idx = callee.places[pi].field_index;
+							const VerificationType* ftype = Type(callee.places[pi].type);
+							if (actual_def
+							    && actual_def->operation == VerificationOperation::ConstructAggregate
+							    && field_idx < actual_def->operand_count)
+							{
+								const ValueId child_val =
+									caller.operands[actual_def->first_operand + field_idx];
+								caller_sub.Add(
+									PlaceKey{callee.id, formal_child},
+									m_terms.ForValue(caller.id, child_val)
+								);
+								if (ftype && ftype->kind == VerificationTypeKind::Struct)
+								{
+									const VerificationInstruction* child_def =
+										InRange(child_val, caller.values.size())
+										    && InRange(
+												caller.values[child_val.value].definition,
+												caller.instructions.size()
+											)
+										    ? &caller.instructions
+												  [caller.values[child_val.value].definition.value]
+										    : nullptr;
+									self(self, formal_child, child_def, PlaceId::Invalid());
+								}
+							}
+							else if (actual_parent)
+							{
+								if (PlaceId actual_child =
+								        find_child_place(caller, actual_parent, field_idx))
+								{
 									caller_sub.Add(
-										PlaceKey{
-											callee.id,
-											PlaceId::FromIndex(static_cast<std::uint32_t>(pi)),
-										},
+										PlaceKey{callee.id, formal_child},
 										m_terms.Place(caller.id, actual_child)
 									);
+									if (ftype && ftype->kind == VerificationTypeKind::Struct)
+										self(self, formal_child, nullptr, actual_child);
+								}
+							}
+						}
+					};
+					bind_sub_fields(bind_sub_fields, sym.place, def, PlaceId::Invalid());
 				}
 			}
 			Facts facts = BindCallFacts(caller, call, callee, caller_facts);
@@ -7849,33 +7887,71 @@ namespace Rhenium
 				const VerificationType* ptype = Type(symbol.type);
 				if (ptype && ptype->kind == VerificationTypeKind::Struct)
 				{
-					PlaceId actual_place;
-					if (InRange(arg_val, caller.values.size())
-					    && InRange(
-							caller.values[arg_val.value].definition,
-							caller.instructions.size()
-						))
+					const VerificationInstruction* def =
+						InRange(arg_val, caller.values.size())
+						    && InRange(
+								caller.values[arg_val.value].definition,
+								caller.instructions.size()
+							)
+						    ? &caller.instructions
+								  [caller.values[arg_val.value].definition.value]
+						    : nullptr;
+					auto bind_sub_fields = [&](const auto&                    self,
+					                           PlaceId                        formal_parent,
+					                           const VerificationInstruction* actual_def,
+					                           PlaceId                        actual_parent) -> void
 					{
-						const VerificationInstruction& def =
-							caller.instructions[caller.values[arg_val.value].definition.value];
-						if (def.operation == VerificationOperation::Load)
-							actual_place = def.place;
-					}
-					if (actual_place)
+						if (!actual_parent && actual_def
+						    && actual_def->operation == VerificationOperation::Load)
+							actual_parent = actual_def->place;
 						for (std::size_t pi = 0; pi < callee.places.size(); ++pi)
-							if (callee.places[pi].parent == symbol.place)
-								if (PlaceId actual_child = find_child_place(
-										caller,
-										actual_place,
-										callee.places[pi].field_index
-									))
+						{
+							if (callee.places[pi].parent != formal_parent)
+								continue;
+							const PlaceId formal_child =
+								PlaceId::FromIndex(static_cast<std::uint32_t>(pi));
+							const std::uint32_t field_idx = callee.places[pi].field_index;
+							const VerificationType* ftype = Type(callee.places[pi].type);
+							if (actual_def
+							    && actual_def->operation == VerificationOperation::ConstructAggregate
+							    && field_idx < actual_def->operand_count)
+							{
+								const ValueId child_val =
+									caller.operands[actual_def->first_operand + field_idx];
+								sub.Add(
+									PlaceKey{callee.id, formal_child},
+									m_terms.ForValue(caller.id, child_val)
+								);
+								if (ftype && ftype->kind == VerificationTypeKind::Struct)
+								{
+									const VerificationInstruction* child_def =
+										InRange(child_val, caller.values.size())
+										    && InRange(
+												caller.values[child_val.value].definition,
+												caller.instructions.size()
+											)
+										    ? &caller.instructions
+												  [caller.values[child_val.value].definition.value]
+										    : nullptr;
+									self(self, formal_child, child_def, PlaceId::Invalid());
+								}
+							}
+							else if (actual_parent)
+							{
+								if (PlaceId actual_child =
+								        find_child_place(caller, actual_parent, field_idx))
+								{
 									sub.Add(
-										PlaceKey{
-											callee.id,
-											PlaceId::FromIndex(static_cast<std::uint32_t>(pi)),
-										},
+										PlaceKey{callee.id, formal_child},
 										m_terms.Place(caller.id, actual_child)
 									);
+									if (ftype && ftype->kind == VerificationTypeKind::Struct)
+										self(self, formal_child, nullptr, actual_child);
+								}
+							}
+						}
+					};
+					bind_sub_fields(bind_sub_fields, symbol.place, def, PlaceId::Invalid());
 				}
 			}
 			for (const VerificationSymbol& symbol: callee.symbols)
@@ -12640,6 +12716,8 @@ namespace Rhenium
 				}
 			for (const VerificationFunction& function: m_module.functions)
 			{
+				if (function.is_imported)
+					continue;
 				// CFG facts never escape one top-level function analysis.  Reuse the
 				// arena pages between functions, while nested summary analysis shares
 				// the current lifetime safely.

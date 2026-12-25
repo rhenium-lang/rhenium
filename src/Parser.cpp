@@ -98,6 +98,8 @@ namespace Rhenium
 			switch (Current().kind)
 			{
 				case TokenKind::KwModule:
+				case TokenKind::KwImport:
+				case TokenKind::KwPub:
 				case TokenKind::KwExport:
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
@@ -138,6 +140,51 @@ namespace Rhenium
 			Expect(TokenKind::Semicolon, "expected `;` after module declaration");
 		}
 
+		while (Match(TokenKind::KwImport))
+		{
+			const SourceSpan import_begin = Previous().span;
+			ImportDecl       imp;
+			imp.span.begin = import_begin.begin;
+			std::optional<Token> component =
+				Expect(TokenKind::Identifier, "expected a module name after `import`");
+			if (component)
+			{
+				imp.module_name = component->text;
+				imp.module_span = component->span;
+				imp.alias       = component->text;
+				imp.alias_span  = component->span;
+				while (Match(TokenKind::Dot))
+				{
+					component =
+						Expect(TokenKind::Identifier, "expected a module-name component after `.`");
+					if (!component)
+						break;
+					imp.module_name += '.';
+					imp.module_name += component->text;
+					imp.module_span = SourceSpan::Join(imp.module_span, component->span);
+					imp.alias       = component->text;
+					imp.alias_span  = component->span;
+				}
+			}
+			if (Check(TokenKind::Identifier) && Current().text == "as")
+			{
+				Advance();
+				std::optional<Token> alias_tok =
+					Expect(TokenKind::Identifier, "expected import alias after `as`");
+				if (alias_tok)
+				{
+					imp.alias              = alias_tok->text;
+					imp.alias_span         = alias_tok->span;
+					imp.has_explicit_alias = true;
+				}
+			}
+			std::optional<Token> end =
+				Expect(TokenKind::Semicolon, "expected `;` after import declaration");
+			imp.span.end = end ? end->span.end : Previous().span.end;
+			if (!imp.module_name.empty())
+				module->imports.push_back(std::move(imp));
+		}
+
 		while (!AtEnd())
 		{
 			const std::size_t     before      = m_consumed_tokens;
@@ -167,7 +214,17 @@ namespace Rhenium
 
 	std::unique_ptr<Decl> Parser::ParseDeclaration()
 	{
+		if (Check(TokenKind::KwImport))
+		{
+			Error(
+				Current(),
+				"`import` declarations must appear at the top of the module before declarations"
+			);
+			Advance();
+			return nullptr;
+		}
 		ExportLinkage export_linkage = ExportLinkage::None;
+		bool          is_pub         = false;
 		bool          is_inline      = false;
 		bool          is_extern      = false;
 		bool          is_spec        = false;
@@ -176,7 +233,14 @@ namespace Rhenium
 		do
 		{
 			consumed_modifier = false;
-			if (Match(TokenKind::KwExport))
+			if (Match(TokenKind::KwPub))
+			{
+				if (is_pub)
+					Error(Previous(), "duplicate `pub` modifier");
+				is_pub            = true;
+				consumed_modifier = true;
+			}
+			else if (Match(TokenKind::KwExport))
 			{
 				if (export_linkage != ExportLinkage::None)
 					Error(Previous(), "duplicate `export` modifier");
@@ -228,6 +292,7 @@ namespace Rhenium
 			TypeSyntax void_type = TypeSyntax::Named("void", lemma_begin);
 			return ParseFunctionDeclaration(
 				ExportLinkage::None,
+				is_pub,
 				false,
 				false,
 				false,
@@ -240,33 +305,33 @@ namespace Rhenium
 
 		if (Match(TokenKind::KwEnum))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 				Error(Previous(), "function modifiers cannot be applied to an enum");
-			return ParseEnumDeclaration();
+			return ParseEnumDeclaration(is_pub);
 		}
 		if (Match(TokenKind::KwConsume))
 		{
 			const SourceSpan consume_begin = Previous().span;
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 				Error(Previous(), "function modifiers cannot be applied to a struct");
 			if (!Match(TokenKind::KwStruct))
 			{
 				Error(Current(), "expected `struct` after `consume`");
 				return nullptr;
 			}
-			return ParseStructDeclaration(true, consume_begin);
+			return ParseStructDeclaration(true, is_pub, consume_begin);
 		}
 		if (Match(TokenKind::KwStruct))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 				Error(Previous(), "function modifiers cannot be applied to a struct");
-			return ParseStructDeclaration(false, Previous().span);
+			return ParseStructDeclaration(false, is_pub, Previous().span);
 		}
 		if (Match(TokenKind::KwUnion))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern)
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 				Error(Previous(), "function modifiers cannot be applied to a union");
-			return ParseUnionDeclaration();
+			return ParseUnionDeclaration(is_pub);
 		}
 
 		const SourceSpan begin         = Current().span;
@@ -287,6 +352,7 @@ namespace Rhenium
 					Error(*name, "`spec` cannot be combined with `export`, `inline`, or `extern`");
 				return ParseFunctionDeclaration(
 					export_linkage,
+					is_pub,
 					is_inline,
 					is_extern,
 					is_spec,
@@ -301,25 +367,26 @@ namespace Rhenium
 			{
 				if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 					Error(*name, "function modifiers cannot be applied to a global constant");
-				return ParseGlobalDeclaration(begin, std::move(type), *name);
+				return ParseGlobalDeclaration(is_pub, begin, std::move(type), *name);
 			}
 
 			Error(Current(), "expected `(` after function name");
 			return nullptr;
 		}
-		if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
+		if (is_pub || export_linkage != ExportLinkage::None || is_inline || is_extern || is_spec)
 		{
-			Error(Current(), "function modifier must be followed by a return type");
+			Error(Current(), "declaration modifier must be followed by a declaration");
 			return nullptr;
 		}
 		Error(Current(), "expected a declaration");
 		return nullptr;
 	}
 
-	std::unique_ptr<Decl> Parser::ParseEnumDeclaration()
+	std::unique_ptr<Decl> Parser::ParseEnumDeclaration(bool is_pub)
 	{
 		const SourceSpan     begin       = Previous().span;
 		auto                 enumeration = std::make_unique<EnumDecl>();
+		enumeration->is_pub              = is_pub;
 		std::optional<Token> name        = Expect(TokenKind::Identifier, "expected enum name");
 		enumeration->name                = name ? name->text : "<error>";
 		enumeration->name_span           = name ? name->span : Current().span;
@@ -365,10 +432,15 @@ namespace Rhenium
 		return declaration;
 	}
 
-	std::unique_ptr<Decl> Parser::ParseStructDeclaration(bool is_consume, SourceSpan begin)
+	std::unique_ptr<Decl> Parser::ParseStructDeclaration(
+		bool       is_consume,
+		bool       is_pub,
+		SourceSpan begin
+	)
 	{
 		auto                 structure = std::make_unique<StructDecl>();
 		structure->is_consume          = is_consume;
+		structure->is_pub              = is_pub;
 		std::optional<Token> name      = Expect(TokenKind::Identifier, "expected struct name");
 		structure->name                = name ? name->text : "<error>";
 		structure->name_span           = name ? name->span : Current().span;
@@ -410,10 +482,11 @@ namespace Rhenium
 		return declaration;
 	}
 
-	std::unique_ptr<Decl> Parser::ParseUnionDeclaration()
+	std::unique_ptr<Decl> Parser::ParseUnionDeclaration(bool is_pub)
 	{
 		const SourceSpan     begin        = Previous().span;
 		auto                 tagged_union = std::make_unique<UnionDecl>();
+		tagged_union->is_pub              = is_pub;
 		std::optional<Token> name         = Expect(TokenKind::Identifier, "expected union name");
 		tagged_union->name                = name ? name->text : "<error>";
 		tagged_union->name_span           = name ? name->span : Current().span;
@@ -445,12 +518,14 @@ namespace Rhenium
 	}
 
 	std::unique_ptr<Decl> Parser::ParseGlobalDeclaration(
+		bool       is_pub,
 		SourceSpan begin,
 		TypeSyntax type,
 		Token      name
 	)
 	{
 		auto global       = std::make_unique<GlobalDecl>();
+		global->is_pub    = is_pub;
 		global->type      = std::move(type);
 		global->name      = name.text;
 		global->name_span = name.span;
@@ -468,6 +543,7 @@ namespace Rhenium
 
 	std::unique_ptr<Decl> Parser::ParseFunctionDeclaration(
 		ExportLinkage export_linkage,
+		bool          is_pub,
 		bool          is_inline,
 		bool          is_extern,
 		bool          is_spec,
@@ -478,6 +554,7 @@ namespace Rhenium
 	)
 	{
 		auto function            = std::make_unique<FunctionDecl>();
+		function->is_pub         = is_pub;
 		function->export_linkage = export_linkage;
 		function->is_inline      = is_inline;
 		function->is_extern      = is_extern;
@@ -586,8 +663,20 @@ namespace Rhenium
 	{
 		leading_const             = Match(TokenKind::KwConst) || leading_const;
 		std::optional<Token> name = Expect(TokenKind::Identifier, "expected a type");
-		TypeSyntax           type =
-			TypeSyntax::Named(name ? name->text : "<error>", name ? name->span : Current().span);
+		std::string          type_name = name ? std::string(name->text) : "<error>";
+		SourceSpan           type_span = name ? name->span : Current().span;
+		if (name && Match(TokenKind::Dot))
+		{
+			std::optional<Token> member =
+				Expect(TokenKind::Identifier, "expected imported type name after `.`");
+			if (member)
+			{
+				type_name += '.';
+				type_name += member->text;
+				type_span = SourceSpan::Join(type_span, member->span);
+			}
+		}
+		TypeSyntax type = TypeSyntax::Named(type_name, type_span);
 		bool pending_const      = leading_const;
 		bool saw_runtime_extent = false;
 		while (Check(TokenKind::Star) || Check(TokenKind::LeftBracket))
@@ -739,6 +828,13 @@ namespace Rhenium
 			return false;
 		Lexer lookahead = m_lexer;
 		Token token     = lookahead.Next();
+		if (token.kind == TokenKind::Dot)
+		{
+			token = lookahead.Next();
+			if (token.kind != TokenKind::Identifier)
+				return false;
+			token = lookahead.Next();
+		}
 		for (;;)
 		{
 			if (token.kind == TokenKind::Star)
@@ -776,6 +872,13 @@ namespace Rhenium
 			return false;
 		Lexer lookahead = m_lexer;
 		Token token     = lookahead.Next();
+		if (token.kind == TokenKind::Dot)
+		{
+			token = lookahead.Next();
+			if (token.kind != TokenKind::Identifier)
+				return false;
+			token = lookahead.Next();
+		}
 		while (token.kind == TokenKind::LeftBracket)
 		{
 			token = lookahead.Next();

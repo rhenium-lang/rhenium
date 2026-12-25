@@ -616,4 +616,58 @@ u32 unpack(ParseResult res) {
 		EXPECT_EQ(first.tagged_union->variants[0].type.name, "void");
 		EXPECT_EQ(first.tagged_union->variants[0].name, "empty");
 	}
+
+	TEST(RheniumParser, ParsesImportsPubVisibilityAndQualifiedTypes)
+	{
+		Parsed parsed = Parse(R"rhn(
+module app.main;
+
+import math.bounds;
+import core.util as u;
+
+pub enum Flag: u8 { off = 0, on = 1, };
+pub struct Pair { bounds.Span span; u.Item item; };
+pub consume struct Handle { u32 fd; };
+pub union Outcome { void empty; bounds.Span ok; };
+pub const u32 k_ver = 1;
+pub spec u32 id(u32 x) { return x; }
+pub lemma id_ok(u32 x) ensures id(x) == x {}
+
+pub bounds.Span make(u.Item item) {
+    bounds.Span s = bounds.Span { .lo = 0, .hi = 1 };
+    return s;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics));
+		ASSERT_EQ(parsed.result.module->name, "app.main");
+		ASSERT_EQ(parsed.result.module->imports.size(), 2u);
+		EXPECT_EQ(parsed.result.module->imports[0].module_name, "math.bounds");
+		EXPECT_EQ(parsed.result.module->imports[0].alias, "bounds");
+		EXPECT_FALSE(parsed.result.module->imports[0].has_explicit_alias);
+		EXPECT_EQ(parsed.result.module->imports[1].module_name, "core.util");
+		EXPECT_EQ(parsed.result.module->imports[1].alias, "u");
+		EXPECT_TRUE(parsed.result.module->imports[1].has_explicit_alias);
+
+		ASSERT_EQ(parsed.result.module->declarations.size(), 8u);
+		EXPECT_TRUE(parsed.result.module->declarations[0]->enumeration->is_pub);
+		EXPECT_TRUE(parsed.result.module->declarations[1]->structure->is_pub);
+		EXPECT_EQ(parsed.result.module->declarations[1]->structure->fields[0].type.name, "bounds.Span");
+		EXPECT_TRUE(parsed.result.module->declarations[2]->structure->is_pub);
+		EXPECT_TRUE(parsed.result.module->declarations[2]->structure->is_consume);
+		EXPECT_TRUE(parsed.result.module->declarations[3]->tagged_union->is_pub);
+		EXPECT_TRUE(parsed.result.module->declarations[4]->global->is_pub);
+		EXPECT_TRUE(parsed.result.module->declarations[5]->function->is_pub);
+		EXPECT_TRUE(parsed.result.module->declarations[6]->function->is_pub);
+		EXPECT_TRUE(parsed.result.module->declarations[7]->function->is_pub);
+		EXPECT_EQ(parsed.result.module->declarations[7]->function->return_type.name, "bounds.Span");
+
+		Parsed late_import = Parse(R"rhn(
+u32 f() { return 0; }
+import math.bounds;
+)rhn");
+		EXPECT_TRUE(HasErrors(late_import.result.diagnostics));
+
+		Parsed dup_pub = Parse("pub pub u32 f() { return 0; }\n");
+		EXPECT_TRUE(HasErrors(dup_pub.result.diagnostics));
+	}
 }  // namespace

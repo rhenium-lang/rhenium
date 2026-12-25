@@ -17,23 +17,36 @@ namespace Rhenium
 	{
 		void PrintUsage(std::ostream& output)
 		{
-			output << "Usage: rheniumc [OPTIONS] INPUT.rhn\n\n"
-				   << "Compile and prove one Rhenium translation unit. INPUT may be `-` for "
-					  "stdin.\n\n"
+			output << "Usage: rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]\n\n"
+				   << "Compile and prove one or more Rhenium translation units. INPUT may be `-` "
+					  "for stdin.\n\n"
 				   << "Options:\n"
-				   << "  -h, --help             Show this help\n"
-				   << "  -o PATH                Write the linked output to PATH (default: a.out)\n"
-				   << "      --check            Parse, type-check, and prove only\n"
-				   << "      --emit-ir          Print verified LLVM IR\n"
-				   << "      --emit-ir=PATH     Write verified LLVM IR to PATH\n"
-				   << "      --emit-obj         Emit an object without linking\n"
-				   << "      --emit-obj=PATH    Emit an object to PATH without linking\n"
-				   << "      --emit-header      Emit a C/C++ header beside the input\n"
-				   << "      --emit-header=PATH Emit a C/C++ header to PATH\n"
-				   << "      --static-library   Build a static library (use -o to name it)\n"
-				   << "      --shared-library   Build a shared library (use -o to name it)\n"
-				   << "      --target TRIPLE    Select an LLVM target triple\n"
-				   << "  -O0, -O2               Select code-generation optimization\n";
+				   << "  -h, --help                Show this help\n"
+				   << "  -o PATH                   Write the linked output to PATH (default: a.out)\n"
+				   << "  -I DIR, --module-path=DIR Add a search directory for `.rhi` interfaces\n"
+				   << "      --check               Parse, type-check, and prove only\n"
+				   << "      --emit-ir             Print verified LLVM IR\n"
+				   << "      --emit-ir=PATH        Write verified LLVM IR to PATH\n"
+				   << "      --emit-obj            Emit an object without linking\n"
+				   << "      --emit-obj=PATH       Emit an object to PATH without linking\n"
+				   << "      --emit-interface      Emit a binary `.rhi` module interface\n"
+				   << "      --emit-interface=PATH Emit a binary `.rhi` module interface to PATH\n"
+				   << "      --emit-header         Emit a C/C++ header beside the input\n"
+				   << "      --emit-header=PATH    Emit a C/C++ header to PATH\n"
+				   << "      --static-library      Build a static library (use -o to name it)\n"
+				   << "      --shared-library      Build a shared library (use -o to name it)\n"
+				   << "      --target TRIPLE       Select an LLVM target triple\n"
+				   << "  -O0, -O2                  Select code-generation optimization\n";
+		}
+
+		bool HasNativeLinkExtension(std::string_view path)
+		{
+			auto ends_with = [&](std::string_view suffix)
+			{
+				return path.size() >= suffix.size()
+				    && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
+			};
+			return ends_with(".o") || ends_with(".a") || ends_with(".so");
 		}
 
 		std::optional<std::string> ReadInput(const std::string& path, std::istream& standard_input)
@@ -75,14 +88,15 @@ namespace Rhenium
 		bool                            use_diagnostic_color
 	)
 	{
-		CompileOptions options;
-		std::string    input_path;
-		bool           print_ir       = false;
-		bool           emit_object    = false;
-		bool           emit_header    = false;
-		bool           library_mode   = false;
-		bool           output_given   = false;
-		bool           options_active = true;
+		CompileOptions           options;
+		std::vector<std::string> tn_inputs;
+		bool                     print_ir       = false;
+		bool                     emit_object    = false;
+		bool                     emit_header    = false;
+		bool                     emit_interface = false;
+		bool                     library_mode   = false;
+		bool                     output_given   = false;
+		bool                     options_active = true;
 
 		for (std::size_t index = 0; index < arguments.size(); ++index)
 		{
@@ -224,6 +238,71 @@ namespace Rhenium
 				options.link        = false;
 				continue;
 			}
+			if (options_active && argument == "-I")
+			{
+				if (++index == arguments.size() || arguments[index].empty())
+				{
+					standard_error << "rheniumc: -I requires a directory path\n";
+					return 2;
+				}
+				options.module_paths.push_back(arguments[index]);
+				continue;
+			}
+			if (options_active && argument.size() > 2 && argument.compare(0, 2, "-I") == 0)
+			{
+				options.module_paths.push_back(argument.substr(2));
+				continue;
+			}
+			if (options_active
+			    && (argument == "--module-path" || argument.compare(0, 14, "--module-path=") == 0))
+			{
+				std::string dir;
+				if (argument == "--module-path")
+				{
+					if (++index == arguments.size())
+					{
+						standard_error << "rheniumc: --module-path requires a directory path\n";
+						return 2;
+					}
+					dir = arguments[index];
+				}
+				else
+					dir = argument.substr(14);
+				if (dir.empty())
+				{
+					standard_error << "rheniumc: --module-path requires a directory path\n";
+					return 2;
+				}
+				options.module_paths.push_back(std::move(dir));
+				continue;
+			}
+			if (options_active && argument == "--emit-interface")
+			{
+				if (emit_interface)
+				{
+					standard_error << "rheniumc: --emit-interface specified more than once\n";
+					return 2;
+				}
+				emit_interface = true;
+				continue;
+			}
+			if (options_active && argument.compare(0, 17, "--emit-interface=") == 0)
+			{
+				if (emit_interface)
+				{
+					standard_error << "rheniumc: --emit-interface specified more than once\n";
+					return 2;
+				}
+				const std::string path = argument.substr(17);
+				if (path.empty())
+				{
+					standard_error << "rheniumc: --emit-interface requires a non-empty path\n";
+					return 2;
+				}
+				options.interface_path = path;
+				emit_interface         = true;
+				continue;
+			}
 			if (options_active && argument == "--emit-header")
 			{
 				if (emit_header)
@@ -256,22 +335,20 @@ namespace Rhenium
 				standard_error << "rheniumc: unknown option `" << argument << "`\n";
 				return 2;
 			}
-			if (!input_path.empty())
-			{
-				standard_error << "rheniumc: exactly one input file is required\n";
-				return 2;
-			}
-			input_path = argument;
+			if (HasNativeLinkExtension(argument))
+				options.extra_link_inputs.push_back(argument);
+			else
+				tn_inputs.push_back(argument);
 		}
 
-		if (input_path.empty())
+		if (tn_inputs.empty())
 		{
 			PrintUsage(standard_error);
 			return 2;
 		}
 		if (options.check_only
 		    && (print_ir || options.ir_path || emit_object || options.object_path || emit_header
-		        || library_mode || output_given))
+		        || emit_interface || library_mode || output_given))
 		{
 			standard_error << "rheniumc: --check cannot be combined with output options\n";
 			return 2;
@@ -286,6 +363,36 @@ namespace Rhenium
 			standard_error << "rheniumc: -o names a linked output; use --emit-obj=PATH\n";
 			return 2;
 		}
+		if (tn_inputs.size() > 1)
+		{
+			if (print_ir || options.ir_path || emit_object || options.object_path || emit_header
+			    || emit_interface)
+			{
+				standard_error
+					<< "rheniumc: single-unit emit options cannot be combined with multiple `.rhn` "
+					   "inputs\n";
+				return 2;
+			}
+			for (const std::string& p: tn_inputs)
+				if (p == "-")
+				{
+					standard_error
+						<< "rheniumc: `-` (stdin) cannot be combined with multiple input files\n";
+					return 2;
+				}
+			if (library_mode && !output_given)
+				options.output_path = LibraryPath(
+					tn_inputs.front(),
+					options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : ".so"
+				);
+			CompileResult result = Compiler().CompileFiles(tn_inputs, options);
+			for (const Diagnostic& diagnostic: result.diagnostics)
+				standard_error
+					<< FormatDiagnostic(diagnostic, "rheniumc", {}, use_diagnostic_color) << '\n';
+			return HasErrors(result.diagnostics) ? 1 : 0;
+		}
+
+		const std::string& input_path = tn_inputs.front();
 		if (emit_object && !options.object_path)
 			options.object_path = input_path == "-" ? "a.o" : ReplaceExtension(input_path, ".o");
 		if (library_mode && !output_given)
@@ -296,6 +403,9 @@ namespace Rhenium
 		if (emit_header && !options.header_path)
 			options.header_path =
 				input_path == "-" ? "rhenium.h" : ReplaceExtension(input_path, ".h");
+		if (emit_interface && !options.interface_path)
+			options.interface_path =
+				input_path == "-" ? "module.rhi" : ReplaceExtension(input_path, ".rhi");
 
 		options.input_name                = input_path == "-" ? "<stdin>" : input_path;
 		std::optional<std::string> source = ReadInput(input_path, standard_input);

@@ -42,12 +42,18 @@ namespace Rhenium
 		void SynchronizeDeclaration();
 
 		std::unique_ptr<Decl> ParseDeclaration();
-		std::unique_ptr<Decl> ParseEnumDeclaration();
-		std::unique_ptr<Decl> ParseStructDeclaration(bool is_consume, SourceSpan begin);
-		std::unique_ptr<Decl> ParseUnionDeclaration();
-		std::unique_ptr<Decl> ParseGlobalDeclaration(SourceSpan begin, TypeSyntax type, Token name);
+		std::unique_ptr<Decl> ParseEnumDeclaration(bool is_pub);
+		std::unique_ptr<Decl> ParseStructDeclaration(bool is_consume, bool is_pub, SourceSpan begin);
+		std::unique_ptr<Decl> ParseUnionDeclaration(bool is_pub);
+		std::unique_ptr<Decl> ParseGlobalDeclaration(
+			bool       is_pub,
+			SourceSpan begin,
+			TypeSyntax type,
+			Token      name
+		);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
 			ExportLinkage export_linkage,
+			bool          is_pub,
 			bool          is_inline,
 			bool          is_extern,
 			bool          is_spec,

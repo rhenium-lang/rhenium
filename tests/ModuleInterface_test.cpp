@@ -1,0 +1,378 @@
+#include "ModuleInterface.h"
+#include "Parser.h"
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace
+{
+	using namespace Rhenium;
+
+	class TempDirectory
+	{
+	public:
+		TempDirectory()
+		{
+			std::vector<char> pattern{'/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-', 't', 'n', 'i', '-',
+			                          'X', 'X', 'X', 'X', 'X', 'X', '\0'};
+			char*             created = mkdtemp(pattern.data());
+			if (created == nullptr)
+				throw std::runtime_error("mkdtemp failed");
+			m_path = created;
+		}
+
+		~TempDirectory()
+		{
+			std::error_code error;
+			fs::remove_all(m_path, error);
+		}
+
+		const fs::path& Path() const { return m_path; }
+
+	private:
+		fs::path m_path;
+	};
+
+	TEST(RheniumModuleInterface, ManglesModuleSymbolsWithoutSegmentCollisions)
+	{
+		EXPECT_EQ(MangleModuleSymbol("math.bounds", "clamp"), "__rhn_4math6bounds__clamp");
+		EXPECT_EQ(MangleModuleSymbol("", "helper"), "__rhn_0__helper");
+		EXPECT_NE(MangleModuleSymbol("a_b.c", "f"), MangleModuleSymbol("a.b_c", "f"));
+		EXPECT_NE(MangleModuleSymbol("ab.c", "f"), MangleModuleSymbol("a.bc", "f"));
+	}
+
+	TEST(RheniumModuleInterface, SerializesAndDeserializesPublicInterfaceExcludingBodies)
+	{
+		const std::string source = R"rhn(
+module math.bounds;
+
+enum HiddenMode: u8 { raw = 0, };
+pub enum ClampMode: u8 { low = 0, high = 1, };
+
+struct PrivateBox { u32 x; };
+pub struct Span {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+};
+
+pub consume struct Token {
+    u32 id;
+};
+
+pub union MaybeSpan {
+    void none;
+    Span some;
+};
+
+const u32 k_private = 99;
+pub const u32 k_limit = 1000;
+
+u32 private_helper(u32 x) {
+    return x;
+}
+
+pub spec u32 span_width(Span s) {
+    return s.hi - s.lo;
+}
+
+pub lemma width_nonneg(Span s)
+ensures span_width(s) <= s.hi
+{
+    assert s.lo <= s.hi;
+}
+
+pub u32 clamp(u32 value, Span s)
+requires s.hi <= k_limit
+ensures result >= s.lo
+ensures result <= s.hi
+modifies;
+reads k_limit
+decreases value
+{
+    if (value < s.lo) {
+        return s.lo;
+    }
+    if (value > s.hi) {
+        return s.hi;
+    }
+    return value;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		ASSERT_NE(parsed.module, nullptr);
+
+		const std::vector<InterfaceDependency> deps{
+			InterfaceDependency{"core.base", 0x123456789abcdef0ULL},
+		};
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module, deps);
+		ASSERT_FALSE(emitted.bytes.empty());
+		ASSERT_NE(emitted.interface_hash, 0u);
+
+		std::string                          error;
+		std::optional<LoadedModuleInterface> loaded =
+			DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), error);
+		ASSERT_TRUE(loaded.has_value()) << error;
+		EXPECT_EQ(loaded->module_name, "math.bounds");
+		EXPECT_EQ(loaded->interface_hash, emitted.interface_hash);
+		ASSERT_EQ(loaded->dependencies.size(), 1u);
+		EXPECT_EQ(loaded->dependencies[0].module_name, "core.base");
+		EXPECT_EQ(loaded->dependencies[0].interface_hash, 0x123456789abcdef0ULL);
+		ASSERT_NE(loaded->module, nullptr);
+
+		// Expect exactly 8 public declarations (3 private items excluded).
+		ASSERT_EQ(loaded->module->declarations.size(), 8u);
+		bool saw_enum   = false;
+		bool saw_span   = false;
+		bool saw_token  = false;
+		bool saw_union  = false;
+		bool saw_global = false;
+		bool saw_spec   = false;
+		bool saw_lemma  = false;
+		bool saw_clamp  = false;
+		for (const auto& decl: loaded->module->declarations)
+		{
+			if (decl->enumeration)
+			{
+				EXPECT_EQ(decl->enumeration->name, "ClampMode");
+				EXPECT_TRUE(decl->enumeration->is_pub);
+				saw_enum = true;
+			}
+			else if (decl->structure && decl->structure->name == "Span")
+			{
+				EXPECT_TRUE(decl->structure->is_pub);
+				EXPECT_FALSE(decl->structure->is_consume);
+				EXPECT_EQ(decl->structure->invariants.size(), 1u);
+				saw_span = true;
+			}
+			else if (decl->structure && decl->structure->name == "Token")
+			{
+				EXPECT_TRUE(decl->structure->is_pub);
+				EXPECT_TRUE(decl->structure->is_consume);
+				saw_token = true;
+			}
+			else if (decl->tagged_union)
+			{
+				EXPECT_EQ(decl->tagged_union->name, "MaybeSpan");
+				EXPECT_TRUE(decl->tagged_union->is_pub);
+				EXPECT_EQ(decl->tagged_union->variants.size(), 2u);
+				saw_union = true;
+			}
+			else if (decl->global)
+			{
+				EXPECT_EQ(decl->global->name, "k_limit");
+				EXPECT_TRUE(decl->global->is_pub);
+				EXPECT_NE(decl->global->value, nullptr);
+				saw_global = true;
+			}
+			else if (decl->function && decl->function->name == "span_width")
+			{
+				EXPECT_TRUE(decl->function->is_pub);
+				EXPECT_TRUE(decl->function->is_spec);
+				EXPECT_NE(decl->function->body, nullptr);
+				saw_spec = true;
+			}
+			else if (decl->function && decl->function->name == "width_nonneg")
+			{
+				EXPECT_TRUE(decl->function->is_pub);
+				EXPECT_TRUE(decl->function->is_lemma);
+				EXPECT_EQ(decl->function->body, nullptr);
+				EXPECT_EQ(decl->function->ensures.size(), 1u);
+				saw_lemma = true;
+			}
+			else if (decl->function && decl->function->name == "clamp")
+			{
+				EXPECT_TRUE(decl->function->is_pub);
+				EXPECT_EQ(decl->function->body, nullptr);
+				EXPECT_EQ(decl->function->contracts.size(), 1u);
+				EXPECT_EQ(decl->function->ensures.size(), 2u);
+				EXPECT_TRUE(decl->function->has_modifies);
+				EXPECT_TRUE(decl->function->has_reads);
+				EXPECT_NE(decl->function->decreases, nullptr);
+				saw_clamp = true;
+			}
+			else
+			{
+				ADD_FAILURE() << "unexpected declaration in deserialized interface";
+			}
+		}
+		EXPECT_TRUE(saw_enum);
+		EXPECT_TRUE(saw_span);
+		EXPECT_TRUE(saw_token);
+		EXPECT_TRUE(saw_union);
+		EXPECT_TRUE(saw_global);
+		EXPECT_TRUE(saw_spec);
+		EXPECT_TRUE(saw_lemma);
+		EXPECT_TRUE(saw_clamp);
+	}
+
+	TEST(RheniumModuleInterface, InterfaceHashIgnoresPrivateItemsAndRuntimeBodies)
+	{
+		const std::string v1 = R"rhn(
+module math.inc;
+
+u32 helper(u32 x) { return x; }
+
+pub spec u32 bump_spec(u32 x) requires x < 100 { return x + 1; }
+
+pub lemma bump_pos(u32 x) requires x < 100 ensures bump_spec(x) >= 1 {
+    assert x + 1 >= 1;
+}
+
+pub u32 bump(u32 x)
+requires x < 100
+ensures result == bump_spec(x)
+{
+    return x + 1;
+}
+)rhn";
+		// Change private helper, lemma body, and runtime body while keeping interface identical.
+		const std::string v2 = R"rhn(
+module math.inc;
+
+const u32 k_hidden = 77;
+u32 helper_renamed(u32 x) requires x < 100 { return x + 1; }
+
+pub spec u32 bump_spec(u32 x) requires x < 100 { return x + 1; }
+
+pub lemma bump_pos(u32 x) requires x < 100 ensures bump_spec(x) >= 1 {
+    assert x >= 0;
+    assert x + 1 >= 1;
+}
+
+pub u32 bump(u32 x)
+requires x < 100
+ensures result == bump_spec(x)
+{
+    const u32 y = helper_renamed(x);
+    return y;
+}
+)rhn";
+		// Change public contract (`ensures`).
+		const std::string v3 = R"rhn(
+module math.inc;
+
+pub spec u32 bump_spec(u32 x) requires x < 100 { return x + 1; }
+
+pub lemma bump_pos(u32 x) requires x < 100 ensures bump_spec(x) >= 1 {}
+
+pub u32 bump(u32 x)
+requires x < 100
+ensures result >= 1
+{
+    return x + 1;
+}
+)rhn";
+		// Change public spec body.
+		const std::string v4 = R"rhn(
+module math.inc;
+
+pub spec u32 bump_spec(u32 x) requires x < 100 { return 1 + x; }
+
+pub lemma bump_pos(u32 x) requires x < 100 ensures bump_spec(x) >= 1 {}
+
+pub u32 bump(u32 x)
+requires x < 100
+ensures result == bump_spec(x)
+{
+    return x + 1;
+}
+)rhn";
+
+		auto hash_of = [](const std::string& src) -> std::uint64_t
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			return SerializeModuleInterface(*parsed.module, {}).interface_hash;
+		};
+
+		const std::uint64_t h1 = hash_of(v1);
+		const std::uint64_t h2 = hash_of(v2);
+		const std::uint64_t h3 = hash_of(v3);
+		const std::uint64_t h4 = hash_of(v4);
+		EXPECT_EQ(h1, h2);
+		EXPECT_NE(h1, h3);
+		EXPECT_NE(h1, h4);
+	}
+
+	TEST(RheniumModuleInterface, RejectsCorruptedTruncatedAndBadHeaderFiles)
+	{
+		ParseResult parsed = Parser("module demo;\npub u32 f() { return 1; }\n").ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module, {});
+
+		std::string error;
+		{
+			std::vector<std::uint8_t> bad_magic = emitted.bytes;
+			bad_magic[0]                        = 'X';
+			EXPECT_FALSE(
+				DeserializeModuleInterface(bad_magic.data(), bad_magic.size(), error).has_value()
+			);
+			EXPECT_NE(error.find("magic"), std::string::npos);
+		}
+		{
+			std::vector<std::uint8_t> bad_ver = emitted.bytes;
+			bad_ver[4]                        = 99;
+			EXPECT_FALSE(
+				DeserializeModuleInterface(bad_ver.data(), bad_ver.size(), error).has_value()
+			);
+			EXPECT_NE(error.find("version"), std::string::npos);
+		}
+		{
+			std::vector<std::uint8_t> truncated(emitted.bytes.begin(), emitted.bytes.begin() + 12);
+			EXPECT_FALSE(
+				DeserializeModuleInterface(truncated.data(), truncated.size(), error).has_value()
+			);
+		}
+		{
+			std::vector<std::uint8_t> flipped = emitted.bytes;
+			flipped.back() ^= 0xffu;
+			EXPECT_FALSE(
+				DeserializeModuleInterface(flipped.data(), flipped.size(), error).has_value()
+			);
+			EXPECT_NE(error.find("hash mismatch"), std::string::npos);
+		}
+
+		TempDirectory     temp;
+		const std::string missing = (temp.Path() / "does_not_exist.rhi").string();
+		EXPECT_FALSE(ReadModuleInterfaceFile(missing, error).has_value());
+	}
+
+	TEST(RheniumModuleInterface, ResolvesFlatAndNestedInterfacePaths)
+	{
+		TempDirectory temp;
+		ParseResult   parsed = Parser("module math.bounds;\npub const u32 k = 1;\n").ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module, {});
+
+		const fs::path flat_dir   = temp.Path() / "flat";
+		const fs::path nested_dir = temp.Path() / "nested";
+		fs::create_directories(flat_dir);
+		fs::create_directories(nested_dir / "math");
+
+		std::string    err;
+		const fs::path flat_file = flat_dir / "math.bounds.rhi";
+		ASSERT_TRUE(WriteModuleInterfaceFile(flat_file.string(), emitted.bytes, err)) << err;
+		EXPECT_EQ(
+			ResolveModuleInterfacePath("math.bounds", {flat_dir.string()}),
+			flat_file.string()
+		);
+
+		const fs::path nested_file = nested_dir / "math" / "bounds.rhi";
+		ASSERT_TRUE(WriteModuleInterfaceFile(nested_file.string(), emitted.bytes, err)) << err;
+		EXPECT_EQ(
+			ResolveModuleInterfacePath("math.bounds", {nested_dir.string()}),
+			nested_file.string()
+		);
+		EXPECT_FALSE(ResolveModuleInterfacePath("math.missing", {flat_dir.string()}).has_value());
+	}
+}  // namespace

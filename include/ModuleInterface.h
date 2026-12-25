@@ -1,0 +1,65 @@
+#pragma once
+
+#include "AST.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace Rhenium
+{
+	struct InterfaceDependency
+	{
+		std::string   module_name;
+		std::uint64_t interface_hash = 0;
+	};
+
+	struct LoadedModuleInterface
+	{
+		std::string                      module_name;
+		std::string                      alias;
+		std::string                      source_path;
+		std::uint64_t                    interface_hash = 0;
+		std::vector<InterfaceDependency> dependencies;
+		std::unique_ptr<Module>          module;
+	};
+
+	struct InterfaceEmitResult
+	{
+		std::vector<std::uint8_t> bytes;
+		std::uint64_t             interface_hash = 0;
+	};
+
+	std::string MangleModuleSymbol(std::string_view module_name, std::string_view symbol_name);
+
+	InterfaceEmitResult SerializeModuleInterface(
+		const Module&                           module,
+		const std::vector<InterfaceDependency>& dependencies = {}
+	);
+
+	std::optional<LoadedModuleInterface> DeserializeModuleInterface(
+		const std::uint8_t* data,
+		std::size_t         size,
+		std::string&        error_out
+	);
+
+	std::optional<std::string> ResolveModuleInterfacePath(
+		std::string_view                module_name,
+		const std::vector<std::string>& search_paths
+	);
+
+	bool WriteModuleInterfaceFile(
+		const std::string&               path,
+		const std::vector<std::uint8_t>& bytes,
+		std::string&                     error_out
+	);
+
+	std::optional<LoadedModuleInterface> ReadModuleInterfaceFile(
+		const std::string& path,
+		std::string&       error_out
+	);
+}  // namespace Rhenium

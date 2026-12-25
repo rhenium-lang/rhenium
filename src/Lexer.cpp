@@ -10,6 +10,8 @@ namespace Rhenium
 	{
 		constexpr std::pair<std::string_view, TokenKind> keywords[] = {
 			{   "module",    TokenKind::KwModule},
+			{   "import",    TokenKind::KwImport},
+			{      "pub",       TokenKind::KwPub},
 			{   "export",    TokenKind::KwExport},
 			{   "inline",    TokenKind::KwInline},
 			{   "extern",    TokenKind::KwExtern},
@@ -84,6 +86,8 @@ namespace Rhenium
 			case TokenKind::ByteString: return "byte string";
 			case TokenKind::ByteCharacter: return "byte character";
 			case TokenKind::KwModule: return "module";
+			case TokenKind::KwImport: return "import";
+			case TokenKind::KwPub: return "pub";
 			case TokenKind::KwExport: return "export";
 			case TokenKind::KwInline: return "inline";
 			case TokenKind::KwExtern: return "extern";

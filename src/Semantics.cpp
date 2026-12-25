@@ -523,6 +523,13 @@ namespace Rhenium
                 info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
 			if (!declaration)
 				return nullptr;
+			const auto resolved = model.resolved_calls.find(call);
+			if (resolved != model.resolved_calls.end())
+			{
+				const auto function = model.functions.find(resolved->second);
+				if (function != model.functions.end() && function->second.declaration == declaration)
+					return &function->second;
+			}
 			const auto function = model.functions.find(declaration->name);
 			return function != model.functions.end() && function->second.declaration == declaration
 			         ? &function->second
@@ -998,19 +1005,120 @@ namespace Rhenium
 		return found == expressions.end() ? nullptr : &found->second;
 	}
 
-	SemanticModel TypeChecker::Check(const Module& module)
+	SemanticModel TypeChecker::Check(
+		const Module&                                       module,
+		std::vector<std::shared_ptr<LoadedModuleInterface>> imports
+	)
 	{
 		m_model = {};
 		m_scopes.clear();
 		m_current_function = nullptr;
+		m_current_import_alias.clear();
 		m_loop_depth       = 0;
 		m_wrapping_depth   = 0;
 		m_contract_depth   = 0;
-		DeclareTopLevel(module);
+
+		// Index available loaded interfaces by module name and verify cross-dependency hashes.
+		std::unordered_map<std::string, std::shared_ptr<LoadedModuleInterface>> by_name;
+		std::unordered_map<std::string, std::uint64_t>                          loaded_hashes;
+		for (auto& iface: imports)
+		{
+			if (!iface || !iface->module)
+				continue;
+			loaded_hashes[iface->module_name] = iface->interface_hash;
+			by_name[iface->module_name]       = iface;
+		}
+
+		std::unordered_set<std::string> seen_aliases;
+		std::unordered_set<std::string> seen_modules;
+		for (const ImportDecl& imp: module.imports)
+		{
+			if (!imp.module_name.empty() && imp.module_name == module.name)
+			{
+				AddError(imp.module_span, "module cannot import itself: `" + imp.module_name + "`");
+				continue;
+			}
+			if (!seen_aliases.insert(imp.alias).second)
+			{
+				AddError(
+					imp.alias_span,
+					"duplicate import alias `" + imp.alias + "`",
+					"use `import " + imp.module_name + " as <alias>;` to disambiguate"
+				);
+				continue;
+			}
+			if (!seen_modules.insert(imp.module_name).second)
+			{
+				AddError(imp.module_span, "duplicate import of module `" + imp.module_name + "`");
+				continue;
+			}
+			const auto found = by_name.find(imp.module_name);
+			if (found == by_name.end())
+			{
+				AddError(
+					imp.module_span,
+					"cannot find module interface for `" + imp.module_name + "`",
+					"build the dependency with `--emit-interface` and pass `-I <dir>`"
+				);
+				continue;
+			}
+			std::shared_ptr<LoadedModuleInterface> loaded = found->second;
+			for (const InterfaceDependency& dep: loaded->dependencies)
+			{
+				const auto dep_it = loaded_hashes.find(dep.module_name);
+				if (dep_it != loaded_hashes.end() && dep_it->second != dep.interface_hash)
+					AddError(
+						imp.module_span,
+						"stale module interface: `" + loaded->module_name
+							+ "` was built against a different interface of `" + dep.module_name
+							+ "`",
+						"rebuild `" + loaded->module_name + "` against the current `"
+							+ dep.module_name + ".rhi`"
+					);
+			}
+			loaded->alias = imp.alias;
+			m_model.import_aliases.emplace(imp.alias, imp.module_name);
+			m_model.imported_modules.push_back(std::move(loaded));
+		}
+
+		for (const auto& iface: m_model.imported_modules)
+		{
+			m_current_import_alias = iface->alias;
+			DeclareTopLevel(*iface->module, iface->alias, iface->module_name);
+		}
+		m_current_import_alias.clear();
+		DeclareTopLevel(module, {}, module.name);
+		ValidatePublicVisibility(module);
 		ComputeContractPurity();
 
 		PushScope();
 		std::unordered_set<std::string> initialized_globals;
+		for (const auto& iface: m_model.imported_modules)
+		{
+			m_current_import_alias = iface->alias;
+			for (const auto& declaration: iface->module->declarations)
+			{
+				if (declaration->kind == Decl::Kind::Global && declaration->global
+				    && declaration->global->value)
+				{
+					const std::string key    = iface->alias + "." + declaration->global->name;
+					const auto        symbol = m_model.globals.find(key);
+					if (symbol != m_model.globals.end())
+					{
+						ExpressionInfo value =
+							CheckExpression(*declaration->global->value, &symbol->second.type);
+						MakeAssignable(
+							*declaration->global->value,
+							value,
+							symbol->second.type,
+							"imported global constant initializer"
+						);
+						initialized_globals.insert(key);
+					}
+				}
+			}
+		}
+		m_current_import_alias.clear();
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind == Decl::Kind::Global && declaration->global
@@ -1037,13 +1145,30 @@ namespace Rhenium
 		}
 		PopScope();
 
+		for (const auto& iface: m_model.imported_modules)
+		{
+			m_current_import_alias = iface->alias;
+			CheckStructInvariants(*iface->module, iface->alias);
+		}
+		m_current_import_alias.clear();
 		CheckStructInvariants(module);
 
+		for (const auto& iface: m_model.imported_modules)
+		{
+			m_current_import_alias = iface->alias;
+			for (const auto& declaration: iface->module->declarations)
+				if (declaration->kind == Decl::Kind::Function && declaration->function)
+					CheckFunction(
+						*declaration->function,
+						iface->alias + "." + declaration->function->name
+					);
+		}
+		m_current_import_alias.clear();
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind == Decl::Kind::Function && declaration->function)
 			{
-				CheckFunction(*declaration->function);
+				CheckFunction(*declaration->function, declaration->function->name);
 			}
 		}
 		m_model.type_checked = !HasErrors(m_model.diagnostics);
@@ -1108,6 +1233,19 @@ namespace Rhenium
 				AddError(syntax.span, "invalid integer type `" + syntax.name + "`");
 				return Type::Error();
 			}
+		}
+		if (!m_current_import_alias.empty() && syntax.name.find('.') == std::string::npos)
+		{
+			const std::string scoped = m_current_import_alias + "." + syntax.name;
+			if (const auto enumeration = m_model.enums.find(scoped);
+			    enumeration != m_model.enums.end())
+				return enumeration->second.type;
+			if (const auto structure = m_model.structs.find(scoped);
+			    structure != m_model.structs.end())
+				return structure->second.type;
+			if (const auto tagged_union = m_model.unions.find(scoped);
+			    tagged_union != m_model.unions.end())
+				return tagged_union->second.type;
 		}
 		const auto enumeration = m_model.enums.find(syntax.name);
 		if (enumeration != m_model.enums.end())
@@ -1199,8 +1337,15 @@ namespace Rhenium
 		return Type::DynamicArray(std::move(element));
 	}
 
-	void TypeChecker::DeclareTopLevel(const Module& module)
+	void TypeChecker::DeclareTopLevel(
+		const Module&      module,
+		const std::string& import_alias,
+		const std::string& origin_module
+	)
 	{
+		const bool is_imported = !import_alias.empty();
+		auto qual = [&](const std::string& raw) -> std::string
+		{ return is_imported ? import_alias + "." + raw : raw; };
 		std::unordered_set<std::string> names;
 		std::unordered_set<const Decl*> duplicate_declarations;
 		for (const auto& declaration: module.declarations)
@@ -1248,7 +1393,8 @@ namespace Rhenium
 				);
 				continue;
 			}
-			if (m_model.enums.count(enumeration.name) != 0)
+			const std::string key = qual(enumeration.name);
+			if (m_model.enums.count(key) != 0)
 			{
 				AddError(enumeration.span, "duplicate enum declaration `" + enumeration.name + "`");
 				continue;
@@ -1263,9 +1409,12 @@ namespace Rhenium
 				underlying = Type::Integer(32, false, "u32");
 			}
 			EnumSymbol symbol;
-			symbol.declaration                = &enumeration;
-			symbol.name                       = enumeration.name;
-			symbol.type                       = Type::Enumeration(enumeration.name, underlying);
+			symbol.declaration   = &enumeration;
+			symbol.name          = key;
+			symbol.type          = Type::Enumeration(key, underlying);
+			symbol.is_pub        = enumeration.is_pub || is_imported;
+			symbol.is_imported   = is_imported;
+			symbol.origin_module = origin_module;
 			const std::uint64_t maximum       = IntegerMaximum(underlying);
 			std::uint64_t       next          = 0;
 			bool                next_is_valid = true;
@@ -1317,7 +1466,7 @@ namespace Rhenium
 				else
 					++next;
 			}
-			m_model.enums.emplace(enumeration.name, std::move(symbol));
+			m_model.enums.emplace(key, std::move(symbol));
 		}
 
 		// Register struct names first so fields may reference structs declared later.
@@ -1344,13 +1493,17 @@ namespace Rhenium
 				);
 				continue;
 			}
-			StructSymbol symbol;
+			const std::string key = qual(structure.name);
+			StructSymbol      symbol;
 			symbol.declaration    = &structure;
-			symbol.name           = structure.name;
-			symbol.type           = Type::Structure(structure.name);
+			symbol.name           = key;
+			symbol.type           = Type::Structure(key);
 			symbol.has_invariants = !structure.invariants.empty();
 			symbol.is_consume     = structure.is_consume;
-			if (!m_model.structs.emplace(structure.name, std::move(symbol)).second)
+			symbol.is_pub         = structure.is_pub || is_imported;
+			symbol.is_imported    = is_imported;
+			symbol.origin_module  = origin_module;
+			if (!m_model.structs.emplace(key, std::move(symbol)).second)
 				AddError(structure.span, "duplicate struct declaration `" + structure.name + "`");
 		}
 
@@ -1378,11 +1531,15 @@ namespace Rhenium
 				);
 				continue;
 			}
-			UnionSymbol symbol;
-			symbol.declaration = &tagged_union;
-			symbol.name        = tagged_union.name;
-			symbol.type        = Type::TaggedUnion(tagged_union.name);
-			if (!m_model.unions.emplace(tagged_union.name, std::move(symbol)).second)
+			const std::string key = qual(tagged_union.name);
+			UnionSymbol       symbol;
+			symbol.declaration   = &tagged_union;
+			symbol.name          = key;
+			symbol.type          = Type::TaggedUnion(key);
+			symbol.is_pub        = tagged_union.is_pub || is_imported;
+			symbol.is_imported   = is_imported;
+			symbol.origin_module = origin_module;
+			if (!m_model.unions.emplace(key, std::move(symbol)).second)
 				AddError(
 					tagged_union.span,
 					"duplicate union declaration `" + tagged_union.name + "`"
@@ -1397,7 +1554,7 @@ namespace Rhenium
 			if (duplicate_declarations.count(declaration.get()) != 0)
 				continue;
 			const StructDecl& structure = *declaration->structure;
-			auto              found     = m_model.structs.find(structure.name);
+			auto              found     = m_model.structs.find(qual(structure.name));
 			if (found == m_model.structs.end())
 				continue;
 			StructSymbol& symbol = found->second;
@@ -1437,7 +1594,7 @@ namespace Rhenium
 			if (duplicate_declarations.count(declaration.get()) != 0)
 				continue;
 			const UnionDecl& tagged_union = *declaration->tagged_union;
-			auto             found        = m_model.unions.find(tagged_union.name);
+			auto             found        = m_model.unions.find(qual(tagged_union.name));
 			if (found == m_model.unions.end())
 				continue;
 			UnionSymbol& symbol = found->second;
@@ -1690,9 +1847,9 @@ namespace Rhenium
 			for (const auto& declaration: module.declarations)
 			{
 				if (declaration->kind == Decl::Kind::Struct && declaration->structure)
-					compute_aggregate(compute_aggregate, declaration->structure->name);
+					compute_aggregate(compute_aggregate, qual(declaration->structure->name));
 				else if (declaration->kind == Decl::Kind::Union && declaration->tagged_union)
-					compute_aggregate(compute_aggregate, declaration->tagged_union->name);
+					compute_aggregate(compute_aggregate, qual(declaration->tagged_union->name));
 			}
 		}
 
@@ -1719,7 +1876,17 @@ namespace Rhenium
 					);
 					continue;
 				}
-				GlobalSymbol symbol{&global, global.name, ResolveType(global.type), &global};
+				const std::string key = qual(global.name);
+				GlobalSymbol      symbol;
+				symbol.declaration   = &global;
+				symbol.name          = global.name;
+				symbol.type          = ResolveType(global.type);
+				symbol.symbol        = &global;
+				symbol.is_pub        = global.is_pub || is_imported;
+				symbol.is_imported   = is_imported;
+				symbol.origin_module = origin_module;
+				symbol.link_name     = symbol.is_pub ? MangleModuleSymbol(origin_module, global.name)
+				                                     : global.name;
 				if (TypeContainsSlice(symbol.type))
 					AddError(
 						global.type.span,
@@ -1732,7 +1899,7 @@ namespace Rhenium
 						"global constants cannot have linear `consume` type",
 						"linear handles must be created and consumed within function scopes"
 					);
-				if (!m_model.globals.emplace(global.name, std::move(symbol)).second)
+				if (!m_model.globals.emplace(key, std::move(symbol)).second)
 				{
 					AddError(global.span, "duplicate global declaration `" + global.name + "`");
 				}
@@ -1756,11 +1923,15 @@ namespace Rhenium
 					);
 					continue;
 				}
-				FunctionSymbol symbol;
+				const std::string key = qual(function.name);
+				FunctionSymbol    symbol;
 				symbol.declaration   = &function;
 				symbol.name          = function.name;
 				symbol.return_type   = ResolveType(function.return_type);
 				symbol.result_symbol = &function.return_type;
+				symbol.is_pub        = function.is_pub || is_imported;
+				symbol.is_imported   = is_imported;
+				symbol.origin_module = origin_module;
 				if (symbol.return_type.kind == Type::Kind::Array)
 					AddError(
 						function.return_type.span,
@@ -1982,7 +2153,14 @@ namespace Rhenium
 							);
 					}
 				}
-				if (!m_model.functions.emplace(function.name, std::move(symbol)).second)
+				if (function.export_linkage != ExportLinkage::None)
+					symbol.link_name = ForeignSymbolName(origin_module, symbol);
+				else if (symbol.is_pub && function.name != "main" && !function.is_spec
+				         && !function.is_lemma)
+					symbol.link_name = MangleModuleSymbol(origin_module, function.name);
+				else
+					symbol.link_name = function.name;
+				if (!m_model.functions.emplace(key, std::move(symbol)).second)
 				{
 					AddError(
 						function.span,
@@ -1997,7 +2175,7 @@ namespace Rhenium
 			if (declaration->kind != Decl::Kind::Function || !declaration->function)
 				continue;
 			const FunctionDecl& function = *declaration->function;
-			const auto          found    = m_model.functions.find(function.name);
+			const auto          found    = m_model.functions.find(qual(function.name));
 			if (found == m_model.functions.end() || found->second.declaration != &function)
 				continue;
 			FunctionSymbol& sym = found->second;
@@ -2076,7 +2254,7 @@ namespace Rhenium
 					}
 					if (!matched)
 					{
-						const auto g = m_model.globals.find(target->text);
+						const auto g = m_model.globals.find(qual(target->text));
 						if (g != m_model.globals.end())
 						{
 							matched = true;
@@ -2092,6 +2270,8 @@ namespace Rhenium
 			}
 		}
 
+		if (is_imported)
+			return;
 		std::unordered_map<std::string, std::string> native_symbols;
 		for (const auto& declaration: module.declarations)
 		{
@@ -2106,15 +2286,16 @@ namespace Rhenium
 				if (symbol == m_model.functions.end())
 					continue;
 				source_name = declaration->function->name;
-				native_name = ForeignSymbolName(module.name, symbol->second);
+				native_name = symbol->second.link_name;
 				span        = declaration->function->name_span;
 			}
 			else if (declaration->global)
 			{
-				if (m_model.globals.count(declaration->global->name) == 0)
+				const auto symbol = m_model.globals.find(declaration->global->name);
+				if (symbol == m_model.globals.end())
 					continue;
 				source_name = declaration->global->name;
-				native_name = source_name;
+				native_name = symbol->second.link_name;
 				span        = declaration->global->name_span;
 			}
 			else
@@ -2125,8 +2306,116 @@ namespace Rhenium
 					span,
 					"native symbol `" + native_name + "` is produced by multiple declarations",
 					"`" + source_name + "` collides with `" + previous->second
-						+ "` after foreign linkage naming"
+						+ "` after linkage naming"
 				);
+		}
+	}
+
+	void TypeChecker::ValidatePublicVisibility(const Module& module)
+	{
+		auto check_public_type = [&](const auto& self,
+		                             const Type& type,
+		                             const SourceSpan& span,
+		                             const std::string& decl_name) -> void
+		{
+			if (type.element)
+				self(self, *type.element, span, decl_name);
+			if (type.kind == Type::Kind::Enum)
+			{
+				const auto it = m_model.enums.find(type.name);
+				if (it != m_model.enums.end() && !it->second.is_pub)
+					AddError(
+						span,
+						"public declaration `" + decl_name + "` exposes private enum `" + type.name
+							+ "`",
+						"mark `" + type.name + "` with `pub` or make `" + decl_name + "` private"
+					);
+			}
+			else if (type.kind == Type::Kind::Struct)
+			{
+				const auto it = m_model.structs.find(type.name);
+				if (it != m_model.structs.end() && !it->second.is_pub)
+					AddError(
+						span,
+						"public declaration `" + decl_name + "` exposes private struct `"
+							+ type.name + "`",
+						"mark `" + type.name + "` with `pub` or make `" + decl_name + "` private"
+					);
+			}
+			else if (type.kind == Type::Kind::Union)
+			{
+				const auto it = m_model.unions.find(type.name);
+				if (it != m_model.unions.end() && !it->second.is_pub)
+					AddError(
+						span,
+						"public declaration `" + decl_name + "` exposes private union `" + type.name
+							+ "`",
+						"mark `" + type.name + "` with `pub` or make `" + decl_name + "` private"
+					);
+			}
+		};
+
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind == Decl::Kind::Struct && declaration->structure
+			    && declaration->structure->is_pub)
+			{
+				const auto it = m_model.structs.find(declaration->structure->name);
+				if (it != m_model.structs.end())
+					for (std::size_t fi = 0; fi < it->second.fields.size(); ++fi)
+						check_public_type(
+							check_public_type,
+							it->second.fields[fi].type,
+							declaration->structure->fields[fi].type.span,
+							declaration->structure->name
+						);
+			}
+			else if (declaration->kind == Decl::Kind::Union && declaration->tagged_union
+			         && declaration->tagged_union->is_pub)
+			{
+				const auto it = m_model.unions.find(declaration->tagged_union->name);
+				if (it != m_model.unions.end())
+					for (std::size_t vi = 0; vi < it->second.variants.size(); ++vi)
+						check_public_type(
+							check_public_type,
+							it->second.variants[vi].type,
+							declaration->tagged_union->variants[vi].type.span,
+							declaration->tagged_union->name
+						);
+			}
+			else if (declaration->kind == Decl::Kind::Global && declaration->global
+			         && declaration->global->is_pub)
+			{
+				const auto it = m_model.globals.find(declaration->global->name);
+				if (it != m_model.globals.end())
+					check_public_type(
+						check_public_type,
+						it->second.type,
+						declaration->global->type.span,
+						declaration->global->name
+					);
+			}
+			else if (declaration->kind == Decl::Kind::Function && declaration->function
+			         && declaration->function->is_pub)
+			{
+				const auto it = m_model.functions.find(declaration->function->name);
+				if (it != m_model.functions.end())
+				{
+					check_public_type(
+						check_public_type,
+						it->second.return_type,
+						declaration->function->return_type.span,
+						declaration->function->name
+					);
+					for (std::size_t pi = 0; pi < it->second.parameters.size(); ++pi)
+						check_public_type(
+							check_public_type,
+							it->second.parameters[pi].type,
+							declaration->function->parameters[pi].type.span,
+							declaration->function->name
+						);
+				}
+			}
 		}
 	}
 
@@ -2155,6 +2444,11 @@ namespace Rhenium
 			function.contract_purity = Purity::Impure;
 			return false;
 		}
+		if (function.is_imported && !function.is_spec)
+		{
+			function.contract_purity = Purity::Impure;
+			return false;
+		}
 		bool pure = !function.is_extern && function.declaration && function.declaration->body;
 		for (const ParameterSymbol& parameter: function.parameters)
 			if (parameter.out
@@ -2163,7 +2457,20 @@ namespace Rhenium
 			        && !parameter.type.is_const))
 				pure = false;
 		if (pure)
-			pure = ContractStatementsArePure(function.declaration->body.get());
+		{
+			const std::string saved_alias = m_current_import_alias;
+			if (function.is_imported)
+			{
+				for (const auto& iface: m_model.imported_modules)
+					if (iface->module_name == function.origin_module)
+					{
+						m_current_import_alias = iface->alias;
+						break;
+					}
+			}
+			pure                   = ContractStatementsArePure(function.declaration->body.get());
+			m_current_import_alias = saved_alias;
+		}
 		function.contract_purity = pure ? Purity::Pure : Purity::Impure;
 		return pure;
 	}
@@ -2172,19 +2479,40 @@ namespace Rhenium
 	{
 		if (!expression)
 			return true;
-		if (expression->kind == Expr::Kind::Call && expression->first
-		    && expression->first->kind == Expr::Kind::Name)
+		if (expression->kind == Expr::Kind::Call && expression->first)
 		{
-			const std::string& name = expression->first->text;
-			if (!IsIntegerTypeName(name) && !IsFloatTypeName(name) && name != "float8"
-			    && name != "bool" && m_model.enums.count(name) == 0)
+			if (expression->first->kind == Expr::Kind::Name)
 			{
-				if (IsHostedIOFunction(name))
-					return false;
-				auto function = m_model.functions.find(name);
-				if (function == m_model.functions.end()
-				    || !ComputeContractPurity(function->second))
-					return false;
+				const std::string& raw = expression->first->text;
+				const std::string  scoped =
+					!m_current_import_alias.empty() ? m_current_import_alias + "." + raw : raw;
+				if (!IsIntegerTypeName(raw) && !IsFloatTypeName(raw) && raw != "float8"
+				    && raw != "bool" && m_model.enums.count(scoped) == 0
+				    && m_model.enums.count(raw) == 0)
+				{
+					if (IsHostedIOFunction(raw))
+						return false;
+					auto function = m_model.functions.find(scoped);
+					if (function == m_model.functions.end() && scoped != raw)
+						function = m_model.functions.find(raw);
+					if (function == m_model.functions.end()
+					    || !ComputeContractPurity(function->second))
+						return false;
+				}
+			}
+			else if (expression->first->kind == Expr::Kind::Member && expression->first->first
+			         && expression->first->first->kind == Expr::Kind::Name
+			         && m_model.import_aliases.count(expression->first->first->text) != 0)
+			{
+				const std::string key =
+					expression->first->first->text + "." + expression->first->text;
+				if (m_model.enums.count(key) == 0)
+				{
+					auto function = m_model.functions.find(key);
+					if (function == m_model.functions.end()
+					    || !ComputeContractPurity(function->second))
+						return false;
+				}
 			}
 		}
 		if (!ContractExpressionsArePure(expression->first.get())
@@ -2456,6 +2784,8 @@ namespace Rhenium
 				}
 			case Expr::Kind::Member:
 				{
+					if (m_model.resolved_globals.count(&expression) != 0)
+						return;
 					if (!expression.first)
 						return;
 					if (info->type.kind == Type::Kind::Array
@@ -2678,14 +3008,16 @@ namespace Rhenium
 			ValidateOldSubtree(item.value.get());
 	}
 
-	void TypeChecker::CheckStructInvariants(const Module& module)
+	void TypeChecker::CheckStructInvariants(const Module& module, const std::string& import_alias)
 	{
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind != Decl::Kind::Struct || !declaration->structure)
 				continue;
 			const StructDecl& structure = *declaration->structure;
-			const auto        found     = m_model.structs.find(structure.name);
+			const std::string key =
+				import_alias.empty() ? structure.name : import_alias + "." + structure.name;
+			const auto found = m_model.structs.find(key);
 			if (found == m_model.structs.end() || structure.invariants.empty())
 				continue;
 			PushScope();
@@ -2754,9 +3086,10 @@ namespace Rhenium
 		    && ContractStatementsArePure(statement->else_branch.get());
 	}
 
-	void TypeChecker::CheckFunction(const FunctionDecl& function)
+	void TypeChecker::CheckFunction(const FunctionDecl& function, const std::string& symbol_key)
 	{
-		const auto found = m_model.functions.find(function.name);
+		const std::string key   = symbol_key.empty() ? function.name : symbol_key;
+		const auto        found = m_model.functions.find(key);
 		if (found == m_model.functions.end())
 		{
 			return;
@@ -3764,6 +4097,26 @@ namespace Rhenium
 									variant_name = head.text;
 									return true;
 								}
+								if (head.kind == Expr::Kind::Member && head.first
+								    && head.first->kind == Expr::Kind::Member && head.first->first
+								    && head.first->first->kind == Expr::Kind::Name
+								    && m_model.import_aliases.count(head.first->first->text) != 0)
+								{
+									const std::string qname =
+										head.first->first->text + "." + head.first->text;
+									if (qname != tagged.name)
+									{
+										AddError(
+											head.span,
+											"match pattern union `" + qname
+												+ "` does not match subject type `" + tagged.name
+												+ "`"
+										);
+										return false;
+									}
+									variant_name = head.text;
+									return true;
+								}
 								return false;
 							};
 							if (pattern.kind == Expr::Kind::Call && pattern.first)
@@ -4384,7 +4737,13 @@ namespace Rhenium
 						}
 						break;
 					}
-					const auto global = m_model.globals.find(expression.text);
+					auto global = m_model.globals.end();
+					if (!m_current_import_alias.empty())
+						global = m_model.globals.find(
+							m_current_import_alias + "." + expression.text
+						);
+					if (global == m_model.globals.end())
+						global = m_model.globals.find(expression.text);
 					if (global != m_model.globals.end())
 					{
 						if (m_enforce_reads && m_contract_depth == 0
@@ -4393,6 +4752,7 @@ namespace Rhenium
 								expression.span,
 								"cannot read global `" + expression.text + "` not listed in `reads`"
 							);
+						m_model.resolved_globals[&expression] = global->first;
 						result.type       = global->second.type;
 						result.symbol     = global->second.symbol;
 						result.is_lvalue  = true;
@@ -4407,6 +4767,16 @@ namespace Rhenium
 								result.signed_constant = initializer->signed_constant;
 							}
 						}
+						break;
+					}
+					if (m_model.import_aliases.count(expression.text) != 0)
+					{
+						AddError(
+							expression.span,
+							"module alias `" + expression.text + "` cannot be used as a value",
+							"select an imported member with `" + expression.text + ".symbol`"
+						);
+						result.type = Type::Error();
 						break;
 					}
 					if (m_ensures_depth > 0 && expression.text == "result" && m_current_function
@@ -5269,59 +5639,99 @@ namespace Rhenium
 			result.interval = Interval::Exact(variant.tag);
 			return result;
 		}
+		auto check_union_ctor = [&](const UnionSymbol& tagged, const std::string& var_name)
+			-> ExpressionInfo
+		{
+			ExpressionInfo ctor_res;
+			const auto     var_it = tagged.variant_indices.find(var_name);
+			if (var_it == tagged.variant_indices.end())
+			{
+				AddError(
+					expression.first->span,
+					"union `" + tagged.name + "` has no variant `" + var_name + "`"
+				);
+				ctor_res.type = Type::Error();
+				return ctor_res;
+			}
+			const UnionVariantSymbol& variant = tagged.variants[var_it->second];
+			if (variant.type.kind == Type::Kind::Void)
+			{
+				AddError(
+					expression.span,
+					"void variant `" + variant.name + "` takes no payload argument",
+					"use `" + tagged.name + "." + variant.name + "`"
+				);
+				ctor_res.type = Type::Error();
+				return ctor_res;
+			}
+			if (expression.arguments.size() != 1)
+			{
+				AddError(
+					expression.span,
+					"union variant constructor `" + tagged.name + "." + variant.name
+						+ "` requires exactly one argument"
+				);
+				ctor_res.type = Type::Error();
+				return ctor_res;
+			}
+			ExpressionInfo payload = CheckExpression(*expression.arguments[0], &variant.type);
+			MakeAssignable(
+				*expression.arguments[0],
+				payload,
+				variant.type,
+				"union variant `" + variant.name + "` payload"
+			);
+			if (TypeContainsConsume(variant.type))
+				ConsumeLinearExpr(*expression.arguments[0]);
+			ctor_res.type     = tagged.type;
+			ctor_res.interval = Interval::Exact(variant.tag);
+			return ctor_res;
+		};
+		if (expression.first && expression.first->kind == Expr::Kind::Member
+		    && expression.first->first && expression.first->first->kind == Expr::Kind::Member
+		    && expression.first->first->first
+		    && expression.first->first->first->kind == Expr::Kind::Name
+		    && m_model.import_aliases.count(expression.first->first->first->text) != 0
+		    && LookupVariable(expression.first->first->first->text) == nullptr)
+		{
+			const std::string qname =
+				expression.first->first->first->text + "." + expression.first->first->text;
+			const auto tagged = m_model.unions.find(qname);
+			if (tagged != m_model.unions.end())
+				return check_union_ctor(tagged->second, expression.first->text);
+		}
 		if (expression.first && expression.first->kind == Expr::Kind::Member
 		    && expression.first->first && expression.first->first->kind == Expr::Kind::Name)
 		{
-			const auto tagged = m_model.unions.find(expression.first->first->text);
-			if (tagged != m_model.unions.end())
-			{
-				const auto var_it = tagged->second.variant_indices.find(expression.first->text);
-				if (var_it == tagged->second.variant_indices.end())
-				{
-					AddError(
-						expression.first->span,
-						"union `" + tagged->second.name + "` has no variant `"
-							+ expression.first->text + "`"
-					);
-					result.type = Type::Error();
-					return result;
-				}
-				const UnionVariantSymbol& variant = tagged->second.variants[var_it->second];
-				if (variant.type.kind == Type::Kind::Void)
-				{
-					AddError(
-						expression.span,
-						"void variant `" + variant.name + "` takes no payload argument",
-						"use `" + tagged->second.name + "." + variant.name + "`"
-					);
-					result.type = Type::Error();
-					return result;
-				}
-				if (expression.arguments.size() != 1)
-				{
-					AddError(
-						expression.span,
-						"union variant constructor `" + tagged->second.name + "." + variant.name
-							+ "` requires exactly one argument"
-					);
-					result.type = Type::Error();
-					return result;
-				}
-				ExpressionInfo payload = CheckExpression(*expression.arguments[0], &variant.type);
-				MakeAssignable(
-					*expression.arguments[0],
-					payload,
-					variant.type,
-					"union variant `" + variant.name + "` payload"
+			auto tagged = m_model.unions.end();
+			if (!m_current_import_alias.empty())
+				tagged = m_model.unions.find(
+					m_current_import_alias + "." + expression.first->first->text
 				);
-				if (TypeContainsConsume(variant.type))
-					ConsumeLinearExpr(*expression.arguments[0]);
-				result.type     = tagged->second.type;
-				result.interval = Interval::Exact(variant.tag);
-				return result;
-			}
+			if (tagged == m_model.unions.end())
+				tagged = m_model.unions.find(expression.first->first->text);
+			if (tagged != m_model.unions.end())
+				return check_union_ctor(tagged->second, expression.first->text);
 		}
-		if (!expression.first || expression.first->kind != Expr::Kind::Name)
+		std::string name;
+		bool        qualified_import_call = false;
+		if (expression.first && expression.first->kind == Expr::Kind::Member
+		    && expression.first->first && expression.first->first->kind == Expr::Kind::Name
+		    && m_model.import_aliases.count(expression.first->first->text) != 0
+		    && LookupVariable(expression.first->first->text) == nullptr)
+		{
+			name                  = expression.first->first->text + "." + expression.first->text;
+			qualified_import_call = true;
+		}
+		else if (expression.first && expression.first->kind == Expr::Kind::Name)
+		{
+			name = expression.first->text;
+			if (!m_current_import_alias.empty()
+			    && (m_model.functions.count(m_current_import_alias + "." + name) != 0
+			        || m_model.enums.count(m_current_import_alias + "." + name) != 0))
+				name = m_current_import_alias + "." + name;
+		}
+		else
 		{
 			AddError(
 				expression.span,
@@ -5330,8 +5740,9 @@ namespace Rhenium
 			result.type = Type::Error();
 			return result;
 		}
-		const std::string& name = expression.first->text;
-		if (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8" || name == "bool"
+		if ((!qualified_import_call
+		     && (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
+		         || name == "bool"))
 		    || m_model.enums.count(name) != 0)
 		{
 			TypeSyntax syntax = TypeSyntax::Named(name, expression.first->span);
@@ -5482,6 +5893,7 @@ namespace Rhenium
 				CheckExpression(*argument);
 			return result;
 		}
+		m_model.resolved_calls[&expression] = function->first;
 		const FunctionSymbol& symbol       = function->second;
 		const bool            is_stmt_call = m_in_expression_stmt;
 		m_in_expression_stmt               = false;
@@ -6136,10 +6548,14 @@ namespace Rhenium
 	ExpressionInfo TypeChecker::CheckMember(const Expr& expression, const Type*)
 	{
 		ExpressionInfo result;
-		if (expression.first && expression.first->kind == Expr::Kind::Name)
+		if (expression.first && expression.first->kind == Expr::Kind::Member
+		    && expression.first->first && expression.first->first->kind == Expr::Kind::Name
+		    && m_model.import_aliases.count(expression.first->first->text) != 0
+		    && LookupVariable(expression.first->first->text) == nullptr)
 		{
-			const std::string& owner       = expression.first->text;
-			const auto         enumeration = m_model.enums.find(owner);
+			const std::string owner =
+				expression.first->first->text + "." + expression.first->text;
+			const auto enumeration = m_model.enums.find(owner);
 			if (enumeration != m_model.enums.end())
 			{
 				const auto item = enumeration->second.cases.find(expression.text);
@@ -6159,6 +6575,106 @@ namespace Rhenium
 				return result;
 			}
 			const auto tagged = m_model.unions.find(owner);
+			if (tagged != m_model.unions.end())
+			{
+				const auto var_it = tagged->second.variant_indices.find(expression.text);
+				if (var_it == tagged->second.variant_indices.end())
+				{
+					AddError(
+						expression.span,
+						"union `" + owner + "` has no variant `" + expression.text + "`"
+					);
+					result.type = Type::Error();
+				}
+				else
+				{
+					const UnionVariantSymbol& variant = tagged->second.variants[var_it->second];
+					if (variant.type.kind != Type::Kind::Void)
+					{
+						AddError(
+							expression.span,
+							"union variant `" + owner + "." + expression.text
+								+ "` requires a payload of type `" + variant.type.ToString() + "`",
+							"construct it with `" + owner + "." + expression.text + "(value)`"
+						);
+						result.type = Type::Error();
+					}
+					else
+					{
+						result.type     = tagged->second.type;
+						result.interval = Interval::Exact(variant.tag);
+					}
+				}
+				return result;
+			}
+		}
+		if (expression.first && expression.first->kind == Expr::Kind::Name)
+		{
+			const std::string& owner = expression.first->text;
+			if (m_model.import_aliases.count(owner) != 0 && LookupVariable(owner) == nullptr)
+			{
+				const std::string full   = owner + "." + expression.text;
+				const auto        global = m_model.globals.find(full);
+				if (global != m_model.globals.end())
+				{
+					if (m_enforce_reads && m_contract_depth == 0
+					    && m_allowed_reads.count(global->second.symbol) == 0)
+						AddError(
+							expression.span,
+							"cannot read global `" + full + "` not listed in `reads`"
+						);
+					m_model.resolved_globals[&expression] = full;
+					result.type                           = global->second.type;
+					result.symbol                         = global->second.symbol;
+					result.is_lvalue                      = true;
+					result.is_mutable                     = false;
+					if (global->second.declaration && global->second.declaration->value)
+					{
+						const ExpressionInfo* initializer =
+							m_model.Get(global->second.declaration->value.get());
+						if (initializer)
+						{
+							result.interval        = initializer->interval;
+							result.signed_constant = initializer->signed_constant;
+						}
+					}
+					return result;
+				}
+				AddError(
+					expression.span,
+					"imported module `" + owner + "` has no public symbol `" + expression.text + "`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			auto enumeration = m_model.enums.end();
+			if (!m_current_import_alias.empty())
+				enumeration = m_model.enums.find(m_current_import_alias + "." + owner);
+			if (enumeration == m_model.enums.end())
+				enumeration = m_model.enums.find(owner);
+			if (enumeration != m_model.enums.end())
+			{
+				const auto item = enumeration->second.cases.find(expression.text);
+				if (item == enumeration->second.cases.end())
+				{
+					AddError(
+						expression.span,
+						"enum `" + owner + "` has no case `" + expression.text + "`"
+					);
+					result.type = Type::Error();
+				}
+				else
+				{
+					result.type     = enumeration->second.type;
+					result.interval = Interval::Exact(item->second);
+				}
+				return result;
+			}
+			auto tagged = m_model.unions.end();
+			if (!m_current_import_alias.empty())
+				tagged = m_model.unions.find(m_current_import_alias + "." + owner);
+			if (tagged == m_model.unions.end())
+				tagged = m_model.unions.find(owner);
 			if (tagged != m_model.unions.end())
 			{
 				const auto var_it = tagged->second.variant_indices.find(expression.text);
@@ -6745,6 +7261,18 @@ namespace Rhenium
 				);
 				return false;
 			case Expr::Kind::Member:
+				if (m_model.resolved_globals.count(&expression) != 0)
+					return true;
+				if (expression.first && expression.first->kind == Expr::Kind::Member
+				    && expression.first->first
+				    && expression.first->first->kind == Expr::Kind::Name
+				    && m_model.import_aliases.count(expression.first->first->text) != 0)
+				{
+					const std::string qname =
+						expression.first->first->text + "." + expression.first->text;
+					if (m_model.enums.count(qname) != 0 || m_model.unions.count(qname) != 0)
+						return true;
+				}
 				if (expression.first && expression.first->kind == Expr::Kind::Name
 				    && (m_model.enums.count(expression.first->text) != 0
 				        || m_model.unions.count(expression.first->text) != 0

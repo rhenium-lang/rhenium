@@ -17,6 +17,8 @@ namespace Rhenium
 		ByteCharacter,
 
 		KwModule,
+		KwImport,
+		KwPub,
 		KwExport,
 		KwInline,
 		KwExtern,

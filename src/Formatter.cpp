@@ -21,6 +21,8 @@ namespace Rhenium
 				case TokenKind::ByteString:
 				case TokenKind::ByteCharacter:
 				case TokenKind::KwModule:
+				case TokenKind::KwImport:
+				case TokenKind::KwPub:
 				case TokenKind::KwExport:
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:

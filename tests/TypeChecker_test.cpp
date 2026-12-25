@@ -1,10 +1,13 @@
+#include "ModuleInterface.h"
 #include "Parser.h"
 #include "Semantics.h"
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace
 {
@@ -1681,5 +1684,184 @@ decreases flag
 		EXPECT_TRUE(
 			HasMessage(bad_writes_and_reads, "`decreases` measure must have an integer type")
 		);
+	}
+
+	TEST(RheniumTypeChecker, EnforcesModuleVisibilityAliasesAndStaleDependencyHashes)
+	{
+		// Build a serialized .rhi for `math.bounds` so the consumer type-checks purely from the
+		// deserialized interface.
+		const std::string provider_src = R"rhn(
+module math.bounds;
+
+enum Hidden: u8 { z = 0, };
+pub enum Mode: u8 { low = 0, high = 1, };
+
+pub struct Span {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+};
+
+pub union MaybeU32 {
+    void none;
+    u32 some;
+};
+
+const u32 k_secret = 5;
+pub const u32 k_limit = 100;
+pub const Span k_default = { .lo = 1, .hi = 10 };
+
+u32 private_fn(u32 x) { return x; }
+
+pub u32 clamp(u32 x, Span s)
+requires s.hi <= k_limit
+ensures result >= s.lo
+ensures result <= s.hi
+{
+    if (x < s.lo) { return s.lo; }
+    if (x > s.hi) { return s.hi; }
+    return x;
+}
+)rhn";
+		ParseResult       provider_parsed = Parser(provider_src).ParseModule();
+		ASSERT_FALSE(HasErrors(provider_parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*provider_parsed.module, {});
+		std::string               err;
+		auto loaded_opt = DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded_opt.has_value()) << err;
+		auto loaded_bounds = std::make_shared<LoadedModuleInterface>(std::move(*loaded_opt));
+
+		// Valid consumer using default alias `bounds` and explicit alias `as b`.
+		{
+			const std::string consumer_src = R"rhn(
+module app.use;
+
+import math.bounds as b;
+
+const u32 k_hi = b.k_default.hi;
+
+u32 run(u32 x) {
+    b.Span s = b.Span { .lo = 2, .hi = k_hi };
+    b.Mode m = b.Mode.high;
+    b.MaybeU32 opt = b.MaybeU32.some(b.clamp(x, s));
+    match opt {
+        .none => { return b.k_limit; }
+        .some(v) => {
+            if (m == b.Mode.high) { return v; }
+            return 0;
+        }
+    }
+}
+)rhn";
+			ParseResult       p = Parser(consumer_src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel m = TypeChecker().Check(*p.module, {loaded_bounds});
+			for (const Diagnostic& d: m.diagnostics)
+				EXPECT_NE(d.severity, DiagnosticSeverity::Error) << d.message << ": " << d.detail;
+			EXPECT_FALSE(HasErrors(m.diagnostics));
+		}
+
+		// Consumer attempting to access private items from imported module fails.
+		{
+			const std::string bad_priv = R"rhn(
+module app.bad_priv;
+import math.bounds;
+
+u32 bad() {
+    const u32 a = bounds.private_fn(1);
+    const u32 b = bounds.k_secret;
+    return a + b;
+}
+)rhn";
+			ParseResult       p = Parser(bad_priv).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel m = TypeChecker().Check(*p.module, {loaded_bounds});
+			EXPECT_TRUE(HasErrors(m.diagnostics));
+		}
+
+		// `pub` declaration exposing a private local type fails.
+		Checked pub_leaks_private = TypeCheck(R"rhn(
+module leak.test;
+
+enum PrivEnum: u8 { a = 0, };
+struct PrivStruct { u32 x; };
+union PrivUnion { void a; u32 b; };
+
+pub PrivEnum bad_fn(PrivStruct s) { return .a; }
+pub struct PubStruct { PrivUnion u; };
+pub union PubUnion { void none; PrivStruct s; };
+pub const PrivEnum k_bad = .a;
+)rhn");
+		EXPECT_TRUE(HasMessage(pub_leaks_private, "exposes private enum `PrivEnum`"));
+		EXPECT_TRUE(HasMessage(pub_leaks_private, "exposes private struct `PrivStruct`"));
+		EXPECT_TRUE(HasMessage(pub_leaks_private, "exposes private union `PrivUnion`"));
+
+		// Duplicate alias, duplicate module import, and self-import fail.
+		{
+			ParseResult p = Parser(R"rhn(
+module math.bounds;
+import math.bounds;
+)rhn").ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel m = TypeChecker().Check(*p.module, {loaded_bounds});
+			bool          saw_self = false;
+			for (const Diagnostic& d: m.diagnostics)
+				if (d.message.find("cannot import itself") != std::string::npos)
+					saw_self = true;
+			EXPECT_TRUE(saw_self);
+		}
+		{
+			ParseResult other_p = Parser("module other.bounds;\npub const u32 k = 1;\n").ParseModule();
+			const InterfaceEmitResult other_emitted =
+				SerializeModuleInterface(*other_p.module, {});
+			auto other_opt = DeserializeModuleInterface(
+				other_emitted.bytes.data(),
+				other_emitted.bytes.size(),
+				err
+			);
+			ASSERT_TRUE(other_opt.has_value()) << err;
+			auto loaded_other = std::make_shared<LoadedModuleInterface>(std::move(*other_opt));
+			ParseResult p = Parser(R"rhn(
+module app.dup;
+import math.bounds;
+import other.bounds;
+)rhn").ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel m = TypeChecker().Check(*p.module, {loaded_bounds, loaded_other});
+			bool          saw_dup = false;
+			for (const Diagnostic& d: m.diagnostics)
+				if (d.message.find("duplicate import alias `bounds`") != std::string::npos)
+					saw_dup = true;
+			EXPECT_TRUE(saw_dup);
+		}
+
+		// Stale dependency hash in an imported `.rhi` is rejected.
+		{
+			ParseResult mid_p = Parser("module mid.wrap;\npub const u32 k = 2;\n").ParseModule();
+			const InterfaceEmitResult mid_emitted = SerializeModuleInterface(
+				*mid_p.module,
+				{InterfaceDependency{"math.bounds", loaded_bounds->interface_hash ^ 1ULL}}
+			);
+			auto mid_opt = DeserializeModuleInterface(
+				mid_emitted.bytes.data(),
+				mid_emitted.bytes.size(),
+				err
+			);
+			ASSERT_TRUE(mid_opt.has_value()) << err;
+			auto loaded_mid = std::make_shared<LoadedModuleInterface>(std::move(*mid_opt));
+
+			ParseResult p = Parser(R"rhn(
+module app.stale;
+import math.bounds;
+import mid.wrap;
+)rhn").ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel m = TypeChecker().Check(*p.module, {loaded_bounds, loaded_mid});
+			bool          saw_stale = false;
+			for (const Diagnostic& d: m.diagnostics)
+				if (d.message.find("stale module interface") != std::string::npos)
+					saw_stale = true;
+			EXPECT_TRUE(saw_stale);
+		}
 	}
 }  // namespace

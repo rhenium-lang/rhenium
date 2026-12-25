@@ -23,6 +23,9 @@ namespace Rhenium
 		std::optional<std::string> ir_path;
 		std::optional<std::string> object_path;
 		std::optional<std::string> header_path;
+		std::optional<std::string> interface_path;
+		std::vector<std::string>   module_paths;
+		std::vector<std::string>   extra_link_inputs;
 		std::string                target_triple;
 		LinkedOutputKind           output_kind = LinkedOutputKind::Executable;
 		bool                       check_only  = false;
@@ -35,8 +38,10 @@ namespace Rhenium
 		std::string             llvm_ir;
 		std::string             foreign_header;
 		std::vector<Diagnostic> diagnostics;
+		std::uint64_t           interface_hash        = 0;
 		bool                    object_emitted        = false;
 		bool                    header_emitted        = false;
+		bool                    interface_emitted     = false;
 		bool                    linked_output_emitted = false;
 		bool                    executable_linked     = false;
 	};
@@ -45,19 +50,23 @@ namespace Rhenium
 	{
 	public:
 		CompileResult Compile(const std::string& source, const CompileOptions& options) const;
+		CompileResult CompileFiles(
+			const std::vector<std::string>& input_paths,
+			const CompileOptions&           options
+		) const;
 
 	private:
 		bool Link(
-			const std::string&       object_path,
-			const std::string&       output_path,
-			const std::string&       target_triple,
-			bool                     shared,
-			std::vector<Diagnostic>& diagnostics
+			const std::vector<std::string>& object_paths,
+			const std::string&              output_path,
+			const std::string&              target_triple,
+			bool                            shared,
+			std::vector<Diagnostic>&        diagnostics
 		) const;
 		bool Archive(
-			const std::string&       object_path,
-			const std::string&       output_path,
-			std::vector<Diagnostic>& diagnostics
+			const std::vector<std::string>& object_paths,
+			const std::string&              output_path,
+			std::vector<Diagnostic>&        diagnostics
 		) const;
 	};
 }  // namespace Rhenium

@@ -1,3 +1,4 @@
+#include "ModuleInterface.h"
 #include "Parser.h"
 #include "Semantics.h"
 #include "VerificationIR.h"
@@ -6,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2303,5 +2305,131 @@ decreases n
 		EXPECT_TRUE(
 			HasProofMessage(bad_rec.proof, "cannot establish that `decreases` measure strictly decreases")
 		);
+	}
+
+	TEST(RheniumVerificationProver, VerifiesCrossModuleContractsSpecsLemmasWithoutReprovingImports)
+	{
+		const std::string provider_src = R"rhn(
+module math.bounds;
+
+pub struct Span {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+};
+
+pub spec u32 doubled(u32 x)
+requires x <= 1000
+{
+    return x + x;
+}
+
+pub lemma doubled_ge(u32 x)
+requires x <= 1000
+ensures doubled(x) >= x
+{}
+
+pub u32 clamp_pos(u32 x)
+requires x > 0
+ensures result >= 1
+ensures result <= x
+{
+    return x;
+}
+)rhn";
+		ParseResult       provider_parsed = Parser(provider_src).ParseModule();
+		ASSERT_FALSE(HasErrors(provider_parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*provider_parsed.module, {});
+		std::string               err;
+		auto loaded_opt = DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded_opt.has_value()) << err;
+		auto loaded_bounds = std::make_shared<LoadedModuleInterface>(std::move(*loaded_opt));
+
+		auto prove_with_import =
+			[&](const std::string& consumer_src) -> ProvedSource
+		{
+			ProvedSource res;
+			res.source = consumer_src;
+			res.parsed = Parser(res.source).ParseModule();
+			if (!res.parsed.module || HasErrors(res.parsed.diagnostics))
+				return res;
+			res.semantics = TypeChecker().Check(*res.parsed.module, {loaded_bounds});
+			if (HasErrors(res.semantics.diagnostics))
+				return res;
+			res.verification = BuildVerificationIR(*res.parsed.module, res.semantics);
+			if (!HasErrors(res.verification.diagnostics))
+				res.proof = ProveVerificationIR(res.verification.module);
+			return res;
+		};
+
+		// Valid consumer: uses imported struct invariants, pub spec, pub lemma, and pub function.
+		ProvedSource ok = prove_with_import(R"rhn(
+module app.ok;
+import math.bounds;
+
+u32 use_all(u32 n)
+requires n > 0
+requires n <= 500
+ensures result >= 1
+{
+    const u32 c = bounds.clamp_pos(n);
+    assert c >= 1 && c <= n;
+    bounds.Span s = { .lo = c, .hi = n };
+    assert s.lo <= s.hi;
+    bounds.doubled_ge(n);
+    assert bounds.doubled(n) >= n;
+    return c;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.supported);
+		for (const Diagnostic& d: ok.proof.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< "line " << d.span.begin.line << ": " << d.message << " (" << d.detail << ")";
+		EXPECT_TRUE(ok.proof.complete);
+		// Imported functions must NOT be re-proved; only the 1 local function is analyzed.
+		EXPECT_EQ(ok.proof.statistics.functions_analyzed, 1u);
+		EXPECT_FALSE(ok.proof.outcomes.empty());
+
+		// Violating imported function's `requires` fails at the call site.
+		ProvedSource bad_req = prove_with_import(R"rhn(
+module app.bad_req;
+import math.bounds;
+
+u32 bad() {
+    return bounds.clamp_pos(0);
+}
+)rhn");
+		EXPECT_FALSE(bad_req.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_req.proof, "cannot establish contract for call to"));
+
+		// Violating imported struct's `invariant` fails on construction.
+		ProvedSource bad_inv = prove_with_import(R"rhn(
+module app.bad_inv;
+import math.bounds;
+
+bounds.Span bad() {
+    return { .lo = 5, .hi = 2 };
+}
+)rhn");
+		EXPECT_FALSE(bad_inv.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_inv.proof, "invariant"));
+
+		// Cross-module opacity: caller cannot assume `clamp_pos(10) == 10` even though the
+		// provider's runtime body was `return x;`, because `.rhi` excludes runtime bodies.
+		ProvedSource opaque = prove_with_import(R"rhn(
+module app.opaque;
+import math.bounds;
+
+void check_opacity() {
+    const u32 r = bounds.clamp_pos(10);
+    assert r >= 1 && r <= 10;
+    assert r == 10;
+}
+)rhn");
+		EXPECT_FALSE(opaque.proof.complete);
+		EXPECT_TRUE(HasProofMessage(opaque.proof, "cannot establish `assert` condition"));
 	}
 }  // namespace

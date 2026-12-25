@@ -1309,6 +1309,10 @@ requires vals.len <= 10
     return acc;
 }
 
+bool span_matches(Span s, u16 sy, u8 em) {
+    return s.start.year == sy && s.end.month == em;
+}
+
 i32 main() {
     Date d = make_date(2026, 4, 10);
     if (remaining_months(d) != 8) {
@@ -1322,7 +1326,8 @@ i32 main() {
         .start = k_epoch,
         .end = Date{ .year = 2026, .month = 12, .day = 31 },
     };
-    if (s.start.year != 1970 || s.end.month != 12) {
+    assert s.start.year == 1970 && s.end.month == 12;
+    if (!span_matches(s, 1970, 12)) {
         return 3;
     }
     bump_month(d);

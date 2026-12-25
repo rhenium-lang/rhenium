@@ -493,4 +493,41 @@ void fill(u32[] xs)requires forall(usize i in 0..xs.len)xs[i]==0{for(usize i=0;i
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsImportsPubVisibilityAndQualifiedTypesIdempotently)
+	{
+		const std::string source = R"rhn(
+module app.main;
+import math.bounds;
+import core.util as u;
+pub enum Kind:u8{a=0,b=1,}
+pub struct Box{bounds.Span span;}
+pub consume struct Handle{u32 fd;}
+pub union Opt{void none;bounds.Span some;}
+pub const u32 k_one=1;
+pub spec u32 id(u32 x){return x;}
+pub lemma id_lem(u32 x)ensures id(x)==x{}
+pub bounds.Span make(const bounds.Span[]items){bounds.Span s=bounds.Span{.lo=0,.hi=1};return s;}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("import math.bounds;\n"), std::string::npos);
+		EXPECT_NE(formatted.find("import core.util as u;\n"), std::string::npos);
+		EXPECT_NE(formatted.find("pub enum Kind: u8 {"), std::string::npos);
+		EXPECT_NE(formatted.find("pub struct Box {\n    bounds.Span span;\n}"), std::string::npos);
+		EXPECT_NE(formatted.find("pub consume struct Handle {"), std::string::npos);
+		EXPECT_NE(formatted.find("pub union Opt {"), std::string::npos);
+		EXPECT_NE(formatted.find("pub const u32 k_one = 1;"), std::string::npos);
+		EXPECT_NE(formatted.find("pub spec u32 id(u32 x) {"), std::string::npos);
+		EXPECT_NE(formatted.find("pub lemma id_lem(u32 x)"), std::string::npos);
+		EXPECT_NE(
+			formatted.find("pub bounds.Span make(const bounds.Span[] items) {"),
+			std::string::npos
+		);
+		EXPECT_NE(formatted.find("bounds.Span s = bounds.Span{"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

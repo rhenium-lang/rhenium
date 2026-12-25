@@ -105,8 +105,8 @@ namespace
 		EXPECT_NE(error.str().find("unknown option"), std::string::npos);
 
 		error.str("");
-		EXPECT_EQ(RunCompilerCLI({"a.rhn", "b.rhn"}, input, output, error), 2);
-		EXPECT_NE(error.str().find("exactly one"), std::string::npos);
+		EXPECT_EQ(RunCompilerCLI({"--emit-ir", "a.rhn", "b.rhn"}, input, output, error), 2);
+		EXPECT_NE(error.str().find("single-unit emit options"), std::string::npos);
 	}
 
 	TEST(CompilerCLI, RejectsContradictoryOutputModesBeforeReadingInput)
@@ -380,5 +380,304 @@ int main(void) { return answer() == 42 ? 0 : 1; }
 			0
 		);
 		EXPECT_EQ(RunCommand({program.string()}), 0);
+	}
+
+	TEST(CompilerCLI, CompilesSeparateModulesWithInterfacesAndLinksExecutable)
+	{
+		TempDirectory  temp;
+		const fs::path ifaces_dir = temp.Path() / "ifaces";
+		fs::create_directories(ifaces_dir);
+		const fs::path mod_src = temp.Path() / "bounds.rhn";
+		const fs::path mod_obj = temp.Path() / "bounds.o";
+		const fs::path mod_tni = ifaces_dir / "math.bounds.rhi";
+		const fs::path app_src = temp.Path() / "app.rhn";
+		const fs::path app_bin = temp.Path() / "app";
+
+		WriteFile(mod_src, R"rhn(
+module math.bounds;
+
+pub enum Status: u8 { ok = 0, clamped = 1, };
+
+pub struct Span {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+};
+
+pub union MaybeSpan {
+    void none;
+    Span some;
+};
+
+pub const u32 k_limit = 100;
+pub const Span k_unit = { .lo = 1, .hi = 10 };
+pub const u8[4] k_magic = { 1, 2, 3, 4 };
+
+u32 private_floor(u32 x, u32 lo)
+ensures result >= lo
+{
+    return x < lo ? lo : x;
+}
+
+pub spec u32 span_len(u32 lo, u32 hi)
+requires lo <= hi
+{
+    return hi - lo;
+}
+
+pub lemma span_len_bound(u32 lo, u32 hi)
+requires lo <= hi
+ensures span_len(lo, hi) <= hi
+{}
+
+pub u32 clamp(u32 value, Span s)
+requires s.hi <= k_limit
+ensures result >= s.lo
+ensures result <= s.hi
+{
+    const u32 floored = private_floor(value, s.lo);
+    if (floored > s.hi) {
+        return s.hi;
+    }
+    return floored;
+}
+
+pub MaybeSpan make_span(u32 lo, u32 hi) {
+    if (lo <= hi) {
+        return MaybeSpan.some(Span { .lo = lo, .hi = hi });
+    }
+    return .none;
+}
+)rhn");
+
+		WriteFile(app_src, R"rhn(
+module demo.app;
+
+import math.bounds;
+
+i32 main() {
+    const bounds.Span s = bounds.k_unit;
+    bounds.span_len_bound(s.lo, s.hi);
+    assert bounds.span_len(s.lo, s.hi) <= s.hi;
+    const u32 c1 = bounds.clamp(50, s);
+    const u32 c2 = bounds.clamp(0, s);
+    const u8 m = bounds.k_magic[3];
+    const bounds.MaybeSpan opt = bounds.make_span(2, 8);
+    u32 extra = 0;
+    match opt {
+        .none => { return 1i32; }
+        .some(sp) => {
+            if (sp.hi <= bounds.k_limit) {
+                extra = bounds.clamp(5, sp);
+            }
+        }
+    }
+    if (c1 == 10 && c2 == 1 && m == 4 && extra == 5 && bounds.Status.ok != bounds.Status.clamped) {
+        return 0i32;
+    }
+    return 1i32;
+}
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"--emit-obj=" + mod_obj.string(),
+					"--emit-interface=" + mod_tni.string(),
+					mod_src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(mod_obj));
+		ASSERT_TRUE(fs::exists(mod_tni));
+
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"-I",
+					ifaces_dir.string(),
+					"-o",
+					app_bin.string(),
+					app_src.string(),
+					mod_obj.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(app_bin));
+		EXPECT_EQ(RunCommand({app_bin.string()}), 0);
+
+		// End-to-end stale `.rhi` check: build `mid` against `math.bounds`, then change
+		// `math.bounds`'s public contract without rebuilding `mid.rhi`; compiling a consumer
+		// importing both must fail with a stale-interface error.
+		const fs::path mid_src = temp.Path() / "mid.rhn";
+		const fs::path mid_obj = temp.Path() / "mid.o";
+		const fs::path mid_tni = ifaces_dir / "math.mid.rhi";
+		WriteFile(mid_src, R"rhn(
+module math.mid;
+import math.bounds;
+
+pub u32 mid_clamp(u32 v)
+ensures result <= 10
+{
+    return bounds.clamp(v, bounds.k_unit);
+}
+)rhn");
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-I",
+					ifaces_dir.string(),
+					"--emit-obj=" + mid_obj.string(),
+					"--emit-interface=" + mid_tni.string(),
+					mid_src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		// Rebuild `math.bounds.rhi` with a changed public contract (`k_limit = 200`).
+		WriteFile(mod_src, R"rhn(
+module math.bounds;
+pub const u32 k_limit = 200;
+)rhn");
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"--emit-obj=" + mod_obj.string(),
+					"--emit-interface=" + mod_tni.string(),
+					mod_src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		const fs::path stale_consumer = temp.Path() / "stale_consumer.rhn";
+		WriteFile(stale_consumer, R"rhn(
+module demo.stale;
+import math.mid;
+
+i32 main() {
+    const u32 v = mid.mid_clamp(5);
+    return v <= 10 ? 0i32 : 1i32;
+}
+)rhn");
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"--check", "-I", ifaces_dir.string(), stale_consumer.string()},
+				input,
+				output,
+				error
+			),
+			1
+		);
+		EXPECT_NE(error.str().find("stale module interface"), std::string::npos);
+	}
+
+	TEST(CompilerCLI, CompilesAndLinksMultiFileProgramsOutOfOrderAndRejectsCycles)
+	{
+		TempDirectory  temp;
+		const fs::path base_src = temp.Path() / "base.rhn";
+		const fs::path mid_src  = temp.Path() / "mid.rhn";
+		const fs::path app_src  = temp.Path() / "app.rhn";
+		const fs::path app_bin  = temp.Path() / "multi_app";
+
+		WriteFile(base_src, R"rhn(
+module core.base;
+
+pub u32 add_one(u32 x)
+requires x < 1000
+ensures result == x + 1
+{
+    return x + 1;
+}
+)rhn");
+
+		WriteFile(mid_src, R"rhn(
+module core.mid;
+
+import core.base;
+
+pub u32 add_two(u32 x)
+requires x < 999
+ensures result == x + 2
+{
+    const u32 a = base.add_one(x);
+    return base.add_one(a);
+}
+)rhn");
+
+		WriteFile(app_src, R"rhn(
+module core.app;
+
+import core.mid as m;
+
+i32 main() {
+    const u32 v = m.add_two(40);
+    assert v == 42;
+    return v == 42 ? 0i32 : 1i32;
+}
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		// Pass files in reverse dependency order to verify topological sorting.
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"--check", app_src.string(), mid_src.string(), base_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"-o", app_bin.string(), app_src.string(), mid_src.string(), base_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(app_bin));
+		EXPECT_EQ(RunCommand({app_bin.string()}), 0);
+
+		// Verify circular import detection across multi-file inputs.
+		const fs::path cyc_a = temp.Path() / "cyc_a.rhn";
+		const fs::path cyc_b = temp.Path() / "cyc_b.rhn";
+		WriteFile(cyc_a, "module cyc.a;\nimport cyc.b;\npub u32 fa() { return 1; }\n");
+		WriteFile(cyc_b, "module cyc.b;\nimport cyc.a;\npub u32 fb() { return 2; }\n");
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", cyc_a.string(), cyc_b.string()}, input, output, error),
+			1
+		);
+		EXPECT_NE(error.str().find("circular module import"), std::string::npos);
 	}
 }  // namespace

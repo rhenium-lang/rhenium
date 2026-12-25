@@ -406,6 +406,7 @@ namespace Rhenium
 		std::vector<VerificationEffect>      effects;
 		std::vector<VerificationEdge>        edges;
 		bool                                  is_extern = false;
+		bool                                  is_imported = false;
 		bool                                  is_export = false;
 		bool                                  is_spec = false;
 		bool                                  is_lemma = false;

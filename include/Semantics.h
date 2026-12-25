@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AST.h"
+#include "ModuleInterface.h"
 #include "Source.h"
 
 #include <cstddef>
@@ -129,10 +130,14 @@ namespace Rhenium
 		Type                         return_type;
 		std::vector<ParameterSymbol> parameters;
 		const void*                  result_symbol   = nullptr;
+		bool                         is_pub          = false;
+		bool                         is_imported     = false;
 		bool                         is_extern       = false;
 		bool                         is_spec         = false;
 		bool                         is_lemma        = false;
 		ExportLinkage                export_linkage  = ExportLinkage::None;
+		std::string                  origin_module;
+		std::string                  link_name;
 		ContractPurity               contract_purity = ContractPurity::Unknown;
 		bool                         has_modifies    = false;
 		std::uint64_t                modifies_mask   = 0;
@@ -147,7 +152,11 @@ namespace Rhenium
 		const GlobalDecl* declaration = nullptr;
 		std::string       name;
 		Type              type;
-		const void*       symbol = nullptr;
+		const void*       symbol      = nullptr;
+		bool              is_pub      = false;
+		bool              is_imported = false;
+		std::string       origin_module;
+		std::string       link_name;
 	};
 
 	struct EnumSymbol
@@ -156,6 +165,9 @@ namespace Rhenium
 		std::string                                    name;
 		Type                                           type;
 		std::unordered_map<std::string, std::uint64_t> cases;
+		bool                                           is_pub      = false;
+		bool                                           is_imported = false;
+		std::string                                    origin_module;
 	};
 
 	struct StructFieldSymbol
@@ -180,6 +192,9 @@ namespace Rhenium
 		bool                                          has_invariants      = false;
 		bool                                          contains_invariants = false;
 		bool                                          is_consume          = false;
+		bool                                          is_pub              = false;
+		bool                                          is_imported         = false;
+		std::string                                   origin_module;
 	};
 
 	struct UnionVariantSymbol
@@ -205,6 +220,9 @@ namespace Rhenium
 		bool                                          layout_valid        = false;
 		bool                                          contains_invariants = false;
 		bool                                          contains_consume    = false;
+		bool                                          is_pub              = false;
+		bool                                          is_imported         = false;
+		std::string                                   origin_module;
 	};
 
 	struct UnionMatchArmInfo
@@ -228,6 +246,10 @@ namespace Rhenium
 		std::unordered_map<std::string, EnumSymbol>     enums;
 		std::unordered_map<std::string, StructSymbol>   structs;
 		std::unordered_map<std::string, UnionSymbol>    unions;
+		std::unordered_map<std::string, std::string>    import_aliases;
+		std::unordered_map<const Expr*, std::string>    resolved_calls;
+		std::unordered_map<const Expr*, std::string>    resolved_globals;
+		std::vector<std::shared_ptr<LoadedModuleInterface>> imported_modules;
 		std::vector<Diagnostic>                         diagnostics;
 		bool                                            type_checked   = false;
 		bool                                            proof_checked  = false;
@@ -240,7 +262,10 @@ namespace Rhenium
 	class TypeChecker
 	{
 	public:
-		SemanticModel Check(const Module& module);
+		SemanticModel Check(
+			const Module&                                       module,
+			std::vector<std::shared_ptr<LoadedModuleInterface>> imports = {}
+		);
 
 	private:
 		struct Variable
@@ -281,12 +306,20 @@ namespace Rhenium
 
 		Type           ResolveType(const TypeSyntax& syntax);
 		Type           ResolveLocalType(const Stmt& statement);
-		void           DeclareTopLevel(const Module& module);
+		void           DeclareTopLevel(
+			const Module&      module,
+			const std::string& import_alias  = {},
+			const std::string& origin_module = {}
+		);
+		void           ValidatePublicVisibility(const Module& module);
 		void           ComputeContractPurity();
 		bool           ComputeContractPurity(FunctionSymbol& function);
 		bool           ContractExpressionsArePure(const Expr* expression);
 		bool           ContractStatementsArePure(const Stmt* statement);
-		void           CheckFunction(const FunctionDecl& function);
+		void           CheckFunction(
+			const FunctionDecl& function,
+			const std::string&  symbol_key = {}
+		);
 		void           CollectJumps(const Stmt& statement, bool label_allowed);
 		void           ValidateJumps(const FunctionDecl& function);
 		void           CheckStatement(const Stmt& statement);
@@ -295,7 +328,10 @@ namespace Rhenium
 		ExpressionInfo CheckBinary(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckMember(const Expr& expression, const Type* expected);
 		ExpressionInfo CheckCompoundLiteral(const Expr& expression, const Type* expected);
-		void           CheckStructInvariants(const Module& module);
+		void           CheckStructInvariants(
+			const Module&      module,
+			const std::string& import_alias = {}
+		);
 		void           ValidateOldSubtree(const Expr* expression);
 		bool           TypeContainsInvariants(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
@@ -390,6 +426,7 @@ namespace Rhenium
 		std::vector<const Stmt*>                               m_labels;
 		std::vector<const Stmt*>                               m_gotos;
 		const FunctionSymbol*                                  m_current_function = nullptr;
+		std::string                                            m_current_import_alias;
 		std::uint32_t                                          m_loop_depth       = 0;
 		std::uint32_t                                          m_wrapping_depth   = 0;
 		std::uint32_t                                          m_contract_depth   = 0;

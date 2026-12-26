@@ -309,7 +309,7 @@ namespace Rhenium
 
 		SemanticModel semantics = TypeChecker().Check(*parsed.module, loaded_interfaces);
 		if (!HasErrors(semantics.diagnostics))
-			Prover().Prove(*parsed.module, semantics);
+			Prover().Prove(*parsed.module, semantics, options.proof_options);
 		Append(result.diagnostics, semantics.diagnostics);
 		if (HasErrors(result.diagnostics))
 			return result;
@@ -527,6 +527,7 @@ namespace Rhenium
 			CompileOptions unit_opts;
 			unit_opts.input_name    = unit.path;
 			unit_opts.target_triple = options.target_triple;
+			unit_opts.proof_options = options.proof_options;
 			unit_opts.optimize      = options.optimize;
 			unit_opts.check_only    = options.check_only;
 			unit_opts.link          = false;

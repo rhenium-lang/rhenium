@@ -3,6 +3,7 @@
 #include "AST.h"
 #include "ModuleInterface.h"
 #include "Source.h"
+#include "VerificationProver.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -451,6 +452,10 @@ namespace Rhenium
 	class Prover
 	{
 	public:
-		void Prove(const Module& module, SemanticModel& model);
+		void Prove(
+			const Module&       module,
+			SemanticModel&      model,
+			const ProofOptions& options = {}
+		);
 	};
 }  // namespace Rhenium

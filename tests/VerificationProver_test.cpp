@@ -2522,4 +2522,127 @@ u32 ok7(u32 x) requires x < 10 { return x + 4; }
 			}
 		}
 	}
+
+	TEST(RheniumVerificationProver, Tier2SmtProvesMultiVariableLinearObligationsAndReportsCounterexamples)
+	{
+		// 3-variable linear system + integer Branch-and-Bound rounding:
+		// a + b <= 9, b + c <= 9, a + c <= 9 => 2*(a+b+c) <= 27 => integer a + b + c <= 13.
+		const std::string linear_src = R"rhn(
+u32 triangle_sum(u32 a, u32 b, u32 c)
+requires a <= 9
+requires b <= 9
+requires c <= 9
+requires a + b <= 9
+requires b + c <= 9
+requires a + c <= 9
+ensures result <= 13
+{
+    return a + b + c;
+}
+
+u32 weighted_bound(u32 x, u32 y)
+requires x <= 100
+requires y <= 100
+requires 2 * x + y <= 100
+requires x >= 30
+ensures result <= 40
+{
+    assert y <= 40;
+    return y;
+}
+)rhn";
+		ParseResult lp = Parser(linear_src).ParseModule();
+		ASSERT_FALSE(HasErrors(lp.diagnostics));
+		SemanticModel ls = TypeChecker().Check(*lp.module);
+		ASSERT_FALSE(HasErrors(ls.diagnostics));
+		VerificationBuildResult lir = BuildVerificationIR(*lp.module, ls);
+		ASSERT_FALSE(HasErrors(lir.diagnostics));
+
+		// With Tier-2 SMT disabled, Tier 1 alone cannot combine 3-variable weighted sums.
+		ProofOptions no_smt;
+		no_smt.smt.solver = "none";
+		const VerificationProofResult tier1_only = ProveVerificationIR(lir.module, no_smt);
+		EXPECT_FALSE(tier1_only.complete);
+		EXPECT_EQ(tier1_only.statistics.smt_queries, 0u);
+
+		// With default Tier-2 SMT + persistent VC cache: proves complete AND caches VCs!
+		const std::string cache_path = "/tmp/rhenium_pass5c_test_cache.rvc";
+		std::remove(cache_path.c_str());
+		ProofOptions with_cache;
+		with_cache.cache_path = cache_path;
+		const VerificationProofResult run1 = ProveVerificationIR(lir.module, with_cache);
+		EXPECT_TRUE(run1.complete);
+		EXPECT_GT(run1.statistics.smt_queries, 0u);
+		EXPECT_GT(run1.statistics.smt_proved, 0u);
+		EXPECT_EQ(run1.statistics.smt_cache_hits, 0u);
+
+		// Second run reloads persistent VC cache from disk and hits 100%!
+		const VerificationProofResult run2 = ProveVerificationIR(lir.module, with_cache);
+		EXPECT_TRUE(run2.complete);
+		EXPECT_EQ(run2.statistics.smt_cache_hits, run2.statistics.smt_queries);
+		EXPECT_GT(run2.statistics.smt_cache_hits, 0u);
+		std::remove(cache_path.c_str());
+
+		// Concrete verified counterexamples on real Rhenium obligations:
+		auto find_ce = [](const Diagnostic& d, std::string_view key) -> std::string
+		{
+			for (const auto& [k, v]: d.counterexample)
+				if (k == key)
+					return v;
+			return {};
+		};
+
+		// 1. Out-of-bounds slice index -> input.len = 0, index = 0.
+		ProvedSource oob = Prove("u8 bad(const u8[] input, usize index) { return input[index]; }");
+		ASSERT_FALSE(oob.proof.complete);
+		ASSERT_EQ(oob.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(oob.proof.diagnostics[0].obligation, "index_in_bounds");
+		EXPECT_EQ(find_ce(oob.proof.diagnostics[0], "input.len"), "0");
+		EXPECT_EQ(find_ce(oob.proof.diagnostics[0], "index"), "0");
+		EXPECT_NE(oob.proof.diagnostics[0].detail.find("counterexample:"), std::string::npos);
+		EXPECT_FALSE(oob.proof.diagnostics[0].suggestion.empty());
+
+		// 2. Signed i8 MIN / -1 division overflow -> a = -128, b = -1.
+		ProvedSource sdiv =
+			Prove("i8 bad_div(i8 a, i8 b) requires b != 0 { return a / b; }");
+		ASSERT_FALSE(sdiv.proof.complete);
+		ASSERT_EQ(sdiv.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(sdiv.proof.diagnostics[0].obligation, "signed_division_fits");
+		EXPECT_EQ(find_ce(sdiv.proof.diagnostics[0], "a"), "-128");
+		EXPECT_EQ(find_ce(sdiv.proof.diagnostics[0], "b"), "-1");
+
+		// 3. Divisor zero -> b = 0.
+		ProvedSource div0 = Prove("u32 bad_mod(u32 a, u32 b) { return a % b; }");
+		ASSERT_FALSE(div0.proof.complete);
+		ASSERT_EQ(div0.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(div0.proof.diagnostics[0].obligation, "divisor_nonzero");
+		EXPECT_EQ(find_ce(div0.proof.diagnostics[0], "b"), "0");
+
+		// 4. Tightness of Branch-and-Bound triangle sum: `ensures result <= 12` fails with
+		// concrete verified counterexample a + b + c == 13!
+		ProvedSource tight = Prove(R"rhn(
+u32 too_tight(u32 a, u32 b, u32 c)
+requires a <= 9
+requires b <= 9
+requires c <= 9
+requires a + b <= 9
+requires b + c <= 9
+requires a + c <= 9
+ensures result <= 12
+{
+    return a + b + c;
+}
+)rhn");
+		ASSERT_FALSE(tight.proof.complete);
+		ASSERT_EQ(tight.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(tight.proof.diagnostics[0].obligation, "ensures_clause");
+		ASSERT_FALSE(tight.proof.diagnostics[0].counterexample.empty());
+		const long long av = std::stoll(find_ce(tight.proof.diagnostics[0], "a"));
+		const long long bv = std::stoll(find_ce(tight.proof.diagnostics[0], "b"));
+		const long long cv = std::stoll(find_ce(tight.proof.diagnostics[0], "c"));
+		EXPECT_LE(av + bv, 9);
+		EXPECT_LE(bv + cv, 9);
+		EXPECT_LE(av + cv, 9);
+		EXPECT_EQ(av + bv + cv, 13);
+	}
 }  // namespace

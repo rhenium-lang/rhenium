@@ -2,6 +2,7 @@
 
 #include "LLVMCodeGenerator.h"
 #include "Source.h"
+#include "VerificationProver.h"
 
 #include <optional>
 #include <string>
@@ -28,6 +29,7 @@ namespace Rhenium
 		std::vector<std::string>   extra_link_inputs;
 		std::string                target_triple;
 		LinkedOutputKind           output_kind = LinkedOutputKind::Executable;
+		ProofOptions               proof_options;
 		bool                       check_only  = false;
 		bool                       optimize    = true;
 		bool                       link        = true;

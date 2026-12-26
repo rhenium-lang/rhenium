@@ -7519,7 +7519,7 @@ namespace Rhenium
 			m_scopes.pop_back();
 	}
 
-	void Prover::Prove(const Module& module, SemanticModel& model)
+	void Prover::Prove(const Module& module, SemanticModel& model, const ProofOptions& options)
 	{
 		model.proof_checked                  = true;
 		model.proof_complete                 = false;
@@ -7542,7 +7542,8 @@ namespace Rhenium
 		if (HasErrors(model.diagnostics))
 			return;
 
-		VerificationProofResult verification_proof = ProveVerificationIR(verification.module);
+		VerificationProofResult verification_proof =
+			ProveVerificationIR(verification.module, options);
 		model.diagnostics.insert(
 			model.diagnostics.end(),
 			std::make_move_iterator(verification_proof.diagnostics.begin()),

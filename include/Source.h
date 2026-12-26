@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Rhenium
@@ -46,11 +47,36 @@ namespace Rhenium
 
 	struct Diagnostic
 	{
-		DiagnosticSeverity severity = DiagnosticSeverity::Error;
-		DiagnosticPhase    phase    = DiagnosticPhase::Parser;
-		SourceSpan         span;
-		std::string        message;
-		std::string        detail;
+		DiagnosticSeverity                               severity = DiagnosticSeverity::Error;
+		DiagnosticPhase                                  phase    = DiagnosticPhase::Parser;
+		SourceSpan                                       span;
+		std::string                                      message;
+		std::string                                      detail;
+		std::string                                      obligation;
+		std::vector<std::pair<std::string, std::string>> counterexample;
+		std::string                                      suggestion;
+
+		Diagnostic() = default;
+
+		Diagnostic(
+			DiagnosticSeverity                               sev,
+			DiagnosticPhase                                  ph,
+			SourceSpan                                       sp,
+			std::string                                      msg,
+			std::string                                      det  = {},
+			std::string                                      obl  = {},
+			std::vector<std::pair<std::string, std::string>> cex  = {},
+			std::string                                      sugg = {}
+		)
+			: severity(sev)
+			, phase(ph)
+			, span(sp)
+			, message(std::move(msg))
+			, detail(std::move(det))
+			, obligation(std::move(obl))
+			, counterexample(std::move(cex))
+			, suggestion(std::move(sugg))
+		{}
 	};
 
 	inline const char* DiagnosticSeverityName(DiagnosticSeverity severity)
@@ -100,5 +126,13 @@ namespace Rhenium
 		const std::string& file_name,
 		std::string_view   source,
 		bool               use_color = false
+	);
+
+	// Emits a single machine-readable JSON document containing all diagnostics,
+	// source spans, obligation kinds, concrete counterexamples, and suggestions.
+	std::string FormatDiagnosticsJson(
+		const std::vector<Diagnostic>& diagnostics,
+		const std::string&             file_name,
+		std::string_view               source = {}
 	);
 }  // namespace Rhenium

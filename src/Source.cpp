@@ -317,4 +317,98 @@ namespace Rhenium
 		);
 		return output.str();
 	}
+
+	namespace
+	{
+		void AppendJsonString(std::ostringstream& out, std::string_view text)
+		{
+			out << '"';
+			for (const unsigned char ch: text)
+			{
+				switch (ch)
+				{
+					case '"': out << "\\\""; break;
+					case '\\': out << "\\\\"; break;
+					case '\b': out << "\\b"; break;
+					case '\f': out << "\\f"; break;
+					case '\n': out << "\\n"; break;
+					case '\r': out << "\\r"; break;
+					case '\t': out << "\\t"; break;
+					default:
+						if (ch < 0x20)
+						{
+							static constexpr char hex[] = "0123456789abcdef";
+							out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0f];
+						}
+						else
+							out << static_cast<char>(ch);
+						break;
+				}
+			}
+			out << '"';
+		}
+	}  // namespace
+
+	std::string FormatDiagnosticsJson(
+		const std::vector<Diagnostic>& diagnostics,
+		const std::string&             file_name,
+		std::string_view               source
+	)
+	{
+		(void)source;
+		std::ostringstream out;
+		out << "{\"ok\":" << (HasErrors(diagnostics) ? "false" : "true") << ",\"diagnostics\":[";
+		for (std::size_t i = 0; i < diagnostics.size(); ++i)
+		{
+			const Diagnostic& d = diagnostics[i];
+			if (i != 0)
+				out << ',';
+			out << '{';
+			out << "\"file\":";
+			AppendJsonString(out, file_name.empty() ? "unknown_file" : file_name);
+			out << ",\"severity\":";
+			AppendJsonString(out, DiagnosticSeverityName(d.severity));
+			out << ",\"phase\":";
+			AppendJsonString(out, DiagnosticPhaseName(d.phase));
+			out << ",\"span\":{\"start\":{\"line\":" << std::max<std::uint32_t>(1, d.span.begin.line)
+			    << ",\"column\":" << std::max<std::uint32_t>(1, d.span.begin.column)
+			    << ",\"offset\":" << d.span.begin.offset
+			    << "},\"end\":{\"line\":" << std::max<std::uint32_t>(1, d.span.end.line)
+			    << ",\"column\":" << std::max<std::uint32_t>(1, d.span.end.column)
+			    << ",\"offset\":" << d.span.end.offset << "}}";
+			out << ",\"message\":";
+			AppendJsonString(out, d.message);
+			if (!d.detail.empty())
+			{
+				out << ",\"detail\":";
+				AppendJsonString(out, d.detail);
+			}
+			if (!d.obligation.empty())
+			{
+				out << ",\"obligation\":";
+				AppendJsonString(out, d.obligation);
+			}
+			if (!d.counterexample.empty())
+			{
+				out << ",\"counterexample\":{";
+				for (std::size_t k = 0; k < d.counterexample.size(); ++k)
+				{
+					if (k != 0)
+						out << ',';
+					AppendJsonString(out, d.counterexample[k].first);
+					out << ':';
+					AppendJsonString(out, d.counterexample[k].second);
+				}
+				out << '}';
+			}
+			if (!d.suggestion.empty())
+			{
+				out << ",\"suggestion\":";
+				AppendJsonString(out, d.suggestion);
+			}
+			out << '}';
+		}
+		out << "]}";
+		return out.str();
+	}
 }  // namespace Rhenium

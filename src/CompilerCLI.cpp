@@ -4,6 +4,7 @@
 #include "Source.h"
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <ostream>
@@ -36,6 +37,10 @@ namespace Rhenium
 				   << "      --static-library      Build a static library (use -o to name it)\n"
 				   << "      --shared-library      Build a shared library (use -o to name it)\n"
 				   << "      --target TRIPLE       Select an LLVM target triple\n"
+				   << "      --diagnostics=FORMAT  Select diagnostic output: text (default) or json\n"
+				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
+				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
+				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
 				   << "  -O0, -O2                  Select code-generation optimization\n";
 		}
 
@@ -94,9 +99,13 @@ namespace Rhenium
 		bool                     emit_object    = false;
 		bool                     emit_header    = false;
 		bool                     emit_interface = false;
-		bool                     library_mode   = false;
-		bool                     output_given   = false;
-		bool                     options_active = true;
+		bool                     library_mode    = false;
+		bool                     output_given    = false;
+		bool                     json_diagnostics = false;
+		bool                     options_active  = true;
+		if (const char* env_cache = std::getenv("RHENIUM_PROOF_CACHE");
+		    env_cache && env_cache[0] != '\0')
+			options.proof_options.cache_path = env_cache;
 
 		for (std::size_t index = 0; index < arguments.size(); ++index)
 		{
@@ -330,6 +339,63 @@ namespace Rhenium
 				emit_header         = true;
 				continue;
 			}
+			if (options_active && argument.compare(0, 14, "--diagnostics=") == 0)
+			{
+				const std::string fmt = argument.substr(14);
+				if (fmt == "text")
+					json_diagnostics = false;
+				else if (fmt == "json")
+					json_diagnostics = true;
+				else
+				{
+					standard_error << "rheniumc: --diagnostics must be `text` or `json`\n";
+					return 2;
+				}
+				continue;
+			}
+			if (options_active && argument.compare(0, 13, "--smt-solver=") == 0)
+			{
+				const std::string solver = argument.substr(13);
+				if (solver.empty())
+				{
+					standard_error << "rheniumc: --smt-solver requires a backend name or path\n";
+					return 2;
+				}
+				options.proof_options.smt.solver = solver;
+				continue;
+			}
+			if (options_active && argument.compare(0, 13, "--smt-rlimit=") == 0)
+			{
+				const std::string val = argument.substr(13);
+				if (val.empty())
+				{
+					standard_error << "rheniumc: --smt-rlimit requires a non-negative integer\n";
+					return 2;
+				}
+				try
+				{
+					std::size_t              pos    = 0;
+					const unsigned long long parsed = std::stoull(val, &pos, 10);
+					if (pos != val.size())
+					{
+						standard_error
+							<< "rheniumc: --smt-rlimit requires a non-negative integer\n";
+						return 2;
+					}
+					options.proof_options.smt.rlimit = static_cast<std::uint64_t>(parsed);
+				}
+				catch (...)
+				{
+					standard_error << "rheniumc: --smt-rlimit requires a non-negative integer\n";
+					return 2;
+				}
+				continue;
+			}
+			if (options_active && argument.compare(0, 14, "--proof-cache=") == 0)
+			{
+				options.proof_options.cache_path = argument.substr(14);
+				continue;
+			}
 			if (options_active && argument.size() > 1 && argument.front() == '-')
 			{
 				standard_error << "rheniumc: unknown option `" << argument << "`\n";
@@ -386,9 +452,13 @@ namespace Rhenium
 					options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : ".so"
 				);
 			CompileResult result = Compiler().CompileFiles(tn_inputs, options);
-			for (const Diagnostic& diagnostic: result.diagnostics)
-				standard_error
-					<< FormatDiagnostic(diagnostic, "rheniumc", {}, use_diagnostic_color) << '\n';
+			if (json_diagnostics)
+				standard_error << FormatDiagnosticsJson(result.diagnostics, "rheniumc") << '\n';
+			else
+				for (const Diagnostic& diagnostic: result.diagnostics)
+					standard_error
+						<< FormatDiagnostic(diagnostic, "rheniumc", {}, use_diagnostic_color)
+						<< '\n';
 			return HasErrors(result.diagnostics) ? 1 : 0;
 		}
 
@@ -417,10 +487,14 @@ namespace Rhenium
 		}
 
 		CompileResult result = Compiler().Compile(*source, options);
-		for (const Diagnostic& diagnostic: result.diagnostics)
+		if (json_diagnostics)
 			standard_error
-				<< FormatDiagnostic(diagnostic, options.input_name, *source, use_diagnostic_color)
-				<< '\n';
+				<< FormatDiagnosticsJson(result.diagnostics, options.input_name, *source) << '\n';
+		else
+			for (const Diagnostic& diagnostic: result.diagnostics)
+				standard_error
+					<< FormatDiagnostic(diagnostic, options.input_name, *source, use_diagnostic_color)
+					<< '\n';
 		if (print_ir && !HasErrors(result.diagnostics))
 			standard_output << result.llvm_ir;
 		return HasErrors(result.diagnostics) ? 1 : 0;

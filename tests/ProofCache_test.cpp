@@ -1,0 +1,161 @@
+#include "ProofCache.h"
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace
+{
+	using namespace Rhenium;
+
+	class TempDirectory
+	{
+	public:
+		TempDirectory()
+		{
+			std::vector<char> pattern{'/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-', 'p', 'c', '-',
+			                          'X', 'X', 'X', 'X', 'X', 'X', '\0'};
+			char*             created = mkdtemp(pattern.data());
+			if (created == nullptr)
+				throw std::runtime_error("mkdtemp failed");
+			m_path = created;
+		}
+
+		~TempDirectory()
+		{
+			std::error_code error;
+			fs::remove_all(m_path, error);
+		}
+
+		const fs::path& Path() const { return m_path; }
+
+	private:
+		fs::path m_path;
+	};
+
+	TEST(RheniumProofCache, PersistsRoundTripsAndRemapsAlphaEquivalentCounterexamples)
+	{
+		TempDirectory  temp;
+		const fs::path cache_file = temp.Path() / "nested" / "proofs.rvc";
+		auto           solver     = CreateBuiltinSmtBackend();
+
+		// Query 1: proved (Unsat).
+		SmtQuery q_unsat;
+		const SmtVarId a = q_unsat.AddVar("a", 32, false);
+		const SmtVarId b = q_unsat.AddVar("b", 32, false);
+		q_unsat.AddPremise(q_unsat.Binary(SmtExprKind::Le, q_unsat.Var(a), q_unsat.IntConst(10)));
+		q_unsat.AddPremise(q_unsat.Binary(SmtExprKind::Le, q_unsat.Var(b), q_unsat.IntConst(20)));
+		q_unsat.SetGoal(
+			q_unsat.Binary(
+				SmtExprKind::Le,
+				q_unsat.Binary(SmtExprKind::Add, q_unsat.Var(a), q_unsat.Var(b)),
+				q_unsat.IntConst(30)
+			)
+		);
+		const SmtResult r_unsat = solver->Check(q_unsat, 50000);
+		ASSERT_EQ(r_unsat.verdict, SmtVerdict::Unsat);
+
+		// Query 2: counterexample (Sat) with variable names `index`, `input.len`.
+		SmtQuery q_sat;
+		const SmtVarId idx = q_sat.AddVar("index", 64, false);
+		const SmtVarId len = q_sat.AddVar("input.len", 64, false);
+		q_sat.SetGoal(q_sat.Binary(SmtExprKind::Lt, q_sat.Var(idx), q_sat.Var(len)));
+		const SmtResult r_sat = solver->Check(q_sat, 50000);
+		ASSERT_EQ(r_sat.verdict, SmtVerdict::Sat);
+
+		// Unknown must NEVER be cached.
+		SmtResult r_unknown;
+		r_unknown.verdict        = SmtVerdict::Unknown;
+		r_unknown.vc_hash        = 0xdeadbeefULL;
+		r_unknown.solver_version = solver->Version();
+
+		ProofCache writer;
+		writer.Store(q_unsat, r_unsat);
+		writer.Store(q_sat, r_sat);
+		writer.Store(q_sat, r_unknown);
+		EXPECT_EQ(writer.Size(), 2u);
+		EXPECT_TRUE(writer.Dirty());
+		ASSERT_TRUE(writer.SaveToFile(cache_file.string()));
+
+		ProofCache reader;
+		ASSERT_TRUE(reader.LoadFromFile(cache_file.string()));
+		EXPECT_EQ(reader.Size(), 2u);
+		EXPECT_FALSE(reader.Dirty());
+
+		// Hit for Unsat.
+		const auto hit_unsat = reader.Lookup(q_unsat, r_unsat.vc_hash, solver->Version());
+		ASSERT_TRUE(hit_unsat.has_value());
+		EXPECT_EQ(hit_unsat->verdict, SmtVerdict::Unsat);
+		EXPECT_TRUE(hit_unsat->cache_hit);
+
+		// Solver-version mismatch must MISS.
+		EXPECT_FALSE(reader.Lookup(q_unsat, r_unsat.vc_hash, "other-solver-v99").has_value());
+
+		// Alpha-equivalent Sat query with DIFFERENT variable names (`pos`, `buf.len`) must hit
+		// AND remap counterexample values to `pos` and `buf.len`!
+		SmtQuery q_sat_renamed;
+		const SmtVarId buf_len = q_sat_renamed.AddVar("buf.len", 64, false);
+		const SmtVarId pos     = q_sat_renamed.AddVar("pos", 64, false);
+		q_sat_renamed.SetGoal(
+			q_sat_renamed.Binary(SmtExprKind::Lt, q_sat_renamed.Var(pos), q_sat_renamed.Var(buf_len))
+		);
+		const CanonicalSmtVC canon_renamed = CanonicalizeSmtQuery(q_sat_renamed);
+		ASSERT_EQ(canon_renamed.hash, r_sat.vc_hash);
+
+		const auto hit_sat = reader.Lookup(q_sat_renamed, canon_renamed.hash, solver->Version());
+		ASSERT_TRUE(hit_sat.has_value());
+		EXPECT_EQ(hit_sat->verdict, SmtVerdict::Sat);
+		EXPECT_TRUE(hit_sat->cache_hit);
+		ASSERT_EQ(hit_sat->model.size(), 2u);
+		EXPECT_EQ(hit_sat->model[0].name, "buf.len");
+		EXPECT_EQ(hit_sat->model[0].value, "0");
+		EXPECT_EQ(hit_sat->model[1].name, "pos");
+		EXPECT_EQ(hit_sat->model[1].value, "0");
+	}
+
+	TEST(RheniumProofCache, RejectsCorruptTruncatedFilesAndIsThreadSafe)
+	{
+		TempDirectory  temp;
+		const fs::path cache_file = temp.Path() / "corrupt.rvc";
+		{
+			std::ofstream out(cache_file, std::ios::binary);
+			out << "RVC\0bad_payload_bytes";
+		}
+		ProofCache cache;
+		EXPECT_FALSE(cache.LoadFromFile(cache_file.string()));
+		EXPECT_EQ(cache.Size(), 0u);
+
+		// Concurrent Store/Lookup across 4 threads under ASan.
+		SmtQuery q;
+		const SmtVarId x = q.AddVar("x", 32, false);
+		q.SetGoal(q.Binary(SmtExprKind::Ge, q.Var(x), q.IntConst(0)));
+		std::vector<std::thread> threads;
+		for (int t = 0; t < 4; ++t)
+		{
+			threads.emplace_back([&, t]()
+			{
+				for (int i = 0; i < 64; ++i)
+				{
+					SmtResult r;
+					r.verdict        = SmtVerdict::Unsat;
+					r.vc_hash        = static_cast<std::uint64_t>(t * 1000 + i + 1);
+					r.solver_version = "v1";
+					cache.Store(q, r);
+					auto found = cache.Lookup(q, r.vc_hash, "v1");
+					EXPECT_TRUE(found.has_value());
+				}
+			});
+		}
+		for (auto& th: threads)
+			th.join();
+		EXPECT_EQ(cache.Size(), 256u);
+	}
+}  // namespace

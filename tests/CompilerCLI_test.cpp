@@ -680,4 +680,104 @@ i32 main() {
 		);
 		EXPECT_NE(error.str().find("circular module import"), std::string::npos);
 	}
+
+	TEST(CompilerCLI, EmitsStructuredJsonDiagnosticsWithCounterexamplesAndUsesProofCache)
+	{
+		// 1. Failing proof with `--diagnostics=json` emits structured counterexample & suggestion.
+		{
+			std::istringstream input(R"rhn(u8 bad(const u8[] input, usize index) {
+    return input[index];
+}
+)rhn");
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--diagnostics=json", "-"}, input, output, error),
+				1
+			);
+			const std::string j = error.str();
+			EXPECT_NE(j.find("\"ok\":false"), std::string::npos) << j;
+			EXPECT_NE(j.find("\"phase\":\"proof\""), std::string::npos) << j;
+			EXPECT_NE(j.find("\"obligation\":\"index_in_bounds\""), std::string::npos) << j;
+			EXPECT_NE(j.find("\"counterexample\":{"), std::string::npos) << j;
+			EXPECT_NE(j.find("\"input.len\":\"0\""), std::string::npos) << j;
+			EXPECT_NE(j.find("\"index\":\"0\""), std::string::npos) << j;
+			EXPECT_NE(j.find("\"suggestion\":"), std::string::npos) << j;
+		}
+
+		// 2. Passing `--check --diagnostics=json` emits `{"ok":true,"diagnostics":[]}`.
+		{
+			std::istringstream input("i32 main() { return 0; }\n");
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--diagnostics=json", "-"}, input, output, error),
+				0
+			);
+			EXPECT_NE(error.str().find("\"ok\":true"), std::string::npos);
+			EXPECT_NE(error.str().find("\"diagnostics\":[]"), std::string::npos);
+		}
+
+		// 3. `--smt-solver=none` vs `--smt-solver=builtin --proof-cache=PATH`.
+		TempDirectory  temp;
+		const fs::path src        = temp.Path() / "tri.rhn";
+		const fs::path cache_file = temp.Path() / "vc.rvc";
+		WriteFile(src, R"rhn(
+u32 tri(u32 a, u32 b, u32 c)
+requires a <= 10
+requires b <= 10
+requires c <= 10
+requires a + b <= 10
+requires b + c <= 10
+requires a + c <= 10
+ensures result <= 15
+{
+    return a + b + c;
+}
+)rhn");
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--smt-solver=none", src.string()}, input, output, error),
+				1
+			);
+		}
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--smt-solver=builtin",
+						"--smt-rlimit=20000",
+						"--proof-cache=" + cache_file.string(),
+						src.string(),
+					},
+					input,
+					output,
+					error
+				),
+				0
+			) << error.str();
+			EXPECT_TRUE(fs::exists(cache_file));
+		}
+		// Invalid CLI flag values return exit code 2.
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--diagnostics=xml", src.string()}, input, output, error),
+				2
+			);
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--smt-rlimit=abc", src.string()}, input, output, error),
+				2
+			);
+		}
+	}
 }  // namespace

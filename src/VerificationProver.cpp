@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -12,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -994,6 +996,20 @@ namespace Rhenium
 							result.push_back(static_cast<TermId>(chunk * ChunkSize + slot));
 				}
 				return result;
+			}
+
+			template<typename Fn>
+			void ForEach(Fn&& fn) const
+			{
+				for (std::size_t chunk = 0; chunk < m_chunks.size(); ++chunk)
+				{
+					if (m_chunks[chunk] == Arena::InvalidIndex)
+						continue;
+					const auto& values = m_arena->At(m_chunks[chunk]).values;
+					for (std::size_t slot = 0; slot < ChunkSize; ++slot)
+						if (values[slot])
+							fn(static_cast<TermId>(chunk * ChunkSize + slot), *values[slot]);
+				}
 			}
 
 		private:
@@ -2120,9 +2136,16 @@ namespace Rhenium
 		class IRProver
 		{
 		public:
-			explicit IRProver(const VerificationModule& module)
+			explicit IRProver(
+				const VerificationModule& module,
+				const ProofOptions&       options = {},
+				ProofCache*               cache   = nullptr
+			)
 				: m_module(module)
 				, m_terms(module)
+				, m_options(options)
+				, m_proof_cache(cache)
+				, m_smt_backend(CreateSmtBackend(options.smt))
 			{
 				m_function_summaries.resize(module.functions.size());
 				m_function_summary_states.resize(module.functions.size(), 0);
@@ -2426,17 +2449,62 @@ namespace Rhenium
 				Facts&                         facts,
 				bool                           emit
 			);
-			void Obligation(
+			struct SmtFallbackOutcome
+			{
+				bool                                             proved = false;
+				std::vector<std::pair<std::string, std::string>> counterexample;
+			};
+
+			SmtFallbackOutcome RunSmtFallback(
 				VerificationObligationKind kind,
-				OriginId                     origin,
-				bool                         proved,
-				std::string                  message,
-				std::string                  detail = {}
+				const Facts&               facts,
+				const std::function<SmtExprId(
+					SmtQuery&,
+					const std::function<SmtExprId(TermId)>&,
+					const std::function<SmtExprId(TermId)>&
+				)>&                        build_goal
+			);
+			SmtFallbackOutcome TrySmtConditionFallback(
+				VerificationObligationKind kind,
+				TermId                     condition,
+				const Facts&               facts
+			);
+			SmtFallbackOutcome TrySmtArithmeticFallback(
+				VerificationOperation   operation,
+				TermId                  left_term,
+				TermId                  right_term,
+				const VerificationType& type,
+				const Facts&            facts
+			);
+			SmtFallbackOutcome TrySmtBoundsFallback(
+				TermId                  sequence,
+				TermId                  index,
+				const VerificationType& sequence_type,
+				const Facts&            facts
+			);
+			SmtFallbackOutcome TrySmtSubSliceFallback(
+				TermId                  sequence,
+				TermId                  start,
+				TermId                  end,
+				const VerificationType& sequence_type,
+				const Facts&            facts
 			);
 
-			const VerificationModule& m_module;
+			void Obligation(
+				VerificationObligationKind                       kind,
+				OriginId                                         origin,
+				bool                                             proved,
+				std::string                                      message,
+				std::string                                      detail         = {},
+				std::vector<std::pair<std::string, std::string>> counterexample = {}
+			);
+
+			const VerificationModule&    m_module;
 			FactStorage                  m_fact_storage;
 			mutable TermArena            m_terms;
+			ProofOptions                 m_options;
+			ProofCache*                  m_proof_cache = nullptr;
+			std::unique_ptr<SmtBackend>  m_smt_backend;
 			VerificationProofResult      m_result;
 			std::vector<FunctionSummary> m_function_summaries;
 			std::vector<std::uint8_t>    m_function_summary_states;
@@ -6498,12 +6566,1061 @@ namespace Rhenium
 			return facts;
 		}
 
-		void IRProver::Obligation(
+		std::string SuggestionForObligation(VerificationObligationKind kind)
+		{
+			switch (kind)
+			{
+				case VerificationObligationKind::ArithmeticFits:
+					return "add a `requires` bound or terminating `if` guard, or use `wrapping { ... }`";
+				case VerificationObligationKind::DivisorNonzero:
+					return "add `requires divisor != 0` or guard with `if (divisor == 0)`";
+				case VerificationObligationKind::SignedDivisionFits:
+					return "exclude the `T.min / -1` case with `requires` or an `if` guard, or use `wrapping { ... }`";
+				case VerificationObligationKind::ShiftCountInRange:
+					return "prove the shift count is non-negative and strictly below the left operand bit width";
+				case VerificationObligationKind::ConversionPreservesValue:
+					return "prove the source value fits the destination type range, or convert inside `wrapping { ... }`";
+				case VerificationObligationKind::ConversionProducesValidEnum:
+					return "prove the converted value matches one of the enum's declared cases";
+				case VerificationObligationKind::IndexInBounds:
+					return "add `requires index < seq.len`, a loop invariant, or an `if (index >= seq.len)` guard";
+				case VerificationObligationKind::SubSliceInBounds:
+					return "prove `start <= end && end <= seq.len` with `requires`, a branch, or a loop invariant";
+				case VerificationObligationKind::RequiresClause:
+					return "establish the callee's `requires` precondition before the call";
+				case VerificationObligationKind::EnsuresClause:
+					return "strengthen branches/invariants or update the function's `ensures` postcondition";
+				case VerificationObligationKind::Assert:
+					return "add an intermediate `assert`, `lemma` call, `requires`, or loop `invariant`";
+				case VerificationObligationKind::TerminationDecreases:
+					return "ensure the `decreases` measure is >= 0 and strictly decreases each iteration/recursion";
+				case VerificationObligationKind::LoopInvariant:
+					return "establish the `invariant` before the loop and preserve it on every back edge";
+				case VerificationObligationKind::StructInvariant:
+					return "prove the field values satisfy the struct's `invariant` before constructing or mutating it";
+				default: return {};
+			}
+		}
+
+		IRProver::SmtFallbackOutcome IRProver::RunSmtFallback(
 			VerificationObligationKind kind,
-			OriginId                  origin,
-			bool                      proved,
-			std::string               message,
-			std::string               detail
+			const Facts&               facts,
+			const std::function<SmtExprId(
+				SmtQuery&,
+				const std::function<SmtExprId(TermId)>&,
+				const std::function<SmtExprId(TermId)>&
+			)>&                        build_goal
+		)
+		{
+			SmtFallbackOutcome out;
+			if (!m_smt_backend || m_options.smt.rlimit == 0 || m_building_summary
+			    || m_unfold_depth > 0 || m_forall_depth > 0)
+				return out;
+
+			SmtQuery query;
+			query.obligation_kind = VerificationObligationKindName(kind);
+
+			std::unordered_map<TermId, SmtExprId> term_cache;
+			std::unordered_map<TermId, SmtVarId>  leaf_vars;
+			std::unordered_set<TermId>            relevant_leaves;
+			std::unordered_set<TermId>            expanded_leaves;
+			std::unordered_map<std::string, int>  used_names;
+			bool                                  has_approximated_leaf = false;
+			bool                                  translating_goal      = false;
+
+			auto unique_name = [&](std::string base) -> std::string
+			{
+				if (base.empty())
+					base = "v";
+				const int count = ++used_names[base];
+				return count == 1 ? base : (base + "_" + std::to_string(count));
+			};
+
+			auto place_name = [&](const auto& self, FunctionId fid, PlaceId pid) -> std::string
+			{
+				if (!InRange(fid, m_module.functions.size()))
+					return "v";
+				const VerificationFunction& fn = m_module.functions[fid.value];
+				if (!InRange(pid, fn.places.size()))
+					return "v";
+				const VerificationPlace& pl = fn.places[pid.value];
+				if (pl.parent)
+				{
+					std::string parent_str = self(self, fid, pl.parent);
+					return parent_str + "." + std::to_string(pl.field_index);
+				}
+				if (InRange(pl.symbol, fn.symbols.size()))
+				{
+					const VerificationSymbol& sym = fn.symbols[pl.symbol.value];
+					if (sym.kind == VerificationSymbolKind::EntrySnapshot && sym.snapshot_of)
+						return "old(" + self(self, fid, sym.snapshot_of) + ")";
+					if (sym.name)
+						return std::string(m_module.String(sym.name));
+				}
+				return "p" + std::to_string(pid.value);
+			};
+
+			auto describe_leaf = [&](const auto& self, TermId tid) -> std::string
+			{
+				const Term* t = m_terms.Get(tid);
+				if (!t)
+					return "v";
+				if (t->operation == TermOperation::Place)
+					return place_name(place_name, t->function, t->place);
+				if (t->operation == TermOperation::Length)
+					return self(self, CanonicalAlias(t->left, facts)) + ".len";
+				if (t->operation == TermOperation::Sequence && t->left != InvalidTerm)
+					return self(self, CanonicalAlias(t->left, facts));
+				if (t->operation == TermOperation::Element)
+					return self(self, CanonicalAlias(t->left, facts)) + "["
+					     + self(self, CanonicalAlias(t->right, facts)) + "]";
+				if (t->operation == TermOperation::SpecCall
+				    && InRange(t->function, m_module.functions.size()))
+					return std::string(m_module.String(m_module.functions[t->function.value].name))
+					     + "(...)";
+				return "v" + std::to_string(tid);
+			};
+
+			auto get_or_add_leaf = [&](TermId tid, bool approx) -> SmtExprId
+			{
+				if (auto it = leaf_vars.find(tid); it != leaf_vars.end())
+				{
+					relevant_leaves.insert(tid);
+					return query.Var(it->second);
+				}
+				if (approx)
+					has_approximated_leaf = true;
+				const Term*             t    = m_terms.Get(tid);
+				const VerificationType* type = t ? Type(t->type) : nullptr;
+				std::uint32_t           bw   = 64;
+				bool                    sgn  = false;
+				bool                    is_b = false;
+				if (t && t->operation == TermOperation::Length)
+				{
+					bw   = 64;
+					sgn  = false;
+					is_b = false;
+				}
+				else if (type)
+				{
+					if (type->kind == VerificationTypeKind::Bool)
+					{
+						bw   = 1;
+						sgn  = false;
+						is_b = true;
+					}
+					else if (type->kind == VerificationTypeKind::Integer
+					         || type->kind == VerificationTypeKind::Enum)
+					{
+						bw  = std::min<std::uint32_t>(type->bit_width, 126u);
+						sgn = type->is_signed;
+					}
+					else
+					{
+						has_approximated_leaf = true;
+					}
+				}
+				const std::string name = unique_name(describe_leaf(describe_leaf, tid));
+				const SmtVarId    vid  = query.AddVar(name, bw, sgn, is_b);
+				leaf_vars.emplace(tid, vid);
+				relevant_leaves.insert(tid);
+				return query.Var(vid);
+			};
+
+			std::function<SmtExprId(TermId, unsigned)> translate_term =
+				[&](TermId raw_tid, unsigned depth) -> SmtExprId
+			{
+				if (raw_tid == InvalidTerm || depth > 24)
+					return kInvalidSmtExpr;
+				const TermId tid = CanonicalAlias(raw_tid, facts);
+				if (auto it = term_cache.find(tid); it != term_cache.end())
+					return it->second;
+				const Term* t_ptr = m_terms.Get(tid);
+				if (!t_ptr)
+					return kInvalidSmtExpr;
+				const Term t = *t_ptr;  // Copy by value before any TermArena::Intern!
+				SmtExprId  e = kInvalidSmtExpr;
+				switch (t.operation)
+				{
+					case TermOperation::Constant:
+						{
+							const VerificationType* ty = Type(t.type);
+							if (ty && ty->kind == VerificationTypeKind::Bool)
+								e = query.BoolConst(t.value != 0);
+							else
+								e = query.IntConst(ConstantTermValue(t));
+							break;
+						}
+					case TermOperation::Place:
+						e = get_or_add_leaf(tid, false);
+						break;
+					case TermOperation::Length:
+						{
+							const TermId            seq = CanonicalAlias(t.left, facts);
+							const VerificationType* sty = Type(seq);
+							if (sty && sty->kind == VerificationTypeKind::Array)
+								e = query.IntConst(static_cast<SmtInt128>(sty->array_length));
+							else
+								e = get_or_add_leaf(tid, false);
+							break;
+						}
+					case TermOperation::Convert:
+						{
+							const VerificationType* dst = Type(t.type);
+							const VerificationType* src = Type(t.left);
+							if (!t.is_wrapping && dst && src
+							    && (dst->kind == VerificationTypeKind::Integer
+							        || dst->kind == VerificationTypeKind::Enum)
+							    && (src->kind == VerificationTypeKind::Integer
+							        || src->kind == VerificationTypeKind::Enum))
+							{
+								e = translate_term(t.left, depth + 1);
+							}
+							else
+								e = get_or_add_leaf(tid, true);
+							break;
+						}
+					case TermOperation::Negate:
+						if (!t.is_wrapping)
+						{
+							const SmtExprId a = translate_term(t.left, depth + 1);
+							if (a != kInvalidSmtExpr)
+								e = query.Unary(SmtExprKind::Neg, a);
+						}
+						else
+							e = get_or_add_leaf(tid, true);
+						break;
+					case TermOperation::Add:
+					case TermOperation::Subtract:
+					case TermOperation::Multiply:
+						if (!t.is_wrapping)
+						{
+							const SmtExprId a = translate_term(t.left, depth + 1);
+							const SmtExprId b = translate_term(t.right, depth + 1);
+							if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+							{
+								const SmtExprKind op =
+									t.operation == TermOperation::Add      ? SmtExprKind::Add
+									: t.operation == TermOperation::Subtract ? SmtExprKind::Sub
+									                                       : SmtExprKind::Mul;
+								e = query.Binary(op, a, b);
+							}
+						}
+						else
+							e = get_or_add_leaf(tid, true);
+						break;
+					case TermOperation::Divide:
+					case TermOperation::Remainder:
+						{
+							const Term* rterm = m_terms.Get(CanonicalAlias(t.right, facts));
+							if (!t.is_wrapping && rterm
+							    && rterm->operation == TermOperation::Constant
+							    && ConstantTermValue(*rterm) > 0)
+							{
+								const SmtExprId a = translate_term(t.left, depth + 1);
+								const SmtExprId b = query.IntConst(ConstantTermValue(*rterm));
+								if (a != kInvalidSmtExpr)
+									e = query.Binary(
+										t.operation == TermOperation::Divide ? SmtExprKind::Div
+										                                     : SmtExprKind::Mod,
+										a,
+										b
+									);
+							}
+							else
+								e = get_or_add_leaf(tid, true);
+							break;
+						}
+					case TermOperation::BitAnd:
+					case TermOperation::BitOr:
+					case TermOperation::BitXor:
+					case TermOperation::ShiftLeft:
+					case TermOperation::ShiftRight:
+						{
+							const VerificationType* ty = Type(t.type);
+							if (ty && ty->kind == VerificationTypeKind::Integer && !ty->is_signed
+							    && ty->bit_width <= 64)
+							{
+								const SmtExprId a = translate_term(t.left, depth + 1);
+								const SmtExprId b = translate_term(t.right, depth + 1);
+								if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+								{
+									SmtExprKind op = SmtExprKind::BitAnd;
+									if (t.operation == TermOperation::BitOr)
+										op = SmtExprKind::BitOr;
+									else if (t.operation == TermOperation::BitXor)
+										op = SmtExprKind::BitXor;
+									else if (t.operation == TermOperation::ShiftLeft)
+										op = SmtExprKind::Shl;
+									else if (t.operation == TermOperation::ShiftRight)
+										op = SmtExprKind::Shr;
+									e = query.Binary(op, a, b);
+								}
+							}
+							else
+								e = get_or_add_leaf(tid, true);
+							break;
+						}
+					case TermOperation::LogicalNot:
+						{
+							const SmtExprId a = translate_term(t.left, depth + 1);
+							if (a != kInvalidSmtExpr)
+								e = query.Unary(SmtExprKind::Not, a);
+							break;
+						}
+					case TermOperation::LogicalAnd:
+					case TermOperation::LogicalOr:
+					case TermOperation::Equal:
+					case TermOperation::NotEqual:
+					case TermOperation::Less:
+					case TermOperation::LessEqual:
+					case TermOperation::Greater:
+					case TermOperation::GreaterEqual:
+						{
+							const SmtExprId a = translate_term(t.left, depth + 1);
+							const SmtExprId b = translate_term(t.right, depth + 1);
+							if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+							{
+								SmtExprKind op = SmtExprKind::Eq;
+								switch (t.operation)
+								{
+									case TermOperation::LogicalAnd: op = SmtExprKind::And; break;
+									case TermOperation::LogicalOr: op = SmtExprKind::Or; break;
+									case TermOperation::Equal: op = SmtExprKind::Eq; break;
+									case TermOperation::NotEqual: op = SmtExprKind::Ne; break;
+									case TermOperation::Less: op = SmtExprKind::Lt; break;
+									case TermOperation::LessEqual: op = SmtExprKind::Le; break;
+									case TermOperation::Greater: op = SmtExprKind::Gt; break;
+									case TermOperation::GreaterEqual: op = SmtExprKind::Ge; break;
+									default: break;
+								}
+								e = query.Binary(op, a, b);
+							}
+							break;
+						}
+					case TermOperation::Conditional:
+						{
+							const Term* arms = m_terms.Get(t.right);
+							if (arms && arms->operation == TermOperation::Choice)
+							{
+								const SmtExprId c = translate_term(t.left, depth + 1);
+								const SmtExprId a = translate_term(arms->left, depth + 1);
+								const SmtExprId b = translate_term(arms->right, depth + 1);
+								if (c != kInvalidSmtExpr && a != kInvalidSmtExpr
+								    && b != kInvalidSmtExpr)
+									e = query.Ite(c, a, b);
+							}
+							break;
+						}
+					case TermOperation::Opaque:
+					case TermOperation::Element:
+					case TermOperation::SpecCall:
+					case TermOperation::BitNot:
+						e = get_or_add_leaf(tid, true);
+						break;
+					default:
+						if (translating_goal)
+							has_approximated_leaf = true;
+						return kInvalidSmtExpr;
+				}
+				if (e != kInvalidSmtExpr)
+					term_cache.emplace(tid, e);
+				return e;
+			};
+
+			auto translate_len = [&](TermId seq_tid) -> SmtExprId
+			{
+				const TermId            seq = CanonicalAlias(seq_tid, facts);
+				const VerificationType* sty = Type(seq);
+				if (sty && sty->kind == VerificationTypeKind::Array)
+					return query.IntConst(static_cast<SmtInt128>(sty->array_length));
+				const TermId len_term = m_terms.Intern(
+					Term{
+						TermOperation::Length,
+						seq,
+						InvalidTerm,
+						VerificationTypeId::Invalid(),
+						FunctionId::Invalid(),
+						PlaceId::Invalid(),
+						0,
+						false,
+					}
+				);
+				return get_or_add_leaf(len_term, false);
+			};
+
+			auto translate_val = [&](TermId tid) -> SmtExprId { return translate_term(tid, 0); };
+
+			translating_goal          = true;
+			const SmtExprId goal_expr = build_goal(query, translate_val, translate_len);
+			translating_goal          = false;
+			if (goal_expr == kInvalidSmtExpr)
+				return out;
+			query.SetGoal(goal_expr);
+
+			// Helper: collect all canonical leaf TermIds referenced inside a term DAG.
+			auto touches_relevant = [&](TermId root) -> bool
+			{
+				SmallVector<TermId, 16> stack;
+				stack.push_back(root);
+				std::size_t steps = 0;
+				while (!stack.empty() && steps < 64)
+				{
+					++steps;
+					const TermId cur = CanonicalAlias(stack.back(), facts);
+					stack.pop_back();
+					if (relevant_leaves.count(cur) != 0)
+						return true;
+					const Term* t = m_terms.Get(cur);
+					if (!t)
+						continue;
+					if (t->operation == TermOperation::Place
+					    || t->operation == TermOperation::Length
+					    || t->operation == TermOperation::Opaque)
+						continue;
+					if (t->left != InvalidTerm)
+						stack.push_back(t->left);
+					if (t->right != InvalidTerm)
+						stack.push_back(t->right);
+				}
+				return false;
+			};
+
+			// Backward fact slice: expand only facts connected to `relevant_leaves` (<= 3 hops,
+			// <= 32 premises) so SMT queries stay tiny and fast.
+			auto is_int_term = [&](TermId tid) -> bool
+			{
+				const Term* t = m_terms.Get(CanonicalAlias(tid, facts));
+				if (!t)
+					return false;
+				if (t->operation == TermOperation::Length)
+					return true;
+				const VerificationType* ty = Type(t->type);
+				return ty
+				    && (ty->kind == VerificationTypeKind::Integer
+				        || ty->kind == VerificationTypeKind::Enum);
+			};
+			auto is_bool_term = [&](TermId tid) -> bool
+			{
+				const Term* t = m_terms.Get(CanonicalAlias(tid, facts));
+				if (!t)
+					return false;
+				const VerificationType* ty = Type(t->type);
+				return ty && ty->kind == VerificationTypeKind::Bool;
+			};
+
+			std::size_t           added_premises = 0;
+			constexpr std::size_t kMaxPremises   = 64;
+			std::unordered_set<std::uint64_t> seen_le;
+			std::unordered_set<std::uint64_t> seen_lt;
+			std::unordered_set<TermId>        seen_composite_iv;
+			auto pair_key = [](TermId a, TermId b) -> std::uint64_t
+			{ return (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b); };
+
+			auto is_unused_snapshot = [&](TermId tid) -> bool
+			{
+				const TermId c = CanonicalAlias(tid, facts);
+				if (relevant_leaves.count(c) != 0)
+					return false;
+				const Term* t = m_terms.Get(c);
+				if (!t || t->operation != TermOperation::Place
+				    || !InRange(t->function, m_module.functions.size()))
+					return false;
+				const VerificationFunction& fn = m_module.functions[t->function.value];
+				if (!InRange(t->place, fn.places.size()))
+					return false;
+				const PlaceId root_place = fn.places[t->place.value].parent
+				                             ? fn.places[t->place.value].parent
+				                             : t->place;
+				if (!InRange(root_place, fn.places.size()))
+					return false;
+				const SymbolId sym_id = fn.places[root_place.value].symbol;
+				return InRange(sym_id, fn.symbols.size())
+				    && fn.symbols[sym_id.value].kind == VerificationSymbolKind::EntrySnapshot;
+			};
+
+			auto is_unsigned_int_term = [&](TermId tid) -> bool
+			{
+				const Term* t = m_terms.Get(CanonicalAlias(tid, facts));
+				if (!t)
+					return false;
+				if (t->operation == TermOperation::Length)
+					return true;
+				const VerificationType* ty = Type(t->type);
+				return ty && ty->kind == VerificationTypeKind::Integer && !ty->is_signed;
+			};
+
+			auto is_trivial_add_monotone = [&](TermId lhs, TermId rhs) -> bool
+			{
+				const Term* rt = m_terms.Get(rhs);
+				if (!rt || rt->operation != TermOperation::Add || rt->is_wrapping)
+					return false;
+				const TermId rl = CanonicalAlias(rt->left, facts);
+				const TermId rr = CanonicalAlias(rt->right, facts);
+				if (lhs == rl && is_unsigned_int_term(rr))
+					return true;
+				if (lhs == rr && is_unsigned_int_term(rl))
+					return true;
+				return false;
+			};
+
+			for (unsigned hop = 0; hop < 3 && added_premises < kMaxPremises; ++hop)
+			{
+				const std::size_t prev_leaves = relevant_leaves.size();
+
+				// Expand per-leaf intervals, congruences, value sources, and length facts.
+				std::vector<TermId> to_expand;
+				for (TermId leaf: relevant_leaves)
+					if (expanded_leaves.insert(leaf).second)
+						to_expand.push_back(leaf);
+
+				for (TermId leaf: to_expand)
+				{
+					if (added_premises >= kMaxPremises)
+						break;
+					const SmtExprId leaf_e = translate_term(leaf, 0);
+					if (leaf_e == kInvalidSmtExpr)
+						continue;
+					const Term*             lt  = m_terms.Get(leaf);
+					const VerificationType* lty = lt ? Type(lt->type) : nullptr;
+					const bool              is_b =
+						lty && lty->kind == VerificationTypeKind::Bool;
+
+					if (!is_b)
+					{
+						if (const Interval* iv = facts.intervals.Get(leaf); iv && iv->known)
+						{
+							bool   has_impl = false;
+							Int128 impl_lo  = 0;
+							Int128 impl_hi  = 0;
+							if (lt && lt->operation == TermOperation::Length)
+							{
+								has_impl = true;
+								impl_lo  = 0;
+								impl_hi  = static_cast<Int128>(
+									std::numeric_limits<std::uint64_t>::max()
+								);
+							}
+							else if (lty && lty->kind == VerificationTypeKind::Integer
+							         && HasCompactDomain(*lty))
+							{
+								has_impl = true;
+								impl_lo  = TypeMinimum(*lty);
+								impl_hi  = TypeMaximum(*lty);
+							}
+							if (iv->lower == iv->upper)
+							{
+								query.AddPremise(
+									query.Binary(SmtExprKind::Eq, leaf_e, query.IntConst(iv->lower))
+								);
+								++added_premises;
+							}
+							else
+							{
+								if (!has_impl || iv->lower > impl_lo)
+								{
+									query.AddPremise(
+										query.Binary(
+											SmtExprKind::Ge,
+											leaf_e,
+											query.IntConst(iv->lower)
+										)
+									);
+									++added_premises;
+								}
+								if ((!has_impl || iv->upper < impl_hi)
+								    && added_premises < kMaxPremises)
+								{
+									query.AddPremise(
+										query.Binary(
+											SmtExprKind::Le,
+											leaf_e,
+											query.IntConst(iv->upper)
+										)
+									);
+									++added_premises;
+								}
+							}
+						}
+						if (const Congruence* cg = facts.congruences.Get(leaf);
+						    cg && cg->known && added_premises < kMaxPremises)
+						{
+							if (cg->modulus == 0)
+							{
+								query.AddPremise(
+									query.Binary(
+										SmtExprKind::Eq,
+										leaf_e,
+										query.IntConst(static_cast<SmtInt128>(cg->residue))
+									)
+								);
+								++added_premises;
+							}
+							else if (cg->modulus > 1 && cg->modulus <= 1024 && lty
+							         && !lty->is_signed)
+							{
+								query.AddPremise(
+									query.Binary(
+										SmtExprKind::Eq,
+										query.Binary(
+											SmtExprKind::Mod,
+											leaf_e,
+											query.IntConst(static_cast<SmtInt128>(cg->modulus))
+										),
+										query.IntConst(static_cast<SmtInt128>(cg->residue))
+									)
+								);
+								++added_premises;
+							}
+						}
+						if (const TermId* lt_seq = facts.less_than_length.Get(leaf);
+						    lt_seq && *lt_seq != InvalidTerm && added_premises < kMaxPremises)
+						{
+							const SmtExprId len_e = translate_len(*lt_seq);
+							if (len_e != kInvalidSmtExpr)
+							{
+								query.AddPremise(query.Binary(SmtExprKind::Lt, leaf_e, len_e));
+								++added_premises;
+							}
+						}
+						if (const TermId* le_seq = facts.at_most_length.Get(leaf);
+						    le_seq && *le_seq != InvalidTerm && added_premises < kMaxPremises)
+						{
+							const SmtExprId len_e = translate_len(*le_seq);
+							if (len_e != kInvalidSmtExpr)
+							{
+								query.AddPremise(query.Binary(SmtExprKind::Le, leaf_e, len_e));
+								++added_premises;
+							}
+						}
+					}
+
+					if (const TermId* src = facts.value_sources.Get(leaf);
+					    src && *src != InvalidTerm && *src != leaf
+					    && ((is_b && is_bool_term(*src)) || (!is_b && is_int_term(*src)))
+					    && added_premises < kMaxPremises)
+					{
+						const SmtExprId src_e = translate_term(*src, 0);
+						if (src_e != kInvalidSmtExpr && src_e != leaf_e)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Eq, leaf_e, src_e));
+							++added_premises;
+						}
+					}
+
+					if (lt && lt->operation == TermOperation::Length)
+					{
+						const TermId seq = CanonicalAlias(lt->left, facts);
+						if (const Interval* liv = facts.length_intervals.Get(seq);
+						    liv && liv->known && added_premises < kMaxPremises)
+						{
+							if (liv->lower > 0)
+							{
+								query.AddPremise(
+									query.Binary(
+										SmtExprKind::Ge,
+										leaf_e,
+										query.IntConst(liv->lower)
+									)
+								);
+								++added_premises;
+							}
+							if (liv->upper
+							        < static_cast<Int128>(
+										std::numeric_limits<std::uint64_t>::max()
+									)
+							    && added_premises < kMaxPremises)
+							{
+								query.AddPremise(
+									query.Binary(
+										SmtExprKind::Le,
+										leaf_e,
+										query.IntConst(liv->upper)
+									)
+								);
+								++added_premises;
+							}
+						}
+						if (const std::uint64_t* min_l = facts.minimum_lengths.Get(seq);
+						    min_l && *min_l > 0 && added_premises < kMaxPremises)
+						{
+							query.AddPremise(
+								query.Binary(
+									SmtExprKind::Ge,
+									leaf_e,
+									query.IntConst(static_cast<SmtInt128>(*min_l))
+								)
+							);
+							++added_premises;
+						}
+						if (const TermId* lsrc = facts.length_sources.Get(seq);
+						    lsrc && *lsrc != InvalidTerm && added_premises < kMaxPremises)
+						{
+							const SmtExprId lsrc_e = translate_term(*lsrc, 0);
+							if (lsrc_e != kInvalidSmtExpr && lsrc_e != leaf_e)
+							{
+								query.AddPremise(query.Binary(SmtExprKind::Eq, leaf_e, lsrc_e));
+								++added_premises;
+							}
+						}
+					}
+				}
+
+				// Expand tightened composite-term intervals (e.g. `a + b in [0, 10]`).
+				facts.intervals.ForEach(
+					[&](TermId tid, const Interval& iv)
+					{
+						if (added_premises >= kMaxPremises || !iv.known)
+							return;
+						const TermId ctid = CanonicalAlias(tid, facts);
+						if (leaf_vars.count(ctid) != 0 || !is_int_term(ctid)
+						    || !touches_relevant(ctid))
+							return;
+						const Term* ct = m_terms.Get(ctid);
+						if (!ct || ct->operation == TermOperation::Constant
+						    || ct->operation == TermOperation::Place
+						    || ct->operation == TermOperation::Length
+						    || ct->operation == TermOperation::Opaque)
+							return;
+						const VerificationType* cty = Type(ct->type);
+						bool                    lo_tight = true;
+						bool                    hi_tight = true;
+						if (cty && cty->kind == VerificationTypeKind::Integer
+						    && HasCompactDomain(*cty))
+						{
+							lo_tight = iv.lower > TypeMinimum(*cty);
+							hi_tight = iv.upper < TypeMaximum(*cty);
+						}
+						if (!lo_tight && !hi_tight)
+							return;
+						if (!seen_composite_iv.insert(ctid).second)
+							return;
+						const SmtExprId ce = translate_term(ctid, 0);
+						if (ce == kInvalidSmtExpr)
+							return;
+						if (iv.lower == iv.upper)
+						{
+							query.AddPremise(
+								query.Binary(SmtExprKind::Eq, ce, query.IntConst(iv.lower))
+							);
+							++added_premises;
+						}
+						else
+						{
+							if (lo_tight)
+							{
+								query.AddPremise(
+									query.Binary(SmtExprKind::Ge, ce, query.IntConst(iv.lower))
+								);
+								++added_premises;
+							}
+							if (hi_tight && added_premises < kMaxPremises)
+							{
+								query.AddPremise(
+									query.Binary(SmtExprKind::Le, ce, query.IntConst(iv.upper))
+								);
+								++added_premises;
+							}
+						}
+					}
+				);
+
+				for (const auto& [lhs, rhs]: facts.less_equal)
+				{
+					if (added_premises >= kMaxPremises)
+						break;
+					const TermId cl = CanonicalAlias(lhs, facts);
+					const TermId cr = CanonicalAlias(rhs, facts);
+					if (cl == cr || !is_int_term(cl) || !is_int_term(cr)
+					    || is_unused_snapshot(cl) || is_unused_snapshot(cr)
+					    || is_trivial_add_monotone(cl, cr)
+					    || (!touches_relevant(cl) && !touches_relevant(cr)))
+						continue;
+					// Skip leaf-vs-constant bounds already captured by `facts.intervals`.
+					const Term* clt = m_terms.Get(cl);
+					const Term* crt = m_terms.Get(cr);
+					if (clt && crt)
+					{
+						if (crt->operation == TermOperation::Constant
+						    && leaf_vars.count(cl) != 0)
+							if (const Interval* iv = facts.intervals.Get(cl);
+							    iv && iv->known && iv->upper <= ConstantTermValue(*crt))
+								continue;
+						if (clt->operation == TermOperation::Constant
+						    && leaf_vars.count(cr) != 0)
+							if (const Interval* iv = facts.intervals.Get(cr);
+							    iv && iv->known && iv->lower >= ConstantTermValue(*clt))
+								continue;
+					}
+					if (!seen_le.insert(pair_key(cl, cr)).second)
+						continue;
+					const SmtExprId a = translate_term(cl, 0);
+					const SmtExprId b = translate_term(cr, 0);
+					if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+					{
+						query.AddPremise(query.Binary(SmtExprKind::Le, a, b));
+						++added_premises;
+					}
+				}
+				for (const auto& [lhs, rhs]: facts.less_than)
+				{
+					if (added_premises >= kMaxPremises)
+						break;
+					const TermId cl = CanonicalAlias(lhs, facts);
+					const TermId cr = CanonicalAlias(rhs, facts);
+					if (cl == cr || !is_int_term(cl) || !is_int_term(cr)
+					    || is_unused_snapshot(cl) || is_unused_snapshot(cr)
+					    || (!touches_relevant(cl) && !touches_relevant(cr)))
+						continue;
+					if (!seen_lt.insert(pair_key(cl, cr)).second)
+						continue;
+					const SmtExprId a = translate_term(cl, 0);
+					const SmtExprId b = translate_term(cr, 0);
+					if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+					{
+						query.AddPremise(query.Binary(SmtExprKind::Lt, a, b));
+						++added_premises;
+					}
+				}
+				if (hop == 0)
+				{
+					for (const auto& [t, k]: facts.not_equal_const)
+					{
+						if (added_premises >= kMaxPremises)
+							break;
+						if (!is_int_term(t) || !touches_relevant(t))
+							continue;
+						const SmtExprId a = translate_term(t, 0);
+						if (a != kInvalidSmtExpr)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Ne, a, query.IntConst(k)));
+							++added_premises;
+						}
+					}
+					for (const auto& [l, r]: facts.not_equal)
+					{
+						if (added_premises >= kMaxPremises)
+							break;
+						if (!is_int_term(l) || !is_int_term(r)
+						    || (!touches_relevant(l) && !touches_relevant(r)))
+							continue;
+						const SmtExprId a = translate_term(l, 0);
+						const SmtExprId b = translate_term(r, 0);
+						if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Ne, a, b));
+							++added_premises;
+						}
+					}
+					for (TermId nz: facts.nonzero)
+					{
+						if (added_premises >= kMaxPremises)
+							break;
+						if (!is_int_term(nz) || !touches_relevant(nz))
+							continue;
+						const SmtExprId a = translate_term(nz, 0);
+						if (a != kInvalidSmtExpr)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Ne, a, query.IntConst(0)));
+							++added_premises;
+						}
+					}
+					for (const auto& [d1, d2]: facts.disjunctions)
+					{
+						if (added_premises >= kMaxPremises)
+							break;
+						if (!is_bool_term(d1) || !is_bool_term(d2)
+						    || (!touches_relevant(d1) && !touches_relevant(d2)))
+							continue;
+						const SmtExprId a = translate_term(d1, 0);
+						const SmtExprId b = translate_term(d2, 0);
+						if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Or, a, b));
+							++added_premises;
+						}
+					}
+				}
+
+				if (relevant_leaves.size() == prev_leaves && to_expand.empty())
+					break;
+			}
+
+			++m_result.statistics.smt_queries;
+			const CanonicalSmtVC canonical = CanonicalizeSmtQuery(query, m_options.smt.rlimit);
+			const std::string    version   = m_smt_backend->Version();
+
+			SmtResult smt_res;
+			if (m_proof_cache)
+			{
+				if (auto cached = m_proof_cache->Lookup(query, canonical.hash, version))
+				{
+					++m_result.statistics.smt_cache_hits;
+					smt_res = std::move(*cached);
+				}
+			}
+			if (!smt_res.cache_hit)
+			{
+				smt_res = m_smt_backend->Check(query, m_options.smt.rlimit);
+				if (m_proof_cache
+				    && (smt_res.verdict == SmtVerdict::Unsat
+				        || (smt_res.verdict == SmtVerdict::Sat && !has_approximated_leaf)))
+					m_proof_cache->Store(query, smt_res);
+			}
+
+			if (smt_res.verdict == SmtVerdict::Unsat)
+			{
+				++m_result.statistics.smt_proved;
+				out.proved = true;
+				return out;
+			}
+			if (smt_res.verdict == SmtVerdict::Sat && !has_approximated_leaf
+			    && !smt_res.model.empty())
+			{
+				++m_result.statistics.smt_counterexamples;
+				out.counterexample.reserve(smt_res.model.size());
+				for (const auto& entry: smt_res.model)
+					out.counterexample.emplace_back(entry.name, entry.value);
+				return out;
+			}
+			++m_result.statistics.smt_unknowns;
+			return out;
+		}
+
+		IRProver::SmtFallbackOutcome IRProver::TrySmtConditionFallback(
+			VerificationObligationKind kind,
+			TermId                     condition,
+			const Facts&               facts
+		)
+		{
+			return RunSmtFallback(
+				kind,
+				facts,
+				[&](SmtQuery&,
+				    const std::function<SmtExprId(TermId)>& tr_val,
+				    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+				{ return tr_val(condition); }
+			);
+		}
+
+		IRProver::SmtFallbackOutcome IRProver::TrySmtArithmeticFallback(
+			VerificationOperation   operation,
+			TermId                  left_term,
+			TermId                  right_term,
+			const VerificationType& type,
+			const Facts&            facts
+		)
+		{
+			if (!HasCompactDomain(type))
+				return {};
+			const Int128 lo = TypeMinimum(type);
+			const Int128 hi = TypeMaximum(type);
+			return RunSmtFallback(
+				VerificationObligationKind::ArithmeticFits,
+				facts,
+				[&](SmtQuery&                               q,
+				    const std::function<SmtExprId(TermId)>& tr_val,
+				    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+				{
+					const SmtExprId l = tr_val(left_term);
+					const SmtExprId r = tr_val(right_term);
+					if (l == kInvalidSmtExpr || r == kInvalidSmtExpr)
+						return kInvalidSmtExpr;
+					SmtExprId res = kInvalidSmtExpr;
+					if (operation == VerificationOperation::CheckedAdd)
+						res = q.Binary(SmtExprKind::Add, l, r);
+					else if (operation == VerificationOperation::CheckedSubtract)
+						res = q.Binary(SmtExprKind::Sub, l, r);
+					else if (operation == VerificationOperation::CheckedMultiply)
+						res = q.Binary(SmtExprKind::Mul, l, r);
+					else
+						return kInvalidSmtExpr;
+					return q.Binary(
+						SmtExprKind::And,
+						q.Binary(SmtExprKind::Ge, res, q.IntConst(lo)),
+						q.Binary(SmtExprKind::Le, res, q.IntConst(hi))
+					);
+				}
+			);
+		}
+
+		IRProver::SmtFallbackOutcome IRProver::TrySmtBoundsFallback(
+			TermId                  sequence,
+			TermId                  index,
+			const VerificationType& sequence_type,
+			const Facts&            facts
+		)
+		{
+			return RunSmtFallback(
+				VerificationObligationKind::IndexInBounds,
+				facts,
+				[&](SmtQuery&                               q,
+				    const std::function<SmtExprId(TermId)>& tr_val,
+				    const std::function<SmtExprId(TermId)>& tr_len) -> SmtExprId
+				{
+					const SmtExprId idx_e = tr_val(index);
+					if (idx_e == kInvalidSmtExpr)
+						return kInvalidSmtExpr;
+					const SmtExprId len_e =
+						sequence_type.kind == VerificationTypeKind::Array
+							? q.IntConst(static_cast<SmtInt128>(sequence_type.array_length))
+							: tr_len(sequence);
+					if (len_e == kInvalidSmtExpr)
+						return kInvalidSmtExpr;
+					return q.Binary(
+						SmtExprKind::And,
+						q.Binary(SmtExprKind::Ge, idx_e, q.IntConst(0)),
+						q.Binary(SmtExprKind::Lt, idx_e, len_e)
+					);
+				}
+			);
+		}
+
+		IRProver::SmtFallbackOutcome IRProver::TrySmtSubSliceFallback(
+			TermId                  sequence,
+			TermId                  start,
+			TermId                  end,
+			const VerificationType& sequence_type,
+			const Facts&            facts
+		)
+		{
+			return RunSmtFallback(
+				VerificationObligationKind::SubSliceInBounds,
+				facts,
+				[&](SmtQuery&                               q,
+				    const std::function<SmtExprId(TermId)>& tr_val,
+				    const std::function<SmtExprId(TermId)>& tr_len) -> SmtExprId
+				{
+					const SmtExprId s_e = tr_val(start);
+					const SmtExprId e_e = tr_val(end);
+					if (s_e == kInvalidSmtExpr || e_e == kInvalidSmtExpr)
+						return kInvalidSmtExpr;
+					const SmtExprId len_e =
+						sequence_type.kind == VerificationTypeKind::Array
+							? q.IntConst(static_cast<SmtInt128>(sequence_type.array_length))
+							: tr_len(sequence);
+					if (len_e == kInvalidSmtExpr)
+						return kInvalidSmtExpr;
+					return q.Binary(
+						SmtExprKind::And,
+						q.Binary(SmtExprKind::Ge, s_e, q.IntConst(0)),
+						q.Binary(
+							SmtExprKind::And,
+							q.Binary(SmtExprKind::Le, s_e, e_e),
+							q.Binary(SmtExprKind::Le, e_e, len_e)
+						)
+					);
+				}
+			);
+		}
+
+		void IRProver::Obligation(
+			VerificationObligationKind                       kind,
+			OriginId                                         origin,
+			bool                                             proved,
+			std::string                                      message,
+			std::string                                      detail,
+			std::vector<std::pair<std::string, std::string>> counterexample
 		)
 		{
 			m_result.outcomes.push_back(
@@ -6512,15 +7629,30 @@ namespace Rhenium
 			if (proved)
 				return;
 			++m_result.unresolved_count;
-			m_result.diagnostics.push_back(
-				Diagnostic{
-					DiagnosticSeverity::Error,
-					DiagnosticPhase::Prover,
-					Span(origin),
-					std::move(message),
-					std::move(detail),
+			if (!counterexample.empty())
+			{
+				std::string witness = "counterexample: ";
+				for (std::size_t i = 0; i < counterexample.size(); ++i)
+				{
+					if (i != 0)
+						witness += ", ";
+					witness += counterexample[i].first + " = " + counterexample[i].second;
 				}
-			);
+				if (!detail.empty())
+					detail += "\n";
+				detail += witness;
+			}
+			Diagnostic diag{
+				DiagnosticSeverity::Error,
+				DiagnosticPhase::Prover,
+				Span(origin),
+				std::move(message),
+				std::move(detail),
+				VerificationObligationKindName(kind),
+				std::move(counterexample),
+				SuggestionForObligation(kind),
+			};
+			m_result.diagnostics.push_back(std::move(diag));
 		}
 
 		Facts IRProver::BindCallFacts(
@@ -7806,10 +8938,18 @@ namespace Rhenium
 						const TermId  caller_cond =
 							m_terms.ForValue(callee.id, cond_val, caller_sub);
 						const TermId condition = OperandTerm(callee, instruction, 0);
-						const bool   proved =
+						bool               proved =
 							(caller_cond != InvalidTerm
 							 && ProveCondition(caller_cond, caller_facts))
 							|| ProveCondition(condition, block_facts);
+						SmtFallbackOutcome smt_out;
+						if (!proved && caller_cond != InvalidTerm)
+							smt_out = TrySmtConditionFallback(
+								VerificationObligationKind::RequiresClause,
+								caller_cond,
+								caller_facts
+							);
+						proved = proved || smt_out.proved;
 						Obligation(
 							VerificationObligationKind::RequiresClause,
 							call.origin,
@@ -7817,7 +8957,8 @@ namespace Rhenium
 							"cannot establish contract for call to `"
 								+ std::string(m_module.String(callee.name)) + "`",
 							"required expression begins at line "
-								+ std::to_string(Span(instruction.origin).begin.line)
+								+ std::to_string(Span(instruction.origin).begin.line),
+							std::move(smt_out.counterexample)
 						);
 						--remaining;
 					}
@@ -10420,6 +11561,16 @@ namespace Rhenium
 				}
 				if (emit)
 				{
+					SmtFallbackOutcome smt_out;
+					if (!proved && type)
+						smt_out = TrySmtArithmeticFallback(
+							instruction.operation,
+							left_term,
+							right_term,
+							*type,
+							facts
+						);
+					proved = proved || smt_out.proved;
 					auto describe = [](const Interval& interval)
 					{
 						if (!interval.known)
@@ -10447,15 +11598,17 @@ namespace Rhenium
 								                                    : operation_name()
 							)
 							+ "` does not overflow",
-						detail
+						detail,
+						std::move(smt_out.counterexample)
 					);
 				}
 			}
 			if (instruction.operation == VerificationOperation::CheckedNegate)
 			{
-				const VerificationType* type = Type(instruction.type);
-				const Interval operand = EvaluateTerm(OperandTerm(function, instruction, 0), facts);
-				bool proved = false;
+				const VerificationType* type     = Type(instruction.type);
+				const TermId            op_term  = OperandTerm(function, instruction, 0);
+				const Interval          operand  = EvaluateTerm(op_term, facts);
+				bool                    proved   = false;
 				if (type && operand.known)
 				{
 					const auto neg_lo = Neg128(operand.upper);
@@ -10464,14 +11617,42 @@ namespace Rhenium
 					      && FitsType(*neg_hi, *type);
 				}
 				if (emit)
+				{
+					SmtFallbackOutcome smt_out;
+					if (!proved && type && HasCompactDomain(*type))
+					{
+						const Int128 lo = TypeMinimum(*type);
+						const Int128 hi = TypeMaximum(*type);
+						smt_out         = RunSmtFallback(
+                            VerificationObligationKind::ArithmeticFits,
+                            facts,
+                            [&](SmtQuery&                               q,
+                                const std::function<SmtExprId(TermId)>& tr_val,
+                                const std::function<SmtExprId(TermId)>&) -> SmtExprId
+                            {
+                                const SmtExprId x = tr_val(op_term);
+                                if (x == kInvalidSmtExpr)
+                                    return kInvalidSmtExpr;
+                                const SmtExprId neg = q.Unary(SmtExprKind::Neg, x);
+                                return q.Binary(
+                                    SmtExprKind::And,
+                                    q.Binary(SmtExprKind::Ge, neg, q.IntConst(lo)),
+                                    q.Binary(SmtExprKind::Le, neg, q.IntConst(hi))
+                                );
+                            }
+                        );
+					}
+					proved = proved || smt_out.proved;
 					Obligation(
 						VerificationObligationKind::ArithmeticFits,
 						instruction.origin,
 						proved,
 						"cannot establish that unary `-` does not overflow",
 						"unsigned negation requires zero and signed negation must exclude the minimum "
-						"value; use `wrapping { ... }` for intentional two's-complement negation"
+						"value; use `wrapping { ... }` for intentional two's-complement negation",
+						std::move(smt_out.counterexample)
 					);
+				}
 			}
 			if (instruction.operation == VerificationOperation::Divide
 			    || instruction.operation == VerificationOperation::Remainder)
@@ -10479,17 +11660,38 @@ namespace Rhenium
 				const TermId divisor = OperandTerm(function, instruction, 1);
 				const TermId dividend = OperandTerm(function, instruction, 0);
 				if (emit)
+				{
+					bool               nz_proved = IsKnownNonzero(divisor, facts);
+					SmtFallbackOutcome nz_smt;
+					if (!nz_proved)
+						nz_smt = RunSmtFallback(
+							VerificationObligationKind::DivisorNonzero,
+							facts,
+							[&](SmtQuery&                               q,
+							    const std::function<SmtExprId(TermId)>& tr_val,
+							    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+							{
+								const SmtExprId d = tr_val(divisor);
+								return d == kInvalidSmtExpr
+								         ? kInvalidSmtExpr
+								         : q.Binary(SmtExprKind::Ne, d, q.IntConst(0));
+							}
+						);
+					nz_proved = nz_proved || nz_smt.proved;
 					Obligation(
 						VerificationObligationKind::DivisorNonzero,
 						ValueOrigin(
 							function,
 							function.operands[instruction.first_operand + 1]
 						),
-						IsKnownNonzero(divisor, facts),
+						nz_proved,
 						instruction.is_augmented_assignment
 							? "cannot establish that augmented-assignment divisor is nonzero"
-							: "cannot establish that divisor is nonzero"
+							: "cannot establish that divisor is nonzero",
+						{},
+						std::move(nz_smt.counterexample)
 					);
+				}
 				const VerificationType* type = Type(instruction.type);
 				if (emit && instruction.operation == VerificationOperation::Divide && type
 				    && type->is_signed && !instruction.in_wrapping)
@@ -10503,14 +11705,43 @@ namespace Rhenium
 					const bool divisor_not_neg_one =
 						(divisor_value.known && (divisor_value.lower > -1 || divisor_value.upper < -1))
 						|| IsKnownNotEqualConst(divisor, -1, facts);
+					bool               sdiv_proved = dividend_not_min || divisor_not_neg_one;
+					SmtFallbackOutcome sdiv_smt;
+					if (!sdiv_proved && HasCompactDomain(*type))
+					{
+						const Int128 tmin = TypeMinimum(*type);
+						sdiv_smt          = RunSmtFallback(
+                            VerificationObligationKind::SignedDivisionFits,
+                            facts,
+                            [&](SmtQuery&                               q,
+                                const std::function<SmtExprId(TermId)>& tr_val,
+                                const std::function<SmtExprId(TermId)>&) -> SmtExprId
+                            {
+                                const SmtExprId a = tr_val(dividend);
+                                const SmtExprId b = tr_val(divisor);
+                                if (a == kInvalidSmtExpr || b == kInvalidSmtExpr)
+                                    return kInvalidSmtExpr;
+                                return q.Unary(
+                                    SmtExprKind::Not,
+                                    q.Binary(
+                                        SmtExprKind::And,
+                                        q.Binary(SmtExprKind::Eq, a, q.IntConst(tmin)),
+                                        q.Binary(SmtExprKind::Eq, b, q.IntConst(-1))
+                                    )
+                                );
+                            }
+                        );
+					}
+					sdiv_proved = sdiv_proved || sdiv_smt.proved;
 					Obligation(
 						VerificationObligationKind::SignedDivisionFits,
 						instruction.origin,
-						dividend_not_min || divisor_not_neg_one,
+						sdiv_proved,
 						instruction.is_augmented_assignment
 							? "cannot establish that `/=` does not overflow"
 							: "cannot establish that signed division does not overflow",
-						"exclude the minimum-value divided by -1 case, or use `wrapping { ... }`"
+						"exclude the minimum-value divided by -1 case, or use `wrapping { ... }`",
+						std::move(sdiv_smt.counterexample)
 					);
 				}
 				if (instruction.result && type && !type->is_signed && IsKnownNonzero(divisor, facts))
@@ -10542,22 +11773,51 @@ namespace Rhenium
 			    || instruction.operation == VerificationOperation::WrappingShiftLeft
 			    || instruction.operation == VerificationOperation::ShiftRight)
 			{
-				const VerificationType* left_type = Type(OperandTerm(function, instruction, 0));
-				const Interval amount = EvaluateTerm(OperandTerm(function, instruction, 1), facts);
+				const VerificationType* left_type  = Type(OperandTerm(function, instruction, 0));
+				const TermId            shift_term = OperandTerm(function, instruction, 1);
+				const Interval          amount     = EvaluateTerm(shift_term, facts);
 				if (emit)
+				{
+					bool shift_proved = left_type && amount.known && amount.lower >= 0
+					                 && amount.upper < static_cast<Int128>(left_type->bit_width);
+					SmtFallbackOutcome shift_smt;
+					if (!shift_proved && left_type)
+					{
+						const Int128 bw = static_cast<Int128>(left_type->bit_width);
+						shift_smt       = RunSmtFallback(
+                            VerificationObligationKind::ShiftCountInRange,
+                            facts,
+                            [&](SmtQuery&                               q,
+                                const std::function<SmtExprId(TermId)>& tr_val,
+                                const std::function<SmtExprId(TermId)>&) -> SmtExprId
+                            {
+                                const SmtExprId s = tr_val(shift_term);
+                                if (s == kInvalidSmtExpr)
+                                    return kInvalidSmtExpr;
+                                return q.Binary(
+                                    SmtExprKind::And,
+                                    q.Binary(SmtExprKind::Ge, s, q.IntConst(0)),
+                                    q.Binary(SmtExprKind::Lt, s, q.IntConst(bw))
+                                );
+                            }
+                        );
+					}
+					shift_proved = shift_proved || shift_smt.proved;
 					Obligation(
 						VerificationObligationKind::ShiftCountInRange,
 						ValueOrigin(
 							function,
 							function.operands[instruction.first_operand + 1]
 						),
-						left_type && amount.known && amount.lower >= 0
-							&& amount.upper < static_cast<Int128>(left_type->bit_width),
+						shift_proved,
 						instruction.is_augmented_assignment
 							? "cannot establish that augmented-assignment shift count is below the "
 							  "target width"
-							: "cannot establish that shift count is below the left operand width"
+							: "cannot establish that shift count is below the left operand width",
+						{},
+						std::move(shift_smt.counterexample)
 					);
+				}
 			}
 			if (instruction.operation == VerificationOperation::Convert && !instruction.in_wrapping
 			    && Type(instruction.type)
@@ -10601,6 +11861,35 @@ namespace Rhenium
 				}
 				if (emit)
 				{
+					SmtFallbackOutcome conv_smt;
+					if (!proved && source && target
+					    && (source->kind == VerificationTypeKind::Integer
+					        || source->kind == VerificationTypeKind::Enum)
+					    && (target->kind == VerificationTypeKind::Integer
+					        || target->kind == VerificationTypeKind::Enum)
+					    && HasCompactDomain(*target))
+					{
+						const Int128 lo = TypeMinimum(*target);
+						const Int128 hi = TypeMaximum(*target);
+						conv_smt        = RunSmtFallback(
+                            VerificationObligationKind::ConversionPreservesValue,
+                            facts,
+                            [&](SmtQuery&                               q,
+                                const std::function<SmtExprId(TermId)>& tr_val,
+                                const std::function<SmtExprId(TermId)>&) -> SmtExprId
+                            {
+                                const SmtExprId s = tr_val(source_term);
+                                if (s == kInvalidSmtExpr)
+                                    return kInvalidSmtExpr;
+                                return q.Binary(
+                                    SmtExprKind::And,
+                                    q.Binary(SmtExprKind::Ge, s, q.IntConst(lo)),
+                                    q.Binary(SmtExprKind::Le, s, q.IntConst(hi))
+                                );
+                            }
+                        );
+					}
+					proved = proved || conv_smt.proved;
 					const std::string name = target && target->name
 					                         ? std::string(m_module.String(target->name))
 					                         : "destination type";
@@ -10610,7 +11899,8 @@ namespace Rhenium
 						proved,
 						"cannot establish that conversion to `" + name + "` preserves the value",
 						"ordinary conversions may not truncate or change signedness outside `wrapping "
-						"{ ... }`"
+						"{ ... }`",
+						std::move(conv_smt.counterexample)
 					);
 				}
 				if (proved && instruction.result)
@@ -10723,14 +12013,22 @@ namespace Rhenium
 						);
 				}
 				if (emit)
+				{
+					bool               idx_proved = proved;
+					SmtFallbackOutcome idx_smt;
+					if (!idx_proved && sequence_type)
+						idx_smt = TrySmtBoundsFallback(sequence, index, *sequence_type, facts);
+					idx_proved = idx_proved || idx_smt.proved;
 					Obligation(
 						VerificationObligationKind::IndexInBounds,
 						instruction.origin,
-						proved,
+						idx_proved,
 						"cannot establish that this index is in bounds",
 						"add a `requires` clause, a terminating branch, or a loop invariant that proves "
-						"the index is below `.len`"
+						"the index is below `.len`",
+						std::move(idx_smt.counterexample)
 					);
+				}
 				if (instruction.result)
 				{
 					const TermId result_term = m_terms.ForValue(function.id, instruction.result);
@@ -10886,6 +12184,12 @@ namespace Rhenium
 				const bool proved = start_le_end && end_le_len;
 				if (emit)
 				{
+					bool               sub_proved = proved;
+					SmtFallbackOutcome sub_smt;
+					if (!sub_proved && sequence_type)
+						sub_smt =
+							TrySmtSubSliceFallback(sequence, start, end, *sequence_type, facts);
+					sub_proved = sub_proved || sub_smt.proved;
 					const char* detail =
 						!start_le_end
 							? "add a `requires` clause, branch, or invariant proving `start <= end`"
@@ -10893,9 +12197,10 @@ namespace Rhenium
 					Obligation(
 						VerificationObligationKind::SubSliceInBounds,
 						instruction.origin,
-						proved,
+						sub_proved,
 						"cannot establish that this sub-slice range is in bounds",
-						detail
+						detail,
+						std::move(sub_smt.counterexample)
 					);
 				}
 				if (instruction.result)
@@ -12003,13 +13308,25 @@ namespace Rhenium
 			{
 				const TermId condition = OperandTerm(function, instruction, 0);
 				if (emit)
+				{
+					bool               assert_proved = ProveCondition(condition, facts);
+					SmtFallbackOutcome smt_out;
+					if (!assert_proved)
+						smt_out = TrySmtConditionFallback(
+							VerificationObligationKind::Assert,
+							condition,
+							facts
+						);
+					assert_proved = assert_proved || smt_out.proved;
 					Obligation(
 						VerificationObligationKind::Assert,
 						instruction.origin,
-						ProveCondition(condition, facts),
+						assert_proved,
 						"cannot establish `assert` condition",
-						"add a `requires` clause, branch, or preceding `assert`/invariant"
+						"add a `requires` clause, branch, or preceding `assert`/invariant",
+						std::move(smt_out.counterexample)
 					);
+				}
 				RefineTrue(condition, facts);
 			}
 			if (instruction.operation == VerificationOperation::EnsuresCheck
@@ -12017,14 +13334,26 @@ namespace Rhenium
 			{
 				const TermId condition = OperandTerm(function, instruction, 0);
 				if (emit)
+				{
+					bool               ensures_proved = ProveCondition(condition, facts);
+					SmtFallbackOutcome smt_out;
+					if (!ensures_proved)
+						smt_out = TrySmtConditionFallback(
+							VerificationObligationKind::EnsuresClause,
+							condition,
+							facts
+						);
+					ensures_proved = ensures_proved || smt_out.proved;
 					Obligation(
 						VerificationObligationKind::EnsuresClause,
 						instruction.origin,
-						ProveCondition(condition, facts),
+						ensures_proved,
 						"cannot establish `ensures` postcondition on this return path",
 						"postcondition declared at line "
-							+ std::to_string(Span(instruction.origin).begin.line)
+							+ std::to_string(Span(instruction.origin).begin.line),
+						std::move(smt_out.counterexample)
 					);
+				}
 			}
 			if (instruction.operation == VerificationOperation::TerminationCheck)
 			{
@@ -12032,33 +13361,76 @@ namespace Rhenium
 				{
 					const TermId   measure = OperandTerm(function, instruction, 0);
 					const Interval iv      = EvaluateTerm(measure, facts);
-					const bool     proved  = iv.known && iv.lower >= 0;
+					bool           proved  = iv.known && iv.lower >= 0;
 					if (emit)
+					{
+						SmtFallbackOutcome smt_out;
+						if (!proved)
+							smt_out = RunSmtFallback(
+								VerificationObligationKind::TerminationDecreases,
+								facts,
+								[&](SmtQuery&                               q,
+								    const std::function<SmtExprId(TermId)>& tr_val,
+								    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+								{
+									const SmtExprId m = tr_val(measure);
+									return m == kInvalidSmtExpr
+									         ? kInvalidSmtExpr
+									         : q.Binary(SmtExprKind::Ge, m, q.IntConst(0));
+								}
+							);
+						proved = proved || smt_out.proved;
 						Obligation(
 							VerificationObligationKind::TerminationDecreases,
 							instruction.origin,
 							proved,
 							"cannot establish that `decreases` measure is non-negative",
 							"use an unsigned measure or add a `requires` / `invariant` proving "
-							"measure >= 0"
+							"measure >= 0",
+							std::move(smt_out.counterexample)
 						);
+					}
 				}
 				else if (instruction.immediate == 1 && instruction.operand_count == 2)
 				{
 					const TermId   next_m  = OperandTerm(function, instruction, 0);
 					const TermId   old_m   = OperandTerm(function, instruction, 1);
 					const Interval next_iv = EvaluateTerm(next_m, facts);
-					const bool     proved  = next_iv.known && next_iv.lower >= 0
+					bool           proved  = next_iv.known && next_iv.lower >= 0
 					                  && ProveStrictLess(next_m, old_m, facts);
 					if (emit)
+					{
+						SmtFallbackOutcome smt_out;
+						if (!proved)
+							smt_out = RunSmtFallback(
+								VerificationObligationKind::TerminationDecreases,
+								facts,
+								[&](SmtQuery&                               q,
+								    const std::function<SmtExprId(TermId)>& tr_val,
+								    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+								{
+									const SmtExprId nm = tr_val(next_m);
+									const SmtExprId om = tr_val(old_m);
+									if (nm == kInvalidSmtExpr || om == kInvalidSmtExpr)
+										return kInvalidSmtExpr;
+									return q.Binary(
+										SmtExprKind::And,
+										q.Binary(SmtExprKind::Ge, nm, q.IntConst(0)),
+										q.Binary(SmtExprKind::Lt, nm, om)
+									);
+								}
+							);
+						proved = proved || smt_out.proved;
 						Obligation(
 							VerificationObligationKind::TerminationDecreases,
 							instruction.origin,
 							proved,
 							"cannot establish that `decreases` measure strictly decreases",
 							"ensure the termination measure is >= 0 and strictly smaller on every "
-							"iteration or recursive call"
+							"iteration or recursive call",
+							std::move(smt_out.counterexample)
 						);
+					}
 				}
 			}
 			if (instruction.operation == VerificationOperation::LoopInvariant
@@ -12078,11 +13450,22 @@ namespace Rhenium
 					else if (instruction.invariant_role
 					         == VerificationInvariantRole::ContinueEdge)
 						message = "cannot establish loop invariant on `continue` edge";
+					bool               inv_proved = ProveCondition(condition, facts);
+					SmtFallbackOutcome smt_out;
+					if (!inv_proved)
+						smt_out = TrySmtConditionFallback(
+							VerificationObligationKind::LoopInvariant,
+							condition,
+							facts
+						);
+					inv_proved = inv_proved || smt_out.proved;
 					Obligation(
 						VerificationObligationKind::LoopInvariant,
 						instruction.origin,
-						ProveCondition(condition, facts),
-						message
+						inv_proved,
+						message,
+						{},
+						std::move(smt_out.counterexample)
 					);
 				}
 			}
@@ -12100,12 +13483,22 @@ namespace Rhenium
 					const std::string struct_name =
 						instruction.member ? std::string(m_module.String(instruction.member))
 						                   : std::string("<struct>");
+					bool               inv_proved = ProveCondition(condition, facts);
+					SmtFallbackOutcome smt_out;
+					if (!inv_proved)
+						smt_out = TrySmtConditionFallback(
+							VerificationObligationKind::StructInvariant,
+							condition,
+							facts
+						);
+					inv_proved = inv_proved || smt_out.proved;
 					Obligation(
 						VerificationObligationKind::StructInvariant,
 						instruction.origin,
-						ProveCondition(condition, facts),
+						inv_proved,
 						"cannot establish struct invariant for `" + struct_name + "`",
-						"struct invariant declared at line " + std::to_string(instruction.immediate)
+						"struct invariant declared at line " + std::to_string(instruction.immediate),
+						std::move(smt_out.counterexample)
 					);
 				}
 				return;
@@ -12756,9 +14149,39 @@ namespace Rhenium
 		}
 	}  // namespace
 
+	const char* VerificationObligationKindName(VerificationObligationKind kind)
+	{
+		switch (kind)
+		{
+			case VerificationObligationKind::ArithmeticFits: return "arithmetic_fits";
+			case VerificationObligationKind::DivisorNonzero: return "divisor_nonzero";
+			case VerificationObligationKind::SignedDivisionFits: return "signed_division_fits";
+			case VerificationObligationKind::ShiftCountInRange: return "shift_count_in_range";
+			case VerificationObligationKind::ConversionPreservesValue:
+				return "conversion_preserves_value";
+			case VerificationObligationKind::ConversionProducesValidEnum:
+				return "conversion_produces_valid_enum";
+			case VerificationObligationKind::IndexInBounds: return "index_in_bounds";
+			case VerificationObligationKind::SubSliceInBounds: return "sub_slice_in_bounds";
+			case VerificationObligationKind::RawPointerSafety: return "raw_pointer_safety";
+			case VerificationObligationKind::RequiresClause: return "requires_clause";
+			case VerificationObligationKind::EnsuresClause: return "ensures_clause";
+			case VerificationObligationKind::Assert: return "assert";
+			case VerificationObligationKind::TerminationDecreases: return "termination_decreases";
+			case VerificationObligationKind::LoopInvariant: return "loop_invariant";
+			case VerificationObligationKind::StructInvariant: return "struct_invariant";
+			case VerificationObligationKind::PossibleCondition: return "possible_condition";
+			case VerificationObligationKind::NonredundantRequires: return "nonredundant_requires";
+			case VerificationObligationKind::AutomaticExtentFits: return "automatic_extent_fits";
+			case VerificationObligationKind::AutomaticAllocationFits:
+				return "automatic_allocation_fits";
+		}
+		return "unknown";
+	}
+
 	VerificationProofResult ProveVerificationIR(
 		const VerificationModule& module,
-		unsigned                  max_threads
+		const ProofOptions&       options
 	)
 	{
 		const std::vector<VerificationIRIssue> issues = VerifyVerificationIR(module);
@@ -12781,6 +14204,12 @@ namespace Rhenium
 			return result;
 		}
 
+		ProofCache  local_cache;
+		ProofCache* active_cache = options.shared_cache ? options.shared_cache : &local_cache;
+		const bool  persist_disk = !options.shared_cache && !options.cache_path.empty();
+		if (persist_disk)
+			local_cache.LoadFromFile(options.cache_path);
+
 		std::vector<std::size_t> work;
 		work.reserve(module.functions.size());
 		for (std::size_t idx = 0; idx < module.functions.size(); ++idx)
@@ -12788,10 +14217,10 @@ namespace Rhenium
 				work.push_back(idx);
 
 		std::size_t worker_count = 1;
-		if (work.size() >= 4 && max_threads != 1)
+		if (work.size() >= 4 && options.max_threads != 1)
 		{
-			if (max_threads > 1)
-				worker_count = std::min<std::size_t>(max_threads, work.size());
+			if (options.max_threads > 1)
+				worker_count = std::min<std::size_t>(options.max_threads, work.size());
 			else
 			{
 				const unsigned    hw  = std::thread::hardware_concurrency();
@@ -12800,13 +14229,18 @@ namespace Rhenium
 			}
 		}
 		if (worker_count <= 1)
-			return IRProver(module).Run();
+		{
+			VerificationProofResult single = IRProver(module, options, active_cache).Run();
+			if (persist_disk && local_cache.Dirty())
+				local_cache.SaveToFile(options.cache_path);
+			return single;
+		}
 
 		std::vector<VerificationProofResult> slot_results(work.size());
 		std::atomic<std::size_t>             next_slot{0};
 		auto worker_loop = [&]()
 		{
-			IRProver prover(module);
+			IRProver prover(module, options, active_cache);
 			prover.PrepareSpecSummaries();
 			for (;;)
 			{
@@ -12860,6 +14294,11 @@ namespace Rhenium
 				slot.statistics.fixed_point_budget_exhaustions;
 			merged.statistics.narrowing_rounds += slot.statistics.narrowing_rounds;
 			merged.statistics.region_range_updates += slot.statistics.region_range_updates;
+			merged.statistics.smt_queries += slot.statistics.smt_queries;
+			merged.statistics.smt_proved += slot.statistics.smt_proved;
+			merged.statistics.smt_counterexamples += slot.statistics.smt_counterexamples;
+			merged.statistics.smt_cache_hits += slot.statistics.smt_cache_hits;
+			merged.statistics.smt_unknowns += slot.statistics.smt_unknowns;
 			merged.statistics.terms_interned =
 				std::max(merged.statistics.terms_interned, slot.statistics.terms_interned);
 			merged.statistics.peak_fact_chunks =
@@ -12867,7 +14306,19 @@ namespace Rhenium
 			merged.statistics.fact_arena_pages =
 				std::max(merged.statistics.fact_arena_pages, slot.statistics.fact_arena_pages);
 		}
+		if (persist_disk && local_cache.Dirty())
+			local_cache.SaveToFile(options.cache_path);
 		merged.complete = merged.supported && merged.unresolved_count == 0;
 		return merged;
+	}
+
+	VerificationProofResult ProveVerificationIR(
+		const VerificationModule& module,
+		unsigned                  max_threads
+	)
+	{
+		ProofOptions options;
+		options.max_threads = max_threads;
+		return ProveVerificationIR(module, options);
 	}
 }  // namespace Rhenium

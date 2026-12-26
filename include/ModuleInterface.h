@@ -18,11 +18,21 @@ namespace Rhenium
 		std::uint64_t interface_hash = 0;
 	};
 
+	struct InterfaceMetadata
+	{
+		std::string              target_triple;
+		std::vector<std::string> link_libraries;
+		std::vector<std::string> link_objects;
+	};
+
 	struct LoadedModuleInterface
 	{
 		std::string                      module_name;
 		std::string                      alias;
 		std::string                      source_path;
+		std::string                      target_triple;
+		std::vector<std::string>         link_libraries;
+		std::vector<std::string>         link_objects;
 		std::uint64_t                    interface_hash = 0;
 		std::vector<InterfaceDependency> dependencies;
 		std::unique_ptr<Module>          module;
@@ -38,7 +48,8 @@ namespace Rhenium
 
 	InterfaceEmitResult SerializeModuleInterface(
 		const Module&                           module,
-		const std::vector<InterfaceDependency>& dependencies = {}
+		const std::vector<InterfaceDependency>& dependencies = {},
+		const InterfaceMetadata&                metadata     = {}
 	);
 
 	std::optional<LoadedModuleInterface> DeserializeModuleInterface(

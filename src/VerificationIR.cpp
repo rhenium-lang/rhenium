@@ -113,6 +113,7 @@ namespace Rhenium
 				case Type::Kind::Error: return VerificationTypeKind::Error;
 				case Type::Kind::UntypedInteger: return VerificationTypeKind::UntypedInteger;
 				case Type::Kind::UntypedFloat: return VerificationTypeKind::UntypedFloat;
+				case Type::Kind::Null: return VerificationTypeKind::Pointer;
 				case Type::Kind::Void: return VerificationTypeKind::Void;
 				case Type::Kind::Bool: return VerificationTypeKind::Bool;
 				case Type::Kind::Integer: return VerificationTypeKind::Integer;
@@ -200,6 +201,7 @@ namespace Rhenium
 				case VerificationOperation::IntegerConstant: return "integer.constant";
 				case VerificationOperation::FloatConstant: return "float.constant";
 				case VerificationOperation::BoolConstant: return "bool.constant";
+				case VerificationOperation::NullConstant: return "null.constant";
 				case VerificationOperation::ByteStringConstant: return "bytes.constant";
 				case VerificationOperation::StringConstant: return "string.constant";
 				case VerificationOperation::Load: return "load";
@@ -615,6 +617,8 @@ namespace Rhenium
 			OriginId                        m_function_origin;
 			std::uint32_t                   m_block_counter  = 0;
 			std::uint32_t                   m_wrapping_depth = 0;
+			std::uint32_t                   m_unsafe_depth   = 0;
+			std::vector<PlaceId>            m_address_taken_places;
 			std::uint32_t                   m_condition_depth = 0;
 			RegionId                       m_unknown_region;
 			FlatMap<const void*, SymbolId>                m_symbols;
@@ -1080,6 +1084,7 @@ namespace Rhenium
 			instruction.type          = type;
 			instruction.origin        = origin;
 			instruction.in_wrapping   = m_wrapping_depth != 0;
+			instruction.in_unsafe     = m_unsafe_depth != 0;
 			instruction.first_operand = static_cast<std::uint32_t>(m_function.operands.size());
 			instruction.operand_count = static_cast<std::uint32_t>(operand_count);
 			if (operand_count != 0)
@@ -3149,22 +3154,39 @@ namespace Rhenium
 				if (parameter.type.kind != Type::Kind::Slice
 				    && parameter.type.kind != Type::Kind::Pointer)
 					continue;
+				if (parameter.type.kind == Type::Kind::Pointer && !parameter.type.is_const
+				    && callee_modifies && argument.kind == Expr::Kind::Unary
+				    && argument.text == "&" && argument.first)
+				{
+					const PlaceId  addr_place  = PlaceForExpression(*argument.first, origin);
+					const RegionId addr_region = RegionForExpression(*argument.first, origin);
+					if (addr_place)
+						AddRecursivePlaceWriteEffects(instruction, addr_place, addr_region);
+				}
+				RegionId effective_region = region;
+				if (!effective_region && parameter.type.kind == Type::Kind::Pointer
+				    && argument.kind == Expr::Kind::Call && argument.first
+				    && argument.first->kind == Expr::Kind::Name
+				    && argument.first->text == "raw_ptr" && argument.arguments.size() == 1)
+				{
+					effective_region = RegionForExpression(*argument.arguments[0], origin);
+				}
 				if (parameter.type.is_const || !callee_modifies)
 					AddEffect(
 						instruction,
 						VerificationEffect{
 							VerificationEffectKind::ReadRegion,
 							place,
-							region ? region : UnknownRegion(origin),
+							effective_region ? effective_region : UnknownRegion(origin),
 						}
 					);
-				else if (region)
+				else if (effective_region)
 					AddEffect(
 						instruction,
 						VerificationEffect{
 							VerificationEffectKind::WriteRegion,
 							place,
-							region,
+							effective_region,
 						}
 					);
 				else
@@ -3229,6 +3251,14 @@ namespace Rhenium
 					if (fn_name == "round")
 						return EmitValue(
 							VerificationOperation::FloatingRound,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+					if (fn_name == "raw_ptr")
+						return EmitValue(
+							VerificationOperation::RawPointer,
 							TypeFor(expression),
 							origin,
 							arguments.data(),
@@ -3585,6 +3615,15 @@ namespace Rhenium
 						m_function.instructions[instruction.value].immediate = expression.bool_value ? 1 : 0;
 						return m_function.instructions[instruction.value].result;
 					}
+				case Expr::Kind::Null:
+					{
+						const InstructionId instruction = Emit(
+							VerificationOperation::NullConstant,
+							TypeFor(expression),
+							origin
+						);
+						return m_function.instructions[instruction.value].result;
+					}
 				case Expr::Kind::String:
 				case Expr::Kind::ByteString:
 					{
@@ -3660,6 +3699,17 @@ namespace Rhenium
 					}
 				case Expr::Kind::Unary:
 					{
+						if (expression.text == "&" && expression.first)
+						{
+							if (const PlaceId addr_place =
+							        PlaceForExpression(*expression.first, origin))
+								if (std::find(
+										m_address_taken_places.begin(),
+										m_address_taken_places.end(),
+										addr_place
+									) == m_address_taken_places.end())
+									m_address_taken_places.push_back(addr_place);
+						}
 						if (expression.text == "-" && expression.first
 						    && expression.first->kind == Expr::Kind::Integer)
 						{
@@ -4534,15 +4584,45 @@ namespace Rhenium
 							if (InRange(place, m_function.places.size()))
 								m_function.instructions[store.value].region =
 									m_function.places[place.value].region;
-							AddEffect(
-								store,
-								VerificationEffect{
-									simple_name ? VerificationEffectKind::WritePlace
-									            : VerificationEffectKind::WriteRegion,
-									place,
-									m_function.instructions[store.value].region,
-								}
-							);
+							if (simple_name)
+							{
+								AddEffect(
+									store,
+									VerificationEffect{
+										VerificationEffectKind::WritePlace,
+										place,
+										m_function.instructions[store.value].region,
+									}
+								);
+							}
+							else if (m_function.instructions[store.value].region)
+							{
+								AddEffect(
+									store,
+									VerificationEffect{
+										VerificationEffectKind::WriteRegion,
+										place,
+										m_function.instructions[store.value].region,
+									}
+								);
+							}
+							else
+							{
+								AddEffect(
+									store,
+									VerificationEffect{
+										VerificationEffectKind::UnknownWrite,
+										place,
+										UnknownRegion(origin),
+									}
+								);
+								for (PlaceId escaped: m_address_taken_places)
+									AddRecursivePlaceWriteEffects(
+										store,
+										escaped,
+										RegionId::Invalid()
+									);
+							}
 							if (simple_name && statement.condition->kind == Expr::Kind::Member)
 								EmitEnclosingStructInvariantChecks(*statement.condition, origin);
 							else if (!simple_name && statement.condition->kind == Expr::Kind::Member
@@ -5232,6 +5312,12 @@ namespace Rhenium
 					if (statement.then_branch)
 						LowerStatement(*statement.then_branch, origin);
 					--m_wrapping_depth;
+					break;
+				case Stmt::Kind::Unsafe:
+					++m_unsafe_depth;
+					if (statement.then_branch)
+						LowerStatement(*statement.then_branch, origin);
+					--m_unsafe_depth;
 					break;
 				case Stmt::Kind::Defer:
 					if (!m_defer_scopes.empty() && statement.then_branch)

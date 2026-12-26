@@ -466,7 +466,7 @@ void caller() {
 	TEST(RheniumVerificationProver, RejectsUnprovedCheckedOperations)
 	{
 		ProvedSource proved = Prove(R"rhn(
-u8 unsafe(u8 value, u8 divisor, u8 shift) {
+u8 unchecked_arith(u8 value, u8 divisor, u8 shift) {
     u8 sum = value + 1u8;
     u8 quotient = sum / divisor;
     return quotient << shift;
@@ -1334,7 +1334,7 @@ u8 many_calls(u8 value) {
 	TEST(RheniumVerificationProver, PreservesExactAugmentedAssignmentDiagnosticOrigins)
 	{
 		ProvedSource proved = Prove(R"rhn(
-void unsafe(u8 value, u8 divisor, u8 amount) {
+void unchecked_ops(u8 value, u8 divisor, u8 amount) {
     wrapping {
         value /= divisor;
         value %= divisor;

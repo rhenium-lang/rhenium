@@ -47,6 +47,7 @@ namespace Rhenium
 			{ "continue",  TokenKind::KwContinue},
 			{     "goto",      TokenKind::KwGoto},
 			{ "wrapping",  TokenKind::KwWrapping},
+			{   "unsafe",    TokenKind::KwUnsafe},
 			{    "match",     TokenKind::KwMatch},
 			{      "lut",       TokenKind::KwLut},
 			{  "default",   TokenKind::KwDefault},
@@ -54,6 +55,7 @@ namespace Rhenium
 			{  "alignof",   TokenKind::KwAlignof},
 			{     "true",      TokenKind::KwTrue},
 			{    "false",     TokenKind::KwFalse},
+			{     "null",      TokenKind::KwNull},
 		};
 
 		bool IsIdentifierStart(char value)
@@ -126,6 +128,7 @@ namespace Rhenium
 			case TokenKind::KwContinue: return "continue";
 			case TokenKind::KwGoto: return "goto";
 			case TokenKind::KwWrapping: return "wrapping";
+			case TokenKind::KwUnsafe: return "unsafe";
 			case TokenKind::KwMatch: return "match";
 			case TokenKind::KwLut: return "lut";
 			case TokenKind::KwDefault: return "default";
@@ -133,6 +136,7 @@ namespace Rhenium
 			case TokenKind::KwAlignof: return "alignof";
 			case TokenKind::KwTrue: return "true";
 			case TokenKind::KwFalse: return "false";
+			case TokenKind::KwNull: return "null";
 			case TokenKind::LeftParen: return "(";
 			case TokenKind::RightParen: return ")";
 			case TokenKind::LeftBrace: return "{";

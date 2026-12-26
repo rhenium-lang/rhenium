@@ -13,7 +13,7 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]    = {'R', 'H', 'I', '\0'};
-		constexpr std::uint32_t kFormatVer   = 1;
+		constexpr std::uint32_t kFormatVer   = 2;
 		constexpr std::size_t   kMaxDepth    = 128;
 		constexpr std::uint32_t kMaxVecItems = 65536;
 
@@ -434,11 +434,19 @@ namespace Rhenium
 
 	InterfaceEmitResult SerializeModuleInterface(
 		const Module&                           module,
-		const std::vector<InterfaceDependency>& dependencies
+		const std::vector<InterfaceDependency>& dependencies,
+		const InterfaceMetadata&                metadata
 	)
 	{
 		BinaryWriter payload;
 		payload.String(module.name);
+		payload.String(metadata.target_triple);
+		payload.U32(static_cast<std::uint32_t>(metadata.link_libraries.size()));
+		for (const std::string& lib: metadata.link_libraries)
+			payload.String(lib);
+		payload.U32(static_cast<std::uint32_t>(metadata.link_objects.size()));
+		for (const std::string& obj: metadata.link_objects)
+			payload.String(obj);
 
 		std::vector<InterfaceDependency> sorted_deps = dependencies;
 		std::sort(
@@ -484,6 +492,7 @@ namespace Rhenium
 						const StructDecl& s = *decl->structure;
 						payload.String(s.name);
 						payload.Bool(s.is_consume);
+						payload.Bool(s.is_opaque);
 						payload.Bool(s.is_must_use);
 						payload.U32(static_cast<std::uint32_t>(s.fields.size()));
 						for (const auto& f: s.fields)
@@ -537,6 +546,7 @@ namespace Rhenium
 						payload.Bool(f.is_must_use);
 						payload.Bool(f.is_inline);
 						payload.Bool(f.is_extern);
+						payload.Bool(f.is_unsafe);
 						payload.Bool(f.is_spec);
 						payload.Bool(f.is_lemma);
 						payload.Bool(f.has_modifies);
@@ -624,6 +634,25 @@ namespace Rhenium
 		loaded.module         = std::make_unique<Module>();
 		loaded.module_name    = reader.String();
 		loaded.module->name   = loaded.module_name;
+		loaded.target_triple  = reader.String();
+		const std::uint32_t lib_count = reader.U32();
+		if (lib_count > kMaxVecItems)
+		{
+			error_out = "excessive link library count in module interface";
+			return std::nullopt;
+		}
+		loaded.link_libraries.reserve(lib_count);
+		for (std::uint32_t i = 0; i < lib_count && reader.Ok(); ++i)
+			loaded.link_libraries.push_back(reader.String());
+		const std::uint32_t obj_count = reader.U32();
+		if (obj_count > kMaxVecItems)
+		{
+			error_out = "excessive link object count in module interface";
+			return std::nullopt;
+		}
+		loaded.link_objects.reserve(obj_count);
+		for (std::uint32_t i = 0; i < obj_count && reader.Ok(); ++i)
+			loaded.link_objects.push_back(reader.String());
 
 		const std::uint32_t dep_count = reader.U32();
 		if (dep_count > kMaxVecItems)
@@ -689,6 +718,7 @@ namespace Rhenium
 						s->is_pub      = true;
 						s->name        = reader.String();
 						s->is_consume  = reader.Bool();
+						s->is_opaque   = reader.Bool();
 						s->is_must_use = reader.Bool();
 						const std::uint32_t field_count = reader.U32();
 						if (field_count > kMaxVecItems)
@@ -778,6 +808,7 @@ namespace Rhenium
 						f->is_must_use    = reader.Bool();
 						f->is_inline      = reader.Bool();
 						f->is_extern      = reader.Bool();
+						f->is_unsafe      = reader.Bool();
 						f->is_spec        = reader.Bool();
 						f->is_lemma       = reader.Bool();
 						f->has_modifies   = reader.Bool();

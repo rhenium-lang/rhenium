@@ -217,15 +217,87 @@ namespace Rhenium
 			return slash == 0 ? "/" : path.substr(0, slash);
 		}
 
+		std::string HostDefaultTriple()
+		{
+#if defined(__aarch64__)
+			return "aarch64-unknown-linux-gnu";
+#elif defined(__x86_64__)
+			return "x86_64-unknown-linux-gnu";
+#else
+			return "unknown-unknown-linux-gnu";
+#endif
+		}
+
+		std::pair<std::string, std::string> NormalizeTripleArchOs(std::string_view triple)
+		{
+			auto split = [](std::string_view s)
+			{
+				std::vector<std::string> parts;
+				std::size_t              pos = 0;
+				while (pos <= s.size())
+				{
+					const std::size_t dash = s.find('-', pos);
+					parts.emplace_back(
+						dash == std::string_view::npos ? s.substr(pos) : s.substr(pos, dash - pos)
+					);
+					if (dash == std::string_view::npos)
+						break;
+					pos = dash + 1;
+				}
+				return parts;
+			};
+			const auto parts = split(triple);
+			std::string arch = parts.empty() ? "" : parts[0];
+			if (arch == "amd64")
+				arch = "x86_64";
+			else if (arch == "arm64")
+				arch = "aarch64";
+			std::string os;
+			for (std::size_t i = 1; i < parts.size(); ++i)
+			{
+				if (parts[i].find("linux") != std::string::npos)
+				{
+					os = "linux";
+					break;
+				}
+				if (parts[i].find("windows") != std::string::npos
+				    || parts[i].find("win32") != std::string::npos
+				    || parts[i].find("mingw") != std::string::npos)
+				{
+					os = "windows";
+					break;
+				}
+				if (parts[i].find("darwin") != std::string::npos
+				    || parts[i].find("macos") != std::string::npos)
+				{
+					os = "darwin";
+					break;
+				}
+			}
+			return {arch, os};
+		}
+
+		bool TargetsCompatible(std::string_view iface_triple, std::string_view active_triple)
+		{
+			if (iface_triple.empty())
+				return true;
+			const auto a = NormalizeTripleArchOs(iface_triple);
+			const auto b = NormalizeTripleArchOs(active_triple);
+			return !a.first.empty() && a.first == b.first && a.second == b.second;
+		}
+
 		std::vector<std::shared_ptr<LoadedModuleInterface>> LoadImportedInterfaces(
 			const Module&                   module,
 			const std::vector<std::string>& search_paths,
+			const std::string&              active_target_triple,
 			std::vector<Diagnostic>&        diagnostics
 		)
 		{
 			std::vector<std::shared_ptr<LoadedModuleInterface>> loaded_list;
 			if (module.imports.empty())
 				return loaded_list;
+			const std::string effective_target =
+				active_target_triple.empty() ? HostDefaultTriple() : active_target_triple;
 			std::unordered_map<std::string, std::uint64_t> seen_hashes;
 			for (const ImportDecl& imp: module.imports)
 			{
@@ -254,6 +326,18 @@ namespace Rhenium
 						"module interface `" + *path + "` declares module `" + iface->module_name
 							+ "`, expected `" + imp.module_name + "`",
 						{},
+					});
+					continue;
+				}
+				if (!TargetsCompatible(iface->target_triple, effective_target))
+				{
+					diagnostics.push_back(Diagnostic{
+						DiagnosticSeverity::Error,
+						DiagnosticPhase::Driver,
+						imp.module_span,
+						"target mismatch for imported module interface `" + *path + "`",
+						"interface was generated for `" + iface->target_triple
+							+ "`, but current compilation target is `" + effective_target + "`",
 					});
 					continue;
 				}
@@ -302,8 +386,12 @@ namespace Rhenium
 		std::vector<std::string> search_paths = options.module_paths;
 		if (const std::string input_dir = DirectoryOf(options.input_name); !input_dir.empty())
 			search_paths.push_back(input_dir);
-		auto loaded_interfaces =
-			LoadImportedInterfaces(*parsed.module, search_paths, result.diagnostics);
+		auto loaded_interfaces = LoadImportedInterfaces(
+			*parsed.module,
+			search_paths,
+			options.target_triple,
+			result.diagnostics
+		);
 		if (HasErrors(result.diagnostics))
 			return result;
 
@@ -365,18 +453,35 @@ namespace Rhenium
 		if (!HasErrors(result.diagnostics) && options.link && object_path && result.object_emitted)
 		{
 			std::vector<std::string> link_objects;
+			std::vector<std::string> link_libraries;
+			std::unordered_set<std::string> seen_libs;
 			link_objects.push_back(*object_path);
 			link_objects.insert(
 				link_objects.end(),
 				options.extra_link_inputs.begin(),
 				options.extra_link_inputs.end()
 			);
+			for (const auto& iface: loaded_interfaces)
+			{
+				const std::string iface_dir = DirectoryOf(iface->source_path);
+				for (const std::string& obj: iface->link_objects)
+				{
+					if (!obj.empty() && obj.front() != '/' && !iface_dir.empty())
+						link_objects.push_back(iface_dir + "/" + obj);
+					else
+						link_objects.push_back(obj);
+				}
+				for (const std::string& lib: iface->link_libraries)
+					if (seen_libs.insert(lib).second)
+						link_libraries.push_back(lib);
+			}
 			if (options.output_kind == LinkedOutputKind::StaticLibrary)
 				result.linked_output_emitted =
 					Archive(link_objects, options.output_path, result.diagnostics);
 			else
 				result.linked_output_emitted = Link(
 					link_objects,
+					link_libraries,
 					options.output_path,
 					generated.target_triple,
 					options.output_kind == LinkedOutputKind::SharedLibrary,
@@ -522,7 +627,10 @@ namespace Rhenium
 			rmdir(staging_dir.c_str());
 		};
 
-		std::string target_triple = options.target_triple;
+		std::vector<std::string>        collected_link_objects;
+		std::vector<std::string>        collected_link_libraries;
+		std::unordered_set<std::string> seen_link_libraries;
+		std::string                     target_triple = options.target_triple;
 		for (std::size_t step = 0; step < order.size(); ++step)
 		{
 			const Unit&    unit = units[order[step]];
@@ -563,6 +671,31 @@ namespace Rhenium
 				cleanup();
 				return result;
 			}
+			// Collect link metadata from external `.rhi` interfaces imported by this unit.
+			for (const std::string& dep_name: unit.imports)
+			{
+				if (module_to_unit.count(dep_name) != 0)
+					continue;
+				if (const auto rhi_path =
+				        ResolveModuleInterfacePath(dep_name, unit_opts.module_paths))
+				{
+					std::string err;
+					if (auto iface = ReadModuleInterfaceFile(*rhi_path, err))
+					{
+						const std::string iface_dir = DirectoryOf(iface->source_path);
+						for (const std::string& obj: iface->link_objects)
+						{
+							if (!obj.empty() && obj.front() != '/' && !iface_dir.empty())
+								collected_link_objects.push_back(iface_dir + "/" + obj);
+							else
+								collected_link_objects.push_back(obj);
+						}
+						for (const std::string& lib: iface->link_libraries)
+							if (seen_link_libraries.insert(lib).second)
+								collected_link_libraries.push_back(lib);
+					}
+				}
+			}
 		}
 
 		if (!options.check_only && options.link && !object_paths.empty())
@@ -573,12 +706,18 @@ namespace Rhenium
 				options.extra_link_inputs.begin(),
 				options.extra_link_inputs.end()
 			);
+			all_inputs.insert(
+				all_inputs.end(),
+				collected_link_objects.begin(),
+				collected_link_objects.end()
+			);
 			if (options.output_kind == LinkedOutputKind::StaticLibrary)
 				result.linked_output_emitted =
 					Archive(all_inputs, options.output_path, result.diagnostics);
 			else
 				result.linked_output_emitted = Link(
 					all_inputs,
+					collected_link_libraries,
 					options.output_path,
 					target_triple,
 					options.output_kind == LinkedOutputKind::SharedLibrary,
@@ -593,6 +732,7 @@ namespace Rhenium
 
 	bool Compiler::Link(
 		const std::vector<std::string>& object_paths,
+		const std::vector<std::string>& link_libraries,
 		const std::string&              output_path,
 		const std::string&              target_triple,
 		bool                            shared,
@@ -607,6 +747,8 @@ namespace Rhenium
 			arguments_storage.push_back("-shared");
 		for (const std::string& obj: object_paths)
 			arguments_storage.push_back(obj);
+		for (const std::string& lib: link_libraries)
+			arguments_storage.push_back("-l" + lib);
 		arguments_storage.push_back("-o");
 		arguments_storage.push_back(output_path);
 		return RunDriver(driver, std::move(arguments_storage), "linker", diagnostics);

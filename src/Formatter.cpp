@@ -58,13 +58,15 @@ namespace Rhenium
 				case TokenKind::KwContinue:
 				case TokenKind::KwGoto:
 				case TokenKind::KwWrapping:
+				case TokenKind::KwUnsafe:
 				case TokenKind::KwMatch:
 				case TokenKind::KwLut:
 				case TokenKind::KwDefault:
 				case TokenKind::KwSizeof:
 				case TokenKind::KwAlignof:
 				case TokenKind::KwTrue:
-				case TokenKind::KwFalse: return true;
+				case TokenKind::KwFalse:
+				case TokenKind::KwNull: return true;
 				default: return false;
 			}
 		}

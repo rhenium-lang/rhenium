@@ -51,10 +51,18 @@ namespace Rhenium
 
 		bool IsFloatTypeName(std::string_view name) { return FloatTypeWidth(name) != 0; }
 
+		bool IsCTypeAliasName(std::string_view name)
+		{
+			return name == "c_char" || name == "c_schar" || name == "c_uchar" || name == "c_short"
+			    || name == "c_ushort" || name == "c_int" || name == "c_uint" || name == "c_long"
+			    || name == "c_ulong" || name == "c_longlong" || name == "c_ulonglong"
+			    || name == "c_size_t" || name == "c_ssize_t" || name == "c_void";
+		}
+
 		bool IsBuiltinTypeName(const std::string& name)
 		{
-			return IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
-			    || name == "bool" || name == "void";
+			return IsIntegerTypeName(name) || IsFloatTypeName(name) || IsCTypeAliasName(name)
+			    || name == "float8" || name == "bool" || name == "void";
 		}
 
 		bool HasForeignEnumName(const Type& type, std::string& invalid_name)
@@ -290,6 +298,7 @@ namespace Rhenium
 						return TypeLayout{found->second.size, found->second.align};
 					}
 				case Type::Kind::Void:
+				case Type::Kind::Null:
 				case Type::Kind::Error:
 				case Type::Kind::UntypedInteger:
 				case Type::Kind::UntypedFloat:
@@ -806,6 +815,7 @@ namespace Rhenium
 				case Type::Kind::Error:
 				case Type::Kind::UntypedInteger:
 				case Type::Kind::UntypedFloat:
+				case Type::Kind::Null:
 				case Type::Kind::Void:
 				case Type::Kind::DynamicArray:
 				case Type::Kind::Slice:
@@ -831,6 +841,14 @@ namespace Rhenium
 		Type type;
 		type.kind = Kind::UntypedFloat;
 		type.name = "floating-point literal";
+		return type;
+	}
+
+	Type Type::Null()
+	{
+		Type type;
+		type.kind = Kind::Null;
+		type.name = "null";
 		return type;
 	}
 
@@ -944,6 +962,7 @@ namespace Rhenium
 			case Kind::Error: return "<error>";
 			case Kind::UntypedInteger: return "integer literal";
 			case Kind::UntypedFloat: return "floating-point literal";
+			case Kind::Null: return "null";
 			case Kind::Void: return "void";
 			case Kind::Bool: return "bool";
 			case Kind::Integer: return name;
@@ -976,6 +995,7 @@ namespace Rhenium
 			case Kind::Error: return true;
 			case Kind::UntypedInteger:
 			case Kind::UntypedFloat:
+			case Kind::Null:
 			case Kind::Void:
 			case Kind::Bool: return true;
 			case Kind::Integer: return bit_width == other.bit_width && is_signed == other.is_signed;
@@ -1018,6 +1038,7 @@ namespace Rhenium
 		m_current_import_alias.clear();
 		m_loop_depth       = 0;
 		m_wrapping_depth   = 0;
+		m_unsafe_depth     = 0;
 		m_contract_depth   = 0;
 
 		// Index available loaded interfaces by module name and verify cross-dependency hashes.
@@ -1196,14 +1217,30 @@ namespace Rhenium
 			return syntax.element ? Type::Pointer(ResolveType(*syntax.element), syntax.is_const)
 			                      : Type::Error();
 		}
-		if (syntax.name == "void")
+		if (syntax.name == "void" || syntax.name == "c_void")
 			return Type::Void();
 		if (syntax.name == "bool")
 			return Type::Bool();
-		if (syntax.name == "usize")
+		if (syntax.name == "usize" || syntax.name == "c_size_t")
 			return Type::Integer(64, false, "usize");
-		if (syntax.name == "isize")
+		if (syntax.name == "isize" || syntax.name == "c_ssize_t")
 			return Type::Integer(64, true, "isize");
+		if (syntax.name == "c_char" || syntax.name == "c_schar")
+			return Type::Integer(8, true, "i8");
+		if (syntax.name == "c_uchar")
+			return Type::Integer(8, false, "u8");
+		if (syntax.name == "c_short")
+			return Type::Integer(16, true, "i16");
+		if (syntax.name == "c_ushort")
+			return Type::Integer(16, false, "u16");
+		if (syntax.name == "c_int")
+			return Type::Integer(32, true, "i32");
+		if (syntax.name == "c_uint")
+			return Type::Integer(32, false, "u32");
+		if (syntax.name == "c_long" || syntax.name == "c_longlong")
+			return Type::Integer(64, true, "i64");
+		if (syntax.name == "c_ulong" || syntax.name == "c_ulonglong")
+			return Type::Integer(64, false, "u64");
 		if (const std::uint32_t width = FloatTypeWidth(syntax.name))
 			return Type::Float(width);
 		if (syntax.name == "float8")
@@ -1572,6 +1609,7 @@ namespace Rhenium
 			symbol.type           = Type::Structure(key);
 			symbol.has_invariants = !structure.invariants.empty();
 			symbol.is_consume     = structure.is_consume;
+			symbol.is_opaque      = structure.is_opaque;
 			symbol.is_pub         = structure.is_pub || is_imported;
 			symbol.is_must_use    = structure.is_must_use;
 			symbol.is_imported    = is_imported;
@@ -1677,6 +1715,8 @@ namespace Rhenium
 			if (found == m_model.structs.end())
 				continue;
 			StructSymbol& symbol = found->second;
+			if (structure.is_opaque)
+				continue;
 			if (structure.fields.empty())
 				AddError(
 					structure.span,
@@ -1801,7 +1841,8 @@ namespace Rhenium
 					if (type.kind == Type::Kind::Struct)
 					{
 						auto nested = m_model.structs.find(type.name);
-						if (nested == m_model.structs.end() || !self(self, type.name))
+						if (nested == m_model.structs.end() || nested->second.is_opaque
+						    || !self(self, type.name))
 							return false;
 						contains_invariant =
 							contains_invariant || nested->second.contains_invariants;
@@ -1827,6 +1868,11 @@ namespace Rhenium
 				if (s_it != m_model.structs.end())
 				{
 					StructSymbol& symbol = s_it->second;
+					if (symbol.is_opaque)
+					{
+						state[name] = 2;
+						return false;
+					}
 					contains_invariant   = symbol.has_invariants;
 					std::uint64_t offset    = 0;
 					std::uint64_t max_align = 1;
@@ -2078,7 +2124,19 @@ namespace Rhenium
 						"extern function cannot return a linear `consume` type",
 						"wrap foreign resources in a Rhenium helper returning a `consume struct`"
 					);
+				if (symbol.return_type.kind == Type::Kind::Struct)
+				{
+					const auto sit = m_model.structs.find(symbol.return_type.name);
+					if (sit != m_model.structs.end() && sit->second.is_opaque)
+						AddError(
+							function.return_type.span,
+							"opaque foreign struct `" + symbol.return_type.name
+								+ "` cannot be returned by value",
+							"return a pointer `" + symbol.return_type.name + "*` instead"
+						);
+				}
 				symbol.is_extern      = function.is_extern;
+				symbol.is_unsafe      = function.is_unsafe;
 				symbol.is_spec        = function.is_spec;
 				symbol.is_lemma       = function.is_lemma;
 				symbol.export_linkage = function.export_linkage;
@@ -2099,6 +2157,18 @@ namespace Rhenium
 					Type type = ResolveType(parameter.type);
 					if (type.kind == Type::Kind::Void)
 						AddError(parameter.span, "parameter type cannot be void");
+					if (type.kind == Type::Kind::Struct)
+					{
+						const auto sit = m_model.structs.find(type.name);
+						if (sit != m_model.structs.end() && sit->second.is_opaque)
+							AddError(
+								parameter.type.span,
+								"opaque foreign struct `" + type.name
+									+ "` cannot be passed by value",
+								"pass a pointer `" + type.name + "*` or `const " + type.name
+									+ "*` instead"
+							);
+					}
 					if (type.kind == Type::Kind::Array)
 						AddError(
 							parameter.span,
@@ -2283,7 +2353,7 @@ namespace Rhenium
 				if (function.export_linkage != ExportLinkage::None)
 					symbol.link_name = ForeignSymbolName(origin_module, symbol);
 				else if (symbol.is_pub && function.name != "main" && !function.is_spec
-				         && !function.is_lemma)
+				         && !function.is_lemma && !function.is_extern)
 					symbol.link_name = MangleModuleSymbol(origin_module, function.name);
 				else
 					symbol.link_name = function.name;
@@ -3508,6 +3578,7 @@ namespace Rhenium
 		PopScope();
 		m_current_function = nullptr;
 		m_wrapping_depth   = 0;
+		m_unsafe_depth     = 0;
 		m_contract_depth   = 0;
 		m_in_lemma         = false;
 	}
@@ -3618,6 +3689,14 @@ namespace Rhenium
 						);
 					if (type.kind == Type::Kind::Void)
 						AddError(statement.span, "local variable type cannot be void");
+					if (type.kind == Type::Kind::Struct && m_model.structs.count(type.name) != 0
+					    && m_model.structs.at(type.name).is_opaque)
+						AddError(
+							statement.span,
+							"opaque foreign struct `" + type.name
+								+ "` cannot be instantiated by value",
+							"hold a pointer `" + type.name + "*` instead"
+						);
 					if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
 					    && type.element && TypeContainsConsume(*type.element))
 						AddError(
@@ -4849,6 +4928,19 @@ namespace Rhenium
 					CheckStatement(*statement.then_branch);
 				--m_wrapping_depth;
 				break;
+			case Stmt::Kind::Unsafe:
+				if (m_contract_depth != 0 || m_in_lemma
+				    || (m_current_function && m_current_function->is_spec))
+					AddError(
+						statement.span,
+						"`unsafe` blocks are not allowed inside specifications, contracts, or "
+						"lemmas"
+					);
+				++m_unsafe_depth;
+				if (statement.then_branch)
+					CheckStatement(*statement.then_branch);
+				--m_unsafe_depth;
+				break;
 			case Stmt::Kind::Defer:
 				if (m_defer_depth > 0)
 				{
@@ -4981,6 +5073,10 @@ namespace Rhenium
 			case Expr::Kind::Bool:
 				result.type     = Type::Bool();
 				result.interval = Interval::Exact(expression.bool_value ? 1 : 0);
+				break;
+			case Expr::Kind::Null:
+				result.type = (expected && expected->kind == Type::Kind::Pointer) ? *expected
+				                                                                  : Type::Null();
 				break;
 			case Expr::Kind::ByteCharacter:
 				{
@@ -5311,6 +5407,18 @@ namespace Rhenium
 							AddError(expression.span, "dereference requires a pointer");
 							result.type = Type::Error();
 						}
+						else if (operand.type.element->kind == Type::Kind::Void
+						         || (operand.type.element->kind == Type::Kind::Struct
+						             && m_model.structs.count(operand.type.element->name) != 0
+						             && m_model.structs.at(operand.type.element->name).is_opaque))
+						{
+							AddError(
+								expression.span,
+								"cannot dereference pointer to opaque or void type `"
+									+ operand.type.element->ToString() + "`"
+							);
+							result.type = Type::Error();
+						}
 						else
 						{
 							result.type       = *operand.type.element;
@@ -5424,6 +5532,22 @@ namespace Rhenium
 						);
 					if (else_value.type.kind == Type::Kind::UntypedInteger
 					    && then_value.type.IsConcreteInteger())
+						MakeAssignable(
+							*expression.third,
+							else_value,
+							then_value.type,
+							"conditional branch"
+						);
+					if (then_value.type.kind == Type::Kind::Null
+					    && else_value.type.kind == Type::Kind::Pointer)
+						MakeAssignable(
+							*expression.second,
+							then_value,
+							else_value.type,
+							"conditional branch"
+						);
+					if (else_value.type.kind == Type::Kind::Null
+					    && then_value.type.kind == Type::Kind::Pointer)
 						MakeAssignable(
 							*expression.third,
 							else_value,
@@ -6081,8 +6205,51 @@ namespace Rhenium
 			result.type = name == "finite" ? Type::Bool() : arg.type.WithoutRefinement();
 			return result;
 		}
+		if (!qualified_import_call && name == "raw_ptr" && m_model.functions.count(name) == 0)
+		{
+			if (m_contract_depth != 0 || m_in_lemma
+			    || (m_current_function && m_current_function->is_spec))
+				AddError(
+					expression.span,
+					"`raw_ptr` cannot be used inside specifications, contracts, or lemmas"
+				);
+			else if (m_unsafe_depth == 0)
+				AddError(
+					expression.span,
+					"`raw_ptr` requires an `unsafe { ... }` block",
+					"wrap raw pointer extraction in an explicit `unsafe { ... }` block"
+				);
+			if (expression.arguments.size() != 1)
+			{
+				AddError(expression.span, "`raw_ptr` requires exactly one slice or array argument");
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo arg = CheckExpression(*expression.arguments[0]);
+			if (arg.type.IsError())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			if (!arg.type.IsSequence() || !arg.type.element)
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"`raw_ptr` requires a slice or array argument",
+					"got " + arg.type.ToString()
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const bool is_const =
+				arg.type.kind == Type::Kind::Slice ? arg.type.is_const
+				                                   : (!arg.is_mutable || arg.type.is_const);
+			result.type = Type::Pointer(arg.type.element->WithoutRefinement(), is_const);
+			return result;
+		}
 		if ((!qualified_import_call
-		     && (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
+		     && (IsIntegerTypeName(name) || IsFloatTypeName(name)
+		         || (IsCTypeAliasName(name) && name != "c_void") || name == "float8"
 		         || name == "bool"))
 		    || m_model.enums.count(name) != 0 || m_model.type_aliases.count(name) != 0)
 		{
@@ -6250,6 +6417,12 @@ namespace Rhenium
 		const FunctionSymbol& symbol       = function->second;
 		const bool            is_stmt_call = m_in_expression_stmt;
 		m_in_expression_stmt               = false;
+		if (symbol.is_unsafe && m_unsafe_depth == 0)
+			AddError(
+				expression.span,
+				"call to unsafe function `" + name + "` requires an `unsafe { ... }` block",
+				"wrap raw foreign or unsafe calls in an explicit `unsafe { ... }` block"
+			);
 		if (symbol.is_spec && m_contract_depth == 0 && !m_in_lemma)
 			AddError(
 				expression.span,
@@ -6669,6 +6842,12 @@ namespace Rhenium
 				MakeAssignable(*expression.second, right, default_type, "binary operand")
 				&& operands_valid;
 		}
+		if (left.type.kind == Type::Kind::Null && right.type.kind == Type::Kind::Pointer)
+			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
+			              && operands_valid;
+		if (right.type.kind == Type::Kind::Null && left.type.kind == Type::Kind::Pointer)
+			operands_valid = MakeAssignable(*expression.second, right, left.type, "binary operand")
+			              && operands_valid;
 		if (!operands_valid || left.type.IsError() || right.type.IsError())
 		{
 			result.type = Type::Error();
@@ -6694,6 +6873,44 @@ namespace Rhenium
 		}
 		if (IsComparison(expression.text))
 		{
+			if (left.type.kind == Type::Kind::Null && right.type.kind == Type::Kind::Null)
+			{
+				AddError(
+					expression.span,
+					"cannot compare two untyped `null` literals without a pointer type"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (left.type.kind == Type::Kind::Pointer || right.type.kind == Type::Kind::Pointer)
+			{
+				if (!equality_op)
+				{
+					AddError(
+						expression.span,
+						"ordered comparisons are not supported for raw pointers",
+						"only `==` and `!=` are allowed on pointers"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const bool same_pointee = left.type.kind == Type::Kind::Pointer
+				                       && right.type.kind == Type::Kind::Pointer
+				                       && left.type.element && right.type.element
+				                       && *left.type.element == *right.type.element;
+				if (!same_pointee)
+				{
+					AddError(
+						expression.span,
+						"pointer comparison operands must have compatible pointer types",
+						"left is " + left.type.ToString() + ", right is " + right.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = Type::Bool();
+				return result;
+			}
 			if (left.type.kind == Type::Kind::UntypedInteger
 			    && right.type.kind == Type::Kind::UntypedInteger)
 			{
@@ -7611,6 +7828,7 @@ namespace Rhenium
 			case Expr::Kind::Integer:
 			case Expr::Kind::Float:
 			case Expr::Kind::Bool:
+			case Expr::Kind::Null:
 			case Expr::Kind::ByteCharacter:
 			case Expr::Kind::ByteString:
 			case Expr::Kind::String:
@@ -7843,6 +8061,28 @@ namespace Rhenium
 			if (const ExpressionInfo* specialized_value = m_model.Get(&expression))
 				value = *specialized_value;
 			return specialized;
+		}
+		if (value.type.kind == Type::Kind::Null && target.kind == Type::Kind::Pointer)
+		{
+			value.type                       = target;
+			m_model.expressions[&expression] = value;
+			return true;
+		}
+		if (target.kind == Type::Kind::Pointer && value.type.kind == Type::Kind::Pointer
+		    && target.element && value.type.element && *target.element == *value.type.element)
+		{
+			if (target.is_const && !value.type.is_const)
+				return true;
+			if (!target.is_const && value.type.is_const)
+			{
+				AddError(
+					expression.span,
+					"cannot convert read-only pointer to mutable pointer",
+					"source is `" + value.type.ToString() + "`, while destination requires `"
+						+ target.ToString() + "`"
+				);
+				return false;
+			}
 		}
 		if (value.type.kind == Type::Kind::UntypedFloat && target.IsConcreteFloat())
 		{

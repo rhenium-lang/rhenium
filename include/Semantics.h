@@ -25,6 +25,7 @@ namespace Rhenium
 			Error,
 			UntypedInteger,
 			UntypedFloat,
+			Null,
 			Void,
 			Bool,
 			Integer,
@@ -57,6 +58,7 @@ namespace Rhenium
 		static Type Error();
 		static Type UntypedInteger();
 		static Type UntypedFloat();
+		static Type Null();
 		static Type Void();
 		static Type Bool();
 		static Type Integer(std::uint32_t width, bool is_signed, std::string name = {});
@@ -143,6 +145,7 @@ namespace Rhenium
 		bool                         is_must_use     = false;
 		bool                         is_imported     = false;
 		bool                         is_extern       = false;
+		bool                         is_unsafe       = false;
 		bool                         is_spec         = false;
 		bool                         is_lemma        = false;
 		ExportLinkage                export_linkage  = ExportLinkage::None;
@@ -203,6 +206,7 @@ namespace Rhenium
 		bool                                          has_invariants      = false;
 		bool                                          contains_invariants = false;
 		bool                                          is_consume          = false;
+		bool                                          is_opaque           = false;
 		bool                                          is_pub              = false;
 		bool                                          is_must_use         = false;
 		bool                                          is_imported         = false;
@@ -465,6 +469,7 @@ namespace Rhenium
 		std::string                                            m_current_import_alias;
 		std::uint32_t                                          m_loop_depth       = 0;
 		std::uint32_t                                          m_wrapping_depth   = 0;
+		std::uint32_t                                          m_unsafe_depth     = 0;
 		std::uint32_t                                          m_contract_depth   = 0;
 		std::uint32_t                                          m_ensures_depth    = 0;
 		std::uint32_t                                          m_assert_depth     = 0;

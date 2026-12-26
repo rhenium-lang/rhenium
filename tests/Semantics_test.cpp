@@ -1591,7 +1591,7 @@ requires k < u32.max - 1
 )rhn");
 		EXPECT_FALSE(HasErrors(bounded.semantics.diagnostics));
 
-		CheckedSource unbounded = Check(R"rhn(void unsafe() {
+		CheckedSource unbounded = Check(R"rhn(void unchecked_loop() {
     for (u8 index = 0u8; true; index += 1u8) {
         continue;
     }
@@ -1623,7 +1623,7 @@ requires limit < u32.max
 
 	TEST(RheniumSemantics, DoesNotPreserveUpperBoundAcrossAnIncreasingLoopWrite)
 	{
-		CheckedSource checked = Check(R"rhn(void unsafe(u32 limit, u32 start)
+		CheckedSource checked = Check(R"rhn(void unchecked_loop(u32 limit, u32 start)
 requires start <= limit
 requires limit < u32.max
 {

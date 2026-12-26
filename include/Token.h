@@ -54,6 +54,7 @@ namespace Rhenium
 		KwContinue,
 		KwGoto,
 		KwWrapping,
+		KwUnsafe,
 		KwMatch,
 		KwLut,
 		KwDefault,
@@ -61,6 +62,7 @@ namespace Rhenium
 		KwAlignof,
 		KwTrue,
 		KwFalse,
+		KwNull,
 
 		LeftParen,
 		RightParen,

@@ -1896,6 +1896,7 @@ namespace Rhenium
 						term.left      = operand(0);
 						break;
 					case VerificationOperation::RawPointer:
+					case VerificationOperation::NullConstant:
 						term.operation = TermOperation::Opaque;
 						term.value     = value.value;
 						break;
@@ -10269,7 +10270,8 @@ namespace Rhenium
 				     effect_index < instruction.first_effect + instruction.effect_count;
 				     ++effect_index)
 					if (function.effects[effect_index].kind
-					    == VerificationEffectKind::UnknownWrite)
+					        == VerificationEffectKind::UnknownWrite
+					    && !instruction.in_unsafe)
 						m_result.supported = false;
 				return;
 			}
@@ -10623,7 +10625,8 @@ namespace Rhenium
 					facts.element_facts.clear();
 					facts.forall_facts.clear();
 					facts.disjunctions.clear();
-					m_result.supported = false;
+					if (!instruction.in_unsafe)
+						m_result.supported = false;
 				}
 			}
 			if (callee.has_explicit_ensures)
@@ -13147,19 +13150,24 @@ namespace Rhenium
 						);
 				}
 			}
-			if (instruction.operation == VerificationOperation::RawPointer && emit)
+			if (instruction.operation == VerificationOperation::RawPointer && !instruction.in_unsafe
+			    && emit)
 				Obligation(
 					VerificationObligationKind::RawPointerSafety,
 					instruction.origin,
 					false,
-					"raw pointer operation is outside the proved safe subset",
-					"raw pointer provenance and lifetime proofs are not implemented yet"
+					"raw pointer operation requires an `unsafe { ... }` block",
+					"wrap raw pointer dereference, address-of, or `raw_ptr` in an explicit "
+					"`unsafe { ... }` block"
 				);
 			if (instruction.operation == VerificationOperation::Index)
 			{
 				const TermId sequence = CanonicalAlias(OperandTerm(function, instruction, 0), facts);
 				const TermId index    = CanonicalAlias(OperandTerm(function, instruction, 1), facts);
 				const VerificationType* sequence_type = Type(sequence);
+				if (instruction.in_unsafe && sequence_type
+				    && sequence_type->kind == VerificationTypeKind::Pointer)
+					return;
 				const Interval index_value = EvaluateTerm(index, facts);
 				const Term* index_term = m_terms.Get(index);
 				const bool proved = sequence_type
@@ -13726,6 +13734,31 @@ namespace Rhenium
 							ff = facts.forall_facts.erase(ff);
 						else
 							++ff;
+					}
+				}
+			}
+			if (instruction.operation == VerificationOperation::Store && !instruction.place)
+			{
+				for (std::uint32_t effect_index = instruction.first_effect;
+				     effect_index < instruction.first_effect + instruction.effect_count;
+				     ++effect_index)
+				{
+					const VerificationEffect& effect = function.effects[effect_index];
+					if (effect.kind == VerificationEffectKind::WritePlace && effect.place)
+					{
+						const TermId target = m_terms.Place(function.id, effect.place);
+						ReparentAliases(facts, target);
+						ForgetPlace(facts, m_terms.BeginDependencyQuery(function.id, effect.place));
+					}
+					else if (effect.kind == VerificationEffectKind::UnknownWrite)
+					{
+						for (TermId region: facts.region_intervals.Keys())
+							facts.region_intervals.Erase(region);
+						facts.element_facts.clear();
+						facts.forall_facts.clear();
+						facts.disjunctions.clear();
+						if (!instruction.in_unsafe)
+							m_result.supported = false;
 					}
 				}
 			}

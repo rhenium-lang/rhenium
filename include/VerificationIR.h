@@ -198,6 +198,7 @@ namespace Rhenium
 		IntegerConstant,
 		FloatConstant,
 		BoolConstant,
+		NullConstant,
 		ByteStringConstant,
 		StringConstant,
 		Load,
@@ -322,6 +323,7 @@ namespace Rhenium
 		std::uint64_t          immediate       = 0;
 		VerificationInvariantRole invariant_role = VerificationInvariantRole::None;
 		bool                   in_wrapping            = false;
+		bool                   in_unsafe              = false;
 		bool                   is_augmented_assignment = false;
 		bool                   immediate_negative     = false;
 	};

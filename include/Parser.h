@@ -45,6 +45,7 @@ namespace Rhenium
 		std::unique_ptr<Decl> ParseEnumDeclaration(bool is_pub, bool is_must_use);
 		std::unique_ptr<Decl> ParseStructDeclaration(
 			bool       is_consume,
+			bool       is_opaque,
 			bool       is_pub,
 			bool       is_must_use,
 			SourceSpan begin
@@ -67,6 +68,7 @@ namespace Rhenium
 			bool          is_must_use,
 			bool          is_inline,
 			bool          is_extern,
+			bool          is_unsafe,
 			bool          is_spec,
 			bool          is_lemma,
 			SourceSpan    begin,
@@ -90,6 +92,7 @@ namespace Rhenium
 		std::unique_ptr<Stmt> ParseReturnStatement();
 		std::unique_ptr<Stmt> ParseGotoStatement();
 		std::unique_ptr<Stmt> ParseWrappingStatement();
+		std::unique_ptr<Stmt> ParseUnsafeStatement();
 		std::unique_ptr<Stmt> ParseDeferStatement();
 		std::unique_ptr<Stmt> ParseAssertStatement();
 		std::unique_ptr<Stmt> ParseExpressionOrAssignmentStatement();

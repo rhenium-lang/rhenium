@@ -425,6 +425,7 @@ namespace Rhenium
 					case Type::Kind::Slice: return SliceStructType();
 					case Type::Kind::DynamicArray:
 					case Type::Kind::Pointer:
+					case Type::Kind::Null:
 						return LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
 					case Type::Kind::UntypedInteger:
 						return LLVM().LLVMInt64TypeInContext(m_context.get());
@@ -509,6 +510,8 @@ namespace Rhenium
 				}
 				for (const auto& [name, symbol]: m_semantics.structs)
 				{
+					if (symbol.is_opaque)
+						continue;
 					std::vector<LLVMTypeRef> field_types;
 					field_types.reserve(symbol.fields.size());
 					for (const StructFieldSymbol& field: symbol.fields)
@@ -1128,6 +1131,8 @@ namespace Rhenium
 				if (expression.kind == Expr::Kind::Bool)
 					return LLVM()
 					    .LLVMConstInt(LowerType(expected), expression.bool_value ? 1 : 0, false);
+				if (expression.kind == Expr::Kind::Null)
+					return LLVM().LLVMConstNull(LowerType(expected));
 				if (expression.kind == Expr::Kind::ByteCharacter)
 				{
 					const std::vector<std::uint8_t> bytes =
@@ -2606,6 +2611,10 @@ namespace Rhenium
 							EmitStatement(*statement.then_branch);
 						--m_wrapping_depth;
 						break;
+					case Stmt::Kind::Unsafe:
+						if (statement.then_branch)
+							EmitStatement(*statement.then_branch);
+						break;
 					case Stmt::Kind::Defer:
 						if (!m_scopes.empty() && statement.then_branch)
 							m_scopes.back().cleanups.push_back(
@@ -3099,6 +3108,11 @@ namespace Rhenium
 							LLVM().LLVMInt1TypeInContext(m_context.get()),
 							expression.bool_value ? 1 : 0,
 							false
+						);
+						break;
+					case Expr::Kind::Null:
+						result.value = LLVM().LLVMConstNull(
+							LLVM().LLVMPointerTypeInContext(m_context.get(), 0)
 						);
 						break;
 					case Expr::Kind::ByteCharacter:
@@ -4031,6 +4045,11 @@ namespace Rhenium
                             1,
                             name.c_str()
                         );
+						return result;
+					}
+					if (name == "raw_ptr")
+					{
+						result.value = SequencePointer(source);
 						return result;
 					}
 					if (!type.IsConcreteFloat() && !type.IsConcreteInteger()

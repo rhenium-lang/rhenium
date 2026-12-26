@@ -45,6 +45,7 @@ namespace Rhenium
 			Integer,
 			Float,
 			Bool,
+			Null,
 			String,
 			ByteString,
 			ByteCharacter,
@@ -120,6 +121,7 @@ namespace Rhenium
 			Goto,
 			Label,
 			Wrapping,
+			Unsafe,
 			Defer,
 			Assert,
 		};
@@ -189,6 +191,7 @@ namespace Rhenium
 		bool                               is_must_use    = false;
 		bool                               is_inline      = false;
 		bool                               is_extern      = false;
+		bool                               is_unsafe      = false;
 		bool                               is_spec        = false;
 		bool                               is_lemma       = false;
 	};
@@ -229,6 +232,7 @@ namespace Rhenium
 		std::vector<StructField>           fields;
 		std::vector<std::unique_ptr<Expr>> invariants;
 		bool                               is_consume  = false;
+		bool                               is_opaque   = false;
 		bool                               is_pub      = false;
 		bool                               is_must_use = false;
 	};

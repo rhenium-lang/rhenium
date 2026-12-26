@@ -61,6 +61,7 @@ namespace Rhenium
 	private:
 		bool Link(
 			const std::vector<std::string>& object_paths,
+			const std::vector<std::string>& link_libraries,
 			const std::string&              output_path,
 			const std::string&              target_triple,
 			bool                            shared,

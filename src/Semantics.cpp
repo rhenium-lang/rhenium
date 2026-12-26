@@ -5666,64 +5666,99 @@ namespace Rhenium
 			case Expr::Kind::Member: result = CheckMember(expression, expected); break;
 			case Expr::Kind::Index:
 				{
-					if (expression.first && expression.first->kind == Expr::Kind::Member
-					    && expression.first->text == "bits")
-					{
-						ExpressionInfo base = CheckExpression(*expression.first->first);
-						if (!base.type.IsConcreteInteger() || !expression.second
-						    || expression.second->kind != Expr::Kind::Range)
-						{
-							AddError(
-								expression.span,
-								"bit extraction requires `integer.bits[begin..end]`"
-							);
-							result.type = Type::Error();
-							break;
-						}
-						ExpressionInfo range_begin = CheckExpression(*expression.second->first);
-						ExpressionInfo range_end   = CheckExpression(*expression.second->second);
-						const Type     usize_type  = Type::Integer(64, false, "usize");
-						if (range_begin.type.kind == Type::Kind::UntypedInteger)
-							MakeAssignable(
-								*expression.second->first,
-								range_begin,
-								usize_type,
-								"bit extraction lower bound"
-							);
-						if (range_end.type.kind == Type::Kind::UntypedInteger)
-							MakeAssignable(
-								*expression.second->second,
-								range_end,
-								usize_type,
-								"bit extraction upper bound"
-							);
-						if (range_begin.type.IsError() || range_end.type.IsError())
-						{
-							result.type = Type::Error();
-							break;
-						}
-						if (!range_begin.interval.known || !range_end.interval.known
-						    || range_begin.interval.lower >= range_end.interval.lower
-						    || range_end.interval.lower > base.type.bit_width)
-						{
-							AddError(
-								expression.second->span,
-								"bit extraction bounds must be constant and within the source width"
-							);
-							result.type = Type::Error();
-							break;
-						}
-						const std::uint32_t width = static_cast<std::uint32_t>(
-							range_end.interval.lower - range_begin.interval.lower
-						);
-						result.type = Type::Integer(width, false, "u" + std::to_string(width));
-						if (width <= 64)
-							result.interval = Interval{true, 0, UnsignedMaximum(width)};
-						break;
-					}
 					const bool     was_plain_target = m_in_plain_assign_target;
 					m_in_plain_assign_target        = false;
-					ExpressionInfo sequence         = CheckExpression(*expression.first);
+					ExpressionInfo sequence;
+					bool           have_sequence = false;
+					if (expression.first && expression.first->kind == Expr::Kind::Member
+					    && expression.first->text == "bits" && expression.first->first)
+					{
+						ExpressionInfo base = CheckExpression(*expression.first->first);
+						if (base.type.kind == Type::Kind::Struct)
+						{
+							const auto found = m_model.structs.find(base.type.name);
+							if (found != m_model.structs.end())
+							{
+								const auto field_it =
+									found->second.field_indices.find(expression.first->text);
+								if (field_it != found->second.field_indices.end())
+								{
+									const StructFieldSymbol& field =
+										found->second.fields[field_it->second];
+									sequence.type       = field.type;
+									sequence.is_lvalue  = base.is_lvalue;
+									sequence.is_mutable = base.is_lvalue && base.is_mutable
+									                   && !field.is_const;
+									m_model.expressions[expression.first.get()] = sequence;
+									have_sequence                               = true;
+								}
+							}
+							if (!have_sequence)
+							{
+								AddError(
+									expression.first->span,
+									"struct `" + base.type.name + "` has no field `bits`"
+								);
+								result.type = Type::Error();
+								break;
+							}
+						}
+						else
+						{
+							if (!base.type.IsConcreteInteger() || !expression.second
+							    || expression.second->kind != Expr::Kind::Range)
+							{
+								AddError(
+									expression.span,
+									"bit extraction requires `integer.bits[begin..end]`"
+								);
+								result.type = Type::Error();
+								break;
+							}
+							ExpressionInfo range_begin = CheckExpression(*expression.second->first);
+							ExpressionInfo range_end   = CheckExpression(*expression.second->second);
+							const Type     usize_type  = Type::Integer(64, false, "usize");
+							if (range_begin.type.kind == Type::Kind::UntypedInteger)
+								MakeAssignable(
+									*expression.second->first,
+									range_begin,
+									usize_type,
+									"bit extraction lower bound"
+								);
+							if (range_end.type.kind == Type::Kind::UntypedInteger)
+								MakeAssignable(
+									*expression.second->second,
+									range_end,
+									usize_type,
+									"bit extraction upper bound"
+								);
+							if (range_begin.type.IsError() || range_end.type.IsError())
+							{
+								result.type = Type::Error();
+								break;
+							}
+							if (!range_begin.interval.known || !range_end.interval.known
+							    || range_begin.interval.lower >= range_end.interval.lower
+							    || range_end.interval.lower > base.type.bit_width)
+							{
+								AddError(
+									expression.second->span,
+									"bit extraction bounds must be constant and within the source width"
+								);
+								result.type = Type::Error();
+								break;
+							}
+							const std::uint32_t width = static_cast<std::uint32_t>(
+								range_end.interval.lower - range_begin.interval.lower
+							);
+							result.type = Type::Integer(width, false, "u" + std::to_string(width));
+							if (width <= 64)
+								result.interval = Interval{true, 0, UnsignedMaximum(width)};
+							break;
+						}
+					}
+					if (!have_sequence)
+						sequence = CheckExpression(*expression.first);
 					if (expression.second && expression.second->kind == Expr::Kind::Range)
 					{
 						if (expression.second->text != "..")

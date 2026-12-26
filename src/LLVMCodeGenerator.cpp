@@ -1025,7 +1025,7 @@ namespace Rhenium
 							{
 								const ExpressionInfo* source_info =
 									m_semantics.Get(expression.first->first.get());
-								if (!source_info)
+								if (!source_info || !source_info->type.IsConcreteInteger())
 									return std::nullopt;
 								auto source = EvaluateConstantBits(
 									*expression.first->first,
@@ -3236,8 +3236,13 @@ namespace Rhenium
 					case Expr::Kind::Index:
 						{
 							if (expression.first->kind == Expr::Kind::Member
-							    && expression.first->text == "bits")
-								return EmitBits(expression, result.type);
+							    && expression.first->text == "bits" && expression.first->first)
+							{
+								const ExpressionInfo* bits_base =
+									m_semantics.Get(expression.first->first.get());
+								if (bits_base && bits_base->type.IsConcreteInteger())
+									return EmitBits(expression, result.type);
+							}
 							if (expression.second && expression.second->kind == Expr::Kind::Range
 							    && expression.second->first && expression.second->second)
 							{
@@ -3493,13 +3498,17 @@ namespace Rhenium
 						return result;
 					}
 				}
-				if (expression.text == "len")
+				const ExpressionInfo* member_base_info =
+					expression.first ? m_semantics.Get(expression.first.get()) : nullptr;
+				if (expression.text == "len" && member_base_info
+				    && member_base_info->type.IsSequence())
 				{
 					Value sequence = EmitExpression(*expression.first);
 					result.value   = SequenceLength(sequence);
 					return result;
 				}
-				if (expression.text == "bits")
+				if (expression.text == "bits" && member_base_info
+				    && member_base_info->type.IsConcreteInteger())
 					return EmitExpression(*expression.first);
 				if (expression.first)
 				{

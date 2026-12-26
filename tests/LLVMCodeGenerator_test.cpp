@@ -769,4 +769,38 @@ requires n <= 4096
 		// Fallible allocation must emit zero references to `@abort`!
 		EXPECT_EQ(generated.llvm_ir.find("@abort"), std::string::npos) << generated.llvm_ir;
 	}
+
+	TEST(RheniumLLVMCodeGenerator, LowersStructFieldsNamedBitsAndLen)
+	{
+		const std::string source = R"rhn(
+struct BitBuf {
+    u32 bits;
+    usize len;
+    u8[4] bytes;
+};
+
+struct ArrayBits {
+    u8[4] bits;
+};
+
+export c u32 read_struct_bits_and_len(u32 x)
+requires x <= 32
+{
+    BitBuf b = { .bits = x, .len = 4, .bytes = { 1, 2, 3, 4 } };
+    ArrayBits a = { .bits = { 10, 20, 30, 40 } };
+    const u32 low = u32(x.bits[0..4]);
+    return b.bits + u32(b.len) + u32(a.bits[1]) + low;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics)) << semantics.diagnostics.front().message;
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
+		ASSERT_FALSE(HasErrors(generated.diagnostics)) << generated.diagnostics.front().detail;
+	}
 }  // namespace

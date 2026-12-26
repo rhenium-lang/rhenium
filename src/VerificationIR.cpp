@@ -3842,18 +3842,23 @@ namespace Rhenium
 						    && expression.second && expression.second->kind == Expr::Kind::Range
 						    && expression.second->first && expression.second->second)
 						{
-							const ValueId operands[] = {
-								LowerExpression(*expression.first->first, origin),
-								LowerExpression(*expression.second->first, origin),
-								LowerExpression(*expression.second->second, origin),
-							};
-							return EmitValue(
-								VerificationOperation::BitExtract,
-								TypeFor(expression),
-								origin,
-								operands,
-								3
-							);
+							const ExpressionInfo* bits_base =
+								m_model.Get(expression.first->first.get());
+							if (bits_base && bits_base->type.IsConcreteInteger())
+							{
+								const ValueId operands[] = {
+									LowerExpression(*expression.first->first, origin),
+									LowerExpression(*expression.second->first, origin),
+									LowerExpression(*expression.second->second, origin),
+								};
+								return EmitValue(
+									VerificationOperation::BitExtract,
+									TypeFor(expression),
+									origin,
+									operands,
+									3
+								);
+							}
 						}
 						if (expression.second && expression.second->kind == Expr::Kind::Range
 						    && expression.second->first && expression.second->second)
@@ -4026,10 +4031,14 @@ namespace Rhenium
 								}
 							}
 						}
+						const ExpressionInfo* member_base =
+							expression.first ? m_model.Get(expression.first.get()) : nullptr;
 						const ValueId base = LowerExpression(*expression.first, origin);
-						const VerificationOperation operation = expression.text == "len"
-						                                               ? VerificationOperation::Length
-						                                               : VerificationOperation::Member;
+						const VerificationOperation operation =
+							(expression.text == "len" && member_base
+							 && member_base->type.IsSequence())
+								? VerificationOperation::Length
+								: VerificationOperation::Member;
 						const InstructionId instruction = Emit(
 							operation,
 							TypeFor(expression),

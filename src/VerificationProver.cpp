@@ -238,6 +238,15 @@ namespace Rhenium
 			std::uint64_t&   bits_out
 		)
 		{
+			for (std::string_view suffix: {"float128", "float64", "float32", "float16"})
+			{
+				if (text.size() > suffix.size()
+				    && text.substr(text.size() - suffix.size()) == suffix)
+				{
+					text.remove_suffix(suffix.size());
+					break;
+				}
+			}
 			std::string cleaned;
 			cleaned.reserve(text.size());
 			for (char c: text)
@@ -10079,13 +10088,32 @@ namespace Rhenium
 							 && ProveCondition(caller_cond, caller_facts))
 							|| ProveCondition(condition, block_facts);
 						SmtFallbackOutcome smt_out;
-						if (!proved && caller_cond != InvalidTerm)
+						if ((!proved || m_options.strict_kernel) && caller_cond != InvalidTerm)
 							smt_out = TrySmtConditionFallback(
 								VerificationObligationKind::RequiresClause,
 								caller_cond,
 								caller_facts
 							);
 						proved = proved || smt_out.proved;
+						ProofWitness pw;
+						if (smt_out.proof)
+						{
+							pw.kind   = ProofWitnessKind::FarkasTree;
+							pw.farkas = std::move(*smt_out.proof);
+						}
+						else
+						{
+							const Interval cond_iv = caller_cond != InvalidTerm
+							                           ? EvaluateTerm(caller_cond, caller_facts)
+							                           : Interval::Unknown();
+							if (proved && cond_iv.known && cond_iv.lower >= 1)
+							{
+								pw.kind           = ProofWitnessKind::ConstantEval;
+								pw.constant_holds = true;
+							}
+							else
+								pw.rule_name = "abstract_domain_requires_clause";
+						}
 						Obligation(
 							VerificationObligationKind::RequiresClause,
 							call.origin,
@@ -10094,7 +10122,8 @@ namespace Rhenium
 								+ std::string(m_module.String(callee.name)) + "`",
 							"required expression begins at line "
 								+ std::to_string(Span(instruction.origin).begin.line),
-							std::move(smt_out.counterexample)
+							std::move(smt_out.counterexample),
+							std::move(pw)
 						);
 						--remaining;
 					}
@@ -12710,44 +12739,9 @@ namespace Rhenium
 				}
 				if (emit)
 				{
-					SmtFallbackOutcome smt_out;
-					if (!proved && type)
-						smt_out = TrySmtArithmeticFallback(
-							instruction.operation,
-							left_term,
-							right_term,
-							*type,
-							facts
-						);
-					proved = proved || smt_out.proved;
-					auto describe = [](const Interval& interval)
+					bool raw_fits = false;
+					if (proved && type && HasCompactDomain(*type) && left_iv.known && amount.known)
 					{
-						if (!interval.known)
-							return std::string("unknown");
-						if (interval.lower == interval.upper)
-							return FormatInt128(interval.lower);
-						return FormatInt128(interval.lower) + ".." + FormatInt128(interval.upper);
-					};
-					const std::string detail = instruction.is_augmented_assignment
-					                         ? "ordinary augmented arithmetic must fit its declared type; "
-					                           "establish a bound or use `wrapping { ... }`; inferred operand "
-					                           "ranges are " + describe(left_iv) + " and "
-					                               + describe(amount)
-					                         : "ordinary arithmetic must fit its declared type; establish a "
-					                           "bound with `requires` or a terminating `if`, or use `wrapping { "
-					                           "... }` for intentional modulo arithmetic; inferred operand ranges "
-					                           "are " + describe(left_iv) + " and " + describe(amount);
-					ProofWitness pw;
-					if (smt_out.proof)
-					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
-					}
-					else if (proved && type && HasCompactDomain(*type) && left_iv.known
-					         && amount.known)
-					{
-						// Check whether raw operand intervals alone suffice for kernel replay.
-						bool raw_fits = false;
 						if (instruction.operation == VerificationOperation::CheckedAdd)
 						{
 							const auto lo = Add128(left_iv.lower, amount.lower);
@@ -12791,18 +12785,49 @@ namespace Rhenium
 										raw_fits = false;
 								}
 						}
-						if (raw_fits)
-						{
-							pw.kind             = ProofWitnessKind::IntervalArithmetic;
-							pw.operation        = instruction.operation;
-							pw.lhs              = KernelInterval{left_iv.lower, left_iv.upper};
-							pw.rhs              = KernelInterval{amount.lower, amount.upper};
-							pw.has_rhs          = true;
-							pw.target_bit_width = type->bit_width;
-							pw.target_is_signed = type->is_signed;
-						}
-						else
-							pw.rule_name = "relational_arithmetic";
+					}
+					SmtFallbackOutcome smt_out;
+					if ((!proved || (m_options.strict_kernel && !raw_fits)) && type)
+						smt_out = TrySmtArithmeticFallback(
+							instruction.operation,
+							left_term,
+							right_term,
+							*type,
+							facts
+						);
+					proved = proved || smt_out.proved;
+					auto describe = [](const Interval& interval)
+					{
+						if (!interval.known)
+							return std::string("unknown");
+						if (interval.lower == interval.upper)
+							return FormatInt128(interval.lower);
+						return FormatInt128(interval.lower) + ".." + FormatInt128(interval.upper);
+					};
+					const std::string detail = instruction.is_augmented_assignment
+					                         ? "ordinary augmented arithmetic must fit its declared type; "
+					                           "establish a bound or use `wrapping { ... }`; inferred operand "
+					                           "ranges are " + describe(left_iv) + " and "
+					                               + describe(amount)
+					                         : "ordinary arithmetic must fit its declared type; establish a "
+					                           "bound with `requires` or a terminating `if`, or use `wrapping { "
+					                           "... }` for intentional modulo arithmetic; inferred operand ranges "
+					                           "are " + describe(left_iv) + " and " + describe(amount);
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else if (raw_fits)
+					{
+						pw.kind             = ProofWitnessKind::IntervalArithmetic;
+						pw.operation        = instruction.operation;
+						pw.lhs              = KernelInterval{left_iv.lower, left_iv.upper};
+						pw.rhs              = KernelInterval{amount.lower, amount.upper};
+						pw.has_rhs          = true;
+						pw.target_bit_width = type->bit_width;
+						pw.target_is_signed = type->is_signed;
 					}
 					else
 					{
@@ -14270,6 +14295,26 @@ namespace Rhenium
 								break;
 							}
 					}
+					if (saved_alias == InvalidTerm)
+					{
+						for (const auto& [lhs, rhs]: facts.less_equal)
+						{
+							if (lhs != target || rhs == target)
+								continue;
+							if (!m_terms.IsStableExpression(rhs)
+							    || m_terms.DependsOn(rhs, dependency))
+								continue;
+							if (std::binary_search(
+									facts.less_equal.begin(),
+									facts.less_equal.end(),
+									std::pair<TermId, TermId>{rhs, target}
+								))
+							{
+								saved_alias = rhs;
+								break;
+							}
+						}
+					}
 				}
 				if (target_is_live && saved_alias != InvalidTerm
 				    && m_terms.DependsOn(canonical_source, dependency))
@@ -14330,18 +14375,113 @@ namespace Rhenium
 					SmallVector<TermId, 32> pending;
 					SmallVector<TermId, 32> visited;
 					pending.push_back(canonical_source);
+					source_node = m_terms.Get(source);
 					if (source_node && !source_node->is_wrapping
 					    && source_node->operation == TermOperation::Add)
 					{
-						const Term* l_const = m_terms.Get(source_node->left);
-						const Term* r_const = m_terms.Get(source_node->right);
-						TermId      base    = InvalidTerm;
-						if (r_const && r_const->operation == TermOperation::Constant
-						    && !r_const->is_negative && r_const->value >= 1)
-							base = CanonicalAlias(source_node->left, facts);
-						else if (l_const && l_const->operation == TermOperation::Constant
-						         && !l_const->is_negative && l_const->value >= 1)
-							base = CanonicalAlias(source_node->right, facts);
+						const Term add_copy = *source_node;
+						// Monotone additive self-update (`target = target + rhs`):
+						// if `target <= ub` and `rhs <= U` (U >= 0), then `target_new <= ub + U`.
+						// If `lb <= target` and `rhs >= 0`, then `lb <= target_new`.
+						if (target_is_live)
+						{
+							TermId delta_term = InvalidTerm;
+							if (CanonicalAlias(add_copy.left, facts) == target)
+								delta_term = add_copy.right;
+							else if (CanonicalAlias(add_copy.right, facts) == target)
+								delta_term = add_copy.left;
+							if (delta_term != InvalidTerm
+							    && !m_terms.DependsOn(delta_term, dependency))
+							{
+								const Interval delta_iv = EvaluateTerm(delta_term, facts);
+								const Term*    target_t = m_terms.Get(target);
+								if (target_t && delta_iv.known && delta_iv.upper >= 0
+								    && delta_iv.upper
+								           <= static_cast<Int128>(
+											   std::numeric_limits<std::uint64_t>::max()
+										   ))
+								{
+									const VerificationTypeId target_tid = target_t->type;
+									const std::uint64_t      delta_hi =
+										static_cast<std::uint64_t>(delta_iv.upper);
+									for (const auto& rel: facts.less_equal)
+									{
+										if (preserved_upper_bounds.size() >= 16)
+											break;
+										if (CanonicalAlias(rel.first, facts) != target)
+											continue;
+										const TermId ub = CanonicalAlias(rel.second, facts);
+										const Term*  ub_node = m_terms.Get(ub);
+										if (!ub_node || ub == target
+										    || ub_node->operation == TermOperation::Constant
+										    || !m_terms.IsStableExpression(ub)
+										    || m_terms.DependsOn(ub, dependency))
+											continue;
+										TermId shifted_ub = ub;
+										if (delta_hi > 0)
+										{
+											const TermId k_const = m_terms.Intern(Term{
+												TermOperation::Constant,
+												InvalidTerm,
+												InvalidTerm,
+												target_tid,
+												function.id,
+												PlaceId::Invalid(),
+												delta_hi,
+												false,
+											});
+											shifted_ub = SimplifyAdditiveTerm(m_terms.Intern(Term{
+												TermOperation::Add,
+												ub,
+												k_const,
+												target_tid,
+												function.id,
+												PlaceId::Invalid(),
+												0,
+												false,
+											}));
+										}
+										if (shifted_ub != InvalidTerm
+										    && m_terms.IsStableExpression(shifted_ub)
+										    && !m_terms.DependsOn(shifted_ub, dependency))
+											InsertSortedUnique(preserved_upper_bounds, shifted_ub);
+									}
+								}
+								if (delta_iv.known && delta_iv.lower >= 0)
+								{
+									for (const auto& rel: facts.less_equal)
+									{
+										if (preserved_lower_bounds.size() >= 8)
+											break;
+										if (CanonicalAlias(rel.second, facts) != target)
+											continue;
+										const TermId lb      = CanonicalAlias(rel.first, facts);
+										const Term*  lb_node = m_terms.Get(lb);
+										if (!lb_node || lb == target
+										    || lb_node->operation == TermOperation::Constant
+										    || !m_terms.IsStableExpression(lb)
+										    || m_terms.DependsOn(lb, dependency))
+											continue;
+										InsertSortedUnique(preserved_lower_bounds, lb);
+									}
+								}
+							}
+						}
+						const Term* l_const = m_terms.Get(add_copy.left);
+						const Term* r_const = m_terms.Get(add_copy.right);
+						const bool  r_pos_const =
+							r_const && r_const->operation == TermOperation::Constant
+							&& !r_const->is_negative && r_const->value >= 1;
+						const bool l_pos_const =
+							l_const && l_const->operation == TermOperation::Constant
+							&& !l_const->is_negative && l_const->value >= 1;
+						const bool r_is_one = r_pos_const && r_const->value == 1;
+						const bool l_is_one = l_pos_const && l_const->value == 1;
+						TermId     base     = InvalidTerm;
+						if (r_pos_const)
+							base = CanonicalAlias(add_copy.left, facts);
+						else if (l_pos_const)
+							base = CanonicalAlias(add_copy.right, facts);
 						if (base != InvalidTerm)
 						{
 							const TermId base_resolved = resolve_bound(base);
@@ -14359,10 +14499,7 @@ namespace Rhenium
 										InsertSortedUnique(preserved_strict_lower_bounds, lb);
 								}
 						}
-						if ((r_const && r_const->operation == TermOperation::Constant
-						     && !r_const->is_negative && r_const->value == 1)
-						    || (l_const && l_const->operation == TermOperation::Constant
-						        && !l_const->is_negative && l_const->value == 1))
+						if (r_is_one || l_is_one)
 							for (const auto& rel: facts.less_than)
 								if (CanonicalAlias(rel.first, facts) == base)
 								{
@@ -14383,13 +14520,15 @@ namespace Rhenium
 										InsertSortedUnique(preserved_upper_bounds, ub);
 								}
 					}
+					source_node = m_terms.Get(source);
 					if (source_node && !source_node->is_wrapping
 					    && source_node->operation == TermOperation::Subtract)
 					{
-						const Interval rhs_iv = EvaluateTerm(source_node->right, facts);
+						const Term     sub_copy = *source_node;
+						const Interval rhs_iv   = EvaluateTerm(sub_copy.right, facts);
 						if (rhs_iv.known && rhs_iv.lower >= 0)
 						{
-							const TermId lhs_base = CanonicalAlias(source_node->left, facts);
+							const TermId lhs_base = CanonicalAlias(sub_copy.left, facts);
 							pending.push_back(lhs_base);
 							if (m_terms.IsStableExpression(lhs_base)
 							    && !m_terms.DependsOn(lhs_base, dependency))
@@ -14456,6 +14595,7 @@ namespace Rhenium
 						    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
 							preserved_length = CanonicalAlias(*sequence, facts);
 				std::optional<TermId> preserved_at_most_length;
+				source_node = m_terms.Get(source);
 				if (source_node && source_node->operation == TermOperation::Length
 				    && !m_terms.DependsOn(source_node->left, dependency))
 					preserved_at_most_length = CanonicalAlias(source_node->left, facts);
@@ -14540,7 +14680,9 @@ namespace Rhenium
 						preserved_element_facts.push_back(
 							Facts::ElementFact{ef.sequence, ef.index, target, ef.region}
 						);
-				SmallVector<Facts::ForallFact, 8> rewritten_foralls;
+				SmallVector<Facts::ForallFact, 8>            rewritten_foralls;
+				SmallVector<std::pair<TermId, TermId>, 16>   rewritten_less_equal;
+				SmallVector<std::pair<TermId, TermId>, 8>    rewritten_less_than;
 				if (target_is_live && live_assignment_delta && *live_assignment_delta != 0
 				    && *live_assignment_delta != std::numeric_limits<std::int64_t>::min()
 				    && target_type && target_type->kind == VerificationTypeKind::Integer)
@@ -14617,6 +14759,50 @@ namespace Rhenium
 									ff.var_place,
 									ff.inclusive,
 								});
+						}
+						for (const auto& [le_lhs, le_rhs]: facts.less_equal)
+						{
+							if (rewritten_less_equal.size() >= 16)
+								break;
+							if (!m_terms.DependsOn(le_lhs, dependency)
+							    && !m_terms.DependsOn(le_rhs, dependency))
+								continue;
+							if (CanonicalAlias(le_lhs, facts) == target
+							    || CanonicalAlias(le_rhs, facts) == target)
+								continue;
+							BoundedTermRewrite rw;
+							const TermId       new_l = SimplifyAdditiveTerm(
+								SubstituteSummaryTerm(le_lhs, function.id, inv_sub, rw, true)
+							);
+							const TermId new_r = SimplifyAdditiveTerm(
+								SubstituteSummaryTerm(le_rhs, function.id, inv_sub, rw, true)
+							);
+							if (!rw.exhausted && new_l != InvalidTerm && new_r != InvalidTerm
+							    && new_l != new_r && m_terms.IsStableExpression(new_l)
+							    && m_terms.IsStableExpression(new_r))
+								rewritten_less_equal.emplace_back(new_l, new_r);
+						}
+						for (const auto& [lt_lhs, lt_rhs]: facts.less_than)
+						{
+							if (rewritten_less_than.size() >= 8)
+								break;
+							if (!m_terms.DependsOn(lt_lhs, dependency)
+							    && !m_terms.DependsOn(lt_rhs, dependency))
+								continue;
+							if (CanonicalAlias(lt_lhs, facts) == target
+							    || CanonicalAlias(lt_rhs, facts) == target)
+								continue;
+							BoundedTermRewrite rw;
+							const TermId       new_l = SimplifyAdditiveTerm(
+								SubstituteSummaryTerm(lt_lhs, function.id, inv_sub, rw, true)
+							);
+							const TermId new_r = SimplifyAdditiveTerm(
+								SubstituteSummaryTerm(lt_rhs, function.id, inv_sub, rw, true)
+							);
+							if (!rw.exhausted && new_l != InvalidTerm && new_r != InvalidTerm
+							    && new_l != new_r && m_terms.IsStableExpression(new_l)
+							    && m_terms.IsStableExpression(new_r))
+								rewritten_less_than.emplace_back(new_l, new_r);
 						}
 						for (const Facts::ElementFact& ef: facts.element_facts)
 						{
@@ -14706,6 +14892,13 @@ namespace Rhenium
 					    && std::find(facts.forall_facts.begin(), facts.forall_facts.end(), ff)
 					           == facts.forall_facts.end())
 						facts.forall_facts.push_back(ff);
+				for (const auto& [le_l, le_r]: rewritten_less_equal)
+					InsertSortedUnique(facts.less_equal, std::pair<TermId, TermId>{le_l, le_r});
+				for (const auto& [lt_l, lt_r]: rewritten_less_than)
+				{
+					InsertSortedUnique(facts.less_than, std::pair<TermId, TermId>{lt_l, lt_r});
+					InsertSortedUnique(facts.less_equal, std::pair<TermId, TermId>{lt_l, lt_r});
+				}
 				if (is_slice_store)
 				{
 					if (preserved_slice_len.known)
@@ -14960,7 +15153,7 @@ namespace Rhenium
 					if (emit)
 					{
 						SmtFallbackOutcome smt_out;
-						if (!proved)
+						if (!proved || m_options.strict_kernel)
 							smt_out = RunSmtFallback(
 								VerificationObligationKind::TerminationDecreases,
 								facts,
@@ -15005,7 +15198,7 @@ namespace Rhenium
 					if (emit)
 					{
 						SmtFallbackOutcome smt_out;
-						if (!proved)
+						if (!proved || m_options.strict_kernel)
 							smt_out = RunSmtFallback(
 								VerificationObligationKind::TerminationDecreases,
 								facts,
@@ -15729,6 +15922,31 @@ namespace Rhenium
 			}
 			if (!emit)
 				return;
+			std::vector<bool> cfg_reachable(function.blocks.size(), false);
+			if (function.entry && function.entry.value < function.blocks.size())
+			{
+				std::vector<std::uint32_t> wl{function.entry.value};
+				cfg_reachable[function.entry.value] = true;
+				while (!wl.empty())
+				{
+					const std::uint32_t cur = wl.back();
+					wl.pop_back();
+					const VerificationTerminator& term = function.blocks[cur].terminator;
+					for (std::uint32_t e = 0; e < term.edge_count; ++e)
+					{
+						const std::uint32_t idx = term.first_edge + e;
+						if (idx >= function.edges.size())
+							continue;
+						const BlockId succ = function.edges[idx].to;
+						if (succ && succ.value < function.blocks.size()
+						    && !cfg_reachable[succ.value])
+						{
+							cfg_reachable[succ.value] = true;
+							wl.push_back(succ.value);
+						}
+					}
+				}
+			}
 			for (std::size_t block = 0; block < inputs.size(); ++block)
 			{
 				if (m_options.cancel_flag
@@ -15739,6 +15957,8 @@ namespace Rhenium
 				}
 				if (!inputs[block].facts)
 				{
+					if (!cfg_reachable[block])
+						continue;
 					// Record semantically unreachable instructions as dead-block domain steps
 					// so independent IR coverage verification accounts for them transparently.
 					const BlockId dead_bid = BlockId::FromIndex(static_cast<std::uint32_t>(block));

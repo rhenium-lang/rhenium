@@ -1625,7 +1625,14 @@ namespace Rhenium
 						if (!num.valid || !den.valid || !den.coeffs.empty()
 						    || den.constant.IsZero() || den.constant.IsNeg() || overflow)
 							return {};
-						const BigInt        c   = den.constant;
+						const BigInt c = den.constant;
+						if (c.IsOne())
+						{
+							if (e.kind == SmtExprKind::Div)
+								return num;
+							res.valid = true;
+							return res;
+						}
 						const BigInt        cm1 = BigInt::Sub(c, BigInt::One(), overflow);
 						const std::uint32_t q   = state.lp.AddAuxVar();
 
@@ -1724,16 +1731,22 @@ namespace Rhenium
 					{
 						const bool truth = negated ? !e.bool_val : e.bool_val;
 						if (!truth)
+						{
+							const std::uint32_t cid =
+								state.lp.RecordAudit(KernelLinearConstraint{{}, -1});
 							state.lp.unsat_early = true;
+							if (!state.lp.early_farkas)
+								state.lp.early_farkas = KernelFarkasLeaf{{{cid, 1}}};
+						}
 						return true;
 					}
 				case SmtExprKind::Var:
 					if (e.var < query.Vars().size() && query.Vars()[e.var].is_bool)
 					{
 						if (negated)
-							state.lp.TightenUpper(e.var, BigInt::Zero());
+							state.lp.PushIntUpper(e.var, BigInt::Zero());
 						else
-							state.lp.TightenLower(e.var, BigInt::One());
+							state.lp.PushIntLower(e.var, BigInt::One());
 						return true;
 					}
 					return false;
@@ -1906,6 +1919,27 @@ namespace Rhenium
 			}
 			if (!state.splits.empty())
 			{
+				// Fast DPLL(T) early pruning: if the current linear relaxation is already
+				// unsatisfiable BEFORE expanding pending splits (e.g. from irrelevant
+				// `!=`/`div`/`||` premises), discharge immediately with a single Farkas leaf.
+				if (!state.has_unmodeled_goal && goal_is_linear_complete)
+				{
+					bool          pre_overflow = false;
+					SimplexResult pre = RunSimplex(state.lp, rlimit_remaining, pre_overflow);
+					if (!pre_overflow && pre.verdict == SmtVerdict::Unsat)
+					{
+						out.verdict = SmtVerdict::Unsat;
+						if (cert_out && pre.farkas)
+						{
+							KernelProofNode node;
+							node.kind      = KernelProofNode::Kind::FarkasLeaf;
+							node.farkas    = std::move(*pre.farkas);
+							out.proof_node = static_cast<std::uint32_t>(cert_out->nodes.size());
+							cert_out->nodes.push_back(std::move(node));
+						}
+						return out;
+					}
+				}
 				if (split_budget == 0 || rlimit_remaining == 0)
 				{
 					out.verdict = SmtVerdict::Unknown;

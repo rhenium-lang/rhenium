@@ -770,8 +770,16 @@ namespace Rhenium
 			arguments_storage.push_back("-shared");
 		for (const std::string& obj: object_paths)
 			arguments_storage.push_back(obj);
+		bool has_libm = false;
 		for (const std::string& lib: link_libraries)
+		{
+			if (lib == "m")
+				has_libm = true;
 			arguments_storage.push_back("-l" + lib);
+		}
+		if (!has_libm && target_triple.find("windows") == std::string::npos
+		    && target_triple.find("msvc") == std::string::npos)
+			arguments_storage.push_back("-lm");
 		arguments_storage.push_back("-o");
 		arguments_storage.push_back(output_path);
 		return RunDriver(driver, std::move(arguments_storage), "linker", diagnostics);

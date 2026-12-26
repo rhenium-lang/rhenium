@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace Rhenium
@@ -47,9 +48,10 @@ namespace Rhenium
 	std::string MangleModuleSymbol(std::string_view module_name, std::string_view symbol_name);
 
 	InterfaceEmitResult SerializeModuleInterface(
-		const Module&                           module,
-		const std::vector<InterfaceDependency>& dependencies = {},
-		const InterfaceMetadata&                metadata     = {}
+		const Module&                                         module,
+		const std::vector<InterfaceDependency>&               dependencies   = {},
+		const InterfaceMetadata&                              metadata       = {},
+		const std::unordered_map<std::string, std::uint64_t>& fn_stack_bytes = {}
 	);
 
 	std::optional<LoadedModuleInterface> DeserializeModuleInterface(

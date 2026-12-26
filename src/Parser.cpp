@@ -697,7 +697,8 @@ namespace Rhenium
 		{
 			return Check(TokenKind::KwRequires) || Check(TokenKind::KwEnsures)
 			    || Check(TokenKind::KwModifies) || Check(TokenKind::KwReads)
-			    || Check(TokenKind::KwDecreases);
+			    || Check(TokenKind::KwDecreases)
+			    || (Check(TokenKind::Identifier) && Current().text == "stack_limit");
 		};
 		while (is_function_clause())
 		{
@@ -743,6 +744,24 @@ namespace Rhenium
 					Error(kw, "duplicate `decreases` clause on function");
 				else
 					function->decreases = std::move(measure);
+			}
+			else if (Check(TokenKind::Identifier) && Current().text == "stack_limit")
+			{
+				const Token kw = Advance();
+				std::optional<Token> limit_tok = Expect(
+					TokenKind::Integer,
+					"expected byte count integer literal after `stack_limit`"
+				);
+				if (limit_tok)
+				{
+					const ParsedIntegerLiteral parsed = ParseIntegerLiteral(limit_tok->text);
+					if (!parsed.valid || parsed.numeric_length != limit_tok->text.size())
+						Error(*limit_tok, "`stack_limit` must be an unsuffixed integer byte count");
+					else if (function->stack_limit)
+						Error(kw, "duplicate `stack_limit` clause on function");
+					else
+						function->stack_limit = parsed.value;
+				}
 			}
 			const bool semicolon = Match(TokenKind::Semicolon);
 			if (is_extern && semicolon && !is_function_clause())
@@ -980,7 +999,8 @@ namespace Rhenium
 		if (token.kind != TokenKind::Identifier)
 			return false;
 		const Token after_name = lookahead.Next();
-		return after_name.kind == TokenKind::Equal || after_name.kind == TokenKind::Semicolon;
+		return after_name.kind == TokenKind::Equal || after_name.kind == TokenKind::Semicolon
+		    || after_name.kind == TokenKind::KwElse;
 	}
 
 	bool Parser::IsTypedCompoundLiteralStart() const
@@ -1077,6 +1097,16 @@ namespace Rhenium
 		if (Match(TokenKind::Equal))
 		{
 			statement->expression = ParseExpression();
+		}
+		else if (Match(TokenKind::KwElse))
+		{
+			statement->else_branch = ParseBlock();
+			Match(TokenKind::Semicolon);
+			statement->span = SourceSpan::Join(
+				begin,
+				statement->else_branch ? statement->else_branch->span : Previous().span
+			);
+			return statement;
 		}
 		else if (statement->is_const)
 		{

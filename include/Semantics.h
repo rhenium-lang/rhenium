@@ -266,6 +266,12 @@ namespace Rhenium
 		Type          payload_type;
 	};
 
+	struct CheckOptions
+	{
+		bool                         forbid_abort_alloc = false;
+		std::optional<std::uint64_t> max_stack_bytes;
+	};
+
 	struct SemanticModel
 	{
 		std::unordered_map<const Expr*, ExpressionInfo> expressions;
@@ -274,6 +280,7 @@ namespace Rhenium
 		std::unordered_map<const Stmt*, std::vector<std::optional<UnionMatchArmInfo>>>
 		                                                union_match_arms;
 		std::unordered_map<std::string, FunctionSymbol> functions;
+		std::unordered_map<std::string, std::uint64_t>  function_stack_bytes;
 		std::unordered_map<std::string, GlobalSymbol>   globals;
 		std::unordered_map<std::string, EnumSymbol>     enums;
 		std::unordered_map<std::string, StructSymbol>   structs;
@@ -297,7 +304,8 @@ namespace Rhenium
 	public:
 		SemanticModel Check(
 			const Module&                                       module,
-			std::vector<std::shared_ptr<LoadedModuleInterface>> imports = {}
+			std::vector<std::shared_ptr<LoadedModuleInterface>> imports = {},
+			const CheckOptions&                                 options = {}
 		);
 
 	private:
@@ -444,6 +452,7 @@ namespace Rhenium
 			const std::unordered_set<std::string>& initialized_globals
 		);
 		void CheckCallDisjointness(const Expr& call, const FunctionSymbol& function);
+		void AnalyzeStackBudgets(const Module& module);
 		void AddError(
 			const SourceSpan&  span,
 			const std::string& message,
@@ -454,6 +463,7 @@ namespace Rhenium
 		void            PopScope();
 
 		SemanticModel                                          m_model;
+		CheckOptions                                           m_check_options;
 		std::vector<std::unordered_map<std::string, Variable>> m_scopes;
 		std::unordered_map<const void*, std::uint32_t>         m_var_decl_scope;
 		std::unordered_map<const void*, std::uint32_t>         m_var_lifetime;

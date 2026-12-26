@@ -41,6 +41,8 @@ namespace Rhenium
 				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
 				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
+				   << "      --no-abort-alloc      Require explicit `else` OOM handlers on runtime arrays\n"
+				   << "      --max-stack-bytes=N   Enforce static call-graph worst-case stack budget\n"
 				   << "  -g, --debug-info          Emit DWARF debug information\n"
 				   << "  -O0, -O2                  Select code-generation optimization\n";
 		}
@@ -400,6 +402,40 @@ namespace Rhenium
 			if (options_active && argument.compare(0, 14, "--proof-cache=") == 0)
 			{
 				options.proof_options.cache_path = argument.substr(14);
+				continue;
+			}
+			if (options_active && argument == "--no-abort-alloc")
+			{
+				options.forbid_abort_alloc = true;
+				continue;
+			}
+			if (options_active && argument.compare(0, 18, "--max-stack-bytes=") == 0)
+			{
+				const std::string val = argument.substr(18);
+				if (val.empty())
+				{
+					standard_error
+						<< "rheniumc: --max-stack-bytes requires a positive integer byte count\n";
+					return 2;
+				}
+				try
+				{
+					std::size_t              pos    = 0;
+					const unsigned long long parsed = std::stoull(val, &pos, 10);
+					if (pos != val.size() || parsed == 0)
+					{
+						standard_error << "rheniumc: --max-stack-bytes requires a positive "
+						                  "integer byte count\n";
+						return 2;
+					}
+					options.max_stack_bytes = static_cast<std::uint64_t>(parsed);
+				}
+				catch (...)
+				{
+					standard_error << "rheniumc: --max-stack-bytes requires a positive integer "
+					                  "byte count\n";
+					return 2;
+				}
 				continue;
 			}
 			if (options_active && argument.size() > 1 && argument.front() == '-')

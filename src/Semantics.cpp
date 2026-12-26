@@ -307,6 +307,66 @@ namespace Rhenium
 			return std::nullopt;
 		}
 
+		bool StatementAlwaysDiverges(const Stmt* statement)
+		{
+			if (!statement)
+				return false;
+			switch (statement->kind)
+			{
+				case Stmt::Kind::Return:
+				case Stmt::Kind::Break:
+				case Stmt::Kind::Continue:
+				case Stmt::Kind::Goto: return true;
+				case Stmt::Kind::Block:
+					{
+						bool diverged = false;
+						for (const auto& child: statement->statements)
+						{
+							if (!child)
+								continue;
+							if (child->kind == Stmt::Kind::Label)
+							{
+								diverged = false;
+								continue;
+							}
+							if (!diverged && StatementAlwaysDiverges(child.get()))
+								diverged = true;
+						}
+						return diverged;
+					}
+				case Stmt::Kind::If:
+					return statement->then_branch && statement->else_branch
+					    && StatementAlwaysDiverges(statement->then_branch.get())
+					    && StatementAlwaysDiverges(statement->else_branch.get());
+				case Stmt::Kind::Match:
+					if (statement->arms.empty())
+						return false;
+					for (const auto& arm: statement->arms)
+						if (!StatementAlwaysDiverges(arm.get()))
+							return false;
+					return true;
+				case Stmt::Kind::Wrapping:
+				case Stmt::Kind::Unsafe:
+					return StatementAlwaysDiverges(statement->then_branch.get());
+				default: return false;
+			}
+		}
+
+		std::uint64_t SaturatingAdd(std::uint64_t a, std::uint64_t b)
+		{
+			constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+			return a > kMax - b ? kMax : a + b;
+		}
+
+		void AddStackSlot(std::uint64_t& bytes, std::uint64_t size, std::uint64_t align)
+		{
+			const std::uint64_t effective_align = std::max<std::uint64_t>(1, align);
+			const std::uint64_t rem             = bytes % effective_align;
+			if (rem != 0)
+				bytes = SaturatingAdd(bytes, effective_align - rem);
+			bytes = SaturatingAdd(bytes, size);
+		}
+
 		bool IsComparison(const std::string& operation)
 		{
 			return operation == "==" || operation == "!=" || operation == "<" || operation == "<="
@@ -1029,10 +1089,12 @@ namespace Rhenium
 
 	SemanticModel TypeChecker::Check(
 		const Module&                                       module,
-		std::vector<std::shared_ptr<LoadedModuleInterface>> imports
+		std::vector<std::shared_ptr<LoadedModuleInterface>> imports,
+		const CheckOptions&                                 options
 	)
 	{
-		m_model = {};
+		m_model         = {};
+		m_check_options = options;
 		m_scopes.clear();
 		m_current_function = nullptr;
 		m_current_import_alias.clear();
@@ -1196,6 +1258,8 @@ namespace Rhenium
 				CheckFunction(*declaration->function, declaration->function->name);
 			}
 		}
+		if (!HasErrors(m_model.diagnostics))
+			AnalyzeStackBudgets(module);
 		m_model.type_checked = !HasErrors(m_model.diagnostics);
 		return std::move(m_model);
 	}
@@ -3755,6 +3819,20 @@ namespace Rhenium
 								+ "` contains struct invariants and requires an explicit "
 								  "initializer"
 						);
+					if (statement.else_branch && type.kind != Type::Kind::DynamicArray)
+						AddError(
+							statement.else_branch->span,
+							"`else` allocation handler is only valid on runtime-sized arrays"
+						);
+					if (type.kind == Type::Kind::DynamicArray && !statement.else_branch
+					    && m_check_options.forbid_abort_alloc)
+						AddError(
+							statement.span,
+							"infallible runtime-sized array allocation is forbidden by "
+							"`--no-abort-alloc`",
+							"add an explicit `else { return ...; }` handler to handle allocation "
+							"failure without `abort()`"
+						);
 					if (statement.expression)
 					{
 						ExpressionInfo value = CheckExpression(
@@ -3772,6 +3850,21 @@ namespace Rhenium
 							if (TypeContainsConsume(type))
 								ConsumeLinearExpr(*statement.expression);
 						}
+					}
+					if (type.kind == Type::Kind::DynamicArray && statement.else_branch)
+					{
+						const auto saved_linear_states     = m_linear_states;
+						const bool saved_linear_terminated = m_linear_terminated;
+						CheckStatement(*statement.else_branch);
+						if (!StatementAlwaysDiverges(statement.else_branch.get()))
+							AddError(
+								statement.else_branch->span,
+								"allocation `else` handler must exit the current scope",
+								"end the handler with `return`, `break`, `continue`, or `goto` so "
+								"execution cannot proceed with an unallocated array"
+							);
+						m_linear_states     = saved_linear_states;
+						m_linear_terminated = saved_linear_terminated;
 					}
 					if (m_scopes.empty())
 						PushScope();
@@ -8112,6 +8205,351 @@ namespace Rhenium
 				+ "; Rhenium does not perform numeric promotions or implicit width conversions"
 		);
 		return false;
+	}
+
+	void TypeChecker::AnalyzeStackBudgets(const Module& module)
+	{
+		constexpr std::uint64_t kBaseFrameBytes = 32;
+
+		struct DirectCall
+		{
+			std::string callee;
+			SourceSpan  span;
+		};
+
+		struct StackAnalysis
+		{
+			bool                     bounded     = true;
+			std::uint64_t            local_bytes = 0;
+			std::uint64_t            total_bytes = 0;
+			std::vector<std::string> max_chain;
+			std::string              unbounded_reason;
+		};
+
+		std::unordered_map<std::string, std::uint64_t>           local_frames;
+		std::unordered_map<std::string, std::vector<DirectCall>> call_graph;
+
+		auto collect_expr_calls =
+			[&](auto&& self, const Expr* expr, std::vector<DirectCall>& out,
+		        std::unordered_set<std::string>& seen) -> void
+		{
+			if (!expr)
+				return;
+			if (expr->kind == Expr::Kind::Call)
+			{
+				const auto it = m_model.resolved_calls.find(expr);
+				if (it != m_model.resolved_calls.end())
+				{
+					const auto fn_it = m_model.functions.find(it->second);
+					if (fn_it != m_model.functions.end() && !fn_it->second.is_spec
+					    && !fn_it->second.is_lemma)
+					{
+						if (seen.insert(it->second).second)
+							out.push_back(DirectCall{it->second, expr->span});
+					}
+				}
+			}
+			self(self, expr->first.get(), out, seen);
+			self(self, expr->second.get(), out, seen);
+			self(self, expr->third.get(), out, seen);
+			for (const auto& arg: expr->arguments)
+				self(self, arg.get(), out, seen);
+			for (const auto& item: expr->initializers)
+				self(self, item.value.get(), out, seen);
+		};
+
+		auto walk_stmt =
+			[&](auto&& self, const Stmt* stmt, std::uint64_t& frame_bytes,
+		        std::vector<DirectCall>& calls, std::unordered_set<std::string>& seen) -> void
+		{
+			if (!stmt)
+				return;
+			if (stmt->kind == Stmt::Kind::Assert)
+				return;
+
+			if (stmt->kind == Stmt::Kind::Variable)
+			{
+				const auto type_it = m_model.statement_types.find(stmt);
+				if (type_it != m_model.statement_types.end())
+				{
+					if (type_it->second.kind == Type::Kind::DynamicArray)
+						AddStackSlot(frame_bytes, 16, 8);
+					else if (const auto layout = ComputeTypeLayout(type_it->second, m_model))
+						AddStackSlot(frame_bytes, layout->size, layout->align);
+				}
+			}
+			else if (stmt->kind == Stmt::Kind::RangeFor)
+			{
+				AddStackSlot(frame_bytes, 8, 8);
+				if (const ExpressionInfo* seq = m_model.Get(stmt->expression.get()))
+					if (seq->type.element)
+						if (const auto layout = ComputeTypeLayout(*seq->type.element, m_model))
+							AddStackSlot(frame_bytes, layout->size, layout->align);
+			}
+			else if (stmt->kind == Stmt::Kind::Match)
+			{
+				const auto arm_it = m_model.union_match_arms.find(stmt);
+				if (arm_it != m_model.union_match_arms.end())
+					for (const auto& arm: arm_it->second)
+						if (arm && arm->has_payload && !arm->binding_name.empty())
+							if (const auto layout = ComputeTypeLayout(arm->payload_type, m_model))
+								AddStackSlot(frame_bytes, layout->size, layout->align);
+			}
+
+			collect_expr_calls(collect_expr_calls, stmt->array_extent.get(), calls, seen);
+			collect_expr_calls(collect_expr_calls, stmt->expression.get(), calls, seen);
+			collect_expr_calls(collect_expr_calls, stmt->condition.get(), calls, seen);
+
+			for (const auto& child: stmt->statements)
+				self(self, child.get(), frame_bytes, calls, seen);
+			for (const auto& arm: stmt->arms)
+				self(self, arm.get(), frame_bytes, calls, seen);
+			self(self, stmt->initializer.get(), frame_bytes, calls, seen);
+			self(self, stmt->iteration.get(), frame_bytes, calls, seen);
+			self(self, stmt->then_branch.get(), frame_bytes, calls, seen);
+			self(self, stmt->else_branch.get(), frame_bytes, calls, seen);
+		};
+
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Function || !declaration->function)
+				continue;
+			const FunctionDecl& fn    = *declaration->function;
+			const auto          fn_it = m_model.functions.find(fn.name);
+			if (fn_it == m_model.functions.end() || fn_it->second.is_spec || fn_it->second.is_lemma
+			    || fn_it->second.is_extern)
+				continue;
+
+			std::uint64_t frame_bytes = kBaseFrameBytes;
+			for (const ParameterSymbol& param: fn_it->second.parameters)
+			{
+				if (param.out)
+					AddStackSlot(frame_bytes, 8, 8);
+				else if (const auto layout = ComputeTypeLayout(param.type, m_model))
+					AddStackSlot(frame_bytes, layout->size, layout->align);
+				else
+					AddStackSlot(frame_bytes, 16, 8);
+			}
+			std::vector<DirectCall>         calls;
+			std::unordered_set<std::string> seen;
+			walk_stmt(walk_stmt, fn.body.get(), frame_bytes, calls, seen);
+			AddStackSlot(frame_bytes, 0, 16);
+			local_frames[fn.name] = frame_bytes;
+			call_graph[fn.name]   = std::move(calls);
+		}
+
+		std::unordered_map<std::string, StackAnalysis> bounded_memo;
+
+		auto compute_stack = [&](const std::string& root) -> StackAnalysis
+		{
+			std::vector<std::string>        stack;
+			std::unordered_set<std::string> on_stack;
+
+			auto dfs = [&](auto&& self, const std::string& name) -> StackAnalysis
+			{
+				if (const auto memo_it = bounded_memo.find(name); memo_it != bounded_memo.end())
+					return memo_it->second;
+
+				const auto fn_it = m_model.functions.find(name);
+				if (fn_it == m_model.functions.end())
+					return StackAnalysis{};
+				const FunctionSymbol& sym = fn_it->second;
+
+				if (sym.is_imported)
+				{
+					StackAnalysis res;
+					if (sym.declaration && sym.declaration->computed_stack_bytes > 0)
+					{
+						res.local_bytes = sym.declaration->computed_stack_bytes;
+						res.total_bytes = sym.declaration->computed_stack_bytes;
+						res.max_chain.push_back(
+							name + " (" + std::to_string(res.total_bytes) + "B, imported)"
+						);
+						bounded_memo[name] = res;
+						return res;
+					}
+					if (sym.declaration && sym.declaration->stack_limit)
+					{
+						res.local_bytes = *sym.declaration->stack_limit;
+						res.total_bytes = *sym.declaration->stack_limit;
+						res.max_chain.push_back(
+							name + " (" + std::to_string(res.total_bytes) + "B, stack_limit)"
+						);
+						bounded_memo[name] = res;
+						return res;
+					}
+					res.bounded = false;
+					res.unbounded_reason =
+						"calls imported function `" + name + "` without a static stack bound";
+					return res;
+				}
+				if (sym.is_extern)
+				{
+					StackAnalysis res;
+					if (sym.declaration && sym.declaration->stack_limit)
+					{
+						res.local_bytes = *sym.declaration->stack_limit;
+						res.total_bytes = *sym.declaration->stack_limit;
+						res.max_chain.push_back(
+							name + " (" + std::to_string(res.total_bytes) + "B, extern)"
+						);
+						bounded_memo[name] = res;
+						return res;
+					}
+					res.bounded = false;
+					res.unbounded_reason = "calls extern function `" + name
+					                     + "` without a `stack_limit` annotation";
+					return res;
+				}
+
+				if (on_stack.count(name) != 0)
+				{
+					std::string cycle;
+					bool        started = false;
+					for (const std::string& node: stack)
+					{
+						if (node == name)
+							started = true;
+						if (started)
+						{
+							if (!cycle.empty())
+								cycle += " -> ";
+							cycle += node;
+						}
+					}
+					if (!cycle.empty())
+						cycle += " -> ";
+					cycle += name;
+					StackAnalysis res;
+					res.bounded          = false;
+					res.unbounded_reason = "recursive call cycle: " + cycle;
+					return res;
+				}
+
+				stack.push_back(name);
+				on_stack.insert(name);
+
+				const std::uint64_t own = local_frames[name];
+				StackAnalysis       best;
+				best.bounded     = true;
+				best.local_bytes = own;
+				best.total_bytes = own;
+				best.max_chain.push_back(name + " (" + std::to_string(own) + "B)");
+
+				const auto edges_it = call_graph.find(name);
+				if (edges_it != call_graph.end())
+				{
+					for (const DirectCall& edge: edges_it->second)
+					{
+						StackAnalysis child = self(self, edge.callee);
+						if (!child.bounded)
+						{
+							best.bounded          = false;
+							best.unbounded_reason = std::move(child.unbounded_reason);
+							break;
+						}
+						const std::uint64_t candidate = SaturatingAdd(own, child.total_bytes);
+						if (candidate > best.total_bytes)
+						{
+							best.total_bytes = candidate;
+							best.max_chain.clear();
+							best.max_chain.push_back(name + " (" + std::to_string(own) + "B)");
+							best.max_chain.insert(
+								best.max_chain.end(),
+								child.max_chain.begin(),
+								child.max_chain.end()
+							);
+						}
+					}
+				}
+
+				on_stack.erase(name);
+				stack.pop_back();
+				if (best.bounded)
+					bounded_memo[name] = best;
+				return best;
+			};
+
+			return dfs(dfs, root);
+		};
+
+		auto format_chain = [](const StackAnalysis& info) -> std::string
+		{
+			std::string out = "worst-case call chain: ";
+			for (std::size_t i = 0; i < info.max_chain.size(); ++i)
+			{
+				if (i > 0)
+					out += " -> ";
+				out += info.max_chain[i];
+			}
+			out += " = " + std::to_string(info.total_bytes) + " bytes";
+			return out;
+		};
+
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::Function || !declaration->function)
+				continue;
+			const FunctionDecl& fn    = *declaration->function;
+			const auto          fn_it = m_model.functions.find(fn.name);
+			if (fn_it == m_model.functions.end() || fn_it->second.is_spec || fn_it->second.is_lemma
+			    || fn_it->second.is_extern)
+				continue;
+
+			const StackAnalysis result = compute_stack(fn.name);
+			if (result.bounded)
+				m_model.function_stack_bytes[fn.name] = result.total_bytes;
+
+			bool reported_unbounded = false;
+			if (fn.stack_limit)
+			{
+				if (!result.bounded)
+				{
+					reported_unbounded = true;
+					AddError(
+						fn.span,
+						"function `" + fn.name + "` cannot satisfy `stack_limit "
+							+ std::to_string(*fn.stack_limit) + "`: " + result.unbounded_reason,
+						"remove recursion or annotate called `extern` functions with `stack_limit`"
+					);
+				}
+				else if (result.total_bytes > *fn.stack_limit)
+				{
+					AddError(
+						fn.span,
+						"function `" + fn.name + "` exceeds `stack_limit "
+							+ std::to_string(*fn.stack_limit) + "` (worst-case stack usage is "
+							+ std::to_string(result.total_bytes) + " bytes)",
+						format_chain(result)
+					);
+				}
+			}
+
+			if (m_check_options.max_stack_bytes)
+			{
+				if (!result.bounded && !reported_unbounded)
+				{
+					AddError(
+						fn.span,
+						"function `" + fn.name + "` cannot satisfy `--max-stack-bytes="
+							+ std::to_string(*m_check_options.max_stack_bytes)
+							+ "`: " + result.unbounded_reason,
+						"remove recursion or annotate called `extern` functions with `stack_limit`"
+					);
+				}
+				else if (result.bounded && result.total_bytes > *m_check_options.max_stack_bytes)
+				{
+					AddError(
+						fn.span,
+						"function `" + fn.name + "` exceeds `--max-stack-bytes="
+							+ std::to_string(*m_check_options.max_stack_bytes)
+							+ "` (worst-case stack usage is " + std::to_string(result.total_bytes)
+							+ " bytes)",
+						format_chain(result)
+					);
+				}
+			}
+		}
 	}
 
 	void TypeChecker::AddError(

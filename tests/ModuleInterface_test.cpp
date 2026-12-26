@@ -399,4 +399,30 @@ pub must_use u8 first(NonEmpty s) { return s[0]; }
 		EXPECT_TRUE(loaded->module->declarations[1]->type_alias->is_must_use);
 		EXPECT_TRUE(loaded->module->declarations[2]->function->is_must_use);
 	}
+
+	TEST(RheniumModuleInterface, RoundTripsStackLimitAndComputedStackBytes)
+	{
+		const std::string src = R"rhn(
+module stack.meta;
+
+pub u8 leaf(u8 x)
+stack_limit 512
+{
+    return x;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		std::unordered_map<std::string, std::uint64_t> stack_map{{"leaf", 128u}};
+		const InterfaceEmitResult emitted =
+			SerializeModuleInterface(*parsed.module, {}, {}, stack_map);
+		std::string err;
+		auto        loaded =
+			DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded.has_value()) << err;
+		ASSERT_EQ(loaded->module->declarations.size(), 1u);
+		ASSERT_TRUE(loaded->module->declarations[0]->function->stack_limit.has_value());
+		EXPECT_EQ(*loaded->module->declarations[0]->function->stack_limit, 512u);
+		EXPECT_EQ(loaded->module->declarations[0]->function->computed_stack_bytes, 128u);
+	}
 }  // namespace

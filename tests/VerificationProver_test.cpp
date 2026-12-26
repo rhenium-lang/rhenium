@@ -2870,4 +2870,70 @@ requires x >= 0.0 && x <= 1.0
 		ASSERT_FALSE(bad_loop.proof.complete);
 		EXPECT_EQ(bad_loop.proof.diagnostics[0].obligation, "float_to_int_fits");
 	}
+
+	TEST(RheniumVerificationProver, ProvesFallibleRuntimeArrayOomAndSuccessPaths)
+	{
+		// 1. Both OOM `else` path and success path satisfy `ensures` and bounds obligations.
+		ProvedSource ok = Prove(R"rhn(
+union AllocSum {
+    void oom;
+    u32 ok;
+}
+
+AllocSum sum_filled(usize n)
+requires n > 0 && n <= 100
+{
+    u8[n] buf else {
+        return .oom;
+    };
+    buf[0] = 10;
+    buf[n - 1] = 20;
+    return .ok(u32(buf[0]) + u32(buf[n - 1]));
+}
+
+i32 fallible_len(usize n)
+requires n <= 1000
+ensures result >= -1 && result <= 1000
+{
+    u8[n] buf else {
+        return -1;
+    };
+    return i32(buf.len);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// 2. Rejects OOM `else` path violating `ensures`.
+		ProvedSource bad_ensures = Prove(R"rhn(
+i32 bad_oom_ensures(usize n)
+requires n <= 100
+ensures result >= 0
+{
+    u8[n] buf else {
+        return -1;
+    };
+    return i32(buf.len);
+}
+)rhn");
+		ASSERT_FALSE(bad_ensures.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_ensures.proof, "postcondition"));
+
+		// 3. Rejects out-of-bounds access inside the OOM `else` handler.
+		ProvedSource bad_else_oob = Prove(R"rhn(
+u8 bad_oom_oob(const u8[] fallback, usize n)
+requires n <= 100
+{
+    u8[n] buf else {
+        return fallback[0];
+    };
+    return buf.len > 0 ? buf[0] : 0;
+}
+)rhn");
+		ASSERT_FALSE(bad_else_oob.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad_else_oob.proof, "index is in bounds"));
+	}
 }  // namespace

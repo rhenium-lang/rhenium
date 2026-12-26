@@ -2235,6 +2235,12 @@ namespace Rhenium
                     false
                 );
 				m_free       = LLVM().LLVMAddFunction(m_module.get(), "free", m_free_type);
+			}
+
+			void DeclareAbortRuntime()
+			{
+				if (m_abort)
+					return;
 				m_abort_type = LLVM().LLVMFunctionType(
 					LLVM().LLVMVoidTypeInContext(m_context.get()),
 					nullptr,
@@ -2275,6 +2281,11 @@ namespace Rhenium
 					2,
 					(statement.name + ".storage").c_str()
 				);
+				if (statement.else_branch)
+				{
+					AddAttribute(m_calloc, LLVMAttributeFunctionIndex, "nobuiltin");
+					AddCallAttribute(pointer, LLVMAttributeFunctionIndex, "nobuiltin");
+				}
 
 				LLVMValueRef zero  = LLVM().LLVMConstInt(usize_type, 0, false);
 				LLVMValueRef empty = LLVM().LLVMBuildICmp(
@@ -2309,8 +2320,18 @@ namespace Rhenium
 				);
 				LLVM().LLVMBuildCondBr(m_builder.get(), available, success, failure);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), failure);
-				LLVM().LLVMBuildCall2(m_builder.get(), m_abort_type, m_abort, nullptr, 0, "");
-				LLVM().LLVMBuildUnreachable(m_builder.get());
+				if (statement.else_branch)
+				{
+					EmitStatement(*statement.else_branch);
+					if (!IsTerminated(m_builder.get()))
+						LLVM().LLVMBuildUnreachable(m_builder.get());
+				}
+				else
+				{
+					DeclareAbortRuntime();
+					LLVM().LLVMBuildCall2(m_builder.get(), m_abort_type, m_abort, nullptr, 0, "");
+					LLVM().LLVMBuildUnreachable(m_builder.get());
+				}
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), success);
 
 				m_scopes.back().cleanups.push_back(

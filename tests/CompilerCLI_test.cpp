@@ -861,4 +861,132 @@ i32 main() {
 			EXPECT_NE(dumped.find("Pair"), std::string::npos);
 		}
 	}
+
+	TEST(CompilerCLI, EnforcesNoAbortAllocAndCrossModuleMaxStackBytesViaTni)
+	{
+		TempDirectory  temp;
+		const fs::path ifaces_dir = temp.Path() / "ifaces";
+		fs::create_directories(ifaces_dir);
+
+		const fs::path lib_src = temp.Path() / "heavy.rhn";
+		const fs::path lib_obj = temp.Path() / "heavy.o";
+		const fs::path lib_tni = ifaces_dir / "mem.heavy.rhi";
+		const fs::path app_src = temp.Path() / "app.rhn";
+		const fs::path app_bin = temp.Path() / "app_bin";
+		const fs::path bad_src = temp.Path() / "infallible.rhn";
+
+		WriteFile(lib_src, R"rhn(
+module mem.heavy;
+
+pub u8 big_frame(u8 seed) {
+    u8[2048] scratch;
+    scratch[0] = seed;
+    return scratch[0];
+}
+)rhn");
+
+		WriteFile(app_src, R"rhn(
+module demo.stack_app;
+
+import mem.heavy;
+
+i32 main()
+stack_limit 4096
+{
+    usize n = 16;
+    u8[n] buf else {
+        return 2;
+    };
+    buf[0] = heavy.big_frame(42);
+    return buf[0] == 42 ? 0 : 1;
+}
+)rhn");
+
+		WriteFile(bad_src, R"rhn(
+i32 main() {
+    usize n = 8;
+    u8[n] buf;
+    return buf.len == 8 ? 0 : 1;
+}
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+
+		// 1. Build `mem.heavy` producing `.o` + `.rhi` (carrying `computed_stack_bytes >= 2048`).
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"--emit-obj=" + lib_obj.string(),
+					"--emit-interface=" + lib_tni.string(),
+					lib_src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		// 2. Consumer succeeds under `--no-abort-alloc --max-stack-bytes=4096` and runs cleanly.
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"--no-abort-alloc",
+					"--max-stack-bytes=4096",
+					"-I",
+					ifaces_dir.string(),
+					"-o",
+					app_bin.string(),
+					app_src.string(),
+					lib_obj.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		EXPECT_EQ(RunCommand({app_bin.string()}), 0);
+
+		// 3. Consumer FAILS under `--max-stack-bytes=1024` because imported `heavy.big_frame`
+		// propagates its 2048+ byte stack usage through `.rhi`!
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{
+					"--check",
+					"--max-stack-bytes=1024",
+					"-I",
+					ifaces_dir.string(),
+					app_src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			1
+		);
+		EXPECT_NE(error.str().find("--max-stack-bytes=1024"), std::string::npos) << error.str();
+		EXPECT_NE(error.str().find("heavy.big_frame"), std::string::npos) << error.str();
+
+		// 4. Bare `T[n] buf;` is rejected by `--no-abort-alloc`.
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "--no-abort-alloc", bad_src.string()}, input, output, error),
+			1
+		);
+		EXPECT_NE(error.str().find("--no-abort-alloc"), std::string::npos) << error.str();
+
+		// 5. Invalid `--max-stack-bytes` value returns exit code 2.
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "--max-stack-bytes=abc", bad_src.string()}, input, output, error),
+			2
+		);
+	}
 }  // namespace

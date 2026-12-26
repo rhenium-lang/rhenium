@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -183,6 +184,8 @@ namespace Rhenium
 		std::vector<std::unique_ptr<Expr>> modifies;
 		std::vector<std::unique_ptr<Expr>> reads;
 		std::unique_ptr<Expr>              decreases;
+		std::optional<std::uint64_t>       stack_limit;
+		std::uint64_t                      computed_stack_bytes = 0;
 		std::unique_ptr<Stmt>              body;
 		ExportLinkage                      export_linkage = ExportLinkage::None;
 		bool                               has_modifies   = false;

@@ -207,6 +207,7 @@ namespace Rhenium
 				case VerificationOperation::Load: return "load";
 				case VerificationOperation::Store: return "store";
 				case VerificationOperation::AllocateAutomatic: return "automatic.allocate";
+				case VerificationOperation::AllocationFailed: return "allocation.failed";
 				case VerificationOperation::Length: return "length";
 				case VerificationOperation::Index: return "index";
 				case VerificationOperation::SubSlice: return "subslice";
@@ -4365,6 +4366,24 @@ namespace Rhenium
 									m_function.instructions[allocation.value].region,
 								}
 							);
+							if (statement.else_branch)
+							{
+								const InstructionId failed_inst = Emit(
+									VerificationOperation::AllocationFailed,
+									TypeFor(Type::Bool()),
+									origin
+								);
+								const ValueId failed =
+									m_function.instructions[failed_inst.value].result;
+								const BlockId oom_block   = NewBlock("alloc.oom", origin);
+								const BlockId ready_block = NewBlock("alloc.ready", origin);
+								TerminateBranch(failed, oom_block, ready_block, origin, false);
+								SetCurrent(oom_block);
+								LowerStatement(*statement.else_branch, origin);
+								if (HasCurrent())
+									TerminateUnreachable(origin);
+								SetCurrent(ready_block);
+							}
 						}
 						if (statement.expression)
 						{

@@ -29,11 +29,13 @@ namespace Rhenium
 		std::vector<std::string>   extra_link_inputs;
 		std::string                target_triple;
 		LinkedOutputKind           output_kind = LinkedOutputKind::Executable;
-		ProofOptions               proof_options;
-		bool                       check_only  = false;
-		bool                       optimize    = true;
-		bool                       debug_info  = false;
-		bool                       link        = true;
+		ProofOptions                 proof_options;
+		std::optional<std::uint64_t> max_stack_bytes;
+		bool                         forbid_abort_alloc = false;
+		bool                         check_only         = false;
+		bool                         optimize           = true;
+		bool                         debug_info         = false;
+		bool                         link               = true;
 	};
 
 	struct CompileResult

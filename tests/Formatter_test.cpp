@@ -530,4 +530,22 @@ pub bounds.Span make(const bounds.Span[]items){bounds.Span s=bounds.Span{.lo=0,.
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, FormatsFallibleRuntimeArraysAndStackLimitIdempotently)
+	{
+		const std::string source = R"rhn(
+i32 work(usize n)requires n<=1024 stack_limit 512{u8[n]buf else{return -1;};return 0;}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(
+			formatted.find("i32 work(usize n)\nrequires n <= 1024\nstack_limit 512\n{\n"),
+			std::string::npos
+		);
+		EXPECT_NE(formatted.find("    u8[n] buf else {\n        return -1;\n    };\n"), std::string::npos);
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

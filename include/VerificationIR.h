@@ -204,6 +204,7 @@ namespace Rhenium
 		Load,
 		Store,
 		AllocateAutomatic,
+		AllocationFailed,
 		Length,
 		Index,
 		SubSlice,

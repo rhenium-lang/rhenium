@@ -731,4 +731,42 @@ requires data.len > 0
 		EXPECT_NE(res_o2.llvm_ir.find("!DICompileUnit"), std::string::npos);
 		EXPECT_NE(res_o2.llvm_ir.find("!DISubprogram(name: \"inspect_all\""), std::string::npos);
 	}
+
+	TEST(RheniumLLVMCodeGenerator, LowersFallibleRuntimeArrayWithoutAbort)
+	{
+		const std::string source = R"rhn(
+void mark(out u32 flag) {
+    flag = 1;
+}
+
+export c i32 try_alloc(usize n, out u32 cleanup_ran)
+requires n <= 4096
+{
+    cleanup_ran = 0;
+    defer mark(cleanup_ran);
+    u8[n] buf else {
+        return -1;
+    };
+    return buf.len > 0 ? i32(buf[0]) : 0;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		CheckOptions opts;
+		opts.forbid_abort_alloc = true;
+		SemanticModel semantics = TypeChecker().Check(*parsed.module, {}, opts);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("@calloc"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@free"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("allocation.failed:"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("allocation.ready:"), std::string::npos);
+		// Fallible allocation must emit zero references to `@abort`!
+		EXPECT_EQ(generated.llvm_ir.find("@abort"), std::string::npos) << generated.llvm_ir;
+	}
 }  // namespace

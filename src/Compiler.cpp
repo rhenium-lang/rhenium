@@ -395,7 +395,11 @@ namespace Rhenium
 		if (HasErrors(result.diagnostics))
 			return result;
 
-		SemanticModel semantics = TypeChecker().Check(*parsed.module, loaded_interfaces);
+		CheckOptions check_options;
+		check_options.forbid_abort_alloc = options.forbid_abort_alloc;
+		check_options.max_stack_bytes    = options.max_stack_bytes;
+		SemanticModel semantics =
+			TypeChecker().Check(*parsed.module, loaded_interfaces, check_options);
 		if (!HasErrors(semantics.diagnostics))
 			Prover().Prove(*parsed.module, semantics, options.proof_options);
 		Append(result.diagnostics, semantics.diagnostics);
@@ -408,7 +412,12 @@ namespace Rhenium
 			deps.reserve(loaded_interfaces.size());
 			for (const auto& iface: loaded_interfaces)
 				deps.push_back(InterfaceDependency{iface->module_name, iface->interface_hash});
-			InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module, deps);
+			InterfaceEmitResult emitted = SerializeModuleInterface(
+				*parsed.module,
+				deps,
+				InterfaceMetadata{},
+				semantics.function_stack_bytes
+			);
 			result.interface_hash       = emitted.interface_hash;
 			std::string write_err;
 			if (!WriteModuleInterfaceFile(*options.interface_path, emitted.bytes, write_err))
@@ -637,8 +646,10 @@ namespace Rhenium
 			CompileOptions unit_opts;
 			unit_opts.input_name    = unit.path;
 			unit_opts.target_triple = options.target_triple;
-			unit_opts.proof_options = options.proof_options;
-			unit_opts.optimize      = options.optimize;
+			unit_opts.proof_options      = options.proof_options;
+			unit_opts.max_stack_bytes    = options.max_stack_bytes;
+			unit_opts.forbid_abort_alloc = options.forbid_abort_alloc;
+			unit_opts.optimize           = options.optimize;
 			unit_opts.debug_info    = options.debug_info;
 			unit_opts.check_only    = options.check_only;
 			unit_opts.link          = false;

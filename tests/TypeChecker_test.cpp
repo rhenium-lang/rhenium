@@ -1973,4 +1973,193 @@ void bad_calls(u32 n, float64 x) {
 			EXPECT_TRUE(HasMessage(bad, "float-to-integer conversion"));
 		}
 	}
+
+	TEST(RheniumTypeChecker, ValidatesFallibleRuntimeArraysAndStaticStackBudgets)
+	{
+		// 1. Fallible runtime-sized arrays: return, break, continue, goto, and linear defer cleanup.
+		{
+			const std::string source = R"rhn(
+consume struct Handle { u32 fd; }
+void close_handle(consume Handle h) { _ = h.fd; }
+
+i32 fallible_paths(usize n)
+stack_limit 512
+{
+    Handle h = { .fd = 7 };
+    defer close_handle(h);
+    u8[n] buf else {
+        return -1;
+    };
+    for (usize i = 0; i < 4; i++) {
+        u8[n] tmp else {
+            break;
+        }
+        u8[n] tmp2 else {
+            continue;
+        }
+        _ = tmp.len + tmp2.len;
+    }
+    u8[n] late else {
+        goto fail;
+    }
+    return i32(buf.len == late.len ? 0 : 1);
+fail:
+    return -2;
+}
+)rhn";
+			ParseResult parsed = Parser(source).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			CheckOptions opts;
+			opts.forbid_abort_alloc = true;
+			opts.max_stack_bytes    = 512;
+			SemanticModel model     = TypeChecker().Check(*parsed.module, {}, opts);
+			for (const Diagnostic& d: model.diagnostics)
+				EXPECT_NE(d.severity, DiagnosticSeverity::Error) << d.message << ": " << d.detail;
+			EXPECT_FALSE(HasErrors(model.diagnostics));
+			ASSERT_TRUE(model.function_stack_bytes.count("fallible_paths") != 0);
+			EXPECT_LE(model.function_stack_bytes.at("fallible_paths"), 512u);
+		}
+
+		// 2. Rejects falling-through `else`, referencing unallocated variable inside `else`,
+		// leaking a linear handle inside `else`, and bare `T[n]` under `--no-abort-alloc`.
+		{
+			const std::string source = R"rhn(
+consume struct Handle { u32 fd; }
+void close_handle(consume Handle h) { _ = h.fd; }
+
+i32 bad_fallthrough(usize n) {
+    u32 x = 0;
+    u8[n] buf else {
+        x = 1;
+    };
+    return i32(x);
+}
+
+i32 bad_scope(usize n) {
+    u8[n] buf else {
+        return i32(buf.len == 0 ? 0 : 1);
+    };
+    return 0;
+}
+
+i32 bad_linear_leak(usize n) {
+    Handle h = { .fd = 1 };
+    u8[n] buf else {
+        return -1;
+    };
+    close_handle(h);
+    return 0;
+}
+
+i32 bad_infallible(usize n) {
+    u8[n] buf;
+    return i32(buf.len == 0 ? 0 : 1);
+}
+)rhn";
+			ParseResult parsed = Parser(source).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			CheckOptions opts;
+			opts.forbid_abort_alloc = true;
+			SemanticModel model     = TypeChecker().Check(*parsed.module, {}, opts);
+			auto          has_msg   = [&](const std::string& needle)
+			{
+				for (const Diagnostic& d: model.diagnostics)
+					if (d.message.find(needle) != std::string::npos
+					    || d.detail.find(needle) != std::string::npos)
+						return true;
+				return false;
+			};
+			EXPECT_TRUE(has_msg("allocation `else` handler must exit the current scope"));
+			EXPECT_TRUE(has_msg("unknown name `buf`"));
+			EXPECT_TRUE(has_msg("must be consumed before returning"));
+			EXPECT_TRUE(has_msg("forbidden by `--no-abort-alloc`"));
+		}
+
+		// 3. Static call-graph stack budgets: call chains, recursion cycles, extern stack_limit,
+		// and ignoring proof-only spec/lemma/assert calls.
+		{
+			const std::string source = R"rhn(
+extern void bounded_ext() stack_limit 128;
+extern void unbounded_ext();
+
+spec u32 big_spec(u32 x) {
+    return x;
+}
+
+lemma big_lemma(u32 x)
+ensures big_spec(x) == x
+{}
+
+void leaf() {
+    u8[2048] scratch;
+    scratch[0] = 1;
+}
+
+void ok_caller(u32 x)
+stack_limit 4096
+{
+    big_lemma(x);
+    assert big_spec(x) == x;
+    bounded_ext();
+    leaf();
+}
+
+void too_small()
+stack_limit 512
+{
+    leaf();
+}
+
+u32 direct_rec(u32 n)
+decreases n
+stack_limit 1024
+{
+    if (n == 0) { return 0; }
+    return direct_rec(n - 1);
+}
+
+u32 ping(u32 n)
+stack_limit 1024
+{
+    if (n == 0) { return 0; }
+    return pong(n - 1);
+}
+
+u32 pong(u32 n) {
+    if (n == 0) { return 0; }
+    return ping(n - 1);
+}
+
+void calls_unbounded_ext()
+stack_limit 1024
+{
+    unbounded_ext();
+}
+)rhn";
+			ParseResult   parsed = Parser(source).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel model = TypeChecker().Check(*parsed.module);
+			auto          has_msg = [&](const std::string& needle)
+			{
+				for (const Diagnostic& d: model.diagnostics)
+					if (d.message.find(needle) != std::string::npos
+					    || d.detail.find(needle) != std::string::npos)
+						return true;
+				return false;
+			};
+			// `ok_caller` succeeds and has a recorded worst-case stack bound > 2048.
+			ASSERT_TRUE(model.function_stack_bytes.count("ok_caller") != 0);
+			EXPECT_GT(model.function_stack_bytes.at("ok_caller"), 2048u);
+			EXPECT_LE(model.function_stack_bytes.at("ok_caller"), 4096u);
+			// `too_small` fails with exact call chain naming `too_small` -> `leaf`.
+			EXPECT_TRUE(has_msg("function `too_small` exceeds `stack_limit 512`"));
+			EXPECT_TRUE(has_msg("too_small"));
+			EXPECT_TRUE(has_msg("leaf ("));
+			// Direct and mutual recursion both fail with cycle diagnostics.
+			EXPECT_TRUE(has_msg("recursive call cycle: direct_rec -> direct_rec"));
+			EXPECT_TRUE(has_msg("recursive call cycle: ping -> pong -> ping"));
+			// Unannotated extern fails under `stack_limit`.
+			EXPECT_TRUE(has_msg("calls extern function `unbounded_ext` without a `stack_limit`"));
+		}
+	}
 }  // namespace

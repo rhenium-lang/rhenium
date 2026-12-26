@@ -1906,4 +1906,77 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesAndRunsFallibleAllocationOnSuccessAndRealOomWithDeferCleanup)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name         = "pass6e_fallible_alloc.rhn";
+		options.output_path        = output;
+		options.optimize           = true;
+		options.forbid_abort_alloc = true;
+		options.max_stack_bytes    = 2048;
+		CompileResult result       = Compiler().Compile(
+			R"rhn(
+void bump(out u32 counter)
+requires counter < u32.max
+{
+    counter += 1;
+}
+
+export c i32 fill_or_oom(usize n, out u32 cleaned)
+requires n <= (usize(1) << 56)
+stack_limit 512
+{
+    cleaned = 0;
+    defer bump(cleaned);
+    u8[n] buf else {
+        return -7;
+    };
+    u32 total = 0;
+    for (usize i = 0; i < buf.len; i++)
+    invariant i <= buf.len
+    {
+        buf[i] = u8(i & 7);
+    }
+    for (usize i = 0; i < buf.len; i++)
+    invariant i <= buf.len
+    {
+        wrapping {
+            total += u32(buf[i]);
+        }
+    }
+    return i32(total & 0x7fffffff);
+}
+
+i32 main()
+stack_limit 1024
+{
+    // 64 bytes of (i & 7) => 8 full cycles of (0+1+2+3+4+5+6+7 = 28) = 224.
+    u32 cleaned_ok = 0;
+    const i32 ok = fill_or_oom(64, cleaned_ok);
+    if (ok != 224 || cleaned_ok != 1) {
+        return 1;
+    }
+
+    // Requesting 2^56 bytes (64 PiB) exceeds virtual address space and makes calloc return NULL,
+    // exercising the `else` OOM handler and outer `defer` without calling `abort()`.
+    u32 cleaned_oom = 0;
+    const usize huge = usize(1) << 56;
+    const i32 oom = fill_or_oom(huge, cleaned_oom);
+    if (oom != -7 || cleaned_oom != 1) {
+        return 2;
+    }
+    return 0;
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

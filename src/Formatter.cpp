@@ -678,7 +678,8 @@ namespace Rhenium
 					function_body
 					&& (previous_parenthesis_wrapped || !function_body->contracts.empty()
 					    || !function_body->ensures.empty() || function_body->has_modifies
-					    || function_body->has_reads || function_body->decreases);
+					    || function_body->has_reads || function_body->decreases
+					    || function_body->stack_limit.has_value());
 				if (separate_function_body && !writer.LineStart())
 					writer.NewLine();
 				else
@@ -812,7 +813,9 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::KwRequires || token.kind == TokenKind::KwEnsures
 			    || token.kind == TokenKind::KwModifies || token.kind == TokenKind::KwReads
-			    || token.kind == TokenKind::KwDecreases)
+			    || token.kind == TokenKind::KwDecreases
+			    || (brace_depth == 0 && token.kind == TokenKind::Identifier
+			        && token.text == "stack_limit"))
 			{
 				if (!writer.LineStart())
 					writer.NewLine();

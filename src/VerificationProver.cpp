@@ -2237,6 +2237,7 @@ namespace Rhenium
 						term.value     = value.value;
 						break;
 					case VerificationOperation::AllocateAutomatic:
+					case VerificationOperation::AllocationFailed:
 					case VerificationOperation::SubSlice:
 					case VerificationOperation::BitExtract:
 					case VerificationOperation::ConstructAggregate:

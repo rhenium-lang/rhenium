@@ -433,9 +433,10 @@ namespace Rhenium
 	}
 
 	InterfaceEmitResult SerializeModuleInterface(
-		const Module&                           module,
-		const std::vector<InterfaceDependency>& dependencies,
-		const InterfaceMetadata&                metadata
+		const Module&                                         module,
+		const std::vector<InterfaceDependency>&               dependencies,
+		const InterfaceMetadata&                              metadata,
+		const std::unordered_map<std::string, std::uint64_t>& fn_stack_bytes
 	)
 	{
 		BinaryWriter payload;
@@ -573,6 +574,14 @@ namespace Rhenium
 						for (const auto& r: f.reads)
 							payload.WriteExprOpt(r.get());
 						payload.WriteExprOpt(f.decreases.get());
+						payload.Bool(f.stack_limit.has_value());
+						if (f.stack_limit)
+							payload.U64(*f.stack_limit);
+						const auto stack_it = fn_stack_bytes.find(f.name);
+						payload.U64(
+							stack_it != fn_stack_bytes.end() ? stack_it->second
+							                                 : f.computed_stack_bytes
+						);
 						// Runtime bodies and lemma bodies are intentionally omitted (opaque
 						// contract boundary); pure spec bodies are included for evaluation/unfolding.
 						payload.WriteStmtOpt(f.is_spec ? f.body.get() : nullptr);
@@ -848,6 +857,9 @@ namespace Rhenium
 						read_expr_vec(f->modifies);
 						read_expr_vec(f->reads);
 						f->decreases = reader.ReadExprOpt();
+						if (reader.Bool())
+							f->stack_limit = reader.U64();
+						f->computed_stack_bytes = reader.U64();
 						f->body      = reader.ReadStmtOpt();
 						decl->function = std::move(f);
 						break;

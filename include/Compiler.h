@@ -36,21 +36,24 @@ namespace Rhenium
 		bool                         check_only         = false;
 		bool                         optimize           = true;
 		bool                         debug_info         = false;
+		bool                         verify_translation = false;
+		TranslationValidationOptions translation_validation;
 		bool                         link               = true;
 	};
 
 	struct CompileResult
 	{
-		std::string             llvm_ir;
-		std::string             foreign_header;
-		std::vector<Diagnostic> diagnostics;
-		std::uint64_t           interface_hash        = 0;
-		bool                    object_emitted        = false;
-		bool                    header_emitted        = false;
-		bool                    interface_emitted     = false;
-		bool                    certificate_emitted   = false;
-		bool                    linked_output_emitted = false;
-		bool                    executable_linked     = false;
+		std::string                                llvm_ir;
+		std::string                                foreign_header;
+		std::vector<Diagnostic>                    diagnostics;
+		std::uint64_t                              interface_hash        = 0;
+		bool                                       object_emitted        = false;
+		bool                                       header_emitted        = false;
+		bool                                       interface_emitted     = false;
+		bool                                       certificate_emitted   = false;
+		bool                                       linked_output_emitted = false;
+		bool                                       executable_linked     = false;
+		std::optional<TranslationValidationResult> translation_validation;
 	};
 
 	class Compiler

@@ -167,8 +167,18 @@ namespace Rhenium
 				{
 					VerifyModule("LLVM module verification failed");
 				}
+				std::string pre_opt_ir;
 				if (!HasErrors(m_diagnostics) && m_options.optimize)
 				{
+					if (m_options.verify_translation)
+					{
+						char* pre_ir = LLVM().LLVMPrintModuleToString(m_module.get());
+						if (pre_ir)
+						{
+							pre_opt_ir = pre_ir;
+							LLVM().LLVMDisposeMessage(pre_ir);
+						}
+					}
 					PassBuilderOptionsPtr pass_options(LLVM().LLVMCreatePassBuilderOptions());
 					if (LLVMErrorRef pass_error = LLVM().LLVMRunPasses(
 							m_module.get(),
@@ -199,7 +209,18 @@ namespace Rhenium
 						result.llvm_ir = ir;
 						LLVM().LLVMDisposeMessage(ir);
 					}
-					if (object_path)
+					if (m_options.optimize && m_options.verify_translation && !pre_opt_ir.empty())
+					{
+						TranslationValidationResult tv = ValidateLLVMTranslation(
+							pre_opt_ir,
+							result.llvm_ir,
+							m_options.translation_validation
+						);
+						for (const Diagnostic& d: tv.diagnostics)
+							m_diagnostics.push_back(d);
+						result.translation_validation = std::move(tv);
+					}
+					if (!HasErrors(m_diagnostics) && object_path)
 					{
 						char*             error = nullptr;
 						std::vector<char> writable_path(object_path->begin(), object_path->end());

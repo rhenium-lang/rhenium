@@ -46,6 +46,8 @@ namespace Rhenium
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
 				   << "      --no-abort-alloc      Require explicit `else` OOM handlers on runtime arrays\n"
 				   << "      --max-stack-bytes=N   Enforce static call-graph worst-case stack budget\n"
+				   << "      --verify-translation  Validate pre-opt vs post-O2 LLVM IR refinement\n"
+				   << "      --translation-validator=MODE  Select validator: builtin (default) or alive-tv\n"
 				   << "  -g, --debug-info          Emit DWARF debug information\n"
 				   << "  -O0, -O2                  Select code-generation optimization\n";
 		}
@@ -470,6 +472,34 @@ namespace Rhenium
 				{
 					standard_error << "rheniumc: --max-stack-bytes requires a positive integer "
 					                  "byte count\n";
+					return 2;
+				}
+				continue;
+			}
+			if (options_active && argument == "--verify-translation")
+			{
+				options.verify_translation = true;
+				continue;
+			}
+			if (options_active && argument.compare(0, 24, "--translation-validator=") == 0)
+			{
+				const std::string mode = argument.substr(24);
+				if (mode == "builtin")
+				{
+					options.verify_translation               = true;
+					options.translation_validation.validator = TranslationValidatorKind::Builtin;
+				}
+				else if (mode == "alive-tv")
+				{
+					options.verify_translation               = true;
+					options.translation_validation.validator = TranslationValidatorKind::AliveTv;
+					if (const char* env = std::getenv("RHENIUM_ALIVE_TV"); env && *env)
+						options.translation_validation.alive_tv_path = env;
+				}
+				else
+				{
+					standard_error << "rheniumc: --translation-validator must be `builtin` or "
+					                  "`alive-tv`\n";
 					return 2;
 				}
 				continue;

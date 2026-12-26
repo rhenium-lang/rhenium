@@ -455,12 +455,15 @@ namespace Rhenium
 			parsed.module->name.empty() ? options.input_name : parsed.module->name;
 		codegen_options.source_path   = options.input_name;
 		codegen_options.target_triple = options.target_triple;
-		codegen_options.optimize      = options.optimize;
-		codegen_options.debug_info    = options.debug_info;
+		codegen_options.optimize               = options.optimize;
+		codegen_options.debug_info             = options.debug_info;
+		codegen_options.verify_translation     = options.verify_translation;
+		codegen_options.translation_validation = options.translation_validation;
 		LLVMCodegenResult generated =
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, codegen_options, object_path);
-		result.llvm_ir        = std::move(generated.llvm_ir);
-		result.object_emitted = generated.object_emitted;
+		result.llvm_ir                = std::move(generated.llvm_ir);
+		result.object_emitted         = generated.object_emitted;
+		result.translation_validation = std::move(generated.translation_validation);
 		Append(result.diagnostics, std::move(generated.diagnostics));
 		if (!HasErrors(result.diagnostics) && options.header_path)
 		{
@@ -661,8 +664,10 @@ namespace Rhenium
 			unit_opts.proof_options      = options.proof_options;
 			unit_opts.max_stack_bytes    = options.max_stack_bytes;
 			unit_opts.forbid_abort_alloc = options.forbid_abort_alloc;
-			unit_opts.optimize           = options.optimize;
-			unit_opts.debug_info    = options.debug_info;
+			unit_opts.optimize               = options.optimize;
+			unit_opts.debug_info             = options.debug_info;
+			unit_opts.verify_translation     = options.verify_translation;
+			unit_opts.translation_validation = options.translation_validation;
 			unit_opts.check_only    = options.check_only;
 			unit_opts.link          = false;
 			unit_opts.module_paths.push_back(staging_dir);

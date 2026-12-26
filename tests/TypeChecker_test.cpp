@@ -1864,4 +1864,76 @@ import mid.wrap;
 			EXPECT_TRUE(saw_stale);
 		}
 	}
+
+	TEST(RheniumTypeChecker, EnforcesTypeAliasesRefinementsAndMustUseRules)
+	{
+		// 1. Plain type alias, range refinement, slice `len` refinement, `must_use` + `_ = ...;`.
+		{
+			Checked ok = TypeCheck(R"rhn(
+type Byte = u8;
+type Month = u8 where 1..=12;
+type NonEmpty = const u8[] where len > 0;
+must_use union Res { void err; u32 ok; }
+must_use u32 compute(Month m, NonEmpty data) { return u32(m) + u32(data[0]); }
+Res make_res() { return .ok(1); }
+
+void caller(Month m, NonEmpty data) {
+    Byte b = data[0];
+    _ = b;
+    _ = compute(m, data);
+    _ = make_res();
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			EXPECT_FALSE(HasErrors(ok.model.diagnostics)) << ok.model.diagnostics.front().message;
+		}
+
+		// 2. Rejects discarding `must_use` function result and `must_use` type result.
+		{
+			Checked bad = TypeCheck(R"rhn(
+must_use u32 compute() { return 1; }
+must_use union Res { void err; u32 ok; }
+Res make_res() { return .ok(1); }
+void caller() {
+    compute();
+    make_res();
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad.parsed.diagnostics));
+			ASSERT_EQ(bad.model.diagnostics.size(), 2u);
+			EXPECT_NE(bad.model.diagnostics[0].message.find("must_use"), std::string::npos);
+			EXPECT_NE(bad.model.diagnostics[1].message.find("must_use"), std::string::npos);
+		}
+
+		// 3. Rejects `must_use` on void, cyclic aliases, uninitialized refined locals,
+		// non-bool `where`, `out` refinement mismatch, and `_ = consume_handle`.
+		{
+			Checked bad = TypeCheck(R"rhn(
+must_use void bad_void() {}
+type A = B;
+type B = A;
+type BadPred = u8 where self + 1;
+type Month = u8 where 1..=12;
+void clobber(out u8 x) { x = 99; }
+consume struct Handle { u32 fd; }
+void close(consume Handle h) { _ = h.fd; }
+void test_bad() {
+    Month uninit;
+    Month m = 3;
+    clobber(m);
+    Handle h = { .fd = 1 };
+    _ = h;
+    close(h);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad, "`must_use` cannot be applied to a `void` function"));
+			EXPECT_TRUE(HasMessage(bad, "cyclic type alias"));
+			EXPECT_TRUE(HasMessage(bad, "`where` predicate must have type bool"));
+			EXPECT_TRUE(HasMessage(bad, "requires an explicit initializer"));
+			EXPECT_TRUE(HasMessage(bad, "`out` argument refinement type must match"));
+			EXPECT_TRUE(HasMessage(bad, "cannot be discarded with `_`"));
+		}
+	}
 }  // namespace

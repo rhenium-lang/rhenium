@@ -937,6 +937,8 @@ namespace Rhenium
 
 	std::string Type::ToString() const
 	{
+		if (!refinement.empty())
+			return refinement;
 		switch (kind)
 		{
 			case Kind::Error: return "<error>";
@@ -1148,9 +1150,11 @@ namespace Rhenium
 		for (const auto& iface: m_model.imported_modules)
 		{
 			m_current_import_alias = iface->alias;
+			CheckTypeAliases(*iface->module, iface->alias);
 			CheckStructInvariants(*iface->module, iface->alias);
 		}
 		m_current_import_alias.clear();
+		CheckTypeAliases(module);
 		CheckStructInvariants(module);
 
 		for (const auto& iface: m_model.imported_modules)
@@ -1246,6 +1250,8 @@ namespace Rhenium
 			if (const auto tagged_union = m_model.unions.find(scoped);
 			    tagged_union != m_model.unions.end())
 				return tagged_union->second.type;
+			if (m_model.type_aliases.count(scoped) != 0)
+				return ResolveTypeAlias(scoped);
 		}
 		const auto enumeration = m_model.enums.find(syntax.name);
 		if (enumeration != m_model.enums.end())
@@ -1262,8 +1268,71 @@ namespace Rhenium
 		{
 			return tagged_union->second.type;
 		}
+		if (m_model.type_aliases.count(syntax.name) != 0)
+		{
+			return ResolveTypeAlias(syntax.name);
+		}
 		AddError(syntax.span, "unknown type `" + syntax.name + "`");
 		return Type::Error();
+	}
+
+	Type TypeChecker::ResolveTypeAlias(const std::string& key)
+	{
+		const auto found = m_model.type_aliases.find(key);
+		if (found == m_model.type_aliases.end())
+			return Type::Error();
+		TypeAliasSymbol& sym = found->second;
+		if (sym.resolve_state == 2)
+			return sym.resolved_type;
+		if (sym.resolve_state == 1)
+		{
+			AddError(
+				sym.declaration ? sym.declaration->span : SourceSpan{},
+				"cyclic type alias `" + key + "`"
+			);
+			sym.resolved_type = Type::Error();
+			sym.resolve_state = 2;
+			return Type::Error();
+		}
+		sym.resolve_state = 1;
+		const std::string saved_alias = m_current_import_alias;
+		if (sym.is_imported)
+		{
+			const std::size_t dot = key.find('.');
+			m_current_import_alias = dot != std::string::npos ? key.substr(0, dot) : std::string{};
+		}
+		else
+		{
+			m_current_import_alias.clear();
+		}
+		Type base = sym.declaration ? ResolveType(sym.declaration->base_type) : Type::Error();
+		m_current_import_alias = saved_alias;
+		if (base.kind == Type::Kind::Void)
+		{
+			AddError(
+				sym.declaration ? sym.declaration->base_type.span : SourceSpan{},
+				"`type` alias base type cannot be `void`"
+			);
+			base = Type::Error();
+		}
+		else if (base.kind == Type::Kind::DynamicArray)
+		{
+			AddError(
+				sym.declaration ? sym.declaration->base_type.span : SourceSpan{},
+				"`type` alias base type cannot be a runtime-sized array"
+			);
+			base = Type::Error();
+		}
+		sym.parent_refinement = base.refinement;
+		sym.base_type         = base;
+		sym.resolved_type     = base;
+		if (!base.IsError()
+		    && (sym.has_predicate || sym.is_must_use || !sym.parent_refinement.empty()))
+		{
+			sym.resolved_type.refinement = key;
+		}
+		sym.resolve_state = 2;
+		return sym.resolved_type;
 	}
 
 	Type TypeChecker::ResolveLocalType(const Stmt& statement)
@@ -1359,6 +1428,8 @@ namespace Rhenium
 				name = &declaration->structure->name;
 			else if (declaration->tagged_union)
 				name = &declaration->tagged_union->name;
+			else if (declaration->type_alias)
+				name = &declaration->type_alias->name;
 			else if (declaration->global)
 				name = &declaration->global->name;
 			if (name != nullptr && !names.insert(*name).second)
@@ -1413,6 +1484,7 @@ namespace Rhenium
 			symbol.name          = key;
 			symbol.type          = Type::Enumeration(key, underlying);
 			symbol.is_pub        = enumeration.is_pub || is_imported;
+			symbol.is_must_use   = enumeration.is_must_use;
 			symbol.is_imported   = is_imported;
 			symbol.origin_module = origin_module;
 			const std::uint64_t maximum       = IntegerMaximum(underlying);
@@ -1501,6 +1573,7 @@ namespace Rhenium
 			symbol.has_invariants = !structure.invariants.empty();
 			symbol.is_consume     = structure.is_consume;
 			symbol.is_pub         = structure.is_pub || is_imported;
+			symbol.is_must_use    = structure.is_must_use;
 			symbol.is_imported    = is_imported;
 			symbol.origin_module  = origin_module;
 			if (!m_model.structs.emplace(key, std::move(symbol)).second)
@@ -1537,6 +1610,7 @@ namespace Rhenium
 			symbol.name          = key;
 			symbol.type          = Type::TaggedUnion(key);
 			symbol.is_pub        = tagged_union.is_pub || is_imported;
+			symbol.is_must_use   = tagged_union.is_must_use;
 			symbol.is_imported   = is_imported;
 			symbol.origin_module = origin_module;
 			if (!m_model.unions.emplace(key, std::move(symbol)).second)
@@ -1544,6 +1618,51 @@ namespace Rhenium
 					tagged_union.span,
 					"duplicate union declaration `" + tagged_union.name + "`"
 				);
+		}
+
+		// Register type aliases and refinement types before resolving struct/union/function types.
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::TypeAlias || !declaration->type_alias)
+				continue;
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
+			const TypeAliasDecl& alias = *declaration->type_alias;
+			if (IsBuiltinTypeName(alias.name))
+			{
+				AddError(
+					alias.span,
+					"top-level name `" + alias.name + "` is reserved as a type name"
+				);
+				continue;
+			}
+			if (IsRuntimeReservedName(alias.name))
+			{
+				AddError(
+					alias.span,
+					"top-level name `" + alias.name + "` is reserved by the runtime"
+				);
+				continue;
+			}
+			const std::string key = qual(alias.name);
+			TypeAliasSymbol   symbol;
+			symbol.declaration   = &alias;
+			symbol.name          = key;
+			symbol.has_predicate = alias.predicate != nullptr;
+			symbol.is_must_use   = alias.is_must_use;
+			symbol.is_pub        = alias.is_pub || is_imported;
+			symbol.is_imported   = is_imported;
+			symbol.origin_module = origin_module;
+			if (!m_model.type_aliases.emplace(key, std::move(symbol)).second)
+				AddError(alias.span, "duplicate type declaration `" + alias.name + "`");
+		}
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::TypeAlias || !declaration->type_alias)
+				continue;
+			if (duplicate_declarations.count(declaration.get()) != 0)
+				continue;
+			ResolveTypeAlias(qual(declaration->type_alias->name));
 		}
 
 		// Resolve struct fields and union variants.
@@ -1677,6 +1796,8 @@ namespace Rhenium
 				bool contains_consume   = false;
 				auto check_nested_type  = [&](const auto& check_self, const Type& type) -> bool
 				{
+					if (TypeHasRefinementPredicate(type))
+						contains_invariant = true;
 					if (type.kind == Type::Kind::Struct)
 					{
 						auto nested = m_model.structs.find(type.name);
@@ -1967,6 +2088,12 @@ namespace Rhenium
 						"`spec` function cannot have `void` return type",
 						"use `lemma` for ghost proof procedures without a return value"
 					);
+				if (function.is_must_use && symbol.return_type.kind == Type::Kind::Void)
+					AddError(
+						function.return_type.span,
+						"`must_use` cannot be applied to a `void` function"
+					);
+				symbol.is_must_use = function.is_must_use;
 				for (const Parameter& parameter: function.parameters)
 				{
 					Type type = ResolveType(parameter.type);
@@ -2342,7 +2469,19 @@ namespace Rhenium
 						"mark `" + type.name + "` with `pub` or make `" + decl_name + "` private"
 					);
 			}
-			else if (type.kind == Type::Kind::Union)
+			if (!type.refinement.empty())
+			{
+				const auto it = m_model.type_aliases.find(type.refinement);
+				if (it != m_model.type_aliases.end() && !it->second.is_pub)
+					AddError(
+						span,
+						"public declaration `" + decl_name + "` exposes private type `"
+							+ type.refinement + "`",
+						"mark `" + type.refinement + "` with `pub` or make `" + decl_name
+							+ "` private"
+					);
+			}
+			if (type.kind == Type::Kind::Union)
 			{
 				const auto it = m_model.unions.find(type.name);
 				if (it != m_model.unions.end() && !it->second.is_pub)
@@ -2382,6 +2521,18 @@ namespace Rhenium
 							declaration->tagged_union->variants[vi].type.span,
 							declaration->tagged_union->name
 						);
+			}
+			else if (declaration->kind == Decl::Kind::TypeAlias && declaration->type_alias
+			         && declaration->type_alias->is_pub)
+			{
+				const auto it = m_model.type_aliases.find(declaration->type_alias->name);
+				if (it != m_model.type_aliases.end())
+					check_public_type(
+						check_public_type,
+						it->second.base_type,
+						declaration->type_alias->base_type.span,
+						declaration->type_alias->name
+					);
 			}
 			else if (declaration->kind == Decl::Kind::Global && declaration->global
 			         && declaration->global->is_pub)
@@ -2528,8 +2679,59 @@ namespace Rhenium
 		return true;
 	}
 
+	bool TypeChecker::TypeHasRefinementPredicate(const Type& type) const
+	{
+		std::string cur  = type.refinement;
+		unsigned    hops = 0;
+		while (!cur.empty() && hops < 32)
+		{
+			++hops;
+			const auto it = m_model.type_aliases.find(cur);
+			if (it == m_model.type_aliases.end())
+				break;
+			if (it->second.has_predicate)
+				return true;
+			cur = it->second.parent_refinement;
+		}
+		return false;
+	}
+
+	bool TypeChecker::TypeIsMustUse(const Type& type) const
+	{
+		std::string cur  = type.refinement;
+		unsigned    hops = 0;
+		while (!cur.empty() && hops < 32)
+		{
+			++hops;
+			const auto it = m_model.type_aliases.find(cur);
+			if (it == m_model.type_aliases.end())
+				break;
+			if (it->second.is_must_use)
+				return true;
+			cur = it->second.parent_refinement;
+		}
+		if (type.kind == Type::Kind::Struct)
+		{
+			const auto it = m_model.structs.find(type.name);
+			return it != m_model.structs.end() && it->second.is_must_use;
+		}
+		if (type.kind == Type::Kind::Union)
+		{
+			const auto it = m_model.unions.find(type.name);
+			return it != m_model.unions.end() && it->second.is_must_use;
+		}
+		if (type.kind == Type::Kind::Enum)
+		{
+			const auto it = m_model.enums.find(type.name);
+			return it != m_model.enums.end() && it->second.is_must_use;
+		}
+		return false;
+	}
+
 	bool TypeChecker::TypeContainsInvariants(const Type& type) const
 	{
+		if (TypeHasRefinementPredicate(type))
+			return true;
 		if (type.kind == Type::Kind::Struct)
 		{
 			const auto found = m_model.structs.find(type.name);
@@ -3006,6 +3208,47 @@ namespace Rhenium
 			ValidateOldSubtree(argument.get());
 		for (const auto& item: expression->initializers)
 			ValidateOldSubtree(item.value.get());
+	}
+
+	void TypeChecker::CheckTypeAliases(const Module& module, const std::string& import_alias)
+	{
+		for (const auto& declaration: module.declarations)
+		{
+			if (declaration->kind != Decl::Kind::TypeAlias || !declaration->type_alias)
+				continue;
+			const TypeAliasDecl& alias = *declaration->type_alias;
+			if (!alias.predicate)
+				continue;
+			const std::string key =
+				import_alias.empty() ? alias.name : import_alias + "." + alias.name;
+			const auto found = m_model.type_aliases.find(key);
+			if (found == m_model.type_aliases.end() || found->second.base_type.IsError())
+				continue;
+			PushScope();
+			const Type self_type = found->second.base_type.WithoutRefinement();
+			m_scopes.back().emplace("self", Variable{self_type, &alias, false});
+			if (self_type.IsSequence())
+				m_scopes.back().emplace(
+					"len",
+					Variable{Type::Integer(64, false, "usize"), &alias.base_type, false}
+				);
+			++m_contract_depth;
+			const Type     bool_type = Type::Bool();
+			ExpressionInfo condition = CheckExpression(*alias.predicate, &bool_type);
+			if (condition.type != Type::Bool() && !condition.type.IsError())
+				AddError(
+					alias.predicate->span,
+					"type refinement `where` predicate must have type bool",
+					"got " + condition.type.ToString()
+				);
+			if (!ContractExpressionsArePure(alias.predicate.get()))
+				AddError(
+					alias.predicate->span,
+					"type refinement `where` predicate must be pure"
+				);
+			--m_contract_depth;
+			PopScope();
+		}
 	}
 
 	void TypeChecker::CheckStructInvariants(const Module& module, const std::string& import_alias)
@@ -3501,6 +3744,34 @@ namespace Rhenium
 								+ "` cannot be discarded",
 							"bind it to a variable and pass it to a `consume` parameter or `defer`"
 						);
+					else
+					{
+						bool must_use_violation = TypeIsMustUse(value.type);
+						std::string must_use_what =
+							"value of `must_use` type `" + value.type.ToString() + "`";
+						if (statement.expression->kind == Expr::Kind::Call)
+						{
+							const auto call_it =
+								m_model.resolved_calls.find(statement.expression.get());
+							if (call_it != m_model.resolved_calls.end())
+							{
+								const auto fn_it = m_model.functions.find(call_it->second);
+								if (fn_it != m_model.functions.end() && fn_it->second.is_must_use)
+								{
+									must_use_violation = true;
+									must_use_what = "return value of `must_use` function `"
+									              + fn_it->second.name + "`";
+								}
+							}
+						}
+						if (must_use_violation && !value.type.IsError())
+							AddError(
+								statement.expression->span,
+								must_use_what + " cannot be discarded",
+								"bind the result to a variable, return it, or explicitly discard "
+								"with `_ = ...;`"
+							);
+					}
 					if (!ExpressionMayHaveSideEffects(statement.expression.get())
 					    && !value.type.IsError())
 					{
@@ -3524,6 +3795,31 @@ namespace Rhenium
 				{
 					if (!statement.condition)
 						break;
+					// Explicit discard statement `_ = expr;` satisfies `must_use` while still
+					// forbidding linear `consume` discards.
+					if (statement.operation == "=" && statement.condition->kind == Expr::Kind::Name
+					    && statement.condition->text == "_")
+					{
+						if (statement.expression)
+						{
+							ExpressionInfo value = CheckExpression(*statement.expression);
+							if (TypeContainsConsume(value.type))
+								AddError(
+									statement.expression->span,
+									"linear value of type `" + value.type.ToString()
+										+ "` cannot be discarded with `_`",
+									"bind it to a variable and pass it to a `consume` parameter or "
+									"`defer`"
+								);
+							else if (value.type.kind == Type::Kind::UntypedInteger)
+								RequireConcreteInteger(
+									*statement.expression,
+									value,
+									"a discard statement"
+								);
+						}
+						break;
+					}
 					const bool replacing_name =
 						statement.operation == "=" && statement.condition->kind == Expr::Kind::Name;
 					const bool prev_lhs       = m_checking_assignment_lhs;
@@ -5027,7 +5323,7 @@ namespace Rhenium
 								expression.span,
 								"integer unary operator requires an integer operand"
 							);
-						result.type = operand.type;
+						result.type = operand.type.WithoutRefinement();
 					}
 					else
 					{
@@ -5044,7 +5340,7 @@ namespace Rhenium
 								Type::Float(64),
 								"floating-point operand"
 							);
-						result.type = operand.type;
+						result.type = operand.type.WithoutRefinement();
 						if (expression.text == "+")
 						{
 							result.interval        = operand.interval;
@@ -5728,7 +6024,8 @@ namespace Rhenium
 			name = expression.first->text;
 			if (!m_current_import_alias.empty()
 			    && (m_model.functions.count(m_current_import_alias + "." + name) != 0
-			        || m_model.enums.count(m_current_import_alias + "." + name) != 0))
+			        || m_model.enums.count(m_current_import_alias + "." + name) != 0
+			        || m_model.type_aliases.count(m_current_import_alias + "." + name) != 0))
 				name = m_current_import_alias + "." + name;
 		}
 		else
@@ -5743,7 +6040,7 @@ namespace Rhenium
 		if ((!qualified_import_call
 		     && (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
 		         || name == "bool"))
-		    || m_model.enums.count(name) != 0)
+		    || m_model.enums.count(name) != 0 || m_model.type_aliases.count(name) != 0)
 		{
 			TypeSyntax syntax = TypeSyntax::Named(name, expression.first->span);
 			Type       target = ResolveType(syntax);
@@ -5789,8 +6086,11 @@ namespace Rhenium
 			                         || source.type == Type::Bool();
 			const bool target_integer = target.IsConcreteInteger()
 			                         || target.kind == Type::Kind::Enum || target == Type::Bool();
-			const bool allowed = target.IsConcreteFloat() ? source_integer || source.type.IsFloat()
-			                                              : target_integer && source_integer;
+			const bool alias_refinement_cast =
+				m_model.type_aliases.count(name) != 0 && source.type == target;
+			const bool allowed = alias_refinement_cast
+			                  || (target.IsConcreteFloat() ? source_integer || source.type.IsFloat()
+			                                               : target_integer && source_integer);
 			if (!allowed)
 			{
 				AddError(
@@ -5991,6 +6291,16 @@ namespace Rhenium
 						"expected " + parameter.type.ToString()
 							+ "; declare the array with `var` or accept `const` slice elements"
 					);
+				else if (!parameter.type.is_const
+				         && parameter.type.element->refinement != argument.type.element->refinement
+				         && (TypeHasRefinementPredicate(*parameter.type.element)
+				             || TypeHasRefinementPredicate(*argument.type.element)))
+					AddError(
+						expression.arguments[index]->span,
+						"mutable slice element refinement type must match destination",
+						"source is `" + argument.type.ToString() + "`, while destination requires `"
+							+ parameter.type.ToString() + "`"
+					);
 			}
 			else
 			{
@@ -6006,6 +6316,18 @@ namespace Rhenium
 				AddError(
 					expression.arguments[index]->span,
 					"`out` argument must be a mutable lvalue"
+				);
+			}
+			else if (parameter.out
+			         && parameter.type.refinement != argument.type.refinement
+			         && (TypeHasRefinementPredicate(parameter.type)
+			             || TypeHasRefinementPredicate(argument.type)))
+			{
+				AddError(
+					expression.arguments[index]->span,
+					"`out` argument refinement type must match parameter type",
+					"expected `" + parameter.type.ToString() + "`, got `"
+						+ argument.type.ToString() + "`"
 				);
 			}
 			if (m_current_function && m_contract_depth == 0)
@@ -6395,7 +6717,7 @@ namespace Rhenium
 				AddError(expression.second->span, "shift count must be an unsigned integer");
 				valid = false;
 			}
-			result.type = valid ? left.type : Type::Error();
+			result.type = valid ? left.type.WithoutRefinement() : Type::Error();
 			if (valid && left.interval.known && left.interval.lower == left.interval.upper
 			    && right.interval.known && right.interval.lower == right.interval.upper
 			    && right.interval.lower < left.type.bit_width)
@@ -6470,7 +6792,7 @@ namespace Rhenium
 					result.type = Type::Error();
 					return result;
 				}
-				result.type = left.type;
+				result.type = left.type.WithoutRefinement();
 				return result;
 			}
 			if (!left.type.IsConcreteInteger() || left.type != right.type)
@@ -6483,7 +6805,7 @@ namespace Rhenium
 				result.type = Type::Error();
 				return result;
 			}
-			result.type = left.type;
+			result.type = left.type.WithoutRefinement();
 			if (result.type.is_signed && result.type.bit_width <= 64)
 			{
 				if (const auto lhs = ExactWideConstant(left), rhs = ExactWideConstant(right);
@@ -7409,6 +7731,22 @@ namespace Rhenium
 		const std::string& context
 	)
 	{
+		if (target.kind == Type::Kind::Slice && !target.is_const && target.element
+		    && (value.type.kind == Type::Kind::Slice || value.type.kind == Type::Kind::Array
+		        || value.type.kind == Type::Kind::DynamicArray)
+		    && value.type.element && *target.element == *value.type.element
+		    && target.element->refinement != value.type.element->refinement
+		    && (TypeHasRefinementPredicate(*target.element)
+		        || TypeHasRefinementPredicate(*value.type.element)))
+		{
+			AddError(
+				expression.span,
+				"mutable slice element refinement type must match destination",
+				"source is `" + value.type.ToString() + "`, while destination requires `"
+					+ target.ToString() + "`"
+			);
+			return false;
+		}
 		if (value.type == target || value.type.IsError() || target.IsError())
 		{
 			return true;

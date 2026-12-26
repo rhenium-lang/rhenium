@@ -1763,4 +1763,64 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesRefinementTypesAndMustUseEndToEnd)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass6a_refinements.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+type Month = u8 where 1..=12;
+type NonEmpty = const u8[] where len > 0;
+must_use union Lookup { void missing; Month found; }
+
+Month next_month(Month m) {
+    if (m == 12) {
+        return 1;
+    }
+    return m + 1;
+}
+
+must_use u8 head_byte(NonEmpty data) {
+    return data[0];
+}
+
+Lookup parse_month(u8 raw) {
+    if (raw >= 1 && raw <= 12) {
+        return .found(raw);
+    }
+    return .missing;
+}
+
+i32 main() {
+    const u8[3] bytes = b"XYZ";
+    const u8 h = head_byte(bytes);
+    _ = head_byte(bytes);
+    Lookup r = parse_month(12);
+    match (r) {
+        .found(m) => {
+            Month n = next_month(m);
+            if (n == 1 && h == b'X') {
+                return 0;
+            }
+            return 2;
+        }
+        .missing => {
+            return 1;
+        }
+    }
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

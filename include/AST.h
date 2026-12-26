@@ -186,6 +186,7 @@ namespace Rhenium
 		bool                               has_modifies   = false;
 		bool                               has_reads      = false;
 		bool                               is_pub         = false;
+		bool                               is_must_use    = false;
 		bool                               is_inline      = false;
 		bool                               is_extern      = false;
 		bool                               is_spec        = false;
@@ -207,7 +208,8 @@ namespace Rhenium
 		std::string           name;
 		TypeSyntax            underlying_type;
 		std::vector<EnumCase> cases;
-		bool                  is_pub = false;
+		bool                  is_pub      = false;
+		bool                  is_must_use = false;
 	};
 
 	struct StructField
@@ -226,8 +228,9 @@ namespace Rhenium
 		std::string                        name;
 		std::vector<StructField>           fields;
 		std::vector<std::unique_ptr<Expr>> invariants;
-		bool                               is_consume = false;
-		bool                               is_pub     = false;
+		bool                               is_consume  = false;
+		bool                               is_pub      = false;
+		bool                               is_must_use = false;
 	};
 
 	struct UnionVariant
@@ -244,7 +247,19 @@ namespace Rhenium
 		SourceSpan                name_span;
 		std::string               name;
 		std::vector<UnionVariant> variants;
-		bool                      is_pub = false;
+		bool                      is_pub      = false;
+		bool                      is_must_use = false;
+	};
+
+	struct TypeAliasDecl
+	{
+		SourceSpan            span;
+		SourceSpan            name_span;
+		std::string           name;
+		TypeSyntax            base_type;
+		std::unique_ptr<Expr> predicate;
+		bool                  is_pub      = false;
+		bool                  is_must_use = false;
 	};
 
 	struct GlobalDecl
@@ -265,16 +280,18 @@ namespace Rhenium
 			Enum,
 			Struct,
 			Union,
+			TypeAlias,
 			Global,
 		};
 
-		Kind                          kind = Kind::Function;
-		SourceSpan                    span;
-		std::unique_ptr<FunctionDecl> function;
-		std::unique_ptr<EnumDecl>     enumeration;
-		std::unique_ptr<StructDecl>   structure;
-		std::unique_ptr<UnionDecl>    tagged_union;
-		std::unique_ptr<GlobalDecl>   global;
+		Kind                           kind = Kind::Function;
+		SourceSpan                     span;
+		std::unique_ptr<FunctionDecl>  function;
+		std::unique_ptr<EnumDecl>      enumeration;
+		std::unique_ptr<StructDecl>    structure;
+		std::unique_ptr<UnionDecl>     tagged_union;
+		std::unique_ptr<TypeAliasDecl> type_alias;
+		std::unique_ptr<GlobalDecl>    global;
 	};
 
 	struct ImportDecl

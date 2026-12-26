@@ -375,4 +375,28 @@ ensures result == bump_spec(x)
 		);
 		EXPECT_FALSE(ResolveModuleInterfacePath("math.missing", {flat_dir.string()}).has_value());
 	}
+
+	TEST(RheniumModuleInterface, RoundTripsPublicRefinementTypesAndMustUseFlags)
+	{
+		const std::string src = R"rhn(
+module cal.types;
+
+pub type Month = u8 where 1..=12;
+pub must_use type NonEmpty = const u8[] where len > 0;
+pub must_use u8 first(NonEmpty s) { return s[0]; }
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module, {});
+		std::string               err;
+		auto                      loaded =
+			DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded.has_value()) << err;
+		ASSERT_EQ(loaded->module->declarations.size(), 3u);
+		EXPECT_EQ(loaded->module->declarations[0]->kind, Decl::Kind::TypeAlias);
+		EXPECT_EQ(loaded->module->declarations[0]->type_alias->name, "Month");
+		EXPECT_NE(loaded->module->declarations[0]->type_alias->predicate, nullptr);
+		EXPECT_TRUE(loaded->module->declarations[1]->type_alias->is_must_use);
+		EXPECT_TRUE(loaded->module->declarations[2]->function->is_must_use);
+	}
 }  // namespace

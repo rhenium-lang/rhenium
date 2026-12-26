@@ -42,9 +42,19 @@ namespace Rhenium
 		void SynchronizeDeclaration();
 
 		std::unique_ptr<Decl> ParseDeclaration();
-		std::unique_ptr<Decl> ParseEnumDeclaration(bool is_pub);
-		std::unique_ptr<Decl> ParseStructDeclaration(bool is_consume, bool is_pub, SourceSpan begin);
-		std::unique_ptr<Decl> ParseUnionDeclaration(bool is_pub);
+		std::unique_ptr<Decl> ParseEnumDeclaration(bool is_pub, bool is_must_use);
+		std::unique_ptr<Decl> ParseStructDeclaration(
+			bool       is_consume,
+			bool       is_pub,
+			bool       is_must_use,
+			SourceSpan begin
+		);
+		std::unique_ptr<Decl> ParseUnionDeclaration(bool is_pub, bool is_must_use);
+		std::unique_ptr<Decl> ParseTypeAliasDeclaration(
+			bool       is_pub,
+			bool       is_must_use,
+			SourceSpan begin
+		);
 		std::unique_ptr<Decl> ParseGlobalDeclaration(
 			bool       is_pub,
 			SourceSpan begin,
@@ -54,6 +64,7 @@ namespace Rhenium
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
 			ExportLinkage export_linkage,
 			bool          is_pub,
+			bool          is_must_use,
 			bool          is_inline,
 			bool          is_extern,
 			bool          is_spec,

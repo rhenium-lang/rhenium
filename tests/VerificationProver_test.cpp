@@ -2645,4 +2645,86 @@ ensures result <= 12
 		EXPECT_LE(av + cv, 9);
 		EXPECT_EQ(av + bv + cv, 13);
 	}
+
+	TEST(RheniumVerificationProver, ProvesAndRejectsRefinementTypesWithCounterexamples)
+	{
+		// 1. Refinement types travel with values across parameters, returns, structs, and calls:
+		// `Month` (`1..=12`), `SummerMonth` (nested refinement), `NonEmpty` (`len > 0`).
+		ProvedSource ok = Prove(R"rhn(
+type Month = u8 where 1..=12;
+type SummerMonth = Month where 6..=8;
+type NonEmpty = const u8[] where len > 0;
+
+struct CalendarDay {
+    Month month;
+    u8 day;
+    invariant day >= 1 && day <= 31;
+}
+
+const Month january = 1;
+
+Month next_month(Month m) {
+    if (m == 12) {
+        return 1;
+    }
+    return m + 1;
+}
+
+u8 first_byte(NonEmpty data) {
+    return data[0];
+}
+
+u8 use_all(SummerMonth s) {
+    const u8[3] msg = b"abc";
+    const u8 head = first_byte(msg);
+    Month m = next_month(s);
+    CalendarDay d = { .month = m, .day = 15 };
+    const u8 zero_based = d.month - 1;
+    const u8[12] days = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    return days[zero_based] + (head - head) + (january - 1);
+}
+)rhn");
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// 2. Rejects out-of-range refinement literal `Month m = 13;` with `refinement_holds`.
+		ProvedSource bad_lit = Prove(R"rhn(
+type Month = u8 where 1..=12;
+Month bad() { return 13; }
+)rhn");
+		ASSERT_FALSE(bad_lit.proof.complete);
+		ASSERT_EQ(bad_lit.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(bad_lit.proof.diagnostics[0].obligation, "refinement_holds");
+
+		// 3. Rejects unguarded call to `NonEmpty` with concrete counterexample `data.len = 0`!
+		ProvedSource bad_slice = Prove(R"rhn(
+type NonEmpty = const u8[] where len > 0;
+u8 first(NonEmpty s) { return s[0]; }
+u8 bad(const u8[] data) { return first(data); }
+)rhn");
+		ASSERT_FALSE(bad_slice.proof.complete);
+		ASSERT_EQ(bad_slice.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(bad_slice.proof.diagnostics[0].obligation, "refinement_holds");
+		EXPECT_NE(bad_slice.proof.diagnostics[0].detail.find("data.len = 0"), std::string::npos);
+
+		// 4. Rejects bad global constant of refined type (`const Month bad = 0;`).
+		ProvedSource bad_global = Prove(R"rhn(
+type Month = u8 where 1..=12;
+const Month zero = 0;
+)rhn");
+		ASSERT_FALSE(bad_global.proof.complete);
+		EXPECT_EQ(bad_global.proof.diagnostics[0].obligation, "refinement_holds");
+
+		// 5. Rejects overflowing assignment to a refined variable (`m += 2;` when `m == 11`).
+		ProvedSource bad_assign = Prove(R"rhn(
+type Month = u8 where 1..=12;
+Month bad_step(Month m) {
+    m += 1;
+    return m;
+}
+)rhn");
+		ASSERT_FALSE(bad_assign.proof.complete);
+		EXPECT_EQ(bad_assign.proof.diagnostics[0].obligation, "refinement_holds");
+		EXPECT_NE(bad_assign.proof.diagnostics[0].detail.find("m = 12"), std::string::npos);
+	}
 }  // namespace

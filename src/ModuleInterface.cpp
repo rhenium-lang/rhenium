@@ -391,6 +391,7 @@ namespace Rhenium
 				case Decl::Kind::Enum: return decl.enumeration && decl.enumeration->is_pub;
 				case Decl::Kind::Struct: return decl.structure && decl.structure->is_pub;
 				case Decl::Kind::Union: return decl.tagged_union && decl.tagged_union->is_pub;
+				case Decl::Kind::TypeAlias: return decl.type_alias && decl.type_alias->is_pub;
 				case Decl::Kind::Global: return decl.global && decl.global->is_pub;
 			}
 			return false;
@@ -468,6 +469,7 @@ namespace Rhenium
 					{
 						const EnumDecl& e = *decl->enumeration;
 						payload.String(e.name);
+						payload.Bool(e.is_must_use);
 						payload.WriteType(e.underlying_type);
 						payload.U32(static_cast<std::uint32_t>(e.cases.size()));
 						for (const auto& c: e.cases)
@@ -482,6 +484,7 @@ namespace Rhenium
 						const StructDecl& s = *decl->structure;
 						payload.String(s.name);
 						payload.Bool(s.is_consume);
+						payload.Bool(s.is_must_use);
 						payload.U32(static_cast<std::uint32_t>(s.fields.size()));
 						for (const auto& f: s.fields)
 						{
@@ -498,12 +501,22 @@ namespace Rhenium
 					{
 						const UnionDecl& u = *decl->tagged_union;
 						payload.String(u.name);
+						payload.Bool(u.is_must_use);
 						payload.U32(static_cast<std::uint32_t>(u.variants.size()));
 						for (const auto& v: u.variants)
 						{
 							payload.String(v.name);
 							payload.WriteType(v.type);
 						}
+						break;
+					}
+				case Decl::Kind::TypeAlias:
+					{
+						const TypeAliasDecl& a = *decl->type_alias;
+						payload.String(a.name);
+						payload.Bool(a.is_must_use);
+						payload.WriteType(a.base_type);
+						payload.WriteExprOpt(a.predicate.get());
 						break;
 					}
 				case Decl::Kind::Global:
@@ -521,6 +534,7 @@ namespace Rhenium
 						payload.WriteType(f.return_type);
 						payload.U8(static_cast<std::uint8_t>(f.export_linkage));
 						payload.Bool(f.is_pub);
+						payload.Bool(f.is_must_use);
 						payload.Bool(f.is_inline);
 						payload.Bool(f.is_extern);
 						payload.Bool(f.is_spec);
@@ -650,6 +664,7 @@ namespace Rhenium
 						auto e             = std::make_unique<EnumDecl>();
 						e->is_pub          = true;
 						e->name            = reader.String();
+						e->is_must_use     = reader.Bool();
 						e->underlying_type = reader.ReadType();
 						const std::uint32_t case_count = reader.U32();
 						if (case_count > kMaxVecItems)
@@ -670,10 +685,11 @@ namespace Rhenium
 					}
 				case Decl::Kind::Struct:
 					{
-						auto s        = std::make_unique<StructDecl>();
-						s->is_pub     = true;
-						s->name       = reader.String();
-						s->is_consume = reader.Bool();
+						auto s         = std::make_unique<StructDecl>();
+						s->is_pub      = true;
+						s->name        = reader.String();
+						s->is_consume  = reader.Bool();
+						s->is_must_use = reader.Bool();
 						const std::uint32_t field_count = reader.U32();
 						if (field_count > kMaxVecItems)
 						{
@@ -704,9 +720,10 @@ namespace Rhenium
 					}
 				case Decl::Kind::Union:
 					{
-						auto u    = std::make_unique<UnionDecl>();
-						u->is_pub = true;
-						u->name   = reader.String();
+						auto u         = std::make_unique<UnionDecl>();
+						u->is_pub      = true;
+						u->name        = reader.String();
+						u->is_must_use = reader.Bool();
 						const std::uint32_t var_count = reader.U32();
 						if (var_count > kMaxVecItems)
 						{
@@ -722,6 +739,17 @@ namespace Rhenium
 							u->variants.push_back(std::move(v));
 						}
 						decl->tagged_union = std::move(u);
+						break;
+					}
+				case Decl::Kind::TypeAlias:
+					{
+						auto a         = std::make_unique<TypeAliasDecl>();
+						a->is_pub      = true;
+						a->name        = reader.String();
+						a->is_must_use = reader.Bool();
+						a->base_type   = reader.ReadType();
+						a->predicate   = reader.ReadExprOpt();
+						decl->type_alias = std::move(a);
 						break;
 					}
 				case Decl::Kind::Global:
@@ -747,6 +775,7 @@ namespace Rhenium
 						}
 						f->export_linkage = static_cast<ExportLinkage>(linkage_raw);
 						f->is_pub         = reader.Bool();
+						f->is_must_use    = reader.Bool();
 						f->is_inline      = reader.Bool();
 						f->is_extern      = reader.Bool();
 						f->is_spec        = reader.Bool();

@@ -1763,6 +1763,7 @@ namespace Rhenium
 					case VerificationOperation::TerminationCheck:
 					case VerificationOperation::LoopInvariant:
 					case VerificationOperation::StructInvariant:
+					case VerificationOperation::RefinementCheck:
 					case VerificationOperation::Discard:
 					case VerificationOperation::Invalid: return InvalidTerm;
 					case VerificationOperation::ReturnResult:
@@ -6598,6 +6599,8 @@ namespace Rhenium
 					return "establish the `invariant` before the loop and preserve it on every back edge";
 				case VerificationObligationKind::StructInvariant:
 					return "prove the field values satisfy the struct's `invariant` before constructing or mutating it";
+				case VerificationObligationKind::RefinementHolds:
+					return "establish the type's `where` refinement predicate with `requires`, a branch, or an `assert`";
 				default: return {};
 			}
 		}
@@ -9877,6 +9880,7 @@ namespace Rhenium
 						case VerificationOperation::Assert:
 						case VerificationOperation::EnsuresCheck:
 						case VerificationOperation::TerminationCheck:
+						case VerificationOperation::RefinementCheck:
 						case VerificationOperation::Discard: break;
 						default: return std::nullopt;
 					}
@@ -13505,6 +13509,47 @@ namespace Rhenium
 				}
 				return;
 			}
+			if (instruction.operation == VerificationOperation::RefinementCheck
+			    && instruction.operand_count == 1)
+			{
+				const TermId condition = OperandTerm(function, instruction, 0);
+				if (instruction.invariant_role == VerificationInvariantRole::Assume)
+				{
+					RefineTrue(condition, facts);
+					return;
+				}
+				if (emit)
+				{
+					const std::string type_name =
+						instruction.member ? std::string(m_module.String(instruction.member))
+						                   : std::string("<type>");
+					bool               ref_proved = ProveCondition(condition, facts);
+					SmtFallbackOutcome smt_out;
+					if (!ref_proved)
+						smt_out = TrySmtConditionFallback(
+							VerificationObligationKind::RefinementHolds,
+							condition,
+							facts
+						);
+					ref_proved = ref_proved || smt_out.proved;
+					Obligation(
+						VerificationObligationKind::RefinementHolds,
+						instruction.origin,
+						ref_proved,
+						"cannot establish refinement predicate for `" + type_name + "`",
+						"refinement predicate declared at line "
+							+ std::to_string(instruction.immediate),
+						std::move(smt_out.counterexample)
+					);
+					if (ref_proved)
+						RefineTrue(condition, facts);
+				}
+				else
+				{
+					RefineTrue(condition, facts);
+				}
+				return;
+			}
 			if (instruction.operation == VerificationOperation::SpecCall)
 			{
 				if (instruction.callee && InRange(instruction.callee, m_module.functions.size()))
@@ -14625,6 +14670,7 @@ namespace Rhenium
 			case VerificationObligationKind::TerminationDecreases: return "termination_decreases";
 			case VerificationObligationKind::LoopInvariant: return "loop_invariant";
 			case VerificationObligationKind::StructInvariant: return "struct_invariant";
+			case VerificationObligationKind::RefinementHolds: return "refinement_holds";
 			case VerificationObligationKind::PossibleCondition: return "possible_condition";
 			case VerificationObligationKind::NonredundantRequires: return "nonredundant_requires";
 			case VerificationObligationKind::AutomaticExtentFits: return "automatic_extent_fits";

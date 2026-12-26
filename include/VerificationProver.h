@@ -33,6 +33,7 @@ namespace Rhenium
 		TerminationDecreases,
 		LoopInvariant,
 		StructInvariant,
+		RefinementHolds,
 		PossibleCondition,
 		NonredundantRequires,
 		AutomaticExtentFits,

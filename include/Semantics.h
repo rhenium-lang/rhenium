@@ -44,7 +44,15 @@ namespace Rhenium
 		bool                  is_const     = false;
 		std::uint64_t         array_length = 0;
 		std::string           name;
+		std::string           refinement;
 		std::shared_ptr<Type> element;
+
+		Type WithoutRefinement() const
+		{
+			Type copy = *this;
+			copy.refinement.clear();
+			return copy;
+		}
 
 		static Type Error();
 		static Type UntypedInteger();
@@ -132,6 +140,7 @@ namespace Rhenium
 		std::vector<ParameterSymbol> parameters;
 		const void*                  result_symbol   = nullptr;
 		bool                         is_pub          = false;
+		bool                         is_must_use     = false;
 		bool                         is_imported     = false;
 		bool                         is_extern       = false;
 		bool                         is_spec         = false;
@@ -167,6 +176,7 @@ namespace Rhenium
 		Type                                           type;
 		std::unordered_map<std::string, std::uint64_t> cases;
 		bool                                           is_pub      = false;
+		bool                                           is_must_use = false;
 		bool                                           is_imported = false;
 		std::string                                    origin_module;
 	};
@@ -194,6 +204,7 @@ namespace Rhenium
 		bool                                          contains_invariants = false;
 		bool                                          is_consume          = false;
 		bool                                          is_pub              = false;
+		bool                                          is_must_use         = false;
 		bool                                          is_imported         = false;
 		std::string                                   origin_module;
 	};
@@ -222,8 +233,24 @@ namespace Rhenium
 		bool                                          contains_invariants = false;
 		bool                                          contains_consume    = false;
 		bool                                          is_pub              = false;
+		bool                                          is_must_use         = false;
 		bool                                          is_imported         = false;
 		std::string                                   origin_module;
+	};
+
+	struct TypeAliasSymbol
+	{
+		const TypeAliasDecl* declaration = nullptr;
+		std::string          name;
+		Type                 base_type;
+		Type                 resolved_type;
+		std::string          parent_refinement;
+		bool                 has_predicate = false;
+		bool                 is_must_use   = false;
+		bool                 is_pub        = false;
+		bool                 is_imported   = false;
+		std::string          origin_module;
+		std::uint8_t         resolve_state = 0;
 	};
 
 	struct UnionMatchArmInfo
@@ -247,6 +274,7 @@ namespace Rhenium
 		std::unordered_map<std::string, EnumSymbol>     enums;
 		std::unordered_map<std::string, StructSymbol>   structs;
 		std::unordered_map<std::string, UnionSymbol>    unions;
+		std::unordered_map<std::string, TypeAliasSymbol> type_aliases;
 		std::unordered_map<std::string, std::string>    import_aliases;
 		std::unordered_map<const Expr*, std::string>    resolved_calls;
 		std::unordered_map<const Expr*, std::string>    resolved_globals;
@@ -306,6 +334,7 @@ namespace Rhenium
 		};
 
 		Type           ResolveType(const TypeSyntax& syntax);
+		Type           ResolveTypeAlias(const std::string& key);
 		Type           ResolveLocalType(const Stmt& statement);
 		void           DeclareTopLevel(
 			const Module&      module,
@@ -333,8 +362,14 @@ namespace Rhenium
 			const Module&      module,
 			const std::string& import_alias = {}
 		);
+		void           CheckTypeAliases(
+			const Module&      module,
+			const std::string& import_alias = {}
+		);
 		void           ValidateOldSubtree(const Expr* expression);
 		bool           TypeContainsInvariants(const Type& type) const;
+		bool           TypeHasRefinementPredicate(const Type& type) const;
+		bool           TypeIsMustUse(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
 		bool           TypeContainsConsume(const Type& type) const;
 		void           RegisterLinearBinding(

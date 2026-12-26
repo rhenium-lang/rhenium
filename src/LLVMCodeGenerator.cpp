@@ -1752,6 +1752,14 @@ namespace Rhenium
 						break;
 					case Stmt::Kind::Assignment:
 						{
+							if (statement.operation == "=" && statement.condition
+							    && statement.condition->kind == Expr::Kind::Name
+							    && statement.condition->text == "_")
+							{
+								if (statement.expression)
+									EmitExpression(*statement.expression);
+								break;
+							}
 							LLVMValueRef          address = EmitAddress(*statement.condition);
 							const ExpressionInfo* target_info =
 								m_semantics.Get(statement.condition.get());
@@ -3261,6 +3269,12 @@ namespace Rhenium
 				if (m_semantics.functions.count(name) == 0)
 				{
 					Value source = EmitExpression(*expression.arguments.front());
+					if (!type.IsConcreteFloat() && !type.IsConcreteInteger()
+					    && type.kind != Type::Kind::Enum && type != Type::Bool())
+					{
+						source.type = type;
+						return source;
+					}
 					if (type.IsConcreteFloat())
 					{
 						if (source.type.IsConcreteFloat())

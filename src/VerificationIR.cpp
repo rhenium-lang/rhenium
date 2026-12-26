@@ -141,6 +141,7 @@ namespace Rhenium
 				case VerificationOperation::TerminationCheck:
 				case VerificationOperation::LoopInvariant:
 				case VerificationOperation::StructInvariant:
+				case VerificationOperation::RefinementCheck:
 				case VerificationOperation::LemmaCall:
 				case VerificationOperation::Discard: return false;
 				default: return true;
@@ -267,6 +268,7 @@ namespace Rhenium
 				case VerificationOperation::UnionTag: return "union.tag";
 				case VerificationOperation::UnionPayload: return "union.payload";
 				case VerificationOperation::StructInvariant: return "struct.invariant";
+				case VerificationOperation::RefinementCheck: return "refinement.check";
 				case VerificationOperation::Discard: return "discard";
 			}
 			return "invalid";
@@ -298,6 +300,7 @@ namespace Rhenium
 				case VerificationInvariantRole::BackEdge: return "back-edge";
 				case VerificationInvariantRole::ContinueEdge: return "continue-edge";
 				case VerificationInvariantRole::StructCheck: return "struct-check";
+				case VerificationInvariantRole::RefinementCheck: return "refinement-check";
 			}
 			return "invalid";
 		}
@@ -560,6 +563,12 @@ namespace Rhenium
 				VerificationInvariantRole role,
 				OriginId                  origin,
 				bool                      recursive
+			);
+			void     EmitRefinementForValue(
+				const Type&               type,
+				ValueId                   value,
+				VerificationInvariantRole role,
+				OriginId                  origin
 			);
 			void     EmitEnclosingStructInvariantChecks(const Expr& target, OriginId origin);
 			void     AddRecursivePlaceWriteEffects(
@@ -1881,6 +1890,22 @@ namespace Rhenium
 						m_function.instructions[store.value].region,
 					}
 				);
+				if (!parameter.out && !parameter.type.refinement.empty())
+				{
+					const PlaceId       param_place = m_function.symbols[symbol.value].place;
+					const InstructionId param_load =
+						Emit(VerificationOperation::Load, TypeFor(parameter.type), origin);
+					m_function.instructions[param_load.value].place = param_place;
+					if (InRange(param_place, m_function.places.size()))
+						m_function.instructions[param_load.value].region =
+							m_function.places[param_place.value].region;
+					EmitRefinementForValue(
+						parameter.type,
+						m_function.instructions[param_load.value].result,
+						VerificationInvariantRole::Assume,
+						origin
+					);
+				}
 				if (!parameter.out && parameter.type.kind == Type::Kind::Struct)
 				{
 					const auto struct_it = m_model.structs.find(parameter.type.name);
@@ -2168,6 +2193,75 @@ namespace Rhenium
 			m_current              = saved_current;
 		}
 
+		void FunctionBuilder::EmitRefinementForValue(
+			const Type&               type,
+			ValueId                   value,
+			VerificationInvariantRole role,
+			OriginId                  origin
+		)
+		{
+			if (type.refinement.empty() || !value || !HasCurrent())
+				return;
+			std::vector<const TypeAliasSymbol*> chain;
+			std::string                         cur  = type.refinement;
+			unsigned                            hops = 0;
+			while (!cur.empty() && hops < 32)
+			{
+				++hops;
+				const auto it = m_model.type_aliases.find(cur);
+				if (it == m_model.type_aliases.end())
+					break;
+				if (it->second.declaration && it->second.declaration->predicate)
+					chain.push_back(&it->second);
+				cur = it->second.parent_refinement;
+			}
+			std::reverse(chain.begin(), chain.end());
+			for (const TypeAliasSymbol* alias: chain)
+			{
+				if (!HasCurrent())
+					break;
+				const std::size_t saved      = m_invariant_bindings.size();
+				const OriginId    ref_origin = role == VerificationInvariantRole::Assume
+				                                 ? NewOrigin(
+													   alias->declaration->predicate->span,
+													   OriginKind::Contract,
+													   origin
+												   )
+				                                 : origin;
+				m_invariant_bindings.emplace_back(alias->declaration, value);
+				if (alias->base_type.IsSequence())
+				{
+					const InstructionId len_inst = Emit(
+						VerificationOperation::Length,
+						TypeFor(Type::Integer(64, false, "usize")),
+						ref_origin,
+						&value,
+						1
+					);
+					m_invariant_bindings.emplace_back(
+						&alias->declaration->base_type,
+						m_function.instructions[len_inst.value].result
+					);
+				}
+				const ValueId condition =
+					LowerExpression(*alias->declaration->predicate, ref_origin);
+				m_invariant_bindings.resize(saved);
+				if (!HasCurrent() || !condition)
+					continue;
+				const InstructionId instruction = Emit(
+					VerificationOperation::RefinementCheck,
+					VerificationTypeId::Invalid(),
+					ref_origin,
+					&condition,
+					1
+				);
+				m_function.instructions[instruction.value].invariant_role = role;
+				m_function.instructions[instruction.value].member         = String(alias->name);
+				m_function.instructions[instruction.value].immediate =
+					alias->declaration->predicate->span.begin.line;
+			}
+		}
+
 		void FunctionBuilder::EmitStructInvariantsForValues(
 			const StructSymbol&         structure,
 			const std::vector<ValueId>& field_values,
@@ -2175,7 +2269,23 @@ namespace Rhenium
 			OriginId                    origin
 		)
 		{
-			if (!structure.declaration || structure.declaration->invariants.empty())
+			if (!structure.declaration)
+				return;
+			const VerificationInvariantRole ref_role =
+				role == VerificationInvariantRole::Assume
+					? VerificationInvariantRole::Assume
+					: VerificationInvariantRole::RefinementCheck;
+			const std::size_t field_count =
+				std::min(structure.fields.size(), field_values.size());
+			for (std::size_t index = 0; index < field_count; ++index)
+				if (!structure.fields[index].type.refinement.empty() && field_values[index])
+					EmitRefinementForValue(
+						structure.fields[index].type,
+						field_values[index],
+						ref_role,
+						origin
+					);
+			if (structure.declaration->invariants.empty())
 				return;
 			const std::size_t saved = m_invariant_bindings.size();
 			const std::size_t count =
@@ -2224,9 +2334,28 @@ namespace Rhenium
 			{
 				for (const StructFieldSymbol& field: structure.fields)
 				{
+					const PlaceId child = FieldPlace(place, field.index);
+					if (!child)
+						continue;
 					if (field.type.kind == Type::Kind::Struct)
-						if (const PlaceId child = FieldPlace(place, field.index))
-							EmitStructInvariantsForPlace(field.type, child, role, origin, true);
+						EmitStructInvariantsForPlace(field.type, child, role, origin, true);
+					if (!field.type.refinement.empty())
+					{
+						const InstructionId load =
+							Emit(VerificationOperation::Load, TypeFor(field.type), origin);
+						m_function.instructions[load.value].place = child;
+						if (InRange(child, m_function.places.size()))
+							m_function.instructions[load.value].region =
+								m_function.places[child.value].region;
+						EmitRefinementForValue(
+							field.type,
+							m_function.instructions[load.value].result,
+							role == VerificationInvariantRole::Assume
+								? VerificationInvariantRole::Assume
+								: VerificationInvariantRole::RefinementCheck,
+							origin
+						);
+					}
 				}
 			}
 			if (!structure.has_invariants)
@@ -3055,19 +3184,63 @@ namespace Rhenium
 			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
 			if (!declaration)
 			{
-				const ExpressionInfo*       result_info = m_model.Get(&expression);
-				const VerificationOperation operation =
-					result_info && result_info->type.IsConcreteFloat()
-						? VerificationOperation::FloatingConvert
-						: VerificationOperation::Convert;
-				const InstructionId conversion = Emit(
-					operation,
-					TypeFor(expression),
-					origin,
-					arguments.data(),
-					arguments.size()
+				const ExpressionInfo* result_info = m_model.Get(&expression);
+				ValueId               converted   = ValueId::Invalid();
+				if (result_info
+				    && (result_info->type.IsConcreteFloat()
+				        || result_info->type.IsConcreteInteger()
+				        || result_info->type.kind == Type::Kind::Enum
+				        || result_info->type == Type::Bool()))
+				{
+					const VerificationOperation operation =
+						result_info->type.IsConcreteFloat()
+							? VerificationOperation::FloatingConvert
+							: VerificationOperation::Convert;
+					const InstructionId conversion = Emit(
+						operation,
+						TypeFor(expression),
+						origin,
+						arguments.data(),
+						arguments.size()
+					);
+					converted = m_function.instructions[conversion.value].result;
+				}
+				else if (!arguments.empty())
+				{
+					converted = arguments[0];
+				}
+				if (result_info && !result_info->type.refinement.empty() && converted)
+					EmitRefinementForValue(
+						result_info->type,
+						converted,
+						VerificationInvariantRole::RefinementCheck,
+						origin
+					);
+				return converted;
+			}
+
+			// Check refinement predicates on non-`out` callee parameters before calling.
+			{
+				const auto rc_pre     = m_model.resolved_calls.find(&expression);
+				const auto callee_pre = m_model.functions.find(
+					rc_pre != m_model.resolved_calls.end() ? rc_pre->second : declaration->name
 				);
-				return m_function.instructions[conversion.value].result;
+				if (callee_pre != m_model.functions.end())
+				{
+					const std::size_t pcount =
+						std::min(callee_pre->second.parameters.size(), arguments.size());
+					for (std::size_t pi = 0; pi < pcount; ++pi)
+					{
+						const ParameterSymbol& param = callee_pre->second.parameters[pi];
+						if (!param.out && !param.type.refinement.empty() && arguments[pi])
+							EmitRefinementForValue(
+								param.type,
+								arguments[pi],
+								VerificationInvariantRole::RefinementCheck,
+								origin
+							);
+					}
+				}
 			}
 
 			if (declaration == m_declaration && m_declaration->decreases && m_fn_decreases_place)
@@ -3158,6 +3331,13 @@ namespace Rhenium
 			const ValueId call_result = m_function.instructions[call.value].result;
 			if (callee != m_model.functions.end())
 			{
+				if (!callee->second.return_type.refinement.empty() && call_result)
+					EmitRefinementForValue(
+						callee->second.return_type,
+						call_result,
+						VerificationInvariantRole::Assume,
+						origin
+					);
 				const std::size_t count =
 					std::min(callee->second.parameters.size(), expression.arguments.size());
 				for (std::size_t index = 0; index < count; ++index)
@@ -3167,6 +3347,26 @@ namespace Rhenium
 						continue;
 					const Expr&           argument = *expression.arguments[index];
 					const ExpressionInfo* arg_info = m_model.Get(&argument);
+					if (arg_info && !parameter.type.refinement.empty()
+					    && IsDirectPlaceChain(argument))
+					{
+						const PlaceId       ap   = PlaceForExpression(argument, origin);
+						const InstructionId load = Emit(
+							VerificationOperation::Load,
+							TypeFor(parameter.type),
+							origin
+						);
+						m_function.instructions[load.value].place = ap;
+						if (InRange(ap, m_function.places.size()))
+							m_function.instructions[load.value].region =
+								m_function.places[ap.value].region;
+						EmitRefinementForValue(
+							parameter.type,
+							m_function.instructions[load.value].result,
+							VerificationInvariantRole::Assume,
+							origin
+						);
+					}
 					if (arg_info && arg_info->type.kind == Type::Kind::Struct
 					    && IsDirectPlaceChain(argument))
 					{
@@ -3447,6 +3647,23 @@ namespace Rhenium
 						            && m_model.unions.count(expression.first->first->text) != 0)))
 						{
 							const ValueId payload = LowerExpression(*expression.arguments[0], origin);
+							if (call_info->interval.known)
+							{
+								const auto uit = m_model.unions.find(call_info->type.name);
+								if (uit != m_model.unions.end()
+								    && call_info->interval.lower < uit->second.variants.size())
+								{
+									const Type& ptype =
+										uit->second.variants[call_info->interval.lower].type;
+									if (!ptype.refinement.empty())
+										EmitRefinementForValue(
+											ptype,
+											payload,
+											VerificationInvariantRole::RefinementCheck,
+											origin
+										);
+								}
+							}
 							const InstructionId instruction = Emit(
 								VerificationOperation::ConstructUnion,
 								TypeFor(expression),
@@ -3563,7 +3780,16 @@ namespace Rhenium
 								    : UnknownRegion(origin),
 							}
 						);
-						return m_function.instructions[instruction.value].result;
+						const ValueId indexed = m_function.instructions[instruction.value].result;
+						if (const ExpressionInfo* idx_info = m_model.Get(&expression);
+						    idx_info && !idx_info->type.refinement.empty())
+							EmitRefinementForValue(
+								idx_info->type,
+								indexed,
+								VerificationInvariantRole::Assume,
+								origin
+							);
+						return indexed;
 					}
 				case Expr::Kind::Member:
 					{
@@ -3858,7 +4084,7 @@ namespace Rhenium
 								field_values.data(),
 								field_values.size()
 							);
-							if (structure.has_invariants)
+							if (structure.has_invariants || structure.contains_invariants)
 								EmitStructInvariantsForValues(
 									structure,
 									field_values,
@@ -3873,6 +4099,23 @@ namespace Rhenium
 						{
 							const ValueId payload =
 								LowerExpression(*expression.initializers[0].value, origin);
+							if (info->interval.known)
+							{
+								const auto uit = m_model.unions.find(info->type.name);
+								if (uit != m_model.unions.end()
+								    && info->interval.lower < uit->second.variants.size())
+								{
+									const Type& ptype =
+										uit->second.variants[info->interval.lower].type;
+									if (!ptype.refinement.empty())
+										EmitRefinementForValue(
+											ptype,
+											payload,
+											VerificationInvariantRole::RefinementCheck,
+											origin
+										);
+								}
+							}
 							const InstructionId instruction = Emit(
 								VerificationOperation::ConstructUnion,
 								TypeFor(expression),
@@ -4010,6 +4253,13 @@ namespace Rhenium
 						if (statement.expression)
 						{
 							const ValueId value = LowerExpression(*statement.expression, origin);
+							if (!type->second.refinement.empty())
+								EmitRefinementForValue(
+									type->second,
+									value,
+									VerificationInvariantRole::RefinementCheck,
+									origin
+								);
 							if (type->second.kind == Type::Kind::Struct)
 								StoreStructPlace(
 									type->second,
@@ -4047,6 +4297,23 @@ namespace Rhenium
 										m_function.instructions[store.value].region,
 									}
 								);
+								if (!type->second.refinement.empty())
+								{
+									const InstructionId load = Emit(
+										VerificationOperation::Load,
+										TypeFor(type->second),
+										origin
+									);
+									m_function.instructions[load.value].place  = place;
+									m_function.instructions[load.value].region =
+										m_function.places[place.value].region;
+									EmitRefinementForValue(
+										type->second,
+										m_function.instructions[load.value].result,
+										VerificationInvariantRole::Assume,
+										origin
+									);
+								}
 							}
 						}
 						break;
@@ -4066,6 +4333,24 @@ namespace Rhenium
 					}
 					break;
 				case Stmt::Kind::Assignment:
+					if (statement.condition && statement.operation == "="
+					    && statement.condition->kind == Expr::Kind::Name
+					    && statement.condition->text == "_")
+					{
+						if (statement.expression)
+						{
+							const ValueId value = LowerExpression(*statement.expression, origin);
+							if (value)
+								Emit(
+									VerificationOperation::Discard,
+									VerificationTypeId::Invalid(),
+									origin,
+									&value,
+									1
+								);
+						}
+						break;
+					}
 					if (statement.condition
 					    && (statement.expression || statement.operation == "++"
 					        || statement.operation == "--"))
@@ -4165,6 +4450,13 @@ namespace Rhenium
 							const ValueId* first_store_operand = simple_name ? &store_operands[1]
 							                                                 : store_operands;
 							const std::size_t store_operand_count = simple_name ? 1 : 2;
+							if (target_info && !target_info->type.refinement.empty())
+								EmitRefinementForValue(
+									target_info->type,
+									value,
+									VerificationInvariantRole::RefinementCheck,
+									origin
+								);
 							const InstructionId store = Emit(
 								VerificationOperation::Store,
 								VerificationTypeId::Invalid(),
@@ -4244,6 +4536,18 @@ namespace Rhenium
 						const ValueId ret_val =
 							statement.expression ? LowerExpression(*statement.expression, origin)
 							                     : ValueId::Invalid();
+						if (ret_val && m_declaration)
+						{
+							const auto fn_sym = m_model.functions.find(m_symbol_key);
+							if (fn_sym != m_model.functions.end()
+							    && !fn_sym->second.return_type.refinement.empty())
+								EmitRefinementForValue(
+									fn_sym->second.return_type,
+									ret_val,
+									VerificationInvariantRole::RefinementCheck,
+									origin
+								);
+						}
 						EmitDefersToDepth(0, origin);
 						if (HasCurrent())
 						{
@@ -4634,6 +4938,22 @@ namespace Rhenium
 													RegionId::Invalid(),
 												}
 											);
+											if (!arm_info.payload_type.refinement.empty())
+											{
+												const InstructionId bload = Emit(
+													VerificationOperation::Load,
+													TypeFor(arm_info.payload_type),
+													origin
+												);
+												m_function.instructions[bload.value].place =
+													bind_place;
+												EmitRefinementForValue(
+													arm_info.payload_type,
+													m_function.instructions[bload.value].result,
+													VerificationInvariantRole::Assume,
+													origin
+												);
+											}
 										}
 									}
 									else
@@ -4684,6 +5004,22 @@ namespace Rhenium
 													RegionId::Invalid(),
 												}
 											);
+											if (!arm_info.payload_type.refinement.empty())
+											{
+												const InstructionId bload = Emit(
+													VerificationOperation::Load,
+													TypeFor(arm_info.payload_type),
+													origin
+												);
+												m_function.instructions[bload.value].place =
+													bind_place;
+												EmitRefinementForValue(
+													arm_info.payload_type,
+													m_function.instructions[bload.value].result,
+													VerificationInvariantRole::Assume,
+													origin
+												);
+											}
 										}
 									}
 								}
@@ -4872,7 +5208,15 @@ namespace Rhenium
 				m_function.origin = m_function_origin;
 				m_function.entry  = NewBlock("global.entry", m_function_origin);
 				SetCurrent(m_function.entry);
-				TerminateReturn(LowerExpression(*m_global->value, m_function_origin), m_function_origin);
+				const ValueId init_val = LowerExpression(*m_global->value, m_function_origin);
+				if (!symbol->second.type.refinement.empty() && init_val)
+					EmitRefinementForValue(
+						symbol->second.type,
+						init_val,
+						VerificationInvariantRole::RefinementCheck,
+						m_function_origin
+					);
+				TerminateReturn(init_val, m_function_origin);
 				return;
 			}
 			if (!m_declaration)
@@ -5598,14 +5942,15 @@ namespace Rhenium
 					if (instruction.operand_count != 1)
 						issue(instruction.origin, "loop invariant must have one condition operand");
 				}
-				else if (instruction.operation == VerificationOperation::StructInvariant)
+				else if (instruction.operation == VerificationOperation::StructInvariant
+				         || instruction.operation == VerificationOperation::RefinementCheck)
 				{
 					if (instruction.invariant_role == VerificationInvariantRole::None)
-						issue(instruction.origin, "struct invariant has no role");
+						issue(instruction.origin, "invariant/refinement check has no role");
 					if (instruction.operand_count != 1)
 						issue(
 							instruction.origin,
-							"struct invariant must have one condition operand"
+							"invariant/refinement check must have one condition operand"
 						);
 				}
 				else if (instruction.invariant_role != VerificationInvariantRole::None)

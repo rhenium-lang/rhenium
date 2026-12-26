@@ -21,6 +21,9 @@ namespace Rhenium
 			{     "enum",      TokenKind::KwEnum},
 			{   "struct",    TokenKind::KwStruct},
 			{    "union",     TokenKind::KwUnion},
+			{     "type",      TokenKind::KwType},
+			{    "where",     TokenKind::KwWhere},
+			{ "must_use",   TokenKind::KwMustUse},
 			{    "const",     TokenKind::KwConst},
 			{  "noalias",   TokenKind::KwNoAlias},
 			{      "out",       TokenKind::KwOut},
@@ -97,6 +100,9 @@ namespace Rhenium
 			case TokenKind::KwEnum: return "enum";
 			case TokenKind::KwStruct: return "struct";
 			case TokenKind::KwUnion: return "union";
+			case TokenKind::KwType: return "type";
+			case TokenKind::KwWhere: return "where";
+			case TokenKind::KwMustUse: return "must_use";
 			case TokenKind::KwConst: return "const";
 			case TokenKind::KwNoAlias: return "noalias";
 			case TokenKind::KwOut: return "out";

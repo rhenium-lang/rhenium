@@ -266,6 +266,7 @@ namespace Rhenium
 		UnionTag,
 		UnionPayload,
 		StructInvariant,
+		RefinementCheck,
 		Discard,
 	};
 
@@ -277,6 +278,7 @@ namespace Rhenium
 		BackEdge,
 		ContinueEdge,
 		StructCheck,
+		RefinementCheck,
 	};
 
 	struct VerificationValue

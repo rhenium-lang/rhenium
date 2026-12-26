@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Rhenium
@@ -29,6 +30,9 @@ namespace Rhenium
 		std::vector<std::string>   module_paths;
 		std::vector<std::string>   extra_link_inputs;
 		std::string                target_triple;
+		std::string                cpu = "generic";
+		std::string                features;
+		std::unordered_map<std::string, bool> cfg_flags;
 		LinkedOutputKind           output_kind = LinkedOutputKind::Executable;
 		ProofOptions                 proof_options;
 		std::optional<std::uint64_t> max_stack_bytes;

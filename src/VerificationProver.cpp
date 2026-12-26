@@ -1905,6 +1905,12 @@ namespace Rhenium
 						term.left      = operand(0);
 						break;
 					case VerificationOperation::RawPointer:
+					case VerificationOperation::WideLoad:
+					case VerificationOperation::CountTrailingZeros:
+					case VerificationOperation::CountLeadingZeros:
+					case VerificationOperation::ByteSwap:
+					case VerificationOperation::BitReverse:
+					case VerificationOperation::SimdMismatch16:
 					case VerificationOperation::NullConstant:
 						term.operation = TermOperation::Opaque;
 						term.value     = value.value;
@@ -9458,6 +9464,12 @@ namespace Rhenium
 					case VerificationOperation::BitExtract:
 					case VerificationOperation::Member:
 					case VerificationOperation::RawPointer:
+					case VerificationOperation::WideLoad:
+					case VerificationOperation::CountTrailingZeros:
+					case VerificationOperation::CountLeadingZeros:
+					case VerificationOperation::ByteSwap:
+					case VerificationOperation::BitReverse:
+					case VerificationOperation::SimdMismatch16:
 					case VerificationOperation::RangeHasNext:
 					case VerificationOperation::RangeElement:
 					case VerificationOperation::LookupTable: return;
@@ -13494,6 +13506,74 @@ namespace Rhenium
 					"wrap raw pointer dereference, address-of, or `raw_ptr` in an explicit "
 					"`unsafe { ... }` block"
 				);
+			if (instruction.operation == VerificationOperation::CountTrailingZeros
+			    || instruction.operation == VerificationOperation::CountLeadingZeros)
+			{
+				if (instruction.result && instruction.operand_count == 1)
+				{
+					const TermId arg = OperandTerm(function, instruction, 0);
+					const VerificationType* arg_ty = Type(arg);
+					const std::uint32_t     bits   = (arg_ty && arg_ty->bit_width > 0)
+					                                   ? arg_ty->bit_width
+					                                   : 64;
+					const Interval          iv     = EvaluateTerm(arg, facts);
+					Interval                res    = Interval{true, 0, static_cast<Int128>(bits)};
+					if (iv.known && iv.lower == iv.upper && iv.lower >= 0)
+					{
+						const std::uint64_t v = static_cast<std::uint64_t>(iv.lower);
+						std::uint32_t       c = bits;
+						if (instruction.operation == VerificationOperation::CountTrailingZeros)
+						{
+							if (v != 0)
+								c = static_cast<std::uint32_t>(__builtin_ctzll(v));
+						}
+						else
+						{
+							if (v != 0)
+								c = bits == 32
+								      ? static_cast<std::uint32_t>(
+											__builtin_clz(static_cast<std::uint32_t>(v))
+										)
+								      : static_cast<std::uint32_t>(__builtin_clzll(v));
+						}
+						res = Interval::Exact(static_cast<Int128>(c));
+					}
+					else if (iv.known && iv.lower >= 1)
+					{
+						res = Interval{true, 0, static_cast<Int128>(bits - 1)};
+					}
+					facts.intervals.Set(m_terms.ForValue(function.id, instruction.result), res);
+				}
+				return;
+			}
+			if (instruction.operation == VerificationOperation::SimdMismatch16)
+			{
+				if (instruction.result)
+					facts.intervals.Set(
+						m_terms.ForValue(function.id, instruction.result),
+						Interval{true, 0, 16}
+					);
+				return;
+			}
+			if (instruction.operation == VerificationOperation::WideLoad
+			    || instruction.operation == VerificationOperation::ByteSwap
+			    || instruction.operation == VerificationOperation::BitReverse)
+			{
+				if (instruction.result)
+				{
+					const VerificationType* res_ty = Type(instruction.type);
+					if (res_ty)
+					{
+						const Interval full = DeclaredInterval(*res_ty);
+						if (full.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								full
+							);
+					}
+				}
+				return;
+			}
 			if (instruction.operation == VerificationOperation::Index)
 			{
 				const TermId sequence = CanonicalAlias(OperandTerm(function, instruction, 0), facts);

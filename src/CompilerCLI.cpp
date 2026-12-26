@@ -40,6 +40,10 @@ namespace Rhenium
 				   << "      --static-library      Build a static library (use -o to name it)\n"
 				   << "      --shared-library      Build a shared library (use -o to name it)\n"
 				   << "      --target TRIPLE       Select an LLVM target triple\n"
+				   << "      --mcpu=CPU            Select target CPU (e.g. generic, native, skylake-avx512)\n"
+				   << "      --mattr=FEATURES      Pass comma-separated LLVM target feature flags\n"
+				   << "      --cfg NAME[=true|false], -D NAME[=true|false]\n"
+				   << "                            Set a compile-time `cfg(\"NAME\")` boolean flag\n"
 				   << "      --diagnostics=FORMAT  Select diagnostic output: text (default) or json\n"
 				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
 				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
@@ -225,6 +229,88 @@ namespace Rhenium
 					standard_error << "rheniumc: --target requires a triple\n";
 					return 2;
 				}
+				continue;
+			}
+			if (options_active
+			    && (argument == "--mcpu" || argument.compare(0, 7, "--mcpu=") == 0))
+			{
+				if (argument == "--mcpu")
+				{
+					if (++index == arguments.size())
+					{
+						standard_error << "rheniumc: --mcpu requires a CPU name\n";
+						return 2;
+					}
+					options.cpu = arguments[index];
+				}
+				else
+					options.cpu = argument.substr(7);
+				if (options.cpu.empty())
+				{
+					standard_error << "rheniumc: --mcpu requires a CPU name\n";
+					return 2;
+				}
+				continue;
+			}
+			if (options_active
+			    && (argument == "--mattr" || argument.compare(0, 8, "--mattr=") == 0))
+			{
+				if (argument == "--mattr")
+				{
+					if (++index == arguments.size())
+					{
+						standard_error << "rheniumc: --mattr requires a feature string\n";
+						return 2;
+					}
+					options.features = arguments[index];
+				}
+				else
+					options.features = argument.substr(8);
+				continue;
+			}
+			if (options_active
+			    && (argument == "--cfg" || argument.compare(0, 6, "--cfg=") == 0
+			        || argument == "-D" || (argument.size() > 2 && argument.compare(0, 2, "-D") == 0)))
+			{
+				std::string spec;
+				if (argument == "--cfg" || argument == "-D")
+				{
+					if (++index == arguments.size())
+					{
+						standard_error << "rheniumc: " << argument << " requires NAME[=true|false]\n";
+						return 2;
+					}
+					spec = arguments[index];
+				}
+				else if (argument.compare(0, 6, "--cfg=") == 0)
+					spec = argument.substr(6);
+				else
+					spec = argument.substr(2);
+				std::string flag_name = spec;
+				bool        flag_val  = true;
+				const std::size_t eq  = spec.find('=');
+				if (eq != std::string::npos)
+				{
+					flag_name               = spec.substr(0, eq);
+					const std::string rhs   = spec.substr(eq + 1);
+					if (rhs == "true" || rhs == "1")
+						flag_val = true;
+					else if (rhs == "false" || rhs == "0")
+						flag_val = false;
+					else
+					{
+						standard_error << "rheniumc: invalid boolean value `" << rhs
+									   << "` for compile-time flag `" << flag_name
+									   << "` (expected true|false|1|0)\n";
+						return 2;
+					}
+				}
+				if (flag_name.empty())
+				{
+					standard_error << "rheniumc: compile-time flag name cannot be empty\n";
+					return 2;
+				}
+				options.cfg_flags[flag_name] = flag_val;
 				continue;
 			}
 			if (options_active && argument == "--emit-ir")

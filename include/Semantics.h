@@ -110,10 +110,11 @@ namespace Rhenium
 		Type           type;
 		Interval       interval;
 		SignedConstant signed_constant;
-		const void*    symbol      = nullptr;
-		bool           is_wrapping = false;
-		bool           is_lvalue   = false;
-		bool           is_mutable  = false;
+		const void*         symbol        = nullptr;
+		std::optional<bool> comptime_bool = std::nullopt;
+		bool                is_wrapping   = false;
+		bool                is_lvalue     = false;
+		bool                is_mutable    = false;
 	};
 
 	struct ParameterSymbol
@@ -271,8 +272,9 @@ namespace Rhenium
 
 	struct CheckOptions
 	{
-		bool                         forbid_abort_alloc = false;
-		std::optional<std::uint64_t> max_stack_bytes;
+		bool                                  forbid_abort_alloc = false;
+		std::optional<std::uint64_t>          max_stack_bytes;
+		std::unordered_map<std::string, bool> cfg_flags;
 	};
 
 	struct SemanticModel
@@ -316,10 +318,11 @@ namespace Rhenium
 	private:
 		struct Variable
 		{
-			Type          type;
-			const void*   symbol     = nullptr;
-			bool          is_mutable = false;
-			std::uint32_t decl_scope = 0;
+			Type                type;
+			const void*         symbol        = nullptr;
+			bool                is_mutable    = false;
+			std::uint32_t       decl_scope    = 0;
+			std::optional<bool> comptime_bool = std::nullopt;
 		};
 
 		struct LifetimeEdge

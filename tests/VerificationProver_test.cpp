@@ -3161,4 +3161,63 @@ requires src.len >= 1
 		ASSERT_FALSE(bad.proof.complete);
 		EXPECT_TRUE(HasProofMessage(bad.proof, "index is in bounds"));
 	}
+
+	TEST(RheniumVerificationProver, ChecksBoundsAndTightRangesForWideBitAndSimdIntrinsics)
+	{
+		ProvedSource ok = Prove(R"rhn(
+u32 safe_intrinsics(const u8[] a, u8[] b, usize off, u64 diff)
+requires a.len <= 1_000_000
+requires b.len <= 1_000_000
+requires off <= a.len
+requires off + 16 <= a.len
+requires off + 16 <= b.len
+requires diff != 0
+ensures result <= 23
+{
+    const u64 v = load_le64(a, off);
+    store_le64(b, off, v);
+    const u32 mm = simd_mismatch_u8x16(a, off, b, off);
+    assert mm <= 16;
+    const u32 tz = ctz64(diff);
+    assert tz <= 63;
+    return mm + (tz >> 3);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// Soundness 1: out-of-bounds load_le64 must fail SubSlice bounds proof!
+		ProvedSource bad_load = Prove(R"rhn(
+u64 oob_load(const u8[] a, usize off)
+requires off + 7 <= a.len
+{
+    return load_le64(a, off);
+}
+)rhn");
+		ASSERT_FALSE(bad_load.proof.complete);
+
+		// Soundness 2: out-of-bounds simd_mismatch_u8x16 must fail bounds proof!
+		ProvedSource bad_simd = Prove(R"rhn(
+u32 oob_simd(const u8[] a, const u8[] b, usize off)
+requires off + 15 <= a.len
+requires off + 16 <= b.len
+{
+    return simd_mismatch_u8x16(a, off, b, off);
+}
+)rhn");
+		ASSERT_FALSE(bad_simd.proof.complete);
+
+		// Soundness 3: store_le32 through `const u8[]` must fail typechecking!
+		ProvedSource bad_const = Prove(R"rhn(
+void write_ro(const u8[] ro)
+requires ro.len >= 4
+{
+    store_le32(ro, 0, 123);
+}
+)rhn");
+		ASSERT_TRUE(HasErrors(bad_const.semantics.diagnostics));
+	}
 }  // namespace

@@ -360,6 +360,12 @@ namespace Rhenium
 				case VerificationOperation::FloatingCeil: return "float.ceil";
 				case VerificationOperation::FloatingRound: return "float.round";
 				case VerificationOperation::RawPointer: return "raw_pointer";
+				case VerificationOperation::WideLoad: return "wide.load";
+				case VerificationOperation::CountTrailingZeros: return "bit.ctz";
+				case VerificationOperation::CountLeadingZeros: return "bit.clz";
+				case VerificationOperation::ByteSwap: return "bit.bswap";
+				case VerificationOperation::BitReverse: return "bit.reverse";
+				case VerificationOperation::SimdMismatch16: return "simd.mismatch16";
 				case VerificationOperation::FloatingNegate: return "float.negate";
 				case VerificationOperation::FloatingAdd: return "float.add";
 				case VerificationOperation::FloatingSubtract: return "float.subtract";
@@ -3650,6 +3656,14 @@ namespace Rhenium
 
 		ValueId FunctionBuilder::LowerConditional(const Expr& expression, OriginId origin)
 		{
+			if (const ExpressionInfo* cond_info = m_model.Get(expression.first.get());
+			    cond_info && cond_info->comptime_bool.has_value())
+			{
+				return LowerExpression(
+					*cond_info->comptime_bool ? *expression.second : *expression.third,
+					origin
+				);
+			}
 			const ValueId condition = LowerCondition(*expression.first, origin);
 			const BlockId branch_block = m_current;
 			const BlockId then_block = NewBlock("conditional.then", origin);
@@ -3799,58 +3813,286 @@ namespace Rhenium
 			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
 			if (!declaration)
 			{
-				if (expression.first && expression.first->kind == Expr::Kind::Name
-				    && arguments.size() == 1)
+				if (expression.first && expression.first->kind == Expr::Kind::Name)
 				{
 					const std::string& fn_name = expression.first->text;
-					if (fn_name == "finite")
-						return EmitValue(
-							VerificationOperation::FloatingIsFinite,
+					if (arguments.size() == 1)
+					{
+						if (fn_name == "finite")
+							return EmitValue(
+								VerificationOperation::FloatingIsFinite,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "trunc")
+							return EmitValue(
+								VerificationOperation::FloatingTrunc,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "floor")
+							return EmitValue(
+								VerificationOperation::FloatingFloor,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "ceil")
+							return EmitValue(
+								VerificationOperation::FloatingCeil,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "round")
+							return EmitValue(
+								VerificationOperation::FloatingRound,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "raw_ptr")
+							return EmitValue(
+								VerificationOperation::RawPointer,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "ctz32" || fn_name == "ctz64")
+							return EmitValue(
+								VerificationOperation::CountTrailingZeros,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "clz32" || fn_name == "clz64")
+							return EmitValue(
+								VerificationOperation::CountLeadingZeros,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "bswap32" || fn_name == "bswap64")
+							return EmitValue(
+								VerificationOperation::ByteSwap,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "bitreverse32")
+							return EmitValue(
+								VerificationOperation::BitReverse,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "cfg" && info && info->comptime_bool.has_value())
+						{
+							const InstructionId bc = Emit(
+								VerificationOperation::BoolConstant,
+								TypeFor(expression),
+								origin
+							);
+							m_function.instructions[bc.value].immediate =
+								*info->comptime_bool ? 1 : 0;
+							return m_function.instructions[bc.value].result;
+						}
+					}
+					if ((fn_name == "load_le32" || fn_name == "load_le64") && arguments.size() == 2)
+					{
+						const std::uint64_t width    = fn_name == "load_le64" ? 8 : 4;
+						const Type          usize_ty = Type::Integer(64, false, "usize");
+						const InstructionId w_const =
+							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
+						m_function.instructions[w_const.value].immediate = width;
+						const ValueId add_ops[2] = {
+							arguments[1],
+							m_function.instructions[w_const.value].result
+						};
+						const ValueId end = EmitValue(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							add_ops,
+							2
+						);
+						const Type          slice_ty   = Type::Slice(Type::Integer(8, false, "u8"), true);
+						const ValueId       sub_ops[3] = {arguments[0], arguments[1], end};
+						const InstructionId sub        = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            sub_ops,
+                            3
+                        );
+						const RegionId reg =
+							RegionForExpression(*expression.arguments[0], origin);
+						m_function.instructions[sub.value].region = reg;
+						const InstructionId ld = Emit(
+							VerificationOperation::WideLoad,
 							TypeFor(expression),
 							origin,
 							arguments.data(),
-							1
+							2
 						);
-					if (fn_name == "trunc")
-						return EmitValue(
-							VerificationOperation::FloatingTrunc,
+						m_function.instructions[ld.value].region = reg;
+						if (reg)
+							AddEffect(
+								ld,
+								VerificationEffect{
+									VerificationEffectKind::ReadRegion,
+									PlaceId::Invalid(),
+									reg,
+								}
+							);
+						return m_function.instructions[ld.value].result;
+					}
+					if ((fn_name == "store_le32" || fn_name == "store_le64")
+					    && arguments.size() == 3)
+					{
+						const std::uint64_t width    = fn_name == "store_le64" ? 8 : 4;
+						const Type          usize_ty = Type::Integer(64, false, "usize");
+						const InstructionId w_const =
+							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
+						m_function.instructions[w_const.value].immediate = width;
+						const ValueId add_ops[2] = {
+							arguments[1],
+							m_function.instructions[w_const.value].result
+						};
+						const ValueId end = EmitValue(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							add_ops,
+							2
+						);
+						const Type          slice_ty   = Type::Slice(Type::Integer(8, false, "u8"), false);
+						const ValueId       sub_ops[3] = {arguments[0], arguments[1], end};
+						const InstructionId sub        = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            sub_ops,
+                            3
+                        );
+						const RegionId reg =
+							RegionForExpression(*expression.arguments[0], origin);
+						m_function.instructions[sub.value].region = reg;
+						const InstructionId st = Emit(
+							VerificationOperation::Discard,
+							VerificationTypeId::Invalid(),
+							origin,
+							arguments.data(),
+							3
+						);
+						if (reg)
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::WriteRegion,
+									PlaceId::Invalid(),
+									reg,
+								}
+							);
+						else
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::UnknownWrite,
+									PlaceId::Invalid(),
+									RegionId::Invalid(),
+								}
+							);
+						return ValueId::Invalid();
+					}
+					if (fn_name == "simd_mismatch_u8x16" && arguments.size() == 4)
+					{
+						const Type          usize_ty = Type::Integer(64, false, "usize");
+						const Type          slice_ty = Type::Slice(Type::Integer(8, false, "u8"), true);
+						const InstructionId w_const =
+							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
+						m_function.instructions[w_const.value].immediate = 16;
+						const ValueId w16 = m_function.instructions[w_const.value].result;
+
+						const ValueId a_add[2] = {arguments[1], w16};
+						const ValueId a_end    = EmitValue(
+                            VerificationOperation::CheckedAdd,
+                            TypeFor(usize_ty),
+                            origin,
+                            a_add,
+                            2
+                        );
+						const ValueId       a_sub_ops[3] = {arguments[0], arguments[1], a_end};
+						const InstructionId a_sub        = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            a_sub_ops,
+                            3
+                        );
+						const RegionId reg_a =
+							RegionForExpression(*expression.arguments[0], origin);
+						m_function.instructions[a_sub.value].region = reg_a;
+
+						const ValueId b_add[2] = {arguments[3], w16};
+						const ValueId b_end    = EmitValue(
+                            VerificationOperation::CheckedAdd,
+                            TypeFor(usize_ty),
+                            origin,
+                            b_add,
+                            2
+                        );
+						const ValueId       b_sub_ops[3] = {arguments[2], arguments[3], b_end};
+						const InstructionId b_sub        = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            b_sub_ops,
+                            3
+                        );
+						const RegionId reg_b =
+							RegionForExpression(*expression.arguments[2], origin);
+						m_function.instructions[b_sub.value].region = reg_b;
+
+						const InstructionId cmp = Emit(
+							VerificationOperation::SimdMismatch16,
 							TypeFor(expression),
 							origin,
 							arguments.data(),
-							1
+							4
 						);
-					if (fn_name == "floor")
-						return EmitValue(
-							VerificationOperation::FloatingFloor,
-							TypeFor(expression),
-							origin,
-							arguments.data(),
-							1
-						);
-					if (fn_name == "ceil")
-						return EmitValue(
-							VerificationOperation::FloatingCeil,
-							TypeFor(expression),
-							origin,
-							arguments.data(),
-							1
-						);
-					if (fn_name == "round")
-						return EmitValue(
-							VerificationOperation::FloatingRound,
-							TypeFor(expression),
-							origin,
-							arguments.data(),
-							1
-						);
-					if (fn_name == "raw_ptr")
-						return EmitValue(
-							VerificationOperation::RawPointer,
-							TypeFor(expression),
-							origin,
-							arguments.data(),
-							1
-						);
+						if (reg_a)
+							AddEffect(
+								cmp,
+								VerificationEffect{
+									VerificationEffectKind::ReadRegion,
+									PlaceId::Invalid(),
+									reg_a,
+								}
+							);
+						if (reg_b)
+							AddEffect(
+								cmp,
+								VerificationEffect{
+									VerificationEffectKind::ReadRegion,
+									PlaceId::Invalid(),
+									reg_b,
+								}
+							);
+						return m_function.instructions[cmp.value].result;
+					}
 				}
 				const ExpressionInfo* result_info = m_model.Get(&expression);
 				const ExpressionInfo* src_info =
@@ -5340,6 +5582,20 @@ namespace Rhenium
 					}
 				case Stmt::Kind::If:
 					{
+						if (const ExpressionInfo* cond_info = m_model.Get(statement.condition.get());
+						    cond_info && cond_info->comptime_bool.has_value())
+						{
+							if (*cond_info->comptime_bool)
+							{
+								if (statement.then_branch)
+									LowerStatement(*statement.then_branch, origin);
+							}
+							else if (statement.else_branch)
+							{
+								LowerStatement(*statement.else_branch, origin);
+							}
+							break;
+						}
 						const ValueId condition = LowerCondition(*statement.condition, origin);
 						const BlockId then_block = NewBlock("if.then", origin);
 						const BlockId else_block = NewBlock("if.else", origin);

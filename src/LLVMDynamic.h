@@ -25,6 +25,7 @@
 	X(LLVMBuildAdd)                                                                                \
 	X(LLVMBuildAlloca)                                                                             \
 	X(LLVMBuildAnd)                                                                                \
+	X(LLVMBuildBitCast)                                                                            \
 	X(LLVMBuildBr)                                                                                 \
 	X(LLVMBuildCall2)                                                                              \
 	X(LLVMBuildCondBr)                                                                             \
@@ -67,6 +68,7 @@
 	X(LLVMBuildUnreachable)                                                                        \
 	X(LLVMBuildXor)                                                                                \
 	X(LLVMBuildZExt)                                                                               \
+	X(LLVMByteOrder)                                                                               \
 	X(LLVMConstArray2)                                                                             \
 	X(LLVMConstInt)                                                                                \
 	X(LLVMConstNamedStruct)                                                                        \
@@ -122,6 +124,8 @@
 	X(LLVMGetEnumAttributeKindForName)                                                             \
 	X(LLVMGetErrorMessage)                                                                         \
 	X(LLVMGetFirstInstruction)                                                                     \
+	X(LLVMGetHostCPUFeatures)                                                                      \
+	X(LLVMGetHostCPUName)                                                                          \
 	X(LLVMGetInsertBlock)                                                                          \
 	X(LLVMGetIntTypeWidth)                                                                         \
 	X(LLVMGetNamedFunction)                                                                        \
@@ -160,6 +164,7 @@
 	X(LLVMTargetMachineEmitToFile)                                                                 \
 	X(LLVMTypeOf)                                                                                  \
 	X(LLVMValueAsMetadata)                                                                         \
+	X(LLVMVectorType)                                                                              \
 	X(LLVMVerifyModule)                                                                            \
 	X(LLVMVoidTypeInContext)                                                                       \
 	X(LLVMInitializeX86TargetInfo)                                                                 \

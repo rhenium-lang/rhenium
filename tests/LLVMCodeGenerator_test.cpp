@@ -864,4 +864,113 @@ requires idx < 512
 		EXPECT_NE(generated.llvm_ir.find("%const.struct.arg"), std::string::npos)
 			<< generated.llvm_ir;
 	}
+
+	TEST(RheniumLLVMCodeGenerator, LowersPortableWideBitAndSimdIntrinsicsAndNativeCpu)
+	{
+		const std::string source = R"rhn(
+export c u64 test_wide_and_bits(const u8[] src, u8[] dst, u64 x, u32 y)
+requires src.len >= 32
+requires dst.len >= 32
+{
+    const u32 w32 = load_le32(src, 0);
+    const u64 w64 = load_le64(src, 8);
+    store_le32(dst, 0, bswap32(w32));
+    store_le64(dst, 8, bswap64(w64));
+    const u32 mm = simd_mismatch_u8x16(src, 0, dst, 0);
+    const u32 c1 = ctz64(x) + clz64(x);
+    const u32 c2 = ctz32(y) + clz32(y);
+    const u32 rev = bitreverse32(y);
+    return u64(mm) + u64(c1) + u64(c2) + u64(rev & 255);
+}
+)rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics)) << semantics.diagnostics.front().message;
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		// 1. Verify unoptimized IR shapes + native CPU resolution.
+		LLVMCodegenOptions opts = UnoptimizedOptions();
+		opts.cpu                = "native";
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, opts);
+		ASSERT_FALSE(HasErrors(generated.diagnostics)) << generated.diagnostics.front().detail;
+		EXPECT_NE(generated.llvm_ir.find("load i32, ptr"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("load i64, ptr"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("align 1"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("<16 x i8>"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("llvm.cttz.i16"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("llvm.cttz.i64"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("llvm.ctlz.i32"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("llvm.bswap.i64"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("llvm.bitreverse.i32"), std::string::npos);
+
+		// 2. Verify optimized native codegen + AArch64 NEON cross-target codegen!
+		LLVMCodegenOptions opt_native;
+		opt_native.optimize = true;
+		opt_native.cpu      = "native";
+		LLVMCodegenResult native_res =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, opt_native);
+		ASSERT_FALSE(HasErrors(native_res.diagnostics)) << native_res.diagnostics.front().detail;
+
+		LLVMCodegenOptions arm64;
+		arm64.optimize      = true;
+		arm64.target_triple = "aarch64-unknown-linux-gnu";
+		LLVMCodegenResult arm64_res =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, arm64);
+		ASSERT_FALSE(HasErrors(arm64_res.diagnostics)) << arm64_res.diagnostics.front().detail;
+	}
+
+	TEST(RheniumLLVMCodeGenerator, EvaluatesAndPrunesCompileTimeCfgFlags)
+	{
+		const std::string source = R"rhn(
+const bool kFast = cfg("fast_mode");
+const u32 kLimit = kFast ? 4 : 128;
+
+u32 slow_helper(u32 x) requires x <= 1000 ensures result <= 1100 { return x + 100; }
+u32 fast_helper(u32 x) requires x <= 1000 ensures result <= 1007 { return x + 7; }
+
+export c u32 select_mode(u32 x)
+requires x <= 1000
+{
+    if (kFast) {
+        return fast_helper(x) + kLimit;
+    } else {
+        return slow_helper(x) + kLimit;
+    }
+}
+)rhn";
+		ParseResult parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+
+		// Default: fast_mode == false -> only slow_helper emitted, zero dead-branch error!
+		{
+			CheckOptions  chk;
+			SemanticModel sem = TypeChecker().Check(*parsed.module, {}, chk);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenResult gen =
+				LLVMCodeGenerator().Generate(*parsed.module, sem, UnoptimizedOptions());
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("call i32 @slow_helper"), std::string::npos);
+			EXPECT_EQ(gen.llvm_ir.find("call i32 @fast_helper"), std::string::npos);
+		}
+
+		// Enabled: --cfg fast_mode=true -> only fast_helper emitted!
+		{
+			CheckOptions chk;
+			chk.cfg_flags["fast_mode"] = true;
+			SemanticModel sem = TypeChecker().Check(*parsed.module, {}, chk);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenResult gen =
+				LLVMCodeGenerator().Generate(*parsed.module, sem, UnoptimizedOptions());
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("call i32 @fast_helper"), std::string::npos);
+			EXPECT_EQ(gen.llvm_ir.find("call i32 @slow_helper"), std::string::npos);
+		}
+	}
 }  // namespace

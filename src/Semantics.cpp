@@ -2776,7 +2776,10 @@ namespace Rhenium
 					!m_current_import_alias.empty() ? m_current_import_alias + "." + raw : raw;
 				if (!IsIntegerTypeName(raw) && !IsFloatTypeName(raw) && raw != "float8"
 				    && raw != "bool" && raw != "finite" && raw != "trunc" && raw != "floor"
-				    && raw != "ceil" && raw != "round" && m_model.enums.count(scoped) == 0
+				    && raw != "ceil" && raw != "round" && raw != "ctz32" && raw != "ctz64"
+				    && raw != "clz32" && raw != "clz64" && raw != "bswap32" && raw != "bswap64"
+				    && raw != "bitreverse32" && raw != "load_le32" && raw != "load_le64"
+				    && raw != "simd_mismatch_u8x16" && raw != "cfg" && m_model.enums.count(scoped) == 0
 				    && m_model.enums.count(raw) == 0 && m_model.type_aliases.count(scoped) == 0
 				    && m_model.type_aliases.count(raw) == 0)
 				{
@@ -3904,10 +3907,25 @@ namespace Rhenium
 						);
 					}
 					else
+					{
+						std::optional<bool> var_comptime;
+						if (statement.is_const && statement.expression && type == Type::Bool())
+						{
+							if (const ExpressionInfo* init_info =
+							        m_model.Get(statement.expression.get()))
+								var_comptime = init_info->comptime_bool;
+						}
 						m_scopes.back().emplace(
 							statement.name,
-							Variable{type, &statement, !statement.is_const, scope_depth}
+							Variable{
+								type,
+								&statement,
+								!statement.is_const,
+								scope_depth,
+								var_comptime,
+							}
 						);
+					}
 					break;
 				}
 			case Stmt::Kind::Expression:
@@ -5214,10 +5232,14 @@ namespace Rhenium
 					const Variable* variable = LookupVariable(expression.text);
 					if (variable)
 					{
-						result.type       = variable->type;
-						result.symbol     = variable->symbol;
-						result.is_lvalue  = true;
-						result.is_mutable = variable->is_mutable;
+						result.type          = variable->type;
+						result.symbol        = variable->symbol;
+						result.is_lvalue     = true;
+						result.is_mutable    = variable->is_mutable;
+						result.comptime_bool = variable->comptime_bool;
+						if (variable->comptime_bool)
+							result.interval =
+								Interval::Exact(*variable->comptime_bool ? 1 : 0);
 						if (!m_checking_assignment_lhs && variable->symbol)
 						{
 							const auto lin_it = m_linear_states.find(variable->symbol);
@@ -5258,6 +5280,7 @@ namespace Rhenium
 							{
 								result.interval        = initializer->interval;
 								result.signed_constant = initializer->signed_constant;
+								result.comptime_bool   = initializer->comptime_bool;
 							}
 						}
 						break;
@@ -5492,6 +5515,12 @@ namespace Rhenium
 						if (operand.type != Type::Bool() && !operand.type.IsError())
 							AddError(expression.span, "operator `!` requires bool");
 						result.type = Type::Bool();
+						if (operand.comptime_bool)
+						{
+							result.comptime_bool = !(*operand.comptime_bool);
+							result.interval =
+								Interval::Exact(*result.comptime_bool ? 1 : 0);
+						}
 					}
 					else if (expression.text == "&")
 					{
@@ -5660,6 +5689,14 @@ namespace Rhenium
 							"conditional branches must have the same exact type"
 						);
 					result.type = then_value.type;
+					if (condition.comptime_bool.has_value())
+					{
+						const ExpressionInfo& chosen =
+							*condition.comptime_bool ? then_value : else_value;
+						result.interval        = chosen.interval;
+						result.signed_constant = chosen.signed_constant;
+						result.comptime_bool   = chosen.comptime_bool;
+					}
 					if (TypeContainsConsume(result.type))
 						AddError(
 							expression.span,
@@ -6381,6 +6418,244 @@ namespace Rhenium
 			result.type = Type::Pointer(arg.type.element->WithoutRefinement(), is_const);
 			return result;
 		}
+		if (!qualified_import_call
+		    && (name == "ctz32" || name == "ctz64" || name == "clz32" || name == "clz64"
+		        || name == "bswap32" || name == "bswap64" || name == "bitreverse32")
+		    && m_model.functions.count(name) == 0)
+		{
+			const bool is64     = (name == "ctz64" || name == "clz64" || name == "bswap64");
+			const Type arg_type = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+			const Type ret_type =
+				name == "bswap64" ? Type::Integer(64, false, "u64") : Type::Integer(32, false, "u32");
+			if (expression.arguments.size() != 1)
+			{
+				AddError(
+					expression.span,
+					"`" + name + "` requires exactly one `" + arg_type.ToString() + "` argument"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo arg = CheckExpression(*expression.arguments[0], &arg_type);
+			if (!MakeAssignable(*expression.arguments[0], arg, arg_type, "`" + name + "` argument"))
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = ret_type;
+			return result;
+		}
+		if (!qualified_import_call && (name == "load_le32" || name == "load_le64")
+		    && m_model.functions.count(name) == 0)
+		{
+			const bool is64     = (name == "load_le64");
+			const Type ret_type = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+			const Type idx_type = Type::Integer(64, false, "usize");
+			if (expression.arguments.size() != 2)
+			{
+				AddError(
+					expression.span,
+					"`" + name + "` requires `(const u8[] seq, usize offset)`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo seq = CheckExpression(*expression.arguments[0]);
+			ExpressionInfo off = CheckExpression(*expression.arguments[1], &idx_type);
+			if (seq.type.IsError() || off.type.IsError())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			if (!seq.type.IsSequence() || !seq.type.element
+			    || !seq.type.element->IsConcreteInteger() || seq.type.element->is_signed
+			    || seq.type.element->bit_width != 8)
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"`" + name + "` requires a `u8` slice or array as its first argument",
+					"got " + seq.type.ToString()
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (!MakeAssignable(*expression.arguments[1], off, idx_type, "`" + name + "` offset"))
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = ret_type;
+			return result;
+		}
+		if (!qualified_import_call && (name == "store_le32" || name == "store_le64")
+		    && m_model.functions.count(name) == 0)
+		{
+			if (m_contract_depth != 0 || m_in_lemma
+			    || (m_current_function && m_current_function->is_spec))
+				AddError(
+					expression.span,
+					"`" + name + "` cannot be used inside specifications, contracts, or lemmas"
+				);
+			const bool is64     = (name == "store_le64");
+			const Type val_type = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+			const Type idx_type = Type::Integer(64, false, "usize");
+			if (expression.arguments.size() != 3)
+			{
+				AddError(
+					expression.span,
+					"`" + name + "` requires `(u8[] seq, usize offset, " + val_type.ToString()
+						+ " val)`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo seq = CheckExpression(*expression.arguments[0]);
+			ExpressionInfo off = CheckExpression(*expression.arguments[1], &idx_type);
+			ExpressionInfo val = CheckExpression(*expression.arguments[2], &val_type);
+			if (seq.type.IsError() || off.type.IsError() || val.type.IsError())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			if (!seq.type.IsSequence() || !seq.type.element
+			    || !seq.type.element->IsConcreteInteger() || seq.type.element->is_signed
+			    || seq.type.element->bit_width != 8)
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"`" + name + "` requires a mutable `u8` slice or array as its first argument",
+					"got " + seq.type.ToString()
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const bool seq_mutable = seq.type.kind == Type::Kind::Slice
+			                           ? !seq.type.is_const
+			                           : (seq.is_mutable && !seq.type.is_const);
+			if (!seq_mutable)
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"`" + name + "` cannot write through an immutable `const` slice or array"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (!MakeAssignable(*expression.arguments[1], off, idx_type, "`" + name + "` offset")
+			    || !MakeAssignable(*expression.arguments[2], val, val_type, "`" + name + "` value"))
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = Type::Void();
+			return result;
+		}
+		if (!qualified_import_call && name == "simd_mismatch_u8x16"
+		    && m_model.functions.count(name) == 0)
+		{
+			const Type idx_type = Type::Integer(64, false, "usize");
+			if (expression.arguments.size() != 4)
+			{
+				AddError(
+					expression.span,
+					"`simd_mismatch_u8x16` requires `(const u8[] a, usize a_off, const u8[] b, "
+					"usize b_off)`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			ExpressionInfo a_seq = CheckExpression(*expression.arguments[0]);
+			ExpressionInfo a_off = CheckExpression(*expression.arguments[1], &idx_type);
+			ExpressionInfo b_seq = CheckExpression(*expression.arguments[2]);
+			ExpressionInfo b_off = CheckExpression(*expression.arguments[3], &idx_type);
+			if (a_seq.type.IsError() || a_off.type.IsError() || b_seq.type.IsError()
+			    || b_off.type.IsError())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			auto is_u8_seq = [](const Type& t)
+			{
+				return t.IsSequence() && t.element && t.element->IsConcreteInteger()
+				    && !t.element->is_signed && t.element->bit_width == 8;
+			};
+			if (!is_u8_seq(a_seq.type))
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"`simd_mismatch_u8x16` requires a `u8` slice or array as its first argument",
+					"got " + a_seq.type.ToString()
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (!is_u8_seq(b_seq.type))
+			{
+				AddError(
+					expression.arguments[2]->span,
+					"`simd_mismatch_u8x16` requires a `u8` slice or array as its third argument",
+					"got " + b_seq.type.ToString()
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (!MakeAssignable(
+					*expression.arguments[1],
+					a_off,
+					idx_type,
+					"`simd_mismatch_u8x16` offset"
+				)
+			    || !MakeAssignable(
+					*expression.arguments[3],
+					b_off,
+					idx_type,
+					"`simd_mismatch_u8x16` offset"
+				))
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = Type::Integer(32, false, "u32");
+			return result;
+		}
+		if (!qualified_import_call && name == "cfg" && m_model.functions.count(name) == 0)
+		{
+			if (expression.arguments.size() != 1
+			    || expression.arguments[0]->kind != Expr::Kind::String)
+			{
+				AddError(
+					expression.span,
+					"`cfg` requires a single string literal flag name, e.g. `cfg(\"fast_encode\")`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const DecodedByteLiteral decoded = DecodeByteLiteral(expression.arguments[0]->text);
+			if (!decoded.valid || decoded.bytes.empty())
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"invalid compile-time flag name in `cfg(...)`",
+					decoded.valid ? "flag name cannot be empty" : decoded.error
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const std::string flag_name(
+				reinterpret_cast<const char*>(decoded.bytes.data()),
+				decoded.bytes.size()
+			);
+			const auto it  = m_check_options.cfg_flags.find(flag_name);
+			const bool val = (it != m_check_options.cfg_flags.end()) ? it->second : false;
+			ExpressionInfo arg_info;
+			arg_info.type          = Type::Array(Type::Integer(8, false, "u8"), decoded.bytes.size());
+			arg_info.type.is_const = true;
+			m_model.expressions[expression.arguments[0].get()] = arg_info;
+			result.type          = Type::Bool();
+			result.comptime_bool = val;
+			result.interval      = Interval::Exact(val ? 1 : 0);
+			return result;
+		}
 		if ((!qualified_import_call
 		     && (IsIntegerTypeName(name) || IsFloatTypeName(name)
 		         || (IsCTypeAliasName(name) && name != "c_void") || name == "float8"
@@ -6997,8 +7272,28 @@ namespace Rhenium
 				return result;
 			}
 			result.type = Type::Bool();
-			if (left.interval.known && left.interval.lower == left.interval.upper
-			    && right.interval.known && right.interval.lower == right.interval.upper)
+			if (expression.text == "&&")
+			{
+				if ((left.comptime_bool && !*left.comptime_bool)
+				    || (right.comptime_bool && !*right.comptime_bool))
+					result.comptime_bool = false;
+				else if (left.comptime_bool && *left.comptime_bool && right.comptime_bool
+				         && *right.comptime_bool)
+					result.comptime_bool = true;
+			}
+			else
+			{
+				if ((left.comptime_bool && *left.comptime_bool)
+				    || (right.comptime_bool && *right.comptime_bool))
+					result.comptime_bool = true;
+				else if (left.comptime_bool && !*left.comptime_bool && right.comptime_bool
+				         && !*right.comptime_bool)
+					result.comptime_bool = false;
+			}
+			if (result.comptime_bool)
+				result.interval = Interval::Exact(*result.comptime_bool ? 1 : 0);
+			else if (left.interval.known && left.interval.lower == left.interval.upper
+			         && right.interval.known && right.interval.lower == right.interval.upper)
 				result.interval = Interval::Exact(
 					expression.text == "&&" ? left.interval.lower != 0 && right.interval.lower != 0
 											: left.interval.lower != 0 || right.interval.lower != 0
@@ -8080,6 +8375,8 @@ namespace Rhenium
 				    && expression.arguments.size() == 1)
 				{
 					const std::string& name = expression.first->text;
+					if (name == "cfg" && info && info->comptime_bool.has_value())
+						return true;
 					if (IsIntegerTypeName(name) || name == "bool"
 					    || m_model.enums.count(name) != 0)
 					{

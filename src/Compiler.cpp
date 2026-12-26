@@ -398,6 +398,7 @@ namespace Rhenium
 		CheckOptions check_options;
 		check_options.forbid_abort_alloc = options.forbid_abort_alloc;
 		check_options.max_stack_bytes    = options.max_stack_bytes;
+		check_options.cfg_flags          = options.cfg_flags;
 		SemanticModel semantics =
 			TypeChecker().Check(*parsed.module, loaded_interfaces, check_options);
 		if (!HasErrors(semantics.diagnostics))
@@ -467,7 +468,9 @@ namespace Rhenium
 			parsed.module->name.empty() ? options.input_name : parsed.module->name;
 		codegen_options.source_path   = options.input_name;
 		codegen_options.target_triple = options.target_triple;
-		codegen_options.optimize               = options.optimize;
+		codegen_options.cpu           = options.cpu;
+		codegen_options.features      = options.features;
+		codegen_options.optimize      = options.optimize;
 		codegen_options.debug_info             = options.debug_info;
 		codegen_options.verify_translation     = options.verify_translation;
 		codegen_options.translation_validation = options.translation_validation;

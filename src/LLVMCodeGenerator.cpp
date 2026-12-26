@@ -368,12 +368,43 @@ namespace Rhenium
 					result.diagnostics = m_diagnostics;
 					return false;
 				}
+				std::string resolved_cpu      = m_options.cpu;
+				std::string resolved_features = m_options.features;
+				if (resolved_cpu == "native")
+				{
+					char* host_triple = LLVM().LLVMGetDefaultTargetTriple();
+					const bool matches_host =
+						m_options.target_triple.empty()
+						|| (host_triple != nullptr && m_triple == host_triple);
+					if (host_triple)
+						LLVM().LLVMDisposeMessage(host_triple);
+					if (matches_host)
+					{
+						if (char* host_cpu = LLVM().LLVMGetHostCPUName())
+						{
+							resolved_cpu = host_cpu;
+							LLVM().LLVMDisposeMessage(host_cpu);
+						}
+						else
+							resolved_cpu = "generic";
+						if (resolved_features.empty())
+						{
+							if (char* host_feats = LLVM().LLVMGetHostCPUFeatures())
+							{
+								resolved_features = host_feats;
+								LLVM().LLVMDisposeMessage(host_feats);
+							}
+						}
+					}
+					else
+						resolved_cpu = "generic";
+				}
 				m_target_machine.reset(
 					LLVM().LLVMCreateTargetMachine(
 						target,
 						m_triple.c_str(),
-						m_options.cpu.c_str(),
-						m_options.features.c_str(),
+						resolved_cpu.c_str(),
+						resolved_features.c_str(),
 						m_options.optimize ? LLVMCodeGenLevelAggressive : LLVMCodeGenLevelNone,
 						LLVMRelocPIC,
 						LLVMCodeModelDefault
@@ -991,6 +1022,10 @@ namespace Rhenium
 						}
 					case Expr::Kind::Call:
 						{
+							if (const ExpressionInfo* call_info = m_semantics.Get(&expression);
+							    call_info && call_info->comptime_bool.has_value())
+								return *call_info->comptime_bool ? std::uint64_t{1}
+								                                 : std::uint64_t{0};
 							if (expression.arguments.size() != 1)
 								return std::nullopt;
 							const ExpressionInfo* source_info =
@@ -2757,6 +2792,20 @@ namespace Rhenium
 
 			void EmitIf(const Stmt& statement)
 			{
+				if (const ExpressionInfo* cond_info = m_semantics.Get(statement.condition.get());
+				    cond_info && cond_info->comptime_bool.has_value())
+				{
+					if (*cond_info->comptime_bool)
+					{
+						if (statement.then_branch)
+							EmitStatement(*statement.then_branch);
+					}
+					else if (statement.else_branch)
+					{
+						EmitStatement(*statement.else_branch);
+					}
+					return;
+				}
 				Value             condition  = EmitExpression(*statement.condition);
 				LLVMBasicBlockRef then_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
@@ -4028,6 +4077,13 @@ namespace Rhenium
 
 			Value EmitConditional(const Expr& expression, const Type& type)
 			{
+				if (const ExpressionInfo* cond_info = m_semantics.Get(expression.first.get());
+				    cond_info && cond_info->comptime_bool.has_value())
+				{
+					return EmitExpression(
+						*cond_info->comptime_bool ? *expression.second : *expression.third
+					);
+				}
 				Value             condition  = EmitExpression(*expression.first);
 				LLVMBasicBlockRef then_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
@@ -4092,7 +4148,218 @@ namespace Rhenium
 					return EmitHostedIOCall(expression, type);
 				if (m_semantics.functions.count(name) == 0)
 				{
+					auto emit_bswap = [&](LLVMValueRef val, std::uint32_t bits) -> LLVMValueRef
+					{
+						LLVMTypeRef       ity = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						const std::string iname = "llvm.bswap.i" + std::to_string(bits);
+						LLVMTypeRef       ptys[1] = {ity};
+						LLVMTypeRef       fty     = LLVM().LLVMFunctionType(ity, ptys, 1, 0);
+						LLVMValueRef      fn =
+							LLVM().LLVMGetNamedFunction(m_module.get(), iname.c_str());
+						if (!fn)
+							fn = LLVM().LLVMAddFunction(m_module.get(), iname.c_str(), fty);
+						LLVMValueRef args[1] = {val};
+						return LLVM().LLVMBuildCall2(m_builder.get(), fty, fn, args, 1, "bswap");
+					};
+					auto emit_bit_count = [&](const std::string& intr, LLVMValueRef val,
+					                          std::uint32_t bits) -> LLVMValueRef
+					{
+						LLVMTypeRef       ity     = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						LLVMTypeRef       i1ty    = LLVM().LLVMInt1TypeInContext(m_context.get());
+						const std::string iname   = "llvm." + intr + ".i" + std::to_string(bits);
+						LLVMTypeRef       ptys[2] = {ity, i1ty};
+						LLVMTypeRef       fty     = LLVM().LLVMFunctionType(ity, ptys, 2, 0);
+						LLVMValueRef      fn =
+							LLVM().LLVMGetNamedFunction(m_module.get(), iname.c_str());
+						if (!fn)
+							fn = LLVM().LLVMAddFunction(m_module.get(), iname.c_str(), fty);
+						LLVMValueRef args[2] = {val, LLVM().LLVMConstInt(i1ty, 0, false)};
+						LLVMValueRef cnt =
+							LLVM().LLVMBuildCall2(m_builder.get(), fty, fn, args, 2, intr.c_str());
+						if (bits != 32)
+							cnt = LLVM().LLVMBuildTrunc(
+								m_builder.get(),
+								cnt,
+								LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+								"bitcnt.u32"
+							);
+						return cnt;
+					};
+					auto to_i64_index = [&](const Value& idx_val) -> LLVMValueRef
+					{
+						LLVMTypeRef i64ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+						if (LLVM().LLVMTypeOf(idx_val.value) == i64ty)
+							return idx_val.value;
+						return LLVM().LLVMBuildIntCast2(
+							m_builder.get(),
+							idx_val.value,
+							i64ty,
+							idx_val.type.is_signed,
+							"wide.idx"
+						);
+					};
+
+					if ((name == "load_le32" || name == "load_le64")
+					    && expression.arguments.size() == 2)
+					{
+						const std::uint32_t bits = name == "load_le64" ? 64 : 32;
+						Value               seq  = EmitExpression(*expression.arguments[0]);
+						Value               off  = EmitExpression(*expression.arguments[1]);
+						LLVMValueRef        base = SequencePointer(seq);
+						LLVMValueRef        idx  = to_i64_index(off);
+						LLVMTypeRef         i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMValueRef        gep  = LLVM().LLVMBuildGEP2(
+                            m_builder.get(),
+                            i8ty,
+                            base,
+                            &idx,
+                            1,
+                            "load.le.ptr"
+                        );
+						LLVMTypeRef  ity = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						LLVMValueRef ld =
+							LLVM().LLVMBuildLoad2(m_builder.get(), ity, gep, "load.le");
+						LLVM().LLVMSetAlignment(ld, 1);
+						if (LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+							ld = emit_bswap(ld, bits);
+						result.value = ld;
+						return result;
+					}
+					if ((name == "store_le32" || name == "store_le64")
+					    && expression.arguments.size() == 3)
+					{
+						const std::uint32_t bits = name == "store_le64" ? 64 : 32;
+						Value               seq  = EmitExpression(*expression.arguments[0]);
+						Value               off  = EmitExpression(*expression.arguments[1]);
+						Value               val  = EmitExpression(*expression.arguments[2]);
+						LLVMValueRef        base = SequencePointer(seq);
+						LLVMValueRef        idx  = to_i64_index(off);
+						LLVMTypeRef         i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMValueRef        gep  = LLVM().LLVMBuildGEP2(
+                            m_builder.get(),
+                            i8ty,
+                            base,
+                            &idx,
+                            1,
+                            "store.le.ptr"
+                        );
+						LLVMValueRef stored_val = val.value;
+						if (LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+							stored_val = emit_bswap(stored_val, bits);
+						LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), stored_val, gep);
+						LLVM().LLVMSetAlignment(st, 1);
+						return result;
+					}
+					if (name == "simd_mismatch_u8x16" && expression.arguments.size() == 4)
+					{
+						Value        a_seq = EmitExpression(*expression.arguments[0]);
+						Value        a_off = EmitExpression(*expression.arguments[1]);
+						Value        b_seq = EmitExpression(*expression.arguments[2]);
+						Value        b_off = EmitExpression(*expression.arguments[3]);
+						LLVMTypeRef  i8ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMTypeRef  v16i8 = LLVM().LLVMVectorType(i8ty, 16);
+						LLVMValueRef a_idx = to_i64_index(a_off);
+						LLVMValueRef b_idx = to_i64_index(b_off);
+						LLVMValueRef a_ptr = LLVM().LLVMBuildGEP2(
+							m_builder.get(),
+							i8ty,
+							SequencePointer(a_seq),
+							&a_idx,
+							1,
+							"simd.a.ptr"
+						);
+						LLVMValueRef b_ptr = LLVM().LLVMBuildGEP2(
+							m_builder.get(),
+							i8ty,
+							SequencePointer(b_seq),
+							&b_idx,
+							1,
+							"simd.b.ptr"
+						);
+						LLVMValueRef va =
+							LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, a_ptr, "simd.va");
+						LLVM().LLVMSetAlignment(va, 1);
+						LLVMValueRef vb =
+							LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, b_ptr, "simd.vb");
+						LLVM().LLVMSetAlignment(vb, 1);
+						LLVMValueRef neq =
+							LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntNE, va, vb, "simd.neq");
+						LLVMTypeRef  i16ty = LLVM().LLVMIntTypeInContext(m_context.get(), 16);
+						LLVMValueRef mask =
+							LLVM().LLVMBuildBitCast(m_builder.get(), neq, i16ty, "simd.mask");
+						LLVMTypeRef  i1ty    = LLVM().LLVMInt1TypeInContext(m_context.get());
+						LLVMTypeRef  ptys[2] = {i16ty, i1ty};
+						LLVMTypeRef  fty     = LLVM().LLVMFunctionType(i16ty, ptys, 2, 0);
+						LLVMValueRef fn =
+							LLVM().LLVMGetNamedFunction(m_module.get(), "llvm.cttz.i16");
+						if (!fn)
+							fn = LLVM().LLVMAddFunction(m_module.get(), "llvm.cttz.i16", fty);
+						LLVMValueRef args[2] = {mask, LLVM().LLVMConstInt(i1ty, 0, false)};
+						LLVMValueRef cnt16   = LLVM().LLVMBuildCall2(
+                            m_builder.get(),
+                            fty,
+                            fn,
+                            args,
+                            2,
+                            "simd.ctz16"
+                        );
+						result.value = LLVM().LLVMBuildZExt(
+							m_builder.get(),
+							cnt16,
+							LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+							"simd.mismatch"
+						);
+						return result;
+					}
+					if (name == "cfg" && expression.arguments.size() == 1)
+					{
+						const ExpressionInfo* info = m_semantics.Get(&expression);
+						const bool            val  = info && info->comptime_bool.value_or(false);
+						result.value               = LLVM().LLVMConstInt(
+                            LLVM().LLVMInt1TypeInContext(m_context.get()),
+                            val ? 1 : 0,
+                            false
+                        );
+						return result;
+					}
 					Value source = EmitExpression(*expression.arguments.front());
+					if (name == "ctz32" || name == "ctz64")
+					{
+						result.value =
+							emit_bit_count("cttz", source.value, name == "ctz64" ? 64 : 32);
+						return result;
+					}
+					if (name == "clz32" || name == "clz64")
+					{
+						result.value =
+							emit_bit_count("ctlz", source.value, name == "clz64" ? 64 : 32);
+						return result;
+					}
+					if (name == "bswap32" || name == "bswap64")
+					{
+						result.value = emit_bswap(source.value, name == "bswap64" ? 64 : 32);
+						return result;
+					}
+					if (name == "bitreverse32")
+					{
+						LLVMTypeRef  i32ty   = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						LLVMTypeRef  ptys[1] = {i32ty};
+						LLVMTypeRef  fty     = LLVM().LLVMFunctionType(i32ty, ptys, 1, 0);
+						LLVMValueRef fn =
+							LLVM().LLVMGetNamedFunction(m_module.get(), "llvm.bitreverse.i32");
+						if (!fn)
+							fn = LLVM().LLVMAddFunction(m_module.get(), "llvm.bitreverse.i32", fty);
+						LLVMValueRef args[1] = {source.value};
+						result.value         = LLVM().LLVMBuildCall2(
+                            m_builder.get(),
+                            fty,
+                            fn,
+                            args,
+                            1,
+                            "bitrev32"
+                        );
+						return result;
+					}
 					if (name == "finite")
 					{
 						LLVMTypeRef  fty  = LowerType(source.type);

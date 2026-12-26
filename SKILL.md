@@ -172,6 +172,16 @@ SMT and cache controls:
   explicit `else { ... }` OOM handlers).
 - `--max-stack-bytes=N`: enforce a static worst-case call-graph stack frame
   budget across local and `.rhi`-imported functions.
+- `--emit-certificate[=PATH]`: write a binary `.rhcert` proof certificate that
+  can be audited offline by standalone `rhenium-verify-cert [--strict] FILE.rhcert`.
+- `--strict-kernel`: require every obligation to carry an elementary
+  kernel-checked witness (Farkas/Branch-and-Bound/DPLL(T) tree, interval
+  arithmetic, float-to-int rounding, enum membership, or constant evaluation),
+  rejecting any fallback `DomainStep`.
+- `--verify-translation` / `--translation-validator=builtin|alive-tv`: validate
+  pre-opt against post-`-O2` LLVM IR under Alive2 poison/UB refinement
+  semantics, exact-width differential execution, and structural safety audits
+  (blocking object emission on mismatch).
 - `-g` / `--debug-info`: emit verified DWARF debug information for `gdb`/`lldb`.
 
 ## Formatting & Validation

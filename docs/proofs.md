@@ -519,6 +519,30 @@ verdicts in a checksummed binary cache (`RVC\0` v1) written atomically, so
 unchanged obligations hit in microseconds across rebuilds and editor sessions.
 `Unknown` results are never cached.
 
+## Isolated proof-certificate checking kernel
+
+Every completed proof emits a structured certificate verified by an isolated
+checking kernel (`:rhenium_proof_kernel`, depending only on `:rhenium_source`
+and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
+`SmtSolver`, `Parser`, `Semantics`, or LLVM). Before code generation begins,
+`VerifyProofCertificate` independently verifies:
+
+- the canonical 64-bit FNV-1a `VerificationIR` hash;
+- independent CFG-reachable instruction obligation coverage so the prover
+  cannot silently omit an obligation;
+- exact 128-bit Farkas linear combinations, Branch-and-Bound integer splits,
+  and DPLL(T) disjunction proof trees extracted from `SmtSolver`;
+- exact 128-bit interval arithmetic, IEEE float-to-int rounding bounds, enum
+  case membership, and constant-evaluation witnesses.
+
+Any obligation discharged solely by Tier-1 abstract interpretation without an
+elementary witness is recorded transparently as a named `DomainStep`. Passing
+`--strict-kernel` causes the prover to synthesize elementary Farkas witnesses
+and instructs the kernel to reject any remaining `DomainStep`. Passing
+`--emit-certificate[=PATH]` writes a checksummed binary `.rhcert` file
+(`"TCRT\0"` v1) that can be audited offline by the standalone
+`rhenium-verify-cert [--strict] FILE.rhcert` binary.
+
 ## Current limitations
 
 The prover remains bounded and auditable. Signed and unsigned 128-bit interval

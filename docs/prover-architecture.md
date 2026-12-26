@@ -948,8 +948,33 @@ arbitrary declared integer widths and remains documented as a language limit.
 
 - User-defined `spec` functions, checked `lemma` declarations, and bounded
   `forall` quantifiers have replaced `binomial_fits`.
-- Remaining: small separate proof-certificate checker kernel and expanded
-  translation validation.
+
+### Phase 7 (Roadmap Pass 7): proof-checking kernel, differential fuzzing, and translation validation — complete
+
+- Isolated proof-certificate checking kernel (`:rhenium_proof_kernel`,
+  `include/ProofKernel.h`, `src/ProofKernel.cpp`) enforced at the Makefile build
+  graph boundary to depend only on `:rhenium_source` and header-only
+  `VerificationIR.h`—forbidding links to `VerificationProver`, `SmtSolver`,
+  `Parser`, `Semantics`, or LLVM.
+- `SmtSolver` extracts exact Dutertre–de Moura Simplex conflict-row Farkas
+  certificates, Branch-and-Bound `IntBoundSplit` nodes, and DPLL(T)
+  `DisjunctionSplit` nodes; `ProveVerificationIR` runs `VerifyProofCertificate`
+  on every completed proof; `--emit-certificate[=PATH]` writes binary `.rhcert`
+  artifacts auditable offline via standalone `rhenium-verify-cert`, and
+  `--strict-kernel` enforces zero `DomainStep` fallbacks.
+- Continuous differential fuzzing (`tests/DifferentialFuzz_test.cpp`) validates
+  randomized signed/unsigned arithmetic, structs/invariants/unions/sub-slices/
+  `ensures`, foreign C/C++ ABI round-trips, IEEE float64/float32 rounding,
+  refinements/`defer`/fallible allocations under `--strict-kernel`, and 65
+  unsoundness mutants across `-O0` and `-O2` against an independent C++
+  reference model.
+- Alive2-style LLVM translation validation (`:rhenium_translation_validator`,
+  `include/TranslationValidator.h`, `src/TranslationValidator.cpp`,
+  `--verify-translation` / `--translation-validator=builtin|alive-tv`) verifies
+  pre-opt vs post-`-O2` LLVM IR via module-wide structural safety audits,
+  formal Alive2 poison/UB SMT refinement proofs with counterexample
+  cross-checking, an exact 1..128-bit LLVM IR differential interpreter, and
+  optional external `alive-tv` delegation.
 
 ## Fundamental limit
 

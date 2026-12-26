@@ -7,8 +7,11 @@ normal C++ rules.
 
 | Target | Responsibility |
 | --- | --- |
-| `:rhenium_frontend` | source handling, JSON diagnostics, lexer, literals, AST, parser, type checker, `.rhi` module interfaces, VerificationIR lowering/verifier, prover, Tier-2 SMT backends, VC proof cache, hosted declarations |
-| `:rhenium_codegen` | dynamic LLVM C API boundary, verified IR, object emission |
+| `:rhenium_source` | source positions, spans, diagnostics, and RFC-8259 JSON diagnostic formatting |
+| `:rhenium_proof_kernel` | isolated proof-certificate checking kernel and binary `.rhcert` codec (depends only on `:rhenium_source` and header-only `VerificationIR.h`; zero prover, SMT, parser, or LLVM dependency) |
+| `:rhenium_frontend` | lexer, literals, AST, parser, type checker, `.rhi` module interfaces, VerificationIR lowering/verifier, prover, Tier-2 SMT backends, VC proof cache, hosted declarations |
+| `:rhenium_translation_validator` | Alive2-style pre-opt vs post-`-O2` LLVM IR validator (zero `libLLVM` dependency so it is ASan-testable) |
+| `:rhenium_codegen` | dynamic LLVM C API boundary, verified IR, optional translation validation, object emission |
 | `:rhenium_formatter` | canonical token/AST formatter |
 | `:rhenium_compiler` | full compile and link driver |
 | `:rhenium_compiler_cli` | testable `rheniumc` option and stream adapter |
@@ -24,14 +27,16 @@ normal C++ rules.
 | `:rhenium_fmt` | `rhenium-fmt` |
 | `:rhenium_lsp` | `rhenium-lsp` |
 | `:rhenium_c_import` | `rhenium-c-import` |
+| `:rhenium_verify_cert` | `rhenium-verify-cert` |
 
 Build or run them with `make`:
 
 ```bash
 make
-rheniumc --check ./source.rhn
+rheniumc --check --strict-kernel --emit-certificate=/tmp/source.rhcert ./source.rhn
+rhenium-verify-cert --strict /tmp/source.rhcert
 rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc ./source.rhn
-rheniumc -g -O2 --no-abort-alloc --max-stack-bytes=8192 -o /tmp/app ./source.rhn
+rheniumc -g -O2 --verify-translation --no-abort-alloc --max-stack-bytes=8192 -o /tmp/app ./source.rhn
 rhenium-c-import -o /tmp/posix.dirent.rhi ./dirent.capi
 rhenium-fmt --check ./source.rhn
 run rhenium_lsp
@@ -46,6 +51,13 @@ Relevant `rheniumc` flags:
 - `--smt-rlimit=N`: deterministic SMT solver resource budget (default `20000`).
 - `--proof-cache=PATH` (or `RHENIUM_PROOF_CACHE=PATH`): load/persist the
   content-addressed binary VC proof cache.
+- `--emit-certificate[=PATH]`: write a binary `.rhcert` proof certificate
+  re-checkable offline by `rhenium-verify-cert`.
+- `--strict-kernel`: require 100% elementary kernel-verified witnesses (reject
+  all non-elementary `DomainStep` entries).
+- `--verify-translation` / `--translation-validator=builtin|alive-tv`: validate
+  pre-opt against post-`-O2` LLVM IR under Alive2 poison/UB refinement
+  semantics and structural safety invariants before emitting an object.
 - `--no-abort-alloc`: reject bare infallible `T[n] buf;` runtime arrays and
   require explicit `T[n] buf else { ... };` OOM handlers.
 - `--max-stack-bytes=N`: enforce a static call-graph worst-case stack frame
@@ -89,6 +101,8 @@ make test diagnostic_test
 make test semantics_test
 make test verification_prover_test
 make test proof_cache_test
+make test differential_fuzz_test
+make test translation_validation_codegen_test
 make test
 make test foreign_abi_test
 make test compiler_cli_test
@@ -131,7 +145,7 @@ compiler and continuously running language server do not inherit development
 code-generation overhead.
 The RPM installs under `/usr/local`. It declares the system LLVM and
 platform runtime RPMs and contains `rheniumc`, `rhenium-fmt`,
-`rhenium-lsp`, and `rhenium-c-import`.
+`rhenium-lsp`, `rhenium-c-import`, and `rhenium-verify-cert`.
 
 When rebuilding the same version/release during development, use `reinstall`
 so DNF replaces the installed payload instead of reporting it as already

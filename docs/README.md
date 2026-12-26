@@ -33,5 +33,5 @@ home:
 
 The language reference and grammar describe accepted syntax, not a roadmap.
 Deliberately unavailable operations are documented as compiler restrictions in
-the relevant semantic section. The C interop document defers C API *imports*;
-foreign exports are implemented and documented separately.
+the relevant semantic section. Foreign exports and `rhenium-c-import` C API
+imports are both implemented and documented in their respective guides.

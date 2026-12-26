@@ -6,9 +6,9 @@ and ahead-of-time LLVM code generation. A source file reaches LLVM only after
 parsing, type checking, and safety proof complete without errors.
 
 ```text
-.rhn source -> lexer/parser -> typed AST -> VerificationIR -> verifier/prover
-                                                             -> LLVM IR
-                                                             -> executable/library
+.rhn source -> lexer/parser -> typed AST -> VerificationIR -> prover
+           -> proof-checking kernel (.rhcert) -> LLVM IR (optional translation validation)
+           -> executable/library
 ```
 
 The compiler has one frontend and one backend. The formatter and language
@@ -23,7 +23,8 @@ Build the tools:
 make
   rhenium_fmt \
   rhenium_lsp \
-  rhenium_c_import
+  rhenium_c_import \
+  rhenium_verify_cert
 ```
 
 Compile and run the Base64 example:
@@ -73,6 +74,13 @@ rheniumc -O2 -g --no-abort-alloc --max-stack-bytes=8192 -o app app.rhn bounds.rh
 
 # Import a narrow C API into a target-stamped .rhi interface
 rhenium-c-import -o ifaces/posix.dirent.rhi dirent.capi
+
+# Emit and independently verify a binary proof certificate (zero prover/SMT/LLVM TCB)
+rheniumc --check --strict-kernel --emit-certificate=/tmp/app.rhcert app.rhn
+rhenium-verify-cert --strict /tmp/app.rhcert
+
+# Compile at -O2 with Alive2-style LLVM translation validation
+rheniumc -O2 --verify-translation -o app app.rhn
 ```
 
 Format a file and run the complete test suite:
@@ -159,16 +167,27 @@ Important rules:
   slicing, deterministic `--smt-rlimit` budgets, and a persistent
   content-addressed VC proof cache (`--proof-cache` / `RHENIUM_PROOF_CACHE`).
   Failed obligations report concrete verified counterexamples in both text and
-  `--diagnostics=json` output. Independent non-imported functions are proved in
-  parallel with deterministic diagnostic ordering; `rhenium-lsp` publishes
-  parse/type diagnostics synchronously and runs per-function incremental proving
-  asynchronously with cancellation on edits. Functions declaring `ensures` are
-  verified opaquely at call sites; all proof-only constructs (`spec`, `lemma`,
-  `assert`, contracts) erase completely before LLVM emission. Ordinary
-  arithmetic must be proved non-overflowing; `wrapping { ... }` is the explicit
-  modulo region and forbids function calls. An unresolved bounds, divisor,
-  shift, overflow, conversion, termination, frame, or contract obligation is a
-  compile error.
+  `--diagnostics=json` output. Every completed proof is checked by an isolated
+  proof-certificate checking kernel (`:rhenium_proof_kernel`, no dependency on
+  the prover, SMT solver, parser, or LLVM) that independently verifies IR hash,
+  obligation coverage, exact 128-bit Farkas/Branch-and-Bound/DPLL(T) proof
+  trees, interval arithmetic, IEEE float-to-int rounding bounds, and enum case
+  membership; `--emit-certificate` writes a standalone binary `.rhcert` artifact
+  re-checkable offline via `rhenium-verify-cert`, and `--strict-kernel`
+  requires 100% elementary witnesses. `--verify-translation` validates pre-opt
+  against post-`-O2` LLVM IR via formal Alive2 poison/refinement SMT checks,
+  exact bit-width differential execution, and structural safety-invariant
+  audits (or an external `alive-tv` binary via
+  `--translation-validator=alive-tv`). Independent non-imported functions are
+  proved in parallel with deterministic diagnostic ordering; `rhenium-lsp`
+  publishes parse/type diagnostics synchronously and runs per-function
+  incremental proving asynchronously with cancellation on edits. Functions
+  declaring `ensures` are verified opaquely at call sites; all proof-only
+  constructs (`spec`, `lemma`, `assert`, contracts) erase completely before
+  LLVM emission. Ordinary arithmetic must be proved non-overflowing;
+  `wrapping { ... }` is the explicit modulo region and forbids function calls.
+  An unresolved bounds, divisor, shift, overflow, conversion, termination,
+  frame, or contract obligation is a compile error.
 - Modules declare `module a.b;`, export public declarations with `pub`, and
   import dependencies via `import a.b [as alias];`. Compact binary `.rhi`
   interface files serialize only public signatures, layouts, contracts, `spec`

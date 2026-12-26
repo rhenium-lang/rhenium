@@ -5,7 +5,8 @@ linear and every consumer shares it:
 
 ```text
 Lexer -> Parser -> TypeChecker -> VerificationIR -> IR verifier -> Prover
-      -> LLVMCodeGenerator -> linker/archiver -> executable or library
+      -> ProofKernel (.rhcert) -> LLVMCodeGenerator (optional TranslationValidator)
+      -> linker/archiver -> executable or library
 ```
 
 The formatter stops after parsing and uses the token trivia plus AST. The
@@ -138,8 +139,15 @@ The backend:
   wrapping signed division and signed remainder on `divisor == -1` at native
   width instead of widening to `bit_width + 1`;
 - verifies the module with LLVM, runs LLVM's `default<O2>` middle-end pass
-  pipeline when optimization is enabled, and re-verifies before returning IR
-  or writing an object.
+  pipeline when optimization is enabled, re-verifies, and—when
+  `--verify-translation` is enabled—validates pre-opt against post-`-O2` IR via
+  `:rhenium_translation_validator` (structural safety invariants, formal
+  Alive2 poison/UB SMT refinement checks, exact 1..128-bit differential
+  interpretation, or optional external `alive-tv`) before emitting an object.
+
+The native linker driver links `-lm` on non-Windows targets so LLVM rounding
+libcalls emitted at `-O0` (`trunc`/`floor`/`ceil`/`round`) resolve cleanly
+without extra flags.
 
 `float128` arithmetic remains LLVM `fp128` all the way through object emission.
 LLVM may select target instructions or compiler-runtime helper calls, and the
@@ -230,6 +238,10 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--emit-ir` / `--emit-ir=PATH`: print or write verified IR;
 - `--emit-obj` / `--emit-obj=PATH`: emit an object without linking;
 - `--emit-interface` / `--emit-interface=PATH`: emit a binary `.rhi` interface;
+- `--emit-certificate` / `--emit-certificate=PATH`: emit a binary `.rhcert`
+  proof certificate verifiable offline by `rhenium-verify-cert`;
+- `--strict-kernel`: require 100% elementary kernel-verified witnesses (reject
+  all fallback `DomainStep`s);
 - `--emit-header` / `--emit-header=PATH`: generate a C/C++ declaration header;
 - `--static-library` / `--shared-library`: build a static or shared library;
 - `-I DIR`, `--module-path=DIR`: search directory for `.rhi` interfaces;
@@ -240,6 +252,8 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
   SMT fallback and persistent VC caching;
 - `--no-abort-alloc`: forbid bare infallible `T[n] buf;` runtime arrays;
 - `--max-stack-bytes=N`: enforce static call-graph worst-case stack budget;
+- `--verify-translation` / `--translation-validator=builtin|alive-tv`: run
+  Alive2-style pre-opt vs post-`-O2` LLVM IR translation validation;
 - `-g`, `--debug-info`: emit DWARF debug information;
 - `-O0` / `-O2`: select backend optimization.
 

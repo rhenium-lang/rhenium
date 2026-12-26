@@ -7878,7 +7878,21 @@ namespace Rhenium
 							if (sty && sty->kind == VerificationTypeKind::Array)
 								e = query.IntConst(static_cast<SmtInt128>(sty->array_length));
 							else
-								e = get_or_add_leaf(tid, false);
+							{
+								const TermId canon_len = m_terms.Intern(
+									Term{
+										TermOperation::Length,
+										seq,
+										InvalidTerm,
+										VerificationTypeId::Invalid(),
+										FunctionId::Invalid(),
+										PlaceId::Invalid(),
+										0,
+										false,
+									}
+								);
+								e = get_or_add_leaf(canon_len, false);
+							}
 							break;
 						}
 					case TermOperation::Convert:
@@ -8092,8 +8106,26 @@ namespace Rhenium
 					const Term* t = m_terms.Get(cur);
 					if (!t)
 						continue;
+					if (t->operation == TermOperation::Length)
+					{
+						const TermId seq       = CanonicalAlias(t->left, facts);
+						const TermId canon_len = m_terms.Intern(
+							Term{
+								TermOperation::Length,
+								seq,
+								InvalidTerm,
+								VerificationTypeId::Invalid(),
+								FunctionId::Invalid(),
+								PlaceId::Invalid(),
+								0,
+								false,
+							}
+						);
+						if (relevant_leaves.count(canon_len) != 0)
+							return true;
+						continue;
+					}
 					if (t->operation == TermOperation::Place
-					    || t->operation == TermOperation::Length
 					    || t->operation == TermOperation::Opaque)
 						continue;
 					if (t->left != InvalidTerm)

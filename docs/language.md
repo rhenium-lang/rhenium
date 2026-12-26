@@ -56,9 +56,10 @@ familiar to C programmers while keeping the type separate from the declared
 name. Prefix memory types and name-before-type
 declarations are rejected rather than maintained as alternate spellings.
 
-Top-level declarations are functions, structs (`struct` and linear `consume struct`),
-tagged unions (`union`), enums, and compile-time constants. There is no
-inheritance, metaclass, or runtime type object.
+Top-level declarations are functions, structs (`struct`, linear
+`consume struct`, and opaque `extern struct`), tagged unions (`union`), enums,
+type aliases and refinement types (`type`), and compile-time constants. There
+is no inheritance, metaclass, or runtime type object.
 
 Built-in type spellings are reserved at top level. A function, enum, or global
 therefore cannot shadow `bool`, `void`, an integer type such as `u32`, or a
@@ -268,10 +269,23 @@ Floating augmented assignment supports only `+=`, `-=`, `*=`, and `/=`.
 Explicit conversion between floating widths uses IEEE rounding when the
 destination is narrower and is exact when the destination can represent every
 source value. Explicit conversion from `bool`, an integer, or an enum to a
-floating type is always defined and may round. Floating-to-integer conversion
-is not yet accepted: LLVM's raw operation is invalid for NaN and out-of-range
-inputs, and Rhenium will not expose that undefined boundary until a named
-rounding operation has a corresponding finite/range proof rule.
+floating type is always defined and may round.
+
+Floating-to-integer conversion requires an explicit rounding operation
+(`trunc`, `floor`, `ceil`, or `round`) nested inside the destination integer
+conversion, and the prover must establish that the operand is finite and that
+the rounded value fits `[Dest.min, Dest.max]`:
+
+```rhenium
+u8 unit_to_byte(float64 x)
+requires finite(x) && x >= 0.0 && x <= 1.0
+{
+    return u8(round(x * 255.0));
+}
+```
+
+Unrounded float-to-integer conversions such as `u8(x)` are rejected so rounding
+direction is always explicit.
 
 Floating arithmetic uses LLVM's ordinary IEEE operations with the default
 round-to-nearest, ties-to-even mode and no fast-math flags. Signed zero,
@@ -282,11 +296,35 @@ are false when either operand is NaN. `!=` is true when the operands are
 unordered, matching familiar C comparison behavior. A `wrapping` block does
 not change floating semantics.
 
-The current prover treats floating values and comparisons as opaque. It still
-proves the surrounding memory, integer, control-flow, call, and lifetime
-obligations, but it does not yet establish `requires` clauses from floating
-ranges or infer that a result is finite. Use integer/fixed-point quantities
-when a compile-time range proof is part of the interface today.
+`finite(x)` tests whether a floating value is neither NaN nor infinite (lowered
+as exact `(x - x) == 0.0`). The prover tracks an IEEE-754 interval and
+finiteness abstract domain across comparisons, `finite(x)` guards, arithmetic,
+widening/narrowing conversions, and `trunc`/`floor`/`ceil`/`round`, including
+precision-boundary traps (such as `2147483647.0float32` rounding to `2^31`
+outside `i32`).
+
+### Type aliases, refinement types, and `must_use`
+
+`type` declares a type alias or a prover-checked refinement (subset) type:
+
+```rhenium
+type Byte = u8;
+type Month = u8 where 1..=12;
+type NonEmpty = const u8[] where len > 0;
+type UnitFloat = float64 where finite(self) && self >= 0.0 && self <= 1.0;
+```
+
+Refinement predicates bind `self` (and `len` for slice/array types), or use a
+range shorthand (`where lo..hi` or `where lo..=hi`). The prover checks the
+predicate on initialization, assignment, argument passing, and return, and
+assumes it automatically on parameters and reads so invariants travel with
+values instead of repeating `requires` clauses. Refined aliases serialize into
+`.rhi` module interfaces when marked `pub`.
+
+`must_use` may be attached to a non-`void` function, `type`, `struct`, `union`,
+or `enum`. Discarding a `must_use` value as an expression statement is a type
+error unless acknowledged explicitly with `_ = expr;` (linear `consume` values
+still cannot be discarded with `_`).
 
 ## 5. Arrays, slices, and pointers
 
@@ -348,23 +386,41 @@ first-class variable-length-array type. Its rules are:
 - passing it to a compatible slice parameter creates only a temporary view.
 
 The source-level guarantee is *automatic scoped storage*, not physical stack
-placement. The current backend deliberately obtains runtime-sized storage with
-`calloc`, terminates the process if a nonempty allocation cannot be satisfied,
-and emits `free` on every lifetime-ending control-flow edge. A zero extent is
-valid and remains safe even if the host allocator returns null for it.
+placement. By default `T[count] name;` obtains storage with `calloc`,
+terminates via `abort` if a nonempty allocation fails, and emits `free` on
+every lifetime-ending control-flow edge.
+
+To handle allocation failure explicitly without calling `abort()`, attach a
+diverging `else` block:
+
+```rhenium
+i32 work(usize n)
+requires n <= 4096
+{
+    u8[n] buf else {
+        return -1;
+    };
+    return buf.len > 0 ? i32(buf[0]) : 0;
+}
+```
+
+The `else` block must exit the enclosing scope (`return`, `break`, `continue`,
+or `goto`), cannot reference the unallocated binding, runs outer `defer` and
+linear cleanup checks, and is fully verified by the prover alongside the
+success path (including `ensures`). Fallible declarations emit zero `@abort`
+references and mark `@calloc` `nobuiltin` so `-O2` cannot assume away the OOM
+handler. Passing `--no-abort-alloc` to `rheniumc` rejects any bare
+infallible `T[count] name;` declaration. A zero extent is valid and remains
+safe even if the host allocator returns null for it.
 
 This avoids C VLA and raw `alloca` hazards: an input-controlled extent never
-moves the native stack pointer. A later optimization may promote an automatic
-array to a fixed entry-block stack slot only when the prover supplies a small
-worst-case byte bound. It must never emit an unbounded dynamic `alloca`, and it
-must not accumulate stack allocations by placing one in a loop.
-
-Stack exhaustion is a resource failure, distinct from an out-of-bounds memory
-access. A complete availability proof would additionally need per-function
-frame summaries, whole-call-chain bounds, recursion-depth contracts, target
-stack probing, and the thread's stack-size contract. Until those pieces exist,
-Rhenium promises fail-closed memory operations, not that every program can be
-proved never to exhaust every finite host resource.
+moves the native stack pointer, and a runtime-sized array contributes only its
+16-byte `{ptr, len}` handle to a function's stack frame. Functions may declare
+`stack_limit N` (and builds may pass `--max-stack-bytes=N`) to enforce a
+conservative static worst-case call-graph stack budget in bytes. Call-graph
+stack budgets propagate across module boundaries via `.rhi`
+`computed_stack_bytes` and reject recursive cycles and unannotated `extern`
+calls under an active budget.
 
 Extent-expression safety and allocation byte size are separate obligations.
 For example, on the current 64-bit target every successfully evaluated `u32`
@@ -384,10 +440,20 @@ At the native ABI boundary a slice parameter is flattened into pointer and
 length arguments. `.len` returns its length. Passing an array to a compatible
 slice is an implicit view conversion; integer conversions remain explicit.
 
-Raw pointer types use `T*` and `const T*`. Address-of and dereference are `&x`
-and `*p`. Pointer-shaped ABI types are accepted, but address-of, dereference,
-and pointer indexing are outside the current proved subset and are rejected
-before LLVM emission.
+Raw pointer types use `T*` and `const T*`, with `null` as the typed null
+pointer literal and `extern struct Name;` for opaque foreign record handles.
+C ABI scalar aliases (`c_char`, `c_schar`, `c_uchar`, `c_short`, `c_ushort`,
+`c_int`, `c_uint`, `c_long`, `c_ulong`, `c_longlong`, `c_ulonglong`,
+`c_size_t`, `c_ssize_t`, `c_void`) map to their exact target widths.
+
+Pointer equality/inequality (`p == null`, `p != q`) is allowed in safe code,
+while raw pointer dereference (`*p`), pointer indexing (`p[i]`), address-of
+(`&x`), `raw_ptr(seq)`, and calls to `extern unsafe` C functions are permitted
+only inside an explicit `unsafe { ... }` block. Even inside `unsafe`, `const`
+pointee immutability, exact widths, and non-wrapping arithmetic remain enforced;
+opaque `extern struct` values can never be dereferenced or instantiated by
+value. See [c-interop.md](c-interop.md) for `rhenium-c-import` and safe
+`consume` wrapper patterns.
 
 Rhenium does not enforce Rust-style exclusive borrowing. Local view escape
 analysis is deliberately narrow; constructs it cannot establish are rejected,
@@ -640,8 +706,12 @@ The prover owns obligations for:
   contextual `result` and `old(...)`), and inline `assert` checkpoints;
 - `modifies` / `reads` frame conditions;
 - `decreases` termination measures on loops and direct recursion;
-- `struct` invariants and multi-clause loop invariants (including bounded
-  `forall` quantifiers);
+- `struct` invariants, refinement `where` predicates, and multi-clause loop
+  invariants (including bounded `forall` quantifiers);
+- IEEE floating-point finiteness (`finite(x)`) and rounded float-to-integer
+  conversions (`trunc`, `floor`, `ceil`, `round`);
+- fallible runtime-array OOM and success paths (`T[n] buf else { ... };`) and
+  static call-graph stack budgets (`stack_limit N`, `--max-stack-bytes=N`);
 - local view escape and linear `consume` handle ownership.
 
 The language treats an unproved safety or specification obligation as
@@ -835,9 +905,10 @@ range also refines the prover facts within its arm.
 Rhenium lowers directly to LLVM IR and native objects. It has no dynamic value
 runtime, exceptions, reference counting, or implicit bounds checks. A program
 that does not use runtime-sized automatic arrays has no allocator requirement;
-the current lowering of that opt-in feature uses the host `calloc`, `free`, and
-`abort` ABI. Hosted programs can declare C ABI functions with `extern` and link
-normal system libraries.
+bare `T[n] buf;` uses host `calloc`, `free`, and `abort`, while fallible
+`T[n] buf else { ... };` uses only `calloc` and `free` (with zero `@abort`).
+Hosted programs can declare C ABI functions with `extern` / `extern unsafe` or
+import target-stamped C API `.rhi` interfaces produced by `rhenium-c-import`.
 
 Hosted builds also predeclare four byte-oriented output functions:
 
@@ -869,13 +940,23 @@ Implemented and tested end to end:
   module interfaces with FNV-1a dependency hashing, and topologically sorted
   multi-file compilation/linking;
 - global constants, `struct` (with `const` fields and checked `invariant`s),
-  linear `consume struct`, tagged `union`, enum, function, ghost `spec`,
-  checked `lemma`, `extern`, C-export, and Itanium C++-export declarations;
-- exact-width integers through `u65535`/`i65535`, `usize`, `isize`, signed
-  `.min`/`.max` constants, signed+unsigned 128-bit prover intervals, and bool;
-- fixed and runtime-sized automatic arrays, local/returned/aggregate slices,
-  half-open sub-slices (`seq[start..end]`) with lexical lifetime/escape proofs,
-  pointer syntax, `noalias`, `out`, and linear `consume` parameters;
+  linear `consume struct`, opaque `extern struct`, tagged `union`, enum,
+  type aliases and `where` refinement types, `must_use` + `_ = expr;`,
+  function, ghost `spec`, checked `lemma`, `extern` / `extern unsafe`,
+  C-export, and Itanium C++-export declarations;
+- exact-width integers through `u65535`/`i65535`, `usize`, `isize`, C scalar
+  aliases (`c_int`, `c_size_t`, etc.), signed `.min`/`.max` constants,
+  signed+unsigned 128-bit prover intervals, IEEE `float16`/`float32`/`float64`/
+  `float128` with `finite(x)` and proved rounded float-to-int conversions, and
+  `bool`;
+- fixed and runtime-sized automatic arrays (including fallible
+  `T[n] buf else { ... };` and `--no-abort-alloc`), static call-graph stack
+  budgets (`stack_limit N` and `--max-stack-bytes=N`), local/returned/aggregate
+  slices, half-open sub-slices (`seq[start..end]`) with lexical lifetime/escape
+  proofs, `noalias`, `out`, and linear `consume` parameters;
+- explicit `unsafe { ... }` blocks quarantining raw pointers (`*p`, `p[i]`,
+  `&x`, `raw_ptr`, `null`) and `extern unsafe` C calls, paired with standalone
+  `rhenium-c-import` target-stamped `.rhi` bindings;
 - local mutable and `const` declarations, contextual and typed compound
   literals (`{ .x = 1 }` / `Point{ ... }`), all augmented assignments,
   statement-only `++`/`--`, `sizeof`/`alignof`, expressions and calls;
@@ -890,17 +971,11 @@ Implemented and tested end to end:
   mandatory proof diagnostics;
 - `.len`, enum/union shorthand, `bits[A..B]`, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
-- LLVM IR verification, `-O2` optimization pipeline, object emission, native
-  linking, formatter, and LSP diagnostics, formatting, document symbols, hover,
-  same-file navigation, rename, and completion.
+- LLVM IR verification, `-O2` optimization pipeline, DWARF debug info (`-g`),
+  object emission, native linking, formatter, and async incremental LSP.
 
-The accepted grammar intentionally excludes an unsafe raw-pointer boundary.
-By-value array parameters/results and raw pointer operations are rejected
-because their ABI or provenance proofs are not yet implemented. The prover also
-rejects obligations outside its documented domain instead of emitting unchecked
-code.
-
-A target-aware, Clang-backed C API import system is documented as a deferred
-design in [c-interop.md](c-interop.md). It is not accepted source syntax and is
-not scheduled for immediate implementation. Manual C `extern` declarations
-and proved C/C++ exports are the implemented foreign surface.
+By-value array parameters/results remain outside the native ABI, and raw
+pointer operations are rejected outside `unsafe { ... }`. The prover rejects
+obligations outside its documented domain instead of emitting unchecked code.
+See [c-interop.md](c-interop.md) for the standalone Clang-backed C API importer
+and safe wrapper boundary.

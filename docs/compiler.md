@@ -70,11 +70,11 @@ structurally invalidate dependent terms. Fact states use sparse ID-indexed
 copy-on-write chunks from reusable paged arenas, with sorted inline relation
 sets instead of node-allocating term maps.
 
-Floating constants, each arithmetic/comparison operation, and conversions have
-distinct VerificationIR operation/type tags. The current integer prover maps
-their results to opaque terms, so it cannot accidentally impose integer
-overflow or nonzero-divisor obligations on IEEE operations or derive unsound
-integer facts from a floating comparison.
+Floating constants, arithmetic, comparisons, `finite(x)`, rounding intrinsics
+(`trunc`, `floor`, `ceil`, `round`), and float/integer conversions have
+distinct VerificationIR operation/type tags tracked by the `FloatRange` IEEE
+domain. Proved rounded float-to-integer conversions lower to
+`llvm.{trunc,floor,ceil,round}.f*` followed by `fptosi`/`fptoui`.
 
 ## Mandatory proof gate
 
@@ -115,9 +115,15 @@ The backend:
 - lowers scalar `out` parameters to pointers;
 - lowers arrays, strings, lookup tables, enums, bit extraction, calls, and all
   structured control flow directly to LLVM;
-- lowers runtime-sized automatic arrays to one `calloc`, a captured length, an
+- lowers runtime-sized automatic arrays to one `calloc`, a captured length,
+  either an explicit user `else { ... }` OOM handler (zero `@abort`, with
+  `nobuiltin` on `@calloc` so `-O2` preserves the OOM path) or an
   allocation-failure `abort`, and reverse-order `free` calls on every lexical
-  or explicit lifetime-ending edge;
+  or explicit lifetime-ending edge (interleaved with LIFO `defer` cleanups);
+- emits verified DWARF debug metadata (`DICompileUnit`, `DISubprogram`,
+  `DIType`, `DILocalVariable`, `DILexicalBlock`, `DILocation`) via
+  `LLVMDIBuilder` when `-g` / `--debug-info` is enabled, surviving `-O2`
+  inlining and passes cleanly;
 - emits range-`for` as a length-driven induction loop;
 - emits C-style `for` as condition/body/iteration/exit blocks, with `continue`
   targeting the iteration block and loop-initializer storage scoped through
@@ -206,28 +212,35 @@ allocate maps or per-substitution strings.
 See [foreign-exports.md](foreign-exports.md) for the supported ABI types and
 caller obligations.
 
-The current driver does not collect target headers, calling conventions, or
-native link libraries from imported modules because source imports do not yet
-exist. The deferred design for a target-stamped, Clang-generated C interface
-and module-owned link metadata is recorded in [c-interop.md](c-interop.md).
+The driver loads imported `.rhi` v2 module interfaces from `-I` /
+`--module-path`, verifies target-triple compatibility and FNV-1a dependency
+hashes, and propagates any recorded `-l<lib>` link libraries and companion C
+shim objects automatically to the native linker. See
+[c-interop.md](c-interop.md) for `rhenium-c-import`.
 
 ## Command line
 
 ```text
-rheniumc [OPTIONS] INPUT.rhn
+rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 ```
 
-`INPUT.rhn` may be `-` for standard input. Important modes are:
+`INPUT.rhn` may be `-` for standard input. Important modes and options are:
 
 - `--check`: lex, parse, type-check, and prove without LLVM work;
-- `--emit-ir`: print verified IR;
-- `--emit-ir=PATH`: write verified IR;
-- `--emit-obj` or `--emit-obj=PATH`: emit an object without linking;
-- `--emit-header` or `--emit-header=PATH`: generate a C/C++ declaration header;
-- `--static-library` or `--static-library=PATH`: build a static archive;
-- `--shared-library` or `--shared-library=PATH`: build a shared library;
+- `--emit-ir` / `--emit-ir=PATH`: print or write verified IR;
+- `--emit-obj` / `--emit-obj=PATH`: emit an object without linking;
+- `--emit-interface` / `--emit-interface=PATH`: emit a binary `.rhi` interface;
+- `--emit-header` / `--emit-header=PATH`: generate a C/C++ declaration header;
+- `--static-library` / `--shared-library`: build a static or shared library;
+- `-I DIR`, `--module-path=DIR`: search directory for `.rhi` interfaces;
 - `-o PATH`: choose the executable or library path;
 - `--target TRIPLE`: choose an LLVM target;
+- `--diagnostics=text|json`: select human-readable or JSON diagnostics;
+- `--smt-solver=...`, `--smt-rlimit=N`, `--proof-cache=PATH`: configure Tier-2
+  SMT fallback and persistent VC caching;
+- `--no-abort-alloc`: forbid bare infallible `T[n] buf;` runtime arrays;
+- `--max-stack-bytes=N`: enforce static call-graph worst-case stack budget;
+- `-g`, `--debug-info`: emit DWARF debug information;
 - `-O0` / `-O2`: select backend optimization.
 
 Contradictory modes are rejected before the input is read. Exit status is `0`

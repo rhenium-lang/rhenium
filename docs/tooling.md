@@ -14,6 +14,7 @@ normal C++ rules.
 | `:rhenium_compiler_cli` | testable `rheniumc` option and stream adapter |
 | `:rhenium_formatter_cli` | testable formatter option, file, and stream adapter |
 | `:rhenium_lsp_lib` | document analysis, symbol index, JSON-RPC handlers, and stdio transport |
+| `:rhenium_c_importer` | standalone `libclang`-backed `c_api` spec parser and target-stamped `.rhi` emitter (`dlopen`, not linked into `rheniumc` or `rhenium-lsp`) |
 
 ## Executables
 
@@ -22,6 +23,7 @@ normal C++ rules.
 | `:rheniumc` | `rheniumc` |
 | `:rhenium_fmt` | `rhenium-fmt` |
 | `:rhenium_lsp` | `rhenium-lsp` |
+| `:rhenium_c_import` | `rhenium-c-import` |
 
 Build or run them with `make`:
 
@@ -29,11 +31,13 @@ Build or run them with `make`:
 make
 rheniumc --check ./source.rhn
 rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc ./source.rhn
+rheniumc -g -O2 --no-abort-alloc --max-stack-bytes=8192 -o /tmp/app ./source.rhn
+rhenium-c-import -o /tmp/posix.dirent.rhi ./dirent.capi
 rhenium-fmt --check ./source.rhn
 run rhenium_lsp
 ```
 
-Relevant `rheniumc` verification flags:
+Relevant `rheniumc` flags:
 
 - `--diagnostics=text|json`: select human-readable or RFC-8259 JSON diagnostic
   output (including `obligation`, verified `counterexample`, and `suggestion`).
@@ -42,6 +46,12 @@ Relevant `rheniumc` verification flags:
 - `--smt-rlimit=N`: deterministic SMT solver resource budget (default `20000`).
 - `--proof-cache=PATH` (or `RHENIUM_PROOF_CACHE=PATH`): load/persist the
   content-addressed binary VC proof cache.
+- `--no-abort-alloc`: reject bare infallible `T[n] buf;` runtime arrays and
+  require explicit `T[n] buf else { ... };` OOM handlers.
+- `--max-stack-bytes=N`: enforce a static call-graph worst-case stack frame
+  budget across local and `.rhi`-imported functions.
+- `-g`, `--debug-info`: emit DWARF debug metadata via `LLVMDIBuilder` (verified
+  with `llvm-dwarfdump --verify` across `-O0` and `-O2`).
 
 For AI-agent verification workflows, see [SKILL.md](../SKILL.md).
 
@@ -82,6 +92,7 @@ make test proof_cache_test
 make test
 make test foreign_abi_test
 make test compiler_cli_test
+make test
 make test formatter_cli_test
 make test examples_test
 ```
@@ -118,9 +129,9 @@ sudo dnf install -y /path/printed/for/rhenium_rpm.rpm
 The documented package command uses the optimized mode so the installed
 compiler and continuously running language server do not inherit development
 code-generation overhead.
-The RPM currently has NEVRA `rhenium-0.2.0-5.<arch>` and installs under
-`/usr/local`. It declares the system LLVM and platform runtime RPMs and
-contains only the compiler, formatter, and language server.
+The RPM installs under `/usr/local`. It declares the system LLVM and
+platform runtime RPMs and contains `rheniumc`, `rhenium-fmt`,
+`rhenium-lsp`, and `rhenium-c-import`.
 
 When rebuilding the same version/release during development, use `reinstall`
 so DNF replaces the installed payload instead of reporting it as already

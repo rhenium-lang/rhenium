@@ -17,8 +17,8 @@ home:
   API, LLVM boundary, object emission, and linking.
 - [`foreign-exports.md`](foreign-exports.md) defines implemented C/C++ export
   linkage, generated headers, ABI types, and static/shared library commands.
-- [`c-interop.md`](c-interop.md) records the deferred design for target-aware,
-  Clang-backed C API imports and the separate trusted/safe wrapper boundary.
+- [`c-interop.md`](c-interop.md) describes `unsafe` foreign boundaries,
+  target-stamped `.rhi` C bindings, and the standalone `rhenium-c-import` tool.
 - [`standard_library.md`](standard_library.md) defines the hosted byte-output
   functions.
 - [`formatter.md`](formatter.md) defines formatting behavior and its CLI.

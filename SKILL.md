@@ -86,6 +86,8 @@ minimal witness showing how the obligation can fail:
 | `loop_invariant` | Prove the invariant on entry and on every back edge (`continue` and loop-body fallthrough); do not restate the loop condition as an invariant. |
 | `termination_decreases` | Supply a `decreases` expression that is `>= 0` and strictly decreases on every back edge or recursive call. |
 | `struct_invariant` | Establish every `invariant` field predicate on struct construction, field mutation, and `out` field writes. |
+| `refinement_predicate` | Establish the `where` predicate of a refined `type` alias before initialization, assignment, argument passing, or return. |
+| `float_to_int_fits` | Prove `finite(x)` and exact destination bounds around `IntType(trunc/floor/ceil/round(x))` (watch binary32/binary64 boundary rounding). |
 | `assert` | Break multi-step arithmetic or quantifier proofs into smaller `assert` checkpoints or helper `lemma` calls. |
 
 ## Core Language & Specification Patterns
@@ -116,12 +118,35 @@ minimal witness showing how the obligation can fail:
     callable in proofs and erased before LLVM.
   - `forall (u32 i in lo..hi) pred(i)` and `lo..=hi`: bounded universal
     quantifier for `requires`, `ensures`, `invariant`, and `assert`.
-- **Resources & lifetimes**:
+- **Refinement types & `must_use`**:
+  - `type Month = u8 where 1..=12;`, `type NonEmpty = const u8[] where len > 0;`,
+    `type UnitFloat = float64 where finite(self) && self >= 0.0 && self <= 1.0;`
+    carry invariants automatically on parameters and reads, and check them at
+    construction/assignment/call/return boundaries.
+  - `must_use` on functions or types prevents silent discards; use `_ = expr;`
+    to discard a non-linear `must_use` value explicitly.
+- **Floating-point proofs**:
+  - Use `finite(x)` plus bounds in `requires` or `if` guards, and explicit
+    rounding (`u8(round(x))`, `i32(trunc(x))`, `usize(floor(x))`, `u32(ceil(x))`)
+    before converting floats to integers.
+- **Resources, lifetimes, fallible allocation & stack budgets**:
   - `defer cleanup(handle);` runs in LIFO order on every scope exit.
   - `consume struct Handle { ... }` enforces linear ownership (no leaks, no
     double-consume, consistent across branches).
   - Sub-slices (`buf[start..end]`) and slices stored in `struct`/`union` are
     checked by lexical lifetime/escape analysis.
+  - `T[n] buf else { return ...; };` handles OOM explicitly with zero `abort()`
+    calls and proves both OOM and success paths (`--no-abort-alloc` enforces
+    fallible allocation across a module).
+  - `stack_limit N` on functions and `--max-stack-bytes=N` enforce static
+    call-graph worst-case stack budgets across modules (propagated in `.rhi`).
+- **C interop & `unsafe`**:
+  - Raw pointer dereference (`*p`), indexing (`p[i]`), `&x`, `raw_ptr(seq)`,
+    and `extern unsafe` C calls require an explicit `unsafe { ... }` block;
+    `const` pointee immutability remains enforced even inside `unsafe`.
+  - Generate target-stamped C binding `.rhi` interfaces with
+    `rhenium-c-import -o mod.rhi spec.capi` and wrap them in safe `consume`
+    handles and `defer` cleanups.
 
 ## Multi-Module Builds & Solver Flags
 
@@ -143,6 +168,11 @@ SMT and cache controls:
 - `--smt-rlimit=N`: deterministic solver step budget (default `20000`).
 - `--proof-cache=PATH` (or `RHENIUM_PROOF_CACHE=PATH`): persistent
   content-addressed binary VC cache keyed by `(canonical_vc_hash, solver_version)`.
+- `--no-abort-alloc`: forbid bare infallible `T[n] buf;` declarations (require
+  explicit `else { ... }` OOM handlers).
+- `--max-stack-bytes=N`: enforce a static worst-case call-graph stack frame
+  budget across local and `.rhi`-imported functions.
+- `-g` / `--debug-info`: emit verified DWARF debug information for `gdb`/`lldb`.
 
 ## Formatting & Validation
 

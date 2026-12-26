@@ -22,7 +22,8 @@ Build the tools:
 ```bash
 make
   rhenium_fmt \
-  rhenium_lsp
+  rhenium_lsp \
+  rhenium_c_import
 ```
 
 Compile and run the Base64 example:
@@ -68,7 +69,10 @@ rheniumc -O2 --emit-obj=bounds.o --emit-interface=ifaces/math.bounds.rhi bounds.
 rheniumc -O2 -I ifaces -o app app.rhn bounds.o
 
 # Or compile and link multiple .rhn files directly
-rheniumc -O2 -o app app.rhn bounds.rhn
+rheniumc -O2 -g --no-abort-alloc --max-stack-bytes=8192 -o app app.rhn bounds.rhn
+
+# Import a narrow C API into a target-stamped .rhi interface
+rhenium-c-import -o ifaces/posix.dirent.rhi dirent.capi
 ```
 
 Format a file and run the complete test suite:
@@ -104,7 +108,10 @@ Important rules:
   only from a unique declaration, operand, argument, return, or indexing
   context. A suffix remains binding when explicit width intent matters.
 - `float16`, `float32`, `float64`, and `float128` preserve their exact IEEE
-  binary format; floating widths are never promoted implicitly.
+  binary format; floating widths are never promoted implicitly. The prover
+  tracks IEEE finiteness and intervals (`finite(x)`), and float-to-integer
+  conversions require an explicit rounding function (`trunc`, `floor`, `ceil`,
+  `round`) proved finite and within the destination integer bounds.
 - Postfix type constructors apply left to right: `u8*[64]` is an array of 64
   byte pointers, while `u8[64]*` is a pointer to a 64-byte array.
 - `T[]` is a pointer-and-length view; half-open `seq[start..end]` sub-slicing,
@@ -113,12 +120,29 @@ Important rules:
 - `struct` declarations support C LP64 layout, `const` fields, contextual and
   typed compound literals, and prover-checked `invariant` clauses; tagged
   `union` values require exhaustive payload `match`.
+- `type Name = T where pred;` defines refinement/subset types (such as
+  `type Month = u8 where 1..=12;` and `type NonEmpty = const u8[] where len > 0;`)
+  whose predicates are checked at construction/assignment boundaries and
+  assumed automatically on parameters and reads. `must_use` prevents silent
+  discards unless explicitly written `_ = expr;`.
 - `defer` executes cleanup statements in LIFO order across every scope exit,
   and `consume struct` / `consume` parameters enforce linear resource ownership
   against leaks and double-close at compile time.
-- `T[count] values;` is a runtime-sized automatic owner: its call-free
-  unsigned extent is proved, captured once, heap-backed today, and released on
-  every scope exit without using a dynamic stack allocation.
+- `T[count] values;` is a runtime-sized automatic owner whose call-free
+  unsigned extent is proved, captured once, heap-backed, and released on every
+  scope exit without dynamic stack allocation. Adding an explicit
+  `T[count] values else { return ...; };` handler eliminates `abort()` on OOM
+  and proves both paths (`--no-abort-alloc` forbids bare infallible
+  allocations). `stack_limit N` and `--max-stack-bytes=N` enforce static
+  call-graph worst-case stack budgets (propagated across `.rhi` module
+  boundaries).
+- `unsafe { ... }` quarantines raw pointers (`*p`, `p[i]`, `&x`, `raw_ptr`),
+  `null`, `extern struct`, and `extern unsafe` C functions while preserving
+  `const` immutability. Standalone `rhenium-c-import` parses allowlisted C
+  headers via `libclang` into target-stamped `.rhi` interfaces with native
+  link/shim metadata.
+- `-g` / `--debug-info` emits verified DWARF debug information via
+  `LLVMDIBuilder` across `-O0` and `-O2` builds.
 - `noalias` is a caller contract proved from argument origins at every
   safe-language call; `export`/`extern` is the explicit foreign ABI boundary.
   `out` passes a mutable result location that must be disjoint from every other
@@ -179,7 +203,7 @@ languages in the test suite.
 - [Type checking and proofs](docs/proofs.md)
 - [Compiler architecture](docs/compiler.md)
 - [C/C++ exports and native libraries](docs/foreign-exports.md)
-- [Deferred C API import architecture](docs/c-interop.md)
+- [C API import and unsafe boundary](docs/c-interop.md)
 - [Hosted standard I/O](docs/standard_library.md)
 - [Formatter](docs/formatter.md)
 - [Language server](docs/lsp.md)

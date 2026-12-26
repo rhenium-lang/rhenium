@@ -10,20 +10,25 @@ module-decl     ::= "module" qualified-name ";" ;
 import-decl     ::= "import" qualified-name ("as" IDENT)? ";" ;
 qualified-name ::= IDENT ("." IDENT)* ;
 
-declaration     ::= function-decl | enum-decl | struct-decl | union-decl | global-decl ;
+declaration     ::= function-decl | enum-decl | struct-decl | union-decl
+                  | type-alias-decl | global-decl ;
 
 global-decl     ::= "pub"? "const" type IDENT "=" expression ";" ;
 
-struct-decl     ::= "pub"? "consume"? "struct" IDENT "{"
+type-alias-decl ::= "pub"? "must_use"? "type" IDENT "=" type
+                    ("where" (range | expression))? ";" ;
+
+struct-decl     ::= "pub"? "extern" "struct" IDENT ";"
+                  | "pub"? "must_use"? "consume"? "struct" IDENT "{"
                     (struct-field | struct-invariant)*
                     "}" ";"? ;
 struct-field    ::= "const"? type IDENT ";" ;
 struct-invariant ::= "invariant" expression ";" ;
 
-union-decl      ::= "pub"? "union" IDENT "{" union-variant* "}" ";"? ;
+union-decl      ::= "pub"? "must_use"? "union" IDENT "{" union-variant* "}" ";"? ;
 union-variant   ::= "const"? type IDENT ";" ;
 
-enum-decl       ::= "pub"? "enum" IDENT (":" type)? "{"
+enum-decl       ::= "pub"? "must_use"? "enum" IDENT (":" type)? "{"
                     enum-case (("," | ";") enum-case)* ("," | ";")?
                     "}" ";"? ;
 enum-case       ::= IDENT ("=" expression)? ;
@@ -31,7 +36,8 @@ enum-case       ::= IDENT ("=" expression)? ;
 function-decl   ::= function-modifier* (type IDENT | "lemma" IDENT) parameters
                     function-clause*
                     (block | ";") ;
-function-modifier ::= "pub" | export-modifier | "inline" | "extern" | "spec" ;
+function-modifier ::= "pub" | export-modifier | "must_use" | "inline"
+                    | "extern" | "unsafe" | "spec" ;
 export-modifier ::= "export" ("c" ("++")?)? ;
 parameters      ::= "(" (parameter ("," parameter)* ","?)? ")" ;
 parameter       ::= parameter-qualifier* type IDENT ;
@@ -40,7 +46,8 @@ function-clause ::= "requires" expression ";"?
                   | "ensures" expression ";"?
                   | "modifies" (IDENT ("," IDENT)*)? ";"?
                   | "reads" (IDENT ("," IDENT)*)? ";"?
-                  | "decreases" expression ";"? ;
+                  | "decreases" expression ";"?
+                  | "stack_limit" INTEGER ";"? ;
 
 type            ::= "const"? qualified-type-name type-suffix* ;
 qualified-type-name ::= IDENT ("." IDENT)? ;
@@ -62,13 +69,14 @@ statement       ::= block
                   | "continue" ";"
                   | goto-stmt
                   | wrapping-stmt
+                  | unsafe-stmt
                   | defer-stmt
                   | assert-stmt
                   | label-stmt ;
 
 assert-stmt     ::= "assert" expression ";" ;
 
-variable-decl   ::= local-type IDENT ("=" expression)? ";" ;
+variable-decl   ::= local-type IDENT ("=" expression ";" | "else" block ";"? | ";") ;
 assignment-stmt ::= expression assignment-op expression ";"
                   | expression ("++" | "--") ";" ;
 assignment-op   ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
@@ -97,6 +105,7 @@ match-arm       ::= (expression | range | "_") "=>" block ;
 return-stmt     ::= "return" expression? ";" ;
 goto-stmt       ::= "goto" IDENT ";" ;
 wrapping-stmt   ::= "wrapping" block ;
+unsafe-stmt     ::= "unsafe" block ;
 defer-stmt      ::= "defer" (block | statement) ;
 label-stmt      ::= IDENT ":" ;
 
@@ -120,7 +129,7 @@ index           ::= "[" (expression | range) "]" ;
 range           ::= expression (".." | "..=") expression ;
 member          ::= "." IDENT ;
 primary         ::= INTEGER | FLOAT | STRING | BYTE_STRING | BYTE_CHAR
-                  | "true" | "false" | IDENT | "." IDENT
+                  | "true" | "false" | "null" | IDENT | "." IDENT
                   | ("sizeof" | "alignof") "(" type ")"
                   | "old" "(" expression ")"
                   | "forall" "(" type IDENT "in" range ")" expression
@@ -206,8 +215,35 @@ declarations into `.rhi` and requires all referenced types in public signatures
 to be `pub`.
 
 Function specifications accept `requires`, `ensures` (with contextual `result`
-and `old(...)` pre-state references), `modifies` / `reads` frame clauses, and
-`decreases` termination measures. Pure ghost `spec` functions, `lemma`
-declarations, bounded `forall (T v in lo..hi)` / `lo..=hi` quantifiers, and
-inline `assert` checkpoints are verified at compile time and erased completely
-before LLVM emission.
+and `old(...)` pre-state references), `modifies` / `reads` frame clauses,
+`decreases` termination measures, and static call-graph `stack_limit N` byte
+budgets. Pure ghost `spec` functions, `lemma` declarations, bounded
+`forall (T v in lo..hi)` / `lo..=hi` quantifiers, and inline `assert`
+checkpoints are verified at compile time and erased completely before LLVM
+emission.
+
+`type Name = T;` declares a type alias, and `type Name = T where pred;`
+declares a refinement (subset) type checked on initialization, assignment,
+argument passing, and return, and assumed automatically on parameters and
+reads. Predicates bind `self` (and `len` for slice/array types), or use a
+concise range shorthand such as `where 1..=12`. `must_use` on a function,
+`type`, `struct`, `union`, or `enum` rejects silent expression-statement
+discards unless explicitly acknowledged with `_ = expr;`.
+
+Built-in floating-point predicates and rounding functions (`finite(x)`,
+`trunc(x)`, `floor(x)`, `ceil(x)`, `round(x)`) feed the prover's IEEE-754
+finiteness and range domain; float-to-integer conversion requires an explicit
+rounding call (`u8(round(x))`, `i32(trunc(x))`) proved finite and in bounds.
+
+`unsafe { ... }` quarantines raw pointer dereference (`*p`), pointer indexing
+(`p[i]`), address-of (`&x`), `raw_ptr(seq)`, and calls to `extern unsafe` C
+functions while still preserving `const` pointee immutability and ordinary
+checked arithmetic. `extern struct Name;` declares an opaque foreign record
+usable only through pointers (`Name*` / `const Name*`), and `null` is the
+typed null-pointer literal.
+
+A runtime-sized array declaration may attach an explicit allocation-failure
+handler `T[n] buf else { ... };` whose block must exit the enclosing scope
+(`return`, `break`, `continue`, or `goto`). Both the OOM handler and the
+success path are verified by the prover, and code generation emits no `abort()`
+call for fallible declarations.

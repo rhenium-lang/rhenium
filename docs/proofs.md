@@ -77,6 +77,13 @@ Its abstract state currently tracks:
 - facts introduced by `requires`, `ensures`, `old(...)`, `modifies` frame
   preservation, `struct` invariants, `lemma` calls, `assert` checkpoints, and
   control-flow conditions;
+- IEEE-754 floating-point intervals and finiteness (`FloatRange`), refined by
+  `finite(x)`, ordered comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`),
+  arithmetic, integer/float conversions, and `trunc`/`floor`/`ceil`/`round`,
+  with sound binary32/binary64 boundary rounding checks for `float_to_int_fits`;
+- refinement `where` predicates (`refinement_predicate`), checked at every
+  construction, assignment, call, and return boundary and assumed on parameters
+  and reads;
 - pure ghost `spec` summaries with symbolic unfolding and bounded constant
   evaluation.
 
@@ -87,8 +94,9 @@ binary `.rhi` interfaces contribute only their contracts and `pub spec`
 definitions and are never re-proved by downstream consumers.
 
 It creates obligations for indexing, sub-slicing, arithmetic overflow,
-value-changing conversions, division/remainder, shifts, `struct` invariants,
-loop invariants, `decreases` termination measures, `requires` call contracts,
+value-changing conversions, rounded float-to-integer conversions, division/
+remainder, shifts, `struct` invariants, refinement `where` predicates, loop
+invariants, `decreases` termination measures, `requires` call contracts,
 `ensures` postconditions, and `assert` checkpoints. Diagnostics say “proof”
 rather than “type” so users know whether to change a declaration or establish a
 fact. A proved value-preserving conversion can carry an existing range or
@@ -301,7 +309,10 @@ facts no longer describe `values.len`; the captured interval remains. For
 `u8[count + 1u32] values`, the prover derives `count < values.len`
 directly from the extent expression, so `values[count]` needs no communicating
 guard. Runtime arrays are noncopyable owners, and only a temporary slice view
-may cross a call.
+may cross a call. When an explicit `else { ... }` OOM handler is attached,
+VerificationIR branches on an opaque `AllocationFailed` condition so the prover
+verifies both the OOM exit path (including `ensures` and bounds inside the
+handler) and the allocation-succeeded path.
 
 ### Complementary minima
 
@@ -461,8 +472,11 @@ foreign ABI boundaries whose non-Rhenium side must honor the contract.
 The current safe subset admits slice parameters, array-to-slice call views,
 half-open sub-slices (`seq[start..end]`), local slices, `out T[]` parameters,
 slice returns, and slices inside `struct` and tagged `union` values under
-lexical lifetime/escape proofs. Raw address-of, dereference, and pointer
-indexing remain rejected until an explicit `unsafe` boundary is added.
+lexical lifetime/escape proofs. Raw address-of (`&x`), dereference (`*p`),
+pointer indexing (`p[i]`), `raw_ptr(seq)`, and `extern unsafe` C calls are
+permitted only inside explicit `unsafe { ... }` blocks, where unknown writes
+conservatively invalidate affected alias/region/element facts while keeping
+checked arithmetic and `const` pointee immutability active.
 
 Each `out` destination must likewise have a distinct resolved origin from every
 other memory argument. Otherwise an assignment through one formal could
@@ -518,11 +532,14 @@ uninterpreted array theories remain conservative unless discharged via explicit
 Failure to solve is a compile error, never permission to insert a hidden
 runtime check or unchecked LLVM operation.
 
-Floating values currently form an explicit opaque domain in VerificationIR.
-IEEE arithmetic has no integer overflow or zero-divisor obligation because
-infinity and NaN are defined results, but the prover also does not infer
-floating ranges, finiteness, or comparison relations. Consequently a floating
-predicate may control ordinary runtime flow, while using that predicate to
-establish a compile-time call contract remains unsupported. Float-to-integer
-conversion is rejected by the type checker until those NaN and destination
-range obligations have formal proof rules.
+Floating-point values are tracked by an IEEE-754 `FloatRange` domain recording
+exact `maybe_nan`, `maybe_neg_inf`, `maybe_pos_inf`, and `[lower, upper]`
+bounds with conservative directed rounding (`std::nextafter` for binary64 and
+exact single-precision rounding for binary32). `finite(x)` and ordered
+comparisons refine the domain, while loop widening drops finiteness and
+unbounded endpoints conservatively. Float-to-integer conversions require an
+explicit rounding call (`trunc`, `floor`, `ceil`, `round`) and discharge a
+`float_to_int_fits` obligation proving `finite(x)` and that the rounded value
+lies inside the exact target integer range. General transcendental functions
+and symbolic relational floating-point inequalities (e.g., `x < y` between two
+unbounded floats) remain conservative.

@@ -1,16 +1,19 @@
 # Prover audit and target architecture
 
-Status: Phases 0 through 3, Pass 2 (signed+unsigned `i128` intervals and
-linear equivalence-class aliases), Pass 3 (`struct` invariants, tagged `union`s,
-sub-slices, lexical lifetimes, `defer`, linear `consume` handles), Pass 4
-(`ensures`/`old`/`assert`, `modifies`/`reads`, `decreases`, pure `spec`,
-`lemma`, bounded `forall`, `.rhi` modular interfaces, parallel verification, and
-retirement of the hardcoded Pascal recognizer/`binomial_fits`), and Pass 5
-(backend-neutral Tier-2 SMT fallback with backward fact slicing and
+Status: Phases 0 through 3 and Roadmap Passes 1 through 6 are complete:
+signed+unsigned `i128` intervals, linear equivalence-class aliases, `struct`
+invariants, tagged `union`s, sub-slices, lexical lifetimes, `defer`, linear
+`consume` handles, `ensures`/`old`/`assert`, `modifies`/`reads`, `decreases`,
+pure `spec`, `lemma`, bounded `forall`, binary `.rhi` v2 interfaces, parallel
+per-function verification, Tier-2 SMT fallback with backward fact slicing and
 deterministic `rlimit`, persistent content-addressed VC proof cache, verified
-counterexamples + `--diagnostics=json`, and async cancellable per-function
-incremental proving in `rhenium-lsp`) are complete. Refinement types,
-floating-point finiteness proofs, DWARF debug info, and explicit `unsafe`
+counterexamples + `--diagnostics=json`, async cancellable per-function
+incremental proving in `rhenium-lsp`, refinement `where` types + `must_use`,
+IEEE `FloatRange` finiteness/range proofs and proved float-to-integer rounding,
+DWARF debug info (`-g`), explicit `unsafe` blocks + standalone `libclang` C API
+importer (`rhenium-c-import`), fallible `T[n] buf else { ... };` runtime
+arrays (`--no-abort-alloc`), and static call-graph stack budgets
+(`stack_limit N`, `--max-stack-bytes=N`). Proof-certificate kernel separation
 
 ## Executive assessment
 
@@ -125,12 +128,13 @@ allocation sizes, and called-function preconditions. A lexical
 obligations; division-by-zero, shift-count, bounds, and memory obligations stay
 active. The type checker rejects every actual function call in that region.
 
-IEEE floating constants, each arithmetic/comparison operation, and conversions
-use dedicated VerificationIR tags. Their results become unique opaque proof
-terms: the integer reduced product neither emits integer overflow/divisor
-obligations for them nor extracts integer ordering facts from them.
-Float-to-integer conversion remains outside the accepted type surface until
-finiteness, rounding, and destination-range obligations have a formal domain.
+IEEE floating constants, arithmetic, comparisons, `finite(x)`, rounding calls
+(`trunc`, `floor`, `ceil`, `round`), and integer/float conversions use
+dedicated VerificationIR tags tracked by the `FloatRange` IEEE-754 abstract
+domain (tracking NaN/infinity flags and conservative `[lower, upper]` bounds
+per format). Float-to-integer conversion emits `FloatToIntFits` obligations
+proving finiteness and exact destination-width bounds without exposing raw
+LLVM `fptosi`/`fptoui` UB.
 
 Branches carry and join complete edge states. A bounded CFG worklist iterates
 loops and backward `goto` edges to a fixed point with delayed widening, then

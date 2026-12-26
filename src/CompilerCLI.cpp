@@ -41,6 +41,7 @@ namespace Rhenium
 				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
 				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
+				   << "  -g, --debug-info          Emit DWARF debug information\n"
 				   << "  -O0, -O2                  Select code-generation optimization\n";
 		}
 
@@ -190,6 +191,11 @@ namespace Rhenium
 			if (options_active && argument == "-O2")
 			{
 				options.optimize = true;
+				continue;
+			}
+			if (options_active && (argument == "-g" || argument == "--debug-info"))
+			{
+				options.debug_info = true;
 				continue;
 			}
 			if (options_active

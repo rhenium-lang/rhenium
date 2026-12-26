@@ -32,6 +32,7 @@ namespace Rhenium
 		ProofOptions               proof_options;
 		bool                       check_only  = false;
 		bool                       optimize    = true;
+		bool                       debug_info  = false;
 		bool                       link        = true;
 	};
 

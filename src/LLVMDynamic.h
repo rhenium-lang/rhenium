@@ -2,6 +2,7 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/DebugInfo.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
@@ -16,6 +17,7 @@
 	X(LLVMAddFunction)                                                                             \
 	X(LLVMAddGlobal)                                                                               \
 	X(LLVMAddIncoming)                                                                             \
+	X(LLVMAddModuleFlag)                                                                           \
 	X(LLVMABISizeOfType)                                                                           \
 	X(LLVMAppendBasicBlockInContext)                                                               \
 	X(LLVMArrayType2)                                                                              \
@@ -77,11 +79,34 @@
 	X(LLVMContextDispose)                                                                          \
 	X(LLVMCopyStringRepOfTargetData)                                                               \
 	X(LLVMCreateBuilderInContext)                                                                  \
+	X(LLVMCreateDIBuilder)                                                                         \
 	X(LLVMCreateEnumAttribute)                                                                     \
 	X(LLVMCreatePassBuilderOptions)                                                                \
 	X(LLVMCreateTargetDataLayout)                                                                  \
 	X(LLVMCreateTargetMachine)                                                                     \
+	X(LLVMDebugMetadataVersion)                                                                    \
+	X(LLVMDIBuilderCreateArrayType)                                                                \
+	X(LLVMDIBuilderCreateAutoVariable)                                                             \
+	X(LLVMDIBuilderCreateBasicType)                                                                \
+	X(LLVMDIBuilderCreateCompileUnit)                                                              \
+	X(LLVMDIBuilderCreateDebugLocation)                                                            \
+	X(LLVMDIBuilderCreateEnumerationType)                                                          \
+	X(LLVMDIBuilderCreateEnumerator)                                                               \
+	X(LLVMDIBuilderCreateExpression)                                                               \
+	X(LLVMDIBuilderCreateFile)                                                                     \
+	X(LLVMDIBuilderCreateFunction)                                                                 \
+	X(LLVMDIBuilderCreateLexicalBlock)                                                             \
+	X(LLVMDIBuilderCreateMemberType)                                                               \
+	X(LLVMDIBuilderCreateParameterVariable)                                                        \
+	X(LLVMDIBuilderCreatePointerType)                                                              \
+	X(LLVMDIBuilderCreateStructType)                                                               \
+	X(LLVMDIBuilderCreateSubroutineType)                                                           \
+	X(LLVMDIBuilderFinalize)                                                                       \
+	X(LLVMDIBuilderGetOrCreateSubrange)                                                            \
+	X(LLVMDIBuilderInsertDbgValueRecordAtEnd)                                                      \
+	X(LLVMDIBuilderInsertDeclareRecordAtEnd)                                                       \
 	X(LLVMDisposeBuilder)                                                                          \
+	X(LLVMDisposeDIBuilder)                                                                        \
 	X(LLVMDisposeErrorMessage)                                                                     \
 	X(LLVMDisposeMessage)                                                                          \
 	X(LLVMDisposeModule)                                                                           \
@@ -118,12 +143,14 @@
 	X(LLVMPrintModuleToString)                                                                     \
 	X(LLVMRunPasses)                                                                               \
 	X(LLVMSetAlignment)                                                                            \
+	X(LLVMSetCurrentDebugLocation2)                                                                \
 	X(LLVMSetDataLayout)                                                                           \
 	X(LLVMSetGlobalConstant)                                                                       \
 	X(LLVMSetInitializer)                                                                          \
 	X(LLVMSetLinkage)                                                                              \
 	X(LLVMSetNSW)                                                                                  \
 	X(LLVMSetNUW)                                                                                  \
+	X(LLVMSetSubprogram)                                                                           \
 	X(LLVMSetTarget)                                                                               \
 	X(LLVMSetUnnamedAddress)                                                                       \
 	X(LLVMSetValueName2)                                                                           \
@@ -132,6 +159,7 @@
 	X(LLVMStructTypeInContext)                                                                     \
 	X(LLVMTargetMachineEmitToFile)                                                                 \
 	X(LLVMTypeOf)                                                                                  \
+	X(LLVMValueAsMetadata)                                                                         \
 	X(LLVMVerifyModule)                                                                            \
 	X(LLVMVoidTypeInContext)                                                                       \
 	X(LLVMInitializeX86TargetInfo)                                                                 \

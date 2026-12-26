@@ -640,4 +640,95 @@ requires x >= 0.0 && x <= 255.0
 		EXPECT_NE(generated.llvm_ir.find("fptosi double"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("fptoui double"), std::string::npos);
 	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsValidDwarfDebugInfoAtO0AndO2)
+	{
+		const std::string source = R"rhn(
+enum Mode : u8 { fast = 1, slow = 2 }
+
+struct Point {
+    i32 x;
+    i32 y;
+}
+
+union MaybeInt {
+    void none;
+    i32 value;
+}
+
+inline i32 add_point(Point p, out i32 sum_out)
+requires p.x >= -1000 && p.x <= 1000
+requires p.y >= -1000 && p.y <= 1000
+ensures result >= -2000 && result <= 2000
+{
+    const i32 total = p.x + p.y;
+    sum_out = total;
+    return total;
+}
+
+export c i32 inspect_all(const u8[] data, Mode mode)
+requires data.len > 0
+{
+    Point pt = { .x = 3, .y = 4 };
+    i32 out_val = 0;
+    const i32 s = add_point(pt, out_val);
+    MaybeInt m = .value(s);
+    i32 result = 0;
+    match m {
+        .none => { result = 0; }
+        .value(v) => {
+            if (mode == .fast) {
+                const i32 bonus = i32(data[0]);
+                result = v + bonus;
+            } else {
+                result = v;
+            }
+        }
+    }
+    return result;
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		// Default (debug_info = false): no DWARF metadata emitted.
+		LLVMCodegenResult no_dbg =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
+		ASSERT_FALSE(HasErrors(no_dbg.diagnostics));
+		EXPECT_EQ(no_dbg.llvm_ir.find("!DICompileUnit"), std::string::npos);
+
+		// -O0 with debug_info = true.
+		LLVMCodegenOptions o0_dbg = UnoptimizedOptions();
+		o0_dbg.source_path        = "/tmp/sample/debug_demo.rhn";
+		o0_dbg.debug_info         = true;
+		LLVMCodegenResult res_o0 =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, o0_dbg);
+		ASSERT_FALSE(HasErrors(res_o0.diagnostics)) << res_o0.diagnostics.front().detail;
+		EXPECT_NE(res_o0.llvm_ir.find("!DICompileUnit"), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("filename: \"debug_demo.rhn\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("directory: \"/tmp/sample\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("!DISubprogram(name: \"inspect_all\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("!DILocalVariable(name: \"pt\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("!DILocalVariable(name: \"bonus\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("!DICompositeType(tag: DW_TAG_structure_type, name: \"Point\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("!DICompositeType(tag: DW_TAG_enumeration_type, name: \"Mode\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("!DILexicalBlock("), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("\"Dwarf Version\""), std::string::npos);
+		EXPECT_NE(res_o0.llvm_ir.find("\"Debug Info Version\""), std::string::npos);
+
+		// -O2 with debug_info = true (verifies inlining preserves valid debug metadata!).
+		LLVMCodegenOptions o2_dbg;
+		o2_dbg.source_path = "/tmp/sample/debug_demo.rhn";
+		o2_dbg.optimize    = true;
+		o2_dbg.debug_info  = true;
+		LLVMCodegenResult res_o2 =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, o2_dbg);
+		ASSERT_FALSE(HasErrors(res_o2.diagnostics)) << res_o2.diagnostics.front().detail;
+		EXPECT_NE(res_o2.llvm_ir.find("!DICompileUnit"), std::string::npos);
+		EXPECT_NE(res_o2.llvm_ir.find("!DISubprogram(name: \"inspect_all\""), std::string::npos);
+	}
 }  // namespace

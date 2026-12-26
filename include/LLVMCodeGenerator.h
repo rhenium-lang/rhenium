@@ -13,10 +13,12 @@ namespace Rhenium
 	struct LLVMCodegenOptions
 	{
 		std::string module_name = "rhenium.module";
+		std::string source_path;
 		std::string target_triple;
 		std::string cpu = "generic";
 		std::string features;
-		bool        optimize = true;
+		bool        optimize   = true;
+		bool        debug_info = false;
 	};
 
 	struct LLVMCodegenResult

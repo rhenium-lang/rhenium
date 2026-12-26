@@ -344,8 +344,10 @@ namespace Rhenium
 		LLVMCodegenOptions codegen_options;
 		codegen_options.module_name =
 			parsed.module->name.empty() ? options.input_name : parsed.module->name;
+		codegen_options.source_path   = options.input_name;
 		codegen_options.target_triple = options.target_triple;
 		codegen_options.optimize      = options.optimize;
+		codegen_options.debug_info    = options.debug_info;
 		LLVMCodegenResult generated =
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, codegen_options, object_path);
 		result.llvm_ir        = std::move(generated.llvm_ir);
@@ -529,6 +531,7 @@ namespace Rhenium
 			unit_opts.target_triple = options.target_triple;
 			unit_opts.proof_options = options.proof_options;
 			unit_opts.optimize      = options.optimize;
+			unit_opts.debug_info    = options.debug_info;
 			unit_opts.check_only    = options.check_only;
 			unit_opts.link          = false;
 			unit_opts.module_paths.push_back(staging_dir);

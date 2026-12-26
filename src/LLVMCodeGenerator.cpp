@@ -7,6 +7,7 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/Core.h>
+#include <llvm-c/DebugInfo.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
@@ -71,9 +72,18 @@ namespace Rhenium
 			}
 		};
 
+		struct DIBuilderDisposer
+		{
+			void operator()(LLVMOpaqueDIBuilder* builder) const
+			{
+				LLVM().LLVMDisposeDIBuilder(builder);
+			}
+		};
+
 		using ContextPtr            = std::unique_ptr<LLVMOpaqueContext, ContextDisposer>;
 		using ModulePtr             = std::unique_ptr<LLVMOpaqueModule, ModuleDisposer>;
 		using BuilderPtr            = std::unique_ptr<LLVMOpaqueBuilder, BuilderDisposer>;
+		using DIBuilderPtr          = std::unique_ptr<LLVMOpaqueDIBuilder, DIBuilderDisposer>;
 		using TargetMachinePtr      = std::unique_ptr<LLVMOpaqueTargetMachine, TargetMachineDisposer>;
 		using TargetDataPtr         = std::unique_ptr<LLVMOpaqueTargetData, TargetDataDisposer>;
 		using PassBuilderOptionsPtr =
@@ -145,10 +155,14 @@ namespace Rhenium
 				DeclareStructs();
 				DeclareGlobals();
 				DeclareFunctions();
+				if (!HasErrors(m_diagnostics) && m_options.debug_info)
+					InitializeDebugInfo();
 				if (!HasErrors(m_diagnostics))
 				{
 					EmitFunctions();
 				}
+				if (m_di_builder)
+					LLVM().LLVMDIBuilderFinalize(m_di_builder.get());
 				if (!HasErrors(m_diagnostics))
 				{
 					VerifyModule("LLVM module verification failed");
@@ -295,6 +309,7 @@ namespace Rhenium
 				SourceSpan                             span;
 				std::unordered_map<std::string, Local> locals;
 				std::vector<Cleanup>                   cleanups;
+				LLVMMetadataRef                        di_scope = nullptr;
 			};
 
 			struct BranchTarget
@@ -1453,15 +1468,582 @@ namespace Rhenium
 				}
 			}
 
+			void InitializeDebugInfo()
+			{
+				LLVMTypeRef i32_type = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVM().LLVMAddModuleFlag(
+					m_module.get(),
+					LLVMModuleFlagBehaviorWarning,
+					"Dwarf Version",
+					13,
+					LLVM().LLVMValueAsMetadata(LLVM().LLVMConstInt(i32_type, 4, false))
+				);
+				LLVM().LLVMAddModuleFlag(
+					m_module.get(),
+					LLVMModuleFlagBehaviorWarning,
+					"Debug Info Version",
+					18,
+					LLVM().LLVMValueAsMetadata(
+						LLVM().LLVMConstInt(i32_type, LLVM().LLVMDebugMetadataVersion(), false)
+					)
+				);
+				m_di_builder.reset(LLVM().LLVMCreateDIBuilder(m_module.get()));
+				std::string directory = ".";
+				std::string filename  = m_options.source_path;
+				if (filename.empty() || filename.front() == '<')
+					filename = m_options.module_name + ".rhn";
+				else
+				{
+					const std::size_t slash = filename.find_last_of("/\\");
+					if (slash != std::string::npos)
+					{
+						directory = slash == 0 ? "/" : filename.substr(0, slash);
+						filename  = filename.substr(slash + 1);
+					}
+				}
+				m_di_file = LLVM().LLVMDIBuilderCreateFile(
+					m_di_builder.get(),
+					filename.c_str(),
+					filename.size(),
+					directory.c_str(),
+					directory.size()
+				);
+				const std::string producer = "rheniumc";
+				m_di_compile_unit          = LLVM().LLVMDIBuilderCreateCompileUnit(
+                    m_di_builder.get(),
+                    LLVMDWARFSourceLanguageC99,
+                    m_di_file,
+                    producer.c_str(),
+                    producer.size(),
+                    m_options.optimize ? 1 : 0,
+                    "",
+                    0,
+                    0,
+                    "",
+                    0,
+                    LLVMDWARFEmissionFull,
+                    0,
+                    0,
+                    0,
+                    "",
+                    0,
+                    "",
+                    0
+                );
+			}
+
+			std::uint64_t DITypeSizeBits(const Type& type)
+			{
+				if (type.kind == Type::Kind::Void)
+					return 0;
+				return LLVM().LLVMABISizeOfType(m_target_data.get(), LowerType(type)) * 8;
+			}
+
+			LLVMMetadataRef LowerDIType(const Type& type)
+			{
+				if (!m_di_builder)
+					return nullptr;
+				const std::uint64_t ptr_bits =
+					static_cast<std::uint64_t>(LLVM().LLVMPointerSize(m_target_data.get())) * 8;
+				switch (type.kind)
+				{
+					case Type::Kind::Void: return nullptr;
+					case Type::Kind::Bool:
+						return LLVM().LLVMDIBuilderCreateBasicType(
+							m_di_builder.get(),
+							"bool",
+							4,
+							8,
+							2,  // DW_ATE_boolean
+							LLVMDIFlagZero
+						);
+					case Type::Kind::Integer:
+						{
+							const std::uint64_t bits =
+								std::max<std::uint64_t>(8, DITypeSizeBits(type));
+							const std::string name =
+								type.name.empty() ? (type.is_signed ? "int" : "uint") : type.name;
+							return LLVM().LLVMDIBuilderCreateBasicType(
+								m_di_builder.get(),
+								name.c_str(),
+								name.size(),
+								bits,
+								type.is_signed ? 5 : 7,  // DW_ATE_signed / DW_ATE_unsigned
+								LLVMDIFlagZero
+							);
+						}
+					case Type::Kind::Float:
+						{
+							const std::string name = type.name.empty() ? "float" : type.name;
+							return LLVM().LLVMDIBuilderCreateBasicType(
+								m_di_builder.get(),
+								name.c_str(),
+								name.size(),
+								type.bit_width,
+								4,  // DW_ATE_float
+								LLVMDIFlagZero
+							);
+						}
+					case Type::Kind::Pointer:
+						{
+							LLVMMetadataRef pointee =
+								type.element ? LowerDIType(*type.element) : nullptr;
+							return LLVM().LLVMDIBuilderCreatePointerType(
+								m_di_builder.get(),
+								pointee,
+								ptr_bits,
+								static_cast<std::uint32_t>(ptr_bits),
+								0,
+								"",
+								0
+							);
+						}
+					case Type::Kind::Slice:
+						{
+							LLVMMetadataRef elem_di =
+								type.element ? LowerDIType(*type.element) : nullptr;
+							LLVMMetadataRef ptr_di = LLVM().LLVMDIBuilderCreatePointerType(
+								m_di_builder.get(),
+								elem_di,
+								ptr_bits,
+								static_cast<std::uint32_t>(ptr_bits),
+								0,
+								"",
+								0
+							);
+							LLVMMetadataRef len_di =
+								LowerDIType(Type::Integer(64, false, "usize"));
+							LLVMMetadataRef members[2] = {
+								LLVM().LLVMDIBuilderCreateMemberType(
+									m_di_builder.get(),
+									m_di_file,
+									"ptr",
+									3,
+									m_di_file,
+									0,
+									ptr_bits,
+									static_cast<std::uint32_t>(ptr_bits),
+									0,
+									LLVMDIFlagZero,
+									ptr_di
+								),
+								LLVM().LLVMDIBuilderCreateMemberType(
+									m_di_builder.get(),
+									m_di_file,
+									"len",
+									3,
+									m_di_file,
+									0,
+									64,
+									64,
+									ptr_bits,
+									LLVMDIFlagZero,
+									len_di
+								),
+							};
+							const std::string sname = "slice";
+							return LLVM().LLVMDIBuilderCreateStructType(
+								m_di_builder.get(),
+								m_di_file,
+								sname.c_str(),
+								sname.size(),
+								m_di_file,
+								0,
+								ptr_bits + 64,
+								static_cast<std::uint32_t>(ptr_bits),
+								LLVMDIFlagZero,
+								nullptr,
+								members,
+								2,
+								0,
+								nullptr,
+								"",
+								0
+							);
+						}
+					case Type::Kind::DynamicArray:
+						{
+							LLVMMetadataRef elem_di =
+								type.element ? LowerDIType(*type.element) : nullptr;
+							return LLVM().LLVMDIBuilderCreatePointerType(
+								m_di_builder.get(),
+								elem_di,
+								ptr_bits,
+								static_cast<std::uint32_t>(ptr_bits),
+								0,
+								"",
+								0
+							);
+						}
+					case Type::Kind::Array:
+						{
+							LLVMMetadataRef elem_di =
+								type.element ? LowerDIType(*type.element) : nullptr;
+							LLVMMetadataRef subrange = LLVM().LLVMDIBuilderGetOrCreateSubrange(
+								m_di_builder.get(),
+								0,
+								static_cast<std::int64_t>(type.array_length)
+							);
+							const std::uint64_t total_bits = DITypeSizeBits(type);
+							const std::uint64_t elem_bits =
+								type.element ? std::max<std::uint64_t>(8, DITypeSizeBits(*type.element))
+								             : 8;
+							return LLVM().LLVMDIBuilderCreateArrayType(
+								m_di_builder.get(),
+								total_bits,
+								static_cast<std::uint32_t>(std::min<std::uint64_t>(elem_bits, 64)),
+								elem_di,
+								&subrange,
+								1
+							);
+						}
+					case Type::Kind::Enum:
+						{
+							const std::string cache_key = "enum:" + type.name;
+							if (const auto found = m_di_types.find(cache_key);
+							    found != m_di_types.end())
+								return found->second;
+							const std::uint64_t bits =
+								std::max<std::uint64_t>(8, DITypeSizeBits(type));
+							LLVMMetadataRef backing = LLVM().LLVMDIBuilderCreateBasicType(
+								m_di_builder.get(),
+								type.is_signed ? "int" : "uint",
+								type.is_signed ? 3 : 4,
+								bits,
+								type.is_signed ? 5 : 7,
+								LLVMDIFlagZero
+							);
+							std::vector<LLVMMetadataRef> enumerators;
+							unsigned                     line = 0;
+							if (const auto it = m_semantics.enums.find(type.name);
+							    it != m_semantics.enums.end())
+							{
+								if (it->second.declaration)
+									line = static_cast<unsigned>(
+										it->second.declaration->span.begin.line
+									);
+								for (const auto& [cname, cval]: it->second.cases)
+									enumerators.push_back(LLVM().LLVMDIBuilderCreateEnumerator(
+										m_di_builder.get(),
+										cname.c_str(),
+										cname.size(),
+										static_cast<std::int64_t>(cval),
+										type.is_signed ? 0 : 1
+									));
+							}
+							LLVMMetadataRef di = LLVM().LLVMDIBuilderCreateEnumerationType(
+								m_di_builder.get(),
+								m_di_file,
+								type.name.c_str(),
+								type.name.size(),
+								m_di_file,
+								line,
+								bits,
+								static_cast<std::uint32_t>(std::min<std::uint64_t>(bits, 64)),
+								enumerators.data(),
+								static_cast<unsigned>(enumerators.size()),
+								backing
+							);
+							m_di_types.emplace(cache_key, di);
+							return di;
+						}
+					case Type::Kind::Struct:
+						{
+							const std::string cache_key = "struct:" + type.name;
+							if (const auto found = m_di_types.find(cache_key);
+							    found != m_di_types.end())
+								return found->second;
+							const auto it = m_semantics.structs.find(type.name);
+							if (it == m_semantics.structs.end())
+								return nullptr;
+							const StructSymbol& structure = it->second;
+							const unsigned      line =
+								structure.declaration
+									? static_cast<unsigned>(structure.declaration->span.begin.line)
+									: 0u;
+							std::vector<LLVMMetadataRef> members;
+							members.reserve(structure.fields.size());
+							for (const StructFieldSymbol& field: structure.fields)
+							{
+								LLVMMetadataRef ftype = LowerDIType(field.type);
+								const std::uint64_t fsize = DITypeSizeBits(field.type);
+								const std::uint32_t falign =
+									static_cast<std::uint32_t>(
+										std::max<std::uint64_t>(8, std::min<std::uint64_t>(fsize, 64))
+									);
+								members.push_back(LLVM().LLVMDIBuilderCreateMemberType(
+									m_di_builder.get(),
+									m_di_file,
+									field.name.c_str(),
+									field.name.size(),
+									m_di_file,
+									line,
+									fsize,
+									falign,
+									field.offset * 8,
+									LLVMDIFlagZero,
+									ftype
+								));
+							}
+							LLVMMetadataRef di = LLVM().LLVMDIBuilderCreateStructType(
+								m_di_builder.get(),
+								m_di_file,
+								type.name.c_str(),
+								type.name.size(),
+								m_di_file,
+								line,
+								structure.size * 8,
+								static_cast<std::uint32_t>(structure.align * 8),
+								LLVMDIFlagZero,
+								nullptr,
+								members.data(),
+								static_cast<unsigned>(members.size()),
+								0,
+								nullptr,
+								"",
+								0
+							);
+							m_di_types.emplace(cache_key, di);
+							return di;
+						}
+					case Type::Kind::Union:
+						{
+							const std::string cache_key = "union:" + type.name;
+							if (const auto found = m_di_types.find(cache_key);
+							    found != m_di_types.end())
+								return found->second;
+							const auto it = m_semantics.unions.find(type.name);
+							if (it == m_semantics.unions.end())
+								return nullptr;
+							const UnionSymbol& tagged = it->second;
+							const unsigned     line =
+								tagged.declaration
+									? static_cast<unsigned>(tagged.declaration->span.begin.line)
+									: 0u;
+							LLVMMetadataRef tag_ty = LowerDIType(
+								Type::Integer(tagged.tag_bit_width, false, "u8")
+							);
+							std::vector<LLVMMetadataRef> members;
+							members.push_back(LLVM().LLVMDIBuilderCreateMemberType(
+								m_di_builder.get(),
+								m_di_file,
+								"tag",
+								3,
+								m_di_file,
+								line,
+								std::max<std::uint32_t>(8, tagged.tag_bit_width),
+								8,
+								0,
+								LLVMDIFlagZero,
+								tag_ty
+							));
+							if (tagged.payload_size > 0)
+							{
+								LLVMMetadataRef byte_ty = LowerDIType(Type::Integer(8, false, "u8"));
+								LLVMMetadataRef subrange = LLVM().LLVMDIBuilderGetOrCreateSubrange(
+									m_di_builder.get(),
+									0,
+									static_cast<std::int64_t>(tagged.payload_size)
+								);
+								LLVMMetadataRef payload_ty = LLVM().LLVMDIBuilderCreateArrayType(
+									m_di_builder.get(),
+									tagged.payload_size * 8,
+									8,
+									byte_ty,
+									&subrange,
+									1
+								);
+								members.push_back(LLVM().LLVMDIBuilderCreateMemberType(
+									m_di_builder.get(),
+									m_di_file,
+									"payload",
+									7,
+									m_di_file,
+									line,
+									tagged.payload_size * 8,
+									static_cast<std::uint32_t>(tagged.payload_align * 8),
+									tagged.payload_offset * 8,
+									LLVMDIFlagZero,
+									payload_ty
+								));
+							}
+							LLVMMetadataRef di = LLVM().LLVMDIBuilderCreateStructType(
+								m_di_builder.get(),
+								m_di_file,
+								type.name.c_str(),
+								type.name.size(),
+								m_di_file,
+								line,
+								tagged.size * 8,
+								static_cast<std::uint32_t>(tagged.align * 8),
+								LLVMDIFlagZero,
+								nullptr,
+								members.data(),
+								static_cast<unsigned>(members.size()),
+								0,
+								nullptr,
+								"",
+								0
+							);
+							m_di_types.emplace(cache_key, di);
+							return di;
+						}
+					default: return nullptr;
+				}
+			}
+
+			LLVMMetadataRef CurrentDIScope() const
+			{
+				for (auto it = m_scopes.rbegin(); it != m_scopes.rend(); ++it)
+					if (it->di_scope)
+						return it->di_scope;
+				return m_current_subprogram;
+			}
+
+			LLVMMetadataRef MakeDebugLocation(const SourceSpan& span) const
+			{
+				if (!m_di_builder)
+					return nullptr;
+				LLVMMetadataRef scope = CurrentDIScope();
+				if (!scope)
+					return nullptr;
+				const unsigned line =
+					span.begin.line > 0 ? static_cast<unsigned>(span.begin.line)
+					                    : m_current_function_line;
+				const unsigned col =
+					span.begin.column > 0 ? static_cast<unsigned>(span.begin.column) : 1u;
+				return LLVM().LLVMDIBuilderCreateDebugLocation(
+					m_context.get(),
+					line,
+					col,
+					scope,
+					nullptr
+				);
+			}
+
+			void SetDebugLocation(const SourceSpan& span)
+			{
+				if (!m_di_builder)
+					return;
+				if (LLVMMetadataRef loc = MakeDebugLocation(span))
+					LLVM().LLVMSetCurrentDebugLocation2(m_builder.get(), loc);
+			}
+
+			void EmitDebugLocalDeclare(
+				const std::string& name,
+				const Type&        type,
+				LLVMValueRef       storage,
+				const SourceSpan&  span
+			)
+			{
+				if (!m_di_builder || !storage)
+					return;
+				LLVMMetadataRef scope = CurrentDIScope();
+				LLVMMetadataRef ty    = LowerDIType(type);
+				if (!scope || !ty)
+					return;
+				const unsigned line =
+					span.begin.line > 0 ? static_cast<unsigned>(span.begin.line)
+					                    : m_current_function_line;
+				LLVMMetadataRef var = LLVM().LLVMDIBuilderCreateAutoVariable(
+					m_di_builder.get(),
+					scope,
+					name.c_str(),
+					name.size(),
+					m_di_file,
+					line,
+					ty,
+					1,
+					LLVMDIFlagZero,
+					0
+				);
+				LLVMMetadataRef expr = LLVM().LLVMDIBuilderCreateExpression(
+					m_di_builder.get(),
+					nullptr,
+					0
+				);
+				LLVMMetadataRef loc = MakeDebugLocation(span);
+				LLVM().LLVMDIBuilderInsertDeclareRecordAtEnd(
+					m_di_builder.get(),
+					storage,
+					var,
+					expr,
+					loc,
+					LLVM().LLVMGetInsertBlock(m_builder.get())
+				);
+			}
+
 			void EmitFunction(const FunctionDecl& function)
 			{
 				const auto symbol_it = m_semantics.functions.find(function.name);
 				const auto value_it  = m_functions.find(function.name);
 				if (symbol_it == m_semantics.functions.end() || value_it == m_functions.end())
 					return;
-				m_current_symbol   = &symbol_it->second;
-				m_current_function = value_it->second;
-				m_entry_block      = LLVM().LLVMAppendBasicBlockInContext(
+				m_current_symbol        = &symbol_it->second;
+				m_current_function      = value_it->second;
+				m_current_function_line = function.span.begin.line > 0
+				                            ? static_cast<unsigned>(function.span.begin.line)
+				                            : 1u;
+				if (m_di_builder)
+				{
+					std::vector<LLVMMetadataRef> param_types;
+					param_types.push_back(LowerDIType(m_current_symbol->return_type));
+					for (const ParameterSymbol& parameter: m_current_symbol->parameters)
+					{
+						if (parameter.out)
+						{
+							const std::uint64_t ptr_bits =
+								static_cast<std::uint64_t>(
+									LLVM().LLVMPointerSize(m_target_data.get())
+								)
+								* 8;
+							param_types.push_back(LLVM().LLVMDIBuilderCreatePointerType(
+								m_di_builder.get(),
+								LowerDIType(parameter.type),
+								ptr_bits,
+								static_cast<std::uint32_t>(ptr_bits),
+								0,
+								"",
+								0
+							));
+						}
+						else
+							param_types.push_back(LowerDIType(parameter.type));
+					}
+					LLVMMetadataRef sub_type = LLVM().LLVMDIBuilderCreateSubroutineType(
+						m_di_builder.get(),
+						m_di_file,
+						param_types.data(),
+						static_cast<unsigned>(param_types.size()),
+						LLVMDIFlagZero
+					);
+					const bool is_local =
+						!m_current_symbol->is_pub
+						&& function.export_linkage == ExportLinkage::None
+						&& function.name != "main";
+					const unsigned scope_line =
+						function.body && function.body->span.begin.line > 0
+							? static_cast<unsigned>(function.body->span.begin.line)
+							: m_current_function_line;
+					m_current_subprogram = LLVM().LLVMDIBuilderCreateFunction(
+						m_di_builder.get(),
+						m_di_file,
+						function.name.c_str(),
+						function.name.size(),
+						m_current_symbol->link_name.c_str(),
+						m_current_symbol->link_name.size(),
+						m_di_file,
+						m_current_function_line,
+						sub_type,
+						is_local ? 1 : 0,
+						1,
+						scope_line,
+						LLVMDIFlagPrototyped,
+						m_options.optimize ? 1 : 0
+					);
+					LLVM().LLVMSetSubprogram(m_current_function, m_current_subprogram);
+				}
+				m_entry_block = LLVM().LLVMAppendBasicBlockInContext(
                     m_context.get(),
                     m_current_function,
                     "entry"
@@ -1487,11 +2069,14 @@ namespace Rhenium
 								)
 							);
 						}
-				PushScope(function.span);
+				PushScope(function.span, m_current_subprogram);
+				SetDebugLocation(function.span);
 
 				unsigned llvm_index = 0;
+				unsigned arg_index  = 0;
 				for (const ParameterSymbol& parameter: m_current_symbol->parameters)
 				{
+					++arg_index;
 					Local local;
 					local.type     = parameter.type;
 					local.is_const = !parameter.out && parameter.type.kind == Type::Kind::Slice;
@@ -1512,6 +2097,90 @@ namespace Rhenium
 						local.address = CreateAlloca(parameter.type, parameter.name);
 						LLVM().LLVMBuildStore(m_builder.get(), argument, local.address);
 					}
+					if (m_di_builder && m_current_subprogram)
+					{
+						const SourceSpan pspan =
+							arg_index - 1 < function.parameters.size()
+								? function.parameters[arg_index - 1].span
+								: function.span;
+						const unsigned pline =
+							pspan.begin.line > 0 ? static_cast<unsigned>(pspan.begin.line)
+							                     : m_current_function_line;
+						LLVMMetadataRef expr = LLVM().LLVMDIBuilderCreateExpression(
+							m_di_builder.get(),
+							nullptr,
+							0
+						);
+						LLVMMetadataRef loc = MakeDebugLocation(pspan);
+						if (parameter.type.kind == Type::Kind::Slice && !parameter.out
+						    && local.pointer)
+						{
+							const std::uint64_t ptr_bits =
+								static_cast<std::uint64_t>(
+									LLVM().LLVMPointerSize(m_target_data.get())
+								)
+								* 8;
+							LLVMMetadataRef elem_di =
+								parameter.type.element ? LowerDIType(*parameter.type.element)
+								                       : nullptr;
+							LLVMMetadataRef ptr_di = LLVM().LLVMDIBuilderCreatePointerType(
+								m_di_builder.get(),
+								elem_di,
+								ptr_bits,
+								static_cast<std::uint32_t>(ptr_bits),
+								0,
+								"",
+								0
+							);
+							LLVMMetadataRef var = LLVM().LLVMDIBuilderCreateParameterVariable(
+								m_di_builder.get(),
+								m_current_subprogram,
+								parameter.name.c_str(),
+								parameter.name.size(),
+								arg_index,
+								m_di_file,
+								pline,
+								ptr_di,
+								1,
+								LLVMDIFlagZero
+							);
+							LLVM().LLVMDIBuilderInsertDbgValueRecordAtEnd(
+								m_di_builder.get(),
+								local.pointer,
+								var,
+								expr,
+								loc,
+								m_entry_block
+							);
+						}
+						else if (local.address)
+						{
+							LLVMMetadataRef pty = LowerDIType(parameter.type);
+							if (pty)
+							{
+								LLVMMetadataRef var = LLVM().LLVMDIBuilderCreateParameterVariable(
+									m_di_builder.get(),
+									m_current_subprogram,
+									parameter.name.c_str(),
+									parameter.name.size(),
+									arg_index,
+									m_di_file,
+									pline,
+									pty,
+									1,
+									LLVMDIFlagZero
+								);
+								LLVM().LLVMDIBuilderInsertDeclareRecordAtEnd(
+									m_di_builder.get(),
+									local.address,
+									var,
+									expr,
+									loc,
+									m_entry_block
+								);
+							}
+						}
+					}
 					m_scopes.back().locals.emplace(parameter.name, local);
 				}
 
@@ -1519,15 +2188,19 @@ namespace Rhenium
 					EmitStatement(*function.body);
 				if (!IsTerminated(m_builder.get()))
 				{
+					SetDebugLocation(function.span);
 					if (m_current_symbol->return_type.kind == Type::Kind::Void)
 						LLVM().LLVMBuildRetVoid(m_builder.get());
 					else
 						LLVM().LLVMBuildUnreachable(m_builder.get());
 				}
 				PopScope();
-				m_current_symbol   = nullptr;
-				m_current_function = nullptr;
-				m_entry_block      = nullptr;
+				if (m_di_builder)
+					LLVM().LLVMSetCurrentDebugLocation2(m_builder.get(), nullptr);
+				m_current_subprogram = nullptr;
+				m_current_symbol     = nullptr;
+				m_current_function   = nullptr;
+				m_entry_block        = nullptr;
 			}
 
 			LLVMValueRef CreateAlloca(const Type& type, const std::string& name)
@@ -1692,6 +2365,7 @@ namespace Rhenium
 			{
 				if (IsTerminated(m_builder.get()) && statement.kind != Stmt::Kind::Label)
 					return;
+				SetDebugLocation(statement.span);
 				switch (statement.kind)
 				{
 					case Stmt::Kind::Block:
@@ -1709,14 +2383,52 @@ namespace Rhenium
 							Type type = ResolveStatementType(statement);
 							if (type.kind == Type::Kind::DynamicArray)
 							{
-								m_scopes.back().locals[statement.name] =
-									EmitDynamicArray(statement, type);
+								Local dyn = EmitDynamicArray(statement, type);
+								if (m_di_builder && dyn.pointer)
+								{
+									LLVMMetadataRef scope = CurrentDIScope();
+									LLVMMetadataRef ty    = LowerDIType(type);
+									if (scope && ty)
+									{
+										const unsigned line =
+											statement.span.begin.line > 0
+												? static_cast<unsigned>(statement.span.begin.line)
+												: m_current_function_line;
+										LLVMMetadataRef var = LLVM().LLVMDIBuilderCreateAutoVariable(
+											m_di_builder.get(),
+											scope,
+											statement.name.c_str(),
+											statement.name.size(),
+											m_di_file,
+											line,
+											ty,
+											1,
+											LLVMDIFlagZero,
+											0
+										);
+										LLVMMetadataRef expr = LLVM().LLVMDIBuilderCreateExpression(
+											m_di_builder.get(),
+											nullptr,
+											0
+										);
+										LLVM().LLVMDIBuilderInsertDbgValueRecordAtEnd(
+											m_di_builder.get(),
+											dyn.pointer,
+											var,
+											expr,
+											MakeDebugLocation(statement.span),
+											LLVM().LLVMGetInsertBlock(m_builder.get())
+										);
+									}
+								}
+								m_scopes.back().locals[statement.name] = dyn;
 								break;
 							}
 							Local local;
 							local.type     = type;
 							local.is_const = statement.is_const;
 							local.address  = CreateAlloca(type, statement.name);
+							EmitDebugLocalDeclare(statement.name, type, local.address, statement.span);
 							if (statement.expression)
 							{
 								Value        initializer = EmitExpression(*statement.expression);
@@ -2076,6 +2788,7 @@ namespace Rhenium
 				PushScope(statement.then_branch ? statement.then_branch->span : statement.span);
 				m_scopes.back().locals[statement.name] =
 					Local{element_type, element_address, nullptr, nullptr, true};
+				EmitDebugLocalDeclare(statement.name, element_type, element_address, statement.span);
 				m_break_targets.push_back(BranchTarget{end_block, outer_scope_depth});
 				m_continue_targets.push_back(BranchTarget{latch_block, outer_scope_depth});
 				if (statement.then_branch)
@@ -2255,6 +2968,12 @@ namespace Rhenium
 							local.address  = binding_addr;
 							local.is_const = true;
 							m_scopes.back().locals[arm_info->binding_name] = local;
+							EmitDebugLocalDeclare(
+								arm_info->binding_name,
+								arm_info->payload_type,
+								binding_addr,
+								statement.arms[index]->span
+							);
 						}
 						EmitStatement(*statement.arms[index]);
 						PopScope();
@@ -3748,7 +4467,30 @@ namespace Rhenium
 				return found == m_semantics.statement_types.end() ? Type::Error() : found->second;
 			}
 
-			void PushScope(SourceSpan span = {}) { m_scopes.push_back(Scope{span, {}, {}}); }
+			void PushScope(SourceSpan span = {}, LLVMMetadataRef explicit_di_scope = nullptr)
+			{
+				LLVMMetadataRef di_scope = explicit_di_scope;
+				if (!di_scope && m_di_builder)
+				{
+					LLVMMetadataRef parent = CurrentDIScope();
+					if (parent)
+					{
+						const unsigned line =
+							span.begin.line > 0 ? static_cast<unsigned>(span.begin.line)
+							                    : m_current_function_line;
+						const unsigned col =
+							span.begin.column > 0 ? static_cast<unsigned>(span.begin.column) : 1u;
+						di_scope = LLVM().LLVMDIBuilderCreateLexicalBlock(
+							m_di_builder.get(),
+							parent,
+							m_di_file,
+							line,
+							col
+						);
+					}
+				}
+				m_scopes.push_back(Scope{span, {}, {}, di_scope});
+			}
 			void PopScope()
 			{
 				if (m_scopes.empty())
@@ -3762,7 +4504,10 @@ namespace Rhenium
 				m_scopes.back().cleanups.clear();
 				for (const Cleanup& cleanup: pending)
 					EmitCleanup(cleanup);
+				const SourceSpan popped_span = m_scopes.back().span;
 				m_scopes.pop_back();
+				if (m_di_builder && !m_scopes.empty())
+					SetDebugLocation(popped_span);
 			}
 
 			const Local* LookupLocal(const std::string& name) const
@@ -3799,6 +4544,12 @@ namespace Rhenium
 			ContextPtr                                         m_context;
 			ModulePtr                                          m_module;
 			BuilderPtr                                         m_builder;
+			DIBuilderPtr                                       m_di_builder;
+			LLVMMetadataRef                                    m_di_file               = nullptr;
+			LLVMMetadataRef                                    m_di_compile_unit       = nullptr;
+			LLVMMetadataRef                                    m_current_subprogram    = nullptr;
+			unsigned                                           m_current_function_line = 1;
+			std::unordered_map<std::string, LLVMMetadataRef>   m_di_types;
 			TargetMachinePtr                                   m_target_machine;
 			TargetDataPtr                                      m_target_data;
 			std::string                                        m_triple;

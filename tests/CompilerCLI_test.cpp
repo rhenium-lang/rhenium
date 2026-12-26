@@ -780,4 +780,85 @@ ensures result <= 15
 			);
 		}
 	}
+
+	TEST(CompilerCLI, EmitsVerifiedDwarfDebugInfoWithGFlag)
+	{
+		TempDirectory  temp;
+		const fs::path src = temp.Path() / "dwarf_demo.rhn";
+		const fs::path obj = temp.Path() / "dwarf_demo.o";
+		const fs::path bin = temp.Path() / "dwarf_demo";
+		WriteFile(src, R"rhn(
+struct Pair {
+    i32 a;
+    i32 b;
+}
+
+i32 combine(Pair p)
+requires p.a >= -100 && p.a <= 100
+requires p.b >= -100 && p.b <= 100
+{
+    const i32 sum = p.a + p.b;
+    return sum;
+}
+
+i32 main() {
+    Pair p = { .a = 20, .b = 22 };
+    const i32 ans = combine(p);
+    return ans == 42 ? 0 : 1;
+}
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"-g", "-O0", "--emit-obj=" + obj.string(), src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(obj));
+
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"--debug-info", "-O2", "-o", bin.string(), src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(bin));
+		EXPECT_EQ(RunCommand({bin.string()}), 0);
+
+		// Verify emitted ELF DWARF sections using llvm-dwarfdump if present on host.
+		const std::string dwarfdump =
+			fs::exists("/usr/bin/llvm-dwarfdump") ? "/usr/bin/llvm-dwarfdump" : "";
+		if (!dwarfdump.empty())
+		{
+			EXPECT_EQ(RunCommand({dwarfdump, "--verify", obj.string()}), 0);
+			EXPECT_EQ(RunCommand({dwarfdump, "--verify", bin.string()}), 0);
+
+			const fs::path dump_out = temp.Path() / "dwarf.txt";
+			const std::string cmd =
+				dwarfdump + " --debug-info " + obj.string() + " > " + dump_out.string();
+			ASSERT_EQ(std::system(cmd.c_str()), 0);
+			std::ifstream     in(dump_out);
+			std::ostringstream buf;
+			buf << in.rdbuf();
+			const std::string dumped = buf.str();
+			EXPECT_NE(dumped.find("DW_TAG_compile_unit"), std::string::npos);
+			EXPECT_NE(dumped.find("dwarf_demo.rhn"), std::string::npos);
+			EXPECT_NE(dumped.find("DW_TAG_subprogram"), std::string::npos);
+			EXPECT_NE(dumped.find("combine"), std::string::npos);
+			EXPECT_NE(dumped.find("DW_TAG_formal_parameter"), std::string::npos);
+			EXPECT_NE(dumped.find("DW_TAG_variable"), std::string::npos);
+			EXPECT_NE(dumped.find("DW_TAG_structure_type"), std::string::npos);
+			EXPECT_NE(dumped.find("Pair"), std::string::npos);
+		}
+	}
 }  // namespace

@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -130,6 +134,265 @@ namespace Rhenium
 			static Interval Unknown() { return {}; }
 			static Interval Exact(Int128 value) { return Interval{true, value, value}; }
 		};
+
+		// Sound IEEE-754 floating-point abstract domain.
+		// Invariants:
+		//  - `finite` implies `not_nan`.
+		//  - `has_lower` implies `not_nan && std::isfinite(lower)`.
+		//  - `has_upper` implies `not_nan && std::isfinite(upper)`.
+		//  - `has_lower && has_upper && !empty` implies `lower <= upper && finite`.
+		struct FloatRange
+		{
+			bool   empty     = false;
+			bool   not_nan   = false;
+			bool   finite    = false;
+			bool   has_lower = false;
+			bool   has_upper = false;
+			double lower     = 0.0;
+			double upper     = 0.0;
+
+			bool Known() const { return empty || not_nan || finite || has_lower || has_upper; }
+			bool IsExact() const
+			{
+				return !empty && finite && has_lower && has_upper && lower == upper;
+			}
+
+			static FloatRange Unknown() { return {}; }
+			static FloatRange Empty() { return FloatRange{true, true, true, false, false, 0.0, 0.0}; }
+			static FloatRange Exact(double v)
+			{
+				if (std::isnan(v))
+					return {};
+				if (!std::isfinite(v))
+					return FloatRange{false, true, false, false, false, 0.0, 0.0};
+				return FloatRange{false, true, true, true, true, v, v};
+			}
+		};
+
+		bool FloatRangeEqual(const FloatRange& a, const FloatRange& b)
+		{
+			return a.empty == b.empty && a.not_nan == b.not_nan && a.finite == b.finite
+			    && a.has_lower == b.has_lower && a.has_upper == b.has_upper
+			    && (!a.has_lower || a.lower == b.lower)
+			    && (!a.has_upper || a.upper == b.upper);
+		}
+
+		FloatRange JoinFloatRanges(const FloatRange& a, const FloatRange& b)
+		{
+			if (a.empty)
+				return b;
+			if (b.empty)
+				return a;
+			FloatRange out;
+			out.not_nan   = a.not_nan && b.not_nan;
+			out.finite    = a.finite && b.finite;
+			out.has_lower = a.has_lower && b.has_lower;
+			out.has_upper = a.has_upper && b.has_upper;
+			if (out.has_lower)
+				out.lower = std::min(a.lower, b.lower);
+			if (out.has_upper)
+				out.upper = std::max(a.upper, b.upper);
+			if (out.has_lower && out.has_upper && out.lower <= out.upper)
+			{
+				out.finite  = true;
+				out.not_nan = true;
+			}
+			return out;
+		}
+
+		FloatRange IntersectFloatRanges(const FloatRange& a, const FloatRange& b)
+		{
+			if (a.empty || b.empty)
+				return FloatRange::Empty();
+			FloatRange out;
+			out.not_nan   = a.not_nan || b.not_nan;
+			out.finite    = a.finite || b.finite;
+			out.has_lower = a.has_lower || b.has_lower;
+			out.has_upper = a.has_upper || b.has_upper;
+			if (a.has_lower && b.has_lower)
+				out.lower = std::max(a.lower, b.lower);
+			else if (a.has_lower)
+				out.lower = a.lower;
+			else if (b.has_lower)
+				out.lower = b.lower;
+			if (a.has_upper && b.has_upper)
+				out.upper = std::min(a.upper, b.upper);
+			else if (a.has_upper)
+				out.upper = a.upper;
+			else if (b.has_upper)
+				out.upper = b.upper;
+			if (out.has_lower || out.has_upper || out.finite)
+				out.not_nan = true;
+			if (out.has_lower && out.has_upper)
+			{
+				if (out.lower > out.upper)
+					return FloatRange::Empty();
+				out.finite = true;
+			}
+			return out;
+		}
+
+		bool ParseFloatLiteralValue(
+			std::string_view text,
+			std::uint32_t    bit_width,
+			std::uint64_t&   bits_out
+		)
+		{
+			std::string cleaned;
+			cleaned.reserve(text.size());
+			for (char c: text)
+				if (c != '_')
+					cleaned.push_back(c);
+			if (cleaned.empty())
+				return false;
+			char*  end = nullptr;
+			double val = 0.0;
+			if (bit_width == 32)
+			{
+				const float fv = std::strtof(cleaned.c_str(), &end);
+				if (end == cleaned.c_str() || *end != '\0')
+					return false;
+				val = static_cast<double>(fv);
+			}
+			else
+			{
+				val = std::strtod(cleaned.c_str(), &end);
+				if (end == cleaned.c_str() || *end != '\0')
+					return false;
+			}
+			std::memcpy(&bits_out, &val, sizeof(bits_out));
+			return true;
+		}
+
+		double DecodeFloatBits(std::uint64_t bits)
+		{
+			double val = 0.0;
+			std::memcpy(&val, &bits, sizeof(val));
+			return val;
+		}
+
+		double StepFloatDown(double v, std::uint32_t bit_width)
+		{
+			if (bit_width == 64)
+				return std::nextafter(v, -std::numeric_limits<double>::infinity());
+			if (bit_width == 32)
+			{
+				const float fv = static_cast<float>(v);
+				if (static_cast<double>(fv) < v)
+					return static_cast<double>(fv);
+				return static_cast<double>(
+					std::nextafterf(fv, -std::numeric_limits<float>::infinity())
+				);
+			}
+			return v;
+		}
+
+		double StepFloatUp(double v, std::uint32_t bit_width)
+		{
+			if (bit_width == 64)
+				return std::nextafter(v, std::numeric_limits<double>::infinity());
+			if (bit_width == 32)
+			{
+				const float fv = static_cast<float>(v);
+				if (static_cast<double>(fv) > v)
+					return static_cast<double>(fv);
+				return static_cast<double>(
+					std::nextafterf(fv, std::numeric_limits<float>::infinity())
+				);
+			}
+			return v;
+		}
+
+		FloatRange QuantizeFloatInterval(double lo, double hi, std::uint32_t bit_width)
+		{
+			if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+				return FloatRange::Unknown();
+			if (bit_width == 64)
+				return FloatRange{false, true, true, true, true, lo, hi};
+			if (bit_width == 32)
+			{
+				float flo = static_cast<float>(lo);
+				if (static_cast<double>(flo) > lo)
+					flo = std::nextafterf(flo, -std::numeric_limits<float>::infinity());
+				float fhi = static_cast<float>(hi);
+				if (static_cast<double>(fhi) < hi)
+					fhi = std::nextafterf(fhi, std::numeric_limits<float>::infinity());
+				if (!std::isfinite(flo) || !std::isfinite(fhi))
+					return FloatRange::Unknown();
+				return FloatRange{
+					false,
+					true,
+					true,
+					true,
+					true,
+					static_cast<double>(flo),
+					static_cast<double>(fhi),
+				};
+			}
+			if (bit_width == 16)
+			{
+				constexpr double kF16Max = 65504.0;
+				auto f16_exact = [](double v)
+				{
+					return v == std::trunc(v) && std::fabs(v) <= 2048.0;
+				};
+				if (!f16_exact(lo))
+					lo -= std::fabs(lo) * (1.0 / 1024.0) + (1.0 / 16777216.0);
+				if (!f16_exact(hi))
+					hi += std::fabs(hi) * (1.0 / 1024.0) + (1.0 / 16777216.0);
+				if (!std::isfinite(lo) || !std::isfinite(hi) || lo < -kF16Max || hi > kF16Max)
+					return FloatRange::Unknown();
+				return FloatRange{false, true, true, true, true, lo, hi};
+			}
+			if (bit_width == 128)
+			{
+				auto f64_exact_int = [](double v)
+				{
+					return v == std::trunc(v) && std::fabs(v) <= 9007199254740992.0;
+				};
+				if (!f64_exact_int(lo))
+					lo = std::nextafter(lo, -std::numeric_limits<double>::infinity());
+				if (!f64_exact_int(hi))
+					hi = std::nextafter(hi, std::numeric_limits<double>::infinity());
+				if (!std::isfinite(lo) || !std::isfinite(hi))
+					return FloatRange::Unknown();
+				return FloatRange{false, true, true, true, true, lo, hi};
+			}
+			return FloatRange::Unknown();
+		}
+
+		double FloatToIntMinBound(const VerificationType& type)
+		{
+			if (!type.is_signed)
+				return 0.0;
+			return -std::ldexp(1.0, static_cast<int>(type.bit_width - 1));
+		}
+
+		double FloatToIntMaxBound(const VerificationType& type)
+		{
+			const std::uint32_t pos_bits = type.is_signed ? (type.bit_width - 1) : type.bit_width;
+			if (pos_bits <= 53)
+				return static_cast<double>((std::uint64_t{1} << pos_bits) - 1);
+			// For >53 value bits (e.g. u64/i64), 2^pos_bits - 1 rounds UP to 2^pos_bits
+			// in binary64, which would exceed the target integer maximum. Step down
+			// to the largest binary64 value strictly below 2^pos_bits.
+			return std::nextafter(std::ldexp(1.0, static_cast<int>(pos_bits)), 0.0);
+		}
+
+		Int128 DoubleToInt128Trunc(double v)
+		{
+			const double t = std::trunc(v);
+			if (t >= 0.0)
+				return static_cast<Int128>(static_cast<std::uint64_t>(t));
+			return static_cast<Int128>(static_cast<std::int64_t>(t));
+		}
+
+		std::string FormatFloatBound(double v)
+		{
+			char buf[64];
+			std::snprintf(buf, sizeof(buf), "%.17g", v == 0.0 ? 0.0 : v);
+			return std::string(buf);
+		}
 
 		struct Congruence
 		{
@@ -1070,6 +1333,25 @@ namespace Rhenium
 			SpecCall,
 			Forall,
 			Element,
+			FloatConstant,
+			FloatConvert,
+			FloatToInt,
+			FloatIsFinite,
+			FloatTrunc,
+			FloatFloor,
+			FloatCeil,
+			FloatRound,
+			FloatNegate,
+			FloatAdd,
+			FloatSubtract,
+			FloatMultiply,
+			FloatDivide,
+			FloatEqual,
+			FloatNotEqual,
+			FloatLess,
+			FloatLessEqual,
+			FloatGreater,
+			FloatGreaterEqual,
 		};
 
 		struct Term
@@ -1511,20 +1793,91 @@ namespace Rhenium
 						term.operation = TermOperation::Constant;
 						break;
 					case VerificationOperation::FloatConstant:
+						{
+							term.operation = TermOperation::FloatConstant;
+							const std::uint32_t bw =
+								InRange(instruction.type, m_module.types.size())
+									? m_module.types[instruction.type.value].bit_width
+									: 64;
+							std::uint64_t bits = 0;
+							if (instruction.member
+							    && ParseFloatLiteralValue(
+									   m_module.String(instruction.member),
+									   bw,
+									   bits
+								   ))
+							{
+								term.value       = bits;
+								term.is_negative = false;
+							}
+							else
+							{
+								term.value       = 0;
+								term.is_negative = true;  // sentinel: unparsed literal
+							}
+							break;
+						}
 					case VerificationOperation::FloatingConvert:
+						term.operation = TermOperation::FloatConvert;
+						term.left      = operand(0);
+						break;
+					case VerificationOperation::FloatToInt:
+						term.operation = TermOperation::FloatToInt;
+						term.left      = operand(0);
+						break;
+					case VerificationOperation::FloatingIsFinite:
+						term.operation = TermOperation::FloatIsFinite;
+						term.left      = operand(0);
+						break;
+					case VerificationOperation::FloatingTrunc:
+						term.operation = TermOperation::FloatTrunc;
+						term.left      = operand(0);
+						break;
+					case VerificationOperation::FloatingFloor:
+						term.operation = TermOperation::FloatFloor;
+						term.left      = operand(0);
+						break;
+					case VerificationOperation::FloatingCeil:
+						term.operation = TermOperation::FloatCeil;
+						term.left      = operand(0);
+						break;
+					case VerificationOperation::FloatingRound:
+						term.operation = TermOperation::FloatRound;
+						term.left      = operand(0);
+						break;
 					case VerificationOperation::FloatingNegate:
+						term.operation = TermOperation::FloatNegate;
+						term.left      = operand(0);
+						break;
 					case VerificationOperation::FloatingAdd:
+						term.operation = TermOperation::FloatAdd;
+						break;
 					case VerificationOperation::FloatingSubtract:
+						term.operation = TermOperation::FloatSubtract;
+						break;
 					case VerificationOperation::FloatingMultiply:
+						term.operation = TermOperation::FloatMultiply;
+						break;
 					case VerificationOperation::FloatingDivide:
+						term.operation = TermOperation::FloatDivide;
+						break;
 					case VerificationOperation::FloatingEqual:
+						term.operation = TermOperation::FloatEqual;
+						break;
 					case VerificationOperation::FloatingNotEqual:
+						term.operation = TermOperation::FloatNotEqual;
+						break;
 					case VerificationOperation::FloatingLess:
+						term.operation = TermOperation::FloatLess;
+						break;
 					case VerificationOperation::FloatingLessEqual:
+						term.operation = TermOperation::FloatLessEqual;
+						break;
 					case VerificationOperation::FloatingGreater:
+						term.operation = TermOperation::FloatGreater;
+						break;
 					case VerificationOperation::FloatingGreaterEqual:
-						term.operation = TermOperation::Opaque;
-						term.value     = value.value;
+						term.operation = TermOperation::FloatGreaterEqual;
 						break;
 					case VerificationOperation::ByteStringConstant:
 					case VerificationOperation::StringConstant:
@@ -1907,7 +2260,17 @@ namespace Rhenium
 				    || term.operation == TermOperation::Less
 				    || term.operation == TermOperation::LessEqual
 				    || term.operation == TermOperation::Greater
-				    || term.operation == TermOperation::GreaterEqual)
+				    || term.operation == TermOperation::GreaterEqual
+				    || term.operation == TermOperation::FloatAdd
+				    || term.operation == TermOperation::FloatSubtract
+				    || term.operation == TermOperation::FloatMultiply
+				    || term.operation == TermOperation::FloatDivide
+				    || term.operation == TermOperation::FloatEqual
+				    || term.operation == TermOperation::FloatNotEqual
+				    || term.operation == TermOperation::FloatLess
+				    || term.operation == TermOperation::FloatLessEqual
+				    || term.operation == TermOperation::FloatGreater
+				    || term.operation == TermOperation::FloatGreaterEqual)
 				{
 					term.left  = operand(0);
 					term.right = operand(1);
@@ -1933,6 +2296,7 @@ namespace Rhenium
 		struct FactStorage
 		{
 			ChunkArena<Interval>      intervals;
+			ChunkArena<FloatRange>    float_ranges;
 			ChunkArena<Congruence>    congruences;
 			ChunkArena<TermId>        terms;
 			ChunkArena<std::uint64_t> lengths;
@@ -1941,6 +2305,7 @@ namespace Rhenium
 			void Reset()
 			{
 				intervals.Reset();
+				float_ranges.Reset();
 				congruences.Reset();
 				terms.Reset();
 				lengths.Reset();
@@ -1949,14 +2314,14 @@ namespace Rhenium
 
 			std::size_t PeakChunkCount() const
 			{
-				return intervals.PeakSize() + congruences.PeakSize() + terms.PeakSize()
-				     + lengths.PeakSize() + flags.PeakSize();
+				return intervals.PeakSize() + float_ranges.PeakSize() + congruences.PeakSize()
+				     + terms.PeakSize() + lengths.PeakSize() + flags.PeakSize();
 			}
 
 			std::size_t PageCount() const
 			{
-				return intervals.PageCount() + congruences.PageCount() + terms.PageCount()
-				     + lengths.PageCount() + flags.PageCount();
+				return intervals.PageCount() + float_ranges.PageCount() + congruences.PageCount()
+				     + terms.PageCount() + lengths.PageCount() + flags.PageCount();
 			}
 		};
 
@@ -1964,6 +2329,7 @@ namespace Rhenium
 		{
 			explicit Facts(FactStorage& storage)
 				: intervals(storage.intervals)
+				, float_ranges(storage.float_ranges)
 				, congruences(storage.congruences)
 				, region_intervals(storage.intervals)
 				, value_sources(storage.terms)
@@ -1977,6 +2343,7 @@ namespace Rhenium
 			{}
 
 			CowTable<Interval>      intervals;
+			CowTable<FloatRange>    float_ranges;
 			CowTable<Congruence>    congruences;
 			// One conservative scalar-value interval per memory region. This is a
 			// deliberately bounded first tier: it does not create per-index facts.
@@ -2198,6 +2565,21 @@ namespace Rhenium
 				const Facts&    facts,
 				ProofQueryCache& cache
 			) const;
+			FloatRange EvaluateFloatTerm(
+				TermId       term,
+				const Facts& facts,
+				int          depth = 0
+			) const;
+			std::optional<bool> EvaluateFloatPredicate(
+				const Term&  term,
+				const Facts& facts
+			) const;
+			void RefineFloatPredicate(
+				const Term& term,
+				bool        truth,
+				Facts&      facts
+			) const;
+			bool ContainsFloatPredicate(TermId term, int depth = 0) const;
 			Congruence EvaluateCongruence(TermId term, const Facts& facts) const;
 			KnownBits EvaluateKnownBits(TermId term, const Facts& facts) const;
 			Interval EvaluateLength(TermId sequence, const Facts& facts) const;
@@ -2597,6 +2979,14 @@ namespace Rhenium
 				facts.intervals.Set(
 					alias,
 					existing && existing->known ? IntersectIntervals(*existing, *iv) : *iv
+				);
+			}
+			if (const FloatRange* fr = facts.float_ranges.Get(root); fr && fr->Known())
+			{
+				const FloatRange* existing = facts.float_ranges.Get(alias);
+				facts.float_ranges.Set(
+					alias,
+					existing && existing->Known() ? IntersectFloatRanges(*existing, *fr) : *fr
 				);
 			}
 			if (const Congruence* cg = facts.congruences.Get(root); cg && cg->known)
@@ -3170,6 +3560,51 @@ namespace Rhenium
 				const VerificationType* elem_type = Type(term->type);
 				return elem_type ? DeclaredInterval(*elem_type) : Interval::Unknown();
 			}
+			if (term->operation == TermOperation::FloatToInt)
+			{
+				const VerificationType* target = Type(term->type);
+				if (target && target->kind == VerificationTypeKind::Integer
+				    && target->bit_width >= 1 && target->bit_width <= 64)
+				{
+					const FloatRange fr = EvaluateFloatTerm(term->left, facts);
+					if (fr.finite && fr.has_lower && fr.has_upper && !fr.empty
+					    && fr.lower >= FloatToIntMinBound(*target)
+					    && fr.upper <= FloatToIntMaxBound(*target))
+					{
+						const Int128 lo = DoubleToInt128Trunc(fr.lower);
+						const Int128 hi = DoubleToInt128Trunc(fr.upper);
+						if (lo <= hi && FitsType(lo, *target) && FitsType(hi, *target))
+							return Interval{true, lo, hi};
+					}
+					return DeclaredInterval(*target);
+				}
+				return Interval::Unknown();
+			}
+			if (term->operation == TermOperation::FloatIsFinite
+			    || term->operation == TermOperation::FloatEqual
+			    || term->operation == TermOperation::FloatNotEqual
+			    || term->operation == TermOperation::FloatLess
+			    || term->operation == TermOperation::FloatLessEqual
+			    || term->operation == TermOperation::FloatGreater
+			    || term->operation == TermOperation::FloatGreaterEqual)
+			{
+				const auto pred = EvaluateFloatPredicate(*term, facts);
+				if (pred.has_value())
+					return Interval::Exact(*pred ? 1 : 0);
+				return Interval{true, 0, 1};
+			}
+			if (term->operation == TermOperation::FloatConstant
+			    || term->operation == TermOperation::FloatConvert
+			    || term->operation == TermOperation::FloatTrunc
+			    || term->operation == TermOperation::FloatFloor
+			    || term->operation == TermOperation::FloatCeil
+			    || term->operation == TermOperation::FloatRound
+			    || term->operation == TermOperation::FloatNegate
+			    || term->operation == TermOperation::FloatAdd
+			    || term->operation == TermOperation::FloatSubtract
+			    || term->operation == TermOperation::FloatMultiply
+			    || term->operation == TermOperation::FloatDivide)
+				return Interval::Unknown();
 			if (term->operation == TermOperation::Choice)
 				return Interval::Unknown();
 			if (term->left == InvalidTerm || term->right == InvalidTerm)
@@ -4174,11 +4609,573 @@ namespace Rhenium
 			return false;
 		}
 
+		bool IRProver::ContainsFloatPredicate(TermId term_id, int depth) const
+		{
+			if (term_id == InvalidTerm || depth > 8)
+				return false;
+			const Term* term = m_terms.Get(term_id);
+			if (!term)
+				return false;
+			switch (term->operation)
+			{
+				case TermOperation::FloatIsFinite:
+				case TermOperation::FloatEqual:
+				case TermOperation::FloatNotEqual:
+				case TermOperation::FloatLess:
+				case TermOperation::FloatLessEqual:
+				case TermOperation::FloatGreater:
+				case TermOperation::FloatGreaterEqual: return true;
+				case TermOperation::LogicalNot:
+					return ContainsFloatPredicate(term->left, depth + 1);
+				case TermOperation::LogicalAnd:
+				case TermOperation::LogicalOr:
+					return ContainsFloatPredicate(term->left, depth + 1)
+					    || ContainsFloatPredicate(term->right, depth + 1);
+				default: return false;
+			}
+		}
+
+		FloatRange IRProver::EvaluateFloatTerm(
+			TermId       term_id,
+			const Facts& facts,
+			int          depth
+		) const
+		{
+			if (term_id == InvalidTerm || depth > 16)
+				return FloatRange::Unknown();
+			term_id = CanonicalAlias(term_id, facts);
+			FloatRange result;
+			if (const FloatRange* known = facts.float_ranges.Get(term_id))
+				result = *known;
+			if (result.empty)
+				return result;
+			if (const TermId* source = facts.value_sources.Get(term_id))
+				if (*source != term_id)
+					result = IntersectFloatRanges(
+						result,
+						EvaluateFloatTerm(*source, facts, depth + 1)
+					);
+			const Term* term = m_terms.Get(term_id);
+			if (!term)
+				return result;
+			const VerificationType* type = Type(term->type);
+			const std::uint32_t     bw   = (type && type->kind == VerificationTypeKind::Float)
+			                                 ? type->bit_width
+			                                 : 64;
+
+			FloatRange computed;
+			switch (term->operation)
+			{
+				case TermOperation::FloatConstant:
+					if (!term->is_negative)
+					{
+						const double v = DecodeFloatBits(term->value);
+						if (std::isfinite(v))
+							computed = QuantizeFloatInterval(v, v, bw);
+						else
+							computed = FloatRange::Exact(v);
+					}
+					break;
+				case TermOperation::FloatConvert:
+					{
+						const VerificationType* src_type = Type(term->left);
+						if (!src_type)
+							break;
+						if (src_type->kind == VerificationTypeKind::Integer
+						    || src_type->kind == VerificationTypeKind::Bool
+						    || src_type->kind == VerificationTypeKind::Enum)
+						{
+							const Interval iv = EvaluateTerm(term->left, facts);
+							if (!iv.known)
+								break;
+							constexpr Int128 kExactF64 = Int128{1} << 53;
+							double           lo        = static_cast<double>(iv.lower);
+							if (iv.lower < -kExactF64 || iv.lower > kExactF64)
+								lo = std::nextafter(lo, -std::numeric_limits<double>::infinity());
+							double hi = static_cast<double>(iv.upper);
+							if (iv.upper < -kExactF64 || iv.upper > kExactF64)
+								hi = std::nextafter(hi, std::numeric_limits<double>::infinity());
+							computed = QuantizeFloatInterval(lo, hi, bw);
+						}
+						else if (src_type->kind == VerificationTypeKind::Float)
+						{
+							const FloatRange src = EvaluateFloatTerm(term->left, facts, depth + 1);
+							if (src.empty)
+								return FloatRange::Empty();
+							if (bw >= src_type->bit_width)
+								computed = src;
+							else if (src.has_lower && src.has_upper)
+								computed = QuantizeFloatInterval(src.lower, src.upper, bw);
+							else if (src.not_nan)
+								computed.not_nan = true;
+						}
+						break;
+					}
+				case TermOperation::FloatNegate:
+					{
+						const FloatRange a = EvaluateFloatTerm(term->left, facts, depth + 1);
+						if (a.empty)
+							return FloatRange::Empty();
+						computed.not_nan = a.not_nan;
+						computed.finite  = a.finite;
+						if (a.has_upper)
+						{
+							computed.has_lower = true;
+							computed.lower     = -a.upper;
+						}
+						if (a.has_lower)
+						{
+							computed.has_upper = true;
+							computed.upper     = -a.lower;
+						}
+						break;
+					}
+				case TermOperation::FloatTrunc:
+				case TermOperation::FloatFloor:
+				case TermOperation::FloatCeil:
+				case TermOperation::FloatRound:
+					{
+						const FloatRange a = EvaluateFloatTerm(term->left, facts, depth + 1);
+						if (a.empty)
+							return FloatRange::Empty();
+						auto round_val = [&](double v)
+						{
+							switch (term->operation)
+							{
+								case TermOperation::FloatTrunc: return std::trunc(v);
+								case TermOperation::FloatFloor: return std::floor(v);
+								case TermOperation::FloatCeil: return std::ceil(v);
+								case TermOperation::FloatRound: return std::round(v);
+								default: return v;
+							}
+						};
+						computed.not_nan = a.not_nan;
+						computed.finite  = a.finite;
+						if (a.has_lower)
+						{
+							computed.has_lower = true;
+							computed.lower     = round_val(a.lower);
+						}
+						if (a.has_upper)
+						{
+							computed.has_upper = true;
+							computed.upper     = round_val(a.upper);
+						}
+						break;
+					}
+				case TermOperation::FloatAdd:
+				case TermOperation::FloatSubtract:
+				case TermOperation::FloatMultiply:
+				case TermOperation::FloatDivide:
+					{
+						const FloatRange a = EvaluateFloatTerm(term->left, facts, depth + 1);
+						const FloatRange b = EvaluateFloatTerm(term->right, facts, depth + 1);
+						if (a.empty || b.empty)
+							return FloatRange::Empty();
+						if (!a.has_lower || !a.has_upper || !b.has_lower || !b.has_upper)
+							break;
+						if (term->operation == TermOperation::FloatDivide
+						    && !(b.lower > 0.0 || b.upper < 0.0))
+							break;
+						if (bw == 32)
+						{
+							const FloatRange qa = QuantizeFloatInterval(a.lower, a.upper, 32);
+							const FloatRange qb = QuantizeFloatInterval(b.lower, b.upper, 32);
+							if (!qa.has_lower || !qa.has_upper || !qb.has_lower || !qb.has_upper)
+								break;
+							const float al = static_cast<float>(qa.lower);
+							const float au = static_cast<float>(qa.upper);
+							const float bl = static_cast<float>(qb.lower);
+							const float bu = static_cast<float>(qb.upper);
+							if (term->operation == TermOperation::FloatDivide
+							    && !(bl > 0.0f || bu < 0.0f))
+								break;
+							float lo = 0.0f;
+							float hi = 0.0f;
+							if (term->operation == TermOperation::FloatAdd)
+							{
+								lo = al + bl;
+								hi = au + bu;
+							}
+							else if (term->operation == TermOperation::FloatSubtract)
+							{
+								lo = al - bu;
+								hi = au - bl;
+							}
+							else if (term->operation == TermOperation::FloatMultiply)
+							{
+								const float c1 = al * bl;
+								const float c2 = al * bu;
+								const float c3 = au * bl;
+								const float c4 = au * bu;
+								lo             = std::min({c1, c2, c3, c4});
+								hi             = std::max({c1, c2, c3, c4});
+							}
+							else
+							{
+								const float c1 = al / bl;
+								const float c2 = al / bu;
+								const float c3 = au / bl;
+								const float c4 = au / bu;
+								lo             = std::min({c1, c2, c3, c4});
+								hi             = std::max({c1, c2, c3, c4});
+							}
+							if (std::isfinite(lo) && std::isfinite(hi))
+								computed = FloatRange{
+									false,
+									true,
+									true,
+									true,
+									true,
+									static_cast<double>(lo),
+									static_cast<double>(hi),
+								};
+						}
+						else
+						{
+							double lo = 0.0;
+							double hi = 0.0;
+							if (term->operation == TermOperation::FloatAdd)
+							{
+								lo = a.lower + b.lower;
+								hi = a.upper + b.upper;
+							}
+							else if (term->operation == TermOperation::FloatSubtract)
+							{
+								lo = a.lower - b.upper;
+								hi = a.upper - b.lower;
+							}
+							else if (term->operation == TermOperation::FloatMultiply)
+							{
+								const double c1 = a.lower * b.lower;
+								const double c2 = a.lower * b.upper;
+								const double c3 = a.upper * b.lower;
+								const double c4 = a.upper * b.upper;
+								lo              = std::min({c1, c2, c3, c4});
+								hi              = std::max({c1, c2, c3, c4});
+							}
+							else
+							{
+								const double c1 = a.lower / b.lower;
+								const double c2 = a.lower / b.upper;
+								const double c3 = a.upper / b.lower;
+								const double c4 = a.upper / b.upper;
+								lo              = std::min({c1, c2, c3, c4});
+								hi              = std::max({c1, c2, c3, c4});
+							}
+							computed = QuantizeFloatInterval(lo, hi, bw);
+						}
+						break;
+					}
+				case TermOperation::Conditional:
+					{
+						const Term* choice = m_terms.Get(term->right);
+						if (!choice || choice->operation != TermOperation::Choice)
+							break;
+						if (ProveCondition(term->left, facts))
+							computed = EvaluateFloatTerm(choice->left, facts, depth + 1);
+						else if (ProveConditionFalse(term->left, facts))
+							computed = EvaluateFloatTerm(choice->right, facts, depth + 1);
+						else if (depth < 4)
+						{
+							Facts then_facts = facts;
+							RefineTrue(term->left, then_facts);
+							Facts else_facts = facts;
+							RefineFalse(term->left, else_facts);
+							computed = JoinFloatRanges(
+								EvaluateFloatTerm(choice->left, then_facts, depth + 1),
+								EvaluateFloatTerm(choice->right, else_facts, depth + 1)
+							);
+						}
+						else
+							computed = JoinFloatRanges(
+								EvaluateFloatTerm(choice->left, facts, depth + 1),
+								EvaluateFloatTerm(choice->right, facts, depth + 1)
+							);
+						break;
+					}
+				default: break;
+			}
+			return IntersectFloatRanges(result, computed);
+		}
+
+		std::optional<bool> IRProver::EvaluateFloatPredicate(
+			const Term&  term,
+			const Facts& facts
+		) const
+		{
+			if (term.operation == TermOperation::FloatIsFinite)
+			{
+				const FloatRange fr = EvaluateFloatTerm(term.left, facts);
+				if (fr.finite)
+					return true;
+				return std::nullopt;
+			}
+			const TermId     lhs = CanonicalAlias(term.left, facts);
+			const TermId     rhs = CanonicalAlias(term.right, facts);
+			const FloatRange l   = EvaluateFloatTerm(lhs, facts);
+			const FloatRange r   = EvaluateFloatTerm(rhs, facts);
+			if (l.empty || r.empty)
+				return true;
+			switch (term.operation)
+			{
+				case TermOperation::FloatLess:
+					if (l.has_upper && r.has_lower && l.upper < r.lower)
+						return true;
+					if (l.has_lower && r.has_upper && l.lower >= r.upper)
+						return false;
+					if (lhs == rhs)
+						return false;
+					return std::nullopt;
+				case TermOperation::FloatLessEqual:
+					if (l.has_upper && r.has_lower && l.upper <= r.lower)
+						return true;
+					if (lhs == rhs && l.not_nan)
+						return true;
+					if (l.has_lower && r.has_upper && l.lower > r.upper)
+						return false;
+					return std::nullopt;
+				case TermOperation::FloatGreater:
+					if (l.has_lower && r.has_upper && l.lower > r.upper)
+						return true;
+					if (l.has_upper && r.has_lower && l.upper <= r.lower)
+						return false;
+					if (lhs == rhs)
+						return false;
+					return std::nullopt;
+				case TermOperation::FloatGreaterEqual:
+					if (l.has_lower && r.has_upper && l.lower >= r.upper)
+						return true;
+					if (lhs == rhs && l.not_nan)
+						return true;
+					if (l.has_upper && r.has_lower && l.upper < r.lower)
+						return false;
+					return std::nullopt;
+				case TermOperation::FloatEqual:
+					if (l.IsExact() && r.IsExact() && l.lower == r.lower)
+						return true;
+					if (lhs == rhs && l.not_nan)
+						return true;
+					if ((l.has_upper && r.has_lower && l.upper < r.lower)
+					    || (l.has_lower && r.has_upper && l.lower > r.upper))
+						return false;
+					return std::nullopt;
+				case TermOperation::FloatNotEqual:
+					if ((l.has_upper && r.has_lower && l.upper < r.lower)
+					    || (l.has_lower && r.has_upper && l.lower > r.upper))
+						return true;
+					if (l.IsExact() && r.IsExact() && l.lower == r.lower)
+						return false;
+					if (lhs == rhs && l.not_nan)
+						return false;
+					return std::nullopt;
+				default: return std::nullopt;
+			}
+		}
+
+		void IRProver::RefineFloatPredicate(
+			const Term& term,
+			bool        truth,
+			Facts&      facts
+		) const
+		{
+			auto store_range = [&](TermId id, const FloatRange& delta)
+			{
+				if (!delta.Known())
+					return;
+				id = CanonicalAlias(id, facts);
+				const Term* node = m_terms.Get(id);
+				if (!node
+				    || (node->operation != TermOperation::Place
+				        && node->operation != TermOperation::Opaque))
+					return;
+				const FloatRange* existing = facts.float_ranges.Get(id);
+				const FloatRange  merged =
+					existing ? IntersectFloatRanges(*existing, delta) : delta;
+				if (merged.Known())
+					facts.float_ranges.Set(id, merged);
+			};
+
+			if (term.operation == TermOperation::FloatIsFinite)
+			{
+				if (truth)
+				{
+					FloatRange fin;
+					fin.not_nan = true;
+					fin.finite  = true;
+					store_range(term.left, fin);
+				}
+				return;
+			}
+
+			const TermId     lhs = CanonicalAlias(term.left, facts);
+			const TermId     rhs = CanonicalAlias(term.right, facts);
+			const FloatRange l   = EvaluateFloatTerm(lhs, facts);
+			const FloatRange r   = EvaluateFloatTerm(rhs, facts);
+
+			const VerificationType* ltype = Type(lhs);
+			const VerificationType* rtype = Type(rhs);
+			const std::uint32_t     lbw   = (ltype && ltype->kind == VerificationTypeKind::Float)
+			                                  ? ltype->bit_width
+			                                  : 64;
+			const std::uint32_t     rbw   = (rtype && rtype->kind == VerificationTypeKind::Float)
+			                                  ? rtype->bit_width
+			                                  : 64;
+
+			TermOperation eff = term.operation;
+			if (!truth)
+			{
+				// In IEEE-754, `!(x != y)` is identically `x == y` (both non-NaN and equal).
+				// For `<, <=, >, >=`, negation only implies the inverted order when BOTH
+				// operands are already known non-NaN; otherwise NaN makes the comparison false.
+				if (term.operation == TermOperation::FloatNotEqual)
+					eff = TermOperation::FloatEqual;
+				else if (term.operation == TermOperation::FloatEqual)
+					eff = TermOperation::FloatNotEqual;
+				else
+				{
+					if (!l.not_nan || !r.not_nan)
+						return;
+					switch (term.operation)
+					{
+						case TermOperation::FloatLess: eff = TermOperation::FloatGreaterEqual; break;
+						case TermOperation::FloatLessEqual: eff = TermOperation::FloatGreater; break;
+						case TermOperation::FloatGreater: eff = TermOperation::FloatLessEqual; break;
+						case TermOperation::FloatGreaterEqual: eff = TermOperation::FloatLess; break;
+						default: return;
+					}
+				}
+			}
+
+			auto apply_le = [&](TermId a_id, const FloatRange& a, std::uint32_t abw,
+			                    TermId b_id, const FloatRange& b, std::uint32_t bbw,
+			                    bool strict)
+			{
+				FloatRange da;
+				da.not_nan = true;
+				if (b.has_upper)
+				{
+					const double bound = strict ? StepFloatDown(b.upper, abw) : b.upper;
+					if (std::isfinite(bound))
+					{
+						da.has_upper = true;
+						da.upper     = bound;
+					}
+				}
+				store_range(a_id, da);
+
+				FloatRange db;
+				db.not_nan = true;
+				if (a.has_lower)
+				{
+					const double bound = strict ? StepFloatUp(a.lower, bbw) : a.lower;
+					if (std::isfinite(bound))
+					{
+						db.has_lower = true;
+						db.lower     = bound;
+					}
+				}
+				store_range(b_id, db);
+			};
+
+			switch (eff)
+			{
+				case TermOperation::FloatLess:
+					apply_le(lhs, l, lbw, rhs, r, rbw, true);
+					break;
+				case TermOperation::FloatLessEqual:
+					apply_le(lhs, l, lbw, rhs, r, rbw, false);
+					break;
+				case TermOperation::FloatGreater:
+					apply_le(rhs, r, rbw, lhs, l, lbw, true);
+					break;
+				case TermOperation::FloatGreaterEqual:
+					apply_le(rhs, r, rbw, lhs, l, lbw, false);
+					break;
+				case TermOperation::FloatEqual:
+					{
+						FloatRange merged = IntersectFloatRanges(l, r);
+						merged.not_nan    = true;
+						store_range(lhs, merged);
+						store_range(rhs, merged);
+						break;
+					}
+				case TermOperation::FloatNotEqual:
+					{
+						if (l.not_nan && r.IsExact())
+						{
+							FloatRange da;
+							if (l.has_lower && l.lower == r.lower)
+							{
+								const double b = StepFloatUp(r.lower, lbw);
+								if (std::isfinite(b))
+								{
+									da.not_nan   = true;
+									da.has_lower = true;
+									da.lower     = b;
+								}
+							}
+							if (l.has_upper && l.upper == r.upper)
+							{
+								const double b = StepFloatDown(r.upper, lbw);
+								if (std::isfinite(b))
+								{
+									da.not_nan   = true;
+									da.has_upper = true;
+									da.upper     = b;
+								}
+							}
+							store_range(lhs, da);
+						}
+						if (r.not_nan && l.IsExact())
+						{
+							FloatRange db;
+							if (r.has_lower && r.lower == l.lower)
+							{
+								const double b = StepFloatUp(l.lower, rbw);
+								if (std::isfinite(b))
+								{
+									db.not_nan   = true;
+									db.has_lower = true;
+									db.lower     = b;
+								}
+							}
+							if (r.has_upper && r.upper == l.upper)
+							{
+								const double b = StepFloatDown(l.upper, rbw);
+								if (std::isfinite(b))
+								{
+									db.not_nan   = true;
+									db.has_upper = true;
+									db.upper     = b;
+								}
+							}
+							store_range(rhs, db);
+						}
+						break;
+					}
+				default: break;
+			}
+		}
+
 		bool IRProver::ProveCondition(TermId condition, const Facts& facts) const
 		{
 			const Term* term = m_terms.Get(condition);
 			if (!term)
 				return false;
+			if (term->operation == TermOperation::FloatIsFinite
+			    || term->operation == TermOperation::FloatEqual
+			    || term->operation == TermOperation::FloatNotEqual
+			    || term->operation == TermOperation::FloatLess
+			    || term->operation == TermOperation::FloatLessEqual
+			    || term->operation == TermOperation::FloatGreater
+			    || term->operation == TermOperation::FloatGreaterEqual)
+			{
+				const auto pred = EvaluateFloatPredicate(*term, facts);
+				if (pred.has_value() && *pred)
+					return true;
+				return IsContradictory(facts);
+			}
 			if (term->operation == TermOperation::Forall)
 				return ProveForall(*term, facts);
 			if (term->operation == TermOperation::SpecCall)
@@ -4557,6 +5554,19 @@ namespace Rhenium
 			{
 				RefineTrue(term->left, facts);
 				RefineTrue(term->right, facts);
+				if (ContainsFloatPredicate(term->left) || ContainsFloatPredicate(term->right))
+					RefineTrue(term->left, facts);
+				return;
+			}
+			if (term->operation == TermOperation::FloatIsFinite
+			    || term->operation == TermOperation::FloatEqual
+			    || term->operation == TermOperation::FloatNotEqual
+			    || term->operation == TermOperation::FloatLess
+			    || term->operation == TermOperation::FloatLessEqual
+			    || term->operation == TermOperation::FloatGreater
+			    || term->operation == TermOperation::FloatGreaterEqual)
+			{
+				RefineFloatPredicate(*term, true, facts);
 				return;
 			}
 			if (term->operation == TermOperation::Forall)
@@ -4678,6 +5688,17 @@ namespace Rhenium
 				case TermOperation::NotEqual:
 					return ProvesTermLessEqual(term->left, term->right, facts)
 					    && ProvesTermLessEqual(term->right, term->left, facts);
+				case TermOperation::FloatIsFinite:
+				case TermOperation::FloatEqual:
+				case TermOperation::FloatNotEqual:
+				case TermOperation::FloatLess:
+				case TermOperation::FloatLessEqual:
+				case TermOperation::FloatGreater:
+				case TermOperation::FloatGreaterEqual:
+					{
+						const auto pred = EvaluateFloatPredicate(*term, facts);
+						return pred.has_value() && !*pred;
+					}
 				default: return false;
 			}
 		}
@@ -4735,6 +5756,19 @@ namespace Rhenium
 			{
 				RefineFalse(term->left, facts);
 				RefineFalse(term->right, facts);
+				if (ContainsFloatPredicate(term->left) || ContainsFloatPredicate(term->right))
+					RefineFalse(term->left, facts);
+				return;
+			}
+			if (term->operation == TermOperation::FloatIsFinite
+			    || term->operation == TermOperation::FloatEqual
+			    || term->operation == TermOperation::FloatNotEqual
+			    || term->operation == TermOperation::FloatLess
+			    || term->operation == TermOperation::FloatLessEqual
+			    || term->operation == TermOperation::FloatGreater
+			    || term->operation == TermOperation::FloatGreaterEqual)
+			{
+				RefineFloatPredicate(*term, false, facts);
 				return;
 			}
 			TermOperation inverse = TermOperation::Invalid;
@@ -5944,6 +6978,22 @@ namespace Rhenium
 				else
 					left.intervals.Set(term, JoinIntervals(*first, *second));
 			}
+			for (TermId term: left.float_ranges.Keys())
+			{
+				const FloatRange* first  = left.float_ranges.Get(term);
+				const TermId      r_term = CanonicalAlias(term, right);
+				const FloatRange* second = right.float_ranges.Get(r_term);
+				if (!first || !first->Known() || !second || !second->Known())
+					left.float_ranges.Erase(term);
+				else
+				{
+					const FloatRange joined = JoinFloatRanges(*first, *second);
+					if (joined.Known())
+						left.float_ranges.Set(term, joined);
+					else
+						left.float_ranges.Erase(term);
+				}
+			}
 			for (TermId term: left.congruences.Keys())
 			{
 				const Congruence* first  = left.congruences.Get(term);
@@ -6162,6 +7212,7 @@ namespace Rhenium
 				    && std::equal(first.begin(), first.end(), second.begin());
 			};
 			return TablesEqual(left.intervals, right.intervals, interval_equal)
+			    && TablesEqual(left.float_ranges, right.float_ranges, FloatRangeEqual)
 			    && TablesEqual(
 				   left.congruences,
 				   right.congruences,
@@ -6225,6 +7276,36 @@ namespace Rhenium
 				    && (current->lower < old_interval->lower || current->upper > old_interval->upper))
 					next.intervals.Erase(term);
 			}
+			for (TermId term: previous.float_ranges.Keys())
+			{
+				const FloatRange* old_fr  = previous.float_ranges.Get(term);
+				const FloatRange* current = next.float_ranges.Get(term);
+				if (!old_fr || !current)
+					continue;
+				FloatRange widened = *current;
+				bool       changed = false;
+				if (old_fr->has_lower && widened.has_lower && widened.lower < old_fr->lower)
+				{
+					widened.has_lower = false;
+					widened.lower     = 0.0;
+					widened.finite    = false;
+					changed           = true;
+				}
+				if (old_fr->has_upper && widened.has_upper && widened.upper > old_fr->upper)
+				{
+					widened.has_upper = false;
+					widened.upper     = 0.0;
+					widened.finite    = false;
+					changed           = true;
+				}
+				if (changed)
+				{
+					if (widened.Known())
+						next.float_ranges.Set(term, widened);
+					else
+						next.float_ranges.Erase(term);
+				}
+			}
 			for (TermId region: previous.region_intervals.Keys())
 			{
 				const Interval* old_interval = previous.region_intervals.Get(region);
@@ -6263,6 +7344,16 @@ namespace Rhenium
 					result.intervals.Set(
 						term,
 						old && old->known ? IntersectIntervals(*old, *candidate) : *candidate
+					);
+			}
+			for (TermId term: next.float_ranges.Keys())
+			{
+				const FloatRange* candidate = next.float_ranges.Get(term);
+				const FloatRange* old       = previous.float_ranges.Get(term);
+				if (candidate && candidate->Known())
+					result.float_ranges.Set(
+						term,
+						old && old->Known() ? IntersectFloatRanges(*old, *candidate) : *candidate
 					);
 			}
 			for (TermId term: next.congruences.Keys())
@@ -6359,6 +7450,9 @@ namespace Rhenium
 			for (TermId term: facts.intervals.Keys())
 				if (depends(term))
 					facts.intervals.Erase(term);
+			for (TermId term: facts.float_ranges.Keys())
+				if (depends(term))
+					facts.float_ranges.Erase(term);
 			for (TermId term: facts.congruences.Keys())
 				if (depends(term))
 					facts.congruences.Erase(term);
@@ -6583,6 +7677,8 @@ namespace Rhenium
 					return "prove the source value fits the destination type range, or convert inside `wrapping { ... }`";
 				case VerificationObligationKind::ConversionProducesValidEnum:
 					return "prove the converted value matches one of the enum's declared cases";
+				case VerificationObligationKind::FloatToIntFits:
+					return "prove `finite(x)` and range bounds fitting the destination integer type before converting via `trunc`/`floor`/`ceil`/`round`";
 				case VerificationObligationKind::IndexInBounds:
 					return "add `requires index < seq.len`, a loop invariant, or an `if (index >= seq.len)` guard";
 				case VerificationObligationKind::SubSliceInBounds:
@@ -6921,6 +8017,7 @@ namespace Rhenium
 					case TermOperation::Element:
 					case TermOperation::SpecCall:
 					case TermOperation::BitNot:
+					case TermOperation::FloatToInt:
 						e = get_or_add_leaf(tid, true);
 						break;
 					default:
@@ -8133,12 +9230,21 @@ namespace Rhenium
 							return false;
 						break;
 					case TermOperation::Constant:
+					case TermOperation::FloatConstant:
 					case TermOperation::Sequence:
 						if (term->left != InvalidTerm || term->right != InvalidTerm)
 							return false;
 						break;
 					case TermOperation::Length:
 					case TermOperation::Convert:
+					case TermOperation::FloatConvert:
+					case TermOperation::FloatToInt:
+					case TermOperation::FloatIsFinite:
+					case TermOperation::FloatTrunc:
+					case TermOperation::FloatFloor:
+					case TermOperation::FloatCeil:
+					case TermOperation::FloatRound:
+					case TermOperation::FloatNegate:
 					case TermOperation::Negate:
 					case TermOperation::BitNot:
 					case TermOperation::LogicalNot:
@@ -10387,6 +11493,16 @@ namespace Rhenium
 					}
 				}
 			}
+			if (!contradictory)
+			{
+				facts.float_ranges.ForEach(
+					[&](TermId, const FloatRange& fr)
+					{
+						if (fr.empty)
+							contradictory = true;
+					}
+				);
+			}
 			m_checking_contradiction = false;
 			return contradictory;
 		}
@@ -11968,6 +13084,69 @@ namespace Rhenium
 					}
 				}
 			}
+			if (instruction.operation == VerificationOperation::FloatToInt)
+			{
+				const TermId            source_term = OperandTerm(function, instruction, 0);
+				const VerificationType* target      = Type(instruction.type);
+				const FloatRange        fr          = EvaluateFloatTerm(source_term, facts);
+				bool                    proved      = false;
+				std::string             detail;
+				const std::string       name        = target && target->name
+				                                        ? std::string(m_module.String(target->name))
+				                                        : "destination integer type";
+				if (fr.empty || IsContradictory(facts))
+				{
+					proved = true;
+				}
+				else if (target && target->kind == VerificationTypeKind::Integer
+				         && target->bit_width >= 1 && target->bit_width <= 64)
+				{
+					const double min_ok = FloatToIntMinBound(*target);
+					const double max_ok = FloatToIntMaxBound(*target);
+					proved              = fr.finite && fr.has_lower && fr.has_upper
+					        && fr.lower >= min_ok && fr.upper <= max_ok;
+					if (!proved && emit)
+					{
+						if (!fr.finite)
+							detail = "source float is not proved finite (may be NaN or +/-inf); "
+							         "guard with `finite(...)` and range bounds";
+						else if (!fr.has_lower || !fr.has_upper)
+							detail = "source float is finite, but does not have both lower and "
+							         "upper bounds within `"
+							       + name + "` range [" + FormatFloatBound(min_ok) + ", "
+							       + FormatFloatBound(max_ok) + "]";
+						else
+							detail = "proved float range [" + FormatFloatBound(fr.lower) + ", "
+							       + FormatFloatBound(fr.upper) + "] exceeds `" + name
+							       + "` representable range [" + FormatFloatBound(min_ok) + ", "
+							       + FormatFloatBound(max_ok) + "]";
+					}
+				}
+				else if (emit)
+				{
+					detail = "float-to-integer target must be a 1..64-bit integer type";
+				}
+				if (emit)
+					Obligation(
+						VerificationObligationKind::FloatToIntFits,
+						instruction.origin,
+						proved,
+						"cannot establish that float-to-integer conversion to `" + name
+							+ "` is finite and in range",
+						std::move(detail)
+					);
+				if (proved && instruction.result && target && !fr.empty
+				    && fr.has_lower && fr.has_upper)
+				{
+					const Int128 lo = DoubleToInt128Trunc(fr.lower);
+					const Int128 hi = DoubleToInt128Trunc(fr.upper);
+					if (lo <= hi && FitsType(lo, *target) && FitsType(hi, *target))
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							Interval{true, lo, hi}
+						);
+				}
+			}
 			if (instruction.operation == VerificationOperation::RawPointer && emit)
 				Obligation(
 					VerificationObligationKind::RawPointerSafety,
@@ -12616,7 +13795,13 @@ namespace Rhenium
 						symbolic_source = source;
 				}
 				const TermId     canonical_source = CanonicalAlias(source, facts);
+				const VerificationType* stored_target_type = Type(target);
+				const bool       target_is_float  = stored_target_type
+				                                 && stored_target_type->kind == VerificationTypeKind::Float;
 				const Interval   value            = EvaluateTerm(source, facts);
+				const FloatRange float_range      = target_is_float
+				                                      ? EvaluateFloatTerm(source, facts)
+				                                      : FloatRange::Unknown();
 				const bool       nonzero          = IsKnownNonzero(source, facts);
 				const Congruence congruence       = EvaluateCongruence(source, facts);
 				SmallVector<Int128, 8> preserved_not_equal;
@@ -13185,6 +14370,8 @@ namespace Rhenium
 				}
 				if (value.known)
 					facts.intervals.Set(target, value);
+				if (target_is_float && float_range.Known())
+					facts.float_ranges.Set(target, float_range);
 				if (congruence.known)
 					facts.congruences.Set(target, congruence);
 				if (nonzero)
@@ -13230,7 +14417,7 @@ namespace Rhenium
 				{
 					if (contains_conditional)
 						facts.value_sources.Set(target, equality_source);
-					if (equality_source != target)
+					if (equality_source != target && !target_is_float)
 					{
 						InsertSortedUnique(
 							facts.less_equal,
@@ -14661,6 +15848,7 @@ namespace Rhenium
 				return "conversion_preserves_value";
 			case VerificationObligationKind::ConversionProducesValidEnum:
 				return "conversion_produces_valid_enum";
+			case VerificationObligationKind::FloatToIntFits: return "float_to_int_fits";
 			case VerificationObligationKind::IndexInBounds: return "index_in_bounds";
 			case VerificationObligationKind::SubSliceInBounds: return "sub_slice_in_bounds";
 			case VerificationObligationKind::RawPointerSafety: return "raw_pointer_safety";

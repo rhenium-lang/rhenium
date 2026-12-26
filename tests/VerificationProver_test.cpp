@@ -2727,4 +2727,147 @@ Month bad_step(Month m) {
 		EXPECT_EQ(bad_assign.proof.diagnostics[0].obligation, "refinement_holds");
 		EXPECT_NE(bad_assign.proof.diagnostics[0].detail.find("m = 12"), std::string::npos);
 	}
+
+	TEST(RheniumVerificationProver, ProvesAndRejectsFloatFinitenessRangeAndRoundingConversions)
+	{
+		// 1. Positive suite: float refinements, guarded finiteness (both guard orders),
+		// strict upper bound -> floor -> array index, ternary clamp, int->float, safe div.
+		ProvedSource ok = Prove(R"rhn(
+type UnitFloat = float64 where finite(self) && self >= 0.0 && self <= 1.0;
+
+u8 unit_to_byte(UnitFloat u) {
+    return u8(round(u * 255.0));
+}
+
+u8 guarded_round(float64 x) {
+    if (!finite(x) || x < 0.0 || x > 255.0) {
+        return 0;
+    }
+    return u8(round(x));
+}
+
+u8 guarded_reversed(float64 x) {
+    if (x < 0.0 || x > 255.0 || !finite(x)) {
+        return 0;
+    }
+    return u8(trunc(x));
+}
+
+u32 bucket_lookup(const u32[] table, float64 x)
+requires table.len >= 10
+{
+    if (x >= 0.0 && x < 10.0) {
+        return table[usize(floor(x))];
+    }
+    return 0;
+}
+
+float64 clamp_unit(float64 x)
+requires finite(x)
+ensures finite(result)
+ensures result >= 0.0 && result <= 1.0
+{
+    if (x < 0.0) {
+        return 0.0;
+    }
+    if (x > 1.0) {
+        return 1.0;
+    }
+    return x;
+}
+
+u8 clamp_and_convert(float64 x)
+requires finite(x)
+{
+    const float64 c = clamp_unit(x);
+    const float64 t = x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x);
+    return u8(round((c + t) * 127.0));
+}
+
+u8 half_byte(u8 b) {
+    return u8(floor(float64(b) * 0.5));
+}
+
+u32 safe_ratio(float64 x, float64 y)
+requires x >= 0.0 && x <= 100.0
+requires y >= 1.0 && y <= 10.0
+{
+    return u32(ceil(x / y));
+}
+)rhn");
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// 2. Rejects NaN fallthrough when `!finite(x)` is omitted from negated comparisons!
+		ProvedSource bad_nan = Prove(R"rhn(
+u8 bad_nan(float64 x) {
+    if (x < 0.0 || x > 255.0) {
+        return 0;
+    }
+    return u8(trunc(x));
+}
+)rhn");
+		ASSERT_FALSE(bad_nan.proof.complete);
+		ASSERT_EQ(bad_nan.proof.diagnostics.size(), 1u);
+		EXPECT_EQ(bad_nan.proof.diagnostics[0].obligation, "float_to_int_fits");
+
+		// 3. Rejects out-of-range float conversion (`u8` max is 255, not 256).
+		ProvedSource bad_range = Prove(R"rhn(
+u8 bad_range(float64 x)
+requires x >= 0.0 && x <= 256.0
+{
+    return u8(round(x));
+}
+)rhn");
+		ASSERT_FALSE(bad_range.proof.complete);
+		EXPECT_EQ(bad_range.proof.diagnostics[0].obligation, "float_to_int_fits");
+
+		// 4. Rejects binary32 precision trap: `2147483647.0` rounds up to `2^31` in float32!
+		ProvedSource bad_f32 = Prove(R"rhn(
+i32 bad_f32_max() {
+    const float32 x = 2147483647.0;
+    return i32(trunc(x));
+}
+)rhn");
+		ASSERT_FALSE(bad_f32.proof.complete);
+		EXPECT_EQ(bad_f32.proof.diagnostics[0].obligation, "float_to_int_fits");
+
+		// 5. Rejects binary64 `u64` upper-bound rounding trap (`2^64` overflows `u64`).
+		ProvedSource bad_u64 = Prove(R"rhn(
+u64 bad_u64_max(float64 x)
+requires x >= 0.0 && x <= 18446744073709551616.0
+{
+    return u64(trunc(x));
+}
+)rhn");
+		ASSERT_FALSE(bad_u64.proof.complete);
+		EXPECT_EQ(bad_u64.proof.diagnostics[0].obligation, "float_to_int_fits");
+
+		// 6. Rejects float division when divisor interval includes zero.
+		ProvedSource bad_div = Prove(R"rhn(
+i32 bad_div(float64 x, float64 y)
+requires x >= 0.0 && x <= 10.0
+requires y >= -1.0 && y <= 1.0
+{
+    return i32(trunc(x / y));
+}
+)rhn");
+		ASSERT_FALSE(bad_div.proof.complete);
+		EXPECT_EQ(bad_div.proof.diagnostics[0].obligation, "float_to_int_fits");
+
+		// 7. Rejects unbounded float growth inside a loop (widening drops finiteness/upper).
+		ProvedSource bad_loop = Prove(R"rhn(
+i32 bad_loop(float64 x)
+requires x >= 0.0 && x <= 1.0
+{
+    float64 acc = x;
+    for (u32 i = 0; i < 10000; i++) {
+        acc = acc * 2.0;
+    }
+    return i32(trunc(acc));
+}
+)rhn");
+		ASSERT_FALSE(bad_loop.proof.complete);
+		EXPECT_EQ(bad_loop.proof.diagnostics[0].obligation, "float_to_int_fits");
+	}
 }  // namespace

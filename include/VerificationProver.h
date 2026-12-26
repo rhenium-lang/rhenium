@@ -24,6 +24,7 @@ namespace Rhenium
 		ShiftCountInRange,
 		ConversionPreservesValue,
 		ConversionProducesValidEnum,
+		FloatToIntFits,
 		IndexInBounds,
 		SubSliceInBounds,
 		RawPointerSafety,

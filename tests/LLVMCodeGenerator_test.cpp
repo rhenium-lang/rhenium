@@ -601,4 +601,43 @@ i32 main() {
 			std::string::npos
 		);
 	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsExactFiniteCheckRoundingIntrinsicsAndFPToInt)
+	{
+		const std::string source = R"rhn(
+export c bool check_finite(float64 x) {
+    return finite(x);
+}
+
+export c i32 round_all(float64 x)
+requires x >= -100.0 && x <= 100.0
+{
+    return i32(trunc(x)) + i32(floor(x)) + i32(ceil(x)) + i32(round(x));
+}
+
+export c u8 to_u8(float64 x)
+requires x >= 0.0 && x <= 255.0
+{
+    return u8(round(x));
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics));
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
+		ASSERT_FALSE(HasErrors(generated.diagnostics));
+		EXPECT_NE(generated.llvm_ir.find("fsub double"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fcmp oeq double"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@llvm.trunc.f64"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@llvm.floor.f64"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@llvm.ceil.f64"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("@llvm.round.f64"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fptosi double"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("fptoui double"), std::string::npos);
+	}
 }  // namespace

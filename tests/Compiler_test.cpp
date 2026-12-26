@@ -1823,4 +1823,87 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesAndRunsFloatFinitenessAndProvedFloatToIntEndToEnd)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name   = "pass6b_float_proofs.rhn";
+		options.output_path  = output;
+		options.optimize     = true;
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+type UnitFloat = float64 where finite(self) && self >= 0.0 && self <= 1.0;
+
+u8 unit_to_byte(UnitFloat u) {
+    return u8(round(u * 255.0));
+}
+
+u32 bucket(const u32[] table, float64 x)
+requires table.len >= 4
+{
+    if (x >= 0.0 && x < 4.0) {
+        return table[usize(floor(x))];
+    }
+    return 999;
+}
+
+i32 signed_rounding_sum(float64 x) {
+    if (!finite(x) || x < -10.0 || x > 10.0) {
+        return 0;
+    }
+    // For x = -3.7: trunc=-3, floor=-4, ceil=-3, round=-4 => sum = -14.
+    return i32(trunc(x)) + i32(floor(x)) + i32(ceil(x)) + i32(round(x));
+}
+
+i32 run_runtime_checks(
+    float64 f_zero,
+    float64 f_half,
+    float64 f_one,
+    float64 f_neg,
+    float64 f_bucket,
+    float64 f_any_finite
+)
+requires f_zero >= 0.0 && f_zero <= 1.0
+requires f_half >= 0.0 && f_half <= 1.0
+requires f_one >= 0.0 && f_one <= 1.0
+{
+    const float64 nan_val = f_zero / f_zero;
+    const float64 pos_inf = f_one / f_zero;
+    const float64 neg_inf = -f_one / f_zero;
+
+    if (finite(nan_val) || finite(pos_inf) || finite(neg_inf)) {
+        return 1;
+    }
+    if (!finite(f_any_finite)) {
+        return 2;
+    }
+    if (unit_to_byte(f_zero) != 0 || unit_to_byte(f_half) != 128 || unit_to_byte(f_one) != 255) {
+        return 3;
+    }
+    const u32[4] table = { 10, 20, 30, 40 };
+    if (bucket(table, f_bucket) != 40 || bucket(table, nan_val) != 999 || bucket(table, 4.0) != 999) {
+        return 4;
+    }
+    if (signed_rounding_sum(f_neg) != -14 || signed_rounding_sum(pos_inf) != 0) {
+        return 5;
+    }
+    return 0;
+}
+
+i32 main() {
+    assert finite(42.5);
+    assert unit_to_byte(0.5) == 128;
+    return run_runtime_checks(0.0, 0.5, 1.0, -3.7, 3.99, -0.0);
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

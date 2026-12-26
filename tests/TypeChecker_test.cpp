@@ -1936,4 +1936,41 @@ void test_bad() {
 			EXPECT_TRUE(HasMessage(bad, "cannot be discarded with `_`"));
 		}
 	}
+
+	TEST(RheniumTypeChecker, ChecksFloatBuiltinsAndProvedFloatToIntRoundingSyntax)
+	{
+		{
+			Checked ok = TypeCheck(R"rhn(
+type UnitFloat = float64 where finite(self) && self >= 0.0 && self <= 1.0;
+
+u8 to_byte(UnitFloat u)
+ensures finite(float64(result))
+{
+    const float64 a = trunc(u);
+    const float64 b = floor(u);
+    const float64 c = ceil(u);
+    const float64 d = round(u * 255.0);
+    _ = a + b + c;
+    return u8(round(d));
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			EXPECT_FALSE(HasErrors(ok.model.diagnostics)) << ok.model.diagnostics.front().message;
+		}
+
+		{
+			Checked bad = TypeCheck(R"rhn(
+void bad_calls(u32 n, float64 x) {
+    _ = finite(n);
+    _ = floor(n);
+    _ = u32(x);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad, "`finite` requires a floating-point argument"));
+			EXPECT_TRUE(HasMessage(bad, "`floor` requires a floating-point argument"));
+			EXPECT_TRUE(HasMessage(bad, "float-to-integer conversion"));
+		}
+	}
 }  // namespace

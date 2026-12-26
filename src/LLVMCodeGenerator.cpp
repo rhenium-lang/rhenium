@@ -3269,11 +3269,72 @@ namespace Rhenium
 				if (m_semantics.functions.count(name) == 0)
 				{
 					Value source = EmitExpression(*expression.arguments.front());
+					if (name == "finite")
+					{
+						LLVMTypeRef  fty  = LowerType(source.type);
+						LLVMValueRef diff = LLVM().LLVMBuildFSub(
+							m_builder.get(),
+							source.value,
+							source.value,
+							"finite.diff"
+						);
+						LLVMValueRef zero = LLVM().LLVMConstNull(fty);
+						result.value      = LLVM().LLVMBuildFCmp(
+                            m_builder.get(),
+                            LLVMRealOEQ,
+                            diff,
+                            zero,
+                            "is.finite"
+                        );
+						return result;
+					}
+					if (name == "trunc" || name == "floor" || name == "ceil" || name == "round")
+					{
+						LLVMTypeRef fty = LowerType(source.type);
+						const std::string intrinsic_name =
+							"llvm." + name + ".f" + std::to_string(source.type.bit_width);
+						LLVMTypeRef param_types[1] = {fty};
+						LLVMTypeRef fn_type        = LLVM().LLVMFunctionType(fty, param_types, 1, 0);
+						LLVMValueRef intrinsic =
+							LLVM().LLVMGetNamedFunction(m_module.get(), intrinsic_name.c_str());
+						if (!intrinsic)
+							intrinsic = LLVM().LLVMAddFunction(
+								m_module.get(),
+								intrinsic_name.c_str(),
+								fn_type
+							);
+						LLVMValueRef args[1] = {source.value};
+						result.value         = LLVM().LLVMBuildCall2(
+                            m_builder.get(),
+                            fn_type,
+                            intrinsic,
+                            args,
+                            1,
+                            name.c_str()
+                        );
+						return result;
+					}
 					if (!type.IsConcreteFloat() && !type.IsConcreteInteger()
 					    && type.kind != Type::Kind::Enum && type != Type::Bool())
 					{
 						source.type = type;
 						return source;
+					}
+					if (type.IsConcreteInteger() && source.type.IsConcreteFloat())
+					{
+						result.value = type.is_signed ? LLVM().LLVMBuildFPToSI(
+															m_builder.get(),
+															source.value,
+															LowerType(type),
+															"float.to.sint"
+														)
+						                              : LLVM().LLVMBuildFPToUI(
+															m_builder.get(),
+															source.value,
+															LowerType(type),
+															"float.to.uint"
+														);
+						return result;
 					}
 					if (type.IsConcreteFloat())
 					{

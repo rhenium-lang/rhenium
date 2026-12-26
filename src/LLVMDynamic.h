@@ -33,6 +33,8 @@
 	X(LLVMBuildFMul)                                                                               \
 	X(LLVMBuildFNeg)                                                                               \
 	X(LLVMBuildFPExt)                                                                              \
+	X(LLVMBuildFPToSI)                                                                             \
+	X(LLVMBuildFPToUI)                                                                             \
 	X(LLVMBuildFPTrunc)                                                                            \
 	X(LLVMBuildFSub)                                                                               \
 	X(LLVMBuildGEP2)                                                                               \
@@ -97,6 +99,7 @@
 	X(LLVMGetFirstInstruction)                                                                     \
 	X(LLVMGetInsertBlock)                                                                          \
 	X(LLVMGetIntTypeWidth)                                                                         \
+	X(LLVMGetNamedFunction)                                                                        \
 	X(LLVMGetParam)                                                                                \
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTypeKind)                                                                             \

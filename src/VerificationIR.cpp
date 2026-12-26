@@ -212,6 +212,12 @@ namespace Rhenium
 				case VerificationOperation::Member: return "member";
 				case VerificationOperation::Convert: return "convert";
 				case VerificationOperation::FloatingConvert: return "float.convert";
+				case VerificationOperation::FloatToInt: return "float.to_int";
+				case VerificationOperation::FloatingIsFinite: return "float.is_finite";
+				case VerificationOperation::FloatingTrunc: return "float.trunc";
+				case VerificationOperation::FloatingFloor: return "float.floor";
+				case VerificationOperation::FloatingCeil: return "float.ceil";
+				case VerificationOperation::FloatingRound: return "float.round";
 				case VerificationOperation::RawPointer: return "raw_pointer";
 				case VerificationOperation::FloatingNegate: return "float.negate";
 				case VerificationOperation::FloatingAdd: return "float.add";
@@ -3184,13 +3190,73 @@ namespace Rhenium
 			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
 			if (!declaration)
 			{
+				if (expression.first && expression.first->kind == Expr::Kind::Name
+				    && arguments.size() == 1)
+				{
+					const std::string& fn_name = expression.first->text;
+					if (fn_name == "finite")
+						return EmitValue(
+							VerificationOperation::FloatingIsFinite,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+					if (fn_name == "trunc")
+						return EmitValue(
+							VerificationOperation::FloatingTrunc,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+					if (fn_name == "floor")
+						return EmitValue(
+							VerificationOperation::FloatingFloor,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+					if (fn_name == "ceil")
+						return EmitValue(
+							VerificationOperation::FloatingCeil,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+					if (fn_name == "round")
+						return EmitValue(
+							VerificationOperation::FloatingRound,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+				}
 				const ExpressionInfo* result_info = m_model.Get(&expression);
-				ValueId               converted   = ValueId::Invalid();
-				if (result_info
-				    && (result_info->type.IsConcreteFloat()
-				        || result_info->type.IsConcreteInteger()
-				        || result_info->type.kind == Type::Kind::Enum
-				        || result_info->type == Type::Bool()))
+				const ExpressionInfo* src_info =
+					!expression.arguments.empty() ? m_model.Get(expression.arguments[0].get())
+					                              : nullptr;
+				ValueId converted = ValueId::Invalid();
+				if (result_info && result_info->type.IsConcreteInteger() && src_info
+				    && src_info->type.IsConcreteFloat())
+				{
+					const InstructionId conversion = Emit(
+						VerificationOperation::FloatToInt,
+						TypeFor(expression),
+						origin,
+						arguments.data(),
+						arguments.size()
+					);
+					converted = m_function.instructions[conversion.value].result;
+				}
+				else if (result_info
+				         && (result_info->type.IsConcreteFloat()
+				             || result_info->type.IsConcreteInteger()
+				             || result_info->type.kind == Type::Kind::Enum
+				             || result_info->type == Type::Bool()))
 				{
 					const VerificationOperation operation =
 						result_info->type.IsConcreteFloat()

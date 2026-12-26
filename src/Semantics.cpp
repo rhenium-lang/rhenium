@@ -2638,8 +2638,10 @@ namespace Rhenium
 				const std::string  scoped =
 					!m_current_import_alias.empty() ? m_current_import_alias + "." + raw : raw;
 				if (!IsIntegerTypeName(raw) && !IsFloatTypeName(raw) && raw != "float8"
-				    && raw != "bool" && m_model.enums.count(scoped) == 0
-				    && m_model.enums.count(raw) == 0)
+				    && raw != "bool" && raw != "finite" && raw != "trunc" && raw != "floor"
+				    && raw != "ceil" && raw != "round" && m_model.enums.count(scoped) == 0
+				    && m_model.enums.count(raw) == 0 && m_model.type_aliases.count(scoped) == 0
+				    && m_model.type_aliases.count(raw) == 0)
 				{
 					if (IsHostedIOFunction(raw))
 						return false;
@@ -6037,6 +6039,48 @@ namespace Rhenium
 			result.type = Type::Error();
 			return result;
 		}
+		if (!qualified_import_call
+		    && (name == "finite" || name == "trunc" || name == "floor" || name == "ceil"
+		        || name == "round")
+		    && m_model.functions.count(name) == 0)
+		{
+			if (expression.arguments.size() != 1)
+			{
+				AddError(
+					expression.span,
+					"`" + name + "` requires exactly one floating-point argument"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const Type*    arg_expected =
+				(name != "finite" && expected && expected->IsConcreteFloat()) ? expected : nullptr;
+			ExpressionInfo arg = CheckExpression(*expression.arguments[0], arg_expected);
+			if (arg.type.kind == Type::Kind::UntypedFloat)
+			{
+				const Type chosen =
+					(arg_expected && arg_expected->IsConcreteFloat()) ? *arg_expected
+					                                                  : Type::Float(64);
+				MakeAssignable(*expression.arguments[0], arg, chosen, "`" + name + "` argument");
+			}
+			if (arg.type.IsError())
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			if (!arg.type.IsConcreteFloat())
+			{
+				AddError(
+					expression.arguments[0]->span,
+					"`" + name + "` requires a floating-point argument",
+					"got " + arg.type.ToString()
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = name == "finite" ? Type::Bool() : arg.type.WithoutRefinement();
+			return result;
+		}
 		if ((!qualified_import_call
 		     && (IsIntegerTypeName(name) || IsFloatTypeName(name) || name == "float8"
 		         || name == "bool"))
@@ -6086,9 +6130,18 @@ namespace Rhenium
 			                         || source.type == Type::Bool();
 			const bool target_integer = target.IsConcreteInteger()
 			                         || target.kind == Type::Kind::Enum || target == Type::Bool();
+			const bool rounded_float_to_int =
+				target.IsConcreteInteger() && source.type.IsConcreteFloat()
+				&& expression.arguments[0]->kind == Expr::Kind::Call
+				&& expression.arguments[0]->first
+				&& expression.arguments[0]->first->kind == Expr::Kind::Name
+				&& (expression.arguments[0]->first->text == "trunc"
+				    || expression.arguments[0]->first->text == "floor"
+				    || expression.arguments[0]->first->text == "ceil"
+				    || expression.arguments[0]->first->text == "round");
 			const bool alias_refinement_cast =
 				m_model.type_aliases.count(name) != 0 && source.type == target;
-			const bool allowed = alias_refinement_cast
+			const bool allowed = alias_refinement_cast || rounded_float_to_int
 			                  || (target.IsConcreteFloat() ? source_integer || source.type.IsFloat()
 			                                               : target_integer && source_integer);
 			if (!allowed)
@@ -6098,8 +6151,8 @@ namespace Rhenium
 					"unsupported explicit conversion from " + source.type.ToString() + " to "
 						+ target.ToString(),
 					"integer, bool, and enum values may convert to floating point; floating-point "
-					"values may change floating width, but float-to-integer conversion requires a "
-					"future proved rounding operation"
+					"values may change floating width; float-to-integer conversion requires an "
+					"explicit rounding operation (`trunc`, `floor`, `ceil`, or `round`)"
 				);
 			}
 			result.type = target;

@@ -1386,6 +1386,36 @@ namespace Rhenium
 				return std::pair{*first, expression.text == ".." ? *last - 1 : *last};
 			}
 
+			bool PassStructByConstPointer(
+				const FunctionSymbol&  symbol,
+				const ParameterSymbol& parameter
+			) const
+			{
+				return !parameter.out && parameter.is_const
+				    && parameter.type.kind == Type::Kind::Struct
+				    && symbol.export_linkage == ExportLinkage::None && !symbol.is_extern;
+			}
+
+			const void* CallArgRootSymbol(const Expr* expr) const
+			{
+				const Expr* cur = expr;
+				while (cur)
+				{
+					if (cur->kind == Expr::Kind::Member && cur->first)
+						cur = cur->first.get();
+					else if (cur->kind == Expr::Kind::Index && cur->first)
+						cur = cur->first.get();
+					else if (cur->kind == Expr::Kind::Unary && cur->text == "&" && cur->first)
+						cur = cur->first.get();
+					else
+						break;
+				}
+				if (!cur)
+					return nullptr;
+				const ExpressionInfo* info = m_semantics.Get(cur);
+				return info ? info->symbol : nullptr;
+			}
+
 			void DeclareFunctions()
 			{
 				auto declare_one = [&](const std::string& key, const FunctionSymbol& symbol)
@@ -1396,7 +1426,7 @@ namespace Rhenium
 					std::vector<LLVMTypeRef> parameters;
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
-						if (parameter.out)
+						if (parameter.out || PassStructByConstPointer(symbol, parameter))
 						{
 							parameters.push_back(
 								LLVM().LLVMPointerTypeInContext(m_context.get(), 0)
@@ -1442,7 +1472,12 @@ namespace Rhenium
 						);
 						if (parameter.noalias)
 							AddAttribute(value, llvm_index + 1, "noalias");
-						if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+						if (PassStructByConstPointer(symbol, parameter))
+						{
+							AddAttribute(value, llvm_index + 1, "readonly");
+							AddAttribute(value, llvm_index + 1, "nonnull");
+						}
+						else if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
 							if (const char* extension = ExtensionAttribute(parameter.type))
 								AddAttribute(value, llvm_index + 1, extension);
 						if (!parameter.out && parameter.type.kind == Type::Kind::Slice
@@ -2016,7 +2051,7 @@ namespace Rhenium
 					param_types.push_back(LowerDIType(m_current_symbol->return_type));
 					for (const ParameterSymbol& parameter: m_current_symbol->parameters)
 					{
-						if (parameter.out)
+						if (parameter.out || PassStructByConstPointer(*m_current_symbol, parameter))
 						{
 							const std::uint64_t ptr_bits =
 								static_cast<std::uint64_t>(
@@ -2110,6 +2145,11 @@ namespace Rhenium
 					{
 						local.address  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
 						local.is_const = false;
+					}
+					else if (PassStructByConstPointer(*m_current_symbol, parameter))
+					{
+						local.address  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
+						local.is_const = true;
 					}
 					else if (parameter.type.kind == Type::Kind::Slice)
 					{
@@ -4188,6 +4228,26 @@ namespace Rhenium
 					return result;
 				}
 				const FunctionSymbol&     symbol = m_semantics.functions.at(name);
+				// Collect roots of any mutable (`out` or non-const pointer/slice) arguments so
+				// a `const Struct` passed by pointer never aliases a mutated argument in the same
+				// call (e.g. `copy_step(s, s)` keeps exact value semantics via a temp copy).
+				std::vector<const void*> mutated_roots;
+				bool                     has_unknown_mutated = false;
+				for (std::size_t mi = 0; mi < symbol.parameters.size(); ++mi)
+				{
+					const ParameterSymbol& mp = symbol.parameters[mi];
+					if (mp.out
+					    || ((mp.type.kind == Type::Kind::Pointer
+					         || mp.type.kind == Type::Kind::Slice)
+					        && !mp.type.is_const))
+					{
+						const void* root = CallArgRootSymbol(expression.arguments[mi].get());
+						if (root)
+							mutated_roots.push_back(root);
+						else
+							has_unknown_mutated = true;
+					}
+				}
 				std::vector<LLVMValueRef> arguments;
 				for (std::size_t index = 0; index < symbol.parameters.size(); ++index)
 				{
@@ -4195,6 +4255,36 @@ namespace Rhenium
 					if (parameter.out)
 					{
 						arguments.push_back(EmitAddress(*expression.arguments[index]));
+					}
+					else if (PassStructByConstPointer(symbol, parameter))
+					{
+						const Expr&           arg_expr = *expression.arguments[index];
+						const ExpressionInfo* arg_info = m_semantics.Get(&arg_expr);
+						const void*           arg_root = CallArgRootSymbol(&arg_expr);
+						const bool            may_alias_mutated =
+							has_unknown_mutated
+							|| (arg_root
+							    && std::find(
+									   mutated_roots.begin(),
+									   mutated_roots.end(),
+									   arg_root
+								   ) != mutated_roots.end());
+						LLVMValueRef ptr = nullptr;
+						if (!may_alias_mutated && arg_info && arg_info->is_lvalue)
+							ptr = EmitAddress(arg_expr);
+						if (!ptr)
+						{
+							Value        arg_val = EmitExpression(arg_expr);
+							LLVMValueRef val     = MaterializeValue(
+                                arg_val,
+                                parameter.type,
+                                arg_expr.span
+                            );
+							ptr = CreateAlloca(parameter.type, "const.struct.arg");
+							if (val)
+								LLVM().LLVMBuildStore(m_builder.get(), val, ptr);
+						}
+						arguments.push_back(ptr);
 					}
 					else if (parameter.type.kind == Type::Kind::Slice)
 					{
@@ -4225,7 +4315,12 @@ namespace Rhenium
 				unsigned llvm_index = 0;
 				for (const ParameterSymbol& parameter: symbol.parameters)
 				{
-					if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+					if (PassStructByConstPointer(symbol, parameter))
+					{
+						AddCallAttribute(result.value, llvm_index + 1, "readonly");
+						AddCallAttribute(result.value, llvm_index + 1, "nonnull");
+					}
+					else if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
 						if (const char* extension = ExtensionAttribute(parameter.type))
 							AddCallAttribute(result.value, llvm_index + 1, extension);
 					llvm_index +=

@@ -166,10 +166,15 @@ namespace Rhenium
 
 	struct VerificationRegion
 	{
-		VerificationRegionKind kind = VerificationRegionKind::None;
-		SymbolId              root;
-		RegionId              parent;
-		OriginId              origin;
+		VerificationRegionKind kind                    = VerificationRegionKind::None;
+		SymbolId               root;
+		RegionId               parent;
+		OriginId               origin;
+		bool                   has_const_element_range = false;
+		std::uint64_t          const_element_min_mag   = 0;
+		bool                   const_element_min_neg   = false;
+		std::uint64_t          const_element_max_mag   = 0;
+		bool                   const_element_max_neg   = false;
 	};
 
 	enum class VerificationEffectKind : std::uint8_t
@@ -416,6 +421,8 @@ namespace Rhenium
 		std::vector<VerificationPhiInput>    phi_inputs;
 		std::vector<VerificationEffect>      effects;
 		std::vector<VerificationEdge>        edges;
+		std::vector<bool>                    out_param_fields_known;
+		std::vector<std::uint64_t>           out_param_written_masks;
 		bool                                  is_extern = false;
 		bool                                  is_imported = false;
 		bool                                  is_export = false;

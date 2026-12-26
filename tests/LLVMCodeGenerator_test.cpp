@@ -803,4 +803,65 @@ requires x <= 32
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics)) << generated.diagnostics.front().detail;
 	}
+
+	TEST(RheniumLLVMCodeGenerator, PassesConstStructByReadOnlyPointerWithoutCopy)
+	{
+		const std::string source = R"rhn(
+struct BigTable {
+    u16[512] fast;
+    u32 tag;
+};
+
+u32 lookup_table(const BigTable tbl, usize idx)
+requires idx < 512
+{
+    return u32(tbl.fast[idx]) + (tbl.tag & 1023);
+}
+
+void swap_with_copy(const BigTable src, out BigTable dst) {
+    dst.tag = 999;
+    dst.fast[0] = u16(src.tag & 65535);
+}
+
+export c u32 run_const_struct_calls(usize idx)
+requires idx < 512
+{
+    BigTable t;
+    for (usize i = 0; i < 512; i++)
+    invariant i <= 512
+    decreases 512 - i
+    {
+        t.fast[i] = u16(i);
+    }
+    t.tag = 42;
+    const u32 a = lookup_table(t, idx);
+    swap_with_copy(t, t);
+    return (a & 65535) + u32(t.fast[0]) + (t.tag & 1023);
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel semantics = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(semantics.diagnostics)) << semantics.diagnostics.front().message;
+		Prover().Prove(*parsed.module, semantics);
+		ASSERT_TRUE(semantics.proof_complete);
+
+		LLVMCodegenOptions opts = UnoptimizedOptions();
+		opts.debug_info         = true;
+		opts.source_path        = "/tmp/const_struct.rhn";
+		LLVMCodegenResult generated =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, opts);
+		ASSERT_FALSE(HasErrors(generated.diagnostics)) << generated.diagnostics.front().detail;
+
+		// `lookup_table` must receive `const BigTable` as a `ptr nonnull readonly`, never by value!
+		EXPECT_NE(generated.llvm_ir.find("define internal i32 @lookup_table(ptr nonnull readonly %tbl"), std::string::npos)
+			<< generated.llvm_ir;
+		// Non-aliased call `lookup_table(t, idx)` must NOT emit a temp copy alloca for `t`!
+		EXPECT_NE(generated.llvm_ir.find("call i32 @lookup_table(ptr nonnull readonly %t"), std::string::npos)
+			<< generated.llvm_ir;
+		// Aliased call `swap_with_copy(t, t)` MUST materialize a temp copy so `dst.tag = 999`
+		// cannot clobber `src.tag`!
+		EXPECT_NE(generated.llvm_ir.find("%const.struct.arg"), std::string::npos)
+			<< generated.llvm_ir;
+	}
 }  // namespace

@@ -7554,6 +7554,21 @@ namespace Rhenium
 					++dj;
 		}
 
+		Interval ConstElementRangeInterval(const VerificationRegion& region)
+		{
+			if (!region.has_const_element_range)
+				return Interval::Unknown();
+			const Int128 lo = region.const_element_min_neg
+			                    ? -static_cast<Int128>(region.const_element_min_mag)
+			                    : static_cast<Int128>(region.const_element_min_mag);
+			const Int128 hi = region.const_element_max_neg
+			                    ? -static_cast<Int128>(region.const_element_max_mag)
+			                    : static_cast<Int128>(region.const_element_max_mag);
+			if (lo > hi)
+				return Interval::Unknown();
+			return Interval{true, lo, hi};
+		}
+
 		Facts IRProver::InitialFacts(const VerificationFunction& function)
 		{
 			Facts facts(m_fact_storage);
@@ -7627,6 +7642,8 @@ namespace Rhenium
 					),
 					1
 				);
+				if (function.regions[place.region.value].has_const_element_range)
+					continue;
 				// Fixed automatic arrays have the same zero-initialization guarantee as
 				// runtime-sized automatic arrays. Nested arrays share their root region;
 				// the interval describes scalar leaves only.
@@ -7672,6 +7689,13 @@ namespace Rhenium
 						}
 					}
 				}
+			}
+			for (std::size_t region_index = 0; region_index < function.regions.size();
+			     ++region_index)
+			{
+				const Interval const_iv = ConstElementRangeInterval(function.regions[region_index]);
+				if (const_iv.known)
+					facts.region_intervals.Set(static_cast<std::uint32_t>(region_index), const_iv);
 			}
 			ReduceFacts(facts);
 			return facts;
@@ -13575,12 +13599,27 @@ namespace Rhenium
 					const TermId result_term = m_terms.ForValue(function.id, instruction.result);
 					if (instruction.region)
 					{
-						const Interval* region_value =
-							facts.region_intervals.Get(instruction.region.value);
 						const VerificationType* element_type = Type(instruction.type);
-						if (region_value && region_value->known && element_type
-						    && DeclaredInterval(*element_type).known)
-							facts.intervals.Set(result_term, *region_value);
+						if (element_type && DeclaredInterval(*element_type).known)
+						{
+							Interval merged_region = Interval::Unknown();
+							if (const Interval* region_value =
+							        facts.region_intervals.Get(instruction.region.value);
+							    region_value && region_value->known)
+								merged_region = *region_value;
+							if (InRange(instruction.region, function.regions.size()))
+							{
+								const Interval const_iv = ConstElementRangeInterval(
+									function.regions[instruction.region.value]
+								);
+								if (const_iv.known)
+									merged_region = merged_region.known
+									                  ? IntersectIntervals(merged_region, const_iv)
+									                  : const_iv;
+							}
+							if (merged_region.known)
+								facts.intervals.Set(result_term, merged_region);
+						}
 					}
 					if (proved)
 					{
@@ -15597,11 +15636,59 @@ namespace Rhenium
 			if (!InRange(function.entry, function.blocks.size()))
 				return inputs;
 			Facts narrowing_entry = entry_facts;
-			std::vector<bool> loop_headers(function.blocks.size(), false);
-			std::vector<bool> backward_sources(function.blocks.size(), false);
-			std::vector<std::size_t> backedge_counts(function.blocks.size(), 0);
-			std::vector<std::size_t> predecessor_counts(function.blocks.size(), 0);
-			for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index)
+			// Compute Reverse Post-Order (RPO) from `function.entry` so forward
+			// diamond branches always join before downstream merges and loop
+			// back-edges, avoiding exponential LIFO re-propagation.
+			const std::size_t          block_count = function.blocks.size();
+			std::vector<std::uint32_t> rpo_rank(
+				block_count,
+				std::numeric_limits<std::uint32_t>::max()
+			);
+			std::vector<std::uint32_t> rpo_order;
+			{
+				std::vector<std::uint8_t> visited(block_count, 0);
+				std::vector<std::uint32_t> postorder;
+				postorder.reserve(block_count);
+				SmallVector<std::pair<std::uint32_t, std::uint32_t>, 64> dfs;
+				dfs.emplace_back(function.entry.value, 0u);
+				visited[function.entry.value] = 1;
+				while (!dfs.empty())
+				{
+					auto& frame = dfs.back();
+					const VerificationTerminator& term = function.blocks[frame.first].terminator;
+					if (frame.second < term.edge_count)
+					{
+						const BlockId target = function.edges[term.first_edge + frame.second].to;
+						++frame.second;
+						if (InRange(target, block_count) && !visited[target.value])
+						{
+							visited[target.value] = 1;
+							dfs.emplace_back(target.value, 0u);
+						}
+					}
+					else
+					{
+						postorder.push_back(frame.first);
+						dfs.pop_back();
+					}
+				}
+				rpo_order.reserve(postorder.size());
+				for (std::size_t idx = 0; idx < postorder.size(); ++idx)
+				{
+					const std::uint32_t b = postorder[postorder.size() - 1 - idx];
+					rpo_rank[b]           = static_cast<std::uint32_t>(idx);
+					rpo_order.push_back(b);
+				}
+			}
+			auto is_back_edge = [&](std::uint32_t from, std::uint32_t to) -> bool
+			{
+				return rpo_rank[to] <= rpo_rank[from];
+			};
+			std::vector<bool> loop_headers(block_count, false);
+			std::vector<bool> backward_sources(block_count, false);
+			std::vector<std::size_t> backedge_counts(block_count, 0);
+			std::vector<std::size_t> predecessor_counts(block_count, 0);
+			for (std::uint32_t block_index: rpo_order)
 			{
 				const VerificationTerminator& terminator = function.blocks[block_index].terminator;
 				for (std::uint32_t edge_index = terminator.first_edge;
@@ -15609,10 +15696,11 @@ namespace Rhenium
 				     ++edge_index)
 				{
 					const BlockId target = function.edges[edge_index].to;
-					if (InRange(target, function.blocks.size()))
+					if (InRange(target, block_count)
+					    && rpo_rank[target.value] != std::numeric_limits<std::uint32_t>::max())
 					{
 						++predecessor_counts[target.value];
-						if (target.value <= block_index)
+						if (is_back_edge(block_index, target.value))
 						{
 							loop_headers[target.value] = true;
 							backward_sources[block_index] = true;
@@ -15626,22 +15714,29 @@ namespace Rhenium
 				SmallVector<std::pair<TermId, Int128>, 16> values;
 				bool captured = false;
 			};
-			std::vector<LoopInitialValues> loop_initial_values(function.blocks.size());
+			std::vector<LoopInitialValues> loop_initial_values(block_count);
 			inputs[function.entry.value].facts = std::move(entry_facts);
-			SmallVector<BlockId, 64> work;
-			std::vector<bool> queued(function.blocks.size(), false);
-			work.push_back(function.entry);
+			using WorkEntry = std::pair<std::uint32_t, BlockId>;
+			auto work_greater = [](const WorkEntry& a, const WorkEntry& b)
+			{
+				return a.first > b.first
+				    || (a.first == b.first && a.second.value > b.second.value);
+			};
+			SmallVector<WorkEntry, 64> work;
+			std::vector<bool>          queued(block_count, false);
+			work.emplace_back(rpo_rank[function.entry.value], function.entry);
 			queued[function.entry.value] = true;
 			std::size_t transfers = 0;
 			const std::size_t maximum_transfers = std::max<std::size_t>(
 				64,
-				function.blocks.size() * 64
+				block_count * 64
 			);
 			bool used_widening = false;
 			bool inferred_recurrence = false;
 			while (!work.empty() && transfers++ < maximum_transfers)
 			{
-				const BlockId block = work.back();
+				std::pop_heap(work.begin(), work.end(), work_greater);
+				const BlockId block = work.back().second;
 				work.pop_back();
 				queued[block.value] = false;
 				if (!inputs[block.value].facts)
@@ -15656,7 +15751,7 @@ namespace Rhenium
 				for (auto& successor: transferred.successors)
 				{
 					BlockInput& target = inputs[successor.first.value];
-					const bool backward_edge = successor.first.value <= block.value;
+					const bool backward_edge = is_back_edge(block.value, successor.first.value);
 					if (backward_edge && backedge_counts[successor.first.value] == 1
 					    && target.facts)
 					{
@@ -15827,7 +15922,8 @@ namespace Rhenium
 					++target.changes;
 					if (!queued[successor.first.value])
 					{
-						work.push_back(successor.first);
+						work.emplace_back(rpo_rank[successor.first.value], successor.first);
+						std::push_heap(work.begin(), work.end(), work_greater);
 						queued[successor.first.value] = true;
 					}
 				}
@@ -15844,33 +15940,25 @@ namespace Rhenium
 			{
 				// Widening guarantees termination but deliberately drops moving bounds.
 				// During narrowing, seed every backward edge from the preceding complete
-				// approximation, then sweep blocks forward.  A block is narrowed only
-				// after all of its predecessors have contributed: backward predecessors
-				// use the preceding round and forward predecessors use the already
-				// narrowed value from this round.  This is a sound Gauss-Seidel pass and
-				// carries straight-line facts across the CFG without one whole-function
-				// round per block.
+				// approximation, then sweep blocks in RPO order.
 				for (std::size_t round = 0; round < 16; ++round)
 				{
-					std::vector<std::optional<Facts>> candidates(function.blocks.size());
+					std::vector<std::optional<Facts>> candidates(block_count);
 					candidates[function.entry.value] = narrowing_entry;
-					// Backward edges close cycles.  They must all come from one complete
-					// approximation; consuming a partially updated backedge made narrowing
-					// dependent on block order and could prove false facts.
-					for (std::size_t block_index = 0; block_index < inputs.size(); ++block_index)
+					for (std::uint32_t block_index: rpo_order)
 					{
 						if (!inputs[block_index].facts || !backward_sources[block_index])
 							continue;
 						TransferResult transferred = TransferBlock(
 							function,
-							BlockId::FromIndex(static_cast<std::uint32_t>(block_index)),
+							BlockId::FromIndex(block_index),
 							*inputs[block_index].facts,
 							false,
 							stop_after
 						);
 						for (auto& successor: transferred.successors)
 						{
-							if (successor.first.value > block_index)
+							if (!is_back_edge(block_index, successor.first.value))
 								continue;
 							if (loop_headers[successor.first.value])
 								successor.second.recurrence_updates.clear();
@@ -15882,7 +15970,7 @@ namespace Rhenium
 						}
 					}
 					bool changed = false;
-					for (std::size_t block_index = 0; block_index < inputs.size(); ++block_index)
+					for (std::uint32_t block_index: rpo_order)
 					{
 						if (!inputs[block_index].facts)
 							continue;
@@ -15904,14 +15992,14 @@ namespace Rhenium
 						}
 						TransferResult transferred = TransferBlock(
 							function,
-							BlockId::FromIndex(static_cast<std::uint32_t>(block_index)),
+							BlockId::FromIndex(block_index),
 							*inputs[block_index].facts,
 							false,
 							stop_after
 						);
 						for (auto& successor: transferred.successors)
 						{
-							if (successor.first.value <= block_index)
+							if (is_back_edge(block_index, successor.first.value))
 								continue;
 							if (loop_headers[successor.first.value])
 								successor.second.recurrence_updates.clear();

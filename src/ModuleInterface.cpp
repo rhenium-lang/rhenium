@@ -13,7 +13,7 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]    = {'R', 'H', 'I', '\0'};
-		constexpr std::uint32_t kFormatVer   = 2;
+		constexpr std::uint32_t kFormatVer   = 3;
 		constexpr std::size_t   kMaxDepth    = 128;
 		constexpr std::uint32_t kMaxVecItems = 65536;
 
@@ -436,7 +436,8 @@ namespace Rhenium
 		const Module&                                         module,
 		const std::vector<InterfaceDependency>&               dependencies,
 		const InterfaceMetadata&                              metadata,
-		const std::unordered_map<std::string, std::uint64_t>& fn_stack_bytes
+		const std::unordered_map<std::string, std::uint64_t>& fn_stack_bytes,
+		const FunctionOutFieldMaskMap&                        fn_out_field_masks
 	)
 	{
 		BinaryWriter payload;
@@ -552,14 +553,26 @@ namespace Rhenium
 						payload.Bool(f.is_lemma);
 						payload.Bool(f.has_modifies);
 						payload.Bool(f.has_reads);
+						const auto mask_it = fn_out_field_masks.find(f.name);
 						payload.U32(static_cast<std::uint32_t>(f.parameters.size()));
-						for (const auto& p: f.parameters)
+						for (std::size_t pi = 0; pi < f.parameters.size(); ++pi)
 						{
+							const auto& p = f.parameters[pi];
 							payload.String(p.name);
 							payload.WriteType(p.type);
 							payload.Bool(p.noalias);
 							payload.Bool(p.out);
 							payload.Bool(p.is_consume);
+							bool          fields_known = p.out_fields_known;
+							std::uint64_t written_mask = p.out_written_field_mask;
+							if (mask_it != fn_out_field_masks.end()
+							    && pi < mask_it->second.size())
+							{
+								fields_known = mask_it->second[pi].first;
+								written_mask = mask_it->second[pi].second;
+							}
+							payload.Bool(fields_known);
+							payload.U64(written_mask);
 						}
 						payload.U32(static_cast<std::uint32_t>(f.contracts.size()));
 						for (const auto& c: f.contracts)
@@ -832,11 +845,13 @@ namespace Rhenium
 						for (std::uint32_t pi = 0; pi < param_count && reader.Ok(); ++pi)
 						{
 							Parameter p;
-							p.name       = reader.String();
-							p.type       = reader.ReadType();
-							p.noalias    = reader.Bool();
-							p.out        = reader.Bool();
-							p.is_consume = reader.Bool();
+							p.name                   = reader.String();
+							p.type                   = reader.ReadType();
+							p.noalias                = reader.Bool();
+							p.out                    = reader.Bool();
+							p.is_consume             = reader.Bool();
+							p.out_fields_known       = reader.Bool();
+							p.out_written_field_mask = reader.U64();
 							f->parameters.push_back(std::move(p));
 						}
 						auto read_expr_vec = [&](std::vector<std::unique_ptr<Expr>>& out)

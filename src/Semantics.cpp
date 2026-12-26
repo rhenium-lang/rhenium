@@ -2300,7 +2300,10 @@ namespace Rhenium
 							&parameter,
 							parameter.noalias,
 							parameter.out,
-							parameter.is_consume
+							parameter.is_consume,
+							parameter.type.is_const,
+							parameter.out_fields_known,
+							parameter.out_written_field_mask
 						}
 					);
 				}
@@ -3520,9 +3523,12 @@ namespace Rhenium
 			m_var_decl_scope[parameter.symbol] = 1;
 			m_var_lifetime[parameter.symbol]   = 1;
 			const bool is_linear = TypeContainsConsume(parameter.type);
+			const bool binding_const =
+				parameter.is_const && parameter.type.kind != Type::Kind::Pointer;
 			const bool is_mutable =
 				parameter.out
-				|| (parameter.type.kind != Type::Kind::Slice && (!is_linear || parameter.is_consume));
+				|| (!binding_const && parameter.type.kind != Type::Kind::Slice
+				    && (!is_linear || parameter.is_consume));
 			if (is_linear)
 			{
 				const LinearState init_state =
@@ -8628,6 +8634,25 @@ namespace Rhenium
 		model.proof_checked                  = true;
 		model.proof_complete                 = false;
 		VerificationBuildResult verification = BuildVerificationIR(module, model);
+		for (const VerificationFunction& vfn: verification.module.functions)
+		{
+			if (vfn.is_global_initializer || vfn.blocks.empty())
+				continue;
+			const std::string fn_name(verification.module.String(vfn.name));
+			const auto        fit = model.functions.find(fn_name);
+			if (fit == model.functions.end())
+				continue;
+			const std::size_t n = std::min(
+				fit->second.parameters.size(),
+				std::min(vfn.out_param_fields_known.size(), vfn.out_param_written_masks.size())
+			);
+			for (std::size_t pi = 0; pi < n; ++pi)
+			{
+				fit->second.parameters[pi].out_fields_known = vfn.out_param_fields_known[pi];
+				fit->second.parameters[pi].out_written_field_mask =
+					vfn.out_param_written_masks[pi];
+			}
+		}
 		model.diagnostics.insert(
 			model.diagnostics.end(),
 			std::make_move_iterator(verification.diagnostics.begin()),

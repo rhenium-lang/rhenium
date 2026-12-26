@@ -2936,4 +2936,229 @@ requires n <= 100
 		ASSERT_FALSE(bad_else_oob.proof.complete);
 		EXPECT_TRUE(HasProofMessage(bad_else_oob.proof, "index is in bounds"));
 	}
+
+	TEST(RheniumVerificationProver, InfersTightConstantArrayTableBounds)
+	{
+		ProvedSource ok = Prove(R"rhn(
+const u8[19] kCodeLenOrder = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+const u8[6] kLenExtra = { 0, 1, 2, 3, 4, 5 };
+const u8[6] kDistExtra = { 0, 2, 5, 8, 11, 13 };
+const u32[7] kAdam7DX = { 8, 8, 4, 4, 2, 2, 1 };
+const i8[4] kSignedDelta = { -4, -1, 2, 3 };
+
+u8 lookup_order_without_guard(const u8[] lens, usize idx)
+requires lens.len == 19
+requires idx < 19
+{
+    // kCodeLenOrder[idx] is proved in 0..18 directly from the table initializer!
+    return lens[usize(kCodeLenOrder[idx])];
+}
+
+u32 sum_extra_bits(usize li, usize di)
+requires li < 6
+requires di < 6
+ensures result <= 18
+{
+    return u32(kLenExtra[li]) + u32(kDistExtra[di]);
+}
+
+u32 divide_by_adam7_dx(u32 w, usize p)
+requires w >= 1 && w <= 16384
+requires p < 7
+{
+    // kAdam7DX[p] is proved in 1..8 -> nonzero divisor without any runtime guard!
+    return (w - 1) / kAdam7DX[p] + 1;
+}
+
+i32 signed_table_offset(usize idx)
+requires idx < 4
+ensures result >= 6 && result <= 13
+{
+    return i32(kSignedDelta[idx]) + 10;
+}
+
+u32 local_const_table(usize idx)
+requires idx < 4
+ensures result >= 10 && result <= 40
+{
+    const u8[4] local_tbl = { 10, 20, 30, 40 };
+    return u32(local_tbl[idx]);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// Soundness: an out-of-range claim on a const table must still be rejected!
+		ProvedSource bad = Prove(R"rhn(
+const u8[4] kTbl = { 1, 2, 3, 20 };
+u8 bad_lookup(const u8[] arr, usize idx)
+requires arr.len == 19
+requires idx < 4
+{
+    return arr[usize(kTbl[idx])];
+}
+)rhn");
+		ASSERT_FALSE(bad.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad.proof, "index is in bounds"));
+	}
+
+	TEST(RheniumVerificationProver, ConvergesFastWithRpoWorklistOnMultiBranchDispatchLoop)
+	{
+		ProvedSource ok = Prove(R"rhn(
+usize dispatch_loop(const u8[] data, u32[] hist)
+requires data.len <= 1_000_000
+requires hist.len >= 10
+{
+    usize pos = 0;
+    usize acc = 0;
+    while (pos < data.len)
+    invariant pos <= data.len
+    decreases data.len - pos
+    {
+        const u8 b = data[pos];
+        if (b == 0) {
+            if (hist[0] < 1000) { hist[0] = hist[0] + 1; }
+            pos++;
+        } else if (b == 1) {
+            if (hist[1] < 1000) { hist[1] = hist[1] + 1; }
+            if (acc < 1_000_000) { acc += 1; }
+            pos++;
+        } else if (b == 2) {
+            if (hist[2] < 1000) { hist[2] = hist[2] + 1; }
+            pos++;
+        } else if (b == 3) {
+            if (hist[3] < 1000) { hist[3] = hist[3] + 1; }
+            pos++;
+        } else if (b == 4) {
+            if (hist[4] < 1000) { hist[4] = hist[4] + 1; }
+            pos++;
+        } else if (b == 5) {
+            if (hist[5] < 1000) { hist[5] = hist[5] + 1; }
+            pos++;
+        } else if (b == 6) {
+            if (hist[6] < 1000) { hist[6] = hist[6] + 1; }
+            pos++;
+        } else if (b == 7) {
+            if (hist[7] < 1000) { hist[7] = hist[7] + 1; }
+            pos++;
+        } else if (b == 8) {
+            if (hist[8] < 1000) { hist[8] = hist[8] + 1; }
+            pos++;
+        } else {
+            if (hist[9] < 1000) { hist[9] = hist[9] + 1; }
+            pos++;
+        }
+    }
+    return acc;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+		EXPECT_EQ(ok.proof.statistics.fixed_point_budget_exhaustions, 0u);
+	}
+
+	TEST(RheniumVerificationProver, PreservesUnmodifiedFieldsOfOutStructAcrossCalls)
+	{
+		ProvedSource ok = Prove(R"rhn(
+struct BitReader {
+    usize pos;
+    u64 buf;
+    u32 bits;
+    invariant bits <= 64;
+};
+
+void br_align_byte(out BitReader br)
+requires br.bits <= 64
+ensures br.bits <= 64
+{
+    const u32 drop = br.bits & 7;
+    if (drop > 0 && drop <= br.bits) {
+        br.buf >>= u64(drop);
+        br.bits -= drop;
+    }
+}
+
+void br_align_via_wrapper(out BitReader br)
+requires br.bits <= 64
+ensures br.bits <= 64
+{
+    br_align_byte(br);
+}
+
+u8 read_after_align(const u8[] src)
+requires src.len >= 1
+{
+    BitReader br = { .pos = 0, .buf = 0, .bits = 11 };
+    br_align_byte(br);
+    br_align_via_wrapper(br);
+    // `br.pos` was untouched by both helpers, so `br.pos < src.len` survives automatically!
+    return src[br.pos];
+}
+
+struct MiniMeta {
+    u32 width;
+    u32 height;
+    u8[16] palette;
+};
+
+void fill_first_three(const u8[] src, out MiniMeta m)
+requires src.len >= 3
+{
+    for (usize i = 0; i < 3; i++)
+    invariant i <= 3
+    decreases 3 - i
+    {
+        m.palette[i] = src[i];
+    }
+}
+
+u32 keep_dims_after_palette_write(const u8[] src)
+requires src.len >= 3
+ensures result == 96
+{
+    MiniMeta m;
+    m.width = 64;
+    m.height = 32;
+    fill_first_three(src, m);
+    // `width` and `height` were untouched while `palette` was written!
+    return m.width + m.height;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// Soundness: if the callee DOES modify `br.pos`, `br.pos < src.len` MUST fail!
+		ProvedSource bad = Prove(R"rhn(
+struct BitReader {
+    usize pos;
+    u64 buf;
+    u32 bits;
+};
+
+void bump_pos(out BitReader br) {
+    br.pos = 99;
+}
+
+u8 bad_read_after_bump(const u8[] src)
+requires src.len >= 1
+{
+    BitReader br = { .pos = 0, .buf = 0, .bits = 0 };
+    bump_pos(br);
+    return src[br.pos];
+}
+)rhn");
+		ASSERT_FALSE(bad.proof.complete);
+		EXPECT_TRUE(HasProofMessage(bad.proof, "index is in bounds"));
+	}
 }  // namespace

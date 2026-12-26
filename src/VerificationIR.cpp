@@ -25,6 +25,144 @@ namespace Rhenium
 			return id.IsValid() && id.value < size;
 		}
 
+		struct SignedMag
+		{
+			std::uint64_t mag = 0;
+			bool          neg = false;
+		};
+
+		bool SignedMagLess(SignedMag a, SignedMag b)
+		{
+			if (a.neg != b.neg)
+				return a.neg;
+			return a.neg ? (a.mag > b.mag) : (a.mag < b.mag);
+		}
+
+		struct ConstElementRange
+		{
+			bool          known   = false;
+			std::uint64_t min_mag = 0;
+			bool          min_neg = false;
+			std::uint64_t max_mag = 0;
+			bool          max_neg = false;
+		};
+
+		std::optional<SignedMag> EvaluateConstIntegerExpr(
+			const Expr*          expr,
+			const SemanticModel& model,
+			unsigned             depth = 0
+		)
+		{
+			if (!expr || depth > 16)
+				return std::nullopt;
+			if (const ExpressionInfo* info = model.Get(expr))
+			{
+				if (info->signed_constant.known)
+				{
+					const std::int64_t v = info->signed_constant.value;
+					if (v < 0)
+						return SignedMag{
+							static_cast<std::uint64_t>(-(v + 1)) + 1,
+							true
+						};
+					return SignedMag{static_cast<std::uint64_t>(v), false};
+				}
+				if (info->interval.known && info->interval.lower == info->interval.upper)
+					return SignedMag{info->interval.lower, false};
+			}
+			if (expr->kind == Expr::Kind::Integer)
+				return SignedMag{expr->integer_value, false};
+			if (expr->kind == Expr::Kind::Unary && expr->text == "-" && expr->first)
+			{
+				if (auto inner = EvaluateConstIntegerExpr(expr->first.get(), model, depth + 1))
+				{
+					if (inner->mag == 0)
+						return SignedMag{0, false};
+					return SignedMag{inner->mag, !inner->neg};
+				}
+			}
+			if (expr->kind == Expr::Kind::Unary && expr->text == "+" && expr->first)
+				return EvaluateConstIntegerExpr(expr->first.get(), model, depth + 1);
+			if (expr->kind == Expr::Kind::Call && expr->arguments.size() == 1)
+			{
+				const ExpressionInfo* info = model.Get(expr);
+				if (info && info->type.IsConcreteInteger())
+					return EvaluateConstIntegerExpr(expr->arguments[0].get(), model, depth + 1);
+			}
+			return std::nullopt;
+		}
+
+		ConstElementRange ComputeConstArrayElementRange(
+			const Type&          array_type,
+			const Expr*          initializer,
+			const SemanticModel& model
+		)
+		{
+			ConstElementRange out;
+			if (!initializer || array_type.kind != Type::Kind::Array || array_type.array_length == 0
+			    || !array_type.element || !array_type.element->IsConcreteInteger())
+				return out;
+			bool      have_any = false;
+			SignedMag lo{0, false};
+			SignedMag hi{0, false};
+			auto      include = [&](SignedMag v)
+			{
+				if (v.mag == 0)
+					v.neg = false;
+				if (!have_any)
+				{
+					lo       = v;
+					hi       = v;
+					have_any = true;
+				}
+				else
+				{
+					if (SignedMagLess(v, lo))
+						lo = v;
+					if (SignedMagLess(hi, v))
+						hi = v;
+				}
+			};
+			if (initializer->kind == Expr::Kind::CompoundLiteral)
+			{
+				if (initializer->initializers.empty())
+					return out;
+				for (const Expr::InitializerItem& item: initializer->initializers)
+				{
+					if (!item.field_name.empty() || !item.value)
+						return out;
+					auto val = EvaluateConstIntegerExpr(item.value.get(), model);
+					if (!val)
+						return out;
+					include(*val);
+				}
+				if (initializer->initializers.size() < array_type.array_length)
+					include(SignedMag{0, false});
+			}
+			else if (initializer->kind == Expr::Kind::ByteString)
+			{
+				DecodedByteLiteral decoded = DecodeByteLiteral(initializer->text);
+				if (!decoded.valid)
+					return out;
+				for (std::uint8_t b: decoded.bytes)
+					include(SignedMag{static_cast<std::uint64_t>(b), false});
+				if (decoded.bytes.size() < array_type.array_length)
+					include(SignedMag{0, false});
+			}
+			else
+			{
+				return out;
+			}
+			if (!have_any)
+				return out;
+			out.known   = true;
+			out.min_mag = lo.mag;
+			out.min_neg = lo.neg;
+			out.max_mag = hi.mag;
+			out.max_neg = hi.neg;
+			return out;
+		}
+
 		// Lowering maps are append-only and short-lived.  A flat open-addressed
 		// table keeps their storage contiguous and performs one allocation per
 		// growth instead of one allocation for every declaration, symbol, or label.
@@ -638,6 +776,425 @@ namespace Rhenium
 		class ModuleBuilder
 		{
 		public:
+			void RefineOutStructCallEffects(const SemanticModel& model)
+			{
+				VerificationModule& module = m_result.module;
+				const std::size_t   fn_count = module.functions.size();
+
+				struct ParamMeta
+				{
+					PlaceId       place;
+					RegionId      region;
+					bool          is_out        = false;
+					bool          is_out_struct = false;
+					std::uint32_t field_count   = 0;
+				};
+				struct FnMeta
+				{
+					bool                   defined = false;
+					std::vector<ParamMeta> params;
+					std::vector<bool>      exact;
+					std::vector<std::uint64_t> mask;
+				};
+
+				std::vector<FnMeta> metas(fn_count);
+
+				auto top_level_field_of = [](const VerificationFunction& fn,
+				                             PlaceId                     place,
+				                             PlaceId                     root_place) -> int
+				{
+					if (!place || !root_place || !InRange(place, fn.places.size()))
+						return -2;
+					if (place == root_place)
+						return -1;
+					PlaceId  cur   = place;
+					unsigned depth = 0;
+					while (cur && InRange(cur, fn.places.size()) && depth++ < 64)
+					{
+						const VerificationPlace& vp = fn.places[cur.value];
+						if (vp.parent == root_place)
+							return vp.field_index < 64 ? static_cast<int>(vp.field_index) : -1;
+						cur = vp.parent;
+					}
+					return -2;
+				};
+
+				auto operand_place = [](const VerificationFunction& fn, ValueId val) -> PlaceId
+				{
+					if (!val || !InRange(val, fn.values.size()))
+						return PlaceId::Invalid();
+					const InstructionId def_id = fn.values[val.value].definition;
+					if (!def_id || !InRange(def_id, fn.instructions.size()))
+						return PlaceId::Invalid();
+					const VerificationInstruction& def = fn.instructions[def_id.value];
+					if (def.place)
+						return def.place;
+					return PlaceId::Invalid();
+				};
+
+				// Step A: initialize per-function parameter metadata & initial masks.
+				for (std::size_t fi = 0; fi < fn_count; ++fi)
+				{
+					const VerificationFunction& fn = module.functions[fi];
+					FnMeta&                     fm = metas[fi];
+					fm.defined = !fn.blocks.empty() && !fn.is_extern && !fn.is_global_initializer;
+
+					const std::string fn_name(module.String(fn.name));
+					const auto        sym_it = model.functions.find(fn_name);
+
+					for (const VerificationSymbol& vs: fn.symbols)
+					{
+						if (vs.kind != VerificationSymbolKind::Parameter)
+							continue;
+						ParamMeta pm;
+						pm.place  = vs.place;
+						pm.region = InRange(vs.place, fn.places.size())
+						              ? fn.places[vs.place.value].region
+						              : RegionId::Invalid();
+						pm.is_out = vs.out;
+						if (vs.out && InRange(vs.type, module.types.size())
+						    && module.types[vs.type.value].kind == VerificationTypeKind::Struct)
+						{
+							pm.is_out_struct = true;
+							std::uint32_t max_fields = 0;
+							for (const VerificationPlace& vp: fn.places)
+								if (vp.parent == vs.place)
+									++max_fields;
+							pm.field_count = max_fields;
+						}
+						fm.params.push_back(pm);
+					}
+
+					// For imported functions without lowered bodies, pull param count/masks
+					// from `SemanticModel` (populated from `.rhi` interfaces).
+					if (fm.params.empty() && sym_it != model.functions.end())
+					{
+						for (const ParameterSymbol& ps: sym_it->second.parameters)
+						{
+							ParamMeta pm;
+							pm.is_out = ps.out;
+							pm.is_out_struct =
+								ps.out && ps.type.kind == Type::Kind::Struct;
+							fm.params.push_back(pm);
+						}
+					}
+
+					const std::size_t pcount = fm.params.size();
+					fm.exact.assign(pcount, false);
+					fm.mask.assign(pcount, ~std::uint64_t{0});
+
+					for (std::size_t pi = 0; pi < pcount; ++pi)
+					{
+						if (!fm.params[pi].is_out_struct)
+							continue;
+						if (fm.defined)
+						{
+							if (fm.params[pi].field_count <= 64)
+							{
+								fm.exact[pi] = true;
+								fm.mask[pi]  = 0;
+							}
+						}
+						else if (sym_it != model.functions.end()
+						         && pi < sym_it->second.parameters.size()
+						         && sym_it->second.parameters[pi].out_fields_known)
+						{
+							fm.exact[pi] = true;
+							fm.mask[pi]  = sym_it->second.parameters[pi].out_written_field_mask;
+						}
+					}
+				}
+
+				// Step B: fixed-point propagation of written top-level struct fields.
+				bool changed = true;
+				for (std::size_t iter = 0; iter < 64 && changed; ++iter)
+				{
+					changed = false;
+					for (std::size_t fi = 0; fi < fn_count; ++fi)
+					{
+						const VerificationFunction& fn = module.functions[fi];
+						FnMeta&                     fm = metas[fi];
+						if (!fm.defined)
+							continue;
+
+						bool any_out_struct = false;
+						for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+							if (fm.params[pi].is_out_struct && fm.exact[pi])
+								any_out_struct = true;
+						if (!any_out_struct)
+							continue;
+
+						auto mark_all = [&](std::size_t pi)
+						{
+							if (fm.exact[pi] || fm.mask[pi] != ~std::uint64_t{0})
+							{
+								fm.exact[pi] = false;
+								fm.mask[pi]  = ~std::uint64_t{0};
+								changed      = true;
+							}
+						};
+						auto mark_mask = [&](std::size_t pi, std::uint64_t bits)
+						{
+							if (fm.exact[pi] && (fm.mask[pi] | bits) != fm.mask[pi])
+							{
+								fm.mask[pi] |= bits;
+								changed = true;
+							}
+						};
+
+						for (const VerificationInstruction& inst: fn.instructions)
+						{
+							if (inst.operation == VerificationOperation::Store)
+							{
+								// Skip the entry-block Parameter->Store initialization.
+								if (inst.operand_count == 1
+								    && inst.first_operand < fn.operands.size())
+								{
+									const ValueId src_val = fn.operands[inst.first_operand];
+									if (src_val && InRange(src_val, fn.values.size()))
+									{
+										const InstructionId def_id =
+											fn.values[src_val.value].definition;
+										if (def_id && InRange(def_id, fn.instructions.size())
+										    && fn.instructions[def_id.value].operation
+										           == VerificationOperation::Parameter)
+											continue;
+									}
+								}
+								for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+								{
+									if (!fm.params[pi].is_out_struct || !fm.exact[pi])
+										continue;
+									const int f = top_level_field_of(
+										fn,
+										inst.place,
+										fm.params[pi].place
+									);
+									if (f == -1)
+										mark_all(pi);
+									else if (f >= 0)
+										mark_mask(pi, std::uint64_t{1} << f);
+								}
+							}
+							else if (inst.operation == VerificationOperation::RawPointer)
+							{
+								for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+								{
+									if (!fm.params[pi].is_out_struct || !fm.exact[pi])
+										continue;
+									if (top_level_field_of(fn, inst.place, fm.params[pi].place)
+									    != -2)
+										mark_all(pi);
+									for (std::uint32_t oi = 0; oi < inst.operand_count; ++oi)
+									{
+										const PlaceId op_p = operand_place(
+											fn,
+											fn.operands[inst.first_operand + oi]
+										);
+										if (top_level_field_of(fn, op_p, fm.params[pi].place) != -2)
+											mark_all(pi);
+									}
+								}
+							}
+							else if (inst.operation == VerificationOperation::Call)
+							{
+								const bool has_callee = InRange(inst.callee, fn_count);
+								// Identify caller `out` struct params forwarded wholesale as `out`
+								// arguments to `callee` so we use `callee`'s exact field mask
+								// instead of the conservative pre-refined WritePlace effects.
+								std::vector<bool> handled_by_exact_forward(fm.params.size(), false);
+								if (has_callee)
+								{
+									const FnMeta& cm = metas[inst.callee.value];
+									const std::size_t argc =
+										std::min<std::size_t>(inst.operand_count, cm.params.size());
+									for (std::size_t ci = 0; ci < argc; ++ci)
+									{
+										if (!cm.params[ci].is_out)
+											continue;
+										const PlaceId arg_p = operand_place(
+											fn,
+											fn.operands[inst.first_operand + ci]
+										);
+										if (!arg_p)
+											continue;
+										for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+										{
+											if (!fm.params[pi].is_out_struct || !fm.exact[pi])
+												continue;
+											const int f = top_level_field_of(
+												fn,
+												arg_p,
+												fm.params[pi].place
+											);
+											if (f == -1)
+											{
+												if (cm.params[ci].is_out_struct && cm.exact[ci])
+												{
+													mark_mask(pi, cm.mask[ci]);
+													handled_by_exact_forward[pi] = true;
+												}
+												else
+													mark_all(pi);
+											}
+											else if (f >= 0)
+											{
+												mark_mask(pi, std::uint64_t{1} << f);
+											}
+										}
+									}
+								}
+								for (std::uint32_t ei = inst.first_effect;
+								     ei < inst.first_effect + inst.effect_count;
+								     ++ei)
+								{
+									const VerificationEffect& ef = fn.effects[ei];
+									if (ef.kind == VerificationEffectKind::UnknownWrite)
+									{
+										for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+											if (fm.params[pi].is_out_struct && fm.exact[pi])
+												mark_all(pi);
+									}
+									else if (ef.kind == VerificationEffectKind::WritePlace)
+									{
+										for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+										{
+											if (!fm.params[pi].is_out_struct || !fm.exact[pi]
+											    || handled_by_exact_forward[pi])
+												continue;
+											const int f = top_level_field_of(
+												fn,
+												ef.place,
+												fm.params[pi].place
+											);
+											if (f == -1)
+												mark_all(pi);
+											else if (f >= 0)
+												mark_mask(pi, std::uint64_t{1} << f);
+										}
+									}
+									else if (ef.kind == VerificationEffectKind::WriteRegion)
+									{
+										for (std::size_t pi = 0; pi < fm.params.size(); ++pi)
+										{
+											if (!fm.params[pi].is_out_struct || !fm.exact[pi]
+											    || handled_by_exact_forward[pi])
+												continue;
+											const int f = top_level_field_of(
+												fn,
+												ef.place,
+												fm.params[pi].place
+											);
+											if (f >= 0)
+												mark_mask(pi, std::uint64_t{1} << f);
+											else if (ef.region == fm.params[pi].region)
+												mark_all(pi);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+
+				// Step C: persist converged masks on every `VerificationFunction`.
+				for (std::size_t fi = 0; fi < fn_count; ++fi)
+				{
+					module.functions[fi].out_param_fields_known  = metas[fi].exact;
+					module.functions[fi].out_param_written_masks = metas[fi].mask;
+				}
+
+				// Step D: refine `Call` `WritePlace` effects to keep only written fields.
+				for (std::size_t fi = 0; fi < fn_count; ++fi)
+				{
+					VerificationFunction& fn = module.functions[fi];
+					if (fn.blocks.empty())
+						continue;
+					for (VerificationInstruction& inst: fn.instructions)
+					{
+						if (inst.operation != VerificationOperation::Call
+						    || !InRange(inst.callee, fn_count) || inst.effect_count == 0)
+							continue;
+						const FnMeta& cm = metas[inst.callee.value];
+						struct ExactOutArg
+						{
+							PlaceId       root_place;
+							std::uint64_t written_mask          = 0;
+							bool          any_aggregate_written = false;
+						};
+						std::vector<ExactOutArg> exact_args;
+						const std::size_t        argc =
+							std::min<std::size_t>(inst.operand_count, cm.params.size());
+						for (std::size_t ci = 0; ci < argc; ++ci)
+						{
+							if (!cm.params[ci].is_out_struct || !cm.exact[ci])
+								continue;
+							const PlaceId arg_p = operand_place(
+								fn,
+								fn.operands[inst.first_operand + ci]
+							);
+							if (!arg_p)
+								continue;
+							bool agg_written = false;
+							for (const VerificationPlace& vp: fn.places)
+							{
+								if (vp.parent == arg_p && vp.field_index < 64
+								    && ((cm.mask[ci] & (std::uint64_t{1} << vp.field_index)) != 0)
+								    && vp.kind != VerificationPlaceKind::Scalar)
+								{
+									agg_written = true;
+									break;
+								}
+							}
+							exact_args.push_back(ExactOutArg{arg_p, cm.mask[ci], agg_written});
+						}
+						if (exact_args.empty())
+							continue;
+
+						std::vector<VerificationEffect> refined;
+						refined.reserve(inst.effect_count);
+						for (std::uint32_t ei = inst.first_effect;
+						     ei < inst.first_effect + inst.effect_count;
+						     ++ei)
+						{
+							VerificationEffect ef = fn.effects[ei];
+							if (ef.kind != VerificationEffectKind::WritePlace)
+							{
+								refined.push_back(ef);
+								continue;
+							}
+							bool matched_exact = false;
+							bool keep_effect   = true;
+							for (const ExactOutArg& ea: exact_args)
+							{
+								const int f = top_level_field_of(fn, ef.place, ea.root_place);
+								if (f == -2)
+									continue;
+								matched_exact = true;
+								if (f == -1)
+								{
+									if (ea.written_mask == 0)
+										keep_effect = false;
+									else if (!ea.any_aggregate_written)
+										ef.region = RegionId::Invalid();
+								}
+								else if ((ea.written_mask & (std::uint64_t{1} << f)) == 0)
+								{
+									keep_effect = false;
+								}
+								break;
+							}
+							if (!matched_exact || keep_effect)
+								refined.push_back(ef);
+						}
+						inst.first_effect = static_cast<std::uint32_t>(fn.effects.size());
+						inst.effect_count = static_cast<std::uint32_t>(refined.size());
+						for (const VerificationEffect& ef: refined)
+							fn.effects.push_back(ef);
+					}
+				}
+			}
+
 			VerificationBuildResult Build(const Module& ast_module, const SemanticModel& model)
 			{
 				m_model = &model;
@@ -820,6 +1377,7 @@ namespace Rhenium
 						).Build();
 					}
 				}
+				RefineOutStructCallEffects(model);
 				return std::move(m_result);
 			}
 
@@ -1513,9 +2071,33 @@ namespace Rhenium
 					region_kind = VerificationRegionKind::Global;
 				else if (kind == VerificationSymbolKind::Parameter)
 					region_kind = VerificationRegionKind::Parameter;
-				m_function.regions.push_back(
-					VerificationRegion{region_kind, symbol, RegionId::Invalid(), origin}
-				);
+				VerificationRegion region_record{region_kind, symbol, RegionId::Invalid(), origin};
+				if (kind == VerificationSymbolKind::Global && !is_mutable
+				    && type.kind == Type::Kind::Array && identity)
+				{
+					for (const auto& [gname, global]: m_model.globals)
+					{
+						if (global.symbol == identity && global.declaration
+						    && global.declaration->value)
+						{
+							const ConstElementRange range = ComputeConstArrayElementRange(
+								type,
+								global.declaration->value.get(),
+								m_model
+							);
+							if (range.known)
+							{
+								region_record.has_const_element_range = true;
+								region_record.const_element_min_mag   = range.min_mag;
+								region_record.const_element_min_neg   = range.min_neg;
+								region_record.const_element_max_mag   = range.max_mag;
+								region_record.const_element_max_neg   = range.max_neg;
+							}
+							break;
+						}
+					}
+				}
+				m_function.regions.push_back(region_record);
 			}
 			const PlaceId place = PlaceId::FromIndex(
 				static_cast<std::uint32_t>(m_function.places.size())
@@ -1867,13 +2449,17 @@ namespace Rhenium
 					OriginKind::Synthesized,
 					m_function_origin
 				);
+				const bool param_mutable =
+					parameter.out
+					|| (!(parameter.is_const && parameter.type.kind != Type::Kind::Pointer)
+					    && parameter.type.kind != Type::Kind::Slice);
 				const SymbolId symbol = EnsureSymbol(
 					parameter.symbol,
 					parameter.name,
 					parameter.type,
 					VerificationSymbolKind::Parameter,
 					origin,
-					parameter.out || parameter.type.kind != Type::Kind::Slice,
+					param_mutable,
 					parameter.noalias,
 					parameter.out
 				);
@@ -4354,6 +4940,28 @@ namespace Rhenium
 							!statement.is_const
 						);
 						const PlaceId place = m_function.symbols[symbol.value].place;
+						if (statement.is_const && type->second.kind == Type::Kind::Array
+						    && statement.expression && InRange(place, m_function.places.size()))
+						{
+							const RegionId arr_region = m_function.places[place.value].region;
+							if (InRange(arr_region, m_function.regions.size()))
+							{
+								const ConstElementRange range = ComputeConstArrayElementRange(
+									type->second,
+									statement.expression.get(),
+									m_model
+								);
+								if (range.known)
+								{
+									VerificationRegion& reg = m_function.regions[arr_region.value];
+									reg.has_const_element_range = true;
+									reg.const_element_min_mag   = range.min_mag;
+									reg.const_element_min_neg   = range.min_neg;
+									reg.const_element_max_mag   = range.max_mag;
+									reg.const_element_max_neg   = range.max_neg;
+								}
+							}
+						}
 						if (statement.array_extent)
 						{
 							const ValueId extent = LowerExpression(*statement.array_extent, origin);

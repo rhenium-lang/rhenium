@@ -118,12 +118,15 @@ namespace Rhenium
 
 	struct ParameterSymbol
 	{
-		std::string name;
-		Type        type;
-		const void* symbol     = nullptr;
-		bool        noalias    = false;
-		bool        out        = false;
-		bool        is_consume = false;
+		std::string   name;
+		Type          type;
+		const void*   symbol                 = nullptr;
+		bool          noalias                = false;
+		bool          out                    = false;
+		bool          is_consume             = false;
+		bool          is_const               = false;
+		bool          out_fields_known       = false;
+		std::uint64_t out_written_field_mask = ~std::uint64_t{0};
 	};
 
 	struct FunctionSymbol

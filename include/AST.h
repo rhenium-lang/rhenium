@@ -156,13 +156,15 @@ namespace Rhenium
 
 	struct Parameter
 	{
-		SourceSpan  span;
-		SourceSpan  name_span;
-		std::string name;
-		TypeSyntax  type;
-		bool        noalias    = false;
-		bool        out        = false;
-		bool        is_consume = false;
+		SourceSpan    span;
+		SourceSpan    name_span;
+		std::string   name;
+		TypeSyntax    type;
+		bool          noalias                = false;
+		bool          out                    = false;
+		bool          is_consume             = false;
+		bool          out_fields_known       = false;
+		std::uint64_t out_written_field_mask = ~std::uint64_t{0};
 	};
 
 	enum class ExportLinkage : std::uint8_t

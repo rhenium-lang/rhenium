@@ -412,11 +412,23 @@ namespace Rhenium
 			deps.reserve(loaded_interfaces.size());
 			for (const auto& iface: loaded_interfaces)
 				deps.push_back(InterfaceDependency{iface->module_name, iface->interface_hash});
+			FunctionOutFieldMaskMap out_field_masks;
+			for (const auto& [fn_name, fn_sym]: semantics.functions)
+			{
+				if (fn_sym.is_imported)
+					continue;
+				std::vector<std::pair<bool, std::uint64_t>> masks;
+				masks.reserve(fn_sym.parameters.size());
+				for (const ParameterSymbol& ps: fn_sym.parameters)
+					masks.emplace_back(ps.out_fields_known, ps.out_written_field_mask);
+				out_field_masks.emplace(fn_name, std::move(masks));
+			}
 			InterfaceEmitResult emitted = SerializeModuleInterface(
 				*parsed.module,
 				deps,
 				InterfaceMetadata{},
-				semantics.function_stack_bytes
+				semantics.function_stack_bytes,
+				out_field_masks
 			);
 			result.interface_hash       = emitted.interface_hash;
 			std::string write_err;

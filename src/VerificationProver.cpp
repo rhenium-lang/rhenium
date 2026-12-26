@@ -2838,6 +2838,7 @@ namespace Rhenium
 			{
 				bool                                             proved = false;
 				std::vector<std::pair<std::string, std::string>> counterexample;
+				std::optional<KernelFarkasCertificate>           proof;
 			};
 
 			SmtFallbackOutcome RunSmtFallback(
@@ -2881,7 +2882,8 @@ namespace Rhenium
 				bool                                             proved,
 				std::string                                      message,
 				std::string                                      detail         = {},
-				std::vector<std::pair<std::string, std::string>> counterexample = {}
+				std::vector<std::pair<std::string, std::string>> counterexample = {},
+				ProofWitness                                     witness        = {}
 			);
 
 			const VerificationModule&    m_module;
@@ -2891,6 +2893,9 @@ namespace Rhenium
 			ProofCache*                  m_proof_cache = nullptr;
 			std::unique_ptr<SmtBackend>  m_smt_backend;
 			VerificationProofResult      m_result;
+			FunctionId                   m_current_fn;
+			BlockId                      m_current_block;
+			InstructionId                m_current_inst;
 			std::vector<FunctionSummary> m_function_summaries;
 			std::vector<std::uint8_t>    m_function_summary_states;
 			mutable std::unordered_map<SpecEvalKey, std::optional<Int128>, SpecEvalKeyHash>
@@ -8555,7 +8560,7 @@ namespace Rhenium
 			const std::string    version   = m_smt_backend->Version();
 
 			SmtResult smt_res;
-			if (m_proof_cache)
+			if (m_proof_cache && !m_options.strict_kernel)
 			{
 				if (auto cached = m_proof_cache->Lookup(query, canonical.hash, version))
 				{
@@ -8576,6 +8581,7 @@ namespace Rhenium
 			{
 				++m_result.statistics.smt_proved;
 				out.proved = true;
+				out.proof  = std::move(smt_res.proof);
 				return out;
 			}
 			if (smt_res.verdict == SmtVerdict::Sat && !has_approximated_leaf
@@ -8724,32 +8730,49 @@ namespace Rhenium
 			bool                                             proved,
 			std::string                                      message,
 			std::string                                      detail,
-			std::vector<std::pair<std::string, std::string>> counterexample
+			std::vector<std::pair<std::string, std::string>> counterexample,
+			ProofWitness                                     witness
 		)
 		{
+			const SourceSpan span = Span(origin);
 			m_result.outcomes.push_back(
-				VerificationObligationOutcome{kind, Span(origin), proved}
+				VerificationObligationOutcome{kind, span, proved}
 			);
 			if (proved)
+			{
+				if (witness.kind == ProofWitnessKind::DomainStep && witness.rule_name.empty())
+					witness.rule_name = std::string("abstract_domain_")
+					                  + VerificationObligationKindName(kind);
+				m_result.certificate.obligations.push_back(
+					ObligationCertificate{
+						m_current_fn,
+						m_current_block,
+						m_current_inst,
+						kind,
+						span,
+						std::move(witness),
+					}
+				);
 				return;
+			}
 			++m_result.unresolved_count;
 			if (!counterexample.empty())
 			{
-				std::string witness = "counterexample: ";
+				std::string witness_str = "counterexample: ";
 				for (std::size_t i = 0; i < counterexample.size(); ++i)
 				{
 					if (i != 0)
-						witness += ", ";
-					witness += counterexample[i].first + " = " + counterexample[i].second;
+						witness_str += ", ";
+					witness_str += counterexample[i].first + " = " + counterexample[i].second;
 				}
 				if (!detail.empty())
 					detail += "\n";
-				detail += witness;
+				detail += witness_str;
 			}
 			Diagnostic diag{
 				DiagnosticSeverity::Error,
 				DiagnosticPhase::Prover,
-				Span(origin),
+				span,
 				std::move(message),
 				std::move(detail),
 				VerificationObligationKindName(kind),
@@ -12714,6 +12737,77 @@ namespace Rhenium
 					                           "bound with `requires` or a terminating `if`, or use `wrapping { "
 					                           "... }` for intentional modulo arithmetic; inferred operand ranges "
 					                           "are " + describe(left_iv) + " and " + describe(amount);
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else if (proved && type && HasCompactDomain(*type) && left_iv.known
+					         && amount.known)
+					{
+						// Check whether raw operand intervals alone suffice for kernel replay.
+						bool raw_fits = false;
+						if (instruction.operation == VerificationOperation::CheckedAdd)
+						{
+							const auto lo = Add128(left_iv.lower, amount.lower);
+							const auto hi = Add128(left_iv.upper, amount.upper);
+							raw_fits = lo && hi && FitsType(*lo, *type) && FitsType(*hi, *type);
+						}
+						else if (instruction.operation == VerificationOperation::CheckedSubtract)
+						{
+							const auto lo = Sub128(left_iv.lower, amount.upper);
+							const auto hi = Sub128(left_iv.upper, amount.lower);
+							raw_fits = lo && hi && FitsType(*lo, *type) && FitsType(*hi, *type);
+						}
+						else if (instruction.operation == VerificationOperation::CheckedMultiply)
+						{
+							const Int128 a[2] = {left_iv.lower, left_iv.upper};
+							const Int128 b[2] = {amount.lower, amount.upper};
+							raw_fits          = true;
+							for (int i = 0; i < 2 && raw_fits; ++i)
+								for (int j = 0; j < 2 && raw_fits; ++j)
+								{
+									const auto p = Mul128(a[i], b[j]);
+									if (!p || !FitsType(*p, *type))
+										raw_fits = false;
+								}
+						}
+						else if (instruction.operation == VerificationOperation::CheckedShiftLeft
+						         && amount.lower >= 0
+						         && amount.upper < static_cast<Int128>(type->bit_width)
+						         && amount.upper < 127)
+						{
+							const Int128 a[2] = {left_iv.lower, left_iv.upper};
+							const Int128 s[2] = {amount.lower, amount.upper};
+							raw_fits          = true;
+							for (int i = 0; i < 2 && raw_fits; ++i)
+								for (int j = 0; j < 2 && raw_fits; ++j)
+								{
+									const Int128 factor =
+										static_cast<Int128>(UInt128{1} << static_cast<unsigned>(s[j]));
+									const auto p = Mul128(a[i], factor);
+									if (!p || !FitsType(*p, *type))
+										raw_fits = false;
+								}
+						}
+						if (raw_fits)
+						{
+							pw.kind             = ProofWitnessKind::IntervalArithmetic;
+							pw.operation        = instruction.operation;
+							pw.lhs              = KernelInterval{left_iv.lower, left_iv.upper};
+							pw.rhs              = KernelInterval{amount.lower, amount.upper};
+							pw.has_rhs          = true;
+							pw.target_bit_width = type->bit_width;
+							pw.target_is_signed = type->is_signed;
+						}
+						else
+							pw.rule_name = "relational_arithmetic";
+					}
+					else
+					{
+						pw.rule_name = "relational_arithmetic";
+					}
 					Obligation(
 						VerificationObligationKind::ArithmeticFits,
 						instruction.origin,
@@ -12725,7 +12819,8 @@ namespace Rhenium
 							)
 							+ "` does not overflow",
 						detail,
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 				}
 			}
@@ -12769,6 +12864,24 @@ namespace Rhenium
                         );
 					}
 					proved = proved || smt_out.proved;
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else if (proved && type && HasCompactDomain(*type) && operand.known)
+					{
+						pw.kind             = ProofWitnessKind::IntervalArithmetic;
+						pw.operation        = VerificationOperation::CheckedNegate;
+						pw.lhs              = KernelInterval{operand.lower, operand.upper};
+						pw.target_bit_width = type->bit_width;
+						pw.target_is_signed = type->is_signed;
+					}
+					else
+					{
+						pw.rule_name = "negate_domain";
+					}
 					Obligation(
 						VerificationObligationKind::ArithmeticFits,
 						instruction.origin,
@@ -12776,7 +12889,8 @@ namespace Rhenium
 						"cannot establish that unary `-` does not overflow",
 						"unsigned negation requires zero and signed negation must exclude the minimum "
 						"value; use `wrapping { ... }` for intentional two's-complement negation",
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 				}
 			}
@@ -12804,6 +12918,23 @@ namespace Rhenium
 							}
 						);
 					nz_proved = nz_proved || nz_smt.proved;
+					ProofWitness pw;
+					if (nz_smt.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*nz_smt.proof);
+					}
+					else if (nz_proved)
+					{
+						const Interval div_iv = EvaluateTerm(divisor, facts);
+						if (div_iv.known && (div_iv.upper < 0 || div_iv.lower > 0))
+						{
+							pw.kind = ProofWitnessKind::IntervalArithmetic;
+							pw.lhs  = KernelInterval{div_iv.lower, div_iv.upper};
+						}
+						else
+							pw.rule_name = "nonzero_fact";
+					}
 					Obligation(
 						VerificationObligationKind::DivisorNonzero,
 						ValueOrigin(
@@ -12815,7 +12946,8 @@ namespace Rhenium
 							? "cannot establish that augmented-assignment divisor is nonzero"
 							: "cannot establish that divisor is nonzero",
 						{},
-						std::move(nz_smt.counterexample)
+						std::move(nz_smt.counterexample),
+						std::move(pw)
 					);
 				}
 				const VerificationType* type = Type(instruction.type);
@@ -12859,6 +12991,32 @@ namespace Rhenium
                         );
 					}
 					sdiv_proved = sdiv_proved || sdiv_smt.proved;
+					ProofWitness pw;
+					if (sdiv_smt.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*sdiv_smt.proof);
+					}
+					else if (sdiv_proved && HasCompactDomain(*type)
+					         && ((dividend_value.known
+					              && dividend_value.lower > TypeMinimum(*type))
+					             || (divisor_value.known
+					                 && (divisor_value.lower > -1 || divisor_value.upper < -1))))
+					{
+						const Interval decl = DeclaredInterval(*type);
+						const Interval a_iv = dividend_value.known ? dividend_value : decl;
+						const Interval b_iv = divisor_value.known ? divisor_value : decl;
+						pw.kind             = ProofWitnessKind::IntervalArithmetic;
+						pw.lhs              = KernelInterval{a_iv.lower, a_iv.upper};
+						pw.rhs              = KernelInterval{b_iv.lower, b_iv.upper};
+						pw.has_rhs          = true;
+						pw.target_bit_width = type->bit_width;
+						pw.target_is_signed = true;
+					}
+					else
+					{
+						pw.rule_name = "not_equal_const";
+					}
 					Obligation(
 						VerificationObligationKind::SignedDivisionFits,
 						instruction.origin,
@@ -12867,7 +13025,8 @@ namespace Rhenium
 							? "cannot establish that `/=` does not overflow"
 							: "cannot establish that signed division does not overflow",
 						"exclude the minimum-value divided by -1 case, or use `wrapping { ... }`",
-						std::move(sdiv_smt.counterexample)
+						std::move(sdiv_smt.counterexample),
+						std::move(pw)
 					);
 				}
 				if (instruction.result && type && !type->is_signed && IsKnownNonzero(divisor, facts))
@@ -12929,6 +13088,23 @@ namespace Rhenium
                         );
 					}
 					shift_proved = shift_proved || shift_smt.proved;
+					ProofWitness pw;
+					if (shift_smt.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*shift_smt.proof);
+					}
+					else if (left_type && amount.known && amount.lower >= 0
+					         && amount.upper < static_cast<Int128>(left_type->bit_width))
+					{
+						pw.kind             = ProofWitnessKind::IntervalArithmetic;
+						pw.lhs              = KernelInterval{amount.lower, amount.upper};
+						pw.target_bit_width = left_type->bit_width;
+					}
+					else
+					{
+						pw.rule_name = "shift_domain";
+					}
 					Obligation(
 						VerificationObligationKind::ShiftCountInRange,
 						ValueOrigin(
@@ -12941,7 +13117,8 @@ namespace Rhenium
 							  "target width"
 							: "cannot establish that shift count is below the left operand width",
 						{},
-						std::move(shift_smt.counterexample)
+						std::move(shift_smt.counterexample),
+						std::move(pw)
 					);
 				}
 			}
@@ -13016,6 +13193,34 @@ namespace Rhenium
                         );
 					}
 					proved = proved || conv_smt.proved;
+					ProofWitness pw;
+					if (conv_smt.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*conv_smt.proof);
+					}
+					else if (proved && source && target && HasCompactDomain(*target))
+					{
+						Interval src_iv = EvaluateTerm(source_term, facts);
+						if (!src_iv.known && source->kind == VerificationTypeKind::Bool)
+							src_iv = Interval{true, 0, 1};
+						else if (!src_iv.known && HasCompactDomain(*source))
+							src_iv = DeclaredInterval(*source);
+						if (src_iv.known && FitsType(src_iv.lower, *target)
+						    && FitsType(src_iv.upper, *target))
+						{
+							pw.kind             = ProofWitnessKind::IntervalArithmetic;
+							pw.lhs              = KernelInterval{src_iv.lower, src_iv.upper};
+							pw.target_bit_width = target->bit_width;
+							pw.target_is_signed = target->is_signed;
+						}
+						else
+							pw.rule_name = "type_widening";
+					}
+					else
+					{
+						pw.rule_name = "type_widening";
+					}
 					const std::string name = target && target->name
 					                         ? std::string(m_module.String(target->name))
 					                         : "destination type";
@@ -13026,7 +13231,8 @@ namespace Rhenium
 						"cannot establish that conversion to `" + name + "` preserves the value",
 						"ordinary conversions may not truncate or change signedness outside `wrapping "
 						"{ ... }`",
-						std::move(conv_smt.counterexample)
+						std::move(conv_smt.counterexample),
+						std::move(pw)
 					);
 				}
 				if (proved && instruction.result)
@@ -13053,27 +13259,48 @@ namespace Rhenium
 				const VerificationType* target = Type(instruction.type);
 				if (target && target->kind == VerificationTypeKind::Enum)
 				{
-					bool proved = source && source->kind == VerificationTypeKind::Enum
-					           && source->name == target->name;
-					Interval value = EvaluateTerm(source_term, facts);
+					const bool same_enum = source && source->kind == VerificationTypeKind::Enum
+					                    && source->name == target->name;
+					bool     proved = same_enum;
+					Interval value  = EvaluateTerm(source_term, facts);
+					std::vector<std::uint64_t> cases;
+					for (const VerificationEnum& enumeration: m_module.enums)
+					{
+						if (enumeration.type != instruction.type)
+							continue;
+						for (std::uint32_t index = enumeration.first_case;
+						     index < enumeration.first_case + enumeration.case_count;
+						     ++index)
+							cases.push_back(m_module.enum_case_values[index]);
+					}
 					if (!proved && value.known && value.lower == value.upper
 					    && (instruction.in_wrapping || FitsNonnegativeU64(value.lower)))
 					{
 						std::uint64_t candidate = static_cast<std::uint64_t>(value.lower);
 						if (instruction.in_wrapping && target->bit_width < 64)
 							candidate &= UnsignedMaximum(target->bit_width);
-						for (const VerificationEnum& enumeration: m_module.enums)
-						{
-							if (enumeration.type != instruction.type)
-								continue;
-							for (std::uint32_t index = enumeration.first_case;
-							     index < enumeration.first_case + enumeration.case_count;
-							     ++index)
-								proved = proved || m_module.enum_case_values[index] == candidate;
-						}
+						for (std::uint64_t cv: cases)
+							proved = proved || cv == candidate;
 					}
 					if (emit)
 					{
+						ProofWitness pw;
+						if (same_enum)
+						{
+							pw.kind           = ProofWitnessKind::ConstantEval;
+							pw.constant_holds = true;
+						}
+						else if (proved && value.known && !cases.empty())
+						{
+							pw.kind             = ProofWitnessKind::EnumMembership;
+							pw.enum_type        = instruction.type;
+							pw.enum_interval    = KernelInterval{value.lower, value.upper};
+							pw.enum_cases       = std::move(cases);
+							pw.target_bit_width = target->bit_width;
+							pw.enum_wrapping    = instruction.in_wrapping;
+						}
+						else
+							pw.rule_name = "enum_closed";
 						const std::string name = target->name
 						                           ? std::string(m_module.String(target->name))
 						                           : std::string("<enum>");
@@ -13083,7 +13310,9 @@ namespace Rhenium
 							proved,
 							"cannot establish that conversion to enum `" + name
 								+ "` produces a declared case",
-							"enum values are closed; prove one case value even inside `wrapping { ... }`"
+							"enum values are closed; prove one case value even inside `wrapping { ... }`",
+							{},
+							std::move(pw)
 						);
 					}
 				}
@@ -13131,14 +13360,37 @@ namespace Rhenium
 					detail = "float-to-integer target must be a 1..64-bit integer type";
 				}
 				if (emit)
+				{
+					ProofWitness pw;
+					if (proved && !fr.empty && fr.finite && fr.has_lower && fr.has_upper && target
+					    && target->kind == VerificationTypeKind::Integer && target->bit_width >= 1
+					    && target->bit_width <= 64)
+					{
+						pw.kind             = ProofWitnessKind::FloatInterval;
+						pw.float_lo         = fr.lower;
+						pw.float_hi         = fr.upper;
+						pw.float_is_finite  = true;
+						const VerificationType* src_ty = Type(source_term);
+						pw.float_bit_width  = src_ty && src_ty->bit_width ? src_ty->bit_width : 64;
+						pw.float_round_mode = KernelFloatRoundMode::Trunc;
+						pw.target_bit_width = target->bit_width;
+						pw.target_is_signed = target->is_signed;
+					}
+					else
+					{
+						pw.rule_name = "unreachable_float";
+					}
 					Obligation(
 						VerificationObligationKind::FloatToIntFits,
 						instruction.origin,
 						proved,
 						"cannot establish that float-to-integer conversion to `" + name
 							+ "` is finite and in range",
-						std::move(detail)
+						std::move(detail),
+						{},
+						std::move(pw)
 					);
+				}
 				if (proved && instruction.result && target && !fr.empty
 				    && fr.has_lower && fr.has_upper)
 				{
@@ -13210,9 +13462,46 @@ namespace Rhenium
 				{
 					bool               idx_proved = proved;
 					SmtFallbackOutcome idx_smt;
-					if (!idx_proved && sequence_type)
+					const Interval     len_iv_check =
+						sequence_type
+							? (sequence_type->kind == VerificationTypeKind::Array
+								   ? Interval::Exact(
+										 static_cast<Int128>(sequence_type->array_length)
+									 )
+								   : EvaluateLength(sequence, facts))
+							: Interval::Unknown();
+					const bool raw_idx_interval =
+						sequence_type && index_value.known && index_value.lower >= 0
+						&& len_iv_check.known && index_value.upper < len_iv_check.lower;
+					if ((!idx_proved || (m_options.strict_kernel && !raw_idx_interval))
+					    && sequence_type)
 						idx_smt = TrySmtBoundsFallback(sequence, index, *sequence_type, facts);
 					idx_proved = idx_proved || idx_smt.proved;
+					ProofWitness pw;
+					if (idx_smt.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*idx_smt.proof);
+					}
+					else if (idx_proved && sequence_type && index_value.known
+					         && index_value.lower >= 0)
+					{
+						const Interval len_iv =
+							sequence_type->kind == VerificationTypeKind::Array
+								? Interval::Exact(static_cast<Int128>(sequence_type->array_length))
+								: EvaluateLength(sequence, facts);
+						if (len_iv.known && index_value.upper < len_iv.lower)
+						{
+							pw.kind    = ProofWitnessKind::IntervalArithmetic;
+							pw.lhs     = KernelInterval{index_value.lower, index_value.upper};
+							pw.rhs     = KernelInterval{len_iv.lower, len_iv.upper};
+							pw.has_rhs = true;
+						}
+						else
+							pw.rule_name = "relational_bounds";
+					}
+					else
+						pw.rule_name = "relational_bounds";
 					Obligation(
 						VerificationObligationKind::IndexInBounds,
 						instruction.origin,
@@ -13220,7 +13509,8 @@ namespace Rhenium
 						"cannot establish that this index is in bounds",
 						"add a `requires` clause, a terminating branch, or a loop invariant that proves "
 						"the index is below `.len`",
-						std::move(idx_smt.counterexample)
+						std::move(idx_smt.counterexample),
+						std::move(pw)
 					);
 				}
 				if (instruction.result)
@@ -13380,10 +13670,50 @@ namespace Rhenium
 				{
 					bool               sub_proved = proved;
 					SmtFallbackOutcome sub_smt;
-					if (!sub_proved && sequence_type)
+					const Interval     sub_len_check =
+						sequence_type
+							? (sequence_type->kind == VerificationTypeKind::Array
+								   ? Interval::Exact(
+										 static_cast<Int128>(sequence_type->array_length)
+									 )
+								   : seq_len_iv)
+							: Interval::Unknown();
+					const bool raw_sub_interval =
+						sequence_type && start_iv.known && end_iv.known && sub_len_check.known
+						&& start_iv.lower >= 0 && start_iv.upper <= end_iv.lower
+						&& end_iv.upper <= sub_len_check.lower;
+					if ((!sub_proved || (m_options.strict_kernel && !raw_sub_interval))
+					    && sequence_type)
 						sub_smt =
 							TrySmtSubSliceFallback(sequence, start, end, *sequence_type, facts);
 					sub_proved = sub_proved || sub_smt.proved;
+					ProofWitness pw;
+					if (sub_smt.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*sub_smt.proof);
+					}
+					else if (sub_proved && sequence_type && start_iv.known && end_iv.known)
+					{
+						const Interval len_iv =
+							sequence_type->kind == VerificationTypeKind::Array
+								? Interval::Exact(static_cast<Int128>(sequence_type->array_length))
+								: seq_len_iv;
+						if (len_iv.known && start_iv.lower >= 0 && start_iv.upper <= end_iv.lower
+						    && end_iv.upper <= len_iv.lower)
+						{
+							pw.kind      = ProofWitnessKind::IntervalArithmetic;
+							pw.lhs       = KernelInterval{start_iv.lower, start_iv.upper};
+							pw.rhs       = KernelInterval{end_iv.lower, end_iv.upper};
+							pw.third     = KernelInterval{len_iv.lower, len_iv.upper};
+							pw.has_rhs   = true;
+							pw.has_third = true;
+						}
+						else
+							pw.rule_name = "relational_subslice";
+					}
+					else
+						pw.rule_name = "relational_subslice";
 					const char* detail =
 						!start_le_end
 							? "add a `requires` clause, branch, or invariant proving `start <= end`"
@@ -13394,7 +13724,8 @@ namespace Rhenium
 						sub_proved,
 						"cannot establish that this sub-slice range is in bounds",
 						detail,
-						std::move(sub_smt.counterexample)
+						std::move(sub_smt.counterexample),
+						std::move(pw)
 					);
 				}
 				if (instruction.result)
@@ -13609,6 +13940,17 @@ namespace Rhenium
 					    || static_cast<std::uint64_t>(allocation_extent.upper)
 					           <= std::numeric_limits<std::uint64_t>::max() / *element_size);
 				if (emit)
+				{
+					ProofWitness pw;
+					if (allocation_fits && allocation_extent.known && allocation_extent.lower >= 0
+					    && element_size)
+					{
+						pw.kind         = ProofWitnessKind::IntervalArithmetic;
+						pw.lhs          = KernelInterval{allocation_extent.lower, allocation_extent.upper};
+						pw.element_size = *element_size;
+					}
+					else
+						pw.rule_name = "allocation_size";
 					Obligation(
 						VerificationObligationKind::AutomaticAllocationFits,
 						ValueOrigin(
@@ -13617,8 +13959,11 @@ namespace Rhenium
 						),
 						allocation_fits,
 						"cannot establish that runtime array allocation size fits usize",
-						"bound the extent so extent * element storage size is at most usize.max"
+						"bound the extent so extent * element storage size is at most usize.max",
+						{},
+						std::move(pw)
 					);
+				}
 			}
 			if (instruction.operation == VerificationOperation::Store && instruction.region)
 			{
@@ -14519,13 +14864,18 @@ namespace Rhenium
 							"condition term is provably always false",
 							ImpossibleConditionDetail(condition, facts)
 						);
+					ProofWitness nonred_pw;
+					nonred_pw.kind           = ProofWitnessKind::ConstantEval;
+					nonred_pw.constant_holds = true;
 					Obligation(
 						VerificationObligationKind::NonredundantRequires,
 						instruction.origin,
 						!ProveCondition(condition, facts),
 						"redundant `requires` clause",
 						"this condition already follows from the parameter types and preceding "
-						"`requires` clauses"
+						"`requires` clauses",
+						{},
+						std::move(nonred_pw)
 					);
 				}
 				RefineTrue(condition, facts);
@@ -14538,20 +14888,29 @@ namespace Rhenium
 				{
 					bool               assert_proved = ProveCondition(condition, facts);
 					SmtFallbackOutcome smt_out;
-					if (!assert_proved)
+					if (!assert_proved || m_options.strict_kernel)
 						smt_out = TrySmtConditionFallback(
 							VerificationObligationKind::Assert,
 							condition,
 							facts
 						);
 					assert_proved = assert_proved || smt_out.proved;
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else
+						pw.rule_name = "assert_condition";
 					Obligation(
 						VerificationObligationKind::Assert,
 						instruction.origin,
 						assert_proved,
 						"cannot establish `assert` condition",
 						"add a `requires` clause, branch, or preceding `assert`/invariant",
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 				}
 				RefineTrue(condition, facts);
@@ -14564,13 +14923,21 @@ namespace Rhenium
 				{
 					bool               ensures_proved = ProveCondition(condition, facts);
 					SmtFallbackOutcome smt_out;
-					if (!ensures_proved)
+					if (!ensures_proved || m_options.strict_kernel)
 						smt_out = TrySmtConditionFallback(
 							VerificationObligationKind::EnsuresClause,
 							condition,
 							facts
 						);
 					ensures_proved = ensures_proved || smt_out.proved;
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else
+						pw.rule_name = "ensures_condition";
 					Obligation(
 						VerificationObligationKind::EnsuresClause,
 						instruction.origin,
@@ -14578,7 +14945,8 @@ namespace Rhenium
 						"cannot establish `ensures` postcondition on this return path",
 						"postcondition declared at line "
 							+ std::to_string(Span(instruction.origin).begin.line),
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 				}
 			}
@@ -14607,6 +14975,14 @@ namespace Rhenium
 								}
 							);
 						proved = proved || smt_out.proved;
+						ProofWitness pw;
+						if (smt_out.proof)
+						{
+							pw.kind   = ProofWitnessKind::FarkasTree;
+							pw.farkas = std::move(*smt_out.proof);
+						}
+						else
+							pw.rule_name = "termination_nonneg";
 						Obligation(
 							VerificationObligationKind::TerminationDecreases,
 							instruction.origin,
@@ -14614,7 +14990,8 @@ namespace Rhenium
 							"cannot establish that `decreases` measure is non-negative",
 							"use an unsigned measure or add a `requires` / `invariant` proving "
 							"measure >= 0",
-							std::move(smt_out.counterexample)
+							std::move(smt_out.counterexample),
+							std::move(pw)
 						);
 					}
 				}
@@ -14648,6 +15025,14 @@ namespace Rhenium
 								}
 							);
 						proved = proved || smt_out.proved;
+						ProofWitness pw;
+						if (smt_out.proof)
+						{
+							pw.kind   = ProofWitnessKind::FarkasTree;
+							pw.farkas = std::move(*smt_out.proof);
+						}
+						else
+							pw.rule_name = "termination_strict_decrease";
 						Obligation(
 							VerificationObligationKind::TerminationDecreases,
 							instruction.origin,
@@ -14655,7 +15040,8 @@ namespace Rhenium
 							"cannot establish that `decreases` measure strictly decreases",
 							"ensure the termination measure is >= 0 and strictly smaller on every "
 							"iteration or recursive call",
-							std::move(smt_out.counterexample)
+							std::move(smt_out.counterexample),
+							std::move(pw)
 						);
 					}
 				}
@@ -14679,20 +15065,29 @@ namespace Rhenium
 						message = "cannot establish loop invariant on `continue` edge";
 					bool               inv_proved = ProveCondition(condition, facts);
 					SmtFallbackOutcome smt_out;
-					if (!inv_proved)
+					if (!inv_proved || m_options.strict_kernel)
 						smt_out = TrySmtConditionFallback(
 							VerificationObligationKind::LoopInvariant,
 							condition,
 							facts
 						);
 					inv_proved = inv_proved || smt_out.proved;
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else
+						pw.rule_name = "loop_invariant_condition";
 					Obligation(
 						VerificationObligationKind::LoopInvariant,
 						instruction.origin,
 						inv_proved,
 						message,
 						{},
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 				}
 			}
@@ -14712,20 +15107,29 @@ namespace Rhenium
 						                   : std::string("<struct>");
 					bool               inv_proved = ProveCondition(condition, facts);
 					SmtFallbackOutcome smt_out;
-					if (!inv_proved)
+					if (!inv_proved || m_options.strict_kernel)
 						smt_out = TrySmtConditionFallback(
 							VerificationObligationKind::StructInvariant,
 							condition,
 							facts
 						);
 					inv_proved = inv_proved || smt_out.proved;
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else
+						pw.rule_name = "struct_invariant_condition";
 					Obligation(
 						VerificationObligationKind::StructInvariant,
 						instruction.origin,
 						inv_proved,
 						"cannot establish struct invariant for `" + struct_name + "`",
 						"struct invariant declared at line " + std::to_string(instruction.immediate),
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 				}
 				return;
@@ -14746,13 +15150,21 @@ namespace Rhenium
 						                   : std::string("<type>");
 					bool               ref_proved = ProveCondition(condition, facts);
 					SmtFallbackOutcome smt_out;
-					if (!ref_proved)
+					if (!ref_proved || m_options.strict_kernel)
 						smt_out = TrySmtConditionFallback(
 							VerificationObligationKind::RefinementHolds,
 							condition,
 							facts
 						);
 					ref_proved = ref_proved || smt_out.proved;
+					ProofWitness pw;
+					if (smt_out.proof)
+					{
+						pw.kind   = ProofWitnessKind::FarkasTree;
+						pw.farkas = std::move(*smt_out.proof);
+					}
+					else
+						pw.rule_name = "refinement_condition";
 					Obligation(
 						VerificationObligationKind::RefinementHolds,
 						instruction.origin,
@@ -14760,7 +15172,8 @@ namespace Rhenium
 						"cannot establish refinement predicate for `" + type_name + "`",
 						"refinement predicate declared at line "
 							+ std::to_string(instruction.immediate),
-						std::move(smt_out.counterexample)
+						std::move(smt_out.counterexample),
+						std::move(pw)
 					);
 					if (ref_proved)
 						RefineTrue(condition, facts);
@@ -14846,14 +15259,35 @@ namespace Rhenium
 			TransferResult result;
 			if (!InRange(block_id, function.blocks.size()))
 				return result;
+			const FunctionId    prev_fn    = m_current_fn;
+			const BlockId       prev_block = m_current_block;
+			const InstructionId prev_inst  = m_current_inst;
+			struct CurrentGuard
+			{
+				IRProver&     self;
+				FunctionId    fn;
+				BlockId       blk;
+				InstructionId inst;
+				~CurrentGuard()
+				{
+					self.m_current_fn    = fn;
+					self.m_current_block = blk;
+					self.m_current_inst  = inst;
+				}
+			} guard{*this, prev_fn, prev_block, prev_inst};
+			m_current_fn    = function.id;
+			m_current_block = block_id;
+
 			const VerificationBlock& block = function.blocks[block_id.value];
 			for (InstructionId instruction = block.first_instruction; instruction;
 			     instruction = function.instructions[instruction.value].next)
 			{
+				m_current_inst = instruction;
 				ProcessInstruction(function, function.instructions[instruction.value], facts, emit);
 				if (instruction == stop_after)
 					return result;
 			}
+			m_current_inst = InstructionId::Invalid();
 			const VerificationTerminator& terminator = block.terminator;
 			if (terminator.kind == VerificationTerminatorKind::Return
 			    || terminator.kind == VerificationTerminatorKind::Unreachable)
@@ -15304,11 +15738,137 @@ namespace Rhenium
 					return;
 				}
 				if (!inputs[block].facts)
+				{
+					// Record semantically unreachable instructions as dead-block domain steps
+					// so independent IR coverage verification accounts for them transparently.
+					const BlockId dead_bid = BlockId::FromIndex(static_cast<std::uint32_t>(block));
+					auto          record_dead =
+						[&](InstructionId iid, const VerificationInstruction& inst,
+					        VerificationObligationKind kind)
+					{
+						ProofWitness pw;
+						pw.kind      = ProofWitnessKind::DomainStep;
+						pw.rule_name = "unreachable_block";
+						m_result.certificate.obligations.push_back(
+							ObligationCertificate{
+								function.id,
+								dead_bid,
+								iid,
+								kind,
+								Span(inst.origin),
+								std::move(pw),
+							}
+						);
+					};
+					for (InstructionId iid = function.blocks[block].first_instruction; iid;
+					     iid = function.instructions[iid.value].next)
+					{
+						const VerificationInstruction& inst = function.instructions[iid.value];
+						switch (inst.operation)
+						{
+							case VerificationOperation::CheckedAdd:
+							case VerificationOperation::CheckedSubtract:
+							case VerificationOperation::CheckedMultiply:
+							case VerificationOperation::CheckedNegate:
+								record_dead(iid, inst, VerificationObligationKind::ArithmeticFits);
+								break;
+							case VerificationOperation::CheckedShiftLeft:
+								record_dead(iid, inst, VerificationObligationKind::ShiftCountInRange);
+								record_dead(iid, inst, VerificationObligationKind::ArithmeticFits);
+								break;
+							case VerificationOperation::WrappingShiftLeft:
+							case VerificationOperation::ShiftRight:
+								record_dead(iid, inst, VerificationObligationKind::ShiftCountInRange);
+								break;
+							case VerificationOperation::Divide:
+								record_dead(iid, inst, VerificationObligationKind::DivisorNonzero);
+								if (!inst.in_wrapping && Type(inst.type) && Type(inst.type)->is_signed)
+									record_dead(
+										iid,
+										inst,
+										VerificationObligationKind::SignedDivisionFits
+									);
+								break;
+							case VerificationOperation::Remainder:
+								record_dead(iid, inst, VerificationObligationKind::DivisorNonzero);
+								break;
+							case VerificationOperation::Convert:
+								if (const VerificationType* t = Type(inst.type))
+								{
+									if (!inst.in_wrapping && t->kind != VerificationTypeKind::Bool)
+										record_dead(
+											iid,
+											inst,
+											VerificationObligationKind::ConversionPreservesValue
+										);
+									if (t->kind == VerificationTypeKind::Enum)
+										record_dead(
+											iid,
+											inst,
+											VerificationObligationKind::ConversionProducesValidEnum
+										);
+								}
+								break;
+							case VerificationOperation::FloatToInt:
+								record_dead(iid, inst, VerificationObligationKind::FloatToIntFits);
+								break;
+							case VerificationOperation::Index:
+								if (!inst.in_unsafe)
+									record_dead(iid, inst, VerificationObligationKind::IndexInBounds);
+								break;
+							case VerificationOperation::SubSlice:
+								record_dead(iid, inst, VerificationObligationKind::SubSliceInBounds);
+								break;
+							case VerificationOperation::AllocateAutomatic:
+								record_dead(
+									iid,
+									inst,
+									VerificationObligationKind::AutomaticAllocationFits
+								);
+								break;
+							case VerificationOperation::Assert:
+								record_dead(iid, inst, VerificationObligationKind::Assert);
+								break;
+							case VerificationOperation::EnsuresCheck:
+								record_dead(iid, inst, VerificationObligationKind::EnsuresClause);
+								break;
+							case VerificationOperation::TerminationCheck:
+								record_dead(
+									iid,
+									inst,
+									VerificationObligationKind::TerminationDecreases
+								);
+								break;
+							case VerificationOperation::LoopInvariant:
+								if (inst.invariant_role != VerificationInvariantRole::Assume)
+									record_dead(iid, inst, VerificationObligationKind::LoopInvariant);
+								break;
+							case VerificationOperation::StructInvariant:
+								if (inst.invariant_role != VerificationInvariantRole::Assume)
+									record_dead(
+										iid,
+										inst,
+										VerificationObligationKind::StructInvariant
+									);
+								break;
+							case VerificationOperation::RefinementCheck:
+								if (inst.invariant_role != VerificationInvariantRole::Assume)
+									record_dead(
+										iid,
+										inst,
+										VerificationObligationKind::RefinementHolds
+									);
+								break;
+							default: break;
+						}
+					}
 					continue;
+				}
 				const BlockId     block_id        = BlockId::FromIndex(static_cast<std::uint32_t>(block));
 				const std::size_t prev_unresolved = m_result.unresolved_count;
 				const std::size_t prev_diags      = m_result.diagnostics.size();
 				const std::size_t prev_outcomes   = m_result.outcomes.size();
+				const std::size_t prev_certs      = m_result.certificate.obligations.size();
 				TransferBlock(function, block_id, *inputs[block].facts, true);
 				if (m_result.unresolved_count == prev_unresolved)
 					continue;
@@ -15355,24 +15915,48 @@ namespace Rhenium
 				const std::size_t saved_unresolved = m_result.unresolved_count;
 				const std::size_t saved_diags      = m_result.diagnostics.size();
 				const std::size_t saved_outcomes   = m_result.outcomes.size();
+				const std::size_t saved_certs      = m_result.certificate.obligations.size();
 				bool              all_edges_proved = true;
-				for (const Facts& edge_facts: incoming_edges)
+				std::vector<ObligationCertificate> first_edge_certs;
+				for (std::size_t edge_i = 0; edge_i < incoming_edges.size(); ++edge_i)
 				{
-					const std::size_t before = m_result.unresolved_count;
-					TransferBlock(function, block_id, edge_facts, true);
+					const std::size_t before       = m_result.unresolved_count;
+					const std::size_t before_certs = m_result.certificate.obligations.size();
+					TransferBlock(function, block_id, incoming_edges[edge_i], true);
 					if (m_result.unresolved_count != before)
 					{
 						all_edges_proved = false;
 						break;
 					}
+					if (edge_i == 0)
+					{
+						first_edge_certs.assign(
+							m_result.certificate.obligations.begin()
+								+ static_cast<std::ptrdiff_t>(before_certs),
+							m_result.certificate.obligations.end()
+						);
+						for (ObligationCertificate& c: first_edge_certs)
+						{
+							c.witness           = ProofWitness{};
+							c.witness.kind      = ProofWitnessKind::DomainStep;
+							c.witness.rule_name = "path_sensitive_merge";
+						}
+					}
 				}
 				m_result.diagnostics.resize(saved_diags);
 				m_result.outcomes.resize(saved_outcomes);
+				m_result.certificate.obligations.resize(saved_certs);
 				m_result.unresolved_count = saved_unresolved;
 				if (all_edges_proved)
 				{
 					m_result.diagnostics.resize(prev_diags);
 					m_result.unresolved_count = prev_unresolved;
+					m_result.certificate.obligations.resize(prev_certs);
+					m_result.certificate.obligations.insert(
+						m_result.certificate.obligations.end(),
+						std::make_move_iterator(first_edge_certs.begin()),
+						std::make_move_iterator(first_edge_certs.end())
+					);
 					for (std::size_t oi = prev_outcomes; oi < m_result.outcomes.size(); ++oi)
 						m_result.outcomes[oi].proved = true;
 				}
@@ -15870,37 +16454,35 @@ namespace Rhenium
 		return m_entries.size();
 	}
 
-	const char* VerificationObligationKindName(VerificationObligationKind kind)
+	namespace
 	{
-		switch (kind)
+		void FinalizeAndVerifyKernelCertificate(
+			const VerificationModule& module,
+			const ProofOptions&       options,
+			VerificationProofResult&  result
+		)
 		{
-			case VerificationObligationKind::ArithmeticFits: return "arithmetic_fits";
-			case VerificationObligationKind::DivisorNonzero: return "divisor_nonzero";
-			case VerificationObligationKind::SignedDivisionFits: return "signed_division_fits";
-			case VerificationObligationKind::ShiftCountInRange: return "shift_count_in_range";
-			case VerificationObligationKind::ConversionPreservesValue:
-				return "conversion_preserves_value";
-			case VerificationObligationKind::ConversionProducesValidEnum:
-				return "conversion_produces_valid_enum";
-			case VerificationObligationKind::FloatToIntFits: return "float_to_int_fits";
-			case VerificationObligationKind::IndexInBounds: return "index_in_bounds";
-			case VerificationObligationKind::SubSliceInBounds: return "sub_slice_in_bounds";
-			case VerificationObligationKind::RawPointerSafety: return "raw_pointer_safety";
-			case VerificationObligationKind::RequiresClause: return "requires_clause";
-			case VerificationObligationKind::EnsuresClause: return "ensures_clause";
-			case VerificationObligationKind::Assert: return "assert";
-			case VerificationObligationKind::TerminationDecreases: return "termination_decreases";
-			case VerificationObligationKind::LoopInvariant: return "loop_invariant";
-			case VerificationObligationKind::StructInvariant: return "struct_invariant";
-			case VerificationObligationKind::RefinementHolds: return "refinement_holds";
-			case VerificationObligationKind::PossibleCondition: return "possible_condition";
-			case VerificationObligationKind::NonredundantRequires: return "nonredundant_requires";
-			case VerificationObligationKind::AutomaticExtentFits: return "automatic_extent_fits";
-			case VerificationObligationKind::AutomaticAllocationFits:
-				return "automatic_allocation_fits";
+			result.certificate.format_version = 1;
+			result.certificate.ir_hash        = ComputeVerificationIRHash(module);
+			result.certificate.module_name    = std::string(module.String(module.name));
+			if (!result.complete)
+				return;
+			KernelVerifyOptions kopts;
+			kopts.strict_kernel     = options.strict_kernel;
+			kopts.check_ir_coverage = true;
+			result.kernel_result = VerifyProofCertificate(module, result.certificate, kopts);
+			if (!result.kernel_result.ok)
+			{
+				result.diagnostics.insert(
+					result.diagnostics.end(),
+					result.kernel_result.diagnostics.begin(),
+					result.kernel_result.diagnostics.end()
+				);
+				result.unresolved_count += result.kernel_result.diagnostics.size();
+				result.complete = false;
+			}
 		}
-		return "unknown";
-	}
+	}  // namespace
 
 	VerificationProofResult ProveVerificationIR(
 		const VerificationModule& module,
@@ -15959,6 +16541,7 @@ namespace Rhenium
 				VerificationProofResult single = IRProver(module, options, active_cache).Run();
 				if (persist_disk && local_cache.Dirty())
 					local_cache.SaveToFile(options.cache_path);
+				FinalizeAndVerifyKernelCertificate(module, options, single);
 				return single;
 			}
 		}
@@ -16005,6 +16588,7 @@ namespace Rhenium
 					res.unresolved_count          = cached->unresolved_count;
 					res.diagnostics               = std::move(cached->diagnostics);
 					res.outcomes                  = std::move(cached->outcomes);
+					res.certificate.obligations   = std::move(cached->certificates);
 					res.complete                  = res.unresolved_count == 0;
 					res.statistics.functions_cached = 1;
 				}
@@ -16066,6 +16650,7 @@ namespace Rhenium
 					entry.unresolved_count = slot_results[slot].unresolved_count;
 					entry.diagnostics      = slot_results[slot].diagnostics;
 					entry.outcomes         = slot_results[slot].outcomes;
+					entry.certificates     = slot_results[slot].certificate.obligations;
 					options.function_cache->Store(
 						std::string(module.String(fn.name)),
 						std::move(entry)
@@ -16104,6 +16689,11 @@ namespace Rhenium
 				std::make_move_iterator(slot.outcomes.begin()),
 				std::make_move_iterator(slot.outcomes.end())
 			);
+			merged.certificate.obligations.insert(
+				merged.certificate.obligations.end(),
+				std::make_move_iterator(slot.certificate.obligations.begin()),
+				std::make_move_iterator(slot.certificate.obligations.end())
+			);
 			merged.unresolved_count += slot.unresolved_count;
 			merged.supported = merged.supported && slot.supported;
 			merged.cancelled = merged.cancelled || slot.cancelled;
@@ -16139,6 +16729,7 @@ namespace Rhenium
 		if (persist_disk && local_cache.Dirty())
 			local_cache.SaveToFile(options.cache_path);
 		merged.complete = !merged.cancelled && merged.supported && merged.unresolved_count == 0;
+		FinalizeAndVerifyKernelCertificate(module, options, merged);
 		return merged;
 	}
 

@@ -32,6 +32,9 @@ namespace Rhenium
 				   << "      --emit-obj=PATH       Emit an object to PATH without linking\n"
 				   << "      --emit-interface      Emit a binary `.rhi` module interface\n"
 				   << "      --emit-interface=PATH Emit a binary `.rhi` module interface to PATH\n"
+				   << "      --emit-certificate    Emit a verifiable `.rhcert` proof certificate\n"
+				   << "      --emit-certificate=PATH Emit a `.rhcert` proof certificate to PATH\n"
+				   << "      --strict-kernel       Require 100% elementary kernel-verified witnesses\n"
 				   << "      --emit-header         Emit a C/C++ header beside the input\n"
 				   << "      --emit-header=PATH    Emit a C/C++ header to PATH\n"
 				   << "      --static-library      Build a static library (use -o to name it)\n"
@@ -102,6 +105,7 @@ namespace Rhenium
 		bool                     emit_object    = false;
 		bool                     emit_header    = false;
 		bool                     emit_interface = false;
+		bool                     emit_certificate = false;
 		bool                     library_mode    = false;
 		bool                     output_given    = false;
 		bool                     json_diagnostics = false;
@@ -320,6 +324,38 @@ namespace Rhenium
 				emit_interface         = true;
 				continue;
 			}
+			if (options_active && argument == "--emit-certificate")
+			{
+				if (emit_certificate)
+				{
+					standard_error << "rheniumc: --emit-certificate specified more than once\n";
+					return 2;
+				}
+				emit_certificate = true;
+				continue;
+			}
+			if (options_active && argument.compare(0, 19, "--emit-certificate=") == 0)
+			{
+				if (emit_certificate)
+				{
+					standard_error << "rheniumc: --emit-certificate specified more than once\n";
+					return 2;
+				}
+				const std::string path = argument.substr(19);
+				if (path.empty())
+				{
+					standard_error << "rheniumc: --emit-certificate requires a non-empty path\n";
+					return 2;
+				}
+				options.certificate_path = path;
+				emit_certificate         = true;
+				continue;
+			}
+			if (options_active && argument == "--strict-kernel")
+			{
+				options.proof_options.strict_kernel = true;
+				continue;
+			}
 			if (options_active && argument == "--emit-header")
 			{
 				if (emit_header)
@@ -518,6 +554,9 @@ namespace Rhenium
 		if (emit_interface && !options.interface_path)
 			options.interface_path =
 				input_path == "-" ? "module.rhi" : ReplaceExtension(input_path, ".rhi");
+		if (emit_certificate && !options.certificate_path)
+			options.certificate_path =
+				input_path == "-" ? "module.rhcert" : ReplaceExtension(input_path, ".rhcert");
 
 		options.input_name                = input_path == "-" ? "<stdin>" : input_path;
 		std::optional<std::string> source = ReadInput(input_path, standard_input);

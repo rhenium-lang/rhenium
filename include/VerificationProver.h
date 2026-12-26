@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProofCache.h"
+#include "ProofKernel.h"
 #include "SmtSolver.h"
 #include "Source.h"
 #include "VerificationIR.h"
@@ -16,31 +17,6 @@
 
 namespace Rhenium
 {
-	enum class VerificationObligationKind : std::uint8_t
-	{
-		ArithmeticFits,
-		DivisorNonzero,
-		SignedDivisionFits,
-		ShiftCountInRange,
-		ConversionPreservesValue,
-		ConversionProducesValidEnum,
-		FloatToIntFits,
-		IndexInBounds,
-		SubSliceInBounds,
-		RawPointerSafety,
-		RequiresClause,
-		EnsuresClause,
-		Assert,
-		TerminationDecreases,
-		LoopInvariant,
-		StructInvariant,
-		RefinementHolds,
-		PossibleCondition,
-		NonredundantRequires,
-		AutomaticExtentFits,
-		AutomaticAllocationFits,
-	};
-
 	struct VerificationObligationOutcome
 	{
 		VerificationObligationKind kind = VerificationObligationKind::ArithmeticFits;
@@ -55,6 +31,7 @@ namespace Rhenium
 		std::size_t                                unresolved_count = 0;
 		std::vector<Diagnostic>                    diagnostics;
 		std::vector<VerificationObligationOutcome> outcomes;
+		std::vector<ObligationCertificate>         certificates;
 	};
 
 	// Thread-safe per-function incremental proof cache keyed by function name and
@@ -107,6 +84,8 @@ namespace Rhenium
 
 		std::vector<Diagnostic>                     diagnostics;
 		std::vector<VerificationObligationOutcome> outcomes;
+		ProofCertificate                            certificate;
+		KernelVerifyResult                          kernel_result;
 		Statistics                                  statistics;
 		std::size_t                                 unresolved_count = 0;
 		bool                                        checked           = false;
@@ -118,15 +97,14 @@ namespace Rhenium
 	struct ProofOptions
 	{
 		// 0 = auto parallel (>= 4 functions), 1 = sequential, >1 = explicit thread count.
-		unsigned                  max_threads = 0;
+		unsigned                  max_threads   = 0;
 		SmtOptions                smt;
 		std::string               cache_path;
 		ProofCache*               shared_cache   = nullptr;
 		FunctionProofCache*       function_cache = nullptr;
 		const std::atomic<bool>*  cancel_flag    = nullptr;
+		bool                      strict_kernel  = false;
 	};
-
-	const char* VerificationObligationKindName(VerificationObligationKind kind);
 
 	// Proves the safety operations encoded in VerificationIR.  It has no AST
 	// access; every fact, control-flow edge, effect, and diagnostic location must

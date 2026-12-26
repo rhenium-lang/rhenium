@@ -546,12 +546,46 @@ namespace Rhenium
 
 		struct LinearProblem
 		{
-			std::uint32_t                    num_vars      = 0;
-			std::uint32_t                    num_orig_vars = 0;
-			std::vector<std::optional<BigInt>> lower;
-			std::vector<std::optional<BigInt>> upper;
-			std::vector<LinearConstraint>    constraints;
-			bool                             unsat_early = false;
+			static constexpr std::uint32_t kNoCid = std::numeric_limits<std::uint32_t>::max();
+
+			std::uint32_t                        num_vars      = 0;
+			std::uint32_t                        num_orig_vars = 0;
+			std::vector<std::optional<BigInt>>   lower;
+			std::vector<std::optional<BigInt>>   upper;
+			std::vector<std::uint32_t>           lower_cid;
+			std::vector<std::uint32_t>           upper_cid;
+			std::vector<LinearConstraint>        constraints;
+			std::vector<std::uint32_t>           row_cid;
+			std::vector<KernelLinearConstraint>  audit_constraints;
+			bool                                 unsat_early = false;
+			std::optional<KernelFarkasLeaf>      early_farkas;
+
+			static std::optional<KernelLinearConstraint> ToKernelConstraint(
+				const LinearConstraint& c
+			)
+			{
+				const auto rhs_128 = c.rhs.ToInt128();
+				if (!rhs_128)
+					return std::nullopt;
+				KernelLinearConstraint out;
+				out.rhs = *rhs_128;
+				out.terms.reserve(c.terms.size());
+				for (const auto& [v, coeff]: c.terms)
+				{
+					const auto c128 = coeff.ToInt128();
+					if (!c128)
+						return std::nullopt;
+					out.terms.emplace_back(v, *c128);
+				}
+				return out;
+			}
+
+			std::uint32_t RecordAudit(KernelLinearConstraint klc)
+			{
+				const std::uint32_t id = static_cast<std::uint32_t>(audit_constraints.size());
+				audit_constraints.push_back(std::move(klc));
+				return id;
+			}
 
 			std::uint32_t AddAuxVar(
 				std::optional<BigInt> lo = std::nullopt,
@@ -561,23 +595,59 @@ namespace Rhenium
 				const std::uint32_t id = num_vars++;
 				lower.push_back(std::move(lo));
 				upper.push_back(std::move(hi));
+				lower_cid.push_back(kNoCid);
+				upper_cid.push_back(kNoCid);
 				return id;
 			}
 
-			void TightenLower(std::uint32_t var, const BigInt& lo)
+			void TightenLower(std::uint32_t var, const BigInt& lo, std::uint32_t cid = kNoCid)
 			{
 				if (!lower[var] || BigInt::Cmp(lo, *lower[var]) > 0)
-					lower[var] = lo;
+				{
+					lower[var]     = lo;
+					lower_cid[var] = cid;
+				}
 				if (lower[var] && upper[var] && BigInt::Cmp(*lower[var], *upper[var]) > 0)
+				{
 					unsat_early = true;
+					if (!early_farkas && lower_cid[var] != kNoCid && upper_cid[var] != kNoCid)
+						early_farkas = KernelFarkasLeaf{
+							{{lower_cid[var], 1}, {upper_cid[var], 1}}
+						};
+				}
 			}
 
-			void TightenUpper(std::uint32_t var, const BigInt& hi)
+			void TightenUpper(std::uint32_t var, const BigInt& hi, std::uint32_t cid = kNoCid)
 			{
 				if (!upper[var] || BigInt::Cmp(hi, *upper[var]) < 0)
-					upper[var] = hi;
+				{
+					upper[var]     = hi;
+					upper_cid[var] = cid;
+				}
 				if (lower[var] && upper[var] && BigInt::Cmp(*lower[var], *upper[var]) > 0)
+				{
 					unsat_early = true;
+					if (!early_farkas && lower_cid[var] != kNoCid && upper_cid[var] != kNoCid)
+						early_farkas = KernelFarkasLeaf{
+							{{lower_cid[var], 1}, {upper_cid[var], 1}}
+						};
+				}
+			}
+
+			void PushIntUpper(std::uint32_t var, const BigInt& hi)
+			{
+				std::uint32_t cid = kNoCid;
+				if (const auto h128 = hi.ToInt128())
+					cid = RecordAudit(KernelLinearConstraint{{{var, 1}}, *h128});
+				TightenUpper(var, hi, cid);
+			}
+
+			void PushIntLower(std::uint32_t var, const BigInt& lo)
+			{
+				std::uint32_t cid = kNoCid;
+				if (const auto l128 = lo.ToInt128(); l128 && *l128 != kInt128Min)
+					cid = RecordAudit(KernelLinearConstraint{{{var, -1}}, -(*l128)});
+				TightenLower(var, lo, cid);
 			}
 
 			void AddLe(LinearConstraint c, bool& overflow)
@@ -598,35 +668,131 @@ namespace Rhenium
 						c.terms.emplace_back(v, std::move(coeff));
 				if (overflow)
 					return;
+
+				std::uint32_t cid = kNoCid;
+				if (auto klc = ToKernelConstraint(c))
+					cid = RecordAudit(std::move(*klc));
+
 				if (c.terms.empty())
 				{
 					if (c.rhs.IsNeg())
+					{
 						unsat_early = true;
+						if (!early_farkas && cid != kNoCid)
+							early_farkas = KernelFarkasLeaf{{{cid, 1}}};
+					}
 					return;
 				}
-				if (c.terms.size() == 1)
+				if (c.terms.size() == 1 && c.terms[0].second.Abs().IsOne())
 				{
-					const std::uint32_t v     = c.terms[0].first;
-					const BigInt&       coeff = c.terms[0].second;
-					BigRat              ratio;
-					ratio.num = c.rhs;
-					ratio.den = coeff;
-					ratio.Normalize();
-					if (!coeff.IsNeg())
-						TightenUpper(v, ratio.Floor(overflow));
+					const std::uint32_t v = c.terms[0].first;
+					if (!c.terms[0].second.IsNeg())
+						TightenUpper(v, c.rhs, cid);
 					else
-						TightenLower(v, ratio.Ceil(overflow));
+						TightenLower(v, c.rhs.Negated(), cid);
 					return;
 				}
 				constraints.push_back(std::move(c));
+				row_cid.push_back(cid);
 			}
 		};
 
 		struct SimplexResult
 		{
-			SmtVerdict          verdict = SmtVerdict::Unknown;
-			std::vector<BigRat> values;
+			SmtVerdict                      verdict = SmtVerdict::Unknown;
+			std::vector<BigRat>             values;
+			std::optional<KernelFarkasLeaf> farkas;
 		};
+
+		std::optional<KernelFarkasLeaf> ExtractSimplexFarkas(
+			const LinearProblem&             prob,
+			const std::vector<std::uint32_t>& nonbasic_var,
+			const std::vector<std::uint32_t>& basic_var,
+			const std::vector<BigRat>&       row,
+			std::size_t                      pivot_row,
+			bool                             violated_lower,
+			bool&                            overflow
+		)
+		{
+			const std::size_t n_nonbasic = prob.num_vars;
+			auto              lo_cid_of  = [&](std::uint32_t v) -> std::uint32_t
+			{
+				return v < n_nonbasic ? prob.lower_cid[v] : LinearProblem::kNoCid;
+			};
+			auto hi_cid_of = [&](std::uint32_t v) -> std::uint32_t
+			{
+				if (v < n_nonbasic)
+					return prob.upper_cid[v];
+				const std::size_t r = v - n_nonbasic;
+				return r < prob.row_cid.size() ? prob.row_cid[r] : LinearProblem::kNoCid;
+			};
+
+			std::vector<std::pair<std::uint32_t, BigRat>> weights;
+			const std::uint32_t                           bv = basic_var[pivot_row];
+			const std::uint32_t                           bv_cid =
+				violated_lower ? lo_cid_of(bv) : hi_cid_of(bv);
+			if (bv_cid == LinearProblem::kNoCid)
+				return std::nullopt;
+			weights.emplace_back(bv_cid, BigRat::FromInt128(1));
+
+			for (std::size_t j = 0; j < nonbasic_var.size(); ++j)
+			{
+				const BigRat& a = row[j];
+				if (a.IsZero())
+					continue;
+				const std::uint32_t nb  = nonbasic_var[j];
+				const bool          pos = !a.num.IsNeg();
+				const std::uint32_t cid =
+					violated_lower ? (pos ? hi_cid_of(nb) : lo_cid_of(nb))
+					               : (pos ? lo_cid_of(nb) : hi_cid_of(nb));
+				if (cid == LinearProblem::kNoCid)
+					return std::nullopt;
+				weights.emplace_back(cid, pos ? a : a.Negated());
+			}
+
+			// Compute LCM of all denominators to clear fractions to positive integers.
+			BigInt common_den = BigInt::One();
+			for (const auto& [cid, w]: weights)
+			{
+				(void)cid;
+				if (w.den.IsOne())
+					continue;
+				const BigInt g = BigInt::Gcd(common_den, w.den);
+				auto [q, rem]  = BigInt::DivModAbs(common_den, g);
+				(void)rem;
+				common_den = BigInt::Mul(q, w.den, overflow);
+				if (overflow)
+					return std::nullopt;
+			}
+
+			std::map<std::uint32_t, BigInt> combined;
+			for (const auto& [cid, w]: weights)
+			{
+				auto [scale, rem] = BigInt::DivModAbs(common_den, w.den);
+				(void)rem;
+				const BigInt scaled = BigInt::Mul(w.num, scale, overflow);
+				if (overflow || scaled.IsZero() || scaled.IsNeg())
+					return std::nullopt;
+				auto it = combined.find(cid);
+				if (it == combined.end())
+					combined.emplace(cid, scaled);
+				else
+					it->second = BigInt::Add(it->second, scaled, overflow);
+				if (overflow)
+					return std::nullopt;
+			}
+
+			KernelFarkasLeaf leaf;
+			leaf.multipliers.reserve(combined.size());
+			for (const auto& [cid, mult]: combined)
+			{
+				const auto m128 = mult.ToInt128();
+				if (!m128 || *m128 <= 0)
+					return std::nullopt;
+				leaf.multipliers.emplace_back(cid, *m128);
+			}
+			return leaf;
+		}
 
 		SimplexResult RunSimplex(
 			const LinearProblem& prob,
@@ -638,6 +804,7 @@ namespace Rhenium
 			if (prob.unsat_early)
 			{
 				res.verdict = SmtVerdict::Unsat;
+				res.farkas  = prob.early_farkas;
 				return res;
 			}
 			const std::size_t n_nonbasic = prob.num_vars;
@@ -658,6 +825,11 @@ namespace Rhenium
 				if (lo[j] && hi[j] && BigRat::Cmp(*lo[j], *hi[j], overflow) > 0)
 				{
 					res.verdict = overflow ? SmtVerdict::Unknown : SmtVerdict::Unsat;
+					if (res.verdict == SmtVerdict::Unsat && prob.lower_cid[j] != LinearProblem::kNoCid
+					    && prob.upper_cid[j] != LinearProblem::kNoCid)
+						res.farkas = KernelFarkasLeaf{
+							{{prob.lower_cid[j], 1}, {prob.upper_cid[j], 1}}
+						};
 					return res;
 				}
 			}
@@ -772,6 +944,16 @@ namespace Rhenium
 				if (pivot_col == n_nonbasic)
 				{
 					res.verdict = SmtVerdict::Unsat;
+					bool farkas_overflow = false;
+					res.farkas           = ExtractSimplexFarkas(
+                        prob,
+                        nonbasic_var,
+                        basic_var,
+                        tab[pivot_row],
+                        pivot_row,
+                        violated_lower,
+                        farkas_overflow
+                    );
 					return res;
 				}
 
@@ -850,14 +1032,16 @@ namespace Rhenium
 
 		struct IntSolution
 		{
-			SmtVerdict             verdict = SmtVerdict::Unknown;
-			std::vector<SmtInt128> orig_values;
+			SmtVerdict                   verdict = SmtVerdict::Unknown;
+			std::vector<SmtInt128>       orig_values;
+			std::optional<std::uint32_t> proof_node;
 		};
 
 		IntSolution SolveIntegerLinear(
-			const LinearProblem& prob,
-			std::uint64_t&       rlimit_remaining,
-			unsigned             depth
+			const LinearProblem&     prob,
+			std::uint64_t&           rlimit_remaining,
+			unsigned                 depth,
+			KernelFarkasCertificate* cert_out = nullptr
 		)
 		{
 			IntSolution out;
@@ -871,6 +1055,14 @@ namespace Rhenium
 			if (sr.verdict == SmtVerdict::Unsat)
 			{
 				out.verdict = SmtVerdict::Unsat;
+				if (cert_out && sr.farkas)
+				{
+					KernelProofNode node;
+					node.kind      = KernelProofNode::Kind::FarkasLeaf;
+					node.farkas    = std::move(*sr.farkas);
+					out.proof_node = static_cast<std::uint32_t>(cert_out->nodes.size());
+					cert_out->nodes.push_back(std::move(node));
+				}
 				return out;
 			}
 			// Check integrality of ALL variables (both original and integer auxiliary quotients).
@@ -915,19 +1107,37 @@ namespace Rhenium
 			}
 
 			LinearProblem left = prob;
-			left.TightenUpper(*frac_var, fl);
-			IntSolution left_res = SolveIntegerLinear(left, rlimit_remaining, depth + 1);
+			left.PushIntUpper(*frac_var, fl);
+			IntSolution left_res =
+				SolveIntegerLinear(left, rlimit_remaining, depth + 1, cert_out);
 			if (left_res.verdict == SmtVerdict::Sat)
 				return left_res;
 
 			LinearProblem right = prob;
-			right.TightenLower(*frac_var, cl);
-			IntSolution right_res = SolveIntegerLinear(right, rlimit_remaining, depth + 1);
+			right.PushIntLower(*frac_var, cl);
+			IntSolution right_res =
+				SolveIntegerLinear(right, rlimit_remaining, depth + 1, cert_out);
 			if (right_res.verdict == SmtVerdict::Sat)
 				return right_res;
 
 			if (left_res.verdict == SmtVerdict::Unsat && right_res.verdict == SmtVerdict::Unsat)
+			{
 				out.verdict = SmtVerdict::Unsat;
+				if (cert_out && left_res.proof_node && right_res.proof_node)
+				{
+					if (const auto fl128 = fl.ToInt128())
+					{
+						KernelProofNode node;
+						node.kind        = KernelProofNode::Kind::IntBoundSplit;
+						node.split_var   = *frac_var;
+						node.split_floor = *fl128;
+						node.left_child  = *left_res.proof_node;
+						node.right_child = *right_res.proof_node;
+						out.proof_node   = static_cast<std::uint32_t>(cert_out->nodes.size());
+						cert_out->nodes.push_back(std::move(node));
+					}
+				}
+			}
 			else
 				out.verdict = SmtVerdict::Unknown;
 			return out;
@@ -1672,17 +1882,26 @@ namespace Rhenium
 		}
 
 		IntSolution SolveBranchTree(
-			const SmtQuery& query,
-			BranchState     state,
-			std::uint64_t&  rlimit_remaining,
-			unsigned&       split_budget,
-			bool            goal_is_linear_complete
+			const SmtQuery&          query,
+			BranchState              state,
+			std::uint64_t&           rlimit_remaining,
+			unsigned&                split_budget,
+			bool                     goal_is_linear_complete,
+			KernelFarkasCertificate* cert_out = nullptr
 		)
 		{
 			IntSolution out;
 			if (state.lp.unsat_early)
 			{
 				out.verdict = state.has_unmodeled_goal ? SmtVerdict::Unknown : SmtVerdict::Unsat;
+				if (out.verdict == SmtVerdict::Unsat && cert_out && state.lp.early_farkas)
+				{
+					KernelProofNode node;
+					node.kind      = KernelProofNode::Kind::FarkasLeaf;
+					node.farkas    = *state.lp.early_farkas;
+					out.proof_node = static_cast<std::uint32_t>(cert_out->nodes.size());
+					cert_out->nodes.push_back(std::move(node));
+				}
 				return out;
 			}
 			if (!state.splits.empty())
@@ -1694,13 +1913,13 @@ namespace Rhenium
 				}
 				--split_budget;
 				--rlimit_remaining;
-				const PendingSplit sp = std::move(state.splits.back());
+				const PendingSplit sp     = std::move(state.splits.back());
 				state.splits.pop_back();
+				const std::size_t  base_n = state.lp.audit_constraints.size();
 
-				auto run_side = [&](bool first) -> IntSolution
+				auto prepare_side = [&](bool first, bool& overflow_out) -> BranchState
 				{
-					BranchState next     = state;
-					bool        overflow = false;
+					BranchState next = state;
 					if (sp.is_bool_expr)
 					{
 						AssertBoolExpr(
@@ -1709,40 +1928,81 @@ namespace Rhenium
 							first ? sp.lhs_neg : sp.rhs_neg,
 							false,
 							next,
-							overflow
+							overflow_out
 						);
 					}
 					else
 					{
 						const auto& list = first ? sp.branch_a : sp.branch_b;
 						for (const LinearConstraint& lc: list)
-							next.lp.AddLe(lc, overflow);
+							next.lp.AddLe(lc, overflow_out);
 					}
-					if (overflow)
-						return IntSolution{SmtVerdict::Unknown, {}};
-					return SolveBranchTree(
-						query,
-						std::move(next),
-						rlimit_remaining,
-						split_budget,
-						goal_is_linear_complete
-					);
+					return next;
 				};
 
-				IntSolution a = run_side(true);
+				bool        ov_a    = false;
+				bool        ov_b    = false;
+				BranchState state_a = prepare_side(true, ov_a);
+				BranchState state_b = prepare_side(false, ov_b);
+				if (ov_a || ov_b)
+					return IntSolution{SmtVerdict::Unknown, {}, std::nullopt};
+
+				std::optional<std::uint32_t> disj_idx;
+				if (cert_out && state_a.lp.audit_constraints.size() >= base_n
+				    && state_b.lp.audit_constraints.size() >= base_n)
+				{
+					std::vector<KernelLinearConstraint> da(
+						state_a.lp.audit_constraints.begin() + static_cast<std::ptrdiff_t>(base_n),
+						state_a.lp.audit_constraints.end()
+					);
+					std::vector<KernelLinearConstraint> db(
+						state_b.lp.audit_constraints.begin() + static_cast<std::ptrdiff_t>(base_n),
+						state_b.lp.audit_constraints.end()
+					);
+					disj_idx = static_cast<std::uint32_t>(cert_out->disjunctions.size());
+					cert_out->disjunctions.emplace_back(std::move(da), std::move(db));
+				}
+
+				IntSolution a = SolveBranchTree(
+					query,
+					std::move(state_a),
+					rlimit_remaining,
+					split_budget,
+					goal_is_linear_complete,
+					cert_out
+				);
 				if (a.verdict == SmtVerdict::Sat)
 					return a;
-				IntSolution b = run_side(false);
+				IntSolution b = SolveBranchTree(
+					query,
+					std::move(state_b),
+					rlimit_remaining,
+					split_budget,
+					goal_is_linear_complete,
+					cert_out
+				);
 				if (b.verdict == SmtVerdict::Sat)
 					return b;
 				if (a.verdict == SmtVerdict::Unsat && b.verdict == SmtVerdict::Unsat)
+				{
 					out.verdict = SmtVerdict::Unsat;
+					if (cert_out && disj_idx && a.proof_node && b.proof_node)
+					{
+						KernelProofNode node;
+						node.kind              = KernelProofNode::Kind::DisjunctionSplit;
+						node.disjunction_index = *disj_idx;
+						node.left_child        = *a.proof_node;
+						node.right_child       = *b.proof_node;
+						out.proof_node         = static_cast<std::uint32_t>(cert_out->nodes.size());
+						cert_out->nodes.push_back(std::move(node));
+					}
+				}
 				else
 					out.verdict = SmtVerdict::Unknown;
 				return out;
 			}
 
-			IntSolution leaf = SolveIntegerLinear(state.lp, rlimit_remaining, 0);
+			IntSolution leaf = SolveIntegerLinear(state.lp, rlimit_remaining, 0, cert_out);
 			if (leaf.verdict == SmtVerdict::Sat)
 			{
 				if (VerifyCounterexampleModel(query, leaf.orig_values))
@@ -1753,7 +2013,8 @@ namespace Rhenium
 			if (leaf.verdict == SmtVerdict::Unsat && !state.has_unmodeled_goal
 			    && goal_is_linear_complete)
 			{
-				out.verdict = SmtVerdict::Unsat;
+				out.verdict    = SmtVerdict::Unsat;
+				out.proof_node = leaf.proof_node;
 				return out;
 			}
 			out.verdict = SmtVerdict::Unknown;
@@ -1947,10 +2208,14 @@ namespace Rhenium
 				root.lp.num_orig_vars = root.lp.num_vars;
 				root.lp.lower.resize(root.lp.num_vars);
 				root.lp.upper.resize(root.lp.num_vars);
+				root.lp.lower_cid.assign(root.lp.num_vars, LinearProblem::kNoCid);
+				root.lp.upper_cid.assign(root.lp.num_vars, LinearProblem::kNoCid);
 				for (std::uint32_t i = 0; i < root.lp.num_vars; ++i)
 				{
-					root.lp.lower[i] = BigInt::FromInt128(VarMinValue(query.Vars()[i]));
-					root.lp.upper[i] = BigInt::FromInt128(VarMaxValue(query.Vars()[i]));
+					const SmtInt128 vmin = VarMinValue(query.Vars()[i]);
+					const SmtInt128 vmax = VarMaxValue(query.Vars()[i]);
+					root.lp.PushIntLower(i, BigInt::FromInt128(vmin));
+					root.lp.PushIntUpper(i, BigInt::FromInt128(vmax));
 				}
 
 				bool overflow = false;
@@ -1976,11 +2241,20 @@ namespace Rhenium
 				}
 
 				// Keep a snapshot of variable bounds after premise/goal tightening for fallbacks.
-				const LinearProblem tightened_bounds = root.lp;
+				const LinearProblem     tightened_bounds = root.lp;
+				KernelFarkasCertificate cert;
+				cert.vc_hash          = canonical.hash;
+				cert.base_constraints = root.lp.audit_constraints;
 
 				unsigned    split_budget = 64;
-				IntSolution sol =
-					SolveBranchTree(query, std::move(root), rlimit, split_budget, goal_linear);
+				IntSolution sol          = SolveBranchTree(
+                    query,
+                    std::move(root),
+                    rlimit,
+                    split_budget,
+                    goal_linear,
+                    &cert
+                );
 				if (sol.verdict == SmtVerdict::Sat)
 				{
 					PolishCounterexampleModel(query, sol.orig_values);
@@ -1993,6 +2267,11 @@ namespace Rhenium
 				{
 					res.verdict     = SmtVerdict::Unsat;
 					res.rlimit_used = start_rlimit - rlimit;
+					if (sol.proof_node)
+					{
+						cert.root = *sol.proof_node;
+						res.proof = std::move(cert);
+					}
 					return res;
 				}
 

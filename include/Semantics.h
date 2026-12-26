@@ -291,6 +291,8 @@ namespace Rhenium
 		std::unordered_map<const Expr*, std::string>    resolved_globals;
 		std::vector<std::shared_ptr<LoadedModuleInterface>> imported_modules;
 		std::vector<Diagnostic>                         diagnostics;
+		ProofCertificate                                proof_certificate;
+		KernelVerifyResult                              kernel_result;
 		bool                                            type_checked   = false;
 		bool                                            proof_checked  = false;
 		bool                                            proof_complete = false;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ProofKernel.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -118,12 +120,13 @@ namespace Rhenium
 
 	struct SmtResult
 	{
-		SmtVerdict                          verdict = SmtVerdict::Unknown;
-		std::vector<SmtCounterexampleEntry> model;
-		std::string                         solver_version;
-		std::uint64_t                       rlimit_used = 0;
-		std::uint64_t                       vc_hash     = 0;
-		bool                                cache_hit   = false;
+		SmtVerdict                              verdict = SmtVerdict::Unknown;
+		std::vector<SmtCounterexampleEntry>     model;
+		std::optional<KernelFarkasCertificate>  proof;
+		std::string                             solver_version;
+		std::uint64_t                           rlimit_used = 0;
+		std::uint64_t                           vc_hash     = 0;
+		bool                                    cache_hit   = false;
 	};
 
 	struct CanonicalSmtVC

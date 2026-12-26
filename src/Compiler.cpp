@@ -425,6 +425,18 @@ namespace Rhenium
 			else
 				result.interface_emitted = true;
 		}
+		if (!HasErrors(result.diagnostics) && options.certificate_path)
+		{
+			std::string write_err;
+			if (!WriteProofCertificateFile(
+					*options.certificate_path,
+					semantics.proof_certificate,
+					write_err
+				))
+				DriverError(result.diagnostics, write_err);
+			else
+				result.certificate_emitted = true;
+		}
 		if (HasErrors(result.diagnostics) || options.check_only)
 			return result;
 

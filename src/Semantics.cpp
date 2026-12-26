@@ -8613,6 +8613,8 @@ namespace Rhenium
 
 		VerificationProofResult verification_proof =
 			ProveVerificationIR(verification.module, options);
+		model.proof_certificate = std::move(verification_proof.certificate);
+		model.kernel_result     = std::move(verification_proof.kernel_result);
 		model.diagnostics.insert(
 			model.diagnostics.end(),
 			std::make_move_iterator(verification_proof.diagnostics.begin()),

@@ -5,9 +5,13 @@
 #include "Source.h"
 #include "VerificationIR.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Rhenium
@@ -42,11 +46,42 @@ namespace Rhenium
 		bool                       proved = false;
 	};
 
+	struct CachedFunctionProof
+	{
+		std::uint64_t                              fingerprint      = 0;
+		std::uint32_t                              origin_offset    = 0;
+		std::size_t                                unresolved_count = 0;
+		std::vector<Diagnostic>                    diagnostics;
+		std::vector<VerificationObligationOutcome> outcomes;
+	};
+
+	// Thread-safe per-function incremental proof cache keyed by function name and
+	// structural IR + opaque-contract fingerprint.
+	class FunctionProofCache
+	{
+	public:
+		std::optional<CachedFunctionProof> Lookup(
+			const std::string& name,
+			std::uint64_t      fingerprint,
+			std::uint32_t      origin_offset
+		) const;
+
+		void        Store(const std::string& name, CachedFunctionProof entry);
+		void        Clear();
+		std::size_t Size() const;
+
+	private:
+		mutable std::mutex                                   m_mutex;
+		std::unordered_map<std::string, CachedFunctionProof> m_entries;
+	};
+
 	struct VerificationProofResult
 	{
 		struct Statistics
 		{
 			std::size_t functions_analyzed                = 0;
+			std::size_t functions_cached                  = 0;
+			std::size_t functions_reproved                = 0;
 			std::size_t function_summaries_computed       = 0;
 			std::size_t guarded_summaries_computed        = 0;
 			std::size_t guarded_summary_cases             = 0;
@@ -75,15 +110,18 @@ namespace Rhenium
 		bool                                        checked           = false;
 		bool                                        complete          = false;
 		bool                                        supported         = true;
+		bool                                        cancelled         = false;
 	};
 
 	struct ProofOptions
 	{
 		// 0 = auto parallel (>= 4 functions), 1 = sequential, >1 = explicit thread count.
-		unsigned    max_threads = 0;
-		SmtOptions  smt;
-		std::string cache_path;
-		ProofCache* shared_cache = nullptr;
+		unsigned                  max_threads = 0;
+		SmtOptions                smt;
+		std::string               cache_path;
+		ProofCache*               shared_cache   = nullptr;
+		FunctionProofCache*       function_cache = nullptr;
+		const std::atomic<bool>*  cancel_flag    = nullptr;
 	};
 
 	const char* VerificationObligationKindName(VerificationObligationKind kind);

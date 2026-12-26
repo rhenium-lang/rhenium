@@ -6614,7 +6614,9 @@ namespace Rhenium
 		{
 			SmtFallbackOutcome out;
 			if (!m_smt_backend || m_options.smt.rlimit == 0 || m_building_summary
-			    || m_unfold_depth > 0 || m_forall_depth > 0)
+			    || m_unfold_depth > 0 || m_forall_depth > 0
+			    || (m_options.cancel_flag
+			        && m_options.cancel_flag->load(std::memory_order_relaxed)))
 				return out;
 
 			SmtQuery query;
@@ -14007,6 +14009,12 @@ namespace Rhenium
 		{
 			if (!function.entry)
 				return;
+			if (m_options.cancel_flag
+			    && m_options.cancel_flag->load(std::memory_order_relaxed))
+			{
+				m_result.cancelled = true;
+				return;
+			}
 			++m_result.statistics.functions_analyzed;
 			const bool owns_summary = InRange(function.id, m_function_summary_states.size())
 			                       && m_function_summary_states[function.id.value] == 0;
@@ -14023,6 +14031,12 @@ namespace Rhenium
 				return;
 			for (std::size_t block = 0; block < inputs.size(); ++block)
 			{
+				if (m_options.cancel_flag
+				    && m_options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					m_result.cancelled = true;
+					return;
+				}
 				if (!inputs[block].facts)
 					continue;
 				const BlockId     block_id        = BlockId::FromIndex(static_cast<std::uint32_t>(block));
@@ -14116,10 +14130,12 @@ namespace Rhenium
 			m_result.supported = true;
 			m_fact_storage.Reset();
 			AnalyzeFunction(m_module.functions[function_index], true);
-			m_result.statistics.terms_interned   = m_terms.Size();
-			m_result.statistics.peak_fact_chunks = m_fact_storage.PeakChunkCount();
-			m_result.statistics.fact_arena_pages = m_fact_storage.PageCount();
-			m_result.complete = m_result.supported && m_result.unresolved_count == 0;
+			m_result.statistics.functions_reproved = m_result.cancelled ? 0 : 1;
+			m_result.statistics.terms_interned     = m_terms.Size();
+			m_result.statistics.peak_fact_chunks   = m_fact_storage.PeakChunkCount();
+			m_result.statistics.fact_arena_pages   = m_fact_storage.PageCount();
+			m_result.complete =
+				!m_result.cancelled && m_result.supported && m_result.unresolved_count == 0;
 			return std::move(m_result);
 		}
 
@@ -14134,20 +14150,459 @@ namespace Rhenium
 			{
 				if (function.is_imported)
 					continue;
+				if (m_options.cancel_flag
+				    && m_options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					m_result.cancelled = true;
+					break;
+				}
 				// CFG facts never escape one top-level function analysis.  Reuse the
 				// arena pages between functions, while nested summary analysis shares
 				// the current lifetime safely.
 				m_fact_storage.Reset();
 				AnalyzeFunction(function, true);
+				if (m_result.cancelled)
+					break;
+				if (function.entry)
+					++m_result.statistics.functions_reproved;
 			}
 			m_result.statistics.terms_interned      = m_terms.Size();
 			m_result.statistics.peak_fact_chunks    = m_fact_storage.PeakChunkCount();
 			m_result.statistics.fact_arena_pages    = m_fact_storage.PageCount();
 			m_result.statistics.worker_threads_used = 1;
-			m_result.complete = m_result.supported && m_result.unresolved_count == 0;
+			m_result.complete =
+				!m_result.cancelled && m_result.supported && m_result.unresolved_count == 0;
 			return std::move(m_result);
 		}
+
+		struct FnvHasher
+		{
+			std::uint64_t state = 14695981039346656037ULL;
+
+			void Byte(std::uint8_t b)
+			{
+				state ^= b;
+				state *= 1099511628211ULL;
+			}
+			void U64(std::uint64_t v)
+			{
+				for (int shift = 0; shift < 64; shift += 8)
+					Byte(static_cast<std::uint8_t>((v >> shift) & 0xFFu));
+			}
+			void U32(std::uint32_t v) { U64(v); }
+			void Bool(bool v) { Byte(v ? 1 : 0); }
+			void Str(std::string_view s)
+			{
+				U64(s.size());
+				for (char c: s)
+					Byte(static_cast<std::uint8_t>(c));
+			}
+		};
+
+		void HashVerificationType(
+			FnvHasher&                h,
+			const VerificationModule& mod,
+			VerificationTypeId        id,
+			unsigned                  depth = 0
+		)
+		{
+			if (!InRange(id, mod.types.size()) || depth > 16)
+			{
+				h.Byte(0);
+				return;
+			}
+			h.Byte(1);
+			const VerificationType& t = mod.types[id.value];
+			h.Byte(static_cast<std::uint8_t>(t.kind));
+			h.Str(mod.String(t.name));
+			h.U64(t.array_length);
+			h.U64(t.byte_size);
+			h.U32(t.bit_width);
+			h.Bool(t.is_signed);
+			h.Bool(t.is_const);
+			HashVerificationType(h, mod, t.element, depth + 1);
+		}
+
+		// Hash a value expression DAG inside `fn` structurally (independent of
+		// raw ValueId/InstructionId/BlockId numbering or source spans).
+		void HashValueExpr(
+			FnvHasher&                  h,
+			const VerificationModule&   mod,
+			const VerificationFunction& fn,
+			ValueId                     val,
+			unsigned                    depth
+		)
+		{
+			if (!InRange(val, fn.values.size()) || depth > 24)
+			{
+				h.Byte(0);
+				return;
+			}
+			const InstructionId def_id = fn.values[val.value].definition;
+			if (!InRange(def_id, fn.instructions.size()))
+			{
+				h.Byte(1);
+				return;
+			}
+			h.Byte(2);
+			const VerificationInstruction& ins = fn.instructions[def_id.value];
+			h.Byte(static_cast<std::uint8_t>(ins.operation));
+			HashVerificationType(h, mod, ins.type);
+			h.U64(ins.immediate);
+			h.Bool(ins.in_wrapping);
+			h.Bool(ins.immediate_negative);
+			h.Str(mod.String(ins.member));
+			if (ins.callee && InRange(ins.callee, mod.functions.size()))
+				h.Str(mod.String(mod.functions[ins.callee.value].name));
+			if (ins.place && InRange(ins.place, fn.places.size()))
+			{
+				const VerificationPlace& p = fn.places[ins.place.value];
+				h.U32(p.field_index);
+				if (p.symbol && InRange(p.symbol, fn.symbols.size()))
+				{
+					h.Byte(static_cast<std::uint8_t>(fn.symbols[p.symbol.value].kind));
+					h.Str(mod.String(fn.symbols[p.symbol.value].name));
+				}
+			}
+			h.U32(ins.operand_count);
+			for (std::uint32_t i = 0; i < ins.operand_count; ++i)
+				if (ins.first_operand + i < fn.operands.size())
+					HashValueExpr(h, mod, fn, fn.operands[ins.first_operand + i], depth + 1);
+			if (ins.sub_block && InRange(ins.sub_block, fn.blocks.size()))
+			{
+				const VerificationBlock& sb = fn.blocks[ins.sub_block.value];
+				for (InstructionId sid = sb.first_instruction;
+				     sid && InRange(sid, fn.instructions.size());
+				     sid = fn.instructions[sid.value].next)
+				{
+					const VerificationInstruction& sins = fn.instructions[sid.value];
+					if (sins.operation == VerificationOperation::EnsuresClause
+					    && sins.operand_count == 1 && sins.first_operand < fn.operands.size())
+						HashValueExpr(h, mod, fn, fn.operands[sins.first_operand], depth + 1);
+				}
+			}
+		}
+
+		// Hash the full normalized IR of one function, omitting all source spans/OriginIds
+		// and resolving TypeIds/FunctionIds/StringIds by content so edits to other
+		// functions or line shifts do not alter the fingerprint.
+		void HashFunctionFullIR(
+			FnvHasher&                  h,
+			const VerificationModule&   mod,
+			const VerificationFunction& fn
+		)
+		{
+			h.Str(mod.String(fn.name));
+			HashVerificationType(h, mod, fn.return_type);
+			h.Bool(fn.is_extern);
+			h.Bool(fn.is_imported);
+			h.Bool(fn.is_export);
+			h.Bool(fn.is_spec);
+			h.Bool(fn.is_lemma);
+			h.Bool(fn.is_global_initializer);
+			h.Bool(fn.is_contract_pure);
+			h.Bool(fn.has_explicit_ensures);
+			h.Bool(fn.has_explicit_modifies);
+			h.U64(fn.modifies_mask);
+			h.U32(fn.entry.value);
+			h.U32(fn.ensures_block.value);
+
+			h.U64(fn.symbols.size());
+			for (const VerificationSymbol& s: fn.symbols)
+			{
+				h.Str(mod.String(s.name));
+				HashVerificationType(h, mod, s.type);
+				h.U32(s.place.value);
+				h.U32(s.snapshot_of.value);
+				h.Byte(static_cast<std::uint8_t>(s.kind));
+				h.Bool(s.is_mutable);
+				h.Bool(s.noalias);
+				h.Bool(s.out);
+			}
+			h.U64(fn.places.size());
+			for (const VerificationPlace& p: fn.places)
+			{
+				h.U32(p.symbol.value);
+				HashVerificationType(h, mod, p.type);
+				h.U32(p.region.value);
+				h.U32(p.parent.value);
+				h.U32(p.field_index);
+				h.Byte(static_cast<std::uint8_t>(p.kind));
+				h.Bool(p.is_mutable);
+			}
+			h.U64(fn.regions.size());
+			for (const VerificationRegion& r: fn.regions)
+			{
+				h.Byte(static_cast<std::uint8_t>(r.kind));
+				h.U32(r.root.value);
+				h.U32(r.parent.value);
+			}
+			h.U64(fn.blocks.size());
+			for (const VerificationBlock& b: fn.blocks)
+			{
+				h.Str(mod.String(b.name));
+				h.U32(b.first_instruction.value);
+				h.U32(b.last_instruction.value);
+				h.Byte(static_cast<std::uint8_t>(b.terminator.kind));
+				h.U32(b.terminator.value.value);
+				h.U32(b.terminator.first_edge);
+				h.U32(b.terminator.edge_count);
+				h.Bool(b.terminator.diagnose_impossible);
+			}
+			h.U64(fn.instructions.size());
+			for (const VerificationInstruction& ins: fn.instructions)
+			{
+				h.Byte(static_cast<std::uint8_t>(ins.operation));
+				h.U32(ins.block.value);
+				h.U32(ins.next.value);
+				h.U32(ins.result.value);
+				HashVerificationType(h, mod, ins.type);
+				h.U32(ins.place.value);
+				h.U32(ins.region.value);
+				if (ins.callee && InRange(ins.callee, mod.functions.size()))
+					h.Str(mod.String(mod.functions[ins.callee.value].name));
+				else
+					h.Byte(0);
+				h.U32(ins.sub_block.value);
+				h.Str(mod.String(ins.member));
+				h.U32(ins.first_operand);
+				h.U32(ins.operand_count);
+				h.U32(ins.first_phi_input);
+				h.U32(ins.phi_input_count);
+				h.U32(ins.first_effect);
+				h.U32(ins.effect_count);
+				h.U64(ins.immediate);
+				h.Byte(static_cast<std::uint8_t>(ins.invariant_role));
+				h.Bool(ins.in_wrapping);
+				h.Bool(ins.is_augmented_assignment);
+				h.Bool(ins.immediate_negative);
+			}
+			h.U64(fn.operands.size());
+			for (ValueId v: fn.operands)
+				h.U32(v.value);
+			h.U64(fn.phi_inputs.size());
+			for (const VerificationPhiInput& phi: fn.phi_inputs)
+			{
+				h.U32(phi.predecessor.value);
+				h.U32(phi.value.value);
+			}
+			h.U64(fn.effects.size());
+			for (const VerificationEffect& e: fn.effects)
+			{
+				h.Byte(static_cast<std::uint8_t>(e.kind));
+				h.U32(e.place.value);
+				h.U32(e.region.value);
+			}
+			h.U64(fn.edges.size());
+			for (const VerificationEdge& e: fn.edges)
+			{
+				h.U32(e.from.value);
+				h.U32(e.to.value);
+				h.U32(e.condition.value);
+				h.Byte(static_cast<std::uint8_t>(e.kind));
+				h.U64(e.case_lower);
+				h.U64(e.case_upper);
+				h.Bool(e.case_lower_negative);
+				h.Bool(e.case_upper_negative);
+			}
+		}
+
+		// Hash ONLY the public contract boundary of `callee` (signature, parameter
+		// qualifiers, `modifies_mask`, `requires` Assume expressions, and `ensures`
+		// expressions) so editing an `ensures`-annotated callee's body without changing
+		// its contract does NOT invalidate callers!
+		void HashFunctionContract(
+			FnvHasher&                  h,
+			const VerificationModule&   mod,
+			const VerificationFunction& fn
+		)
+		{
+			h.Str(mod.String(fn.name));
+			HashVerificationType(h, mod, fn.return_type);
+			h.Bool(fn.is_extern);
+			h.Bool(fn.is_imported);
+			h.Bool(fn.is_spec);
+			h.Bool(fn.is_lemma);
+			h.Bool(fn.is_contract_pure);
+			h.Bool(fn.has_explicit_ensures);
+			h.Bool(fn.has_explicit_modifies);
+			h.U64(fn.modifies_mask);
+			for (const VerificationSymbol& s: fn.symbols)
+			{
+				if (s.kind != VerificationSymbolKind::Parameter)
+					continue;
+				h.Str(mod.String(s.name));
+				HashVerificationType(h, mod, s.type);
+				h.Bool(s.is_mutable);
+				h.Bool(s.noalias);
+				h.Bool(s.out);
+			}
+			for (const VerificationInstruction& ins: fn.instructions)
+			{
+				if (ins.operation == VerificationOperation::Assume && ins.operand_count == 1
+				    && ins.first_operand < fn.operands.size())
+				{
+					h.Byte(0xA1);
+					HashValueExpr(h, mod, fn, fn.operands[ins.first_operand], 0);
+				}
+			}
+			if (fn.has_explicit_ensures && InRange(fn.ensures_block, fn.blocks.size()))
+			{
+				const VerificationBlock& eb = fn.blocks[fn.ensures_block.value];
+				for (InstructionId iid = eb.first_instruction;
+				     iid && InRange(iid, fn.instructions.size());
+				     iid = fn.instructions[iid.value].next)
+				{
+					const VerificationInstruction& ins = fn.instructions[iid.value];
+					if (ins.operation == VerificationOperation::EnsuresClause
+					    && ins.operand_count == 1 && ins.first_operand < fn.operands.size())
+					{
+						h.Byte(0xE1);
+						HashValueExpr(h, mod, fn, fn.operands[ins.first_operand], 0);
+					}
+				}
+			}
+		}
+
+		std::uint64_t HashGlobalContext(
+			const VerificationModule& mod,
+			const std::string&        solver_version,
+			std::uint64_t             rlimit
+		)
+		{
+			FnvHasher h;
+			h.Str("rhenium-fn-fp-v1");
+			h.Str(solver_version);
+			h.U64(rlimit);
+
+			std::vector<std::size_t> enum_order(mod.enums.size());
+			std::iota(enum_order.begin(), enum_order.end(), 0);
+			std::sort(
+				enum_order.begin(),
+				enum_order.end(),
+				[&](std::size_t a, std::size_t b)
+				{ return mod.String(mod.enums[a].name) < mod.String(mod.enums[b].name); }
+			);
+			h.U64(enum_order.size());
+			for (std::size_t ei: enum_order)
+			{
+				const VerificationEnum& e = mod.enums[ei];
+				h.Str(mod.String(e.name));
+				HashVerificationType(h, mod, e.type);
+				h.U32(e.case_count);
+				for (std::uint32_t k = 0; k < e.case_count; ++k)
+					if (e.first_case + k < mod.enum_case_values.size())
+						h.U64(mod.enum_case_values[e.first_case + k]);
+			}
+
+			// Global initializers and pure `spec` functions can influence any function.
+			std::vector<std::size_t> shared_fns;
+			for (std::size_t i = 0; i < mod.functions.size(); ++i)
+				if (mod.functions[i].is_global_initializer || mod.functions[i].is_spec)
+					shared_fns.push_back(i);
+			std::sort(
+				shared_fns.begin(),
+				shared_fns.end(),
+				[&](std::size_t a, std::size_t b)
+				{ return mod.String(mod.functions[a].name) < mod.String(mod.functions[b].name); }
+			);
+			h.U64(shared_fns.size());
+			for (std::size_t fi: shared_fns)
+				HashFunctionFullIR(h, mod, mod.functions[fi]);
+			return h.state;
+		}
+
+		std::uint64_t ComputeFunctionProofFingerprint(
+			const VerificationModule& mod,
+			std::size_t               fn_index,
+			std::uint64_t             global_context_hash
+		)
+		{
+			FnvHasher h;
+			h.U64(global_context_hash);
+			HashFunctionFullIR(h, mod, mod.functions[fn_index]);
+
+			// Collect transitive callees so contract/summary changes invalidate callers
+			// while edits to unrelated functions leave this fingerprint identical.
+			std::vector<bool>        visited(mod.functions.size(), false);
+			std::vector<std::size_t> queue;
+			std::vector<std::size_t> callees;
+			visited[fn_index] = true;
+			queue.push_back(fn_index);
+			while (!queue.empty())
+			{
+				const std::size_t cur = queue.back();
+				queue.pop_back();
+				for (const VerificationInstruction& ins: mod.functions[cur].instructions)
+				{
+					if (!ins.callee || !InRange(ins.callee, mod.functions.size()))
+						continue;
+					const std::size_t cid = ins.callee.value;
+					if (visited[cid])
+						continue;
+					visited[cid] = true;
+					callees.push_back(cid);
+					// Only traverse through callees without an explicit opaque `ensures`
+					// boundary (their inferred summaries may depend on their own callees).
+					if (!mod.functions[cid].has_explicit_ensures && !mod.functions[cid].is_extern
+					    && !mod.functions[cid].is_imported)
+						queue.push_back(cid);
+				}
+			}
+			std::sort(
+				callees.begin(),
+				callees.end(),
+				[&](std::size_t a, std::size_t b)
+				{ return mod.String(mod.functions[a].name) < mod.String(mod.functions[b].name); }
+			);
+			h.U64(callees.size());
+			for (std::size_t cid: callees)
+			{
+				const VerificationFunction& callee = mod.functions[cid];
+				HashFunctionContract(h, mod, callee);
+				if (!callee.has_explicit_ensures && !callee.is_extern && !callee.is_imported
+				    && callee.entry)
+					HashFunctionFullIR(h, mod, callee);
+			}
+			return h.state;
+		}
 	}  // namespace
+
+	std::optional<CachedFunctionProof> FunctionProofCache::Lookup(
+		const std::string& name,
+		std::uint64_t      fingerprint,
+		std::uint32_t      origin_offset
+	) const
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		const auto                  it = m_entries.find(name);
+		if (it == m_entries.end() || it->second.fingerprint != fingerprint)
+			return std::nullopt;
+		// Clean functions have zero diagnostics so shifting line numbers above them
+		// never invalidates the cached result; failing functions re-prove when moved
+		// so embedded line-number notes remain exact.
+		if (!it->second.diagnostics.empty() && it->second.origin_offset != origin_offset)
+			return std::nullopt;
+		return it->second;
+	}
+
+	void FunctionProofCache::Store(const std::string& name, CachedFunctionProof entry)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_entries[name] = std::move(entry);
+	}
+
+	void FunctionProofCache::Clear()
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_entries.clear();
+	}
+
+	std::size_t FunctionProofCache::Size() const
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		return m_entries.size();
+	}
 
 	const char* VerificationObligationKindName(VerificationObligationKind kind)
 	{
@@ -14216,54 +14671,158 @@ namespace Rhenium
 			if (!module.functions[idx].is_imported && module.functions[idx].entry)
 				work.push_back(idx);
 
+		// Fast path without per-function incremental cache when running sequentially.
+		if (!options.function_cache)
+		{
+			std::size_t worker_count = 1;
+			if (work.size() >= 4 && options.max_threads != 1)
+			{
+				if (options.max_threads > 1)
+					worker_count = std::min<std::size_t>(options.max_threads, work.size());
+				else
+				{
+					const unsigned    hw  = std::thread::hardware_concurrency();
+					const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 8u) : 1u;
+					worker_count          = std::min<std::size_t>(cap, work.size());
+				}
+			}
+			if (worker_count <= 1)
+			{
+				VerificationProofResult single = IRProver(module, options, active_cache).Run();
+				if (persist_disk && local_cache.Dirty())
+					local_cache.SaveToFile(options.cache_path);
+				return single;
+			}
+		}
+
+		// Per-slot proving path (supports both parallel workers and incremental
+		// per-function caching with cooperative cancellation).
+		std::vector<VerificationProofResult> slot_results(work.size());
+		std::vector<std::uint64_t>           fingerprints(work.size(), 0);
+		std::vector<std::uint32_t>           origin_offsets(work.size(), 0);
+		std::vector<std::size_t>             uncached_slots;
+		uncached_slots.reserve(work.size());
+
+		if (options.function_cache)
+		{
+			const auto        backend_probe = CreateSmtBackend(options.smt);
+			const std::string solver_ver    = backend_probe ? backend_probe->Version() : "none";
+			const std::uint64_t global_hash =
+				HashGlobalContext(module, solver_ver, options.smt.rlimit);
+			for (std::size_t slot = 0; slot < work.size(); ++slot)
+			{
+				if (options.cancel_flag
+				    && options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					VerificationProofResult cancelled_res;
+					cancelled_res.checked   = true;
+					cancelled_res.cancelled = true;
+					return cancelled_res;
+				}
+				const VerificationFunction& fn = module.functions[work[slot]];
+				const std::uint32_t         origin_off =
+					InRange(fn.origin, module.origins.size())
+						? module.origins[fn.origin.value].span.begin.offset
+						: 0u;
+				const std::uint64_t fp =
+					ComputeFunctionProofFingerprint(module, work[slot], global_hash);
+				fingerprints[slot]   = fp;
+				origin_offsets[slot] = origin_off;
+				const std::string fn_name(module.String(fn.name));
+				if (auto cached = options.function_cache->Lookup(fn_name, fp, origin_off))
+				{
+					VerificationProofResult& res = slot_results[slot];
+					res.checked                   = true;
+					res.supported                 = true;
+					res.unresolved_count          = cached->unresolved_count;
+					res.diagnostics               = std::move(cached->diagnostics);
+					res.outcomes                  = std::move(cached->outcomes);
+					res.complete                  = res.unresolved_count == 0;
+					res.statistics.functions_cached = 1;
+				}
+				else
+				{
+					uncached_slots.push_back(slot);
+				}
+			}
+		}
+		else
+		{
+			for (std::size_t slot = 0; slot < work.size(); ++slot)
+				uncached_slots.push_back(slot);
+		}
+
 		std::size_t worker_count = 1;
-		if (work.size() >= 4 && options.max_threads != 1)
+		if (uncached_slots.size() >= 4 && options.max_threads != 1)
 		{
 			if (options.max_threads > 1)
-				worker_count = std::min<std::size_t>(options.max_threads, work.size());
+				worker_count = std::min<std::size_t>(options.max_threads, uncached_slots.size());
 			else
 			{
 				const unsigned    hw  = std::thread::hardware_concurrency();
 				const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 8u) : 1u;
-				worker_count          = std::min<std::size_t>(cap, work.size());
+				worker_count          = std::min<std::size_t>(cap, uncached_slots.size());
 			}
 		}
-		if (worker_count <= 1)
-		{
-			VerificationProofResult single = IRProver(module, options, active_cache).Run();
-			if (persist_disk && local_cache.Dirty())
-				local_cache.SaveToFile(options.cache_path);
-			return single;
-		}
 
-		std::vector<VerificationProofResult> slot_results(work.size());
-		std::atomic<std::size_t>             next_slot{0};
-		auto worker_loop = [&]()
+		std::atomic<std::size_t> next_task{0};
+		std::atomic<bool>        any_cancelled{false};
+		auto                     worker_loop = [&]()
 		{
 			IRProver prover(module, options, active_cache);
 			prover.PrepareSpecSummaries();
 			for (;;)
 			{
-				const std::size_t slot = next_slot.fetch_add(1, std::memory_order_relaxed);
-				if (slot >= work.size())
+				if (options.cancel_flag
+				    && options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					any_cancelled.store(true, std::memory_order_relaxed);
 					break;
-				slot_results[slot] = prover.RunOne(work[slot]);
+				}
+				const std::size_t task = next_task.fetch_add(1, std::memory_order_relaxed);
+				if (task >= uncached_slots.size())
+					break;
+				const std::size_t slot = uncached_slots[task];
+				slot_results[slot]     = prover.RunOne(work[slot]);
+				if (slot_results[slot].cancelled)
+				{
+					any_cancelled.store(true, std::memory_order_relaxed);
+					break;
+				}
+				if (options.function_cache)
+				{
+					const VerificationFunction& fn = module.functions[work[slot]];
+					CachedFunctionProof         entry;
+					entry.fingerprint      = fingerprints[slot];
+					entry.origin_offset    = origin_offsets[slot];
+					entry.unresolved_count = slot_results[slot].unresolved_count;
+					entry.diagnostics      = slot_results[slot].diagnostics;
+					entry.outcomes         = slot_results[slot].outcomes;
+					options.function_cache->Store(
+						std::string(module.String(fn.name)),
+						std::move(entry)
+					);
+				}
 			}
 		};
 
-		std::vector<std::thread> workers;
-		workers.reserve(worker_count - 1);
-		for (std::size_t t = 1; t < worker_count; ++t)
-			workers.emplace_back(worker_loop);
-		worker_loop();
-		for (std::thread& t: workers)
-			t.join();
+		if (!uncached_slots.empty())
+		{
+			std::vector<std::thread> workers;
+			workers.reserve(worker_count - 1);
+			for (std::size_t t = 1; t < worker_count; ++t)
+				workers.emplace_back(worker_loop);
+			worker_loop();
+			for (std::thread& t: workers)
+				t.join();
+		}
 
 		// Merge strictly in ascending function-ID order so diagnostics, outcomes,
 		// and completeness are 100% deterministic regardless of scheduling order.
 		VerificationProofResult merged;
 		merged.checked                        = true;
 		merged.supported                      = true;
+		merged.cancelled                      = any_cancelled.load(std::memory_order_relaxed);
 		merged.statistics.worker_threads_used = worker_count;
 		for (VerificationProofResult& slot: slot_results)
 		{
@@ -14279,7 +14838,10 @@ namespace Rhenium
 			);
 			merged.unresolved_count += slot.unresolved_count;
 			merged.supported = merged.supported && slot.supported;
+			merged.cancelled = merged.cancelled || slot.cancelled;
 			merged.statistics.functions_analyzed += slot.statistics.functions_analyzed;
+			merged.statistics.functions_cached += slot.statistics.functions_cached;
+			merged.statistics.functions_reproved += slot.statistics.functions_reproved;
 			merged.statistics.function_summaries_computed +=
 				slot.statistics.function_summaries_computed;
 			merged.statistics.guarded_summaries_computed +=
@@ -14308,7 +14870,7 @@ namespace Rhenium
 		}
 		if (persist_disk && local_cache.Dirty())
 			local_cache.SaveToFile(options.cache_path);
-		merged.complete = merged.supported && merged.unresolved_count == 0;
+		merged.complete = !merged.cancelled && merged.supported && merged.unresolved_count == 0;
 		return merged;
 	}
 

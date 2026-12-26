@@ -53,12 +53,31 @@ All available diagnostics are published in source order and labeled with their
 phase (`lexer`, `parser`, `type`, or `proof`). Closing a document removes its
 snapshot and publishes an empty diagnostic list.
 
-Proof analysis runs synchronously for every full-document `didOpen` and
-`didChange` snapshot. Proof failures therefore use the same exact compiler span
-as command-line diagnostics and are published as error-severity underlines; the
-diagnostic message includes the failed obligation and its remediation detail.
-Publications carry the source version, allowing clients to discard results from
-an older edit during rapid typing.
+Proof analysis runs asynchronously on a dedicated background worker in
+`rhenium-lsp` (`RunLspServer` and `LspSession(true)`):
+
+1. On `didOpen` or `didChange`, the foreground thread runs the streaming lexer,
+   parser, `TypeChecker`, `SymbolIndex`, and `BuildVerificationIR` synchronously
+   (typically `< 1 ms`) and immediately publishes parse/type diagnostics.
+2. Any queued or in-flight proof job for that document URI is cancelled via its
+   per-version atomic cancellation flag, so stale edits never publish outdated
+   diagnostics.
+3. The background worker proves the immutable `VerificationModule` snapshot
+   using a per-document `FunctionProofCache` (keyed by structural IR + opaque
+   `ensures` contract fingerprints, independent of source line shifts) and a
+   session-wide VC `ProofCache`. Editing a single function body re-proves only
+   that function—and editing a callee with explicit `ensures` without changing
+   its contract invalidates zero callers—keeping single-function re-verification
+   well under 50 ms (~1–2 ms in optimized builds).
+4. Proof diagnostics use the exact same compiler spans, explanations, and
+   verified concrete counterexamples as command-line diagnostics. When
+   available, `Diagnostic.data` carries structured `{obligation, counterexample,
+   suggestion}` fields in addition to the human-readable `message`.
+
+For deterministic single-turn unit tests, default `LspSession()` runs the same
+incremental per-function cache synchronously; `LspSession(true)` exposes
+`WaitForIdle()`, `DrainAsyncMessages()`, and `ProofStats()` for testing async
+publication and cancellation directly.
 
 This includes runtime-array obligations. While editing `u64[count] values;`,
 an unbounded `usize count` is underlined at the extent until a contract or
@@ -141,12 +160,12 @@ caching needs explicit revision/ownership and memory measurements.
 
 ## Owning protocol messages
 
-Internal message delivery transfers owned JSON values. `LspSession::HandleMessage`
-moves its collected message array into serialization and releases it on return.
-It no longer deep-copies two response trees or retains the last tree until the next
-request. The public API still returns one owning string containing an array of
-responses/notifications. Framed stdio delivery consumes messages synchronously.
-No borrowed message escapes its callback, and the session remains thread-confined.
+Internal message delivery transfers owned JSON values under a wire mutex so
+foreground responses and background proof publications never interleave.
+`LspSession::HandleMessage` separates synchronous responses from background
+notifications (`DrainAsyncMessages()`), moving each vector directly into JSON
+serialization and releasing it on return. `shutdown` and `~LspServer` cancel
+pending proof jobs and join the worker thread cleanly before exit.
 
 ## Formatting
 

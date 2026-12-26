@@ -470,14 +470,51 @@ invalidate scalar facts reached through another inside the callee. The rule
 propagates through enclosing `out` parameters and rejects repeated or unknown
 destinations.
 
+## Tier-2 SMT fallback, counterexamples, and proof caching
+
+When Tier-1 abstract interpretation cannot discharge a safety, arithmetic,
+bounds, sub-slice, contract, invariant, termination, or `assert` obligation,
+the prover builds a backward-sliced Verification Condition (VC) containing only
+facts transitively connected to the obligation's leaves (skipping unreferenced
+`old(...)` snapshots and redundant declared-type bounds) and queries the
+configured Tier-2 SMT backend under a deterministic step budget (`--smt-rlimit`,
+default `20000`, never wall-clock timeouts).
+
+Supported `--smt-solver` backends:
+
+- `builtin` (default): zero-dependency exact arbitrary-precision `QF_LIA` solver
+  combining Dutertre–de Moura Simplex, Branch-and-Bound integer splitting,
+  DPLL(T) disjunctive case splitting, positive-constant `div`/`mod` encoding,
+  sound small-domain exhaustive verification, and concrete counterexample
+  probing/polishing.
+- `z3`, `cvc5`, `bitwuzla`, or an explicit executable path: external SMT-LIB2
+  process driver enforcing `:rlimit` and parsing `(get-model)` assignments.
+- `none`: disables Tier-2 fallback so only Tier-1 abstract interpretation runs.
+
+Every candidate counterexample model is independently verified against all
+sliced premises and the negated goal before being reported; unverified or
+over-approximated models are never shown. Valid counterexamples appear in both
+human diagnostics (`counterexample: input.len = 0, index = 0`) and
+machine-readable `--diagnostics=json` output alongside the structured
+`obligation` identifier and remediation `suggestion`.
+
+VCs are alpha-normalized and hashed with 64-bit FNV-1a (`(canonical_vc_hash,
+solver_version)`). Passing `--proof-cache=PATH` (or setting
+`RHENIUM_PROOF_CACHE=PATH`) persists definitive `Unsat` and verified `Sat`
+verdicts in a checksummed binary cache (`RVC\0` v1) written atomically, so
+unchanged obligations hit in microseconds across rebuilds and editor sessions.
+`Unknown` results are never cached.
+
 ## Current limitations
 
 The prover remains bounded and auditable. Signed and unsigned 128-bit interval
 endpoints cover the full `i64.min..=u64.max` range, while truly wider integer
-magnitudes beyond 64-bit source literals are handled conservatively. It does
-not yet invoke a Tier-2 SMT fallback solver for arbitrary nonlinear symbolic
-arithmetic, conditional/multiple-backedge recurrences, or general
-interprocedural pointer-aliasing facts.
+magnitudes beyond 64-bit source literals are handled conservatively. The
+built-in Tier-2 backend decides linear integer arithmetic (`QF_LIA`),
+positive-constant division/remainder, and small finite domains, while general
+nonlinear polynomial arithmetic (e.g., `x * y` with two unbounded variables) or
+uninterpreted array theories remain conservative unless discharged via explicit
+`assert` checkpoints, `lemma` calls, or an external SMT-LIB2 solver.
 Failure to solve is a compile error, never permission to insert a hidden
 runtime check or unchecked LLVM operation.
 

@@ -1,0 +1,153 @@
+---
+name: rhenium
+description: "Author, verify, and build Rhenium (.rhn) programs using rheniumc --check --diagnostics=json, Tier-2 SMT counterexamples, modular contracts, and .rhi module interfaces."
+---
+
+# Rhenium Verification Workflow
+
+Rhenium compiles `.rhn` source to native code only after parsing, exact type
+checking, and proof verification succeed with zero unresolved obligations.
+Use machine-readable JSON diagnostics and concrete counterexamples to close
+proofs systematically.
+
+## Iterative Verification Loop
+
+Run `rheniumc` in check mode with JSON diagnostics and a persistent VC proof
+cache:
+
+```bash
+rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc file.rhn
+```
+
+When working inside this repository via `make`:
+
+```bash
+rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc ./file.rhn
+```
+
+On success (`exit 0`), stderr prints:
+
+```json
+{"ok":true,"diagnostics":[]}
+```
+
+On failure (`exit 1`), stderr prints structured diagnostics:
+
+```json
+{
+  "ok": false,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "phase": "proof",
+      "file": "file.rhn",
+      "span": {"line": 2, "column": 12, "end_line": 2, "end_column": 24, "offset": 48, "end_offset": 60},
+      "message": "cannot establish that this index is in bounds",
+      "detail": "...\ncounterexample: index = 0, input.len = 0",
+      "obligation": "index_in_bounds",
+      "counterexample": {"index": "0", "input.len": "0"},
+      "suggestion": "add `requires index < seq.len`, a loop invariant, or an `if (index >= seq.len)` guard"
+    }
+  ]
+}
+```
+
+### Reading Counterexamples
+
+Every printed `counterexample` is independently checked by the concrete
+evaluator against the sliced premises and the negated goal. Treat it as a
+minimal witness showing how the obligation can fail:
+
+1. Check whether the counterexample represents a **real bug** in the code
+   (for example `a = -128, b = -1` on `i8` division, or `input.len = 0, index = 0`).
+   If so, guard the branch or fix the expression.
+2. If the counterexample violates an **unstated precondition** of the function,
+   add a `requires` clause.
+3. If the counterexample violates a **loop relationship** lost across
+   iterations, add a loop `invariant` (or an intermediate `assert` checkpoint).
+4. If the counterexample arises at a **call site**, either strengthen the
+   callee's `ensures` contract (callees with `ensures` are verified opaquely!)
+   or prove the callee's `requires` before calling.
+
+## Discharging Common Obligations
+
+| `obligation` | Typical fix |
+| --- | --- |
+| `index_in_bounds` | Add `requires index < slice.len`, an early-return guard `if (index >= slice.len) { return ...; }`, or a loop `invariant`. |
+| `sub_slice_in_bounds` | Establish `start <= end && end <= seq.len` before `seq[start..end]`. |
+| `arithmetic_fits` | Bound operands with `requires`, an `if` guard, or use `wrapping { ... }` for intentional modulo arithmetic (no calls allowed inside `wrapping`). |
+| `divisor_nonzero` | Add `requires d != 0` or guard `if (d == 0) { ... }`. |
+| `signed_division_fits` | Exclude `T.min / -1` (for example `requires a > i64.min || b != -1` or `requires b > 0`). |
+| `shift_count_in_range` | Prove `0 <= shift && shift < width` (for `u32`, `shift < 32`). |
+| `conversion_preserves_value` | Prove the source fits `[Dest.min, Dest.max]` before `Dest(x)`, or convert inside `wrapping { ... }`. |
+| `conversion_produces_valid_enum` | Prove the integer equals one of the enum's declared case values (holds even inside `wrapping`). |
+| `requires_clause` | Prove the callee's `requires` predicate at the call site; remember callees with `ensures` expose only their contract, not their body. |
+| `ensures_clause` | Prove the postcondition on every `return` path; use `result` for the return value and `old(expr)` for pre-call state. |
+| `loop_invariant` | Prove the invariant on entry and on every back edge (`continue` and loop-body fallthrough); do not restate the loop condition as an invariant. |
+| `termination_decreases` | Supply a `decreases` expression that is `>= 0` and strictly decreases on every back edge or recursive call. |
+| `struct_invariant` | Establish every `invariant` field predicate on struct construction, field mutation, and `out` field writes. |
+| `assert` | Break multi-step arithmetic or quantifier proofs into smaller `assert` checkpoints or helper `lemma` calls. |
+
+## Core Language & Specification Patterns
+
+- **Exact widths, contextual literals**: `u8`/`u32`/`u64`/`usize`, `i8`/`i32`/`i64`/`isize`,
+  `float16`/`float32`/`float64`/`float128`. No implicit promotions. Unsuffixed
+  integer literals take their type from context; `T.min` and `T.max` give exact
+  bounds.
+- **No `var` keyword**: mutable locals are bare `u32 pos = 0;`; immutable
+  bindings use `const u32 limit = 10;`. Read-only slices/pointers use
+  `const u8[]` / `const u8*`.
+- **Postfix types**: `u8[64]` is a 64-byte array, `u8[]` is a slice view,
+  `u8*[64]` is an array of 64 pointers.
+- **Bitwise precedence**: `&`, `^`, `|` bind tighter than comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+- **Modular contracts**:
+  ```rhenium
+  pub i64 find(const u32[] values, u32 needle)
+  reads values
+  ensures result == -1 || (result >= 0 && usize(result) < values.len && values[usize(result)] == needle)
+  {
+      // ...
+  }
+  ```
+- **Pure ghost specifications, lemmas, and bounded quantifiers**:
+  - `spec T f(...) { ... }`: pure ghost function erased before LLVM; unfolded
+    and constant-evaluated by the prover.
+  - `lemma name(...) requires ... ensures ... { ... }`: checked proof helper
+    callable in proofs and erased before LLVM.
+  - `forall (u32 i in lo..hi) pred(i)` and `lo..=hi`: bounded universal
+    quantifier for `requires`, `ensures`, `invariant`, and `assert`.
+- **Resources & lifetimes**:
+  - `defer cleanup(handle);` runs in LIFO order on every scope exit.
+  - `consume struct Handle { ... }` enforces linear ownership (no leaks, no
+    double-consume, consistent across branches).
+  - Sub-slices (`buf[start..end]`) and slices stored in `struct`/`union` are
+    checked by lexical lifetime/escape analysis.
+
+## Multi-Module Builds & Solver Flags
+
+```bash
+# Separate compilation via binary .rhi module interfaces
+rheniumc -O2 --emit-obj=bounds.o --emit-interface=ifaces/math.bounds.rhi bounds.rhn
+rheniumc -O2 -I ifaces -o app app.rhn bounds.o
+
+# Direct multi-file build (topologically sorted automatically)
+rheniumc -O2 -o app main.rhn bounds.rhn
+```
+
+SMT and cache controls:
+
+- `--smt-solver=builtin` (default): zero-dependency exact `QF_LIA` solver
+  (Simplex + Branch-and-Bound + DPLL(T) + small-domain checker).
+- `--smt-solver=z3|cvc5|bitwuzla|<path>`: external SMT-LIB2 solver over stdio.
+- `--smt-solver=none`: Tier-1 abstract interpretation only.
+- `--smt-rlimit=N`: deterministic solver step budget (default `20000`).
+- `--proof-cache=PATH` (or `RHENIUM_PROOF_CACHE=PATH`): persistent
+  content-addressed binary VC cache keyed by `(canonical_vc_hash, solver_version)`.
+
+## Formatting & Validation
+
+Always format modified `.rhn` files with `rhenium-fmt` before finishing:
+
+```bash
+rhenium-fmt --in-place file.rhn
+```

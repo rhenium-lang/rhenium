@@ -7,7 +7,7 @@ normal C++ rules.
 
 | Target | Responsibility |
 | --- | --- |
-| `:rhenium_frontend` | source handling, lexer, literals, AST, parser, type checker, VerificationIR lowering/verifier, prover, hosted declarations |
+| `:rhenium_frontend` | source handling, JSON diagnostics, lexer, literals, AST, parser, type checker, `.rhi` module interfaces, VerificationIR lowering/verifier, prover, Tier-2 SMT backends, VC proof cache, hosted declarations |
 | `:rhenium_codegen` | dynamic LLVM C API boundary, verified IR, object emission |
 | `:rhenium_formatter` | canonical token/AST formatter |
 | `:rhenium_compiler` | full compile and link driver |
@@ -28,9 +28,22 @@ Build or run them with `make`:
 ```bash
 make
 rheniumc --check ./source.rhn
+rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc ./source.rhn
 rhenium-fmt --check ./source.rhn
 run rhenium_lsp
 ```
+
+Relevant `rheniumc` verification flags:
+
+- `--diagnostics=text|json`: select human-readable or RFC-8259 JSON diagnostic
+  output (including `obligation`, verified `counterexample`, and `suggestion`).
+- `--smt-solver=builtin|z3|cvc5|bitwuzla|none|<path>`: select the Tier-2 SMT
+  fallback backend (default `builtin`).
+- `--smt-rlimit=N`: deterministic SMT solver resource budget (default `20000`).
+- `--proof-cache=PATH` (or `RHENIUM_PROOF_CACHE=PATH`): load/persist the
+  content-addressed binary VC proof cache.
+
+For AI-agent verification workflows, see [SKILL.md](../SKILL.md).
 
 ## Tests
 
@@ -65,6 +78,8 @@ make test frontend_allocation_test
 make test diagnostic_test
 make test semantics_test
 make test verification_prover_test
+make test proof_cache_test
+make test
 make test foreign_abi_test
 make test compiler_cli_test
 make test formatter_cli_test

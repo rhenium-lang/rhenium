@@ -1,12 +1,16 @@
 # Prover audit and target architecture
 
-Status: Phases 0 through 2.5, Pass 2 (signed+unsigned `i128` intervals and
+Status: Phases 0 through 3, Pass 2 (signed+unsigned `i128` intervals and
 linear equivalence-class aliases), Pass 3 (`struct` invariants, tagged `union`s,
-sub-slices, lexical lifetimes, `defer`, linear `consume` handles), and Pass 4
+sub-slices, lexical lifetimes, `defer`, linear `consume` handles), Pass 4
 (`ensures`/`old`/`assert`, `modifies`/`reads`, `decreases`, pure `spec`,
 `lemma`, bounded `forall`, `.rhi` modular interfaces, parallel verification, and
-retirement of the hardcoded Pascal recognizer/`binomial_fits`) are complete.
-Tier-2 SMT fallback, content-addressed VC caching, and explicit `unsafe`
+retirement of the hardcoded Pascal recognizer/`binomial_fits`), and Pass 5
+(backend-neutral Tier-2 SMT fallback with backward fact slicing and
+deterministic `rlimit`, persistent content-addressed VC proof cache, verified
+counterexamples + `--diagnostics=json`, and async cancellable per-function
+incremental proving in `rhenium-lsp`) are complete. Refinement types,
+floating-point finiteness proofs, DWARF debug info, and explicit `unsafe`
 
 ## Executive assessment
 
@@ -893,14 +897,31 @@ arbitrary declared integer widths and remains documented as a language limit.
   (isolated worker `IRProver` instances merged strictly in function-ID order)
   are implemented and verified under `dev`, `@mode/opt`, and `@mode/opt-asan`.
 
-### Phase 3 (Roadmap Pass 5): solver-backed verification
+### Phase 3 (Roadmap Pass 5): solver-backed verification — complete
 
-- Add normalized verification conditions and incremental bit-vector/linear
-  arithmetic queries only as a fallback after Tier-1 abstract interpretation
-  fails, with backward fact slicing, content-addressed VC caching, deterministic
-  `rlimit` budgets, and machine-readable counterexample diagnostics.
-  Complementary-minimum, binary-search, Base64, and allocation-size obligations
-  remain Tier-1 fast-path proofs and must never depend on SMT availability.
+- Backend-neutral incremental SMT interface (`include/SmtSolver.h`,
+  `src/SmtSolver.cpp`) providing both a zero-dependency exact `QF_LIA` backend
+  (Dutertre–de Moura Simplex + Branch-and-Bound + DPLL(T) + positive-constant
+  `div`/`mod` + small-domain checker + verified counterexample synthesis) and an
+  external SMT-LIB2 driver (`z3`/`cvc5`/`bitwuzla`/custom path) invoked **only**
+  after Tier-1 abstract interpretation fails.
+- Backward fact slicing expands only facts transitively connected to the
+  unresolved obligation's leaves (skipping unreferenced `old(...)` snapshots
+  and redundant declared-type bounds) under a deterministic `--smt-rlimit`
+  budget (never wall-clock timeouts).
+- Persistent content-addressed binary VC proof cache (`include/ProofCache.h`,
+  `src/ProofCache.cpp`, `"RVC\0"` v1, FNV-1a integrity checksum, atomic write)
+  keyed by `(canonical_vc_hash, solver_version)` caches definitive `Unsat` and
+  verified `Sat` results across invocations and remaps canonical variable order
+  on alpha-equivalent hits.
+- Per-function structural IR + opaque-contract fingerprinting
+  (`FunctionProofCache`) and cooperative cancellation (`cancel_flag`) enable
+  sub-50 ms incremental single-function re-verification and cancellable
+  background proving in `rhenium-lsp`.
+- Concrete verified counterexamples and structured `--diagnostics=json` output
+  are wired into all obligation sites; Tier-1 fast-path obligations
+  (complementary-minimum, binary-search, Base64, allocation sizes) continue to
+  discharge in microseconds without invoking SMT.
 
 ### Phase 4: modular whole-AST summaries & parallel verification — largely complete (Pass 4)
 

@@ -34,10 +34,14 @@ rheniumc \
 /tmp/rhenium-base64
 ```
 
-Check a program without emitting code:
+Check a program without emitting code (or emit structured JSON diagnostics with
+concrete counterexamples and a persistent VC proof cache):
 
 ```bash
 rheniumc --check ./program.rhn
+rheniumc \
+  --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc \
+  ./program.rhn
 ```
 
 Print verified LLVM IR:
@@ -125,13 +129,22 @@ Important rules:
   checkpoints, ordinary branch facts, signed+unsigned 128-bit intervals,
   equivalence-class local aliases, affine relations, known bits, congruences,
   inferred fixed-step recurrences, and multi-clause loop invariants feed the
-  prover. Independent non-imported functions are proved in parallel with
-  deterministic diagnostic ordering. Functions declaring `ensures` are verified
-  opaquely at call sites; all proof-only constructs (`spec`, `lemma`, `assert`,
-  contracts) erase completely before LLVM emission. Ordinary arithmetic must be
-  proved non-overflowing; `wrapping { ... }` is the explicit modulo region and
-  forbids function calls. An unresolved bounds, divisor, shift, overflow,
-  conversion, termination, frame, or contract obligation is a compile error.
+  prover. Obligations unresolved by Tier-1 abstract interpretation fall back to
+  a backend-neutral Tier-2 SMT solver (`builtin` exact `QF_LIA` by default, or
+  external `z3`/`cvc5`/`bitwuzla` via `--smt-solver`) using backward fact
+  slicing, deterministic `--smt-rlimit` budgets, and a persistent
+  content-addressed VC proof cache (`--proof-cache` / `RHENIUM_PROOF_CACHE`).
+  Failed obligations report concrete verified counterexamples in both text and
+  `--diagnostics=json` output. Independent non-imported functions are proved in
+  parallel with deterministic diagnostic ordering; `rhenium-lsp` publishes
+  parse/type diagnostics synchronously and runs per-function incremental proving
+  asynchronously with cancellation on edits. Functions declaring `ensures` are
+  verified opaquely at call sites; all proof-only constructs (`spec`, `lemma`,
+  `assert`, contracts) erase completely before LLVM emission. Ordinary
+  arithmetic must be proved non-overflowing; `wrapping { ... }` is the explicit
+  modulo region and forbids function calls. An unresolved bounds, divisor,
+  shift, overflow, conversion, termination, frame, or contract obligation is a
+  compile error.
 - Modules declare `module a.b;`, export public declarations with `pub`, and
   import dependencies via `import a.b [as alias];`. Compact binary `.rhi`
   interface files serialize only public signatures, layouts, contracts, `spec`
@@ -170,5 +183,6 @@ languages in the test suite.
 - [Hosted standard I/O](docs/standard_library.md)
 - [Formatter](docs/formatter.md)
 - [Language server](docs/lsp.md)
+- [Agent verification skill](SKILL.md)
 - [VS Code extension](../../tools/vscode-rhenium/README.md)
 - [Build targets and validation](docs/tooling.md)

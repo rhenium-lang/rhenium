@@ -183,12 +183,21 @@ namespace Rhenium
 		std::string                  link_name;
 		ContractPurity               contract_purity = ContractPurity::Unknown;
 		bool                         has_modifies    = false;
-		std::uint64_t                modifies_mask   = 0;
+		std::vector<std::uint8_t>    modifies_params;
 		bool                         has_reads       = false;
-		std::uint64_t                reads_mask      = 0;
+		std::vector<std::uint8_t>    reads_params;
 		std::unordered_set<const void*> reads_globals;
 		std::vector<std::string>        target_features;
 		bool                            has_decreases = false;
+
+		bool ModifiesParam(std::size_t index) const
+		{
+			return index < modifies_params.size() && modifies_params[index] != 0;
+		}
+		bool ReadsParam(std::size_t index) const
+		{
+			return !has_reads || (index < reads_params.size() && reads_params[index] != 0);
+		}
 	};
 
 	struct GlobalSymbol
@@ -427,8 +436,17 @@ namespace Rhenium
 		bool           TypeHasRefinementPredicate(const Type& type) const;
 		bool           TypeIsMustUse(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
+		bool           TypeContainsSliceOrPointer(const Type& type) const;
+		bool           TypeContainsMutableViewOrPointer(const Type& type) const;
 		bool           TypeContainsConsume(const Type& type) const;
 		bool           TypeContainsSecret(const Type& type) const;
+		bool           TypeContainsFloat(const Type& type) const;
+		bool           TypeContainsRefinementPredicate(const Type& type) const;
+		bool           TypesMatchRefinementCompat(
+			const Type& value_type,
+			const Type& target_type,
+			bool        allow_weaken_readonly
+		) const;
 		void           RegisterLinearBinding(
 			const void*       symbol,
 			std::string       name,
@@ -537,8 +555,9 @@ namespace Rhenium
 		std::uint32_t                                          m_defer_loop_depth  = 0;
 		std::unordered_set<const void*>                        m_allowed_modifies;
 		std::unordered_set<const void*>                        m_allowed_reads;
-		std::unordered_map<const void*, const void*>           m_view_param_origin;
+		std::unordered_map<const void*, std::unordered_set<const void*>> m_view_param_origins;
 		std::unordered_set<std::string>                        m_active_target_features;
+		std::unordered_set<std::string>                        m_base_target_features;
 		bool                                                   m_enforce_modifies        = false;
 		bool                                                   m_enforce_reads           = false;
 		bool                                                   m_in_plain_assign_target  = false;

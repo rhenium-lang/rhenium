@@ -1354,7 +1354,7 @@ namespace Rhenium
 						if (symbol != model.functions.end())
 						{
 							lowered.has_explicit_modifies = symbol->second.has_modifies;
-							lowered.modifies_mask         = symbol->second.modifies_mask;
+							lowered.modifies_params       = symbol->second.modifies_params;
 							lowered.target_features = symbol->second.target_features;
 						}
 					}
@@ -1386,7 +1386,7 @@ namespace Rhenium
 						if (symbol != model.functions.end())
 						{
 							lowered.has_explicit_modifies = symbol->second.has_modifies;
-							lowered.modifies_mask         = symbol->second.modifies_mask;
+							lowered.modifies_params       = symbol->second.modifies_params;
 							lowered.target_features = symbol->second.target_features;
 						}
 					}
@@ -3867,8 +3867,7 @@ namespace Rhenium
 				const PlaceId place   = PlaceForExpression(argument, origin);
 				const RegionId region = RegionForExpression(argument, origin);
 				const bool callee_modifies =
-					!callee->has_modifies
-					|| (index < 64 && (callee->modifies_mask & (std::uint64_t{1} << index)) != 0);
+					!callee->has_modifies || callee->ModifiesParam(index);
 				if (parameter.out && callee_modifies)
 				{
 					if (!place)

@@ -3458,4 +3458,144 @@ u32 bad(u32 x, u32 s) {
 )rhn");
 		EXPECT_FALSE(bad_rot.proof.complete);
 	}
+
+	TEST(RheniumVerificationProver, AuditSoundnessRegressions)
+	{
+		// C01: Exact width dispatch for `bitreverse64` and `bswap16`.
+		{
+			ProvedSource ok = Prove(R"rhn(
+i32 main() {
+    const u64 r64 = bitreverse64(1);
+    assert r64 == 9223372036854775808;
+    const u16 s16 = bswap16(1);
+    assert s16 == 256;
+    return 0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+			EXPECT_TRUE(ok.proof.complete);
+
+			ProvedSource bad_rev64 = Prove(R"rhn(
+i32 main() {
+    const u64 x = bitreverse64(1);
+    assert x == 2147483648;
+    return 0;
+}
+)rhn");
+			EXPECT_FALSE(bad_rev64.proof.complete);
+
+			ProvedSource bad_narrow = Prove(R"rhn(
+i32 main() {
+    const u64 x = bitreverse64(1);
+    const u32 y = u32(x);
+    return i32(u64(y) != x);
+}
+)rhn");
+			EXPECT_FALSE(bad_narrow.proof.complete);
+
+			ProvedSource bad_rev_zero = Prove(R"rhn(
+i32 main() {
+    const u64 x = bitreverse64(4294967296);
+    const u8 y = u8(x);
+    return i32(u64(y) != x);
+}
+)rhn");
+			EXPECT_FALSE(bad_rev_zero.proof.complete);
+
+			ProvedSource bad_swap16 = Prove(R"rhn(
+i32 main() {
+    const u16 x = bswap16(1);
+    assert x > 256;
+    return 0;
+}
+)rhn");
+			EXPECT_FALSE(bad_swap16.proof.complete);
+		}
+
+		// C06: Recursive/mutual/loop lemmas without termination are rejected; measured self-call still checked.
+		{
+			ProvedSource bad_self = Prove(R"rhn(
+lemma zero(u32 x) ensures x == 0 { zero(x); }
+u8 narrow(u32 x) { zero(x); return u8(x); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_self.semantics.diagnostics) || !bad_self.proof.complete);
+
+			ProvedSource bad_mutual = Prove(R"rhn(
+lemma a(u32 x) ensures x == 0 { b(x); }
+lemma b(u32 x) ensures x == 0 { a(x); }
+u8 narrow(u32 x) { a(x); return u8(x); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_mutual.semantics.diagnostics) || !bad_mutual.proof.complete);
+
+			ProvedSource bad_loop = Prove(R"rhn(
+lemma zero(u32 x) ensures x == 0 { while (x != 0) {} }
+u8 narrow(u32 x) { zero(x); return u8(x); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_loop.semantics.diagnostics) || !bad_loop.proof.complete);
+
+			ProvedSource bad_measure = Prove(R"rhn(
+lemma zero(u32 x) decreases x ensures x == 0 { zero(x); }
+)rhn");
+			EXPECT_FALSE(bad_measure.proof.complete);
+		}
+
+		// C07: Ghost/erased calls cannot perform side effects or update verifier state.
+		{
+			ProvedSource bad_ghost_builtin = Prove(R"rhn(
+i32 main() {
+    u32 carry = 77;
+    assert addc_u32(1, 2, 0, carry) <= u32.max;
+    assert carry <= 1;
+    return i32(carry);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_ghost_builtin.semantics.diagnostics));
+
+			ProvedSource bad_nested_ghost = Prove(R"rhn(
+lemma observe(u32 n) {}
+u32 set(out u32 n) ensures n == 1 { n = 1; return 0; }
+i32 main() {
+    u32 n = 900;
+    observe(set(n));
+    assert n == 1;
+    return i32(u8(n));
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_nested_ghost.semantics.diagnostics));
+		}
+
+		// C08 & C09: Frame clauses (`modifies;`) enforced across builtin outputs, projected `out` calls,
+		// and 65+ parameter signatures without 64-bit bitmask truncation.
+		{
+			ProvedSource bad_builtin_frame = Prove(R"rhn(
+void change(u32[] dst) requires dst.len > 0 modifies; {
+    _ = addc_u32(u32.max, 1, 0, dst[0]);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_builtin_frame.semantics.diagnostics));
+
+			ProvedSource bad_indirect_frame = Prove(R"rhn(
+void set_zero(out u32 x) { x = 0; }
+void change(u32[] dst) requires dst.len > 0 modifies; {
+    set_zero(dst[0]);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_indirect_frame.semantics.diagnostics));
+
+			std::string params65;
+			std::string args65;
+			for (int i = 0; i < 64; ++i)
+			{
+				params65 += "u32 a" + std::to_string(i) + ", ";
+				args65 += "0, ";
+			}
+			const std::string src65 =
+				"void set(" + params65 + "u32[] dst) requires dst.len > 0 { dst[0] = 1; }\n"
+				"void change(u32[] dst) requires dst.len > 0 modifies; { set(" + args65
+				+ "dst); }\n";
+			ProvedSource bad65 = Prove(src65);
+			EXPECT_TRUE(HasErrors(bad65.semantics.diagnostics));
+		}
+	}
 }  // namespace

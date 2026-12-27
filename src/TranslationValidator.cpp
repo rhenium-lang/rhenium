@@ -3658,6 +3658,23 @@ namespace Rhenium
 			}
 			if (!sig_compat)
 			{
+				if (options.require_formal)
+				{
+					AddCodegenError(
+						res,
+						"LLVM translation validation could not formally verify `" + sfn.name + "`",
+						"internal IPO signature change cannot be formally checked by builtin validator"
+					);
+					res.reports.push_back(
+						FunctionValidationReport{
+							sfn.name,
+							FunctionValidationMethod::StructuralOnly,
+							false,
+							"rejected under --require-formal-tv (internal IPO signature change)",
+						}
+					);
+					continue;
+				}
 				// Internal function underwent legal IPO signature transformation
 				// (e.g. DeadArgElim / ArgPromotion); structural safety audit passed.
 				++res.structurally_verified;

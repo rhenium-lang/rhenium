@@ -500,7 +500,13 @@ namespace Rhenium
 		bool                                  is_contract_pure = false;
 		bool                                  has_explicit_ensures = false;
 		bool                                  has_explicit_modifies = false;
-		std::uint64_t                         modifies_mask = ~std::uint64_t{0};
+		std::vector<std::uint8_t>             modifies_params;
+
+		bool ModifiesParam(std::size_t index) const
+		{
+			return !has_explicit_modifies
+			    || (index < modifies_params.size() && modifies_params[index] != 0);
+		}
 	};
 
 	struct VerificationModule

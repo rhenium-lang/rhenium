@@ -3,10 +3,10 @@ module crypto.chacha20_poly1305;
 // Verified Constant-Time RFC 8439 ChaCha20-Poly1305 AEAD in Pure Rhenium
 //
 // Demonstrates Rhenium's "portable, provable almost-assembly" primitives:
-//  - `secret` constant-time type system: keys, nonces, plaintexts, state words,
-//    and Poly1305 accumulators carry `secret` qualification, statically
-//    forbidding secret-dependent branches, memory indices, division, and
-//    secret shift counts at compile time.
+//  - `secret` constant-time type system: keys, plaintexts, state words, and
+//    Poly1305 accumulators carry `secret` qualification (nonces and AAD are
+//    public wire inputs per RFC 8439), statically forbidding secret-dependent
+//    branches, memory indices, division, and secret shift counts at compile time.
 //  - Explicit `declassify(...)` ONLY at ciphertext/tag outputs and constant-time
 //    MAC verification.
 //  - Portable `secret u32x4` SIMD ChaCha20 with `vshuffle` diagonal rounds.
@@ -399,6 +399,7 @@ requires key.len == 32
 requires nonce.len == 12
 requires input.len <= 67_108_864
 requires output.len == input.len
+requires u64(init_counter) * 64 + u64(input.len) <= 274_877_906_944
 {
     usize pos = 0;
     u32 ctr = init_counter;
@@ -439,14 +440,16 @@ requires output.len == input.len
     while (pos + 64 <= n)
     invariant pos <= n
     decreases n - pos {
-        assert pos + 64 <= input.len;
+        const usize blk_end = pos + 64;
+        assert blk_end <= input.len;
         chacha20_block_secret(key, ctr, nonce, block);
         for (usize j = 0; j < 4; j++)
         invariant j <= 4
         decreases 4 - j {
             const usize off = j * 16;
-            assert pos + off + 16 <= input.len;
             assert off + 16 <= 64;
+            assert pos + off + 16 <= blk_end;
+            assert pos + off + 16 <= input.len;
             const secret u32x4 ks = vload_bytes(u32x4, block, off);
             const secret u32x4 pt = vload_bytes(u32x4, input, pos + off);
             vstore_bytes(output, pos + off, pt ^ ks);
@@ -681,7 +684,6 @@ requires tag.len == 16
     // declassify ciphertext vectors at the public wire-format boundary.
     usize pos = 0;
     const usize n = plaintext.len;
-    u32 ctr = 1;
     secret u8[4096] ct_chunk;
     for (usize i = 0; i < 4096; i++)
     invariant i <= 4096
@@ -699,6 +701,7 @@ requires tag.len == 16
         assert end_pos <= plaintext.len;
         assert end_pos <= ciphertext.len;
         assert end_pos > pos;
+        const u32 ctr = 1 + u32(pos / 64);
         chacha20_xor(key, ctr, nonce, plaintext[pos..end_pos], ct_chunk[0..chunk]);
         u8[] ct_dst = ciphertext[pos..end_pos];
         usize i = 0;
@@ -718,9 +721,6 @@ requires tag.len == 16
             i++;
         }
         pos += chunk;
-        wrapping {
-            ctr += 64;
-        }
     }
     // Step 3: Poly1305 over AAD || pad16 || ciphertext || pad16 || le64(aad.len) || le64(ct.len).
     poly1305_update_padded(mac, aad);
@@ -874,6 +874,35 @@ bool test_rfc8439_chacha_block() {
     return eq_bytes(out_p, expected);
 }
 
+bool test_rfc8439_chacha_encrypt() {
+    secret u8[32] key;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        key[i] = u8(i);
+    }
+    const u8[12] nonce = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00 };
+    const u8[114] pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    const u8[114] expected = {
+        0x6e, 0x2e, 0x35, 0x9a, 0x25, 0x68, 0xf9, 0x80, 0x41, 0xba, 0x07, 0x28, 0xdd, 0x0d, 0x69, 0x81, 0xe9, 0x7e, 0x7a, 0xec, 0x1d, 0x43, 0x60, 0xc2, 0x0a, 0x27, 0xaf, 0xcc, 0xfd, 0x9f, 0xae, 0x0b, 0xf9, 0x1b, 0x65, 0xc5, 0x52, 0x47, 0x33, 0xab, 0x8f, 0x59, 0x3d, 0xab, 0xcd, 0x62, 0xb3, 0x57, 0x16, 0x39, 0xd6, 0x24, 0xe6, 0x51, 0x52, 0xab, 0x8f, 0x53, 0x0c, 0x35, 0x9f, 0x08, 0x61, 0xd8, 0x07, 0xca, 0x0d, 0xbf, 0x50, 0x0d, 0x6a, 0x61, 0x56, 0xa3, 0x8e, 0x08, 0x8a, 0x22, 0xb6, 0x5e, 0x52, 0xbc, 0x51, 0x4d, 0x16, 0xcc, 0xf8, 0x06, 0x81, 0x8c, 0xe9, 0x1a, 0xb7, 0x79, 0x37, 0x36, 0x5a, 0xf9, 0x0b, 0xbf, 0x74, 0xa3, 0x5b, 0xe6, 0xb4, 0x0b, 0x8e, 0xed, 0xf2, 0x78, 0x5e, 0x42, 0x87, 0x4d,
+    };
+    secret u8[114] ct_s;
+    u8[114] ct_p;
+    for (usize i = 0; i < 114; i++)
+    invariant i <= 114
+    decreases 114 - i {
+        ct_s[i] = 0;
+        ct_p[i] = 0;
+    }
+    chacha20_xor(key, 1, nonce, pt, ct_s);
+    for (usize i = 0; i < 114; i++)
+    invariant i <= 114
+    decreases 114 - i {
+        ct_p[i] = declassify(ct_s[i]);
+    }
+    return eq_bytes(ct_p, expected);
+}
+
 bool test_rfc8439_poly1305() {
     const secret u8[32] key = {
         0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8, 0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd, 0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
@@ -1010,6 +1039,10 @@ i32 main() {
     if (!test_rfc8439_chacha_block()) {
         print(b"FAIL: RFC 8439 2.3.2 ChaCha20 block");
         return 1;
+    }
+    if (!test_rfc8439_chacha_encrypt()) {
+        print(b"FAIL: RFC 8439 2.4.2 ChaCha20 encrypt");
+        return 5;
     }
     if (!test_rfc8439_poly1305()) {
         print(b"FAIL: RFC 8439 2.5.2 Poly1305 MAC");

@@ -226,11 +226,12 @@ Important rules:
   An unresolved bounds, divisor, shift, overflow, conversion, termination,
   frame, or contract obligation is a compile error.
 - Modules declare `module a.b;`, export public declarations with `pub`, and
-  import dependencies via `import a.b [as alias];`. Compact binary `.rhi` v4
+  import dependencies via `import a.b [as alias];`. Compact binary `.rhi` v5
   interface files are written atomically (`mkstemp` + `rename`) and separate
-  the SHA-256 contract hash (public signatures, layouts, contracts, `spec`
-  bodies, dependency hashes) from body-derived stack/field-mask trailers so
-  private body edits never invalidate downstream interface hashes.
+  the SHA-256 contract hash (public signatures, layouts, contracts,
+  `target_feature` metadata, `spec` bodies, dependency hashes) from
+  body-derived stack/field-mask trailers so private body edits never invalidate
+  downstream interface hashes.
 - Fixed array lengths accept named `const` integer expressions
   (`const usize N = 256; u8[N] buf;` stays stack-allocated with zero `calloc`,
   and works in structs/globals/typedefs). Canonical counting `for` loops
@@ -259,7 +260,8 @@ packet parser with linear session handles, and a compact regular-expression
 matcher. A separate source demonstrates C/C++ exports, and
 [examples/png](examples/png/README.md) provides a full multi-module verified
 RFC 1950/1951 Zlib + ISO 15948 PNG encoder/decoder (SHA-256 identical to
-`zlib 1.2.11` / `libpng 1.6.37` in default mode, with optional `--cfg fast_encode`).
+`zlib 1.2.11` / `libpng 1.6.37` on the standard benchmark and large-image
+fixtures in default mode, with optional `--cfg fast_encode`).
 Every executable is compiled, linked, and run; the foreign source is archived,
 included from generated C/C++ declarations, linked, and called by both host
 languages in the test suite.

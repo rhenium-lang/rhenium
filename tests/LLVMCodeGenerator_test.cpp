@@ -1129,4 +1129,63 @@ export c u64 ct_pick(secret u64 a, secret u64 b, secret u64 x, secret u64 y) {
 			EXPECT_NE(gen.llvm_ir.find("+aes"), std::string::npos);
 		}
 	}
+
+	TEST(RheniumLLVMCodeGenerator, Pass10SeparatesAArch64AesFromPmullAndUsesPointerAbiForTargetFeatureVectors)
+	{
+		// H02: AArch64 `target_feature("aes")` MUST NOT emit `pmull64`; only `target_feature("pmull")` does.
+		{
+			const std::string src = R"rhn(
+target_feature("aes") u64 aes_only_clmul(u64 a, u64 b) {
+    u64 hi = 0;
+    return clmul_u64(a, b, hi);
+}
+export c u64 route(u64 a, u64 b) {
+    if (cpu_has("aes")) { return aes_only_clmul(a, b); }
+    return 0;
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenOptions opts;
+			opts.target_triple = "aarch64-unknown-linux-gnu";
+			opts.cpu           = "generic";
+			opts.optimize      = true;
+			LLVMCodegenResult gen = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_EQ(gen.llvm_ir.find("llvm.aarch64.neon.pmull64"), std::string::npos)
+				<< gen.llvm_ir;
+		}
+
+		// C03: Internal `target_feature("avx2")` taking and returning `u32x8` passes via `ptr` / `sret`.
+		{
+			const std::string src = R"rhn(
+target_feature("avx2") u32x8 add_one(u32x8 x) {
+    wrapping { return x + u32x8(1); }
+}
+export c u32 route(u32 n) {
+    if (cpu_has("avx2")) {
+        const u32x8 r = add_one(u32x8(n));
+        return r[7];
+    }
+    return n;
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.cpu                = "generic";
+			LLVMCodegenResult gen   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("define internal void @add_one(ptr"), std::string::npos)
+				<< gen.llvm_ir;
+		}
+	}
 }  // namespace

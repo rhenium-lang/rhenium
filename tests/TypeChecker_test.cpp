@@ -2427,4 +2427,305 @@ export c secret u64 bad_export_secret(secret u64 x) {
 			EXPECT_TRUE(HasMessage(bad_ct, "exported C/C++ function cannot return a `secret` value"));
 		}
 	}
+
+	TEST(RheniumTypeChecker, AuditSoundnessSecretFeatureAndRefinementRegressions)
+	{
+		// C02: Float-to-int `vcast` rejected even inside `wrapping { ... }`.
+		{
+			Checked bad = TypeCheck(R"rhn(
+u32 bad(float32 f) {
+    wrapping {
+        return vhmax(vcast(u32x4, f32x4(f)));
+    }
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+		}
+
+		// C04: All 5 `secret` erasure paths rejected without `declassify`.
+		{
+			Checked bad_cmp = TypeCheck(R"rhn(
+u32 compare(const secret u8[] a, const secret u8[] b)
+requires a.len >= 16 && b.len >= 16 {
+    return simd_mismatch_u8x16(a, 0, b, 0);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_cmp.model.diagnostics));
+
+			Checked bad_field = TypeCheck(R"rhn(
+struct Values { u32[2] a; }
+u32 leak(secret Values v) { return v.a[0]; }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_field.model.diagnostics));
+
+			Checked bad_float_field = TypeCheck(R"rhn(
+struct Point { float32 a; }
+float32 get(secret Point x) { return x.a; }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_float_field.model.diagnostics));
+
+			Checked bad_secret_float = TypeCheck(R"rhn(
+export c float32 expose(secret u32 x) {
+    f32x4 z = f32x4(0.0);
+    f32x4 product = vfma(f32x4(1.0), vcast(f32x4, u32x4(x)), z);
+    return vhmin(product);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_secret_float.model.diagnostics));
+
+			Checked bad_secret_out = TypeCheck(R"rhn(
+void identity(secret u32 x, out secret u32 y) { y = x; }
+export c u32 observe(secret u32 x) {
+    u32 y = 0;
+    identity(x, y);
+    return y;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_secret_out.model.diagnostics));
+
+			// Secret struct array/slice/pointer/bits/2D-array field decay must preserve secrecy.
+			Checked bad_field_arr_slice = TypeCheck(R"rhn(
+struct B { u8[2] a; }
+u8 first(const u8[] s) requires s.len > 0 { return s[0]; }
+u8 f1(secret B x) { const u8[] s = x.a; return s[0]; }
+u8 f2(secret B x) { return first(x.a); }
+struct M { u8[] a; }
+u8 f3(secret M x) requires x.a.len > 0 { const u8[] s = x.a; return s[0]; }
+struct Bits { u8[2] bits; }
+u8 f4(secret Bits x) { return x.bits[0]; }
+struct Grid { u8[2][2] g; }
+u8 f5(secret Grid x) { const u8[] s = x.g[0]; return s[0]; }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_field_arr_slice.model.diagnostics));
+			EXPECT_GE(bad_field_arr_slice.model.diagnostics.size(), 5u);
+		}
+
+		// C05: Fixed array cannot bind to `out` slice parameter.
+		{
+			Checked bad_out_view = TypeCheck(R"rhn(
+void set(out u8[] view, u8[] src) { view = src; }
+i32 main() {
+    u8[2] arr;
+    u8[2] src;
+    set(arr, src);
+    return 0;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_out_view.model.diagnostics));
+		}
+
+		// C10: `vstore`, `store_le16`, and `mul_wide_u32` high-word output reject refined targets.
+		{
+			Checked bad_vstore = TypeCheck(R"rhn(
+type Small = u8 where 0..=5;
+void put(Small[] a) requires a.len >= 16 { vstore(a, 0, u8x16(34)); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_vstore.model.diagnostics));
+
+			Checked bad_wide = TypeCheck(R"rhn(
+type Small = u8 where 0..=5;
+void put(Small[] a) requires a.len >= 16 { store_le16(a, 0, 34); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_wide.model.diagnostics));
+
+			Checked bad_hi = TypeCheck(R"rhn(
+type Small = u32 where 0..=5;
+i32 main() {
+    Small x = 0;
+    _ = mul_wide_u32(u32.max, u32.max, x);
+    return 0;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_hi.model.diagnostics));
+		}
+
+		// H01: `goto` / labels / loop break cannot bypass `cpu_has(...)` feature dominance.
+		{
+			Checked bad_goto = TypeCheck(R"rhn(
+target_feature("avx2") u64 total(const u8[] xs) requires xs.len >= 32 {
+    return vsad(vload(u8x32, xs, 0), u8x32(0));
+}
+u64 route(const u8[] xs) requires xs.len >= 32 {
+    if (!cpu_has("avx2")) { goto join; }
+join:
+    return total(xs);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_goto.model.diagnostics));
+
+			Checked bad_label = TypeCheck(R"rhn(
+target_feature("avx2") u64 total(const u8[] xs) requires xs.len >= 32 {
+    return vsad(vload(u8x32, xs, 0), u8x32(0));
+}
+u64 route(const u8[] xs) requires xs.len >= 32 {
+    goto skip;
+    if (!cpu_has("avx2")) { return 0; }
+skip:
+    return total(xs);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_label.model.diagnostics));
+		}
+
+		// H03: `reads;` forbids reading unlisted `out` parameter (with or without `modifies`).
+		{
+			Checked bad_read_out = TypeCheck(R"rhn(
+u32 copy(out u32 x) reads; modifies; { return x; }
+u32 copy_no_mod(out u32 x) reads; { return x; }
+void inc_no_read(out u32 x) requires x < 10 modifies x; reads; { x += 1; }
+u32 read_mut_slice_no_mod(u32[] a) requires a.len > 0 reads; { return a[0]; }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_read_out.model.diagnostics));
+			EXPECT_GE(bad_read_out.model.diagnostics.size(), 4u);
+
+			Checked ok_write_only_out = TypeCheck(R"rhn(
+void sink(out u32 p) modifies p; reads; { p = 7; }
+void fwd(out u32 x) modifies x; reads; { sink(x); }
+)rhn");
+			EXPECT_FALSE(HasErrors(ok_write_only_out.model.diagnostics));
+		}
+
+		// H04: Vector lanes cannot be passed as `out` arguments to builtins or user functions.
+		{
+			Checked bad_vec_builtin = TypeCheck(R"rhn(
+i32 main() {
+    u32x4 v = u32x4(7);
+    _ = addc_u32(u32.max, 1, 0, v[2]);
+    return 0;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_vec_builtin.model.diagnostics));
+
+			Checked bad_vec_user = TypeCheck(R"rhn(
+void set(out u32 x) { x = 1; }
+i32 main() {
+    u32x4 v = u32x4(7);
+    set(v[2]);
+    return 0;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_vec_user.model.diagnostics));
+		}
+
+		// C03 C ABI guard: `export c` + `target_feature` + by-value vector rejected.
+		{
+			Checked bad_c_vec = TypeCheck(R"rhn(
+export c target_feature("avx2") u32 bad_abi(u32x8 v) { return vhsum(v); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_c_vec.model.diagnostics));
+		}
+
+		// Security audit regressions:
+		// 1. Secret widening of struct containing mutable slice/pointer rejected.
+		{
+			Checked bad_sec_struct = TypeCheck(R"rhn(
+struct S { u32[] a; }
+void put(secret S s, secret u32 n) requires s.a.len > 0 { s.a[0] = n; }
+u32 leak1(u32[] a, secret u32 n) requires a.len > 0 {
+    S x = { .a = a };
+    secret S y = x;
+    y.a[0] = n;
+    return a[0];
+}
+u32 leak2(u32[] a, secret u32 n) requires a.len > 0 {
+    S x = { .a = a };
+    put(x, n);
+    return a[0];
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_sec_struct.model.diagnostics));
+			EXPECT_GE(bad_sec_struct.model.diagnostics.size(), 2u);
+		}
+
+		// 2. Frame clauses (`modifies`/`reads`) track conditional slice rebinding & struct-wrapped slices.
+		{
+			Checked bad_alias_frames = TypeCheck(R"rhn(
+struct S { u32[] s; }
+void f1(u32[] a, u32[] b, bool q) requires a.len > 0 requires b.len > 0 modifies b; {
+    u32[] v = a;
+    if (q) { v = b; }
+    v[0] = 9;
+}
+u32 f2(u32[] a, u32[] b, bool q) requires a.len > 0 requires b.len > 0 reads b; {
+    u32[] v = a;
+    if (q) { v = b; }
+    return v[0];
+}
+void f3(u32[] a) requires a.len > 0 modifies; {
+    S x = { .s = a };
+    x.s[0] = 9;
+}
+u32 f4(u32[] a) requires a.len > 0 reads; {
+    S x = { .s = a };
+    return x.s[0];
+}
+union U { u32[] s; void none; }
+void f5(u32[] a) requires a.len > 0 modifies; {
+    U u = U { .s = a };
+    match (u) {
+        .s(v) => { if (v.len > 0) { v[0] = 9; } }
+        .none => {}
+    }
+}
+u32 f6(u32[] a) requires a.len > 0 reads; {
+    U u = U { .s = a };
+    match (u) {
+        .s(v) => { if (v.len > 0) { return v[0]; } return 0; }
+        .none => { return 0; }
+    }
+}
+void f7(S[] items) modifies; {
+    for (S x in items) { if (x.s.len > 0) { x.s[0] = 9; } }
+}
+u32 f8(const u32[] a) reads; {
+    u32 acc = 0;
+    for (u32 x in a) { wrapping { acc += x; } }
+    return acc;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_alias_frames.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_alias_frames.model.diagnostics));
+			EXPECT_GE(bad_alias_frames.model.diagnostics.size(), 8u);
+		}
+
+		// 3. Taking address of a SIMD vector/mask lane rejected even inside `unsafe`.
+		{
+			Checked bad_addr_lane = TypeCheck(R"rhn(
+u32 f(u32x4 v) { unsafe { u32* p = &v[0]; return *p; } }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_addr_lane.model.diagnostics));
+		}
+
+		// 4. Recursive pointer structs do not stack-overflow in secret/float/slice/refinement checks.
+		{
+			Checked rec_ok = TypeCheck(R"rhn(
+struct Node { const Node* next; u32 n; }
+void f(secret Node n) { _ = n; }
+)rhn");
+			EXPECT_FALSE(HasErrors(rec_ok.model.diagnostics));
+
+			Checked rec_float = TypeCheck(R"rhn(
+struct FNode { const FNode* next; float32 x; }
+void f(secret FNode n) { _ = n; }
+)rhn");
+			EXPECT_TRUE(HasErrors(rec_float.model.diagnostics));
+		}
+
+		// 5. Effectful builtins (`addc_u32`) rejected inside `lemma` bodies.
+		{
+			Checked bad_lemma_addc = TypeCheck(R"rhn(
+lemma v() { u32 c = 0; _ = addc_u32(1, 2, 0, c); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_lemma_addc.model.diagnostics));
+		}
+
+		// 6. Nested refined element types (`Small[1][]`) cannot alias unrefined mutable `u8[1][]`.
+		{
+			Checked bad_nested_ref = TypeCheck(R"rhn(
+type Small = u8 where 0..=5;
+void f(Small[1][] a) requires a.len > 0 { u8[1][] m = a; m[0][0] = 99; }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_nested_ref.model.diagnostics));
+		}
+	}
 }  // namespace

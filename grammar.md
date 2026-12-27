@@ -52,7 +52,8 @@ function-clause ::= "requires" expression ";"?
 
 type            ::= ("const" | "secret")* qualified-type-name type-suffix* ;
 qualified-type-name ::= IDENT ("." IDENT)? ;
-type-suffix     ::= "*" | "[" INTEGER? "]" ;
+type-suffix     ::= "*" | "[" constant-extent? "]" ;
+constant-extent ::= INTEGER | constant-expression ;
 local-type      ::= type
                   | ("const" | "secret")* qualified-type-name type-suffix* "[" expression "]" ;
 
@@ -176,12 +177,13 @@ Bare `export` and `export c` select C linkage. `export c++` selects the
 GCC/Clang Itanium C++ ABI and maps dotted module components to namespaces.
 
 The expression form of the final local `[...]` suffix denotes a runtime-sized
-automatic array when it is not a single integer literal. It is available only
-on a mutable local declaration, may occur once, and must be the outermost
-suffix. The extent is parsed into the ordinary expression AST; semantic
-analysis requires it to be call-free and unsigned. Function parameters,
-results, globals, and reusable types therefore continue to use only literal
-fixed extents or `[]` slices.
+automatic array when its extent is not a compile-time constant integer
+expression. It is available only on a mutable local declaration, may occur once,
+and must be the outermost suffix. The extent is parsed into the ordinary
+expression AST; semantic analysis requires it to be call-free and unsigned.
+Function parameters, results, globals, and reusable types accept compile-time
+constant integer extents (literals or `const` integer expressions) or `[]`
+slices.
 
 Local declarations omit `var`: `T name = init;` declares a mutable local and
 `const T name = init;` declares an immutable local (for pointer and slice

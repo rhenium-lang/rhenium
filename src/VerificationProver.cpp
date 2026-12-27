@@ -12853,7 +12853,30 @@ namespace Rhenium
 						const bool              src_is_int =
 							src_vt && src_vt->kind == VerificationTypeKind::Vector && src_vt->element
 							&& Type(src_vt->element) && HasCompactDomain(*Type(src_vt->element));
-						if (src_is_int && !instruction.in_wrapping)
+						const bool              src_is_float =
+							src_vt && src_vt->kind == VerificationTypeKind::Vector && src_vt->element
+							&& Type(src_vt->element)
+							&& Type(src_vt->element)->kind == VerificationTypeKind::Float;
+						if (src_is_float)
+						{
+							if (emit)
+							{
+								ProofWitness pw;
+								pw.rule_name = "vector_float_to_int";
+								Obligation(
+									VerificationObligationKind::FloatToIntFits,
+									instruction.origin,
+									false,
+									"cannot establish that float-to-integer `vcast` fits destination "
+									"lanes without poison",
+									"float-to-integer vector casts require proved finite in-range "
+									"lane bounds even inside `wrapping { ... }`",
+									{},
+									std::move(pw)
+								);
+							}
+						}
+						else if (src_is_int && !instruction.in_wrapping)
 						{
 							const bool fits = src_iv.known && FitsType(src_iv.lower, *dst_el)
 							               && FitsType(src_iv.upper, *dst_el);
@@ -13122,6 +13145,17 @@ namespace Rhenium
 						{
 							pw.kind   = ProofWitnessKind::FarkasTree;
 							pw.farkas = std::move(*smt_out.proof);
+						}
+						else if (lanes > 0 && idx_iv.known && idx_iv.lower >= 0
+						         && idx_iv.upper < static_cast<Int128>(lanes))
+						{
+							pw.kind    = ProofWitnessKind::IntervalArithmetic;
+							pw.lhs     = KernelInterval{idx_iv.lower, idx_iv.upper};
+							pw.has_rhs = true;
+							pw.rhs     = KernelInterval{
+                                static_cast<Int128>(lanes),
+                                static_cast<Int128>(lanes)
+                            };
 						}
 						else
 						{
@@ -14683,20 +14717,32 @@ namespace Rhenium
 								const std::uint64_t v = static_cast<std::uint64_t>(iv.lower);
 								if (instruction.operation == VerificationOperation::ByteSwap)
 								{
-									const std::uint64_t sw = res_ty->bit_width == 32
-									                           ? static_cast<std::uint64_t>(
-																	 __builtin_bswap32(
-																		 static_cast<std::uint32_t>(v)
-																	 )
-																 )
-									                           : __builtin_bswap64(v);
-									res = Interval::Exact(static_cast<Int128>(sw));
+									if (res_ty->bit_width == 16)
+									{
+										const std::uint64_t sw = static_cast<std::uint64_t>(
+											__builtin_bswap16(static_cast<std::uint16_t>(v))
+										);
+										res = Interval::Exact(static_cast<Int128>(sw));
+									}
+									else if (res_ty->bit_width == 32)
+									{
+										const std::uint64_t sw = static_cast<std::uint64_t>(
+											__builtin_bswap32(static_cast<std::uint32_t>(v))
+										);
+										res = Interval::Exact(static_cast<Int128>(sw));
+									}
+									else if (res_ty->bit_width == 64)
+									{
+										res = Interval::Exact(
+											static_cast<Int128>(__builtin_bswap64(v))
+										);
+									}
 								}
-								else
+								else if (res_ty->bit_width >= 1 && res_ty->bit_width <= 64)
 								{
-									std::uint32_t x = static_cast<std::uint32_t>(v);
-									std::uint32_t r = 0;
-									for (unsigned bit = 0; bit < 32; ++bit)
+									std::uint64_t x = v;
+									std::uint64_t r = 0;
+									for (unsigned bit = 0; bit < res_ty->bit_width; ++bit)
 									{
 										r = (r << 1u) | (x & 1u);
 										x >>= 1u;
@@ -14705,6 +14751,8 @@ namespace Rhenium
 								}
 							}
 						}
+						if (res.known && (!FitsType(res.lower, *res_ty) || !FitsType(res.upper, *res_ty)))
+							res = DeclaredInterval(*res_ty);
 						if (res.known)
 							facts.intervals.Set(
 								m_terms.ForValue(function.id, instruction.result),
@@ -17820,7 +17868,9 @@ namespace Rhenium
 			h.Bool(fn.is_contract_pure);
 			h.Bool(fn.has_explicit_ensures);
 			h.Bool(fn.has_explicit_modifies);
-			h.U64(fn.modifies_mask);
+			h.U64(fn.modifies_params.size());
+			for (std::uint8_t m: fn.modifies_params)
+				h.Byte(m);
 			h.U64(fn.target_features.size());
 			for (const std::string& feat: fn.target_features)
 				h.Str(feat);
@@ -17964,7 +18014,9 @@ namespace Rhenium
 			h.Bool(fn.is_contract_pure);
 			h.Bool(fn.has_explicit_ensures);
 			h.Bool(fn.has_explicit_modifies);
-			h.U64(fn.modifies_mask);
+			h.U64(fn.modifies_params.size());
+			for (std::uint8_t m: fn.modifies_params)
+				h.Byte(m);
 			for (const VerificationSymbol& s: fn.symbols)
 			{
 				if (s.kind != VerificationSymbolKind::Parameter)

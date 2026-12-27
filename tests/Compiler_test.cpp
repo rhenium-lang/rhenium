@@ -2182,4 +2182,75 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, Pass10MixedFeatureWideVectorAbiAndBitOpsExecuteCorrectlyAtO0AndO2)
+	{
+		const std::string src = R"rhn(
+target_feature("avx2") u32 sum8(u32x8 x) {
+    return vhsum(x);
+}
+target_feature("avx2") u32x8 bump8(u32x8 x) {
+    wrapping { return x + u32x8(3); }
+}
+export c u32 route_sum(u32 n) {
+    if (cpu_has("avx2")) {
+        return sum8(u32x8(n));
+    }
+    return vhsum(u32x8(n));
+}
+export c u32 route_lane7(u32 n) {
+    if (cpu_has("avx2")) {
+        const u32x8 r = bump8(u32x8(n));
+        return r[7];
+    }
+    wrapping { return n + 3; }
+}
+export c i32 check_bitops(u64 x, u16 y) {
+    const u64 r64 = bitreverse64(x);
+    if (r64 != 9223372036854775808) { return 3; }
+    const u16 s16 = bswap16(y);
+    if (s16 != 256) { return 4; }
+    return 0;
+}
+pub u32 plain_sum8(u32x8 x) { return vhsum(x); }
+pub u32x8 plain_make8(u32 n) { return u32x8(n); }
+target_feature("avx2") u32 avx2_calls_plain_arg(u32 n) { return plain_sum8(u32x8(n)); }
+target_feature("avx2") u32 avx2_calls_plain_ret(u32 n) { return vhsum(plain_make8(n)); }
+export c u32 route_reverse_arg(u32 n) {
+    if (cpu_has("avx2")) { return avx2_calls_plain_arg(n); }
+    return vhsum(u32x8(n));
+}
+export c u32 route_reverse_ret(u32 n) {
+    if (cpu_has("avx2")) { return avx2_calls_plain_ret(n); }
+    return vhsum(u32x8(n));
+}
+i32 main() {
+    if (route_sum(57) != 456) { return 1; }
+    if (route_lane7(57) != 60) { return 2; }
+    if (route_reverse_arg(57) != 456) { return 5; }
+    if (route_reverse_ret(57) != 456) { return 6; }
+    assert(bitreverse64(1) == 9223372036854775808);
+    assert(bswap16(1) == 256);
+    const i32 rc = check_bitops(1, 1);
+    if (rc != 0) { return rc; }
+    return 0;
+}
+)rhn";
+		for (bool opt: {false, true})
+		{
+			const std::string output = TemporaryPath();
+			CompileOptions    options;
+			options.input_name  = opt ? "pass10_abi_o2.rhn" : "pass10_abi_o0.rhn";
+			options.output_path = output;
+			options.optimize    = opt;
+			options.cpu         = "generic";
+			CompileResult result = Compiler().Compile(src, options);
+			for (const Diagnostic& diagnostic: result.diagnostics)
+				EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+					<< FormatDiagnostic(diagnostic, options.input_name);
+			ASSERT_TRUE(result.executable_linked);
+			EXPECT_EQ(RunExecutable(output), 0);
+			std::remove(output.c_str());
+		}
+	}
 }  // namespace

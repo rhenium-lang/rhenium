@@ -1132,7 +1132,9 @@ namespace Rhenium
 			}
 
 			std::unordered_set<ObligationKey, ObligationKeyHash> verified_keys;
+			std::unordered_set<ObligationKey, ObligationKeyHash> seen_keys;
 			verified_keys.reserve(certificate.obligations.size());
+			seen_keys.reserve(certificate.obligations.size());
 
 			for (const ObligationCertificate& ob: certificate.obligations)
 			{
@@ -1241,6 +1243,16 @@ namespace Rhenium
 						}
 						break;
 				}
+				if (ob.function_id.IsValid() && ob.instruction_id.IsValid())
+				{
+					seen_keys.insert(
+						ObligationKey{
+							ob.function_id.value,
+							ob.instruction_id.value,
+							static_cast<std::uint8_t>(ob.kind),
+						}
+					);
+				}
 				if (!ok)
 				{
 					add_error(
@@ -1272,7 +1284,7 @@ namespace Rhenium
 				                           VerificationObligationKind       kind)
 				{
 					const ObligationKey key{fn.id.value, inst_idx, static_cast<std::uint8_t>(kind)};
-					if (verified_keys.count(key) == 0)
+					if (verified_keys.count(key) == 0 && seen_keys.count(key) == 0)
 					{
 						SourceSpan span;
 						if (inst.origin.IsValid() && inst.origin.value < module->origins.size())
@@ -1368,6 +1380,62 @@ namespace Rhenium
 										inst,
 										VerificationObligationKind::FloatToIntFits
 									);
+									break;
+								case VerificationOperation::VectorCast:
+									if (inst.type.IsValid() && inst.type.value < module->types.size()
+									    && inst.operand_count >= 1
+									    && inst.first_operand < fn.operands.size())
+									{
+										const VerificationType& dst_vt =
+											module->types[inst.type.value];
+										const ValueId src_v = fn.operands[inst.first_operand];
+										if (dst_vt.kind == VerificationTypeKind::Vector
+										    && dst_vt.element.IsValid()
+										    && dst_vt.element.value < module->types.size()
+										    && src_v.IsValid()
+										    && src_v.value < fn.values.size())
+										{
+											const VerificationType& dst_el =
+												module->types[dst_vt.element.value];
+											const VerificationTypeId src_tid =
+												fn.values[src_v.value].type;
+											if (src_tid.IsValid()
+											    && src_tid.value < module->types.size())
+											{
+												const VerificationType& src_vt =
+													module->types[src_tid.value];
+												if (src_vt.kind == VerificationTypeKind::Vector
+												    && src_vt.element.IsValid()
+												    && src_vt.element.value < module->types.size())
+												{
+													const VerificationType& src_el =
+														module->types[src_vt.element.value];
+													if (src_el.kind == VerificationTypeKind::Float
+													    && dst_el.kind
+													           == VerificationTypeKind::Integer)
+														require_covered(
+															fn,
+															iid.value,
+															inst,
+															VerificationObligationKind::
+																FloatToIntFits
+														);
+													else if (!inst.in_wrapping
+													         && src_el.kind
+													                == VerificationTypeKind::Integer
+													         && dst_el.kind
+													                == VerificationTypeKind::Integer)
+														require_covered(
+															fn,
+															iid.value,
+															inst,
+															VerificationObligationKind::
+																ConversionPreservesValue
+														);
+												}
+											}
+										}
+									}
 									break;
 								case VerificationOperation::Index:
 								case VerificationOperation::VectorExtract:
@@ -1598,7 +1666,9 @@ namespace Rhenium
 			w.Bool(fn.is_lemma);
 			w.Bool(fn.has_explicit_ensures);
 			w.Bool(fn.has_explicit_modifies);
-			w.U64(fn.modifies_mask);
+			w.U32(static_cast<std::uint32_t>(fn.modifies_params.size()));
+			for (std::uint8_t m: fn.modifies_params)
+				w.U8(m);
 			w.U32(static_cast<std::uint32_t>(fn.target_features.size()));
 			for (const std::string& feat: fn.target_features)
 				w.String(feat);

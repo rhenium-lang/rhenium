@@ -370,8 +370,9 @@ u32 n_choose_k(u32 n, u32 k) {
 ```
 
 `T[count] name;` declares a runtime-sized automatic array when `count` is
-not an integer literal. This is an owning local object, not a general
-first-class variable-length-array type. Its rules are:
+not a compile-time constant integer expression (literals and named `const`
+integer expressions declare fixed-size arrays). This is an owning local object,
+not a general first-class variable-length-array type. Its rules are:
 
 - the extent is a call-free unsigned integer expression, evaluated exactly
   once at the declaration;
@@ -814,12 +815,12 @@ import core.util as u;     // binds explicit alias `u`
 - Imported types and symbols are referenced qualified as `alias.Type`,
   `alias.fn(...)`, `alias.Enum.Case`, `alias.Union.Variant(...)`, and
   `alias.global`.
-- `rheniumc --emit-interface[=PATH]` emits a compact binary `.rhi` file
-  containing only public signatures, layouts, contracts, `spec` bodies, and a
-  deterministic 64-bit FNV-1a interface hash plus dependency hashes. Editing
-  private items or runtime function bodies preserves the interface hash, and
-  downstream modules verify purely against `.rhi` contracts without re-proving
-  imported modules.
+- `rheniumc --emit-interface[=PATH]` emits a compact binary `.rhi` v5 file
+  containing only public signatures, layouts, contracts, `target_feature`
+  metadata, `spec` bodies, and a SHA-256 contract hash plus dependency hashes
+  and full payload SHA-256 checksum. Editing private items or runtime function
+  bodies preserves the contract hash, and downstream modules verify purely
+  against `.rhi` contracts without re-proving imported modules.
 - Consumers pass `-I <dir>` / `--module-path <dir>` for separate compilation
   and link `.o`/`.a` inputs, or pass multiple `.rhn` files directly to
   `rheniumc` (which topologically sorts dependencies, rejects import cycles,
@@ -881,16 +882,19 @@ and AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions:
     `vstore_stream` (`!nontemporal`), `vstore_partial`.
   - Arithmetic/DSP: `vadd_sat`, `vsub_sat`, `vmin`, `vmax`, `vabs`, `vabs_diff`,
     `vavg` (truncating `(a+b)>>1`), `vavg_round`, `vfma`.
-  - Conversions & packing: `vcast`, `vwiden_lo`, `vwiden_hi`, `vnarrow_sat`,
-    `vnarrow_trunc`, `vbitcast`.
+  - Conversions & packing: `vcast` (integer-to-integer and integer-to-float;
+    float-to-integer `vcast` is rejected in all arithmetic modes including
+    `wrapping` until per-lane finite range proofs exist), `vwiden_lo`,
+    `vwiden_hi`, `vnarrow_sat`, `vnarrow_trunc`, `vbitcast`.
   - Masks & shuffles: `vselect`, `vmovemask`, `vany`, `vall`, `vmask_first`,
     `vmask_from_bits`, `vshuffle` (compile-time verified indices), `vpshufb`,
     `vzip_lo/hi`, `vunzip_lo/hi`, `vshift_lanes_left/right`.
   - Reductions & dot products: `vhsum`, `vhsum_wide`, `vhmin`, `vhmax`, `vsad`,
     `vdot_i16`, `vdot_u8_i8`, `vdot_u8_u8`, plus `simd_mismatch_u8x16`.
 - **Portable assembly builtins**:
-  - Carry-chain & wide multiply: `addc_u32/64`, `subb_u32/64` (exact `[0, 1]`
-    carry/borrow-out), `mul_wide_u32/u64/i64`, `umulh_u64`, `smulh_i64`.
+  - Carry-chain & wide multiply: `addc_u32/64`, `subb_u32/64` (masks `carry_in`
+    to its low bit `carry_in & 1` and produces an exact `[0, 1]` carry/borrow-out),
+    `mul_wide_u32/u64/i64`, `umulh_u64`, `smulh_i64`.
   - Bit manipulation & GF(2): `rotl32/64`, `rotr32/64`, `ctz32/64`, `clz32/64`,
     `popcnt32/64`, `bswap16/32/64`, `bitreverse32/64`, `pext32/64`, `pdep32/64`,
     `clmul_u64`, `clmul_u64x2`.
@@ -997,9 +1001,9 @@ bounds check or emit an unchecked GEP.
 
 Implemented and tested end to end:
 
-- modules, `import a.b [as alias];`, `pub` visibility, compact binary `.rhi`
-  module interfaces with FNV-1a dependency hashing, and topologically sorted
-  multi-file compilation/linking;
+- modules, `import a.b [as alias];`, `pub` visibility, compact binary `.rhi` v5
+  module interfaces with SHA-256 contract and dependency hashing, and
+  topologically sorted multi-file compilation/linking;
 - global constants, `struct` (with `const` fields and checked `invariant`s),
   linear `consume struct`, opaque `extern struct`, tagged `union`, enum,
   type aliases and `where` refinement types, `must_use` + `_ = expr;`,

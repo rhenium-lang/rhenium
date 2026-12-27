@@ -578,5 +578,39 @@ u32 caller() { return callee(5); }
 			const KernelVerifyResult check = VerifyProofCertificate(built.module, stripped);
 			EXPECT_FALSE(check.ok);
 		}
+
+		// Vector lane extract & insert emit elementary IntervalArithmetic witnesses accepted by --strict-kernel.
+		{
+			const std::string src = R"rhn(
+u32 lane_val(u32x4 v, usize i) requires i < 4 {
+    v[0] = 1;
+    return v[i];
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel           sem   = TypeChecker().Check(*parsed.module);
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			VerificationProofResult proof = ProveVerificationIR(built.module);
+			ASSERT_TRUE(proof.complete);
+
+			KernelVerifyOptions kopts;
+			kopts.strict_kernel     = true;
+			kopts.check_ir_coverage = true;
+			const KernelVerifyResult strict_ok =
+				VerifyProofCertificate(built.module, proof.certificate, kopts);
+			EXPECT_TRUE(strict_ok.ok);
+
+			// L07: Rejected strict witness must NOT emit a duplicate "missing certificate" diagnostic.
+			ProofCertificate downgraded = proof.certificate;
+			ASSERT_FALSE(downgraded.obligations.empty());
+			downgraded.obligations[0].witness.kind      = ProofWitnessKind::DomainStep;
+			downgraded.obligations[0].witness.rule_name = "synthetic_domain_step";
+			const KernelVerifyResult check =
+				VerifyProofCertificate(built.module, downgraded, kopts);
+			EXPECT_FALSE(check.ok);
+			for (const Diagnostic& d: check.diagnostics)
+				EXPECT_EQ(d.message.find("missing certificate"), std::string::npos) << d.message;
+		}
 	}
 }  // namespace

@@ -2318,6 +2318,41 @@ namespace Rhenium
 				return std::pair{*first, expression.text == ".." ? *last - 1 : *last};
 			}
 
+			bool TypeContainsVectorOrMask(const Type& type) const
+			{
+				std::unordered_set<std::string> visited;
+				auto walk = [&](const auto& self, const Type& cur) -> bool
+				{
+					if (cur.IsVector() || cur.IsVectorMask())
+						return true;
+					if ((cur.kind == Type::Kind::Array || cur.kind == Type::Kind::DynamicArray)
+					    && cur.element)
+						return self(self, *cur.element);
+					if (cur.kind == Type::Kind::Struct)
+					{
+						if (!visited.insert("S:" + cur.name).second)
+							return false;
+						const auto it = m_semantics.structs.find(cur.name);
+						if (it != m_semantics.structs.end())
+							for (const StructFieldSymbol& f: it->second.fields)
+								if (self(self, f.type))
+									return true;
+					}
+					if (cur.kind == Type::Kind::Union)
+					{
+						if (!visited.insert("U:" + cur.name).second)
+							return false;
+						const auto it = m_semantics.unions.find(cur.name);
+						if (it != m_semantics.unions.end())
+							for (const UnionVariantSymbol& v: it->second.variants)
+								if (self(self, v.type))
+									return true;
+					}
+					return false;
+				};
+				return walk(walk, type);
+			}
+
 			bool PassStructByConstPointer(
 				const FunctionSymbol&  symbol,
 				const ParameterSymbol& parameter
@@ -2326,6 +2361,24 @@ namespace Rhenium
 				return !parameter.out && parameter.is_const
 				    && parameter.type.kind == Type::Kind::Struct
 				    && symbol.export_linkage == ExportLinkage::None && !symbol.is_extern;
+			}
+
+			bool PassParamByPointer(
+				const FunctionSymbol&  symbol,
+				const ParameterSymbol& parameter
+			) const
+			{
+				if (PassStructByConstPointer(symbol, parameter))
+					return true;
+				return !parameter.out && symbol.export_linkage == ExportLinkage::None
+				    && !symbol.is_extern && TypeContainsVectorOrMask(parameter.type);
+			}
+
+			bool ReturnBySretPointer(const FunctionSymbol& symbol) const
+			{
+				return symbol.export_linkage == ExportLinkage::None && !symbol.is_extern
+				    && symbol.return_type.kind != Type::Kind::Void
+				    && TypeContainsVectorOrMask(symbol.return_type);
 			}
 
 			const void* CallArgRootSymbol(const Expr* expr) const
@@ -2355,10 +2408,13 @@ namespace Rhenium
 					if (!symbol.declaration || symbol.is_spec || symbol.is_lemma)
 						return;
 					const FunctionDecl&      function = *symbol.declaration;
+					const bool               use_sret = ReturnBySretPointer(symbol);
 					std::vector<LLVMTypeRef> parameters;
+					if (use_sret)
+						parameters.push_back(LLVM().LLVMPointerTypeInContext(m_context.get(), 0));
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
-						if (parameter.out || PassStructByConstPointer(symbol, parameter))
+						if (parameter.out || PassParamByPointer(symbol, parameter))
 						{
 							parameters.push_back(
 								LLVM().LLVMPointerTypeInContext(m_context.get(), 0)
@@ -2377,7 +2433,8 @@ namespace Rhenium
 						}
 					}
 					LLVMTypeRef function_type = LLVM().LLVMFunctionType(
-						LowerType(symbol.return_type),
+						use_sret ? LLVM().LLVMVoidTypeInContext(m_context.get())
+						         : LowerType(symbol.return_type),
 						parameters.data(),
 						parameters.size(),
 						false
@@ -2389,11 +2446,20 @@ namespace Rhenium
 					    && function.export_linkage == ExportLinkage::None && !function.is_extern
 					    && function.name != "main")
 						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
-					if (const char* extension = ExtensionAttribute(symbol.return_type))
-						AddAttribute(value, LLVMAttributeReturnIndex, extension);
+					if (!use_sret)
+						if (const char* extension = ExtensionAttribute(symbol.return_type))
+							AddAttribute(value, LLVMAttributeReturnIndex, extension);
 					m_functions.emplace(key, value);
 					m_function_types.emplace(key, function_type);
 					unsigned llvm_index = 0;
+					if (use_sret)
+					{
+						LLVMValueRef sret_param = LLVM().LLVMGetParam(value, llvm_index);
+						LLVM().LLVMSetValueName2(sret_param, "__sret", 6);
+						AddAttribute(value, llvm_index + 1, "noalias");
+						AddAttribute(value, llvm_index + 1, "nonnull");
+						++llvm_index;
+					}
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
 						LLVMValueRef argument = LLVM().LLVMGetParam(value, llvm_index);
@@ -2404,7 +2470,7 @@ namespace Rhenium
 						);
 						if (parameter.noalias)
 							AddAttribute(value, llvm_index + 1, "noalias");
-						if (PassStructByConstPointer(symbol, parameter))
+						if (PassParamByPointer(symbol, parameter))
 						{
 							AddAttribute(value, llvm_index + 1, "readonly");
 							AddAttribute(value, llvm_index + 1, "nonnull");
@@ -3077,7 +3143,7 @@ namespace Rhenium
 					param_types.push_back(LowerDIType(m_current_symbol->return_type));
 					for (const ParameterSymbol& parameter: m_current_symbol->parameters)
 					{
-						if (parameter.out || PassStructByConstPointer(*m_current_symbol, parameter))
+						if (parameter.out || PassParamByPointer(*m_current_symbol, parameter))
 						{
 							const std::uint64_t ptr_bits =
 								static_cast<std::uint64_t>(
@@ -3161,6 +3227,9 @@ namespace Rhenium
 
 				unsigned llvm_index = 0;
 				unsigned arg_index  = 0;
+				m_current_sret      = nullptr;
+				if (ReturnBySretPointer(*m_current_symbol))
+					m_current_sret = LLVM().LLVMGetParam(m_current_function, llvm_index++);
 				for (const ParameterSymbol& parameter: m_current_symbol->parameters)
 				{
 					++arg_index;
@@ -3176,6 +3245,19 @@ namespace Rhenium
 					{
 						local.address  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
 						local.is_const = true;
+					}
+					else if (PassParamByPointer(*m_current_symbol, parameter))
+					{
+						LLVMValueRef ptr = LLVM().LLVMGetParam(m_current_function, llvm_index++);
+						LLVMValueRef val = LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							LowerType(parameter.type),
+							ptr,
+							parameter.name.c_str()
+						);
+						local.address = CreateAlloca(parameter.type, parameter.name);
+						LLVM().LLVMBuildStore(m_builder.get(), val, local.address);
+						local.is_const = false;
 					}
 					else if (parameter.type.kind == Type::Kind::Slice)
 					{
@@ -3292,6 +3374,7 @@ namespace Rhenium
 				m_current_subprogram = nullptr;
 				m_current_symbol     = nullptr;
 				m_current_function   = nullptr;
+				m_current_sret       = nullptr;
 				m_entry_block        = nullptr;
 			}
 
@@ -3824,8 +3907,21 @@ namespace Rhenium
 							);
 							if (materialized)
 							{
-								EmitCleanupsToDepth(0);
-								LLVM().LLVMBuildRet(m_builder.get(), materialized);
+								if (m_current_sret)
+								{
+									LLVM().LLVMBuildStore(
+										m_builder.get(),
+										materialized,
+										m_current_sret
+									);
+									EmitCleanupsToDepth(0);
+									LLVM().LLVMBuildRetVoid(m_builder.get());
+								}
+								else
+								{
+									EmitCleanupsToDepth(0);
+									LLVM().LLVMBuildRet(m_builder.get(), materialized);
+								}
 							}
 						}
 						else
@@ -5713,8 +5809,7 @@ namespace Rhenium
 								"clmul.hi"
 							);
 						}
-						else if (IsAArch64Target()
-						         && (HasTargetFeature("aes") || HasTargetFeature("pmull")))
+						else if (IsAArch64Target() && HasTargetFeature("pmull"))
 						{
 							LLVMTypeRef i8_ty   = LLVM().LLVMInt8TypeInContext(m_context.get());
 							LLVMTypeRef v16i8   = LLVM().LLVMVectorType(i8_ty, 16);
@@ -5793,8 +5888,7 @@ namespace Rhenium
 						LLVMTypeRef i8_ty = LLVM().LLVMInt8TypeInContext(m_context.get());
 						LLVMTypeRef v16i8 = LLVM().LLVMVectorType(i8_ty, 16);
 						LLVMValueRef prod_raw =
-							(IsAArch64Target()
-							 && (HasTargetFeature("aes") || HasTargetFeature("pmull")))
+							(IsAArch64Target() && HasTargetFeature("pmull"))
 								? EmitIntrinsicCall(
 									  "llvm.aarch64.neon.pmull64",
 									  v16i8,
@@ -7541,7 +7635,14 @@ namespace Rhenium
 							has_unknown_mutated = true;
 					}
 				}
+				const bool                use_sret  = ReturnBySretPointer(symbol);
+				LLVMValueRef              sret_slot = nullptr;
 				std::vector<LLVMValueRef> arguments;
+				if (use_sret)
+				{
+					sret_slot = CreateAlloca(symbol.return_type, "sret.tmp");
+					arguments.push_back(sret_slot);
+				}
 				for (std::size_t index = 0; index < symbol.parameters.size(); ++index)
 				{
 					const ParameterSymbol& parameter = symbol.parameters[index];
@@ -7549,11 +7650,13 @@ namespace Rhenium
 					{
 						arguments.push_back(EmitAddress(*expression.arguments[index]));
 					}
-					else if (PassStructByConstPointer(symbol, parameter))
+					else if (PassParamByPointer(symbol, parameter))
 					{
 						const Expr&           arg_expr = *expression.arguments[index];
 						const ExpressionInfo* arg_info = m_semantics.Get(&arg_expr);
 						const void*           arg_root = CallArgRootSymbol(&arg_expr);
+						const bool            can_borrow_directly =
+							PassStructByConstPointer(symbol, parameter);
 						// Check whether `arg_expr` accesses memory through a slice or pointer
 						// indirection (which could alias another mutable slice/pointer argument
 						// even when their syntactic root symbols differ).
@@ -7600,7 +7703,8 @@ namespace Rhenium
 									   arg_root
 								   ) != mutated_roots.end());
 						LLVMValueRef ptr = nullptr;
-						if (!may_alias_mutated && arg_info && arg_info->is_lvalue)
+						if (can_borrow_directly && !may_alias_mutated && arg_info
+						    && arg_info->is_lvalue)
 							ptr = EmitAddress(arg_expr);
 						if (!ptr)
 						{
@@ -7610,7 +7714,10 @@ namespace Rhenium
                                 parameter.type,
                                 arg_expr.span
                             );
-							ptr = CreateAlloca(parameter.type, "const.struct.arg");
+							ptr = CreateAlloca(
+								parameter.type,
+								can_borrow_directly ? "const.struct.arg" : "indirect.arg"
+							);
 							if (val)
 								LLVM().LLVMBuildStore(m_builder.get(), val, ptr);
 						}
@@ -7632,30 +7739,46 @@ namespace Rhenium
 						));
 					}
 				}
-				result.value = LLVM().LLVMBuildCall2(
+				LLVMValueRef call_inst = LLVM().LLVMBuildCall2(
 					m_builder.get(),
 					m_function_types.at(name),
 					m_functions.at(name),
 					arguments.data(),
 					arguments.size(),
-					type.kind == Type::Kind::Void ? "" : "call"
+					(use_sret || type.kind == Type::Kind::Void) ? "" : "call"
 				);
-				if (const char* extension = ExtensionAttribute(symbol.return_type))
-					AddCallAttribute(result.value, LLVMAttributeReturnIndex, extension);
+				if (!use_sret)
+					if (const char* extension = ExtensionAttribute(symbol.return_type))
+						AddCallAttribute(call_inst, LLVMAttributeReturnIndex, extension);
 				unsigned llvm_index = 0;
+				if (use_sret)
+				{
+					AddCallAttribute(call_inst, llvm_index + 1, "noalias");
+					AddCallAttribute(call_inst, llvm_index + 1, "nonnull");
+					++llvm_index;
+				}
 				for (const ParameterSymbol& parameter: symbol.parameters)
 				{
-					if (PassStructByConstPointer(symbol, parameter))
+					if (PassParamByPointer(symbol, parameter))
 					{
-						AddCallAttribute(result.value, llvm_index + 1, "readonly");
-						AddCallAttribute(result.value, llvm_index + 1, "nonnull");
+						AddCallAttribute(call_inst, llvm_index + 1, "readonly");
+						AddCallAttribute(call_inst, llvm_index + 1, "nonnull");
 					}
 					else if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
 						if (const char* extension = ExtensionAttribute(parameter.type))
-							AddCallAttribute(result.value, llvm_index + 1, extension);
+							AddCallAttribute(call_inst, llvm_index + 1, extension);
 					llvm_index +=
 						parameter.type.kind == Type::Kind::Slice && !parameter.out ? 2 : 1;
 				}
+				if (use_sret)
+					result.value = LLVM().LLVMBuildLoad2(
+						m_builder.get(),
+						LowerType(symbol.return_type),
+						sret_slot,
+						"sret.load"
+					);
+				else
+					result.value = call_inst;
 				return result;
 			}
 
@@ -8066,6 +8189,7 @@ namespace Rhenium
 			std::uint32_t                                      m_wrapping_depth   = 0;
 			const FunctionSymbol*                              m_current_symbol   = nullptr;
 			LLVMValueRef                                       m_current_function = nullptr;
+			LLVMValueRef                                       m_current_sret     = nullptr;
 			LLVMBasicBlockRef                                  m_entry_block      = nullptr;
 			LLVMValueRef                                       m_host_write       = nullptr;
 			LLVMTypeRef                                        m_host_write_type  = nullptr;

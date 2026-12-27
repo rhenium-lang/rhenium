@@ -3076,8 +3076,6 @@ struct BitReader {
 };
 
 void br_align_byte(out BitReader br)
-requires br.bits <= 64
-ensures br.bits <= 64
 {
     const u32 drop = br.bits & 7;
     if (drop > 0 && drop <= br.bits) {
@@ -3087,8 +3085,6 @@ ensures br.bits <= 64
 }
 
 void br_align_via_wrapper(out BitReader br)
-requires br.bits <= 64
-ensures br.bits <= 64
 {
     br_align_byte(br);
 }
@@ -3267,5 +3263,131 @@ bool bad() {
 }
 )rhn");
 		ASSERT_TRUE(HasErrors(bad_cfg.semantics.diagnostics));
+	}
+
+	TEST(RheniumVerificationProver, AuditRemediationAliasRefinementUnsafeAndCountingForRegressions)
+	{
+		// R3: Non-`noalias` mutable slice parameters may alias; write to `b` invalidates `a`.
+		{
+			ProvedSource bad = Prove(R"rhn(
+u8 alias_params(u8[] a, u8[] b, const u8[] table)
+requires a.len >= 1 && b.len >= 1 && table.len == 10
+{
+    a[0] = 0;
+    b[0] = 99;
+    return table[usize(a[0])];
+}
+)rhn");
+			EXPECT_FALSE(bad.proof.complete);
+		}
+
+		// R3: Local slice aliasing a slice/array invalidates element facts on writes.
+		{
+			ProvedSource bad = Prove(R"rhn(
+u8 alias_local(u8[] s, const u8[] table)
+requires s.len >= 1 && table.len == 10
+{
+    s[0] = 0;
+    u8[] alias = s;
+    alias[0] = 99;
+    return table[usize(s[0])];
+}
+)rhn");
+			EXPECT_FALSE(bad.proof.complete);
+		}
+
+		// R4: `store_le32` invalidates cached element/region facts on target slice.
+		{
+			ProvedSource bad = Prove(R"rhn(
+u8 store_le_inval(u8[] s, const u8[] table)
+requires s.len >= 4 && table.len == 10
+{
+    s[0] = 0;
+    store_le32(s, 0, 0x99999999);
+    return table[usize(s[0])];
+}
+)rhn");
+			EXPECT_FALSE(bad.proof.complete);
+		}
+
+		// R5: Array literal element refinement, `out` param refinement, and deep nested
+		// indexed struct invariant writes are all checked.
+		{
+			ProvedSource bad_lit = Prove(R"rhn(
+type Tiny = u8 where 0..=10;
+u8 bad(u8 x) {
+    Tiny[2] arr = { 1, x };
+    return arr[1];
+}
+)rhn");
+			EXPECT_FALSE(bad_lit.proof.complete);
+
+			ProvedSource bad_out = Prove(R"rhn(
+type Tiny = u8 where 0..=10;
+void bad(out Tiny t, u8 x) {
+    t = x;
+}
+)rhn");
+			EXPECT_FALSE(bad_out.proof.complete);
+
+			ProvedSource bad_deep = Prove(R"rhn(
+struct Inner { u8 v; invariant v <= 10; }
+struct Outer { Inner inner; }
+void bad(Outer[] arr, u8 x) requires arr.len >= 1 {
+    arr[0].inner.v = x;
+}
+)rhn");
+			EXPECT_FALSE(bad_deep.proof.complete);
+		}
+
+		// Unsafe pointer escape: both `extern unsafe` pointer call and `*p = 99`
+		// invalidate address-taken locals (`&idx`).
+		{
+			ProvedSource bad_ext = Prove(R"rhn(
+extern unsafe void c_mutate(usize* p);
+u8 leak(const u8[] buf) requires buf.len == 10 {
+    usize idx = 0;
+    unsafe { usize* p = &idx; c_mutate(p); }
+    return buf[idx];
+}
+)rhn");
+			EXPECT_FALSE(bad_ext.proof.complete);
+
+			ProvedSource bad_deref = Prove(R"rhn(
+u8 deref_leak(const u8[] buf) requires buf.len == 10 {
+    usize idx = 0;
+    unsafe { usize* p = &idx; *p = 99; }
+    return buf[idx];
+}
+)rhn");
+			EXPECT_FALSE(bad_deref.proof.complete);
+		}
+
+		// Step 3: Canonical counting `for` loops auto-prove `i >= 0` (signed) and
+		// `i >= start` (offset) without manual `invariant` boilerplate!
+		{
+			ProvedSource ok = Prove(R"rhn(
+u32 sum_signed_and_offset(const u8[] buf, usize start, usize end)
+requires start <= end && end <= buf.len && buf.len <= 1000
+{
+    u32 total = 0;
+    for (i32 i = 0; i < 10; i++) {
+        if (usize(i) < buf.len && total <= 1000000) {
+            total += u32(buf[usize(i)]);
+        }
+    }
+    for (usize j = start; j < end; j++) {
+        if (total <= 2000000) {
+            total += u32(buf[j]);
+        }
+    }
+    return total;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+			EXPECT_TRUE(ok.proof.complete)
+				<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+		}
 	}
 }  // namespace

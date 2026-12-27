@@ -33,19 +33,6 @@ namespace Rhenium
 				HashByte(h, static_cast<std::uint8_t>((v >> (i * 8u)) & 0xffu));
 		}
 
-		void HashU64(std::uint64_t& h, std::uint64_t v)
-		{
-			for (unsigned i = 0; i < 8; ++i)
-				HashByte(h, static_cast<std::uint8_t>((v >> (i * 8u)) & 0xffu));
-		}
-
-		void HashBytes(std::uint64_t& h, const void* data, std::size_t size)
-		{
-			const auto* p = static_cast<const std::uint8_t*>(data);
-			for (std::size_t i = 0; i < size; ++i)
-				HashByte(h, p[i]);
-		}
-
 		bool CheckedAdd128(KernelInt128 a, KernelInt128 b, KernelInt128& out)
 		{
 			if ((b > 0 && a > kI128Max - b) || (b < 0 && a < kI128Min - b))
@@ -203,6 +190,38 @@ namespace Rhenium
 			return true;
 		}
 
+		bool FloorDiv128(KernelInt128 a, KernelInt128 b, KernelInt128& out)
+		{
+			if (b <= 0)
+				return false;
+			KernelInt128 q = a / b;
+			KernelInt128 r = a % b;
+			if (r < 0)
+			{
+				if (q == kI128Min)
+					return false;
+				--q;
+			}
+			out = q;
+			return true;
+		}
+
+		bool CeilDiv128(KernelInt128 a, KernelInt128 b, KernelInt128& out)
+		{
+			if (b <= 0)
+				return false;
+			KernelInt128 q = a / b;
+			KernelInt128 r = a % b;
+			if (r > 0)
+			{
+				if (q == kI128Max)
+					return false;
+				++q;
+			}
+			out = q;
+			return true;
+		}
+
 		bool VerifySmallDomainNode(
 			const std::vector<KernelLinearConstraint>& active,
 			const KernelProofNode&                     node,
@@ -214,12 +233,105 @@ namespace Rhenium
 				error_out = "small-domain witness has invalid variable count";
 				return false;
 			}
-			std::uint64_t total_points = 1;
-			for (const auto& [var, box]: node.small_domain_boxes)
+			// Derive tightest unary lower/upper bounds for each variable directly
+			// from `active` so a small-domain witness cannot forge an arbitrary box
+			// that excludes actual solutions outside the box.
+			struct DerivedVarBounds
 			{
-				(void)var;
+				bool         has_lo = false;
+				bool         has_hi = false;
+				KernelInt128 lo     = 0;
+				KernelInt128 hi     = 0;
+			};
+			std::unordered_map<std::uint32_t, DerivedVarBounds> derived_bounds;
+			for (const KernelLinearConstraint& c: active)
+			{
+				std::uint32_t single_var   = 0;
+				KernelInt128  single_coeff = 0;
+				std::size_t   nonzero      = 0;
+				for (const auto& [v, coeff]: c.terms)
+				{
+					if (coeff == 0)
+						continue;
+					if (nonzero == 0)
+					{
+						single_var   = v;
+						single_coeff = coeff;
+						nonzero      = 1;
+					}
+					else if (v == single_var)
+					{
+						if (!CheckedAdd128(single_coeff, coeff, single_coeff))
+						{
+							nonzero = 2;
+							break;
+						}
+						if (single_coeff == 0)
+							nonzero = 0;
+					}
+					else
+					{
+						nonzero = 2;
+						break;
+					}
+				}
+				if (nonzero != 1)
+					continue;
+				DerivedVarBounds& db = derived_bounds[single_var];
+				if (single_coeff > 0)
+				{
+					KernelInt128 hi = 0;
+					if (FloorDiv128(c.rhs, single_coeff, hi))
+					{
+						if (!db.has_hi || hi < db.hi)
+						{
+							db.has_hi = true;
+							db.hi     = hi;
+						}
+					}
+				}
+				else
+				{
+					// single_coeff * v <= c.rhs  <=>  (-single_coeff) * v >= -c.rhs
+					if (single_coeff == kI128Min || c.rhs == kI128Min)
+						continue;
+					KernelInt128 lo = 0;
+					if (CeilDiv128(-c.rhs, -single_coeff, lo))
+					{
+						if (!db.has_lo || lo > db.lo)
+						{
+							db.has_lo = true;
+							db.lo     = lo;
+						}
+					}
+				}
+			}
+
+			std::unordered_map<std::uint32_t, std::size_t> var_slot;
+			std::uint64_t                                  total_points = 1;
+			for (std::size_t i = 0; i < node.small_domain_boxes.size(); ++i)
+			{
+				const std::uint32_t  var = node.small_domain_boxes[i].first;
+				const KernelInterval box = node.small_domain_boxes[i].second;
+				if (!var_slot.emplace(var, i).second)
+				{
+					error_out = "small-domain witness contains duplicate variable v"
+					          + std::to_string(var);
+					return false;
+				}
 				if (box.lo > box.hi)
-					return true;  // Empty domain is trivially unsatisfiable.
+				{
+					error_out = "small-domain witness has inverted box endpoints (lo > hi)";
+					return false;
+				}
+				const auto db_it = derived_bounds.find(var);
+				if (db_it == derived_bounds.end() || !db_it->second.has_lo || !db_it->second.has_hi
+				    || db_it->second.lo < box.lo || db_it->second.hi > box.hi)
+				{
+					error_out = "small-domain witness box for v" + std::to_string(var)
+					          + " is not entailed by active unary constraints";
+					return false;
+				}
 				KernelInt128 span = 0;
 				if (!CheckedSub128(box.hi, box.lo, span) || span < 0 || span > 4096)
 				{
@@ -234,10 +346,6 @@ namespace Rhenium
 				}
 				total_points *= count;
 			}
-			// Every variable referenced in active constraints must be covered by the box.
-			std::unordered_map<std::uint32_t, std::size_t> var_slot;
-			for (std::size_t i = 0; i < node.small_domain_boxes.size(); ++i)
-				var_slot[node.small_domain_boxes[i].first] = i;
 
 			// Keep only constraints whose variables all lie inside the finite box.
 			std::vector<const KernelLinearConstraint*> covered;
@@ -659,8 +767,16 @@ namespace Rhenium
 			double hi = w.float_hi;
 			if (w.float_bit_width == 32)
 			{
-				lo = static_cast<double>(static_cast<float>(lo));
-				hi = static_cast<double>(static_cast<float>(hi));
+				// Sound outward rounding to IEEE binary32: round `lo` downward and `hi`
+				// upward so the verified box encloses every representable binary32 value.
+				float f_lo = static_cast<float>(lo);
+				if (std::isfinite(f_lo) && static_cast<double>(f_lo) > lo)
+					f_lo = std::nextafterf(f_lo, -std::numeric_limits<float>::infinity());
+				float f_hi = static_cast<float>(hi);
+				if (std::isfinite(f_hi) && static_cast<double>(f_hi) < hi)
+					f_hi = std::nextafterf(f_hi, std::numeric_limits<float>::infinity());
+				lo = static_cast<double>(f_lo);
+				hi = static_cast<double>(f_hi);
 				if (!std::isfinite(lo) || !std::isfinite(hi))
 				{
 					error_out = "float32 endpoint rounds to infinity";
@@ -809,7 +925,7 @@ namespace Rhenium
 		// =========================================================================
 
 		constexpr char          kCertMagic[4]   = {'R', 'C', 'R', 'T'};
-		constexpr std::uint32_t kCertVersion    = 1;
+		constexpr std::uint32_t kCertVersion    = kProofCertificateVersion;
 
 		class ByteWriter
 		{
@@ -838,7 +954,7 @@ namespace Rhenium
 				std::memcpy(&bits, &d, sizeof(bits));
 				U64(bits);
 			}
-			void String(const std::string& s)
+			void String(std::string_view s)
 			{
 				U32(static_cast<std::uint32_t>(s.size()));
 				m_buf.insert(m_buf.end(), s.begin(), s.end());
@@ -1036,6 +1152,41 @@ namespace Rhenium
 						}
 						break;
 					case ProofWitnessKind::IntervalArithmetic:
+						if (module && ob.function_id.IsValid()
+						    && ob.function_id.value < module->functions.size()
+						    && ob.instruction_id.IsValid()
+						    && ob.instruction_id.value
+						           < module->functions[ob.function_id.value].instructions.size())
+						{
+							const VerificationInstruction& inst =
+								module->functions[ob.function_id.value]
+									.instructions[ob.instruction_id.value];
+							if (ob.kind == VerificationObligationKind::ArithmeticFits
+							    && ob.witness.operation != inst.operation)
+							{
+								err = "interval witness operation does not match VerificationIR "
+								      "instruction";
+								break;
+							}
+							if ((ob.kind == VerificationObligationKind::ArithmeticFits
+							     || ob.kind == VerificationObligationKind::SignedDivisionFits
+							     || ob.kind
+							            == VerificationObligationKind::ConversionPreservesValue)
+							    && inst.type.IsValid()
+							    && inst.type.value < module->types.size())
+							{
+								const VerificationType& it = module->types[inst.type.value];
+								if ((it.kind == VerificationTypeKind::Integer
+								     || it.kind == VerificationTypeKind::Enum)
+								    && (ob.witness.target_bit_width != it.bit_width
+								        || ob.witness.target_is_signed != it.is_signed))
+								{
+									err = "interval witness target type does not match "
+									      "VerificationIR instruction";
+									break;
+								}
+							}
+						}
 						ok = VerifyIntervalWitness(ob.kind, ob.witness, err);
 						if (ok)
 						{
@@ -1311,6 +1462,38 @@ namespace Rhenium
 											VerificationObligationKind::RefinementHolds
 										);
 									break;
+								case VerificationOperation::RawPointer:
+									if (!inst.in_unsafe)
+										require_covered(
+											fn,
+											iid.value,
+											inst,
+											VerificationObligationKind::RawPointerSafety
+										);
+									break;
+								case VerificationOperation::Call:
+									if (inst.callee.IsValid()
+									    && inst.callee.value < module->functions.size())
+									{
+										const VerificationFunction& callee =
+											module->functions[inst.callee.value];
+										bool has_assume = false;
+										for (const VerificationInstruction& ci: callee.instructions)
+											if (ci.operation == VerificationOperation::Assume)
+											{
+												has_assume = true;
+												break;
+											}
+										if (has_assume && callee.entry.IsValid()
+										    && callee.entry.value < callee.blocks.size())
+											require_covered(
+												fn,
+												iid.value,
+												inst,
+												VerificationObligationKind::RequiresClause
+											);
+									}
+									break;
 								default: break;
 							}
 							iid = inst.next;
@@ -1358,65 +1541,167 @@ namespace Rhenium
 
 	std::uint64_t ComputeVerificationIRHash(const VerificationModule& module)
 	{
-		std::uint64_t h = kFnvOffset;
-		HashU32(h, static_cast<std::uint32_t>(module.types.size()));
+		// Read strings directly from the module table so `rhenium_proof_kernel`
+		// stays 100% independent of `VerificationIR.cpp` (standalone TCB binary).
+		auto module_string = [&](VerificationStringId id) -> std::string_view
+		{
+			if (!id.IsValid() || id.value >= module.strings.size())
+				return {};
+			const VerificationString& rec = module.strings[id.value];
+			if (rec.offset > module.string_bytes.size()
+			    || rec.length > module.string_bytes.size() - rec.offset)
+				return {};
+			return std::string_view(module.string_bytes.data() + rec.offset, rec.length);
+		};
+		ByteWriter w;
+		w.U32(static_cast<std::uint32_t>(module.types.size()));
 		for (const VerificationType& t: module.types)
 		{
-			HashByte(h, static_cast<std::uint8_t>(t.kind));
-			HashU32(h, t.element.value);
-			HashU64(h, t.array_length);
-			HashU64(h, t.byte_size);
-			HashU32(h, t.bit_width);
-			HashByte(h, t.is_signed ? 1u : 0u);
-			HashByte(h, t.is_const ? 1u : 0u);
+			w.U8(static_cast<std::uint8_t>(t.kind));
+			w.U32(t.element.value);
+			w.U64(t.array_length);
+			w.U64(t.byte_size);
+			w.U32(t.bit_width);
+			w.Bool(t.is_signed);
+			w.Bool(t.is_const);
+			w.String(module_string(t.name));
 		}
-		HashU32(h, static_cast<std::uint32_t>(module.enum_case_values.size()));
+		w.U32(static_cast<std::uint32_t>(module.enums.size()));
+		for (const VerificationEnum& e: module.enums)
+		{
+			w.String(module_string(e.name));
+			w.U32(e.type.value);
+			w.U32(e.first_case);
+			w.U32(e.case_count);
+		}
+		w.U32(static_cast<std::uint32_t>(module.enum_case_values.size()));
 		for (std::uint64_t cv: module.enum_case_values)
-			HashU64(h, cv);
-		HashU32(h, static_cast<std::uint32_t>(module.functions.size()));
+			w.U64(cv);
+		w.U32(static_cast<std::uint32_t>(module.functions.size()));
 		for (const VerificationFunction& fn: module.functions)
 		{
-			HashU32(h, fn.id.value);
-			HashU32(h, fn.return_type.value);
-			HashU32(h, fn.entry.value);
-			HashByte(h, fn.is_imported ? 1u : 0u);
-			HashByte(h, fn.is_extern ? 1u : 0u);
-			HashByte(h, fn.is_spec ? 1u : 0u);
-			HashByte(h, fn.is_lemma ? 1u : 0u);
-			HashU32(h, static_cast<std::uint32_t>(fn.blocks.size()));
+			w.U32(fn.id.value);
+			w.String(module_string(fn.name));
+			w.U32(fn.return_type.value);
+			w.U32(fn.entry.value);
+			w.U32(fn.ensures_block.value);
+			w.Bool(fn.is_imported);
+			w.Bool(fn.is_extern);
+			w.Bool(fn.is_spec);
+			w.Bool(fn.is_lemma);
+			w.Bool(fn.has_explicit_ensures);
+			w.Bool(fn.has_explicit_modifies);
+			w.U64(fn.modifies_mask);
+			w.U32(static_cast<std::uint32_t>(fn.symbols.size()));
+			for (const VerificationSymbol& s: fn.symbols)
+			{
+				w.U8(static_cast<std::uint8_t>(s.kind));
+				w.U32(s.type.value);
+				w.U32(s.place.value);
+				w.U32(s.snapshot_of.value);
+				w.Bool(s.is_mutable);
+				w.Bool(s.noalias);
+				w.Bool(s.out);
+			}
+			w.U32(static_cast<std::uint32_t>(fn.places.size()));
+			for (const VerificationPlace& p: fn.places)
+			{
+				w.U8(static_cast<std::uint8_t>(p.kind));
+				w.U32(p.symbol.value);
+				w.U32(p.type.value);
+				w.U32(p.region.value);
+				w.U32(p.parent.value);
+				w.U32(p.field_index);
+				w.Bool(p.is_mutable);
+			}
+			w.U32(static_cast<std::uint32_t>(fn.regions.size()));
+			for (const VerificationRegion& r: fn.regions)
+			{
+				w.U8(static_cast<std::uint8_t>(r.kind));
+				w.U32(r.root.value);
+				w.U32(r.parent.value);
+				w.Bool(r.has_const_element_range);
+				w.U64(r.const_element_min_mag);
+				w.Bool(r.const_element_min_neg);
+				w.U64(r.const_element_max_mag);
+				w.Bool(r.const_element_max_neg);
+			}
+			w.U32(static_cast<std::uint32_t>(fn.address_taken_places.size()));
+			for (PlaceId p: fn.address_taken_places)
+				w.U32(p.value);
+			w.U32(static_cast<std::uint32_t>(fn.region_alias_edges.size()));
+			for (const auto& [a, b]: fn.region_alias_edges)
+			{
+				w.U32(a.value);
+				w.U32(b.value);
+			}
+			w.U32(static_cast<std::uint32_t>(fn.unknown_alias_regions.size()));
+			for (RegionId r: fn.unknown_alias_regions)
+				w.U32(r.value);
+			w.U32(static_cast<std::uint32_t>(fn.blocks.size()));
 			for (const VerificationBlock& blk: fn.blocks)
 			{
-				HashU32(h, blk.first_instruction.value);
-				HashByte(h, static_cast<std::uint8_t>(blk.terminator.kind));
-				HashU32(h, blk.terminator.value.value);
-				HashU32(h, blk.terminator.first_edge);
-				HashU32(h, blk.terminator.edge_count);
+				w.U32(blk.first_instruction.value);
+				w.U32(blk.last_instruction.value);
+				w.U8(static_cast<std::uint8_t>(blk.terminator.kind));
+				w.U32(blk.terminator.value.value);
+				w.U32(blk.terminator.first_edge);
+				w.U32(blk.terminator.edge_count);
 			}
-			HashU32(h, static_cast<std::uint32_t>(fn.instructions.size()));
+			w.U32(static_cast<std::uint32_t>(fn.instructions.size()));
 			for (const VerificationInstruction& inst: fn.instructions)
 			{
-				HashByte(h, static_cast<std::uint8_t>(inst.operation));
-				HashU32(h, inst.type.value);
-				HashU32(h, inst.place.value);
-				HashU32(h, inst.callee.value);
-				HashU32(h, inst.first_operand);
-				HashU32(h, inst.operand_count);
-				HashU64(h, inst.immediate);
-				HashByte(h, static_cast<std::uint8_t>(inst.invariant_role));
-				HashByte(h, inst.in_wrapping ? 1u : 0u);
-				HashByte(h, inst.in_unsafe ? 1u : 0u);
-				HashByte(h, inst.immediate_negative ? 1u : 0u);
+				w.U8(static_cast<std::uint8_t>(inst.operation));
+				w.U32(inst.next.value);
+				w.U32(inst.result.value);
+				w.U32(inst.type.value);
+				w.U32(inst.place.value);
+				w.U32(inst.region.value);
+				w.U32(inst.callee.value);
+				w.U32(inst.sub_block.value);
+				w.String(module_string(inst.member));
+				w.U32(inst.first_operand);
+				w.U32(inst.operand_count);
+				w.U32(inst.first_phi_input);
+				w.U32(inst.phi_input_count);
+				w.U32(inst.first_effect);
+				w.U32(inst.effect_count);
+				w.U64(inst.immediate);
+				w.U8(static_cast<std::uint8_t>(inst.invariant_role));
+				w.Bool(inst.in_wrapping);
+				w.Bool(inst.in_unsafe);
+				w.Bool(inst.immediate_negative);
 			}
+			w.U32(static_cast<std::uint32_t>(fn.operands.size()));
 			for (const ValueId& op: fn.operands)
-				HashU32(h, op.value);
+				w.U32(op.value);
+			w.U32(static_cast<std::uint32_t>(fn.phi_inputs.size()));
+			for (const VerificationPhiInput& phi: fn.phi_inputs)
+			{
+				w.U32(phi.predecessor.value);
+				w.U32(phi.value.value);
+			}
+			w.U32(static_cast<std::uint32_t>(fn.effects.size()));
+			for (const VerificationEffect& ef: fn.effects)
+			{
+				w.U8(static_cast<std::uint8_t>(ef.kind));
+				w.U32(ef.place.value);
+				w.U32(ef.region.value);
+			}
+			w.U32(static_cast<std::uint32_t>(fn.edges.size()));
 			for (const VerificationEdge& edge: fn.edges)
 			{
-				HashU32(h, edge.from.value);
-				HashU32(h, edge.to.value);
-				HashByte(h, static_cast<std::uint8_t>(edge.kind));
+				w.U32(edge.from.value);
+				w.U32(edge.to.value);
+				w.U32(edge.condition.value);
+				w.U8(static_cast<std::uint8_t>(edge.kind));
+				w.U64(edge.case_lower);
+				w.U64(edge.case_upper);
+				w.Bool(edge.case_lower_negative);
+				w.Bool(edge.case_upper_negative);
 			}
 		}
-		return h;
+		return Sha256U64(w.Data().data(), w.Data().size());
 	}
 
 	bool VerifyFarkasCertificate(
@@ -1584,9 +1869,9 @@ namespace Rhenium
 			}
 		}
 
-		std::uint64_t checksum = kFnvOffset;
-		HashBytes(checksum, w.Data().data(), w.Data().size());
-		w.U64(checksum);
+		const auto digest = Sha256(w.Data().data(), w.Data().size());
+		for (std::uint8_t b: digest)
+			w.U8(b);
 		return w.Take();
 	}
 
@@ -1596,7 +1881,7 @@ namespace Rhenium
 		std::string&        error_out
 	)
 	{
-		if (!data || size < 16)
+		if (!data || size < 40)
 		{
 			error_out = "proof certificate file is too small";
 			return std::nullopt;
@@ -1606,17 +1891,14 @@ namespace Rhenium
 			error_out = "invalid proof certificate magic header (expected `RCRT`)";
 			return std::nullopt;
 		}
-		std::uint64_t expected_checksum = kFnvOffset;
-		HashBytes(expected_checksum, data, size - 8);
-		ByteReader    tail(data + size - 8, 8);
-		const std::uint64_t stored_checksum = tail.U64();
-		if (stored_checksum != expected_checksum)
+		const auto expected_digest = Sha256(data, size - 32);
+		if (std::memcmp(expected_digest.data(), data + size - 32, 32) != 0)
 		{
 			error_out = "proof certificate checksum mismatch (file corrupted or tampered)";
 			return std::nullopt;
 		}
 
-		ByteReader r(data + 4, size - 12);
+		ByteReader r(data + 4, size - 36);
 		ProofCertificate cert;
 		cert.format_version = r.U32();
 		if (cert.format_version != kCertVersion)

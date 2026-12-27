@@ -427,6 +427,9 @@ namespace Rhenium
 		std::vector<VerificationPhiInput>    phi_inputs;
 		std::vector<VerificationEffect>      effects;
 		std::vector<VerificationEdge>        edges;
+		std::vector<PlaceId>                 address_taken_places;
+		std::vector<std::pair<RegionId, RegionId>> region_alias_edges;
+		std::vector<RegionId>                unknown_alias_regions;
 		std::vector<bool>                    out_param_fields_known;
 		std::vector<std::uint64_t>           out_param_written_masks;
 		bool                                  is_extern = false;

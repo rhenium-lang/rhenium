@@ -1857,11 +1857,31 @@ namespace Rhenium
 								structure.declaration
 									? static_cast<unsigned>(structure.declaration->span.begin.line)
 									: 0u;
+							// Insert a replaceable forward declaration first so recursive
+							// pointer structs (`struct Node { Node* next; }`) terminate cleanly.
+							constexpr unsigned kDwTagStructureType = 0x13u;
+							LLVMMetadataRef    temp_di =
+								LLVM().LLVMDIBuilderCreateReplaceableCompositeType(
+									m_di_builder.get(),
+									kDwTagStructureType,
+									type.name.c_str(),
+									type.name.size(),
+									m_di_file,
+									m_di_file,
+									line,
+									0,
+									structure.size * 8,
+									static_cast<std::uint32_t>(structure.align * 8),
+									LLVMDIFlagFwdDecl,
+									"",
+									0
+								);
+							m_di_types[cache_key] = temp_di;
 							std::vector<LLVMMetadataRef> members;
 							members.reserve(structure.fields.size());
 							for (const StructFieldSymbol& field: structure.fields)
 							{
-								LLVMMetadataRef ftype = LowerDIType(field.type);
+								LLVMMetadataRef     ftype = LowerDIType(field.type);
 								const std::uint64_t fsize = DITypeSizeBits(field.type);
 								const std::uint32_t falign =
 									static_cast<std::uint32_t>(
@@ -1899,7 +1919,8 @@ namespace Rhenium
 								"",
 								0
 							);
-							m_di_types.emplace(cache_key, di);
+							m_di_types[cache_key] = di;
+							LLVM().LLVMMetadataReplaceAllUsesWith(temp_di, di);
 							return di;
 						}
 					case Type::Kind::Union:
@@ -1916,9 +1937,12 @@ namespace Rhenium
 								tagged.declaration
 									? static_cast<unsigned>(tagged.declaration->span.begin.line)
 									: 0u;
-							LLVMMetadataRef tag_ty = LowerDIType(
-								Type::Integer(tagged.tag_bit_width, false, "u8")
-							);
+							const std::uint32_t tag_bits =
+								std::max<std::uint32_t>(8, tagged.tag_bit_width);
+							const std::string tag_name = "u" + std::to_string(tag_bits);
+							LLVMMetadataRef   tag_ty   = LowerDIType(
+                                Type::Integer(tag_bits, false, tag_name)
+                            );
 							std::vector<LLVMMetadataRef> members;
 							members.push_back(LLVM().LLVMDIBuilderCreateMemberType(
 								m_di_builder.get(),
@@ -1927,8 +1951,8 @@ namespace Rhenium
 								3,
 								m_di_file,
 								line,
-								std::max<std::uint32_t>(8, tagged.tag_bit_width),
-								8,
+								tag_bits,
+								tag_bits,
 								0,
 								LLVMDIFlagZero,
 								tag_ty
@@ -2304,6 +2328,49 @@ namespace Rhenium
 				m_entry_block        = nullptr;
 			}
 
+			unsigned TypeABIAlignment(const Type& type) const
+			{
+				switch (type.kind)
+				{
+					case Type::Kind::Bool: return 1;
+					case Type::Kind::Integer:
+					case Type::Kind::Enum:
+						if (type.bit_width <= 8)
+							return 1;
+						if (type.bit_width <= 16)
+							return 2;
+						if (type.bit_width <= 32)
+							return 4;
+						if (type.bit_width <= 64)
+							return 8;
+						return 16;
+					case Type::Kind::Float:
+						if (type.bit_width <= 16)
+							return 2;
+						if (type.bit_width <= 32)
+							return 4;
+						if (type.bit_width <= 64)
+							return 8;
+						return 16;
+					case Type::Kind::Pointer:
+					case Type::Kind::Slice:
+					case Type::Kind::DynamicArray: return 8;
+					case Type::Kind::Array:
+						return type.element ? TypeABIAlignment(*type.element) : 1;
+					case Type::Kind::Struct:
+						if (const auto it = m_semantics.structs.find(type.name);
+						    it != m_semantics.structs.end() && it->second.align > 0)
+							return static_cast<unsigned>(it->second.align);
+						return 1;
+					case Type::Kind::Union:
+						if (const auto it = m_semantics.unions.find(type.name);
+						    it != m_semantics.unions.end() && it->second.align > 0)
+							return static_cast<unsigned>(it->second.align);
+						return 1;
+					default: return 0;
+				}
+			}
+
 			LLVMValueRef CreateAlloca(const Type& type, const std::string& name)
 			{
 				BuilderPtr   alloca_builder(LLVM().LLVMCreateBuilderInContext(m_context.get()));
@@ -2312,7 +2379,11 @@ namespace Rhenium
 					LLVM().LLVMPositionBuilderBefore(alloca_builder.get(), first);
 				else
 					LLVM().LLVMPositionBuilderAtEnd(alloca_builder.get(), m_entry_block);
-				return LLVM().LLVMBuildAlloca(alloca_builder.get(), LowerType(type), name.c_str());
+				LLVMValueRef alloca_inst =
+					LLVM().LLVMBuildAlloca(alloca_builder.get(), LowerType(type), name.c_str());
+				if (const unsigned align = TypeABIAlignment(type); align > 1)
+					LLVM().LLVMSetAlignment(alloca_inst, align);
+				return alloca_inst;
 			}
 
 			void DeclareAutomaticStorageRuntime()
@@ -4290,10 +4361,15 @@ namespace Rhenium
 						LLVMTypeRef  i1ty    = LLVM().LLVMInt1TypeInContext(m_context.get());
 						LLVMTypeRef  ptys[2] = {i16ty, i1ty};
 						LLVMTypeRef  fty     = LLVM().LLVMFunctionType(i16ty, ptys, 2, 0);
+						const bool   is_big_endian =
+							m_target_data
+							&& LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian;
+						const char*  intrinsic_name =
+							is_big_endian ? "llvm.ctlz.i16" : "llvm.cttz.i16";
 						LLVMValueRef fn =
-							LLVM().LLVMGetNamedFunction(m_module.get(), "llvm.cttz.i16");
+							LLVM().LLVMGetNamedFunction(m_module.get(), intrinsic_name);
 						if (!fn)
-							fn = LLVM().LLVMAddFunction(m_module.get(), "llvm.cttz.i16", fty);
+							fn = LLVM().LLVMAddFunction(m_module.get(), intrinsic_name, fty);
 						LLVMValueRef args[2] = {mask, LLVM().LLVMConstInt(i1ty, 0, false)};
 						LLVMValueRef cnt16   = LLVM().LLVMBuildCall2(
                             m_builder.get(),
@@ -4301,7 +4377,7 @@ namespace Rhenium
                             fn,
                             args,
                             2,
-                            "simd.ctz16"
+                            is_big_endian ? "simd.clz16" : "simd.ctz16"
                         );
 						result.value = LLVM().LLVMBuildZExt(
 							m_builder.get(),
@@ -4528,8 +4604,45 @@ namespace Rhenium
 						const Expr&           arg_expr = *expression.arguments[index];
 						const ExpressionInfo* arg_info = m_semantics.Get(&arg_expr);
 						const void*           arg_root = CallArgRootSymbol(&arg_expr);
-						const bool            may_alias_mutated =
+						// Check whether `arg_expr` accesses memory through a slice or pointer
+						// indirection (which could alias another mutable slice/pointer argument
+						// even when their syntactic root symbols differ).
+						bool arg_through_view_or_ptr = false;
+						{
+							const Expr* cur = &arg_expr;
+							while (cur)
+							{
+								if (cur->kind == Expr::Kind::Unary && cur->text == "*")
+								{
+									arg_through_view_or_ptr = true;
+									break;
+								}
+								if (cur->kind == Expr::Kind::Index && cur->first)
+								{
+									const ExpressionInfo* base_i = m_semantics.Get(cur->first.get());
+									if (base_i
+									    && (base_i->type.kind == Type::Kind::Slice
+									        || base_i->type.kind == Type::Kind::Pointer))
+									{
+										arg_through_view_or_ptr = true;
+										break;
+									}
+									cur = cur->first.get();
+									continue;
+								}
+								if (cur->kind == Expr::Kind::Member && cur->first)
+								{
+									cur = cur->first.get();
+									continue;
+								}
+								break;
+							}
+						}
+						const bool has_any_mutated =
+							has_unknown_mutated || !mutated_roots.empty();
+						const bool may_alias_mutated =
 							has_unknown_mutated
+							|| (has_any_mutated && (!arg_root || arg_through_view_or_ptr))
 							|| (arg_root
 							    && std::find(
 									   mutated_roots.begin(),

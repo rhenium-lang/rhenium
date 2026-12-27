@@ -764,6 +764,7 @@ namespace Rhenium
 			std::uint32_t                   m_wrapping_depth = 0;
 			std::uint32_t                   m_unsafe_depth   = 0;
 			std::vector<PlaceId>            m_address_taken_places;
+			std::unordered_set<const void*> m_ast_address_taken_symbols;
 			std::uint32_t                   m_condition_depth = 0;
 			RegionId                       m_unknown_region;
 			FlatMap<const void*, SymbolId>                m_symbols;
@@ -2134,7 +2135,24 @@ namespace Rhenium
 				}
 			);
 			if (identity)
+			{
 				m_symbols.Insert(identity, symbol);
+				if (m_ast_address_taken_symbols.count(identity) != 0)
+				{
+					if (std::find(
+							m_address_taken_places.begin(),
+							m_address_taken_places.end(),
+							place
+						) == m_address_taken_places.end())
+						m_address_taken_places.push_back(place);
+					if (std::find(
+							m_function.address_taken_places.begin(),
+							m_function.address_taken_places.end(),
+							place
+						) == m_function.address_taken_places.end())
+						m_function.address_taken_places.push_back(place);
+				}
+			}
 			if (type.kind == Type::Kind::Struct)
 				CreateStructFieldPlaces(symbol, place, region, type, origin, is_mutable);
 			else if (type.kind == Type::Kind::Union)
@@ -2494,7 +2512,7 @@ namespace Rhenium
 						m_function.instructions[store.value].region,
 					}
 				);
-				if (!parameter.out && !parameter.type.refinement.empty())
+				if (!parameter.type.refinement.empty())
 				{
 					const PlaceId       param_place = m_function.symbols[symbol.value].place;
 					const InstructionId param_load =
@@ -2510,7 +2528,7 @@ namespace Rhenium
 						origin
 					);
 				}
-				if (!parameter.out && parameter.type.kind == Type::Kind::Struct)
+				if (parameter.type.kind == Type::Kind::Struct)
 				{
 					const auto struct_it = m_model.structs.find(parameter.type.name);
 					if (struct_it != m_model.structs.end() && struct_it->second.contains_invariants)
@@ -2730,7 +2748,55 @@ namespace Rhenium
 
 		void FunctionBuilder::EmitEnsuresChecks(ValueId return_value, OriginId origin)
 		{
-			if (!m_declaration || m_declaration->ensures.empty() || !HasCurrent())
+			if (!m_declaration || !HasCurrent())
+				return;
+			// Verify `out` parameter refinement predicates and struct invariants on every
+			// return path before callers assume them on return.
+			if (!m_function.is_extern && !m_function.is_imported && m_declaration->body)
+			{
+				const auto fn_sym = m_model.functions.find(m_symbol_key);
+				if (fn_sym != m_model.functions.end())
+				{
+					for (const ParameterSymbol& param: fn_sym->second.parameters)
+					{
+						if (!param.out)
+							continue;
+						const SymbolId* sym_id = m_symbols.Find(param.symbol);
+						if (!sym_id || !InRange(*sym_id, m_function.symbols.size()))
+							continue;
+						const PlaceId param_place = m_function.symbols[sym_id->value].place;
+						if (!param.type.refinement.empty())
+						{
+							const InstructionId load =
+								Emit(VerificationOperation::Load, TypeFor(param.type), origin);
+							m_function.instructions[load.value].place = param_place;
+							if (InRange(param_place, m_function.places.size()))
+								m_function.instructions[load.value].region =
+									m_function.places[param_place.value].region;
+							EmitRefinementForValue(
+								param.type,
+								m_function.instructions[load.value].result,
+								VerificationInvariantRole::RefinementCheck,
+								origin
+							);
+						}
+						if (param.type.kind == Type::Kind::Struct)
+						{
+							const auto struct_it = m_model.structs.find(param.type.name);
+							if (struct_it != m_model.structs.end()
+							    && struct_it->second.contains_invariants)
+								EmitStructInvariantsForPlace(
+									param.type,
+									param_place,
+									VerificationInvariantRole::StructCheck,
+									origin,
+									false
+								);
+						}
+					}
+				}
+			}
+			if (m_declaration->ensures.empty() || !HasCurrent())
 				return;
 			const ValueId saved_result = m_ensures_result_value;
 			const bool    saved_body   = m_in_ensures_body;
@@ -3781,6 +3847,32 @@ namespace Rhenium
 							effective_region ? effective_region : UnknownRegion(origin),
 						}
 					);
+				else if (parameter.type.kind == Type::Kind::Pointer)
+				{
+					// A mutable raw pointer argument can alias any address-taken
+					// local or any slice/array region via `raw_ptr(...)`.
+					if (effective_region)
+						AddEffect(
+							instruction,
+							VerificationEffect{
+								VerificationEffectKind::WriteRegion,
+								place,
+								effective_region,
+							}
+						);
+					if (m_unsafe_depth > 0 || callee->is_unsafe || callee->is_extern
+					    || !effective_region)
+						AddEffect(
+							instruction,
+							VerificationEffect{
+								VerificationEffectKind::UnknownWrite,
+								place,
+								UnknownRegion(origin),
+							}
+						);
+					for (PlaceId escaped: m_address_taken_places)
+						AddRecursivePlaceWriteEffects(instruction, escaped, RegionId::Invalid());
+				}
 				else if (effective_region)
 					AddEffect(
 						instruction,
@@ -3791,6 +3883,7 @@ namespace Rhenium
 						}
 					);
 				else
+				{
 					AddEffect(
 						instruction,
 						VerificationEffect{
@@ -3799,6 +3892,26 @@ namespace Rhenium
 							UnknownRegion(origin),
 						}
 					);
+					for (PlaceId escaped: m_address_taken_places)
+						AddRecursivePlaceWriteEffects(instruction, escaped, RegionId::Invalid());
+				}
+			}
+			// An `extern` function without an explicit `modifies` clause (or any
+			// `extern unsafe` function) may mutate previously escaped `&local`
+			// pointers or arbitrary C memory.
+			if (callee->is_extern && (!callee->has_modifies || callee->is_unsafe))
+			{
+				if (m_unsafe_depth > 0 && callee->is_unsafe)
+					AddEffect(
+						instruction,
+						VerificationEffect{
+							VerificationEffectKind::UnknownWrite,
+							PlaceId::Invalid(),
+							UnknownRegion(origin),
+						}
+					);
+				for (PlaceId escaped: m_address_taken_places)
+					AddRecursivePlaceWriteEffects(instruction, escaped, RegionId::Invalid());
 			}
 		}
 
@@ -4532,12 +4645,20 @@ namespace Rhenium
 						{
 							if (const PlaceId addr_place =
 							        PlaceForExpression(*expression.first, origin))
+							{
 								if (std::find(
 										m_address_taken_places.begin(),
 										m_address_taken_places.end(),
 										addr_place
 									) == m_address_taken_places.end())
 									m_address_taken_places.push_back(addr_place);
+								if (std::find(
+										m_function.address_taken_places.begin(),
+										m_function.address_taken_places.end(),
+										addr_place
+									) == m_function.address_taken_places.end())
+									m_function.address_taken_places.push_back(addr_place);
+							}
 						}
 						if (expression.text == "-" && expression.first
 						    && expression.first->kind == Expr::Kind::Integer)
@@ -5084,9 +5205,22 @@ namespace Rhenium
 						}
 						std::vector<ValueId> elements;
 						elements.reserve(expression.initializers.size());
+						const bool check_elem_ref =
+							info->type.kind == Type::Kind::Array && info->type.element
+							&& !info->type.element->refinement.empty();
 						for (const Expr::InitializerItem& item: expression.initializers)
 							if (item.value)
-								elements.push_back(LowerExpression(*item.value, origin));
+							{
+								const ValueId elem_val = LowerExpression(*item.value, origin);
+								if (check_elem_ref && elem_val)
+									EmitRefinementForValue(
+										*info->type.element,
+										elem_val,
+										VerificationInvariantRole::RefinementCheck,
+										origin
+									);
+								elements.push_back(elem_val);
+							}
 						return EmitValue(
 							VerificationOperation::ConstructAggregate,
 							TypeFor(expression),
@@ -5204,7 +5338,8 @@ namespace Rhenium
 								}
 							}
 						}
-						if (statement.array_extent)
+						if (statement.array_extent && type != m_model.statement_types.end()
+						    && type->second.kind == Type::Kind::DynamicArray)
 						{
 							const ValueId extent = LowerExpression(*statement.array_extent, origin);
 							const InstructionId allocation = Emit(
@@ -5280,15 +5415,29 @@ namespace Rhenium
 									&value,
 									1
 								);
-								m_function.instructions[store.value].place = place;
-								m_function.instructions[store.value].region =
-									m_function.places[place.value].region;
+								const RegionId dst_reg = m_function.places[place.value].region;
+								m_function.instructions[store.value].place  = place;
+								m_function.instructions[store.value].region = dst_reg;
+								if (dst_reg
+								    && (type->second.kind == Type::Kind::Slice
+								        || type->second.kind == Type::Kind::Pointer))
+								{
+									const RegionId src_reg =
+										RegionForExpression(*statement.expression, origin);
+									if (src_reg && src_reg != dst_reg)
+										m_function.region_alias_edges.emplace_back(
+											dst_reg,
+											src_reg
+										);
+									else if (!src_reg)
+										m_function.unknown_alias_regions.push_back(dst_reg);
+								}
 								AddEffect(
 									store,
 									VerificationEffect{
 										VerificationEffectKind::WritePlace,
 										place,
-										m_function.instructions[store.value].region,
+										dst_reg,
 									}
 								);
 								if (!type->second.refinement.empty())
@@ -5462,7 +5611,54 @@ namespace Rhenium
 							if (InRange(place, m_function.places.size()))
 								m_function.instructions[store.value].region =
 									m_function.places[place.value].region;
-							if (simple_name)
+							auto writes_through_raw_pointer = [&](const Expr* cur) -> bool
+							{
+								while (cur)
+								{
+									if (cur->kind == Expr::Kind::Unary && cur->text == "*")
+										return true;
+									if (cur->kind == Expr::Kind::Index && cur->first)
+									{
+										if (const ExpressionInfo* base_info =
+										        m_model.Get(cur->first.get());
+										    base_info
+										    && base_info->type.kind == Type::Kind::Pointer)
+											return true;
+										cur = cur->first.get();
+										continue;
+									}
+									if (cur->kind == Expr::Kind::Member && cur->first)
+									{
+										if (const ExpressionInfo* base_info =
+										        m_model.Get(cur->first.get());
+										    base_info
+										    && base_info->type.kind == Type::Kind::Pointer)
+											return true;
+										cur = cur->first.get();
+										continue;
+									}
+									break;
+								}
+								return false;
+							};
+							if (writes_through_raw_pointer(statement.condition.get()))
+							{
+								AddEffect(
+									store,
+									VerificationEffect{
+										VerificationEffectKind::UnknownWrite,
+										place,
+										UnknownRegion(origin),
+									}
+								);
+								for (PlaceId escaped: m_address_taken_places)
+									AddRecursivePlaceWriteEffects(
+										store,
+										escaped,
+										RegionId::Invalid()
+									);
+							}
+							else if (simple_name)
 							{
 								AddEffect(
 									store,
@@ -5501,55 +5697,93 @@ namespace Rhenium
 										RegionId::Invalid()
 									);
 							}
+							if (simple_name && place && target_info
+							    && (target_info->type.kind == Type::Kind::Slice
+							        || target_info->type.kind == Type::Kind::Pointer)
+							    && statement.expression)
+							{
+								const RegionId dst_reg =
+									InRange(place, m_function.places.size())
+										? m_function.places[place.value].region
+										: RegionId::Invalid();
+								if (dst_reg)
+								{
+									const RegionId src_reg =
+										RegionForExpression(*statement.expression, origin);
+									if (src_reg && src_reg != dst_reg)
+										m_function.region_alias_edges.emplace_back(
+											dst_reg,
+											src_reg
+										);
+									else if (!src_reg)
+										m_function.unknown_alias_regions.push_back(dst_reg);
+								}
+							}
 							if (simple_name && statement.condition->kind == Expr::Kind::Member)
 								EmitEnclosingStructInvariantChecks(*statement.condition, origin);
 							else if (!simple_name && statement.condition->kind == Expr::Kind::Member
 							         && statement.condition->first)
 							{
-								const ExpressionInfo* base_info =
-									m_model.Get(statement.condition->first.get());
-								if (base_info && base_info->type.kind == Type::Kind::Struct)
+								// Walk up the entire Member chain (e.g. `arr[i].a.b.c = val`) so
+								// every enclosing struct invariant is verified, not just the
+								// innermost struct.
+								const Expr* cur_member = statement.condition.get();
+								ValueId     cur_val    = value;
+								while (cur_member && cur_member->kind == Expr::Kind::Member
+								       && cur_member->first)
 								{
+									const ExpressionInfo* base_info =
+										m_model.Get(cur_member->first.get());
+									if (!base_info
+									    || base_info->type.kind != Type::Kind::Struct)
+										break;
 									const auto found = m_model.structs.find(base_info->type.name);
-									if (found != m_model.structs.end()
-									    && found->second.has_invariants)
+									if (found == m_model.structs.end())
+										break;
+									const StructSymbol& structure = found->second;
+									const ValueId       base_val  = LowerExpression(
+										*cur_member->first,
+										origin
+									);
+									std::vector<ValueId> field_values;
+									field_values.reserve(structure.fields.size());
+									for (const StructFieldSymbol& field: structure.fields)
 									{
-										const StructSymbol& structure = found->second;
-										const ValueId       base_val  = LowerExpression(
-                                            *statement.condition->first,
-                                            origin
-                                        );
-										std::vector<ValueId> field_values;
-										field_values.reserve(structure.fields.size());
-										for (const StructFieldSymbol& field: structure.fields)
+										if (field.name == cur_member->text)
+											field_values.push_back(cur_val);
+										else
 										{
-											if (field.name == statement.condition->text)
-												field_values.push_back(value);
-											else
-											{
-												const InstructionId extract = Emit(
-													VerificationOperation::Member,
-													TypeFor(field.type),
-													origin,
-													&base_val,
-													1
-												);
-												m_function.instructions[extract.value].member =
-													String(field.name);
-												m_function.instructions[extract.value].immediate =
-													field.index;
-												field_values.push_back(
-													m_function.instructions[extract.value].result
-												);
-											}
+											const InstructionId extract = Emit(
+												VerificationOperation::Member,
+												TypeFor(field.type),
+												origin,
+												&base_val,
+												1
+											);
+											m_function.instructions[extract.value].member =
+												String(field.name);
+											m_function.instructions[extract.value].immediate =
+												field.index;
+											field_values.push_back(
+												m_function.instructions[extract.value].result
+											);
 										}
+									}
+									if (structure.has_invariants)
 										EmitStructInvariantsForValues(
 											structure,
 											field_values,
 											VerificationInvariantRole::StructCheck,
 											origin
 										);
-									}
+									cur_val = EmitValue(
+										VerificationOperation::ConstructAggregate,
+										TypeFor(base_info->type),
+										origin,
+										field_values.data(),
+										field_values.size()
+									);
+									cur_member = cur_member->first.get();
 								}
 							}
 						}
@@ -5766,6 +6000,182 @@ namespace Rhenium
 					{
 						if (statement.initializer)
 							LowerStatement(*statement.initializer, origin);
+						// Auto-synthesize `lo <= i` on canonical counting `for` loops
+						// (`for (T i = lo; i < hi; i++)` / `i += 1`) when the user did
+						// not write explicit `invariant` clauses and `i` is not mutated
+						// in the loop body. This eliminates boilerplate `invariant i >= 0`
+						// on signed C-style loops and `invariant i >= start` on offset loops,
+						// while still emitting full Entry/Assume/BackEdge VerificationIR
+						// invariants checked by the prover and proof kernel.
+						PlaceId auto_idx_place;
+						ValueId auto_lo_val;
+						if (statement.invariants.empty() && m_wrapping_depth == 0
+						    && statement.initializer
+						    && statement.initializer->kind == Stmt::Kind::Variable
+						    && !statement.initializer->is_const
+						    && statement.initializer->expression && statement.condition
+						    && statement.condition->kind == Expr::Kind::Binary
+						    && statement.condition->text == "<" && statement.condition->first
+						    && statement.condition->first->kind == Expr::Kind::Name
+						    && statement.condition->first->text == statement.initializer->name
+						    && statement.iteration
+						    && statement.iteration->kind == Stmt::Kind::Assignment
+						    && statement.iteration->condition
+						    && statement.iteration->condition->kind == Expr::Kind::Name
+						    && statement.iteration->condition->text == statement.initializer->name
+						    && (statement.iteration->operation == "++"
+						        || (statement.iteration->operation == "+="
+						            && statement.iteration->expression
+						            && statement.iteration->expression->kind == Expr::Kind::Integer
+						            && statement.iteration->expression->integer_literal_valid
+						            && statement.iteration->expression->integer_value == 1)))
+						{
+							const auto init_type_it =
+								m_model.statement_types.find(statement.initializer.get());
+							const bool is_unsigned_zero =
+								init_type_it != m_model.statement_types.end()
+								&& init_type_it->second.IsConcreteInteger()
+								&& !init_type_it->second.is_signed
+								&& statement.initializer->expression->kind == Expr::Kind::Integer
+								&& statement.initializer->expression->integer_literal_valid
+								&& statement.initializer->expression->integer_value == 0;
+							if (init_type_it != m_model.statement_types.end()
+							    && init_type_it->second.IsConcreteInteger() && !is_unsigned_zero
+							    && m_ast_address_taken_symbols.count(statement.initializer.get())
+							           == 0)
+							{
+								const void* idx_sym = statement.initializer.get();
+								bool        clean_body = true;
+								auto        check_body = [&](const auto& self, const Stmt* s) -> void
+								{
+									if (!s || !clean_body)
+										return;
+									if (s->kind == Stmt::Kind::Unsafe
+									    || s->kind == Stmt::Kind::Wrapping
+									    || s->kind == Stmt::Kind::Goto)
+									{
+										clean_body = false;
+										return;
+									}
+									if (s->kind == Stmt::Kind::Assignment && s->condition)
+									{
+										const Expr* root = s->condition.get();
+										while (root
+										       && (root->kind == Expr::Kind::Member
+										           || root->kind == Expr::Kind::Index))
+											root = root->first.get();
+										if (root)
+											if (const ExpressionInfo* ri = m_model.Get(root);
+											    ri && ri->symbol == idx_sym)
+											{
+												clean_body = false;
+												return;
+											}
+									}
+									auto check_expr = [&](const auto& eself, const Expr* e) -> void
+									{
+										if (!e || !clean_body)
+											return;
+										if (e->kind == Expr::Kind::Call)
+										{
+											if (const auto cit = m_model.resolved_calls.find(e);
+											    cit != m_model.resolved_calls.end())
+											{
+												if (const auto fit =
+												        m_model.functions.find(cit->second);
+												    fit != m_model.functions.end())
+												{
+													const std::size_t n = std::min(
+														e->arguments.size(),
+														fit->second.parameters.size()
+													);
+													for (std::size_t ai = 0; ai < n; ++ai)
+														if (fit->second.parameters[ai].out
+														    && e->arguments[ai])
+														{
+															if (const ExpressionInfo* ai_info =
+															        m_model.Get(
+																		e->arguments[ai].get()
+																	);
+															    ai_info
+															    && ai_info->symbol == idx_sym)
+															{
+																clean_body = false;
+																return;
+															}
+														}
+												}
+											}
+										}
+										eself(eself, e->first.get());
+										eself(eself, e->second.get());
+										eself(eself, e->third.get());
+										for (const auto& a: e->arguments)
+											eself(eself, a.get());
+										for (const auto& it: e->initializers)
+											eself(eself, it.value.get());
+									};
+									check_expr(check_expr, s->condition.get());
+									check_expr(check_expr, s->expression.get());
+									self(self, s->initializer.get());
+									self(self, s->iteration.get());
+									self(self, s->then_branch.get());
+									self(self, s->else_branch.get());
+									for (const auto& c: s->statements)
+										self(self, c.get());
+									for (const auto& arm: s->arms)
+										self(self, arm.get());
+								};
+								check_body(check_body, statement.then_branch.get());
+								if (clean_body)
+								{
+									const PlaceId p =
+										PlaceForExpression(*statement.condition->first, origin);
+									if (p && InRange(p, m_function.places.size()))
+									{
+										auto_idx_place = p;
+										const InstructionId load = Emit(
+											VerificationOperation::Load,
+											m_function.places[p.value].type,
+											origin
+										);
+										m_function.instructions[load.value].place = p;
+										auto_lo_val =
+											m_function.instructions[load.value].result;
+									}
+								}
+							}
+						}
+						auto emit_auto_lower_bound = [&](VerificationInvariantRole role)
+						{
+							if (!auto_idx_place || !auto_lo_val)
+								return;
+							const InstructionId cur_load = Emit(
+								VerificationOperation::Load,
+								m_function.places[auto_idx_place.value].type,
+								origin
+							);
+							m_function.instructions[cur_load.value].place = auto_idx_place;
+							const ValueId cmp_ops[2] = {
+								auto_lo_val,
+								m_function.instructions[cur_load.value].result,
+							};
+							const ValueId cmp = EmitValue(
+								VerificationOperation::LessEqual,
+								TypeFor(Type::Bool()),
+								origin,
+								cmp_ops,
+								2
+							);
+							const InstructionId inv = Emit(
+								VerificationOperation::LoopInvariant,
+								VerificationTypeId::Invalid(),
+								origin,
+								&cmp,
+								1
+							);
+							m_function.instructions[inv.value].invariant_role = role;
+						};
 						const BlockId header    = NewBlock("for.header", origin);
 						const BlockId body      = NewBlock("for.body", origin);
 						const BlockId iteration = NewBlock("for.iteration", origin);
@@ -5776,6 +6186,8 @@ namespace Rhenium
 								VerificationInvariantRole::Entry,
 								origin
 							);
+						else
+							emit_auto_lower_bound(VerificationInvariantRole::Entry);
 						TerminateJump(header, VerificationEdgeKind::Normal, origin);
 						SetCurrent(header);
 						if (!statement.invariants.empty())
@@ -5784,6 +6196,8 @@ namespace Rhenium
 								VerificationInvariantRole::Assume,
 								origin
 							);
+						else
+							emit_auto_lower_bound(VerificationInvariantRole::Assume);
 						if (statement.condition)
 							TerminateBranch(
 								LowerCondition(*statement.condition, origin),
@@ -5827,6 +6241,8 @@ namespace Rhenium
 									VerificationInvariantRole::BackEdge,
 									origin
 								);
+							else
+								emit_auto_lower_bound(VerificationInvariantRole::BackEdge);
 							TerminateJump(header, VerificationEdgeKind::Normal, origin);
 						}
 						m_loops.pop_back();
@@ -6277,6 +6693,49 @@ namespace Rhenium
 			m_function.origin = m_function_origin;
 			m_function.entry = NewBlock("entry", m_function_origin);
 			SetCurrent(m_function.entry);
+			// Pre-scan the entire function body for address-taken variables (`&x`) BEFORE lowering
+			// so indirect pointer writes in loops or earlier blocks always know every escaped place.
+			if (m_declaration->body)
+			{
+				auto scan_expr = [&](const auto& self, const Expr* e) -> void
+				{
+					if (!e)
+						return;
+					if (e->kind == Expr::Kind::Unary && e->text == "&" && e->first)
+					{
+						const Expr* base = e->first.get();
+						while (base && (base->kind == Expr::Kind::Member
+						                || base->kind == Expr::Kind::Index))
+							base = base->first.get();
+						if (base)
+							if (const ExpressionInfo* bi = m_model.Get(base); bi && bi->symbol)
+								m_ast_address_taken_symbols.insert(bi->symbol);
+					}
+					self(self, e->first.get());
+					self(self, e->second.get());
+					self(self, e->third.get());
+					for (const auto& arg: e->arguments)
+						self(self, arg.get());
+					for (const auto& item: e->initializers)
+						self(self, item.value.get());
+				};
+				auto scan_stmt = [&](const auto& self, const Stmt* s) -> void
+				{
+					if (!s)
+						return;
+					scan_expr(scan_expr, s->condition.get());
+					scan_expr(scan_expr, s->expression.get());
+					self(self, s->initializer.get());
+					self(self, s->iteration.get());
+					self(self, s->then_branch.get());
+					self(self, s->else_branch.get());
+					for (const auto& child: s->statements)
+						self(self, child.get());
+					for (const auto& arm: s->arms)
+						self(self, arm.get());
+				};
+				scan_stmt(scan_stmt, m_declaration->body.get());
+			}
 			RegisterParameters();
 			RegisterLabels(m_declaration->body.get());
 			for (const auto& contract: m_declaration->contracts)

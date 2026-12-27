@@ -228,16 +228,18 @@ ensures u64(result) == choose_bounded(n, k, u64(u32.max) + 1)
     choose_min_eq(n, k, selected, cap);
     u32[selected + 1] dp;
     dp[0] = 1;
-    for (u32 row = 0; row < n; row += 1) invariant row <= n invariant forall (u32 c in 0 ..= selected) u64(dp[c]) == (
-        c <= row ? choose_bounded(row, c, cap) : 0
-    )
+    for (u32 row = 0; row < n; row += 1)
+    invariant row <= n
+    invariant forall (u32 c in 0 ..= selected) u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0)
     decreases n - row {
         u32 column = min(row + 1, selected);
-        for (; column > 0; column -= 1) invariant column <= selected invariant column <= row + 1 invariant forall (
-            u32 c in 0 ..= column
-        ) u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0) invariant forall (u32 c in column + 1 ..= selected) u64(
-            dp[c]
-        ) == (c <= row + 1 ? choose_bounded(row + 1, c, cap) : 0)
+        for (; column > 0; column -= 1)
+        invariant column <= selected
+        invariant column <= row + 1
+        invariant forall (u32 c in 0 ..= column) u64(dp[c]) == (c <= row ? choose_bounded(row, c, cap) : 0)
+        invariant forall (u32 c in column + 1 ..= selected) u64(dp[c]) == (
+            c <= row + 1 ? choose_bounded(row + 1, c, cap) : 0
+        )
         decreases column {
             pascal_update_lemma(n, selected, row, column, cap);
             dp[column] += dp[column - 1];

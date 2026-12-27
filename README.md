@@ -169,19 +169,30 @@ Important rules:
   Failed obligations report concrete verified counterexamples in both text and
   `--diagnostics=json` output. Every completed proof is checked by an isolated
   proof-certificate checking kernel (`:rhenium_proof_kernel`, no dependency on
-  the prover, SMT solver, parser, or LLVM) that independently verifies IR hash,
-  obligation coverage, exact 128-bit Farkas/Branch-and-Bound/DPLL(T) proof
-  trees, interval arithmetic, IEEE float-to-int rounding bounds, and enum case
-  membership; `--emit-certificate` writes a standalone binary `.rhcert` artifact
-  re-checkable offline via `rhenium-verify-cert`, and `--strict-kernel`
-  requires 100% elementary witnesses. `--verify-translation` validates pre-opt
-  against post-`-O2` LLVM IR via formal Alive2 poison/refinement SMT checks,
-  exact bit-width differential execution, and structural safety-invariant
-  audits (or an external `alive-tv` binary via
-  `--translation-validator=alive-tv`). Independent non-imported functions are
-  proved in parallel with deterministic diagnostic ordering; `rhenium-lsp`
-  publishes parse/type diagnostics synchronously and runs per-function
-  incremental proving asynchronously with cancellation on edits. Functions
+  the prover, SMT solver, parser, or LLVM) that independently verifies the
+  SHA-256 `VerificationIR` hash, reachable instruction obligation coverage
+  (including `requires_clause` and `raw_pointer_safety`), witness-to-IR
+  operation/type consistency, exact 128-bit Farkas/Branch-and-Bound/DPLL(T)
+  proof trees, interval arithmetic, outward-rounded IEEE float-to-int bounds,
+  and enum case membership; `--emit-certificate` writes a SHA-256-authenticated
+  binary `.rhcert` v2 artifact re-checkable offline via `rhenium-verify-cert`,
+  and `--strict-kernel` requires 100% elementary witnesses. Note that the kernel
+  verifies mathematical witness validity and IR obligation coverage rather than
+  re-deriving abstract-interpretation facts from source IR—the prover's IR
+  lowering and fact extraction remain part of the TCB alongside the kernel.
+  `--verify-translation` validates pre-opt against post-`-O2` LLVM IR via
+  formal Alive2 poison/refinement SMT checks (scalar arithmetic), exact
+  bit-width differential execution (scalar loops/bitwise), and structural
+  safety-invariant audits (memory/pointer/call functions), or delegates full
+  memory refinement to external `alive-tv` (`--translation-validator=alive-tv`);
+  `--require-formal-tv` rejects structural-only fallbacks. Independent
+  non-imported functions are proved in parallel (LPT scheduling up to 16
+  threads) with deterministic diagnostic ordering; `rhenium-lsp` publishes
+  parse/type diagnostics synchronously, auto-discovers `.rhi` module interfaces
+  (`-I` / `initializationOptions.modulePaths` / sibling `ifaces/`), supports
+  `--cfg` flags, receiver-typed `.` completions, full contract hover, and
+  `$/progress` notifications while running per-function incremental proving
+  asynchronously with cancellation on edits. Functions
   declaring `ensures` are verified opaquely at call sites; all proof-only
   constructs (`spec`, `lemma`, `assert`, contracts) erase completely before
   LLVM emission. Ordinary arithmetic must be proved non-overflowing;
@@ -189,11 +200,17 @@ Important rules:
   An unresolved bounds, divisor, shift, overflow, conversion, termination,
   frame, or contract obligation is a compile error.
 - Modules declare `module a.b;`, export public declarations with `pub`, and
-  import dependencies via `import a.b [as alias];`. Compact binary `.rhi`
-  interface files serialize only public signatures, layouts, contracts, `spec`
-  bodies, and deterministic FNV-1a dependency hashes—omitting private items and
-  runtime bodies so downstream modules verify purely against contracts without
-  re-proving imports.
+  import dependencies via `import a.b [as alias];`. Compact binary `.rhi` v4
+  interface files are written atomically (`mkstemp` + `rename`) and separate
+  the SHA-256 contract hash (public signatures, layouts, contracts, `spec`
+  bodies, dependency hashes) from body-derived stack/field-mask trailers so
+  private body edits never invalidate downstream interface hashes.
+- Fixed array lengths accept named `const` integer expressions
+  (`const usize N = 256; u8[N] buf;` stays stack-allocated with zero `calloc`,
+  and works in structs/globals/typedefs). Canonical counting `for` loops
+  (`for (i32 i = 0; i < n; i++)`, `for (usize i = start; i < end; i++)`)
+  automatically synthesize and verify `lo <= i` lower bounds without manual
+  `invariant` boilerplate.
 - `goto name;` and `name:` provide validated function-local jumps. The prover
   joins resolved predecessor states and iterates backward edges to a
   fail-closed fixed point.

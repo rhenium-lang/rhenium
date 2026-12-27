@@ -101,6 +101,7 @@
 	X(LLVMDIBuilderCreateMemberType)                                                               \
 	X(LLVMDIBuilderCreateParameterVariable)                                                        \
 	X(LLVMDIBuilderCreatePointerType)                                                              \
+	X(LLVMDIBuilderCreateReplaceableCompositeType)                                                 \
 	X(LLVMDIBuilderCreateStructType)                                                               \
 	X(LLVMDIBuilderCreateSubroutineType)                                                           \
 	X(LLVMDIBuilderFinalize)                                                                       \
@@ -139,6 +140,7 @@
 	X(LLVMInt8TypeInContext)                                                                       \
 	X(LLVMIntTypeInContext)                                                                        \
 	X(LLVMIsAInstruction)                                                                          \
+	X(LLVMMetadataReplaceAllUsesWith)                                                              \
 	X(LLVMModuleCreateWithNameInContext)                                                           \
 	X(LLVMPointerTypeInContext)                                                                    \
 	X(LLVMPositionBuilderAtEnd)                                                                    \

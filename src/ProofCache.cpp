@@ -17,21 +17,10 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]        = {'R', 'V', 'C', '\0'};
-		constexpr std::uint32_t kFormatVersion   = 1;
+		constexpr std::uint32_t kFormatVersion   = 2;
 		constexpr std::uint32_t kMaxCacheEntries = 262144;
 		constexpr std::uint32_t kMaxModelValues  = 1024;
 		constexpr std::uint32_t kMaxStringBytes  = 4096;
-
-		std::uint64_t Fnv1a64(const std::uint8_t* data, std::size_t size)
-		{
-			std::uint64_t hash = 14695981039346656037ULL;
-			for (std::size_t i = 0; i < size; ++i)
-			{
-				hash ^= static_cast<std::uint64_t>(data[i]);
-				hash *= 1099511628211ULL;
-			}
-			return hash;
-		}
 
 		void WriteU8(std::vector<std::uint8_t>& buf, std::uint8_t v) { buf.push_back(v); }
 
@@ -131,21 +120,20 @@ namespace Rhenium
 			(std::istreambuf_iterator<char>(in)),
 			std::istreambuf_iterator<char>()
 		);
-		if (bytes.size() < 16)
+		if (bytes.size() < 40)
 			return false;
 		if (std::memcmp(bytes.data(), kMagic, 4) != 0)
 			return false;
 
-		Reader hdr(bytes.data() + 4, 12);
+		Reader              hdr(bytes.data() + 4, 4);
 		const std::uint32_t version = hdr.U32();
-		const std::uint64_t stored_checksum = hdr.U64();
 		if (version != kFormatVersion)
 			return false;
-		const std::uint64_t actual_checksum = Fnv1a64(bytes.data() + 16, bytes.size() - 16);
-		if (stored_checksum != actual_checksum)
+		const auto actual_digest = Sha256(bytes.data() + 40, bytes.size() - 40);
+		if (std::memcmp(bytes.data() + 8, actual_digest.data(), 32) != 0)
 			return false;
 
-		Reader body(bytes.data() + 16, bytes.size() - 16);
+		Reader body(bytes.data() + 40, bytes.size() - 40);
 		const std::uint32_t count = body.U32();
 		if (!body.Ok() || count > kMaxCacheEntries)
 			return false;
@@ -214,10 +202,11 @@ namespace Rhenium
 		}
 
 		std::vector<std::uint8_t> full;
-		full.reserve(16 + payload.size());
+		full.reserve(40 + payload.size());
 		full.insert(full.end(), kMagic, kMagic + 4);
 		WriteU32(full, kFormatVersion);
-		WriteU64(full, Fnv1a64(payload.data(), payload.size()));
+		const auto digest = Sha256(payload.data(), payload.size());
+		full.insert(full.end(), digest.begin(), digest.end());
 		full.insert(full.end(), payload.begin(), payload.end());
 
 		namespace fs = std::filesystem;

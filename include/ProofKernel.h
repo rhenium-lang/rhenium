@@ -171,9 +171,11 @@ namespace Rhenium
 		ProofWitness               witness;
 	};
 
+	constexpr std::uint32_t kProofCertificateVersion = 2;
+
 	struct ProofCertificate
 	{
-		std::uint32_t                      format_version = 1;
+		std::uint32_t                      format_version = kProofCertificateVersion;
 		std::uint64_t                      ir_hash        = 0;
 		std::string                        module_name;
 		std::vector<ObligationCertificate> obligations;
@@ -227,7 +229,7 @@ namespace Rhenium
 		const KernelVerifyOptions& options = {}
 	);
 
-	// Binary `.rhcert` serialization (`"TCRT\0"` v1 + trailing FNV-1a checksum).
+	// Binary `.rhcert` serialization (`"RCRT"` v2 + trailing 32-byte SHA-256 digest).
 	std::vector<std::uint8_t> SerializeProofCertificate(const ProofCertificate& certificate);
 
 	std::optional<ProofCertificate> DeserializeProofCertificate(

@@ -39,6 +39,15 @@
 	X(clang_getEnumConstantDeclUnsignedValue)                                                      \
 	X(clang_Cursor_getNumArguments)                                                                \
 	X(clang_Cursor_getArgument)                                                                    \
+	X(clang_Cursor_getStorageClass)                                                                \
+	X(clang_Cursor_isFunctionInlined)                                                              \
+	X(clang_Cursor_isMacroFunctionLike)                                                            \
+	X(clang_Cursor_Evaluate)                                                                       \
+	X(clang_EvalResult_getKind)                                                                    \
+	X(clang_EvalResult_getAsLongLong)                                                              \
+	X(clang_EvalResult_isUnsignedInt)                                                              \
+	X(clang_EvalResult_getAsUnsigned)                                                              \
+	X(clang_EvalResult_dispose)                                                                    \
 	X(clang_getCanonicalType)                                                                      \
 	X(clang_isConstQualifiedType)                                                                  \
 	X(clang_isRestrictQualifiedType)                                                               \
@@ -284,6 +293,24 @@ namespace Rhenium
 									out << " = " << c.value->text;
 							}
 							out << " }\n";
+						}
+						break;
+					case Decl::Kind::Global:
+						if (decl->global)
+						{
+							out << "pub const " << FormatTypeSyntax(decl->global->type) << " "
+							    << decl->global->name;
+							if (decl->global->value)
+							{
+								out << " = ";
+								if (decl->global->value->kind == Expr::Kind::Unary
+								    && decl->global->value->first)
+									out << decl->global->value->text
+									    << decl->global->value->first->text;
+								else
+									out << decl->global->value->text;
+							}
+							out << ";\n";
 						}
 						break;
 					case Decl::Kind::Function:
@@ -595,6 +622,8 @@ namespace Rhenium
 			std::unordered_map<std::string, CXCursor> typedefs;
 			std::unordered_map<std::string, CXCursor> enums;
 			std::unordered_map<std::string, CXCursor> functions;
+			std::unordered_set<std::string>           static_inline_functions;
+			std::unordered_set<std::string>           object_macros;
 		};
 
 		CXChildVisitResult CollectTopLevelVisitor(
@@ -604,9 +633,9 @@ namespace Rhenium
 		)
 		{
 			(void)parent;
-			auto*             collected = static_cast<CollectedDecls*>(client_data);
-			const CXCursorKind kind     = LibClang().clang_getCursorKind(cursor);
-			const std::string  spelling = ToStdString(LibClang().clang_getCursorSpelling(cursor));
+			auto*              collected = static_cast<CollectedDecls*>(client_data);
+			const CXCursorKind kind      = LibClang().clang_getCursorKind(cursor);
+			const std::string  spelling  = ToStdString(LibClang().clang_getCursorSpelling(cursor));
 			if (spelling.empty())
 				return CXChildVisit_Continue;
 			if (kind == CXCursor_StructDecl || kind == CXCursor_UnionDecl)
@@ -621,13 +650,29 @@ namespace Rhenium
 			{
 				collected->enums[spelling] = cursor;
 			}
+			else if (kind == CXCursor_MacroDefinition)
+			{
+				if (LibClang().clang_Cursor_isMacroFunctionLike(cursor) == 0)
+					collected->object_macros.insert(spelling);
+			}
 			else if (kind == CXCursor_FunctionDecl)
 			{
-				// Prefer a prototype with named arguments over an earlier forward decl if seen.
-				auto it = collected->functions.find(spelling);
-				if (it == collected->functions.end()
-				    || LibClang().clang_Cursor_getNumArguments(cursor) > 0)
-					collected->functions[spelling] = cursor;
+				const bool is_static_or_inline =
+					LibClang().clang_Cursor_getStorageClass(cursor) == CX_SC_Static
+					|| LibClang().clang_Cursor_isFunctionInlined(cursor) != 0;
+				if (is_static_or_inline)
+				{
+					collected->static_inline_functions.insert(spelling);
+				}
+				else
+				{
+					collected->static_inline_functions.erase(spelling);
+					// Prefer a prototype with named arguments over an earlier forward decl if seen.
+					auto it = collected->functions.find(spelling);
+					if (it == collected->functions.end()
+					    || LibClang().clang_Cursor_getNumArguments(cursor) > 0)
+						collected->functions[spelling] = cursor;
+				}
 			}
 			return CXChildVisit_Continue;
 		}
@@ -955,7 +1000,7 @@ namespace Rhenium
 			static_cast<int>(c_argv.size()),
 			&unsaved,
 			1,
-			CXTranslationUnit_None,
+			CXTranslationUnit_DetailedPreprocessingRecord,
 			&tu
 		);
 		if (parse_rc != CXError_Success || tu == nullptr)
@@ -1007,6 +1052,7 @@ namespace Rhenium
 		std::unordered_set<std::string>              imported_enums;
 		std::unordered_set<std::string>              imported_aliases;
 		std::vector<std::string>                     function_imports;
+		std::vector<std::string>                     macro_imports;
 		std::unordered_set<std::string>              seen_imports;
 
 		for (const std::string& sym: spec.imports)
@@ -1242,10 +1288,167 @@ namespace Rhenium
 				continue;
 			}
 
+			if (collected.static_inline_functions.count(sym) != 0)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot directly import `static inline` C function `" + sym + "`",
+					"inline/static C functions have no external link symbol; wrap `" + sym
+						+ "` in a non-static C shim function"
+				);
+				continue;
+			}
+
+			// 5. Object-like C preprocessor integer macro constant (e.g. `#define Z_OK 0`).
+			if (collected.object_macros.count(sym) != 0)
+			{
+				macro_imports.push_back(sym);
+				continue;
+			}
+
 			AddImportError(
 				result.diagnostics,
 				"requested C symbol `" + sym + "` was not found in the specified headers"
 			);
+		}
+
+		// Evaluate requested object-like integer macros via a clean libclang probe so
+		// arbitrary C constant expressions (`(1 << 4) | 2`, `((int)-1)`, nested macros)
+		// resolve with exact target ABI semantics.
+		if (!macro_imports.empty())
+		{
+			std::ostringstream macro_src;
+			macro_src << umbrella_src << "\n";
+			for (std::size_t mi = 0; mi < macro_imports.size(); ++mi)
+				macro_src << "static const __auto_type __rhn_macro_val_" << mi << " = ("
+				          << macro_imports[mi] << ");\n";
+			const std::string macro_text = macro_src.str();
+			CXUnsavedFile     macro_unsaved{};
+			macro_unsaved.Filename = virtual_name.c_str();
+			macro_unsaved.Contents = macro_text.c_str();
+			macro_unsaved.Length   = static_cast<unsigned long>(macro_text.size());
+			CXTranslationUnit macro_tu = nullptr;
+			const CXErrorCode mrc      = LibClang().clang_parseTranslationUnit2(
+                index,
+                virtual_name.c_str(),
+                c_argv.data(),
+                static_cast<int>(c_argv.size()),
+                &macro_unsaved,
+                1,
+                CXTranslationUnit_None,
+                &macro_tu
+            );
+			struct MacroEvalCollector
+			{
+				std::unordered_map<std::string, std::pair<bool, std::uint64_t>> values;
+			};
+			MacroEvalCollector mec;
+			if (mrc == CXError_Success && macro_tu != nullptr)
+			{
+				LibClang().clang_visitChildren(
+					LibClang().clang_getTranslationUnitCursor(macro_tu),
+					[](CXCursor c, CXCursor, CXClientData data) -> CXChildVisitResult
+					{
+						if (LibClang().clang_getCursorKind(c) != CXCursor_VarDecl)
+							return CXChildVisit_Continue;
+						const std::string name =
+							ToStdString(LibClang().clang_getCursorSpelling(c));
+						if (name.rfind("__rhn_macro_val_", 0) != 0)
+							return CXChildVisit_Continue;
+						CXEvalResult ev = LibClang().clang_Cursor_Evaluate(c);
+						if (!ev)
+							return CXChildVisit_Continue;
+						if (LibClang().clang_EvalResult_getKind(ev) == CXEval_Int)
+						{
+							auto* out = static_cast<MacroEvalCollector*>(data);
+							if (LibClang().clang_EvalResult_isUnsignedInt(ev) != 0)
+							{
+								out->values[name] = {
+									true,
+									static_cast<std::uint64_t>(
+										LibClang().clang_EvalResult_getAsUnsigned(ev)
+									),
+								};
+							}
+							else
+							{
+								out->values[name] = {
+									false,
+									static_cast<std::uint64_t>(
+										LibClang().clang_EvalResult_getAsLongLong(ev)
+									),
+								};
+							}
+						}
+						LibClang().clang_EvalResult_dispose(ev);
+						return CXChildVisit_Continue;
+					},
+					&mec
+				);
+				LibClang().clang_disposeTranslationUnit(macro_tu);
+			}
+			for (std::size_t mi = 0; mi < macro_imports.size(); ++mi)
+			{
+				const std::string key = "__rhn_macro_val_" + std::to_string(mi);
+				const auto        it  = mec.values.find(key);
+				if (it == mec.values.end())
+				{
+					AddImportError(
+						result.diagnostics,
+						"cannot import C macro `" + macro_imports[mi]
+							+ "` as an integer constant",
+						"only compile-time integer object-like macros are supported"
+					);
+					continue;
+				}
+				const bool          is_unsigned = it->second.first;
+				const std::uint64_t raw         = it->second.second;
+				auto                g           = std::make_unique<GlobalDecl>();
+				g->is_pub                       = true;
+				g->name                         = macro_imports[mi];
+				if (is_unsigned)
+				{
+					g->type = TypeSyntax::Named("u64", SourceSpan{});
+					auto e  = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
+					e->integer_value         = raw;
+					e->integer_literal_valid = true;
+					e->text                  = std::to_string(raw);
+					e->integer_suffix_offset = static_cast<std::uint32_t>(e->text.size());
+					g->value                 = std::move(e);
+				}
+				else
+				{
+					const std::int64_t sval = static_cast<std::int64_t>(raw);
+					g->type                 = TypeSyntax::Named("i64", SourceSpan{});
+					if (sval < 0)
+					{
+						const std::uint64_t mag =
+							std::uint64_t{0} - static_cast<std::uint64_t>(sval);
+						auto lit = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
+						lit->integer_value         = mag;
+						lit->integer_literal_valid = true;
+						lit->text                  = std::to_string(mag);
+						lit->integer_suffix_offset = static_cast<std::uint32_t>(lit->text.size());
+						auto neg                   = std::make_unique<Expr>(Expr::Kind::Unary, SourceSpan{});
+						neg->text                  = "-";
+						neg->first                 = std::move(lit);
+						g->value                   = std::move(neg);
+					}
+					else
+					{
+						auto e = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
+						e->integer_value         = static_cast<std::uint64_t>(sval);
+						e->integer_literal_valid = true;
+						e->text                  = std::to_string(sval);
+						e->integer_suffix_offset = static_cast<std::uint32_t>(e->text.size());
+						g->value                 = std::move(e);
+					}
+				}
+				auto d    = std::make_unique<Decl>();
+				d->kind   = Decl::Kind::Global;
+				d->global = std::move(g);
+				module->declarations.push_back(std::move(d));
+			}
 		}
 
 		// Second pass: lower imported function declarations.

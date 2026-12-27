@@ -104,7 +104,7 @@ requires destination.len <= usize.max - 3
             if ((v1 & 0x0f) != 0) {
                 return .noncanonical_tail;
             }
-            destination[destination_pos] = prefix.bits[16 .. 24];
+            destination[destination_pos] = prefix.bits[16..24];
             destination_len = destination_pos + 1;
             return .none;
         }
@@ -120,8 +120,8 @@ requires destination.len <= usize.max - 3
             if ((v2 & 0x03) != 0) {
                 return .noncanonical_tail;
             }
-            destination[destination_pos + 0] = first_three.bits[16 .. 24];
-            destination[destination_pos + 1] = first_three.bits[8 .. 16];
+            destination[destination_pos + 0] = first_three.bits[16..24];
+            destination[destination_pos + 1] = first_three.bits[8..16];
             destination_len = destination_pos + 2;
             return .none;
         }
@@ -130,9 +130,9 @@ requires destination.len <= usize.max - 3
             return .invalid_byte;
         }
         const u32 all_four = first_three | u32(v3);
-        destination[destination_pos + 0] = all_four.bits[16 .. 24];
-        destination[destination_pos + 1] = all_four.bits[8 .. 16];
-        destination[destination_pos + 2] = all_four.bits[0 .. 8];
+        destination[destination_pos + 0] = all_four.bits[16..24];
+        destination[destination_pos + 1] = all_four.bits[8..16];
+        destination[destination_pos + 2] = all_four.bits[0..8];
         source_pos += 4;
         destination_pos += 3;
     }

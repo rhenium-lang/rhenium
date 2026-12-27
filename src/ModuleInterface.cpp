@@ -1,11 +1,15 @@
 #include "ModuleInterface.h"
 
+#include "Source.h"
+
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 namespace Rhenium
@@ -13,20 +17,9 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]    = {'R', 'H', 'I', '\0'};
-		constexpr std::uint32_t kFormatVer   = 3;
+		constexpr std::uint32_t kFormatVer   = 4;
 		constexpr std::size_t   kMaxDepth    = 128;
 		constexpr std::uint32_t kMaxVecItems = 65536;
-
-		std::uint64_t Fnv1a64(const std::uint8_t* data, std::size_t size)
-		{
-			std::uint64_t hash = 14695981039346656037ULL;
-			for (std::size_t idx = 0; idx < size; ++idx)
-			{
-				hash ^= static_cast<std::uint64_t>(data[idx]);
-				hash *= 1099511628211ULL;
-			}
-			return hash;
-		}
 
 		class BinaryWriter
 		{
@@ -63,6 +56,7 @@ namespace Rhenium
 				Bool(type.element != nullptr);
 				if (type.element)
 					WriteType(*type.element);
+				WriteExprOpt(type.array_length_expr.get());
 			}
 
 			void WriteExprOpt(const Expr* expr)
@@ -230,6 +224,7 @@ namespace Rhenium
 				type.is_const     = Bool();
 				if (Bool())
 					type.element = std::make_unique<TypeSyntax>(ReadType(depth + 1));
+				type.array_length_expr = ReadExprOpt(depth + 1);
 				return type;
 			}
 
@@ -470,6 +465,11 @@ namespace Rhenium
 				pub_decls.push_back(decl.get());
 
 		payload.U32(static_cast<std::uint32_t>(pub_decls.size()));
+		// Keep body-derived metadata (computed stack frames and `out`-param
+		// field write masks) in a separate trailer so editing a private function
+		// body without changing its public contract preserves `interface_hash`.
+		BinaryWriter body_meta;
+		std::vector<const FunctionDecl*> pub_funcs;
 		for (const Decl* decl: pub_decls)
 		{
 			payload.U8(static_cast<std::uint8_t>(decl->kind));
@@ -541,6 +541,7 @@ namespace Rhenium
 				case Decl::Kind::Function:
 					{
 						const FunctionDecl& f = *decl->function;
+						pub_funcs.push_back(&f);
 						payload.String(f.name);
 						payload.WriteType(f.return_type);
 						payload.U8(static_cast<std::uint8_t>(f.export_linkage));
@@ -553,26 +554,14 @@ namespace Rhenium
 						payload.Bool(f.is_lemma);
 						payload.Bool(f.has_modifies);
 						payload.Bool(f.has_reads);
-						const auto mask_it = fn_out_field_masks.find(f.name);
 						payload.U32(static_cast<std::uint32_t>(f.parameters.size()));
-						for (std::size_t pi = 0; pi < f.parameters.size(); ++pi)
+						for (const auto& p: f.parameters)
 						{
-							const auto& p = f.parameters[pi];
 							payload.String(p.name);
 							payload.WriteType(p.type);
 							payload.Bool(p.noalias);
 							payload.Bool(p.out);
 							payload.Bool(p.is_consume);
-							bool          fields_known = p.out_fields_known;
-							std::uint64_t written_mask = p.out_written_field_mask;
-							if (mask_it != fn_out_field_masks.end()
-							    && pi < mask_it->second.size())
-							{
-								fields_known = mask_it->second[pi].first;
-								written_mask = mask_it->second[pi].second;
-							}
-							payload.Bool(fields_known);
-							payload.U64(written_mask);
 						}
 						payload.U32(static_cast<std::uint32_t>(f.contracts.size()));
 						for (const auto& c: f.contracts)
@@ -590,11 +579,6 @@ namespace Rhenium
 						payload.Bool(f.stack_limit.has_value());
 						if (f.stack_limit)
 							payload.U64(*f.stack_limit);
-						const auto stack_it = fn_stack_bytes.find(f.name);
-						payload.U64(
-							stack_it != fn_stack_bytes.end() ? stack_it->second
-							                                 : f.computed_stack_bytes
-						);
 						// Runtime bodies and lemma bodies are intentionally omitted (opaque
 						// contract boundary); pure spec bodies are included for evaluation/unfolding.
 						payload.WriteStmtOpt(f.is_spec ? f.body.get() : nullptr);
@@ -603,19 +587,55 @@ namespace Rhenium
 			}
 		}
 
-		const auto&         payload_bytes = payload.Bytes();
-		const std::uint64_t hash          = Fnv1a64(payload_bytes.data(), payload_bytes.size());
+		body_meta.U32(static_cast<std::uint32_t>(pub_funcs.size()));
+		for (const FunctionDecl* f: pub_funcs)
+		{
+			const auto stack_it = fn_stack_bytes.find(f->name);
+			body_meta.U64(
+				stack_it != fn_stack_bytes.end() ? stack_it->second : f->computed_stack_bytes
+			);
+			const auto mask_it = fn_out_field_masks.find(f->name);
+			body_meta.U32(static_cast<std::uint32_t>(f->parameters.size()));
+			for (std::size_t pi = 0; pi < f->parameters.size(); ++pi)
+			{
+				bool          fields_known = f->parameters[pi].out_fields_known;
+				std::uint64_t written_mask = f->parameters[pi].out_written_field_mask;
+				if (mask_it != fn_out_field_masks.end() && pi < mask_it->second.size())
+				{
+					fields_known = mask_it->second[pi].first;
+					written_mask = mask_it->second[pi].second;
+				}
+				body_meta.Bool(fields_known);
+				body_meta.U64(written_mask);
+			}
+		}
+
+		const auto&         contract_bytes = payload.Bytes();
+		const auto&         meta_bytes     = body_meta.Bytes();
+		const std::uint64_t contract_hash =
+			Sha256U64(contract_bytes.data(), contract_bytes.size());
+
+		std::vector<std::uint8_t> combined;
+		combined.reserve(4 + contract_bytes.size() + meta_bytes.size());
+		const std::uint32_t contract_len = static_cast<std::uint32_t>(contract_bytes.size());
+		for (unsigned shift = 0; shift < 32; shift += 8)
+			combined.push_back(static_cast<std::uint8_t>((contract_len >> shift) & 0xffu));
+		combined.insert(combined.end(), contract_bytes.begin(), contract_bytes.end());
+		combined.insert(combined.end(), meta_bytes.begin(), meta_bytes.end());
+		const auto file_digest = Sha256(combined.data(), combined.size());
 
 		BinaryWriter full;
 		for (std::uint8_t b: kMagic)
 			full.U8(b);
 		full.U32(kFormatVer);
-		full.U64(hash);
+		full.U64(contract_hash);
+		for (std::uint8_t b: file_digest)
+			full.U8(b);
 
 		InterfaceEmitResult result;
-		result.interface_hash = hash;
+		result.interface_hash = contract_hash;
 		result.bytes          = full.Bytes();
-		result.bytes.insert(result.bytes.end(), payload_bytes.begin(), payload_bytes.end());
+		result.bytes.insert(result.bytes.end(), combined.begin(), combined.end());
 		return result;
 	}
 
@@ -625,9 +645,9 @@ namespace Rhenium
 		std::string&        error_out
 	)
 	{
-		if (size < 16)
+		if (size < 52)
 		{
-			error_out = "module interface is truncated (header smaller than 16 bytes)";
+			error_out = "module interface is truncated (header smaller than 52 bytes)";
 			return std::nullopt;
 		}
 		if (std::memcmp(data, kMagic, 4) != 0)
@@ -635,7 +655,7 @@ namespace Rhenium
 			error_out = "invalid module interface magic header";
 			return std::nullopt;
 		}
-		BinaryReader header(data + 4, 12);
+		BinaryReader header(data + 4, 44);
 		const std::uint32_t version = header.U32();
 		const std::uint64_t hash    = header.U64();
 		if (version != kFormatVer)
@@ -643,14 +663,28 @@ namespace Rhenium
 			error_out = "unsupported module interface format version " + std::to_string(version);
 			return std::nullopt;
 		}
-		const std::uint64_t computed_hash = Fnv1a64(data + 16, size - 16);
-		if (computed_hash != hash)
+		const auto actual_digest = Sha256(data + 48, size - 48);
+		if (std::memcmp(data + 16, actual_digest.data(), 32) != 0)
 		{
 			error_out = "module interface integrity hash mismatch (file is corrupted)";
 			return std::nullopt;
 		}
 
-		BinaryReader reader(data + 16, size - 16);
+		BinaryReader        len_reader(data + 48, 4);
+		const std::uint32_t contract_len = len_reader.U32();
+		if (static_cast<std::size_t>(contract_len) > size - 52)
+		{
+			error_out = "module interface contract section length exceeds file size";
+			return std::nullopt;
+		}
+		const std::uint64_t computed_contract_hash = Sha256U64(data + 52, contract_len);
+		if (computed_contract_hash != hash)
+		{
+			error_out = "module interface contract hash mismatch (file is corrupted)";
+			return std::nullopt;
+		}
+
+		BinaryReader reader(data + 52, contract_len);
 		LoadedModuleInterface loaded;
 		loaded.interface_hash = hash;
 		loaded.module         = std::make_unique<Module>();
@@ -845,13 +879,11 @@ namespace Rhenium
 						for (std::uint32_t pi = 0; pi < param_count && reader.Ok(); ++pi)
 						{
 							Parameter p;
-							p.name                   = reader.String();
-							p.type                   = reader.ReadType();
-							p.noalias                = reader.Bool();
-							p.out                    = reader.Bool();
-							p.is_consume             = reader.Bool();
-							p.out_fields_known       = reader.Bool();
-							p.out_written_field_mask = reader.U64();
+							p.name       = reader.String();
+							p.type       = reader.ReadType();
+							p.noalias    = reader.Bool();
+							p.out        = reader.Bool();
+							p.is_consume = reader.Bool();
 							f->parameters.push_back(std::move(p));
 						}
 						auto read_expr_vec = [&](std::vector<std::unique_ptr<Expr>>& out)
@@ -874,8 +906,7 @@ namespace Rhenium
 						f->decreases = reader.ReadExprOpt();
 						if (reader.Bool())
 							f->stack_limit = reader.U64();
-						f->computed_stack_bytes = reader.U64();
-						f->body      = reader.ReadStmtOpt();
+						f->body        = reader.ReadStmtOpt();
 						decl->function = std::move(f);
 						break;
 					}
@@ -889,6 +920,44 @@ namespace Rhenium
 			return std::nullopt;
 		}
 		if (!reader.AtEnd())
+		{
+			error_out = "trailing bytes at end of module interface contract section";
+			return std::nullopt;
+		}
+
+		// Read body-derived metadata trailer (stack sizes & out-field write masks).
+		BinaryReader meta_reader(data + 52 + contract_len, size - 52 - contract_len);
+		const std::uint32_t meta_fn_count = meta_reader.U32();
+		std::vector<FunctionDecl*> loaded_funcs;
+		for (auto& d: loaded.module->declarations)
+			if (d && d->kind == Decl::Kind::Function && d->function)
+				loaded_funcs.push_back(d->function.get());
+		if (!meta_reader.Ok() || meta_fn_count != loaded_funcs.size())
+		{
+			error_out = "module interface body metadata count mismatch";
+			return std::nullopt;
+		}
+		for (FunctionDecl* f: loaded_funcs)
+		{
+			f->computed_stack_bytes = meta_reader.U64();
+			const std::uint32_t p_count = meta_reader.U32();
+			if (!meta_reader.Ok() || p_count != f->parameters.size())
+			{
+				error_out = "module interface parameter metadata mismatch";
+				return std::nullopt;
+			}
+			for (std::uint32_t pi = 0; pi < p_count && meta_reader.Ok(); ++pi)
+			{
+				f->parameters[pi].out_fields_known       = meta_reader.Bool();
+				f->parameters[pi].out_written_field_mask = meta_reader.U64();
+			}
+		}
+		if (!meta_reader.Ok())
+		{
+			error_out = meta_reader.Error();
+			return std::nullopt;
+		}
+		if (!meta_reader.AtEnd())
 		{
 			error_out = "trailing bytes at end of module interface";
 			return std::nullopt;
@@ -922,20 +991,50 @@ namespace Rhenium
 		std::string&                     error_out
 	)
 	{
-		std::ofstream out(path, std::ios::binary | std::ios::trunc);
-		if (!out)
+		// Atomic write via sibling mkstemp + rename so concurrent builds and LSP
+		// readers never observe a half-written `.rhi` file.
+		std::string tmpl = path + ".tmp.XXXXXX";
+		std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+		tmpl_buf.push_back('\0');
+		const int fd = mkstemp(tmpl_buf.data());
+		if (fd < 0)
 		{
-			error_out = "cannot open interface file `" + path + "` for writing: "
+			error_out = "cannot create temporary interface file for `" + path + "`: "
 			          + std::strerror(errno);
 			return false;
 		}
-		out.write(
-			reinterpret_cast<const char*>(bytes.data()),
-			static_cast<std::streamsize>(bytes.size())
-		);
-		if (!out)
+		const std::string tmp_path(tmpl_buf.data());
+		std::size_t       written = 0;
+		while (written < bytes.size())
 		{
-			error_out = "failed while writing interface file `" + path + "`";
+			const ssize_t n = write(fd, bytes.data() + written, bytes.size() - written);
+			if (n < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				const int saved_err = errno;
+				close(fd);
+				unlink(tmp_path.c_str());
+				error_out = "failed while writing interface file `" + path + "`: "
+				          + std::strerror(saved_err);
+				return false;
+			}
+			written += static_cast<std::size_t>(n);
+		}
+		if (close(fd) != 0)
+		{
+			const int saved_err = errno;
+			unlink(tmp_path.c_str());
+			error_out = "failed while closing interface file `" + path + "`: "
+			          + std::strerror(saved_err);
+			return false;
+		}
+		if (std::rename(tmp_path.c_str(), path.c_str()) != 0)
+		{
+			const int saved_err = errno;
+			unlink(tmp_path.c_str());
+			error_out = "failed while publishing interface file `" + path + "`: "
+			          + std::strerror(saved_err);
 			return false;
 		}
 		return true;

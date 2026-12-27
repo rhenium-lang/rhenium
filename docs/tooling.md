@@ -62,7 +62,12 @@ Relevant `rheniumc` flags:
   all non-elementary `DomainStep` entries).
 - `--verify-translation` / `--translation-validator=builtin|alive-tv`: validate
   pre-opt against post-`-O2` LLVM IR under Alive2 poison/UB refinement
-  semantics and structural safety invariants before emitting an object.
+  semantics (formal SMT for scalar functions, concrete differential execution
+  for scalar loops, structural safety invariants for memory/pointer/call
+  functions, or external `alive-tv`) before emitting an object.
+- `--require-formal-tv`: fail `--verify-translation` if any function falls back
+  to structural-only auditing instead of formal SMT or concrete differential
+  verification.
 - `--no-abort-alloc`: reject bare infallible `T[n] buf;` runtime arrays and
   require explicit `T[n] buf else { ... };` OOM handlers.
 - `--max-stack-bytes=N`: enforce a static call-graph worst-case stack frame

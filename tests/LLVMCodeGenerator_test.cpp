@@ -973,4 +973,88 @@ requires x <= 1000
 			EXPECT_EQ(gen.llvm_ir.find("call i32 @slow_helper"), std::string::npos);
 		}
 	}
+
+	TEST(RheniumLLVMCodeGenerator, AuditRemediationDwarfCycleUnionAlignmentAndConstStructAliasCopy)
+	{
+		// 1. Recursive pointer struct under `-g` DWARF does not stack-overflow.
+		{
+			const std::string src = R"rhn(
+struct Node {
+    u64 value;
+    Node* next;
+}
+u64 read_node(Node n) { return n.value; }
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.debug_info         = true;
+			LLVMCodegenResult gen   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("DICompositeType"), std::string::npos);
+		}
+
+		// 2. Stack `alloca` for union containing `float128` receives explicit `align 16`.
+		{
+			const std::string src = R"rhn(
+union BigVal {
+    u8 small;
+    float128 quad;
+}
+u8 use_big() {
+    BigVal v = .small(7);
+    match v {
+        .small(x) => { return x; }
+        .quad(_) => { return 0; }
+    }
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenResult gen =
+				LLVMCodeGenerator().Generate(*parsed.module, sem, UnoptimizedOptions());
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("align 16"), std::string::npos) << gen.llvm_ir;
+		}
+
+		// 3. Large `const` struct passed from a slice element alongside a mutable slice
+		//    takes a defensive stack copy so mutating the slice cannot corrupt the by-value param.
+		{
+			const std::string src = R"rhn(
+struct Big {
+    u64[8] data;
+}
+u64 mutate_and_read(const Big b, Big[] arr)
+requires arr.len >= 1
+{
+    arr[0].data[0] = 999;
+    return b.data[0];
+}
+u64 caller(Big[] arr)
+requires arr.len >= 1
+{
+    arr[0].data[0] = 42;
+    return mutate_and_read(arr[0], arr);
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenResult gen =
+				LLVMCodeGenerator().Generate(*parsed.module, sem, UnoptimizedOptions());
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("const.struct.arg"), std::string::npos) << gen.llvm_ir;
+		}
+	}
 }  // namespace

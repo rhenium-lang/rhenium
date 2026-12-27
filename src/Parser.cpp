@@ -10,10 +10,23 @@ namespace Rhenium
 	{
 		void ApplyLeadingConst(TypeSyntax& type)
 		{
+			// Match ParseType(leading_const): attach `const` to the innermost Slice or
+			// Pointer (never inside an Array element, where `is_const` is discarded).
+			TypeSyntax* target    = nullptr;
 			TypeSyntax* qualified = &type;
-			while (qualified->element && qualified->element->kind != TypeSyntax::Kind::Named)
+			while (qualified)
+			{
+				if (qualified->kind == TypeSyntax::Kind::Slice
+				    || qualified->kind == TypeSyntax::Kind::Pointer)
+					target = qualified;
+				if (!qualified->element || qualified->element->kind == TypeSyntax::Kind::Named)
+					break;
 				qualified = qualified->element.get();
-			qualified->is_const = true;
+			}
+			if (target)
+				target->is_const = true;
+			else
+				type.is_const = true;
 		}
 
 		struct StructLiteralGuard
@@ -875,19 +888,26 @@ namespace Rhenium
 				std::unique_ptr<Expr> length = ParseExpression();
 				if (length)
 				{
-					saw_runtime_extent = true;
 					if (runtime_array_extent == nullptr)
-						Error(
-							Token{TokenKind::Identifier, length->span, {}, {}},
-							"runtime-sized arrays are available only for local automatic variables"
-						);
+					{
+						// Non-literal extent in a type position (struct field, global,
+						// typedef, parameter, sizeof): evaluated as a compile-time
+						// constant integer during semantic analysis (e.g. `u8[N]`).
+						sequence.array_length_expr = std::move(length);
+					}
 					else if (*runtime_array_extent)
+					{
+						saw_runtime_extent = true;
 						Error(
 							Token{TokenKind::Identifier, length->span, {}, {}},
 							"only one runtime-sized array dimension is currently supported"
 						);
+					}
 					else
+					{
+						saw_runtime_extent    = true;
 						*runtime_array_extent = std::move(length);
+					}
 				}
 			}
 			std::optional<Token> close =

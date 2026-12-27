@@ -1106,4 +1106,78 @@ i32 main() {
 			2
 		);
 	}
+
+	TEST(RheniumCompilerCLI, MultiFileBuildPropagatesCfgFlagsAndRequireFormalTv)
+	{
+		TempDirectory  temp;
+		const fs::path lib_src  = temp.Path() / "lib.rhn";
+		const fs::path main_src = temp.Path() / "main.rhn";
+		const fs::path bin_out  = temp.Path() / "multi_cfg_app";
+
+		WriteFile(lib_src, R"rhn(
+module demo.lib;
+const bool kFast = cfg("multi_fast");
+pub i32 get_code() {
+    if (kFast) { return 77; }
+    return 11;
+}
+)rhn");
+		WriteFile(main_src, R"rhn(
+import demo.lib;
+i32 main() { return lib.get_code(); }
+)rhn");
+
+		// R8: multi-file CLI compilation forwards `--cfg multi_fast=true` to every unit!
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"--cfg",
+					"multi_fast=true",
+					"-o",
+					bin_out.string(),
+					lib_src.string(),
+					main_src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		EXPECT_EQ(RunCommand({bin_out.string()}), 77);
+
+		// `--require-formal-tv` accepts pure scalar functions and rejects memory/pointer functions.
+		const fs::path pure_src = temp.Path() / "pure_tv.rhn";
+		const fs::path mem_src  = temp.Path() / "mem_tv.rhn";
+		const fs::path obj_out  = temp.Path() / "tv.o";
+		WriteFile(pure_src, "export c u32 add1(u32 x) requires x < 100 { return x + 1; }\n");
+		WriteFile(mem_src, "export c u8 first(const u8[] s) requires s.len > 0 { return s[0]; }\n");
+
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"-O2", "--require-formal-tv", "--emit-obj=" + obj_out.string(), pure_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		error.str("");
+		EXPECT_NE(
+			RunCompilerCLI(
+				{"-O2", "--require-formal-tv", "--emit-obj=" + obj_out.string(), mem_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		);
+		EXPECT_NE(error.str().find("could not formally verify"), std::string::npos) << error.str();
+	}
 }  // namespace

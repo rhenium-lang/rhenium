@@ -2410,23 +2410,43 @@ namespace Rhenium
 					);
 					return IntIte(1, false, is_odd, q.IntConst(1), q.IntConst(0));
 				}
-				const SmtInt128 lo    = SignedMin(width);
-				const SmtInt128 hi    = SignedMax(width);
-				const SmtInt128 two_n = static_cast<SmtInt128>(UInt128{1} << width);
-				const SmtExprId hi_fix = IntIte(
+				const SmtInt128 lo     = SignedMin(width);
+				const SmtInt128 hi     = SignedMax(width);
+				const SmtInt128 two_n  = static_cast<SmtInt128>(UInt128{1} << width);
+				const SmtVarId  v      = q.AddVar(
+					"tv_wrap_" + std::to_string(aux_counter++),
 					width,
 					true,
-					q.Binary(SmtExprKind::Gt, expr, q.IntConst(hi)),
-					q.Binary(SmtExprKind::Sub, expr, q.IntConst(two_n)),
-					expr
+					false
 				);
-				return IntIte(
-					width,
-					true,
-					q.Binary(SmtExprKind::Lt, expr, q.IntConst(lo)),
-					q.Binary(SmtExprKind::Add, expr, q.IntConst(two_n)),
-					hi_fix
+				const SmtExprId ve     = q.Var(v);
+				const SmtExprId gt_hi  = q.Binary(SmtExprKind::Gt, expr, q.IntConst(hi));
+				const SmtExprId lt_lo  = q.Binary(SmtExprKind::Lt, expr, q.IntConst(lo));
+				const SmtExprId in_rng = And(Not(gt_hi), Not(lt_lo));
+				q.AddPremise(
+					Or(
+						And(
+							gt_hi,
+							q.Binary(
+								SmtExprKind::Eq,
+								ve,
+								q.Binary(SmtExprKind::Sub, expr, q.IntConst(two_n))
+							)
+						),
+						Or(
+							And(
+								lt_lo,
+								q.Binary(
+									SmtExprKind::Eq,
+									ve,
+									q.Binary(SmtExprKind::Add, expr, q.IntConst(two_n))
+								)
+							),
+							And(in_rng, q.Binary(SmtExprKind::Eq, ve, expr))
+						)
+					)
 				);
+				return ve;
 			}
 
 			SmtExprId Uninterp(
@@ -2983,10 +3003,24 @@ namespace Rhenium
 												sb.q.IntConst(SignedMin(w))
 											)
 										);
+									// Guard negation by `a < 0 && a != INT_MIN` so the signed
+									// `iN` ITE variable never asserts `+2^(w-1)` (which would
+									// contradict `tv_ite <= 2^(w-1)-1` and vacuously exclude
+									// `INT_MIN` from the SMT model!). For `a == INT_MIN`:
+									// - `p == false`: result wraps to `INT_MIN` (`a->val`).
+									// - `p == true`: `def` is false (poison), so value is unused.
+									const SmtExprId negatable = sb.And(
+										sb.q.Binary(SmtExprKind::Lt, a->val, sb.q.IntConst(0)),
+										sb.q.Binary(
+											SmtExprKind::Ne,
+											a->val,
+											sb.q.IntConst(SignedMin(w))
+										)
+									);
 									const SmtExprId val = sb.IntIte(
 										w,
 										true,
-										sb.q.Binary(SmtExprKind::Lt, a->val, sb.q.IntConst(0)),
+										negatable,
 										sb.q.Unary(SmtExprKind::Neg, a->val),
 										a->val
 									);
@@ -3313,7 +3347,12 @@ namespace Rhenium
 				const ExecOutcome to =
 					ExecuteFunctionConcrete(tgt, args, options.interpreter_max_steps);
 				if (to.status == ExecOutcome::Status::StepLimit)
-					return true;
+				{
+					detail_out =
+						"target function hit interpreter step limit while source terminated ("
+						+ FormatCounterexampleDetail(src, args, so, to) + ")";
+					return false;
+				}
 				if (to.status != ExecOutcome::Status::Returned || to.value.is_poison
 				    || to.value.bits != so.value.bits)
 				{
@@ -3514,7 +3553,9 @@ namespace Rhenium
 			const bool failed_exit = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 			const bool has_mismatch =
 				output.find("Transformation doesn't verify") != std::string::npos
-				|| output.find("0 incorrect transformations") == std::string::npos;
+				|| output.find("0 incorrect transformations") == std::string::npos
+				|| output.find("0 failed-to-prove transformations") == std::string::npos
+				|| output.find("0 Alive2 errors") == std::string::npos;
 			if (failed_exit || has_mismatch)
 			{
 				AddCodegenError(
@@ -3703,6 +3744,24 @@ namespace Rhenium
 			}
 
 			// Memory / pointer / float / inter-procedural function: structural safety audit passed.
+			if (options.require_formal)
+			{
+				AddCodegenError(
+					res,
+					"LLVM translation validation could not formally verify `" + sfn.name + "`",
+					"function uses memory/pointers/calls unsupported by the builtin formal/differential "
+					"validator; use `--translation-validator=alive-tv` for full memory refinement"
+				);
+				res.reports.push_back(
+					FunctionValidationReport{
+						sfn.name,
+						FunctionValidationMethod::StructuralOnly,
+						false,
+						"rejected under --require-formal-tv (structural-only audit insufficient)",
+					}
+				);
+				continue;
+			}
 			++res.structurally_verified;
 			res.reports.push_back(
 				FunctionValidationReport{

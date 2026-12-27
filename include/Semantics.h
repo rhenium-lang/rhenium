@@ -327,11 +327,12 @@ namespace Rhenium
 
 		struct LifetimeEdge
 		{
-			const void*   dst         = nullptr;
-			const void*   src         = nullptr;
-			std::uint32_t floor_depth = 0;
+			const void*   dst          = nullptr;
+			const void*   src          = nullptr;
+			std::uint32_t floor_depth  = 0;
 			SourceSpan    span;
-			bool          is_return   = false;
+			bool          is_return    = false;
+			bool          through_view = false;
 		};
 
 		enum class LinearState : std::uint8_t
@@ -353,9 +354,13 @@ namespace Rhenium
 			LinearState   state       = LinearState::Live;
 		};
 
-		Type           ResolveType(const TypeSyntax& syntax);
-		Type           ResolveTypeAlias(const std::string& key);
-		Type           ResolveLocalType(const Stmt& statement);
+		Type                         ResolveType(const TypeSyntax& syntax);
+		Type                         ResolveTypeAlias(const std::string& key);
+		Type                         ResolveLocalType(const Stmt& statement);
+		std::optional<std::uint64_t> EvaluateConstExtent(
+			const Expr&                      expr,
+			std::unordered_set<const void*>& visiting
+		);
 		void           DeclareTopLevel(
 			const Module&      module,
 			const std::string& import_alias  = {},
@@ -388,6 +393,7 @@ namespace Rhenium
 		);
 		void           ValidateOldSubtree(const Expr* expression);
 		bool           TypeContainsInvariants(const Type& type) const;
+		bool           TypeContainsNonZeroEnum(const Type& type) const;
 		bool           TypeHasRefinementPredicate(const Type& type) const;
 		bool           TypeIsMustUse(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
@@ -422,7 +428,8 @@ namespace Rhenium
 			const void*       dst,
 			const Expr&       source_expr,
 			const SourceSpan& span,
-			bool              is_return
+			bool              is_return,
+			bool              through_view = false
 		);
 		void           ValidateLifetimes();
 		struct ConstantRange
@@ -461,6 +468,7 @@ namespace Rhenium
 		);
 		void CheckCallDisjointness(const Expr& call, const FunctionSymbol& function);
 		void AnalyzeStackBudgets(const Module& module);
+		void AnalyzeTerminationCycles(const Module& module);
 		void AddError(
 			const SourceSpan&  span,
 			const std::string& message,
@@ -475,6 +483,7 @@ namespace Rhenium
 		std::vector<std::unordered_map<std::string, Variable>> m_scopes;
 		std::unordered_map<const void*, std::uint32_t>         m_var_decl_scope;
 		std::unordered_map<const void*, std::uint32_t>         m_var_lifetime;
+		std::unordered_map<const void*, std::uint32_t>         m_var_min_pointee_scope;
 		std::vector<LifetimeEdge>                              m_lifetime_edges;
 		std::unordered_map<const void*, LinearBinding>         m_linear_states;
 		std::vector<std::uint32_t>                             m_loop_scope_depths;

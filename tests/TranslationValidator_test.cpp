@@ -330,4 +330,90 @@ attributes #0 = { allockind("alloc,zeroed") }
 		EXPECT_NE(res.diagnostics[0].message.find("alive-tv"), std::string::npos);
 		EXPECT_NE(res.diagnostics[0].detail.find("--translation-validator=builtin"), std::string::npos);
 	}
+
+	TEST(RheniumTranslationValidator, AuditRemediationAbsWrapStepLimitAndRequireFormalRegressions)
+	{
+		// 1. `@llvm.abs.i8(x, i1 false)` wraps INT8_MIN (-128) to -128 (NOT poison and NOT +128).
+		{
+			const std::string src = R"ir(
+declare i8 @llvm.abs.i8(i8, i1)
+define i8 @abs_wrap(i8 %x) {
+entry:
+  %r = call i8 @llvm.abs.i8(i8 %x, i1 false)
+  ret i8 %r
+}
+)ir";
+			const std::string bad_tgt = R"ir(
+declare i8 @llvm.abs.i8(i8, i1)
+define i8 @abs_wrap(i8 %x) {
+entry:
+  %r = call i8 @llvm.abs.i8(i8 %x, i1 true)
+  ret i8 %r
+}
+)ir";
+			// Turning `false` into `true` (poison on INT8_MIN) is an invalid refinement!
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad_tgt).ok);
+			// Preserving `false` verifies formally!
+			EXPECT_TRUE(ValidateLLVMTranslation(src, src).ok);
+		}
+
+		// 1b. Signed wrapping add underflow (-100 + -100 == +56) must NOT be vacuously excluded
+		//     when rejecting an illegal `add` -> `add nsw` refinement.
+		{
+			const std::string src = R"ir(
+define i8 @wrap_add(i8 %a, i8 %b) {
+entry:
+  %r = add i8 %a, %b
+  ret i8 %r
+}
+)ir";
+			const std::string bad_tgt = R"ir(
+define i8 @wrap_add(i8 %a, i8 %b) {
+entry:
+  %r = add nsw i8 %a, %b
+  ret i8 %r
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad_tgt).ok);
+			EXPECT_TRUE(ValidateLLVMTranslation(src, src).ok);
+		}
+
+		// 2. Concrete differential rejects target hitting StepLimit while source terminates.
+		{
+			const std::string src = R"ir(
+define i32 @terminates(i32 %x) {
+entry:
+  ret i32 %x
+}
+)ir";
+			const std::string inf_tgt = R"ir(
+define i32 @terminates(i32 %x) {
+entry:
+  br label %loop
+loop:
+  br label %loop
+}
+)ir";
+			TranslationValidationOptions opts;
+			opts.interpreter_max_steps = 200;
+			EXPECT_FALSE(ValidateLLVMTranslation(src, inf_tgt, opts).ok);
+		}
+
+		// 3. `require_formal = true` rejects functions that only get StructuralOnly audit.
+		{
+			const std::string mem_ir = R"ir(
+define i8 @read_ptr(ptr %p) {
+entry:
+  %v = load i8, ptr %p
+  ret i8 %v
+}
+)ir";
+			TranslationValidationOptions relaxed;
+			EXPECT_TRUE(ValidateLLVMTranslation(mem_ir, mem_ir, relaxed).ok);
+
+			TranslationValidationOptions strict;
+			strict.require_formal = true;
+			EXPECT_FALSE(ValidateLLVMTranslation(mem_ir, mem_ir, strict).ok);
+		}
+	}
 }  // namespace

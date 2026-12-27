@@ -2891,6 +2891,152 @@ namespace Rhenium
 				const Facts&            facts
 			);
 
+			const std::vector<RegionId>& MayAliasRegions(
+				const VerificationFunction& function,
+				RegionId                    region
+			) const
+			{
+				static const std::vector<RegionId> kEmpty;
+				if (!InRange(region, function.regions.size()))
+					return kEmpty;
+				auto it = m_may_alias_cache.find(function.id.value);
+				if (it == m_may_alias_cache.end())
+				{
+					const std::size_t n = function.regions.size();
+					std::vector<std::vector<std::uint32_t>> adj(n);
+					auto add_edge = [&](std::uint32_t a, std::uint32_t b)
+					{
+						if (a >= n || b >= n || a == b)
+							return;
+						adj[a].push_back(b);
+						adj[b].push_back(a);
+					};
+					// Parameter regions may alias unless at least one carries `noalias` or `out`.
+					std::vector<std::uint32_t> param_regs;
+					for (std::uint32_t ri = 0; ri < n; ++ri)
+					{
+						const VerificationRegion& reg = function.regions[ri];
+						if (reg.kind == VerificationRegionKind::Parameter)
+							param_regs.push_back(ri);
+					}
+					auto param_disjoint = [&](std::uint32_t ri) -> bool
+					{
+						const VerificationRegion& reg = function.regions[ri];
+						if (!InRange(reg.root, function.symbols.size()))
+							return false;
+						const VerificationSymbol& sym = function.symbols[reg.root.value];
+						return sym.noalias || sym.out;
+					};
+					for (std::size_t i = 0; i < param_regs.size(); ++i)
+						for (std::size_t j = i + 1; j < param_regs.size(); ++j)
+							if (!param_disjoint(param_regs[i]) && !param_disjoint(param_regs[j]))
+								add_edge(param_regs[i], param_regs[j]);
+					// Explicit slice/pointer derivation edges (`s = arr[..]`, `s = p`).
+					for (const auto& [a, b]: function.region_alias_edges)
+						if (InRange(a, n) && InRange(b, n))
+							add_edge(a.value, b.value);
+					// Unknown-origin local slices/pointers may alias any parameter or derived region.
+					for (RegionId ur: function.unknown_alias_regions)
+					{
+						if (!InRange(ur, n))
+							continue;
+						for (std::uint32_t pr: param_regs)
+							add_edge(ur.value, pr);
+						for (const auto& [a, b]: function.region_alias_edges)
+						{
+							if (InRange(a, n))
+								add_edge(ur.value, a.value);
+							if (InRange(b, n))
+								add_edge(ur.value, b.value);
+						}
+					}
+					std::vector<std::vector<RegionId>> table(n);
+					for (std::uint32_t start = 0; start < n; ++start)
+					{
+						std::vector<std::uint8_t>  vis(n, 0);
+						std::vector<std::uint32_t> q;
+						vis[start] = 1;
+						q.push_back(start);
+						for (std::size_t head = 0; head < q.size(); ++head)
+						{
+							const std::uint32_t cur = q[head];
+							// Never invalidate immutable global const tables on safe writes.
+							if (cur == start
+							    || function.regions[cur].kind != VerificationRegionKind::Global)
+								table[start].push_back(RegionId::FromIndex(cur));
+							for (std::uint32_t nxt: adj[cur])
+								if (!vis[nxt])
+								{
+									vis[nxt] = 1;
+									q.push_back(nxt);
+								}
+						}
+					}
+					it = m_may_alias_cache.emplace(function.id.value, std::move(table)).first;
+				}
+				return it->second[region.value];
+			}
+
+			void InvalidateSingleRegion(RegionId region, Facts& facts) const
+			{
+				if (!region)
+					return;
+				facts.region_intervals.Erase(region.value);
+				for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
+					if (ef->region == region)
+						ef = facts.element_facts.erase(ef);
+					else
+						++ef;
+				for (auto ff = facts.forall_facts.begin(); ff != facts.forall_facts.end();)
+				{
+					bool reads_region = false;
+					(void)ForallBodyReadsRegionOnlyAtVar(
+						ff->body,
+						ff->owner,
+						ff->var_place,
+						region,
+						reads_region
+					);
+					if (reads_region)
+						ff = facts.forall_facts.erase(ff);
+					else
+						++ff;
+				}
+			}
+
+			void InvalidateRegionAndAliases(
+				const VerificationFunction& function,
+				RegionId                    region,
+				Facts&                      facts
+			) const
+			{
+				if (!region)
+					return;
+				const auto& aliases = MayAliasRegions(function, region);
+				if (aliases.empty())
+				{
+					InvalidateSingleRegion(region, facts);
+					return;
+				}
+				for (RegionId alias_reg: aliases)
+					InvalidateSingleRegion(alias_reg, facts);
+			}
+
+			void InvalidateAddressTakenPlaces(
+				const VerificationFunction& function,
+				Facts&                      facts
+			) const
+			{
+				for (PlaceId escaped: function.address_taken_places)
+				{
+					if (!escaped)
+						continue;
+					const TermId target = m_terms.Place(function.id, escaped);
+					ReparentAliases(facts, target);
+					ForgetPlace(facts, m_terms.BeginDependencyQuery(function.id, escaped));
+				}
+			}
+
 			void Obligation(
 				VerificationObligationKind                       kind,
 				OriginId                                         origin,
@@ -2913,6 +3059,8 @@ namespace Rhenium
 			InstructionId                m_current_inst;
 			std::vector<FunctionSummary> m_function_summaries;
 			std::vector<std::uint8_t>    m_function_summary_states;
+			mutable std::unordered_map<std::uint32_t, std::vector<std::vector<RegionId>>>
+			                             m_may_alias_cache;
 			mutable std::unordered_map<SpecEvalKey, std::optional<Int128>, SpecEvalKeyHash>
 			                             m_spec_eval_cache;
 			VerificationTypeId           m_bool_type;
@@ -6586,7 +6734,27 @@ namespace Rhenium
 		{
 			constexpr std::size_t MaximumConstraints = 128;
 			constexpr std::size_t MaximumTermsPerConstraint = 12;
-			SmallVector<AffineExpression, 128> constraints;
+			SmallVector<AffineExpression, 128>              constraints;
+			std::unordered_map<std::uint64_t, SmallVector<std::size_t, 4>> constraint_buckets;
+			auto hash_affine = [](const AffineExpression& expr) -> std::uint64_t
+			{
+				std::uint64_t h = 14695981039346656037ULL;
+				auto mix = [&](std::uint64_t v)
+				{
+					h ^= v;
+					h *= 1099511628211ULL;
+				};
+				mix(expr.constant.negative ? 1u : 0u);
+				mix(expr.constant.magnitude.low);
+				mix(expr.constant.magnitude.high);
+				mix(expr.coefficients.size());
+				for (const AffineCoefficient& c: expr.coefficients)
+				{
+					mix(c.term);
+					mix(static_cast<std::uint64_t>(c.coefficient));
+				}
+				return h;
+			};
 			auto canonicalize = [](AffineExpression& expression)
 			{
 				if (!expression.valid || !expression.constant.magnitude.IsZero()
@@ -6605,10 +6773,14 @@ namespace Rhenium
 				canonicalize(expression);
 				if (!expression.valid || expression.coefficients.empty()
 				    || expression.coefficients.size() > MaximumTermsPerConstraint
-				    || constraints.size() >= MaximumConstraints
-				    || std::find(constraints.begin(), constraints.end(), expression)
-				           != constraints.end())
+				    || constraints.size() >= MaximumConstraints)
 					return false;
+				const std::uint64_t h      = hash_affine(expression);
+				auto&               bucket = constraint_buckets[h];
+				for (std::size_t idx: bucket)
+					if (constraints[idx] == expression)
+						return false;
+				bucket.push_back(constraints.size());
 				constraints.push_back(std::move(expression));
 				return true;
 			};
@@ -7859,7 +8031,9 @@ namespace Rhenium
 					else if (type->kind == VerificationTypeKind::Integer
 					         || type->kind == VerificationTypeKind::Enum)
 					{
-						bw  = std::min<std::uint32_t>(type->bit_width, 126u);
+						// Never clamp >126-bit integers to a smaller domain (unsound); leave
+						// them unbounded (bw = 0) in SMT instead.
+						bw  = type->bit_width <= 126u ? type->bit_width : 0u;
 						sgn = type->is_signed;
 					}
 					else
@@ -9902,47 +10076,53 @@ namespace Rhenium
 			bool summary_eligible = !function.is_extern && !function.is_global_initializer;
 			for (const VerificationEdge& edge: function.edges)
 				if (edge.kind == VerificationEdgeKind::Goto || edge.to.value <= edge.from.value)
+				{
 					summary_eligible = false;
+					break;
+				}
 
 			bool first_return = true;
-			for (std::size_t block_index = 0; block_index < inputs.size(); ++block_index)
+			if (summary_eligible)
 			{
-				if (!inputs[block_index].facts)
-					continue;
-				Facts facts = *inputs[block_index].facts;
-				const VerificationBlock& block = function.blocks[block_index];
-				for (InstructionId instruction_id = block.first_instruction;
-				     instruction_id;
-				     instruction_id = function.instructions[instruction_id.value].next)
+				for (std::size_t block_index = 0; block_index < inputs.size(); ++block_index)
 				{
-					const VerificationInstruction& instruction =
-						function.instructions[instruction_id.value];
-					ProcessInstruction(function, instruction, facts, false);
-				}
+					if (!inputs[block_index].facts)
+						continue;
+					Facts facts = *inputs[block_index].facts;
+					const VerificationBlock& block = function.blocks[block_index];
+					for (InstructionId instruction_id = block.first_instruction;
+					     instruction_id;
+					     instruction_id = function.instructions[instruction_id.value].next)
+					{
+						const VerificationInstruction& instruction =
+							function.instructions[instruction_id.value];
+						ProcessInstruction(function, instruction, facts, false);
+					}
 
-				if (!summary_eligible
-				    || block.terminator.kind != VerificationTerminatorKind::Return
-				    || !block.terminator.value)
-					continue;
-				const TermId result_term = m_terms.ForValue(function.id, block.terminator.value);
-				if (first_return)
-				{
-					summary.upper_bound_parameters = stable_parameters;
-					summary.expression_result      = block.terminator.value;
-					first_return                    = false;
-				}
-				else
-				{
-					summary.expression_result = ValueId::Invalid();
-				}
-				for (auto candidate = summary.upper_bound_parameters.begin();
-				     candidate != summary.upper_bound_parameters.end();)
-				{
-					const TermId parameter = m_terms.Place(function.id, *candidate);
-					if (!ProvesTermLessEqual(result_term, parameter, facts))
-						candidate = summary.upper_bound_parameters.erase(candidate);
+					if (block.terminator.kind != VerificationTerminatorKind::Return
+					    || !block.terminator.value)
+						continue;
+					const TermId result_term =
+						m_terms.ForValue(function.id, block.terminator.value);
+					if (first_return)
+					{
+						summary.upper_bound_parameters = stable_parameters;
+						summary.expression_result      = block.terminator.value;
+						first_return                    = false;
+					}
 					else
-						++candidate;
+					{
+						summary.expression_result = ValueId::Invalid();
+					}
+					for (auto candidate = summary.upper_bound_parameters.begin();
+					     candidate != summary.upper_bound_parameters.end();)
+					{
+						const TermId parameter = m_terms.Place(function.id, *candidate);
+						if (!ProvesTermLessEqual(result_term, parameter, facts))
+							candidate = summary.upper_bound_parameters.erase(candidate);
+						else
+							++candidate;
+					}
 				}
 			}
 			if (summary.expression_result)
@@ -10171,10 +10351,10 @@ namespace Rhenium
 						}
 						else
 						{
-							const Interval cond_iv = caller_cond != InvalidTerm
-							                           ? EvaluateTerm(caller_cond, caller_facts)
-							                           : Interval::Unknown();
-							if (proved && cond_iv.known && cond_iv.lower >= 1)
+							const Term* cond_node =
+								caller_cond != InvalidTerm ? m_terms.Get(caller_cond) : nullptr;
+							if (proved && cond_node && cond_node->operation == TermOperation::Constant
+							    && !cond_node->is_negative && cond_node->value >= 1)
 							{
 								pw.kind           = ProofWitnessKind::ConstantEval;
 								pw.constant_holds = true;
@@ -10689,55 +10869,11 @@ namespace Rhenium
 					}
 					facts.live_places.Set(written, 1);
 					if (effect.region)
-					{
-						facts.region_intervals.Erase(effect.region.value);
-						for (auto ef = facts.element_facts.begin();
-						     ef != facts.element_facts.end();)
-							if (ef->region == effect.region)
-								ef = facts.element_facts.erase(ef);
-							else
-								++ef;
-						for (auto ff = facts.forall_facts.begin();
-						     ff != facts.forall_facts.end();)
-						{
-							bool reads_region = false;
-							(void)ForallBodyReadsRegionOnlyAtVar(
-								ff->body,
-								ff->owner,
-								ff->var_place,
-								effect.region,
-								reads_region
-							);
-							if (reads_region)
-								ff = facts.forall_facts.erase(ff);
-							else
-								++ff;
-						}
-					}
+						InvalidateRegionAndAliases(function, effect.region, facts);
 				}
 				else if (effect.kind == VerificationEffectKind::WriteRegion && effect.region)
 				{
-					facts.region_intervals.Erase(effect.region.value);
-					for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
-						if (ef->region == effect.region)
-							ef = facts.element_facts.erase(ef);
-						else
-							++ef;
-					for (auto ff = facts.forall_facts.begin(); ff != facts.forall_facts.end();)
-					{
-						bool reads_region = false;
-						(void)ForallBodyReadsRegionOnlyAtVar(
-							ff->body,
-							ff->owner,
-							ff->var_place,
-							effect.region,
-							reads_region
-						);
-						if (reads_region)
-							ff = facts.forall_facts.erase(ff);
-						else
-							++ff;
-					}
+					InvalidateRegionAndAliases(function, effect.region, facts);
 				}
 				else if (effect.kind == VerificationEffectKind::UnknownWrite)
 				{
@@ -10746,6 +10882,7 @@ namespace Rhenium
 					facts.element_facts.clear();
 					facts.forall_facts.clear();
 					facts.disjunctions.clear();
+					InvalidateAddressTakenPlaces(function, facts);
 					if (!instruction.in_unsafe)
 						m_result.supported = false;
 				}
@@ -14262,6 +14399,14 @@ namespace Rhenium
 					}
 					else
 						facts.region_intervals.Erase(region);
+					// Also invalidate any OTHER region that may alias `instruction.region`
+					// (e.g. non-`noalias` slice params or local sub-slices aliasing a local array).
+					for (RegionId alias_reg: MayAliasRegions(function, instruction.region))
+					{
+						if (alias_reg == instruction.region)
+							continue;
+						InvalidateSingleRegion(alias_reg, facts);
+					}
 				}
 				else if (instruction.operand_count == 1
 				         && InRange(instruction.place, function.places.size())
@@ -14270,26 +14415,37 @@ namespace Rhenium
 				             || function.places[instruction.place.value].kind
 				                    == VerificationPlaceKind::Slice))
 				{
-					facts.region_intervals.Erase(region);
-					for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
-						if (ef->region == instruction.region)
-							ef = facts.element_facts.erase(ef);
-						else
-							++ef;
-					for (auto ff = facts.forall_facts.begin(); ff != facts.forall_facts.end();)
+					InvalidateRegionAndAliases(function, instruction.region, facts);
+				}
+			}
+			if (instruction.operation == VerificationOperation::Discard
+			    && instruction.effect_count > 0)
+			{
+				for (std::uint32_t effect_index = instruction.first_effect;
+				     effect_index < instruction.first_effect + instruction.effect_count;
+				     ++effect_index)
+				{
+					const VerificationEffect& effect = function.effects[effect_index];
+					if (effect.kind == VerificationEffectKind::WriteRegion && effect.region)
+						InvalidateRegionAndAliases(function, effect.region, facts);
+					else if (effect.kind == VerificationEffectKind::WritePlace && effect.place)
 					{
-						bool reads_region = false;
-						(void)ForallBodyReadsRegionOnlyAtVar(
-							ff->body,
-							ff->owner,
-							ff->var_place,
-							instruction.region,
-							reads_region
-						);
-						if (reads_region)
-							ff = facts.forall_facts.erase(ff);
-						else
-							++ff;
+						const TermId target = m_terms.Place(function.id, effect.place);
+						ReparentAliases(facts, target);
+						ForgetPlace(facts, m_terms.BeginDependencyQuery(function.id, effect.place));
+						if (effect.region)
+							InvalidateRegionAndAliases(function, effect.region, facts);
+					}
+					else if (effect.kind == VerificationEffectKind::UnknownWrite)
+					{
+						for (TermId r: facts.region_intervals.Keys())
+							facts.region_intervals.Erase(r);
+						facts.element_facts.clear();
+						facts.forall_facts.clear();
+						facts.disjunctions.clear();
+						InvalidateAddressTakenPlaces(function, facts);
+						if (!instruction.in_unsafe)
+							m_result.supported = false;
 					}
 				}
 			}
@@ -14313,6 +14469,7 @@ namespace Rhenium
 						facts.element_facts.clear();
 						facts.forall_facts.clear();
 						facts.disjunctions.clear();
+						InvalidateAddressTakenPlaces(function, facts);
 						if (!instruction.in_unsafe)
 							m_result.supported = false;
 					}
@@ -16053,40 +16210,116 @@ namespace Rhenium
 			else if (used_widening || inferred_recurrence)
 			{
 				// Widening guarantees termination but deliberately drops moving bounds.
-				// During narrowing, seed every backward edge from the preceding complete
-				// approximation, then sweep blocks in RPO order.
+				// Blocks strictly upstream of all loops never change during narrowing;
+				// transfer them once to seed `fixed_entry_candidates`, then cache
+				// per-block transfer outputs and only re-transfer blocks whose input
+				// facts actually changed since the previous round.
+				std::vector<bool> reachable_from_loop(block_count, false);
+				{
+					std::vector<std::uint32_t> bfs;
+					for (std::uint32_t b = 0; b < block_count; ++b)
+						if (loop_headers[b])
+						{
+							reachable_from_loop[b] = true;
+							bfs.push_back(b);
+						}
+					while (!bfs.empty())
+					{
+						const std::uint32_t cur = bfs.back();
+						bfs.pop_back();
+						const VerificationTerminator& term = function.blocks[cur].terminator;
+						for (std::uint32_t e = term.first_edge;
+						     e < term.first_edge + term.edge_count;
+						     ++e)
+						{
+							const std::uint32_t to = function.edges[e].to.value;
+							if (to < block_count && !reachable_from_loop[to])
+							{
+								reachable_from_loop[to] = true;
+								bfs.push_back(to);
+							}
+						}
+					}
+				}
+				std::vector<std::optional<Facts>> fixed_entry_candidates(block_count);
+				fixed_entry_candidates[function.entry.value] = narrowing_entry;
+				for (std::uint32_t block_index: rpo_order)
+				{
+					if (!inputs[block_index].facts || reachable_from_loop[block_index])
+						continue;
+					bool feeds_loop_region = false;
+					const VerificationTerminator& term = function.blocks[block_index].terminator;
+					for (std::uint32_t e = term.first_edge;
+					     e < term.first_edge + term.edge_count;
+					     ++e)
+						if (function.edges[e].to.value < block_count
+						    && reachable_from_loop[function.edges[e].to.value])
+						{
+							feeds_loop_region = true;
+							break;
+						}
+					if (!feeds_loop_region)
+						continue;
+					TransferResult transferred = TransferBlock(
+						function,
+						BlockId::FromIndex(block_index),
+						*inputs[block_index].facts,
+						false,
+						stop_after
+					);
+					for (auto& successor: transferred.successors)
+					{
+						if (!reachable_from_loop[successor.first.value])
+							continue;
+						if (loop_headers[successor.first.value])
+							successor.second.recurrence_updates.clear();
+						std::optional<Facts>& candidate =
+							fixed_entry_candidates[successor.first.value];
+						if (candidate)
+							*candidate = JoinFacts(*candidate, successor.second);
+						else
+							candidate = std::move(successor.second);
+					}
+				}
+
+				std::vector<std::optional<TransferResult>> cached_transfers(block_count);
+				std::vector<bool>                          input_dirty(block_count, true);
 				for (std::size_t round = 0; round < 16; ++round)
 				{
-					std::vector<std::optional<Facts>> candidates(block_count);
-					candidates[function.entry.value] = narrowing_entry;
+					std::vector<std::optional<Facts>> candidates = fixed_entry_candidates;
 					for (std::uint32_t block_index: rpo_order)
 					{
 						if (!inputs[block_index].facts || !backward_sources[block_index])
 							continue;
-						TransferResult transferred = TransferBlock(
-							function,
-							BlockId::FromIndex(block_index),
-							*inputs[block_index].facts,
-							false,
-							stop_after
-						);
-						for (auto& successor: transferred.successors)
+						if (input_dirty[block_index] || !cached_transfers[block_index])
+						{
+							cached_transfers[block_index] = TransferBlock(
+								function,
+								BlockId::FromIndex(block_index),
+								*inputs[block_index].facts,
+								false,
+								stop_after
+							);
+							input_dirty[block_index] = false;
+						}
+						for (const auto& successor: cached_transfers[block_index]->successors)
 						{
 							if (!is_back_edge(block_index, successor.first.value))
 								continue;
+							Facts edge_facts = successor.second;
 							if (loop_headers[successor.first.value])
-								successor.second.recurrence_updates.clear();
+								edge_facts.recurrence_updates.clear();
 							std::optional<Facts>& candidate = candidates[successor.first.value];
 							if (candidate)
-								*candidate = JoinFacts(*candidate, successor.second);
+								*candidate = JoinFacts(*candidate, edge_facts);
 							else
-								candidate = std::move(successor.second);
+								candidate = std::move(edge_facts);
 						}
 					}
 					bool changed = false;
 					for (std::uint32_t block_index: rpo_order)
 					{
-						if (!inputs[block_index].facts)
+						if (!inputs[block_index].facts || !reachable_from_loop[block_index])
 							continue;
 						if (candidates[block_index])
 						{
@@ -16101,27 +16334,33 @@ namespace Rhenium
 							if (!FactsEqual(*inputs[block_index].facts, narrowed))
 							{
 								inputs[block_index].facts = std::move(narrowed);
-								changed = true;
+								input_dirty[block_index]  = true;
+								changed                   = true;
 							}
 						}
-						TransferResult transferred = TransferBlock(
-							function,
-							BlockId::FromIndex(block_index),
-							*inputs[block_index].facts,
-							false,
-							stop_after
-						);
-						for (auto& successor: transferred.successors)
+						if (input_dirty[block_index] || !cached_transfers[block_index])
+						{
+							cached_transfers[block_index] = TransferBlock(
+								function,
+								BlockId::FromIndex(block_index),
+								*inputs[block_index].facts,
+								false,
+								stop_after
+							);
+							input_dirty[block_index] = false;
+						}
+						for (const auto& successor: cached_transfers[block_index]->successors)
 						{
 							if (is_back_edge(block_index, successor.first.value))
 								continue;
+							Facts edge_facts = successor.second;
 							if (loop_headers[successor.first.value])
-								successor.second.recurrence_updates.clear();
+								edge_facts.recurrence_updates.clear();
 							std::optional<Facts>& candidate = candidates[successor.first.value];
 							if (candidate)
-								*candidate = JoinFacts(*candidate, successor.second);
+								*candidate = JoinFacts(*candidate, edge_facts);
 							else
-								candidate = std::move(successor.second);
+								candidate = std::move(edge_facts);
 						}
 					}
 					++m_result.statistics.narrowing_rounds;
@@ -16640,7 +16879,24 @@ namespace Rhenium
 				h.Byte(static_cast<std::uint8_t>(r.kind));
 				h.U32(r.root.value);
 				h.U32(r.parent.value);
+				h.Bool(r.has_const_element_range);
+				h.U64(r.const_element_min_mag);
+				h.Bool(r.const_element_min_neg);
+				h.U64(r.const_element_max_mag);
+				h.Bool(r.const_element_max_neg);
 			}
+			h.U64(fn.address_taken_places.size());
+			for (PlaceId p: fn.address_taken_places)
+				h.U32(p.value);
+			h.U64(fn.region_alias_edges.size());
+			for (const auto& [a, b]: fn.region_alias_edges)
+			{
+				h.U32(a.value);
+				h.U32(b.value);
+			}
+			h.U64(fn.unknown_alias_regions.size());
+			for (RegionId r: fn.unknown_alias_regions)
+				h.U32(r.value);
 			h.U64(fn.blocks.size());
 			for (const VerificationBlock& b: fn.blocks)
 			{
@@ -16678,6 +16934,7 @@ namespace Rhenium
 				h.U64(ins.immediate);
 				h.Byte(static_cast<std::uint8_t>(ins.invariant_role));
 				h.Bool(ins.in_wrapping);
+				h.Bool(ins.in_unsafe);
 				h.Bool(ins.is_augmented_assignment);
 				h.Bool(ins.immediate_negative);
 			}
@@ -16771,13 +17028,15 @@ namespace Rhenium
 		std::uint64_t HashGlobalContext(
 			const VerificationModule& mod,
 			const std::string&        solver_version,
-			std::uint64_t             rlimit
+			std::uint64_t             rlimit,
+			bool                      strict_kernel
 		)
 		{
 			FnvHasher h;
-			h.Str("rhenium-fn-fp-v1");
+			h.Str("rhenium-fn-fp-v2");
 			h.Str(solver_version);
 			h.U64(rlimit);
+			h.Bool(strict_kernel);
 
 			std::vector<std::size_t> enum_order(mod.enums.size());
 			std::iota(enum_order.begin(), enum_order.end(), 0);
@@ -16916,7 +17175,7 @@ namespace Rhenium
 			VerificationProofResult&  result
 		)
 		{
-			result.certificate.format_version = 1;
+			result.certificate.format_version = kProofCertificateVersion;
 			result.certificate.ir_hash        = ComputeVerificationIRHash(module);
 			result.certificate.module_name    = std::string(module.String(module.name));
 			if (!result.complete)
@@ -16986,7 +17245,7 @@ namespace Rhenium
 				else
 				{
 					const unsigned    hw  = std::thread::hardware_concurrency();
-					const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 8u) : 1u;
+					const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 16u) : 1u;
 					worker_count          = std::min<std::size_t>(cap, work.size());
 				}
 			}
@@ -17013,7 +17272,7 @@ namespace Rhenium
 			const auto        backend_probe = CreateSmtBackend(options.smt);
 			const std::string solver_ver    = backend_probe ? backend_probe->Version() : "none";
 			const std::uint64_t global_hash =
-				HashGlobalContext(module, solver_ver, options.smt.rlimit);
+				HashGlobalContext(module, solver_ver, options.smt.rlimit, options.strict_kernel);
 			for (std::size_t slot = 0; slot < work.size(); ++slot)
 			{
 				if (options.cancel_flag
@@ -17066,9 +17325,24 @@ namespace Rhenium
 			else
 			{
 				const unsigned    hw  = std::thread::hardware_concurrency();
-				const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 8u) : 1u;
+				const std::size_t cap = hw > 1 ? std::min<std::size_t>(hw, 16u) : 1u;
 				worker_count          = std::min<std::size_t>(cap, uncached_slots.size());
 			}
+		}
+
+		// Schedule largest functions first (LPT) so heavy loop-rich functions start at t=0
+		// instead of creating a long single-thread tail at the end of parallel verification.
+		if (worker_count > 1 && uncached_slots.size() > 1)
+		{
+			std::sort(
+				uncached_slots.begin(),
+				uncached_slots.end(),
+				[&](std::size_t a, std::size_t b)
+				{
+					return module.functions[work[a]].instructions.size()
+					     > module.functions[work[b]].instructions.size();
+				}
+			);
 		}
 
 		std::atomic<std::size_t> next_task{0};

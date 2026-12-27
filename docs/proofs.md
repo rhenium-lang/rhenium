@@ -551,21 +551,39 @@ and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
 `SmtSolver`, `Parser`, `Semantics`, or LLVM). Before code generation begins,
 `VerifyProofCertificate` independently verifies:
 
-- the canonical 64-bit FNV-1a `VerificationIR` hash;
-- independent CFG-reachable instruction obligation coverage so the prover
-  cannot silently omit an obligation;
+- the canonical SHA-256 `VerificationIR` structural hash (covering types,
+  enums, functions, blocks, instruction chains, operands, phi inputs, effects,
+  regions/const-table bounds, alias edges, and CFG edges);
+- independent CFG-reachable instruction obligation coverage (including
+  `requires_clause` on calls to contracted callees and `raw_pointer_safety`
+  outside `unsafe`) so the prover cannot silently omit an obligation;
+- witness-to-IR operation and target-type consistency checks;
 - exact 128-bit Farkas linear combinations, Branch-and-Bound integer splits,
-  and DPLL(T) disjunction proof trees extracted from `SmtSolver`;
-- exact 128-bit interval arithmetic, IEEE float-to-int rounding bounds, enum
-  case membership, and constant-evaluation witnesses.
+  DPLL(T) disjunction proof trees, and active-constraint-entailed small-domain
+  refutations extracted from `SmtSolver`;
+- exact 128-bit interval arithmetic, outward-rounded binary32/binary64 IEEE
+  float-to-int rounding bounds, enum case membership, and constant-evaluation
+  witnesses.
 
 Any obligation discharged solely by Tier-1 abstract interpretation without an
 elementary witness is recorded transparently as a named `DomainStep`. Passing
 `--strict-kernel` causes the prover to synthesize elementary Farkas witnesses
 and instructs the kernel to reject any remaining `DomainStep`. Passing
-`--emit-certificate[=PATH]` writes a checksummed binary `.rhcert` file
-(`"TCRT\0"` v1) that can be audited offline by the standalone
-`rhenium-verify-cert [--strict] FILE.rhcert` binary.
+`--emit-certificate[=PATH]` writes a SHA-256-authenticated binary `.rhcert` v2
+file (`"RCRT"` v2 + 32-byte SHA-256 trailer) that can be audited offline by the
+standalone `rhenium-verify-cert [--strict] FILE.rhcert` binary.
+
+**TCB boundary note:** `:rhenium_proof_kernel` independently verifies IR hash
+integrity, reachable obligation coverage, and the mathematical validity of
+every emitted witness (Farkas trees, intervals, float bounds, enum cases). It
+does not yet re-derive abstract-interpretation facts or VC premises from
+`VerificationIR` from scratch, so `VerificationIR` lowering and prover premise
+extraction remain part of the compiler TCB alongside the kernel. Similarly,
+built-in `--verify-translation` formally proves scalar arithmetic via SMT and
+tests scalar loops via differential execution while applying structural safety
+audits to memory/pointer/call functions (pass `--require-formal-tv` to forbid
+structural-only fallbacks or `--translation-validator=alive-tv` for full memory
+refinement).
 
 ## Current limitations
 

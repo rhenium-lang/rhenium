@@ -12,6 +12,8 @@
 
 namespace Rhenium
 {
+	struct Expr;
+
 	struct TypeSyntax
 	{
 		enum class Kind
@@ -28,6 +30,14 @@ namespace Rhenium
 		std::uint64_t               array_length = 0;
 		bool                        is_const     = false;
 		std::unique_ptr<TypeSyntax> element;
+		std::unique_ptr<Expr>       array_length_expr;
+
+		TypeSyntax();
+		~TypeSyntax();
+		TypeSyntax(TypeSyntax&&) noexcept;
+		TypeSyntax& operator=(TypeSyntax&&) noexcept;
+		TypeSyntax(const TypeSyntax&)            = delete;
+		TypeSyntax& operator=(const TypeSyntax&) = delete;
 
 		static TypeSyntax Named(std::string_view name, SourceSpan span)
 		{
@@ -102,6 +112,11 @@ namespace Rhenium
 			         : std::string_view{};
 		}
 	};
+
+	inline TypeSyntax::TypeSyntax()                                 = default;
+	inline TypeSyntax::~TypeSyntax()                                = default;
+	inline TypeSyntax::TypeSyntax(TypeSyntax&&) noexcept            = default;
+	inline TypeSyntax& TypeSyntax::operator=(TypeSyntax&&) noexcept = default;
 
 	struct Stmt
 	{

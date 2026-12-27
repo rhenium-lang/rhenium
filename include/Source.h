@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <iosfwd>
 #include <optional>
@@ -135,4 +136,11 @@ namespace Rhenium
 		const std::string&             file_name,
 		std::string_view               source = {}
 	);
+
+	// Self-contained FIPS 180-4 SHA-256 helpers (zero external dependencies) used
+	// for integrity digests and content-addressed hashes across `.rhcert`, ProofCache,
+	// and VerificationIR hashing.
+	std::array<std::uint8_t, 32> Sha256(const std::uint8_t* data, std::size_t size);
+	std::uint64_t                Sha256U64(const std::uint8_t* data, std::size_t size);
+	std::string                  Sha256Hex(const std::array<std::uint8_t, 32>& digest);
 }  // namespace Rhenium

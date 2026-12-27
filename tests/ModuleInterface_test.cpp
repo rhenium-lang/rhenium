@@ -425,4 +425,32 @@ stack_limit 512
 		EXPECT_EQ(*loaded->module->declarations[0]->function->stack_limit, 512u);
 		EXPECT_EQ(loaded->module->declarations[0]->function->computed_stack_bytes, 128u);
 	}
+
+	TEST(RheniumModuleInterface, ContractHashIgnoresBodyDerivedStackAndOutFieldMetadata)
+	{
+		const std::string src = R"rhn(
+module body.meta;
+
+pub struct S { u32 a; u32 b; }
+pub void touch(out S s) { s.a = 1; }
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		std::unordered_map<std::string, std::uint64_t> stack1{{"touch", 128u}};
+		std::unordered_map<std::string, std::uint64_t> stack2{{"touch", 512u}};
+		FunctionOutFieldMaskMap                        mask1{{"touch", {{true, 1u}}}};
+		FunctionOutFieldMaskMap                        mask2{{"touch", {{true, 3u}}}};
+		const InterfaceEmitResult e1 =
+			SerializeModuleInterface(*parsed.module, {}, {}, stack1, mask1);
+		const InterfaceEmitResult e2 =
+			SerializeModuleInterface(*parsed.module, {}, {}, stack2, mask2);
+		EXPECT_EQ(e1.interface_hash, e2.interface_hash);
+
+		std::string err;
+		auto        l2 = DeserializeModuleInterface(e2.bytes.data(), e2.bytes.size(), err);
+		ASSERT_TRUE(l2.has_value()) << err;
+		EXPECT_EQ(l2->module->declarations[1]->function->computed_stack_bytes, 512u);
+		EXPECT_TRUE(l2->module->declarations[1]->function->parameters[0].out_fields_known);
+		EXPECT_EQ(l2->module->declarations[1]->function->parameters[0].out_written_field_mask, 3u);
+	}
 }  // namespace

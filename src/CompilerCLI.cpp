@@ -51,6 +51,7 @@ namespace Rhenium
 				   << "      --no-abort-alloc      Require explicit `else` OOM handlers on runtime arrays\n"
 				   << "      --max-stack-bytes=N   Enforce static call-graph worst-case stack budget\n"
 				   << "      --verify-translation  Validate pre-opt vs post-O2 LLVM IR refinement\n"
+				   << "      --require-formal-tv   Fail translation validation if any function is structural-only\n"
 				   << "      --translation-validator=MODE  Select validator: builtin (default) or alive-tv\n"
 				   << "  -g, --debug-info          Emit DWARF debug information\n"
 				   << "  -O0, -O2                  Select code-generation optimization\n";
@@ -565,6 +566,12 @@ namespace Rhenium
 			if (options_active && argument == "--verify-translation")
 			{
 				options.verify_translation = true;
+				continue;
+			}
+			if (options_active && argument == "--require-formal-tv")
+			{
+				options.verify_translation                    = true;
+				options.translation_validation.require_formal = true;
 				continue;
 			}
 			if (options_active && argument.compare(0, 24, "--translation-validator=") == 0)

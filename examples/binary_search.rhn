@@ -8,7 +8,8 @@ reads values
 {
     usize first = 0;
     usize last = values.len;
-    while (first < last) invariant first <= last && last <= values.len
+    while (first < last)
+    invariant first <= last && last <= values.len
     decreases last - first {
         const usize middle = first + (last - first) / 2;
         const u8 candidate = values[middle];

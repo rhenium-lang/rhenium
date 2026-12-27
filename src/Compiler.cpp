@@ -675,15 +675,18 @@ namespace Rhenium
 			const Unit&    unit = units[order[step]];
 			CompileOptions unit_opts;
 			unit_opts.input_name    = unit.path;
-			unit_opts.target_triple = options.target_triple;
-			unit_opts.proof_options      = options.proof_options;
-			unit_opts.max_stack_bytes    = options.max_stack_bytes;
-			unit_opts.forbid_abort_alloc = options.forbid_abort_alloc;
+			unit_opts.target_triple          = options.target_triple;
+			unit_opts.cpu                    = options.cpu;
+			unit_opts.features               = options.features;
+			unit_opts.cfg_flags              = options.cfg_flags;
+			unit_opts.proof_options          = options.proof_options;
+			unit_opts.max_stack_bytes        = options.max_stack_bytes;
+			unit_opts.forbid_abort_alloc     = options.forbid_abort_alloc;
 			unit_opts.optimize               = options.optimize;
 			unit_opts.debug_info             = options.debug_info;
 			unit_opts.verify_translation     = options.verify_translation;
 			unit_opts.translation_validation = options.translation_validation;
-			unit_opts.check_only    = options.check_only;
+			unit_opts.check_only             = options.check_only;
 			unit_opts.link          = false;
 			unit_opts.module_paths.push_back(staging_dir);
 			unit_opts.module_paths.insert(

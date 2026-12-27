@@ -64,12 +64,24 @@ Proof analysis runs asynchronously on a dedicated background worker in
    diagnostics.
 3. The background worker proves the immutable `VerificationModule` snapshot
    using a per-document `FunctionProofCache` (keyed by structural IR + opaque
-   `ensures` contract fingerprints, independent of source line shifts) and a
-   session-wide VC `ProofCache`. Editing a single function body re-proves only
-   that function—and editing a callee with explicit `ensures` without changing
-   its contract invalidates zero callers—keeping single-function re-verification
-   well under 50 ms (~1–2 ms in optimized builds).
-4. Proof diagnostics use the exact same compiler spans, explanations, and
+   `ensures` contract fingerprints, independent of source line shifts), a
+   session-wide VC `ProofCache`, and up to 4 worker threads (configurable via
+   `--threads=N` or `initializationOptions.maxThreads`). When the client
+   advertises `window.workDoneProgress`, `rhenium-lsp` emits `$/progress`
+   begin/end notifications while background proving runs. Editing a single
+   function body re-proves only that function—and editing a callee with
+   explicit `ensures` without changing its contract invalidates zero callers—
+   keeping single-function re-verification well under 50 ms (~1–2 ms in
+   optimized builds).
+4. Multi-module `.rhi` interfaces are resolved automatically from CLI `-I` /
+   `--module-path` flags, `initializationOptions.modulePaths`, workspace roots,
+   and sibling `ifaces/` directories; compile-time flags can be passed via
+   `--cfg` / `-D` or `initializationOptions.cfgFlags`. Hover displays full
+   rendered `requires`/`ensures`/`modifies`/`reads`/`decreases`/`stack_limit`
+   contracts, and `.` completion inspects the receiver type (struct fields,
+   slice `.len`, integer `.min`/`.max`, enum/union variants, and imported
+   module exports).
+5. Proof diagnostics use the exact same compiler spans, explanations, and
    verified concrete counterexamples as command-line diagnostics. When
    available, `Diagnostic.data` carries structured `{obligation, counterexample,
    suggestion}` fields in addition to the human-readable `message`.

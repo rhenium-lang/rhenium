@@ -300,4 +300,67 @@ namespace
 			EXPECT_EQ(none, nullptr);
 		}
 	}
+
+	TEST(RheniumSmtSolver, AuditRemediationWideIntSignedDivAndBvFailClosedRegressions)
+	{
+		// 1. Wide u128 variables are never unsoundly clamped to `<= 2^126 - 1`:
+		//    claiming `x <= 2^126 - 1` for an unconstrained u128 must NOT prove Unsat!
+		{
+			auto solver = CreateBuiltinSmtBackend();
+			SmtQuery q;
+			const SmtVarId x = q.AddVar("x", 128, false);
+			const SmtInt128 big = (static_cast<SmtInt128>(1) << 126) - 1;
+			q.SetGoal(q.Binary(SmtExprKind::Le, q.Var(x), q.IntConst(big)));
+			const SmtResult r = solver->Check(q, 20000);
+			EXPECT_NE(r.verdict, SmtVerdict::Unsat);
+		}
+
+		// 2. External SMT-LIB2 emits truncating `tn_tdiv`/`tn_tmod` (not Euclidean `div`/`mod`),
+		//    fails closed (`Unknown`) on `uses_bv` queries, and reflects extra args in `Version()`.
+		{
+			const fs::path tmp_dir =
+				fs::temp_directory_path() / ("rhenium_smt_audit_" + std::to_string(::getpid()));
+			fs::create_directories(tmp_dir);
+			const fs::path script   = tmp_dir / "cap.sh";
+			const fs::path captured = tmp_dir / "q.smt2";
+			{
+				std::ofstream f(script);
+				f << "#!/bin/sh\ncat > \"" << captured.string() << "\"\necho unsat\n";
+			}
+			chmod(script.c_str(), 0755);
+
+			auto ext_a = CreateExternalSmtLibBackend(script.string(), {"-a"});
+			auto ext_b = CreateExternalSmtLibBackend(script.string(), {"-b"});
+			EXPECT_NE(ext_a->Version(), ext_b->Version());
+
+			// Truncating div query must emit `tn_tdiv`.
+			SmtQuery div_q;
+			const SmtVarId a = div_q.AddVar("a", 32, true);
+			div_q.AddPremise(div_q.Binary(SmtExprKind::Eq, div_q.Var(a), div_q.IntConst(-7)));
+			div_q.SetGoal(div_q.Binary(
+				SmtExprKind::Eq,
+				div_q.Binary(SmtExprKind::Div, div_q.Var(a), div_q.IntConst(2)),
+				div_q.IntConst(-3)
+			));
+			EXPECT_EQ(ext_a->Check(div_q, 10000).verdict, SmtVerdict::Unsat);
+			{
+				std::ifstream in(captured);
+				std::string   smt((std::istreambuf_iterator<char>(in)), {});
+				EXPECT_NE(smt.find("define-fun tn_tdiv"), std::string::npos);
+			}
+
+			// Bitwise (`uses_bv`) query must fail closed (`Unknown`) on external LIA backend.
+			SmtQuery bv_q;
+			const SmtVarId b = bv_q.AddVar("b", 32, false);
+			bv_q.SetGoal(bv_q.Binary(
+				SmtExprKind::Le,
+				bv_q.Binary(SmtExprKind::BitAnd, bv_q.Var(b), bv_q.IntConst(7)),
+				bv_q.IntConst(7)
+			));
+			EXPECT_EQ(ext_a->Check(bv_q, 10000).verdict, SmtVerdict::Unknown);
+
+			std::error_code ec;
+			fs::remove_all(tmp_dir, ec);
+		}
+	}
 }  // namespace

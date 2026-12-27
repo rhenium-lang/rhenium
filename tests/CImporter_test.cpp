@@ -633,4 +633,52 @@ i32 main() {
 			EXPECT_EQ(RunBin({raw_bin.string()}), 0);
 		}
 	}
+
+	TEST(RheniumCImporter, ImportsIntegerMacrosAndRejectsStaticInlineFunctions)
+	{
+		TempDir        temp;
+		const fs::path hdr = temp.Path() / "macros_and_inline.h";
+		WriteFile(hdr, R"c(
+#ifndef MACROS_AND_INLINE_H
+#define MACROS_AND_INLINE_H
+#define MY_OK 0
+#define MY_FLAGS ((1 << 4) | 3)
+#define MY_NEG (-42)
+#define MY_FUNC_MACRO(x) ((x) + 1)
+static inline int header_only_helper(int x) { return x + 1; }
+int real_extern_fn(int x);
+#endif
+)c");
+
+		// 1. Object-like integer macros import cleanly as `pub const i64/u64` declarations.
+		{
+			CApiSpec spec;
+			spec.module_name  = "c.macros";
+			spec.headers      = {"macros_and_inline.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"MY_OK", "MY_FLAGS", "MY_NEG", "real_extern_fn"};
+			CImportResult res = ImportCApi(spec);
+			ASSERT_FALSE(HasErrors(res.diagnostics))
+				<< (res.diagnostics.empty() ? "" : res.diagnostics.front().message);
+			EXPECT_NE(res.summary.find("pub const i64 MY_OK = 0;"), std::string::npos) << res.summary;
+			EXPECT_NE(res.summary.find("pub const i64 MY_FLAGS = 19;"), std::string::npos) << res.summary;
+			EXPECT_NE(res.summary.find("pub const i64 MY_NEG = -42;"), std::string::npos) << res.summary;
+			EXPECT_NE(res.summary.find("real_extern_fn"), std::string::npos) << res.summary;
+		}
+
+		// 2. `static inline` header-only functions are rejected with an explicit shim diagnostic.
+		{
+			CApiSpec spec;
+			spec.module_name  = "c.badinline";
+			spec.headers      = {"macros_and_inline.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"header_only_helper"};
+			CImportResult res = ImportCApi(spec);
+			ASSERT_TRUE(HasErrors(res.diagnostics));
+			EXPECT_NE(
+				res.diagnostics.front().message.find("static inline"),
+				std::string::npos
+			);
+		}
+	}
 }  // namespace

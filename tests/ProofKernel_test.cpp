@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -485,5 +486,97 @@ requires diff != 0
 		KernelVerifyResult res = VerifyStandaloneCertificate(*loaded);
 		EXPECT_TRUE(res.ok);
 		EXPECT_GT(res.total_obligations, 0u);
+	}
+
+	TEST(RheniumProofKernel, AuditRemediationSha256SmallDomainFloat32AndIrHashRegressions)
+	{
+		// 1. FIPS 180-4 SHA-256 NIST vectors.
+		{
+			const auto empty_d = Sha256(nullptr, 0);
+			EXPECT_EQ(
+				Sha256Hex(empty_d),
+				"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+			);
+			const char* abc = "abc";
+			const auto  abc_d =
+				Sha256(reinterpret_cast<const std::uint8_t*>(abc), 3);
+			EXPECT_EQ(
+				Sha256Hex(abc_d),
+				"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+			);
+		}
+
+		// 2. SmallDomainCheck rejects inverted boxes (lo > hi) and unentailed boxes.
+		{
+			KernelFarkasCertificate inverted;
+			inverted.base_constraints.push_back(KernelLinearConstraint{{{0, 1}}, 10});
+			KernelProofNode node;
+			node.kind               = KernelProofNode::Kind::SmallDomainCheck;
+			node.small_domain_boxes = {{0, KernelInterval{5, 2}}};
+			inverted.nodes          = {node};
+			inverted.root           = 0;
+			std::string err;
+			EXPECT_FALSE(VerifyFarkasCertificate(inverted, err));
+
+			// Active constraints allow x in [10, 20], forged box [0, 5] must be rejected!
+			KernelFarkasCertificate forged;
+			forged.base_constraints.push_back(KernelLinearConstraint{{{0, -1}}, -10});
+			forged.base_constraints.push_back(KernelLinearConstraint{{{0, 1}}, 20});
+			KernelProofNode forged_node;
+			forged_node.kind               = KernelProofNode::Kind::SmallDomainCheck;
+			forged_node.small_domain_boxes = {{0, KernelInterval{0, 5}}};
+			forged.nodes                   = {forged_node};
+			forged.root                    = 0;
+			EXPECT_FALSE(VerifyFarkasCertificate(forged, err));
+		}
+
+		// 3. Float32 outward rounding rejects upper endpoint that rounds up to 2^31 (overflows i32).
+		{
+			ProofCertificate cert;
+			cert.format_version = kProofCertificateVersion;
+			ObligationCertificate ob;
+			ob.kind                     = VerificationObligationKind::FloatToIntFits;
+			ob.witness.kind             = ProofWitnessKind::FloatInterval;
+			ob.witness.float_is_finite  = true;
+			ob.witness.float_bit_width  = 32;
+			ob.witness.float_lo         = 0.0;
+			// Exact double just below 2^31 that rounds UP to 2^31 (2147483648.0f) in binary32!
+			ob.witness.float_hi         = 2147483584.0;  // 2^31 - 64; midpoint between 2^31-128 and 2^31
+			ob.witness.target_bit_width = 32;
+			ob.witness.target_is_signed = true;
+			ob.witness.float_round_mode = KernelFloatRoundMode::Trunc;
+			cert.obligations.push_back(ob);
+			const KernelVerifyResult res = VerifyStandaloneCertificate(cert);
+			EXPECT_FALSE(res.ok);
+		}
+
+		// 4. `check_ir_coverage` detects missing `RequiresClause` certificates on calls to
+		//    contracted callees and missing `RawPointerSafety` outside `unsafe`.
+		{
+			const std::string src = R"rhn(
+u32 callee(u32 x) requires x < 10 { return x + 1; }
+u32 caller() { return callee(5); }
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel           sem   = TypeChecker().Check(*parsed.module);
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			VerificationProofResult proof = ProveVerificationIR(built.module);
+			ASSERT_TRUE(proof.complete);
+
+			// Strip the `RequiresClause` certificate and verify kernel catches the omission!
+			ProofCertificate stripped = proof.certificate;
+			stripped.obligations.erase(
+				std::remove_if(
+					stripped.obligations.begin(),
+					stripped.obligations.end(),
+					[](const ObligationCertificate& o)
+					{ return o.kind == VerificationObligationKind::RequiresClause; }
+				),
+				stripped.obligations.end()
+			);
+			const KernelVerifyResult check = VerifyProofCertificate(built.module, stripped);
+			EXPECT_FALSE(check.ok);
+		}
 	}
 }  // namespace

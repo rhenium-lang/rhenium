@@ -548,4 +548,29 @@ i32 work(usize n)requires n<=1024 stack_limit 512{u8[n]buf else{return -1;};retu
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, AuditRemediationInvariantUnaryArrayExtentAndSubSliceSpacing)
+	{
+		const std::string source = R"rhn(
+struct Box { u32 x; invariant x <= 10; }
+u8 work(const u8[] s, usize a, usize b)
+requires a<=10 && b<=10 && a*b<=s.len
+{
+    u8[a*b] tmp else { return 0; };
+    const u8[] sub = s[0..a];
+    assert -1 < 0;
+    return sub.len > 0 ? sub[0] : tmp[0];
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("\n    invariant x <= 10;\n"), std::string::npos) << formatted;
+		EXPECT_NE(formatted.find("u8[a * b] tmp"), std::string::npos) << formatted;
+		EXPECT_NE(formatted.find("s[0..a]"), std::string::npos) << formatted;
+		EXPECT_NE(formatted.find("assert -1 < 0;"), std::string::npos) << formatted;
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics));
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+	}
 }  // namespace

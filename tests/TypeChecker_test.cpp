@@ -2162,4 +2162,170 @@ stack_limit 1024
 			EXPECT_TRUE(has_msg("calls extern function `unbounded_ext` without a `stack_limit`"));
 		}
 	}
+
+	TEST(RheniumTypeChecker, AuditRemediationSoundnessAndErgonomicsRegressions)
+	{
+		// R1: Stack UAF via slice-of-slices (`u8[][1]`) must be rejected.
+		{
+			Checked c = TypeCheck(R"rhn(
+void uaf() {
+    u8[][1] slot;
+    {
+        u8[4] local = { 1, 2, 3, 4 };
+        slot[0] = local;
+    }
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(c.model.diagnostics));
+		}
+
+		// R2: Uninitialized closed non-zero enums in arrays, dynamic arrays, and structs rejected.
+		{
+			Checked c = TypeCheck(R"rhn(
+enum NonZero : u8 { a = 1, b = 2 }
+struct Wrap { NonZero tag; }
+void bad(usize n) {
+    NonZero[4] arr;
+    NonZero[n] dyn;
+    Wrap w;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(c.model.diagnostics));
+			EXPECT_TRUE(HasMessage(c, "without a `0` case"));
+		}
+
+		// R4: `reads` / `modifies` enforced on wide load/store and SIMD intrinsics.
+		{
+			Checked c = TypeCheck(R"rhn(
+u32 bad_read(const u8[] a, const u8[] b)
+requires a.len >= 16 && b.len >= 16
+reads a
+{
+    return load_le32(b, 0) + simd_mismatch_u8x16(a, 0, b, 0);
+}
+void bad_write(u8[] a, u8[] b)
+requires a.len >= 8 && b.len >= 8
+modifies a
+{
+    store_le32(b, 0, 1);
+    store_le64(b, 0, 2);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(c.model.diagnostics));
+		}
+
+		// R5: Element refinement strengthening / mutable mismatch rejected; const weakening allowed.
+		{
+			Checked bad = TypeCheck(R"rhn(
+type Small = u8 where 0..=10;
+void take_small_ro(const Small[] s) {}
+void take_raw_rw(u8[] s) {}
+void caller(const u8[] raw, Small[] refined) {
+    take_small_ro(raw);
+    take_raw_rw(refined);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad, "element refinement type must match"));
+
+			Checked ok = TypeCheck(R"rhn(
+type Small = u8 where 0..=10;
+void take_raw_ro(const u8[] s) {}
+void caller(const Small[] refined) {
+    take_raw_ro(refined);
+}
+)rhn");
+			EXPECT_FALSE(HasErrors(ok.model.diagnostics));
+		}
+
+		// R6: `noalias` rejects overlapping sub-slices and struct-field slice aliases.
+		{
+			Checked bad = TypeCheck(R"rhn(
+struct Box { u8[] buf; }
+void overlap(noalias u8[] a, noalias u8[] b) {}
+void caller(u8[] s, Box box)
+requires s.len >= 8
+{
+    overlap(s[0..5], s[1..6]);
+    overlap(box.buf, box.buf);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+		}
+
+		// R7: Leading `const` on `const u8[4]*` attaches immutability to the pointer pointee.
+		{
+			Checked bad = TypeCheck(R"rhn(
+const u8[4]* id(const u8[4]* p) { return p; }
+void smash(const u8[4]* p) {
+    const u8[4]* q = id(p);
+    unsafe { (*q)[0] = 1; }
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad, "not mutable"));
+		}
+
+		// Step 2: Mutual recursion in `spec` and `decreases` functions is rejected.
+		{
+			Checked bad_spec = TypeCheck(R"rhn(
+spec u32 sa(u32 n) decreases n { return n == 0 ? 0 : sb(n - 1); }
+spec u32 sb(u32 n) decreases n { return n == 0 ? 0 : sa(n - 1); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_spec.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad_spec, "mutually recursive `spec`"));
+
+			Checked bad_dec = TypeCheck(R"rhn(
+u32 fa(u32 n) decreases n { return n == 0 ? 0 : fb(n - 1); }
+u32 fb(u32 n) decreases n { return n == 0 ? 0 : fa(n - 1); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_dec.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad_dec, "cannot verify termination with `decreases` alone"));
+		}
+
+		// Step 2: Multiple calls to `inline` (`alwaysinline`) helper sum stack frame sizes.
+		{
+			Checked bad_inline = TypeCheck(R"rhn(
+inline u8 big_inline() {
+    u8[512] tmp;
+    return tmp[0];
+}
+u8 caller()
+stack_limit 900
+{
+    return big_inline() + big_inline();
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_inline.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad_inline, "exceeds `stack_limit 900`"));
+		}
+
+		// Step 3: Named `const` expressions in fixed array extents (structs, globals, locals
+		// without `calloc` under `--no-abort-alloc`), while non-const param extents are rejected.
+		{
+			const std::string good_src = R"rhn(
+const usize kBase = 16;
+const usize kDouble = kBase * 2;
+struct Ring {
+    u8[kDouble] buf;
+}
+u8 use_const_arrays() {
+    const usize kLocal = 8;
+    u8[kLocal] stack_buf;
+    Ring r;
+    return stack_buf[0] + r.buf[31];
+}
+)rhn";
+			ParseResult  parsed = Parser(good_src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			CheckOptions opts;
+			opts.forbid_abort_alloc = true;
+			SemanticModel model = TypeChecker().Check(*parsed.module, {}, opts);
+			EXPECT_FALSE(HasErrors(model.diagnostics));
+
+			Checked bad_param = TypeCheck("extern void bad(u32[count] values);");
+			EXPECT_TRUE(HasErrors(bad_param.model.diagnostics));
+			EXPECT_TRUE(HasMessage(bad_param, "compile-time constant"));
+		}
+	}
 }  // namespace

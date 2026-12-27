@@ -115,9 +115,14 @@ namespace Rhenium
 		bool IsUnaryContext(TokenKind previous)
 		{
 			return previous == TokenKind::LeftParen || previous == TokenKind::LeftBracket
-			    || previous == TokenKind::Comma || previous == TokenKind::Equal
-			    || previous == TokenKind::Colon || IsOperator(previous)
-			    || previous == TokenKind::KwReturn;
+			    || previous == TokenKind::LeftBrace || previous == TokenKind::RightBrace
+			    || previous == TokenKind::Semicolon || previous == TokenKind::Comma
+			    || previous == TokenKind::Equal || previous == TokenKind::Colon
+			    || IsOperator(previous) || previous == TokenKind::KwReturn
+			    || previous == TokenKind::KwAssert || previous == TokenKind::KwRequires
+			    || previous == TokenKind::KwEnsures || previous == TokenKind::KwInvariant
+			    || previous == TokenKind::KwDecreases || previous == TokenKind::KwWhere
+			    || previous == TokenKind::KwDefer || previous == TokenKind::End;
 		}
 
 		class Writer
@@ -171,14 +176,9 @@ namespace Rhenium
 			void Comment(std::string_view comment, bool inline_comment)
 			{
 				if (inline_comment)
-				{
 					Space();
-					Space();
-				}
 				else if (!m_line_start)
-				{
 					NewLine();
-				}
 				Text(comment);
 				NewLine();
 			}
@@ -336,10 +336,22 @@ namespace Rhenium
 				while (left_begin < source.size() && source[left_begin] != '{'
 				       && left_begin < expression->span.end.offset)
 					++left_begin;
-				if (left_begin < source.size() && source[left_begin] == '{')
-					braces.left.push_back(left_begin);
-				if (expression->span.end.offset > 0)
-					braces.right.push_back(expression->span.end.offset - 1);
+				// Keep multi-line array/table initializers multi-line instead of
+				// collapsing 256-entry lookup tables onto a single massive line.
+				const std::size_t end_off =
+					std::min<std::size_t>(expression->span.end.offset, source.size());
+				const bool has_newline =
+					left_begin < end_off
+					&& source.substr(left_begin, end_off - left_begin).find('\n')
+					       != std::string_view::npos;
+				const bool keep_multiline = has_newline && expression->initializers.size() > 8;
+				if (!keep_multiline)
+				{
+					if (left_begin < source.size() && source[left_begin] == '{')
+						braces.left.push_back(left_begin);
+					if (expression->span.end.offset > 0)
+						braces.right.push_back(expression->span.end.offset - 1);
+				}
 			}
 			CollectExpressionInlineBraces(source, expression->first.get(), braces);
 			CollectExpressionInlineBraces(source, expression->second.get(), braces);
@@ -585,6 +597,7 @@ namespace Rhenium
 		bool                           previous_inline_brace = false;
 		bool                           previous_parenthesis_wrapped = false;
 		unsigned                       brace_depth          = 0;
+		unsigned                       bracket_depth        = 0;
 		unsigned                       pending_conditionals = 0;
 		bool                           cxx_export_plus_plus = false;
 		std::vector<ParenthesisLayout> parentheses;
@@ -813,7 +826,7 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::KwRequires || token.kind == TokenKind::KwEnsures
 			    || token.kind == TokenKind::KwModifies || token.kind == TokenKind::KwReads
-			    || token.kind == TokenKind::KwDecreases
+			    || token.kind == TokenKind::KwDecreases || token.kind == TokenKind::KwInvariant
 			    || (brace_depth == 0 && token.kind == TokenKind::Identifier
 			        && token.text == "stack_limit"))
 			{
@@ -829,6 +842,10 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::LeftBracket || token.kind == TokenKind::RightBracket)
 			{
+				if (token.kind == TokenKind::LeftBracket)
+					++bracket_depth;
+				else if (bracket_depth != 0)
+					--bracket_depth;
 				writer.Text(token.text);
 				previous         = token.kind;
 				previous_in_type = in_type;
@@ -839,17 +856,27 @@ namespace Rhenium
 			         || token.kind == TokenKind::Star || token.kind == TokenKind::Ampersand)
 			        && IsUnaryContext(previous)))
 			{
-				if (previous == TokenKind::KwReturn)
+				if (previous == TokenKind::KwReturn || previous == TokenKind::KwAssert
+				    || previous == TokenKind::KwRequires || previous == TokenKind::KwEnsures
+				    || previous == TokenKind::KwInvariant || previous == TokenKind::KwDecreases
+				    || previous == TokenKind::KwWhere || previous == TokenKind::KwDefer)
 					writer.Space();
 				writer.Text(token.text);
 				previous = token.kind;
 				continue;
 			}
-			if (token.kind == TokenKind::Star && in_type)
+			if (token.kind == TokenKind::Star && in_type && bracket_depth == 0)
 			{
 				writer.Text(token.text);
 				previous         = token.kind;
 				previous_in_type = true;
+				continue;
+			}
+			if ((token.kind == TokenKind::DotDot || token.kind == TokenKind::DotDotEqual)
+			    && bracket_depth > 0)
+			{
+				writer.Text(token.text);
+				previous = token.kind;
 				continue;
 			}
 			if (IsOperator(token.kind))

@@ -80,15 +80,15 @@ ParseResult parse_next(const u8[] stream, out const u8[] rest) {
             return .bad_kind;
         }
     }
-    const u16 payload_len = read_u16_be(stream[2 .. 4]);
+    const u16 payload_len = read_u16_be(stream[2..4]);
     const usize total = 4 + usize(payload_len);
     if (stream.len < total) {
         rest = stream;
         return .truncated;
     }
-    rest = stream[total .. stream.len];
+    rest = stream[total..stream.len];
     FrameHeader header = { .version = version, .kind = kind, .length = payload_len };
-    Frame frame = { .header = header, .payload = stream[4 .. total] };
+    Frame frame = { .header = header, .payload = stream[4..total] };
     return ParseResult.ok(frame);
 }
 
@@ -127,7 +127,7 @@ u32 process_stream(const u8[] packet, u32 session_id, out u32 decoded_frames) {
                                 }
                             }
                         } else if (frame.header.kind == .checksum && frame.payload.len >= 2) {
-                            const u32 expected = u32(read_u16_be(frame.payload[0 .. 2]));
+                            const u32 expected = u32(read_u16_be(frame.payload[0..2]));
                             if (checksum & 0xffff != expected) {
                                 return 0;
                             }
@@ -159,7 +159,7 @@ i32 main() {
     }
     // Truncated packet must still trigger defer close_session on early return.
     u32 partial_frames = 0;
-    if (process_stream(packet[0 .. 14], 1, partial_frames) != 0 || partial_frames != 2) {
+    if (process_stream(packet[0..14], 1, partial_frames) != 0 || partial_frames != 2) {
         return 3;
     }
     usize[2] header_layout = { sizeof(FrameHeader), alignof(FrameHeader) };

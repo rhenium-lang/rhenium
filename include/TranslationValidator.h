@@ -25,6 +25,7 @@ namespace Rhenium
 		std::size_t              interpreter_max_steps = 25000;
 		std::uint64_t            seed                  = 0x54565F54554E47ULL;
 		std::string              alive_tv_path         = "alive-tv";
+		bool                     require_formal        = false;
 	};
 
 	enum class FunctionValidationMethod

@@ -455,12 +455,16 @@ u32 allocate(u32 count) {
 
 	TEST(RheniumParser, RestrictsRuntimeExtentsToTheOutermostLocalArrayDimension)
 	{
-		Parsed parameter = Parse("extern void bad(u32[count] values);");
-		ASSERT_TRUE(HasErrors(parameter.result.diagnostics));
-		EXPECT_NE(
-			parameter.result.diagnostics.front().message.find("only for local automatic variables"),
-			std::string::npos
-		);
+		// Parameter array lengths accept constant expressions in the AST; non-constant
+		// expressions are diagnosed during semantic analysis rather than parsing.
+		Parsed parameter = Parse("extern void ok_ast(u32[N] values);");
+		ASSERT_FALSE(HasErrors(parameter.result.diagnostics));
+		ASSERT_EQ(parameter.result.module->declarations.size(), 1u);
+		const TypeSyntax& param_type =
+			parameter.result.module->declarations[0]->function->parameters[0].type;
+		EXPECT_EQ(param_type.kind, TypeSyntax::Kind::Array);
+		ASSERT_NE(param_type.array_length_expr, nullptr);
+		EXPECT_EQ(param_type.array_length_expr->text, "N");
 
 		Parsed inner = Parse(R"rhn(
 void bad(u32 count) {

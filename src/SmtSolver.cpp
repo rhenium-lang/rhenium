@@ -39,6 +39,17 @@ namespace Rhenium
 			return hash;
 		}
 
+		bool VarHasBoundedMin(const SmtVarDecl& decl)
+		{
+			return decl.is_bool || !decl.is_signed
+			    || (decl.bit_width > 0 && decl.bit_width <= 126);
+		}
+
+		bool VarHasBoundedMax(const SmtVarDecl& decl)
+		{
+			return decl.is_bool || (decl.bit_width > 0 && decl.bit_width <= 126);
+		}
+
 		SmtInt128 VarMinValue(const SmtVarDecl& decl)
 		{
 			if (decl.is_bool)
@@ -1423,9 +1434,9 @@ namespace Rhenium
 				return ModelCheckStatus::Invalid;
 			for (std::size_t i = 0; i < query.Vars().size(); ++i)
 			{
-				const SmtInt128 lo = VarMinValue(query.Vars()[i]);
-				const SmtInt128 hi = VarMaxValue(query.Vars()[i]);
-				if (env[i] < lo || env[i] > hi)
+				if (VarHasBoundedMin(query.Vars()[i]) && env[i] < VarMinValue(query.Vars()[i]))
+					return ModelCheckStatus::Satisfied;
+				if (VarHasBoundedMax(query.Vars()[i]) && env[i] > VarMaxValue(query.Vars()[i]))
 					return ModelCheckStatus::Satisfied;
 			}
 			for (SmtExprId p: query.Premises())
@@ -2082,22 +2093,38 @@ namespace Rhenium
 			const std::uint64_t    cap     = std::min<std::uint64_t>(rlimit_remaining, 4096);
 			for (std::size_t i = 0; i < n; ++i)
 			{
-				SmtInt128 l = VarMinValue(query.Vars()[i]);
-				SmtInt128 h = VarMaxValue(query.Vars()[i]);
+				const bool has_lo = VarHasBoundedMin(query.Vars()[i]);
+				const bool has_hi = VarHasBoundedMax(query.Vars()[i]);
+				SmtInt128  l      = has_lo ? VarMinValue(query.Vars()[i]) : kInt128Min;
+				SmtInt128  h      = has_hi ? VarMaxValue(query.Vars()[i]) : kInt128Max;
+				bool       got_lo = has_lo;
+				bool       got_hi = has_hi;
 				if (lp.lower[i])
-					if (const auto v = lp.lower[i]->ToInt128(); v && *v > l)
-						l = *v;
+					if (const auto v = lp.lower[i]->ToInt128(); v && (!got_lo || *v > l))
+					{
+						l      = *v;
+						got_lo = true;
+					}
 				if (lp.upper[i])
-					if (const auto v = lp.upper[i]->ToInt128(); v && *v < h)
-						h = *v;
+					if (const auto v = lp.upper[i]->ToInt128(); v && (!got_hi || *v < h))
+					{
+						h      = *v;
+						got_hi = true;
+					}
+				if (!got_lo || !got_hi)
+					return out;
 				if (l > h)
 				{
 					out.verdict = SmtVerdict::Unsat;
 					return out;
 				}
-				lo[i]                = l;
-				hi[i]                = h;
-				const SmtUInt128 span = static_cast<SmtUInt128>(h - l) + 1;
+				lo[i] = l;
+				hi[i] = h;
+				const SmtUInt128 diff =
+					static_cast<SmtUInt128>(h) - static_cast<SmtUInt128>(l);
+				if (diff >= cap)
+					return out;
+				const SmtUInt128 span = diff + 1;
 				if (span > cap || product > cap / static_cast<std::uint64_t>(span))
 					return out;  // Domain too large for exhaustive check.
 				product *= static_cast<std::uint64_t>(span);
@@ -2246,10 +2273,10 @@ namespace Rhenium
 				root.lp.upper_cid.assign(root.lp.num_vars, LinearProblem::kNoCid);
 				for (std::uint32_t i = 0; i < root.lp.num_vars; ++i)
 				{
-					const SmtInt128 vmin = VarMinValue(query.Vars()[i]);
-					const SmtInt128 vmax = VarMaxValue(query.Vars()[i]);
-					root.lp.PushIntLower(i, BigInt::FromInt128(vmin));
-					root.lp.PushIntUpper(i, BigInt::FromInt128(vmax));
+					if (VarHasBoundedMin(query.Vars()[i]))
+						root.lp.PushIntLower(i, BigInt::FromInt128(VarMinValue(query.Vars()[i])));
+					if (VarHasBoundedMax(query.Vars()[i]))
+						root.lp.PushIntUpper(i, BigInt::FromInt128(VarMaxValue(query.Vars()[i])));
 				}
 
 				bool overflow = false;
@@ -2514,7 +2541,13 @@ namespace Rhenium
 
 			std::string Version() const override
 			{
-				return "smtlib2:" + m_executable;
+				std::string v = "smtlib2:" + m_executable;
+				for (const std::string& arg: m_extra_args)
+				{
+					v.push_back(' ');
+					v += arg;
+				}
+				return v;
 			}
 
 			SmtResult Check(const SmtQuery& query, std::uint64_t rlimit) override
@@ -2523,7 +2556,9 @@ namespace Rhenium
 				res.solver_version             = Version();
 				const CanonicalSmtVC canonical = CanonicalizeSmtQuery(query, rlimit);
 				res.vc_hash                    = canonical.hash;
-				if (query.Goal() == kInvalidSmtExpr || rlimit == 0)
+				// Fail closed on bitwise ops over Int-sorted variables rather than emitting
+				// sort-invalid SMT-LIB2.
+				if (query.Goal() == kInvalidSmtExpr || rlimit == 0 || canonical.uses_bv)
 					return res;
 
 				int in_pipe[2]  = {-1, -1};
@@ -2780,13 +2815,13 @@ namespace Rhenium
 						uses_nia = true;
 					break;
 				case SmtExprKind::Div:
-					op = "div";
+					op = "tn_tdiv";
 					if (e.b < query.Exprs().size()
 					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
 						uses_nia = true;
 					break;
 				case SmtExprKind::Mod:
-					op = "mod";
+					op = "tn_tmod";
 					if (e.b < query.Exprs().size()
 					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
 						uses_nia = true;
@@ -3034,14 +3069,32 @@ namespace Rhenium
 			smt << "(set-option :rlimit " << rlimit << ")\n";
 		smt << "(set-logic "
 		    << (result.uses_bv ? "QF_AUFBVNIA" : (result.uses_nia ? "QF_NIA" : "QF_LIA")) << ")\n";
+		// Exact truncating-toward-zero division/remainder definitions matching C/Rhenium semantics
+		// (unlike SMT-LIB2 Euclidean `div`/`mod` where `(mod (- 1) 2) == 1` instead of `-1`).
+		bool uses_tdiv_tmod = (goal_str.find("tn_tdiv") != std::string::npos
+		                       || goal_str.find("tn_tmod") != std::string::npos);
+		for (const std::string& ps: premise_strs)
+			if (ps.find("tn_tdiv") != std::string::npos || ps.find("tn_tmod") != std::string::npos)
+				uses_tdiv_tmod = true;
+		if (uses_tdiv_tmod)
+		{
+			smt << "(define-fun tn_tdiv ((a Int) (b Int)) Int "
+			       "(ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) "
+			       "(ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))\n";
+			smt << "(define-fun tn_tmod ((a Int) (b Int)) Int (- a (* (tn_tdiv a b) b)))\n";
+		}
 		for (std::size_t ci = 0; ci < order.size(); ++ci)
 		{
 			const SmtVarDecl& decl = query.Vars()[order[ci]];
 			smt << "(declare-const v" << ci << " " << (decl.is_bool ? "Bool" : "Int") << ")\n";
 			if (!decl.is_bool)
 			{
-				smt << "(assert (and (>= v" << ci << " " << FormatSmtLibInt(VarMinValue(decl))
-				    << ") (<= v" << ci << " " << FormatSmtLibInt(VarMaxValue(decl)) << ")))\n";
+				if (VarHasBoundedMin(decl))
+					smt << "(assert (>= v" << ci << " " << FormatSmtLibInt(VarMinValue(decl))
+					    << "))\n";
+				if (VarHasBoundedMax(decl))
+					smt << "(assert (<= v" << ci << " " << FormatSmtLibInt(VarMaxValue(decl))
+					    << "))\n";
 			}
 		}
 		for (const std::string& ps: premise_strs)

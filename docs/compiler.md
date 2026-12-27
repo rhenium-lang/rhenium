@@ -107,6 +107,10 @@ The backend:
 - creates target-specific LLVM integer, IEEE `half`/`float`/`double`/`fp128`,
   array, pointer, and function types;
 - lowers slices to pointer/length argument pairs;
+- passes large internal `const` struct parameters (> 16 bytes) by read-only
+  pointer (`readonly noalias` when proved disjoint) at the native ABI level to
+  eliminate redundant stack copies in C-style `const Foo*` ports while keeping
+  value semantics in source;
 - gives non-exported definitions internal linkage, preserves C export names,
   emits GCC/Clang Itanium names for C++ exports, and attaches `noalias` only
   after safe-language call sites have passed origin-disjointness checking;
@@ -247,6 +251,13 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `-I DIR`, `--module-path=DIR`: search directory for `.rhi` interfaces;
 - `-o PATH`: choose the executable or library path;
 - `--target TRIPLE`: choose an LLVM target;
+- `--mcpu=CPU`: choose target CPU tuning (`generic`, `native`, or an LLVM CPU
+  name; `native` resolves host CPU and features automatically when targeting the
+  host triple);
+- `--mattr=FEATURES`: pass comma-separated LLVM target feature flags (e.g.
+  `+avx2,+bmi2`);
+- `--cfg NAME[=true|false]`, `-D NAME[=true|false]`: define a compile-time
+  `cfg("NAME")` boolean flag (default `true` when `=value` is omitted);
 - `--diagnostics=text|json`: select human-readable or JSON diagnostics;
 - `--smt-solver=...`, `--smt-rlimit=N`, `--proof-cache=PATH`: configure Tier-2
   SMT fallback and persistent VC caching;

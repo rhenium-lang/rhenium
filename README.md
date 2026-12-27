@@ -79,8 +79,8 @@ rhenium-c-import -o ifaces/posix.dirent.rhi dirent.capi
 rheniumc --check --strict-kernel --emit-certificate=/tmp/app.rhcert app.rhn
 rhenium-verify-cert --strict /tmp/app.rhcert
 
-# Compile at -O2 with Alive2-style LLVM translation validation
-rheniumc -O2 --verify-translation -o app app.rhn
+# Compile at -O2 with host CPU tuning, compile-time flags, and translation validation
+rheniumc -O2 --mcpu=native --cfg fast_encode=false --verify-translation -o app app.rhn
 ```
 
 Format a file and run the complete test suite:
@@ -204,12 +204,19 @@ Important rules:
   widened and narrowed conservatively, which removes proof-only bounds branches
   from the Base64 example.
 - `lut` builds static lookup tables at compile time; `bits[A..B]` performs
-  endian-independent bit extraction.
+  endian-independent bit extraction; `load_le32`/`load_le64`/`store_le32`/
+  `store_le64`, `ctz*`/`clz*`, `bswap*`, `bitreverse32`, and
+  `simd_mismatch_u8x16` provide bounds-proved portable wide/bit/SIMD operations
+  with zero `unsafe`; and `cfg("NAME")` (`--cfg` / `-D`) provides compile-time
+  dead-branch-pruned feature flags.
 
 Fourteen executable programs live in [examples](examples/README.md),
 including Base64, CRC-32, UTF-8 validation, wildcard matching, a zero-copy TLV
 packet parser with linear session handles, and a compact regular-expression
-matcher. A separate source demonstrates C/C++ exports.
+matcher. A separate source demonstrates C/C++ exports, and
+[examples/png](examples/png/README.md) provides a full multi-module verified
+RFC 1950/1951 Zlib + ISO 15948 PNG encoder/decoder (SHA-256 identical to
+`zlib 1.2.11` / `libpng 1.6.37` in default mode, with optional `--cfg fast_encode`).
 Every executable is compiled, linked, and run; the foreign source is archived,
 included from generated C/C++ declarations, linked, and called by both host
 languages in the test suite.

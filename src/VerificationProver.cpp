@@ -13564,11 +13564,45 @@ namespace Rhenium
 					const VerificationType* res_ty = Type(instruction.type);
 					if (res_ty)
 					{
-						const Interval full = DeclaredInterval(*res_ty);
-						if (full.known)
+						Interval res = DeclaredInterval(*res_ty);
+						if ((instruction.operation == VerificationOperation::ByteSwap
+						     || instruction.operation == VerificationOperation::BitReverse)
+						    && instruction.operand_count == 1)
+						{
+							const Interval iv = EvaluateTerm(
+								OperandTerm(function, instruction, 0), facts
+							);
+							if (iv.known && iv.lower == iv.upper && iv.lower >= 0)
+							{
+								const std::uint64_t v = static_cast<std::uint64_t>(iv.lower);
+								if (instruction.operation == VerificationOperation::ByteSwap)
+								{
+									const std::uint64_t sw = res_ty->bit_width == 32
+									                           ? static_cast<std::uint64_t>(
+																	 __builtin_bswap32(
+																		 static_cast<std::uint32_t>(v)
+																	 )
+																 )
+									                           : __builtin_bswap64(v);
+									res = Interval::Exact(static_cast<Int128>(sw));
+								}
+								else
+								{
+									std::uint32_t x = static_cast<std::uint32_t>(v);
+									std::uint32_t r = 0;
+									for (unsigned bit = 0; bit < 32; ++bit)
+									{
+										r = (r << 1u) | (x & 1u);
+										x >>= 1u;
+									}
+									res = Interval::Exact(static_cast<Int128>(r));
+								}
+							}
+						}
+						if (res.known)
 							facts.intervals.Set(
 								m_terms.ForValue(function.id, instruction.result),
-								full
+								res
 							);
 					}
 				}

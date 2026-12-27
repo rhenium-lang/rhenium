@@ -44,6 +44,11 @@ run rhenium_lsp
 
 Relevant `rheniumc` flags:
 
+- `--target TRIPLE`: select an LLVM target triple (x86-64 or AArch64).
+- `--mcpu=CPU` / `--mattr=FEATURES`: select LLVM target CPU tuning (including
+  `native` host detection) and explicit target features.
+- `--cfg NAME[=true|false]` / `-D NAME[=true|false]`: set compile-time
+  `cfg("NAME")` feature flags with dead-branch pruning.
 - `--diagnostics=text|json`: select human-readable or RFC-8259 JSON diagnostic
   output (including `obligation`, verified `counterexample`, and `suggestion`).
 - `--smt-solver=builtin|z3|cvc5|bitwuzla|none|<path>`: select the Tier-2 SMT

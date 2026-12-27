@@ -428,4 +428,62 @@ void quantifier_proof() {
 		);
 		EXPECT_NE(error.str().find("strict kernel mode rejects"), std::string::npos) << error.str();
 	}
+
+	TEST(RheniumProofKernel, CertifiesPortableIntrinsicsAndCompileTimeCfg)
+	{
+		TempDirectory  temp;
+		const fs::path src  = temp.Path() / "intrinsics_cert.rhn";
+		const fs::path cert = temp.Path() / "intrinsics_cert.rhcert";
+
+		WriteFile(src, R"rhn(
+module cli.intrinsics_cert;
+
+const bool kFast = cfg("fast");
+
+u32 copy_and_cmp(const u8[] a, u8[] b, usize off, u64 diff)
+requires a.len <= 1_000_000
+requires b.len <= 1_000_000
+requires off <= a.len
+requires off + 16 <= a.len
+requires off + 16 <= b.len
+requires diff != 0
+{
+    const u64 w = load_le64(a, off);
+    store_le64(b, off, bswap64(w));
+    const u32 rev = bitreverse32(load_le32(a, off));
+    store_le32(b, off, rev);
+    if (kFast) {
+        return simd_mismatch_u8x16(a, off, b, off) + ctz64(diff);
+    }
+    return clz64(diff);
+}
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"--check",
+					"--cfg",
+					"fast=true",
+					"--emit-certificate=" + cert.string(),
+					src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(cert));
+
+		std::string err;
+		auto        loaded = ReadProofCertificateFile(cert.string(), err);
+		ASSERT_TRUE(loaded.has_value()) << err;
+		KernelVerifyResult res = VerifyStandaloneCertificate(*loaded);
+		EXPECT_TRUE(res.ok);
+		EXPECT_GT(res.total_obligations, 0u);
+	}
 }  // namespace

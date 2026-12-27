@@ -140,6 +140,17 @@ minimal witness showing how the obligation can fail:
     fallible allocation across a module).
   - `stack_limit N` on functions and `--max-stack-bytes=N` enforce static
     call-graph worst-case stack budgets across modules (propagated in `.rhi`).
+- **Portable wide/bit/SIMD intrinsics & compile-time `cfg` flags**:
+  - Safe, bounds-proved intrinsics (no `unsafe` required): `load_le32`,
+    `load_le64`, `store_le32`, `store_le64`, `ctz32`, `ctz64`, `clz32`,
+    `clz64`, `bswap32`, `bswap64`, `bitreverse32`, `simd_mismatch_u8x16`
+    (portable `<16 x i8>` mismatch offset in `0..=16`).
+  - `cfg("NAME")` evaluates to a compile-time `bool` controlled by
+    `--cfg NAME[=true|false]` / `-D NAME[=true|false]`, pruning untaken
+    branches before verification and LLVM emission.
+  - Constant array tables (`const T[N] tbl = { ... };`) automatically infer
+    tight `[min, max]` intervals, and `out` struct calls preserve unmodified
+    field facts.
 - **C interop & `unsafe`**:
   - Raw pointer dereference (`*p`), indexing (`p[i]`), `&x`, `raw_ptr(seq)`,
     and `extern unsafe` C calls require an explicit `unsafe { ... }` block;
@@ -182,6 +193,10 @@ SMT and cache controls:
   pre-opt against post-`-O2` LLVM IR under Alive2 poison/UB refinement
   semantics, exact-width differential execution, and structural safety audits
   (blocking object emission on mismatch).
+- `--mcpu=CPU` / `--mattr=FEATURES`: target CPU tuning (`generic`, `native`,
+  or LLVM CPU name) and target feature flags.
+- `--cfg NAME[=true|false]` / `-D NAME[=true|false]`: set compile-time
+  `cfg("NAME")` boolean flags.
 - `-g` / `--debug-info`: emit verified DWARF debug information for `gdb`/`lldb`.
 
 ## Formatting & Validation

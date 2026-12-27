@@ -40,6 +40,12 @@ static archive and generated header, then compiles, links, and runs independent
 C and C++ consumers. The same target separately exercises shared-library
 generation and dynamic linking.
 
+[`png/`](png/README.md) is a larger 5-module real-world showcase implementing a
+complete RFC 1950/1951 Zlib and ISO 15948 PNG encoder/decoder (`zlib.checksum`,
+`zlib.inflate`, `zlib.deflate`, `png.filters`, `png.codec`) with bidirectional
+`zlib`/`libpng` cross-verification, SHA-256 byte-for-byte identity checks,
+`--cfg fast_encode` compile-time mode switching, and benchmarks.
+
 The exit values make every example independently testable. The Base64 example
 also writes its encoded and decoded data with predeclared `print`, and sends a
 status line to stderr with `eprint`; the test captures and checks both streams.

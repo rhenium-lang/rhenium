@@ -863,6 +863,32 @@ const u8 byte = header.bits[8..16];
 Extraction is endian-independent and lowers to logical shift and truncation.
 It does not inspect object representation or type-pun through a union.
 
+### Verified portable wide, bit, and SIMD intrinsics
+
+Rhenium provides twelve safe, bounds-checked, endian-defined intrinsics usable
+outside `unsafe { ... }` blocks and lowering directly to native hardware
+instructions across x86-64 and AArch64:
+
+| Intrinsic | Signature | Prover Obligation & Range |
+| --- | --- | --- |
+| `load_le32` / `load_le64` | `(const u8[] buf, usize off) -> u32 / u64` | Proves `off + 4 <= buf.len` / `off + 8 <= buf.len` (`SubSliceInBounds`); endian-safe unaligned little-endian load. |
+| `store_le32` / `store_le64` | `(u8[] buf, usize off, u32 / u64 val) -> void` | Proves `off + 4 <= buf.len` / `off + 8 <= buf.len`, requires mutable `u8[]`, records `WriteRegion` effect. |
+| `ctz32` / `ctz64` | `(u32 / u64 x) -> u32` | Total: returns `32`/`64` when `x == 0`, tight `[0, 31]` / `[0, 63]` when `x != 0`. |
+| `clz32` / `clz64` | `(u32 / u64 x) -> u32` | Total: returns `32`/`64` when `x == 0`, tight `[0, 31]` / `[0, 63]` when `x != 0`. |
+| `bswap32` / `bswap64` | `(u32 / u64 x) -> u32 / u64` | Byte-order reversal; exact constant folding when constant. |
+| `bitreverse32` | `(u32 x) -> u32` | 32-bit reversal (`llvm.bitreverse.i32`, e.g. `rbit` on AArch64). |
+| `simd_mismatch_u8x16` | `(const u8[] a, usize off_a, const u8[] b, usize off_b) -> u32` | Proves `off_a + 16 <= a.len` and `off_b + 16 <= b.len`; returns first differing byte offset in `0..=16` (`16` when equal) via portable `<16 x i8>` vector compare (`cmeq` on NEON, `vpcmpeqb`/`vpcmpneqb` on x86-64). |
+
+### Compile-time feature flags (`cfg`)
+
+`cfg("NAME")` evaluates to a compile-time `bool` configured via
+`--cfg NAME[=true|false]` or `-D NAME[=true|false]` (default `false` when
+unset). The compile-time boolean value propagates through `const bool`
+declarations, `!`, `&&`, `||`, and `?:`. Both branches of an `if` controlled by
+a compile-time boolean are type-checked, while the untaken branch is pruned
+before `VerificationIR` proving and LLVM IR emission so disabled paths incur
+zero proof or runtime overhead.
+
 ## 12. Compile-time lookup tables
 
 The specified lookup-table expression is:
@@ -969,10 +995,14 @@ Implemented and tested end to end:
   `forall` quantifiers, struct `invariant`s, multi-clause loop invariants,
   opaque-by-default contract calls, parallel per-function verification, and
   mandatory proof diagnostics;
-- `.len`, enum/union shorthand, `bits[A..B]`, and compile-time `lut` arrays;
+- `.len`, enum/union shorthand, `bits[A..B]`, verified portable wide/bit/SIMD
+  intrinsics (`load_le*`, `store_le*`, `ctz*`, `clz*`, `bswap*`,
+  `bitreverse32`, `simd_mismatch_u8x16`), compile-time `cfg("NAME")` flags, and
+  compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
-- LLVM IR verification, `-O2` optimization pipeline, DWARF debug info (`-g`),
-  object emission, native linking, formatter, and async incremental LSP.
+- LLVM IR verification, `-O2` optimization pipeline, target CPU/feature
+  selection (`--mcpu`, `--mattr`), DWARF debug info (`-g`), object emission,
+  native linking, formatter, and async incremental LSP.
 
 By-value array parameters/results remain outside the native ABI, and raw
 pointer operations are rejected outside `unsafe { ... }`. The prover rejects

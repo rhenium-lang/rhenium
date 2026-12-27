@@ -1979,4 +1979,101 @@ stack_limit 1024
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesAndRunsPortableWideBitAndSimdIntrinsics)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name  = "portable_intrinsics.rhn";
+		options.output_path = output;
+		options.optimize    = true;
+		options.cpu         = "generic";
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+i32 run_checks(u32 v32, u64 v64, u32 rev1, u32 rev2, u32 z32, u32 nz32, u64 z64, u64 nz64) {
+    u8[32] a;
+    u8[32] b;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i
+    {
+        a[i] = u8(i);
+        b[i] = u8(i);
+    }
+
+    store_le32(a, 0, v32);
+    if (load_le32(a, 0) != 0x11223344) {
+        return 1;
+    }
+    if (bswap32(v32) != 0x44332211) {
+        return 2;
+    }
+
+    store_le64(a, 8, v64);
+    if (load_le64(a, 8) != 0x0102030405060708) {
+        return 3;
+    }
+    if (bswap64(v64) != 0x0807060504030201) {
+        return 4;
+    }
+
+    if (bitreverse32(rev1) != 0x80000001 || bitreverse32(rev2) != 0x1E6A2C48) {
+        return 5;
+    }
+    if (ctz32(z32) != 32 || ctz32(nz32) != 20) {
+        return 6;
+    }
+    if (ctz64(z64) != 64 || ctz64(nz64) != 40) {
+        return 7;
+    }
+    if (clz32(z32) != 32 || clz32(nz32) != 11) {
+        return 8;
+    }
+    if (clz64(z64) != 64 || clz64(nz64) != 23) {
+        return 9;
+    }
+
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i
+    {
+        a[i] = u8(i + 1);
+        b[i] = u8(i + 1);
+    }
+    if (simd_mismatch_u8x16(a, 4, b, 4) != 16) {
+        return 10;
+    }
+    b[4 + 11] = 0xFF;
+    if (simd_mismatch_u8x16(a, 4, b, 4) != 11) {
+        return 11;
+    }
+    b[4] = 0xEE;
+    if (simd_mismatch_u8x16(a, 4, b, 4) != 0) {
+        return 12;
+    }
+    return 0;
+}
+
+i32 main() {
+    return run_checks(
+        0x11223344,
+        0x0102030405060708,
+        0x80000001,
+        0x12345678,
+        0,
+        0x00100000,
+        0,
+        u64(1) << 40
+    );
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

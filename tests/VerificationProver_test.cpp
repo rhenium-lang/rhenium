@@ -3219,5 +3219,53 @@ requires ro.len >= 4
 }
 )rhn");
 		ASSERT_TRUE(HasErrors(bad_const.semantics.diagnostics));
+
+		// Soundness 4: ctz32(x) < 32 requires x != 0; unguarded zero must fail!
+		ProvedSource bad_ctz = Prove(R"rhn(
+u32 bad_ctz_bound(u32 x)
+ensures result <= 31
+{
+    return ctz32(x);
+}
+)rhn");
+		ASSERT_FALSE(bad_ctz.proof.complete);
+
+		// Soundness 5: second slice out-of-bounds on simd_mismatch_u8x16 fails!
+		ProvedSource bad_simd2 = Prove(R"rhn(
+u32 oob_simd_rhs(const u8[] a, const u8[] b, usize off)
+requires off <= a.len
+requires off + 16 <= a.len
+requires off + 15 <= b.len
+{
+    return simd_mismatch_u8x16(a, off, b, off);
+}
+)rhn");
+		ASSERT_FALSE(bad_simd2.proof.complete);
+
+		// Soundness 6: constant-folded bit/endian intrinsics + nonzero clz32/clz64 bounds.
+		ProvedSource const_bits = Prove(R"rhn(
+u32 check_bits(u32 x, u64 y)
+requires x != 0
+requires y != 0
+ensures result <= 94
+{
+    assert bswap32(0x12345678) == 0x78563412;
+    assert bitreverse32(0x80000000) == 1;
+    assert clz32(x) <= 31;
+    assert clz64(y) <= 63;
+    return clz32(x) + clz64(y);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(const_bits.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(const_bits.semantics.diagnostics));
+		EXPECT_TRUE(const_bits.proof.complete);
+
+		// Soundness 7: invalid cfg(...) arguments fail typechecking!
+		ProvedSource bad_cfg = Prove(R"rhn(
+bool bad() {
+    return cfg("");
+}
+)rhn");
+		ASSERT_TRUE(HasErrors(bad_cfg.semantics.diagnostics));
 	}
 }  // namespace

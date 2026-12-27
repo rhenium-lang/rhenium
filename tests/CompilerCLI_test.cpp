@@ -989,4 +989,121 @@ i32 main() {
 			2
 		);
 	}
+
+	TEST(CompilerCLI, SupportsMcpuMattrAndCompileTimeCfgFlags)
+	{
+		TempDirectory  temp;
+		const fs::path src      = temp.Path() / "cfg_target.rhn";
+		const fs::path obj_gen  = temp.Path() / "generic.o";
+		const fs::path obj_nat  = temp.Path() / "native.o";
+		const fs::path bin_slow = temp.Path() / "app_slow";
+		const fs::path bin_fast = temp.Path() / "app_fast";
+
+		WriteFile(src, R"rhn(
+const bool kFast = cfg("fast_mode");
+
+u32 slow_path(u32 x)
+requires x <= 100
+{
+    return x + 10;
+}
+
+u32 fast_path(u32 x)
+requires x <= 100
+{
+    return x + 42;
+}
+
+i32 main() {
+    u32 x = 0;
+    if (kFast) {
+        return i32(fast_path(x));
+    } else {
+        return i32(slow_path(x));
+    }
+}
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+
+		// 1. `--mcpu=generic` and `--mcpu=native` + `--mattr` emit valid objects.
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"--mcpu=generic",
+					"--mattr=+sse4.2",
+					"--emit-obj=" + obj_gen.string(),
+					src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		EXPECT_TRUE(fs::exists(obj_gen));
+
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{
+					"-O2",
+					"--mcpu=native",
+					"--emit-obj=" + obj_nat.string(),
+					src.string(),
+				},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		EXPECT_TRUE(fs::exists(obj_nat));
+
+		// 2. Default (`--cfg fast_mode=false`) executes `slow_path` -> exit 10.
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"-O2", "--cfg", "fast_mode=false", "-o", bin_slow.string(), src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		EXPECT_EQ(RunCommand({bin_slow.string()}), 10);
+
+		// 3. Enabled (`-D fast_mode` / `--cfg fast_mode=true`) executes `fast_path` -> exit 42.
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"-O2", "-D", "fast_mode", "-o", bin_fast.string(), src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		EXPECT_EQ(RunCommand({bin_fast.string()}), 42);
+
+		// 4. Invalid flag syntax returns exit code 2.
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "--cfg", "=true", src.string()}, input, output, error),
+			2
+		);
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "--cfg", "fast_mode=maybe", src.string()}, input, output, error),
+			2
+		);
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "--mcpu=", src.string()}, input, output, error),
+			2
+		);
+	}
 }  // namespace

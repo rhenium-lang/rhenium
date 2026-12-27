@@ -482,7 +482,31 @@ Each `out` destination must likewise have a distinct resolved origin from every
 other memory argument. Otherwise an assignment through one formal could
 invalidate scalar facts reached through another inside the callee. The rule
 propagates through enclosing `out` parameters and rejects repeated or unknown
-destinations.
+destinations. For `out` struct parameters, the prover tracks field-level
+modifications so fields left untouched by a callee preserve their caller facts
+across the call.
+
+## Prover worklist, constant tables, `cfg`, and portable intrinsics
+
+- **RPO fixed-point worklist**: `VerificationProver` iterates CFG blocks in
+  Reverse Post-Order (RPO) using a min-heap keyed by RPO rank, converging
+  rapidly on large C-style dispatch loops without spurious fixed-point budget
+  exhaustions.
+- **Constant-table range inference**: reads from `const` global or local array
+  lookup tables automatically infer the exact `[min(table), max(table)]`
+  interval from the table initializer (e.g. `0..18` for a permutation table or
+  `1..8` for a nonzero stride divisor table), eliminating redundant runtime
+  bounds and divisor guards.
+- **Compile-time `cfg("NAME")` pruning**: `if` branches governed by a
+  compile-time boolean expression prune the untaken arm during
+  `VerificationIR` lowering so disabled configurations generate zero proof
+  obligations and zero dead LLVM IR.
+- **Verified wide/bit/SIMD intrinsics**: `load_le32`/`load_le64`,
+  `store_le32`/`store_le64`, and `simd_mismatch_u8x16` emit `SubSliceInBounds`
+  obligations proving full 4-, 8-, or 16-byte in-bounds access; `store_le*`
+  enforces mutable slice types and records a `WriteRegion` effect; `ctz*`/`clz*`
+  derive tight `[0, W-1]` intervals whenever the operand is proved nonzero; and
+  `simd_mismatch_u8x16` derives `[0, 16]`.
 
 ## Tier-2 SMT fallback, counterexamples, and proof caching
 

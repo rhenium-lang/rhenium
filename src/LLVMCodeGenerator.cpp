@@ -399,6 +399,8 @@ namespace Rhenium
 					else
 						resolved_cpu = "generic";
 				}
+				m_resolved_cpu      = resolved_cpu;
+				m_resolved_features = resolved_features;
 				m_target_machine.reset(
 					LLVM().LLVMCreateTargetMachine(
 						target,
@@ -440,6 +442,851 @@ namespace Rhenium
 				return true;
 			}
 
+			bool IsX86Target() const
+			{
+				return m_triple.rfind("x86_64", 0) == 0 || m_triple.rfind("i386", 0) == 0
+				    || m_triple.rfind("i686", 0) == 0;
+			}
+
+			bool IsAArch64Target() const
+			{
+				return m_triple.rfind("aarch64", 0) == 0 || m_triple.rfind("arm64", 0) == 0;
+			}
+
+			bool FeatureBelongsToTarget(std::string_view feat) const
+			{
+				if (feat == "aes")
+					return IsX86Target() || IsAArch64Target();
+				if (IsX86Target())
+					return feat == "ssse3" || feat == "sse4.1" || feat == "sse4.2"
+					    || feat == "popcnt" || feat == "pclmul" || feat == "avx"
+					    || feat == "fma" || feat == "avx2" || feat == "bmi1"
+					    || feat == "bmi2" || feat == "adx" || feat == "sha"
+					    || feat == "avx512f" || feat == "avx512dq" || feat == "avx512bw"
+					    || feat == "avx512vl";
+				if (IsAArch64Target())
+					return feat == "neon" || feat == "pmull" || feat == "sha2"
+					    || feat == "crc" || feat == "dotprod" || feat == "sve";
+				return false;
+			}
+
+			std::string FeatureToLLVMName(std::string_view feat) const
+			{
+				if (IsX86Target() && feat == "bmi1")
+					return "bmi";
+				if (IsAArch64Target() && feat == "pmull")
+					return "aes";
+				return std::string(feat);
+			}
+
+			static int CpuFeatureMaskBit(std::string_view feat)
+			{
+				if (feat == "ssse3") return 0;
+				if (feat == "sse4.1") return 1;
+				if (feat == "sse4.2") return 2;
+				if (feat == "popcnt") return 3;
+				if (feat == "pclmul") return 4;
+				if (feat == "aes") return 5;
+				if (feat == "avx") return 6;
+				if (feat == "fma") return 7;
+				if (feat == "avx2") return 8;
+				if (feat == "bmi1") return 9;
+				if (feat == "bmi2") return 10;
+				if (feat == "adx") return 11;
+				if (feat == "sha") return 12;
+				if (feat == "avx512f") return 13;
+				if (feat == "avx512dq") return 14;
+				if (feat == "avx512bw") return 15;
+				if (feat == "avx512vl") return 16;
+				if (feat == "neon") return 17;
+				if (feat == "pmull") return 18;
+				if (feat == "sha2") return 19;
+				if (feat == "crc") return 20;
+				if (feat == "dotprod") return 21;
+				if (feat == "sve") return 22;
+				return -1;
+			}
+
+			static void ExpandFeatureClosure(std::vector<std::string>& feats)
+			{
+				auto has = [&](std::string_view name)
+				{
+					return std::find(feats.begin(), feats.end(), name) != feats.end();
+				};
+				bool changed = true;
+				while (changed)
+				{
+					changed    = false;
+					auto imply = [&](const char* from, const char* to)
+					{
+						if (has(from) && !has(to))
+						{
+							feats.emplace_back(to);
+							changed = true;
+						}
+					};
+					imply("avx512bw", "avx512f");
+					imply("avx512dq", "avx512f");
+					imply("avx512vl", "avx512f");
+					imply("avx512f", "avx2");
+					imply("avx512f", "fma");
+					imply("avx2", "avx");
+					imply("fma", "avx");
+					imply("avx", "sse4.2");
+					imply("sse4.2", "sse4.1");
+					imply("sse4.1", "ssse3");
+					imply("pmull", "neon");
+					imply("sha2", "neon");
+					imply("dotprod", "neon");
+					imply("sve", "neon");
+				}
+			}
+
+			bool HasTargetFeature(std::string_view feat) const
+			{
+				if (IsX86Target() && (feat == "sse" || feat == "sse2"))
+					return true;
+				if (IsAArch64Target() && feat == "neon")
+					return true;
+				if (!FeatureBelongsToTarget(feat))
+					return false;
+				if (m_current_symbol && !m_current_symbol->target_features.empty())
+				{
+					std::vector<std::string> closed = m_current_symbol->target_features;
+					ExpandFeatureClosure(closed);
+					for (const std::string& f: closed)
+						if (f == feat)
+							return true;
+				}
+				const std::string llvm_name = FeatureToLLVMName(feat);
+				const std::string plus_raw  = "+" + std::string(feat);
+				const std::string plus_llvm = "+" + llvm_name;
+				std::size_t       pos       = 0;
+				while (pos < m_resolved_features.size())
+				{
+					const std::size_t comma = m_resolved_features.find(',', pos);
+					const std::size_t end =
+						comma == std::string::npos ? m_resolved_features.size() : comma;
+					const std::string_view tok(
+						m_resolved_features.data() + pos,
+						end - pos
+					);
+					if (tok == plus_raw || tok == plus_llvm)
+						return true;
+					if (comma == std::string::npos)
+						break;
+					pos = comma + 1;
+				}
+				// Standard x86-64 microarchitecture level implications when --mcpu is named.
+				if (IsX86Target() && (m_resolved_cpu == "x86-64-v2" || m_resolved_cpu == "x86-64-v3"
+				                      || m_resolved_cpu == "x86-64-v4"
+				                      || m_resolved_cpu == "haswell" || m_resolved_cpu == "skylake"
+				                      || m_resolved_cpu == "skylake-avx512"
+				                      || m_resolved_cpu == "znver3" || m_resolved_cpu == "znver4"))
+				{
+					if (feat == "ssse3" || feat == "sse4.1" || feat == "sse4.2"
+					    || feat == "popcnt")
+						return true;
+					if ((m_resolved_cpu == "haswell" || m_resolved_cpu == "skylake"
+					     || m_resolved_cpu == "skylake-avx512" || m_resolved_cpu == "znver3"
+					     || m_resolved_cpu == "znver4")
+					    && (feat == "pclmul" || feat == "aes"))
+						return true;
+					if (m_resolved_cpu != "x86-64-v2"
+					    && (feat == "avx" || feat == "avx2" || feat == "fma" || feat == "bmi1"
+					        || feat == "bmi2"))
+						return true;
+					if ((m_resolved_cpu == "x86-64-v4" || m_resolved_cpu == "skylake-avx512"
+					     || m_resolved_cpu == "znver4")
+					    && (feat == "avx512f" || feat == "avx512bw" || feat == "avx512vl"
+					        || feat == "avx512dq"))
+						return true;
+				}
+				return false;
+			}
+
+			LLVMValueRef EmitCpuFeaturesHelper()
+			{
+				const char* fn_name  = "__rhenium_cpu_features";
+				const char* mask_sym = "__rhenium_cpu_mask";
+				LLVMTypeRef i64_ty   = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef fty      = LLVM().LLVMFunctionType(i64_ty, nullptr, 0, 0);
+				if (LLVMValueRef existing = LLVM().LLVMGetNamedFunction(m_module.get(), fn_name))
+					return existing;
+
+				LLVMValueRef cache_global = LLVM().LLVMGetNamedGlobal(m_module.get(), mask_sym);
+				if (!cache_global)
+				{
+					cache_global = LLVM().LLVMAddGlobal(m_module.get(), i64_ty, mask_sym);
+					LLVM().LLVMSetLinkage(cache_global, LLVMInternalLinkage);
+					LLVM().LLVMSetInitializer(cache_global, LLVM().LLVMConstInt(i64_ty, 0, false));
+					LLVM().LLVMSetAlignment(cache_global, 8);
+				}
+
+				LLVMValueRef fn = LLVM().LLVMAddFunction(m_module.get(), fn_name, fty);
+				LLVM().LLVMSetLinkage(fn, LLVMInternalLinkage);
+				AddAttribute(fn, LLVMAttributeFunctionIndex, "noinline");
+
+				LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVMBasicBlockRef entry =
+					LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "entry");
+				LLVMBasicBlockRef fast_ret =
+					LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "cached");
+				LLVMBasicBlockRef compute =
+					LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "probe");
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), entry);
+				LLVMValueRef cached =
+					LLVM().LLVMBuildLoad2(m_builder.get(), i64_ty, cache_global, "cpu.cached");
+				LLVM().LLVMSetAlignment(cached, 8);
+				LLVMValueRef is_init = LLVM().LLVMBuildICmp(
+					m_builder.get(),
+					LLVMIntSLT,
+					cached,
+					LLVM().LLVMConstInt(i64_ty, 0, false),
+					"cpu.init"
+				);
+				LLVM().LLVMBuildCondBr(m_builder.get(), is_init, fast_ret, compute);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), fast_ret);
+				LLVM().LLVMBuildRet(m_builder.get(), cached);
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), compute);
+				LLVMValueRef init_sentinel =
+					LLVM().LLVMConstInt(i64_ty, std::uint64_t{1} << 63, false);
+
+				auto set_bit_if = [&](LLVMValueRef mask, LLVMValueRef cond_i1, int bit) -> LLVMValueRef
+				{
+					LLVMValueRef bit_val =
+						LLVM().LLVMConstInt(i64_ty, std::uint64_t{1} << bit, false);
+					LLVMValueRef add = LLVM().LLVMBuildSelect(
+						m_builder.get(),
+						cond_i1,
+						bit_val,
+						LLVM().LLVMConstInt(i64_ty, 0, false),
+						"feat.bit"
+					);
+					return LLVM().LLVMBuildOr(m_builder.get(), mask, add, "feat.or");
+				};
+
+				if (IsX86Target())
+				{
+					LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+					LLVMTypeRef i1_ty  = LLVM().LLVMInt1TypeInContext(m_context.get());
+					LLVMTypeRef cpuid_fields[4] = {i32_ty, i32_ty, i32_ty, i32_ty};
+					LLVMTypeRef cpuid_ret_ty =
+						LLVM().LLVMStructTypeInContext(m_context.get(), cpuid_fields, 4, 0);
+					LLVMTypeRef  cpuid_params[2] = {i32_ty, i32_ty};
+					LLVMTypeRef  cpuid_fty =
+						LLVM().LLVMFunctionType(cpuid_ret_ty, cpuid_params, 2, 0);
+					const char*  cpuid_asm = "cpuid";
+					const char*  cpuid_con = "={eax},={ebx},={ecx},={edx},{eax},{ecx}";
+					LLVMValueRef cpuid_fn  = LLVM().LLVMGetInlineAsm(
+                        cpuid_fty,
+                        cpuid_asm,
+                        5,
+                        cpuid_con,
+                        std::char_traits<char>::length(cpuid_con),
+                        1,
+                        0,
+                        LLVMInlineAsmDialectATT,
+                        0
+                    );
+
+					auto call_cpuid = [&](std::uint32_t leaf, std::uint32_t subleaf)
+					{
+						LLVMValueRef args[2] = {
+							LLVM().LLVMConstInt(i32_ty, leaf, false),
+							LLVM().LLVMConstInt(i32_ty, subleaf, false),
+						};
+						return LLVM().LLVMBuildCall2(
+							m_builder.get(),
+							cpuid_fty,
+							cpuid_fn,
+							args,
+							2,
+							"cpuid"
+						);
+					};
+					auto test_u32_bit = [&](LLVMValueRef reg, unsigned bit)
+					{
+						LLVMValueRef masked = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							reg,
+							LLVM().LLVMConstInt(i32_ty, std::uint32_t{1} << bit, false),
+							"bit.and"
+						);
+						return LLVM().LLVMBuildICmp(
+							m_builder.get(),
+							LLVMIntNE,
+							masked,
+							LLVM().LLVMConstInt(i32_ty, 0, false),
+							"bit.nz"
+						);
+					};
+
+					LLVMValueRef leaf0    = call_cpuid(0, 0);
+					LLVMValueRef max_leaf = LLVM().LLVMBuildExtractValue(m_builder.get(), leaf0, 0, "max.leaf");
+					LLVMValueRef has_l1   = LLVM().LLVMBuildICmp(
+                        m_builder.get(),
+                        LLVMIntUGE,
+                        max_leaf,
+                        LLVM().LLVMConstInt(i32_ty, 1, false),
+                        "has.l1"
+                    );
+
+					LLVMBasicBlockRef bb_l1 =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "leaf1");
+					LLVMBasicBlockRef bb_xgetbv =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "xgetbv");
+					LLVMBasicBlockRef bb_after_l1 =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "after.l1");
+					LLVMBasicBlockRef bb_l7 =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "leaf7");
+					LLVMBasicBlockRef bb_store =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "store");
+
+					LLVM().LLVMBuildCondBr(m_builder.get(), has_l1, bb_l1, bb_store);
+
+					// Leaf 1
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), bb_l1);
+					LLVMValueRef leaf1 = call_cpuid(1, 0);
+					LLVMValueRef ecx1  = LLVM().LLVMBuildExtractValue(m_builder.get(), leaf1, 2, "ecx1");
+					LLVMValueRef m1    = init_sentinel;
+					m1                 = set_bit_if(m1, test_u32_bit(ecx1, 9), 0);   // ssse3
+					m1                 = set_bit_if(m1, test_u32_bit(ecx1, 19), 1);  // sse4.1
+					m1                 = set_bit_if(m1, test_u32_bit(ecx1, 20), 2);  // sse4.2
+					m1                 = set_bit_if(m1, test_u32_bit(ecx1, 23), 3);  // popcnt
+					m1                 = set_bit_if(m1, test_u32_bit(ecx1, 1), 4);   // pclmul
+					m1                 = set_bit_if(m1, test_u32_bit(ecx1, 25), 5);  // aes
+					LLVMValueRef has_osxsave = test_u32_bit(ecx1, 27);
+					LLVM().LLVMBuildCondBr(m_builder.get(), has_osxsave, bb_xgetbv, bb_after_l1);
+
+					// XGETBV(0)
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), bb_xgetbv);
+					LLVMTypeRef xgetbv_fields[2] = {i32_ty, i32_ty};
+					LLVMTypeRef xgetbv_ret_ty =
+						LLVM().LLVMStructTypeInContext(m_context.get(), xgetbv_fields, 2, 0);
+					LLVMTypeRef  xgetbv_params[1] = {i32_ty};
+					LLVMTypeRef  xgetbv_fty =
+						LLVM().LLVMFunctionType(xgetbv_ret_ty, xgetbv_params, 1, 0);
+					const char*  xgetbv_asm = ".byte 0x0f, 0x01, 0xd0";
+					const char*  xgetbv_con = "={eax},={edx},{ecx}";
+					LLVMValueRef xgetbv_fn  = LLVM().LLVMGetInlineAsm(
+                        xgetbv_fty,
+                        xgetbv_asm,
+                        std::char_traits<char>::length(xgetbv_asm),
+                        xgetbv_con,
+                        std::char_traits<char>::length(xgetbv_con),
+                        1,
+                        0,
+                        LLVMInlineAsmDialectATT,
+                        0
+                    );
+					LLVMValueRef xarg[1] = {LLVM().LLVMConstInt(i32_ty, 0, false)};
+					LLVMValueRef xres =
+						LLVM().LLVMBuildCall2(m_builder.get(), xgetbv_fty, xgetbv_fn, xarg, 1, "xcr0");
+					LLVMValueRef xcr0_lo =
+						LLVM().LLVMBuildExtractValue(m_builder.get(), xres, 0, "xcr0.lo");
+					LLVMValueRef os_avx_ok = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntEQ,
+						LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							xcr0_lo,
+							LLVM().LLVMConstInt(i32_ty, 0x6, false),
+							"xcr0.avx"
+						),
+						LLVM().LLVMConstInt(i32_ty, 0x6, false),
+						"os.avx"
+					);
+					LLVMValueRef os_avx512_ok = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntEQ,
+						LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							xcr0_lo,
+							LLVM().LLVMConstInt(i32_ty, 0xE6, false),
+							"xcr0.512"
+						),
+						LLVM().LLVMConstInt(i32_ty, 0xE6, false),
+						"os.avx512"
+					);
+					LLVMValueRef m1_avx = m1;
+					m1_avx = set_bit_if(
+						m1_avx,
+						LLVM().LLVMBuildAnd(m_builder.get(), os_avx_ok, test_u32_bit(ecx1, 28), "avx.ok"),
+						6  // avx
+					);
+					m1_avx = set_bit_if(
+						m1_avx,
+						LLVM().LLVMBuildAnd(m_builder.get(), os_avx_ok, test_u32_bit(ecx1, 12), "fma.ok"),
+						7  // fma
+					);
+					LLVM().LLVMBuildBr(m_builder.get(), bb_after_l1);
+
+					// After leaf 1 / xgetbv
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), bb_after_l1);
+					LLVMValueRef mask_l1 = LLVM().LLVMBuildPhi(m_builder.get(), i64_ty, "mask.l1");
+					LLVMValueRef avx_phi = LLVM().LLVMBuildPhi(m_builder.get(), i1_ty, "os.avx.p");
+					LLVMValueRef a512_phi = LLVM().LLVMBuildPhi(m_builder.get(), i1_ty, "os.512.p");
+					LLVMValueRef      false_i1 = LLVM().LLVMConstInt(i1_ty, 0, false);
+					LLVMValueRef      m_in[2]  = {m1, m1_avx};
+					LLVMValueRef      a_in[2]  = {false_i1, os_avx_ok};
+					LLVMValueRef      z_in[2]  = {false_i1, os_avx512_ok};
+					LLVMBasicBlockRef b_in[2]  = {bb_l1, bb_xgetbv};
+					LLVM().LLVMAddIncoming(mask_l1, m_in, b_in, 2);
+					LLVM().LLVMAddIncoming(avx_phi, a_in, b_in, 2);
+					LLVM().LLVMAddIncoming(a512_phi, z_in, b_in, 2);
+
+					LLVMValueRef has_l7 = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntUGE,
+						max_leaf,
+						LLVM().LLVMConstInt(i32_ty, 7, false),
+						"has.l7"
+					);
+					LLVM().LLVMBuildCondBr(m_builder.get(), has_l7, bb_l7, bb_store);
+
+					// Leaf 7, subleaf 0
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), bb_l7);
+					LLVMValueRef leaf7 = call_cpuid(7, 0);
+					LLVMValueRef ebx7  = LLVM().LLVMBuildExtractValue(m_builder.get(), leaf7, 1, "ebx7");
+					LLVMValueRef m7    = mask_l1;
+					m7 = set_bit_if(
+						m7,
+						LLVM().LLVMBuildAnd(m_builder.get(), avx_phi, test_u32_bit(ebx7, 5), "avx2.ok"),
+						8  // avx2
+					);
+					m7 = set_bit_if(m7, test_u32_bit(ebx7, 3), 9);   // bmi1
+					m7 = set_bit_if(m7, test_u32_bit(ebx7, 8), 10);  // bmi2
+					m7 = set_bit_if(m7, test_u32_bit(ebx7, 19), 11); // adx
+					m7 = set_bit_if(m7, test_u32_bit(ebx7, 29), 12); // sha
+					m7 = set_bit_if(
+						m7,
+						LLVM().LLVMBuildAnd(m_builder.get(), a512_phi, test_u32_bit(ebx7, 16), "512f.ok"),
+						13  // avx512f
+					);
+					m7 = set_bit_if(
+						m7,
+						LLVM().LLVMBuildAnd(m_builder.get(), a512_phi, test_u32_bit(ebx7, 17), "512dq.ok"),
+						14  // avx512dq
+					);
+					m7 = set_bit_if(
+						m7,
+						LLVM().LLVMBuildAnd(m_builder.get(), a512_phi, test_u32_bit(ebx7, 30), "512bw.ok"),
+						15  // avx512bw
+					);
+					m7 = set_bit_if(
+						m7,
+						LLVM().LLVMBuildAnd(m_builder.get(), a512_phi, test_u32_bit(ebx7, 31), "512vl.ok"),
+						16  // avx512vl
+					);
+					LLVM().LLVMBuildBr(m_builder.get(), bb_store);
+
+					// Store and return
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), bb_store);
+					LLVMValueRef      final_mask = LLVM().LLVMBuildPhi(m_builder.get(), i64_ty, "cpu.mask");
+					LLVMValueRef      f_vals[3]  = {init_sentinel, mask_l1, m7};
+					LLVMBasicBlockRef f_bbs[3]   = {compute, bb_after_l1, bb_l7};
+					LLVM().LLVMAddIncoming(final_mask, f_vals, f_bbs, 3);
+					LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), final_mask, cache_global);
+					LLVM().LLVMSetAlignment(st, 8);
+					LLVM().LLVMBuildRet(m_builder.get(), final_mask);
+				}
+				else if (IsAArch64Target())
+				{
+					// Linux AArch64 runtime detection via libc getauxval(AT_HWCAP=16).
+					LLVMTypeRef  g_params[1] = {i64_ty};
+					LLVMTypeRef  g_fty       = LLVM().LLVMFunctionType(i64_ty, g_params, 1, 0);
+					LLVMValueRef getauxval   = LLVM().LLVMGetNamedFunction(m_module.get(), "getauxval");
+					if (!getauxval)
+						getauxval = LLVM().LLVMAddFunction(m_module.get(), "getauxval", g_fty);
+					LLVMValueRef g_args[1] = {LLVM().LLVMConstInt(i64_ty, 16, false)};
+					LLVMValueRef hwcap = LLVM().LLVMBuildCall2(
+						m_builder.get(),
+						g_fty,
+						getauxval,
+						g_args,
+						1,
+						"hwcap"
+					);
+					auto test_hwcap = [&](unsigned bit)
+					{
+						LLVMValueRef masked = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							hwcap,
+							LLVM().LLVMConstInt(i64_ty, std::uint64_t{1} << bit, false),
+							"hc.and"
+						);
+						return LLVM().LLVMBuildICmp(
+							m_builder.get(),
+							LLVMIntNE,
+							masked,
+							LLVM().LLVMConstInt(i64_ty, 0, false),
+							"hc.nz"
+						);
+					};
+					LLVMValueRef mask = LLVM().LLVMConstInt(
+						i64_ty,
+						(std::uint64_t{1} << 63) | (std::uint64_t{1} << 17),  // init + neon
+						false
+					);
+					mask = set_bit_if(mask, test_hwcap(3), 5);   // HWCAP_AES -> aes
+					mask = set_bit_if(mask, test_hwcap(4), 18);  // HWCAP_PMULL -> pmull
+					mask = set_bit_if(mask, test_hwcap(6), 19);  // HWCAP_SHA2 -> sha2
+					mask = set_bit_if(mask, test_hwcap(7), 20);  // HWCAP_CRC32 -> crc
+					mask = set_bit_if(mask, test_hwcap(20), 21); // HWCAP_ASIMDDP -> dotprod
+					mask = set_bit_if(mask, test_hwcap(22), 22); // HWCAP_SVE -> sve
+					LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), mask, cache_global);
+					LLVM().LLVMSetAlignment(st, 8);
+					LLVM().LLVMBuildRet(m_builder.get(), mask);
+				}
+				else
+				{
+					LLVMValueRef st =
+						LLVM().LLVMBuildStore(m_builder.get(), init_sentinel, cache_global);
+					LLVM().LLVMSetAlignment(st, 8);
+					LLVM().LLVMBuildRet(m_builder.get(), init_sentinel);
+				}
+
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), saved_bb);
+				return fn;
+			}
+
+			LLVMValueRef EmitCpuHasCall(std::string_view raw_literal)
+			{
+				LLVMTypeRef              i1_ty   = LLVM().LLVMInt1TypeInContext(m_context.get());
+				const DecodedByteLiteral decoded = DecodeByteLiteral(raw_literal);
+				const std::string        text(decoded.bytes.begin(), decoded.bytes.end());
+				std::vector<std::string> feats;
+				std::size_t              pos = 0;
+				while (pos <= text.size())
+				{
+					const std::size_t comma = text.find(',', pos);
+					const std::size_t end   = comma == std::string::npos ? text.size() : comma;
+					std::size_t       lo    = pos;
+					std::size_t       hi    = end;
+					while (lo < hi && (text[lo] == ' ' || text[lo] == '\t'))
+						++lo;
+					while (hi > lo && (text[hi - 1] == ' ' || text[hi - 1] == '\t'))
+						--hi;
+					if (hi > lo)
+						feats.push_back(text.substr(lo, hi - lo));
+					if (comma == std::string::npos)
+						break;
+					pos = comma + 1;
+				}
+				std::uint64_t required_mask = 0;
+				bool          all_static    = true;
+				for (const std::string& f: feats)
+				{
+					if (!FeatureBelongsToTarget(f))
+						return LLVM().LLVMConstInt(i1_ty, 0, false);
+					if (!HasTargetFeature(f))
+						all_static = false;
+					const int bit = CpuFeatureMaskBit(f);
+					if (bit < 0)
+						return LLVM().LLVMConstInt(i1_ty, 0, false);
+					required_mask |= (std::uint64_t{1} << bit);
+				}
+				if (all_static)
+					return LLVM().LLVMConstInt(i1_ty, 1, false);
+
+				LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef  fty    = LLVM().LLVMFunctionType(i64_ty, nullptr, 0, 0);
+				LLVMValueRef fn     = EmitCpuFeaturesHelper();
+				LLVMValueRef mask   = LLVM().LLVMBuildCall2(
+                    m_builder.get(),
+                    fty,
+                    fn,
+                    nullptr,
+                    0,
+                    "cpu.feats"
+                );
+				LLVMValueRef req = LLVM().LLVMConstInt(i64_ty, required_mask, false);
+				LLVMValueRef masked =
+					LLVM().LLVMBuildAnd(m_builder.get(), mask, req, "cpu.masked");
+				return LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntEQ, masked, req, "cpu.has");
+			}
+
+			LLVMValueRef EmitVecSplat(LLVMValueRef scalar, unsigned lanes, const char* name)
+			{
+				LLVMTypeRef  vec_ty = LLVM().LLVMVectorType(LLVM().LLVMTypeOf(scalar), lanes);
+				LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVMValueRef v0     = LLVM().LLVMBuildInsertElement(
+                    m_builder.get(),
+                    LLVM().LLVMGetUndef(vec_ty),
+                    scalar,
+                    LLVM().LLVMConstInt(i32_ty, 0, false),
+                    "splat.ins"
+                );
+				std::vector<LLVMValueRef> zeros(lanes, LLVM().LLVMConstInt(i32_ty, 0, false));
+				LLVMValueRef mask = LLVM().LLVMConstVector(zeros.data(), lanes);
+				return LLVM().LLVMBuildShuffleVector(
+					m_builder.get(),
+					v0,
+					LLVM().LLVMGetUndef(vec_ty),
+					mask,
+					name
+				);
+			}
+
+			LLVMValueRef EmitVecActiveLaneMask(LLVMValueRef count_i64, unsigned lanes)
+			{
+				LLVMTypeRef               i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				std::vector<LLVMValueRef> iota(lanes);
+				for (unsigned i = 0; i < lanes; ++i)
+					iota[i] = LLVM().LLVMConstInt(i64_ty, i, false);
+				LLVMValueRef idx_vec = LLVM().LLVMConstVector(iota.data(), lanes);
+				LLVMValueRef cnt_vec = EmitVecSplat(count_i64, lanes, "mask.cnt");
+				return LLVM().LLVMBuildICmp(
+					m_builder.get(),
+					LLVMIntULT,
+					idx_vec,
+					cnt_vec,
+					"mask.first"
+				);
+			}
+
+			static std::string VectorIntrinsicSuffix(const Type& vec_type)
+			{
+				std::string s = "v" + std::to_string(vec_type.array_length);
+				if (vec_type.IsVectorMask())
+					return s + "i1";
+				if (vec_type.IsFloatVector())
+					return s + "f" + std::to_string(vec_type.element->bit_width);
+				return s + "i" + std::to_string(vec_type.element->bit_width);
+			}
+
+			LLVMValueRef EmitIntrinsicCall(
+				const std::string&               intrinsic_name,
+				LLVMTypeRef                      ret_ty,
+				const std::vector<LLVMTypeRef>&  param_tys,
+				const std::vector<LLVMValueRef>& args,
+				const char*                      call_name
+			)
+			{
+				LLVMTypeRef fty = LLVM().LLVMFunctionType(
+					ret_ty,
+					const_cast<LLVMTypeRef*>(param_tys.data()),
+					static_cast<unsigned>(param_tys.size()),
+					0
+				);
+				LLVMValueRef fn =
+					LLVM().LLVMGetNamedFunction(m_module.get(), intrinsic_name.c_str());
+				if (!fn)
+					fn = LLVM().LLVMAddFunction(m_module.get(), intrinsic_name.c_str(), fty);
+				return LLVM().LLVMBuildCall2(
+					m_builder.get(),
+					fty,
+					fn,
+					const_cast<LLVMValueRef*>(args.data()),
+					static_cast<unsigned>(args.size()),
+					call_name
+				);
+			}
+
+			// Emit a private constant-time portable PEXT/PDEP helper once per module when
+			// BMI2 is unavailable (e.g. AArch64 or baseline x86-64).
+			LLVMValueRef EmitPortablePextPdepCall(
+				bool          is_pext,
+				std::uint32_t bits,
+				LLVMValueRef  val,
+				LLVMValueRef  mask
+			)
+			{
+				const std::string fn_name =
+					std::string("__rhenium_") + (is_pext ? "pext" : "pdep")
+					+ std::to_string(bits);
+				LLVMTypeRef  ity     = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+				LLVMTypeRef  ptys[2] = {ity, ity};
+				LLVMTypeRef  fty     = LLVM().LLVMFunctionType(ity, ptys, 2, 0);
+				LLVMValueRef fn      = LLVM().LLVMGetNamedFunction(m_module.get(), fn_name.c_str());
+				if (!fn)
+				{
+					fn = LLVM().LLVMAddFunction(m_module.get(), fn_name.c_str(), fty);
+					LLVM().LLVMSetLinkage(fn, LLVMInternalLinkage);
+					LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
+					LLVMBasicBlockRef entry =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "entry");
+					LLVMBasicBlockRef loop =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "loop");
+					LLVMBasicBlockRef done =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "done");
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), entry);
+					LLVMValueRef p_val  = LLVM().LLVMGetParam(fn, 0);
+					LLVMValueRef p_mask = LLVM().LLVMGetParam(fn, 1);
+					LLVMValueRef zero   = LLVM().LLVMConstInt(ity, 0, false);
+					LLVMValueRef one    = LLVM().LLVMConstInt(ity, 1, false);
+					LLVM().LLVMBuildBr(m_builder.get(), loop);
+
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), loop);
+					LLVMValueRef i_phi   = LLVM().LLVMBuildPhi(m_builder.get(), ity, "i");
+					LLVMValueRef res_phi = LLVM().LLVMBuildPhi(m_builder.get(), ity, "res");
+					LLVMValueRef dst_phi = LLVM().LLVMBuildPhi(m_builder.get(), ity, "dst");
+					// Constant-time per-bit iteration: no branch on mask bits!
+					LLVMValueRef m_bit = LLVM().LLVMBuildAnd(
+						m_builder.get(),
+						LLVM().LLVMBuildLShr(m_builder.get(), p_mask, i_phi, "msh"),
+						one,
+						"mbit"
+					);
+					LLVMValueRef m_set = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntNE,
+						m_bit,
+						zero,
+						"mset"
+					);
+					LLVMValueRef contrib = nullptr;
+					if (is_pext)
+					{
+						LLVMValueRef v_bit = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							LLVM().LLVMBuildLShr(m_builder.get(), p_val, i_phi, "vsh"),
+							one,
+							"vbit"
+						);
+						LLVMValueRef shifted =
+							LLVM().LLVMBuildShl(m_builder.get(), v_bit, dst_phi, "pext.sh");
+						contrib = LLVM().LLVMBuildSelect(
+							m_builder.get(),
+							m_set,
+							shifted,
+							zero,
+							"pext.c"
+						);
+					}
+					else
+					{
+						LLVMValueRef v_bit = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							LLVM().LLVMBuildLShr(m_builder.get(), p_val, dst_phi, "vsh"),
+							one,
+							"vbit"
+						);
+						LLVMValueRef shifted =
+							LLVM().LLVMBuildShl(m_builder.get(), v_bit, i_phi, "pdep.sh");
+						contrib = LLVM().LLVMBuildSelect(
+							m_builder.get(),
+							m_set,
+							shifted,
+							zero,
+							"pdep.c"
+						);
+					}
+					LLVMValueRef res_next =
+						LLVM().LLVMBuildOr(m_builder.get(), res_phi, contrib, "res.next");
+					LLVMValueRef dst_next =
+						LLVM().LLVMBuildAdd(m_builder.get(), dst_phi, m_bit, "dst.next");
+					LLVMValueRef i_next =
+						LLVM().LLVMBuildAdd(m_builder.get(), i_phi, one, "i.next");
+					LLVMValueRef cont = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntULT,
+						i_next,
+						LLVM().LLVMConstInt(ity, bits, false),
+						"cont"
+					);
+					LLVM().LLVMBuildCondBr(m_builder.get(), cont, loop, done);
+
+					LLVMValueRef      i_vals[2]   = {zero, i_next};
+					LLVMValueRef      res_vals[2] = {zero, res_next};
+					LLVMValueRef      dst_vals[2] = {zero, dst_next};
+					LLVMBasicBlockRef bbs[2]      = {entry, loop};
+					LLVM().LLVMAddIncoming(i_phi, i_vals, bbs, 2);
+					LLVM().LLVMAddIncoming(res_phi, res_vals, bbs, 2);
+					LLVM().LLVMAddIncoming(dst_phi, dst_vals, bbs, 2);
+
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), done);
+					LLVM().LLVMBuildRet(m_builder.get(), res_next);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), saved_bb);
+				}
+				LLVMValueRef args[2] = {val, mask};
+				return LLVM().LLVMBuildCall2(m_builder.get(), fty, fn, args, 2, "pextdep.sw");
+			}
+
+			// Emit a private constant-time portable 64x64->128 GF(2) carry-less multiply helper
+			// when PCLMULQDQ/PMULL is unavailable.
+			LLVMValueRef EmitPortableClmul64Call(LLVMValueRef a, LLVMValueRef b)
+			{
+				const char*  fn_name = "__rhenium_clmul64";
+				LLVMTypeRef  i64_ty  = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef  i128_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 128);
+				LLVMTypeRef  ptys[2] = {i64_ty, i64_ty};
+				LLVMTypeRef  fty     = LLVM().LLVMFunctionType(i128_ty, ptys, 2, 0);
+				LLVMValueRef fn      = LLVM().LLVMGetNamedFunction(m_module.get(), fn_name);
+				if (!fn)
+				{
+					fn = LLVM().LLVMAddFunction(m_module.get(), fn_name, fty);
+					LLVM().LLVMSetLinkage(fn, LLVMInternalLinkage);
+					LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
+					LLVMBasicBlockRef entry =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "entry");
+					LLVMBasicBlockRef loop =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "loop");
+					LLVMBasicBlockRef done =
+						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "done");
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), entry);
+					LLVMValueRef pa   = LLVM().LLVMBuildZExt(m_builder.get(), LLVM().LLVMGetParam(fn, 0), i128_ty, "pa");
+					LLVMValueRef pb   = LLVM().LLVMGetParam(fn, 1);
+					LLVMValueRef z64  = LLVM().LLVMConstInt(i64_ty, 0, false);
+					LLVMValueRef o64  = LLVM().LLVMConstInt(i64_ty, 1, false);
+					LLVMValueRef z128 = LLVM().LLVMConstInt(i128_ty, 0, false);
+					LLVM().LLVMBuildBr(m_builder.get(), loop);
+
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), loop);
+					LLVMValueRef i_phi   = LLVM().LLVMBuildPhi(m_builder.get(), i64_ty, "i");
+					LLVMValueRef acc_phi = LLVM().LLVMBuildPhi(m_builder.get(), i128_ty, "acc");
+					LLVMValueRef b_bit   = LLVM().LLVMBuildAnd(
+                        m_builder.get(),
+                        LLVM().LLVMBuildLShr(m_builder.get(), pb, i_phi, "bsh"),
+                        o64,
+                        "bbit"
+                    );
+					LLVMValueRef b_set = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntNE,
+						b_bit,
+						z64,
+						"bset"
+					);
+					LLVMValueRef i128 = LLVM().LLVMBuildZExt(m_builder.get(), i_phi, i128_ty, "i128");
+					LLVMValueRef term = LLVM().LLVMBuildSelect(
+						m_builder.get(),
+						b_set,
+						LLVM().LLVMBuildShl(m_builder.get(), pa, i128, "ash"),
+						z128,
+						"term"
+					);
+					LLVMValueRef acc_next =
+						LLVM().LLVMBuildXor(m_builder.get(), acc_phi, term, "acc.next");
+					LLVMValueRef i_next =
+						LLVM().LLVMBuildAdd(m_builder.get(), i_phi, o64, "i.next");
+					LLVMValueRef cont = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntULT,
+						i_next,
+						LLVM().LLVMConstInt(i64_ty, 64, false),
+						"cont"
+					);
+					LLVM().LLVMBuildCondBr(m_builder.get(), cont, loop, done);
+
+					LLVMValueRef      i_vals[2]   = {z64, i_next};
+					LLVMValueRef      acc_vals[2] = {z128, acc_next};
+					LLVMBasicBlockRef bbs[2]      = {entry, loop};
+					LLVM().LLVMAddIncoming(i_phi, i_vals, bbs, 2);
+					LLVM().LLVMAddIncoming(acc_phi, acc_vals, bbs, 2);
+
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), done);
+					LLVM().LLVMBuildRet(m_builder.get(), acc_next);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), saved_bb);
+				}
+				LLVMValueRef args[2] = {a, b};
+				return LLVM().LLVMBuildCall2(m_builder.get(), fty, fn, args, 2, "clmul.sw");
+			}
+
 			LLVMTypeRef LowerType(const Type& type) const
 			{
 				switch (type.kind)
@@ -458,6 +1305,16 @@ namespace Rhenium
 							case 128: return LLVM().LLVMFP128TypeInContext(m_context.get());
 							default: return LLVM().LLVMDoubleTypeInContext(m_context.get());
 						}
+					case Type::Kind::Vector:
+						return LLVM().LLVMVectorType(
+							LowerType(*type.element),
+							static_cast<unsigned>(type.array_length)
+						);
+					case Type::Kind::VectorMask:
+						return LLVM().LLVMVectorType(
+							LLVM().LLVMInt1TypeInContext(m_context.get()),
+							static_cast<unsigned>(type.array_length)
+						);
 					case Type::Kind::Array:
 						return LLVM().LLVMArrayType2(LowerType(*type.element), type.array_length);
 					case Type::Kind::Struct:
@@ -1275,6 +2132,23 @@ namespace Rhenium
 						return LLVM()
 						    .LLVMConstInt(LowerType(expected), info->interval.lower, false);
 				}
+				if (expression.kind == Expr::Kind::Call && expression.arguments.size() == 1
+				    && (expected.IsVector() || expected.IsVectorMask()))
+				{
+					const Type   lane_type =
+						expected.IsVectorMask() ? Type::Bool() : *expected.element;
+					LLVMValueRef lane = EmitConstant(*expression.arguments[0], lane_type);
+					if (!lane)
+						return nullptr;
+					std::vector<LLVMValueRef> lanes(
+						static_cast<std::size_t>(expected.array_length),
+						lane
+					);
+					return LLVM().LLVMConstVector(
+						lanes.data(),
+						static_cast<unsigned>(lanes.size())
+					);
+				}
 				if (expression.kind == Expr::Kind::CompoundLiteral)
 				{
 					if (expected.kind == Type::Kind::Struct)
@@ -1320,6 +2194,29 @@ namespace Rhenium
 							fields.data(),
 							static_cast<unsigned>(fields.size()),
 							0
+						);
+					}
+					if ((expected.kind == Type::Kind::Vector && expected.element)
+					    || expected.kind == Type::Kind::VectorMask)
+					{
+						const Type lane_type =
+							expected.kind == Type::Kind::VectorMask ? Type::Bool() : *expected.element;
+						std::vector<LLVMValueRef> lanes;
+						lanes.reserve(expression.initializers.size());
+						for (const Expr::InitializerItem& item: expression.initializers)
+						{
+							if (!item.value)
+								return nullptr;
+							LLVMValueRef lane = EmitConstant(*item.value, lane_type);
+							if (!lane)
+								return nullptr;
+							lanes.push_back(lane);
+						}
+						if (lanes.size() != expected.array_length)
+							return nullptr;
+						return LLVM().LLVMConstVector(
+							lanes.data(),
+							static_cast<unsigned>(lanes.size())
 						);
 					}
 					if (expected.kind == Type::Kind::Array && expected.element)
@@ -1528,8 +2425,38 @@ namespace Rhenium
 							++llvm_index;
 						}
 					}
-					if (!symbol.is_imported && function.is_inline)
+					if (!symbol.target_features.empty())
+					{
+						std::vector<std::string> closed = symbol.target_features;
+						ExpandFeatureClosure(closed);
+						std::string attr_feats = m_resolved_features;
+						for (const std::string& f: closed)
+						{
+							if (!FeatureBelongsToTarget(f))
+								continue;
+							if (!attr_feats.empty())
+								attr_feats += ',';
+							attr_feats += '+';
+							attr_feats += FeatureToLLVMName(f);
+						}
+						if (!attr_feats.empty())
+							LLVM().LLVMAddTargetDependentFunctionAttr(
+								value,
+								"target-features",
+								attr_feats.c_str()
+							);
+						if (!symbol.is_imported)
+						{
+							if (function.is_inline)
+								AddAttribute(value, LLVMAttributeFunctionIndex, "inlinehint");
+							else
+								AddAttribute(value, LLVMAttributeFunctionIndex, "noinline");
+						}
+					}
+					else if (!symbol.is_imported && function.is_inline)
+					{
 						AddAttribute(value, LLVMAttributeFunctionIndex, "alwaysinline");
+					}
 				};
 				for (const auto& iface: m_semantics.imported_modules)
 					if (iface && iface->module)
@@ -1769,6 +2696,46 @@ namespace Rhenium
 								0,
 								"",
 								0
+							);
+						}
+					case Type::Kind::Vector:
+						{
+							LLVMMetadataRef elem_di =
+								type.element ? LowerDIType(*type.element) : nullptr;
+							LLVMMetadataRef subrange = LLVM().LLVMDIBuilderGetOrCreateSubrange(
+								m_di_builder.get(),
+								0,
+								static_cast<std::int64_t>(type.array_length)
+							);
+							const std::uint64_t total_bits = DITypeSizeBits(type);
+							const std::uint32_t align_bits =
+								static_cast<std::uint32_t>(TypeABIAlignment(type) * 8u);
+							return LLVM().LLVMDIBuilderCreateVectorType(
+								m_di_builder.get(),
+								total_bits,
+								align_bits,
+								elem_di,
+								&subrange,
+								1
+							);
+						}
+					case Type::Kind::VectorMask:
+						{
+							LLVMMetadataRef elem_di  = LowerDIType(Type::Bool());
+							LLVMMetadataRef subrange = LLVM().LLVMDIBuilderGetOrCreateSubrange(
+								m_di_builder.get(),
+								0,
+								static_cast<std::int64_t>(type.array_length)
+							);
+							const std::uint64_t total_bits =
+								std::max<std::uint64_t>(8, DITypeSizeBits(type));
+							return LLVM().LLVMDIBuilderCreateVectorType(
+								m_di_builder.get(),
+								total_bits,
+								static_cast<std::uint32_t>(TypeABIAlignment(type) * 8u),
+								elem_di,
+								&subrange,
+								1
 							);
 						}
 					case Type::Kind::Array:
@@ -2352,6 +3319,17 @@ namespace Rhenium
 						if (type.bit_width <= 64)
 							return 8;
 						return 16;
+					case Type::Kind::Vector:
+						{
+							const std::uint64_t bytes =
+								type.element ? (type.array_length * type.element->bit_width) / 8u
+								             : 16;
+							return static_cast<unsigned>(std::min<std::uint64_t>(bytes, 64));
+						}
+					case Type::Kind::VectorMask:
+						return static_cast<unsigned>(
+							std::max<std::uint64_t>(1, (type.array_length + 7u) / 8u)
+						);
 					case Type::Kind::Pointer:
 					case Type::Kind::Slice:
 					case Type::Kind::DynamicArray: return 8;
@@ -2665,6 +3643,110 @@ namespace Rhenium
 									EmitExpression(*statement.expression);
 								break;
 							}
+							if (statement.condition && statement.condition->kind == Expr::Kind::Index
+							    && statement.condition->first && statement.condition->second)
+							{
+								const ExpressionInfo* base_info =
+									m_semantics.Get(statement.condition->first.get());
+								if (base_info
+								    && (base_info->type.IsVector()
+								        || base_info->type.IsVectorMask()))
+								{
+									LLVMValueRef vec_addr =
+										EmitAddress(*statement.condition->first);
+									const ExpressionInfo* lane_info =
+										m_semantics.Get(statement.condition.get());
+									if (!vec_addr || !lane_info)
+										break;
+									LLVMTypeRef  vec_ty = LowerType(base_info->type);
+									LLVMValueRef vec_val = LLVM().LLVMBuildLoad2(
+										m_builder.get(),
+										vec_ty,
+										vec_addr,
+										"vec.load"
+									);
+									Value        idx_val = EmitExpression(*statement.condition->second);
+									LLVMTypeRef  i32_ty  = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+									LLVMValueRef idx32   = LLVM().LLVMBuildIntCast2(
+                                        m_builder.get(),
+                                        idx_val.value,
+                                        i32_ty,
+                                        false,
+                                        "vec.idx"
+                                    );
+									LLVMValueRef new_lane = nullptr;
+									if (statement.operation == "++" || statement.operation == "--")
+									{
+										LLVMValueRef old_lane = LLVM().LLVMBuildExtractElement(
+											m_builder.get(),
+											vec_val,
+											idx32,
+											"vec.lane.old"
+										);
+										LLVMValueRef one = LLVM().LLVMConstInt(
+											LowerType(lane_info->type),
+											1,
+											false
+										);
+										new_lane = EmitIntegerOperation(
+											statement.operation == "++" ? "+" : "-",
+											old_lane,
+											one,
+											lane_info->type,
+											"vec.lane.step"
+										);
+									}
+									else
+									{
+										Value        rhs = EmitExpression(*statement.expression);
+										LLVMValueRef rhs_v = MaterializeValue(
+											rhs,
+											lane_info->type,
+											statement.expression->span
+										);
+										if (!rhs_v)
+											break;
+										new_lane = rhs_v;
+										if (statement.operation != "=")
+										{
+											LLVMValueRef old_lane = LLVM().LLVMBuildExtractElement(
+												m_builder.get(),
+												vec_val,
+												idx32,
+												"vec.lane.old"
+											);
+											const std::string op = statement.operation.substr(
+												0,
+												statement.operation.size() - 1
+											);
+											new_lane =
+												lane_info->type.IsConcreteFloat()
+													? EmitFloatingOperation(
+														  op,
+														  old_lane,
+														  rhs_v,
+														  "vec.lane.val"
+													  )
+													: EmitIntegerOperation(
+														  op,
+														  old_lane,
+														  rhs_v,
+														  lane_info->type,
+														  "vec.lane.val"
+													  );
+										}
+									}
+									LLVMValueRef updated = LLVM().LLVMBuildInsertElement(
+										m_builder.get(),
+										vec_val,
+										new_lane,
+										idx32,
+										"vec.insert"
+									);
+									LLVM().LLVMBuildStore(m_builder.get(), updated, vec_addr);
+									break;
+								}
+							}
 							LLVMValueRef          address = EmitAddress(*statement.condition);
 							const ExpressionInfo* target_info =
 								m_semantics.Get(statement.condition.get());
@@ -2690,10 +3772,12 @@ namespace Rhenium
 								LLVM().LLVMBuildStore(m_builder.get(), value, address);
 								break;
 							}
-							Value        right       = EmitExpression(*statement.expression);
+							Value        right = EmitExpression(*statement.expression);
+							const bool   shift_assign =
+								statement.operation == "<<=" || statement.operation == ">>=";
 							LLVMValueRef right_value = MaterializeValue(
 								right,
-								target_info->type,
+								shift_assign ? right.type : target_info->type,
 								statement.expression->span
 							);
 							if (!right_value)
@@ -2709,19 +3793,21 @@ namespace Rhenium
 								);
 								const std::string operation =
 									statement.operation.substr(0, statement.operation.size() - 1);
-								value = target_info->type.IsConcreteFloat() ? EmitFloatingOperation(
-																				  operation,
-																				  left,
-																				  value,
-																				  "assign.value"
-																			  )
-								                                            : EmitIntegerOperation(
-																				  operation,
-																				  left,
-																				  value,
-																				  target_info->type,
-																				  "assign.value"
-																			  );
+								value = (target_info->type.IsConcreteFloat()
+								         || target_info->type.IsFloatVector())
+								          ? EmitFloatingOperation(
+												operation,
+												left,
+												value,
+												"assign.value"
+											)
+								          : EmitIntegerOperation(
+												operation,
+												left,
+												value,
+												target_info->type,
+												"assign.value"
+											);
 							}
 							LLVM().LLVMBuildStore(m_builder.get(), value, address);
 							break;
@@ -3372,7 +4458,8 @@ namespace Rhenium
 								result.value =
 									LLVM().LLVMBuildNot(m_builder.get(), operand.value, "bitnot");
 							else if (expression.text == "-")
-								result.value = result.type.IsConcreteFloat()
+								result.value = (result.type.IsConcreteFloat()
+								                || result.type.IsFloatVector())
 								                 ? LLVM().LLVMBuildFNeg(
 													   m_builder.get(),
 													   operand.value,
@@ -3446,6 +4533,29 @@ namespace Rhenium
 								);
 								LLVM().LLVMSetNUW(sub_len, 1);
 								result.value = PackSlice(sub_ptr, sub_len);
+								break;
+							}
+							if (const ExpressionInfo* base_info =
+							        m_semantics.Get(expression.first.get());
+							    base_info
+							    && (base_info->type.IsVector() || base_info->type.IsVectorMask()))
+							{
+								Value        vec_val = EmitExpression(*expression.first);
+								Value        idx_val = EmitExpression(*expression.second);
+								LLVMTypeRef  i32_ty  = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+								LLVMValueRef idx32   = LLVM().LLVMBuildIntCast2(
+                                    m_builder.get(),
+                                    idx_val.value,
+                                    i32_ty,
+                                    false,
+                                    "vec.idx"
+                                );
+								result.value = LLVM().LLVMBuildExtractElement(
+									m_builder.get(),
+									vec_val.value,
+									idx32,
+									"vec.lane"
+								);
 								break;
 							}
 							result.address = EmitAddress(expression);
@@ -3794,6 +4904,34 @@ namespace Rhenium
 					result.value = aggregate;
 					return result;
 				}
+				if ((type.kind == Type::Kind::Vector && type.element)
+				    || type.kind == Type::Kind::VectorMask)
+				{
+					const Type   lane_type =
+						type.kind == Type::Kind::VectorMask ? Type::Bool() : *type.element;
+					LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+					LLVMValueRef vec    = LLVM().LLVMGetUndef(LowerType(type));
+					for (std::size_t index = 0; index < expression.initializers.size(); ++index)
+					{
+						const Expr::InitializerItem& item = expression.initializers[index];
+						if (!item.value)
+							continue;
+						Value        elem_val = EmitExpression(*item.value);
+						LLVMValueRef materialized =
+							MaterializeValue(elem_val, lane_type, item.value->span);
+						if (!materialized)
+							continue;
+						vec = LLVM().LLVMBuildInsertElement(
+							m_builder.get(),
+							vec,
+							materialized,
+							LLVM().LLVMConstInt(i32_ty, index, false),
+							"vec.init"
+						);
+					}
+					result.value = vec;
+					return result;
+				}
 				if (type.kind == Type::Kind::Array && type.element)
 				{
 					LLVMValueRef aggregate = LLVM().LLVMGetUndef(LowerType(type));
@@ -3863,7 +5001,7 @@ namespace Rhenium
 				Value right = EmitExpression(*expression.second);
 				Value result;
 				result.type = type;
-				if (left.type.IsConcreteFloat())
+				if (left.type.IsConcreteFloat() || left.type.IsFloatVector())
 				{
 					result.value =
 						EmitFloatingOperation(expression.text, left.value, right.value, "floating");
@@ -4074,30 +5212,62 @@ namespace Rhenium
 					return LLVM().LLVMBuildOr(m_builder.get(), left, right, name);
 				if (operation == "^")
 					return LLVM().LLVMBuildXor(m_builder.get(), left, right, name);
-				if (operation == "<<")
+				if (operation == "<<" || operation == ">>")
 				{
-					if (LLVM().LLVMTypeOf(right) != LowerType(type))
+					LLVMTypeRef target_ty = LowerType(type);
+					if (type.IsIntegerVector() && type.element)
+					{
+						LLVMTypeRef elem_ty = LowerType(*type.element);
+						if (LLVM().LLVMTypeOf(right) != target_ty)
+						{
+							LLVMValueRef scalar = right;
+							if (LLVM().LLVMTypeOf(scalar) != elem_ty)
+								scalar = LLVM().LLVMBuildIntCast2(
+									m_builder.get(),
+									scalar,
+									elem_ty,
+									false,
+									"vec.shift.scalar"
+								);
+							LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+							LLVMValueRef v0     = LLVM().LLVMBuildInsertElement(
+                                m_builder.get(),
+                                LLVM().LLVMGetUndef(target_ty),
+                                scalar,
+                                LLVM().LLVMConstInt(i32_ty, 0, false),
+                                "vec.shift.ins"
+                            );
+							std::vector<LLVMValueRef> zeros(
+								static_cast<std::size_t>(type.array_length),
+								LLVM().LLVMConstInt(i32_ty, 0, false)
+							);
+							LLVMValueRef mask = LLVM().LLVMConstVector(
+								zeros.data(),
+								static_cast<unsigned>(zeros.size())
+							);
+							right = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								v0,
+								LLVM().LLVMGetUndef(target_ty),
+								mask,
+								"vec.shift.splat"
+							);
+						}
+					}
+					else if (LLVM().LLVMTypeOf(right) != target_ty)
+					{
 						right = LLVM().LLVMBuildIntCast2(
 							m_builder.get(),
 							right,
-							LowerType(type),
+							target_ty,
 							false,
 							"shift.amount"
 						);
-					return MarkNoWrap(
-						LLVM().LLVMBuildShl(m_builder.get(), left, right, name),
-						type
-					);
-				}
-				if (operation == ">>")
-				{
-					if (LLVM().LLVMTypeOf(right) != LowerType(type))
-						right = LLVM().LLVMBuildIntCast2(
-							m_builder.get(),
-							right,
-							LowerType(type),
-							false,
-							"shift.amount"
+					}
+					if (operation == "<<")
+						return MarkNoWrap(
+							LLVM().LLVMBuildShl(m_builder.get(), left, right, name),
+							type
 						);
 					return type.is_signed
 					         ? LLVM().LLVMBuildAShr(m_builder.get(), left, right, name)
@@ -4270,55 +5440,584 @@ namespace Rhenium
 						);
 					};
 
-					if ((name == "load_le32" || name == "load_le64")
+					if ((name == "load_le16" || name == "load_le32" || name == "load_le64"
+					     || name == "load_be16" || name == "load_be32" || name == "load_be64")
 					    && expression.arguments.size() == 2)
 					{
-						const std::uint32_t bits = name == "load_le64" ? 64 : 32;
-						Value               seq  = EmitExpression(*expression.arguments[0]);
-						Value               off  = EmitExpression(*expression.arguments[1]);
-						LLVMValueRef        base = SequencePointer(seq);
-						LLVMValueRef        idx  = to_i64_index(off);
-						LLVMTypeRef         i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef        gep  = LLVM().LLVMBuildGEP2(
+						const bool is_be =
+							(name == "load_be16" || name == "load_be32" || name == "load_be64");
+						const std::uint32_t bits =
+							(name == "load_le64" || name == "load_be64") ? 64
+							: (name == "load_le32" || name == "load_be32") ? 32
+							                                               : 16;
+						Value        seq  = EmitExpression(*expression.arguments[0]);
+						Value        off  = EmitExpression(*expression.arguments[1]);
+						LLVMValueRef base = SequencePointer(seq);
+						LLVMValueRef idx  = to_i64_index(off);
+						LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMValueRef gep  = LLVM().LLVMBuildGEP2(
                             m_builder.get(),
                             i8ty,
                             base,
                             &idx,
                             1,
-                            "load.le.ptr"
+                            "load.wide.ptr"
                         );
 						LLVMTypeRef  ity = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
 						LLVMValueRef ld =
-							LLVM().LLVMBuildLoad2(m_builder.get(), ity, gep, "load.le");
+							LLVM().LLVMBuildLoad2(m_builder.get(), ity, gep, "load.wide");
 						LLVM().LLVMSetAlignment(ld, 1);
-						if (LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+						const bool target_be =
+							m_target_data
+							&& LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian;
+						if (is_be != target_be)
 							ld = emit_bswap(ld, bits);
 						result.value = ld;
 						return result;
 					}
-					if ((name == "store_le32" || name == "store_le64")
+					if ((name == "store_le16" || name == "store_le32" || name == "store_le64"
+					     || name == "store_be16" || name == "store_be32" || name == "store_be64")
 					    && expression.arguments.size() == 3)
 					{
-						const std::uint32_t bits = name == "store_le64" ? 64 : 32;
-						Value               seq  = EmitExpression(*expression.arguments[0]);
-						Value               off  = EmitExpression(*expression.arguments[1]);
-						Value               val  = EmitExpression(*expression.arguments[2]);
-						LLVMValueRef        base = SequencePointer(seq);
-						LLVMValueRef        idx  = to_i64_index(off);
-						LLVMTypeRef         i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef        gep  = LLVM().LLVMBuildGEP2(
+						const bool is_be =
+							(name == "store_be16" || name == "store_be32" || name == "store_be64");
+						const std::uint32_t bits =
+							(name == "store_le64" || name == "store_be64") ? 64
+							: (name == "store_le32" || name == "store_be32") ? 32
+							                                                 : 16;
+						Value        seq  = EmitExpression(*expression.arguments[0]);
+						Value        off  = EmitExpression(*expression.arguments[1]);
+						Value        val  = EmitExpression(*expression.arguments[2]);
+						LLVMValueRef base = SequencePointer(seq);
+						LLVMValueRef idx  = to_i64_index(off);
+						LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMValueRef gep  = LLVM().LLVMBuildGEP2(
                             m_builder.get(),
                             i8ty,
                             base,
                             &idx,
                             1,
-                            "store.le.ptr"
+                            "store.wide.ptr"
                         );
 						LLVMValueRef stored_val = val.value;
-						if (LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+						const bool   target_be =
+							m_target_data
+							&& LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian;
+						if (is_be != target_be)
 							stored_val = emit_bswap(stored_val, bits);
 						LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), stored_val, gep);
 						LLVM().LLVMSetAlignment(st, 1);
+						return result;
+					}
+					// =========================================================================
+					// Pass 9b: First-class portable assembly builtin lowering
+					// =========================================================================
+					if ((name == "addc_u32" || name == "addc_u64" || name == "subb_u32"
+					     || name == "subb_u64")
+					    && expression.arguments.size() == 4)
+					{
+						const bool          is_sub = (name == "subb_u32" || name == "subb_u64");
+						const std::uint32_t bits =
+							(name == "addc_u64" || name == "subb_u64") ? 64 : 32;
+						Value        a        = EmitExpression(*expression.arguments[0]);
+						Value        b        = EmitExpression(*expression.arguments[1]);
+						Value        cin      = EmitExpression(*expression.arguments[2]);
+						LLVMValueRef out_addr = EmitAddress(*expression.arguments[3]);
+						LLVMTypeRef  ity      = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						LLVMTypeRef  i1_ty    = LLVM().LLVMInt1TypeInContext(m_context.get());
+						LLVMTypeRef  flds[2]  = {ity, i1_ty};
+						LLVMTypeRef  ov_ty    = LLVM().LLVMStructTypeInContext(m_context.get(), flds, 2, 0);
+						const std::string iname =
+							(is_sub ? "llvm.usub.with.overflow.i" : "llvm.uadd.with.overflow.i")
+							+ std::to_string(bits);
+						LLVMValueRef cin_bit = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							cin.value,
+							LLVM().LLVMConstInt(ity, 1, false),
+							"cin.bit"
+						);
+						LLVMValueRef r1 = EmitIntrinsicCall(
+							iname,
+							ov_ty,
+							{ity, ity},
+							{a.value, b.value},
+							"adc.1"
+						);
+						LLVMValueRef s1 = LLVM().LLVMBuildExtractValue(m_builder.get(), r1, 0, "adc.s1");
+						LLVMValueRef c1 = LLVM().LLVMBuildExtractValue(m_builder.get(), r1, 1, "adc.c1");
+						LLVMValueRef r2 = EmitIntrinsicCall(
+							iname,
+							ov_ty,
+							{ity, ity},
+							{s1, cin_bit},
+							"adc.2"
+						);
+						LLVMValueRef s2 = LLVM().LLVMBuildExtractValue(m_builder.get(), r2, 0, "adc.s2");
+						LLVMValueRef c2 = LLVM().LLVMBuildExtractValue(m_builder.get(), r2, 1, "adc.c2");
+						LLVMValueRef cout_b = LLVM().LLVMBuildOr(m_builder.get(), c1, c2, "adc.co1");
+						LLVMValueRef cout_i =
+							LLVM().LLVMBuildZExt(m_builder.get(), cout_b, ity, "adc.co");
+						if (out_addr)
+							LLVM().LLVMBuildStore(m_builder.get(), cout_i, out_addr);
+						result.value = s2;
+						return result;
+					}
+					if ((name == "mul_wide_u32" || name == "mul_wide_u64" || name == "mul_wide_i64")
+					    && expression.arguments.size() == 3)
+					{
+						const bool          is_signed = (name == "mul_wide_i64");
+						const std::uint32_t bits      = (name == "mul_wide_u32") ? 32 : 64;
+						Value               a         = EmitExpression(*expression.arguments[0]);
+						Value               b         = EmitExpression(*expression.arguments[1]);
+						LLVMValueRef        hi_addr   = EmitAddress(*expression.arguments[2]);
+						LLVMTypeRef         ity       = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						LLVMTypeRef         wty       = LLVM().LLVMIntTypeInContext(m_context.get(), bits * 2);
+						LLVMValueRef        ae        = is_signed
+						                                  ? LLVM().LLVMBuildSExt(m_builder.get(), a.value, wty, "mulw.a")
+						                                  : LLVM().LLVMBuildZExt(m_builder.get(), a.value, wty, "mulw.a");
+						LLVMValueRef        be        = is_signed
+						                                  ? LLVM().LLVMBuildSExt(m_builder.get(), b.value, wty, "mulw.b")
+						                                  : LLVM().LLVMBuildZExt(m_builder.get(), b.value, wty, "mulw.b");
+						LLVMValueRef        prod      = LLVM().LLVMBuildMul(m_builder.get(), ae, be, "mulw.p");
+						LLVMValueRef        lo        = LLVM().LLVMBuildTrunc(m_builder.get(), prod, ity, "mulw.lo");
+						LLVMValueRef        hi_sh     = LLVM().LLVMBuildLShr(
+                            m_builder.get(),
+                            prod,
+                            LLVM().LLVMConstInt(wty, bits, false),
+                            "mulw.hish"
+                        );
+						LLVMValueRef hi = LLVM().LLVMBuildTrunc(m_builder.get(), hi_sh, ity, "mulw.hi");
+						if (hi_addr)
+							LLVM().LLVMBuildStore(m_builder.get(), hi, hi_addr);
+						result.value = lo;
+						return result;
+					}
+					if ((name == "umulh_u64" || name == "smulh_i64")
+					    && expression.arguments.size() == 2)
+					{
+						const bool   is_signed = (name == "smulh_i64");
+						Value        a         = EmitExpression(*expression.arguments[0]);
+						Value        b         = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef  i64_ty    = LLVM().LLVMInt64TypeInContext(m_context.get());
+						LLVMTypeRef  i128_ty   = LLVM().LLVMIntTypeInContext(m_context.get(), 128);
+						LLVMValueRef ae        = is_signed
+						                           ? LLVM().LLVMBuildSExt(m_builder.get(), a.value, i128_ty, "mulh.a")
+						                           : LLVM().LLVMBuildZExt(m_builder.get(), a.value, i128_ty, "mulh.a");
+						LLVMValueRef be        = is_signed
+						                           ? LLVM().LLVMBuildSExt(m_builder.get(), b.value, i128_ty, "mulh.b")
+						                           : LLVM().LLVMBuildZExt(m_builder.get(), b.value, i128_ty, "mulh.b");
+						LLVMValueRef prod      = LLVM().LLVMBuildMul(m_builder.get(), ae, be, "mulh.p");
+						LLVMValueRef sh        = LLVM().LLVMBuildLShr(
+                            m_builder.get(),
+                            prod,
+                            LLVM().LLVMConstInt(i128_ty, 64, false),
+                            "mulh.sh"
+                        );
+						result.value = LLVM().LLVMBuildTrunc(m_builder.get(), sh, i64_ty, "mulh");
+						return result;
+					}
+					if ((name == "rotl32" || name == "rotr32" || name == "rotl64"
+					     || name == "rotr64")
+					    && expression.arguments.size() == 2)
+					{
+						const bool          is_left = (name == "rotl32" || name == "rotl64");
+						const std::uint32_t bits    = (name == "rotl64" || name == "rotr64") ? 64 : 32;
+						Value               x       = EmitExpression(*expression.arguments[0]);
+						Value               k       = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef         ity     = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						LLVMValueRef        kv      = bits == 64
+						                                ? LLVM().LLVMBuildZExt(m_builder.get(), k.value, ity, "rot.k")
+						                                : k.value;
+						const std::string   iname =
+							(is_left ? "llvm.fshl.i" : "llvm.fshr.i") + std::to_string(bits);
+						result.value = EmitIntrinsicCall(
+							iname,
+							ity,
+							{ity, ity, ity},
+							{x.value, x.value, kv},
+							name.c_str()
+						);
+						return result;
+					}
+					if ((name == "pext32" || name == "pext64" || name == "pdep32"
+					     || name == "pdep64")
+					    && expression.arguments.size() == 2)
+					{
+						const bool          is_pext = (name == "pext32" || name == "pext64");
+						const std::uint32_t bits    = (name == "pext64" || name == "pdep64") ? 64 : 32;
+						Value               x       = EmitExpression(*expression.arguments[0]);
+						Value               mask    = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef         ity     = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						if (IsX86Target() && HasTargetFeature("bmi2"))
+						{
+							const std::string iname =
+								std::string(is_pext ? "llvm.x86.bmi.pext." : "llvm.x86.bmi.pdep.")
+								+ std::to_string(bits);
+							result.value = EmitIntrinsicCall(
+								iname,
+								ity,
+								{ity, ity},
+								{x.value, mask.value},
+								name.c_str()
+							);
+							return result;
+						}
+						// Portable exact constant-time software helper (emitted once per module).
+						result.value = EmitPortablePextPdepCall(is_pext, bits, x.value, mask.value);
+						return result;
+					}
+					if (name == "clmul_u64" && expression.arguments.size() == 3)
+					{
+						Value        a       = EmitExpression(*expression.arguments[0]);
+						Value        b       = EmitExpression(*expression.arguments[1]);
+						LLVMValueRef hi_addr = EmitAddress(*expression.arguments[2]);
+						LLVMTypeRef  i64_ty  = LLVM().LLVMInt64TypeInContext(m_context.get());
+						LLVMTypeRef  i32_ty  = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						LLVMValueRef lo      = nullptr;
+						LLVMValueRef hi      = nullptr;
+						if (IsX86Target() && HasTargetFeature("pclmul"))
+						{
+							LLVMTypeRef  v2i64 = LLVM().LLVMVectorType(i64_ty, 2);
+							LLVMTypeRef  i8_ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+							LLVMValueRef va = LLVM().LLVMBuildInsertElement(
+								m_builder.get(),
+								LLVM().LLVMConstNull(v2i64),
+								a.value,
+								LLVM().LLVMConstInt(i32_ty, 0, false),
+								"clmul.va"
+							);
+							LLVMValueRef vb = LLVM().LLVMBuildInsertElement(
+								m_builder.get(),
+								LLVM().LLVMConstNull(v2i64),
+								b.value,
+								LLVM().LLVMConstInt(i32_ty, 0, false),
+								"clmul.vb"
+							);
+							LLVMValueRef prod = EmitIntrinsicCall(
+								"llvm.x86.pclmulqdq",
+								v2i64,
+								{v2i64, v2i64, i8_ty},
+								{va, vb, LLVM().LLVMConstInt(i8_ty, 0, false)},
+								"pclmul"
+							);
+							lo = LLVM().LLVMBuildExtractElement(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMConstInt(i32_ty, 0, false),
+								"clmul.lo"
+							);
+							hi = LLVM().LLVMBuildExtractElement(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMConstInt(i32_ty, 1, false),
+								"clmul.hi"
+							);
+						}
+						else if (IsAArch64Target()
+						         && (HasTargetFeature("aes") || HasTargetFeature("pmull")))
+						{
+							LLVMTypeRef i8_ty   = LLVM().LLVMInt8TypeInContext(m_context.get());
+							LLVMTypeRef v16i8   = LLVM().LLVMVectorType(i8_ty, 16);
+							LLVMTypeRef i128_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 128);
+							LLVMValueRef prod_v = EmitIntrinsicCall(
+								"llvm.aarch64.neon.pmull64",
+								v16i8,
+								{i64_ty, i64_ty},
+								{a.value, b.value},
+								"pmull64"
+							);
+							LLVMValueRef prod =
+								LLVM().LLVMBuildBitCast(m_builder.get(), prod_v, i128_ty, "pmull.i128");
+							lo = LLVM().LLVMBuildTrunc(m_builder.get(), prod, i64_ty, "clmul.lo");
+							LLVMValueRef sh = LLVM().LLVMBuildLShr(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMConstInt(i128_ty, 64, false),
+								"clmul.sh"
+							);
+							hi = LLVM().LLVMBuildTrunc(m_builder.get(), sh, i64_ty, "clmul.hi");
+						}
+						else
+						{
+							LLVMValueRef prod128 = EmitPortableClmul64Call(a.value, b.value);
+							LLVMTypeRef  i128_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 128);
+							lo = LLVM().LLVMBuildTrunc(m_builder.get(), prod128, i64_ty, "clmul.lo");
+							LLVMValueRef sh = LLVM().LLVMBuildLShr(
+								m_builder.get(),
+								prod128,
+								LLVM().LLVMConstInt(i128_ty, 64, false),
+								"clmul.sh"
+							);
+							hi = LLVM().LLVMBuildTrunc(m_builder.get(), sh, i64_ty, "clmul.hi");
+						}
+						if (hi_addr)
+							LLVM().LLVMBuildStore(m_builder.get(), hi, hi_addr);
+						result.value = lo;
+						return result;
+					}
+					if (name == "clmul_u64x2" && expression.arguments.size() == 3)
+					{
+						Value                 a   = EmitExpression(*expression.arguments[0]);
+						Value                 b   = EmitExpression(*expression.arguments[1]);
+						const ExpressionInfo* ii  = m_semantics.Get(expression.arguments[2].get());
+						const std::uint64_t   imm = (ii && ii->interval.known) ? ii->interval.lower : 0;
+						LLVMTypeRef           i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+						LLVMTypeRef           v2i64  = LLVM().LLVMVectorType(i64_ty, 2);
+						if (IsX86Target() && HasTargetFeature("pclmul"))
+						{
+							LLVMTypeRef i8_ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+							result.value      = EmitIntrinsicCall(
+                                "llvm.x86.pclmulqdq",
+                                v2i64,
+                                {v2i64, v2i64, i8_ty},
+                                {a.value, b.value, LLVM().LLVMConstInt(i8_ty, imm, false)},
+                                "pclmulqdq"
+                            );
+							return result;
+						}
+						LLVMTypeRef    i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						const unsigned a_lane = (imm & 0x01u) ? 1u : 0u;
+						const unsigned b_lane = (imm & 0x10u) ? 1u : 0u;
+						LLVMValueRef   al     = LLVM().LLVMBuildExtractElement(
+                            m_builder.get(),
+                            a.value,
+                            LLVM().LLVMConstInt(i32_ty, a_lane, false),
+                            "clmul.al"
+                        );
+						LLVMValueRef bl = LLVM().LLVMBuildExtractElement(
+							m_builder.get(),
+							b.value,
+							LLVM().LLVMConstInt(i32_ty, b_lane, false),
+							"clmul.bl"
+						);
+						LLVMTypeRef i8_ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMTypeRef v16i8 = LLVM().LLVMVectorType(i8_ty, 16);
+						LLVMValueRef prod_raw =
+							(IsAArch64Target()
+							 && (HasTargetFeature("aes") || HasTargetFeature("pmull")))
+								? EmitIntrinsicCall(
+									  "llvm.aarch64.neon.pmull64",
+									  v16i8,
+									  {i64_ty, i64_ty},
+									  {al, bl},
+									  "pmull64"
+								  )
+								: EmitPortableClmul64Call(al, bl);
+						result.value =
+							LLVM().LLVMBuildBitCast(m_builder.get(), prod_raw, v2i64, "clmul.v2");
+						return result;
+					}
+					if (name == "ct_select" && expression.arguments.size() == 3)
+					{
+						Value cond = EmitExpression(*expression.arguments[0]);
+						Value a    = EmitExpression(*expression.arguments[1]);
+						Value b    = EmitExpression(*expression.arguments[2]);
+						if (type.IsConcreteInteger()
+						    && (cond.type.is_secret || type.is_secret))
+						{
+							// Constant-time branchless mask with inline-asm optimizer barrier so
+							// LLVM `-O2` cannot turn a secret select back into a branch (`je`).
+							LLVMTypeRef  ity  = LowerType(type);
+							LLVMValueRef mask = LLVM().LLVMBuildSExt(
+								m_builder.get(),
+								cond.value,
+								ity,
+								"ct.mask"
+							);
+							if (type.bit_width <= 64)
+							{
+								LLVMTypeRef  ptys[1]  = {ity};
+								LLVMTypeRef  asm_fty  = LLVM().LLVMFunctionType(ity, ptys, 1, 0);
+								LLVMValueRef barrier  = LLVM().LLVMGetInlineAsm(
+                                    asm_fty,
+                                    "",
+                                    0,
+                                    "=r,0",
+                                    4,
+                                    1,  // has_side_effects = true (opaque barrier!)
+                                    0,
+                                    LLVMInlineAsmDialectATT,
+                                    0
+                                );
+								LLVMValueRef args[1] = {mask};
+								mask = LLVM().LLVMBuildCall2(
+									m_builder.get(),
+									asm_fty,
+									barrier,
+									args,
+									1,
+									"ct.mask.barrier"
+								);
+							}
+							LLVMValueRef inv = LLVM().LLVMBuildNot(m_builder.get(), mask, "ct.inv");
+							LLVMValueRef lhs =
+								LLVM().LLVMBuildAnd(m_builder.get(), a.value, mask, "ct.a");
+							LLVMValueRef rhs =
+								LLVM().LLVMBuildAnd(m_builder.get(), b.value, inv, "ct.b");
+							result.value = LLVM().LLVMBuildOr(m_builder.get(), lhs, rhs, "ct.sel");
+							return result;
+						}
+						if (type.WithoutSecret() == Type::Bool()
+						    && (cond.type.is_secret || type.is_secret))
+						{
+							LLVMTypeRef  i8_ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+							LLVMValueRef mask  = LLVM().LLVMBuildSExt(
+                                m_builder.get(),
+                                cond.value,
+                                i8_ty,
+                                "ct.bmask"
+                            );
+							LLVMTypeRef  ptys[1] = {i8_ty};
+							LLVMTypeRef  asm_fty = LLVM().LLVMFunctionType(i8_ty, ptys, 1, 0);
+							LLVMValueRef barrier = LLVM().LLVMGetInlineAsm(
+								asm_fty,
+								"",
+								0,
+								"=r,0",
+								4,
+								1,
+								0,
+								LLVMInlineAsmDialectATT,
+								0
+							);
+							LLVMValueRef args[1] = {mask};
+							mask = LLVM().LLVMBuildCall2(
+								m_builder.get(),
+								asm_fty,
+								barrier,
+								args,
+								1,
+								"ct.bmask.barrier"
+							);
+							LLVMValueRef av  = LLVM().LLVMBuildZExt(m_builder.get(), a.value, i8_ty, "ct.ba");
+							LLVMValueRef bv  = LLVM().LLVMBuildZExt(m_builder.get(), b.value, i8_ty, "ct.bb");
+							LLVMValueRef inv = LLVM().LLVMBuildNot(m_builder.get(), mask, "ct.binv");
+							LLVMValueRef sel = LLVM().LLVMBuildOr(
+								m_builder.get(),
+								LLVM().LLVMBuildAnd(m_builder.get(), av, mask, "ct.ba1"),
+								LLVM().LLVMBuildAnd(m_builder.get(), bv, inv, "ct.bb1"),
+								"ct.bsel8"
+							);
+							result.value = LLVM().LLVMBuildTrunc(
+								m_builder.get(),
+								sel,
+								LLVM().LLVMInt1TypeInContext(m_context.get()),
+								"ct.bsel"
+							);
+							return result;
+						}
+						if (type.IsVector() && (cond.type.is_secret || type.is_secret))
+						{
+							// Branchless masked vector select `(a & splat(mask)) | (b & ~splat(mask))`
+							// with an inline-asm barrier on `mask` so LLVM -O2 cannot convert to branch.
+							const unsigned lanes = static_cast<unsigned>(type.array_length);
+							const unsigned bits  = type.element ? type.element->bit_width : 8;
+							LLVMTypeRef    el_ty = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+							LLVMValueRef   mask  = LLVM().LLVMBuildSExt(
+                                m_builder.get(),
+                                cond.value,
+                                el_ty,
+                                "ct.vmask"
+                            );
+							LLVMTypeRef  ptys[1] = {el_ty};
+							LLVMTypeRef  asm_fty = LLVM().LLVMFunctionType(el_ty, ptys, 1, 0);
+							LLVMValueRef barrier = LLVM().LLVMGetInlineAsm(
+								asm_fty,
+								"",
+								0,
+								"=r,0",
+								4,
+								1,
+								0,
+								LLVMInlineAsmDialectATT,
+								0
+							);
+							LLVMValueRef args[1] = {mask};
+							mask                 = LLVM().LLVMBuildCall2(
+                                m_builder.get(),
+                                asm_fty,
+                                barrier,
+                                args,
+                                1,
+                                "ct.vmask.b"
+                            );
+							LLVMValueRef vmask = EmitVecSplat(mask, lanes, "ct.vmask.v");
+							LLVMTypeRef  iv_ty = LLVM().LLVMVectorType(el_ty, lanes);
+							LLVMValueRef ai    = type.IsFloatVector()
+							                       ? LLVM().LLVMBuildBitCast(m_builder.get(), a.value, iv_ty, "ct.va")
+							                       : a.value;
+							LLVMValueRef bi    = type.IsFloatVector()
+							                       ? LLVM().LLVMBuildBitCast(m_builder.get(), b.value, iv_ty, "ct.vb")
+							                       : b.value;
+							LLVMValueRef not_m = LLVM().LLVMBuildNot(m_builder.get(), vmask, "ct.vnotm");
+							LLVMValueRef res_i = LLVM().LLVMBuildOr(
+								m_builder.get(),
+								LLVM().LLVMBuildAnd(m_builder.get(), ai, vmask, "ct.va.m"),
+								LLVM().LLVMBuildAnd(m_builder.get(), bi, not_m, "ct.vb.m"),
+								"ct.vsel"
+							);
+							result.value = type.IsFloatVector()
+							                 ? LLVM().LLVMBuildBitCast(
+												   m_builder.get(),
+												   res_i,
+												   LowerType(type),
+												   "ct.vsel.f"
+											   )
+							                 : res_i;
+							return result;
+						}
+						result.value = LLVM().LLVMBuildSelect(
+							m_builder.get(),
+							cond.value,
+							a.value,
+							b.value,
+							"ct.sel"
+						);
+						return result;
+					}
+					if (name == "declassify" && expression.arguments.size() == 1)
+					{
+						Value inner = EmitExpression(*expression.arguments[0]);
+						inner.type  = type;
+						return inner;
+					}
+					if (name == "cpu_has" && expression.arguments.size() == 1
+					    && expression.arguments[0]->kind == Expr::Kind::String)
+					{
+						result.value = EmitCpuHasCall(expression.arguments[0]->text);
+						return result;
+					}
+					if ((name == "prefetch_read" || name == "prefetch_write")
+					    && expression.arguments.size() == 2)
+					{
+						Value        seq    = EmitExpression(*expression.arguments[0]);
+						Value        off    = EmitExpression(*expression.arguments[1]);
+						LLVMValueRef idx    = to_i64_index(off);
+						LLVMTypeRef  el_ty  = seq.type.element
+						                        ? LowerType(*seq.type.element)
+						                        : LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMValueRef ptr    = LLVM().LLVMBuildGEP2(
+                            m_builder.get(),
+                            el_ty,
+                            SequencePointer(seq),
+                            &idx,
+                            1,
+                            "prefetch.ptr"
+                        );
+						LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+						LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						EmitIntrinsicCall(
+							"llvm.prefetch.p0",
+							LLVM().LLVMVoidTypeInContext(m_context.get()),
+							{ptr_ty, i32_ty, i32_ty, i32_ty},
+							{
+								ptr,
+								LLVM().LLVMConstInt(i32_ty, name == "prefetch_write" ? 1 : 0, false),
+								LLVM().LLVMConstInt(i32_ty, 3, false),
+								LLVM().LLVMConstInt(i32_ty, 1, false),
+							},
+							""
+						);
 						return result;
 					}
 					if (name == "simd_mismatch_u8x16" && expression.arguments.size() == 4)
@@ -4398,6 +6097,1206 @@ namespace Rhenium
                         );
 						return result;
 					}
+					// =========================================================================
+					// Pass 9a: Verified portable SIMD builtin lowering
+					// =========================================================================
+					if ((name == "vload" || name == "vload_bytes" || name == "vload_partial")
+					    && expression.arguments.size() >= 3)
+					{
+						const bool   is_bytes   = (name == "vload_bytes");
+						const bool   is_partial = (name == "vload_partial");
+						Value        seq        = EmitExpression(*expression.arguments[1]);
+						Value        off        = EmitExpression(*expression.arguments[2]);
+						LLVMValueRef idx        = to_i64_index(off);
+						LLVMTypeRef  step_ty    = is_bytes
+						                            ? LLVM().LLVMInt8TypeInContext(m_context.get())
+						                            : LowerType(*type.element);
+						LLVMValueRef ptr = LLVM().LLVMBuildGEP2(
+							m_builder.get(),
+							step_ty,
+							SequencePointer(seq),
+							&idx,
+							1,
+							"vload.ptr"
+						);
+						LLVMTypeRef vec_ty = LowerType(type);
+						if (is_partial && expression.arguments.size() == 4)
+						{
+							Value        cnt  = EmitExpression(*expression.arguments[3]);
+							LLVMValueRef mask = EmitVecActiveLaneMask(
+								to_i64_index(cnt),
+								static_cast<unsigned>(type.array_length)
+							);
+							LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+							LLVMTypeRef mask_ty = LLVM().LLVMVectorType(
+								LLVM().LLVMInt1TypeInContext(m_context.get()),
+								static_cast<unsigned>(type.array_length)
+							);
+							const std::string iname =
+								"llvm.masked.load." + VectorIntrinsicSuffix(type) + ".p0";
+							LLVMValueRef call = EmitIntrinsicCall(
+								iname,
+								vec_ty,
+								{ptr_ty, mask_ty, vec_ty},
+								{ptr, mask, LLVM().LLVMConstNull(vec_ty)},
+								"vload.part"
+							);
+							const unsigned align_kind =
+								LLVM().LLVMGetEnumAttributeKindForName("align", 5);
+							if (align_kind != 0)
+								LLVM().LLVMAddCallSiteAttribute(
+									call,
+									1,
+									LLVM().LLVMCreateEnumAttribute(m_context.get(), align_kind, 1)
+								);
+							result.value = call;
+						}
+						else
+						{
+							LLVMValueRef ld =
+								LLVM().LLVMBuildLoad2(m_builder.get(), vec_ty, ptr, "vload");
+							LLVM().LLVMSetAlignment(ld, 1);
+							if (is_bytes && type.IsIntegerVector() && type.element->bit_width > 8
+							    && m_target_data
+							    && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+							{
+								ld = EmitIntrinsicCall(
+									"llvm.bswap." + VectorIntrinsicSuffix(type),
+									vec_ty,
+									{vec_ty},
+									{ld},
+									"vload.bswap"
+								);
+							}
+							result.value = ld;
+						}
+						return result;
+					}
+					if ((name == "vstore" || name == "vstore_bytes" || name == "vstore_stream"
+					     || name == "vstore_partial")
+					    && expression.arguments.size() >= 3)
+					{
+						const bool   is_bytes   = (name == "vstore_bytes");
+						const bool   is_stream  = (name == "vstore_stream");
+						const bool   is_partial = (name == "vstore_partial");
+						Value        seq        = EmitExpression(*expression.arguments[0]);
+						Value        off        = EmitExpression(*expression.arguments[1]);
+						Value        vec        = EmitExpression(
+                            *expression.arguments[is_partial ? 3 : 2]
+                        );
+						LLVMValueRef idx     = to_i64_index(off);
+						LLVMTypeRef  step_ty = is_bytes
+						                         ? LLVM().LLVMInt8TypeInContext(m_context.get())
+						                         : LowerType(*vec.type.element);
+						LLVMValueRef ptr = LLVM().LLVMBuildGEP2(
+							m_builder.get(),
+							step_ty,
+							SequencePointer(seq),
+							&idx,
+							1,
+							"vstore.ptr"
+						);
+						LLVMTypeRef  vec_ty = LowerType(vec.type);
+						LLVMValueRef val    = vec.value;
+						if (is_bytes && vec.type.IsIntegerVector()
+						    && vec.type.element->bit_width > 8 && m_target_data
+						    && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+						{
+							val = EmitIntrinsicCall(
+								"llvm.bswap." + VectorIntrinsicSuffix(vec.type),
+								vec_ty,
+								{vec_ty},
+								{val},
+								"vstore.bswap"
+							);
+						}
+						if (is_partial && expression.arguments.size() == 4)
+						{
+							Value        cnt  = EmitExpression(*expression.arguments[2]);
+							LLVMValueRef mask = EmitVecActiveLaneMask(
+								to_i64_index(cnt),
+								static_cast<unsigned>(vec.type.array_length)
+							);
+							LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+							LLVMTypeRef mask_ty = LLVM().LLVMVectorType(
+								LLVM().LLVMInt1TypeInContext(m_context.get()),
+								static_cast<unsigned>(vec.type.array_length)
+							);
+							const std::string iname =
+								"llvm.masked.store." + VectorIntrinsicSuffix(vec.type) + ".p0";
+							LLVMValueRef call = EmitIntrinsicCall(
+								iname,
+								LLVM().LLVMVoidTypeInContext(m_context.get()),
+								{vec_ty, ptr_ty, mask_ty},
+								{val, ptr, mask},
+								""
+							);
+							const unsigned align_kind =
+								LLVM().LLVMGetEnumAttributeKindForName("align", 5);
+							if (align_kind != 0)
+								LLVM().LLVMAddCallSiteAttribute(
+									call,
+									2,
+									LLVM().LLVMCreateEnumAttribute(m_context.get(), align_kind, 1)
+								);
+						}
+						else
+						{
+							LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), val, ptr);
+							LLVM().LLVMSetAlignment(st, 1);
+							if (is_stream)
+							{
+								const unsigned nt_kind = LLVM().LLVMGetMDKindIDInContext(
+									m_context.get(),
+									"nontemporal",
+									11
+								);
+								LLVMMetadataRef one_md = LLVM().LLVMValueAsMetadata(
+									LLVM().LLVMConstInt(
+										LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+										1,
+										false
+									)
+								);
+								LLVMMetadataRef node =
+									LLVM().LLVMMDNodeInContext2(m_context.get(), &one_md, 1);
+								LLVM().LLVMSetMetadata(
+									st,
+									nt_kind,
+									LLVM().LLVMMetadataAsValue(m_context.get(), node)
+								);
+							}
+						}
+						return result;
+					}
+					if ((name == "vadd_sat" || name == "vsub_sat" || name == "vmin"
+					     || name == "vmax")
+					    && expression.arguments.size() == 2)
+					{
+						Value       a      = EmitExpression(*expression.arguments[0]);
+						Value       b      = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef vec_ty = LowerType(type);
+						std::string base;
+						if (name == "vadd_sat")
+							base = type.is_signed ? "llvm.sadd.sat." : "llvm.uadd.sat.";
+						else if (name == "vsub_sat")
+							base = type.is_signed ? "llvm.ssub.sat." : "llvm.usub.sat.";
+						else if (name == "vmin")
+							base = type.IsFloatVector() ? "llvm.minnum."
+							     : type.is_signed       ? "llvm.smin."
+							                            : "llvm.umin.";
+						else
+							base = type.IsFloatVector() ? "llvm.maxnum."
+							     : type.is_signed       ? "llvm.smax."
+							                            : "llvm.umax.";
+						result.value = EmitIntrinsicCall(
+							base + VectorIntrinsicSuffix(type),
+							vec_ty,
+							{vec_ty, vec_ty},
+							{a.value, b.value},
+							name.c_str()
+						);
+						return result;
+					}
+					if (name == "vabs" && expression.arguments.size() == 1)
+					{
+						Value       a      = EmitExpression(*expression.arguments[0]);
+						LLVMTypeRef vec_ty = LowerType(type);
+						if (type.IsFloatVector())
+						{
+							result.value = EmitIntrinsicCall(
+								"llvm.fabs." + VectorIntrinsicSuffix(type),
+								vec_ty,
+								{vec_ty},
+								{a.value},
+								"vfabs"
+							);
+						}
+						else
+						{
+							LLVMTypeRef i1_ty = LLVM().LLVMInt1TypeInContext(m_context.get());
+							result.value      = EmitIntrinsicCall(
+                                "llvm.abs." + VectorIntrinsicSuffix(type),
+                                vec_ty,
+                                {vec_ty, i1_ty},
+                                {a.value, LLVM().LLVMConstInt(i1_ty, 0, false)},
+                                "vabs"
+                            );
+						}
+						return result;
+					}
+					if (name == "vabs_diff" && expression.arguments.size() == 2)
+					{
+						Value        a      = EmitExpression(*expression.arguments[0]);
+						Value        b      = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef  vec_ty = LowerType(type);
+						const std::string suf = VectorIntrinsicSuffix(type);
+						LLVMValueRef mx = EmitIntrinsicCall(
+							"llvm.umax." + suf,
+							vec_ty,
+							{vec_ty, vec_ty},
+							{a.value, b.value},
+							"vabd.max"
+						);
+						LLVMValueRef mn = EmitIntrinsicCall(
+							"llvm.umin." + suf,
+							vec_ty,
+							{vec_ty, vec_ty},
+							{a.value, b.value},
+							"vabd.min"
+						);
+						result.value = LLVM().LLVMBuildSub(m_builder.get(), mx, mn, "vabd");
+						return result;
+					}
+					if ((name == "vavg" || name == "vavg_round")
+					    && expression.arguments.size() == 2)
+					{
+						Value        a      = EmitExpression(*expression.arguments[0]);
+						Value        b      = EmitExpression(*expression.arguments[1]);
+						LLVMValueRef ones   = EmitVecSplat(
+                            LLVM().LLVMConstInt(LowerType(*type.element), 1, false),
+                            static_cast<unsigned>(type.array_length),
+                            "vavg.one"
+                        );
+						LLVMValueRef xr     = LLVM().LLVMBuildXor(m_builder.get(), a.value, b.value, "vavg.xor");
+						LLVMValueRef half_x = LLVM().LLVMBuildLShr(m_builder.get(), xr, ones, "vavg.shr");
+						if (name == "vavg")
+						{
+							LLVMValueRef an =
+								LLVM().LLVMBuildAnd(m_builder.get(), a.value, b.value, "vavg.and");
+							result.value = LLVM().LLVMBuildAdd(m_builder.get(), an, half_x, "vavg");
+						}
+						else
+						{
+							LLVMValueRef o =
+								LLVM().LLVMBuildOr(m_builder.get(), a.value, b.value, "vavg.or");
+							result.value =
+								LLVM().LLVMBuildSub(m_builder.get(), o, half_x, "vavg.rnd");
+						}
+						return result;
+					}
+					if (name == "vfma" && expression.arguments.size() == 3)
+					{
+						Value       a      = EmitExpression(*expression.arguments[0]);
+						Value       b      = EmitExpression(*expression.arguments[1]);
+						Value       c      = EmitExpression(*expression.arguments[2]);
+						LLVMTypeRef vec_ty = LowerType(type);
+						result.value       = EmitIntrinsicCall(
+                            "llvm.fma." + VectorIntrinsicSuffix(type),
+                            vec_ty,
+                            {vec_ty, vec_ty, vec_ty},
+                            {a.value, b.value, c.value},
+                            "vfma"
+                        );
+						return result;
+					}
+					if (name == "vcast" && expression.arguments.size() == 2)
+					{
+						Value       src    = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef dst_ty = LowerType(type);
+						if (src.type.IsIntegerVector() && type.IsIntegerVector())
+						{
+							const std::uint32_t sw = src.type.element->bit_width;
+							const std::uint32_t dw = type.element->bit_width;
+							if (dw == sw)
+								result.value = src.value;
+							else if (dw < sw)
+								result.value = LLVM().LLVMBuildTrunc(
+									m_builder.get(),
+									src.value,
+									dst_ty,
+									"vcast.trunc"
+								);
+							else if (src.type.is_signed)
+								result.value = LLVM().LLVMBuildSExt(
+									m_builder.get(),
+									src.value,
+									dst_ty,
+									"vcast.sext"
+								);
+							else
+								result.value = LLVM().LLVMBuildZExt(
+									m_builder.get(),
+									src.value,
+									dst_ty,
+									"vcast.zext"
+								);
+						}
+						else if (src.type.IsIntegerVector() && type.IsFloatVector())
+						{
+							result.value = src.type.is_signed
+							                 ? LLVM().LLVMBuildSIToFP(
+												   m_builder.get(),
+												   src.value,
+												   dst_ty,
+												   "vcast.sitofp"
+											   )
+							                 : LLVM().LLVMBuildUIToFP(
+												   m_builder.get(),
+												   src.value,
+												   dst_ty,
+												   "vcast.uitofp"
+											   );
+						}
+						else if (src.type.IsFloatVector() && type.IsIntegerVector())
+						{
+							result.value = type.is_signed
+							                 ? LLVM().LLVMBuildFPToSI(
+												   m_builder.get(),
+												   src.value,
+												   dst_ty,
+												   "vcast.fptosi"
+											   )
+							                 : LLVM().LLVMBuildFPToUI(
+												   m_builder.get(),
+												   src.value,
+												   dst_ty,
+												   "vcast.fptoui"
+											   );
+						}
+						else if (src.type.IsFloatVector() && type.IsFloatVector())
+						{
+							const std::uint32_t sw = src.type.element->bit_width;
+							const std::uint32_t dw = type.element->bit_width;
+							if (dw == sw)
+								result.value = src.value;
+							else if (dw > sw)
+								result.value = LLVM().LLVMBuildFPExt(
+									m_builder.get(),
+									src.value,
+									dst_ty,
+									"vcast.fpext"
+								);
+							else
+								result.value = LLVM().LLVMBuildFPTrunc(
+									m_builder.get(),
+									src.value,
+									dst_ty,
+									"vcast.fptrunc"
+								);
+						}
+						return result;
+					}
+					if ((name == "vwiden_lo" || name == "vwiden_hi")
+					    && expression.arguments.size() == 1)
+					{
+						Value       src  = EmitExpression(*expression.arguments[0]);
+						const unsigned half = static_cast<unsigned>(type.array_length);
+						const unsigned base = (name == "vwiden_hi") ? half : 0;
+						LLVMTypeRef    i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						std::vector<LLVMValueRef> idxs(half);
+						for (unsigned i = 0; i < half; ++i)
+							idxs[i] = LLVM().LLVMConstInt(i32_ty, base + i, false);
+						LLVMValueRef sub = LLVM().LLVMBuildShuffleVector(
+							m_builder.get(),
+							src.value,
+							LLVM().LLVMGetUndef(LowerType(src.type)),
+							LLVM().LLVMConstVector(idxs.data(), half),
+							"vwiden.half"
+						);
+						result.value = type.is_signed
+						                 ? LLVM().LLVMBuildSExt(
+											   m_builder.get(),
+											   sub,
+											   LowerType(type),
+											   "vwiden.sext"
+										   )
+						                 : LLVM().LLVMBuildZExt(
+											   m_builder.get(),
+											   sub,
+											   LowerType(type),
+											   "vwiden.zext"
+										   );
+						return result;
+					}
+					if ((name == "vnarrow_sat" || name == "vnarrow_trunc")
+					    && expression.arguments.size() == 2)
+					{
+						Value          lo   = EmitExpression(*expression.arguments[0]);
+						Value          hi   = EmitExpression(*expression.arguments[1]);
+						const unsigned half = static_cast<unsigned>(lo.type.array_length);
+						const unsigned full = half * 2;
+						LLVMTypeRef    i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						std::vector<LLVMValueRef> idxs(full);
+						for (unsigned i = 0; i < full; ++i)
+							idxs[i] = LLVM().LLVMConstInt(i32_ty, i, false);
+						LLVMValueRef wide = LLVM().LLVMBuildShuffleVector(
+							m_builder.get(),
+							lo.value,
+							hi.value,
+							LLVM().LLVMConstVector(idxs.data(), full),
+							"vnarrow.concat"
+						);
+						if (name == "vnarrow_sat")
+						{
+							LLVMTypeRef wide_ty   = LLVM().LLVMTypeOf(wide);
+							LLVMTypeRef src_el_ty = LowerType(*lo.type.element);
+							const Type  wide_vec_type =
+								Type::Vector(*lo.type.element, full);
+							const std::string wsuf = VectorIntrinsicSuffix(wide_vec_type);
+							const std::uint32_t dbits = type.element->bit_width;
+							if (type.is_signed)
+							{
+								const std::int64_t dmin = -(std::int64_t{1} << (dbits - 1));
+								const std::int64_t dmax = (std::int64_t{1} << (dbits - 1)) - 1;
+								LLVMValueRef vmin_v = EmitVecSplat(
+									LLVM().LLVMConstInt(src_el_ty, static_cast<std::uint64_t>(dmin), true),
+									full,
+									"vnarrow.min"
+								);
+								LLVMValueRef vmax_v = EmitVecSplat(
+									LLVM().LLVMConstInt(src_el_ty, static_cast<std::uint64_t>(dmax), true),
+									full,
+									"vnarrow.max"
+								);
+								wide = EmitIntrinsicCall(
+									"llvm.smax." + wsuf,
+									wide_ty,
+									{wide_ty, wide_ty},
+									{wide, vmin_v},
+									"vnarrow.cllo"
+								);
+								wide = EmitIntrinsicCall(
+									"llvm.smin." + wsuf,
+									wide_ty,
+									{wide_ty, wide_ty},
+									{wide, vmax_v},
+									"vnarrow.clhi"
+								);
+							}
+							else
+							{
+								const std::uint64_t dmax =
+									dbits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << dbits) - 1);
+								LLVMValueRef vmax_v = EmitVecSplat(
+									LLVM().LLVMConstInt(src_el_ty, dmax, false),
+									full,
+									"vnarrow.umax"
+								);
+								wide = EmitIntrinsicCall(
+									"llvm.umin." + wsuf,
+									wide_ty,
+									{wide_ty, wide_ty},
+									{wide, vmax_v},
+									"vnarrow.clhi"
+								);
+							}
+						}
+						result.value = LLVM().LLVMBuildTrunc(
+							m_builder.get(),
+							wide,
+							LowerType(type),
+							"vnarrow"
+						);
+						return result;
+					}
+					if (name == "vbitcast" && expression.arguments.size() == 2)
+					{
+						Value src    = EmitExpression(*expression.arguments[1]);
+						result.value = LLVM().LLVMBuildBitCast(
+							m_builder.get(),
+							src.value,
+							LowerType(type),
+							"vbitcast"
+						);
+						return result;
+					}
+					if (name == "vselect" && expression.arguments.size() == 3)
+					{
+						Value m      = EmitExpression(*expression.arguments[0]);
+						Value a      = EmitExpression(*expression.arguments[1]);
+						Value b      = EmitExpression(*expression.arguments[2]);
+						result.value = LLVM().LLVMBuildSelect(
+							m_builder.get(),
+							m.value,
+							a.value,
+							b.value,
+							"vselect"
+						);
+						return result;
+					}
+					if (name == "vmovemask" && expression.arguments.size() == 1)
+					{
+						Value        m     = EmitExpression(*expression.arguments[0]);
+						const unsigned lanes = static_cast<unsigned>(m.type.array_length);
+						LLVMTypeRef  im_ty = LLVM().LLVMIntTypeInContext(m_context.get(), lanes);
+						LLVMValueRef bits =
+							LLVM().LLVMBuildBitCast(m_builder.get(), m.value, im_ty, "vmask.bits");
+						if (m_target_data
+						    && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+						{
+							bits = EmitIntrinsicCall(
+								"llvm.bitreverse.i" + std::to_string(lanes),
+								im_ty,
+								{im_ty},
+								{bits},
+								"vmask.be"
+							);
+						}
+						LLVMTypeRef i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+						result.value = lanes == 64 ? bits
+						                           : LLVM().LLVMBuildZExt(
+														 m_builder.get(),
+														 bits,
+														 i64_ty,
+														 "vmovemask"
+													 );
+						return result;
+					}
+					if ((name == "vany" || name == "vall") && expression.arguments.size() == 1)
+					{
+						Value       m      = EmitExpression(*expression.arguments[0]);
+						LLVMTypeRef m_ty   = LowerType(m.type);
+						LLVMTypeRef i1_ty  = LLVM().LLVMInt1TypeInContext(m_context.get());
+						const std::string op = (name == "vany") ? "or" : "and";
+						result.value = EmitIntrinsicCall(
+							"llvm.vector.reduce." + op + "." + VectorIntrinsicSuffix(m.type),
+							i1_ty,
+							{m_ty},
+							{m.value},
+							name.c_str()
+						);
+						return result;
+					}
+					if (name == "vmask_first" && expression.arguments.size() == 2)
+					{
+						Value cnt    = EmitExpression(*expression.arguments[1]);
+						result.value = EmitVecActiveLaneMask(
+							to_i64_index(cnt),
+							static_cast<unsigned>(type.array_length)
+						);
+						return result;
+					}
+					if (name == "vmask_from_bits" && expression.arguments.size() == 2)
+					{
+						Value          bits  = EmitExpression(*expression.arguments[1]);
+						const unsigned lanes = static_cast<unsigned>(type.array_length);
+						LLVMTypeRef    im_ty = LLVM().LLVMIntTypeInContext(m_context.get(), lanes);
+						LLVMValueRef   v     = lanes == 64 ? bits.value
+						                                   : LLVM().LLVMBuildTrunc(
+																 m_builder.get(),
+																 bits.value,
+																 im_ty,
+																 "vmask.tr"
+															 );
+						if (m_target_data
+						    && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+							v = EmitIntrinsicCall(
+								"llvm.bitreverse.i" + std::to_string(lanes),
+								im_ty,
+								{im_ty},
+								{v},
+								"vmask.be"
+							);
+						result.value = LLVM().LLVMBuildBitCast(
+							m_builder.get(),
+							v,
+							LowerType(type),
+							"vmask.from_bits"
+						);
+						return result;
+					}
+					if (name == "vshuffle" && expression.arguments.size() >= 4)
+					{
+						Value                     a      = EmitExpression(*expression.arguments[0]);
+						Value                     b      = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef               i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						std::vector<LLVMValueRef> idxs;
+						idxs.reserve(expression.arguments.size() - 2);
+						for (std::size_t i = 2; i < expression.arguments.size(); ++i)
+						{
+							const ExpressionInfo* ii = m_semantics.Get(expression.arguments[i].get());
+							const std::uint64_t   k  = (ii && ii->interval.known) ? ii->interval.lower : 0;
+							idxs.push_back(LLVM().LLVMConstInt(i32_ty, k, false));
+						}
+						result.value = LLVM().LLVMBuildShuffleVector(
+							m_builder.get(),
+							a.value,
+							b.value,
+							LLVM().LLVMConstVector(idxs.data(), static_cast<unsigned>(idxs.size())),
+							"vshuffle"
+						);
+						return result;
+					}
+					if (name == "vpshufb" && expression.arguments.size() == 2)
+					{
+						Value          tbl   = EmitExpression(*expression.arguments[0]);
+						Value          idx   = EmitExpression(*expression.arguments[1]);
+						const unsigned lanes = static_cast<unsigned>(type.array_length);
+						LLVMTypeRef    v_ty  = LowerType(type);
+						if (IsX86Target() && lanes == 16 && HasTargetFeature("ssse3"))
+						{
+							result.value = EmitIntrinsicCall(
+								"llvm.x86.ssse3.pshuf.b.128",
+								v_ty,
+								{v_ty, v_ty},
+								{tbl.value, idx.value},
+								"pshufb"
+							);
+							return result;
+						}
+						if (IsX86Target() && lanes == 32 && HasTargetFeature("avx2"))
+						{
+							result.value = EmitIntrinsicCall(
+								"llvm.x86.avx2.pshuf.b",
+								v_ty,
+								{v_ty, v_ty},
+								{tbl.value, idx.value},
+								"vpshufb"
+							);
+							return result;
+						}
+						if (IsX86Target() && lanes == 64 && HasTargetFeature("avx512bw"))
+						{
+							result.value = EmitIntrinsicCall(
+								"llvm.x86.avx512.pshuf.b.512",
+								v_ty,
+								{v_ty, v_ty},
+								{tbl.value, idx.value},
+								"vpshufb512"
+							);
+							return result;
+						}
+						if (IsAArch64Target())
+						{
+							LLVMTypeRef i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+							LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+							LLVMTypeRef v16    = LLVM().LLVMVectorType(i8_ty, 16);
+							auto emit_neon_block = [&](LLVMValueRef t16, LLVMValueRef i16)
+							{
+								LLVMValueRef hi_bit = LLVM().LLVMBuildICmp(
+									m_builder.get(),
+									LLVMIntSLT,
+									i16,
+									LLVM().LLVMConstNull(v16),
+									"tbl.hib"
+								);
+								LLVMValueRef low4 = LLVM().LLVMBuildAnd(
+									m_builder.get(),
+									i16,
+									EmitVecSplat(LLVM().LLVMConstInt(i8_ty, 15, false), 16, "m15"),
+									"tbl.low4"
+								);
+								LLVMValueRef adj = LLVM().LLVMBuildSelect(
+									m_builder.get(),
+									hi_bit,
+									EmitVecSplat(LLVM().LLVMConstInt(i8_ty, 128, false), 16, "m128"),
+									low4,
+									"tbl.idx"
+								);
+								return EmitIntrinsicCall(
+									"llvm.aarch64.neon.tbl1.v16i8",
+									v16,
+									{v16, v16},
+									{t16, adj},
+									"vtbl1"
+								);
+							};
+							if (lanes == 16)
+							{
+								result.value = emit_neon_block(tbl.value, idx.value);
+								return result;
+							}
+							const unsigned blocks = lanes / 16;
+							LLVMValueRef   out_v  = LLVM().LLVMGetUndef(v_ty);
+							for (unsigned b = 0; b < blocks; ++b)
+							{
+								std::vector<LLVMValueRef> sub_m(16);
+								for (unsigned j = 0; j < 16; ++j)
+									sub_m[j] = LLVM().LLVMConstInt(i32_ty, b * 16 + j, false);
+								LLVMValueRef m16 = LLVM().LLVMConstVector(sub_m.data(), 16);
+								LLVMValueRef t16 = LLVM().LLVMBuildShuffleVector(
+									m_builder.get(),
+									tbl.value,
+									LLVM().LLVMGetUndef(v_ty),
+									m16,
+									"tbl.t16"
+								);
+								LLVMValueRef i16 = LLVM().LLVMBuildShuffleVector(
+									m_builder.get(),
+									idx.value,
+									LLVM().LLVMGetUndef(v_ty),
+									m16,
+									"tbl.i16"
+								);
+								LLVMValueRef r16 = emit_neon_block(t16, i16);
+								for (unsigned j = 0; j < 16; ++j)
+								{
+									LLVMValueRef lane = LLVM().LLVMBuildExtractElement(
+										m_builder.get(),
+										r16,
+										LLVM().LLVMConstInt(i32_ty, j, false),
+										"tbl.e"
+									);
+									out_v = LLVM().LLVMBuildInsertElement(
+										m_builder.get(),
+										out_v,
+										lane,
+										LLVM().LLVMConstInt(i32_ty, b * 16 + j, false),
+										"tbl.ins"
+									);
+								}
+							}
+							result.value = out_v;
+							return result;
+						}
+						// Portable constant-time 16-byte in-lane fallback (works on baseline x86-64).
+						LLVMTypeRef  i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+						LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						LLVMValueRef zero_v = LLVM().LLVMConstNull(v_ty);
+						LLVMValueRef m15    = EmitVecSplat(
+                            LLVM().LLVMConstInt(i8_ty, 15, false),
+                            lanes,
+                            "pshuf.m15"
+                        );
+						LLVMValueRef idx4 = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							idx.value,
+							m15,
+							"pshuf.low4"
+						);
+						LLVMValueRef acc = zero_v;
+						for (unsigned k = 0; k < 16; ++k)
+						{
+							std::vector<LLVMValueRef> sh(lanes);
+							for (unsigned j = 0; j < lanes; ++j)
+								sh[j] = LLVM().LLVMConstInt(i32_ty, (j & ~15u) + k, false);
+							LLVMValueRef broadcast_k = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								tbl.value,
+								LLVM().LLVMGetUndef(v_ty),
+								LLVM().LLVMConstVector(sh.data(), lanes),
+								"pshuf.bk"
+							);
+							LLVMValueRef kv = EmitVecSplat(
+								LLVM().LLVMConstInt(i8_ty, k, false),
+								lanes,
+								"pshuf.kv"
+							);
+							LLVMValueRef eq = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntEQ,
+								idx4,
+								kv,
+								"pshuf.eq"
+							);
+							acc = LLVM().LLVMBuildSelect(
+								m_builder.get(),
+								eq,
+								broadcast_k,
+								acc,
+								"pshuf.sel"
+							);
+						}
+						LLVMValueRef neg = LLVM().LLVMBuildICmp(
+							m_builder.get(),
+							LLVMIntSLT,
+							idx.value,
+							zero_v,
+							"pshuf.neg"
+						);
+						result.value =
+							LLVM().LLVMBuildSelect(m_builder.get(), neg, zero_v, acc, "vpshufb.sw");
+						return result;
+					}
+					if ((name == "vzip_lo" || name == "vzip_hi" || name == "vunzip_lo"
+					     || name == "vunzip_hi")
+					    && expression.arguments.size() == 2)
+					{
+						Value                     a      = EmitExpression(*expression.arguments[0]);
+						Value                     b      = EmitExpression(*expression.arguments[1]);
+						const unsigned            lanes  = static_cast<unsigned>(type.array_length);
+						const unsigned            half   = lanes / 2;
+						LLVMTypeRef               i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						std::vector<LLVMValueRef> idxs(lanes);
+						if (name == "vzip_lo")
+						{
+							for (unsigned i = 0; i < half; ++i)
+							{
+								idxs[2 * i]     = LLVM().LLVMConstInt(i32_ty, i, false);
+								idxs[2 * i + 1] = LLVM().LLVMConstInt(i32_ty, lanes + i, false);
+							}
+						}
+						else if (name == "vzip_hi")
+						{
+							for (unsigned i = 0; i < half; ++i)
+							{
+								idxs[2 * i]     = LLVM().LLVMConstInt(i32_ty, half + i, false);
+								idxs[2 * i + 1] = LLVM().LLVMConstInt(i32_ty, lanes + half + i, false);
+							}
+						}
+						else if (name == "vunzip_lo")
+						{
+							for (unsigned i = 0; i < lanes; ++i)
+								idxs[i] = LLVM().LLVMConstInt(i32_ty, 2 * i, false);
+						}
+						else
+						{
+							for (unsigned i = 0; i < lanes; ++i)
+								idxs[i] = LLVM().LLVMConstInt(i32_ty, 2 * i + 1, false);
+						}
+						result.value = LLVM().LLVMBuildShuffleVector(
+							m_builder.get(),
+							a.value,
+							b.value,
+							LLVM().LLVMConstVector(idxs.data(), lanes),
+							name.c_str()
+						);
+						return result;
+					}
+					if ((name == "vshift_lanes_left" || name == "vshift_lanes_right")
+					    && expression.arguments.size() == 2)
+					{
+						Value                 v  = EmitExpression(*expression.arguments[0]);
+						const ExpressionInfo* ki = m_semantics.Get(expression.arguments[1].get());
+						const unsigned        k =
+							static_cast<unsigned>((ki && ki->interval.known) ? ki->interval.lower : 0);
+						const unsigned            lanes  = static_cast<unsigned>(type.array_length);
+						LLVMTypeRef               i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						LLVMValueRef              zero_v = LLVM().LLVMConstNull(LowerType(type));
+						std::vector<LLVMValueRef> idxs(lanes);
+						if (name == "vshift_lanes_left")
+						{
+							// Shift lanes toward higher indices (lane 0..k-1 become 0, lane i gets old i-k).
+							for (unsigned i = 0; i < lanes; ++i)
+								idxs[i] = LLVM().LLVMConstInt(
+									i32_ty,
+									i < k ? lanes : (i - k),
+									false
+								);
+						}
+						else
+						{
+							// Shift lanes toward lower indices (lane i gets old i+k, top k become 0).
+							for (unsigned i = 0; i < lanes; ++i)
+								idxs[i] = LLVM().LLVMConstInt(
+									i32_ty,
+									i + k >= lanes ? lanes : (i + k),
+									false
+								);
+						}
+						result.value = LLVM().LLVMBuildShuffleVector(
+							m_builder.get(),
+							v.value,
+							zero_v,
+							LLVM().LLVMConstVector(idxs.data(), lanes),
+							name.c_str()
+						);
+						return result;
+					}
+					if ((name == "vhsum" || name == "vhsum_wide" || name == "vhmin"
+					     || name == "vhmax")
+					    && expression.arguments.size() == 1)
+					{
+						Value src = EmitExpression(*expression.arguments[0]);
+						if (name == "vhsum_wide")
+						{
+							const unsigned lanes  = static_cast<unsigned>(src.type.array_length);
+							LLVMTypeRef    i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+							LLVMTypeRef    v64_ty = LLVM().LLVMVectorType(i64_ty, lanes);
+							LLVMValueRef   wide   = src.type.element->bit_width == 64
+							                          ? src.value
+							                          : (src.type.is_signed
+							                                 ? LLVM().LLVMBuildSExt(
+																   m_builder.get(),
+																   src.value,
+																   v64_ty,
+																   "vhsum.sext"
+															   )
+							                                 : LLVM().LLVMBuildZExt(
+																   m_builder.get(),
+																   src.value,
+																   v64_ty,
+																   "vhsum.zext"
+															   ));
+							result.value = EmitIntrinsicCall(
+								"llvm.vector.reduce.add.v" + std::to_string(lanes) + "i64",
+								i64_ty,
+								{v64_ty},
+								{wide},
+								"vhsum.wide"
+							);
+							return result;
+						}
+						LLVMTypeRef       vec_ty = LowerType(src.type);
+						LLVMTypeRef       el_ty  = LowerType(type);
+						const std::string suf    = VectorIntrinsicSuffix(src.type);
+						if (name == "vhsum")
+						{
+							if (src.type.IsFloatVector())
+								result.value = EmitIntrinsicCall(
+									"llvm.vector.reduce.fadd." + suf,
+									el_ty,
+									{el_ty, vec_ty},
+									{LLVM().LLVMConstNull(el_ty), src.value},
+									"vhsum.f"
+								);
+							else
+								result.value = EmitIntrinsicCall(
+									"llvm.vector.reduce.add." + suf,
+									el_ty,
+									{vec_ty},
+									{src.value},
+									"vhsum"
+								);
+						}
+						else if (name == "vhmin")
+						{
+							const std::string op = src.type.IsFloatVector() ? "fmin"
+							                     : src.type.is_signed       ? "smin"
+							                                                : "umin";
+							result.value = EmitIntrinsicCall(
+								"llvm.vector.reduce." + op + "." + suf,
+								el_ty,
+								{vec_ty},
+								{src.value},
+								"vhmin"
+							);
+						}
+						else
+						{
+							const std::string op = src.type.IsFloatVector() ? "fmax"
+							                     : src.type.is_signed       ? "smax"
+							                                                : "umax";
+							result.value = EmitIntrinsicCall(
+								"llvm.vector.reduce." + op + "." + suf,
+								el_ty,
+								{vec_ty},
+								{src.value},
+								"vhmax"
+							);
+						}
+						return result;
+					}
+					if (name == "vsad" && expression.arguments.size() == 2)
+					{
+						Value          a      = EmitExpression(*expression.arguments[0]);
+						Value          b      = EmitExpression(*expression.arguments[1]);
+						const unsigned lanes  = static_cast<unsigned>(a.type.array_length);
+						LLVMTypeRef    v_ty   = LowerType(a.type);
+						LLVMTypeRef    i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+						if (IsX86Target() && lanes == 16)
+						{
+							LLVMTypeRef  v2i64 = LLVM().LLVMVectorType(i64_ty, 2);
+							LLVMValueRef p = EmitIntrinsicCall(
+								"llvm.x86.sse2.psad.bw",
+								v2i64,
+								{v_ty, v_ty},
+								{a.value, b.value},
+								"psad16"
+							);
+							result.value = EmitIntrinsicCall(
+								"llvm.vector.reduce.add.v2i64",
+								i64_ty,
+								{v2i64},
+								{p},
+								"vsad"
+							);
+							return result;
+						}
+						if (IsX86Target() && lanes == 32 && HasTargetFeature("avx2"))
+						{
+							LLVMTypeRef  v4i64 = LLVM().LLVMVectorType(i64_ty, 4);
+							LLVMValueRef p = EmitIntrinsicCall(
+								"llvm.x86.avx2.psad.bw",
+								v4i64,
+								{v_ty, v_ty},
+								{a.value, b.value},
+								"psad32"
+							);
+							result.value = EmitIntrinsicCall(
+								"llvm.vector.reduce.add.v4i64",
+								i64_ty,
+								{v4i64},
+								{p},
+								"vsad"
+							);
+							return result;
+						}
+						if (IsX86Target() && lanes == 64 && HasTargetFeature("avx512bw"))
+						{
+							LLVMTypeRef  v8i64 = LLVM().LLVMVectorType(i64_ty, 8);
+							LLVMValueRef p = EmitIntrinsicCall(
+								"llvm.x86.avx512.psad.bw.512",
+								v8i64,
+								{v_ty, v_ty},
+								{a.value, b.value},
+								"psad64"
+							);
+							result.value = EmitIntrinsicCall(
+								"llvm.vector.reduce.add.v8i64",
+								i64_ty,
+								{v8i64},
+								{p},
+								"vsad"
+							);
+							return result;
+						}
+						// Portable / AArch64 NEON path: zext(umax(a, b) - umin(a, b)) + reduce.add
+						const std::string suf = VectorIntrinsicSuffix(a.type);
+						LLVMValueRef      mx =
+							EmitIntrinsicCall("llvm.umax." + suf, v_ty, {v_ty, v_ty}, {a.value, b.value}, "sad.mx");
+						LLVMValueRef mn =
+							EmitIntrinsicCall("llvm.umin." + suf, v_ty, {v_ty, v_ty}, {a.value, b.value}, "sad.mn");
+						LLVMValueRef diff   = LLVM().LLVMBuildSub(m_builder.get(), mx, mn, "sad.d");
+						LLVMTypeRef  v32_ty = LLVM().LLVMVectorType(
+                            LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+                            lanes
+                        );
+						LLVMValueRef ext = LLVM().LLVMBuildZExt(m_builder.get(), diff, v32_ty, "sad.z");
+						LLVMValueRef s32 = EmitIntrinsicCall(
+							"llvm.vector.reduce.add.v" + std::to_string(lanes) + "i32",
+							LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+							{v32_ty},
+							{ext},
+							"sad.sum"
+						);
+						result.value = LLVM().LLVMBuildZExt(m_builder.get(), s32, i64_ty, "vsad");
+						return result;
+					}
+					if ((name == "vdot_i16" || name == "vdot_u8_i8" || name == "vdot_u8_u8")
+					    && expression.arguments.size() == 2)
+					{
+						Value          a      = EmitExpression(*expression.arguments[0]);
+						Value          b      = EmitExpression(*expression.arguments[1]);
+						const unsigned lanes  = static_cast<unsigned>(a.type.array_length);
+						LLVMTypeRef    i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						if (name == "vdot_i16")
+						{
+							if (IsX86Target() && lanes == 8)
+							{
+								result.value = EmitIntrinsicCall(
+									"llvm.x86.sse2.pmadd.wd",
+									LowerType(type),
+									{LowerType(a.type), LowerType(b.type)},
+									{a.value, b.value},
+									"pmaddwd"
+								);
+								return result;
+							}
+							if (IsX86Target() && lanes == 16 && HasTargetFeature("avx2"))
+							{
+								result.value = EmitIntrinsicCall(
+									"llvm.x86.avx2.pmadd.wd",
+									LowerType(type),
+									{LowerType(a.type), LowerType(b.type)},
+									{a.value, b.value},
+									"vpmaddwd"
+								);
+								return result;
+							}
+							const unsigned out_l = lanes / 2;
+							LLVMTypeRef    v32_n = LLVM().LLVMVectorType(i32_ty, lanes);
+							LLVMValueRef   ae    = LLVM().LLVMBuildSExt(m_builder.get(), a.value, v32_n, "dot.a");
+							LLVMValueRef   be    = LLVM().LLVMBuildSExt(m_builder.get(), b.value, v32_n, "dot.b");
+							LLVMValueRef   prod  = LLVM().LLVMBuildMul(m_builder.get(), ae, be, "dot.p");
+							std::vector<LLVMValueRef> ev(out_l), od(out_l);
+							for (unsigned i = 0; i < out_l; ++i)
+							{
+								ev[i] = LLVM().LLVMConstInt(i32_ty, 2 * i, false);
+								od[i] = LLVM().LLVMConstInt(i32_ty, 2 * i + 1, false);
+							}
+							LLVMValueRef p0 = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMGetUndef(v32_n),
+								LLVM().LLVMConstVector(ev.data(), out_l),
+								"dot.e"
+							);
+							LLVMValueRef p1 = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMGetUndef(v32_n),
+								LLVM().LLVMConstVector(od.data(), out_l),
+								"dot.o"
+							);
+							result.value = LLVM().LLVMBuildAdd(m_builder.get(), p0, p1, "vdot.i16");
+							return result;
+						}
+						if (name == "vdot_u8_i8")
+						{
+							if (IsX86Target() && lanes == 16 && HasTargetFeature("ssse3"))
+							{
+								result.value = EmitIntrinsicCall(
+									"llvm.x86.ssse3.pmadd.ub.sw.128",
+									LowerType(type),
+									{LowerType(a.type), LowerType(b.type)},
+									{a.value, b.value},
+									"pmaddubsw"
+								);
+								return result;
+							}
+							if (IsX86Target() && lanes == 32 && HasTargetFeature("avx2"))
+							{
+								result.value = EmitIntrinsicCall(
+									"llvm.x86.avx2.pmadd.ub.sw",
+									LowerType(type),
+									{LowerType(a.type), LowerType(b.type)},
+									{a.value, b.value},
+									"vpmaddubsw"
+								);
+								return result;
+							}
+							const unsigned out_l  = lanes / 2;
+							LLVMTypeRef    i16_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 16);
+							LLVMTypeRef    v16_n  = LLVM().LLVMVectorType(i16_ty, lanes);
+							LLVMValueRef   ae     = LLVM().LLVMBuildZExt(m_builder.get(), a.value, v16_n, "dot.a");
+							LLVMValueRef   be     = LLVM().LLVMBuildSExt(m_builder.get(), b.value, v16_n, "dot.b");
+							LLVMValueRef   prod   = LLVM().LLVMBuildMul(m_builder.get(), ae, be, "dot.p");
+							std::vector<LLVMValueRef> ev(out_l), od(out_l);
+							for (unsigned i = 0; i < out_l; ++i)
+							{
+								ev[i] = LLVM().LLVMConstInt(i32_ty, 2 * i, false);
+								od[i] = LLVM().LLVMConstInt(i32_ty, 2 * i + 1, false);
+							}
+							LLVMValueRef p0 = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMGetUndef(v16_n),
+								LLVM().LLVMConstVector(ev.data(), out_l),
+								"dot.e"
+							);
+							LLVMValueRef p1 = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMGetUndef(v16_n),
+								LLVM().LLVMConstVector(od.data(), out_l),
+								"dot.o"
+							);
+							LLVMTypeRef out_ty = LowerType(type);
+							result.value       = EmitIntrinsicCall(
+                                "llvm.sadd.sat." + VectorIntrinsicSuffix(type),
+                                out_ty,
+                                {out_ty, out_ty},
+                                {p0, p1},
+                                "vdot.u8i8"
+                            );
+							return result;
+						}
+						// vdot_u8_u8: 4-way unsigned byte dot product -> u32x(N/4)
+						const unsigned out_l = lanes / 4;
+						LLVMTypeRef    v32_n = LLVM().LLVMVectorType(i32_ty, lanes);
+						LLVMValueRef   ae    = LLVM().LLVMBuildZExt(m_builder.get(), a.value, v32_n, "udot.a");
+						LLVMValueRef   be    = LLVM().LLVMBuildZExt(m_builder.get(), b.value, v32_n, "udot.b");
+						LLVMValueRef   prod  = LLVM().LLVMBuildMul(m_builder.get(), ae, be, "udot.p");
+						auto           pick  = [&](unsigned phase)
+						{
+							std::vector<LLVMValueRef> m(out_l);
+							for (unsigned i = 0; i < out_l; ++i)
+								m[i] = LLVM().LLVMConstInt(i32_ty, 4 * i + phase, false);
+							return LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								prod,
+								LLVM().LLVMGetUndef(v32_n),
+								LLVM().LLVMConstVector(m.data(), out_l),
+								"udot.lane"
+							);
+						};
+						LLVMValueRef s01 = LLVM().LLVMBuildAdd(m_builder.get(), pick(0), pick(1), "udot.01");
+						LLVMValueRef s23 = LLVM().LLVMBuildAdd(m_builder.get(), pick(2), pick(3), "udot.23");
+						result.value     = LLVM().LLVMBuildAdd(m_builder.get(), s01, s23, "vdot.u8u8");
+						return result;
+					}
 					Value source = EmitExpression(*expression.arguments.front());
 					if (name == "ctz32" || name == "ctz64")
 					{
@@ -4411,28 +7310,44 @@ namespace Rhenium
 							emit_bit_count("ctlz", source.value, name == "clz64" ? 64 : 32);
 						return result;
 					}
-					if (name == "bswap32" || name == "bswap64")
+					if (name == "popcnt32" || name == "popcnt64")
 					{
-						result.value = emit_bswap(source.value, name == "bswap64" ? 64 : 32);
+						const std::uint32_t bits = (name == "popcnt64") ? 64 : 32;
+						LLVMTypeRef         ity  = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						LLVMValueRef        cnt  = EmitIntrinsicCall(
+                            "llvm.ctpop.i" + std::to_string(bits),
+                            ity,
+                            {ity},
+                            {source.value},
+                            "popcnt"
+                        );
+						result.value = bits == 64
+						                 ? LLVM().LLVMBuildTrunc(
+											   m_builder.get(),
+											   cnt,
+											   LLVM().LLVMIntTypeInContext(m_context.get(), 32),
+											   "popcnt.u32"
+										   )
+						                 : cnt;
 						return result;
 					}
-					if (name == "bitreverse32")
+					if (name == "bswap16" || name == "bswap32" || name == "bswap64")
 					{
-						LLVMTypeRef  i32ty   = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
-						LLVMTypeRef  ptys[1] = {i32ty};
-						LLVMTypeRef  fty     = LLVM().LLVMFunctionType(i32ty, ptys, 1, 0);
-						LLVMValueRef fn =
-							LLVM().LLVMGetNamedFunction(m_module.get(), "llvm.bitreverse.i32");
-						if (!fn)
-							fn = LLVM().LLVMAddFunction(m_module.get(), "llvm.bitreverse.i32", fty);
-						LLVMValueRef args[1] = {source.value};
-						result.value         = LLVM().LLVMBuildCall2(
-                            m_builder.get(),
-                            fty,
-                            fn,
-                            args,
-                            1,
-                            "bitrev32"
+						const std::uint32_t bits =
+							name == "bswap64" ? 64 : (name == "bswap32" ? 32 : 16);
+						result.value = emit_bswap(source.value, bits);
+						return result;
+					}
+					if (name == "bitreverse32" || name == "bitreverse64")
+					{
+						const std::uint32_t bits = (name == "bitreverse64") ? 64 : 32;
+						LLVMTypeRef         ity  = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						result.value             = EmitIntrinsicCall(
+                            "llvm.bitreverse.i" + std::to_string(bits),
+                            ity,
+                            {ity},
+                            {source.value},
+                            name.c_str()
                         );
 						return result;
 					}
@@ -4484,6 +7399,41 @@ namespace Rhenium
 					if (name == "raw_ptr")
 					{
 						result.value = SequencePointer(source);
+						return result;
+					}
+					if (type.IsVector() || type.IsVectorMask())
+					{
+						LLVMTypeRef  vec_ty = LowerType(type);
+						LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						const Type   lane_type =
+							type.IsVectorMask() ? Type::Bool() : *type.element;
+						LLVMValueRef lane = MaterializeValue(
+							source,
+							lane_type,
+							expression.arguments[0]->span
+						);
+						LLVMValueRef v0 = LLVM().LLVMBuildInsertElement(
+							m_builder.get(),
+							LLVM().LLVMGetUndef(vec_ty),
+							lane,
+							LLVM().LLVMConstInt(i32_ty, 0, false),
+							"vec.splat.ins"
+						);
+						std::vector<LLVMValueRef> zeros(
+							static_cast<std::size_t>(type.array_length),
+							LLVM().LLVMConstInt(i32_ty, 0, false)
+						);
+						LLVMValueRef mask = LLVM().LLVMConstVector(
+							zeros.data(),
+							static_cast<unsigned>(zeros.size())
+						);
+						result.value = LLVM().LLVMBuildShuffleVector(
+							m_builder.get(),
+							v0,
+							LLVM().LLVMGetUndef(vec_ty),
+							mask,
+							"vec.splat"
+						);
 						return result;
 					}
 					if (!type.IsConcreteFloat() && !type.IsConcreteInteger()
@@ -5098,6 +8048,8 @@ namespace Rhenium
 			TargetMachinePtr                                   m_target_machine;
 			TargetDataPtr                                      m_target_data;
 			std::string                                        m_triple;
+			std::string                                        m_resolved_cpu;
+			std::string                                        m_resolved_features;
 			std::vector<Diagnostic>                            m_diagnostics;
 			std::unordered_map<std::string, LLVMValueRef>      m_globals;
 			std::unordered_map<std::string, LLVMValueRef>      m_global_initializers;

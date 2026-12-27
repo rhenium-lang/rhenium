@@ -32,6 +32,7 @@ conversion rather than repeating surrounding integer context.
 | `gregorian_to_julian_day.rhn` | a contract-validated proleptic Gregorian date, widened calendar arithmetic, and no proof-only control flow | 0 |
 | `floating_point.rhn` | all four IEEE widths, exact-width literals, arithmetic, NaN/infinity comparison, and explicit integer conversion | 0 |
 | `tlv_packet.rhn` | zero-copy TLV parser using `struct` invariants, tagged `union` payload `match`, half-open sub-slices, `defer`, and linear `consume` session handles | 0 |
+| `chacha20_poly1305.rhn` | constant-time RFC 8439 ChaCha20-Poly1305 AEAD using `secret` types, `secret u32x4`/`u32x8`/`u32x16` SIMD, `target_feature("avx512f")`/`target_feature("avx2")` + `cpu_has` dispatch, radix-2^64 Poly1305 (`mul_wide_u64`, `addc_u64`, branchless `ct_select`), and explicit `declassify` | 0 |
 
 `foreign_exports.rhn` is a library rather than an executable. It demonstrates
 explicit C and C++ exports, a flattened slice parameter, a C++ enum, and module

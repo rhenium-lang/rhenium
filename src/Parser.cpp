@@ -239,15 +239,16 @@ namespace Rhenium
 			Advance();
 			return nullptr;
 		}
-		ExportLinkage export_linkage = ExportLinkage::None;
-		bool          is_pub         = false;
-		bool          is_must_use    = false;
-		bool          is_inline      = false;
-		bool          is_extern      = false;
-		bool          is_unsafe      = false;
-		bool          is_spec        = false;
-		bool          is_lemma       = false;
-		bool          consumed_modifier;
+		ExportLinkage            export_linkage = ExportLinkage::None;
+		bool                     is_pub         = false;
+		bool                     is_must_use    = false;
+		bool                     is_inline      = false;
+		bool                     is_extern      = false;
+		bool                     is_unsafe      = false;
+		bool                     is_spec        = false;
+		bool                     is_lemma       = false;
+		std::vector<std::string> target_features;
+		bool                     consumed_modifier;
 		do
 		{
 			consumed_modifier = false;
@@ -305,6 +306,45 @@ namespace Rhenium
 				is_lemma          = true;
 				consumed_modifier = true;
 			}
+			else if (Match(TokenKind::KwTargetFeature))
+			{
+				const Token kw = Previous();
+				Expect(TokenKind::LeftParen, "expected `(` after `target_feature`");
+				std::optional<Token> spec = Expect(
+					TokenKind::String,
+					"expected a string literal feature list inside `target_feature(...)`"
+				);
+				Expect(TokenKind::RightParen, "expected `)` after `target_feature(...)`");
+				if (spec)
+				{
+					const DecodedByteLiteral decoded = DecodeByteLiteral(spec->text);
+					std::string              text(decoded.bytes.begin(), decoded.bytes.end());
+					std::size_t              pos   = 0;
+					bool                     added = false;
+					while (pos <= text.size())
+					{
+						const std::size_t comma = text.find(',', pos);
+						const std::size_t end   = comma == std::string::npos ? text.size() : comma;
+						std::size_t       lo    = pos;
+						std::size_t       hi    = end;
+						while (lo < hi && (text[lo] == ' ' || text[lo] == '\t'))
+							++lo;
+						while (hi > lo && (text[hi - 1] == ' ' || text[hi - 1] == '\t'))
+							--hi;
+						if (hi > lo)
+						{
+							target_features.push_back(text.substr(lo, hi - lo));
+							added = true;
+						}
+						if (comma == std::string::npos)
+							break;
+						pos = comma + 1;
+					}
+					if (!added)
+						Error(kw, "`target_feature(...)` requires at least one feature name");
+				}
+				consumed_modifier = true;
+			}
 		}
 		while (consumed_modifier);
 
@@ -315,8 +355,13 @@ namespace Rhenium
 				Error(Previous(), "a declaration cannot be both `spec` and `lemma`");
 			if (is_must_use)
 				Error(Previous(), "`must_use` cannot be applied to a `lemma`");
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe)
-				Error(Previous(), "`lemma` cannot be combined with `export`, `inline`, `extern`, or `unsafe`");
+			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
+			    || !target_features.empty())
+				Error(
+					Previous(),
+					"`lemma` cannot be combined with `export`, `inline`, `extern`, `unsafe`, or "
+					"`target_feature`"
+				);
 			std::optional<Token> name =
 				Expect(TokenKind::Identifier, "expected lemma name after `lemma`");
 			if (!name)
@@ -331,6 +376,7 @@ namespace Rhenium
 				false,
 				false,
 				true,
+				{},
 				lemma_begin,
 				std::move(void_type),
 				*name
@@ -340,7 +386,7 @@ namespace Rhenium
 		if (Match(TokenKind::KwEnum))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec)
+			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to an enum");
 			return ParseEnumDeclaration(is_pub, is_must_use);
 		}
@@ -348,7 +394,7 @@ namespace Rhenium
 		{
 			const SourceSpan consume_begin = Previous().span;
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec)
+			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a struct");
 			if (!Match(TokenKind::KwStruct))
 			{
@@ -359,30 +405,39 @@ namespace Rhenium
 		}
 		if (Match(TokenKind::KwStruct))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_unsafe || is_spec)
+			if (export_linkage != ExportLinkage::None || is_inline || is_unsafe || is_spec
+			    || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a struct");
 			return ParseStructDeclaration(false, is_extern, is_pub, is_must_use, Previous().span);
 		}
 		if (Match(TokenKind::KwUnion))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec)
+			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a union");
 			return ParseUnionDeclaration(is_pub, is_must_use);
 		}
 		if (Match(TokenKind::KwType))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec)
+			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a `type` declaration");
 			return ParseTypeAliasDeclaration(is_pub, is_must_use, Previous().span);
 		}
 
-		const SourceSpan begin         = Current().span;
-		const bool       leading_const = Match(TokenKind::KwConst);
+		const SourceSpan begin          = Current().span;
+		bool             leading_const  = false;
+		bool             leading_secret = false;
+		while (Check(TokenKind::KwConst) || Check(TokenKind::KwSecret))
+		{
+			if (Match(TokenKind::KwConst))
+				leading_const = true;
+			else if (Match(TokenKind::KwSecret))
+				leading_secret = true;
+		}
 		if (Check(TokenKind::Identifier))
 		{
-			TypeSyntax           type = ParseType();
+			TypeSyntax           type = ParseType(false, nullptr, leading_secret);
 			std::optional<Token> name =
 				Expect(TokenKind::Identifier, "expected declaration name after type");
 			if (!name)
@@ -394,8 +449,12 @@ namespace Rhenium
 					ApplyLeadingConst(type);
 				if (is_spec
 				    && (export_linkage != ExportLinkage::None || is_inline || is_extern
-				        || is_unsafe))
-					Error(*name, "`spec` cannot be combined with `export`, `inline`, `extern`, or `unsafe`");
+				        || is_unsafe || !target_features.empty()))
+					Error(
+						*name,
+						"`spec` cannot be combined with `export`, `inline`, `extern`, `unsafe`, or "
+						"`target_feature`"
+					);
 				return ParseFunctionDeclaration(
 					export_linkage,
 					is_pub,
@@ -405,6 +464,7 @@ namespace Rhenium
 					is_unsafe,
 					is_spec,
 					false,
+					std::move(target_features),
 					begin,
 					std::move(type),
 					*name
@@ -414,7 +474,7 @@ namespace Rhenium
 			if (leading_const)
 			{
 				if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-				    || is_spec || is_must_use)
+				    || is_spec || is_must_use || !target_features.empty())
 					Error(*name, "function modifiers cannot be applied to a global constant");
 				return ParseGlobalDeclaration(is_pub, begin, std::move(type), *name);
 			}
@@ -423,7 +483,7 @@ namespace Rhenium
 			return nullptr;
 		}
 		if (is_pub || is_must_use || export_linkage != ExportLinkage::None || is_inline
-		    || is_extern || is_unsafe || is_spec)
+		    || is_extern || is_unsafe || is_spec || !target_features.empty())
 		{
 			Error(Current(), "declaration modifier must be followed by a declaration");
 			return nullptr;
@@ -668,28 +728,30 @@ namespace Rhenium
 	}
 
 	std::unique_ptr<Decl> Parser::ParseFunctionDeclaration(
-		ExportLinkage export_linkage,
-		bool          is_pub,
-		bool          is_must_use,
-		bool          is_inline,
-		bool          is_extern,
-		bool          is_unsafe,
-		bool          is_spec,
-		bool          is_lemma,
-		SourceSpan    begin,
-		TypeSyntax    return_type,
-		Token         name
+		ExportLinkage            export_linkage,
+		bool                     is_pub,
+		bool                     is_must_use,
+		bool                     is_inline,
+		bool                     is_extern,
+		bool                     is_unsafe,
+		bool                     is_spec,
+		bool                     is_lemma,
+		std::vector<std::string> target_features,
+		SourceSpan               begin,
+		TypeSyntax               return_type,
+		Token                    name
 	)
 	{
-		auto function            = std::make_unique<FunctionDecl>();
-		function->is_pub         = is_pub;
-		function->is_must_use    = is_must_use;
-		function->export_linkage = export_linkage;
-		function->is_inline      = is_inline;
-		function->is_extern      = is_extern;
-		function->is_unsafe      = is_unsafe;
-		function->is_spec        = is_spec;
-		function->is_lemma       = is_lemma;
+		auto function             = std::make_unique<FunctionDecl>();
+		function->is_pub          = is_pub;
+		function->is_must_use     = is_must_use;
+		function->export_linkage  = export_linkage;
+		function->is_inline       = is_inline;
+		function->is_extern       = is_extern;
+		function->is_unsafe       = is_unsafe;
+		function->is_spec         = is_spec;
+		function->is_lemma        = is_lemma;
+		function->target_features = std::move(target_features);
 
 		function->return_type = std::move(return_type);
 		function->name        = name.text;
@@ -808,9 +870,19 @@ namespace Rhenium
 		return declaration;
 	}
 
-	TypeSyntax Parser::ParseType(bool leading_const, std::unique_ptr<Expr>* runtime_array_extent)
+	TypeSyntax Parser::ParseType(
+		bool                   leading_const,
+		std::unique_ptr<Expr>* runtime_array_extent,
+		bool                   leading_secret
+	)
 	{
-		leading_const             = Match(TokenKind::KwConst) || leading_const;
+		while (Check(TokenKind::KwConst) || Check(TokenKind::KwSecret))
+		{
+			if (Match(TokenKind::KwConst))
+				leading_const = true;
+			else if (Match(TokenKind::KwSecret))
+				leading_secret = true;
+		}
 		std::optional<Token> name = Expect(TokenKind::Identifier, "expected a type");
 		std::string          type_name = name ? std::string(name->text) : "<error>";
 		SourceSpan           type_span = name ? name->span : Current().span;
@@ -826,6 +898,7 @@ namespace Rhenium
 			}
 		}
 		TypeSyntax type = TypeSyntax::Named(type_name, type_span);
+		type.is_secret  = leading_secret;
 		bool pending_const      = leading_const;
 		bool saw_runtime_extent = false;
 		while (Check(TokenKind::Star) || Check(TokenKind::LeftBracket))
@@ -1053,7 +1126,7 @@ namespace Rhenium
 	{
 		if (Match(TokenKind::KwConst))
 			return ParseVariableStatement(true);
-		if (IsVariableDeclarationStart())
+		if (Check(TokenKind::KwSecret) || IsVariableDeclarationStart())
 			return ParseVariableStatement(false);
 		if (Match(TokenKind::KwIf))
 			return ParseIfStatement();
@@ -1105,9 +1178,17 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseVariableStatement(bool leading_const)
 	{
-		const SourceSpan begin     = leading_const ? Previous().span : Current().span;
-		auto             statement = std::make_unique<Stmt>(Stmt::Kind::Variable);
-		statement->type            = ParseType(leading_const, &statement->array_extent);
+		const SourceSpan begin          = leading_const ? Previous().span : Current().span;
+		bool             leading_secret = false;
+		while (Check(TokenKind::KwConst) || Check(TokenKind::KwSecret))
+		{
+			if (Match(TokenKind::KwConst))
+				leading_const = true;
+			else if (Match(TokenKind::KwSecret))
+				leading_secret = true;
+		}
+		auto statement = std::make_unique<Stmt>(Stmt::Kind::Variable);
+		statement->type = ParseType(leading_const, &statement->array_extent, leading_secret);
 		const bool view_or_pointer = statement->type.kind == TypeSyntax::Kind::Slice
 		                          || statement->type.kind == TypeSyntax::Kind::Pointer;
 		statement->is_const        = leading_const && !view_or_pointer;
@@ -1274,7 +1355,7 @@ namespace Rhenium
 		}
 		else if (Match(TokenKind::KwConst))
 			statement->initializer = ParseVariableStatement(true);
-		else if (IsVariableDeclarationStart())
+		else if (Check(TokenKind::KwSecret) || IsVariableDeclarationStart())
 			statement->initializer = ParseVariableStatement(false);
 		else
 		{

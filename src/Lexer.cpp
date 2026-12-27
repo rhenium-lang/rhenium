@@ -12,20 +12,22 @@ namespace Rhenium
 			{   "module",    TokenKind::KwModule},
 			{   "import",    TokenKind::KwImport},
 			{      "pub",       TokenKind::KwPub},
-			{   "export",    TokenKind::KwExport},
-			{   "inline",    TokenKind::KwInline},
-			{   "extern",    TokenKind::KwExtern},
-			{     "spec",      TokenKind::KwSpec},
-			{    "lemma",     TokenKind::KwLemma},
-			{   "forall",    TokenKind::KwForall},
-			{     "enum",      TokenKind::KwEnum},
-			{   "struct",    TokenKind::KwStruct},
-			{    "union",     TokenKind::KwUnion},
-			{     "type",      TokenKind::KwType},
-			{    "where",     TokenKind::KwWhere},
-			{ "must_use",   TokenKind::KwMustUse},
-			{    "const",     TokenKind::KwConst},
-			{  "noalias",   TokenKind::KwNoAlias},
+			{        "export",        TokenKind::KwExport},
+			{        "inline",        TokenKind::KwInline},
+			{        "extern",        TokenKind::KwExtern},
+			{"target_feature", TokenKind::KwTargetFeature},
+			{          "spec",          TokenKind::KwSpec},
+			{         "lemma",         TokenKind::KwLemma},
+			{        "forall",        TokenKind::KwForall},
+			{          "enum",          TokenKind::KwEnum},
+			{        "struct",        TokenKind::KwStruct},
+			{         "union",         TokenKind::KwUnion},
+			{          "type",          TokenKind::KwType},
+			{         "where",         TokenKind::KwWhere},
+			{      "must_use",       TokenKind::KwMustUse},
+			{         "const",         TokenKind::KwConst},
+			{        "secret",        TokenKind::KwSecret},
+			{       "noalias",       TokenKind::KwNoAlias},
 			{      "out",       TokenKind::KwOut},
 			{  "consume",   TokenKind::KwConsume},
 			{    "defer",     TokenKind::KwDefer},
@@ -96,6 +98,7 @@ namespace Rhenium
 			case TokenKind::KwExport: return "export";
 			case TokenKind::KwInline: return "inline";
 			case TokenKind::KwExtern: return "extern";
+			case TokenKind::KwTargetFeature: return "target_feature";
 			case TokenKind::KwSpec: return "spec";
 			case TokenKind::KwLemma: return "lemma";
 			case TokenKind::KwForall: return "forall";
@@ -106,6 +109,7 @@ namespace Rhenium
 			case TokenKind::KwWhere: return "where";
 			case TokenKind::KwMustUse: return "must_use";
 			case TokenKind::KwConst: return "const";
+			case TokenKind::KwSecret: return "secret";
 			case TokenKind::KwNoAlias: return "noalias";
 			case TokenKind::KwOut: return "out";
 			case TokenKind::KwConsume: return "consume";

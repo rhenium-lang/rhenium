@@ -65,6 +65,8 @@ namespace Rhenium
 		Bool,
 		Integer,
 		Float,
+		Vector,
+		VectorMask,
 		Array,
 		DynamicArray,
 		Slice,
@@ -84,13 +86,14 @@ namespace Rhenium
 		std::uint32_t         bit_width    = 0;
 		bool                  is_signed    = false;
 		bool                  is_const     = false;
+		bool                  is_secret    = false;
 
 		bool operator==(const VerificationType& other) const
 		{
 			return kind == other.kind && element == other.element && name == other.name
 			    && array_length == other.array_length && byte_size == other.byte_size
 			    && bit_width == other.bit_width && is_signed == other.is_signed
-			    && is_const == other.is_const;
+			    && is_const == other.is_const && is_secret == other.is_secret;
 		}
 	};
 
@@ -225,11 +228,66 @@ namespace Rhenium
 		FloatingRound,
 		RawPointer,
 		WideLoad,
+		WideStore,
 		CountTrailingZeros,
 		CountLeadingZeros,
+		PopCount,
 		ByteSwap,
 		BitReverse,
+		RotateLeft,
+		RotateRight,
+		BitExtractBits,
+		BitDeposit,
+		CarrylessMul,
+		AddWithCarry,
+		SubWithBorrow,
+		MulWide,
+		MulHigh,
+		ConstantTimeSelect,
+		Prefetch,
+		CpuHas,
+		Declassify,
 		SimdMismatch16,
+		VectorSplat,
+		VectorConstruct,
+		VectorExtract,
+		VectorInsert,
+		VectorLoad,
+		VectorStore,
+		VectorSaturatingAdd,
+		VectorSaturatingSub,
+		VectorMin,
+		VectorMax,
+		VectorAbs,
+		VectorAbsDiff,
+		VectorAvg,
+		VectorFma,
+		VectorCast,
+		VectorWidenLo,
+		VectorWidenHi,
+		VectorNarrowSat,
+		VectorNarrowTrunc,
+		VectorBitcast,
+		VectorSelect,
+		VectorMoveMask,
+		VectorAny,
+		VectorAll,
+		VectorMaskFirst,
+		VectorMaskFromBits,
+		VectorShuffle,
+		VectorTableLookup,
+		VectorZipLo,
+		VectorZipHi,
+		VectorUnzipLo,
+		VectorUnzipHi,
+		VectorShiftLanesLeft,
+		VectorShiftLanesRight,
+		VectorHorizontalSum,
+		VectorHorizontalSumWide,
+		VectorHorizontalMin,
+		VectorHorizontalMax,
+		VectorSad,
+		VectorDot,
 		FloatingNegate,
 		FloatingAdd,
 		FloatingSubtract,
@@ -432,6 +490,7 @@ namespace Rhenium
 		std::vector<RegionId>                unknown_alias_regions;
 		std::vector<bool>                    out_param_fields_known;
 		std::vector<std::uint64_t>           out_param_written_masks;
+		std::vector<std::string>             target_features;
 		bool                                  is_extern = false;
 		bool                                  is_imported = false;
 		bool                                  is_export = false;

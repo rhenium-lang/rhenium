@@ -863,21 +863,56 @@ const u8 byte = header.bits[8..16];
 Extraction is endian-independent and lowers to logical shift and truncation.
 It does not inspect object representation or type-pun through a union.
 
-### Verified portable wide, bit, and SIMD intrinsics
+### First-class portable SIMD, portable assembly, runtime CPU dispatch, and `secret` types
 
-Rhenium provides twelve safe, bounds-checked, endian-defined intrinsics usable
-outside `unsafe { ... }` blocks and lowering directly to native hardware
-instructions across x86-64 and AArch64:
+Rhenium provides first-class verified primitives for portable vectorization,
+low-level bit/carry/CLMUL arithmetic, runtime ISA multi-versioning, and
+constant-time cryptography—all usable outside `unsafe { ... }` blocks and
+lowering directly to native x86-64 (SSE2/SSSE3/AVX2/AVX-512/PCLMULQDQ/BMI2)
+and AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions:
 
-| Intrinsic | Signature | Prover Obligation & Range |
-| --- | --- | --- |
-| `load_le32` / `load_le64` | `(const u8[] buf, usize off) -> u32 / u64` | Proves `off + 4 <= buf.len` / `off + 8 <= buf.len` (`SubSliceInBounds`); endian-safe unaligned little-endian load. |
-| `store_le32` / `store_le64` | `(u8[] buf, usize off, u32 / u64 val) -> void` | Proves `off + 4 <= buf.len` / `off + 8 <= buf.len`, requires mutable `u8[]`, records `WriteRegion` effect. |
-| `ctz32` / `ctz64` | `(u32 / u64 x) -> u32` | Total: returns `32`/`64` when `x == 0`, tight `[0, 31]` / `[0, 63]` when `x != 0`. |
-| `clz32` / `clz64` | `(u32 / u64 x) -> u32` | Total: returns `32`/`64` when `x == 0`, tight `[0, 31]` / `[0, 63]` when `x != 0`. |
-| `bswap32` / `bswap64` | `(u32 / u64 x) -> u32 / u64` | Byte-order reversal; exact constant folding when constant. |
-| `bitreverse32` | `(u32 x) -> u32` | 32-bit reversal (`llvm.bitreverse.i32`, e.g. `rbit` on AArch64). |
-| `simd_mismatch_u8x16` | `(const u8[] a, usize off_a, const u8[] b, usize off_b) -> u32` | Proves `off_a + 16 <= a.len` and `off_b + 16 <= b.len`; returns first differing byte offset in `0..=16` (`16` when equal) via portable `<16 x i8>` vector compare (`cmeq` on NEON, `vpcmpeqb`/`vpcmpneqb` on x86-64). |
+- **Fixed-width SIMD vectors and masks**: `{u8,i8}x{8,16,32,64}`,
+  `{u16,i16}x{4,8,16,32}`, `{u32,i32,f32}x{2,4,8,16}`, `{u64,i64,f64}x{2,4,8}`,
+  and `mask2`..`mask64`. Vectors support splats (`u8x16(0)`), compound literals
+  (`u32x4{ 1, 2, 3, 4 }`), `.lanes`, bounds-proved lane indexing `v[i]`,
+  checked/wrapping arithmetic, shifts, comparisons producing masks, and
+  verified builtins:
+  - Memory: `vload`, `vload_bytes`, `vload_partial`, `vstore`, `vstore_bytes`,
+    `vstore_stream` (`!nontemporal`), `vstore_partial`.
+  - Arithmetic/DSP: `vadd_sat`, `vsub_sat`, `vmin`, `vmax`, `vabs`, `vabs_diff`,
+    `vavg` (truncating `(a+b)>>1`), `vavg_round`, `vfma`.
+  - Conversions & packing: `vcast`, `vwiden_lo`, `vwiden_hi`, `vnarrow_sat`,
+    `vnarrow_trunc`, `vbitcast`.
+  - Masks & shuffles: `vselect`, `vmovemask`, `vany`, `vall`, `vmask_first`,
+    `vmask_from_bits`, `vshuffle` (compile-time verified indices), `vpshufb`,
+    `vzip_lo/hi`, `vunzip_lo/hi`, `vshift_lanes_left/right`.
+  - Reductions & dot products: `vhsum`, `vhsum_wide`, `vhmin`, `vhmax`, `vsad`,
+    `vdot_i16`, `vdot_u8_i8`, `vdot_u8_u8`, plus `simd_mismatch_u8x16`.
+- **Portable assembly builtins**:
+  - Carry-chain & wide multiply: `addc_u32/64`, `subb_u32/64` (exact `[0, 1]`
+    carry/borrow-out), `mul_wide_u32/u64/i64`, `umulh_u64`, `smulh_i64`.
+  - Bit manipulation & GF(2): `rotl32/64`, `rotr32/64`, `ctz32/64`, `clz32/64`,
+    `popcnt32/64`, `bswap16/32/64`, `bitreverse32/64`, `pext32/64`, `pdep32/64`,
+    `clmul_u64`, `clmul_u64x2`.
+  - Unaligned endian memory, constant-time select & cache hints:
+    `load_le16/32/64`, `store_le16/32/64`, `load_be16/32/64`, `store_be16/32/64`,
+    `ct_select`, `prefetch_read`, `prefetch_write`.
+- **Verified runtime CPU feature dispatch**: functions annotated with
+  `target_feature("avx2,pclmul")`, `target_feature("avx512f")`, or
+  `target_feature("pmull")` receive per-function LLVM `"target-features"` and
+  `noinline` barriers so a single `--mcpu=generic` binary can dispatch at
+  runtime via `cpu_has("...")` (cached x86-64 `cpuid`+`xgetbv` or AArch64
+  `getauxval(AT_HWCAP)`). Calling a `target_feature` function without a
+  dominating `cpu_has(...)` guard or matching caller annotation is a compile
+  error; cross-architecture `cpu_has` checks fold to `false` at codegen.
+- **Constant-time `secret` type qualifier**: qualifying integers, booleans,
+  integer vectors, masks, enums, structs, unions, arrays, or slice elements
+  with `secret` statically rejects secret-dependent branches (`if`, `while`,
+  `for`, `match`, `?:`, `&&`, `||`), secret memory/lane indices, `/` and `%`,
+  secret shift/rotate counts, and implicit conversion to public types. Use
+  bitwise `&`/`|` on `secret bool`, branchless masked `ct_select` (protected
+  by an LLVM inline-asm optimizer barrier), `vselect`, `vpshufb`, and explicit
+  `declassify(...)` at intentional public outputs.
 
 ### Compile-time feature flags (`cfg`)
 

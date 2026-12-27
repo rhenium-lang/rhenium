@@ -59,10 +59,225 @@ namespace Rhenium
 			    || name == "c_size_t" || name == "c_ssize_t" || name == "c_void";
 		}
 
+		enum class TargetFeatureArch : std::uint8_t
+		{
+			Invalid,
+			X86,
+			AArch64,
+			Both,
+		};
+
+		TargetFeatureArch ClassifyTargetFeature(std::string_view feat)
+		{
+			if (feat == "aes")
+				return TargetFeatureArch::Both;
+			if (feat == "ssse3" || feat == "sse4.1" || feat == "sse4.2" || feat == "popcnt"
+			    || feat == "pclmul" || feat == "avx" || feat == "fma" || feat == "avx2"
+			    || feat == "bmi1" || feat == "bmi2" || feat == "adx" || feat == "sha"
+			    || feat == "avx512f" || feat == "avx512dq" || feat == "avx512bw"
+			    || feat == "avx512vl")
+				return TargetFeatureArch::X86;
+			if (feat == "neon" || feat == "pmull" || feat == "sha2" || feat == "crc"
+			    || feat == "dotprod" || feat == "sve")
+				return TargetFeatureArch::AArch64;
+			return TargetFeatureArch::Invalid;
+		}
+
+		bool ValidateTargetFeatureList(
+			const std::vector<std::string>& features,
+			std::string&                    error_out
+		)
+		{
+			bool saw_x86     = false;
+			bool saw_aarch64 = false;
+			for (const std::string& feat: features)
+			{
+				const TargetFeatureArch arch = ClassifyTargetFeature(feat);
+				if (arch == TargetFeatureArch::Invalid)
+				{
+					error_out = "unknown CPU target feature `" + feat + "`";
+					return false;
+				}
+				if (arch == TargetFeatureArch::X86)
+					saw_x86 = true;
+				else if (arch == TargetFeatureArch::AArch64)
+					saw_aarch64 = true;
+			}
+			if (saw_x86 && saw_aarch64)
+			{
+				error_out =
+					"cannot mix x86-64 and AArch64 features in the same `target_feature` or "
+					"`cpu_has` specification";
+				return false;
+			}
+			return true;
+		}
+
+		bool ParseTargetFeatureSpec(
+			std::string_view          raw_literal,
+			std::vector<std::string>& out,
+			std::string&              error_out
+		)
+		{
+			const DecodedByteLiteral decoded = DecodeByteLiteral(raw_literal);
+			if (!decoded.valid)
+			{
+				error_out = "invalid string literal in CPU feature specification";
+				return false;
+			}
+			const std::string text(decoded.bytes.begin(), decoded.bytes.end());
+			std::size_t       pos = 0;
+			while (pos <= text.size())
+			{
+				const std::size_t comma = text.find(',', pos);
+				const std::size_t end   = comma == std::string::npos ? text.size() : comma;
+				std::size_t       lo    = pos;
+				std::size_t       hi    = end;
+				while (lo < hi && (text[lo] == ' ' || text[lo] == '\t'))
+					++lo;
+				while (hi > lo && (text[hi - 1] == ' ' || text[hi - 1] == '\t'))
+					--hi;
+				if (hi > lo)
+					out.push_back(text.substr(lo, hi - lo));
+				if (comma == std::string::npos)
+					break;
+				pos = comma + 1;
+			}
+			if (out.empty())
+			{
+				error_out = "CPU feature specification must name at least one feature";
+				return false;
+			}
+			return ValidateTargetFeatureList(out, error_out);
+		}
+
+		void ExpandTargetFeatureSet(std::unordered_set<std::string>& features)
+		{
+			bool changed = true;
+			while (changed)
+			{
+				changed     = false;
+				auto imply  = [&](const char* from, const char* to)
+				{
+					if (features.count(from) != 0 && features.insert(to).second)
+						changed = true;
+				};
+				imply("avx512bw", "avx512f");
+				imply("avx512dq", "avx512f");
+				imply("avx512vl", "avx512f");
+				imply("avx512f", "avx2");
+				imply("avx512f", "fma");
+				imply("avx2", "avx");
+				imply("fma", "avx");
+				imply("avx", "sse4.2");
+				imply("sse4.2", "sse4.1");
+				imply("sse4.1", "ssse3");
+				imply("pmull", "neon");
+				imply("sha2", "neon");
+				imply("dotprod", "neon");
+				imply("sve", "neon");
+			}
+		}
+
+		void ExtractGuaranteedCpuFeatures(
+			const Expr*               expr,
+			bool                      polarity,
+			std::vector<std::string>& out
+		)
+		{
+			if (!expr)
+				return;
+			if (expr->kind == Expr::Kind::Unary && expr->text == "!" && expr->first)
+			{
+				ExtractGuaranteedCpuFeatures(expr->first.get(), !polarity, out);
+				return;
+			}
+			if (expr->kind == Expr::Kind::Binary && expr->first && expr->second)
+			{
+				if (polarity && expr->text == "&&")
+				{
+					ExtractGuaranteedCpuFeatures(expr->first.get(), true, out);
+					ExtractGuaranteedCpuFeatures(expr->second.get(), true, out);
+				}
+				else if (!polarity && expr->text == "||")
+				{
+					ExtractGuaranteedCpuFeatures(expr->first.get(), false, out);
+					ExtractGuaranteedCpuFeatures(expr->second.get(), false, out);
+				}
+				return;
+			}
+			if (polarity && expr->kind == Expr::Kind::Call && expr->first
+			    && expr->first->kind == Expr::Kind::Name && expr->first->text == "cpu_has"
+			    && expr->arguments.size() == 1 && expr->arguments[0]
+			    && expr->arguments[0]->kind == Expr::Kind::String)
+			{
+				std::vector<std::string> parsed;
+				std::string              err;
+				if (ParseTargetFeatureSpec(expr->arguments[0]->text, parsed, err))
+					out.insert(out.end(), parsed.begin(), parsed.end());
+			}
+		}
+
+		bool StatementAlwaysTerminates(const Stmt* statement)
+		{
+			if (!statement)
+				return false;
+			switch (statement->kind)
+			{
+				case Stmt::Kind::Return:
+				case Stmt::Kind::Break:
+				case Stmt::Kind::Continue:
+				case Stmt::Kind::Goto:
+					return true;
+				case Stmt::Kind::Block:
+					for (const auto& child: statement->statements)
+						if (StatementAlwaysTerminates(child.get()))
+							return true;
+					return false;
+				case Stmt::Kind::If:
+					return StatementAlwaysTerminates(statement->then_branch.get())
+					    && StatementAlwaysTerminates(statement->else_branch.get());
+				case Stmt::Kind::Wrapping:
+				case Stmt::Kind::Unsafe:
+					return StatementAlwaysTerminates(statement->then_branch.get());
+				default:
+					return false;
+			}
+		}
+
+		bool IsBuiltinPureIntrinsicName(std::string_view name)
+		{
+			return name == "finite" || name == "trunc" || name == "floor" || name == "ceil"
+			    || name == "round" || name == "ctz32" || name == "ctz64" || name == "clz32"
+			    || name == "clz64" || name == "popcnt32" || name == "popcnt64"
+			    || name == "bswap16" || name == "bswap32" || name == "bswap64"
+			    || name == "bitreverse32" || name == "bitreverse64" || name == "rotl32"
+			    || name == "rotr32" || name == "rotl64" || name == "rotr64" || name == "pext32"
+			    || name == "pext64" || name == "pdep32" || name == "pdep64"
+			    || name == "umulh_u64" || name == "smulh_i64" || name == "clmul_u64x2"
+			    || name == "ct_select" || name == "declassify" || name == "cpu_has" || name == "load_le16"
+			    || name == "load_le32" || name == "load_le64" || name == "load_be16"
+			    || name == "load_be32" || name == "load_be64" || name == "simd_mismatch_u8x16"
+			    || name == "cfg" || name == "vload" || name == "vload_bytes"
+			    || name == "vload_partial" || name == "vadd_sat" || name == "vsub_sat"
+			    || name == "vmin" || name == "vmax" || name == "vabs" || name == "vabs_diff"
+			    || name == "vavg" || name == "vavg_round" || name == "vfma" || name == "vcast"
+			    || name == "vwiden_lo" || name == "vwiden_hi" || name == "vnarrow_sat"
+			    || name == "vnarrow_trunc" || name == "vbitcast" || name == "vselect"
+			    || name == "vmovemask" || name == "vany" || name == "vall"
+			    || name == "vmask_first" || name == "vmask_from_bits" || name == "vshuffle"
+			    || name == "vpshufb" || name == "vzip_lo" || name == "vzip_hi"
+			    || name == "vunzip_lo" || name == "vunzip_hi" || name == "vshift_lanes_left"
+			    || name == "vshift_lanes_right" || name == "vhsum" || name == "vhsum_wide"
+			    || name == "vhmin" || name == "vhmax" || name == "vsad" || name == "vdot_i16"
+			    || name == "vdot_u8_i8" || name == "vdot_u8_u8";
+		}
+
 		bool IsBuiltinTypeName(const std::string& name)
 		{
 			return IsIntegerTypeName(name) || IsFloatTypeName(name) || IsCTypeAliasName(name)
-			    || name == "float8" || name == "bool" || name == "void";
+			    || Type::ParseBuiltinVectorTypeName(name).has_value() || name == "float8"
+			    || name == "bool" || name == "void";
 		}
 
 		bool HasForeignEnumName(const Type& type, std::string& invalid_name)
@@ -267,6 +482,25 @@ namespace Rhenium
 					{
 						const std::uint64_t bytes = type.bit_width / 8u;
 						return bytes == 0 ? std::nullopt : std::optional<TypeLayout>(TypeLayout{bytes, bytes});
+					}
+				case Type::Kind::Vector:
+					{
+						if (!type.element || type.array_length == 0)
+							return std::nullopt;
+						const auto elem = ComputeTypeLayout(*type.element, model);
+						if (!elem)
+							return std::nullopt;
+						const std::uint64_t size  = type.array_length * elem->size;
+						const std::uint64_t align = std::min<std::uint64_t>(size, 64);
+						return TypeLayout{size, std::max<std::uint64_t>(1, align)};
+					}
+				case Type::Kind::VectorMask:
+					{
+						if (type.array_length == 0)
+							return std::nullopt;
+						const std::uint64_t bytes =
+							std::max<std::uint64_t>(1, (type.array_length + 7u) / 8u);
+						return TypeLayout{bytes, bytes};
 					}
 				case Type::Kind::Pointer: return TypeLayout{8, 8};
 				case Type::Kind::Slice: return TypeLayout{16, 8};
@@ -889,6 +1123,13 @@ namespace Rhenium
 				case Type::Kind::Integer:
 				case Type::Kind::Enum: return rounded_integer_bytes(type.bit_width);
 				case Type::Kind::Float: return type.bit_width / 8u;
+				case Type::Kind::Vector:
+					return type.element ? std::optional<std::uint64_t>(
+											  (type.array_length * type.element->bit_width) / 8u
+										  )
+					                    : std::nullopt;
+				case Type::Kind::VectorMask:
+					return std::max<std::uint64_t>(1, (type.array_length + 7u) / 8u);
 				case Type::Kind::Pointer: return 8;
 				case Type::Kind::Array:
 					{
@@ -981,6 +1222,97 @@ namespace Rhenium
 		return type;
 	}
 
+	Type Type::Vector(Type element_type, std::uint64_t lanes)
+	{
+		Type type;
+		type.kind         = Kind::Vector;
+		type.array_length = lanes;
+		type.bit_width    = static_cast<std::uint32_t>(element_type.bit_width * lanes);
+		type.is_signed    = element_type.is_signed;
+		type.is_secret    = element_type.is_secret;
+		const std::string elem_prefix =
+			element_type.kind == Kind::Float
+				? ("f" + std::to_string(element_type.bit_width))
+				: element_type.name;
+		type.name    = elem_prefix + "x" + std::to_string(lanes);
+		type.element = std::make_shared<Type>(element_type.WithoutSecret());
+		return type;
+	}
+
+	Type Type::VectorMask(std::uint64_t lanes)
+	{
+		Type type;
+		type.kind         = Kind::VectorMask;
+		type.array_length = lanes;
+		type.bit_width    = static_cast<std::uint32_t>(lanes);
+		type.name         = "mask" + std::to_string(lanes);
+		return type;
+	}
+
+	std::optional<Type> Type::ParseBuiltinVectorTypeName(std::string_view name)
+	{
+		if (name.rfind("mask", 0) == 0 && name.size() > 4)
+		{
+			const std::string_view rest = name.substr(4);
+			if (rest == "2")
+				return VectorMask(2);
+			if (rest == "4")
+				return VectorMask(4);
+			if (rest == "8")
+				return VectorMask(8);
+			if (rest == "16")
+				return VectorMask(16);
+			if (rest == "32")
+				return VectorMask(32);
+			if (rest == "64")
+				return VectorMask(64);
+			return std::nullopt;
+		}
+		const std::size_t x_pos = name.find('x');
+		if (x_pos == std::string_view::npos || x_pos < 2 || x_pos + 1 >= name.size())
+			return std::nullopt;
+		const std::string_view elem_sv  = name.substr(0, x_pos);
+		const std::string_view lanes_sv = name.substr(x_pos + 1);
+		std::uint64_t          lanes    = 0;
+		for (char c: lanes_sv)
+		{
+			if (c < '0' || c > '9')
+				return std::nullopt;
+			lanes = lanes * 10 + static_cast<std::uint64_t>(c - '0');
+			if (lanes > 64)
+				return std::nullopt;
+		}
+		if (lanes != 2 && lanes != 4 && lanes != 8 && lanes != 16 && lanes != 32 && lanes != 64)
+			return std::nullopt;
+		Type elem;
+		if (elem_sv == "u8")
+			elem = Integer(8, false, "u8");
+		else if (elem_sv == "i8")
+			elem = Integer(8, true, "i8");
+		else if (elem_sv == "u16")
+			elem = Integer(16, false, "u16");
+		else if (elem_sv == "i16")
+			elem = Integer(16, true, "i16");
+		else if (elem_sv == "u32")
+			elem = Integer(32, false, "u32");
+		else if (elem_sv == "i32")
+			elem = Integer(32, true, "i32");
+		else if (elem_sv == "u64")
+			elem = Integer(64, false, "u64");
+		else if (elem_sv == "i64")
+			elem = Integer(64, true, "i64");
+		else if (elem_sv == "f32")
+			elem = Float(32);
+		else if (elem_sv == "f64")
+			elem = Float(64);
+		else
+			return std::nullopt;
+		const std::uint64_t total_bits = elem.bit_width * lanes;
+		if (total_bits != 64 && total_bits != 128 && total_bits != 256 && total_bits != 512)
+			return std::nullopt;
+		return Vector(std::move(elem), lanes);
+	}
+
 	Type Type::Array(Type element_type, std::uint64_t length)
 	{
 		Type type;
@@ -1045,8 +1377,9 @@ namespace Rhenium
 
 	std::string Type::ToString() const
 	{
+		const std::string secret_prefix = is_secret ? "secret " : "";
 		if (!refinement.empty())
-			return refinement;
+			return secret_prefix + refinement;
 		switch (kind)
 		{
 			case Kind::Error: return "<error>";
@@ -1054,13 +1387,16 @@ namespace Rhenium
 			case Kind::UntypedFloat: return "floating-point literal";
 			case Kind::Null: return "null";
 			case Kind::Void: return "void";
-			case Kind::Bool: return "bool";
-			case Kind::Integer: return name;
-			case Kind::Float: return name;
+			case Kind::Bool: return secret_prefix + "bool";
+			case Kind::Integer: return secret_prefix + name;
+			case Kind::Float: return secret_prefix + name;
+			case Kind::Vector:
+			case Kind::VectorMask: return secret_prefix + name;
 			case Kind::Array:
-				return (element ? element->ToString() : "<error>") + '['
+				return secret_prefix + (element ? element->ToString() : "<error>") + '['
 				     + std::to_string(array_length) + ']';
-			case Kind::DynamicArray: return (element ? element->ToString() : "<error>") + "[*]";
+			case Kind::DynamicArray:
+				return secret_prefix + (element ? element->ToString() : "<error>") + "[*]";
 			case Kind::Slice:
 				return std::string(is_const ? "const " : "")
 				     + (element ? element->ToString() : "<error>") + "[]";
@@ -1069,7 +1405,7 @@ namespace Rhenium
 				     + (element ? element->ToString() : "<error>") + '*';
 			case Kind::Enum:
 			case Kind::Struct:
-			case Kind::Union: return name;
+			case Kind::Union: return secret_prefix + name;
 		}
 		return "<error>";
 	}
@@ -1086,21 +1422,30 @@ namespace Rhenium
 			case Kind::UntypedInteger:
 			case Kind::UntypedFloat:
 			case Kind::Null:
-			case Kind::Void:
-			case Kind::Bool: return true;
-			case Kind::Integer: return bit_width == other.bit_width && is_signed == other.is_signed;
-			case Kind::Float: return bit_width == other.bit_width;
+			case Kind::Void: return true;
+			case Kind::Bool: return is_secret == other.is_secret;
+			case Kind::Integer:
+				return bit_width == other.bit_width && is_signed == other.is_signed
+				    && is_secret == other.is_secret;
+			case Kind::Float: return bit_width == other.bit_width && is_secret == other.is_secret;
+			case Kind::Vector:
+				return array_length == other.array_length && is_secret == other.is_secret
+				    && element && other.element && *element == *other.element;
+			case Kind::VectorMask:
+				return array_length == other.array_length && is_secret == other.is_secret;
 			case Kind::Enum:
 			case Kind::Struct:
-			case Kind::Union: return name == other.name;
+			case Kind::Union: return name == other.name && is_secret == other.is_secret;
 			case Kind::Array:
-				return array_length == other.array_length && element && other.element
+				return array_length == other.array_length && is_secret == other.is_secret
+				    && element && other.element && *element == *other.element;
+			case Kind::DynamicArray:
+				return is_secret == other.is_secret && element && other.element
 				    && *element == *other.element;
-			case Kind::DynamicArray: return element && other.element && *element == *other.element;
 			case Kind::Slice:
 			case Kind::Pointer:
-				return is_const == other.is_const && element && other.element
-				    && *element == *other.element;
+				return is_const == other.is_const && is_secret == other.is_secret && element
+				    && other.element && *element == *other.element;
 		}
 		return false;
 	}
@@ -1383,6 +1728,14 @@ namespace Rhenium
 							return v;
 						}
 					}
+					if (expr.text == "lanes" && expr.first && expr.first->kind == Expr::Kind::Name)
+					{
+						if (const auto vt = Type::ParseBuiltinVectorTypeName(expr.first->text))
+							return vt->array_length;
+						if (const Variable* local = LookupVariable(expr.first->text);
+						    local && (local->type.IsVector() || local->type.IsVectorMask()))
+							return local->type.array_length;
+					}
 					if (expr.text == "len" && expr.first && expr.first->kind == Expr::Kind::Name)
 					{
 						if (const Variable* local = LookupVariable(expr.first->text);
@@ -1486,6 +1839,22 @@ namespace Rhenium
 
 	Type TypeChecker::ResolveType(const TypeSyntax& syntax)
 	{
+		auto apply_secret = [&](Type resolved) -> Type
+		{
+			if (!syntax.is_secret || resolved.IsError())
+				return resolved;
+			if (resolved.kind == Type::Kind::Void || resolved.IsFloat() || resolved.IsFloatVector())
+			{
+				AddError(
+					syntax.span,
+					"`secret` qualifier is not supported on `" + resolved.ToString() + "`",
+					"floating-point hardware is not constant-time on subnormals; use integer or "
+					"integer-vector `secret` types"
+				);
+				return Type::Error();
+			}
+			return resolved.WithSecret(true);
+		};
 		if (syntax.kind == TypeSyntax::Kind::Array)
 		{
 			if (!syntax.element)
@@ -1520,31 +1889,33 @@ namespace Rhenium
 			                      : Type::Error();
 		}
 		if (syntax.name == "void" || syntax.name == "c_void")
-			return Type::Void();
+			return apply_secret(Type::Void());
 		if (syntax.name == "bool")
-			return Type::Bool();
+			return apply_secret(Type::Bool());
 		if (syntax.name == "usize" || syntax.name == "c_size_t")
-			return Type::Integer(64, false, "usize");
+			return apply_secret(Type::Integer(64, false, "usize"));
 		if (syntax.name == "isize" || syntax.name == "c_ssize_t")
-			return Type::Integer(64, true, "isize");
+			return apply_secret(Type::Integer(64, true, "isize"));
 		if (syntax.name == "c_char" || syntax.name == "c_schar")
-			return Type::Integer(8, true, "i8");
+			return apply_secret(Type::Integer(8, true, "i8"));
 		if (syntax.name == "c_uchar")
-			return Type::Integer(8, false, "u8");
+			return apply_secret(Type::Integer(8, false, "u8"));
 		if (syntax.name == "c_short")
-			return Type::Integer(16, true, "i16");
+			return apply_secret(Type::Integer(16, true, "i16"));
 		if (syntax.name == "c_ushort")
-			return Type::Integer(16, false, "u16");
+			return apply_secret(Type::Integer(16, false, "u16"));
 		if (syntax.name == "c_int")
-			return Type::Integer(32, true, "i32");
+			return apply_secret(Type::Integer(32, true, "i32"));
 		if (syntax.name == "c_uint")
-			return Type::Integer(32, false, "u32");
+			return apply_secret(Type::Integer(32, false, "u32"));
 		if (syntax.name == "c_long" || syntax.name == "c_longlong")
-			return Type::Integer(64, true, "i64");
+			return apply_secret(Type::Integer(64, true, "i64"));
 		if (syntax.name == "c_ulong" || syntax.name == "c_ulonglong")
-			return Type::Integer(64, false, "u64");
+			return apply_secret(Type::Integer(64, false, "u64"));
 		if (const std::uint32_t width = FloatTypeWidth(syntax.name))
-			return Type::Float(width);
+			return apply_secret(Type::Float(width));
+		if (const auto vec_type = Type::ParseBuiltinVectorTypeName(syntax.name))
+			return apply_secret(*vec_type);
 		if (syntax.name == "float8")
 		{
 			AddError(
@@ -1565,11 +1936,11 @@ namespace Rhenium
 					AddError(syntax.span, "integer width must be between 1 and 65535 bits");
 					return Type::Error();
 				}
-				return Type::Integer(
+				return apply_secret(Type::Integer(
 					static_cast<std::uint32_t>(width),
 					syntax.name[0] == 'i',
 					syntax.name
-				);
+				));
 			}
 			catch (...)
 			{
@@ -1582,34 +1953,34 @@ namespace Rhenium
 			const std::string scoped = m_current_import_alias + "." + syntax.name;
 			if (const auto enumeration = m_model.enums.find(scoped);
 			    enumeration != m_model.enums.end())
-				return enumeration->second.type;
+				return apply_secret(enumeration->second.type);
 			if (const auto structure = m_model.structs.find(scoped);
 			    structure != m_model.structs.end())
-				return structure->second.type;
+				return apply_secret(structure->second.type);
 			if (const auto tagged_union = m_model.unions.find(scoped);
 			    tagged_union != m_model.unions.end())
-				return tagged_union->second.type;
+				return apply_secret(tagged_union->second.type);
 			if (m_model.type_aliases.count(scoped) != 0)
-				return ResolveTypeAlias(scoped);
+				return apply_secret(ResolveTypeAlias(scoped));
 		}
 		const auto enumeration = m_model.enums.find(syntax.name);
 		if (enumeration != m_model.enums.end())
 		{
-			return enumeration->second.type;
+			return apply_secret(enumeration->second.type);
 		}
 		const auto structure = m_model.structs.find(syntax.name);
 		if (structure != m_model.structs.end())
 		{
-			return structure->second.type;
+			return apply_secret(structure->second.type);
 		}
 		const auto tagged_union = m_model.unions.find(syntax.name);
 		if (tagged_union != m_model.unions.end())
 		{
-			return tagged_union->second.type;
+			return apply_secret(tagged_union->second.type);
 		}
 		if (m_model.type_aliases.count(syntax.name) != 0)
 		{
-			return ResolveTypeAlias(syntax.name);
+			return apply_secret(ResolveTypeAlias(syntax.name));
 		}
 		AddError(syntax.span, "unknown type `" + syntax.name + "`");
 		return Type::Error();
@@ -1726,6 +2097,13 @@ namespace Rhenium
 			);
 
 		ExpressionInfo extent = CheckExpression(*statement.array_extent);
+		if (extent.type.is_secret)
+			AddError(
+				statement.array_extent->span,
+				"cannot allocate runtime array with `secret` length",
+				"allocation size leaks through memory usage and timing; use a fixed upper bound "
+				"or public length"
+			);
 		if (extent.type.kind == Type::Kind::UntypedInteger)
 		{
 			const Type usize_type = Type::Integer(64, false, "usize");
@@ -2187,8 +2565,11 @@ namespace Rhenium
 				state[name] = 1;
 				bool contains_invariant = false;
 				bool contains_consume   = false;
+				bool contains_secret    = false;
 				auto check_nested_type  = [&](const auto& check_self, const Type& type) -> bool
 				{
+					if (type.is_secret)
+						contains_secret = true;
 					if (TypeHasRefinementPredicate(type))
 						contains_invariant = true;
 					if (type.kind == Type::Kind::Struct)
@@ -2200,6 +2581,7 @@ namespace Rhenium
 						contains_invariant =
 							contains_invariant || nested->second.contains_invariants;
 						contains_consume = contains_consume || nested->second.is_consume;
+						contains_secret  = contains_secret || nested->second.contains_secret;
 						return true;
 					}
 					if (type.kind == Type::Kind::Union)
@@ -2210,10 +2592,14 @@ namespace Rhenium
 						contains_invariant =
 							contains_invariant || nested->second.contains_invariants;
 						contains_consume = contains_consume || nested->second.contains_consume;
+						contains_secret  = contains_secret || nested->second.contains_secret;
 						return true;
 					}
 					if (type.kind == Type::Kind::Array && type.element)
 						return check_self(check_self, *type.element);
+					if ((type.kind == Type::Kind::Slice || type.kind == Type::Kind::Pointer)
+					    && type.element && type.element->is_secret)
+						contains_secret = true;
 					return !type.IsError() && type.kind != Type::Kind::Void
 					    && type.kind != Type::Kind::DynamicArray;
 				};
@@ -2291,6 +2677,7 @@ namespace Rhenium
 					symbol.align               = valid ? max_align : 1;
 					symbol.layout_valid        = valid;
 					symbol.contains_invariants = contains_invariant;
+					symbol.contains_secret     = contains_secret;
 					state[name]                = 2;
 					return valid;
 				}
@@ -2358,6 +2745,7 @@ namespace Rhenium
 					symbol.layout_valid        = valid;
 					symbol.contains_invariants = contains_invariant;
 					symbol.contains_consume    = contains_consume;
+					symbol.contains_secret     = contains_secret;
 					state[name]                = 2;
 					return valid;
 				}
@@ -2463,11 +2851,31 @@ namespace Rhenium
 							"return a pointer `" + symbol.return_type.name + "*` instead"
 						);
 				}
-				symbol.is_extern      = function.is_extern;
-				symbol.is_unsafe      = function.is_unsafe;
-				symbol.is_spec        = function.is_spec;
-				symbol.is_lemma       = function.is_lemma;
-				symbol.export_linkage = function.export_linkage;
+				symbol.is_extern       = function.is_extern;
+				symbol.is_unsafe       = function.is_unsafe;
+				symbol.is_spec         = function.is_spec;
+				symbol.is_lemma        = function.is_lemma;
+				symbol.export_linkage  = function.export_linkage;
+				if (!function.target_features.empty())
+				{
+					std::string feat_error;
+					if (!ValidateTargetFeatureList(function.target_features, feat_error))
+						AddError(function.span, feat_error);
+					else
+					{
+						std::unordered_set<std::string> seen;
+						for (const std::string& feat: function.target_features)
+							if (seen.insert(feat).second)
+								symbol.target_features.push_back(feat);
+					}
+					if (function.name == "main" && !is_imported)
+						AddError(
+							function.span,
+							"`main` cannot declare `target_feature(...)`",
+							"dispatch into a `target_feature(...)` helper after checking "
+							"`cpu_has(...)`"
+						);
+				}
 				if (function.is_spec && symbol.return_type.kind == Type::Kind::Void)
 					AddError(
 						function.return_type.span,
@@ -2512,12 +2920,13 @@ namespace Rhenium
 					    && type.kind != Type::Kind::Float && type.kind != Type::Kind::Bool
 					    && type.kind != Type::Kind::Enum && type.kind != Type::Kind::Pointer
 					    && type.kind != Type::Kind::Struct && type.kind != Type::Kind::Union
-					    && type.kind != Type::Kind::Slice)
+					    && type.kind != Type::Kind::Slice && type.kind != Type::Kind::Vector
+					    && type.kind != Type::Kind::VectorMask)
 					{
 						AddError(
 							parameter.span,
-							"`out` currently requires a scalar, slice, struct, union, or "
-							"raw-pointer type",
+							"`out` currently requires a scalar, vector, mask, slice, struct, "
+							"union, or raw-pointer type",
 							"array out-parameter ABI lowering is not implemented"
 						);
 					}
@@ -2573,6 +2982,12 @@ namespace Rhenium
 				}
 				if (function.export_linkage != ExportLinkage::None)
 				{
+					if (TypeContainsSecret(symbol.return_type))
+						AddError(
+							function.return_type.span,
+							"exported C/C++ function cannot return a `secret` value directly",
+							"call `declassify(...)` explicitly before crossing the FFI boundary"
+						);
 					if (function.is_extern)
 						AddError(
 							function.span,
@@ -3038,13 +3453,11 @@ namespace Rhenium
 				const std::string& raw = expression->first->text;
 				const std::string  scoped =
 					!m_current_import_alias.empty() ? m_current_import_alias + "." + raw : raw;
-				if (!IsIntegerTypeName(raw) && !IsFloatTypeName(raw) && raw != "float8"
-				    && raw != "bool" && raw != "finite" && raw != "trunc" && raw != "floor"
-				    && raw != "ceil" && raw != "round" && raw != "ctz32" && raw != "ctz64"
-				    && raw != "clz32" && raw != "clz64" && raw != "bswap32" && raw != "bswap64"
-				    && raw != "bitreverse32" && raw != "load_le32" && raw != "load_le64"
-				    && raw != "simd_mismatch_u8x16" && raw != "cfg" && m_model.enums.count(scoped) == 0
-				    && m_model.enums.count(raw) == 0 && m_model.type_aliases.count(scoped) == 0
+				if (!IsIntegerTypeName(raw) && !IsFloatTypeName(raw)
+				    && !Type::ParseBuiltinVectorTypeName(raw).has_value() && raw != "float8"
+				    && raw != "bool" && !IsBuiltinPureIntrinsicName(raw)
+				    && m_model.enums.count(scoped) == 0 && m_model.enums.count(raw) == 0
+				    && m_model.type_aliases.count(scoped) == 0
 				    && m_model.type_aliases.count(raw) == 0)
 				{
 					if (IsHostedIOFunction(raw))
@@ -3230,6 +3643,27 @@ namespace Rhenium
 		if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
 		    && type.element)
 			return TypeContainsConsume(*type.element);
+		return false;
+	}
+
+	bool TypeChecker::TypeContainsSecret(const Type& type) const
+	{
+		if (type.is_secret)
+			return true;
+		if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray
+		     || type.kind == Type::Kind::Slice || type.kind == Type::Kind::Pointer)
+		    && type.element)
+			return TypeContainsSecret(*type.element);
+		if (type.kind == Type::Kind::Struct)
+		{
+			const auto found = m_model.structs.find(type.name);
+			return found != m_model.structs.end() && found->second.contains_secret;
+		}
+		if (type.kind == Type::Kind::Union)
+		{
+			const auto found = m_model.unions.find(type.name);
+			return found != m_model.unions.end() && found->second.contains_secret;
+		}
 		return false;
 	}
 
@@ -3714,7 +4148,7 @@ namespace Rhenium
 			++m_contract_depth;
 			const Type     bool_type = Type::Bool();
 			ExpressionInfo condition = CheckExpression(*alias.predicate, &bool_type);
-			if (condition.type != Type::Bool() && !condition.type.IsError())
+			if (condition.type.WithoutSecret() != Type::Bool() && !condition.type.IsError())
 				AddError(
 					alias.predicate->span,
 					"type refinement `where` predicate must have type bool",
@@ -3757,7 +4191,7 @@ namespace Rhenium
 			for (const auto& invariant: structure.invariants)
 			{
 				ExpressionInfo condition = CheckExpression(*invariant, &bool_type);
-				if (condition.type != Type::Bool() && !condition.type.IsError())
+				if (condition.type.WithoutSecret() != Type::Bool() && !condition.type.IsError())
 					AddError(
 						invariant->span,
 						"struct `invariant` expression must have type bool",
@@ -3841,6 +4275,12 @@ namespace Rhenium
 		m_allowed_modifies.clear();
 		m_allowed_reads.clear();
 		m_view_param_origin.clear();
+		m_active_target_features.clear();
+		for (const std::string& feat: m_check_options.target_features)
+			m_active_target_features.insert(feat);
+		for (const std::string& feat: m_current_function->target_features)
+			m_active_target_features.insert(feat);
+		ExpandTargetFeatureSet(m_active_target_features);
 		m_enforce_modifies       = m_current_function->has_modifies;
 		m_enforce_reads          = m_current_function->has_reads;
 		m_in_plain_assign_target = false;
@@ -3906,7 +4346,7 @@ namespace Rhenium
 			const Type     bool_type = Type::Bool();
 			ExpressionInfo condition = CheckExpression(*contract, &bool_type);
 			--m_contract_depth;
-			if (condition.type != Type::Bool() && !condition.type.IsError())
+			if (condition.type.WithoutSecret() != Type::Bool() && !condition.type.IsError())
 			{
 				AddError(
 					contract->span,
@@ -3937,7 +4377,7 @@ namespace Rhenium
 				if (!ensure)
 					continue;
 				ExpressionInfo condition = CheckExpression(*ensure, &bool_type);
-				if (condition.type != Type::Bool() && !condition.type.IsError())
+				if (condition.type.WithoutSecret() != Type::Bool() && !condition.type.IsError())
 					AddError(
 						ensure->span,
 						"`ensures` expression must have type bool",
@@ -4087,13 +4527,17 @@ namespace Rhenium
 		switch (statement.kind)
 		{
 			case Stmt::Kind::Block:
-				PushScope();
-				for (const auto& child: statement.statements)
-					CheckStatement(*child);
-				if (!m_linear_terminated)
-					CheckLinearExitScope(CurrentScopeDepth(), statement.span, "scope exit");
-				PopScope();
-				break;
+				{
+					const auto saved_features = m_active_target_features;
+					PushScope();
+					for (const auto& child: statement.statements)
+						CheckStatement(*child);
+					if (!m_linear_terminated)
+						CheckLinearExitScope(CurrentScopeDepth(), statement.span, "scope exit");
+					PopScope();
+					m_active_target_features = saved_features;
+					break;
+				}
 			case Stmt::Kind::Variable:
 				{
 					Type type                           = ResolveLocalType(statement);
@@ -4463,20 +4907,53 @@ namespace Rhenium
 					);
 					if (shift_assignment)
 					{
-						if (value.type.kind == Type::Kind::UntypedInteger)
-							MakeAssignable(
-								*statement.expression,
-								value,
-								target.type,
-								"augmented-assignment shift count"
-							);
-						if (!value.type.IsError()
-						    && (!value.type.IsInteger()
-						        || (value.type.IsConcreteInteger() && value.type.is_signed)))
+						if (value.type.is_secret)
 							AddError(
 								statement.expression->span,
-								"augmented-assignment shift count must be an unsigned integer"
+								"shift count cannot be `secret`",
+								"shift by a public count or use constant-time `ct_select` over "
+								"fixed shifts"
 							);
+						if (target.type.IsIntegerVector() && target.type.element)
+						{
+							if (value.type.kind == Type::Kind::UntypedInteger)
+								MakeAssignable(
+									*statement.expression,
+									value,
+									*target.type.element,
+									"vector shift count"
+								);
+							const bool scalar_shift_ok =
+								value.type.IsConcreteInteger() && !value.type.is_signed;
+							const bool vec_shift_ok =
+								value.type.IsIntegerVector() && value.type.element
+								&& !value.type.element->is_signed
+								&& value.type.array_length == target.type.array_length
+								&& value.type.element->bit_width == target.type.element->bit_width;
+							if (!value.type.IsError() && !scalar_shift_ok && !vec_shift_ok)
+								AddError(
+									statement.expression->span,
+									"vector shift count must be an unsigned integer or matching "
+									"unsigned vector"
+								);
+						}
+						else
+						{
+							if (value.type.kind == Type::Kind::UntypedInteger)
+								MakeAssignable(
+									*statement.expression,
+									value,
+									target.type.WithoutSecret(),
+									"augmented-assignment shift count"
+								);
+							if (!value.type.IsError()
+							    && (!value.type.IsInteger()
+							        || (value.type.IsConcreteInteger() && value.type.is_signed)))
+								AddError(
+									statement.expression->span,
+									"augmented-assignment shift count must be an unsigned integer"
+								);
+						}
 					}
 					else
 					{
@@ -4512,7 +4989,19 @@ namespace Rhenium
 								lin_it->second.state = LinearState::Live;
 						}
 					}
-					if (statement.operation != "=" && target.type.IsConcreteFloat())
+					if ((statement.operation == "/=" || statement.operation == "%=")
+					    && (target.type.is_secret || value.type.is_secret))
+					{
+						AddError(
+							statement.span,
+							"division and remainder are forbidden on `secret` values (hardware "
+							"divider is variable-time)",
+							"use shifts for powers of two or constant-time Barrett/Montgomery "
+							"reduction via `mul_wide_u64` / `umulh_u64`"
+						);
+					}
+					if (statement.operation != "="
+					    && (target.type.IsConcreteFloat() || target.type.IsFloatVector()))
 					{
 						const bool supported =
 							statement.operation == "+=" || statement.operation == "-="
@@ -4524,11 +5013,45 @@ namespace Rhenium
 								"`*=`, and `/=`"
 							);
 					}
+					else if (statement.operation != "=" && target.type.WithoutSecret() == Type::Bool())
+					{
+						const bool supported = statement.operation == "&="
+						                    || statement.operation == "|="
+						                    || statement.operation == "^=";
+						if (!supported)
+							AddError(
+								statement.span,
+								"boolean augmented assignment supports only `&=`, `|=`, and `^=`"
+							);
+					}
+					else if (statement.operation != "=" && target.type.IsVectorMask())
+					{
+						const bool supported = statement.operation == "&="
+						                    || statement.operation == "|="
+						                    || statement.operation == "^=";
+						if (!supported)
+							AddError(
+								statement.span,
+								"vector mask augmented assignment supports only `&=`, `|=`, and "
+								"`^=`"
+							);
+					}
+					else if (statement.operation != "=" && target.type.IsIntegerVector())
+					{
+						const bool supported =
+							statement.operation != "/=" && statement.operation != "%=";
+						if (!supported)
+							AddError(
+								statement.span,
+								"integer vector augmented assignment does not support `/=` or `%=`"
+							);
+					}
 					else if (statement.operation != "=" && !target.type.IsConcreteInteger())
 					{
 						AddError(
 							statement.span,
-							"augmented assignment requires an integer or floating-point lvalue"
+							"augmented assignment requires an integer, floating-point, or vector "
+							"lvalue"
 						);
 					}
 					break;
@@ -4576,21 +5099,64 @@ namespace Rhenium
 				{
 					const Type     bool_type = Type::Bool();
 					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
-					if (condition.type != Type::Bool() && !condition.type.IsError())
+					if (condition.type.is_secret)
+						AddError(
+							statement.condition->span,
+							"cannot branch on `secret` condition in `if`",
+							"use constant-time `ct_select(cond, a, b)` or `vselect(mask, a, b)` "
+							"instead"
+						);
+					else if (condition.type != Type::Bool() && !condition.type.IsError())
 						AddError(statement.condition->span, "if condition must have type bool");
-					const auto before_states = m_linear_states;
-					const bool before_term   = m_linear_terminated;
+					const auto before_states   = m_linear_states;
+					const bool before_term     = m_linear_terminated;
+					const auto before_features = m_active_target_features;
+					std::vector<std::string> then_features;
+					std::vector<std::string> else_features;
+					ExtractGuaranteedCpuFeatures(statement.condition.get(), true, then_features);
+					ExtractGuaranteedCpuFeatures(statement.condition.get(), false, else_features);
+					if (!then_features.empty())
+					{
+						for (const std::string& f: then_features)
+							m_active_target_features.insert(f);
+						ExpandTargetFeatureSet(m_active_target_features);
+					}
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					const auto then_states = m_linear_states;
 					const bool then_term   = m_linear_terminated;
 
-					m_linear_states     = before_states;
-					m_linear_terminated = before_term;
+					m_linear_states          = before_states;
+					m_linear_terminated      = before_term;
+					m_active_target_features = before_features;
+					if (!else_features.empty())
+					{
+						for (const std::string& f: else_features)
+							m_active_target_features.insert(f);
+						ExpandTargetFeatureSet(m_active_target_features);
+					}
 					if (statement.else_branch)
 						CheckStatement(*statement.else_branch);
 					const auto else_states = m_linear_states;
 					const bool else_term   = m_linear_terminated;
+
+					m_active_target_features = before_features;
+					const bool then_always_exits =
+						StatementAlwaysTerminates(statement.then_branch.get());
+					const bool else_always_exits =
+						StatementAlwaysTerminates(statement.else_branch.get());
+					if (then_always_exits && !else_always_exits && !else_features.empty())
+					{
+						for (const std::string& f: else_features)
+							m_active_target_features.insert(f);
+						ExpandTargetFeatureSet(m_active_target_features);
+					}
+					else if (else_always_exits && !then_always_exits && !then_features.empty())
+					{
+						for (const std::string& f: then_features)
+							m_active_target_features.insert(f);
+						ExpandTargetFeatureSet(m_active_target_features);
+					}
 
 					if (then_term && else_term)
 					{
@@ -4641,14 +5207,22 @@ namespace Rhenium
 				{
 					const Type     bool_type = Type::Bool();
 					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
-					if (condition.type != Type::Bool() && !condition.type.IsError())
+					if (condition.type.is_secret)
+						AddError(
+							statement.condition->span,
+							"cannot loop on `secret` condition in `while`",
+							"use a public loop bound with constant-time `ct_select(...)` inside "
+							"the body"
+						);
+					else if (condition.type != Type::Bool() && !condition.type.IsError())
 						AddError(statement.condition->span, "while condition must have type bool");
 					for (const auto& inv_expr: statement.invariants)
 					{
 						++m_contract_depth;
 						ExpressionInfo invariant = CheckExpression(*inv_expr, &bool_type);
 						--m_contract_depth;
-						if (invariant.type != Type::Bool() && !invariant.type.IsError())
+						if (invariant.type.WithoutSecret() != Type::Bool()
+						    && !invariant.type.IsError())
 							AddError(inv_expr->span, "loop invariant must have type bool");
 					}
 					if (statement.decreases)
@@ -4800,7 +5374,14 @@ namespace Rhenium
 					{
 						ExpressionInfo condition =
 							CheckExpression(*statement.condition, &bool_type);
-						if (condition.type != bool_type && !condition.type.IsError())
+						if (condition.type.is_secret)
+							AddError(
+								statement.condition->span,
+								"cannot loop on `secret` condition in `for`",
+								"use a public loop bound with constant-time `ct_select(...)` "
+								"inside the body"
+							);
+						else if (condition.type != bool_type && !condition.type.IsError())
 							AddError(
 								statement.condition->span,
 								"C-style for-loop condition must have type bool"
@@ -4811,7 +5392,8 @@ namespace Rhenium
 						++m_contract_depth;
 						ExpressionInfo invariant = CheckExpression(*inv_expr, &bool_type);
 						--m_contract_depth;
-						if (invariant.type != bool_type && !invariant.type.IsError())
+						if (invariant.type.WithoutSecret() != bool_type
+						    && !invariant.type.IsError())
 							AddError(inv_expr->span, "loop invariant must have type bool");
 					}
 					if (statement.decreases)
@@ -4884,6 +5466,12 @@ namespace Rhenium
 			case Stmt::Kind::Match:
 				{
 					ExpressionInfo value = CheckExpression(*statement.expression);
+					if (value.type.is_secret)
+						AddError(
+							statement.expression->span,
+							"cannot branch on `secret` value in `match`",
+							"use constant-time `ct_select(...)` or `vpshufb(...)` instead"
+						);
 					RequireConcreteInteger(*statement.expression, value, "a match subject");
 					if (value.type.kind == Type::Kind::Union)
 					{
@@ -5455,7 +6043,7 @@ namespace Rhenium
 					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
 					--m_assert_depth;
 					--m_contract_depth;
-					if (condition.type != Type::Bool() && !condition.type.IsError())
+					if (condition.type.WithoutSecret() != Type::Bool() && !condition.type.IsError())
 						AddError(
 							statement.condition->span,
 							"`assert` expression must have type bool",
@@ -5869,14 +6457,22 @@ namespace Rhenium
 					}
 					if (expression.text == "!")
 					{
-						if (operand.type != Type::Bool() && !operand.type.IsError())
-							AddError(expression.span, "operator `!` requires bool");
-						result.type = Type::Bool();
-						if (operand.comptime_bool)
+						if (operand.type.IsVectorMask())
 						{
-							result.comptime_bool = !(*operand.comptime_bool);
-							result.interval =
-								Interval::Exact(*result.comptime_bool ? 1 : 0);
+							result.type = operand.type;
+						}
+						else
+						{
+							if (operand.type.WithoutSecret() != Type::Bool()
+							    && !operand.type.IsError())
+								AddError(expression.span, "operator `!` requires bool or mask");
+							result.type = Type::Bool().WithSecret(operand.type.is_secret);
+							if (operand.comptime_bool)
+							{
+								result.comptime_bool = !(*operand.comptime_bool);
+								result.interval =
+									Interval::Exact(*result.comptime_bool ? 1 : 0);
+							}
 						}
 					}
 					else if (expression.text == "&")
@@ -5913,20 +6509,23 @@ namespace Rhenium
 					}
 					else if (expression.text == "~")
 					{
-						if (!operand.type.IsInteger())
+						if (!operand.type.IsInteger() && !operand.type.IsIntegerVector()
+						    && !operand.type.IsVectorMask())
 							AddError(
 								expression.span,
-								"integer unary operator requires an integer operand"
+								"integer unary operator `~` requires an integer, integer vector, "
+								"or mask operand"
 							);
 						result.type = operand.type.WithoutRefinement();
 					}
 					else
 					{
-						if (!operand.type.IsInteger() && !operand.type.IsFloat())
+						if (!operand.type.IsInteger() && !operand.type.IsFloat()
+						    && !operand.type.IsVector())
 							AddError(
 								expression.span,
-								"numeric unary operator requires an integer or floating-point "
-								"operand"
+								"numeric unary operator requires an integer, floating-point, or "
+								"vector operand"
 							);
 						if (operand.type.kind == Type::Kind::UntypedFloat)
 							MakeAssignable(
@@ -5983,13 +6582,38 @@ namespace Rhenium
 				{
 					const Type     bool_type = Type::Bool();
 					ExpressionInfo condition = CheckExpression(*expression.first, &bool_type);
-					if (condition.type != Type::Bool() && !condition.type.IsError())
+					if (condition.type.is_secret)
+						AddError(
+							expression.first->span,
+							"cannot branch on `secret` condition in ternary `?:`",
+							"use constant-time `ct_select(cond, a, b)` instead"
+						);
+					else if (condition.type != Type::Bool() && !condition.type.IsError())
 						AddError(expression.first->span, "conditional test must have type bool");
 					const Type* branch_expected =
 						expected && expected->IsConcreteInteger() ? nullptr : expected;
+					const auto               saved_features = m_active_target_features;
+					std::vector<std::string> then_features;
+					std::vector<std::string> else_features;
+					ExtractGuaranteedCpuFeatures(expression.first.get(), true, then_features);
+					ExtractGuaranteedCpuFeatures(expression.first.get(), false, else_features);
+					if (!then_features.empty())
+					{
+						for (const std::string& f: then_features)
+							m_active_target_features.insert(f);
+						ExpandTargetFeatureSet(m_active_target_features);
+					}
 					ExpressionInfo then_value =
 						CheckExpression(*expression.second, branch_expected);
+					m_active_target_features = saved_features;
+					if (!else_features.empty())
+					{
+						for (const std::string& f: else_features)
+							m_active_target_features.insert(f);
+						ExpandTargetFeatureSet(m_active_target_features);
+					}
 					ExpressionInfo else_value = CheckExpression(*expression.third, branch_expected);
+					m_active_target_features  = saved_features;
 					if (then_value.type.kind == Type::Kind::UntypedInteger
 					    && else_value.type.kind == Type::Kind::UntypedInteger && expected
 					    && expected->IsConcreteInteger())
@@ -6039,13 +6663,15 @@ namespace Rhenium
 							then_value.type,
 							"conditional branch"
 						);
-					if (then_value.type != else_value.type && !then_value.type.IsError()
-					    && !else_value.type.IsError())
+					if (then_value.type.WithoutSecret() != else_value.type.WithoutSecret()
+					    && !then_value.type.IsError() && !else_value.type.IsError())
 						AddError(
 							expression.span,
 							"conditional branches must have the same exact type"
 						);
-					result.type = then_value.type;
+					result.type = then_value.type.WithSecret(
+						then_value.type.is_secret || else_value.type.is_secret
+					);
 					if (condition.comptime_bool.has_value())
 					{
 						const ExpressionInfo& chosen =
@@ -6151,7 +6777,8 @@ namespace Rhenium
 							const std::uint32_t width = static_cast<std::uint32_t>(
 								range_end.interval.lower - range_begin.interval.lower
 							);
-							result.type = Type::Integer(width, false, "u" + std::to_string(width));
+							result.type = Type::Integer(width, false, "u" + std::to_string(width))
+							                  .WithSecret(base.type.is_secret);
 							if (width <= 64)
 								result.interval = Interval{true, 0, UnsignedMaximum(width)};
 							break;
@@ -6182,6 +6809,12 @@ namespace Rhenium
 								end_info,
 								usize_type,
 								"sub-slice end"
+							);
+						if (start_info.type.is_secret || end_info.type.is_secret)
+							AddError(
+								expression.second->span,
+								"cannot sub-slice with `secret` bounds",
+								"memory addresses and slice lengths must be public"
 							);
 						if (!start_info.type.IsError()
 						    && (!start_info.type.IsInteger()
@@ -6242,6 +6875,13 @@ namespace Rhenium
 								}
 						}
 					}
+					if (index.type.is_secret)
+						AddError(
+							expression.second->span,
+							"cannot index memory or vector lane with `secret` index",
+							"secret-dependent addressing leaks via cache/lane timing; use "
+							"in-register `vpshufb(...)` or linear scan with `ct_select(...)`"
+						);
 					if (index.type.kind == Type::Kind::UntypedInteger)
 					{
 						const Type usize_type = Type::Integer(64, false, "usize");
@@ -6251,15 +6891,28 @@ namespace Rhenium
 					    && (!index.type.IsInteger()
 					        || (index.type.IsConcreteInteger() && index.type.is_signed)))
 						AddError(expression.second->span, "index must be an unsigned integer");
-					if ((sequence.type.kind != Type::Kind::Array
-					     && sequence.type.kind != Type::Kind::DynamicArray
-					     && sequence.type.kind != Type::Kind::Slice
-					     && sequence.type.kind != Type::Kind::Pointer)
-					    || !sequence.type.element)
+					if (sequence.type.IsVector() && sequence.type.element)
+					{
+						result.type =
+							sequence.type.element->WithSecret(sequence.type.is_secret);
+						result.is_lvalue  = sequence.is_lvalue;
+						result.is_mutable = sequence.is_lvalue && sequence.is_mutable;
+					}
+					else if (sequence.type.IsVectorMask())
+					{
+						result.type       = Type::Bool().WithSecret(sequence.type.is_secret);
+						result.is_lvalue  = sequence.is_lvalue;
+						result.is_mutable = sequence.is_lvalue && sequence.is_mutable;
+					}
+					else if ((sequence.type.kind != Type::Kind::Array
+					          && sequence.type.kind != Type::Kind::DynamicArray
+					          && sequence.type.kind != Type::Kind::Slice
+					          && sequence.type.kind != Type::Kind::Pointer)
+					         || !sequence.type.element)
 					{
 						AddError(
 							expression.first->span,
-							"subscript requires an array, slice, or pointer"
+							"subscript requires an array, slice, vector, or pointer"
 						);
 						result.type = Type::Error();
 					}
@@ -6385,7 +7038,7 @@ namespace Rhenium
 					{
 						const Type     bool_type = Type::Bool();
 						ExpressionInfo body      = CheckExpression(*expression.third, &bool_type);
-						if (body.type != bool_type && !body.type.IsError())
+						if (body.type.WithoutSecret() != bool_type && !body.type.IsError())
 							AddError(
 								expression.third->span,
 								"`forall` body must have type bool",
@@ -6777,13 +7430,22 @@ namespace Rhenium
 		}
 		if (!qualified_import_call
 		    && (name == "ctz32" || name == "ctz64" || name == "clz32" || name == "clz64"
-		        || name == "bswap32" || name == "bswap64" || name == "bitreverse32")
+		        || name == "popcnt32" || name == "popcnt64" || name == "bswap16"
+		        || name == "bswap32" || name == "bswap64" || name == "bitreverse32"
+		        || name == "bitreverse64")
 		    && m_model.functions.count(name) == 0)
 		{
-			const bool is64     = (name == "ctz64" || name == "clz64" || name == "bswap64");
-			const Type arg_type = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+			const bool is16 = (name == "bswap16");
+			const bool is64 = (name == "ctz64" || name == "clz64" || name == "popcnt64"
+			                   || name == "bswap64" || name == "bitreverse64");
+			const Type arg_type =
+				is16 ? Type::Integer(16, false, "u16")
+				     : Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
 			const Type ret_type =
-				name == "bswap64" ? Type::Integer(64, false, "u64") : Type::Integer(32, false, "u32");
+				is16 ? Type::Integer(16, false, "u16")
+				     : ((name == "bswap64" || name == "bitreverse64")
+				            ? Type::Integer(64, false, "u64")
+				            : Type::Integer(32, false, "u32"));
 			if (expression.arguments.size() != 1)
 			{
 				AddError(
@@ -6794,19 +7456,29 @@ namespace Rhenium
 				return result;
 			}
 			ExpressionInfo arg = CheckExpression(*expression.arguments[0], &arg_type);
-			if (!MakeAssignable(*expression.arguments[0], arg, arg_type, "`" + name + "` argument"))
+			if (!MakeAssignable(
+					*expression.arguments[0],
+					arg,
+					arg_type.WithSecret(arg.type.is_secret),
+					"`" + name + "` argument"
+				))
 			{
 				result.type = Type::Error();
 				return result;
 			}
-			result.type = ret_type;
+			result.type = ret_type.WithSecret(arg.type.is_secret);
 			return result;
 		}
-		if (!qualified_import_call && (name == "load_le32" || name == "load_le64")
+		if (!qualified_import_call
+		    && (name == "load_le16" || name == "load_le32" || name == "load_le64"
+		        || name == "load_be16" || name == "load_be32" || name == "load_be64")
 		    && m_model.functions.count(name) == 0)
 		{
-			const bool is64     = (name == "load_le64");
-			const Type ret_type = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+			const std::uint32_t bits =
+				(name == "load_le64" || name == "load_be64") ? 64
+				: (name == "load_le32" || name == "load_be32") ? 32
+				                                               : 16;
+			const Type ret_type = Type::Integer(bits, false, "u" + std::to_string(bits));
 			const Type idx_type = Type::Integer(64, false, "usize");
 			if (expression.arguments.size() != 2)
 			{
@@ -6859,10 +7531,14 @@ namespace Rhenium
 							break;
 						}
 			}
-			result.type = ret_type;
+			const bool is_sec =
+				seq.type.is_secret || (seq.type.element && seq.type.element->is_secret);
+			result.type = ret_type.WithSecret(is_sec);
 			return result;
 		}
-		if (!qualified_import_call && (name == "store_le32" || name == "store_le64")
+		if (!qualified_import_call
+		    && (name == "store_le16" || name == "store_le32" || name == "store_le64"
+		        || name == "store_be16" || name == "store_be32" || name == "store_be64")
 		    && m_model.functions.count(name) == 0)
 		{
 			if (m_contract_depth != 0 || m_in_lemma
@@ -6871,8 +7547,11 @@ namespace Rhenium
 					expression.span,
 					"`" + name + "` cannot be used inside specifications, contracts, or lemmas"
 				);
-			const bool is64     = (name == "store_le64");
-			const Type val_type = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+			const std::uint32_t bits =
+				(name == "store_le64" || name == "store_be64") ? 64
+				: (name == "store_le32" || name == "store_be32") ? 32
+				                                                 : 16;
+			const Type val_type = Type::Integer(bits, false, "u" + std::to_string(bits));
 			const Type idx_type = Type::Integer(64, false, "usize");
 			if (expression.arguments.size() != 3)
 			{
@@ -6916,8 +7595,24 @@ namespace Rhenium
 				result.type = Type::Error();
 				return result;
 			}
+			const bool dst_sec =
+				seq.type.is_secret || (seq.type.element && seq.type.element->is_secret);
+			if (val.type.is_secret && !dst_sec)
+			{
+				AddError(
+					expression.arguments[2]->span,
+					"cannot store `secret` value into public slice without `declassify(...)`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
 			if (!MakeAssignable(*expression.arguments[1], off, idx_type, "`" + name + "` offset")
-			    || !MakeAssignable(*expression.arguments[2], val, val_type, "`" + name + "` value"))
+			    || !MakeAssignable(
+					*expression.arguments[2],
+					val,
+					val_type.WithSecret(dst_sec),
+					"`" + name + "` value"
+				))
 			{
 				result.type = Type::Error();
 				return result;
@@ -6942,6 +7637,419 @@ namespace Rhenium
 			}
 			result.type = Type::Void();
 			return result;
+		}
+		// =====================================================================
+		// Pass 9b: First-class portable assembly builtins
+		// =====================================================================
+		if (!qualified_import_call && m_model.functions.count(name) == 0)
+		{
+			auto check_out_lvalue = [&](const Expr& out_expr, const ExpressionInfo& out_info,
+			                            const Type& expected_ty, bool needs_secret) -> bool
+			{
+				if (!out_info.is_lvalue || !out_info.is_mutable)
+				{
+					AddError(
+						out_expr.span,
+						"`" + name + "` output argument must be a mutable lvalue"
+					);
+					return false;
+				}
+				if (out_info.type.WithoutSecret() != expected_ty)
+				{
+					AddError(
+						out_expr.span,
+						"`" + name + "` output argument must have type `" + expected_ty.ToString()
+							+ "`",
+						"got `" + out_info.type.ToString() + "`"
+					);
+					return false;
+				}
+				if (needs_secret && !out_info.type.is_secret)
+				{
+					AddError(
+						out_expr.span,
+						"`" + name + "` cannot write `secret` output into non-secret variable `"
+							+ out_info.type.ToString() + "`"
+					);
+					return false;
+				}
+				if (m_enforce_modifies && m_current_function)
+				{
+					if (const void* root = ResolveFrameRoot(
+							&out_expr,
+							m_model,
+							m_view_param_origin
+						))
+						for (const ParameterSymbol& p: m_current_function->parameters)
+							if (p.symbol == root && p.out && m_allowed_modifies.count(root) == 0)
+							{
+								AddError(
+									out_expr.span,
+									"cannot modify parameter `" + p.name
+										+ "` not listed in `modifies`"
+								);
+								break;
+							}
+				}
+				return true;
+			};
+
+			if (name == "addc_u32" || name == "addc_u64" || name == "subb_u32"
+			    || name == "subb_u64")
+			{
+				const bool is64 = (name == "addc_u64" || name == "subb_u64");
+				const Type ty   = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+				if (expression.arguments.size() != 4)
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires `(a, b, carry_in, out_carry)`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a        = CheckExpression(*expression.arguments[0], &ty);
+				ExpressionInfo b        = CheckExpression(*expression.arguments[1], &ty);
+				ExpressionInfo cin      = CheckExpression(*expression.arguments[2], &ty);
+				ExpressionInfo cout_arg = CheckExpression(*expression.arguments[3]);
+				if (a.type.IsError() || b.type.IsError() || cin.type.IsError()
+				    || cout_arg.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				const bool sec = a.type.is_secret || b.type.is_secret || cin.type.is_secret;
+				if (!MakeAssignable(*expression.arguments[0], a, ty.WithSecret(a.type.is_secret), "`" + name + "` lhs")
+				    || !MakeAssignable(*expression.arguments[1], b, ty.WithSecret(b.type.is_secret), "`" + name + "` rhs")
+				    || !MakeAssignable(*expression.arguments[2], cin, ty.WithSecret(cin.type.is_secret), "`" + name + "` carry_in")
+				    || !check_out_lvalue(*expression.arguments[3], cout_arg, ty, sec))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = ty.WithSecret(sec);
+				return result;
+			}
+
+			if (name == "mul_wide_u32" || name == "mul_wide_u64" || name == "mul_wide_i64"
+			    || name == "clmul_u64")
+			{
+				const bool is_i64 = (name == "mul_wide_i64");
+				const bool is32   = (name == "mul_wide_u32");
+				const Type in_ty  = is_i64 ? Type::Integer(64, true, "i64")
+				                  : is32   ? Type::Integer(32, false, "u32")
+				                           : Type::Integer(64, false, "u64");
+				const Type lo_ty  = is32 ? Type::Integer(32, false, "u32")
+				                         : Type::Integer(64, false, "u64");
+				if (expression.arguments.size() != 3)
+				{
+					AddError(expression.span, "`" + name + "` requires `(a, b, out_hi)`");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a  = CheckExpression(*expression.arguments[0], &in_ty);
+				ExpressionInfo b  = CheckExpression(*expression.arguments[1], &in_ty);
+				ExpressionInfo hi = CheckExpression(*expression.arguments[2]);
+				if (a.type.IsError() || b.type.IsError() || hi.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				const bool sec = a.type.is_secret || b.type.is_secret;
+				if (!MakeAssignable(*expression.arguments[0], a, in_ty.WithSecret(a.type.is_secret), "`" + name + "` lhs")
+				    || !MakeAssignable(*expression.arguments[1], b, in_ty.WithSecret(b.type.is_secret), "`" + name + "` rhs")
+				    || !check_out_lvalue(*expression.arguments[2], hi, in_ty, sec))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = lo_ty.WithSecret(sec);
+				return result;
+			}
+
+			if (name == "umulh_u64" || name == "smulh_i64" || name == "pext32" || name == "pext64"
+			    || name == "pdep32" || name == "pdep64")
+			{
+				const bool is_signed = (name == "smulh_i64");
+				const bool is32      = (name == "pext32" || name == "pdep32");
+				const Type ty = Type::Integer(
+					is32 ? 32 : 64,
+					is_signed,
+					is_signed ? "i64" : (is32 ? "u32" : "u64")
+				);
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires exactly 2 arguments");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0], &ty);
+				ExpressionInfo b = CheckExpression(*expression.arguments[1], &ty);
+				if (a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!MakeAssignable(*expression.arguments[0], a, ty.WithSecret(a.type.is_secret), "`" + name + "` lhs")
+				    || !MakeAssignable(*expression.arguments[1], b, ty.WithSecret(b.type.is_secret), "`" + name + "` rhs"))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = ty.WithSecret(a.type.is_secret || b.type.is_secret);
+				return result;
+			}
+
+			if (name == "clmul_u64x2")
+			{
+				if (expression.arguments.size() != 3)
+				{
+					AddError(
+						expression.span,
+						"`clmul_u64x2` requires `(u64x2 a, u64x2 b, imm)` where `imm` is 0x00, "
+						"0x01, 0x10, or 0x11"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type     vty    = *Type::ParseBuiltinVectorTypeName("u64x2");
+				const Type     u32_ty = Type::Integer(32, false, "u32");
+				ExpressionInfo a      = CheckExpression(*expression.arguments[0], &vty);
+				ExpressionInfo b      = CheckExpression(*expression.arguments[1], &vty);
+				ExpressionInfo imm    = CheckExpression(*expression.arguments[2], &u32_ty);
+				if (a.type.IsError() || b.type.IsError() || imm.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (a.type.WithoutSecret() != vty || b.type.WithoutSecret() != vty)
+				{
+					AddError(
+						expression.span,
+						"`clmul_u64x2` requires two `u64x2` vector operands"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				MakeAssignable(*expression.arguments[2], imm, u32_ty, "`clmul_u64x2` imm");
+				if (!imm.interval.known || imm.interval.lower != imm.interval.upper
+				    || (imm.interval.lower != 0x00 && imm.interval.lower != 0x01
+				        && imm.interval.lower != 0x10 && imm.interval.lower != 0x11))
+				{
+					AddError(
+						expression.arguments[2]->span,
+						"`clmul_u64x2` immediate must be a compile-time constant in `{0x00, 0x01, "
+						"0x10, 0x11}`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = vty.WithSecret(a.type.is_secret || b.type.is_secret);
+				return result;
+			}
+
+			if (name == "rotl32" || name == "rotr32" || name == "rotl64" || name == "rotr64")
+			{
+				const bool is64   = (name == "rotl64" || name == "rotr64");
+				const Type val_ty = Type::Integer(is64 ? 64 : 32, false, is64 ? "u64" : "u32");
+				const Type cnt_ty = Type::Integer(32, false, "u32");
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires `(value, count)`");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo x = CheckExpression(*expression.arguments[0], &val_ty);
+				ExpressionInfo k = CheckExpression(*expression.arguments[1], &cnt_ty);
+				if (x.type.IsError() || k.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (k.type.is_secret)
+				{
+					AddError(
+						expression.arguments[1]->span,
+						"rotate count cannot be `secret` (variable-time shift/rotate side channel)"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (!MakeAssignable(*expression.arguments[0], x, val_ty.WithSecret(x.type.is_secret), "`" + name + "` value")
+				    || !MakeAssignable(*expression.arguments[1], k, cnt_ty, "`" + name + "` count"))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = val_ty.WithSecret(x.type.is_secret);
+				return result;
+			}
+
+			if (name == "ct_select")
+			{
+				if (expression.arguments.size() != 3)
+				{
+					AddError(
+						expression.span,
+						"`ct_select` requires `(cond, when_true, when_false)`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type     bool_ty = Type::Bool();
+				ExpressionInfo cond    = CheckExpression(*expression.arguments[0], &bool_ty);
+				const Type*    br_exp  = expected && expected->IsConcreteInteger() ? nullptr : expected;
+				ExpressionInfo a       = CheckExpression(*expression.arguments[1], br_exp);
+				ExpressionInfo b       = CheckExpression(*expression.arguments[2], br_exp);
+				if (cond.type.IsError() || a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (cond.type.WithoutSecret() != Type::Bool())
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`ct_select` condition must have type `bool` or `secret bool`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (a.type.kind == Type::Kind::UntypedInteger
+				    && b.type.kind == Type::Kind::UntypedInteger && expected
+				    && expected->IsConcreteInteger())
+				{
+					MakeAssignable(*expression.arguments[1], a, *expected, "`ct_select` branch");
+					MakeAssignable(*expression.arguments[2], b, *expected, "`ct_select` branch");
+				}
+				if (a.type.kind == Type::Kind::UntypedInteger && b.type.IsConcreteInteger())
+					MakeAssignable(
+						*expression.arguments[1],
+						a,
+						b.type.WithoutSecret(),
+						"`ct_select` branch"
+					);
+				if (b.type.kind == Type::Kind::UntypedInteger && a.type.IsConcreteInteger())
+					MakeAssignable(
+						*expression.arguments[2],
+						b,
+						a.type.WithoutSecret(),
+						"`ct_select` branch"
+					);
+				if (a.type.WithoutSecret().WithoutRefinement()
+				        != b.type.WithoutSecret().WithoutRefinement()
+				    || (!a.type.IsConcreteInteger() && a.type.WithoutSecret() != Type::Bool()
+				        && !a.type.IsVector()))
+				{
+					AddError(
+						expression.span,
+						"`ct_select` requires two matching integer, bool, or SIMD vector operands",
+						"got `" + a.type.ToString() + "` and `" + b.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const bool sec = cond.type.is_secret || a.type.is_secret || b.type.is_secret;
+				result.type    = a.type.WithoutRefinement().WithSecret(sec);
+				return result;
+			}
+
+			if (name == "declassify")
+			{
+				if (expression.arguments.size() != 1)
+				{
+					AddError(expression.span, "`declassify` requires exactly 1 argument");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo arg = CheckExpression(*expression.arguments[0]);
+				if (arg.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!arg.type.is_secret)
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`declassify(...)` requires a `secret` value",
+						"got public type `" + arg.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type            = arg.type.WithoutSecret();
+				result.interval        = arg.interval;
+				result.signed_constant = arg.signed_constant;
+				return result;
+			}
+
+			if (name == "cpu_has")
+			{
+				if (m_contract_depth != 0 || m_in_lemma
+				    || (m_current_function && m_current_function->is_spec))
+					AddError(
+						expression.span,
+						"`cpu_has(...)` cannot be used inside contracts, `spec`, or `lemma`",
+						"CPU feature detection depends on the runtime host CPU"
+					);
+				if (expression.arguments.size() != 1
+				    || expression.arguments[0]->kind != Expr::Kind::String)
+				{
+					AddError(
+						expression.span,
+						"`cpu_has` requires a single string literal feature list",
+						"example: `cpu_has(\"avx2\")` or `cpu_has(\"pclmul,sse4.1\")`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				std::vector<std::string> parsed_feats;
+				std::string              feat_err;
+				if (!ParseTargetFeatureSpec(expression.arguments[0]->text, parsed_feats, feat_err))
+				{
+					AddError(expression.arguments[0]->span, feat_err);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type     = Type::Bool();
+				result.interval = Interval{true, 0, 1};
+				return result;
+			}
+
+			if (name == "prefetch_read" || name == "prefetch_write")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires `(slice, offset)`");
+					result.type = Type::Error();
+					return result;
+				}
+				const Type     idx_ty = Type::Integer(64, false, "usize");
+				ExpressionInfo seq    = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo off    = CheckExpression(*expression.arguments[1], &idx_ty);
+				if (seq.type.IsError() || off.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!seq.type.IsSequence())
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires a slice or array"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (!MakeAssignable(*expression.arguments[1], off, idx_ty, "`" + name + "` offset"))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = Type::Void();
+				return result;
+			}
 		}
 		if (!qualified_import_call && name == "simd_mismatch_u8x16"
 		    && m_model.functions.count(name) == 0)
@@ -7074,6 +8182,912 @@ namespace Rhenium
 			result.interval      = Interval::Exact(val ? 1 : 0);
 			return result;
 		}
+		// =====================================================================
+		// Pass 9a: First-class verified portable SIMD builtins
+		// =====================================================================
+		if (!qualified_import_call && m_model.functions.count(name) == 0)
+		{
+			auto check_seq_reads = [&](const Expr& seq_expr, const ExpressionInfo& seq_info)
+			{
+				if (m_enforce_reads && m_contract_depth == 0 && m_current_function
+				    && (seq_info.type.kind == Type::Kind::Slice
+				        || seq_info.type.kind == Type::Kind::Pointer))
+				{
+					if (const void* root =
+					        ResolveFrameRoot(&seq_expr, m_model, m_view_param_origin))
+						for (const ParameterSymbol& p: m_current_function->parameters)
+							if (p.symbol == root && m_allowed_reads.count(root) == 0)
+							{
+								AddError(
+									expression.span,
+									"cannot read parameter `" + p.name + "` not listed in `reads`"
+								);
+								break;
+							}
+				}
+			};
+			auto check_seq_modifies = [&](const Expr& seq_expr)
+			{
+				if (m_enforce_modifies && m_current_function)
+				{
+					if (const void* root =
+					        ResolveFrameRoot(&seq_expr, m_model, m_view_param_origin))
+						for (const ParameterSymbol& p: m_current_function->parameters)
+							if (p.symbol == root && m_allowed_modifies.count(root) == 0)
+							{
+								AddError(
+									expression.span,
+									"cannot modify parameter `" + p.name
+										+ "` not listed in `modifies`"
+								);
+								break;
+							}
+				}
+			};
+			auto parse_vec_type_arg = [&](const Expr& type_arg, bool allow_mask)
+				-> std::optional<Type>
+			{
+				if (type_arg.kind != Expr::Kind::Name)
+				{
+					AddError(
+						type_arg.span,
+						"`" + name + "` requires a SIMD "
+							+ (allow_mask ? "vector or mask" : "vector")
+							+ " type name as its first argument"
+					);
+					return std::nullopt;
+				}
+				const auto vt = Type::ParseBuiltinVectorTypeName(type_arg.text);
+				if (!vt || (!allow_mask && !vt->IsVector())
+				    || (allow_mask && !vt->IsVector() && !vt->IsVectorMask()))
+				{
+					AddError(
+						type_arg.span,
+						"`" + type_arg.text + "` is not a valid SIMD "
+							+ (allow_mask ? "vector or mask" : "vector") + " type"
+					);
+					return std::nullopt;
+				}
+				ExpressionInfo ti;
+				ti.type                       = *vt;
+				m_model.expressions[&type_arg] = ti;
+				return vt;
+			};
+
+			// Memory loads: vload(VecT, seq, off), vload_bytes(VecT, bytes, off),
+			// vload_partial(VecT, seq, off, count)
+			if (name == "vload" || name == "vload_bytes" || name == "vload_partial")
+			{
+				const bool        is_partial = (name == "vload_partial");
+				const bool        is_bytes   = (name == "vload_bytes");
+				const std::size_t need_args  = is_partial ? 4 : 3;
+				if (expression.arguments.size() != need_args)
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires " + std::to_string(need_args) + " arguments"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const auto vt = parse_vec_type_arg(*expression.arguments[0], false);
+				const Type idx_type = Type::Integer(64, false, "usize");
+				ExpressionInfo seq  = CheckExpression(*expression.arguments[1]);
+				ExpressionInfo off  = CheckExpression(*expression.arguments[2], &idx_type);
+				ExpressionInfo cnt;
+				if (is_partial)
+					cnt = CheckExpression(*expression.arguments[3], &idx_type);
+				if (!vt || seq.type.IsError() || off.type.IsError()
+				    || (is_partial && cnt.type.IsError()))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				const Type expected_elem =
+					is_bytes ? Type::Integer(8, false, "u8") : *vt->element;
+				if (!seq.type.IsSequence() || !seq.type.element
+				    || seq.type.element->WithoutSecret().WithoutRefinement() != expected_elem)
+				{
+					AddError(
+						expression.arguments[1]->span,
+						"`" + name + "` requires a `" + expected_elem.ToString()
+							+ "` slice or array",
+						"got " + seq.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (!MakeAssignable(*expression.arguments[2], off, idx_type, "`" + name + "` offset")
+				    || (is_partial
+				        && !MakeAssignable(
+							*expression.arguments[3],
+							cnt,
+							idx_type,
+							"`" + name + "` count"
+						)))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				check_seq_reads(*expression.arguments[1], seq);
+				const bool is_sec =
+					seq.type.is_secret || (seq.type.element && seq.type.element->is_secret);
+				result.type = vt->WithSecret(is_sec);
+				return result;
+			}
+
+			// Memory stores: vstore(seq, off, vec), vstore_bytes(bytes, off, vec),
+			// vstore_stream(seq, off, vec), vstore_partial(seq, off, count, vec)
+			if (name == "vstore" || name == "vstore_bytes" || name == "vstore_stream"
+			    || name == "vstore_partial")
+			{
+				const bool        is_partial = (name == "vstore_partial");
+				const bool        is_bytes   = (name == "vstore_bytes");
+				const std::size_t need_args  = is_partial ? 4 : 3;
+				if (expression.arguments.size() != need_args)
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires " + std::to_string(need_args) + " arguments"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type     idx_type = Type::Integer(64, false, "usize");
+				ExpressionInfo seq      = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo off      = CheckExpression(*expression.arguments[1], &idx_type);
+				ExpressionInfo cnt;
+				if (is_partial)
+					cnt = CheckExpression(*expression.arguments[2], &idx_type);
+				ExpressionInfo vec = CheckExpression(*expression.arguments[need_args - 1]);
+				if (seq.type.IsError() || off.type.IsError() || vec.type.IsError()
+				    || (is_partial && cnt.type.IsError()))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!vec.type.IsVector() || !vec.type.element)
+				{
+					AddError(
+						expression.arguments[need_args - 1]->span,
+						"`" + name + "` value must be a SIMD vector",
+						"got " + vec.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type expected_elem =
+					is_bytes ? Type::Integer(8, false, "u8") : *vec.type.element;
+				if (!seq.type.IsSequence() || !seq.type.element
+				    || seq.type.element->WithoutSecret().WithoutRefinement() != expected_elem)
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires a mutable `" + expected_elem.ToString()
+							+ "` slice or array",
+						"got " + seq.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const bool seq_mutable = seq.type.kind == Type::Kind::Slice
+				                           ? !seq.type.is_const
+				                           : (seq.is_mutable && !seq.type.is_const);
+				if (!seq_mutable)
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` cannot write through an immutable `const` slice or array"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const bool dst_secret =
+					seq.type.is_secret || (seq.type.element && seq.type.element->is_secret);
+				if (vec.type.is_secret && !dst_secret)
+				{
+					AddError(
+						expression.arguments[need_args - 1]->span,
+						"cannot store `secret` vector into public slice without `declassify(...)`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (!MakeAssignable(*expression.arguments[1], off, idx_type, "`" + name + "` offset")
+				    || (is_partial
+				        && !MakeAssignable(
+							*expression.arguments[2],
+							cnt,
+							idx_type,
+							"`" + name + "` count"
+						)))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				check_seq_modifies(*expression.arguments[0]);
+				result.type = Type::Void();
+				return result;
+			}
+
+			// Binary lane-wise integer/float SIMD ops: vadd_sat, vsub_sat, vmin, vmax,
+			// vabs_diff, vavg, vavg_round, vzip_lo, vzip_hi, vunzip_lo, vunzip_hi
+			if (name == "vadd_sat" || name == "vsub_sat" || name == "vmin" || name == "vmax"
+			    || name == "vabs_diff" || name == "vavg" || name == "vavg_round"
+			    || name == "vzip_lo" || name == "vzip_hi" || name == "vunzip_lo"
+			    || name == "vunzip_hi")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires exactly 2 vector arguments");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo b = CheckExpression(*expression.arguments[1]);
+				if (a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!a.type.IsVector() || a.type.WithoutSecret() != b.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires two vectors of the same type",
+						"got `" + a.type.ToString() + "` and `" + b.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const bool needs_int =
+					(name == "vadd_sat" || name == "vsub_sat" || name == "vabs_diff"
+					 || name == "vavg" || name == "vavg_round");
+				const bool needs_unsigned =
+					(name == "vabs_diff" || name == "vavg" || name == "vavg_round");
+				if (needs_int && !a.type.IsIntegerVector())
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires integer vectors",
+						"got `" + a.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (needs_unsigned && a.type.is_signed)
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires unsigned integer vectors",
+						"got `" + a.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = a.type.WithSecret(a.type.is_secret || b.type.is_secret);
+				return result;
+			}
+
+			if (name == "vabs")
+			{
+				if (expression.arguments.size() != 1)
+				{
+					AddError(expression.span, "`vabs` requires exactly 1 vector argument");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0]);
+				if (a.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!a.type.IsVector() || (!a.type.IsFloatVector() && !a.type.is_signed))
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`vabs` requires a signed integer or floating-point vector",
+						"got `" + a.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = a.type;
+				return result;
+			}
+
+			if (name == "vfma")
+			{
+				if (expression.arguments.size() != 3)
+				{
+					AddError(expression.span, "`vfma` requires 3 floating-point vector arguments");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo b = CheckExpression(*expression.arguments[1]);
+				ExpressionInfo c = CheckExpression(*expression.arguments[2]);
+				if (a.type.IsError() || b.type.IsError() || c.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!a.type.IsFloatVector() || a.type.WithoutSecret() != b.type.WithoutSecret()
+				    || a.type.WithoutSecret() != c.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"`vfma` requires three matching floating-point vectors"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = a.type;
+				return result;
+			}
+
+			// Type-parameterized vector conversions: vcast(DstVecT, v), vbitcast(DstVecT, v)
+			if (name == "vcast" || name == "vbitcast")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires `(DstVecT, value)`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const auto     dst = parse_vec_type_arg(*expression.arguments[0], false);
+				ExpressionInfo src = CheckExpression(*expression.arguments[1]);
+				if (!dst || src.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!src.type.IsVector() || !src.type.element)
+				{
+					AddError(
+						expression.arguments[1]->span,
+						"`" + name + "` source must be a SIMD vector",
+						"got `" + src.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (name == "vbitcast")
+				{
+					if (dst->bit_width != src.type.bit_width)
+					{
+						AddError(
+							expression.span,
+							"`vbitcast` requires vectors of identical total bit width",
+							"source is " + std::to_string(src.type.bit_width) + " bits, target is "
+								+ std::to_string(dst->bit_width) + " bits"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+				}
+				else
+				{
+					if (dst->array_length != src.type.array_length)
+					{
+						AddError(
+							expression.span,
+							"`vcast` requires vectors with identical lane counts",
+							"source has " + std::to_string(src.type.array_length)
+								+ " lanes, target has " + std::to_string(dst->array_length)
+						);
+						result.type = Type::Error();
+						return result;
+					}
+					if (src.type.IsFloatVector() && dst->IsIntegerVector()
+					    && m_wrapping_depth == 0)
+					{
+						AddError(
+							expression.span,
+							"float-to-integer `vcast` is only allowed inside `wrapping { ... }` "
+							"until float-vector range proofs are established"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+				}
+				result.type = dst->WithSecret(src.type.is_secret);
+				return result;
+			}
+
+			if (name == "vwiden_lo" || name == "vwiden_hi")
+			{
+				if (expression.arguments.size() != 1)
+				{
+					AddError(expression.span, "`" + name + "` requires 1 integer vector argument");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo src = CheckExpression(*expression.arguments[0]);
+				if (src.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!src.type.IsIntegerVector() || !src.type.element
+				    || src.type.array_length < 4
+				    || (src.type.element->bit_width != 8 && src.type.element->bit_width != 16
+				        && src.type.element->bit_width != 32))
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires an 8/16/32-bit integer vector with at least 4 "
+						"lanes",
+						"got `" + src.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type wide_elem = Type::Integer(
+					src.type.element->bit_width * 2,
+					src.type.element->is_signed
+				);
+				result.type = Type::Vector(wide_elem, src.type.array_length / 2)
+				                  .WithSecret(src.type.is_secret);
+				return result;
+			}
+
+			if (name == "vnarrow_sat" || name == "vnarrow_trunc")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires 2 integer vector arguments");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo lo = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo hi = CheckExpression(*expression.arguments[1]);
+				if (lo.type.IsError() || hi.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!lo.type.IsIntegerVector() || !lo.type.element
+				    || lo.type.WithoutSecret() != hi.type.WithoutSecret()
+				    || lo.type.array_length > 32
+				    || (lo.type.element->bit_width != 16 && lo.type.element->bit_width != 32
+				        && lo.type.element->bit_width != 64))
+				{
+					AddError(
+						expression.span,
+						"`" + name + "` requires two matching 16/32/64-bit integer vectors with "
+						"<= 32 lanes",
+						"got `" + lo.type.ToString() + "` and `" + hi.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type narrow_elem = Type::Integer(
+					lo.type.element->bit_width / 2,
+					lo.type.element->is_signed
+				);
+				result.type = Type::Vector(narrow_elem, lo.type.array_length * 2)
+				                  .WithSecret(lo.type.is_secret || hi.type.is_secret);
+				return result;
+			}
+
+			// Mask & select builtins
+			if (name == "vselect")
+			{
+				if (expression.arguments.size() != 3)
+				{
+					AddError(expression.span, "`vselect` requires `(mask, when_true, when_false)`");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo m = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo a = CheckExpression(*expression.arguments[1]);
+				ExpressionInfo b = CheckExpression(*expression.arguments[2]);
+				if (m.type.IsError() || a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!m.type.IsVectorMask() || !a.type.IsVector()
+				    || a.type.WithoutSecret() != b.type.WithoutSecret()
+				    || m.type.array_length != a.type.array_length)
+				{
+					AddError(
+						expression.span,
+						"`vselect` requires a matching mask and two identical vector types"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type =
+					a.type.WithSecret(m.type.is_secret || a.type.is_secret || b.type.is_secret);
+				return result;
+			}
+
+			if (name == "vmovemask" || name == "vany" || name == "vall")
+			{
+				if (expression.arguments.size() != 1)
+				{
+					AddError(expression.span, "`" + name + "` requires 1 vector mask argument");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo m = CheckExpression(*expression.arguments[0]);
+				if (m.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!m.type.IsVectorMask())
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires a vector mask (`maskN`)",
+						"got `" + m.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = (name == "vmovemask" ? Type::Integer(64, false, "u64") : Type::Bool())
+				                  .WithSecret(m.type.is_secret);
+				return result;
+			}
+
+			if (name == "vmask_first" || name == "vmask_from_bits")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires `(maskN, value)`");
+					result.type = Type::Error();
+					return result;
+				}
+				const auto mt = parse_vec_type_arg(*expression.arguments[0], true);
+				const Type val_ty = (name == "vmask_first") ? Type::Integer(64, false, "usize")
+				                                            : Type::Integer(64, false, "u64");
+				ExpressionInfo v = CheckExpression(*expression.arguments[1], &val_ty);
+				if (!mt || !mt->IsVectorMask() || v.type.IsError())
+				{
+					if (mt && !mt->IsVectorMask())
+						AddError(
+							expression.arguments[0]->span,
+							"`" + name + "` requires a mask type (`maskN`) as its first argument"
+						);
+					result.type = Type::Error();
+					return result;
+				}
+				if (!MakeAssignable(
+						*expression.arguments[1],
+						v,
+						val_ty.WithSecret(v.type.is_secret),
+						"`" + name + "` argument"
+					))
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = mt->WithSecret(v.type.is_secret);
+				return result;
+			}
+
+			if (name == "vshuffle")
+			{
+				if (expression.arguments.size() < 4)
+				{
+					AddError(
+						expression.span,
+						"`vshuffle` requires `(a, b, idx0, idx1, ...)`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo b = CheckExpression(*expression.arguments[1]);
+				if (a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!a.type.IsVector() || a.type.WithoutSecret() != b.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"`vshuffle` requires two matching SIMD vectors"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const std::uint64_t lanes = a.type.array_length;
+				if (expression.arguments.size() != 2 + lanes)
+				{
+					AddError(
+						expression.span,
+						"`vshuffle` expects " + std::to_string(lanes) + " constant lane indices"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				const Type u32_ty = Type::Integer(32, false, "u32");
+				for (std::size_t i = 2; i < expression.arguments.size(); ++i)
+				{
+					ExpressionInfo idx = CheckExpression(*expression.arguments[i], &u32_ty);
+					MakeAssignable(*expression.arguments[i], idx, u32_ty, "`vshuffle` index");
+					if (!idx.interval.known || idx.interval.lower != idx.interval.upper
+					    || idx.interval.lower >= 2 * lanes)
+					{
+						AddError(
+							expression.arguments[i]->span,
+							"`vshuffle` lane index must be a compile-time constant in `0.."
+								+ std::to_string(2 * lanes - 1) + "`"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+				}
+				result.type = a.type.WithSecret(a.type.is_secret || b.type.is_secret);
+				return result;
+			}
+
+			if (name == "vpshufb")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`vpshufb` requires `(table, indices)`");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo tbl = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo idx = CheckExpression(*expression.arguments[1]);
+				if (tbl.type.IsError() || idx.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!tbl.type.IsIntegerVector() || !tbl.type.element
+				    || tbl.type.element->bit_width != 8 || tbl.type.element->is_signed
+				    || (tbl.type.array_length != 16 && tbl.type.array_length != 32
+				        && tbl.type.array_length != 64)
+				    || tbl.type.WithoutSecret() != idx.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"`vpshufb` requires two matching `u8x16`, `u8x32`, or `u8x64` vectors",
+						"got `" + tbl.type.ToString() + "` and `" + idx.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = tbl.type.WithSecret(tbl.type.is_secret || idx.type.is_secret);
+				return result;
+			}
+
+			if (name == "vshift_lanes_left" || name == "vshift_lanes_right")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires `(vec, constant_lanes)`");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo v      = CheckExpression(*expression.arguments[0]);
+				const Type     u32_ty = Type::Integer(32, false, "u32");
+				ExpressionInfo k      = CheckExpression(*expression.arguments[1], &u32_ty);
+				if (v.type.IsError() || k.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!v.type.IsVector())
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires a SIMD vector"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				MakeAssignable(*expression.arguments[1], k, u32_ty, "`" + name + "` count");
+				if (!k.interval.known || k.interval.lower != k.interval.upper
+				    || k.interval.lower > v.type.array_length)
+				{
+					AddError(
+						expression.arguments[1]->span,
+						"`" + name + "` lane shift must be a compile-time constant in `0.."
+							+ std::to_string(v.type.array_length) + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = v.type;
+				return result;
+			}
+
+			// Horizontal reductions & dot products
+			if (name == "vhsum" || name == "vhsum_wide" || name == "vhmin" || name == "vhmax")
+			{
+				if (expression.arguments.size() != 1)
+				{
+					AddError(expression.span, "`" + name + "` requires 1 SIMD vector argument");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo v = CheckExpression(*expression.arguments[0]);
+				if (v.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!v.type.IsVector() || !v.type.element)
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires a SIMD vector",
+						"got `" + v.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (name == "vhsum_wide")
+				{
+					if (!v.type.IsIntegerVector())
+					{
+						AddError(
+							expression.arguments[0]->span,
+							"`vhsum_wide` requires an integer SIMD vector"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+					result.type = Type::Integer(64, v.type.is_signed, v.type.is_signed ? "i64" : "u64")
+					                  .WithSecret(v.type.is_secret);
+				}
+				else
+				{
+					result.type = v.type.element->WithSecret(v.type.is_secret);
+				}
+				return result;
+			}
+
+			if (name == "vsad")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`vsad` requires two matching `u8xN` vectors");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo b = CheckExpression(*expression.arguments[1]);
+				if (a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (!a.type.IsIntegerVector() || !a.type.element || a.type.element->bit_width != 8
+				    || a.type.element->is_signed
+				    || a.type.WithoutSecret() != b.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"`vsad` requires two matching `u8x8`, `u8x16`, `u8x32`, or `u8x64` vectors",
+						"got `" + a.type.ToString() + "` and `" + b.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = Type::Integer(64, false, "u64")
+				                  .WithSecret(a.type.is_secret || b.type.is_secret);
+				return result;
+			}
+
+			if (name == "vdot_i16" || name == "vdot_u8_i8" || name == "vdot_u8_u8")
+			{
+				if (expression.arguments.size() != 2)
+				{
+					AddError(expression.span, "`" + name + "` requires 2 SIMD vector arguments");
+					result.type = Type::Error();
+					return result;
+				}
+				ExpressionInfo a = CheckExpression(*expression.arguments[0]);
+				ExpressionInfo b = CheckExpression(*expression.arguments[1]);
+				if (a.type.IsError() || b.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				const bool sec = a.type.is_secret || b.type.is_secret;
+				if (name == "vdot_i16")
+				{
+					if (!a.type.IsIntegerVector() || !a.type.element
+					    || a.type.element->bit_width != 16 || !a.type.element->is_signed
+					    || a.type.WithoutSecret() != b.type.WithoutSecret()
+					    || a.type.array_length < 4)
+					{
+						AddError(
+							expression.span,
+							"`vdot_i16` requires two matching `i16x4`/`i16x8`/`i16x16`/`i16x32` "
+							"vectors"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+					result.type =
+						Type::Vector(Type::Integer(32, true, "i32"), a.type.array_length / 2)
+							.WithSecret(sec);
+					return result;
+				}
+				if (name == "vdot_u8_i8")
+				{
+					if (!a.type.IsIntegerVector() || !a.type.element
+					    || a.type.element->bit_width != 8 || a.type.element->is_signed
+					    || !b.type.IsIntegerVector() || !b.type.element
+					    || b.type.element->bit_width != 8 || !b.type.element->is_signed
+					    || a.type.array_length != b.type.array_length || a.type.array_length < 8)
+					{
+						AddError(
+							expression.span,
+							"`vdot_u8_i8` requires `(u8xN, i8xN)` with matching lane count >= 8"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+					result.type =
+						Type::Vector(Type::Integer(16, true, "i16"), a.type.array_length / 2)
+							.WithSecret(sec);
+					return result;
+				}
+				// vdot_u8_u8
+				if (!a.type.IsIntegerVector() || !a.type.element || a.type.element->bit_width != 8
+				    || a.type.element->is_signed
+				    || a.type.WithoutSecret() != b.type.WithoutSecret()
+				    || a.type.array_length < 8)
+				{
+					AddError(
+						expression.span,
+						"`vdot_u8_u8` requires two matching `u8x8`/`u8x16`/`u8x32`/`u8x64` vectors"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type =
+					Type::Vector(Type::Integer(32, false, "u32"), a.type.array_length / 4)
+						.WithSecret(sec);
+				return result;
+			}
+		}
+
+		if (!qualified_import_call && Type::ParseBuiltinVectorTypeName(name).has_value()
+		    && m_model.functions.count(name) == 0)
+		{
+			const Type target = *Type::ParseBuiltinVectorTypeName(name);
+			if (expression.arguments.size() != 1)
+			{
+				AddError(
+					expression.span,
+					"vector splat `" + name + "(value)` requires exactly one scalar argument"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			const Type     lane_type = target.IsVectorMask() ? Type::Bool() : *target.element;
+			ExpressionInfo scalar    = CheckExpression(*expression.arguments[0], &lane_type);
+			const Type     expected_lane = lane_type.WithSecret(scalar.type.is_secret);
+			if (!MakeAssignable(
+					*expression.arguments[0],
+					scalar,
+					expected_lane,
+					"vector splat value"
+				))
+			{
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = target.WithSecret(scalar.type.is_secret);
+			return result;
+		}
 		if ((!qualified_import_call
 		     && (IsIntegerTypeName(name) || IsFloatTypeName(name)
 		         || (IsCTypeAliasName(name) && name != "c_void") || name == "float8"
@@ -7121,9 +9135,10 @@ namespace Rhenium
 			}
 			const bool source_integer = source.type.IsInteger()
 			                         || source.type.kind == Type::Kind::Enum
-			                         || source.type == Type::Bool();
+			                         || source.type.WithoutSecret() == Type::Bool();
 			const bool target_integer = target.IsConcreteInteger()
-			                         || target.kind == Type::Kind::Enum || target == Type::Bool();
+			                         || target.kind == Type::Kind::Enum
+			                         || target.WithoutSecret() == Type::Bool();
 			const bool rounded_float_to_int =
 				target.IsConcreteInteger() && source.type.IsConcreteFloat()
 				&& expression.arguments[0]->kind == Expr::Kind::Call
@@ -7134,11 +9149,20 @@ namespace Rhenium
 				    || expression.arguments[0]->first->text == "ceil"
 				    || expression.arguments[0]->first->text == "round");
 			const bool alias_refinement_cast =
-				m_model.type_aliases.count(name) != 0 && source.type == target;
+				m_model.type_aliases.count(name) != 0
+				&& source.type.WithoutSecret() == target.WithoutSecret();
 			const bool allowed = alias_refinement_cast || rounded_float_to_int
 			                  || (target.IsConcreteFloat() ? source_integer || source.type.IsFloat()
 			                                               : target_integer && source_integer);
-			if (!allowed)
+			if (source.type.is_secret && target.IsConcreteFloat())
+			{
+				AddError(
+					expression.span,
+					"cannot convert `secret` value to floating point without `declassify(...)`",
+					"floating-point instructions are not constant-time"
+				);
+			}
+			else if (!allowed)
 			{
 				AddError(
 					expression.span,
@@ -7149,8 +9173,10 @@ namespace Rhenium
 					"explicit rounding operation (`trunc`, `floor`, `ceil`, or `round`)"
 				);
 			}
-			result.type = target;
-			if (!target.IsConcreteFloat() && target == Type::Bool())
+			result.type = target.IsConcreteFloat()
+			                ? target
+			                : target.WithSecret(source.type.is_secret || target.is_secret);
+			if (!target.IsConcreteFloat() && target.WithoutSecret() == Type::Bool())
 			{
 				if (source.signed_constant.known)
 					result.interval = Interval::Exact(source.signed_constant.value != 0 ? 1 : 0);
@@ -7250,6 +9276,20 @@ namespace Rhenium
 				"call to unsafe function `" + name + "` requires an `unsafe { ... }` block",
 				"wrap raw foreign or unsafe calls in an explicit `unsafe { ... }` block"
 			);
+		for (const std::string& req_feat: symbol.target_features)
+		{
+			if (m_active_target_features.count(req_feat) == 0)
+			{
+				AddError(
+					expression.span,
+					"call to `target_feature(\"" + req_feat + "\")` function `" + name
+						+ "` requires `" + req_feat + "` to be proved available at runtime",
+					"guard the call with `if (cpu_has(\"" + req_feat
+						+ "\"))` or annotate the caller with `target_feature(\"" + req_feat
+						+ "\")`"
+				);
+			}
+		}
 		if (symbol.is_spec && m_contract_depth == 0 && !m_in_lemma)
 			AddError(
 				expression.span,
@@ -7333,7 +9373,11 @@ namespace Rhenium
 				&& (argument.type.kind == Type::Kind::Array
 				    || argument.type.kind == Type::Kind::DynamicArray)
 				&& parameter.type.element && argument.type.element
-				&& *parameter.type.element == *argument.type.element;
+				&& (*parameter.type.element == *argument.type.element
+				    || (parameter.type.is_const && parameter.type.element->is_secret
+				        && !argument.type.element->is_secret
+				        && parameter.type.element->WithoutSecret()
+				               == argument.type.element->WithoutSecret()));
 			if (same_element_array_to_slice)
 			{
 				const bool array_is_mutable = argument.is_mutable && !argument.type.is_const;
@@ -7724,7 +9768,28 @@ namespace Rhenium
 			left = CheckExpression(*expression.first, floating_expected);
 			const Type* right_expected =
 				equality_op && left.type.kind == Type::Kind::Enum ? &left.type : floating_expected;
-			right = CheckExpression(*expression.second, right_expected);
+			if (expression.text == "&&" || expression.text == "||")
+			{
+				const auto               saved_features = m_active_target_features;
+				std::vector<std::string> extra;
+				ExtractGuaranteedCpuFeatures(
+					expression.first.get(),
+					expression.text == "&&",
+					extra
+				);
+				if (!extra.empty())
+				{
+					for (const std::string& f: extra)
+						m_active_target_features.insert(f);
+					ExpandTargetFeatureSet(m_active_target_features);
+				}
+				right                    = CheckExpression(*expression.second, right_expected);
+				m_active_target_features = saved_features;
+			}
+			else
+			{
+				right = CheckExpression(*expression.second, right_expected);
+			}
 		}
 		bool           operands_valid = true;
 		if (left.type.kind == Type::Kind::UntypedInteger
@@ -7741,7 +9806,12 @@ namespace Rhenium
 			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
 			              && operands_valid;
 		if (right.type.kind == Type::Kind::UntypedInteger && left.type.IsConcreteInteger())
-			operands_valid = MakeAssignable(*expression.second, right, left.type, "binary operand")
+			operands_valid = MakeAssignable(
+				                 *expression.second,
+				                 right,
+				                 IsShift(expression.text) ? left.type.WithoutSecret() : left.type,
+				                 "binary operand"
+			                 )
 			              && operands_valid;
 		if (left.type.kind == Type::Kind::UntypedFloat && right.type.IsConcreteFloat())
 			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
@@ -7773,13 +9843,28 @@ namespace Rhenium
 
 		if (expression.text == "&&" || expression.text == "||")
 		{
-			if (left.type != Type::Bool() || right.type != Type::Bool())
+			const bool ghost_ctx = m_contract_depth != 0 || m_assert_depth != 0 || m_in_lemma
+			                    || (m_current_function && m_current_function->is_spec);
+			if (!ghost_ctx && (left.type.is_secret || right.type.is_secret))
+			{
+				AddError(
+					expression.span,
+					"cannot use short-circuit logical operator `" + expression.text
+						+ "` on `secret` bool",
+					"short-circuiting branches on the left operand; use bitwise `&` / `|` on "
+					"`secret bool` or `ct_select(...)` instead"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			if (left.type.WithoutSecret() != Type::Bool()
+			    || right.type.WithoutSecret() != Type::Bool())
 			{
 				AddError(expression.span, "logical operators require two bool operands");
 				result.type = Type::Error();
 				return result;
 			}
-			result.type = Type::Bool();
+			result.type = Type::Bool().WithSecret(left.type.is_secret || right.type.is_secret);
 			if (expression.text == "&&")
 			{
 				if ((left.comptime_bool && !*left.comptime_bool)
@@ -7848,6 +9933,33 @@ namespace Rhenium
 				result.type = Type::Bool();
 				return result;
 			}
+			if (left.type.IsVector() || right.type.IsVector() || left.type.IsVectorMask()
+			    || right.type.IsVectorMask())
+			{
+				const bool combined_secret = left.type.is_secret || right.type.is_secret;
+				if (left.type.WithoutSecret() != right.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"vector comparison operands must have the same vector type",
+						"left is " + left.type.ToString() + ", right is " + right.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (left.type.IsVectorMask() && !equality_op)
+				{
+					AddError(
+						expression.span,
+						"ordered comparisons are not supported for vector masks",
+						"only `==` and `!=` are allowed on masks"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = Type::VectorMask(left.type.array_length).WithSecret(combined_secret);
+				return result;
+			}
 			if (left.type.kind == Type::Kind::UntypedInteger
 			    && right.type.kind == Type::Kind::UntypedInteger)
 			{
@@ -7859,7 +9971,8 @@ namespace Rhenium
 				result.type = Type::Error();
 				return result;
 			}
-			if (left.type != right.type && !left.type.IsError() && !right.type.IsError())
+			if (left.type.WithoutSecret() != right.type.WithoutSecret() && !left.type.IsError()
+			    && !right.type.IsError())
 			{
 				AddError(
 					expression.span,
@@ -7869,7 +9982,7 @@ namespace Rhenium
 				result.type = Type::Error();
 				return result;
 			}
-			result.type = Type::Bool();
+			result.type = Type::Bool().WithSecret(left.type.is_secret || right.type.is_secret);
 			if (!left.type.IsFloat())
 				if (const auto lhs = ExactWideConstant(left), rhs = ExactWideConstant(right);
 				    lhs && rhs)
@@ -7893,6 +10006,16 @@ namespace Rhenium
 		}
 		if (IsShift(expression.text))
 		{
+			if (right.type.is_secret)
+			{
+				AddError(
+					expression.second->span,
+					"shift count cannot be `secret`",
+					"shift by a public count or use constant-time `ct_select` over fixed shifts"
+				);
+				result.type = Type::Error();
+				return result;
+			}
 			if (left.type.kind == Type::Kind::UntypedInteger
 			    && right.type.kind == Type::Kind::UntypedInteger)
 			{
@@ -7908,6 +10031,36 @@ namespace Rhenium
 					else if (value <= (std::numeric_limits<std::uint64_t>::max() >> amount))
 						result.interval = Interval::Exact(value << amount);
 				}
+				return result;
+			}
+			if (left.type.IsIntegerVector() && left.type.element)
+			{
+				if (right.type.kind == Type::Kind::UntypedInteger)
+					MakeAssignable(
+						*expression.second,
+						right,
+						*left.type.element,
+						"vector shift count"
+					);
+				const bool scalar_shift_ok =
+					right.type.IsConcreteInteger() && !right.type.is_signed;
+				const bool vec_shift_ok =
+					right.type.IsIntegerVector() && right.type.element
+					&& !right.type.element->is_signed
+					&& right.type.array_length == left.type.array_length
+					&& right.type.element->bit_width == left.type.element->bit_width;
+				if (!right.type.IsError() && !scalar_shift_ok && !vec_shift_ok)
+				{
+					AddError(
+						expression.second->span,
+						"vector shift count must be an unsigned integer or matching unsigned "
+						"vector"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type =
+					left.type.WithSecret(left.type.is_secret || right.type.is_secret);
 				return result;
 			}
 			bool valid = true;
@@ -7975,6 +10128,75 @@ namespace Rhenium
 				}
 				return result;
 			}
+			if (left.type.IsVectorMask() || right.type.IsVectorMask())
+			{
+				const bool combined_secret = left.type.is_secret || right.type.is_secret;
+				if (!left.type.IsVectorMask()
+				    || left.type.WithoutSecret() != right.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"mask operator requires operands of the same mask type",
+						"left is " + left.type.ToString() + ", right is " + right.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (expression.text != "&" && expression.text != "|" && expression.text != "^")
+				{
+					AddError(
+						expression.span,
+						"operator `" + expression.text + "` is not defined for vector masks",
+						"vector masks support `&`, `|`, and `^`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = left.type.WithSecret(combined_secret);
+				return result;
+			}
+			if (left.type.IsVector() || right.type.IsVector())
+			{
+				const bool combined_secret = left.type.is_secret || right.type.is_secret;
+				if (!left.type.IsVector()
+				    || left.type.WithoutSecret() != right.type.WithoutSecret())
+				{
+					AddError(
+						expression.span,
+						"vector operator requires operands of the same exact vector type",
+						"left is " + left.type.ToString() + ", right is " + right.type.ToString()
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (left.type.IsFloatVector())
+				{
+					if (expression.text != "+" && expression.text != "-" && expression.text != "*"
+					    && expression.text != "/")
+					{
+						AddError(
+							expression.span,
+							"operator `" + expression.text
+								+ "` is not defined for floating-point vectors",
+							"floating-point vectors support `+`, `-`, `*`, and `/`"
+						);
+						result.type = Type::Error();
+						return result;
+					}
+				}
+				else if (expression.text == "/" || expression.text == "%")
+				{
+					AddError(
+						expression.span,
+						"integer vectors do not support hardware `/` or `%`",
+						"use shifts, reciprocals (`umulh_u64`), or scalar division"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = left.type.WithSecret(combined_secret);
+				return result;
+			}
 			if (left.type.IsFloat() || right.type.IsFloat())
 			{
 				if (!left.type.IsConcreteFloat() || left.type != right.type)
@@ -8002,7 +10224,25 @@ namespace Rhenium
 				result.type = left.type.WithoutRefinement();
 				return result;
 			}
-			if (!left.type.IsConcreteInteger() || left.type != right.type)
+			if (left.type.WithoutSecret() == Type::Bool()
+			    && right.type.WithoutSecret() == Type::Bool()
+			    && (expression.text == "&" || expression.text == "|" || expression.text == "^"))
+			{
+				result.type = Type::Bool().WithSecret(left.type.is_secret || right.type.is_secret);
+				if (left.interval.known && left.interval.lower == left.interval.upper
+				    && right.interval.known && right.interval.lower == right.interval.upper)
+				{
+					const bool a = left.interval.lower != 0;
+					const bool b = right.interval.lower != 0;
+					const bool v = expression.text == "&" ? (a && b)
+					             : expression.text == "|" ? (a || b)
+					                                      : (a != b);
+					result.interval = Interval::Exact(v ? 1 : 0);
+				}
+				return result;
+			}
+			if (!left.type.IsConcreteInteger()
+			    || left.type.WithoutSecret() != right.type.WithoutSecret())
 			{
 				AddError(
 					expression.span,
@@ -8012,7 +10252,20 @@ namespace Rhenium
 				result.type = Type::Error();
 				return result;
 			}
-			result.type = left.type.WithoutRefinement();
+			const bool combined_secret = left.type.is_secret || right.type.is_secret;
+			if (combined_secret && (expression.text == "/" || expression.text == "%"))
+			{
+				AddError(
+					expression.span,
+					"division and remainder are forbidden on `secret` values (hardware divider "
+					"is variable-time)",
+					"use shifts for powers of two or constant-time Barrett/Montgomery reduction "
+					"via `mul_wide_u64` / `umulh_u64`"
+				);
+				result.type = Type::Error();
+				return result;
+			}
+			result.type = left.type.WithoutRefinement().WithSecret(combined_secret);
 			if (result.type.is_signed && result.type.bit_width <= 64)
 			{
 				if (const auto lhs = ExactWideConstant(left), rhs = ExactWideConstant(right);
@@ -8254,6 +10507,14 @@ namespace Rhenium
 					result.interval = Interval::Exact(IntegerMaximum(result.type));
 				return result;
 			}
+			if (expression.text == "lanes"
+			    && Type::ParseBuiltinVectorTypeName(owner).has_value())
+			{
+				const Type vt   = *Type::ParseBuiltinVectorTypeName(owner);
+				result.type     = Type::Integer(64, false, "usize");
+				result.interval = Interval::Exact(vt.array_length);
+				return result;
+			}
 			if (expression.text == "min" && IsIntegerTypeName(owner))
 			{
 				TypeSyntax syntax = TypeSyntax::Named(owner, expression.first->span);
@@ -8281,6 +10542,12 @@ namespace Rhenium
 			}
 		}
 		ExpressionInfo base = CheckExpression(*expression.first);
+		if (expression.text == "lanes" && (base.type.IsVector() || base.type.IsVectorMask()))
+		{
+			result.type     = Type::Integer(64, false, "usize");
+			result.interval = Interval::Exact(base.type.array_length);
+			return result;
+		}
 		if (expression.text == "len" && base.type.IsSequence())
 		{
 			result.type = Type::Integer(64, false, "usize");
@@ -8303,8 +10570,12 @@ namespace Rhenium
 				if (field_it != found->second.field_indices.end())
 				{
 					const StructFieldSymbol& field = found->second.fields[field_it->second];
-					result.type                    = field.type;
-					result.is_lvalue               = base.is_lvalue;
+					result.type =
+						(base.type.is_secret && !field.type.IsFloat() && !field.type.IsFloatVector()
+						 && field.type.kind != Type::Kind::Void)
+							? field.type.WithSecret(true)
+							: field.type;
+					result.is_lvalue  = base.is_lvalue;
 					result.is_mutable =
 						base.is_lvalue && base.is_mutable && !field.is_const;
 					return result;
@@ -8533,6 +10804,39 @@ namespace Rhenium
 			}
 			result.type     = target;
 			result.interval = Interval::Exact(variant.tag);
+			return result;
+		}
+		if ((target.kind == Type::Kind::Vector && target.element)
+		    || target.kind == Type::Kind::VectorMask)
+		{
+			const Type elem_target =
+				target.kind == Type::Kind::VectorMask
+					? Type::Bool().WithSecret(target.is_secret)
+					: target.element->WithSecret(target.is_secret);
+			bool any_secret = target.is_secret;
+			for (const Expr::InitializerItem& item: expression.initializers)
+			{
+				if (!item.field_name.empty())
+					AddError(item.name_span, "vector literal cannot use field designators");
+				if (item.value)
+				{
+					ExpressionInfo value = CheckExpression(*item.value, &elem_target);
+					any_secret           = any_secret || value.type.is_secret;
+					MakeAssignable(
+						*item.value,
+						value,
+						elem_target.WithSecret(any_secret),
+						"vector lane initializer"
+					);
+				}
+			}
+			if (expression.initializers.size() != target.array_length)
+				AddError(
+					expression.span,
+					"vector literal has " + std::to_string(expression.initializers.size())
+						+ " lane(s), expected " + std::to_string(target.array_length)
+				);
+			result.type = target.WithSecret(any_secret);
 			return result;
 		}
 		if (target.kind == Type::Kind::Array && target.element)
@@ -8977,9 +11281,29 @@ namespace Rhenium
 		{
 			return true;
 		}
+		// Implicit public -> secret widening is sound; secret -> public requires explicit `declassify`.
+		if (target.is_secret && !value.type.is_secret
+		    && value.type.WithoutSecret() == target.WithoutSecret())
+		{
+			return true;
+		}
+		if (!target.is_secret && value.type.is_secret
+		    && value.type.WithoutSecret() == target.WithoutSecret())
+		{
+			AddError(
+				expression.span,
+				"cannot implicitly convert `secret` value to public type `" + target.ToString()
+					+ "`",
+				"use explicit `declassify(...)` at the intentional public output boundary"
+			);
+			return false;
+		}
 		if (target.kind == Type::Kind::Slice && target.element
 		    && (value.type.kind == Type::Kind::Array || value.type.kind == Type::Kind::DynamicArray)
-		    && value.type.element && *value.type.element == *target.element)
+		    && value.type.element
+		    && (*value.type.element == *target.element
+		        || (target.is_const && target.element->is_secret && !value.type.element->is_secret
+		            && value.type.element->WithoutSecret() == target.element->WithoutSecret())))
 		{
 			if (!target.is_const && (!value.is_mutable || value.type.is_const))
 			{
@@ -8994,10 +11318,29 @@ namespace Rhenium
 			return true;
 		}
 		if (target.kind == Type::Kind::Slice && value.type.kind == Type::Kind::Slice
-		    && target.element && value.type.element && *target.element == *value.type.element)
+		    && target.element && value.type.element
+		    && target.element->WithoutSecret() == value.type.element->WithoutSecret())
 		{
-			if (target.is_const && !value.type.is_const)
-				return true;
+			if (value.type.element->is_secret && !target.element->is_secret)
+			{
+				AddError(
+					expression.span,
+					"cannot convert `secret` slice to public slice without `declassify(...)`",
+					"source is `" + value.type.ToString() + "`, while destination requires `"
+						+ target.ToString() + "`"
+				);
+				return false;
+			}
+			if (!value.type.element->is_secret && target.element->is_secret && !target.is_const)
+			{
+				AddError(
+					expression.span,
+					"cannot alias mutable public slice as mutable `secret` slice",
+					"writes through `" + target.ToString() + "` would leak secrets into public `"
+						+ value.type.ToString() + "`; use `const secret` for read-only views"
+				);
+				return false;
+			}
 			if (!target.is_const && value.type.is_const)
 			{
 				AddError(
@@ -9008,6 +11351,7 @@ namespace Rhenium
 				);
 				return false;
 			}
+			return true;
 		}
 		if (value.type.kind == Type::Kind::UntypedInteger
 		    && (target.IsConcreteInteger() || target.kind == Type::Kind::Enum))
@@ -9024,10 +11368,28 @@ namespace Rhenium
 			return true;
 		}
 		if (target.kind == Type::Kind::Pointer && value.type.kind == Type::Kind::Pointer
-		    && target.element && value.type.element && *target.element == *value.type.element)
+		    && target.element && value.type.element
+		    && target.element->WithoutSecret() == value.type.element->WithoutSecret())
 		{
-			if (target.is_const && !value.type.is_const)
-				return true;
+			if (value.type.element->is_secret && !target.element->is_secret)
+			{
+				AddError(
+					expression.span,
+					"cannot convert `secret` pointer to public pointer without `declassify(...)`",
+					"source is `" + value.type.ToString() + "`, while destination requires `"
+						+ target.ToString() + "`"
+				);
+				return false;
+			}
+			if (!value.type.element->is_secret && target.element->is_secret && !target.is_const)
+			{
+				AddError(
+					expression.span,
+					"cannot alias mutable public pointer as mutable `secret` pointer",
+					"use `const secret` for read-only views"
+				);
+				return false;
+			}
 			if (!target.is_const && value.type.is_const)
 			{
 				AddError(
@@ -9038,6 +11400,7 @@ namespace Rhenium
 				);
 				return false;
 			}
+			return true;
 		}
 		if (value.type.kind == Type::Kind::UntypedFloat && target.IsConcreteFloat())
 		{

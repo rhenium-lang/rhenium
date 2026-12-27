@@ -37,7 +37,8 @@ function-decl   ::= function-modifier* (type IDENT | "lemma" IDENT) parameters
                     function-clause*
                     (block | ";") ;
 function-modifier ::= "pub" | export-modifier | "must_use" | "inline"
-                    | "extern" | "unsafe" | "spec" ;
+                    | "extern" | "unsafe" | "spec"
+                    | "target_feature" "(" STRING ")" ;
 export-modifier ::= "export" ("c" ("++")?)? ;
 parameters      ::= "(" (parameter ("," parameter)* ","?)? ")" ;
 parameter       ::= parameter-qualifier* type IDENT ;
@@ -49,11 +50,11 @@ function-clause ::= "requires" expression ";"?
                   | "decreases" expression ";"?
                   | "stack_limit" INTEGER ";"? ;
 
-type            ::= "const"? qualified-type-name type-suffix* ;
+type            ::= ("const" | "secret")* qualified-type-name type-suffix* ;
 qualified-type-name ::= IDENT ("." IDENT)? ;
 type-suffix     ::= "*" | "[" INTEGER? "]" ;
 local-type      ::= type
-                  | "const"? qualified-type-name type-suffix* "[" expression "]" ;
+                  | ("const" | "secret")* qualified-type-name type-suffix* "[" expression "]" ;
 
 block           ::= "{" statement* "}" ;
 statement       ::= block
@@ -247,3 +248,20 @@ handler `T[n] buf else { ... };` whose block must exit the enclosing scope
 (`return`, `break`, `continue`, or `goto`). Both the OOM handler and the
 success path are verified by the prover, and code generation emits no `abort()`
 call for fallible declarations.
+
+`target_feature("feat1,feat2")` annotates executable functions with required
+x86-64 (`ssse3`, `sse4.1`, `sse4.2`, `popcnt`, `pclmul`, `aes`, `avx`, `fma`,
+`avx2`, `bmi1`, `bmi2`, `adx`, `sha`, `avx512f`, `avx512dq`, `avx512bw`,
+`avx512vl`) or AArch64 (`neon`, `aes`, `pmull`, `sha2`, `crc`, `dotprod`,
+`sve`) ISA extensions. Calling a `target_feature(...)` function requires the
+feature to be proved active via an enclosing `cpu_has("...")` check or the
+caller's own `target_feature(...)` closure.
+
+`secret` qualifies integer, boolean, enum, SIMD integer-vector, mask, struct,
+union, array, slice, and pointer element types as constant-time tainted data.
+`secret` values widen implicitly from public values (`T -> secret T`) and
+forbid implicit conversion back to public without explicit `declassify(expr)`,
+as well as secret-dependent control flow, memory/lane indexing, `/` and `%`,
+and secret shift or rotate counts. Builtin SIMD vector types (`{u8,i8}x{8,16,32,64}`,
+`{u16,i16}x{4,8,16,32}`, `{u32,i32,f32}x{2,4,8,16}`, `{u64,i64,f64}x{2,4,8}`)
+and masks (`mask2`..`mask64`) are predeclared type names.

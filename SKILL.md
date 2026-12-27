@@ -140,11 +140,35 @@ minimal witness showing how the obligation can fail:
     fallible allocation across a module).
   - `stack_limit N` on functions and `--max-stack-bytes=N` enforce static
     call-graph worst-case stack budgets across modules (propagated in `.rhi`).
-- **Portable wide/bit/SIMD intrinsics & compile-time `cfg` flags**:
-  - Safe, bounds-proved intrinsics (no `unsafe` required): `load_le32`,
-    `load_le64`, `store_le32`, `store_le64`, `ctz32`, `ctz64`, `clz32`,
-    `clz64`, `bswap32`, `bswap64`, `bitreverse32`, `simd_mismatch_u8x16`
-    (portable `<16 x i8>` mismatch offset in `0..=16`).
+- **Portable SIMD, portable assembly, runtime CPU dispatch & `secret` constant-time types**:
+  - **SIMD types**: `{u8,i8}x{8,16,32,64}`, `{u16,i16}x{4,8,16,32}`,
+    `{u32,i32,f32}x{2,4,8,16}`, `{u64,i64,f64}x{2,4,8}`, and `mask2`..`mask64`.
+    Use `VecT(scalar)` splats, `VecT{...}` literals, `.lanes`, `v[i]`,
+    bounds-proved `vload`/`vload_bytes`/`vload_partial`/`vstore`/`vstore_bytes`/
+    `vstore_stream`/`vstore_partial`, `vadd_sat`/`vsub_sat`, `vmin`/`vmax`,
+    `vabs`/`vabs_diff`, `vavg`/`vavg_round`, `vfma`, `vcast`/`vwiden_lo/hi`/
+    `vnarrow_sat/trunc`/`vbitcast`, `vselect`, `vmovemask`, `vany`/`vall`,
+    `vmask_first`/`vmask_from_bits`, `vshuffle`, `vpshufb`, `vzip_lo/hi`,
+    `vunzip_lo/hi`, `vshift_lanes_left/right`, `vhsum`/`vhsum_wide`/`vhmin`/
+    `vhmax`, `vsad`, `vdot_i16`/`vdot_u8_i8`/`vdot_u8_u8`.
+  - **Portable assembly builtins**: `addc_u32/64`, `subb_u32/64`,
+    `mul_wide_u32/u64/i64`, `umulh_u64`, `smulh_i64`, `rotl32/64`, `rotr32/64`,
+    `ctz32/64`, `clz32/64`, `popcnt32/64`, `bswap16/32/64`, `bitreverse32/64`,
+    `pext32/64`, `pdep32/64`, `clmul_u64`, `clmul_u64x2`, `load_le16/32/64`,
+    `store_le16/32/64`, `load_be16/32/64`, `store_be16/32/64`, `ct_select`,
+    `prefetch_read/write`, and `simd_mismatch_u8x16`.
+  - **Runtime CPU dispatch**: annotate ISA-specialized helpers with
+    `target_feature("avx2")` / `target_feature("avx512f")` /
+    `target_feature("pclmul")` / `target_feature("pmull")` and gate callers with
+    `if (cpu_has("..."))` (or early-return `if (!cpu_has("...")) { return ...; }`).
+    Calling a `target_feature` function without compile-time dominance is a type
+    error; cross-architecture `cpu_has` probes fold to `false` at codegen.
+  - **Constant-time `secret` types**: qualify sensitive values/buffers with
+    `secret` (`secret u64`, `secret u32x8`, `const secret u8[]`). The compiler
+    forbids secret branches (`if`/`while`/`for`/`match`/`?:`/`&&`/`||`),
+    secret memory/lane indices, `/` and `%`, and secret shift/rotate counts.
+    Use bitwise `&`/`|` on `secret bool`, branchless `ct_select`/`vselect`/
+    `vpshufb`, and explicit `declassify(...)` at output boundaries.
   - `cfg("NAME")` evaluates to a compile-time `bool` controlled by
     `--cfg NAME[=true|false]` / `-D NAME[=true|false]`, pruning untaken
     branches before verification and LLVM emission.

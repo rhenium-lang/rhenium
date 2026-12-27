@@ -26,6 +26,7 @@ namespace Rhenium
 				case TokenKind::KwExport:
 				case TokenKind::KwInline:
 				case TokenKind::KwExtern:
+				case TokenKind::KwTargetFeature:
 				case TokenKind::KwSpec:
 				case TokenKind::KwLemma:
 				case TokenKind::KwForall:
@@ -36,6 +37,7 @@ namespace Rhenium
 				case TokenKind::KwWhere:
 				case TokenKind::KwMustUse:
 				case TokenKind::KwConst:
+				case TokenKind::KwSecret:
 				case TokenKind::KwNoAlias:
 				case TokenKind::KwOut:
 				case TokenKind::KwConsume:

@@ -1057,4 +1057,76 @@ requires arr.len >= 1
 			EXPECT_NE(gen.llvm_ir.find("const.struct.arg"), std::string::npos) << gen.llvm_ir;
 		}
 	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsPass9SimdTargetFeaturesCpuDispatchDualArchAndConstantTimeSelect)
+	{
+		const std::string src = R"rhn(
+target_feature("pclmul") u64x2 x86_clmul(u64x2 a, u64x2 b) {
+    return clmul_u64x2(a, b, 0x00);
+}
+target_feature("pmull") u64x2 arm_clmul(u64x2 a, u64x2 b) {
+    return clmul_u64x2(a, b, 0x00);
+}
+pub target_feature("avx2") u64 avx2_sad(const u8[] data)
+requires data.len >= 32
+{
+    return vsad(vload_bytes(u8x32, data, 0), u8x32(0));
+}
+export c u64 dispatch_clmul(u64 a, u64 b) {
+    const u64x2 va = u64x2{ a, 0 };
+    const u64x2 vb = u64x2{ b, 0 };
+    if (cpu_has("pclmul")) {
+        const u64x2 r = x86_clmul(va, vb);
+        return r[0] ^ r[1];
+    }
+    if (cpu_has("pmull")) {
+        const u64x2 r = arm_clmul(va, vb);
+        return r[0] ^ r[1];
+    }
+    u64 hi = 0;
+    return clmul_u64(a, b, hi) ^ hi;
+}
+export c u64 ct_pick(secret u64 a, secret u64 b, secret u64 x, secret u64 y) {
+    return declassify(ct_select(a == b, x, y));
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics));
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		// 1. x86-64 `--mcpu=generic` + `-g`: emits PCLMULQDQ, AVX2 psad.bw, cpuid+xgetbv helper,
+		//    noinline + target-features, vector DWARF debug info, and inline-asm barrier on secret ct_select.
+		{
+			LLVMCodegenOptions opts;
+			opts.target_triple = "x86_64-unknown-linux-gnu";
+			opts.cpu           = "generic";
+			opts.optimize      = true;
+			opts.debug_info    = true;
+			LLVMCodegenResult gen = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("llvm.x86.pclmulqdq"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("llvm.x86.avx2.psad.bw"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("__rhenium_cpu_features"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("\"target-features\"=\"+pclmul\""), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("noinline"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("asm sideeffect"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("DIFlagVector"), std::string::npos);
+		}
+
+		// 2. AArch64 cross-compile: emits NEON pmull64, getauxval(16), and target-features=+aes,+neon.
+		{
+			LLVMCodegenOptions opts;
+			opts.target_triple = "aarch64-unknown-linux-gnu";
+			opts.cpu           = "generic";
+			opts.optimize      = true;
+			LLVMCodegenResult gen = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_NE(gen.llvm_ir.find("llvm.aarch64.neon.pmull64"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("@getauxval"), std::string::npos);
+			EXPECT_NE(gen.llvm_ir.find("+aes"), std::string::npos);
+		}
+	}
 }  // namespace

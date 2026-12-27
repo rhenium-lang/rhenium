@@ -2076,4 +2076,110 @@ i32 main() {
 		EXPECT_EQ(RunExecutable(output), 0);
 		std::remove(output.c_str());
 	}
+
+	TEST(RheniumCompiler, CompilesAndRunsPass9SimdPortableAsmDispatchAndSecretCryptoEndToEnd)
+	{
+		const std::string output = TemporaryPath();
+		CompileOptions    options;
+		options.input_name  = "pass9_end_to_end.rhn";
+		options.output_path = output;
+		options.optimize    = true;
+		options.cpu         = "generic";
+		CompileResult result = Compiler().Compile(
+			R"rhn(
+target_feature("ssse3") u8x16 shuf_hw(u8x16 tbl, u8x16 idx) {
+    return vpshufb(tbl, idx);
+}
+target_feature("pclmul") u64x2 clmul_hw(u64x2 a, u64x2 b) {
+    return clmul_u64x2(a, b, 0x00);
+}
+target_feature("bmi2") u64 pext_hw(u64 v, u64 m) {
+    return pext64(v, m);
+}
+
+i32 run_all(u64 a, u64 b, u8 p10, u8 p13, u32 pf0) {
+    // 1. SIMD memory, saturating arithmetic, widen/narrow, shuffle, vpshufb, reductions.
+    u8[32] buf;
+    u8[32] out_buf;
+    for (usize i = 0; i < 32; i++)
+    invariant i <= 32
+    decreases 32 - i {
+        buf[i] = u8(i * 5);
+        out_buf[i] = 0;
+    }
+    const u8x16 v0 = vload_bytes(u8x16, buf, 0);
+    const u8x16 v1 = vload_bytes(u8x16, buf, 16);
+    const u8x16 sat = vadd_sat(v0, u8x16(240));
+    if (sat[0] != 240 || sat[4] != 255) { return 1; }
+    const u8x16 avg = vavg(u8x16(p10), u8x16(p13));
+    if (avg[0] != 11) { return 2; }
+    const u8x16 avgr = vavg_round(u8x16(p10), u8x16(p13));
+    if (avgr[0] != 12) { return 3; }
+    const u64 sad = vsad(v1, v0);
+    if (sad != 16 * 80) { return 4; }
+    vstore_partial(out_buf, 0, 5, v0);
+    if (out_buf[4] != 20 || out_buf[5] != 0) { return 5; }
+    const u8x16 loaded_p = vload_partial(u8x16, buf, 0, 3);
+    if (loaded_p[2] != 10 || loaded_p[3] != 0) { return 6; }
+
+    // 2. Carry-chain, wide multiply, rotates, popcnt, pext/pdep, endian loads, clmul.
+    u64 c_out = 0;
+    const u64 s = addc_u64(0xffffffffffffffff, 1, 0, c_out);
+    if (s != 0 || c_out != 1) { return 7; }
+    u64 b_out = 0;
+    const u64 d = subb_u64(0, 1, 0, b_out);
+    if (d != 0xffffffffffffffff || b_out != 1) { return 8; }
+    u64 m_hi = 0;
+    const u64 m_lo = mul_wide_u64(0x100000000, 0x100000000, m_hi);
+    if (m_lo != 0 || m_hi != 1 || umulh_u64(0x100000000, 0x100000000) != 1) { return 9; }
+    if (rotl32(0x80000001, 1) != 3 || rotr64(1, 1) != 0x8000000000000000) { return 10; }
+    if (popcnt32(pf0) != 16 || popcnt64(a | ~a) != 64) { return 11; }
+    if (pext32(0x12345678, 0x0f0f0f0f) != 0x2468 || pdep32(0x2468, 0x0f0f0f0f) != 0x02040608) {
+        return 12;
+    }
+    if (cpu_has("bmi2")) {
+        if (pext_hw(a, 0x0f0f0f0f0f0f0f0f) != pext64(a, 0x0f0f0f0f0f0f0f0f)) { return 13; }
+    }
+    u64 sw_hi = 0;
+    const u64 sw_lo = clmul_u64(a, b, sw_hi);
+    if (cpu_has("pclmul")) {
+        const u64x2 hw = clmul_hw(u64x2{ a, 0 }, u64x2{ b, 0 });
+        if (hw[0] != sw_lo || hw[1] != sw_hi) { return 14; }
+    }
+    if (cpu_has("ssse3")) {
+        const u8x16 idx = u8x16{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+        const u8x16 rev = shuf_hw(v0, idx);
+        if (rev[0] != v0[15] || rev[15] != v0[0]) { return 15; }
+    }
+    store_be16(out_buf, 0, 0x1234);
+    store_be32(out_buf, 4, 0x12345678);
+    store_be64(out_buf, 8, 0x0102030405060708);
+    if (load_be16(out_buf, 0) != 0x1234 || load_le16(out_buf, 0) != 0x3412
+        || load_be32(out_buf, 4) != 0x12345678 || load_be64(out_buf, 8) != 0x0102030405060708) {
+        return 16;
+    }
+
+    // 3. Constant-time `secret` arithmetic + `ct_select` + `declassify`.
+    const secret u64 sa = a;
+    const secret u64 sb = b;
+    const secret u64 pick = ct_select((sa ^ sb) != 0, sa, sb);
+    if (declassify(pick) != a) { return 17; }
+    const secret u32x4 vsel = ct_select(sa == sb, u32x4(11), u32x4(22));
+    if (declassify(vsel[0]) != 22) { return 18; }
+    return 0;
+}
+
+i32 main() {
+    return run_all(0x123456789abcdef0, 0xfedcba9876543211, 10, 13, 0xf0f0f0f0);
+}
+)rhn",
+			options
+		);
+		for (const Diagnostic& diagnostic: result.diagnostics)
+			EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(diagnostic, options.input_name);
+		ASSERT_TRUE(result.executable_linked);
+		EXPECT_EQ(RunExecutable(output), 0);
+		std::remove(output.c_str());
+	}
 }  // namespace

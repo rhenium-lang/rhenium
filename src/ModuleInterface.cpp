@@ -17,7 +17,7 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]    = {'R', 'H', 'I', '\0'};
-		constexpr std::uint32_t kFormatVer   = 4;
+		constexpr std::uint32_t kFormatVer   = 5;
 		constexpr std::size_t   kMaxDepth    = 128;
 		constexpr std::uint32_t kMaxVecItems = 65536;
 
@@ -53,6 +53,7 @@ namespace Rhenium
 				String(type.name);
 				U64(type.array_length);
 				Bool(type.is_const);
+				Bool(type.is_secret);
 				Bool(type.element != nullptr);
 				if (type.element)
 					WriteType(*type.element);
@@ -222,6 +223,7 @@ namespace Rhenium
 				type.name         = String();
 				type.array_length = U64();
 				type.is_const     = Bool();
+				type.is_secret    = Bool();
 				if (Bool())
 					type.element = std::make_unique<TypeSyntax>(ReadType(depth + 1));
 				type.array_length_expr = ReadExprOpt(depth + 1);
@@ -554,6 +556,9 @@ namespace Rhenium
 						payload.Bool(f.is_lemma);
 						payload.Bool(f.has_modifies);
 						payload.Bool(f.has_reads);
+						payload.U32(static_cast<std::uint32_t>(f.target_features.size()));
+						for (const std::string& feat: f.target_features)
+							payload.String(feat);
 						payload.U32(static_cast<std::uint32_t>(f.parameters.size()));
 						for (const auto& p: f.parameters)
 						{
@@ -869,6 +874,15 @@ namespace Rhenium
 						f->is_lemma       = reader.Bool();
 						f->has_modifies   = reader.Bool();
 						f->has_reads      = reader.Bool();
+						const std::uint32_t feat_count = reader.U32();
+						if (feat_count > kMaxVecItems)
+						{
+							reader.Fail("excessive target_feature count in module interface");
+							break;
+						}
+						f->target_features.reserve(feat_count);
+						for (std::uint32_t fi = 0; fi < feat_count && reader.Ok(); ++fi)
+							f->target_features.push_back(reader.String());
 						const std::uint32_t param_count = reader.U32();
 						if (param_count > kMaxVecItems)
 						{

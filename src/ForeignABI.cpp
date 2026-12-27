@@ -634,6 +634,11 @@ namespace Rhenium
 						return true;
 					reason = "float16 does not yet have a portable GCC C/C++ declaration ABI";
 					return false;
+				case Type::Kind::Vector:
+				case Type::Kind::VectorMask:
+					reason = "SIMD vector and mask types cannot cross C/C++ ABI boundaries "
+					         "directly; pass slices or arrays instead";
+					return false;
 				case Type::Kind::Enum:
 					return type.element
 					    && IsForeignABITypeImpl(

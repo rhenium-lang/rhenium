@@ -674,4 +674,46 @@ import math.bounds;
 		Parsed dup_pub = Parse("pub pub u32 f() { return 0; }\n");
 		EXPECT_TRUE(HasErrors(dup_pub.result.diagnostics));
 	}
+
+	TEST(RheniumParser, ParsesPass9TargetFeatureSecretAndSimdSyntax)
+	{
+		Parsed parsed = Parse(R"rhn(
+module pass9.syntax;
+
+pub target_feature("avx2,pclmul") secret u32x8 fast_mix(
+    const secret u8[] key,
+    secret const u32[] extra,
+    out secret u32x4 state
+) {
+    const secret u32x8 a = u32x8(1);
+    secret u32x8 b = u32x8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    secret const u64 k = 0;
+    _ = key.len + extra.len + state.lanes + k;
+    return a ^ b;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(parsed.result.diagnostics)) << parsed.result.diagnostics.front().message;
+		ASSERT_EQ(parsed.result.module->declarations.size(), 1u);
+		const FunctionDecl& fn = *parsed.result.module->declarations[0]->function;
+		EXPECT_TRUE(fn.is_pub);
+		ASSERT_EQ(fn.target_features.size(), 2u);
+		EXPECT_EQ(fn.target_features[0], "avx2");
+		EXPECT_EQ(fn.target_features[1], "pclmul");
+		EXPECT_TRUE(fn.return_type.is_secret);
+		EXPECT_EQ(fn.return_type.name, "u32x8");
+		ASSERT_EQ(fn.parameters.size(), 3u);
+		EXPECT_TRUE(fn.parameters[0].type.is_const);
+		ASSERT_NE(fn.parameters[0].type.element, nullptr);
+		EXPECT_TRUE(fn.parameters[0].type.element->is_secret);
+		EXPECT_TRUE(fn.parameters[1].type.is_const);
+		EXPECT_TRUE(fn.parameters[1].type.element->is_secret);
+		EXPECT_TRUE(fn.parameters[2].out);
+		EXPECT_TRUE(fn.parameters[2].type.is_secret);
+
+		Parsed bad_tf = Parse("target_feature(\"\") u32 f() { return 0; }\n");
+		EXPECT_TRUE(HasErrors(bad_tf.result.diagnostics));
+
+		Parsed tf_on_struct = Parse("target_feature(\"avx2\") struct S { u32 x; }\n");
+		EXPECT_TRUE(HasErrors(tf_on_struct.result.diagnostics));
+	}
 }  // namespace

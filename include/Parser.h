@@ -63,21 +63,23 @@ namespace Rhenium
 			Token      name
 		);
 		std::unique_ptr<Decl> ParseFunctionDeclaration(
-			ExportLinkage export_linkage,
-			bool          is_pub,
-			bool          is_must_use,
-			bool          is_inline,
-			bool          is_extern,
-			bool          is_unsafe,
-			bool          is_spec,
-			bool          is_lemma,
-			SourceSpan    begin,
-			TypeSyntax    return_type,
-			Token         name
+			ExportLinkage            export_linkage,
+			bool                     is_pub,
+			bool                     is_must_use,
+			bool                     is_inline,
+			bool                     is_extern,
+			bool                     is_unsafe,
+			bool                     is_spec,
+			bool                     is_lemma,
+			std::vector<std::string> target_features,
+			SourceSpan               begin,
+			TypeSyntax               return_type,
+			Token                    name
 		);
 		TypeSyntax ParseType(
 			bool                   leading_const        = false,
-			std::unique_ptr<Expr>* runtime_array_extent = nullptr
+			std::unique_ptr<Expr>* runtime_array_extent = nullptr,
+			bool                   leading_secret       = false
 		);
 		Parameter ParseParameter();
 

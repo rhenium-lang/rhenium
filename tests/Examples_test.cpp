@@ -126,6 +126,7 @@ namespace
             {"gregorian_to_julian_day.rhn", 0},
             {"floating_point.rhn", 0},
             {"tlv_packet.rhn", 0},
+            {"chacha20_poly1305.rhn", 0, "PASS: RFC 8439 ChaCha20-Poly1305 (constant-time + AVX2 8-block dispatch)\n"},
         };
 
 		std::size_t contract_count = 0;

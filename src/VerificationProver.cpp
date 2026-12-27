@@ -746,6 +746,8 @@ namespace Rhenium
 				case VerificationTypeKind::Integer:
 				case VerificationTypeKind::Enum: return rounded_integer_bytes(type.bit_width);
 				case VerificationTypeKind::Float: return type.bit_width / 8u;
+				case VerificationTypeKind::Vector:
+				case VerificationTypeKind::VectorMask: return type.byte_size;
 				case VerificationTypeKind::Pointer: return 8;
 				case VerificationTypeKind::Slice: return 16;
 				case VerificationTypeKind::Struct:
@@ -1904,13 +1906,70 @@ namespace Rhenium
 						term.operation = TermOperation::Convert;
 						term.left      = operand(0);
 						break;
+					case VerificationOperation::Declassify:
+						memo = operand(0);
+						return memo;
 					case VerificationOperation::RawPointer:
 					case VerificationOperation::WideLoad:
+					case VerificationOperation::WideStore:
 					case VerificationOperation::CountTrailingZeros:
 					case VerificationOperation::CountLeadingZeros:
+					case VerificationOperation::PopCount:
 					case VerificationOperation::ByteSwap:
 					case VerificationOperation::BitReverse:
+					case VerificationOperation::RotateLeft:
+					case VerificationOperation::RotateRight:
+					case VerificationOperation::BitExtractBits:
+					case VerificationOperation::BitDeposit:
+					case VerificationOperation::CarrylessMul:
+					case VerificationOperation::AddWithCarry:
+					case VerificationOperation::SubWithBorrow:
+					case VerificationOperation::MulWide:
+					case VerificationOperation::MulHigh:
+					case VerificationOperation::ConstantTimeSelect:
+					case VerificationOperation::Prefetch:
+					case VerificationOperation::CpuHas:
 					case VerificationOperation::SimdMismatch16:
+					case VerificationOperation::VectorSplat:
+					case VerificationOperation::VectorConstruct:
+					case VerificationOperation::VectorExtract:
+					case VerificationOperation::VectorInsert:
+					case VerificationOperation::VectorLoad:
+					case VerificationOperation::VectorStore:
+					case VerificationOperation::VectorSaturatingAdd:
+					case VerificationOperation::VectorSaturatingSub:
+					case VerificationOperation::VectorMin:
+					case VerificationOperation::VectorMax:
+					case VerificationOperation::VectorAbs:
+					case VerificationOperation::VectorAbsDiff:
+					case VerificationOperation::VectorAvg:
+					case VerificationOperation::VectorFma:
+					case VerificationOperation::VectorCast:
+					case VerificationOperation::VectorWidenLo:
+					case VerificationOperation::VectorWidenHi:
+					case VerificationOperation::VectorNarrowSat:
+					case VerificationOperation::VectorNarrowTrunc:
+					case VerificationOperation::VectorBitcast:
+					case VerificationOperation::VectorSelect:
+					case VerificationOperation::VectorMoveMask:
+					case VerificationOperation::VectorAny:
+					case VerificationOperation::VectorAll:
+					case VerificationOperation::VectorMaskFirst:
+					case VerificationOperation::VectorMaskFromBits:
+					case VerificationOperation::VectorShuffle:
+					case VerificationOperation::VectorTableLookup:
+					case VerificationOperation::VectorZipLo:
+					case VerificationOperation::VectorZipHi:
+					case VerificationOperation::VectorUnzipLo:
+					case VerificationOperation::VectorUnzipHi:
+					case VerificationOperation::VectorShiftLanesLeft:
+					case VerificationOperation::VectorShiftLanesRight:
+					case VerificationOperation::VectorHorizontalSum:
+					case VerificationOperation::VectorHorizontalSumWide:
+					case VerificationOperation::VectorHorizontalMin:
+					case VerificationOperation::VectorHorizontalMax:
+					case VerificationOperation::VectorSad:
+					case VerificationOperation::VectorDot:
 					case VerificationOperation::NullConstant:
 						term.operation = TermOperation::Opaque;
 						term.value     = value.value;
@@ -12544,6 +12603,796 @@ namespace Rhenium
 				facts.live_places.Set(m_terms.Place(function.id, instruction.place), 1);
 				return;
 			}
+			// Vector lane-interval propagation and element-wise safety obligations.
+			{
+				auto vector_lane_interval = [&](TermId term, const VerificationType* vt) -> Interval
+				{
+					Interval iv = EvaluateTerm(term, facts);
+					if (!iv.known && vt)
+					{
+						if (vt->kind == VerificationTypeKind::Vector && vt->element)
+						{
+							if (const VerificationType* elem = Type(vt->element))
+								iv = DeclaredInterval(*elem);
+						}
+						else if (vt->kind == VerificationTypeKind::VectorMask)
+						{
+							iv = Interval{true, 0, 1};
+						}
+					}
+					return iv;
+				};
+				if (instruction.operation == VerificationOperation::VectorSplat)
+				{
+					if (instruction.result && instruction.operand_count >= 1)
+					{
+						const Interval iv = EvaluateTerm(OperandTerm(function, instruction, 0), facts);
+						if (iv.known)
+							facts.intervals.Set(m_terms.ForValue(function.id, instruction.result), iv);
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorConstruct)
+				{
+					if (instruction.result && instruction.operand_count > 0)
+					{
+						Interval joined = EvaluateTerm(OperandTerm(function, instruction, 0), facts);
+						for (std::uint32_t oi = 1; oi < instruction.operand_count && joined.known; ++oi)
+							joined = JoinIntervals(
+								joined,
+								EvaluateTerm(OperandTerm(function, instruction, oi), facts)
+							);
+						if (joined.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								joined
+							);
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorLoad)
+				{
+					if (instruction.result)
+					{
+						const VerificationType* vt   = Type(instruction.type);
+						const VerificationType* elem =
+							(vt && vt->kind == VerificationTypeKind::Vector && vt->element)
+								? Type(vt->element)
+								: nullptr;
+						Interval lane_iv = elem ? DeclaredInterval(*elem) : Interval::Unknown();
+						if (instruction.immediate == 0 && instruction.region
+						    && InRange(instruction.region, function.regions.size()))
+						{
+							const VerificationRegion& reg =
+								function.regions[instruction.region.value];
+							if (reg.has_const_element_range)
+							{
+								const Int128 rlo = reg.const_element_min_neg
+								                     ? -static_cast<Int128>(reg.const_element_min_mag)
+								                     : static_cast<Int128>(reg.const_element_min_mag);
+								const Int128 rhi = reg.const_element_max_neg
+								                     ? -static_cast<Int128>(reg.const_element_max_mag)
+								                     : static_cast<Int128>(reg.const_element_max_mag);
+								lane_iv = Interval{true, rlo, rhi};
+							}
+						}
+						if (lane_iv.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								lane_iv
+							);
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorSaturatingAdd
+				    || instruction.operation == VerificationOperation::VectorSaturatingSub
+				    || instruction.operation == VerificationOperation::VectorMin
+				    || instruction.operation == VerificationOperation::VectorMax
+				    || instruction.operation == VerificationOperation::VectorAbsDiff
+				    || instruction.operation == VerificationOperation::VectorAvg
+				    || instruction.operation == VerificationOperation::VectorZipLo
+				    || instruction.operation == VerificationOperation::VectorZipHi
+				    || instruction.operation == VerificationOperation::VectorUnzipLo
+				    || instruction.operation == VerificationOperation::VectorUnzipHi
+				    || instruction.operation == VerificationOperation::VectorShuffle
+				    || instruction.operation == VerificationOperation::VectorTableLookup)
+				{
+					if (instruction.result && instruction.operand_count >= 2)
+					{
+						const VerificationType* vt   = Type(instruction.type);
+						const VerificationType* elem =
+							(vt && vt->kind == VerificationTypeKind::Vector && vt->element)
+								? Type(vt->element)
+								: nullptr;
+						if (elem && HasCompactDomain(*elem))
+						{
+							const TermId   lt = OperandTerm(function, instruction, 0);
+							const TermId   rt = OperandTerm(function, instruction, 1);
+							const Interval li = vector_lane_interval(lt, Type(lt));
+							const Interval ri = vector_lane_interval(rt, Type(rt));
+							const Int128   tmin = TypeMinimum(*elem);
+							const Int128   tmax = TypeMaximum(*elem);
+							auto           clamp = [&](Int128 v)
+							{ return std::max(tmin, std::min(tmax, v)); };
+							Interval out = DeclaredInterval(*elem);
+							if (li.known && ri.known)
+							{
+								if (instruction.operation == VerificationOperation::VectorSaturatingAdd)
+								{
+									const auto lo = Add128(li.lower, ri.lower);
+									const auto hi = Add128(li.upper, ri.upper);
+									if (lo && hi)
+										out = Interval{true, clamp(*lo), clamp(*hi)};
+								}
+								else if (instruction.operation
+								         == VerificationOperation::VectorSaturatingSub)
+								{
+									const auto lo = Sub128(li.lower, ri.upper);
+									const auto hi = Sub128(li.upper, ri.lower);
+									if (lo && hi)
+										out = Interval{true, clamp(*lo), clamp(*hi)};
+								}
+								else if (instruction.operation == VerificationOperation::VectorMin)
+								{
+									out = Interval{
+										true,
+										std::min(li.lower, ri.lower),
+										std::min(li.upper, ri.upper),
+									};
+								}
+								else if (instruction.operation == VerificationOperation::VectorMax)
+								{
+									out = Interval{
+										true,
+										std::max(li.lower, ri.lower),
+										std::max(li.upper, ri.upper),
+									};
+								}
+								else if (instruction.operation
+								         == VerificationOperation::VectorAbsDiff)
+								{
+									const Int128 d1 = li.upper >= ri.lower ? li.upper - ri.lower : 0;
+									const Int128 d2 = ri.upper >= li.lower ? ri.upper - li.lower : 0;
+									out = Interval{true, 0, clamp(std::max(d1, d2))};
+								}
+								else if (instruction.operation == VerificationOperation::VectorAvg)
+								{
+									const Int128 round_add = instruction.immediate ? 1 : 0;
+									const auto   lo = Add128(li.lower, ri.lower);
+									const auto   hi = Add128(li.upper, ri.upper);
+									if (lo && hi)
+										out = Interval{
+											true,
+											clamp((*lo + round_add) / 2),
+											clamp((*hi + round_add) / 2),
+										};
+								}
+								else if (instruction.operation
+								         == VerificationOperation::VectorTableLookup)
+								{
+									out = JoinIntervals(li, Interval::Exact(0));
+								}
+								else
+								{
+									out = JoinIntervals(li, ri);
+								}
+							}
+							if (out.known)
+								facts.intervals.Set(
+									m_terms.ForValue(function.id, instruction.result),
+									out
+								);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorAbs
+				    || instruction.operation == VerificationOperation::VectorWidenLo
+				    || instruction.operation == VerificationOperation::VectorWidenHi
+				    || instruction.operation == VerificationOperation::VectorShiftLanesLeft
+				    || instruction.operation == VerificationOperation::VectorShiftLanesRight)
+				{
+					if (instruction.result && instruction.operand_count >= 1)
+					{
+						const VerificationType* vt   = Type(instruction.type);
+						const VerificationType* elem =
+							(vt && vt->kind == VerificationTypeKind::Vector && vt->element)
+								? Type(vt->element)
+								: nullptr;
+						if (elem && HasCompactDomain(*elem))
+						{
+							const TermId   st = OperandTerm(function, instruction, 0);
+							const Interval si = vector_lane_interval(st, Type(st));
+							Interval       out = DeclaredInterval(*elem);
+							if (si.known)
+							{
+								if (instruction.operation == VerificationOperation::VectorWidenLo
+								    || instruction.operation
+								           == VerificationOperation::VectorWidenHi)
+								{
+									out = si;
+								}
+								else if (instruction.operation == VerificationOperation::VectorAbs)
+								{
+									const Int128 tmin = TypeMinimum(*elem);
+									if (si.lower > tmin)
+									{
+										const Int128 a1 = si.lower < 0 ? -si.lower : si.lower;
+										const Int128 a2 = si.upper < 0 ? -si.upper : si.upper;
+										const Int128 lo =
+											(si.lower <= 0 && si.upper >= 0) ? 0 : std::min(a1, a2);
+										out = Interval{true, lo, std::max(a1, a2)};
+									}
+								}
+								else
+								{
+									out = JoinIntervals(si, Interval::Exact(0));
+								}
+							}
+							if (out.known)
+								facts.intervals.Set(
+									m_terms.ForValue(function.id, instruction.result),
+									out
+								);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorCast)
+				{
+					const VerificationType* dst_vt = Type(instruction.type);
+					const VerificationType* dst_el =
+						(dst_vt && dst_vt->kind == VerificationTypeKind::Vector && dst_vt->element)
+							? Type(dst_vt->element)
+							: nullptr;
+					if (dst_el && HasCompactDomain(*dst_el) && instruction.operand_count >= 1)
+					{
+						const TermId            src_t  = OperandTerm(function, instruction, 0);
+						const VerificationType* src_vt = Type(src_t);
+						const Interval          src_iv = vector_lane_interval(src_t, src_vt);
+						const bool              src_is_int =
+							src_vt && src_vt->kind == VerificationTypeKind::Vector && src_vt->element
+							&& Type(src_vt->element) && HasCompactDomain(*Type(src_vt->element));
+						if (src_is_int && !instruction.in_wrapping)
+						{
+							const bool fits = src_iv.known && FitsType(src_iv.lower, *dst_el)
+							               && FitsType(src_iv.upper, *dst_el);
+							if (emit)
+							{
+								ProofWitness pw;
+								if (fits)
+								{
+									pw.kind             = ProofWitnessKind::IntervalArithmetic;
+									pw.operation        = VerificationOperation::Convert;
+									pw.lhs              = KernelInterval{src_iv.lower, src_iv.upper};
+									pw.target_bit_width = dst_el->bit_width;
+									pw.target_is_signed = dst_el->is_signed;
+								}
+								else
+								{
+									pw.rule_name = "vector_cast";
+								}
+								Obligation(
+									VerificationObligationKind::ConversionPreservesValue,
+									instruction.origin,
+									fits,
+									"cannot establish that `vcast` preserves every lane value",
+									"widen first, establish tighter lane bounds, or use `wrapping { "
+									"... }`",
+									{},
+									std::move(pw)
+								);
+							}
+						}
+						if (instruction.result)
+						{
+							Interval out = DeclaredInterval(*dst_el);
+							if (src_is_int && src_iv.known && FitsType(src_iv.lower, *dst_el)
+							    && FitsType(src_iv.upper, *dst_el))
+								out = src_iv;
+							if (out.known)
+								facts.intervals.Set(
+									m_terms.ForValue(function.id, instruction.result),
+									out
+								);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorNarrowSat
+				    || instruction.operation == VerificationOperation::VectorNarrowTrunc
+				    || instruction.operation == VerificationOperation::VectorBitcast)
+				{
+					if (instruction.result)
+					{
+						const VerificationType* dst_vt = Type(instruction.type);
+						const VerificationType* dst_el =
+							(dst_vt && dst_vt->kind == VerificationTypeKind::Vector
+							 && dst_vt->element)
+								? Type(dst_vt->element)
+								: nullptr;
+						if (dst_el && HasCompactDomain(*dst_el))
+						{
+							Interval out = DeclaredInterval(*dst_el);
+							if (instruction.operation == VerificationOperation::VectorNarrowSat
+							    && instruction.operand_count >= 2)
+							{
+								const Interval a = vector_lane_interval(
+									OperandTerm(function, instruction, 0),
+									Type(OperandTerm(function, instruction, 0))
+								);
+								const Interval b = vector_lane_interval(
+									OperandTerm(function, instruction, 1),
+									Type(OperandTerm(function, instruction, 1))
+								);
+								const Interval j = JoinIntervals(a, b);
+								if (j.known)
+								{
+									const Int128 tmin = TypeMinimum(*dst_el);
+									const Int128 tmax = TypeMaximum(*dst_el);
+									out = Interval{
+										true,
+										std::max(tmin, std::min(tmax, j.lower)),
+										std::max(tmin, std::min(tmax, j.upper)),
+									};
+								}
+							}
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								out
+							);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorSelect)
+				{
+					if (instruction.result && instruction.operand_count >= 3)
+					{
+						const TermId   at = OperandTerm(function, instruction, 1);
+						const TermId   bt = OperandTerm(function, instruction, 2);
+						const Interval j =
+							JoinIntervals(vector_lane_interval(at, Type(at)), vector_lane_interval(bt, Type(bt)));
+						if (j.known)
+							facts.intervals.Set(m_terms.ForValue(function.id, instruction.result), j);
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorMoveMask)
+				{
+					if (instruction.result && instruction.operand_count >= 1)
+					{
+						const VerificationType* mt    = Type(OperandTerm(function, instruction, 0));
+						const std::uint64_t     lanes = mt ? mt->array_length : 64;
+						const Int128            hi =
+							lanes >= 64 ? static_cast<Int128>(std::numeric_limits<std::uint64_t>::max())
+							            : static_cast<Int128>((std::uint64_t{1} << lanes) - 1);
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							Interval{true, 0, hi}
+						);
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorAny
+				    || instruction.operation == VerificationOperation::VectorAll)
+				{
+					if (instruction.result)
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							Interval{true, 0, 1}
+						);
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorHorizontalSumWide)
+				{
+					if (instruction.result && instruction.operand_count >= 1)
+					{
+						const TermId            vt_term = OperandTerm(function, instruction, 0);
+						const VerificationType* vt      = Type(vt_term);
+						const Interval          lane_iv = vector_lane_interval(vt_term, vt);
+						if (vt && lane_iv.known)
+						{
+							const auto lo = Mul128(lane_iv.lower, static_cast<Int128>(vt->array_length));
+							const auto hi = Mul128(lane_iv.upper, static_cast<Int128>(vt->array_length));
+							const VerificationType* rt = Type(instruction.type);
+							if (lo && hi && rt && FitsType(*lo, *rt) && FitsType(*hi, *rt))
+								facts.intervals.Set(
+									m_terms.ForValue(function.id, instruction.result),
+									Interval{true, *lo, *hi}
+								);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorHorizontalMin
+				    || instruction.operation == VerificationOperation::VectorHorizontalMax
+				    || instruction.operation == VerificationOperation::VectorHorizontalSum)
+				{
+					if (instruction.result && instruction.operand_count >= 1)
+					{
+						const TermId            vt_term = OperandTerm(function, instruction, 0);
+						const VerificationType* vt      = Type(vt_term);
+						const VerificationType* rt      = Type(instruction.type);
+						if (rt && HasCompactDomain(*rt))
+						{
+							Interval out = DeclaredInterval(*rt);
+							if (instruction.operation != VerificationOperation::VectorHorizontalSum)
+							{
+								const Interval li = vector_lane_interval(vt_term, vt);
+								if (li.known)
+									out = li;
+							}
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								out
+							);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorSad)
+				{
+					if (instruction.result && instruction.operand_count >= 2)
+					{
+						const TermId            at = OperandTerm(function, instruction, 0);
+						const TermId            bt = OperandTerm(function, instruction, 1);
+						const VerificationType* vt = Type(at);
+						const std::uint64_t     lanes = vt ? vt->array_length : 64;
+						const Interval          ai    = vector_lane_interval(at, vt);
+						const Interval          bi    = vector_lane_interval(bt, Type(bt));
+						Int128                  max_d = 255;
+						if (ai.known && bi.known)
+						{
+							const Int128 d1 = ai.upper >= bi.lower ? ai.upper - bi.lower : 0;
+							const Int128 d2 = bi.upper >= ai.lower ? bi.upper - ai.lower : 0;
+							max_d           = std::min<Int128>(255, std::max(d1, d2));
+						}
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							Interval{true, 0, static_cast<Int128>(lanes) * max_d}
+						);
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorDot)
+				{
+					if (instruction.result)
+					{
+						const VerificationType* dst_vt = Type(instruction.type);
+						const VerificationType* dst_el =
+							(dst_vt && dst_vt->kind == VerificationTypeKind::Vector
+							 && dst_vt->element)
+								? Type(dst_vt->element)
+								: nullptr;
+						if (dst_el && HasCompactDomain(*dst_el))
+						{
+							Interval out = DeclaredInterval(*dst_el);
+							if (instruction.immediate == 2)
+							{
+								// vdot_u8_u8: 4 * 255 * 255 = 260100
+								out = Interval{true, 0, 260100};
+							}
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								out
+							);
+						}
+					}
+					return;
+				}
+				if (instruction.operation == VerificationOperation::VectorExtract
+				    || instruction.operation == VerificationOperation::VectorInsert)
+				{
+					const TermId            vec_term = OperandTerm(function, instruction, 0);
+					const TermId            idx_term = OperandTerm(function, instruction, 1);
+					const VerificationType* vec_type = Type(vec_term);
+					const Interval          idx_iv   = EvaluateTerm(idx_term, facts);
+					const std::uint64_t     lanes    = vec_type ? vec_type->array_length : 0;
+					bool proved = lanes > 0 && idx_iv.known && idx_iv.lower >= 0
+					           && idx_iv.upper < static_cast<Int128>(lanes);
+					if (emit)
+					{
+						SmtFallbackOutcome smt_out;
+						if (!proved && lanes > 0)
+							smt_out = RunSmtFallback(
+								VerificationObligationKind::IndexInBounds,
+								facts,
+								[&](SmtQuery&                               q,
+								    const std::function<SmtExprId(TermId)>& tr_val,
+								    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+								{
+									const SmtExprId idx = tr_val(idx_term);
+									if (idx == kInvalidSmtExpr)
+										return kInvalidSmtExpr;
+									return q.Binary(
+										SmtExprKind::And,
+										q.Binary(SmtExprKind::Ge, idx, q.IntConst(0)),
+										q.Binary(
+											SmtExprKind::Lt,
+											idx,
+											q.IntConst(static_cast<SmtInt128>(lanes))
+										)
+									);
+								}
+							);
+						proved = proved || smt_out.proved;
+						ProofWitness pw;
+						if (smt_out.proof)
+						{
+							pw.kind   = ProofWitnessKind::FarkasTree;
+							pw.farkas = std::move(*smt_out.proof);
+						}
+						else
+						{
+							pw.rule_name = "vector_lane_bounds";
+						}
+						Obligation(
+							VerificationObligationKind::IndexInBounds,
+							instruction.origin,
+							proved,
+							"cannot establish that vector lane index is within bounds",
+							"lane index must satisfy `0 <= index < " + std::to_string(lanes) + "`",
+							std::move(smt_out.counterexample),
+							std::move(pw)
+						);
+					}
+					if (instruction.result)
+					{
+						Interval lane_iv = vector_lane_interval(vec_term, vec_type);
+						if (instruction.operation == VerificationOperation::VectorInsert
+						    && instruction.operand_count >= 3)
+							lane_iv = JoinIntervals(
+								lane_iv,
+								EvaluateTerm(OperandTerm(function, instruction, 2), facts)
+							);
+						if (lane_iv.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								lane_iv
+							);
+					}
+					return;
+				}
+				const VerificationType* inst_type = Type(instruction.type);
+				if (inst_type && inst_type->kind == VerificationTypeKind::Vector && inst_type->element)
+				{
+					const VerificationType* elem_type = Type(inst_type->element);
+					const bool is_vec_arith =
+						instruction.operation == VerificationOperation::CheckedAdd
+						|| instruction.operation == VerificationOperation::CheckedSubtract
+						|| instruction.operation == VerificationOperation::CheckedMultiply
+						|| instruction.operation == VerificationOperation::CheckedShiftLeft
+						|| instruction.operation == VerificationOperation::WrappingAdd
+						|| instruction.operation == VerificationOperation::WrappingSubtract
+						|| instruction.operation == VerificationOperation::WrappingMultiply
+						|| instruction.operation == VerificationOperation::WrappingShiftLeft
+						|| instruction.operation == VerificationOperation::ShiftRight
+						|| instruction.operation == VerificationOperation::BitAnd
+						|| instruction.operation == VerificationOperation::BitOr
+						|| instruction.operation == VerificationOperation::BitXor;
+					if (elem_type && is_vec_arith)
+					{
+						const TermId   lt    = OperandTerm(function, instruction, 0);
+						const TermId   rt    = OperandTerm(function, instruction, 1);
+						const Interval l_iv  = vector_lane_interval(lt, Type(lt));
+						const Interval r_iv  = vector_lane_interval(rt, Type(rt));
+						const bool     is_shift =
+							instruction.operation == VerificationOperation::CheckedShiftLeft
+							|| instruction.operation == VerificationOperation::WrappingShiftLeft
+							|| instruction.operation == VerificationOperation::ShiftRight;
+						bool shift_ok = !is_shift;
+						if (is_shift)
+						{
+							shift_ok = r_iv.known && r_iv.lower >= 0
+							        && r_iv.upper < static_cast<Int128>(elem_type->bit_width);
+							if (emit)
+							{
+								ProofWitness pw;
+								pw.rule_name = "vector_shift_count";
+								Obligation(
+									VerificationObligationKind::ShiftCountInRange,
+									instruction.origin,
+									shift_ok,
+									"cannot establish that vector shift count is smaller than lane "
+									"width",
+									"shift count must satisfy `0 <= count < "
+										+ std::to_string(elem_type->bit_width) + "`",
+									{},
+									std::move(pw)
+								);
+							}
+						}
+						const bool is_checked =
+							instruction.operation == VerificationOperation::CheckedAdd
+							|| instruction.operation == VerificationOperation::CheckedSubtract
+							|| instruction.operation == VerificationOperation::CheckedMultiply
+							|| instruction.operation == VerificationOperation::CheckedShiftLeft;
+						if (is_checked)
+						{
+							const bool fits = !shift_ok
+							               || BinaryResultFits(
+												  instruction.operation,
+												  *elem_type,
+												  l_iv,
+												  r_iv
+											  );
+							if (emit)
+							{
+								ProofWitness pw;
+								if (fits && shift_ok && l_iv.known && r_iv.known)
+								{
+									pw.kind             = ProofWitnessKind::IntervalArithmetic;
+									pw.operation        = instruction.operation;
+									pw.lhs              = KernelInterval{l_iv.lower, l_iv.upper};
+									pw.rhs              = KernelInterval{r_iv.lower, r_iv.upper};
+									pw.has_rhs          = true;
+									pw.target_bit_width = elem_type->bit_width;
+									pw.target_is_signed = elem_type->is_signed;
+								}
+								else
+								{
+									pw.rule_name = "vector_lane_arithmetic";
+								}
+								Obligation(
+									VerificationObligationKind::ArithmeticFits,
+									instruction.origin,
+									fits,
+									"cannot establish that vector `"
+										+ std::string(operation_name()) + "` does not overflow",
+									"establish lane bounds, use saturating `vadd_sat`/`vsub_sat`, "
+									"or wrap in `wrapping { ... }`",
+									{},
+									std::move(pw)
+								);
+							}
+						}
+						// Propagate tight lane bounds when computable.
+						Interval out_iv = DeclaredInterval(*elem_type);
+						if (l_iv.known && r_iv.known)
+						{
+							if (instruction.operation == VerificationOperation::CheckedAdd)
+							{
+								const auto lo = Add128(l_iv.lower, r_iv.lower);
+								const auto hi = Add128(l_iv.upper, r_iv.upper);
+								if (lo && hi && FitsType(*lo, *elem_type) && FitsType(*hi, *elem_type))
+									out_iv = Interval{true, *lo, *hi};
+							}
+							else if (instruction.operation == VerificationOperation::CheckedSubtract)
+							{
+								const auto lo = Sub128(l_iv.lower, r_iv.upper);
+								const auto hi = Sub128(l_iv.upper, r_iv.lower);
+								if (lo && hi && FitsType(*lo, *elem_type) && FitsType(*hi, *elem_type))
+									out_iv = Interval{true, *lo, *hi};
+							}
+							else if (instruction.operation == VerificationOperation::CheckedMultiply)
+							{
+								const Int128 a[2] = {l_iv.lower, l_iv.upper};
+								const Int128 b[2] = {r_iv.lower, r_iv.upper};
+								bool         ok   = true;
+								Int128       lo   = 0;
+								Int128       hi   = 0;
+								for (int i = 0; i < 2 && ok; ++i)
+									for (int j = 0; j < 2 && ok; ++j)
+									{
+										const auto p = Mul128(a[i], b[j]);
+										if (!p || !FitsType(*p, *elem_type))
+											ok = false;
+										else if (i == 0 && j == 0)
+											lo = hi = *p;
+										else
+										{
+											lo = std::min(lo, *p);
+											hi = std::max(hi, *p);
+										}
+									}
+								if (ok)
+									out_iv = Interval{true, lo, hi};
+							}
+							else if (instruction.operation == VerificationOperation::BitAnd
+							         && !elem_type->is_signed && l_iv.lower >= 0
+							         && r_iv.lower >= 0)
+							{
+								out_iv = Interval{true, 0, std::min(l_iv.upper, r_iv.upper)};
+							}
+							else if (instruction.operation == VerificationOperation::ShiftRight
+							         && !elem_type->is_signed && l_iv.lower >= 0
+							         && r_iv.lower >= 0
+							         && r_iv.upper < static_cast<Int128>(elem_type->bit_width))
+							{
+								const unsigned lo_s = static_cast<unsigned>(r_iv.lower);
+								const unsigned hi_s = static_cast<unsigned>(r_iv.upper);
+								out_iv = Interval{
+									true,
+									static_cast<Int128>(static_cast<UInt128>(l_iv.lower) >> hi_s),
+									static_cast<Int128>(static_cast<UInt128>(l_iv.upper) >> lo_s),
+								};
+							}
+							else if (instruction.operation == VerificationOperation::CheckedShiftLeft
+							         && !elem_type->is_signed && l_iv.lower >= 0
+							         && r_iv.lower >= 0
+							         && r_iv.upper < static_cast<Int128>(elem_type->bit_width))
+							{
+								const unsigned lo_s = static_cast<unsigned>(r_iv.lower);
+								const unsigned hi_s = static_cast<unsigned>(r_iv.upper);
+								const auto hi = Mul128(
+									l_iv.upper,
+									static_cast<Int128>(UInt128{1} << hi_s)
+								);
+								if (hi && FitsType(*hi, *elem_type))
+									out_iv = Interval{
+										true,
+										static_cast<Int128>(
+											static_cast<UInt128>(l_iv.lower) << lo_s
+										),
+										*hi,
+									};
+							}
+						}
+						if (instruction.result && out_iv.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								out_iv
+							);
+						return;
+					}
+					if (elem_type
+					    && (instruction.operation == VerificationOperation::CheckedNegate
+					        || instruction.operation == VerificationOperation::WrappingNegate
+					        || instruction.operation == VerificationOperation::BitNot))
+					{
+						const TermId   op_t  = OperandTerm(function, instruction, 0);
+						const Interval op_iv = vector_lane_interval(op_t, Type(op_t));
+						Interval       out_iv = DeclaredInterval(*elem_type);
+						if (instruction.operation == VerificationOperation::CheckedNegate)
+						{
+							bool fits = false;
+							if (op_iv.known)
+							{
+								const auto lo = Neg128(op_iv.upper);
+								const auto hi = Neg128(op_iv.lower);
+								if (lo && hi && FitsType(*lo, *elem_type)
+								    && FitsType(*hi, *elem_type))
+								{
+									fits   = true;
+									out_iv = Interval{true, *lo, *hi};
+								}
+							}
+							if (emit)
+							{
+								ProofWitness pw;
+								if (fits && op_iv.known)
+								{
+									pw.kind             = ProofWitnessKind::IntervalArithmetic;
+									pw.operation        = VerificationOperation::CheckedNegate;
+									pw.lhs              = KernelInterval{op_iv.lower, op_iv.upper};
+									pw.target_bit_width = elem_type->bit_width;
+									pw.target_is_signed = elem_type->is_signed;
+								}
+								else
+								{
+									pw.rule_name = "vector_lane_negate";
+								}
+								Obligation(
+									VerificationObligationKind::ArithmeticFits,
+									instruction.origin,
+									fits,
+									"cannot establish that vector unary `-` does not overflow",
+									"exclude signed minimum value or wrap in `wrapping { ... }`",
+									{},
+									std::move(pw)
+								);
+							}
+						}
+						if (instruction.result && out_iv.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								out_iv
+							);
+						return;
+					}
+				}
+			}
 			if (instruction.operation == VerificationOperation::CheckedAdd
 			    || instruction.operation == VerificationOperation::CheckedSubtract
 			    || instruction.operation == VerificationOperation::CheckedMultiply
@@ -13683,6 +14532,126 @@ namespace Rhenium
 				}
 				return;
 			}
+			if (instruction.operation == VerificationOperation::PopCount)
+			{
+				if (instruction.result && instruction.operand_count >= 1)
+				{
+					const TermId            arg    = OperandTerm(function, instruction, 0);
+					const VerificationType* arg_ty = Type(arg);
+					const std::uint32_t     bits   = (arg_ty && arg_ty->bit_width > 0)
+					                                   ? arg_ty->bit_width
+					                                   : 64;
+					const Interval          iv     = EvaluateTerm(arg, facts);
+					Interval                res    = Interval{true, 0, static_cast<Int128>(bits)};
+					if (iv.known && iv.lower == iv.upper && iv.lower >= 0)
+						res = Interval::Exact(
+							static_cast<Int128>(__builtin_popcountll(static_cast<std::uint64_t>(iv.lower)))
+						);
+					facts.intervals.Set(m_terms.ForValue(function.id, instruction.result), res);
+				}
+				return;
+			}
+			if (instruction.operation == VerificationOperation::AddWithCarry
+			    || instruction.operation == VerificationOperation::SubWithBorrow)
+			{
+				if (instruction.result)
+				{
+					if (instruction.immediate == 1)
+					{
+						// Carry-out / borrow-out is always strictly 0 or 1.
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							Interval{true, 0, 1}
+						);
+					}
+					else if (const VerificationType* rt = Type(instruction.type))
+					{
+						const Interval d = DeclaredInterval(*rt);
+						if (d.known)
+							facts.intervals.Set(
+								m_terms.ForValue(function.id, instruction.result),
+								d
+							);
+					}
+				}
+				return;
+			}
+			if (instruction.operation == VerificationOperation::Declassify)
+				return;
+			if (instruction.operation == VerificationOperation::CpuHas)
+			{
+				if (instruction.result)
+					facts.intervals.Set(
+						m_terms.ForValue(function.id, instruction.result),
+						Interval{true, 0, 1}
+					);
+				return;
+			}
+			if (instruction.operation == VerificationOperation::ConstantTimeSelect)
+			{
+				if (instruction.result && instruction.operand_count >= 3)
+				{
+					const TermId   ct = OperandTerm(function, instruction, 0);
+					const TermId   at = OperandTerm(function, instruction, 1);
+					const TermId   bt = OperandTerm(function, instruction, 2);
+					const Interval ci = EvaluateTerm(ct, facts);
+					const Interval ai = EvaluateTerm(at, facts);
+					const Interval bi = EvaluateTerm(bt, facts);
+					Interval       out = Interval::Unknown();
+					if (ci.known && ci.lower == 1 && ci.upper == 1)
+						out = ai;
+					else if (ci.known && ci.lower == 0 && ci.upper == 0)
+						out = bi;
+					else
+						out = JoinIntervals(ai, bi);
+					if (out.known)
+						facts.intervals.Set(m_terms.ForValue(function.id, instruction.result), out);
+				}
+				return;
+			}
+			if (instruction.operation == VerificationOperation::RotateLeft
+			    || instruction.operation == VerificationOperation::RotateRight)
+			{
+				const VerificationType* rt = Type(instruction.type);
+				if (emit && !instruction.in_wrapping && rt && instruction.operand_count >= 2)
+				{
+					const TermId   ct     = OperandTerm(function, instruction, 1);
+					const Interval ci     = EvaluateTerm(ct, facts);
+					const bool     proved = ci.known && ci.lower >= 0
+					                     && ci.upper < static_cast<Int128>(rt->bit_width);
+					Obligation(
+						VerificationObligationKind::ShiftCountInRange,
+						instruction.origin,
+						proved,
+						"cannot establish that rotate count is less than the operand bit width",
+						"rotate count must satisfy `0 <= count < " + std::to_string(rt->bit_width)
+							+ "`"
+					);
+				}
+				if (instruction.result && rt && HasCompactDomain(*rt))
+					facts.intervals.Set(
+						m_terms.ForValue(function.id, instruction.result),
+						DeclaredInterval(*rt)
+					);
+				return;
+			}
+			if (instruction.operation == VerificationOperation::MulWide
+			    || instruction.operation == VerificationOperation::MulHigh
+			    || instruction.operation == VerificationOperation::BitExtractBits
+			    || instruction.operation == VerificationOperation::BitDeposit
+			    || instruction.operation == VerificationOperation::CarrylessMul)
+			{
+				if (instruction.result)
+				{
+					const VerificationType* rt = Type(instruction.type);
+					if (rt && HasCompactDomain(*rt))
+						facts.intervals.Set(
+							m_terms.ForValue(function.id, instruction.result),
+							DeclaredInterval(*rt)
+						);
+				}
+				return;
+			}
 			if (instruction.operation == VerificationOperation::SimdMismatch16)
 			{
 				if (instruction.result)
@@ -14418,7 +15387,9 @@ namespace Rhenium
 					InvalidateRegionAndAliases(function, instruction.region, facts);
 				}
 			}
-			if (instruction.operation == VerificationOperation::Discard
+			if ((instruction.operation == VerificationOperation::Discard
+			     || instruction.operation == VerificationOperation::VectorStore
+			     || instruction.operation == VerificationOperation::WideStore)
 			    && instruction.effect_count > 0)
 			{
 				for (std::uint32_t effect_index = instruction.first_effect;
@@ -16506,6 +17477,8 @@ namespace Rhenium
 								record_dead(iid, inst, VerificationObligationKind::FloatToIntFits);
 								break;
 							case VerificationOperation::Index:
+							case VerificationOperation::VectorExtract:
+							case VerificationOperation::VectorInsert:
 								if (!inst.in_unsafe)
 									record_dead(iid, inst, VerificationObligationKind::IndexInBounds);
 								break;
@@ -16763,6 +17736,7 @@ namespace Rhenium
 			h.U32(t.bit_width);
 			h.Bool(t.is_signed);
 			h.Bool(t.is_const);
+			h.Bool(t.is_secret);
 			HashVerificationType(h, mod, t.element, depth + 1);
 		}
 
@@ -16847,6 +17821,9 @@ namespace Rhenium
 			h.Bool(fn.has_explicit_ensures);
 			h.Bool(fn.has_explicit_modifies);
 			h.U64(fn.modifies_mask);
+			h.U64(fn.target_features.size());
+			for (const std::string& feat: fn.target_features)
+				h.Str(feat);
 			h.U32(fn.entry.value);
 			h.U32(fn.ensures_block.value);
 

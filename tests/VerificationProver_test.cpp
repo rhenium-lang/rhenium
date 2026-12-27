@@ -3390,4 +3390,72 @@ requires start <= end && end <= buf.len && buf.len <= 1000
 				<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
 		}
 	}
+
+	TEST(RheniumVerificationProver, ProvesAndRejectsPass9SimdAndPortableAssemblyObligations)
+	{
+		// 1. Positive suite: proved vload/vstore bounds, lane-wide overflow-free arithmetic,
+		//    vwiden_lo exact range preservation, vhsum_wide, vmovemask/popcnt/addc carry bounds,
+		//    and bounds-proved prefetch.
+		ProvedSource ok = Prove(R"rhn(
+u64 simd_and_asm_proved(const u8[] src, u8[] dst, u32 a, u32 b)
+requires src.len >= 32
+requires dst.len >= 32
+requires a <= 1000 && b <= 1000
+ensures result <= 100000
+{
+    prefetch_read(src, 0);
+    prefetch_write(dst, 16);
+    const u8x16 va = vload_bytes(u8x16, src, 0);
+    const u8x16 vb = vload_bytes(u8x16, src, 16);
+    const u16x8 wa = vwiden_lo(va);
+    const u16x8 wb = vwiden_lo(vb);
+    // Each lane of wa, wb is proved in 0..255, so wa + wb <= 510 never overflows u16!
+    const u16x8 wsum = wa + wb;
+    const u64 total = vhsum_wide(wsum); // <= 8 * 510 = 4080
+    vstore_bytes(dst, 0, vadd_sat(va, vb));
+    const u64 mm = vmovemask(va == vb); // proved in 0..65535
+    const u32 pc = popcnt32(a ^ b);     // proved in 0..32
+    u32 carry = 0;
+    const u32 lo = addc_u32(a, b, 0, carry); // carry proved in 0..1
+    const u32 rot = rotl32(lo, pc & 31);
+    _ = rot;
+    return total + mm + u64(pc) + u64(carry);
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(ok.verification.module).empty());
+		EXPECT_TRUE(ok.proof.complete)
+			<< (ok.proof.diagnostics.empty() ? "" : ok.proof.diagnostics.front().message);
+
+		// 2. Rejects out-of-bounds `vload_bytes`, unchecked vector overflow outside `wrapping`,
+		//    out-of-bounds lane extract, and out-of-range rotate count.
+		ProvedSource bad_vload = Prove(R"rhn(
+u8x16 bad(const u8[] src) requires src.len == 15 {
+    return vload_bytes(u8x16, src, 0);
+}
+)rhn");
+		EXPECT_FALSE(bad_vload.proof.complete);
+
+		ProvedSource bad_vadd = Prove(R"rhn(
+u8x16 bad(u8x16 a, u8x16 b) {
+    return a + b;
+}
+)rhn");
+		EXPECT_FALSE(bad_vadd.proof.complete);
+
+		ProvedSource bad_lane = Prove(R"rhn(
+u8 bad(u8x16 v, usize idx) requires idx <= 16 {
+    return v[idx];
+}
+)rhn");
+		EXPECT_FALSE(bad_lane.proof.complete);
+
+		ProvedSource bad_rot = Prove(R"rhn(
+u32 bad(u32 x, u32 s) {
+    return rotl32(x, s);
+}
+)rhn");
+		EXPECT_FALSE(bad_rot.proof.complete);
+	}
 }  // namespace

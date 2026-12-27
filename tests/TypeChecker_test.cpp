@@ -2328,4 +2328,103 @@ u8 use_const_arrays() {
 			EXPECT_TRUE(HasMessage(bad_param, "compile-time constant"));
 		}
 	}
+
+	TEST(RheniumTypeChecker, EnforcesPass9SimdTargetFeatureDispatchAndSecretNonInterference)
+	{
+		// 1. Valid `target_feature` implication closure, guard clauses (`if`, early-return, `&&`, `?:`),
+		//    and constant-time `secret` operations + explicit `declassify`.
+		{
+			Checked ok = TypeCheck(R"rhn(
+target_feature("ssse3") u8x16 shuf_helper(u8x16 t, u8x16 i) {
+    return vpshufb(t, i);
+}
+target_feature("avx2") u8x16 avx2_calls_ssse3(u8x16 t, u8x16 i) {
+    return shuf_helper(t, i);
+}
+u8x16 dispatch_guard(u8x16 t, u8x16 i) {
+    if (!cpu_has("avx2")) {
+        return t;
+    }
+    return avx2_calls_ssse3(t, i);
+}
+u8x16 dispatch_ternary(u8x16 t, u8x16 i) {
+    return cpu_has("avx2") ? avx2_calls_ssse3(t, i) : t;
+}
+u64 secret_ok(const secret u8[] key, secret u64 a, secret u64 b)
+requires key.len == 8
+requires a < 100 && b < 100
+{
+    const secret u64 w = load_le64(key, 0);
+    const secret u64 sh = w >> 3;
+    const secret bool eq = (a == b) & (sh != 0);
+    const secret u64 sel = ct_select(eq, a, b);
+    return declassify(sel);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			EXPECT_FALSE(HasErrors(ok.model.diagnostics)) << ok.model.diagnostics.front().message;
+		}
+
+		// 2. Rejects unguarded `target_feature` calls, unknown/mixed-arch features, and `main` target_feature.
+		{
+			Checked unguarded = TypeCheck(R"rhn(
+target_feature("avx2") u32 f() { return 1; }
+u32 caller() { return f(); }
+)rhn");
+			EXPECT_TRUE(HasMessage(unguarded, "requires `avx2` to be proved available at runtime"));
+
+			Checked bad_feat = TypeCheck(R"rhn(
+target_feature("bogus_isa") u32 f() { return 1; }
+target_feature("avx2,neon") u32 g() { return 1; }
+target_feature("avx2") i32 main() { return 0; }
+)rhn");
+			EXPECT_TRUE(HasMessage(bad_feat, "unknown CPU target feature"));
+			EXPECT_TRUE(HasMessage(bad_feat, "cannot mix x86-64 and AArch64 features"));
+			EXPECT_TRUE(HasMessage(bad_feat, "`main` cannot declare `target_feature(...)`"));
+		}
+
+		// 3. Rejects every constant-time non-interference violation on `secret` types.
+		{
+			Checked bad_ct = TypeCheck(R"rhn(
+u64 leak_branch(secret u64 a) {
+    if (a == 0) { return 1; }
+    return 0;
+}
+u8 leak_index(const u8[] tbl, secret usize i) requires i < tbl.len {
+    return tbl[i];
+}
+secret u64 leak_div(secret u64 a, u64 b) requires b > 0 {
+    return a / b;
+}
+secret u64 leak_shift(secret u64 a, secret u64 s) requires s < 64 {
+    return a >> s;
+}
+u64 leak_return(secret u64 a) {
+    return a;
+}
+secret bool leak_short_circuit(secret u64 a, secret u64 b) {
+    return (a == 0) && (b == 0);
+}
+secret float64 bad_secret_float(secret float64 x) {
+    return x;
+}
+void bad_secret_slice_alias(u8[] pub_buf) {
+    secret u8[] bad_view = pub_buf;
+    _ = bad_view.len;
+}
+export c secret u64 bad_export_secret(secret u64 x) {
+    return x;
+}
+)rhn");
+			EXPECT_TRUE(HasMessage(bad_ct, "cannot branch on `secret` condition in `if`"));
+			EXPECT_TRUE(HasMessage(bad_ct, "cannot index memory or vector lane with `secret` index"));
+			EXPECT_TRUE(HasMessage(bad_ct, "division and remainder are forbidden on `secret` values"));
+			EXPECT_TRUE(HasMessage(bad_ct, "shift count cannot be `secret`"));
+			EXPECT_TRUE(HasMessage(bad_ct, "cannot implicitly convert `secret` value to public type"));
+			EXPECT_TRUE(HasMessage(bad_ct, "cannot use short-circuit logical operator `&&` on `secret` bool"));
+			EXPECT_TRUE(HasMessage(bad_ct, "`secret` qualifier is not supported on `float64`"));
+			EXPECT_TRUE(HasMessage(bad_ct, "cannot alias mutable public slice as mutable `secret` slice"));
+			EXPECT_TRUE(HasMessage(bad_ct, "exported C/C++ function cannot return a `secret` value"));
+		}
+	}
 }  // namespace

@@ -453,4 +453,36 @@ pub void touch(out S s) { s.a = 1; }
 		EXPECT_TRUE(l2->module->declarations[1]->function->parameters[0].out_fields_known);
 		EXPECT_EQ(l2->module->declarations[1]->function->parameters[0].out_written_field_mask, 3u);
 	}
+
+	TEST(RheniumModuleInterface, RoundTripsPass9SecretQualifiersAndTargetFeaturesV5)
+	{
+		const std::string src = R"rhn(
+module crypto.iface;
+
+pub target_feature("avx2,pclmul") secret u32x4 mix_block(const secret u8[] key, secret u32x4 v)
+requires key.len == 32
+{
+    return v ^ vload_bytes(u32x4, key, 0);
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module, {});
+		std::string               err;
+		auto                      loaded =
+			DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded.has_value()) << err;
+		ASSERT_EQ(loaded->module->declarations.size(), 1u);
+		const FunctionDecl& fn = *loaded->module->declarations[0]->function;
+		ASSERT_EQ(fn.target_features.size(), 2u);
+		EXPECT_EQ(fn.target_features[0], "avx2");
+		EXPECT_EQ(fn.target_features[1], "pclmul");
+		EXPECT_TRUE(fn.return_type.is_secret);
+		EXPECT_EQ(fn.return_type.name, "u32x4");
+		ASSERT_EQ(fn.parameters.size(), 2u);
+		EXPECT_TRUE(fn.parameters[0].type.is_const);
+		ASSERT_NE(fn.parameters[0].type.element, nullptr);
+		EXPECT_TRUE(fn.parameters[0].type.element->is_secret);
+		EXPECT_TRUE(fn.parameters[1].type.is_secret);
+	}
 }  // namespace

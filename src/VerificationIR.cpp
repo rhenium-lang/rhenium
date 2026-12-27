@@ -256,6 +256,8 @@ namespace Rhenium
 				case Type::Kind::Bool: return VerificationTypeKind::Bool;
 				case Type::Kind::Integer: return VerificationTypeKind::Integer;
 				case Type::Kind::Float: return VerificationTypeKind::Float;
+				case Type::Kind::Vector: return VerificationTypeKind::Vector;
+				case Type::Kind::VectorMask: return VerificationTypeKind::VectorMask;
 				case Type::Kind::Array: return VerificationTypeKind::Array;
 				case Type::Kind::DynamicArray: return VerificationTypeKind::DynamicArray;
 				case Type::Kind::Slice: return VerificationTypeKind::Slice;
@@ -273,6 +275,9 @@ namespace Rhenium
 			{
 				case VerificationOperation::Invalid:
 				case VerificationOperation::Store:
+				case VerificationOperation::WideStore:
+				case VerificationOperation::VectorStore:
+				case VerificationOperation::Prefetch:
 				case VerificationOperation::Assume:
 				case VerificationOperation::Assert:
 				case VerificationOperation::EnsuresCheck:
@@ -361,11 +366,66 @@ namespace Rhenium
 				case VerificationOperation::FloatingRound: return "float.round";
 				case VerificationOperation::RawPointer: return "raw_pointer";
 				case VerificationOperation::WideLoad: return "wide.load";
+				case VerificationOperation::WideStore: return "wide.store";
 				case VerificationOperation::CountTrailingZeros: return "bit.ctz";
 				case VerificationOperation::CountLeadingZeros: return "bit.clz";
+				case VerificationOperation::PopCount: return "bit.popcnt";
 				case VerificationOperation::ByteSwap: return "bit.bswap";
 				case VerificationOperation::BitReverse: return "bit.reverse";
+				case VerificationOperation::RotateLeft: return "bit.rotl";
+				case VerificationOperation::RotateRight: return "bit.rotr";
+				case VerificationOperation::BitExtractBits: return "bit.pext";
+				case VerificationOperation::BitDeposit: return "bit.pdep";
+				case VerificationOperation::CarrylessMul: return "bit.clmul";
+				case VerificationOperation::AddWithCarry: return "arith.addc";
+				case VerificationOperation::SubWithBorrow: return "arith.subb";
+				case VerificationOperation::MulWide: return "arith.mul_wide";
+				case VerificationOperation::MulHigh: return "arith.mul_high";
+				case VerificationOperation::ConstantTimeSelect: return "ct.select";
+				case VerificationOperation::Prefetch: return "mem.prefetch";
+				case VerificationOperation::CpuHas: return "cpu.has";
+				case VerificationOperation::Declassify: return "secret.declassify";
 				case VerificationOperation::SimdMismatch16: return "simd.mismatch16";
+				case VerificationOperation::VectorSplat: return "vec.splat";
+				case VerificationOperation::VectorConstruct: return "vec.construct";
+				case VerificationOperation::VectorExtract: return "vec.extract";
+				case VerificationOperation::VectorInsert: return "vec.insert";
+				case VerificationOperation::VectorLoad: return "vec.load";
+				case VerificationOperation::VectorStore: return "vec.store";
+				case VerificationOperation::VectorSaturatingAdd: return "vec.add_sat";
+				case VerificationOperation::VectorSaturatingSub: return "vec.sub_sat";
+				case VerificationOperation::VectorMin: return "vec.min";
+				case VerificationOperation::VectorMax: return "vec.max";
+				case VerificationOperation::VectorAbs: return "vec.abs";
+				case VerificationOperation::VectorAbsDiff: return "vec.abs_diff";
+				case VerificationOperation::VectorAvg: return "vec.avg";
+				case VerificationOperation::VectorFma: return "vec.fma";
+				case VerificationOperation::VectorCast: return "vec.cast";
+				case VerificationOperation::VectorWidenLo: return "vec.widen_lo";
+				case VerificationOperation::VectorWidenHi: return "vec.widen_hi";
+				case VerificationOperation::VectorNarrowSat: return "vec.narrow_sat";
+				case VerificationOperation::VectorNarrowTrunc: return "vec.narrow_trunc";
+				case VerificationOperation::VectorBitcast: return "vec.bitcast";
+				case VerificationOperation::VectorSelect: return "vec.select";
+				case VerificationOperation::VectorMoveMask: return "vec.movemask";
+				case VerificationOperation::VectorAny: return "vec.any";
+				case VerificationOperation::VectorAll: return "vec.all";
+				case VerificationOperation::VectorMaskFirst: return "vec.mask_first";
+				case VerificationOperation::VectorMaskFromBits: return "vec.mask_from_bits";
+				case VerificationOperation::VectorShuffle: return "vec.shuffle";
+				case VerificationOperation::VectorTableLookup: return "vec.pshufb";
+				case VerificationOperation::VectorZipLo: return "vec.zip_lo";
+				case VerificationOperation::VectorZipHi: return "vec.zip_hi";
+				case VerificationOperation::VectorUnzipLo: return "vec.unzip_lo";
+				case VerificationOperation::VectorUnzipHi: return "vec.unzip_hi";
+				case VerificationOperation::VectorShiftLanesLeft: return "vec.shift_lanes_left";
+				case VerificationOperation::VectorShiftLanesRight: return "vec.shift_lanes_right";
+				case VerificationOperation::VectorHorizontalSum: return "vec.hsum";
+				case VerificationOperation::VectorHorizontalSumWide: return "vec.hsum_wide";
+				case VerificationOperation::VectorHorizontalMin: return "vec.hmin";
+				case VerificationOperation::VectorHorizontalMax: return "vec.hmax";
+				case VerificationOperation::VectorSad: return "vec.sad";
+				case VerificationOperation::VectorDot: return "vec.dot";
 				case VerificationOperation::FloatingNegate: return "float.negate";
 				case VerificationOperation::FloatingAdd: return "float.add";
 				case VerificationOperation::FloatingSubtract: return "float.subtract";
@@ -468,13 +528,14 @@ namespace Rhenium
 			std::uint32_t         bit_width;
 			bool                  is_signed;
 			bool                  is_const;
+			bool                  is_secret;
 
 			bool operator==(const TypeKey& other) const
 			{
 				return kind == other.kind && element == other.element && name == other.name
 				    && array_length == other.array_length && byte_size == other.byte_size
 				    && bit_width == other.bit_width && is_signed == other.is_signed
-				    && is_const == other.is_const;
+				    && is_const == other.is_const && is_secret == other.is_secret;
 			}
 		};
 
@@ -495,6 +556,7 @@ namespace Rhenium
 				mix(key.bit_width);
 				mix(key.is_signed);
 				mix(key.is_const);
+				mix(key.is_secret);
 				return value;
 			}
 		};
@@ -1293,6 +1355,7 @@ namespace Rhenium
 						{
 							lowered.has_explicit_modifies = symbol->second.has_modifies;
 							lowered.modifies_mask         = symbol->second.modifies_mask;
+							lowered.target_features = symbol->second.target_features;
 						}
 					}
 				}
@@ -1324,6 +1387,7 @@ namespace Rhenium
 						{
 							lowered.has_explicit_modifies = symbol->second.has_modifies;
 							lowered.modifies_mask         = symbol->second.modifies_mask;
+							lowered.target_features = symbol->second.target_features;
 						}
 					}
 					else
@@ -1451,6 +1515,14 @@ namespace Rhenium
 					if (found != m_model->unions.end() && found->second.layout_valid)
 						byte_size = found->second.size;
 				}
+				else if (type.kind == Type::Kind::Vector && type.element)
+				{
+					byte_size = (type.array_length * type.element->bit_width) / 8u;
+				}
+				else if (type.kind == Type::Kind::VectorMask)
+				{
+					byte_size = std::max<std::uint64_t>(1, (type.array_length + 7u) / 8u);
+				}
 				const TypeKey key{
 					LowerTypeKind(type.kind),
 					element,
@@ -1460,6 +1532,7 @@ namespace Rhenium
 					type.bit_width,
 					type.is_signed,
 					type.is_const,
+					type.is_secret,
 				};
 				if (const VerificationTypeId* found = m_type_ids.Find(key))
 					return *found;
@@ -1478,6 +1551,7 @@ namespace Rhenium
 						key.bit_width,
 						key.is_signed,
 						key.is_const,
+						key.is_secret,
 					}
 				);
 				m_type_ids.Insert(key, id);
@@ -3641,7 +3715,7 @@ namespace Rhenium
 		VerificationOperation FunctionBuilder::UnaryOperation(const Expr& expression) const
 		{
 			const ExpressionInfo* operand = m_model.Get(expression.first.get());
-			if (operand && operand->type.IsConcreteFloat())
+			if (operand && (operand->type.IsConcreteFloat() || operand->type.IsFloatVector()))
 				return expression.text == "-" ? VerificationOperation::FloatingNegate
 				                              : VerificationOperation::Invalid;
 			if (expression.text == "!")
@@ -3659,7 +3733,7 @@ namespace Rhenium
 		VerificationOperation FunctionBuilder::BinaryOperation(const Expr& expression) const
 		{
 			const ExpressionInfo* left = m_model.Get(expression.first.get());
-			if (left && left->type.IsConcreteFloat())
+			if (left && (left->type.IsConcreteFloat() || left->type.IsFloatVector()))
 				return FloatingBinaryOperation(expression.text);
 			if (expression.text == "+")
 				return m_wrapping_depth == 0 ? VerificationOperation::CheckedAdd
@@ -3917,13 +3991,28 @@ namespace Rhenium
 
 		ValueId FunctionBuilder::LowerCall(const Expr& expression, OriginId origin)
 		{
-			std::vector<ValueId> arguments;
-			arguments.reserve(expression.arguments.size());
-			for (const auto& argument: expression.arguments)
-				arguments.push_back(LowerExpression(*argument, origin));
-
 			const ExpressionInfo* info = m_model.Get(&expression);
 			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
+					const bool skip_first_type_arg =
+						!declaration && expression.first && expression.first->kind == Expr::Kind::Name
+						&& (expression.first->text == "vload"
+						    || expression.first->text == "vload_bytes"
+						    || expression.first->text == "vload_partial"
+						    || expression.first->text == "vcast"
+						    || expression.first->text == "vbitcast"
+						    || expression.first->text == "vmask_first"
+						    || expression.first->text == "vmask_from_bits"
+						    || expression.first->text == "cpu_has");
+			std::vector<ValueId> arguments;
+			arguments.reserve(expression.arguments.size());
+			for (std::size_t ai = 0; ai < expression.arguments.size(); ++ai)
+			{
+				if (ai == 0 && skip_first_type_arg)
+					arguments.push_back(ValueId::Invalid());
+				else
+					arguments.push_back(LowerExpression(*expression.arguments[ai], origin));
+			}
+
 			if (!declaration)
 			{
 				if (expression.first && expression.first->kind == Expr::Kind::Name)
@@ -3995,7 +4084,15 @@ namespace Rhenium
 								arguments.data(),
 								1
 							);
-						if (fn_name == "bswap32" || fn_name == "bswap64")
+						if (fn_name == "popcnt32" || fn_name == "popcnt64")
+							return EmitValue(
+								VerificationOperation::PopCount,
+								TypeFor(expression),
+								origin,
+								arguments.data(),
+								1
+							);
+						if (fn_name == "bswap16" || fn_name == "bswap32" || fn_name == "bswap64")
 							return EmitValue(
 								VerificationOperation::ByteSwap,
 								TypeFor(expression),
@@ -4003,7 +4100,7 @@ namespace Rhenium
 								arguments.data(),
 								1
 							);
-						if (fn_name == "bitreverse32")
+						if (fn_name == "bitreverse32" || fn_name == "bitreverse64")
 							return EmitValue(
 								VerificationOperation::BitReverse,
 								TypeFor(expression),
@@ -4023,9 +4120,15 @@ namespace Rhenium
 							return m_function.instructions[bc.value].result;
 						}
 					}
-					if ((fn_name == "load_le32" || fn_name == "load_le64") && arguments.size() == 2)
+					if ((fn_name == "load_le16" || fn_name == "load_le32" || fn_name == "load_le64"
+					     || fn_name == "load_be16" || fn_name == "load_be32"
+					     || fn_name == "load_be64")
+					    && arguments.size() == 2)
 					{
-						const std::uint64_t width    = fn_name == "load_le64" ? 8 : 4;
+						const std::uint64_t width =
+							(fn_name == "load_le64" || fn_name == "load_be64") ? 8
+							: (fn_name == "load_le32" || fn_name == "load_be32") ? 4
+							                                                     : 2;
 						const Type          usize_ty = Type::Integer(64, false, "usize");
 						const InstructionId w_const =
 							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
@@ -4072,10 +4175,15 @@ namespace Rhenium
 							);
 						return m_function.instructions[ld.value].result;
 					}
-					if ((fn_name == "store_le32" || fn_name == "store_le64")
+					if ((fn_name == "store_le16" || fn_name == "store_le32"
+					     || fn_name == "store_le64" || fn_name == "store_be16"
+					     || fn_name == "store_be32" || fn_name == "store_be64")
 					    && arguments.size() == 3)
 					{
-						const std::uint64_t width    = fn_name == "store_le64" ? 8 : 4;
+						const std::uint64_t width =
+							(fn_name == "store_le64" || fn_name == "store_be64") ? 8
+							: (fn_name == "store_le32" || fn_name == "store_be32") ? 4
+							                                                       : 2;
 						const Type          usize_ty = Type::Integer(64, false, "usize");
 						const InstructionId w_const =
 							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
@@ -4128,6 +4236,189 @@ namespace Rhenium
 									RegionId::Invalid(),
 								}
 							);
+						return ValueId::Invalid();
+					}
+					// Pass 9b: Portable assembly builtin lowering
+					if ((fn_name == "addc_u32" || fn_name == "addc_u64" || fn_name == "subb_u32"
+					     || fn_name == "subb_u64")
+					    && arguments.size() == 4)
+					{
+						const bool is_sub = (fn_name == "subb_u32" || fn_name == "subb_u64");
+						const InstructionId ins = Emit(
+							is_sub ? VerificationOperation::SubWithBorrow
+							       : VerificationOperation::AddWithCarry,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							3
+						);
+						const PlaceId out_p = PlaceForExpression(*expression.arguments[3], origin);
+						if (out_p)
+						{
+							// Emit an opaque `out_carry` value with known `[0, 1]` range via
+							// the carry operation's `immediate = 1` flag and store it into `out_p`.
+							const InstructionId c_ins = Emit(
+								is_sub ? VerificationOperation::SubWithBorrow
+								       : VerificationOperation::AddWithCarry,
+								TypeFor(*expression.arguments[3]),
+								origin,
+								arguments.data(),
+								3
+							);
+							m_function.instructions[c_ins.value].immediate = 1;
+							const ValueId       c_val = m_function.instructions[c_ins.value].result;
+							const InstructionId st    = Emit(
+                                VerificationOperation::Store,
+                                VerificationTypeId::Invalid(),
+                                origin,
+                                &c_val,
+                                1
+                            );
+							m_function.instructions[st.value].place = out_p;
+							if (InRange(out_p, m_function.places.size()))
+								m_function.instructions[st.value].region =
+									m_function.places[out_p.value].region;
+						}
+						return m_function.instructions[ins.value].result;
+					}
+					if ((fn_name == "mul_wide_u32" || fn_name == "mul_wide_u64"
+					     || fn_name == "mul_wide_i64" || fn_name == "clmul_u64")
+					    && arguments.size() == 3)
+					{
+						const VerificationOperation op =
+							(fn_name == "clmul_u64") ? VerificationOperation::CarrylessMul
+							                         : VerificationOperation::MulWide;
+						const InstructionId ins =
+							Emit(op, TypeFor(expression), origin, arguments.data(), 2);
+						const PlaceId hi_p = PlaceForExpression(*expression.arguments[2], origin);
+						if (hi_p)
+						{
+							const InstructionId hi_ins =
+								Emit(op, TypeFor(*expression.arguments[2]), origin, arguments.data(), 2);
+							m_function.instructions[hi_ins.value].immediate = 1;
+							const ValueId       hi_val = m_function.instructions[hi_ins.value].result;
+							const InstructionId st     = Emit(
+                                VerificationOperation::Store,
+                                VerificationTypeId::Invalid(),
+                                origin,
+                                &hi_val,
+                                1
+                            );
+							m_function.instructions[st.value].place = hi_p;
+							if (InRange(hi_p, m_function.places.size()))
+								m_function.instructions[st.value].region =
+									m_function.places[hi_p.value].region;
+						}
+						return m_function.instructions[ins.value].result;
+					}
+					if ((fn_name == "umulh_u64" || fn_name == "smulh_i64")
+					    && arguments.size() == 2)
+						return EmitValue(
+							VerificationOperation::MulHigh,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							2
+						);
+					if ((fn_name == "rotl32" || fn_name == "rotl64") && arguments.size() == 2)
+						return EmitValue(
+							VerificationOperation::RotateLeft,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							2
+						);
+					if ((fn_name == "rotr32" || fn_name == "rotr64") && arguments.size() == 2)
+						return EmitValue(
+							VerificationOperation::RotateRight,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							2
+						);
+					if ((fn_name == "pext32" || fn_name == "pext64") && arguments.size() == 2)
+						return EmitValue(
+							VerificationOperation::BitExtractBits,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							2
+						);
+					if ((fn_name == "pdep32" || fn_name == "pdep64") && arguments.size() == 2)
+						return EmitValue(
+							VerificationOperation::BitDeposit,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							2
+						);
+					if (fn_name == "clmul_u64x2" && arguments.size() == 3)
+						return EmitValue(
+							VerificationOperation::CarrylessMul,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							2
+						);
+					if (fn_name == "declassify" && arguments.size() == 1)
+						return EmitValue(
+							VerificationOperation::Declassify,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							1
+						);
+					if (fn_name == "cpu_has" && arguments.size() == 1)
+						return EmitValue(
+							VerificationOperation::CpuHas,
+							TypeFor(Type::Bool()),
+							origin
+						);
+					if (fn_name == "ct_select" && arguments.size() == 3)
+						return EmitValue(
+							VerificationOperation::ConstantTimeSelect,
+							TypeFor(expression),
+							origin,
+							arguments.data(),
+							3
+						);
+					if ((fn_name == "prefetch_read" || fn_name == "prefetch_write")
+					    && arguments.size() == 2)
+					{
+						// Verify `offset < seq.len` via Index bounds check before hint.
+						const Type usize_ty = Type::Integer(64, false, "usize");
+						const InstructionId one_c =
+							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
+						m_function.instructions[one_c.value].immediate = 1;
+						const ValueId add_ops[2] = {
+							arguments[1],
+							m_function.instructions[one_c.value].result,
+						};
+						const ValueId end = EmitValue(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							add_ops,
+							2
+						);
+						const Type    slice_ty   = Type::Slice(Type::Integer(8, false, "u8"), true);
+						const ValueId sub_ops[3] = {arguments[0], arguments[1], end};
+						const InstructionId sub  = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            sub_ops,
+                            3
+                        );
+						m_function.instructions[sub.value].region =
+							RegionForExpression(*expression.arguments[0], origin);
+						Emit(
+							VerificationOperation::Prefetch,
+							VerificationTypeId::Invalid(),
+							origin,
+							arguments.data(),
+							2
+						);
 						return ValueId::Invalid();
 					}
 					if (fn_name == "simd_mismatch_u8x16" && arguments.size() == 4)
@@ -4206,6 +4497,323 @@ namespace Rhenium
 							);
 						return m_function.instructions[cmp.value].result;
 					}
+					// Pass 9a: Verified SIMD builtin lowering
+					if ((fn_name == "vload" || fn_name == "vload_bytes"
+					     || fn_name == "vload_partial")
+					    && arguments.size() >= 3)
+					{
+						const bool            is_partial = (fn_name == "vload_partial");
+						const bool            is_bytes   = (fn_name == "vload_bytes");
+						const ExpressionInfo* res_info   = m_model.Get(&expression);
+						const Type            usize_ty   = Type::Integer(64, false, "usize");
+						const std::uint64_t   width =
+							(res_info && res_info->type.IsVector() && res_info->type.element)
+								? (is_bytes ? (res_info->type.array_length
+								               * res_info->type.element->bit_width)
+								                  / 8u
+								            : res_info->type.array_length)
+								: 0;
+						ValueId span_len;
+						if (is_partial && arguments.size() == 4)
+						{
+							span_len = arguments[3];
+							// Verify `count <= VecT.lanes` via an explicit Assert.
+							const InstructionId lanes_c = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(usize_ty),
+								origin
+							);
+							m_function.instructions[lanes_c.value].immediate = width;
+							const ValueId le_ops[2] = {
+								span_len,
+								m_function.instructions[lanes_c.value].result,
+							};
+							const ValueId ok = EmitValue(
+								VerificationOperation::LessEqual,
+								TypeFor(Type::Bool()),
+								origin,
+								le_ops,
+								2
+							);
+							Emit(
+								VerificationOperation::Assert,
+								VerificationTypeId::Invalid(),
+								origin,
+								&ok,
+								1
+							);
+						}
+						else
+						{
+							const InstructionId w_const = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(usize_ty),
+								origin
+							);
+							m_function.instructions[w_const.value].immediate = width;
+							span_len = m_function.instructions[w_const.value].result;
+						}
+						const ValueId add_ops[2] = {arguments[2], span_len};
+						const ValueId end        = EmitValue(
+                            VerificationOperation::CheckedAdd,
+                            TypeFor(usize_ty),
+                            origin,
+                            add_ops,
+                            2
+                        );
+						const Type          slice_ty   = Type::Slice(
+                            is_bytes || !res_info || !res_info->type.element
+                                ? Type::Integer(8, false, "u8")
+                                : *res_info->type.element,
+                            true
+                        );
+						const ValueId       sub_ops[3] = {arguments[1], arguments[2], end};
+						const InstructionId sub        = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            sub_ops,
+                            3
+                        );
+						const RegionId reg =
+							RegionForExpression(*expression.arguments[1], origin);
+						m_function.instructions[sub.value].region = reg;
+						const ValueId       ld_ops[2]             = {arguments[1], arguments[2]};
+						const InstructionId ld                    = Emit(
+                            VerificationOperation::VectorLoad,
+                            TypeFor(expression),
+                            origin,
+                            ld_ops,
+                            2
+                        );
+						m_function.instructions[ld.value].region    = reg;
+						m_function.instructions[ld.value].immediate = is_bytes ? 1 : (is_partial ? 2 : 0);
+						if (reg)
+							AddEffect(
+								ld,
+								VerificationEffect{
+									VerificationEffectKind::ReadRegion,
+									PlaceId::Invalid(),
+									reg,
+								}
+							);
+						return m_function.instructions[ld.value].result;
+					}
+					if ((fn_name == "vstore" || fn_name == "vstore_bytes"
+					     || fn_name == "vstore_stream" || fn_name == "vstore_partial")
+					    && arguments.size() >= 3)
+					{
+						const bool            is_partial = (fn_name == "vstore_partial");
+						const bool            is_bytes   = (fn_name == "vstore_bytes");
+						const std::size_t     vec_arg_i  = is_partial ? 3 : 2;
+						const ExpressionInfo* vec_info   =
+							vec_arg_i < expression.arguments.size()
+								? m_model.Get(expression.arguments[vec_arg_i].get())
+								: nullptr;
+						const Type          usize_ty = Type::Integer(64, false, "usize");
+						const std::uint64_t width =
+							(vec_info && vec_info->type.IsVector() && vec_info->type.element)
+								? (is_bytes ? (vec_info->type.array_length
+								               * vec_info->type.element->bit_width)
+								                  / 8u
+								            : vec_info->type.array_length)
+								: 0;
+						ValueId span_len;
+						if (is_partial && arguments.size() == 4)
+						{
+							span_len = arguments[2];
+							const InstructionId lanes_c = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(usize_ty),
+								origin
+							);
+							m_function.instructions[lanes_c.value].immediate = width;
+							const ValueId le_ops[2] = {
+								span_len,
+								m_function.instructions[lanes_c.value].result,
+							};
+							const ValueId ok = EmitValue(
+								VerificationOperation::LessEqual,
+								TypeFor(Type::Bool()),
+								origin,
+								le_ops,
+								2
+							);
+							Emit(
+								VerificationOperation::Assert,
+								VerificationTypeId::Invalid(),
+								origin,
+								&ok,
+								1
+							);
+						}
+						else
+						{
+							const InstructionId w_const = Emit(
+								VerificationOperation::IntegerConstant,
+								TypeFor(usize_ty),
+								origin
+							);
+							m_function.instructions[w_const.value].immediate = width;
+							span_len = m_function.instructions[w_const.value].result;
+						}
+						const ValueId add_ops[2] = {arguments[1], span_len};
+						const ValueId end        = EmitValue(
+                            VerificationOperation::CheckedAdd,
+                            TypeFor(usize_ty),
+                            origin,
+                            add_ops,
+                            2
+                        );
+						const Type          slice_ty   = Type::Slice(
+                            is_bytes || !vec_info || !vec_info->type.element
+                                ? Type::Integer(8, false, "u8")
+                                : *vec_info->type.element,
+                            false
+                        );
+						const ValueId       sub_ops[3] = {arguments[0], arguments[1], end};
+						const InstructionId sub        = Emit(
+                            VerificationOperation::SubSlice,
+                            TypeFor(slice_ty),
+                            origin,
+                            sub_ops,
+                            3
+                        );
+						const RegionId reg =
+							RegionForExpression(*expression.arguments[0], origin);
+						m_function.instructions[sub.value].region = reg;
+						const InstructionId st = Emit(
+							VerificationOperation::VectorStore,
+							VerificationTypeId::Invalid(),
+							origin,
+							arguments.data(),
+							arguments.size()
+						);
+						m_function.instructions[st.value].region = reg;
+						if (reg)
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::WriteRegion,
+									PlaceId::Invalid(),
+									reg,
+								}
+							);
+						else
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::UnknownWrite,
+									PlaceId::Invalid(),
+									RegionId::Invalid(),
+								}
+							);
+						return ValueId::Invalid();
+					}
+					{
+						VerificationOperation vop = VerificationOperation::Invalid;
+						std::size_t           first_val_arg = 0;
+						if (fn_name == "vadd_sat")
+							vop = VerificationOperation::VectorSaturatingAdd;
+						else if (fn_name == "vsub_sat")
+							vop = VerificationOperation::VectorSaturatingSub;
+						else if (fn_name == "vmin")
+							vop = VerificationOperation::VectorMin;
+						else if (fn_name == "vmax")
+							vop = VerificationOperation::VectorMax;
+						else if (fn_name == "vabs")
+							vop = VerificationOperation::VectorAbs;
+						else if (fn_name == "vabs_diff")
+							vop = VerificationOperation::VectorAbsDiff;
+						else if (fn_name == "vavg" || fn_name == "vavg_round")
+							vop = VerificationOperation::VectorAvg;
+						else if (fn_name == "vfma")
+							vop = VerificationOperation::VectorFma;
+						else if (fn_name == "vcast")
+						{
+							vop           = VerificationOperation::VectorCast;
+							first_val_arg = 1;
+						}
+						else if (fn_name == "vwiden_lo")
+							vop = VerificationOperation::VectorWidenLo;
+						else if (fn_name == "vwiden_hi")
+							vop = VerificationOperation::VectorWidenHi;
+						else if (fn_name == "vnarrow_sat")
+							vop = VerificationOperation::VectorNarrowSat;
+						else if (fn_name == "vnarrow_trunc")
+							vop = VerificationOperation::VectorNarrowTrunc;
+						else if (fn_name == "vbitcast")
+						{
+							vop           = VerificationOperation::VectorBitcast;
+							first_val_arg = 1;
+						}
+						else if (fn_name == "vselect")
+							vop = VerificationOperation::VectorSelect;
+						else if (fn_name == "vmovemask")
+							vop = VerificationOperation::VectorMoveMask;
+						else if (fn_name == "vany")
+							vop = VerificationOperation::VectorAny;
+						else if (fn_name == "vall")
+							vop = VerificationOperation::VectorAll;
+						else if (fn_name == "vmask_first")
+						{
+							vop           = VerificationOperation::VectorMaskFirst;
+							first_val_arg = 1;
+						}
+						else if (fn_name == "vmask_from_bits")
+						{
+							vop           = VerificationOperation::VectorMaskFromBits;
+							first_val_arg = 1;
+						}
+						else if (fn_name == "vshuffle")
+							vop = VerificationOperation::VectorShuffle;
+						else if (fn_name == "vpshufb")
+							vop = VerificationOperation::VectorTableLookup;
+						else if (fn_name == "vzip_lo")
+							vop = VerificationOperation::VectorZipLo;
+						else if (fn_name == "vzip_hi")
+							vop = VerificationOperation::VectorZipHi;
+						else if (fn_name == "vunzip_lo")
+							vop = VerificationOperation::VectorUnzipLo;
+						else if (fn_name == "vunzip_hi")
+							vop = VerificationOperation::VectorUnzipHi;
+						else if (fn_name == "vshift_lanes_left")
+							vop = VerificationOperation::VectorShiftLanesLeft;
+						else if (fn_name == "vshift_lanes_right")
+							vop = VerificationOperation::VectorShiftLanesRight;
+						else if (fn_name == "vhsum")
+							vop = VerificationOperation::VectorHorizontalSum;
+						else if (fn_name == "vhsum_wide")
+							vop = VerificationOperation::VectorHorizontalSumWide;
+						else if (fn_name == "vhmin")
+							vop = VerificationOperation::VectorHorizontalMin;
+						else if (fn_name == "vhmax")
+							vop = VerificationOperation::VectorHorizontalMax;
+						else if (fn_name == "vsad")
+							vop = VerificationOperation::VectorSad;
+						else if (fn_name == "vdot_i16" || fn_name == "vdot_u8_i8"
+						         || fn_name == "vdot_u8_u8")
+							vop = VerificationOperation::VectorDot;
+
+						if (vop != VerificationOperation::Invalid
+						    && arguments.size() > first_val_arg)
+						{
+							const InstructionId ins = Emit(
+								vop,
+								TypeFor(expression),
+								origin,
+								arguments.data() + first_val_arg,
+								arguments.size() - first_val_arg
+							);
+							if (fn_name == "vavg_round")
+								m_function.instructions[ins.value].immediate = 1;
+							else if (fn_name == "vdot_u8_i8")
+								m_function.instructions[ins.value].immediate = 1;
+							else if (fn_name == "vdot_u8_u8")
+								m_function.instructions[ins.value].immediate = 2;
+							return m_function.instructions[ins.value].result;
+						}
+					}
 				}
 				const ExpressionInfo* result_info = m_model.Get(&expression);
 				const ExpressionInfo* src_info =
@@ -4223,6 +4831,18 @@ namespace Rhenium
 						arguments.size()
 					);
 					converted = m_function.instructions[conversion.value].result;
+				}
+				else if (result_info
+				         && (result_info->type.IsVector() || result_info->type.IsVectorMask()))
+				{
+					const InstructionId splat = Emit(
+						VerificationOperation::VectorSplat,
+						TypeFor(expression),
+						origin,
+						arguments.data(),
+						arguments.size()
+					);
+					converted = m_function.instructions[splat.value].result;
 				}
 				else if (result_info
 				         && (result_info->type.IsConcreteFloat()
@@ -4828,6 +5448,22 @@ namespace Rhenium
 								RegionForExpression(*expression.first, origin);
 							return m_function.instructions[instruction.value].result;
 						}
+						const ExpressionInfo* seq_info = m_model.Get(expression.first.get());
+						if (seq_info
+						    && (seq_info->type.IsVector() || seq_info->type.IsVectorMask()))
+						{
+							const ValueId operands[] = {
+								LowerExpression(*expression.first, origin),
+								LowerExpression(*expression.second, origin),
+							};
+							return EmitValue(
+								VerificationOperation::VectorExtract,
+								TypeFor(expression),
+								origin,
+								operands,
+								2
+							);
+						}
 						const ValueId operands[] = {
 							LowerExpression(*expression.first, origin),
 							LowerExpression(*expression.second, origin),
@@ -5222,7 +5858,9 @@ namespace Rhenium
 								elements.push_back(elem_val);
 							}
 						return EmitValue(
-							VerificationOperation::ConstructAggregate,
+							(info->type.IsVector() || info->type.IsVectorMask())
+								? VerificationOperation::VectorConstruct
+								: VerificationOperation::ConstructAggregate,
 							TypeFor(expression),
 							origin,
 							elements.data(),
@@ -5558,6 +6196,101 @@ namespace Rhenium
 								m_function.instructions[
 									m_function.values[value.value].definition.value
 								].is_augmented_assignment = true;
+							}
+						}
+						if (statement.condition->kind == Expr::Kind::Index
+						    && statement.condition->first && statement.condition->second)
+						{
+							const ExpressionInfo* base_info =
+								m_model.Get(statement.condition->first.get());
+							if (base_info
+							    && (base_info->type.IsVector() || base_info->type.IsVectorMask()))
+							{
+								const ValueId vec_val =
+									LowerExpression(*statement.condition->first, origin);
+								const ValueId lane_idx =
+									LowerExpression(*statement.condition->second, origin);
+								ValueId lane_val = value;
+								if (statement.operation != "=")
+								{
+									const ValueId ext_ops[] = {vec_val, lane_idx};
+									const ValueId old_lane = EmitValue(
+										VerificationOperation::VectorExtract,
+										TypeFor(*statement.condition),
+										origin,
+										ext_ops,
+										2
+									);
+									if (statement.operation == "++" || statement.operation == "--")
+									{
+										const InstructionId one = Emit(
+											VerificationOperation::IntegerConstant,
+											TypeFor(*statement.condition),
+											origin
+										);
+										m_function.instructions[one.value].immediate = 1;
+										const ValueId inc_ops[] = {
+											old_lane,
+											m_function.instructions[one.value].result,
+										};
+										const bool is_inc = statement.operation == "++";
+										const VerificationOperation op =
+											m_wrapping_depth != 0
+												? (is_inc ? VerificationOperation::WrappingAdd
+												          : VerificationOperation::WrappingSubtract)
+												: (is_inc ? VerificationOperation::CheckedAdd
+												          : VerificationOperation::CheckedSubtract);
+										lane_val = EmitValue(
+											op,
+											TypeFor(*statement.condition),
+											origin,
+											inc_ops,
+											2
+										);
+									}
+									else
+									{
+										const ValueId bin_ops[] = {old_lane, value};
+										Expr synthetic(Expr::Kind::Binary, statement.span);
+										synthetic.text = statement.operation.substr(
+											0,
+											statement.operation.size() - 1
+										);
+										const VerificationOperation op =
+											target_info && target_info->type.IsConcreteFloat()
+												? FloatingBinaryOperation(synthetic.text)
+												: BinaryOperation(synthetic);
+										lane_val = EmitValue(
+											op,
+											TypeFor(*statement.condition),
+											origin,
+											bin_ops,
+											2
+										);
+									}
+								}
+								const ValueId ins_ops[] = {vec_val, lane_idx, lane_val};
+								const ValueId updated_vec = EmitValue(
+									VerificationOperation::VectorInsert,
+									TypeFor(*statement.condition->first),
+									origin,
+									ins_ops,
+									3
+								);
+								const PlaceId vec_place =
+									PlaceForExpression(*statement.condition->first, origin);
+								const InstructionId store = Emit(
+									VerificationOperation::Store,
+									VerificationTypeId::Invalid(),
+									origin,
+									&updated_vec,
+									1
+								);
+								m_function.instructions[store.value].place = vec_place;
+								if (InRange(vec_place, m_function.places.size()))
+									m_function.instructions[store.value].region =
+										m_function.places[vec_place.value].region;
+								break;
 							}
 						}
 						if (simple_name && target_info

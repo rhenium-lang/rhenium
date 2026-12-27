@@ -1176,10 +1176,14 @@ namespace Rhenium
 							    && inst.type.value < module->types.size())
 							{
 								const VerificationType& it = module->types[inst.type.value];
-								if ((it.kind == VerificationTypeKind::Integer
-								     || it.kind == VerificationTypeKind::Enum)
-								    && (ob.witness.target_bit_width != it.bit_width
-								        || ob.witness.target_is_signed != it.is_signed))
+								const VerificationType* check_ty = &it;
+								if (it.kind == VerificationTypeKind::Vector && it.element.IsValid()
+								    && it.element.value < module->types.size())
+									check_ty = &module->types[it.element.value];
+								if ((check_ty->kind == VerificationTypeKind::Integer
+								     || check_ty->kind == VerificationTypeKind::Enum)
+								    && (ob.witness.target_bit_width != check_ty->bit_width
+								        || ob.witness.target_is_signed != check_ty->is_signed))
 								{
 									err = "interval witness target type does not match "
 									      "VerificationIR instruction";
@@ -1366,6 +1370,8 @@ namespace Rhenium
 									);
 									break;
 								case VerificationOperation::Index:
+								case VerificationOperation::VectorExtract:
+								case VerificationOperation::VectorInsert:
 									if (!inst.in_unsafe)
 										require_covered(
 											fn,
@@ -1564,6 +1570,7 @@ namespace Rhenium
 			w.U32(t.bit_width);
 			w.Bool(t.is_signed);
 			w.Bool(t.is_const);
+			w.Bool(t.is_secret);
 			w.String(module_string(t.name));
 		}
 		w.U32(static_cast<std::uint32_t>(module.enums.size()));
@@ -1592,6 +1599,9 @@ namespace Rhenium
 			w.Bool(fn.has_explicit_ensures);
 			w.Bool(fn.has_explicit_modifies);
 			w.U64(fn.modifies_mask);
+			w.U32(static_cast<std::uint32_t>(fn.target_features.size()));
+			for (const std::string& feat: fn.target_features)
+				w.String(feat);
 			w.U32(static_cast<std::uint32_t>(fn.symbols.size()));
 			for (const VerificationSymbol& s: fn.symbols)
 			{

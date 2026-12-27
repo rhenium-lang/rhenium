@@ -29,6 +29,7 @@ namespace Rhenium
 		std::string                 name;
 		std::uint64_t               array_length = 0;
 		bool                        is_const     = false;
+		bool                        is_secret    = false;
 		std::unique_ptr<TypeSyntax> element;
 		std::unique_ptr<Expr>       array_length_expr;
 
@@ -200,6 +201,7 @@ namespace Rhenium
 		std::vector<std::unique_ptr<Expr>> ensures;
 		std::vector<std::unique_ptr<Expr>> modifies;
 		std::vector<std::unique_ptr<Expr>> reads;
+		std::vector<std::string>           target_features;
 		std::unique_ptr<Expr>              decreases;
 		std::optional<std::uint64_t>       stack_limit;
 		std::uint64_t                      computed_stack_bytes = 0;

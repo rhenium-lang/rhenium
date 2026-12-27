@@ -158,6 +158,32 @@ Important rules:
 - `requires`, `ensures` (with `result` and `old(...)`), `modifies`/`reads`
   frame clauses, `decreases` termination measures, pure ghost `spec` functions,
   checked `lemma` declarations, bounded `forall` quantifiers, inline `assert`
+  checkpoints, and standalone `.rhcert` v2 SHA-256 proof certificates verified
+  offline by `rhenium-verify-cert`.
+- First-class fixed-width SIMD vector and mask types (`u8x16`, `u8x32`,
+  `i16x8`, `u32x4`, `u32x8`, `u32x16`, `u64x2`, `f32x4`, `mask16`, `mask32`,
+  etc.) with bounds-proved loads/stores (`vload`, `vload_bytes`, `vload_partial`,
+  `vstore`, `vstore_bytes`, `vstore_stream`, `vstore_partial`), saturating/widening
+  arithmetic, `vpshufb`, `vshuffle`, `vsad`, `vdot_i16`, `vdot_u8_i8`, and
+  horizontal reductions—all verified without `unsafe`.
+- First-class portable assembly builtins: carry-chain arithmetic (`addc_u32/64`,
+  `subb_u32/64`), wide multiply (`mul_wide_u32/u64/i64`, `umulh_u64`,
+  `smulh_i64`), rotates (`rotl32/64`, `rotr32/64`), `popcnt32/64`, `bswap16/32/64`,
+  `bitreverse32/64`, `pext32/64`, `pdep32/64`, carry-less multiply (`clmul_u64`,
+  `clmul_u64x2`), unaligned little/big-endian wide loads/stores (`load_le*/be*`,
+  `store_le*/be*`), branchless `ct_select`, and bounds-proved `prefetch_read/write`.
+- Verified single-binary runtime CPU dispatch: `target_feature("avx2,pclmul")` /
+  `target_feature("avx512f")` / `target_feature("pmull")` functions can only be
+  called when dominated by `cpu_has("...")` (cached x86-64 `cpuid`+`xgetbv` or
+  AArch64 `getauxval(AT_HWCAP)`) or a caller declaring the feature, emitting
+  per-function LLVM `"target-features"` + `noinline` barriers so portable
+  `--mcpu=generic` binaries dispatch straight to native hardware instructions.
+- Constant-time `secret` type qualifier (`secret u64`, `secret u32x8`,
+  `const secret u8[]`) statically forbidding secret-dependent branches (`if`,
+  `while`, `for`, `match`, `?:`, `&&`/`||`), memory/lane indices, division,
+  remainder, and secret shift counts while allowing constant-time masked
+  `ct_select`, `vselect`, `vpshufb`, shifts by public counts, and explicit
+  `declassify(...)` boundaries.
   checkpoints, ordinary branch facts, signed+unsigned 128-bit intervals,
   equivalence-class local aliases, affine relations, known bits, congruences,
   inferred fixed-step recurrences, and multi-clause loop invariants feed the

@@ -30,6 +30,8 @@ namespace Rhenium
 			Bool,
 			Integer,
 			Float,
+			Vector,
+			VectorMask,
 			Array,
 			DynamicArray,
 			Slice,
@@ -43,6 +45,7 @@ namespace Rhenium
 		std::uint32_t         bit_width    = 0;
 		bool                  is_signed    = false;
 		bool                  is_const     = false;
+		bool                  is_secret    = false;
 		std::uint64_t         array_length = 0;
 		std::string           name;
 		std::string           refinement;
@@ -55,6 +58,15 @@ namespace Rhenium
 			return copy;
 		}
 
+		Type WithSecret(bool secret_flag) const
+		{
+			Type copy = *this;
+			copy.is_secret = secret_flag;
+			return copy;
+		}
+
+		Type WithoutSecret() const { return WithSecret(false); }
+
 		static Type Error();
 		static Type UntypedInteger();
 		static Type UntypedFloat();
@@ -63,6 +75,8 @@ namespace Rhenium
 		static Type Bool();
 		static Type Integer(std::uint32_t width, bool is_signed, std::string name = {});
 		static Type Float(std::uint32_t width);
+		static Type Vector(Type element, std::uint64_t lanes);
+		static Type VectorMask(std::uint64_t lanes);
 		static Type Array(Type element, std::uint64_t length);
 		static Type DynamicArray(Type element);
 		static Type Slice(Type element, bool is_const);
@@ -71,12 +85,24 @@ namespace Rhenium
 		static Type Structure(std::string name);
 		static Type TaggedUnion(std::string name);
 
+		static std::optional<Type> ParseBuiltinVectorTypeName(std::string_view name);
+
 		bool IsError() const { return kind == Kind::Error; }
 		bool IsInteger() const { return kind == Kind::Integer || kind == Kind::UntypedInteger; }
 		bool IsConcreteInteger() const { return kind == Kind::Integer; }
 		bool IsFloat() const { return kind == Kind::Float || kind == Kind::UntypedFloat; }
 		bool IsConcreteFloat() const { return kind == Kind::Float; }
 		bool IsUnsignedInteger() const { return kind == Kind::Integer && !is_signed; }
+		bool IsVector() const { return kind == Kind::Vector; }
+		bool IsVectorMask() const { return kind == Kind::VectorMask; }
+		bool IsIntegerVector() const
+		{
+			return kind == Kind::Vector && element && element->IsConcreteInteger();
+		}
+		bool IsFloatVector() const
+		{
+			return kind == Kind::Vector && element && element->IsConcreteFloat();
+		}
 		bool IsSequence() const
 		{
 			return kind == Kind::Array || kind == Kind::DynamicArray || kind == Kind::Slice;
@@ -161,7 +187,8 @@ namespace Rhenium
 		bool                         has_reads       = false;
 		std::uint64_t                reads_mask      = 0;
 		std::unordered_set<const void*> reads_globals;
-		bool                         has_decreases   = false;
+		std::vector<std::string>        target_features;
+		bool                            has_decreases = false;
 	};
 
 	struct GlobalSymbol
@@ -209,6 +236,7 @@ namespace Rhenium
 		bool                                          layout_valid        = false;
 		bool                                          has_invariants      = false;
 		bool                                          contains_invariants = false;
+		bool                                          contains_secret     = false;
 		bool                                          is_consume          = false;
 		bool                                          is_opaque           = false;
 		bool                                          is_pub              = false;
@@ -240,6 +268,7 @@ namespace Rhenium
 		bool                                          layout_valid        = false;
 		bool                                          contains_invariants = false;
 		bool                                          contains_consume    = false;
+		bool                                          contains_secret     = false;
 		bool                                          is_pub              = false;
 		bool                                          is_must_use         = false;
 		bool                                          is_imported         = false;
@@ -275,6 +304,7 @@ namespace Rhenium
 		bool                                  forbid_abort_alloc = false;
 		std::optional<std::uint64_t>          max_stack_bytes;
 		std::unordered_map<std::string, bool> cfg_flags;
+		std::vector<std::string>              target_features;
 	};
 
 	struct SemanticModel
@@ -398,6 +428,7 @@ namespace Rhenium
 		bool           TypeIsMustUse(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
 		bool           TypeContainsConsume(const Type& type) const;
+		bool           TypeContainsSecret(const Type& type) const;
 		void           RegisterLinearBinding(
 			const void*       symbol,
 			std::string       name,
@@ -507,6 +538,7 @@ namespace Rhenium
 		std::unordered_set<const void*>                        m_allowed_modifies;
 		std::unordered_set<const void*>                        m_allowed_reads;
 		std::unordered_map<const void*, const void*>           m_view_param_origin;
+		std::unordered_set<std::string>                        m_active_target_features;
 		bool                                                   m_enforce_modifies        = false;
 		bool                                                   m_enforce_reads           = false;
 		bool                                                   m_in_plain_assign_target  = false;

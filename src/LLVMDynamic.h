@@ -18,6 +18,7 @@
 	X(LLVMAddGlobal)                                                                               \
 	X(LLVMAddIncoming)                                                                             \
 	X(LLVMAddModuleFlag)                                                                           \
+	X(LLVMAddTargetDependentFunctionAttr)                                                          \
 	X(LLVMABISizeOfType)                                                                           \
 	X(LLVMAppendBasicBlockInContext)                                                               \
 	X(LLVMArrayType2)                                                                              \
@@ -29,6 +30,7 @@
 	X(LLVMBuildBr)                                                                                 \
 	X(LLVMBuildCall2)                                                                              \
 	X(LLVMBuildCondBr)                                                                             \
+	X(LLVMBuildExtractElement)                                                                     \
 	X(LLVMBuildExtractValue)                                                                       \
 	X(LLVMBuildFAdd)                                                                               \
 	X(LLVMBuildFCmp)                                                                               \
@@ -42,6 +44,7 @@
 	X(LLVMBuildFSub)                                                                               \
 	X(LLVMBuildGEP2)                                                                               \
 	X(LLVMBuildICmp)                                                                               \
+	X(LLVMBuildInsertElement)                                                                      \
 	X(LLVMBuildInsertValue)                                                                        \
 	X(LLVMBuildIntCast2)                                                                           \
 	X(LLVMBuildLShr)                                                                               \
@@ -54,7 +57,9 @@
 	X(LLVMBuildRet)                                                                                \
 	X(LLVMBuildRetVoid)                                                                            \
 	X(LLVMBuildSDiv)                                                                               \
+	X(LLVMBuildSelect)                                                                             \
 	X(LLVMBuildSExt)                                                                               \
+	X(LLVMBuildShuffleVector)                                                                      \
 	X(LLVMBuildSIToFP)                                                                             \
 	X(LLVMBuildSRem)                                                                               \
 	X(LLVMBuildShl)                                                                                \
@@ -77,6 +82,7 @@
 	X(LLVMConstNeg)                                                                                \
 	X(LLVMConstNot)                                                                                \
 	X(LLVMConstNull)                                                                               \
+	X(LLVMConstVector)                                                                             \
 	X(LLVMContextCreate)                                                                           \
 	X(LLVMContextDispose)                                                                          \
 	X(LLVMCopyStringRepOfTargetData)                                                               \
@@ -84,6 +90,7 @@
 	X(LLVMCreateDIBuilder)                                                                         \
 	X(LLVMCreateEnumAttribute)                                                                     \
 	X(LLVMCreatePassBuilderOptions)                                                                \
+	X(LLVMCreateStringAttribute)                                                                   \
 	X(LLVMCreateTargetDataLayout)                                                                  \
 	X(LLVMCreateTargetMachine)                                                                     \
 	X(LLVMDebugMetadataVersion)                                                                    \
@@ -104,6 +111,7 @@
 	X(LLVMDIBuilderCreateReplaceableCompositeType)                                                 \
 	X(LLVMDIBuilderCreateStructType)                                                               \
 	X(LLVMDIBuilderCreateSubroutineType)                                                           \
+	X(LLVMDIBuilderCreateVectorType)                                                               \
 	X(LLVMDIBuilderFinalize)                                                                       \
 	X(LLVMDIBuilderGetOrCreateSubrange)                                                            \
 	X(LLVMDIBuilderInsertDbgValueRecordAtEnd)                                                      \
@@ -127,9 +135,13 @@
 	X(LLVMGetFirstInstruction)                                                                     \
 	X(LLVMGetHostCPUFeatures)                                                                      \
 	X(LLVMGetHostCPUName)                                                                          \
+	X(LLVMGetInlineAsm)                                                                            \
 	X(LLVMGetInsertBlock)                                                                          \
 	X(LLVMGetIntTypeWidth)                                                                         \
+	X(LLVMGetIntrinsicDeclaration)                                                                 \
+	X(LLVMGetMDKindIDInContext)                                                                    \
 	X(LLVMGetNamedFunction)                                                                        \
+	X(LLVMGetNamedGlobal)                                                                          \
 	X(LLVMGetParam)                                                                                \
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTypeKind)                                                                             \
@@ -140,6 +152,10 @@
 	X(LLVMInt8TypeInContext)                                                                       \
 	X(LLVMIntTypeInContext)                                                                        \
 	X(LLVMIsAInstruction)                                                                          \
+	X(LLVMLookupIntrinsicID)                                                                       \
+	X(LLVMMDNodeInContext2)                                                                        \
+	X(LLVMMDStringInContext2)                                                                      \
+	X(LLVMMetadataAsValue)                                                                         \
 	X(LLVMMetadataReplaceAllUsesWith)                                                              \
 	X(LLVMModuleCreateWithNameInContext)                                                           \
 	X(LLVMPointerTypeInContext)                                                                    \
@@ -154,12 +170,14 @@
 	X(LLVMSetGlobalConstant)                                                                       \
 	X(LLVMSetInitializer)                                                                          \
 	X(LLVMSetLinkage)                                                                              \
+	X(LLVMSetMetadata)                                                                             \
 	X(LLVMSetNSW)                                                                                  \
 	X(LLVMSetNUW)                                                                                  \
 	X(LLVMSetSubprogram)                                                                           \
 	X(LLVMSetTarget)                                                                               \
 	X(LLVMSetUnnamedAddress)                                                                       \
 	X(LLVMSetValueName2)                                                                           \
+	X(LLVMSetVolatile)                                                                             \
 	X(LLVMStructCreateNamed)                                                                       \
 	X(LLVMStructSetBody)                                                                           \
 	X(LLVMStructTypeInContext)                                                                     \

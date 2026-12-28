@@ -3598,4 +3598,126 @@ void change(u32[] dst) requires dst.len > 0 modifies; {
 			EXPECT_TRUE(HasErrors(bad65.semantics.diagnostics));
 		}
 	}
+
+	TEST(RheniumVerificationProver, Pass11ProverSoundnessAndShiftSmtCompleteness)
+	{
+		// 1. float128 outward rounding prevents collapsing distinct 128-bit literals.
+		{
+			ProvedSource bad_q1 = Prove(R"rhn(
+bool f() {
+    assert 1.0float128 == 1.00000000000000000001float128;
+    return true;
+}
+)rhn");
+			EXPECT_FALSE(bad_q1.proof.complete);
+
+			ProvedSource bad_q2 = Prove(R"rhn(
+u8 f() { return u8(trunc(1.99999999999999999999float128)) - 2; }
+)rhn");
+			EXPECT_FALSE(bad_q2.proof.complete);
+		}
+
+		// 2. Checked left shift with SMT-established shift bound: safe proves strictly, unsafe fails.
+		{
+			auto prove_strict = [](const std::string& src)
+			{
+				ParseResult parsed = Parser(src).ParseModule();
+				EXPECT_FALSE(HasErrors(parsed.diagnostics));
+				SemanticModel sem = TypeChecker().Check(*parsed.module);
+				EXPECT_FALSE(HasErrors(sem.diagnostics));
+				VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+				EXPECT_FALSE(HasErrors(built.diagnostics));
+				ProofOptions strict;
+				strict.strict_kernel = true;
+				return ProveVerificationIR(built.module, strict);
+			};
+			const VerificationProofResult ok_shift =
+				prove_strict("u8 f(u8 n) requires n / 8 == 0 { return 1u8 << n; }\n");
+			EXPECT_TRUE(ok_shift.complete);
+			EXPECT_TRUE(ok_shift.kernel_result.ok);
+
+			const VerificationProofResult bad_shift =
+				prove_strict("u8 f(u8 n) requires n / 8 == 0 { return 128u8 << n; }\n");
+			EXPECT_FALSE(bad_shift.complete);
+		}
+
+		// 3. `old()` snapshots scalar/byval entry values even after mutation in body.
+		{
+			ProvedSource ok_old = Prove(R"rhn(
+u32 inc(u32 x) requires x < 100 ensures result == old(x) + 1 {
+    x = x + 1;
+    return x;
+}
+)rhn");
+			EXPECT_TRUE(ok_old.proof.complete);
+
+			ProvedSource bad_old = Prove(R"rhn(
+u32 bad_inc(u32 x) requires x < 100 ensures result == old(x) {
+    x = x + 1;
+    return x;
+}
+)rhn");
+			EXPECT_FALSE(bad_old.proof.complete);
+		}
+
+		// 4. `forall` facts are invalidated after mutating the referenced array/slice.
+		{
+			ProvedSource bad_forall_stale = Prove(R"rhn(
+u8 f(u8[] a)
+requires a.len == 4
+requires forall (usize i in 0..4) a[i] < 10
+{
+    a[2] = 250;
+    return a[2] + 20;
+}
+)rhn");
+			EXPECT_FALSE(bad_forall_stale.proof.complete);
+		}
+
+		// 5. Multi-branch path merge must not keep one-branch equalities across join.
+		{
+			ProvedSource bad_merge = Prove(R"rhn(
+u8 f(bool c, u8 x) {
+    u8 y = 0;
+    if (c) {
+        y = x;
+        if (x > 10) { return 0; }
+    } else {
+        y = 250;
+    }
+    return y + 10;
+}
+)rhn");
+			EXPECT_FALSE(bad_merge.proof.complete);
+		}
+
+		// 6. Narrowing `Convert` inside a loop invariant proves when relational upper bounds fit.
+		{
+			ProvedSource ok_narrow_inv = Prove(R"rhn(
+u32 f(const u8[] cur)
+requires cur.len <= 131_072
+{
+    const usize n = cur.len;
+    u32 sum = 0;
+    usize pos = 0;
+    while (pos < n)
+    invariant pos <= n
+    invariant sum <= u32(pos) * 128
+    decreases n - pos {
+        usize end = pos + 256;
+        if (end > n) { end = n; }
+        for (usize i = pos; i < end; i++)
+        invariant i >= pos && i <= end
+        invariant sum <= u32(i) * 128
+        decreases end - i {
+            sum += u32(cur[i] & 127u8);
+        }
+        pos = end;
+    }
+    return sum;
+}
+)rhn");
+			EXPECT_TRUE(ok_narrow_inv.proof.complete) << ProofMessages(ok_narrow_inv);
+		}
+	}
 }  // namespace

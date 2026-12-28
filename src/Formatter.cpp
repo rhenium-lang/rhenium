@@ -124,7 +124,33 @@ namespace Rhenium
 			    || previous == TokenKind::KwAssert || previous == TokenKind::KwRequires
 			    || previous == TokenKind::KwEnsures || previous == TokenKind::KwInvariant
 			    || previous == TokenKind::KwDecreases || previous == TokenKind::KwWhere
-			    || previous == TokenKind::KwDefer || previous == TokenKind::End;
+			    || previous == TokenKind::KwDefer || previous == TokenKind::KwIf
+			    || previous == TokenKind::KwWhile || previous == TokenKind::KwMatch
+			    || previous == TokenKind::End;
+		}
+
+		bool TokensWouldFuse(TokenKind prev, TokenKind cur)
+		{
+			if (prev == TokenKind::Minus && (cur == TokenKind::Minus || cur == TokenKind::MinusMinus
+			                                 || cur == TokenKind::Equal || cur == TokenKind::MinusEqual))
+				return true;
+			if (prev == TokenKind::Plus && (cur == TokenKind::Plus || cur == TokenKind::PlusPlus
+			                                || cur == TokenKind::Equal || cur == TokenKind::PlusEqual))
+				return true;
+			if (prev == TokenKind::Bang && (cur == TokenKind::Equal || cur == TokenKind::EqualEqual))
+				return true;
+			if (prev == TokenKind::Ampersand
+			    && (cur == TokenKind::Ampersand || cur == TokenKind::AndAnd || cur == TokenKind::Equal))
+				return true;
+			if (prev == TokenKind::Pipe
+			    && (cur == TokenKind::Pipe || cur == TokenKind::OrOr || cur == TokenKind::Equal))
+				return true;
+			if (prev == TokenKind::Slash && (cur == TokenKind::Slash || cur == TokenKind::Star))
+				return true;
+			if (prev == TokenKind::Dot && (cur == TokenKind::Dot || cur == TokenKind::DotDot
+			                               || cur == TokenKind::DotDotEqual))
+				return true;
+			return false;
 		}
 
 		class Writer
@@ -208,32 +234,87 @@ namespace Rhenium
 			bool        m_line_start          = true;
 		};
 
-		bool ShouldWrapParenthesizedGroup(
-			Lexer    lexer,
-			unsigned current_column,
-			unsigned max_line_length
-		)
+		struct ParenMetrics
 		{
-			unsigned depth       = 0;
-			unsigned estimated   = current_column;
-			bool     has_content = false;
-			for (;;)
+			unsigned estimated_width  = 0;
+			bool     has_content      = false;
+			bool     has_line_comment = false;
+		};
+
+		// Single O(N) pass over pre-lexed tokens computing matching paren widths and comment flags.
+		std::vector<ParenMetrics> ComputeParenMetrics(const std::vector<Token>& tokens)
+		{
+			std::vector<ParenMetrics> metrics(tokens.size());
+			std::vector<std::size_t>  stack;
+			for (std::size_t i = 0; i < tokens.size(); ++i)
 			{
-				const Token token = lexer.Next();
-				if (token.kind == TokenKind::End)
-					return false;
-				if (token.kind == TokenKind::LeftParen)
-					++depth;
-				else if (token.kind == TokenKind::RightParen)
+				const Token& tok = tokens[i];
+				if (tok.kind == TokenKind::End)
+					break;
+				if (!stack.empty())
 				{
-					if (depth == 0)
-						return has_content && estimated > max_line_length;
-					--depth;
+					ParenMetrics& top = metrics[stack.back()];
+					if (tok.kind != TokenKind::RightParen)
+					{
+						top.has_content      = true;
+						top.estimated_width += static_cast<unsigned>(tok.text.size()) + 1u;
+						if (tok.leading_trivia.find("//") != std::string_view::npos)
+							top.has_line_comment = true;
+					}
 				}
-				if (depth == 0 && token.leading_trivia.find("//") != std::string_view::npos)
+				if (tok.kind == TokenKind::LeftParen)
+				{
+					stack.push_back(i);
+				}
+				else if (tok.kind == TokenKind::RightParen && !stack.empty())
+				{
+					const std::size_t open_idx = stack.back();
+					stack.pop_back();
+					if (!stack.empty())
+					{
+						ParenMetrics& parent = metrics[stack.back()];
+						parent.has_content   = true;
+						parent.estimated_width +=
+							metrics[open_idx].estimated_width + 1u;
+					}
+				}
+			}
+			return metrics;
+		}
+
+		// Emit any same-line trailing comment at the front of `trivia` (before the first `\n`)
+		// and advance `trivia` past it. Returns true if a comment (and its newline) was emitted.
+		bool EmitSameLineTrailingComment(Writer& writer, std::string_view& trivia)
+		{
+			std::size_t i = 0;
+			while (i < trivia.size() && (trivia[i] == ' ' || trivia[i] == '\t' || trivia[i] == '\r'))
+				++i;
+			if (i + 1 < trivia.size() && trivia[i] == '/' && trivia[i + 1] == '/')
+			{
+				const std::size_t nl  = trivia.find('\n', i);
+				const std::size_t end = nl == std::string_view::npos ? trivia.size() : nl;
+				std::string_view  cmt = trivia.substr(i, end - i);
+				while (!cmt.empty() && cmt.back() == '\r')
+					cmt.remove_suffix(1);
+				writer.Comment(cmt, true);
+				trivia = nl == std::string_view::npos ? std::string_view{} : trivia.substr(nl + 1);
+				return true;
+			}
+			if (i + 1 < trivia.size() && trivia[i] == '/' && trivia[i + 1] == '*')
+			{
+				const std::size_t close = trivia.find("*/", i + 2);
+				const std::size_t end =
+					close == std::string_view::npos ? trivia.size() : close + 2;
+				std::size_t rest = end;
+				while (rest < trivia.size()
+				       && (trivia[rest] == ' ' || trivia[rest] == '\t' || trivia[rest] == '\r'))
+					++rest;
+				if (rest < trivia.size() && trivia[rest] == '\n')
+				{
+					writer.Comment(trivia.substr(i, end - i), true);
+					trivia = trivia.substr(rest + 1);
 					return true;
-				has_content  = true;
-				estimated   += static_cast<unsigned>(token.text.size()) + 1;
+				}
 			}
 			return false;
 		}
@@ -301,12 +382,14 @@ namespace Rhenium
 			return emitted_standalone_comment;
 		}
 
+		void CollectTypeSyntaxSpans(const TypeSyntax& type, std::vector<SourceSpan>& spans);
+
 		void CollectExpressionTypeSpans(const Expr* expression, std::vector<SourceSpan>& spans)
 		{
 			if (!expression)
 				return;
 			if (expression->type_operand)
-				spans.push_back(expression->type_operand->span);
+				CollectTypeSyntaxSpans(*expression->type_operand, spans);
 			CollectExpressionTypeSpans(expression->first.get(), spans);
 			CollectExpressionTypeSpans(expression->second.get(), spans);
 			CollectExpressionTypeSpans(expression->third.get(), spans);
@@ -314,6 +397,40 @@ namespace Rhenium
 				CollectExpressionTypeSpans(argument.get(), spans);
 			for (const auto& item: expression->initializers)
 				CollectExpressionTypeSpans(item.value.get(), spans);
+		}
+
+		void CollectTypeSyntaxSpans(const TypeSyntax& type, std::vector<SourceSpan>& spans)
+		{
+			if (type.kind == TypeSyntax::Kind::Array)
+			{
+				if (type.element)
+				{
+					if (type.span.begin.offset < type.element->span.begin.offset)
+						spans.push_back(SourceSpan{type.span.begin, type.element->span.begin});
+					CollectTypeSyntaxSpans(*type.element, spans);
+				}
+				CollectExpressionTypeSpans(type.array_length_expr.get(), spans);
+				if (type.span.end.offset > type.span.begin.offset)
+				{
+					SourceSpan rbracket = type.span;
+					rbracket.begin.offset = type.span.end.offset - 1;
+					spans.push_back(rbracket);
+				}
+				return;
+			}
+			if (type.kind == TypeSyntax::Kind::Pointer || type.kind == TypeSyntax::Kind::Slice)
+			{
+				if (type.element)
+				{
+					if (type.span.begin.offset < type.element->span.begin.offset)
+						spans.push_back(SourceSpan{type.span.begin, type.element->span.begin});
+					CollectTypeSyntaxSpans(*type.element, spans);
+					if (type.element->span.end.offset < type.span.end.offset)
+						spans.push_back(SourceSpan{type.element->span.end, type.span.end});
+					return;
+				}
+			}
+			spans.push_back(type.span);
 		}
 
 		struct InlineBraces
@@ -342,11 +459,14 @@ namespace Rhenium
 				// collapsing 256-entry lookup tables onto a single massive line.
 				const std::size_t end_off =
 					std::min<std::size_t>(expression->span.end.offset, source.size());
-				const bool has_newline =
-					left_begin < end_off
-					&& source.substr(left_begin, end_off - left_begin).find('\n')
-					       != std::string_view::npos;
-				const bool keep_multiline = has_newline && expression->initializers.size() > 8;
+				const std::string_view brace_slice =
+					left_begin < end_off ? source.substr(left_begin, end_off - left_begin)
+					                     : std::string_view{};
+				const bool has_newline = brace_slice.find('\n') != std::string_view::npos;
+				const bool has_comment = brace_slice.find("//") != std::string_view::npos
+				                      || brace_slice.find("/*") != std::string_view::npos;
+				const bool keep_multiline =
+					(has_newline || has_comment) && expression->initializers.size() > 8;
 				if (!keep_multiline)
 				{
 					if (left_begin < source.size() && source[left_begin] == '{')
@@ -419,7 +539,7 @@ namespace Rhenium
 			if (!statement)
 				return;
 			if (statement->kind == Stmt::Kind::Variable || statement->kind == Stmt::Kind::RangeFor)
-				spans.push_back(statement->type.span);
+				CollectTypeSyntaxSpans(statement->type, spans);
 			CollectExpressionTypeSpans(statement->array_extent.get(), spans);
 			CollectExpressionTypeSpans(statement->expression.get(), spans);
 			CollectExpressionTypeSpans(statement->condition.get(), spans);
@@ -461,9 +581,9 @@ namespace Rhenium
 			{
 				if (declaration->function)
 				{
-					spans.push_back(declaration->function->return_type.span);
+					CollectTypeSyntaxSpans(declaration->function->return_type, spans);
 					for (const Parameter& parameter: declaration->function->parameters)
-						spans.push_back(parameter.type.span);
+						CollectTypeSyntaxSpans(parameter.type, spans);
 					for (const auto& contract: declaration->function->contracts)
 						CollectExpressionTypeSpans(contract.get(), spans);
 					for (const auto& ensure: declaration->function->ensures)
@@ -473,26 +593,26 @@ namespace Rhenium
 				}
 				if (declaration->global)
 				{
-					spans.push_back(declaration->global->type.span);
+					CollectTypeSyntaxSpans(declaration->global->type, spans);
 					CollectExpressionTypeSpans(declaration->global->value.get(), spans);
 				}
 				if (declaration->enumeration)
-					spans.push_back(declaration->enumeration->underlying_type.span);
+					CollectTypeSyntaxSpans(declaration->enumeration->underlying_type, spans);
 				if (declaration->structure)
 				{
 					for (const StructField& field: declaration->structure->fields)
-						spans.push_back(field.type.span);
+						CollectTypeSyntaxSpans(field.type, spans);
 					for (const auto& invariant: declaration->structure->invariants)
 						CollectExpressionTypeSpans(invariant.get(), spans);
 				}
 				if (declaration->tagged_union)
 				{
 					for (const UnionVariant& variant: declaration->tagged_union->variants)
-						spans.push_back(variant.type.span);
+						CollectTypeSyntaxSpans(variant.type, spans);
 				}
 				if (declaration->type_alias)
 				{
-					spans.push_back(declaration->type_alias->base_type.span);
+					CollectTypeSyntaxSpans(declaration->type_alias->base_type, spans);
 					CollectExpressionTypeSpans(declaration->type_alias->predicate.get(), spans);
 				}
 			}
@@ -587,28 +707,45 @@ namespace Rhenium
 		unsigned         max_line_length
 	) const
 	{
-		Writer                         writer;
-		Lexer                          lexer(source);
-		const std::vector<SourceSpan>  type_spans           = MergeTypeSpans(CollectTypeSpans(module));
-		const std::vector<std::size_t> label_colons         = CollectLabelColons(module);
-		const InlineBraces             inline_braces        = CollectInlineBraces(source, module);
-		std::vector<bool>              brace_is_inline;
-		std::size_t                    type_span_cursor     = 0;
-		TokenKind                      previous             = TokenKind::End;
-		bool                           previous_in_type     = false;
-		bool                           previous_inline_brace = false;
-		bool                           previous_parenthesis_wrapped = false;
-		unsigned                       brace_depth          = 0;
-		unsigned                       bracket_depth        = 0;
-		unsigned                       pending_conditionals = 0;
-		bool                           cxx_export_plus_plus = false;
-		std::vector<ParenthesisLayout> parentheses;
-		unsigned                       wrapped_depth = 0;
-		std::size_t                    function_body_declaration = 0;
-		for (;;)
+		Writer writer;
+		std::vector<Token> tokens;
 		{
-			const Token token = lexer.Next();
-			const bool  emitted_standalone_comment = EmitTriviaComments(
+			Lexer lexer(source);
+			for (;;)
+			{
+				Token tok = lexer.Next();
+				const bool end = tok.kind == TokenKind::End;
+				tokens.push_back(tok);
+				if (end)
+					break;
+			}
+		}
+		const std::vector<ParenMetrics> paren_metrics       = ComputeParenMetrics(tokens);
+		const std::vector<SourceSpan>   type_spans          = MergeTypeSpans(CollectTypeSpans(module));
+		const std::vector<std::size_t>  label_colons        = CollectLabelColons(module);
+		const InlineBraces              inline_braces       = CollectInlineBraces(source, module);
+		std::vector<bool>               brace_is_inline;
+		std::size_t                     type_span_cursor    = 0;
+		TokenKind                       previous            = TokenKind::End;
+		bool                            previous_in_type    = false;
+		bool                            previous_inline_brace = false;
+		bool                            previous_parenthesis_wrapped = false;
+		unsigned                        brace_depth         = 0;
+		unsigned                        bracket_depth       = 0;
+		unsigned                        pending_conditionals = 0;
+		bool                            cxx_export_plus_plus = false;
+		std::vector<ParenthesisLayout>  parentheses;
+		unsigned                        wrapped_depth = 0;
+		std::size_t                     function_body_declaration = 0;
+		auto capped_cont = [&](unsigned depth) -> unsigned { return std::min(depth, 4u); };
+		auto peek_kind = [&](std::size_t idx) -> TokenKind
+		{
+			return idx + 1 < tokens.size() ? tokens[idx + 1].kind : TokenKind::End;
+		};
+		for (std::size_t tok_index = 0; tok_index < tokens.size(); ++tok_index)
+		{
+			const Token& token = tokens[tok_index];
+			const bool   emitted_standalone_comment = EmitTriviaComments(
                 writer,
                 token.leading_trivia,
                 brace_depth,
@@ -620,13 +757,13 @@ namespace Rhenium
 			if (token.kind == TokenKind::Identifier && token.text == "c"
 			    && previous == TokenKind::KwExport)
 			{
-				Lexer       lookahead = lexer;
-				const Token next      = lookahead.Next();
-				if (next.kind == TokenKind::PlusPlus)
+				if (peek_kind(tok_index) == TokenKind::PlusPlus)
 					cxx_export_plus_plus = true;
 			}
 			if (token.kind == TokenKind::PlusPlus || token.kind == TokenKind::MinusMinus)
 			{
+				if (TokensWouldFuse(previous, token.kind))
+					writer.Space();
 				writer.Text(token.text);
 				if (token.kind == TokenKind::PlusPlus && cxx_export_plus_plus)
 				{
@@ -677,9 +814,7 @@ namespace Rhenium
 					    || (previous == TokenKind::LeftBrace && previous_inline_brace))
 						writer.Space();
 					writer.Text("{");
-					Lexer       lookahead = lexer;
-					const Token next      = lookahead.Next();
-					if (next.kind != TokenKind::RightBrace)
+					if (peek_kind(tok_index) != TokenKind::RightBrace)
 						writer.Space();
 					brace_is_inline.push_back(true);
 					previous              = token.kind;
@@ -700,7 +835,9 @@ namespace Rhenium
 				else
 					writer.Space();
 				writer.Text("{");
-				writer.NewLine();
+				if (tok_index + 1 >= tokens.size()
+				    || !EmitSameLineTrailingComment(writer, tokens[tok_index + 1].leading_trivia))
+					writer.NewLine();
 				writer.IncreaseIndent();
 				++brace_depth;
 				brace_is_inline.push_back(false);
@@ -716,7 +853,12 @@ namespace Rhenium
 				else if (token.kind == TokenKind::Semicolon)
 				{
 					writer.Text(";");
-					writer.NewLine();
+					if (tok_index + 1 >= tokens.size()
+					    || !EmitSameLineTrailingComment(
+							writer,
+							tokens[tok_index + 1].leading_trivia
+						))
+						writer.NewLine();
 					previous = token.kind;
 					continue;
 				}
@@ -729,19 +871,25 @@ namespace Rhenium
 				writer.Text(";");
 				if (!parentheses.empty() && parentheses.back().for_header)
 				{
-					Lexer       lookahead = lexer;
-					const Token next      = lookahead.Next();
-					if (next.kind == TokenKind::Semicolon || next.kind == TokenKind::RightParen)
+					const TokenKind next_k = peek_kind(tok_index);
+					if (next_k == TokenKind::Semicolon || next_k == TokenKind::RightParen)
 					{
 						// Keep empty C-style for clauses compact: `for (;;)`.
 					}
 					else if (parentheses.back().wrapped)
-						writer.NewLine(false, wrapped_depth);
+						writer.NewLine(false, capped_cont(wrapped_depth));
 					else
 						writer.Space();
 				}
 				else
-					writer.NewLine();
+				{
+					if (tok_index + 1 >= tokens.size()
+					    || !EmitSameLineTrailingComment(
+							writer,
+							tokens[tok_index + 1].leading_trivia
+						))
+						writer.NewLine();
+				}
 				previous = token.kind;
 				continue;
 			}
@@ -749,7 +897,7 @@ namespace Rhenium
 			{
 				writer.Text(",");
 				if (!parentheses.empty() && parentheses.back().wrapped)
-					writer.NewLine(false, wrapped_depth);
+					writer.NewLine(false, capped_cont(wrapped_depth));
 				else
 					writer.Space();
 				previous = token.kind;
@@ -757,7 +905,7 @@ namespace Rhenium
 			}
 			if (token.kind == TokenKind::Dot)
 			{
-				if (previous == TokenKind::KwReturn)
+				if (previous == TokenKind::KwReturn || TokensWouldFuse(previous, token.kind))
 					writer.Space();
 				writer.Text(".");
 				previous = token.kind;
@@ -772,7 +920,12 @@ namespace Rhenium
 					))
 				{
 					writer.Text(":");
-					writer.NewLine();
+					if (tok_index + 1 >= tokens.size()
+					    || !EmitSameLineTrailingComment(
+							writer,
+							tokens[tok_index + 1].leading_trivia
+						))
+						writer.NewLine();
 					previous = token.kind;
 					continue;
 				}
@@ -794,13 +947,16 @@ namespace Rhenium
 				    || previous == TokenKind::KwReturn || previous == TokenKind::KwForall)
 					writer.Space();
 				writer.Text("(");
-				const bool wrap =
-					ShouldWrapParenthesizedGroup(lexer, writer.Column(), max_line_length);
+				const ParenMetrics& pm = paren_metrics[tok_index];
+				const bool          wrap =
+					pm.has_content
+					&& (pm.has_line_comment
+					    || writer.Column() + pm.estimated_width > max_line_length);
 				parentheses.push_back(ParenthesisLayout{wrap, for_header});
 				if (wrap)
 				{
 					++wrapped_depth;
-					writer.NewLine(false, wrapped_depth);
+					writer.NewLine(false, capped_cont(wrapped_depth));
 				}
 				previous = token.kind;
 				continue;
@@ -817,9 +973,9 @@ namespace Rhenium
 						if (wrapped_depth != 0)
 							--wrapped_depth;
 						if (!writer.LineStart())
-							writer.NewLine(false, wrapped_depth);
+							writer.NewLine(false, capped_cont(wrapped_depth));
 						else
-							writer.SetContinuationIndent(wrapped_depth);
+							writer.SetContinuationIndent(capped_cont(wrapped_depth));
 					}
 				}
 				writer.Text(token.text);
@@ -829,15 +985,14 @@ namespace Rhenium
 			if (token.kind == TokenKind::KwRequires || token.kind == TokenKind::KwEnsures
 			    || token.kind == TokenKind::KwModifies || token.kind == TokenKind::KwReads
 			    || token.kind == TokenKind::KwDecreases || token.kind == TokenKind::KwInvariant
-			    || (brace_depth == 0 && token.kind == TokenKind::Identifier
-			        && token.text == "stack_limit"))
+			    || (brace_depth == 0 && parentheses.empty()
+			        && token.kind == TokenKind::Identifier && token.text == "stack_limit"
+			        && peek_kind(tok_index) == TokenKind::Integer))
 			{
 				if (!writer.LineStart())
 					writer.NewLine();
 				writer.Text(token.text);
-				Lexer       lookahead = lexer;
-				const Token next      = lookahead.Next();
-				if (next.kind != TokenKind::Semicolon)
+				if (peek_kind(tok_index) != TokenKind::Semicolon)
 					writer.Space();
 				previous = token.kind;
 				continue;
@@ -853,6 +1008,13 @@ namespace Rhenium
 				previous_in_type = in_type;
 				continue;
 			}
+			if (token.kind == TokenKind::Star && in_type)
+			{
+				writer.Text(token.text);
+				previous         = token.kind;
+				previous_in_type = true;
+				continue;
+			}
 			if (token.kind == TokenKind::Bang || token.kind == TokenKind::Tilde
 			    || ((token.kind == TokenKind::Minus || token.kind == TokenKind::Plus
 			         || token.kind == TokenKind::Star || token.kind == TokenKind::Ampersand)
@@ -861,17 +1023,12 @@ namespace Rhenium
 				if (previous == TokenKind::KwReturn || previous == TokenKind::KwAssert
 				    || previous == TokenKind::KwRequires || previous == TokenKind::KwEnsures
 				    || previous == TokenKind::KwInvariant || previous == TokenKind::KwDecreases
-				    || previous == TokenKind::KwWhere || previous == TokenKind::KwDefer)
+				    || previous == TokenKind::KwWhere || previous == TokenKind::KwDefer
+				    || previous == TokenKind::KwIf || previous == TokenKind::KwWhile
+				    || previous == TokenKind::KwMatch || TokensWouldFuse(previous, token.kind))
 					writer.Space();
 				writer.Text(token.text);
 				previous = token.kind;
-				continue;
-			}
-			if (token.kind == TokenKind::Star && in_type && bracket_depth == 0)
-			{
-				writer.Text(token.text);
-				previous         = token.kind;
-				previous_in_type = true;
 				continue;
 			}
 			if ((token.kind == TokenKind::DotDot || token.kind == TokenKind::DotDotEqual)
@@ -894,6 +1051,8 @@ namespace Rhenium
 			if ((IsWord(previous) || previous == TokenKind::RightParen) && IsWord(token.kind))
 				writer.Space();
 			if (previous_in_type && !in_type && IsWord(token.kind))
+				writer.Space();
+			if (TokensWouldFuse(previous, token.kind))
 				writer.Space();
 			writer.Text(token.text);
 			previous         = token.kind;

@@ -158,4 +158,40 @@ namespace
 			th.join();
 		EXPECT_EQ(cache.Size(), 256u);
 	}
+
+	TEST(RheniumProofCache, Pass11PersistsFarkasCertificatesInV3AndReportsWriteFailure)
+	{
+		TempDirectory  temp;
+		const fs::path cache_file = temp.Path() / "v3_farkas.rvc";
+		auto           solver     = CreateBuiltinSmtBackend();
+
+		SmtQuery q;
+		const SmtVarId a = q.AddVar("a", 8, false);
+		q.AddPremise(q.Binary(SmtExprKind::Eq, q.Binary(SmtExprKind::Div, q.Var(a), q.IntConst(8)), q.IntConst(0)));
+		q.SetGoal(q.Binary(SmtExprKind::Lt, q.Var(a), q.IntConst(8)));
+
+		const SmtResult res = solver->Check(q, 50000);
+		ASSERT_EQ(res.verdict, SmtVerdict::Unsat);
+		ASSERT_TRUE(res.proof.has_value());
+
+		ProofCache writer;
+		writer.Store(q, res);
+		ASSERT_TRUE(writer.SaveToFile(cache_file.string()));
+
+		ProofCache reader;
+		ASSERT_TRUE(reader.LoadFromFile(cache_file.string()));
+		const auto hit = reader.Lookup(q, res.vc_hash, res.solver_version);
+		ASSERT_TRUE(hit.has_value());
+		EXPECT_EQ(hit->verdict, SmtVerdict::Unsat);
+		ASSERT_TRUE(hit->proof.has_value());
+		EXPECT_EQ(hit->proof->nodes.size(), res.proof->nodes.size());
+
+		// Writing under a regular file (impossible parent dir) must return false cleanly.
+		const fs::path regular = temp.Path() / "not_a_dir";
+		{
+			std::ofstream out(regular);
+			out << "plain";
+		}
+		EXPECT_FALSE(writer.SaveToFile((regular / "child.rvc").string()));
+	}
 }  // namespace

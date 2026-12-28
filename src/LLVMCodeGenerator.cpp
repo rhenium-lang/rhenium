@@ -2440,17 +2440,48 @@ namespace Rhenium
 						false
 					);
 					const std::string& native_name = symbol.link_name;
-					LLVMValueRef       value =
-						LLVM().LLVMAddFunction(m_module.get(), native_name.c_str(), function_type);
-					if (!symbol.is_imported && !symbol.is_pub
+					LLVMValueRef       value       = nullptr;
+					bool               reused      = false;
+					if (function.is_extern)
+					{
+						if (LLVMValueRef existing =
+						        LLVM().LLVMGetNamedFunction(m_module.get(), native_name.c_str()))
+						{
+							const auto prev_ty = m_declared_extern_types.find(native_name);
+							if (prev_ty != m_declared_extern_types.end()
+							    && prev_ty->second != function_type)
+							{
+								AddError(
+									function.span,
+									"conflicting extern declarations for native symbol `"
+										+ native_name + "`"
+								);
+							}
+							value  = existing;
+							reused = true;
+						}
+					}
+					if (!value)
+					{
+						value = LLVM().LLVMAddFunction(
+							m_module.get(),
+							native_name.c_str(),
+							function_type
+						);
+						if (function.is_extern)
+							m_declared_extern_types.emplace(native_name, function_type);
+					}
+					if (!reused && !symbol.is_imported && !symbol.is_pub
 					    && function.export_linkage == ExportLinkage::None && !function.is_extern
 					    && function.name != "main")
 						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
-					if (!use_sret)
+					if (!reused && !use_sret)
 						if (const char* extension = ExtensionAttribute(symbol.return_type))
 							AddAttribute(value, LLVMAttributeReturnIndex, extension);
 					m_functions.emplace(key, value);
 					m_function_types.emplace(key, function_type);
+					if (reused)
+						return;
 					unsigned llvm_index = 0;
 					if (use_sret)
 					{
@@ -4820,6 +4851,19 @@ namespace Rhenium
 				if (const auto rg = m_semantics.resolved_globals.find(&expression);
 				    rg != m_semantics.resolved_globals.end())
 				{
+					// Fold imported scalar `const` initializers directly to LLVM constants so
+					// compile-time C-macro constants (`pub const i64 ANSWER = 42;`) need no
+					// external data symbol at link time.
+					if (type.kind != Type::Kind::Array && type.kind != Type::Kind::Struct
+					    && type.kind != Type::Kind::Union)
+					{
+						if (const auto init_it = m_global_initializers.find(rg->second);
+						    init_it != m_global_initializers.end() && init_it->second != nullptr)
+						{
+							result.value = init_it->second;
+							return result;
+						}
+					}
 					const auto global = m_globals.find(rg->second);
 					if (global != m_globals.end())
 					{
@@ -6275,6 +6319,9 @@ namespace Rhenium
 						const bool   is_partial = (name == "vstore_partial");
 						Value        seq        = EmitExpression(*expression.arguments[0]);
 						Value        off        = EmitExpression(*expression.arguments[1]);
+						std::optional<Value> cnt_val;
+						if (is_partial && expression.arguments.size() == 4)
+							cnt_val = EmitExpression(*expression.arguments[2]);
 						Value        vec        = EmitExpression(
                             *expression.arguments[is_partial ? 3 : 2]
                         );
@@ -6304,11 +6351,10 @@ namespace Rhenium
 								"vstore.bswap"
 							);
 						}
-						if (is_partial && expression.arguments.size() == 4)
+						if (is_partial && cnt_val)
 						{
-							Value        cnt  = EmitExpression(*expression.arguments[2]);
 							LLVMValueRef mask = EmitVecActiveLaneMask(
-								to_i64_index(cnt),
+								to_i64_index(*cnt_val),
 								static_cast<unsigned>(vec.type.array_length)
 							);
 							LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
@@ -8181,6 +8227,7 @@ namespace Rhenium
 			std::unordered_map<std::string, LLVMTypeRef>       m_union_types;
 			std::unordered_map<std::string, LLVMValueRef>      m_functions;
 			std::unordered_map<std::string, LLVMTypeRef>       m_function_types;
+			std::unordered_map<std::string, LLVMTypeRef>       m_declared_extern_types;
 			std::vector<Scope>                                 m_scopes;
 			std::vector<BranchTarget>                          m_break_targets;
 			std::vector<BranchTarget>                          m_continue_targets;

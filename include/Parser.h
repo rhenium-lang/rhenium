@@ -42,7 +42,7 @@ namespace Rhenium
 		void SynchronizeDeclaration();
 
 		std::unique_ptr<Decl> ParseDeclaration();
-		std::unique_ptr<Decl> ParseEnumDeclaration(bool is_pub, bool is_must_use);
+		std::unique_ptr<Decl> ParseEnumDeclaration(bool is_pub, bool is_must_use, SourceSpan begin);
 		std::unique_ptr<Decl> ParseStructDeclaration(
 			bool       is_consume,
 			bool       is_opaque,
@@ -50,7 +50,7 @@ namespace Rhenium
 			bool       is_must_use,
 			SourceSpan begin
 		);
-		std::unique_ptr<Decl> ParseUnionDeclaration(bool is_pub, bool is_must_use);
+		std::unique_ptr<Decl> ParseUnionDeclaration(bool is_pub, bool is_must_use, SourceSpan begin);
 		std::unique_ptr<Decl> ParseTypeAliasDeclaration(
 			bool       is_pub,
 			bool       is_must_use,
@@ -123,6 +123,8 @@ namespace Rhenium
 		Token                   m_previous;
 		std::size_t             m_consumed_tokens      = 0;
 		bool                    m_allow_struct_literal = true;
+		SourceSpan              m_last_paren_outer_span;
+		SourceSpan              m_last_paren_inner_span;
 		std::vector<Diagnostic> m_diagnostics;
 	};
 }  // namespace Rhenium

@@ -517,6 +517,61 @@ namespace Rhenium
 			}
 			if (!valid)
 			{
+				const unsigned char first = static_cast<unsigned char>(value);
+				if (first >= 0x80u)
+				{
+					// Attempt to consume a valid UTF-8 scalar so diagnostics never split
+					// multi-byte UTF-8 characters into invalid JSON byte sequences.
+					std::size_t expected_len = 0;
+					if ((first & 0xE0u) == 0xC0u && first >= 0xC2u)
+						expected_len = 2;
+					else if ((first & 0xF0u) == 0xE0u)
+						expected_len = 3;
+					else if ((first & 0xF8u) == 0xF0u && first <= 0xF4u)
+						expected_len = 4;
+					bool utf8_ok = expected_len >= 2;
+					if (utf8_ok)
+					{
+						for (std::size_t k = 0; k + 1 < expected_len; ++k)
+						{
+							const unsigned char c = static_cast<unsigned char>(Peek(k));
+							if ((c & 0xC0u) != 0x80u)
+							{
+								utf8_ok = false;
+								break;
+							}
+						}
+						if (utf8_ok && expected_len == 3)
+						{
+							const unsigned char c1 = static_cast<unsigned char>(Peek(0));
+							if ((first == 0xE0u && c1 < 0xA0u) || (first == 0xEDu && c1 >= 0xA0u))
+								utf8_ok = false;
+						}
+						else if (utf8_ok && expected_len == 4)
+						{
+							const unsigned char c1 = static_cast<unsigned char>(Peek(0));
+							if ((first == 0xF0u && c1 < 0x90u) || (first == 0xF4u && c1 >= 0x90u))
+								utf8_ok = false;
+						}
+					}
+					if (utf8_ok)
+					{
+						std::string scalar(1, value);
+						for (std::size_t k = 1; k < expected_len; ++k)
+							scalar.push_back(Advance());
+						AddDiagnostic(begin, "unexpected character `" + scalar + '`');
+						continue;
+					}
+				}
+				if (first < 0x20u || first >= 0x7fu)
+				{
+					static constexpr char kHex[] = "0123456789abcdef";
+					std::string           hex    = "0x";
+					hex.push_back(kHex[first >> 4]);
+					hex.push_back(kHex[first & 0x0fu]);
+					AddDiagnostic(begin, "unexpected byte `" + hex + '`');
+					continue;
+				}
 				AddDiagnostic(begin, std::string("unexpected character `") + value + '`');
 				continue;
 			}

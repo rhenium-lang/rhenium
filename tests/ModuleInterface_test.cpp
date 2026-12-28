@@ -1,5 +1,6 @@
 #include "ModuleInterface.h"
 #include "Parser.h"
+#include "Semantics.h"
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -426,7 +427,7 @@ stack_limit 512
 		EXPECT_EQ(loaded->module->declarations[0]->function->computed_stack_bytes, 128u);
 	}
 
-	TEST(RheniumModuleInterface, ContractHashIgnoresBodyDerivedStackAndOutFieldMetadata)
+	TEST(RheniumModuleInterface, InterfaceHashTracksBodyDerivedStackAndOutFieldMetadata)
 	{
 		const std::string src = R"rhn(
 module body.meta;
@@ -444,7 +445,10 @@ pub void touch(out S s) { s.a = 1; }
 			SerializeModuleInterface(*parsed.module, {}, {}, stack1, mask1);
 		const InterfaceEmitResult e2 =
 			SerializeModuleInterface(*parsed.module, {}, {}, stack2, mask2);
-		EXPECT_EQ(e1.interface_hash, e2.interface_hash);
+		const InterfaceEmitResult e1_mask2 =
+			SerializeModuleInterface(*parsed.module, {}, {}, stack1, mask2);
+		EXPECT_NE(e1.interface_hash, e2.interface_hash);
+		EXPECT_NE(e1.interface_hash, e1_mask2.interface_hash);
 
 		std::string err;
 		auto        l2 = DeserializeModuleInterface(e2.bytes.data(), e2.bytes.size(), err);
@@ -484,5 +488,82 @@ requires key.len == 32
 		ASSERT_NE(fn.parameters[0].type.element, nullptr);
 		EXPECT_TRUE(fn.parameters[0].type.element->is_secret);
 		EXPECT_TRUE(fn.parameters[1].type.is_secret);
+	}
+
+	TEST(RheniumModuleInterface, Pass11CfgFoldingAliasCanonAndMetadataHashInvalidation)
+	{
+		// 1. `cfg(...)` conditions inside `pub spec` are folded against the emit-time flags.
+		{
+			const std::string src = R"rhn(
+module demo.cfgmod;
+pub spec u32 limit() {
+    if (cfg("WIDE")) { return 100; }
+    return 10;
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+
+			const std::unordered_map<std::string, bool> wide_cfg{{"WIDE", true}};
+			const std::unordered_map<std::string, bool> narrow_cfg{{"WIDE", false}};
+			auto em_wide = SerializeModuleInterface(*parsed.module, {}, {}, {}, {}, wide_cfg);
+			auto em_narrow = SerializeModuleInterface(*parsed.module, {}, {}, {}, {}, narrow_cfg);
+			ASSERT_TRUE(em_wide.error.empty()) << em_wide.error;
+			ASSERT_TRUE(em_narrow.error.empty()) << em_narrow.error;
+			EXPECT_NE(em_wide.interface_hash, em_narrow.interface_hash);
+
+			std::string err;
+			auto        loaded_wide =
+				DeserializeModuleInterface(em_wide.bytes.data(), em_wide.bytes.size(), err);
+			ASSERT_TRUE(loaded_wide.has_value()) << err;
+			ASSERT_EQ(loaded_wide->module->declarations.size(), 1u);
+		}
+
+		// 2. Imported aliases in public signatures are canonicalized to their target module name.
+		{
+			const std::string mid_src = R"rhn(
+module demo.mid;
+import demo.base as b;
+pub u32 read_box(b.Box x) { return x.v; }
+)rhn";
+			ParseResult mid_parsed = Parser(mid_src).ParseModule();
+			ASSERT_FALSE(HasErrors(mid_parsed.diagnostics));
+			auto mid_em = SerializeModuleInterface(*mid_parsed.module);
+			ASSERT_TRUE(mid_em.error.empty()) << mid_em.error;
+			std::string err;
+			auto        mid_loaded =
+				DeserializeModuleInterface(mid_em.bytes.data(), mid_em.bytes.size(), err);
+			ASSERT_TRUE(mid_loaded.has_value()) << err;
+			ASSERT_EQ(mid_loaded->module->declarations.size(), 1u);
+			const FunctionDecl& fn = *mid_loaded->module->declarations[0]->function;
+			ASSERT_EQ(fn.parameters.size(), 1u);
+			EXPECT_EQ(fn.parameters[0].type.name, "demo.base.Box");
+		}
+
+		// 3. Interface metadata (target triple / link libraries) participates in interface hash.
+		{
+			ParseResult parsed = Parser("module demo.meta;\npub u32 f() { return 1; }\n").ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			InterfaceMetadata m1{"x86_64-unknown-linux-gnu", {"z"}, {}};
+			InterfaceMetadata m2{"aarch64-unknown-linux-gnu", {"z"}, {}};
+			auto e1 = SerializeModuleInterface(*parsed.module, {}, m1);
+			auto e2 = SerializeModuleInterface(*parsed.module, {}, m2);
+			ASSERT_TRUE(e1.error.empty());
+			ASSERT_TRUE(e2.error.empty());
+			EXPECT_NE(e1.interface_hash, e2.interface_hash);
+		}
+
+		// 4. Private constants referenced in `pub` contracts are rejected by TypeChecker.
+		{
+			const std::string bad_src = R"rhn(
+module demo.leak;
+const u32 k_secret = 42;
+pub u32 f(u32 x) requires x < k_secret { return x; }
+)rhn";
+			ParseResult parsed = Parser(bad_src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_TRUE(HasErrors(sem.diagnostics));
+		}
 	}
 }  // namespace

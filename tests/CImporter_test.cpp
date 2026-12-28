@@ -304,7 +304,7 @@ int32_t tn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_le
 		// 2. Run `rhenium-c-import` CLI on `<dirent.h>` + `"dirent_shim.h"` to produce
 		// target-stamped `posix.dirent.rhi` carrying `-lc` and `dirent_shim.o`.
 		const fs::path capi_spec = temp.Path() / "posix_dirent.capi";
-		const fs::path rhi_path  = ifaces_dir / "posix.dirent.rhi";
+		const fs::path tni_path  = ifaces_dir / "posix.dirent.rhi";
 		WriteFile(capi_spec, R"(
 c_api posix.dirent {
     header "<dirent.h>";
@@ -323,7 +323,7 @@ c_api posix.dirent {
 						"-I",
 						temp.Path().string(),
 						"-o",
-						rhi_path.string(),
+						tni_path.string(),
 						"--emit-summary",
 						capi_spec.string(),
 					},
@@ -332,7 +332,7 @@ c_api posix.dirent {
 				),
 				0
 			) << err.str();
-			EXPECT_TRUE(fs::exists(rhi_path));
+			EXPECT_TRUE(fs::exists(tni_path));
 			EXPECT_NE(out.str().find("pub extern struct DIR;"), std::string::npos);
 			EXPECT_NE(out.str().find("pub extern unsafe i32 closedir(DIR*"), std::string::npos);
 		}
@@ -679,6 +679,73 @@ int real_extern_fn(int x);
 				res.diagnostics.front().message.find("static inline"),
 				std::string::npos
 			);
+		}
+	}
+
+	TEST(RheniumCImporter, Pass11HandlesQualifiersWideMacrosDuplicatesAndSignedEnums)
+	{
+		TempDir        temp;
+		const fs::path hdr = temp.Path() / "edge.h";
+		WriteFile(hdr, R"c(
+#include <stdint.h>
+typedef const uint8_t cu8;
+enum Neg { NEG_A = -1, NEG_B = 2 };
+#define WIDE_MASK 0xFFFFFFFFFFFFFFFFULL
+uint32_t take_const(cu8* p);
+uint32_t dup_fn(uint32_t x);
+)c");
+
+		// 1. Typedef'd `const` pointee preserves `const u8*`, negative enum & wide macro import cleanly.
+		{
+			CApiSpec spec;
+			spec.module_name  = "c.edge";
+			spec.headers      = {"edge.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"take_const", "Neg", "WIDE_MASK"};
+			CImportResult res = ImportCApi(spec);
+			ASSERT_FALSE(HasErrors(res.diagnostics))
+				<< (res.diagnostics.empty() ? "" : res.diagnostics.front().message);
+			ASSERT_NE(res.module, nullptr);
+			bool saw_const_ptr = false;
+			bool saw_neg_enum  = false;
+			bool saw_wide      = false;
+			for (const auto& d: res.module->declarations)
+			{
+				if (d->kind == Decl::Kind::Function && d->function
+				    && d->function->name == "take_const" && !d->function->parameters.empty())
+				{
+					const TypeSyntax& pt = d->function->parameters[0].type;
+					saw_const_ptr        = pt.kind == TypeSyntax::Kind::Pointer && pt.is_const;
+				}
+				if (d->kind == Decl::Kind::Enum && d->enumeration
+				    && d->enumeration->name == "Neg")
+					saw_neg_enum = true;
+				if (d->kind == Decl::Kind::Global && d->global && d->global->name == "WIDE_MASK")
+					saw_wide = true;
+			}
+			EXPECT_TRUE(saw_const_ptr);
+			EXPECT_TRUE(saw_neg_enum);
+			EXPECT_TRUE(saw_wide);
+		}
+
+		// 2. Duplicate symbol entries in spec.imports are cleanly rejected or deduplicated without duplicate decls.
+		{
+			CApiSpec spec;
+			spec.module_name  = "c.dup";
+			spec.headers      = {"edge.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"dup_fn", "dup_fn"};
+			CImportResult res = ImportCApi(spec);
+			if (!HasErrors(res.diagnostics))
+			{
+				ASSERT_NE(res.module, nullptr);
+				int count = 0;
+				for (const auto& d: res.module->declarations)
+					if (d->kind == Decl::Kind::Function && d->function
+					    && d->function->name == "dup_fn")
+						++count;
+				EXPECT_EQ(count, 1);
+			}
 		}
 	}
 }  // namespace

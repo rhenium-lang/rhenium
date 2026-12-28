@@ -153,9 +153,10 @@ sudo dnf install -y /path/printed/for/rhenium_rpm.rpm
 The documented package command uses the optimized mode so the installed
 compiler and continuously running language server do not inherit development
 code-generation overhead.
-The RPM installs under `/usr/local`. It declares the system LLVM and
-platform runtime RPMs and contains `rheniumc`, `rhenium-fmt`,
-`rhenium-lsp`, `rhenium-c-import`, and `rhenium-verify-cert`.
+The RPM installs `rheniumc`, `rhenium-fmt`, `rhenium-lsp`,
+`rhenium-c-import`, and `rhenium-verify-cert` under `/usr/local` and
+bundles the VS Code extension at `/usr/local`. It
+declares the system LLVM and platform runtime RPMs.
 
 When rebuilding the same version/release during development, use `reinstall`
 so DNF replaces the installed payload instead of reporting it as already

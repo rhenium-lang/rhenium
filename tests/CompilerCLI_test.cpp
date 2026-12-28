@@ -1180,4 +1180,78 @@ i32 main() { return lib.get_code(); }
 		);
 		EXPECT_NE(error.str().find("could not formally verify"), std::string::npos) << error.str();
 	}
+
+	TEST(CompilerCLI, Pass11RejectsMultiFileCertNegativeRlimitAndReportsCacheWriteError)
+	{
+		TempDirectory  temp;
+		const fs::path a_src = temp.Path() / "a.rhn";
+		const fs::path b_src = temp.Path() / "b.rhn";
+		WriteFile(a_src, "module demo.a;\npub u8 fa(u8 x) { return x >> 2u8; }\n");
+		WriteFile(b_src, "module demo.b;\npub u8 fb(u8 x) { return x >> 3u8; }\n");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+
+		// 1. Multi-file invocation with `--emit-certificate` or `--emit-ir` fails cleanly (exit 2).
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"--check", "--emit-certificate=" + (temp.Path() / "multi.rhcert").string(),
+				 a_src.string(), b_src.string()},
+				input,
+				output,
+				error
+			),
+			2
+		);
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"--emit-ir=" + (temp.Path() / "multi.ll").string(), a_src.string(),
+				 b_src.string()},
+				input,
+				output,
+				error
+			),
+			2
+		);
+
+		// 2. Negative `--smt-rlimit` is rejected cleanly.
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "--smt-rlimit=-1", a_src.string()}, input, output, error),
+			2
+		);
+
+		// 3. Unwritable `--proof-cache` emits warning, while unwritable `--emit-certificate` fails.
+		const fs::path plain = temp.Path() / "plain_file";
+		WriteFile(plain, "not a directory\n");
+		error.str("");
+		output.str("");
+		const fs::path smt_src = temp.Path() / "smt.rhn";
+		WriteFile(smt_src, "u8 f(u8 a) requires a / 8 == 0 { return 1u8 >> a; }\n");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"--check", "--proof-cache=" + (plain / "child.rvc").string(), smt_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		);
+		EXPECT_NE(error.str().find("failed to write proof cache"), std::string::npos)
+			<< error.str();
+
+		error.str("");
+		EXPECT_NE(
+			RunCompilerCLI(
+				{"--check", "--emit-certificate=" + (plain / "child.rhcert").string(),
+				 smt_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		);
+	}
 }  // namespace

@@ -2,6 +2,7 @@
 
 #include "Literals.h"
 
+#include <algorithm>
 #include <iterator>
 
 namespace Rhenium
@@ -225,6 +226,12 @@ namespace Rhenium
 			std::make_move_iterator(m_diagnostics.begin()),
 			std::make_move_iterator(m_diagnostics.end())
 		);
+		std::stable_sort(
+			diagnostics.begin(),
+			diagnostics.end(),
+			[](const Diagnostic& a, const Diagnostic& b)
+			{ return a.span.begin.offset < b.span.begin.offset; }
+		);
 		return ParseResult{std::move(module), std::move(diagnostics)};
 	}
 
@@ -239,6 +246,7 @@ namespace Rhenium
 			Advance();
 			return nullptr;
 		}
+		const SourceSpan         decl_begin     = Current().span;
 		ExportLinkage            export_linkage = ExportLinkage::None;
 		bool                     is_pub         = false;
 		bool                     is_must_use    = false;
@@ -318,30 +326,42 @@ namespace Rhenium
 				if (spec)
 				{
 					const DecodedByteLiteral decoded = DecodeByteLiteral(spec->text);
-					std::string              text(decoded.bytes.begin(), decoded.bytes.end());
-					std::size_t              pos   = 0;
-					bool                     added = false;
-					while (pos <= text.size())
+					if (!decoded.valid)
 					{
-						const std::size_t comma = text.find(',', pos);
-						const std::size_t end   = comma == std::string::npos ? text.size() : comma;
-						std::size_t       lo    = pos;
-						std::size_t       hi    = end;
-						while (lo < hi && (text[lo] == ' ' || text[lo] == '\t'))
-							++lo;
-						while (hi > lo && (text[hi - 1] == ' ' || text[hi - 1] == '\t'))
-							--hi;
-						if (hi > lo)
-						{
-							target_features.push_back(text.substr(lo, hi - lo));
-							added = true;
-						}
-						if (comma == std::string::npos)
-							break;
-						pos = comma + 1;
+						Error(
+							*spec,
+							"invalid escape sequence in `target_feature(...)`",
+							decoded.error
+						);
 					}
-					if (!added)
-						Error(kw, "`target_feature(...)` requires at least one feature name");
+					else
+					{
+						std::string text(decoded.bytes.begin(), decoded.bytes.end());
+						std::size_t pos   = 0;
+						bool        added = false;
+						while (pos <= text.size())
+						{
+							const std::size_t comma = text.find(',', pos);
+							const std::size_t end =
+								comma == std::string::npos ? text.size() : comma;
+							std::size_t lo = pos;
+							std::size_t hi = end;
+							while (lo < hi && (text[lo] == ' ' || text[lo] == '\t'))
+								++lo;
+							while (hi > lo && (text[hi - 1] == ' ' || text[hi - 1] == '\t'))
+								--hi;
+							if (hi > lo)
+							{
+								target_features.push_back(text.substr(lo, hi - lo));
+								added = true;
+							}
+							if (comma == std::string::npos)
+								break;
+							pos = comma + 1;
+						}
+						if (!added)
+							Error(kw, "`target_feature(...)` requires at least one feature name");
+					}
 				}
 				consumed_modifier = true;
 			}
@@ -377,7 +397,7 @@ namespace Rhenium
 				false,
 				true,
 				{},
-				lemma_begin,
+				decl_begin,
 				std::move(void_type),
 				*name
 			);
@@ -388,11 +408,10 @@ namespace Rhenium
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
 			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to an enum");
-			return ParseEnumDeclaration(is_pub, is_must_use);
+			return ParseEnumDeclaration(is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwConsume))
 		{
-			const SourceSpan consume_begin = Previous().span;
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
 			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a struct");
@@ -401,31 +420,31 @@ namespace Rhenium
 				Error(Current(), "expected `struct` after `consume`");
 				return nullptr;
 			}
-			return ParseStructDeclaration(true, false, is_pub, is_must_use, consume_begin);
+			return ParseStructDeclaration(true, false, is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwStruct))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_unsafe || is_spec
 			    || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a struct");
-			return ParseStructDeclaration(false, is_extern, is_pub, is_must_use, Previous().span);
+			return ParseStructDeclaration(false, is_extern, is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwUnion))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
 			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a union");
-			return ParseUnionDeclaration(is_pub, is_must_use);
+			return ParseUnionDeclaration(is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwType))
 		{
 			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
 			    || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a `type` declaration");
-			return ParseTypeAliasDeclaration(is_pub, is_must_use, Previous().span);
+			return ParseTypeAliasDeclaration(is_pub, is_must_use, decl_begin);
 		}
 
-		const SourceSpan begin          = Current().span;
+		const SourceSpan begin          = decl_begin;
 		bool             leading_const  = false;
 		bool             leading_secret = false;
 		while (Check(TokenKind::KwConst) || Check(TokenKind::KwSecret))
@@ -492,9 +511,12 @@ namespace Rhenium
 		return nullptr;
 	}
 
-	std::unique_ptr<Decl> Parser::ParseEnumDeclaration(bool is_pub, bool is_must_use)
+	std::unique_ptr<Decl> Parser::ParseEnumDeclaration(
+		bool       is_pub,
+		bool       is_must_use,
+		SourceSpan begin
+	)
 	{
-		const SourceSpan     begin       = Previous().span;
 		auto                 enumeration = std::make_unique<EnumDecl>();
 		enumeration->is_pub              = is_pub;
 		enumeration->is_must_use         = is_must_use;
@@ -534,6 +556,8 @@ namespace Rhenium
 		}
 		std::optional<Token> close =
 			Expect(TokenKind::RightBrace, "expected `}` after enum declaration");
+		if (enumeration->cases.empty())
+			Error(close ? *close : Current(), "enum declaration must contain at least one case");
 		Match(TokenKind::Semicolon);
 		enumeration->span        = SourceSpan::Join(begin, close ? close->span : Previous().span);
 		auto declaration         = std::make_unique<Decl>();
@@ -608,9 +632,12 @@ namespace Rhenium
 		return declaration;
 	}
 
-	std::unique_ptr<Decl> Parser::ParseUnionDeclaration(bool is_pub, bool is_must_use)
+	std::unique_ptr<Decl> Parser::ParseUnionDeclaration(
+		bool       is_pub,
+		bool       is_must_use,
+		SourceSpan begin
+	)
 	{
-		const SourceSpan     begin        = Previous().span;
 		auto                 tagged_union = std::make_unique<UnionDecl>();
 		tagged_union->is_pub              = is_pub;
 		tagged_union->is_must_use         = is_must_use;
@@ -795,7 +822,14 @@ namespace Rhenium
 				else
 					function->has_reads = true;
 				auto& targets = is_modifies ? function->modifies : function->reads;
-				if (Check(TokenKind::Identifier))
+				auto  is_stack_limit_clause = [&]() -> bool
+				{
+					if (!Check(TokenKind::Identifier) || Current().text != "stack_limit")
+						return false;
+					Lexer lookahead = m_lexer;
+					return lookahead.Next().kind == TokenKind::Integer;
+				};
+				if (Check(TokenKind::Identifier) && !is_stack_limit_clause())
 				{
 					do
 					{
@@ -803,8 +837,9 @@ namespace Rhenium
 							Expect(TokenKind::Identifier, "expected target name in frame clause");
 						if (!target)
 							break;
-						auto expr  = std::make_unique<Expr>(Expr::Kind::Name, target->span);
-						expr->text = std::string(target->text);
+						auto expr       = std::make_unique<Expr>(Expr::Kind::Name, target->span);
+						expr->name_span = target->span;
+						expr->text      = std::string(target->text);
 						targets.push_back(std::move(expr));
 					}
 					while (Match(TokenKind::Comma));
@@ -938,12 +973,18 @@ namespace Rhenium
 			bool literal_extent = false;
 			if (Check(TokenKind::Integer))
 			{
-				// The lexer is a small cursor over source views. Probe one token ahead so
-				// the overwhelmingly common fixed-array spelling does not allocate and
-				// immediately discard an integer Expr node.
-				Lexer lookahead = m_lexer;
-				literal_extent  = lookahead.Next().kind == TokenKind::RightBracket;
+				// Fast path only for plain unsuffixed integer literals (e.g. `u8[64]`) or
+				// invalid oversized unsuffixed literals (diagnosed here). Suffixed literals
+				// (e.g. `u8[256u8]`, `u8[4i0]`) go through full expression type-checking so
+				// suffix width and fit diagnostics are enforced consistently.
+				const ParsedIntegerLiteral probe = ParseIntegerLiteral(Current().text);
+				if (!probe.valid || probe.numeric_length == Current().text.size())
+				{
+					Lexer lookahead = m_lexer;
+					literal_extent  = lookahead.Next().kind == TokenKind::RightBracket;
+				}
 			}
+			std::unique_ptr<Expr> parsed_extent;
 			if (literal_extent)
 			{
 				const Token                length = Advance();
@@ -958,33 +999,34 @@ namespace Rhenium
 			}
 			else
 			{
-				std::unique_ptr<Expr> length = ParseExpression();
-				if (length)
-				{
-					if (runtime_array_extent == nullptr)
-					{
-						// Non-literal extent in a type position (struct field, global,
-						// typedef, parameter, sizeof): evaluated as a compile-time
-						// constant integer during semantic analysis (e.g. `u8[N]`).
-						sequence.array_length_expr = std::move(length);
-					}
-					else if (*runtime_array_extent)
-					{
-						saw_runtime_extent = true;
-						Error(
-							Token{TokenKind::Identifier, length->span, {}, {}},
-							"only one runtime-sized array dimension is currently supported"
-						);
-					}
-					else
-					{
-						saw_runtime_extent    = true;
-						*runtime_array_extent = std::move(length);
-					}
-				}
+				parsed_extent = ParseExpression();
 			}
 			std::optional<Token> close =
 				Expect(TokenKind::RightBracket, "expected `]` after array length");
+			const bool is_outermost = !Check(TokenKind::Star) && !Check(TokenKind::LeftBracket);
+			if (parsed_extent)
+			{
+				if (runtime_array_extent == nullptr || !is_outermost)
+				{
+					// Non-literal extent in a type position or non-outermost dimension:
+					// evaluated as a compile-time constant integer during semantic analysis
+					// (e.g. `u8[N][2]` or `u8[(3)][2]`).
+					sequence.array_length_expr = std::move(parsed_extent);
+				}
+				else if (*runtime_array_extent)
+				{
+					saw_runtime_extent = true;
+					Error(
+						Token{TokenKind::Identifier, parsed_extent->span, {}, {}},
+						"only one runtime-sized array dimension is currently supported"
+					);
+				}
+				else
+				{
+					saw_runtime_extent    = true;
+					*runtime_array_extent = std::move(parsed_extent);
+				}
+			}
 			sequence.kind    = TypeSyntax::Kind::Array;
 			sequence.element = std::make_unique<TypeSyntax>(std::move(type));
 			sequence.span    = SourceSpan::Join(sequence.element->span, close ? close->span : open);
@@ -1221,15 +1263,18 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseIfStatement()
 	{
-		const SourceSpan begin         = Previous().span;
-		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::If);
-		const bool       parenthesized = Match(TokenKind::LeftParen);
+		const SourceSpan begin     = Previous().span;
+		auto             statement = std::make_unique<Stmt>(Stmt::Kind::If);
 		{
-			StructLiteralGuard guard(m_allow_struct_literal, parenthesized);
-			statement->condition = ParseExpression();
+			StructLiteralGuard guard(m_allow_struct_literal, false);
+			m_last_paren_outer_span = {};
+			statement->condition    = ParseExpression();
+			if (statement->condition
+			    && m_last_paren_outer_span.end.offset > m_last_paren_outer_span.begin.offset
+			    && statement->condition->span.begin.offset == m_last_paren_outer_span.begin.offset
+			    && statement->condition->span.end.offset == m_last_paren_outer_span.end.offset)
+				statement->condition->span = m_last_paren_inner_span;
 		}
-		if (parenthesized)
-			Expect(TokenKind::RightParen, "expected `)` after if condition");
 		statement->then_branch = ParseBlock();
 		if (Match(TokenKind::KwElse))
 		{
@@ -1247,15 +1292,18 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseWhileStatement()
 	{
-		const SourceSpan begin         = Previous().span;
-		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::While);
-		const bool       parenthesized = Match(TokenKind::LeftParen);
+		const SourceSpan begin     = Previous().span;
+		auto             statement = std::make_unique<Stmt>(Stmt::Kind::While);
 		{
-			StructLiteralGuard guard(m_allow_struct_literal, parenthesized);
-			statement->condition = ParseExpression();
+			StructLiteralGuard guard(m_allow_struct_literal, false);
+			m_last_paren_outer_span = {};
+			statement->condition    = ParseExpression();
+			if (statement->condition
+			    && m_last_paren_outer_span.end.offset > m_last_paren_outer_span.begin.offset
+			    && statement->condition->span.begin.offset == m_last_paren_outer_span.begin.offset
+			    && statement->condition->span.end.offset == m_last_paren_outer_span.end.offset)
+				statement->condition->span = m_last_paren_inner_span;
 		}
-		if (parenthesized)
-			Expect(TokenKind::RightParen, "expected `)` after while condition");
 		while (Check(TokenKind::KwInvariant) || Check(TokenKind::KwDecreases))
 		{
 			if (Match(TokenKind::KwInvariant))
@@ -1397,15 +1445,12 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseMatchStatement()
 	{
-		const SourceSpan begin         = Previous().span;
-		auto             statement     = std::make_unique<Stmt>(Stmt::Kind::Match);
-		const bool       parenthesized = Match(TokenKind::LeftParen);
+		const SourceSpan begin     = Previous().span;
+		auto             statement = std::make_unique<Stmt>(Stmt::Kind::Match);
 		{
-			StructLiteralGuard guard(m_allow_struct_literal, parenthesized);
+			StructLiteralGuard guard(m_allow_struct_literal, false);
 			statement->expression = ParseExpression();
 		}
-		if (parenthesized)
-			Expect(TokenKind::RightParen, "expected `)` after match value");
 		Expect(TokenKind::LeftBrace, "expected `{` before match arms");
 		bool saw_wildcard = false;
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
@@ -1429,6 +1474,8 @@ namespace Rhenium
 			Match(TokenKind::Semicolon);
 		}
 		std::optional<Token> close = Expect(TokenKind::RightBrace, "expected `}` after match arms");
+		if (statement->arms.empty())
+			Error(close ? *close : Current(), "match statement must contain at least one arm");
 		statement->span            = SourceSpan::Join(begin, close ? close->span : Previous().span);
 		return statement;
 	}
@@ -1691,15 +1738,16 @@ namespace Rhenium
 			{
 				std::optional<Token> member_name =
 					Expect(TokenKind::Identifier, "expected member name after `.`");
-				auto member  = std::make_unique<Expr>();
-				member->kind = Expr::Kind::Member;
-				member->span = SourceSpan::Join(
-					expression->span,
-					member_name ? member_name->span : Previous().span
-				);
-				member->text  = member_name ? member_name->text : "<error>";
-				member->first = std::move(expression);
-				expression    = std::move(member);
+				auto member       = std::make_unique<Expr>();
+				member->kind      = Expr::Kind::Member;
+				member->span      = SourceSpan::Join(
+                    expression->span,
+                    member_name ? member_name->span : Previous().span
+                );
+				member->name_span = member_name ? member_name->span : Previous().span;
+				member->text      = member_name ? member_name->text : "<error>";
+				member->first     = std::move(expression);
+				expression        = std::move(member);
 				continue;
 			}
 			break;
@@ -1731,7 +1779,8 @@ namespace Rhenium
 			expression->type_operand = std::make_unique<TypeSyntax>(ParseType(false, nullptr));
 			std::optional<Token> var =
 				Expect(TokenKind::Identifier, "expected bound variable name in `forall`");
-			expression->text = var ? std::string(var->text) : "<error>";
+			expression->text      = var ? std::string(var->text) : "<error>";
+			expression->name_span = var ? var->span : Current().span;
 			Expect(TokenKind::KwIn, "expected `in` in `forall` binder");
 			expression->first = ParseExpression();
 			if (Match(TokenKind::DotDotEqual))
@@ -1799,10 +1848,11 @@ namespace Rhenium
 					const SourceSpan     begin = Previous().span;
 					std::optional<Token> name =
 						Expect(TokenKind::Identifier, "expected enum case after `.`");
-					auto shorthand  = std::make_unique<Expr>();
-					shorthand->kind = Expr::Kind::EnumShorthand;
-					shorthand->text = name ? name->text : "<error>";
-					shorthand->span = SourceSpan::Join(begin, name ? name->span : Previous().span);
+					auto shorthand       = std::make_unique<Expr>();
+					shorthand->kind      = Expr::Kind::EnumShorthand;
+					shorthand->text      = name ? name->text : "<error>";
+					shorthand->span      = SourceSpan::Join(begin, name ? name->span : Previous().span);
+					shorthand->name_span = name ? name->span : Previous().span;
 					return shorthand;
 				}
 				if (Match(TokenKind::LeftParen))
@@ -1815,16 +1865,23 @@ namespace Rhenium
 					std::optional<Token> close =
 						Expect(TokenKind::RightParen, "expected `)` after expression");
 					if (expression && close)
-						expression->span = SourceSpan::Join(token.span, close->span);
+					{
+						const SourceSpan inner_span = expression->span;
+						expression->span            = SourceSpan::Join(token.span, close->span);
+						m_last_paren_outer_span     = expression->span;
+						m_last_paren_inner_span     = inner_span;
+					}
 					return expression;
 				}
 				Error(Current(), "expected an expression");
-				if (!AtEnd())
+				if (!AtEnd() && !Check(TokenKind::RightBrace) && !Check(TokenKind::Semicolon)
+				    && !Check(TokenKind::RightParen) && !Check(TokenKind::RightBracket))
 					Advance();
 				return nullptr;
 		}
 		Advance();
 		auto expression        = std::make_unique<Expr>(kind, token.span);
+		expression->name_span  = token.span;
 		expression->text       = token.text;
 		expression->bool_value = token.kind == TokenKind::KwTrue;
 		if (token.kind == TokenKind::Integer)

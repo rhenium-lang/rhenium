@@ -2249,7 +2249,7 @@ namespace Rhenium
 		class BuiltinSmtBackend final : public SmtBackend
 		{
 		public:
-			std::string Version() const override { return "rhenium-builtin-lia-v1"; }
+			std::string Version() const override { return "rhenium-builtin-lia-v2"; }
 
 			SmtResult Check(const SmtQuery& query, std::uint64_t rlimit) override
 			{

@@ -1516,6 +1516,7 @@ namespace Rhenium
 		m_model         = {};
 		m_check_options = options;
 		m_scopes.clear();
+		m_module_canonical_to_alias.clear();
 		m_current_function = nullptr;
 		m_current_import_alias.clear();
 		m_loop_depth       = 0;
@@ -1583,7 +1584,54 @@ namespace Rhenium
 			}
 			loaded->alias = imp.alias;
 			m_model.import_aliases.emplace(imp.alias, imp.module_name);
+			m_module_canonical_to_alias[loaded->module_name] = imp.alias;
 			m_model.imported_modules.push_back(std::move(loaded));
+		}
+
+		// Register transitive dependency interfaces (loaded by the driver for
+		// canonical type/symbol resolution inside direct imports) under an internal
+		// non-colliding prefix so consumer aliases can never hijack them.
+		for (auto& iface: imports)
+		{
+			if (!iface || !iface->module || seen_modules.count(iface->module_name) != 0)
+				continue;
+			if (m_module_canonical_to_alias.count(iface->module_name) != 0)
+				continue;
+			const std::string internal_alias = "@mod." + iface->module_name;
+			iface->alias                     = internal_alias;
+			m_module_canonical_to_alias[iface->module_name] = internal_alias;
+			m_model.imported_modules.push_back(iface);
+		}
+
+		// Order imported modules topologically (dependencies before dependents) so
+		// cross-module types/enums/globals referenced via canonical module names
+		// are always registered before any dependent interface declares its signatures.
+		{
+			std::unordered_map<std::string, std::shared_ptr<LoadedModuleInterface>> mod_map;
+			for (const auto& iface: m_model.imported_modules)
+				mod_map[iface->module_name] = iface;
+			std::vector<std::shared_ptr<LoadedModuleInterface>> ordered;
+			ordered.reserve(m_model.imported_modules.size());
+			std::unordered_map<std::string, int> state;
+			auto visit = [&](auto&& self, const std::shared_ptr<LoadedModuleInterface>& iface) -> void
+			{
+				if (!iface)
+					return;
+				int& st = state[iface->module_name];
+				if (st != 0)
+					return;
+				st = 1;
+				for (const InterfaceDependency& dep: iface->dependencies)
+				{
+					if (const auto dit = mod_map.find(dep.module_name); dit != mod_map.end())
+						self(self, dit->second);
+				}
+				st = 2;
+				ordered.push_back(iface);
+			};
+			for (const auto& iface: m_model.imported_modules)
+				visit(visit, iface);
+			m_model.imported_modules = std::move(ordered);
 		}
 
 		for (const auto& iface: m_model.imported_modules)
@@ -2012,20 +2060,40 @@ namespace Rhenium
 				return Type::Error();
 			}
 		}
-		if (!m_current_import_alias.empty() && syntax.name.find('.') == std::string::npos)
+		if (!m_current_import_alias.empty())
 		{
-			const std::string scoped = m_current_import_alias + "." + syntax.name;
-			if (const auto enumeration = m_model.enums.find(scoped);
-			    enumeration != m_model.enums.end())
-				return apply_secret(enumeration->second.type);
-			if (const auto structure = m_model.structs.find(scoped);
-			    structure != m_model.structs.end())
-				return apply_secret(structure->second.type);
-			if (const auto tagged_union = m_model.unions.find(scoped);
-			    tagged_union != m_model.unions.end())
-				return apply_secret(tagged_union->second.type);
-			if (m_model.type_aliases.count(scoped) != 0)
-				return apply_secret(ResolveTypeAlias(scoped));
+			std::string scoped;
+			const std::size_t last_dot = syntax.name.rfind('.');
+			if (last_dot == std::string::npos)
+			{
+				scoped = m_current_import_alias + "." + syntax.name;
+			}
+			else
+			{
+				const std::string mod_part  = syntax.name.substr(0, last_dot);
+				const std::string type_part = syntax.name.substr(last_dot + 1);
+				if (const auto map_it = m_module_canonical_to_alias.find(mod_part);
+				    map_it != m_module_canonical_to_alias.end())
+					scoped = map_it->second + "." + type_part;
+				else if (mod_part == m_current_import_alias)
+					scoped = syntax.name;
+			}
+			if (!scoped.empty())
+			{
+				if (const auto enumeration = m_model.enums.find(scoped);
+				    enumeration != m_model.enums.end())
+					return apply_secret(enumeration->second.type);
+				if (const auto structure = m_model.structs.find(scoped);
+				    structure != m_model.structs.end())
+					return apply_secret(structure->second.type);
+				if (const auto tagged_union = m_model.unions.find(scoped);
+				    tagged_union != m_model.unions.end())
+					return apply_secret(tagged_union->second.type);
+				if (m_model.type_aliases.count(scoped) != 0)
+					return apply_secret(ResolveTypeAlias(scoped));
+			}
+			AddError(syntax.span, "unknown type `" + syntax.name + "`");
+			return Type::Error();
 		}
 		const auto enumeration = m_model.enums.find(syntax.name);
 		if (enumeration != m_model.enums.end())
@@ -2279,30 +2347,48 @@ namespace Rhenium
 			symbol.origin_module = origin_module;
 			const std::uint64_t maximum       = IntegerMaximum(underlying);
 			std::uint64_t       next          = 0;
+			std::int64_t        next_signed   = 0;
 			bool                next_is_valid = true;
+			const std::int64_t  signed_min    =
+				underlying.is_signed
+					? (underlying.bit_width >= 64
+					       ? std::numeric_limits<std::int64_t>::min()
+					       : -(std::int64_t{1} << (underlying.bit_width - 1)))
+					: 0;
+			const std::int64_t  signed_max    = static_cast<std::int64_t>(maximum);
 			for (const EnumCase& item: enumeration.cases)
 			{
 				if (item.value)
 				{
-					if (item.value->kind != Expr::Kind::Integer)
+					const bool is_neg_lit = item.value->kind == Expr::Kind::Unary
+					                     && item.value->text == "-" && item.value->first
+					                     && item.value->first->kind == Expr::Kind::Integer;
+					if (item.value->kind != Expr::Kind::Integer && !is_neg_lit)
 						AddError(item.value->span, "enum case value must be an integer literal");
+					else if (is_neg_lit && !underlying.is_signed)
+					{
+						AddError(
+							item.value->span,
+							"enum case value does not fit " + underlying.ToString()
+						);
+						next_is_valid = false;
+					}
 					else
 					{
-						if (!item.value->integer_literal_valid)
+						const Expr& lit_expr = is_neg_lit ? *item.value->first : *item.value;
+						if (!lit_expr.integer_literal_valid)
 							AddError(
 								item.value->span,
 								"invalid enum case value",
-								ParseIntegerLiteral(item.value->text).error
+								ParseIntegerLiteral(lit_expr.text).error
 							);
 						else
 						{
-							next                          = item.value->integer_value;
-							next_is_valid = true;
-							const std::string_view suffix = item.value->IntegerSuffix();
+							const std::string_view suffix = lit_expr.IntegerSuffix();
 							if (!suffix.empty())
 							{
 								const Type explicit_type =
-									ResolveType(TypeSyntax::Named(suffix, item.value->span));
+									ResolveType(TypeSyntax::Named(suffix, lit_expr.span));
 								if (!explicit_type.IsError() && explicit_type != underlying)
 									AddError(
 										item.value->span,
@@ -2311,22 +2397,74 @@ namespace Rhenium
 											+ explicit_type.ToString()
 									);
 							}
+							if (underlying.is_signed)
+							{
+								if (is_neg_lit)
+								{
+									const std::uint64_t max_neg_mag =
+										underlying.bit_width >= 64
+											? (std::uint64_t{1} << 63)
+											: (std::uint64_t{1} << (underlying.bit_width - 1));
+									if (lit_expr.integer_value > max_neg_mag)
+									{
+										next_is_valid = false;
+									}
+									else
+									{
+										next_signed = static_cast<std::int64_t>(
+											std::uint64_t{0} - lit_expr.integer_value
+										);
+										next_is_valid = true;
+									}
+								}
+								else if (lit_expr.integer_value > maximum)
+								{
+									next_is_valid = false;
+								}
+								else
+								{
+									next_signed   = static_cast<std::int64_t>(lit_expr.integer_value);
+									next_is_valid = true;
+								}
+							}
+							else
+							{
+								next          = lit_expr.integer_value;
+								next_is_valid = true;
+							}
 						}
 					}
 				}
-				if (!next_is_valid || next > maximum)
+				if (underlying.is_signed)
 				{
-					AddError(item.span, "enum case value does not fit " + underlying.ToString());
-					next = maximum;
+					if (!next_is_valid || next_signed < signed_min || next_signed > signed_max)
+					{
+						AddError(item.span, "enum case value does not fit " + underlying.ToString());
+						next_signed = signed_max;
+					}
+					if (!symbol.cases
+					         .emplace(item.name, static_cast<std::uint64_t>(next_signed))
+					         .second)
+						AddError(item.span, "duplicate enum case `" + item.name + "`");
+					if (next_signed == signed_max)
+						next_is_valid = false;
+					else
+						++next_signed;
 				}
-				if (!symbol.cases.emplace(item.name, next).second)
-				{
-					AddError(item.span, "duplicate enum case `" + item.name + "`");
-				}
-				if (next == maximum)
-					next_is_valid = false;
 				else
-					++next;
+				{
+					if (!next_is_valid || next > maximum)
+					{
+						AddError(item.span, "enum case value does not fit " + underlying.ToString());
+						next = maximum;
+					}
+					if (!symbol.cases.emplace(item.name, next).second)
+						AddError(item.span, "duplicate enum case `" + item.name + "`");
+					if (next == maximum)
+						next_is_valid = false;
+					else
+						++next;
+				}
 			}
 			m_model.enums.emplace(key, std::move(symbol));
 		}
@@ -3059,7 +3197,7 @@ namespace Rhenium
 							"export defines a foreign symbol; extern declares one supplied "
 						    "elsewhere"
 						);
-					if (!function.body)
+					if (!is_imported && !function.body)
 						AddError(
 							function.span,
 							"an exported function must have a body",
@@ -3133,7 +3271,7 @@ namespace Rhenium
 						if (!IsForeignABIType(
 								parameter.type,
 								false,
-								true,
+								!parameter.out,
 								function.export_linkage,
 								reason,
 								&m_model,
@@ -3366,6 +3504,139 @@ namespace Rhenium
 			}
 		};
 
+		auto check_public_expr = [&](const auto&                            self,
+		                             const Expr*                            expr,
+		                             const std::string&                     decl_name,
+		                             const std::unordered_set<std::string>& locals) -> void
+		{
+			if (!expr)
+				return;
+			if (expr->kind == Expr::Kind::Name && locals.count(expr->text) == 0)
+			{
+				if (const auto git = m_model.globals.find(expr->text);
+				    git != m_model.globals.end() && !git->second.is_imported && !git->second.is_pub)
+				{
+					AddError(
+						expr->span,
+						"public declaration `" + decl_name + "` references private constant `"
+							+ expr->text + "`",
+						"mark `" + expr->text + "` with `pub` or inline the constant value"
+					);
+				}
+				else if (const auto fit = m_model.functions.find(expr->text);
+				         fit != m_model.functions.end() && !fit->second.is_imported
+				         && !fit->second.is_pub)
+				{
+					AddError(
+						expr->span,
+						"public declaration `" + decl_name + "` references private function `"
+							+ expr->text + "`",
+						"mark `" + expr->text + "` with `pub` or make `" + decl_name + "` private"
+					);
+				}
+				else if (const auto eit = m_model.enums.find(expr->text);
+				         eit != m_model.enums.end() && !eit->second.is_imported
+				         && !eit->second.is_pub)
+				{
+					AddError(
+						expr->span,
+						"public declaration `" + decl_name + "` exposes private enum `"
+							+ expr->text + "`",
+						"mark `" + expr->text + "` with `pub` or make `" + decl_name + "` private"
+					);
+				}
+				else if (const auto sit = m_model.structs.find(expr->text);
+				         sit != m_model.structs.end() && !sit->second.is_imported
+				         && !sit->second.is_pub)
+				{
+					AddError(
+						expr->span,
+						"public declaration `" + decl_name + "` exposes private struct `"
+							+ expr->text + "`",
+						"mark `" + expr->text + "` with `pub` or make `" + decl_name + "` private"
+					);
+				}
+				else if (const auto uit = m_model.unions.find(expr->text);
+				         uit != m_model.unions.end() && !uit->second.is_imported
+				         && !uit->second.is_pub)
+				{
+					AddError(
+						expr->span,
+						"public declaration `" + decl_name + "` exposes private union `"
+							+ expr->text + "`",
+						"mark `" + expr->text + "` with `pub` or make `" + decl_name + "` private"
+					);
+				}
+				else if (const auto tit = m_model.type_aliases.find(expr->text);
+				         tit != m_model.type_aliases.end() && !tit->second.is_imported
+				         && !tit->second.is_pub)
+				{
+					AddError(
+						expr->span,
+						"public declaration `" + decl_name + "` exposes private type `"
+							+ expr->text + "`",
+						"mark `" + expr->text + "` with `pub` or make `" + decl_name + "` private"
+					);
+				}
+				return;
+			}
+			if (expr->kind == Expr::Kind::Forall)
+			{
+				self(self, expr->first.get(), decl_name, locals);
+				self(self, expr->second.get(), decl_name, locals);
+				auto inner_locals = locals;
+				inner_locals.insert(expr->text);
+				self(self, expr->third.get(), decl_name, inner_locals);
+				return;
+			}
+			if (expr->type_operand)
+			{
+				const Type resolved = ResolveType(*expr->type_operand);
+				if (!resolved.IsError())
+					check_public_type(check_public_type, resolved, expr->type_operand->span, decl_name);
+			}
+			self(self, expr->first.get(), decl_name, locals);
+			self(self, expr->second.get(), decl_name, locals);
+			self(self, expr->third.get(), decl_name, locals);
+			for (const auto& arg: expr->arguments)
+				self(self, arg.get(), decl_name, locals);
+			for (const auto& item: expr->initializers)
+				self(self, item.value.get(), decl_name, locals);
+		};
+
+		auto check_public_stmt = [&](const auto&                      self,
+		                             const Stmt*                      stmt,
+		                             const std::string&               decl_name,
+		                             std::unordered_set<std::string>& locals) -> void
+		{
+			if (!stmt)
+				return;
+			check_public_expr(check_public_expr, stmt->array_extent.get(), decl_name, locals);
+			check_public_expr(check_public_expr, stmt->expression.get(), decl_name, locals);
+			check_public_expr(check_public_expr, stmt->condition.get(), decl_name, locals);
+			for (const auto& inv: stmt->invariants)
+				check_public_expr(check_public_expr, inv.get(), decl_name, locals);
+			check_public_expr(check_public_expr, stmt->decreases.get(), decl_name, locals);
+			if (stmt->kind == Stmt::Kind::Variable && !stmt->name.empty())
+				locals.insert(stmt->name);
+			if (stmt->kind == Stmt::Kind::Block)
+			{
+				auto block_locals = locals;
+				for (const auto& child: stmt->statements)
+					self(self, child.get(), decl_name, block_locals);
+				return;
+			}
+			self(self, stmt->initializer.get(), decl_name, locals);
+			self(self, stmt->iteration.get(), decl_name, locals);
+			self(self, stmt->then_branch.get(), decl_name, locals);
+			self(self, stmt->else_branch.get(), decl_name, locals);
+			for (const auto& arm: stmt->arms)
+			{
+				auto arm_locals = locals;
+				self(self, arm.get(), decl_name, arm_locals);
+			}
+		};
+
 		for (const auto& declaration: module.declarations)
 		{
 			if (declaration->kind == Decl::Kind::Struct && declaration->structure
@@ -3380,6 +3651,16 @@ namespace Rhenium
 							declaration->structure->fields[fi].type.span,
 							declaration->structure->name
 						);
+				std::unordered_set<std::string> fields{"self"};
+				for (const auto& f: declaration->structure->fields)
+					fields.insert(f.name);
+				for (const auto& inv: declaration->structure->invariants)
+					check_public_expr(
+						check_public_expr,
+						inv.get(),
+						declaration->structure->name,
+						fields
+					);
 			}
 			else if (declaration->kind == Decl::Kind::Union && declaration->tagged_union
 			         && declaration->tagged_union->is_pub)
@@ -3405,6 +3686,13 @@ namespace Rhenium
 						declaration->type_alias->base_type.span,
 						declaration->type_alias->name
 					);
+				std::unordered_set<std::string> alias_locals{"self", "len"};
+				check_public_expr(
+					check_public_expr,
+					declaration->type_alias->predicate.get(),
+					declaration->type_alias->name,
+					alias_locals
+				);
 			}
 			else if (declaration->kind == Decl::Kind::Global && declaration->global
 			         && declaration->global->is_pub)
@@ -3417,6 +3705,13 @@ namespace Rhenium
 						declaration->global->type.span,
 						declaration->global->name
 					);
+				std::unordered_set<std::string> empty_locals;
+				check_public_expr(
+					check_public_expr,
+					declaration->global->value.get(),
+					declaration->global->name,
+					empty_locals
+				);
 			}
 			else if (declaration->kind == Decl::Kind::Function && declaration->function
 			         && declaration->function->is_pub)
@@ -3437,6 +3732,41 @@ namespace Rhenium
 							declaration->function->parameters[pi].type.span,
 							declaration->function->name
 						);
+				}
+				std::unordered_set<std::string> param_locals;
+				for (const auto& p: declaration->function->parameters)
+					param_locals.insert(p.name);
+				for (const auto& c: declaration->function->contracts)
+					check_public_expr(
+						check_public_expr,
+						c.get(),
+						declaration->function->name,
+						param_locals
+					);
+				auto ensures_locals = param_locals;
+				ensures_locals.insert("result");
+				for (const auto& e: declaration->function->ensures)
+					check_public_expr(
+						check_public_expr,
+						e.get(),
+						declaration->function->name,
+						ensures_locals
+					);
+				check_public_expr(
+					check_public_expr,
+					declaration->function->decreases.get(),
+					declaration->function->name,
+					param_locals
+				);
+				if (declaration->function->is_spec && declaration->function->body)
+				{
+					auto spec_locals = param_locals;
+					check_public_stmt(
+						check_public_stmt,
+						declaration->function->body.get(),
+						declaration->function->name,
+						spec_locals
+					);
 				}
 			}
 		}
@@ -4096,6 +4426,7 @@ namespace Rhenium
 					    || info->type.kind == Type::Kind::DynamicArray)
 					{
 						floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, scope));
+						sources.push_back(info->symbol);
 						return;
 					}
 					if (TypeContainsSlice(info->type))
@@ -4165,6 +4496,7 @@ namespace Rhenium
 								                              ? sc->second
 								                              : CurrentScopeDepth();
 								floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, depth));
+								sources.push_back(root);
 							}
 							else
 								floor_depth = std::max(floor_depth, std::max<std::uint32_t>(2, CurrentScopeDepth()));
@@ -4241,6 +4573,59 @@ namespace Rhenium
 				);
 	}
 
+	void TypeChecker::RecordOriginFlow(const void* dst_root, const Expr* source_expr)
+	{
+		if (!dst_root || !source_expr)
+			return;
+		std::unordered_set<const void*> roots;
+		CollectFrameRoots(source_expr, m_model, m_view_param_origins, roots);
+		if (!roots.empty())
+		{
+			m_view_param_origins[dst_root].insert(roots.begin(), roots.end());
+			for (const void* src: roots)
+				if (src && src != dst_root)
+					m_origin_edges.push_back(OriginEdge{dst_root, src, m_stmt_order});
+		}
+		// Also collect direct symbol roots (before current origin expansion) so
+		// multi-hop loop/goto edges `v = w; w = a;` chain even when `w = a` appears
+		// after `v = w` in source order.
+		std::unordered_set<const void*> direct;
+		static const std::unordered_map<const void*, std::unordered_set<const void*>> kEmpty;
+		CollectFrameRoots(source_expr, m_model, kEmpty, direct);
+		for (const void* src: direct)
+			if (src && src != dst_root)
+				m_origin_edges.push_back(OriginEdge{dst_root, src, m_stmt_order});
+	}
+
+	void TypeChecker::RecordFrameAccess(
+		const Expr*       target_expr,
+		const SourceSpan& span,
+		bool              is_write,
+		bool              requires_out_or_view,
+		bool              through_view
+	)
+	{
+		if (!target_expr || !m_current_function || m_contract_depth != 0)
+			return;
+		if (is_write && !m_enforce_modifies)
+			return;
+		if (!is_write && !m_enforce_reads)
+			return;
+		std::unordered_set<const void*> direct;
+		static const std::unordered_map<const void*, std::unordered_set<const void*>> kEmpty;
+		CollectFrameRoots(target_expr, m_model, kEmpty, direct);
+		if (direct.empty())
+			return;
+		FrameAccess access;
+		access.direct_roots.assign(direct.begin(), direct.end());
+		access.order                = m_stmt_order;
+		access.span                 = span;
+		access.is_write             = is_write;
+		access.requires_out_or_view = requires_out_or_view;
+		access.through_view         = through_view;
+		m_frame_accesses.push_back(std::move(access));
+	}
+
 	void TypeChecker::ValidateLifetimes()
 	{
 		bool changed = true;
@@ -4279,6 +4664,8 @@ namespace Rhenium
 							const auto sc_it = m_var_decl_scope.find(edge.src);
 							min_src          = (sc_it != m_var_decl_scope.end()) ? sc_it->second : 1u;
 						}
+						if (edge.floor_depth > min_src)
+							min_src = edge.floor_depth;
 					}
 					const auto dst_pit = m_var_min_pointee_scope.find(edge.dst);
 					if (dst_pit == m_var_min_pointee_scope.end() || min_src < dst_pit->second)
@@ -4351,12 +4738,179 @@ namespace Rhenium
 					);
 			}
 		}
+
+		// Backward `goto` destroys any local/dynamic array (or struct containing
+		// an inline array) declared between the label and the `goto`; forbid
+		// flowing such storage into a variable declared before the label.
+		for (const auto& [label_order, goto_order]: m_backward_goto_ranges)
+		{
+			std::unordered_set<const void*> post_label_storage;
+			for (const void* arr_sym: m_local_arrays)
+			{
+				const auto ord_it = m_var_decl_order.find(arr_sym);
+				if (ord_it != m_var_decl_order.end() && ord_it->second > label_order
+				    && ord_it->second < goto_order)
+					post_label_storage.insert(arr_sym);
+			}
+			for (const LifetimeEdge& edge: m_lifetime_edges)
+			{
+				if (edge.is_return || !edge.src || edge.floor_depth < 2)
+					continue;
+				const auto ord_it = m_var_decl_order.find(edge.src);
+				if (ord_it != m_var_decl_order.end() && ord_it->second > label_order
+				    && ord_it->second < goto_order)
+					post_label_storage.insert(edge.src);
+			}
+			for (const void* arr_sym: post_label_storage)
+			{
+				std::unordered_set<const void*> reachable;
+				std::vector<const void*>        work;
+				reachable.insert(arr_sym);
+				work.push_back(arr_sym);
+				while (!work.empty())
+				{
+					const void* cur = work.back();
+					work.pop_back();
+					for (const LifetimeEdge& edge: m_lifetime_edges)
+					{
+						if (edge.is_return || !edge.dst || edge.src != cur)
+							continue;
+						const auto dst_ord = m_var_decl_order.find(edge.dst);
+						if (dst_ord != m_var_decl_order.end() && dst_ord->second <= label_order)
+						{
+							if (reported.insert(span_key(edge.span)).second)
+								AddError(
+									edge.span,
+									"slice or view would outlive its backing local storage",
+									"a view referencing storage declared after a jump label cannot "
+									"escape across a backward `goto` into an earlier variable"
+								);
+						}
+						if (reachable.insert(edge.dst).second)
+							work.push_back(edge.dst);
+					}
+				}
+			}
+		}
+	}
+
+	void TypeChecker::ValidateFrames()
+	{
+		if (!m_current_function || (!m_enforce_modifies && !m_enforce_reads)
+		    || m_backedge_ranges.empty() || m_frame_accesses.empty() || m_origin_edges.empty())
+			return;
+
+		auto reaches = [&](std::uint32_t from_order, std::uint32_t to_order) -> bool
+		{
+			if (from_order <= to_order)
+				return true;
+			for (const auto& [lo, hi]: m_backedge_ranges)
+				if (lo <= from_order && from_order <= hi && lo <= to_order && to_order <= hi)
+					return true;
+			return false;
+		};
+
+		std::unordered_set<std::uint64_t> reported;
+		auto diag_key = [](const SourceSpan& s, const void* sym, bool is_write) -> std::uint64_t
+		{
+			const std::uint64_t h1 =
+				(static_cast<std::uint64_t>(s.begin.offset) << 32) ^ s.end.offset;
+			const std::uint64_t h2 =
+				static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sym));
+			return h1 ^ (h2 * 11400714819323198485ull) ^ (is_write ? 1ull : 0ull);
+		};
+
+		for (const FrameAccess& access: m_frame_accesses)
+		{
+			// Collect symbols reachable strictly BEFORE (forward-only, already diagnosed
+			// eagerly) vs reachable INCLUDING loop/backward-goto backedges, so we only
+			// emit diagnostics for newly discovered backedge aliasing and avoid duplicates.
+			auto expand = [&](bool allow_backedges)
+			{
+				std::unordered_set<const void*>               found;
+				std::vector<std::pair<const void*, std::uint32_t>> work;
+				std::unordered_map<const void*, std::uint32_t>     best_order;
+				for (const void* root: access.direct_roots)
+				{
+					found.insert(root);
+					best_order[root] = access.order;
+					work.emplace_back(root, access.order);
+				}
+				while (!work.empty())
+				{
+					const auto [cur, cur_order] = work.back();
+					work.pop_back();
+					for (const OriginEdge& edge: m_origin_edges)
+					{
+						if (edge.dst != cur)
+							continue;
+						const bool ok = allow_backedges ? reaches(edge.order, cur_order)
+						                                : (edge.order <= cur_order);
+						if (!ok)
+							continue;
+						found.insert(edge.src);
+						auto [it, inserted] = best_order.emplace(edge.src, edge.order);
+						if (inserted || edge.order > it->second)
+						{
+							it->second = edge.order;
+							work.emplace_back(edge.src, edge.order);
+						}
+					}
+				}
+				return found;
+			};
+
+			const auto forward_only = expand(false);
+			const auto full_roots   = expand(true);
+			for (const ParameterSymbol& p: m_current_function->parameters)
+			{
+				if (full_roots.count(p.symbol) == 0 || forward_only.count(p.symbol) != 0)
+					continue;
+				if (access.is_write)
+				{
+					if ((!access.requires_out_or_view || p.out || access.through_view)
+					    && m_allowed_modifies.count(p.symbol) == 0
+					    && reported.insert(diag_key(access.span, p.symbol, true)).second)
+						AddError(
+							access.span,
+							"cannot modify parameter `" + p.name + "` not listed in `modifies`"
+						);
+				}
+				else
+				{
+					if (m_allowed_reads.count(p.symbol) == 0
+					    && reported.insert(diag_key(access.span, p.symbol, false)).second)
+						AddError(
+							access.span,
+							"cannot read parameter `" + p.name + "` not listed in `reads`"
+						);
+				}
+			}
+		}
 	}
 
 	void TypeChecker::ValidateOldSubtree(const Expr* expression)
 	{
 		if (!expression)
 			return;
+		if (expression->kind == Expr::Kind::Index)
+		{
+			AddError(
+				expression->span,
+				"`old(...)` cannot index slices, arrays, or pointers",
+				"bind the pre-state element to a local variable before mutating the buffer"
+			);
+			return;
+		}
+		if (expression->kind == Expr::Kind::Unary && expression->text == "*")
+		{
+			AddError(
+				expression->span,
+				"`old(...)` cannot dereference pointers",
+				"bind the pre-state pointee value to a local variable before mutating memory"
+			);
+			return;
+		}
 		if (expression->kind == Expr::Kind::Name)
 		{
 			const ExpressionInfo* info = m_model.Get(expression);
@@ -4545,6 +5099,15 @@ namespace Rhenium
 		m_allowed_modifies.clear();
 		m_allowed_reads.clear();
 		m_view_param_origins.clear();
+		m_var_decl_order.clear();
+		m_local_arrays.clear();
+		m_origin_edges.clear();
+		m_frame_accesses.clear();
+		m_label_order.clear();
+		m_goto_orders.clear();
+		m_backedge_ranges.clear();
+		m_backward_goto_ranges.clear();
+		m_stmt_order = 0;
 		m_active_target_features.clear();
 		for (const std::string& feat: m_check_options.target_features)
 			m_active_target_features.insert(feat);
@@ -4618,6 +5181,7 @@ namespace Rhenium
 			const SourceSpan       param_span =
 				pi < function.parameters.size() ? function.parameters[pi].span : function.span;
 			m_var_decl_scope[parameter.symbol]        = 1;
+			m_var_decl_order[parameter.symbol]        = 0;
 			m_var_lifetime[parameter.symbol]          = 1;
 			m_var_min_pointee_scope[parameter.symbol] = 1;
 			const bool is_linear = TypeContainsConsume(parameter.type);
@@ -4733,7 +5297,17 @@ namespace Rhenium
 				--m_contract_depth;
 			if (!m_linear_terminated)
 				CheckLinearExitScope(1, function.span, "function exit");
+			for (const auto& [label_stmt, goto_order]: m_goto_orders)
+			{
+				const auto lit = m_label_order.find(label_stmt);
+				if (lit != m_label_order.end() && lit->second < goto_order)
+				{
+					m_backedge_ranges.emplace_back(lit->second, goto_order);
+					m_backward_goto_ranges.emplace_back(lit->second, goto_order);
+				}
+			}
 			ValidateLifetimes();
+			ValidateFrames();
 			if (m_current_function->return_type.kind != Type::Kind::Void
 			    && !Terminates(function.body.get()))
 			{
@@ -4836,6 +5410,7 @@ namespace Rhenium
 
 	void TypeChecker::CheckStatement(const Stmt& statement)
 	{
+		++m_stmt_order;
 		switch (statement.kind)
 		{
 			case Stmt::Kind::Block:
@@ -4986,21 +5561,14 @@ namespace Rhenium
 						PushScope();
 					const std::uint32_t scope_depth = CurrentScopeDepth();
 					m_var_decl_scope[&statement]    = scope_depth;
+					m_var_decl_order[&statement]    = m_stmt_order;
+					if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
+						m_local_arrays.insert(&statement);
 					m_var_lifetime[&statement]      = 0;
 					if (statement.expression && TypeContainsSlice(type))
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (statement.expression && TypeContainsSliceOrPointer(type))
-					{
-						std::unordered_set<const void*> roots;
-						CollectFrameRoots(
-							statement.expression.get(),
-							m_model,
-							m_view_param_origins,
-							roots
-						);
-						if (!roots.empty())
-							m_view_param_origins[&statement].insert(roots.begin(), roots.end());
-					}
+						RecordOriginFlow(&statement, statement.expression.get());
 					if (TypeContainsConsume(type))
 						RegisterLinearBinding(
 							&statement,
@@ -5150,6 +5718,13 @@ namespace Rhenium
 							roots
 						);
 						const bool through_view = IsIndexOrDerefWrite(statement.condition.get());
+						RecordFrameAccess(
+							statement.condition.get(),
+							statement.condition->span,
+							true,
+							true,
+							through_view
+						);
 						for (const ParameterSymbol& p: m_current_function->parameters)
 						{
 							if (roots.count(p.symbol) == 0)
@@ -5289,21 +5864,7 @@ namespace Rhenium
 										false,
 										through_view
 									);
-								if (!through_view)
-								{
-									std::unordered_set<const void*> src_roots;
-									CollectFrameRoots(
-										statement.expression.get(),
-										m_model,
-										m_view_param_origins,
-										src_roots
-									);
-									if (!src_roots.empty())
-										m_view_param_origins[dst_root].insert(
-											src_roots.begin(),
-											src_roots.end()
-										);
-								}
+								RecordOriginFlow(dst_root, statement.expression.get());
 							}
 						if (replacing_name && target.symbol && TypeContainsConsume(target.type))
 						{
@@ -5585,10 +6146,12 @@ namespace Rhenium
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
+					const std::uint32_t loop_start = m_stmt_order;
 					++m_loop_depth;
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
+					m_backedge_ranges.emplace_back(loop_start, m_stmt_order);
 					m_active_target_features = entry_features;
 					if (!m_linear_terminated)
 						for (const auto& [sym, entry]: entry_states)
@@ -5645,6 +6208,11 @@ namespace Rhenium
 					    && (sequence.type.kind == Type::Kind::Slice
 					        || sequence.type.kind == Type::Kind::Pointer))
 					{
+						RecordFrameAccess(
+							statement.expression.get(),
+							statement.expression->span,
+							false
+						);
 						std::unordered_set<const void*> roots;
 						CollectFrameRoots(
 							statement.expression.get(),
@@ -5665,21 +6233,12 @@ namespace Rhenium
 					PushScope();
 					const std::uint32_t loop_scope = CurrentScopeDepth();
 					m_var_decl_scope[&statement]   = loop_scope;
+					m_var_decl_order[&statement]   = m_stmt_order;
 					m_var_lifetime[&statement]     = 0;
 					if (TypeContainsSlice(loop_type))
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (TypeContainsSliceOrPointer(loop_type))
-					{
-						std::unordered_set<const void*> roots;
-						CollectFrameRoots(
-							statement.expression.get(),
-							m_model,
-							m_view_param_origins,
-							roots
-						);
-						if (!roots.empty())
-							m_view_param_origins[&statement].insert(roots.begin(), roots.end());
-					}
+						RecordOriginFlow(&statement, statement.expression.get());
 					if (m_scopes.back().count(statement.name) != 0)
 						AddError(
 							statement.span,
@@ -5693,10 +6252,12 @@ namespace Rhenium
 					m_loop_scope_depths.push_back(loop_scope);
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
+					const std::uint32_t loop_start = m_stmt_order;
 					++m_loop_depth;
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
+					m_backedge_ranges.emplace_back(loop_start, m_stmt_order);
 					if (!m_linear_terminated)
 						for (const auto& [sym, entry]: entry_states)
 						{
@@ -5796,12 +6357,14 @@ namespace Rhenium
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
+					const std::uint32_t cfor_start = m_stmt_order;
 					++m_loop_depth;
 					if (statement.iteration)
 						CheckStatement(*statement.iteration);
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
 					--m_loop_depth;
+					m_backedge_ranges.emplace_back(cfor_start, m_stmt_order);
 					m_active_target_features = entry_features;
 					if (!m_linear_terminated)
 						for (const auto& [sym, entry]: entry_states)
@@ -6020,6 +6583,7 @@ namespace Rhenium
 							{
 								const std::uint32_t arm_scope   = CurrentScopeDepth();
 								m_var_decl_scope[binding_expr]  = arm_scope;
+								m_var_decl_order[binding_expr]  = m_stmt_order;
 								m_var_lifetime[binding_expr]    = 0;
 								if (TypeContainsSlice(variant.type))
 									RecordViewFlow(
@@ -6029,20 +6593,7 @@ namespace Rhenium
 										false
 									);
 								if (TypeContainsSliceOrPointer(variant.type))
-								{
-									std::unordered_set<const void*> roots;
-									CollectFrameRoots(
-										statement.expression.get(),
-										m_model,
-										m_view_param_origins,
-										roots
-									);
-									if (!roots.empty())
-										m_view_param_origins[binding_expr].insert(
-											roots.begin(),
-											roots.end()
-										);
-								}
+									RecordOriginFlow(binding_expr, statement.expression.get());
 								if (TypeContainsConsume(variant.type))
 									RegisterLinearBinding(
 										binding_expr,
@@ -6270,11 +6821,20 @@ namespace Rhenium
 						const auto enumeration = m_model.enums.find(value.type.name);
 						exhaustive             = enumeration != m_model.enums.end();
 						if (enumeration != m_model.enums.end())
+						{
+							const bool signed_enum =
+								enumeration->second.type.element
+								&& enumeration->second.type.element->is_signed;
 							for (const auto& [name, enum_value]: enumeration->second.cases)
 							{
 								(void)name;
-								exhaustive = exhaustive && covers(static_cast<Int128>(enum_value));
+								const Int128 val =
+									signed_enum
+										? static_cast<Int128>(static_cast<std::int64_t>(enum_value))
+										: static_cast<Int128>(enum_value);
+								exhaustive = exhaustive && covers(val);
 							}
+						}
 					}
 					if (!exhaustive && value.type.IsConcreteInteger() && value.type.bit_width <= 64
 					    && !coverage.empty())
@@ -6363,6 +6923,7 @@ namespace Rhenium
 				else if (const auto target_it = m_model.jump_targets.find(&statement);
 				         target_it != m_model.jump_targets.end())
 				{
+					m_goto_orders.emplace_back(target_it->second, m_stmt_order);
 					const std::size_t target_offset = target_it->second->span.begin.offset;
 					for (const auto& [sym, binding]: m_linear_states)
 					{
@@ -6382,8 +6943,9 @@ namespace Rhenium
 			case Stmt::Kind::Label:
 				if (m_defer_depth > 0)
 					AddError(statement.span, "labels are not allowed inside `defer`");
-				m_linear_terminated      = false;
-				m_active_target_features = m_base_target_features;
+				m_label_order[&statement] = m_stmt_order;
+				m_linear_terminated       = false;
+				m_active_target_features  = m_base_target_features;
 				break;
 			case Stmt::Kind::Wrapping:
 				++m_wrapping_depth;
@@ -6618,7 +7180,7 @@ namespace Rhenium
 						global = m_model.globals.find(
 							m_current_import_alias + "." + expression.text
 						);
-					if (global == m_model.globals.end())
+					else
 						global = m_model.globals.find(expression.text);
 					if (global != m_model.globals.end())
 					{
@@ -6678,8 +7240,15 @@ namespace Rhenium
 					    && enumeration->second.cases.count(expression.text) != 0)
 					{
 						result.type = *expected;
-						result.interval =
-							Interval::Exact(enumeration->second.cases.at(expression.text));
+						const std::uint64_t raw = enumeration->second.cases.at(expression.text);
+						const bool signed_enum =
+							enumeration->second.type.element
+							&& enumeration->second.type.element->is_signed;
+						if (signed_enum && static_cast<std::int64_t>(raw) < 0)
+							result.signed_constant =
+								SignedConstant::Exact(static_cast<std::int64_t>(raw));
+						else
+							result.interval = Interval::Exact(raw);
 						break;
 					}
 				}
@@ -6914,6 +7483,7 @@ namespace Rhenium
 						if (m_enforce_reads && m_contract_depth == 0 && !m_in_plain_assign_target
 						    && m_current_function)
 						{
+							RecordFrameAccess(expression.first.get(), expression.span, false);
 							std::unordered_set<const void*> roots;
 							CollectFrameRoots(
 								expression.first.get(),
@@ -6976,11 +7546,12 @@ namespace Rhenium
 								"numeric unary operator requires an integer, floating-point, or "
 								"vector operand"
 							);
-						if (operand.type.kind == Type::Kind::UntypedFloat)
+						if (operand.type.kind == Type::Kind::UntypedFloat && expected
+						    && expected->IsConcreteFloat())
 							MakeAssignable(
 								*expression.first,
 								operand,
-								Type::Float(64),
+								*expected,
 								"floating-point operand"
 							);
 						result.type = operand.type.WithoutRefinement();
@@ -7331,6 +7902,7 @@ namespace Rhenium
 					    && (sequence.type.kind == Type::Kind::Slice
 					        || sequence.type.kind == Type::Kind::Pointer))
 					{
+						RecordFrameAccess(expression.first.get(), expression.span, false);
 						std::unordered_set<const void*> roots;
 						CollectFrameRoots(
 							expression.first.get(),
@@ -7797,31 +8369,66 @@ namespace Rhenium
 				tagged = m_model.unions.find(
 					m_current_import_alias + "." + expression.first->first->text
 				);
-			if (tagged == m_model.unions.end())
+			else
 				tagged = m_model.unions.find(expression.first->first->text);
 			if (tagged != m_model.unions.end())
 				return check_union_ctor(tagged->second, expression.first->text);
 		}
 		std::string name;
 		bool        qualified_import_call = false;
-		if (expression.first && expression.first->kind == Expr::Kind::Member
-		    && expression.first->first && expression.first->first->kind == Expr::Kind::Name
+		auto        flatten_member_chain  = [](const auto& self, const Expr* e, std::string& out) -> bool
+		{
+			if (!e)
+				return false;
+			if (e->kind == Expr::Kind::Name)
+			{
+				out = e->text;
+				return true;
+			}
+			if (e->kind == Expr::Kind::Member && e->first && self(self, e->first.get(), out))
+			{
+				out += '.';
+				out += e->text;
+				return true;
+			}
+			return false;
+		};
+		if (!m_current_import_alias.empty() && expression.first
+		    && expression.first->kind == Expr::Kind::Member && expression.first->first)
+		{
+			std::string mod_chain;
+			if (flatten_member_chain(flatten_member_chain, expression.first->first.get(), mod_chain))
+			{
+				if (const auto map_it = m_module_canonical_to_alias.find(mod_chain);
+				    map_it != m_module_canonical_to_alias.end())
+				{
+					name                  = map_it->second + "." + expression.first->text;
+					qualified_import_call = true;
+				}
+			}
+		}
+		if (!qualified_import_call && expression.first
+		    && expression.first->kind == Expr::Kind::Member && expression.first->first
+		    && expression.first->first->kind == Expr::Kind::Name
 		    && m_model.import_aliases.count(expression.first->first->text) != 0
 		    && LookupVariable(expression.first->first->text) == nullptr)
 		{
 			name                  = expression.first->first->text + "." + expression.first->text;
 			qualified_import_call = true;
 		}
-		else if (expression.first && expression.first->kind == Expr::Kind::Name)
+		else if (!qualified_import_call && expression.first
+		         && expression.first->kind == Expr::Kind::Name)
 		{
 			name = expression.first->text;
-			if (!m_current_import_alias.empty()
-			    && (m_model.functions.count(m_current_import_alias + "." + name) != 0
-			        || m_model.enums.count(m_current_import_alias + "." + name) != 0
-			        || m_model.type_aliases.count(m_current_import_alias + "." + name) != 0))
-				name = m_current_import_alias + "." + name;
+			if (!m_current_import_alias.empty())
+			{
+				const std::string scoped = m_current_import_alias + "." + name;
+				if (m_model.functions.count(scoped) != 0 || m_model.enums.count(scoped) != 0
+				    || m_model.type_aliases.count(scoped) != 0)
+					name = scoped;
+			}
 		}
-		else
+		else if (!qualified_import_call)
 		{
 			AddError(
 				expression.span,
@@ -9883,13 +10490,33 @@ namespace Rhenium
 					slice_type,
 					"hosted I/O argument"
 				);
+			if (m_enforce_reads && m_contract_depth == 0 && m_current_function)
+			{
+				RecordFrameAccess(expression.arguments.front().get(), expression.span, false);
+				std::unordered_set<const void*> roots;
+				CollectFrameRoots(
+					expression.arguments.front().get(),
+					m_model,
+					m_view_param_origins,
+					roots
+				);
+				for (const ParameterSymbol& p: m_current_function->parameters)
+					if (roots.count(p.symbol) != 0 && m_allowed_reads.count(p.symbol) == 0)
+						AddError(
+							expression.arguments.front()->span,
+							"cannot read parameter `" + p.name + "` not listed in `reads`"
+						);
+			}
 			result.type = HostedIOAppendsNewline(hosted_function)
 			                ? Type::Void()
 			                : Type::Integer(64, true, "isize");
 			return result;
 		}
 
-		const auto function = m_model.functions.find(name);
+		const auto function =
+			(!m_current_import_alias.empty() && name.find('.') == std::string::npos)
+				? m_model.functions.end()
+				: m_model.functions.find(name);
 		if (function == m_model.functions.end())
 		{
 			AddError(expression.first->span, "unknown function `" + name + "`");
@@ -10130,6 +10757,22 @@ namespace Rhenium
 			{
 				const bool callee_modifies = symbol.ModifiesParam(index);
 				const bool callee_reads    = symbol.ReadsParam(index);
+				if (m_enforce_modifies && callee_modifies
+				    && (parameter.out || TypeContainsMutableViewOrPointer(parameter.type)))
+					RecordFrameAccess(
+						expression.arguments[index].get(),
+						expression.arguments[index]->span,
+						true,
+						false,
+						true
+					);
+				if (m_enforce_reads && callee_reads
+				    && (parameter.out || TypeContainsSliceOrPointer(parameter.type)))
+					RecordFrameAccess(
+						expression.arguments[index].get(),
+						expression.arguments[index]->span,
+						false
+					);
 				std::unordered_set<const void*> roots;
 				CollectFrameRoots(
 					expression.arguments[index].get(),
@@ -10160,43 +10803,74 @@ namespace Rhenium
 						);
 				}
 			}
-			if (parameter.out && TypeContainsSliceOrPointer(parameter.type))
+		}
+		// Enforce callee global-read frame contracts under `reads`.
+		if (m_current_function && m_enforce_reads && m_contract_depth == 0)
+		{
+			for (const void* gsym: symbol.reads_globals)
 			{
-				if (const void* dst_root = RegionRoot(expression.arguments[index].get(), m_model))
-				{
-					for (std::size_t other = 0; other < count; ++other)
+				if (m_allowed_reads.count(gsym) != 0)
+					continue;
+				std::string gname = "<global>";
+				for (const auto& [k, g]: m_model.globals)
+					if (g.symbol == gsym)
 					{
-						if (other == index)
-							continue;
-						const ExpressionInfo* other_info =
-							m_model.Get(expression.arguments[other].get());
-						if (other_info
-						    && (TypeContainsSlice(other_info->type)
-						        || other_info->type.kind == Type::Kind::Array
-						        || other_info->type.kind == Type::Kind::DynamicArray))
-							if (TypeContainsSlice(parameter.type))
-								RecordViewFlow(
-									dst_root,
-									*expression.arguments[other],
-									expression.arguments[index]->span,
-									false
-								);
-						if (other_info && TypeContainsSliceOrPointer(other_info->type))
-						{
-							std::unordered_set<const void*> other_roots;
-							CollectFrameRoots(
-								expression.arguments[other].get(),
-								m_model,
-								m_view_param_origins,
-								other_roots
-							);
-							if (!other_roots.empty())
-								m_view_param_origins[dst_root].insert(
-									other_roots.begin(),
-									other_roots.end()
-								);
-						}
+						gname = k;
+						break;
 					}
+				AddError(
+					expression.span,
+					"cannot call `" + name + "` because it reads global `" + gname
+						+ "` not listed in `reads`"
+				);
+			}
+		}
+		// Second pass AFTER all arguments are checked so `out` parameters or mutable
+		// slices/pointers to view-bearing aggregates preceding view arguments see
+		// every argument's checked ExpressionInfo and propagate lifetime + frame roots.
+		for (std::size_t index = 0; index < count; ++index)
+		{
+			const ParameterSymbol& parameter = symbol.parameters[index];
+			const bool is_mut_view_container =
+				(parameter.type.kind == Type::Kind::Slice
+				 || parameter.type.kind == Type::Kind::Pointer)
+				&& !parameter.type.is_const && parameter.type.element
+				&& TypeContainsSliceOrPointer(*parameter.type.element);
+			const bool accepts_view_store =
+				(parameter.out && TypeContainsSliceOrPointer(parameter.type))
+				|| is_mut_view_container;
+			if (!accepts_view_store)
+				continue;
+			const bool dst_has_slice =
+				parameter.out ? TypeContainsSlice(parameter.type)
+				              : (parameter.type.element
+				                 && TypeContainsSlice(*parameter.type.element));
+			const bool through_view = !parameter.out;
+			if (const void* dst_root = RegionRoot(expression.arguments[index].get(), m_model))
+			{
+				for (std::size_t other = 0; other < count; ++other)
+				{
+					if (other == index)
+						continue;
+					const ExpressionInfo* other_info =
+						m_model.Get(expression.arguments[other].get());
+					if (other_info
+					    && (TypeContainsSlice(other_info->type)
+					        || other_info->type.kind == Type::Kind::Array
+					        || other_info->type.kind == Type::Kind::DynamicArray))
+						if (dst_has_slice)
+							RecordViewFlow(
+								dst_root,
+								*expression.arguments[other],
+								expression.arguments[index]->span,
+								false,
+								through_view
+							);
+					if (other_info
+					    && (TypeContainsSliceOrPointer(other_info->type)
+					        || other_info->type.kind == Type::Kind::Array
+					        || other_info->type.kind == Type::Kind::DynamicArray))
+						RecordOriginFlow(dst_root, expression.arguments[other].get());
 				}
 			}
 		}
@@ -10387,10 +11061,108 @@ namespace Rhenium
 				return Origin{OriginKind::Unknown, nullptr, false, false, false, arg_is_slice};
 			return Origin{OriginKind::Local, root, false, false, false, arg_is_slice};
 		};
-		auto is_memory_parameter = [](const ParameterSymbol& parameter)
+		auto is_memory_parameter = [&](const ParameterSymbol& parameter)
 		{
-			return parameter.out || parameter.type.kind == Type::Kind::Slice
-			    || parameter.type.kind == Type::Kind::Pointer;
+			return parameter.out || TypeContainsSliceOrPointer(parameter.type);
+		};
+		auto origin_for_symbol = [&](const void* sym) -> Origin
+		{
+			if (!sym)
+				return Origin{OriginKind::Unknown, nullptr, false, false, false, true};
+			for (const auto& [gname, global]: m_model.globals)
+				if (global.symbol == sym)
+					return Origin{OriginKind::Global, sym, false, false, false, true};
+			if (m_current_function)
+				for (const ParameterSymbol& parameter: m_current_function->parameters)
+					if (parameter.symbol == sym)
+					{
+						const bool borrowed =
+							parameter.out || parameter.type.kind == Type::Kind::Slice
+							|| parameter.type.kind == Type::Kind::Pointer;
+						return Origin{
+							borrowed ? OriginKind::Borrowed : OriginKind::Local,
+							sym,
+							parameter.noalias,
+							parameter.out,
+							false,
+							true
+						};
+					}
+			return Origin{OriginKind::Local, sym, false, false, false, true};
+		};
+		auto collect_arg_origins = [&](const auto&          self,
+		                               const Expr&          arg,
+		                               bool                 is_out_param,
+		                               bool                 param_is_const_view,
+		                               std::vector<Origin>& out) -> void
+		{
+			const ExpressionInfo* info = m_model.Get(&arg);
+			const bool is_view_aggregate =
+				!is_out_param && info
+				&& (info->type.kind == Type::Kind::Struct || info->type.kind == Type::Kind::Union)
+				&& TypeContainsSliceOrPointer(info->type);
+			if (is_view_aggregate)
+			{
+				if (arg.kind == Expr::Kind::CompoundLiteral)
+				{
+					for (const Expr::InitializerItem& item: arg.initializers)
+					{
+						if (!item.value)
+							continue;
+						const ExpressionInfo* vi = m_model.Get(item.value.get());
+						if (vi
+						    && (TypeContainsSliceOrPointer(vi->type)
+						        || vi->type.kind == Type::Kind::Array
+						        || vi->type.kind == Type::Kind::DynamicArray))
+							self(self, *item.value, false, false, out);
+					}
+					return;
+				}
+				if (arg.kind == Expr::Kind::Conditional && arg.second && arg.third)
+				{
+					self(self, *arg.second, false, false, out);
+					self(self, *arg.third, false, false, out);
+					return;
+				}
+				if (arg.kind == Expr::Kind::Call)
+				{
+					const bool is_union_ctor = m_model.resolved_calls.count(&arg) == 0;
+					if (is_union_ctor)
+					{
+						for (const auto& a: arg.arguments)
+						{
+							if (!a)
+								continue;
+							const ExpressionInfo* ai = m_model.Get(a.get());
+							if (ai
+							    && (TypeContainsSliceOrPointer(ai->type)
+							        || ai->type.kind == Type::Kind::Array
+							        || ai->type.kind == Type::Kind::DynamicArray))
+								self(self, *a, false, false, out);
+						}
+						return;
+					}
+					out.push_back(Origin{OriginKind::Unknown, nullptr, false, false, false, true});
+					return;
+				}
+				// Local variable / parameter / member holding a view-bearing struct or union:
+				// expand tracked slice/array origins; if none are known, fall back to Unknown.
+				std::unordered_set<const void*> roots;
+				CollectFrameRoots(&arg, m_model, m_view_param_origins, roots);
+				const void* self_root = RegionRoot(&arg, m_model);
+				bool        added     = false;
+				for (const void* sym: roots)
+				{
+					if (sym == self_root && m_view_param_origins.count(sym) != 0)
+						continue;
+					out.push_back(origin_for_symbol(sym));
+					added = true;
+				}
+				if (!added)
+					out.push_back(Origin{OriginKind::Unknown, nullptr, false, false, false, true});
+				return;
+			}
+			out.push_back(origin_for(arg, is_out_param, param_is_const_view));
 		};
 		auto disjoint = [](const Origin& left, const Origin& right, bool out_required)
 		{
@@ -10432,17 +11204,28 @@ namespace Rhenium
 					        || p.type.kind == Type::Kind::Pointer)
 					    && p.type.is_const;
 				};
-				const Origin left_origin = origin_for(
+				std::vector<Origin> left_origins;
+				std::vector<Origin> right_origins;
+				collect_arg_origins(
+					collect_arg_origins,
 					*call.arguments[left],
 					function.parameters[left].out,
-					is_const_view_param(function.parameters[left])
+					is_const_view_param(function.parameters[left]),
+					left_origins
 				);
-				const Origin right_origin = origin_for(
+				collect_arg_origins(
+					collect_arg_origins,
 					*call.arguments[right],
 					function.parameters[right].out,
-					is_const_view_param(function.parameters[right])
+					is_const_view_param(function.parameters[right]),
+					right_origins
 				);
-				if (disjoint(left_origin, right_origin, out_required))
+				bool all_disjoint = true;
+				for (const Origin& lo: left_origins)
+					for (const Origin& ro: right_origins)
+						if (!disjoint(lo, ro, out_required))
+							all_disjoint = false;
+				if (all_disjoint)
 					continue;
 				AddError(
 					call.span,
@@ -10531,12 +11314,25 @@ namespace Rhenium
 		if (left.type.kind == Type::Kind::UntypedFloat
 		    && right.type.kind == Type::Kind::UntypedFloat)
 		{
-			const Type default_type = Type::Float(64);
-			operands_valid = MakeAssignable(*expression.first, left, default_type, "binary operand")
-			              && operands_valid;
-			operands_valid =
-				MakeAssignable(*expression.second, right, default_type, "binary operand")
-				&& operands_valid;
+			if (floating_expected)
+			{
+				operands_valid =
+					MakeAssignable(*expression.first, left, *floating_expected, "binary operand")
+					&& operands_valid;
+				operands_valid =
+					MakeAssignable(*expression.second, right, *floating_expected, "binary operand")
+					&& operands_valid;
+			}
+			else if (IsComparison(expression.text))
+			{
+				const Type default_type = Type::Float(64);
+				operands_valid =
+					MakeAssignable(*expression.first, left, default_type, "binary operand")
+					&& operands_valid;
+				operands_valid =
+					MakeAssignable(*expression.second, right, default_type, "binary operand")
+					&& operands_valid;
+			}
 		}
 		if (left.type.kind == Type::Kind::Null && right.type.kind == Type::Kind::Pointer)
 			operands_valid = MakeAssignable(*expression.first, left, right.type, "binary operand")
@@ -10837,6 +11633,23 @@ namespace Rhenium
 				}
 				return result;
 			}
+			if (left.type.kind == Type::Kind::UntypedFloat
+			    && right.type.kind == Type::Kind::UntypedFloat)
+			{
+				if (expression.text != "+" && expression.text != "-" && expression.text != "*"
+				    && expression.text != "/")
+				{
+					AddError(
+						expression.span,
+						"operator `" + expression.text
+							+ "` is not supported for floating-point operands"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type = Type::UntypedFloat();
+				return result;
+			}
 			if (left.type.IsVectorMask() || right.type.IsVectorMask())
 			{
 				const bool combined_secret = left.type.is_secret || right.type.is_secret;
@@ -11039,6 +11852,83 @@ namespace Rhenium
 	ExpressionInfo TypeChecker::CheckMember(const Expr& expression, const Type*)
 	{
 		ExpressionInfo result;
+		if (!m_current_import_alias.empty() && expression.first)
+		{
+			auto flatten = [](const auto& self, const Expr* e, std::string& out) -> bool
+			{
+				if (!e)
+					return false;
+				if (e->kind == Expr::Kind::Name)
+				{
+					out = e->text;
+					return true;
+				}
+				if (e->kind == Expr::Kind::Member && e->first && self(self, e->first.get(), out))
+				{
+					out += '.';
+					out += e->text;
+					return true;
+				}
+				return false;
+			};
+			std::string base_chain;
+			if (flatten(flatten, expression.first.get(), base_chain))
+			{
+				if (const auto map_it = m_module_canonical_to_alias.find(base_chain);
+				    map_it != m_module_canonical_to_alias.end())
+				{
+					const std::string full   = map_it->second + "." + expression.text;
+					const auto        global = m_model.globals.find(full);
+					if (global != m_model.globals.end())
+					{
+						m_model.resolved_globals[&expression] = full;
+						result.type                           = global->second.type;
+						result.symbol                         = global->second.symbol;
+						result.is_lvalue                      = true;
+						result.is_mutable                     = false;
+						if (global->second.declaration && global->second.declaration->value)
+						{
+							if (const ExpressionInfo* initializer =
+							        m_model.Get(global->second.declaration->value.get()))
+							{
+								result.interval        = initializer->interval;
+								result.signed_constant = initializer->signed_constant;
+								result.comptime_bool   = initializer->comptime_bool;
+							}
+						}
+						return result;
+					}
+				}
+				const std::size_t last_dot = base_chain.rfind('.');
+				if (last_dot != std::string::npos)
+				{
+					const std::string mod_part = base_chain.substr(0, last_dot);
+					const std::string ty_part  = base_chain.substr(last_dot + 1);
+					if (const auto map_it = m_module_canonical_to_alias.find(mod_part);
+					    map_it != m_module_canonical_to_alias.end())
+					{
+						const std::string owner = map_it->second + "." + ty_part;
+						if (const auto en = m_model.enums.find(owner); en != m_model.enums.end())
+						{
+							const auto item = en->second.cases.find(expression.text);
+							if (item != en->second.cases.end())
+							{
+								result.type = en->second.type;
+								const bool signed_enum =
+									en->second.type.element && en->second.type.element->is_signed;
+								if (signed_enum && static_cast<std::int64_t>(item->second) < 0)
+									result.signed_constant = SignedConstant::Exact(
+										static_cast<std::int64_t>(item->second)
+									);
+								else
+									result.interval = Interval::Exact(item->second);
+								return result;
+							}
+						}
+					}
+				}
+			}
+		}
 		if (expression.first && expression.first->kind == Expr::Kind::Member
 		    && expression.first->first && expression.first->first->kind == Expr::Kind::Name
 		    && m_model.import_aliases.count(expression.first->first->text) != 0
@@ -11060,8 +11950,15 @@ namespace Rhenium
 				}
 				else
 				{
-					result.type     = enumeration->second.type;
-					result.interval = Interval::Exact(item->second);
+					result.type = enumeration->second.type;
+					const bool signed_enum =
+						enumeration->second.type.element
+						&& enumeration->second.type.element->is_signed;
+					if (signed_enum && static_cast<std::int64_t>(item->second) < 0)
+						result.signed_constant =
+							SignedConstant::Exact(static_cast<std::int64_t>(item->second));
+					else
+						result.interval = Interval::Exact(item->second);
 				}
 				return result;
 			}
@@ -11141,7 +12038,7 @@ namespace Rhenium
 			auto enumeration = m_model.enums.end();
 			if (!m_current_import_alias.empty())
 				enumeration = m_model.enums.find(m_current_import_alias + "." + owner);
-			if (enumeration == m_model.enums.end())
+			else
 				enumeration = m_model.enums.find(owner);
 			if (enumeration != m_model.enums.end())
 			{
@@ -11156,15 +12053,22 @@ namespace Rhenium
 				}
 				else
 				{
-					result.type     = enumeration->second.type;
-					result.interval = Interval::Exact(item->second);
+					result.type = enumeration->second.type;
+					const bool signed_enum =
+						enumeration->second.type.element
+						&& enumeration->second.type.element->is_signed;
+					if (signed_enum && static_cast<std::int64_t>(item->second) < 0)
+						result.signed_constant =
+							SignedConstant::Exact(static_cast<std::int64_t>(item->second));
+					else
+						result.interval = Interval::Exact(item->second);
 				}
 				return result;
 			}
 			auto tagged = m_model.unions.end();
 			if (!m_current_import_alias.empty())
 				tagged = m_model.unions.find(m_current_import_alias + "." + owner);
-			if (tagged == m_model.unions.end())
+			else
 				tagged = m_model.unions.find(owner);
 			if (tagged != m_model.unions.end())
 			{
@@ -12157,6 +13061,7 @@ namespace Rhenium
 		}
 		if (value.type.kind == Type::Kind::UntypedFloat && target.IsConcreteFloat())
 		{
+			SpecializeIdealFloat(expression, target);
 			value.type                       = target;
 			m_model.expressions[&expression] = value;
 			return true;
@@ -12169,8 +13074,15 @@ namespace Rhenium
 				const auto item = enumeration->second.cases.find(expression.text);
 				if (item != enumeration->second.cases.end())
 				{
-					value.type                       = target;
-					value.interval                   = Interval::Exact(item->second);
+					value.type = target;
+					const bool signed_enum =
+						enumeration->second.type.element
+						&& enumeration->second.type.element->is_signed;
+					if (signed_enum && static_cast<std::int64_t>(item->second) < 0)
+						value.signed_constant =
+							SignedConstant::Exact(static_cast<std::int64_t>(item->second));
+					else
+						value.interval = Interval::Exact(item->second);
 					m_model.expressions[&expression] = value;
 					return true;
 				}
@@ -12183,6 +13095,26 @@ namespace Rhenium
 				+ "; Rhenium does not perform numeric promotions or implicit width conversions"
 		);
 		return false;
+	}
+
+	void TypeChecker::SpecializeIdealFloat(const Expr& expression, const Type& target)
+	{
+		if (auto* info = m_model.Get(&expression);
+		    info && info->type.kind == Type::Kind::UntypedFloat)
+			info->type = target;
+		if (expression.kind == Expr::Kind::Unary && expression.first)
+			SpecializeIdealFloat(*expression.first, target);
+		else if (expression.kind == Expr::Kind::Binary && expression.first && expression.second)
+		{
+			SpecializeIdealFloat(*expression.first, target);
+			SpecializeIdealFloat(*expression.second, target);
+		}
+		else if (expression.kind == Expr::Kind::Conditional && expression.second
+		         && expression.third)
+		{
+			SpecializeIdealFloat(*expression.second, target);
+			SpecializeIdealFloat(*expression.third, target);
+		}
 	}
 
 	void TypeChecker::AnalyzeTerminationCycles(const Module& module)
@@ -12250,6 +13182,11 @@ namespace Rhenium
 			decls[fn.name] = &fn;
 			std::vector<std::string>        callees;
 			std::unordered_set<std::string> seen;
+			for (const auto& c: fn.contracts)
+				collect_expr(collect_expr, c.get(), callees, seen);
+			for (const auto& e: fn.ensures)
+				collect_expr(collect_expr, e.get(), callees, seen);
+			collect_expr(collect_expr, fn.decreases.get(), callees, seen);
 			collect_stmt(collect_stmt, fn.body.get(), callees, seen);
 			graph[fn.name] = std::move(callees);
 		}

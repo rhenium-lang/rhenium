@@ -15,9 +15,11 @@ namespace Rhenium
 {
 	struct CachedVcEntry
 	{
-		SmtVerdict               verdict = SmtVerdict::Unknown;
+		SmtVerdict                             verdict = SmtVerdict::Unknown;
 		// Counterexample values in canonical variable order (v0, v1, ...), populated for Sat.
-		std::vector<std::string> canonical_values;
+		std::vector<std::string>               canonical_values;
+		// Replayable elementary Farkas proof certificate when available for Unsat.
+		std::optional<KernelFarkasCertificate> proof;
 	};
 
 	// Thread-safe persistent content-addressed proof cache keyed by

@@ -416,4 +416,76 @@ entry:
 			EXPECT_FALSE(ValidateLLVMTranslation(mem_ir, mem_ir, strict).ok);
 		}
 	}
+
+	TEST(RheniumTranslationValidator, Pass11ChecksI1SignedSelectPoisonDbgRecordsAndAbiExtAttrs)
+	{
+		// 1. i1 signed icmp (`slt i1 true, false` is true because i1 true == -1).
+		{
+			const std::string src = R"ir(
+define zeroext i1 @cmp_i1(i1 zeroext %a) {
+entry:
+  %r = icmp slt i1 %a, false
+  ret i1 %r
+}
+)ir";
+			const std::string bad_tgt = R"ir(
+define zeroext i1 @cmp_i1(i1 zeroext %a) {
+entry:
+  ret i1 false
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(src, src).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad_tgt).ok);
+		}
+
+		// 2. Selecting a poison arm is rejected even when the other arm is defined.
+		{
+			const std::string src = R"ir(
+define i32 @sel_ok(i1 %c, i32 %x) {
+entry:
+  ret i32 %x
+}
+)ir";
+			const std::string bad_tgt = R"ir(
+define i32 @sel_ok(i1 %c, i32 %x) {
+entry:
+  %p = add nsw i32 2147483647, 1
+  %r = select i1 %c, i32 %p, i32 %x
+  ret i32 %r
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad_tgt).ok);
+		}
+
+		// 3. `#dbg_value` records are ignored without breaking parsing or verification.
+		{
+			const std::string src = R"ir(
+define i32 @with_dbg(i32 %x) {
+entry:
+    #dbg_value(i32 %x, !1, !DIExpression(), !2)
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(src, src).ok);
+		}
+
+		// 4. Exported `zeroext` vs `signext` ABI attribute mismatch is rejected.
+		{
+			const std::string u8_ir = R"ir(
+define zeroext i8 @id(i8 zeroext %x) {
+entry:
+  ret i8 %x
+}
+)ir";
+			const std::string i8_ir = R"ir(
+define signext i8 @id(i8 signext %x) {
+entry:
+  ret i8 %x
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(u8_ir, u8_ir).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(u8_ir, i8_ir).ok);
+		}
+	}
 }  // namespace

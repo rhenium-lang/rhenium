@@ -279,5 +279,5 @@ languages in the test suite.
 - [Formatter](docs/formatter.md)
 - [Language server](docs/lsp.md)
 - [Agent verification skill](SKILL.md)
-- [VS Code extension](../../tools/vscode-rhenium/README.md)
+- [VS Code extension](tools/vscode-rhenium/README.md)
 - [Build targets and validation](docs/tooling.md)

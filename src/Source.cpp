@@ -322,26 +322,72 @@ namespace Rhenium
 	{
 		void AppendJsonString(std::ostringstream& out, std::string_view text)
 		{
+			static constexpr char hex[] = "0123456789abcdef";
 			out << '"';
-			for (const unsigned char ch: text)
+			for (std::size_t i = 0; i < text.size();)
 			{
+				const unsigned char ch = static_cast<unsigned char>(text[i]);
 				switch (ch)
 				{
-					case '"': out << "\\\""; break;
-					case '\\': out << "\\\\"; break;
-					case '\b': out << "\\b"; break;
-					case '\f': out << "\\f"; break;
-					case '\n': out << "\\n"; break;
-					case '\r': out << "\\r"; break;
-					case '\t': out << "\\t"; break;
+					case '"': out << "\\\""; ++i; break;
+					case '\\': out << "\\\\"; ++i; break;
+					case '\b': out << "\\b"; ++i; break;
+					case '\f': out << "\\f"; ++i; break;
+					case '\n': out << "\\n"; ++i; break;
+					case '\r': out << "\\r"; ++i; break;
+					case '\t': out << "\\t"; ++i; break;
 					default:
-						if (ch < 0x20)
+						if (ch < 0x20u)
 						{
-							static constexpr char hex[] = "0123456789abcdef";
-							out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0f];
+							out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0fu];
+							++i;
+						}
+						else if (ch < 0x80u)
+						{
+							out << static_cast<char>(ch);
+							++i;
 						}
 						else
-							out << static_cast<char>(ch);
+						{
+							std::size_t len = 0;
+							if ((ch & 0xE0u) == 0xC0u && ch >= 0xC2u)
+								len = 2;
+							else if ((ch & 0xF0u) == 0xE0u)
+								len = 3;
+							else if ((ch & 0xF8u) == 0xF0u && ch <= 0xF4u)
+								len = 4;
+							bool ok = len >= 2 && i + len <= text.size();
+							if (ok)
+							{
+								for (std::size_t k = 1; k < len; ++k)
+									if ((static_cast<unsigned char>(text[i + k]) & 0xC0u) != 0x80u)
+										ok = false;
+								if (ok && len == 3)
+								{
+									const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+									if ((ch == 0xE0u && c1 < 0xA0u)
+									    || (ch == 0xEDu && c1 >= 0xA0u))
+										ok = false;
+								}
+								else if (ok && len == 4)
+								{
+									const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+									if ((ch == 0xF0u && c1 < 0x90u)
+									    || (ch == 0xF4u && c1 >= 0x90u))
+										ok = false;
+								}
+							}
+							if (ok)
+							{
+								out.write(text.data() + i, static_cast<std::streamsize>(len));
+								i += len;
+							}
+							else
+							{
+								out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0fu];
+								++i;
+							}
+						}
 						break;
 				}
 			}

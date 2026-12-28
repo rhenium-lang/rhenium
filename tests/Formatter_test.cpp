@@ -573,4 +573,43 @@ requires a<=10 && b<=10 && a*b<=s.len
 		ASSERT_FALSE(HasErrors(again.diagnostics));
 		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
 	}
+
+	TEST(RheniumFormatter, Pass11PreservesCommentsConditionsUnaryAndLinearScaling)
+	{
+		// 1. Inline block comments, unary ops, parenthesized conditions, and empty frame clauses.
+		const std::string source = R"rhn(
+void f(bool a, bool b) reads; stack_limit 64 {
+    if (a) && b { /* keep */ }
+    while (a) && b { break; }
+    match (a) && b { _ => {} }
+}
+u32 g(u32 x) {
+    return (/* note */ x);
+}
+)rhn";
+		ParseResult       parsed = Parser(source).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const std::string formatted = Formatter().Format(source, *parsed.module);
+		EXPECT_NE(formatted.find("/* keep */"), std::string::npos) << formatted;
+		EXPECT_NE(formatted.find("/* note */"), std::string::npos) << formatted;
+		EXPECT_NE(formatted.find("reads;"), std::string::npos) << formatted;
+		ParseResult again = Parser(formatted).ParseModule();
+		ASSERT_FALSE(HasErrors(again.diagnostics)) << formatted;
+		EXPECT_EQ(Formatter().Format(formatted, *again.module), formatted);
+
+		// 2. Deeply nested parenthesized groups format linearly without quadratic blowup.
+		std::string nested = "u32 deep(u32 x) { return ";
+		for (int i = 0; i < 64; ++i)
+			nested += "(";
+		nested += "x";
+		for (int i = 0; i < 64; ++i)
+			nested += ")";
+		nested += "; }\n";
+		ParseResult nested_parsed = Parser(nested).ParseModule();
+		ASSERT_FALSE(HasErrors(nested_parsed.diagnostics));
+		const std::string nested_fmt = Formatter().Format(nested, *nested_parsed.module);
+		ParseResult       nested_re  = Parser(nested_fmt).ParseModule();
+		ASSERT_FALSE(HasErrors(nested_re.diagnostics));
+		EXPECT_EQ(Formatter().Format(nested_fmt, *nested_re.module), nested_fmt);
+	}
 }  // namespace

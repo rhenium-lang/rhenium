@@ -1131,19 +1131,87 @@ namespace Rhenium
 				}
 			}
 
-			std::unordered_set<ObligationKey, ObligationKeyHash> verified_keys;
-			std::unordered_set<ObligationKey, ObligationKeyHash> seen_keys;
-			verified_keys.reserve(certificate.obligations.size());
-			seen_keys.reserve(certificate.obligations.size());
+			std::unordered_map<ObligationKey, std::uint32_t, ObligationKeyHash> verified_counts;
+			std::unordered_map<ObligationKey, std::uint32_t, ObligationKeyHash> seen_counts;
+			verified_counts.reserve(certificate.obligations.size());
+			seen_counts.reserve(certificate.obligations.size());
+
+			auto allows_multiple_obligations = [](VerificationObligationKind kind)
+			{
+				return kind == VerificationObligationKind::RequiresClause
+				    || kind == VerificationObligationKind::EnsuresClause
+				    || kind == VerificationObligationKind::StructInvariant
+				    || kind == VerificationObligationKind::RefinementHolds
+				    || kind == VerificationObligationKind::PossibleCondition
+				    || kind == VerificationObligationKind::NonredundantRequires;
+			};
 
 			for (const ObligationCertificate& ob: certificate.obligations)
 			{
 				++res.total_obligations;
 				std::string err;
 				bool        ok = false;
+
+				const VerificationFunction*    ir_fn   = nullptr;
+				const VerificationInstruction* ir_inst = nullptr;
+				bool                           ir_valid = true;
+				if (module)
+				{
+					if (ob.function_id.IsValid())
+					{
+						if (ob.function_id.value >= module->functions.size())
+						{
+							err      = "certificate references out-of-range function id";
+							ir_valid = false;
+						}
+						else
+						{
+							ir_fn = &module->functions[ob.function_id.value];
+							if (ob.block_id.IsValid() && ob.block_id.value >= ir_fn->blocks.size())
+							{
+								err      = "certificate references out-of-range block id";
+								ir_valid = false;
+							}
+							if (ir_valid && ob.instruction_id.IsValid())
+							{
+								if (ob.instruction_id.value >= ir_fn->instructions.size())
+								{
+									err      = "certificate references out-of-range instruction id";
+									ir_valid = false;
+								}
+								else
+									ir_inst = &ir_fn->instructions[ob.instruction_id.value];
+							}
+						}
+					}
+					if (ir_valid && ob.function_id.IsValid() && ob.instruction_id.IsValid()
+					    && !allows_multiple_obligations(ob.kind))
+					{
+						const ObligationKey dup_key{
+							ob.function_id.value,
+							ob.instruction_id.value,
+							static_cast<std::uint8_t>(ob.kind),
+						};
+						if (seen_counts.count(dup_key) != 0)
+						{
+							err      = "duplicate certificate entry for single-obligation instruction";
+							ir_valid = false;
+						}
+					}
+				}
+
+				if (ir_valid)
 				switch (ob.witness.kind)
 				{
 					case ProofWitnessKind::ConstantEval:
+						if (ob.kind != VerificationObligationKind::RequiresClause
+						    && ob.kind != VerificationObligationKind::ConversionProducesValidEnum
+						    && ob.kind != VerificationObligationKind::NonredundantRequires
+						    && ob.kind != VerificationObligationKind::PossibleCondition)
+						{
+							err = "constant witness is not admissible for this safety obligation";
+							break;
+						}
 						ok = ob.witness.constant_holds;
 						if (!ok)
 							err = "constant witness evaluates to false";
@@ -1154,21 +1222,42 @@ namespace Rhenium
 						}
 						break;
 					case ProofWitnessKind::IntervalArithmetic:
-						if (module && ob.function_id.IsValid()
-						    && ob.function_id.value < module->functions.size()
-						    && ob.instruction_id.IsValid()
-						    && ob.instruction_id.value
-						           < module->functions[ob.function_id.value].instructions.size())
+						if (module && ir_fn && ir_inst)
 						{
-							const VerificationInstruction& inst =
-								module->functions[ob.function_id.value]
-									.instructions[ob.instruction_id.value];
+							const VerificationInstruction& inst = *ir_inst;
 							if (ob.kind == VerificationObligationKind::ArithmeticFits
 							    && ob.witness.operation != inst.operation)
 							{
 								err = "interval witness operation does not match VerificationIR "
 								      "instruction";
 								break;
+							}
+							if (ob.kind == VerificationObligationKind::ShiftCountInRange)
+							{
+								const VerificationType* lhs_ty = nullptr;
+								if (inst.operand_count >= 1 && inst.first_operand < ir_fn->operands.size())
+								{
+									const ValueId lv = ir_fn->operands[inst.first_operand];
+									if (lv.IsValid() && lv.value < ir_fn->values.size())
+									{
+										const VerificationTypeId ltid = ir_fn->values[lv.value].type;
+										if (ltid.IsValid() && ltid.value < module->types.size())
+										{
+											lhs_ty = &module->types[ltid.value];
+											if (lhs_ty->kind == VerificationTypeKind::Vector
+											    && lhs_ty->element.IsValid()
+											    && lhs_ty->element.value < module->types.size())
+												lhs_ty = &module->types[lhs_ty->element.value];
+										}
+									}
+								}
+								if (lhs_ty && lhs_ty->bit_width > 0
+								    && ob.witness.target_bit_width != lhs_ty->bit_width)
+								{
+									err = "shift-count witness bit width does not match "
+									      "VerificationIR left operand";
+									break;
+								}
 							}
 							if ((ob.kind == VerificationObligationKind::ArithmeticFits
 							     || ob.kind == VerificationObligationKind::SignedDivisionFits
@@ -1212,7 +1301,57 @@ namespace Rhenium
 						if (ob.kind != VerificationObligationKind::FloatToIntFits)
 							err = "float interval witness attached to non-float obligation";
 						else
-							ok = VerifyFloatIntervalWitness(ob.witness, err);
+						{
+							bool ty_ok = true;
+							if (module && ir_fn && ir_inst)
+							{
+								if (ir_inst->type.IsValid()
+								    && ir_inst->type.value < module->types.size())
+								{
+									const VerificationType& dt = module->types[ir_inst->type.value];
+									const VerificationType* check_ty = &dt;
+									if (dt.kind == VerificationTypeKind::Vector
+									    && dt.element.IsValid()
+									    && dt.element.value < module->types.size())
+										check_ty = &module->types[dt.element.value];
+									if (check_ty->kind == VerificationTypeKind::Integer
+									    && (ob.witness.target_bit_width != check_ty->bit_width
+									        || ob.witness.target_is_signed != check_ty->is_signed))
+									{
+										err   = "float interval witness destination integer type "
+										        "does not match VerificationIR instruction";
+										ty_ok = false;
+									}
+								}
+								if (ty_ok && ir_inst->operand_count >= 1
+								    && ir_inst->first_operand < ir_fn->operands.size())
+								{
+									const ValueId sv = ir_fn->operands[ir_inst->first_operand];
+									if (sv.IsValid() && sv.value < ir_fn->values.size())
+									{
+										const VerificationTypeId stid = ir_fn->values[sv.value].type;
+										if (stid.IsValid() && stid.value < module->types.size())
+										{
+											const VerificationType* st = &module->types[stid.value];
+											if (st->kind == VerificationTypeKind::Vector
+											    && st->element.IsValid()
+											    && st->element.value < module->types.size())
+												st = &module->types[st->element.value];
+											if (st->kind == VerificationTypeKind::Float
+											    && st->bit_width > 0
+											    && ob.witness.float_bit_width != st->bit_width)
+											{
+												err   = "float interval witness source precision "
+												        "does not match VerificationIR operand";
+												ty_ok = false;
+											}
+										}
+									}
+								}
+							}
+							if (ty_ok)
+								ok = VerifyFloatIntervalWitness(ob.witness, err);
+						}
 						if (ok)
 						{
 							++res.float_verified;
@@ -1231,6 +1370,7 @@ namespace Rhenium
 						}
 						break;
 					case ProofWitnessKind::DomainStep:
+						++res.domain_step_present;
 						if (ob.witness.rule_name.empty())
 							err = "domain-step witness missing rule identifier";
 						else if (options.strict_kernel)
@@ -1245,16 +1385,15 @@ namespace Rhenium
 				}
 				if (ob.function_id.IsValid() && ob.instruction_id.IsValid())
 				{
-					seen_keys.insert(
-						ObligationKey{
-							ob.function_id.value,
-							ob.instruction_id.value,
-							static_cast<std::uint8_t>(ob.kind),
-						}
-					);
+					++seen_counts[ObligationKey{
+						ob.function_id.value,
+						ob.instruction_id.value,
+						static_cast<std::uint8_t>(ob.kind),
+					}];
 				}
 				if (!ok)
 				{
+					++res.rejected_obligations;
 					add_error(
 						ob.span,
 						std::string("proof kernel rejected `")
@@ -1264,13 +1403,11 @@ namespace Rhenium
 				}
 				else if (ob.function_id.IsValid() && ob.instruction_id.IsValid())
 				{
-					verified_keys.insert(
-						ObligationKey{
-							ob.function_id.value,
-							ob.instruction_id.value,
-							static_cast<std::uint8_t>(ob.kind),
-						}
-					);
+					++verified_counts[ObligationKey{
+						ob.function_id.value,
+						ob.instruction_id.value,
+						static_cast<std::uint8_t>(ob.kind),
+					}];
 				}
 			}
 
@@ -1281,10 +1418,13 @@ namespace Rhenium
 				auto require_covered = [&](const VerificationFunction&      fn,
 				                           std::uint32_t                    inst_idx,
 				                           const VerificationInstruction&   inst,
-				                           VerificationObligationKind       kind)
+				                           VerificationObligationKind       kind,
+				                           std::uint32_t                    min_count = 1u)
 				{
 					const ObligationKey key{fn.id.value, inst_idx, static_cast<std::uint8_t>(kind)};
-					if (verified_keys.count(key) == 0 && seen_keys.count(key) == 0)
+					const auto          sit = seen_counts.find(key);
+					const std::uint32_t have = sit != seen_counts.end() ? sit->second : 0u;
+					if (have < min_count)
 					{
 						SourceSpan span;
 						if (inst.origin.IsValid() && inst.origin.value < module->origins.size())
@@ -1293,7 +1433,10 @@ namespace Rhenium
 							span,
 							std::string("proof kernel detected missing certificate for `")
 								+ VerificationObligationKindName(kind) + "`",
-							"prover omitted an obligation required by VerificationIR"
+							min_count > 1
+								? "expected " + std::to_string(min_count) + " clause certificates, "
+								  "found " + std::to_string(have)
+								: "prover omitted an obligation required by VerificationIR"
 						);
 					}
 				};
@@ -1347,6 +1490,16 @@ namespace Rhenium
 										inst,
 										VerificationObligationKind::ShiftCountInRange
 									);
+									break;
+								case VerificationOperation::RotateLeft:
+								case VerificationOperation::RotateRight:
+									if (!inst.in_wrapping)
+										require_covered(
+											fn,
+											iid.value,
+											inst,
+											VerificationObligationKind::ShiftCountInRange
+										);
 									break;
 								case VerificationOperation::Divide:
 									require_covered(
@@ -1551,20 +1704,24 @@ namespace Rhenium
 									{
 										const VerificationFunction& callee =
 											module->functions[inst.callee.value];
-										bool has_assume = false;
-										for (const VerificationInstruction& ci: callee.instructions)
-											if (ci.operation == VerificationOperation::Assume)
-											{
-												has_assume = true;
-												break;
-											}
-										if (has_assume && callee.entry.IsValid()
+										std::uint32_t assume_count = 0;
+										if (callee.entry.IsValid()
 										    && callee.entry.value < callee.blocks.size())
+										{
+											// Count all entry-block (and contract-prelude) Assume
+											// clauses matching CheckCallContracts.
+											for (const VerificationInstruction& ci:
+											     callee.instructions)
+												if (ci.operation == VerificationOperation::Assume)
+													++assume_count;
+										}
+										if (assume_count > 0)
 											require_covered(
 												fn,
 												iid.value,
 												inst,
-												VerificationObligationKind::RequiresClause
+												VerificationObligationKind::RequiresClause,
+												assume_count
 											);
 									}
 									break;
@@ -2255,7 +2412,14 @@ namespace Rhenium
 		    << ", float=" << result.float_verified
 		    << ", enum=" << result.enum_verified
 		    << ", const=" << result.constant_verified
-		    << "], domain_step=" << result.domain_step_accepted << ")\n";
+		    << "], domain_step=" << result.domain_step_accepted
+		    << (result.domain_step_present != result.domain_step_accepted
+		            ? ("/" + std::to_string(result.domain_step_present))
+		            : std::string())
+		    << (result.rejected_obligations > 0
+		            ? (", rejected=" + std::to_string(result.rejected_obligations))
+		            : std::string())
+		    << ")\n";
 		return out.str();
 	}
 }  // namespace Rhenium

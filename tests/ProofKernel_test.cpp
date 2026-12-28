@@ -613,4 +613,126 @@ u32 lane_val(u32x4 v, usize i) requires i < 4 {
 				EXPECT_EQ(d.message.find("missing certificate"), std::string::npos) << d.message;
 		}
 	}
+
+	TEST(RheniumProofKernel, Pass11DeepHashCacheRebindOmissionAndTamperRejection)
+	{
+		auto build_ir = [](const std::string& src) -> VerificationModule
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			EXPECT_FALSE(HasErrors(built.diagnostics));
+			return std::move(built.module);
+		};
+
+		// C1: Deep expression trees (>23 levels) must not hash-collide.
+		{
+			std::string zeros;
+			for (int i = 0; i < 24; ++i)
+				zeros += " + 0";
+			const VerificationModule m7 = build_ir(
+				"u8 g() ensures result <= 7" + zeros + " { return 7; }\n"
+				"u8 f() { return g() + 248; }\n"
+			);
+			const VerificationModule m8 = build_ir(
+				"u8 g() ensures result <= 8" + zeros + " { return 8; }\n"
+				"u8 f() { return g() + 248; }\n"
+			);
+			EXPECT_NE(ComputeVerificationIRHash(m7), ComputeVerificationIRHash(m8));
+			FunctionProofCache fn_cache;
+			ProofOptions       opts;
+			opts.function_cache = &fn_cache;
+			EXPECT_TRUE(ProveVerificationIR(m7, opts).complete);
+			EXPECT_FALSE(ProveVerificationIR(m8, opts).complete);
+		}
+
+		// C3: FunctionProofCache must rebind function_id when preceding functions shift indices.
+		{
+			const VerificationModule m_first  = build_ir("u8 f(u8 x) requires x < 128 { return x + 1; }\n");
+			const VerificationModule m_second = build_ir(
+				"u8 g() { return 0; }\n"
+				"u8 f(u8 x) requires x < 128 { return x + 1; }\n"
+			);
+			FunctionProofCache fn_cache;
+			ProofOptions       opts;
+			opts.function_cache = &fn_cache;
+			const VerificationProofResult r1 = ProveVerificationIR(m_first, opts);
+			ASSERT_TRUE(r1.complete);
+			ASSERT_TRUE(r1.kernel_result.ok);
+			const VerificationProofResult r2 = ProveVerificationIR(m_second, opts);
+			EXPECT_TRUE(r2.complete);
+			EXPECT_TRUE(r2.kernel_result.ok);
+			EXPECT_GE(r2.statistics.functions_cached, 1u);
+		}
+
+		// K1-K4: Omitting any required safety obligation or tampering witnesses/blocks fails kernel.
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+u8 g(u8 x) requires x > 0 requires x < 8 ensures result < 8 { return x; }
+u8 f(u8 x) requires x < 15 ensures result <= 16 {
+    assert x < 20;
+    u8 y = g(4);
+    u8 z = u8(floor(127.5float32));
+    u8 s = y >> 3u8;
+    _ = z;
+    _ = s;
+    return x + 2;
+}
+)rhn");
+			ProofOptions opts;
+			opts.strict_kernel = true;
+			const VerificationProofResult pr = ProveVerificationIR(mod, opts);
+			ASSERT_TRUE(pr.complete);
+			ASSERT_TRUE(pr.kernel_result.ok);
+			ASSERT_FALSE(pr.certificate.obligations.empty());
+
+			KernelVerifyOptions kopts;
+			kopts.check_ir_coverage = true;
+			kopts.strict_kernel     = true;
+			ASSERT_TRUE(VerifyProofCertificate(mod, pr.certificate, kopts).ok);
+
+			int forged_checked = 0;
+			int dup_checked    = 0;
+			for (std::size_t i = 0; i < pr.certificate.obligations.size(); ++i)
+			{
+				const auto kind = pr.certificate.obligations[i].kind;
+				if (kind == VerificationObligationKind::NonredundantRequires)
+					continue;
+				ProofCertificate omitted = pr.certificate;
+				omitted.obligations.erase(
+					omitted.obligations.begin() + static_cast<std::ptrdiff_t>(i)
+				);
+				EXPECT_FALSE(VerifyProofCertificate(mod, omitted, kopts).ok)
+					<< "omitted entry " << i << " was accepted";
+
+				if (kind != VerificationObligationKind::RequiresClause
+				    && pr.certificate.obligations[i].witness.kind != ProofWitnessKind::ConstantEval)
+				{
+					ProofCertificate forged                      = pr.certificate;
+					forged.obligations[i].witness                = ProofWitness{};
+					forged.obligations[i].witness.kind           = ProofWitnessKind::ConstantEval;
+					forged.obligations[i].witness.constant_holds = true;
+					EXPECT_FALSE(VerifyProofCertificate(mod, forged, kopts).ok)
+						<< "forged ConstantEval at " << i << " was accepted";
+					++forged_checked;
+				}
+				if (kind == VerificationObligationKind::ArithmeticFits)
+				{
+					ProofCertificate dup = pr.certificate;
+					dup.obligations.push_back(pr.certificate.obligations[i]);
+					EXPECT_FALSE(VerifyProofCertificate(mod, dup, kopts).ok)
+						<< "duplicate ArithmeticFits at " << i << " was accepted";
+					++dup_checked;
+				}
+			}
+			EXPECT_GE(forged_checked, 4);
+			EXPECT_GE(dup_checked, 1);
+
+			ProofCertificate bad_blk = pr.certificate;
+			bad_blk.obligations[0].block_id.value += 1000;
+			EXPECT_FALSE(VerifyProofCertificate(mod, bad_blk, kopts).ok);
+		}
+	}
 }  // namespace

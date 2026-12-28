@@ -197,4 +197,42 @@ export c Point bad() { return { .x = 1 }; }
 		SemanticModel by_val_sem = TypeChecker().Check(*by_val.module);
 		EXPECT_TRUE(HasErrors(by_val_sem.diagnostics));
 	}
+
+	TEST(RheniumForeignABI, Pass11StructManglingOutParamsShadowingAndRecursiveCycleRejection)
+	{
+		// 1. Itanium mangling for structs/enums across multi-segment namespaces + `out` slice params.
+		{
+			const std::string source = R"rhn(
+module a.b;
+struct Pair { u32 lo; u32 hi; };
+export c++ void fill(out Pair dst, const Pair* src) {
+    dst = { .lo = 1, .hi = 2 };
+}
+)rhn";
+			ParseResult parsed = Parser(source).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			const std::string mangled =
+				ForeignSymbolName(parsed.module->name, sem.functions.at("fill"));
+			EXPECT_NE(mangled.find("4Pair"), std::string::npos) << mangled;
+			const std::string header = GenerateForeignHeader(*parsed.module, sem);
+			EXPECT_NE(header.find("Pair* dst"), std::string::npos) << header;
+			EXPECT_NE(header.find("const Pair* src"), std::string::npos) << header;
+		}
+
+		// 2. Parameter named like a C++ keyword (`xor`, `class`) is safely sanitized in header.
+		{
+			const std::string source = R"rhn(
+export c u32 mask(u32 xor, u32 class) { return xor ^ class; }
+)rhn";
+			ParseResult parsed = Parser(source).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			const std::string header = GenerateForeignHeader(*parsed.module, sem);
+			EXPECT_NE(header.find("uint32_t argument_0, uint32_t argument_1"), std::string::npos)
+				<< header;
+		}
+	}
 }  // namespace

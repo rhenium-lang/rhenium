@@ -202,6 +202,8 @@ namespace Rhenium
 		std::size_t             float_verified       = 0;
 		std::size_t             enum_verified        = 0;
 		std::size_t             domain_step_accepted = 0;
+		std::size_t             domain_step_present  = 0;
+		std::size_t             rejected_obligations = 0;
 		std::vector<Diagnostic> diagnostics;
 	};
 

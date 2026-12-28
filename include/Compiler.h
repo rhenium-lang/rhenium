@@ -50,6 +50,10 @@ namespace Rhenium
 		std::string                                llvm_ir;
 		std::string                                foreign_header;
 		std::vector<Diagnostic>                    diagnostics;
+		std::string                                diagnostic_file;
+		std::string                                diagnostic_source;
+		std::vector<std::string>                   resolved_link_objects;
+		std::vector<std::string>                   resolved_link_libraries;
 		std::uint64_t                              interface_hash        = 0;
 		bool                                       object_emitted        = false;
 		bool                                       header_emitted        = false;

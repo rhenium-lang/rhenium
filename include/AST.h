@@ -88,6 +88,7 @@ namespace Rhenium
 
 		Kind                               kind = Kind::Integer;
 		SourceSpan                         span;
+		SourceSpan                         name_span;
 		std::string                        text;
 		std::uint64_t                      integer_value         = 0;
 		std::uint32_t                      integer_suffix_offset = 0;

@@ -374,6 +374,23 @@ namespace Rhenium
 			bool          through_view = false;
 		};
 
+		struct OriginEdge
+		{
+			const void*   dst   = nullptr;
+			const void*   src   = nullptr;
+			std::uint32_t order = 0;
+		};
+
+		struct FrameAccess
+		{
+			std::vector<const void*> direct_roots;
+			std::uint32_t            order            = 0;
+			SourceSpan               span;
+			bool                     is_write         = false;
+			bool                     requires_out_or_view = false;
+			bool                     through_view     = false;
+		};
+
 		enum class LinearState : std::uint8_t
 		{
 			Live,
@@ -480,7 +497,17 @@ namespace Rhenium
 			bool              is_return,
 			bool              through_view = false
 		);
+		void           RecordOriginFlow(const void* dst_root, const Expr* source_expr);
+		void           RecordFrameAccess(
+			const Expr*       target_expr,
+			const SourceSpan& span,
+			bool              is_write,
+			bool              requires_out_or_view = false,
+			bool              through_view         = false
+		);
 		void           ValidateLifetimes();
+		void           ValidateFrames();
+		void           SpecializeIdealFloat(const Expr& expression, const Type& target);
 		struct ConstantRange
 		{
 			std::uint64_t lower          = 0;
@@ -531,9 +558,19 @@ namespace Rhenium
 		CheckOptions                                           m_check_options;
 		std::vector<std::unordered_map<std::string, Variable>> m_scopes;
 		std::unordered_map<const void*, std::uint32_t>         m_var_decl_scope;
+		std::unordered_map<const void*, std::uint32_t>         m_var_decl_order;
+		std::unordered_set<const void*>                        m_local_arrays;
 		std::unordered_map<const void*, std::uint32_t>         m_var_lifetime;
 		std::unordered_map<const void*, std::uint32_t>         m_var_min_pointee_scope;
 		std::vector<LifetimeEdge>                              m_lifetime_edges;
+		std::vector<OriginEdge>                                m_origin_edges;
+		std::vector<FrameAccess>                               m_frame_accesses;
+		std::unordered_map<const Stmt*, std::uint32_t>         m_label_order;
+		std::vector<std::pair<const Stmt*, std::uint32_t>>     m_goto_orders;
+		std::vector<std::pair<std::uint32_t, std::uint32_t>>   m_backedge_ranges;
+		std::vector<std::pair<std::uint32_t, std::uint32_t>>   m_backward_goto_ranges;
+		std::uint32_t                                          m_stmt_order = 0;
+		std::unordered_map<std::string, std::string>           m_module_canonical_to_alias;
 		std::unordered_map<const void*, LinearBinding>         m_linear_states;
 		std::vector<std::uint32_t>                             m_loop_scope_depths;
 		std::vector<std::unordered_map<const void*, LinearBinding>> m_loop_entry_states;

@@ -50,12 +50,14 @@
 	X(clang_EvalResult_dispose)                                                                    \
 	X(clang_getCanonicalType)                                                                      \
 	X(clang_isConstQualifiedType)                                                                  \
+	X(clang_isVolatileQualifiedType)                                                               \
 	X(clang_isRestrictQualifiedType)                                                               \
 	X(clang_getPointeeType)                                                                        \
 	X(clang_getTypeDeclaration)                                                                    \
 	X(clang_getResultType)                                                                         \
 	X(clang_getNumArgTypes)                                                                        \
 	X(clang_getArgType)                                                                            \
+	X(clang_getFunctionTypeCallingConv)                                                            \
 	X(clang_isFunctionTypeVariadic)                                                                \
 	X(clang_Type_getSizeOf)                                                                        \
 	X(clang_getCString)                                                                            \
@@ -290,7 +292,13 @@ namespace Rhenium
 								const EnumCase& c = decl->enumeration->cases[i];
 								out << (i == 0 ? " " : ", ") << c.name;
 								if (c.value)
-									out << " = " << c.value->text;
+								{
+									out << " = ";
+									if (c.value->kind == Expr::Kind::Unary && c.value->first)
+										out << c.value->text << c.value->first->text;
+									else
+										out << c.value->text;
+								}
 							}
 							out << " }\n";
 						}
@@ -768,6 +776,21 @@ namespace Rhenium
 			std::string&                                       error_out
 		)
 		{
+			const CXType canonical = LibClang().clang_getCanonicalType(type);
+			if (LibClang().clang_isVolatileQualifiedType(type) != 0
+			    || LibClang().clang_isVolatileQualifiedType(canonical) != 0)
+			{
+				error_out = "`volatile`-qualified C type is not supported in the narrow ABI "
+				            "subset; wrap hardware/MMIO accesses in a C shim";
+				return std::nullopt;
+			}
+			if (type.kind == CXType_Atomic || canonical.kind == CXType_Atomic)
+			{
+				error_out = "`_Atomic` C type is not supported in the narrow ABI subset; wrap "
+				            "atomic operations in a C shim";
+				return std::nullopt;
+			}
+
 			// Preserve allowlisted typedef names (e.g., `DIR` -> `DIR`, `size_t` -> `u64`).
 			if (type.kind == CXType_Typedef)
 			{
@@ -786,7 +809,6 @@ namespace Rhenium
 					return TypeSyntax::Named(td_name, SourceSpan{});
 			}
 
-			const CXType canonical = LibClang().clang_getCanonicalType(type);
 			if (canonical.kind == CXType_Void)
 			{
 				if (allow_void)
@@ -837,6 +859,19 @@ namespace Rhenium
 					type.kind == CXType_Pointer ? LibClang().clang_getPointeeType(type)
 					                            : LibClang().clang_getPointeeType(canonical);
 				const CXType canon_pointee = LibClang().clang_getCanonicalType(raw_pointee);
+				if (LibClang().clang_isVolatileQualifiedType(raw_pointee) != 0
+				    || LibClang().clang_isVolatileQualifiedType(canon_pointee) != 0)
+				{
+					error_out = "pointer to `volatile`-qualified C type is not supported in the "
+					            "narrow ABI subset; wrap accesses in a C shim";
+					return std::nullopt;
+				}
+				if (raw_pointee.kind == CXType_Atomic || canon_pointee.kind == CXType_Atomic)
+				{
+					error_out = "pointer to `_Atomic` C type is not supported in the narrow ABI "
+					            "subset; wrap atomic operations in a C shim";
+					return std::nullopt;
+				}
 				const bool   is_const      = LibClang().clang_isConstQualifiedType(raw_pointee) != 0
 				                        || LibClang().clang_isConstQualifiedType(canon_pointee) != 0;
 
@@ -1341,6 +1376,7 @@ namespace Rhenium
 			struct MacroEvalCollector
 			{
 				std::unordered_map<std::string, std::pair<bool, std::uint64_t>> values;
+				std::unordered_set<std::string>                                 too_wide;
 			};
 			MacroEvalCollector mec;
 			if (mrc == CXError_Success && macro_tu != nullptr)
@@ -1355,12 +1391,21 @@ namespace Rhenium
 							ToStdString(LibClang().clang_getCursorSpelling(c));
 						if (name.rfind("__rhn_macro_val_", 0) != 0)
 							return CXChildVisit_Continue;
+						auto*        out = static_cast<MacroEvalCollector*>(data);
+						const CXType vty = LibClang().clang_getCanonicalType(
+							LibClang().clang_getCursorType(c)
+						);
+						const long long vsz = LibClang().clang_Type_getSizeOf(vty);
+						if (vty.kind == CXType_Int128 || vty.kind == CXType_UInt128 || vsz > 8)
+						{
+							out->too_wide.insert(name);
+							return CXChildVisit_Continue;
+						}
 						CXEvalResult ev = LibClang().clang_Cursor_Evaluate(c);
 						if (!ev)
 							return CXChildVisit_Continue;
 						if (LibClang().clang_EvalResult_getKind(ev) == CXEval_Int)
 						{
-							auto* out = static_cast<MacroEvalCollector*>(data);
 							if (LibClang().clang_EvalResult_isUnsignedInt(ev) != 0)
 							{
 								out->values[name] = {
@@ -1390,6 +1435,15 @@ namespace Rhenium
 			for (std::size_t mi = 0; mi < macro_imports.size(); ++mi)
 			{
 				const std::string key = "__rhn_macro_val_" + std::to_string(mi);
+				if (mec.too_wide.count(key) != 0)
+				{
+					AddImportError(
+						result.diagnostics,
+						"C macro `" + macro_imports[mi] + "` exceeds 64-bit integer width",
+						"narrow C API integer macros must fit within 64 bits"
+					);
+					continue;
+				}
 				const auto        it  = mec.values.find(key);
 				if (it == mec.values.end())
 				{
@@ -1471,6 +1525,42 @@ namespace Rhenium
 					"cannot import variadic C function `" + sym + "`",
 					"variadic calls are outside the narrow C ABI subset; wrap in a fixed-arity C "
 					"shim"
+				);
+				continue;
+			}
+			const CXCallingConv cc = LibClang().clang_getFunctionTypeCallingConv(fn_type);
+			if (cc != CXCallingConv_Default && cc != CXCallingConv_C)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import C function `" + sym + "` with non-default calling convention",
+					"only the default target C calling convention is supported; wrap in a plain C "
+					"shim"
+				);
+				continue;
+			}
+			bool has_asm_label = false;
+			LibClang().clang_visitChildren(
+				cursor,
+				[](CXCursor child, CXCursor, CXClientData data) -> CXChildVisitResult
+				{
+					if (LibClang().clang_getCursorKind(child) == CXCursor_AsmLabelAttr)
+					{
+						*static_cast<bool*>(data) = true;
+						return CXChildVisit_Break;
+					}
+					return CXChildVisit_Continue;
+				},
+				&has_asm_label
+			);
+			if (has_asm_label)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import C function `" + sym
+						+ "` with a custom assembly symbol label (`__asm__`)",
+					"custom linker symbol redirects are outside the narrow C ABI subset; wrap in a "
+					"plain C shim"
 				);
 				continue;
 			}
@@ -1574,6 +1664,15 @@ namespace Rhenium
 		);
 
 		result.interface = SerializeModuleInterface(*module, {}, metadata);
+		if (!result.interface.error.empty())
+		{
+			AddImportError(
+				result.diagnostics,
+				"failed to serialize module interface for `" + spec.module_name + "`",
+				result.interface.error
+			);
+			return result;
+		}
 		result.summary   = FormatModuleSummary(*module, target, metadata);
 		result.module    = std::move(module);
 		return result;

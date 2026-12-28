@@ -2689,6 +2689,32 @@ namespace Rhenium
 				}
 				if (expr->kind == Expr::Kind::Call)
 				{
+					if (expr->first && expr->first->kind == Expr::Kind::Name)
+					{
+						const std::string& bname = expr->first->text;
+						// Builtins with implicit mutable `out` scalar arguments (`addc_*`,
+						// `subb_*`, `mul_wide_*`, `clmul_u64`) mutate their trailing arg!
+						std::optional<std::size_t> builtin_out_idx;
+						if ((bname == "addc_u32" || bname == "addc_u64" || bname == "subb_u32"
+						     || bname == "subb_u64")
+						    && expr->arguments.size() == 4)
+							builtin_out_idx = 3;
+						else if ((bname == "mul_wide_u32" || bname == "mul_wide_u64"
+						          || bname == "mul_wide_i64" || bname == "clmul_u64")
+						         && expr->arguments.size() == 3)
+							builtin_out_idx = 2;
+						if (builtin_out_idx)
+						{
+							const Expr* base = expr->arguments[*builtin_out_idx].get();
+							while (base && (base->kind == Expr::Kind::Member
+							                || base->kind == Expr::Kind::Index))
+								base = base->first.get();
+							if (base)
+								if (const ExpressionInfo* ai = m_model.Get(base);
+								    ai && ai->symbol == sym)
+									return true;
+						}
+					}
 					const ExpressionInfo* info = m_model.Get(expr);
 					const auto* callee_decl =
 						info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
@@ -4430,13 +4456,15 @@ namespace Rhenium
 						const ValueId w16 = m_function.instructions[w_const.value].result;
 
 						const ValueId a_add[2] = {arguments[1], w16};
-						const ValueId a_end    = EmitValue(
-                            VerificationOperation::CheckedAdd,
-                            TypeFor(usize_ty),
-                            origin,
-                            a_add,
-                            2
-                        );
+						const InstructionId a_end_inst = Emit(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							a_add,
+							2
+						);
+						m_function.instructions[a_end_inst.value].in_wrapping = false;
+						const ValueId a_end = m_function.instructions[a_end_inst.value].result;
 						const ValueId       a_sub_ops[3] = {arguments[0], arguments[1], a_end};
 						const InstructionId a_sub        = Emit(
                             VerificationOperation::SubSlice,
@@ -4450,13 +4478,15 @@ namespace Rhenium
 						m_function.instructions[a_sub.value].region = reg_a;
 
 						const ValueId b_add[2] = {arguments[3], w16};
-						const ValueId b_end    = EmitValue(
-                            VerificationOperation::CheckedAdd,
-                            TypeFor(usize_ty),
-                            origin,
-                            b_add,
-                            2
-                        );
+						const InstructionId b_end_inst = Emit(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							b_add,
+							2
+						);
+						m_function.instructions[b_end_inst.value].in_wrapping = false;
+						const ValueId b_end = m_function.instructions[b_end_inst.value].result;
 						const ValueId       b_sub_ops[3] = {arguments[2], arguments[3], b_end};
 						const InstructionId b_sub        = Emit(
                             VerificationOperation::SubSlice,
@@ -4553,13 +4583,15 @@ namespace Rhenium
 							span_len = m_function.instructions[w_const.value].result;
 						}
 						const ValueId add_ops[2] = {arguments[2], span_len};
-						const ValueId end        = EmitValue(
-                            VerificationOperation::CheckedAdd,
-                            TypeFor(usize_ty),
-                            origin,
-                            add_ops,
-                            2
-                        );
+						const InstructionId end_inst = Emit(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							add_ops,
+							2
+						);
+						m_function.instructions[end_inst.value].in_wrapping = false;
+						const ValueId end = m_function.instructions[end_inst.value].result;
 						const Type          slice_ty   = Type::Slice(
                             is_bytes || !res_info || !res_info->type.element
                                 ? Type::Integer(8, false, "u8")
@@ -4657,13 +4689,15 @@ namespace Rhenium
 							span_len = m_function.instructions[w_const.value].result;
 						}
 						const ValueId add_ops[2] = {arguments[1], span_len};
-						const ValueId end        = EmitValue(
-                            VerificationOperation::CheckedAdd,
-                            TypeFor(usize_ty),
-                            origin,
-                            add_ops,
-                            2
-                        );
+						const InstructionId end_inst = Emit(
+							VerificationOperation::CheckedAdd,
+							TypeFor(usize_ty),
+							origin,
+							add_ops,
+							2
+						);
+						m_function.instructions[end_inst.value].in_wrapping = false;
+						const ValueId end = m_function.instructions[end_inst.value].result;
 						const Type          slice_ty   = Type::Slice(
                             is_bytes || !vec_info || !vec_info->type.element
                                 ? Type::Integer(8, false, "u8")
@@ -5155,8 +5189,17 @@ namespace Rhenium
 							TypeFor(expression),
 							origin
 						);
-						if (info && info->interval.known && info->interval.lower == info->interval.upper)
-							m_function.instructions[instruction.value].immediate = info->interval.lower;
+						if (info && info->signed_constant.known && info->signed_constant.value < 0)
+						{
+							m_function.instructions[instruction.value].immediate =
+								std::uint64_t{0}
+								- static_cast<std::uint64_t>(info->signed_constant.value);
+							m_function.instructions[instruction.value].immediate_negative = true;
+						}
+						else if (info && info->interval.known
+						         && info->interval.lower == info->interval.upper)
+							m_function.instructions[instruction.value].immediate =
+								info->interval.lower;
 						return m_function.instructions[instruction.value].result;
 					}
 				case Expr::Kind::Float:
@@ -7509,6 +7552,279 @@ namespace Rhenium
 			{
 				m_function.has_explicit_ensures = true;
 				EmitEnsuresContractBlock();
+			}
+
+			// Freeze any `Load(place)` value that is consumed after a subsequent
+			// `Store(place)` or `WritePlace(place)` (e.g. `x * addc_u32(2, 0, 0, x)`
+			// or `x + f(out x)`), so the prover never confuses the pre-write load
+			// with the mutated place's post-write facts.
+			{
+				std::unordered_set<std::uint32_t> written_places;
+				for (const VerificationInstruction& ins: m_function.instructions)
+				{
+					if (ins.operation == VerificationOperation::Store && ins.place)
+						written_places.insert(ins.place.value);
+					for (std::uint32_t ei = ins.first_effect;
+					     ei < ins.first_effect + ins.effect_count && ei < m_function.effects.size();
+					     ++ei)
+						if (m_function.effects[ei].kind == VerificationEffectKind::WritePlace
+						    && m_function.effects[ei].place)
+							written_places.insert(m_function.effects[ei].place.value);
+				}
+				if (!written_places.empty())
+				{
+					struct LoadRec
+					{
+						BlockId       block;
+						InstructionId inst;
+						std::uint32_t pos;
+						PlaceId       place;
+						ValueId       val;
+					};
+					std::vector<LoadRec> loads_to_freeze;
+					const std::size_t    num_blocks = m_function.blocks.size();
+					std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> block_writes(
+						num_blocks
+					);
+					for (std::size_t bi = 0; bi < num_blocks; ++bi)
+					{
+						if (m_function.ensures_block
+						    && bi == m_function.ensures_block.value)
+							continue;
+						std::uint32_t pos = 0;
+						for (InstructionId iid = m_function.blocks[bi].first_instruction;
+						     iid && InRange(iid, m_function.instructions.size());
+						     iid = m_function.instructions[iid.value].next, ++pos)
+						{
+							const VerificationInstruction& ins = m_function.instructions[iid.value];
+							if (ins.operation == VerificationOperation::Store && ins.place)
+								block_writes[bi].emplace_back(ins.place.value, pos);
+							for (std::uint32_t ei = ins.first_effect;
+							     ei < ins.first_effect + ins.effect_count
+							     && ei < m_function.effects.size();
+							     ++ei)
+								if (m_function.effects[ei].kind
+								        == VerificationEffectKind::WritePlace
+								    && m_function.effects[ei].place)
+									block_writes[bi].emplace_back(
+										m_function.effects[ei].place.value,
+										pos
+									);
+						}
+					}
+					std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> val_uses(
+						m_function.values.size()
+					);
+					for (std::size_t bi = 0; bi < num_blocks; ++bi)
+					{
+						if (m_function.ensures_block
+						    && bi == m_function.ensures_block.value)
+							continue;
+						std::uint32_t pos = 0;
+						for (InstructionId iid = m_function.blocks[bi].first_instruction;
+						     iid && InRange(iid, m_function.instructions.size());
+						     iid = m_function.instructions[iid.value].next, ++pos)
+						{
+							const VerificationInstruction& ins = m_function.instructions[iid.value];
+							for (std::uint32_t oi = 0; oi < ins.operand_count; ++oi)
+							{
+								const ValueId op = m_function.operands[ins.first_operand + oi];
+								if (InRange(op, val_uses.size()))
+									val_uses[op.value].emplace_back(
+										static_cast<std::uint32_t>(bi),
+										pos
+									);
+							}
+						}
+						if (const ValueId tv = m_function.blocks[bi].terminator.value;
+						    InRange(tv, val_uses.size()))
+							val_uses[tv.value].emplace_back(
+								static_cast<std::uint32_t>(bi),
+								UINT32_MAX
+							);
+					}
+					for (std::size_t bi = 0; bi < num_blocks; ++bi)
+					{
+						if (m_function.ensures_block
+						    && bi == m_function.ensures_block.value)
+							continue;
+						std::uint32_t pos = 0;
+						for (InstructionId iid = m_function.blocks[bi].first_instruction;
+						     iid && InRange(iid, m_function.instructions.size());
+						     iid = m_function.instructions[iid.value].next, ++pos)
+						{
+							const VerificationInstruction& ins = m_function.instructions[iid.value];
+							if (ins.operation != VerificationOperation::Load || !ins.place
+							    || !ins.result || written_places.count(ins.place.value) == 0)
+								continue;
+							if (InRange(ins.place, m_function.places.size()))
+							{
+								const SymbolId psym = m_function.places[ins.place.value].symbol;
+								if (InRange(psym, m_function.symbols.size())
+								    && m_function.symbols[psym.value].kind
+								           == VerificationSymbolKind::EntrySnapshot)
+									continue;
+							}
+							bool needs_freeze = false;
+							for (const auto& [ubi, upos]: val_uses[ins.result.value])
+							{
+								if (ubi != bi)
+								{
+									needs_freeze = true;
+									break;
+								}
+								for (const auto& [wplace, wpos]: block_writes[bi])
+								{
+									if (wplace == ins.place.value && wpos > pos && wpos < upos)
+									{
+										needs_freeze = true;
+										break;
+									}
+								}
+								if (needs_freeze)
+									break;
+							}
+							if (needs_freeze)
+								loads_to_freeze.push_back(
+									LoadRec{
+										BlockId::FromIndex(static_cast<std::uint32_t>(bi)),
+										iid,
+										pos,
+										ins.place,
+										ins.result,
+									}
+								);
+						}
+					}
+					std::uint32_t snap_seq = 0;
+					for (const LoadRec& lr: loads_to_freeze)
+					{
+						const VerificationTypeId ltype =
+							m_function.instructions[lr.inst.value].type;
+						const OriginId lorig =
+							m_function.instructions[lr.inst.value].origin;
+						const std::string snap_name =
+							"$load_snap." + std::to_string(snap_seq++);
+						const SymbolId snap_sym =
+							SymbolId::FromIndex(static_cast<std::uint32_t>(
+								m_function.symbols.size()
+							));
+						const PlaceId snap_place =
+							PlaceId::FromIndex(static_cast<std::uint32_t>(
+								m_function.places.size()
+							));
+						VerificationPlace vp;
+						vp.symbol = snap_sym;
+						vp.type   = ltype;
+						vp.origin = lorig;
+						if (InRange(lr.place, m_function.places.size()))
+							vp.kind = m_function.places[lr.place.value].kind;
+						m_function.places.push_back(vp);
+						VerificationSymbol vs;
+						vs.kind   = VerificationSymbolKind::Local;
+						vs.name   = String(snap_name);
+						vs.type   = ltype;
+						vs.place  = snap_place;
+						vs.origin = lorig;
+						m_function.symbols.push_back(vs);
+
+						const std::uint32_t st_op_first =
+							static_cast<std::uint32_t>(m_function.operands.size());
+						m_function.operands.push_back(lr.val);
+						const std::uint32_t st_eff_first =
+							static_cast<std::uint32_t>(m_function.effects.size());
+						m_function.effects.push_back(
+							VerificationEffect{
+								VerificationEffectKind::WritePlace,
+								snap_place,
+								RegionId::Invalid(),
+							}
+						);
+						const InstructionId st_id = InstructionId::FromIndex(
+							static_cast<std::uint32_t>(m_function.instructions.size())
+						);
+						const bool l_wrap   = m_function.instructions[lr.inst.value].in_wrapping;
+						const bool l_unsafe = m_function.instructions[lr.inst.value].in_unsafe;
+						VerificationInstruction st_ins;
+						st_ins.operation     = VerificationOperation::Store;
+						st_ins.block         = lr.block;
+						st_ins.place         = snap_place;
+						st_ins.origin        = lorig;
+						st_ins.in_wrapping   = l_wrap;
+						st_ins.in_unsafe     = l_unsafe;
+						st_ins.first_operand = st_op_first;
+						st_ins.operand_count = 1;
+						st_ins.first_effect  = st_eff_first;
+						st_ins.effect_count  = 1;
+
+						const InstructionId ld_id = InstructionId::FromIndex(
+							static_cast<std::uint32_t>(m_function.instructions.size() + 1)
+						);
+						const ValueId v_snap = ValueId::FromIndex(
+							static_cast<std::uint32_t>(m_function.values.size())
+						);
+						m_function.values.push_back(
+							VerificationValue{ltype, ld_id, lorig}
+						);
+						VerificationInstruction ld_ins;
+						ld_ins.operation   = VerificationOperation::Load;
+						ld_ins.block       = lr.block;
+						ld_ins.type        = ltype;
+						ld_ins.result      = v_snap;
+						ld_ins.place       = snap_place;
+						ld_ins.origin      = lorig;
+						ld_ins.in_wrapping = l_wrap;
+						ld_ins.in_unsafe   = l_unsafe;
+
+						const InstructionId old_next =
+							m_function.instructions[lr.inst.value].next;
+						st_ins.next                                 = ld_id;
+						ld_ins.next                                 = old_next;
+						m_function.instructions[lr.inst.value].next = st_id;
+						m_function.instructions.push_back(st_ins);
+						m_function.instructions.push_back(ld_ins);
+						if (!old_next)
+							m_function.blocks[lr.block.value].last_instruction = ld_id;
+
+						for (std::size_t ii = 0; ii < m_function.instructions.size(); ++ii)
+						{
+							if (ii == st_id.value)
+								continue;
+							const VerificationInstruction& ins = m_function.instructions[ii];
+							for (std::uint32_t oi = 0; oi < ins.operand_count; ++oi)
+							{
+								ValueId& op = m_function.operands[ins.first_operand + oi];
+								if (op != lr.val)
+									continue;
+								if (ins.operation == VerificationOperation::Call && ins.callee
+								    && InRange(ins.callee, m_owner.m_result.module.functions.size()))
+								{
+									const VerificationFunction& cf =
+										m_owner.m_result.module.functions[ins.callee.value];
+									std::uint32_t pi     = 0;
+									bool          is_out = false;
+									for (const VerificationSymbol& ps: cf.symbols)
+									{
+										if (ps.kind != VerificationSymbolKind::Parameter)
+											continue;
+										if (pi == oi)
+										{
+											is_out = ps.out;
+											break;
+										}
+										++pi;
+									}
+									if (is_out)
+										continue;
+								}
+								op = v_snap;
+							}
+						}
+						for (VerificationBlock& blk: m_function.blocks)
+							if (blk.terminator.value == lr.val)
+								blk.terminator.value = v_snap;
+					}
+				}
 			}
 		}
 

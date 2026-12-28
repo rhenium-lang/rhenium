@@ -17,10 +17,11 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]        = {'R', 'V', 'C', '\0'};
-		constexpr std::uint32_t kFormatVersion   = 2;
+		constexpr std::uint32_t kFormatVersion   = 3;
 		constexpr std::uint32_t kMaxCacheEntries = 262144;
 		constexpr std::uint32_t kMaxModelValues  = 1024;
 		constexpr std::uint32_t kMaxStringBytes  = 4096;
+		constexpr std::uint32_t kMaxFarkasItems  = 65536;
 
 		void WriteU8(std::vector<std::uint8_t>& buf, std::uint8_t v) { buf.push_back(v); }
 
@@ -34,6 +35,69 @@ namespace Rhenium
 		{
 			for (unsigned s = 0; s < 64; s += 8)
 				buf.push_back(static_cast<std::uint8_t>((v >> s) & 0xffu));
+		}
+
+		void WriteI128(std::vector<std::uint8_t>& buf, KernelInt128 v)
+		{
+			const KernelUInt128 u = static_cast<KernelUInt128>(v);
+			WriteU64(buf, static_cast<std::uint64_t>(u));
+			WriteU64(buf, static_cast<std::uint64_t>(u >> 64));
+		}
+
+		void WriteLinearConstraint(
+			std::vector<std::uint8_t>&    buf,
+			const KernelLinearConstraint& c
+		)
+		{
+			WriteU32(buf, static_cast<std::uint32_t>(c.terms.size()));
+			for (const auto& [var_id, coeff]: c.terms)
+			{
+				WriteU32(buf, var_id);
+				WriteI128(buf, coeff);
+			}
+			WriteI128(buf, c.rhs);
+		}
+
+		void WriteFarkas(std::vector<std::uint8_t>& buf, const KernelFarkasCertificate& fc)
+		{
+			WriteU32(buf, static_cast<std::uint32_t>(fc.base_constraints.size()));
+			for (const auto& c: fc.base_constraints)
+				WriteLinearConstraint(buf, c);
+			WriteU32(buf, static_cast<std::uint32_t>(fc.disjunctions.size()));
+			for (const auto& [lhs, rhs]: fc.disjunctions)
+			{
+				WriteU32(buf, static_cast<std::uint32_t>(lhs.size()));
+				for (const auto& c: lhs)
+					WriteLinearConstraint(buf, c);
+				WriteU32(buf, static_cast<std::uint32_t>(rhs.size()));
+				for (const auto& c: rhs)
+					WriteLinearConstraint(buf, c);
+			}
+			WriteU32(buf, static_cast<std::uint32_t>(fc.nodes.size()));
+			for (const auto& n: fc.nodes)
+			{
+				WriteU8(buf, static_cast<std::uint8_t>(n.kind));
+				WriteU32(buf, static_cast<std::uint32_t>(n.farkas.multipliers.size()));
+				for (const auto& [ci, w]: n.farkas.multipliers)
+				{
+					WriteU32(buf, ci);
+					WriteI128(buf, w);
+				}
+				WriteU32(buf, n.split_var);
+				WriteI128(buf, n.split_floor);
+				WriteU32(buf, n.disjunction_index);
+				WriteU32(buf, n.left_child);
+				WriteU32(buf, n.right_child);
+				WriteU32(buf, static_cast<std::uint32_t>(n.small_domain_boxes.size()));
+				for (const auto& [vid, iv]: n.small_domain_boxes)
+				{
+					WriteU32(buf, vid);
+					WriteI128(buf, iv.lo);
+					WriteI128(buf, iv.hi);
+				}
+			}
+			WriteU32(buf, fc.root);
+			WriteU64(buf, fc.vc_hash);
 		}
 
 		void WriteString(std::vector<std::uint8_t>& buf, std::string_view s)
@@ -88,6 +152,134 @@ namespace Rhenium
 				for (unsigned s = 0; s < 64; s += 8)
 					v |= static_cast<std::uint64_t>(m_data[m_pos++]) << s;
 				return v;
+			}
+
+			KernelInt128 I128()
+			{
+				const std::uint64_t lo = U64();
+				const std::uint64_t hi = U64();
+				return static_cast<KernelInt128>(
+					(static_cast<KernelUInt128>(hi) << 64) | static_cast<KernelUInt128>(lo)
+				);
+			}
+
+			KernelLinearConstraint ReadLinearConstraint()
+			{
+				KernelLinearConstraint c;
+				const std::uint32_t    n = U32();
+				if (!m_ok || n > kMaxFarkasItems)
+				{
+					m_ok = false;
+					return c;
+				}
+				c.terms.reserve(n);
+				for (std::uint32_t i = 0; i < n && m_ok; ++i)
+				{
+					const std::uint32_t vid   = U32();
+					const KernelInt128  coeff = I128();
+					c.terms.emplace_back(vid, coeff);
+				}
+				c.rhs = I128();
+				return c;
+			}
+
+			KernelFarkasCertificate ReadFarkas()
+			{
+				KernelFarkasCertificate fc;
+				const std::uint32_t     bc = U32();
+				if (!m_ok || bc > kMaxFarkasItems)
+				{
+					m_ok = false;
+					return fc;
+				}
+				fc.base_constraints.reserve(bc);
+				for (std::uint32_t i = 0; i < bc && m_ok; ++i)
+					fc.base_constraints.push_back(ReadLinearConstraint());
+				const std::uint32_t dc = U32();
+				if (!m_ok || dc > kMaxFarkasItems)
+				{
+					m_ok = false;
+					return fc;
+				}
+				fc.disjunctions.reserve(dc);
+				for (std::uint32_t i = 0; i < dc && m_ok; ++i)
+				{
+					const std::uint32_t ln = U32();
+					if (!m_ok || ln > kMaxFarkasItems)
+					{
+						m_ok = false;
+						return fc;
+					}
+					std::vector<KernelLinearConstraint> lhs;
+					lhs.reserve(ln);
+					for (std::uint32_t j = 0; j < ln && m_ok; ++j)
+						lhs.push_back(ReadLinearConstraint());
+					const std::uint32_t rn = U32();
+					if (!m_ok || rn > kMaxFarkasItems)
+					{
+						m_ok = false;
+						return fc;
+					}
+					std::vector<KernelLinearConstraint> rhs;
+					rhs.reserve(rn);
+					for (std::uint32_t j = 0; j < rn && m_ok; ++j)
+						rhs.push_back(ReadLinearConstraint());
+					fc.disjunctions.emplace_back(std::move(lhs), std::move(rhs));
+				}
+				const std::uint32_t nc = U32();
+				if (!m_ok || nc > kMaxFarkasItems)
+				{
+					m_ok = false;
+					return fc;
+				}
+				fc.nodes.reserve(nc);
+				for (std::uint32_t i = 0; i < nc && m_ok; ++i)
+				{
+					KernelProofNode n;
+					const std::uint8_t k = U8();
+					if (k > static_cast<std::uint8_t>(KernelProofNode::Kind::SmallDomainCheck))
+					{
+						m_ok = false;
+						return fc;
+					}
+					n.kind = static_cast<KernelProofNode::Kind>(k);
+					const std::uint32_t wc = U32();
+					if (!m_ok || wc > kMaxFarkasItems)
+					{
+						m_ok = false;
+						return fc;
+					}
+					n.farkas.multipliers.reserve(wc);
+					for (std::uint32_t j = 0; j < wc && m_ok; ++j)
+					{
+						const std::uint32_t ci = U32();
+						const KernelInt128  w  = I128();
+						n.farkas.multipliers.emplace_back(ci, w);
+					}
+					n.split_var         = U32();
+					n.split_floor       = I128();
+					n.disjunction_index = U32();
+					n.left_child        = U32();
+					n.right_child       = U32();
+					const std::uint32_t bcnt = U32();
+					if (!m_ok || bcnt > kMaxFarkasItems)
+					{
+						m_ok = false;
+						return fc;
+					}
+					n.small_domain_boxes.reserve(bcnt);
+					for (std::uint32_t j = 0; j < bcnt && m_ok; ++j)
+					{
+						const std::uint32_t vid = U32();
+						const KernelInt128  lo  = I128();
+						const KernelInt128  hi  = I128();
+						n.small_domain_boxes.emplace_back(vid, KernelInterval{lo, hi});
+					}
+					fc.nodes.push_back(std::move(n));
+				}
+				fc.root    = U32();
+				fc.vc_hash = U64();
+				return fc;
 			}
 
 			std::string String()
@@ -156,6 +348,11 @@ namespace Rhenium
 			entry.canonical_values.reserve(mcount);
 			for (std::uint32_t m = 0; m < mcount && body.Ok(); ++m)
 				entry.canonical_values.push_back(body.String());
+			const std::uint8_t has_proof = body.U8();
+			if (has_proof > 1)
+				return false;
+			if (has_proof == 1)
+				entry.proof = body.ReadFarkas();
 			if (!body.Ok())
 				return false;
 			loaded.emplace(std::move(key), std::move(entry));
@@ -199,6 +396,15 @@ namespace Rhenium
 			WriteU32(payload, static_cast<std::uint32_t>(e.canonical_values.size()));
 			for (const std::string& v: e.canonical_values)
 				WriteString(payload, v);
+			if (e.proof)
+			{
+				WriteU8(payload, 1u);
+				WriteFarkas(payload, *e.proof);
+			}
+			else
+			{
+				WriteU8(payload, 0u);
+			}
 		}
 
 		std::vector<std::uint8_t> full;
@@ -270,6 +476,7 @@ namespace Rhenium
 		res.solver_version = std::string(solver_version);
 		res.vc_hash        = vc_hash;
 		res.cache_hit      = true;
+		res.proof          = entry.proof;
 		if (entry.verdict == SmtVerdict::Sat)
 		{
 			const std::vector<SmtVarId> order = CanonicalSmtVarOrder(query);
@@ -297,6 +504,7 @@ namespace Rhenium
 
 		CachedVcEntry entry;
 		entry.verdict = result.verdict;
+		entry.proof   = result.proof;
 		if (result.verdict == SmtVerdict::Sat)
 		{
 			std::unordered_map<std::string, std::string> by_name;

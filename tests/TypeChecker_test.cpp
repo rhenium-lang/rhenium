@@ -2728,4 +2728,133 @@ void f(Small[1][] a) requires a.len > 0 { u8[1][] m = a; m[0][0] = 99; }
 			EXPECT_TRUE(HasErrors(bad_nested_ref.model.diagnostics));
 		}
 	}
+
+	TEST(RheniumTypeChecker, Pass11LifetimesFramesDisjointnessContractsAndFloats)
+	{
+		// 1. Out-parameter and indirect local-storage view escapes are rejected.
+		{
+			Checked bad_out = TypeCheck(R"rhn(
+void f(out u8[] o) { u8[4] buf = { 1, 2, 3, 4 }; o = buf; }
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_out.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_out.model.diagnostics));
+
+			Checked bad_struct_out = TypeCheck(R"rhn(
+struct Wrap { u8[] s; }
+void f(out Wrap w) { u8[4] buf = { 0, 0, 0, 0 }; w = { .s = buf }; }
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_struct_out.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_struct_out.model.diagnostics));
+
+			Checked bad_indirect = TypeCheck(R"rhn(
+void f(u8[][] outer) requires outer.len > 0 {
+    u8[4] local = { 0, 0, 0, 0 };
+    u8[][] alias = outer;
+    alias[0] = local;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_indirect.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_indirect.model.diagnostics));
+
+			Checked bad_backedge = TypeCheck(R"rhn(
+usize f(u8[] p, usize n, bool cond) {
+    u8[] x = p;
+again:
+    if (cond) { return x.len; }
+    u8[n] temp else { return 0; };
+    x = temp;
+    cond = true;
+    goto again;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_backedge.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_backedge.model.diagnostics));
+
+			Checked bad_via_goto = TypeCheck(R"rhn(
+u8[] f(u8[] inbuf, usize n) {
+    u8[] v = inbuf;
+start:
+    u8[n] a else { return inbuf; };
+    v = a;
+    goto start;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_via_goto.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_via_goto.model.diagnostics));
+		}
+
+		// 2. Recursive aggregate disjointness and `reads;` / backedge frame soundness.
+		{
+			Checked bad_alias_struct = TypeCheck(R"rhn(
+struct Pair { u8[] s; }
+void touch(noalias Pair a, noalias Pair b) {}
+void f(u8[] buf) {
+    Pair p = { .s = buf };
+    touch(p, p);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_alias_struct.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_alias_struct.model.diagnostics));
+
+			Checked bad_reads_backedge = TypeCheck(R"rhn(
+u8 f(u8[] a, u8[] b)
+requires a.len > 0
+requires b.len > 0
+reads a
+{
+    u8[] cur = a;
+    u8 acc = 0;
+    for (u32 i = 0; i < 2; i++) {
+        acc = cur[0];
+        cur = b;
+    }
+    return acc;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_reads_backedge.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_reads_backedge.model.diagnostics));
+
+			Checked bad_reads_callee = TypeCheck(R"rhn(
+u8 peek(const u8[] s) requires s.len > 0 { return s[0]; }
+u8 f(const u8[] a) requires a.len > 0 reads; { return peek(a); }
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_reads_callee.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_reads_callee.model.diagnostics));
+		}
+
+		// 3. `old(...)` rejects indexing, pointer dereference, locals, and `result`.
+		{
+			Checked bad_old_idx = TypeCheck(R"rhn(
+void f(u8[] a) requires a.len > 0 ensures a[0] == old(a[0]) { a[0] = 1; }
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_old_idx.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_old_idx.model.diagnostics));
+
+			Checked bad_old_res = TypeCheck(R"rhn(
+u32 f(u32 x) ensures result == old(result) { return x; }
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_old_res.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_old_res.model.diagnostics));
+		}
+
+		// 4. Untyped float unary and binary expressions specialize contextually.
+		{
+			Checked ok_fp = TypeCheck(R"rhn(
+bool f(float32 x) { return x > (1.0 + 1.0) && -1.0 < x && x > +1.0; }
+float32 g(float32 x) { return x + -1.0; }
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_fp.parsed.diagnostics));
+			EXPECT_FALSE(HasErrors(ok_fp.model.diagnostics));
+		}
+
+		// 5. Mutual recursion cycle involving `spec` function is rejected.
+		{
+			Checked bad_spec_cycle = TypeCheck(R"rhn(
+spec u32 a(u32 x) { return x == 0 ? 0 : b(x); }
+spec u32 b(u32 x) { return a(x); }
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_spec_cycle.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_spec_cycle.model.diagnostics));
+		}
+	}
 }  // namespace

@@ -81,6 +81,12 @@ namespace Rhenium
 			"import",
 			"inline",
 			"int",
+			"int8_t",
+			"int16_t",
+			"int32_t",
+			"int64_t",
+			"intmax_t",
+			"intptr_t",
 			"long",
 			"mutable",
 			"namespace",
@@ -95,6 +101,7 @@ namespace Rhenium
 			"or_eq",
 			"private",
 			"protected",
+			"ptrdiff_t",
 			"public",
 			"register",
 			"reinterpret_cast",
@@ -103,6 +110,7 @@ namespace Rhenium
 			"return",
 			"short",
 			"signed",
+			"size_t",
 			"sizeof",
 			"static",
 			"static_assert",
@@ -118,6 +126,12 @@ namespace Rhenium
 			"typedef",
 			"typeid",
 			"typename",
+			"uint8_t",
+			"uint16_t",
+			"uint32_t",
+			"uint64_t",
+			"uintmax_t",
+			"uintptr_t",
 			"union",
 			"unsigned",
 			"using",
@@ -186,6 +200,29 @@ namespace Rhenium
 			Pointer,
 		};
 
+		bool ForeignTypesEqual(const Type& a, const Type& b)
+		{
+			if (a.kind != b.kind)
+				return false;
+			switch (a.kind)
+			{
+				case Type::Kind::Void:
+				case Type::Kind::Bool: return true;
+				case Type::Kind::Integer:
+					return IntegerEncoding(a) == IntegerEncoding(b);
+				case Type::Kind::Float: return a.bit_width == b.bit_width;
+				case Type::Kind::Enum:
+				case Type::Kind::Struct: return a.name == b.name;
+				case Type::Kind::Pointer:
+					if (a.is_const != b.is_const)
+						return false;
+					if (!a.element || !b.element)
+						return a.element == b.element;
+					return ForeignTypesEqual(*a.element, *b.element);
+				default: return a == b;
+			}
+		}
+
 		struct Substitution
 		{
 			SubstitutionKind kind            = SubstitutionKind::Namespace;
@@ -200,7 +237,7 @@ namespace Rhenium
 					return false;
 				if (type == nullptr || other.type == nullptr)
 					return type == other.type;
-				return *type == *other.type;
+				return ForeignTypesEqual(*type, *other.type);
 			}
 		};
 
@@ -500,11 +537,27 @@ namespace Rhenium
 			return result + ";";
 		}
 
+		bool TypeReferencesStructViaPointer(
+			const Type&                  type,
+			const std::string&           target_name,
+			bool                         behind_pointer
+		)
+		{
+			if (type.kind == Type::Kind::Struct)
+				return behind_pointer && type.name == target_name;
+			if (type.kind == Type::Kind::Pointer && type.element)
+				return TypeReferencesStructViaPointer(*type.element, target_name, true);
+			if (type.element)
+				return TypeReferencesStructViaPointer(*type.element, target_name, behind_pointer);
+			return false;
+		}
+
 		void AppendStructDefinitions(
-			std::string&         output,
-			const SemanticModel& semantics,
-			ExportLinkage        linkage,
-			bool                 cxx
+			std::string&                     output,
+			const SemanticModel&             semantics,
+			ExportLinkage                    linkage,
+			bool                             cxx,
+			std::unordered_set<std::string>* already_emitted = nullptr
 		)
 		{
 			std::vector<std::string>        order;
@@ -518,18 +571,59 @@ namespace Rhenium
 				for (const ParameterSymbol& parameter: function.parameters)
 					CollectUsedStructs(parameter.type, semantics, order, visited);
 			}
+			// Emit forward declarations for structs that are referenced through pointers
+			// before (or within) their own definition (e.g. `struct Node { Node* next; }`).
+			std::unordered_set<std::string> defined_so_far;
+			if (already_emitted)
+				defined_so_far = *already_emitted;
+			std::vector<std::string> forward_needed;
+			std::unordered_set<std::string> forward_seen;
 			for (const std::string& struct_name: order)
 			{
+				if (already_emitted && already_emitted->count(struct_name) != 0)
+					continue;
 				const auto found = semantics.structs.find(struct_name);
 				if (found == semantics.structs.end())
 					continue;
+				for (const StructFieldSymbol& field: found->second.fields)
+				{
+					for (const std::string& cand: order)
+					{
+						if (defined_so_far.count(cand) != 0 || forward_seen.count(cand) != 0)
+							continue;
+						if (TypeReferencesStructViaPointer(field.type, cand, false))
+						{
+							forward_seen.insert(cand);
+							forward_needed.push_back(cand);
+						}
+					}
+				}
+				defined_so_far.insert(struct_name);
+			}
+			for (const std::string& fwd: forward_needed)
+			{
 				if (cxx)
+					output += "struct " + fwd + ";\n";
+				else
+					output += "typedef struct " + fwd + " " + fwd + ";\n";
+			}
+			if (!forward_needed.empty())
+				output += "\n";
+			for (const std::string& struct_name: order)
+			{
+				if (already_emitted && !already_emitted->insert(struct_name).second)
+					continue;
+				const auto found = semantics.structs.find(struct_name);
+				if (found == semantics.structs.end())
+					continue;
+				const bool already_typedefd = !cxx && forward_seen.count(struct_name) != 0;
+				if (cxx || already_typedefd)
 					output += "struct " + struct_name + " {\n";
 				else
 					output += "typedef struct " + struct_name + " {\n";
 				for (const StructFieldSymbol& field: found->second.fields)
 					output += "    " + RenderFieldDeclaration(field, cxx) + "\n";
-				if (cxx)
+				if (cxx || already_typedefd)
 					output += "};\n\n";
 				else
 					output += "} " + struct_name + ";\n\n";
@@ -600,14 +694,15 @@ namespace Rhenium
 		}
 
 		bool IsForeignABITypeImpl(
-			const Type&          type,
-			bool                 allow_void,
-			bool                 allow_slice,
-			bool                 behind_pointer,
-			bool                 allow_array,
-			const SemanticModel* semantics,
-			std::string&         reason,
-			std::size_t          depth
+			const Type&                      type,
+			bool                             allow_void,
+			bool                             allow_slice,
+			bool                             behind_pointer,
+			bool                             allow_array,
+			const SemanticModel*             semantics,
+			std::string&                     reason,
+			std::size_t                      depth,
+			std::unordered_set<std::string>& visited_structs
 		)
 		{
 			if (depth > 64)
@@ -649,7 +744,8 @@ namespace Rhenium
 							false,
 							semantics,
 							reason,
-							depth + 1
+							depth + 1,
+							visited_structs
 						);
 				case Type::Kind::Array:
 					if (!allow_array || !type.element)
@@ -665,7 +761,8 @@ namespace Rhenium
 						true,
 						semantics,
 						reason,
-						depth + 1
+						depth + 1,
+						visited_structs
 					);
 				case Type::Kind::Struct:
 					if (!behind_pointer)
@@ -692,6 +789,8 @@ namespace Rhenium
 							       + "` has no supported foreign ABI representation";
 							return false;
 						}
+						if (!visited_structs.insert(type.name).second)
+							return true;
 						for (const StructFieldSymbol& field: found->second.fields)
 						{
 							if (!IsForeignIdentifier(field.name))
@@ -708,7 +807,8 @@ namespace Rhenium
 									true,
 									semantics,
 									reason,
-									depth + 1
+									depth + 1,
+									visited_structs
 								))
 								return false;
 						}
@@ -728,12 +828,16 @@ namespace Rhenium
 						false,
 						semantics,
 						reason,
-						depth + 1
+						depth + 1,
+						visited_structs
 					);
 				case Type::Kind::Slice:
 					if (!allow_slice || !type.element)
 					{
-						reason = "slices are supported only as foreign function parameters";
+						reason = behind_pointer
+						           ? "`out` slice parameters have no supported foreign ABI "
+						             "representation"
+						           : "slices are supported only as foreign function parameters";
 						return false;
 					}
 					return IsForeignABITypeImpl(
@@ -744,7 +848,8 @@ namespace Rhenium
 						false,
 						semantics,
 						reason,
-						depth + 1
+						depth + 1,
+						visited_structs
 					);
 				default: reason = "type has no stable C ABI representation"; return false;
 			}
@@ -772,6 +877,7 @@ namespace Rhenium
 		bool                 behind_pointer
 	)
 	{
+		std::unordered_set<std::string> visited_structs;
 		return IsForeignABITypeImpl(
 			type,
 			allow_void,
@@ -780,7 +886,8 @@ namespace Rhenium
 			false,
 			semantics,
 			reason,
-			0
+			0,
+			visited_structs
 		);
 	}
 
@@ -823,10 +930,17 @@ namespace Rhenium
 		for (const auto& declaration: module.declarations)
 			if (declaration->function && declaration->function->export_linkage == ExportLinkage::C)
 				has_c_exports = true;
+		std::unordered_set<std::string> global_emitted_structs;
 		if (has_c_exports)
 		{
 			output += "#if defined(__cplusplus)\nextern \"C\" {\n#endif\n\n";
-			AppendStructDefinitions(output, semantics, ExportLinkage::C, false);
+			AppendStructDefinitions(
+				output,
+				semantics,
+				ExportLinkage::C,
+				false,
+				&global_emitted_structs
+			);
 			for (const auto& declaration: module.declarations)
 			{
 				if (!declaration->function
@@ -880,7 +994,13 @@ namespace Rhenium
 				}
 				output += "};\n\n";
 			}
-			AppendStructDefinitions(output, semantics, ExportLinkage::Cxx, true);
+			AppendStructDefinitions(
+				output,
+				semantics,
+				ExportLinkage::Cxx,
+				true,
+				parts.size == 0 ? &global_emitted_structs : nullptr
+			);
 			for (const auto& declaration: module.declarations)
 			{
 				if (!declaration->function

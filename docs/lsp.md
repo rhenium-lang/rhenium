@@ -10,7 +10,7 @@ Start it with:
 run rhenium_lsp
 ```
 
-The repo-local [VS Code extension](../../../tools/vscode-rhenium/README.md)
+The repo-local [VS Code extension](../tools/vscode-rhenium/README.md)
 connects this protocol surface to `.rhn` documents and prefers the server
 installed on `PATH` (or configured via `rhenium.serverPath`). Building
 that target does not install it; see [tooling.md](tooling.md) for install and
@@ -73,14 +73,18 @@ Proof analysis runs asynchronously on a dedicated background worker in
    explicit `ensures` without changing its contract invalidates zero callers—
    keeping single-function re-verification well under 50 ms (~1–2 ms in
    optimized builds).
-4. Multi-module `.rhi` interfaces are resolved automatically from CLI `-I` /
-   `--module-path` flags, `initializationOptions.modulePaths`, workspace roots,
-   and sibling `ifaces/` directories; compile-time flags can be passed via
-   `--cfg` / `-D` or `initializationOptions.cfgFlags`. Hover displays full
-   rendered `requires`/`ensures`/`modifies`/`reads`/`decreases`/`stack_limit`
-   contracts, and `.` completion inspects the receiver type (struct fields,
-   slice `.len`, integer `.min`/`.max`, enum/union variants, and imported
-   module exports).
+4. Multi-module imports are resolved automatically from `.rhi` interfaces
+   (via CLI `-I` / `--module-path` flags, `initializationOptions.modulePaths`,
+   workspace roots, and sibling `ifaces/` directories) with a bounded sibling /
+   workspace `.rhn` source fallback when `.rhi` artifacts are not built yet
+   (synthesizing the exact `pub`-only contract interface in memory). Hover and
+   Go-to-Definition resolve both local declarations and cross-file imported
+   modules, functions (with full rendered `requires`/`ensures`/`modifies`/
+   `reads`/`decreases`/`stack_limit` contracts), structs, fields, enums,
+   unions, type aliases, and globals. Compile-time flags can be passed via
+   `--cfg` / `-D` or `initializationOptions.cfgFlags`, and `.` completion
+   inspects the receiver type (struct fields, slice `.len`, integer
+   `.min`/`.max`, enum/union variants, and imported module exports).
 5. Proof diagnostics use the exact same compiler spans, explanations, and
    verified concrete counterexamples as command-line diagnostics. When
    available, `Diagnostic.data` carries structured `{obligation, counterexample,

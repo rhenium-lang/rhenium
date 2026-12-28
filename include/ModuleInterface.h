@@ -43,6 +43,7 @@ namespace Rhenium
 	{
 		std::vector<std::uint8_t> bytes;
 		std::uint64_t             interface_hash = 0;
+		std::string               error;
 	};
 
 	std::string MangleModuleSymbol(std::string_view module_name, std::string_view symbol_name);
@@ -55,7 +56,8 @@ namespace Rhenium
 		const std::vector<InterfaceDependency>&               dependencies       = {},
 		const InterfaceMetadata&                              metadata           = {},
 		const std::unordered_map<std::string, std::uint64_t>& fn_stack_bytes     = {},
-		const FunctionOutFieldMaskMap&                        fn_out_field_masks = {}
+		const FunctionOutFieldMaskMap&                        fn_out_field_masks = {},
+		const std::unordered_map<std::string, bool>&          cfg_flags          = {}
 	);
 
 	std::optional<LoadedModuleInterface> DeserializeModuleInterface(

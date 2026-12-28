@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -67,7 +68,10 @@ namespace Rhenium
 				return false;
 			}
 			output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-			if (!output)
+			output.flush();
+			const bool write_ok = static_cast<bool>(output);
+			output.close();
+			if (!write_ok || !output)
 			{
 				DriverError(diagnostics, "failed while writing output file `" + path + "`");
 				return false;
@@ -228,7 +232,14 @@ namespace Rhenium
 #endif
 		}
 
-		std::pair<std::string, std::string> NormalizeTripleArchOs(std::string_view triple)
+		struct NormalizedTriple
+		{
+			std::string arch;
+			std::string os;
+			std::string abi;
+		};
+
+		NormalizedTriple NormalizeTripleArchOsAbi(std::string_view triple)
 		{
 			auto split = [](std::string_view s)
 			{
@@ -247,43 +258,105 @@ namespace Rhenium
 				return parts;
 			};
 			const auto parts = split(triple);
-			std::string arch = parts.empty() ? "" : parts[0];
-			if (arch == "amd64")
-				arch = "x86_64";
-			else if (arch == "arm64")
-				arch = "aarch64";
-			std::string os;
+			NormalizedTriple out;
+			out.arch = parts.empty() ? "" : parts[0];
+			if (out.arch == "amd64")
+				out.arch = "x86_64";
+			else if (out.arch == "arm64")
+				out.arch = "aarch64";
 			for (std::size_t i = 1; i < parts.size(); ++i)
 			{
-				if (parts[i].find("linux") != std::string::npos)
+				const std::string& p = parts[i];
+				if (out.os.empty())
 				{
-					os = "linux";
-					break;
+					if (p.find("linux") != std::string::npos)
+						out.os = "linux";
+					else if (p.find("windows") != std::string::npos
+					         || p.find("win32") != std::string::npos
+					         || p.find("mingw") != std::string::npos)
+						out.os = "windows";
+					else if (p.find("darwin") != std::string::npos
+					         || p.find("macos") != std::string::npos)
+						out.os = "darwin";
 				}
-				if (parts[i].find("windows") != std::string::npos
-				    || parts[i].find("win32") != std::string::npos
-				    || parts[i].find("mingw") != std::string::npos)
-				{
-					os = "windows";
-					break;
-				}
-				if (parts[i].find("darwin") != std::string::npos
-				    || parts[i].find("macos") != std::string::npos)
-				{
-					os = "darwin";
-					break;
-				}
+				if (p == "gnux32" || p == "x32" || p.find("x32") != std::string::npos)
+					out.abi = "gnux32";
+				else if (p.find("musl") != std::string::npos)
+					out.abi = "musl";
+				else if (p.find("android") != std::string::npos)
+					out.abi = "android";
+				else if (p.find("msvc") != std::string::npos)
+					out.abi = "msvc";
+				else if (p.find("mingw") != std::string::npos)
+					out.abi = "gnu";
+				else if (p.find("gnueabihf") != std::string::npos)
+					out.abi = "gnueabihf";
+				else if (p.find("gnueabi") != std::string::npos)
+					out.abi = "gnueabi";
+				else if (p.find("gnu") != std::string::npos)
+					out.abi = "gnu";
+				else if (p.find("eabihf") != std::string::npos)
+					out.abi = "eabihf";
+				else if (p.find("eabi") != std::string::npos)
+					out.abi = "eabi";
 			}
-			return {arch, os};
+			return out;
 		}
 
 		bool TargetsCompatible(std::string_view iface_triple, std::string_view active_triple)
 		{
 			if (iface_triple.empty())
 				return true;
-			const auto a = NormalizeTripleArchOs(iface_triple);
-			const auto b = NormalizeTripleArchOs(active_triple);
-			return !a.first.empty() && a.first == b.first && a.second == b.second;
+			const auto a = NormalizeTripleArchOsAbi(iface_triple);
+			const auto b = NormalizeTripleArchOsAbi(active_triple);
+			if (a.arch.empty() || a.arch != b.arch || a.os != b.os)
+				return false;
+			if (!a.abi.empty() && !b.abi.empty() && a.abi != b.abi)
+				return false;
+			return true;
+		}
+
+		std::string NormalizeLinkObjectPath(const std::string& raw_path)
+		{
+			namespace fs = std::filesystem;
+			std::error_code ec;
+			const fs::path  p(raw_path);
+			if (fs::exists(p, ec))
+			{
+				const fs::path canon = fs::weakly_canonical(p, ec);
+				if (!ec)
+					return canon.string();
+			}
+			return p.lexically_normal().string();
+		}
+
+		void AppendUniqueLinkInputs(
+			const std::vector<std::shared_ptr<LoadedModuleInterface>>& interfaces,
+			std::vector<std::string>&                                  out_objects,
+			std::unordered_set<std::string>&                           seen_objects,
+			std::vector<std::string>&                                  out_libraries,
+			std::unordered_set<std::string>&                           seen_libraries
+		)
+		{
+			for (const auto& iface: interfaces)
+			{
+				if (!iface)
+					continue;
+				const std::string iface_dir = DirectoryOf(iface->source_path);
+				for (const std::string& obj: iface->link_objects)
+				{
+					const std::string resolved =
+						(!obj.empty() && obj.front() != '/' && !iface_dir.empty())
+							? (iface_dir + "/" + obj)
+							: obj;
+					const std::string key = NormalizeLinkObjectPath(resolved);
+					if (seen_objects.insert(key).second)
+						out_objects.push_back(resolved);
+				}
+				for (const std::string& lib: iface->link_libraries)
+					if (seen_libraries.insert(lib).second)
+						out_libraries.push_back(lib);
+			}
 		}
 
 		std::vector<std::shared_ptr<LoadedModuleInterface>> LoadImportedInterfaces(
@@ -293,85 +366,153 @@ namespace Rhenium
 			std::vector<Diagnostic>&        diagnostics
 		)
 		{
-			std::vector<std::shared_ptr<LoadedModuleInterface>> loaded_list;
+			std::vector<std::shared_ptr<LoadedModuleInterface>> ordered_list;
 			if (module.imports.empty())
-				return loaded_list;
+				return ordered_list;
 			const std::string effective_target =
 				active_target_triple.empty() ? HostDefaultTriple() : active_target_triple;
-			std::unordered_map<std::string, std::uint64_t> seen_hashes;
-			for (const ImportDecl& imp: module.imports)
+
+			std::unordered_map<std::string, std::shared_ptr<LoadedModuleInterface>> loaded_by_name;
+			std::unordered_map<std::string, int>                                    visit_state;
+			std::unordered_set<std::string>                                         failed_modules;
+			std::unordered_set<std::string>                                         reported_stale;
+
+			auto load_one = [&](const std::string&              mod_name,
+			                    const std::vector<std::string>& local_paths,
+			                    SourceSpan                      span,
+			                    bool                            is_direct)
+				-> std::shared_ptr<LoadedModuleInterface>
 			{
-				const auto path = ResolveModuleInterfacePath(imp.module_name, search_paths);
+				if (const auto it = loaded_by_name.find(mod_name); it != loaded_by_name.end())
+					return it->second;
+				if (failed_modules.count(mod_name) != 0)
+					return nullptr;
+				const auto path = ResolveModuleInterfacePath(mod_name, local_paths);
 				if (!path)
-					continue;
+					return nullptr;
 				std::string err;
 				auto        iface = ReadModuleInterfaceFile(*path, err);
 				if (!iface)
 				{
+					failed_modules.insert(mod_name);
 					diagnostics.push_back(Diagnostic{
 						DiagnosticSeverity::Error,
 						DiagnosticPhase::Driver,
-						imp.module_span,
-						"failed to load module interface `" + *path + "`",
+						span,
+						"failed to load " + std::string(is_direct ? "" : "transitive ")
+							+ "module interface `" + *path + "`",
 						err,
 					});
-					continue;
+					return nullptr;
 				}
-				if (iface->module_name != imp.module_name)
+				if (iface->module_name != mod_name)
 				{
+					failed_modules.insert(mod_name);
 					diagnostics.push_back(Diagnostic{
 						DiagnosticSeverity::Error,
 						DiagnosticPhase::Driver,
-						imp.module_span,
+						span,
 						"module interface `" + *path + "` declares module `" + iface->module_name
-							+ "`, expected `" + imp.module_name + "`",
+							+ "`, expected `" + mod_name + "`",
 						{},
 					});
-					continue;
+					return nullptr;
 				}
 				if (!TargetsCompatible(iface->target_triple, effective_target))
 				{
+					failed_modules.insert(mod_name);
 					diagnostics.push_back(Diagnostic{
 						DiagnosticSeverity::Error,
 						DiagnosticPhase::Driver,
-						imp.module_span,
+						span,
 						"target mismatch for imported module interface `" + *path + "`",
 						"interface was generated for `" + iface->target_triple
 							+ "`, but current compilation target is `" + effective_target + "`",
 					});
-					continue;
+					return nullptr;
 				}
-				seen_hashes[iface->module_name] = iface->interface_hash;
-				loaded_list.push_back(std::make_shared<LoadedModuleInterface>(std::move(*iface)));
-			}
-			// Also check transitive dependencies on disk for stale interface hashes.
-			for (const auto& iface: loaded_list)
+				auto shared = std::make_shared<LoadedModuleInterface>(std::move(*iface));
+				loaded_by_name.emplace(mod_name, shared);
+				return shared;
+			};
+
+			std::vector<std::string> chain;
+			auto visit = [&](auto&&                                         self,
+			                 const std::shared_ptr<LoadedModuleInterface>&  iface,
+			                 SourceSpan                                     root_span) -> void
 			{
+				if (!iface)
+					return;
+				int& st = visit_state[iface->module_name];
+				if (st == 2)
+					return;
+				if (st == 1)
+				{
+					diagnostics.push_back(Diagnostic{
+						DiagnosticSeverity::Error,
+						DiagnosticPhase::Driver,
+						root_span,
+						"circular module interface dependency involving `" + iface->module_name
+							+ "`",
+						{},
+					});
+					return;
+				}
+				st = 1;
+				chain.push_back(iface->module_name);
+
+				std::vector<std::string> dep_paths = search_paths;
+				if (const std::string iface_dir = DirectoryOf(iface->source_path);
+				    !iface_dir.empty())
+					dep_paths.push_back(iface_dir);
+
 				for (const InterfaceDependency& dep: iface->dependencies)
 				{
-					if (seen_hashes.count(dep.module_name) != 0)
+					auto dep_iface = load_one(dep.module_name, dep_paths, root_span, false);
+					if (!dep_iface)
 						continue;
-					const auto dep_path = ResolveModuleInterfacePath(dep.module_name, search_paths);
-					if (!dep_path)
-						continue;
-					std::string err;
-					auto        dep_iface = ReadModuleInterfaceFile(*dep_path, err);
-					if (dep_iface && dep_iface->interface_hash != dep.interface_hash)
+					if (dep_iface->interface_hash != dep.interface_hash)
 					{
-						diagnostics.push_back(Diagnostic{
-							DiagnosticSeverity::Error,
-							DiagnosticPhase::Driver,
-							SourceSpan{},
-							"stale module interface: `" + iface->module_name
-								+ "` was built against a different interface of `"
-								+ dep.module_name + "`",
-							"rebuild `" + iface->module_name + "` against the current `"
-								+ *dep_path + "`",
-						});
+						const std::string edge_key =
+							iface->module_name + "->" + dep.module_name;
+						if (reported_stale.insert(edge_key).second)
+						{
+							std::string chain_str;
+							for (const std::string& m: chain)
+							{
+								if (!chain_str.empty())
+									chain_str += " -> ";
+								chain_str += m;
+							}
+							chain_str += " -> " + dep.module_name;
+							diagnostics.push_back(Diagnostic{
+								DiagnosticSeverity::Error,
+								DiagnosticPhase::Driver,
+								root_span,
+								"stale module interface: `" + iface->module_name
+									+ "` was built against a different interface of `"
+									+ dep.module_name + "`",
+								"dependency chain: " + chain_str + "; rebuild `"
+									+ iface->module_name + "` against `" + dep_iface->source_path
+									+ "`",
+							});
+						}
 					}
+					self(self, dep_iface, root_span);
 				}
+
+				chain.pop_back();
+				st = 2;
+				ordered_list.push_back(iface);
+			};
+
+			for (const ImportDecl& imp: module.imports)
+			{
+				auto iface = load_one(imp.module_name, search_paths, imp.module_span, true);
+				if (iface)
+					visit(visit, iface, imp.module_span);
 			}
-			return loaded_list;
+			return ordered_list;
 		}
 	}  // namespace
 
@@ -407,12 +548,27 @@ namespace Rhenium
 		if (HasErrors(result.diagnostics))
 			return result;
 
+		{
+			std::unordered_set<std::string> seen_objs;
+			std::unordered_set<std::string> seen_libs;
+			AppendUniqueLinkInputs(
+				loaded_interfaces,
+				result.resolved_link_objects,
+				seen_objs,
+				result.resolved_link_libraries,
+				seen_libs
+			);
+		}
+
 		if (options.interface_path)
 		{
+			std::unordered_set<std::string> direct_names;
+			for (const ImportDecl& imp: parsed.module->imports)
+				direct_names.insert(imp.module_name);
 			std::vector<InterfaceDependency> deps;
-			deps.reserve(loaded_interfaces.size());
 			for (const auto& iface: loaded_interfaces)
-				deps.push_back(InterfaceDependency{iface->module_name, iface->interface_hash});
+				if (direct_names.count(iface->module_name) != 0)
+					deps.push_back(InterfaceDependency{iface->module_name, iface->interface_hash});
 			FunctionOutFieldMaskMap out_field_masks;
 			for (const auto& [fn_name, fn_sym]: semantics.functions)
 			{
@@ -429,14 +585,26 @@ namespace Rhenium
 				deps,
 				InterfaceMetadata{},
 				semantics.function_stack_bytes,
-				out_field_masks
+				out_field_masks,
+				options.cfg_flags
 			);
-			result.interface_hash       = emitted.interface_hash;
-			std::string write_err;
-			if (!WriteModuleInterfaceFile(*options.interface_path, emitted.bytes, write_err))
-				DriverError(result.diagnostics, write_err);
+			if (!emitted.error.empty())
+			{
+				DriverError(
+					result.diagnostics,
+					"cannot emit module interface `" + *options.interface_path + "`",
+					emitted.error
+				);
+			}
 			else
-				result.interface_emitted = true;
+			{
+				result.interface_hash = emitted.interface_hash;
+				std::string write_err;
+				if (!WriteModuleInterfaceFile(*options.interface_path, emitted.bytes, write_err))
+					DriverError(result.diagnostics, write_err);
+				else
+					result.interface_emitted = true;
+			}
 		}
 		if (!HasErrors(result.diagnostics) && options.certificate_path)
 		{
@@ -491,36 +659,25 @@ namespace Rhenium
 
 		if (!HasErrors(result.diagnostics) && options.link && object_path && result.object_emitted)
 		{
-			std::vector<std::string> link_objects;
-			std::vector<std::string> link_libraries;
-			std::unordered_set<std::string> seen_libs;
-			link_objects.push_back(*object_path);
-			link_objects.insert(
-				link_objects.end(),
-				options.extra_link_inputs.begin(),
-				options.extra_link_inputs.end()
-			);
-			for (const auto& iface: loaded_interfaces)
+			std::vector<std::string>        link_objects;
+			std::unordered_set<std::string> seen_objs;
+			auto add_obj = [&](const std::string& p)
 			{
-				const std::string iface_dir = DirectoryOf(iface->source_path);
-				for (const std::string& obj: iface->link_objects)
-				{
-					if (!obj.empty() && obj.front() != '/' && !iface_dir.empty())
-						link_objects.push_back(iface_dir + "/" + obj);
-					else
-						link_objects.push_back(obj);
-				}
-				for (const std::string& lib: iface->link_libraries)
-					if (seen_libs.insert(lib).second)
-						link_libraries.push_back(lib);
-			}
+				if (seen_objs.insert(NormalizeLinkObjectPath(p)).second)
+					link_objects.push_back(p);
+			};
+			add_obj(*object_path);
+			for (const std::string& extra: options.extra_link_inputs)
+				add_obj(extra);
+			for (const std::string& dep_obj: result.resolved_link_objects)
+				add_obj(dep_obj);
 			if (options.output_kind == LinkedOutputKind::StaticLibrary)
 				result.linked_output_emitted =
 					Archive(link_objects, options.output_path, result.diagnostics);
 			else
 				result.linked_output_emitted = Link(
 					link_objects,
-					link_libraries,
+					result.resolved_link_libraries,
 					options.output_path,
 					generated.target_triple,
 					options.output_kind == LinkedOutputKind::SharedLibrary,
@@ -571,8 +728,8 @@ namespace Rhenium
 			ParseResult parsed = Parser(*source).ParseModule();
 			if (HasErrors(parsed.diagnostics) || !parsed.module)
 			{
-				for (Diagnostic& d: parsed.diagnostics)
-					d.message = path + ": " + d.message;
+				result.diagnostic_file   = path;
+				result.diagnostic_source = std::move(*source);
 				Append(result.diagnostics, std::move(parsed.diagnostics));
 				return result;
 			}
@@ -667,6 +824,7 @@ namespace Rhenium
 		};
 
 		std::vector<std::string>        collected_link_objects;
+		std::unordered_set<std::string> seen_link_objects;
 		std::vector<std::string>        collected_link_libraries;
 		std::unordered_set<std::string> seen_link_libraries;
 		std::string                     target_triple = options.target_triple;
@@ -674,7 +832,7 @@ namespace Rhenium
 		{
 			const Unit&    unit = units[order[step]];
 			CompileOptions unit_opts;
-			unit_opts.input_name    = unit.path;
+			unit_opts.input_name             = unit.path;
 			unit_opts.target_triple          = options.target_triple;
 			unit_opts.cpu                    = options.cpu;
 			unit_opts.features               = options.features;
@@ -687,7 +845,7 @@ namespace Rhenium
 			unit_opts.verify_translation     = options.verify_translation;
 			unit_opts.translation_validation = options.translation_validation;
 			unit_opts.check_only             = options.check_only;
-			unit_opts.link          = false;
+			unit_opts.link                   = false;
 			unit_opts.module_paths.push_back(staging_dir);
 			unit_opts.module_paths.insert(
 				unit_opts.module_paths.end(),
@@ -711,52 +869,35 @@ namespace Rhenium
 			CompileResult unit_res = Compile(unit.source, unit_opts);
 			if (HasErrors(unit_res.diagnostics))
 			{
-				for (Diagnostic& d: unit_res.diagnostics)
-					d.message = unit.path + ": " + d.message;
+				result.diagnostic_file   = unit.path;
+				result.diagnostic_source = unit.source;
 				Append(result.diagnostics, std::move(unit_res.diagnostics));
 				cleanup();
 				return result;
 			}
-			// Collect link metadata from external `.rhi` interfaces imported by this unit.
-			for (const std::string& dep_name: unit.imports)
-			{
-				if (module_to_unit.count(dep_name) != 0)
-					continue;
-				if (const auto rhi_path =
-				        ResolveModuleInterfacePath(dep_name, unit_opts.module_paths))
-				{
-					std::string err;
-					if (auto iface = ReadModuleInterfaceFile(*rhi_path, err))
-					{
-						const std::string iface_dir = DirectoryOf(iface->source_path);
-						for (const std::string& obj: iface->link_objects)
-						{
-							if (!obj.empty() && obj.front() != '/' && !iface_dir.empty())
-								collected_link_objects.push_back(iface_dir + "/" + obj);
-							else
-								collected_link_objects.push_back(obj);
-						}
-						for (const std::string& lib: iface->link_libraries)
-							if (seen_link_libraries.insert(lib).second)
-								collected_link_libraries.push_back(lib);
-					}
-				}
-			}
+			for (const std::string& obj: unit_res.resolved_link_objects)
+				if (seen_link_objects.insert(NormalizeLinkObjectPath(obj)).second)
+					collected_link_objects.push_back(obj);
+			for (const std::string& lib: unit_res.resolved_link_libraries)
+				if (seen_link_libraries.insert(lib).second)
+					collected_link_libraries.push_back(lib);
 		}
 
 		if (!options.check_only && options.link && !object_paths.empty())
 		{
-			std::vector<std::string> all_inputs = object_paths;
-			all_inputs.insert(
-				all_inputs.end(),
-				options.extra_link_inputs.begin(),
-				options.extra_link_inputs.end()
-			);
-			all_inputs.insert(
-				all_inputs.end(),
-				collected_link_objects.begin(),
-				collected_link_objects.end()
-			);
+			std::vector<std::string>        all_inputs;
+			std::unordered_set<std::string> seen_all;
+			auto add_input = [&](const std::string& p)
+			{
+				if (seen_all.insert(NormalizeLinkObjectPath(p)).second)
+					all_inputs.push_back(p);
+			};
+			for (const std::string& p: object_paths)
+				add_input(p);
+			for (const std::string& p: options.extra_link_inputs)
+				add_input(p);
+			for (const std::string& p: collected_link_objects)
+				add_input(p);
 			if (options.output_kind == LinkedOutputKind::StaticLibrary)
 				result.linked_output_emitted =
 					Archive(all_inputs, options.output_path, result.diagnostics);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -232,12 +233,48 @@ namespace Rhenium
 			return out;
 		}
 
+		bool IsExactSmallIntegerDecimal(std::string_view cleaned, double parsed)
+		{
+			if (!std::isfinite(parsed) || parsed != std::trunc(parsed)
+			    || std::fabs(parsed) > 9007199254740992.0)
+				return false;
+			// Any hexadecimal float or scientific notation with negative exponent
+			// or nonzero fractional digit after `.` could differ in binary128 from
+			// its double approximation (e.g. `1e-400`, `1.00000000000000000001`).
+			if (cleaned.find('p') != std::string_view::npos
+			    || cleaned.find('P') != std::string_view::npos
+			    || cleaned.find('x') != std::string_view::npos
+			    || cleaned.find('X') != std::string_view::npos)
+				return false;
+			if (cleaned.find('e') != std::string_view::npos
+			    || cleaned.find('E') != std::string_view::npos)
+				return false;
+			const std::size_t dot = cleaned.find('.');
+			if (dot != std::string_view::npos)
+			{
+				for (std::size_t i = dot + 1; i < cleaned.size(); ++i)
+					if (cleaned[i] != '0')
+						return false;
+			}
+			// Also verify integer part is <= 15 digits so no rounding happened in strtod.
+			std::size_t i = 0;
+			if (i < cleaned.size() && (cleaned[i] == '+' || cleaned[i] == '-'))
+				++i;
+			while (i < cleaned.size() && cleaned[i] == '0')
+				++i;
+			const std::size_t end = dot == std::string_view::npos ? cleaned.size() : dot;
+			return end >= i && (end - i) <= 15;
+		}
+
 		bool ParseFloatLiteralValue(
 			std::string_view text,
 			std::uint32_t    bit_width,
-			std::uint64_t&   bits_out
+			std::uint64_t&   bits_out,
+			bool*            exact_out = nullptr
 		)
 		{
+			if (exact_out)
+				*exact_out = true;
 			for (std::string_view suffix: {"float128", "float64", "float32", "float16"})
 			{
 				if (text.size() > suffix.size()
@@ -256,6 +293,7 @@ namespace Rhenium
 				return false;
 			char*  end = nullptr;
 			double val = 0.0;
+			errno      = 0;
 			if (bit_width == 32)
 			{
 				const float fv = std::strtof(cleaned.c_str(), &end);
@@ -268,6 +306,8 @@ namespace Rhenium
 				val = std::strtod(cleaned.c_str(), &end);
 				if (end == cleaned.c_str() || *end != '\0')
 					return false;
+				if (bit_width == 128 && exact_out)
+					*exact_out = (errno == 0) && IsExactSmallIntegerDecimal(cleaned, val);
 			}
 			std::memcpy(&bits_out, &val, sizeof(bits_out));
 			return true;
@@ -1810,16 +1850,19 @@ namespace Rhenium
 								InRange(instruction.type, m_module.types.size())
 									? m_module.types[instruction.type.value].bit_width
 									: 64;
-							std::uint64_t bits = 0;
+							std::uint64_t bits  = 0;
+							bool          exact = true;
 							if (instruction.member
 							    && ParseFloatLiteralValue(
 									   m_module.String(instruction.member),
 									   bw,
-									   bits
+									   bits,
+									   &exact
 								   ))
 							{
 								term.value       = bits;
 								term.is_negative = false;
+								term.is_wrapping = !exact;
 							}
 							else
 							{
@@ -3343,7 +3386,45 @@ namespace Rhenium
 			if (term->operation == TermOperation::Constant)
 				return term->is_negative ? Congruence::Unknown() : Congruence::Exact(term->value);
 			if (term->operation == TermOperation::Convert)
-				return EvaluateCongruence(term->left, facts);
+			{
+				const VerificationType* dst_ty = Type(term_id);
+				const VerificationType* src_ty = Type(term->left);
+				if (!dst_ty || !src_ty)
+					return Congruence::Unknown();
+				if (dst_ty->kind == VerificationTypeKind::Bool)
+					return src_ty->kind == VerificationTypeKind::Bool
+					         ? EvaluateCongruence(term->left, facts)
+					         : Congruence::Unknown();
+				if (dst_ty->kind != VerificationTypeKind::Integer
+				    && dst_ty->kind != VerificationTypeKind::Enum)
+					return Congruence::Unknown();
+				const Congruence src_cg = EvaluateCongruence(term->left, facts);
+				if (!src_cg.known)
+					return Congruence::Unknown();
+				if (term->is_wrapping)
+				{
+					if (dst_ty->is_signed || dst_ty->bit_width == 0 || dst_ty->bit_width > 64)
+						return Congruence::Unknown();
+					const std::uint64_t mask =
+						dst_ty->bit_width == 64
+							? ~std::uint64_t{0}
+							: ((std::uint64_t{1} << dst_ty->bit_width) - 1u);
+					if (src_cg.modulus == 0)
+						return Congruence::Exact(src_cg.residue & mask);
+					// Only a power-of-two modulus dividing `2^bit_width` survives
+					// modulo-`2^bit_width` truncation!
+					const bool is_pow2 =
+						src_cg.modulus > 1 && (src_cg.modulus & (src_cg.modulus - 1u)) == 0;
+					const bool divides_width =
+						is_pow2
+						&& (dst_ty->bit_width == 64
+						    || src_cg.modulus <= (std::uint64_t{1} << dst_ty->bit_width));
+					if (divides_width)
+						return Congruence{true, src_cg.modulus, src_cg.residue % src_cg.modulus};
+					return Congruence::Unknown();
+				}
+				return src_cg;
+			}
 			if (term->operation == TermOperation::Conditional)
 			{
 				const Term* choice = m_terms.Get(term->right);
@@ -4061,14 +4142,34 @@ namespace Rhenium
 						const auto   p4       = Mul128(left.upper, scale_hi);
 						if (!p1 || !p2 || !p3 || !p4)
 							return Interval::Unknown();
-						return fit_domain(IntersectIntervals(
-							Interval{
-								true,
-								std::min({*p1, *p2, *p3, *p4}),
-								std::max({*p1, *p2, *p3, *p4}),
-							},
-							bit_interval
-						));
+						const Interval unmasked{
+							true,
+							std::min({*p1, *p2, *p3, *p4}),
+							std::max({*p1, *p2, *p3, *p4}),
+						};
+						if (term->is_wrapping)
+						{
+							const VerificationType* ty = Type(term_id);
+							if (!ty || !HasCompactDomain(*ty))
+								return Interval::Unknown();
+							if (FitsType(unmasked.lower, *ty) && FitsType(unmasked.upper, *ty))
+								return IntersectIntervals(unmasked, bit_interval);
+							if (unmasked.lower == unmasked.upper && !ty->is_signed
+							    && ty->bit_width <= 64 && unmasked.lower >= 0)
+							{
+								const std::uint64_t mask =
+									ty->bit_width == 64
+										? ~std::uint64_t{0}
+										: ((std::uint64_t{1} << ty->bit_width) - 1u);
+								return Interval::Exact(
+									static_cast<Int128>(
+										static_cast<std::uint64_t>(unmasked.lower) & mask
+									)
+								);
+							}
+							return IntersectIntervals(DeclaredInterval(*ty), bit_interval);
+						}
+						return fit_domain(IntersectIntervals(unmasked, bit_interval));
 					}
 				case TermOperation::Less:
 					if (left.upper < right.lower) return Interval::Exact(1);
@@ -4522,7 +4623,8 @@ namespace Rhenium
 							pos_term = diff.coefficients[1].term;
 							neg_term = diff.coefficients[0].term;
 						}
-						if (pos_term != InvalidTerm && neg_term != InvalidTerm)
+						if (pos_term != InvalidTerm && neg_term != InvalidTerm
+						    && !(pos_term == left && neg_term == right))
 						{
 							if ((diff.constant.negative || diff.constant.magnitude.IsZero())
 							    && ProvesTermLessEqual(pos_term, neg_term, facts, cache))
@@ -4900,7 +5002,22 @@ namespace Rhenium
 					{
 						const double v = DecodeFloatBits(term->value);
 						if (std::isfinite(v))
-							computed = QuantizeFloatInterval(v, v, bw);
+						{
+							if (bw == 128 && term->is_wrapping)
+							{
+								// Non-exact binary128 literal (e.g. `1e-400`, `1.00000000000000000001`):
+								// unconditionally enclose in `[nextafter(v, -inf), nextafter(v, +inf)]`
+								// so double rounding never collapses a distinct quad value to an integer.
+								const double lo =
+									std::nextafter(v, -std::numeric_limits<double>::infinity());
+								const double hi =
+									std::nextafter(v, std::numeric_limits<double>::infinity());
+								if (std::isfinite(lo) && std::isfinite(hi))
+									computed = FloatRange{false, true, true, true, true, lo, hi};
+							}
+							else
+								computed = QuantizeFloatInterval(v, v, bw);
+						}
 						else
 							computed = FloatRange::Exact(v);
 					}
@@ -5092,7 +5209,44 @@ namespace Rhenium
 								lo              = std::min({c1, c2, c3, c4});
 								hi              = std::max({c1, c2, c3, c4});
 							}
-							computed = QuantizeFloatInterval(lo, hi, bw);
+							if (bw == 128)
+							{
+								auto f64_exact_int = [](double v)
+								{
+									return std::isfinite(v) && v == std::trunc(v)
+									    && std::fabs(v) <= 9007199254740992.0;
+								};
+								const bool inputs_exact_int =
+									a.lower == a.upper && b.lower == b.upper
+									&& f64_exact_int(a.lower) && f64_exact_int(b.lower);
+								bool result_exact_int = false;
+								if (inputs_exact_int && f64_exact_int(lo) && lo == hi)
+								{
+									if (term->operation == TermOperation::FloatAdd
+									    || term->operation == TermOperation::FloatSubtract)
+										result_exact_int = true;
+									else if (term->operation == TermOperation::FloatMultiply)
+										result_exact_int =
+											std::fabs(a.lower) <= 67108864.0
+											&& std::fabs(b.lower) <= 67108864.0;
+									else if (term->operation == TermOperation::FloatDivide)
+										result_exact_int = (b.lower != 0.0)
+										                && (lo * b.lower == a.lower);
+								}
+								if (result_exact_int)
+									computed = FloatRange{false, true, true, true, true, lo, hi};
+								else if (std::isfinite(lo) && std::isfinite(hi))
+								{
+									const double wlo =
+										std::nextafter(lo, -std::numeric_limits<double>::infinity());
+									const double whi =
+										std::nextafter(hi, std::numeric_limits<double>::infinity());
+									if (std::isfinite(wlo) && std::isfinite(whi))
+										computed = FloatRange{false, true, true, true, true, wlo, whi};
+								}
+							}
+							else
+								computed = QuantizeFloatInterval(lo, hi, bw);
 						}
 						break;
 					}
@@ -6412,7 +6566,181 @@ namespace Rhenium
 					expression.valid = add_constant(term->value, term->is_negative);
 					return expression.valid;
 				case TermOperation::Convert:
-					return AddAffineTerm(expression, term->left, multiplier, facts);
+					{
+						if (term->is_wrapping)
+							break;
+						const VerificationType* dst_ty = Type(term_id);
+						const VerificationType* src_ty = Type(term->left);
+						if (!dst_ty || !src_ty)
+							break;
+						if (dst_ty->kind == VerificationTypeKind::Bool
+						    && src_ty->kind != VerificationTypeKind::Bool)
+							break;
+						const bool dst_is_int =
+							dst_ty->kind == VerificationTypeKind::Integer
+							|| dst_ty->kind == VerificationTypeKind::Enum;
+						const bool src_is_int =
+							src_ty->kind == VerificationTypeKind::Integer
+							|| src_ty->kind == VerificationTypeKind::Enum
+							|| src_ty->kind == VerificationTypeKind::Bool;
+						if (!dst_is_int || !src_is_int)
+							break;
+						const Interval src_dom = DeclaredInterval(*src_ty);
+						const Interval dst_dom = DeclaredInterval(*dst_ty);
+						const bool     widening_exact =
+							src_dom.known && dst_dom.known && src_dom.lower >= dst_dom.lower
+							&& src_dom.upper <= dst_dom.upper;
+						if (!widening_exact)
+						{
+							if (!facts)
+								break;
+							// Pure read-only bounded interval lookup (never touches
+							// m_query_generation / m_query_relations or recurses into
+							// AddAffineTerm) so narrowing conversions like `u32(i)` and
+							// `u32(i + 1)` with relational bounds `i < end <= n <= 131072`
+							// still verify while unsound narrowing conversions stay blocked.
+							auto quick_interval = [&](auto&& self, TermId tid, int depth) -> Interval
+							{
+								if (depth > 6 || tid == InvalidTerm)
+									return Interval::Unknown();
+								const TermId canon = CanonicalAlias(tid, *facts);
+								Interval     iv    = Interval::Unknown();
+								auto         tighten = [&](const Interval& other)
+								{
+									if (!other.known)
+										return;
+									iv = iv.known ? IntersectIntervals(iv, other) : other;
+								};
+								if (const VerificationType* ty = Type(canon))
+									tighten(DeclaredInterval(*ty));
+								if (const Interval* known = facts->intervals.Get(canon))
+									tighten(*known);
+								if (canon != tid)
+								{
+									if (const Interval* known = facts->intervals.Get(tid))
+										tighten(*known);
+								}
+								if (const TermId* src = facts->value_sources.Get(canon);
+								    src && *src != canon)
+									tighten(self(self, *src, depth + 1));
+								if (const Term* t = m_terms.Get(canon))
+								{
+									if (t->operation == TermOperation::Constant)
+										tighten(Interval::Exact(ConstantTermValue(*t)));
+									else if (t->operation == TermOperation::Length)
+										tighten(EvaluateLength(t->left, *facts));
+									else if (!t->is_wrapping
+									         && (t->operation == TermOperation::Add
+									             || t->operation == TermOperation::Subtract))
+									{
+										const Interval a = self(self, t->left, depth + 1);
+										const Interval b = self(self, t->right, depth + 1);
+										if (a.known && b.known)
+										{
+											if (t->operation == TermOperation::Add)
+											{
+												const auto lo = Add128(a.lower, b.lower);
+												const auto hi = Add128(a.upper, b.upper);
+												if (lo && hi)
+													tighten(Interval{true, *lo, *hi});
+											}
+											else
+											{
+												const auto lo = Sub128(a.lower, b.upper);
+												const auto hi = Sub128(a.upper, b.lower);
+												if (lo && hi)
+													tighten(Interval{true, *lo, *hi});
+											}
+										}
+									}
+								}
+								if (depth <= 2)
+								{
+									SmallVector<std::pair<TermId, bool>, 24> work;
+									SmallVector<TermId, 24>                  seen;
+									work.push_back({canon, false});
+									seen.push_back(canon);
+									while (!work.empty() && seen.size() < 24)
+									{
+										const auto [cur, strict_so_far] = work.back();
+										work.pop_back();
+										auto apply_upper = [&](const Interval& uiv, bool strict)
+										{
+											if (!uiv.known)
+												return;
+											Int128 hi = uiv.upper;
+											if (strict)
+											{
+												const auto dec = Sub128(hi, 1);
+												if (!dec)
+													return;
+												hi = *dec;
+											}
+											const Int128 lo = iv.known ? iv.lower : kInt128Min;
+											if (lo <= hi)
+												tighten(Interval{true, lo, hi});
+										};
+										if (cur != canon)
+										{
+											if (const Interval* k = facts->intervals.Get(cur))
+												apply_upper(*k, strict_so_far);
+											if (const Term* ct = m_terms.Get(cur))
+											{
+												if (ct->operation == TermOperation::Constant)
+													apply_upper(
+														Interval::Exact(ConstantTermValue(*ct)),
+														strict_so_far
+													);
+												else if (ct->operation == TermOperation::Length)
+													apply_upper(
+														EvaluateLength(ct->left, *facts),
+														strict_so_far
+													);
+											}
+										}
+										auto enqueue = [&](TermId raw_next, bool edge_strict)
+										{
+											const TermId next = CanonicalAlias(raw_next, *facts);
+											if (seen.size() < 24
+											    && std::find(seen.begin(), seen.end(), next)
+											           == seen.end())
+											{
+												seen.push_back(next);
+												work.push_back(
+													{next, strict_so_far || edge_strict}
+												);
+											}
+										};
+										if (const TermId* src = facts->value_sources.Get(cur);
+										    src && *src != cur)
+											enqueue(*src, false);
+										for (auto it = std::lower_bound(
+												 facts->less_equal.begin(),
+												 facts->less_equal.end(),
+												 std::pair<TermId, TermId>{cur, InvalidTerm}
+											 );
+										     it != facts->less_equal.end() && it->first == cur;
+										     ++it)
+											enqueue(it->second, false);
+										for (auto it = std::lower_bound(
+												 facts->less_than.begin(),
+												 facts->less_than.end(),
+												 std::pair<TermId, TermId>{cur, InvalidTerm}
+											 );
+										     it != facts->less_than.end() && it->first == cur;
+										     ++it)
+											enqueue(it->second, true);
+									}
+								}
+								return iv;
+							};
+							const Interval src_iv = quick_interval(quick_interval, term->left, 0);
+							if (!src_iv.known || !FitsType(src_iv.lower, *dst_ty)
+							    || !FitsType(src_iv.upper, *dst_ty))
+								break;
+						}
+						return AddAffineTerm(expression, term->left, multiplier, facts);
+					}
 				case TermOperation::Negate:
 					if (!term->is_wrapping && multiplier != std::numeric_limits<std::int64_t>::min())
 						return AddAffineTerm(expression, term->left, -multiplier, facts);
@@ -8239,16 +8567,36 @@ namespace Rhenium
 								const SmtExprId b = translate_term(t.right, depth + 1);
 								if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
 								{
-									SmtExprKind op = SmtExprKind::BitAnd;
-									if (t.operation == TermOperation::BitOr)
-										op = SmtExprKind::BitOr;
-									else if (t.operation == TermOperation::BitXor)
-										op = SmtExprKind::BitXor;
-									else if (t.operation == TermOperation::ShiftLeft)
-										op = SmtExprKind::Shl;
-									else if (t.operation == TermOperation::ShiftRight)
-										op = SmtExprKind::Shr;
-									e = query.Binary(op, a, b);
+									if (t.operation == TermOperation::ShiftLeft && t.is_wrapping)
+									{
+										if (ty->bit_width >= 1 && ty->bit_width <= 62)
+										{
+											const SmtExprId mod_val =
+												query.IntConst(SmtInt128{1} << ty->bit_width);
+											e = query.Binary(
+												SmtExprKind::Mod,
+												query.Binary(SmtExprKind::Shl, a, b),
+												mod_val
+											);
+										}
+										else
+										{
+											e = get_or_add_leaf(tid, true);
+										}
+									}
+									else
+									{
+										SmtExprKind op = SmtExprKind::BitAnd;
+										if (t.operation == TermOperation::BitOr)
+											op = SmtExprKind::BitOr;
+										else if (t.operation == TermOperation::BitXor)
+											op = SmtExprKind::BitXor;
+										else if (t.operation == TermOperation::ShiftLeft)
+											op = SmtExprKind::Shl;
+										else if (t.operation == TermOperation::ShiftRight)
+											op = SmtExprKind::Shr;
+										e = query.Binary(op, a, b);
+									}
 								}
 							}
 							else
@@ -8927,8 +9275,14 @@ namespace Rhenium
 		{
 			if (!HasCompactDomain(type))
 				return {};
-			const Int128 lo = TypeMinimum(type);
-			const Int128 hi = TypeMaximum(type);
+			const Int128   lo   = TypeMinimum(type);
+			const Int128   hi   = TypeMaximum(type);
+			const Interval l_iv = (operation == VerificationOperation::CheckedShiftLeft)
+			                          ? EvaluateTerm(left_term, facts)
+			                          : Interval{};
+			const Interval r_iv = (operation == VerificationOperation::CheckedShiftLeft)
+			                          ? EvaluateTerm(right_term, facts)
+			                          : Interval{};
 			return RunSmtFallback(
 				VerificationObligationKind::ArithmeticFits,
 				facts,
@@ -8947,6 +9301,48 @@ namespace Rhenium
 						res = q.Binary(SmtExprKind::Sub, l, r);
 					else if (operation == VerificationOperation::CheckedMultiply)
 						res = q.Binary(SmtExprKind::Mul, l, r);
+					else if (operation == VerificationOperation::CheckedShiftLeft)
+					{
+						if (r_iv.known && r_iv.lower == r_iv.upper && r_iv.lower >= 0
+						    && r_iv.lower < static_cast<Int128>(type.bit_width)
+						    && r_iv.lower < 126)
+						{
+							const Int128 factor = static_cast<Int128>(
+								UInt128{1} << static_cast<unsigned>(r_iv.lower)
+							);
+							res = q.Binary(SmtExprKind::Mul, l, q.IntConst(factor));
+						}
+						else if (l_iv.known)
+						{
+							Int128 max_k = -1;
+							const std::uint32_t limit = std::min<std::uint32_t>(type.bit_width, 126u);
+							for (std::uint32_t k = 0; k < limit; ++k)
+							{
+								const Int128 factor = static_cast<Int128>(UInt128{1} << k);
+								const auto   p_lo   = Mul128(l_iv.lower, factor);
+								const auto   p_hi   = Mul128(l_iv.upper, factor);
+								if (p_lo && p_hi && FitsType(*p_lo, type) && FitsType(*p_hi, type))
+									max_k = static_cast<Int128>(k);
+								else
+									break;
+							}
+							if (max_k < 0)
+								return kInvalidSmtExpr;
+							const SmtExprId l_ok = q.Binary(
+								SmtExprKind::And,
+								q.Binary(SmtExprKind::Ge, l, q.IntConst(l_iv.lower)),
+								q.Binary(SmtExprKind::Le, l, q.IntConst(l_iv.upper))
+							);
+							const SmtExprId r_ok = q.Binary(
+								SmtExprKind::And,
+								q.Binary(SmtExprKind::Ge, r, q.IntConst(0)),
+								q.Binary(SmtExprKind::Le, r, q.IntConst(max_k))
+							);
+							return q.Binary(SmtExprKind::And, l_ok, r_ok);
+						}
+						else
+							return kInvalidSmtExpr;
+					}
 					else
 						return kInvalidSmtExpr;
 					return q.Binary(
@@ -10497,12 +10893,19 @@ namespace Rhenium
 					break;
 				const std::uint32_t idx = param_index++;
 				param_places.emplace_back(symbol.place, idx);
-				const ValueId arg_val = caller.operands[call.first_operand + idx];
+				const ValueId arg_val  = caller.operands[call.first_operand + idx];
 				const TermId  arg_term = m_terms.ForValue(caller.id, arg_val);
-				sub.Add(PlaceKey{callee.id, symbol.place}, arg_term);
-				// Also bind struct field sub-places if callee accesses param.field in ensures.
+				const TermId  bound_arg =
+					(!symbol.out && idx < old_arg_terms.size()
+					 && old_arg_terms[idx] != InvalidTerm)
+						? old_arg_terms[idx]
+						: arg_term;
+				sub.Add(PlaceKey{callee.id, symbol.place}, bound_arg);
+				// Also bind struct field sub-places if callee accesses param.field in ensures,
+				// unless a by-value struct argument was snapshotted because it aliased an `out`.
 				const VerificationType* ptype = Type(symbol.type);
-				if (ptype && ptype->kind == VerificationTypeKind::Struct)
+				if (ptype && ptype->kind == VerificationTypeKind::Struct
+				    && (symbol.out || bound_arg == arg_term))
 				{
 					const VerificationInstruction* def =
 						InRange(arg_val, caller.values.size())
@@ -10639,11 +11042,48 @@ namespace Rhenium
 			const TermId call_term = instruction.result
 			                       ? m_terms.ForValue(function.id, instruction.result)
 			                       : InvalidTerm;
-			// Capture pre-call argument snapshots for `old(...)` BEFORE call effects erase `out`
-			// places.
+			// Capture pre-call argument snapshots for BOTH `out` parameters AND any
+			// by-value argument whose term depends on ANY place written by the call
+			// (e.g. `f(out x, x)` or `f(out y, out x)` with `y == x`).
 			SmallVector<TermId, 16> old_arg_terms;
 			if (callee.has_explicit_ensures)
 			{
+				SmallVector<PlaceId, 16> written_places;
+				for (std::uint32_t ei = instruction.first_effect;
+				     ei < instruction.first_effect + instruction.effect_count;
+				     ++ei)
+					if (function.effects[ei].kind == VerificationEffectKind::WritePlace
+					    && function.effects[ei].place)
+						written_places.push_back(function.effects[ei].place);
+				{
+					std::uint32_t pi = 0;
+					for (const VerificationSymbol& parameter: callee.symbols)
+					{
+						if (parameter.kind != VerificationSymbolKind::Parameter)
+							continue;
+						if (pi >= instruction.operand_count)
+							break;
+						if (parameter.out)
+						{
+							const TermId raw_a = m_terms.ForValue(
+								function.id,
+								function.operands[instruction.first_operand + pi]
+							);
+							if (const Term* rn = m_terms.Get(raw_a);
+							    rn && rn->operation == TermOperation::Place && rn->place)
+								written_places.push_back(rn->place);
+						}
+						++pi;
+					}
+				}
+				auto depends_on_any_written = [&](TermId t) -> bool
+				{
+					for (PlaceId wp: written_places)
+						if (m_terms.DependsOn(t, m_terms.BeginDependencyQuery(function.id, wp)))
+							return true;
+					return false;
+				};
+
 				std::uint32_t param_index = 0;
 				for (const VerificationSymbol& parameter: callee.symbols)
 				{
@@ -10656,37 +11096,29 @@ namespace Rhenium
 					const TermId raw_arg  = m_terms.ForValue(function.id, arg_val);
 					const TermId arg_term = CanonicalAlias(raw_arg, facts);
 					TermId       old_term = arg_term;
-					if (parameter.out)
+					const bool   needs_snapshot =
+						parameter.out || depends_on_any_written(raw_arg)
+						|| depends_on_any_written(arg_term);
+					if (needs_snapshot)
 					{
-						PlaceId written_place;
-						if (const Term* raw_node = m_terms.Get(raw_arg);
-						    raw_node && raw_node->operation == TermOperation::Place)
-							written_place = raw_node->place;
 						const Interval          iv       = EvaluateTerm(arg_term, facts);
 						const VerificationType* arg_type = Type(arg_term);
 						TermId                  reusable = InvalidTerm;
-						if (arg_term != raw_arg)
+						if (arg_term != raw_arg && !depends_on_any_written(arg_term))
 							reusable = arg_term;
 						else
 						{
 							for (TermId alias: facts.aliases.Keys())
 								if (const TermId* root = facts.aliases.Get(alias);
-								    root && *root == raw_arg && alias != raw_arg)
+								    root && *root == raw_arg && alias != raw_arg
+								    && !depends_on_any_written(alias))
 								{
 									reusable = alias;
 									break;
 								}
 							if (reusable == InvalidTerm)
 								if (const TermId* src = facts.value_sources.Get(arg_term);
-								    src && *src != arg_term
-								    && (!written_place
-								        || !m_terms.DependsOn(
-											   *src,
-											   m_terms.BeginDependencyQuery(
-												   function.id,
-												   written_place
-											   )
-										   )))
+								    src && *src != arg_term && !depends_on_any_written(*src))
 									reusable = *src;
 							if (reusable == InvalidTerm)
 							{
@@ -10707,14 +11139,7 @@ namespace Rhenium
 											   std::pair<TermId, TermId>{candidate, arg_term}
 										   ))
 										continue;
-									if (!written_place
-									    || !m_terms.DependsOn(
-											   candidate,
-											   m_terms.BeginDependencyQuery(
-												   function.id,
-												   written_place
-											   )
-										   ))
+									if (!depends_on_any_written(candidate))
 									{
 										reusable = candidate;
 										break;
@@ -10773,9 +11198,11 @@ namespace Rhenium
 							SmallVector<std::pair<TermId, TermId>, 8> copy_le;
 							for (const auto& rel: facts.less_equal)
 							{
-								if (rel.first == arg_term && rel.second != arg_term)
+								if (rel.first == arg_term && rel.second != arg_term
+								    && !depends_on_any_written(rel.second))
 									copy_le.emplace_back(old_term, rel.second);
-								else if (rel.second == arg_term && rel.first != arg_term)
+								else if (rel.second == arg_term && rel.first != arg_term
+								         && !depends_on_any_written(rel.first))
 									copy_le.emplace_back(rel.first, old_term);
 							}
 							for (const auto& rel: copy_le)
@@ -10783,9 +11210,11 @@ namespace Rhenium
 							SmallVector<std::pair<TermId, TermId>, 8> copy_lt;
 							for (const auto& rel: facts.less_than)
 							{
-								if (rel.first == arg_term && rel.second != arg_term)
+								if (rel.first == arg_term && rel.second != arg_term
+								    && !depends_on_any_written(rel.second))
 									copy_lt.emplace_back(old_term, rel.second);
-								else if (rel.second == arg_term && rel.first != arg_term)
+								else if (rel.second == arg_term && rel.first != arg_term
+								         && !depends_on_any_written(rel.first))
 									copy_lt.emplace_back(rel.first, old_term);
 							}
 							for (const auto& rel: copy_lt)
@@ -12285,21 +12714,49 @@ namespace Rhenium
 			if (IsContradictory(body_facts))
 				return;
 
-			std::vector<std::pair<BlockId, Facts>> work;
-			SmallVector<BlockId, 16>               visited;
-			work.emplace_back(instruction.sub_block, std::move(body_facts));
-			while (!work.empty() && visited.size() < 32)
+			// Proper forward dataflow with sound fact joining over the `forall`
+			// body DAG so every incoming path into a short-circuit/ternary merge
+			// block (e.g. `(i == 0 || true) && (1u8 / i == 1)`) is checked!
+			std::vector<BlockId> topo_blocks;
 			{
-				BlockId blk = work.back().first;
-				Facts   bf  = std::move(work.back().second);
-				work.pop_back();
-				if (std::find(visited.begin(), visited.end(), blk) != visited.end())
+				std::vector<BlockId> rpo;
+				std::vector<std::uint8_t> color(function.blocks.size(), 0);
+				auto dfs = [&](const auto& self, BlockId bid) -> void
+				{
+					if (!InRange(bid, function.blocks.size()) || color[bid.value] != 0)
+						return;
+					color[bid.value] = 1;
+					const VerificationTerminator& term = function.blocks[bid.value].terminator;
+					for (std::uint32_t ei = term.first_edge; ei < term.first_edge + term.edge_count;
+					     ++ei)
+						if (ei < function.edges.size())
+							self(self, function.edges[ei].to);
+					color[bid.value] = 2;
+					rpo.push_back(bid);
+				};
+				dfs(dfs, instruction.sub_block);
+				std::reverse(rpo.begin(), rpo.end());
+				topo_blocks = std::move(rpo);
+			}
+			std::vector<std::optional<Facts>> in_facts(function.blocks.size());
+			in_facts[instruction.sub_block.value] = std::move(body_facts);
+			for (BlockId blk: topo_blocks)
+			{
+				if (!in_facts[blk.value])
 					continue;
-				visited.push_back(blk);
-				TransferResult tr = TransferBlock(function, blk, std::move(bf), true);
-				for (auto& succ: tr.successors)
-					if (!IsContradictory(succ.second))
-						work.push_back(std::move(succ));
+				TransferResult tr = TransferBlock(function, blk, *in_facts[blk.value], true);
+				for (auto& [succ, sf]: tr.successors)
+				{
+					if (!InRange(succ, in_facts.size()) || IsContradictory(sf))
+						continue;
+					if (!in_facts[succ.value])
+						in_facts[succ.value] = std::move(sf);
+					else
+					{
+						Facts joined = JoinFacts(*in_facts[succ.value], sf);
+						in_facts[succ.value] = std::move(joined);
+					}
+				}
 			}
 		}
 
@@ -13437,10 +13894,78 @@ namespace Rhenium
 				const VerificationType* type       = Type(instruction.type);
 				const Interval          left_iv    = EvaluateTerm(left_term, facts);
 				const Interval          amount     = EvaluateTerm(right_term, facts);
-				const bool              shift_defined =
-					instruction.operation != VerificationOperation::CheckedShiftLeft
-					|| (type && amount.known && amount.lower >= 0
-					    && amount.upper < static_cast<Int128>(type->bit_width));
+				bool                    shift_count_proved = true;
+				if (instruction.operation == VerificationOperation::CheckedShiftLeft)
+				{
+					shift_count_proved = type && amount.known && amount.lower >= 0
+					                  && amount.upper < static_cast<Int128>(type->bit_width);
+					if (emit)
+					{
+						SmtFallbackOutcome shift_smt;
+						if (!shift_count_proved && type)
+						{
+							const Int128 bw = static_cast<Int128>(type->bit_width);
+							shift_smt       = RunSmtFallback(
+                                VerificationObligationKind::ShiftCountInRange,
+                                facts,
+                                [&](SmtQuery&                               q,
+                                    const std::function<SmtExprId(TermId)>& tr_val,
+                                    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+                                {
+                                    const SmtExprId s = tr_val(right_term);
+                                    if (s == kInvalidSmtExpr)
+                                        return kInvalidSmtExpr;
+                                    return q.Binary(
+                                        SmtExprKind::And,
+                                        q.Binary(SmtExprKind::Ge, s, q.IntConst(0)),
+                                        q.Binary(SmtExprKind::Lt, s, q.IntConst(bw))
+                                    );
+                                }
+                            );
+						}
+						shift_count_proved = shift_count_proved || shift_smt.proved;
+						ProofWitness spw;
+						if (shift_smt.proof)
+						{
+							spw.kind   = ProofWitnessKind::FarkasTree;
+							spw.farkas = std::move(*shift_smt.proof);
+						}
+						else if (type && amount.known && amount.lower >= 0
+						         && amount.upper < static_cast<Int128>(type->bit_width))
+						{
+							spw.kind             = ProofWitnessKind::IntervalArithmetic;
+							spw.lhs              = KernelInterval{amount.lower, amount.upper};
+							spw.target_bit_width = type->bit_width;
+						}
+						else
+						{
+							spw.rule_name = "shift_domain";
+						}
+						Obligation(
+							VerificationObligationKind::ShiftCountInRange,
+							ValueOrigin(
+								function,
+								function.operands[instruction.first_operand + 1]
+							),
+							shift_count_proved,
+							instruction.is_augmented_assignment
+								? "cannot establish that augmented-assignment shift count is "
+								  "below the target width"
+								: "cannot establish that shift count is below the left operand "
+								  "width",
+							{},
+							std::move(shift_smt.counterexample),
+							std::move(spw)
+						);
+						if (!shift_count_proved)
+						{
+							// Shift count already failed; skip emitting a cascading overflow
+							// diagnostic (and do NOT record a bogus proved ArithmeticFits cert!).
+							return;
+						}
+					}
+				}
+				const bool shift_defined = shift_count_proved;
 				bool relational_subtraction = false;
 				if (instruction.operation == VerificationOperation::CheckedSubtract && type)
 				{
@@ -13656,18 +14181,10 @@ namespace Rhenium
 					}
 					}
 				}
-				// Shift-count definedness has its own, more useful obligation.  As
-				// with the original prover, avoid a cascading overflow diagnostic
-				// until that prerequisite is known.
-				bool proved = !shift_defined
-				           || (type
-				               && (relational_subtraction || relational_successor
-				                   || BinaryResultFits(
-											 instruction.operation,
-											 *type,
-											 left_iv,
-											 amount
-										  )));
+				bool proved =
+					shift_defined && type
+					&& (relational_subtraction || relational_successor
+					    || BinaryResultFits(instruction.operation, *type, left_iv, amount));
 				TermId exact_sum_eq = InvalidTerm;
 				if (!proved && type && instruction.operation == VerificationOperation::CheckedAdd)
 				{
@@ -14167,8 +14684,7 @@ namespace Rhenium
 					ReduceFacts(facts);
 				}
 			}
-			if (instruction.operation == VerificationOperation::CheckedShiftLeft
-			    || instruction.operation == VerificationOperation::WrappingShiftLeft
+			if (instruction.operation == VerificationOperation::WrappingShiftLeft
 			    || instruction.operation == VerificationOperation::ShiftRight)
 			{
 				const VerificationType* left_type  = Type(OperandTerm(function, instruction, 0));
@@ -14653,13 +15169,24 @@ namespace Rhenium
 					const Interval ci     = EvaluateTerm(ct, facts);
 					const bool     proved = ci.known && ci.lower >= 0
 					                     && ci.upper < static_cast<Int128>(rt->bit_width);
+					ProofWitness pw;
+					if (proved)
+					{
+						pw.kind             = ProofWitnessKind::IntervalArithmetic;
+						pw.lhs              = KernelInterval{ci.lower, ci.upper};
+						pw.target_bit_width = rt->bit_width;
+					}
+					else
+						pw.rule_name = "rotate_domain";
 					Obligation(
 						VerificationObligationKind::ShiftCountInRange,
 						instruction.origin,
 						proved,
 						"cannot establish that rotate count is less than the operand bit width",
 						"rotate count must satisfy `0 <= count < " + std::to_string(rt->bit_width)
-							+ "`"
+							+ "`",
+						{},
+						std::move(pw)
 					);
 				}
 				if (instruction.result && rt && HasCompactDomain(*rt))
@@ -17591,7 +18118,8 @@ namespace Rhenium
 				// be proved from the joined facts, check whether EVERY reachable
 				// incoming CFG edge independently discharges every obligation in this
 				// block.
-				bool                     has_backedge = false;
+				bool                     has_backedge   = false;
+				bool                     too_many_preds = false;
 				SmallVector<BlockId, 8>  preds;
 				for (std::size_t pred = 0; pred < function.blocks.size(); ++pred)
 				{
@@ -17606,15 +18134,22 @@ namespace Rhenium
 							has_backedge = true;
 							break;
 						}
-						if (inputs[pred].facts && preds.size() < 8
+						if (inputs[pred].facts
 						    && std::find(preds.begin(), preds.end(), BlockId::FromIndex(pred))
 						           == preds.end())
+						{
+							if (preds.size() >= 8)
+							{
+								too_many_preds = true;
+								break;
+							}
 							preds.push_back(BlockId::FromIndex(pred));
+						}
 					}
-					if (has_backedge)
+					if (has_backedge || too_many_preds)
 						break;
 				}
-				if (has_backedge || preds.size() < 2)
+				if (has_backedge || too_many_preds || preds.size() < 2)
 					continue;
 				std::vector<Facts> incoming_edges;
 				for (BlockId pred: preds)
@@ -17788,21 +18323,30 @@ namespace Rhenium
 			HashVerificationType(h, mod, t.element, depth + 1);
 		}
 
-		// Hash a value expression DAG inside `fn` structurally (independent of
-		// raw ValueId/InstructionId/BlockId numbering or source spans).
+		// Hash a value expression DAG inside `fn` structurally with memoization
+		// (independent of raw ValueId/InstructionId/BlockId numbering or source spans,
+		// with no depth cutoff that could cause false fingerprint collisions).
 		void HashValueExpr(
-			FnvHasher&                  h,
-			const VerificationModule&   mod,
-			const VerificationFunction& fn,
-			ValueId                     val,
-			unsigned                    depth
+			FnvHasher&                                    h,
+			const VerificationModule&                     mod,
+			const VerificationFunction&                   fn,
+			ValueId                                       val,
+			std::unordered_map<std::uint32_t, std::uint32_t>& memo
 		)
 		{
-			if (!InRange(val, fn.values.size()) || depth > 24)
+			if (!InRange(val, fn.values.size()))
 			{
 				h.Byte(0);
 				return;
 			}
+			if (const auto mit = memo.find(val.value); mit != memo.end())
+			{
+				h.Byte(3);
+				h.U32(mit->second);
+				return;
+			}
+			const std::uint32_t visit_id = static_cast<std::uint32_t>(memo.size());
+			memo.emplace(val.value, visit_id);
 			const InstructionId def_id = fn.values[val.value].definition;
 			if (!InRange(def_id, fn.instructions.size()))
 			{
@@ -17832,7 +18376,7 @@ namespace Rhenium
 			h.U32(ins.operand_count);
 			for (std::uint32_t i = 0; i < ins.operand_count; ++i)
 				if (ins.first_operand + i < fn.operands.size())
-					HashValueExpr(h, mod, fn, fn.operands[ins.first_operand + i], depth + 1);
+					HashValueExpr(h, mod, fn, fn.operands[ins.first_operand + i], memo);
 			if (ins.sub_block && InRange(ins.sub_block, fn.blocks.size()))
 			{
 				const VerificationBlock& sb = fn.blocks[ins.sub_block.value];
@@ -17843,7 +18387,7 @@ namespace Rhenium
 					const VerificationInstruction& sins = fn.instructions[sid.value];
 					if (sins.operation == VerificationOperation::EnsuresClause
 					    && sins.operand_count == 1 && sins.first_operand < fn.operands.size())
-						HashValueExpr(h, mod, fn, fn.operands[sins.first_operand], depth + 1);
+						HashValueExpr(h, mod, fn, fn.operands[sins.first_operand], memo);
 				}
 			}
 		}
@@ -18027,13 +18571,14 @@ namespace Rhenium
 				h.Bool(s.noalias);
 				h.Bool(s.out);
 			}
+			std::unordered_map<std::uint32_t, std::uint32_t> expr_memo;
 			for (const VerificationInstruction& ins: fn.instructions)
 			{
 				if (ins.operation == VerificationOperation::Assume && ins.operand_count == 1
 				    && ins.first_operand < fn.operands.size())
 				{
 					h.Byte(0xA1);
-					HashValueExpr(h, mod, fn, fn.operands[ins.first_operand], 0);
+					HashValueExpr(h, mod, fn, fn.operands[ins.first_operand], expr_memo);
 				}
 			}
 			if (fn.has_explicit_ensures && InRange(fn.ensures_block, fn.blocks.size()))
@@ -18048,7 +18593,7 @@ namespace Rhenium
 					    && ins.operand_count == 1 && ins.first_operand < fn.operands.size())
 					{
 						h.Byte(0xE1);
-						HashValueExpr(h, mod, fn, fn.operands[ins.first_operand], 0);
+						HashValueExpr(h, mod, fn, fn.operands[ins.first_operand], expr_memo);
 					}
 				}
 			}
@@ -18281,8 +18826,17 @@ namespace Rhenium
 			if (worker_count <= 1)
 			{
 				VerificationProofResult single = IRProver(module, options, active_cache).Run();
-				if (persist_disk && local_cache.Dirty())
-					local_cache.SaveToFile(options.cache_path);
+				if (persist_disk && local_cache.Dirty()
+				    && !local_cache.SaveToFile(options.cache_path))
+				{
+					single.diagnostics.push_back(Diagnostic{
+						DiagnosticSeverity::Warning,
+						DiagnosticPhase::Prover,
+						SourceSpan{},
+						"failed to write proof cache `" + options.cache_path + "`",
+						"verification succeeded, but the proof cache could not be persisted",
+					});
+				}
 				FinalizeAndVerifyKernelCertificate(module, options, single);
 				return single;
 			}
@@ -18331,6 +18885,12 @@ namespace Rhenium
 					res.diagnostics               = std::move(cached->diagnostics);
 					res.outcomes                  = std::move(cached->outcomes);
 					res.certificate.obligations   = std::move(cached->certificates);
+					// Rebind cached function_ids to the current module's function index
+					// so inserting/reordering unrelated functions preserves kernel coverage.
+					const FunctionId cur_fn_id =
+						FunctionId::FromIndex(static_cast<std::uint32_t>(work[slot]));
+					for (ObligationCertificate& ob: res.certificate.obligations)
+						ob.function_id = cur_fn_id;
 					res.complete                  = res.unresolved_count == 0;
 					res.statistics.functions_cached = 1;
 				}
@@ -18483,8 +19043,17 @@ namespace Rhenium
 			merged.statistics.fact_arena_pages =
 				std::max(merged.statistics.fact_arena_pages, slot.statistics.fact_arena_pages);
 		}
-		if (persist_disk && local_cache.Dirty())
-			local_cache.SaveToFile(options.cache_path);
+		if (persist_disk && local_cache.Dirty()
+		    && !local_cache.SaveToFile(options.cache_path))
+		{
+			merged.diagnostics.push_back(Diagnostic{
+				DiagnosticSeverity::Warning,
+				DiagnosticPhase::Prover,
+				SourceSpan{},
+				"failed to write proof cache `" + options.cache_path + "`",
+				"verification succeeded, but the proof cache could not be persisted",
+			});
+		}
 		merged.complete = !merged.cancelled && merged.supported && merged.unresolved_count == 0;
 		FinalizeAndVerifyKernelCertificate(module, options, merged);
 		return merged;

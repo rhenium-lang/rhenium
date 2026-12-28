@@ -467,15 +467,19 @@ u32 allocate(u32 count) {
 		EXPECT_EQ(param_type.array_length_expr->text, "N");
 
 		Parsed inner = Parse(R"rhn(
-void bad(u32 count) {
+void inner_expr(u32 count) {
     u32[count][4] values;
 }
 )rhn");
-		ASSERT_TRUE(HasErrors(inner.result.diagnostics));
-		EXPECT_NE(
-			inner.result.diagnostics.front().message.find("outermost type suffix"),
-			std::string::npos
-		);
+		ASSERT_FALSE(HasErrors(inner.result.diagnostics));
+		const Stmt& inner_decl =
+			*inner.result.module->declarations[0]->function->body->statements[0];
+		EXPECT_EQ(inner_decl.array_extent, nullptr);
+		ASSERT_EQ(inner_decl.type.kind, TypeSyntax::Kind::Array);
+		ASSERT_NE(inner_decl.type.element, nullptr);
+		EXPECT_EQ(inner_decl.type.element->kind, TypeSyntax::Kind::Array);
+		ASSERT_NE(inner_decl.type.element->array_length_expr, nullptr);
+		EXPECT_EQ(inner_decl.type.element->array_length_expr->text, "count");
 	}
 
 	TEST(RheniumParser, PlacesBitwiseOperatorsAboveComparisons)
@@ -715,5 +719,43 @@ pub target_feature("avx2,pclmul") secret u32x8 fast_mix(
 
 		Parsed tf_on_struct = Parse("target_feature(\"avx2\") struct S { u32 x; }\n");
 		EXPECT_TRUE(HasErrors(tf_on_struct.result.diagnostics));
+	}
+
+	TEST(RheniumParser, Pass11ConditionsClausesEmptyDeclsAndTargetFeatureEscapes)
+	{
+		// Parenthesized subexpression leading a condition must not drop the trailing `&& b`.
+		{
+			Parsed ok_cond = Parse(R"rhn(
+void f(bool a, bool b) {
+    if (a) && b {}
+    while (a) && b { break; }
+    match (a) && b { _ => {} }
+}
+)rhn");
+			EXPECT_FALSE(HasErrors(ok_cond.result.diagnostics));
+		}
+
+		// Empty `reads;` / `modifies;` clauses may precede `stack_limit`.
+		{
+			Parsed ok_clauses = Parse(R"rhn(
+void f() reads; stack_limit 64 {}
+void g() modifies; stack_limit 64 {}
+)rhn");
+			EXPECT_FALSE(HasErrors(ok_clauses.result.diagnostics));
+		}
+
+		// Empty `enum` and empty `match` are rejected cleanly.
+		{
+			Parsed bad_enum  = Parse("enum E {}\n");
+			Parsed bad_match = Parse("void f() { match true {} }\n");
+			EXPECT_TRUE(HasErrors(bad_enum.result.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_match.result.diagnostics));
+		}
+
+		// Invalid escape inside `target_feature("...")` is rejected by parser.
+		{
+			Parsed bad_tf = Parse("target_feature(\"a\\q\") u32 f() { return 1; }\n");
+			EXPECT_TRUE(HasErrors(bad_tf.result.diagnostics));
+		}
 	}
 }  // namespace

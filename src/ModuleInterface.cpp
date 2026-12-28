@@ -1,5 +1,6 @@
 #include "ModuleInterface.h"
 
+#include "Literals.h"
 #include "Source.h"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 
 namespace Rhenium
@@ -24,6 +26,57 @@ namespace Rhenium
 		class BinaryWriter
 		{
 		public:
+			BinaryWriter() = default;
+			BinaryWriter(
+				const std::unordered_map<std::string, std::string>* alias_to_canonical,
+				const std::unordered_map<std::string, bool>*        cfg_flags
+			)
+				: m_alias_to_canonical(alias_to_canonical)
+				, m_cfg_flags(cfg_flags)
+			{}
+
+			bool               Ok() const { return m_ok; }
+			const std::string& Error() const { return m_error; }
+
+			void Fail(std::string msg)
+			{
+				if (m_ok)
+				{
+					m_ok    = false;
+					m_error = std::move(msg);
+				}
+			}
+
+			bool CheckCount(std::size_t count, const char* what)
+			{
+				if (count > kMaxVecItems)
+				{
+					Fail(std::string("excessive ") + what + " count in module interface");
+					return false;
+				}
+				return true;
+			}
+
+			void PushShadow(const std::string& name)
+			{
+				if (!name.empty())
+					++m_shadowed[name];
+			}
+
+			void PopShadow(const std::string& name)
+			{
+				if (name.empty())
+					return;
+				auto it = m_shadowed.find(name);
+				if (it != m_shadowed.end())
+				{
+					if (it->second <= 1)
+						m_shadowed.erase(it);
+					else
+						--it->second;
+				}
+			}
+
 			void U8(std::uint8_t value) { m_buf.push_back(value); }
 
 			void Bool(bool value) { U8(value ? 1u : 0u); }
@@ -47,91 +100,303 @@ namespace Rhenium
 					m_buf.push_back(static_cast<std::uint8_t>(c));
 			}
 
-			void WriteType(const TypeSyntax& type)
+			std::string CanonicalizeTypeName(const std::string& name) const
 			{
+				if (!m_alias_to_canonical || m_alias_to_canonical->empty())
+					return name;
+				const std::size_t dot = name.rfind('.');
+				if (dot == std::string::npos)
+					return name;
+				const std::string prefix = name.substr(0, dot);
+				const auto        it     = m_alias_to_canonical->find(prefix);
+				if (it != m_alias_to_canonical->end())
+					return it->second + name.substr(dot);
+				return name;
+			}
+
+			void WriteCanonicalModuleChain(std::string_view canonical, std::size_t depth)
+			{
+				if (depth > kMaxDepth)
+				{
+					Fail("expression nesting depth exceeded in module interface");
+					return;
+				}
+				const std::size_t last_dot = canonical.rfind('.');
+				if (last_dot == std::string_view::npos)
+				{
+					U8(static_cast<std::uint8_t>(Expr::Kind::Name));
+					String(canonical);
+					U64(0);
+					U32(0);
+					Bool(false);
+					Bool(false);
+					Bool(false);
+					Bool(false);
+					Bool(false);
+					Bool(false);
+					U32(0);
+					U32(0);
+					return;
+				}
+				U8(static_cast<std::uint8_t>(Expr::Kind::Member));
+				String(canonical.substr(last_dot + 1));
+				U64(0);
+				U32(0);
+				Bool(false);
+				Bool(false);
+				Bool(true);
+				WriteCanonicalModuleChain(canonical.substr(0, last_dot), depth + 1);
+				Bool(false);
+				Bool(false);
+				Bool(false);
+				U32(0);
+				U32(0);
+			}
+
+			void WriteType(const TypeSyntax& type, std::size_t depth = 0)
+			{
+				if (!m_ok)
+					return;
+				if (depth > kMaxDepth)
+				{
+					Fail("type nesting depth exceeded in module interface");
+					return;
+				}
 				U8(static_cast<std::uint8_t>(type.kind));
-				String(type.name);
+				String(
+					type.kind == TypeSyntax::Kind::Named ? CanonicalizeTypeName(type.name)
+					                                     : type.name
+				);
 				U64(type.array_length);
 				Bool(type.is_const);
 				Bool(type.is_secret);
 				Bool(type.element != nullptr);
 				if (type.element)
-					WriteType(*type.element);
-				WriteExprOpt(type.array_length_expr.get());
+					WriteType(*type.element, depth + 1);
+				WriteExprOpt(type.array_length_expr.get(), depth + 1);
 			}
 
-			void WriteExprOpt(const Expr* expr)
+			void WriteExprOpt(const Expr* expr, std::size_t depth = 0)
 			{
+				if (!m_ok)
+					return;
 				Bool(expr != nullptr);
 				if (expr)
-					WriteExpr(*expr);
+					WriteExpr(*expr, depth);
 			}
 
-			void WriteExpr(const Expr& expr)
+			void WriteExpr(const Expr& expr, std::size_t depth = 0)
 			{
+				if (!m_ok)
+					return;
+				if (depth > kMaxDepth)
+				{
+					Fail("expression nesting depth exceeded in module interface");
+					return;
+				}
+				// Freeze `cfg("...")` calls using the producer's active compile-time flags
+				// so consumers always observe the producer's evaluated contract value.
+				if (expr.kind == Expr::Kind::Call && expr.first
+				    && expr.first->kind == Expr::Kind::Name && expr.first->text == "cfg"
+				    && expr.arguments.size() == 1 && expr.arguments[0]
+				    && expr.arguments[0]->kind == Expr::Kind::String
+				    && m_shadowed.count("cfg") == 0)
+				{
+					const DecodedByteLiteral decoded = DecodeByteLiteral(expr.arguments[0]->text);
+					if (decoded.valid)
+					{
+						const std::string flag(
+							reinterpret_cast<const char*>(decoded.bytes.data()),
+							decoded.bytes.size()
+						);
+						bool enabled = false;
+						if (m_cfg_flags)
+						{
+							if (const auto it = m_cfg_flags->find(flag); it != m_cfg_flags->end())
+								enabled = it->second;
+						}
+						U8(static_cast<std::uint8_t>(Expr::Kind::Bool));
+						String(enabled ? "true" : "false");
+						U64(0);
+						U32(0);
+						Bool(false);
+						Bool(enabled);
+						Bool(false);
+						Bool(false);
+						Bool(false);
+						Bool(false);
+						U32(0);
+						U32(0);
+						return;
+					}
+				}
+				// Canonicalize producer-local import aliases in qualified member chains
+				// (e.g. `dep.MIN` or `dep.Kind.A` -> `<canonical_module>.MIN` / `.Kind.A`).
+				if (expr.kind == Expr::Kind::Member && expr.first && m_alias_to_canonical
+				    && !m_alias_to_canonical->empty())
+				{
+					auto flatten = [](auto&& self, const Expr* e, std::string& out) -> bool
+					{
+						if (!e)
+							return false;
+						if (e->kind == Expr::Kind::Name)
+						{
+							out = e->text;
+							return true;
+						}
+						if (e->kind == Expr::Kind::Member && e->first
+						    && self(self, e->first.get(), out))
+						{
+							out += '.';
+							out += e->text;
+							return true;
+						}
+						return false;
+					};
+					std::string base_chain;
+					if (flatten(flatten, expr.first.get(), base_chain))
+					{
+						const std::size_t first_dot = base_chain.find('.');
+						const std::string root      = first_dot == std::string::npos
+						                                ? base_chain
+						                                : base_chain.substr(0, first_dot);
+						const auto        it        = m_alias_to_canonical->find(base_chain);
+						if (it != m_alias_to_canonical->end() && m_shadowed.count(root) == 0)
+						{
+							U8(static_cast<std::uint8_t>(expr.kind));
+							String(expr.text);
+							U64(expr.integer_value);
+							U32(expr.integer_suffix_offset);
+							Bool(expr.integer_literal_valid);
+							Bool(expr.bool_value);
+							Bool(true);
+							WriteCanonicalModuleChain(it->second, depth + 1);
+							WriteExprOpt(expr.second.get(), depth + 1);
+							WriteExprOpt(expr.third.get(), depth + 1);
+							Bool(expr.type_operand != nullptr);
+							if (expr.type_operand)
+								WriteType(*expr.type_operand, depth + 1);
+							if (!CheckCount(expr.arguments.size(), "argument"))
+								return;
+							U32(static_cast<std::uint32_t>(expr.arguments.size()));
+							for (const auto& arg: expr.arguments)
+								WriteExprOpt(arg.get(), depth + 1);
+							if (!CheckCount(expr.initializers.size(), "initializer"))
+								return;
+							U32(static_cast<std::uint32_t>(expr.initializers.size()));
+							for (const auto& item: expr.initializers)
+							{
+								String(item.field_name);
+								WriteExprOpt(item.value.get(), depth + 1);
+							}
+							return;
+						}
+					}
+				}
 				U8(static_cast<std::uint8_t>(expr.kind));
 				String(expr.text);
 				U64(expr.integer_value);
 				U32(expr.integer_suffix_offset);
 				Bool(expr.integer_literal_valid);
 				Bool(expr.bool_value);
-				WriteExprOpt(expr.first.get());
-				WriteExprOpt(expr.second.get());
-				WriteExprOpt(expr.third.get());
+				WriteExprOpt(expr.first.get(), depth + 1);
+				WriteExprOpt(expr.second.get(), depth + 1);
+				const bool bind_forall = expr.kind == Expr::Kind::Forall && !expr.text.empty();
+				if (bind_forall)
+					PushShadow(expr.text);
+				WriteExprOpt(expr.third.get(), depth + 1);
+				if (bind_forall)
+					PopShadow(expr.text);
 				Bool(expr.type_operand != nullptr);
 				if (expr.type_operand)
-					WriteType(*expr.type_operand);
+					WriteType(*expr.type_operand, depth + 1);
+				if (!CheckCount(expr.arguments.size(), "argument"))
+					return;
 				U32(static_cast<std::uint32_t>(expr.arguments.size()));
 				for (const auto& arg: expr.arguments)
-					WriteExprOpt(arg.get());
+					WriteExprOpt(arg.get(), depth + 1);
+				if (!CheckCount(expr.initializers.size(), "initializer"))
+					return;
 				U32(static_cast<std::uint32_t>(expr.initializers.size()));
 				for (const auto& item: expr.initializers)
 				{
 					String(item.field_name);
-					WriteExprOpt(item.value.get());
+					WriteExprOpt(item.value.get(), depth + 1);
 				}
 			}
 
-			void WriteStmtOpt(const Stmt* stmt)
+			void WriteStmtOpt(const Stmt* stmt, std::size_t depth = 0)
 			{
+				if (!m_ok)
+					return;
 				Bool(stmt != nullptr);
 				if (stmt)
-					WriteStmt(*stmt);
+					WriteStmt(*stmt, depth);
 			}
 
-			void WriteStmt(const Stmt& stmt)
+			void WriteStmt(const Stmt& stmt, std::size_t depth = 0)
 			{
+				if (!m_ok)
+					return;
+				if (depth > kMaxDepth)
+				{
+					Fail("statement nesting depth exceeded in module interface");
+					return;
+				}
 				U8(static_cast<std::uint8_t>(stmt.kind));
 				String(stmt.name);
 				String(stmt.operation);
-				WriteType(stmt.type);
+				WriteType(stmt.type, depth + 1);
 				Bool(stmt.is_const);
-				WriteExprOpt(stmt.array_extent.get());
-				WriteExprOpt(stmt.expression.get());
-				WriteExprOpt(stmt.condition.get());
+				WriteExprOpt(stmt.array_extent.get(), depth + 1);
+				WriteExprOpt(stmt.expression.get(), depth + 1);
+				WriteExprOpt(stmt.condition.get(), depth + 1);
+				if (!CheckCount(stmt.invariants.size(), "invariant"))
+					return;
 				U32(static_cast<std::uint32_t>(stmt.invariants.size()));
 				for (const auto& inv: stmt.invariants)
-					WriteExprOpt(inv.get());
-				WriteExprOpt(stmt.decreases.get());
-				WriteStmtOpt(stmt.initializer.get());
-				WriteStmtOpt(stmt.iteration.get());
-				WriteStmtOpt(stmt.then_branch.get());
-				WriteStmtOpt(stmt.else_branch.get());
+					WriteExprOpt(inv.get(), depth + 1);
+				WriteExprOpt(stmt.decreases.get(), depth + 1);
+				WriteStmtOpt(stmt.initializer.get(), depth + 1);
+				WriteStmtOpt(stmt.iteration.get(), depth + 1);
+				WriteStmtOpt(stmt.then_branch.get(), depth + 1);
+				WriteStmtOpt(stmt.else_branch.get(), depth + 1);
+				if (!CheckCount(stmt.statements.size(), "statement"))
+					return;
 				U32(static_cast<std::uint32_t>(stmt.statements.size()));
+				std::vector<std::string> block_locals;
 				for (const auto& child: stmt.statements)
-					WriteStmtOpt(child.get());
+				{
+					WriteStmtOpt(child.get(), depth + 1);
+					if (child && child->kind == Stmt::Kind::Variable && !child->name.empty())
+					{
+						PushShadow(child->name);
+						block_locals.push_back(child->name);
+					}
+				}
+				for (const std::string& local: block_locals)
+					PopShadow(local);
+				if (!CheckCount(stmt.patterns.size(), "pattern"))
+					return;
 				U32(static_cast<std::uint32_t>(stmt.patterns.size()));
 				for (const auto& pat: stmt.patterns)
-					WriteExprOpt(pat.get());
+					WriteExprOpt(pat.get(), depth + 1);
+				if (!CheckCount(stmt.arms.size(), "arm"))
+					return;
 				U32(static_cast<std::uint32_t>(stmt.arms.size()));
 				for (const auto& arm: stmt.arms)
-					WriteStmtOpt(arm.get());
+					WriteStmtOpt(arm.get(), depth + 1);
 			}
 
 			const std::vector<std::uint8_t>& Bytes() const { return m_buf; }
 
 		private:
-			std::vector<std::uint8_t> m_buf;
+			std::vector<std::uint8_t>                           m_buf;
+			const std::unordered_map<std::string, std::string>* m_alias_to_canonical = nullptr;
+			const std::unordered_map<std::string, bool>*        m_cfg_flags          = nullptr;
+			std::unordered_map<std::string, std::size_t>        m_shadowed;
+			bool                                                m_ok = true;
+			std::string                                         m_error;
 		};
 
 		class BinaryReader
@@ -434,15 +699,24 @@ namespace Rhenium
 		const std::vector<InterfaceDependency>&               dependencies,
 		const InterfaceMetadata&                              metadata,
 		const std::unordered_map<std::string, std::uint64_t>& fn_stack_bytes,
-		const FunctionOutFieldMaskMap&                        fn_out_field_masks
+		const FunctionOutFieldMaskMap&                        fn_out_field_masks,
+		const std::unordered_map<std::string, bool>&          cfg_flags
 	)
 	{
-		BinaryWriter payload;
+		std::unordered_map<std::string, std::string> alias_to_canonical;
+		for (const ImportDecl& imp: module.imports)
+		{
+			if (!imp.alias.empty() && !imp.module_name.empty())
+				alias_to_canonical[imp.alias] = imp.module_name;
+		}
+		BinaryWriter payload(&alias_to_canonical, &cfg_flags);
 		payload.String(module.name);
 		payload.String(metadata.target_triple);
+		payload.CheckCount(metadata.link_libraries.size(), "link library");
 		payload.U32(static_cast<std::uint32_t>(metadata.link_libraries.size()));
 		for (const std::string& lib: metadata.link_libraries)
 			payload.String(lib);
+		payload.CheckCount(metadata.link_objects.size(), "link object");
 		payload.U32(static_cast<std::uint32_t>(metadata.link_objects.size()));
 		for (const std::string& obj: metadata.link_objects)
 			payload.String(obj);
@@ -454,6 +728,7 @@ namespace Rhenium
 			[](const InterfaceDependency& a, const InterfaceDependency& b)
 			{ return a.module_name < b.module_name; }
 		);
+		payload.CheckCount(sorted_deps.size(), "dependency");
 		payload.U32(static_cast<std::uint32_t>(sorted_deps.size()));
 		for (const auto& dep: sorted_deps)
 		{
@@ -466,14 +741,17 @@ namespace Rhenium
 			if (decl && IsPublicDecl(*decl))
 				pub_decls.push_back(decl.get());
 
+		payload.CheckCount(pub_decls.size(), "declaration");
 		payload.U32(static_cast<std::uint32_t>(pub_decls.size()));
-		// Keep body-derived metadata (computed stack frames and `out`-param
-		// field write masks) in a separate trailer so editing a private function
-		// body without changing its public contract preserves `interface_hash`.
-		BinaryWriter body_meta;
+		// Record body-derived verification guarantees (computed stack frames and
+		// `out`-param field write masks) in the trailer and include them in the
+		// interface fingerprint so dependent proofs invalidate whenever they change.
+		BinaryWriter                     body_meta;
 		std::vector<const FunctionDecl*> pub_funcs;
 		for (const Decl* decl: pub_decls)
 		{
+			if (!payload.Ok())
+				break;
 			payload.U8(static_cast<std::uint8_t>(decl->kind));
 			switch (decl->kind)
 			{
@@ -483,6 +761,7 @@ namespace Rhenium
 						payload.String(e.name);
 						payload.Bool(e.is_must_use);
 						payload.WriteType(e.underlying_type);
+						payload.CheckCount(e.cases.size(), "enum case");
 						payload.U32(static_cast<std::uint32_t>(e.cases.size()));
 						for (const auto& c: e.cases)
 						{
@@ -498,6 +777,7 @@ namespace Rhenium
 						payload.Bool(s.is_consume);
 						payload.Bool(s.is_opaque);
 						payload.Bool(s.is_must_use);
+						payload.CheckCount(s.fields.size(), "struct field");
 						payload.U32(static_cast<std::uint32_t>(s.fields.size()));
 						for (const auto& f: s.fields)
 						{
@@ -505,9 +785,14 @@ namespace Rhenium
 							payload.WriteType(f.type);
 							payload.Bool(f.is_const);
 						}
+						payload.CheckCount(s.invariants.size(), "struct invariant");
 						payload.U32(static_cast<std::uint32_t>(s.invariants.size()));
+						for (const auto& f: s.fields)
+							payload.PushShadow(f.name);
 						for (const auto& inv: s.invariants)
 							payload.WriteExprOpt(inv.get());
+						for (const auto& f: s.fields)
+							payload.PopShadow(f.name);
 						break;
 					}
 				case Decl::Kind::Union:
@@ -515,6 +800,7 @@ namespace Rhenium
 						const UnionDecl& u = *decl->tagged_union;
 						payload.String(u.name);
 						payload.Bool(u.is_must_use);
+						payload.CheckCount(u.variants.size(), "union variant");
 						payload.U32(static_cast<std::uint32_t>(u.variants.size()));
 						for (const auto& v: u.variants)
 						{
@@ -529,7 +815,9 @@ namespace Rhenium
 						payload.String(a.name);
 						payload.Bool(a.is_must_use);
 						payload.WriteType(a.base_type);
+						payload.PushShadow("self");
 						payload.WriteExprOpt(a.predicate.get());
+						payload.PopShadow("self");
 						break;
 					}
 				case Decl::Kind::Global:
@@ -556,9 +844,11 @@ namespace Rhenium
 						payload.Bool(f.is_lemma);
 						payload.Bool(f.has_modifies);
 						payload.Bool(f.has_reads);
+						payload.CheckCount(f.target_features.size(), "target_feature");
 						payload.U32(static_cast<std::uint32_t>(f.target_features.size()));
 						for (const std::string& feat: f.target_features)
 							payload.String(feat);
+						payload.CheckCount(f.parameters.size(), "parameter");
 						payload.U32(static_cast<std::uint32_t>(f.parameters.size()));
 						for (const auto& p: f.parameters)
 						{
@@ -568,15 +858,23 @@ namespace Rhenium
 							payload.Bool(p.out);
 							payload.Bool(p.is_consume);
 						}
+						for (const auto& p: f.parameters)
+							payload.PushShadow(p.name);
+						payload.CheckCount(f.contracts.size(), "requires clause");
 						payload.U32(static_cast<std::uint32_t>(f.contracts.size()));
 						for (const auto& c: f.contracts)
 							payload.WriteExprOpt(c.get());
+						payload.CheckCount(f.ensures.size(), "ensures clause");
 						payload.U32(static_cast<std::uint32_t>(f.ensures.size()));
+						payload.PushShadow("result");
 						for (const auto& e: f.ensures)
 							payload.WriteExprOpt(e.get());
+						payload.PopShadow("result");
+						payload.CheckCount(f.modifies.size(), "modifies clause");
 						payload.U32(static_cast<std::uint32_t>(f.modifies.size()));
 						for (const auto& m: f.modifies)
 							payload.WriteExprOpt(m.get());
+						payload.CheckCount(f.reads.size(), "reads clause");
 						payload.U32(static_cast<std::uint32_t>(f.reads.size()));
 						for (const auto& r: f.reads)
 							payload.WriteExprOpt(r.get());
@@ -587,9 +885,18 @@ namespace Rhenium
 						// Runtime bodies and lemma bodies are intentionally omitted (opaque
 						// contract boundary); pure spec bodies are included for evaluation/unfolding.
 						payload.WriteStmtOpt(f.is_spec ? f.body.get() : nullptr);
+						for (const auto& p: f.parameters)
+							payload.PopShadow(p.name);
 						break;
 					}
 			}
+		}
+
+		if (!payload.Ok())
+		{
+			InterfaceEmitResult failed;
+			failed.error = payload.Error();
+			return failed;
 		}
 
 		body_meta.U32(static_cast<std::uint32_t>(pub_funcs.size()));
@@ -615,10 +922,8 @@ namespace Rhenium
 			}
 		}
 
-		const auto&         contract_bytes = payload.Bytes();
-		const auto&         meta_bytes     = body_meta.Bytes();
-		const std::uint64_t contract_hash =
-			Sha256U64(contract_bytes.data(), contract_bytes.size());
+		const auto& contract_bytes = payload.Bytes();
+		const auto& meta_bytes     = body_meta.Bytes();
 
 		std::vector<std::uint8_t> combined;
 		combined.reserve(4 + contract_bytes.size() + meta_bytes.size());
@@ -627,18 +932,19 @@ namespace Rhenium
 			combined.push_back(static_cast<std::uint8_t>((contract_len >> shift) & 0xffu));
 		combined.insert(combined.end(), contract_bytes.begin(), contract_bytes.end());
 		combined.insert(combined.end(), meta_bytes.begin(), meta_bytes.end());
-		const auto file_digest = Sha256(combined.data(), combined.size());
+		const std::uint64_t interface_hash = Sha256U64(combined.data(), combined.size());
+		const auto          file_digest    = Sha256(combined.data(), combined.size());
 
 		BinaryWriter full;
 		for (std::uint8_t b: kMagic)
 			full.U8(b);
 		full.U32(kFormatVer);
-		full.U64(contract_hash);
+		full.U64(interface_hash);
 		for (std::uint8_t b: file_digest)
 			full.U8(b);
 
 		InterfaceEmitResult result;
-		result.interface_hash = contract_hash;
+		result.interface_hash = interface_hash;
 		result.bytes          = full.Bytes();
 		result.bytes.insert(result.bytes.end(), combined.begin(), combined.end());
 		return result;
@@ -682,10 +988,10 @@ namespace Rhenium
 			error_out = "module interface contract section length exceeds file size";
 			return std::nullopt;
 		}
-		const std::uint64_t computed_contract_hash = Sha256U64(data + 52, contract_len);
-		if (computed_contract_hash != hash)
+		const std::uint64_t computed_interface_hash = Sha256U64(data + 48, size - 48);
+		if (computed_interface_hash != hash)
 		{
-			error_out = "module interface contract hash mismatch (file is corrupted)";
+			error_out = "module interface hash mismatch (file is corrupted)";
 			return std::nullopt;
 		}
 

@@ -4,6 +4,7 @@
 #include "Source.h"
 
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -499,29 +500,19 @@ namespace Rhenium
 			}
 			if (options_active && argument.compare(0, 13, "--smt-rlimit=") == 0)
 			{
-				const std::string val = argument.substr(13);
-				if (val.empty())
+				const std::string val     = argument.substr(13);
+				std::uint64_t     parsed  = 0;
+				bool              digits  = !val.empty();
+				for (char ch: val)
+					if (ch < '0' || ch > '9')
+						digits = false;
+				const auto res = std::from_chars(val.data(), val.data() + val.size(), parsed, 10);
+				if (!digits || res.ec != std::errc{} || res.ptr != val.data() + val.size())
 				{
 					standard_error << "rheniumc: --smt-rlimit requires a non-negative integer\n";
 					return 2;
 				}
-				try
-				{
-					std::size_t              pos    = 0;
-					const unsigned long long parsed = std::stoull(val, &pos, 10);
-					if (pos != val.size())
-					{
-						standard_error
-							<< "rheniumc: --smt-rlimit requires a non-negative integer\n";
-						return 2;
-					}
-					options.proof_options.smt.rlimit = static_cast<std::uint64_t>(parsed);
-				}
-				catch (...)
-				{
-					standard_error << "rheniumc: --smt-rlimit requires a non-negative integer\n";
-					return 2;
-				}
+				options.proof_options.smt.rlimit = parsed;
 				continue;
 			}
 			if (options_active && argument.compare(0, 14, "--proof-cache=") == 0)
@@ -536,31 +527,21 @@ namespace Rhenium
 			}
 			if (options_active && argument.compare(0, 18, "--max-stack-bytes=") == 0)
 			{
-				const std::string val = argument.substr(18);
-				if (val.empty())
+				const std::string val    = argument.substr(18);
+				std::uint64_t     parsed = 0;
+				bool              digits = !val.empty();
+				for (char ch: val)
+					if (ch < '0' || ch > '9')
+						digits = false;
+				const auto res = std::from_chars(val.data(), val.data() + val.size(), parsed, 10);
+				if (!digits || res.ec != std::errc{} || res.ptr != val.data() + val.size()
+				    || parsed == 0)
 				{
 					standard_error
 						<< "rheniumc: --max-stack-bytes requires a positive integer byte count\n";
 					return 2;
 				}
-				try
-				{
-					std::size_t              pos    = 0;
-					const unsigned long long parsed = std::stoull(val, &pos, 10);
-					if (pos != val.size() || parsed == 0)
-					{
-						standard_error << "rheniumc: --max-stack-bytes requires a positive "
-						                  "integer byte count\n";
-						return 2;
-					}
-					options.max_stack_bytes = static_cast<std::uint64_t>(parsed);
-				}
-				catch (...)
-				{
-					standard_error << "rheniumc: --max-stack-bytes requires a positive integer "
-					                  "byte count\n";
-					return 2;
-				}
+				options.max_stack_bytes = parsed;
 				continue;
 			}
 			if (options_active && argument == "--verify-translation")
@@ -633,7 +614,7 @@ namespace Rhenium
 		if (tn_inputs.size() > 1)
 		{
 			if (print_ir || options.ir_path || emit_object || options.object_path || emit_header
-			    || emit_interface)
+			    || emit_interface || emit_certificate || options.certificate_path)
 			{
 				standard_error
 					<< "rheniumc: single-unit emit options cannot be combined with multiple `.rhn` "
@@ -652,14 +633,25 @@ namespace Rhenium
 					tn_inputs.front(),
 					options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : ".so"
 				);
-			CompileResult result = Compiler().CompileFiles(tn_inputs, options);
+			CompileResult      result    = Compiler().CompileFiles(tn_inputs, options);
+			const std::string& diag_file =
+				result.diagnostic_file.empty() ? std::string("rheniumc") : result.diagnostic_file;
 			if (json_diagnostics)
-				standard_error << FormatDiagnosticsJson(result.diagnostics, "rheniumc") << '\n';
+				standard_error << FormatDiagnosticsJson(
+									  result.diagnostics,
+									  diag_file,
+									  result.diagnostic_source
+								  )
+				               << '\n';
 			else
 				for (const Diagnostic& diagnostic: result.diagnostics)
-					standard_error
-						<< FormatDiagnostic(diagnostic, "rheniumc", {}, use_diagnostic_color)
-						<< '\n';
+					standard_error << FormatDiagnostic(
+										  diagnostic,
+										  diag_file,
+										  result.diagnostic_source,
+										  use_diagnostic_color
+									  )
+					               << '\n';
 			return HasErrors(result.diagnostics) ? 1 : 0;
 		}
 

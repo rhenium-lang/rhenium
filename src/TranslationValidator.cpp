@@ -283,6 +283,7 @@ namespace Rhenium
 		{
 			IRType      type;
 			std::string name;
+			std::string ext_attr;  // "", "zeroext", or "signext"
 		};
 
 		struct IRFunction
@@ -290,6 +291,7 @@ namespace Rhenium
 			std::string          name;
 			bool                 is_internal = false;
 			IRType               ret_type;
+			std::string          ret_ext_attr;  // "", "zeroext", or "signext"
 			std::vector<IRParam> params;
 			std::vector<IRBlock> blocks;
 			bool                 calls_abort            = false;
@@ -686,6 +688,11 @@ namespace Rhenium
 					++i;
 					continue;
 				}
+				if (t == "zeroext" || t == "signext")
+				{
+					fn.ret_ext_attr = t;
+					continue;
+				}
 				if (IsReturnOrParamAttr(t))
 					continue;
 				ret_tok = t;
@@ -709,7 +716,9 @@ namespace Rhenium
 					while (ppos < p_str.size())
 					{
 						std::string tok = ReadToken(p_str, ppos);
-						if (!tok.empty() && tok[0] == '%')
+						if (tok == "zeroext" || tok == "signext")
+							param.ext_attr = std::move(tok);
+						else if (!tok.empty() && tok[0] == '%')
 							param.name = std::move(tok);
 					}
 					if (param.name.empty())
@@ -1145,6 +1154,9 @@ namespace Rhenium
 						continue;
 					if (cur == "}")
 						break;
+					// Ignore LLVM non-semantic debug records (`#dbg_value`, `#dbg_declare`, ...).
+					if (cur.rfind("#dbg_", 0) == 0)
+						continue;
 					// Basic block label (`entry:` or `4:` or `"foo":`).
 					if (cur.back() == ':' && cur.find('=') == std::string::npos
 					    && cur.find(' ') == std::string::npos)
@@ -1178,6 +1190,9 @@ namespace Rhenium
 					if (fn.blocks.empty())
 						fn.blocks.push_back(IRBlock{"entry", {}});
 					IRInst inst = ParseInstruction(cur, mod.attr_groups, next_anon_reg);
+					if (inst.kind == IRInstKind::Call
+					    && inst.callee.rfind("@llvm.dbg.", 0) == 0)
+						continue;
 					if (inst.kind == IRInstKind::Call)
 					{
 						if (inst.callee == "@abort")
@@ -1240,11 +1255,13 @@ namespace Rhenium
 		)
 		{
 			signature_compatible =
-				(src.ret_type == tgt.ret_type && src.params.size() == tgt.params.size());
+				(src.ret_type == tgt.ret_type && src.ret_ext_attr == tgt.ret_ext_attr
+				 && src.params.size() == tgt.params.size());
 			if (signature_compatible)
 			{
 				for (std::size_t i = 0; i < src.params.size(); ++i)
-					if (src.params[i].type != tgt.params[i].type)
+					if (src.params[i].type != tgt.params[i].type
+					    || src.params[i].ext_attr != tgt.params[i].ext_attr)
 					{
 						signature_compatible = false;
 						break;
@@ -2334,8 +2351,8 @@ namespace Rhenium
 			}
 
 			SmtExprId IntIte(
-				std::uint32_t width,
-				bool          is_signed,
+				std::uint32_t,
+				bool,
 				SmtExprId     cond,
 				SmtExprId     tv,
 				SmtExprId     fv
@@ -2346,10 +2363,14 @@ namespace Rhenium
 				const SmtExpr& ec = q.Exprs()[cond];
 				if (ec.kind == SmtExprKind::BoolConst)
 					return ec.bool_val ? tv : fv;
+				// Leave the auxiliary ITE variable unbounded (`bit_width = 0`, signed) so
+				// an unused or poison arm (e.g. an overflowing `add nsw` whose raw sum
+				// exceeds `iN` signed bounds while `def == false`) can never contradict
+				// `tv_ite`'s domain bounds and turn a real counterexample into UNSAT.
 				const SmtVarId v = q.AddVar(
 					"tv_ite_" + std::to_string(aux_counter++),
-					width,
-					is_signed,
+					0,
+					true,
 					false
 				);
 				const SmtExprId ve = q.Var(v);
@@ -2693,13 +2714,56 @@ namespace Rhenium
 									a->val,
 									b->val
 								);
-								if (inst.nsw && w > 1)
+								if (inst.nsw)
 								{
-									const SmtExprId in_s = sb.And(
-										sb.q.Binary(SmtExprKind::Ge, raw, sb.q.IntConst(SignedMin(w))),
-										sb.q.Binary(SmtExprKind::Le, raw, sb.q.IntConst(SignedMax(w)))
-									);
-									def = sb.And(def, in_s);
+									if (w == 1)
+									{
+										// Signed `i1` values are `{-1, 0}` (`true == -1, false == 0`).
+										// `add nsw i1 -1, -1` and `sub nsw i1 0, -1` overflow to poison.
+										const SmtExprId sa = sb.IntIte(
+											2,
+											true,
+											sb.AsBool(*a),
+											sb.q.IntConst(-1),
+											sb.q.IntConst(0)
+										);
+										const SmtExprId sbv = sb.IntIte(
+											2,
+											true,
+											sb.AsBool(*b),
+											sb.q.IntConst(-1),
+											sb.q.IntConst(0)
+										);
+										const SmtExprId sraw = sb.q.Binary(
+											inst.kind == IRInstKind::Add ? SmtExprKind::Add
+											                             : SmtExprKind::Sub,
+											sa,
+											sbv
+										);
+										def = sb.And(
+											def,
+											sb.And(
+												sb.q.Binary(SmtExprKind::Ge, sraw, sb.q.IntConst(-1)),
+												sb.q.Binary(SmtExprKind::Le, sraw, sb.q.IntConst(0))
+											)
+										);
+									}
+									else
+									{
+										const SmtExprId in_s = sb.And(
+											sb.q.Binary(
+												SmtExprKind::Ge,
+												raw,
+												sb.q.IntConst(SignedMin(w))
+											),
+											sb.q.Binary(
+												SmtExprKind::Le,
+												raw,
+												sb.q.IntConst(SignedMax(w))
+											)
+										);
+										def = sb.And(def, in_s);
+									}
 								}
 								if (inst.nuw)
 								{
@@ -2721,8 +2785,8 @@ namespace Rhenium
 									else
 										def = sb.And(def, sb.q.Binary(SmtExprKind::Ge, au, bu));
 								}
-								SmtExprId val = (inst.nsw && w > 1) ? raw
-								                                    : sb.WrapSignedOneStep(w, raw);
+								SmtExprId val =
+									(inst.nsw && w > 1) ? raw : sb.WrapSignedOneStep(w, raw);
 								bool   is_c = false;
 								Int128 cv   = 0;
 								if (a->is_const && b->is_const)
@@ -2850,6 +2914,24 @@ namespace Rhenium
 								const SmtExprId def = sb.And(a->def, b->def);
 								const SmtExprId av  = sb.AsInt(*a);
 								const SmtExprId bv  = sb.AsInt(*b);
+								const SmtExprId sav = sw == 1
+								                        ? sb.IntIte(
+															  2,
+															  true,
+															  sb.AsBool(*a),
+															  sb.q.IntConst(-1),
+															  sb.q.IntConst(0)
+														  )
+								                        : av;
+								const SmtExprId sbv = sw == 1
+								                        ? sb.IntIte(
+															  2,
+															  true,
+															  sb.AsBool(*b),
+															  sb.q.IntConst(-1),
+															  sb.q.IntConst(0)
+														  )
+								                        : bv;
 								SmtExprId       cmp = b_false;
 								auto            mk  = [&](SmtExprKind k, SmtExprId l, SmtExprId r)
 								{ return sb.q.Binary(k, l, r); };
@@ -2857,10 +2939,10 @@ namespace Rhenium
 								{
 									case ICmpPred::Eq: cmp = mk(SmtExprKind::Eq, av, bv); break;
 									case ICmpPred::Ne: cmp = mk(SmtExprKind::Ne, av, bv); break;
-									case ICmpPred::SGt: cmp = mk(SmtExprKind::Gt, av, bv); break;
-									case ICmpPred::SGe: cmp = mk(SmtExprKind::Ge, av, bv); break;
-									case ICmpPred::SLt: cmp = mk(SmtExprKind::Lt, av, bv); break;
-									case ICmpPred::SLe: cmp = mk(SmtExprKind::Le, av, bv); break;
+									case ICmpPred::SGt: cmp = mk(SmtExprKind::Gt, sav, sbv); break;
+									case ICmpPred::SGe: cmp = mk(SmtExprKind::Ge, sav, sbv); break;
+									case ICmpPred::SLt: cmp = mk(SmtExprKind::Lt, sav, sbv); break;
+									case ICmpPred::SLe: cmp = mk(SmtExprKind::Le, sav, sbv); break;
 									case ICmpPred::UGt:
 										cmp = mk(SmtExprKind::Gt, sb.ToUnsigned(*a), sb.ToUnsigned(*b));
 										break;
@@ -3370,8 +3452,19 @@ namespace Rhenium
 			}
 			else if (arity == 1)
 			{
-				const std::uint32_t w = src.params[0].type.bit_width;
-				for (UInt128 v: CornerValuesForWidth(w))
+				const std::uint32_t  w       = src.params[0].type.bit_width;
+				std::vector<UInt128> corners = CornerValuesForWidth(w);
+				for (const IRBlock& blk: src.blocks)
+					for (const IRInst& ins: blk.insts)
+						for (const IROperand& op: ins.operands)
+							if (op.kind == IROperand::Kind::IntConst && corners.size() < 64)
+							{
+								const UInt128 cv =
+									TruncBits(static_cast<UInt128>(op.int_val), w);
+								if (std::find(corners.begin(), corners.end(), cv) == corners.end())
+									corners.push_back(cv);
+							}
+				for (UInt128 v: corners)
 					if (!check_one({v}))
 						return false;
 				for (std::uint32_t k = 0; k <= 32; ++k)
@@ -3430,6 +3523,11 @@ namespace Rhenium
 				}
 			}
 
+			if (verified_inputs == 0)
+			{
+				detail_out = "differential validation tested 0 non-UB inputs";
+				return false;
+			}
 			detail_out = "differentially verified across " + std::to_string(verified_inputs)
 			           + " exact-width inputs";
 			return true;
@@ -3550,12 +3648,26 @@ namespace Rhenium
 			(void)waitpid(pid, &status, 0);
 			cleanup();
 
+			auto has_exact_zero_count = [&](std::string_view label) -> bool
+			{
+				std::size_t pos = 0;
+				while ((pos = output.find(label, pos)) != std::string::npos)
+				{
+					// Expect `<ws or BOL>0 <label>` (never `10 <label>`!).
+					if (pos >= 2 && output[pos - 1] == ' ' && output[pos - 2] == '0'
+					    && (pos == 2
+					        || !std::isdigit(static_cast<unsigned char>(output[pos - 3]))))
+						return true;
+					pos += label.size();
+				}
+				return false;
+			};
 			const bool failed_exit = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 			const bool has_mismatch =
 				output.find("Transformation doesn't verify") != std::string::npos
-				|| output.find("0 incorrect transformations") == std::string::npos
-				|| output.find("0 failed-to-prove transformations") == std::string::npos
-				|| output.find("0 Alive2 errors") == std::string::npos;
+				|| !has_exact_zero_count("incorrect transformations")
+				|| !has_exact_zero_count("failed-to-prove transformations")
+				|| !has_exact_zero_count("Alive2 errors");
 			if (failed_exit || has_mismatch)
 			{
 				AddCodegenError(

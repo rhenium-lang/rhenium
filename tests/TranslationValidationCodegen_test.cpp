@@ -126,8 +126,8 @@ requires n <= 128
 		ASSERT_TRUE(res.translation_validation.has_value());
 		EXPECT_TRUE(res.translation_validation->ok);
 		EXPECT_EQ(res.translation_validation->functions_checked, 5u);
-		EXPECT_GE(res.translation_validation->formally_verified, 2u);
-		EXPECT_GE(res.translation_validation->differentially_verified, 2u);
+		EXPECT_GE(res.translation_validation->formally_verified, 3u);
+		EXPECT_GE(res.translation_validation->differentially_verified, 1u);
 		EXPECT_GE(res.translation_validation->structurally_verified, 1u);
 	}
 

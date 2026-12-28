@@ -105,6 +105,34 @@ namespace Rhenium
 		std::uint64_t                vc_hash = 0;
 	};
 
+	// Reverse Unit Propagation (RUP / LRAT-style) SAT proof certificate.
+	// Literals are encoded as `lit = 2 * var_id + polarity` (0 = positive, 1 = negated;
+	// negation is `lit ^ 1`). Every initial clause has a unique clause_id; each step
+	// either adds a RUP-implied clause (optionally with ordered unit-propagation hints)
+	// or deletes a previously active clause. A valid UNSAT certificate must derive the
+	// empty clause (`lits.empty()`).
+	struct KernelRupClause
+	{
+		std::uint32_t              id = 0;
+		std::vector<std::uint32_t> lits;
+	};
+
+	struct KernelRupStep
+	{
+		bool                       is_delete = false;
+		std::uint32_t              clause_id = 0;
+		std::vector<std::uint32_t> lits;
+		std::vector<std::uint32_t> hints;
+	};
+
+	struct KernelRupCertificate
+	{
+		std::uint32_t                num_vars = 0;
+		std::uint64_t                vc_hash  = 0;
+		std::vector<KernelRupClause> initial_clauses;
+		std::vector<KernelRupStep>   steps;
+	};
+
 	enum class ProofWitnessKind : std::uint8_t
 	{
 		DomainStep,
@@ -113,6 +141,7 @@ namespace Rhenium
 		FarkasTree,
 		FloatInterval,
 		EnumMembership,
+		RupProof,
 	};
 
 	enum class KernelFloatRoundMode : std::uint8_t
@@ -147,6 +176,9 @@ namespace Rhenium
 		// FarkasTree: complete independently verifiable Farkas / B&B / DPLL(T) certificate.
 		KernelFarkasCertificate farkas;
 
+		// RupProof: complete independently verifiable RUP / LRAT SAT refutation certificate.
+		KernelRupCertificate rup;
+
 		// FloatInterval: IEEE-754 interval witness for FloatToIntFits.
 		double               float_lo         = 0.0;
 		double               float_hi         = 0.0;
@@ -166,12 +198,13 @@ namespace Rhenium
 		FunctionId                 function_id;
 		BlockId                    block_id;
 		InstructionId              instruction_id;
-		VerificationObligationKind kind = VerificationObligationKind::ArithmeticFits;
+		VerificationObligationKind kind         = VerificationObligationKind::ArithmeticFits;
+		std::uint32_t              clause_index = 0;
 		SourceSpan                 span;
 		ProofWitness               witness;
 	};
 
-	constexpr std::uint32_t kProofCertificateVersion = 2;
+	constexpr std::uint32_t kProofCertificateVersion = 3;
 
 	struct ProofCertificate
 	{
@@ -199,6 +232,7 @@ namespace Rhenium
 		std::size_t             constant_verified    = 0;
 		std::size_t             interval_verified    = 0;
 		std::size_t             farkas_verified      = 0;
+		std::size_t             rup_verified         = 0;
 		std::size_t             float_verified       = 0;
 		std::size_t             enum_verified        = 0;
 		std::size_t             domain_step_accepted = 0;
@@ -214,6 +248,26 @@ namespace Rhenium
 	bool VerifyFarkasCertificate(
 		const KernelFarkasCertificate& certificate,
 		std::string&                   error_out
+	);
+
+	// Independently verify a Farkas certificate bound to an expected canonical VC hash.
+	bool VerifyFarkasCertificateBound(
+		const KernelFarkasCertificate& certificate,
+		std::uint64_t                  expected_vc_hash,
+		std::string&                   error_out
+	);
+
+	// Independently verify a RUP / LRAT SAT refutation certificate via unit propagation.
+	bool VerifyRupCertificate(
+		const KernelRupCertificate& certificate,
+		std::string&                error_out
+	);
+
+	// Independently verify a RUP certificate bound to an expected canonical VC hash.
+	bool VerifyRupCertificateBound(
+		const KernelRupCertificate& certificate,
+		std::uint64_t               expected_vc_hash,
+		std::string&                error_out
 	);
 
 	// Independently verify a ProofCertificate against its VerificationModule.

@@ -1,0 +1,1367 @@
+//! Flat cache-local Dutertre-de Moura Dual Simplex engine with Bland anti-cycling,
+//! O(delta) undo-checkpointing for Branch-and-Bound / DPLL(T), exact Farkas LP
+//! certificate extraction, and RSPF v1 Farkas binary proof serialization.
+//!
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`).
+module smt.lia_simplex;
+
+import smt.bigint;
+import smt.status;
+import smt.wire;
+
+pub const u32 MAX_LP_VARS = 96;
+pub const u32 MAX_LP_ROWS = 128;
+pub const u32 MAX_LP_TOTAL = 224;
+pub const u32 NO_CID = 0xFFFF_FFFF;
+pub const u32 NO_NODE = 0xFFFF_FFFF;
+
+pub const u32 SIMPLEX_UNKNOWN = 0;
+pub const u32 SIMPLEX_SAT = 1;
+pub const u32 SIMPLEX_UNSAT = 2;
+
+pub const u32 NODE_FARKAS_LEAF = 0;
+pub const u32 NODE_INT_SPLIT = 1;
+pub const u32 NODE_DISJ_SPLIT = 2;
+pub const u32 NODE_SMALL_DOMAIN = 3;
+
+pub struct LpVar {
+    bool has_lo;
+    bool has_hi;
+    u32 lo_cid;
+    u32 hi_cid;
+    bigint.BigInt lo;
+    bigint.BigInt hi;
+}
+
+pub struct LpRow {
+    u32 term_off;
+    u32 term_len;
+    u32 cid;
+    bigint.BigInt rhs;
+}
+
+pub struct LpTerm {
+    u32 var_id;
+    bigint.BigInt coeff;
+}
+
+pub struct AuditCon {
+    u32 term_off;
+    u32 term_len;
+    u64 rhs_lo;
+    u64 rhs_hi;
+}
+
+pub struct AuditTerm {
+    u32 var_id;
+    u64 coeff_lo;
+    u64 coeff_hi;
+}
+
+pub struct DisjPair {
+    u32 a_off;
+    u32 a_len;
+    u32 b_off;
+    u32 b_len;
+}
+
+pub struct ProofNode {
+    u32 kind;
+    u32 a;
+    u32 b;
+    u32 c;
+    u64 d_lo;
+    u64 d_hi;
+}
+
+pub struct FarkasMult {
+    u32 cid;
+    u64 lam_lo;
+    u64 lam_hi;
+}
+
+pub struct SmallBox {
+    u32 var_id;
+    u64 lo_lo;
+    u64 lo_hi;
+    u64 hi_lo;
+    u64 hi_hi;
+}
+
+pub struct LpUndoRec {
+    u32 var_id;
+    bool is_upper;
+    bool prev_has;
+    u32 prev_cid;
+    bigint.BigInt prev_val;
+}
+
+pub struct LpMeta {
+    u32 num_vars;
+    u32 num_orig_vars;
+    u32 row_count;
+    u32 term_used;
+    u32 audit_count;
+    u32 audit_term_used;
+    u32 undo_used;
+    bool unsat_early;
+    u32 early_c0;
+    u32 early_c1;
+    u32 early_cnt;
+    bool overflow;
+}
+
+pub struct LpCheckpoint {
+    u32 num_vars;
+    u32 row_count;
+    u32 term_used;
+    u32 audit_count;
+    u32 audit_term_used;
+    u32 undo_used;
+    bool unsat_early;
+    u32 early_c0;
+    u32 early_c1;
+    u32 early_cnt;
+}
+
+pub struct ProofMeta {
+    u32 base_count;
+    u32 disj_count;
+    u32 disj_con_used;
+    u32 disj_term_used;
+    u32 node_count;
+    u32 mult_used;
+    u32 box_used;
+    bool overflow;
+}
+
+pub struct SimplexOut {
+    u32 verdict;
+    u32 proof_node;
+}
+
+pub LpMeta lp_meta_init(u32 orig_vars)
+{
+    LpMeta m = {
+        .num_vars = orig_vars,
+        .num_orig_vars = orig_vars,
+        .row_count = 0,
+        .term_used = 0,
+        .audit_count = 0,
+        .audit_term_used = 0,
+        .undo_used = 0,
+        .unsat_early = false,
+        .early_c0 = NO_CID,
+        .early_c1 = NO_CID,
+        .early_cnt = 0,
+        .overflow = false,
+    };
+    return m;
+}
+
+pub ProofMeta proof_meta_init()
+{
+    ProofMeta p = {
+        .base_count = 0,
+        .disj_count = 0,
+        .disj_con_used = 0,
+        .disj_term_used = 0,
+        .node_count = 0,
+        .mult_used = 0,
+        .box_used = 0,
+        .overflow = false,
+    };
+    return p;
+}
+
+pub LpCheckpoint lp_checkpoint(const LpMeta m)
+{
+    LpCheckpoint cp = {
+        .num_vars = m.num_vars,
+        .row_count = m.row_count,
+        .term_used = m.term_used,
+        .audit_count = m.audit_count,
+        .audit_term_used = m.audit_term_used,
+        .undo_used = m.undo_used,
+        .unsat_early = m.unsat_early,
+        .early_c0 = m.early_c0,
+        .early_c1 = m.early_c1,
+        .early_cnt = m.early_cnt,
+    };
+    return cp;
+}
+
+pub void lp_restore(
+    out LpMeta m,
+    LpVar[] vars,
+    const LpUndoRec[] undo_log,
+    const LpCheckpoint cp
+)
+modifies m, vars
+{
+    u32 u = m.undo_used;
+    if (usize(u) > undo_log.len) {
+        u = u32(undo_log.len);
+    }
+    while (u > cp.undo_used)
+    invariant usize(u) <= undo_log.len
+    decreases u
+    {
+        u -= 1;
+        const u32 vid = undo_log[usize(u)].var_id;
+        if (usize(vid) < vars.len) {
+            if (undo_log[usize(u)].is_upper) {
+                vars[usize(vid)].has_hi = undo_log[usize(u)].prev_has;
+                vars[usize(vid)].hi_cid = undo_log[usize(u)].prev_cid;
+                vars[usize(vid)].hi = undo_log[usize(u)].prev_val;
+            } else {
+                vars[usize(vid)].has_lo = undo_log[usize(u)].prev_has;
+                vars[usize(vid)].lo_cid = undo_log[usize(u)].prev_cid;
+                vars[usize(vid)].lo = undo_log[usize(u)].prev_val;
+            }
+        }
+    }
+    if (cp.num_vars < m.num_vars) {
+        for (u32 v = cp.num_vars; v < m.num_vars; v++)
+        invariant v >= cp.num_vars
+        invariant v <= m.num_vars
+        decreases m.num_vars - v
+        {
+            if (usize(v) < vars.len) {
+                vars[usize(v)].has_lo = false;
+                vars[usize(v)].has_hi = false;
+                vars[usize(v)].lo_cid = NO_CID;
+                vars[usize(v)].hi_cid = NO_CID;
+                vars[usize(v)].lo = bigint.bi_zero();
+                vars[usize(v)].hi = bigint.bi_zero();
+            }
+        }
+    }
+    m.num_vars = cp.num_vars;
+    m.row_count = cp.row_count;
+    m.term_used = cp.term_used;
+    m.audit_count = cp.audit_count;
+    m.audit_term_used = cp.audit_term_used;
+    m.undo_used = cp.undo_used;
+    m.unsat_early = cp.unsat_early;
+    m.early_c0 = cp.early_c0;
+    m.early_c1 = cp.early_c1;
+    m.early_cnt = cp.early_cnt;
+}
+
+pub u32 lp_add_aux_var(out LpMeta m, LpVar[] vars)
+modifies m, vars
+{
+    if (m.num_vars >= MAX_LP_VARS || usize(m.num_vars) >= vars.len) {
+        m.overflow = true;
+        return 0;
+    }
+    const u32 vid = m.num_vars;
+    vars[usize(vid)].has_lo = false;
+    vars[usize(vid)].has_hi = false;
+    vars[usize(vid)].lo_cid = NO_CID;
+    vars[usize(vid)].hi_cid = NO_CID;
+    vars[usize(vid)].lo = bigint.bi_zero();
+    vars[usize(vid)].hi = bigint.bi_zero();
+    m.num_vars = vid + 1;
+    return vid;
+}
+
+/// Record one audit constraint `sum(t_vars[i] * t_coeffs[i]) <= rhs` into `audit_cons[]` / `audit_terms[]`.
+/// Returns its constraint index or `NO_CID` if any coefficient/rhs overflows i128 or arenas are full.
+pub u32 lp_record_audit(
+    out LpMeta m,
+    AuditCon[] audit_cons,
+    AuditTerm[] audit_terms,
+    const u32[] t_vars,
+    const bigint.BigInt[] t_coeffs,
+    u32 t_cnt,
+    const bigint.BigInt rhs
+)
+requires usize(t_cnt) <= t_vars.len
+requires t_vars.len == t_coeffs.len
+modifies m, audit_cons, audit_terms
+{
+    if (m.audit_count >= 65_536 || usize(m.audit_count) >= audit_cons.len || t_cnt > 128) {
+        return NO_CID;
+    }
+    if (audit_terms.len > 65_536 || m.audit_term_used > 65_536) {
+        return NO_CID;
+    }
+    if (usize(m.audit_term_used) + usize(t_cnt) > audit_terms.len) {
+        return NO_CID;
+    }
+    u64 rhs_lo = 0;
+    u64 rhs_hi = 0;
+    if (!bigint.bi_to_i128(rhs, rhs_lo, rhs_hi)) {
+        return NO_CID;
+    }
+    const u32 off = m.audit_term_used;
+    for (u32 i = 0; i < t_cnt; i++)
+    invariant i <= t_cnt
+    decreases t_cnt - i
+    {
+        u64 clo = 0;
+        u64 chi = 0;
+        if (!bigint.bi_to_i128(t_coeffs[usize(i)], clo, chi)) {
+            return NO_CID;
+        }
+        const usize pos = usize(off) + usize(i);
+        if (pos < audit_terms.len) {
+            audit_terms[pos].var_id = t_vars[usize(i)];
+            audit_terms[pos].coeff_lo = clo;
+            audit_terms[pos].coeff_hi = chi;
+        }
+    }
+    const u32 cid = m.audit_count;
+    audit_cons[usize(cid)].term_off = off;
+    audit_cons[usize(cid)].term_len = t_cnt;
+    audit_cons[usize(cid)].rhs_lo = rhs_lo;
+    audit_cons[usize(cid)].rhs_hi = rhs_hi;
+    m.audit_term_used = off + t_cnt;
+    m.audit_count = cid + 1;
+    return cid;
+}
+
+/// Record empty contradictory audit constraint `0 <= -1` and mark `unsat_early`.
+pub void lp_mark_false(out LpMeta m, AuditCon[] audit_cons)
+modifies m, audit_cons
+{
+    u32 cid = NO_CID;
+    if (m.audit_count < 65_536 && usize(m.audit_count) < audit_cons.len) {
+        cid = m.audit_count;
+        audit_cons[usize(cid)].term_off = m.audit_term_used;
+        audit_cons[usize(cid)].term_len = 0;
+        audit_cons[usize(cid)].rhs_lo = 0xFFFF_FFFF_FFFF_FFFF;
+        audit_cons[usize(cid)].rhs_hi = 0xFFFF_FFFF_FFFF_FFFF;
+        m.audit_count = cid + 1;
+    }
+    m.unsat_early = true;
+    if (m.early_cnt == 0 && cid != NO_CID) {
+        m.early_c0 = cid;
+        m.early_cnt = 1;
+    }
+}
+
+void lp_tighten_lower(
+    out LpMeta m,
+    LpVar[] vars,
+    LpUndoRec[] undo_log,
+    u32 vid,
+    const bigint.BigInt lo,
+    u32 cid
+)
+modifies m, vars, undo_log
+{
+    if (usize(vid) >= vars.len) {
+        return;
+    }
+    if (!vars[usize(vid)].has_lo || bigint.bi_cmp(lo, vars[usize(vid)].lo) > 0) {
+        if (m.undo_used < 65_536 && usize(m.undo_used) < undo_log.len) {
+            const u32 ui = m.undo_used;
+            undo_log[usize(ui)].var_id = vid;
+            undo_log[usize(ui)].is_upper = false;
+            undo_log[usize(ui)].prev_has = vars[usize(vid)].has_lo;
+            undo_log[usize(ui)].prev_cid = vars[usize(vid)].lo_cid;
+            undo_log[usize(ui)].prev_val = vars[usize(vid)].lo;
+            m.undo_used = ui + 1;
+        } else {
+            m.overflow = true;
+            return;
+        }
+        vars[usize(vid)].has_lo = true;
+        vars[usize(vid)].lo = lo;
+        vars[usize(vid)].lo_cid = cid;
+    }
+    if (vars[usize(vid)].has_lo && vars[usize(vid)].has_hi
+        && bigint.bi_cmp(vars[usize(vid)].lo, vars[usize(vid)].hi) > 0) {
+        m.unsat_early = true;
+        if (m.early_cnt == 0 && vars[usize(vid)].lo_cid != NO_CID && vars[usize(vid)].hi_cid != NO_CID) {
+            m.early_c0 = vars[usize(vid)].lo_cid;
+            m.early_c1 = vars[usize(vid)].hi_cid;
+            m.early_cnt = 2;
+        }
+    }
+}
+
+void lp_tighten_upper(
+    out LpMeta m,
+    LpVar[] vars,
+    LpUndoRec[] undo_log,
+    u32 vid,
+    const bigint.BigInt hi,
+    u32 cid
+)
+modifies m, vars, undo_log
+{
+    if (usize(vid) >= vars.len) {
+        return;
+    }
+    if (!vars[usize(vid)].has_hi || bigint.bi_cmp(hi, vars[usize(vid)].hi) < 0) {
+        if (m.undo_used < 65_536 && usize(m.undo_used) < undo_log.len) {
+            const u32 ui = m.undo_used;
+            undo_log[usize(ui)].var_id = vid;
+            undo_log[usize(ui)].is_upper = true;
+            undo_log[usize(ui)].prev_has = vars[usize(vid)].has_hi;
+            undo_log[usize(ui)].prev_cid = vars[usize(vid)].hi_cid;
+            undo_log[usize(ui)].prev_val = vars[usize(vid)].hi;
+            m.undo_used = ui + 1;
+        } else {
+            m.overflow = true;
+            return;
+        }
+        vars[usize(vid)].has_hi = true;
+        vars[usize(vid)].hi = hi;
+        vars[usize(vid)].hi_cid = cid;
+    }
+    if (vars[usize(vid)].has_lo && vars[usize(vid)].has_hi
+        && bigint.bi_cmp(vars[usize(vid)].lo, vars[usize(vid)].hi) > 0) {
+        m.unsat_early = true;
+        if (m.early_cnt == 0 && vars[usize(vid)].lo_cid != NO_CID && vars[usize(vid)].hi_cid != NO_CID) {
+            m.early_c0 = vars[usize(vid)].lo_cid;
+            m.early_c1 = vars[usize(vid)].hi_cid;
+            m.early_cnt = 2;
+        }
+    }
+}
+
+pub void lp_push_upper(
+    out LpMeta m,
+    LpVar[] vars,
+    LpUndoRec[] undo_log,
+    AuditCon[] audit_cons,
+    AuditTerm[] audit_terms,
+    u32 vid,
+    const bigint.BigInt hi
+)
+modifies m, vars, undo_log, audit_cons, audit_terms
+{
+    u32[1] tv;
+    tv[0] = vid;
+    bigint.BigInt[1] tc;
+    tc[0] = bigint.bi_one();
+    const u32 cid = lp_record_audit(m, audit_cons, audit_terms, tv, tc, 1, hi);
+    lp_tighten_upper(m, vars, undo_log, vid, hi, cid);
+}
+
+pub void lp_push_lower(
+    out LpMeta m,
+    LpVar[] vars,
+    LpUndoRec[] undo_log,
+    AuditCon[] audit_cons,
+    AuditTerm[] audit_terms,
+    u32 vid,
+    const bigint.BigInt lo
+)
+modifies m, vars, undo_log, audit_cons, audit_terms
+{
+    u32[1] tv;
+    tv[0] = vid;
+    bigint.BigInt[1] tc;
+    tc[0] = bigint.bi_neg_one();
+    const bigint.BigInt neg_lo = bigint.bi_neg(lo);
+    const u32 cid = lp_record_audit(m, audit_cons, audit_terms, tv, tc, 1, neg_lo);
+    lp_tighten_lower(m, vars, undo_log, vid, lo, cid);
+}
+
+/// Add linear constraint `sum(in_vars[i] * in_coeffs[i]) <= rhs` (merges duplicate variables).
+pub void lp_add_le(
+    out LpMeta m,
+    LpVar[] vars,
+    LpRow[] rows,
+    LpTerm[] terms,
+    LpUndoRec[] undo_log,
+    AuditCon[] audit_cons,
+    AuditTerm[] audit_terms,
+    const u32[] in_vars,
+    const bigint.BigInt[] in_coeffs,
+    u32 in_cnt,
+    const bigint.BigInt rhs
+)
+requires usize(in_cnt) <= in_vars.len
+requires in_vars.len == in_coeffs.len
+modifies m, vars, rows, terms, undo_log, audit_cons, audit_terms
+{
+    if (m.overflow) {
+        return;
+    }
+    // Combine duplicate variable terms in a fixed MAX_LP_VARS buffer.
+    u32[96] mv;
+    bigint.BigInt[96] mc;
+    u32 mcnt = 0;
+    for (u32 i = 0; i < in_cnt; i++)
+    invariant i <= in_cnt
+    invariant mcnt <= 96
+    decreases in_cnt - i
+    {
+        const u32 v = in_vars[usize(i)];
+        const bigint.BigInt c = in_coeffs[usize(i)];
+        if (bigint.bi_is_zero(c)) {
+            continue;
+        }
+        bool found = false;
+        for (u32 k = 0; k < mcnt; k++)
+        invariant k <= mcnt
+        decreases mcnt - k
+        {
+            if (mv[usize(k)] == v) {
+                mc[usize(k)] = bigint.bi_add(mc[usize(k)], c, m.overflow);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (mcnt >= 96) {
+                m.overflow = true;
+                return;
+            }
+            mv[usize(mcnt)] = v;
+            mc[usize(mcnt)] = c;
+            mcnt += 1;
+        }
+    }
+    if (m.overflow) {
+        return;
+    }
+
+    // Compact out cancelled zeros.
+    u32[96] cv;
+    bigint.BigInt[96] cc;
+    u32 ccnt = 0;
+    for (u32 k = 0; k < mcnt; k++)
+    invariant k <= mcnt
+    invariant ccnt <= 96
+    decreases mcnt - k
+    {
+        if (!bigint.bi_is_zero(mc[usize(k)]) && ccnt < 96) {
+            cv[usize(ccnt)] = mv[usize(k)];
+            cc[usize(ccnt)] = mc[usize(k)];
+            ccnt += 1;
+        }
+    }
+
+    const u32 cid = lp_record_audit(m, audit_cons, audit_terms, cv, cc, ccnt, rhs);
+
+    if (ccnt == 0) {
+        if (bigint.bi_is_neg(rhs)) {
+            m.unsat_early = true;
+            if (m.early_cnt == 0 && cid != NO_CID) {
+                m.early_c0 = cid;
+                m.early_cnt = 1;
+            }
+        }
+        return;
+    }
+
+    if (ccnt == 1 && bigint.bi_abs_is_one(cc[0])) {
+        if (!cc[0].neg) {
+            lp_tighten_upper(m, vars, undo_log, cv[0], rhs, cid);
+        } else {
+            lp_tighten_lower(m, vars, undo_log, cv[0], bigint.bi_neg(rhs), cid);
+        }
+        return;
+    }
+
+    if (m.row_count >= MAX_LP_ROWS || usize(m.row_count) >= rows.len) {
+        m.overflow = true;
+        return;
+    }
+    if (terms.len > 65_536 || m.term_used > 65_536 || usize(m.term_used) + usize(ccnt) > terms.len) {
+        m.overflow = true;
+        return;
+    }
+    const u32 off = m.term_used;
+    for (u32 k = 0; k < ccnt; k++)
+    invariant k <= ccnt
+    decreases ccnt - k
+    {
+        const usize p = usize(off) + usize(k);
+        if (p < terms.len) {
+            terms[p].var_id = cv[usize(k)];
+            terms[p].coeff = cc[usize(k)];
+        }
+    }
+    const u32 ridx = m.row_count;
+    rows[usize(ridx)].term_off = off;
+    rows[usize(ridx)].term_len = ccnt;
+    rows[usize(ridx)].cid = cid;
+    rows[usize(ridx)].rhs = rhs;
+    m.term_used = off + ccnt;
+    m.row_count = ridx + 1;
+}
+
+/// Append a FarkasLeaf node from `early_c0`/`early_c1`.
+pub u32 record_early_farkas(
+    const LpMeta m,
+    out ProofMeta pm,
+    ProofNode[] pnodes,
+    FarkasMult[] mults
+)
+modifies pm, pnodes, mults
+{
+    if (m.early_cnt == 0 || m.early_cnt > 2) {
+        return NO_NODE;
+    }
+    if (pm.node_count >= 65_536 || usize(pm.node_count) >= pnodes.len || mults.len > 65_536 || pm.mult_used > 65_536) {
+        pm.overflow = true;
+        return NO_NODE;
+    }
+    if (usize(pm.mult_used) + usize(m.early_cnt) > mults.len) {
+        pm.overflow = true;
+        return NO_NODE;
+    }
+    const u32 moff = pm.mult_used;
+    mults[usize(moff)].cid = m.early_c0;
+    mults[usize(moff)].lam_lo = 1;
+    mults[usize(moff)].lam_hi = 0;
+    if (m.early_cnt == 2) {
+        mults[usize(moff) + 1].cid = m.early_c1;
+        mults[usize(moff) + 1].lam_lo = 1;
+        mults[usize(moff) + 1].lam_hi = 0;
+    }
+    pm.mult_used = moff + m.early_cnt;
+    const u32 nid = pm.node_count;
+    pnodes[usize(nid)].kind = NODE_FARKAS_LEAF;
+    pnodes[usize(nid)].a = moff;
+    pnodes[usize(nid)].b = m.early_cnt;
+    pnodes[usize(nid)].c = 0;
+    pnodes[usize(nid)].d_lo = 0;
+    pnodes[usize(nid)].d_hi = 0;
+    pm.node_count = nid + 1;
+    return nid;
+}
+
+/// Extract exact integer Farkas certificate from an infeasible Simplex pivot row.
+u32 extract_simplex_farkas(
+    const LpMeta m,
+    const LpVar[] vars,
+    const LpRow[] rows,
+    const u32[] nonbasic_var,
+    const u32[] basic_var,
+    const bigint.BigRat[] tab,
+    u32 n_nb,
+    u32 pivot_row,
+    bool violated_lower,
+    out ProofMeta pm,
+    ProofNode[] pnodes,
+    FarkasMult[] mults
+)
+requires n_nb <= MAX_LP_VARS
+requires usize(n_nb) <= nonbasic_var.len
+requires usize(pivot_row) < basic_var.len
+modifies pm, pnodes, mults
+{
+    u32[98] wcids;
+    bigint.BigRat[98] wvals;
+    u32 wcnt = 0;
+
+    const u32 bv = basic_var[usize(pivot_row)];
+    u32 bv_cid = NO_CID;
+    if (violated_lower) {
+        if (bv < m.num_vars && usize(bv) < vars.len) {
+            bv_cid = vars[usize(bv)].lo_cid;
+        }
+    } else {
+        if (bv < m.num_vars && usize(bv) < vars.len) {
+            bv_cid = vars[usize(bv)].hi_cid;
+        } else if (bv >= m.num_vars) {
+            const u32 ridx = bv - m.num_vars;
+            if (usize(ridx) < rows.len) {
+                bv_cid = rows[usize(ridx)].cid;
+            }
+        }
+    }
+    if (bv_cid == NO_CID) {
+        return NO_NODE;
+    }
+    wcids[0] = bv_cid;
+    wvals[0] = bigint.br_one();
+    wcnt = 1;
+
+    const usize row_base = usize(pivot_row) * usize(MAX_LP_VARS);
+    for (u32 j = 0; j < n_nb; j++)
+    invariant j <= n_nb
+    invariant wcnt <= 98
+    decreases n_nb - j
+    {
+        const usize tidx = row_base + usize(j);
+        if (tidx >= tab.len) {
+            return NO_NODE;
+        }
+        const bigint.BigRat a = tab[tidx];
+        if (bigint.br_is_zero(a)) {
+            continue;
+        }
+        const u32 nb = nonbasic_var[usize(j)];
+        const bool pos = !bigint.bi_is_neg(a.num);
+        const bool need_hi = (violated_lower && pos) || (!violated_lower && !pos);
+        u32 cid = NO_CID;
+        if (need_hi) {
+            if (nb < m.num_vars && usize(nb) < vars.len) {
+                cid = vars[usize(nb)].hi_cid;
+            } else if (nb >= m.num_vars) {
+                const u32 ridx = nb - m.num_vars;
+                if (usize(ridx) < rows.len) {
+                    cid = rows[usize(ridx)].cid;
+                }
+            }
+        } else {
+            if (nb < m.num_vars && usize(nb) < vars.len) {
+                cid = vars[usize(nb)].lo_cid;
+            }
+        }
+        if (cid == NO_CID || wcnt >= 98) {
+            return NO_NODE;
+        }
+        wcids[usize(wcnt)] = cid;
+        wvals[usize(wcnt)] = pos ? a : bigint.br_neg(a);
+        wcnt += 1;
+    }
+
+    // LCM of denominators to clear fractions to positive integers.
+    bool ovf = false;
+    bigint.BigInt common_den = bigint.bi_one();
+    for (u32 i = 0; i < wcnt; i++)
+    invariant i <= wcnt
+    decreases wcnt - i
+    {
+        if (!bigint.bi_is_one(wvals[usize(i)].den)) {
+            const bigint.BigInt g = bigint.bi_gcd(common_den, wvals[usize(i)].den);
+            bigint.BigInt q = bigint.bi_zero();
+            bigint.BigInt r = bigint.bi_zero();
+            bigint.bi_divmod_abs(common_den, g, q, r);
+            common_den = bigint.bi_mul(q, wvals[usize(i)].den, ovf);
+            if (ovf) {
+                return NO_NODE;
+            }
+        }
+    }
+
+    // Scale and merge duplicate constraint IDs.
+    u32[98] mcids;
+    bigint.BigInt[98] mvals;
+    u32 mcnt = 0;
+    for (u32 i = 0; i < wcnt; i++)
+    invariant i <= wcnt
+    invariant mcnt <= 98
+    decreases wcnt - i
+    {
+        bigint.BigInt scale = bigint.bi_zero();
+        bigint.BigInt r = bigint.bi_zero();
+        bigint.bi_divmod_abs(common_den, wvals[usize(i)].den, scale, r);
+        const bigint.BigInt scaled = bigint.bi_mul(wvals[usize(i)].num, scale, ovf);
+        if (ovf || bigint.bi_is_zero(scaled) || bigint.bi_is_neg(scaled)) {
+            return NO_NODE;
+        }
+        bool merged = false;
+        for (u32 k = 0; k < mcnt; k++)
+        invariant k <= mcnt
+        decreases mcnt - k
+        {
+            if (mcids[usize(k)] == wcids[usize(i)]) {
+                mvals[usize(k)] = bigint.bi_add(mvals[usize(k)], scaled, ovf);
+                merged = true;
+                break;
+            }
+        }
+        if (ovf) {
+            return NO_NODE;
+        }
+        if (!merged) {
+            if (mcnt >= 98) {
+                return NO_NODE;
+            }
+            mcids[usize(mcnt)] = wcids[usize(i)];
+            mvals[usize(mcnt)] = scaled;
+            mcnt += 1;
+        }
+    }
+
+    if (pm.node_count >= 65_536 || usize(pm.node_count) >= pnodes.len || mults.len > 65_536 || pm.mult_used > 65_536) {
+        pm.overflow = true;
+        return NO_NODE;
+    }
+    if (usize(pm.mult_used) + usize(mcnt) > mults.len) {
+        pm.overflow = true;
+        return NO_NODE;
+    }
+    const u32 moff = pm.mult_used;
+    for (u32 k = 0; k < mcnt; k++)
+    invariant k <= mcnt
+    decreases mcnt - k
+    {
+        u64 lo = 0;
+        u64 hi = 0;
+        if (!bigint.bi_to_i128(mvals[usize(k)], lo, hi)) {
+            return NO_NODE;
+        }
+        const usize pos = usize(moff) + usize(k);
+        if (pos < mults.len) {
+            mults[pos].cid = mcids[usize(k)];
+            mults[pos].lam_lo = lo;
+            mults[pos].lam_hi = hi;
+        }
+    }
+    pm.mult_used = moff + mcnt;
+    const u32 nid = pm.node_count;
+    pnodes[usize(nid)].kind = NODE_FARKAS_LEAF;
+    pnodes[usize(nid)].a = moff;
+    pnodes[usize(nid)].b = mcnt;
+    pnodes[usize(nid)].c = 0;
+    pnodes[usize(nid)].d_lo = 0;
+    pnodes[usize(nid)].d_hi = 0;
+    pm.node_count = nid + 1;
+    return nid;
+}
+
+/// Execute one Dual Simplex pivot rewriting `val[]` and `tab[]` in place.
+bool simplex_do_pivot(
+    u32 n_nb,
+    u32 n_b,
+    u32 pivot_row,
+    u32 pivot_col,
+    bool violated_lower,
+    const bigint.BigRat[] lo_rat,
+    const bigint.BigRat[] hi_rat,
+    u32[] nonbasic_var,
+    u32[] basic_var,
+    bigint.BigRat[] tab,
+    bigint.BigRat[] val
+)
+requires n_nb <= MAX_LP_VARS
+requires n_b <= MAX_LP_ROWS
+requires pivot_row < n_b
+requires pivot_col < n_nb
+requires usize(n_nb) <= nonbasic_var.len
+requires usize(n_b) <= basic_var.len
+requires tab.len >= 12288
+requires lo_rat.len >= 224
+requires hi_rat.len >= 224
+requires val.len >= 224
+modifies nonbasic_var, basic_var, tab, val
+{
+    bool ovf = false;
+    const u32 bv = basic_var[usize(pivot_row)];
+    const u32 nb = nonbasic_var[usize(pivot_col)];
+    if (bv >= MAX_LP_TOTAL || nb >= MAX_LP_TOTAL) {
+        return false;
+    }
+    const bigint.BigRat target = violated_lower ? lo_rat[usize(bv)] : hi_rat[usize(bv)];
+    const usize p_off = usize(pivot_row) * usize(MAX_LP_VARS);
+    const bigint.BigRat a_rc = tab[p_off + usize(pivot_col)];
+    const bigint.BigRat diff = bigint.br_sub(target, val[usize(bv)], ovf);
+    const bigint.BigRat theta = bigint.br_div(diff, a_rc, ovf);
+    if (ovf) {
+        return false;
+    }
+
+    val[usize(bv)] = target;
+    val[usize(nb)] = bigint.br_add(val[usize(nb)], theta, ovf);
+
+    for (u32 i = 0; i < n_b; i++)
+    invariant i <= n_b
+    decreases n_b - i
+    {
+        if (i == pivot_row) {
+            continue;
+        }
+        const bigint.BigRat c = tab[usize(i) * usize(MAX_LP_VARS) + usize(pivot_col)];
+        if (!bigint.br_is_zero(c)) {
+            const u32 bi = basic_var[usize(i)];
+            if (bi < MAX_LP_TOTAL) {
+                const bigint.BigRat delta = bigint.br_mul(c, theta, ovf);
+                val[usize(bi)] = bigint.br_add(val[usize(bi)], delta, ovf);
+            }
+        }
+    }
+    if (ovf) {
+        return false;
+    }
+
+    const bigint.BigRat inv_a = bigint.br_div(bigint.br_one(), a_rc, ovf);
+    tab[p_off + usize(pivot_col)] = inv_a;
+    for (u32 j = 0; j < n_nb; j++)
+    invariant j <= n_nb
+    decreases n_nb - j
+    {
+        if (j == pivot_col) {
+            continue;
+        }
+        const bigint.BigRat cur = tab[p_off + usize(j)];
+        if (!bigint.br_is_zero(cur)) {
+            tab[p_off + usize(j)] = bigint.br_mul(bigint.br_neg(cur), inv_a, ovf);
+        }
+    }
+    if (ovf) {
+        return false;
+    }
+
+    for (u32 i = 0; i < n_b; i++)
+    invariant i <= n_b
+    decreases n_b - i
+    {
+        if (i == pivot_row) {
+            continue;
+        }
+        const usize r_off = usize(i) * usize(MAX_LP_VARS);
+        const bigint.BigRat factor = tab[r_off + usize(pivot_col)];
+        if (bigint.br_is_zero(factor)) {
+            continue;
+        }
+        tab[r_off + usize(pivot_col)] = bigint.br_mul(factor, inv_a, ovf);
+        for (u32 j = 0; j < n_nb; j++)
+        invariant j <= n_nb
+        decreases n_nb - j
+        {
+            if (j == pivot_col) {
+                continue;
+            }
+            const bigint.BigRat prj = tab[p_off + usize(j)];
+            if (!bigint.br_is_zero(prj)) {
+                const bigint.BigRat prod = bigint.br_mul(factor, prj, ovf);
+                tab[r_off + usize(j)] = bigint.br_add(tab[r_off + usize(j)], prod, ovf);
+            }
+        }
+        if (ovf) {
+            return false;
+        }
+    }
+
+    basic_var[usize(pivot_row)] = nb;
+    nonbasic_var[usize(pivot_col)] = bv;
+    return !ovf;
+}
+
+/// Run exact Dutertre-de Moura Dual Simplex on `(m, vars, rows, terms)` using caller-allocated scratch!
+pub SimplexOut run_simplex(
+    const LpMeta m,
+    const LpVar[] vars,
+    const LpRow[] rows,
+    const LpTerm[] terms,
+    bigint.BigRat[] tab,
+    bigint.BigRat[] val,
+    bigint.BigRat[] lo_rat,
+    bigint.BigRat[] hi_rat,
+    u8[] has_lo,
+    u8[] has_hi,
+    u32[] nonbasic_var,
+    u32[] basic_var,
+    bigint.BigRat[] out_vals,
+    out ProofMeta pm,
+    ProofNode[] pnodes,
+    FarkasMult[] mults,
+    out status.Fuel fuel
+)
+requires tab.len >= 12288
+requires val.len >= 224
+requires lo_rat.len >= 224
+requires hi_rat.len >= 224
+requires has_lo.len >= 224
+requires has_hi.len >= 224
+requires nonbasic_var.len >= 96
+requires basic_var.len >= 128
+requires out_vals.len >= 96
+modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, pm, pnodes, mults, fuel
+{
+    SimplexOut res = { .verdict = SIMPLEX_UNKNOWN, .proof_node = NO_NODE };
+    if (m.overflow) {
+        return res;
+    }
+    if (m.unsat_early) {
+        res.verdict = SIMPLEX_UNSAT;
+        res.proof_node = record_early_farkas(m, pm, pnodes, mults);
+        return res;
+    }
+    if (m.num_vars > MAX_LP_VARS || m.row_count > MAX_LP_ROWS
+        || usize(m.num_vars) > vars.len || usize(m.row_count) > rows.len) {
+        return res;
+    }
+
+    const u32 n_nb = m.num_vars;
+    const u32 n_b = m.row_count;
+    const u32 total_v = n_nb + n_b;
+    const u64 pivot_cost = 1 + (u64(n_b) * u64(n_nb)) / 4;
+    bool ovf = false;
+
+    for (u32 k = 0; k < total_v; k++)
+    invariant k <= total_v
+    decreases total_v - k
+    {
+        has_lo[usize(k)] = 0;
+        has_hi[usize(k)] = 0;
+        lo_rat[usize(k)] = bigint.br_zero();
+        hi_rat[usize(k)] = bigint.br_zero();
+        val[usize(k)] = bigint.br_zero();
+    }
+
+    for (u32 j = 0; j < n_nb; j++)
+    invariant j <= n_nb
+    decreases n_nb - j
+    {
+        if (vars[usize(j)].has_lo) {
+            has_lo[usize(j)] = 1;
+            lo_rat[usize(j)] = bigint.br_from_int(vars[usize(j)].lo);
+        }
+        if (vars[usize(j)].has_hi) {
+            has_hi[usize(j)] = 1;
+            hi_rat[usize(j)] = bigint.br_from_int(vars[usize(j)].hi);
+        }
+        if (has_lo[usize(j)] != 0 && has_hi[usize(j)] != 0
+            && bigint.br_cmp(lo_rat[usize(j)], hi_rat[usize(j)], ovf) > 0) {
+            if (ovf) {
+                return res;
+            }
+            res.verdict = SIMPLEX_UNSAT;
+            if (vars[usize(j)].lo_cid != NO_CID && vars[usize(j)].hi_cid != NO_CID) {
+                LpMeta tmp_m = m;
+                tmp_m.early_c0 = vars[usize(j)].lo_cid;
+                tmp_m.early_c1 = vars[usize(j)].hi_cid;
+                tmp_m.early_cnt = 2;
+                res.proof_node = record_early_farkas(tmp_m, pm, pnodes, mults);
+            }
+            return res;
+        }
+        nonbasic_var[usize(j)] = j;
+    }
+
+    for (u32 i = 0; i < n_b; i++)
+    invariant i <= n_b
+    decreases n_b - i
+    {
+        const u32 bv = n_nb + i;
+        basic_var[usize(i)] = bv;
+        has_hi[usize(bv)] = 1;
+        hi_rat[usize(bv)] = bigint.br_from_int(rows[usize(i)].rhs);
+        const usize r_off = usize(i) * usize(MAX_LP_VARS);
+        for (u32 j = 0; j < n_nb; j++)
+        invariant j <= n_nb
+        decreases n_nb - j
+        {
+            tab[r_off + usize(j)] = bigint.br_zero();
+        }
+        const u32 toff = rows[usize(i)].term_off;
+        const u32 tlen = rows[usize(i)].term_len;
+        if (toff <= 65_536 && tlen <= 128 && usize(toff) + usize(tlen) <= terms.len) {
+            for (u32 k = 0; k < tlen; k++)
+            invariant k <= tlen
+            decreases tlen - k
+            {
+                const u32 vid = terms[usize(toff) + usize(k)].var_id;
+                if (vid < n_nb) {
+                    tab[r_off + usize(vid)] = bigint.br_from_int(terms[usize(toff) + usize(k)].coeff);
+                }
+            }
+        }
+    }
+
+    // Initial assignment: clamp nonbasic variables toward 0 inside [lo, hi].
+    for (u32 j = 0; j < n_nb; j++)
+    invariant j <= n_nb
+    decreases n_nb - j
+    {
+        bigint.BigRat v = bigint.br_zero();
+        if (has_lo[usize(j)] != 0 && bigint.br_cmp(v, lo_rat[usize(j)], ovf) < 0) {
+            v = lo_rat[usize(j)];
+        }
+        if (has_hi[usize(j)] != 0 && bigint.br_cmp(v, hi_rat[usize(j)], ovf) > 0) {
+            v = hi_rat[usize(j)];
+        }
+        val[usize(j)] = v;
+    }
+    for (u32 i = 0; i < n_b; i++)
+    invariant i <= n_b
+    decreases n_b - i
+    {
+        bigint.BigRat sum = bigint.br_zero();
+        const usize r_off = usize(i) * usize(MAX_LP_VARS);
+        for (u32 j = 0; j < n_nb; j++)
+        invariant j <= n_nb
+        decreases n_nb - j
+        {
+            if (!bigint.br_is_zero(tab[r_off + usize(j)]) && !bigint.br_is_zero(val[usize(j)])) {
+                const bigint.BigRat prod = bigint.br_mul(tab[r_off + usize(j)], val[usize(j)], ovf);
+                sum = bigint.br_add(sum, prod, ovf);
+            }
+            if (ovf) {
+                return res;
+            }
+        }
+        val[usize(n_nb + i)] = sum;
+    }
+
+    u64 iters = fuel.remaining;
+    while (iters > 0 && fuel.remaining > 0 && !ovf)
+    decreases iters
+    {
+        iters -= 1;
+
+        // Bland's rule: pick violated basic variable with smallest variable ID.
+        u32 pivot_row = n_b;
+        u32 best_bid = 0xFFFF_FFFF;
+        bool violated_lower = false;
+        for (u32 i = 0; i < n_b; i++)
+        invariant i <= n_b
+        invariant pivot_row <= n_b
+        decreases n_b - i
+        {
+            const u32 bv = basic_var[usize(i)];
+            if (bv >= best_bid || bv >= total_v) {
+                continue;
+            }
+            if (has_lo[usize(bv)] != 0 && bigint.br_cmp(val[usize(bv)], lo_rat[usize(bv)], ovf) < 0) {
+                best_bid = bv;
+                pivot_row = i;
+                violated_lower = true;
+            } else if (has_hi[usize(bv)] != 0 && bigint.br_cmp(val[usize(bv)], hi_rat[usize(bv)], ovf) > 0) {
+                best_bid = bv;
+                pivot_row = i;
+                violated_lower = false;
+            }
+            if (ovf) {
+                return res;
+            }
+        }
+
+        if (pivot_row >= n_b) {
+            for (u32 v = 0; v < n_nb; v++)
+            invariant v <= n_nb
+            decreases n_nb - v
+            {
+                out_vals[usize(v)] = val[usize(v)];
+            }
+            res.verdict = SIMPLEX_SAT;
+            return res;
+        }
+
+        // Bland's rule: pick entering nonbasic variable with smallest variable ID.
+        u32 pivot_col = n_nb;
+        u32 best_nbid = 0xFFFF_FFFF;
+        const usize r_off = usize(pivot_row) * usize(MAX_LP_VARS);
+        for (u32 j = 0; j < n_nb; j++)
+        invariant j <= n_nb
+        invariant pivot_col <= n_nb
+        decreases n_nb - j
+        {
+            const bigint.BigRat aij = tab[r_off + usize(j)];
+            if (bigint.br_is_zero(aij)) {
+                continue;
+            }
+            const u32 nb = nonbasic_var[usize(j)];
+            if (nb >= best_nbid || nb >= total_v) {
+                continue;
+            }
+            const bool pos = !bigint.bi_is_neg(aij.num);
+            bool can = false;
+            if (violated_lower) {
+                if (pos) {
+                    can = has_hi[usize(nb)] == 0 || bigint.br_cmp(val[usize(nb)], hi_rat[usize(nb)], ovf) < 0;
+                } else {
+                    can = has_lo[usize(nb)] == 0 || bigint.br_cmp(val[usize(nb)], lo_rat[usize(nb)], ovf) > 0;
+                }
+            } else {
+                if (pos) {
+                    can = has_lo[usize(nb)] == 0 || bigint.br_cmp(val[usize(nb)], lo_rat[usize(nb)], ovf) > 0;
+                } else {
+                    can = has_hi[usize(nb)] == 0 || bigint.br_cmp(val[usize(nb)], hi_rat[usize(nb)], ovf) < 0;
+                }
+            }
+            if (ovf) {
+                return res;
+            }
+            if (can) {
+                best_nbid = nb;
+                pivot_col = j;
+            }
+        }
+
+        if (pivot_col >= n_nb) {
+            res.verdict = SIMPLEX_UNSAT;
+            res.proof_node = extract_simplex_farkas(
+                m, vars, rows, nonbasic_var, basic_var, tab,
+                n_nb, pivot_row, violated_lower, pm, pnodes, mults
+            );
+            return res;
+        }
+
+        if (fuel.remaining < pivot_cost) {
+            fuel.remaining = 0;
+            return res;
+        }
+        fuel.remaining -= pivot_cost;
+        if (fuel.used <= 0xFFFF_FFFF_FFFF_FFFF - pivot_cost) {
+            fuel.used += pivot_cost;
+        }
+
+        if (!simplex_do_pivot(
+                n_nb, n_b, pivot_row, pivot_col, violated_lower,
+                lo_rat, hi_rat, nonbasic_var, basic_var, tab, val
+            )) {
+            return res;
+        }
+    }
+    return res;
+}
+
+// =========================================================================
+// RSPF v1 Farkas Binary Proof Serializer (exact match with `SmtWire.cpp`)
+// =========================================================================
+
+void write_audit_constraint(
+    u8[] reply,
+    out wire.ReplyWriter rw,
+    const AuditCon ac,
+    const AuditTerm[] terms
+)
+requires rw.cap == reply.len
+ensures rw.cap == reply.len
+modifies reply, rw
+{
+    wire.write_u32_le(reply, rw, ac.term_len);
+    if (ac.term_off <= 65_536 && ac.term_len <= 128 && usize(ac.term_off) + usize(ac.term_len) <= terms.len) {
+        for (u32 i = 0; i < ac.term_len; i++)
+        invariant i <= ac.term_len
+        invariant rw.cap == reply.len
+        decreases ac.term_len - i
+        {
+            const AuditTerm t = terms[usize(ac.term_off) + usize(i)];
+            wire.write_u32_le(reply, rw, t.var_id);
+            wire.write_u64_le(reply, rw, t.coeff_lo);
+            wire.write_u64_le(reply, rw, t.coeff_hi);
+        }
+    }
+    wire.write_u64_le(reply, rw, ac.rhs_lo);
+    wire.write_u64_le(reply, rw, ac.rhs_hi);
+}
+
+pub bool serialize_farkas_proof(
+    u8[] reply,
+    out wire.ReplyWriter rw,
+    u64 vc_hash,
+    u32 root_node,
+    const ProofMeta pm,
+    const AuditCon[] base_cons,
+    const AuditTerm[] base_terms,
+    const DisjPair[] disjs,
+    const AuditCon[] disj_cons,
+    const AuditTerm[] disj_terms,
+    const ProofNode[] pnodes,
+    const FarkasMult[] mults,
+    const SmallBox[] boxes
+)
+requires rw.cap == reply.len
+ensures rw.cap == reply.len
+modifies reply, rw
+{
+    if (pm.overflow || root_node == NO_NODE || root_node >= pm.node_count) {
+        return false;
+    }
+    if (usize(pm.base_count) > base_cons.len || usize(pm.disj_count) > disjs.len
+        || usize(pm.node_count) > pnodes.len) {
+        return false;
+    }
+
+    // 24-byte RSPF v1 header
+    wire.write_u32_le(reply, rw, status.WIRE_PROOF_MAGIC);
+    wire.write_u16_le(reply, rw, status.WIRE_VERSION);
+    wire.write_u16_le(reply, rw, 0);
+    wire.write_u32_le(reply, rw, status.PROOF_FARKAS);
+    wire.write_u32_le(reply, rw, 0);
+    wire.write_u64_le(reply, rw, vc_hash);
+
+    // Farkas counts
+    wire.write_u32_le(reply, rw, root_node);
+    wire.write_u32_le(reply, rw, pm.base_count);
+    wire.write_u32_le(reply, rw, pm.disj_count);
+    wire.write_u32_le(reply, rw, pm.node_count);
+
+    // Base constraints
+    for (u32 i = 0; i < pm.base_count; i++)
+    invariant i <= pm.base_count
+    invariant rw.cap == reply.len
+    decreases pm.base_count - i
+    {
+        write_audit_constraint(reply, rw, base_cons[usize(i)], base_terms);
+    }
+
+    // Disjunction branch pairs
+    for (u32 i = 0; i < pm.disj_count; i++)
+    invariant i <= pm.disj_count
+    invariant rw.cap == reply.len
+    decreases pm.disj_count - i
+    {
+        const DisjPair dp = disjs[usize(i)];
+        wire.write_u32_le(reply, rw, dp.a_len);
+        if (dp.a_off <= 65_536 && dp.a_len <= 4096 && usize(dp.a_off) + usize(dp.a_len) <= disj_cons.len) {
+            for (u32 j = 0; j < dp.a_len; j++)
+            invariant j <= dp.a_len
+            invariant rw.cap == reply.len
+            decreases dp.a_len - j
+            {
+                write_audit_constraint(reply, rw, disj_cons[usize(dp.a_off) + usize(j)], disj_terms);
+            }
+        }
+        wire.write_u32_le(reply, rw, dp.b_len);
+        if (dp.b_off <= 65_536 && dp.b_len <= 4096 && usize(dp.b_off) + usize(dp.b_len) <= disj_cons.len) {
+            for (u32 j = 0; j < dp.b_len; j++)
+            invariant j <= dp.b_len
+            invariant rw.cap == reply.len
+            decreases dp.b_len - j
+            {
+                write_audit_constraint(reply, rw, disj_cons[usize(dp.b_off) + usize(j)], disj_terms);
+            }
+        }
+    }
+
+    // Proof tree nodes
+    for (u32 i = 0; i < pm.node_count; i++)
+    invariant i <= pm.node_count
+    invariant rw.cap == reply.len
+    decreases pm.node_count - i
+    {
+        const ProofNode n = pnodes[usize(i)];
+        wire.write_u32_le(reply, rw, n.kind);
+        if (n.kind == NODE_FARKAS_LEAF) {
+            wire.write_u32_le(reply, rw, n.b);
+            if (n.a <= 65_536 && n.b <= 4096 && usize(n.a) + usize(n.b) <= mults.len) {
+                for (u32 j = 0; j < n.b; j++)
+                invariant j <= n.b
+                invariant rw.cap == reply.len
+                decreases n.b - j
+                {
+                    const FarkasMult fm = mults[usize(n.a) + usize(j)];
+                    wire.write_u32_le(reply, rw, fm.cid);
+                    wire.write_u64_le(reply, rw, fm.lam_lo);
+                    wire.write_u64_le(reply, rw, fm.lam_hi);
+                }
+            }
+        } else if (n.kind == NODE_INT_SPLIT) {
+            wire.write_u32_le(reply, rw, n.a);
+            wire.write_u64_le(reply, rw, n.d_lo);
+            wire.write_u64_le(reply, rw, n.d_hi);
+            wire.write_u32_le(reply, rw, n.b);
+            wire.write_u32_le(reply, rw, n.c);
+        } else if (n.kind == NODE_DISJ_SPLIT) {
+            wire.write_u32_le(reply, rw, n.a);
+            wire.write_u32_le(reply, rw, n.b);
+            wire.write_u32_le(reply, rw, n.c);
+        } else {
+            wire.write_u32_le(reply, rw, n.b);
+            if (n.a <= 65_536 && n.b <= 16 && usize(n.a) + usize(n.b) <= boxes.len) {
+                for (u32 j = 0; j < n.b; j++)
+                invariant j <= n.b
+                invariant rw.cap == reply.len
+                decreases n.b - j
+                {
+                    const SmallBox bx = boxes[usize(n.a) + usize(j)];
+                    wire.write_u32_le(reply, rw, bx.var_id);
+                    wire.write_u64_le(reply, rw, bx.lo_lo);
+                    wire.write_u64_le(reply, rw, bx.lo_hi);
+                    wire.write_u64_le(reply, rw, bx.hi_lo);
+                    wire.write_u64_le(reply, rw, bx.hi_hi);
+                }
+            }
+        }
+    }
+
+    return !rw.overflow;
+}

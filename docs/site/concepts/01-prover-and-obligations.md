@@ -31,8 +31,8 @@ Because callees are never unfolded across module or function boundaries:
   <text x="742" y="74" text-anchor="end" fill="var(--rhn-muted)">~90–95% of bounds, overflow, shift &amp; loop VCs</text>
 
   <rect x="86" y="94" width="628" height="32" rx="4" fill="var(--rhn-accent-tint)" stroke="var(--rhn-accent)"/>
-  <text x="100" y="114" fill="var(--rhn-ink)" font-weight="600">Tier 2 — Backward-Sliced Incremental SMT (ms/VC)</text>
-  <text x="700" y="114" text-anchor="end" fill="var(--rhn-accent-ink)">builtin simplex / Z3 / cvc5 / Bitwuzla (rlimit)</text>
+  <text x="100" y="114" fill="var(--rhn-ink)" font-weight="600">Tier 2 — Self-Hosted In-Process SMT (sub-ms to ms/VC)</text>
+  <text x="700" y="114" text-anchor="end" fill="var(--rhn-accent-ink)">Rhenium CDCL / BV / LIA / NIA / UF / Arrays (rlimit)</text>
 
   <rect x="136" y="134" width="528" height="28" rx="4" fill="var(--rhn-surface)" stroke="var(--rhn-border-strong)" stroke-dasharray="4 3"/>
   <text x="150" y="152" fill="var(--rhn-ink)" font-weight="600">Tier 3 — User Guidance: assert &amp; lemma</text>
@@ -63,13 +63,18 @@ Each component captures a distinct class of systems-programming facts:
 4. **Sparse Difference-Bound Matrix / Pentagons ($\mathcal{D}_{\text{DBM}}$)**: Relational inequalities $x - y \le c$ and strict upper bounds $x < y$ keyed by equivalence class—critical for slice bounds `i < buf.len` and sliding windows `pos + 32 <= n`.
 5. **Constant-Table Range Inference ($\mathcal{T}_{\text{const}}$)**: Automatic tight bounds $[\min(T), \max(T)]$ for immutable lookup tables `const u8[N] T`, eliminating boilerplate range guards when indexing into tables like Huffman bit-length or LZ77 extra-bit arrays.
 
-### Tier 2: Demand-Driven Backward-Sliced SMT
+### Tier 2: Demand-Driven Backward-Sliced Self-Hosted SMT
 
-Only obligations that Tier 1 cannot immediately discharge are lowered to Verification Conditions (VCs). For each unresolved obligation $\varphi$:
+Only obligations that Tier 1 cannot discharge are lowered to Verification Conditions (VCs). For each unresolved obligation $\varphi$:
 
 1. The prover computes the **cone of influence** (backward dependency slice of facts touching symbols in $\varphi$) to discard irrelevant context.
-2. A canonical hash $H(\text{VC}_{\text{norm}}, \text{solver\_ver})$ queries the persistent `--proof-cache` file; hits return in microseconds.
-3. Cache misses run first through the built-in linear/simplex solver (producing Farkas certificates for the proof kernel), and if nonlinear or bitvector reasoning is required, invoke the configured SMT backend under a deterministic step limit (`--smt-rlimit`, never wall-clock timeouts).
+2. A canonical $O(N)$ bottom-up DAG hash $H(\text{VC}_{\text{norm}}, \text{solver\_ver})$ queries the persistent `--proof-cache` file; hits return in microseconds.
+3. Cache misses serialize the typed query DAG into the binary `RSMT` v1 wire format and invoke Rhenium's **in-process, zero-dependency SMT solver** (`smt/*.rhn`, compiled by the solver-free Stage-0 seed with `--smt-solver=none --no-abort-alloc`) under a deterministic step limit (`--smt-rlimit`, never wall-clock timeouts):
+   - **CDCL SAT**: 2-watched literals with blocking literals, 1-UIP conflict analysis + clause minimization, EVSIDS, Luby/LBD restarts, and online RUP logging.
+   - **`QF_BV` (1..128-bit)**: Word-level rewrites, known-bits propagation, hash-consed AIG + Tseitin lowering for exact arithmetic, division/remainder, shifts, overflow predicates, and bit manipulation.
+   - **`QF_LIA` & Restricted `QF_NIA`**: Exact arbitrary-precision `BigInt`/`BigRat`, Dutertre–de Moura Dual Simplex with Bland anti-cycling, branch-and-bound with Farkas certificates, Euclidean/truncating division axioms, interval-McCormick envelopes, and bounded bitvector bridging.
+   - **`QF_UF`, `QF_AUFBV`, `QF_AUFLIA` & `ForallRange`**: Structural CSE and $O(N)$ DAG memoization, Ackermannization, McCarthy `select`/`store` read-over-write lemmas, finite-domain extensionality, and bounded quantifier instantiation.
+4. Every `SAT` counterexample is independently evaluated against the original typed `SmtQuery` (`EvaluateSmtQueryModel`), and every `UNSAT` result is checked by `ProofKernel` (RUP or Farkas) before acceptance. External SMT-LIB2 solvers (`z3`, `cvc5`, `bitwuzla`) remain strictly optional dev/CI differential cross-checkers (`--smt-solver=z3`, etc.).
 
 ## Complete Obligation Taxonomy
 

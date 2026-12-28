@@ -2538,7 +2538,9 @@ namespace Rhenium
 
 		struct ProofQueryCache
 		{
-			std::uint32_t generation = 0;
+			std::uint32_t                         generation = 0;
+			std::unordered_map<TermId, KnownBits> known_bits;
+			std::unordered_set<TermId>            known_bits_active;
 		};
 
 		struct ProofIntervalCacheEntry
@@ -2700,7 +2702,12 @@ namespace Rhenium
 			) const;
 			bool ContainsFloatPredicate(TermId term, int depth = 0) const;
 			Congruence EvaluateCongruence(TermId term, const Facts& facts) const;
-			KnownBits EvaluateKnownBits(TermId term, const Facts& facts) const;
+			KnownBits EvaluateKnownBits(
+				TermId           term,
+				const Facts&     facts,
+				ProofQueryCache* cache = nullptr,
+				unsigned         depth = 0
+			) const;
 			Interval EvaluateLength(TermId sequence, const Facts& facts) const;
 			bool ProvesTermLessEqual(TermId left, TermId right, const Facts& facts) const;
 			bool ProvesTermLessEqual(
@@ -2956,7 +2963,25 @@ namespace Rhenium
 				bool                                             proved = false;
 				std::vector<std::pair<std::string, std::string>> counterexample;
 				std::optional<KernelFarkasCertificate>           proof;
+				std::optional<KernelRupCertificate>              rup_proof;
 			};
+
+			static bool AttachSmtProof(ProofWitness& pw, SmtFallbackOutcome& smt_out)
+			{
+				if (smt_out.proof)
+				{
+					pw.kind   = ProofWitnessKind::FarkasTree;
+					pw.farkas = std::move(*smt_out.proof);
+					return true;
+				}
+				if (smt_out.rup_proof)
+				{
+					pw.kind = ProofWitnessKind::RupProof;
+					pw.rup  = std::move(*smt_out.rup_proof);
+					return true;
+				}
+				return false;
+			}
 
 			SmtFallbackOutcome RunSmtFallback(
 				VerificationObligationKind kind,
@@ -3336,7 +3361,7 @@ namespace Rhenium
 			if (m_query_intervals.size() < m_terms.Size())
 				m_query_intervals.resize(m_terms.Size());
 			m_query_relations.clear();
-			return ProofQueryCache{m_query_generation};
+			return ProofQueryCache{m_query_generation, {}, {}};
 		}
 
 		OriginId IRProver::ValueOrigin(
@@ -3690,19 +3715,43 @@ namespace Rhenium
 			}
 		}
 
-		KnownBits IRProver::EvaluateKnownBits(TermId term_id, const Facts& facts) const
+		KnownBits IRProver::EvaluateKnownBits(
+			TermId           term_id,
+			const Facts&     facts,
+			ProofQueryCache* cache,
+			unsigned         depth
+		) const
 		{
+			if (depth > 32)
+				return {};
 			term_id = CanonicalAlias(term_id, facts);
+			if (cache)
+			{
+				if (const auto it = cache->known_bits.find(term_id);
+				    it != cache->known_bits.end())
+					return it->second;
+				if (!cache->known_bits_active.insert(term_id).second)
+					return {};
+			}
+			auto finish = [&](KnownBits r) -> KnownBits
+			{
+				if (cache)
+				{
+					cache->known_bits_active.erase(term_id);
+					cache->known_bits.emplace(term_id, r);
+				}
+				return r;
+			};
 			const Term* term = m_terms.Get(term_id);
 			const VerificationType* type = Type(term_id);
 			if (!term || !type || type->kind != VerificationTypeKind::Integer
 			    || type->is_signed || type->bit_width == 0 || type->bit_width > 64)
-				return {};
+				return finish({});
 			const std::uint32_t width = type->bit_width;
 			const std::uint64_t mask  = UnsignedMaximum(width);
 			if (const TermId* source = facts.value_sources.Get(term_id))
 				if (*source != term_id)
-					return EvaluateKnownBits(*source, facts);
+					return finish(EvaluateKnownBits(*source, facts, cache, depth + 1));
 			auto leaf_bits = [&]()
 			{
 				Interval interval = DeclaredInterval(*type);
@@ -3726,95 +3775,97 @@ namespace Rhenium
 				return result;
 			};
 			if (term->operation == TermOperation::Constant)
-				return term->is_negative
+				return finish(term->is_negative
 				         ? KnownBits{}
 				         : BitsFromInterval(
 							   Interval::Exact(static_cast<Int128>(term->value & mask)),
 							   width
-						   );
+						   ));
 			if (term->operation == TermOperation::Place || term->operation == TermOperation::Opaque)
-				return leaf_bits();
+				return finish(leaf_bits());
 			if (term->operation == TermOperation::Convert)
 			{
-				KnownBits result = EvaluateKnownBits(term->left, facts);
+				KnownBits result = EvaluateKnownBits(term->left, facts, cache, depth + 1);
 				result.width = width;
 				result.zero &= mask;
 				result.one &= mask;
-				return result;
+				return finish(result);
 			}
 			if (term->operation == TermOperation::BitNot)
 			{
-				KnownBits operand = EvaluateKnownBits(term->left, facts);
-				return KnownBits{operand.known_zero_or_one, width, operand.one & mask, operand.zero & mask};
+				KnownBits operand = EvaluateKnownBits(term->left, facts, cache, depth + 1);
+				return finish(KnownBits{operand.known_zero_or_one, width, operand.one & mask, operand.zero & mask});
 			}
 			if (term->operation == TermOperation::Conditional)
 			{
 				const Term* choice = m_terms.Get(term->right);
 				if (!choice || choice->operation != TermOperation::Choice)
-					return leaf_bits();
-				const KnownBits when_true  = EvaluateKnownBits(choice->left, facts);
-				const KnownBits when_false = EvaluateKnownBits(choice->right, facts);
+					return finish(leaf_bits());
+				const KnownBits when_true  = EvaluateKnownBits(choice->left, facts, cache, depth + 1);
+				const KnownBits when_false = EvaluateKnownBits(choice->right, facts, cache, depth + 1);
 				if (!when_true.known_zero_or_one || !when_false.known_zero_or_one)
-					return leaf_bits();
-				return KnownBits{
+					return finish(leaf_bits());
+				return finish(KnownBits{
 					true,
 					width,
 					when_true.zero & when_false.zero & mask,
 					when_true.one & when_false.one & mask,
-				};
+				});
 			}
-			KnownBits left  = EvaluateKnownBits(term->left, facts);
-			KnownBits right = EvaluateKnownBits(term->right, facts);
+			KnownBits left  = EvaluateKnownBits(term->left, facts, cache, depth + 1);
+			KnownBits right = EvaluateKnownBits(term->right, facts, cache, depth + 1);
 			if (term->operation == TermOperation::BitAnd)
-				return KnownBits{
+				return finish(KnownBits{
 					left.known_zero_or_one || right.known_zero_or_one,
 					width,
 					(left.zero | right.zero) & mask,
 					(left.one & right.one) & mask,
-				};
+				});
 			if (term->operation == TermOperation::BitOr)
-				return KnownBits{
+				return finish(KnownBits{
 					left.known_zero_or_one || right.known_zero_or_one,
 					width,
 					(left.zero & right.zero) & mask,
 					(left.one | right.one) & mask,
-				};
+				});
 			if (term->operation == TermOperation::BitXor)
-				return KnownBits{
+				return finish(KnownBits{
 					left.known_zero_or_one || right.known_zero_or_one,
 					width,
 					((left.zero & right.zero) | (left.one & right.one)) & mask,
 					((left.zero & right.one) | (left.one & right.zero)) & mask,
-				};
+				});
 			if (term->operation == TermOperation::ShiftLeft
 			    || term->operation == TermOperation::ShiftRight)
 			{
-				const Interval amount = EvaluateTerm(term->right, facts);
+				const Interval amount = cache
+				                          ? EvaluateTerm(term->right, facts, *cache)
+				                          : EvaluateTerm(term->right, facts);
 				if (!left.known_zero_or_one || !amount.known || amount.lower != amount.upper
 				    || amount.lower < 0 || amount.upper >= static_cast<Int128>(width))
-					return {};
+					return finish({});
 				const std::uint32_t shift = static_cast<std::uint32_t>(amount.upper);
 				if (term->operation == TermOperation::ShiftLeft)
 				{
 					const std::uint64_t introduced = shift == 0 ? 0 : (std::uint64_t{1} << shift) - 1;
-					return KnownBits{
+					return finish(KnownBits{
 						true,
 						width,
 						((left.zero << shift) | introduced) & mask,
 						(left.one << shift) & mask,
-					};
+					});
 				}
 				const std::uint64_t introduced = shift == 0
 				                               ? 0
 				                               : mask & ~(mask >> shift);
-				return KnownBits{
+				return finish(KnownBits{
 					true,
 					width,
 					(left.zero >> shift) | introduced,
 					left.one >> shift,
-				};
+				});
 			}
-			return leaf_bits();
+			return finish(leaf_bits());
 		}
 
 		Interval IRProver::EvaluateTerm(TermId term_id, const Facts& facts) const
@@ -3907,7 +3958,7 @@ namespace Rhenium
 				         : Interval{true, 0, 1};
 			}
 			if (term->operation == TermOperation::BitNot)
-				return fit_domain(IntervalFromBits(EvaluateKnownBits(term_id, facts)));
+				return fit_domain(IntervalFromBits(EvaluateKnownBits(term_id, facts, &cache)));
 			if (term->operation == TermOperation::LogicalAnd
 			    || term->operation == TermOperation::LogicalOr)
 			{
@@ -4075,7 +4126,7 @@ namespace Rhenium
 				        || term->operation == TermOperation::BitXor
 				        || term->operation == TermOperation::ShiftLeft
 				        || term->operation == TermOperation::ShiftRight
-				  ? IntervalFromBits(EvaluateKnownBits(term_id, facts))
+				  ? IntervalFromBits(EvaluateKnownBits(term_id, facts, &cache))
 				  : Interval::Unknown();
 			const bool needs_order =
 				term->operation == TermOperation::Subtract
@@ -9389,8 +9440,9 @@ namespace Rhenium
 			if (smt_res.verdict == SmtVerdict::Unsat)
 			{
 				++m_result.statistics.smt_proved;
-				out.proved = true;
-				out.proof  = std::move(smt_res.proof);
+				out.proved    = true;
+				out.proof     = std::move(smt_res.proof);
+				out.rup_proof = std::move(smt_res.rup_proof);
 				return out;
 			}
 			if (smt_res.verdict == SmtVerdict::Sat && !has_approximated_leaf
@@ -9600,12 +9652,21 @@ namespace Rhenium
 				if (witness.kind == ProofWitnessKind::DomainStep && witness.rule_name.empty())
 					witness.rule_name = std::string("abstract_domain_")
 					                  + VerificationObligationKindName(kind);
+				std::uint32_t clause_idx = 0;
+				for (std::size_t i = m_result.certificate.obligations.size(); i > 0; --i)
+				{
+					const ObligationCertificate& prev = m_result.certificate.obligations[i - 1];
+					if (prev.function_id == m_current_fn && prev.instruction_id == m_current_inst
+					    && prev.kind == kind)
+						++clause_idx;
+				}
 				m_result.certificate.obligations.push_back(
 					ObligationCertificate{
 						m_current_fn,
 						m_current_block,
 						m_current_inst,
 						kind,
+						clause_idx,
 						span,
 						std::move(witness),
 					}
@@ -10956,10 +11017,8 @@ namespace Rhenium
 							);
 						proved = proved || smt_out.proved;
 						ProofWitness pw;
-						if (smt_out.proof)
+						if (AttachSmtProof(pw, smt_out))
 						{
-							pw.kind   = ProofWitnessKind::FarkasTree;
-							pw.farkas = std::move(*smt_out.proof);
 						}
 						else
 						{
@@ -13810,10 +13869,8 @@ namespace Rhenium
 							);
 						proved = proved || smt_out.proved;
 						ProofWitness pw;
-						if (smt_out.proof)
+						if (AttachSmtProof(pw, smt_out))
 						{
-							pw.kind   = ProofWitnessKind::FarkasTree;
-							pw.farkas = std::move(*smt_out.proof);
 						}
 						else if (lanes > 0 && idx_iv.known && idx_iv.lower >= 0
 						         && idx_iv.upper < static_cast<Int128>(lanes))
@@ -14137,10 +14194,8 @@ namespace Rhenium
 						}
 						shift_count_proved = shift_count_proved || shift_smt.proved;
 						ProofWitness spw;
-						if (shift_smt.proof)
+						if (AttachSmtProof(spw, shift_smt))
 						{
-							spw.kind   = ProofWitnessKind::FarkasTree;
-							spw.farkas = std::move(*shift_smt.proof);
 						}
 						else if (type && amount.known && amount.lower >= 0
 						         && amount.upper < static_cast<Int128>(type->bit_width))
@@ -14651,10 +14706,8 @@ namespace Rhenium
 					                           "... }` for intentional modulo arithmetic; inferred operand ranges "
 					                           "are " + describe(left_iv) + " and " + describe(amount);
 					ProofWitness pw;
-					if (smt_out.proof)
+					if (AttachSmtProof(pw, smt_out))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
 					}
 					else if (raw_fits)
 					{
@@ -14727,10 +14780,8 @@ namespace Rhenium
 					}
 					proved = proved || smt_out.proved;
 					ProofWitness pw;
-					if (smt_out.proof)
+					if (AttachSmtProof(pw, smt_out))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
 					}
 					else if (proved && type && HasCompactDomain(*type) && operand.known)
 					{
@@ -14781,10 +14832,8 @@ namespace Rhenium
 						);
 					nz_proved = nz_proved || nz_smt.proved;
 					ProofWitness pw;
-					if (nz_smt.proof)
+					if (AttachSmtProof(pw, nz_smt))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*nz_smt.proof);
 					}
 					else if (nz_proved)
 					{
@@ -14854,10 +14903,8 @@ namespace Rhenium
 					}
 					sdiv_proved = sdiv_proved || sdiv_smt.proved;
 					ProofWitness pw;
-					if (sdiv_smt.proof)
+					if (AttachSmtProof(pw, sdiv_smt))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*sdiv_smt.proof);
 					}
 					else if (sdiv_proved && HasCompactDomain(*type)
 					         && ((dividend_value.known
@@ -14950,10 +14997,8 @@ namespace Rhenium
 					}
 					shift_proved = shift_proved || shift_smt.proved;
 					ProofWitness pw;
-					if (shift_smt.proof)
+					if (AttachSmtProof(pw, shift_smt))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*shift_smt.proof);
 					}
 					else if (left_type && amount.known && amount.lower >= 0
 					         && amount.upper < static_cast<Int128>(left_type->bit_width))
@@ -15055,10 +15100,8 @@ namespace Rhenium
 					}
 					proved = proved || conv_smt.proved;
 					ProofWitness pw;
-					if (conv_smt.proof)
+					if (AttachSmtProof(pw, conv_smt))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*conv_smt.proof);
 					}
 					else if (proved && source && target && HasCompactDomain(*target))
 					{
@@ -15586,10 +15629,8 @@ namespace Rhenium
 						idx_smt = TrySmtBoundsFallback(sequence, index, *sequence_type, facts);
 					idx_proved = idx_proved || idx_smt.proved;
 					ProofWitness pw;
-					if (idx_smt.proof)
+					if (AttachSmtProof(pw, idx_smt))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*idx_smt.proof);
 					}
 					else if (idx_proved && sequence_type && index_value.known
 					         && index_value.lower >= 0)
@@ -15811,10 +15852,8 @@ namespace Rhenium
 							TrySmtSubSliceFallback(sequence, start, end, *sequence_type, facts);
 					sub_proved = sub_proved || sub_smt.proved;
 					ProofWitness pw;
-					if (sub_smt.proof)
+					if (AttachSmtProof(pw, sub_smt))
 					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*sub_smt.proof);
 					}
 					else if (sub_proved && sequence_type && start_iv.known && end_iv.known)
 					{
@@ -17217,12 +17256,7 @@ namespace Rhenium
 						);
 					assert_proved = assert_proved || smt_out.proved;
 					ProofWitness pw;
-					if (smt_out.proof)
-					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
-					}
-					else
+					if (!AttachSmtProof(pw, smt_out))
 						pw.rule_name = "assert_condition";
 					Obligation(
 						VerificationObligationKind::Assert,
@@ -17252,12 +17286,7 @@ namespace Rhenium
 						);
 					ensures_proved = ensures_proved || smt_out.proved;
 					ProofWitness pw;
-					if (smt_out.proof)
-					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
-					}
-					else
+					if (!AttachSmtProof(pw, smt_out))
 						pw.rule_name = "ensures_condition";
 					Obligation(
 						VerificationObligationKind::EnsuresClause,
@@ -17297,12 +17326,7 @@ namespace Rhenium
 							);
 						proved = proved || smt_out.proved;
 						ProofWitness pw;
-						if (smt_out.proof)
-						{
-							pw.kind   = ProofWitnessKind::FarkasTree;
-							pw.farkas = std::move(*smt_out.proof);
-						}
-						else
+						if (!AttachSmtProof(pw, smt_out))
 							pw.rule_name = "termination_nonneg";
 						Obligation(
 							VerificationObligationKind::TerminationDecreases,
@@ -17347,12 +17371,7 @@ namespace Rhenium
 							);
 						proved = proved || smt_out.proved;
 						ProofWitness pw;
-						if (smt_out.proof)
-						{
-							pw.kind   = ProofWitnessKind::FarkasTree;
-							pw.farkas = std::move(*smt_out.proof);
-						}
-						else
+						if (!AttachSmtProof(pw, smt_out))
 							pw.rule_name = "termination_strict_decrease";
 						Obligation(
 							VerificationObligationKind::TerminationDecreases,
@@ -17394,12 +17413,7 @@ namespace Rhenium
 						);
 					inv_proved = inv_proved || smt_out.proved;
 					ProofWitness pw;
-					if (smt_out.proof)
-					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
-					}
-					else
+					if (!AttachSmtProof(pw, smt_out))
 						pw.rule_name = "loop_invariant_condition";
 					Obligation(
 						VerificationObligationKind::LoopInvariant,
@@ -17436,12 +17450,7 @@ namespace Rhenium
 						);
 					inv_proved = inv_proved || smt_out.proved;
 					ProofWitness pw;
-					if (smt_out.proof)
-					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
-					}
-					else
+					if (!AttachSmtProof(pw, smt_out))
 						pw.rule_name = "struct_invariant_condition";
 					Obligation(
 						VerificationObligationKind::StructInvariant,
@@ -17479,12 +17488,7 @@ namespace Rhenium
 						);
 					ref_proved = ref_proved || smt_out.proved;
 					ProofWitness pw;
-					if (smt_out.proof)
-					{
-						pw.kind   = ProofWitnessKind::FarkasTree;
-						pw.farkas = std::move(*smt_out.proof);
-					}
-					else
+					if (!AttachSmtProof(pw, smt_out))
 						pw.rule_name = "refinement_condition";
 					Obligation(
 						VerificationObligationKind::RefinementHolds,
@@ -18228,12 +18232,21 @@ namespace Rhenium
 						ProofWitness pw;
 						pw.kind      = ProofWitnessKind::DomainStep;
 						pw.rule_name = "unreachable_block";
+						std::uint32_t clause_idx = 0;
+						for (std::size_t i = m_result.certificate.obligations.size(); i > 0; --i)
+						{
+							const ObligationCertificate& prev = m_result.certificate.obligations[i - 1];
+							if (prev.function_id == function.id && prev.instruction_id == iid
+							    && prev.kind == kind)
+								++clause_idx;
+						}
 						m_result.certificate.obligations.push_back(
 							ObligationCertificate{
 								function.id,
 								dead_bid,
 								iid,
 								kind,
+								clause_idx,
 								Span(inst.origin),
 								std::move(pw),
 							}
@@ -18519,8 +18532,19 @@ namespace Rhenium
 								+ static_cast<std::ptrdiff_t>(before_certs),
 							m_result.certificate.obligations.end()
 						);
-						for (ObligationCertificate& c: first_edge_certs)
+						for (std::size_t ci = 0; ci < first_edge_certs.size(); ++ci)
 						{
+							ObligationCertificate& c = first_edge_certs[ci];
+							std::uint32_t          idx = 0;
+							for (std::size_t pi = 0; pi < ci; ++pi)
+							{
+								const ObligationCertificate& prev = first_edge_certs[pi];
+								if (prev.function_id == c.function_id
+								    && prev.instruction_id == c.instruction_id
+								    && prev.kind == c.kind)
+									++idx;
+							}
+							c.clause_index      = idx;
 							c.witness           = ProofWitness{};
 							c.witness.kind      = ProofWitnessKind::DomainStep;
 							c.witness.rule_name = "path_sensitive_merge";

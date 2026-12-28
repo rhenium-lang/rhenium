@@ -2253,4 +2253,51 @@ i32 main() {
 			std::remove(output.c_str());
 		}
 	}
+
+	TEST(RheniumCompiler, AuditConstAggregateAliasingAndReturnedAggregateArrayIndex)
+	{
+		const std::string src = R"rhn(
+struct Big {
+    u64[8] data;
+}
+
+u64 read_aliased(const Big b, u64[] p)
+requires p.len > 0
+{
+    p[0] = 99;
+    return b.data[0];
+}
+
+Big make_big()
+{
+    Big t;
+    t.data[0] = 42;
+    return t;
+}
+
+i32 main() {
+    Big t;
+    t.data[0] = 42;
+    u64[] p = t.data[0..8];
+    if (read_aliased(t, p) != 42) { return 1; }
+    if (make_big().data[0] != 42) { return 2; }
+    return 0;
+}
+)rhn";
+		for (bool opt: {false, true})
+		{
+			const std::string output = TemporaryPath();
+			CompileOptions    options;
+			options.input_name  = opt ? "audit_agg_o2.rhn" : "audit_agg_o0.rhn";
+			options.output_path = output;
+			options.optimize    = opt;
+			CompileResult result = Compiler().Compile(src, options);
+			for (const Diagnostic& diagnostic: result.diagnostics)
+				EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+					<< FormatDiagnostic(diagnostic, options.input_name);
+			ASSERT_TRUE(result.executable_linked);
+			EXPECT_EQ(RunExecutable(output), 0) << (opt ? "-O2" : "-O0");
+			std::remove(output.c_str());
+		}
+	}
 }  // namespace

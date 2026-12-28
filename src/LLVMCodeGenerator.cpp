@@ -3242,11 +3242,84 @@ namespace Rhenium
                 );
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), m_entry_block);
 				m_scopes.clear();
+				m_local_var_symbols.clear();
+				m_escaped_local_symbols.clear();
 				m_break_targets.clear();
 				m_continue_targets.clear();
 				m_label_blocks.clear();
 				m_label_offsets.clear();
 				m_wrapping_depth = 0;
+				// Walk function body to collect local variable symbols and any local whose address
+				// or sub-slice escapes (used to preserve exact value semantics for const structs).
+				if (function.body)
+				{
+					auto mark_escaped_expr = [&](const Expr* e)
+					{
+						if (const void* root = CallArgRootSymbol(e))
+							m_escaped_local_symbols.insert(root);
+					};
+					auto scan_expr = [&](auto&& self, const Expr* e) -> void
+					{
+						if (!e)
+							return;
+						if (e->kind == Expr::Kind::Unary && e->text == "&" && e->first)
+							mark_escaped_expr(e->first.get());
+						else if (e->kind == Expr::Kind::Index && e->second
+						         && e->second->kind == Expr::Kind::Range && e->first)
+							mark_escaped_expr(e->first.get());
+						else if (e->kind == Expr::Kind::Call)
+						{
+							for (const auto& arg: e->arguments)
+							{
+								const ExpressionInfo* ai = m_semantics.Get(arg.get());
+								if (ai && (ai->type.kind == Type::Kind::Array
+								           || ai->type.kind == Type::Kind::DynamicArray))
+									mark_escaped_expr(arg.get());
+							}
+						}
+						self(self, e->first.get());
+						self(self, e->second.get());
+						self(self, e->third.get());
+						for (const auto& a: e->arguments)
+							self(self, a.get());
+						for (const auto& it: e->initializers)
+							self(self, it.value.get());
+					};
+					auto scan_stmt = [&](auto&& self, const Stmt* s) -> void
+					{
+						if (!s)
+							return;
+						if (s->kind == Stmt::Kind::Variable)
+						{
+							m_local_var_symbols.insert(static_cast<const void*>(s));
+							// If initializing a slice/pointer from an array/struct field, mark it escaped.
+							if (s->expression)
+							{
+								const ExpressionInfo* ii = m_semantics.Get(s->expression.get());
+								if (ii && (ii->type.kind == Type::Kind::Array
+								           || ii->type.kind == Type::Kind::DynamicArray))
+									mark_escaped_expr(s->expression.get());
+							}
+						}
+						scan_expr(scan_expr, s->array_extent.get());
+						scan_expr(scan_expr, s->expression.get());
+						scan_expr(scan_expr, s->condition.get());
+						scan_expr(scan_expr, s->decreases.get());
+						for (const auto& inv: s->invariants)
+							scan_expr(scan_expr, inv.get());
+						for (const auto& pat: s->patterns)
+							scan_expr(scan_expr, pat.get());
+						self(self, s->initializer.get());
+						self(self, s->iteration.get());
+						self(self, s->then_branch.get());
+						self(self, s->else_branch.get());
+						for (const auto& child: s->statements)
+							self(self, child.get());
+						for (const auto& arm: s->arms)
+							self(self, arm.get());
+					};
+					scan_stmt(scan_stmt, function.body.get());
+				}
 				if (function.body && function.body->kind == Stmt::Kind::Block)
 					for (const auto& statement: function.body->statements)
 						if (statement->kind == Stmt::Kind::Label)
@@ -3724,18 +3797,16 @@ namespace Rhenium
 							EmitDebugLocalDeclare(statement.name, type, local.address, statement.span);
 							if (statement.expression)
 							{
-								Value        initializer = EmitExpression(*statement.expression);
-								LLVMValueRef value =
-									MaterializeValue(initializer, type, statement.expression->span);
-								if (value)
-									LLVM().LLVMBuildStore(m_builder.get(), value, local.address);
+								Value initializer = EmitExpression(*statement.expression);
+								EmitStoreValue(
+									local.address,
+									initializer,
+									type,
+									statement.expression->span
+								);
 							}
 							else
-								LLVM().LLVMBuildStore(
-									m_builder.get(),
-									LLVM().LLVMConstNull(LowerType(type)),
-									local.address
-								);
+								EmitZeroMemory(local.address, LowerType(type));
 							m_scopes.back().locals[statement.name] = local;
 							break;
 						}
@@ -3912,8 +3983,18 @@ namespace Rhenium
 								LLVM().LLVMBuildStore(m_builder.get(), value, address);
 								break;
 							}
-							Value        right = EmitExpression(*statement.expression);
-							const bool   shift_assign =
+							Value      right = EmitExpression(*statement.expression);
+							if (statement.operation == "=")
+							{
+								EmitStoreValue(
+									address,
+									right,
+									target_info->type,
+									statement.expression->span
+								);
+								break;
+							}
+							const bool shift_assign =
 								statement.operation == "<<=" || statement.operation == ">>=";
 							LLVMValueRef right_value = MaterializeValue(
 								right,
@@ -3923,7 +4004,6 @@ namespace Rhenium
 							if (!right_value)
 								break;
 							LLVMValueRef value = right_value;
-							if (statement.operation != "=")
 							{
 								LLVMValueRef left = LLVM().LLVMBuildLoad2(
 									m_builder.get(),
@@ -3956,29 +4036,26 @@ namespace Rhenium
 						if (statement.expression
 						    && m_current_symbol->return_type.kind != Type::Kind::Void)
 						{
-							Value        value = EmitExpression(*statement.expression);
-							LLVMValueRef materialized = MaterializeValue(
-								value,
-								m_current_symbol->return_type,
-								statement.expression->span
-							);
-							if (materialized)
+							Value value = EmitExpression(*statement.expression);
+							if (m_current_sret)
 							{
-								if (m_current_sret)
-								{
-									LLVM().LLVMBuildStore(
-										m_builder.get(),
-										materialized,
-										m_current_sret
-									);
-									EmitCleanupsToDepth(0);
-									LLVM().LLVMBuildRetVoid(m_builder.get());
-								}
-								else
-								{
-									EmitCleanupsToDepth(0);
-									LLVM().LLVMBuildRet(m_builder.get(), materialized);
-								}
+								EmitStoreValue(
+									m_current_sret,
+									value,
+									m_current_symbol->return_type,
+									statement.expression->span
+								);
+								EmitCleanupsToDepth(0);
+								LLVM().LLVMBuildRetVoid(m_builder.get());
+							}
+							else if (LLVMValueRef materialized = MaterializeValue(
+										 value,
+										 m_current_symbol->return_type,
+										 statement.expression->span
+									 ))
+							{
+								EmitCleanupsToDepth(0);
+								LLVM().LLVMBuildRet(m_builder.get(), materialized);
 							}
 						}
 						else
@@ -4055,6 +4132,80 @@ namespace Rhenium
 						break;
 					case Stmt::Kind::Assert: break;
 				}
+			}
+
+			bool IsLargeAggregate(const Type& type)
+			{
+				if (type.kind != Type::Kind::Array && type.kind != Type::Kind::Struct
+				    && type.kind != Type::Kind::Union)
+					return false;
+				return LLVM().LLVMABISizeOfType(m_target_data.get(), LowerType(type)) > 32;
+			}
+
+			void EmitZeroMemory(LLVMValueRef ptr, LLVMTypeRef ll_type)
+			{
+				const std::uint64_t abi_size =
+					LLVM().LLVMABISizeOfType(m_target_data.get(), ll_type);
+				if (abi_size > 32)
+				{
+					const unsigned align =
+						LLVM().LLVMABIAlignmentOfType(m_target_data.get(), ll_type);
+					LLVM().LLVMBuildMemSet(
+						m_builder.get(),
+						ptr,
+						LLVM().LLVMConstInt(
+							LLVM().LLVMInt8TypeInContext(m_context.get()),
+							0,
+							false
+						),
+						LLVM().LLVMConstInt(
+							LLVM().LLVMInt64TypeInContext(m_context.get()),
+							abi_size,
+							false
+						),
+						align > 0 ? align : 1
+					);
+					return;
+				}
+				LLVM().LLVMBuildStore(m_builder.get(), LLVM().LLVMConstNull(ll_type), ptr);
+			}
+
+			void EmitStoreValue(
+				LLVMValueRef      dst_ptr,
+				const Value&      src,
+				const Type&       expected,
+				const SourceSpan& span
+			)
+			{
+				if (!src.value && src.address && src.type == expected
+				    && (expected.kind == Type::Kind::Array || expected.kind == Type::Kind::Struct
+				        || expected.kind == Type::Kind::Union))
+				{
+					LLVMTypeRef         ll_type = LowerType(expected);
+					const std::uint64_t abi_size =
+						LLVM().LLVMABISizeOfType(m_target_data.get(), ll_type);
+					if (abi_size > 32)
+					{
+						const unsigned align =
+							LLVM().LLVMABIAlignmentOfType(m_target_data.get(), ll_type);
+						const unsigned eff_align = align > 0 ? align : 1;
+						LLVM().LLVMBuildMemMove(
+							m_builder.get(),
+							dst_ptr,
+							eff_align,
+							src.address,
+							eff_align,
+							LLVM().LLVMConstInt(
+								LLVM().LLVMInt64TypeInContext(m_context.get()),
+								abi_size,
+								false
+							)
+						);
+						return;
+					}
+				}
+				if (LLVMValueRef val = MaterializeValue(src, expected, span))
+					LLVM().LLVMBuildStore(m_builder.get(), val, dst_ptr);
 			}
 
 			LLVMValueRef MaterializeValue(
@@ -4595,12 +4746,19 @@ namespace Rhenium
 							{
 								Value pointer  = EmitExpression(*expression.first);
 								result.address = pointer.value;
-								result.value   = LLVM().LLVMBuildLoad2(
-                                    m_builder.get(),
-                                    LowerType(result.type),
-                                    result.address,
-                                    "deref"
-                                );
+								if (result.type.kind == Type::Kind::Array)
+									result.length = LLVM().LLVMConstInt(
+										LLVM().LLVMInt64TypeInContext(m_context.get()),
+										result.type.array_length,
+										false
+									);
+								else if (!IsLargeAggregate(result.type))
+									result.value = LLVM().LLVMBuildLoad2(
+										m_builder.get(),
+										LowerType(result.type),
+										result.address,
+										"deref"
+									);
 								break;
 							}
 							Value operand = EmitExpression(*expression.first);
@@ -4718,7 +4876,7 @@ namespace Rhenium
 									result.type.array_length,
 									false
 								);
-							else
+							else if (!IsLargeAggregate(result.type))
 								result.value = LLVM().LLVMBuildLoad2(
 									m_builder.get(),
 									LowerType(result.type),
@@ -4785,7 +4943,7 @@ namespace Rhenium
 						result.address = local->pointer;
 						result.length  = local->length;
 					}
-					else if (local->address)
+					else if (local->address && !IsLargeAggregate(type))
 					{
 						result.value = LLVM().LLVMBuildLoad2(
 							m_builder.get(),
@@ -4806,7 +4964,7 @@ namespace Rhenium
 							type.array_length,
 							false
 						);
-					else
+					else if (!IsLargeAggregate(type))
 						result.value = LLVM().LLVMBuildLoad2(
 							m_builder.get(),
 							LowerType(type),
@@ -4827,7 +4985,7 @@ namespace Rhenium
 				result.type             = tagged.type;
 				LLVMTypeRef  union_type = LowerType(tagged.type);
 				LLVMValueRef storage    = CreateAlloca(tagged.type, "union.init");
-				LLVM().LLVMBuildStore(m_builder.get(), LLVM().LLVMConstNull(union_type), storage);
+				EmitZeroMemory(storage, union_type);
 				LLVMValueRef tag_ptr = LLVM().LLVMBuildStructGEP2(
 					m_builder.get(),
 					union_type,
@@ -4845,28 +5003,29 @@ namespace Rhenium
 				if (payload_expr && tag < tagged.variants.size()
 				    && tagged.variants[tag].type.kind != Type::Kind::Void)
 				{
-					Value        payload = EmitExpression(*payload_expr);
-					LLVMValueRef val =
-						MaterializeValue(payload, tagged.variants[tag].type, payload_expr->span);
-					if (val)
-					{
-						LLVMValueRef payload_ptr = LLVM().LLVMBuildStructGEP2(
-							m_builder.get(),
-							union_type,
-							storage,
-							1,
-							"union.payload.ptr"
-						);
-						LLVM().LLVMBuildStore(m_builder.get(), val, payload_ptr);
-					}
+					Value        payload     = EmitExpression(*payload_expr);
+					LLVMValueRef payload_ptr = LLVM().LLVMBuildStructGEP2(
+						m_builder.get(),
+						union_type,
+						storage,
+						1,
+						"union.payload.ptr"
+					);
+					EmitStoreValue(
+						payload_ptr,
+						payload,
+						tagged.variants[tag].type,
+						payload_expr->span
+					);
 				}
 				result.address = storage;
-				result.value   = LLVM().LLVMBuildLoad2(
-                    m_builder.get(),
-                    union_type,
-                    storage,
-                    "union.value"
-                );
+				if (LLVM().LLVMABISizeOfType(m_target_data.get(), union_type) <= 32)
+					result.value = LLVM().LLVMBuildLoad2(
+						m_builder.get(),
+						union_type,
+						storage,
+						"union.value"
+					);
 				return result;
 			}
 
@@ -4894,7 +5053,13 @@ namespace Rhenium
 					if (global != m_globals.end())
 					{
 						result.address = global->second;
-						if (type.kind != Type::Kind::Array)
+						if (type.kind == Type::Kind::Array)
+							result.length = LLVM().LLVMConstInt(
+								LLVM().LLVMInt64TypeInContext(m_context.get()),
+								type.array_length,
+								false
+							);
+						else if (!IsLargeAggregate(type))
 							result.value = LLVM().LLVMBuildLoad2(
 								m_builder.get(),
 								LowerType(type),
@@ -4979,7 +5144,7 @@ namespace Rhenium
 												type.array_length,
 												false
 											);
-										else
+										else if (!IsLargeAggregate(type))
 											result.value = LLVM().LLVMBuildLoad2(
 												m_builder.get(),
 												LowerType(type),
@@ -4990,6 +5155,30 @@ namespace Rhenium
 									return result;
 								}
 								Value base_value = EmitExpression(*expression.first);
+								if (base_value.address && !base_value.value)
+								{
+									result.address = LLVM().LLVMBuildStructGEP2(
+										m_builder.get(),
+										LowerType(base_info->type),
+										base_value.address,
+										field_it->second,
+										("field." + expression.text).c_str()
+									);
+									if (type.kind == Type::Kind::Array)
+										result.length = LLVM().LLVMConstInt(
+											LLVM().LLVMInt64TypeInContext(m_context.get()),
+											type.array_length,
+											false
+										);
+									else if (!IsLargeAggregate(type))
+										result.value = LLVM().LLVMBuildLoad2(
+											m_builder.get(),
+											LowerType(type),
+											result.address,
+											("field." + expression.text).c_str()
+										);
+									return result;
+								}
 								LLVMValueRef agg = MaterializeValue(
 									base_value,
 									base_info->type,
@@ -7802,33 +7991,48 @@ namespace Rhenium
 							}
 						const bool has_any_mutated =
 							has_unknown_mutated || !mutated_roots.empty();
+						// A stack local whose address/slice NEVER escaped in this function cannot
+						// alias any slice, pointer, or global argument. An immutable `const` global
+						// cannot be modified by any valid program. Every other `const Struct` arg
+						// (escaped locals, parameters, mutable globals, or slice/ptr dereferences)
+						// is snapshot-copied whenever the call can mutate aliasing storage.
+						const bool is_unescaped_local =
+							arg_root != nullptr
+							&& m_local_var_symbols.count(arg_root) != 0
+							&& m_escaped_local_symbols.count(arg_root) == 0;
+						const bool is_immutable_global =
+							arg_root != nullptr
+							&& m_local_var_symbols.count(arg_root) == 0
+							&& arg_info != nullptr && !arg_info->is_mutable
+							&& !arg_through_view_or_ptr
+							&& arg_expr.kind == Expr::Kind::Name
+							&& m_globals.count(arg_expr.text) != 0;
+						const bool is_mutable_global =
+							arg_expr.kind == Expr::Kind::Name
+							&& m_globals.count(arg_expr.text) != 0
+							&& (!arg_info || arg_info->is_mutable);
 						const bool may_alias_mutated =
 							has_unknown_mutated || later_arg_may_mutate
-							|| (has_any_mutated && (!arg_root || arg_through_view_or_ptr))
+							|| is_mutable_global
 							|| (arg_root
 							    && std::find(
 									   mutated_roots.begin(),
 									   mutated_roots.end(),
 									   arg_root
-								   ) != mutated_roots.end());
+								   ) != mutated_roots.end())
+							|| (has_any_mutated && !is_unescaped_local && !is_immutable_global);
 						LLVMValueRef ptr = nullptr;
 						if (can_borrow_directly && !may_alias_mutated && arg_info
 						    && arg_info->is_lvalue)
 							ptr = EmitAddress(arg_expr);
 						if (!ptr)
 						{
-							Value        arg_val = EmitExpression(arg_expr);
-							LLVMValueRef val     = MaterializeValue(
-                                arg_val,
-                                parameter.type,
-                                arg_expr.span
-                            );
+							Value arg_val = EmitExpression(arg_expr);
 							ptr = CreateAlloca(
 								parameter.type,
 								can_borrow_directly ? "const.struct.arg" : "indirect.arg"
 							);
-							if (val)
-								LLVM().LLVMBuildStore(m_builder.get(), val, ptr);
+							EmitStoreValue(ptr, arg_val, parameter.type, arg_expr.span);
 						}
 						arguments.push_back(ptr);
 					}
@@ -7880,12 +8084,16 @@ namespace Rhenium
 						parameter.type.kind == Type::Kind::Slice && !parameter.out ? 2 : 1;
 				}
 				if (use_sret)
-					result.value = LLVM().LLVMBuildLoad2(
-						m_builder.get(),
-						LowerType(symbol.return_type),
-						sret_slot,
-						"sret.load"
-					);
+				{
+					result.address = sret_slot;
+					if (!IsLargeAggregate(symbol.return_type))
+						result.value = LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							LowerType(symbol.return_type),
+							sret_slot,
+							"sret.load"
+						);
+				}
 				else
 					result.value = call_inst;
 				return result;
@@ -8055,6 +8263,14 @@ namespace Rhenium
 					);
 				if (sequence.type.kind == Type::Kind::Array)
 				{
+					LLVMValueRef array_address = sequence.address;
+					if (!array_address && sequence.value)
+					{
+						array_address = CreateAlloca(sequence.type, "array.tmp");
+						EmitStoreValue(array_address, sequence, sequence.type, expression.span);
+					}
+					if (!array_address)
+						return nullptr;
 					LLVMValueRef zero = LLVM().LLVMConstInt(
 						LLVM().LLVMInt64TypeInContext(m_context.get()),
 						0,
@@ -8064,7 +8280,7 @@ namespace Rhenium
 					return LLVM().LLVMBuildGEP2(
 						m_builder.get(),
 						LowerType(sequence.type),
-						sequence.address,
+						array_address,
 						indices,
 						2,
 						"index.address"
@@ -8292,6 +8508,8 @@ namespace Rhenium
 			std::unordered_map<std::string, LLVMTypeRef>       m_function_types;
 			std::unordered_map<std::string, LLVMTypeRef>       m_declared_extern_types;
 			std::vector<Scope>                                 m_scopes;
+			std::unordered_set<const void*>                    m_local_var_symbols;
+			std::unordered_set<const void*>                    m_escaped_local_symbols;
 			std::vector<BranchTarget>                          m_break_targets;
 			std::vector<BranchTarget>                          m_continue_targets;
 			std::unordered_map<std::string, LLVMBasicBlockRef> m_label_blocks;

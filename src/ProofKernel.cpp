@@ -873,13 +873,15 @@ namespace Rhenium
 
 		struct ObligationKey
 		{
-			std::uint32_t fn   = 0;
-			std::uint32_t inst = 0;
-			std::uint8_t  kind = 0;
+			std::uint32_t fn           = 0;
+			std::uint32_t inst         = 0;
+			std::uint8_t  kind         = 0;
+			std::uint32_t clause_index = 0;
 
 			bool operator==(const ObligationKey& other) const
 			{
-				return fn == other.fn && inst == other.inst && kind == other.kind;
+				return fn == other.fn && inst == other.inst && kind == other.kind
+				    && clause_index == other.clause_index;
 			}
 		};
 
@@ -891,6 +893,7 @@ namespace Rhenium
 				HashU32(h, k.fn);
 				HashU32(h, k.inst);
 				HashByte(h, k.kind);
+				HashU32(h, k.clause_index);
 				return static_cast<std::size_t>(h);
 			}
 		};
@@ -1135,19 +1138,53 @@ namespace Rhenium
 				}
 			}
 
+			if (!module && options.strict_kernel && certificate.obligations.empty())
+			{
+				add_error(
+					SourceSpan{},
+					"standalone strict verification rejects empty proof certificate",
+					"a standalone certificate with zero obligations cannot certify a program without its VerificationModule"
+				);
+				return res;
+			}
+
 			std::unordered_map<ObligationKey, std::uint32_t, ObligationKeyHash> verified_counts;
 			std::unordered_map<ObligationKey, std::uint32_t, ObligationKeyHash> seen_counts;
 			verified_counts.reserve(certificate.obligations.size());
 			seen_counts.reserve(certificate.obligations.size());
 
-			auto allows_multiple_obligations = [](VerificationObligationKind kind)
+			auto is_entry_unconditional_false_assert =
+				[&](const VerificationFunction* fn, const VerificationInstruction* inst) -> bool
 			{
-				return kind == VerificationObligationKind::RequiresClause
-				    || kind == VerificationObligationKind::EnsuresClause
-				    || kind == VerificationObligationKind::StructInvariant
-				    || kind == VerificationObligationKind::RefinementHolds
-				    || kind == VerificationObligationKind::PossibleCondition
-				    || kind == VerificationObligationKind::NonredundantRequires;
+				if (!fn || !inst || inst->operation != VerificationOperation::Assert
+				    || inst->operand_count != 1
+				    || inst->first_operand >= fn->operands.size())
+					return false;
+				if (!fn->entry.IsValid() || inst->block != fn->entry)
+					return false;
+				const ValueId cond_val = fn->operands[inst->first_operand];
+				if (!cond_val.IsValid() || cond_val.value >= fn->values.size())
+					return false;
+				const InstructionId def_id = fn->values[cond_val.value].definition;
+				if (!def_id.IsValid() || def_id.value >= fn->instructions.size())
+					return false;
+				const VerificationInstruction& def_inst = fn->instructions[def_id.value];
+				if (def_inst.operation != VerificationOperation::BoolConstant
+				    || def_inst.immediate != 0)
+					return false;
+				// Check whether ANY `Assume` instruction precedes `inst` in the entry block.
+				const VerificationBlock& entry_blk = fn->blocks[fn->entry.value];
+				InstructionId            cur       = entry_blk.first_instruction;
+				while (cur.IsValid() && cur.value < fn->instructions.size())
+				{
+					const VerificationInstruction& ci = fn->instructions[cur.value];
+					if (&ci == inst)
+						return true;
+					if (ci.operation == VerificationOperation::Assume)
+						return false;
+					cur = ci.next;
+				}
+				return false;
 			};
 
 			for (const ObligationCertificate& ob: certificate.obligations)
@@ -1189,19 +1226,25 @@ namespace Rhenium
 						}
 					}
 				}
-				if (ir_valid && ob.function_id.IsValid() && ob.instruction_id.IsValid()
-				    && !allows_multiple_obligations(ob.kind))
+				if (ir_valid && ob.function_id.IsValid() && ob.instruction_id.IsValid())
 				{
 					const ObligationKey dup_key{
 						ob.function_id.value,
 						ob.instruction_id.value,
 						static_cast<std::uint8_t>(ob.kind),
+						ob.clause_index,
 					};
 					if (seen_counts.count(dup_key) != 0)
 					{
-						err      = "duplicate certificate entry for single-obligation instruction";
+						err      = "duplicate certificate entry for obligation clause";
 						ir_valid = false;
 					}
+				}
+				if (ir_valid && is_entry_unconditional_false_assert(ir_fn, ir_inst))
+				{
+					err      = "unconditionally reachable `assert false` with no entry assumptions "
+					           "cannot be discharged";
+					ir_valid = false;
 				}
 
 				if (ir_valid)
@@ -1294,10 +1337,24 @@ namespace Rhenium
 						}
 						break;
 					case ProofWitnessKind::FarkasTree:
-						ok = VerifyFarkasCertificate(ob.witness.farkas, err);
+						if (options.strict_kernel && ob.witness.farkas.vc_hash == 0)
+							err = "strict kernel mode requires non-zero vc_hash on Farkas witness";
+						else
+							ok = VerifyFarkasCertificate(ob.witness.farkas, err);
 						if (ok)
 						{
 							++res.farkas_verified;
+							++res.elementary_verified;
+						}
+						break;
+					case ProofWitnessKind::RupProof:
+						if (options.strict_kernel && ob.witness.rup.vc_hash == 0)
+							err = "strict kernel mode requires non-zero vc_hash on RUP witness";
+						else
+							ok = VerifyRupCertificate(ob.witness.rup, err);
+						if (ok)
+						{
+							++res.rup_verified;
 							++res.elementary_verified;
 						}
 						break;
@@ -1397,6 +1454,7 @@ namespace Rhenium
 						ob.function_id.value,
 						ob.instruction_id.value,
 						static_cast<std::uint8_t>(ob.kind),
+						ob.clause_index,
 					}];
 				}
 				if (!ok)
@@ -1415,6 +1473,7 @@ namespace Rhenium
 						ob.function_id.value,
 						ob.instruction_id.value,
 						static_cast<std::uint8_t>(ob.kind),
+						ob.clause_index,
 					}];
 				}
 			}
@@ -1429,10 +1488,19 @@ namespace Rhenium
 				                           VerificationObligationKind       kind,
 				                           std::uint32_t                    min_count = 1u)
 				{
-					const ObligationKey key{fn.id.value, inst_idx, static_cast<std::uint8_t>(kind)};
-					const auto          sit = seen_counts.find(key);
-					const std::uint32_t have = sit != seen_counts.end() ? sit->second : 0u;
-					if (have < min_count)
+					std::uint32_t covered = 0;
+					for (std::uint32_t ci = 0; ci < min_count; ++ci)
+					{
+						const ObligationKey key{
+							fn.id.value,
+							inst_idx,
+							static_cast<std::uint8_t>(kind),
+							ci,
+						};
+						if (seen_counts.count(key) != 0)
+							++covered;
+					}
+					if (covered < min_count)
 					{
 						SourceSpan span;
 						if (inst.origin.IsValid() && inst.origin.value < module->origins.size())
@@ -1442,8 +1510,9 @@ namespace Rhenium
 							std::string("proof kernel detected missing certificate for `")
 								+ VerificationObligationKindName(kind) + "`",
 							min_count > 1
-								? "expected " + std::to_string(min_count) + " clause certificates, "
-								  "found " + std::to_string(have)
+								? "expected " + std::to_string(min_count) + " distinct clause "
+								  "certificates (indices 0.." + std::to_string(min_count - 1)
+								  + "), found " + std::to_string(covered)
 								: "prover omitted an obligation required by VerificationIR"
 						);
 					}
@@ -1949,6 +2018,13 @@ namespace Rhenium
 				w.Bool(inst.in_unsafe);
 				w.Bool(inst.immediate_negative);
 			}
+			w.U32(static_cast<std::uint32_t>(fn.values.size()));
+			for (const VerificationValue& val: fn.values)
+			{
+				w.U32(val.type.value);
+				w.U32(val.definition.value);
+				w.U32(val.origin.value);
+			}
 			w.U32(static_cast<std::uint32_t>(fn.operands.size()));
 			for (const ValueId& op: fn.operands)
 				w.U32(op.value);
@@ -2003,6 +2079,323 @@ namespace Rhenium
 		);
 	}
 
+	bool VerifyFarkasCertificateBound(
+		const KernelFarkasCertificate& certificate,
+		std::uint64_t                  expected_vc_hash,
+		std::string&                   error_out
+	)
+	{
+		if (expected_vc_hash != 0 && certificate.vc_hash != expected_vc_hash)
+		{
+			error_out = "Farkas certificate vc_hash does not match expected query hash";
+			return false;
+		}
+		return VerifyFarkasCertificate(certificate, error_out);
+	}
+
+	bool VerifyRupCertificate(
+		const KernelRupCertificate& certificate,
+		std::string&                error_out
+	)
+	{
+		constexpr std::uint32_t kMaxVars        = 1u << 22;
+		constexpr std::size_t   kMaxClauses     = 1u << 20;
+		constexpr std::size_t   kMaxSteps       = 1u << 20;
+		constexpr std::size_t   kMaxPropVisits  = 8u * 1024u * 1024u;
+
+		if (certificate.num_vars > kMaxVars)
+		{
+			error_out = "RUP certificate exceeds maximum variable count";
+			return false;
+		}
+		if (certificate.initial_clauses.size() > kMaxClauses
+		    || certificate.steps.size() > kMaxSteps)
+		{
+			error_out = "RUP certificate exceeds clause/step limits";
+			return false;
+		}
+		const std::uint32_t max_lit = certificate.num_vars * 2u;
+
+		// Clause database keyed by stable clause ID.
+		std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> db;
+		db.reserve(certificate.initial_clauses.size() + 64u);
+		std::vector<std::uint32_t> active_ids;
+		active_ids.reserve(certificate.initial_clauses.size() + 64u);
+
+		bool derived_empty = false;
+		for (const KernelRupClause& c: certificate.initial_clauses)
+		{
+			if (c.id == 0)
+			{
+				error_out = "RUP initial clause has reserved id 0";
+				return false;
+			}
+			for (std::uint32_t lit: c.lits)
+			{
+				if (lit >= max_lit)
+				{
+					error_out = "RUP initial clause literal out of range";
+					return false;
+				}
+			}
+			if (!db.emplace(c.id, c.lits).second)
+			{
+				error_out = "RUP duplicate initial clause id " + std::to_string(c.id);
+				return false;
+			}
+			active_ids.push_back(c.id);
+			if (c.lits.empty())
+				derived_empty = true;
+		}
+		if (derived_empty)
+			return true;
+
+		// Assignment array: 0 = unassigned, 1 = positive (var=true), 2 = negative (var=false).
+		std::vector<std::uint8_t> assign(certificate.num_vars, 0u);
+		std::vector<std::uint32_t> trail;
+		trail.reserve(std::min<std::uint32_t>(certificate.num_vars, 4096u));
+
+		auto lit_val = [&](std::uint32_t lit) -> int
+		{
+			const std::uint8_t a = assign[lit >> 1u];
+			if (a == 0u)
+				return 0;
+			const bool var_true = (a == 1u);
+			const bool is_neg   = (lit & 1u) != 0u;
+			return (var_true != is_neg) ? 1 : -1;
+		};
+		auto set_lit_true = [&](std::uint32_t lit) -> bool
+		{
+			const int cur = lit_val(lit);
+			if (cur == 1)
+				return true;
+			if (cur == -1)
+				return false;
+			assign[lit >> 1u] = ((lit & 1u) == 0u) ? 1u : 2u;
+			trail.push_back(lit >> 1u);
+			return true;
+		};
+		auto unwind_trail = [&]()
+		{
+			for (std::uint32_t v: trail)
+				assign[v] = 0u;
+			trail.clear();
+		};
+
+		std::size_t prop_visits = 0;
+
+		for (std::size_t si = 0; si < certificate.steps.size(); ++si)
+		{
+			const KernelRupStep& step = certificate.steps[si];
+			if (step.is_delete)
+			{
+				const auto it = db.find(step.clause_id);
+				if (it == db.end())
+				{
+					error_out = "RUP delete step references unknown clause id "
+					          + std::to_string(step.clause_id);
+					return false;
+				}
+				db.erase(it);
+				continue;
+			}
+
+			if (step.clause_id == 0)
+			{
+				error_out = "RUP addition step has reserved clause id 0";
+				return false;
+			}
+			if (db.find(step.clause_id) != db.end())
+			{
+				error_out = "RUP addition step reuses active clause id "
+				          + std::to_string(step.clause_id);
+				return false;
+			}
+			for (std::uint32_t lit: step.lits)
+			{
+				if (lit >= max_lit)
+				{
+					error_out = "RUP step literal out of range";
+					return false;
+				}
+			}
+
+			// Assume negation of every literal in the candidate RUP clause `C`.
+			bool conflict = false;
+			for (std::uint32_t lit: step.lits)
+			{
+				if (!set_lit_true(lit ^ 1u))
+				{
+					// `C` contains complementary literals `x` and `!x` (tautology).
+					conflict = true;
+					break;
+				}
+			}
+
+			if (!conflict)
+			{
+				if (!step.hints.empty())
+				{
+					// LRAT-style ordered unit-propagation hint replay (O(sum of hint sizes)).
+					for (std::uint32_t hid: step.hints)
+					{
+						const auto it = db.find(hid);
+						if (it == db.end())
+						{
+							unwind_trail();
+							error_out = "RUP hint references missing/deleted clause id "
+							          + std::to_string(hid);
+							return false;
+						}
+						const std::vector<std::uint32_t>& hc = it->second;
+						prop_visits += hc.size() + 1u;
+						if (prop_visits > kMaxPropVisits)
+						{
+							unwind_trail();
+							error_out = "RUP verification exceeded propagation budget";
+							return false;
+						}
+						bool          satisfied     = false;
+						std::uint32_t unassigned_ct = 0;
+						std::uint32_t unit_lit      = 0;
+						for (std::uint32_t lit: hc)
+						{
+							const int v = lit_val(lit);
+							if (v == 1)
+							{
+								satisfied = true;
+								break;
+							}
+							if (v == 0)
+							{
+								++unassigned_ct;
+								unit_lit = lit;
+								if (unassigned_ct > 1u)
+									break;
+							}
+						}
+						if (satisfied)
+							continue;
+						if (unassigned_ct == 0u)
+						{
+							conflict = true;
+							break;
+						}
+						if (unassigned_ct == 1u)
+						{
+							if (!set_lit_true(unit_lit))
+							{
+								conflict = true;
+								break;
+							}
+						}
+						else
+						{
+							unwind_trail();
+							error_out = "RUP hint clause " + std::to_string(hid)
+							          + " is not unit or falsified";
+							return false;
+						}
+					}
+				}
+				else
+				{
+					// Unhinted RUP: deterministic unit propagation over active clauses.
+					bool progress = true;
+					while (progress && !conflict)
+					{
+						progress = false;
+						for (std::uint32_t cid: active_ids)
+						{
+							const auto it = db.find(cid);
+							if (it == db.end())
+								continue;
+							const std::vector<std::uint32_t>& hc = it->second;
+							prop_visits += hc.size() + 1u;
+							if (prop_visits > kMaxPropVisits)
+							{
+								unwind_trail();
+								error_out = "RUP verification exceeded propagation budget";
+								return false;
+							}
+							bool          satisfied     = false;
+							std::uint32_t unassigned_ct = 0;
+							std::uint32_t unit_lit      = 0;
+							for (std::uint32_t lit: hc)
+							{
+								const int v = lit_val(lit);
+								if (v == 1)
+								{
+									satisfied = true;
+									break;
+								}
+								if (v == 0)
+								{
+									++unassigned_ct;
+									unit_lit = lit;
+									if (unassigned_ct > 1u)
+										break;
+								}
+							}
+							if (satisfied)
+								continue;
+							if (unassigned_ct == 0u)
+							{
+								conflict = true;
+								break;
+							}
+							if (unassigned_ct == 1u)
+							{
+								if (!set_lit_true(unit_lit))
+								{
+									conflict = true;
+									break;
+								}
+								progress = true;
+							}
+						}
+					}
+				}
+			}
+
+			unwind_trail();
+			if (!conflict)
+			{
+				error_out = "RUP step " + std::to_string(si) + " (clause id "
+				          + std::to_string(step.clause_id) + ") failed unit-propagation check";
+				return false;
+			}
+			db.emplace(step.clause_id, step.lits);
+			active_ids.push_back(step.clause_id);
+			if (step.lits.empty())
+			{
+				derived_empty = true;
+				break;
+			}
+		}
+
+		if (!derived_empty)
+		{
+			error_out = "RUP certificate did not derive the empty clause";
+			return false;
+		}
+		return true;
+	}
+
+	bool VerifyRupCertificateBound(
+		const KernelRupCertificate& certificate,
+		std::uint64_t               expected_vc_hash,
+		std::string&                error_out
+	)
+	{
+		if (expected_vc_hash != 0 && certificate.vc_hash != expected_vc_hash)
+		{
+			error_out = "RUP certificate vc_hash does not match expected query hash";
+			return false;
+		}
+		return VerifyRupCertificate(certificate, error_out);
+	}
+
 	KernelVerifyResult VerifyProofCertificate(
 		const VerificationModule&  module,
 		const ProofCertificate&    certificate,
@@ -2037,6 +2430,7 @@ namespace Rhenium
 			w.U32(ob.block_id.value);
 			w.U32(ob.instruction_id.value);
 			w.U8(static_cast<std::uint8_t>(ob.kind));
+			w.U32(ob.clause_index);
 			w.Span(ob.span);
 			const ProofWitness& pw = ob.witness;
 			w.U8(static_cast<std::uint8_t>(pw.kind));
@@ -2143,6 +2537,33 @@ namespace Rhenium
 					for (std::uint64_t cv: pw.enum_cases)
 						w.U64(cv);
 					break;
+				case ProofWitnessKind::RupProof:
+					{
+						const KernelRupCertificate& rc = pw.rup;
+						w.U32(rc.num_vars);
+						w.U64(rc.vc_hash);
+						w.U32(static_cast<std::uint32_t>(rc.initial_clauses.size()));
+						for (const KernelRupClause& c: rc.initial_clauses)
+						{
+							w.U32(c.id);
+							w.U32(static_cast<std::uint32_t>(c.lits.size()));
+							for (std::uint32_t lit: c.lits)
+								w.U32(lit);
+						}
+						w.U32(static_cast<std::uint32_t>(rc.steps.size()));
+						for (const KernelRupStep& s: rc.steps)
+						{
+							w.Bool(s.is_delete);
+							w.U32(s.clause_id);
+							w.U32(static_cast<std::uint32_t>(s.lits.size()));
+							for (std::uint32_t lit: s.lits)
+								w.U32(lit);
+							w.U32(static_cast<std::uint32_t>(s.hints.size()));
+							for (std::uint32_t h: s.hints)
+								w.U32(h);
+						}
+						break;
+					}
 			}
 		}
 
@@ -2200,6 +2621,7 @@ namespace Rhenium
 			ob.block_id.value       = r.U32();
 			ob.instruction_id.value = r.U32();
 			ob.kind                 = static_cast<VerificationObligationKind>(r.U8());
+			ob.clause_index         = r.U32();
 			ob.span                 = r.Span();
 			ProofWitness& pw        = ob.witness;
 			pw.kind                 = static_cast<ProofWitnessKind>(r.U8());
@@ -2373,6 +2795,67 @@ namespace Rhenium
 							pw.enum_cases.push_back(r.U64());
 						break;
 					}
+				case ProofWitnessKind::RupProof:
+					{
+						KernelRupCertificate& rc = pw.rup;
+						rc.num_vars              = r.U32();
+						rc.vc_hash               = r.U64();
+						const std::uint32_t ic_n = r.U32();
+						if (!r.Ok() || ic_n > (1u << 20))
+						{
+							error_out = "invalid RUP initial clause count in certificate";
+							return std::nullopt;
+						}
+						rc.initial_clauses.reserve(ic_n);
+						for (std::uint32_t i = 0; i < ic_n; ++i)
+						{
+							KernelRupClause c;
+							c.id                   = r.U32();
+							const std::uint32_t ln = r.U32();
+							if (!r.Ok() || ln > 65536u)
+							{
+								error_out = "invalid RUP clause literal count in certificate";
+								return std::nullopt;
+							}
+							c.lits.reserve(ln);
+							for (std::uint32_t j = 0; j < ln; ++j)
+								c.lits.push_back(r.U32());
+							rc.initial_clauses.push_back(std::move(c));
+						}
+						const std::uint32_t st_n = r.U32();
+						if (!r.Ok() || st_n > (1u << 20))
+						{
+							error_out = "invalid RUP step count in certificate";
+							return std::nullopt;
+						}
+						rc.steps.reserve(st_n);
+						for (std::uint32_t i = 0; i < st_n; ++i)
+						{
+							KernelRupStep s;
+							s.is_delete            = r.Bool();
+							s.clause_id            = r.U32();
+							const std::uint32_t ln = r.U32();
+							if (!r.Ok() || ln > 65536u)
+							{
+								error_out = "invalid RUP step literal count in certificate";
+								return std::nullopt;
+							}
+							s.lits.reserve(ln);
+							for (std::uint32_t j = 0; j < ln; ++j)
+								s.lits.push_back(r.U32());
+							const std::uint32_t hn = r.U32();
+							if (!r.Ok() || hn > 65536u)
+							{
+								error_out = "invalid RUP step hint count in certificate";
+								return std::nullopt;
+							}
+							s.hints.reserve(hn);
+							for (std::uint32_t j = 0; j < hn; ++j)
+								s.hints.push_back(r.U32());
+							rc.steps.push_back(std::move(s));
+						}
+						break;
+					}
 				default:
 					error_out = "unknown witness kind in proof certificate";
 					return std::nullopt;
@@ -2489,6 +2972,7 @@ namespace Rhenium
 		    << " (elementary=" << result.elementary_verified
 		    << " [interval=" << result.interval_verified
 		    << ", farkas=" << result.farkas_verified
+		    << ", rup=" << result.rup_verified
 		    << ", float=" << result.float_verified
 		    << ", enum=" << result.enum_verified
 		    << ", const=" << result.constant_verified

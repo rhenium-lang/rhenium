@@ -1,0 +1,1341 @@
+//! Concrete exact `{Bool, Int}` DAG evaluator, counterexample polisher,
+//! corner-value prober, and exact Bounded-Int -> QF_BV bit-blasting bridge
+//! (yielding ProofKernel-verified RUP proofs for bitwise & bounded nonlinear queries).
+//!
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`).
+module smt.lia_eval;
+
+import smt.bigint;
+import smt.bv_aig;
+import smt.bv_solver;
+import smt.lia_simplex;
+import smt.sat_cdcl;
+import smt.status;
+import smt.wire;
+
+pub const u32 EVAL_INVALID = 0;
+pub const u32 EVAL_SATISFIED = 1;
+pub const u32 EVAL_COUNTEREXAMPLE = 2;
+
+/// Compute exact variable type bounds from `VarRec` (respects `u128` bit_width <= 126 rule!).
+pub void get_var_type_bounds(
+    const u8[] query,
+    const wire.QueryView qv,
+    u32 vi,
+    out bool has_lo,
+    out bool has_hi,
+    out bigint.BigInt lo,
+    out bigint.BigInt hi
+)
+modifies has_lo, has_hi, lo, hi
+{
+    has_lo = false;
+    has_hi = false;
+    lo = bigint.bi_zero();
+    hi = bigint.bi_zero();
+    if (vi >= qv.var_count) {
+        return;
+    }
+    const wire.VarRec vr = wire.get_var(query, qv, vi);
+    const bool is_signed = (vr.flags & 1) != 0;
+    const bool is_bool = (vr.flags & 2) != 0;
+    const u32 bw = vr.bit_width;
+
+    if (is_bool) {
+        has_lo = true;
+        has_hi = true;
+        lo = bigint.bi_zero();
+        hi = bigint.bi_one();
+        return;
+    }
+    if (!is_signed) {
+        has_lo = true;
+        lo = bigint.bi_zero();
+        if (bw > 0 && bw <= 126) {
+            has_hi = true;
+            u64 hlo = 0;
+            u64 hhi = 0;
+            if (bw < 64) {
+                hlo = (u64(1) << u64(bw)) - 1;
+            } else if (bw == 64) {
+                hlo = 0xFFFF_FFFF_FFFF_FFFF;
+            } else {
+                hlo = 0xFFFF_FFFF_FFFF_FFFF;
+                hhi = (u64(1) << u64(bw - 64)) - 1;
+            }
+            hi = bigint.bi_from_u128(hlo, hhi);
+        }
+        return;
+    }
+    if (bw > 0 && bw <= 127) {
+        has_lo = true;
+        has_hi = true;
+        const u32 sb = bw - 1;
+        u64 mlo = 0;
+        u64 mhi = 0;
+        if (sb < 64) {
+            mlo = u64(1) << u64(sb);
+        } else {
+            mhi = u64(1) << u64(sb - 64);
+        }
+        const bigint.BigInt mag = bigint.bi_from_u128(mlo, mhi);
+        bool ovf = false;
+        lo = bigint.bi_neg(mag);
+        hi = bigint.bi_sub(mag, bigint.bi_one(), ovf);
+    }
+}
+
+/// Evaluate all DAG nodes bottom-up on concrete `env_lo/env_hi` (128-bit signed per var).
+/// Returns `EVAL_COUNTEREXAMPLE` iff all premises hold and goal is false.
+pub u32 check_int_model(
+    const u8[] query,
+    const wire.QueryView qv,
+    const u64[] env_lo,
+    const u64[] env_hi,
+    u8[] node_ok,
+    u8[] node_is_bool,
+    u8[] node_bval,
+    u64[] node_ilo,
+    u64[] node_ihi
+)
+requires usize(qv.var_count) <= env_lo.len
+requires env_lo.len == env_hi.len
+requires usize(qv.node_count) <= node_ok.len
+requires node_ok.len == node_is_bool.len
+requires node_ok.len == node_bval.len
+requires node_ok.len == node_ilo.len
+requires node_ok.len == node_ihi.len
+modifies node_ok, node_is_bool, node_bval, node_ilo, node_ihi
+{
+    // Verify variable type bounds first.
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        bool hlo = false;
+        bool hhi = false;
+        bigint.BigInt vlo = bigint.bi_zero();
+        bigint.BigInt vhi = bigint.bi_zero();
+        get_var_type_bounds(query, qv, vi, hlo, hhi, vlo, vhi);
+        const bigint.BigInt vv = bigint.bi_from_i128(env_lo[usize(vi)], env_hi[usize(vi)]);
+        if (hlo && bigint.bi_cmp(vv, vlo) < 0) {
+            return EVAL_SATISFIED;
+        }
+        if (hhi && bigint.bi_cmp(vv, vhi) > 0) {
+            return EVAL_SATISFIED;
+        }
+    }
+
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    decreases qv.node_count - ni
+    {
+        node_ok[usize(ni)] = 0;
+        node_is_bool[usize(ni)] = 0;
+        node_bval[usize(ni)] = 0;
+        node_ilo[usize(ni)] = 0;
+        node_ihi[usize(ni)] = 0;
+
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const u16 op = nr.opcode;
+        if (nr.arg_begin > status.MAX_ARGS) {
+            continue;
+        }
+
+        if (op == status.OP_BOOL_CONST) {
+            node_ok[usize(ni)] = 1;
+            node_is_bool[usize(ni)] = 1;
+            node_bval[usize(ni)] = nr.payload0 != 0 ? 1 : 0;
+            continue;
+        }
+        if (op == status.OP_INT_CONST) {
+            u64 lo = 0;
+            u64 hi = 0;
+            wire.get_lit_u128(query, qv, nr.payload0, lo, hi);
+            node_ok[usize(ni)] = 1;
+            node_ilo[usize(ni)] = lo;
+            node_ihi[usize(ni)] = hi;
+            continue;
+        }
+        if (op == status.OP_VAR) {
+            if (nr.payload0 < qv.var_count) {
+                const wire.VarRec vr = wire.get_var(query, qv, nr.payload0);
+                node_ok[usize(ni)] = 1;
+                if ((vr.flags & 2) != 0) {
+                    node_is_bool[usize(ni)] = 1;
+                    node_bval[usize(ni)] = (env_lo[usize(nr.payload0)] != 0 || env_hi[usize(nr.payload0)] != 0) ? 1 : 0;
+                } else {
+                    node_ilo[usize(ni)] = env_lo[usize(nr.payload0)];
+                    node_ihi[usize(ni)] = env_hi[usize(nr.payload0)];
+                }
+            }
+            continue;
+        }
+
+        if (op == status.OP_NOT && nr.arg_count == 1) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            if (c0 < ni && node_ok[usize(c0)] != 0 && node_is_bool[usize(c0)] != 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = node_bval[usize(c0)] == 0 ? 1 : 0;
+            }
+            continue;
+        }
+        if (op == status.OP_INT_NEG && nr.arg_count == 1) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            if (c0 < ni && node_ok[usize(c0)] != 0 && node_is_bool[usize(c0)] == 0) {
+                const bigint.BigInt a = bigint.bi_from_i128(node_ilo[usize(c0)], node_ihi[usize(c0)]);
+                u64 rlo = 0;
+                u64 rhi = 0;
+                if (bigint.bi_to_i128(bigint.bi_neg(a), rlo, rhi)) {
+                    node_ok[usize(ni)] = 1;
+                    node_ilo[usize(ni)] = rlo;
+                    node_ihi[usize(ni)] = rhi;
+                }
+            }
+            continue;
+        }
+
+        if (op == status.OP_ITE && nr.arg_count == 3) {
+            const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+            const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+            if (cc < ni && ct < ni && ce < ni && node_ok[usize(cc)] != 0 && node_is_bool[usize(cc)] != 0) {
+                u32 picked = ce;
+                if (node_bval[usize(cc)] != 0) {
+                    picked = ct;
+                }
+                if (picked < ni && node_ok[usize(picked)] != 0) {
+                    node_ok[usize(ni)] = 1;
+                    node_is_bool[usize(ni)] = node_is_bool[usize(picked)];
+                    node_bval[usize(ni)] = node_bval[usize(picked)];
+                    node_ilo[usize(ni)] = node_ilo[usize(picked)];
+                    node_ihi[usize(ni)] = node_ihi[usize(picked)];
+                }
+            }
+            continue;
+        }
+
+        if (nr.arg_count != 2) {
+            continue;
+        }
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+        if (c0 >= ni || c1 >= ni) {
+            continue;
+        }
+
+        // Short-circuit Boolean connectives (handles guarded div/mod in premises!).
+        if (op == status.OP_AND) {
+            if (node_ok[usize(c0)] != 0 && node_is_bool[usize(c0)] != 0 && node_bval[usize(c0)] == 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = 0;
+            } else if (node_ok[usize(c0)] != 0 && node_ok[usize(c1)] != 0
+                       && node_is_bool[usize(c0)] != 0 && node_is_bool[usize(c1)] != 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = (node_bval[usize(c0)] != 0 && node_bval[usize(c1)] != 0) ? 1 : 0;
+            }
+            continue;
+        }
+        if (op == status.OP_OR) {
+            if (node_ok[usize(c0)] != 0 && node_is_bool[usize(c0)] != 0 && node_bval[usize(c0)] != 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = 1;
+            } else if (node_ok[usize(c0)] != 0 && node_ok[usize(c1)] != 0
+                       && node_is_bool[usize(c0)] != 0 && node_is_bool[usize(c1)] != 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = (node_bval[usize(c0)] != 0 || node_bval[usize(c1)] != 0) ? 1 : 0;
+            }
+            continue;
+        }
+        if (op == status.OP_IMPLIES) {
+            if (node_ok[usize(c0)] != 0 && node_is_bool[usize(c0)] != 0 && node_bval[usize(c0)] == 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = 1;
+            } else if (node_ok[usize(c0)] != 0 && node_ok[usize(c1)] != 0
+                       && node_is_bool[usize(c0)] != 0 && node_is_bool[usize(c1)] != 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = (node_bval[usize(c0)] == 0 || node_bval[usize(c1)] != 0) ? 1 : 0;
+            }
+            continue;
+        }
+
+        if (node_ok[usize(c0)] == 0 || node_ok[usize(c1)] == 0) {
+            continue;
+        }
+        if (op == status.OP_XOR) {
+            if (node_is_bool[usize(c0)] != 0 && node_is_bool[usize(c1)] != 0) {
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = node_bval[usize(c0)] != node_bval[usize(c1)] ? 1 : 0;
+            }
+            continue;
+        }
+        if (op == status.OP_EQ || op == status.OP_NE) {
+            if (node_is_bool[usize(c0)] == node_is_bool[usize(c1)]) {
+                bool eq = false;
+                if (node_is_bool[usize(c0)] != 0) {
+                    eq = node_bval[usize(c0)] == node_bval[usize(c1)];
+                } else {
+                    eq = node_ilo[usize(c0)] == node_ilo[usize(c1)] && node_ihi[usize(c0)] == node_ihi[usize(c1)];
+                }
+                node_ok[usize(ni)] = 1;
+                node_is_bool[usize(ni)] = 1;
+                node_bval[usize(ni)] = ((op == status.OP_EQ) ? eq : !eq) ? 1 : 0;
+            }
+            continue;
+        }
+
+        if (node_is_bool[usize(c0)] != 0 || node_is_bool[usize(c1)] != 0) {
+            continue;
+        }
+        const bigint.BigInt a = bigint.bi_from_i128(node_ilo[usize(c0)], node_ihi[usize(c0)]);
+        const bigint.BigInt b = bigint.bi_from_i128(node_ilo[usize(c1)], node_ihi[usize(c1)]);
+
+        if (op == status.OP_INT_LT || op == status.OP_INT_LE
+            || op == status.OP_INT_GT || op == status.OP_INT_GE) {
+            const i32 cmp = bigint.bi_cmp(a, b);
+            bool res = false;
+            if (op == status.OP_INT_LT) { res = cmp < 0; }
+            else if (op == status.OP_INT_LE) { res = cmp <= 0; }
+            else if (op == status.OP_INT_GT) { res = cmp > 0; }
+            else { res = cmp >= 0; }
+            node_ok[usize(ni)] = 1;
+            node_is_bool[usize(ni)] = 1;
+            node_bval[usize(ni)] = res ? 1 : 0;
+            continue;
+        }
+
+        if (op == status.OP_INT_BIT_AND || op == status.OP_INT_BIT_OR || op == status.OP_INT_BIT_XOR) {
+            if (!bigint.bi_is_neg(a) && !bigint.bi_is_neg(b)) {
+                u64 rlo = 0;
+                u64 rhi = 0;
+                if (op == status.OP_INT_BIT_AND) {
+                    rlo = node_ilo[usize(c0)] & node_ilo[usize(c1)];
+                    rhi = node_ihi[usize(c0)] & node_ihi[usize(c1)];
+                } else if (op == status.OP_INT_BIT_OR) {
+                    rlo = node_ilo[usize(c0)] | node_ilo[usize(c1)];
+                    rhi = node_ihi[usize(c0)] | node_ihi[usize(c1)];
+                } else {
+                    rlo = node_ilo[usize(c0)] ^ node_ilo[usize(c1)];
+                    rhi = node_ihi[usize(c0)] ^ node_ihi[usize(c1)];
+                }
+                node_ok[usize(ni)] = 1;
+                node_ilo[usize(ni)] = rlo;
+                node_ihi[usize(ni)] = rhi;
+            }
+            continue;
+        }
+        if (op == status.OP_INT_SHL || op == status.OP_INT_SHR) {
+            const u64 sh_raw = node_ilo[usize(c1)];
+            if (!bigint.bi_is_neg(a) && !bigint.bi_is_neg(b)
+                && node_ihi[usize(c1)] == 0 && sh_raw < 127) {
+                const u32 sh = u32(sh_raw);
+                const u64 alo = node_ilo[usize(c0)];
+                const u64 ahi = node_ihi[usize(c0)];
+                if (op == status.OP_INT_SHR) {
+                    u64 rlo = 0;
+                    u64 rhi = 0;
+                    if (sh == 0) {
+                        rlo = alo;
+                        rhi = ahi;
+                    } else if (sh < 64) {
+                        wrapping {
+                            rlo = (alo >> u64(sh)) | (ahi << u64(64 - sh));
+                            rhi = ahi >> u64(sh);
+                        }
+                    } else {
+                        const u32 s2 = sh - 64;
+                        if (s2 < 64) {
+                            rlo = ahi >> u64(s2);
+                        }
+                        rhi = 0;
+                    }
+                    node_ok[usize(ni)] = 1;
+                    node_ilo[usize(ni)] = rlo;
+                    node_ihi[usize(ni)] = rhi;
+                } else {
+                    const u32 alen = bigint.bi_bit_length(a);
+                    if (alen <= 127 && alen + sh <= 127) {
+                        u64 rlo = 0;
+                        u64 rhi = 0;
+                        if (sh == 0) {
+                            rlo = alo;
+                            rhi = ahi;
+                        } else if (sh < 64) {
+                            wrapping {
+                                rlo = alo << u64(sh);
+                                rhi = (ahi << u64(sh)) | (alo >> u64(64 - sh));
+                            }
+                        } else {
+                            const u32 s2 = sh - 64;
+                            rlo = 0;
+                            if (s2 < 64) {
+                                wrapping {
+                                    rhi = alo << u64(s2);
+                                }
+                            }
+                        }
+                        node_ok[usize(ni)] = 1;
+                        node_ilo[usize(ni)] = rlo;
+                        node_ihi[usize(ni)] = rhi;
+                    }
+                }
+            }
+            continue;
+        }
+
+        bool ovf = false;
+        bigint.BigInt rv = bigint.bi_zero();
+        bool valid_arith = false;
+        if (op == status.OP_INT_ADD) {
+            rv = bigint.bi_add(a, b, ovf);
+            valid_arith = !ovf;
+        } else if (op == status.OP_INT_SUB) {
+            rv = bigint.bi_sub(a, b, ovf);
+            valid_arith = !ovf;
+        } else if (op == status.OP_INT_MUL) {
+            rv = bigint.bi_mul(a, b, ovf);
+            valid_arith = !ovf;
+        } else if (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_MOD_TRUNC
+                   || op == status.OP_INT_DIV_EUCLID || op == status.OP_INT_MOD_EUCLID) {
+            if (!bigint.bi_is_zero(b)) {
+                bigint.BigInt q = bigint.bi_zero();
+                bigint.BigInt r = bigint.bi_zero();
+                bigint.bi_divmod_abs(a, b, q, r);
+                if (q.len > 0 && a.neg != b.neg) {
+                    q.neg = true;
+                }
+                if (r.len > 0 && a.neg) {
+                    r.neg = true;
+                }
+                if (op == status.OP_INT_DIV_EUCLID || op == status.OP_INT_MOD_EUCLID) {
+                    if (bigint.bi_is_neg(r)) {
+                        if (!bigint.bi_is_neg(b)) {
+                            q = bigint.bi_sub(q, bigint.bi_one(), ovf);
+                            r = bigint.bi_add(r, b, ovf);
+                        } else {
+                            q = bigint.bi_add(q, bigint.bi_one(), ovf);
+                            r = bigint.bi_sub(r, b, ovf);
+                        }
+                    }
+                }
+                rv = (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_DIV_EUCLID) ? q : r;
+                valid_arith = !ovf;
+            }
+        }
+        if (valid_arith) {
+            u64 rlo = 0;
+            u64 rhi = 0;
+            if (bigint.bi_to_i128(rv, rlo, rhi)) {
+                node_ok[usize(ni)] = 1;
+                node_ilo[usize(ni)] = rlo;
+                node_ihi[usize(ni)] = rhi;
+            }
+        }
+    }
+
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = wire.get_premise(query, qv, pi);
+        if (pn >= qv.node_count || node_ok[usize(pn)] == 0 || node_is_bool[usize(pn)] == 0) {
+            return EVAL_INVALID;
+        }
+        if (node_bval[usize(pn)] == 0) {
+            return EVAL_SATISFIED;
+        }
+    }
+    if (qv.goal_node >= qv.node_count || node_ok[usize(qv.goal_node)] == 0 || node_is_bool[usize(qv.goal_node)] == 0) {
+        return EVAL_INVALID;
+    }
+    return node_bval[usize(qv.goal_node)] == 0 ? EVAL_COUNTEREXAMPLE : EVAL_SATISFIED;
+}
+
+/// Polish counterexample values toward small readable integers (`0, 1, -1, 2, -2`) while preserving validity.
+pub void polish_int_model(
+    const u8[] query,
+    const wire.QueryView qv,
+    u64[] env_lo,
+    u64[] env_hi,
+    u8[] node_ok,
+    u8[] node_is_bool,
+    u8[] node_bval,
+    u64[] node_ilo,
+    u64[] node_ihi
+)
+requires usize(qv.var_count) <= env_lo.len
+requires env_lo.len == env_hi.len
+requires usize(qv.node_count) <= node_ok.len
+requires node_ok.len == node_is_bool.len
+requires node_ok.len == node_bval.len
+requires node_ok.len == node_ilo.len
+requires node_ok.len == node_ihi.len
+modifies env_lo, env_hi, node_ok, node_is_bool, node_bval, node_ilo, node_ihi
+{
+    u64[5] nice_lo;
+    u64[5] nice_hi;
+    nice_lo[0] = 0; nice_hi[0] = 0;
+    nice_lo[1] = 1; nice_hi[1] = 0;
+    nice_lo[2] = 0xFFFF_FFFF_FFFF_FFFF; nice_hi[2] = 0xFFFF_FFFF_FFFF_FFFF;  // -1
+    nice_lo[3] = 2; nice_hi[3] = 0;
+    nice_lo[4] = 0xFFFF_FFFF_FFFF_FFFE; nice_hi[4] = 0xFFFF_FFFF_FFFF_FFFF;  // -2
+
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        const u64 orig_lo = env_lo[usize(vi)];
+        const u64 orig_hi = env_hi[usize(vi)];
+        for (u32 k = 0; k < 5; k++)
+        invariant k <= 5
+        decreases 5 - k
+        {
+            if (nice_lo[usize(k)] == orig_lo && nice_hi[usize(k)] == orig_hi) {
+                break;
+            }
+            env_lo[usize(vi)] = nice_lo[usize(k)];
+            env_hi[usize(vi)] = nice_hi[usize(k)];
+            if (check_int_model(query, qv, env_lo, env_hi, node_ok, node_is_bool, node_bval, node_ilo, node_ihi)
+                == EVAL_COUNTEREXAMPLE) {
+                break;
+            }
+            env_lo[usize(vi)] = orig_lo;
+            env_hi[usize(vi)] = orig_hi;
+        }
+    }
+}
+
+/// Write a `SORT_BOOL` / `SORT_INT` model section into `reply[]`.
+pub bool write_int_model(
+    const u8[] query,
+    const wire.QueryView qv,
+    const u64[] env_lo,
+    const u64[] env_hi,
+    u8[] reply,
+    out wire.ReplyWriter rw
+)
+requires usize(qv.var_count) <= env_lo.len
+requires env_lo.len == env_hi.len
+requires rw.cap == reply.len
+ensures rw.cap == reply.len
+modifies reply, rw
+{
+    wire.write_u32_le(reply, rw, qv.var_count);
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    invariant rw.cap == reply.len
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        wire.write_u32_le(reply, rw, vi);
+        wire.write_u32_le(reply, rw, u32(sr.kind));
+        wire.write_u32_le(reply, rw, vr.bit_width);
+        wire.write_u32_le(reply, rw, 0);
+        if (sr.kind == status.SORT_BOOL) {
+            const u32 bval = (env_lo[usize(vi)] != 0 || env_hi[usize(vi)] != 0) ? 1 : 0;
+            wire.write_u32_le(reply, rw, bval);
+        } else {
+            wire.write_u64_le(reply, rw, env_lo[usize(vi)]);
+            wire.write_u64_le(reply, rw, env_hi[usize(vi)]);
+        }
+    }
+    return !rw.overflow;
+}
+
+/// Corner-value counterexample probing for nonlinear/bitwise queries (surfaces verified SAT models!).
+pub bool probe_int_counterexample(
+    const u8[] query,
+    const wire.QueryView qv,
+    const lia_simplex.LpVar[] lp_vars,
+    u64[] env_lo,
+    u64[] env_hi,
+    u8[] node_ok,
+    u8[] node_is_bool,
+    u8[] node_bval,
+    u64[] node_ilo,
+    u64[] node_ihi,
+    out status.Fuel fuel
+)
+requires usize(qv.var_count) <= env_lo.len
+requires env_lo.len == env_hi.len
+requires usize(qv.node_count) <= node_ok.len
+requires node_ok.len == node_is_bool.len
+requires node_ok.len == node_bval.len
+requires node_ok.len == node_ilo.len
+requires node_ok.len == node_ihi.len
+modifies env_lo, env_hi, node_ok, node_is_bool, node_bval, node_ilo, node_ihi, fuel
+{
+    if (qv.var_count == 0 || qv.var_count > 6 || usize(qv.var_count) > lp_vars.len) {
+        return false;
+    }
+    const u32 n = qv.var_count;
+    u64[36] cand_lo;
+    u64[36] cand_hi;
+    u32[6] cand_cnt;
+
+    for (u32 vi = 0; vi < n; vi++)
+    invariant vi <= n
+    invariant n <= 6
+    decreases n - vi
+    {
+        bool hlo = lp_vars[usize(vi)].has_lo;
+        bool hhi = lp_vars[usize(vi)].has_hi;
+        bigint.BigInt vlo = lp_vars[usize(vi)].lo;
+        bigint.BigInt vhi = lp_vars[usize(vi)].hi;
+        if (hlo && hhi && bigint.bi_cmp(vlo, vhi) > 0) {
+            return false;
+        }
+        bigint.BigInt[6] vals;
+        vals[0] = bigint.bi_zero();
+        vals[1] = bigint.bi_one();
+        vals[2] = bigint.bi_neg_one();
+        vals[3] = hlo ? vlo : bigint.bi_from_i64(-2);
+        vals[4] = hhi ? vhi : bigint.bi_from_i64(2);
+        bool ovf = false;
+        vals[5] = hlo ? bigint.bi_add(vlo, bigint.bi_one(), ovf) : bigint.bi_from_i64(3);
+
+        u32 cnt = 0;
+        for (u32 k = 0; k < 6; k++)
+        invariant k <= 6
+        invariant cnt <= 6
+        decreases 6 - k
+        {
+            const bigint.BigInt c = vals[usize(k)];
+            if (hlo && bigint.bi_cmp(c, vlo) < 0) { continue; }
+            if (hhi && bigint.bi_cmp(c, vhi) > 0) { continue; }
+            u64 clo = 0;
+            u64 chi = 0;
+            if (!bigint.bi_to_i128(c, clo, chi)) { continue; }
+            bool dup = false;
+            for (u32 j = 0; j < cnt; j++)
+            invariant j <= cnt
+            decreases cnt - j
+            {
+                const usize slot = usize(vi) * 6 + usize(j);
+                if (cand_lo[slot] == clo && cand_hi[slot] == chi) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && cnt < 6) {
+                const usize slot = usize(vi) * 6 + usize(cnt);
+                cand_lo[slot] = clo;
+                cand_hi[slot] = chi;
+                cnt += 1;
+            }
+        }
+        if (cnt == 0) {
+            return false;
+        }
+        cand_cnt[usize(vi)] = cnt;
+    }
+
+    u32[6] idx;
+    u32 budget = fuel.remaining < 2048 ? u32(fuel.remaining) : 2048;
+    while (budget > 0 && fuel.remaining > 0)
+    decreases budget
+    {
+        budget -= 1;
+        fuel.remaining -= 1;
+        if (fuel.used < 0xFFFF_FFFF_FFFF_FFFF) {
+            fuel.used += 1;
+        }
+        for (u32 vi = 0; vi < n; vi++)
+        invariant vi <= n
+        decreases n - vi
+        {
+            u32 cidx = idx[usize(vi)];
+            if (cidx >= 6) {
+                cidx = 0;
+            }
+            const usize slot = usize(vi) * 6 + usize(cidx);
+            if (slot < 36) {
+                env_lo[usize(vi)] = cand_lo[slot];
+                env_hi[usize(vi)] = cand_hi[slot];
+            }
+        }
+        if (check_int_model(query, qv, env_lo, env_hi, node_ok, node_is_bool, node_bval, node_ilo, node_ihi)
+            == EVAL_COUNTEREXAMPLE) {
+            return true;
+        }
+        // Advance odometer
+        u32 pos = n;
+        bool advanced = false;
+        while (pos > 0)
+        invariant pos <= n
+        decreases pos
+        {
+            pos -= 1;
+            const u32 cur_idx = idx[usize(pos)];
+            if (cur_idx < 6 && cur_idx + 1 < cand_cnt[usize(pos)]) {
+                idx[usize(pos)] = cur_idx + 1;
+                advanced = true;
+                break;
+            }
+            idx[usize(pos)] = 0;
+        }
+        if (!advanced) {
+            break;
+        }
+    }
+    return false;
+}
+
+// =========================================================================
+// Exact Bounded-Int -> QF_BV Bit-Blasting Bridge (for bitwise & bounded NIA!)
+// =========================================================================
+
+/// Build constant `w`-bit BV span from a `BigInt` (`lo, hi` two's-complement bits).
+bv_solver.BvSpan make_const_bv(
+    u32[] bit_pool,
+    out u32 bit_used,
+    u32 w,
+    const bigint.BigInt v,
+    out bool oom
+)
+requires w >= 1 && w <= 128
+requires bit_pool.len <= 4_194_304
+requires usize(bit_used) <= bit_pool.len
+ensures usize(bit_used) <= bit_pool.len
+modifies bit_pool, bit_used, oom
+{
+    const bv_solver.BvSpan sp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
+    if (oom) {
+        return sp;
+    }
+    u64 lo = 0;
+    u64 hi = 0;
+    if (!bigint.bi_to_i128(v, lo, hi)) {
+        // Unsigned 128-bit fallback for values in [2^127, 2^128 - 1]
+        if (!v.neg && v.len <= 4) {
+            const u64 l0 = v.len > 0 ? u64(v.limbs[0]) : 0;
+            const u64 l1 = v.len > 1 ? u64(v.limbs[1]) : 0;
+            const u64 l2 = v.len > 2 ? u64(v.limbs[2]) : 0;
+            const u64 l3 = v.len > 3 ? u64(v.limbs[3]) : 0;
+            lo = l0 | (l1 << 32);
+            hi = l2 | (l3 << 32);
+        } else {
+            oom = true;
+            return sp;
+        }
+    }
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        u64 bit = 0;
+        if (i < 64) {
+            bit = (lo >> u64(i)) & 1;
+        } else {
+            bit = (hi >> u64(i - 64)) & 1;
+        }
+        bv_solver.set_bv_bit(bit_pool, sp, i, bit != 0 ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE);
+    }
+    return sp;
+}
+
+/// Propagate exact `BigInt` interval bounds across every DAG node to pick a provably
+/// wrap-free BV width `out_w <= 64` (or `<= 128` for pure bitwise/add/sub) and sign mode.
+bool compute_safe_bv_width(
+    const u8[] query,
+    const wire.QueryView qv,
+    const lia_simplex.LpVar[] lp_vars,
+    bigint.BigInt[] n_lo,
+    bigint.BigInt[] n_hi,
+    out u32 out_w,
+    out bool out_signed
+)
+modifies n_lo, n_hi, out_w, out_signed
+{
+    out_w = 0;
+    out_signed = false;
+    if (qv.var_count > 64 || qv.node_count > 512 || usize(qv.var_count) > lp_vars.len
+        || usize(qv.node_count) > n_lo.len || n_lo.len != n_hi.len) {
+        return false;
+    }
+
+    bigint.BigInt g_min = bigint.bi_zero();
+    bigint.BigInt g_max = bigint.bi_zero();
+    bool has_any = false;
+    bool ovf = false;
+
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        if (!lp_vars[usize(vi)].has_lo || !lp_vars[usize(vi)].has_hi) {
+            return false;
+        }
+        if (bigint.bi_cmp(lp_vars[usize(vi)].lo, lp_vars[usize(vi)].hi) > 0) {
+            return false;
+        }
+        if (!has_any || bigint.bi_cmp(lp_vars[usize(vi)].lo, g_min) < 0) {
+            g_min = lp_vars[usize(vi)].lo;
+        }
+        if (!has_any || bigint.bi_cmp(lp_vars[usize(vi)].hi, g_max) > 0) {
+            g_max = lp_vars[usize(vi)].hi;
+        }
+        has_any = true;
+    }
+
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    decreases qv.node_count - ni
+    {
+        n_lo[usize(ni)] = bigint.bi_zero();
+        n_hi[usize(ni)] = bigint.bi_zero();
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const wire.SortRec sr = wire.get_sort(query, qv, nr.sort_id);
+        if (sr.kind == status.SORT_BOOL) {
+            continue;
+        }
+        if (sr.kind != status.SORT_INT || nr.arg_begin > status.MAX_ARGS) {
+            return false;
+        }
+        const u16 op = nr.opcode;
+        bigint.BigInt lo = bigint.bi_zero();
+        bigint.BigInt hi = bigint.bi_zero();
+        if (op == status.OP_INT_CONST) {
+            u64 clo = 0;
+            u64 chi = 0;
+            wire.get_lit_u128(query, qv, nr.payload0, clo, chi);
+            lo = bigint.bi_from_i128(clo, chi);
+            hi = lo;
+        } else if (op == status.OP_VAR) {
+            if (nr.payload0 >= qv.var_count) { return false; }
+            lo = lp_vars[usize(nr.payload0)].lo;
+            hi = lp_vars[usize(nr.payload0)].hi;
+        } else if (op == status.OP_INT_NEG && nr.arg_count == 1) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            if (c0 >= ni) { return false; }
+            lo = bigint.bi_neg(n_hi[usize(c0)]);
+            hi = bigint.bi_neg(n_lo[usize(c0)]);
+        } else if (op == status.OP_ITE && nr.arg_count == 3) {
+            const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+            const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+            if (ct >= ni || ce >= ni) { return false; }
+            lo = bigint.bi_cmp(n_lo[usize(ct)], n_lo[usize(ce)]) <= 0 ? n_lo[usize(ct)] : n_lo[usize(ce)];
+            hi = bigint.bi_cmp(n_hi[usize(ct)], n_hi[usize(ce)]) >= 0 ? n_hi[usize(ct)] : n_hi[usize(ce)];
+        } else if (nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) { return false; }
+            const bigint.BigInt la = n_lo[usize(c0)];
+            const bigint.BigInt ha = n_hi[usize(c0)];
+            const bigint.BigInt lb = n_lo[usize(c1)];
+            const bigint.BigInt hb = n_hi[usize(c1)];
+            if (op == status.OP_INT_ADD) {
+                lo = bigint.bi_add(la, lb, ovf);
+                hi = bigint.bi_add(ha, hb, ovf);
+            } else if (op == status.OP_INT_SUB) {
+                lo = bigint.bi_sub(la, hb, ovf);
+                hi = bigint.bi_sub(ha, lb, ovf);
+            } else if (op == status.OP_INT_MUL) {
+                const bigint.BigInt p0 = bigint.bi_mul(la, lb, ovf);
+                const bigint.BigInt p1 = bigint.bi_mul(la, hb, ovf);
+                const bigint.BigInt p2 = bigint.bi_mul(ha, lb, ovf);
+                const bigint.BigInt p3 = bigint.bi_mul(ha, hb, ovf);
+                lo = p0;
+                hi = p0;
+                if (bigint.bi_cmp(p1, lo) < 0) { lo = p1; }
+                if (bigint.bi_cmp(p2, lo) < 0) { lo = p2; }
+                if (bigint.bi_cmp(p3, lo) < 0) { lo = p3; }
+                if (bigint.bi_cmp(p1, hi) > 0) { hi = p1; }
+                if (bigint.bi_cmp(p2, hi) > 0) { hi = p2; }
+                if (bigint.bi_cmp(p3, hi) > 0) { hi = p3; }
+            } else if (op == status.OP_INT_BIT_AND) {
+                if (bigint.bi_is_neg(la) || bigint.bi_is_neg(lb)) { return false; }
+                lo = bigint.bi_zero();
+                hi = bigint.bi_cmp(ha, hb) <= 0 ? ha : hb;
+            } else if (op == status.OP_INT_BIT_OR || op == status.OP_INT_BIT_XOR) {
+                if (bigint.bi_is_neg(la) || bigint.bi_is_neg(lb)) { return false; }
+                const bigint.BigInt m = bigint.bi_cmp(ha, hb) >= 0 ? ha : hb;
+                const u32 bl = bigint.bi_bit_length(m);
+                if (bl > 126) { return false; }
+                lo = bigint.bi_zero();
+                if (bl == 0) {
+                    hi = bigint.bi_zero();
+                } else if (bl < 64) {
+                    hi = bigint.bi_from_u64((u64(1) << u64(bl)) - 1);
+                } else if (bl == 64) {
+                    hi = bigint.bi_from_u64(0xFFFF_FFFF_FFFF_FFFF);
+                } else {
+                    hi = bigint.bi_from_u128(0xFFFF_FFFF_FFFF_FFFF, (u64(1) << u64(bl - 64)) - 1);
+                }
+            } else if (op == status.OP_INT_SHR) {
+                if (bigint.bi_is_neg(la) || bigint.bi_is_neg(lb)) { return false; }
+                if (bigint.bi_cmp(hb, bigint.bi_from_i64(126)) > 0) { return false; }
+                lo = bigint.bi_zero();
+                hi = ha;
+            } else if (op == status.OP_INT_SHL) {
+                if (bigint.bi_is_neg(la) || bigint.bi_is_neg(lb)) { return false; }
+                if (bigint.bi_cmp(hb, bigint.bi_from_i64(63)) > 0) { return false; }
+                u64 sh_lo = 0;
+                u64 sh_hi = 0;
+                if (!bigint.bi_to_i128(hb, sh_lo, sh_hi) || sh_hi != 0 || sh_lo > 63) { return false; }
+                const bigint.BigInt scale = bigint.bi_from_u64(u64(1) << sh_lo);
+                lo = bigint.bi_zero();
+                hi = bigint.bi_mul(ha, scale, ovf);
+            } else if (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_MOD_TRUNC) {
+                // Only bridge when divisor is strictly nonzero on the entire box!
+                if (bigint.bi_cmp(lb, bigint.bi_one()) < 0 && bigint.bi_cmp(hb, bigint.bi_neg_one()) > 0) {
+                    return false;
+                }
+                const bigint.BigInt am0 = bigint.bi_abs(la);
+                const bigint.BigInt am1 = bigint.bi_abs(ha);
+                const bigint.BigInt amax = bigint.bi_cmp(am0, am1) >= 0 ? am0 : am1;
+                if (!bigint.bi_is_neg(la) && bigint.bi_cmp(lb, bigint.bi_one()) >= 0) {
+                    lo = bigint.bi_zero();
+                    hi = ha;
+                } else {
+                    lo = bigint.bi_neg(amax);
+                    hi = amax;
+                }
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if (ovf) {
+            return false;
+        }
+        n_lo[usize(ni)] = lo;
+        n_hi[usize(ni)] = hi;
+        if (!has_any || bigint.bi_cmp(lo, g_min) < 0) { g_min = lo; }
+        if (!has_any || bigint.bi_cmp(hi, g_max) > 0) { g_max = hi; }
+        has_any = true;
+    }
+
+    if (!bigint.bi_is_neg(g_min)) {
+        const u32 bl = bigint.bi_bit_length(g_max);
+        if (bl > 128) {
+            return false;
+        }
+        out_signed = false;
+        out_w = bl == 0 ? 1 : bl;
+        return true;
+    }
+    // Signed mode: need `max(|g_min| - 1, g_max) < 2^(w - 1)`
+    const bigint.BigInt abs_min_m1 = bigint.bi_sub(bigint.bi_abs(g_min), bigint.bi_one(), ovf);
+    if (ovf) {
+        return false;
+    }
+    const u32 bmin = bigint.bi_bit_length(abs_min_m1);
+    const u32 bmax = bigint.bi_bit_length(g_max);
+    u32 mx = bmin;
+    if (bmax > mx) {
+        mx = bmax;
+    }
+    if (mx >= 128) {
+        return false;
+    }
+    const u32 need = mx + 1;
+    out_signed = true;
+    out_w = need;
+    return true;
+}
+
+/// Inner worker for exact Bounded-Int -> QF_BV bit-blasting + CDCL SAT + RUP proof.
+u32 solve_int_via_bv_inner(
+    const u8[] query,
+    const wire.QueryView qv,
+    const lia_simplex.LpVar[] lp_vars,
+    u32 w,
+    bool use_signed,
+    bv_solver.BvSpan[] var_spans,
+    bv_solver.BvSpan[] node_spans,
+    u32[] node_bool_lit,
+    u32[] bit_pool,
+    bv_aig.AigNode[] aig_nodes,
+    u32[] hash_tab,
+    u8[] live,
+    u32[] node_sat_var,
+    u32[] roots,
+    u32[] cl_off,
+    u32[] cl_len,
+    u32[] cnf_lits,
+    u8[] model_assign,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires w >= 1 && w <= 128
+requires reply.len >= 64
+modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, live, node_sat_var, roots, cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+{
+    if (qv.var_count > 64 || qv.node_count > 512 || qv.premise_count > 512
+        || usize(qv.var_count) > lp_vars.len || usize(qv.var_count) > var_spans.len
+        || usize(qv.node_count) > node_spans.len || node_spans.len != node_bool_lit.len
+        || bit_pool.len > 4_194_304 || aig_nodes.len < 16 || aig_nodes.len > 131_072
+        || live.len != aig_nodes.len || node_sat_var.len != aig_nodes.len
+        || hash_tab.len != 262_144 || roots.len < 1024 || roots.len > 65_536
+        || cl_off.len != cl_len.len || cl_off.len > 1_048_576
+        || cnf_lits.len > 4_194_304 || model_assign.len < 131_072) {
+        return status.VERDICT_UNKNOWN;
+    }
+
+    const u32 ht_mask = 262_143;
+    for (usize i = 0; i < 262_144; i++)
+    invariant i <= 262_144
+    decreases 262_144 - i
+    {
+        hash_tab[i] = bv_aig.AIG_EMPTY_SLOT;
+    }
+    aig_nodes[0].lhs = bv_aig.AIG_EMPTY_SLOT;
+    aig_nodes[0].rhs = bv_aig.AIG_EMPTY_SLOT;
+    bv_aig.AigState aig_st = { .node_count = 1, .overflow = false };
+    u32 bit_used = 0;
+    u32 root_count = 0;
+    bool oom = false;
+
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    invariant usize(bit_used) <= bit_pool.len
+    invariant usize(aig_st.node_count) <= aig_nodes.len
+    invariant usize(root_count) <= roots.len
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        const u32 vw = sr.kind == status.SORT_BOOL ? 1 : w;
+        const bv_solver.BvSpan sp = bv_solver.alloc_bv(bit_pool, bit_used, vw, oom);
+        if (oom) { return status.VERDICT_UNKNOWN; }
+        for (u32 b = 0; b < vw; b++)
+        invariant b <= vw
+        invariant usize(aig_st.node_count) <= aig_nodes.len
+        decreases vw - b
+        {
+            bv_solver.set_bv_bit(bit_pool, sp, b, bv_aig.aig_new_input(aig_nodes, aig_st));
+        }
+        var_spans[usize(vi)] = sp;
+        if (sr.kind == status.SORT_INT) {
+            const bv_solver.BvSpan lo_sp = make_const_bv(bit_pool, bit_used, w, lp_vars[usize(vi)].lo, oom);
+            const bv_solver.BvSpan hi_sp = make_const_bv(bit_pool, bit_used, w, lp_vars[usize(vi)].hi, oom);
+            if (oom || usize(root_count) + 2 > roots.len) { return status.VERDICT_UNKNOWN; }
+            const u32 ge_lo = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, sp, lo_sp, use_signed) ^ 1;
+            const u32 le_hi = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, hi_sp, sp, use_signed) ^ 1;
+            const u32 rb = root_count;
+            roots[usize(rb)] = ge_lo;
+            roots[usize(rb) + 1] = le_hi;
+            root_count = rb + 2;
+        }
+        if (aig_st.overflow) { return status.VERDICT_UNKNOWN; }
+    }
+
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    invariant usize(bit_used) <= bit_pool.len
+    invariant usize(aig_st.node_count) <= aig_nodes.len
+    invariant usize(root_count) <= roots.len
+    decreases qv.node_count - ni
+    {
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const wire.SortRec sr = wire.get_sort(query, qv, nr.sort_id);
+        const u16 op = nr.opcode;
+        if (nr.arg_begin > status.MAX_ARGS) { return status.VERDICT_UNKNOWN; }
+
+        if (op == status.OP_BOOL_CONST) {
+            node_bool_lit[usize(ni)] = nr.payload0 != 0 ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE;
+        } else if (op == status.OP_INT_CONST) {
+            u64 clo = 0;
+            u64 chi = 0;
+            wire.get_lit_u128(query, qv, nr.payload0, clo, chi);
+            node_spans[usize(ni)] = make_const_bv(bit_pool, bit_used, w, bigint.bi_from_i128(clo, chi), oom);
+        } else if (op == status.OP_VAR) {
+            if (nr.payload0 >= qv.var_count) { return status.VERDICT_UNKNOWN; }
+            if (sr.kind == status.SORT_BOOL) {
+                node_bool_lit[usize(ni)] = bv_solver.bv_bit(bit_pool, var_spans[usize(nr.payload0)], 0);
+            } else {
+                node_spans[usize(ni)] = var_spans[usize(nr.payload0)];
+            }
+        } else if (op == status.OP_NOT && nr.arg_count == 1) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            if (c0 >= ni) { return status.VERDICT_UNKNOWN; }
+            node_bool_lit[usize(ni)] = node_bool_lit[usize(c0)] ^ 1;
+        } else if (op == status.OP_INT_NEG && nr.arg_count == 1) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            if (c0 >= ni) { return status.VERDICT_UNKNOWN; }
+            const bv_solver.BvSpan dst = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
+            if (oom) { return status.VERDICT_UNKNOWN; }
+            bv_solver.bv_neg_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], dst);
+            node_spans[usize(ni)] = dst;
+        } else if (op == status.OP_ITE && nr.arg_count == 3) {
+            const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+            const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+            if (cc >= ni || ct >= ni || ce >= ni) { return status.VERDICT_UNKNOWN; }
+            const u32 cond = node_bool_lit[usize(cc)];
+            if (sr.kind == status.SORT_BOOL) {
+                node_bool_lit[usize(ni)] = bv_aig.aig_ite(aig_nodes, hash_tab, ht_mask, aig_st, cond, node_bool_lit[usize(ct)], node_bool_lit[usize(ce)]);
+            } else {
+                const bv_solver.BvSpan dst = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
+                if (oom) { return status.VERDICT_UNKNOWN; }
+                for (u32 b = 0; b < w; b++)
+                invariant b <= w
+                invariant usize(aig_st.node_count) <= aig_nodes.len
+                decreases w - b
+                {
+                    const u32 bl = bv_aig.aig_ite(
+                        aig_nodes, hash_tab, ht_mask, aig_st, cond,
+                        bv_solver.bv_bit(bit_pool, node_spans[usize(ct)], b),
+                        bv_solver.bv_bit(bit_pool, node_spans[usize(ce)], b)
+                    );
+                    bv_solver.set_bv_bit(bit_pool, dst, b, bl);
+                }
+                node_spans[usize(ni)] = dst;
+            }
+        } else if (nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) { return status.VERDICT_UNKNOWN; }
+            if (op == status.OP_AND) {
+                node_bool_lit[usize(ni)] = bv_aig.aig_and(aig_nodes, hash_tab, ht_mask, aig_st, node_bool_lit[usize(c0)], node_bool_lit[usize(c1)]);
+            } else if (op == status.OP_OR) {
+                node_bool_lit[usize(ni)] = bv_aig.aig_or(aig_nodes, hash_tab, ht_mask, aig_st, node_bool_lit[usize(c0)], node_bool_lit[usize(c1)]);
+            } else if (op == status.OP_XOR) {
+                node_bool_lit[usize(ni)] = bv_aig.aig_xor(aig_nodes, hash_tab, ht_mask, aig_st, node_bool_lit[usize(c0)], node_bool_lit[usize(c1)]);
+            } else if (op == status.OP_IMPLIES) {
+                node_bool_lit[usize(ni)] = bv_aig.aig_or(aig_nodes, hash_tab, ht_mask, aig_st, node_bool_lit[usize(c0)] ^ 1, node_bool_lit[usize(c1)]);
+            } else if (op == status.OP_EQ || op == status.OP_NE) {
+                const wire.NodeRec r0 = wire.get_node(query, qv, c0);
+                const wire.SortRec s0 = wire.get_sort(query, qv, r0.sort_id);
+                const u32 eq = s0.kind == status.SORT_BOOL
+                    ? bv_aig.aig_iff(aig_nodes, hash_tab, ht_mask, aig_st, node_bool_lit[usize(c0)], node_bool_lit[usize(c1)])
+                    : bv_solver.bv_eq_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], node_spans[usize(c1)]);
+                node_bool_lit[usize(ni)] = op == status.OP_EQ ? eq : (eq ^ 1);
+            } else if (op == status.OP_INT_LT) {
+                node_bool_lit[usize(ni)] = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], node_spans[usize(c1)], use_signed);
+            } else if (op == status.OP_INT_LE) {
+                node_bool_lit[usize(ni)] = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c1)], node_spans[usize(c0)], use_signed) ^ 1;
+            } else if (op == status.OP_INT_GT) {
+                node_bool_lit[usize(ni)] = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c1)], node_spans[usize(c0)], use_signed);
+            } else if (op == status.OP_INT_GE) {
+                node_bool_lit[usize(ni)] = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], node_spans[usize(c1)], use_signed) ^ 1;
+            } else {
+                const bv_solver.BvSpan dst = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
+                if (oom) { return status.VERDICT_UNKNOWN; }
+                const bv_solver.BvSpan a = node_spans[usize(c0)];
+                const bv_solver.BvSpan b = node_spans[usize(c1)];
+                if (op == status.OP_INT_ADD || op == status.OP_INT_SUB) {
+                    u32 co = bv_aig.AIG_FALSE;
+                    u32 cm = bv_aig.AIG_FALSE;
+                    const bool is_sub = op == status.OP_INT_SUB;
+                    bv_solver.bv_add_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, is_sub, is_sub ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE, dst, co, cm);
+                } else if (op == status.OP_INT_MUL) {
+                    bv_solver.bv_mul_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, dst);
+                } else if (op == status.OP_INT_BIT_AND || op == status.OP_INT_BIT_OR || op == status.OP_INT_BIT_XOR) {
+                    for (u32 i = 0; i < w; i++)
+                    invariant i <= w
+                    invariant usize(aig_st.node_count) <= aig_nodes.len
+                    decreases w - i
+                    {
+                        const u32 ba = bv_solver.bv_bit(bit_pool, a, i);
+                        const u32 bb = bv_solver.bv_bit(bit_pool, b, i);
+                        u32 bl = bv_aig.AIG_FALSE;
+                        if (op == status.OP_INT_BIT_AND) { bl = bv_aig.aig_and(aig_nodes, hash_tab, ht_mask, aig_st, ba, bb); }
+                        else if (op == status.OP_INT_BIT_OR) { bl = bv_aig.aig_or(aig_nodes, hash_tab, ht_mask, aig_st, ba, bb); }
+                        else { bl = bv_aig.aig_xor(aig_nodes, hash_tab, ht_mask, aig_st, ba, bb); }
+                        bv_solver.set_bv_bit(bit_pool, dst, i, bl);
+                    }
+                } else if (op == status.OP_INT_SHL) {
+                    bv_solver.bv_shift_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, 0, dst);
+                } else if (op == status.OP_INT_SHR) {
+                    bv_solver.bv_shift_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, 1, dst);
+                } else if (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_MOD_TRUNC) {
+                    const bv_solver.BvSpan qsp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
+                    const bv_solver.BvSpan rsp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
+                    if (oom) { return status.VERDICT_UNKNOWN; }
+                    if (use_signed) {
+                        bv_solver.bv_sdiv_srem_pair(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp);
+                    } else {
+                        bv_solver.bv_udiv_urem_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp);
+                    }
+                    node_spans[usize(ni)] = (op == status.OP_INT_DIV_TRUNC) ? qsp : rsp;
+                    if (oom || aig_st.overflow) { return status.VERDICT_UNKNOWN; }
+                    continue;
+                } else {
+                    return status.VERDICT_UNKNOWN;
+                }
+                node_spans[usize(ni)] = dst;
+            }
+        } else {
+            return status.VERDICT_UNKNOWN;
+        }
+        if (oom || aig_st.overflow) { return status.VERDICT_UNKNOWN; }
+    }
+
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    invariant usize(root_count) <= roots.len
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = wire.get_premise(query, qv, pi);
+        if (pn >= qv.node_count || usize(root_count) >= roots.len) { return status.VERDICT_UNKNOWN; }
+        roots[usize(root_count)] = node_bool_lit[usize(pn)];
+        root_count += 1;
+    }
+    if (qv.goal_node >= qv.node_count || usize(root_count) >= roots.len) { return status.VERDICT_UNKNOWN; }
+    roots[usize(root_count)] = node_bool_lit[usize(qv.goal_node)] ^ 1;
+    root_count += 1;
+
+    u32 sat_nv = 0;
+    u32 sat_nc = 0;
+    u32 sat_nl = 0;
+    if (!bv_aig.aig_lower_to_cnf(aig_nodes, aig_st.node_count, roots, root_count, live, node_sat_var, cl_off, cl_len, cnf_lits, sat_nv, sat_nc, sat_nl)) {
+        return status.VERDICT_UNKNOWN;
+    }
+    if (usize(sat_nv) > model_assign.len) {
+        return status.VERDICT_UNKNOWN;
+    }
+
+    wire.ReplyWriter rw = { .pos = 64, .cap = reply.len, .overflow = false };
+    const sat_cdcl.SolveStats st = sat_cdcl.cdcl_solve(
+        sat_nv, cl_off, cl_len, sat_nc, cnf_lits, sat_nl,
+        model_assign, reply, rw, qv.vc_hash, fuel
+    );
+    if (st.verdict == sat_cdcl.SAT_RESULT_UNSAT) {
+        if (rw.overflow || rw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 262_144);
+            return status.VERDICT_UNKNOWN;
+        }
+        const u32 total = u32(rw.pos);
+        const u32 plen = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(reply, total, status.VERDICT_UNSAT, status.REASON_NONE, fuel.used, 0, 0, 64, plen, 0, total);
+        return status.VERDICT_UNSAT;
+    }
+    if (st.verdict == sat_cdcl.SAT_RESULT_SAT) {
+        u64[64] env_lo;
+        u64[64] env_hi;
+        for (u32 vi = 0; vi < qv.var_count; vi++)
+        invariant vi <= qv.var_count
+        decreases qv.var_count - vi
+        {
+            const wire.VarRec vr = wire.get_var(query, qv, vi);
+            const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+            const bv_solver.BvSpan sp = var_spans[usize(vi)];
+            u64 lo = 0;
+            u64 hi = 0;
+            const u32 vw = sr.kind == status.SORT_BOOL ? 1 : w;
+            for (u32 b = 0; b < vw; b++)
+            invariant b <= vw
+            decreases vw - b
+            {
+                const u32 alit = bv_solver.bv_bit(bit_pool, sp, b);
+                const u32 nid = alit >> 1;
+                bool is_one = false;
+                if (usize(nid) < node_sat_var.len) {
+                    const u32 sv = node_sat_var[usize(nid)];
+                    if (sv != bv_aig.AIG_EMPTY_SLOT && usize(sv) < model_assign.len) {
+                        if (model_assign[usize(sv)] == sat_cdcl.ASSIGN_TRUE) {
+                            is_one = true;
+                        }
+                    }
+                }
+                if (is_one) {
+                    if (b < 64) { lo = lo | (u64(1) << u64(b)); }
+                    else { hi = hi | (u64(1) << u64(b - 64)); }
+                }
+            }
+            // Sign-extend to 128 bits when `use_signed` and MSB of `w`-bit value is set!
+            if (sr.kind == status.SORT_INT && use_signed && w < 128) {
+                bool msb = false;
+                if (w - 1 < 64) {
+                    msb = ((lo >> u64(w - 1)) & 1) != 0;
+                } else {
+                    msb = ((hi >> u64(w - 65)) & 1) != 0;
+                }
+                if (msb) {
+                    if (w < 64) {
+                        wrapping {
+                            lo = lo | (0xFFFF_FFFF_FFFF_FFFF << u64(w));
+                        }
+                        hi = 0xFFFF_FFFF_FFFF_FFFF;
+                    } else if (w == 64) {
+                        hi = 0xFFFF_FFFF_FFFF_FFFF;
+                    } else {
+                        wrapping {
+                            hi = hi | (0xFFFF_FFFF_FFFF_FFFF << u64(w - 64));
+                        }
+                    }
+                }
+            }
+            env_lo[usize(vi)] = lo;
+            env_hi[usize(vi)] = hi;
+        }
+        wire.ReplyWriter mw = { .pos = 64, .cap = reply.len, .overflow = false };
+        if (write_int_model(query, qv, env_lo, env_hi, reply, mw) && mw.pos <= 0xFFFF_FFFF) {
+            const u32 total = u32(mw.pos);
+            const u32 mlen = total >= 64 ? total - 64 : 0;
+            wire.write_reply_header(reply, total, status.VERDICT_SAT, status.REASON_NONE, fuel.used, 64, mlen, 0, 0, 0, total);
+            return status.VERDICT_SAT;
+        }
+    }
+    return status.VERDICT_UNKNOWN;
+}
+
+/// Public wrapper: attempts exact wrap-free Bounded-Int -> QF_BV bit-blasting!
+/// Returns `VERDICT_UNSAT` (with RUP proof written to `reply`), `VERDICT_SAT` (with Int model written),
+/// or `VERDICT_UNKNOWN` (leaving `reply` untouched if not applicable).
+pub u32 try_solve_int_via_bv(
+    const u8[] query,
+    const wire.QueryView qv,
+    const lia_simplex.LpVar[] lp_vars,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies reply, fuel
+{
+    if (qv.var_count > 64 || qv.node_count == 0 || qv.node_count > 512 || qv.premise_count > 512) {
+        return status.VERDICT_UNKNOWN;
+    }
+    const usize n_cap = usize(qv.node_count);
+    bigint.BigInt[n_cap] n_lo else { return status.VERDICT_UNKNOWN; };
+    bigint.BigInt[n_cap] n_hi else { return status.VERDICT_UNKNOWN; };
+    u32 safe_w = 0;
+    bool use_signed = false;
+    if (!compute_safe_bv_width(query, qv, lp_vars, n_lo, n_hi, safe_w, use_signed)) {
+        return status.VERDICT_UNKNOWN;
+    }
+    if (safe_w == 0 || safe_w > 128) {
+        return status.VERDICT_UNKNOWN;
+    }
+
+    const usize v_cap = qv.var_count > 0 ? usize(qv.var_count) : 1;
+    const usize r_cap = usize(qv.premise_count) + 1024;
+    const usize aig_cap = 131_072;
+    const usize bit_cap = 262_144;
+    const usize ht_cap = 262_144;
+    const usize cl_cap = 262_144;
+    const usize lit_cap = 786_432;
+
+    bv_solver.BvSpan[v_cap] var_spans else { return status.VERDICT_UNKNOWN; };
+    bv_solver.BvSpan[n_cap] node_spans else { return status.VERDICT_UNKNOWN; };
+    u32[n_cap] node_bool_lit else { return status.VERDICT_UNKNOWN; };
+    u32[bit_cap] bit_pool else { return status.VERDICT_UNKNOWN; };
+    bv_aig.AigNode[aig_cap] aig_nodes else { return status.VERDICT_UNKNOWN; };
+    u32[ht_cap] hash_tab else { return status.VERDICT_UNKNOWN; };
+    u8[aig_cap] live else { return status.VERDICT_UNKNOWN; };
+    u32[aig_cap] node_sat_var else { return status.VERDICT_UNKNOWN; };
+    u32[r_cap] roots else { return status.VERDICT_UNKNOWN; };
+    u32[cl_cap] cl_off else { return status.VERDICT_UNKNOWN; };
+    u32[cl_cap] cl_len else { return status.VERDICT_UNKNOWN; };
+    u32[lit_cap] cnf_lits else { return status.VERDICT_UNKNOWN; };
+    u8[aig_cap] model_assign else { return status.VERDICT_UNKNOWN; };
+
+    return solve_int_via_bv_inner(
+        query, qv, lp_vars, safe_w, use_signed,
+        var_spans, node_spans, node_bool_lit, bit_pool,
+        aig_nodes, hash_tab, live, node_sat_var, roots,
+        cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+    );
+}

@@ -5,55 +5,57 @@ section: Concepts
 
 # LLVM Translation Validation
 
-Proving source code safe in `VerificationIR` is necessary, but not sufficient if an aggressive LLVM `-O2` optimization pass miscompiles the lowered IR. Rather than abandoning LLVM's world-class x86-64 and AArch64 optimization pipelines—or spending years writing an unoptimized custom backend—Rhenium validates the optimization step itself via **translation validation** (`--verify-translation`).
+Proving source code safe in `VerificationIR` is necessary, but not sufficient if an aggressive LLVM `-O2` optimization pass miscompiles the lowered IR. Rather than giving up LLVM's x86-64 and AArch64 code generation—or writing a separate unoptimized backend—Rhenium validates LLVM's `default<O2>` transformation directly via **translation validation** (`--verify-translation`).
 
 ## Refinement Semantics ($\text{src} \sqsubseteq \text{tgt}$)
 
-Let $P_{\text{pre}}$ denote the LLVM IR emitted directly from verified Rhenium before running LLVM's `default<O2>` pipeline, and let $P_{\text{post}}$ denote the optimized LLVM IR immediately after `default<O2>`.
+Let $P_{\text{pre}}$ be the LLVM IR emitted from verified Rhenium before running `LLVMRunPasses("default<O2>")`, and let $P_{\text{post}}$ be the optimized LLVM IR immediately afterward.
 
-Optimization is sound iff $P_{\text{post}}$ **refines** $P_{\text{pre}}$ on all inputs $x$ where $P_{\text{pre}}(x)$ is well-defined:
+Optimization is sound iff $P_{\text{post}}$ **refines** $P_{\text{pre}}$ on every input state $x$ where $P_{\text{pre}}(x)$ avoids immediate undefined behavior:
 
-$$P_{\text{pre}} \sqsubseteq P_{\text{post}} \;\iff\; \forall x.\; \Big(\text{Defined}(P_{\text{pre}}, x) \implies \text{Defined}(P_{\text{post}}, x) \;\land\; \text{Result}(P_{\text{post}}, x) = \text{Result}(P_{\text{pre}}, x)\Big)$$
+$$P_{\text{pre}} \sqsubseteq P_{\text{post}} \;\iff\; \forall x.\; \Big(\neg\text{UB}(P_{\text{pre}}, x) \implies \neg\text{UB}(P_{\text{post}}, x) \;\land\; \big(\text{Def}(P_{\text{pre}}, x) \implies \text{Def}(P_{\text{post}}, x) \land \text{Val}(P_{\text{post}}, x) = \text{Val}(P_{\text{pre}}, x)\big)\Big)$$
 
-Equivalently, optimization may refine undefined or `poison` outcomes into concrete values, but it must **never**:
+Under Alive2-compatible LLVM poison semantics, the optimizer may refine `poison` into a concrete value, but it must **never**:
 
-- Introduce new undefined behavior (`ub`), `poison`, or out-of-bounds memory accesses on inputs where $P_{\text{pre}}$ was defined,
-- Alter observable return values or side-effecting memory writes, or
-- Drop `ct_select` constant-time barriers or introduce secret-dependent control flow.
+- Introduce immediate UB (e.g., division by zero, out-of-bounds/misaligned memory access, overlapping `memcpy`, or violated parameter preconditions) where $P_{\text{pre}}$ had no UB,
+- Smear partial-byte `poison` across adjacent defined bytes (e.g., lowering a 4-byte `memcpy` into a wide `load i32` + `store i32` when one byte may be poison),
+- Return `poison` or a different concrete value when $P_{\text{pre}}$ returned a defined value,
+- Drop `ct_select` constant-time inline assembly barriers or alter exported globals or ABI calling conventions.
 
-## Two-Mode Translation Validator
+## Built-In Native `QF_BV` + `QF_AUFBV` Validator (Default)
 
-`rheniumc` supports two translation-validation backends via `--verify-translation`:
+`--verify-translation` (`--translation-validator=builtin`) runs completely in-process with **zero external solver dependencies**, powered directly by Rhenium's self-hosted SMT solver:
 
-### 1. Built-In Structural & Algebraic Validator (`--translation-validator=builtin`, default)
-
-Runs inside `rheniumc` in milliseconds with zero external dependencies:
-
-- Snapshots every function's LLVM IR immediately before and after `LLVMRunPasses("default<O2>")`.
-- Verifies signature, linkage, `noalias`/`readonly` contract preservation, and absence of newly introduced trap/abort calls under `--no-abort-alloc`.
-- Performs formal bitvector equivalence checks (via symbolic execution / SMT on straight-line and loop-free functions) and checks `ct_select` barrier preservation on `secret` functions.
-- Reports exact function coverage counts (`formal` vs. `structural`) and fails compilation immediately on any refinement violation.
-
-### 2. Formal SMT Validation via Alive2 (`--translation-validator=alive-tv`)
-
-For maximum backend assurance on critical codecs or cryptographic kernels, invoke Alive2's Z3-backed LLVM refinement checker directly from `rheniumc`:
+1. **Module & ABI integrity**: Verifies that every `define` header parses cleanly, preserves calling convention, variadic/address-space/ABI attributes (`zeroext`/`signext`/`inreg`/`sret`/`byval`), forbids strengthening parameter preconditions (`noundef`/`nonnull`/`dereferenceable`/`range`), verifies target return `range(iN lo, hi)` attributes, preserves exported global definitions (while permitting benign `GlobalOpt` `unnamed_addr`/`dso_local` annotations and dead-stripping of unused `external` declarations), preserves `nobuiltin` on fallible `@calloc`, and requires exact Rhenium constant-time `asm sideeffect "", "=r,0"` barriers.
+2. **Formal 1..128-bit `QF_BV` + `QF_AUFBV` symbolic refinement**:
+   - Models every SSA value as a `(value, defined)` pair with symbolic `arg_def_i` for non-`noundef` arguments and exact LLVM `nsw`/`nuw`/`exact`/shift/division/overflow/GEP `inbounds`/`nuw`/`nusw` poison semantics.
+   - Models byte-addressed memory using three symbolic arrays over the full 64-bit address space: `mem_val0` (bytes), `mem_def0` (per-byte definedness), and `mem_valid0` (allocation validity), plus symbolic non-null, aligned, mutually disjoint stack frame bases initialized with `def = false`.
+   - Enforces alignment, non-wrapping address ranges, exact power-of-2 element strides, and LLVM 22 equal-or-disjoint overlap UB semantics for `@llvm.memcpy`, while failing closed (`Unknown`) on unsupported features (`volatile`/`atomic` accesses, `i1` byte memory, dynamic `alloca`, `@llvm.lifetime.*` with stack allocas, or nondeterministic source `freeze` over poison).
+   - Verifies both return values and post-state memory agreement at a universally quantified valid probe address via the self-hosted `QF_AUFBV` solver.
+3. **Differential & structural tiers**: Loop-bearing or opaque-call functions that exceed acyclic symbolic encoding fall back to bounded concrete differential execution (checking immediate UB before return-value comparison) and structural/ABI verification unless `--require-formal-tv` is passed.
 
 ```bash
-# Require formal refinement validation on every function
+# Default in-process validation on release builds (zero external binaries)
+rheniumc -O2 -g --no-abort-alloc --verify-translation --emit-obj=mod.o mod.rhn
+
+# Fail compilation if any function cannot be formally verified in QF_BV / QF_AUFBV
+rheniumc -O2 --require-formal-tv --emit-obj=kernel.o kernel.rhn
+```
+
+## Optional External Alive2 Cross-Check (`--translation-validator=alive-tv`)
+
+For independent cross-checking against upstream Alive2 on critical kernels, you can opt into `--translation-validator=alive-tv`:
+
+```bash
 rheniumc -O2 --verify-translation --translation-validator=alive-tv --require-formal-tv \
   --emit-obj=chacha20.o examples/chacha20_poly1305.rhn
 ```
 
-When `--require-formal-tv` is set, `rheniumc` fails if any function cannot be formally checked (refusing to fall back to structural-only validation).
-
 ## Defense in Depth: Grammar Fuzzing + Cross-Arch Parity
 
-Translation validation pairs with Rhenium's multi-feature differential fuzzer (`tools/rhenium_fuzz.py`), which generates thousands of random proved programs exercising structs, unions, slices, `wrapping`, SIMD, `secret`, `consume`, and `defer`, and asserts four invariants simultaneously on every proved program:
+Translation validation pairs with Rhenium's multi-feature differential fuzzer (`tools/rhenium_fuzz.py`), which generates random proved programs across structs, unions, slices, `wrapping`, SIMD, `secret`, `consume`, and `defer`, and asserts:
 
 1. **Zero sanitizer traps**: compiles and runs under `-O0` with ASan + runtime UB trap assertions.
 2. **Optimization parity**: `-O0` output equals `-O2 --verify-translation` output bit-for-bit.
-3. **Cross-architecture parity**: x86-64 `-O2` output equals AArch64 `-O2` output bit-for-bit.
-4. **Kernel soundness**: `--strict-kernel` checks every generated `.rhcert` witness, and intentional mutant injections (off-by-one bounds, overflow, secret leaks) are rejected by `rheniumc`.
-
-> [!TIP]
-> Enable `--verify-translation` alongside `--no-abort-alloc` in release CI builds (`rheniumc -O2 -g --no-abort-alloc --verify-translation`). Both flags add negligible build time while continuously checking every optimized function in your codebase.
+3. **Cross-architecture parity**: x86-64 `-O2` output equals AArch64 `-O2` output bit-for-bit (validated under hardware / `qemu-aarch64-static`).
+4. **Mutant rejection**: intentional off-by-one, overflow, alias, and `secret` leak mutants are rejected at compile time.

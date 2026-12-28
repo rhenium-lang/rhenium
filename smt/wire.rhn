@@ -1,0 +1,816 @@
+//! RSMT v1 binary query decoder/validator and RSMR v1 reply/model/proof encoder.
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc`, zero `unsafe`).
+module smt.wire;
+
+import smt.status;
+
+/// Parsed and bounds-validated RSMT v1 query section directory.
+pub struct QueryView {
+    u32 total_bytes;
+    u32 flags;
+    u32 sort_count;
+    u32 var_count;
+    u32 uf_count;
+    u32 node_count;
+    u32 arg_pool_count;
+    u32 lit_pool_bytes;
+    u32 premise_count;
+    u32 goal_node;
+    u64 vc_hash;
+    // Validated byte offsets within `query[]` (all <= 16_777_216).
+    u32 sorts_off;
+    u32 vars_off;
+    u32 ufs_off;
+    u32 nodes_off;
+    u32 args_off;
+    u32 lits_off;
+    u32 premises_off;
+}
+
+/// Decoded sort record (12 bytes on wire).
+pub struct SortRec {
+    u16 kind;
+    u16 flags;
+    u32 param0;
+    u32 param1;
+}
+
+/// Decoded variable declaration record (16 bytes on wire).
+pub struct VarRec {
+    u32 sort_id;
+    u32 bit_width;
+    u32 flags;
+}
+
+pub struct UfRec {
+    u32 result_sort;
+    u32 param_begin;
+    u32 param_count;
+}
+
+/// Decoded DAG node record (24 bytes on wire).
+pub struct NodeRec {
+    u16 opcode;
+    u16 flags;
+    u32 sort_id;
+    u32 arg_begin;
+    u32 arg_count;
+    u32 payload0;
+    u32 payload1;
+}
+
+/// Output byte cursor for writing RSMR v1 replies without out-of-bounds traps.
+pub struct ReplyWriter {
+    usize pos;
+    usize cap;
+    bool overflow;
+    invariant pos <= cap;
+}
+
+pub u16 read_u16_le(const u8[] buf, usize off)
+requires off <= 0xFFFF_FFFF
+requires off + 2 <= buf.len
+{
+    const u16 b0 = u16(buf[off]);
+    const u16 b1 = u16(buf[off + 1]);
+    return b0 | (b1 << 8);
+}
+
+pub u32 read_u32_le(const u8[] buf, usize off)
+requires off <= 0xFFFF_FFFF
+requires off + 4 <= buf.len
+{
+    const u32 b0 = u32(buf[off]);
+    const u32 b1 = u32(buf[off + 1]);
+    const u32 b2 = u32(buf[off + 2]);
+    const u32 b3 = u32(buf[off + 3]);
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+pub u64 read_u64_le(const u8[] buf, usize off)
+requires off <= 0xFFFF_FFF0
+requires off + 8 <= buf.len
+{
+    const u64 lo = u64(read_u32_le(buf, off));
+    const u64 hi = u64(read_u32_le(buf, off + 4));
+    return lo | (hi << 32);
+}
+
+pub void write_u8(u8[] dst, out ReplyWriter w, u8 v)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.pos < w.cap) {
+        dst[w.pos] = v;
+        w.pos += 1;
+    } else {
+        w.overflow = true;
+    }
+}
+
+pub void write_u16_le(u8[] dst, out ReplyWriter w, u16 v)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    write_u8(dst, w, u8(v & 0xFF));
+    write_u8(dst, w, u8((v >> 8) & 0xFF));
+}
+
+pub void write_u32_le(u8[] dst, out ReplyWriter w, u32 v)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    write_u8(dst, w, u8(v & 0xFF));
+    write_u8(dst, w, u8((v >> 8) & 0xFF));
+    write_u8(dst, w, u8((v >> 16) & 0xFF));
+    write_u8(dst, w, u8((v >> 24) & 0xFF));
+}
+
+pub void write_u64_le(u8[] dst, out ReplyWriter w, u64 v)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    write_u32_le(dst, w, u32(v & 0xFFFF_FFFF));
+    write_u32_le(dst, w, u32((v >> 32) & 0xFFFF_FFFF));
+}
+
+pub void patch_u32_le(u8[] dst, usize off, u32 v)
+requires off <= 0xFFFF_FFFF
+requires off + 4 <= dst.len
+modifies dst
+{
+    dst[off] = u8(v & 0xFF);
+    dst[off + 1] = u8((v >> 8) & 0xFF);
+    dst[off + 2] = u8((v >> 16) & 0xFF);
+    dst[off + 3] = u8((v >> 24) & 0xFF);
+}
+
+pub void patch_u64_le(u8[] dst, usize off, u64 v)
+requires off <= 0xFFFF_FFF0
+requires off + 8 <= dst.len
+modifies dst
+{
+    patch_u32_le(dst, off, u32(v & 0xFFFF_FFFF));
+    patch_u32_le(dst, off + 4, u32((v >> 32) & 0xFFFF_FFFF));
+}
+
+/// Validate variable sort references in `query[]`.
+bool validate_vars(const u8[] query, u32 vars_off, u32 var_count, u32 sort_count)
+requires query.len >= 64
+requires query.len <= 16_777_216
+requires vars_off <= 16_777_216
+requires var_count <= status.MAX_VARS
+{
+    for (u32 vi = 0; vi < var_count; vi++)
+    invariant vi <= var_count
+    decreases var_count - vi
+    {
+        const usize voff = usize(vars_off) + usize(vi) * 16;
+        if (voff + 16 > query.len) {
+            return false;
+        }
+        const u32 sid = read_u32_le(query, voff);
+        if (sid >= sort_count) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Validate DAG nodes, sort IDs, argument slices, literal slices, and topological order.
+bool validate_nodes(
+    const u8[] query,
+    u32 nodes_off,
+    u32 args_off,
+    u32 node_count,
+    u32 sort_count,
+    u32 var_count,
+    u32 uf_count,
+    u32 arg_pool_count,
+    u32 lit_pool_bytes
+)
+requires query.len >= 64
+requires query.len <= 16_777_216
+requires nodes_off <= 16_777_216
+requires args_off <= 16_777_216
+requires node_count <= status.MAX_NODES
+requires arg_pool_count <= status.MAX_ARGS
+{
+    for (u32 ni = 0; ni < node_count; ni++)
+    invariant ni <= node_count
+    decreases node_count - ni
+    {
+        const usize noff = usize(nodes_off) + usize(ni) * 24;
+        if (noff + 24 > query.len) {
+            return false;
+        }
+        const u16 opcode = read_u16_le(query, noff);
+        const u32 sid = read_u32_le(query, noff + 4);
+        const u32 abeg = read_u32_le(query, noff + 8);
+        const u32 acnt = read_u32_le(query, noff + 12);
+        const u32 p0 = read_u32_le(query, noff + 16);
+        const u32 p1 = read_u32_le(query, noff + 20);
+
+        if (opcode == status.OP_INVALID || sid >= sort_count) {
+            return false;
+        }
+        if (abeg > arg_pool_count || acnt > arg_pool_count - abeg) {
+            return false;
+        }
+        if (opcode == status.OP_VAR && p0 >= var_count) {
+            return false;
+        }
+        if (opcode == status.OP_UF_APP && p0 >= uf_count) {
+            return false;
+        }
+        if (opcode == status.OP_FORALL_RANGE && (p0 >= var_count || acnt != 3)) {
+            return false;
+        }
+        if (opcode == status.OP_INT_CONST || opcode == status.OP_BV_CONST) {
+            if (p1 != 16 || p0 > lit_pool_bytes || lit_pool_bytes - p0 < 16) {
+                return false;
+            }
+        }
+        for (u32 ai = 0; ai < acnt; ai++)
+        invariant ai <= acnt
+        decreases acnt - ai
+        {
+            const usize aoff = usize(args_off) + usize(abeg + ai) * 4;
+            if (aoff + 4 > query.len) {
+                return false;
+            }
+            const u32 child = read_u32_le(query, aoff);
+            if (child >= ni) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Validate premise node references.
+bool validate_premises(const u8[] query, u32 premises_off, u32 premise_count, u32 node_count)
+requires query.len >= 64
+requires query.len <= 16_777_216
+requires premises_off <= 16_777_216
+requires premise_count <= status.MAX_PREMISES
+{
+    for (u32 pi = 0; pi < premise_count; pi++)
+    invariant pi <= premise_count
+    decreases premise_count - pi
+    {
+        const usize poff = usize(premises_off) + usize(pi) * 4;
+        if (poff + 4 > query.len) {
+            return false;
+        }
+        const u32 pnode = read_u32_le(query, poff);
+        if (pnode >= node_count) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Parse and structurally validate an RSMT v1 query packet (including strict
+/// topological DAG ordering `child < parent` and exact section bounds).
+/// Returns `status.TRANSPORT_OK` on success or a non-zero transport error code.
+pub u32 parse_and_validate_query(const u8[] query, out QueryView qv)
+modifies qv
+{
+    qv.total_bytes = 0;
+    qv.flags = 0;
+    qv.sort_count = 0;
+    qv.var_count = 0;
+    qv.uf_count = 0;
+    qv.node_count = 0;
+    qv.arg_pool_count = 0;
+    qv.lit_pool_bytes = 0;
+    qv.premise_count = 0;
+    qv.goal_node = 0;
+    qv.vc_hash = 0;
+    qv.sorts_off = 0;
+    qv.vars_off = 0;
+    qv.ufs_off = 0;
+    qv.nodes_off = 0;
+    qv.args_off = 0;
+    qv.lits_off = 0;
+    qv.premises_off = 0;
+
+    if (query.len < 64 || query.len > 16_777_216) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+
+    const u32 magic = read_u32_le(query, 0);
+    if (magic != status.WIRE_QUERY_MAGIC) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+    const u16 version = read_u16_le(query, 4);
+    if (version != status.WIRE_VERSION) {
+        return status.TRANSPORT_UNSUPPORTED_VERSION;
+    }
+    const u16 hdr_bytes = read_u16_le(query, 6);
+    if (hdr_bytes != status.WIRE_HEADER_BYTES) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+
+    const u32 total_bytes = read_u32_le(query, 8);
+    if (total_bytes < 64 || usize(total_bytes) > query.len) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+
+    const u32 flags = read_u32_le(query, 12);
+    const u32 sort_count = read_u32_le(query, 16);
+    const u32 var_count = read_u32_le(query, 20);
+    const u32 uf_count = read_u32_le(query, 24);
+    const u32 node_count = read_u32_le(query, 28);
+    const u32 arg_pool_count = read_u32_le(query, 32);
+    const u32 lit_pool_bytes = read_u32_le(query, 36);
+    const u32 premise_count = read_u32_le(query, 40);
+    const u32 goal_node = read_u32_le(query, 44);
+    const u64 vc_hash = read_u64_le(query, 48);
+
+    if (sort_count > status.MAX_SORTS || var_count > status.MAX_VARS
+        || uf_count > status.MAX_UFS || node_count == 0
+        || node_count > status.MAX_NODES || arg_pool_count > status.MAX_ARGS
+        || lit_pool_bytes > status.MAX_LIT_BYTES || premise_count > status.MAX_PREMISES) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+    if (goal_node >= node_count) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+
+    const u64 sorts_off = 64;
+    const u64 vars_off = sorts_off + u64(sort_count) * 12;
+    const u64 ufs_off = vars_off + u64(var_count) * 16;
+    const u64 nodes_off = ufs_off + u64(uf_count) * 12;
+    const u64 args_off = nodes_off + u64(node_count) * 24;
+    const u64 lits_off = args_off + u64(arg_pool_count) * 4;
+    const u64 lit_pad = (4 - (u64(lit_pool_bytes) & 3)) & 3;
+    const u64 premises_off = lits_off + u64(lit_pool_bytes) + lit_pad;
+    const u64 expected_total = premises_off + u64(premise_count) * 4;
+
+    if (expected_total != u64(total_bytes) || expected_total > 16_777_216) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+
+    const u32 vars_off32 = u32(vars_off);
+    const u32 nodes_off32 = u32(nodes_off);
+    const u32 args_off32 = u32(args_off);
+    const u32 premises_off32 = u32(premises_off);
+
+    if (!validate_vars(query, vars_off32, var_count, sort_count)) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+    if (!validate_nodes(
+            query,
+            nodes_off32,
+            args_off32,
+            node_count,
+            sort_count,
+            var_count,
+            uf_count,
+            arg_pool_count,
+            lit_pool_bytes
+        )) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+    if (!validate_premises(query, premises_off32, premise_count, node_count)) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+
+    qv.total_bytes = total_bytes;
+    qv.flags = flags;
+    qv.sort_count = sort_count;
+    qv.var_count = var_count;
+    qv.uf_count = uf_count;
+    qv.node_count = node_count;
+    qv.arg_pool_count = arg_pool_count;
+    qv.lit_pool_bytes = lit_pool_bytes;
+    qv.premise_count = premise_count;
+    qv.goal_node = goal_node;
+    qv.vc_hash = vc_hash;
+    qv.sorts_off = 64;
+    qv.vars_off = vars_off32;
+    qv.ufs_off = u32(ufs_off);
+    qv.nodes_off = nodes_off32;
+    qv.args_off = args_off32;
+    qv.lits_off = u32(lits_off);
+    qv.premises_off = premises_off32;
+    if (!validate_typed_dag(query, qv)) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+    return status.TRANSPORT_OK;
+}
+
+bool sorts_equal(const u8[] query, const QueryView qv, u32 sid_a, u32 sid_b)
+{
+    if (sid_a == sid_b) {
+        return true;
+    }
+    const SortRec a = get_sort(query, qv, sid_a);
+    const SortRec b = get_sort(query, qv, sid_b);
+    return a.kind == b.kind && a.param0 == b.param0 && a.param1 == b.param1;
+}
+
+/// Opcode-level typed DAG validator: verifies sort kinds, BV bit-widths [1, 128],
+/// extract/concat/resize bounds, arities, and Bool premise/goal typing before dispatch.
+bool validate_typed_dag(const u8[] query, const QueryView qv)
+{
+    for (u32 si = 0; si < qv.sort_count; si++)
+    invariant si <= qv.sort_count
+    decreases qv.sort_count - si
+    {
+        const SortRec sr = get_sort(query, qv, si);
+        if (sr.kind == status.SORT_BITVEC) {
+            if (sr.param0 == 0 || sr.param0 > 128) {
+                return false;
+            }
+        } else if (sr.kind == status.SORT_ARRAY) {
+            if (sr.param0 >= qv.sort_count || sr.param1 >= qv.sort_count) {
+                return false;
+            }
+        } else if (sr.kind != status.SORT_BOOL && sr.kind != status.SORT_INT
+            && sr.kind != status.SORT_UNINTERPRETED) {
+            return false;
+        }
+    }
+
+    for (u32 ui = 0; ui < qv.uf_count; ui++)
+    invariant ui <= qv.uf_count
+    decreases qv.uf_count - ui
+    {
+        const UfRec ur = get_uf(query, qv, ui);
+        if (ur.result_sort >= qv.sort_count || ur.param_begin > status.MAX_ARGS
+            || ur.param_count > status.MAX_ARGS || ur.param_begin > qv.arg_pool_count
+            || ur.param_count > qv.arg_pool_count - ur.param_begin) {
+            return false;
+        }
+        for (u32 p = 0; p < ur.param_count; p++)
+        invariant p <= ur.param_count
+        decreases ur.param_count - p
+        {
+            if (get_arg(query, qv, ur.param_begin + p) >= qv.sort_count) {
+                return false;
+            }
+        }
+    }
+
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    decreases qv.node_count - ni
+    {
+        const NodeRec nr = get_node(query, qv, ni);
+        if (nr.arg_begin > status.MAX_ARGS || nr.arg_count > status.MAX_ARGS) {
+            return false;
+        }
+        const SortRec rs = get_sort(query, qv, nr.sort_id);
+        const u16 op = nr.opcode;
+
+        if (op == status.OP_VAR) {
+            if (nr.arg_count != 0) { return false; }
+            const VarRec vr = get_var(query, qv, nr.payload0);
+            if (!sorts_equal(query, qv, nr.sort_id, vr.sort_id)) { return false; }
+        } else if (op == status.OP_BOOL_CONST) {
+            if (nr.arg_count != 0 || rs.kind != status.SORT_BOOL) { return false; }
+        } else if (op == status.OP_INT_CONST) {
+            if (nr.arg_count != 0 || rs.kind != status.SORT_INT) { return false; }
+        } else if (op == status.OP_BV_CONST) {
+            if (nr.arg_count != 0 || rs.kind != status.SORT_BITVEC) { return false; }
+        } else if (op == status.OP_NOT) {
+            if (nr.arg_count != 1 || rs.kind != status.SORT_BOOL) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            if (get_sort(query, qv, c0.sort_id).kind != status.SORT_BOOL) { return false; }
+        } else if (op >= status.OP_AND && op <= status.OP_IMPLIES) {
+            if (nr.arg_count != 2 || rs.kind != status.SORT_BOOL) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec c1 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            if (get_sort(query, qv, c0.sort_id).kind != status.SORT_BOOL
+                || get_sort(query, qv, c1.sort_id).kind != status.SORT_BOOL) { return false; }
+        } else if (op == status.OP_ITE) {
+            if (nr.arg_count != 3) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec c1 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            const NodeRec c2 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 2));
+            if (get_sort(query, qv, c0.sort_id).kind != status.SORT_BOOL) { return false; }
+            if (!sorts_equal(query, qv, c1.sort_id, nr.sort_id)
+                || !sorts_equal(query, qv, c2.sort_id, nr.sort_id)) { return false; }
+        } else if (op == status.OP_EQ || op == status.OP_NE) {
+            if (nr.arg_count != 2 || rs.kind != status.SORT_BOOL) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec c1 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            if (!sorts_equal(query, qv, c0.sort_id, c1.sort_id)) { return false; }
+        } else if (op == status.OP_BV_EXTRACT) {
+            if (nr.arg_count != 1 || rs.kind != status.SORT_BITVEC) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const SortRec s0 = get_sort(query, qv, c0.sort_id);
+            if (s0.kind != status.SORT_BITVEC || s0.param0 == 0 || s0.param0 > 128) { return false; }
+            const u32 hi = nr.payload0;
+            const u32 lo = nr.payload1;
+            if (hi < lo || hi >= s0.param0 || hi - lo + 1 != rs.param0) { return false; }
+        } else if (op == status.OP_BV_CONCAT) {
+            if (nr.arg_count != 2 || rs.kind != status.SORT_BITVEC) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec c1 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            const SortRec s0 = get_sort(query, qv, c0.sort_id);
+            const SortRec s1 = get_sort(query, qv, c1.sort_id);
+            if (s0.kind != status.SORT_BITVEC || s1.kind != status.SORT_BITVEC
+                || s0.param0 == 0 || s0.param0 > 128 || s1.param0 == 0 || s1.param0 > 128) { return false; }
+            if (s0.param0 + s1.param0 > 128 || s0.param0 + s1.param0 != rs.param0) { return false; }
+        } else if (op == status.OP_BV_ZEXT || op == status.OP_BV_SEXT) {
+            if (nr.arg_count != 1 || rs.kind != status.SORT_BITVEC) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const SortRec s0 = get_sort(query, qv, c0.sort_id);
+            if (s0.kind != status.SORT_BITVEC || s0.param0 > rs.param0) { return false; }
+        } else if (op == status.OP_BV_TRUNC) {
+            if (nr.arg_count != 1 || rs.kind != status.SORT_BITVEC) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const SortRec s0 = get_sort(query, qv, c0.sort_id);
+            if (s0.kind != status.SORT_BITVEC || rs.param0 > s0.param0) { return false; }
+        } else if (op == status.OP_BV_NEG || op == status.OP_BV_NOT
+            || (op >= status.OP_BV_POPCOUNT && op <= status.OP_BV_CTTZ)) {
+            if (nr.arg_count != 1 || rs.kind != status.SORT_BITVEC) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            if (!sorts_equal(query, qv, c0.sort_id, nr.sort_id)) { return false; }
+            if (op == status.OP_BV_BSWAP && (rs.param0 & 7) != 0) { return false; }
+        } else if (op >= status.OP_BV_ADD && op <= status.OP_BV_ASHR) {
+            if (nr.arg_count != 2 || rs.kind != status.SORT_BITVEC) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec c1 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            if (!sorts_equal(query, qv, c0.sort_id, nr.sort_id)
+                || !sorts_equal(query, qv, c1.sort_id, nr.sort_id)) { return false; }
+        } else if (op >= status.OP_BV_ULT && op <= status.OP_BV_SMUL_OVF) {
+            if (nr.arg_count != 2 || rs.kind != status.SORT_BOOL) { return false; }
+            const NodeRec c0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec c1 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            const SortRec s0 = get_sort(query, qv, c0.sort_id);
+            if (s0.kind != status.SORT_BITVEC || !sorts_equal(query, qv, c0.sort_id, c1.sort_id)) {
+                return false;
+            }
+        } else if (op == status.OP_ARRAY_SELECT) {
+            if (nr.arg_count != 2) { return false; }
+            const NodeRec a0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec i0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            const SortRec as = get_sort(query, qv, a0.sort_id);
+            if (as.kind != status.SORT_ARRAY
+                || !sorts_equal(query, qv, i0.sort_id, as.param0)
+                || !sorts_equal(query, qv, nr.sort_id, as.param1)) { return false; }
+        } else if (op == status.OP_ARRAY_STORE) {
+            if (nr.arg_count != 3 || rs.kind != status.SORT_ARRAY) { return false; }
+            const NodeRec a0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            const NodeRec i0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 1));
+            const NodeRec v0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin + 2));
+            if (!sorts_equal(query, qv, a0.sort_id, nr.sort_id)
+                || !sorts_equal(query, qv, i0.sort_id, rs.param0)
+                || !sorts_equal(query, qv, v0.sort_id, rs.param1)) { return false; }
+        } else if (op == status.OP_ARRAY_CONST) {
+            if (nr.arg_count != 1 || rs.kind != status.SORT_ARRAY) { return false; }
+            const NodeRec v0 = get_node(query, qv, get_arg(query, qv, nr.arg_begin));
+            if (!sorts_equal(query, qv, v0.sort_id, rs.param1)) { return false; }
+        } else if (op == status.OP_UF_APP) {
+            const UfRec ur = get_uf(query, qv, nr.payload0);
+            if (ur.param_begin > status.MAX_ARGS || nr.arg_count != ur.param_count
+                || !sorts_equal(query, qv, nr.sort_id, ur.result_sort)) {
+                return false;
+            }
+            for (u32 p = 0; p < nr.arg_count; p++)
+            invariant p <= nr.arg_count
+            decreases nr.arg_count - p
+            {
+                const NodeRec ap = get_node(query, qv, get_arg(query, qv, nr.arg_begin + p));
+                const u32 psid = get_arg(query, qv, ur.param_begin + p);
+                if (!sorts_equal(query, qv, ap.sort_id, psid)) { return false; }
+            }
+        }
+    }
+
+    // Goal and every premise MUST be Bool-sorted!
+    if (get_sort(query, qv, get_node(query, qv, qv.goal_node).sort_id).kind != status.SORT_BOOL) {
+        return false;
+    }
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = get_premise(query, qv, pi);
+        if (get_sort(query, qv, get_node(query, qv, pn).sort_id).kind != status.SORT_BOOL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Read sort record `sid`.
+pub SortRec get_sort(const u8[] query, const QueryView qv, u32 sid)
+{
+    SortRec sr = { .kind = 0, .flags = 0, .param0 = 0, .param1 = 0 };
+    if (query.len < 12 || sid >= qv.sort_count || sid > status.MAX_SORTS) {
+        return sr;
+    }
+    const u64 off64 = u64(qv.sorts_off) + u64(sid) * 12;
+    if (off64 > 0xFFFF_FFF0) {
+        return sr;
+    }
+    const usize off = usize(off64);
+    if (off + 12 > query.len) {
+        return sr;
+    }
+    sr.kind = read_u16_le(query, off);
+    sr.flags = read_u16_le(query, off + 2);
+    sr.param0 = read_u32_le(query, off + 4);
+    sr.param1 = read_u32_le(query, off + 8);
+    return sr;
+}
+
+/// Read variable declaration record `vid`.
+pub VarRec get_var(const u8[] query, const QueryView qv, u32 vid)
+{
+    VarRec vr = { .sort_id = 0, .bit_width = 0, .flags = 0 };
+    if (query.len < 16 || vid >= qv.var_count || vid > status.MAX_VARS) {
+        return vr;
+    }
+    const u64 off64 = u64(qv.vars_off) + u64(vid) * 16;
+    if (off64 > 0xFFFF_FFF0) {
+        return vr;
+    }
+    const usize off = usize(off64);
+    if (off + 16 > query.len) {
+        return vr;
+    }
+    vr.sort_id = read_u32_le(query, off);
+    vr.bit_width = read_u32_le(query, off + 4);
+    vr.flags = read_u32_le(query, off + 8);
+    return vr;
+}
+
+/// Read uninterpreted function declaration record `uid`.
+pub UfRec get_uf(const u8[] query, const QueryView qv, u32 uid)
+{
+    UfRec ur = { .result_sort = 0, .param_begin = 0, .param_count = 0 };
+    if (query.len < 12 || uid >= qv.uf_count || uid > status.MAX_UFS) {
+        return ur;
+    }
+    const u64 off64 = u64(qv.ufs_off) + u64(uid) * 12;
+    if (off64 > 0xFFFF_FFF0) {
+        return ur;
+    }
+    const usize off = usize(off64);
+    if (off + 12 > query.len) {
+        return ur;
+    }
+    ur.result_sort = read_u32_le(query, off);
+    ur.param_begin = read_u32_le(query, off + 4);
+    ur.param_count = read_u32_le(query, off + 8);
+    return ur;
+}
+
+/// Read DAG node record `nid`.
+pub NodeRec get_node(const u8[] query, const QueryView qv, u32 nid)
+{
+    NodeRec nr = {
+        .opcode = 0,
+        .flags = 0,
+        .sort_id = 0,
+        .arg_begin = 0,
+        .arg_count = 0,
+        .payload0 = 0,
+        .payload1 = 0,
+    };
+    if (query.len < 24 || nid >= qv.node_count || nid > status.MAX_NODES) {
+        return nr;
+    }
+    const u64 off64 = u64(qv.nodes_off) + u64(nid) * 24;
+    if (off64 > 0xFFFF_FFE0) {
+        return nr;
+    }
+    const usize off = usize(off64);
+    if (off + 24 > query.len) {
+        return nr;
+    }
+    nr.opcode = read_u16_le(query, off);
+    nr.flags = read_u16_le(query, off + 2);
+    nr.sort_id = read_u32_le(query, off + 4);
+    nr.arg_begin = read_u32_le(query, off + 8);
+    nr.arg_count = read_u32_le(query, off + 12);
+    nr.payload0 = read_u32_le(query, off + 16);
+    nr.payload1 = read_u32_le(query, off + 20);
+    return nr;
+}
+
+/// Read argument `idx` from `arg_pool`.
+pub u32 get_arg(const u8[] query, const QueryView qv, u32 idx)
+{
+    if (query.len < 4 || idx >= qv.arg_pool_count || idx > status.MAX_ARGS) {
+        return 0;
+    }
+    const u64 off64 = u64(qv.args_off) + u64(idx) * 4;
+    if (off64 > 0xFFFF_FFF0) {
+        return 0;
+    }
+    const usize off = usize(off64);
+    if (off + 4 > query.len) {
+        return 0;
+    }
+    return read_u32_le(query, off);
+}
+
+/// Read premise node ID `pidx`.
+pub u32 get_premise(const u8[] query, const QueryView qv, u32 pidx)
+{
+    if (query.len < 4 || pidx >= qv.premise_count || pidx > status.MAX_PREMISES) {
+        return 0;
+    }
+    const u64 off64 = u64(qv.premises_off) + u64(pidx) * 4;
+    if (off64 > 0xFFFF_FFF0) {
+        return 0;
+    }
+    const usize off = usize(off64);
+    if (off + 4 > query.len) {
+        return 0;
+    }
+    return read_u32_le(query, off);
+}
+
+/// Read 128-bit literal word (lo, hi) from `lit_pool` at `lit_off`.
+pub void get_lit_u128(const u8[] query, const QueryView qv, u32 lit_off, out u64 lo, out u64 hi)
+modifies lo, hi
+{
+    lo = 0;
+    hi = 0;
+    if (query.len < 16 || lit_off > qv.lit_pool_bytes || qv.lit_pool_bytes - lit_off < 16) {
+        return;
+    }
+    const u64 off64 = u64(qv.lits_off) + u64(lit_off);
+    if (off64 > 0xFFFF_FFE0) {
+        return;
+    }
+    const usize off = usize(off64);
+    if (off + 16 > query.len) {
+        return;
+    }
+    lo = read_u64_le(query, off);
+    hi = read_u64_le(query, off + 8);
+}
+
+/// Write a 64-byte RSMR v1 reply header.
+pub void write_reply_header(
+    u8[] reply,
+    u32 total_bytes,
+    u32 verdict,
+    u32 reason,
+    u64 rlimit_used,
+    u32 model_off,
+    u32 model_len,
+    u32 proof_off,
+    u32 proof_len,
+    u32 work_hwm,
+    u32 req_reply_bytes
+)
+requires reply.len >= 64
+modifies reply
+{
+    patch_u32_le(reply, 0, status.WIRE_REPLY_MAGIC);
+    reply[4] = u8(status.WIRE_VERSION & 0xFF);
+    reply[5] = u8((status.WIRE_VERSION >> 8) & 0xFF);
+    reply[6] = u8(status.WIRE_HEADER_BYTES & 0xFF);
+    reply[7] = u8((status.WIRE_HEADER_BYTES >> 8) & 0xFF);
+    patch_u32_le(reply, 8, total_bytes);
+    patch_u32_le(reply, 12, verdict);
+    patch_u32_le(reply, 16, reason);
+    patch_u32_le(reply, 20, 0);
+    patch_u64_le(reply, 24, rlimit_used);
+    patch_u32_le(reply, 32, model_off);
+    patch_u32_le(reply, 36, model_len);
+    patch_u32_le(reply, 40, proof_off);
+    patch_u32_le(reply, 44, proof_len);
+    patch_u32_le(reply, 48, work_hwm);
+    patch_u32_le(reply, 52, req_reply_bytes);
+    patch_u32_le(reply, 56, status.SOLVER_VERSION);
+    patch_u32_le(reply, 60, 0);
+}
+
+/// Write a trivial empty-clause RSPF v1 RUP proof (used for syntactically contradictory queries).
+pub bool write_empty_clause_rup_proof(u8[] reply, out ReplyWriter w, u64 vc_hash)
+requires w.cap == reply.len
+ensures w.cap == reply.len
+modifies reply, w
+{
+    // RSPF header (24 bytes): magic, version, flags, proof_kind=RUP, reserved, vc_hash
+    write_u32_le(reply, w, status.WIRE_PROOF_MAGIC);
+    write_u16_le(reply, w, status.WIRE_VERSION);
+    write_u16_le(reply, w, 0);
+    write_u32_le(reply, w, status.PROOF_RUP);
+    write_u32_le(reply, w, 0);
+    write_u64_le(reply, w, vc_hash);
+    // num_vars=1, init_clause_count=1, step_count=0
+    write_u32_le(reply, w, 1);
+    write_u32_le(reply, w, 1);
+    write_u32_le(reply, w, 0);
+    // Initial clause id=1, lit_count=0 (empty clause)
+    write_u32_le(reply, w, 1);
+    write_u32_le(reply, w, 0);
+    return !w.overflow;
+}

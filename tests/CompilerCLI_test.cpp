@@ -1150,12 +1150,27 @@ i32 main() { return lib.get_code(); }
 		) << error.str();
 		EXPECT_EQ(RunCommand({bin_out.string()}), 77);
 
-		// `--require-formal-tv` accepts pure scalar functions and rejects memory/pointer functions.
+		// `--require-formal-tv` accepts pure scalar AND loop-free memory functions (via QF_AUFBV),
+		// and rejects loop / opaque-call functions that fall back to structural validation.
 		const fs::path pure_src = temp.Path() / "pure_tv.rhn";
 		const fs::path mem_src  = temp.Path() / "mem_tv.rhn";
+		const fs::path loop_src = temp.Path() / "loop_tv.rhn";
 		const fs::path obj_out  = temp.Path() / "tv.o";
 		WriteFile(pure_src, "export c u32 add1(u32 x) requires x < 100 { return x + 1; }\n");
 		WriteFile(mem_src, "export c u8 first(const u8[] s) requires s.len > 0 { return s[0]; }\n");
+		WriteFile(
+			loop_src,
+			"export c u64 sum_all(const u8[] s) requires s.len <= 1000000 {\n"
+			"    u64 acc = 0;\n"
+			"    for (usize i = 0; i < s.len; i++)\n"
+			"    invariant i <= s.len\n"
+			"    invariant acc <= u64(i) * 255\n"
+			"    decreases s.len - i {\n"
+			"        acc += u64(s[i]);\n"
+			"    }\n"
+			"    return acc;\n"
+			"}\n"
+		);
 
 		error.str("");
 		EXPECT_EQ(
@@ -1169,9 +1184,20 @@ i32 main() { return lib.get_code(); }
 		) << error.str();
 
 		error.str("");
-		EXPECT_NE(
+		EXPECT_EQ(
 			RunCompilerCLI(
 				{"-O2", "--require-formal-tv", "--emit-obj=" + obj_out.string(), mem_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		error.str("");
+		EXPECT_NE(
+			RunCompilerCLI(
+				{"-O2", "--require-formal-tv", "--emit-obj=" + obj_out.string(), loop_src.string()},
 				input,
 				output,
 				error

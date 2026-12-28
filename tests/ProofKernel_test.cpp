@@ -812,4 +812,119 @@ requires r < 32
 			EXPECT_FALSE(DeserializeProofCertificate(garbage.data(), garbage.size(), err).has_value());
 		}
 	}
+
+	TEST(RheniumProofKernel, AuditHardeningRejectsAssertFalseValueHashTamperDupClauseAndEmptyStandalone)
+	{
+		auto build_ir = [](const std::string& src) -> VerificationModule
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			EXPECT_FALSE(HasErrors(built.diagnostics));
+			return std::move(built.module);
+		};
+
+		// P0 #5: Unconditionally reachable `assert false` with no entry assumptions MUST fail
+		// strict verification even with an unrelated RUP or Farkas witness!
+		{
+			const VerificationModule mod = build_ir("void bad() { assert false; }\n");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto& fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+					break;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			KernelVerifyOptions strict;
+			strict.strict_kernel     = true;
+			strict.check_ir_coverage = true;
+
+			ProofCertificate rup_cert;
+			rup_cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id            = fn.id;
+			ob.block_id               = assert_bid;
+			ob.instruction_id         = assert_iid;
+			ob.kind                   = VerificationObligationKind::Assert;
+			ob.witness.kind           = ProofWitnessKind::RupProof;
+			ob.witness.rup.num_vars   = 1;
+			ob.witness.rup.vc_hash    = 42;
+			ob.witness.rup.initial_clauses.push_back({1, {}});
+			rup_cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, rup_cert, strict).ok);
+
+			ProofCertificate fk_cert;
+			fk_cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate fob;
+			fob.function_id    = fn.id;
+			fob.block_id       = assert_bid;
+			fob.instruction_id = assert_iid;
+			fob.kind           = VerificationObligationKind::Assert;
+			fob.witness.kind   = ProofWitnessKind::FarkasTree;
+			fob.witness.farkas.vc_hash = 42;
+			fob.witness.farkas.base_constraints.push_back(KernelLinearConstraint{{}, -1});
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{0, 1}};
+			fob.witness.farkas.nodes = {leaf};
+			fk_cert.obligations.push_back(fob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, fk_cert, strict).ok);
+		}
+
+		// P0 #8: Changing `fn.values[v].type` MUST change `ComputeVerificationIRHash`.
+		{
+			VerificationModule mod = build_ir("u8 f(const u8[] s) requires s.len > 0 { return s[0]; }\n");
+			const std::uint64_t h1 = ComputeVerificationIRHash(mod);
+			ASSERT_FALSE(mod.functions.empty());
+			ASSERT_FALSE(mod.functions[0].values.empty());
+			mod.functions[0].values[0].type.value += 1u;
+			const std::uint64_t h2 = ComputeVerificationIRHash(mod);
+			EXPECT_NE(h1, h2);
+		}
+
+		// P0 #7: Duplicating clause_index=0 to cover a 2-requires call MUST be rejected!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void callee(u32 x)
+requires x > 0
+requires x < 10
+{}
+void caller() { callee(5); }
+)rhn");
+			ProofOptions popts;
+			popts.strict_kernel = true;
+			const VerificationProofResult pr = ProveVerificationIR(mod, popts);
+			ASSERT_TRUE(pr.complete);
+			KernelVerifyOptions kopts;
+			kopts.strict_kernel     = true;
+			kopts.check_ir_coverage = true;
+			ASSERT_TRUE(VerifyProofCertificate(mod, pr.certificate, kopts).ok);
+
+			ProofCertificate dup_clause = pr.certificate;
+			int              req_seen   = 0;
+			for (auto& ob: dup_clause.obligations)
+				if (ob.kind == VerificationObligationKind::RequiresClause)
+				{
+					ob.clause_index = 0;  // Forge both clauses as clause_index 0!
+					++req_seen;
+				}
+			ASSERT_GE(req_seen, 2);
+			EXPECT_FALSE(VerifyProofCertificate(mod, dup_clause, kopts).ok);
+		}
+
+		// P3 #43: Empty standalone certificate MUST be rejected in strict mode.
+		{
+			KernelVerifyOptions strict;
+			strict.strict_kernel = true;
+			EXPECT_FALSE(VerifyStandaloneCertificate(ProofCertificate{}, strict).ok);
+		}
+	}
 }  // namespace

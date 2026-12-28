@@ -1,0 +1,391 @@
+//! Pure propositional SMT solver (Tseitin DAG -> CNF -> verified CDCL SAT + RUP proof).
+//! Verified in Stage 0 with `--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`.
+module smt.bool_solver;
+
+import smt.sat_cdcl;
+import smt.status;
+import smt.wire;
+
+/// Return `true` iff every variable and every DAG node in `qv` belongs to pure propositional Bool logic.
+pub bool is_pure_bool_query(const u8[] query, const wire.QueryView qv)
+{
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        if (sr.kind != status.SORT_BOOL) {
+            return false;
+        }
+    }
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    decreases qv.node_count - ni
+    {
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const wire.SortRec sr = wire.get_sort(query, qv, nr.sort_id);
+        if (sr.kind != status.SORT_BOOL) {
+            return false;
+        }
+        const u16 op = nr.opcode;
+        if (op != status.OP_VAR && op != status.OP_BOOL_CONST && op != status.OP_NOT
+            && op != status.OP_AND && op != status.OP_OR && op != status.OP_XOR
+            && op != status.OP_IMPLIES && op != status.OP_ITE && op != status.OP_EQ
+            && op != status.OP_NE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool emit_cl1(u32[] cl_off, u32[] cl_len, u32[] lits, out u32 n_cl, out u32 n_lits, u32 a)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= lits.len
+modifies cl_off, cl_len, lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 1 > lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 1;
+    lits[usize(n_lits)] = a;
+    n_cl += 1;
+    n_lits += 1;
+    return true;
+}
+
+bool emit_cl2(u32[] cl_off, u32[] cl_len, u32[] lits, out u32 n_cl, out u32 n_lits, u32 a, u32 b)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= lits.len
+modifies cl_off, cl_len, lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 2 > lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 2;
+    lits[usize(n_lits)] = a;
+    lits[usize(n_lits) + 1] = b;
+    n_cl += 1;
+    n_lits += 2;
+    return true;
+}
+
+bool emit_cl3(u32[] cl_off, u32[] cl_len, u32[] lits, out u32 n_cl, out u32 n_lits, u32 a, u32 b, u32 c)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= lits.len
+modifies cl_off, cl_len, lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 3 > lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 3;
+    lits[usize(n_lits)] = a;
+    lits[usize(n_lits) + 1] = b;
+    lits[usize(n_lits) + 2] = c;
+    n_cl += 1;
+    n_lits += 3;
+    return true;
+}
+
+/// Solve a pure Boolean `QueryView` via DAG-preserving Tseitin CNF + CDCL SAT.
+/// Writes the complete `RSMR` v1 reply (header + SAT model or UNSAT RSPF RUP proof).
+pub u32 solve_bool_query(
+    const u8[] query,
+    const wire.QueryView qv,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies reply, fuel
+{
+    if (qv.var_count > 16_384 || qv.node_count > 32_768 || qv.premise_count > 16_384) {
+        wire.write_reply_header(
+            reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED,
+            fuel.used, 0, 0, 0, 0, 0, 64
+        );
+        return status.TRANSPORT_OK;
+    }
+
+    // SAT variable allocation:
+    //   var 0 = constant TRUE (lit 0 = true, lit 1 = false)
+    //   vars 1..qv.var_count = query Boolean variables
+    //   vars (1 + qv.var_count).. = Tseitin gate variables for compound DAG nodes
+    const u32 max_vars = 1 + qv.var_count + qv.node_count;
+    const usize max_clauses = usize(qv.node_count) * 4 + usize(qv.premise_count) + 8;
+    const usize max_lits = max_clauses * 3 + 16;
+
+    u32[usize(qv.node_count)] node_lit else {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    };
+    u32[max_clauses] cl_off else {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    };
+    u32[max_clauses] cl_len else {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    };
+    u32[max_lits] cnf_lits else {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    };
+    u8[usize(max_vars)] model_assign else {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    };
+
+    if (cl_off.len != cl_len.len || cl_off.len > 1_048_576 || cnf_lits.len > 4_194_304
+        || usize(max_vars) > model_assign.len) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_INTERNAL_INVARIANT, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    u32 next_var = 1 + qv.var_count;
+    u32 n_cl = 0;
+    u32 n_lits = 0;
+
+    // Unit clause asserting var 0 = TRUE (lit 0).
+    if (!emit_cl1(cl_off, cl_len, cnf_lits, n_cl, n_lits, 0)) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    // Tseitin-encode DAG nodes in topological order (`0 .. qv.node_count - 1`).
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    invariant next_var <= max_vars
+    invariant usize(n_cl) <= cl_off.len
+    invariant usize(n_lits) <= cnf_lits.len
+    decreases qv.node_count - ni
+    {
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const u16 op = nr.opcode;
+        if (nr.arg_begin > status.MAX_ARGS) {
+            return status.TRANSPORT_MALFORMED_QUERY;
+        }
+        if (op == status.OP_BOOL_CONST) {
+            node_lit[usize(ni)] = nr.payload0 != 0 ? 0 : 1;
+            continue;
+        }
+        if (op == status.OP_VAR) {
+            if (nr.payload0 >= qv.var_count) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 sv = 1 + nr.payload0;
+            node_lit[usize(ni)] = sv << 1;
+            continue;
+        }
+        if (op == status.OP_NOT && nr.arg_count == 1) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            if (c0 < ni) {
+                node_lit[usize(ni)] = node_lit[usize(c0)] ^ 1;
+                continue;
+            }
+        }
+        if (next_var >= max_vars) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+        const u32 z = next_var << 1;
+        next_var += 1;
+        node_lit[usize(ni)] = z;
+
+        if (op == status.OP_AND && nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 a = node_lit[usize(c0)];
+            const u32 b = node_lit[usize(c1)];
+            // z <=> (a & b): (!z v a), (!z v b), (z v !a v !b)
+            if (!emit_cl2(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a)
+                || !emit_cl2(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, b)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a ^ 1, b ^ 1)) {
+                wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+                return status.TRANSPORT_OK;
+            }
+        } else if (op == status.OP_OR && nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 a = node_lit[usize(c0)];
+            const u32 b = node_lit[usize(c1)];
+            // z <=> (a | b): (z v !a), (z v !b), (!z v a v b)
+            if (!emit_cl2(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a ^ 1)
+                || !emit_cl2(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, b ^ 1)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a, b)) {
+                wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+                return status.TRANSPORT_OK;
+            }
+        } else if (op == status.OP_IMPLIES && nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 a = node_lit[usize(c0)] ^ 1;
+            const u32 b = node_lit[usize(c1)];
+            // z <=> (!c0 | c1)
+            if (!emit_cl2(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a ^ 1)
+                || !emit_cl2(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, b ^ 1)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a, b)) {
+                wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+                return status.TRANSPORT_OK;
+            }
+        } else if ((op == status.OP_XOR || op == status.OP_NE) && nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 a = node_lit[usize(c0)];
+            const u32 b = node_lit[usize(c1)];
+            // z <=> (a ^ b)
+            if (!emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a, b)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a ^ 1, b ^ 1)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a ^ 1, b)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a, b ^ 1)) {
+                wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+                return status.TRANSPORT_OK;
+            }
+        } else if (op == status.OP_EQ && nr.arg_count == 2) {
+            const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+            if (c0 >= ni || c1 >= ni) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 a = node_lit[usize(c0)];
+            const u32 b = node_lit[usize(c1)];
+            // z <=> (a == b)
+            if (!emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a ^ 1, b)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z ^ 1, a, b ^ 1)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a, b)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, z, a ^ 1, b ^ 1)) {
+                wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+                return status.TRANSPORT_OK;
+            }
+        } else if (op == status.OP_ITE && nr.arg_count == 3) {
+            const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
+            const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+            const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+            if (cc >= ni || ct >= ni || ce >= ni) {
+                return status.TRANSPORT_MALFORMED_QUERY;
+            }
+            const u32 c = node_lit[usize(cc)];
+            const u32 t = node_lit[usize(ct)];
+            const u32 e = node_lit[usize(ce)];
+            // z <=> ite(c, t, e): (!c v !z v t), (!c v z v !t), (c v !z v e), (c v z v !e)
+            if (!emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, c ^ 1, z ^ 1, t)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, c ^ 1, z, t ^ 1)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, c, z ^ 1, e)
+                || !emit_cl3(cl_off, cl_len, cnf_lits, n_cl, n_lits, c, z, e ^ 1)) {
+                wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+                return status.TRANSPORT_OK;
+            }
+        } else {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_UNSUPPORTED_OP, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+    }
+
+    // Assert all premises and the negated goal (`premises && !goal`).
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    invariant usize(n_cl) <= cl_off.len
+    invariant usize(n_lits) <= cnf_lits.len
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = wire.get_premise(query, qv, pi);
+        if (pn >= qv.node_count) {
+            return status.TRANSPORT_MALFORMED_QUERY;
+        }
+        if (!emit_cl1(cl_off, cl_len, cnf_lits, n_cl, n_lits, node_lit[usize(pn)])) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+    }
+    if (qv.goal_node >= qv.node_count) {
+        return status.TRANSPORT_MALFORMED_QUERY;
+    }
+    if (!emit_cl1(cl_off, cl_len, cnf_lits, n_cl, n_lits, node_lit[usize(qv.goal_node)] ^ 1)) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    wire.ReplyWriter rw = { .pos = 64, .cap = reply.len, .overflow = false };
+    const sat_cdcl.SolveStats st = sat_cdcl.cdcl_solve(
+        next_var,
+        cl_off,
+        cl_len,
+        n_cl,
+        cnf_lits,
+        n_lits,
+        model_assign,
+        reply,
+        rw,
+        qv.vc_hash,
+        fuel
+    );
+
+    if (st.verdict == sat_cdcl.SAT_RESULT_UNSAT) {
+        if (rw.overflow || rw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 65536);
+            return status.TRANSPORT_OK;
+        }
+        const u32 total = u32(rw.pos);
+        const u32 proof_len = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(reply, total, status.VERDICT_UNSAT, status.REASON_NONE, fuel.used, 0, 0, 64, proof_len, 0, total);
+        return status.TRANSPORT_OK;
+    }
+
+    if (st.verdict == sat_cdcl.SAT_RESULT_SAT) {
+        wire.ReplyWriter mw = { .pos = 64, .cap = reply.len, .overflow = false };
+        wire.write_u32_le(reply, mw, qv.var_count);
+        for (u32 vi = 0; vi < qv.var_count; vi++)
+        invariant vi <= qv.var_count
+        invariant mw.cap == reply.len
+        decreases qv.var_count - vi
+        {
+            const u32 sv = 1 + vi;
+            const u32 bval = (usize(sv) < model_assign.len && model_assign[usize(sv)] == sat_cdcl.ASSIGN_TRUE) ? 1 : 0;
+            wire.write_u32_le(reply, mw, vi);
+            wire.write_u32_le(reply, mw, u32(status.SORT_BOOL));
+            wire.write_u32_le(reply, mw, 1);
+            wire.write_u32_le(reply, mw, 0);
+            wire.write_u32_le(reply, mw, bval);
+        }
+        if (mw.overflow || mw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 16384);
+            return status.TRANSPORT_OK;
+        }
+        const u32 total = u32(mw.pos);
+        const u32 model_len = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(reply, total, status.VERDICT_SAT, status.REASON_NONE, fuel.used, 64, model_len, 0, 0, 0, total);
+        return status.TRANSPORT_OK;
+    }
+
+    wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, st.reason, fuel.used, 0, 0, 0, 0, 0, 64);
+    return status.TRANSPORT_OK;
+}

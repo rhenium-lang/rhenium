@@ -19,6 +19,7 @@
 	X(LLVMAddIncoming)                                                                             \
 	X(LLVMAddModuleFlag)                                                                           \
 	X(LLVMAddTargetDependentFunctionAttr)                                                          \
+	X(LLVMABIAlignmentOfType)                                                                      \
 	X(LLVMABISizeOfType)                                                                           \
 	X(LLVMAppendBasicBlockInContext)                                                               \
 	X(LLVMArrayType2)                                                                              \
@@ -49,6 +50,8 @@
 	X(LLVMBuildIntCast2)                                                                           \
 	X(LLVMBuildLShr)                                                                               \
 	X(LLVMBuildLoad2)                                                                              \
+	X(LLVMBuildMemMove)                                                                            \
+	X(LLVMBuildMemSet)                                                                             \
 	X(LLVMBuildMul)                                                                                \
 	X(LLVMBuildNeg)                                                                                \
 	X(LLVMBuildNot)                                                                                \

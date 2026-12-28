@@ -1,0 +1,784 @@
+//! Exact bounded-precision signed integer (`BigInt`, up to 512 bits / 16 u32 limbs)
+//! and reduced rational (`BigRat`) arithmetic with explicit overflow propagation.
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`, zero heap).
+module smt.bigint;
+
+pub const u32 MAX_LIMBS = 16;
+
+/// Exact signed integer in base 2^32 (little-endian limbs[0..len]).
+/// Canonical invariants maintained by helpers:
+///   - `len <= 16`
+///   - `len == 0 => !neg`
+///   - `len > 0 => limbs[len - 1] != 0`
+pub struct BigInt {
+    bool neg;
+    u32 len;
+    u32[16] limbs;
+}
+
+/// Exact reduced rational `num / den` (`den > 0`, `gcd(|num|, den) == 1`).
+pub struct BigRat {
+    BigInt num;
+    BigInt den;
+}
+
+pub BigInt bi_zero()
+{
+    u32[16] z;
+    BigInt r = { .neg = false, .len = 0, .limbs = z };
+    return r;
+}
+
+pub BigInt bi_one()
+{
+    u32[16] z;
+    z[0] = 1;
+    BigInt r = { .neg = false, .len = 1, .limbs = z };
+    return r;
+}
+
+pub BigInt bi_neg_one()
+{
+    u32[16] z;
+    z[0] = 1;
+    BigInt r = { .neg = true, .len = 1, .limbs = z };
+    return r;
+}
+
+pub void bi_norm(out BigInt a)
+modifies a
+{
+    if (a.len > 16) {
+        a.len = 16;
+    }
+    while (a.len > 0)
+    invariant a.len <= 16
+    decreases a.len
+    {
+        if (a.limbs[usize(a.len - 1)] != 0) {
+            break;
+        }
+        a.len -= 1;
+    }
+    if (a.len == 0) {
+        a.neg = false;
+    }
+}
+
+pub bool bi_is_zero(const BigInt a)
+{
+    return a.len == 0;
+}
+
+pub bool bi_is_one(const BigInt a)
+{
+    return !a.neg && a.len == 1 && a.limbs[0] == 1;
+}
+
+pub bool bi_is_neg(const BigInt a)
+{
+    return a.neg && a.len > 0;
+}
+
+pub bool bi_abs_is_one(const BigInt a)
+{
+    return a.len == 1 && a.limbs[0] == 1;
+}
+
+pub BigInt bi_neg(const BigInt a)
+{
+    BigInt r = a;
+    if (r.len > 0) {
+        r.neg = !r.neg;
+    } else {
+        r.neg = false;
+    }
+    return r;
+}
+
+pub BigInt bi_abs(const BigInt a)
+{
+    BigInt r = a;
+    r.neg = false;
+    return r;
+}
+
+pub BigInt bi_from_u64(u64 v)
+{
+    BigInt r = bi_zero();
+    if (v == 0) {
+        return r;
+    }
+    r.limbs[0] = u32(v & 0xFFFF_FFFF);
+    const u32 hi = u32(v >> 32);
+    if (hi != 0) {
+        r.limbs[1] = hi;
+        r.len = 2;
+    } else {
+        r.len = 1;
+    }
+    return r;
+}
+
+pub BigInt bi_from_i64(i64 v)
+{
+    if (v == 0) {
+        return bi_zero();
+    }
+    if (v > 0) {
+        return bi_from_u64(u64(v));
+    }
+    u64 mag = 0;
+    wrapping {
+        mag = u64(0) - u64(v);
+    }
+    BigInt r = bi_from_u64(mag);
+    r.neg = true;
+    return r;
+}
+
+/// Convert raw two's-complement 128-bit signed integer `(lo, hi)` to exact `BigInt`.
+pub BigInt bi_from_i128(u64 lo, u64 hi)
+{
+    BigInt r = bi_zero();
+    const bool is_neg = (hi & 0x8000_0000_0000_0000) != 0;
+    u64 mlo = lo;
+    u64 mhi = hi;
+    if (is_neg) {
+        wrapping {
+            mlo = (~lo) + 1;
+            const u64 carry = mlo == 0 ? 1 : 0;
+            mhi = (~hi) + carry;
+        }
+    }
+    r.limbs[0] = u32(mlo & 0xFFFF_FFFF);
+    r.limbs[1] = u32(mlo >> 32);
+    r.limbs[2] = u32(mhi & 0xFFFF_FFFF);
+    r.limbs[3] = u32(mhi >> 32);
+    r.len = 4;
+    r.neg = is_neg;
+    bi_norm(r);
+    return r;
+}
+
+/// Convert raw unsigned 128-bit integer `(lo, hi)` to exact non-negative `BigInt`.
+pub BigInt bi_from_u128(u64 lo, u64 hi)
+{
+    BigInt r = bi_zero();
+    r.limbs[0] = u32(lo & 0xFFFF_FFFF);
+    r.limbs[1] = u32(lo >> 32);
+    r.limbs[2] = u32(hi & 0xFFFF_FFFF);
+    r.limbs[3] = u32(hi >> 32);
+    r.len = 4;
+    r.neg = false;
+    bi_norm(r);
+    return r;
+}
+
+/// Convert `BigInt` to signed two's-complement 128-bit `(out_lo, out_hi)`; returns `false` if out of range.
+pub bool bi_to_i128(const BigInt a, out u64 out_lo, out u64 out_hi)
+modifies out_lo, out_hi
+{
+    out_lo = 0;
+    out_hi = 0;
+    if (a.len > 4) {
+        return false;
+    }
+    const u64 l0 = a.len > 0 ? u64(a.limbs[0]) : 0;
+    const u64 l1 = a.len > 1 ? u64(a.limbs[1]) : 0;
+    const u64 l2 = a.len > 2 ? u64(a.limbs[2]) : 0;
+    const u64 l3 = a.len > 3 ? u64(a.limbs[3]) : 0;
+    const u64 mlo = l0 | (l1 << 32);
+    const u64 mhi = l2 | (l3 << 32);
+
+    if (!a.neg) {
+        if ((mhi & 0x8000_0000_0000_0000) != 0) {
+            return false;
+        }
+        out_lo = mlo;
+        out_hi = mhi;
+        return true;
+    }
+    // Negative: max magnitude is 2^127 (`mhi == 0x8000_0000_0000_0000, mlo == 0`).
+    if (mhi > 0x8000_0000_0000_0000 || (mhi == 0x8000_0000_0000_0000 && mlo != 0)) {
+        return false;
+    }
+    wrapping {
+        out_lo = (~mlo) + 1;
+        const u64 carry = out_lo == 0 ? 1 : 0;
+        out_hi = (~mhi) + carry;
+    }
+    return true;
+}
+
+/// Compare magnitudes `|a|` vs `|b|`: returns `-1`, `0`, or `1`.
+pub i32 bi_cmp_abs(const BigInt a, const BigInt b)
+{
+    u32 al = a.len;
+    if (al > 16) { al = 16; }
+    u32 bl = b.len;
+    if (bl > 16) { bl = 16; }
+    if (al != bl) {
+        return al < bl ? -1 : 1;
+    }
+    u32 i = al;
+    while (i > 0)
+    invariant i <= al
+    invariant al <= 16
+    decreases i
+    {
+        i -= 1;
+        const u32 av = a.limbs[usize(i)];
+        const u32 bv = b.limbs[usize(i)];
+        if (av != bv) {
+            return av < bv ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+/// Compare signed `a` vs `b`: returns `-1`, `0`, or `1`.
+pub i32 bi_cmp(const BigInt a, const BigInt b)
+{
+    const bool an = a.neg && a.len > 0;
+    const bool bn = b.neg && b.len > 0;
+    if (an != bn) {
+        return an ? -1 : 1;
+    }
+    const i32 c = bi_cmp_abs(a, b);
+    if (an) {
+        if (c > 0) { return -1; }
+        if (c < 0) { return 1; }
+        return 0;
+    }
+    return c;
+}
+
+BigInt bi_add_abs(const BigInt a, const BigInt b, out bool ovf)
+modifies ovf
+{
+    BigInt r = bi_zero();
+    u32 al = a.len;
+    if (al > 16) { al = 16; }
+    u32 bl = b.len;
+    if (bl > 16) { bl = 16; }
+    u32 n = al;
+    if (bl > n) { n = bl; }
+    u64 carry = 0;
+    for (u32 i = 0; i < n; i++)
+    invariant i <= n
+    invariant n <= 16
+    invariant al <= 16
+    invariant bl <= 16
+    invariant carry <= 1
+    decreases n - i
+    {
+        const u64 av = i < al ? u64(a.limbs[usize(i)]) : 0;
+        const u64 bv = i < bl ? u64(b.limbs[usize(i)]) : 0;
+        const u64 sum = av + bv + carry;
+        r.limbs[usize(i)] = u32(sum & 0xFFFF_FFFF);
+        carry = sum >> 32;
+    }
+    r.len = n;
+    if (carry != 0) {
+        if (n >= 16) {
+            ovf = true;
+            return bi_zero();
+        }
+        r.limbs[usize(n)] = u32(carry);
+        r.len = n + 1;
+    }
+    bi_norm(r);
+    return r;
+}
+
+/// Assumes `|a| >= |b|`.
+BigInt bi_sub_abs(const BigInt a, const BigInt b)
+{
+    BigInt r = bi_zero();
+    u32 al = a.len;
+    if (al > 16) { al = 16; }
+    u32 bl = b.len;
+    if (bl > 16) { bl = 16; }
+    u64 borrow = 0;
+    for (u32 i = 0; i < al; i++)
+    invariant i <= al
+    invariant al <= 16
+    invariant bl <= 16
+    invariant borrow <= 1
+    decreases al - i
+    {
+        const u64 av = u64(a.limbs[usize(i)]);
+        const u64 bv = i < bl ? u64(b.limbs[usize(i)]) : 0;
+        const u64 sub = bv + borrow;
+        if (av >= sub) {
+            r.limbs[usize(i)] = u32(av - sub);
+            borrow = 0;
+        } else {
+            const u64 diff = (av + 0x1_0000_0000) - sub;
+            r.limbs[usize(i)] = u32(diff & 0xFFFF_FFFF);
+            borrow = 1;
+        }
+    }
+    r.len = al;
+    bi_norm(r);
+    return r;
+}
+
+pub BigInt bi_add(const BigInt a, const BigInt b, out bool ovf)
+modifies ovf
+{
+    if (a.len == 0) {
+        return b;
+    }
+    if (b.len == 0) {
+        return a;
+    }
+    if (a.neg == b.neg) {
+        BigInt r = bi_add_abs(a, b, ovf);
+        if (r.len > 0) {
+            r.neg = a.neg;
+        }
+        return r;
+    }
+    const i32 c = bi_cmp_abs(a, b);
+    if (c == 0) {
+        return bi_zero();
+    }
+    if (c > 0) {
+        BigInt r = bi_sub_abs(a, b);
+        if (r.len > 0) {
+            r.neg = a.neg;
+        }
+        return r;
+    }
+    BigInt r = bi_sub_abs(b, a);
+    if (r.len > 0) {
+        r.neg = b.neg;
+    }
+    return r;
+}
+
+pub BigInt bi_sub(const BigInt a, const BigInt b, out bool ovf)
+modifies ovf
+{
+    return bi_add(a, bi_neg(b), ovf);
+}
+
+pub BigInt bi_mul(const BigInt a, const BigInt b, out bool ovf)
+modifies ovf
+{
+    if (a.len == 0 || b.len == 0) {
+        return bi_zero();
+    }
+    u32 al = a.len;
+    if (al > 16) { al = 16; }
+    u32 bl = b.len;
+    if (bl > 16) { bl = 16; }
+    if (al + bl > 17) {
+        ovf = true;
+        return bi_zero();
+    }
+    u32[18] acc;
+    for (u32 i = 0; i < al; i++)
+    invariant i <= al
+    invariant al <= 16
+    decreases al - i
+    {
+        const u64 av = u64(a.limbs[usize(i)]);
+        u64 carry = 0;
+        for (u32 j = 0; j < bl; j++)
+        invariant j <= bl
+        invariant bl <= 16
+        invariant carry <= 0xFFFF_FFFF
+        decreases bl - j
+        {
+            const u32 pos = i + j;
+            if (pos < 18) {
+                const u64 cur = av * u64(b.limbs[usize(j)]) + u64(acc[usize(pos)]) + carry;
+                acc[usize(pos)] = u32(cur & 0xFFFF_FFFF);
+                carry = cur >> 32;
+            }
+        }
+        const u32 end_pos = i + bl;
+        if (end_pos < 18) {
+            acc[usize(end_pos)] = u32(carry & 0xFFFF_FFFF);
+        }
+    }
+    if (acc[16] != 0 || acc[17] != 0) {
+        ovf = true;
+        return bi_zero();
+    }
+    BigInt r = bi_zero();
+    for (u32 k = 0; k < 16; k++)
+    invariant k <= 16
+    decreases 16 - k
+    {
+        r.limbs[usize(k)] = acc[usize(k)];
+    }
+    r.len = 16;
+    bi_norm(r);
+    if (r.len > 0) {
+        r.neg = (a.neg != b.neg);
+    }
+    return r;
+}
+
+pub u32 bi_bit_length(const BigInt a)
+{
+    if (a.len == 0 || a.len > 16) {
+        return 0;
+    }
+    u32 top = a.limbs[usize(a.len - 1)];
+    u32 bits = (a.len - 1) * 32;
+    u32 guard = 32;
+    while (top != 0 && guard > 0)
+    invariant bits <= 512
+    invariant guard <= 32
+    decreases guard
+    {
+        guard -= 1;
+        if (bits < 512) {
+            bits += 1;
+        }
+        top = top >> 1;
+    }
+    return bits;
+}
+
+bool bi_get_bit(const BigInt a, u32 bit)
+{
+    const u32 limb = bit >> 5;
+    if (limb >= a.len || limb >= 16) {
+        return false;
+    }
+    return ((a.limbs[usize(limb)] >> (bit & 31)) & 1) != 0;
+}
+
+void bi_set_bit(out BigInt a, u32 bit)
+modifies a
+{
+    const u32 limb = bit >> 5;
+    if (limb >= 16) {
+        return;
+    }
+    a.limbs[usize(limb)] = a.limbs[usize(limb)] | (u32(1) << (bit & 31));
+    if (limb + 1 > a.len) {
+        a.len = limb + 1;
+    }
+}
+
+void bi_shl1(out BigInt a)
+modifies a
+{
+    if (a.len == 0) {
+        return;
+    }
+    u32 al = a.len;
+    if (al > 16) { al = 16; }
+    u32 carry = 0;
+    for (u32 i = 0; i < al; i++)
+    invariant i <= al
+    invariant al <= 16
+    invariant carry <= 1
+    decreases al - i
+    {
+        const u32 v = a.limbs[usize(i)];
+        const u32 next_carry = v >> 31;
+        wrapping {
+            a.limbs[usize(i)] = (v << 1) | carry;
+        }
+        carry = next_carry;
+    }
+    if (carry != 0 && al < 16) {
+        a.limbs[usize(al)] = carry;
+        a.len = al + 1;
+    }
+}
+
+/// Exact unsigned division `|a| = q * |b| + r` (`0 <= r < |b|`).
+pub void bi_divmod_abs(const BigInt a, const BigInt b, out BigInt out_q, out BigInt out_r)
+modifies out_q, out_r
+{
+    out_q = bi_zero();
+    out_r = bi_abs(a);
+    if (b.len == 0 || bi_cmp_abs(a, b) < 0) {
+        return;
+    }
+    if (bi_abs_is_one(b)) {
+        out_q = bi_abs(a);
+        out_r = bi_zero();
+        return;
+    }
+    // Fast 64-bit hardware division path when both operands fit in <= 2 limbs.
+    if (a.len <= 2 && b.len <= 2) {
+        const u64 av = u64(a.limbs[0]) | (a.len == 2 ? (u64(a.limbs[1]) << 32) : 0);
+        const u64 bv = u64(b.limbs[0]) | (b.len == 2 ? (u64(b.limbs[1]) << 32) : 0);
+        if (bv > 0) {
+            out_q = bi_from_u64(av / bv);
+            out_r = bi_from_u64(av % bv);
+            return;
+        }
+    }
+
+    BigInt q = bi_zero();
+    BigInt r = bi_zero();
+    const u32 bits = bi_bit_length(a);
+    u32 i = bits;
+    while (i > 0)
+    invariant i <= bits
+    decreases i
+    {
+        i -= 1;
+        bi_shl1(r);
+        if (bi_get_bit(a, i)) {
+            if (r.len == 0) {
+                r.len = 1;
+                r.limbs[0] = 1;
+            } else {
+                r.limbs[0] = r.limbs[0] | 1;
+            }
+        }
+        if (bi_cmp_abs(r, b) >= 0) {
+            r = bi_sub_abs(r, b);
+            bi_set_bit(q, i);
+        }
+    }
+    bi_norm(q);
+    bi_norm(r);
+    out_q = q;
+    out_r = r;
+}
+
+/// Exact GCD of `|a|` and `|b|`.
+pub BigInt bi_gcd(const BigInt a_in, const BigInt b_in)
+{
+    BigInt a = bi_abs(a_in);
+    BigInt b = bi_abs(b_in);
+    // Fast 64-bit hardware Euclid path!
+    if (a.len <= 2 && b.len <= 2) {
+        u64 av = (a.len > 0 ? u64(a.limbs[0]) : 0) | (a.len == 2 ? (u64(a.limbs[1]) << 32) : 0);
+        u64 bv = (b.len > 0 ? u64(b.limbs[0]) : 0) | (b.len == 2 ? (u64(b.limbs[1]) << 32) : 0);
+        u32 g = 256;
+        while (bv != 0 && g > 0)
+        decreases g
+        {
+            g -= 1;
+            const u64 t = av % bv;
+            av = bv;
+            bv = t;
+        }
+        return bi_from_u64(av);
+    }
+    // 512-bit Euclid terminates in <= 1050 steps (Fibonacci upper bound).
+    u32 guard = 1536;
+    while (b.len > 0 && guard > 0)
+    decreases guard
+    {
+        guard -= 1;
+        BigInt q = bi_zero();
+        BigInt r = bi_zero();
+        bi_divmod_abs(a, b, q, r);
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+// =========================================================================
+// Exact Reduced Rational Arithmetic (`BigRat`)
+// =========================================================================
+
+pub BigRat br_zero()
+{
+    BigRat r = { .num = bi_zero(), .den = bi_one() };
+    return r;
+}
+
+pub BigRat br_one()
+{
+    BigRat r = { .num = bi_one(), .den = bi_one() };
+    return r;
+}
+
+pub BigRat br_from_int(const BigInt n)
+{
+    BigRat r = { .num = n, .den = bi_one() };
+    return r;
+}
+
+pub BigRat br_from_i64(i64 v)
+{
+    BigRat r = { .num = bi_from_i64(v), .den = bi_one() };
+    return r;
+}
+
+pub bool br_is_zero(const BigRat a)
+{
+    return a.num.len == 0;
+}
+
+pub bool br_is_int(const BigRat a)
+{
+    return bi_is_one(a.den);
+}
+
+pub BigRat br_neg(const BigRat a)
+{
+    BigRat r = a;
+    r.num = bi_neg(r.num);
+    return r;
+}
+
+pub void br_norm(out BigRat r)
+modifies r
+{
+    bi_norm(r.num);
+    bi_norm(r.den);
+    if (r.num.len == 0 || r.den.len == 0) {
+        r.num = bi_zero();
+        r.den = bi_one();
+        return;
+    }
+    if (r.den.neg) {
+        r.den.neg = false;
+        r.num.neg = !r.num.neg;
+    }
+    if (bi_is_one(r.den)) {
+        return;
+    }
+    const BigInt g = bi_gcd(r.num, r.den);
+    if (g.len > 0 && !bi_is_one(g)) {
+        const bool was_neg = r.num.neg;
+        BigInt qn = bi_zero();
+        BigInt rn = bi_zero();
+        bi_divmod_abs(r.num, g, qn, rn);
+        if (qn.len > 0) {
+            qn.neg = was_neg;
+        }
+        BigInt qd = bi_zero();
+        BigInt rd = bi_zero();
+        bi_divmod_abs(r.den, g, qd, rd);
+        r.num = qn;
+        r.den = qd;
+    }
+}
+
+pub i32 br_cmp(const BigRat a, const BigRat b, out bool ovf)
+modifies ovf
+{
+    const bool an = a.num.neg && a.num.len > 0;
+    const bool bn = b.num.neg && b.num.len > 0;
+    if (an != bn) {
+        return an ? -1 : 1;
+    }
+    if (bi_is_one(a.den) && bi_is_one(b.den)) {
+        return bi_cmp(a.num, b.num);
+    }
+    const BigInt lhs = bi_mul(a.num, b.den, ovf);
+    const BigInt rhs = bi_mul(b.num, a.den, ovf);
+    return bi_cmp(lhs, rhs);
+}
+
+pub BigRat br_add(const BigRat a, const BigRat b, out bool ovf)
+modifies ovf
+{
+    if (a.num.len == 0) {
+        return b;
+    }
+    if (b.num.len == 0) {
+        return a;
+    }
+    BigRat r = br_zero();
+    if (bi_cmp(a.den, b.den) == 0) {
+        r.num = bi_add(a.num, b.num, ovf);
+        r.den = a.den;
+    } else {
+        const BigInt ad = bi_mul(a.num, b.den, ovf);
+        const BigInt bc = bi_mul(b.num, a.den, ovf);
+        r.num = bi_add(ad, bc, ovf);
+        r.den = bi_mul(a.den, b.den, ovf);
+    }
+    if (!ovf) {
+        br_norm(r);
+    }
+    return r;
+}
+
+pub BigRat br_sub(const BigRat a, const BigRat b, out bool ovf)
+modifies ovf
+{
+    return br_add(a, br_neg(b), ovf);
+}
+
+pub BigRat br_mul(const BigRat a, const BigRat b, out bool ovf)
+modifies ovf
+{
+    if (a.num.len == 0 || b.num.len == 0) {
+        return br_zero();
+    }
+    BigRat r = br_zero();
+    r.num = bi_mul(a.num, b.num, ovf);
+    r.den = bi_mul(a.den, b.den, ovf);
+    if (!ovf) {
+        br_norm(r);
+    }
+    return r;
+}
+
+pub BigRat br_div(const BigRat a, const BigRat b, out bool ovf)
+modifies ovf
+{
+    if (a.num.len == 0 || b.num.len == 0) {
+        return br_zero();
+    }
+    BigRat r = br_zero();
+    r.num = bi_mul(a.num, b.den, ovf);
+    r.den = bi_mul(a.den, b.num, ovf);
+    if (!ovf) {
+        br_norm(r);
+    }
+    return r;
+}
+
+pub BigInt br_floor(const BigRat a, out bool ovf)
+modifies ovf
+{
+    if (bi_is_one(a.den)) {
+        return a.num;
+    }
+    BigInt q = bi_zero();
+    BigInt rem = bi_zero();
+    bi_divmod_abs(a.num, a.den, q, rem);
+    if (!a.num.neg) {
+        return q;
+    }
+    if (q.len > 0) {
+        q.neg = true;
+    }
+    if (rem.len == 0) {
+        return q;
+    }
+    return bi_sub(q, bi_one(), ovf);
+}
+
+pub BigInt br_ceil(const BigRat a, out bool ovf)
+modifies ovf
+{
+    if (bi_is_one(a.den)) {
+        return a.num;
+    }
+    BigInt q = bi_zero();
+    BigInt rem = bi_zero();
+    bi_divmod_abs(a.num, a.den, q, rem);
+    if (a.num.neg) {
+        if (q.len > 0) {
+            q.neg = true;
+        }
+        return q;
+    }
+    if (rem.len == 0) {
+        return q;
+    }
+    return bi_add(q, bi_one(), ovf);
+}

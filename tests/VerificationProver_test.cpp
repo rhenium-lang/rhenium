@@ -3888,5 +3888,28 @@ requires forall (usize i in 0..4) c[usize(a[i] & 3u8)] < 10
 )rhn");
 			EXPECT_FALSE(bad_nested.proof.complete);
 		}
+
+		// Self-hosting dogfood regression: `EvaluateKnownBits` calling `EvaluateTerm`
+		// through cyclic shift/bitwise equivalences must terminate without stack overflow.
+		{
+			ProvedSource shift_cycle = Prove(R"rhn(
+u32 shift_cycle_safe(u32 a, u32 b)
+requires a < 32 && b < 32
+{
+    u32 x = a;
+    u32 y = b;
+    for (u32 i = 0; i < 4; i++)
+    invariant i <= 4 && x < 32 && y < 32
+    decreases 4 - i
+    {
+        const u32 t = (x >> (y & 3)) & 31;
+        x = (y >> (t & 3)) & 31;
+        y = t;
+    }
+    return x + y;
+}
+)rhn");
+			EXPECT_TRUE(shift_cycle.proof.complete);
+		}
 	}
 }  // namespace

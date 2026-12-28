@@ -1,0 +1,1600 @@
+//! Exact 1..128-bit QF_BV solver built on structurally-hashed AIG bit-blasting
+//! and the verified CDCL SAT engine (producing ProofKernel-checked RUP proofs on UNSAT
+//! and exact 128-bit models on SAT).
+//!
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`).
+module smt.bv_solver;
+
+import smt.bv_aig;
+import smt.sat_cdcl;
+import smt.status;
+import smt.wire;
+
+/// Return `true` iff every variable and node in `qv` belongs to pure `{Bool, BitVec(1..128)}`.
+pub bool is_pure_bv_query(const u8[] query, const wire.QueryView qv)
+{
+    bool saw_bv = false;
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        if (sr.kind == status.SORT_BITVEC) {
+            if (sr.param0 == 0 || sr.param0 > 128) {
+                return false;
+            }
+            saw_bv = true;
+        } else if (sr.kind != status.SORT_BOOL) {
+            return false;
+        }
+    }
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    decreases qv.node_count - ni
+    {
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const wire.SortRec sr = wire.get_sort(query, qv, nr.sort_id);
+        if (sr.kind == status.SORT_BITVEC) {
+            if (sr.param0 == 0 || sr.param0 > 128) {
+                return false;
+            }
+            saw_bv = true;
+        } else if (sr.kind != status.SORT_BOOL) {
+            return false;
+        }
+        const u16 op = nr.opcode;
+        const bool is_bool_op = (op == status.OP_VAR || op == status.OP_BOOL_CONST
+            || op == status.OP_NOT || op == status.OP_AND || op == status.OP_OR
+            || op == status.OP_XOR || op == status.OP_IMPLIES || op == status.OP_ITE
+            || op == status.OP_EQ || op == status.OP_NE);
+        const bool is_bv_op = (op == status.OP_BV_CONST
+            || (op >= status.OP_BV_NEG && op <= status.OP_BV_SMUL_OVF)
+            || (op >= status.OP_BV_POPCOUNT && op <= status.OP_BV_CTTZ));
+        if (!is_bool_op && !is_bv_op) {
+            return false;
+        }
+    }
+    return saw_bv;
+}
+
+/// Bit-vector slice view inside the flat AIG literal pool `bit_pool[]`.
+pub struct BvSpan {
+    u32 off;
+    u32 width;
+}
+
+/// Cache entry sharing `(quot, rem)` AIG bits between paired `udiv`/`urem` or `sdiv`/`srem` nodes
+/// keyed by structural AIG bit-vector equality (not raw DAG node IDs!).
+struct DivCacheEntry {
+    BvSpan arg_a;
+    BvSpan arg_b;
+    bool is_signed;
+    BvSpan quot;
+    BvSpan rem;
+}
+
+bool bv_span_eq(const u32[] bit_pool, BvSpan x, BvSpan y)
+{
+    if (x.width != y.width || x.width == 0 || x.width > 128) {
+        return false;
+    }
+    const u32 w = x.width;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        if (bv_bit(bit_pool, x, i) != bv_bit(bit_pool, y, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub u32 bv_bit(const u32[] bit_pool, BvSpan s, u32 idx)
+{
+    if (idx >= s.width || s.off > 4_194_304 || idx > 128) {
+        return bv_aig.AIG_FALSE;
+    }
+    const usize p = usize(s.off) + usize(idx);
+    if (p >= bit_pool.len) {
+        return bv_aig.AIG_FALSE;
+    }
+    return bit_pool[p];
+}
+
+pub BvSpan alloc_bv(u32[] bit_pool, out u32 bit_used, u32 width, out bool oom)
+requires bit_pool.len <= 4_194_304
+requires usize(bit_used) <= bit_pool.len
+ensures usize(bit_used) <= bit_pool.len
+modifies bit_used, oom
+{
+    BvSpan s = { .off = bit_used, .width = width };
+    if (width == 0 || width > 128 || usize(bit_used) + usize(width) > bit_pool.len) {
+        oom = true;
+        s.off = 0;
+        s.width = 0;
+        return s;
+    }
+    bit_used += width;
+    return s;
+}
+
+pub void set_bv_bit(u32[] bit_pool, BvSpan s, u32 idx, u32 lit)
+modifies bit_pool
+{
+    if (idx < s.width && s.off <= 4_194_304 && idx <= 128) {
+        const usize p = usize(s.off) + usize(idx);
+        if (p < bit_pool.len) {
+            bit_pool[p] = lit;
+        }
+    }
+}
+
+/// Exact `w`-bit adder with `cin_init` (`AIG_FALSE` for add, `AIG_TRUE` with `neg_b` for sub).
+/// Outputs `out_span`, final `cout`, and `carry_into_msb` (for signed overflow!).
+pub void bv_add_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    BvSpan a,
+    BvSpan b,
+    bool invert_b,
+    u32 cin_init,
+    BvSpan dst,
+    out u32 out_cout,
+    out u32 out_c_msb
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, bit_pool, out_cout, out_c_msb
+{
+    const u32 w = dst.width <= 128 ? dst.width : 128;
+    u32 carry = cin_init;
+    out_c_msb = cin_init;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        if (i + 1 == w) {
+            out_c_msb = carry;
+        }
+        const u32 ba = bv_bit(bit_pool, a, i);
+        const u32 bb_raw = bv_bit(bit_pool, b, i);
+        const u32 bb = invert_b ? (bb_raw ^ 1) : bb_raw;
+        u32 sum = bv_aig.AIG_FALSE;
+        u32 cout = bv_aig.AIG_FALSE;
+        bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, ba, bb, carry, sum, cout);
+        set_bv_bit(bit_pool, dst, i, sum);
+        carry = cout;
+    }
+    out_cout = carry;
+}
+
+/// Negate `a`: `(~a) + 1`.
+pub void bv_neg_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    BvSpan a,
+    BvSpan dst
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, bit_pool
+{
+    const u32 w = dst.width <= 128 ? dst.width : 128;
+    u32 carry = bv_aig.AIG_TRUE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const u32 ba = bv_bit(bit_pool, a, i) ^ 1;
+        u32 sum = bv_aig.AIG_FALSE;
+        u32 cout = bv_aig.AIG_FALSE;
+        bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, ba, bv_aig.AIG_FALSE, carry, sum, cout);
+        set_bv_bit(bit_pool, dst, i, sum);
+        carry = cout;
+    }
+}
+
+/// Bitwise equality predicate `a == b`.
+pub u32 bv_eq_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    const u32[] bit_pool,
+    BvSpan a,
+    BvSpan b
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    const u32 w = a.width <= 128 ? a.width : 128;
+    u32 eq = bv_aig.AIG_TRUE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const u32 bit_eq = bv_aig.aig_iff(nodes, hash_tab, ht_mask, st, bv_bit(bit_pool, a, i), bv_bit(bit_pool, b, i));
+        eq = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, eq, bit_eq);
+    }
+    return eq;
+}
+
+/// Unsigned less-than `a <u b` (or signed `a <s b` when `is_signed = true`).
+pub u32 bv_lt_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    const u32[] bit_pool,
+    BvSpan a,
+    BvSpan b,
+    bool is_signed
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    u32 w = a.width;
+    if (w == 0 || w > 128) {
+        return bv_aig.AIG_FALSE;
+    }
+    // Ripple borrow chain from bit 0 to bit w-1: `borrow = 1` iff `a < b`.
+    u32 borrow = bv_aig.AIG_FALSE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const bool flip_sign = is_signed && (i + 1 == w);
+        const u32 ba_raw = bv_bit(bit_pool, a, i);
+        const u32 bb_raw = bv_bit(bit_pool, b, i);
+        const u32 ba = flip_sign ? (ba_raw ^ 1) : ba_raw;
+        const u32 bb = flip_sign ? (bb_raw ^ 1) : bb_raw;
+        // borrow_out = (!ba & bb) | (borrow & !(ba ^ bb))
+        const u32 na_b = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, ba ^ 1, bb);
+        const u32 eq_ab = bv_aig.aig_iff(nodes, hash_tab, ht_mask, st, ba, bb);
+        const u32 b_eq = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, borrow, eq_ab);
+        borrow = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, na_b, b_eq);
+    }
+    return borrow;
+}
+
+/// Exact `w`-bit unsigned multiplication (`dst = (a * b) mod 2^w`) with known-zero bit skipping.
+pub void bv_mul_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    BvSpan a,
+    BvSpan b,
+    BvSpan dst
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, bit_pool
+{
+    const u32 w = dst.width <= 128 ? dst.width : 128;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        set_bv_bit(bit_pool, dst, i, bv_aig.AIG_FALSE);
+    }
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const u32 bi = bv_bit(bit_pool, b, i);
+        if (bi == bv_aig.AIG_FALSE) {
+            continue;
+        }
+        u32 carry = bv_aig.AIG_FALSE;
+        for (u32 j = 0; j < w - i; j++)
+        invariant j <= w - i
+        invariant usize(st.node_count) <= nodes.len
+        decreases (w - i) - j
+        {
+            const u32 pos = i + j;
+            const u32 pp = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, bv_bit(bit_pool, a, j), bi);
+            const u32 cur = bv_bit(bit_pool, dst, pos);
+            u32 sum = bv_aig.AIG_FALSE;
+            u32 cout = bv_aig.AIG_FALSE;
+            bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, cur, pp, carry, sum, cout);
+            set_bv_bit(bit_pool, dst, pos, sum);
+            carry = cout;
+        }
+    }
+}
+
+/// Exact unsigned/signed multiplication overflow predicate (full 2w-bit check).
+u32 bv_mul_ovf_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    const u32[] bit_pool,
+    BvSpan a,
+    BvSpan b,
+    bool is_signed
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    u32 w = a.width;
+    if (w == 0 || w > 128) {
+        return bv_aig.AIG_FALSE;
+    }
+    // Use 256-bit local accumulator (exact for all w <= 128!).
+    u32[256] acc;
+    for (u32 k = 0; k < 256; k++)
+    invariant k <= 256
+    decreases 256 - k
+    {
+        acc[usize(k)] = bv_aig.AIG_FALSE;
+    }
+    const u32 w2 = w * 2;
+    const u32 sa = bv_bit(bit_pool, a, w - 1);
+    const u32 sb = bv_bit(bit_pool, b, w - 1);
+    for (u32 i = 0; i < w2; i++)
+    invariant i <= w2
+    invariant usize(st.node_count) <= nodes.len
+    decreases w2 - i
+    {
+        const u32 bi = i < w ? bv_bit(bit_pool, b, i) : (is_signed ? sb : bv_aig.AIG_FALSE);
+        if (bi == bv_aig.AIG_FALSE) {
+            continue;
+        }
+        u32 carry = bv_aig.AIG_FALSE;
+        for (u32 j = 0; j < w2 - i; j++)
+        invariant j <= w2 - i
+        invariant usize(st.node_count) <= nodes.len
+        decreases (w2 - i) - j
+        {
+            const u32 aj = j < w ? bv_bit(bit_pool, a, j) : (is_signed ? sa : bv_aig.AIG_FALSE);
+            const u32 pos = i + j;
+            const u32 pp = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, aj, bi);
+            u32 sum = bv_aig.AIG_FALSE;
+            u32 cout = bv_aig.AIG_FALSE;
+            bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, acc[usize(pos)], pp, carry, sum, cout);
+            acc[usize(pos)] = sum;
+            carry = cout;
+        }
+    }
+    const u32 expected_hi = is_signed ? acc[usize(w - 1)] : bv_aig.AIG_FALSE;
+    u32 ovf = bv_aig.AIG_FALSE;
+    for (u32 k = w; k < w2; k++)
+    invariant k >= w
+    invariant k <= w2
+    invariant usize(st.node_count) <= nodes.len
+    decreases w2 - k
+    {
+        const u32 diff = bv_aig.aig_xor(nodes, hash_tab, ht_mask, st, acc[usize(k)], expected_hi);
+        ovf = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, ovf, diff);
+    }
+    return ovf;
+}
+
+/// Exact `w`-bit unsigned multiplication (`dst = (a * b) mod 2^w`) plus exact
+/// unsigned overflow flag `out_ovf` (true iff exact `a * b >= 2^w`) in ONE pass!
+void bv_mul_with_ovf_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    BvSpan a,
+    BvSpan b,
+    BvSpan dst,
+    out u32 out_ovf
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, bit_pool, out_ovf
+{
+    out_ovf = bv_aig.AIG_FALSE;
+    u32 w = dst.width;
+    if (w == 0 || w > 128) {
+        return;
+    }
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        set_bv_bit(bit_pool, dst, i, bv_aig.AIG_FALSE);
+    }
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const u32 bi = bv_bit(bit_pool, b, i);
+        if (bi == bv_aig.AIG_FALSE) {
+            continue;
+        }
+        u32 carry = bv_aig.AIG_FALSE;
+        for (u32 j = 0; j < w - i; j++)
+        invariant j <= w - i
+        invariant usize(st.node_count) <= nodes.len
+        decreases (w - i) - j
+        {
+            const u32 pos = i + j;
+            const u32 pp = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, bv_bit(bit_pool, a, j), bi);
+            const u32 cur = bv_bit(bit_pool, dst, pos);
+            u32 sum = bv_aig.AIG_FALSE;
+            u32 cout = bv_aig.AIG_FALSE;
+            bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, cur, pp, carry, sum, cout);
+            set_bv_bit(bit_pool, dst, pos, sum);
+            carry = cout;
+        }
+        out_ovf = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, out_ovf, carry);
+        // Any non-zero partial product with `i + j >= w` immediately causes unsigned overflow!
+        for (u32 j = w - i; j < w; j++)
+        invariant j >= w - i
+        invariant j <= w
+        invariant usize(st.node_count) <= nodes.len
+        decreases w - j
+        {
+            const u32 hi_pp = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, bv_bit(bit_pool, a, j), bi);
+            out_ovf = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, out_ovf, hi_pp);
+        }
+    }
+}
+
+/// Bitwuzla/Z3-style multiplicative axiom encoding for unsigned division & remainder:
+/// Allocates fresh unique `(quot_out, rem_out)` AIG bits and asserts the unique defining
+/// Euclidean axioms directly into `roots[]` (exact SMT-LIB total-by-zero semantics!).
+pub void bv_udiv_urem_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    out u32 bit_used,
+    out bool oom,
+    u32[] roots,
+    out u32 root_count,
+    BvSpan a,
+    BvSpan b,
+    BvSpan quot_out,
+    BvSpan rem_out
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+requires bit_pool.len <= 4_194_304
+requires usize(bit_used) <= bit_pool.len
+requires roots.len <= 65_536
+requires usize(root_count) <= roots.len
+ensures usize(st.node_count) <= nodes.len
+ensures usize(bit_used) <= bit_pool.len
+ensures usize(root_count) <= roots.len
+modifies nodes, hash_tab, st, bit_pool, bit_used, oom, roots, root_count
+{
+    u32 w = a.width;
+    if (w == 0 || w > 128) {
+        return;
+    }
+
+    // Fast path: if `b` is a constant power of two (`b == 2^k`), udiv/urem are exact bit shifts/masks
+    // with ZERO fresh variables and ZERO multipliers!
+    bool b_is_const = true;
+    u32 b_one_count = 0;
+    u32 b_one_bit = 0;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant b_one_bit < 128
+    decreases w - i
+    {
+        const u32 bb = bv_bit(bit_pool, b, i);
+        if (bb == bv_aig.AIG_TRUE) {
+            if (b_one_count < 2) {
+                b_one_count += 1;
+            }
+            b_one_bit = i;
+        } else if (bb != bv_aig.AIG_FALSE) {
+            b_is_const = false;
+            break;
+        }
+    }
+    if (b_is_const && b_one_count == 1) {
+        for (u32 i = 0; i < w; i++)
+        invariant i <= w
+        decreases w - i
+        {
+            if (i + b_one_bit < w) {
+                set_bv_bit(bit_pool, quot_out, i, bv_bit(bit_pool, a, i + b_one_bit));
+            } else {
+                set_bv_bit(bit_pool, quot_out, i, bv_aig.AIG_FALSE);
+            }
+            if (i < b_one_bit) {
+                set_bv_bit(bit_pool, rem_out, i, bv_bit(bit_pool, a, i));
+            } else {
+                set_bv_bit(bit_pool, rem_out, i, bv_aig.AIG_FALSE);
+            }
+        }
+        return;
+    }
+
+    const BvSpan prod = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan sum = alloc_bv(bit_pool, bit_used, w, oom);
+    if (oom || usize(root_count) + 4 > roots.len) {
+        oom = true;
+        return;
+    }
+
+    // Fresh unique quotient & remainder AIG inputs.
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        set_bv_bit(bit_pool, quot_out, i, bv_aig.aig_new_input(nodes, st));
+        set_bv_bit(bit_pool, rem_out, i, bv_aig.aig_new_input(nodes, st));
+    }
+
+    // b_is_zero = !(b_0 | b_1 | ... | b_{w-1})
+    u32 b_nz = bv_aig.AIG_FALSE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        b_nz = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, b_nz, bv_bit(bit_pool, b, i));
+    }
+    const u32 b_zero = b_nz ^ 1;
+
+    // Axiom 1: (b == 0) => (q == all-1s && r == a)
+    u32 q_all_ones = bv_aig.AIG_TRUE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        q_all_ones = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, q_all_ones, bv_bit(bit_pool, quot_out, i));
+    }
+    const u32 r_eq_a = bv_eq_core(nodes, hash_tab, ht_mask, st, bit_pool, rem_out, a);
+    const u32 ax_zero = bv_aig.aig_or(
+        nodes, hash_tab, ht_mask, st,
+        b_nz,
+        bv_aig.aig_and(nodes, hash_tab, ht_mask, st, q_all_ones, r_eq_a)
+    );
+
+    // Axiom 2: (b != 0) => (r <u b)
+    const u32 r_lt_b = bv_lt_core(nodes, hash_tab, ht_mask, st, bit_pool, rem_out, b, false);
+    const u32 ax_rem = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, b_zero, r_lt_b);
+
+    // Axiom 3: (b != 0) => (!umul_ovf(q, b) && !uadd_ovf(q*b, r) && (q*b + r == a))
+    u32 mul_ovf = bv_aig.AIG_FALSE;
+    bv_mul_with_ovf_core(nodes, hash_tab, ht_mask, st, bit_pool, quot_out, b, prod, mul_ovf);
+    u32 add_cout = bv_aig.AIG_FALSE;
+    u32 add_cmsb = bv_aig.AIG_FALSE;
+    bv_add_core(nodes, hash_tab, ht_mask, st, bit_pool, prod, rem_out, false, bv_aig.AIG_FALSE, sum, add_cout, add_cmsb);
+    const u32 sum_eq_a = bv_eq_core(nodes, hash_tab, ht_mask, st, bit_pool, sum, a);
+    const u32 no_ovf = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, mul_ovf ^ 1, add_cout ^ 1);
+    const u32 ax_mul = bv_aig.aig_or(
+        nodes, hash_tab, ht_mask, st,
+        b_zero,
+        bv_aig.aig_and(nodes, hash_tab, ht_mask, st, no_ovf, sum_eq_a)
+    );
+
+    const u32 rbase = root_count;
+    roots[usize(rbase)] = ax_zero;
+    roots[usize(rbase) + 1] = ax_rem;
+    roots[usize(rbase) + 2] = ax_mul;
+    root_count = rbase + 3;
+}
+
+/// Exact SMT-LIB2 / C-truncating signed division AND remainder computed together.
+pub void bv_sdiv_srem_pair(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    out u32 bit_used,
+    out bool oom,
+    u32[] roots,
+    out u32 root_count,
+    BvSpan a,
+    BvSpan b,
+    BvSpan quot_out,
+    BvSpan rem_out
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+requires bit_pool.len <= 4_194_304
+requires usize(bit_used) <= bit_pool.len
+requires roots.len <= 65_536
+requires usize(root_count) <= roots.len
+ensures usize(st.node_count) <= nodes.len
+ensures usize(bit_used) <= bit_pool.len
+ensures usize(root_count) <= roots.len
+modifies nodes, hash_tab, st, bit_pool, bit_used, oom, roots, root_count
+{
+    u32 w = a.width;
+    if (w == 0 || w > 128) {
+        return;
+    }
+    const BvSpan neg_a = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan neg_b = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan abs_a = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan abs_b = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan uq = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan ur = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan neg_q_span = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan neg_r_span = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan sprod = alloc_bv(bit_pool, bit_used, w, oom);
+    const BvSpan ssum = alloc_bv(bit_pool, bit_used, w, oom);
+    if (oom) {
+        return;
+    }
+
+    const u32 sa = bv_bit(bit_pool, a, w - 1);
+    const u32 sb = bv_bit(bit_pool, b, w - 1);
+    bv_neg_core(nodes, hash_tab, ht_mask, st, bit_pool, a, neg_a);
+    bv_neg_core(nodes, hash_tab, ht_mask, st, bit_pool, b, neg_b);
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        set_bv_bit(bit_pool, abs_a, i, bv_aig.aig_ite(nodes, hash_tab, ht_mask, st, sa, bv_bit(bit_pool, neg_a, i), bv_bit(bit_pool, a, i)));
+        set_bv_bit(bit_pool, abs_b, i, bv_aig.aig_ite(nodes, hash_tab, ht_mask, st, sb, bv_bit(bit_pool, neg_b, i), bv_bit(bit_pool, b, i)));
+    }
+    bv_udiv_urem_core(nodes, hash_tab, ht_mask, st, bit_pool, bit_used, oom, roots, root_count, abs_a, abs_b, uq, ur);
+    if (oom) {
+        return;
+    }
+
+    const u32 neg_q = bv_aig.aig_xor(nodes, hash_tab, ht_mask, st, sa, sb);
+    bv_neg_core(nodes, hash_tab, ht_mask, st, bit_pool, uq, neg_q_span);
+    bv_neg_core(nodes, hash_tab, ht_mask, st, bit_pool, ur, neg_r_span);
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        set_bv_bit(bit_pool, quot_out, i, bv_aig.aig_ite(nodes, hash_tab, ht_mask, st, neg_q, bv_bit(bit_pool, neg_q_span, i), bv_bit(bit_pool, uq, i)));
+        set_bv_bit(bit_pool, rem_out, i, bv_aig.aig_ite(nodes, hash_tab, ht_mask, st, sa, bv_bit(bit_pool, neg_r_span, i), bv_bit(bit_pool, ur, i)));
+    }
+
+    // Implied two's-complement identity (exact for all w >= 1, including INT_MIN / -1):
+    //   (b != 0) => (quot_out * b + rem_out == a) mod 2^w
+    // Structural hashing directly shares `quot_out * b + rem_out` with caller expressions!
+    if (usize(root_count) >= roots.len) {
+        oom = true;
+        return;
+    }
+    u32 b_nz = bv_aig.AIG_FALSE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        b_nz = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, b_nz, bv_bit(bit_pool, b, i));
+    }
+    bv_mul_core(nodes, hash_tab, ht_mask, st, bit_pool, quot_out, b, sprod);
+    u32 sc_out = bv_aig.AIG_FALSE;
+    u32 sc_msb = bv_aig.AIG_FALSE;
+    bv_add_core(nodes, hash_tab, ht_mask, st, bit_pool, sprod, rem_out, false, bv_aig.AIG_FALSE, ssum, sc_out, sc_msb);
+    const u32 seq = bv_eq_core(nodes, hash_tab, ht_mask, st, bit_pool, ssum, a);
+    const u32 ax_sdiv = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, b_nz ^ 1, seq);
+    roots[usize(root_count)] = ax_sdiv;
+    root_count += 1;
+}
+
+/// Exact barrel shifter (`mode`: 0 = SHL, 1 = LSHR, 2 = ASHR) with `amt >= w` saturation.
+pub void bv_shift_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    BvSpan a,
+    BvSpan amt,
+    u32 mode,
+    BvSpan dst
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, bit_pool
+{
+    u32 w = a.width;
+    if (w == 0 || w > 128) {
+        return;
+    }
+    u32 amt_w = amt.width;
+    if (amt_w > 128) {
+        amt_w = 128;
+    }
+    const u32 fill = mode == 2 ? bv_bit(bit_pool, a, w - 1) : bv_aig.AIG_FALSE;
+
+    u32[128] cur;
+    u32[128] nxt;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        cur[usize(i)] = bv_bit(bit_pool, a, i);
+    }
+
+    // Stages k = 0..6 cover shifts up to 64 (sum 127); any bit >= 7 or `amt >= w` saturates to `fill`!
+    for (u32 k = 0; k < 7; k++)
+    invariant k <= 7
+    invariant usize(st.node_count) <= nodes.len
+    decreases 7 - k
+    {
+        const u32 step = u32(1) << k;
+        if (step >= w || k >= amt_w) {
+            break;
+        }
+        const u32 sel = bv_bit(bit_pool, amt, k);
+        if (sel == bv_aig.AIG_FALSE) {
+            continue;
+        }
+        for (u32 i = 0; i < w; i++)
+        invariant i <= w
+        invariant usize(st.node_count) <= nodes.len
+        decreases w - i
+        {
+            u32 shifted = fill;
+            if (mode == 0) {
+                if (i >= step) {
+                    shifted = cur[usize(i - step)];
+                }
+            } else {
+                if (i + step < w) {
+                    shifted = cur[usize(i + step)];
+                }
+            }
+            nxt[usize(i)] = bv_aig.aig_ite(nodes, hash_tab, ht_mask, st, sel, shifted, cur[usize(i)]);
+        }
+        for (u32 i = 0; i < w; i++)
+        invariant i <= w
+        decreases w - i
+        {
+            cur[usize(i)] = nxt[usize(i)];
+        }
+    }
+
+    // Saturation check: `overshift = (amt >= w)`.
+    u32 ge_w = bv_aig.AIG_FALSE;
+    if (amt_w > 7) {
+        for (u32 k = 7; k < amt_w; k++)
+        invariant k >= 7
+        invariant k <= amt_w
+        invariant usize(st.node_count) <= nodes.len
+        decreases amt_w - k
+        {
+            ge_w = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, ge_w, bv_bit(bit_pool, amt, k));
+        }
+    }
+    // Check low bits `0..min(amt_w, 8)` >= w (via borrow of `amt_lo - w`).
+    u32 lo_w = amt_w;
+    if (lo_w > 8) {
+        lo_w = 8;
+    }
+    u32 borrow = bv_aig.AIG_FALSE;
+    for (u32 k = 0; k < lo_w; k++)
+    invariant k <= lo_w
+    invariant usize(st.node_count) <= nodes.len
+    decreases lo_w - k
+    {
+        const u32 ak = bv_bit(bit_pool, amt, k);
+        const u32 wk = ((w >> k) & 1) != 0 ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE;
+        const u32 na_w = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, ak ^ 1, wk);
+        const u32 eq_aw = bv_aig.aig_iff(nodes, hash_tab, ht_mask, st, ak, wk);
+        const u32 b_eq = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, borrow, eq_aw);
+        borrow = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, na_w, b_eq);
+    }
+    if (lo_w == 8 || w < (u32(1) << lo_w)) {
+        ge_w = bv_aig.aig_or(nodes, hash_tab, ht_mask, st, ge_w, borrow ^ 1);
+    }
+
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const u32 res = bv_aig.aig_ite(nodes, hash_tab, ht_mask, st, ge_w, fill, cur[usize(i)]);
+        set_bv_bit(bit_pool, dst, i, res);
+    }
+}
+
+/// Bit-manipulation circuits: `OP_BV_POPCOUNT`, `OP_BV_BSWAP`, `OP_BV_CTLZ`, `OP_BV_CTTZ`.
+void bv_bitmanip_core(
+    bv_aig.AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState st,
+    u32[] bit_pool,
+    u16 op,
+    BvSpan a,
+    BvSpan dst
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, bit_pool
+{
+    const u32 w = a.width <= 128 ? a.width : 128;
+    if (w == 0) {
+        return;
+    }
+    if (op == status.OP_BV_BSWAP) {
+        if ((w & 7) != 0) {
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            decreases w - i
+            {
+                set_bv_bit(bit_pool, dst, i, bv_bit(bit_pool, a, i));
+            }
+            return;
+        }
+        const u32 nbytes = w / 8;
+        for (u32 bi = 0; bi < nbytes; bi++)
+        invariant bi <= nbytes
+        decreases nbytes - bi
+        {
+            const u32 dst_byte = nbytes - 1 - bi;
+            for (u32 bit = 0; bit < 8; bit++)
+            invariant bit <= 8
+            decreases 8 - bit
+            {
+                set_bv_bit(bit_pool, dst, dst_byte * 8 + bit, bv_bit(bit_pool, a, bi * 8 + bit));
+            }
+        }
+        return;
+    }
+
+    // Popcount / ctlz / cttz all accumulate a count into `dst` (at most 8 active bits needed).
+    const u32 cnt_w = w < 8 ? w : 8;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        set_bv_bit(bit_pool, dst, i, bv_aig.AIG_FALSE);
+    }
+
+    if (op == status.OP_BV_POPCOUNT) {
+        for (u32 i = 0; i < w; i++)
+        invariant i <= w
+        invariant usize(st.node_count) <= nodes.len
+        decreases w - i
+        {
+            u32 carry = bv_bit(bit_pool, a, i);
+            for (u32 j = 0; j < cnt_w; j++)
+            invariant j <= cnt_w
+            invariant usize(st.node_count) <= nodes.len
+            decreases cnt_w - j
+            {
+                u32 sum = bv_aig.AIG_FALSE;
+                u32 cout = bv_aig.AIG_FALSE;
+                bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, bv_bit(bit_pool, dst, j), carry, bv_aig.AIG_FALSE, sum, cout);
+                set_bv_bit(bit_pool, dst, j, sum);
+                carry = cout;
+            }
+        }
+        return;
+    }
+
+    // CTLZ (from MSB down) or CTTZ (from LSB up): add 1 while `still_zero == 1`.
+    u32 still_zero = bv_aig.AIG_TRUE;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    invariant usize(st.node_count) <= nodes.len
+    decreases w - i
+    {
+        const u32 bit_idx = op == status.OP_BV_CTLZ ? (w - 1 - i) : i;
+        const u32 bit_is_zero = bv_bit(bit_pool, a, bit_idx) ^ 1;
+        still_zero = bv_aig.aig_and(nodes, hash_tab, ht_mask, st, still_zero, bit_is_zero);
+        u32 carry = still_zero;
+        for (u32 j = 0; j < cnt_w; j++)
+        invariant j <= cnt_w
+        invariant usize(st.node_count) <= nodes.len
+        decreases cnt_w - j
+        {
+            u32 sum = bv_aig.AIG_FALSE;
+            u32 cout = bv_aig.AIG_FALSE;
+            bv_aig.aig_full_adder(nodes, hash_tab, ht_mask, st, bv_bit(bit_pool, dst, j), carry, bv_aig.AIG_FALSE, sum, cout);
+            set_bv_bit(bit_pool, dst, j, sum);
+            carry = cout;
+        }
+    }
+}
+
+/// Bit-blast one topological DAG node `ni` into AIG literals.
+bool blast_one_node(
+    const u8[] query,
+    const wire.QueryView qv,
+    u32 ni,
+    const BvSpan[] var_spans,
+    BvSpan[] node_spans,
+    u32[] node_bool_lit,
+    u32[] bit_pool,
+    out u32 bit_used,
+    bv_aig.AigNode[] aig_nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out bv_aig.AigState aig_st,
+    u32[] roots,
+    out u32 root_count,
+    DivCacheEntry[] div_cache,
+    out u32 div_cache_used,
+    out bool oom
+)
+requires usize(ni) < node_spans.len
+requires node_spans.len == node_bool_lit.len
+requires bit_pool.len <= 4_194_304
+requires usize(bit_used) <= bit_pool.len
+requires aig_nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(aig_st.node_count) <= aig_nodes.len
+requires roots.len <= 65_536
+requires usize(root_count) <= roots.len
+requires div_cache.len <= 256
+requires usize(div_cache_used) <= div_cache.len
+ensures usize(bit_used) <= bit_pool.len
+ensures usize(aig_st.node_count) <= aig_nodes.len
+ensures usize(root_count) <= roots.len
+ensures usize(div_cache_used) <= div_cache.len
+modifies node_spans, node_bool_lit, bit_pool, bit_used, aig_nodes, hash_tab, aig_st, roots, root_count, div_cache, div_cache_used, oom
+{
+    const wire.NodeRec nr = wire.get_node(query, qv, ni);
+    const wire.SortRec sr = wire.get_sort(query, qv, nr.sort_id);
+    const u16 op = nr.opcode;
+    if (nr.arg_begin > status.MAX_ARGS) {
+        return false;
+    }
+
+    if (op == status.OP_BOOL_CONST) {
+        node_bool_lit[usize(ni)] = nr.payload0 != 0 ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE;
+        return true;
+    }
+    if (op == status.OP_BV_CONST) {
+        u32 w = sr.param0;
+        if (w == 0 || w > 128) {
+            return false;
+        }
+        const BvSpan sp = alloc_bv(bit_pool, bit_used, w, oom);
+        if (oom) { return false; }
+        u64 lo = 0;
+        u64 hi = 0;
+        wire.get_lit_u128(query, qv, nr.payload0, lo, hi);
+        for (u32 i = 0; i < w; i++)
+        invariant i <= w
+        decreases w - i
+        {
+            u64 bit = 0;
+            if (i < 64) {
+                bit = (lo >> u64(i)) & 1;
+            } else {
+                bit = (hi >> u64(i - 64)) & 1;
+            }
+            set_bv_bit(bit_pool, sp, i, bit != 0 ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE);
+        }
+        node_spans[usize(ni)] = sp;
+        return true;
+    }
+    if (op == status.OP_VAR) {
+        if (usize(nr.payload0) >= var_spans.len) {
+            return false;
+        }
+        const BvSpan vs = var_spans[usize(nr.payload0)];
+        if (sr.kind == status.SORT_BOOL) {
+            node_bool_lit[usize(ni)] = bv_bit(bit_pool, vs, 0);
+        } else {
+            node_spans[usize(ni)] = vs;
+        }
+        return true;
+    }
+
+    // Boolean unary/binary ops
+    if (op == status.OP_NOT && nr.arg_count == 1) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        if (c0 >= ni) { return false; }
+        node_bool_lit[usize(ni)] = node_bool_lit[usize(c0)] ^ 1;
+        return true;
+    }
+    if ((op == status.OP_AND || op == status.OP_OR || op == status.OP_XOR || op == status.OP_IMPLIES)
+        && nr.arg_count == 2) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+        if (c0 >= ni || c1 >= ni) { return false; }
+        const u32 a = node_bool_lit[usize(c0)];
+        const u32 b = node_bool_lit[usize(c1)];
+        if (op == status.OP_AND) {
+            node_bool_lit[usize(ni)] = bv_aig.aig_and(aig_nodes, hash_tab, ht_mask, aig_st, a, b);
+        } else if (op == status.OP_OR) {
+            node_bool_lit[usize(ni)] = bv_aig.aig_or(aig_nodes, hash_tab, ht_mask, aig_st, a, b);
+        } else if (op == status.OP_XOR) {
+            node_bool_lit[usize(ni)] = bv_aig.aig_xor(aig_nodes, hash_tab, ht_mask, aig_st, a, b);
+        } else {
+            node_bool_lit[usize(ni)] = bv_aig.aig_or(aig_nodes, hash_tab, ht_mask, aig_st, a ^ 1, b);
+        }
+        return !aig_st.overflow;
+    }
+
+    if ((op == status.OP_EQ || op == status.OP_NE) && nr.arg_count == 2) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+        if (c0 >= ni || c1 >= ni) { return false; }
+        const wire.NodeRec r0 = wire.get_node(query, qv, c0);
+        const wire.SortRec s0 = wire.get_sort(query, qv, r0.sort_id);
+        u32 eq = bv_aig.AIG_FALSE;
+        if (s0.kind == status.SORT_BOOL) {
+            eq = bv_aig.aig_iff(aig_nodes, hash_tab, ht_mask, aig_st, node_bool_lit[usize(c0)], node_bool_lit[usize(c1)]);
+        } else {
+            eq = bv_eq_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], node_spans[usize(c1)]);
+        }
+        node_bool_lit[usize(ni)] = op == status.OP_EQ ? eq : (eq ^ 1);
+        return !aig_st.overflow;
+    }
+
+    if (op == status.OP_ITE && nr.arg_count == 3) {
+        const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+        const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+        if (cc >= ni || ct >= ni || ce >= ni) { return false; }
+        const u32 cond = node_bool_lit[usize(cc)];
+        if (sr.kind == status.SORT_BOOL) {
+            node_bool_lit[usize(ni)] = bv_aig.aig_ite(
+                aig_nodes, hash_tab, ht_mask, aig_st,
+                cond, node_bool_lit[usize(ct)], node_bool_lit[usize(ce)]
+            );
+        } else {
+            const u32 w = sr.param0 <= 128 ? sr.param0 : 128;
+            const BvSpan dst = alloc_bv(bit_pool, bit_used, w, oom);
+            if (oom) { return false; }
+            const BvSpan ts = node_spans[usize(ct)];
+            const BvSpan es = node_spans[usize(ce)];
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            invariant usize(aig_st.node_count) <= aig_nodes.len
+            decreases w - i
+            {
+                const u32 b = bv_aig.aig_ite(
+                    aig_nodes, hash_tab, ht_mask, aig_st,
+                    cond, bv_bit(bit_pool, ts, i), bv_bit(bit_pool, es, i)
+                );
+                set_bv_bit(bit_pool, dst, i, b);
+            }
+            node_spans[usize(ni)] = dst;
+        }
+        return !aig_st.overflow;
+    }
+
+    // BV Unary operations
+    if (nr.arg_count == 1) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        if (c0 >= ni) { return false; }
+        const BvSpan a = node_spans[usize(c0)];
+        u32 w = sr.param0;
+        if (w == 0 || w > 128) {
+            return false;
+        }
+        const BvSpan dst = alloc_bv(bit_pool, bit_used, w, oom);
+        if (oom) { return false; }
+
+        if (op == status.OP_BV_NOT) {
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            decreases w - i
+            {
+                set_bv_bit(bit_pool, dst, i, bv_bit(bit_pool, a, i) ^ 1);
+            }
+        } else if (op == status.OP_BV_NEG) {
+            bv_neg_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, dst);
+        } else if (op == status.OP_BV_ZEXT || op == status.OP_BV_TRUNC) {
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            decreases w - i
+            {
+                set_bv_bit(bit_pool, dst, i, i < a.width ? bv_bit(bit_pool, a, i) : bv_aig.AIG_FALSE);
+            }
+        } else if (op == status.OP_BV_SEXT) {
+            const u32 sign = a.width > 0 ? bv_bit(bit_pool, a, a.width - 1) : bv_aig.AIG_FALSE;
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            decreases w - i
+            {
+                set_bv_bit(bit_pool, dst, i, i < a.width ? bv_bit(bit_pool, a, i) : sign);
+            }
+        } else if (op == status.OP_BV_EXTRACT) {
+            const u32 lo = nr.payload1;
+            if (lo > 128) { return false; }
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            decreases w - i
+            {
+                set_bv_bit(bit_pool, dst, i, bv_bit(bit_pool, a, lo + i));
+            }
+        } else if (op >= status.OP_BV_POPCOUNT && op <= status.OP_BV_CTTZ) {
+            bv_bitmanip_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, op, a, dst);
+        } else {
+            return false;
+        }
+        node_spans[usize(ni)] = dst;
+        return !aig_st.overflow;
+    }
+
+    // BV Binary operations
+    if (nr.arg_count == 2) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+        if (c0 >= ni || c1 >= ni) { return false; }
+        const BvSpan a = node_spans[usize(c0)];
+        const BvSpan b = node_spans[usize(c1)];
+
+        // Boolean-returning BV predicates (comparisons & overflow predicates)
+        if (sr.kind == status.SORT_BOOL) {
+            if (op == status.OP_BV_ULT) {
+                node_bool_lit[usize(ni)] = bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, false);
+            } else if (op == status.OP_BV_ULE) {
+                node_bool_lit[usize(ni)] = bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, b, a, false) ^ 1;
+            } else if (op == status.OP_BV_SLT) {
+                node_bool_lit[usize(ni)] = bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, true);
+            } else if (op == status.OP_BV_SLE) {
+                node_bool_lit[usize(ni)] = bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, b, a, true) ^ 1;
+            } else if (op == status.OP_BV_USUB_OVF) {
+                node_bool_lit[usize(ni)] = bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, false);
+            } else if (op == status.OP_BV_UADD_OVF || op == status.OP_BV_SADD_OVF || op == status.OP_BV_SSUB_OVF) {
+                const BvSpan tmp = alloc_bv(bit_pool, bit_used, a.width, oom);
+                if (oom) { return false; }
+                u32 cout = bv_aig.AIG_FALSE;
+                u32 cmsb = bv_aig.AIG_FALSE;
+                const bool is_sub = (op == status.OP_BV_SSUB_OVF);
+                bv_add_core(
+                    aig_nodes, hash_tab, ht_mask, aig_st, bit_pool,
+                    a, b, is_sub, is_sub ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE,
+                    tmp, cout, cmsb
+                );
+                if (op == status.OP_BV_UADD_OVF) {
+                    node_bool_lit[usize(ni)] = cout;
+                } else {
+                    node_bool_lit[usize(ni)] = bv_aig.aig_xor(aig_nodes, hash_tab, ht_mask, aig_st, cout, cmsb);
+                }
+            } else if (op == status.OP_BV_UMUL_OVF) {
+                node_bool_lit[usize(ni)] = bv_mul_ovf_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, false);
+            } else if (op == status.OP_BV_SMUL_OVF) {
+                node_bool_lit[usize(ni)] = bv_mul_ovf_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, true);
+            } else {
+                return false;
+            }
+            return !aig_st.overflow;
+        }
+
+        const u32 w = sr.param0 <= 128 ? sr.param0 : 128;
+        const BvSpan dst = alloc_bv(bit_pool, bit_used, w, oom);
+        if (oom) { return false; }
+
+        if (op == status.OP_BV_AND || op == status.OP_BV_OR || op == status.OP_BV_XOR) {
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            invariant usize(aig_st.node_count) <= aig_nodes.len
+            decreases w - i
+            {
+                const u32 ba = bv_bit(bit_pool, a, i);
+                const u32 bb = bv_bit(bit_pool, b, i);
+                u32 r = bv_aig.AIG_FALSE;
+                if (op == status.OP_BV_AND) {
+                    r = bv_aig.aig_and(aig_nodes, hash_tab, ht_mask, aig_st, ba, bb);
+                } else if (op == status.OP_BV_OR) {
+                    r = bv_aig.aig_or(aig_nodes, hash_tab, ht_mask, aig_st, ba, bb);
+                } else {
+                    r = bv_aig.aig_xor(aig_nodes, hash_tab, ht_mask, aig_st, ba, bb);
+                }
+                set_bv_bit(bit_pool, dst, i, r);
+            }
+        } else if (op == status.OP_BV_ADD || op == status.OP_BV_SUB) {
+            u32 cout = bv_aig.AIG_FALSE;
+            u32 cmsb = bv_aig.AIG_FALSE;
+            const bool is_sub = (op == status.OP_BV_SUB);
+            bv_add_core(
+                aig_nodes, hash_tab, ht_mask, aig_st, bit_pool,
+                a, b, is_sub, is_sub ? bv_aig.AIG_TRUE : bv_aig.AIG_FALSE,
+                dst, cout, cmsb
+            );
+        } else if (op == status.OP_BV_MUL) {
+            bv_mul_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, dst);
+        } else if (op == status.OP_BV_UDIV || op == status.OP_BV_UREM
+                   || op == status.OP_BV_SDIV || op == status.OP_BV_SREM) {
+            const bool is_sgn = (op == status.OP_BV_SDIV || op == status.OP_BV_SREM);
+            const bool want_r = (op == status.OP_BV_UREM || op == status.OP_BV_SREM);
+            // Reuse cached `(quot, rem)` if we already blasted this structurally identical `(a, b, is_sgn)` pair!
+            for (u32 di = 0; di < div_cache_used; di++)
+            invariant di <= div_cache_used
+            decreases div_cache_used - di
+            {
+                if (div_cache[usize(di)].is_signed == is_sgn
+                    && bv_span_eq(bit_pool, div_cache[usize(di)].arg_a, a)
+                    && bv_span_eq(bit_pool, div_cache[usize(di)].arg_b, b)) {
+                    node_spans[usize(ni)] = want_r ? div_cache[usize(di)].rem : div_cache[usize(di)].quot;
+                    return true;
+                }
+            }
+            const BvSpan qsp = alloc_bv(bit_pool, bit_used, w, oom);
+            const BvSpan rsp = alloc_bv(bit_pool, bit_used, w, oom);
+            if (oom) { return false; }
+            if (is_sgn) {
+                bv_sdiv_srem_pair(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp);
+            } else {
+                bv_udiv_urem_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp);
+            }
+            if (usize(div_cache_used) < div_cache.len) {
+                div_cache[usize(div_cache_used)].arg_a = a;
+                div_cache[usize(div_cache_used)].arg_b = b;
+                div_cache[usize(div_cache_used)].is_signed = is_sgn;
+                div_cache[usize(div_cache_used)].quot = qsp;
+                div_cache[usize(div_cache_used)].rem = rsp;
+                div_cache_used += 1;
+            }
+            node_spans[usize(ni)] = want_r ? rsp : qsp;
+            return !aig_st.overflow && !oom;
+        } else if (op == status.OP_BV_SHL) {
+            bv_shift_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, 0, dst);
+        } else if (op == status.OP_BV_LSHR) {
+            bv_shift_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, 1, dst);
+        } else if (op == status.OP_BV_ASHR) {
+            bv_shift_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, a, b, 2, dst);
+        } else if (op == status.OP_BV_CONCAT) {
+            // MSB = a, LSB = b
+            for (u32 i = 0; i < w; i++)
+            invariant i <= w
+            decreases w - i
+            {
+                if (i < b.width) {
+                    set_bv_bit(bit_pool, dst, i, bv_bit(bit_pool, b, i));
+                } else {
+                    set_bv_bit(bit_pool, dst, i, bv_bit(bit_pool, a, i - b.width));
+                }
+            }
+        } else {
+            return false;
+        }
+        node_spans[usize(ni)] = dst;
+        return !aig_st.overflow && !oom;
+    }
+
+    return false;
+}
+
+/// Inner QF_BV pipeline operating on caller-allocated arenas.
+u32 solve_bv_inner(
+    const u8[] query,
+    const wire.QueryView qv,
+    BvSpan[] var_spans,
+    BvSpan[] node_spans,
+    u32[] node_bool_lit,
+    u32[] bit_pool,
+    bv_aig.AigNode[] aig_nodes,
+    u32[] hash_tab,
+    u8[] live,
+    u32[] node_sat_var,
+    u32[] roots,
+    u32[] cl_off,
+    u32[] cl_len,
+    u32[] cnf_lits,
+    u8[] model_assign,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, live, node_sat_var, roots, cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+{
+    if (qv.var_count > 4096 || qv.node_count > 16_384 || qv.premise_count > 8192
+        || usize(qv.var_count) > var_spans.len || usize(qv.node_count) > node_spans.len
+        || node_spans.len != node_bool_lit.len || bit_pool.len > 4_194_304
+        || aig_nodes.len < 16 || aig_nodes.len > 131_072
+        || live.len != aig_nodes.len || node_sat_var.len != aig_nodes.len
+        || hash_tab.len != 262_144
+        || roots.len > 65_536 || usize(qv.premise_count) + 1 > roots.len
+        || cl_off.len != cl_len.len || cl_off.len > 1_048_576
+        || cnf_lits.len > 4_194_304 || model_assign.len < 131_072) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_INTERNAL_INVARIANT, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    const u32 ht_mask = 262_143;
+    for (usize i = 0; i < 262_144; i++)
+    invariant i <= 262_144
+    decreases 262_144 - i
+    {
+        hash_tab[i] = bv_aig.AIG_EMPTY_SLOT;
+    }
+
+    // AIG node 0 is reserved for constant FALSE/TRUE.
+    aig_nodes[0].lhs = bv_aig.AIG_EMPTY_SLOT;
+    aig_nodes[0].rhs = bv_aig.AIG_EMPTY_SLOT;
+    bv_aig.AigState aig_st = { .node_count = 1, .overflow = false };
+    u32 bit_used = 0;
+    bool oom = false;
+
+    // Allocate AIG input bits for every query variable.
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    invariant usize(bit_used) <= bit_pool.len
+    invariant usize(aig_st.node_count) <= aig_nodes.len
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        const u32 w = sr.kind == status.SORT_BOOL ? 1 : (sr.param0 <= 128 && sr.param0 > 0 ? sr.param0 : 1);
+        const BvSpan sp = alloc_bv(bit_pool, bit_used, w, oom);
+        if (oom) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+        for (u32 b = 0; b < w; b++)
+        invariant b <= w
+        invariant usize(aig_st.node_count) <= aig_nodes.len
+        decreases w - b
+        {
+            const u32 lit = bv_aig.aig_new_input(aig_nodes, aig_st);
+            set_bv_bit(bit_pool, sp, b, lit);
+        }
+        var_spans[usize(vi)] = sp;
+        if (aig_st.overflow) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+    }
+
+    // Bit-blast all DAG nodes in topological order (division ops also append defining axioms to `roots`).
+    DivCacheEntry[64] div_cache;
+    u32 div_cache_used = 0;
+    u32 root_count = 0;
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    invariant usize(bit_used) <= bit_pool.len
+    invariant usize(aig_st.node_count) <= aig_nodes.len
+    invariant usize(root_count) <= roots.len
+    invariant usize(div_cache_used) <= 64
+    decreases qv.node_count - ni
+    {
+        if (!blast_one_node(
+                query, qv, ni, var_spans, node_spans, node_bool_lit,
+                bit_pool, bit_used, aig_nodes, hash_tab, ht_mask, aig_st,
+                roots, root_count, div_cache, div_cache_used, oom
+            )) {
+            const u32 rcode = (oom || aig_st.overflow) ? status.REASON_WORKSPACE_EXHAUSTED : status.REASON_UNSUPPORTED_OP;
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, rcode, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+    }
+
+    // Collect asserted roots: every premise + negated goal.
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    invariant usize(root_count) <= roots.len
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = wire.get_premise(query, qv, pi);
+        if (pn >= qv.node_count) {
+            return status.TRANSPORT_MALFORMED_QUERY;
+        }
+        if (usize(root_count) >= roots.len) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+            return status.TRANSPORT_OK;
+        }
+        roots[usize(root_count)] = node_bool_lit[usize(pn)];
+        root_count += 1;
+    }
+    if (qv.goal_node >= qv.node_count || usize(root_count) >= roots.len) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+    roots[usize(root_count)] = node_bool_lit[usize(qv.goal_node)] ^ 1;
+    root_count += 1;
+
+    // Lower COI-pruned AIG to Tseitin CNF and run verified CDCL SAT!
+    u32 sat_num_vars = 0;
+    u32 sat_n_cl = 0;
+    u32 sat_n_lits = 0;
+    if (!bv_aig.aig_lower_to_cnf(
+            aig_nodes, aig_st.node_count, roots, root_count,
+            live, node_sat_var, cl_off, cl_len, cnf_lits,
+            sat_num_vars, sat_n_cl, sat_n_lits
+        )) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+    if (usize(sat_num_vars) > model_assign.len) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    wire.ReplyWriter rw = { .pos = 64, .cap = reply.len, .overflow = false };
+    const sat_cdcl.SolveStats st = sat_cdcl.cdcl_solve(
+        sat_num_vars, cl_off, cl_len, sat_n_cl, cnf_lits, sat_n_lits,
+        model_assign, reply, rw, qv.vc_hash, fuel
+    );
+
+    if (st.verdict == sat_cdcl.SAT_RESULT_UNSAT) {
+        if (rw.overflow || rw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 262_144);
+            return status.TRANSPORT_OK;
+        }
+        const u32 total = u32(rw.pos);
+        const u32 proof_len = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(reply, total, status.VERDICT_UNSAT, status.REASON_NONE, fuel.used, 0, 0, 64, proof_len, 0, total);
+        return status.TRANSPORT_OK;
+    }
+
+    if (st.verdict == sat_cdcl.SAT_RESULT_SAT) {
+        wire.ReplyWriter mw = { .pos = 64, .cap = reply.len, .overflow = false };
+        wire.write_u32_le(reply, mw, qv.var_count);
+        for (u32 vi = 0; vi < qv.var_count; vi++)
+        invariant vi <= qv.var_count
+        invariant mw.cap == reply.len
+        decreases qv.var_count - vi
+        {
+            const wire.VarRec vr = wire.get_var(query, qv, vi);
+            const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+            const BvSpan sp = var_spans[usize(vi)];
+            wire.write_u32_le(reply, mw, vi);
+            wire.write_u32_le(reply, mw, u32(sr.kind));
+            wire.write_u32_le(reply, mw, sr.kind == status.SORT_BOOL ? 1 : sp.width);
+            wire.write_u32_le(reply, mw, 0);
+            if (sr.kind == status.SORT_BOOL) {
+                const u32 alit = bv_bit(bit_pool, sp, 0);
+                const u32 nid = alit >> 1;
+                u32 bv = 0;
+                if (usize(nid) < node_sat_var.len) {
+                    const u32 sv = node_sat_var[usize(nid)];
+                    if (sv != bv_aig.AIG_EMPTY_SLOT && usize(sv) < model_assign.len) {
+                        if (model_assign[usize(sv)] == sat_cdcl.ASSIGN_TRUE) {
+                            bv = 1;
+                        }
+                    }
+                }
+                wire.write_u32_le(reply, mw, bv);
+            } else {
+                u64 lo = 0;
+                u64 hi = 0;
+                u32 w = sp.width;
+                if (w > 128) {
+                    w = 128;
+                }
+                for (u32 b = 0; b < w; b++)
+                invariant b <= w
+                decreases w - b
+                {
+                    const u32 alit = bv_bit(bit_pool, sp, b);
+                    const u32 nid = alit >> 1;
+                    bool is_one = false;
+                    if (usize(nid) < node_sat_var.len) {
+                        const u32 sv = node_sat_var[usize(nid)];
+                        if (sv != bv_aig.AIG_EMPTY_SLOT && usize(sv) < model_assign.len) {
+                            if (model_assign[usize(sv)] == sat_cdcl.ASSIGN_TRUE) {
+                                is_one = true;
+                            }
+                        }
+                    }
+                    if (is_one) {
+                        if (b < 64) {
+                            lo = lo | (u64(1) << u64(b));
+                        } else {
+                            hi = hi | (u64(1) << u64(b - 64));
+                        }
+                    }
+                }
+                wire.write_u64_le(reply, mw, lo);
+                wire.write_u64_le(reply, mw, hi);
+            }
+        }
+        if (mw.overflow || mw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 32768);
+            return status.TRANSPORT_OK;
+        }
+        const u32 total = u32(mw.pos);
+        const u32 model_len = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(reply, total, status.VERDICT_SAT, status.REASON_NONE, fuel.used, 64, model_len, 0, 0, 0, total);
+        return status.TRANSPORT_OK;
+    }
+
+    wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, st.reason, fuel.used, 0, 0, 0, 0, 0, 64);
+    return status.TRANSPORT_OK;
+}
+
+/// Public QF_BV entrypoint: allocates bounded fallible arenas and invokes `solve_bv_inner`.
+pub u32 solve_bv_query(
+    const u8[] query,
+    const wire.QueryView qv,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies reply, fuel
+{
+    if (qv.var_count > 4096 || qv.node_count > 16_384 || qv.premise_count > 8192) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    const usize v_cap = qv.var_count > 0 ? usize(qv.var_count) : 1;
+    const usize n_cap = usize(qv.node_count);
+    const usize r_cap = usize(qv.premise_count) + 4096;
+    const usize aig_cap = 131_072;
+    const usize bit_cap = 524_288;
+    const usize cl_cap = 393_216;
+    const usize lit_cap = 1_179_648;
+
+    BvSpan[v_cap] var_spans else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    BvSpan[n_cap] node_spans else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[n_cap] node_bool_lit else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[bit_cap] bit_pool else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bv_aig.AigNode[aig_cap] aig_nodes else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    const usize ht_cap = 262_144;
+    u32[ht_cap] hash_tab else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[aig_cap] live else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[aig_cap] node_sat_var else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[r_cap] roots else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[cl_cap] cl_off else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[cl_cap] cl_len else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[lit_cap] cnf_lits else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[aig_cap] model_assign else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+
+    return solve_bv_inner(
+        query, qv, var_spans, node_spans, node_bool_lit, bit_pool,
+        aig_nodes, hash_tab, live, node_sat_var, roots,
+        cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+    );
+}

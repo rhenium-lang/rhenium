@@ -32,7 +32,7 @@ Rhenium compiles `.rhn` source modules to native x86-64 and AArch64 machine code
   <rect x="340" y="20" width="174" height="90" rx="4" fill="var(--rhn-accent-tint)" stroke="var(--rhn-accent)" stroke-width="1.5"/>
   <text x="427" y="46" text-anchor="middle" fill="var(--rhn-ink)" font-weight="700">VerificationProver</text>
   <text x="427" y="66" text-anchor="middle" fill="var(--rhn-muted)" font-size="11">Tier 1: SSA AI (E-graph)</text>
-  <text x="427" y="84" text-anchor="middle" fill="var(--rhn-muted)" font-size="11">Tier 2: Sliced SMT</text>
+  <text x="427" y="84" text-anchor="middle" fill="var(--rhn-muted)" font-size="11">Tier 2: Self-Hosted SMT</text>
   <text x="427" y="101" text-anchor="middle" fill="var(--rhn-accent-ink)" font-size="10.5">→ .rhcert Proof Kernel</text>
 
   <line x1="514" y1="65" x2="542" y2="65" stroke="var(--rhn-muted)" stroke-width="1.4" marker-end="url(#rhn-arr)"/>
@@ -144,6 +144,7 @@ Two production-grade codebases ship in `examples/` and pass full cross-architect
 
 | Workload | Implementation | Speed / Ratio | Verification Status |
 | --- | --- | ---: | --- |
+| Self-Hosted SMT Solver (`librhenium_smt`) | `smt/*.rhn` (12 modules, CDCL/BV/LIA/NIA/UF/Arrays) | 2.45× faster than Z3 (1,700 VCs) | 0/1,700 mismatches; Stage 1=2=4 bit-exact |
 | PNG Decode (2048×2048 RGBA) | `examples/png/` vs. system `libpng 1.6.37` | 1.35× faster | 188/188 cross-arch parity, 0 `unsafe` |
 | PNG Encode L6 Adaptive (Path A) | `examples/png/` vs. system `libpng 1.6.37` | SHA-256 bit-exact | Proved + `--verify-translation` |
 | IEEE CRC-32 (`clmul_u64x2`) | `zlib.checksum` (PCLMUL / PMULL) | Hardware line-rate | Proved x86-64 & AArch64 |

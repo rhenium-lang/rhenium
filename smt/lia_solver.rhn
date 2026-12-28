@@ -1,0 +1,1999 @@
+//! Complete self-hosted QF_LIA + restricted QF_NIA (McCormick cuts, constant &
+//! symbolic truncating/Euclidean div/mod, integer/bool ITE) + Bounded-Int BV Bridge
+//! solver producing ProofKernel-verified Farkas / RUP certificates and verified models.
+//!
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`).
+module smt.lia_solver;
+
+import smt.bigint;
+import smt.lia_eval;
+import smt.lia_simplex;
+import smt.status;
+import smt.wire;
+
+const u32 SPLIT_BOOL_PAIR = 1;
+const u32 SPLIT_CON_RANGE = 2;
+const u32 SPLIT_ITE_INT = 3;
+const u32 SPLIT_BOOL_EQ = 4;
+
+struct AffineForm {
+    bool valid;
+    bigint.BigInt constant;
+    u32 len;
+    u32[96] vars;
+    bigint.BigInt[96] coeffs;
+}
+
+struct PendingSplit {
+    u32 kind;
+    u32 u0;
+    u32 u1;
+    u32 u2;
+    u32 u3;
+    bool b0;
+    bool b1;
+}
+
+struct SplitCon {
+    u32 term_off;
+    u32 term_len;
+    bigint.BigInt rhs;
+}
+
+struct DivCacheRec {
+    u32 num_node;
+    u32 den_node;
+    bool is_euclid;
+    bool is_symbolic;
+    u32 q_var;
+    u32 r_var;
+}
+
+bool nodes_struct_eq(const u8[] query, const wire.QueryView qv, u32 a, u32 b, u32 depth_rem)
+decreases depth_rem
+{
+    if (a == b) {
+        return true;
+    }
+    if (depth_rem == 0 || a >= qv.node_count || b >= qv.node_count) {
+        return false;
+    }
+    const wire.NodeRec na = wire.get_node(query, qv, a);
+    const wire.NodeRec nb = wire.get_node(query, qv, b);
+    if (na.opcode != nb.opcode || na.sort_id != nb.sort_id || na.arg_count != nb.arg_count) {
+        return false;
+    }
+    if (na.opcode == status.OP_INT_CONST || na.opcode == status.OP_BV_CONST) {
+        u64 alo = 0;
+        u64 ahi = 0;
+        u64 blo = 0;
+        u64 bhi = 0;
+        wire.get_lit_u128(query, qv, na.payload0, alo, ahi);
+        wire.get_lit_u128(query, qv, nb.payload0, blo, bhi);
+        return alo == blo && ahi == bhi && na.payload1 == nb.payload1;
+    }
+    if (na.payload0 != nb.payload0 || na.payload1 != nb.payload1) {
+        return false;
+    }
+    if (na.arg_count == 0) {
+        return true;
+    }
+    if (na.arg_count > 16 || na.arg_begin > status.MAX_ARGS || nb.arg_begin > status.MAX_ARGS) {
+        return false;
+    }
+    for (u32 i = 0; i < na.arg_count; i++)
+    invariant i <= na.arg_count
+    decreases na.arg_count - i
+    {
+        const u32 ca = wire.get_arg(query, qv, na.arg_begin + i);
+        const u32 cb = wire.get_arg(query, qv, nb.arg_begin + i);
+        if (!nodes_struct_eq(query, qv, ca, cb, depth_rem - 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct MulCacheRec {
+    u32 a_node;
+    u32 b_node;
+    u32 z_var;
+}
+
+struct BuildState {
+    u32 split_cnt;
+    u32 split_con_used;
+    u32 split_term_used;
+    u32 div_cnt;
+    u32 mul_cnt;
+    bool has_unmodeled_goal;
+    bool has_nia_relax;
+    bool saw_bitwise;
+    bool overflow;
+}
+
+struct BuildCheckpoint {
+    u32 split_cnt;
+    u32 split_con_used;
+    u32 split_term_used;
+    u32 div_cnt;
+    u32 mul_cnt;
+    bool has_unmodeled_goal;
+    bool has_nia_relax;
+}
+
+struct BranchOut {
+    u32 verdict;
+    u32 proof_node;
+}
+
+/// Return `true` iff every variable and node in `qv` belongs to `{Bool, Int}` arithmetic/bitwise.
+pub bool is_lia_nia_query(const u8[] query, const wire.QueryView qv)
+{
+    bool saw_int = false;
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        if (sr.kind == status.SORT_INT) {
+            saw_int = true;
+        } else if (sr.kind != status.SORT_BOOL) {
+            return false;
+        }
+    }
+    for (u32 ni = 0; ni < qv.node_count; ni++)
+    invariant ni <= qv.node_count
+    decreases qv.node_count - ni
+    {
+        const wire.NodeRec nr = wire.get_node(query, qv, ni);
+        const wire.SortRec sr = wire.get_sort(query, qv, nr.sort_id);
+        if (sr.kind == status.SORT_INT) {
+            saw_int = true;
+        } else if (sr.kind != status.SORT_BOOL) {
+            return false;
+        }
+        const u16 op = nr.opcode;
+        const bool ok_bool = (op == status.OP_VAR || op == status.OP_BOOL_CONST
+            || (op >= status.OP_NOT && op <= status.OP_NE));
+        const bool ok_int = (op == status.OP_INT_CONST
+            || (op >= status.OP_INT_NEG && op <= status.OP_INT_SHR));
+        if (!ok_bool && !ok_int) {
+            return false;
+        }
+    }
+    return saw_int;
+}
+
+void af_set_invalid(out AffineForm dst)
+modifies dst
+{
+    dst.valid = false;
+    dst.constant = bigint.bi_zero();
+    dst.len = 0;
+}
+
+void af_set_const(out AffineForm dst, const bigint.BigInt c)
+modifies dst
+{
+    dst.valid = true;
+    dst.constant = c;
+    dst.len = 0;
+}
+
+void af_set_var(out AffineForm dst, u32 v)
+modifies dst
+{
+    dst.valid = true;
+    dst.constant = bigint.bi_zero();
+    dst.len = 1;
+    dst.vars[0] = v;
+    dst.coeffs[0] = bigint.bi_one();
+}
+
+void af_copy(const AffineForm src, out AffineForm dst)
+modifies dst
+{
+    dst.valid = src.valid;
+    dst.constant = src.constant;
+    u32 n = src.len;
+    if (n > 96) { n = 96; }
+    dst.len = n;
+    for (u32 i = 0; i < n; i++)
+    invariant i <= n
+    invariant n <= 96
+    decreases n - i
+    {
+        dst.vars[usize(i)] = src.vars[usize(i)];
+        dst.coeffs[usize(i)] = src.coeffs[usize(i)];
+    }
+}
+
+void af_add_term(out AffineForm a, u32 v, const bigint.BigInt coeff, out bool ovf)
+modifies a, ovf
+{
+    if (bigint.bi_is_zero(coeff) || ovf) {
+        return;
+    }
+    u32 n = a.len;
+    if (n > 96) { n = 96; }
+    for (u32 i = 0; i < n; i++)
+    invariant i <= n
+    invariant n <= 96
+    decreases n - i
+    {
+        if (a.vars[usize(i)] == v) {
+            a.coeffs[usize(i)] = bigint.bi_add(a.coeffs[usize(i)], coeff, ovf);
+            if (bigint.bi_is_zero(a.coeffs[usize(i)]) && n > 0) {
+                a.vars[usize(i)] = a.vars[usize(n - 1)];
+                a.coeffs[usize(i)] = a.coeffs[usize(n - 1)];
+                a.len = n - 1;
+            }
+            return;
+        }
+    }
+    if (n >= 96) {
+        ovf = true;
+        return;
+    }
+    a.vars[usize(n)] = v;
+    a.coeffs[usize(n)] = coeff;
+    a.len = n + 1;
+}
+
+void af_combine_into(const AffineForm a, const AffineForm b, bool subtract, out AffineForm dst, out bool ovf)
+modifies dst, ovf
+{
+    af_copy(a, dst);
+    dst.constant = subtract ? bigint.bi_sub(a.constant, b.constant, ovf) : bigint.bi_add(a.constant, b.constant, ovf);
+    u32 bn = b.len;
+    if (bn > 96) { bn = 96; }
+    for (u32 i = 0; i < bn; i++)
+    invariant i <= bn
+    invariant bn <= 96
+    decreases bn - i
+    {
+        const bigint.BigInt c = subtract ? bigint.bi_neg(b.coeffs[usize(i)]) : b.coeffs[usize(i)];
+        af_add_term(dst, b.vars[usize(i)], c, ovf);
+    }
+    if (ovf) {
+        dst.valid = false;
+    }
+}
+
+void af_scale_into(const AffineForm a, const bigint.BigInt k, out AffineForm dst, out bool ovf)
+modifies dst, ovf
+{
+    if (bigint.bi_is_zero(k)) {
+        af_set_const(dst, bigint.bi_zero());
+        return;
+    }
+    af_set_const(dst, bigint.bi_mul(a.constant, k, ovf));
+    u32 an = a.len;
+    if (an > 96) { an = 96; }
+    for (u32 i = 0; i < an; i++)
+    invariant i <= an
+    invariant an <= 96
+    decreases an - i
+    {
+        const bigint.BigInt p = bigint.bi_mul(a.coeffs[usize(i)], k, ovf);
+        af_add_term(dst, a.vars[usize(i)], p, ovf);
+    }
+    if (ovf) {
+        dst.valid = false;
+    }
+}
+
+/// Compute sound interval `[out_lo, out_hi]` for an `AffineForm` using current LP variable bounds.
+void af_bounds(
+    const AffineForm a,
+    const lia_simplex.LpVar[] lp_vars,
+    out bool has_lo,
+    out bool has_hi,
+    out bigint.BigInt out_lo,
+    out bigint.BigInt out_hi
+)
+modifies has_lo, has_hi, out_lo, out_hi
+{
+    has_lo = true;
+    has_hi = true;
+    out_lo = a.constant;
+    out_hi = a.constant;
+    bool ovf = false;
+    u32 an = a.len;
+    if (an > 96) { an = 96; }
+    for (u32 i = 0; i < an; i++)
+    invariant i <= an
+    invariant an <= 96
+    decreases an - i
+    {
+        const u32 v = a.vars[usize(i)];
+        const bigint.BigInt c = a.coeffs[usize(i)];
+        if (usize(v) >= lp_vars.len) {
+            has_lo = false;
+            has_hi = false;
+            return;
+        }
+        if (!bigint.bi_is_neg(c)) {
+            if (has_lo && lp_vars[usize(v)].has_lo) {
+                out_lo = bigint.bi_add(out_lo, bigint.bi_mul(c, lp_vars[usize(v)].lo, ovf), ovf);
+            } else {
+                has_lo = false;
+            }
+            if (has_hi && lp_vars[usize(v)].has_hi) {
+                out_hi = bigint.bi_add(out_hi, bigint.bi_mul(c, lp_vars[usize(v)].hi, ovf), ovf);
+            } else {
+                has_hi = false;
+            }
+        } else {
+            if (has_lo && lp_vars[usize(v)].has_hi) {
+                out_lo = bigint.bi_add(out_lo, bigint.bi_mul(c, lp_vars[usize(v)].hi, ovf), ovf);
+            } else {
+                has_lo = false;
+            }
+            if (has_hi && lp_vars[usize(v)].has_lo) {
+                out_hi = bigint.bi_add(out_hi, bigint.bi_mul(c, lp_vars[usize(v)].lo, ovf), ovf);
+            } else {
+                has_hi = false;
+            }
+        }
+        if (ovf) {
+            has_lo = false;
+            has_hi = false;
+            return;
+        }
+    }
+}
+
+/// Add linear inequality `lhs <= rhs + extra_rhs` directly into the LP.
+void add_af_le(
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    const AffineForm lhs,
+    const AffineForm rhs,
+    const bigint.BigInt extra_rhs
+)
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms
+{
+    bool ovf = lp_meta.overflow;
+    AffineForm[1] diff_arr;
+    af_combine_into(lhs, rhs, true, diff_arr[0], ovf);
+    if (ovf || !diff_arr[0].valid) {
+        lp_meta.overflow = true;
+        return;
+    }
+    const bigint.BigInt bound = bigint.bi_add(bigint.bi_neg(diff_arr[0].constant), extra_rhs, ovf);
+    if (ovf) {
+        lp_meta.overflow = true;
+        return;
+    }
+    u32 cnt = diff_arr[0].len;
+    if (cnt > 96) { cnt = 96; }
+    lia_simplex.lp_add_le(
+        lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+        diff_arr[0].vars, diff_arr[0].coeffs, cnt, bound
+    );
+}
+
+/// Store one linear inequality `lhs <= rhs + extra_rhs` into `split_cons[]`/`split_terms[]`.
+bool push_split_con(
+    out BuildState bs,
+    SplitCon[] split_cons,
+    lia_simplex.LpTerm[] split_terms,
+    const AffineForm lhs,
+    const AffineForm rhs,
+    const bigint.BigInt extra_rhs
+)
+modifies bs, split_cons, split_terms
+{
+    bool ovf = bs.overflow;
+    AffineForm[1] diff_arr;
+    af_combine_into(lhs, rhs, true, diff_arr[0], ovf);
+    if (ovf || !diff_arr[0].valid) {
+        bs.overflow = true;
+        return false;
+    }
+    const bigint.BigInt bound = bigint.bi_add(bigint.bi_neg(diff_arr[0].constant), extra_rhs, ovf);
+    u32 cnt = diff_arr[0].len;
+    if (cnt > 96) { cnt = 96; }
+    if (ovf || bs.split_con_used >= 65_536 || usize(bs.split_con_used) >= split_cons.len || split_terms.len > 65_536
+        || bs.split_term_used > 65_536 || usize(bs.split_term_used) + usize(cnt) > split_terms.len) {
+        bs.overflow = true;
+        return false;
+    }
+    const u32 toff = bs.split_term_used;
+    for (u32 i = 0; i < cnt; i++)
+    invariant i <= cnt
+    invariant cnt <= 96
+    decreases cnt - i
+    {
+        const usize p = usize(toff) + usize(i);
+        if (p < split_terms.len) {
+            split_terms[p].var_id = diff_arr[0].vars[usize(i)];
+            split_terms[p].coeff = diff_arr[0].coeffs[usize(i)];
+        }
+    }
+    const u32 cidx = bs.split_con_used;
+    split_cons[usize(cidx)].term_off = toff;
+    split_cons[usize(cidx)].term_len = cnt;
+    split_cons[usize(cidx)].rhs = bound;
+    bs.split_term_used = toff + cnt;
+    bs.split_con_used = cidx + 1;
+    return true;
+}
+
+void push_pending_split(out BuildState bs, PendingSplit[] splits, const PendingSplit sp)
+modifies bs, splits
+{
+    if (bs.split_cnt >= 65_536 || usize(bs.split_cnt) >= splits.len) {
+        bs.overflow = true;
+        return;
+    }
+    splits[usize(bs.split_cnt)] = sp;
+    bs.split_cnt += 1;
+}
+
+/// Emit valid linear McCormick + sign/monotonicity cuts for bilinear product `z = a * b`.
+void emit_mccormick_cuts(
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    u32 z_var,
+    const AffineForm a,
+    const AffineForm b
+)
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms
+{
+    bool has_la = false;
+    bool has_ha = false;
+    bigint.BigInt la = bigint.bi_zero();
+    bigint.BigInt ha = bigint.bi_zero();
+    af_bounds(a, lp_vars, has_la, has_ha, la, ha);
+
+    bool has_lb = false;
+    bool has_hb = false;
+    bigint.BigInt lb = bigint.bi_zero();
+    bigint.BigInt hb = bigint.bi_zero();
+    af_bounds(b, lp_vars, has_lb, has_hb, lb, hb);
+
+    AffineForm[5] tmp;
+    af_set_var(tmp[0], z_var);
+    af_set_const(tmp[1], bigint.bi_zero());
+    bool ovf = false;
+
+    // Sign & monotonicity cuts (valid even when upper bounds are infinite!).
+    if (has_la && !bigint.bi_is_neg(la) && has_lb && !bigint.bi_is_neg(lb)) {
+        const bigint.BigInt prod_lo = bigint.bi_mul(la, lb, ovf);
+        if (!ovf) {
+            af_set_const(tmp[2], prod_lo);
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[2], tmp[0], bigint.bi_zero());
+        }
+        if (bigint.bi_cmp(la, bigint.bi_one()) >= 0) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, b, tmp[0], bigint.bi_zero());
+        }
+        if (bigint.bi_cmp(lb, bigint.bi_one()) >= 0) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, a, tmp[0], bigint.bi_zero());
+        }
+    } else if (has_ha && !bigint.bi_is_neg(bigint.bi_neg(ha)) && has_hb && !bigint.bi_is_neg(bigint.bi_neg(hb))) {
+        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[1], tmp[0], bigint.bi_zero());
+    } else if (has_la && !bigint.bi_is_neg(la) && has_hb && !bigint.bi_is_neg(bigint.bi_neg(hb))) {
+        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[0], tmp[1], bigint.bi_zero());
+    } else if (has_ha && !bigint.bi_is_neg(bigint.bi_neg(ha)) && has_lb && !bigint.bi_is_neg(lb)) {
+        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[0], tmp[1], bigint.bi_zero());
+    }
+
+    // Exact 4-facet McCormick convex/concave envelope when both factors have finite boxes!
+    if (has_la && has_ha && has_lb && has_hb) {
+        ovf = false;
+        af_scale_into(a, lb, tmp[2], ovf);
+        af_scale_into(b, la, tmp[3], ovf);
+        af_combine_into(tmp[2], tmp[3], false, tmp[4], ovf);
+        const bigint.BigInt r1 = bigint.bi_mul(la, lb, ovf);
+        if (!ovf) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[4], tmp[0], r1);
+        }
+        ovf = false;
+        af_scale_into(a, hb, tmp[2], ovf);
+        af_scale_into(b, ha, tmp[3], ovf);
+        af_combine_into(tmp[2], tmp[3], false, tmp[4], ovf);
+        const bigint.BigInt r2 = bigint.bi_mul(ha, hb, ovf);
+        if (!ovf) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[4], tmp[0], r2);
+        }
+        ovf = false;
+        af_scale_into(a, hb, tmp[2], ovf);
+        af_scale_into(b, la, tmp[3], ovf);
+        af_combine_into(tmp[2], tmp[3], false, tmp[4], ovf);
+        const bigint.BigInt r3 = bigint.bi_neg(bigint.bi_mul(la, hb, ovf));
+        if (!ovf) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[0], tmp[4], r3);
+        }
+        ovf = false;
+        af_scale_into(a, lb, tmp[2], ovf);
+        af_scale_into(b, ha, tmp[3], ovf);
+        af_combine_into(tmp[2], tmp[3], false, tmp[4], ovf);
+        const bigint.BigInt r4 = bigint.bi_neg(bigint.bi_mul(ha, lb, ovf));
+        if (!ovf) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tmp[0], tmp[4], r4);
+        }
+    }
+}
+
+/// Linearize an integer DAG node into `dst` (handles QF_LIA, ITE, const/symbolic div/mod, and NIA McCormick cuts).
+void extract_affine(
+    const u8[] query,
+    const wire.QueryView qv,
+    u32 node_id,
+    u32 depth_rem,
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    out BuildState bs,
+    PendingSplit[] splits,
+    SplitCon[] split_cons,
+    lia_simplex.LpTerm[] split_terms,
+    DivCacheRec[] div_cache,
+    MulCacheRec[] mul_cache,
+    out AffineForm dst
+)
+decreases depth_rem
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, dst
+{
+    af_set_invalid(dst);
+    if (depth_rem == 0 || node_id >= qv.node_count || lp_meta.overflow || bs.overflow) {
+        return;
+    }
+    const wire.NodeRec nr = wire.get_node(query, qv, node_id);
+    const u16 op = nr.opcode;
+    if (nr.arg_begin > status.MAX_ARGS) {
+        return;
+    }
+
+    if (op == status.OP_INT_CONST) {
+        u64 lo = 0;
+        u64 hi = 0;
+        wire.get_lit_u128(query, qv, nr.payload0, lo, hi);
+        af_set_const(dst, bigint.bi_from_i128(lo, hi));
+        return;
+    }
+    if (op == status.OP_VAR) {
+        if (nr.payload0 >= qv.var_count) {
+            return;
+        }
+        const wire.VarRec vr = wire.get_var(query, qv, nr.payload0);
+        if ((vr.flags & 2) != 0) {
+            return;
+        }
+        af_set_var(dst, nr.payload0);
+        return;
+    }
+    if (op == status.OP_INT_NEG && nr.arg_count == 1) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        AffineForm[1] a_arr;
+        extract_affine(
+            query, qv, c0, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log,
+            audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, a_arr[0]
+        );
+        if (!a_arr[0].valid) { return; }
+        af_scale_into(a_arr[0], bigint.bi_neg_one(), dst, lp_meta.overflow);
+        return;
+    }
+    if (op == status.OP_ITE && nr.arg_count == 3) {
+        const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+        const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+        const u32 aux = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+        if (lp_meta.overflow) { return; }
+        PendingSplit sp = {
+            .kind = SPLIT_ITE_INT,
+            .u0 = cc, .u1 = ct, .u2 = ce, .u3 = aux,
+            .b0 = false, .b1 = false,
+        };
+        push_pending_split(bs, splits, sp);
+        af_set_var(dst, aux);
+        return;
+    }
+    if (nr.arg_count != 2) {
+        return;
+    }
+    const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+    const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+
+    if (op == status.OP_INT_BIT_AND || op == status.OP_INT_BIT_OR || op == status.OP_INT_BIT_XOR
+        || op == status.OP_INT_SHL || op == status.OP_INT_SHR) {
+        bs.saw_bitwise = true;
+        return;
+    }
+
+    AffineForm[2] ch;
+    extract_affine(
+        query, qv, c0, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log,
+        audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, ch[0]
+    );
+    extract_affine(
+        query, qv, c1, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log,
+        audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, ch[1]
+    );
+    if (!ch[0].valid || !ch[1].valid) {
+        return;
+    }
+
+    if (op == status.OP_INT_ADD || op == status.OP_INT_SUB) {
+        af_combine_into(ch[0], ch[1], op == status.OP_INT_SUB, dst, lp_meta.overflow);
+        return;
+    }
+
+    if (op == status.OP_INT_MUL) {
+        if (ch[0].len == 0) {
+            af_scale_into(ch[1], ch[0].constant, dst, lp_meta.overflow);
+            return;
+        }
+        if (ch[1].len == 0) {
+            af_scale_into(ch[0], ch[1].constant, dst, lp_meta.overflow);
+            return;
+        }
+        for (u32 mi = 0; mi < bs.mul_cnt; mi++)
+        invariant mi <= bs.mul_cnt
+        decreases bs.mul_cnt - mi
+        {
+            if (usize(mi) < mul_cache.len) {
+                const u32 ma = mul_cache[usize(mi)].a_node;
+                const u32 mb = mul_cache[usize(mi)].b_node;
+                const bool same_order = nodes_struct_eq(query, qv, ma, c0, 12)
+                    && nodes_struct_eq(query, qv, mb, c1, 12);
+                const bool swap_order = !same_order
+                    && nodes_struct_eq(query, qv, ma, c1, 12)
+                    && nodes_struct_eq(query, qv, mb, c0, 12);
+                if (same_order || swap_order) {
+                    af_set_var(dst, mul_cache[usize(mi)].z_var);
+                    return;
+                }
+            }
+        }
+        const u32 zv = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+        if (lp_meta.overflow) { return; }
+        bs.has_nia_relax = true;
+        if (bs.mul_cnt < 256 && usize(bs.mul_cnt) < mul_cache.len) {
+            mul_cache[usize(bs.mul_cnt)].a_node = c0;
+            mul_cache[usize(bs.mul_cnt)].b_node = c1;
+            mul_cache[usize(bs.mul_cnt)].z_var = zv;
+            bs.mul_cnt += 1;
+        }
+        emit_mccormick_cuts(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, zv, ch[0], ch[1]);
+        af_set_var(dst, zv);
+        return;
+    }
+
+    if (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_MOD_TRUNC
+        || op == status.OP_INT_DIV_EUCLID || op == status.OP_INT_MOD_EUCLID) {
+        const bool is_euclid = (op == status.OP_INT_DIV_EUCLID || op == status.OP_INT_MOD_EUCLID);
+        const bool is_div = (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_DIV_EUCLID);
+        AffineForm[4] wk;
+
+        // Case 1: Constant nonzero divisor (EXACT linear encoding, both +c and -c!)
+        if (ch[1].len == 0 && !bigint.bi_is_zero(ch[1].constant)) {
+            const bigint.BigInt c = ch[1].constant;
+            const bool c_neg = bigint.bi_is_neg(c);
+            const bigint.BigInt ac = bigint.bi_abs(c);
+            if (bigint.bi_is_one(ac)) {
+                if (is_div) {
+                    if (c_neg) { af_scale_into(ch[0], bigint.bi_neg_one(), dst, lp_meta.overflow); }
+                    else { af_copy(ch[0], dst); }
+                    return;
+                }
+                af_set_const(dst, bigint.bi_zero());
+                return;
+            }
+
+            u32 qv_id = lia_simplex.NO_NODE;
+            for (u32 di = 0; di < bs.div_cnt; di++)
+            invariant di <= bs.div_cnt
+            decreases bs.div_cnt - di
+            {
+                if (usize(di) < div_cache.len && !div_cache[usize(di)].is_symbolic
+                    && div_cache[usize(di)].is_euclid == is_euclid
+                    && nodes_struct_eq(query, qv, div_cache[usize(di)].num_node, c0, 12)
+                    && nodes_struct_eq(query, qv, div_cache[usize(di)].den_node, c1, 12)) {
+                    qv_id = div_cache[usize(di)].q_var;
+                    break;
+                }
+            }
+
+            if (qv_id == lia_simplex.NO_NODE) {
+                qv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                if (lp_meta.overflow) { return; }
+                if (bs.div_cnt < 256 && usize(bs.div_cnt) < div_cache.len) {
+                    div_cache[usize(bs.div_cnt)].num_node = c0;
+                    div_cache[usize(bs.div_cnt)].den_node = c1;
+                    div_cache[usize(bs.div_cnt)].is_euclid = is_euclid;
+                    div_cache[usize(bs.div_cnt)].is_symbolic = false;
+                    div_cache[usize(bs.div_cnt)].q_var = qv_id;
+                    div_cache[usize(bs.div_cnt)].r_var = lia_simplex.NO_NODE;
+                    bs.div_cnt += 1;
+                }
+
+                const bigint.BigInt acm1 = bigint.bi_sub(ac, bigint.bi_one(), lp_meta.overflow);
+                af_set_var(wk[0], qv_id);
+                af_scale_into(wk[0], c, wk[1], lp_meta.overflow);
+                if (lp_meta.overflow) { return; }
+
+                if (is_euclid) {
+                    add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[1], ch[0], bigint.bi_zero());
+                    add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, ch[0], wk[1], acm1);
+                } else {
+                    bool has_nl = false;
+                    bool has_nh = false;
+                    bigint.BigInt nlo = bigint.bi_zero();
+                    bigint.BigInt nhi = bigint.bi_zero();
+                    af_bounds(ch[0], lp_vars, has_nl, has_nh, nlo, nhi);
+                    if (has_nl && !bigint.bi_is_neg(nlo)) {
+                        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[1], ch[0], bigint.bi_zero());
+                        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, ch[0], wk[1], acm1);
+                    } else if (has_nh && !bigint.bi_is_neg(bigint.bi_neg(nhi))) {
+                        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[1], ch[0], acm1);
+                        add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, ch[0], wk[1], bigint.bi_zero());
+                    } else {
+                        af_set_const(wk[2], bigint.bi_zero());
+                        af_set_const(wk[3], bigint.bi_neg_one());
+                        const u32 a_off = bs.split_con_used;
+                        if (!push_split_con(bs, split_cons, split_terms, wk[2], ch[0], bigint.bi_zero())
+                            || !push_split_con(bs, split_cons, split_terms, wk[1], ch[0], bigint.bi_zero())
+                            || !push_split_con(bs, split_cons, split_terms, ch[0], wk[1], acm1)) {
+                            return;
+                        }
+                        const u32 b_off = bs.split_con_used;
+                        if (!push_split_con(bs, split_cons, split_terms, ch[0], wk[3], bigint.bi_zero())
+                            || !push_split_con(bs, split_cons, split_terms, wk[1], ch[0], acm1)
+                            || !push_split_con(bs, split_cons, split_terms, ch[0], wk[1], bigint.bi_zero())) {
+                            return;
+                        }
+                        PendingSplit sp = {
+                            .kind = SPLIT_CON_RANGE,
+                            .u0 = a_off, .u1 = 3, .u2 = b_off, .u3 = 3,
+                            .b0 = false, .b1 = false,
+                        };
+                        push_pending_split(bs, splits, sp);
+                    }
+                }
+            }
+            if (is_div) {
+                af_set_var(dst, qv_id);
+                return;
+            }
+            af_set_var(wk[0], qv_id);
+            af_scale_into(wk[0], c, wk[1], lp_meta.overflow);
+            af_combine_into(ch[0], wk[1], true, dst, lp_meta.overflow);
+            return;
+        }
+
+        // Case 2: Symbolic divisor `num / den` (`QF_NIA` sound linear relaxation when den >= 1 && num >= 0!)
+        bool has_nl = false;
+        bool has_nh = false;
+        bigint.BigInt nlo = bigint.bi_zero();
+        bigint.BigInt nhi = bigint.bi_zero();
+        af_bounds(ch[0], lp_vars, has_nl, has_nh, nlo, nhi);
+        bool has_dl = false;
+        bool has_dh = false;
+        bigint.BigInt dlo = bigint.bi_zero();
+        bigint.BigInt dhi = bigint.bi_zero();
+        af_bounds(ch[1], lp_vars, has_dl, has_dh, dlo, dhi);
+
+        if (has_nl && !bigint.bi_is_neg(nlo) && has_dl && bigint.bi_cmp(dlo, bigint.bi_one()) >= 0) {
+            u32 qv_id = lia_simplex.NO_NODE;
+            u32 rv_id = lia_simplex.NO_NODE;
+            for (u32 di = 0; di < bs.div_cnt; di++)
+            invariant di <= bs.div_cnt
+            decreases bs.div_cnt - di
+            {
+                if (usize(di) < div_cache.len && div_cache[usize(di)].is_symbolic
+                    && nodes_struct_eq(query, qv, div_cache[usize(di)].num_node, c0, 12)
+                    && nodes_struct_eq(query, qv, div_cache[usize(di)].den_node, c1, 12)) {
+                    qv_id = div_cache[usize(di)].q_var;
+                    rv_id = div_cache[usize(di)].r_var;
+                    break;
+                }
+            }
+            if (qv_id == lia_simplex.NO_NODE) {
+                qv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                rv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                const u32 pv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                if (lp_meta.overflow) { return; }
+                bs.has_nia_relax = true;
+                if (bs.div_cnt < 256 && usize(bs.div_cnt) < div_cache.len) {
+                    div_cache[usize(bs.div_cnt)].num_node = c0;
+                    div_cache[usize(bs.div_cnt)].den_node = c1;
+                    div_cache[usize(bs.div_cnt)].is_euclid = is_euclid;
+                    div_cache[usize(bs.div_cnt)].is_symbolic = true;
+                    div_cache[usize(bs.div_cnt)].q_var = qv_id;
+                    div_cache[usize(bs.div_cnt)].r_var = rv_id;
+                    bs.div_cnt += 1;
+                }
+                af_set_var(wk[0], qv_id);
+                af_set_var(wk[1], rv_id);
+                af_set_var(wk[2], pv_id);
+                af_set_const(wk[3], bigint.bi_zero());
+                add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[3], wk[0], bigint.bi_zero());
+                add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[0], ch[0], bigint.bi_zero());
+                add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[3], wk[1], bigint.bi_zero());
+                add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, wk[1], ch[1], bigint.bi_neg_one());
+                AffineForm[1] pr_arr;
+                af_combine_into(wk[2], wk[1], false, pr_arr[0], lp_meta.overflow);
+                add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, pr_arr[0], ch[0], bigint.bi_zero());
+                add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, ch[0], pr_arr[0], bigint.bi_zero());
+                emit_mccormick_cuts(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, pv_id, wk[0], ch[1]);
+            }
+            if (is_div) { af_set_var(dst, qv_id); }
+            else { af_set_var(dst, rv_id); }
+            return;
+        }
+    }
+}
+
+/// Assert Boolean DAG node `node_id` (optionally `negated`) into the LP + pending split stack.
+bool assert_bool_expr(
+    const u8[] query,
+    const wire.QueryView qv,
+    u32 node_id,
+    bool negated,
+    bool from_goal,
+    u32 depth_rem,
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    out BuildState bs,
+    PendingSplit[] splits,
+    SplitCon[] split_cons,
+    lia_simplex.LpTerm[] split_terms,
+    DivCacheRec[] div_cache,
+    MulCacheRec[] mul_cache
+)
+decreases depth_rem
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache
+{
+    if (depth_rem == 0 || node_id >= qv.node_count || lp_meta.overflow || bs.overflow) {
+        if (from_goal) { bs.has_unmodeled_goal = true; }
+        return false;
+    }
+    const wire.NodeRec nr = wire.get_node(query, qv, node_id);
+    const u16 op = nr.opcode;
+    if (nr.arg_begin > status.MAX_ARGS) {
+        if (from_goal) { bs.has_unmodeled_goal = true; }
+        return false;
+    }
+
+    if (op == status.OP_BOOL_CONST) {
+        const bool truth = negated ? (nr.payload0 == 0) : (nr.payload0 != 0);
+        if (!truth) {
+            lia_simplex.lp_mark_false(lp_meta, audit_cons);
+        }
+        return true;
+    }
+    if (op == status.OP_VAR) {
+        if (nr.payload0 < qv.var_count) {
+            const wire.VarRec vr = wire.get_var(query, qv, nr.payload0);
+            if ((vr.flags & 2) != 0) {
+                if (negated) {
+                    lia_simplex.lp_push_upper(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, nr.payload0, bigint.bi_zero());
+                } else {
+                    lia_simplex.lp_push_lower(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, nr.payload0, bigint.bi_one());
+                }
+                return true;
+            }
+        }
+        if (from_goal) { bs.has_unmodeled_goal = true; }
+        return false;
+    }
+    if (op == status.OP_NOT && nr.arg_count == 1) {
+        const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+        return assert_bool_expr(
+            query, qv, c0, !negated, from_goal, depth_rem - 1,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+    }
+    if (op == status.OP_ITE && nr.arg_count == 3) {
+        const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
+        const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
+        const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
+        // (c && (negated ? !t : t)) || (!c && (negated ? !e : e))
+        // Encode via 2 bool-pair splits OR dedicated ITE_BOOL: even cleaner, split on (c => t') && (!c => e')!
+        PendingSplit sp1 = { .kind = SPLIT_BOOL_PAIR, .u0 = cc, .u1 = ct, .u2 = 0, .u3 = 0, .b0 = true, .b1 = negated };
+        PendingSplit sp2 = { .kind = SPLIT_BOOL_PAIR, .u0 = cc, .u1 = ce, .u2 = 0, .u3 = 0, .b0 = false, .b1 = negated };
+        push_pending_split(bs, splits, sp1);
+        push_pending_split(bs, splits, sp2);
+        return !bs.overflow;
+    }
+
+    if (nr.arg_count != 2) {
+        if (from_goal) { bs.has_unmodeled_goal = true; }
+        return false;
+    }
+    const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
+    const u32 c1 = wire.get_arg(query, qv, nr.arg_begin + 1);
+
+    if (op == status.OP_AND) {
+        if (!negated) {
+            const bool aok = assert_bool_expr(
+                query, qv, c0, false, from_goal, depth_rem - 1,
+                lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+                bs, splits, split_cons, split_terms, div_cache, mul_cache
+            );
+            const bool bok = assert_bool_expr(
+                query, qv, c1, false, from_goal, depth_rem - 1,
+                lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+                bs, splits, split_cons, split_terms, div_cache, mul_cache
+            );
+            return aok && bok;
+        }
+        PendingSplit sp = { .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = true, .b1 = true };
+        push_pending_split(bs, splits, sp);
+        return !bs.overflow;
+    }
+    if (op == status.OP_OR) {
+        if (!negated) {
+            PendingSplit sp = { .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = false, .b1 = false };
+            push_pending_split(bs, splits, sp);
+            return !bs.overflow;
+        }
+        const bool aok = assert_bool_expr(
+            query, qv, c0, true, from_goal, depth_rem - 1,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        const bool bok = assert_bool_expr(
+            query, qv, c1, true, from_goal, depth_rem - 1,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        return aok && bok;
+    }
+    if (op == status.OP_IMPLIES) {
+        if (!negated) {
+            PendingSplit sp = { .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = true, .b1 = false };
+            push_pending_split(bs, splits, sp);
+            return !bs.overflow;
+        }
+        const bool aok = assert_bool_expr(
+            query, qv, c0, false, from_goal, depth_rem - 1,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        const bool bok = assert_bool_expr(
+            query, qv, c1, true, from_goal, depth_rem - 1,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        return aok && bok;
+    }
+    if (op == status.OP_XOR) {
+        PendingSplit sp = { .kind = SPLIT_BOOL_EQ, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = negated, .b1 = false };
+        push_pending_split(bs, splits, sp);
+        return !bs.overflow;
+    }
+
+    if (op == status.OP_EQ || op == status.OP_NE) {
+        if (c0 < qv.node_count) {
+            const wire.NodeRec r0 = wire.get_node(query, qv, c0);
+            const wire.SortRec s0 = wire.get_sort(query, qv, r0.sort_id);
+            if (s0.kind == status.SORT_BOOL) {
+                const bool want_same = (op == status.OP_EQ) ? !negated : negated;
+                PendingSplit sp = { .kind = SPLIT_BOOL_EQ, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = want_same, .b1 = false };
+                push_pending_split(bs, splits, sp);
+                return !bs.overflow;
+            }
+        }
+    }
+
+    if (op == status.OP_EQ || op == status.OP_NE || op == status.OP_INT_LT
+        || op == status.OP_INT_LE || op == status.OP_INT_GT || op == status.OP_INT_GE) {
+        u16 eff = op;
+        if (negated) {
+            if (op == status.OP_EQ) { eff = status.OP_NE; }
+            else if (op == status.OP_NE) { eff = status.OP_EQ; }
+            else if (op == status.OP_INT_LT) { eff = status.OP_INT_GE; }
+            else if (op == status.OP_INT_LE) { eff = status.OP_INT_GT; }
+            else if (op == status.OP_INT_GT) { eff = status.OP_INT_LE; }
+            else { eff = status.OP_INT_LT; }
+        }
+        AffineForm[2] sides;
+        extract_affine(
+            query, qv, c0, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log,
+            audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, sides[0]
+        );
+        extract_affine(
+            query, qv, c1, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log,
+            audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, sides[1]
+        );
+        if (!sides[0].valid || !sides[1].valid || lp_meta.overflow || bs.overflow) {
+            if (from_goal) { bs.has_unmodeled_goal = true; }
+            return false;
+        }
+        if (eff == status.OP_INT_LE) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, sides[0], sides[1], bigint.bi_zero());
+            return true;
+        }
+        if (eff == status.OP_INT_LT) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, sides[0], sides[1], bigint.bi_neg_one());
+            return true;
+        }
+        if (eff == status.OP_INT_GE) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, sides[1], sides[0], bigint.bi_zero());
+            return true;
+        }
+        if (eff == status.OP_INT_GT) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, sides[1], sides[0], bigint.bi_neg_one());
+            return true;
+        }
+        if (eff == status.OP_EQ) {
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, sides[0], sides[1], bigint.bi_zero());
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, sides[1], sides[0], bigint.bi_zero());
+            return true;
+        }
+        // eff == OP_NE: lhs <= rhs - 1  OR  rhs <= lhs - 1
+        const u32 a_off = bs.split_con_used;
+        if (!push_split_con(bs, split_cons, split_terms, sides[0], sides[1], bigint.bi_neg_one())) {
+            if (from_goal) { bs.has_unmodeled_goal = true; }
+            return false;
+        }
+        const u32 b_off = bs.split_con_used;
+        if (!push_split_con(bs, split_cons, split_terms, sides[1], sides[0], bigint.bi_neg_one())) {
+            if (from_goal) { bs.has_unmodeled_goal = true; }
+            return false;
+        }
+        PendingSplit sp = { .kind = SPLIT_CON_RANGE, .u0 = a_off, .u1 = 1, .u2 = b_off, .u3 = 1, .b0 = false, .b1 = false };
+        push_pending_split(bs, splits, sp);
+        return !bs.overflow;
+    }
+
+    if (from_goal) { bs.has_unmodeled_goal = true; }
+    return false;
+}
+
+/// Copy newly recorded audit constraints `[start_cid .. lp_meta.audit_count)` into `disj_cons[]`/`disj_terms[]`.
+void snapshot_disj_branch(
+    const lia_simplex.LpMeta lp_meta,
+    u32 start_cid,
+    const lia_simplex.AuditCon[] audit_cons,
+    const lia_simplex.AuditTerm[] audit_terms,
+    out lia_simplex.ProofMeta pm,
+    lia_simplex.AuditCon[] disj_cons,
+    lia_simplex.AuditTerm[] disj_terms,
+    out u32 out_off,
+    out u32 out_len
+)
+modifies pm, disj_cons, disj_terms, out_off, out_len
+{
+    out_off = pm.disj_con_used;
+    out_len = 0;
+    if (lp_meta.audit_count < start_cid || usize(lp_meta.audit_count) > audit_cons.len) {
+        pm.overflow = true;
+        return;
+    }
+    const u32 cnt = lp_meta.audit_count - start_cid;
+    if (disj_cons.len > 65_536 || pm.disj_con_used > 65_536 || usize(pm.disj_con_used) + usize(cnt) > disj_cons.len) {
+        pm.overflow = true;
+        return;
+    }
+    for (u32 i = 0; i < cnt; i++)
+    invariant i <= cnt
+    decreases cnt - i
+    {
+        const lia_simplex.AuditCon src = audit_cons[usize(start_cid) + usize(i)];
+        if (disj_terms.len > 65_536 || pm.disj_term_used > 65_536
+            || src.term_len > 128 || src.term_off > 65_536
+            || usize(src.term_off) + usize(src.term_len) > audit_terms.len
+            || usize(pm.disj_term_used) + usize(src.term_len) > disj_terms.len) {
+            pm.overflow = true;
+            return;
+        }
+        const u32 toff = pm.disj_term_used;
+        for (u32 k = 0; k < src.term_len; k++)
+        invariant k <= src.term_len
+        decreases src.term_len - k
+        {
+            const usize dp = usize(toff) + usize(k);
+            const usize sp = usize(src.term_off) + usize(k);
+            if (dp < disj_terms.len && sp < audit_terms.len) {
+                disj_terms[dp] = audit_terms[sp];
+            }
+        }
+        const usize dci = usize(out_off) + usize(i);
+        if (dci < disj_cons.len) {
+            disj_cons[dci].term_off = toff;
+            disj_cons[dci].term_len = src.term_len;
+            disj_cons[dci].rhs_lo = src.rhs_lo;
+            disj_cons[dci].rhs_hi = src.rhs_hi;
+        }
+        pm.disj_term_used = toff + src.term_len;
+    }
+    pm.disj_con_used = out_off + cnt;
+    out_len = cnt;
+}
+
+/// Branch-and-Bound over Simplex for exact integer feasibility + Farkas/IntBoundSplit tree!
+BranchOut solve_int_linear(
+    const u8[] query,
+    const wire.QueryView qv,
+    u32 depth_rem,
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    bigint.BigRat[] tab,
+    bigint.BigRat[] val,
+    bigint.BigRat[] lo_rat,
+    bigint.BigRat[] hi_rat,
+    u8[] has_lo,
+    u8[] has_hi,
+    u32[] nonbasic_var,
+    u32[] basic_var,
+    bigint.BigRat[] out_vals,
+    out lia_simplex.ProofMeta pm,
+    lia_simplex.ProofNode[] pnodes,
+    lia_simplex.FarkasMult[] mults,
+    u64[] env_lo,
+    u64[] env_hi,
+    u8[] ev_ok,
+    u8[] ev_is_b,
+    u8[] ev_bv,
+    u64[] ev_ilo,
+    u64[] ev_ihi,
+    out status.Fuel fuel
+)
+requires tab.len >= 12288
+requires val.len >= 224
+requires lo_rat.len >= 224
+requires hi_rat.len >= 224
+requires has_lo.len >= 224
+requires has_hi.len >= 224
+requires nonbasic_var.len >= 96
+requires basic_var.len >= 128
+requires out_vals.len >= 96
+requires usize(qv.var_count) <= env_lo.len
+requires env_lo.len == env_hi.len
+requires usize(qv.node_count) <= ev_ok.len
+requires ev_ok.len == ev_is_b.len
+requires ev_ok.len == ev_bv.len
+requires ev_ok.len == ev_ilo.len
+requires ev_ok.len == ev_ihi.len
+decreases depth_rem
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+{
+    BranchOut res = { .verdict = status.VERDICT_UNKNOWN, .proof_node = lia_simplex.NO_NODE };
+    const lia_simplex.SimplexOut sr = lia_simplex.run_simplex(
+        lp_meta, lp_vars, lp_rows, lp_terms,
+        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        pm, pnodes, mults, fuel
+    );
+    if (sr.verdict == lia_simplex.SIMPLEX_UNKNOWN) {
+        return res;
+    }
+    if (sr.verdict == lia_simplex.SIMPLEX_UNSAT) {
+        res.verdict = status.VERDICT_UNSAT;
+        res.proof_node = sr.proof_node;
+        return res;
+    }
+
+    // Check integrality of ALL LP variables (prefer aux/GCD variables first for instant parity cuts!).
+    u32 frac_var = lia_simplex.NO_NODE;
+    u32 nvars = lp_meta.num_vars;
+    if (nvars > lia_simplex.MAX_LP_VARS) { nvars = lia_simplex.MAX_LP_VARS; }
+    u32 vi_rev = nvars;
+    while (vi_rev > 0)
+    invariant vi_rev <= nvars
+    invariant nvars <= lia_simplex.MAX_LP_VARS
+    decreases vi_rev
+    {
+        vi_rev -= 1;
+        if (!bigint.br_is_int(out_vals[usize(vi_rev)])) {
+            frac_var = vi_rev;
+            break;
+        }
+    }
+
+    if (frac_var == lia_simplex.NO_NODE) {
+        for (u32 v = 0; v < qv.var_count; v++)
+        invariant v <= qv.var_count
+        decreases qv.var_count - v
+        {
+            if (v >= 96) {
+                return res;
+            }
+            u64 lo = 0;
+            u64 hi = 0;
+            if (!bigint.bi_to_i128(out_vals[usize(v)].num, lo, hi)) {
+                return res;
+            }
+            env_lo[usize(v)] = lo;
+            env_hi[usize(v)] = hi;
+        }
+        if (lia_eval.check_int_model(query, qv, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi)
+            == lia_eval.EVAL_COUNTEREXAMPLE) {
+            res.verdict = status.VERDICT_SAT;
+            return res;
+        }
+        return res;
+    }
+
+    if (depth_rem == 0 || fuel.remaining == 0 || frac_var >= 96) {
+        return res;
+    }
+    fuel.remaining -= 1;
+    if (fuel.used < 0xFFFF_FFFF_FFFF_FFFF) {
+        fuel.used += 1;
+    }
+    bool ovf = false;
+    const bigint.BigInt fl = bigint.br_floor(out_vals[usize(frac_var)], ovf);
+    const bigint.BigInt cl = bigint.br_ceil(out_vals[usize(frac_var)], ovf);
+    if (ovf) {
+        return res;
+    }
+
+    const lia_simplex.LpCheckpoint cp = lia_simplex.lp_checkpoint(lp_meta);
+    lia_simplex.lp_push_upper(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, frac_var, fl);
+    const BranchOut lres = solve_int_linear(
+        query, qv, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+    );
+    lia_simplex.lp_restore(lp_meta, lp_vars, undo_log, cp);
+    if (lres.verdict == status.VERDICT_SAT) {
+        return lres;
+    }
+
+    lia_simplex.lp_push_lower(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, frac_var, cl);
+    const BranchOut rres = solve_int_linear(
+        query, qv, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+    );
+    lia_simplex.lp_restore(lp_meta, lp_vars, undo_log, cp);
+    if (rres.verdict == status.VERDICT_SAT) {
+        return rres;
+    }
+
+    if (lres.verdict == status.VERDICT_UNSAT && rres.verdict == status.VERDICT_UNSAT) {
+        res.verdict = status.VERDICT_UNSAT;
+        u64 fl_lo = 0;
+        u64 fl_hi = 0;
+        if (lres.proof_node != lia_simplex.NO_NODE && rres.proof_node != lia_simplex.NO_NODE
+            && bigint.bi_to_i128(fl, fl_lo, fl_hi) && pm.node_count < 65_536 && usize(pm.node_count) < pnodes.len) {
+            const u32 nid = pm.node_count;
+            pnodes[usize(nid)].kind = lia_simplex.NODE_INT_SPLIT;
+            pnodes[usize(nid)].a = frac_var;
+            pnodes[usize(nid)].b = lres.proof_node;
+            pnodes[usize(nid)].c = rres.proof_node;
+            pnodes[usize(nid)].d_lo = fl_lo;
+            pnodes[usize(nid)].d_hi = fl_hi;
+            pm.node_count = nid + 1;
+            res.proof_node = nid;
+        }
+    }
+    return res;
+}
+
+/// Apply side `first` (true = branch A, false = branch B) of `sp` onto the LP + split stack.
+void apply_split_side(
+    const u8[] query,
+    const wire.QueryView qv,
+    const PendingSplit sp,
+    bool first,
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    out BuildState bs,
+    PendingSplit[] splits,
+    SplitCon[] split_cons,
+    lia_simplex.LpTerm[] split_terms,
+    DivCacheRec[] div_cache,
+    MulCacheRec[] mul_cache
+)
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache
+{
+    if (sp.kind == SPLIT_BOOL_PAIR) {
+        const u32 nid = first ? sp.u0 : sp.u1;
+        const bool neg = first ? sp.b0 : sp.b1;
+        const bool _ok0 = assert_bool_expr(
+            query, qv, nid, neg, false, 32,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        return;
+    }
+    if (sp.kind == SPLIT_BOOL_EQ) {
+        // want_same == sp.b0:
+        //   if want_same: first=(a=true, b=true), second=(a=false, b=false)
+        //   else:         first=(a=true, b=false), second=(a=false, b=true)
+        const bool neg_a = !first;
+        const bool neg_b = sp.b0 ? !first : first;
+        const bool _ok1 = assert_bool_expr(
+            query, qv, sp.u0, neg_a, false, 32,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        const bool _ok2 = assert_bool_expr(
+            query, qv, sp.u1, neg_b, false, 32,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        return;
+    }
+    if (sp.kind == SPLIT_ITE_INT) {
+        const bool _ok3 = assert_bool_expr(
+            query, qv, sp.u0, !first, false, 32,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        const u32 val_node = first ? sp.u1 : sp.u2;
+        AffineForm[2] ite_af;
+        extract_affine(
+            query, qv, val_node, 32,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache, ite_af[0]
+        );
+        if (ite_af[0].valid) {
+            af_set_var(ite_af[1], sp.u3);
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, ite_af[1], ite_af[0], bigint.bi_zero());
+            add_af_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, ite_af[0], ite_af[1], bigint.bi_zero());
+        } else {
+            bs.has_unmodeled_goal = true;
+        }
+        return;
+    }
+    if (sp.kind == SPLIT_CON_RANGE) {
+        const u32 off = first ? sp.u0 : sp.u2;
+        const u32 cnt = first ? sp.u1 : sp.u3;
+        if (off <= 65_536 && cnt <= 64 && usize(off) + usize(cnt) <= split_cons.len) {
+            for (u32 i = 0; i < cnt; i++)
+            invariant i <= cnt
+            decreases cnt - i
+            {
+                const SplitCon sc = split_cons[usize(off) + usize(i)];
+                if (sc.term_off <= 65_536 && sc.term_len <= 96
+                    && usize(sc.term_off) + usize(sc.term_len) <= split_terms.len) {
+                    u32[96] vs;
+                    bigint.BigInt[96] cs;
+                    for (u32 k = 0; k < sc.term_len; k++)
+                    invariant k <= sc.term_len
+                    decreases sc.term_len - k
+                    {
+                        const usize sp_idx = usize(sc.term_off) + usize(k);
+                        if (sp_idx < split_terms.len) {
+                            vs[usize(k)] = split_terms[sp_idx].var_id;
+                            cs[usize(k)] = split_terms[sp_idx].coeff;
+                        }
+                    }
+                    lia_simplex.lp_add_le(
+                        lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+                        vs, cs, sc.term_len, sc.rhs
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// DPLL(T) Disjunction tree over Simplex + B&B with early pruning & exact DisjunctionSplit proofs.
+BranchOut solve_branch_tree(
+    const u8[] query,
+    const wire.QueryView qv,
+    bool goal_complete,
+    u32 split_depth_rem,
+    out u32 split_budget,
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    out BuildState bs,
+    PendingSplit[] splits,
+    SplitCon[] split_cons,
+    lia_simplex.LpTerm[] split_terms,
+    DivCacheRec[] div_cache,
+    MulCacheRec[] mul_cache,
+    bigint.BigRat[] tab,
+    bigint.BigRat[] val,
+    bigint.BigRat[] lo_rat,
+    bigint.BigRat[] hi_rat,
+    u8[] has_lo,
+    u8[] has_hi,
+    u32[] nonbasic_var,
+    u32[] basic_var,
+    bigint.BigRat[] out_vals,
+    out lia_simplex.ProofMeta pm,
+    lia_simplex.DisjPair[] disjs,
+    lia_simplex.AuditCon[] disj_cons,
+    lia_simplex.AuditTerm[] disj_terms,
+    lia_simplex.ProofNode[] pnodes,
+    lia_simplex.FarkasMult[] mults,
+    u64[] env_lo,
+    u64[] env_hi,
+    u8[] ev_ok,
+    u8[] ev_is_b,
+    u8[] ev_bv,
+    u64[] ev_ilo,
+    u64[] ev_ihi,
+    out status.Fuel fuel
+)
+requires tab.len >= 12288
+requires val.len >= 224
+requires lo_rat.len >= 224
+requires hi_rat.len >= 224
+requires has_lo.len >= 224
+requires has_hi.len >= 224
+requires nonbasic_var.len >= 96
+requires basic_var.len >= 128
+requires out_vals.len >= 96
+requires usize(qv.var_count) <= env_lo.len
+requires env_lo.len == env_hi.len
+requires usize(qv.node_count) <= ev_ok.len
+requires ev_ok.len == ev_is_b.len
+requires ev_ok.len == ev_bv.len
+requires ev_ok.len == ev_ilo.len
+requires ev_ok.len == ev_ihi.len
+decreases split_depth_rem
+modifies split_budget, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, bs, splits, split_cons, split_terms, div_cache, mul_cache, tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, pm, disjs, disj_cons, disj_terms, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+{
+    BranchOut res = { .verdict = status.VERDICT_UNKNOWN, .proof_node = lia_simplex.NO_NODE };
+    if (lp_meta.overflow || bs.overflow) {
+        return res;
+    }
+
+    if (lp_meta.unsat_early) {
+        if (!bs.has_unmodeled_goal && goal_complete) {
+            res.verdict = status.VERDICT_UNSAT;
+            res.proof_node = lia_simplex.record_early_farkas(lp_meta, pm, pnodes, mults);
+        }
+        return res;
+    }
+
+    if (bs.split_cnt > 0) {
+        // Early DPLL(T) LP pruning before expanding disjunctions!
+        if (!bs.has_unmodeled_goal && goal_complete) {
+            const lia_simplex.SimplexOut pre = lia_simplex.run_simplex(
+                lp_meta, lp_vars, lp_rows, lp_terms,
+                tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+                pm, pnodes, mults, fuel
+            );
+            if (pre.verdict == lia_simplex.SIMPLEX_UNSAT) {
+                res.verdict = status.VERDICT_UNSAT;
+                res.proof_node = pre.proof_node;
+                return res;
+            }
+        }
+        if (split_depth_rem == 0 || split_budget == 0 || fuel.remaining == 0) {
+            return res;
+        }
+        split_budget -= 1;
+        fuel.remaining -= 1;
+        if (fuel.used < 0xFFFF_FFFF_FFFF_FFFF) {
+            fuel.used += 1;
+        }
+
+        const u32 sp_idx = bs.split_cnt - 1;
+        if (usize(sp_idx) >= splits.len) {
+            return res;
+        }
+        // Theory-first DPLL(T) split priority: prefer direct linear/ITE splits
+        // (`SPLIT_CON_RANGE`, `SPLIT_ITE_INT`) over Boolean implications (`SPLIT_BOOL_PAIR`)
+        // so early LP pruning eliminates infeasible branches before expanding Ackermann lemmas!
+        u32 best_idx = sp_idx;
+        for (u32 si = 0; si <= sp_idx; si++)
+        invariant si <= sp_idx + 1
+        invariant best_idx <= sp_idx
+        invariant usize(sp_idx) < splits.len
+        decreases sp_idx + 1 - si
+        {
+            const u32 k = splits[usize(si)].kind;
+            if (k == SPLIT_CON_RANGE || k == SPLIT_ITE_INT) {
+                best_idx = si;
+            }
+        }
+        const PendingSplit sp = splits[usize(best_idx)];
+        const PendingSplit saved_top = splits[usize(sp_idx)];
+        splits[usize(best_idx)] = saved_top;
+        bs.split_cnt = sp_idx;
+
+        const lia_simplex.LpCheckpoint lcp = lia_simplex.lp_checkpoint(lp_meta);
+        const BuildCheckpoint bcp = {
+            .split_cnt = bs.split_cnt,
+            .split_con_used = bs.split_con_used,
+            .split_term_used = bs.split_term_used,
+            .div_cnt = bs.div_cnt,
+            .mul_cnt = bs.mul_cnt,
+            .has_unmodeled_goal = bs.has_unmodeled_goal,
+            .has_nia_relax = bs.has_nia_relax,
+        };
+        const u32 base_audit = lp_meta.audit_count;
+
+        // Branch A
+        apply_split_side(
+            query, qv, sp, true, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        u32 a_off = 0;
+        u32 a_len = 0;
+        snapshot_disj_branch(lp_meta, base_audit, audit_cons, audit_terms, pm, disj_cons, disj_terms, a_off, a_len);
+        const BranchOut ares = solve_branch_tree(
+            query, qv, goal_complete, split_depth_rem - 1, split_budget,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache,
+            tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+            pm, disjs, disj_cons, disj_terms, pnodes, mults,
+            env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+        );
+        lia_simplex.lp_restore(lp_meta, lp_vars, undo_log, lcp);
+        bs.split_cnt = bcp.split_cnt;
+        bs.split_con_used = bcp.split_con_used;
+        bs.split_term_used = bcp.split_term_used;
+        bs.div_cnt = bcp.div_cnt;
+        bs.mul_cnt = bcp.mul_cnt;
+        bs.has_unmodeled_goal = bcp.has_unmodeled_goal;
+        bs.has_nia_relax = bcp.has_nia_relax;
+        if (ares.verdict == status.VERDICT_SAT) {
+            splits[usize(best_idx)] = sp;
+            splits[usize(sp_idx)] = saved_top;
+            return ares;
+        }
+
+        // Branch B
+        apply_split_side(
+            query, qv, sp, false, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+        u32 b_off = 0;
+        u32 b_len = 0;
+        snapshot_disj_branch(lp_meta, base_audit, audit_cons, audit_terms, pm, disj_cons, disj_terms, b_off, b_len);
+        const BranchOut bres = solve_branch_tree(
+            query, qv, goal_complete, split_depth_rem - 1, split_budget,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache,
+            tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+            pm, disjs, disj_cons, disj_terms, pnodes, mults,
+            env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+        );
+        lia_simplex.lp_restore(lp_meta, lp_vars, undo_log, lcp);
+        bs.split_cnt = bcp.split_cnt;
+        bs.split_con_used = bcp.split_con_used;
+        bs.split_term_used = bcp.split_term_used;
+        bs.div_cnt = bcp.div_cnt;
+        bs.mul_cnt = bcp.mul_cnt;
+        bs.has_unmodeled_goal = bcp.has_unmodeled_goal;
+        bs.has_nia_relax = bcp.has_nia_relax;
+        if (bres.verdict == status.VERDICT_SAT) {
+            splits[usize(best_idx)] = sp;
+            splits[usize(sp_idx)] = saved_top;
+            return bres;
+        }
+
+        splits[usize(best_idx)] = sp;
+        splits[usize(sp_idx)] = saved_top;
+
+        if (ares.verdict == status.VERDICT_UNSAT && bres.verdict == status.VERDICT_UNSAT) {
+            res.verdict = status.VERDICT_UNSAT;
+            if (!pm.overflow && ares.proof_node != lia_simplex.NO_NODE && bres.proof_node != lia_simplex.NO_NODE
+                && pm.disj_count < 65_536 && usize(pm.disj_count) < disjs.len
+                && pm.node_count < 65_536 && usize(pm.node_count) < pnodes.len) {
+                const u32 didx = pm.disj_count;
+                disjs[usize(didx)].a_off = a_off;
+                disjs[usize(didx)].a_len = a_len;
+                disjs[usize(didx)].b_off = b_off;
+                disjs[usize(didx)].b_len = b_len;
+                pm.disj_count = didx + 1;
+
+                const u32 nid = pm.node_count;
+                pnodes[usize(nid)].kind = lia_simplex.NODE_DISJ_SPLIT;
+                pnodes[usize(nid)].a = didx;
+                pnodes[usize(nid)].b = ares.proof_node;
+                pnodes[usize(nid)].c = bres.proof_node;
+                pnodes[usize(nid)].d_lo = 0;
+                pnodes[usize(nid)].d_hi = 0;
+                pm.node_count = nid + 1;
+                res.proof_node = nid;
+            }
+        }
+        return res;
+    }
+
+    const BranchOut leaf = solve_int_linear(
+        query, qv, 24, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+    );
+    if (leaf.verdict == status.VERDICT_SAT) {
+        return leaf;
+    }
+    if (leaf.verdict == status.VERDICT_UNSAT && !bs.has_unmodeled_goal && goal_complete) {
+        return leaf;
+    }
+    return res;
+}
+
+/// Introduce exact definitional integer variables `z = sum (a_k / g) * x_k` for rows whose
+/// non-fixed coefficients share a GCD `g > 1` not dividing the adjusted RHS. This enables
+/// single-split Kernel-verified `IntBoundSplit` parity/divisibility cuts (`2x - 2y == 1`, etc.).
+void apply_gcd_cuts(
+    out lia_simplex.LpMeta lp_meta,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms
+)
+modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms
+{
+    u32 orig_rows = lp_meta.row_count;
+    if (orig_rows > lia_simplex.MAX_LP_ROWS) {
+        orig_rows = lia_simplex.MAX_LP_ROWS;
+    }
+    u32 added_cuts = 0;
+    for (u32 ri = 0; ri < orig_rows; ri++)
+    invariant ri <= orig_rows
+    invariant orig_rows <= lia_simplex.MAX_LP_ROWS
+    decreases orig_rows - ri
+    {
+        if (lp_meta.overflow || lp_meta.unsat_early || added_cuts >= 8
+            || lp_meta.num_vars >= lia_simplex.MAX_LP_VARS - 2
+            || lp_meta.row_count >= lia_simplex.MAX_LP_ROWS - 4
+            || usize(ri) >= lp_rows.len) {
+            break;
+        }
+        const u32 toff = lp_rows[usize(ri)].term_off;
+        const u32 tlen = lp_rows[usize(ri)].term_len;
+        if (tlen < 2 || tlen > 90 || toff > 65_536 || usize(toff) + usize(tlen) > lp_terms.len) {
+            continue;
+        }
+        bigint.BigInt g = bigint.bi_zero();
+        bigint.BigInt adj_rhs = lp_rows[usize(ri)].rhs;
+        u32 free_cnt = 0;
+        bool ovf = false;
+        for (u32 k = 0; k < tlen; k++)
+        invariant k <= tlen
+        decreases tlen - k
+        {
+            const u32 vid = lp_terms[usize(toff) + usize(k)].var_id;
+            const bigint.BigInt ck = lp_terms[usize(toff) + usize(k)].coeff;
+            if (usize(vid) < lp_vars.len && lp_vars[usize(vid)].has_lo && lp_vars[usize(vid)].has_hi
+                && bigint.bi_cmp(lp_vars[usize(vid)].lo, lp_vars[usize(vid)].hi) == 0) {
+                const bigint.BigInt prod = bigint.bi_mul(ck, lp_vars[usize(vid)].lo, ovf);
+                adj_rhs = bigint.bi_sub(adj_rhs, prod, ovf);
+            } else {
+                const bigint.BigInt ack = bigint.bi_abs(ck);
+                g = bigint.bi_is_zero(g) ? ack : bigint.bi_gcd(g, ack);
+                if (free_cnt < 96) {
+                    free_cnt += 1;
+                }
+            }
+        }
+        if (ovf || free_cnt < 2 || bigint.bi_is_zero(g) || bigint.bi_is_one(g)) {
+            continue;
+        }
+        bigint.BigInt rq = bigint.bi_zero();
+        bigint.BigInt rr = bigint.bi_zero();
+        bigint.bi_divmod_abs(bigint.bi_abs(adj_rhs), g, rq, rr);
+        if (bigint.bi_is_zero(rr)) {
+            continue;
+        }
+        const u32 zv = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+        if (lp_meta.overflow) {
+            break;
+        }
+        u32[96] vs;
+        bigint.BigInt[96] cs;
+        bigint.BigInt[96] ncs;
+        vs[0] = zv;
+        cs[0] = bigint.bi_one();
+        ncs[0] = bigint.bi_neg_one();
+        u32 out_cnt = 1;
+        for (u32 k = 0; k < tlen; k++)
+        invariant k <= tlen
+        invariant out_cnt <= 96
+        decreases tlen - k
+        {
+            const u32 vid = lp_terms[usize(toff) + usize(k)].var_id;
+            const bigint.BigInt ck = lp_terms[usize(toff) + usize(k)].coeff;
+            if (usize(vid) < lp_vars.len && lp_vars[usize(vid)].has_lo && lp_vars[usize(vid)].has_hi
+                && bigint.bi_cmp(lp_vars[usize(vid)].lo, lp_vars[usize(vid)].hi) == 0) {
+                continue;
+            }
+            bigint.BigInt qk = bigint.bi_zero();
+            bigint.BigInt rk = bigint.bi_zero();
+            bigint.bi_divmod_abs(bigint.bi_abs(ck), g, qk, rk);
+            if (bigint.bi_is_neg(ck)) {
+                qk = bigint.bi_neg(qk);
+            }
+            if (out_cnt < 96) {
+                vs[usize(out_cnt)] = vid;
+                cs[usize(out_cnt)] = bigint.bi_neg(qk);
+                ncs[usize(out_cnt)] = qk;
+                out_cnt += 1;
+            }
+        }
+        lia_simplex.lp_add_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, vs, cs, out_cnt, bigint.bi_zero());
+        lia_simplex.lp_add_le(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, vs, ncs, out_cnt, bigint.bi_zero());
+        added_cuts += 1;
+    }
+}
+
+/// Inner worker for `solve_lia_query` operating on caller-allocated arenas.
+u32 solve_lia_inner(
+    const u8[] query,
+    const wire.QueryView qv,
+    lia_simplex.LpVar[] lp_vars,
+    lia_simplex.LpRow[] lp_rows,
+    lia_simplex.LpTerm[] lp_terms,
+    lia_simplex.LpUndoRec[] undo_log,
+    lia_simplex.AuditCon[] audit_cons,
+    lia_simplex.AuditTerm[] audit_terms,
+    PendingSplit[] splits,
+    SplitCon[] split_cons,
+    lia_simplex.LpTerm[] split_terms,
+    DivCacheRec[] div_cache,
+    MulCacheRec[] mul_cache,
+    bigint.BigRat[] tab,
+    bigint.BigRat[] val,
+    bigint.BigRat[] lo_rat,
+    bigint.BigRat[] hi_rat,
+    u8[] has_lo,
+    u8[] has_hi,
+    u32[] nonbasic_var,
+    u32[] basic_var,
+    bigint.BigRat[] out_vals,
+    lia_simplex.DisjPair[] disjs,
+    lia_simplex.AuditCon[] disj_cons,
+    lia_simplex.AuditTerm[] disj_terms,
+    lia_simplex.ProofNode[] pnodes,
+    lia_simplex.FarkasMult[] mults,
+    lia_simplex.SmallBox[] boxes,
+    u64[] env_lo,
+    u64[] env_hi,
+    u8[] ev_ok,
+    u8[] ev_is_b,
+    u8[] ev_bv,
+    u64[] ev_ilo,
+    u64[] ev_ihi,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, split_cons, split_terms, div_cache, mul_cache, tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, disjs, disj_cons, disj_terms, pnodes, mults, boxes, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, reply, fuel
+{
+    if (qv.var_count > lia_simplex.MAX_LP_VARS || qv.node_count > 4096
+        || usize(qv.var_count) > lp_vars.len || usize(qv.var_count) > env_lo.len
+        || env_lo.len != env_hi.len || usize(qv.node_count) > ev_ok.len
+        || ev_ok.len != ev_is_b.len || ev_ok.len != ev_bv.len
+        || ev_ok.len != ev_ilo.len || ev_ok.len != ev_ihi.len
+        || tab.len < 12288 || val.len < 224 || lo_rat.len < 224 || hi_rat.len < 224
+        || has_lo.len < 224 || has_hi.len < 224 || nonbasic_var.len < 96
+        || basic_var.len < 128 || out_vals.len < 96) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    lia_simplex.LpMeta lp_meta = lia_simplex.lp_meta_init(qv.var_count);
+    lia_simplex.ProofMeta pm = lia_simplex.proof_meta_init();
+    BuildState bs = {
+        .split_cnt = 0, .split_con_used = 0, .split_term_used = 0,
+        .div_cnt = 0, .mul_cnt = 0,
+        .has_unmodeled_goal = false, .has_nia_relax = false,
+        .saw_bitwise = false, .overflow = false,
+    };
+
+    // Initialize variable type bounds from VarRec.
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    decreases qv.var_count - vi
+    {
+        lp_vars[usize(vi)].has_lo = false;
+        lp_vars[usize(vi)].has_hi = false;
+        lp_vars[usize(vi)].lo_cid = lia_simplex.NO_CID;
+        lp_vars[usize(vi)].hi_cid = lia_simplex.NO_CID;
+        lp_vars[usize(vi)].lo = bigint.bi_zero();
+        lp_vars[usize(vi)].hi = bigint.bi_zero();
+
+        bool hlo = false;
+        bool hhi = false;
+        bigint.BigInt vlo = bigint.bi_zero();
+        bigint.BigInt vhi = bigint.bi_zero();
+        lia_eval.get_var_type_bounds(query, qv, vi, hlo, hhi, vlo, vhi);
+        if (hlo) {
+            lia_simplex.lp_push_lower(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, vi, vlo);
+        }
+        if (hhi) {
+            lia_simplex.lp_push_upper(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, vi, vhi);
+        }
+    }
+
+    // Assert every premise + negated goal.
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = wire.get_premise(query, qv, pi);
+        const bool _pok = assert_bool_expr(
+            query, qv, pn, false, false, 64,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache
+        );
+    }
+    const bool goal_linear = assert_bool_expr(
+        query, qv, qv.goal_node, true, true, 64,
+        lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+        bs, splits, split_cons, split_terms, div_cache, mul_cache
+    );
+    if (!lp_meta.overflow && !lp_meta.unsat_early) {
+        apply_gcd_cuts(lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms);
+    }
+    pm.base_count = lp_meta.audit_count;
+
+    // 1. Primary path: DPLL(T) + Dual Simplex + Branch-and-Bound + Farkas Proofs!
+    if (!lp_meta.overflow && !bs.overflow) {
+        u32 split_budget = 256;
+        const BranchOut sol = solve_branch_tree(
+            query, qv, goal_linear, 24, split_budget,
+            lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+            bs, splits, split_cons, split_terms, div_cache, mul_cache,
+            tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+            pm, disjs, disj_cons, disj_terms, pnodes, mults,
+            env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+        );
+        if (sol.verdict == status.VERDICT_SAT) {
+            lia_eval.polish_int_model(query, qv, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi);
+            wire.ReplyWriter mw = { .pos = 64, .cap = reply.len, .overflow = false };
+            if (lia_eval.write_int_model(query, qv, env_lo, env_hi, reply, mw) && mw.pos <= 0xFFFF_FFFF) {
+                const u32 total = u32(mw.pos);
+                const u32 mlen = total >= 64 ? total - 64 : 0;
+                wire.write_reply_header(reply, total, status.VERDICT_SAT, status.REASON_NONE, fuel.used, 64, mlen, 0, 0, 0, total);
+                return status.TRANSPORT_OK;
+            }
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 16384);
+            return status.TRANSPORT_OK;
+        }
+        if (sol.verdict == status.VERDICT_UNSAT && sol.proof_node != lia_simplex.NO_NODE) {
+            wire.ReplyWriter pw = { .pos = 64, .cap = reply.len, .overflow = false };
+            if (lia_simplex.serialize_farkas_proof(
+                    reply, pw, qv.vc_hash, sol.proof_node, pm,
+                    audit_cons, audit_terms, disjs, disj_cons, disj_terms, pnodes, mults, boxes
+                ) && pw.pos <= 0xFFFF_FFFF) {
+                const u32 total = u32(pw.pos);
+                const u32 plen = total >= 64 ? total - 64 : 0;
+                wire.write_reply_header(reply, total, status.VERDICT_UNSAT, status.REASON_NONE, fuel.used, 0, 0, 64, plen, 0, total);
+                return status.TRANSPORT_OK;
+            }
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 131_072);
+            return status.TRANSPORT_OK;
+        }
+    }
+
+    // 2. Fallback A: Exact wrap-free Bounded-Int -> QF_BV Bit-Blasting Bridge!
+    //    Handles arbitrary-width bitwise (`&`, `|`, `^`, `<<`, `>>`) + bounded NIA with verified RUP proofs!
+    if (bs.saw_bitwise || bs.has_unmodeled_goal || bs.has_nia_relax || !goal_linear) {
+        const u32 bv_v = lia_eval.try_solve_int_via_bv(query, qv, lp_vars, reply, fuel);
+        if (bv_v == status.VERDICT_UNSAT || bv_v == status.VERDICT_SAT) {
+            return status.TRANSPORT_OK;
+        }
+    }
+
+    // 3. Fallback B: Corner-value concrete counterexample probing (surfaces verified SAT models!).
+    if (lia_eval.probe_int_counterexample(
+            query, qv, lp_vars, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
+        )) {
+        lia_eval.polish_int_model(query, qv, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi);
+        wire.ReplyWriter mw = { .pos = 64, .cap = reply.len, .overflow = false };
+        if (lia_eval.write_int_model(query, qv, env_lo, env_hi, reply, mw) && mw.pos <= 0xFFFF_FFFF) {
+            const u32 total = u32(mw.pos);
+            const u32 mlen = total >= 64 ? total - 64 : 0;
+            wire.write_reply_header(reply, total, status.VERDICT_SAT, status.REASON_NONE, fuel.used, 64, mlen, 0, 0, 0, total);
+            return status.TRANSPORT_OK;
+        }
+    }
+
+    wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_RESOURCE_LIMIT, fuel.used, 0, 0, 0, 0, 0, 64);
+    return status.TRANSPORT_OK;
+}
+
+/// Public QF_LIA / QF_NIA entrypoint: allocates bounded fallible arenas cleanly outside loops!
+pub u32 solve_lia_query(
+    const u8[] query,
+    const wire.QueryView qv,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies reply, fuel
+{
+    if (qv.var_count > lia_simplex.MAX_LP_VARS || qv.node_count > 4096) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    const usize v_cap = usize(lia_simplex.MAX_LP_VARS);
+    const usize r_cap = usize(lia_simplex.MAX_LP_ROWS);
+    const usize tot_cap = usize(lia_simplex.MAX_LP_TOTAL);
+    const usize tab_cap = 12_288;
+    const usize term_cap = 4096;
+    const usize undo_cap = 4096;
+    const usize aud_cap = 1024;
+    const usize aud_t_cap = 8192;
+    const usize sp_cap = 128;
+    const usize sp_c_cap = 512;
+    const usize sp_t_cap = 4096;
+    const usize cache_cap = 32;
+    const usize disj_cap = 256;
+    const usize disj_c_cap = 2048;
+    const usize disj_t_cap = 8192;
+    const usize node_cap = 1024;
+    const usize mult_cap = 8192;
+    const usize box_cap = 64;
+    const usize n_cap = qv.node_count > 0 ? usize(qv.node_count) : 1;
+
+    lia_simplex.LpVar[v_cap] lp_vars else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.LpRow[r_cap] lp_rows else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.LpTerm[term_cap] lp_terms else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.LpUndoRec[undo_cap] undo_log else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.AuditCon[aud_cap] audit_cons else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.AuditTerm[aud_t_cap] audit_terms else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    PendingSplit[sp_cap] splits else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    SplitCon[sp_c_cap] split_cons else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.LpTerm[sp_t_cap] split_terms else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    DivCacheRec[cache_cap] div_cache else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    MulCacheRec[cache_cap] mul_cache else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bigint.BigRat[tab_cap] tab else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bigint.BigRat[tot_cap] val else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bigint.BigRat[tot_cap] lo_rat else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bigint.BigRat[tot_cap] hi_rat else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[tot_cap] has_lo else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[tot_cap] has_hi else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[v_cap] nonbasic_var else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[r_cap] basic_var else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bigint.BigRat[v_cap] out_vals else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.DisjPair[disj_cap] disjs else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.AuditCon[disj_c_cap] disj_cons else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.AuditTerm[disj_t_cap] disj_terms else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.ProofNode[node_cap] pnodes else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.FarkasMult[mult_cap] mults else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    lia_simplex.SmallBox[box_cap] boxes else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u64[v_cap] env_lo else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u64[v_cap] env_hi else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[n_cap] ev_ok else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[n_cap] ev_is_b else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[n_cap] ev_bv else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u64[n_cap] ev_ilo else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u64[n_cap] ev_ihi else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+
+    return solve_lia_inner(
+        query, qv, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
+        splits, split_cons, split_terms, div_cache, mul_cache,
+        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        disjs, disj_cons, disj_terms, pnodes, mults, boxes,
+        env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, reply, fuel
+    );
+}

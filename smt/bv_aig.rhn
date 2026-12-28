@@ -1,0 +1,437 @@
+//! Complemented-edge structurally-hashed And-Inverter Graph (AIG) with
+//! Cone-of-Influence (COI) pruning and deterministic Tseitin CNF lowering.
+//! Pure verified Rhenium (`--smt-solver=none --no-abort-alloc -O2`, zero `unsafe`).
+module smt.bv_aig;
+
+import smt.status;
+
+pub const u32 AIG_FALSE = 0;
+pub const u32 AIG_TRUE = 1;
+pub const u32 AIG_EMPTY_SLOT = 0xFFFF_FFFF;
+
+/// One AIG node: either input (`lhs == rhs == AIG_EMPTY_SLOT`) or AND gate (`lhs & rhs`).
+pub struct AigNode {
+    u32 lhs;
+    u32 rhs;
+}
+
+/// Mutable cursors for AIG construction.
+pub struct AigState {
+    u32 node_count;
+    bool overflow;
+}
+
+/// Canonical hash of an ordered pair `(a, b)` into `[0, ht_mask]`.
+u32 hash_pair(u32 a, u32 b, u32 ht_mask)
+{
+    wrapping {
+        const u32 h1 = a * 2_654_435_761;
+        const u32 h2 = b * 2_246_822_519;
+        const u32 h = (h1 ^ (h2 >> 13) ^ (h2 << 7));
+        return h & ht_mask;
+    }
+}
+
+/// Create a fresh AIG input variable; returns its positive literal `id * 2`.
+pub u32 aig_new_input(AigNode[] nodes, out AigState st)
+requires nodes.len <= 1_048_576
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, st
+{
+    if (st.overflow || usize(st.node_count) >= nodes.len || st.node_count >= 131_070) {
+        st.overflow = true;
+        return AIG_FALSE;
+    }
+    const u32 id = st.node_count;
+    nodes[usize(id)].lhs = AIG_EMPTY_SLOT;
+    nodes[usize(id)].rhs = AIG_EMPTY_SLOT;
+    st.node_count += 1;
+    return id << 1;
+}
+
+/// Structurally hashed AND gate with complemented-edge simplification.
+pub u32 aig_and(AigNode[] nodes, u32[] hash_tab, u32 ht_mask, out AigState st, u32 a_in, u32 b_in)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    if (st.overflow) {
+        return AIG_FALSE;
+    }
+    if (a_in == AIG_FALSE || b_in == AIG_FALSE) {
+        return AIG_FALSE;
+    }
+    if (a_in == AIG_TRUE) {
+        return b_in;
+    }
+    if (b_in == AIG_TRUE) {
+        return a_in;
+    }
+    if (a_in == b_in) {
+        return a_in;
+    }
+    if (a_in == (b_in ^ 1)) {
+        return AIG_FALSE;
+    }
+    const u32 a = a_in <= b_in ? a_in : b_in;
+    const u32 b = a_in <= b_in ? b_in : a_in;
+
+    // Open-addressing structural hash probe (bounded to 16 probes for O(1) guarantee).
+    const u32 h0 = hash_pair(a, b, ht_mask);
+    for (u32 probe = 0; probe < 16; probe++)
+    invariant probe <= 16
+    decreases 16 - probe
+    {
+        u32 slot = 0;
+        wrapping {
+            slot = (h0 + probe) & ht_mask;
+        }
+        if (usize(slot) >= hash_tab.len) {
+            break;
+        }
+        const u32 existing = hash_tab[usize(slot)];
+        if (existing == AIG_EMPTY_SLOT) {
+            if (usize(st.node_count) >= nodes.len || st.node_count >= 131_070) {
+                st.overflow = true;
+                return AIG_FALSE;
+            }
+            const u32 id = st.node_count;
+            nodes[usize(id)].lhs = a;
+            nodes[usize(id)].rhs = b;
+            st.node_count += 1;
+            hash_tab[usize(slot)] = id;
+            return id << 1;
+        }
+        if (existing < st.node_count && usize(existing) < nodes.len) {
+            if (nodes[usize(existing)].lhs == a && nodes[usize(existing)].rhs == b) {
+                return existing << 1;
+            }
+        }
+    }
+
+    // Hash bucket full: allocate gate without inserting into full probe window.
+    if (usize(st.node_count) >= nodes.len || st.node_count >= 131_070) {
+        st.overflow = true;
+        return AIG_FALSE;
+    }
+    const u32 id = st.node_count;
+    nodes[usize(id)].lhs = a;
+    nodes[usize(id)].rhs = b;
+    st.node_count += 1;
+    return id << 1;
+}
+
+pub u32 aig_or(AigNode[] nodes, u32[] hash_tab, u32 ht_mask, out AigState st, u32 a, u32 b)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    return aig_and(nodes, hash_tab, ht_mask, st, a ^ 1, b ^ 1) ^ 1;
+}
+
+pub u32 aig_xor(AigNode[] nodes, u32[] hash_tab, u32 ht_mask, out AigState st, u32 a, u32 b)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    if (a == AIG_FALSE) { return b; }
+    if (b == AIG_FALSE) { return a; }
+    if (a == AIG_TRUE) { return b ^ 1; }
+    if (b == AIG_TRUE) { return a ^ 1; }
+    if (a == b) { return AIG_FALSE; }
+    if (a == (b ^ 1)) { return AIG_TRUE; }
+    const u32 p1 = aig_and(nodes, hash_tab, ht_mask, st, a, b ^ 1);
+    const u32 p2 = aig_and(nodes, hash_tab, ht_mask, st, a ^ 1, b);
+    return aig_or(nodes, hash_tab, ht_mask, st, p1, p2);
+}
+
+pub u32 aig_iff(AigNode[] nodes, u32[] hash_tab, u32 ht_mask, out AigState st, u32 a, u32 b)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    return aig_xor(nodes, hash_tab, ht_mask, st, a, b) ^ 1;
+}
+
+pub u32 aig_ite(AigNode[] nodes, u32[] hash_tab, u32 ht_mask, out AigState st, u32 c, u32 t, u32 e)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st
+{
+    if (c == AIG_TRUE) { return t; }
+    if (c == AIG_FALSE) { return e; }
+    if (t == e) { return t; }
+    if (t == AIG_TRUE) { return aig_or(nodes, hash_tab, ht_mask, st, c, e); }
+    if (t == AIG_FALSE) { return aig_and(nodes, hash_tab, ht_mask, st, c ^ 1, e); }
+    if (e == AIG_TRUE) { return aig_or(nodes, hash_tab, ht_mask, st, c ^ 1, t); }
+    if (e == AIG_FALSE) { return aig_and(nodes, hash_tab, ht_mask, st, c, t); }
+    if (t == (e ^ 1)) { return aig_xor(nodes, hash_tab, ht_mask, st, c, e); }
+    const u32 p1 = aig_and(nodes, hash_tab, ht_mask, st, c, t);
+    const u32 p2 = aig_and(nodes, hash_tab, ht_mask, st, c ^ 1, e);
+    return aig_or(nodes, hash_tab, ht_mask, st, p1, p2);
+}
+
+/// Exact 1-bit full adder on AIG literals.
+pub void aig_full_adder(
+    AigNode[] nodes,
+    u32[] hash_tab,
+    u32 ht_mask,
+    out AigState st,
+    u32 a,
+    u32 b,
+    u32 cin,
+    out u32 sum,
+    out u32 cout
+)
+requires nodes.len <= 1_048_576
+requires hash_tab.len >= 16
+requires hash_tab.len <= 2_097_152
+requires usize(ht_mask) < hash_tab.len
+requires usize(st.node_count) <= nodes.len
+ensures usize(st.node_count) <= nodes.len
+modifies nodes, hash_tab, st, sum, cout
+{
+    const u32 axb = aig_xor(nodes, hash_tab, ht_mask, st, a, b);
+    sum = aig_xor(nodes, hash_tab, ht_mask, st, axb, cin);
+    const u32 ab = aig_and(nodes, hash_tab, ht_mask, st, a, b);
+    const u32 c_axb = aig_and(nodes, hash_tab, ht_mask, st, cin, axb);
+    cout = aig_or(nodes, hash_tab, ht_mask, st, ab, c_axb);
+}
+
+bool emit_cnf_cl1(u32[] cl_off, u32[] cl_len, u32[] cnf_lits, out u32 n_cl, out u32 n_lits, u32 a)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires cnf_lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= cnf_lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= cnf_lits.len
+modifies cl_off, cl_len, cnf_lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 1 > cnf_lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 1;
+    cnf_lits[usize(n_lits)] = a;
+    n_cl += 1;
+    n_lits += 1;
+    return true;
+}
+
+bool emit_cnf_cl2(u32[] cl_off, u32[] cl_len, u32[] cnf_lits, out u32 n_cl, out u32 n_lits, u32 a, u32 b)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires cnf_lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= cnf_lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= cnf_lits.len
+modifies cl_off, cl_len, cnf_lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 2 > cnf_lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 2;
+    cnf_lits[usize(n_lits)] = a;
+    cnf_lits[usize(n_lits) + 1] = b;
+    n_cl += 1;
+    n_lits += 2;
+    return true;
+}
+
+bool emit_cnf_cl3(u32[] cl_off, u32[] cl_len, u32[] cnf_lits, out u32 n_cl, out u32 n_lits, u32 a, u32 b, u32 c)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires cnf_lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= cnf_lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= cnf_lits.len
+modifies cl_off, cl_len, cnf_lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 3 > cnf_lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 3;
+    cnf_lits[usize(n_lits)] = a;
+    cnf_lits[usize(n_lits) + 1] = b;
+    cnf_lits[usize(n_lits) + 2] = c;
+    n_cl += 1;
+    n_lits += 3;
+    return true;
+}
+
+/// Convert an AIG literal to a SAT literal using `node_sat_var[]` (SAT var 0 = constant FALSE!).
+u32 aig_to_sat_lit(const u32[] node_sat_var, u32 aig_lit)
+{
+    if (aig_lit == AIG_FALSE) {
+        return 1;  // !var0 = false (since var 0 is asserted TRUE!)
+    }
+    if (aig_lit == AIG_TRUE) {
+        return 0;  // var0 = true
+    }
+    const u32 nid = aig_lit >> 1;
+    if (usize(nid) >= node_sat_var.len) {
+        return 1;
+    }
+    const u32 sv = node_sat_var[usize(nid)];
+    if (sv >= 131_072) {
+        return 1;
+    }
+    return (sv << 1) | (aig_lit & 1);
+}
+
+/// Cone-of-Influence (COI) mark + Tseitin CNF lowering of an AIG with asserted `roots[0..root_count]`.
+/// Assigns compact SAT variable IDs in `node_sat_var[]` and returns `true` on success.
+pub bool aig_lower_to_cnf(
+    const AigNode[] nodes,
+    u32 node_count,
+    const u32[] roots,
+    u32 root_count,
+    u8[] live,
+    u32[] node_sat_var,
+    u32[] cl_off,
+    u32[] cl_len,
+    u32[] cnf_lits,
+    out u32 out_num_vars,
+    out u32 out_n_cl,
+    out u32 out_n_lits
+)
+requires usize(node_count) <= nodes.len
+requires nodes.len <= 131_072
+requires live.len == nodes.len
+requires node_sat_var.len == nodes.len
+requires usize(root_count) <= roots.len
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires cnf_lits.len <= 4_194_304
+ensures usize(out_n_cl) <= cl_off.len
+ensures usize(out_n_lits) <= cnf_lits.len
+modifies live, node_sat_var, cl_off, cl_len, cnf_lits, out_num_vars, out_n_cl, out_n_lits
+{
+    out_num_vars = 1;
+    out_n_cl = 0;
+    out_n_lits = 0;
+    if (node_count == 0) {
+        return false;
+    }
+
+    for (u32 i = 0; i < node_count; i++)
+    invariant i <= node_count
+    decreases node_count - i
+    {
+        live[usize(i)] = 0;
+        node_sat_var[usize(i)] = AIG_EMPTY_SLOT;
+    }
+
+    // Seed COI from asserted roots.
+    for (u32 ri = 0; ri < root_count; ri++)
+    invariant ri <= root_count
+    decreases root_count - ri
+    {
+        const u32 rlit = roots[usize(ri)];
+        const u32 nid = rlit >> 1;
+        if (nid >= 1 && nid < node_count) {
+            live[usize(nid)] = 1;
+        }
+    }
+
+    // Reverse topological COI sweep (every AND gate's children have strictly smaller node IDs!).
+    u32 ni = node_count;
+    while (ni > 1)
+    invariant ni <= node_count
+    decreases ni
+    {
+        ni -= 1;
+        if (live[usize(ni)] != 0) {
+            const u32 lhs = nodes[usize(ni)].lhs;
+            const u32 rhs = nodes[usize(ni)].rhs;
+            if (lhs != AIG_EMPTY_SLOT) {
+                const u32 lid = lhs >> 1;
+                const u32 rid = rhs >> 1;
+                if (lid >= 1 && lid < node_count) {
+                    live[usize(lid)] = 1;
+                }
+                if (rid >= 1 && rid < node_count) {
+                    live[usize(rid)] = 1;
+                }
+            }
+        }
+    }
+
+    // SAT var 0 = constant TRUE (unit clause [0]).
+    if (!emit_cnf_cl1(cl_off, cl_len, cnf_lits, out_n_cl, out_n_lits, 0)) {
+        return false;
+    }
+
+    // Allocate compact SAT variables for live AIG nodes (inputs and gates).
+    for (u32 id = 1; id < node_count; id++)
+    invariant id <= node_count
+    invariant out_num_vars <= 131_072
+    invariant usize(out_n_cl) <= cl_off.len
+    invariant usize(out_n_lits) <= cnf_lits.len
+    decreases node_count - id
+    {
+        if (live[usize(id)] == 0) {
+            continue;
+        }
+        if (out_num_vars >= 131_072) {
+            return false;
+        }
+        const u32 sv = out_num_vars;
+        out_num_vars += 1;
+        node_sat_var[usize(id)] = sv;
+
+        const u32 lhs = nodes[usize(id)].lhs;
+        const u32 rhs = nodes[usize(id)].rhs;
+        if (lhs != AIG_EMPTY_SLOT) {
+            const u32 z = sv << 1;
+            const u32 a = aig_to_sat_lit(node_sat_var, lhs);
+            const u32 b = aig_to_sat_lit(node_sat_var, rhs);
+            // z <=> (a & b): (!z v a), (!z v b), (z v !a v !b)
+            if (!emit_cnf_cl2(cl_off, cl_len, cnf_lits, out_n_cl, out_n_lits, z ^ 1, a)
+                || !emit_cnf_cl2(cl_off, cl_len, cnf_lits, out_n_cl, out_n_lits, z ^ 1, b)
+                || !emit_cnf_cl3(cl_off, cl_len, cnf_lits, out_n_cl, out_n_lits, z, a ^ 1, b ^ 1)) {
+                return false;
+            }
+        }
+    }
+
+    // Emit unit clauses asserting every root literal.
+    for (u32 ri = 0; ri < root_count; ri++)
+    invariant ri <= root_count
+    invariant usize(out_n_cl) <= cl_off.len
+    invariant usize(out_n_lits) <= cnf_lits.len
+    decreases root_count - ri
+    {
+        const u32 slit = aig_to_sat_lit(node_sat_var, roots[usize(ri)]);
+        if (!emit_cnf_cl1(cl_off, cl_len, cnf_lits, out_n_cl, out_n_lits, slit)) {
+            return false;
+        }
+    }
+    return true;
+}

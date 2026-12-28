@@ -105,6 +105,29 @@ namespace Rhenium
 			return FormatUInt128(static_cast<UInt128>(v));
 		}
 
+		bool ParseDecimalUInt128(std::string_view text, UInt128& out)
+		{
+			if (text.empty())
+				return false;
+			std::size_t i = 0;
+			if (text[0] == '+')
+				i = 1;
+			if (i == text.size())
+				return false;
+			UInt128 acc = 0;
+			for (; i < text.size(); ++i)
+			{
+				if (text[i] < '0' || text[i] > '9')
+					return false;
+				const unsigned d = static_cast<unsigned>(text[i] - '0');
+				if (acc > ((~UInt128{0}) - d) / 10)
+					return false;
+				acc = acc * 10 + d;
+			}
+			out = acc;
+			return true;
+		}
+
 		bool ParseDecimalInt128(std::string_view text, Int128& out)
 		{
 			if (text.empty())
@@ -193,6 +216,7 @@ namespace Rhenium
 		enum class IRInstKind : std::uint8_t
 		{
 			Alloca,
+			GetElementPtr,
 			Load,
 			Store,
 			Add,
@@ -222,6 +246,7 @@ namespace Rhenium
 			Ret,
 			Unreachable,
 			Call,
+			InlineAsmBarrier,
 			Other,
 		};
 
@@ -257,12 +282,19 @@ namespace Rhenium
 			std::string              result;  // e.g. "%binary" or "%0"
 			IRType                   type;    // result / primary operand type
 			IRType                   src_type;
-			bool                     nsw      = false;
-			bool                     nuw      = false;
-			bool                     exact    = false;
-			bool                     disjoint = false;
-			bool                     nneg     = false;
-			ICmpPred                 pred     = ICmpPred::Eq;
+			bool                     nsw                = false;
+			bool                     nuw                = false;
+			bool                     exact              = false;
+			bool                     disjoint           = false;
+			bool                     nneg               = false;
+			bool                     inbounds           = false;
+			bool                     nusw               = false;
+			bool                     is_volatile        = false;
+			bool                     is_atomic          = false;
+			bool                     has_dynamic_alloca = false;
+			bool                     switch_parse_failed = false;
+			std::uint64_t            align              = 1;
+			ICmpPred                 pred               = ICmpPred::Eq;
 			std::vector<IROperand>   operands;
 			std::vector<PhiIncoming> phi_incomings;
 			std::vector<SwitchCase>  switch_cases;
@@ -286,14 +318,27 @@ namespace Rhenium
 			IRType      type;
 			std::string name;
 			std::string ext_attr;  // "", "zeroext", or "signext"
+			bool        is_noundef           = false;
+			bool        is_nonnull           = false;
+			bool        is_inreg             = false;
+			bool        is_sret_or_byval     = false;
+			bool        has_deref_or_range   = false;
+			std::string abi_extra_attrs;
 		};
 
 		struct IRFunction
 		{
 			std::string          name;
-			bool                 is_internal = false;
+			bool                 is_internal        = false;
+			bool                 is_variadic        = false;
+			std::string          calling_conv;
 			IRType               ret_type;
 			std::string          ret_ext_attr;  // "", "zeroext", or "signext"
+			bool                 ret_noundef        = false;
+			bool                 ret_nonnull        = false;
+			bool                 ret_has_range      = false;
+			Int128               ret_range_lo       = 0;
+			Int128               ret_range_hi       = 0;
 			std::vector<IRParam> params;
 			std::vector<IRBlock> blocks;
 			bool                 calls_abort            = false;
@@ -302,6 +347,7 @@ namespace Rhenium
 			bool                 calls_builtin_calloc   = false;
 			bool                 has_literal_ret_poison = false;
 			bool                 has_unreachable        = false;
+			std::size_t          ct_barrier_count       = 0;
 		};
 
 		struct IRDecl
@@ -314,12 +360,22 @@ namespace Rhenium
 			std::string              raw_line;
 		};
 
+		struct IRGlobal
+		{
+			std::string name;
+			bool        is_internal      = false;
+			bool        is_external_decl = false;
+			std::string raw_line;
+		};
+
 		struct IRModule
 		{
 			std::unordered_map<std::string, std::string> attr_groups;
 			std::unordered_map<std::string, IRDecl>      decls;
+			std::unordered_map<std::string, IRGlobal>    globals;
 			std::vector<IRFunction>                      functions;
 			std::unordered_map<std::string, std::size_t> func_index;
+			std::size_t                                  unparsed_defines = 0;
 		};
 
 		std::string_view Trim(std::string_view s)
@@ -675,7 +731,7 @@ namespace Rhenium
 				if (!tok.empty())
 					toks.push_back(std::move(tok));
 			}
-			// Walk tokens after `define`, skipping linkage/attributes to find return type.
+			// Walk tokens after `define`, preserving linkage, calling conv, and return attributes.
 			std::string ret_tok;
 			for (std::size_t i = 0; i < toks.size(); ++i)
 			{
@@ -685,6 +741,18 @@ namespace Rhenium
 				if (t == "internal" || t == "private")
 				{
 					fn.is_internal = true;
+					continue;
+				}
+				if (t == "fastcc" || t == "coldcc" || t == "ccc" || t == "tailcc"
+				    || t == "preserve_mostcc" || t == "preserve_allcc" || t == "swiftcc"
+				    || t == "ghccc" || t == "webkit_jscc" || t == "anyregcc")
+				{
+					fn.calling_conv = t;
+					continue;
+				}
+				if (t == "cc" && i + 1 < toks.size())
+				{
+					fn.calling_conv = "cc " + toks[++i];
 					continue;
 				}
 				if (t == "align" && i + 1 < toks.size())
@@ -697,8 +765,46 @@ namespace Rhenium
 					fn.ret_ext_attr = t;
 					continue;
 				}
+				if (t == "noundef")
+				{
+					fn.ret_noundef = true;
+					continue;
+				}
+				if (t == "nonnull")
+				{
+					fn.ret_nonnull = true;
+					continue;
+				}
+				if (t.rfind("range(", 0) == 0 && t.back() == ')')
+				{
+					const std::string_view inner =
+						Trim(std::string_view(t).substr(6, t.size() - 7));
+					const auto parts = SplitTopLevel(inner, ',');
+					if (parts.size() == 2)
+					{
+						std::size_t p0 = 0;
+						(void)ReadToken(parts[0], p0);  // iN type
+						const std::string lo_s = ReadToken(parts[0], p0);
+						const std::string hi_s = std::string(Trim(parts[1]));
+						Int128            lo   = 0;
+						Int128            hi   = 0;
+						if (ParseDecimalInt128(lo_s, lo) && ParseDecimalInt128(hi_s, hi))
+						{
+							fn.ret_has_range = true;
+							fn.ret_range_lo  = lo;
+							fn.ret_range_hi  = hi;
+						}
+					}
+					continue;
+				}
 				if (IsReturnOrParamAttr(t))
 					continue;
+				if (t == "ptr" && i + 1 < toks.size()
+				    && toks[i + 1].rfind("addrspace(", 0) == 0)
+				{
+					ret_tok = t + " " + toks[++i];
+					continue;
+				}
 				ret_tok = t;
 			}
 			fn.ret_type = ParseType(ret_tok);
@@ -712,16 +818,44 @@ namespace Rhenium
 				for (const std::string& p_str: SplitTopLevel(params_sv, ','))
 				{
 					if (p_str == "...")
+					{
+						fn.is_variadic = true;
 						continue;
-					std::size_t ppos = 0;
+					}
+					std::size_t ppos   = 0;
 					std::string ty_tok = ReadToken(p_str, ppos);
-					IRParam     param;
+					if (ty_tok == "ptr")
+					{
+						const std::size_t saved = ppos;
+						std::string       nxt   = ReadToken(p_str, ppos);
+						if (nxt.rfind("addrspace(", 0) == 0)
+							ty_tok += " " + nxt;
+						else
+							ppos = saved;
+					}
+					IRParam param;
 					param.type = ParseType(ty_tok);
 					while (ppos < p_str.size())
 					{
 						std::string tok = ReadToken(p_str, ppos);
 						if (tok == "zeroext" || tok == "signext")
 							param.ext_attr = std::move(tok);
+						else if (tok == "noundef")
+							param.is_noundef = true;
+						else if (tok == "nonnull")
+							param.is_nonnull = true;
+						else if (tok == "inreg")
+							param.is_inreg = true;
+						else if (tok == "sret" || tok.rfind("sret(", 0) == 0 || tok == "byval"
+						         || tok.rfind("byval(", 0) == 0 || tok.rfind("byref(", 0) == 0)
+						{
+							param.is_sret_or_byval = true;
+							param.abi_extra_attrs += tok + ";";
+						}
+						else if (tok.rfind("dereferenceable(", 0) == 0
+						         || tok.rfind("dereferenceable_or_null(", 0) == 0
+						         || tok.rfind("range(", 0) == 0)
+							param.has_deref_or_range = true;
 						else if (!tok.empty() && tok[0] == '%')
 							param.name = std::move(tok);
 					}
@@ -768,27 +902,108 @@ namespace Rhenium
 			if (op == "tail" || op == "musttail" || op == "notail")
 				op = ReadToken(rhs, pos);
 
+			auto parse_align_from_parts = [](const std::vector<std::string>& parts,
+			                                 std::size_t                     start_idx) -> std::uint64_t
+			{
+				for (std::size_t i = start_idx; i < parts.size(); ++i)
+				{
+					std::size_t p = 0;
+					while (p < parts[i].size())
+					{
+						const std::string tok = ReadToken(parts[i], p);
+						if (tok == "align")
+						{
+							const std::string ntok = ReadToken(parts[i], p);
+							UInt128           av   = 0;
+							if (ParseDecimalUInt128(ntok, av) && av >= 1u && av <= 4096u
+							    && (av & (av - 1u)) == 0u)
+								return static_cast<std::uint64_t>(av);
+						}
+					}
+				}
+				return 1u;
+			};
+
 			if (op == "alloca")
 			{
 				inst.kind = IRInstKind::Alloca;
 				inst.type = ParseType(ReadToken(rhs, pos));
+				const auto parts = SplitTopLevel(rhs, ',');
+				// Detect dynamic / multi-element alloca (`alloca T, iN count`) vs `align N`.
+				if (parts.size() >= 2)
+				{
+					std::size_t       p1  = 0;
+					const std::string tok = ReadToken(parts[1], p1);
+					if (tok != "align" && tok != "addrspace" && tok.rfind("addrspace(", 0) != 0
+					    && !tok.empty() && tok[0] != '!')
+					{
+						const IRType      cty  = ParseType(tok);
+						const std::string cval = ReadToken(parts[1], p1);
+						const IROperand   cop  = ParseOperand(cval, cty);
+						if (!(cop.kind == IROperand::Kind::IntConst && cop.int_val == 1))
+							inst.has_dynamic_alloca = true;
+					}
+				}
+				inst.align = parse_align_from_parts(parts, 1);
+				return inst;
+			}
+			if (op == "getelementptr")
+			{
+				inst.kind = IRInstKind::GetElementPtr;
+				std::string tok = ReadToken(rhs, pos);
+				while (tok == "inbounds" || tok == "nuw" || tok == "nusw")
+				{
+					if (tok == "inbounds")
+						inst.inbounds = true;
+					else if (tok == "nuw")
+						inst.nuw = true;
+					else if (tok == "nusw")
+						inst.nusw = true;
+					tok = ReadToken(rhs, pos);
+				}
+				inst.src_type = ParseType(tok);
+				inst.type     = ParseType("ptr");
+				const std::size_t comma = rhs.find(',', pos);
+				if (comma != std::string_view::npos)
+				{
+					const auto parts = SplitTopLevel(Trim(rhs.substr(comma + 1)), ',');
+					for (const std::string& p: parts)
+					{
+						std::size_t pp = 0;
+						std::string ty_tok = ReadToken(p, pp);
+						while (ty_tok == "inrange")
+							ty_tok = ReadToken(p, pp);
+						if (ty_tok.empty() || ty_tok[0] == '!')
+							break;
+						const IRType      pt      = ParseType(ty_tok);
+						const std::string val_tok = ReadToken(p, pp);
+						inst.operands.push_back(ParseOperand(val_tok, pt));
+					}
+				}
 				return inst;
 			}
 			if (op == "load")
 			{
 				inst.kind = IRInstKind::Load;
 				std::string t = ReadToken(rhs, pos);
-				if (t == "atomic" || t == "volatile")
+				while (t == "atomic" || t == "volatile")
+				{
+					if (t == "atomic")
+						inst.is_atomic = true;
+					if (t == "volatile")
+						inst.is_volatile = true;
 					t = ReadToken(rhs, pos);
+				}
 				inst.type = ParseType(t);
 				const auto parts = SplitTopLevel(rhs, ',');
 				if (parts.size() >= 2)
 				{
-					std::size_t p2 = 0;
-					(void)ReadToken(parts[1], p2);  // ptr type
-					const std::string ptr_tok = ReadToken(parts[1], p2);
-					inst.operands.push_back(ParseOperand(ptr_tok, ParseType("ptr")));
+					std::size_t       p2   = 0;
+					const std::string pty  = ReadToken(parts[1], p2);
+					const std::string ptok = ReadToken(parts[1], p2);
+					inst.operands.push_back(ParseOperand(ptok, ParseType(pty)));
 				}
+				inst.align = parse_align_from_parts(parts, 2);
 				return inst;
 			}
 			if (op == "store")
@@ -799,17 +1014,24 @@ namespace Rhenium
 				{
 					std::size_t p0 = 0;
 					std::string t0 = ReadToken(parts[0], p0);
-					if (t0 == "volatile" || t0 == "atomic")
+					while (t0 == "volatile" || t0 == "atomic")
+					{
+						if (t0 == "volatile")
+							inst.is_volatile = true;
+						if (t0 == "atomic")
+							inst.is_atomic = true;
 						t0 = ReadToken(parts[0], p0);
+					}
 					inst.type = ParseType(t0);
 					const std::string val_tok = ReadToken(parts[0], p0);
 					inst.operands.push_back(ParseOperand(val_tok, inst.type));
 
-					std::size_t p1 = 0;
-					(void)ReadToken(parts[1], p1);  // ptr type
+					std::size_t       p1      = 0;
+					const std::string pty     = ReadToken(parts[1], p1);
 					const std::string ptr_tok = ReadToken(parts[1], p1);
-					inst.operands.push_back(ParseOperand(ptr_tok, ParseType("ptr")));
+					inst.operands.push_back(ParseOperand(ptr_tok, ParseType(pty)));
 				}
+				inst.align = parse_align_from_parts(parts, 2);
 				return inst;
 			}
 
@@ -1010,11 +1232,18 @@ namespace Rhenium
 							++bp;
 						const std::string lbl_kw = ReadToken(body, bp);
 						if (lbl_kw != "label")
+						{
+							inst.switch_parse_failed = true;
 							break;
+						}
 						const std::string dst = StripPrefixPercent(ReadToken(body, bp));
-						Int128            iv  = 0;
-						if (ParseDecimalInt128(cval, iv))
-							inst.switch_cases.push_back(SwitchCase{iv, dst});
+						const IROperand   cop = ParseOperand(cval, ParseType(cty));
+						if (cop.kind == IROperand::Kind::IntConst)
+							inst.switch_cases.push_back(SwitchCase{cop.int_val, dst});
+						else if (cop.kind == IROperand::Kind::BoolConst)
+							inst.switch_cases.push_back(SwitchCase{cop.bool_val ? 1 : 0, dst});
+						else
+							inst.switch_parse_failed = true;
 					}
 				}
 				return inst;
@@ -1040,6 +1269,64 @@ namespace Rhenium
 			{
 				inst.kind          = IRInstKind::Call;
 				inst.has_nobuiltin = LineHasAttrToken(rhs, "nobuiltin", attr_groups);
+				const std::size_t asm_pos = rhs.find("asm sideeffect", pos);
+				if (asm_pos != std::string_view::npos)
+				{
+					// Recognize ONLY Rhenium's exact identity constant-time optimization barrier:
+					//   `call iN asm sideeffect "", "=r,0"(iN %x)`
+					// Reject any other inline assembly constraint/template!
+					const std::size_t lparen = rhs.find('(', asm_pos);
+					const std::string_view asm_spec =
+						lparen != std::string_view::npos
+							? Trim(rhs.substr(asm_pos + 14, lparen - (asm_pos + 14)))
+							: std::string_view{};
+					if (lparen != std::string_view::npos
+					    && (asm_spec == "\"\", \"=r,0\"" || asm_spec == "\"\",\"=r,0\""))
+					{
+						const std::string_view pre = Trim(rhs.substr(pos, asm_pos - pos));
+						std::size_t            pp  = 0;
+						std::string            rty;
+						while (pp < pre.size())
+						{
+							std::string t = ReadToken(pre, pp);
+							if (t == "zeroext" || t == "signext")
+							{
+								inst.call_ret_ext_attr = t;
+								continue;
+							}
+							if (t.empty() || IsReturnOrParamAttr(t))
+								continue;
+							rty = std::move(t);
+						}
+						inst.type = ParseType(rty);
+						const std::size_t rparen = SkipBalanced(rhs, lparen);
+						if (rparen > lparen + 1)
+						{
+							const std::string_view args_sv =
+								Trim(rhs.substr(lparen + 1, rparen - lparen - 2));
+							for (const std::string& arg_str: SplitTopLevel(args_sv, ','))
+							{
+								std::size_t  ap  = 0;
+								const IRType aty = ParseType(ReadToken(arg_str, ap));
+								std::string  val;
+								while (ap < arg_str.size())
+								{
+									std::string t = ReadToken(arg_str, ap);
+									if (!t.empty() && !IsReturnOrParamAttr(t))
+										val = std::move(t);
+								}
+								inst.operands.push_back(ParseOperand(val, aty));
+							}
+						}
+						if (inst.type.IsInt() && inst.operands.size() == 1)
+						{
+							inst.kind = IRInstKind::InlineAsmBarrier;
+							return inst;
+						}
+					}
+					inst.kind = IRInstKind::Other;
+					return inst;
+				}
 				const std::size_t at_pos = rhs.find('@', pos);
 				if (at_pos != std::string_view::npos)
 				{
@@ -1173,15 +1460,45 @@ namespace Rhenium
 				}
 			}
 
-			// Pass 2: parse `define ... { ... }` bodies (joining multi-line `switch` blocks).
+			// Pass 1b: collect module-level global definitions `@name = ...` so exported
+			// global initializer / linkage changes cannot evade validation.
+			for (const std::string& line: lines)
+			{
+				if (!line.empty() && line[0] == '@')
+				{
+					const std::size_t eq = line.find('=');
+					if (eq != std::string::npos)
+					{
+						IRGlobal g;
+						g.name     = std::string(Trim(std::string_view(line).substr(0, eq)));
+						g.raw_line = line;
+						const std::string_view rhs_g = Trim(std::string_view(line).substr(eq + 1));
+						g.is_internal = (rhs_g.rfind("internal", 0) == 0
+						                 || rhs_g.rfind("private", 0) == 0);
+						g.is_external_decl =
+							((rhs_g.size() > 8 && rhs_g.rfind("external", 0) == 0
+							  && std::isspace(static_cast<unsigned char>(rhs_g[8])))
+							 || (rhs_g.size() > 11 && rhs_g.rfind("extern_weak", 0) == 0
+							     && std::isspace(static_cast<unsigned char>(rhs_g[11]))));
+						if (!g.name.empty())
+							mod.globals[g.name] = std::move(g);
+					}
+				}
+			}
+
+			// Pass 2: parse `define<ws>... { ... }` bodies (supporting tabs as well as spaces!).
 			for (std::size_t li = 0; li < lines.size(); ++li)
 			{
 				const std::string& line = lines[li];
-				if (line.rfind("define ", 0) != 0)
+				if (line.size() < 7 || line.rfind("define", 0) != 0
+				    || !std::isspace(static_cast<unsigned char>(line[6])))
 					continue;
 				IRFunction fn;
 				if (!ParseDefineHeader(line, fn))
+				{
+					++mod.unparsed_defines;
 					continue;
+				}
 
 				std::uint32_t next_anon_reg = static_cast<std::uint32_t>(fn.params.size());
 				// Advance until `{` if it wasn't on the header line.
@@ -1259,6 +1576,8 @@ namespace Rhenium
 						fn.has_literal_ret_poison = true;
 					if (inst.kind == IRInstKind::Unreachable)
 						fn.has_unreachable = true;
+					if (inst.kind == IRInstKind::InlineAsmBarrier)
+						++fn.ct_barrier_count;
 					fn.blocks.back().insts.push_back(std::move(inst));
 				}
 				const std::size_t idx = mod.functions.size();
@@ -1300,16 +1619,37 @@ namespace Rhenium
 		{
 			signature_compatible =
 				(src.ret_type == tgt.ret_type && src.ret_ext_attr == tgt.ret_ext_attr
+				 && src.calling_conv == tgt.calling_conv && src.is_variadic == tgt.is_variadic
 				 && src.params.size() == tgt.params.size());
 			if (signature_compatible)
 			{
 				for (std::size_t i = 0; i < src.params.size(); ++i)
-					if (src.params[i].type != tgt.params[i].type
-					    || src.params[i].ext_attr != tgt.params[i].ext_attr)
+				{
+					const IRParam& sp = src.params[i];
+					const IRParam& tp = tgt.params[i];
+					if (sp.type != tp.type || sp.ext_attr != tp.ext_attr
+					    || sp.is_inreg != tp.is_inreg
+					    || sp.is_sret_or_byval != tp.is_sret_or_byval
+					    || sp.abi_extra_attrs != tp.abi_extra_attrs)
 					{
 						signature_compatible = false;
 						break;
 					}
+					// Reject target strengthening parameter preconditions (introduces new UB!).
+					if ((!sp.is_noundef && tp.is_noundef) || (!sp.is_nonnull && tp.is_nonnull)
+					    || (!sp.has_deref_or_range && tp.has_deref_or_range))
+					{
+						failure_detail =
+							"optimizer strengthened parameter attribute precondition on `"
+							+ src.name + "` parameter `" + sp.name + "`";
+						AddCodegenError(
+							res,
+							"LLVM translation validation failed for `" + src.name + "`",
+							failure_detail
+						);
+						return false;
+					}
+				}
 			}
 			if (!src.is_internal && tgt.is_internal)
 			{
@@ -1371,6 +1711,19 @@ namespace Rhenium
 			{
 				failure_detail =
 					"optimizer collapsed non-aborting function entry directly to `unreachable`";
+				AddCodegenError(
+					res,
+					"LLVM translation validation failed for `" + src.name + "`",
+					failure_detail
+				);
+				return false;
+			}
+			if (src.ct_barrier_count > 0 && tgt.ct_barrier_count < src.ct_barrier_count)
+			{
+				failure_detail =
+					"optimizer stripped constant-time `ct_select` inline-asm barrier ("
+					+ std::to_string(src.ct_barrier_count) + " -> "
+					+ std::to_string(tgt.ct_barrier_count) + ")";
 				AddCodegenError(
 					res,
 					"LLVM translation validation failed for `" + src.name + "`",
@@ -2273,18 +2626,81 @@ namespace Rhenium
 		}
 
 		// =====================================================================
-		// Layer 2: Formal Alive2 Poison & Refinement Verification via SmtBackend
+		// Layer 2: Formal Alive2 Poison, BitVector & Byte-Memory Refinement
+		// Verification via Self-Hosted QF_BV + QF_AUFBV SmtBackend
 		// =====================================================================
 
 		struct SymVal
 		{
-			SmtExprId     val       = kInvalidSmtExpr;
-			SmtExprId     def       = kInvalidSmtExpr;  // true iff NOT poison
-			SmtExprId     bool_expr = kInvalidSmtExpr;  // exact boolean predicate when width == 1
-			std::uint32_t width     = 0;
-			bool          is_const  = false;
-			Int128        const_s   = 0;
+			SmtExprId     val      = kInvalidSmtExpr;  // BV(width), or BV(64) for pointers
+			SmtExprId     def      = kInvalidSmtExpr;  // Bool: true iff NOT poison
+			std::uint32_t width    = 0;
+			bool          is_ptr   = false;
+			bool          is_const = false;
+			UInt128       const_u  = 0;
 		};
+
+		bool ParseArrayIRType(
+			std::string_view raw,
+			std::uint64_t&   count_out,
+			IRType&          elem_out
+		)
+		{
+			raw = Trim(raw);
+			if (raw.size() < 5 || raw.front() != '[' || raw.back() != ']')
+				return false;
+			const std::string_view inner = Trim(raw.substr(1, raw.size() - 2));
+			const std::size_t      xpos  = inner.find('x');
+			if (xpos == std::string_view::npos)
+				return false;
+			const std::string_view cnt_sv  = Trim(inner.substr(0, xpos));
+			const std::string_view elem_sv = Trim(inner.substr(xpos + 1));
+			UInt128                cnt     = 0;
+			if (!ParseDecimalUInt128(cnt_sv, cnt) || cnt > 1'000'000)
+				return false;
+			count_out = static_cast<std::uint64_t>(cnt);
+			elem_out  = ParseType(elem_sv);
+			return true;
+		}
+
+		std::optional<std::uint64_t> ByteSizeOfIRType(const IRType& ty, unsigned depth = 0)
+		{
+			if (depth > 8)
+				return std::nullopt;
+			if (ty.kind == IRType::Kind::Int)
+			{
+				// Only power-of-two byte integer widths have target-independent DataLayout
+				// allocation stride (`i24`, `i1`, `i33`, etc. are target-dependent and rejected!).
+				if (ty.bit_width == 8 || ty.bit_width == 16 || ty.bit_width == 32
+				    || ty.bit_width == 64 || ty.bit_width == 128)
+					return static_cast<std::uint64_t>(ty.bit_width) / 8u;
+				return std::nullopt;
+			}
+			if (ty.kind == IRType::Kind::Ptr)
+				return 8u;
+			if (ty.kind == IRType::Kind::Float)
+			{
+				if (ty.raw == "half" || ty.raw == "bfloat")
+					return 2u;
+				if (ty.raw == "float")
+					return 4u;
+				if (ty.raw == "double")
+					return 8u;
+				if (ty.raw == "fp128")
+					return 16u;
+				return std::nullopt;
+			}
+			std::uint64_t count = 0;
+			IRType        elem;
+			if (ParseArrayIRType(ty.raw, count, elem))
+			{
+				const auto esz = ByteSizeOfIRType(elem, depth + 1);
+				if (!esz || (*esz > 0 && count > (1ULL << 30) / *esz))
+					return std::nullopt;
+				return count * *esz;
+			}
+			return std::nullopt;
+		}
 
 		bool ComputeTopologicalOrder(const IRFunction& fn, std::vector<std::size_t>& order)
 		{
@@ -2349,20 +2765,21 @@ namespace Rhenium
 
 		struct SymEncodeResult
 		{
-			bool      ok      = false;
-			SmtExprId val     = kInvalidSmtExpr;
-			SmtExprId defined = kInvalidSmtExpr;
+			bool      ok           = false;
+			bool      is_void      = false;
+			bool      wrote_mem    = false;
+			SmtExprId val          = kInvalidSmtExpr;
+			SmtExprId ub_free      = kInvalidSmtExpr;
+			SmtExprId ret_def      = kInvalidSmtExpr;
+			SmtExprId out_mem      = kInvalidSmtExpr;
+			SmtExprId out_def_mem  = kInvalidSmtExpr;
 		};
-
-		// Shared congruence table across src & tgt for identical uninterpreted ops
-		// (e.g. non-constant `sdiv %a, %b`, `xor %a, %b`).
-		using UninterpKey = std::string;
 
 		struct SymBuilder
 		{
-			SmtQuery&                                        q;
-			std::unordered_map<UninterpKey, SmtExprId>&      uninterp;
-			std::uint32_t                                    aux_counter = 0;
+			SmtQuery&     q;
+			std::uint32_t aux_counter         = 0;
+			bool          used_uninterp_approx = false;
 
 			SmtExprId And(SmtExprId a, SmtExprId b)
 			{
@@ -2405,189 +2822,349 @@ namespace Rhenium
 				const SmtExpr& ec = q.Exprs()[cond];
 				if (ec.kind == SmtExprKind::BoolConst)
 					return ec.bool_val ? tv : fv;
-				return Or(And(cond, tv), And(Not(cond), fv));
+				return q.Ite(cond, tv, fv);
 			}
 
-			SmtExprId IntIte(
-				std::uint32_t,
-				bool,
-				SmtExprId     cond,
-				SmtExprId     tv,
-				SmtExprId     fv
-			)
+			SmtExprId ValIte(SmtExprId cond, SmtExprId tv, SmtExprId fv)
 			{
 				if (tv == fv)
 					return tv;
 				const SmtExpr& ec = q.Exprs()[cond];
 				if (ec.kind == SmtExprKind::BoolConst)
 					return ec.bool_val ? tv : fv;
-				// Leave the auxiliary ITE variable unbounded (`bit_width = 0`, signed) so
-				// an unused or poison arm (e.g. an overflowing `add nsw` whose raw sum
-				// exceeds `iN` signed bounds while `def == false`) can never contradict
-				// `tv_ite`'s domain bounds and turn a real counterexample into UNSAT.
-				const SmtVarId v = q.AddVar(
-					"tv_ite_" + std::to_string(aux_counter++),
-					0,
-					true,
-					false
-				);
-				const SmtExprId ve = q.Var(v);
-				q.AddPremise(
-					Or(
-						And(cond, q.Binary(SmtExprKind::Eq, ve, tv)),
-						And(Not(cond), q.Binary(SmtExprKind::Eq, ve, fv))
-					)
-				);
-				return ve;
+				return q.Ite(cond, tv, fv);
 			}
 
 			SmtExprId AsBool(const SymVal& sv)
 			{
-				if (sv.bool_expr != kInvalidSmtExpr)
-					return sv.bool_expr;
 				if (sv.is_const)
-					return q.BoolConst(sv.const_s != 0);
-				return q.Binary(SmtExprKind::Eq, sv.val, q.IntConst(1));
+					return q.BoolConst((sv.const_u & 1u) != 0u);
+				return q.Binary(SmtExprKind::Eq, sv.val, q.BvConst(1, 1));
 			}
 
-			SmtExprId AsInt(const SymVal& sv)
+			SmtExprId FromBool(SmtExprId b)
 			{
-				if (sv.val != kInvalidSmtExpr)
+				const SmtExpr& eb = q.Exprs()[b];
+				if (eb.kind == SmtExprKind::BoolConst)
+					return q.BvConst(1, eb.bool_val ? 1u : 0u);
+				return q.Ite(b, q.BvConst(1, 1), q.BvConst(1, 0));
+			}
+
+			SmtExprId ResizeTo64Signed(const SymVal& sv)
+			{
+				if (sv.width == 64)
 					return sv.val;
-				if (sv.bool_expr != kInvalidSmtExpr)
-					return IntIte(1, false, sv.bool_expr, q.IntConst(1), q.IntConst(0));
-				return q.IntConst(0);
+				if (sv.width < 64)
+					return q.BvResize(SmtExprKind::BvSExt, sv.val, 64);
+				return q.BvResize(SmtExprKind::BvTrunc, sv.val, 64);
 			}
 
-			// Convert signed two's-complement iN value (`[-2^{N-1}, 2^{N-1}-1]`) to unsigned
-			// `[0, 2^N - 1]`. For i1, values are stored directly as `{0, 1}`.
-			SmtExprId ToUnsigned(const SymVal& sv)
-			{
-				if (sv.width == 1)
-					return sv.val;
-				if (sv.is_const)
-					return q.IntConst(static_cast<SmtInt128>(TruncBits(static_cast<UInt128>(sv.const_s), sv.width)));
-				const SmtInt128 two_n = static_cast<SmtInt128>(UInt128{1} << sv.width);
-				return IntIte(
-					sv.width,
-					false,
-					q.Binary(SmtExprKind::Ge, sv.val, q.IntConst(0)),
-					sv.val,
-					q.Binary(SmtExprKind::Add, sv.val, q.IntConst(two_n))
-				);
-			}
-
-			// Wrap a sum/diff `expr` known to lie within `[2*min_s, 2*max_s]` back to signed iN.
-			SmtExprId WrapSignedOneStep(std::uint32_t width, SmtExprId expr)
-			{
-				if (width == 1)
-				{
-					// Sum/diff of {0,1} lies in {-1, 0, 1, 2}.
-					const SmtExprId is_odd = Or(
-						q.Binary(SmtExprKind::Eq, expr, q.IntConst(1)),
-						q.Binary(SmtExprKind::Eq, expr, q.IntConst(-1))
-					);
-					return IntIte(1, false, is_odd, q.IntConst(1), q.IntConst(0));
-				}
-				const SmtInt128 lo     = SignedMin(width);
-				const SmtInt128 hi     = SignedMax(width);
-				const SmtInt128 two_n  = static_cast<SmtInt128>(UInt128{1} << width);
-				const SmtVarId  v      = q.AddVar(
-					"tv_wrap_" + std::to_string(aux_counter++),
-					width,
-					true,
-					false
-				);
-				const SmtExprId ve     = q.Var(v);
-				const SmtExprId gt_hi  = q.Binary(SmtExprKind::Gt, expr, q.IntConst(hi));
-				const SmtExprId lt_lo  = q.Binary(SmtExprKind::Lt, expr, q.IntConst(lo));
-				const SmtExprId in_rng = And(Not(gt_hi), Not(lt_lo));
-				q.AddPremise(
-					Or(
-						And(
-							gt_hi,
-							q.Binary(
-								SmtExprKind::Eq,
-								ve,
-								q.Binary(SmtExprKind::Sub, expr, q.IntConst(two_n))
-							)
-						),
-						Or(
-							And(
-								lt_lo,
-								q.Binary(
-									SmtExprKind::Eq,
-									ve,
-									q.Binary(SmtExprKind::Add, expr, q.IntConst(two_n))
-								)
-							),
-							And(in_rng, q.Binary(SmtExprKind::Eq, ve, expr))
-						)
-					)
-				);
-				return ve;
-			}
-
-			SmtExprId Uninterp(
-				const std::string& tag,
-				std::uint32_t      width,
-				SmtExprId          a,
-				SmtExprId          b
+			SmtExprId ReadBytesLE(
+				SmtExprId     mem,
+				SmtExprId     addr,
+				std::uint32_t bit_width
 			)
 			{
-				const std::string key = tag + ":" + std::to_string(width) + ":"
-				                      + std::to_string(a) + ":" + std::to_string(b);
-				if (const auto it = uninterp.find(key); it != uninterp.end())
-					return it->second;
-				const SmtVarId v = q.AddVar(
-					"tv_uf_" + std::to_string(aux_counter++),
-					width,
-					width > 1,
-					false
-				);
-				const SmtExprId ve = q.Var(v);
-				uninterp.emplace(key, ve);
-				return ve;
+				if (bit_width == 1)
+				{
+					const SmtExprId b0 = q.ArraySelect(mem, addr);
+					return q.BvResize(SmtExprKind::BvTrunc, b0, 1);
+				}
+				const std::uint32_t nb = bit_width / 8u;
+				SmtExprId           acc = q.ArraySelect(mem, addr);
+				for (std::uint32_t b = 1; b < nb; ++b)
+				{
+					const SmtExprId off = q.Binary(SmtExprKind::BvAdd, addr, q.BvConst(64, b));
+					const SmtExprId by  = q.ArraySelect(mem, off);
+					acc                 = q.Binary(SmtExprKind::BvConcat, by, acc);
+				}
+				return acc;
+			}
+
+			SmtExprId ReadBytesDef(
+				SmtExprId     def_mem,
+				SmtExprId     addr,
+				std::uint32_t bit_width
+			)
+			{
+				const std::uint32_t nb  = bit_width <= 8 ? 1u : (bit_width / 8u);
+				SmtExprId           acc = q.ArraySelect(def_mem, addr);
+				for (std::uint32_t b = 1; b < nb; ++b)
+				{
+					const SmtExprId off = q.Binary(SmtExprKind::BvAdd, addr, q.BvConst(64, b));
+					acc                 = And(acc, q.ArraySelect(def_mem, off));
+				}
+				return acc;
+			}
+
+			void WriteBytesLE(
+				SmtExprId&    mem,
+				SmtExprId&    def_mem,
+				SmtExprId     addr,
+				const SymVal& val
+			)
+			{
+				if (val.width == 1)
+				{
+					const SmtExprId b0 = q.BvResize(SmtExprKind::BvZExt, val.val, 8);
+					mem                = q.ArrayStore(mem, addr, b0);
+					def_mem            = q.ArrayStore(def_mem, addr, val.def);
+				}
+				else
+				{
+					const std::uint32_t nb = val.width / 8u;
+					for (std::uint32_t b = 0; b < nb; ++b)
+					{
+						const SmtExprId off =
+							b == 0 ? addr : q.Binary(SmtExprKind::BvAdd, addr, q.BvConst(64, b));
+						const SmtExprId byte_val =
+							nb == 1 ? val.val : q.BvExtract(val.val, b * 8u + 7u, b * 8u);
+						mem     = q.ArrayStore(mem, off, byte_val);
+						def_mem = q.ArrayStore(def_mem, off, val.def);
+					}
+				}
 			}
 		};
+
+		bool FunctionNeedsByteMemory(const IRFunction& fn)
+		{
+			for (const IRParam& p: fn.params)
+				if (p.type.kind == IRType::Kind::Ptr)
+					return true;
+			std::unordered_set<std::string> scalar_allocas;
+			for (const IRBlock& blk: fn.blocks)
+				for (const IRInst& inst: blk.insts)
+				{
+					if (inst.kind == IRInstKind::GetElementPtr)
+						return true;
+					if (inst.kind == IRInstKind::Alloca)
+					{
+						if (inst.type.IsInt() && inst.type.bit_width <= 128)
+							scalar_allocas.insert(inst.result);
+						else
+							return true;
+					}
+					if (inst.kind == IRInstKind::Call
+					    && (inst.callee.rfind("@llvm.memset.", 0) == 0
+					        || inst.callee.rfind("@llvm.memcpy.", 0) == 0))
+						return true;
+				}
+			// Check whether any scalar alloca escapes or is accessed with a mismatched type.
+			for (const IRBlock& blk: fn.blocks)
+				for (const IRInst& inst: blk.insts)
+				{
+					if (inst.kind == IRInstKind::Load && !inst.operands.empty()
+					    && scalar_allocas.count(inst.operands[0].name) == 0)
+						return true;
+					if (inst.kind == IRInstKind::Store && inst.operands.size() >= 2
+					    && scalar_allocas.count(inst.operands[1].name) == 0)
+						return true;
+				}
+			return false;
+		}
 
 		SymEncodeResult EncodeFunctionSymbolic(
 			const IRFunction&          fn,
 			const std::vector<SymVal>& param_vals,
+			bool                       is_source,
+			bool                       use_byte_mem,
+			SmtExprId                  init_mem,
+			SmtExprId                  init_def_mem,
+			SmtExprId                  init_valid_mem,
 			SymBuilder&                sb
 		)
 		{
-			if (!fn.ret_type.IsInt() || fn.ret_type.bit_width > 64)
+			const bool is_void = (fn.ret_type.kind == IRType::Kind::Void);
+			if (!is_void && (!fn.ret_type.IsInt() || fn.ret_type.bit_width > 128))
+				return {};
+			if (fn.is_variadic)
 				return {};
 			for (const IRParam& p: fn.params)
-				if (!p.type.IsInt() || p.type.bit_width > 64)
+			{
+				if (p.is_sret_or_byval)
 					return {};
+				if (p.type.kind == IRType::Kind::Ptr)
+				{
+					if (!use_byte_mem)
+						return {};
+				}
+				else if (!p.type.IsInt() || p.type.bit_width > 128)
+					return {};
+			}
 
 			std::vector<std::size_t> order;
 			if (!ComputeTopologicalOrder(fn, order))
 				return {};
 
-			const std::size_t                            n_blocks = fn.blocks.size();
+			const std::size_t                            n_blocks    = fn.blocks.size();
+			std::size_t                                  total_insts = 0;
+			for (std::size_t bi: order)
+				total_insts += fn.blocks[bi].insts.size();
+			if (total_insts > 256u)
+				return {};
 			std::unordered_map<std::string, std::size_t> bmap;
 			for (std::size_t i = 0; i < n_blocks; ++i)
 				bmap[fn.blocks[i].name] = i;
 
-			// Collect all local scalar allocas (must all be i1..i64).
-			std::vector<std::pair<std::string, std::uint32_t>> alloca_list;
+			// Partition allocas into fast promoted SSA scalar/ptr slots vs byte-addressable stack slots.
+			struct PromotedSlotInfo
+			{
+				std::uint32_t width  = 0;
+				bool          is_ptr = false;
+			};
+			std::unordered_map<std::string, PromotedSlotInfo> alloca_scalar_info;
+			std::unordered_map<std::string, std::uint64_t>    alloca_byte_size;
 			for (std::size_t bi: order)
 				for (const IRInst& inst: fn.blocks[bi].insts)
 					if (inst.kind == IRInstKind::Alloca)
 					{
-						if (!inst.type.IsInt() || inst.type.bit_width > 64)
+						if (inst.has_dynamic_alloca)
 							return {};
-						alloca_list.emplace_back(inst.result, inst.type.bit_width);
+						if (inst.type.IsInt() && inst.type.bit_width <= 128)
+							alloca_scalar_info[inst.result] =
+								PromotedSlotInfo{inst.type.bit_width, false};
+						else if (inst.type.kind == IRType::Kind::Ptr)
+							alloca_scalar_info[inst.result] = PromotedSlotInfo{64u, true};
+						if (auto bsz = ByteSizeOfIRType(inst.type); bsz && *bsz <= 4096u)
+							alloca_byte_size[inst.result] = *bsz;
+						else if (inst.type.IsInt() && inst.type.bit_width <= 128)
+							alloca_byte_size[inst.result] = 0u;  // promoted-only scalar
+						else
+							return {};
+					}
+
+			auto type_matches_slot = [](const IRType& ty, const PromotedSlotInfo& slot) -> bool
+			{
+				if (slot.is_ptr)
+					return ty.kind == IRType::Kind::Ptr;
+				return ty.IsInt() && ty.bit_width == slot.width;
+			};
+
+			// Any alloca whose address is used by GEP, Call, Select, Phi, ICmp, Store-value,
+			// or Load/Store of a different type/width must live in byte_mem instead of promoted SSA.
+			std::unordered_set<std::string> address_taken;
+			for (std::size_t bi: order)
+				for (const IRInst& inst: fn.blocks[bi].insts)
+				{
+					if (inst.kind == IRInstKind::Load && !inst.operands.empty())
+					{
+						const auto it = alloca_scalar_info.find(inst.operands[0].name);
+						if (it != alloca_scalar_info.end()
+						    && !type_matches_slot(inst.type, it->second))
+							address_taken.insert(inst.operands[0].name);
+						continue;
+					}
+					if (inst.kind == IRInstKind::Store && inst.operands.size() >= 2)
+					{
+						if (alloca_scalar_info.count(inst.operands[0].name))
+							address_taken.insert(inst.operands[0].name);
+						const auto it = alloca_scalar_info.find(inst.operands[1].name);
+						if (it != alloca_scalar_info.end()
+						    && !type_matches_slot(inst.type, it->second))
+							address_taken.insert(inst.operands[1].name);
+						continue;
+					}
+					for (const IROperand& op: inst.operands)
+						if (op.kind == IROperand::Kind::Reg && alloca_scalar_info.count(op.name))
+							address_taken.insert(op.name);
+					for (const PhiIncoming& pi: inst.phi_incomings)
+						if (pi.value.kind == IROperand::Kind::Reg
+						    && alloca_scalar_info.count(pi.value.name))
+							address_taken.insert(pi.value.name);
+				}
+
+			struct StackSlotSpec
+			{
+				SmtExprId     base_expr = kInvalidSmtExpr;
+				std::uint64_t size      = 0;
+			};
+			std::vector<std::pair<std::string, PromotedSlotInfo>> promoted_allocas;
+			std::unordered_map<std::string, StackSlotSpec>        stack_allocas;
+			std::vector<StackSlotSpec>                            stack_list;
+			for (std::size_t bi: order)
+				for (const IRInst& inst: fn.blocks[bi].insts)
+					if (inst.kind == IRInstKind::Alloca)
+					{
+						const auto sit = alloca_scalar_info.find(inst.result);
+						if (sit != alloca_scalar_info.end()
+						    && address_taken.count(inst.result) == 0)
+							promoted_allocas.emplace_back(inst.result, sit->second);
+						else
+						{
+							const auto    bsz_it = alloca_byte_size.find(inst.result);
+							const std::uint64_t sz =
+								bsz_it != alloca_byte_size.end() ? bsz_it->second : 0u;
+							if (!use_byte_mem || sz == 0u || sz > 16u || stack_list.size() >= 4u)
+								return {};
+							// Symbolic stack base address: non-null, non-wrapping, aligned,
+							// disjoint from every other stack slot and from caller's `init_valid_mem`!
+							const SmtVarId  sv   = sb.q.AddBvVar(
+								"tv_stk_" + std::to_string(sb.aux_counter++),
+								64
+							);
+							const SmtExprId base = sb.q.Var(sv);
+							sb.q.AddPremise(
+								sb.q.Binary(SmtExprKind::Ne, base, sb.q.BvConst(64, 0))
+							);
+							sb.q.AddPremise(sb.q.Binary(
+								SmtExprKind::BvULe,
+								base,
+								sb.q.BvConst(64, ~std::uint64_t{0} - sz)
+							));
+							if (inst.align > 1u)
+								sb.q.AddPremise(sb.q.Binary(
+									SmtExprKind::Eq,
+									sb.q.Binary(
+										SmtExprKind::BvAnd,
+										base,
+										sb.q.BvConst(64, inst.align - 1u)
+									),
+									sb.q.BvConst(64, 0)
+								));
+							for (std::uint64_t b = 0; b < sz; ++b)
+							{
+								const SmtExprId addr_b =
+									b == 0 ? base
+									       : sb.q.Binary(
+												 SmtExprKind::BvAdd,
+												 base,
+												 sb.q.BvConst(64, b)
+											 );
+								sb.q.AddPremise(
+									sb.Not(sb.q.ArraySelect(init_valid_mem, addr_b))
+								);
+							}
+							for (const StackSlotSpec& prev: stack_list)
+							{
+								const SmtExprId end_this = sb.q.Binary(
+									SmtExprKind::BvAdd,
+									base,
+									sb.q.BvConst(64, sz)
+								);
+								const SmtExprId end_prev = sb.q.Binary(
+									SmtExprKind::BvAdd,
+									prev.base_expr,
+									sb.q.BvConst(64, prev.size)
+								);
+								sb.q.AddPremise(sb.Or(
+									sb.q.Binary(SmtExprKind::BvULe, end_this, prev.base_expr),
+									sb.q.Binary(SmtExprKind::BvULe, end_prev, base)
+								));
+							}
+							StackSlotSpec spec{base, sz};
+							stack_allocas[inst.result] = spec;
+							stack_list.push_back(spec);
+						}
 					}
 
 			struct IncomingEdge
 			{
-				std::size_t                              pred = 0;
-				SmtExprId                                cond = kInvalidSmtExpr;
-				std::unordered_map<std::string, SymVal>  mem;
+				std::size_t                             pred = 0;
+				SmtExprId                               cond = kInvalidSmtExpr;
+				std::unordered_map<std::string, SymVal> local_mem;
+				SmtExprId                               byte_mem       = kInvalidSmtExpr;
+				SmtExprId                               byte_def_mem   = kInvalidSmtExpr;
+				SmtExprId                               byte_valid_mem = kInvalidSmtExpr;
 			};
 			std::vector<std::vector<IncomingEdge>> incoming(n_blocks);
 
@@ -2598,10 +3175,15 @@ namespace Rhenium
 			const SmtExprId b_true  = sb.q.BoolConst(true);
 			const SmtExprId b_false = sb.q.BoolConst(false);
 
-			auto eval_op = [&](const IROperand& op, std::uint32_t fallback_w) -> std::optional<SymVal>
+			auto eval_op = [&](const IROperand& op, const IRType& fallback_ty)
+				-> std::optional<SymVal>
 			{
-				const std::uint32_t w = op.type.IsInt() ? op.type.bit_width : fallback_w;
-				if (w == 0 || w > 64)
+				const bool is_ptr =
+					op.type.kind == IRType::Kind::Ptr
+					|| (op.type.kind == IRType::Kind::Other && fallback_ty.kind == IRType::Kind::Ptr);
+				const std::uint32_t w =
+					is_ptr ? 64u : (op.type.IsInt() ? op.type.bit_width : fallback_ty.bit_width);
+				if (w == 0 || w > 128)
 					return std::nullopt;
 				switch (op.kind)
 				{
@@ -2611,57 +3193,104 @@ namespace Rhenium
 						return std::nullopt;
 					case IROperand::Kind::IntConst:
 						{
-							const Int128 v =
-								w == 1 ? static_cast<Int128>(TruncBits(static_cast<UInt128>(op.int_val), 1))
-								       : SignExtend(static_cast<UInt128>(op.int_val), w);
-							return SymVal{
-								sb.q.IntConst(v),
-								b_true,
-								w == 1 ? sb.q.BoolConst(v != 0) : kInvalidSmtExpr,
-								w,
-								true,
-								v,
-							};
+							const UInt128 u = TruncBits(static_cast<UInt128>(op.int_val), w);
+							return SymVal{sb.q.BvConst(w, u), b_true, w, false, true, u};
 						}
 					case IROperand::Kind::BoolConst:
-						return SymVal{
-							sb.q.IntConst(op.bool_val ? 1 : 0),
-							b_true,
-							sb.q.BoolConst(op.bool_val),
-							1,
-							true,
-							op.bool_val ? 1 : 0,
-						};
+						{
+							const UInt128 u = op.bool_val ? 1u : 0u;
+							return SymVal{sb.q.BvConst(1, u), b_true, 1, false, true, u};
+						}
 					case IROperand::Kind::Poison:
-						return SymVal{sb.q.IntConst(0), b_false, b_false, w, false, 0};
+						return SymVal{sb.q.BvConst(w, 0), b_false, w, is_ptr, false, 0};
 					case IROperand::Kind::Undef:
-						// `undef` is nondeterministic, not poison; decline SMT proof rather
-						// than making the source-defined antecedent vacuously false.
 						return std::nullopt;
 					case IROperand::Kind::Null:
-						return SymVal{sb.q.IntConst(0), b_true, b_false, w, true, 0};
+						return SymVal{sb.q.BvConst(w, 0), b_true, w, true, true, 0};
 					default: return std::nullopt;
+				}
+			};
+
+			auto eval_int_op = [&](const IROperand& op, std::uint32_t fallback_w)
+				-> std::optional<SymVal>
+			{
+				IRType ft;
+				ft.kind      = IRType::Kind::Int;
+				ft.bit_width = fallback_w;
+				return eval_op(op, ft);
+			};
+
+			auto check_range_valid_and_aligned = [&](SmtExprId& alive_io,
+			                                         SmtExprId  valid_mem,
+			                                         SmtExprId  addr,
+			                                         std::uint64_t nbytes,
+			                                         std::uint64_t align)
+			{
+				if (nbytes == 0u)
+					return;
+				alive_io = sb.And(
+					alive_io,
+					sb.q.Binary(SmtExprKind::Ne, addr, sb.q.BvConst(64, 0))
+				);
+				if (nbytes > 1u)
+					alive_io = sb.And(
+						alive_io,
+						sb.q.Binary(
+							SmtExprKind::BvULe,
+							addr,
+							sb.q.BvConst(64, ~std::uint64_t{0} - (nbytes - 1u))
+						)
+					);
+				if (align > 1u)
+					alive_io = sb.And(
+						alive_io,
+						sb.q.Binary(
+							SmtExprKind::Eq,
+							sb.q.Binary(SmtExprKind::BvAnd, addr, sb.q.BvConst(64, align - 1u)),
+							sb.q.BvConst(64, 0)
+						)
+					);
+				for (std::uint64_t b = 0; b < nbytes; ++b)
+				{
+					const SmtExprId off =
+						b == 0 ? addr
+						       : sb.q.Binary(SmtExprKind::BvAdd, addr, sb.q.BvConst(64, b));
+					alive_io = sb.And(alive_io, sb.q.ArraySelect(valid_mem, off));
 				}
 			};
 
 			struct RetSite
 			{
-				SmtExprId reach = kInvalidSmtExpr;
+				SmtExprId reach        = kInvalidSmtExpr;
 				SymVal    ret;
+				SmtExprId byte_mem     = kInvalidSmtExpr;
+				SmtExprId byte_def_mem = kInvalidSmtExpr;
 			};
 			std::vector<RetSite> rets;
+			bool                 wrote_mem   = false;
+			std::uint32_t        byte_writes = 0;
 
 			for (std::size_t bi: order)
 			{
-				const IRBlock& blk = fn.blocks[bi];
-				SmtExprId      reach = b_false;
-				std::unordered_map<std::string, SymVal> mem;
+				const IRBlock&                          blk   = fn.blocks[bi];
+				SmtExprId                               reach = b_false;
+				std::unordered_map<std::string, SymVal> local_mem;
+				SmtExprId                               byte_mem       = init_mem;
+				SmtExprId                               byte_def_mem   = init_def_mem;
+				SmtExprId                               byte_valid_mem = init_valid_mem;
 
 				if (bi == 0)
 				{
 					reach = b_true;
-					for (const auto& [aname, aw]: alloca_list)
-						mem[aname] = SymVal{sb.q.IntConst(0), b_false, b_false, aw, false, 0};
+					for (const auto& [aname, ainfo]: promoted_allocas)
+						local_mem[aname] = SymVal{
+							sb.q.BvConst(ainfo.width, 0),
+							b_false,
+							ainfo.width,
+							ainfo.is_ptr,
+							false,
+							0,
+						};
 				}
 				else
 				{
@@ -2670,53 +3299,61 @@ namespace Rhenium
 						continue;
 					for (const IncomingEdge& e: edges)
 						reach = sb.Or(reach, e.cond);
-					// Merge each local alloca slot across incoming edges.
-					for (const auto& [aname, aw]: alloca_list)
+					for (const auto& [aname, ainfo]: promoted_allocas)
 					{
-						SymVal merged = edges[0].mem.at(aname);
+						(void)ainfo;
+						SymVal merged = edges[0].local_mem.at(aname);
 						for (std::size_t ei = 1; ei < edges.size(); ++ei)
 						{
-							const SymVal& ev = edges[ei].mem.at(aname);
-							if (aw == 1)
-							{
-								const SmtExprId be =
-									sb.BoolIte(edges[ei].cond, sb.AsBool(ev), sb.AsBool(merged));
-								merged.bool_expr = be;
-								merged.val       = kInvalidSmtExpr;
-							}
-							else
-							{
-								merged.val =
-									sb.IntIte(aw, true, edges[ei].cond, sb.AsInt(ev), sb.AsInt(merged));
-								merged.bool_expr = kInvalidSmtExpr;
-							}
-							merged.def      = sb.BoolIte(edges[ei].cond, ev.def, merged.def);
-							merged.is_const = false;
+							const SymVal& ev = edges[ei].local_mem.at(aname);
+							merged.val       = sb.ValIte(edges[ei].cond, ev.val, merged.val);
+							merged.def       = sb.BoolIte(edges[ei].cond, ev.def, merged.def);
+							merged.is_const  = false;
 						}
-						mem[aname] = merged;
+						local_mem[aname] = merged;
+					}
+					if (use_byte_mem)
+					{
+						byte_mem       = edges[0].byte_mem;
+						byte_def_mem   = edges[0].byte_def_mem;
+						byte_valid_mem = edges[0].byte_valid_mem;
+						for (std::size_t ei = 1; ei < edges.size(); ++ei)
+						{
+							byte_mem     = sb.ValIte(edges[ei].cond, edges[ei].byte_mem, byte_mem);
+							byte_def_mem = sb.ValIte(
+								edges[ei].cond,
+								edges[ei].byte_def_mem,
+								byte_def_mem
+							);
+							byte_valid_mem = sb.ValIte(
+								edges[ei].cond,
+								edges[ei].byte_valid_mem,
+								byte_valid_mem
+							);
+						}
 					}
 				}
 
-				SmtExprId alive = reach;  // becomes false on immediate UB along this path
+				SmtExprId alive = reach;
 
 				// Process PHI nodes first.
 				std::size_t idx = 0;
 				while (idx < blk.insts.size() && blk.insts[idx].kind == IRInstKind::Phi)
 				{
 					const IRInst& phi = blk.insts[idx++];
-					if (!phi.type.IsInt() || phi.type.bit_width > 64)
+					const bool    p_ptr = (phi.type.kind == IRType::Kind::Ptr);
+					if (!p_ptr && (!phi.type.IsInt() || phi.type.bit_width > 128))
 						return {};
-					const std::uint32_t w = phi.type.bit_width;
-					SymVal              merged;
-					bool                first = true;
+					SymVal merged;
+					bool   first = true;
 					for (const IncomingEdge& e: incoming[bi])
 					{
-						const std::string& pname = fn.blocks[e.pred].name;
+						const std::string&    pname = fn.blocks[e.pred].name;
 						std::optional<SymVal> inc_val;
 						for (const PhiIncoming& inc: phi.phi_incomings)
 							if (inc.block == pname)
 							{
-								inc_val = eval_op(inc.value, w);
+								inc_val = eval_op(inc.value, phi.type);
 								break;
 							}
 						if (!inc_val)
@@ -2728,24 +3365,7 @@ namespace Rhenium
 						}
 						else
 						{
-							if (w == 1)
-							{
-								const SmtExprId be =
-									sb.BoolIte(e.cond, sb.AsBool(*inc_val), sb.AsBool(merged));
-								merged.bool_expr = be;
-								merged.val       = kInvalidSmtExpr;
-							}
-							else
-							{
-								merged.val = sb.IntIte(
-									w,
-									true,
-									e.cond,
-									sb.AsInt(*inc_val),
-									sb.AsInt(merged)
-								);
-								merged.bool_expr = kInvalidSmtExpr;
-							}
+							merged.val      = sb.ValIte(e.cond, inc_val->val, merged.val);
 							merged.def      = sb.BoolIte(e.cond, inc_val->def, merged.def);
 							merged.is_const = false;
 						}
@@ -2762,380 +3382,818 @@ namespace Rhenium
 					switch (inst.kind)
 					{
 						case IRInstKind::Alloca:
-							mem[inst.result] =
-								SymVal{sb.q.IntConst(0), b_false, b_false, w, false, 0};
+							if (auto sit = stack_allocas.find(inst.result);
+							    sit != stack_allocas.end())
+							{
+								const SmtExprId base = sit->second.base_expr;
+								const std::uint64_t sz = sit->second.size;
+								// Mark newly allocated stack bytes valid AND uninitialized (`def = false`)!
+								for (std::uint64_t b = 0; b < sz; ++b)
+								{
+									const SmtExprId off =
+										b == 0 ? base
+										       : sb.q.Binary(
+													 SmtExprKind::BvAdd,
+													 base,
+													 sb.q.BvConst(64, b)
+												 );
+									byte_valid_mem = sb.q.ArrayStore(byte_valid_mem, off, b_true);
+									byte_def_mem   = sb.q.ArrayStore(byte_def_mem, off, b_false);
+								}
+								regs[inst.result] = SymVal{
+									base,
+									b_true,
+									64,
+									true,
+									false,
+									0,
+								};
+							}
+							else
+							{
+								const bool          is_p = (inst.type.kind == IRType::Kind::Ptr);
+								const std::uint32_t aw   = is_p ? 64u : w;
+								local_mem[inst.result] =
+									SymVal{sb.q.BvConst(aw, 0), b_false, aw, is_p, false, 0};
+							}
 							break;
+
+						case IRInstKind::GetElementPtr:
+							{
+								if (!use_byte_mem || inst.operands.size() < 2)
+									return {};
+								auto base = eval_op(inst.operands[0], ParseType("ptr"));
+								if (!base || !base->is_ptr)
+									return {};
+								SmtExprId addr       = base->val;
+								SmtExprId def        = base->def;
+								bool      any_nz_off = false;
+								SmtExprId total_off  = sb.q.BvConst(64, 0);
+								IRType    cur_ty     = inst.src_type;
+								for (std::size_t oi = 1; oi < inst.operands.size(); ++oi)
+								{
+									const auto elem_sz = ByteSizeOfIRType(cur_ty);
+									if (!elem_sz)
+										return {};
+									const std::uint32_t iw =
+										inst.operands[oi].type.IsInt()
+											? inst.operands[oi].type.bit_width
+											: 64u;
+									auto idx_v = eval_int_op(inst.operands[oi], iw);
+									if (!idx_v)
+										return {};
+									def = sb.And(def, idx_v->def);
+									if (!idx_v->is_const || idx_v->const_u != 0u)
+									{
+										any_nz_off = true;
+										const SmtExprId idx64 = sb.ResizeTo64Signed(*idx_v);
+										if (inst.nuw)
+										{
+											// Index cannot be negative under `nuw`, and mul/add cannot unsigned-wrap.
+											if (idx_v->width > 64u)
+												def = sb.And(
+													def,
+													sb.q.Binary(
+														SmtExprKind::Eq,
+														sb.q.BvResize(
+															SmtExprKind::BvZExt,
+															idx64,
+															idx_v->width
+														),
+														idx_v->val
+													)
+												);
+											if (*elem_sz > 1u)
+												def = sb.And(
+													def,
+													sb.Not(sb.q.Binary(
+														SmtExprKind::BvUMulOvf,
+														idx64,
+														sb.q.BvConst(64, *elem_sz)
+													))
+												);
+										}
+										else if (inst.nusw || inst.inbounds)
+										{
+											if (idx_v->width > 64u)
+												def = sb.And(
+													def,
+													sb.q.Binary(
+														SmtExprKind::Eq,
+														sb.q.BvResize(
+															SmtExprKind::BvSExt,
+															idx64,
+															idx_v->width
+														),
+														idx_v->val
+													)
+												);
+											if (*elem_sz > 1u)
+												def = sb.And(
+													def,
+													sb.Not(sb.q.Binary(
+														SmtExprKind::BvSMulOvf,
+														idx64,
+														sb.q.BvConst(64, *elem_sz)
+													))
+												);
+										}
+										const SmtExprId off =
+											(*elem_sz == 1u)
+												? idx64
+												: sb.q.Binary(
+													  SmtExprKind::BvMul,
+													  idx64,
+													  sb.q.BvConst(64, *elem_sz)
+												  );
+										if (inst.nuw)
+											def = sb.And(
+												def,
+												sb.Not(sb.q.Binary(
+													SmtExprKind::BvUAddOvf,
+													addr,
+													off
+												))
+											);
+										else if (inst.nusw || inst.inbounds)
+										{
+											// Unsigned base + signed offset must not wrap 64-bit address space.
+											const SmtExprId off_neg = sb.q.Binary(
+												SmtExprKind::BvSLt,
+												off,
+												sb.q.BvConst(64, 0)
+											);
+											const SmtExprId next_a =
+												sb.q.Binary(SmtExprKind::BvAdd, addr, off);
+											const SmtExprId no_wrap = sb.BoolIte(
+												off_neg,
+												sb.q.Binary(SmtExprKind::BvULe, next_a, addr),
+												sb.q.Binary(SmtExprKind::BvULe, addr, next_a)
+											);
+											def = sb.And(def, no_wrap);
+										}
+										total_off = sb.q.Binary(SmtExprKind::BvAdd, total_off, off);
+										addr      = sb.q.Binary(SmtExprKind::BvAdd, addr, off);
+									}
+									if (oi + 1 < inst.operands.size())
+									{
+										std::uint64_t acnt = 0;
+										IRType        inner_ty;
+										if (!ParseArrayIRType(cur_ty.raw, acnt, inner_ty))
+											return {};
+										cur_ty = inner_ty;
+									}
+								}
+								if (inst.inbounds && any_nz_off)
+								{
+									// `gep inbounds null, nonzero` is poison in LLVM!
+									const SmtExprId not_null_off = sb.Or(
+										sb.q.Binary(
+											SmtExprKind::Ne,
+											base->val,
+											sb.q.BvConst(64, 0)
+										),
+										sb.q.Binary(
+											SmtExprKind::Eq,
+											total_off,
+											sb.q.BvConst(64, 0)
+										)
+									);
+									def = sb.And(def, not_null_off);
+								}
+								regs[inst.result] = SymVal{addr, def, 64, true, false, 0};
+								break;
+							}
+
 						case IRInstKind::Load:
 							{
-								if (!inst.type.IsInt() || w > 64 || inst.operands.empty())
+								if (inst.is_volatile || inst.is_atomic)
 									return {};
-								const auto it = mem.find(inst.operands[0].name);
-								if (it == mem.end())
+								const bool load_ptr = (inst.type.kind == IRType::Kind::Ptr);
+								if ((!load_ptr && (!inst.type.IsInt() || w > 128))
+								    || inst.operands.empty())
 									return {};
-								regs[inst.result] = it->second;
+								if (const auto it = local_mem.find(inst.operands[0].name);
+								    it != local_mem.end())
+								{
+									regs[inst.result] = it->second;
+									break;
+								}
+								const std::uint32_t lw = load_ptr ? 64u : w;
+								// Reject cross-width / non-byte-sized `i1` memory loads!
+								if (!use_byte_mem
+								    || !(lw == 8 || lw == 16 || lw == 32 || lw == 64))
+									return {};
+								auto ptr = eval_op(inst.operands[0], ParseType("ptr"));
+								if (!ptr || !ptr->is_ptr)
+									return {};
+								alive = sb.And(alive, ptr->def);
+								check_range_valid_and_aligned(
+									alive,
+									byte_valid_mem,
+									ptr->val,
+									lw / 8u,
+									inst.align
+								);
+								const SmtExprId v = sb.ReadBytesLE(byte_mem, ptr->val, lw);
+								const SmtExprId d = sb.ReadBytesDef(byte_def_mem, ptr->val, lw);
+								regs[inst.result] = SymVal{v, d, lw, load_ptr, false, 0};
 								break;
 							}
+
 						case IRInstKind::Store:
 							{
-								if (!inst.type.IsInt() || w > 64 || inst.operands.size() < 2)
+								if (inst.is_volatile || inst.is_atomic)
 									return {};
-								if (mem.find(inst.operands[1].name) == mem.end())
+								const bool store_ptr = (inst.type.kind == IRType::Kind::Ptr);
+								if ((!store_ptr && (!inst.type.IsInt() || w > 128))
+								    || inst.operands.size() < 2)
 									return {};
-								auto v = eval_op(inst.operands[0], w);
+								auto v = eval_op(inst.operands[0], inst.type);
 								if (!v)
 									return {};
-								mem[inst.operands[1].name] = *v;
+								if (local_mem.find(inst.operands[1].name) != local_mem.end())
+								{
+									local_mem[inst.operands[1].name] = *v;
+									break;
+								}
+								const std::uint32_t sw = store_ptr ? 64u : w;
+								// Reject non-byte-sized `i1` byte-memory stores!
+								if (!use_byte_mem
+								    || !(sw == 8 || sw == 16 || sw == 32 || sw == 64))
+									return {};
+								const std::uint32_t nbytes = sw / 8u;
+								byte_writes += nbytes;
+								if (byte_writes > 48u)
+									return {};
+								auto ptr = eval_op(inst.operands[1], ParseType("ptr"));
+								if (!ptr || !ptr->is_ptr)
+									return {};
+								alive = sb.And(alive, ptr->def);
+								check_range_valid_and_aligned(
+									alive,
+									byte_valid_mem,
+									ptr->val,
+									nbytes,
+									inst.align
+								);
+								sb.WriteBytesLE(byte_mem, byte_def_mem, ptr->val, *v);
+								if (stack_allocas.count(inst.operands[1].name) == 0)
+									wrote_mem = true;
 								break;
 							}
+
 						case IRInstKind::Add:
 						case IRInstKind::Sub:
+						case IRInstKind::Mul:
 							{
-								if (!inst.type.IsInt() || w > 64 || inst.operands.size() < 2)
+								if (!inst.type.IsInt() || w > 128 || inst.operands.size() < 2)
 									return {};
-								auto a = eval_op(inst.operands[0], w);
-								auto b = eval_op(inst.operands[1], w);
+								auto a = eval_int_op(inst.operands[0], w);
+								auto b = eval_int_op(inst.operands[1], w);
 								if (!a || !b)
 									return {};
 								SmtExprId def = sb.And(a->def, b->def);
-								const SmtExprId raw = sb.q.Binary(
-									inst.kind == IRInstKind::Add ? SmtExprKind::Add : SmtExprKind::Sub,
-									a->val,
-									b->val
-								);
-								if (inst.nsw)
+								SmtExprId val = kInvalidSmtExpr;
+								if (inst.kind == IRInstKind::Add)
 								{
-									if (w == 1)
-									{
-										// Signed `i1` values are `{-1, 0}` (`true == -1, false == 0`).
-										// `add nsw i1 -1, -1` and `sub nsw i1 0, -1` overflow to poison.
-										const SmtExprId sa = sb.IntIte(
-											2,
-											true,
-											sb.AsBool(*a),
-											sb.q.IntConst(-1),
-											sb.q.IntConst(0)
-										);
-										const SmtExprId sbv = sb.IntIte(
-											2,
-											true,
-											sb.AsBool(*b),
-											sb.q.IntConst(-1),
-											sb.q.IntConst(0)
-										);
-										const SmtExprId sraw = sb.q.Binary(
-											inst.kind == IRInstKind::Add ? SmtExprKind::Add
-											                             : SmtExprKind::Sub,
-											sa,
-											sbv
-										);
+									val = sb.q.Binary(SmtExprKind::BvAdd, a->val, b->val);
+									if (inst.nsw)
 										def = sb.And(
 											def,
-											sb.And(
-												sb.q.Binary(SmtExprKind::Ge, sraw, sb.q.IntConst(-1)),
-												sb.q.Binary(SmtExprKind::Le, sraw, sb.q.IntConst(0))
-											)
+											sb.Not(sb.q.Binary(SmtExprKind::BvSAddOvf, a->val, b->val))
 										);
-									}
-									else
-									{
-										const SmtExprId in_s = sb.And(
-											sb.q.Binary(
-												SmtExprKind::Ge,
-												raw,
-												sb.q.IntConst(SignedMin(w))
-											),
-											sb.q.Binary(
-												SmtExprKind::Le,
-												raw,
-												sb.q.IntConst(SignedMax(w))
-											)
-										);
-										def = sb.And(def, in_s);
-									}
-								}
-								if (inst.nuw)
-								{
-									const SmtExprId au = sb.ToUnsigned(*a);
-									const SmtExprId bu = sb.ToUnsigned(*b);
-									if (inst.kind == IRInstKind::Add)
-									{
-										const SmtExprId sum_u =
-											sb.q.Binary(SmtExprKind::Add, au, bu);
+									if (inst.nuw)
 										def = sb.And(
 											def,
-											sb.q.Binary(
-												SmtExprKind::Le,
-												sum_u,
-												sb.q.IntConst(static_cast<SmtInt128>(UnsignedMax(w)))
-											)
+											sb.Not(sb.q.Binary(SmtExprKind::BvUAddOvf, a->val, b->val))
 										);
-									}
-									else
-										def = sb.And(def, sb.q.Binary(SmtExprKind::Ge, au, bu));
 								}
-								SmtExprId val =
-									(inst.nsw && w > 1) ? raw : sb.WrapSignedOneStep(w, raw);
-								bool   is_c = false;
-								Int128 cv   = 0;
+								else if (inst.kind == IRInstKind::Sub)
+								{
+									val = sb.q.Binary(SmtExprKind::BvSub, a->val, b->val);
+									if (inst.nsw)
+										def = sb.And(
+											def,
+											sb.Not(sb.q.Binary(SmtExprKind::BvSSubOvf, a->val, b->val))
+										);
+									if (inst.nuw)
+										def = sb.And(
+											def,
+											sb.Not(sb.q.Binary(SmtExprKind::BvUSubOvf, a->val, b->val))
+										);
+								}
+								else
+								{
+									val = sb.q.Binary(SmtExprKind::BvMul, a->val, b->val);
+									if (inst.nsw)
+										def = sb.And(
+											def,
+											sb.Not(sb.q.Binary(SmtExprKind::BvSMulOvf, a->val, b->val))
+										);
+									if (inst.nuw)
+										def = sb.And(
+											def,
+											sb.Not(sb.q.Binary(SmtExprKind::BvUMulOvf, a->val, b->val))
+										);
+								}
+								bool    is_c = false;
+								UInt128 cu   = 0;
 								if (a->is_const && b->is_const)
 								{
-									const UInt128 au = TruncBits(static_cast<UInt128>(a->const_s), w);
-									const UInt128 bu = TruncBits(static_cast<UInt128>(b->const_s), w);
-									const UInt128 ru =
-										inst.kind == IRInstKind::Add ? TruncBits(au + bu, w)
-										                             : TruncBits(au - bu, w);
-									cv   = w == 1 ? static_cast<Int128>(ru) : SignExtend(ru, w);
+									cu = inst.kind == IRInstKind::Add
+									       ? TruncBits(a->const_u + b->const_u, w)
+									       : (inst.kind == IRInstKind::Sub
+									              ? TruncBits(a->const_u - b->const_u, w)
+									              : TruncBits(a->const_u * b->const_u, w));
 									is_c = true;
-									val  = sb.q.IntConst(cv);
+									val  = sb.q.BvConst(w, cu);
 								}
-								regs[inst.result] = SymVal{val, def, kInvalidSmtExpr, w, is_c, cv};
+								regs[inst.result] = SymVal{val, def, w, false, is_c, cu};
 								break;
 							}
+
 						case IRInstKind::And:
 						case IRInstKind::Or:
 						case IRInstKind::Xor:
 							{
-								if (w != 1 || inst.operands.size() < 2)
+								if (!inst.type.IsInt() || w > 128 || inst.operands.size() < 2)
 									return {};
-								auto a = eval_op(inst.operands[0], 1);
-								auto b = eval_op(inst.operands[1], 1);
+								auto a = eval_int_op(inst.operands[0], w);
+								auto b = eval_int_op(inst.operands[1], w);
 								if (!a || !b)
 									return {};
-								const SmtExprId ba  = sb.AsBool(*a);
-								const SmtExprId bb  = sb.AsBool(*b);
-								SmtExprId       def = sb.And(a->def, b->def);
-								SmtExprId       be  = b_false;
-								if (inst.kind == IRInstKind::And)
-									be = sb.And(ba, bb);
-								else if (inst.kind == IRInstKind::Or)
+								SmtExprId def = sb.And(a->def, b->def);
+								if (inst.kind == IRInstKind::Or && inst.disjoint)
 								{
-									if (inst.disjoint)
-										def = sb.And(def, sb.Not(sb.And(ba, bb)));
-									be = sb.Or(ba, bb);
+									const SmtExprId ov =
+										sb.q.Binary(SmtExprKind::BvAnd, a->val, b->val);
+									def = sb.And(
+										def,
+										sb.q.Binary(SmtExprKind::Eq, ov, sb.q.BvConst(w, 0))
+									);
 								}
-								else
-									be = sb.Or(sb.And(ba, sb.Not(bb)), sb.And(sb.Not(ba), bb));
-								regs[inst.result] =
-									SymVal{kInvalidSmtExpr, def, be, 1, false, 0};
+								const SmtExprKind k =
+									inst.kind == IRInstKind::And ? SmtExprKind::BvAnd
+									: inst.kind == IRInstKind::Or ? SmtExprKind::BvOr
+									                              : SmtExprKind::BvXor;
+								SmtExprId val  = sb.q.Binary(k, a->val, b->val);
+								bool      is_c = false;
+								UInt128   cu   = 0;
+								if (a->is_const && b->is_const)
+								{
+									cu = inst.kind == IRInstKind::And ? (a->const_u & b->const_u)
+									   : inst.kind == IRInstKind::Or  ? (a->const_u | b->const_u)
+									                                  : (a->const_u ^ b->const_u);
+									cu   = TruncBits(cu, w);
+									is_c = true;
+									val  = sb.q.BvConst(w, cu);
+								}
+								regs[inst.result] = SymVal{val, def, w, false, is_c, cu};
 								break;
 							}
-						case IRInstKind::Mul:
+
+						case IRInstKind::Shl:
+						case IRInstKind::LShr:
+						case IRInstKind::AShr:
 							{
-								if (!inst.type.IsInt() || w > 64 || inst.operands.size() < 2)
+								if (!inst.type.IsInt() || w > 128 || inst.operands.size() < 2)
 									return {};
-								auto a = eval_op(inst.operands[0], w);
-								auto b = eval_op(inst.operands[1], w);
+								auto a = eval_int_op(inst.operands[0], w);
+								auto b = eval_int_op(inst.operands[1], w);
 								if (!a || !b)
 									return {};
-								// Exact LIA encoding when one operand is constant and nsw holds;
-								// otherwise delegate to exact concrete differential interpreter.
-								if ((!a->is_const && !b->is_const) || !inst.nsw || inst.nuw || w == 1)
-									return {};
-								SmtExprId       def = sb.And(a->def, b->def);
-								const SmtExprId raw = sb.q.Binary(SmtExprKind::Mul, a->val, b->val);
-								def = sb.And(
-									def,
-									sb.And(
-										sb.q.Binary(SmtExprKind::Ge, raw, sb.q.IntConst(SignedMin(w))),
-										sb.q.Binary(SmtExprKind::Le, raw, sb.q.IntConst(SignedMax(w)))
-									)
-								);
-								regs[inst.result] = SymVal{raw, def, kInvalidSmtExpr, w, false, 0};
+								const SmtExprId in_rng =
+									sb.q.Binary(SmtExprKind::BvULt, b->val, sb.q.BvConst(w, w));
+								SmtExprId def = sb.And(sb.And(a->def, b->def), in_rng);
+								const SmtExprKind k =
+									inst.kind == IRInstKind::Shl  ? SmtExprKind::BvShl
+									: inst.kind == IRInstKind::LShr ? SmtExprKind::BvLShr
+									                                : SmtExprKind::BvAShr;
+								const SmtExprId val = sb.q.Binary(k, a->val, b->val);
+								if (inst.kind == IRInstKind::Shl)
+								{
+									if (inst.nsw)
+										def = sb.And(
+											def,
+											sb.q.Binary(
+												SmtExprKind::Eq,
+												sb.q.Binary(SmtExprKind::BvAShr, val, b->val),
+												a->val
+											)
+										);
+									if (inst.nuw)
+										def = sb.And(
+											def,
+											sb.q.Binary(
+												SmtExprKind::Eq,
+												sb.q.Binary(SmtExprKind::BvLShr, val, b->val),
+												a->val
+											)
+										);
+								}
+								else if (inst.exact)
+								{
+									def = sb.And(
+										def,
+										sb.q.Binary(
+											SmtExprKind::Eq,
+											sb.q.Binary(SmtExprKind::BvShl, val, b->val),
+											a->val
+										)
+									);
+								}
+								regs[inst.result] = SymVal{val, def, w, false, false, 0};
 								break;
 							}
+
+						case IRInstKind::UDiv:
+						case IRInstKind::URem:
+							{
+								if (!inst.type.IsInt() || w > 128 || inst.operands.size() < 2)
+									return {};
+								auto a = eval_int_op(inst.operands[0], w);
+								auto b = eval_int_op(inst.operands[1], w);
+								if (!a || !b)
+									return {};
+								const SmtExprId b_nz =
+									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.BvConst(w, 0));
+								alive         = sb.And(alive, sb.And(b->def, b_nz));
+								SmtExprId def = a->def;
+								if (inst.kind == IRInstKind::UDiv && inst.exact)
+								{
+									const SmtExprId rem =
+										sb.q.Binary(SmtExprKind::BvURem, a->val, b->val);
+									def = sb.And(
+										def,
+										sb.q.Binary(SmtExprKind::Eq, rem, sb.q.BvConst(w, 0))
+									);
+								}
+								const SmtExprId val = sb.q.Binary(
+									inst.kind == IRInstKind::UDiv ? SmtExprKind::BvUDiv
+									                              : SmtExprKind::BvURem,
+									a->val,
+									b->val
+								);
+								regs[inst.result] = SymVal{val, def, w, false, false, 0};
+								break;
+							}
+
 						case IRInstKind::SDiv:
 						case IRInstKind::SRem:
 							{
-								if (!inst.type.IsInt() || w <= 1 || w > 64
-								    || inst.operands.size() < 2)
+								if (!inst.type.IsInt() || w > 128 || inst.operands.size() < 2)
 									return {};
-								auto a = eval_op(inst.operands[0], w);
-								auto b = eval_op(inst.operands[1], w);
+								auto a = eval_int_op(inst.operands[0], w);
+								auto b = eval_int_op(inst.operands[1], w);
 								if (!a || !b)
 									return {};
-								// Immediate UB if divisor is poison, 0, or (a == MIN && b == -1).
+								const UInt128   smin_u = UInt128{1} << (w - 1u);
+								const UInt128   neg1_u = BitMask(w);
 								const SmtExprId b_nz =
-									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.IntConst(0));
+									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.BvConst(w, 0));
 								const SmtExprId not_min_neg1 = sb.Or(
-									sb.q.Binary(SmtExprKind::Ne, a->val, sb.q.IntConst(SignedMin(w))),
-									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.IntConst(-1))
+									sb.q.Binary(SmtExprKind::Ne, a->val, sb.q.BvConst(w, smin_u)),
+									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.BvConst(w, neg1_u))
 								);
 								const SmtExprId not_poison_neg1 = sb.Or(
 									a->def,
-									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.IntConst(-1))
+									sb.q.Binary(SmtExprKind::Ne, b->val, sb.q.BvConst(w, neg1_u))
 								);
 								alive = sb.And(
 									alive,
-									sb.And(b->def, sb.And(b_nz, sb.And(not_min_neg1, not_poison_neg1)))
+									sb.And(
+										b->def,
+										sb.And(b_nz, sb.And(not_min_neg1, not_poison_neg1))
+									)
 								);
-								if (inst.exact)
-									return {};  // Let concrete/full check verify `exact` remainder!
-								if (b->is_const && b->const_s > 0)
+								SmtExprId def = a->def;
+								if (inst.kind == IRInstKind::SDiv && inst.exact)
 								{
-									const SmtExprId v = sb.q.Binary(
-										inst.kind == IRInstKind::SDiv ? SmtExprKind::Div
-										                              : SmtExprKind::Mod,
-										a->val,
-										sb.q.IntConst(b->const_s)
+									const SmtExprId rem =
+										sb.q.Binary(SmtExprKind::BvSRem, a->val, b->val);
+									def = sb.And(
+										def,
+										sb.q.Binary(SmtExprKind::Eq, rem, sb.q.BvConst(w, 0))
 									);
-									regs[inst.result] =
-										SymVal{v, a->def, kInvalidSmtExpr, w, false, 0};
 								}
-								else
-								{
-									// Congruence-based uninterpreted function: proves identical
-									// `sdiv`/`srem` across mem2reg/DCE/reordering!
-									const std::string tag =
-										inst.kind == IRInstKind::SDiv ? "sdiv" : "srem";
-									const SmtExprId v = sb.Uninterp(tag, w, a->val, b->val);
-									regs[inst.result] =
-										SymVal{v, a->def, kInvalidSmtExpr, w, false, 0};
-								}
+								const SmtExprId val = sb.q.Binary(
+									inst.kind == IRInstKind::SDiv ? SmtExprKind::BvSDiv
+									                              : SmtExprKind::BvSRem,
+									a->val,
+									b->val
+								);
+								regs[inst.result] = SymVal{val, def, w, false, false, 0};
 								break;
 							}
+
 						case IRInstKind::ICmp:
 							{
-								if (!inst.src_type.IsInt() || inst.src_type.bit_width > 64
-								    || inst.operands.size() < 2)
+								const bool cmp_ptr = (inst.src_type.kind == IRType::Kind::Ptr);
+								if (!cmp_ptr
+								    && (!inst.src_type.IsInt() || inst.src_type.bit_width > 128))
 									return {};
-								const std::uint32_t sw = inst.src_type.bit_width;
-								auto                a  = eval_op(inst.operands[0], sw);
-								auto                b  = eval_op(inst.operands[1], sw);
+								if (inst.operands.size() < 2)
+									return {};
+								auto a = eval_op(inst.operands[0], inst.src_type);
+								auto b = eval_op(inst.operands[1], inst.src_type);
 								if (!a || !b)
 									return {};
 								const SmtExprId def = sb.And(a->def, b->def);
-								const SmtExprId av  = sb.AsInt(*a);
-								const SmtExprId bv  = sb.AsInt(*b);
-								const SmtExprId sav = sw == 1
-								                        ? sb.IntIte(
-															  2,
-															  true,
-															  sb.AsBool(*a),
-															  sb.q.IntConst(-1),
-															  sb.q.IntConst(0)
-														  )
-								                        : av;
-								const SmtExprId sbv = sw == 1
-								                        ? sb.IntIte(
-															  2,
-															  true,
-															  sb.AsBool(*b),
-															  sb.q.IntConst(-1),
-															  sb.q.IntConst(0)
-														  )
-								                        : bv;
 								SmtExprId       cmp = b_false;
-								auto            mk  = [&](SmtExprKind k, SmtExprId l, SmtExprId r)
-								{ return sb.q.Binary(k, l, r); };
 								switch (inst.pred)
 								{
-									case ICmpPred::Eq: cmp = mk(SmtExprKind::Eq, av, bv); break;
-									case ICmpPred::Ne: cmp = mk(SmtExprKind::Ne, av, bv); break;
-									case ICmpPred::SGt: cmp = mk(SmtExprKind::Gt, sav, sbv); break;
-									case ICmpPred::SGe: cmp = mk(SmtExprKind::Ge, sav, sbv); break;
-									case ICmpPred::SLt: cmp = mk(SmtExprKind::Lt, sav, sbv); break;
-									case ICmpPred::SLe: cmp = mk(SmtExprKind::Le, sav, sbv); break;
-									case ICmpPred::UGt:
-										cmp = mk(SmtExprKind::Gt, sb.ToUnsigned(*a), sb.ToUnsigned(*b));
+									case ICmpPred::Eq:
+										cmp = sb.q.Binary(SmtExprKind::Eq, a->val, b->val);
 										break;
-									case ICmpPred::UGe:
-										cmp = mk(SmtExprKind::Ge, sb.ToUnsigned(*a), sb.ToUnsigned(*b));
+									case ICmpPred::Ne:
+										cmp = sb.q.Binary(SmtExprKind::Ne, a->val, b->val);
 										break;
 									case ICmpPred::ULt:
-										cmp = mk(SmtExprKind::Lt, sb.ToUnsigned(*a), sb.ToUnsigned(*b));
+										cmp = sb.q.Binary(SmtExprKind::BvULt, a->val, b->val);
 										break;
 									case ICmpPred::ULe:
-										cmp = mk(SmtExprKind::Le, sb.ToUnsigned(*a), sb.ToUnsigned(*b));
+										cmp = sb.q.Binary(SmtExprKind::BvULe, a->val, b->val);
+										break;
+									case ICmpPred::UGt:
+										cmp = sb.q.Binary(SmtExprKind::BvULt, b->val, a->val);
+										break;
+									case ICmpPred::UGe:
+										cmp = sb.q.Binary(SmtExprKind::BvULe, b->val, a->val);
+										break;
+									case ICmpPred::SLt:
+										cmp = sb.q.Binary(SmtExprKind::BvSLt, a->val, b->val);
+										break;
+									case ICmpPred::SLe:
+										cmp = sb.q.Binary(SmtExprKind::BvSLe, a->val, b->val);
+										break;
+									case ICmpPred::SGt:
+										cmp = sb.q.Binary(SmtExprKind::BvSLt, b->val, a->val);
+										break;
+									case ICmpPred::SGe:
+										cmp = sb.q.Binary(SmtExprKind::BvSLe, b->val, a->val);
 										break;
 								}
 								regs[inst.result] =
-									SymVal{kInvalidSmtExpr, def, cmp, 1, false, 0};
+									SymVal{sb.FromBool(cmp), def, 1, false, false, 0};
 								break;
 							}
+
 						case IRInstKind::Select:
 							{
-								if (!inst.type.IsInt() || w > 64 || inst.operands.size() < 3)
+								const bool sel_ptr = (inst.type.kind == IRType::Kind::Ptr);
+								if (!sel_ptr && (!inst.type.IsInt() || w > 128))
 									return {};
-								auto c = eval_op(inst.operands[0], 1);
-								auto t = eval_op(inst.operands[1], w);
-								auto f = eval_op(inst.operands[2], w);
+								if (inst.operands.size() < 3)
+									return {};
+								auto c = eval_int_op(inst.operands[0], 1);
+								auto t = eval_op(inst.operands[1], inst.type);
+								auto f = eval_op(inst.operands[2], inst.type);
 								if (!c || !t || !f)
 									return {};
 								const SmtExprId cb  = sb.AsBool(*c);
 								const SmtExprId def = sb.And(c->def, sb.BoolIte(cb, t->def, f->def));
-								if (w == 1)
-								{
-									const SmtExprId be = sb.BoolIte(cb, sb.AsBool(*t), sb.AsBool(*f));
-									regs[inst.result] =
-										SymVal{kInvalidSmtExpr, def, be, 1, false, 0};
-								}
-								else
-								{
-									const SmtExprId val =
-										sb.IntIte(w, true, cb, sb.AsInt(*t), sb.AsInt(*f));
-									regs[inst.result] =
-										SymVal{val, def, kInvalidSmtExpr, w, false, 0};
-								}
+								const SmtExprId val = sb.ValIte(cb, t->val, f->val);
+								regs[inst.result] =
+									SymVal{val, def, sel_ptr ? 64u : w, sel_ptr, false, 0};
 								break;
 							}
+
 						case IRInstKind::SExt:
 						case IRInstKind::ZExt:
+						case IRInstKind::Trunc:
+						case IRInstKind::BitCast:
 							{
-								if (!inst.type.IsInt() || w > 64 || !inst.src_type.IsInt()
-								    || inst.src_type.bit_width > 64 || inst.operands.empty())
+								if (!inst.type.IsInt() || w > 128 || !inst.src_type.IsInt()
+								    || inst.src_type.bit_width > 128 || inst.operands.empty())
 									return {};
 								const std::uint32_t sw = inst.src_type.bit_width;
-								auto                a  = eval_op(inst.operands[0], sw);
+								auto                a  = eval_int_op(inst.operands[0], sw);
 								if (!a)
 									return {};
-								if (inst.kind == IRInstKind::SExt)
+								SmtExprId def = a->def;
+								SmtExprId val = a->val;
+								if (inst.kind == IRInstKind::BitCast)
 								{
-									SmtExprId val = sb.AsInt(*a);
-									if (sw == 1)
-										val = sb.IntIte(
-											w,
-											true,
-											sb.AsBool(*a),
-											sb.q.IntConst(-1),
-											sb.q.IntConst(0)
+									if (sw != w)
+										return {};
+								}
+								else if (inst.kind == IRInstKind::SExt)
+								{
+									if (w <= sw)
+										return {};
+									val = sb.q.BvResize(SmtExprKind::BvSExt, a->val, w);
+								}
+								else if (inst.kind == IRInstKind::ZExt)
+								{
+									if (w <= sw)
+										return {};
+									if (inst.nneg)
+										def = sb.And(
+											def,
+											sb.Not(sb.q.Binary(
+												SmtExprKind::BvSLt,
+												a->val,
+												sb.q.BvConst(sw, 0)
+											))
 										);
-									regs[inst.result] =
-										SymVal{val, a->def, kInvalidSmtExpr, w, false, 0};
+									val = sb.q.BvResize(SmtExprKind::BvZExt, a->val, w);
 								}
 								else
 								{
-									SmtExprId def = a->def;
-									if (inst.nneg)
-									{
-										if (sw == 1)
-											def = sb.And(def, sb.Not(sb.AsBool(*a)));
-										else
-											def = sb.And(
-												def,
-												sb.q.Binary(
-													SmtExprKind::Ge,
-													sb.AsInt(*a),
-													sb.q.IntConst(0)
-												)
-											);
-									}
-									SmtExprId val = sw == 1
-									                  ? sb.IntIte(
-															w,
-															false,
-															sb.AsBool(*a),
-															sb.q.IntConst(1),
-															sb.q.IntConst(0)
-														)
-									                  : sb.ToUnsigned(*a);
-									regs[inst.result] =
-										SymVal{val, def, kInvalidSmtExpr, w, false, 0};
+									if (w >= sw)
+										return {};
+									val = sb.q.BvResize(SmtExprKind::BvTrunc, a->val, w);
+									if (inst.nuw)
+										def = sb.And(
+											def,
+											sb.q.Binary(
+												SmtExprKind::Eq,
+												sb.q.BvResize(SmtExprKind::BvZExt, val, sw),
+												a->val
+											)
+										);
+									if (inst.nsw)
+										def = sb.And(
+											def,
+											sb.q.Binary(
+												SmtExprKind::Eq,
+												sb.q.BvResize(SmtExprKind::BvSExt, val, sw),
+												a->val
+											)
+										);
 								}
+								regs[inst.result] = SymVal{val, def, w, false, false, 0};
 								break;
 							}
+
+						case IRInstKind::Freeze:
+							{
+								if (!inst.type.IsInt() || w > 128 || inst.operands.empty())
+									return {};
+								auto a = eval_int_op(inst.operands[0], w);
+								if (!a)
+									return {};
+								// Source `freeze` on potentially-poison input is existentially quantified
+								// under Alive2 refinement; fail closed instead of falsely rejecting valid
+								// target refinements (while target `freeze` stays universally quantified!).
+								if (is_source)
+								{
+									const SmtExpr& de = sb.q.Exprs()[a->def];
+									if (!(de.kind == SmtExprKind::BoolConst && de.bool_val))
+										return {};
+									regs[inst.result] = *a;
+									break;
+								}
+								const SmtVarId fv = sb.q.AddBvVar(
+									"tv_freeze_" + std::to_string(sb.aux_counter++),
+									w
+								);
+								const SmtExprId val = sb.ValIte(a->def, a->val, sb.q.Var(fv));
+								regs[inst.result]   = SymVal{val, b_true, w, false, false, 0};
+								break;
+							}
+
+						case IRInstKind::InlineAsmBarrier:
+							{
+								if (!inst.type.IsInt() || w > 128 || inst.operands.size() != 1)
+									return {};
+								auto a = eval_int_op(inst.operands[0], w);
+								if (!a)
+									return {};
+								regs[inst.result] = *a;
+								break;
+							}
+
 						case IRInstKind::Call:
 							{
-								if (!inst.type.IsInt() || w <= 1 || w > 64)
+								if (inst.callee.rfind("@llvm.lifetime.", 0) == 0)
+								{
+									if (!stack_allocas.empty())
+										return {};
+									break;
+								}
+								if (use_byte_mem && inst.callee.rfind("@llvm.memset.", 0) == 0
+								    && inst.operands.size() >= 4)
+								{
+									auto dst = eval_op(inst.operands[0], ParseType("ptr"));
+									auto val = eval_int_op(inst.operands[1], 8);
+									auto len = eval_int_op(
+										inst.operands[2],
+										inst.operands[2].type.IsInt()
+											? inst.operands[2].type.bit_width
+											: 64u
+									);
+									auto isv = eval_int_op(inst.operands[3], 1);
+									if (!dst || !dst->is_ptr || !val || !len || !len->is_const
+									    || len->const_u > 32u || !isv || !isv->is_const
+									    || isv->const_u != 0u)
+										return {};
+									const std::uint64_t n = static_cast<std::uint64_t>(len->const_u);
+									byte_writes += static_cast<std::uint32_t>(n);
+									if (byte_writes > 48u)
+										return {};
+									alive = sb.And(alive, dst->def);
+									check_range_valid_and_aligned(alive, byte_valid_mem, dst->val, n, 1u);
+									for (std::uint64_t b = 0; b < n; ++b)
+									{
+										const SmtExprId off =
+											b == 0 ? dst->val
+											       : sb.q.Binary(
+														 SmtExprKind::BvAdd,
+														 dst->val,
+														 sb.q.BvConst(64, b)
+													 );
+										sb.WriteBytesLE(byte_mem, byte_def_mem, off, *val);
+									}
+									if (n > 0 && stack_allocas.count(inst.operands[0].name) == 0)
+										wrote_mem = true;
+									break;
+								}
+								if (use_byte_mem && inst.callee.rfind("@llvm.memcpy.", 0) == 0
+								    && inst.operands.size() >= 4)
+								{
+									auto dst = eval_op(inst.operands[0], ParseType("ptr"));
+									auto src_p = eval_op(inst.operands[1], ParseType("ptr"));
+									auto len = eval_int_op(
+										inst.operands[2],
+										inst.operands[2].type.IsInt()
+											? inst.operands[2].type.bit_width
+											: 64u
+									);
+									auto isv = eval_int_op(inst.operands[3], 1);
+									if (!dst || !dst->is_ptr || !src_p || !src_p->is_ptr || !len
+									    || !len->is_const || len->const_u > 32u || !isv
+									    || !isv->is_const || isv->const_u != 0u)
+										return {};
+									const std::uint64_t n = static_cast<std::uint64_t>(len->const_u);
+									byte_writes += static_cast<std::uint32_t>(n);
+									if (byte_writes > 48u)
+										return {};
+									alive = sb.And(alive, sb.And(dst->def, src_p->def));
+									check_range_valid_and_aligned(alive, byte_valid_mem, dst->val, n, 1u);
+									check_range_valid_and_aligned(alive, byte_valid_mem, src_p->val, n, 1u);
+									// LLVM 22 `memcpy` requires equal addresses OR disjoint ranges!
+									if (n > 1u)
+									{
+										const SmtExprId dst_end = sb.q.Binary(
+											SmtExprKind::BvAdd,
+											dst->val,
+											sb.q.BvConst(64, n)
+										);
+										const SmtExprId src_end = sb.q.Binary(
+											SmtExprKind::BvAdd,
+											src_p->val,
+											sb.q.BvConst(64, n)
+										);
+										const SmtExprId non_overlap = sb.Or(
+											sb.q.Binary(SmtExprKind::Eq, dst->val, src_p->val),
+											sb.Or(
+												sb.q.Binary(SmtExprKind::BvULe, dst_end, src_p->val),
+												sb.q.Binary(SmtExprKind::BvULe, src_end, dst->val)
+											)
+										);
+										alive = sb.And(alive, non_overlap);
+									}
+									std::vector<SymVal> tmp;
+									tmp.reserve(n);
+									for (std::uint64_t b = 0; b < n; ++b)
+									{
+										const SmtExprId soff =
+											b == 0 ? src_p->val
+											       : sb.q.Binary(
+														 SmtExprKind::BvAdd,
+														 src_p->val,
+														 sb.q.BvConst(64, b)
+													 );
+										tmp.push_back(
+											SymVal{
+												sb.ReadBytesLE(byte_mem, soff, 8),
+												sb.ReadBytesDef(byte_def_mem, soff, 8),
+												8,
+												false,
+												false,
+												0,
+											}
+										);
+									}
+									for (std::uint64_t b = 0; b < n; ++b)
+									{
+										const SmtExprId doff =
+											b == 0 ? dst->val
+											       : sb.q.Binary(
+														 SmtExprKind::BvAdd,
+														 dst->val,
+														 sb.q.BvConst(64, b)
+													 );
+										sb.WriteBytesLE(byte_mem, byte_def_mem, doff, tmp[b]);
+									}
+									if (n > 0 && stack_allocas.count(inst.operands[0].name) == 0)
+										wrote_mem = true;
+									break;
+								}
+
+								if (!inst.type.IsInt() || w == 0 || w > 128)
 									return {};
 								if ((inst.callee.rfind("@llvm.smin.i", 0) == 0
 								     || inst.callee.rfind("@llvm.smax.i", 0) == 0
@@ -3143,146 +4201,340 @@ namespace Rhenium
 								     || inst.callee.rfind("@llvm.umax.i", 0) == 0)
 								    && inst.operands.size() == 2)
 								{
-									auto a = eval_op(inst.operands[0], w);
-									auto b = eval_op(inst.operands[1], w);
+									auto a = eval_int_op(inst.operands[0], w);
+									auto b = eval_int_op(inst.operands[1], w);
 									if (!a || !b)
 										return {};
 									const SmtExprId def = sb.And(a->def, b->def);
-									const bool is_min =
+									const bool      is_min =
 										inst.callee.rfind("@llvm.smin.i", 0) == 0
 										|| inst.callee.rfind("@llvm.umin.i", 0) == 0;
-									const bool is_unsigned =
+									const bool is_u =
 										inst.callee.rfind("@llvm.umin.i", 0) == 0
 										|| inst.callee.rfind("@llvm.umax.i", 0) == 0;
-									const SmtExprId lhs_cmp =
-										is_unsigned ? sb.ToUnsigned(*a) : a->val;
-									const SmtExprId rhs_cmp =
-										is_unsigned ? sb.ToUnsigned(*b) : b->val;
-									const SmtExprId cond = sb.q.Binary(
-										is_min ? SmtExprKind::Le : SmtExprKind::Ge,
-										lhs_cmp,
-										rhs_cmp
-									);
-									const SmtExprId val =
-										sb.IntIte(w, true, cond, a->val, b->val);
+									const SmtExprId cond = is_min
+									                         ? sb.q.Binary(
+																   is_u ? SmtExprKind::BvULe
+																        : SmtExprKind::BvSLe,
+																   a->val,
+																   b->val
+															   )
+									                         : sb.q.Binary(
+																   is_u ? SmtExprKind::BvULe
+																        : SmtExprKind::BvSLe,
+																   b->val,
+																   a->val
+															   );
 									regs[inst.result] =
-										SymVal{val, def, kInvalidSmtExpr, w, false, 0};
+										SymVal{sb.ValIte(cond, a->val, b->val), def, w, false, false, 0};
 									break;
 								}
 								if (inst.callee.rfind("@llvm.abs.i", 0) == 0
 								    && inst.operands.size() == 2)
 								{
-									auto a = eval_op(inst.operands[0], w);
-									auto p = eval_op(inst.operands[1], 1);
-									if (!a || !p || !p->is_const)
+									auto a = eval_int_op(inst.operands[0], w);
+									auto p = eval_int_op(inst.operands[1], 1);
+									if (!a || !p)
 										return {};
 									SmtExprId def = sb.And(a->def, p->def);
-									if (p->const_s != 0)
-										def = sb.And(
-											def,
+									const UInt128 smin_u = UInt128{1} << (w - 1u);
+									def = sb.And(
+										def,
+										sb.Or(
+											sb.Not(sb.AsBool(*p)),
 											sb.q.Binary(
 												SmtExprKind::Ne,
 												a->val,
-												sb.q.IntConst(SignedMin(w))
+												sb.q.BvConst(w, smin_u)
 											)
-										);
-									// Guard negation by `a < 0 && a != INT_MIN` so the signed
-									// `iN` ITE variable never asserts `+2^(w-1)` (which would
-									// contradict `tv_ite <= 2^(w-1)-1` and vacuously exclude
-									// `INT_MIN` from the SMT model!). For `a == INT_MIN`:
-									// - `p == false`: result wraps to `INT_MIN` (`a->val`).
-									// - `p == true`: `def` is false (poison), so value is unused.
-									const SmtExprId negatable = sb.And(
-										sb.q.Binary(SmtExprKind::Lt, a->val, sb.q.IntConst(0)),
-										sb.q.Binary(
-											SmtExprKind::Ne,
-											a->val,
-											sb.q.IntConst(SignedMin(w))
 										)
 									);
-									const SmtExprId val = sb.IntIte(
-										w,
-										true,
-										negatable,
-										sb.q.Unary(SmtExprKind::Neg, a->val),
+									const SmtExprId is_neg = sb.q.Binary(
+										SmtExprKind::BvSLt,
+										a->val,
+										sb.q.BvConst(w, 0)
+									);
+									const SmtExprId val = sb.ValIte(
+										is_neg,
+										sb.q.Unary(SmtExprKind::BvNeg, a->val),
 										a->val
 									);
+									regs[inst.result] = SymVal{val, def, w, false, false, 0};
+									break;
+								}
+								if ((inst.callee.rfind("@llvm.uadd.sat.i", 0) == 0
+								     || inst.callee.rfind("@llvm.usub.sat.i", 0) == 0
+								     || inst.callee.rfind("@llvm.sadd.sat.i", 0) == 0
+								     || inst.callee.rfind("@llvm.ssub.sat.i", 0) == 0)
+								    && inst.operands.size() == 2)
+								{
+									auto a = eval_int_op(inst.operands[0], w);
+									auto b = eval_int_op(inst.operands[1], w);
+									if (!a || !b)
+										return {};
+									const SmtExprId def = sb.And(a->def, b->def);
+									SmtExprId       val = kInvalidSmtExpr;
+									if (inst.callee.rfind("@llvm.uadd.sat.i", 0) == 0)
+										val = sb.ValIte(
+											sb.q.Binary(SmtExprKind::BvUAddOvf, a->val, b->val),
+											sb.q.BvConst(w, BitMask(w)),
+											sb.q.Binary(SmtExprKind::BvAdd, a->val, b->val)
+										);
+									else if (inst.callee.rfind("@llvm.usub.sat.i", 0) == 0)
+										val = sb.ValIte(
+											sb.q.Binary(SmtExprKind::BvUSubOvf, a->val, b->val),
+											sb.q.BvConst(w, 0),
+											sb.q.Binary(SmtExprKind::BvSub, a->val, b->val)
+										);
+									else
+									{
+										const bool      is_add =
+											inst.callee.rfind("@llvm.sadd.sat.i", 0) == 0;
+										const SmtExprId ovf = sb.q.Binary(
+											is_add ? SmtExprKind::BvSAddOvf
+											       : SmtExprKind::BvSSubOvf,
+											a->val,
+											b->val
+										);
+										const SmtExprId raw = sb.q.Binary(
+											is_add ? SmtExprKind::BvAdd : SmtExprKind::BvSub,
+											a->val,
+											b->val
+										);
+										const UInt128   smin_u = UInt128{1} << (w - 1u);
+										const UInt128   smax_u = smin_u - 1u;
+										const SmtExprId sat = sb.ValIte(
+											sb.q.Binary(SmtExprKind::BvSLt, a->val, sb.q.BvConst(w, 0)),
+											sb.q.BvConst(w, smin_u),
+											sb.q.BvConst(w, smax_u)
+										);
+										val = sb.ValIte(ovf, sat, raw);
+									}
+									regs[inst.result] = SymVal{val, def, w, false, false, 0};
+									break;
+								}
+								if (inst.callee.rfind("@llvm.bswap.i", 0) == 0
+								    && inst.operands.size() == 1 && (w % 16u == 0))
+								{
+									auto a = eval_int_op(inst.operands[0], w);
+									if (!a)
+										return {};
+									regs[inst.result] = SymVal{
+										sb.q.Unary(SmtExprKind::BvBswap, a->val),
+										a->def,
+										w,
+										false,
+										false,
+										0,
+									};
+									break;
+								}
+								if (inst.callee.rfind("@llvm.ctpop.i", 0) == 0
+								    && inst.operands.size() == 1)
+								{
+									auto a = eval_int_op(inst.operands[0], w);
+									if (!a)
+										return {};
+									regs[inst.result] = SymVal{
+										sb.q.Unary(SmtExprKind::BvPopcount, a->val),
+										a->def,
+										w,
+										false,
+										false,
+										0,
+									};
+									break;
+								}
+								if ((inst.callee.rfind("@llvm.ctlz.i", 0) == 0
+								     || inst.callee.rfind("@llvm.cttz.i", 0) == 0)
+								    && inst.operands.size() == 2)
+								{
+									auto a = eval_int_op(inst.operands[0], w);
+									auto p = eval_int_op(inst.operands[1], 1);
+									if (!a || !p)
+										return {};
+									SmtExprId def = sb.And(
+										sb.And(a->def, p->def),
+										sb.Or(
+											sb.Not(sb.AsBool(*p)),
+											sb.q.Binary(SmtExprKind::Ne, a->val, sb.q.BvConst(w, 0))
+										)
+									);
+									const SmtExprKind k =
+										inst.callee.rfind("@llvm.ctlz.i", 0) == 0
+											? SmtExprKind::BvCtlz
+											: SmtExprKind::BvCttz;
 									regs[inst.result] =
-										SymVal{val, def, kInvalidSmtExpr, w, false, 0};
+										SymVal{sb.q.Unary(k, a->val), def, w, false, false, 0};
+									break;
+								}
+								if ((inst.callee.rfind("@llvm.fshl.i", 0) == 0
+								     || inst.callee.rfind("@llvm.fshr.i", 0) == 0)
+								    && inst.operands.size() == 3 && w <= 64)
+								{
+									auto a = eval_int_op(inst.operands[0], w);
+									auto b = eval_int_op(inst.operands[1], w);
+									auto s = eval_int_op(inst.operands[2], w);
+									if (!a || !b || !s)
+										return {};
+									const SmtExprId def = sb.And(sb.And(a->def, b->def), s->def);
+									const SmtExprId cat =
+										sb.q.Binary(SmtExprKind::BvConcat, a->val, b->val);
+									const bool      is_pow2 = (w & (w - 1u)) == 0u;
+									const SmtExprId rem =
+										is_pow2
+											? sb.q.Binary(
+												  SmtExprKind::BvAnd,
+												  s->val,
+												  sb.q.BvConst(w, w - 1u)
+											  )
+											: sb.q.Binary(
+												  SmtExprKind::BvURem,
+												  s->val,
+												  sb.q.BvConst(w, w)
+											  );
+									const SmtExprId rem2 =
+										sb.q.BvResize(SmtExprKind::BvZExt, rem, w * 2u);
+									const bool      is_l =
+										inst.callee.rfind("@llvm.fshl.i", 0) == 0;
+									const SmtExprId shifted = sb.q.Binary(
+										is_l ? SmtExprKind::BvShl : SmtExprKind::BvLShr,
+										cat,
+										rem2
+									);
+									const SmtExprId val = is_l
+									                        ? sb.q.BvExtract(shifted, w * 2u - 1u, w)
+									                        : sb.q.BvExtract(shifted, w - 1u, 0);
+									regs[inst.result] = SymVal{val, def, w, false, false, 0};
+									break;
+								}
+								if (inst.callee.rfind("@llvm.bitreverse.i", 0) == 0
+								    && inst.operands.size() == 1 && w <= 64)
+								{
+									auto a = eval_int_op(inst.operands[0], w);
+									if (!a)
+										return {};
+									SmtExprId acc = sb.q.BvExtract(a->val, 0, 0);
+									for (std::uint32_t bit = 1; bit < w; ++bit)
+										acc = sb.q.Binary(
+											SmtExprKind::BvConcat,
+											acc,
+											sb.q.BvExtract(a->val, bit, bit)
+										);
+									regs[inst.result] = SymVal{acc, a->def, w, false, false, 0};
 									break;
 								}
 								return {};
 							}
+
 						case IRInstKind::BrUncond:
 							{
 								const auto it = bmap.find(inst.target_true);
 								if (it == bmap.end())
 									return {};
-								incoming[it->second].push_back(IncomingEdge{bi, alive, mem});
+								incoming[it->second].push_back(IncomingEdge{
+									bi,
+									alive,
+									local_mem,
+									byte_mem,
+									byte_def_mem,
+									byte_valid_mem,
+								});
 								break;
 							}
 						case IRInstKind::BrCond:
 							{
 								if (inst.operands.empty())
 									return {};
-								auto c = eval_op(inst.operands[0], 1);
+								auto c = eval_int_op(inst.operands[0], 1);
 								if (!c)
 									return {};
-								// Branching on poison is immediate UB!
-								alive = sb.And(alive, c->def);
-								const SmtExprId is_t = sb.AsBool(*c);
-								const auto it_t = bmap.find(inst.target_true);
-								const auto it_f = bmap.find(inst.target_false);
+								alive             = sb.And(alive, c->def);
+								const SmtExprId t = sb.AsBool(*c);
+								const auto it_t   = bmap.find(inst.target_true);
+								const auto it_f   = bmap.find(inst.target_false);
 								if (it_t == bmap.end() || it_f == bmap.end())
 									return {};
-								incoming[it_t->second].push_back(
-									IncomingEdge{bi, sb.And(alive, is_t), mem}
-								);
-								incoming[it_f->second].push_back(
-									IncomingEdge{bi, sb.And(alive, sb.Not(is_t)), mem}
-								);
+								incoming[it_t->second].push_back(IncomingEdge{
+									bi,
+									sb.And(alive, t),
+									local_mem,
+									byte_mem,
+									byte_def_mem,
+									byte_valid_mem,
+								});
+								incoming[it_f->second].push_back(IncomingEdge{
+									bi,
+									sb.And(alive, sb.Not(t)),
+									local_mem,
+									byte_mem,
+									byte_def_mem,
+									byte_valid_mem,
+								});
 								break;
 							}
 						case IRInstKind::Switch:
 							{
-								if (inst.operands.empty())
+								if (inst.switch_parse_failed || inst.operands.empty())
 									return {};
-								auto v = eval_op(inst.operands[0], w);
+								auto v = eval_int_op(inst.operands[0], w);
 								if (!v)
 									return {};
-								alive = sb.And(alive, v->def);
+								alive              = sb.And(alive, v->def);
 								SmtExprId any_case = b_false;
 								for (const SwitchCase& sc: inst.switch_cases)
 								{
 									const auto it = bmap.find(sc.target);
 									if (it == bmap.end())
 										return {};
-									const Int128 cv =
-										w == 1 ? static_cast<Int128>(TruncBits(static_cast<UInt128>(sc.value), 1))
-										       : SignExtend(static_cast<UInt128>(sc.value), w);
+									const UInt128   cu = TruncBits(static_cast<UInt128>(sc.value), w);
 									const SmtExprId eq =
-										sb.q.Binary(SmtExprKind::Eq, v->val, sb.q.IntConst(cv));
+										sb.q.Binary(SmtExprKind::Eq, v->val, sb.q.BvConst(w, cu));
 									any_case = sb.Or(any_case, eq);
-									incoming[it->second].push_back(
-										IncomingEdge{bi, sb.And(alive, eq), mem}
-									);
+									incoming[it->second].push_back(IncomingEdge{
+										bi,
+										sb.And(alive, eq),
+										local_mem,
+										byte_mem,
+										byte_def_mem,
+										byte_valid_mem,
+									});
 								}
 								const auto dit = bmap.find(inst.target_false);
 								if (dit == bmap.end())
 									return {};
-								incoming[dit->second].push_back(
-									IncomingEdge{bi, sb.And(alive, sb.Not(any_case)), mem}
-								);
+								incoming[dit->second].push_back(IncomingEdge{
+									bi,
+									sb.And(alive, sb.Not(any_case)),
+									local_mem,
+									byte_mem,
+									byte_def_mem,
+									byte_valid_mem,
+								});
 								break;
 							}
 						case IRInstKind::Ret:
 							{
-								if (inst.operands.empty())
-									return {};
-								auto rv = eval_op(inst.operands[0], w);
-								if (!rv)
-									return {};
-								rets.push_back(RetSite{alive, *rv});
+								if (is_void)
+								{
+									rets.push_back(
+										RetSite{
+											alive,
+											SymVal{sb.q.BvConst(1, 0), b_true, 1, false, true, 0},
+											byte_mem,
+											byte_def_mem,
+										}
+									);
+								}
+								else
+								{
+									if (inst.operands.empty())
+										return {};
+									auto rv = eval_int_op(inst.operands[0], w);
+									if (!rv)
+										return {};
+									rets.push_back(RetSite{alive, *rv, byte_mem, byte_def_mem});
+								}
 								break;
 							}
 						case IRInstKind::Unreachable:
@@ -3294,18 +4546,43 @@ namespace Rhenium
 			}
 
 			if (rets.empty())
-				return SymEncodeResult{true, sb.q.IntConst(0), b_false};
+				return SymEncodeResult{
+					true,
+					is_void,
+					wrote_mem,
+					sb.q.BvConst(is_void ? 1u : fn.ret_type.bit_width, 0),
+					b_false,
+					b_false,
+					init_mem,
+					init_def_mem,
+				};
 
-			const std::uint32_t rw      = fn.ret_type.bit_width;
-			SmtExprId           out_def = sb.And(rets[0].reach, rets[0].ret.def);
-			SmtExprId           out_val = sb.AsInt(rets[0].ret);
+			SmtExprId out_ub_free = rets[0].reach;
+			SmtExprId out_ret_def = sb.And(rets[0].reach, rets[0].ret.def);
+			SmtExprId out_val     = rets[0].ret.val;
+			SmtExprId out_mem     = rets[0].byte_mem;
+			SmtExprId out_def_mem = rets[0].byte_def_mem;
 			for (std::size_t i = 1; i < rets.size(); ++i)
 			{
-				const SmtExprId this_def = sb.And(rets[i].reach, rets[i].ret.def);
-				out_def                  = sb.Or(out_def, this_def);
-				out_val = sb.IntIte(rw, rw > 1, rets[i].reach, sb.AsInt(rets[i].ret), out_val);
+				out_ub_free = sb.Or(out_ub_free, rets[i].reach);
+				out_ret_def = sb.Or(out_ret_def, sb.And(rets[i].reach, rets[i].ret.def));
+				out_val     = sb.ValIte(rets[i].reach, rets[i].ret.val, out_val);
+				if (use_byte_mem)
+				{
+					out_mem     = sb.ValIte(rets[i].reach, rets[i].byte_mem, out_mem);
+					out_def_mem = sb.ValIte(rets[i].reach, rets[i].byte_def_mem, out_def_mem);
+				}
 			}
-			return SymEncodeResult{true, out_val, out_def};
+			return SymEncodeResult{
+				true,
+				is_void,
+				wrote_mem,
+				out_val,
+				out_ub_free,
+				out_ret_def,
+				out_mem,
+				out_def_mem,
+			};
 		}
 
 		enum class FormalStatus : std::uint8_t
@@ -3366,72 +4643,163 @@ namespace Rhenium
 		{
 			SmtQuery q;
 			q.obligation_kind = "llvm_translation_validation";
-			std::unordered_map<UninterpKey, SmtExprId> uninterp;
-			SymBuilder                                 sb{q, uninterp, 0};
+			SymBuilder sb{q, 0, false};
 
-			std::vector<SymVal>   param_vals;
-			std::vector<SmtVarId> param_vars;
-			param_vals.reserve(src.params.size());
-			param_vars.reserve(src.params.size());
-			for (std::size_t i = 0; i < src.params.size(); ++i)
+			const bool use_byte_mem   = FunctionNeedsByteMemory(src) || FunctionNeedsByteMemory(tgt);
+			SmtExprId  init_mem       = kInvalidSmtExpr;
+			SmtExprId  init_def_mem   = kInvalidSmtExpr;
+			SmtExprId  init_valid_mem = kInvalidSmtExpr;
+			if (use_byte_mem)
 			{
-				if (!src.params[i].type.IsInt() || src.params[i].type.bit_width > 64)
-					return {};
-				const std::uint32_t w   = src.params[i].type.bit_width;
-				const SmtVarId vid = q.AddVar("arg_" + std::to_string(i), w, w > 1, false);
-				param_vars.push_back(vid);
-				param_vals.push_back(
-					SymVal{
-						q.Var(vid),
-						q.BoolConst(true),
-						w == 1 ? q.Binary(SmtExprKind::Eq, q.Var(vid), q.IntConst(1))
-						       : kInvalidSmtExpr,
-						w,
-						false,
-						0,
-					}
-				);
+				const SmtSortId addr_s = q.BitVecSort(64);
+				const SmtSortId byte_s = q.BitVecSort(8);
+				const SmtSortId bool_s = q.BoolSort();
+				init_mem               = q.Var(q.AddArrayVar("mem0", addr_s, byte_s));
+				// Symbolic initial byte definedness & validity: catches speculative widening
+				// (`load i8` -> `load i32`) and poison-memory propagation!
+				init_def_mem   = q.Var(q.AddArrayVar("mem_def0", addr_s, bool_s));
+				init_valid_mem = q.Var(q.AddArrayVar("mem_valid0", addr_s, bool_s));
 			}
 
-			const SymEncodeResult se = EncodeFunctionSymbolic(src, param_vals, sb);
+			std::vector<SymVal> param_vals;
+			param_vals.reserve(src.params.size());
+			bool has_ptr_param = false;
+			for (std::size_t i = 0; i < src.params.size(); ++i)
+			{
+				const IRParam& sp = src.params[i];
+				// Model parameter definedness symbolically unless source carries `noundef`!
+				const SmtExprId pdef =
+					sp.is_noundef ? q.BoolConst(true)
+					              : q.Var(q.AddSortedVar("arg_def_" + std::to_string(i), q.BoolSort()));
+				if (sp.type.kind == IRType::Kind::Ptr)
+				{
+					has_ptr_param       = true;
+					const SmtVarId  vid = q.AddBvVar("arg_" + std::to_string(i), 64);
+					const SmtExprId pv  = q.Var(vid);
+					if (sp.is_nonnull)
+						q.AddPremise(q.Binary(SmtExprKind::Ne, pv, q.BvConst(64, 0)));
+					param_vals.push_back(SymVal{pv, pdef, 64, true, false, 0});
+				}
+				else if (sp.type.IsInt() && sp.type.bit_width <= 128)
+				{
+					const std::uint32_t w   = sp.type.bit_width;
+					const SmtVarId      vid = q.AddBvVar("arg_" + std::to_string(i), w);
+					param_vals.push_back(SymVal{q.Var(vid), pdef, w, false, false, 0});
+				}
+				else
+					return {};
+			}
+
+			const SymEncodeResult se = EncodeFunctionSymbolic(
+				src, param_vals, true, use_byte_mem, init_mem, init_def_mem, init_valid_mem, sb
+			);
 			if (!se.ok)
 				return {};
-			const SymEncodeResult te = EncodeFunctionSymbolic(tgt, param_vals, sb);
+			const SymEncodeResult te = EncodeFunctionSymbolic(
+				tgt, param_vals, false, use_byte_mem, init_mem, init_def_mem, init_valid_mem, sb
+			);
 			if (!te.ok)
 				return {};
 
-			// Alive2 refinement: src_defined => (tgt_defined && src_val == tgt_val)
-			const SmtExprId goal = q.Binary(
-				SmtExprKind::Implies,
-				se.defined,
-				sb.And(te.defined, q.Binary(SmtExprKind::Eq, se.val, te.val))
-			);
-			q.SetGoal(goal);
+			// If target carries `range(iN lo, hi)` on return value, verify the returned value lies
+			// in `[lo, hi)` (otherwise target return attribute produces poison!).
+			SmtExprId te_ret_def = te.ret_def;
+			if (!te.is_void && tgt.ret_has_range && tgt.ret_type.IsInt()
+			    && tgt.ret_type.bit_width <= 128)
+			{
+				const std::uint32_t rw = tgt.ret_type.bit_width;
+				const SmtExprId     lo_c =
+					q.BvConst(rw, TruncBits(static_cast<UInt128>(tgt.ret_range_lo), rw));
+				const SmtExprId hi_c =
+					q.BvConst(rw, TruncBits(static_cast<UInt128>(tgt.ret_range_hi), rw));
+				// LLVM `range(a, b)` is half-open `[a, b)` modulo 2^w (`(x - a) <_u (b - a)`).
+				const SmtExprId in_rng = q.Binary(
+					SmtExprKind::BvULt,
+					q.Binary(SmtExprKind::BvSub, te.val, lo_c),
+					q.Binary(SmtExprKind::BvSub, hi_c, lo_c)
+				);
+				te_ret_def = sb.And(te_ret_def, in_rng);
+			}
+
+			// Textbook Alive2 refinement:
+			//   src_ub_free => (
+			//     tgt_ub_free
+			//     && (src_ret_def => (tgt_ret_def && src_val == tgt_val))
+			//     && (init_valid[probe] && src_byte_def => (tgt_byte_def && src_byte == tgt_byte))
+			//   )
+			SmtExprId post = te.ub_free;
+			if (!se.is_void)
+			{
+				const SmtExprId ret_refines = q.Binary(
+					SmtExprKind::Implies,
+					se.ret_def,
+					sb.And(te_ret_def, q.Binary(SmtExprKind::Eq, se.val, te.val))
+				);
+				post = sb.And(post, ret_refines);
+			}
+			if (use_byte_mem && (se.wrote_mem || te.wrote_mem))
+			{
+				const SmtVarId  probe_v = q.AddBvVar("tv_probe_addr", 64);
+				const SmtExprId probe   = q.Var(probe_v);
+				// Compare ALL caller-visible memory (`init_valid_mem[probe] == true`, across full
+				// 64-bit address space — automatically excluding local stack allocas!).
+				q.AddPremise(q.ArraySelect(init_valid_mem, probe));
+				const SmtExprId s_byte = q.ArraySelect(se.out_mem, probe);
+				const SmtExprId t_byte = q.ArraySelect(te.out_mem, probe);
+				const SmtExprId s_bdef = q.ArraySelect(se.out_def_mem, probe);
+				const SmtExprId t_bdef = q.ArraySelect(te.out_def_mem, probe);
+				const SmtExprId mem_refines = q.Binary(
+					SmtExprKind::Implies,
+					s_bdef,
+					sb.And(t_bdef, q.Binary(SmtExprKind::Eq, s_byte, t_byte))
+				);
+				post = sb.And(post, mem_refines);
+			}
+			q.SetGoal(q.Binary(SmtExprKind::Implies, se.ub_free, post));
 
 			const SmtResult smt_res = backend.Check(q, options.smt_rlimit);
 			if (smt_res.verdict == SmtVerdict::Unsat)
-				return FormalResult{FormalStatus::Proved, "formally proved refined via SMT"};
+			{
+				if (options.require_exact_formal && !smt_res.proof_verified)
+					return FormalResult{FormalStatus::Unknown, {}};
+				return FormalResult{
+					FormalStatus::Proved,
+					smt_res.proof_verified
+						? (use_byte_mem
+						       ? "formally proved refined via QF_AUFBV SMT (with verified RUP proof)"
+						       : "formally proved refined via QF_BV SMT (with verified RUP proof)")
+						: (use_byte_mem
+						       ? "proved refined via external QF_AUFBV SMT oracle (uncertified)"
+						       : "proved refined via external QF_BV SMT oracle (uncertified)"),
+				};
+			}
 
 			if (smt_res.verdict == SmtVerdict::Sat)
 			{
-				// Cross-check the concrete SMT model via the exact bit-width interpreter
-				// so uninterpreted-op approximations never produce false positives!
 				std::vector<UInt128> args(src.params.size(), 0);
 				for (const SmtCounterexampleEntry& entry: smt_res.model)
 				{
 					if (entry.name.rfind("arg_", 0) == 0)
 					{
-						const std::size_t idx =
-							static_cast<std::size_t>(std::strtoull(entry.name.c_str() + 4, nullptr, 10));
-						Int128 iv = 0;
-						if (idx < args.size() && ParseDecimalInt128(entry.value, iv))
-							args[idx] = TruncBits(
-								static_cast<UInt128>(iv),
-								src.params[idx].type.bit_width
-							);
+						const std::size_t idx = static_cast<std::size_t>(
+							std::strtoull(entry.name.c_str() + 4, nullptr, 10)
+						);
+						if (idx < args.size())
+						{
+							const std::uint32_t pw = src.params[idx].type.kind == IRType::Kind::Ptr
+							                           ? 64u
+							                           : src.params[idx].type.bit_width;
+							UInt128             uv = 0;
+							Int128              iv = 0;
+							if (ParseDecimalUInt128(entry.value, uv))
+								args[idx] = TruncBits(uv, pw);
+							else if (ParseDecimalInt128(entry.value, iv))
+								args[idx] = TruncBits(static_cast<UInt128>(iv), pw);
+						}
 					}
 				}
-				if (FunctionSupportsInterpreter(src) && FunctionSupportsInterpreter(tgt))
+				if (!has_ptr_param && !se.is_void && FunctionSupportsInterpreter(src)
+				    && FunctionSupportsInterpreter(tgt))
 				{
 					const ExecOutcome so =
 						ExecuteFunctionConcrete(src, args, options.interpreter_max_steps);
@@ -3450,8 +4818,16 @@ namespace Rhenium
 							};
 					}
 				}
-				// If uninterpreted ops caused a spurious SMT model, fall back cleanly to
-				// exact concrete differential checking.
+				// For exact QF_BV / QF_AUFBV queries (zero uninterpreted approximations),
+				// SmtBackendRhenium already verified the counterexample via EvaluateSmtQueryModel!
+				if (!sb.used_uninterp_approx)
+				{
+					std::ostringstream oss;
+					oss << "QF_AUFBV/QF_BV refinement counterexample:";
+					for (const SmtCounterexampleEntry& entry: smt_res.model)
+						oss << " " << entry.name << "=" << entry.value;
+					return FormalResult{FormalStatus::CounterexampleFound, oss.str()};
+				}
 				return FormalResult{FormalStatus::Unknown, {}};
 			}
 			return FormalResult{FormalStatus::Unknown, {}};
@@ -3525,10 +4901,20 @@ namespace Rhenium
 			{
 				const ExecOutcome so =
 					ExecuteFunctionConcrete(src, args, options.interpreter_max_steps);
-				if (so.status != ExecOutcome::Status::Returned || so.value.is_poison)
-					return true;  // Source UB/poison/step-limit -> any target refines (or skipped).
+				if (so.status != ExecOutcome::Status::Returned)
+					return true;  // Source UB or step-limit -> any target refines (or skipped).
 				const ExecOutcome to =
 					ExecuteFunctionConcrete(tgt, args, options.interpreter_max_steps);
+				if (so.value.is_poison)
+				{
+					// Even when source returns poison, target MUST NOT introduce immediate UB!
+					if (to.status == ExecOutcome::Status::ImmediateUB)
+					{
+						detail_out = FormatCounterexampleDetail(src, args, so, to);
+						return false;
+					}
+					return true;
+				}
 				if (to.status == ExecOutcome::Status::StepLimit)
 				{
 					detail_out =
@@ -3802,8 +5188,73 @@ namespace Rhenium
 			return RunExternalAliveTv(source_ir, target_ir, options);
 
 		TranslationValidationResult res;
+		const bool                  effective_require_formal =
+			options.require_formal || options.require_exact_formal;
 		const IRModule              src_mod = ParseLLVMModule(source_ir);
 		const IRModule              tgt_mod = ParseLLVMModule(target_ir);
+
+		if (src_mod.unparsed_defines > 0 || tgt_mod.unparsed_defines > 0)
+		{
+			AddCodegenError(
+				res,
+				"LLVM translation validation failed: unparseable function definition header",
+				"refusing to skip malformed `define` directive"
+			);
+			return res;
+		}
+
+		// Module-wide check 0: exported (non-internal) globals must preserve their definitions
+		// (ignoring benign address-significance annotations `local_unnamed_addr`/`unnamed_addr`
+		// and `dso_local` added by LLVM GlobalOpt).
+		auto normalize_global_def = [](const std::string& raw) -> std::string
+		{
+			std::string out;
+			std::size_t p = 0;
+			while (p < raw.size())
+			{
+				const std::string tok = ReadToken(raw, p);
+				if (tok.empty())
+					break;
+				if (tok == "local_unnamed_addr" || tok == "unnamed_addr" || tok == "dso_local")
+					continue;
+				if (!out.empty())
+					out.push_back(' ');
+				out += tok;
+			}
+			return out;
+		};
+		for (const auto& [gname, sg]: src_mod.globals)
+		{
+			if (sg.is_internal)
+				continue;
+			const auto tit = tgt_mod.globals.find(gname);
+			if (sg.is_external_decl)
+			{
+				// Unused external global declarations may be dead-stripped by LLVM -O2;
+				// if one survives, verify its declaration signature was not altered.
+				if (tit != tgt_mod.globals.end()
+				    && normalize_global_def(tit->second.raw_line)
+				           != normalize_global_def(sg.raw_line))
+				{
+					AddCodegenError(
+						res,
+						"LLVM translation validation failed for external global declaration `"
+							+ gname + "`",
+						"external global declaration changed across optimization"
+					);
+				}
+				continue;
+			}
+			if (tit == tgt_mod.globals.end() || tit->second.is_internal || tit->second.is_external_decl
+			    || normalize_global_def(tit->second.raw_line) != normalize_global_def(sg.raw_line))
+			{
+				AddCodegenError(
+					res,
+					"LLVM translation validation failed for exported global `" + gname + "`",
+					"exported global linkage or initializer changed across optimization"
+				);
+			}
+		}
 
 		// Module-wide check 1: preserve `nobuiltin` on `@calloc` declaration if present in src.
 		if (const auto sit = src_mod.decls.find("@calloc");
@@ -3892,7 +5343,7 @@ namespace Rhenium
 			}
 			if (!sig_compat)
 			{
-				if (options.require_formal)
+				if (effective_require_formal)
 				{
 					AddCodegenError(
 						res,
@@ -3960,7 +5411,8 @@ namespace Rhenium
 			}
 
 			// Layer 3: Exact bit-width differential interpreter for loops, bitwise, wide ints.
-			if (FunctionSupportsInterpreter(sfn) && FunctionSupportsInterpreter(tfn))
+			if (!options.require_exact_formal
+			    && FunctionSupportsInterpreter(sfn) && FunctionSupportsInterpreter(tfn))
 			{
 				std::string diff_detail;
 				if (RunConcreteDifferential(sfn, tfn, options, diff_detail))
@@ -3995,7 +5447,7 @@ namespace Rhenium
 			}
 
 			// Memory / pointer / float / inter-procedural function: structural safety audit passed.
-			if (options.require_formal)
+			if (effective_require_formal)
 			{
 				AddCodegenError(
 					res,

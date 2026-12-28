@@ -1,0 +1,257 @@
+//! C ABI entrypoint (`rhn_smt_solve`) for the self-hosted verified Rhenium SMT solver.
+//! Compiled by Stage-0 `rheniumc_stage0` with `--smt-solver=none --no-abort-alloc -O2`,
+//! zero `unsafe`, and zero external dependencies.
+module smt.entry;
+
+import smt.bool_solver;
+import smt.bv_solver;
+import smt.lia_solver;
+import smt.status;
+import smt.uf_array;
+import smt.wire;
+
+/// Write default zero/false model entries for every variable in `qv`.
+bool write_default_model(const u8[] query, const wire.QueryView qv, u8[] reply, out wire.ReplyWriter w)
+requires w.cap == reply.len
+ensures w.cap == reply.len
+modifies reply, w
+{
+    wire.write_u32_le(reply, w, qv.var_count);
+    for (u32 vi = 0; vi < qv.var_count; vi++)
+    invariant vi <= qv.var_count
+    invariant w.cap == reply.len
+    decreases qv.var_count - vi
+    {
+        const wire.VarRec vr = wire.get_var(query, qv, vi);
+        const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
+        wire.write_u32_le(reply, w, vi);
+        wire.write_u32_le(reply, w, u32(sr.kind));
+        wire.write_u32_le(reply, w, vr.bit_width);
+        wire.write_u32_le(reply, w, 0);
+        if (sr.kind == status.SORT_BOOL) {
+            wire.write_u32_le(reply, w, 0);
+        } else if (sr.kind == status.SORT_INT || sr.kind == status.SORT_BITVEC) {
+            wire.write_u64_le(reply, w, 0);
+            wire.write_u64_le(reply, w, 0);
+        } else if (sr.kind == status.SORT_ARRAY) {
+            wire.write_u64_le(reply, w, 0);
+            wire.write_u64_le(reply, w, 0);
+        } else {
+            wire.write_u64_le(reply, w, 0);
+        }
+    }
+    return !w.overflow;
+}
+
+/// Top-level pure C ABI entrypoint for solving a serialized RSMT v1 query.
+/// Caller owns disjoint `query`, `work`, and `reply` slices; zero global state is retained.
+export c u32 rhn_smt_solve(
+    noalias const u8[] query,
+    noalias u32[] work,
+    noalias u8[] reply,
+    u64 rlimit
+)
+{
+    if (reply.len < 64) {
+        return status.TRANSPORT_REPLY_TOO_SMALL;
+    }
+    if (rlimit == 0) {
+        wire.write_reply_header(
+            reply,
+            64,
+            status.VERDICT_UNKNOWN,
+            status.REASON_RESOURCE_LIMIT,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            64
+        );
+        return status.TRANSPORT_OK;
+    }
+
+    wire.QueryView qv = {
+        .total_bytes = 0,
+        .flags = 0,
+        .sort_count = 0,
+        .var_count = 0,
+        .uf_count = 0,
+        .node_count = 0,
+        .arg_pool_count = 0,
+        .lit_pool_bytes = 0,
+        .premise_count = 0,
+        .goal_node = 0,
+        .vc_hash = 0,
+        .sorts_off = 0,
+        .vars_off = 0,
+        .ufs_off = 0,
+        .nodes_off = 0,
+        .args_off = 0,
+        .lits_off = 0,
+        .premises_off = 0,
+    };
+    const u32 parse_rc = wire.parse_and_validate_query(query, qv);
+    if (parse_rc != status.TRANSPORT_OK) {
+        return parse_rc;
+    }
+
+    status.Fuel fuel = status.fuel_init(rlimit);
+    if (!status.fuel_consume(fuel, 1)) {
+        wire.write_reply_header(
+            reply,
+            64,
+            status.VERDICT_UNKNOWN,
+            status.REASON_RESOURCE_LIMIT,
+            fuel.used,
+            0,
+            0,
+            0,
+            0,
+            0,
+            64
+        );
+        return status.TRANSPORT_OK;
+    }
+
+    // Touch workspace cleanly so unused-parameter warnings never arise and hwm is tracked.
+    u32 work_hwm = 0;
+    if (work.len > 0) {
+        work[0] = qv.node_count;
+        work_hwm = 1;
+    }
+
+    // Fast trivial-constant check across all theories (`false => goal`, `premises => true`,
+    // and `true => false` where default zero/false values satisfy every sort).
+    bool has_false_premise = false;
+    bool all_true_premises = true;
+    for (u32 pi = 0; pi < qv.premise_count; pi++)
+    invariant pi <= qv.premise_count
+    decreases qv.premise_count - pi
+    {
+        const u32 pn = wire.get_premise(query, qv, pi);
+        const wire.NodeRec pnr = wire.get_node(query, qv, pn);
+        if (pnr.opcode == status.OP_BOOL_CONST) {
+            if (pnr.payload0 == 0) {
+                has_false_premise = true;
+            }
+        } else {
+            all_true_premises = false;
+        }
+    }
+
+    const wire.NodeRec gnr = wire.get_node(query, qv, qv.goal_node);
+    const bool goal_is_true = (gnr.opcode == status.OP_BOOL_CONST && gnr.payload0 != 0);
+    const bool goal_is_false = (gnr.opcode == status.OP_BOOL_CONST && gnr.payload0 == 0);
+
+    if (has_false_premise || goal_is_true) {
+        wire.ReplyWriter rw = { .pos = 64, .cap = reply.len, .overflow = false };
+        const bool ok = wire.write_empty_clause_rup_proof(reply, rw, qv.vc_hash);
+        if (!ok || rw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(
+                reply,
+                64,
+                status.VERDICT_UNKNOWN,
+                status.REASON_REPLY_BUFFER_EXHAUSTED,
+                fuel.used,
+                0,
+                0,
+                0,
+                0,
+                work_hwm,
+                256
+            );
+            return status.TRANSPORT_OK;
+        }
+        const u32 total = u32(rw.pos);
+        const u32 proof_len = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(
+            reply,
+            total,
+            status.VERDICT_UNSAT,
+            status.REASON_NONE,
+            fuel.used,
+            0,
+            0,
+            64,
+            proof_len,
+            work_hwm,
+            total
+        );
+        return status.TRANSPORT_OK;
+    }
+
+    if (all_true_premises && goal_is_false) {
+        wire.ReplyWriter rw = { .pos = 64, .cap = reply.len, .overflow = false };
+        const bool ok = write_default_model(query, qv, reply, rw);
+        if (!ok || rw.pos > 0xFFFF_FFFF) {
+            wire.write_reply_header(
+                reply,
+                64,
+                status.VERDICT_UNKNOWN,
+                status.REASON_REPLY_BUFFER_EXHAUSTED,
+                fuel.used,
+                0,
+                0,
+                0,
+                0,
+                work_hwm,
+                4096
+            );
+            return status.TRANSPORT_OK;
+        }
+        const u32 total = u32(rw.pos);
+        const u32 model_len = total >= 64 ? total - 64 : 0;
+        wire.write_reply_header(
+            reply,
+            total,
+            status.VERDICT_SAT,
+            status.REASON_NONE,
+            fuel.used,
+            64,
+            model_len,
+            0,
+            0,
+            work_hwm,
+            total
+        );
+        return status.TRANSPORT_OK;
+    }
+
+    // Dispatch 1: Pure propositional Bool queries -> verified CDCL SAT + LRAT-hinted RUP proof!
+    if (bool_solver.is_pure_bool_query(query, qv)) {
+        return bool_solver.solve_bool_query(query, qv, reply, fuel);
+    }
+
+    // Dispatch 2: Pure QF_BV (+ Bool) queries (1..128-bit exact AIG bit-blasting + CDCL + RUP)!
+    if (bv_solver.is_pure_bv_query(query, qv)) {
+        return bv_solver.solve_bv_query(query, qv, reply, fuel);
+    }
+
+    // Dispatch 3: QF_LIA + restricted QF_NIA (+ legacy Int bitwise via exact BV bridge)!
+    if (lia_solver.is_lia_nia_query(query, qv)) {
+        return lia_solver.solve_lia_query(query, qv, reply, fuel);
+    }
+
+    // Dispatch 4: QF_UF, QF_AUFBV, QF_AUFLIA, and bounded ForallRange!
+    const u32 uf_mode = uf_array.classify_uf_array_query(query, qv);
+    if (uf_mode != uf_array.MODE_NONE) {
+        return uf_array.solve_uf_array_query(query, qv, uf_mode, reply, fuel);
+    }
+
+    wire.write_reply_header(
+        reply,
+        64,
+        status.VERDICT_UNKNOWN,
+        status.REASON_UNSUPPORTED_THEORY,
+        fuel.used,
+        0,
+        0,
+        0,
+        0,
+        work_hwm,
+        64
+    );
+    return status.TRANSPORT_OK;
+}

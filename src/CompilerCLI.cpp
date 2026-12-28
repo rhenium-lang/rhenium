@@ -507,7 +507,8 @@ namespace Rhenium
 					standard_error << "rheniumc: --smt-solver requires a backend name or path\n";
 					return 2;
 				}
-				options.proof_options.smt.solver = solver;
+				options.proof_options.smt.solver           = solver;
+				options.translation_validation.smt.solver  = solver;
 				continue;
 			}
 			if (options_active && argument.compare(0, 13, "--smt-rlimit=") == 0)
@@ -524,7 +525,8 @@ namespace Rhenium
 					standard_error << "rheniumc: --smt-rlimit requires a non-negative integer\n";
 					return 2;
 				}
-				options.proof_options.smt.rlimit = parsed;
+				options.proof_options.smt.rlimit          = parsed;
+				options.translation_validation.smt_rlimit = parsed;
 				continue;
 			}
 			if (options_active && argument.compare(0, 14, "--proof-cache=") == 0)
@@ -565,6 +567,13 @@ namespace Rhenium
 			{
 				options.verify_translation                    = true;
 				options.translation_validation.require_formal = true;
+				continue;
+			}
+			if (options_active && argument == "--require-exact-formal-tv")
+			{
+				options.verify_translation                          = true;
+				options.translation_validation.require_formal       = true;
+				options.translation_validation.require_exact_formal = true;
 				continue;
 			}
 			if (options_active && argument.compare(0, 24, "--translation-validator=") == 0)

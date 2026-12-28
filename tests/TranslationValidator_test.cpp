@@ -399,7 +399,8 @@ loop:
 			EXPECT_FALSE(ValidateLLVMTranslation(src, inf_tgt, opts).ok);
 		}
 
-		// 3. `require_formal = true` rejects functions that only get StructuralOnly audit.
+		// 3. Pointer load now verifies formally via native QF_AUFBV, while opaque external calls
+		//    fall back to StructuralOnly and are rejected when `require_formal = true`.
 		{
 			const std::string mem_ir = R"ir(
 define i8 @read_ptr(ptr %p) {
@@ -408,12 +409,24 @@ entry:
   ret i8 %v
 }
 )ir";
-			TranslationValidationOptions relaxed;
-			EXPECT_TRUE(ValidateLLVMTranslation(mem_ir, mem_ir, relaxed).ok);
-
 			TranslationValidationOptions strict;
 			strict.require_formal = true;
-			EXPECT_FALSE(ValidateLLVMTranslation(mem_ir, mem_ir, strict).ok);
+			const TranslationValidationResult mem_res =
+				ValidateLLVMTranslation(mem_ir, mem_ir, strict);
+			EXPECT_TRUE(mem_res.ok);
+			EXPECT_EQ(mem_res.formally_verified, 1u);
+
+			const std::string ext_ir = R"ir(
+declare i8 @unknown_ext(ptr)
+define i8 @call_ext(ptr %p) {
+entry:
+  %v = call i8 @unknown_ext(ptr %p)
+  ret i8 %v
+}
+)ir";
+			TranslationValidationOptions relaxed;
+			EXPECT_TRUE(ValidateLLVMTranslation(ext_ir, ext_ir, relaxed).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(ext_ir, ext_ir, strict).ok);
 		}
 	}
 
@@ -580,6 +593,532 @@ entry:
 			EXPECT_TRUE(ok_res.ok);
 			EXPECT_GE(ok_res.formally_verified, 1u);
 			EXPECT_FALSE(ValidateLLVMTranslation(phi_src, sel_bad).ok);
+		}
+	}
+
+	TEST(RheniumTranslationValidator, Step7NativeQfBvAndQfAufbvFormalValidation)
+	{
+		TranslationValidationOptions strict;
+		strict.require_formal = true;
+
+		// 1. 32-bit bitwise/shift algebraic identity: (a & b) + (a | b) == a + b.
+		{
+			const std::string src = R"ir(
+define i32 @add_ident(i32 %a, i32 %b) {
+entry:
+  %x = and i32 %a, %b
+  %y = or i32 %a, %b
+  %r = add i32 %x, %y
+  ret i32 %r
+}
+)ir";
+			const std::string tgt = R"ir(
+define i32 @add_ident(i32 %a, i32 %b) {
+entry:
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+)ir";
+			const auto res = ValidateLLVMTranslation(src, tgt, strict);
+			EXPECT_TRUE(res.ok) << (res.diagnostics.empty() ? "" : res.diagnostics[0].detail);
+			EXPECT_EQ(res.formally_verified, 1u);
+		}
+
+		// 2. `or disjoint` vs `add` (valid when bits are disjoint; rejected if newly introduced).
+		{
+			const std::string src_ok = R"ir(
+define i32 @shl_or(i32 %x) {
+entry:
+  %s = shl i32 %x, 1
+  %r = add i32 %s, 1
+  ret i32 %r
+}
+)ir";
+			const std::string tgt_ok = R"ir(
+define i32 @shl_or(i32 %x) {
+entry:
+  %s = shl i32 %x, 1
+  %r = or disjoint i32 %s, 1
+  ret i32 %r
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(src_ok, tgt_ok, strict).ok);
+
+			const std::string src_bad = R"ir(
+define i32 @bad_disjoint(i32 %x, i32 %y) {
+entry:
+  %r = or i32 %x, %y
+  ret i32 %r
+}
+)ir";
+			const std::string tgt_bad = R"ir(
+define i32 @bad_disjoint(i32 %x, i32 %y) {
+entry:
+  %r = or disjoint i32 %x, %y
+  ret i32 %r
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src_bad, tgt_bad).ok);
+		}
+
+		// 3. `shl nsw` illegal introduction is rejected.
+		{
+			const std::string src = R"ir(
+define i32 @s(i32 %x) {
+entry:
+  %r = shl i32 %x, 1
+  ret i32 %r
+}
+)ir";
+			const std::string bad = R"ir(
+define i32 @s(i32 %x) {
+entry:
+  %r = shl nsw i32 %x, 1
+  ret i32 %r
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad).ok);
+		}
+
+		// 4. LLVM bit-manipulation intrinsics: rotate -> fshl, bswap double-cancel, ctlz poison.
+		{
+			const std::string rot_src = R"ir(
+define i32 @rotl5(i32 %x) {
+entry:
+  %a = shl i32 %x, 5
+  %b = lshr i32 %x, 27
+  %r = or i32 %a, %b
+  ret i32 %r
+}
+)ir";
+			const std::string rot_tgt = R"ir(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+define i32 @rotl5(i32 %x) {
+entry:
+  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 5)
+  ret i32 %r
+}
+)ir";
+			const std::string rot_bad = R"ir(
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+define i32 @rotl5(i32 %x) {
+entry:
+  %r = call i32 @llvm.fshl.i32(i32 %x, i32 %x, i32 6)
+  ret i32 %r
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(rot_src, rot_tgt, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(rot_src, rot_bad).ok);
+
+			const std::string bswap_src = R"ir(
+declare i32 @llvm.bswap.i32(i32)
+define i32 @bswap2(i32 %x) {
+entry:
+  %a = call i32 @llvm.bswap.i32(i32 %x)
+  %b = call i32 @llvm.bswap.i32(i32 %a)
+  ret i32 %b
+}
+)ir";
+			const std::string bswap_tgt = R"ir(
+define i32 @bswap2(i32 %x) {
+entry:
+  ret i32 %x
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(bswap_src, bswap_tgt, strict).ok);
+
+			const std::string ctlz_ok = R"ir(
+declare i32 @llvm.ctlz.i32(i32, i1)
+define i32 @lz(i32 %x) {
+entry:
+  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
+  ret i32 %r
+}
+)ir";
+			const std::string ctlz_bad = R"ir(
+declare i32 @llvm.ctlz.i32(i32, i1)
+define i32 @lz(i32 %x) {
+entry:
+  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)
+  ret i32 %r
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(ctlz_ok, ctlz_ok, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(ctlz_ok, ctlz_bad).ok);
+		}
+
+		// 5. Poison return vs immediate UB asymmetry (textbook Alive2).
+		{
+			const std::string ret_poison = R"ir(
+define i32 @p(i32 %x) {
+entry:
+  %v = add nsw i32 2147483647, 1
+  ret i32 %v
+}
+)ir";
+			const std::string ret_const = R"ir(
+define i32 @p(i32 %x) {
+entry:
+  ret i32 42
+}
+)ir";
+			const std::string imm_ub = R"ir(
+define i32 @p(i32 %x) {
+entry:
+  %q = sdiv i32 %x, 0
+  ret i32 %q
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(ret_poison, ret_const, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(ret_poison, imm_ub).ok);
+		}
+
+		// 6. Native QF_AUFBV memory: little-endian i32 store -> GEP +2 i8 load forwarding.
+		{
+			const std::string mem_src = R"ir(
+define i8 @le_byte2(ptr %p, i32 %v) {
+entry:
+  store i32 %v, ptr %p
+  %q = getelementptr inbounds i8, ptr %p, i64 2
+  %b = load i8, ptr %q
+  ret i8 %b
+}
+)ir";
+			const std::string mem_tgt = R"ir(
+define i8 @le_byte2(ptr %p, i32 %v) {
+entry:
+  store i32 %v, ptr %p
+  %s = lshr i32 %v, 16
+  %b = trunc i32 %s to i8
+  ret i8 %b
+}
+)ir";
+			const std::string mem_bad = R"ir(
+define i8 @le_byte2(ptr %p, i32 %v) {
+entry:
+  store i32 %v, ptr %p
+  %s = lshr i32 %v, 24
+  %b = trunc i32 %s to i8
+  ret i8 %b
+}
+)ir";
+			const auto res = ValidateLLVMTranslation(mem_src, mem_tgt, strict);
+			EXPECT_TRUE(res.ok) << (res.diagnostics.empty() ? "" : res.diagnostics[0].detail);
+			EXPECT_EQ(res.formally_verified, 1u);
+			EXPECT_FALSE(ValidateLLVMTranslation(mem_src, mem_bad).ok);
+		}
+
+		// 7. Void pointer-mutating function: redundant store elimination vs illegal dead-store drop.
+		{
+			const std::string void_src = R"ir(
+define void @write_pair(ptr %p, i32 %x) {
+entry:
+  store i32 0, ptr %p
+  store i32 %x, ptr %p
+  ret void
+}
+)ir";
+			const std::string void_ok = R"ir(
+define void @write_pair(ptr %p, i32 %x) {
+entry:
+  store i32 %x, ptr %p
+  ret void
+}
+)ir";
+			const std::string void_bad = R"ir(
+define void @write_pair(ptr %p, i32 %x) {
+entry:
+  ret void
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(void_src, void_ok, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(void_src, void_bad).ok);
+		}
+
+		// 8. Speculative null-pointer load hoisting is rejected.
+		{
+			const std::string null_src = R"ir(
+define i8 @safe_load(ptr %p) {
+entry:
+  %is_null = icmp eq ptr %p, null
+  br i1 %is_null, label %ret0, label %do_load
+ret0:
+  ret i8 0
+do_load:
+  %v = load i8, ptr %p
+  ret i8 %v
+}
+)ir";
+			const std::string null_bad = R"ir(
+define i8 @safe_load(ptr %p) {
+entry:
+  %v = load i8, ptr %p
+  %is_null = icmp eq ptr %p, null
+  %r = select i1 %is_null, i8 0, i8 %v
+  ret i8 %r
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(null_src, null_src, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(null_src, null_bad).ok);
+		}
+
+		// 9. `llvm.memset` 4-byte zeroing == `store i32 0` and `llvm.memcpy` 4-byte == load+store.
+		{
+			const std::string memset_src = R"ir(
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @zero4(ptr %p) {
+entry:
+  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 4, i1 false)
+  ret void
+}
+)ir";
+			const std::string memset_tgt = R"ir(
+define void @zero4(ptr %p) {
+entry:
+  store i32 0, ptr %p
+  ret void
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(memset_src, memset_tgt, strict).ok);
+
+			const std::string memcpy_ir = R"ir(
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define void @copy4(ptr %dst, ptr %src) {
+entry:
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 4, i1 false)
+  ret void
+}
+)ir";
+			const std::string load_store_i32 = R"ir(
+define void @copy4(ptr %dst, ptr %src) {
+entry:
+  %v = load i32, ptr %src
+  store i32 %v, ptr %dst
+  ret void
+}
+)ir";
+			// Alive2 poison-smearing asymmetry!
+			// - `memcpy(4)` -> `load i32 + store i32` is UNSOUND when one byte is poison (i32 smears poison across all 4 bytes) -> REJECTED!
+			// - `load i32 + store i32` -> `memcpy(4)` when non-overlapping (same addr or disjoint) is caught properly, and `memcpy(4)` -> 4× byte load/store is 100% SOUND!
+			EXPECT_FALSE(ValidateLLVMTranslation(memcpy_ir, load_store_i32, strict).ok);
+			const std::string byte_copy4 = R"ir(
+define void @copy4(ptr %dst, ptr %src) {
+entry:
+  %s1 = getelementptr i8, ptr %src, i64 1
+  %s2 = getelementptr i8, ptr %src, i64 2
+  %s3 = getelementptr i8, ptr %src, i64 3
+  %b0 = load i8, ptr %src
+  %b1 = load i8, ptr %s1
+  %b2 = load i8, ptr %s2
+  %b3 = load i8, ptr %s3
+  %d1 = getelementptr i8, ptr %dst, i64 1
+  %d2 = getelementptr i8, ptr %dst, i64 2
+  %d3 = getelementptr i8, ptr %dst, i64 3
+  store i8 %b0, ptr %dst
+  store i8 %b1, ptr %d1
+  store i8 %b2, ptr %d2
+  store i8 %b3, ptr %d3
+  ret void
+}
+)ir";
+			const auto mres = ValidateLLVMTranslation(memcpy_ir, byte_copy4, strict);
+			EXPECT_TRUE(mres.ok)
+				<< (mres.diagnostics.empty() ? "" : mres.diagnostics[0].detail);
+		}
+
+		// 10. `ct_select` inline-asm optimization barrier: preserved passes, stripped fails!
+		{
+			const std::string ct_src = R"ir(
+define i64 @ct_sel(i64 %mask, i64 %a, i64 %b) {
+entry:
+  %m = call i64 asm sideeffect "", "=r,0"(i64 %mask)
+  %x = xor i64 %a, %b
+  %t = and i64 %x, %m
+  %r = xor i64 %b, %t
+  ret i64 %r
+}
+)ir";
+			const std::string ct_stripped = R"ir(
+define i64 @ct_sel(i64 %mask, i64 %a, i64 %b) {
+entry:
+  %x = xor i64 %a, %b
+  %t = and i64 %x, %mask
+  %r = xor i64 %b, %t
+  ret i64 %r
+}
+)ir";
+			EXPECT_TRUE(ValidateLLVMTranslation(ct_src, ct_src, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(ct_src, ct_stripped).ok);
+		}
+	}
+
+	TEST(RheniumTranslationValidator, AuditHardeningRejectsAllReproducedUnsoundTransformations)
+	{
+		TranslationValidationOptions strict;
+		strict.require_formal       = true;
+		strict.require_exact_formal = true;
+
+		// #15: `switch i1` Boolean case `true` must not be silently dropped.
+		{
+			const std::string src = R"ir(
+define i8 @f(i1 %x) {
+  switch i1 %x, label %z [
+    i1 true, label %o
+  ]
+o:
+  ret i8 1
+z:
+  ret i8 0
+}
+)ir";
+			const std::string bad = "define i8 @f(i1 %x) {\n  ret i8 0\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #16: Non-`noundef` parameter may be poison (`and i8 %x, 0` does NOT refine `ret 0`).
+		{
+			const std::string src = "define i8 @f(i8 %x) {\n  ret i8 0\n}\n";
+			const std::string bad = "define i8 @f(i8 %x) {\n  %r = and i8 %x, 0\n  ret i8 %r\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #17: Calling convention, variadic, and strengthened `noundef` param attr rejected.
+		{
+			const std::string src = "define i8 @f(i8 %x) {\n  ret i8 %x\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, "define fastcc i8 @f(i8 %x) {\n  ret i8 %x\n}\n", strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(src, "define i8 @f(i8 %x, ...) {\n  ret i8 %x\n}\n", strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(src, "define i8 @f(i8 noundef %x) {\n  ret i8 %x\n}\n", strict).ok);
+		}
+
+		// #18: Volatile and atomic loads are NOT formally erased.
+		{
+			const std::string vol_src = "define i8 @f(ptr %p) {\n  %x = load volatile i8, ptr %p, align 1\n  ret i8 0\n}\n";
+			const std::string atm_src = "define i8 @f(ptr %p) {\n  %x = load atomic i8, ptr %p seq_cst, align 1\n  ret i8 0\n}\n";
+			const std::string tgt     = "define i8 @f(ptr %p) {\n  ret i8 0\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(vol_src, tgt, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(atm_src, tgt, strict).ok);
+		}
+
+		// #19: Widening `load i8` -> `load i32` and tightening `align 1` -> `align 8` rejected!
+		{
+			const std::string s1 = "define i8 @f(ptr %p) {\n  %x = load i8, ptr %p, align 1\n  ret i8 0\n}\n";
+			const std::string b1 = "define i8 @f(ptr %p) {\n  %x = load i32, ptr %p, align 1\n  ret i8 0\n}\n";
+			const std::string b2 = "define i8 @f(ptr %p) {\n  %x = load i8, ptr %p, align 8\n  ret i8 0\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(s1, b1, strict).ok);
+			EXPECT_FALSE(ValidateLLVMTranslation(s1, b2, strict).ok);
+		}
+
+		// #20: Non-unit dynamic `alloca i8, i64 65537` rejected instead of fixed 64KiB overlap!
+		{
+			const std::string src = R"ir(
+define i1 @f() {
+  %p = alloca i8, i64 65537
+  %q = alloca i8
+  %r = getelementptr i8, ptr %p, i64 65536
+  %x = icmp eq ptr %q, %r
+  ret i1 %x
+}
+)ir";
+			const std::string bad = "define i1 @f() {\n  ret i1 true\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #21: No artificial `0x7000000000000000` pointer ceiling!
+		{
+			const std::string src = R"ir(
+define i1 @f(ptr %p) {
+  %q = getelementptr i8, ptr null, i64 8070450532247928832
+  %r = icmp ult ptr %p, %q
+  ret i1 %r
+}
+)ir";
+			const std::string bad = "define i1 @f(ptr %p) {\n  ret i1 true\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #22: `gep inbounds null, 1` poison and non-power-of-2 `gep i24` stride rejected!
+		{
+			const std::string src = "define i1 @f() {\n  ret i1 false\n}\n";
+			const std::string bad = R"ir(
+define i1 @f() {
+  %q = getelementptr inbounds i8, ptr null, i64 1
+  %x = icmp eq ptr %q, null
+  ret i1 %x
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+
+			const std::string i24_src = R"ir(
+define i1 @g(ptr %p) {
+  %q = getelementptr i24, ptr %p, i64 1
+  %r = getelementptr i8, ptr %p, i64 3
+  %x = icmp eq ptr %q, %r
+  ret i1 %x
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(i24_src, "define i1 @g(ptr %p) {\n  ret i1 true\n}\n", strict).ok);
+		}
+
+		// #23: Introducing overlapping `memcpy` is rejected!
+		{
+			const std::string src = "define i8 @f() {\n  ret i8 0\n}\n";
+			const std::string bad = R"ir(
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define i8 @f() {
+  %p = alloca [3 x i8]
+  %q = getelementptr i8, ptr %p, i64 1
+  call void @llvm.memcpy.p0.p0.i64(ptr %q, ptr %p, i64 2, i1 false)
+  ret i8 0
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #24: Cross-width `i1` byte-memory store rejected!
+		{
+			const std::string src = "define void @f(ptr %p) {\n  store i8 1, ptr %p, align 1\n  ret void\n}\n";
+			const std::string bad = "define void @f(ptr %p) {\n  store i1 true, ptr %p, align 1\n  ret void\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #25: Uninitialized address-taken stack alloca (`xor %x, %x`) does NOT refine `ret 0`!
+		{
+			const std::string src = "define i8 @f() {\n  ret i8 0\n}\n";
+			const std::string bad = R"ir(
+define i8 @f() {
+  %p = alloca i8
+  %q = getelementptr i8, ptr %p, i64 0
+  %x = load i8, ptr %q
+  %r = xor i8 %x, %x
+  ret i8 %r
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #26: Arbitrary inline asm `"={al},{cl}"` NOT misclassified as identity barrier!
+		{
+			const std::string src = "define i8 @f() {\n  ret i8 0\n}\n";
+			const std::string bad = "define i8 @f() {\n  %r = call i8 asm sideeffect \"\", \"={al},{cl}\"(i8 0)\n  ret i8 %r\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+		}
+
+		// #27: Tab-separated `define\ti8 @f()` and mutated exported global `@g` both caught!
+		{
+			const std::string src = "define\ti8 @f() {\n  ret i8 0\n}\n";
+			const std::string bad = "define\ti8 @f() {\n  ret i8 1\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad, strict).ok);
+
+			const std::string gsrc = "@g = global i32 1\ndefine i32 @f() {\n  ret i32 0\n}\n";
+			const std::string gbad = "@g = global i32 2\ndefine i32 @f() {\n  ret i32 0\n}\n";
+			EXPECT_FALSE(ValidateLLVMTranslation(gsrc, gbad, strict).ok);
+		}
+
+		// #40: Valid `freeze i8 poison` -> `ret i8 0` is NOT falsely flagged as a counterexample.
+		{
+			const std::string src = "define i8 @f() {\n  %x = freeze i8 poison\n  ret i8 %x\n}\n";
+			const std::string tgt = "define i8 @f() {\n  ret i8 0\n}\n";
+			EXPECT_TRUE(ValidateLLVMTranslation(src, tgt).ok);
 		}
 	}
 }  // namespace

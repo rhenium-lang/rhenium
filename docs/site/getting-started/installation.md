@@ -59,19 +59,23 @@ RHENIUMC=/usr/bin/rheniumc \
   --cflags "-static"
 ```
 
-## Optional Tier-2 SMT Solvers and Alive2
+## Self-Hosted Tier-2 SMT Solver, Optional External Oracles, and Alive2
 
-Rhenium discharges 90–95%+ of proof obligations in microseconds using its built-in Tier-1 SSA abstract interpreter and built-in Tier-2 simplex/linear solver. For nonlinear arithmetic or complex functional postconditions, `rheniumc` automatically discovers `z3`, `cvc5`, or `bitwuzla` on `PATH` when `--smt-solver=auto` (default) is active:
+Rhenium discharges 90–95%+ of proof obligations in microseconds using its Tier-1 SSA abstract interpreter, and resolves remaining bitvector, arithmetic, array, UF, and bounded-quantifier obligations in-process using its **self-hosted SMT solver written in pure verified Rhenium** (`--smt-solver=rhenium`, the default under `--smt-solver=auto` when `RHENIUM_SMT_SOLVER` is unset; `--smt-solver=builtin` is accepted as an alias). **Zero external SMT binaries are required on `PATH`.**
+
+The self-hosted solver (`smt/*.rhn`) is compiled and proved by the solver-free Stage-0 seed (`rheniumc_stage0 --smt-solver=none --no-abort-alloc`), linked into `rheniumc`, and verified bit-exact across Stages 1, 2, and 4.
+
+For offline cross-checking against external SMT-LIB2 solvers (`z3`, `cvc5`, or `bitwuzla`), you can explicitly opt in via `--smt-solver` or `RHENIUM_SMT_SOLVER`:
 
 ```bash
-# Explicit deterministic SMT resource budget (never wall-clock timeouts)
-rheniumc --check --smt-solver=z3 --smt-rlimit=500000 my_module.rhn
+# Default zero-dependency in-process mode (self-hosted Rhenium SMT solver)
+rheniumc --check my_module.rhn
 
-# Pure built-in mode (zero external solver processes)
-rheniumc --check --smt-solver=builtin my_module.rhn
+# Opt-in external solver cross-check with deterministic step limit
+rheniumc --check --smt-solver=z3 --smt-rlimit=500000 my_module.rhn
 ```
 
-For formal SMT-backed LLVM optimization validation beyond the built-in validator, install `alive-tv` and pass `--verify-translation --translation-validator=alive-tv`.
+For formal LLVM `-O2` validation, `--verify-translation` uses Rhenium's built-in `QF_BV` + `QF_AUFBV` validator (powered by the same self-hosted solver) with zero external dependencies, or you can opt into Alive2 via `--translation-validator=alive-tv`.
 
 ## Editor Setup (VS Code and LSP)
 

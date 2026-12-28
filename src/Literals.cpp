@@ -261,8 +261,64 @@ namespace Rhenium
 						break;
 					}
 				default:
-					result.error = std::string("unknown escape sequence `\\") + escape + '`';
-					return result;
+					{
+						const unsigned char lead = static_cast<unsigned char>(escape);
+						if (lead >= 0x20u && lead < 0x7fu)
+						{
+							result.error = std::string("unknown escape sequence `\\") + escape + '`';
+						}
+						else
+						{
+							// Check if `spelling[cursor - 1 ..]` starts a valid UTF-8 scalar so we
+							// never split a multi-byte sequence into invalid UTF-8 diagnostics.
+							const std::size_t start = cursor - 1;
+							std::size_t       len   = 0;
+							if ((lead & 0xE0u) == 0xC0u && lead >= 0xC2u)
+								len = 2;
+							else if ((lead & 0xF0u) == 0xE0u)
+								len = 3;
+							else if ((lead & 0xF8u) == 0xF0u && lead <= 0xF4u)
+								len = 4;
+							bool valid_utf8 = len >= 2 && start + len <= end;
+							if (valid_utf8)
+							{
+								for (std::size_t k = 1; k < len; ++k)
+									if ((static_cast<unsigned char>(spelling[start + k]) & 0xC0u)
+									    != 0x80u)
+										valid_utf8 = false;
+								if (valid_utf8 && len == 3)
+								{
+									const unsigned char c1 =
+										static_cast<unsigned char>(spelling[start + 1]);
+									if ((lead == 0xE0u && c1 < 0xA0u)
+									    || (lead == 0xEDu && c1 >= 0xA0u))
+										valid_utf8 = false;
+								}
+								else if (valid_utf8 && len == 4)
+								{
+									const unsigned char c1 =
+										static_cast<unsigned char>(spelling[start + 1]);
+									if ((lead == 0xF0u && c1 < 0x90u)
+									    || (lead == 0xF4u && c1 >= 0x90u))
+										valid_utf8 = false;
+								}
+							}
+							if (valid_utf8)
+							{
+								result.error = "unknown escape sequence `\\"
+								             + std::string(spelling.substr(start, len)) + "`";
+							}
+							else
+							{
+								constexpr char kHex[] = "0123456789abcdef";
+								result.error          = "unknown escape sequence `\\x";
+								result.error.push_back(kHex[lead >> 4]);
+								result.error.push_back(kHex[lead & 0x0fu]);
+								result.error.push_back('`');
+							}
+						}
+						return result;
+					}
 			}
 			result.bytes.push_back(value);
 		}

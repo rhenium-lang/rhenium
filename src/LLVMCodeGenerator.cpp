@@ -1392,6 +1392,14 @@ namespace Rhenium
 
 			const char* ExtensionAttribute(const Type& type) const
 			{
+				// AAPCS64 (AArch64 Linux/ELF) passes narrow integers unextended in registers,
+				// so callers do not sign/zero-extend and callees must extend internally;
+				// Darwin arm64 and System V x86-64 require `signext`/`zeroext`.
+				const bool is_darwin =
+					m_triple.find("apple") != std::string::npos
+					|| m_triple.find("darwin") != std::string::npos;
+				if (IsAArch64Target() && !is_darwin)
+					return nullptr;
 				if (type == Type::Bool()
 				    || ((type.kind == Type::Kind::Integer || type.kind == Type::Kind::Enum)
 				        && type.bit_width < 32))
@@ -3772,13 +3780,7 @@ namespace Rhenium
 										m_semantics.Get(statement.condition.get());
 									if (!vec_addr || !lane_info)
 										break;
-									LLVMTypeRef  vec_ty = LowerType(base_info->type);
-									LLVMValueRef vec_val = LLVM().LLVMBuildLoad2(
-										m_builder.get(),
-										vec_ty,
-										vec_addr,
-										"vec.load"
-									);
+									LLVMTypeRef  vec_ty  = LowerType(base_info->type);
 									Value        idx_val = EmitExpression(*statement.condition->second);
 									LLVMTypeRef  i32_ty  = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
 									LLVMValueRef idx32   = LLVM().LLVMBuildIntCast2(
@@ -3791,9 +3793,15 @@ namespace Rhenium
 									LLVMValueRef new_lane = nullptr;
 									if (statement.operation == "++" || statement.operation == "--")
 									{
+										LLVMValueRef old_vec = LLVM().LLVMBuildLoad2(
+											m_builder.get(),
+											vec_ty,
+											vec_addr,
+											"vec.load"
+										);
 										LLVMValueRef old_lane = LLVM().LLVMBuildExtractElement(
 											m_builder.get(),
-											vec_val,
+											old_vec,
 											idx32,
 											"vec.lane.old"
 										);
@@ -3812,6 +3820,22 @@ namespace Rhenium
 									}
 									else
 									{
+										LLVMValueRef old_lane = nullptr;
+										if (statement.operation != "=")
+										{
+											LLVMValueRef old_vec = LLVM().LLVMBuildLoad2(
+												m_builder.get(),
+												vec_ty,
+												vec_addr,
+												"vec.load"
+											);
+											old_lane = LLVM().LLVMBuildExtractElement(
+												m_builder.get(),
+												old_vec,
+												idx32,
+												"vec.lane.old"
+											);
+										}
 										Value        rhs = EmitExpression(*statement.expression);
 										LLVMValueRef rhs_v = MaterializeValue(
 											rhs,
@@ -3823,12 +3847,6 @@ namespace Rhenium
 										new_lane = rhs_v;
 										if (statement.operation != "=")
 										{
-											LLVMValueRef old_lane = LLVM().LLVMBuildExtractElement(
-												m_builder.get(),
-												vec_val,
-												idx32,
-												"vec.lane.old"
-											);
 											const std::string op = statement.operation.substr(
 												0,
 												statement.operation.size() - 1
@@ -3850,9 +3868,17 @@ namespace Rhenium
 													  );
 										}
 									}
+									// Reload the vector AFTER index & RHS evaluation so writes
+									// to other lanes by intervening calls are preserved.
+									LLVMValueRef fresh_vec = LLVM().LLVMBuildLoad2(
+										m_builder.get(),
+										vec_ty,
+										vec_addr,
+										"vec.reload"
+									);
 									LLVMValueRef updated = LLVM().LLVMBuildInsertElement(
 										m_builder.get(),
-										vec_val,
+										fresh_vec,
 										new_lane,
 										idx32,
 										"vec.insert"
@@ -4892,6 +4918,16 @@ namespace Rhenium
 				if ((type.kind == Type::Kind::Enum || type.IsConcreteInteger()) && info
 				    && expression.text != "len" && expression.text != "bits")
 				{
+					// Evaluate non-name vector/mask receivers for side effects (e.g.
+					// `make(x).lanes`) before folding to the constant lane count.
+					if (expression.text == "lanes" && expression.first
+					    && expression.first->kind != Expr::Kind::Name)
+					{
+						const ExpressionInfo* recv_info = m_semantics.Get(expression.first.get());
+						if (recv_info
+						    && (recv_info->type.IsVector() || recv_info->type.IsVectorMask()))
+							(void)EmitExpression(*expression.first);
+					}
 					if (info->signed_constant.known && info->signed_constant.value < 0)
 					{
 						result.value = LLVM().LLVMConstInt(
@@ -7737,10 +7773,37 @@ namespace Rhenium
 								break;
 							}
 						}
+						// Check whether any later argument expression contains a function call
+						// (which could mutate `arg_expr`'s backing storage via `out`/pointer
+						// before this call executes, e.g. `read(b, set(b))`).
+						auto expr_may_mutate = [&](auto&& self, const Expr* e) -> bool
+						{
+							if (!e)
+								return false;
+							if (e->kind == Expr::Kind::Call)
+								return true;
+							if (self(self, e->first.get()) || self(self, e->second.get())
+							    || self(self, e->third.get()))
+								return true;
+							for (const auto& a: e->arguments)
+								if (self(self, a.get()))
+									return true;
+							for (const auto& it: e->initializers)
+								if (self(self, it.value.get()))
+									return true;
+							return false;
+						};
+						bool later_arg_may_mutate = false;
+						for (std::size_t li = index + 1; li < expression.arguments.size(); ++li)
+							if (expr_may_mutate(expr_may_mutate, expression.arguments[li].get()))
+							{
+								later_arg_may_mutate = true;
+								break;
+							}
 						const bool has_any_mutated =
 							has_unknown_mutated || !mutated_roots.empty();
 						const bool may_alias_mutated =
-							has_unknown_mutated
+							has_unknown_mutated || later_arg_may_mutate
 							|| (has_any_mutated && (!arg_root || arg_through_view_or_ptr))
 							|| (arg_root
 							    && std::find(

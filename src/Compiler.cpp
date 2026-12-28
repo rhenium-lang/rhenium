@@ -470,7 +470,31 @@ namespace Rhenium
 				{
 					auto dep_iface = load_one(dep.module_name, dep_paths, root_span, false);
 					if (!dep_iface)
+					{
+						const std::string edge_key =
+							"missing:" + iface->module_name + "->" + dep.module_name;
+						if (reported_stale.insert(edge_key).second)
+						{
+							std::string chain_str;
+							for (const std::string& m: chain)
+							{
+								if (!chain_str.empty())
+									chain_str += " -> ";
+								chain_str += m;
+							}
+							chain_str += " -> " + dep.module_name;
+							diagnostics.push_back(Diagnostic{
+								DiagnosticSeverity::Error,
+								DiagnosticPhase::Driver,
+								root_span,
+								"cannot find transitive module interface `" + dep.module_name
+									+ "` required by `" + iface->module_name + "`",
+								"dependency chain: " + chain_str
+									+ "; pass `-I <dir>` containing `" + dep.module_name + ".rhi`",
+							});
+						}
 						continue;
+					}
 					if (dep_iface->interface_hash != dep.interface_hash)
 					{
 						const std::string edge_key =
@@ -753,30 +777,51 @@ namespace Rhenium
 			units.push_back(std::move(unit));
 		}
 
-		// Topological sort by intra-build module imports (Kahn's algorithm).
-		const std::size_t n = units.size();
+		// Topological sort by intra-build module imports (Kahn's algorithm), including
+		// transitive dependencies through prebuilt `.rhi` interfaces so a source unit
+		// providing an updated module `a` always builds before any unit importing a
+		// prebuilt `b.rhi` that depends on `a` regardless of CLI file order.
+		const std::size_t                     n = units.size();
 		std::vector<std::vector<std::size_t>> dependents(n);
 		std::vector<std::size_t>              in_degree(n, 0);
 		for (std::size_t idx = 0; idx < n; ++idx)
 		{
 			std::unordered_set<std::size_t> seen_deps;
-			for (const std::string& dep_name: units[idx].imports)
+			std::vector<std::string>        search_paths = options.module_paths;
+			if (const std::string input_dir = DirectoryOf(units[idx].path); !input_dir.empty())
+				search_paths.push_back(input_dir);
+			std::vector<std::string>        dep_queue = units[idx].imports;
+			std::unordered_set<std::string> visited_mods(dep_queue.begin(), dep_queue.end());
+			for (std::size_t qi = 0; qi < dep_queue.size(); ++qi)
 			{
-				const auto found = module_to_unit.find(dep_name);
-				if (found == module_to_unit.end())
+				const std::string dep_name = dep_queue[qi];
+				const auto        found    = module_to_unit.find(dep_name);
+				if (found != module_to_unit.end())
+				{
+					if (found->second == idx)
+					{
+						DriverError(
+							result.diagnostics,
+							"module `" + dep_name + "` cannot import itself"
+						);
+						return result;
+					}
+					if (seen_deps.insert(found->second).second)
+					{
+						dependents[found->second].push_back(idx);
+						++in_degree[idx];
+					}
 					continue;
-				if (found->second == idx)
-				{
-					DriverError(
-						result.diagnostics,
-						"module `" + dep_name + "` cannot import itself"
-					);
-					return result;
 				}
-				if (seen_deps.insert(found->second).second)
+				if (const auto rhi_path = ResolveModuleInterfacePath(dep_name, search_paths))
 				{
-					dependents[found->second].push_back(idx);
-					++in_degree[idx];
+					std::string err;
+					if (auto loaded = ReadModuleInterfaceFile(*rhi_path, err))
+					{
+						for (const InterfaceDependency& tdep: loaded->dependencies)
+							if (visited_mods.insert(tdep.module_name).second)
+								dep_queue.push_back(tdep.module_name);
+					}
 				}
 			}
 		}

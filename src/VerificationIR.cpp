@@ -3290,6 +3290,21 @@ namespace Rhenium
 											1
 										);
 										m_function.instructions[st.value].place = d;
+										if ((nf.type.kind == Type::Kind::Slice
+										     || nf.type.kind == Type::Kind::Pointer)
+										    && InRange(d, m_function.places.size())
+										    && InRange(s, m_function.places.size()))
+										{
+											const RegionId dr = m_function.places[d.value].region;
+											const RegionId sr = m_function.places[s.value].region;
+											if (dr)
+											{
+												if (sr && sr != dr)
+													m_function.region_alias_edges.emplace_back(dr, sr);
+												else if (!sr)
+													m_function.unknown_alias_regions.push_back(dr);
+											}
+										}
 										AddEffect(
 											st,
 											VerificationEffect{
@@ -3323,6 +3338,57 @@ namespace Rhenium
 						1
 					);
 					m_function.instructions[store.value].place = dst_field;
+					if ((field.type.kind == Type::Kind::Slice
+					     || field.type.kind == Type::Kind::Pointer)
+					    && InRange(dst_field, m_function.places.size()))
+					{
+						const RegionId dst_reg = m_function.places[dst_field.value].region;
+						if (dst_reg)
+						{
+							RegionId src_reg;
+							if (field_expr)
+								src_reg = RegionForExpression(*field_expr, origin);
+							if (!src_reg && source_place)
+							{
+								const PlaceId sf = FieldPlace(source_place, field.index);
+								if (sf && InRange(sf, m_function.places.size()))
+									src_reg = m_function.places[sf.value].region;
+							}
+							if (!src_reg && InRange(field_value, m_function.values.size()))
+							{
+								auto val_reg = [&](auto&& self, ValueId v, int d) -> RegionId
+								{
+									if (d > 8 || !InRange(v, m_function.values.size()))
+										return RegionId::Invalid();
+									const InstructionId did = m_function.values[v.value].definition;
+									if (!InRange(did, m_function.instructions.size()))
+										return RegionId::Invalid();
+									const VerificationInstruction& def =
+										m_function.instructions[did.value];
+									if (def.region)
+										return def.region;
+									if (def.place && InRange(def.place, m_function.places.size())
+									    && m_function.places[def.place.value].region)
+										return m_function.places[def.place.value].region;
+									if ((def.operation == VerificationOperation::SubSlice
+									     || def.operation == VerificationOperation::Convert)
+									    && def.operand_count >= 1
+									    && def.first_operand < m_function.operands.size())
+										return self(
+											self,
+											m_function.operands[def.first_operand],
+											d + 1
+										);
+									return RegionId::Invalid();
+								};
+								src_reg = val_reg(val_reg, field_value, 0);
+							}
+							if (src_reg && src_reg != dst_reg)
+								m_function.region_alias_edges.emplace_back(dst_reg, src_reg);
+							else if (!src_reg)
+								m_function.unknown_alias_regions.push_back(dst_reg);
+						}
+					}
 					AddEffect(
 						store,
 						VerificationEffect{
@@ -3399,6 +3465,21 @@ namespace Rhenium
                             1
                         );
 						m_function.instructions[st.value].place = d;
+						if ((field.type.kind == Type::Kind::Slice
+						     || field.type.kind == Type::Kind::Pointer)
+						    && InRange(d, m_function.places.size())
+						    && InRange(s, m_function.places.size()))
+						{
+							const RegionId dr = m_function.places[d.value].region;
+							const RegionId sr = m_function.places[s.value].region;
+							if (dr)
+							{
+								if (sr && sr != dr)
+									m_function.region_alias_edges.emplace_back(dr, sr);
+								else if (!sr)
+									m_function.unknown_alias_regions.push_back(dr);
+							}
+						}
 						AddEffect(
 							st,
 							VerificationEffect{
@@ -3468,6 +3549,21 @@ namespace Rhenium
                             1
                         );
 						m_function.instructions[st.value].place = d;
+						if ((variant.type.kind == Type::Kind::Slice
+						     || variant.type.kind == Type::Kind::Pointer)
+						    && InRange(d, m_function.places.size())
+						    && InRange(s, m_function.places.size()))
+						{
+							const RegionId dr = m_function.places[d.value].region;
+							const RegionId sr = m_function.places[s.value].region;
+							if (dr)
+							{
+								if (sr && sr != dr)
+									m_function.region_alias_edges.emplace_back(dr, sr);
+								else if (!sr)
+									m_function.unknown_alias_regions.push_back(dr);
+							}
+						}
 						AddEffect(
 							st,
 							VerificationEffect{
@@ -3581,6 +3677,51 @@ namespace Rhenium
 								1
 							);
 							m_function.instructions[st.value].place = payload_place;
+							if ((payload_type.kind == Type::Kind::Slice
+							     || payload_type.kind == Type::Kind::Pointer)
+							    && InRange(payload_place, m_function.places.size()))
+							{
+								const RegionId dst_reg =
+									m_function.places[payload_place.value].region;
+								if (dst_reg)
+								{
+									auto val_reg = [&](auto&& self, ValueId v, int d) -> RegionId
+									{
+										if (d > 8 || !InRange(v, m_function.values.size()))
+											return RegionId::Invalid();
+										const InstructionId did =
+											m_function.values[v.value].definition;
+										if (!InRange(did, m_function.instructions.size()))
+											return RegionId::Invalid();
+										const VerificationInstruction& def =
+											m_function.instructions[did.value];
+										if (def.region)
+											return def.region;
+										if (def.place
+										    && InRange(def.place, m_function.places.size())
+										    && m_function.places[def.place.value].region)
+											return m_function.places[def.place.value].region;
+										if ((def.operation == VerificationOperation::SubSlice
+										     || def.operation == VerificationOperation::Convert)
+										    && def.operand_count >= 1
+										    && def.first_operand < m_function.operands.size())
+											return self(
+												self,
+												m_function.operands[def.first_operand],
+												d + 1
+											);
+										return RegionId::Invalid();
+									};
+									const RegionId src_reg = val_reg(val_reg, payload_val, 0);
+									if (src_reg && src_reg != dst_reg)
+										m_function.region_alias_edges.emplace_back(
+											dst_reg,
+											src_reg
+										);
+									else if (!src_reg)
+										m_function.unknown_alias_regions.push_back(dst_reg);
+								}
+							}
 							AddEffect(
 								st,
 								VerificationEffect{
@@ -4303,6 +4444,30 @@ namespace Rhenium
 							if (InRange(out_p, m_function.places.size()))
 								m_function.instructions[st.value].region =
 									m_function.places[out_p.value].region;
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::WritePlace,
+									out_p,
+									m_function.instructions[st.value].region,
+								}
+							);
+						}
+						else
+						{
+							const InstructionId eff = Emit(
+								VerificationOperation::Discard,
+								VerificationTypeId::Invalid(),
+								origin
+							);
+							AddEffect(
+								eff,
+								VerificationEffect{
+									VerificationEffectKind::UnknownWrite,
+									PlaceId::Invalid(),
+									RegionId::Invalid(),
+								}
+							);
 						}
 						return m_function.instructions[ins.value].result;
 					}
@@ -4333,6 +4498,30 @@ namespace Rhenium
 							if (InRange(hi_p, m_function.places.size()))
 								m_function.instructions[st.value].region =
 									m_function.places[hi_p.value].region;
+							AddEffect(
+								st,
+								VerificationEffect{
+									VerificationEffectKind::WritePlace,
+									hi_p,
+									m_function.instructions[st.value].region,
+								}
+							);
+						}
+						else
+						{
+							const InstructionId eff = Emit(
+								VerificationOperation::Discard,
+								VerificationTypeId::Invalid(),
+								origin
+							);
+							AddEffect(
+								eff,
+								VerificationEffect{
+									VerificationEffectKind::UnknownWrite,
+									PlaceId::Invalid(),
+									RegionId::Invalid(),
+								}
+							);
 						}
 						return m_function.instructions[ins.value].result;
 					}
@@ -5628,6 +5817,27 @@ namespace Rhenium
 						if (info && info->interval.known && info->interval.lower == info->interval.upper
 						    && expression.text != "len")
 						{
+							// Evaluate value receivers for side effects (e.g. `make(x).lanes`)
+							// before folding to the constant lane count.
+							if (expression.text == "lanes" && expression.first)
+							{
+								const ExpressionInfo* base_info = m_model.Get(expression.first.get());
+								if (base_info
+								    && (base_info->type.IsVector()
+								        || base_info->type.IsVectorMask())
+								    && expression.first->kind != Expr::Kind::Name)
+								{
+									const ValueId recv = LowerExpression(*expression.first, origin);
+									if (recv)
+										Emit(
+											VerificationOperation::Discard,
+											VerificationTypeId::Invalid(),
+											origin,
+											&recv,
+											1
+										);
+								}
+							}
 							const InstructionId constant = Emit(
 								VerificationOperation::IntegerConstant,
 								TypeFor(expression),
@@ -6178,6 +6388,144 @@ namespace Rhenium
 					    && (statement.expression || statement.operation == "++"
 					        || statement.operation == "--"))
 					{
+						// Handle SIMD vector/mask lane assignments directly so the base,
+						// index, RHS, and compound operator are each evaluated ONCE in source
+						// order, and the vector is reloaded after any intervening side effects
+						// before inserting the updated lane.
+						if (statement.condition->kind == Expr::Kind::Index
+						    && statement.condition->first && statement.condition->second)
+						{
+							const ExpressionInfo* base_info =
+								m_model.Get(statement.condition->first.get());
+							if (base_info
+							    && (base_info->type.IsVector() || base_info->type.IsVectorMask()))
+							{
+								const ExpressionInfo* target_info =
+									m_model.Get(statement.condition.get());
+								const ValueId lane_idx =
+									LowerExpression(*statement.condition->second, origin);
+								ValueId old_lane;
+								if (statement.operation != "=")
+								{
+									const ValueId old_vec =
+										LowerExpression(*statement.condition->first, origin);
+									const ValueId ext_ops[] = {old_vec, lane_idx};
+									old_lane = EmitValue(
+										VerificationOperation::VectorExtract,
+										TypeFor(*statement.condition),
+										origin,
+										ext_ops,
+										2
+									);
+								}
+								ValueId lane_val;
+								if (statement.operation == "++" || statement.operation == "--")
+								{
+									const InstructionId one = Emit(
+										VerificationOperation::IntegerConstant,
+										TypeFor(*statement.condition),
+										origin
+									);
+									m_function.instructions[one.value].immediate = 1;
+									const ValueId inc_ops[] = {
+										old_lane,
+										m_function.instructions[one.value].result,
+									};
+									const bool is_inc = statement.operation == "++";
+									const VerificationOperation op =
+										m_wrapping_depth != 0
+											? (is_inc ? VerificationOperation::WrappingAdd
+											          : VerificationOperation::WrappingSubtract)
+											: (is_inc ? VerificationOperation::CheckedAdd
+											          : VerificationOperation::CheckedSubtract);
+									lane_val = EmitValue(
+										op,
+										TypeFor(*statement.condition),
+										origin,
+										inc_ops,
+										2
+									);
+									m_function.instructions[
+										m_function.values[lane_val.value].definition.value
+									].is_augmented_assignment = true;
+								}
+								else
+								{
+									const ValueId rhs =
+										LowerExpression(*statement.expression, origin);
+									if (statement.operation == "=")
+										lane_val = rhs;
+									else
+									{
+										const ValueId bin_ops[] = {old_lane, rhs};
+										Expr          synthetic(Expr::Kind::Binary, statement.span);
+										synthetic.text = statement.operation.substr(
+											0,
+											statement.operation.size() - 1
+										);
+										const VerificationOperation op =
+											target_info && target_info->type.IsConcreteFloat()
+												? FloatingBinaryOperation(synthetic.text)
+												: BinaryOperation(synthetic);
+										lane_val = EmitValue(
+											op,
+											TypeFor(*statement.condition),
+											origin,
+											bin_ops,
+											2
+										);
+										m_function.instructions[
+											m_function.values[lane_val.value].definition.value
+										].is_augmented_assignment = true;
+									}
+								}
+								const ValueId cur_vec =
+									LowerExpression(*statement.condition->first, origin);
+								const ValueId ins_ops[]   = {cur_vec, lane_idx, lane_val};
+								const ValueId updated_vec = EmitValue(
+									VerificationOperation::VectorInsert,
+									TypeFor(*statement.condition->first),
+									origin,
+									ins_ops,
+									3
+								);
+								const PlaceId vec_place =
+									PlaceForExpression(*statement.condition->first, origin);
+								const InstructionId store = Emit(
+									VerificationOperation::Store,
+									VerificationTypeId::Invalid(),
+									origin,
+									&updated_vec,
+									1
+								);
+								m_function.instructions[store.value].place = vec_place;
+								if (vec_place && InRange(vec_place, m_function.places.size()))
+								{
+									m_function.instructions[store.value].region =
+										m_function.places[vec_place.value].region;
+									AddEffect(
+										store,
+										VerificationEffect{
+											VerificationEffectKind::WritePlace,
+											vec_place,
+											m_function.places[vec_place.value].region,
+										}
+									);
+								}
+								else
+								{
+									AddEffect(
+										store,
+										VerificationEffect{
+											VerificationEffectKind::UnknownWrite,
+											PlaceId::Invalid(),
+											RegionId::Invalid(),
+										}
+									);
+								}
+								break;
+							}
+						}
 						const PlaceId place = PlaceForExpression(*statement.condition, origin);
 						const bool    simple_name = IsDirectPlaceChain(*statement.condition);
 						const ExpressionInfo* target_info = m_model.Get(statement.condition.get());
@@ -6238,101 +6586,6 @@ namespace Rhenium
 								m_function.instructions[
 									m_function.values[value.value].definition.value
 								].is_augmented_assignment = true;
-							}
-						}
-						if (statement.condition->kind == Expr::Kind::Index
-						    && statement.condition->first && statement.condition->second)
-						{
-							const ExpressionInfo* base_info =
-								m_model.Get(statement.condition->first.get());
-							if (base_info
-							    && (base_info->type.IsVector() || base_info->type.IsVectorMask()))
-							{
-								const ValueId vec_val =
-									LowerExpression(*statement.condition->first, origin);
-								const ValueId lane_idx =
-									LowerExpression(*statement.condition->second, origin);
-								ValueId lane_val = value;
-								if (statement.operation != "=")
-								{
-									const ValueId ext_ops[] = {vec_val, lane_idx};
-									const ValueId old_lane = EmitValue(
-										VerificationOperation::VectorExtract,
-										TypeFor(*statement.condition),
-										origin,
-										ext_ops,
-										2
-									);
-									if (statement.operation == "++" || statement.operation == "--")
-									{
-										const InstructionId one = Emit(
-											VerificationOperation::IntegerConstant,
-											TypeFor(*statement.condition),
-											origin
-										);
-										m_function.instructions[one.value].immediate = 1;
-										const ValueId inc_ops[] = {
-											old_lane,
-											m_function.instructions[one.value].result,
-										};
-										const bool is_inc = statement.operation == "++";
-										const VerificationOperation op =
-											m_wrapping_depth != 0
-												? (is_inc ? VerificationOperation::WrappingAdd
-												          : VerificationOperation::WrappingSubtract)
-												: (is_inc ? VerificationOperation::CheckedAdd
-												          : VerificationOperation::CheckedSubtract);
-										lane_val = EmitValue(
-											op,
-											TypeFor(*statement.condition),
-											origin,
-											inc_ops,
-											2
-										);
-									}
-									else
-									{
-										const ValueId bin_ops[] = {old_lane, value};
-										Expr synthetic(Expr::Kind::Binary, statement.span);
-										synthetic.text = statement.operation.substr(
-											0,
-											statement.operation.size() - 1
-										);
-										const VerificationOperation op =
-											target_info && target_info->type.IsConcreteFloat()
-												? FloatingBinaryOperation(synthetic.text)
-												: BinaryOperation(synthetic);
-										lane_val = EmitValue(
-											op,
-											TypeFor(*statement.condition),
-											origin,
-											bin_ops,
-											2
-										);
-									}
-								}
-								const ValueId ins_ops[] = {vec_val, lane_idx, lane_val};
-								const ValueId updated_vec = EmitValue(
-									VerificationOperation::VectorInsert,
-									TypeFor(*statement.condition->first),
-									origin,
-									ins_ops,
-									3
-								);
-								const PlaceId vec_place =
-									PlaceForExpression(*statement.condition->first, origin);
-								const InstructionId store = Emit(
-									VerificationOperation::Store,
-									VerificationTypeId::Invalid(),
-									origin,
-									&updated_vec,
-									1
-								);
-								m_function.instructions[store.value].place = vec_place;
-								if (InRange(vec_place, m_function.places.size()))
-									m_function.instructions[store.value].region =
-										m_function.places[vec_place.value].region;
-								break;
 							}
 						}
 						if (simple_name && target_info
@@ -7612,9 +7865,40 @@ namespace Rhenium
 									);
 						}
 					}
+					std::vector<std::vector<std::uint32_t>> succs(num_blocks);
+					std::vector<std::vector<std::uint32_t>> preds(num_blocks);
+					for (std::size_t bi = 0; bi < num_blocks; ++bi)
+					{
+						if (m_function.ensures_block
+						    && bi == m_function.ensures_block.value)
+							continue;
+						const VerificationBlock& blk = m_function.blocks[bi];
+						for (std::uint32_t ei = 0; ei < blk.terminator.edge_count; ++ei)
+						{
+							if (blk.terminator.first_edge + ei >= m_function.edges.size())
+								continue;
+							const BlockId to =
+								m_function.edges[blk.terminator.first_edge + ei].to;
+							if (to && InRange(to, num_blocks))
+							{
+								succs[bi].push_back(to.value);
+								preds[to.value].push_back(static_cast<std::uint32_t>(bi));
+							}
+						}
+					}
+					std::unordered_map<std::uint32_t, std::unordered_set<std::uint32_t>>
+						place_write_blocks;
+					for (std::size_t bi = 0; bi < num_blocks; ++bi)
+						for (const auto& [wp, wpos]: block_writes[bi])
+						{
+							(void)wpos;
+							place_write_blocks[wp].insert(static_cast<std::uint32_t>(bi));
+						}
+
 					std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> val_uses(
 						m_function.values.size()
 					);
+					std::vector<std::vector<std::uint32_t>> val_derived(m_function.values.size());
 					for (std::size_t bi = 0; bi < num_blocks; ++bi)
 					{
 						if (m_function.ensures_block
@@ -7630,10 +7914,34 @@ namespace Rhenium
 							{
 								const ValueId op = m_function.operands[ins.first_operand + oi];
 								if (InRange(op, val_uses.size()))
+								{
 									val_uses[op.value].emplace_back(
 										static_cast<std::uint32_t>(bi),
 										pos
 									);
+									if (ins.result && InRange(ins.result, val_derived.size()))
+										val_derived[op.value].push_back(ins.result.value);
+								}
+							}
+							for (std::uint32_t pi = 0; pi < ins.phi_input_count; ++pi)
+							{
+								const VerificationPhiInput& phi_in =
+									m_function.phi_inputs[ins.first_phi_input + pi];
+								const ValueId pv = phi_in.value;
+								if (InRange(pv, val_uses.size()))
+								{
+									const std::uint32_t use_b =
+										phi_in.predecessor && InRange(phi_in.predecessor, num_blocks)
+											? phi_in.predecessor.value
+											: static_cast<std::uint32_t>(bi);
+									const std::uint32_t use_p =
+										phi_in.predecessor && InRange(phi_in.predecessor, num_blocks)
+											? UINT32_MAX
+											: pos;
+									val_uses[pv.value].emplace_back(use_b, use_p);
+									if (ins.result && InRange(ins.result, val_derived.size()))
+										val_derived[pv.value].push_back(ins.result.value);
+								}
 							}
 						}
 						if (const ValueId tv = m_function.blocks[bi].terminator.value;
@@ -7643,6 +7951,119 @@ namespace Rhenium
 								UINT32_MAX
 							);
 					}
+					auto has_intervening_write = [&](std::uint32_t place_val,
+					                                 std::uint32_t def_bi,
+					                                 std::uint32_t def_pos,
+					                                 std::uint32_t use_bi,
+					                                 std::uint32_t use_pos) -> bool
+					{
+						const auto pwb_it = place_write_blocks.find(place_val);
+						if (pwb_it == place_write_blocks.end() || pwb_it->second.empty())
+							return false;
+						if (def_bi == use_bi)
+						{
+							if (use_pos > def_pos)
+							{
+								for (const auto& [wp, wpos]: block_writes[def_bi])
+									if (wp == place_val && wpos > def_pos && wpos < use_pos)
+										return true;
+								return false;
+							}
+							// Use precedes def in the same block (loop back-edge).
+							for (const auto& [wp, wpos]: block_writes[def_bi])
+								if (wp == place_val && (wpos > def_pos || wpos < use_pos))
+									return true;
+							// Check any block on a cycle from def_bi back to def_bi.
+							std::vector<std::uint8_t>  fwd(num_blocks, 0);
+							std::vector<std::uint32_t> fq;
+							for (std::uint32_t s: succs[def_bi])
+								if (!fwd[s])
+								{
+									fwd[s] = 1;
+									fq.push_back(s);
+								}
+							for (std::size_t qi = 0; qi < fq.size(); ++qi)
+								for (std::uint32_t s: succs[fq[qi]])
+									if (!fwd[s])
+									{
+										fwd[s] = 1;
+										fq.push_back(s);
+									}
+							if (!fwd[def_bi])
+								return false;
+							std::vector<std::uint8_t>  bwd(num_blocks, 0);
+							std::vector<std::uint32_t> bq;
+							for (std::uint32_t p: preds[def_bi])
+								if (!bwd[p])
+								{
+									bwd[p] = 1;
+									bq.push_back(p);
+								}
+							for (std::size_t qi = 0; qi < bq.size(); ++qi)
+								for (std::uint32_t p: preds[bq[qi]])
+									if (!bwd[p])
+									{
+										bwd[p] = 1;
+										bq.push_back(p);
+									}
+							for (std::uint32_t wb: pwb_it->second)
+								if (wb != def_bi && fwd[wb] && bwd[wb])
+									return true;
+							return false;
+						}
+						// Cross-block use: check tail of def_bi and head of use_bi.
+						for (const auto& [wp, wpos]: block_writes[def_bi])
+							if (wp == place_val && wpos > def_pos)
+								return true;
+						for (const auto& [wp, wpos]: block_writes[use_bi])
+							if (wp == place_val && wpos < use_pos)
+								return true;
+						bool any_other_wb = false;
+						for (std::uint32_t wb: pwb_it->second)
+							if (wb != def_bi && wb != use_bi)
+							{
+								any_other_wb = true;
+								break;
+							}
+						if (!any_other_wb)
+							return false;
+						// Check if any block writing `place_val` lies strictly between
+						// `def_bi` and `use_bi` on a path not passing through `use_bi` early.
+						std::vector<std::uint8_t>  fwd(num_blocks, 0);
+						std::vector<std::uint32_t> fq;
+						for (std::uint32_t s: succs[def_bi])
+							if (s != use_bi && !fwd[s])
+							{
+								fwd[s] = 1;
+								fq.push_back(s);
+							}
+						for (std::size_t qi = 0; qi < fq.size(); ++qi)
+							for (std::uint32_t s: succs[fq[qi]])
+								if (s != use_bi && !fwd[s])
+								{
+									fwd[s] = 1;
+									fq.push_back(s);
+								}
+						std::vector<std::uint8_t>  bwd(num_blocks, 0);
+						std::vector<std::uint32_t> bq;
+						for (std::uint32_t p: preds[use_bi])
+							if (p != def_bi && !bwd[p])
+							{
+								bwd[p] = 1;
+								bq.push_back(p);
+							}
+						for (std::size_t qi = 0; qi < bq.size(); ++qi)
+							for (std::uint32_t p: preds[bq[qi]])
+								if (p != def_bi && !bwd[p])
+								{
+									bwd[p] = 1;
+									bq.push_back(p);
+								}
+						for (std::uint32_t wb: pwb_it->second)
+							if (wb != def_bi && wb != use_bi && fwd[wb] && bwd[wb])
+								return true;
+						return false;
+					};
 					for (std::size_t bi = 0; bi < num_blocks; ++bi)
 					{
 						if (m_function.ensures_block
@@ -7665,24 +8086,33 @@ namespace Rhenium
 								           == VerificationSymbolKind::EntrySnapshot)
 									continue;
 							}
-							bool needs_freeze = false;
-							for (const auto& [ubi, upos]: val_uses[ins.result.value])
+							// Check transitive SSA uses of `ins.result` so derived expressions
+							// like `(x + 1)` or `s.len` evaluated before an intervening write
+							// trigger load freezing without needlessly freezing unmodified paths.
+							bool                              needs_freeze = false;
+							std::vector<std::uint32_t>        q{ins.result.value};
+							std::unordered_set<std::uint32_t> visited{ins.result.value};
+							for (std::size_t qi = 0; qi < q.size() && !needs_freeze; ++qi)
 							{
-								if (ubi != bi)
+								const std::uint32_t cur_v = q[qi];
+								for (const auto& [ubi, upos]: val_uses[cur_v])
 								{
-									needs_freeze = true;
-									break;
-								}
-								for (const auto& [wplace, wpos]: block_writes[bi])
-								{
-									if (wplace == ins.place.value && wpos > pos && wpos < upos)
+									if (has_intervening_write(
+											ins.place.value,
+											static_cast<std::uint32_t>(bi),
+											pos,
+											ubi,
+											upos
+										))
 									{
 										needs_freeze = true;
 										break;
 									}
 								}
-								if (needs_freeze)
-									break;
+								if (!needs_freeze)
+									for (std::uint32_t dv: val_derived[cur_v])
+										if (visited.insert(dv).second)
+											q.push_back(dv);
 							}
 							if (needs_freeze)
 								loads_to_freeze.push_back(

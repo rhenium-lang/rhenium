@@ -3720,4 +3720,173 @@ requires cur.len <= 131_072
 			EXPECT_TRUE(ok_narrow_inv.proof.complete) << ProofMessages(ok_narrow_inv);
 		}
 	}
+
+	TEST(RheniumVerificationProver, Pass12ProverSoundnessRegressions)
+	{
+		// BUG-01: Checked addition RHS interval must not collapse `a + b <= c` into `a + b == c`.
+		{
+			ProvedSource bad = Prove(R"rhn(
+u8 pwn_add(u8 a, u8 b, u32 c)
+requires c == 200
+requires u32(a) + u32(b) <= c
+{
+    u8 s = a + b;
+    assert s == 200;
+    return s;
+}
+)rhn");
+			EXPECT_FALSE(bad.proof.complete);
+		}
+
+		// BUG-02: Signed remainder congruence must respect negative dividends (`-1 % 4 == -1`, not `3`).
+		{
+			ProvedSource bad = Prove(R"rhn(
+i32 bad_rem(i32 x)
+requires x >= 0 && x <= 10 && x % 4 == 0
+{
+    i32 y = x - 1;
+    i32 r = y % 4;
+    assert r == 3;
+    return r;
+}
+)rhn");
+			EXPECT_FALSE(bad.proof.complete);
+		}
+
+		// BUG-03a & BUG-03b: FreezeMutatedLoads must freeze transitive value uses and slice lengths
+		// evaluated before an `out` mutation in the same expression.
+		{
+			ProvedSource bad_scalar = Prove(R"rhn(
+u8 set_zero(out u8 x) ensures x == 0 ensures result == 0 { x = 0; return 0; }
+i32 f() {
+    u8 x = 100;
+    u8 r = (x + 1) + set_zero(x);
+    assert r == 1;
+    return i32(r);
+}
+)rhn");
+			EXPECT_FALSE(bad_scalar.proof.complete);
+
+			ProvedSource bad_len = Prove(R"rhn(
+usize shrink(out u8[] s) ensures s.len == 0 ensures result == 0 {
+    s = s[0..0];
+    return 0;
+}
+i32 f() {
+    u8[10] buf = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    u8[] s = buf;
+    usize r = s.len + shrink(s);
+    assert r == 0;
+    return i32(r);
+}
+)rhn");
+			EXPECT_FALSE(bad_len.proof.complete);
+		}
+
+		// BUG-04: float128 precision above 2^53 must not falsely collapse `d - b` to 0 via double.
+		{
+			ProvedSource bad_q = Prove(R"rhn(
+i32 f() {
+    float128 a = 67108864.0float128 * 67108864.0float128;
+    float128 b = a + a;
+    float128 c = b + 1.0float128;
+    float128 d = c + 1.0float128;
+    u8 idx = u8(trunc(d - b));
+    assert idx == 0;
+    return i32(idx);
+}
+)rhn");
+			EXPECT_FALSE(bad_q.proof.complete);
+		}
+
+		// BUG-05a/b/c: Local arrays escaping through a returned slice, struct literal, or union
+		// literal must alias conservatively and invalidate element facts upon write.
+		{
+			ProvedSource bad_ret = Prove(R"rhn(
+u8[] id(u8[] s) requires s.len > 0 modifies; ensures result.len == s.len { return s; }
+i32 f() {
+    u8[4] a = { 0, 0, 0, 0 };
+    u8[] b = id(a);
+    b[0] = 250;
+    assert a[0] == 0;
+    return i32(a[0]);
+}
+)rhn");
+			EXPECT_FALSE(bad_ret.proof.complete);
+
+			ProvedSource bad_struct = Prove(R"rhn(
+struct Wrap { u8[] buf; }
+i32 f() {
+    u8[1] a = { 0 };
+    Wrap w = { .buf = a };
+    w.buf[0] = 250;
+    assert a[0] == 0;
+    return i32(a[0]);
+}
+)rhn");
+			EXPECT_FALSE(bad_struct.proof.complete);
+
+			ProvedSource bad_union = Prove(R"rhn(
+union U { u8[] s; void none; }
+i32 f() {
+    u8[1] a = { 0 };
+    U u = U.s(a);
+    match (u) {
+        U.s(v) => { if (v.len > 0) { v[0] = 250; } }
+        U.none => {}
+    }
+    assert a[0] == 0;
+    return i32(a[0]);
+}
+)rhn");
+			EXPECT_FALSE(bad_union.proof.complete);
+		}
+
+		// BUG-06b: Element write invalidates cached `spec` calls that read the mutated slice.
+		{
+			ProvedSource bad_spec = Prove(R"rhn(
+spec u8 first_elem(const u8[] a) requires a.len > 0 { return a[0]; }
+u8 stale_spec(u8[] a)
+requires a.len == 1
+requires first_elem(a) == 0
+{
+    a[0] = 99;
+    assert first_elem(a) == 0;
+    return a[0];
+}
+)rhn");
+			EXPECT_FALSE(bad_spec.proof.complete);
+		}
+
+		// BUG-07: Builtin `out` write via `*p` inside `unsafe` invalidates address-taken local.
+		{
+			ProvedSource bad_deref = Prove(R"rhn(
+i32 f() {
+    u32 x = 0;
+    unsafe {
+        u32* p = &x;
+        _ = mul_wide_u32(1000000, 1000000, *p);
+    }
+    assert x == 0;
+    return i32(x);
+}
+)rhn");
+			EXPECT_FALSE(bad_deref.proof.complete);
+		}
+
+		// BUG-08: Nested array index inside `forall` body invalidates when inner index array changes.
+		{
+			ProvedSource bad_nested = Prove(R"rhn(
+u8 stale_nested_forall(noalias u8[] a, noalias u8[] c)
+requires a.len == 4 && c.len == 4
+requires forall (usize i in 0..4) c[usize(a[i] & 3u8)] < 10
+{
+    a[0] = 3;
+    assert forall (usize i in 0..4) c[usize(a[i] & 3u8)] < 10;
+    return 0;
+}
+)rhn");
+			EXPECT_FALSE(bad_nested.proof.complete);
+		}
+	}
 }  // namespace

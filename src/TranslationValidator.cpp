@@ -269,6 +269,8 @@ namespace Rhenium
 			std::string              target_true;
 			std::string              target_false;
 			std::string              callee;
+			std::string              call_ret_ext_attr;
+			std::vector<std::string> call_arg_ext_attrs;
 			bool                     has_nobuiltin = false;
 			std::string              raw_line;
 		};
@@ -304,10 +306,12 @@ namespace Rhenium
 
 		struct IRDecl
 		{
-			std::string name;
-			bool        has_nobuiltin = false;
-			bool        has_allockind = false;
-			std::string raw_line;
+			std::string              name;
+			bool                     has_nobuiltin = false;
+			bool                     has_allockind = false;
+			std::string              ret_ext_attr;
+			std::vector<std::string> param_ext_attrs;
+			std::string              raw_line;
 		};
 
 		struct IRModule
@@ -1050,6 +1054,11 @@ namespace Rhenium
 						while (pp < pre.size())
 						{
 							std::string t = ReadToken(pre, pp);
+							if (t == "zeroext" || t == "signext")
+							{
+								inst.call_ret_ext_attr = t;
+								continue;
+							}
 							if (t.empty() || IsReturnOrParamAttr(t) || t == "fast" || t == "nnan"
 							    || t == "ninf" || t == "nsz" || t == "arcp" || t == "contract"
 							    || t == "afn" || t == "reassoc")
@@ -1065,16 +1074,20 @@ namespace Rhenium
 								Trim(rhs.substr(lparen + 1, rparen - lparen - 2));
 							for (const std::string& arg_str: SplitTopLevel(args_sv, ','))
 							{
-								std::size_t ap = 0;
+								std::size_t  ap  = 0;
 								const IRType aty = ParseType(ReadToken(arg_str, ap));
 								std::string  val;
+								std::string  aext;
 								while (ap < arg_str.size())
 								{
 									std::string t = ReadToken(arg_str, ap);
-									if (!t.empty() && !IsReturnOrParamAttr(t))
+									if (t == "zeroext" || t == "signext")
+										aext = t;
+									else if (!t.empty() && !IsReturnOrParamAttr(t))
 										val = std::move(t);
 								}
 								inst.operands.push_back(ParseOperand(val, aty));
+								inst.call_arg_ext_attrs.push_back(std::move(aext));
 							}
 						}
 					}
@@ -1124,6 +1137,37 @@ namespace Rhenium
 						decl.raw_line      = line;
 						decl.has_nobuiltin = LineHasAttrToken(line, "nobuiltin", mod.attr_groups);
 						decl.has_allockind = LineHasAttrToken(line, "allockind", mod.attr_groups);
+						{
+							const std::string_view pre =
+								Trim(std::string_view(line).substr(0, at_pos));
+							std::size_t pp = 0;
+							while (pp < pre.size())
+							{
+								std::string tok = ReadToken(pre, pp);
+								if (tok == "zeroext" || tok == "signext")
+									decl.ret_ext_attr = std::move(tok);
+							}
+							const std::size_t rparen = SkipBalanced(line, lparen);
+							if (rparen > lparen + 1)
+							{
+								const std::string_view psv =
+									Trim(std::string_view(line).substr(lparen + 1, rparen - lparen - 2));
+								for (const std::string& ps: SplitTopLevel(psv, ','))
+								{
+									if (ps == "...")
+										continue;
+									std::size_t ppos = 0;
+									std::string ext;
+									while (ppos < ps.size())
+									{
+										std::string tok = ReadToken(ps, ppos);
+										if (tok == "zeroext" || tok == "signext")
+											ext = std::move(tok);
+									}
+									decl.param_ext_attrs.push_back(std::move(ext));
+								}
+							}
+						}
 						mod.decls[decl.name] = std::move(decl);
 					}
 				}
@@ -1266,6 +1310,17 @@ namespace Rhenium
 						signature_compatible = false;
 						break;
 					}
+			}
+			if (!src.is_internal && tgt.is_internal)
+			{
+				failure_detail = "exported function `" + src.name
+				               + "` was demoted to internal linkage by optimization";
+				AddCodegenError(
+					res,
+					"LLVM translation validation failed for `" + src.name + "`",
+					failure_detail
+				);
+				return false;
 			}
 			if (!src.is_internal && !signature_compatible)
 			{
@@ -1727,8 +1782,11 @@ namespace Rhenium
 					case IROperand::Kind::BoolConst:
 						return ConcreteVal{op.bool_val ? 1u : 0u, 1, false, true};
 					case IROperand::Kind::Poison:
-					case IROperand::Kind::Undef:
 						return ConcreteVal{0, w, true, true};
+					case IROperand::Kind::Undef:
+						// `undef` is nondeterministic, not poison; decline concrete execution
+						// rather than falsely treating a defined `select undef, 1, 1` as poison.
+						return ConcreteVal{0, w, false, false};
 					case IROperand::Kind::Null:
 						return ConcreteVal{0, w, false, true};
 					default: return ConcreteVal{0, w, false, false};
@@ -2575,8 +2633,11 @@ namespace Rhenium
 							op.bool_val ? 1 : 0,
 						};
 					case IROperand::Kind::Poison:
-					case IROperand::Kind::Undef:
 						return SymVal{sb.q.IntConst(0), b_false, b_false, w, false, 0};
+					case IROperand::Kind::Undef:
+						// `undef` is nondeterministic, not poison; decline SMT proof rather
+						// than making the source-defined antecedent vacuously false.
+						return std::nullopt;
 					case IROperand::Kind::Null:
 						return SymVal{sb.q.IntConst(0), b_true, b_false, w, true, 0};
 					default: return std::nullopt;
@@ -2616,9 +2677,20 @@ namespace Rhenium
 						for (std::size_t ei = 1; ei < edges.size(); ++ei)
 						{
 							const SymVal& ev = edges[ei].mem.at(aname);
-							const bool    signed_slot = (aw > 1);
-							merged.val = sb.IntIte(aw, signed_slot, edges[ei].cond, ev.val, merged.val);
-							merged.def = sb.BoolIte(edges[ei].cond, ev.def, merged.def);
+							if (aw == 1)
+							{
+								const SmtExprId be =
+									sb.BoolIte(edges[ei].cond, sb.AsBool(ev), sb.AsBool(merged));
+								merged.bool_expr = be;
+								merged.val       = kInvalidSmtExpr;
+							}
+							else
+							{
+								merged.val =
+									sb.IntIte(aw, true, edges[ei].cond, sb.AsInt(ev), sb.AsInt(merged));
+								merged.bool_expr = kInvalidSmtExpr;
+							}
+							merged.def      = sb.BoolIte(edges[ei].cond, ev.def, merged.def);
 							merged.is_const = false;
 						}
 						mem[aname] = merged;
@@ -2656,8 +2728,24 @@ namespace Rhenium
 						}
 						else
 						{
-							merged.val =
-								sb.IntIte(w, w > 1, e.cond, inc_val->val, merged.val);
+							if (w == 1)
+							{
+								const SmtExprId be =
+									sb.BoolIte(e.cond, sb.AsBool(*inc_val), sb.AsBool(merged));
+								merged.bool_expr = be;
+								merged.val       = kInvalidSmtExpr;
+							}
+							else
+							{
+								merged.val = sb.IntIte(
+									w,
+									true,
+									e.cond,
+									sb.AsInt(*inc_val),
+									sb.AsInt(merged)
+								);
+								merged.bool_expr = kInvalidSmtExpr;
+							}
 							merged.def      = sb.BoolIte(e.cond, inc_val->def, merged.def);
 							merged.is_const = false;
 						}
@@ -2815,12 +2903,16 @@ namespace Rhenium
 									return {};
 								const SmtExprId ba  = sb.AsBool(*a);
 								const SmtExprId bb  = sb.AsBool(*b);
-								const SmtExprId def = sb.And(a->def, b->def);
+								SmtExprId       def = sb.And(a->def, b->def);
 								SmtExprId       be  = b_false;
 								if (inst.kind == IRInstKind::And)
 									be = sb.And(ba, bb);
 								else if (inst.kind == IRInstKind::Or)
+								{
+									if (inst.disjoint)
+										def = sb.And(def, sb.Not(sb.And(ba, bb)));
 									be = sb.Or(ba, bb);
+								}
 								else
 									be = sb.Or(sb.And(ba, sb.Not(bb)), sb.And(sb.Not(ba), bb));
 								regs[inst.result] =
@@ -3013,11 +3105,20 @@ namespace Rhenium
 								else
 								{
 									SmtExprId def = a->def;
-									if (inst.nneg && sw > 1)
-										def = sb.And(
-											def,
-											sb.q.Binary(SmtExprKind::Ge, sb.AsInt(*a), sb.q.IntConst(0))
-										);
+									if (inst.nneg)
+									{
+										if (sw == 1)
+											def = sb.And(def, sb.Not(sb.AsBool(*a)));
+										else
+											def = sb.And(
+												def,
+												sb.q.Binary(
+													SmtExprKind::Ge,
+													sb.AsInt(*a),
+													sb.q.IntConst(0)
+												)
+											);
+									}
 									SmtExprId val = sw == 1
 									                  ? sb.IntIte(
 															w,
@@ -3715,6 +3816,27 @@ namespace Rhenium
 					res,
 					"LLVM translation validation failed for `@calloc` declaration",
 					"optimizer added `allockind` while stripping `nobuiltin` from fallible `@calloc`"
+				);
+			}
+		}
+
+		// Module-wide check 1b: surviving external declarations & calls must preserve
+		// `zeroext`/`signext` ABI attributes.
+		for (const auto& [dname, sdecl]: src_mod.decls)
+		{
+			if (dname.rfind("@llvm.", 0) == 0)
+				continue;
+			const auto tit = tgt_mod.decls.find(dname);
+			if (tit == tgt_mod.decls.end())
+				continue;
+			const IRDecl& tdecl = tit->second;
+			if (sdecl.ret_ext_attr != tdecl.ret_ext_attr
+			    || sdecl.param_ext_attrs != tdecl.param_ext_attrs)
+			{
+				AddCodegenError(
+					res,
+					"LLVM translation validation failed for external declaration `" + dname + "`",
+					"external declaration ABI extension attributes changed across optimization"
 				);
 			}
 		}

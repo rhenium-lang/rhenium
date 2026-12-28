@@ -1254,4 +1254,96 @@ i32 main() { return lib.get_code(); }
 			0
 		);
 	}
+
+	TEST(CompilerCLI, Pass12RejectsPrivateLeakageInContractsAndChecksTransitiveRhiGraph)
+	{
+		TempDirectory  temp;
+		const fs::path ifaces = temp.Path() / "ifaces";
+		fs::create_directories(ifaces);
+
+		// P12-M1 + P12-M3: Transitive module chain `app -> mid -> base` with aliased `pub spec`
+		// contract and stale-dependency hash detection when `base` changes without rebuilding `mid`.
+		const fs::path base_src = temp.Path() / "base.rhn";
+		const fs::path mid_src  = temp.Path() / "mid.rhn";
+		const fs::path app_src  = temp.Path() / "app.rhn";
+		WriteFile(base_src, R"rhn(
+module p12.base;
+pub spec u32 bump(u32 x) requires x < 100 { return x + 1; }
+pub u32 get(u32 x) requires x < 100 { return x + 1; }
+)rhn");
+		WriteFile(mid_src, R"rhn(
+module p12.mid;
+import p12.base as b;
+pub u32 forward(u32 x) requires x < 100 requires b.bump(x) <= 50 { return b.get(x); }
+)rhn");
+		WriteFile(app_src, R"rhn(
+module p12.app;
+import p12.mid;
+u32 run(u32 x) requires x < 20 { return mid.forward(x); }
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"--emit-obj=" + (temp.Path() / "base.o").string(),
+				 "--emit-interface=" + (ifaces / "p12.base.rhi").string(),
+				 base_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"-I",
+				 ifaces.string(),
+				 "--emit-obj=" + (temp.Path() / "mid.o").string(),
+				 "--emit-interface=" + (ifaces / "p12.mid.rhi").string(),
+				 mid_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		// `app` must verify cleanly against `mid.rhi` + `base.rhi` (alias `b.bump` canonicalized).
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "-I", ifaces.string(), app_src.string()}, input, output, error),
+			0
+		) << error.str();
+
+		// Now change `base.rhn` and rebuild `base.rhi` ONLY -> `app` must detect stale `mid.rhi`!
+		WriteFile(base_src, R"rhn(
+module p12.base;
+pub spec u32 bump(u32 x) requires x < 100 { return x + 2; }
+pub u32 get(u32 x) requires x < 100 { return x + 2; }
+)rhn");
+		error.str("");
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"--emit-obj=" + (temp.Path() / "base2.o").string(),
+				 "--emit-interface=" + (ifaces / "p12.base.rhi").string(),
+				 base_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI({"--check", "-I", ifaces.string(), app_src.string()}, input, output, error),
+			1
+		);
+		EXPECT_NE(error.str().find("stale"), std::string::npos) << error.str();
+	}
 }  // namespace

@@ -2857,4 +2857,197 @@ spec u32 b(u32 x) { return a(x); }
 			EXPECT_TRUE(HasErrors(bad_spec_cycle.model.diagnostics));
 		}
 	}
+
+	TEST(RheniumTypeChecker, Pass12SemanticsLifetimesLinearDisjointnessFramesAndFloatDiscard)
+	{
+		// BUG-06a: `old(spec_call(slice))` is rejected because `old(...)` cannot snapshot slice contents.
+		{
+			Checked bad = TypeCheck(R"rhn(
+spec u8 first_elem(const u8[] a) requires a.len > 0 { return a[0]; }
+void corrupt(u8[] a) requires a.len > 0 ensures first_elem(a) == old(first_elem(a)) {
+    a[0] = 99;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad.model.diagnostics));
+		}
+
+		// BUG-09, BUG-10a, BUG-10b: Aliasing UAF across `goto` back-edge, stack escape via struct
+		// holding `u8[][]`, and `modifies` frame bypass via struct-wrapped slice-of-slices.
+		{
+			Checked bad_goto_uaf = TypeCheck(R"rhn(
+u8 goto_alias_uaf(u8[] init, usize n) requires init.len > 0 && n > 0 {
+    u8[][1] box = { init };
+    bool done = false;
+again:
+    if (done) {
+        u8[] s = box[0];
+        if (s.len > 0) { return s[0]; }
+        return 0;
+    }
+    u8[][] alias = box;
+    u8[n] arr else { return 0; };
+    arr[0] = 77;
+    alias[0] = arr;
+    done = true;
+    goto again;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_goto_uaf.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_goto_uaf.model.diagnostics));
+
+			Checked bad_slotbox_escape = TypeCheck(R"rhn(
+struct SlotBox { u8[][] slots; }
+void stash(SlotBox b, u8[] s) requires b.slots.len > 0 { b.slots[0] = s; }
+void escape_local(u8[][] outer) requires outer.len > 0 {
+    SlotBox box = { .slots = outer };
+    u8[4] local = { 1, 2, 3, 4 };
+    stash(box, local);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_slotbox_escape.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_slotbox_escape.model.diagnostics));
+
+			Checked bad_slotbox_modifies = TypeCheck(R"rhn(
+struct SlotBox { u8[][] slots; }
+void stash(SlotBox b, u8[] s) requires b.slots.len > 0 modifies b { b.slots[0] = s; }
+void caller(u8[] a, u8[] b) requires a.len > 0 && b.len > 0 modifies a {
+    u8[][1] arr = { a };
+    SlotBox box = { .slots = arr };
+    stash(box, b);
+    u8[] v = arr[0];
+    if (v.len > 0) { v[0] = 99; }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_slotbox_modifies.parsed.diagnostics));
+			EXPECT_TRUE(HasErrors(bad_slotbox_modifies.model.diagnostics));
+		}
+
+		// BUG-11a/b/c: Linear `consume` handles cannot be double-consumed or leaked across `goto`.
+		{
+			Checked bad_back = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+void double_consume(consume Handle h) {
+    u32 i = 0;
+again:
+    close_h(h);
+    if (i == 0) { i = 1; goto again; }
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_back.model.diagnostics));
+
+			Checked bad_leak = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+void leak_linear(bool c, consume Handle h) {
+    if (c) { goto done; }
+    close_h(h);
+done:
+    return;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_leak.model.diagnostics));
+
+			Checked bad_fwd = TypeCheck(R"rhn(
+consume struct Handle { u32 fd; }
+void close_h(consume Handle h) {}
+void double_fwd(bool c, consume Handle h) {
+    if (c) { close_h(h); goto second; }
+second:
+    close_h(h);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_fwd.model.diagnostics));
+		}
+
+		// BUG-12a/b/c/d: `noalias` disjointness enforced across struct wrappers, `out` structs,
+		// slice-of-slices, and loop rebinding.
+		{
+			Checked bad_wrap = TypeCheck(R"rhn(
+struct Wrap { u8[] buf; }
+void callee(Wrap a, noalias u8[] b) requires a.buf.len >= 1 && b.len >= 1 { a.buf[0] = 1; b[0] = 2; }
+void caller(Wrap x, u8[] y) requires x.buf.len >= 1 && y.len >= 1 { callee(x, y); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_wrap.model.diagnostics));
+
+			Checked bad_out_wrap = TypeCheck(R"rhn(
+struct Wrap { u8[] buf; }
+void callee(out Wrap a, noalias u8[] b) requires a.buf.len >= 1 && b.len >= 1 { a.buf[0] = 1; b[0] = 2; }
+void caller(u8[] arr) requires arr.len >= 1 { Wrap w = { .buf = arr }; callee(w, arr); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_out_wrap.model.diagnostics));
+
+			Checked bad_nested_slice = TypeCheck(R"rhn(
+void callee(u8[][] a, noalias u8[] b) requires a.len >= 1 && b.len >= 1 { b[0] = 2; }
+void caller(u8[] arr) requires arr.len >= 1 { u8[][1] box = { arr }; callee(box, arr); }
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_nested_slice.model.diagnostics));
+
+			Checked bad_loop_wrap = TypeCheck(R"rhn(
+struct Wrap { u8[] buf; }
+void callee(Wrap a, noalias u8[] b) requires a.buf.len >= 1 && b.len >= 1 { a.buf[0] = 1; b[0] = 2; }
+void caller(noalias u8[] a, noalias u8[] b) requires a.len >= 1 && b.len >= 1 {
+    Wrap w = { .buf = a };
+    for (u32 i = 0; i < 2; i++) {
+        callee(w, b);
+        w.buf = b;
+    }
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_loop_wrap.model.diagnostics));
+		}
+
+		// BUG-13a/b/c: `defer` and overlapping `goto` cycles cannot bypass `modifies` / `reads`.
+		{
+			Checked bad_defer_mod = TypeCheck(R"rhn(
+void f(u8[] a, u8[] b) requires a.len >= 1 && b.len >= 1 modifies a {
+    u8[] v = a;
+    defer { v[0] = 42; }
+    v = b;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_defer_mod.model.diagnostics));
+
+			Checked bad_defer_read = TypeCheck(R"rhn(
+u8 f(u8[] a, u8[] b) requires a.len >= 1 && b.len >= 1 reads a {
+    u8[] v = a;
+    u8 r = 0;
+    defer { r = v[0]; }
+    v = b;
+    return r;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_defer_read.model.diagnostics));
+
+			Checked bad_goto_mod = TypeCheck(R"rhn(
+void f(u8[] a, u8[] b) requires a.len >= 1 && b.len >= 1 modifies a {
+    u8[] v = a;
+    u32 step = 0;
+L1:
+    v[0] = 1;
+    if (step == 0) { step = 1; goto L3; }
+    return;
+L2:
+    goto L1;
+L3:
+    v = b;
+    goto L2;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_goto_mod.model.diagnostics));
+		}
+
+		// BUG-14: Discarding untyped floating-point expressions (`_ = 1.0 + 2.0; _ = -1.0;`) works cleanly.
+		{
+			Checked ok_discard = TypeCheck(R"rhn(
+void f() {
+    _ = 1.0 + 2.0;
+    _ = -1.0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_discard.parsed.diagnostics));
+			EXPECT_FALSE(HasErrors(ok_discard.model.diagnostics));
+		}
+	}
 }  // namespace

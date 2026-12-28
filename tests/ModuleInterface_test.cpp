@@ -566,4 +566,63 @@ pub u32 f(u32 x) requires x < k_secret { return x; }
 			EXPECT_TRUE(HasErrors(sem.diagnostics));
 		}
 	}
+
+	TEST(RheniumModuleInterface, Pass12CanonicalizesSpecCallAliasesAndChecksPublicVisibility)
+	{
+		// P12-M1: Qualified `spec` call targets inside `pub` contracts and `pub spec` bodies
+		// canonicalize their local import alias (`b.f(...)` -> `demo.base.f(...)`) on emit.
+		{
+			const std::string src = R"rhn(
+module demo.mid;
+import demo.base as b;
+pub spec u32 wrap(u32 x) { return b.inc(x); }
+pub u32 api(u32 x) requires b.inc(x) < 100 { return x; }
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module);
+			ASSERT_TRUE(emitted.error.empty()) << emitted.error;
+			std::string err;
+			auto        loaded =
+				DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+			ASSERT_TRUE(loaded.has_value()) << err;
+			ASSERT_EQ(loaded->module->declarations.size(), 2u);
+			// Verify `api`'s requires clause has canonical `demo.base.inc`, not alias `b.inc`.
+			const FunctionDecl& api = *loaded->module->declarations[1]->function;
+			ASSERT_EQ(api.contracts.size(), 1u);
+			const Expr* lhs = api.contracts[0]->first.get();
+			ASSERT_NE(lhs, nullptr);
+			ASSERT_EQ(lhs->kind, Expr::Kind::Call);
+			ASSERT_NE(lhs->first, nullptr);
+			ASSERT_EQ(lhs->first->kind, Expr::Kind::Member);
+			EXPECT_EQ(lhs->first->text, "inc");
+			ASSERT_NE(lhs->first->first, nullptr);
+			ASSERT_EQ(lhs->first->first->kind, Expr::Kind::Member);
+			EXPECT_EQ(lhs->first->first->text, "base");
+			ASSERT_NE(lhs->first->first->first, nullptr);
+			EXPECT_EQ(lhs->first->first->first->text, "demo");
+		}
+
+		// P12-M2: Private `spec` functions or private globals referenced in `pub` contracts /
+		// `pub` struct invariants are rejected by TypeChecker.
+		{
+			const std::string bad_spec = R"rhn(
+module demo.vis;
+spec u32 secret_bound(u32 x) { return x + 1; }
+pub u32 f(u32 x) requires secret_bound(x) < 10 { return x; }
+)rhn";
+			ParseResult p1 = Parser(bad_spec).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			EXPECT_TRUE(HasErrors(TypeChecker().Check(*p1.module).diagnostics));
+
+			const std::string bad_inv = R"rhn(
+module demo.vis2;
+const u32 k_priv = 8;
+pub struct Box { u32 x; invariant x < k_priv; }
+)rhn";
+			ParseResult p2 = Parser(bad_inv).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_TRUE(HasErrors(TypeChecker().Check(*p2.module).diagnostics));
+		}
+	}
 }  // namespace

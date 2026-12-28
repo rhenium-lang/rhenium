@@ -29,10 +29,12 @@ namespace Rhenium
 			BinaryWriter() = default;
 			BinaryWriter(
 				const std::unordered_map<std::string, std::string>* alias_to_canonical,
-				const std::unordered_map<std::string, bool>*        cfg_flags
+				const std::unordered_map<std::string, bool>*        cfg_flags,
+				bool                                                has_user_cfg_fn = false
 			)
 				: m_alias_to_canonical(alias_to_canonical)
 				, m_cfg_flags(cfg_flags)
+				, m_has_user_cfg_fn(has_user_cfg_fn)
 			{}
 
 			bool               Ok() const { return m_ok; }
@@ -199,8 +201,7 @@ namespace Rhenium
 				if (expr.kind == Expr::Kind::Call && expr.first
 				    && expr.first->kind == Expr::Kind::Name && expr.first->text == "cfg"
 				    && expr.arguments.size() == 1 && expr.arguments[0]
-				    && expr.arguments[0]->kind == Expr::Kind::String
-				    && m_shadowed.count("cfg") == 0)
+				    && expr.arguments[0]->kind == Expr::Kind::String && !m_has_user_cfg_fn)
 				{
 					const DecodedByteLiteral decoded = DecodeByteLiteral(expr.arguments[0]->text);
 					if (decoded.valid)
@@ -394,6 +395,7 @@ namespace Rhenium
 			std::vector<std::uint8_t>                           m_buf;
 			const std::unordered_map<std::string, std::string>* m_alias_to_canonical = nullptr;
 			const std::unordered_map<std::string, bool>*        m_cfg_flags          = nullptr;
+			bool                                                m_has_user_cfg_fn    = false;
 			std::unordered_map<std::string, std::size_t>        m_shadowed;
 			bool                                                m_ok = true;
 			std::string                                         m_error;
@@ -709,7 +711,12 @@ namespace Rhenium
 			if (!imp.alias.empty() && !imp.module_name.empty())
 				alias_to_canonical[imp.alias] = imp.module_name;
 		}
-		BinaryWriter payload(&alias_to_canonical, &cfg_flags);
+		bool has_user_cfg_fn = false;
+		for (const auto& decl: module.declarations)
+			if (decl && decl->kind == Decl::Kind::Function && decl->function
+			    && decl->function->name == "cfg")
+				has_user_cfg_fn = true;
+		BinaryWriter payload(&alias_to_canonical, &cfg_flags, has_user_cfg_fn);
 		payload.String(module.name);
 		payload.String(metadata.target_triple);
 		payload.CheckCount(metadata.link_libraries.size(), "link library");

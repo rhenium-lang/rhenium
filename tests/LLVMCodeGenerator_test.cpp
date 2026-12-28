@@ -1188,4 +1188,50 @@ export c u32 route(u32 n) {
 				<< gen.llvm_ir;
 		}
 	}
+
+	TEST(RheniumLLVMCodeGenerator, Pass12AArch64NarrowIntegerAbiAndCodegenHardening)
+	{
+		// A15: Exported and imported narrow signed/unsigned scalars carry `signext`/`zeroext`
+		// ABI attributes on AArch64 (and x86_64) matching Clang's AAPCS64 calling convention.
+		const std::string src = R"rhn(
+extern unsafe i8 ext_neg(i8 x);
+export c i8 widen_signed(i8 x) { return x; }
+export c u8 widen_unsigned(u8 x) { return x; }
+export c i16 call_ext(i8 x) {
+    i16 r = 0;
+    unsafe { r = i16(ext_neg(x)); }
+    return r;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		// A15: On AArch64 Linux (AAPCS64), Clang does NOT attach `signext`/`zeroext` to narrow
+		// integer args/returns (so callees widen explicitly with `sxtb`/`uxtb`); on x86_64 SysV
+		// (and Apple ARM64), `signext`/`zeroext` IS emitted.
+		LLVMCodegenOptions arm64;
+		arm64.target_triple = "aarch64-unknown-linux-gnu";
+		arm64.optimize      = true;
+		LLVMCodegenResult gen = LLVMCodeGenerator().Generate(*parsed.module, sem, arm64);
+		ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+		EXPECT_EQ(gen.llvm_ir.find("signext"), std::string::npos) << gen.llvm_ir;
+		EXPECT_EQ(gen.llvm_ir.find("zeroext"), std::string::npos) << gen.llvm_ir;
+		EXPECT_NE(gen.llvm_ir.find("declare i8 @ext_neg(i8)"), std::string::npos) << gen.llvm_ir;
+
+		LLVMCodegenOptions x64;
+		x64.target_triple = "x86_64-unknown-linux-gnu";
+		x64.optimize      = true;
+		LLVMCodegenResult gen_x64 = LLVMCodeGenerator().Generate(*parsed.module, sem, x64);
+		ASSERT_FALSE(HasErrors(gen_x64.diagnostics)) << gen_x64.diagnostics.front().detail;
+		EXPECT_NE(gen_x64.llvm_ir.find("define signext i8 @widen_signed("), std::string::npos)
+			<< gen_x64.llvm_ir;
+		EXPECT_NE(gen_x64.llvm_ir.find("define zeroext i8 @widen_unsigned("), std::string::npos)
+			<< gen_x64.llvm_ir;
+		EXPECT_NE(gen_x64.llvm_ir.find("declare signext i8 @ext_neg(i8 signext)"), std::string::npos)
+			<< gen_x64.llvm_ir;
+	}
 }  // namespace

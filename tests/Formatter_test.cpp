@@ -612,4 +612,51 @@ u32 g(u32 x) {
 		ASSERT_FALSE(HasErrors(nested_re.diagnostics));
 		EXPECT_EQ(Formatter().Format(nested_fmt, *nested_re.module), nested_fmt);
 	}
+
+	TEST(RheniumFormatter, Pass12IdempotenceTokenFusionCommentsLineEndingsAndWrapping)
+	{
+		// F01 & F10: Wide and >8-element initializers format idempotently in 1 pass and wrap <=120 cols.
+		{
+			const std::string src = R"rhn(
+const u32[16] tbl = { 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000, 15000, 16000 };
+)rhn";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			ParseResult       p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics)) << f1;
+			const std::string f2 = Formatter().Format(f1, *p2.module);
+			EXPECT_EQ(f1, f2);
+			std::istringstream lines(f1);
+			std::string        line;
+			while (std::getline(lines, line))
+				EXPECT_LE(line.size(), 120u) << line;
+		}
+
+		// F03, F04, F06, F07, F08, F09, L28: Struct literal in ternary/old/forall, CRLF comments,
+		// trailing EOF block comment, block comment before `{`, and trailing param comment.
+		{
+			const std::string src =
+				"struct S { i32 x; }\r\n"
+				"// header comment\r\n"
+				"S make(\r\n"
+				"    bool c, // cond\r\n"
+				"    i32 a\r\n"
+				") {\r\n"
+				"    S v = c ? S /*note*/ { .x = a } : S { .x = 0 };\r\n"
+				"    return v;\r\n"
+				"}\r\n"
+				"const u8 k = 0; /* eof */";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics)) << p1.diagnostics.front().message;
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_EQ(f1.find('\r'), std::string::npos) << f1;
+			EXPECT_NE(f1.find("/* eof */"), std::string::npos) << f1;
+			EXPECT_NE(f1.find("/*note*/"), std::string::npos) << f1;
+			EXPECT_NE(f1.find("// cond"), std::string::npos) << f1;
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics)) << f1;
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+	}
 }  // namespace

@@ -212,6 +212,16 @@ namespace Rhenium
 			++m_line;
 			m_column = 1;
 		}
+		else if (value == '\r')
+		{
+			if (Peek() != '\n')
+			{
+				++m_line;
+				m_column = 1;
+			}
+			else
+				++m_column;
+		}
 		else
 		{
 			++m_column;
@@ -275,7 +285,7 @@ namespace Rhenium
 			{
 				Advance();
 				Advance();
-				while (!AtEnd() && Peek() != '\n')
+				while (!AtEnd() && Peek() != '\n' && Peek() != '\r')
 				{
 					Advance();
 				}

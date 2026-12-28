@@ -137,13 +137,20 @@ namespace Rhenium
 			std::uint32_t           number = 1;
 			for (std::size_t index = 0; index < source.size(); ++index)
 			{
-				if (source[index] != '\n')
-					continue;
-				std::size_t end = index;
-				if (end > begin && source[end - 1] == '\r')
-					--end;
-				lines.push_back(SourceLine{begin, end, number++});
-				begin = index + 1;
+				if (source[index] == '\n')
+				{
+					std::size_t end = index;
+					if (end > begin && source[end - 1] == '\r')
+						--end;
+					lines.push_back(SourceLine{begin, end, number++});
+					begin = index + 1;
+				}
+				else if (source[index] == '\r'
+				         && (index + 1 >= source.size() || source[index + 1] != '\n'))
+				{
+					lines.push_back(SourceLine{begin, index, number++});
+					begin = index + 1;
+				}
 			}
 			std::size_t end = source.size();
 			if (end > begin && source[end - 1] == '\r')

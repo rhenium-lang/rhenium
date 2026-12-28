@@ -32,6 +32,14 @@
 	X(clang_visitChildren)                                                                         \
 	X(clang_getCursorKind)                                                                         \
 	X(clang_getCursorSpelling)                                                                     \
+	X(clang_getCursorUSR)                                                                          \
+	X(clang_getCursorDefinition)                                                                   \
+	X(clang_getCanonicalCursor)                                                                    \
+	X(clang_isCursorDefinition)                                                                    \
+	X(clang_Cursor_isNull)                                                                         \
+	X(clang_getCursorLinkage)                                                                      \
+	X(clang_Cursor_getMangling)                                                                    \
+	X(clang_getCursorExtent)                                                                       \
 	X(clang_getCursorType)                                                                         \
 	X(clang_getTypedefDeclUnderlyingType)                                                          \
 	X(clang_getEnumDeclIntegerType)                                                                \
@@ -53,6 +61,8 @@
 	X(clang_isVolatileQualifiedType)                                                               \
 	X(clang_isRestrictQualifiedType)                                                               \
 	X(clang_getPointeeType)                                                                        \
+	X(clang_getArrayElementType)                                                                   \
+	X(clang_getAddressSpace)                                                                       \
 	X(clang_getTypeDeclaration)                                                                    \
 	X(clang_getResultType)                                                                         \
 	X(clang_getNumArgTypes)                                                                        \
@@ -60,12 +70,17 @@
 	X(clang_getFunctionTypeCallingConv)                                                            \
 	X(clang_isFunctionTypeVariadic)                                                                \
 	X(clang_Type_getSizeOf)                                                                        \
+	X(clang_tokenize)                                                                              \
+	X(clang_getTokenSpelling)                                                                      \
+	X(clang_disposeTokens)                                                                         \
 	X(clang_getCString)                                                                            \
 	X(clang_disposeString)                                                                         \
 	X(clang_getNumDiagnostics)                                                                     \
 	X(clang_getDiagnostic)                                                                         \
 	X(clang_disposeDiagnostic)                                                                     \
 	X(clang_getDiagnosticSeverity)                                                                 \
+	X(clang_getDiagnosticLocation)                                                                 \
+	X(clang_getSpellingLocation)                                                                   \
 	X(clang_formatDiagnostic)                                                                      \
 	X(clang_defaultDiagnosticDisplayOptions)
 
@@ -234,6 +249,55 @@ namespace Rhenium
 			if (name.empty())
 				return true;
 			return Lexer::ClassifyIdentifier(name) != TokenKind::Identifier;
+		}
+
+		bool IsRheniumReservedTypeName(std::string_view name)
+		{
+			static constexpr std::string_view kReservedTypes[] = {
+				"void",    "bool",     "u8",       "u16",      "u32",      "u64",
+				"i8",      "i16",      "i32",      "i64",      "usize",    "isize",
+				"float16", "float32",  "float64",  "float128", "c_void",   "c_char",
+				"u8x16",   "u8x32",    "i8x16",    "i8x32",    "u16x8",    "u16x16",
+				"i16x8",   "i16x16",   "u32x4",    "u32x8",    "i32x4",    "i32x8",
+				"u64x2",   "u64x4",    "i64x2",    "i64x4",    "f32x4",    "f32x8",
+				"f64x2",   "f64x4",    "mask8x16", "mask8x32", "mask16x8", "mask16x16",
+				"mask32x4","mask32x8", "mask64x2", "mask64x4",
+			};
+			return std::find(std::begin(kReservedTypes), std::end(kReservedTypes), name)
+			    != std::end(kReservedTypes);
+		}
+
+		bool IsRheniumValidPublicIdentifier(std::string_view name, bool check_reserved_type = true)
+		{
+			if (name.empty())
+				return false;
+			if (name.front() != '_' && std::isalpha(static_cast<unsigned char>(name.front())) == 0)
+				return false;
+			for (char ch: name.substr(1))
+				if (ch != '_' && std::isalnum(static_cast<unsigned char>(ch)) == 0)
+					return false;
+			if (Lexer::ClassifyIdentifier(name) != TokenKind::Identifier)
+				return false;
+			if (check_reserved_type && IsRheniumReservedTypeName(name))
+				return false;
+			return true;
+		}
+
+		std::string CanonicalDeclKey(CXCursor cur)
+		{
+			CXCursor canon = LibClang().clang_getCanonicalCursor(cur);
+			if (!LibClang().clang_Cursor_isNull(canon))
+				cur = canon;
+			return ToStdString(LibClang().clang_getCursorUSR(cur));
+		}
+
+		CXCursor ResolveDefinitionOrCanonical(CXCursor cur)
+		{
+			CXCursor def = LibClang().clang_getCursorDefinition(cur);
+			if (!LibClang().clang_Cursor_isNull(def))
+				return def;
+			CXCursor canon = LibClang().clang_getCanonicalCursor(cur);
+			return !LibClang().clang_Cursor_isNull(canon) ? canon : cur;
 		}
 
 		std::string FormatTypeSyntax(const TypeSyntax& type)
@@ -470,6 +534,8 @@ namespace Rhenium
 					}
 				}
 				SkipWhitespaceAndComments();
+				if (m_has_error)
+					return false;
 				if (!AtEnd())
 				{
 					AddImportError(m_diagnostics, "unexpected trailing content after `c_api` block");
@@ -521,8 +587,14 @@ namespace Rhenium
 						       && !(m_text[m_pos] == '*' && m_text[m_pos + 1] == '/'))
 							++m_pos;
 						if (m_pos + 1 < m_text.size())
+						{
 							m_pos += 2;
-						continue;
+							continue;
+						}
+						AddImportError(m_diagnostics, "unterminated block comment in `c_api` spec");
+						m_has_error = true;
+						m_pos       = m_text.size();
+						return;
 					}
 					break;
 				}
@@ -620,18 +692,18 @@ namespace Rhenium
 			}
 
 			std::string_view         m_text;
-			std::size_t              m_pos = 0;
+			std::size_t              m_pos       = 0;
+			bool                     m_has_error = false;
 			std::vector<Diagnostic>& m_diagnostics;
 		};
 
 		struct CollectedDecls
 		{
-			std::unordered_map<std::string, CXCursor> records;
-			std::unordered_map<std::string, CXCursor> typedefs;
-			std::unordered_map<std::string, CXCursor> enums;
-			std::unordered_map<std::string, CXCursor> functions;
-			std::unordered_set<std::string>           static_inline_functions;
-			std::unordered_set<std::string>           object_macros;
+			std::unordered_map<std::string, CXCursor>              records;
+			std::unordered_map<std::string, CXCursor>              typedefs;
+			std::unordered_map<std::string, CXCursor>              enums;
+			std::unordered_map<std::string, std::vector<CXCursor>> function_decls;
+			std::unordered_set<std::string>                        object_macros;
 		};
 
 		CXChildVisitResult CollectTopLevelVisitor(
@@ -648,7 +720,10 @@ namespace Rhenium
 				return CXChildVisit_Continue;
 			if (kind == CXCursor_StructDecl || kind == CXCursor_UnionDecl)
 			{
-				collected->records[spelling] = cursor;
+				auto it = collected->records.find(spelling);
+				if (it == collected->records.end()
+				    || LibClang().clang_isCursorDefinition(cursor) != 0)
+					collected->records[spelling] = cursor;
 			}
 			else if (kind == CXCursor_TypedefDecl)
 			{
@@ -656,7 +731,10 @@ namespace Rhenium
 			}
 			else if (kind == CXCursor_EnumDecl)
 			{
-				collected->enums[spelling] = cursor;
+				auto it = collected->enums.find(spelling);
+				if (it == collected->enums.end()
+				    || LibClang().clang_isCursorDefinition(cursor) != 0)
+					collected->enums[spelling] = cursor;
 			}
 			else if (kind == CXCursor_MacroDefinition)
 			{
@@ -665,22 +743,7 @@ namespace Rhenium
 			}
 			else if (kind == CXCursor_FunctionDecl)
 			{
-				const bool is_static_or_inline =
-					LibClang().clang_Cursor_getStorageClass(cursor) == CX_SC_Static
-					|| LibClang().clang_Cursor_isFunctionInlined(cursor) != 0;
-				if (is_static_or_inline)
-				{
-					collected->static_inline_functions.insert(spelling);
-				}
-				else
-				{
-					collected->static_inline_functions.erase(spelling);
-					// Prefer a prototype with named arguments over an earlier forward decl if seen.
-					auto it = collected->functions.find(spelling);
-					if (it == collected->functions.end()
-					    || LibClang().clang_Cursor_getNumArguments(cursor) > 0)
-						collected->functions[spelling] = cursor;
-				}
+				collected->function_decls[spelling].push_back(cursor);
 			}
 			return CXChildVisit_Continue;
 		}
@@ -770,10 +833,11 @@ namespace Rhenium
 		std::optional<TypeSyntax> LowerCType(
 			CXType                                             type,
 			bool                                               allow_void,
-			const std::unordered_map<std::string, std::string>& opaque_record_map,
-			const std::unordered_set<std::string>&             imported_enums,
+			const std::unordered_map<std::string, std::string>& record_usr_to_name,
+			const std::unordered_map<std::string, std::string>& enum_usr_to_name,
 			const std::unordered_set<std::string>&             imported_aliases,
-			std::string&                                       error_out
+			std::string&                                       error_out,
+			bool                                               is_param = false
 		)
 		{
 			const CXType canonical = LibClang().clang_getCanonicalType(type);
@@ -790,22 +854,118 @@ namespace Rhenium
 				            "atomic operations in a C shim";
 				return std::nullopt;
 			}
+			if (LibClang().clang_getAddressSpace(type) != 0
+			    || LibClang().clang_getAddressSpace(canonical) != 0)
+			{
+				error_out = "non-default C address-space qualifier is not supported in the narrow "
+				            "ABI subset; wrap accesses in a C shim";
+				return std::nullopt;
+			}
 
-			// Preserve allowlisted typedef names (e.g., `DIR` -> `DIR`, `size_t` -> `u64`).
+			// C parameter adjustment: outermost 1D array parameter adjusts to a pointer to element.
+			if (is_param
+			    && (canonical.kind == CXType_ConstantArray
+			        || canonical.kind == CXType_IncompleteArray
+			        || canonical.kind == CXType_VariableArray))
+			{
+				const CXType raw_elem =
+					(type.kind == CXType_ConstantArray || type.kind == CXType_IncompleteArray
+					 || type.kind == CXType_VariableArray)
+						? LibClang().clang_getArrayElementType(type)
+						: LibClang().clang_getArrayElementType(canonical);
+				const CXType canon_elem = LibClang().clang_getCanonicalType(raw_elem);
+				if (canon_elem.kind == CXType_ConstantArray
+				    || canon_elem.kind == CXType_IncompleteArray
+				    || canon_elem.kind == CXType_VariableArray)
+				{
+					error_out =
+						"multidimensional C array parameter is not in the narrow ABI subset";
+					return std::nullopt;
+				}
+				if (LibClang().clang_isVolatileQualifiedType(raw_elem) != 0
+				    || LibClang().clang_isVolatileQualifiedType(canon_elem) != 0)
+				{
+					error_out = "pointer to `volatile`-qualified C type is not supported in the "
+					            "narrow ABI subset; wrap accesses in a C shim";
+					return std::nullopt;
+				}
+				if (raw_elem.kind == CXType_Atomic || canon_elem.kind == CXType_Atomic)
+				{
+					error_out = "pointer to `_Atomic` C type is not supported in the narrow ABI "
+					            "subset; wrap atomic operations in a C shim";
+					return std::nullopt;
+				}
+				if (LibClang().clang_getAddressSpace(raw_elem) != 0
+				    || LibClang().clang_getAddressSpace(canon_elem) != 0)
+				{
+					error_out = "pointer to non-default C address space is not supported in the "
+					            "narrow ABI subset; wrap accesses in a C shim";
+					return std::nullopt;
+				}
+				const bool is_const = LibClang().clang_isConstQualifiedType(raw_elem) != 0
+				                   || LibClang().clang_isConstQualifiedType(canon_elem) != 0;
+				if (canon_elem.kind == CXType_Record)
+				{
+					const CXCursor    rdecl = LibClang().clang_getTypeDeclaration(canon_elem);
+					const std::string rusr  = CanonicalDeclKey(rdecl);
+					const auto        rit   = record_usr_to_name.find(rusr);
+					if (rit == record_usr_to_name.end())
+					{
+						const std::string rec = ToStdString(LibClang().clang_getCursorSpelling(rdecl));
+						error_out = "pointer references C record `"
+						          + (rec.empty() ? "<anonymous>" : rec)
+						          + "` which is not listed in the `import` allowlist";
+						return std::nullopt;
+					}
+					TypeSyntax ptr;
+					ptr.kind     = TypeSyntax::Kind::Pointer;
+					ptr.is_const = is_const;
+					ptr.element  = std::make_unique<TypeSyntax>(
+                        TypeSyntax::Named(rit->second, SourceSpan{})
+                    );
+					return ptr;
+				}
+				auto inner = LowerCType(
+					raw_elem,
+					false,
+					record_usr_to_name,
+					enum_usr_to_name,
+					imported_aliases,
+					error_out,
+					false
+				);
+				if (!inner)
+					return std::nullopt;
+				TypeSyntax ptr;
+				ptr.kind     = TypeSyntax::Kind::Pointer;
+				ptr.is_const = is_const;
+				ptr.element  = std::make_unique<TypeSyntax>(std::move(*inner));
+				return ptr;
+			}
+
+			// Preserve allowlisted typedef names (keyed by canonical declaration identity
+			// for records and enums so tag/typedef namespace collisions never alias).
 			if (type.kind == CXType_Typedef)
 			{
 				const std::string td_name =
 					ToStdString(LibClang().clang_getCursorSpelling(
 						LibClang().clang_getTypeDeclaration(type)
 					));
-				if (opaque_record_map.count(td_name) != 0)
+				if (canonical.kind == CXType_Record)
 				{
 					error_out = "by-value C struct/union `" + td_name
 					          + "` is not in the narrow ABI subset; pass/return a pointer or wrap "
 					            "in a C shim";
 					return std::nullopt;
 				}
-				if (imported_aliases.count(td_name) != 0 || imported_enums.count(td_name) != 0)
+				if (canonical.kind == CXType_Enum)
+				{
+					const CXCursor    edecl = LibClang().clang_getTypeDeclaration(canonical);
+					const std::string eusr  = CanonicalDeclKey(edecl);
+					if (const auto eit = enum_usr_to_name.find(eusr); eit != enum_usr_to_name.end())
+						return TypeSyntax::Named(eit->second, SourceSpan{});
+				}
+				else if (imported_aliases.count(td_name) != 0)
 					return TypeSyntax::Named(td_name, SourceSpan{});
 			}
 
@@ -822,16 +982,14 @@ namespace Rhenium
 
 			if (canonical.kind == CXType_Enum)
 			{
-				const std::string ename =
-					ToStdString(LibClang().clang_getCursorSpelling(
-						LibClang().clang_getTypeDeclaration(canonical)
-					));
-				if (!ename.empty() && imported_enums.count(ename) != 0)
-					return TypeSyntax::Named(ename, SourceSpan{});
+				const CXCursor    edecl = ResolveDefinitionOrCanonical(
+                    LibClang().clang_getTypeDeclaration(canonical)
+                );
+				const std::string eusr = CanonicalDeclKey(edecl);
+				if (const auto eit = enum_usr_to_name.find(eusr); eit != enum_usr_to_name.end())
+					return TypeSyntax::Named(eit->second, SourceSpan{});
 				// Otherwise decay to exact underlying integer type.
-				const CXType int_ty = LibClang().clang_getEnumDeclIntegerType(
-					LibClang().clang_getTypeDeclaration(canonical)
-				);
+				const CXType int_ty = LibClang().clang_getEnumDeclIntegerType(edecl);
 				if (auto underlying =
 				        ScalarRheniumTypeName(LibClang().clang_getCanonicalType(int_ty), is_signed))
 					return TypeSyntax::Named(*underlying, SourceSpan{});
@@ -853,8 +1011,6 @@ namespace Rhenium
 
 			if (canonical.kind == CXType_Pointer)
 			{
-				// Inspect un-canonicalized pointee first so `DIR*` maps to `DIR*` even when
-				// `typedef struct __dirstream DIR;`!
 				const CXType raw_pointee =
 					type.kind == CXType_Pointer ? LibClang().clang_getPointeeType(type)
 					                            : LibClang().clang_getPointeeType(canonical);
@@ -872,8 +1028,15 @@ namespace Rhenium
 					            "subset; wrap atomic operations in a C shim";
 					return std::nullopt;
 				}
-				const bool   is_const      = LibClang().clang_isConstQualifiedType(raw_pointee) != 0
-				                        || LibClang().clang_isConstQualifiedType(canon_pointee) != 0;
+				if (LibClang().clang_getAddressSpace(raw_pointee) != 0
+				    || LibClang().clang_getAddressSpace(canon_pointee) != 0)
+				{
+					error_out = "pointer to non-default C address space is not supported in the "
+					            "narrow ABI subset; wrap accesses in a C shim";
+					return std::nullopt;
+				}
+				const bool is_const = LibClang().clang_isConstQualifiedType(raw_pointee) != 0
+				                   || LibClang().clang_isConstQualifiedType(canon_pointee) != 0;
 
 				if (canon_pointee.kind == CXType_FunctionProto
 				    || canon_pointee.kind == CXType_FunctionNoProto)
@@ -894,49 +1057,34 @@ namespace Rhenium
 				}
 				if (canon_pointee.kind == CXType_Record)
 				{
-					std::string chosen_name;
-					if (raw_pointee.kind == CXType_Typedef)
-					{
-						const std::string td =
-							ToStdString(LibClang().clang_getCursorSpelling(
-								LibClang().clang_getTypeDeclaration(raw_pointee)
-							));
-						if (const auto it = opaque_record_map.find(td);
-						    it != opaque_record_map.end())
-							chosen_name = it->second;
-					}
-					if (chosen_name.empty())
+					const CXCursor    rdecl = LibClang().clang_getTypeDeclaration(canon_pointee);
+					const std::string rusr  = CanonicalDeclKey(rdecl);
+					const auto        rit   = record_usr_to_name.find(rusr);
+					if (rit == record_usr_to_name.end())
 					{
 						const std::string rec =
-							ToStdString(LibClang().clang_getCursorSpelling(
-								LibClang().clang_getTypeDeclaration(canon_pointee)
-							));
-						if (const auto it = opaque_record_map.find(rec);
-						    it != opaque_record_map.end())
-							chosen_name = it->second;
-						else
-						{
-							error_out = "pointer references C record `"
-							          + (rec.empty() ? "<anonymous>" : rec)
-							          + "` which is not listed in the `import` allowlist";
-							return std::nullopt;
-						}
+							ToStdString(LibClang().clang_getCursorSpelling(rdecl));
+						error_out = "pointer references C record `"
+						          + (rec.empty() ? "<anonymous>" : rec)
+						          + "` which is not listed in the `import` allowlist";
+						return std::nullopt;
 					}
 					TypeSyntax ptr;
 					ptr.kind     = TypeSyntax::Kind::Pointer;
 					ptr.is_const = is_const;
 					ptr.element  = std::make_unique<TypeSyntax>(
-                        TypeSyntax::Named(chosen_name, SourceSpan{})
+                        TypeSyntax::Named(rit->second, SourceSpan{})
                     );
 					return ptr;
 				}
 				auto inner = LowerCType(
 					raw_pointee,
 					false,
-					opaque_record_map,
-					imported_enums,
+					record_usr_to_name,
+					enum_usr_to_name,
 					imported_aliases,
-					error_out
+					error_out,
+					false
 				);
 				if (!inner)
 					return std::nullopt;
@@ -1078,22 +1226,214 @@ namespace Rhenium
 			&collected
 		);
 
+		// Validate module name segments against Rhenium keywords and reserved type names (I14).
+		{
+			std::size_t pos = 0;
+			while (pos <= spec.module_name.size())
+			{
+				const std::size_t      dot = spec.module_name.find('.', pos);
+				const std::size_t      end = dot == std::string::npos ? spec.module_name.size() : dot;
+				const std::string_view seg = std::string_view(spec.module_name).substr(pos, end - pos);
+				if (!IsRheniumValidPublicIdentifier(seg, false))
+				{
+					AddImportError(
+						result.diagnostics,
+						"module name segment `" + std::string(seg)
+							+ "` is not a valid Rhenium identifier",
+						"choose a non-keyword module name in the `c_api` specification"
+					);
+				}
+				if (dot == std::string::npos)
+					break;
+				pos = dot + 1;
+			}
+		}
+
 		// First pass over allowlist: register opaque records, enums, and scalar typedef aliases
-		// so functions in the second pass can reference them cleanly.
+		// keyed by canonical Clang declaration USR so tag/typedef collisions never alias.
 		auto module  = std::make_unique<Module>();
 		module->name = spec.module_name;
 
-		std::unordered_map<std::string, std::string> opaque_record_map;
-		std::unordered_set<std::string>              imported_enums;
+		std::unordered_map<std::string, std::string> record_usr_to_name;
+		std::unordered_map<std::string, std::string> enum_usr_to_name;
 		std::unordered_set<std::string>              imported_aliases;
 		std::vector<std::string>                     function_imports;
 		std::vector<std::string>                     macro_imports;
+		std::vector<std::string>                     macro_shadow_checks;
 		std::unordered_set<std::string>              seen_imports;
+
+		auto emit_enum_decl = [&](const std::string& sym, CXCursor raw_cur)
+		{
+			CXCursor          enum_cur = ResolveDefinitionOrCanonical(raw_cur);
+			const std::string eusr     = CanonicalDeclKey(enum_cur);
+			if (const auto existing = enum_usr_to_name.find(eusr);
+			    existing != enum_usr_to_name.end())
+			{
+				auto a        = std::make_unique<TypeAliasDecl>();
+				a->name       = sym;
+				a->is_pub     = true;
+				a->base_type  = TypeSyntax::Named(existing->second, SourceSpan{});
+				auto d        = std::make_unique<Decl>();
+				d->kind       = Decl::Kind::TypeAlias;
+				d->type_alias = std::move(a);
+				module->declarations.push_back(std::move(d));
+				return;
+			}
+			CXType     int_ty    = LibClang().clang_getEnumDeclIntegerType(enum_cur);
+			bool       is_signed = false;
+			const auto underlying =
+				ScalarRheniumTypeName(LibClang().clang_getCanonicalType(int_ty), is_signed);
+			if (!underlying)
+			{
+				AddImportError(
+					result.diagnostics,
+					"unsupported enum underlying type for `" + sym + "`"
+				);
+				return;
+			}
+			EnumCollector ec;
+			ec.is_unsigned = !is_signed;
+			LibClang().clang_visitChildren(enum_cur, CollectEnumCasesVisitor, &ec);
+			auto e             = std::make_unique<EnumDecl>();
+			e->name            = sym;
+			e->is_pub          = true;
+			e->underlying_type = TypeSyntax::Named(*underlying, SourceSpan{});
+			if (ec.is_unsigned)
+			{
+				for (const auto& [cname, cval]: ec.unsigned_cases)
+				{
+					if (!IsRheniumValidPublicIdentifier(cname, false))
+					{
+						AddImportError(
+							result.diagnostics,
+							"C enum case `" + cname + "` in `" + sym
+								+ "` is a reserved Rhenium keyword",
+							"wrap or rename conflicting C enum cases in a C shim"
+						);
+						return;
+					}
+					EnumCase item;
+					item.name = cname;
+					auto expr = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
+					expr->integer_value         = cval;
+					expr->integer_literal_valid = true;
+					expr->text                  = std::to_string(cval);
+					expr->integer_suffix_offset = static_cast<std::uint32_t>(expr->text.size());
+					item.value                  = std::move(expr);
+					e->cases.push_back(std::move(item));
+				}
+			}
+			else
+			{
+				for (const auto& [cname, cval]: ec.signed_cases)
+				{
+					if (!IsRheniumValidPublicIdentifier(cname, false))
+					{
+						AddImportError(
+							result.diagnostics,
+							"C enum case `" + cname + "` in `" + sym
+								+ "` is a reserved Rhenium keyword",
+							"wrap or rename conflicting C enum cases in a C shim"
+						);
+						return;
+					}
+					EnumCase item;
+					item.name = cname;
+					if (cval < 0)
+					{
+						const std::uint64_t mag =
+							std::uint64_t{0} - static_cast<std::uint64_t>(cval);
+						auto lit = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
+						lit->integer_value         = mag;
+						lit->integer_literal_valid = true;
+						lit->text                  = std::to_string(mag);
+						lit->integer_suffix_offset = static_cast<std::uint32_t>(lit->text.size());
+						auto neg   = std::make_unique<Expr>(Expr::Kind::Unary, SourceSpan{});
+						neg->text  = "-";
+						neg->first = std::move(lit);
+						item.value = std::move(neg);
+					}
+					else
+					{
+						auto expr = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
+						expr->integer_value         = static_cast<std::uint64_t>(cval);
+						expr->integer_literal_valid = true;
+						expr->text                  = std::to_string(cval);
+						expr->integer_suffix_offset = static_cast<std::uint32_t>(expr->text.size());
+						item.value                  = std::move(expr);
+					}
+					e->cases.push_back(std::move(item));
+				}
+			}
+			enum_usr_to_name.emplace(eusr, sym);
+			auto d         = std::make_unique<Decl>();
+			d->kind        = Decl::Kind::Enum;
+			d->enumeration = std::move(e);
+			module->declarations.push_back(std::move(d));
+		};
+
+		auto emit_opaque_record = [&](const std::string& sym, CXCursor rec_cur)
+		{
+			const std::string rusr = CanonicalDeclKey(rec_cur);
+			if (const auto existing = record_usr_to_name.find(rusr);
+			    existing != record_usr_to_name.end())
+			{
+				auto a        = std::make_unique<TypeAliasDecl>();
+				a->name       = sym;
+				a->is_pub     = true;
+				a->base_type  = TypeSyntax::Named(existing->second, SourceSpan{});
+				auto d        = std::make_unique<Decl>();
+				d->kind       = Decl::Kind::TypeAlias;
+				d->type_alias = std::move(a);
+				module->declarations.push_back(std::move(d));
+				return;
+			}
+			record_usr_to_name.emplace(rusr, sym);
+			auto s       = std::make_unique<StructDecl>();
+			s->name      = sym;
+			s->is_pub    = true;
+			s->is_opaque = true;
+			auto d       = std::make_unique<Decl>();
+			d->kind      = Decl::Kind::Struct;
+			d->structure = std::move(s);
+			module->declarations.push_back(std::move(d));
+		};
 
 		for (const std::string& sym: spec.imports)
 		{
 			if (!seen_imports.insert(sym).second)
 				continue;
+
+			const bool has_td  = collected.typedefs.count(sym) != 0;
+			const bool has_rec = collected.records.count(sym) != 0;
+			const bool has_en  = collected.enums.count(sym) != 0;
+			const bool has_fn  = collected.function_decls.count(sym) != 0;
+			const bool has_mac = collected.object_macros.count(sym) != 0;
+
+			if (!IsRheniumValidPublicIdentifier(sym, has_td || has_rec || has_en))
+			{
+				AddImportError(
+					result.diagnostics,
+					"requested C symbol `" + sym + "` is a reserved Rhenium name",
+					"wrap `" + sym + "` under a non-reserved name in a C shim"
+				);
+				continue;
+			}
+
+			if (has_mac && (has_td || has_rec || has_en || has_fn))
+				macro_shadow_checks.push_back(sym);
+
+			// I15: Reject ambiguous allowlist entry naming both a C tag and a C function.
+			if (!has_td && (has_rec || has_en) && has_fn)
+			{
+				AddImportError(
+					result.diagnostics,
+					"ambiguous C allowlist symbol `" + sym
+						+ "` matches both a tag declaration and a function",
+					"disambiguate with a typedef or C wrapper function"
+				);
+				continue;
+			}
 
 			// 1. Typedef (may alias a record like `typedef struct __dirstream DIR;`, an enum, or a scalar).
 			if (const auto td_it = collected.typedefs.find(sym); td_it != collected.typedefs.end())
@@ -1101,103 +1441,45 @@ namespace Rhenium
 				const CXType under =
 					LibClang().clang_getTypedefDeclUnderlyingType(td_it->second);
 				const CXType canon = LibClang().clang_getCanonicalType(under);
+				if (LibClang().clang_isVolatileQualifiedType(under) != 0
+				    || LibClang().clang_isVolatileQualifiedType(canon) != 0)
+				{
+					AddImportError(
+						result.diagnostics,
+						"unsupported `volatile`-qualified C typedef `" + sym
+							+ "` in narrow ABI subset",
+						"wrap hardware/MMIO typedefs in a C shim"
+					);
+					continue;
+				}
+				if (under.kind == CXType_Atomic || canon.kind == CXType_Atomic)
+				{
+					AddImportError(
+						result.diagnostics,
+						"unsupported `_Atomic` C typedef `" + sym + "` in narrow ABI subset"
+					);
+					continue;
+				}
 				if (canon.kind == CXType_Record)
 				{
-					opaque_record_map[sym] = sym;
-					const std::string rec_name = ToStdString(
-						LibClang().clang_getCursorSpelling(LibClang().clang_getTypeDeclaration(canon))
-					);
-					if (!rec_name.empty())
-						opaque_record_map[rec_name] = sym;
-					auto s       = std::make_unique<StructDecl>();
-					s->name      = sym;
-					s->is_pub    = true;
-					s->is_opaque = true;
-					auto d       = std::make_unique<Decl>();
-					d->kind      = Decl::Kind::Struct;
-					d->structure = std::move(s);
-					module->declarations.push_back(std::move(d));
+					emit_opaque_record(sym, LibClang().clang_getTypeDeclaration(canon));
 					continue;
 				}
 				if (canon.kind == CXType_Enum)
 				{
-					CXCursor   enum_cur = LibClang().clang_getTypeDeclaration(canon);
-					CXType     int_ty   = LibClang().clang_getEnumDeclIntegerType(enum_cur);
-					bool       is_signed = false;
-					const auto underlying =
-						ScalarRheniumTypeName(LibClang().clang_getCanonicalType(int_ty), is_signed);
-					if (!underlying)
-					{
-						AddImportError(
-							result.diagnostics,
-							"unsupported enum underlying type for `" + sym + "`"
-						);
-						continue;
-					}
-					EnumCollector ec;
-					ec.is_unsigned = !is_signed;
-					LibClang().clang_visitChildren(enum_cur, CollectEnumCasesVisitor, &ec);
-					auto e             = std::make_unique<EnumDecl>();
-					e->name            = sym;
-					e->is_pub          = true;
-					e->underlying_type = TypeSyntax::Named(*underlying, SourceSpan{});
-					if (ec.is_unsigned)
-					{
-						for (const auto& [cname, cval]: ec.unsigned_cases)
-						{
-							EnumCase item;
-							item.name = cname;
-							auto expr = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
-							expr->integer_value         = cval;
-							expr->integer_literal_valid = true;
-							expr->text                  = std::to_string(cval);
-							expr->integer_suffix_offset =
-								static_cast<std::uint32_t>(expr->text.size());
-							item.value = std::move(expr);
-							e->cases.push_back(std::move(item));
-						}
-					}
-					else
-					{
-						for (const auto& [cname, cval]: ec.signed_cases)
-						{
-							EnumCase item;
-							item.name = cname;
-							if (cval < 0)
-							{
-								const std::uint64_t mag =
-									std::uint64_t{0} - static_cast<std::uint64_t>(cval);
-								auto lit =
-									std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
-								lit->integer_value         = mag;
-								lit->integer_literal_valid = true;
-								lit->text                  = std::to_string(mag);
-								lit->integer_suffix_offset =
-									static_cast<std::uint32_t>(lit->text.size());
-								auto neg   = std::make_unique<Expr>(Expr::Kind::Unary, SourceSpan{});
-								neg->text  = "-";
-								neg->first = std::move(lit);
-								item.value = std::move(neg);
-							}
-							else
-							{
-								auto expr =
-									std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
-								expr->integer_value         = static_cast<std::uint64_t>(cval);
-								expr->integer_literal_valid = true;
-								expr->text                  = std::to_string(cval);
-								expr->integer_suffix_offset =
-									static_cast<std::uint32_t>(expr->text.size());
-								item.value = std::move(expr);
-							}
-							e->cases.push_back(std::move(item));
-						}
-					}
-					imported_enums.insert(sym);
-					auto d         = std::make_unique<Decl>();
-					d->kind        = Decl::Kind::Enum;
-					d->enumeration = std::move(e);
-					module->declarations.push_back(std::move(d));
+					emit_enum_decl(sym, LibClang().clang_getTypeDeclaration(canon));
+					continue;
+				}
+				if (LibClang().clang_isConstQualifiedType(under) != 0
+				    || LibClang().clang_isConstQualifiedType(canon) != 0)
+				{
+					AddImportError(
+						result.diagnostics,
+						"unsupported top-level `const` scalar C typedef `" + sym
+							+ "` in narrow ABI subset",
+						"Rhenium scalar type aliases cannot carry top-level `const`; omit `" + sym
+							+ "` from the allowlist or use an unqualified typedef"
+					);
 					continue;
 				}
 				bool       is_signed = false;
@@ -1225,117 +1507,26 @@ namespace Rhenium
 			// 2. Named C struct/union tag (e.g. `dirent`).
 			if (const auto rec_it = collected.records.find(sym); rec_it != collected.records.end())
 			{
-				opaque_record_map[sym] = sym;
-				auto s                 = std::make_unique<StructDecl>();
-				s->name                = sym;
-				s->is_pub              = true;
-				s->is_opaque           = true;
-				auto d                 = std::make_unique<Decl>();
-				d->kind                = Decl::Kind::Struct;
-				d->structure           = std::move(s);
-				module->declarations.push_back(std::move(d));
+				emit_opaque_record(sym, rec_it->second);
 				continue;
 			}
 
 			// 3. Named C enum tag.
 			if (const auto en_it = collected.enums.find(sym); en_it != collected.enums.end())
 			{
-				CXType     int_ty    = LibClang().clang_getEnumDeclIntegerType(en_it->second);
-				bool       is_signed = false;
-				const auto underlying =
-					ScalarRheniumTypeName(LibClang().clang_getCanonicalType(int_ty), is_signed);
-				if (!underlying)
-				{
-					AddImportError(
-						result.diagnostics,
-						"unsupported enum underlying type for `" + sym + "`"
-					);
-					continue;
-				}
-				EnumCollector ec;
-				ec.is_unsigned = !is_signed;
-				LibClang().clang_visitChildren(en_it->second, CollectEnumCasesVisitor, &ec);
-				auto e             = std::make_unique<EnumDecl>();
-				e->name            = sym;
-				e->is_pub          = true;
-				e->underlying_type = TypeSyntax::Named(*underlying, SourceSpan{});
-				if (ec.is_unsigned)
-				{
-					for (const auto& [cname, cval]: ec.unsigned_cases)
-					{
-						EnumCase item;
-						item.name = cname;
-						auto expr = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
-						expr->integer_value         = cval;
-						expr->integer_literal_valid = true;
-						expr->text                  = std::to_string(cval);
-						expr->integer_suffix_offset = static_cast<std::uint32_t>(expr->text.size());
-						item.value                  = std::move(expr);
-						e->cases.push_back(std::move(item));
-					}
-				}
-				else
-				{
-					for (const auto& [cname, cval]: ec.signed_cases)
-					{
-						EnumCase item;
-						item.name = cname;
-						if (cval < 0)
-						{
-							const std::uint64_t mag =
-								std::uint64_t{0} - static_cast<std::uint64_t>(cval);
-							auto lit = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
-							lit->integer_value         = mag;
-							lit->integer_literal_valid = true;
-							lit->text                  = std::to_string(mag);
-							lit->integer_suffix_offset =
-								static_cast<std::uint32_t>(lit->text.size());
-							auto neg   = std::make_unique<Expr>(Expr::Kind::Unary, SourceSpan{});
-							neg->text  = "-";
-							neg->first = std::move(lit);
-							item.value = std::move(neg);
-						}
-						else
-						{
-							auto expr = std::make_unique<Expr>(Expr::Kind::Integer, SourceSpan{});
-							expr->integer_value         = static_cast<std::uint64_t>(cval);
-							expr->integer_literal_valid = true;
-							expr->text                  = std::to_string(cval);
-							expr->integer_suffix_offset =
-								static_cast<std::uint32_t>(expr->text.size());
-							item.value = std::move(expr);
-						}
-						e->cases.push_back(std::move(item));
-					}
-				}
-				imported_enums.insert(sym);
-				auto d         = std::make_unique<Decl>();
-				d->kind        = Decl::Kind::Enum;
-				d->enumeration = std::move(e);
-				module->declarations.push_back(std::move(d));
+				emit_enum_decl(sym, en_it->second);
 				continue;
 			}
 
 			// 4. Function declaration (deferred to second pass after types are registered).
-			if (collected.functions.count(sym) != 0)
+			if (has_fn)
 			{
 				function_imports.push_back(sym);
 				continue;
 			}
 
-			if (collected.static_inline_functions.count(sym) != 0)
-			{
-				AddImportError(
-					result.diagnostics,
-					"cannot directly import `static inline` C function `" + sym + "`",
-					"inline/static C functions have no external link symbol; wrap `" + sym
-						+ "` in a non-static C shim function"
-				);
-				continue;
-			}
-
 			// 5. Object-like C preprocessor integer macro constant (e.g. `#define Z_OK 0`).
-			if (collected.object_macros.count(sym) != 0)
+			if (has_mac)
 			{
 				macro_imports.push_back(sym);
 				continue;
@@ -1347,6 +1538,69 @@ namespace Rhenium
 			);
 		}
 
+		// I18: Check if any imported non-macro symbol is redirected/shadowed by an active
+		// object-like preprocessor macro at the end of the umbrella header.
+		if (!macro_shadow_checks.empty())
+		{
+			std::ostringstream probe_src;
+			probe_src << umbrella_src << "\n";
+			for (std::size_t si = 0; si < macro_shadow_checks.size(); ++si)
+			{
+				probe_src << "#ifdef " << macro_shadow_checks[si] << "\n"
+				          << "static const int __rhn_macro_active_" << si << " = 1;\n"
+				          << "#endif\n";
+			}
+			const std::string probe_text = probe_src.str();
+			CXUnsavedFile     probe_unsaved{};
+			probe_unsaved.Filename = virtual_name.c_str();
+			probe_unsaved.Contents = probe_text.c_str();
+			probe_unsaved.Length   = static_cast<unsigned long>(probe_text.size());
+			CXTranslationUnit probe_tu = nullptr;
+			const CXErrorCode prc      = LibClang().clang_parseTranslationUnit2(
+                index,
+                virtual_name.c_str(),
+                c_argv.data(),
+                static_cast<int>(c_argv.size()),
+                &probe_unsaved,
+                1,
+                CXTranslationUnit_None,
+                &probe_tu
+            );
+			std::unordered_set<std::string> active_vars;
+			if (prc == CXError_Success && probe_tu != nullptr)
+			{
+				LibClang().clang_visitChildren(
+					LibClang().clang_getTranslationUnitCursor(probe_tu),
+					[](CXCursor c, CXCursor, CXClientData data) -> CXChildVisitResult
+					{
+						if (LibClang().clang_getCursorKind(c) == CXCursor_VarDecl)
+						{
+							const std::string name =
+								ToStdString(LibClang().clang_getCursorSpelling(c));
+							if (name.rfind("__rhn_macro_active_", 0) == 0)
+								static_cast<std::unordered_set<std::string>*>(data)->insert(name);
+						}
+						return CXChildVisit_Continue;
+					},
+					&active_vars
+				);
+				LibClang().clang_disposeTranslationUnit(probe_tu);
+			}
+			for (std::size_t si = 0; si < macro_shadow_checks.size(); ++si)
+			{
+				if (active_vars.count("__rhn_macro_active_" + std::to_string(si)) != 0)
+				{
+					AddImportError(
+						result.diagnostics,
+						"requested C symbol `" + macro_shadow_checks[si]
+							+ "` is shadowed by an active object-like macro",
+						"wrap `" + macro_shadow_checks[si]
+							+ "` in a C shim so the macro expansion is preserved"
+					);
+				}
+			}
+		}
+
 		// Evaluate requested object-like integer macros via a clean libclang probe so
 		// arbitrary C constant expressions (`(1 << 4) | 2`, `((int)-1)`, nested macros)
 		// resolve with exact target ABI semantics.
@@ -1354,9 +1608,18 @@ namespace Rhenium
 		{
 			std::ostringstream macro_src;
 			macro_src << umbrella_src << "\n";
+			unsigned base_line = 1;
+			for (char ch: umbrella_src)
+				if (ch == '\n')
+					++base_line;
+			++base_line;  // newline after umbrella_src
+			std::unordered_map<unsigned, std::size_t> line_to_macro;
 			for (std::size_t mi = 0; mi < macro_imports.size(); ++mi)
+			{
+				line_to_macro[base_line + static_cast<unsigned>(mi)] = mi;
 				macro_src << "static const __auto_type __rhn_macro_val_" << mi << " = ("
 				          << macro_imports[mi] << ");\n";
+			}
 			const std::string macro_text = macro_src.str();
 			CXUnsavedFile     macro_unsaved{};
 			macro_unsaved.Filename = virtual_name.c_str();
@@ -1378,9 +1641,31 @@ namespace Rhenium
 				std::unordered_map<std::string, std::pair<bool, std::uint64_t>> values;
 				std::unordered_set<std::string>                                 too_wide;
 			};
-			MacroEvalCollector mec;
+			MacroEvalCollector               mec;
+			std::unordered_set<std::size_t>  diag_failed_macros;
+			bool                             unmapped_macro_error = false;
 			if (mrc == CXError_Success && macro_tu != nullptr)
 			{
+				// I06: Check error/fatal diagnostics on the macro-evaluation TU before
+				// accepting evaluated results so overflowed/invalid expressions are never
+				// recovered as 0.
+				const unsigned num_diags = LibClang().clang_getNumDiagnostics(macro_tu);
+				for (unsigned di = 0; di < num_diags; ++di)
+				{
+					CXDiagnostic diag = LibClang().clang_getDiagnostic(macro_tu, di);
+					const CXDiagnosticSeverity sev = LibClang().clang_getDiagnosticSeverity(diag);
+					if (sev == CXDiagnostic_Error || sev == CXDiagnostic_Fatal)
+					{
+						CXSourceLocation loc = LibClang().clang_getDiagnosticLocation(diag);
+						unsigned         line = 0;
+						LibClang().clang_getSpellingLocation(loc, nullptr, &line, nullptr, nullptr);
+						if (const auto lit = line_to_macro.find(line); lit != line_to_macro.end())
+							diag_failed_macros.insert(lit->second);
+						else
+							unmapped_macro_error = true;
+					}
+					LibClang().clang_disposeDiagnostic(diag);
+				}
 				LibClang().clang_visitChildren(
 					LibClang().clang_getTranslationUnitCursor(macro_tu),
 					[](CXCursor c, CXCursor, CXClientData data) -> CXChildVisitResult
@@ -1435,6 +1720,16 @@ namespace Rhenium
 			for (std::size_t mi = 0; mi < macro_imports.size(); ++mi)
 			{
 				const std::string key = "__rhn_macro_val_" + std::to_string(mi);
+				if (unmapped_macro_error || diag_failed_macros.count(mi) != 0)
+				{
+					AddImportError(
+						result.diagnostics,
+						"C macro `" + macro_imports[mi]
+							+ "` failed to evaluate as a valid 64-bit integer constant",
+						"only valid compile-time integer macros fitting within 64 bits are supported"
+					);
+					continue;
+				}
 				if (mec.too_wide.count(key) != 0)
 				{
 					AddImportError(
@@ -1444,7 +1739,7 @@ namespace Rhenium
 					);
 					continue;
 				}
-				const auto        it  = mec.values.find(key);
+				const auto it = mec.values.find(key);
 				if (it == mec.values.end())
 				{
 					AddImportError(
@@ -1505,54 +1800,134 @@ namespace Rhenium
 			}
 		}
 
-		// Second pass: lower imported function declarations.
+		// Second pass: lower imported function declarations, inspecting ALL redeclarations
+		// for effective linkage (I13), asm labels (I12), overloadable/mangling (I17),
+		// pass_object_size parameter attrs (I20), and complete prototype ranking (I11).
+		auto cursor_has_token = [&](CXCursor cur, std::initializer_list<std::string_view> needles)
+		{
+			CXSourceRange range = LibClang().clang_getCursorExtent(cur);
+			CXToken*      toks  = nullptr;
+			unsigned      ntoks = 0;
+			LibClang().clang_tokenize(tu, range, &toks, &ntoks);
+			bool hit = false;
+			for (unsigned ti = 0; ti < ntoks && !hit; ++ti)
+			{
+				const std::string sp = ToStdString(LibClang().clang_getTokenSpelling(tu, toks[ti]));
+				for (std::string_view needle: needles)
+					if (sp == needle)
+					{
+						hit = true;
+						break;
+					}
+			}
+			if (toks)
+				LibClang().clang_disposeTokens(tu, toks, ntoks);
+			return hit;
+		};
+
 		for (const std::string& sym: function_imports)
 		{
-			const CXCursor cursor  = collected.functions.at(sym);
-			const CXType   fn_type = LibClang().clang_getCursorType(cursor);
-			if (fn_type.kind == CXType_FunctionNoProto)
+			const auto& decls = collected.function_decls.at(sym);
+			bool        non_external_linkage = false;
+			bool        has_asm_label        = false;
+			bool        has_non_plain_mangle = false;
+			bool        has_pass_obj_size    = false;
+			CXCursor    best_cursor          = decls.front();
+			int         best_rank            = -1;
+
+			for (const CXCursor& cur: decls)
 			{
-				AddImportError(
-					result.diagnostics,
-					"cannot import unprototyped C function `" + sym + "`"
-				);
-				continue;
-			}
-			if (LibClang().clang_isFunctionTypeVariadic(fn_type) != 0)
-			{
-				AddImportError(
-					result.diagnostics,
-					"cannot import variadic C function `" + sym + "`",
-					"variadic calls are outside the narrow C ABI subset; wrap in a fixed-arity C "
-					"shim"
-				);
-				continue;
-			}
-			const CXCallingConv cc = LibClang().clang_getFunctionTypeCallingConv(fn_type);
-			if (cc != CXCallingConv_Default && cc != CXCallingConv_C)
-			{
-				AddImportError(
-					result.diagnostics,
-					"cannot import C function `" + sym + "` with non-default calling convention",
-					"only the default target C calling convention is supported; wrap in a plain C "
-					"shim"
-				);
-				continue;
-			}
-			bool has_asm_label = false;
-			LibClang().clang_visitChildren(
-				cursor,
-				[](CXCursor child, CXCursor, CXClientData data) -> CXChildVisitResult
-				{
-					if (LibClang().clang_getCursorKind(child) == CXCursor_AsmLabelAttr)
+				const CXLinkageKind linkage = LibClang().clang_getCursorLinkage(cur);
+				if (linkage != CXLinkage_External
+				    || LibClang().clang_Cursor_getStorageClass(cur) == CX_SC_Static
+				    || LibClang().clang_Cursor_isFunctionInlined(cur) != 0)
+					non_external_linkage = true;
+
+				LibClang().clang_visitChildren(
+					cur,
+					[](CXCursor child, CXCursor, CXClientData data) -> CXChildVisitResult
 					{
-						*static_cast<bool*>(data) = true;
-						return CXChildVisit_Break;
+						if (LibClang().clang_getCursorKind(child) == CXCursor_AsmLabelAttr)
+						{
+							*static_cast<bool*>(data) = true;
+							return CXChildVisit_Break;
+						}
+						return CXChildVisit_Continue;
+					},
+					&has_asm_label
+				);
+
+				const std::string mangled = ToStdString(LibClang().clang_Cursor_getMangling(cur));
+				if (!mangled.empty() && mangled != sym && mangled != ("_" + sym))
+					has_non_plain_mangle = true;
+
+				const int n_p = LibClang().clang_Cursor_getNumArguments(cur);
+				for (int pi = 0; pi < n_p && !has_pass_obj_size; ++pi)
+				{
+					CXCursor pcur = LibClang().clang_Cursor_getArgument(cur, static_cast<unsigned>(pi));
+					struct AttrCheckCtx
+					{
+						decltype(cursor_has_token)* check_fn;
+						bool*                       found;
+					} attr_ctx{&cursor_has_token, &has_pass_obj_size};
+					LibClang().clang_visitChildren(
+						pcur,
+						[](CXCursor child, CXCursor, CXClientData data) -> CXChildVisitResult
+						{
+							auto* ctx = static_cast<AttrCheckCtx*>(data);
+							const CXCursorKind ck = LibClang().clang_getCursorKind(child);
+							if (ck >= CXCursor_FirstAttr && ck <= CXCursor_LastAttr)
+							{
+								if ((*ctx->check_fn)(
+										child,
+										{"pass_object_size",
+										 "__pass_object_size__",
+										 "pass_dynamic_object_size",
+										 "__pass_dynamic_object_size__"}
+									))
+								{
+									*ctx->found = true;
+									return CXChildVisit_Break;
+								}
+							}
+							return CXChildVisit_Continue;
+						},
+						&attr_ctx
+					);
+				}
+
+				const CXType ft       = LibClang().clang_getCursorType(cur);
+				const CXType canon_ft = LibClang().clang_getCanonicalType(ft);
+				int          rank     = 0;
+				if (canon_ft.kind == CXType_FunctionProto)
+				{
+					rank = 100;
+					for (int pi = 0; pi < n_p; ++pi)
+					{
+						CXCursor pcur =
+							LibClang().clang_Cursor_getArgument(cur, static_cast<unsigned>(pi));
+						if (!ToStdString(LibClang().clang_getCursorSpelling(pcur)).empty())
+							++rank;
 					}
-					return CXChildVisit_Continue;
-				},
-				&has_asm_label
-			);
+				}
+				if (rank > best_rank)
+				{
+					best_rank   = rank;
+					best_cursor = cur;
+				}
+			}
+
+			if (non_external_linkage)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot directly import `static inline` or internal-linkage C function `" + sym
+						+ "`",
+					"internal/inline C functions have no external link symbol; wrap `" + sym
+						+ "` in a non-static C shim function"
+				);
+				continue;
+			}
 			if (has_asm_label)
 			{
 				AddImportError(
@@ -1564,15 +1939,71 @@ namespace Rhenium
 				);
 				continue;
 			}
+			if (has_non_plain_mangle)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import C function `" + sym
+						+ "` with non-plain C mangling (e.g. `overloadable`)",
+					"mangled C declarations are outside the narrow C ABI subset; wrap in a plain C "
+					"shim"
+				);
+				continue;
+			}
+			if (has_pass_obj_size)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import C function `" + sym
+						+ "` with `pass_object_size` parameter attribute",
+					"implicit size-argument ABI extensions are outside the narrow C ABI subset; "
+					"wrap in a plain C shim"
+				);
+				continue;
+			}
+
+			const CXCursor cursor   = best_cursor;
+			const CXType   fn_type  = LibClang().clang_getCursorType(cursor);
+			const CXType   canon_ft = LibClang().clang_getCanonicalType(fn_type);
+			if (canon_ft.kind == CXType_FunctionNoProto)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import unprototyped C function `" + sym + "`"
+				);
+				continue;
+			}
+			if (LibClang().clang_isFunctionTypeVariadic(canon_ft) != 0)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import variadic C function `" + sym + "`",
+					"variadic calls are outside the narrow C ABI subset; wrap in a fixed-arity C "
+					"shim"
+				);
+				continue;
+			}
+			const CXCallingConv cc = LibClang().clang_getFunctionTypeCallingConv(canon_ft);
+			if (cc != CXCallingConv_Default && cc != CXCallingConv_C)
+			{
+				AddImportError(
+					result.diagnostics,
+					"cannot import C function `" + sym + "` with non-default calling convention",
+					"only the default target C calling convention is supported; wrap in a plain C "
+					"shim"
+				);
+				continue;
+			}
 
 			std::string type_err;
 			auto        ret_type = LowerCType(
                 LibClang().clang_getResultType(fn_type),
                 true,
-                opaque_record_map,
-                imported_enums,
+                record_usr_to_name,
+                enum_usr_to_name,
                 imported_aliases,
-                type_err
+                type_err,
+                false
             );
 			if (!ret_type)
 			{
@@ -1596,15 +2027,18 @@ namespace Rhenium
 			std::unordered_set<std::string> used_param_names;
 			for (int i = 0; i < num_args; ++i)
 			{
-				const CXType arg_ty = LibClang().clang_getArgType(fn_type, static_cast<unsigned>(i));
+				const CXType arg_ty =
+					LibClang().clang_getArgType(fn_type, static_cast<unsigned>(i));
+				const CXType canon_arg = LibClang().clang_getCanonicalType(arg_ty);
 				std::string  arg_err;
 				auto         lowered = LowerCType(
                     arg_ty,
                     false,
-                    opaque_record_map,
-                    imported_enums,
+                    record_usr_to_name,
+                    enum_usr_to_name,
                     imported_aliases,
-                    arg_err
+                    arg_err,
+                    true
                 );
 				if (!lowered)
 				{
@@ -1618,15 +2052,48 @@ namespace Rhenium
 					break;
 				}
 				Parameter param;
-				param.type    = std::move(*lowered);
-				param.noalias = param.type.kind == TypeSyntax::Kind::Pointer
-				             && LibClang().clang_isRestrictQualifiedType(arg_ty) != 0;
-				std::string pname;
-				if (i < LibClang().clang_Cursor_getNumArguments(cursor))
+				param.type = std::move(*lowered);
+				bool is_restrict =
+					LibClang().clang_isRestrictQualifiedType(arg_ty) != 0
+					|| LibClang().clang_isRestrictQualifiedType(canon_arg) != 0;
+				// Also inspect parameter cursors across redeclarations for `restrict` on
+				// typedef/adjusted pointer parameters.
+				if (!is_restrict)
 				{
-					CXCursor pcur =
-						LibClang().clang_Cursor_getArgument(cursor, static_cast<unsigned>(i));
-					pname = ToStdString(LibClang().clang_getCursorSpelling(pcur));
+					for (const CXCursor& cur: decls)
+					{
+						if (i < LibClang().clang_Cursor_getNumArguments(cur))
+						{
+							CXCursor pcur =
+								LibClang().clang_Cursor_getArgument(cur, static_cast<unsigned>(i));
+							CXType pt  = LibClang().clang_getCursorType(pcur);
+							CXType cpt = LibClang().clang_getCanonicalType(pt);
+							if (LibClang().clang_isRestrictQualifiedType(pt) != 0
+							    || LibClang().clang_isRestrictQualifiedType(cpt) != 0)
+							{
+								is_restrict = true;
+								break;
+							}
+						}
+					}
+				}
+				param.noalias =
+					param.type.kind == TypeSyntax::Kind::Pointer && is_restrict;
+				std::string pname;
+				for (const CXCursor& cur: decls)
+				{
+					if (i < LibClang().clang_Cursor_getNumArguments(cur))
+					{
+						CXCursor pcur =
+							LibClang().clang_Cursor_getArgument(cur, static_cast<unsigned>(i));
+						const std::string cand =
+							ToStdString(LibClang().clang_getCursorSpelling(pcur));
+						if (!cand.empty())
+						{
+							pname = cand;
+							break;
+						}
+					}
 				}
 				if (pname.empty() || IsRheniumReservedParamName(pname)
 				    || !used_param_names.insert(pname).second)

@@ -748,4 +748,127 @@ uint32_t dup_fn(uint32_t x);
 			}
 		}
 	}
+
+	TEST(RheniumCImporter, Pass12CanonicalUsrsAttributesMacrosLinkageAndValidationGuards)
+	{
+		TempDir temp;
+
+		// I01/I04/I05: Forward enum declaration after definition must not erase enum cases, and
+		// typedef enum aliases map cleanly to the canonical enum USR.
+		{
+			WriteFile(temp.Path() / "enums.h", R"c(
+enum Color { COLOR_RED = 0, COLOR_GREEN = 1 };
+enum Color;
+typedef enum Color ColorAlias;
+void use_color(ColorAlias c);
+)c");
+			CApiSpec spec;
+			spec.module_name  = "c.enums";
+			spec.headers      = {"enums.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"Color", "ColorAlias", "use_color"};
+			CImportResult res = ImportCApi(spec);
+			ASSERT_FALSE(HasErrors(res.diagnostics))
+				<< (res.diagnostics.empty() ? "" : res.diagnostics.front().message);
+			EXPECT_NE(res.summary.find("COLOR_RED = 0"), std::string::npos) << res.summary;
+			EXPECT_NE(res.summary.find("COLOR_GREEN = 1"), std::string::npos) << res.summary;
+		}
+
+		// I02/I03: Opaque struct and typedef alias resolve canonically regardless of allowlist order.
+		{
+			WriteFile(temp.Path() / "opaque.h", R"c(
+struct Obj;
+typedef struct Obj ObjAlias;
+void take_obj(ObjAlias* p);
+)c");
+			CApiSpec spec;
+			spec.module_name  = "c.opaque";
+			spec.headers      = {"opaque.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"ObjAlias", "Obj", "take_obj"};
+			CImportResult res = ImportCApi(spec);
+			ASSERT_FALSE(HasErrors(res.diagnostics))
+				<< (res.diagnostics.empty() ? "" : res.diagnostics.front().message);
+			EXPECT_NE(res.summary.find("pub type Obj = ObjAlias;"), std::string::npos) << res.summary;
+		}
+
+		// I07, I10, I11: `restrict` on redeclaration, 1D array param decay, and proto-over-noproto merge.
+		{
+			WriteFile(temp.Path() / "decls.h", R"c(
+void copy_r(int* restrict a, int* restrict b);
+void copy_r(int* a, int* b);
+void arr_param(const int a[4]);
+int proto_merge();
+int proto_merge(int count);
+int ok_param_name(int pass_object_size);
+)c");
+			CApiSpec spec;
+			spec.module_name  = "c.decls";
+			spec.headers      = {"decls.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {"copy_r", "arr_param", "proto_merge", "ok_param_name"};
+			CImportResult res = ImportCApi(spec);
+			ASSERT_FALSE(HasErrors(res.diagnostics))
+				<< (res.diagnostics.empty() ? "" : res.diagnostics.front().message);
+			EXPECT_NE(res.summary.find("noalias i32*"), std::string::npos) << res.summary;
+			EXPECT_NE(res.summary.find("void arr_param(const i32* a);"), std::string::npos)
+				<< res.summary;
+			EXPECT_NE(res.summary.find("i32 proto_merge(i32 count);"), std::string::npos)
+				<< res.summary;
+			EXPECT_NE(res.summary.find("i32 ok_param_name(i32 pass_object_size);"), std::string::npos)
+				<< res.summary;
+		}
+
+		// I06, I09, I12, I13, I14, I15, I17, I18, I19, I20: Reject unsafe/unsupported C constructs.
+		WriteFile(temp.Path() / "bad.h", R"c(
+#include <stdint.h>
+#define BROKEN_MACRO (1 + )
+typedef volatile int VolInt;
+int use_vol(VolInt x);
+int asm_fn(int x);
+int asm_fn(int x) __asm__("custom_sym");
+int hidden_fn(int x);
+static int hidden_fn(int x) { return x; }
+int out(void);
+struct ambig { int x; };
+int ambig(void);
+int ov_fn(int x) __attribute__((overloadable));
+int real_fn(void);
+#define real_fn other_fn
+int __attribute__((address_space(1)))* as_fn(void);
+int pos_fn(const int* const p __attribute__((pass_object_size(0))));
+#define MY_PDOS __attribute__((pass_dynamic_object_size(1)))
+int pdos_fn(const int* const p MY_PDOS);
+)c");
+		const std::vector<std::string> rejected_syms = {
+			"BROKEN_MACRO", "VolInt",  "asm_fn", "hidden_fn", "out",
+			"ambig",        "ov_fn",   "real_fn","as_fn",     "pos_fn",
+			"pdos_fn",
+		};
+		for (const std::string& sym: rejected_syms)
+		{
+			CApiSpec spec;
+			spec.module_name  = "c.bad";
+			spec.headers      = {"bad.h"};
+			spec.include_dirs = {temp.Path().string()};
+			spec.imports      = {sym};
+			CImportResult res = ImportCApi(spec);
+			EXPECT_TRUE(HasErrors(res.diagnostics)) << "expected rejection for C symbol `" << sym << "`";
+		}
+
+		// I14: Reserved module name segment rejected; I16: Unterminated block comment in `.capi` rejected.
+		{
+			CApiSpec bad_mod;
+			bad_mod.module_name  = "pub";
+			bad_mod.headers      = {"decls.h"};
+			bad_mod.include_dirs = {temp.Path().string()};
+			bad_mod.imports      = {"proto_merge"};
+			EXPECT_TRUE(HasErrors(ImportCApi(bad_mod).diagnostics));
+
+			CApiSpec                parsed_spec;
+			std::vector<Diagnostic> parse_diags;
+			EXPECT_FALSE(ParseCApiSpec("c_api bad { /* unterminated", parsed_spec, parse_diags));
+			EXPECT_TRUE(HasErrors(parse_diags));
+		}
+	}
 }  // namespace

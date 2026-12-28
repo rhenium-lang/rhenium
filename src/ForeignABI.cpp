@@ -33,6 +33,44 @@ namespace Rhenium
 			"_Pragma",
 			"_Static_assert",
 			"_Thread_local",
+			"INT8_C",
+			"INT8_MAX",
+			"INT8_MIN",
+			"INT16_C",
+			"INT16_MAX",
+			"INT16_MIN",
+			"INT32_C",
+			"INT32_MAX",
+			"INT32_MIN",
+			"INT64_C",
+			"INT64_MAX",
+			"INT64_MIN",
+			"INTMAX_C",
+			"INTMAX_MAX",
+			"INTMAX_MIN",
+			"INTPTR_MAX",
+			"INTPTR_MIN",
+			"NULL",
+			"PTRDIFF_MAX",
+			"PTRDIFF_MIN",
+			"SIG_ATOMIC_MAX",
+			"SIG_ATOMIC_MIN",
+			"SIZE_MAX",
+			"UINT8_C",
+			"UINT8_MAX",
+			"UINT16_C",
+			"UINT16_MAX",
+			"UINT32_C",
+			"UINT32_MAX",
+			"UINT64_C",
+			"UINT64_MAX",
+			"UINTMAX_C",
+			"UINTMAX_MAX",
+			"UINTPTR_MAX",
+			"WCHAR_MAX",
+			"WCHAR_MIN",
+			"WINT_MAX",
+			"WINT_MIN",
 			"alignas",
 			"alignof",
 			"and",
@@ -85,9 +123,18 @@ namespace Rhenium
 			"int16_t",
 			"int32_t",
 			"int64_t",
+			"int_fast8_t",
+			"int_fast16_t",
+			"int_fast32_t",
+			"int_fast64_t",
+			"int_least8_t",
+			"int_least16_t",
+			"int_least32_t",
+			"int_least64_t",
 			"intmax_t",
 			"intptr_t",
 			"long",
+			"max_align_t",
 			"mutable",
 			"namespace",
 			"module",
@@ -96,6 +143,7 @@ namespace Rhenium
 			"not",
 			"not_eq",
 			"nullptr",
+			"offsetof",
 			"operator",
 			"or",
 			"or_eq",
@@ -130,6 +178,14 @@ namespace Rhenium
 			"uint16_t",
 			"uint32_t",
 			"uint64_t",
+			"uint_fast8_t",
+			"uint_fast16_t",
+			"uint_fast32_t",
+			"uint_fast64_t",
+			"uint_least8_t",
+			"uint_least16_t",
+			"uint_least32_t",
+			"uint_least64_t",
 			"uintmax_t",
 			"uintptr_t",
 			"union",
@@ -309,7 +365,7 @@ namespace Rhenium
 
 			bool EmitSubstitution(const Substitution& key)
 			{
-				for (std::size_t index = 0; index < m_substitution_count; ++index)
+				for (std::size_t index = 0; index < m_substitutions.size(); ++index)
 					if (m_substitutions[index] == key)
 					{
 						AppendSubstitution(index);
@@ -318,11 +374,7 @@ namespace Rhenium
 				return false;
 			}
 
-			void AddSubstitution(const Substitution& key)
-			{
-				if (m_substitution_count < m_substitutions.size())
-					m_substitutions[m_substitution_count++] = key;
-			}
+			void AddSubstitution(const Substitution& key) { m_substitutions.push_back(key); }
 
 			void EncodeEnum(const Type& type)
 			{
@@ -388,46 +440,117 @@ namespace Rhenium
 				}
 			}
 
-			std::string                  m_output;
-			ModuleParts                  m_parts;
-			std::array<Substitution, 64> m_substitutions{};
-			std::size_t                  m_substitution_count = 0;
+			std::string               m_output;
+			ModuleParts               m_parts;
+			std::vector<Substitution> m_substitutions;
 		};
+
+		std::string RenderDeclarator(
+			const Type&                            type,
+			bool                                   qual_const,
+			std::string                            declarator,
+			bool                                   cxx,
+			const std::unordered_set<std::string>* elaborate_structs = nullptr
+		)
+		{
+			if (type.kind == Type::Kind::Pointer)
+			{
+				std::string next = qual_const ? "* const" : "*";
+				if (!declarator.empty())
+				{
+					if (declarator.front() == '*')
+						next += declarator;
+					else
+						next += " " + declarator;
+				}
+				if (type.element)
+					return RenderDeclarator(
+						*type.element,
+						type.is_const,
+						std::move(next),
+						cxx,
+						elaborate_structs
+					);
+				return std::string(type.is_const ? "const void" : "void") + next;
+			}
+			if (type.kind == Type::Kind::Array && type.element)
+			{
+				std::string next = declarator + "[" + std::to_string(type.array_length) + "]";
+				return RenderDeclarator(
+					*type.element,
+					qual_const,
+					std::move(next),
+					cxx,
+					elaborate_structs
+				);
+			}
+			std::string base;
+			switch (type.kind)
+			{
+				case Type::Kind::Void: base = "void"; break;
+				case Type::Kind::Bool: base = "bool"; break;
+				case Type::Kind::Integer:
+					if (type.name == "usize")
+						base = "size_t";
+					else if (type.name == "isize")
+						base = "ptrdiff_t";
+					else if (type.bit_width == 8)
+						base = type.is_signed ? "int8_t" : "uint8_t";
+					else if (type.bit_width == 16)
+						base = type.is_signed ? "int16_t" : "uint16_t";
+					else if (type.bit_width == 32)
+						base = type.is_signed ? "int32_t" : "uint32_t";
+					else
+						base = type.is_signed ? "int64_t" : "uint64_t";
+					break;
+				case Type::Kind::Float:
+					if (type.bit_width == 32)
+						base = "float";
+					else if (type.bit_width == 64)
+						base = "double";
+					else
+						base = "__float128";
+					break;
+				case Type::Kind::Enum:
+					if (cxx)
+						base = type.name;
+					else if (type.element)
+						return RenderDeclarator(
+							*type.element,
+							qual_const,
+							std::move(declarator),
+							false,
+							elaborate_structs
+						);
+					else
+						base = "uint32_t";
+					break;
+				case Type::Kind::Struct:
+					if (elaborate_structs && elaborate_structs->count(type.name) != 0)
+						base = "struct " + type.name;
+					else
+						base = type.name;
+					break;
+				default: base = "void"; break;
+			}
+			if (qual_const)
+				base = "const " + base;
+			if (declarator.empty())
+				return base;
+			if (declarator.front() == '*')
+				return base + declarator;
+			return base + " " + declarator;
+		}
 
 		std::string RenderType(const Type& type, bool cxx)
 		{
-			switch (type.kind)
-			{
-				case Type::Kind::Void: return "void";
-				case Type::Kind::Bool: return "bool";
-				case Type::Kind::Integer:
-					if (type.name == "usize")
-						return "size_t";
-					if (type.name == "isize")
-						return "ptrdiff_t";
-					if (type.bit_width == 8)
-						return type.is_signed ? "int8_t" : "uint8_t";
-					if (type.bit_width == 16)
-						return type.is_signed ? "int16_t" : "uint16_t";
-					if (type.bit_width == 32)
-						return type.is_signed ? "int32_t" : "uint32_t";
-					return type.is_signed ? "int64_t" : "uint64_t";
-				case Type::Kind::Float:
-					if (type.bit_width == 32)
-						return "float";
-					if (type.bit_width == 64)
-						return "double";
-					return "__float128";
-				case Type::Kind::Enum:
-					return cxx          ? type.name
-					     : type.element ? RenderType(*type.element, false)
-					                    : "uint32_t";
-				case Type::Kind::Struct: return type.name;
-				case Type::Kind::Pointer:
-					return std::string(type.is_const ? "const " : "")
-					     + (type.element ? RenderType(*type.element, cxx) : "void") + "*";
-				default: return "void";
-			}
+			return RenderDeclarator(type, false, {}, cxx);
+		}
+
+		bool NameCollidesWithType(const SemanticModel& semantics, std::string_view candidate)
+		{
+			const std::string key(candidate);
+			return semantics.structs.count(key) != 0 || semantics.enums.count(key) != 0;
 		}
 
 		bool HasParameterName(
@@ -443,13 +566,19 @@ namespace Rhenium
 			return false;
 		}
 
-		std::string ParameterName(const FunctionSymbol& function, std::size_t index)
+		std::string ParameterName(
+			const FunctionSymbol& function,
+			std::size_t           index,
+			const SemanticModel&  semantics
+		)
 		{
 			const ParameterSymbol& parameter = function.parameters[index];
-			if (IsForeignIdentifier(parameter.name))
+			if (IsForeignIdentifier(parameter.name)
+			    && !NameCollidesWithType(semantics, parameter.name))
 				return parameter.name;
 			std::string candidate = "argument_" + std::to_string(index);
-			while (HasParameterName(function, candidate, index))
+			while (HasParameterName(function, candidate, index)
+			       || NameCollidesWithType(semantics, candidate))
 				candidate += "_abi";
 			return candidate;
 		}
@@ -457,22 +586,23 @@ namespace Rhenium
 		std::string SliceLengthName(
 			const FunctionSymbol& function,
 			std::size_t           index,
-			std::string_view      parameter_name
+			std::string_view      parameter_name,
+			const SemanticModel&  semantics
 		)
 		{
 			std::string candidate = std::string(parameter_name) + "_len";
-			bool        collision = false;
+			bool        collision = NameCollidesWithType(semantics, candidate);
 			for (std::size_t other = 0; other < function.parameters.size(); ++other)
-				if (ParameterName(function, other) == candidate)
+				if (ParameterName(function, other, semantics) == candidate)
 					collision = true;
 			if (!collision)
 				return candidate;
 			candidate = std::string(parameter_name) + "_length_" + std::to_string(index);
 			for (;;)
 			{
-				collision = false;
+				collision = NameCollidesWithType(semantics, candidate);
 				for (std::size_t other = 0; other < function.parameters.size(); ++other)
-					if (ParameterName(function, other) == candidate)
+					if (ParameterName(function, other, semantics) == candidate)
 						collision = true;
 				if (!collision)
 					return candidate;
@@ -500,41 +630,70 @@ namespace Rhenium
 			return type.element && ContainsEnum(*type.element, semantics, name, seen_structs);
 		}
 
-		void CollectUsedStructs(
-			const Type&                  type,
-			const SemanticModel&         semantics,
-			std::vector<std::string>&    order,
-			std::unordered_set<std::string>& visited
+		void DiscoverAllReachableStructs(
+			const Type&                      type,
+			const SemanticModel&             semantics,
+			std::vector<std::string>&        discovered,
+			std::unordered_set<std::string>& seen
 		)
 		{
 			if (type.kind == Type::Kind::Struct)
 			{
-				if (!visited.insert(type.name).second)
+				if (!seen.insert(type.name).second)
 					return;
+				discovered.push_back(type.name);
 				const auto found = semantics.structs.find(type.name);
 				if (found != semantics.structs.end())
 					for (const StructFieldSymbol& field: found->second.fields)
-						CollectUsedStructs(field.type, semantics, order, visited);
-				order.push_back(type.name);
+						DiscoverAllReachableStructs(field.type, semantics, discovered, seen);
 				return;
 			}
 			if (type.element)
-				CollectUsedStructs(*type.element, semantics, order, visited);
+				DiscoverAllReachableStructs(*type.element, semantics, discovered, seen);
 		}
 
-		std::string RenderFieldDeclaration(const StructFieldSymbol& field, bool cxx)
+		void CollectByValueStructDeps(
+			const Type&                      type,
+			std::vector<std::string>&        deps
+		)
 		{
-			std::vector<std::uint64_t> dimensions;
-			const Type*                base = &field.type;
-			while (base->kind == Type::Kind::Array && base->element)
+			if (type.kind == Type::Kind::Struct)
 			{
-				dimensions.push_back(base->array_length);
-				base = base->element.get();
+				deps.push_back(type.name);
+				return;
 			}
-			std::string result = RenderType(*base, cxx) + " " + field.name;
-			for (std::uint64_t length: dimensions)
-				result += "[" + std::to_string(length) + "]";
-			return result + ";";
+			if (type.kind == Type::Kind::Array && type.element)
+				CollectByValueStructDeps(*type.element, deps);
+		}
+
+		void EmitStructTopoOrder(
+			const std::string&               name,
+			const SemanticModel&             semantics,
+			std::vector<std::string>&        order,
+			std::unordered_set<std::string>& visited
+		)
+		{
+			if (!visited.insert(name).second)
+				return;
+			const auto found = semantics.structs.find(name);
+			if (found != semantics.structs.end())
+			{
+				std::vector<std::string> by_value_deps;
+				for (const StructFieldSymbol& field: found->second.fields)
+					CollectByValueStructDeps(field.type, by_value_deps);
+				for (const std::string& dep: by_value_deps)
+					EmitStructTopoOrder(dep, semantics, order, visited);
+			}
+			order.push_back(name);
+		}
+
+		std::string RenderFieldDeclaration(
+			const StructFieldSymbol&               field,
+			bool                                   cxx,
+			const std::unordered_set<std::string>& elaborate_structs
+		)
+		{
+			return RenderDeclarator(field.type, false, field.name, cxx, &elaborate_structs) + ";";
 		}
 
 		bool TypeReferencesStructViaPointer(
@@ -560,17 +719,23 @@ namespace Rhenium
 			std::unordered_set<std::string>* already_emitted = nullptr
 		)
 		{
-			std::vector<std::string>        order;
-			std::unordered_set<std::string> visited;
+			std::vector<std::string>        discovered;
+			std::unordered_set<std::string> seen;
 			for (const auto& [function_name, function]: semantics.functions)
 			{
 				(void)function_name;
 				if (function.export_linkage != linkage)
 					continue;
-				CollectUsedStructs(function.return_type, semantics, order, visited);
+				DiscoverAllReachableStructs(function.return_type, semantics, discovered, seen);
 				for (const ParameterSymbol& parameter: function.parameters)
-					CollectUsedStructs(parameter.type, semantics, order, visited);
+					DiscoverAllReachableStructs(parameter.type, semantics, discovered, seen);
 			}
+			// Sort definitions strictly by by-value dependencies (never following pointer
+			// back-edges) so `struct A { B* b; } struct B { A a; }` always defines A before B.
+			std::vector<std::string>        order;
+			std::unordered_set<std::string> sorted_seen;
+			for (const std::string& name: discovered)
+				EmitStructTopoOrder(name, semantics, order, sorted_seen);
 			// Emit forward declarations for structs that are referenced through pointers
 			// before (or within) their own definition (e.g. `struct Node { Node* next; }`).
 			std::unordered_set<std::string> defined_so_far;
@@ -616,13 +781,19 @@ namespace Rhenium
 				const auto found = semantics.structs.find(struct_name);
 				if (found == semantics.structs.end())
 					continue;
+				// If a field has the same name as a struct type, use elaborated `struct T`
+				// in this record so earlier field names never hide a later field's type in C++.
+				std::unordered_set<std::string> shadowed_structs;
+				for (const StructFieldSymbol& field: found->second.fields)
+					if (semantics.structs.count(field.name) != 0)
+						shadowed_structs.insert(field.name);
 				const bool already_typedefd = !cxx && forward_seen.count(struct_name) != 0;
 				if (cxx || already_typedefd)
 					output += "struct " + struct_name + " {\n";
 				else
 					output += "typedef struct " + struct_name + " {\n";
 				for (const StructFieldSymbol& field: found->second.fields)
-					output += "    " + RenderFieldDeclaration(field, cxx) + "\n";
+					output += "    " + RenderFieldDeclaration(field, cxx, shadowed_structs) + "\n";
 				if (cxx || already_typedefd)
 					output += "};\n\n";
 				else
@@ -647,34 +818,39 @@ namespace Rhenium
 			return false;
 		}
 
-		void AppendDeclaration(std::string& output, const FunctionSymbol& function, bool cxx)
+		void AppendDeclaration(
+			std::string&          output,
+			const FunctionSymbol& function,
+			const SemanticModel&  semantics,
+			bool                  cxx
+		)
 		{
 			output     += RenderType(function.return_type, cxx) + " " + function.name + "(";
 			bool first  = true;
 			for (std::size_t index = 0; index < function.parameters.size(); ++index)
 			{
 				const ParameterSymbol& parameter = function.parameters[index];
-				const std::string      name      = ParameterName(function, index);
-				auto append = [&](const std::string& type, const std::string& parameter_name)
+				const std::string      name      = ParameterName(function, index, semantics);
+				auto append_decl = [&](const std::string& decl)
 				{
 					if (!first)
 						output += ", ";
-					output += type + " " + parameter_name;
+					output += decl;
 					first   = false;
 				};
 				if (parameter.out)
-					append(RenderType(parameter.type, cxx) + "*", name);
+				{
+					Type ptr = Type::Pointer(parameter.type, false);
+					append_decl(RenderDeclarator(ptr, false, name, cxx));
+				}
 				else if (parameter.type.kind == Type::Kind::Slice && parameter.type.element)
 				{
-					append(
-						std::string(parameter.type.is_const ? "const " : "")
-							+ RenderType(*parameter.type.element, cxx) + "*",
-						name
-					);
-					append("size_t", SliceLengthName(function, index, name));
+					Type ptr = Type::Pointer(*parameter.type.element, parameter.type.is_const);
+					append_decl(RenderDeclarator(ptr, false, name, cxx));
+					append_decl("size_t " + SliceLengthName(function, index, name, semantics));
 				}
 				else
-					append(RenderType(parameter.type, cxx), name);
+					append_decl(RenderDeclarator(parameter.type, false, name, cxx));
 			}
 			if (first)
 				output += "void";
@@ -699,6 +875,7 @@ namespace Rhenium
 			bool                             allow_slice,
 			bool                             behind_pointer,
 			bool                             allow_array,
+			ExportLinkage                    linkage,
 			const SemanticModel*             semantics,
 			std::string&                     reason,
 			std::size_t                      depth,
@@ -735,6 +912,32 @@ namespace Rhenium
 					         "directly; pass slices or arrays instead";
 					return false;
 				case Type::Kind::Enum:
+					if (linkage == ExportLinkage::Cxx)
+					{
+						if (!IsForeignIdentifier(type.name))
+						{
+							reason = "enum `" + type.name + "` is not a valid C++ type name";
+							return false;
+						}
+						if (semantics != nullptr)
+						{
+							const auto eit = semantics->enums.find(type.name);
+							if (eit == semantics->enums.end() || eit->second.is_imported
+							    || !eit->second.declaration)
+							{
+								reason = "imported or undeclared enum `" + type.name
+								       + "` cannot be exported directly in a C++ header";
+								return false;
+							}
+							for (const EnumCase& item: eit->second.declaration->cases)
+								if (!IsForeignIdentifier(item.name))
+								{
+									reason = "enum case `" + item.name
+									       + "` is not a valid C++ enumerator name";
+									return false;
+								}
+						}
+					}
 					return type.element
 					    && IsForeignABITypeImpl(
 							*type.element,
@@ -742,6 +945,7 @@ namespace Rhenium
 							false,
 							true,
 							false,
+							linkage,
 							semantics,
 							reason,
 							depth + 1,
@@ -753,12 +957,18 @@ namespace Rhenium
 						reason = "arrays are only supported inside exported structs";
 						return false;
 					}
+					if (type.array_length == 0)
+					{
+						reason = "zero-length arrays are not portable in C11/C++20 headers";
+						return false;
+					}
 					return IsForeignABITypeImpl(
 						*type.element,
 						false,
 						false,
 						true,
 						true,
+						linkage,
 						semantics,
 						reason,
 						depth + 1,
@@ -805,6 +1015,7 @@ namespace Rhenium
 									false,
 									true,
 									true,
+									linkage,
 									semantics,
 									reason,
 									depth + 1,
@@ -826,6 +1037,7 @@ namespace Rhenium
 						false,
 						true,
 						false,
+						linkage,
 						semantics,
 						reason,
 						depth + 1,
@@ -846,6 +1058,7 @@ namespace Rhenium
 						false,
 						true,
 						false,
+						linkage,
 						semantics,
 						reason,
 						depth + 1,
@@ -853,6 +1066,28 @@ namespace Rhenium
 					);
 				default: reason = "type has no stable C ABI representation"; return false;
 			}
+		}
+
+		std::string FormatCxxEnumeratorValue(std::uint64_t raw, const Type& underlying)
+		{
+			if (underlying.is_signed)
+			{
+				std::int64_t sval = 0;
+				if (underlying.bit_width == 8)
+					sval = static_cast<std::int8_t>(raw & 0xffu);
+				else if (underlying.bit_width == 16)
+					sval = static_cast<std::int16_t>(raw & 0xffffu);
+				else if (underlying.bit_width == 32)
+					sval = static_cast<std::int32_t>(raw & 0xffffffffu);
+				else
+					sval = static_cast<std::int64_t>(raw);
+				if (sval == INT64_MIN)
+					return "(-9223372036854775807LL - 1)";
+				return std::to_string(sval);
+			}
+			if (underlying.bit_width == 64 && raw > static_cast<std::uint64_t>(INT64_MAX))
+				return std::to_string(raw) + "ULL";
+			return std::to_string(raw);
 		}
 	}  // namespace
 
@@ -871,7 +1106,7 @@ namespace Rhenium
 		const Type&          type,
 		bool                 allow_void,
 		bool                 allow_slice,
-		ExportLinkage,
+		ExportLinkage        linkage,
 		std::string&         reason,
 		const SemanticModel* semantics,
 		bool                 behind_pointer
@@ -884,6 +1119,7 @@ namespace Rhenium
 			allow_slice,
 			behind_pointer,
 			false,
+			linkage,
 			semantics,
 			reason,
 			0,
@@ -948,7 +1184,7 @@ namespace Rhenium
 					continue;
 				const auto symbol = semantics.functions.find(declaration->function->name);
 				if (symbol != semantics.functions.end())
-					AppendDeclaration(output, symbol->second, false);
+					AppendDeclaration(output, symbol->second, semantics, false);
 			}
 			output += "\n#if defined(__cplusplus)\n}  // extern \"C\"\n#endif\n";
 		}
@@ -989,8 +1225,12 @@ namespace Rhenium
 				{
 					const auto value = enumeration->second.cases.find(item.name);
 					if (value != enumeration->second.cases.end())
-						output +=
-							"    " + item.name + " = " + std::to_string(value->second) + ",\n";
+						output += "    " + item.name + " = "
+						        + FormatCxxEnumeratorValue(
+									value->second,
+									*enumeration->second.type.element
+								)
+						        + ",\n";
 				}
 				output += "};\n\n";
 			}
@@ -1008,7 +1248,7 @@ namespace Rhenium
 					continue;
 				const auto symbol = semantics.functions.find(declaration->function->name);
 				if (symbol != semantics.functions.end())
-					AppendDeclaration(output, symbol->second, true);
+					AppendDeclaration(output, symbol->second, semantics, true);
 			}
 			if (parts.size != 0)
 				output += '\n';

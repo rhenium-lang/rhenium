@@ -735,4 +735,81 @@ u8 f(u8 x) requires x < 15 ensures result <= 16 {
 			EXPECT_FALSE(VerifyProofCertificate(mod, bad_blk, kopts).ok);
 		}
 	}
+
+	TEST(RheniumProofKernel, Pass12CoversSpecLemmaCallsRotatesVectorCastsAndRejectsMalformedCerts)
+	{
+		auto build_ir = [](const std::string& src) -> VerificationModule
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			EXPECT_FALSE(HasErrors(built.diagnostics));
+			return std::move(built.module);
+		};
+
+		// K2: SpecCall, LemmaCall, RotateLeft, and VectorCast obligations are checked by IR coverage.
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+spec u32 bounded(u32 x) requires x < 10 { return x + 1; }
+lemma check_small(u32 x) requires x < 10 ensures x < 10 {}
+u32 use_all(u32 x, u32 r)
+requires x < 10
+requires r < 32
+{
+    check_small(x);
+    assert bounded(x) <= 10;
+    const u32 rot = rotl32(x, r);
+    const u32x4 v = vcast(u32x4, u16x4(u16(x)));
+    return (rot & 255) + v[0];
+}
+)rhn");
+			ProofOptions popts;
+			popts.strict_kernel = true;
+			const VerificationProofResult pr = ProveVerificationIR(mod, popts);
+			ASSERT_TRUE(pr.complete);
+			ASSERT_TRUE(pr.kernel_result.ok);
+
+			KernelVerifyOptions kopts;
+			kopts.strict_kernel     = true;
+			kopts.check_ir_coverage = true;
+			ASSERT_TRUE(VerifyProofCertificate(mod, pr.certificate, kopts).ok);
+
+			// Stripping ANY `RequiresClause` (for spec or lemma) or `ShiftInRange` (for rotate)
+			// must be caught by `check_ir_coverage`.
+			int stripped_checks = 0;
+			for (std::size_t i = 0; i < pr.certificate.obligations.size(); ++i)
+			{
+				const auto k = pr.certificate.obligations[i].kind;
+				if (k == VerificationObligationKind::RequiresClause
+				    || k == VerificationObligationKind::ShiftCountInRange)
+				{
+					ProofCertificate c = pr.certificate;
+					c.obligations.erase(c.obligations.begin() + static_cast<std::ptrdiff_t>(i));
+					EXPECT_FALSE(VerifyProofCertificate(mod, c, kopts).ok)
+						<< "omitted obligation " << i << " was accepted";
+					++stripped_checks;
+				}
+			}
+			EXPECT_GE(stripped_checks, 3);
+		}
+
+		// K3/K4: Malformed Farkas certificate (out-of-bounds constraint index) and truncated
+		// binary `.rhcert` payload are rejected cleanly.
+		{
+			KernelFarkasCertificate bad_ref;
+			bad_ref.base_constraints.push_back(KernelLinearConstraint{{{0, 1}}, 5});
+			KernelProofNode bad_node;
+			bad_node.kind               = KernelProofNode::Kind::FarkasLeaf;
+			bad_node.farkas.multipliers = {{999, 1}};
+			bad_ref.nodes               = {bad_node};
+			bad_ref.root                = 0;
+			std::string err;
+			EXPECT_FALSE(VerifyFarkasCertificate(bad_ref, err));
+
+			std::vector<std::uint8_t> garbage = {'R', 'H', 'C', '1', 0xFF, 0xFF, 0xFF, 0x7F};
+			EXPECT_FALSE(DeserializeProofCertificate(garbage.data(), garbage.size(), err).has_value());
+		}
+	}
 }  // namespace

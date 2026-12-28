@@ -1,8 +1,12 @@
 #include "ProofKernel.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -1184,19 +1188,19 @@ namespace Rhenium
 							}
 						}
 					}
-					if (ir_valid && ob.function_id.IsValid() && ob.instruction_id.IsValid()
-					    && !allows_multiple_obligations(ob.kind))
+				}
+				if (ir_valid && ob.function_id.IsValid() && ob.instruction_id.IsValid()
+				    && !allows_multiple_obligations(ob.kind))
+				{
+					const ObligationKey dup_key{
+						ob.function_id.value,
+						ob.instruction_id.value,
+						static_cast<std::uint8_t>(ob.kind),
+					};
+					if (seen_counts.count(dup_key) != 0)
 					{
-						const ObligationKey dup_key{
-							ob.function_id.value,
-							ob.instruction_id.value,
-							static_cast<std::uint8_t>(ob.kind),
-						};
-						if (seen_counts.count(dup_key) != 0)
-						{
-							err      = "duplicate certificate entry for single-obligation instruction";
-							ir_valid = false;
-						}
+						err      = "duplicate certificate entry for single-obligation instruction";
+						ir_valid = false;
 					}
 				}
 
@@ -1361,6 +1365,10 @@ namespace Rhenium
 					case ProofWitnessKind::EnumMembership:
 						if (ob.kind != VerificationObligationKind::ConversionProducesValidEnum)
 							err = "enum membership witness attached to non-enum obligation";
+						else if (module && ir_inst && ir_inst->type.IsValid()
+						         && ob.witness.enum_type != ir_inst->type)
+							err = "enum membership witness target type does not match "
+							      "VerificationIR instruction";
 						else
 							ok = VerifyEnumWitness(module, ob.witness, err);
 						if (ok)
@@ -1443,7 +1451,7 @@ namespace Rhenium
 
 				for (const VerificationFunction& fn: module->functions)
 				{
-					if (fn.is_imported || fn.is_extern || fn.is_spec)
+					if (fn.is_imported || fn.is_extern || !fn.entry.IsValid())
 						continue;
 					const std::vector<bool> reachable = ComputeReachableBlocks(fn);
 					for (std::uint32_t b = 0; b < fn.blocks.size(); ++b)
@@ -1591,15 +1599,43 @@ namespace Rhenium
 									}
 									break;
 								case VerificationOperation::Index:
+									{
+										// Only raw-pointer indexing inside `unsafe` is exempt
+										// from bounds proof obligations; slices and fixed arrays
+										// still require proved bounds even inside `unsafe`.
+										bool is_unsafe_raw_ptr = false;
+										if (inst.in_unsafe && inst.operand_count >= 1
+										    && inst.first_operand < fn.operands.size())
+										{
+											const ValueId bv = fn.operands[inst.first_operand];
+											if (bv.IsValid() && bv.value < fn.values.size())
+											{
+												const VerificationTypeId btid =
+													fn.values[bv.value].type;
+												if (btid.IsValid()
+												    && btid.value < module->types.size()
+												    && module->types[btid.value].kind
+												           == VerificationTypeKind::Pointer)
+													is_unsafe_raw_ptr = true;
+											}
+										}
+										if (!is_unsafe_raw_ptr)
+											require_covered(
+												fn,
+												iid.value,
+												inst,
+												VerificationObligationKind::IndexInBounds
+											);
+									}
+									break;
 								case VerificationOperation::VectorExtract:
 								case VerificationOperation::VectorInsert:
-									if (!inst.in_unsafe)
-										require_covered(
-											fn,
-											iid.value,
-											inst,
-											VerificationObligationKind::IndexInBounds
-										);
+									require_covered(
+										fn,
+										iid.value,
+										inst,
+										VerificationObligationKind::IndexInBounds
+									);
 									break;
 								case VerificationOperation::SubSlice:
 									require_covered(
@@ -1699,6 +1735,8 @@ namespace Rhenium
 										);
 									break;
 								case VerificationOperation::Call:
+								case VerificationOperation::SpecCall:
+								case VerificationOperation::LemmaCall:
 									if (inst.callee.IsValid()
 									    && inst.callee.value < module->functions.size())
 									{
@@ -1833,6 +1871,8 @@ namespace Rhenium
 			for (const VerificationSymbol& s: fn.symbols)
 			{
 				w.U8(static_cast<std::uint8_t>(s.kind));
+				if (s.kind == VerificationSymbolKind::Global)
+					w.String(module_string(s.name));
 				w.U32(s.type.value);
 				w.U32(s.place.value);
 				w.U32(s.snapshot_of.value);
@@ -2358,20 +2398,40 @@ namespace Rhenium
 		std::string&            error_out
 	)
 	{
-		const std::vector<std::uint8_t> bytes = SerializeProofCertificate(certificate);
-		std::ofstream                   out(path, std::ios::binary | std::ios::trunc);
-		if (!out)
+		const std::vector<std::uint8_t> bytes    = SerializeProofCertificate(certificate);
+		std::string                     tmp_tmpl = path + ".tmp.XXXXXX";
+		std::vector<char>               tmp_buf(tmp_tmpl.begin(), tmp_tmpl.end());
+		tmp_buf.push_back('\0');
+		const int fd = mkstemp(tmp_buf.data());
+		if (fd < 0)
 		{
 			error_out = "cannot open `" + path + "` for writing";
 			return false;
 		}
-		out.write(
-			reinterpret_cast<const char*>(bytes.data()),
-			static_cast<std::streamsize>(bytes.size())
-		);
-		if (!out.good())
+		std::size_t written = 0;
+		bool        ok      = true;
+		while (written < bytes.size())
 		{
+			const ssize_t n = write(fd, bytes.data() + written, bytes.size() - written);
+			if (n <= 0)
+			{
+				ok = false;
+				break;
+			}
+			written += static_cast<std::size_t>(n);
+		}
+		if (close(fd) != 0)
+			ok = false;
+		if (!ok)
+		{
+			std::remove(tmp_buf.data());
 			error_out = "failed writing proof certificate `" + path + "`";
+			return false;
+		}
+		if (std::rename(tmp_buf.data(), path.c_str()) != 0)
+		{
+			std::remove(tmp_buf.data());
+			error_out = "failed finalizing proof certificate `" + path + "`";
 			return false;
 		}
 		return true;
@@ -2382,16 +2442,36 @@ namespace Rhenium
 		std::string&       error_out
 	)
 	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		if (fs::is_directory(path, ec))
+		{
+			error_out = "proof certificate path `" + path + "` is a directory";
+			return std::nullopt;
+		}
 		std::ifstream in(path, std::ios::binary);
 		if (!in)
 		{
 			error_out = "cannot open proof certificate `" + path + "`";
 			return std::nullopt;
 		}
-		std::vector<std::uint8_t> bytes(
-			(std::istreambuf_iterator<char>(in)),
-			std::istreambuf_iterator<char>()
-		);
+		std::vector<std::uint8_t> bytes;
+		char                      buf[4096];
+		while (in.read(buf, sizeof(buf)) || in.gcount() > 0)
+		{
+			bytes.insert(
+				bytes.end(),
+				reinterpret_cast<const std::uint8_t*>(buf),
+				reinterpret_cast<const std::uint8_t*>(buf) + in.gcount()
+			);
+			if (in.eof())
+				break;
+		}
+		if (in.bad())
+		{
+			error_out = "failed reading proof certificate `" + path + "`";
+			return std::nullopt;
+		}
 		return DeserializeProofCertificate(bytes.data(), bytes.size(), error_out);
 	}
 

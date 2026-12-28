@@ -150,6 +150,12 @@ namespace Rhenium
 			if (prev == TokenKind::Dot && (cur == TokenKind::Dot || cur == TokenKind::DotDot
 			                               || cur == TokenKind::DotDotEqual))
 				return true;
+			if (prev == TokenKind::Integer && cur == TokenKind::Dot)
+				return true;
+			if (prev == TokenKind::Float
+			    && (cur == TokenKind::Dot || cur == TokenKind::DotDot
+			        || cur == TokenKind::DotDotEqual))
+				return true;
 			return false;
 		}
 
@@ -284,7 +290,11 @@ namespace Rhenium
 
 		// Emit any same-line trailing comment at the front of `trivia` (before the first `\n`)
 		// and advance `trivia` past it. Returns true if a comment (and its newline) was emitted.
-		bool EmitSameLineTrailingComment(Writer& writer, std::string_view& trivia)
+		bool EmitSameLineTrailingComment(
+			Writer&           writer,
+			std::string_view& trivia,
+			bool              is_eof = false
+		)
 		{
 			std::size_t i = 0;
 			while (i < trivia.size() && (trivia[i] == ' ' || trivia[i] == '\t' || trivia[i] == '\r'))
@@ -309,10 +319,11 @@ namespace Rhenium
 				while (rest < trivia.size()
 				       && (trivia[rest] == ' ' || trivia[rest] == '\t' || trivia[rest] == '\r'))
 					++rest;
-				if (rest < trivia.size() && trivia[rest] == '\n')
+				if ((rest < trivia.size() && trivia[rest] == '\n')
+				    || (is_eof && rest == trivia.size()))
 				{
 					writer.Comment(trivia.substr(i, end - i), true);
-					trivia = trivia.substr(rest + 1);
+					trivia = rest < trivia.size() ? trivia.substr(rest + 1) : std::string_view{};
 					return true;
 				}
 			}
@@ -331,7 +342,9 @@ namespace Rhenium
 			bool        emitted_standalone_comment = false;
 			while (index < trivia.size())
 			{
-				if (trivia[index] == '\n')
+				if (trivia[index] == '\n'
+				    || (trivia[index] == '\r'
+				        && (index + 1 >= trivia.size() || trivia[index + 1] != '\n')))
 				{
 					saw_newline = true;
 					++index;
@@ -339,24 +352,24 @@ namespace Rhenium
 				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '/')
 				{
-					const std::size_t end            = trivia.find('\n', index);
-					const bool        inline_comment = !saw_newline && !writer.LineStart();
+					std::size_t end = index + 2;
+					while (end < trivia.size() && trivia[end] != '\n' && trivia[end] != '\r')
+						++end;
+					const bool inline_comment = !saw_newline && !writer.LineStart();
 					if (!inline_comment && !emitted_standalone_comment && after_right_brace
 					    && brace_depth == 0)
 						writer.NewLine(true);
 					else if (!inline_comment && !writer.LineStart())
 						writer.NewLine(false);
-					writer.Comment(
-						trivia.substr(
-							index,
-							end == std::string_view::npos ? trivia.size() - index : end - index
-						),
-						inline_comment
-					);
+					writer.Comment(trivia.substr(index, end - index), inline_comment);
 					if (saw_newline)
 						emitted_standalone_comment = true;
 					saw_newline = true;
-					index       = end == std::string_view::npos ? trivia.size() : end + 1;
+					if (end < trivia.size() && trivia[end] == '\r' && end + 1 < trivia.size()
+					    && trivia[end + 1] == '\n')
+						index = end + 2;
+					else
+						index = end < trivia.size() ? end + 1 : trivia.size();
 					continue;
 				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '*')
@@ -440,33 +453,59 @@ namespace Rhenium
 		};
 
 		void CollectExpressionInlineBraces(
-			std::string_view source,
-			const Expr*      expression,
-			InlineBraces&    braces
+			std::string_view          source,
+			const std::vector<Token>& tokens,
+			unsigned                  max_line_length,
+			const Expr*               expression,
+			InlineBraces&             braces
 		)
 		{
 			if (!expression)
 				return;
 			if (expression->kind == Expr::Kind::CompoundLiteral)
 			{
-				std::size_t left_begin =
+				const std::size_t search_start =
 					expression->type_operand ? expression->type_operand->span.end.offset
 					                         : expression->span.begin.offset;
-				while (left_begin < source.size() && source[left_begin] != '{'
-				       && left_begin < expression->span.end.offset)
-					++left_begin;
-				// Keep multi-line array/table initializers multi-line instead of
-				// collapsing 256-entry lookup tables onto a single massive line.
+				// Locate the real opening `{` token in the pre-lexed stream so braces
+				// inside comments are never mistaken for the initializer delimiter.
+				auto it = std::lower_bound(
+					tokens.begin(),
+					tokens.end(),
+					search_start,
+					[](const Token& tok, std::size_t off) { return tok.span.begin.offset < off; }
+				);
+				while (it != tokens.end() && it->kind != TokenKind::LeftBrace
+				       && it->span.begin.offset < expression->span.end.offset)
+					++it;
+				const std::size_t left_begin =
+					(it != tokens.end() && it->kind == TokenKind::LeftBrace
+					 && it->span.begin.offset < expression->span.end.offset)
+						? it->span.begin.offset
+						: expression->span.end.offset;
+				// Keep multi-line or wide (>8-element) array/table initializers multi-line
+				// on the very first pass so formatting is 1-pass idempotent even when a
+				// trailing parenthesized entry would wrap.
 				const std::size_t end_off =
 					std::min<std::size_t>(expression->span.end.offset, source.size());
 				const std::string_view brace_slice =
 					left_begin < end_off ? source.substr(left_begin, end_off - left_begin)
 					                     : std::string_view{};
-				const bool has_newline = brace_slice.find('\n') != std::string_view::npos;
+				const bool has_newline = brace_slice.find('\n') != std::string_view::npos
+				                      || brace_slice.find('\r') != std::string_view::npos;
 				const bool has_comment = brace_slice.find("//") != std::string_view::npos
 				                      || brace_slice.find("/*") != std::string_view::npos;
+				unsigned single_line_width = 0;
+				if (it != tokens.end() && it->kind == TokenKind::LeftBrace)
+				{
+					for (auto ti = it;
+					     ti != tokens.end() && ti->span.begin.offset < expression->span.end.offset;
+					     ++ti)
+						single_line_width += static_cast<unsigned>(ti->text.size()) + 1u;
+				}
 				const bool keep_multiline =
-					(has_newline || has_comment) && expression->initializers.size() > 8;
+					expression->initializers.size() > 8
+					&& (has_newline || has_comment || single_line_width + 4u > max_line_length);
 				if (!keep_multiline)
 				{
 					if (left_begin < source.size() && source[left_begin] == '{')
@@ -475,42 +514,49 @@ namespace Rhenium
 						braces.right.push_back(expression->span.end.offset - 1);
 				}
 			}
-			CollectExpressionInlineBraces(source, expression->first.get(), braces);
-			CollectExpressionInlineBraces(source, expression->second.get(), braces);
-			CollectExpressionInlineBraces(source, expression->third.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, expression->first.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, expression->second.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, expression->third.get(), braces);
 			for (const auto& argument: expression->arguments)
-				CollectExpressionInlineBraces(source, argument.get(), braces);
+				CollectExpressionInlineBraces(source, tokens, max_line_length, argument.get(), braces);
 			for (const auto& item: expression->initializers)
-				CollectExpressionInlineBraces(source, item.value.get(), braces);
+				CollectExpressionInlineBraces(source, tokens, max_line_length, item.value.get(), braces);
 		}
 
 		void CollectStatementInlineBraces(
-			std::string_view source,
-			const Stmt*      statement,
-			InlineBraces&    braces
+			std::string_view          source,
+			const std::vector<Token>& tokens,
+			unsigned                  max_line_length,
+			const Stmt*               statement,
+			InlineBraces&             braces
 		)
 		{
 			if (!statement)
 				return;
-			CollectExpressionInlineBraces(source, statement->array_extent.get(), braces);
-			CollectExpressionInlineBraces(source, statement->expression.get(), braces);
-			CollectExpressionInlineBraces(source, statement->condition.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, statement->array_extent.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, statement->expression.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, statement->condition.get(), braces);
 			for (const auto& invariant: statement->invariants)
-				CollectExpressionInlineBraces(source, invariant.get(), braces);
-			CollectExpressionInlineBraces(source, statement->decreases.get(), braces);
+				CollectExpressionInlineBraces(source, tokens, max_line_length, invariant.get(), braces);
+			CollectExpressionInlineBraces(source, tokens, max_line_length, statement->decreases.get(), braces);
 			for (const auto& pattern: statement->patterns)
-				CollectExpressionInlineBraces(source, pattern.get(), braces);
+				CollectExpressionInlineBraces(source, tokens, max_line_length, pattern.get(), braces);
 			for (const auto& child: statement->statements)
-				CollectStatementInlineBraces(source, child.get(), braces);
+				CollectStatementInlineBraces(source, tokens, max_line_length, child.get(), braces);
 			for (const auto& arm: statement->arms)
-				CollectStatementInlineBraces(source, arm.get(), braces);
-			CollectStatementInlineBraces(source, statement->initializer.get(), braces);
-			CollectStatementInlineBraces(source, statement->iteration.get(), braces);
-			CollectStatementInlineBraces(source, statement->then_branch.get(), braces);
-			CollectStatementInlineBraces(source, statement->else_branch.get(), braces);
+				CollectStatementInlineBraces(source, tokens, max_line_length, arm.get(), braces);
+			CollectStatementInlineBraces(source, tokens, max_line_length, statement->initializer.get(), braces);
+			CollectStatementInlineBraces(source, tokens, max_line_length, statement->iteration.get(), braces);
+			CollectStatementInlineBraces(source, tokens, max_line_length, statement->then_branch.get(), braces);
+			CollectStatementInlineBraces(source, tokens, max_line_length, statement->else_branch.get(), braces);
 		}
 
-		InlineBraces CollectInlineBraces(std::string_view source, const Module& module)
+		InlineBraces CollectInlineBraces(
+			std::string_view          source,
+			const std::vector<Token>& tokens,
+			unsigned                  max_line_length,
+			const Module&             module
+		)
 		{
 			InlineBraces braces;
 			for (const auto& declaration: module.declarations)
@@ -518,16 +564,16 @@ namespace Rhenium
 				if (declaration->function)
 				{
 					for (const auto& contract: declaration->function->contracts)
-						CollectExpressionInlineBraces(source, contract.get(), braces);
+						CollectExpressionInlineBraces(source, tokens, max_line_length, contract.get(), braces);
 					for (const auto& ensure: declaration->function->ensures)
-						CollectExpressionInlineBraces(source, ensure.get(), braces);
-					CollectStatementInlineBraces(source, declaration->function->body.get(), braces);
+						CollectExpressionInlineBraces(source, tokens, max_line_length, ensure.get(), braces);
+					CollectStatementInlineBraces(source, tokens, max_line_length, declaration->function->body.get(), braces);
 				}
 				if (declaration->global)
-					CollectExpressionInlineBraces(source, declaration->global->value.get(), braces);
+					CollectExpressionInlineBraces(source, tokens, max_line_length, declaration->global->value.get(), braces);
 				if (declaration->structure)
 					for (const auto& invariant: declaration->structure->invariants)
-						CollectExpressionInlineBraces(source, invariant.get(), braces);
+						CollectExpressionInlineBraces(source, tokens, max_line_length, invariant.get(), braces);
 			}
 			std::sort(braces.left.begin(), braces.left.end());
 			std::sort(braces.right.begin(), braces.right.end());
@@ -723,8 +769,9 @@ namespace Rhenium
 		const std::vector<ParenMetrics> paren_metrics       = ComputeParenMetrics(tokens);
 		const std::vector<SourceSpan>   type_spans          = MergeTypeSpans(CollectTypeSpans(module));
 		const std::vector<std::size_t>  label_colons        = CollectLabelColons(module);
-		const InlineBraces              inline_braces       = CollectInlineBraces(source, module);
+		const InlineBraces              inline_braces       = CollectInlineBraces(source, tokens, max_line_length, module);
 		std::vector<bool>               brace_is_inline;
+		std::vector<bool>               brace_is_multiline_init;
 		std::size_t                     type_span_cursor    = 0;
 		TokenKind                       previous            = TokenKind::End;
 		bool                            previous_in_type    = false;
@@ -780,6 +827,8 @@ namespace Rhenium
 				const bool is_inline = !brace_is_inline.empty() && brace_is_inline.back();
 				if (!brace_is_inline.empty())
 					brace_is_inline.pop_back();
+				if (!brace_is_multiline_init.empty())
+					brace_is_multiline_init.pop_back();
 				if (is_inline)
 				{
 					if (previous != TokenKind::LeftBrace)
@@ -817,6 +866,7 @@ namespace Rhenium
 					if (peek_kind(tok_index) != TokenKind::RightBrace)
 						writer.Space();
 					brace_is_inline.push_back(true);
+					brace_is_multiline_init.push_back(false);
 					previous              = token.kind;
 					previous_inline_brace = true;
 					previous_in_type      = false;
@@ -824,6 +874,11 @@ namespace Rhenium
 				}
 				const FunctionDecl* function_body =
 					ConsumeFunctionBody(module, function_body_declaration, token.span.begin.offset);
+				const bool is_multiline_init =
+					!function_body
+					&& (previous == TokenKind::Equal || previous == TokenKind::KwReturn
+					    || previous == TokenKind::Comma || previous == TokenKind::LeftParen
+					    || previous == TokenKind::RightBracket);
 				const bool separate_function_body =
 					function_body
 					&& (previous_parenthesis_wrapped || !function_body->contracts.empty()
@@ -836,11 +891,16 @@ namespace Rhenium
 					writer.Space();
 				writer.Text("{");
 				if (tok_index + 1 >= tokens.size()
-				    || !EmitSameLineTrailingComment(writer, tokens[tok_index + 1].leading_trivia))
+				    || !EmitSameLineTrailingComment(
+						writer,
+						tokens[tok_index + 1].leading_trivia,
+						tok_index + 1 < tokens.size() && tokens[tok_index + 1].kind == TokenKind::End
+					))
 					writer.NewLine();
 				writer.IncreaseIndent();
 				++brace_depth;
 				brace_is_inline.push_back(false);
+				brace_is_multiline_init.push_back(is_multiline_init);
 				previous              = token.kind;
 				previous_inline_brace = false;
 				previous_in_type      = false;
@@ -856,7 +916,9 @@ namespace Rhenium
 					if (tok_index + 1 >= tokens.size()
 					    || !EmitSameLineTrailingComment(
 							writer,
-							tokens[tok_index + 1].leading_trivia
+							tokens[tok_index + 1].leading_trivia,
+							tok_index + 1 < tokens.size()
+								&& tokens[tok_index + 1].kind == TokenKind::End
 						))
 						writer.NewLine();
 					previous = token.kind;
@@ -886,7 +948,9 @@ namespace Rhenium
 					if (tok_index + 1 >= tokens.size()
 					    || !EmitSameLineTrailingComment(
 							writer,
-							tokens[tok_index + 1].leading_trivia
+							tokens[tok_index + 1].leading_trivia,
+							tok_index + 1 < tokens.size()
+								&& tokens[tok_index + 1].kind == TokenKind::End
 						))
 						writer.NewLine();
 				}
@@ -897,7 +961,28 @@ namespace Rhenium
 			{
 				writer.Text(",");
 				if (!parentheses.empty() && parentheses.back().wrapped)
-					writer.NewLine(false, capped_cont(wrapped_depth));
+				{
+					if (tok_index + 1 < tokens.size()
+					    && EmitSameLineTrailingComment(
+							writer,
+							tokens[tok_index + 1].leading_trivia,
+							tokens[tok_index + 1].kind == TokenKind::End
+						))
+						writer.SetContinuationIndent(capped_cont(wrapped_depth));
+					else
+						writer.NewLine(false, capped_cont(wrapped_depth));
+				}
+				else if (!brace_is_multiline_init.empty() && brace_is_multiline_init.back()
+				         && tok_index + 1 < tokens.size()
+				         && tokens[tok_index + 1].kind != TokenKind::RightBrace)
+				{
+					const unsigned next_len =
+						static_cast<unsigned>(tokens[tok_index + 1].text.size()) + 2u;
+					if (writer.Column() + next_len > max_line_length)
+						writer.NewLine();
+					else
+						writer.Space();
+				}
 				else
 					writer.Space();
 				previous = token.kind;
@@ -1034,6 +1119,8 @@ namespace Rhenium
 			if ((token.kind == TokenKind::DotDot || token.kind == TokenKind::DotDotEqual)
 			    && bracket_depth > 0)
 			{
+				if (TokensWouldFuse(previous, token.kind))
+					writer.Space();
 				writer.Text(token.text);
 				previous = token.kind;
 				continue;

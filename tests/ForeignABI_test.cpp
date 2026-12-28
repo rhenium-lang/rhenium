@@ -235,4 +235,118 @@ export c u32 mask(u32 xor, u32 class) { return xor ^ class; }
 				<< header;
 		}
 	}
+
+	TEST(RheniumForeignABI, Pass12DeclaratorsEnumsForwardDeclsCollisionsReservedMacrosAndMangling)
+	{
+		// A01: Nested const-pointer-to-const declarators and slices of pointers emit valid C/C++
+		// syntax without duplicate `const` qualifiers.
+		{
+			const std::string src = R"rhn(
+type P = const i32*;
+type MP = i32*;
+export c++ void take(const P* b, const MP[] s) { _ = b; _ = s; }
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			const std::string header = GenerateForeignHeader(*parsed.module, sem);
+			EXPECT_NE(header.find("const int32_t* const* b"), std::string::npos) << header;
+			EXPECT_NE(header.find("int32_t* const* s"), std::string::npos) << header;
+			EXPECT_EQ(header.find("const const"), std::string::npos) << header;
+		}
+
+		// A02: Unsigned 64-bit max and signed 64-bit min enum cases emit portable `ULL` and
+		// `(-9223372036854775807LL - 1)` literals.
+		{
+			const std::string src = R"rhn(
+enum WideU : u64 { MAX_U = 18446744073709551615 }
+enum WideI : i64 { MIN_I = -9223372036854775808, ZERO = 0 }
+export c++ WideU id_u(WideU x) { return x; }
+export c++ WideI id_i(WideI x) { return x; }
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			const std::string header = GenerateForeignHeader(*parsed.module, sem);
+			EXPECT_NE(header.find("18446744073709551615ULL"), std::string::npos) << header;
+			EXPECT_NE(header.find("(-9223372036854775807LL - 1)"), std::string::npos) << header;
+		}
+
+		// A03: Mutually recursive pointer structs emit forward declarations cleanly.
+		{
+			const std::string src = R"rhn(
+struct NodeB { const NodeA* a; }
+struct NodeA { const NodeB* b; u32 v; }
+export c void touch(const NodeA* p) { _ = p; }
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			const std::string header = GenerateForeignHeader(*parsed.module, sem);
+			EXPECT_NE(header.find("typedef struct NodeB NodeB;"), std::string::npos) << header;
+			EXPECT_NE(header.find("typedef struct NodeA {"), std::string::npos) << header;
+			EXPECT_NE(header.find("struct NodeB {"), std::string::npos) << header;
+		}
+
+		// A04, A06, A07, A08, A12, A13: ABI rejections for invalid nested enum cases, C/C++
+		// outer namespace collisions, `<stdint.h>` reserved macros, `std` namespace, zero-length
+		// exported arrays, and invalid exported `main`.
+		const std::vector<std::string> bad_sources = {
+			// A04: struct containing enum with C++ keyword case `class`
+			"enum E : u32 { class = 1 }\nstruct S { E e; }\nexport c++ void f(const S* s) { _ = s; }\n",
+			// A06: C export colliding with outer C++ module namespace
+			"module A;\nexport c void A() {}\nexport c++ void g() {}\n",
+			// A07: struct field named `INT32_MAX` (reserved stdint macro)
+			"struct BadMacro { i32 INT32_MAX; }\nexport c void f(const BadMacro* p) { _ = p; }\n",
+			// A08: top-level `std` namespace for C++ export
+			"module std;\nexport c++ void f() {}\n",
+			// A12: zero-length array inside exported struct
+			"struct EmptyArr { u8[0] data; }\nexport c void f(const EmptyArr* p) { _ = p; }\n",
+			// A13: global `export c++ main` and non-`i32` `export c main`
+			"export c++ i32 main() { return 0; }\n",
+			"export c void main() {}\n",
+		};
+		for (const std::string& bad: bad_sources)
+		{
+			ParseResult parsed = Parser(bad).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics)) << bad;
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_TRUE(HasErrors(sem.diagnostics)) << "expected rejection for:\n" << bad;
+		}
+
+		// A05: Parameter named `NULL` is sanitized cleanly in C/C++ header.
+		{
+			const std::string src = "export c i32 f(i32 NULL) { return NULL; }\n";
+			ParseResult       p   = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			const std::string header = GenerateForeignHeader(*p.module, sem);
+			EXPECT_EQ(header.find("int32_t NULL"), std::string::npos) << header;
+		}
+
+		// A09: >64 Itanium mangling substitutions do not fail or truncate.
+		{
+			std::string src = "module big;\n";
+			for (int i = 0; i < 70; ++i)
+				src += "struct T" + std::to_string(i) + " { u32 v; }\n";
+			src += "export c++ void many(";
+			for (int i = 0; i < 70; ++i)
+			{
+				if (i > 0)
+					src += ", ";
+				src += "const T" + std::to_string(i) + "* p" + std::to_string(i);
+			}
+			src += ") {}\n";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			const std::string sym = ForeignSymbolName(parsed.module->name, sem.functions.at("many"));
+			EXPECT_FALSE(sym.empty());
+		}
+	}
 }  // namespace

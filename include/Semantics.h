@@ -384,11 +384,19 @@ namespace Rhenium
 		struct FrameAccess
 		{
 			std::vector<const void*> direct_roots;
-			std::uint32_t            order            = 0;
+			std::uint32_t            order                = 0;
+			std::uint32_t            defer_scope_depth    = 0;
 			SourceSpan               span;
-			bool                     is_write         = false;
+			bool                     is_write             = false;
 			bool                     requires_out_or_view = false;
-			bool                     through_view     = false;
+			bool                     through_view         = false;
+		};
+
+		struct DisjointCallRecord
+		{
+			const Expr*           call     = nullptr;
+			const FunctionSymbol* function = nullptr;
+			std::uint32_t         order    = 0;
 		};
 
 		enum class LinearState : std::uint8_t
@@ -408,6 +416,14 @@ namespace Rhenium
 			std::uint32_t decl_scope  = 0;
 			std::uint32_t defer_scope = 0;
 			LinearState   state       = LinearState::Live;
+		};
+
+		struct GotoLinearSnapshot
+		{
+			const Stmt*                                    target = nullptr;
+			SourceSpan                                     span;
+			std::string                                    label_name;
+			std::unordered_map<const void*, LinearBinding> states;
 		};
 
 		Type                         ResolveType(const TypeSyntax& syntax);
@@ -542,7 +558,14 @@ namespace Rhenium
 			const Expr&                            expression,
 			const std::unordered_set<std::string>& initialized_globals
 		);
-		void CheckCallDisjointness(const Expr& call, const FunctionSymbol& function);
+		void CheckCallDisjointness(
+			const Expr&                                                          call,
+			const FunctionSymbol&                                                function,
+			const std::unordered_map<const void*, std::unordered_set<const void*>>*
+				override_origins = nullptr
+		);
+		void ValidateBackedgeDisjointness();
+		void ValidateLinearGotos();
 		void AnalyzeStackBudgets(const Module& module);
 		void AnalyzeTerminationCycles(const Module& module);
 		void AddError(
@@ -562,13 +585,19 @@ namespace Rhenium
 		std::unordered_set<const void*>                        m_local_arrays;
 		std::unordered_map<const void*, std::uint32_t>         m_var_lifetime;
 		std::unordered_map<const void*, std::uint32_t>         m_var_min_pointee_scope;
+		std::unordered_map<const void*, std::uint32_t>         m_var_min_pointee_order;
 		std::vector<LifetimeEdge>                              m_lifetime_edges;
 		std::vector<OriginEdge>                                m_origin_edges;
 		std::vector<FrameAccess>                               m_frame_accesses;
+		std::vector<DisjointCallRecord>                        m_disjoint_calls;
+		std::unordered_set<const Expr*>                        m_reported_disjoint_calls;
 		std::unordered_map<const Stmt*, std::uint32_t>         m_label_order;
 		std::vector<std::pair<const Stmt*, std::uint32_t>>     m_goto_orders;
 		std::vector<std::pair<std::uint32_t, std::uint32_t>>   m_backedge_ranges;
 		std::vector<std::pair<std::uint32_t, std::uint32_t>>   m_backward_goto_ranges;
+		std::unordered_map<const Stmt*, std::unordered_map<const void*, LinearBinding>>
+		                                                       m_label_linear_states;
+		std::vector<GotoLinearSnapshot>                        m_goto_linear_snapshots;
 		std::uint32_t                                          m_stmt_order = 0;
 		std::unordered_map<std::string, std::string>           m_module_canonical_to_alias;
 		std::unordered_map<const void*, LinearBinding>         m_linear_states;

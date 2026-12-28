@@ -1153,13 +1153,21 @@ namespace Rhenium
 		}
 		while (token.kind == TokenKind::LeftBracket)
 		{
-			token = lookahead.Next();
-			if (token.kind != TokenKind::Integer)
+			unsigned depth = 1;
+			token          = lookahead.Next();
+			if (token.kind == TokenKind::RightBracket)
 				return false;
-			token = lookahead.Next();
-			if (token.kind != TokenKind::RightBracket)
-				return false;
-			token = lookahead.Next();
+			while (depth > 0)
+			{
+				if (token.kind == TokenKind::End || token.kind == TokenKind::Semicolon
+				    || token.kind == TokenKind::LeftBrace || token.kind == TokenKind::RightBrace)
+					return false;
+				if (token.kind == TokenKind::LeftBracket)
+					++depth;
+				else if (token.kind == TokenKind::RightBracket)
+					--depth;
+				token = lookahead.Next();
+			}
 		}
 		return token.kind == TokenKind::LeftBrace;
 	}
@@ -1565,10 +1573,13 @@ namespace Rhenium
 		statement->span.begin = expression->span.begin;
 		if (allow_label && expression->kind == Expr::Kind::Name && Match(TokenKind::Colon))
 		{
-			statement->kind      = Stmt::Kind::Label;
-			statement->name      = expression->text;
-			statement->name_span = expression->span;
-			statement->span      = SourceSpan::Join(expression->span, Previous().span);
+			statement->kind = Stmt::Kind::Label;
+			statement->name = expression->text;
+			statement->name_span =
+				expression->name_span.end.offset > expression->name_span.begin.offset
+					? expression->name_span
+					: expression->span;
+			statement->span = SourceSpan::Join(expression->span, Previous().span);
 			return statement;
 		}
 		if (Match(TokenKind::PlusPlus) || Match(TokenKind::MinusMinus))
@@ -1610,7 +1621,10 @@ namespace Rhenium
 		expression->kind       = Expr::Kind::Conditional;
 		expression->span.begin = condition->span.begin;
 		expression->first      = std::move(condition);
-		expression->second     = ParseExpression();
+		{
+			StructLiteralGuard guard(m_allow_struct_literal, true);
+			expression->second = ParseExpression();
+		}
 		Expect(TokenKind::Colon, "expected `:` in conditional expression");
 		expression->third = ParseConditional();
 		expression->span.end =
@@ -1782,15 +1796,18 @@ namespace Rhenium
 			expression->text      = var ? std::string(var->text) : "<error>";
 			expression->name_span = var ? var->span : Current().span;
 			Expect(TokenKind::KwIn, "expected `in` in `forall` binder");
-			expression->first = ParseExpression();
-			if (Match(TokenKind::DotDotEqual))
-				expression->bool_value = true;
-			else
 			{
-				Expect(TokenKind::DotDot, "expected `..` or `..=` in `forall` range");
-				expression->bool_value = false;
+				StructLiteralGuard guard(m_allow_struct_literal, true);
+				expression->first = ParseExpression();
+				if (Match(TokenKind::DotDotEqual))
+					expression->bool_value = true;
+				else
+				{
+					Expect(TokenKind::DotDot, "expected `..` or `..=` in `forall` range");
+					expression->bool_value = false;
+				}
+				expression->second = ParseExpression();
 			}
-			expression->second = ParseExpression();
 			Expect(TokenKind::RightParen, "expected `)` after `forall` binder");
 			expression->third = ParseExpression();
 			expression->span  = SourceSpan::Join(
@@ -1805,7 +1822,10 @@ namespace Rhenium
 			auto        expression = std::make_unique<Expr>(Expr::Kind::Old, op.span);
 			expression->text       = op.text;
 			Expect(TokenKind::LeftParen, "expected `(` after `old`");
-			expression->first = ParseExpression();
+			{
+				StructLiteralGuard guard(m_allow_struct_literal, true);
+				expression->first = ParseExpression();
+			}
 			std::optional<Token> close = Expect(TokenKind::RightParen, "expected `)` after `old`");
 			expression->span = SourceSpan::Join(op.span, close ? close->span : Previous().span);
 			return expression;

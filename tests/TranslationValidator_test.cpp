@@ -488,4 +488,98 @@ entry:
 			EXPECT_FALSE(ValidateLLVMTranslation(u8_ir, i8_ir).ok);
 		}
 	}
+
+	TEST(RheniumTranslationValidator, Pass12FreezePoisonPhiAndUbPreservation)
+	{
+		// T1: `freeze i32 undef` / `freeze i32 poison` is arbitrary; source `ret 0` MUST NOT
+		// validate against target `freeze undef` and vice-versa!
+		{
+			const std::string freeze_src = R"ir(
+define i32 @f() {
+entry:
+  %v = freeze i32 undef
+  ret i32 %v
+}
+)ir";
+			const std::string const_tgt = R"ir(
+define i32 @f() {
+entry:
+  ret i32 0
+}
+)ir";
+			// Refining `freeze undef` -> `0` is valid in LLVM, whereas `0` -> `freeze undef` is INVALID!
+			EXPECT_FALSE(ValidateLLVMTranslation(const_tgt, freeze_src).ok);
+			// Also a `freeze` of an uninitialized value cannot validate against a different constant
+			// when source is NOT poison/undef.
+			const std::string add_src = R"ir(
+define i32 @g(i32 %x) {
+entry:
+  %r = add i32 %x, 1
+  ret i32 %r
+}
+)ir";
+			const std::string freeze_tgt = R"ir(
+define i32 @g(i32 %x) {
+entry:
+  %v = freeze i32 poison
+  ret i32 %v
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(add_src, freeze_tgt).ok);
+		}
+
+		// T2: Introducing `nsw` on an add where source did NOT have `nsw` is rejected.
+		{
+			const std::string src = R"ir(
+define i8 @wrap_add(i8 %a, i8 %b) {
+entry:
+  %r = add i8 %a, %b
+  ret i8 %r
+}
+)ir";
+			const std::string bad_tgt = R"ir(
+define i8 @wrap_add(i8 %a, i8 %b) {
+entry:
+  %r = add nsw i8 %a, %b
+  ret i8 %r
+}
+)ir";
+			EXPECT_FALSE(ValidateLLVMTranslation(src, bad_tgt).ok);
+		}
+
+		// T4: Boolean/integer diamond PHI equivalence validates formally when equivalent and fails when swapped.
+		{
+			const std::string phi_src = R"ir(
+define i8 @choose(i1 %c, i8 %a, i8 %b) {
+entry:
+  br i1 %c, label %t, label %f
+t:
+  br label %join
+f:
+  br label %join
+join:
+  %r = phi i8 [ %a, %t ], [ %b, %f ]
+  ret i8 %r
+}
+)ir";
+			const std::string sel_ok = R"ir(
+define i8 @choose(i1 %c, i8 %a, i8 %b) {
+entry:
+  %r = select i1 %c, i8 %a, i8 %b
+  ret i8 %r
+}
+)ir";
+			const std::string sel_bad = R"ir(
+define i8 @choose(i1 %c, i8 %a, i8 %b) {
+entry:
+  %r = select i1 %c, i8 %b, i8 %a
+  ret i8 %r
+}
+)ir";
+			const TranslationValidationResult ok_res = ValidateLLVMTranslation(phi_src, sel_ok);
+			EXPECT_TRUE(ok_res.ok);
+			EXPECT_GE(ok_res.formally_verified, 1u);
+			EXPECT_FALSE(ValidateLLVMTranslation(phi_src, sel_bad).ok);
+		}
+	}
 }  // namespace

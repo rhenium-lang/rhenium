@@ -305,13 +305,27 @@ namespace Rhenium
 
 	bool ProofCache::LoadFromFile(const std::string& path)
 	{
+		namespace fs = std::filesystem;
+		std::error_code ec;
+		if (fs::is_directory(path, ec))
+			return false;
 		std::ifstream in(path, std::ios::binary);
 		if (!in)
 			return false;
-		std::vector<std::uint8_t> bytes(
-			(std::istreambuf_iterator<char>(in)),
-			std::istreambuf_iterator<char>()
-		);
+		std::vector<std::uint8_t> bytes;
+		char                      buf[4096];
+		while (in.read(buf, sizeof(buf)) || in.gcount() > 0)
+		{
+			bytes.insert(
+				bytes.end(),
+				reinterpret_cast<const std::uint8_t*>(buf),
+				reinterpret_cast<const std::uint8_t*>(buf) + in.gcount()
+			);
+			if (in.eof())
+				break;
+		}
+		if (in.bad())
+			return false;
 		if (bytes.size() < 40)
 			return false;
 		if (std::memcmp(bytes.data(), kMagic, 4) != 0)
@@ -499,8 +513,17 @@ namespace Rhenium
 	{
 		if (result.verdict != SmtVerdict::Unsat && result.verdict != SmtVerdict::Sat)
 			return;
-		if (result.vc_hash == 0 || result.solver_version.empty())
+		if (result.vc_hash == 0 || result.solver_version.empty()
+		    || result.solver_version.size() > kMaxStringBytes)
 			return;
+		if (result.proof)
+		{
+			const auto& fc = *result.proof;
+			if (fc.base_constraints.size() > kMaxFarkasItems
+			    || fc.disjunctions.size() > kMaxFarkasItems
+			    || fc.nodes.size() > kMaxFarkasItems)
+				return;
+		}
 
 		CachedVcEntry entry;
 		entry.verdict = result.verdict;
@@ -511,13 +534,15 @@ namespace Rhenium
 			for (const auto& m: result.model)
 				by_name[m.name] = m.value;
 			const std::vector<SmtVarId> order = CanonicalSmtVarOrder(query);
+			if (order.size() > kMaxModelValues)
+				return;
 			entry.canonical_values.reserve(order.size());
 			for (SmtVarId vid: order)
 			{
 				if (vid >= query.Vars().size())
 					return;
 				const auto it = by_name.find(query.Vars()[vid].name);
-				if (it == by_name.end())
+				if (it == by_name.end() || it->second.size() > kMaxStringBytes)
 					return;
 				entry.canonical_values.push_back(it->second);
 			}

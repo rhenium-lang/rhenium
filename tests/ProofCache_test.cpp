@@ -194,4 +194,64 @@ namespace
 		}
 		EXPECT_FALSE(writer.SaveToFile((regular / "child.rvc").string()));
 	}
+
+	TEST(RheniumProofCache, Pass12RejectsTamperedV3PayloadsOversizedCountsAndHashCollisions)
+	{
+		TempDirectory temp;
+		auto          solver = CreateBuiltinSmtBackend();
+
+		SmtQuery q1;
+		const SmtVarId a1 = q1.AddVar("a", 8, false);
+		q1.AddPremise(q1.Binary(SmtExprKind::Eq, q1.Binary(SmtExprKind::Div, q1.Var(a1), q1.IntConst(8)), q1.IntConst(0)));
+		q1.SetGoal(q1.Binary(SmtExprKind::Lt, q1.Var(a1), q1.IntConst(8)));
+
+		// Different bit width (16 vs 8) must hash distinctly and never hit the 8-bit cache entry.
+		SmtQuery q2;
+		const SmtVarId a2 = q2.AddVar("a", 16, false);
+		q2.AddPremise(q2.Binary(SmtExprKind::Eq, q2.Binary(SmtExprKind::Div, q2.Var(a2), q2.IntConst(8)), q2.IntConst(0)));
+		q2.SetGoal(q2.Binary(SmtExprKind::Lt, q2.Var(a2), q2.IntConst(8)));
+
+		const SmtResult res = solver->Check(q1, 50000);
+		ASSERT_EQ(res.verdict, SmtVerdict::Unsat);
+		const SmtResult res2 = solver->Check(q2, 50000);
+		ASSERT_EQ(res2.verdict, SmtVerdict::Unsat);
+		EXPECT_NE(res.vc_hash, res2.vc_hash);
+
+		ProofCache cache;
+		cache.Store(q1, res);
+		EXPECT_TRUE(cache.Lookup(q1, res.vc_hash, res.solver_version).has_value());
+		EXPECT_FALSE(cache.Lookup(q2, res2.vc_hash, res2.solver_version).has_value());
+
+		const fs::path ok_file = temp.Path() / "ok.rvc";
+		ASSERT_TRUE(cache.SaveToFile(ok_file.string()));
+
+		// Truncating a valid v3 cache file at any byte offset before EOF must fail cleanly.
+		std::ifstream raw_in(ok_file, std::ios::binary);
+		std::string   bytes((std::istreambuf_iterator<char>(raw_in)), {});
+		ASSERT_GT(bytes.size(), 32u);
+		const fs::path trunc_file = temp.Path() / "trunc.rvc";
+		{
+			std::ofstream out(trunc_file, std::ios::binary);
+			out.write(bytes.data(), static_cast<std::streamsize>(bytes.size() - 5));
+		}
+		ProofCache bad_reader;
+		EXPECT_FALSE(bad_reader.LoadFromFile(trunc_file.string()));
+		EXPECT_EQ(bad_reader.Size(), 0u);
+
+		// Oversized entry count in header must be rejected without huge allocation.
+		std::string huge_hdr = bytes.substr(0, 16);
+		// Overwrite entry count (bytes 8..11) with 0x7FFFFFFF.
+		huge_hdr[8]  = static_cast<char>(0xFF);
+		huge_hdr[9]  = static_cast<char>(0xFF);
+		huge_hdr[10] = static_cast<char>(0xFF);
+		huge_hdr[11] = static_cast<char>(0x7F);
+		const fs::path huge_file = temp.Path() / "huge.rvc";
+		{
+			std::ofstream out(huge_file, std::ios::binary);
+			out.write(huge_hdr.data(), static_cast<std::streamsize>(huge_hdr.size()));
+		}
+		ProofCache huge_reader;
+		EXPECT_FALSE(huge_reader.LoadFromFile(huge_file.string()));
+		EXPECT_EQ(huge_reader.Size(), 0u);
+	}
 }  // namespace

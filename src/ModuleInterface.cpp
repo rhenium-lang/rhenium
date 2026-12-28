@@ -1,5 +1,6 @@
 #include "ModuleInterface.h"
 
+#include "DocComments.h"
 #include "Literals.h"
 #include "Source.h"
 
@@ -1396,5 +1397,163 @@ namespace Rhenium
 		if (loaded)
 			loaded->source_path = path;
 		return loaded;
+	}
+
+	std::string CompanionDocPathForInterface(std::string_view rhi_path)
+	{
+		if (rhi_path.size() >= 4
+		    && rhi_path.compare(rhi_path.size() - 4, 4, ".rhi") == 0)
+			return std::string(rhi_path.substr(0, rhi_path.size() - 4)) + ".rhidoc";
+		return std::string(rhi_path) + ".rhidoc";
+	}
+
+	std::vector<std::uint8_t> SerializeModuleDocCompanion(
+		const Module&    module,
+		std::string_view source,
+		std::uint64_t    interface_hash
+	)
+	{
+		constexpr std::uint8_t  kDocMagic[4] = {'R', 'H', 'I', 'D'};
+		constexpr std::uint32_t kDocVer      = 1;
+
+		BinaryWriter w;
+		for (std::uint8_t b: kDocMagic)
+			w.U8(b);
+		w.U32(kDocVer);
+		w.U64(interface_hash);
+		w.String(module.name);
+		w.String(NormalizeDocumentation(source, module.doc));
+
+		std::vector<std::pair<std::string, std::string>> entries;
+		auto push_doc = [&](std::string path, DocRange range)
+		{
+			std::string norm = NormalizeDocumentation(source, range);
+			if (!norm.empty())
+				entries.emplace_back(std::move(path), std::move(norm));
+		};
+		for (const auto& decl: module.declarations)
+		{
+			if (!decl)
+				continue;
+			if (decl->function && decl->function->is_pub)
+				push_doc(decl->function->name, decl->doc);
+			else if (decl->structure && decl->structure->is_pub)
+			{
+				const StructDecl& st = *decl->structure;
+				push_doc(st.name, decl->doc);
+				for (const StructField& f: st.fields)
+					push_doc(st.name + "." + f.name, f.doc);
+			}
+			else if (decl->enumeration && decl->enumeration->is_pub)
+			{
+				const EnumDecl& en = *decl->enumeration;
+				push_doc(en.name, decl->doc);
+				for (const EnumCase& c: en.cases)
+					push_doc(en.name + "." + c.name, c.doc);
+			}
+			else if (decl->tagged_union && decl->tagged_union->is_pub)
+			{
+				const UnionDecl& un = *decl->tagged_union;
+				push_doc(un.name, decl->doc);
+				for (const UnionVariant& v: un.variants)
+					push_doc(un.name + "." + v.name, v.doc);
+			}
+			else if (decl->type_alias && decl->type_alias->is_pub)
+				push_doc(decl->type_alias->name, decl->doc);
+			else if (decl->global && decl->global->is_pub)
+				push_doc(decl->global->name, decl->doc);
+		}
+		std::sort(
+			entries.begin(),
+			entries.end(),
+			[](const auto& a, const auto& b) { return a.first < b.first; }
+		);
+		w.U32(static_cast<std::uint32_t>(entries.size()));
+		for (const auto& [k, v]: entries)
+		{
+			w.String(k);
+			w.String(v);
+		}
+		return w.Bytes();
+	}
+
+	std::optional<ModuleDocCompanion> DeserializeModuleDocCompanion(
+		const std::uint8_t* data,
+		std::size_t         size,
+		std::string&        error_out
+	)
+	{
+		if (!data || size < 16)
+		{
+			error_out = "module documentation companion is truncated";
+			return std::nullopt;
+		}
+		if (data[0] != 'R' || data[1] != 'H' || data[2] != 'I' || data[3] != 'D')
+		{
+			error_out = "invalid module documentation companion magic";
+			return std::nullopt;
+		}
+		BinaryReader r(data + 4, size - 4);
+		const std::uint32_t ver = r.U32();
+		if (!r.Ok() || ver != 1)
+		{
+			error_out = "unsupported module documentation companion version";
+			return std::nullopt;
+		}
+		ModuleDocCompanion out;
+		out.interface_hash       = r.U64();
+		out.module_name          = r.String();
+		out.module_documentation = r.String();
+		const std::uint32_t count = r.U32();
+		if (!r.Ok() || count > kMaxVecItems)
+		{
+			error_out = "invalid documentation entry count in companion";
+			return std::nullopt;
+		}
+		for (std::uint32_t i = 0; i < count && r.Ok(); ++i)
+		{
+			std::string key = r.String();
+			std::string doc = r.String();
+			if (!r.Ok())
+				break;
+			if (!out.item_documentation.emplace(std::move(key), std::move(doc)).second)
+			{
+				error_out = "duplicate entry in module documentation companion";
+				return std::nullopt;
+			}
+		}
+		if (!r.Ok() || !r.AtEnd())
+		{
+			error_out = r.Ok() ? "trailing bytes in module documentation companion" : r.Error();
+			return std::nullopt;
+		}
+		return out;
+	}
+
+	std::optional<ModuleDocCompanion> ReadModuleDocCompanionFile(
+		const std::string& path,
+		std::string&       error_out
+	)
+	{
+		std::ifstream in(path, std::ios::binary | std::ios::ate);
+		if (!in)
+		{
+			error_out = "cannot open documentation companion `" + path + "`";
+			return std::nullopt;
+		}
+		const std::streamsize file_size = in.tellg();
+		if (file_size < 0 || file_size > 32 * 1024 * 1024)
+		{
+			error_out = "invalid documentation companion file size";
+			return std::nullopt;
+		}
+		std::vector<std::uint8_t> bytes(static_cast<std::size_t>(file_size));
+		in.seekg(0, std::ios::beg);
+		if (file_size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), file_size))
+		{
+			error_out = "failed while reading documentation companion";
+			return std::nullopt;
+		}
+		return DeserializeModuleDocCompanion(bytes.data(), bytes.size(), error_out);
 	}
 }  // namespace Rhenium

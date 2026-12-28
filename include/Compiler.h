@@ -27,6 +27,7 @@ namespace Rhenium
 		std::optional<std::string> header_path;
 		std::optional<std::string> interface_path;
 		std::optional<std::string> certificate_path;
+		std::optional<std::string> doc_ir_path;
 		std::vector<std::string>   module_paths;
 		std::vector<std::string>   extra_link_inputs;
 		std::string                target_triple;
@@ -59,6 +60,7 @@ namespace Rhenium
 		bool                                       header_emitted        = false;
 		bool                                       interface_emitted     = false;
 		bool                                       certificate_emitted   = false;
+		bool                                       doc_ir_emitted        = false;
 		bool                                       linked_output_emitted = false;
 		bool                                       executable_linked     = false;
 		std::optional<TranslationValidationResult> translation_validation;

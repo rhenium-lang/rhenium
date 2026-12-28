@@ -758,4 +758,29 @@ void g() modifies; stack_limit 64 {}
 			EXPECT_TRUE(HasErrors(bad_tf.result.diagnostics));
 		}
 	}
+
+	TEST(RheniumParser, TerminatesCleanlyOnMalformedLutStructUnionAndMatch)
+	{
+		// Using keyword `lut` as an identifier must emit diagnostics and terminate (never hang).
+		{
+			Parsed bad_lut = Parse("u8 f(const u8[64] lut, u6 idx) { return lut[usize(idx)]; }\n");
+			EXPECT_TRUE(HasErrors(bad_lut.result.diagnostics));
+		}
+		{
+			Parsed bad_lut_body = Parse("u8 f() { return lut(default = 0) { @@@ }; }\n");
+			EXPECT_TRUE(HasErrors(bad_lut_body.result.diagnostics));
+		}
+		{
+			Parsed bad_struct = Parse("struct S { @@@ }\n");
+			EXPECT_TRUE(HasErrors(bad_struct.result.diagnostics));
+		}
+		{
+			Parsed bad_union = Parse("union U { @@@ }\n");
+			EXPECT_TRUE(HasErrors(bad_union.result.diagnostics));
+		}
+		{
+			Parsed bad_match = Parse("void f(u8 x) { match x { @@@ } }\n");
+			EXPECT_TRUE(HasErrors(bad_match.result.diagnostics));
+		}
+	}
 }  // namespace

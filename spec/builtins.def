@@ -1,0 +1,1925 @@
+# Rhenium Canonical Builtins Catalog (Single Source of Truth)
+#
+# Drives:
+# - include/generated/BuiltinsCatalog.inc (LSP hover/completions,
+#   StandardLibrary.h hosted I/O & reserved names, Semantics.cpp pure-intrinsic table)
+# - structured HTML builtin reference pages (rhenium-doc)
+# - Agent-ready Markdown reference pages + llms-full.txt
+# - Extracted compiler-checked doctests (rheniumc --check)
+
+# ============================================================================
+# 1. Memory, Endianness, Cache Prefetch, and Raw Pointer Escape
+# ============================================================================
+
+[[builtin]]
+id = LoadLe16
+name = load_le16
+kind = intrinsic
+category = memory_endian
+signature = u16 load_le16(const u8[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + 2 <= seq.len
+secret = Secret bytes produce secret u16; offset must be public.
+x86_64 = movzx / mov (unaligned)
+aarch64 = ldrh (unaligned)
+summary = Bounds-proved unaligned 16-bit little-endian load from a byte slice or array.
+example_begin check
+pub u16 read_u16_le(const u8[] buf)
+requires buf.len >= 2
+{
+    return load_le16(buf, 0);
+}
+example_end
+
+[[builtin]]
+id = LoadLe32
+name = load_le32
+kind = intrinsic
+category = memory_endian
+signature = u32 load_le32(const u8[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + 4 <= seq.len
+secret = Secret bytes produce secret u32; offset must be public.
+x86_64 = mov (unaligned)
+aarch64 = ldr w (unaligned)
+summary = Bounds-proved unaligned 32-bit little-endian load from a byte slice or array.
+example_begin check
+pub u32 read_u32_le(const u8[] buf, usize pos)
+requires buf.len >= 4 && pos <= buf.len - 4
+{
+    return load_le32(buf, pos);
+}
+example_end
+
+[[builtin]]
+id = LoadLe64
+name = load_le64
+kind = intrinsic
+category = memory_endian
+signature = u64 load_le64(const u8[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + 8 <= seq.len
+secret = Secret bytes produce secret u64; offset must be public.
+x86_64 = mov (unaligned)
+aarch64 = ldr x (unaligned)
+summary = Bounds-proved unaligned 64-bit little-endian load from a byte slice or array.
+
+[[builtin]]
+id = LoadBe16
+name = load_be16
+kind = intrinsic
+category = memory_endian
+signature = u16 load_be16(const u8[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + 2 <= seq.len
+secret = Secret bytes produce secret u16; offset must be public.
+x86_64 = mov + rol r16, 8
+aarch64 = ldrh + rev16
+summary = Bounds-proved unaligned 16-bit big-endian load from a byte slice or array.
+
+[[builtin]]
+id = LoadBe32
+name = load_be32
+kind = intrinsic
+category = memory_endian
+signature = u32 load_be32(const u8[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + 4 <= seq.len
+secret = Secret bytes produce secret u32; offset must be public.
+x86_64 = movbe / mov + bswap
+aarch64 = ldr + rev
+summary = Bounds-proved unaligned 32-bit big-endian load from a byte slice or array.
+example_begin check
+pub u32 read_png_chunk_len(const u8[] header)
+requires header.len >= 8
+{
+    return load_be32(header, 0);
+}
+example_end
+
+[[builtin]]
+id = LoadBe64
+name = load_be64
+kind = intrinsic
+category = memory_endian
+signature = u64 load_be64(const u8[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + 8 <= seq.len
+secret = Secret bytes produce secret u64; offset must be public.
+x86_64 = movbe / mov + bswap
+aarch64 = ldr + rev
+summary = Bounds-proved unaligned 64-bit big-endian load from a byte slice or array.
+
+[[builtin]]
+id = StoreLe16
+name = store_le16
+kind = intrinsic
+category = memory_endian
+signature = void store_le16(u8[] seq, usize offset, u16 val)
+pure = false
+unsafe = false
+obligations = offset + 2 <= seq.len
+secret = Secret value requires secret destination; offset must be public.
+x86_64 = mov (unaligned)
+aarch64 = strh (unaligned)
+summary = Bounds-proved unaligned 16-bit little-endian store into a mutable byte slice or array.
+
+[[builtin]]
+id = StoreLe32
+name = store_le32
+kind = intrinsic
+category = memory_endian
+signature = void store_le32(u8[] seq, usize offset, u32 val)
+pure = false
+unsafe = false
+obligations = offset + 4 <= seq.len
+secret = Secret value requires secret destination; offset must be public.
+x86_64 = mov (unaligned)
+aarch64 = str w (unaligned)
+summary = Bounds-proved unaligned 32-bit little-endian store into a mutable byte slice or array.
+example_begin check
+pub void write_u32_le(u8[] dst, u32 val)
+requires dst.len >= 4
+modifies dst
+{
+    store_le32(dst, 0, val);
+}
+example_end
+
+[[builtin]]
+id = StoreLe64
+name = store_le64
+kind = intrinsic
+category = memory_endian
+signature = void store_le64(u8[] seq, usize offset, u64 val)
+pure = false
+unsafe = false
+obligations = offset + 8 <= seq.len
+secret = Secret value requires secret destination; offset must be public.
+x86_64 = mov (unaligned)
+aarch64 = str x (unaligned)
+summary = Bounds-proved unaligned 64-bit little-endian store into a mutable byte slice or array.
+
+[[builtin]]
+id = StoreBe16
+name = store_be16
+kind = intrinsic
+category = memory_endian
+signature = void store_be16(u8[] seq, usize offset, u16 val)
+pure = false
+unsafe = false
+obligations = offset + 2 <= seq.len
+secret = Secret value requires secret destination; offset must be public.
+x86_64 = rol r16, 8 + mov
+aarch64 = rev16 + strh
+summary = Bounds-proved unaligned 16-bit big-endian store into a mutable byte slice or array.
+
+[[builtin]]
+id = StoreBe32
+name = store_be32
+kind = intrinsic
+category = memory_endian
+signature = void store_be32(u8[] seq, usize offset, u32 val)
+pure = false
+unsafe = false
+obligations = offset + 4 <= seq.len
+secret = Secret value requires secret destination; offset must be public.
+x86_64 = movbe / bswap + mov
+aarch64 = rev + str
+summary = Bounds-proved unaligned 32-bit big-endian store into a mutable byte slice or array.
+
+[[builtin]]
+id = StoreBe64
+name = store_be64
+kind = intrinsic
+category = memory_endian
+signature = void store_be64(u8[] seq, usize offset, u64 val)
+pure = false
+unsafe = false
+obligations = offset + 8 <= seq.len
+secret = Secret value requires secret destination; offset must be public.
+x86_64 = movbe / bswap + mov
+aarch64 = rev + str
+summary = Bounds-proved unaligned 64-bit big-endian store into a mutable byte slice or array.
+
+[[builtin]]
+id = PrefetchRead
+name = prefetch_read
+kind = intrinsic
+category = memory_endian
+signature = void prefetch_read(const T[] seq, usize offset)
+pure = false
+unsafe = false
+obligations = offset < seq.len
+secret = Offset must be public (memory address side-channel protection).
+x86_64 = prefetcht0
+aarch64 = prfm pldl1keep
+summary = Bounds-proved read cache prefetch hint at element `offset` of `seq`.
+
+[[builtin]]
+id = PrefetchWrite
+name = prefetch_write
+kind = intrinsic
+category = memory_endian
+signature = void prefetch_write(T[] seq, usize offset)
+pure = false
+unsafe = false
+obligations = offset < seq.len
+secret = Offset must be public (memory address side-channel protection).
+x86_64 = prefetchw / prefetcht0
+aarch64 = prfm pstl1keep
+summary = Bounds-proved write-intent cache prefetch hint at element `offset` of `seq`.
+
+[[builtin]]
+id = RawPtr
+name = raw_ptr
+kind = intrinsic
+category = memory_endian
+signature = T* raw_ptr(T[] seq)
+pure = false
+unsafe = true
+obligations = Must execute inside an `unsafe` block or `unsafe` function.
+secret = Preserves `const` and `secret` element qualification on the resulting pointer.
+x86_64 = extractvalue ptr (zero instructions)
+aarch64 = extractvalue ptr (zero instructions)
+summary = Extracts the raw base pointer from a slice or array inside an explicit `unsafe` boundary for FFI interop.
+
+# ============================================================================
+# 2. Multi-Precision Carry / Borrow and Widening Multiplication
+# ============================================================================
+
+[[builtin]]
+id = AddcU32
+name = addc_u32
+kind = intrinsic
+category = wide_arithmetic
+signature = u32 addc_u32(u32 a, u32 b, u32 carry_in, out u32 carry_out)
+pure = false
+unsafe = false
+obligations = carry_in <= 1 (ensures carry_out <= 1)
+secret = Constant-time; secret operands propagate to result and `carry_out`.
+x86_64 = adc r32, r32
+aarch64 = adcs w, w, w
+summary = 32-bit add-with-carry returning wrapped low sum and writing `carry_out` in `0..=1`.
+
+[[builtin]]
+id = AddcU64
+name = addc_u64
+kind = intrinsic
+category = wide_arithmetic
+signature = u64 addc_u64(u64 a, u64 b, u64 carry_in, out u64 carry_out)
+pure = false
+unsafe = false
+obligations = carry_in <= 1 (ensures carry_out <= 1)
+secret = Constant-time; secret operands propagate to result and `carry_out`.
+x86_64 = adc r64, r64 / adcx
+aarch64 = adcs x, x, x
+summary = 64-bit add-with-carry returning wrapped low sum and writing `carry_out` in `0..=1`.
+example_begin check
+pub u64 add128_lo(u64 a_lo, u64 a_hi, u64 b_lo, u64 b_hi, out u64 sum_hi)
+{
+    u64 carry = 0;
+    const u64 lo = addc_u64(a_lo, b_lo, 0, carry);
+    u64 c2 = 0;
+    sum_hi = addc_u64(a_hi, b_hi, carry, c2);
+    return lo;
+}
+example_end
+
+[[builtin]]
+id = SubbU32
+name = subb_u32
+kind = intrinsic
+category = wide_arithmetic
+signature = u32 subb_u32(u32 a, u32 b, u32 borrow_in, out u32 borrow_out)
+pure = false
+unsafe = false
+obligations = borrow_in <= 1 (ensures borrow_out <= 1)
+secret = Constant-time; secret operands propagate to result and `borrow_out`.
+x86_64 = sbb r32, r32
+aarch64 = sbcs w, w, w
+summary = 32-bit subtract-with-borrow returning wrapped difference and writing `borrow_out` in `0..=1`.
+
+[[builtin]]
+id = SubbU64
+name = subb_u64
+kind = intrinsic
+category = wide_arithmetic
+signature = u64 subb_u64(u64 a, u64 b, u64 borrow_in, out u64 borrow_out)
+pure = false
+unsafe = false
+obligations = borrow_in <= 1 (ensures borrow_out <= 1)
+secret = Constant-time; secret operands propagate to result and `borrow_out`.
+x86_64 = sbb r64, r64
+aarch64 = sbcs x, x, x
+summary = 64-bit subtract-with-borrow returning wrapped difference and writing `borrow_out` in `0..=1`.
+
+[[builtin]]
+id = MulWideU32
+name = mul_wide_u32
+kind = intrinsic
+category = wide_arithmetic
+signature = u32 mul_wide_u32(u32 a, u32 b, out u32 hi)
+pure = false
+unsafe = false
+obligations = None (exact full-width 64-bit product never overflows)
+secret = Constant-time; secret operands propagate to return value and `hi`.
+x86_64 = mul r32
+aarch64 = umull x, w, w
+summary = Full 32x32->64 unsigned multiply returning the low 32 bits and writing the high 32 bits to `hi`.
+
+[[builtin]]
+id = MulWideU64
+name = mul_wide_u64
+kind = intrinsic
+category = wide_arithmetic
+signature = u64 mul_wide_u64(u64 a, u64 b, out u64 hi)
+pure = false
+unsafe = false
+obligations = None (exact full-width 128-bit product never overflows)
+secret = Constant-time; secret operands propagate to return value and `hi`.
+x86_64 = mul r64 / mulx
+aarch64 = mul + umulh
+summary = Full 64x64->128 unsigned multiply returning the low 64 bits and writing the high 64 bits to `hi`.
+example_begin check
+pub u64 poly_mul_step(u64 a, u64 b, out u64 hi)
+{
+    return mul_wide_u64(a, b, hi);
+}
+example_end
+
+[[builtin]]
+id = MulWideI64
+name = mul_wide_i64
+kind = intrinsic
+category = wide_arithmetic
+signature = u64 mul_wide_i64(i64 a, i64 b, out i64 hi)
+pure = false
+unsafe = false
+obligations = None (exact full-width 128-bit signed product never overflows)
+secret = Constant-time; secret operands propagate to return value and `hi`.
+x86_64 = imul r64
+aarch64 = mul + smulh
+summary = Full 64x64->128 signed multiply returning the unsigned low 64 bits and writing the signed high 64 bits to `hi`.
+
+[[builtin]]
+id = UmulhU64
+name = umulh_u64
+kind = intrinsic
+category = wide_arithmetic
+signature = u64 umulh_u64(u64 a, u64 b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; secret operands propagate to return value.
+x86_64 = mul r64 (rdx)
+aarch64 = umulh x, x, x
+summary = Returns the upper 64 bits of the unsigned 64x64->128 product `floor((a * b) / 2^64)`.
+
+[[builtin]]
+id = SmulhI64
+name = smulh_i64
+kind = intrinsic
+category = wide_arithmetic
+signature = i64 smulh_i64(i64 a, i64 b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; secret operands propagate to return value.
+x86_64 = imul r64 (rdx)
+aarch64 = smulh x, x, x
+summary = Returns the upper 64 bits of the signed 64x64->128 product.
+
+# ============================================================================
+# 3. Bit Manipulation, Rotates, Counting, Swaps, and BMI2
+# ============================================================================
+
+[[builtin]]
+id = Rotl32
+name = rotl32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 rotl32(u32 x, u32 shift)
+pure = true
+unsafe = false
+obligations = shift < 32
+secret = Secret `x` allowed (returns `secret u32`); `shift` must be public.
+x86_64 = rol r32, cl / imm8
+aarch64 = ror w, w, #(32 - shift)
+summary = Bitwise left rotation of a 32-bit unsigned integer by `shift` bits (`shift < 32`).
+example_begin check
+pub u32 chacha_rot(u32 x)
+{
+    return rotl32(x, 16);
+}
+example_end
+
+[[builtin]]
+id = Rotr32
+name = rotr32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 rotr32(u32 x, u32 shift)
+pure = true
+unsafe = false
+obligations = shift < 32
+secret = Secret `x` allowed (returns `secret u32`); `shift` must be public.
+x86_64 = ror r32, cl / imm8
+aarch64 = ror w, w, shift
+summary = Bitwise right rotation of a 32-bit unsigned integer by `shift` bits (`shift < 32`).
+
+[[builtin]]
+id = Rotl64
+name = rotl64
+kind = intrinsic
+category = bit_manipulation
+signature = u64 rotl64(u64 x, u32 shift)
+pure = true
+unsafe = false
+obligations = shift < 64
+secret = Secret `x` allowed (returns `secret u64`); `shift` must be public.
+x86_64 = rol r64, cl / imm8
+aarch64 = ror x, x, #(64 - shift)
+summary = Bitwise left rotation of a 64-bit unsigned integer by `shift` bits (`shift < 64`).
+example_begin check
+pub u64 siphash_rot(u64 x, u32 n)
+requires n < 64
+{
+    return rotl64(x, n);
+}
+example_end
+
+[[builtin]]
+id = Rotr64
+name = rotr64
+kind = intrinsic
+category = bit_manipulation
+signature = u64 rotr64(u64 x, u32 shift)
+pure = true
+unsafe = false
+obligations = shift < 64
+secret = Secret `x` allowed (returns `secret u64`); `shift` must be public.
+x86_64 = ror r64, cl / imm8
+aarch64 = ror x, x, shift
+summary = Bitwise right rotation of a 64-bit unsigned integer by `shift` bits (`shift < 64`).
+
+[[builtin]]
+id = Ctz32
+name = ctz32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 ctz32(u32 x)
+pure = true
+unsafe = false
+obligations = None (total: returns 32 when `x == 0`; prover knows `result <= 32`)
+secret = Allowed on public values; constant-time propagation on `secret u32`.
+x86_64 = tzcnt r32 / bsf + cmov
+aarch64 = rbit + clz
+summary = Counts trailing zero bits of a 32-bit unsigned integer (`0..=32`, well-defined at zero).
+
+[[builtin]]
+id = Ctz64
+name = ctz64
+kind = intrinsic
+category = bit_manipulation
+signature = u32 ctz64(u64 x)
+pure = true
+unsafe = false
+obligations = None (total: returns 64 when `x == 0`; prover knows `result <= 64`)
+secret = Allowed on public values; constant-time propagation on `secret u64`.
+x86_64 = tzcnt r64 / bsf + cmov
+aarch64 = rbit + clz
+summary = Counts trailing zero bits of a 64-bit unsigned integer (`0..=64`, well-defined at zero).
+
+[[builtin]]
+id = Clz32
+name = clz32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 clz32(u32 x)
+pure = true
+unsafe = false
+obligations = None (total: returns 32 when `x == 0`; prover knows `result <= 32`)
+secret = Allowed on public values; constant-time propagation on `secret u32`.
+x86_64 = lzcnt r32 / bsr + cmov
+aarch64 = clz w, w
+summary = Counts leading zero bits of a 32-bit unsigned integer (`0..=32`, well-defined at zero).
+
+[[builtin]]
+id = Clz64
+name = clz64
+kind = intrinsic
+category = bit_manipulation
+signature = u32 clz64(u64 x)
+pure = true
+unsafe = false
+obligations = None (total: returns 64 when `x == 0`; prover knows `result <= 64`)
+secret = Allowed on public values; constant-time propagation on `secret u64`.
+x86_64 = lzcnt r64 / bsr + cmov
+aarch64 = clz x, x
+summary = Counts leading zero bits of a 64-bit unsigned integer (`0..=64`, well-defined at zero).
+
+[[builtin]]
+id = Popcnt32
+name = popcnt32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 popcnt32(u32 x)
+pure = true
+unsafe = false
+obligations = None (prover knows `result <= 32`)
+secret = Constant-time; secret `x` yields `secret u32`.
+x86_64 = popcnt r32 / SWAR fallback
+aarch64 = cnt + addv
+summary = Counts the number of set bits in a 32-bit unsigned integer (`0..=32`).
+
+[[builtin]]
+id = Popcnt64
+name = popcnt64
+kind = intrinsic
+category = bit_manipulation
+signature = u32 popcnt64(u64 x)
+pure = true
+unsafe = false
+obligations = None (prover knows `result <= 64`)
+secret = Constant-time; secret `x` yields `secret u32`.
+x86_64 = popcnt r64 / SWAR fallback
+aarch64 = cnt + addv
+summary = Counts the number of set bits in a 64-bit unsigned integer (`0..=64`).
+
+[[builtin]]
+id = Bswap16
+name = bswap16
+kind = intrinsic
+category = bit_manipulation
+signature = u16 bswap16(u16 x)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = rol r16, 8
+aarch64 = rev16
+summary = Reverses the byte order of a 16-bit unsigned integer.
+
+[[builtin]]
+id = Bswap32
+name = bswap32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 bswap32(u32 x)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = bswap r32
+aarch64 = rev w, w
+summary = Reverses the byte order of a 32-bit unsigned integer.
+
+[[builtin]]
+id = Bswap64
+name = bswap64
+kind = intrinsic
+category = bit_manipulation
+signature = u64 bswap64(u64 x)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = bswap r64
+aarch64 = rev x, x
+summary = Reverses the byte order of a 64-bit unsigned integer.
+
+[[builtin]]
+id = Bitreverse32
+name = bitreverse32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 bitreverse32(u32 x)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = SWAR bit-reversal sequence
+aarch64 = rbit w, w
+summary = Reverses all 32 bits of an unsigned integer (used in Huffman/DEFLATE bit streams).
+
+[[builtin]]
+id = Bitreverse64
+name = bitreverse64
+kind = intrinsic
+category = bit_manipulation
+signature = u64 bitreverse64(u64 x)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = SWAR bit-reversal sequence
+aarch64 = rbit x, x
+summary = Reverses all 64 bits of an unsigned integer.
+
+[[builtin]]
+id = Pext32
+name = pext32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 pext32(u32 x, u32 mask)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time software fallback or BMI2 hardware instruction; propagates `secret`.
+x86_64 = pext r32 (with bmi2) / branchless fallback
+aarch64 = branchless parallel-extract fallback
+summary = Parallel bit extract: gathers bits of `x` selected by `mask` into contiguous low bits.
+
+[[builtin]]
+id = Pext64
+name = pext64
+kind = intrinsic
+category = bit_manipulation
+signature = u64 pext64(u64 x, u64 mask)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time software fallback or BMI2 hardware instruction; propagates `secret`.
+x86_64 = pext r64 (with bmi2) / branchless fallback
+aarch64 = branchless parallel-extract fallback
+summary = 64-bit parallel bit extract (hardware BMI2 `pext` when `bmi2` is active, constant-time fallback otherwise).
+
+[[builtin]]
+id = Pdep32
+name = pdep32
+kind = intrinsic
+category = bit_manipulation
+signature = u32 pdep32(u32 x, u32 mask)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time software fallback or BMI2 hardware instruction; propagates `secret`.
+x86_64 = pdep r32 (with bmi2) / branchless fallback
+aarch64 = branchless parallel-deposit fallback
+summary = Parallel bit deposit: scatters contiguous low bits of `x` into positions set in `mask`.
+
+[[builtin]]
+id = Pdep64
+name = pdep64
+kind = intrinsic
+category = bit_manipulation
+signature = u64 pdep64(u64 x, u64 mask)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time software fallback or BMI2 hardware instruction; propagates `secret`.
+x86_64 = pdep r64 (with bmi2) / branchless fallback
+aarch64 = branchless parallel-deposit fallback
+summary = 64-bit parallel bit deposit (hardware BMI2 `pdep` when `bmi2` is active, constant-time fallback otherwise).
+
+# ============================================================================
+# 4. Cryptography, GF(2), Constant-Time Primitives, and CPU/Cfg Dispatch
+# ============================================================================
+
+[[builtin]]
+id = ClmulU64
+name = clmul_u64
+kind = intrinsic
+category = crypto_dispatch
+signature = u64 clmul_u64(u64 a, u64 b, out u64 hi)
+pure = false
+unsafe = false
+obligations = None (exact 128-bit carry-less product in GF(2)[x])
+secret = Constant-time across hardware and software paths; propagates `secret`.
+x86_64 = pclmulqdq (with pclmul) / constant-time fallback
+aarch64 = pmull (with pmull) / constant-time fallback
+summary = Carry-less 64x64->128 multiplication over GF(2) for CRC32 folding and GHASH/GCM.
+example_begin check
+pub u64 crc_fold_lo(u64 data, u64 poly, out u64 hi)
+{
+    return clmul_u64(data, poly, hi);
+}
+example_end
+
+[[builtin]]
+id = ClmulU64x2
+name = clmul_u64x2
+kind = intrinsic
+category = crypto_dispatch
+signature = u64x2 clmul_u64x2(u64x2 a, u64x2 b, u32 imm)
+pure = true
+unsafe = false
+obligations = imm must be a compile-time constant in {0x00, 0x01, 0x10, 0x11}
+secret = Constant-time; secret vectors propagate, `imm` must be public constant.
+x86_64 = pclmulqdq xmm, xmm, imm8 (with pclmul)
+aarch64 = pmull / pmull2 (with pmull)
+summary = 128-bit lane-selected carry-less multiply over GF(2) (`imm` selects lanes of `a` and `b`).
+example_begin check
+pub u64x2 ghash_lanes(u64x2 a, u64x2 b)
+{
+    return clmul_u64x2(a, b, 0x00);
+}
+example_end
+
+[[builtin]]
+id = CtSelect
+name = ct_select
+kind = intrinsic
+category = crypto_dispatch
+signature = T ct_select(bool cond, T a, T b)
+pure = true
+unsafe = false
+obligations = `a` and `b` must have identical scalar integer/bool base type
+secret = Safe on `secret bool` condition and `secret` operands; result is `secret` if any operand is `secret`.
+x86_64 = branchless mask / cmov (zero secret branches)
+aarch64 = csel (zero secret branches)
+summary = Constant-time branchless selection returning `a` when `cond` is true and `b` otherwise.
+example_begin check
+pub secret u32 ct_pick(secret bool pick_a, secret u32 a, secret u32 b)
+{
+    return ct_select(pick_a, a, b);
+}
+example_end
+
+[[builtin]]
+id = Declassify
+name = declassify
+kind = intrinsic
+category = crypto_dispatch
+signature = T declassify(secret T value)
+pure = true
+unsafe = false
+obligations = Explicit audit boundary converting `secret T` to public `T`
+secret = Strips top-level `secret` taint at an intentional ciphertext, tag, or verified-equality boundary.
+x86_64 = zero instructions (type-system boundary)
+aarch64 = zero instructions (type-system boundary)
+summary = Explicitly removes `secret` taint from a value at an audited public output boundary (such as a MAC tag).
+
+[[builtin]]
+id = CpuHas
+name = cpu_has
+kind = intrinsic
+category = crypto_dispatch
+signature = bool cpu_has(string feature_list)
+pure = true
+unsafe = false
+obligations = Argument must be a string literal of known CPU features (e.g. `"avx2"`, `"pclmul"`, `"pmull"`, `"neon"`)
+secret = Always returns public `bool`.
+x86_64 = cached cpuid + xgetbv probe
+aarch64 = cached getauxval(AT_HWCAP) probe
+summary = Cached runtime CPU feature probe; proving `cpu_has("...")` true statically unlocks calling matching `target_feature("...")` functions.
+example_begin check
+target_feature("avx2") u32 avx2_fast(u32 x) { return x; }
+
+pub u32 dispatch_example(u32 x)
+{
+    if (cpu_has("avx2")) {
+        return avx2_fast(x);
+    }
+    return x;
+}
+example_end
+
+[[builtin]]
+id = Cfg
+name = cfg
+kind = intrinsic
+category = crypto_dispatch
+signature = bool cfg(string flag_name)
+pure = true
+unsafe = false
+obligations = Argument must be a string literal flag name (set via `--cfg NAME[=true|false]` or `-D NAME`)
+secret = Always returns compile-time public `bool`.
+x86_64 = compile-time constant fold (dead branch pruned)
+aarch64 = compile-time constant fold (dead branch pruned)
+summary = Evaluates a compile-time boolean configuration flag; dead branches are eliminated prior to verification and codegen.
+example_begin check
+pub u32 select_strategy(u32 x)
+{
+    if (cfg("FAST_PATH")) {
+        return x;
+    }
+    return x;
+}
+example_end
+
+# ============================================================================
+# 5. IEEE 754 Floating-Point Classification and Rounding
+# ============================================================================
+
+[[builtin]]
+id = Finite
+name = finite
+kind = intrinsic
+category = floating_point
+signature = bool finite(float x)
+pure = true
+unsafe = false
+obligations = None (discharges finiteness preconditions for float-to-integer conversions)
+secret = Constant-time bitmask test; propagates `secret` if operand is `secret`.
+x86_64 = exponent bitmask check (ucomiss/ucomisd-free)
+aarch64 = exponent bitmask check
+summary = Returns true iff `x` is finite (neither NaN nor +/-infinity), establishing prover finiteness facts.
+example_begin check
+pub i32 safe_trunc(float64 x)
+requires finite(x) && x >= -1000.0 && x <= 1000.0
+{
+    return i32(trunc(x));
+}
+example_end
+
+[[builtin]]
+id = Trunc
+name = trunc
+kind = intrinsic
+category = floating_point
+signature = float trunc(float x)
+pure = true
+unsafe = false
+obligations = None (preserves finiteness and narrows interval toward zero)
+secret = Propagates `secret`.
+x86_64 = roundss / roundsd (or llvm.trunc)
+aarch64 = frintz
+summary = Rounds a floating-point value toward zero to an integral floating-point value.
+
+[[builtin]]
+id = Floor
+name = floor
+kind = intrinsic
+category = floating_point
+signature = float floor(float x)
+pure = true
+unsafe = false
+obligations = None
+secret = Propagates `secret`.
+x86_64 = roundss / roundsd (or llvm.floor)
+aarch64 = frintm
+summary = Rounds a floating-point value toward -infinity to an integral floating-point value.
+
+[[builtin]]
+id = Ceil
+name = ceil
+kind = intrinsic
+category = floating_point
+signature = float ceil(float x)
+pure = true
+unsafe = false
+obligations = None
+secret = Propagates `secret`.
+x86_64 = roundss / roundsd (or llvm.ceil)
+aarch64 = frintp
+summary = Rounds a floating-point value toward +infinity to an integral floating-point value.
+
+[[builtin]]
+id = Round
+name = round
+kind = intrinsic
+category = floating_point
+signature = float round(float x)
+pure = true
+unsafe = false
+obligations = None
+secret = Propagates `secret`.
+x86_64 = llvm.round
+aarch64 = frinta
+summary = Rounds a floating-point value to the nearest integral value (ties away from zero).
+
+# ============================================================================
+# 6. Portable SIMD Memory Operations
+# ============================================================================
+
+[[builtin]]
+id = Vload
+name = vload
+kind = intrinsic
+category = simd_memory
+signature = VecT vload(VecT, const T[] seq, usize offset)
+pure = true
+unsafe = false
+obligations = offset + VecT.lanes <= seq.len
+secret = Secret elements yield `secret VecT`; `offset` must be public.
+x86_64 = movdqu / vmovdqu (unaligned vector load)
+aarch64 = ld1 {v0.16b}
+summary = Bounds-proved SIMD vector load of `VecT.lanes` contiguous elements starting at `seq[offset]`.
+example_begin check
+pub u8x16 load_chunk(const u8[] buf, usize pos)
+requires buf.len >= 16 && pos <= buf.len - 16
+{
+    return vload(u8x16, buf, pos);
+}
+example_end
+
+[[builtin]]
+id = VloadBytes
+name = vload_bytes
+kind = intrinsic
+category = simd_memory
+signature = VecT vload_bytes(VecT, const u8[] bytes, usize offset)
+pure = true
+unsafe = false
+obligations = offset + sizeof(VecT) <= bytes.len
+secret = Secret bytes yield `secret VecT`; `offset` must be public.
+x86_64 = movdqu / vmovdqu
+aarch64 = ld1 {v0.16b}
+summary = Bounds-proved unaligned SIMD vector load directly from a byte slice (`sizeof(VecT)` bytes).
+
+[[builtin]]
+id = VloadPartial
+name = vload_partial
+kind = intrinsic
+category = simd_memory
+signature = VecT vload_partial(VecT, const T[] seq, usize offset, usize count)
+pure = true
+unsafe = false
+obligations = count <= VecT.lanes && offset + count <= seq.len
+secret = Secret elements yield `secret VecT`; `offset` and `count` must be public.
+x86_64 = masked load / bounded scalar tail fill
+aarch64 = bounded lane load with zero fill
+summary = Bounds-proved masked SIMD load reading `count` lanes from `seq[offset..]` and zero-filling remaining lanes.
+
+[[builtin]]
+id = Vstore
+name = vstore
+kind = intrinsic
+category = simd_memory
+signature = void vstore(T[] seq, usize offset, VecT v)
+pure = false
+unsafe = false
+obligations = offset + VecT.lanes <= seq.len
+secret = Secret vector requires secret destination slice; `offset` must be public.
+x86_64 = movdqu / vmovdqu
+aarch64 = st1 {v0.16b}
+summary = Bounds-proved SIMD vector store writing all lanes of `v` into `seq[offset..]`.
+
+[[builtin]]
+id = VstoreBytes
+name = vstore_bytes
+kind = intrinsic
+category = simd_memory
+signature = void vstore_bytes(u8[] bytes, usize offset, VecT v)
+pure = false
+unsafe = false
+obligations = offset + sizeof(VecT) <= bytes.len
+secret = Secret vector requires secret destination bytes; `offset` must be public.
+x86_64 = movdqu / vmovdqu
+aarch64 = st1 {v0.16b}
+summary = Bounds-proved unaligned SIMD vector store directly into a mutable byte slice (`sizeof(VecT)` bytes).
+
+[[builtin]]
+id = VstoreStream
+name = vstore_stream
+kind = intrinsic
+category = simd_memory
+signature = void vstore_stream(T[] seq, usize offset, VecT v)
+pure = false
+unsafe = false
+obligations = offset + VecT.lanes <= seq.len
+secret = Secret vector requires secret destination slice; `offset` must be public.
+x86_64 = movntdq / vmovntdq (when aligned, `!nontemporal`)
+aarch64 = stnp (`!nontemporal`)
+summary = Bounds-proved non-temporal streaming SIMD store hinting cache bypass on large sequential writes.
+
+[[builtin]]
+id = VstorePartial
+name = vstore_partial
+kind = intrinsic
+category = simd_memory
+signature = void vstore_partial(T[] seq, usize offset, usize count, VecT v)
+pure = false
+unsafe = false
+obligations = count <= VecT.lanes && offset + count <= seq.len
+secret = Secret vector requires secret destination slice; `offset` and `count` must be public.
+x86_64 = masked store / bounded tail write
+aarch64 = bounded lane store
+summary = Bounds-proved masked SIMD store writing only the first `count` lanes of `v` into `seq[offset..]`.
+
+# ============================================================================
+# 7. Portable SIMD Arithmetic, Conversions, and Bitcasts
+# ============================================================================
+
+[[builtin]]
+id = VaddSat
+name = vadd_sat
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vadd_sat(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None (saturates at lane min/max; never overflows)
+secret = Constant-time; propagates `secret`.
+x86_64 = paddusb / paddsw / vpaddusw
+aarch64 = uqadd / sqadd
+summary = Lane-wise saturating integer vector addition.
+
+[[builtin]]
+id = VsubSat
+name = vsub_sat
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vsub_sat(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None (saturates at lane min/max; never underflows)
+secret = Constant-time; propagates `secret`.
+x86_64 = psubusb / psubsw / vpsubusw
+aarch64 = uqsub / sqsub
+summary = Lane-wise saturating integer vector subtraction.
+
+[[builtin]]
+id = Vmin
+name = vmin
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vmin(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = pminub / pminsd / minps
+aarch64 = umin / smin / fmin
+summary = Lane-wise minimum of two vectors of identical type.
+
+[[builtin]]
+id = Vmax
+name = vmax
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vmax(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = pmaxub / pmaxsd / maxps
+aarch64 = umax / smax / fmax
+summary = Lane-wise maximum of two vectors of identical type.
+
+[[builtin]]
+id = Vabs
+name = vabs
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vabs(VecT a)
+pure = true
+unsafe = false
+obligations = For signed integer lanes outside `wrapping`, no lane may equal `T.min`
+secret = Constant-time; propagates `secret`.
+x86_64 = pabsb / pabsw / pabsd / andps
+aarch64 = abs / fabs
+summary = Lane-wise absolute value of a signed integer or floating-point vector.
+
+[[builtin]]
+id = VabsDiff
+name = vabs_diff
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vabs_diff(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None (unsigned difference `|a - b|` always fits in lane type)
+secret = Constant-time; propagates `secret`.
+x86_64 = pmaxub - pminub (or psubusb | psubusb)
+aarch64 = uabd / sabd
+summary = Lane-wise absolute difference `|a[i] - b[i]|`.
+
+[[builtin]]
+id = Vavg
+name = vavg
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vavg(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None (exact truncating average `(a + b) >> 1` without intermediate overflow)
+secret = Constant-time; propagates `secret`.
+x86_64 = (a & b) + ((a ^ b) >> 1)
+aarch64 = uhadd / shadd
+summary = Lane-wise truncating average `(a + b) >> 1` (matches the PNG Average filter predictor exactly).
+
+[[builtin]]
+id = VavgRound
+name = vavg_round
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vavg_round(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None (exact rounding average `(a + b + 1) >> 1`)
+secret = Constant-time; propagates `secret`.
+x86_64 = pavgb / pavgw
+aarch64 = urhadd / srhadd
+summary = Lane-wise rounding average `(a + b + 1) >> 1`.
+
+[[builtin]]
+id = Vfma
+name = vfma
+kind = intrinsic
+category = simd_arithmetic
+signature = VecT vfma(VecT a, VecT b, VecT c)
+pure = true
+unsafe = false
+obligations = Floating-point vector operands of identical type
+secret = Propagates `secret`.
+x86_64 = vfmadd213ps / vfmadd213pd (with fma) / llvm.fma
+aarch64 = fmla
+summary = Single-rounding fused multiply-add `a * b + c` across floating-point vector lanes.
+
+[[builtin]]
+id = Vcast
+name = vcast
+kind = intrinsic
+category = simd_arithmetic
+signature = DstVec vcast(DstVec, SrcVec v)
+pure = true
+unsafe = false
+obligations = Same lane count; narrowing or float-to-int conversions obey prover range rules
+secret = Propagates `secret`.
+x86_64 = pmovzx / pmovsx / cvtdq2ps / cvttps2dq
+aarch64 = uxll / sxll / scvtf / fcvtzs
+summary = Lane-wise checked element conversion between equal-lane-count SIMD vectors.
+
+[[builtin]]
+id = VwidenLo
+name = vwiden_lo
+kind = intrinsic
+category = simd_arithmetic
+signature = WideVec vwiden_lo(VecT v)
+pure = true
+unsafe = false
+obligations = None (exact zero/sign extension of lower half lanes)
+secret = Constant-time; propagates `secret`.
+x86_64 = pmovzxbw / pmovsxbw / punpcklbw
+aarch64 = uxtl / sxtl
+summary = Widens the lower half of an integer vector's lanes to double-width elements.
+
+[[builtin]]
+id = VwidenHi
+name = vwiden_hi
+kind = intrinsic
+category = simd_arithmetic
+signature = WideVec vwiden_hi(VecT v)
+pure = true
+unsafe = false
+obligations = None (exact zero/sign extension of upper half lanes)
+secret = Constant-time; propagates `secret`.
+x86_64 = punpckhbw + pmovzx / pmovsx
+aarch64 = uxtl2 / sxtl2
+summary = Widens the upper half of an integer vector's lanes to double-width elements.
+
+[[builtin]]
+id = VnarrowSat
+name = vnarrow_sat
+kind = intrinsic
+category = simd_arithmetic
+signature = NarrowVec vnarrow_sat(VecT lo, VecT hi)
+pure = true
+unsafe = false
+obligations = None (saturates out-of-range lanes to narrow type bounds)
+secret = Constant-time; propagates `secret`.
+x86_64 = packuswb / packssdw
+aarch64 = uqxtn + uqxtn2 / sqxtn + sqxtn2
+summary = Saturating narrow-and-pack of two integer vectors into one double-lane narrow vector.
+
+[[builtin]]
+id = VnarrowTrunc
+name = vnarrow_trunc
+kind = intrinsic
+category = simd_arithmetic
+signature = NarrowVec vnarrow_trunc(VecT lo, VecT hi)
+pure = true
+unsafe = false
+obligations = None (truncates high bits of each lane deterministically)
+secret = Constant-time; propagates `secret`.
+x86_64 = pshufb / vpmovwb
+aarch64 = xtn + xtn2
+summary = Truncating narrow-and-pack of two integer vectors into one double-lane narrow vector.
+
+[[builtin]]
+id = Vbitcast
+name = vbitcast
+kind = intrinsic
+category = simd_arithmetic
+signature = DstVec vbitcast(DstVec, SrcVec v)
+pure = true
+unsafe = false
+obligations = sizeof(DstVec) == sizeof(SrcVec)
+secret = Constant-time; propagates `secret`.
+x86_64 = zero instructions (register reinterpret)
+aarch64 = zero instructions (register reinterpret)
+summary = Zero-cost bitwise reinterpretation between SIMD vectors of equal total byte width.
+
+# ============================================================================
+# 8. Portable SIMD Masks, Blends, Shuffles, and Permutations
+# ============================================================================
+
+[[builtin]]
+id = Vselect
+name = vselect
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vselect(maskN m, VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = m.lanes == VecT.lanes
+secret = Constant-time; safe on `secret` mask and `secret` vectors.
+x86_64 = pblendvb / vpblendvb / vblendvps
+aarch64 = bsl
+summary = Lane-wise branchless vector blend selecting `a[i]` where `m[i]` is true and `b[i]` otherwise.
+
+[[builtin]]
+id = Vmovemask
+name = vmovemask
+kind = intrinsic
+category = simd_masks_shuffles
+signature = u64 vmovemask(maskN m)
+pure = true
+unsafe = false
+obligations = None (prover knows `result < (1 << m.lanes)`)
+secret = Propagates `secret` from `m`.
+x86_64 = pmovmskb / vpmovmskb / movmskps
+aarch64 = NEON bitmask reduction sequence
+summary = Packs the boolean lanes of `maskN` into the low `N` bits of a `u64` integer bitmask.
+
+[[builtin]]
+id = Vany
+name = vany
+kind = intrinsic
+category = simd_masks_shuffles
+signature = bool vany(maskN m)
+pure = true
+unsafe = false
+obligations = None
+secret = Propagates `secret` from `m` (cannot branch on `secret bool`).
+x86_64 = ptest / vpmovmskb + test
+aarch64 = umaxv + cmp
+summary = Returns true if at least one lane of predicate mask `m` is true.
+
+[[builtin]]
+id = Vall
+name = vall
+kind = intrinsic
+category = simd_masks_shuffles
+signature = bool vall(maskN m)
+pure = true
+unsafe = false
+obligations = None
+secret = Propagates `secret` from `m` (cannot branch on `secret bool`).
+x86_64 = ptest / vpmovmskb + cmp
+aarch64 = uminv + cmp
+summary = Returns true if every lane of predicate mask `m` is true.
+
+[[builtin]]
+id = VmaskFirst
+name = vmask_first
+kind = intrinsic
+category = simd_masks_shuffles
+signature = maskN vmask_first(maskN, usize count)
+pure = true
+unsafe = false
+obligations = count <= maskN.lanes
+secret = `count` must be public.
+x86_64 = lane-index vector compare
+aarch64 = lane-index vector compare
+summary = Constructs a predicate mask with the first `count` lanes set to true and remaining lanes false.
+
+[[builtin]]
+id = VmaskFromBits
+name = vmask_from_bits
+kind = intrinsic
+category = simd_masks_shuffles
+signature = maskN vmask_from_bits(maskN, u64 bits)
+pure = true
+unsafe = false
+obligations = None (uses low `N` bits of `bits`)
+secret = Propagates `secret` from `bits`.
+x86_64 = broadcast + bit-mask compare
+aarch64 = dup + tst
+summary = Constructs a predicate mask from the low `N` bits of a `u64` bitmask.
+
+[[builtin]]
+id = Vshuffle
+name = vshuffle
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vshuffle(VecT a, VecT b, idx0, ...)
+pure = true
+unsafe = false
+obligations = Exactly `VecT.lanes` compile-time constant indices, each `< 2 * VecT.lanes`
+secret = Constant-time; indices are compile-time constants, vectors may be `secret`.
+x86_64 = shufps / pshufd / palignr / pshufb
+aarch64 = ext / tbl / trn / uzp / zip
+summary = Compile-time checked lane permutation across two vectors `a` (lanes `0..N-1`) and `b` (lanes `N..2N-1`).
+
+[[builtin]]
+id = Vpshufb
+name = vpshufb
+kind = intrinsic
+category = simd_masks_shuffles
+signature = u8xN vpshufb(u8xN table, u8xN idx)
+pure = true
+unsafe = false
+obligations = Byte vector (`u8x16` or `u8x32`); high bit in `idx[i]` zeros output lane
+secret = Constant-time in-register lookup (immune to cache-timing attacks even with `secret idx`).
+x86_64 = pshufb / vpshufb
+aarch64 = tbl {v0.16b}, v1.16b
+summary = Constant-time in-register 16-byte table lookup per 128-bit lane (`pshufb` / NEON `tbl`).
+example_begin check
+pub u8x16 nibble_lut(u8x16 table, u8x16 indices)
+{
+    return vpshufb(table, indices);
+}
+example_end
+
+[[builtin]]
+id = VzipLo
+name = vzip_lo
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vzip_lo(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = punpckl* / unpckl*
+aarch64 = zip1
+summary = Interleaves the lower halves of vectors `a` and `b` (`[a0, b0, a1, b1, ...]`).
+
+[[builtin]]
+id = VzipHi
+name = vzip_hi
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vzip_hi(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = punpckh* / unpckh*
+aarch64 = zip2
+summary = Interleaves the upper halves of vectors `a` and `b`.
+
+[[builtin]]
+id = VunzipLo
+name = vunzip_lo
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vunzip_lo(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = shuf* / pshufb
+aarch64 = uzp1
+summary = De-interleaves even-indexed lanes from `a` followed by even-indexed lanes from `b`.
+
+[[builtin]]
+id = VunzipHi
+name = vunzip_hi
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vunzip_hi(VecT a, VecT b)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = shuf* / pshufb
+aarch64 = uzp2
+summary = De-interleaves odd-indexed lanes from `a` followed by odd-indexed lanes from `b`.
+
+[[builtin]]
+id = VshiftLanesLeft
+name = vshift_lanes_left
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vshift_lanes_left(VecT v, usize count)
+pure = true
+unsafe = false
+obligations = `count` must be a compile-time constant with `count <= VecT.lanes`
+secret = Constant-time; `v` may be `secret`, `count` is a compile-time constant.
+x86_64 = pslldq / shufflevector
+aarch64 = ext (with zero register)
+summary = Shifts vector lanes toward higher indices by constant `count`, shifting zeros into low lanes.
+
+[[builtin]]
+id = VshiftLanesRight
+name = vshift_lanes_right
+kind = intrinsic
+category = simd_masks_shuffles
+signature = VecT vshift_lanes_right(VecT v, usize count)
+pure = true
+unsafe = false
+obligations = `count` must be a compile-time constant with `count <= VecT.lanes`
+secret = Constant-time; `v` may be `secret`, `count` is a compile-time constant.
+x86_64 = psrldq / shufflevector
+aarch64 = ext (with zero register)
+summary = Shifts vector lanes toward lower indices by constant `count`, shifting zeros into high lanes.
+
+# ============================================================================
+# 9. Portable SIMD Horizontal Reductions and Dot Products
+# ============================================================================
+
+[[builtin]]
+id = Vhsum
+name = vhsum
+kind = intrinsic
+category = simd_reductions
+signature = T vhsum(VecT v)
+pure = true
+unsafe = false
+obligations = Outside `wrapping`, prover must verify the lane sum fits in element type `T`
+secret = Constant-time; propagates `secret`.
+x86_64 = vector horizontal add reduction
+aarch64 = addv
+summary = Horizontal sum of all lanes in `v` returning element type `T`.
+
+[[builtin]]
+id = VhsumWide
+name = vhsum_wide
+kind = intrinsic
+category = simd_reductions
+signature = WideT vhsum_wide(VecT v)
+pure = true
+unsafe = false
+obligations = None (widened into `u64` or `i64`; guaranteed overflow-free)
+secret = Constant-time; propagates `secret`.
+x86_64 = widening reduction (psadbw / paddq)
+aarch64 = uaddlv / saddlv
+summary = Overflow-free widening horizontal sum of all integer lanes into `u64` (unsigned) or `i64` (signed).
+
+[[builtin]]
+id = Vhmin
+name = vhmin
+kind = intrinsic
+category = simd_reductions
+signature = T vhmin(VecT v)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = pairwise pmin reduction
+aarch64 = uminv / sminv / fminv
+summary = Horizontal minimum across all lanes of `v`.
+
+[[builtin]]
+id = Vhmax
+name = vhmax
+kind = intrinsic
+category = simd_reductions
+signature = T vhmax(VecT v)
+pure = true
+unsafe = false
+obligations = None
+secret = Constant-time; propagates `secret`.
+x86_64 = pairwise pmax reduction
+aarch64 = umaxv / smaxv / fmaxv
+summary = Horizontal maximum across all lanes of `v`.
+
+[[builtin]]
+id = Vsad
+name = vsad
+kind = intrinsic
+category = simd_reductions
+signature = u64 vsad(u8xN a, u8xN b)
+pure = true
+unsafe = false
+obligations = None (prover knows `result <= 255 * N`)
+secret = Constant-time; propagates `secret`.
+x86_64 = psadbw / vpsadbw + horizontal sum
+aarch64 = uabd + uaddlv
+summary = Sum of absolute differences across unsigned byte lanes (`sum_i |a[i] - b[i]|`), ideal for PNG filter heuristics and motion search.
+example_begin check
+pub u64 row_sad16(const u8[] a, const u8[] b)
+requires a.len >= 16 && b.len >= 16
+{
+    return vsad(vload(u8x16, a, 0), vload(u8x16, b, 0));
+}
+example_end
+
+[[builtin]]
+id = VdotI16
+name = vdot_i16
+kind = intrinsic
+category = simd_reductions
+signature = i32x(N/2) vdot_i16(i16xN a, i16xN b)
+pure = true
+unsafe = false
+obligations = None (except both lanes equal `-32768` in strict mode; exact widening pairwise MAC)
+secret = Constant-time; propagates `secret`.
+x86_64 = pmaddwd / vpmaddwd
+aarch64 = smull + smull2 + addp
+summary = Pairwise widening signed `i16 * i16 -> i32` multiply-add (`out[k] = a[2k]*b[2k] + a[2k+1]*b[2k+1]`).
+
+[[builtin]]
+id = VdotU8I8
+name = vdot_u8_i8
+kind = intrinsic
+category = simd_reductions
+signature = i16x(N/2) vdot_u8_i8(u8xN a, i8xN b)
+pure = true
+unsafe = false
+obligations = None (saturates pairwise sum to `i16`)
+secret = Constant-time; propagates `secret`.
+x86_64 = pmaddubsw / vpmaddubsw
+aarch64 = widening mul + sqaddp
+summary = Pairwise `u8 * i8 -> i16` saturating multiply-add (`pmaddubsw`).
+
+[[builtin]]
+id = VdotU8U8
+name = vdot_u8_u8
+kind = intrinsic
+category = simd_reductions
+signature = u32x(N/4) vdot_u8_u8(u8xN a, u8xN b)
+pure = true
+unsafe = false
+obligations = None (4-way sum of `u8 * u8` fits easily in `u32`, max `260100`)
+secret = Constant-time; propagates `secret`.
+x86_64 = pmaddwd / vpdpbusd
+aarch64 = udot (with dotprod) / umull+addp
+summary = 4-way unsigned byte dot product accumulating groups of 4 `u8 * u8` products into `u32` lanes.
+
+[[builtin]]
+id = SimdMismatchU8x16
+name = simd_mismatch_u8x16
+kind = intrinsic
+category = simd_reductions
+signature = u32 simd_mismatch_u8x16(const u8[] a, usize a_off, const u8[] b, usize b_off)
+pure = true
+unsafe = false
+obligations = a_off + 16 <= a.len && b_off + 16 <= b.len (prover knows `result <= 16`)
+secret = Offsets must be public; secret byte slices yield `secret u32`.
+x86_64 = movdqu + pcmpeqb + pmovmskb + tzcnt
+aarch64 = ld1 + cmeq + bitmask + rbit/clz
+summary = Portable 16-byte SIMD compare returning the first differing byte index in `0..=16` (`16` if equal), used in DEFLATE match extension.
+
+# ============================================================================
+# 10. Hosted Standard I/O Functions
+# ============================================================================
+
+[[builtin]]
+id = WriteStdout
+name = write_stdout
+kind = hosted_io
+category = hosted_io
+signature = isize write_stdout(const u8[] bytes)
+pure = false
+unsafe = false
+stderr = false
+newline = false
+obligations = None (hosted POSIX write wrapper; returns bytes written or negative error)
+secret = Rejects `secret u8[]` unless explicitly declassified.
+x86_64 = POSIX write(1, ptr, len)
+aarch64 = POSIX write(1, ptr, len)
+summary = Write bytes to standard output.
+
+[[builtin]]
+id = WriteStderr
+name = write_stderr
+kind = hosted_io
+category = hosted_io
+signature = isize write_stderr(const u8[] bytes)
+pure = false
+unsafe = false
+stderr = true
+newline = false
+obligations = None
+secret = Rejects `secret u8[]` unless explicitly declassified.
+x86_64 = POSIX write(2, ptr, len)
+aarch64 = POSIX write(2, ptr, len)
+summary = Write bytes to standard error.
+
+[[builtin]]
+id = Print
+name = print
+kind = hosted_io
+category = hosted_io
+signature = void print(const u8[] bytes)
+pure = false
+unsafe = false
+stderr = false
+newline = true
+obligations = None
+secret = Rejects `secret u8[]` unless explicitly declassified.
+x86_64 = POSIX write(1, ...) + newline
+aarch64 = POSIX write(1, ...) + newline
+summary = Write bytes and a newline to standard output.
+
+[[builtin]]
+id = EPrint
+name = eprint
+kind = hosted_io
+category = hosted_io
+signature = void eprint(const u8[] bytes)
+pure = false
+unsafe = false
+stderr = true
+newline = true
+obligations = None
+secret = Rejects `secret u8[]` unless explicitly declassified.
+x86_64 = POSIX write(2, ...) + newline
+aarch64 = POSIX write(2, ...) + newline
+summary = Write bytes and a newline to standard error.
+
+# ============================================================================
+# 11. Builtin Scalar, Vector, and C ABI Types
+# ============================================================================
+
+[[builtin]]
+id = TypeBool
+name = bool
+kind = type
+category = builtin_types
+signature = bool
+summary = Boolean value type (`true` or `false`, 1 byte).
+
+[[builtin]]
+id = TypeVoid
+name = void
+kind = type
+category = builtin_types
+signature = void
+summary = No-value function result type or unit union variant payload.
+
+[[builtin]]
+id = TypeUsize
+name = usize
+kind = type
+category = builtin_types
+signature = usize
+summary = Unsigned pointer-width integer type (slice lengths and indices).
+
+[[builtin]]
+id = TypeIsize
+name = isize
+kind = type
+category = builtin_types
+signature = isize
+summary = Signed pointer-width integer type.
+
+[[builtin]]
+id = TypeFloat16
+name = float16
+kind = type
+category = builtin_types
+signature = float16
+summary = IEEE 754 binary16 floating-point value type.
+
+[[builtin]]
+id = TypeFloat32
+name = float32
+kind = type
+category = builtin_types
+signature = float32
+summary = IEEE 754 binary32 floating-point value type.
+
+[[builtin]]
+id = TypeFloat64
+name = float64
+kind = type
+category = builtin_types
+signature = float64
+summary = IEEE 754 binary64 floating-point value type.
+
+[[builtin]]
+id = TypeFloat128
+name = float128
+kind = type
+category = builtin_types
+signature = float128
+summary = IEEE 754 binary128 quad-precision floating-point value type.
+
+[[builtin]]
+id = TypeU8x16
+name = u8x16
+kind = type
+category = builtin_types
+signature = u8x16
+summary = 128-bit SIMD vector of 16 `u8` lanes.
+
+[[builtin]]
+id = TypeU8x32
+name = u8x32
+kind = type
+category = builtin_types
+signature = u8x32
+summary = 256-bit SIMD vector of 32 `u8` lanes.
+
+[[builtin]]
+id = TypeU32x4
+name = u32x4
+kind = type
+category = builtin_types
+signature = u32x4
+summary = 128-bit SIMD vector of 4 `u32` lanes.
+
+[[builtin]]
+id = TypeU32x8
+name = u32x8
+kind = type
+category = builtin_types
+signature = u32x8
+summary = 256-bit SIMD vector of 8 `u32` lanes.
+
+[[builtin]]
+id = TypeU32x16
+name = u32x16
+kind = type
+category = builtin_types
+signature = u32x16
+summary = 512-bit SIMD vector of 16 `u32` lanes.
+
+[[builtin]]
+id = TypeU64x2
+name = u64x2
+kind = type
+category = builtin_types
+signature = u64x2
+summary = 128-bit SIMD vector of 2 `u64` lanes.
+
+[[builtin]]
+id = TypeU64x4
+name = u64x4
+kind = type
+category = builtin_types
+signature = u64x4
+summary = 256-bit SIMD vector of 4 `u64` lanes.
+
+[[builtin]]
+id = TypeF32x4
+name = f32x4
+kind = type
+category = builtin_types
+signature = f32x4
+summary = 128-bit SIMD vector of 4 `float32` lanes.
+
+[[builtin]]
+id = TypeF32x8
+name = f32x8
+kind = type
+category = builtin_types
+signature = f32x8
+summary = 256-bit SIMD vector of 8 `float32` lanes.
+
+[[builtin]]
+id = TypeMask16
+name = mask16
+kind = type
+category = builtin_types
+signature = mask16
+summary = 16-lane boolean SIMD predicate mask.
+
+[[builtin]]
+id = TypeMask32
+name = mask32
+kind = type
+category = builtin_types
+signature = mask32
+summary = 32-lane boolean SIMD predicate mask.
+
+[[builtin]]
+id = TypeCChar
+name = c_char
+kind = type
+category = builtin_types
+signature = c_char
+summary = Target C `char` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCSchar
+name = c_schar
+kind = type
+category = builtin_types
+signature = c_schar
+summary = Target C `signed char` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCUchar
+name = c_uchar
+kind = type
+category = builtin_types
+signature = c_uchar
+summary = Target C `unsigned char` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCShort
+name = c_short
+kind = type
+category = builtin_types
+signature = c_short
+summary = Target C `short` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCUshort
+name = c_ushort
+kind = type
+category = builtin_types
+signature = c_ushort
+summary = Target C `unsigned short` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCInt
+name = c_int
+kind = type
+category = builtin_types
+signature = c_int
+summary = Target C `int` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCUint
+name = c_uint
+kind = type
+category = builtin_types
+signature = c_uint
+summary = Target C `unsigned int` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCLong
+name = c_long
+kind = type
+category = builtin_types
+signature = c_long
+summary = Target C `long` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCUlong
+name = c_ulong
+kind = type
+category = builtin_types
+signature = c_ulong
+summary = Target C `unsigned long` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCLonglong
+name = c_longlong
+kind = type
+category = builtin_types
+signature = c_longlong
+summary = Target C `long long` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCUlonglong
+name = c_ulonglong
+kind = type
+category = builtin_types
+signature = c_ulonglong
+summary = Target C `unsigned long long` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCSizeT
+name = c_size_t
+kind = type
+category = builtin_types
+signature = c_size_t
+summary = Target C `size_t` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCSsizeT
+name = c_ssize_t
+kind = type
+category = builtin_types
+signature = c_ssize_t
+summary = Target C `ssize_t` scalar alias for FFI declarations.
+
+[[builtin]]
+id = TypeCVoid
+name = c_void
+kind = type
+category = builtin_types
+signature = c_void
+summary = Opaque C `void` pointee type (use behind `c_void*` / `const c_void*`).
+
+# ============================================================================
+# 12. Runtime-Reserved Identifiers
+# ============================================================================
+
+[[builtin]]
+id = ReservedWrite
+name = write
+kind = reserved
+category = reserved
+signature = write
+summary = Reserved POSIX runtime symbol used by hosted I/O lowering.
+
+[[builtin]]
+id = ReservedCalloc
+name = calloc
+kind = reserved
+category = reserved
+signature = calloc
+summary = Reserved allocator runtime symbol used by runtime-sized arrays.
+
+[[builtin]]
+id = ReservedFree
+name = free
+kind = reserved
+category = reserved
+signature = free
+summary = Reserved deallocator runtime symbol used by runtime-sized arrays.
+
+[[builtin]]
+id = ReservedAbort
+name = abort
+kind = reserved
+category = reserved
+signature = abort
+summary = Reserved trap symbol used when fallible allocation is disabled.

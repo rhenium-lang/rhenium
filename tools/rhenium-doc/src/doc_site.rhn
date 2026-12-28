@@ -1,0 +1,301 @@
+//! Top-level `export c` entrypoints for the verified Rhenium documentation generator (`rhenium-doc`).
+//! Every entrypoint is pure, zero-`unsafe`, `--no-abort-alloc`-clean, and propagates every
+//! truncation or arena-exhaustion condition explicitly as a negative error code.
+module rdoc.site;
+
+import rdoc.buf;
+import rdoc.builtins;
+import rdoc.extract;
+import rdoc.highlight;
+import rdoc.markdown;
+
+/// Parse and render a Markdown document into HTML body, sticky right-sidebar TOC, and JSONL doctests.
+/// Returns bytes written to `html_out` (>= 0) on success, or negative error code on truncation/overflow.
+/// `out_stats` (len >= 7): [nodes, headings, code_blocks, doctests, has_math, toc_bytes, doctest_bytes].
+export c i64 rhn_doc_render_markdown_body(
+    noalias const u8[] page_id,
+    noalias const u8[] md_src,
+    noalias u8[] html_out,
+    noalias u8[] toc_out,
+    noalias u8[] doctest_out,
+    noalias u32[] out_stats
+)
+{
+    if (page_id.len > 256 || md_src.len > 16_777_216) {
+        return -1;
+    }
+    if (html_out.len > 16_777_216 || toc_out.len > 1_048_576 || doctest_out.len > 16_777_216) {
+        return -2;
+    }
+    u32 st_nodes = 0;
+    u32 st_headings = 0;
+    u32 st_code = 0;
+    u32 st_doctests = 0;
+    u32 st_has_math = 0;
+    u32 st_toc_bytes = 0;
+    u32 st_dt_bytes = 0;
+    defer {
+        if (out_stats.len >= 7) {
+            out_stats[0] = st_nodes;
+            out_stats[1] = st_headings;
+            out_stats[2] = st_code;
+            out_stats[3] = st_doctests;
+            out_stats[4] = st_has_math;
+            out_stats[5] = st_toc_bytes;
+            out_stats[6] = st_dt_bytes;
+        }
+    }
+
+    const usize arena_cap = 4096;
+    markdown.MdNode[arena_cap] arena else {
+        return -3;
+    };
+    bool arena_overflow = false;
+    const u32 n_nodes = markdown.parse_markdown(md_src, arena, arena_overflow);
+    if (arena_overflow) {
+        return -4;
+    }
+
+    buf.BufCursor html_cur = { .pos = 0, .cap = html_out.len, .truncated = false };
+    buf.BufCursor toc_cur = { .pos = 0, .cap = toc_out.len, .truncated = false };
+    buf.BufCursor dt_cur = { .pos = 0, .cap = doctest_out.len, .truncated = false };
+
+    const markdown.RenderStats st = markdown.render_markdown_dom(
+        md_src,
+        arena,
+        n_nodes,
+        page_id,
+        html_out,
+        html_cur,
+        toc_out,
+        toc_cur,
+        doctest_out,
+        dt_cur
+    );
+    st_nodes = st.node_count;
+    st_headings = st.heading_count;
+    st_code = st.code_block_count;
+    st_doctests = st.doctest_count;
+    st_has_math = st.has_math ? 1 : 0;
+    st_toc_bytes = toc_cur.pos <= 0xFFFF_FFFF ? u32(toc_cur.pos) : 0xFFFF_FFFF;
+    st_dt_bytes = dt_cur.pos <= 0xFFFF_FFFF ? u32(dt_cur.pos) : 0xFFFF_FFFF;
+
+    if (html_cur.truncated || toc_cur.truncated || dt_cur.truncated) {
+        return -5;
+    }
+    return i64(html_cur.pos);
+}
+
+/// Emit `include/generated/BuiltinsCatalog.inc` deterministically from `spec/builtins.def`.
+export c i64 rhn_doc_emit_builtins_inc(
+    noalias const u8[] def_src,
+    noalias u8[] inc_out
+)
+{
+    if (def_src.len > 16_777_216 || inc_out.len > 16_777_216) {
+        return -1;
+    }
+    const usize max_entries = 512;
+    builtins.BuiltinEntry[max_entries] entries else {
+        return -2;
+    };
+    bool overflow = false;
+    const u32 count = builtins.parse_builtins_def(def_src, entries, overflow);
+    if (overflow) {
+        return -3;
+    }
+    buf.BufCursor cur = { .pos = 0, .cap = inc_out.len, .truncated = false };
+    builtins.emit_builtins_inc(def_src, entries, count, inc_out, cur);
+    if (cur.truncated) {
+        return -4;
+    }
+    return i64(cur.pos);
+}
+
+/// Render a filtered category of `spec/builtins.def` into PyTorch `.rhn-api` HTML, TOC,
+/// Agent Markdown, JSONL doctests, and `searchindex.json` records.
+/// `out_lens` (len >= 6): [emitted_count, html_bytes, toc_bytes, md_bytes, dt_bytes, search_bytes].
+export c i64 rhn_doc_render_builtins_category(
+    noalias const u8[] def_src,
+    noalias const u8[] category_filter,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    noalias u8[] toc_out,
+    noalias u8[] md_out,
+    noalias u8[] doctest_out,
+    noalias u8[] search_out,
+    noalias u32[] out_lens
+)
+{
+    if (def_src.len > 16_777_216 || category_filter.len > 128 || page_url.len > 256 || section_label.len > 256) {
+        return -1;
+    }
+    if (html_out.len > 16_777_216 || toc_out.len > 1_048_576 || md_out.len > 16_777_216 || doctest_out.len > 16_777_216 || search_out.len > 16_777_216) {
+        return -2;
+    }
+    const usize max_entries = 512;
+    builtins.BuiltinEntry[max_entries] entries else {
+        return -3;
+    };
+    bool overflow = false;
+    const u32 total = builtins.parse_builtins_def(def_src, entries, overflow);
+    if (overflow) {
+        return -4;
+    }
+
+    buf.BufCursor h_cur = { .pos = 0, .cap = html_out.len, .truncated = false };
+    buf.BufCursor t_cur = { .pos = 0, .cap = toc_out.len, .truncated = false };
+    buf.BufCursor m_cur = { .pos = 0, .cap = md_out.len, .truncated = false };
+    buf.BufCursor d_cur = { .pos = 0, .cap = doctest_out.len, .truncated = false };
+    buf.BufCursor s_cur = { .pos = 0, .cap = search_out.len, .truncated = false };
+    bool saw_math = false;
+
+    const u32 emitted = builtins.emit_builtins_filtered(
+        def_src,
+        entries,
+        total,
+        category_filter,
+        page_url,
+        section_label,
+        html_out,
+        h_cur,
+        toc_out,
+        t_cur,
+        md_out,
+        m_cur,
+        doctest_out,
+        d_cur,
+        search_out,
+        s_cur,
+        saw_math
+    );
+    if (out_lens.len >= 7) {
+        out_lens[0] = emitted;
+        out_lens[1] = h_cur.pos <= 0xFFFF_FFFF ? u32(h_cur.pos) : 0xFFFF_FFFF;
+        out_lens[2] = t_cur.pos <= 0xFFFF_FFFF ? u32(t_cur.pos) : 0xFFFF_FFFF;
+        out_lens[3] = m_cur.pos <= 0xFFFF_FFFF ? u32(m_cur.pos) : 0xFFFF_FFFF;
+        out_lens[4] = d_cur.pos <= 0xFFFF_FFFF ? u32(d_cur.pos) : 0xFFFF_FFFF;
+        out_lens[5] = s_cur.pos <= 0xFFFF_FFFF ? u32(s_cur.pos) : 0xFFFF_FFFF;
+        out_lens[6] = saw_math ? 1 : 0;
+    } else if (out_lens.len >= 6) {
+        out_lens[0] = emitted;
+        out_lens[1] = h_cur.pos <= 0xFFFF_FFFF ? u32(h_cur.pos) : 0xFFFF_FFFF;
+        out_lens[2] = t_cur.pos <= 0xFFFF_FFFF ? u32(t_cur.pos) : 0xFFFF_FFFF;
+        out_lens[3] = m_cur.pos <= 0xFFFF_FFFF ? u32(m_cur.pos) : 0xFFFF_FFFF;
+        out_lens[4] = d_cur.pos <= 0xFFFF_FFFF ? u32(d_cur.pos) : 0xFFFF_FFFF;
+        out_lens[5] = s_cur.pos <= 0xFFFF_FFFF ? u32(s_cur.pos) : 0xFFFF_FFFF;
+    }
+    if (h_cur.truncated || t_cur.truncated || m_cur.truncated || d_cur.truncated || s_cur.truncated) {
+        return -5;
+    }
+    return i64(emitted);
+}
+
+/// Render compiler-emitted `RHNDOC1` API documentation IR into HTML, TOC, Agent Markdown, and search JSONL.
+/// `out_lens` (len >= 6): [item_count, html_bytes, toc_bytes, md_bytes, search_bytes, has_math].
+export c i64 rhn_doc_render_module_api(
+    noalias const u8[] ir_src,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    noalias u8[] toc_out,
+    noalias u8[] md_out,
+    noalias u8[] search_out,
+    noalias u32[] out_lens
+)
+{
+    if (ir_src.len > 16_777_216 || page_url.len > 256 || section_label.len > 256) {
+        return -1;
+    }
+    if (html_out.len > 16_777_216 || toc_out.len > 1_048_576 || md_out.len > 16_777_216 || search_out.len > 16_777_216) {
+        return -2;
+    }
+    buf.BufCursor h_cur = { .pos = 0, .cap = html_out.len, .truncated = false };
+    buf.BufCursor t_cur = { .pos = 0, .cap = toc_out.len, .truncated = false };
+    buf.BufCursor m_cur = { .pos = 0, .cap = md_out.len, .truncated = false };
+    buf.BufCursor s_cur = { .pos = 0, .cap = search_out.len, .truncated = false };
+    bool saw_math = false;
+    bool parse_err = false;
+
+    const u32 items = extract.render_doc_ir(
+        ir_src,
+        page_url,
+        section_label,
+        html_out,
+        h_cur,
+        toc_out,
+        t_cur,
+        md_out,
+        m_cur,
+        search_out,
+        s_cur,
+        saw_math,
+        parse_err
+    );
+    if (parse_err) {
+        return -4;
+    }
+    if (out_lens.len >= 6) {
+        out_lens[0] = items;
+        out_lens[1] = h_cur.pos <= 0xFFFF_FFFF ? u32(h_cur.pos) : 0xFFFF_FFFF;
+        out_lens[2] = t_cur.pos <= 0xFFFF_FFFF ? u32(t_cur.pos) : 0xFFFF_FFFF;
+        out_lens[3] = m_cur.pos <= 0xFFFF_FFFF ? u32(m_cur.pos) : 0xFFFF_FFFF;
+        out_lens[4] = s_cur.pos <= 0xFFFF_FFFF ? u32(s_cur.pos) : 0xFFFF_FFFF;
+        out_lens[5] = saw_math ? 1 : 0;
+    }
+    if (h_cur.truncated || t_cur.truncated || m_cur.truncated || s_cur.truncated) {
+        return -3;
+    }
+    return i64(items);
+}
+
+/// Emit one JSON-escaped `searchindex.json` entry line for a documentation page.
+export c i64 rhn_doc_format_search_entry(
+    noalias const u8[] url,
+    noalias const u8[] title,
+    noalias const u8[] section,
+    noalias const u8[] kind,
+    noalias const u8[] excerpt,
+    noalias u8[] json_out
+)
+{
+    if (url.len > 512 || title.len > 512 || section.len > 512 || kind.len > 64 || excerpt.len > 4096 || json_out.len > 1_048_576) {
+        return -1;
+    }
+    buf.BufCursor cur = { .pos = 0, .cap = json_out.len, .truncated = false };
+    buf.buf_put_slice(json_out, cur, b"{\"url\":\"");
+    buf.buf_put_json_escaped(json_out, cur, url);
+    buf.buf_put_slice(json_out, cur, b"\",\"title\":\"");
+    buf.buf_put_json_escaped(json_out, cur, title);
+    buf.buf_put_slice(json_out, cur, b"\",\"section\":\"");
+    buf.buf_put_json_escaped(json_out, cur, section);
+    buf.buf_put_slice(json_out, cur, b"\",\"kind\":\"");
+    buf.buf_put_json_escaped(json_out, cur, kind);
+    buf.buf_put_slice(json_out, cur, b"\",\"keywords\":[\"");
+    buf.buf_put_json_escaped(json_out, cur, title);
+    buf.buf_put_slice(json_out, cur, b"\"],\"excerpt\":\"");
+    buf.buf_put_json_escaped(json_out, cur, excerpt);
+    buf.buf_put_slice(json_out, cur, b"\"}");
+    if (cur.truncated) {
+        return -2;
+    }
+    return i64(cur.pos);
+}
+
+/// Highlight a raw Rhenium code snippet into static HTML `<span class="tok-...">` tokens.
+export c i64 rhn_doc_highlight_rhenium(
+    noalias const u8[] code,
+    noalias u8[] html_out
+)
+{
+    if (code.len > 16_777_216 || html_out.len > 16_777_216) {
+        return -1;
+    }
+    buf.BufCursor cur = { .pos = 0, .cap = html_out.len, .truncated = false };
+    highlight.highlight_rhenium_html(html_out, cur, code);
+    if (cur.truncated) {
+        return -2;
+    }
+    return i64(cur.pos);
+}

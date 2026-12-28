@@ -3049,5 +3049,49 @@ void f() {
 			ASSERT_FALSE(HasErrors(ok_discard.parsed.diagnostics));
 			EXPECT_FALSE(HasErrors(ok_discard.model.diagnostics));
 		}
+
+		// Immutable byte-string / string literals (and subslices / conditionals over them) are
+		// always disjoint from writable `noalias` / `out` arguments, while aliased branches of
+		// a conditional remain rejected.
+		{
+			Checked ok_lit = TypeCheck(R"rhn(
+void copy_bytes(noalias u8[] dst, noalias const u8[] src)
+requires dst.len >= src.len
+{
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    {
+        dst[i] = src[i];
+    }
+}
+void caller(u8[] dst, bool flag)
+requires dst.len >= 8
+{
+    copy_bytes(dst, b"&amp;");
+    copy_bytes(dst, b"abcdef"[0..3]);
+    copy_bytes(dst, flag ? b"yes" : b"nop");
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_lit.parsed.diagnostics));
+			EXPECT_FALSE(HasErrors(ok_lit.model.diagnostics));
+
+			Checked bad_cond_alias = TypeCheck(R"rhn(
+void copy_bytes(noalias u8[] dst, noalias const u8[] src)
+requires dst.len >= src.len
+{
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    {
+        dst[i] = src[i];
+    }
+}
+void caller(u8[] dst, bool flag)
+requires dst.len >= 4
+{
+    copy_bytes(dst, flag ? b"yes" : dst);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_cond_alias.model.diagnostics));
+		}
 	}
 }  // namespace

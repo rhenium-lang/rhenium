@@ -12,6 +12,16 @@
 
 namespace Rhenium
 {
+	struct DocRange
+	{
+		std::uint32_t begin = 0;
+		std::uint32_t end   = 0;
+
+		constexpr bool Empty() const noexcept { return begin == end; }
+	};
+
+	static_assert(sizeof(DocRange) == 8);
+
 	struct Expr;
 
 	struct TypeSyntax
@@ -223,6 +233,7 @@ namespace Rhenium
 	{
 		SourceSpan            span;
 		SourceSpan            name_span;
+		DocRange              doc;
 		std::string           name;
 		std::unique_ptr<Expr> value;
 	};
@@ -242,6 +253,7 @@ namespace Rhenium
 	{
 		SourceSpan  span;
 		SourceSpan  name_span;
+		DocRange    doc;
 		std::string name;
 		TypeSyntax  type;
 		bool        is_const = false;
@@ -264,6 +276,7 @@ namespace Rhenium
 	{
 		SourceSpan  span;
 		SourceSpan  name_span;
+		DocRange    doc;
 		std::string name;
 		TypeSyntax  type;
 	};
@@ -313,6 +326,7 @@ namespace Rhenium
 
 		Kind                           kind = Kind::Function;
 		SourceSpan                     span;
+		DocRange                       doc;
 		std::unique_ptr<FunctionDecl>  function;
 		std::unique_ptr<EnumDecl>      enumeration;
 		std::unique_ptr<StructDecl>    structure;
@@ -335,6 +349,7 @@ namespace Rhenium
 	{
 		std::string                        name;
 		SourceSpan                         span;
+		DocRange                           doc;
 		std::vector<ImportDecl>            imports;
 		std::vector<std::unique_ptr<Decl>> declarations;
 	};

@@ -1,0 +1,533 @@
+//! Single-source-of-truth `spec/builtins.def` parser and emitter for structured HTML cards,
+//! Agent Markdown, `BuiltinsCatalog.inc`, JSONL doctests, and `searchindex.json` records.
+module rdoc.builtins;
+
+import rdoc.buf;
+import rdoc.highlight;
+import rdoc.markdown;
+
+/// Invariant-free builtin catalog record suitable for runtime-sized heap arenas.
+pub struct BuiltinEntry {
+    buf.RawSpan id;
+    buf.RawSpan name;
+    buf.RawSpan kind;
+    buf.RawSpan category;
+    buf.RawSpan signature;
+    buf.RawSpan is_pure;
+    buf.RawSpan is_unsafe;
+    buf.RawSpan writes_stderr;
+    buf.RawSpan appends_newline;
+    buf.RawSpan obligations;
+    buf.RawSpan secret_policy;
+    buf.RawSpan x86_64;
+    buf.RawSpan aarch64;
+    buf.RawSpan summary;
+    buf.RawSpan example_mode;
+    buf.RawSpan example_code;
+}
+
+BuiltinEntry empty_entry() {
+    const buf.RawSpan z = { .start = 0, .end = 0 };
+    return {
+        .id = z,
+        .name = z,
+        .kind = z,
+        .category = z,
+        .signature = z,
+        .is_pure = z,
+        .is_unsafe = z,
+        .writes_stderr = z,
+        .appends_newline = z,
+        .obligations = z,
+        .secret_policy = z,
+        .x86_64 = z,
+        .aarch64 = z,
+        .summary = z,
+        .example_mode = z,
+        .example_code = z,
+    };
+}
+
+usize scan_example_end(const u8[] src, usize start, out usize out_ex_end, out bool found_end)
+requires src.len <= 16_777_216
+requires start <= src.len
+ensures result >= start
+ensures result <= src.len
+ensures out_ex_end >= start
+ensures out_ex_end <= src.len
+{
+    usize scan = start;
+    out_ex_end = start;
+    found_end = false;
+    while (scan < src.len)
+    invariant scan >= start && scan <= src.len
+    invariant out_ex_end >= start && out_ex_end <= src.len
+    decreases src.len - scan
+    {
+        const usize eeol = buf.find_eol(src, scan);
+        usize el0 = scan;
+        usize el1 = eeol;
+        buf.trim_range(src, scan, eeol, el0, el1);
+        if (buf.slice_eq(src[el0..el1], b"example_end")) {
+            out_ex_end = scan;
+            found_end = true;
+            if (eeol < src.len) {
+                return eeol + 1;
+            }
+            return src.len;
+        }
+        if (eeol < src.len) {
+            scan = eeol + 1;
+        } else {
+            return src.len;
+        }
+    }
+    return scan;
+}
+
+/// Parse `[[builtin]]` records from `src` into `out_entries`. Sets `overflow = true` on capacity
+/// exhaustion or malformed/unterminated blocks.
+pub u32 parse_builtins_def(const u8[] src, BuiltinEntry[] out_entries, out bool overflow)
+requires src.len <= 16_777_216
+requires out_entries.len <= 512
+ensures usize(result) <= out_entries.len
+modifies out_entries, overflow
+{
+    overflow = false;
+    u32 count = 0;
+    bool have_cur = false;
+    BuiltinEntry cur = empty_entry();
+    usize pos = 0;
+
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant usize(count) <= out_entries.len
+    decreases src.len - pos
+    {
+        const usize eol = buf.find_eol(src, pos);
+        const usize next_p = buf.next_line_after(src, pos, eol);
+        usize l0 = pos;
+        usize l1 = eol;
+        buf.trim_range(src, pos, eol, l0, l1);
+
+        if (l0 >= l1 || src[l0] == 35) {
+            pos = next_p;
+            continue;
+        }
+        const u8[] line = src[l0..l1];
+        if (buf.slice_eq(line, b"[[builtin]]")) {
+            if (have_cur) {
+                if (usize(count) < out_entries.len) {
+                    out_entries[usize(count)] = cur;
+                    count += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+            cur = empty_entry();
+            have_cur = true;
+            pos = next_p;
+            continue;
+        }
+
+        // Multi-line example block: `example_begin [mode]` ... `example_end`
+        if (have_cur && buf.slice_starts_with(line, b"example_begin")) {
+            usize m0 = l1;
+            usize m1 = l1;
+            if (l0 + 13 <= l1) {
+                buf.trim_range(src, l0 + 13, l1, m0, m1);
+            }
+            usize ex_end = next_p;
+            bool closed = false;
+            const usize scan = scan_example_end(src, next_p, ex_end, closed);
+            if (!closed) {
+                overflow = true;
+                return count;
+            }
+            cur.example_mode = { .start = m0, .end = m1 };
+            cur.example_code = { .start = next_p, .end = ex_end };
+            pos = scan;
+            continue;
+        }
+
+        if (have_cur) {
+            usize eq_pos = l0;
+            while (eq_pos < l1 && src[eq_pos] != 61)
+            invariant eq_pos >= l0 && eq_pos <= l1
+            decreases l1 - eq_pos
+            {
+                eq_pos += 1;
+            }
+            if (eq_pos > l0 && eq_pos < l1) {
+                usize k0 = l0;
+                usize k1 = eq_pos;
+                buf.trim_range(src, l0, eq_pos, k0, k1);
+                usize v0 = eq_pos + 1;
+                usize v1 = l1;
+                buf.trim_range(src, eq_pos + 1, l1, v0, v1);
+                const u8[] key = src[k0..k1];
+                const buf.RawSpan vspan = { .start = v0, .end = v1 };
+                if (buf.slice_eq(key, b"id")) {
+                    cur.id = vspan;
+                } else if (buf.slice_eq(key, b"name")) {
+                    cur.name = vspan;
+                } else if (buf.slice_eq(key, b"kind")) {
+                    cur.kind = vspan;
+                } else if (buf.slice_eq(key, b"category")) {
+                    cur.category = vspan;
+                } else if (buf.slice_eq(key, b"signature")) {
+                    cur.signature = vspan;
+                } else if (buf.slice_eq(key, b"pure")) {
+                    cur.is_pure = vspan;
+                } else if (buf.slice_eq(key, b"unsafe")) {
+                    cur.is_unsafe = vspan;
+                } else if (buf.slice_eq(key, b"stderr")) {
+                    cur.writes_stderr = vspan;
+                } else if (buf.slice_eq(key, b"newline")) {
+                    cur.appends_newline = vspan;
+                } else if (buf.slice_eq(key, b"obligations")) {
+                    cur.obligations = vspan;
+                } else if (buf.slice_eq(key, b"secret")) {
+                    cur.secret_policy = vspan;
+                } else if (buf.slice_eq(key, b"x86_64")) {
+                    cur.x86_64 = vspan;
+                } else if (buf.slice_eq(key, b"aarch64")) {
+                    cur.aarch64 = vspan;
+                } else if (buf.slice_eq(key, b"summary")) {
+                    cur.summary = vspan;
+                }
+            }
+        }
+        pos = next_p;
+    }
+
+    if (have_cur) {
+        if (usize(count) < out_entries.len) {
+            out_entries[usize(count)] = cur;
+            count += 1;
+        } else {
+            overflow = true;
+        }
+    }
+    return count;
+}
+
+bool entry_matches_filter(const u8[] src, BuiltinEntry e, const u8[] filter)
+requires src.len <= 16_777_216
+requires filter.len <= 128
+{
+    if (filter.len == 0) {
+        return !buf.raw_span_eq(src, e.kind, b"reserved");
+    }
+    if (buf.slice_eq(filter, b"simd_all")) {
+        return buf.raw_span_eq(src, e.category, b"simd_memory")
+            || buf.raw_span_eq(src, e.category, b"simd_arithmetic")
+            || buf.raw_span_eq(src, e.category, b"simd_masks_shuffles")
+            || buf.raw_span_eq(src, e.category, b"simd_reductions");
+    }
+    if (buf.slice_eq(filter, b"scalar_all")) {
+        return buf.raw_span_eq(src, e.category, b"memory_endian")
+            || buf.raw_span_eq(src, e.category, b"wide_arithmetic")
+            || buf.raw_span_eq(src, e.category, b"bit_manipulation")
+            || buf.raw_span_eq(src, e.category, b"crypto_dispatch")
+            || buf.raw_span_eq(src, e.category, b"floating_point");
+    }
+    if (buf.slice_eq(filter, b"types_io")) {
+        return buf.raw_span_eq(src, e.category, b"hosted_io")
+            || buf.raw_span_eq(src, e.category, b"builtin_types");
+    }
+    return buf.raw_span_eq(src, e.category, filter);
+}
+
+/// Emit deterministic C++ X-macro header `include/generated/BuiltinsCatalog.inc` from `spec/builtins.def`.
+pub void emit_builtins_inc(
+    noalias const u8[] src,
+    noalias const BuiltinEntry[] entries,
+    u32 count,
+    noalias u8[] out_buf,
+    out buf.BufCursor cur
+)
+requires src.len <= 16_777_216
+requires entries.len <= 512
+requires usize(count) <= entries.len
+requires cur.cap == out_buf.len
+ensures cur.cap == out_buf.len
+modifies out_buf, cur
+{
+    buf.buf_put_slice(out_buf, cur, b"// AUTO-GENERATED FROM spec/builtins.def \xe2\x80\x94 DO NOT EDIT BY HAND.\n");
+    buf.buf_put_slice(out_buf, cur, b"// Regenerate via `rhenium-doc --emit-builtins-inc spec/builtins.def include/generated/BuiltinsCatalog.inc`.\n\n");
+    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_INTRINSIC\n#define RHN_INTRINSIC(id, name, category, signature, is_pure, is_unsafe, summary)\n#endif\n");
+    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_HOSTED_IO\n#define RHN_HOSTED_IO(id, name, signature, summary, writes_stderr, appends_newline)\n#endif\n");
+    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_TYPE\n#define RHN_TYPE(id, name, signature, summary)\n#endif\n");
+    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_RESERVED\n#define RHN_RESERVED(id, name)\n#endif\n\n");
+
+    for (u32 i = 0; i < count; i++)
+    invariant i <= count
+    invariant cur.cap == out_buf.len
+    decreases count - i
+    {
+        const BuiltinEntry e = entries[usize(i)];
+        if (buf.raw_span_eq(src, e.kind, b"intrinsic")) {
+            buf.buf_put_slice(out_buf, cur, b"RHN_INTRINSIC(");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.category);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.signature);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.is_pure);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.is_unsafe);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.summary);
+            buf.buf_put_slice(out_buf, cur, b")\n");
+        } else if (buf.raw_span_eq(src, e.kind, b"hosted_io")) {
+            buf.buf_put_slice(out_buf, cur, b"RHN_HOSTED_IO(");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.signature);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.summary);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.writes_stderr);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.appends_newline);
+            buf.buf_put_slice(out_buf, cur, b")\n");
+        } else if (buf.raw_span_eq(src, e.kind, b"type")) {
+            buf.buf_put_slice(out_buf, cur, b"RHN_TYPE(");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.signature);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.summary);
+            buf.buf_put_slice(out_buf, cur, b")\n");
+        } else if (buf.raw_span_eq(src, e.kind, b"reserved")) {
+            buf.buf_put_slice(out_buf, cur, b"RHN_RESERVED(");
+            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
+            buf.buf_put_slice(out_buf, cur, b", ");
+            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
+            buf.buf_put_slice(out_buf, cur, b")\n");
+        }
+    }
+
+    buf.buf_put_slice(out_buf, cur, b"\n#undef RHN_INTRINSIC\n#undef RHN_HOSTED_IO\n#undef RHN_TYPE\n#undef RHN_RESERVED\n");
+}
+
+void emit_inline_raw(
+    noalias u8[] dst,
+    out buf.BufCursor cur,
+    noalias const u8[] src,
+    buf.RawSpan sp,
+    out bool saw_math
+)
+requires cur.cap == dst.len
+requires src.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur, saw_math
+{
+    saw_math = false;
+    if (sp.start < sp.end && sp.end <= src.len) {
+        markdown.render_inline_html(dst, cur, src[sp.start..sp.end], false, saw_math);
+    }
+}
+
+/// Emit structured `.rhn-api` HTML reference cards, right-sidebar TOC, Agent Markdown,
+/// JSONL doctests, and `searchindex.json` lines for all entries matching `category_filter`.
+pub u32 emit_builtins_filtered(
+    noalias const u8[] src,
+    noalias const BuiltinEntry[] entries,
+    u32 count,
+    noalias const u8[] category_filter,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    out buf.BufCursor html_cur,
+    noalias u8[] toc_out,
+    out buf.BufCursor toc_cur,
+    noalias u8[] md_out,
+    out buf.BufCursor md_cur,
+    noalias u8[] doctest_out,
+    out buf.BufCursor doctest_cur,
+    noalias u8[] search_out,
+    out buf.BufCursor search_cur,
+    out bool saw_math
+)
+requires src.len <= 16_777_216
+requires entries.len <= 512
+requires usize(count) <= entries.len
+requires category_filter.len <= 128
+requires page_url.len <= 256
+requires section_label.len <= 256
+requires html_cur.cap == html_out.len
+requires toc_cur.cap == toc_out.len
+requires md_cur.cap == md_out.len
+requires doctest_cur.cap == doctest_out.len
+requires search_cur.cap == search_out.len
+ensures html_cur.cap == html_out.len
+ensures toc_cur.cap == toc_out.len
+ensures md_cur.cap == md_out.len
+ensures doctest_cur.cap == doctest_out.len
+ensures search_cur.cap == search_out.len
+modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doctest_cur, search_out, search_cur, saw_math
+{
+    saw_math = false;
+    u32 emitted = 0;
+    buf.HtmlTagGuard toc_ul = buf.html_open_tag(toc_out, toc_cur, .ul, b"toc-list");
+
+    for (u32 i = 0; i < count; i++)
+    invariant i <= count
+    invariant emitted <= count
+    invariant html_cur.cap == html_out.len
+    invariant toc_cur.cap == toc_out.len
+    invariant md_cur.cap == md_out.len
+    invariant doctest_cur.cap == doctest_out.len
+    invariant search_cur.cap == search_out.len
+    decreases count - i
+    {
+        const BuiltinEntry e = entries[usize(i)];
+        if (!entry_matches_filter(src, e, category_filter)) {
+            continue;
+        }
+
+        // --- Structured `.rhn-api` HTML card ---
+        buf.buf_put_slice(html_out, html_cur, b"<section class=\"rhn-api\" aria-labelledby=\"");
+        buf.buf_put_raw_html(html_out, html_cur, src, e.name);
+        buf.buf_put_slice(html_out, html_cur, b"\">\n<h2 class=\"rhn-sig\" id=\"");
+        buf.buf_put_raw_html(html_out, html_cur, src, e.name);
+        buf.buf_put_slice(html_out, html_cur, b"\"><span class=\"rhn-kind\">");
+        buf.buf_put_raw_html(html_out, html_cur, src, e.kind);
+        buf.buf_put_slice(html_out, html_cur, b"</span><code>");
+        highlight.highlight_raw_span(html_out, html_cur, src, e.signature);
+        buf.buf_put_slice(html_out, html_cur, b"</code><a class=\"rhn-permalink\" href=\"#");
+        buf.buf_put_raw_html(html_out, html_cur, src, e.name);
+        buf.buf_put_slice(html_out, html_cur, b"\" aria-label=\"Permalink to ");
+        buf.buf_put_raw_html(html_out, html_cur, src, e.name);
+        buf.buf_put_slice(html_out, html_cur, b"\">#</a></h2>\n<p>");
+        bool sm1 = false;
+        emit_inline_raw(html_out, html_cur, src, e.summary, sm1);
+        if (sm1) {
+            saw_math = true;
+        }
+        buf.buf_put_slice(html_out, html_cur, b"</p>\n");
+
+        if (e.obligations.start < e.obligations.end || e.x86_64.start < e.x86_64.end) {
+            buf.buf_put_slice(html_out, html_cur, b"<table class=\"rhn-meta\"><tbody>");
+            if (e.obligations.start < e.obligations.end) {
+                buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Prover Obligations</th><td><code>");
+                buf.buf_put_raw_html(html_out, html_cur, src, e.obligations);
+                buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            }
+            if (e.secret_policy.start < e.secret_policy.end) {
+                buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Secret Policy</th><td>");
+                bool sm2 = false;
+                emit_inline_raw(html_out, html_cur, src, e.secret_policy, sm2);
+                if (sm2) {
+                    saw_math = true;
+                }
+                buf.buf_put_slice(html_out, html_cur, b"</td></tr>");
+            }
+            if (e.x86_64.start < e.x86_64.end) {
+                buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">x86-64</th><td><code>");
+                buf.buf_put_raw_html(html_out, html_cur, src, e.x86_64);
+                buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            }
+            if (e.aarch64.start < e.aarch64.end) {
+                buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">AArch64</th><td><code>");
+                buf.buf_put_raw_html(html_out, html_cur, src, e.aarch64);
+                buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            }
+            buf.buf_put_slice(html_out, html_cur, b"</tbody></table>\n");
+        }
+
+        if (e.example_code.start < e.example_code.end) {
+            buf.buf_put_slice(html_out, html_cur, b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">rhenium</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>");
+            highlight.highlight_raw_span(html_out, html_cur, src, e.example_code);
+            buf.buf_put_slice(html_out, html_cur, b"</code></pre></div>\n");
+
+            // Emit JSONL doctest manifest entry
+            buf.buf_put_slice(doctest_out, doctest_cur, b"{\"id\":\"builtin.");
+            buf.buf_put_raw_json(doctest_out, doctest_cur, src, e.name);
+            buf.buf_put_slice(doctest_out, doctest_cur, b"\",\"source\":\"spec/builtins.def\",\"mode\":\"");
+            if (e.example_mode.start < e.example_mode.end) {
+                buf.buf_put_raw_json(doctest_out, doctest_cur, src, e.example_mode);
+            } else {
+                buf.buf_put_slice(doctest_out, doctest_cur, b"check");
+            }
+            buf.buf_put_slice(doctest_out, doctest_cur, b"\",\"code\":\"");
+            buf.buf_put_raw_json(doctest_out, doctest_cur, src, e.example_code);
+            buf.buf_put_slice(doctest_out, doctest_cur, b"\"}\n");
+        }
+        buf.buf_put_slice(html_out, html_cur, b"</section>\n");
+
+        // --- Right-sidebar TOC item ---
+        buf.buf_put_slice(toc_out, toc_cur, b"<li class=\"toc-h2\"><a href=\"#");
+        buf.buf_put_raw_html(toc_out, toc_cur, src, e.name);
+        buf.buf_put_slice(toc_out, toc_cur, b"\">");
+        buf.buf_put_raw_html(toc_out, toc_cur, src, e.name);
+        buf.buf_put_slice(toc_out, toc_cur, b"</a></li>\n");
+
+        // --- Agent Markdown ---
+        buf.buf_put_slice(md_out, md_cur, b"## `");
+        buf.buf_put_raw_slice(md_out, md_cur, src, e.name);
+        buf.buf_put_slice(md_out, md_cur, b"`\n\n```rhenium\n");
+        buf.buf_put_raw_slice(md_out, md_cur, src, e.signature);
+        buf.buf_put_slice(md_out, md_cur, b"\n```\n\n");
+        buf.buf_put_raw_slice(md_out, md_cur, src, e.summary);
+        buf.buf_put_slice(md_out, md_cur, b"\n\n");
+        if (e.obligations.start < e.obligations.end) {
+            buf.buf_put_slice(md_out, md_cur, b"- **Prover obligations:** `");
+            buf.buf_put_raw_slice(md_out, md_cur, src, e.obligations);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        }
+        if (e.secret_policy.start < e.secret_policy.end) {
+            buf.buf_put_slice(md_out, md_cur, b"- **Secret policy:** ");
+            buf.buf_put_raw_slice(md_out, md_cur, src, e.secret_policy);
+            buf.buf_put_slice(md_out, md_cur, b"\n");
+        }
+        if (e.x86_64.start < e.x86_64.end) {
+            buf.buf_put_slice(md_out, md_cur, b"- **Lowering:** x86-64 `");
+            buf.buf_put_raw_slice(md_out, md_cur, src, e.x86_64);
+            buf.buf_put_slice(md_out, md_cur, b"` | AArch64 `");
+            buf.buf_put_raw_slice(md_out, md_cur, src, e.aarch64);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        }
+        if (e.example_code.start < e.example_code.end) {
+            buf.buf_put_slice(md_out, md_cur, b"\n```rhenium\n");
+            buf.buf_put_raw_slice(md_out, md_cur, src, e.example_code);
+            buf.buf_put_slice(md_out, md_cur, b"```\n");
+        }
+        buf.buf_put_byte(md_out, md_cur, 10);
+
+        // --- Search index JSONL entry ---
+        buf.buf_put_slice(search_out, search_cur, b"{\"url\":\"");
+        buf.buf_put_json_escaped(search_out, search_cur, page_url);
+        buf.buf_put_slice(search_out, search_cur, b"#");
+        buf.buf_put_raw_json(search_out, search_cur, src, e.name);
+        buf.buf_put_slice(search_out, search_cur, b"\",\"title\":\"");
+        buf.buf_put_raw_json(search_out, search_cur, src, e.name);
+        buf.buf_put_slice(search_out, search_cur, b"\",\"section\":\"");
+        buf.buf_put_json_escaped(search_out, search_cur, section_label);
+        buf.buf_put_slice(search_out, search_cur, b"\",\"kind\":\"");
+        buf.buf_put_raw_json(search_out, search_cur, src, e.kind);
+        buf.buf_put_slice(search_out, search_cur, b"\",\"keywords\":[\"");
+        buf.buf_put_raw_json(search_out, search_cur, src, e.name);
+        buf.buf_put_slice(search_out, search_cur, b"\",\"");
+        buf.buf_put_raw_json(search_out, search_cur, src, e.category);
+        buf.buf_put_slice(search_out, search_cur, b"\"],\"excerpt\":\"");
+        buf.buf_put_raw_json(search_out, search_cur, src, e.summary);
+        buf.buf_put_slice(search_out, search_cur, b"\"}\n");
+
+        if (emitted < count) {
+            emitted += 1;
+        }
+    }
+
+    buf.html_close_tag(toc_out, toc_cur, toc_ul);
+    return emitted;
+}

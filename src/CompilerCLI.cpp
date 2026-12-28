@@ -38,6 +38,7 @@ namespace Rhenium
 				   << "      --strict-kernel       Require 100% elementary kernel-verified witnesses\n"
 				   << "      --emit-header         Emit a C/C++ header beside the input\n"
 				   << "      --emit-header=PATH    Emit a C/C++ header to PATH\n"
+				   << "      --emit-doc-ir=PATH    Emit structured API documentation IR (`RHNDOC1`) to PATH\n"
 				   << "      --static-library      Build a static library (use -o to name it)\n"
 				   << "      --shared-library      Build a shared library (use -o to name it)\n"
 				   << "      --target TRIPLE       Select an LLVM target triple\n"
@@ -473,6 +474,17 @@ namespace Rhenium
 				emit_header         = true;
 				continue;
 			}
+			if (options_active && argument.compare(0, 14, "--emit-doc-ir=") == 0)
+			{
+				const std::string path = argument.substr(14);
+				if (path.empty())
+				{
+					standard_error << "rheniumc: --emit-doc-ir requires a non-empty path\n";
+					return 2;
+				}
+				options.doc_ir_path = path;
+				continue;
+			}
 			if (options_active && argument.compare(0, 14, "--diagnostics=") == 0)
 			{
 				const std::string fmt = argument.substr(14);
@@ -614,7 +626,8 @@ namespace Rhenium
 		if (tn_inputs.size() > 1)
 		{
 			if (print_ir || options.ir_path || emit_object || options.object_path || emit_header
-			    || emit_interface || emit_certificate || options.certificate_path)
+			    || emit_interface || emit_certificate || options.certificate_path
+			    || options.doc_ir_path)
 			{
 				standard_error
 					<< "rheniumc: single-unit emit options cannot be combined with multiple `.rhn` "

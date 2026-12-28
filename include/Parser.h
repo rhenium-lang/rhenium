@@ -118,6 +118,7 @@ namespace Rhenium
 		int                   BinaryPrecedence(TokenKind kind) const;
 		bool                  IsAssignmentOperator(TokenKind kind) const;
 
+		std::string_view        m_source;
 		Lexer                   m_lexer;
 		Token                   m_current;
 		Token                   m_previous;

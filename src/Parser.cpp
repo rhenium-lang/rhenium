@@ -1,5 +1,6 @@
 #include "Parser.h"
 
+#include "DocComments.h"
 #include "Literals.h"
 
 #include <algorithm>
@@ -47,7 +48,8 @@ namespace Rhenium
 	}  // namespace
 
 	Parser::Parser(std::string_view source)
-		: m_lexer(source)
+		: m_source(source)
+		, m_lexer(source)
 		, m_current(m_lexer.Next())
 	{}
 
@@ -135,6 +137,7 @@ namespace Rhenium
 	{
 		auto module        = std::make_unique<Module>();
 		module->span.begin = Current().span.begin;
+		module->doc        = FindLeadingDocumentation(Current(), DocKind::Module, m_source);
 		if (Match(TokenKind::KwModule))
 		{
 			std::optional<Token> component =
@@ -205,9 +208,11 @@ namespace Rhenium
 		while (!AtEnd())
 		{
 			const std::size_t     before      = m_consumed_tokens;
+			const DocRange        decl_doc    = FindLeadingDocumentation(Current(), DocKind::Item, m_source);
 			std::unique_ptr<Decl> declaration = ParseDeclaration();
 			if (declaration)
 			{
+				declaration->doc = decl_doc;
 				module->declarations.push_back(std::move(declaration));
 			}
 			else
@@ -535,10 +540,12 @@ namespace Rhenium
 		Expect(TokenKind::LeftBrace, "expected `{` before enum cases");
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
+			const DocRange       case_doc = FindLeadingDocumentation(Current(), DocKind::Item, m_source);
 			std::optional<Token> case_name =
 				Expect(TokenKind::Identifier, "expected enum case name");
 			EnumCase item;
 			item.span.begin = case_name ? case_name->span.begin : Current().span.begin;
+			item.doc        = case_doc;
 			item.name       = case_name ? case_name->text : "<error>";
 			item.name_span  = case_name ? case_name->span : Current().span;
 			if (Match(TokenKind::Equal))
@@ -594,20 +601,33 @@ namespace Rhenium
 			declaration->structure = std::move(structure);
 			return declaration;
 		}
-		Expect(TokenKind::LeftBrace, "expected `{` before struct body");
+		if (!Expect(TokenKind::LeftBrace, "expected `{` before struct body"))
+		{
+			structure->span      = SourceSpan::Join(begin, Previous().span);
+			auto declaration     = std::make_unique<Decl>();
+			declaration->kind    = Decl::Kind::Struct;
+			declaration->span    = structure->span;
+			declaration->structure = std::move(structure);
+			return declaration;
+		}
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
+			const std::size_t before = m_consumed_tokens;
 			if (Match(TokenKind::KwInvariant))
 			{
 				std::unique_ptr<Expr> invariant = ParseExpression();
 				Expect(TokenKind::Semicolon, "expected `;` after struct invariant");
 				if (invariant)
 					structure->invariants.push_back(std::move(invariant));
+				if (m_consumed_tokens == before)
+					Advance();
 				continue;
 			}
+			const DocRange   field_doc     = FindLeadingDocumentation(Current(), DocKind::Item, m_source);
 			const SourceSpan field_begin   = Current().span;
 			const bool       leading_const = Match(TokenKind::KwConst);
 			StructField      field;
+			field.doc  = field_doc;
 			field.type = ParseType(leading_const, nullptr);
 			const bool view_or_pointer = field.type.kind == TypeSyntax::Kind::Slice
 			                          || field.type.kind == TypeSyntax::Kind::Pointer;
@@ -620,6 +640,8 @@ namespace Rhenium
 				Expect(TokenKind::Semicolon, "expected `;` after struct field");
 			field.span = SourceSpan::Join(field_begin, end ? end->span : Previous().span);
 			structure->fields.push_back(std::move(field));
+			if (m_consumed_tokens == before)
+				Advance();
 		}
 		std::optional<Token> close =
 			Expect(TokenKind::RightBrace, "expected `}` after struct declaration");
@@ -644,12 +666,23 @@ namespace Rhenium
 		std::optional<Token> name         = Expect(TokenKind::Identifier, "expected union name");
 		tagged_union->name                = name ? name->text : "<error>";
 		tagged_union->name_span           = name ? name->span : Current().span;
-		Expect(TokenKind::LeftBrace, "expected `{` before union body");
+		if (!Expect(TokenKind::LeftBrace, "expected `{` before union body"))
+		{
+			tagged_union->span        = SourceSpan::Join(begin, Previous().span);
+			auto declaration          = std::make_unique<Decl>();
+			declaration->kind         = Decl::Kind::Union;
+			declaration->span         = tagged_union->span;
+			declaration->tagged_union = std::move(tagged_union);
+			return declaration;
+		}
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
-			const SourceSpan variant_begin = Current().span;
-			const bool       leading_const = Match(TokenKind::KwConst);
-			UnionVariant     variant;
+			const std::size_t before        = m_consumed_tokens;
+			const DocRange    variant_doc   = FindLeadingDocumentation(Current(), DocKind::Item, m_source);
+			const SourceSpan  variant_begin = Current().span;
+			const bool        leading_const = Match(TokenKind::KwConst);
+			UnionVariant      variant;
+			variant.doc  = variant_doc;
 			variant.type = ParseType(leading_const, nullptr);
 			std::optional<Token> variant_name =
 				Expect(TokenKind::Identifier, "expected union variant name");
@@ -659,6 +692,8 @@ namespace Rhenium
 				Expect(TokenKind::Semicolon, "expected `;` after union variant");
 			variant.span = SourceSpan::Join(variant_begin, end ? end->span : Previous().span);
 			tagged_union->variants.push_back(std::move(variant));
+			if (m_consumed_tokens == before)
+				Advance();
 		}
 		std::optional<Token> close =
 			Expect(TokenKind::RightBrace, "expected `}` after union declaration");
@@ -1459,10 +1494,15 @@ namespace Rhenium
 			StructLiteralGuard guard(m_allow_struct_literal, false);
 			statement->expression = ParseExpression();
 		}
-		Expect(TokenKind::LeftBrace, "expected `{` before match arms");
+		if (!Expect(TokenKind::LeftBrace, "expected `{` before match arms"))
+		{
+			statement->span = SourceSpan::Join(begin, Previous().span);
+			return statement;
+		}
 		bool saw_wildcard = false;
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
+			const std::size_t     before = m_consumed_tokens;
 			std::unique_ptr<Expr> pattern;
 			if (Check(TokenKind::Identifier) && Current().text == "_")
 			{
@@ -1480,6 +1520,8 @@ namespace Rhenium
 			statement->arms.push_back(ParseBlock());
 			Match(TokenKind::Comma);
 			Match(TokenKind::Semicolon);
+			if (m_consumed_tokens == before)
+				Advance();
 		}
 		std::optional<Token> close = Expect(TokenKind::RightBrace, "expected `}` after match arms");
 		if (statement->arms.empty())
@@ -1979,13 +2021,20 @@ namespace Rhenium
 		Expect(TokenKind::Equal, "expected `=` after lookup-table default");
 		table->first = ParseExpression();
 		Expect(TokenKind::RightParen, "expected `)` after lookup-table default");
-		Expect(TokenKind::LeftBrace, "expected `{` before lookup-table entries");
+		if (!Expect(TokenKind::LeftBrace, "expected `{` before lookup-table entries"))
+		{
+			table->span = SourceSpan::Join(begin, Previous().span);
+			return table;
+		}
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
+			const std::size_t before = m_consumed_tokens;
 			table->arguments.push_back(ParsePatternExpression());
 			Expect(TokenKind::FatArrow, "expected `=>` in lookup-table entry");
 			table->arguments.push_back(ParsePatternExpression());
 			Expect(TokenKind::Semicolon, "expected `;` after lookup-table entry");
+			if (m_consumed_tokens == before)
+				Advance();
 		}
 		std::optional<Token> close =
 			Expect(TokenKind::RightBrace, "expected `}` after lookup table");

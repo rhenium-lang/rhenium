@@ -1,0 +1,384 @@
+//! Build-time streaming Rhenium syntax highlighter emitting static WCAG AA+ HTML token spans.
+module rdoc.highlight;
+
+import rdoc.buf;
+
+/// Token class IDs matching the structured editorial theme palette (`.tok-*`).
+pub enum TokKind : u8 {
+    ws = 0,
+    kw = 1,
+    ty = 2,
+    num = 3,
+    str_lit = 4,
+    cmt = 5,
+    fn_call = 6,
+    ident = 7,
+    op = 8,
+}
+
+bool is_ident_start(u8 c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+bool is_ident_cont(u8 c) {
+    return is_ident_start(c) || (c >= 48 && c <= 57);
+}
+
+bool is_digit(u8 c) {
+    return c >= 48 && c <= 57;
+}
+
+bool is_keyword(const u8[] tok)
+requires tok.len <= 64
+{
+    if (buf.slice_eq(tok, b"module") || buf.slice_eq(tok, b"import") || buf.slice_eq(tok, b"as")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"pub") || buf.slice_eq(tok, b"export") || buf.slice_eq(tok, b"extern")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"const") || buf.slice_eq(tok, b"out") || buf.slice_eq(tok, b"noalias")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"struct") || buf.slice_eq(tok, b"union") || buf.slice_eq(tok, b"enum")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"type") || buf.slice_eq(tok, b"where") || buf.slice_eq(tok, b"consume")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"requires") || buf.slice_eq(tok, b"ensures") || buf.slice_eq(tok, b"invariant")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"decreases") || buf.slice_eq(tok, b"reads") || buf.slice_eq(tok, b"modifies")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"spec") || buf.slice_eq(tok, b"lemma") || buf.slice_eq(tok, b"forall")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"assert") || buf.slice_eq(tok, b"old") || buf.slice_eq(tok, b"result")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"if") || buf.slice_eq(tok, b"else") || buf.slice_eq(tok, b"while")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"for") || buf.slice_eq(tok, b"in") || buf.slice_eq(tok, b"match")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"return") || buf.slice_eq(tok, b"break") || buf.slice_eq(tok, b"continue")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"goto") || buf.slice_eq(tok, b"defer") || buf.slice_eq(tok, b"wrapping")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"unsafe") || buf.slice_eq(tok, b"secret") || buf.slice_eq(tok, b"inline")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"target_feature") || buf.slice_eq(tok, b"stack_limit") || buf.slice_eq(tok, b"must_use")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"lut") || buf.slice_eq(tok, b"default") || buf.slice_eq(tok, b"sizeof") || buf.slice_eq(tok, b"alignof")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"true") || buf.slice_eq(tok, b"false") || buf.slice_eq(tok, b"null") || buf.slice_eq(tok, b"self")) {
+        return true;
+    }
+    return false;
+}
+
+bool is_builtin_type(const u8[] tok)
+requires tok.len <= 64
+{
+    if (buf.slice_eq(tok, b"void") || buf.slice_eq(tok, b"bool")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"u8") || buf.slice_eq(tok, b"u16") || buf.slice_eq(tok, b"u32") || buf.slice_eq(tok, b"u64")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"i8") || buf.slice_eq(tok, b"i16") || buf.slice_eq(tok, b"i32") || buf.slice_eq(tok, b"i64")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"usize") || buf.slice_eq(tok, b"isize")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"float8") || buf.slice_eq(tok, b"float16") || buf.slice_eq(tok, b"float32") || buf.slice_eq(tok, b"float64") || buf.slice_eq(tok, b"float128")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"u8x8") || buf.slice_eq(tok, b"u8x16") || buf.slice_eq(tok, b"u8x32") || buf.slice_eq(tok, b"u8x64")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"u16x4") || buf.slice_eq(tok, b"u16x8") || buf.slice_eq(tok, b"u16x16") || buf.slice_eq(tok, b"u16x32")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"u32x2") || buf.slice_eq(tok, b"u32x4") || buf.slice_eq(tok, b"u32x8") || buf.slice_eq(tok, b"u32x16")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"u64x2") || buf.slice_eq(tok, b"u64x4") || buf.slice_eq(tok, b"u64x8")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"i8x8") || buf.slice_eq(tok, b"i8x16") || buf.slice_eq(tok, b"i8x32") || buf.slice_eq(tok, b"i8x64")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"i16x4") || buf.slice_eq(tok, b"i16x8") || buf.slice_eq(tok, b"i16x16") || buf.slice_eq(tok, b"i16x32")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"i32x2") || buf.slice_eq(tok, b"i32x4") || buf.slice_eq(tok, b"i32x8") || buf.slice_eq(tok, b"i32x16")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"i64x2") || buf.slice_eq(tok, b"i64x4") || buf.slice_eq(tok, b"i64x8")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"f32x2") || buf.slice_eq(tok, b"f32x4") || buf.slice_eq(tok, b"f32x8") || buf.slice_eq(tok, b"f32x16")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"f64x2") || buf.slice_eq(tok, b"f64x4") || buf.slice_eq(tok, b"f64x8")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"mask2") || buf.slice_eq(tok, b"mask4") || buf.slice_eq(tok, b"mask8") || buf.slice_eq(tok, b"mask16") || buf.slice_eq(tok, b"mask32") || buf.slice_eq(tok, b"mask64")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"c_void") || buf.slice_eq(tok, b"c_char") || buf.slice_eq(tok, b"c_schar") || buf.slice_eq(tok, b"c_uchar")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"c_short") || buf.slice_eq(tok, b"c_ushort") || buf.slice_eq(tok, b"c_int") || buf.slice_eq(tok, b"c_uint")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"c_long") || buf.slice_eq(tok, b"c_ulong") || buf.slice_eq(tok, b"c_longlong") || buf.slice_eq(tok, b"c_ulonglong")) {
+        return true;
+    }
+    if (buf.slice_eq(tok, b"c_size") || buf.slice_eq(tok, b"c_ptrdiff") || buf.slice_eq(tok, b"c_size_t") || buf.slice_eq(tok, b"c_ssize_t")) {
+        return true;
+    }
+    // Generic documentation placeholders (`VecT`, `DstVec`, `SrcVec`, `WideVec`, `NarrowVec`, `maskN`, `u8xN`, `i16xN`, `i8xN`, `WideT`)
+    if (buf.slice_eq(tok, b"VecT") || buf.slice_eq(tok, b"DstVec") || buf.slice_eq(tok, b"SrcVec") || buf.slice_eq(tok, b"WideVec") || buf.slice_eq(tok, b"NarrowVec") || buf.slice_eq(tok, b"maskN") || buf.slice_eq(tok, b"u8xN") || buf.slice_eq(tok, b"i16xN") || buf.slice_eq(tok, b"i8xN") || buf.slice_eq(tok, b"WideT") || buf.slice_eq(tok, b"float")) {
+        return true;
+    }
+    // Arbitrary-width integer `u<digits>` or `i<digits>` (e.g. `u6`, `i12`, `u24`)
+    if (tok.len >= 2 && tok.len <= 6 && (tok[0] == 117 || tok[0] == 105)) {
+        bool all_dig = true;
+        for (usize i = 1; i < tok.len; i++)
+        invariant i <= tok.len
+        decreases tok.len - i
+        {
+            if (!is_digit(tok[i])) {
+                all_dig = false;
+                break;
+            }
+        }
+        if (all_dig) {
+            return true;
+        }
+    }
+    return false;
+}
+
+usize scan_quoted(const u8[] src, usize start, u8 quote)
+requires src.len <= 16_777_216
+requires start <= src.len
+ensures result >= start && result <= src.len
+{
+    usize p = start;
+    while (p < src.len)
+    invariant p >= start && p <= src.len
+    decreases src.len - p
+    {
+        if (src[p] == 92 && p + 2 <= src.len) {
+            p += 2;
+        } else if (src[p] == quote) {
+            return p + 1;
+        } else {
+            p += 1;
+        }
+    }
+    return p;
+}
+
+/// Advance exactly one lexical token starting at `pos < src.len`, guaranteeing strict progress.
+pub usize scan_next_token(const u8[] src, usize pos, out TokKind out_kind)
+requires src.len <= 16_777_216
+requires pos < src.len
+ensures result > pos && result <= src.len
+{
+    const u8 c = src[pos];
+
+    // Whitespace
+    if (c == 32 || c == 9 || c == 10 || c == 13) {
+        usize p = pos + 1;
+        while (p < src.len && (src[p] == 32 || src[p] == 9 || src[p] == 10 || src[p] == 13))
+        invariant p > pos && p <= src.len
+        decreases src.len - p
+        {
+            p += 1;
+        }
+        out_kind = .ws;
+        return p;
+    }
+
+    // Line comment `//...` (stops at `\n` or `\r`)
+    if (c == 47 && pos + 1 < src.len && src[pos + 1] == 47) {
+        usize p = pos + 2;
+        while (p < src.len && src[p] != 10 && src[p] != 13)
+        invariant p > pos && p <= src.len
+        decreases src.len - p
+        {
+            p += 1;
+        }
+        out_kind = .cmt;
+        return p;
+    }
+
+    // Block comment `/* ... */`
+    if (c == 47 && pos + 1 < src.len && src[pos + 1] == 42) {
+        usize p = pos + 2;
+        while (p + 1 < src.len && !(src[p] == 42 && src[p + 1] == 47))
+        invariant p > pos && p <= src.len
+        decreases src.len - p
+        {
+            p += 1;
+        }
+        out_kind = .cmt;
+        if (p + 2 <= src.len) {
+            return p + 2;
+        }
+        return src.len;
+    }
+
+    // Regular string `"..."`
+    if (c == 34) {
+        out_kind = .str_lit;
+        return scan_quoted(src, pos + 1, 34);
+    }
+
+    // Byte string `b"..."`
+    if (c == 98 && pos + 1 < src.len && src[pos + 1] == 34) {
+        out_kind = .str_lit;
+        return scan_quoted(src, pos + 2, 34);
+    }
+
+    // Byte character literal `b'...'`
+    if (c == 98 && pos + 1 < src.len && src[pos + 1] == 39) {
+        out_kind = .str_lit;
+        return scan_quoted(src, pos + 2, 39);
+    }
+
+    // Numeric literal (decimal, hex, binary, float with decimal exponent signs, underscores, suffixes)
+    if (is_digit(c)) {
+        const bool is_prefixed = c == 48 && pos + 1 < src.len
+            && (src[pos + 1] == 120 || src[pos + 1] == 88
+                || src[pos + 1] == 98 || src[pos + 1] == 66
+                || src[pos + 1] == 111 || src[pos + 1] == 79);
+        usize p = pos + 1;
+        while (p < src.len)
+        invariant p > pos && p <= src.len
+        decreases src.len - p
+        {
+            const u8 ch = src[p];
+            if (!is_prefixed && (ch == 101 || ch == 69) && p + 2 <= src.len && (src[p + 1] == 43 || src[p + 1] == 45)) {
+                p += 2;
+            } else if (is_ident_cont(ch) || (!is_prefixed && ch == 46 && p + 1 < src.len && is_digit(src[p + 1]))) {
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        out_kind = .num;
+        return p;
+    }
+
+    // Identifier / Keyword / Builtin Type / Function Call
+    if (is_ident_start(c)) {
+        usize p = pos + 1;
+        while (p < src.len && is_ident_cont(src[p]))
+        invariant p > pos && p <= src.len
+        decreases src.len - p
+        {
+            p += 1;
+        }
+        if (p - pos <= 64) {
+            const u8[] slice = src[pos..p];
+            if (is_keyword(slice)) {
+                out_kind = .kw;
+                return p;
+            }
+            if (is_builtin_type(slice)) {
+                out_kind = .ty;
+                return p;
+            }
+        }
+        // Highlight identifier followed by `(` as a function/intrinsic call (`.tok-fn`).
+        if (p < src.len && src[p] == 40) {
+            out_kind = .fn_call;
+        } else {
+            out_kind = .ident;
+        }
+        return p;
+    }
+
+    out_kind = .op;
+    return pos + 1;
+}
+
+void emit_tok_span(noalias u8[] dst, out buf.BufCursor cur, TokKind kind, noalias const u8[] text)
+requires cur.cap == dst.len
+requires text.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    if (kind == .ws) {
+        buf.buf_put_slice(dst, cur, text);
+        return;
+    }
+    if (kind == .ident || kind == .op) {
+        buf.buf_put_html_escaped(dst, cur, text);
+        return;
+    }
+    buf.buf_put_slice(dst, cur, b"<span class=\"");
+    if (kind == .kw) {
+        buf.buf_put_slice(dst, cur, b"tok-kw");
+    } else if (kind == .ty) {
+        buf.buf_put_slice(dst, cur, b"tok-ty");
+    } else if (kind == .num) {
+        buf.buf_put_slice(dst, cur, b"tok-num");
+    } else if (kind == .str_lit) {
+        buf.buf_put_slice(dst, cur, b"tok-str");
+    } else if (kind == .cmt) {
+        buf.buf_put_slice(dst, cur, b"tok-cmt");
+    } else {
+        buf.buf_put_slice(dst, cur, b"tok-fn");
+    }
+    buf.buf_put_slice(dst, cur, b"\">");
+    buf.buf_put_html_escaped(dst, cur, text);
+    buf.buf_put_slice(dst, cur, b"</span>");
+}
+
+/// Highlight Rhenium source code into static HTML `<span class="tok-...">` tokens.
+pub void highlight_rhenium_html(noalias u8[] dst, out buf.BufCursor cur, noalias const u8[] src)
+requires cur.cap == dst.len
+requires src.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    usize pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant cur.cap == dst.len
+    decreases src.len - pos
+    {
+        TokKind kind = .ws;
+        const usize end_pos = scan_next_token(src, pos, kind);
+        emit_tok_span(dst, cur, kind, src[pos..end_pos]);
+        pos = end_pos;
+    }
+}
+
+/// Highlight a `RawSpan` slice of Rhenium source code (bounds-checked once).
+pub void highlight_raw_span(noalias u8[] dst, out buf.BufCursor cur, noalias const u8[] src, buf.RawSpan sp)
+requires cur.cap == dst.len
+requires src.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    if (sp.start <= sp.end && sp.end <= src.len) {
+        highlight_rhenium_html(dst, cur, src[sp.start..sp.end]);
+    }
+}
+

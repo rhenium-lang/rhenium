@@ -277,30 +277,12 @@ namespace Rhenium
 
 		bool IsBuiltinPureIntrinsicName(std::string_view name)
 		{
-			return name == "finite" || name == "trunc" || name == "floor" || name == "ceil"
-			    || name == "round" || name == "ctz32" || name == "ctz64" || name == "clz32"
-			    || name == "clz64" || name == "popcnt32" || name == "popcnt64"
-			    || name == "bswap16" || name == "bswap32" || name == "bswap64"
-			    || name == "bitreverse32" || name == "bitreverse64" || name == "rotl32"
-			    || name == "rotr32" || name == "rotl64" || name == "rotr64" || name == "pext32"
-			    || name == "pext64" || name == "pdep32" || name == "pdep64"
-			    || name == "umulh_u64" || name == "smulh_i64" || name == "clmul_u64x2"
-			    || name == "ct_select" || name == "declassify" || name == "cpu_has" || name == "load_le16"
-			    || name == "load_le32" || name == "load_le64" || name == "load_be16"
-			    || name == "load_be32" || name == "load_be64" || name == "simd_mismatch_u8x16"
-			    || name == "cfg" || name == "vload" || name == "vload_bytes"
-			    || name == "vload_partial" || name == "vadd_sat" || name == "vsub_sat"
-			    || name == "vmin" || name == "vmax" || name == "vabs" || name == "vabs_diff"
-			    || name == "vavg" || name == "vavg_round" || name == "vfma" || name == "vcast"
-			    || name == "vwiden_lo" || name == "vwiden_hi" || name == "vnarrow_sat"
-			    || name == "vnarrow_trunc" || name == "vbitcast" || name == "vselect"
-			    || name == "vmovemask" || name == "vany" || name == "vall"
-			    || name == "vmask_first" || name == "vmask_from_bits" || name == "vshuffle"
-			    || name == "vpshufb" || name == "vzip_lo" || name == "vzip_hi"
-			    || name == "vunzip_lo" || name == "vunzip_hi" || name == "vshift_lanes_left"
-			    || name == "vshift_lanes_right" || name == "vhsum" || name == "vhsum_wide"
-			    || name == "vhmin" || name == "vhmax" || name == "vsad" || name == "vdot_i16"
-			    || name == "vdot_u8_i8" || name == "vdot_u8_u8";
+			// Driven directly by spec/builtins.def via BuiltinsCatalog.inc.
+#define RHN_INTRINSIC(id, iname, category, sig, is_pure, is_unsafe, summary) \
+			if ((is_pure) && name == (iname))                                 \
+				return true;
+#include "generated/BuiltinsCatalog.inc"
+			return false;
 		}
 
 		bool IsBuiltinTypeName(const std::string& name)
@@ -3977,21 +3959,30 @@ namespace Rhenium
 				const std::string& raw = expression->first->text;
 				const std::string  scoped =
 					!m_current_import_alias.empty() ? m_current_import_alias + "." + raw : raw;
-				if (!IsIntegerTypeName(raw) && !IsFloatTypeName(raw)
-				    && !Type::ParseBuiltinVectorTypeName(raw).has_value() && raw != "float8"
-				    && raw != "bool" && !IsBuiltinPureIntrinsicName(raw)
-				    && m_model.enums.count(scoped) == 0 && m_model.enums.count(raw) == 0
-				    && m_model.type_aliases.count(scoped) == 0
-				    && m_model.type_aliases.count(raw) == 0)
+				const bool is_type_conversion =
+					IsIntegerTypeName(raw) || IsFloatTypeName(raw)
+					|| (IsCTypeAliasName(raw) && raw != "c_void")
+					|| Type::ParseBuiltinVectorTypeName(raw).has_value() || raw == "float8"
+					|| raw == "bool" || m_model.enums.count(scoped) != 0
+					|| m_model.enums.count(raw) != 0 || m_model.type_aliases.count(scoped) != 0
+					|| m_model.type_aliases.count(raw) != 0;
+				if (!is_type_conversion)
 				{
-					if (IsHostedIOFunction(raw))
-						return false;
+					// Resolve user-defined / imported functions BEFORE builtin intrinsic purity so
+					// a user function shadowing a pure builtin (e.g. `ctz32`) cannot inherit the
+					// builtin's purity.
 					auto function = m_model.functions.find(scoped);
 					if (function == m_model.functions.end() && scoped != raw)
 						function = m_model.functions.find(raw);
-					if (function == m_model.functions.end()
-					    || !ComputeContractPurity(function->second))
+					if (function != m_model.functions.end())
+					{
+						if (!ComputeContractPurity(function->second))
+							return false;
+					}
+					else if (IsHostedIOFunction(raw) || !IsBuiltinPureIntrinsicName(raw))
+					{
 						return false;
+					}
 				}
 			}
 			else if (expression->first->kind == Expr::Kind::Member && expression->first->first
@@ -11304,6 +11295,7 @@ namespace Rhenium
 			Local,
 			Borrowed,
 			Global,
+			ImmutableLiteral,
 		};
 		struct Origin
 		{
@@ -11418,6 +11410,21 @@ namespace Rhenium
 			const ExpressionInfo* arg_info = m_model.Get(&argument);
 			const bool            arg_is_slice =
 				arg_info && arg_info->type.kind == Type::Kind::Slice;
+			{
+				const Expr* lit = &argument;
+				while (lit && lit->kind == Expr::Kind::Index && lit->first)
+					lit = lit->first.get();
+				if (lit
+				    && (lit->kind == Expr::Kind::ByteString || lit->kind == Expr::Kind::String))
+					return Origin{
+						OriginKind::ImmutableLiteral,
+						lit,
+						false,
+						false,
+						false,
+						arg_is_slice
+					};
+			}
 			const Expr* base = RegionBase(&argument);
 			const void* root = RegionRoot(&argument, m_model);
 			if (!base || !root)
@@ -11593,12 +11600,35 @@ namespace Rhenium
 					out.push_back(Origin{OriginKind::Unknown, nullptr, false, false, false, true});
 				return;
 			}
+			if (!is_out_param && arg.kind == Expr::Kind::Conditional && arg.second && arg.third)
+			{
+				self(
+					self,
+					*arg.second,
+					false,
+					param_is_const_view,
+					allow_const_view_slot,
+					out
+				);
+				self(
+					self,
+					*arg.third,
+					false,
+					param_is_const_view,
+					allow_const_view_slot,
+					out
+				);
+				return;
+			}
 			out.push_back(
 				origin_for(arg, is_out_param, param_is_const_view, allow_const_view_slot)
 			);
 		};
 		auto disjoint = [](const Origin& left, const Origin& right, bool out_required)
 		{
+			if (left.kind == OriginKind::ImmutableLiteral
+			    || right.kind == OriginKind::ImmutableLiteral)
+				return true;
 			if (left.symbol && right.symbol && left.symbol == right.symbol)
 				return false;
 			if (left.unaliased_local_slot && right.is_slice)

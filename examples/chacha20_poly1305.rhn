@@ -1,3 +1,9 @@
+//! Constant-time RFC 8439 ChaCha20-Poly1305 AEAD in verified Rhenium.
+//!
+//! Keys, plaintexts, quarter-round state vectors, and Poly1305 accumulators carry the
+//! `secret` qualifier, statically forbidding secret-dependent branches, memory indices,
+//! division, and shift counts. Runtime `cpu_has` dispatch selects between 16-block
+//! AVX-512 (`u32x16`), 8-block AVX2 (`u32x8`), and portable 1-block SIMD (`u32x4`).
 module crypto.chacha20_poly1305;
 // ============================================================================
 // Verified Constant-Time RFC 8439 ChaCha20-Poly1305 AEAD in Pure Rhenium
@@ -388,6 +394,11 @@ requires offset + 1024 <= input.len
     }
 }
 
+/// Encrypt or decrypt `input` into `output` using the RFC 8439 ChaCha20 keystream.
+///
+/// Dispatches automatically at runtime to 16-block AVX-512 (`avx512f`), 8-block AVX2
+/// (`avx2`), and portable 4-lane SIMD (`u32x4`) for remaining blocks and tail bytes.
+/// `key` must be 32 bytes, `nonce` 12 bytes, and the counter range must not wrap $2^{32}$ blocks.
 pub void chacha20_xor(
     const secret u8[] key,
     u32 init_counter,
@@ -655,6 +666,11 @@ requires out_tag.len == 16
 // ============================================================================
 // RFC 8439 Section 2.8 AEAD Seal & Constant-Time Open
 // ============================================================================
+/// Authenticated encryption (RFC 8439 Section 2.8).
+///
+/// Derives the one-time Poly1305 key from block 0, encrypts `plaintext` starting at
+/// counter 1, explicitly declassifies only the public wire `ciphertext` and 16-byte `tag`,
+/// and authenticates `aad || pad16 || ciphertext || pad16 || le64(aad.len) || le64(ct.len)`.
 pub void aead_seal(
     const secret u8[] key,
     const u8[] nonce,
@@ -740,6 +756,11 @@ requires tag.len == 16
     }
 }
 
+/// Authenticated decryption with constant-time MAC verification (RFC 8439 Section 2.8).
+///
+/// Computes the expected Poly1305 tag in constant time, compares all 16 bytes with a single
+/// `declassify(diff == 0)` decision, zeroes `plaintext` and returns `false` on authentication
+/// failure, and decrypts into `plaintext` only when the tag matches.
 pub bool aead_open(
     const secret u8[] key,
     const u8[] nonce,
@@ -793,7 +814,8 @@ requires tag.len == 16
     return true;
 }
 
-// Precondition-free C ABI exports for external benchmarking/verification.
+/// C ABI entrypoint for RFC 8439 ChaCha20-Poly1305 authenticated encryption.
+/// Returns `0` on success or `-1` if slice lengths violate RFC 8439 / 64 MiB bounds.
 export c i32 rhn_chacha20_poly1305_seal(
     noalias const secret u8[] key,
     noalias const u8[] nonce,
@@ -812,6 +834,8 @@ export c i32 rhn_chacha20_poly1305_seal(
     return 0;
 }
 
+/// C ABI entrypoint for RFC 8439 ChaCha20-Poly1305 authenticated decryption.
+/// Returns `0` on valid decryption, `-1` on invalid lengths, or `-2` on MAC mismatch.
 export c i32 rhn_chacha20_poly1305_open(
     noalias const secret u8[] key,
     noalias const u8[] nonce,

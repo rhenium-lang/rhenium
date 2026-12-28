@@ -23,40 +23,18 @@ namespace Rhenium
 		bool             appends_newline;
 	};
 
-	// clang-format off: keep each declaration readable as a six-field record.
+	// clang-format off: generated from spec/builtins.def.
 	inline constexpr HostedIODescriptor kHostedIOFunctions[] = {
-		{
-			HostedIOFunction::WriteStdout,
-			"write_stdout",
-			"isize write_stdout(const u8[] bytes)",
-			"Write bytes to standard output.",
-			false,
-			false,
+#define RHN_HOSTED_IO(id, name, signature, summary, writes_stderr, appends_newline) \
+		{                                                                            \
+			HostedIOFunction::id,                                                    \
+			name,                                                                    \
+			signature,                                                               \
+			summary,                                                                 \
+			writes_stderr,                                                           \
+			appends_newline,                                                         \
 		},
-		{
-			HostedIOFunction::WriteStderr,
-			"write_stderr",
-			"isize write_stderr(const u8[] bytes)",
-			"Write bytes to standard error.",
-			true,
-			false,
-		},
-		{
-			HostedIOFunction::Print,
-			"print",
-			"void print(const u8[] bytes)",
-			"Write bytes and a newline to standard output.",
-			false,
-			true,
-		},
-		{
-			HostedIOFunction::EPrint,
-			"eprint",
-			"void eprint(const u8[] bytes)",
-			"Write bytes and a newline to standard error.",
-			true,
-			true,
-		},
+#include "generated/BuiltinsCatalog.inc"
 	};
 	// clang-format on
 
@@ -94,8 +72,13 @@ namespace Rhenium
 
 	inline bool IsRuntimeReservedName(std::string_view name)
 	{
-		return IsHostedIOReservedName(name) || name == "calloc" || name == "free"
-		    || name == "abort";
+		if (IsHostedIOFunction(name))
+			return true;
+#define RHN_RESERVED(id, rname) \
+		if (name == rname)      \
+			return true;
+#include "generated/BuiltinsCatalog.inc"
+		return false;
 	}
 
 	inline bool HostedIOWritesToStderr(HostedIOFunction function)

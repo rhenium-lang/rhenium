@@ -1,0 +1,679 @@
+//! Compiler-backed Sphinx-style API documentation renderer consuming `RHNDOC1` IR
+//! emitted by `rheniumc --emit-doc-ir`.
+//!
+//! Enforces strict format framing (`RHNDOC1` header, matched `DOC_BEGIN`/`DOC_END` and
+//! `ITEM_BEGIN`/`ITEM_END` blocks, final `RHNDOC_END`), normalizes CRLF line endings,
+//! renders `STACK_LIMIT`, separates `MEMBER` signatures from `MEMBER_DOC` Markdown prose,
+//! and renders display math (`$$...$$`) and fenced code inside doc blocks cleanly.
+module rdoc.extract;
+
+import rdoc.buf;
+import rdoc.highlight;
+import rdoc.markdown;
+
+struct ParsedItemMeta {
+    buf.RawSpan kind;
+    buf.RawSpan name;
+    buf.RawSpan sig;
+    buf.RawSpan doc;
+    usize body_start;
+    usize body_end;
+    bool has_meta;
+    bool malformed;
+}
+
+usize strip_cr(const u8[] src, usize start, usize eol)
+requires src.len <= 16_777_216
+requires start <= eol && eol <= src.len
+ensures result >= start && result <= eol
+{
+    if (eol > start && src[eol - 1] == 13) {
+        return eol - 1;
+    }
+    return eol;
+}
+
+usize scan_doc_block_end(const u8[] ir_src, usize start, out usize out_doc_end, out bool found_end)
+requires ir_src.len <= 16_777_216
+requires start <= ir_src.len
+ensures result >= start
+ensures result <= ir_src.len
+ensures out_doc_end >= start
+ensures out_doc_end <= ir_src.len
+{
+    usize scan = start;
+    out_doc_end = start;
+    found_end = false;
+    while (scan < ir_src.len)
+    invariant scan >= start && scan <= ir_src.len
+    invariant out_doc_end >= start && out_doc_end <= ir_src.len
+    decreases ir_src.len - scan
+    {
+        const usize deol = buf.find_eol(ir_src, scan);
+        const usize dend = strip_cr(ir_src, scan, deol);
+        if (buf.slice_eq(ir_src[scan..dend], b"DOC_END")) {
+            out_doc_end = scan;
+            found_end = true;
+            if (deol < ir_src.len) {
+                return deol + 1;
+            }
+            return ir_src.len;
+        }
+        if (deol < ir_src.len) {
+            scan = deol + 1;
+        } else {
+            return ir_src.len;
+        }
+    }
+    return scan;
+}
+
+usize scan_item_record(const u8[] ir_src, usize start, out ParsedItemMeta meta)
+requires ir_src.len <= 16_777_216
+requires start <= ir_src.len
+ensures result >= start
+ensures result <= ir_src.len
+{
+    const buf.RawSpan z = { .start = 0, .end = 0 };
+    meta = {
+        .kind = z,
+        .name = z,
+        .sig = z,
+        .doc = z,
+        .body_start = start,
+        .body_end = start,
+        .has_meta = false,
+        .malformed = true,
+    };
+    usize scan = start;
+    while (scan < ir_src.len)
+    invariant scan >= start && scan <= ir_src.len
+    decreases ir_src.len - scan
+    {
+        const usize ieol = buf.find_eol(ir_src, scan);
+        const usize iend = strip_cr(ir_src, scan, ieol);
+        const u8[] il = ir_src[scan..iend];
+        if (buf.slice_eq(il, b"ITEM_END")) {
+            meta.body_end = scan;
+            meta.malformed = !(meta.name.start < meta.name.end && meta.sig.start < meta.sig.end);
+            if (ieol < ir_src.len) {
+                return ieol + 1;
+            }
+            return ir_src.len;
+        }
+        if (buf.slice_starts_with(il, b"KIND ") && scan + 5 <= iend) {
+            meta.kind = { .start = scan + 5, .end = iend };
+        } else if (buf.slice_starts_with(il, b"NAME ") && scan + 5 <= iend) {
+            meta.name = { .start = scan + 5, .end = iend };
+        } else if (buf.slice_starts_with(il, b"SIG ") && scan + 4 <= iend) {
+            meta.sig = { .start = scan + 4, .end = iend };
+        } else if (buf.slice_starts_with(il, b"REQUIRES ")
+                   || buf.slice_starts_with(il, b"ENSURES ")
+                   || buf.slice_starts_with(il, b"READS ")
+                   || buf.slice_starts_with(il, b"MODIFIES ")
+                   || buf.slice_starts_with(il, b"DECREASES ")
+                   || buf.slice_starts_with(il, b"TARGET_FEATURE ")
+                   || buf.slice_starts_with(il, b"STACK_LIMIT ")
+                   || buf.slice_starts_with(il, b"INVARIANT ")
+                   || buf.slice_starts_with(il, b"MEMBER ")) {
+            meta.has_meta = true;
+        } else if (buf.slice_eq(il, b"DOC_BEGIN")) {
+            const usize d_start = buf.next_line_after(ir_src, scan, ieol);
+            usize d_end = d_start;
+            bool doc_ok = false;
+            scan = scan_doc_block_end(ir_src, d_start, d_end, doc_ok);
+            if (!doc_ok) {
+                meta.malformed = true;
+                return ir_src.len;
+            }
+            meta.doc = { .start = d_start, .end = d_end };
+            continue;
+        }
+        if (ieol < ir_src.len) {
+            scan = ieol + 1;
+        } else {
+            return ir_src.len;
+        }
+    }
+    return scan;
+}
+
+/// Reconstruct clean Markdown from `D|`-prefixed IR doc lines and render via the block
+/// Markdown parser (preserving display math, fenced code, lists, tables, and admonitions).
+void render_doc_lines_as_html(
+    noalias u8[] dst,
+    out buf.BufCursor cur,
+    noalias const u8[] block,
+    out bool saw_math
+)
+requires cur.cap == dst.len
+requires block.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur, saw_math
+{
+    saw_math = false;
+    usize pos = 0;
+    bool in_p = false;
+    bool in_fence = false;
+    bool in_math = false;
+    while (pos < block.len)
+    invariant pos <= block.len
+    invariant cur.cap == dst.len
+    decreases block.len - pos
+    {
+        const usize eol = buf.find_eol(block, pos);
+        const usize end = strip_cr(block, pos, eol);
+        if (buf.slice_starts_with(block[pos..end], b"D|") && pos + 2 <= end) {
+            const usize d0 = pos + 2;
+            const usize d1 = end;
+            usize t0 = d0;
+            usize t1 = d1;
+            buf.trim_range(block, d0, d1, t0, t1);
+            assert t0 <= t1 && t1 <= block.len;
+            if (in_fence) {
+                if (t0 <= t1 && buf.slice_starts_with(block[t0..t1], b"```")) {
+                    buf.buf_put_slice(dst, cur, b"</code></pre></div>\n");
+                    in_fence = false;
+                } else if (d0 <= d1) {
+                    highlight.highlight_rhenium_html(dst, cur, block[d0..d1]);
+                    buf.buf_put_byte(dst, cur, 10);
+                }
+            } else if (in_math) {
+                if (d0 <= d1) {
+                    buf.buf_put_html_escaped(dst, cur, block[d0..d1]);
+                    buf.buf_put_byte(dst, cur, 10);
+                }
+                if (t0 + 2 <= t1 && (buf.slice_starts_with(block[t0..t1], b"$$")
+                    || (block[t1 - 2] == 36 && block[t1 - 1] == 36))) {
+                    buf.buf_put_slice(dst, cur, b"</div>\n");
+                    in_math = false;
+                }
+            } else if (t0 >= t1) {
+                if (in_p) {
+                    buf.buf_put_slice(dst, cur, b"</p>\n");
+                    in_p = false;
+                }
+            } else if (buf.slice_starts_with(block[t0..t1], b"```")) {
+                if (in_p) {
+                    buf.buf_put_slice(dst, cur, b"</p>\n");
+                    in_p = false;
+                }
+                buf.buf_put_slice(dst, cur, b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">rhenium</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>");
+                in_fence = true;
+            } else if (buf.slice_starts_with(block[t0..t1], b"$$")) {
+                if (in_p) {
+                    buf.buf_put_slice(dst, cur, b"</p>\n");
+                    in_p = false;
+                }
+                saw_math = true;
+                buf.buf_put_slice(dst, cur, b"<div class=\"rhn-math-block\">");
+                buf.buf_put_html_escaped(dst, cur, block[t0..t1]);
+                if (t1 >= t0 + 4 && block[t1 - 2] == 36 && block[t1 - 1] == 36) {
+                    buf.buf_put_slice(dst, cur, b"</div>\n");
+                } else {
+                    buf.buf_put_byte(dst, cur, 10);
+                    in_math = true;
+                }
+            } else {
+                if (!in_p) {
+                    buf.buf_put_slice(dst, cur, b"<p>");
+                    in_p = true;
+                } else {
+                    buf.buf_put_byte(dst, cur, 32);
+                }
+                bool lm = false;
+                markdown.render_inline_html(dst, cur, block[d0..d1], false, lm);
+                if (lm) {
+                    saw_math = true;
+                }
+            }
+        }
+        if (eol < block.len) {
+            pos = eol + 1;
+        } else {
+            break;
+        }
+    }
+    if (in_fence) {
+        buf.buf_put_slice(dst, cur, b"</code></pre></div>\n");
+    }
+    if (in_math) {
+        buf.buf_put_slice(dst, cur, b"</div>\n");
+    }
+    if (in_p) {
+        buf.buf_put_slice(dst, cur, b"</p>\n");
+    }
+}
+
+void write_doc_lines_as_md(noalias u8[] dst, out buf.BufCursor cur, noalias const u8[] block)
+requires cur.cap == dst.len
+requires block.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    usize pos = 0;
+    while (pos < block.len)
+    invariant pos <= block.len
+    invariant cur.cap == dst.len
+    decreases block.len - pos
+    {
+        const usize eol = buf.find_eol(block, pos);
+        const usize end = strip_cr(block, pos, eol);
+        if (buf.slice_starts_with(block[pos..end], b"D|") && pos + 2 <= end) {
+            buf.buf_put_slice(dst, cur, block[(pos + 2)..end]);
+            buf.buf_put_byte(dst, cur, 10);
+        }
+        if (eol < block.len) {
+            pos = eol + 1;
+        } else {
+            break;
+        }
+    }
+}
+
+void emit_item_meta_rows(
+    noalias const u8[] body,
+    noalias u8[] html_out,
+    out buf.BufCursor html_cur,
+    noalias u8[] md_out,
+    out buf.BufCursor md_cur,
+    out bool saw_math
+)
+requires body.len <= 16_777_216
+requires html_cur.cap == html_out.len
+requires md_cur.cap == md_out.len
+ensures html_cur.cap == html_out.len
+ensures md_cur.cap == md_out.len
+modifies html_out, html_cur, md_out, md_cur, saw_math
+{
+    saw_math = false;
+    buf.buf_put_slice(html_out, html_cur, b"<table class=\"rhn-meta\"><tbody>");
+    usize mpos = 0;
+    bool open_member_row = false;
+    bool open_member_has_doc = false;
+
+    while (mpos < body.len)
+    invariant mpos <= body.len
+    invariant html_cur.cap == html_out.len
+    invariant md_cur.cap == md_out.len
+    decreases body.len - mpos
+    {
+        const usize meol = buf.find_eol(body, mpos);
+        const usize mend = strip_cr(body, mpos, meol);
+        const u8[] line = body[mpos..mend];
+
+        if (open_member_row && buf.slice_starts_with(line, b"MEMBER_DOC ") && mpos + 11 <= mend) {
+            if (!open_member_has_doc) {
+                buf.buf_put_slice(html_out, html_cur, b" — ");
+                buf.buf_put_slice(md_out, md_cur, b" — ");
+                open_member_has_doc = true;
+            } else {
+                buf.buf_put_byte(html_out, html_cur, 32);
+                buf.buf_put_byte(md_out, md_cur, 32);
+            }
+            bool mm = false;
+            markdown.render_inline_html(html_out, html_cur, body[(mpos + 11)..mend], false, mm);
+            if (mm) {
+                saw_math = true;
+            }
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 11)..mend]);
+            if (meol < body.len) {
+                mpos = meol + 1;
+                continue;
+            }
+            break;
+        }
+        if (open_member_row) {
+            buf.buf_put_slice(html_out, html_cur, b"</td></tr>");
+            buf.buf_put_byte(md_out, md_cur, 10);
+            open_member_row = false;
+            open_member_has_doc = false;
+        }
+
+        if (buf.slice_starts_with(line, b"REQUIRES ") && mpos + 9 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Requires</th><td><code>");
+            highlight.highlight_rhenium_html(html_out, html_cur, body[(mpos + 9)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Requires:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 9)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"ENSURES ") && mpos + 8 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Ensures</th><td><code>");
+            highlight.highlight_rhenium_html(html_out, html_cur, body[(mpos + 8)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Ensures:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 8)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"READS ") && mpos + 6 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Reads</th><td><code>");
+            buf.buf_put_html_escaped(html_out, html_cur, body[(mpos + 6)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Reads:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 6)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"MODIFIES ") && mpos + 9 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Modifies</th><td><code>");
+            buf.buf_put_html_escaped(html_out, html_cur, body[(mpos + 9)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Modifies:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 9)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"DECREASES ") && mpos + 10 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Decreases</th><td><code>");
+            highlight.highlight_rhenium_html(html_out, html_cur, body[(mpos + 10)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Decreases:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 10)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"TARGET_FEATURE ") && mpos + 15 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Target Feature</th><td><code>");
+            buf.buf_put_html_escaped(html_out, html_cur, body[(mpos + 15)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Target Feature:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 15)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"STACK_LIMIT ") && mpos + 12 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Stack Limit</th><td><code>");
+            buf.buf_put_html_escaped(html_out, html_cur, body[(mpos + 12)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b" bytes</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Stack Limit:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 12)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b" bytes`\n");
+        } else if (buf.slice_starts_with(line, b"INVARIANT ") && mpos + 10 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Invariant</th><td><code>");
+            highlight.highlight_rhenium_html(html_out, html_cur, body[(mpos + 10)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code></td></tr>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Invariant:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 10)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`\n");
+        } else if (buf.slice_starts_with(line, b"MEMBER ") && mpos + 7 <= mend) {
+            buf.buf_put_slice(html_out, html_cur, b"<tr><th scope=\"row\">Member</th><td><code>");
+            highlight.highlight_rhenium_html(html_out, html_cur, body[(mpos + 7)..mend]);
+            buf.buf_put_slice(html_out, html_cur, b"</code>");
+            buf.buf_put_slice(md_out, md_cur, b"- **Member:** `");
+            buf.buf_put_slice(md_out, md_cur, body[(mpos + 7)..mend]);
+            buf.buf_put_slice(md_out, md_cur, b"`");
+            open_member_row = true;
+            open_member_has_doc = false;
+        }
+        if (meol < body.len) {
+            mpos = meol + 1;
+        } else {
+            break;
+        }
+    }
+    if (open_member_row) {
+        buf.buf_put_slice(html_out, html_cur, b"</td></tr>");
+        buf.buf_put_byte(md_out, md_cur, 10);
+    }
+    buf.buf_put_slice(html_out, html_cur, b"</tbody></table>\n");
+    buf.buf_put_byte(md_out, md_cur, 10);
+}
+
+usize process_doc_ir_record(
+    noalias const u8[] ir_src,
+    usize pos,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    out buf.BufCursor html_cur,
+    noalias u8[] toc_out,
+    out buf.BufCursor toc_cur,
+    noalias u8[] md_out,
+    out buf.BufCursor md_cur,
+    noalias u8[] search_out,
+    out buf.BufCursor search_cur,
+    out buf.RawSpan mod_span,
+    out bool saw_module,
+    out bool saw_end,
+    out bool saw_math,
+    out bool parse_err,
+    out u32 item_count
+)
+requires ir_src.len <= 16_777_216
+requires pos < ir_src.len
+requires page_url.len <= 256
+requires section_label.len <= 256
+requires html_cur.cap == html_out.len
+requires toc_cur.cap == toc_out.len
+requires md_cur.cap == md_out.len
+requires search_cur.cap == search_out.len
+ensures result > pos
+ensures result <= ir_src.len
+ensures html_cur.cap == html_out.len
+ensures toc_cur.cap == toc_out.len
+ensures md_cur.cap == md_out.len
+ensures search_cur.cap == search_out.len
+modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, search_out, search_cur, mod_span, saw_module, saw_end, saw_math, parse_err, item_count
+{
+    const usize eol = buf.find_eol(ir_src, pos);
+    const usize next_p = buf.next_line_after(ir_src, pos, eol);
+    const usize lend = strip_cr(ir_src, pos, eol);
+    const u8[] line = ir_src[pos..lend];
+
+    if (buf.slice_eq(line, b"RHNDOC_END")) {
+        saw_end = true;
+        return ir_src.len;
+    }
+
+    if (buf.slice_starts_with(line, b"MODULE ") && pos + 7 <= lend) {
+        saw_module = true;
+        mod_span = { .start = pos + 7, .end = lend };
+        buf.buf_put_slice(html_out, html_cur, b"<h1>Module <code>");
+        buf.buf_put_raw_html(html_out, html_cur, ir_src, mod_span);
+        buf.buf_put_slice(html_out, html_cur, b"</code></h1>\n");
+        buf.buf_put_slice(md_out, md_cur, b"# Module `");
+        buf.buf_put_raw_slice(md_out, md_cur, ir_src, mod_span);
+        buf.buf_put_slice(md_out, md_cur, b"`\n\n");
+        return next_p;
+    }
+
+    if (buf.slice_eq(line, b"DOC_BEGIN")) {
+        usize d_end = next_p;
+        bool doc_closed = false;
+        const usize after_d = scan_doc_block_end(ir_src, next_p, d_end, doc_closed);
+        if (!doc_closed) {
+            parse_err = true;
+            return ir_src.len;
+        }
+        if (d_end > next_p) {
+            bool dm = false;
+            buf.buf_put_slice(html_out, html_cur, b"<div class=\"rhn-mod-lead\">");
+            render_doc_lines_as_html(html_out, html_cur, ir_src[next_p..d_end], dm);
+            if (dm) {
+                saw_math = true;
+            }
+            buf.buf_put_slice(html_out, html_cur, b"</div>\n");
+            write_doc_lines_as_md(md_out, md_cur, ir_src[next_p..d_end]);
+            buf.buf_put_byte(md_out, md_cur, 10);
+        }
+        if (after_d > pos) {
+            return after_d;
+        }
+        return next_p;
+    }
+
+    if (buf.slice_eq(line, b"ITEM_BEGIN")) {
+        ParsedItemMeta meta = {
+            .kind = { .start = 0, .end = 0 },
+            .name = { .start = 0, .end = 0 },
+            .sig = { .start = 0, .end = 0 },
+            .doc = { .start = 0, .end = 0 },
+            .body_start = next_p,
+            .body_end = next_p,
+            .has_meta = false,
+            .malformed = true,
+        };
+        const usize after_item = scan_item_record(ir_src, next_p, meta);
+        if (meta.malformed) {
+            parse_err = true;
+            return ir_src.len;
+        }
+
+        if (meta.name.start < meta.name.end && meta.name.end <= ir_src.len
+            && meta.sig.start < meta.sig.end && meta.sig.end <= ir_src.len) {
+            buf.buf_put_slice(html_out, html_cur, b"<section class=\"rhn-api\" aria-labelledby=\"");
+            buf.buf_put_raw_html(html_out, html_cur, ir_src, meta.name);
+            buf.buf_put_slice(html_out, html_cur, b"\">\n<h2 class=\"rhn-sig\" id=\"");
+            buf.buf_put_raw_html(html_out, html_cur, ir_src, meta.name);
+            buf.buf_put_slice(html_out, html_cur, b"\"><span class=\"rhn-kind\">");
+            if (meta.kind.start < meta.kind.end) {
+                buf.buf_put_raw_html(html_out, html_cur, ir_src, meta.kind);
+            } else {
+                buf.buf_put_slice(html_out, html_cur, b"item");
+            }
+            buf.buf_put_slice(html_out, html_cur, b"</span><code>");
+            highlight.highlight_raw_span(html_out, html_cur, ir_src, meta.sig);
+            buf.buf_put_slice(html_out, html_cur, b"</code><a class=\"rhn-permalink\" href=\"#");
+            buf.buf_put_raw_html(html_out, html_cur, ir_src, meta.name);
+            buf.buf_put_slice(html_out, html_cur, b"\" aria-label=\"Permalink to ");
+            buf.buf_put_raw_html(html_out, html_cur, ir_src, meta.name);
+            buf.buf_put_slice(html_out, html_cur, b"\">#</a></h2>\n");
+
+            buf.buf_put_slice(md_out, md_cur, b"## `");
+            buf.buf_put_raw_slice(md_out, md_cur, ir_src, meta.name);
+            buf.buf_put_slice(md_out, md_cur, b"`\n\n```rhenium\n");
+            buf.buf_put_raw_slice(md_out, md_cur, ir_src, meta.sig);
+            buf.buf_put_slice(md_out, md_cur, b"\n```\n\n");
+
+            if (meta.doc.start < meta.doc.end && meta.doc.end <= ir_src.len) {
+                bool idm = false;
+                render_doc_lines_as_html(html_out, html_cur, ir_src[meta.doc.start..meta.doc.end], idm);
+                if (idm) {
+                    saw_math = true;
+                }
+                write_doc_lines_as_md(md_out, md_cur, ir_src[meta.doc.start..meta.doc.end]);
+                buf.buf_put_byte(md_out, md_cur, 10);
+            }
+
+            if (meta.has_meta && meta.body_start < meta.body_end && meta.body_end <= ir_src.len) {
+                bool mm = false;
+                emit_item_meta_rows(ir_src[meta.body_start..meta.body_end], html_out, html_cur, md_out, md_cur, mm);
+                if (mm) {
+                    saw_math = true;
+                }
+            }
+            buf.buf_put_slice(html_out, html_cur, b"</section>\n");
+
+            buf.buf_put_slice(toc_out, toc_cur, b"<li class=\"toc-h2\"><a href=\"#");
+            buf.buf_put_raw_html(toc_out, toc_cur, ir_src, meta.name);
+            buf.buf_put_slice(toc_out, toc_cur, b"\">");
+            buf.buf_put_raw_html(toc_out, toc_cur, ir_src, meta.name);
+            buf.buf_put_slice(toc_out, toc_cur, b"</a></li>\n");
+
+            buf.buf_put_slice(search_out, search_cur, b"{\"url\":\"");
+            buf.buf_put_json_escaped(search_out, search_cur, page_url);
+            buf.buf_put_slice(search_out, search_cur, b"#");
+            buf.buf_put_raw_json(search_out, search_cur, ir_src, meta.name);
+            buf.buf_put_slice(search_out, search_cur, b"\",\"title\":\"");
+            if (mod_span.start < mod_span.end) {
+                buf.buf_put_raw_json(search_out, search_cur, ir_src, mod_span);
+                buf.buf_put_slice(search_out, search_cur, b".");
+            }
+            buf.buf_put_raw_json(search_out, search_cur, ir_src, meta.name);
+            buf.buf_put_slice(search_out, search_cur, b"\",\"section\":\"");
+            buf.buf_put_json_escaped(search_out, search_cur, section_label);
+            buf.buf_put_slice(search_out, search_cur, b"\",\"kind\":\"");
+            if (meta.kind.start < meta.kind.end) {
+                buf.buf_put_raw_json(search_out, search_cur, ir_src, meta.kind);
+            } else {
+                buf.buf_put_slice(search_out, search_cur, b"item");
+            }
+            buf.buf_put_slice(search_out, search_cur, b"\",\"keywords\":[\"");
+            buf.buf_put_raw_json(search_out, search_cur, ir_src, meta.name);
+            buf.buf_put_slice(search_out, search_cur, b"\"],\"excerpt\":\"");
+            buf.buf_put_raw_json(search_out, search_cur, ir_src, meta.sig);
+            buf.buf_put_slice(search_out, search_cur, b"\"}\n");
+
+            if (item_count < 1_000_000) {
+                item_count += 1;
+            }
+        }
+        if (after_item > pos) {
+            return after_item;
+        }
+        return next_p;
+    }
+
+    if (lend > pos) {
+        parse_err = true;
+        return ir_src.len;
+    }
+    return next_p;
+}
+
+/// Render a compiler-emitted `RHNDOC1` API documentation IR stream into structured `.rhn-api`
+/// HTML cards, right-sidebar TOC, Agent Markdown, and `searchindex.json` records.
+/// Sets `parse_err = true` on invalid magic, missing `RHNDOC_END`, or unterminated blocks.
+pub u32 render_doc_ir(
+    noalias const u8[] ir_src,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    out buf.BufCursor html_cur,
+    noalias u8[] toc_out,
+    out buf.BufCursor toc_cur,
+    noalias u8[] md_out,
+    out buf.BufCursor md_cur,
+    noalias u8[] search_out,
+    out buf.BufCursor search_cur,
+    out bool saw_math,
+    out bool parse_err
+)
+requires ir_src.len <= 16_777_216
+requires page_url.len <= 256
+requires section_label.len <= 256
+requires html_cur.cap == html_out.len
+requires toc_cur.cap == toc_out.len
+requires md_cur.cap == md_out.len
+requires search_cur.cap == search_out.len
+ensures html_cur.cap == html_out.len
+ensures toc_cur.cap == toc_out.len
+ensures md_cur.cap == md_out.len
+ensures search_cur.cap == search_out.len
+modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, search_out, search_cur, saw_math, parse_err
+{
+    saw_math = false;
+    parse_err = false;
+    u32 item_count = 0;
+
+    if (ir_src.len == 0) {
+        parse_err = true;
+        return 0;
+    }
+    const usize first_eol = buf.find_eol(ir_src, 0);
+    const usize first_end = strip_cr(ir_src, 0, first_eol);
+    if (!buf.slice_eq(ir_src[0..first_end], b"RHNDOC1")) {
+        parse_err = true;
+        return 0;
+    }
+
+    buf.HtmlTagGuard toc_ul = buf.html_open_tag(toc_out, toc_cur, .ul, b"toc-list");
+
+    buf.RawSpan mod_span = { .start = 0, .end = 0 };
+    bool saw_module = false;
+    bool saw_end = false;
+    usize pos = buf.next_line_after(ir_src, 0, first_eol);
+
+    while (pos < ir_src.len)
+    invariant pos <= ir_src.len
+    invariant html_cur.cap == html_out.len
+    invariant toc_cur.cap == toc_out.len
+    invariant md_cur.cap == md_out.len
+    invariant search_cur.cap == search_out.len
+    decreases ir_src.len - pos
+    {
+        pos = process_doc_ir_record(
+            ir_src, pos, page_url, section_label,
+            html_out, html_cur, toc_out, toc_cur,
+            md_out, md_cur, search_out, search_cur,
+            mod_span, saw_module, saw_end, saw_math, parse_err, item_count
+        );
+    }
+
+    if (!saw_module || !saw_end) {
+        parse_err = true;
+    }
+    buf.html_close_tag(toc_out, toc_cur, toc_ul);
+    return item_count;
+}

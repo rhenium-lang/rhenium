@@ -207,12 +207,30 @@ namespace Rhenium
 				m_continuation_indent = continuation_indent;
 			}
 
+			bool IsDocCommentText(std::string_view comment) const
+			{
+				return comment.size() >= 3 && comment[0] == '/' && comment[1] == '/'
+				    && (comment[2] == '!'
+				        || (comment[2] == '/' && (comment.size() == 3 || comment[3] != '/')));
+			}
+
 			void Comment(std::string_view comment, bool inline_comment)
 			{
 				if (inline_comment)
 					Space();
 				else if (!m_line_start)
 					NewLine();
+				if (!inline_comment && IsDocCommentText(comment))
+				{
+					// Preserve trailing spaces inside standalone `///` / `//!` doc lines
+					// (e.g. Markdown two-space hard line breaks).
+					Text(comment);
+					m_output.push_back('\n');
+					m_line_start          = true;
+					m_column              = 0;
+					m_continuation_indent = 0;
+					return;
+				}
 				Text(comment);
 				NewLine();
 			}
@@ -288,8 +306,40 @@ namespace Rhenium
 			return metrics;
 		}
 
-		// Emit any same-line trailing comment at the front of `trivia` (before the first `\n`)
-		// and advance `trivia` past it. Returns true if a comment (and its newline) was emitted.
+		bool IsDocCommentSlice(std::string_view comment)
+		{
+			return comment.size() >= 3 && comment[0] == '/' && comment[1] == '/'
+			    && (comment[2] == '!'
+			        || (comment[2] == '/' && (comment.size() == 3 || comment[3] != '/')));
+		}
+
+		std::size_t FindLineBreakPos(std::string_view text, std::size_t start)
+		{
+			for (std::size_t i = start; i < text.size(); ++i)
+				if (text[i] == '\n' || text[i] == '\r')
+					return i;
+			return std::string_view::npos;
+		}
+
+		std::size_t SkipSingleLineBreak(std::string_view text, std::size_t pos)
+		{
+			if (pos >= text.size())
+				return text.size();
+			if (text[pos] == '\r')
+			{
+				++pos;
+				if (pos < text.size() && text[pos] == '\n')
+					++pos;
+				return pos;
+			}
+			if (text[pos] == '\n')
+				return pos + 1;
+			return pos;
+		}
+
+		// Emit any same-line trailing comment(s) at the front of `trivia` (before the first
+		// line break) and advance `trivia` past them. Keeps `/* note */ /// trailing` on the
+		// same physical line so trailing `///` never turns into a standalone doc comment.
 		bool EmitSameLineTrailingComment(
 			Writer&           writer,
 			std::string_view& trivia,
@@ -297,33 +347,61 @@ namespace Rhenium
 		)
 		{
 			std::size_t i = 0;
-			while (i < trivia.size() && (trivia[i] == ' ' || trivia[i] == '\t' || trivia[i] == '\r'))
+			while (i < trivia.size() && (trivia[i] == ' ' || trivia[i] == '\t'))
 				++i;
 			if (i + 1 < trivia.size() && trivia[i] == '/' && trivia[i + 1] == '/')
 			{
-				const std::size_t nl  = trivia.find('\n', i);
-				const std::size_t end = nl == std::string_view::npos ? trivia.size() : nl;
-				std::string_view  cmt = trivia.substr(i, end - i);
-				while (!cmt.empty() && cmt.back() == '\r')
-					cmt.remove_suffix(1);
-				writer.Comment(cmt, true);
-				trivia = nl == std::string_view::npos ? std::string_view{} : trivia.substr(nl + 1);
+				const std::size_t lb  = FindLineBreakPos(trivia, i);
+				const std::size_t end = lb == std::string_view::npos ? trivia.size() : lb;
+				writer.Comment(trivia.substr(i, end - i), true);
+				trivia = lb == std::string_view::npos ? std::string_view{}
+				                                      : trivia.substr(SkipSingleLineBreak(trivia, lb));
 				return true;
 			}
 			if (i + 1 < trivia.size() && trivia[i] == '/' && trivia[i + 1] == '*')
 			{
-				const std::size_t close = trivia.find("*/", i + 2);
-				const std::size_t end =
-					close == std::string_view::npos ? trivia.size() : close + 2;
-				std::size_t rest = end;
-				while (rest < trivia.size()
-				       && (trivia[rest] == ' ' || trivia[rest] == '\t' || trivia[rest] == '\r'))
-					++rest;
-				if ((rest < trivia.size() && trivia[rest] == '\n')
-				    || (is_eof && rest == trivia.size()))
+				// Scan all comments remaining on this physical line before the first line break.
+				std::size_t scan = i;
+				std::size_t last_end = i;
+				bool        has_newline_inside = false;
+				while (scan < trivia.size())
 				{
-					writer.Comment(trivia.substr(i, end - i), true);
-					trivia = rest < trivia.size() ? trivia.substr(rest + 1) : std::string_view{};
+					while (scan < trivia.size() && (trivia[scan] == ' ' || trivia[scan] == '\t'))
+						++scan;
+					if (scan >= trivia.size())
+						break;
+					if (trivia[scan] == '\n' || trivia[scan] == '\r')
+						break;
+					if (scan + 1 < trivia.size() && trivia[scan] == '/' && trivia[scan + 1] == '*')
+					{
+						const std::size_t close = trivia.find("*/", scan + 2);
+						const std::size_t end =
+							close == std::string_view::npos ? trivia.size() : close + 2;
+						if (FindLineBreakPos(trivia.substr(scan, end - scan), 0)
+						    != std::string_view::npos)
+							has_newline_inside = true;
+						last_end = end;
+						scan     = end;
+						continue;
+					}
+					if (scan + 1 < trivia.size() && trivia[scan] == '/' && trivia[scan + 1] == '/')
+					{
+						const std::size_t lb = FindLineBreakPos(trivia, scan);
+						last_end             = lb == std::string_view::npos ? trivia.size() : lb;
+						scan                 = last_end;
+						break;
+					}
+					break;
+				}
+				const bool ends_line =
+					(scan < trivia.size() && (trivia[scan] == '\n' || trivia[scan] == '\r'))
+					|| (is_eof && scan == trivia.size());
+				if (ends_line && !has_newline_inside && last_end > i)
+				{
+					writer.Comment(trivia.substr(i, last_end - i), true);
+					trivia = scan < trivia.size()
+					           ? trivia.substr(SkipSingleLineBreak(trivia, scan))
+					           : std::string_view{};
 					return true;
 				}
 			}
@@ -340,14 +418,16 @@ namespace Rhenium
 			std::size_t index                      = 0;
 			bool        saw_newline                = false;
 			bool        emitted_standalone_comment = false;
+			bool        emitted_doc_comment        = false;
+			unsigned    blank_lines_after_comment  = 0;
 			while (index < trivia.size())
 			{
-				if (trivia[index] == '\n'
-				    || (trivia[index] == '\r'
-				        && (index + 1 >= trivia.size() || trivia[index + 1] != '\n')))
+				if (trivia[index] == '\n' || trivia[index] == '\r')
 				{
+					index       = SkipSingleLineBreak(trivia, index);
 					saw_newline = true;
-					++index;
+					if (emitted_doc_comment)
+						++blank_lines_after_comment;
 					continue;
 				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '/')
@@ -355,21 +435,22 @@ namespace Rhenium
 					std::size_t end = index + 2;
 					while (end < trivia.size() && trivia[end] != '\n' && trivia[end] != '\r')
 						++end;
-					const bool inline_comment = !saw_newline && !writer.LineStart();
-					if (!inline_comment && !emitted_standalone_comment && after_right_brace
-					    && brace_depth == 0)
+					const std::string_view comment        = trivia.substr(index, end - index);
+					const bool             inline_comment = !saw_newline && !writer.LineStart();
+					if (!inline_comment && emitted_doc_comment && blank_lines_after_comment > 0)
+						writer.NewLine(true);
+					else if (!inline_comment && !emitted_standalone_comment && after_right_brace
+					         && brace_depth == 0)
 						writer.NewLine(true);
 					else if (!inline_comment && !writer.LineStart())
 						writer.NewLine(false);
-					writer.Comment(trivia.substr(index, end - index), inline_comment);
+					writer.Comment(comment, inline_comment);
 					if (saw_newline)
 						emitted_standalone_comment = true;
-					saw_newline = true;
-					if (end < trivia.size() && trivia[end] == '\r' && end + 1 < trivia.size()
-					    && trivia[end + 1] == '\n')
-						index = end + 2;
-					else
-						index = end < trivia.size() ? end + 1 : trivia.size();
+					emitted_doc_comment       = !inline_comment && IsDocCommentSlice(comment);
+					blank_lines_after_comment = 0;
+					saw_newline               = true;
+					index                     = SkipSingleLineBreak(trivia, end);
 					continue;
 				}
 				if (index + 1 < trivia.size() && trivia[index] == '/' && trivia[index + 1] == '*')
@@ -378,20 +459,40 @@ namespace Rhenium
 					const std::size_t end =
 						close == std::string_view::npos ? trivia.size() : close + 2;
 					const bool inline_comment = !saw_newline && !writer.LineStart();
-					if (!inline_comment && !emitted_standalone_comment && after_right_brace
-					    && brace_depth == 0)
+					if (!inline_comment && emitted_doc_comment && blank_lines_after_comment > 0)
+						writer.NewLine(true);
+					else if (!inline_comment && !emitted_standalone_comment && after_right_brace
+					         && brace_depth == 0)
 						writer.NewLine(true);
 					else if (!inline_comment && !writer.LineStart())
 						writer.NewLine(false);
-					writer.Comment(trivia.substr(index, end - index), inline_comment);
+					// Check if a same-line `//` comment follows this `/* ... */` on the same
+					// physical line (e.g. `/* note */ /// trailing`): emit both together so a
+					// trailing `///` never turns into a standalone doc comment.
+					std::size_t combined_end = end;
+					std::size_t look         = end;
+					while (look < trivia.size()
+					       && (trivia[look] == ' ' || trivia[look] == '\t'
+					           || trivia[look] == '\f' || trivia[look] == '\v'))
+						++look;
+					if (look + 1 < trivia.size() && trivia[look] == '/' && trivia[look + 1] == '/')
+					{
+						const std::size_t lb = FindLineBreakPos(trivia, look + 2);
+						combined_end         = lb == std::string_view::npos ? trivia.size() : lb;
+					}
+					writer.Comment(trivia.substr(index, combined_end - index), inline_comment);
 					if (saw_newline)
 						emitted_standalone_comment = true;
-					saw_newline = true;
-					index       = end;
+					emitted_doc_comment       = false;
+					blank_lines_after_comment = 0;
+					saw_newline               = true;
+					index = combined_end > end ? SkipSingleLineBreak(trivia, combined_end) : end;
 					continue;
 				}
 				++index;
 			}
+			if (emitted_doc_comment && blank_lines_after_comment > 0)
+				writer.NewLine(true);
 			return emitted_standalone_comment;
 		}
 

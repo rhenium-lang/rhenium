@@ -1,5 +1,6 @@
 #include "Compiler.h"
 
+#include "DocComments.h"
 #include "ForeignABI.h"
 #include "ModuleInterface.h"
 #include "Parser.h"
@@ -627,8 +628,48 @@ namespace Rhenium
 				if (!WriteModuleInterfaceFile(*options.interface_path, emitted.bytes, write_err))
 					DriverError(result.diagnostics, write_err);
 				else
+				{
 					result.interface_emitted = true;
+					// Emit `.rhidoc` companion without perturbing `.rhi` bytes. Validate size
+					// limits, surface write errors, and remove any stale companion on failure.
+					const std::vector<std::uint8_t> doc_bytes =
+						SerializeModuleDocCompanion(*parsed.module, source, emitted.interface_hash);
+					std::string doc_err;
+					const std::string doc_path =
+						CompanionDocPathForInterface(*options.interface_path);
+					if (doc_bytes.size() > 32u * 1024u * 1024u)
+					{
+						std::remove(doc_path.c_str());
+						DriverError(
+							result.diagnostics,
+							"documentation companion `" + doc_path
+								+ "` exceeds the 32 MiB reader limit"
+						);
+					}
+					else if (!DeserializeModuleDocCompanion(
+								 doc_bytes.data(), doc_bytes.size(), doc_err
+							 ))
+					{
+						std::remove(doc_path.c_str());
+						DriverError(
+							result.diagnostics,
+							"cannot validate documentation companion `" + doc_path + "`",
+							doc_err
+						);
+					}
+					else if (!WriteModuleInterfaceFile(doc_path, doc_bytes, doc_err))
+					{
+						std::remove(doc_path.c_str());
+						DriverError(result.diagnostics, doc_err);
+					}
+				}
 			}
+		}
+		if (!HasErrors(result.diagnostics) && options.doc_ir_path)
+		{
+			const std::string ir = EmitModuleDocIR(*parsed.module, source);
+			if (WriteText(*options.doc_ir_path, ir, result.diagnostics))
+				result.doc_ir_emitted = true;
 		}
 		if (!HasErrors(result.diagnostics) && options.certificate_path)
 		{
@@ -902,6 +943,7 @@ namespace Rhenium
 				const std::string rhi_path = staging_dir + "/" + unit.module_name + ".rhi";
 				unit_opts.interface_path   = rhi_path;
 				temp_files.push_back(rhi_path);
+				temp_files.push_back(CompanionDocPathForInterface(rhi_path));
 			}
 			if (!options.check_only)
 			{

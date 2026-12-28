@@ -81,4 +81,33 @@ namespace Rhenium
 		const std::string& path,
 		std::string&       error_out
 	);
+
+	// Optional `.rhidoc` companion artifact bound to a `.rhi` interface hash so
+	// documentation changes never perturb `.rhi` binary hashes or proof caches.
+	struct ModuleDocCompanion
+	{
+		std::uint64_t                                interface_hash = 0;
+		std::string                                  module_name;
+		std::string                                  module_documentation;
+		std::unordered_map<std::string, std::string> item_documentation;
+	};
+
+	std::string CompanionDocPathForInterface(std::string_view rhi_path);
+
+	std::vector<std::uint8_t> SerializeModuleDocCompanion(
+		const Module&    module,
+		std::string_view source,
+		std::uint64_t    interface_hash
+	);
+
+	std::optional<ModuleDocCompanion> DeserializeModuleDocCompanion(
+		const std::uint8_t* data,
+		std::size_t         size,
+		std::string&        error_out
+	);
+
+	std::optional<ModuleDocCompanion> ReadModuleDocCompanionFile(
+		const std::string& path,
+		std::string&       error_out
+	);
 }  // namespace Rhenium

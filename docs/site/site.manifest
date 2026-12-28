@@ -1,0 +1,24 @@
+# Rhenium Documentation Site Manifest
+# Columns (tab-separated): section	slug	title	input_spec	kind	excerpt
+Get Started	index	Rhenium Programming Language	index.md	md	Verified systems programming with exact-width arithmetic, portable SIMD, constant-time secret types, and zero runtime bounds checks.
+Get Started	getting-started/installation	Installation & Building	getting-started/installation.md	md	Install Rhenium from RPM packages or build rheniumc, rhenium-fmt, rhenium-lsp, and rhenium-doc from source.
+Get Started	getting-started/first-project	Your First Verified Program	getting-started/first-project.md	md	Write, prove, format, compile, and certify a multi-module Rhenium program with contracts and tests.
+Tutorials	tutorials/01-exact-types-and-contracts	1. Exact Types and Contracts	tutorials/01-exact-types-and-contracts.md	md	Master exact-width integers, contextual literals, checked vs. wrapping arithmetic, slices, requires, and loop invariants.
+Tutorials	tutorials/02-zero-copy-binary-parsing	2. Zero-Copy Binary Parsing	tutorials/02-zero-copy-binary-parsing.md	md	Build a bounds-proved packet decoder using structs, tagged unions, sub-slices, linear consume handles, and defer.
+Tutorials	tutorials/03-functional-proofs	3. Functional Correctness Proofs	tutorials/03-functional-proofs.md	md	Prove behavioral specifications with ensures, pure spec functions, lemma calls, forall quantifiers, and .rhcert certificates.
+Tutorials	tutorials/04-portable-simd-dispatch	4. Portable SIMD & CPU Dispatch	tutorials/04-portable-simd-dispatch.md	md	Write portable vector kernels with u8x16/u8x32/u32x8, target_feature specializations, and runtime cpu_has dispatch.
+Tutorials	tutorials/05-constant-time-crypto	5. Constant-Time Cryptography	tutorials/05-constant-time-crypto.md	md	Eliminate timing side channels statically with secret types, ct_select, mul_wide_u64, addc_u64, and explicit declassify.
+Tutorials	tutorials/06-c-porting-and-interop	6. C Porting & FFI Interop	tutorials/06-c-porting-and-interop.md	md	Export verified C/C++ libraries, import C headers with rhenium-c-import, and port real codecs like libpng and zlib mechanically.
+Concepts	concepts/01-prover-and-obligations	Verification Pipeline & Prover	concepts/01-prover-and-obligations.md	md	How Rhenium discharges safety and functional proof obligations across Type-Level, SSA Reduced-Product AI, and Tier-2 SMT.
+Concepts	concepts/02-proof-kernel-and-tcb	Proof Kernel & TCB Boundaries	concepts/02-proof-kernel-and-tcb.md	md	Independent .rhcert verification via Farkas linear-programming refutation, outward IEEE rounding, and strict-kernel mode.
+Concepts	concepts/03-memory-and-lifetimes	Memory Safety & Lifetimes	concepts/03-memory-and-lifetimes.md	md	Lexical region containment, disjoint noalias views, out parameters, linear consume handles, and --no-abort-alloc OOM safety.
+Concepts	concepts/04-portable-assembly-model	Portable Verified Assembly	concepts/04-portable-assembly-model.md	md	First-class vector lanes, endian loads, carry-chain arithmetic, CLMUL, and target_feature static discharge across x86-64 and AArch64.
+Concepts	concepts/05-constant-time-model	Constant-Time Security Model	concepts/05-constant-time-model.md	md	Observational non-interference for secret types: static rejection of secret branches, memory indices, variable shifts, and division.
+Concepts	concepts/06-translation-validation	LLVM Translation Validation	concepts/06-translation-validation.md	md	Checking pre-optimization vs. post-O2 LLVM IR refinement with --verify-translation and Alive2 integration.
+Builtins Reference	reference/builtins-scalar	Scalar, Memory & Crypto Intrinsics	scalar_all	builtins	All scalar memory/endian, wide arithmetic, bit manipulation, carryless multiply, constant-time, CPU dispatch, and float intrinsics.
+Builtins Reference	reference/builtins-simd	Portable SIMD Intrinsics	simd_all	builtins	All portable SIMD memory, arithmetic, comparison, blend, shuffle, horizontal reduction, and dot-product vector intrinsics.
+Builtins Reference	reference/builtins-types-io	Builtin Types & Hosted I/O	types_io	builtins	Exact-width integer types, SIMD vector types, C ABI compatibility types, hosted I/O primitives, and runtime intrinsics.
+API Reference	api/chacha20_poly1305	crypto.chacha20_poly1305	chacha20_poly1305.docir	api	Verified constant-time RFC 8439 ChaCha20-Poly1305 AEAD with AVX-512, AVX2, and portable 128-bit SIMD dispatch.
+API Reference	api/zlib_checksum	zlib.checksum	zlib_checksum.docir	api	Hardware CLMUL IEEE CRC-32 (x86-64 PCLMUL / AArch64 PMULL) and AVX2 u8x32 Adler-32 checksums.
+API Reference	api/png_filters	png.filters	png_filters.docir	api	ISO 15948 PNG scanline reconstruction and single-pass AVX2 minimum-SAD adaptive filter selection.
+API Reference	api/png_codec	png.codec	png_codec.docir	api	Complete verified ISO 15948 PNG encoder and decoder supporting all color types, 1–16-bit and 12-bit sBIT, and Adam7 interlacing.

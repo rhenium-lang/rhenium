@@ -41,32 +41,36 @@ namespace Rhenium
 				HashByte(h, static_cast<std::uint8_t>((v >> (i * 8u)) & 0xffu));
 		}
 
-		bool CheckedAdd128(KernelInt128 a, KernelInt128 b, KernelInt128& out)
+		inline bool CheckedAdd128(KernelInt128 a, KernelInt128 b, KernelInt128& out) noexcept
 		{
-			if ((b > 0 && a > kI128Max - b) || (b < 0 && a < kI128Min - b))
-				return false;
-			out = a + b;
-			return true;
+			return !__builtin_add_overflow(a, b, &out);
 		}
 
-		bool CheckedSub128(KernelInt128 a, KernelInt128 b, KernelInt128& out)
+		inline bool CheckedSub128(KernelInt128 a, KernelInt128 b, KernelInt128& out) noexcept
 		{
-			if ((b < 0 && a > kI128Max + b) || (b > 0 && a < kI128Min + b))
-				return false;
-			out = a - b;
-			return true;
+			return !__builtin_sub_overflow(a, b, &out);
 		}
 
-		bool CheckedNeg128(KernelInt128 a, KernelInt128& out)
+		inline bool CheckedNeg128(KernelInt128 a, KernelInt128& out) noexcept
 		{
-			if (a == kI128Min)
+			if (__builtin_expect(a == kI128Min, 0))
 				return false;
 			out = -a;
 			return true;
 		}
 
-		bool CheckedMul128(KernelInt128 a, KernelInt128 b, KernelInt128& out)
+		inline bool CheckedMul128(KernelInt128 a, KernelInt128 b, KernelInt128& out) noexcept
 		{
+			const auto a64 = static_cast<std::int64_t>(a);
+			const auto b64 = static_cast<std::int64_t>(b);
+			if (__builtin_expect(
+					static_cast<KernelInt128>(a64) == a && static_cast<KernelInt128>(b64) == b, 1
+				))
+			{
+				// `(-2^63) * (-2^63) = +2^126 < 2^127 - 1`, so widening 64x64->128 multiply never overflows.
+				out = static_cast<KernelInt128>(a64) * static_cast<KernelInt128>(b64);
+				return true;
+			}
 			if (a == 0 || b == 0)
 			{
 				out = 0;
@@ -131,10 +135,209 @@ namespace Rhenium
 		// Exact Farkas / Branch-and-Bound / Disjunction Proof Tree Verification
 		// =========================================================================
 
+		struct FarkasVerifyScratch
+		{
+			static constexpr std::uint32_t kDenseLimit = 65536u;
+
+			std::vector<KernelInt128>                       dense_sums;
+			std::vector<std::uint32_t>                      dense_stamp;
+			std::uint32_t                                   epoch = 1u;
+			std::vector<std::uint32_t>                      touched_dense;
+			// Fallback for sparse large variable IDs (>= kDenseLimit): O(1) open-addressed
+			// epoch-stamped hash table pointing into `sparse_sums` (lazy-allocated ONLY if used,
+			// fixes F08 quadratic sparse scaling!).
+			std::vector<std::pair<std::uint32_t, KernelInt128>> sparse_sums;
+			struct SparseSlot
+			{
+				std::uint32_t var   = 0u;
+				std::uint32_t idx   = 0u;
+				std::uint32_t stamp = 0u;
+			};
+			std::vector<SparseSlot> sparse_tbl;
+			std::uint32_t           sparse_mask = 0u;
+
+			// Reusable net-term scratch for `VerifySmallDomainNode`.
+			std::vector<std::uint32_t> net_slot;
+			std::vector<std::uint32_t> net_stamp;
+			std::uint32_t              net_epoch = 1u;
+
+			static inline std::uint32_t MixVar(std::uint32_t x) noexcept
+			{
+				x ^= x >> 16u;
+				x *= 0x7feb352du;
+				x ^= x >> 15u;
+				x *= 0x846ca68bu;
+				x ^= x >> 16u;
+				return x;
+			}
+
+			void BeginLeaf()
+			{
+				if (++epoch == 0u)
+				{
+					std::fill(dense_stamp.begin(), dense_stamp.end(), 0u);
+					for (SparseSlot& s: sparse_tbl)
+						s.stamp = 0u;
+					epoch = 1u;
+				}
+				touched_dense.clear();
+				sparse_sums.clear();
+			}
+
+			bool AddSparseVar(std::uint32_t var, KernelInt128 scaled)
+			{
+				if (sparse_tbl.empty())
+				{
+					sparse_tbl.resize(64u);
+					sparse_mask = 63u;
+				}
+				else if ((sparse_sums.size() + 1u) * 10u >= sparse_tbl.size() * 7u)
+				{
+					const std::size_t       nc = sparse_tbl.size() * 2u;
+					std::vector<SparseSlot> next(nc);
+					const std::uint32_t     nm = static_cast<std::uint32_t>(nc - 1u);
+					for (std::uint32_t i = 0; i < sparse_sums.size(); ++i)
+					{
+						const std::uint32_t sv = sparse_sums[i].first;
+						std::uint32_t       h  = MixVar(sv) & nm;
+						while (next[h].stamp == epoch)
+							h = (h + 1u) & nm;
+						next[h] = SparseSlot{sv, i, epoch};
+					}
+					sparse_tbl.swap(next);
+					sparse_mask = nm;
+				}
+				std::uint32_t h = MixVar(var) & sparse_mask;
+				for (;;)
+				{
+					SparseSlot& s = sparse_tbl[h];
+					if (s.stamp != epoch)
+					{
+						const std::uint32_t idx = static_cast<std::uint32_t>(sparse_sums.size());
+						s                       = SparseSlot{var, idx, epoch};
+						sparse_sums.emplace_back(var, scaled);
+						return true;
+					}
+					if (s.var == var)
+						return CheckedAdd128(
+							sparse_sums[s.idx].second, scaled, sparse_sums[s.idx].second
+						);
+					h = (h + 1u) & sparse_mask;
+				}
+			}
+
+			void BeginNetTerms()
+			{
+				if (++net_epoch == 0u)
+				{
+					std::fill(net_stamp.begin(), net_stamp.end(), 0u);
+					net_epoch = 1u;
+				}
+			}
+		};
+
+		// Exact 320-bit signed two's-complement accumulator (5 x uint64_t limbs, stack-only).
+		// Handles exact dot products of up to 6 signed 128-bit terms without overflow or order dependence (F03!).
+		struct WideInt320
+		{
+			std::array<std::uint64_t, 5> w{};
+
+			static WideInt320 FromI128(KernelInt128 v) noexcept
+			{
+				WideInt320          r;
+				const KernelUInt128 u   = static_cast<KernelUInt128>(v);
+				const std::uint64_t sgn = (v < 0) ? ~std::uint64_t{0} : 0u;
+				r.w[0]                  = static_cast<std::uint64_t>(u);
+				r.w[1]                  = static_cast<std::uint64_t>(u >> 64u);
+				r.w[2]                  = sgn;
+				r.w[3]                  = sgn;
+				r.w[4]                  = sgn;
+				return r;
+			}
+
+			void AddMul128(KernelInt128 a, KernelInt128 b) noexcept
+			{
+				if (a == 0 || b == 0)
+					return;
+				const bool          neg = (a < 0) != (b < 0);
+				const KernelUInt128 ua  = a < 0 ? (KernelUInt128{0} - static_cast<KernelUInt128>(a))
+				                                : static_cast<KernelUInt128>(a);
+				const KernelUInt128 ub  = b < 0 ? (KernelUInt128{0} - static_cast<KernelUInt128>(b))
+				                                : static_cast<KernelUInt128>(b);
+				const std::uint64_t a0  = static_cast<std::uint64_t>(ua);
+				const std::uint64_t a1  = static_cast<std::uint64_t>(ua >> 64u);
+				const std::uint64_t b0  = static_cast<std::uint64_t>(ub);
+				const std::uint64_t b1  = static_cast<std::uint64_t>(ub >> 64u);
+
+				const KernelUInt128 p00 = static_cast<KernelUInt128>(a0) * b0;
+				const KernelUInt128 p01 = static_cast<KernelUInt128>(a0) * b1;
+				const KernelUInt128 p10 = static_cast<KernelUInt128>(a1) * b0;
+				const KernelUInt128 p11 = static_cast<KernelUInt128>(a1) * b1;
+
+				std::array<std::uint64_t, 5> p{};
+				p[0]                   = static_cast<std::uint64_t>(p00);
+				const KernelUInt128 t1 = (p00 >> 64u)
+				                       + static_cast<std::uint64_t>(p01)
+				                       + static_cast<std::uint64_t>(p10);
+				p[1]                   = static_cast<std::uint64_t>(t1);
+				const KernelUInt128 t2 =
+					(t1 >> 64u) + (p01 >> 64u) + (p10 >> 64u) + static_cast<std::uint64_t>(p11);
+				p[2]                   = static_cast<std::uint64_t>(t2);
+				const KernelUInt128 t3 = (t2 >> 64u) + (p11 >> 64u);
+				p[3]                   = static_cast<std::uint64_t>(t3);
+				p[4]                   = static_cast<std::uint64_t>(t3 >> 64u);
+
+				if (neg)
+				{
+					KernelUInt128 carry = 1u;
+					for (std::size_t i = 0; i < 5u; ++i)
+					{
+						const KernelUInt128 s = static_cast<KernelUInt128>(~p[i]) + carry;
+						p[i]                  = static_cast<std::uint64_t>(s);
+						carry                 = s >> 64u;
+					}
+				}
+				KernelUInt128 carry = 0u;
+				for (std::size_t i = 0; i < 5u; ++i)
+				{
+					const KernelUInt128 s =
+						static_cast<KernelUInt128>(w[i]) + static_cast<KernelUInt128>(p[i]) + carry;
+					w[i]  = static_cast<std::uint64_t>(s);
+					carry = s >> 64u;
+				}
+			}
+
+			bool GreaterThanI128(KernelInt128 rhs) const noexcept
+			{
+				const WideInt320   r  = FromI128(rhs);
+				const std::int64_t s0 = static_cast<std::int64_t>(w[4]);
+				const std::int64_t s1 = static_cast<std::int64_t>(r.w[4]);
+				if (s0 != s1)
+					return s0 > s1;
+				for (std::size_t i = 4u; i > 0u; --i)
+					if (w[i - 1u] != r.w[i - 1u])
+						return w[i - 1u] > r.w[i - 1u];
+				return false;
+			}
+		};
+
+		// Zero-copy view of an active linear constraint inside `VerifyFarkasTree`.
+		// Avoids heap-allocating or deep-copying `KernelLinearConstraint::terms` on every split!
+		using KernelLinearTerm = std::pair<std::uint32_t, KernelInt128>;
+
+		struct ActiveConstraintRef
+		{
+			const KernelLinearTerm* terms   = nullptr;
+			std::size_t             n_terms = 0u;
+			KernelInt128            rhs     = 0;
+		};
+
 		bool VerifyFarkasLeaf(
-			const std::vector<KernelLinearConstraint>& active,
-			const KernelFarkasLeaf&                    leaf,
-			std::string&                               error_out
+			const std::vector<ActiveConstraintRef>& active,
+			const KernelFarkasLeaf&                 leaf,
+			FarkasVerifyScratch&                    scratch,
+			std::size_t&                            coeff_visits_remaining,
+			std::string&                            error_out
 		)
 		{
 			if (leaf.multipliers.empty())
@@ -142,8 +345,10 @@ namespace Rhenium
 				error_out = "Farkas leaf has no multipliers";
 				return false;
 			}
-			std::unordered_map<std::uint32_t, KernelInt128> var_sums;
-			KernelInt128                                    rhs_sum = 0;
+			scratch.BeginLeaf();
+			const std::uint32_t epoch   = scratch.epoch;
+			KernelInt128        rhs_sum = 0;
+
 			for (const auto& [cid, lambda]: leaf.multipliers)
 			{
 				if (cid >= active.size())
@@ -157,38 +362,103 @@ namespace Rhenium
 					error_out = "Farkas multiplier must be strictly positive";
 					return false;
 				}
-				const KernelLinearConstraint& c = active[cid];
-				KernelInt128                  term_rhs = 0;
+				const ActiveConstraintRef& c = active[cid];
+				// Aggregate coefficient-visit budget prevents amplification from repeating long rows (F08!).
+				const std::size_t visit_cost = c.n_terms + 1u;
+				if (__builtin_expect(visit_cost > coeff_visits_remaining, 0))
+				{
+					error_out = "Farkas proof verification exceeded coefficient-visit budget";
+					return false;
+				}
+				coeff_visits_remaining -= visit_cost;
+				KernelInt128 term_rhs = 0;
 				if (!CheckedMul128(lambda, c.rhs, term_rhs)
 				    || !CheckedAdd128(rhs_sum, term_rhs, rhs_sum))
 				{
 					error_out = "128-bit overflow while verifying Farkas RHS combination";
 					return false;
 				}
-				for (const auto& [var, coeff]: c.terms)
+				const KernelLinearTerm* const tdata = c.terms;
+				const std::size_t             tlen  = c.n_terms;
+				for (std::size_t ti = 0; ti < tlen; ++ti)
 				{
-					KernelInt128 scaled = 0;
+					const std::uint32_t var    = tdata[ti].first;
+					const KernelInt128  coeff  = tdata[ti].second;
+					KernelInt128        scaled = 0;
 					if (!CheckedMul128(lambda, coeff, scaled))
 					{
 						error_out = "128-bit overflow while scaling Farkas variable coefficient";
 						return false;
 					}
-					auto& acc = var_sums[var];
-					if (!CheckedAdd128(acc, scaled, acc))
+					if (var < FarkasVerifyScratch::kDenseLimit)
 					{
-						error_out = "128-bit overflow while summing Farkas variable coefficient";
-						return false;
+						if (var >= scratch.dense_stamp.size())
+						{
+							const std::size_t new_sz =
+								std::min<std::size_t>(
+									FarkasVerifyScratch::kDenseLimit,
+									std::max<std::size_t>(
+										static_cast<std::size_t>(var) + 1u,
+										scratch.dense_stamp.size() * 2u + 64u
+									)
+								);
+							scratch.dense_stamp.resize(new_sz, 0u);
+							scratch.dense_sums.resize(new_sz, 0);
+						}
+						if (scratch.dense_stamp[var] != epoch)
+						{
+							scratch.dense_stamp[var] = epoch;
+							scratch.dense_sums[var]  = scaled;
+							scratch.touched_dense.push_back(var);
+						}
+						else if (!CheckedAdd128(
+									 scratch.dense_sums[var], scaled, scratch.dense_sums[var]
+								 ))
+						{
+							error_out = "128-bit overflow while summing Farkas variable coefficient";
+							return false;
+						}
+					}
+					else
+					{
+						if (!scratch.AddSparseVar(var, scaled))
+						{
+							error_out = "128-bit overflow while summing Farkas variable coefficient";
+							return false;
+						}
 					}
 				}
 			}
-			for (const auto& [var, sum]: var_sums)
+
+			bool          has_residual = false;
+			std::uint32_t min_res_var  = 0u;
+			for (std::uint32_t var: scratch.touched_dense)
+			{
+				if (scratch.dense_sums[var] != 0)
+				{
+					if (!has_residual || var < min_res_var)
+					{
+						has_residual = true;
+						min_res_var  = var;
+					}
+				}
+			}
+			for (const auto& [var, sum]: scratch.sparse_sums)
 			{
 				if (sum != 0)
 				{
-					error_out = "Farkas linear combination does not cancel variable v"
-					          + std::to_string(var);
-					return false;
+					if (!has_residual || var < min_res_var)
+					{
+						has_residual = true;
+						min_res_var  = var;
+					}
 				}
+			}
+			if (has_residual)
+			{
+				error_out = "Farkas linear combination does not cancel variable v"
+				          + std::to_string(min_res_var);
+				return false;
 			}
 			if (rhs_sum >= 0)
 			{
@@ -230,34 +500,131 @@ namespace Rhenium
 			return true;
 		}
 
+		inline std::int64_t FloorDiv64(std::int64_t a, std::int64_t b) noexcept
+		{
+			// Precondition: b > 0, |a| <= INT64_MAX / 2.
+			std::int64_t       q = a / b;
+			const std::int64_t r = a % b;
+			if (r < 0)
+				--q;
+			return q;
+		}
+
+		inline std::int64_t CeilDiv64(std::int64_t a, std::int64_t b) noexcept
+		{
+			// Precondition: b > 0, |a| <= INT64_MAX / 2.
+			std::int64_t       q = a / b;
+			const std::int64_t r = a % b;
+			if (r > 0)
+				++q;
+			return q;
+		}
+
 		// Aggregate duplicate variable terms in a linear constraint using checked 128-bit
-		// arithmetic. Used identically by `VerifySmallDomainNode` (both bound derivation
-		// and point refutation) and `CollectUsedFarkasRefs` so cancelling terms such as
-		// `x - x - y <= -256` can never contribute to enumeration bounds without passing
-		// provenance checking.
-		bool ComputeConstraintNetTerms(
-			const KernelLinearConstraint&                        c,
+		// arithmetic in O(t) expected time while preserving exact first-occurrence order.
+		// Used identically by `VerifySmallDomainNode` and `CollectUsedFarkasRefs` so cancelling
+		// terms such as `x - x - y <= -256` can never contribute to enumeration bounds without
+		// passing provenance checking.
+		bool ComputeConstraintNetTermsWithScratch(
+			const KernelLinearTerm*                              terms,
+			std::size_t                                          n,
+			FarkasVerifyScratch*                                 scratch,
 			std::vector<std::pair<std::uint32_t, KernelInt128>>& out_net
 		)
 		{
 			out_net.clear();
-			for (const auto& [v, coeff]: c.terms)
+			if (n <= 8u)
 			{
-				if (coeff == 0)
-					continue;
-				bool merged = false;
-				for (auto& [nv, nc]: out_net)
+				for (std::size_t ti = 0; ti < n; ++ti)
 				{
-					if (nv == v)
+					const std::uint32_t v     = terms[ti].first;
+					const KernelInt128  coeff = terms[ti].second;
+					if (coeff == 0)
+						continue;
+					bool merged = false;
+					for (auto& [nv, nc]: out_net)
 					{
-						if (!CheckedAdd128(nc, coeff, nc))
+						if (nv == v)
+						{
+							if (!CheckedAdd128(nc, coeff, nc))
+								return false;
+							merged = true;
+							break;
+						}
+					}
+					if (!merged)
+						out_net.emplace_back(v, coeff);
+				}
+			}
+			else if (scratch != nullptr)
+			{
+				scratch->BeginNetTerms();
+				const std::uint32_t                            ne = scratch->net_epoch;
+				std::unordered_map<std::uint32_t, std::size_t> sparse_slot;
+				for (std::size_t ti = 0; ti < n; ++ti)
+				{
+					const std::uint32_t v     = terms[ti].first;
+					const KernelInt128  coeff = terms[ti].second;
+					if (coeff == 0)
+						continue;
+					if (v < FarkasVerifyScratch::kDenseLimit)
+					{
+						if (v >= scratch->net_stamp.size())
+						{
+							const std::size_t new_sz =
+								std::min<std::size_t>(
+									FarkasVerifyScratch::kDenseLimit,
+									std::max<std::size_t>(
+										static_cast<std::size_t>(v) + 1u,
+										scratch->net_stamp.size() * 2u + 64u
+									)
+								);
+							scratch->net_stamp.resize(new_sz, 0u);
+							scratch->net_slot.resize(new_sz, 0u);
+						}
+						if (scratch->net_stamp[v] != ne)
+						{
+							scratch->net_stamp[v] = ne;
+							scratch->net_slot[v]  = static_cast<std::uint32_t>(out_net.size());
+							out_net.emplace_back(v, coeff);
+						}
+						else
+						{
+							KernelInt128& nc = out_net[scratch->net_slot[v]].second;
+							if (!CheckedAdd128(nc, coeff, nc))
+								return false;
+						}
+					}
+					else
+					{
+						auto [it, inserted] = sparse_slot.emplace(v, out_net.size());
+						if (inserted)
+							out_net.emplace_back(v, coeff);
+						else if (!CheckedAdd128(
+									 out_net[it->second].second, coeff, out_net[it->second].second
+								 ))
 							return false;
-						merged = true;
-						break;
 					}
 				}
-				if (!merged)
-					out_net.emplace_back(v, coeff);
+			}
+			else
+			{
+				std::unordered_map<std::uint32_t, std::size_t> slot_map;
+				slot_map.reserve(n);
+				for (std::size_t ti = 0; ti < n; ++ti)
+				{
+					const std::uint32_t v     = terms[ti].first;
+					const KernelInt128  coeff = terms[ti].second;
+					if (coeff == 0)
+						continue;
+					auto [it, inserted] = slot_map.emplace(v, out_net.size());
+					if (inserted)
+						out_net.emplace_back(v, coeff);
+					else if (!CheckedAdd128(
+								 out_net[it->second].second, coeff, out_net[it->second].second
+							 ))
+						return false;
+				}
 			}
 			out_net.erase(
 				std::remove_if(
@@ -270,20 +637,92 @@ namespace Rhenium
 			return true;
 		}
 
-		bool VerifySmallDomainNode(
-			const std::vector<KernelLinearConstraint>& active,
-			const KernelProofNode&                     node,
-			std::string&                               error_out
+		bool ComputeConstraintNetTerms(
+			const KernelLinearConstraint&                        c,
+			std::vector<std::pair<std::uint32_t, KernelInt128>>& out_net
 		)
 		{
-			if (node.small_domain_boxes.empty() || node.small_domain_boxes.size() > 6)
+			return ComputeConstraintNetTermsWithScratch(c.terms.data(), c.terms.size(), nullptr, out_net);
+		}
+
+		bool VerifySmallDomainNode(
+			const std::vector<ActiveConstraintRef>& active,
+			const KernelProofNode&                  node,
+			FarkasVerifyScratch&                    scratch,
+			std::string&                            error_out
+		)
+		{
+			const std::size_t n_box = node.small_domain_boxes.size();
+			if (n_box == 0u || n_box > 6u)
 			{
 				error_out = "small-domain witness has invalid variable count";
 				return false;
 			}
-			// Derive tightest unary lower/upper bounds for each variable directly
-			// from `active` so a small-domain witness cannot forge an arbitrary box
-			// that excludes actual solutions outside the box.
+
+			// Validate box variables (<= 6), check duplicates and endpoints, and compute spans.
+			std::array<std::uint32_t, 6>  box_vars{};
+			std::array<KernelInterval, 6> box_ints{};
+			std::array<std::uint64_t, 6>  box_spans{};
+			std::uint64_t                 total_points = 1u;
+			for (std::size_t i = 0; i < n_box; ++i)
+			{
+				const std::uint32_t  var = node.small_domain_boxes[i].first;
+				const KernelInterval box = node.small_domain_boxes[i].second;
+				for (std::size_t j = 0; j < i; ++j)
+				{
+					if (box_vars[j] == var)
+					{
+						error_out = "small-domain witness contains duplicate variable v"
+						          + std::to_string(var);
+						return false;
+					}
+				}
+				if (box.lo > box.hi)
+				{
+					error_out = "small-domain witness has inverted box endpoints (lo > hi)";
+					return false;
+				}
+				box_vars[i] = var;
+				box_ints[i] = box;
+			}
+
+			// Place the variable with the largest span at the innermost slot (`n_box - 1`)
+			// so exact 1D interval intersection eliminates the largest axis in O(1) per outer point!
+			std::size_t best_last = n_box - 1u;
+			for (std::size_t i = 0; i < n_box; ++i)
+			{
+				KernelInt128 span = 0;
+				if (!CheckedSub128(box_ints[i].hi, box_ints[i].lo, span) || span < 0 || span > 4096)
+				{
+					box_spans[i] = 4097u;
+				}
+				else
+				{
+					box_spans[i] = static_cast<std::uint64_t>(span) + 1u;
+				}
+			}
+			for (std::size_t i = 0; i + 1u < n_box; ++i)
+			{
+				if (box_spans[i] <= 4096u && box_spans[i] > box_spans[best_last])
+					best_last = i;
+			}
+			if (best_last != n_box - 1u)
+			{
+				std::swap(box_vars[best_last], box_vars[n_box - 1u]);
+				std::swap(box_ints[best_last], box_ints[n_box - 1u]);
+				std::swap(box_spans[best_last], box_spans[n_box - 1u]);
+			}
+
+			auto find_box_slot = [&](std::uint32_t v) -> int
+			{
+				for (std::size_t i = 0; i < n_box; ++i)
+					if (box_vars[i] == v)
+						return static_cast<int>(i);
+				return -1;
+			};
+
+			// Single pass over `active`: derive tightest unary bounds for the <= 6 box variables
+			// AND compile every covered constraint into flat 6-slot arrays with pre-checked int64 fast path.
 			struct DerivedVarBounds
 			{
 				bool         has_lo = false;
@@ -291,66 +730,145 @@ namespace Rhenium
 				KernelInt128 lo     = 0;
 				KernelInt128 hi     = 0;
 			};
-			std::unordered_map<std::uint32_t, DerivedVarBounds>  derived_bounds;
-			std::vector<std::pair<std::uint32_t, KernelInt128>>  net_terms;
-			for (const KernelLinearConstraint& c: active)
+			struct CompiledBoxCon
 			{
-				if (!ComputeConstraintNetTerms(c, net_terms) || net_terms.size() != 1u)
-					continue;
-				const std::uint32_t single_var   = net_terms[0].first;
-				const KernelInt128  single_coeff = net_terms[0].second;
-				DerivedVarBounds&   db           = derived_bounds[single_var];
-				if (single_coeff > 0)
+				std::array<KernelInt128, 5> outer_coeffs{};
+				std::array<std::int64_t, 5> outer_coeffs64{};
+				std::array<std::uint8_t, 5> outer_slots{};
+				std::uint8_t                n_outer      = 0;
+				bool                        fast64       = false;
+				KernelInt128                last_coeff   = 0;
+				std::int64_t                last_coeff64 = 0;
+				KernelInt128                rhs          = 0;
+				std::int64_t                rhs64        = 0;
+			};
+
+			constexpr KernelInt128 kSafe64 = static_cast<KernelInt128>(INT64_MAX / 4);
+			auto abs_le_safe64             = [](KernelInt128 v) noexcept -> bool
+			{ return v >= -kSafe64 && v <= kSafe64; };
+
+			std::array<KernelInt128, 6> box_max_abs{};
+			bool                        all_boxes_safe64 = true;
+			for (std::size_t i = 0; i < n_box; ++i)
+			{
+				if (!abs_le_safe64(box_ints[i].lo) || !abs_le_safe64(box_ints[i].hi))
 				{
-					KernelInt128 hi = 0;
-					if (FloorDiv128(c.rhs, single_coeff, hi))
-					{
-						if (!db.has_hi || hi < db.hi)
-						{
-							db.has_hi = true;
-							db.hi     = hi;
-						}
-					}
+					all_boxes_safe64 = false;
+					box_max_abs[i]   = kI128Max;
 				}
 				else
 				{
-					// single_coeff * v <= c.rhs  <=>  (-single_coeff) * v >= -c.rhs
-					if (single_coeff == kI128Min || c.rhs == kI128Min)
-						continue;
-					KernelInt128 lo = 0;
-					if (CeilDiv128(-c.rhs, -single_coeff, lo))
-					{
-						if (!db.has_lo || lo > db.lo)
-						{
-							db.has_lo = true;
-							db.lo     = lo;
-						}
-					}
+					const KernelInt128 a0 = box_ints[i].lo < 0 ? -box_ints[i].lo : box_ints[i].lo;
+					const KernelInt128 a1 = box_ints[i].hi < 0 ? -box_ints[i].hi : box_ints[i].hi;
+					box_max_abs[i]        = a0 > a1 ? a0 : a1;
 				}
 			}
 
-			std::unordered_map<std::uint32_t, std::size_t> var_slot;
-			std::uint64_t                                  total_points = 1;
-			for (std::size_t i = 0; i < node.small_domain_boxes.size(); ++i)
+			std::array<DerivedVarBounds, 6>                     derived{};
+			std::vector<CompiledBoxCon>                         outer_only;
+			std::vector<CompiledBoxCon>                         with_last;
+			outer_only.reserve(active.size());
+			with_last.reserve(active.size());
+			std::vector<std::pair<std::uint32_t, KernelInt128>> net_terms;
+			const std::size_t                                   last_slot = n_box - 1u;
+
+			for (const ActiveConstraintRef& c: active)
 			{
-				const std::uint32_t  var = node.small_domain_boxes[i].first;
-				const KernelInterval box = node.small_domain_boxes[i].second;
-				if (!var_slot.emplace(var, i).second)
+				if (!ComputeConstraintNetTermsWithScratch(c.terms, c.n_terms, &scratch, net_terms))
+					continue;
+				if (net_terms.size() == 1u)
 				{
-					error_out = "small-domain witness contains duplicate variable v"
-					          + std::to_string(var);
-					return false;
+					const int bslot = find_box_slot(net_terms[0].first);
+					if (bslot >= 0)
+					{
+						const KernelInt128 single_coeff = net_terms[0].second;
+						DerivedVarBounds&  db           = derived[static_cast<std::size_t>(bslot)];
+						if (single_coeff > 0)
+						{
+							KernelInt128 hi = 0;
+							if (FloorDiv128(c.rhs, single_coeff, hi))
+							{
+								if (!db.has_hi || hi < db.hi)
+								{
+									db.has_hi = true;
+									db.hi     = hi;
+								}
+							}
+						}
+						else if (single_coeff != kI128Min && c.rhs != kI128Min)
+						{
+							KernelInt128 lo = 0;
+							if (CeilDiv128(-c.rhs, -single_coeff, lo))
+							{
+								if (!db.has_lo || lo > db.lo)
+								{
+									db.has_lo = true;
+									db.lo     = lo;
+								}
+							}
+						}
+					}
 				}
-				if (box.lo > box.hi)
+				CompiledBoxCon cc;
+				cc.rhs       = c.rhs;
+				bool all_in  = true;
+				bool can64   = all_boxes_safe64 && abs_le_safe64(c.rhs);
+				KernelInt128 max_base = 0;
+				for (const auto& [v, coeff]: net_terms)
 				{
-					error_out = "small-domain witness has inverted box endpoints (lo > hi)";
-					return false;
+					if (coeff == 0)
+						continue;
+					const int bslot = find_box_slot(v);
+					if (bslot < 0)
+					{
+						all_in = false;
+						break;
+					}
+					if (!abs_le_safe64(coeff))
+						can64 = false;
+					if (static_cast<std::size_t>(bslot) == last_slot)
+					{
+						cc.last_coeff = coeff;
+					}
+					else
+					{
+						cc.outer_coeffs[cc.n_outer] = coeff;
+						cc.outer_slots[cc.n_outer]  = static_cast<std::uint8_t>(bslot);
+						if (can64)
+						{
+							const KernelInt128 ac = coeff < 0 ? -coeff : coeff;
+							KernelInt128       p  = 0;
+							if (!CheckedMul128(ac, box_max_abs[static_cast<std::size_t>(bslot)], p)
+							    || !CheckedAdd128(max_base, p, max_base) || max_base > kSafe64)
+								can64 = false;
+						}
+						++cc.n_outer;
+					}
 				}
-				const auto db_it = derived_bounds.find(var);
-				if (db_it == derived_bounds.end() || !db_it->second.has_lo || !db_it->second.has_hi
-				    || db_it->second.lo < box.lo || db_it->second.hi > box.hi)
+				if (all_in)
 				{
-					error_out = "small-domain witness box for v" + std::to_string(var)
+					if (can64)
+					{
+						cc.fast64       = true;
+						cc.rhs64        = static_cast<std::int64_t>(cc.rhs);
+						cc.last_coeff64 = static_cast<std::int64_t>(cc.last_coeff);
+						for (std::uint8_t k = 0; k < cc.n_outer; ++k)
+							cc.outer_coeffs64[k] = static_cast<std::int64_t>(cc.outer_coeffs[k]);
+					}
+					if (cc.last_coeff == 0)
+						outer_only.push_back(cc);
+					else
+						with_last.push_back(cc);
+				}
+			}
+
+			for (std::size_t i = 0; i < n_box; ++i)
+			{
+				const DerivedVarBounds& db  = derived[i];
+				const KernelInterval    box = box_ints[i];
+				if (!db.has_lo || !db.has_hi || db.lo < box.lo || db.hi > box.hi)
+				{
+					error_out = "small-domain witness box for v" + std::to_string(box_vars[i])
 					          + " is not entailed by active unary constraints";
 					return false;
 				}
@@ -369,78 +887,208 @@ namespace Rhenium
 				total_points *= count;
 			}
 
-			// Keep only constraints whose net nonzero variables all lie inside the finite box.
-			std::vector<KernelLinearConstraint> covered;
-			for (const KernelLinearConstraint& c: active)
-			{
-				if (!ComputeConstraintNetTerms(c, net_terms))
-					continue;
-				bool all_in_box = true;
-				for (const auto& [v, coeff]: net_terms)
-				{
-					if (coeff != 0 && var_slot.count(v) == 0)
-					{
-						all_in_box = false;
-						break;
-					}
-				}
-				if (all_in_box)
-					covered.push_back(KernelLinearConstraint{net_terms, c.rhs});
-			}
-			if (covered.empty())
+			if (outer_only.empty() && with_last.empty())
 			{
 				error_out = "small-domain witness has no covered constraints";
 				return false;
 			}
 
-			std::vector<KernelInt128> vals(node.small_domain_boxes.size());
-			auto                      recurse = [&](auto&& self, std::size_t idx) -> bool
+			std::array<KernelInt128, 6> vals{};
+			std::array<std::int64_t, 6> vals64{};
+			const CompiledBoxCon* const oo_data = outer_only.data();
+			const std::size_t           oo_size = outer_only.size();
+			const CompiledBoxCon* const wl_data = with_last.data();
+			const std::size_t           wl_size = with_last.size();
+			const KernelInterval        last_box = box_ints[last_slot];
+			std::vector<std::size_t>    deferred_128;
+
+			// Exact 1D interval-intersection check over the innermost variable `x_{last_slot}`:
+			// checks all `span_{last}` values simultaneously in O(#constraints) with zero `__muloti4`
+			// calls in the 64-bit fast path, and exact 128-bit fallback for extreme coefficients!
+			auto check_inner_axis = [&]() -> bool
 			{
-				if (idx == node.small_domain_boxes.size())
+				// 1. Check constraints independent of `x_{last}`: any violated one refutes ALL `x_{last}`!
+				for (std::size_t ci = 0; ci < oo_size; ++ci)
 				{
-					for (const KernelLinearConstraint& c: covered)
+					const CompiledBoxCon& cc = oo_data[ci];
+					if (cc.fast64)
 					{
-						KernelInt128 lhs = 0;
-						bool         ok  = true;
-						for (const auto& [v, coeff]: c.terms)
+						std::int64_t base = 0;
+						for (std::uint8_t k = 0; k < cc.n_outer; ++k)
+							base += cc.outer_coeffs64[k] * vals64[cc.outer_slots[k]];
+						if (base > cc.rhs64)
+							return true;
+					}
+					else
+					{
+						KernelInt128 base = 0;
+						bool         ok   = true;
+						for (std::uint8_t k = 0; k < cc.n_outer; ++k)
 						{
-							if (coeff == 0)
-								continue;
 							KernelInt128 prod = 0;
-							if (!CheckedMul128(coeff, vals[var_slot[v]], prod)
-							    || !CheckedAdd128(lhs, prod, lhs))
+							if (!CheckedMul128(cc.outer_coeffs[k], vals[cc.outer_slots[k]], prod)
+							    || !CheckedAdd128(base, prod, base))
 							{
 								ok = false;
 								break;
 							}
 						}
-						if (ok && lhs > c.rhs)
-							return true;  // This constraint refutes the point.
+						if (ok)
+						{
+							if (base > cc.rhs)
+								return true;
+						}
+						else
+						{
+							// Exact 320-bit fallback makes outer-only check 100% order-independent (F03!).
+							WideInt320 acc;
+							for (std::uint8_t k = 0; k < cc.n_outer; ++k)
+								acc.AddMul128(cc.outer_coeffs[k], vals[cc.outer_slots[k]]);
+							if (acc.GreaterThanI128(cc.rhs))
+								return true;
+						}
 					}
+				}
+
+				// 2. Intersect exact integer intervals `[cur_lo, cur_hi]` for `x_{last}`!
+				KernelInt128 cur_lo = last_box.lo;
+				KernelInt128 cur_hi = last_box.hi;
+				deferred_128.clear();
+
+				for (std::size_t ci = 0; ci < wl_size; ++ci)
+				{
+					const CompiledBoxCon& cc = wl_data[ci];
+					if (cc.fast64)
+					{
+						std::int64_t base = 0;
+						for (std::uint8_t k = 0; k < cc.n_outer; ++k)
+							base += cc.outer_coeffs64[k] * vals64[cc.outer_slots[k]];
+						const std::int64_t rem = cc.rhs64 - base;
+						if (cc.last_coeff64 > 0)
+						{
+							const KernelInt128 hi = FloorDiv64(rem, cc.last_coeff64);
+							if (hi < cur_hi)
+								cur_hi = hi;
+						}
+						else
+						{
+							const KernelInt128 lo = CeilDiv64(-rem, -cc.last_coeff64);
+							if (lo > cur_lo)
+								cur_lo = lo;
+						}
+						if (cur_lo > cur_hi)
+							return true;
+					}
+					else
+					{
+						KernelInt128 base = 0;
+						bool         ok   = true;
+						for (std::uint8_t k = 0; k < cc.n_outer; ++k)
+						{
+							KernelInt128 prod = 0;
+							if (!CheckedMul128(cc.outer_coeffs[k], vals[cc.outer_slots[k]], prod)
+							    || !CheckedAdd128(base, prod, base))
+							{
+								ok = false;
+								break;
+							}
+						}
+						bool tightened = false;
+						if (ok)
+						{
+							KernelInt128 rem = 0;
+							if (CheckedSub128(cc.rhs, base, rem))
+							{
+								if (cc.last_coeff > 0)
+								{
+									KernelInt128 hi = 0;
+									if (FloorDiv128(rem, cc.last_coeff, hi))
+									{
+										if (hi < cur_hi)
+											cur_hi = hi;
+										tightened = true;
+									}
+								}
+								else if (cc.last_coeff != kI128Min && rem != kI128Min)
+								{
+									KernelInt128 lo = 0;
+									if (CeilDiv128(-rem, -cc.last_coeff, lo))
+									{
+										if (lo > cur_lo)
+											cur_lo = lo;
+										tightened = true;
+									}
+								}
+							}
+						}
+						if (!tightened)
+							deferred_128.push_back(ci);
+						if (cur_lo > cur_hi)
+							return true;
+					}
+				}
+
+				if (deferred_128.empty())
+				{
 					error_out = "small-domain witness failed: found satisfying integer point";
 					return false;
 				}
-				const KernelInterval box = node.small_domain_boxes[idx].second;
+				// Exact 320-bit order-independent fallback for extreme-128-bit constraints over `[cur_lo, cur_hi]` (F03!).
+				for (KernelInt128 x = cur_lo;; ++x)
+				{
+					bool refuted = false;
+					for (std::size_t ci: deferred_128)
+					{
+						const CompiledBoxCon& cc = wl_data[ci];
+						WideInt320            acc;
+						for (std::uint8_t k = 0; k < cc.n_outer; ++k)
+							acc.AddMul128(cc.outer_coeffs[k], vals[cc.outer_slots[k]]);
+						acc.AddMul128(cc.last_coeff, x);
+						if (acc.GreaterThanI128(cc.rhs))
+						{
+							refuted = true;
+							break;
+						}
+					}
+					if (!refuted)
+					{
+						error_out = "small-domain witness failed: found satisfying integer point";
+						return false;
+					}
+					if (x == cur_hi)
+						break;
+				}
+				return true;
+			};
+
+			auto recurse = [&](auto&& self, std::size_t idx) -> bool
+			{
+				if (idx == last_slot)
+					return check_inner_axis();
+				const KernelInterval box = box_ints[idx];
 				for (KernelInt128 x = box.lo;; ++x)
 				{
-					vals[idx] = x;
-					if (!self(self, idx + 1))
+					vals[idx]   = x;
+					vals64[idx] = static_cast<std::int64_t>(x);
+					if (!self(self, idx + 1u))
 						return false;
 					if (x == box.hi)
 						break;
 				}
 				return true;
 			};
-			return recurse(recurse, 0);
+			return recurse(recurse, 0u);
 		}
 
 		bool VerifyFarkasNode(
-			const KernelFarkasCertificate&       cert,
-			std::uint32_t                        node_idx,
-			std::vector<KernelLinearConstraint>& active,
-			unsigned                             depth,
-			std::size_t&                         steps_remaining,
-			std::string&                         error_out
+			const KernelFarkasCertificate&    cert,
+			std::uint32_t                     node_idx,
+			std::vector<ActiveConstraintRef>& active,
+			unsigned                          depth,
+			std::size_t&                      steps_remaining,
+			std::size_t&                      coeff_visits_remaining,
+			FarkasVerifyScratch&              scratch,
+			std::string&                      error_out
 		)
 		{
 			if (depth > 64 || steps_remaining == 0)
@@ -458,9 +1106,11 @@ namespace Rhenium
 			switch (node.kind)
 			{
 				case KernelProofNode::Kind::FarkasLeaf:
-					return VerifyFarkasLeaf(active, node.farkas, error_out);
+					return VerifyFarkasLeaf(
+						active, node.farkas, scratch, coeff_visits_remaining, error_out
+					);
 				case KernelProofNode::Kind::SmallDomainCheck:
-					return VerifySmallDomainNode(active, node, error_out);
+					return VerifySmallDomainNode(active, node, scratch, error_out);
 				case KernelProofNode::Kind::IntBoundSplit:
 					{
 						if (node.split_floor == kI128Max)
@@ -474,16 +1124,17 @@ namespace Rhenium
 							error_out = "IntBoundSplit ceiling negation overflows 128-bit";
 							return false;
 						}
-						const std::size_t saved = active.size();
-						active.push_back(
-							KernelLinearConstraint{{{node.split_var, 1}}, node.split_floor}
-						);
+						const std::size_t      saved      = active.size();
+						const KernelLinearTerm left_term  = {node.split_var, 1};
+						active.push_back(ActiveConstraintRef{&left_term, 1u, node.split_floor});
 						if (!VerifyFarkasNode(
 								cert,
 								node.left_child,
 								active,
 								depth + 1,
 								steps_remaining,
+								coeff_visits_remaining,
+								scratch,
 								error_out
 							))
 						{
@@ -491,13 +1142,16 @@ namespace Rhenium
 							return false;
 						}
 						active.resize(saved);
-						active.push_back(KernelLinearConstraint{{{node.split_var, -1}}, neg_ceil});
+						const KernelLinearTerm right_term = {node.split_var, -1};
+						active.push_back(ActiveConstraintRef{&right_term, 1u, neg_ceil});
 						const bool right_ok = VerifyFarkasNode(
 							cert,
 							node.right_child,
 							active,
 							depth + 1,
 							steps_remaining,
+							coeff_visits_remaining,
+							scratch,
 							error_out
 						);
 						active.resize(saved);
@@ -513,13 +1167,16 @@ namespace Rhenium
 						const auto& [branch_a, branch_b] =
 							cert.disjunctions[node.disjunction_index];
 						const std::size_t saved = active.size();
-						active.insert(active.end(), branch_a.begin(), branch_a.end());
+						for (const KernelLinearConstraint& c: branch_a)
+							active.push_back(ActiveConstraintRef{c.terms.data(), c.terms.size(), c.rhs});
 						if (!VerifyFarkasNode(
 								cert,
 								node.left_child,
 								active,
 								depth + 1,
 								steps_remaining,
+								coeff_visits_remaining,
+								scratch,
 								error_out
 							))
 						{
@@ -527,13 +1184,16 @@ namespace Rhenium
 							return false;
 						}
 						active.resize(saved);
-						active.insert(active.end(), branch_b.begin(), branch_b.end());
+						for (const KernelLinearConstraint& c: branch_b)
+							active.push_back(ActiveConstraintRef{c.terms.data(), c.terms.size(), c.rhs});
 						const bool right_ok = VerifyFarkasNode(
 							cert,
 							node.right_child,
 							active,
 							depth + 1,
 							steps_remaining,
+							coeff_visits_remaining,
+							scratch,
 							error_out
 						);
 						active.resize(saved);
@@ -14148,14 +14808,21 @@ namespace Rhenium
 			error_out = "Farkas certificate has no proof nodes";
 			return false;
 		}
-		std::vector<KernelLinearConstraint> active          = certificate.base_constraints;
-		std::size_t                         steps_remaining = 4096;
+		std::vector<ActiveConstraintRef> active;
+		active.reserve(certificate.base_constraints.size() + 128u);
+		for (const KernelLinearConstraint& c: certificate.base_constraints)
+			active.push_back(ActiveConstraintRef{c.terms.data(), c.terms.size(), c.rhs});
+		std::size_t         steps_remaining        = 4096;
+		std::size_t         coeff_visits_remaining = 8u * 1024u * 1024u;
+		FarkasVerifyScratch scratch;
 		return VerifyFarkasNode(
 			certificate,
 			certificate.root,
 			active,
 			0,
 			steps_remaining,
+			coeff_visits_remaining,
+			scratch,
 			error_out
 		);
 	}
@@ -14179,296 +14846,814 @@ namespace Rhenium
 		std::string&                error_out
 	)
 	{
-		constexpr std::uint32_t kMaxVars        = 1u << 22;
-		constexpr std::size_t   kMaxClauses     = 1u << 20;
-		constexpr std::size_t   kMaxSteps       = 1u << 20;
-		constexpr std::size_t   kMaxPropVisits  = 8u * 1024u * 1024u;
+		constexpr std::uint32_t kMaxVars       = 1u << 22;
+		constexpr std::size_t   kMaxClauses    = 1u << 20;
+		constexpr std::size_t   kMaxSteps      = 1u << 20;
+		constexpr std::size_t   kMaxPropVisits = 8u * 1024u * 1024u;
+		constexpr std::uint32_t kNoSlot        = 0xFFFFFFFFu;
 
 		if (certificate.num_vars > kMaxVars)
 		{
 			error_out = "RUP certificate exceeds maximum variable count";
 			return false;
 		}
-		if (certificate.initial_clauses.size() > kMaxClauses
-		    || certificate.steps.size() > kMaxSteps)
+		const std::size_t n_init  = certificate.initial_clauses.size();
+		const std::size_t n_steps = certificate.steps.size();
+		if (n_init > kMaxClauses || n_steps > kMaxSteps)
 		{
 			error_out = "RUP certificate exceeds clause/step limits";
 			return false;
 		}
 		const std::uint32_t max_lit = certificate.num_vars * 2u;
 
-		// Clause database keyed by stable clause ID.
-		std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> db;
-		db.reserve(certificate.initial_clauses.size() + 64u);
-		std::vector<std::uint32_t> active_ids;
-		active_ids.reserve(certificate.initial_clauses.size() + 64u);
-
-		auto normalize_clause = [](const std::vector<std::uint32_t>& raw,
-		                           std::vector<std::uint32_t>&       out,
-		                           bool&                             is_tautology)
+		// Pre-scan exact literal pool size & max clause ID for single-allocation arena & dense ID map.
+		std::size_t   total_lits = 0;
+		std::uint32_t max_cid    = 0;
+		std::size_t   n_adds     = n_init;
+		for (const KernelRupClause& c: certificate.initial_clauses)
 		{
-			out = raw;
-			std::sort(out.begin(), out.end());
-			out.erase(std::unique(out.begin(), out.end()), out.end());
-			is_tautology = false;
-			for (std::size_t i = 1; i < out.size(); ++i)
+			total_lits += c.lits.size();
+			if (c.id > max_cid)
+				max_cid = c.id;
+		}
+		for (const KernelRupStep& st: certificate.steps)
+		{
+			if (!st.is_delete)
 			{
-				if (out[i] == (out[i - 1] ^ 1u))
-				{
-					is_tautology = true;
-					break;
-				}
+				total_lits += st.lits.size();
+				++n_adds;
+			}
+			if (st.clause_id > max_cid)
+				max_cid = st.clause_id;
+		}
+		if (total_lits >= (std::size_t{1} << 30))
+		{
+			error_out = "RUP certificate exceeds maximum literal pool size";
+			return false;
+		}
+
+		// Contiguous literal arena + single-word packed clause metadata `(taut<<63)|(len<<32)|off`
+		// directly inside the clause-ID table (1 memory load per hint, ZERO id->slot->clause chasing!).
+		constexpr std::uint64_t kEmptyPacked = ~std::uint64_t{0};
+		auto pack_clause = [](std::uint32_t off, std::uint32_t len, bool taut) noexcept -> std::uint64_t
+		{
+			return (static_cast<std::uint64_t>(taut ? 1u : 0u) << 63u)
+			     | (static_cast<std::uint64_t>(len) << 32u) | static_cast<std::uint64_t>(off);
+		};
+
+		struct RupClauseDesc
+		{
+			std::uint32_t cid;
+			std::uint32_t off;
+			std::uint32_t len;
+			std::uint8_t  alive;
+			std::uint8_t  taut;
+		};
+		std::vector<std::uint32_t> arena;
+		arena.reserve(total_lits);
+		// Lazily populated ONLY when an unhinted step activates 2WL (ZERO bytes/writes on hinted proofs!).
+		std::vector<RupClauseDesc> clauses;
+
+		// Fast clause-ID -> packed descriptor: dense uint64_t array when IDs are compact,
+		// flat open-addressed hash table fallback for arbitrary sparse 32-bit clause IDs.
+		const bool use_dense_ids =
+			(max_cid <= (1u << 22))
+			&& (static_cast<std::size_t>(max_cid) <= 4u * (n_adds + 64u));
+		std::vector<std::uint64_t> dense_packed;
+		struct SparseIdEntry
+		{
+			std::uint32_t key    = 0u;
+			std::uint8_t  st     = 0u;  // 0 = empty, 1 = occupied, 2 = tombstone
+			std::uint64_t packed = kEmptyPacked;
+		};
+		std::vector<SparseIdEntry> sparse_id_map;
+		std::uint32_t              sparse_mask     = 0u;
+		std::size_t                sparse_used     = 0u;
+		std::size_t                sparse_occupied = 0u;
+
+		auto mix32 = [](std::uint32_t x) noexcept -> std::uint32_t
+		{
+			x ^= x >> 16u;
+			x *= 0x7feb352du;
+			x ^= x >> 15u;
+			x *= 0x846ca68bu;
+			x ^= x >> 16u;
+			return x;
+		};
+
+		auto sparse_rehash = [&](std::size_t cap)
+		{
+			std::vector<SparseIdEntry> next(cap);
+			const std::uint32_t        mask = static_cast<std::uint32_t>(cap - 1u);
+			for (const SparseIdEntry& e: sparse_id_map)
+			{
+				if (e.st != 1u)
+					continue;
+				std::uint32_t h = mix32(e.key) & mask;
+				while (next[h].st == 1u)
+					h = (h + 1u) & mask;
+				next[h] = e;
+			}
+			sparse_id_map.swap(next);
+			sparse_mask = mask;
+			sparse_used = sparse_occupied;
+		};
+
+		if (use_dense_ids)
+		{
+			dense_packed.assign(static_cast<std::size_t>(max_cid) + 1u, kEmptyPacked);
+		}
+		else
+		{
+			std::size_t cap = 64u;
+			while (cap < (n_adds + 16u) * 2u)
+				cap <<= 1u;
+			sparse_id_map.resize(cap);
+			sparse_mask = static_cast<std::uint32_t>(cap - 1u);
+		}
+
+		auto id_find_packed = [&](std::uint32_t cid) noexcept -> std::uint64_t
+		{
+			if (use_dense_ids)
+				return cid < dense_packed.size() ? dense_packed[cid] : kEmptyPacked;
+			std::uint32_t h = mix32(cid) & sparse_mask;
+			for (;;)
+			{
+				const SparseIdEntry& e = sparse_id_map[h];
+				if (e.st == 0u)
+					return kEmptyPacked;
+				if (e.st == 1u && e.key == cid)
+					return e.packed;
+				h = (h + 1u) & sparse_mask;
 			}
 		};
-		std::unordered_set<std::uint32_t> tautology_ids;
 
+		auto id_insert_packed = [&](std::uint32_t cid, std::uint64_t packed) -> bool
+		{
+			if (use_dense_ids)
+			{
+				if (dense_packed[cid] != kEmptyPacked)
+					return false;
+				dense_packed[cid] = packed;
+				return true;
+			}
+			if ((sparse_used + 1u) * 10u >= sparse_id_map.size() * 7u)
+			{
+				std::size_t new_cap = sparse_id_map.size();
+				if (sparse_occupied * 2u >= new_cap)
+					new_cap <<= 1u;
+				sparse_rehash(new_cap);
+			}
+			std::uint32_t h          = mix32(cid) & sparse_mask;
+			std::uint32_t first_tomb = kNoSlot;
+			for (;;)
+			{
+				SparseIdEntry& e = sparse_id_map[h];
+				if (e.st == 0u)
+				{
+					const std::uint32_t dst = (first_tomb != kNoSlot) ? first_tomb : h;
+					if (first_tomb == kNoSlot)
+						++sparse_used;
+					sparse_id_map[dst] = SparseIdEntry{cid, 1u, packed};
+					++sparse_occupied;
+					return true;
+				}
+				if (e.st == 1u && e.key == cid)
+					return false;
+				if (e.st == 2u && first_tomb == kNoSlot)
+					first_tomb = h;
+				h = (h + 1u) & sparse_mask;
+			}
+		};
+
+		auto id_erase_packed = [&](std::uint32_t cid) noexcept -> bool
+		{
+			if (use_dense_ids)
+			{
+				if (cid >= dense_packed.size() || dense_packed[cid] == kEmptyPacked)
+					return false;
+				dense_packed[cid] = kEmptyPacked;
+				return true;
+			}
+			std::uint32_t h = mix32(cid) & sparse_mask;
+			for (;;)
+			{
+				SparseIdEntry& e = sparse_id_map[h];
+				if (e.st == 0u)
+					return false;
+				if (e.st == 1u && e.key == cid)
+				{
+					e.st     = 2u;
+					e.packed = kEmptyPacked;
+					--sparse_occupied;
+					return true;
+				}
+				h = (h + 1u) & sparse_mask;
+			}
+		};
+
+		// Branchless 1-byte literal assignment table:
+		//   lit_val[l] == 0 (unassigned), 1 (true), 2 (false).
+		// Setting literal `l` true sets `lit_val[l] = 1` and `lit_val[l^1] = 2`.
+		// Pre-allocated fixed-size trail eliminates every capacity check on push!
+		std::vector<std::uint8_t>  lit_val(max_lit, 0u);
+		std::vector<std::uint32_t> trail_buf(certificate.num_vars);
+		std::uint32_t* const       trail_ptr = trail_buf.data();
+		std::size_t                trail_len = 0u;
+		std::uint8_t* const        lv_ptr    = lit_val.data();
+
+		auto assign_true = [&](std::uint32_t lit) noexcept -> bool
+		{
+			const std::uint8_t cur = lv_ptr[lit];
+			if (cur == 1u)
+				return true;
+			if (cur == 2u)
+				return false;
+			lv_ptr[lit]            = 1u;
+			lv_ptr[lit ^ 1u]       = 2u;
+			trail_ptr[trail_len++] = lit;
+			return true;
+		};
+		auto unwind_trail = [&]() noexcept
+		{
+			for (std::size_t ti = 0; ti < trail_len; ++ti)
+			{
+				const std::uint32_t l = trail_ptr[ti];
+				lv_ptr[l]             = 0u;
+				lv_ptr[l ^ 1u]        = 0u;
+			}
+			trail_len = 0u;
+		};
+
+		// Validate & load EVERY initial clause in O(len) per clause (zero std::sort!).
 		bool derived_empty = false;
 		for (const KernelRupClause& c: certificate.initial_clauses)
 		{
-			if (c.id == 0)
+			if (c.id == 0u)
 			{
 				error_out = "RUP initial clause has reserved id 0";
 				return false;
 			}
-			for (std::uint32_t lit: c.lits)
+			const std::uint32_t off     = static_cast<std::uint32_t>(arena.size());
+			bool                is_taut = false;
+			const std::size_t   raw_n   = c.lits.size();
+			if (raw_n <= 3u)
 			{
-				if (lit >= max_lit)
+				for (std::uint32_t lit: c.lits)
 				{
-					error_out = "RUP initial clause literal out of range";
-					return false;
+					if (lit >= max_lit)
+					{
+						error_out = "RUP initial clause literal out of range";
+						return false;
+					}
+				}
+				if (raw_n == 1u)
+				{
+					arena.push_back(c.lits[0]);
+				}
+				else if (raw_n == 2u)
+				{
+					const std::uint32_t a = c.lits[0], b = c.lits[1];
+					arena.push_back(a);
+					if (b != a)
+					{
+						if (b == (a ^ 1u))
+							is_taut = true;
+						arena.push_back(b);
+					}
+				}
+				else if (raw_n == 3u)
+				{
+					const std::uint32_t a = c.lits[0], b = c.lits[1], d = c.lits[2];
+					arena.push_back(a);
+					if (b != a)
+					{
+						if (b == (a ^ 1u))
+							is_taut = true;
+						arena.push_back(b);
+					}
+					if (d != a && d != b)
+					{
+						if (d == (a ^ 1u) || d == (b ^ 1u))
+							is_taut = true;
+						arena.push_back(d);
+					}
 				}
 			}
-			std::vector<std::uint32_t> norm;
-			bool                       is_taut = false;
-			normalize_clause(c.lits, norm, is_taut);
-			if (!db.emplace(c.id, std::move(norm)).second)
+			else
+			{
+				// O(len) dedup + tautology check using `lit_val` (all zeros here).
+				for (std::uint32_t lit: c.lits)
+				{
+					if (lit >= max_lit)
+					{
+						unwind_trail();
+						error_out = "RUP initial clause literal out of range";
+						return false;
+					}
+					const std::uint8_t cur = lv_ptr[lit];
+					if (cur == 0u)
+					{
+						arena.push_back(lit);
+						lv_ptr[lit]            = 1u;
+						lv_ptr[lit ^ 1u]       = 2u;
+						trail_ptr[trail_len++] = lit;
+					}
+					else if (cur == 2u)
+					{
+						is_taut = true;
+					}
+				}
+				unwind_trail();
+			}
+			// Canonicalize every tautology to zero stored arena bytes & length 0 so replay
+			// budget accounting is 100% invariant to duplicate literal spelling (fixes F07!).
+			std::uint32_t packed_off = off;
+			std::uint32_t packed_len = static_cast<std::uint32_t>(arena.size()) - off;
+			if (__builtin_expect(is_taut, 0))
+			{
+				arena.resize(off);
+				packed_off = 0u;
+				packed_len = 0u;
+			}
+			if (!id_insert_packed(c.id, pack_clause(packed_off, packed_len, is_taut)))
 			{
 				error_out = "RUP duplicate initial clause id " + std::to_string(c.id);
 				return false;
 			}
-			if (is_taut)
-				tautology_ids.insert(c.id);
-			active_ids.push_back(c.id);
 			if (c.lits.empty())
 				derived_empty = true;
 		}
 		if (derived_empty)
-			return true;
-
-		// Assignment array: 0 = unassigned, 1 = positive (var=true), 2 = negative (var=false).
-		std::vector<std::uint8_t> assign(certificate.num_vars, 0u);
-		std::vector<std::uint32_t> trail;
-		trail.reserve(std::min<std::uint32_t>(certificate.num_vars, 4096u));
-
-		auto lit_val = [&](std::uint32_t lit) -> int
 		{
-			const std::uint8_t a = assign[lit >> 1u];
-			if (a == 0u)
-				return 0;
-			const bool var_true = (a == 1u);
-			const bool is_neg   = (lit & 1u) != 0u;
-			return (var_true != is_neg) ? 1 : -1;
-		};
-		auto set_lit_true = [&](std::uint32_t lit) -> bool
-		{
-			const int cur = lit_val(lit);
-			if (cur == 1)
-				return true;
-			if (cur == -1)
+			if (!certificate.steps.empty())
+			{
+				error_out = "RUP certificate contains trailing steps after initial empty clause";
 				return false;
-			assign[lit >> 1u] = ((lit & 1u) == 0u) ? 1u : 2u;
-			trail.push_back(lit >> 1u);
+			}
 			return true;
-		};
-		auto unwind_trail = [&]()
+		}
+
+		// Lazy Two-Watched-Literals (2WL) state using a single flat watch pool (ZERO cost when
+		// all steps are LRAT-hinted, and ~4 total allocations when unhinted!).
+		constexpr std::uint32_t kNoWatch = 0xFFFFFFFFu;
+		struct WatchNode
 		{
-			for (std::uint32_t v: trail)
-				assign[v] = 0u;
-			trail.clear();
+			std::uint32_t slot;
+			std::uint32_t blocker;
+			std::uint32_t next;
+		};
+		bool                                          wl_ready = false;
+		std::vector<std::uint32_t>                    unit_slots;
+		std::vector<std::uint32_t>                    watch_head;
+		std::vector<WatchNode>                        watch_pool;
+		std::vector<std::uint32_t>                    wl_dense_slot;
+		std::unordered_map<std::uint32_t, std::uint32_t> wl_sparse_slot;
+
+		auto wl_push_watch = [&](std::uint32_t lit, std::uint32_t slot, std::uint32_t blocker)
+		{
+			const std::uint32_t idx = static_cast<std::uint32_t>(watch_pool.size());
+			watch_pool.push_back(WatchNode{slot, blocker, watch_head[lit]});
+			watch_head[lit] = idx;
+		};
+
+		auto attach_clause_2wl = [&](std::uint32_t slot)
+		{
+			const RupClauseDesc& d = clauses[slot];
+			if (!d.alive || d.taut || d.len == 0u)
+				return;
+			if (d.len == 1u)
+			{
+				unit_slots.push_back(slot);
+				return;
+			}
+			const std::uint32_t l0 = arena[d.off];
+			const std::uint32_t l1 = arena[d.off + 1u];
+			wl_push_watch(l0, slot, l1);
+			wl_push_watch(l1, slot, l0);
+		};
+
+		auto wl_record_slot = [&](std::uint32_t cid, std::uint32_t slot)
+		{
+			if (use_dense_ids)
+				wl_dense_slot[cid] = slot;
+			else
+				wl_sparse_slot[cid] = slot;
+		};
+
+		auto wl_mark_deleted = [&](std::uint32_t cid)
+		{
+			if (use_dense_ids)
+			{
+				if (cid < wl_dense_slot.size() && wl_dense_slot[cid] != kNoSlot)
+				{
+					clauses[wl_dense_slot[cid]].alive = 0u;
+					wl_dense_slot[cid]                = kNoSlot;
+				}
+			}
+			else
+			{
+				auto it = wl_sparse_slot.find(cid);
+				if (it != wl_sparse_slot.end())
+				{
+					clauses[it->second].alive = 0u;
+					wl_sparse_slot.erase(it);
+				}
+			}
+		};
+
+		auto ensure_2wl = [&]()
+		{
+			if (wl_ready)
+				return;
+			wl_ready = true;
+			clauses.reserve(n_adds);
+			watch_head.assign(max_lit, kNoWatch);
+			watch_pool.reserve(n_adds * 2u + 64u);
+			if (use_dense_ids)
+			{
+				wl_dense_slot.assign(dense_packed.size(), kNoSlot);
+				for (std::size_t cid = 1u; cid < dense_packed.size(); ++cid)
+				{
+					const std::uint64_t p = dense_packed[cid];
+					if (p == kEmptyPacked)
+						continue;
+					const std::uint32_t off  = static_cast<std::uint32_t>(p);
+					const std::uint32_t len  = static_cast<std::uint32_t>((p >> 32u) & 0x7FFFFFFFu);
+					const std::uint8_t  taut = static_cast<std::uint8_t>((p >> 63u) & 1u);
+					const std::uint32_t s    = static_cast<std::uint32_t>(clauses.size());
+					clauses.push_back(
+						RupClauseDesc{static_cast<std::uint32_t>(cid), off, len, 1u, taut}
+					);
+					wl_dense_slot[cid] = s;
+					attach_clause_2wl(s);
+				}
+			}
+			else
+			{
+				for (const SparseIdEntry& e: sparse_id_map)
+				{
+					if (e.st != 1u)
+						continue;
+					const std::uint64_t p    = e.packed;
+					const std::uint32_t off  = static_cast<std::uint32_t>(p);
+					const std::uint32_t len  = static_cast<std::uint32_t>((p >> 32u) & 0x7FFFFFFFu);
+					const std::uint8_t  taut = static_cast<std::uint8_t>((p >> 63u) & 1u);
+					const std::uint32_t s    = static_cast<std::uint32_t>(clauses.size());
+					clauses.push_back(RupClauseDesc{e.key, off, len, 1u, taut});
+					wl_sparse_slot[e.key] = s;
+					attach_clause_2wl(s);
+				}
+			}
 		};
 
 		std::size_t prop_visits = 0;
 
-		for (std::size_t si = 0; si < certificate.steps.size(); ++si)
+		for (std::size_t si = 0; si < n_steps; ++si)
 		{
 			const KernelRupStep& step = certificate.steps[si];
 			if (step.is_delete)
 			{
-				const auto it = db.find(step.clause_id);
-				if (it == db.end())
+				if (!step.lits.empty() || !step.hints.empty())
+				{
+					error_out = "RUP delete step must not contain literals or hints";
+					return false;
+				}
+				if (!id_erase_packed(step.clause_id))
 				{
 					error_out = "RUP delete step references unknown clause id "
 					          + std::to_string(step.clause_id);
 					return false;
 				}
-				db.erase(it);
-				tautology_ids.erase(step.clause_id);
+				if (wl_ready)
+					wl_mark_deleted(step.clause_id);
+				if (++prop_visits > kMaxPropVisits)
+				{
+					error_out = "RUP verification exceeded propagation budget";
+					return false;
+				}
 				continue;
 			}
 
-			if (step.clause_id == 0)
+			if (step.clause_id == 0u)
 			{
 				error_out = "RUP addition step has reserved clause id 0";
 				return false;
 			}
-			if (db.find(step.clause_id) != db.end())
+			if (id_find_packed(step.clause_id) != kEmptyPacked)
 			{
 				error_out = "RUP addition step reuses active clause id "
 				          + std::to_string(step.clause_id);
 				return false;
 			}
+
+			// Single-pass O(len) validation + dedup + tautology detection + negation assumption!
+			// At step start `lit_val` is all 0s:
+			//   - `lv_ptr[lit] == 0`: unseen -> append to arena, assume `lit^1` true (`lv[lit^1]=1, lv[lit]=2`)
+			//   - `lv_ptr[lit] == 2`: duplicate `lit` -> skip
+			//   - `lv_ptr[lit] == 1`: `lit^1` already in clause -> tautology!
+			const std::uint32_t step_off     = static_cast<std::uint32_t>(arena.size());
+			bool                step_is_taut = false;
 			for (std::uint32_t lit: step.lits)
 			{
-				if (lit >= max_lit)
+				if (__builtin_expect(lit >= max_lit, 0))
 				{
+					unwind_trail();
 					error_out = "RUP step literal out of range";
 					return false;
 				}
-			}
-			std::vector<std::uint32_t> norm_step;
-			bool                       step_is_taut = false;
-			normalize_clause(step.lits, norm_step, step_is_taut);
-
-			// Assume negation of every distinct literal in the candidate RUP clause `C`.
-			bool conflict = step_is_taut;
-			if (!conflict)
-			{
-				for (std::uint32_t lit: norm_step)
+				const std::uint8_t cur = lv_ptr[lit];
+				if (cur == 0u)
 				{
-					if (!set_lit_true(lit ^ 1u))
+					arena.push_back(lit);
+					const std::uint32_t neg = lit ^ 1u;
+					lv_ptr[neg]             = 1u;
+					lv_ptr[lit]             = 2u;
+					trail_ptr[trail_len++]  = neg;
+				}
+				else if (cur == 1u)
+				{
+					step_is_taut = true;
+				}
+			}
+			const std::uint32_t step_len = static_cast<std::uint32_t>(arena.size()) - step_off;
+
+			// For tautologies, rewind arena to canonical 0-length tautology (F07) and still
+			// validate that every provided hint ID references an active clause!
+			if (__builtin_expect(step_is_taut, 0))
+			{
+				unwind_trail();
+				arena.resize(step_off);
+				for (std::uint32_t hid: step.hints)
+				{
+					if (id_find_packed(hid) == kEmptyPacked)
+					{
+						error_out = "RUP hint references missing/deleted clause id "
+						          + std::to_string(hid);
+						return false;
+					}
+					if (++prop_visits > kMaxPropVisits)
+					{
+						error_out = "RUP verification exceeded propagation budget";
+						return false;
+					}
+				}
+				id_insert_packed(step.clause_id, pack_clause(0u, 0u, true));
+				if (wl_ready)
+				{
+					const std::uint32_t slot = static_cast<std::uint32_t>(clauses.size());
+					clauses.push_back(RupClauseDesc{step.clause_id, 0u, 0u, 1u, 1u});
+					wl_record_slot(step.clause_id, slot);
+				}
+				continue;
+			}
+
+			bool conflict = false;
+			if (!step.hints.empty())
+			{
+				// LRAT-style ordered unit-propagation hint replay (O(sum of hint sizes)).
+				const std::uint32_t* __restrict__ const arena_ptr = arena.data();
+				const std::uint32_t* __restrict__ const hints_ptr = step.hints.data();
+				const std::size_t                       n_hints   = step.hints.size();
+				const std::uint64_t* __restrict__ const dense_ptr =
+					use_dense_ids ? dense_packed.data() : nullptr;
+				const std::size_t                dense_sz  = dense_packed.size();
+				std::uint8_t* __restrict__ const lv_local  = lv_ptr;
+				std::uint32_t* __restrict__ const tr_local = trail_ptr;
+				std::size_t                      tlen      = trail_len;
+				std::size_t                      visits    = prop_visits;
+
+				auto validate_trailing_hints = [&](std::size_t start_hi) -> bool
+				{
+					for (std::size_t rem = start_hi; rem < n_hints; ++rem)
+					{
+						if (++visits > kMaxPropVisits)
+						{
+							trail_len   = tlen;
+							prop_visits = visits;
+							unwind_trail();
+							error_out = "RUP verification exceeded propagation budget";
+							return false;
+						}
+						if (id_find_packed(hints_ptr[rem]) == kEmptyPacked)
+						{
+							trail_len   = tlen;
+							prop_visits = visits;
+							unwind_trail();
+							error_out = "RUP trailing hint references missing/deleted clause id "
+							          + std::to_string(hints_ptr[rem]);
+							return false;
+						}
+					}
+					return true;
+				};
+
+				for (std::size_t hi = 0; hi < n_hints; ++hi)
+				{
+					if (use_dense_ids && hi + 2u < n_hints)
+					{
+						const std::uint32_t ph = hints_ptr[hi + 2u];
+						if (ph < dense_sz)
+							__builtin_prefetch(dense_ptr + ph, 0, 1);
+					}
+					const std::uint32_t hid    = hints_ptr[hi];
+					const std::uint64_t packed =
+						use_dense_ids ? (hid < dense_sz ? dense_ptr[hid] : kEmptyPacked)
+						              : id_find_packed(hid);
+					if (__builtin_expect(packed == kEmptyPacked, 0))
+					{
+						trail_len   = tlen;
+						prop_visits = visits;
+						unwind_trail();
+						error_out = "RUP hint references missing/deleted clause id "
+						          + std::to_string(hid);
+						return false;
+					}
+					const std::uint32_t hoff = static_cast<std::uint32_t>(packed);
+					const std::uint32_t hlen =
+						static_cast<std::uint32_t>((packed >> 32u) & 0x7FFFFFFFu);
+					const bool htaut = (packed >> 63u) != 0u;
+					if (__builtin_expect(htaut, 0))
+					{
+						// Fixed spelling-independent charge for any tautological hint (F07!).
+						if (++visits > kMaxPropVisits)
+						{
+							trail_len   = tlen;
+							prop_visits = visits;
+							unwind_trail();
+							error_out = "RUP verification exceeded propagation budget";
+							return false;
+						}
+						continue;
+					}
+					visits += static_cast<std::size_t>(hlen) + 1u;
+					if (__builtin_expect(visits > kMaxPropVisits, 0))
+					{
+						trail_len   = tlen;
+						prop_visits = visits;
+						unwind_trail();
+						error_out = "RUP verification exceeded propagation budget";
+						return false;
+					}
+					const std::uint32_t* const hlits = arena_ptr + hoff;
+
+					// Branchless literal-value scan (ZERO data-dependent branches per literal and
+					// ZERO `hlen` dispatch mispredictions!).
+					// Invariant: every `lv_local[l]` is in `{0 (unassigned), 1 (true), 2 (false)}`.
+					// - `(or_v & 1u) != 0u` iff at least one literal is true (`1u`, satisfied).
+					// - Otherwise every `v` is in `{0u, 2u}`, so `rem = 2*hlen - sum_v == 2 * (#unassigned)`:
+					//     rem == 2u -> unique unassigned literal `unit_lit` (unit propagation!)
+					//     rem == 0u -> all literals falsified (conflict!)
+					//     rem >= 4u -> >= 2 unassigned literals (invalid hint!).
+					std::uint32_t or_v     = 0u;
+					std::uint32_t sum_v    = 0u;
+					std::uint32_t unit_lit = 0u;
+					for (std::uint32_t k = 0; k < hlen; ++k)
+					{
+						const std::uint32_t l = hlits[k];
+						const std::uint32_t v = lv_local[l];
+						or_v  |= v;
+						sum_v += v;
+						unit_lit = (v == 0u) ? l : unit_lit;
+					}
+					if (__builtin_expect((or_v & 1u) != 0u, 0))
+						continue;
+					const std::uint32_t rem = (hlen << 1u) - sum_v;
+					if (__builtin_expect(rem == 2u, 1))
+					{
+						lv_local[unit_lit]      = 1u;
+						lv_local[unit_lit ^ 1u] = 2u;
+						tr_local[tlen++]        = unit_lit;
+						continue;
+					}
+					if (rem == 0u)
+					{
+						conflict = true;
+						if (!validate_trailing_hints(hi + 1u))
+							return false;
+						break;
+					}
+					trail_len   = tlen;
+					prop_visits = visits;
+					unwind_trail();
+					error_out = "RUP hint clause " + std::to_string(hid)
+					          + " is not unit or falsified";
+					return false;
+				}
+				trail_len   = tlen;
+				prop_visits = visits;
+			}
+			else
+			{
+				// Unhinted RUP: Two-Watched-Literals BFS unit propagation on a single flat watch pool!
+				ensure_2wl();
+				for (std::size_t ui = 0; ui < unit_slots.size();)
+				{
+					const std::uint32_t uslot = unit_slots[ui];
+					if (!clauses[uslot].alive)
+					{
+						unit_slots[ui] = unit_slots.back();
+						unit_slots.pop_back();
+						continue;
+					}
+					prop_visits += 2u;
+					if (prop_visits > kMaxPropVisits)
+					{
+						unwind_trail();
+						error_out = "RUP verification exceeded propagation budget";
+						return false;
+					}
+					const std::uint32_t ulit = arena[clauses[uslot].off];
+					if (!assign_true(ulit))
 					{
 						conflict = true;
 						break;
 					}
+					++ui;
 				}
-			}
-
-			if (!conflict)
-			{
-				if (!step.hints.empty())
+				for (std::size_t qhead = 0; qhead < trail_len && !conflict; ++qhead)
 				{
-					// LRAT-style ordered unit-propagation hint replay (O(sum of hint sizes)).
-					for (std::uint32_t hid: step.hints)
+					const std::uint32_t false_lit = trail_ptr[qhead] ^ 1u;
+					std::uint32_t       prev_idx  = kNoWatch;
+					std::uint32_t       cur_idx   = watch_head[false_lit];
+					while (cur_idx != kNoWatch)
 					{
-						const auto it = db.find(hid);
-						if (it == db.end())
+						const std::uint32_t next_idx = watch_pool[cur_idx].next;
+						const std::uint32_t cslot    = watch_pool[cur_idx].slot;
+						const RupClauseDesc cd       = clauses[cslot];
+						if (!cd.alive)
 						{
-							unwind_trail();
-							error_out = "RUP hint references missing/deleted clause id "
-							          + std::to_string(hid);
-							return false;
-						}
-						if (tautology_ids.count(hid) != 0)
+							if (prev_idx == kNoWatch)
+								watch_head[false_lit] = next_idx;
+							else
+								watch_pool[prev_idx].next = next_idx;
+							cur_idx = next_idx;
 							continue;
-						const std::vector<std::uint32_t>& hc = it->second;
-						prop_visits += hc.size() + 1u;
-						if (prop_visits > kMaxPropVisits)
+						}
+						if (++prop_visits > kMaxPropVisits)
 						{
 							unwind_trail();
 							error_out = "RUP verification exceeded propagation budget";
 							return false;
 						}
-						bool          satisfied     = false;
-						std::uint32_t unassigned_ct = 0;
-						std::uint32_t unit_lit      = 0;
-						for (std::uint32_t lit: hc)
+						if (lv_ptr[watch_pool[cur_idx].blocker] == 1u)
 						{
-							const int v = lit_val(lit);
-							if (v == 1)
-							{
-								satisfied = true;
-								break;
-							}
-							if (v == 0)
-							{
-								++unassigned_ct;
-								unit_lit = lit;
-								if (unassigned_ct > 1u)
-									break;
-							}
-						}
-						if (satisfied)
+							prev_idx = cur_idx;
+							cur_idx  = next_idx;
 							continue;
-						if (unassigned_ct == 0u)
-						{
-							conflict = true;
-							break;
 						}
-						if (unassigned_ct == 1u)
+						std::uint32_t* const cl = arena.data() + cd.off;
+						if (cl[0] == false_lit)
+							std::swap(cl[0], cl[1]);
+						const std::uint32_t first = cl[0];
+						const std::uint8_t  fv    = lv_ptr[first];
+						if (fv == 1u)
 						{
-							if (!set_lit_true(unit_lit))
-							{
-								conflict = true;
-								break;
-							}
+							watch_pool[cur_idx].blocker = first;
+							prev_idx                    = cur_idx;
+							cur_idx                     = next_idx;
+							continue;
 						}
-						else
+						bool moved = false;
+						for (std::uint32_t k = 2u; k < cd.len; ++k)
 						{
-							unwind_trail();
-							error_out = "RUP hint clause " + std::to_string(hid)
-							          + " is not unit or falsified";
-							return false;
-						}
-					}
-				}
-				else
-				{
-					// Unhinted RUP: deterministic unit propagation over active clauses.
-					bool progress = true;
-					while (progress && !conflict)
-					{
-						progress = false;
-						for (std::uint32_t cid: active_ids)
-						{
-							if (tautology_ids.count(cid) != 0)
-								continue;
-							const auto it = db.find(cid);
-							if (it == db.end())
-								continue;
-							const std::vector<std::uint32_t>& hc = it->second;
-							prop_visits += hc.size() + 1u;
-							if (prop_visits > kMaxPropVisits)
+							if (++prop_visits > kMaxPropVisits)
 							{
 								unwind_trail();
 								error_out = "RUP verification exceeded propagation budget";
 								return false;
 							}
-							bool          satisfied     = false;
-							std::uint32_t unassigned_ct = 0;
-							std::uint32_t unit_lit      = 0;
-							for (std::uint32_t lit: hc)
+							if (lv_ptr[cl[k]] != 2u)
 							{
-								const int v = lit_val(lit);
-								if (v == 1)
-								{
-									satisfied = true;
-									break;
-								}
-								if (v == 0)
-								{
-									++unassigned_ct;
-									unit_lit = lit;
-									if (unassigned_ct > 1u)
-										break;
-								}
-							}
-							if (satisfied)
-								continue;
-							if (unassigned_ct == 0u)
-							{
-								conflict = true;
+								std::swap(cl[1], cl[k]);
+								// Unlink `cur_idx` from `false_lit` and relink at head of `cl[1]` (ZERO allocation!).
+								if (prev_idx == kNoWatch)
+									watch_head[false_lit] = next_idx;
+								else
+									watch_pool[prev_idx].next = next_idx;
+								watch_pool[cur_idx].blocker = first;
+								watch_pool[cur_idx].next    = watch_head[cl[1]];
+								watch_head[cl[1]]           = cur_idx;
+								moved                       = true;
 								break;
 							}
-							if (unassigned_ct == 1u)
-							{
-								if (!set_lit_true(unit_lit))
-								{
-									conflict = true;
-									break;
-								}
-								progress = true;
-							}
 						}
+						if (moved)
+						{
+							cur_idx = next_idx;
+							continue;
+						}
+						if (fv == 2u)
+						{
+							conflict = true;
+							break;
+						}
+						// Unit propagation of `first` (`fv == 0u`)!
+						lv_ptr[first]          = 1u;
+						lv_ptr[first ^ 1u]     = 2u;
+						trail_ptr[trail_len++] = first;
+						prev_idx               = cur_idx;
+						cur_idx                = next_idx;
 					}
 				}
 			}
@@ -14480,13 +15665,22 @@ namespace Rhenium
 				          + std::to_string(step.clause_id) + ") failed unit-propagation check";
 				return false;
 			}
-			db.emplace(step.clause_id, std::move(norm_step));
-			if (step_is_taut)
-				tautology_ids.insert(step.clause_id);
-			active_ids.push_back(step.clause_id);
+			id_insert_packed(step.clause_id, pack_clause(step_off, step_len, false));
+			if (wl_ready)
+			{
+				const std::uint32_t new_slot = static_cast<std::uint32_t>(clauses.size());
+				clauses.push_back(RupClauseDesc{step.clause_id, step_off, step_len, 1u, 0u});
+				wl_record_slot(step.clause_id, new_slot);
+				attach_clause_2wl(new_slot);
+			}
 			if (step.lits.empty())
 			{
 				derived_empty = true;
+				if (si + 1u != n_steps)
+				{
+					error_out = "RUP certificate contains trailing steps after deriving empty clause";
+					return false;
+				}
 				break;
 			}
 		}

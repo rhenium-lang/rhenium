@@ -22,7 +22,7 @@ namespace Rhenium
 			{
 				SmtResult res;
 				res.solver_version             = Version();
-				const CanonicalSmtVC canonical = CanonicalizeSmtQuery(query, rlimit);
+				const CanonicalSmtVC canonical = CanonicalizeSmtQuery(query, rlimit, false);
 				res.vc_hash                    = canonical.hash;
 				if (query.Goal() == kInvalidSmtExpr || rlimit == 0)
 					return res;

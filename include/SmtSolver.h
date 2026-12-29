@@ -289,7 +289,12 @@ namespace Rhenium
 
 	// Emits a deterministic, alpha-normalized (canonical variable names v0, v1, ...)
 	// SMT-LIB2 representation and 64-bit FNV-1a content hash for caching and external solvers.
-	CanonicalSmtVC CanonicalizeSmtQuery(const SmtQuery& query, std::uint64_t rlimit = 0);
+	// Pass `emit_smtlib2 = false` when only the structural hash and theory flags are needed.
+	CanonicalSmtVC CanonicalizeSmtQuery(
+		const SmtQuery& query,
+		std::uint64_t   rlimit       = 0,
+		bool            emit_smtlib2 = true
+	);
 
 	// Returns the query's variable IDs ordered in canonical first-use order (v0, v1, ...).
 	std::vector<SmtVarId> CanonicalSmtVarOrder(const SmtQuery& query);

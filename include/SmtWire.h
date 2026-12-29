@@ -310,7 +310,8 @@ namespace Rhenium
 		SmtQuery&              out_query,
 		std::vector<SmtVarId>& out_canonical_vars,
 		std::uint64_t&         out_vc_hash,
-		std::string&           error_out
+		std::string&           error_out,
+		std::size_t*           out_consumed = nullptr
 	);
 
 	// Decode an RSMR v1 binary reply emitted by `rhn_smt_solve`.

@@ -409,7 +409,9 @@ namespace Rhenium
 		bool ReadLinearConstraint(WireReader& r, KernelLinearConstraint& out)
 		{
 			const std::uint32_t tc = r.U32();
-			if (!r.Ok() || tc > 65536u)
+			// Each term is 4 (u32 vid) + 16 (i128 coeff) = 20 bytes, plus 16 bytes for rhs.
+			if (!r.Ok() || tc > 65536u || r.Remaining() < 16u
+			    || static_cast<std::size_t>(tc) > (r.Remaining() - 16u) / 20u)
 				return false;
 			out.terms.clear();
 			out.terms.reserve(tc);
@@ -1718,49 +1720,102 @@ namespace Rhenium
 		for (std::size_t wi = 0; wi < canonical_vars.size(); ++wi)
 			var_to_wire[canonical_vars[wi]] = static_cast<std::uint32_t>(wi);
 
-		// Build reachable topological DAG node order (only emitting nodes reachable from
-		// premises and goal, strictly topological so every child_id < parent_id!).
+		// Build reachable topological DAG node order iteratively (only emitting nodes reachable from
+		// premises and goal, strictly topological so every child_id < parent_id, stack-safe on
+		// 65,536-node chains!).
 		const std::size_t          n_exprs = query.Exprs().size();
 		std::vector<std::uint8_t>  visit_state(n_exprs, 0u);  // 0=unvisited, 1=visiting, 2=done
 		std::vector<std::uint32_t> expr_to_wire(n_exprs, kInvalidSmtExpr);
 		std::vector<SmtExprId>     topo_exprs;
 		topo_exprs.reserve(n_exprs);
 
-		auto topo_visit = [&](const auto& self, SmtExprId id) -> bool
+		struct TopoFrame
 		{
-			if (id >= n_exprs)
+			SmtExprId id;
+			bool      post;
+		};
+		std::vector<TopoFrame> stk;
+		auto topo_visit = [&](SmtExprId root) -> bool
+		{
+			if (root >= n_exprs)
 			{
 				error_out = "SMT query references out-of-range expression";
 				return false;
 			}
-			if (visit_state[id] == 2u)
+			if (visit_state[root] == 2u)
 				return true;
-			if (visit_state[id] == 1u)
+			stk.push_back({root, false});
+			while (!stk.empty())
 			{
-				error_out = "SMT query expression DAG contains a cycle";
-				return false;
-			}
-			visit_state[id]  = 1u;
-			const SmtExpr& e = query.Exprs()[id];
-			if (e.a != kInvalidSmtExpr && !self(self, e.a))
-				return false;
-			if (e.b != kInvalidSmtExpr && !self(self, e.b))
-				return false;
-			if (e.c != kInvalidSmtExpr && !self(self, e.c))
-				return false;
-			for (SmtExprId arg: e.args)
-				if (!self(self, arg))
+				const TopoFrame fr = stk.back();
+				stk.pop_back();
+				if (fr.post)
+				{
+					visit_state[fr.id]  = 2u;
+					expr_to_wire[fr.id] = static_cast<std::uint32_t>(topo_exprs.size());
+					topo_exprs.push_back(fr.id);
+					continue;
+				}
+				if (fr.id >= n_exprs)
+				{
+					error_out = "SMT query references out-of-range expression";
 					return false;
-			visit_state[id]  = 2u;
-			expr_to_wire[id] = static_cast<std::uint32_t>(topo_exprs.size());
-			topo_exprs.push_back(id);
+				}
+				if (visit_state[fr.id] == 2u)
+					continue;
+				if (visit_state[fr.id] == 1u)
+				{
+					error_out = "SMT query expression DAG contains a cycle";
+					return false;
+				}
+				visit_state[fr.id] = 1u;
+				stk.push_back({fr.id, true});
+				const SmtExpr& e = query.Exprs()[fr.id];
+				// Push in reverse order so children are visited in a, b, c, args[0..k-1] order.
+				for (std::size_t i = e.args.size(); i > 0u; --i)
+				{
+					const SmtExprId arg = e.args[i - 1u];
+					if (arg >= n_exprs)
+					{
+						error_out = "SMT query references out-of-range expression";
+						return false;
+					}
+					if (visit_state[arg] == 1u)
+					{
+						error_out = "SMT query expression DAG contains a cycle";
+						return false;
+					}
+					if (visit_state[arg] == 0u)
+						stk.push_back({arg, false});
+				}
+				auto push_child = [&](SmtExprId cid) -> bool
+				{
+					if (cid == kInvalidSmtExpr)
+						return true;
+					if (cid >= n_exprs)
+					{
+						error_out = "SMT query references out-of-range expression";
+						return false;
+					}
+					if (visit_state[cid] == 1u)
+					{
+						error_out = "SMT query expression DAG contains a cycle";
+						return false;
+					}
+					if (visit_state[cid] == 0u)
+						stk.push_back({cid, false});
+					return true;
+				};
+				if (!push_child(e.c) || !push_child(e.b) || !push_child(e.a))
+					return false;
+			}
 			return true;
 		};
 
 		for (SmtExprId p: query.Premises())
-			if (!topo_visit(topo_visit, p))
+			if (!topo_visit(p))
 				return false;
-		if (!topo_visit(topo_visit, query.Goal()))
+		if (!topo_visit(query.Goal()))
 			return false;
 
 		// Mark bound variables ONLY from reachable ForallRange expressions.
@@ -1770,6 +1825,52 @@ namespace Rhenium
 			const SmtExpr& e = query.Exprs()[orig_id];
 			if (e.kind == SmtExprKind::ForallRange && e.var < n_vars)
 				is_bound_var[e.var] = true;
+		}
+
+		// Validate every declared sort, variable sort, and UF sort before encoding (never silently
+		// rewrite an invalid sort ID into Int/Bool!).
+		const std::size_t orig_sort_cnt = query.Sorts().size();
+		for (const SmtSort& s: query.Sorts())
+		{
+			if (s.kind == SmtSortKind::Array
+			    && (s.param0 >= orig_sort_cnt || s.param1 >= orig_sort_cnt))
+			{
+				error_out = "SMT query contains Array sort with invalid element/index sort ID";
+				return false;
+			}
+			if (s.kind == SmtSortKind::BitVec && (s.param0 == 0u || s.param0 > 128u))
+			{
+				error_out = "SMT query contains BitVec sort with invalid width";
+				return false;
+			}
+		}
+		for (SmtVarId orig_v: canonical_vars)
+		{
+			const SmtVarDecl& vd = query.Vars()[orig_v];
+			if (vd.sort >= orig_sort_cnt)
+			{
+				error_out = "SMT query variable has invalid sort ID";
+				return false;
+			}
+			if (query.Sorts()[vd.sort].kind == SmtSortKind::Int && vd.bit_width == 0u && !vd.is_signed)
+			{
+				error_out = "SMT Int variable has invalid unsigned width-0 metadata";
+				return false;
+			}
+		}
+		for (const SmtUfDecl& ufd: query.UfDecls())
+		{
+			if (ufd.result_sort >= orig_sort_cnt)
+			{
+				error_out = "SMT UF declaration has invalid result sort ID";
+				return false;
+			}
+			for (SmtSortId ps: ufd.param_sorts)
+				if (ps >= orig_sort_cnt)
+				{
+					error_out = "SMT UF declaration has invalid parameter sort ID";
+					return false;
+				}
 		}
 
 		// Ensure sorts list has at least Bool and Int if query used legacy AddVar.
@@ -1801,10 +1902,10 @@ namespace Rhenium
 		{
 			const std::uint32_t pbegin = static_cast<std::uint32_t>(arg_pool.size());
 			for (SmtSortId ps: ufd.param_sorts)
-				arg_pool.push_back(ps < sorts.size() ? ps : default_int_sort);
+				arg_pool.push_back(ps);
 			wire_ufs.push_back(
 				WireUfRec{
-					ufd.result_sort < sorts.size() ? ufd.result_sort : default_int_sort,
+					ufd.result_sort,
 					pbegin,
 					static_cast<std::uint32_t>(ufd.param_sorts.size()),
 				}
@@ -1841,8 +1942,7 @@ namespace Rhenium
 				error_out = "unknown SMT expression opcode during wire encoding";
 				return false;
 			}
-			std::uint32_t sort_id =
-				e.sort < sorts.size() ? e.sort : default_int_sort;
+			std::uint32_t sort_id = 0u;
 			if (e.kind == SmtExprKind::BoolConst)
 				sort_id = default_bool_sort;
 			else if (e.kind == SmtExprKind::IntConst)
@@ -1851,6 +1951,15 @@ namespace Rhenium
 				sort_id = intern_sort(
 					SmtSort{SmtSortKind::BitVec, e.bit_width ? e.bit_width : 1u, 0}
 				);
+			else
+			{
+				if (e.sort >= orig_sort_cnt)
+				{
+					error_out = "SMT expression node has invalid sort ID";
+					return false;
+				}
+				sort_id = e.sort;
+			}
 
 			WireNodeRec rec{};
 			rec.opcode    = static_cast<std::uint16_t>(op);
@@ -1888,7 +1997,8 @@ namespace Rhenium
 					rec.payload1 = 16u;
 					break;
 				case SmtExprKind::BvExtract:
-					if (e.a >= n_exprs || expr_to_wire[e.a] == kInvalidSmtExpr)
+					if (e.a >= n_exprs || expr_to_wire[e.a] == kInvalidSmtExpr
+					    || e.b != kInvalidSmtExpr || e.c != kInvalidSmtExpr)
 					{
 						error_out = "BvExtract references invalid child expression";
 						return false;
@@ -1903,6 +2013,7 @@ namespace Rhenium
 				case SmtExprKind::BvTrunc:
 				case SmtExprKind::IntToBv:
 					if (e.a >= n_exprs || expr_to_wire[e.a] == kInvalidSmtExpr
+					    || e.b != kInvalidSmtExpr || e.c != kInvalidSmtExpr
 					    || e.bit_width == 0u || e.bit_width > 128u)
 					{
 						error_out = "BV resize/conversion has invalid child or bit_width";
@@ -1959,6 +2070,12 @@ namespace Rhenium
 					break;
 			}
 			wire_nodes.push_back(rec);
+		}
+
+		if (sorts.size() > 4096u || arg_pool.size() > 262144u || lit_pool.size() > 1048576u)
+		{
+			error_out = "RSMT encoded query section counts exceed wire limits";
+			return false;
 		}
 
 		// Serialize RSMT v1 packet.
@@ -2056,12 +2173,15 @@ namespace Rhenium
 		SmtQuery&              out_query,
 		std::vector<SmtVarId>& out_canonical_vars,
 		std::uint64_t&         out_vc_hash,
-		std::string&           error_out
+		std::string&           error_out,
+		std::size_t*           out_consumed
 	)
 	{
 		out_query          = SmtQuery{};
 		out_canonical_vars.clear();
 		out_vc_hash = 0;
+		if (out_consumed != nullptr)
+			*out_consumed = 0u;
 		if (!data || size < kWireHeaderBytes)
 		{
 			error_out = "RSMT query packet shorter than 64-byte header";
@@ -2096,6 +2216,23 @@ namespace Rhenium
 		    || prem_cnt > 16384u || goal_node >= node_cnt)
 		{
 			error_out = "RSMT query section counts out of bounds";
+			return false;
+		}
+		// Validate total section byte budget BEFORE allocating decoded vectors.
+		const std::uint64_t lit_padded =
+			(static_cast<std::uint64_t>(lit_bytes) + 3u) & ~std::uint64_t{3u};
+		const std::uint64_t expected_total =
+			static_cast<std::uint64_t>(kWireHeaderBytes)
+			+ static_cast<std::uint64_t>(sort_cnt) * 12u
+			+ static_cast<std::uint64_t>(var_cnt) * 16u
+			+ static_cast<std::uint64_t>(uf_cnt) * 12u
+			+ static_cast<std::uint64_t>(node_cnt) * 24u
+			+ static_cast<std::uint64_t>(arg_cnt) * 4u
+			+ lit_padded
+			+ static_cast<std::uint64_t>(prem_cnt) * 4u;
+		if (expected_total != total)
+		{
+			error_out = "RSMT query section sizes do not match total packet length";
 			return false;
 		}
 		out_vc_hash = vc_hash;
@@ -2627,6 +2764,8 @@ namespace Rhenium
 			return false;
 		}
 		out_query.SetGoal(node_map[goal_node]);
+		if (out_consumed != nullptr)
+			*out_consumed = static_cast<std::size_t>(total);
 		return true;
 	}
 
@@ -2764,7 +2903,7 @@ namespace Rhenium
 				{
 					mv.kind          = SmtSortKind::Array;
 					mv.array_default = mr.U128();
-					if (extra_cnt > 4096u)
+					if (extra_cnt > 4096u || static_cast<std::size_t>(extra_cnt) > mr.Remaining() / 32u)
 					{
 						error_out = "RSMR array model override count too large";
 						return false;
@@ -2844,7 +2983,8 @@ namespace Rhenium
 					const std::uint32_t ret_bw   = mr.U32();
 					const std::uint32_t ent_cnt  = mr.U32();
 					const SmtUInt128    def_raw  = mr.U128();
-					if (!mr.Ok() || ent_cnt > 4096u || out_reply.model.ufs.count(uf_id) != 0)
+					if (!mr.Ok() || ent_cnt > 4096u || out_reply.model.ufs.count(uf_id) != 0
+					    || static_cast<std::size_t>(ent_cnt) > mr.Remaining() / 20u)
 					{
 						error_out = "RSMR UF model table header invalid or duplicate";
 						return false;
@@ -2859,7 +2999,8 @@ namespace Rhenium
 					for (std::uint32_t e = 0; e < ent_cnt; ++e)
 					{
 						const std::uint32_t arity = mr.U32();
-						if (!mr.Ok() || arity > 32u)
+						if (!mr.Ok() || arity > 32u
+						    || mr.Remaining() < static_cast<std::size_t>(arity + 1u) * 16u)
 						{
 							error_out = "RSMR UF entry arity invalid";
 							return false;
@@ -2925,9 +3066,13 @@ namespace Rhenium
 				rc.num_vars                = pr.U32();
 				const std::uint32_t ic_cnt = pr.U32();
 				const std::uint32_t st_cnt = pr.U32();
-				if (!pr.Ok() || ic_cnt > (1u << 20) || st_cnt > (1u << 20))
+				if (!pr.Ok() || rc.num_vars > (1u << 22) || ic_cnt > (1u << 20)
+				    || st_cnt > (1u << 20)
+				    || static_cast<std::size_t>(ic_cnt) * 8u
+				           + static_cast<std::size_t>(st_cnt) * 16u
+				           > pr.Remaining())
 				{
-					error_out = "RSPF RUP clause/step count out of range";
+					error_out = "RSPF RUP variable/clause/step count out of range";
 					return false;
 				}
 				rc.initial_clauses.reserve(ic_cnt);
@@ -2936,7 +3081,8 @@ namespace Rhenium
 					KernelRupClause c;
 					c.id                   = pr.U32();
 					const std::uint32_t ln = pr.U32();
-					if (!pr.Ok() || ln > 65536u)
+					if (!pr.Ok() || ln > 65536u
+					    || static_cast<std::size_t>(ln) > pr.Remaining() / 4u)
 					{
 						error_out = "RSPF RUP initial clause literal count invalid";
 						return false;
@@ -2951,11 +3097,17 @@ namespace Rhenium
 				{
 					KernelRupStep s;
 					const std::uint32_t kf = pr.U32();
+					if ((kf & ~1u) != 0u)
+					{
+						error_out = "RSPF RUP step has reserved flag bits set";
+						return false;
+					}
 					s.is_delete            = (kf & 1u) != 0u;
 					s.clause_id            = pr.U32();
 					const std::uint32_t ln = pr.U32();
 					const std::uint32_t hn = pr.U32();
-					if (!pr.Ok() || ln > 65536u || hn > 65536u)
+					if (!pr.Ok() || ln > 65536u || hn > 65536u
+					    || (static_cast<std::size_t>(ln) + hn) > pr.Remaining() / 4u)
 					{
 						error_out = "RSPF RUP step counts invalid";
 						return false;
@@ -2983,7 +3135,11 @@ namespace Rhenium
 				const std::uint32_t base_n  = pr.U32();
 				const std::uint32_t disj_n  = pr.U32();
 				const std::uint32_t node_n  = pr.U32();
-				if (!pr.Ok() || base_n > 65536u || disj_n > 4096u || node_n > 65536u)
+				if (!pr.Ok() || base_n > 65536u || disj_n > 4096u || node_n > 65536u
+				    || static_cast<std::size_t>(base_n) * 20u
+				           + static_cast<std::size_t>(disj_n) * 8u
+				           + static_cast<std::size_t>(node_n) * 8u
+				           > pr.Remaining())
 				{
 					error_out = "RSPF Farkas header counts out of range";
 					return false;
@@ -3003,14 +3159,16 @@ namespace Rhenium
 				for (std::uint32_t i = 0; i < disj_n; ++i)
 				{
 					const std::uint32_t ln = pr.U32();
-					if (!pr.Ok() || ln > 4096u)
+					if (!pr.Ok() || ln > 4096u
+					    || static_cast<std::size_t>(ln) > pr.Remaining() / 20u)
 						return false;
 					std::vector<KernelLinearConstraint> lhs(ln);
 					for (std::uint32_t j = 0; j < ln; ++j)
 						if (!ReadLinearConstraint(pr, lhs[j]))
 							return false;
 					const std::uint32_t rn = pr.U32();
-					if (!pr.Ok() || rn > 4096u)
+					if (!pr.Ok() || rn > 4096u
+					    || static_cast<std::size_t>(rn) > pr.Remaining() / 20u)
 						return false;
 					std::vector<KernelLinearConstraint> rhs(rn);
 					for (std::uint32_t j = 0; j < rn; ++j)
@@ -3027,7 +3185,8 @@ namespace Rhenium
 					{
 						n.kind                 = KernelProofNode::Kind::FarkasLeaf;
 						const std::uint32_t mn = pr.U32();
-						if (!pr.Ok() || mn > 65536u)
+						if (!pr.Ok() || mn > 65536u
+						    || static_cast<std::size_t>(mn) > pr.Remaining() / 20u)
 							return false;
 						n.farkas.multipliers.reserve(mn);
 						for (std::uint32_t j = 0; j < mn; ++j)
@@ -3056,7 +3215,8 @@ namespace Rhenium
 					{
 						n.kind                 = KernelProofNode::Kind::SmallDomainCheck;
 						const std::uint32_t bn = pr.U32();
-						if (!pr.Ok() || bn > 16u)
+						if (!pr.Ok() || bn > 16u
+						    || static_cast<std::size_t>(bn) > pr.Remaining() / 36u)
 							return false;
 						n.small_domain_boxes.reserve(bn);
 						for (std::uint32_t j = 0; j < bn; ++j)
@@ -3116,8 +3276,10 @@ namespace Rhenium
 						out_reply.proof_binding.int_bv_width  = pr.U32();
 						out_reply.proof_binding.int_bv_signed = (pr.U32() != 0u);
 					}
-					const std::uint32_t vcnt = pr.U32();
-					if (!pr.Ok() || vcnt > 16384u)
+					const std::uint32_t vcnt     = pr.U32();
+					const std::size_t   min_vrec = is_ivb ? 36u : 4u;
+					if (!pr.Ok() || vcnt > 16384u
+					    || static_cast<std::size_t>(vcnt) > pr.Remaining() / min_vrec)
 					{
 						error_out = "RSPF BV binding variable count out of range";
 						return false;
@@ -3128,7 +3290,9 @@ namespace Rhenium
 					for (std::uint32_t vi = 0; vi < vcnt; ++vi)
 					{
 						const std::uint32_t vw = pr.U32();
-						if (!pr.Ok() || vw > 128u)
+						if (!pr.Ok() || vw > 128u
+						    || static_cast<std::size_t>(vw) * 4u + (is_ivb ? 32u : 0u)
+						           > pr.Remaining())
 						{
 							error_out = "RSPF BV binding variable width out of range";
 							return false;
@@ -3144,7 +3308,8 @@ namespace Rhenium
 						}
 					}
 					const std::uint32_t dcnt = pr.U32();
-					if (!pr.Ok() || dcnt > 256u)
+					if (!pr.Ok() || dcnt > 256u
+					    || static_cast<std::size_t>(dcnt) > pr.Remaining() / 20u)
 					{
 						error_out = "RSPF BV binding div aux count out of range";
 						return false;
@@ -3156,7 +3321,8 @@ namespace Rhenium
 						db.node_id          = pr.U32();
 						db.is_signed        = (pr.U32() != 0u);
 						db.width            = pr.U32();
-						if (!pr.Ok() || db.width == 0u || db.width > 128u)
+						if (!pr.Ok() || db.width == 0u || db.width > 128u
+						    || static_cast<std::size_t>(db.width) * 8u > pr.Remaining())
 						{
 							error_out = "RSPF BV binding div aux width invalid";
 							return false;
@@ -3174,7 +3340,8 @@ namespace Rhenium
 				{
 					out_reply.proof_binding.kind = SmtProofBindingKind::LiaFarkas;
 					const std::uint32_t acnt     = pr.U32();
-					if (!pr.Ok() || acnt > 1024u)
+					if (!pr.Ok() || acnt > 1024u
+					    || static_cast<std::size_t>(acnt) > pr.Remaining() / 24u)
 					{
 						error_out = "RSPF LIA binding aux count out of range";
 						return false;
@@ -3192,7 +3359,8 @@ namespace Rhenium
 						out_reply.proof_binding.lia_aux.push_back(ab);
 					}
 					const std::uint32_t docnt = pr.U32();
-					if (!pr.Ok() || docnt > 4096u)
+					if (!pr.Ok() || docnt > 4096u
+					    || static_cast<std::size_t>(docnt) > pr.Remaining() / 12u)
 					{
 						error_out = "RSPF LIA binding disjunction origin count out of range";
 						return false;
@@ -3235,7 +3403,8 @@ namespace Rhenium
 					uw.sub_query_bytes[i] = pr.U8();
 
 				const std::uint32_t lv_cnt = pr.U32();
-				if (!pr.Ok() || lv_cnt > 16384u)
+				if (!pr.Ok() || lv_cnt > 16384u
+				    || static_cast<std::size_t>(lv_cnt) > pr.Remaining() / 12u)
 				{
 					error_out = "RSPF UF wrapper lvar count out of range";
 					return false;
@@ -3251,7 +3420,8 @@ namespace Rhenium
 				}
 
 				const std::uint32_t br_cnt = pr.U32();
-				if (!pr.Ok() || br_cnt > 4096u)
+				if (!pr.Ok() || br_cnt > 4096u
+				    || static_cast<std::size_t>(br_cnt) > pr.Remaining() / 16u)
 				{
 					error_out = "RSPF UF wrapper base_read count out of range";
 					return false;
@@ -3268,7 +3438,8 @@ namespace Rhenium
 				}
 
 				const std::uint32_t ua_cnt = pr.U32();
-				if (!pr.Ok() || ua_cnt > 4096u)
+				if (!pr.Ok() || ua_cnt > 4096u
+				    || static_cast<std::size_t>(ua_cnt) > pr.Remaining() / 12u)
 				{
 					error_out = "RSPF UF wrapper uf_app count out of range";
 					return false;
@@ -3280,7 +3451,8 @@ namespace Rhenium
 					ua.uf_id              = pr.U32();
 					const std::uint32_t ar = pr.U32();
 					ua.res_lvar           = pr.U32();
-					if (!pr.Ok() || ar > 32u)
+					if (!pr.Ok() || ar > 32u
+					    || static_cast<std::size_t>(ar) > pr.Remaining() / 4u)
 					{
 						error_out = "RSPF UF wrapper uf_app arity invalid";
 						return false;
@@ -3292,7 +3464,8 @@ namespace Rhenium
 				}
 
 				const std::uint32_t ep_cnt = pr.U32();
-				if (!pr.Ok() || ep_cnt > 1024u)
+				if (!pr.Ok() || ep_cnt > 1024u
+				    || static_cast<std::size_t>(ep_cnt) > pr.Remaining() / 12u)
 				{
 					error_out = "RSPF UF wrapper ext_pair count out of range";
 					return false;

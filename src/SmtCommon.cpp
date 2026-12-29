@@ -91,24 +91,138 @@ namespace Rhenium
 			return "(_ bv" + FormatSmtUInt128(masked) + " " + std::to_string(width) + ")";
 		}
 
-		std::string FormatSmtLibSort(const SmtQuery& query, SmtSortId sid)
+		// Iterative, memoized, cycle-safe sort analyzer & formatter (fixes F01 stack overflow &
+		// exponential `S_{i+1} = Array(S_i, S_i)` expansion).
+		struct SortGraphInfo
 		{
-			if (sid >= query.Sorts().size())
-				return "Int";
-			const SmtSort& s = query.Sorts()[sid];
-			switch (s.kind)
+			bool                       has_cycle = false;
+			std::vector<std::uint64_t> hash;
+			std::vector<std::string>   str;
+		};
+
+		SortGraphInfo AnalyzeQuerySorts(const SmtQuery& query)
+		{
+			const auto&       sorts   = query.Sorts();
+			const std::size_t n_sorts = sorts.size();
+			SortGraphInfo     info;
+			info.hash.assign(n_sorts, 0u);
+			info.str.resize(n_sorts);
+
+			constexpr std::size_t     kMaxSortStrBytes = 4096u;
+			std::vector<std::uint8_t> state(n_sorts, 0u);  // 0=unvisited, 1=visiting, 2=done
+			struct Frame
 			{
-				case SmtSortKind::Bool: return "Bool";
-				case SmtSortKind::Int: return "Int";
-				case SmtSortKind::BitVec:
-					return "(_ BitVec " + std::to_string(s.param0 ? s.param0 : 1u) + ")";
-				case SmtSortKind::Array:
-					return "(Array " + FormatSmtLibSort(query, s.param0) + " "
-					     + FormatSmtLibSort(query, s.param1) + ")";
-				case SmtSortKind::Uninterpreted:
-					return "U" + std::to_string(s.param0);
+				SmtSortId sid;
+				bool      post;
+			};
+			std::vector<Frame> stk;
+			stk.reserve(n_sorts);
+
+			auto mix64 = [](std::uint64_t& h, std::uint64_t v) noexcept
+			{
+				for (unsigned b = 0; b < 8u; ++b)
+				{
+					h ^= (v >> (b * 8u)) & 0xFFu;
+					h *= 1099511628211ULL;
+				}
+			};
+
+			for (SmtSortId root = 0; root < n_sorts; ++root)
+			{
+				if (state[root] != 0u)
+					continue;
+				stk.clear();
+				stk.push_back({root, false});
+				while (!stk.empty())
+				{
+					const Frame fr = stk.back();
+					stk.pop_back();
+					const SmtSortId sid = fr.sid;
+					if (fr.post)
+					{
+						if (state[sid] != 1u)
+							continue;
+						state[sid]       = 2u;
+						const SmtSort& s = sorts[sid];
+						std::uint64_t  h = 14695981039346656037ULL;
+						mix64(h, static_cast<std::uint64_t>(s.kind));
+						switch (s.kind)
+						{
+							case SmtSortKind::Bool:
+								info.hash[sid] = h;
+								info.str[sid]  = "Bool";
+								break;
+							case SmtSortKind::Int:
+								info.hash[sid] = h;
+								info.str[sid]  = "Int";
+								break;
+							case SmtSortKind::BitVec:
+								{
+									const std::uint32_t w = s.param0 ? s.param0 : 1u;
+									mix64(h, w);
+									info.hash[sid] = h;
+									info.str[sid]  = "(_ BitVec " + std::to_string(w) + ")";
+									break;
+								}
+							case SmtSortKind::Uninterpreted:
+								mix64(h, s.param0);
+								info.hash[sid] = h;
+								info.str[sid]  = "U" + std::to_string(s.param0);
+								break;
+							case SmtSortKind::Array:
+								{
+									const std::uint64_t h0 =
+										s.param0 < n_sorts ? info.hash[s.param0] : 0u;
+									const std::uint64_t h1 =
+										s.param1 < n_sorts ? info.hash[s.param1] : 0u;
+									mix64(h, h0);
+									mix64(h, h1);
+									info.hash[sid]       = h;
+									const std::string& a = s.param0 < n_sorts ? info.str[s.param0]
+									                                          : std::string("Int");
+									const std::string& b = s.param1 < n_sorts ? info.str[s.param1]
+									                                          : std::string("Int");
+									if (a.size() + b.size() + 10u <= kMaxSortStrBytes)
+										info.str[sid] = "(Array " + a + " " + b + ")";
+									else
+										info.str[sid] = "S#" + std::to_string(h);
+									break;
+								}
+						}
+						continue;
+					}
+					if (state[sid] == 2u)
+						continue;
+					if (state[sid] == 1u)
+					{
+						info.has_cycle = true;
+						continue;
+					}
+					state[sid] = 1u;
+					stk.push_back({sid, true});
+					const SmtSort& s = sorts[sid];
+					if (s.kind == SmtSortKind::Array)
+					{
+						for (SmtSortId child: {s.param1, s.param0})
+						{
+							if (child >= n_sorts)
+								continue;
+							if (state[child] == 1u)
+								info.has_cycle = true;
+							else if (state[child] == 0u)
+								stk.push_back({child, false});
+						}
+					}
+				}
 			}
-			return "Int";
+			return info;
+		}
+
+		std::string FormatSmtLibSortCached(const SortGraphInfo& info, SmtSortId sid)
+		{
+			if (sid >= info.str.size() || info.str[sid].empty())
+				return "Int";
+			return info.str[sid];
 		}
 
 		std::uint32_t ExprBitWidth(const SmtQuery& query, SmtExprId id)
@@ -126,438 +240,500 @@ namespace Rhenium
 			return 0;
 		}
 
-		void EmitSmtExpr(
+		// Iterative, stack-safe, byte- and op-bounded SMT-LIB2 expression renderer (fixes F01!).
+		bool EmitSmtExprIter(
 			const SmtQuery&                   query,
-			SmtExprId                         id,
+			const SortGraphInfo&              sort_info,
+			SmtExprId                         root_id,
 			const std::vector<std::uint32_t>& canon_idx,
-			std::ostringstream&               out,
-			CanonicalSmtVC&                   flags
+			std::string&                      out,
+			CanonicalSmtVC&                   flags,
+			std::size_t&                      ops_remaining,
+			std::size_t                       max_bytes
 		)
 		{
-			if (id >= query.Exprs().size())
+			struct RenderItem
 			{
-				out << "false";
-				return;
-			}
-			const SmtExpr& e = query.Exprs()[id];
-			switch (e.kind)
+				bool        is_expr = false;
+				SmtExprId   expr_id = kInvalidSmtExpr;
+				const char* lit     = nullptr;
+				std::string str;
+			};
+			std::vector<RenderItem> stk;
+			stk.reserve(64u);
+			stk.push_back(RenderItem{true, root_id, nullptr, {}});
+
+			auto push_expr = [&](SmtExprId eid) { stk.push_back(RenderItem{true, eid, nullptr, {}}); };
+			auto push_lit  = [&](const char* s) { stk.push_back(RenderItem{false, 0u, s, {}}); };
+			auto push_str  = [&](std::string s) { stk.push_back(RenderItem{false, 0u, nullptr, std::move(s)}); };
+
+			while (!stk.empty())
 			{
-				case SmtExprKind::Var:
-					out << "v" << (e.var < canon_idx.size() ? canon_idx[e.var] : e.var);
-					return;
-				case SmtExprKind::IntConst:
-					out << FormatSmtLibInt(e.int_value);
-					return;
-				case SmtExprKind::BoolConst:
-					out << (e.bool_val ? "true" : "false");
-					return;
-				case SmtExprKind::BvConst:
-					flags.uses_bv = true;
-					out << FormatSmtLibBv(e.bit_width, e.bv_value);
-					return;
-				case SmtExprKind::Neg:
-					out << "(- ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::Not:
-					out << "(not ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::BvNeg:
-					flags.uses_bv = true;
-					out << "(bvneg ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::BvNot:
-					flags.uses_bv = true;
-					out << "(bvnot ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::BvExtract:
-					flags.uses_bv = true;
-					out << "((_ extract " << e.hi << " " << e.lo << ") ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::BvZExt:
-					{
-						flags.uses_bv = true;
-						const std::uint32_t src_w = ExprBitWidth(query, e.a);
-						const std::uint32_t ext   = e.bit_width > src_w ? (e.bit_width - src_w) : 0u;
-						out << "((_ zero_extend " << ext << ") ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << ")";
-						return;
-					}
-				case SmtExprKind::BvSExt:
-					{
-						flags.uses_bv = true;
-						const std::uint32_t src_w = ExprBitWidth(query, e.a);
-						const std::uint32_t ext   = e.bit_width > src_w ? (e.bit_width - src_w) : 0u;
-						out << "((_ sign_extend " << ext << ") ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << ")";
-						return;
-					}
-				case SmtExprKind::BvTrunc:
-					{
-						flags.uses_bv = true;
-						const std::uint32_t hi = e.bit_width > 0 ? (e.bit_width - 1u) : 0u;
-						out << "((_ extract " << hi << " 0) ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << ")";
-						return;
-					}
-				case SmtExprKind::BvToUInt:
-					flags.uses_bv = true;
-					out << "(bv2nat ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::BvToSInt:
-					{
-						flags.uses_bv = true;
-						const std::uint32_t w = ExprBitWidth(query, e.a);
-						out << "(ite (bvslt ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << " " << FormatSmtLibBv(w, 0) << ") (- (bv2nat ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << ") ";
-						if (w >= 128u)
-							out << "340282366920938463463374607431768211456";
-						else
-							out << FormatSmtUInt128(SmtUInt128{1} << w);
-						out << ") (bv2nat ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << "))";
-						return;
-					}
-				case SmtExprKind::IntToBv:
-					flags.uses_bv = true;
-					out << "((_ int2bv " << (e.bit_width ? e.bit_width : 1u) << ") ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::Ite:
-					out << "(ite ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << " ";
-					EmitSmtExpr(query, e.b, canon_idx, out, flags);
-					out << " ";
-					EmitSmtExpr(query, e.c, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::Ne:
-					out << "(not (= ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << " ";
-					EmitSmtExpr(query, e.b, canon_idx, out, flags);
-					out << "))";
-					return;
-				case SmtExprKind::UfApp:
-					flags.uses_uf = true;
-					if (e.args.empty())
-						out << "uf" << e.uf_decl;
+				if (ops_remaining == 0u || out.size() > max_bytes)
+					return false;
+				--ops_remaining;
+
+				RenderItem it = std::move(stk.back());
+				stk.pop_back();
+				if (!it.is_expr)
+				{
+					if (it.lit != nullptr)
+						out.append(it.lit);
 					else
-					{
-						out << "(uf" << e.uf_decl;
-						for (SmtExprId arg: e.args)
-						{
-							out << " ";
-							EmitSmtExpr(query, arg, canon_idx, out, flags);
-						}
-						out << ")";
-					}
-					return;
-				case SmtExprKind::ArraySelect:
-					flags.uses_array = true;
-					out << "(select ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << " ";
-					EmitSmtExpr(query, e.b, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::ArrayStore:
-					flags.uses_array = true;
-					out << "(store ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << " ";
-					EmitSmtExpr(query, e.b, canon_idx, out, flags);
-					out << " ";
-					EmitSmtExpr(query, e.c, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::ArrayConst:
-					flags.uses_array = true;
-					out << "((as const " << FormatSmtLibSort(query, e.sort) << ") ";
-					EmitSmtExpr(query, e.a, canon_idx, out, flags);
-					out << ")";
-					return;
-				case SmtExprKind::ForallRange:
-					{
-						flags.uses_quant = true;
-						const std::uint32_t bv =
-							e.var < canon_idx.size() ? canon_idx[e.var] : e.var;
-						out << "(forall ((v" << bv << " Int)) (=> (and (<= ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << " v" << bv << ") (< v" << bv << " ";
-						EmitSmtExpr(query, e.b, canon_idx, out, flags);
-						out << ")) ";
-						EmitSmtExpr(query, e.c, canon_idx, out, flags);
-						out << "))";
-						return;
-					}
-				case SmtExprKind::BvUAddOvf:
-				case SmtExprKind::BvSAddOvf:
-				case SmtExprKind::BvUSubOvf:
-				case SmtExprKind::BvSSubOvf:
-				case SmtExprKind::BvUMulOvf:
-				case SmtExprKind::BvSMulOvf:
-					{
+						out.append(it.str);
+					if (out.size() > max_bytes)
+						return false;
+					continue;
+				}
+				const SmtExprId id = it.expr_id;
+				if (id >= query.Exprs().size())
+				{
+					out.append("false");
+					continue;
+				}
+				const SmtExpr&    e    = query.Exprs()[id];
+				const std::size_t base = stk.size();
+				bool              handled = true;
+				switch (e.kind)
+				{
+					case SmtExprKind::Var:
+						out.push_back('v');
+						out.append(std::to_string(e.var < canon_idx.size() ? canon_idx[e.var] : e.var));
+						break;
+					case SmtExprKind::IntConst:
+						out.append(FormatSmtLibInt(e.int_value));
+						break;
+					case SmtExprKind::BoolConst:
+						out.append(e.bool_val ? "true" : "false");
+						break;
+					case SmtExprKind::BvConst:
 						flags.uses_bv = true;
-						const std::uint32_t w = ExprBitWidth(query, e.a);
-						if (e.kind == SmtExprKind::BvUAddOvf)
+						out.append(FormatSmtLibBv(e.bit_width, e.bv_value));
+						break;
+					case SmtExprKind::Neg:
+						push_lit("(- ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::Not:
+						push_lit("(not ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::BvNeg:
+						flags.uses_bv = true;
+						push_lit("(bvneg ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::BvNot:
+						flags.uses_bv = true;
+						push_lit("(bvnot ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::BvExtract:
+						flags.uses_bv = true;
+						push_str("((_ extract " + std::to_string(e.hi) + " " + std::to_string(e.lo) + ") ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::BvZExt:
 						{
-							out << "(bvult (bvadd ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << " ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << ") ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ")";
+							flags.uses_bv = true;
+							const std::uint32_t src_w = ExprBitWidth(query, e.a);
+							const std::uint32_t ext   = e.bit_width > src_w ? (e.bit_width - src_w) : 0u;
+							push_str("((_ zero_extend " + std::to_string(ext) + ") ");
+							push_expr(e.a);
+							push_lit(")");
+							break;
 						}
-						else if (e.kind == SmtExprKind::BvUSubOvf)
+					case SmtExprKind::BvSExt:
 						{
-							out << "(bvult ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << " ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << ")";
+							flags.uses_bv = true;
+							const std::uint32_t src_w = ExprBitWidth(query, e.a);
+							const std::uint32_t ext   = e.bit_width > src_w ? (e.bit_width - src_w) : 0u;
+							push_str("((_ sign_extend " + std::to_string(ext) + ") ");
+							push_expr(e.a);
+							push_lit(")");
+							break;
 						}
-						else if (e.kind == SmtExprKind::BvSAddOvf)
+					case SmtExprKind::BvTrunc:
 						{
-							out << "(not (= ((_ sign_extend 1) (bvadd ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << " ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << ")) (bvadd ((_ sign_extend 1) ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ") ((_ sign_extend 1) ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << "))))";
+							flags.uses_bv = true;
+							const std::uint32_t hi = e.bit_width > 0 ? (e.bit_width - 1u) : 0u;
+							push_str("((_ extract " + std::to_string(hi) + " 0) ");
+							push_expr(e.a);
+							push_lit(")");
+							break;
 						}
-						else if (e.kind == SmtExprKind::BvSSubOvf)
+					case SmtExprKind::BvToUInt:
+						flags.uses_bv = true;
+						push_lit("(bv2nat ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::BvToSInt:
 						{
-							out << "(not (= ((_ sign_extend 1) (bvsub ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << " ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << ")) (bvsub ((_ sign_extend 1) ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ") ((_ sign_extend 1) ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << "))))";
+							flags.uses_bv = true;
+							const std::uint32_t w = ExprBitWidth(query, e.a);
+							const std::string   pow2 =
+								w >= 128u ? std::string("340282366920938463463374607431768211456")
+								          : FormatSmtUInt128(SmtUInt128{1} << w);
+							push_lit("(ite (bvslt ");
+							push_expr(e.a);
+							push_str(" " + FormatSmtLibBv(w, 0) + ") (- (bv2nat ");
+							push_expr(e.a);
+							push_str(") " + pow2 + ") (bv2nat ");
+							push_expr(e.a);
+							push_lit("))");
+							break;
 						}
-						else if (e.kind == SmtExprKind::BvUMulOvf)
+					case SmtExprKind::IntToBv:
+						flags.uses_bv = true;
+						push_str("((_ int2bv " + std::to_string(e.bit_width ? e.bit_width : 1u) + ") ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::Ite:
+						push_lit("(ite ");
+						push_expr(e.a);
+						push_lit(" ");
+						push_expr(e.b);
+						push_lit(" ");
+						push_expr(e.c);
+						push_lit(")");
+						break;
+					case SmtExprKind::Ne:
+						push_lit("(not (= ");
+						push_expr(e.a);
+						push_lit(" ");
+						push_expr(e.b);
+						push_lit("))");
+						break;
+					case SmtExprKind::UfApp:
+						flags.uses_uf = true;
+						if (e.args.empty())
 						{
-							out << "(not (= ((_ zero_extend " << w << ") (bvmul ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << " ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << ")) (bvmul ((_ zero_extend " << w << ") ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ") ((_ zero_extend " << w << ") ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << "))))";
+							out.append("uf");
+							out.append(std::to_string(e.uf_decl));
 						}
 						else
 						{
-							out << "(not (= ((_ sign_extend " << w << ") (bvmul ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << " ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << ")) (bvmul ((_ sign_extend " << w << ") ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ") ((_ sign_extend " << w << ") ";
-							EmitSmtExpr(query, e.b, canon_idx, out, flags);
-							out << "))))";
+							push_str("(uf" + std::to_string(e.uf_decl));
+							for (SmtExprId arg: e.args)
+							{
+								push_lit(" ");
+								push_expr(arg);
+							}
+							push_lit(")");
 						}
-						return;
-					}
-				case SmtExprKind::BvPopcount:
-				case SmtExprKind::BvBswap:
-				case SmtExprKind::BvCtlz:
-				case SmtExprKind::BvCttz:
+						break;
+					case SmtExprKind::ArraySelect:
+						flags.uses_array = true;
+						push_lit("(select ");
+						push_expr(e.a);
+						push_lit(" ");
+						push_expr(e.b);
+						push_lit(")");
+						break;
+					case SmtExprKind::ArrayStore:
+						flags.uses_array = true;
+						push_lit("(store ");
+						push_expr(e.a);
+						push_lit(" ");
+						push_expr(e.b);
+						push_lit(" ");
+						push_expr(e.c);
+						push_lit(")");
+						break;
+					case SmtExprKind::ArrayConst:
+						flags.uses_array = true;
+						push_str("((as const " + FormatSmtLibSortCached(sort_info, e.sort) + ") ");
+						push_expr(e.a);
+						push_lit(")");
+						break;
+					case SmtExprKind::ForallRange:
+						{
+							flags.uses_quant = true;
+							const std::uint32_t bv =
+								e.var < canon_idx.size() ? canon_idx[e.var] : e.var;
+							const std::string bvs = std::to_string(bv);
+							push_str("(forall ((v" + bvs + " Int)) (=> (and (<= ");
+							push_expr(e.a);
+							push_str(" v" + bvs + ") (< v" + bvs + " ");
+							push_expr(e.b);
+							push_lit(")) ");
+							push_expr(e.c);
+							push_lit("))");
+							break;
+						}
+					case SmtExprKind::BvUAddOvf:
+					case SmtExprKind::BvSAddOvf:
+					case SmtExprKind::BvUSubOvf:
+					case SmtExprKind::BvSSubOvf:
+					case SmtExprKind::BvUMulOvf:
+					case SmtExprKind::BvSMulOvf:
+						{
+							flags.uses_bv = true;
+							const std::uint32_t w = ExprBitWidth(query, e.a);
+							if (e.kind == SmtExprKind::BvUAddOvf)
+							{
+								push_lit("(bvult (bvadd ");
+								push_expr(e.a);
+								push_lit(" ");
+								push_expr(e.b);
+								push_lit(") ");
+								push_expr(e.a);
+								push_lit(")");
+							}
+							else if (e.kind == SmtExprKind::BvUSubOvf)
+							{
+								push_lit("(bvult ");
+								push_expr(e.a);
+								push_lit(" ");
+								push_expr(e.b);
+								push_lit(")");
+							}
+							else if (e.kind == SmtExprKind::BvSAddOvf)
+							{
+								push_lit("(not (= ((_ sign_extend 1) (bvadd ");
+								push_expr(e.a);
+								push_lit(" ");
+								push_expr(e.b);
+								push_lit(")) (bvadd ((_ sign_extend 1) ");
+								push_expr(e.a);
+								push_lit(") ((_ sign_extend 1) ");
+								push_expr(e.b);
+								push_lit("))))");
+							}
+							else if (e.kind == SmtExprKind::BvSSubOvf)
+							{
+								push_lit("(not (= ((_ sign_extend 1) (bvsub ");
+								push_expr(e.a);
+								push_lit(" ");
+								push_expr(e.b);
+								push_lit(")) (bvsub ((_ sign_extend 1) ");
+								push_expr(e.a);
+								push_lit(") ((_ sign_extend 1) ");
+								push_expr(e.b);
+								push_lit("))))");
+							}
+							else if (e.kind == SmtExprKind::BvUMulOvf)
+							{
+								const std::string ws = std::to_string(w);
+								push_str("(not (= ((_ zero_extend " + ws + ") (bvmul ");
+								push_expr(e.a);
+								push_lit(" ");
+								push_expr(e.b);
+								push_str(")) (bvmul ((_ zero_extend " + ws + ") ");
+								push_expr(e.a);
+								push_str(") ((_ zero_extend " + ws + ") ");
+								push_expr(e.b);
+								push_lit("))))");
+							}
+							else
+							{
+								const std::string ws = std::to_string(w);
+								push_str("(not (= ((_ sign_extend " + ws + ") (bvmul ");
+								push_expr(e.a);
+								push_lit(" ");
+								push_expr(e.b);
+								push_str(")) (bvmul ((_ sign_extend " + ws + ") ");
+								push_expr(e.a);
+								push_str(") ((_ sign_extend " + ws + ") ");
+								push_expr(e.b);
+								push_lit("))))");
+							}
+							break;
+						}
+					case SmtExprKind::BvPopcount:
+					case SmtExprKind::BvBswap:
+					case SmtExprKind::BvCtlz:
+					case SmtExprKind::BvCttz:
+						{
+							flags.uses_bv = true;
+							const std::uint32_t w = ExprBitWidth(query, e.a);
+							if (w == 0)
+							{
+								out.append("#b0");
+								break;
+							}
+							if (e.kind == SmtExprKind::BvBswap)
+							{
+								if ((w & 7u) != 0u || w <= 8u)
+								{
+									push_expr(e.a);
+									break;
+								}
+								const std::uint32_t nb = w / 8u;
+								const std::string   v  = "_bs_" + std::to_string(id);
+								std::string         tail = ")) ";
+								for (std::uint32_t b = 0; b + 1u < nb; ++b)
+									tail += "(concat ((_ extract " + std::to_string(b * 8u + 7u) + " "
+									      + std::to_string(b * 8u) + ") " + v + ") ";
+								tail += "((_ extract " + std::to_string(w - 1u) + " "
+								      + std::to_string(w - 8u) + ") " + v + ")";
+								for (std::uint32_t b = 0; b + 1u < nb; ++b)
+									tail.push_back(')');
+								tail.push_back(')');
+								push_str("(let ((" + v + " ");
+								push_expr(e.a);
+								push_str(std::move(tail));
+								break;
+							}
+							if (e.kind == SmtExprKind::BvPopcount)
+							{
+								if (w == 1u)
+								{
+									push_expr(e.a);
+									break;
+								}
+								const std::string v    = "_pc_" + std::to_string(id);
+								std::string       tail = ")) ";
+								for (std::uint32_t b = 0; b + 1u < w; ++b)
+									tail += "(bvadd ((_ zero_extend " + std::to_string(w - 1u)
+									      + ") ((_ extract " + std::to_string(b) + " "
+									      + std::to_string(b) + ") " + v + ")) ";
+								tail += "((_ zero_extend " + std::to_string(w - 1u)
+								      + ") ((_ extract " + std::to_string(w - 1u) + " "
+								      + std::to_string(w - 1u) + ") " + v + "))";
+								for (std::uint32_t b = 0; b + 1u < w; ++b)
+									tail.push_back(')');
+								tail.push_back(')');
+								push_str("(let ((" + v + " ");
+								push_expr(e.a);
+								push_str(std::move(tail));
+								break;
+							}
+							const bool        is_lz = (e.kind == SmtExprKind::BvCtlz);
+							const std::string v =
+								(is_lz ? "_lz_" : "_tz_") + std::to_string(id);
+							std::string tail = ")) ";
+							for (std::uint32_t i = 0; i < w; ++i)
+							{
+								const std::uint32_t bit = is_lz ? (w - 1u - i) : i;
+								tail += "(ite (= ((_ extract " + std::to_string(bit) + " "
+								      + std::to_string(bit) + ") " + v + ") #b1) "
+								      + FormatSmtLibBv(w, i) + " ";
+							}
+							tail += FormatSmtLibBv(w, w);
+							for (std::uint32_t i = 0; i < w; ++i)
+								tail.push_back(')');
+							tail.push_back(')');
+							push_str("(let ((" + v + " ");
+							push_expr(e.a);
+							push_str(std::move(tail));
+							break;
+						}
+					default:
+						handled = false;
+						break;
+				}
+				if (!handled)
+				{
+					const char* op = "=";
+					switch (e.kind)
 					{
-						flags.uses_bv = true;
-						const std::uint32_t w = ExprBitWidth(query, e.a);
-						if (w == 0)
-						{
-							out << "#b0";
-							return;
-						}
-						if (e.kind == SmtExprKind::BvBswap)
-						{
-							if ((w & 7u) != 0u || w <= 8u)
-							{
-								EmitSmtExpr(query, e.a, canon_idx, out, flags);
-								return;
-							}
-							const std::uint32_t nb = w / 8u;
-							const std::string   v  = "_bs_" + std::to_string(id);
-							out << "(let ((" << v << " ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ")) ";
-							for (std::uint32_t b = 0; b + 1u < nb; ++b)
-								out << "(concat ((_ extract " << (b * 8u + 7u) << " " << (b * 8u)
-								    << ") " << v << ") ";
-							out << "((_ extract " << (w - 1u) << " " << (w - 8u) << ") " << v
-							    << ")";
-							for (std::uint32_t b = 0; b + 1u < nb; ++b)
-								out << ")";
-							out << ")";
-							return;
-						}
-						if (e.kind == SmtExprKind::BvPopcount)
-						{
-							if (w == 1u)
-							{
-								EmitSmtExpr(query, e.a, canon_idx, out, flags);
-								return;
-							}
-							const std::string v = "_pc_" + std::to_string(id);
-							out << "(let ((" << v << " ";
-							EmitSmtExpr(query, e.a, canon_idx, out, flags);
-							out << ")) ";
-							for (std::uint32_t b = 0; b + 1u < w; ++b)
-								out << "(bvadd ((_ zero_extend " << (w - 1u) << ") ((_ extract "
-								    << b << " " << b << ") " << v << ")) ";
-							out << "((_ zero_extend " << (w - 1u) << ") ((_ extract " << (w - 1u)
-							    << " " << (w - 1u) << ") " << v << "))";
-							for (std::uint32_t b = 0; b + 1u < w; ++b)
-								out << ")";
-							out << ")";
-							return;
-						}
-						const bool        is_lz = (e.kind == SmtExprKind::BvCtlz);
-						const std::string v =
-							(is_lz ? "_lz_" : "_tz_") + std::to_string(id);
-						out << "(let ((" << v << " ";
-						EmitSmtExpr(query, e.a, canon_idx, out, flags);
-						out << ")) ";
-						for (std::uint32_t i = 0; i < w; ++i)
-						{
-							const std::uint32_t bit = is_lz ? (w - 1u - i) : i;
-							out << "(ite (= ((_ extract " << bit << " " << bit << ") " << v
-							    << ") #b1) " << FormatSmtLibBv(w, i) << " ";
-						}
-						out << FormatSmtLibBv(w, w);
-						for (std::uint32_t i = 0; i < w; ++i)
-							out << ")";
-						out << ")";
-						return;
+						case SmtExprKind::Add: op = "+"; break;
+						case SmtExprKind::Sub: op = "-"; break;
+						case SmtExprKind::Mul:
+							op = "*";
+							if (e.a < query.Exprs().size() && e.b < query.Exprs().size()
+							    && query.Exprs()[e.a].kind != SmtExprKind::IntConst
+							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
+								flags.uses_nia = true;
+							break;
+						case SmtExprKind::Div:
+							op = "tn_tdiv";
+							if (e.b < query.Exprs().size()
+							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
+								flags.uses_nia = true;
+							break;
+						case SmtExprKind::Mod:
+							op = "tn_tmod";
+							if (e.b < query.Exprs().size()
+							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
+								flags.uses_nia = true;
+							break;
+						case SmtExprKind::DivEuclid:
+							op = "div";
+							if (e.b < query.Exprs().size()
+							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
+								flags.uses_nia = true;
+							break;
+						case SmtExprKind::ModEuclid:
+							op = "mod";
+							if (e.b < query.Exprs().size()
+							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
+								flags.uses_nia = true;
+							break;
+						case SmtExprKind::BitAnd:
+							op                  = "bvand";
+							flags.uses_bv       = true;
+							flags.legacy_int_bv = true;
+							break;
+						case SmtExprKind::BitOr:
+							op                  = "bvor";
+							flags.uses_bv       = true;
+							flags.legacy_int_bv = true;
+							break;
+						case SmtExprKind::BitXor:
+							op                  = "bvxor";
+							flags.uses_bv       = true;
+							flags.legacy_int_bv = true;
+							break;
+						case SmtExprKind::Shl:
+							op                  = "bvshl";
+							flags.uses_bv       = true;
+							flags.legacy_int_bv = true;
+							break;
+						case SmtExprKind::Shr:
+							op                  = "bvlshr";
+							flags.uses_bv       = true;
+							flags.legacy_int_bv = true;
+							break;
+						case SmtExprKind::BvAdd: flags.uses_bv = true; op = "bvadd"; break;
+						case SmtExprKind::BvSub: flags.uses_bv = true; op = "bvsub"; break;
+						case SmtExprKind::BvMul: flags.uses_bv = true; op = "bvmul"; break;
+						case SmtExprKind::BvUDiv: flags.uses_bv = true; op = "bvudiv"; break;
+						case SmtExprKind::BvURem: flags.uses_bv = true; op = "bvurem"; break;
+						case SmtExprKind::BvSDiv: flags.uses_bv = true; op = "bvsdiv"; break;
+						case SmtExprKind::BvSRem: flags.uses_bv = true; op = "bvsrem"; break;
+						case SmtExprKind::BvAnd: flags.uses_bv = true; op = "bvand"; break;
+						case SmtExprKind::BvOr: flags.uses_bv = true; op = "bvor"; break;
+						case SmtExprKind::BvXor: flags.uses_bv = true; op = "bvxor"; break;
+						case SmtExprKind::BvShl: flags.uses_bv = true; op = "bvshl"; break;
+						case SmtExprKind::BvLShr: flags.uses_bv = true; op = "bvlshr"; break;
+						case SmtExprKind::BvAShr: flags.uses_bv = true; op = "bvashr"; break;
+						case SmtExprKind::BvULt: flags.uses_bv = true; op = "bvult"; break;
+						case SmtExprKind::BvULe: flags.uses_bv = true; op = "bvule"; break;
+						case SmtExprKind::BvSLt: flags.uses_bv = true; op = "bvslt"; break;
+						case SmtExprKind::BvSLe: flags.uses_bv = true; op = "bvsle"; break;
+						case SmtExprKind::BvConcat: flags.uses_bv = true; op = "concat"; break;
+						case SmtExprKind::Eq: op = "="; break;
+						case SmtExprKind::Lt: op = "<"; break;
+						case SmtExprKind::Le: op = "<="; break;
+						case SmtExprKind::Gt: op = ">"; break;
+						case SmtExprKind::Ge: op = ">="; break;
+						case SmtExprKind::And: op = "and"; break;
+						case SmtExprKind::Or: op = "or"; break;
+						case SmtExprKind::Xor: op = "xor"; break;
+						case SmtExprKind::Implies: op = "=>"; break;
+						default: break;
 					}
-				default: break;
+					push_lit("(");
+					push_lit(op);
+					push_lit(" ");
+					push_expr(e.a);
+					push_lit(" ");
+					push_expr(e.b);
+					push_lit(")");
+				}
+				if (stk.size() > base)
+					std::reverse(stk.begin() + static_cast<std::ptrdiff_t>(base), stk.end());
 			}
-			const char* op = "=";
-			switch (e.kind)
-			{
-				case SmtExprKind::Add: op = "+"; break;
-				case SmtExprKind::Sub: op = "-"; break;
-				case SmtExprKind::Mul:
-					op = "*";
-					if (e.a < query.Exprs().size() && e.b < query.Exprs().size()
-					    && query.Exprs()[e.a].kind != SmtExprKind::IntConst
-					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
-						flags.uses_nia = true;
-					break;
-				case SmtExprKind::Div:
-					op = "tn_tdiv";
-					if (e.b < query.Exprs().size()
-					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
-						flags.uses_nia = true;
-					break;
-				case SmtExprKind::Mod:
-					op = "tn_tmod";
-					if (e.b < query.Exprs().size()
-					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
-						flags.uses_nia = true;
-					break;
-				case SmtExprKind::DivEuclid:
-					op = "div";
-					if (e.b < query.Exprs().size()
-					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
-						flags.uses_nia = true;
-					break;
-				case SmtExprKind::ModEuclid:
-					op = "mod";
-					if (e.b < query.Exprs().size()
-					    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
-						flags.uses_nia = true;
-					break;
-				case SmtExprKind::BitAnd:
-					op                  = "bvand";
-					flags.uses_bv       = true;
-					flags.legacy_int_bv = true;
-					break;
-				case SmtExprKind::BitOr:
-					op                  = "bvor";
-					flags.uses_bv       = true;
-					flags.legacy_int_bv = true;
-					break;
-				case SmtExprKind::BitXor:
-					op                  = "bvxor";
-					flags.uses_bv       = true;
-					flags.legacy_int_bv = true;
-					break;
-				case SmtExprKind::Shl:
-					op                  = "bvshl";
-					flags.uses_bv       = true;
-					flags.legacy_int_bv = true;
-					break;
-				case SmtExprKind::Shr:
-					op                  = "bvlshr";
-					flags.uses_bv       = true;
-					flags.legacy_int_bv = true;
-					break;
-				case SmtExprKind::BvAdd: flags.uses_bv = true; op = "bvadd"; break;
-				case SmtExprKind::BvSub: flags.uses_bv = true; op = "bvsub"; break;
-				case SmtExprKind::BvMul: flags.uses_bv = true; op = "bvmul"; break;
-				case SmtExprKind::BvUDiv: flags.uses_bv = true; op = "bvudiv"; break;
-				case SmtExprKind::BvURem: flags.uses_bv = true; op = "bvurem"; break;
-				case SmtExprKind::BvSDiv: flags.uses_bv = true; op = "bvsdiv"; break;
-				case SmtExprKind::BvSRem: flags.uses_bv = true; op = "bvsrem"; break;
-				case SmtExprKind::BvAnd: flags.uses_bv = true; op = "bvand"; break;
-				case SmtExprKind::BvOr: flags.uses_bv = true; op = "bvor"; break;
-				case SmtExprKind::BvXor: flags.uses_bv = true; op = "bvxor"; break;
-				case SmtExprKind::BvShl: flags.uses_bv = true; op = "bvshl"; break;
-				case SmtExprKind::BvLShr: flags.uses_bv = true; op = "bvlshr"; break;
-				case SmtExprKind::BvAShr: flags.uses_bv = true; op = "bvashr"; break;
-				case SmtExprKind::BvULt: flags.uses_bv = true; op = "bvult"; break;
-				case SmtExprKind::BvULe: flags.uses_bv = true; op = "bvule"; break;
-				case SmtExprKind::BvSLt: flags.uses_bv = true; op = "bvslt"; break;
-				case SmtExprKind::BvSLe: flags.uses_bv = true; op = "bvsle"; break;
-				case SmtExprKind::BvConcat: flags.uses_bv = true; op = "concat"; break;
-				case SmtExprKind::Eq: op = "="; break;
-				case SmtExprKind::Lt: op = "<"; break;
-				case SmtExprKind::Le: op = "<="; break;
-				case SmtExprKind::Gt: op = ">"; break;
-				case SmtExprKind::Ge: op = ">="; break;
-				case SmtExprKind::And: op = "and"; break;
-				case SmtExprKind::Or: op = "or"; break;
-				case SmtExprKind::Xor: op = "xor"; break;
-				case SmtExprKind::Implies: op = "=>"; break;
-				default: break;
-			}
-			out << "(" << op << " ";
-			EmitSmtExpr(query, e.a, canon_idx, out, flags);
-			out << " ";
-			EmitSmtExpr(query, e.b, canon_idx, out, flags);
-			out << ")";
+			return out.size() <= max_bytes;
 		}
 	}  // namespace
 
@@ -606,6 +782,9 @@ namespace Rhenium
 	}
 	SmtSortId SmtQuery::ArraySort(SmtSortId index_sort, SmtSortId elem_sort)
 	{
+		// Reject forward/self-referential or out-of-range component sort IDs (fixes F01/F09!).
+		if (index_sort >= m_sorts.size() || elem_sort >= m_sorts.size())
+			return kInvalidSmtSort;
 		return InternSort(SmtSort{SmtSortKind::Array, index_sort, elem_sort});
 	}
 	SmtSortId SmtQuery::UninterpretedSort(std::uint32_t symbol_id)
@@ -649,22 +828,25 @@ namespace Rhenium
 		std::uint32_t  bw = 0;
 		bool           is = false;
 		bool           ib = false;
-		if (sort < m_sorts.size())
+		// Forward/invalid sort IDs must remain permanently invalid (kInvalidSmtSort, fixes F09!).
+		if (sort >= m_sorts.size())
 		{
-			if (m_sorts[sort].kind == SmtSortKind::Bool)
-			{
-				bw = 1;
-				ib = true;
-			}
-			else if (m_sorts[sort].kind == SmtSortKind::Int)
-			{
-				// Explicit mathematical `Int` sort is full unbounded Z (no unintended >= 0 bound!).
-				bw = 0;
-				is = true;
-			}
-			else if (m_sorts[sort].kind == SmtSortKind::BitVec)
-				bw = m_sorts[sort].param0;
+			m_vars.push_back(SmtVarDecl{id, std::move(name), 0, false, false, kInvalidSmtSort});
+			return id;
 		}
+		if (m_sorts[sort].kind == SmtSortKind::Bool)
+		{
+			bw = 1;
+			ib = true;
+		}
+		else if (m_sorts[sort].kind == SmtSortKind::Int)
+		{
+			// Explicit mathematical `Int` sort is full unbounded Z (no unintended >= 0 bound!).
+			bw = 0;
+			is = true;
+		}
+		else if (m_sorts[sort].kind == SmtSortKind::BitVec)
+			bw = m_sorts[sort].param0;
 		m_vars.push_back(SmtVarDecl{id, std::move(name), bw, is, ib, sort});
 		return id;
 	}
@@ -1018,84 +1200,234 @@ namespace Rhenium
 		std::vector<SmtVarId> order;
 		order.reserve(n_vars);
 
-		auto visit = [&](const auto& self, SmtExprId id) -> void
+		// Iterative preorder DFS (exact match with recursive visit(a, b, c, args...);
+		// never overflows C++ stack on 65,536-node chains).
+		std::vector<SmtExprId> stk;
+		auto visit_root = [&](SmtExprId root)
 		{
-			if (id >= n_exprs || seen_expr[id])
+			if (root >= n_exprs || seen_expr[root])
 				return;
-			seen_expr[id]    = true;
-			const SmtExpr& e = query.Exprs()[id];
-			if ((e.kind == SmtExprKind::Var || e.kind == SmtExprKind::ForallRange)
-			    && e.var < n_vars && !seen_var[e.var])
+			stk.push_back(root);
+			while (!stk.empty())
 			{
-				seen_var[e.var] = true;
-				order.push_back(e.var);
+				const SmtExprId id = stk.back();
+				stk.pop_back();
+				if (id >= n_exprs || seen_expr[id])
+					continue;
+				seen_expr[id]    = true;
+				const SmtExpr& e = query.Exprs()[id];
+				if ((e.kind == SmtExprKind::Var || e.kind == SmtExprKind::ForallRange)
+				    && e.var < n_vars && !seen_var[e.var])
+				{
+					seen_var[e.var] = true;
+					order.push_back(e.var);
+				}
+				// Push children in reverse order so pop order is a, b, c, args[0..k-1].
+				for (std::size_t i = e.args.size(); i > 0u; --i)
+					if (e.args[i - 1u] != kInvalidSmtExpr && e.args[i - 1u] < n_exprs
+					    && !seen_expr[e.args[i - 1u]])
+						stk.push_back(e.args[i - 1u]);
+				if (e.c != kInvalidSmtExpr && e.c < n_exprs && !seen_expr[e.c])
+					stk.push_back(e.c);
+				if (e.b != kInvalidSmtExpr && e.b < n_exprs && !seen_expr[e.b])
+					stk.push_back(e.b);
+				if (e.a != kInvalidSmtExpr && e.a < n_exprs && !seen_expr[e.a])
+					stk.push_back(e.a);
 			}
-			if (e.a != kInvalidSmtExpr)
-				self(self, e.a);
-			if (e.b != kInvalidSmtExpr)
-				self(self, e.b);
-			if (e.c != kInvalidSmtExpr)
-				self(self, e.c);
-			for (SmtExprId arg: e.args)
-				self(self, arg);
 		};
-		visit(visit, query.Goal());
+		visit_root(query.Goal());
 		for (SmtExprId p: query.Premises())
-			visit(visit, p);
+			visit_root(p);
 		for (SmtVarId v = 0; v < n_vars; ++v)
 			if (!seen_var[v])
 				order.push_back(v);
 		return order;
 	}
 
-	CanonicalSmtVC CanonicalizeSmtQuery(const SmtQuery& query, std::uint64_t rlimit)
+	CanonicalSmtVC CanonicalizeSmtQuery(
+		const SmtQuery& query,
+		std::uint64_t   rlimit,
+		bool            emit_smtlib2
+	)
 	{
-		CanonicalSmtVC            result;
-		const std::size_t         n_vars = query.Vars().size();
-		const std::vector<SmtVarId> order = CanonicalSmtVarOrder(query);
-		std::vector<std::uint32_t> canon_idx(n_vars, kInvalidSmtVar);
+		CanonicalSmtVC              result;
+		const std::size_t           n_vars = query.Vars().size();
+		const std::vector<SmtVarId> order  = CanonicalSmtVarOrder(query);
+		std::vector<std::uint32_t>  canon_idx(n_vars, kInvalidSmtVar);
 		for (std::size_t ci = 0; ci < order.size(); ++ci)
 			canon_idx[order[ci]] = static_cast<std::uint32_t>(ci);
 
-		// Build reachable topological node list so canonicalization and bound-variable discovery
-		// run in O(N) on shared DAGs (never exponentially expanding shared sub-expressions) and
-		// ignore unreachable dead quantifiers!
-		const std::size_t          n_exprs = query.Exprs().size();
-		std::vector<std::uint8_t>  rstate(n_exprs, 0u);
-		std::vector<SmtExprId>     topo;
+		// Analyze sort graph iteratively (cycle-safe, O(S) memoized — fixes F01!).
+		const SortGraphInfo sort_info = AnalyzeQuerySorts(query);
+
+		// Build reachable topological node list iteratively (O(N), stack-safe on 65,536-node chains,
+		// detects expression cycles explicitly, ignores unreachable dead quantifiers).
+		const std::size_t         n_exprs        = query.Exprs().size();
+		bool                      has_expr_cycle = false;
+		std::vector<std::uint8_t> rstate(n_exprs, 0u);
+		std::vector<SmtExprId>    topo;
 		topo.reserve(n_exprs);
-		auto collect_topo = [&](const auto& self, SmtExprId id) -> void
+		struct TopoFrame
 		{
-			if (id >= n_exprs || rstate[id] != 0u)
+			SmtExprId id;
+			bool      post;
+		};
+		std::vector<TopoFrame> tstk;
+		auto collect_topo = [&](SmtExprId root)
+		{
+			if (root >= n_exprs || rstate[root] != 0u)
 				return;
-			rstate[id]       = 1u;
-			const SmtExpr& e = query.Exprs()[id];
-			if (e.a != kInvalidSmtExpr)
-				self(self, e.a);
-			if (e.b != kInvalidSmtExpr)
-				self(self, e.b);
-			if (e.c != kInvalidSmtExpr)
-				self(self, e.c);
-			for (SmtExprId arg: e.args)
-				self(self, arg);
-			rstate[id] = 2u;
-			topo.push_back(id);
+			tstk.push_back({root, false});
+			while (!tstk.empty())
+			{
+				const TopoFrame fr = tstk.back();
+				tstk.pop_back();
+				if (fr.post)
+				{
+					if (rstate[fr.id] == 1u)
+					{
+						rstate[fr.id] = 2u;
+						topo.push_back(fr.id);
+					}
+					continue;
+				}
+				if (fr.id >= n_exprs || rstate[fr.id] == 2u)
+					continue;
+				if (rstate[fr.id] == 1u)
+				{
+					has_expr_cycle = true;
+					continue;
+				}
+				rstate[fr.id] = 1u;
+				tstk.push_back({fr.id, true});
+				const SmtExpr& e     = query.Exprs()[fr.id];
+				auto           visit = [&](SmtExprId cid)
+				{
+					if (cid >= n_exprs)
+						return;
+					if (rstate[cid] == 1u)
+						has_expr_cycle = true;
+					else if (rstate[cid] == 0u)
+						tstk.push_back({cid, false});
+				};
+				for (std::size_t i = e.args.size(); i > 0u; --i)
+					visit(e.args[i - 1u]);
+				visit(e.c);
+				visit(e.b);
+				visit(e.a);
+			}
 		};
 		for (SmtExprId p: query.Premises())
-			collect_topo(collect_topo, p);
+			collect_topo(p);
 		if (query.Goal() != kInvalidSmtExpr)
-			collect_topo(collect_topo, query.Goal());
+			collect_topo(query.Goal());
 
-		// Track variables bound by REACHABLE ForallRange only.
-		std::vector<bool> is_bound_var(n_vars, false);
+		// Track lexical free variable occurrences (distinguishes bound-only vs free+bound — F11!).
+		std::vector<bool>          has_free_occ(n_vars, false);
+		std::vector<bool>          is_bound_var(n_vars, false);
 		for (SmtExprId id: topo)
 		{
 			const SmtExpr& e = query.Exprs()[id];
 			if (e.kind == SmtExprKind::ForallRange && e.var < n_vars)
 				is_bound_var[e.var] = true;
 		}
+		if (!has_expr_cycle)
+		{
+			// Iterative lexical scope scan (memoized by (nid, any_binder_active) -> O(N) when no
+			// binders are active, exact lexical tracking inside ForallRange bodies).
+			std::vector<std::uint32_t> bound_depth(n_vars, 0u);
+			std::vector<std::uint8_t>  seen_unscoped(n_exprs, 0u);
+			std::uint32_t              active_binders = 0u;
+			struct ScopeFrame
+			{
+				SmtExprId id;
+				bool      exit_binder;
+				SmtVarId  bvar;
+			};
+			std::vector<ScopeFrame> sstk;
+			std::size_t             scope_visits = 0u;
+			auto scan_free = [&](SmtExprId root)
+			{
+				if (root >= n_exprs)
+					return;
+				sstk.clear();
+				sstk.push_back({root, false, kInvalidSmtVar});
+				while (!sstk.empty() && scope_visits < 500000u)
+				{
+					const ScopeFrame sf = sstk.back();
+					sstk.pop_back();
+					if (sf.exit_binder)
+					{
+						if (sf.bvar < n_vars && bound_depth[sf.bvar] > 0u)
+							--bound_depth[sf.bvar];
+						if (active_binders > 0u)
+							--active_binders;
+						continue;
+					}
+					if (sf.id >= n_exprs)
+						continue;
+					if (active_binders == 0u)
+					{
+						if (seen_unscoped[sf.id])
+							continue;
+						seen_unscoped[sf.id] = 1u;
+					}
+					++scope_visits;
+					const SmtExpr& e = query.Exprs()[sf.id];
+					if (e.kind == SmtExprKind::Var)
+					{
+						if (e.var < n_vars && bound_depth[e.var] == 0u)
+							has_free_occ[e.var] = true;
+						continue;
+					}
+					if (e.kind == SmtExprKind::ForallRange)
+					{
+						// `e.a` (lo) and `e.b` (hi) are outside the binder; `e.c` (body) is inside!
+						if (e.c < n_exprs)
+						{
+							if (e.var < n_vars)
+							{
+								sstk.push_back({0u, true, e.var});
+								++bound_depth[e.var];
+								++active_binders;
+							}
+							sstk.push_back({e.c, false, kInvalidSmtVar});
+						}
+						if (e.b < n_exprs)
+							sstk.push_back({e.b, false, kInvalidSmtVar});
+						if (e.a < n_exprs)
+							sstk.push_back({e.a, false, kInvalidSmtVar});
+						continue;
+					}
+					for (std::size_t i = e.args.size(); i > 0u; --i)
+						if (e.args[i - 1u] < n_exprs)
+							sstk.push_back({e.args[i - 1u], false, kInvalidSmtVar});
+					if (e.c < n_exprs)
+						sstk.push_back({e.c, false, kInvalidSmtVar});
+					if (e.b < n_exprs)
+						sstk.push_back({e.b, false, kInvalidSmtVar});
+					if (e.a < n_exprs)
+						sstk.push_back({e.a, false, kInvalidSmtVar});
+				}
+			};
+			for (SmtExprId p: query.Premises())
+				scan_free(p);
+			if (query.Goal() != kInvalidSmtExpr)
+				scan_free(query.Goal());
+			// If budget cut short inside binders, conservatively declare all non-bound vars + free vars.
+			if (scope_visits >= 500000u)
+				for (std::size_t v = 0; v < n_vars; ++v)
+					if (!is_bound_var[v])
+						has_free_occ[v] = true;
+		}
+		else
+		{
+			for (std::size_t v = 0; v < n_vars; ++v)
+				if (!is_bound_var[v])
+					has_free_occ[v] = true;
+		}
 
-		// Compute O(N) structural DAG hashes per node and classify theory flags.
+		// Compute O(N) structural DAG hashes per node, accurate rendering cost, and theory flags.
 		std::vector<std::uint64_t> node_hash(n_exprs, 0u);
 		std::vector<std::uint64_t> tree_cost(n_exprs, 1u);
 		for (SmtExprId id: topo)
@@ -1139,22 +1471,59 @@ namespace Rhenium
 				mix(e.var < n_vars ? canon_idx[e.var] : e.var);
 
 			std::uint64_t cost = 1u;
-			auto add_child = [&](SmtExprId cid)
+			auto add_child = [&](SmtExprId cid, std::uint64_t mult = 1u)
 			{
 				if (cid < n_exprs)
 				{
 					mix(node_hash[cid]);
-					cost = std::min<std::uint64_t>(1000000ULL, cost + tree_cost[cid]);
+					const std::uint64_t c_add =
+						(tree_cost[cid] > 1000000ULL / mult) ? 1000000ULL : (tree_cost[cid] * mult);
+					cost = std::min<std::uint64_t>(1000000ULL, cost + c_add);
 				}
 			};
-			if (e.a != kInvalidSmtExpr) add_child(e.a);
-			if (e.b != kInvalidSmtExpr) add_child(e.b);
-			if (e.c != kInvalidSmtExpr) add_child(e.c);
-			for (SmtExprId arg: e.args) add_child(arg);
+			// Accurate child emission multiplicities matching `EmitSmtExprIter` (fixes F11!).
+			std::uint64_t ma = 1u, mb = 1u;
+			if (e.kind == SmtExprKind::BvToSInt)
+				ma = 3u;
+			else if (e.kind == SmtExprKind::BvUAddOvf)
+				ma = 2u;
+			else if (e.kind == SmtExprKind::BvSAddOvf || e.kind == SmtExprKind::BvSSubOvf
+			         || e.kind == SmtExprKind::BvUMulOvf || e.kind == SmtExprKind::BvSMulOvf)
+			{
+				ma = 2u;
+				mb = 2u;
+			}
+			else if (e.kind == SmtExprKind::BvPopcount || e.kind == SmtExprKind::BvCtlz
+			         || e.kind == SmtExprKind::BvCttz)
+			{
+				cost = std::min<std::uint64_t>(1000000ULL, cost + ExprBitWidth(query, e.a));
+			}
+			else if (e.kind == SmtExprKind::BvBswap)
+			{
+				cost = std::min<std::uint64_t>(1000000ULL, cost + ExprBitWidth(query, e.a) / 8u);
+			}
+			if (e.a != kInvalidSmtExpr)
+				add_child(e.a, ma);
+			if (e.b != kInvalidSmtExpr)
+				add_child(e.b, mb);
+			if (e.c != kInvalidSmtExpr)
+				add_child(e.c);
+			for (SmtExprId arg: e.args)
+				add_child(arg);
 			node_hash[id] = h;
 			tree_cost[id] = cost;
 
-			// Classify logic flags directly from reachable DAG nodes.
+			// Classify logic flags directly from reachable DAG nodes & sorts (fixes F11!).
+			if (e.sort < query.Sorts().size())
+			{
+				const SmtSortKind esk = query.Sorts()[e.sort].kind;
+				if (esk == SmtSortKind::BitVec)
+					result.uses_bv = true;
+				else if (esk == SmtSortKind::Array)
+					result.uses_array = true;
+				else if (esk == SmtSortKind::Uninterpreted)
+					result.uses_uf = true;
+			}
 			switch (e.kind)
 			{
 				case SmtExprKind::ForallRange: result.uses_quant = true; break;
@@ -1183,6 +1552,12 @@ namespace Rhenium
 					result.uses_bv       = true;
 					result.legacy_int_bv = true;
 					break;
+				case SmtExprKind::BvPopcount:
+				case SmtExprKind::BvBswap:
+				case SmtExprKind::BvCtlz:
+				case SmtExprKind::BvCttz:
+					result.uses_bv = true;
+					break;
 				default:
 					if (e.kind >= SmtExprKind::BvConst && e.kind <= SmtExprKind::IntToBv)
 						result.uses_bv = true;
@@ -1190,7 +1565,7 @@ namespace Rhenium
 			}
 		}
 
-		// Check variable sorts for logic flags.
+		// Check variable sorts & UF sorts for logic flags.
 		for (const SmtVarDecl& decl: query.Vars())
 		{
 			if (decl.sort < query.Sorts().size())
@@ -1205,7 +1580,26 @@ namespace Rhenium
 			}
 		}
 		if (!query.UfDecls().empty())
+		{
 			result.uses_uf = true;
+			for (const SmtUfDecl& ufd: query.UfDecls())
+			{
+				auto check_sid = [&](SmtSortId sid)
+				{
+					if (sid < query.Sorts().size())
+					{
+						const SmtSortKind k = query.Sorts()[sid].kind;
+						if (k == SmtSortKind::BitVec)
+							result.uses_bv = true;
+						else if (k == SmtSortKind::Array)
+							result.uses_array = true;
+					}
+				};
+				check_sid(ufd.result_sort);
+				for (SmtSortId ps: ufd.param_sorts)
+					check_sid(ps);
+			}
+		}
 
 		const char* logic = "QF_LIA";
 		if (result.uses_quant && result.uses_bv)
@@ -1225,7 +1619,7 @@ namespace Rhenium
 		else if (result.uses_array || result.uses_uf)
 			logic = "QF_AUFLIA";
 
-		// O(N) DAG-based canonical hash (invariant to premise order, immune to DAG blowup!).
+		// O(N) DAG-based canonical hash (invariant to premise order, immune to DAG/sort blowup!).
 		std::vector<std::uint64_t> prem_hashes;
 		prem_hashes.reserve(query.Premises().size());
 		std::uint64_t total_tree_cost =
@@ -1250,7 +1644,7 @@ namespace Rhenium
 			if (decl.sort < query.Sorts().size()
 			    && query.Sorts()[decl.sort].kind != SmtSortKind::Int
 			    && query.Sorts()[decl.sort].kind != SmtSortKind::Bool)
-				hash_body << FormatSmtLibSort(query, decl.sort);
+				hash_body << FormatSmtLibSortCached(sort_info, decl.sort);
 			else
 				hash_body << (decl.is_bool ? "B" : (decl.is_signed ? "I" : "U")) << decl.bit_width;
 			hash_body << '\n';
@@ -1259,34 +1653,44 @@ namespace Rhenium
 		{
 			hash_body << "uf" << ufd.id << ":(";
 			for (SmtSortId ps: ufd.param_sorts)
-				hash_body << FormatSmtLibSort(query, ps) << ",";
-			hash_body << ")->" << FormatSmtLibSort(query, ufd.result_sort) << '\n';
+				hash_body << FormatSmtLibSortCached(sort_info, ps) << ",";
+			hash_body << ")->" << FormatSmtLibSortCached(sort_info, ufd.result_sort) << '\n';
 		}
 		for (std::uint64_t ph: prem_hashes)
 			hash_body << "P:" << ph << '\n';
 		hash_body << "G:" << (query.Goal() < n_exprs ? node_hash[query.Goal()] : 0u) << '\n';
 		result.hash = Fnv1a64(hash_body.str());
 
-		// Skip exponential SMT-LIB2 string expansion if the DAG has huge shared tree expansion;
-		// the binary RSMT wire backend never consumes `smtlib2` anyway.
-		if (total_tree_cost >= 200000ULL)
+		// Skip SMT-LIB2 string expansion when not requested, cyclic, or if DAG expansion exceeds cap.
+		if (!emit_smtlib2 || has_expr_cycle || sort_info.has_cycle || total_tree_cost >= 200000ULL)
 			return result;
 
-		// Render premises, sort & deduplicate for deterministic SMT-LIB2 export.
+		// Render premises iteratively with explicit op & byte bounds (fixes F01!).
+		constexpr std::size_t    kMaxRenderBytes = 4u * 1024u * 1024u;
+		std::size_t              ops_remaining   = 600000u;
+		std::size_t              total_rendered  = 0u;
 		std::vector<std::string> premise_strs;
 		premise_strs.reserve(query.Premises().size());
 		for (SmtExprId p: query.Premises())
 		{
-			std::ostringstream ps;
-			EmitSmtExpr(query, p, canon_idx, ps, result);
-			premise_strs.push_back(ps.str());
+			std::string ps;
+			if (!EmitSmtExprIter(
+					query, sort_info, p, canon_idx, ps, result, ops_remaining,
+					kMaxRenderBytes - total_rendered
+				))
+				return result;
+			total_rendered += ps.size();
+			premise_strs.push_back(std::move(ps));
 		}
 		std::sort(premise_strs.begin(), premise_strs.end());
 		premise_strs.erase(std::unique(premise_strs.begin(), premise_strs.end()), premise_strs.end());
 
-		std::ostringstream goal_ss;
-		EmitSmtExpr(query, query.Goal(), canon_idx, goal_ss, result);
-		const std::string goal_str = goal_ss.str();
+		std::string goal_str;
+		if (!EmitSmtExprIter(
+				query, sort_info, query.Goal(), canon_idx, goal_str, result, ops_remaining,
+				kMaxRenderBytes - total_rendered
+			))
+			return result;
 
 		std::ostringstream smt;
 		smt << "(set-option :produce-models true)\n";
@@ -1315,13 +1719,13 @@ namespace Rhenium
 			{
 				if (i > 0)
 					smt << " ";
-				smt << FormatSmtLibSort(query, ufd.param_sorts[i]);
+				smt << FormatSmtLibSortCached(sort_info, ufd.param_sorts[i]);
 			}
-			smt << ") " << FormatSmtLibSort(query, ufd.result_sort) << ")\n";
+			smt << ") " << FormatSmtLibSortCached(sort_info, ufd.result_sort) << ")\n";
 		}
 		for (std::size_t ci = 0; ci < order.size(); ++ci)
 		{
-			if (is_bound_var[order[ci]])
+			if (!has_free_occ[order[ci]])
 				continue;
 			const SmtVarDecl& decl = query.Vars()[order[ci]];
 			const SmtSortKind sk =
@@ -1329,7 +1733,7 @@ namespace Rhenium
 					? query.Sorts()[decl.sort].kind
 					: (decl.is_bool ? SmtSortKind::Bool : SmtSortKind::Int);
 			smt << "(declare-const v" << ci << " "
-			    << (decl.sort < query.Sorts().size() ? FormatSmtLibSort(query, decl.sort)
+			    << (decl.sort < query.Sorts().size() ? FormatSmtLibSortCached(sort_info, decl.sort)
 			                                         : (decl.is_bool ? "Bool" : "Int"))
 			    << ")\n";
 			if (sk == SmtSortKind::Int)

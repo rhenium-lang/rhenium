@@ -74,7 +74,7 @@ Only obligations that Tier 1 cannot discharge are lowered to Verification Condit
    - **`QF_BV` (1..128-bit)**: Word-level rewrites, known-bits propagation, hash-consed AIG + Tseitin lowering for exact arithmetic, division/remainder, shifts, overflow predicates, and bit manipulation.
    - **`QF_LIA` & Restricted `QF_NIA`**: Exact arbitrary-precision `BigInt`/`BigRat`, Dutertre–de Moura Dual Simplex with Bland anti-cycling, branch-and-bound with Farkas certificates, Euclidean/truncating division axioms, interval-McCormick envelopes, and bounded bitvector bridging.
    - **`QF_UF`, `QF_AUFBV`, `QF_AUFLIA` & `ForallRange`**: Structural CSE and $O(N)$ DAG memoization, Ackermannization, McCarthy `select`/`store` read-over-write lemmas, finite-domain extensionality, and bounded quantifier instantiation.
-4. Every `SAT` counterexample is independently evaluated against the original typed `SmtQuery` (`EvaluateSmtQueryModel`), and every `UNSAT` result is checked by `ProofKernel` (RUP or Farkas) before acceptance. External SMT-LIB2 solvers (`z3`, `cvc5`, `bitwuzla`) remain strictly optional dev/CI differential cross-checkers (`--smt-solver=z3`, etc.).
+4. Every `SAT` counterexample is independently evaluated against the original typed `SmtQuery` (`EvaluateSmtQueryModel`), and every `UNSAT` proof is independently checked against the original `SmtQuery` by `SmtProofChecker` inside `rhenium_proof_kernel` (verifying bit-blasting, Tseitin gates, LP base constraints, disjunctions, division/array/UF/quantifier axioms, and RUP/Farkas refutations) before acceptance. External SMT-LIB2 solvers (`z3`, `cvc5`, `bitwuzla`) remain strictly optional dev/CI differential cross-checkers (`--smt-solver=z3`, etc.).
 
 ## Complete Obligation Taxonomy
 

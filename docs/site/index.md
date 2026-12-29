@@ -144,7 +144,7 @@ Two production-grade codebases ship in `examples/` and pass full cross-architect
 
 | Workload | Implementation | Speed / Ratio | Verification Status |
 | --- | --- | ---: | --- |
-| Self-Hosted SMT Solver (`librhenium_smt`) | `smt/*.rhn` (12 modules, CDCL/BV/LIA/NIA/UF/Arrays) | 2.45× faster than Z3 (1,700 VCs) | 0/1,700 mismatches; Stage 1=2=4 bit-exact |
+| Self-Hosted SMT Solver (`librhenium_smt`) | `smt/*.rhn` (12 modules, CDCL/BV/LIA/NIA/UF/Arrays) | 2.34× faster than Z3 (1,700 VCs) | 0/1,700 mismatches; Stage 4 `--strict-kernel` 12/12; Stage 1=2=4 bit-exact |
 | PNG Decode (2048×2048 RGBA) | `examples/png/` vs. system `libpng 1.6.37` | 1.35× faster | 188/188 cross-arch parity, 0 `unsafe` |
 | PNG Encode L6 Adaptive (Path A) | `examples/png/` vs. system `libpng 1.6.37` | SHA-256 bit-exact | Proved + `--verify-translation` |
 | IEEE CRC-32 (`clmul_u64x2`) | `zlib.checksum` (PCLMUL / PMULL) | Hardware line-rate | Proved x86-64 & AArch64 |

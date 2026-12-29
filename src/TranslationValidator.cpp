@@ -707,7 +707,11 @@ namespace Rhenium
 			return false;
 		}
 
-		bool ParseDefineHeader(std::string_view line, IRFunction& fn)
+		bool ParseDefineHeader(
+			std::string_view line,
+			IRFunction&      fn,
+			std::uint32_t&   next_anon_reg_out
+		)
 		{
 			const std::size_t at_pos = line.find('@');
 			if (at_pos == std::string_view::npos)
@@ -860,10 +864,41 @@ namespace Rhenium
 							param.name = std::move(tok);
 					}
 					if (param.name.empty())
-						param.name = "%" + std::to_string(anon_idx++);
+					{
+						param.name = "%" + std::to_string(anon_idx);
+						if (anon_idx < std::numeric_limits<std::uint32_t>::max())
+							++anon_idx;
+					}
+					else if (param.name.size() > 1
+					         && std::isdigit(static_cast<unsigned char>(param.name[1])))
+					{
+						bool all_digits = true;
+						for (std::size_t ci = 1; ci < param.name.size(); ++ci)
+							if (!std::isdigit(static_cast<unsigned char>(param.name[ci])))
+							{
+								all_digits = false;
+								break;
+							}
+						if (all_digits)
+						{
+							errno = 0;
+							char*               endp = nullptr;
+							const unsigned long ul =
+								std::strtoul(param.name.c_str() + 1, &endp, 10);
+							if (errno == 0 && endp && *endp == '\0'
+							    && ul < static_cast<unsigned long>(
+									   std::numeric_limits<std::uint32_t>::max()))
+							{
+								const std::uint32_t n = static_cast<std::uint32_t>(ul);
+								if (n >= anon_idx)
+									anon_idx = n + 1u;
+							}
+						}
+					}
 					fn.params.push_back(std::move(param));
 				}
 			}
+			next_anon_reg_out = anon_idx;
 			return !fn.name.empty();
 		}
 
@@ -885,12 +920,31 @@ namespace Rhenium
 				{
 					inst.result = std::string(Trim(rhs.substr(0, eq)));
 					rhs         = Trim(rhs.substr(eq + 1));
-					// Sync anonymous register counter if numeric `%N`.
+					// Sync anonymous register counter if numeric `%N` (checked against wrap).
 					if (inst.result.size() >= 2 && std::isdigit(static_cast<unsigned char>(inst.result[1])))
 					{
-						std::uint32_t n = static_cast<std::uint32_t>(std::strtoul(inst.result.c_str() + 1, nullptr, 10));
-						if (n >= next_anon_reg)
-							next_anon_reg = n + 1;
+						bool all_digits = true;
+						for (std::size_t ci = 1; ci < inst.result.size(); ++ci)
+							if (!std::isdigit(static_cast<unsigned char>(inst.result[ci])))
+							{
+								all_digits = false;
+								break;
+							}
+						if (all_digits)
+						{
+							errno      = 0;
+							char* endp = nullptr;
+							const unsigned long ul =
+								std::strtoul(inst.result.c_str() + 1, &endp, 10);
+							if (errno == 0 && endp && *endp == '\0'
+							    && ul < static_cast<unsigned long>(
+									   std::numeric_limits<std::uint32_t>::max()))
+							{
+								const std::uint32_t n = static_cast<std::uint32_t>(ul);
+								if (n >= next_anon_reg)
+									next_anon_reg = n + 1u;
+							}
+						}
 					}
 				}
 			}
@@ -1493,14 +1547,13 @@ namespace Rhenium
 				if (line.size() < 7 || line.rfind("define", 0) != 0
 				    || !std::isspace(static_cast<unsigned char>(line[6])))
 					continue;
-				IRFunction fn;
-				if (!ParseDefineHeader(line, fn))
+				IRFunction    fn;
+				std::uint32_t next_anon_reg = 0;
+				if (!ParseDefineHeader(line, fn, next_anon_reg))
 				{
 					++mod.unparsed_defines;
 					continue;
 				}
-
-				std::uint32_t next_anon_reg = static_cast<std::uint32_t>(fn.params.size());
 				// Advance until `{` if it wasn't on the header line.
 				if (line.find('{') == std::string::npos)
 				{
@@ -1526,11 +1579,28 @@ namespace Rhenium
 						blk.name = cur.substr(0, cur.size() - 1);
 						if (!blk.name.empty() && std::isdigit(static_cast<unsigned char>(blk.name[0])))
 						{
-							const std::uint32_t n = static_cast<std::uint32_t>(
-								std::strtoul(blk.name.c_str(), nullptr, 10)
-							);
-							if (n >= next_anon_reg)
-								next_anon_reg = n + 1;
+							bool all_digits = true;
+							for (char c: blk.name)
+								if (!std::isdigit(static_cast<unsigned char>(c)))
+								{
+									all_digits = false;
+									break;
+								}
+							if (all_digits)
+							{
+								errno      = 0;
+								char* endp = nullptr;
+								const unsigned long ul =
+									std::strtoul(blk.name.c_str(), &endp, 10);
+								if (errno == 0 && endp && *endp == '\0'
+								    && ul < static_cast<unsigned long>(
+										   std::numeric_limits<std::uint32_t>::max()))
+								{
+									const std::uint32_t n = static_cast<std::uint32_t>(ul);
+									if (n >= next_anon_reg)
+										next_anon_reg = n + 1u;
+								}
+							}
 						}
 						fn.blocks.push_back(std::move(blk));
 						continue;
@@ -1549,7 +1619,11 @@ namespace Rhenium
 						}
 					}
 					if (fn.blocks.empty())
-						fn.blocks.push_back(IRBlock{"entry", {}});
+					{
+						fn.blocks.push_back(IRBlock{std::to_string(next_anon_reg), {}});
+						if (next_anon_reg < std::numeric_limits<std::uint32_t>::max())
+							++next_anon_reg;
+					}
 					IRInst inst = ParseInstruction(cur, mod.attr_groups, next_anon_reg);
 					if (inst.kind == IRInstKind::Call
 					    && inst.callee.rfind("@llvm.dbg.", 0) == 0)
@@ -5134,6 +5208,20 @@ namespace Rhenium
 			int status = 0;
 			(void)waitpid(pid, &status, 0);
 			cleanup();
+
+			// Under some execution environments (e.g., glibc posix_spawnp under QEMU user-mode
+			// emulation), a missing binary returns 0 from posix_spawnp and exits child with 127
+			// without writing anything to stdout/stderr. Treat that identically to spawn failure.
+			if (WIFEXITED(status) && WEXITSTATUS(status) == 127 && output.empty())
+			{
+				AddCodegenError(
+					res,
+					"failed to launch external `alive-tv` (`" + options.alive_tv_path + "`)",
+					"executable not found (exit 127); install Alive2 or use "
+					"`--translation-validator=builtin`"
+				);
+				return res;
+			}
 
 			auto has_exact_zero_count = [&](std::string_view label) -> bool
 			{

@@ -47,7 +47,7 @@ namespace Rhenium
 				   << "      --cfg NAME[=true|false], -D NAME[=true|false]\n"
 				   << "                            Set a compile-time `cfg(\"NAME\")` boolean flag\n"
 				   << "      --diagnostics=FORMAT  Select diagnostic output: text (default) or json\n"
-				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
+				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|rhenium|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
 				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
 				   << "      --no-abort-alloc      Require explicit `else` OOM handlers on runtime arrays\n"

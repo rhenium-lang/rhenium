@@ -405,7 +405,7 @@ modifies node_ok, node_is_bool, node_bval, node_ilo, node_ihi
             valid_arith = !ovf;
         } else if (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_MOD_TRUNC
                    || op == status.OP_INT_DIV_EUCLID || op == status.OP_INT_MOD_EUCLID) {
-            if (!bigint.bi_is_zero(b)) {
+            if (b.len > 0) {
                 bigint.BigInt q = bigint.bi_zero();
                 bigint.BigInt r = bigint.bi_zero();
                 bigint.bi_divmod_abs(a, b, q, r);
@@ -1031,11 +1031,16 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         if (aig_st.overflow) { return status.VERDICT_UNKNOWN; }
     }
 
+    u32[32] iv_div_nodes;
+    bv_solver.BvSpan[32] iv_div_uq;
+    bv_solver.BvSpan[32] iv_div_ur;
+    u32 iv_div_cnt = 0;
     for (u32 ni = 0; ni < qv.node_count; ni++)
     invariant ni <= qv.node_count
     invariant usize(bit_used) <= bit_pool.len
     invariant usize(aig_st.node_count) <= aig_nodes.len
     invariant usize(root_count) <= roots.len
+    invariant iv_div_cnt <= 32
     decreases qv.node_count - ni
     {
         const wire.NodeRec nr = wire.get_node(query, qv, ni);
@@ -1154,10 +1159,20 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
                     const bv_solver.BvSpan qsp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
                     const bv_solver.BvSpan rsp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
                     if (oom) { return status.VERDICT_UNKNOWN; }
+                    bool used_fresh = false;
+                    bv_solver.BvSpan raw_uq = qsp;
+                    bv_solver.BvSpan raw_ur = rsp;
                     if (use_signed) {
-                        bv_solver.bv_sdiv_srem_pair(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp);
+                        bv_solver.bv_sdiv_srem_pair(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp, used_fresh, raw_uq, raw_ur);
                     } else {
-                        bv_solver.bv_udiv_urem_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp);
+                        bv_solver.bv_udiv_urem_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, bit_used, oom, roots, root_count, a, b, qsp, rsp, used_fresh);
+                    }
+                    if (used_fresh) {
+                        if (iv_div_cnt >= 32) { return status.VERDICT_UNKNOWN; }
+                        iv_div_nodes[usize(iv_div_cnt)] = ni;
+                        iv_div_uq[usize(iv_div_cnt)] = raw_uq;
+                        iv_div_ur[usize(iv_div_cnt)] = raw_ur;
+                        iv_div_cnt += 1;
                     }
                     node_spans[usize(ni)] = (op == status.OP_INT_DIV_TRUNC) ? qsp : rsp;
                     if (oom || aig_st.overflow) { return status.VERDICT_UNKNOWN; }
@@ -1203,6 +1218,99 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         model_assign, reply, rw, qv.vc_hash, fuel
     );
     if (st.verdict == sat_cdcl.SAT_RESULT_UNSAT) {
+        if (!rw.overflow && rw.pos >= 88 && reply.len >= 72) {
+            reply[70] = u8(status.PROOF_FLAG_HAS_BINDING & 0xFF);
+            reply[71] = u8((status.PROOF_FLAG_HAS_BINDING >> 8) & 0xFF);
+            wire.write_u32_le(reply, rw, status.BIND_INT_VIA_BV);
+            wire.write_u32_le(reply, rw, w);
+            wire.write_u32_le(reply, rw, use_signed ? 1 : 0);
+            wire.write_u32_le(reply, rw, qv.var_count);
+            for (u32 vi = 0; vi < qv.var_count; vi++)
+            invariant vi <= qv.var_count
+            invariant rw.cap == reply.len
+            decreases qv.var_count - vi
+            {
+                const bv_solver.BvSpan sp = var_spans[usize(vi)];
+                const u32 vw = sp.width <= 128 ? sp.width : 128;
+                wire.write_u32_le(reply, rw, vw);
+                for (u32 b = 0; b < vw; b++)
+                invariant b <= vw
+                invariant rw.cap == reply.len
+                decreases vw - b
+                {
+                    const u32 alit = bv_solver.bv_bit(bit_pool, sp, b);
+                    const u32 nid = alit >> 1;
+                    u32 sv = bv_aig.AIG_EMPTY_SLOT;
+                    if (usize(nid) < node_sat_var.len) {
+                        sv = node_sat_var[usize(nid)];
+                    }
+                    wire.write_u32_le(reply, rw, sv);
+                }
+                // Also record the exact [lo, hi] interval asserted for this variable so the
+                // independent checker verifies `query => lo <= var <= hi` and matches the AIG roots.
+                u64 blo_lo = 0;
+                u64 blo_hi = 0;
+                u64 bhi_lo = 0;
+                u64 bhi_hi = 0;
+                if (usize(vi) < lp_vars.len) {
+                    const bool _ok_lo = bigint.bi_to_i128(lp_vars[usize(vi)].lo, blo_lo, blo_hi);
+                    const bool _ok_hi = bigint.bi_to_i128(lp_vars[usize(vi)].hi, bhi_lo, bhi_hi);
+                    if (!_ok_lo && !lp_vars[usize(vi)].lo.neg && lp_vars[usize(vi)].lo.len <= 4) {
+                        const bigint.BigInt v = lp_vars[usize(vi)].lo;
+                        blo_lo = (v.len > 0 ? u64(v.limbs[0]) : 0) | ((v.len > 1 ? u64(v.limbs[1]) : 0) << 32);
+                        blo_hi = (v.len > 2 ? u64(v.limbs[2]) : 0) | ((v.len > 3 ? u64(v.limbs[3]) : 0) << 32);
+                    }
+                    if (!_ok_hi && !lp_vars[usize(vi)].hi.neg && lp_vars[usize(vi)].hi.len <= 4) {
+                        const bigint.BigInt v = lp_vars[usize(vi)].hi;
+                        bhi_lo = (v.len > 0 ? u64(v.limbs[0]) : 0) | ((v.len > 1 ? u64(v.limbs[1]) : 0) << 32);
+                        bhi_hi = (v.len > 2 ? u64(v.limbs[2]) : 0) | ((v.len > 3 ? u64(v.limbs[3]) : 0) << 32);
+                    }
+                }
+                wire.write_u64_le(reply, rw, blo_lo);
+                wire.write_u64_le(reply, rw, blo_hi);
+                wire.write_u64_le(reply, rw, bhi_lo);
+                wire.write_u64_le(reply, rw, bhi_hi);
+            }
+            wire.write_u32_le(reply, rw, iv_div_cnt);
+            for (u32 di = 0; di < iv_div_cnt; di++)
+            invariant di <= iv_div_cnt
+            invariant rw.cap == reply.len
+            decreases iv_div_cnt - di
+            {
+                const bv_solver.BvSpan uqsp = iv_div_uq[usize(di)];
+                const bv_solver.BvSpan ursp = iv_div_ur[usize(di)];
+                const u32 dw = uqsp.width <= 128 ? uqsp.width : 128;
+                wire.write_u32_le(reply, rw, iv_div_nodes[usize(di)]);
+                wire.write_u32_le(reply, rw, use_signed ? 1 : 0);
+                wire.write_u32_le(reply, rw, dw);
+                for (u32 b = 0; b < dw; b++)
+                invariant b <= dw
+                invariant rw.cap == reply.len
+                decreases dw - b
+                {
+                    const u32 alit = bv_solver.bv_bit(bit_pool, uqsp, b);
+                    const u32 nid = alit >> 1;
+                    u32 sv = bv_aig.AIG_EMPTY_SLOT;
+                    if (usize(nid) < node_sat_var.len) {
+                        sv = node_sat_var[usize(nid)];
+                    }
+                    wire.write_u32_le(reply, rw, sv);
+                }
+                for (u32 b = 0; b < dw; b++)
+                invariant b <= dw
+                invariant rw.cap == reply.len
+                decreases dw - b
+                {
+                    const u32 alit = bv_solver.bv_bit(bit_pool, ursp, b);
+                    const u32 nid = alit >> 1;
+                    u32 sv = bv_aig.AIG_EMPTY_SLOT;
+                    if (usize(nid) < node_sat_var.len) {
+                        sv = node_sat_var[usize(nid)];
+                    }
+                    wire.write_u32_le(reply, rw, sv);
+                }
+            }
+        }
         if (rw.overflow || rw.pos > 0xFFFF_FFFF) {
             wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 262_144);
             return status.VERDICT_UNKNOWN;

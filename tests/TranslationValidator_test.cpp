@@ -1120,5 +1120,62 @@ define i8 @f() {
 			const std::string tgt = "define i8 @f() {\n  ret i8 0\n}\n";
 			EXPECT_TRUE(ValidateLLVMTranslation(src, tgt).ok);
 		}
+
+		// Unnamed entry block numbering (`%0` after named param, `%1` after unnamed param `%0`)
+		// must match phi predecessor labels instead of hardcoding `"entry"`.
+		{
+			const std::string named_param_src = R"ir(
+define i32 @unnamed_entry_named_param(i1 %c, i32 %x) {
+  br i1 %c, label %mid, label %join
+mid:
+  %y = add i32 %x, 1
+  br label %join
+join:
+  %r = phi i32 [ %x, %0 ], [ %y, %mid ]
+  ret i32 %r
+}
+)ir";
+			const std::string named_param_tgt = R"ir(
+define i32 @unnamed_entry_named_param(i1 %c, i32 %x) {
+  %y = add i32 %x, 1
+  %r = select i1 %c, i32 %y, i32 %x
+  ret i32 %r
+}
+)ir";
+			const std::string named_param_bad = R"ir(
+define i32 @unnamed_entry_named_param(i1 %c, i32 %x) {
+  %y = add i32 %x, 1
+  %r = select i1 %c, i32 %x, i32 %y
+  ret i32 %r
+}
+)ir";
+			const auto ok_res = ValidateLLVMTranslation(named_param_src, named_param_tgt, strict);
+			EXPECT_TRUE(ok_res.ok)
+				<< (ok_res.diagnostics.empty() ? "" : ok_res.diagnostics[0].detail);
+			EXPECT_FALSE(ValidateLLVMTranslation(named_param_src, named_param_bad, strict).ok);
+
+			const std::string unnamed_param_src = R"ir(
+define i32 @unnamed_entry_unnamed_param(i1, i32) {
+  br i1 %0, label %mid, label %join
+mid:
+  %3 = add i32 %1, 1
+  br label %join
+join:
+  %4 = phi i32 [ %1, %2 ], [ %3, %mid ]
+  ret i32 %4
+}
+)ir";
+			const std::string unnamed_param_tgt = R"ir(
+define i32 @unnamed_entry_unnamed_param(i1, i32) {
+  %3 = add i32 %1, 1
+  %4 = select i1 %0, i32 %3, i32 %1
+  ret i32 %4
+}
+)ir";
+			const auto ok_res2 =
+				ValidateLLVMTranslation(unnamed_param_src, unnamed_param_tgt, strict);
+			EXPECT_TRUE(ok_res2.ok)
+				<< (ok_res2.diagnostics.empty() ? "" : ok_res2.diagnostics[0].detail);
+		}
 	}
 }  // namespace

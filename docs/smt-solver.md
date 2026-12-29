@@ -8,7 +8,7 @@ Five invariants govern the solver architecture:
 
 1. **Non-circular Stage-0 verification**: All 12 modules under `smt/*.rhn` verify and compile under `rheniumc_stage0` with `--smt-solver=none --no-abort-alloc -O2` (Tier-1 SSA abstract interpretation only; Stage 0 links only `SmtBackendNone.cpp`, zero solver code, and ignores `RHENIUM_SMT_SOLVER`).
 2. **Zero `unsafe` & deterministic resource bounds**: Solver modules contain zero `unsafe` blocks, zero raw pointers, zero foreign calls, and zero aborting allocations. Every loop operates over bounded caller-owned arenas with explicit `rlimit` fuel accounting (`decreases fuel`).
-3. **Proof-carrying `UNSAT` witnesses**: Every `UNSAT` verdict carries a serialized `RSPF` v1 refutation witness (RUP clause derivation or Farkas LP/B&B/Disjunction tree) checked by the isolated `rhenium_proof_kernel` target.
+3. **Query-bound proof-carrying `UNSAT` witnesses**: Every `UNSAT` verdict carries a serialized `RSPF` v1 refutation witness (RUP clause derivation or Farkas LP/B&B/Disjunction tree, with UF/Array lowering origins when applicable) independently checked against the original typed `SmtQuery` by `SmtProofChecker` inside the isolated `rhenium_proof_kernel` target.
 4. **Independent `SAT` model checking**: Every `SAT` verdict is decoded from `RSMR` v1 and independently evaluated against the original typed `SmtQuery` by `EvaluateSmtQueryModel` (enforcing declared bit-widths, exact canonical array equality, checked `i128` arithmetic, and scoped bounded quantifiers).
 5. **Fail closed**: Resource exhaustion, workspace overflow, unsupported theories/semantics, incomplete quantifier instantiation, or any failed model/proof check returns `Unknown`.
 
@@ -35,7 +35,7 @@ STAGE 0 (exec platform — solver-free C++17 seed):
 
 STAGE 1 (target platform — compiled & proved by rheniumc_stage0):
   :rheniumc_stage0 [-O2 --smt-solver=none --no-abort-alloc]
-    -> smt/*.rhn  (12 modules: .o, .rhi, .rhcert v3 + rhenium_smt.h)
+    -> smt/*.rhn  (12 modules: .o, .rhi, .rhcert v4 + rhenium_smt.h)
     -> ar rcsD -> librhenium_smt.a (:librhenium_smt via cc_import)
 
 STAGE 2 (final zero-dependency compiler & fixed-point check):
@@ -44,31 +44,40 @@ STAGE 2 (final zero-dependency compiler & fixed-point check):
   :smt_fixed_point_test recompiles smt/*.rhn with :rheniumc [--smt-solver=none --no-abort-alloc -O2]
     -> asserts 26/26 byte-identical .o, .rhi, rhenium_smt.h, and librhenium_smt.a
 
-STAGE 4 (full self-verification & LLVM -O2 translation validation):
-  :rheniumc [-O2 --smt-solver=rhenium --no-abort-alloc --verify-translation]
-    -> recompiles all 12 smt/*.rhn modules using the self-hosted solver + native TV
+STAGE 4 (full strict-kernel self-verification & LLVM -O2 translation validation):
+  :rheniumc [-O2 --smt-solver=rhenium --no-abort-alloc --strict-kernel --verify-translation]
+    -> recompiles all 12 smt/*.rhn modules with strict module-bound ProofKernel checking + native TV
     -> :smt_stage4_self_verify_test asserts 26/26 byte-identical Stage-1 == Stage-4 artifacts
+    -> :smt_stage4_cert_default_test & :smt_stage4_cert_strict_test verify 12/12 Stage-4 .rhcert v4 files
 ```
 
 ---
 
 ## Measured Differential Parity & Verification Evidence
 
-Offline differential parity sweeps compare `librhenium_smt` (running in-process with `PATH=/usr/bin:/bin`) against Z3 5.5.0, Bitwuzla 0.11.1, and cvc5 1.5.0:
+Offline differential parity sweeps compare `librhenium_smt` (running in-process with `PATH=/usr/bin:/bin`, with every `UNSAT` proof checked against the original `SmtQuery` by `SmtProofChecker` and every `SAT` model evaluated by `EvaluateSmtQueryModel`) against Z3 5.5.0, Bitwuzla 0.11.1, and cvc5 1.5.0:
 
-| Suite | Queries | Rhenium (SAT / UNSAT / UNK) | Disagreements | UNSAT Certs Checked | Rhenium Median / Total | Z3 5.5.0 Median / Total |
+| Suite | Queries | Rhenium (SAT / UNSAT / UNK) | Disagreements | UNSAT Proofs Checked | Rhenium Median / Total | Z3 5.5.0 Median / Total |
 |---|---:|---|---:|---:|---:|---:|
-| `QF_BV` | 500 | 274 / 226 / 0 (100.0%) | **0** | 226 / 226 | 1,823 µs / 1,226 ms | 6,146 µs / 3,908 ms |
-| `QF_LIA` | 500 | 297 / 202 / 1 (99.8%) | **0** | 202 / 202 | 877 µs / 460 ms | 2,061 µs / 1,065 ms |
-| `QF_NIA` | 300 | 190 / 102 / 8 (97.3%) | **0** | 102 / 102 | 870 µs / 496 ms | 2,559 µs / 1,006 ms |
-| `QF_AUFBV` | 200 | 70 / 130 / 0 (100.0%) | **0** | 130 / 130 | 1,837 µs / 493 ms | 1,577 µs / 567 ms |
-| `QF_AUFLIA` + `ForallRange` | 200 | 45 / 155 / 0 (100.0%) | **0** | 155 / 155 | 841 µs / 169 ms | 2,083 µs / 432 ms |
-| **Total** | **1,700** | **876 / 815 / 9 (99.5%)** | **0** | **815 / 815** | **2.84 s** | **6.98 s (2.45× slower)** |
+| `QF_BV` | 500 | 274 / 226 / 0 (100.0%) | **0** | 226 / 226 | 1,825 µs / 1,382 ms | 4,748 µs / 3,874 ms |
+| `QF_LIA` | 500 | 297 / 202 / 1 (99.8%) | **0** | 202 / 202 | 852 µs / 444 ms | 2,249 µs / 1,166 ms |
+| `QF_NIA` | 300 | 190 / 101 / 9 (97.0%) | **0** | 101 / 101 | 819 µs / 524 ms | 2,700 µs / 1,100 ms |
+| `QF_AUFBV` | 200 | 70 / 130 / 0 (100.0%) | **0** | 130 / 130 | 2,205 µs / 578 ms | 1,721 µs / 689 ms |
+| `QF_AUFLIA` + `ForallRange` | 200 | 45 / 155 / 0 (100.0%) | **0** | 155 / 155 | 915 µs / 184 ms | 2,137 µs / 439 ms |
+| **Total** | **1,700** | **876 / 814 / 10 (99.4%)** | **0** | **814 / 814** | **3.11 s** | **7.27 s (2.34× slower)** |
 
-Additional verification gates passing cleanly:
-- **Zero-external-solver suite (`PATH=/usr/bin:/bin make check -j4`):** 531/531 tests passing (including 26/26 Stage-1 == Stage-2 and 26/26 Stage-1 == Stage-4 bit-exact fixed points).
-- **ASan / LSan / UBSan (`@mode/opt-asan`):** 108/108 tests passing across SMT, ProofKernel, TranslationValidator, Frontend, and Prover with zero findings.
-- **AArch64 cross-compile + QEMU (`@mode/opt-aarch64`):** `smt_bootstrap_test` 8/8 passing; `translation_validator_test` 10/11 passing under `qemu-aarch64-static` (1 failure in `MissingExternalAliveTvReportsCleanDiagnostic`, where `posix_spawnp` returns `0` and child exit `127` after `execve` `ENOENT` under QEMU rather than returning `ENOENT` directly as on native Linux).
+Undecided (`unknown`) counts (1 in `QF_LIA`, 9 in `QF_NIA`) are strictly fail-closed completeness limits rather than soundness disagreements (`0 / 1,700` disagreements).
+
+Additional verification gates passing cleanly on the final tree:
+- **Zero-external-solver suite (`PATH=/usr/bin:/bin make check -j4`):** **543/543** tests passing (`0` failures, `0` skips), including 26/26 Stage-1 == Stage-2 and 26/26 Stage-1 == Stage-4 bit-exact fixed points plus 12/12 Stage-4 default and `--strict` certificate tests.
+- **Standalone 36-certificate check (`rhenium-verify-cert`):**
+  - Stage 1 (`--smt-solver=none`): **12/12** default, **0/12** `--strict` (`10,165` obligations: `4,554` elementary, `5,611` `DomainStep` rejected under `--strict`).
+  - Stage 2 (`--smt-solver=none`): **12/12** default, **0/12** `--strict` (`10,165` obligations: `4,554` elementary, `5,611` `DomainStep` rejected under `--strict`).
+  - Stage 4 (`--smt-solver=rhenium --strict-kernel --verify-translation`): **12/12** default, **12/12** `--strict` (`10,165/10,165` elementary: `4,554` interval + `5,611` Farkas, `0` `DomainStep`).
+- **Bit-exact `.rhcert` determinism:** Verified 3/3 bit-identical across fresh invocations of `@mode/opt` `rheniumc` on `smt.sat_cdcl` (`796,243` bytes, `.rhcert`/`.o`/`.rhi` SHA-256 identical) and across thread counts (`-j1 == -j4` in `ProofKernel_test`).
+- **Real-world corpus (`-O2 --no-abort-alloc --verify-translation`, `PATH=/usr/bin:/bin`):** `rhenium-doc` (all 6 modules + C11 binary), `chacha20_poly1305.rhn`, and all 5 PNG/Zlib modules (`zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `png.filters`, `png.codec`) build and verify cleanly.
+- **ASan / LSan / UBSan (`@mode/opt-asan`):** **118/118** tests passing across `smt_bootstrap_test`, `smt_solver_test`, `proof_kernel_test`, `proof_cache_test`, `translation_validator_test`, `frontend_test`, and `verification_prover_test` with zero findings.
+- **AArch64 cross-compile + QEMU (`@mode/opt-aarch64`):** `smt_bootstrap_test` **14/14** passing and `translation_validator_test` **11/11** passing under `qemu-aarch64-static` with zero skips (using native AArch64 LLVM headers).
 
 ---
 
@@ -94,15 +103,17 @@ export c u32 rhn_smt_solve(
 
 ## Trusted Computing Base & Known Boundaries
 
-An explicit, honest accounting of what is checked independently versus what currently remains inside the TCB:
+An explicit accounting of what is independently verified outside the solver and prover versus what remains inside the TCB:
 
-- **Independently checked outside the solver:**
-  - `SAT` counterexamples are validated directly against the original typed `SmtQuery` by `EvaluateSmtQueryModel` (canonical sorts/widths, exact array equality, checked `i128` shifts/ops, bounded quantifier budgets).
-  - `ProofKernel` checks exact RUP unit-propagation chains, exact `__int128` rational Farkas LP/B&B/Disjunction refutations, `.rhcert` v3 unique `(fn, inst, kind, clause_index)` coverage, full `VerificationIR` hashing (including `fn.values` types/definitions), rejection of trivial initial-empty-clause RUP spoofs, and rejection of unconditionally reachable entry-block `assert false`.
-- **Currently still inside the TCB (open hardening targets):**
-  - `ProofKernel` verifies RUP/Farkas arithmetic consistency and `vc_hash` binding, **not** an independent reconstruction of initial CNF clauses, bit-blasting, AIG/Tseitin encoding, McCarthy array lowering, or LP base constraints from the original `SmtQuery`. Correctness of the solver's lowering is currently backed by Stage-0 verification of `smt/*.rhn` and 1,700-query differential testing against Z3/Bitwuzla/cvc5.
-  - `Interval` and `ConstantEval` obligation witnesses check arithmetic over witness-supplied operand bounds rather than independently deriving operand provenance from IR instructions.
-  - Stage 4 compiles all 12 `smt/*.rhn` modules with `--smt-solver=rhenium --no-abort-alloc -O2 --verify-translation` (12/12 pass default `rhenium-verify-cert` v3 across 9,939 obligations), **not** `--strict-kernel` or `--require-exact-formal-tv`. Under standalone `rhenium-verify-cert --strict`, 0/12 Stage-4 modules pass today because 5,308 / 9,939 obligations (53.4%) emit `DomainStep` witnesses rather than elementary witnesses (4,631 elementary, including 3 Farkas witnesses in `smt.sat_cdcl`).
+- **Independently checked outside the solver & prover (`rhenium_proof_kernel`):**
+  - **Query-bound SMT proof checking (`SmtProofChecker`)**: Independently validates typed wire DAG sorts/widths, reconstructs bit-blasting, Tseitin gates, LP base constraints, disjunctions, division/remainder axioms, McCarthy array read-over-write lemmas, finite-domain extensionality, `ForallRange` unrollings, and acyclic UF/Array origins directly against the original `SmtQuery`, then replays RUP unit propagation or exact `__int128` Farkas refutations.
+  - **Independent `SAT` model checking**: `EvaluateSmtQueryModel` evaluates every accepted `SAT` model directly against the original typed `SmtQuery` (canonical sorts/widths, exact array equality, checked `i128` arithmetic, scoped bounded quantifiers).
+  - **Module-bound IR provenance checking (`ProofKernel`)**: During compilation (`--strict-kernel`), `ProofKernel` independently replays a verified abstract interpreter over `VerificationIR`, validates every `Interval`, `FarkasTree`, `RupProof`, `FloatOutwardInterval`, `EnumExhaustive`, and `ConstantEval` obligation against IR-derived operand bounds, path assumptions, SSA-versioned mutable places, and unique `(fn, inst, kind, clause_index)` coverage, and rejects non-elementary `DomainStep` witnesses.
+  - **Standalone certificate checking (`rhenium-verify-cert`)**: Replays serialized `.rhcert` v4 witness arithmetic, unique coverage, `ir_hash` binding, and strict rejection of `DomainStep`/`ConstantEval`/0-obligation certificates without access to the `VerificationIR`. Full IR-to-witness provenance requires module-bound verification (`--strict-kernel`); standalone `rhenium-verify-cert` attests witness integrity and replay rather than re-deriving IR semantics.
+- **Remaining TCB boundaries:**
+  - Frontend parsing, type/alias/`secret` checking, `VerificationIR` lowering, `ProofKernel` / `SmtProofChecker` themselves, and LLVM machine code generation (after `-O2` translation validation) remain inside the TCB.
+  - Stage 4 compiles all 12 `smt/*.rhn` modules with `--smt-solver=rhenium --no-abort-alloc --strict-kernel --verify-translation` (passing module-bound strict verification and 12/12 standalone `--strict` replay across all `10,165` obligations, with zero `DomainStep`). Loop-bearing LLVM functions in `--verify-translation` fall back to bounded differential + structural/ABI checking unless `--require-formal-tv` is passed.
+  - Independent static re-audit closure confirmed **0 open P0** and **0 open P1** defects across the SMT backend, `SmtProofChecker`, `SmtWire`, `ProofKernel`, `VerificationProver`, and `TranslationValidator`.
 
 ---
 

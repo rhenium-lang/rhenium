@@ -257,6 +257,8 @@ namespace Rhenium
 		std::vector<SmtCounterexampleEntry>    model;
 		std::optional<KernelFarkasCertificate> proof;
 		std::optional<KernelRupCertificate>    rup_proof;
+		// Exact RSMR v1 reply bytes verified against the query (used by ProofCache v4 replay).
+		std::vector<std::uint8_t>              verified_reply_wire;
 		bool                                   proof_verified = false;
 		std::string                            solver_version;
 		std::uint64_t                          rlimit_used = 0;

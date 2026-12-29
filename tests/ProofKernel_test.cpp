@@ -927,4 +927,1404 @@ void caller() { callee(5); }
 			EXPECT_FALSE(VerifyStandaloneCertificate(ProofCertificate{}, strict).ok);
 		}
 	}
+
+	TEST(RheniumProofKernel, Milestone2RejectsForgedWitnessesAgainstIrProvenanceAndDropsLintCerts)
+	{
+		auto build_ir = [](const std::string& src) -> VerificationModule
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			EXPECT_FALSE(HasErrors(built.diagnostics));
+			return std::move(built.module);
+		};
+
+		KernelVerifyOptions strict;
+		strict.strict_kernel     = true;
+		strict.check_ir_coverage = true;
+
+		// 1. Audit #5: `void bad(u32 x) { if (x > 0) { assert false; } }` MUST reject BOTH
+		// forged `FarkasTree` (`0 <= -1` AND fabricated `x <= 0`) AND forged `RupProof`
+		// (`{}` AND nontrivial 3-clause UNSAT CNF)!
+		{
+			const VerificationModule mod =
+				build_ir("void bad(u32 x) { if (x > 0) { assert false; } }\n");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+					break;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			// 1a. Forged Farkas with fabricated `x <= 0` contradicting IR `x >= 1`.
+			ProofCertificate fk_fake;
+			fk_fake.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id            = fn.id;
+			ob.block_id               = assert_bid;
+			ob.instruction_id         = assert_iid;
+			ob.kind                   = VerificationObligationKind::Assert;
+			ob.witness.kind           = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings    = {{0u, KernelIrVarKind::Place, 0u}};
+			ob.witness.farkas.vc_hash = 77;
+			ob.witness.farkas.base_constraints.push_back(KernelLinearConstraint{{{0u, 1}}, 0});
+			ob.witness.farkas.base_constraints.push_back(KernelLinearConstraint{{{0u, -1}}, -1});
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			ob.witness.farkas.nodes = {leaf};
+			fk_fake.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, fk_fake, strict).ok);
+
+			// 1b. Forged Farkas using unbound aux var `v99` to synthesize `v99 <= 0 && -v99 <= -1`.
+			ob.witness.farkas.base_constraints[0] = KernelLinearConstraint{{{99u, 1}}, 0};
+			ob.witness.farkas.base_constraints[1] = KernelLinearConstraint{{{99u, -1}}, -1};
+			fk_fake.obligations[0]                = ob;
+			EXPECT_FALSE(VerifyProofCertificate(mod, fk_fake, strict).ok);
+
+			// 1c. Forged RUP with nontrivial 3-clause UNSAT CNF `(v0) && (!v0 || v1) && (!v1)`.
+			ProofCertificate rup_fake;
+			rup_fake.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate rob;
+			rob.function_id             = fn.id;
+			rob.block_id                = assert_bid;
+			rob.instruction_id          = assert_iid;
+			rob.kind                    = VerificationObligationKind::Assert;
+			rob.witness.kind            = ProofWitnessKind::RupProof;
+			rob.witness.has_ir_bindings = true;
+			rob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, 0u}};
+			rob.witness.rup.num_vars    = 2;
+			rob.witness.rup.vc_hash     = 88;
+			rob.witness.rup.initial_clauses = {
+				{1u, {2u}},       // +v0
+				{2u, {3u, 4u}},   // -v0 | +v1
+				{3u, {5u}},       // -v1
+			};
+			rob.witness.rup.steps = {
+				{false, 4u, {}, {1u, 2u, 3u}},  // empty clause derived by RUP!
+			};
+			rup_fake.obligations.push_back(rob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, rup_fake, strict).ok);
+		}
+
+		// 2. Audit #5: `10 / x` with forged `IntervalArithmetic [1, 1]` MUST be rejected!
+		{
+			const VerificationModule mod = build_ir("u32 bad_div(u32 x) { return 10 / x; }\n");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId div_iid;
+			BlockId       div_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Divide)
+				{
+					div_iid = InstructionId{i};
+					div_bid = fn.instructions[i].block;
+					break;
+				}
+			ASSERT_TRUE(div_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id    = fn.id;
+			ob.block_id       = div_bid;
+			ob.instruction_id = div_iid;
+			ob.kind           = VerificationObligationKind::DivisorNonzero;
+			ob.witness.kind   = ProofWitnessKind::IntervalArithmetic;
+			ob.witness.lhs    = KernelInterval{1, 1};
+			cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok);
+		}
+
+		// 3. Audit #5: `a[idx]` on `u8[2]` with forged `IntervalArithmetic [0, 0], [2, 2]` rejected!
+		{
+			const VerificationModule mod = build_ir(
+				"u8 bad_idx(usize idx) { const u8[2] a = { 1, 2 }; return a[idx]; }\n");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId idx_iid;
+			BlockId       idx_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Index)
+				{
+					idx_iid = InstructionId{i};
+					idx_bid = fn.instructions[i].block;
+					break;
+				}
+			ASSERT_TRUE(idx_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id     = fn.id;
+			ob.block_id        = idx_bid;
+			ob.instruction_id  = idx_iid;
+			ob.kind            = VerificationObligationKind::IndexInBounds;
+			ob.witness.kind    = ProofWitnessKind::IntervalArithmetic;
+			ob.witness.lhs     = KernelInterval{0, 0};
+			ob.witness.has_rhs = true;
+			ob.witness.rhs     = KernelInterval{2, 2};
+			cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok);
+		}
+
+		// 4. Audit #5: Unconstrained `float64 f` -> `u32(trunc(f))` with forged `FloatInterval`!
+		{
+			const VerificationModule mod =
+				build_ir("u32 bad_f(float64 f) { return u32(trunc(f)); }\n");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId f_iid;
+			BlockId       f_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::FloatToInt)
+				{
+					f_iid = InstructionId{i};
+					f_bid = fn.instructions[i].block;
+					break;
+				}
+			ASSERT_TRUE(f_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id              = fn.id;
+			ob.block_id                 = f_bid;
+			ob.instruction_id           = f_iid;
+			ob.kind                     = VerificationObligationKind::FloatToIntFits;
+			ob.witness.kind             = ProofWitnessKind::FloatInterval;
+			ob.witness.float_is_finite  = true;
+			ob.witness.float_lo         = 0.0;
+			ob.witness.float_hi         = 0.0;
+			ob.witness.target_bit_width = 32;
+			ob.witness.target_is_signed = false;
+			cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok);
+		}
+
+		// 5. Audit #5: `callee(20)` requiring `x > 0 && x < 10` with forged `ConstantEval` rejected!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void callee(u32 x)
+requires x > 0
+requires x < 10
+{}
+void bad_call() { callee(20); }
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId call_iid;
+			BlockId       call_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Call)
+				{
+					call_iid = InstructionId{i};
+					call_bid = fn.instructions[i].block;
+					break;
+				}
+			ASSERT_TRUE(call_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			for (std::uint32_t ci = 0; ci < 2u; ++ci)
+			{
+				ObligationCertificate ob;
+				ob.function_id       = fn.id;
+				ob.block_id          = call_bid;
+				ob.instruction_id    = call_iid;
+				ob.clause_index      = ci;
+				ob.kind              = VerificationObligationKind::RequiresClause;
+				ob.witness.kind      = ProofWitnessKind::ConstantEval;
+				ob.witness.constant_holds = true;
+				cert.obligations.push_back(ob);
+			}
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok);
+		}
+
+		// 6. Audit #6: `NonredundantRequires` is a lint, NOT a proof certificate obligation,
+		// and standalone certificates containing `NonredundantRequires` MUST be rejected!
+		{
+			const VerificationModule mod = build_ir("u32 f(u32 x) requires x < 10 { return x; }\n");
+			const VerificationProofResult pr = ProveVerificationIR(mod);
+			ASSERT_TRUE(pr.complete);
+			for (const ObligationCertificate& ob: pr.certificate.obligations)
+				EXPECT_NE(ob.kind, VerificationObligationKind::NonredundantRequires);
+
+			ProofCertificate forged;
+			ObligationCertificate lob;
+			lob.kind              = VerificationObligationKind::NonredundantRequires;
+			lob.witness.kind      = ProofWitnessKind::ConstantEval;
+			lob.witness.constant_holds = true;
+			forged.obligations.push_back(lob);
+			EXPECT_FALSE(VerifyStandaloneCertificate(forged, strict).ok);
+		}
+	}
+
+	TEST(RheniumProofKernel, Stage4StrictKernelPatternsVerifyCleanly)
+	{
+		auto check_strict = [](const std::string& src, const char* label)
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics)) << label;
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << label;
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			ASSERT_FALSE(HasErrors(built.diagnostics)) << label;
+			ProofOptions popts;
+			popts.strict_kernel = true;
+			const VerificationProofResult pr = ProveVerificationIR(built.module, popts);
+			if (!pr.complete || !pr.kernel_result.ok)
+			{
+				std::string msg = std::string(label) + " failed:\n";
+				for (const auto& d: pr.diagnostics)
+					msg += "  diag: " + d.message + " | " + d.detail + "\n";
+				for (const auto& d: pr.kernel_result.diagnostics)
+					msg += "  kdiag: " + d.message + " | " + d.detail + "\n";
+				msg += DumpVerificationIR(built.module);
+				ADD_FAILURE() << msg;
+			}
+		};
+
+		check_strict(R"rhn(
+struct ReplyWriter { usize pos; usize cap; bool overflow; }
+void write_u8(u8[] dst, out ReplyWriter w, u8 v)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.pos < w.cap) {
+        dst[w.pos] = v;
+        w.pos += 1;
+    } else {
+        w.overflow = true;
+    }
+}
+)rhn", "write_u8");
+
+		check_strict(R"rhn(
+bool validate_vars(const u8[] query, u32 vars_off, u32 var_count)
+requires query.len >= 64
+requires query.len <= 16_777_216
+requires vars_off <= 16_777_216
+requires var_count <= 262_144
+{
+    for (u32 vi = 0; vi < var_count; vi++)
+    invariant vi <= var_count
+    decreases var_count - vi
+    {
+        const usize voff = usize(vars_off) + usize(vi) * 16;
+        if (voff + 16 > query.len) {
+            return false;
+        }
+    }
+    return true;
+}
+)rhn", "validate_vars");
+
+		check_strict(R"rhn(
+bool emit_cnf_cl1(u32[] cl_off, u32[] cl_len, u32[] cnf_lits, out u32 n_cl, out u32 n_lits, u32 a)
+requires cl_off.len == cl_len.len
+requires cl_off.len <= 1_048_576
+requires cnf_lits.len <= 4_194_304
+requires usize(n_cl) <= cl_off.len
+requires usize(n_lits) <= cnf_lits.len
+ensures usize(n_cl) <= cl_off.len
+ensures usize(n_lits) <= cnf_lits.len
+modifies cl_off, cl_len, cnf_lits, n_cl, n_lits
+{
+    if (usize(n_cl) >= cl_off.len || usize(n_lits) + 1 > cnf_lits.len) {
+        return false;
+    }
+    cl_off[usize(n_cl)] = n_lits;
+    cl_len[usize(n_cl)] = 1;
+    cnf_lits[usize(n_lits)] = a;
+    n_cl += 1;
+    n_lits += 1;
+    return true;
+}
+)rhn", "emit_cnf_cl1");
+
+		check_strict(R"rhn(
+struct Big {
+    u32[16] limbs;
+}
+
+i32 bi_cmp_abs(const Big a, const Big b, u32 al_in)
+{
+    u32 al = al_in;
+    if (al > 16) { al = 16; }
+    u32 i = al;
+    while (i > 0)
+    invariant i <= al
+    invariant al <= 16
+    decreases i
+    {
+        i -= 1;
+        const u32 av = a.limbs[usize(i)];
+        const u32 bv = b.limbs[usize(i)];
+        if (av != bv) {
+            if (av < bv) { return -1; }
+            return 1;
+        }
+    }
+    return 0;
+}
+)rhn", "bi_cmp_abs");
+
+		check_strict(R"rhn(
+void lp_restore(u32 undo_used, u32 cp_undo, const u32[] undo_log)
+{
+    u32 u = undo_used;
+    if (usize(u) > undo_log.len) {
+        u = u32(undo_log.len);
+    }
+    while (u > cp_undo)
+    invariant usize(u) <= undo_log.len
+    decreases u
+    {
+        u -= 1;
+        const u32 vid = undo_log[usize(u)];
+        _ = vid;
+    }
+}
+)rhn", "lp_restore");
+
+		check_strict(R"rhn(
+void pop_step(out u32 hs)
+requires hs > 0
+ensures hs == old(hs) - 1
+modifies hs
+{
+    hs -= 1;
+}
+
+void pick_loop(out u32 hs)
+modifies hs
+{
+    while (hs > 0)
+    decreases hs
+    {
+        pop_step(hs);
+    }
+}
+)rhn", "pick_loop");
+
+		check_strict(R"rhn(
+void sift_up_like(u32[] heap, u32 start_idx)
+requires heap.len <= 262_144
+modifies heap
+{
+    if (usize(start_idx) >= heap.len) {
+        return;
+    }
+    u32 idx = start_idx;
+    u32 sfuel = 32;
+    while (idx > 0 && sfuel > 0)
+    invariant usize(idx) < heap.len
+    decreases sfuel
+    {
+        sfuel -= 1;
+        const u32 parent = (idx - 1) / 2;
+        if (parent >= idx) {
+            break;
+        }
+        heap[usize(idx)] = heap[usize(parent)];
+        idx = parent;
+    }
+}
+)rhn", "sift_up_like");
+
+		check_strict(R"rhn(
+void nested_ternary_decreases(u32 a_width)
+{
+    const u32 w = a_width <= 128 ? a_width : 128;
+    const u32 cnt_w = w < 8 ? w : 8;
+    for (u32 i = 0; i < w; i++)
+    invariant i <= w
+    decreases w - i
+    {
+        for (u32 j = 0; j < cnt_w; j++)
+        invariant j <= cnt_w
+        decreases cnt_w - j
+        {
+        }
+    }
+}
+)rhn", "nested_ternary_decreases");
+
+		check_strict(R"rhn(
+bool rec_hints(const u32[] hints, u32 hcnt)
+requires usize(hcnt) <= hints.len
+{
+    return hcnt == 0;
+}
+
+void merge_at_most_len(const u32[] hints_rev, u32 hcnt)
+requires hints_rev.len <= 1024
+{
+    u32 emit_hcnt = 0;
+    if (usize(hcnt) < hints_rev.len) {
+        emit_hcnt = hcnt;
+    }
+    _ = rec_hints(hints_rev, emit_hcnt);
+}
+)rhn", "merge_at_most_len");
+
+		check_strict(R"rhn(
+void multihop_len_eq(u32 var_cnt, u64[] lv_lo, u64[] lv_hi)
+requires usize(var_cnt) <= lv_lo.len
+requires lv_lo.len == lv_hi.len
+modifies lv_lo, lv_hi
+{
+    for (u32 i = 0; i < var_cnt; i++)
+    invariant i <= var_cnt
+    decreases var_cnt - i
+    {
+        lv_lo[usize(i)] = 0;
+        lv_hi[usize(i)] = 0;
+    }
+}
+)rhn", "multihop_len_eq");
+	}
+
+	TEST(RheniumProofKernel, AuditPhase2ProofKernelSoundnessRegressions)
+	{
+		auto build_ir = [](const std::string& src) -> VerificationModule
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			EXPECT_FALSE(HasErrors(built.diagnostics));
+			return std::move(built.module);
+		};
+
+		KernelVerifyOptions strict;
+		strict.strict_kernel     = true;
+		strict.check_ir_coverage = true;
+
+		// K1. Audit P0: `fn_has_aux_op` exemption closed — presence of `Divide` in function MUST
+		//     NOT authorize forged unbound aux constraints `v99 <= 0 && -v99 <= -1`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_aux(u32 a, u32 b, u32 c, u32 d)
+{
+    const u32 q = a / 2;
+    assert q + b + c + d == 999;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			InstructionId div_iid;
+			BlockId       div_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+				if (fn.instructions[i].operation == VerificationOperation::Divide)
+				{
+					div_iid = InstructionId{i};
+					div_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_TRUE(div_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			// Valid divisor_nonzero witness for `a / 2`
+			ObligationCertificate dob;
+			dob.function_id    = fn.id;
+			dob.block_id       = div_bid;
+			dob.instruction_id = div_iid;
+			dob.kind           = VerificationObligationKind::DivisorNonzero;
+			dob.witness.kind   = ProofWitnessKind::IntervalArithmetic;
+			dob.witness.lhs    = KernelInterval{2, 2};
+			cert.obligations.push_back(dob);
+
+			// Forged Farkas witness using unbound aux var `v99`: `v99 <= 0 && -v99 <= -1`!
+			ObligationCertificate aob;
+			aob.function_id             = fn.id;
+			aob.block_id                = assert_bid;
+			aob.instruction_id          = assert_iid;
+			aob.kind                    = VerificationObligationKind::Assert;
+			aob.witness.kind            = ProofWitnessKind::FarkasTree;
+			aob.witness.has_ir_bindings = true;
+			aob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, 0u}};
+			aob.witness.farkas.vc_hash  = 123;
+			aob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{99u, 1}}, 0},
+				KernelLinearConstraint{{{99u, -1}}, -1},
+			};
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			aob.witness.farkas.nodes = {leaf};
+			cert.obligations.push_back(aob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "unbound aux contradiction must be rejected even when function contains Divide";
+		}
+
+		// K2. Audit P0: incompatible `aux_to_bound_var` bindings (`v99 == a` and `v99 == b`) MUST
+		//     NOT prove `a == b`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_eq(u32 a, u32 b, u32 c, u32 d)
+{
+    assert a + c == b + d;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, 0u},
+                {1u, KernelIrVarKind::Place, 1u},
+            };
+			ob.witness.farkas.vc_hash = 456;
+			// Incompatible equalities: `v99 == v0` and `v99 == v1` plus `v0 <= 0` / `-v1 <= -1`!
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{99u, 1}, {0u, -1}}, 0},
+				KernelLinearConstraint{{{99u, -1}, {0u, 1}}, 0},
+				KernelLinearConstraint{{{99u, 1}, {1u, -1}}, 0},
+				KernelLinearConstraint{{{99u, -1}, {1u, 1}}, 0},
+				KernelLinearConstraint{{{99u, 1}}, 0},
+				KernelLinearConstraint{{{99u, -1}}, -1},
+			};
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{4u, 1}, {5u, 1}};
+			ob.witness.farkas.nodes = {leaf};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "incompatible aux equality bindings must be rejected";
+		}
+
+		// K3. Audit P0: `has_unmodeled_assumption` MUST NOT authorize arbitrary Farkas premises!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_unmodeled(u32 a, u32 b, u32 c, u32 d)
+{
+    if ((a & b) != 0) {
+        assert a + b + c + d == 999;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, 0u}};
+			ob.witness.farkas.vc_hash  = 789;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}}, 0},
+				KernelLinearConstraint{{{0u, -1}}, -1},
+			};
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			ob.witness.farkas.nodes = {leaf};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "unmodeled assumption must not bypass Farkas premise entailment";
+		}
+
+		// K4. Audit P0: unbound RUP `{x}, {!x}` MUST be rejected even with >3 variables!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_rup_4vars(u32 a, u32 b, u32 c, u32 d)
+{
+    if (a > 0) {
+        assert a + b + c + d == 999;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::RupProof;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, 0u}};
+			ob.witness.rup.num_vars    = 2;
+			ob.witness.rup.vc_hash     = 321;
+			ob.witness.rup.initial_clauses = {
+				{1u, {2u}},
+				{2u, {3u}},
+			};
+			ob.witness.rup.steps = {{false, 3u, {}, {1u, 2u}}};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "unbound RUP `{x}, {!x}` must be rejected";
+		}
+
+		// K5. Audit P0: primitive `u64[n]` allocation witness claiming `element_size = 0` MUST be
+		//     rejected by independently computed `KernelAutomaticElementSize == 8`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_alloc(usize n)
+{
+    u64[n] buf else { return; };
+    _ = buf.len;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId alloc_iid;
+			BlockId       alloc_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::AllocateAutomatic)
+				{
+					alloc_iid = InstructionId{i};
+					alloc_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(alloc_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id          = fn.id;
+			ob.block_id             = alloc_bid;
+			ob.instruction_id       = alloc_iid;
+			ob.kind                 = VerificationObligationKind::AutomaticAllocationFits;
+			ob.witness.kind         = ProofWitnessKind::IntervalArithmetic;
+			ob.witness.lhs          = KernelInterval{0, std::numeric_limits<std::uint64_t>::max()};
+			ob.witness.element_size = 0;  // Forged zero-byte element size for u64!
+			cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "zero element_size spoof on u64[n] must be rejected";
+		}
+
+		// K6. Audit P1: Standalone `--strict` rejects `ConstantEval` (no IR module to check it!).
+		{
+			ProofCertificate cert;
+			ObligationCertificate ob;
+			ob.kind                   = VerificationObligationKind::RequiresClause;
+			ob.witness.kind           = ProofWitnessKind::ConstantEval;
+			ob.witness.constant_holds = true;
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions def_opts;
+			def_opts.strict_kernel = false;
+			EXPECT_TRUE(VerifyStandaloneCertificate(cert, def_opts).ok);
+			EXPECT_FALSE(VerifyStandaloneCertificate(cert, strict).ok);
+		}
+
+		// K7. Audit P2: `VerifyRupCertificate` normalizes duplicate literals `{x, x}` cleanly!
+		{
+			KernelRupCertificate rc;
+			rc.num_vars        = 2;
+			rc.vc_hash         = 55;
+			rc.initial_clauses = {
+				{1u, {2u, 2u}},  // duplicate literal -> logically unit `{+v1}`!
+				{2u, {3u, 3u}},  // duplicate literal -> logically unit `{-v1}`!
+			};
+			rc.steps = {{false, 3u, {}, {1u, 2u}}};
+			std::string err;
+			EXPECT_TRUE(VerifyRupCertificate(rc, err)) << err;
+		}
+
+		// K8. Audit Stage-4 P1: Module-bound `.rhcert` replay + negative dropped-obligation &
+		//     unrelated-premise checks!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+i32 farkas_bound(i32 a, i32 b, i32 c, i32 d, i32 e)
+requires a >= -1000 && a <= 1000
+requires b >= -1000 && b <= 1000
+requires c >= -1000 && c <= 1000
+requires d >= -1000 && d <= 1000
+requires e >= -1000 && e <= 1000
+{
+    if (a + b <= 100) {
+        if (c - b <= 100) {
+            if (d - c <= 100) {
+                if (e - d <= 100) {
+                    if (a - e <= 100) {
+                        assert a <= 250;
+                    }
+                }
+            }
+        }
+    }
+    return a;
+}
+)rhn");
+			ProofOptions popts;
+			popts.strict_kernel = true;
+			const VerificationProofResult pr = ProveVerificationIR(mod, popts);
+			ASSERT_TRUE(pr.complete);
+			ASSERT_TRUE(pr.kernel_result.ok);
+			ASSERT_GE(pr.certificate.obligations.size(), 1u);
+
+			const auto bytes = SerializeProofCertificate(pr.certificate);
+			std::string err;
+			auto loaded = DeserializeProofCertificate(bytes.data(), bytes.size(), err);
+			ASSERT_TRUE(loaded.has_value()) << err;
+			EXPECT_TRUE(VerifyProofCertificate(mod, *loaded, strict).ok);
+
+			// Drop one obligation -> module-bound replay MUST reject!
+			ProofCertificate dropped = *loaded;
+			dropped.obligations.pop_back();
+			EXPECT_FALSE(VerifyProofCertificate(mod, dropped, strict).ok);
+
+			// Substitute unrelated valid Farkas refutation on the Assert obligation ->
+			// module-bound replay MUST reject!
+			ProofCertificate swapped = *loaded;
+			std::size_t      target_idx = swapped.obligations.size();
+			for (std::size_t i = 0; i < swapped.obligations.size(); ++i)
+			{
+				if (swapped.obligations[i].kind == VerificationObligationKind::Assert)
+				{
+					target_idx = i;
+					break;
+				}
+			}
+			ASSERT_LT(target_idx, swapped.obligations.size());
+			swapped.obligations[target_idx].witness.kind = ProofWitnessKind::FarkasTree;
+			swapped.obligations[target_idx].witness.has_ir_bindings = true;
+			swapped.obligations[target_idx].witness.ir_bindings = {
+				{0u, KernelIrVarKind::Place, 0u},
+			};
+			swapped.obligations[target_idx].witness.farkas.vc_hash = 999;
+			swapped.obligations[target_idx].witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}}, -1},
+				KernelLinearConstraint{{{0u, -1}}, 0},
+			};
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			swapped.obligations[target_idx].witness.farkas.nodes = {leaf};
+			EXPECT_FALSE(VerifyProofCertificate(mod, swapped, strict).ok);
+		}
+
+		// K9. Symbolic loop-index element cache survives `s: [0,0] -> [0,N]` widening!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+u32 loop_elem_guard(u32[] counts, const u64[] hashes, usize n, u64 key)
+requires counts.len == 256 && hashes.len == 256 && n <= 256
+{
+    u32 res = 1;
+    for (usize s = 0; s < n; s++)
+    invariant s <= n && n <= 256
+    decreases n - s {
+        if (hashes[s] == key) {
+            if (counts[s] < 1_000_000) {
+                counts[s] += 1;
+            }
+            res = counts[s];
+            break;
+        }
+    }
+    return res;
+}
+)rhn");
+			ProofOptions popts;
+			const VerificationProofResult pr = ProveVerificationIR(mod, popts);
+			EXPECT_TRUE(pr.complete);
+			EXPECT_TRUE(pr.kernel_result.ok);
+			EXPECT_GT(pr.kernel_result.interval_verified, 0u);
+		}
+
+		// K10. Audit Final P0 #K-F1: non-injective RUP `ir_bindings` (mapping independent bool
+		//      params `a` and `d` to the SAME SAT `var_id = 0`) and `var_id = UINT32_MAX`
+		//      overflow MUST be rejected!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_rup_injective(bool a, bool b, bool c, bool d)
+{
+    if (a && b && c) {
+        assert d;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+
+			// Non-injective binding: Place 0 (`a`) and Place 3 (`d`) both map to var_id 0!
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::RupProof;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, 0u},
+                {0u, KernelIrVarKind::Place, 3u},
+            };
+			ob.witness.rup.num_vars        = 2;
+			ob.witness.rup.vc_hash         = 501;
+			ob.witness.rup.initial_clauses = {
+				{1u, {2u}},  // +sat_var1 (claimed to be `a`)
+				{2u, {3u}},  // -sat_var1 (claimed to be `!d`)
+			};
+			ob.witness.rup.steps = {{false, 3u, {}, {1u, 2u}}};
+			cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "non-injective RUP SAT binding must be rejected";
+
+			// Overflowing var_id (`UINT32_MAX` -> `1u + var_id == 0`, colliding with TRUE!)
+			ob.witness.ir_bindings = {{std::numeric_limits<std::uint32_t>::max(),
+			                           KernelIrVarKind::Place, 3u}};
+			ob.witness.rup.initial_clauses = {{1u, {0u}}, {2u, {1u}}};
+			cert.obligations[0]            = ob;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "overflowing RUP var_id must be rejected";
+		}
+
+		// K11. Audit Final P0 #K-F2: `SmallDomainCheck` using cancelling terms `x - x - y <= -256`
+		//      to forge box `y in [256, 256]` MUST NOT bypass Farkas provenance checking!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_small_domain(u8 x, u8 y)
+{
+    assert y == 0;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, 0u},  // x
+                {1u, KernelIrVarKind::Place, 1u},  // y
+            };
+			ob.witness.farkas.vc_hash = 502;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{1u, 1}}, 255},                           // legitimate y <= 255
+				KernelLinearConstraint{{{0u, 1}, {0u, -1}, {1u, -1}}, -256},      // forged x - x - y <= -256
+				KernelLinearConstraint{{{1u, 1}}, 256},                           // redundant y <= 256
+			};
+			KernelProofNode sd;
+			sd.kind               = KernelProofNode::Kind::SmallDomainCheck;
+			sd.small_domain_boxes = {{1u, KernelInterval{256, 256}}};
+			ob.witness.farkas.nodes = {sd};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "cancelling-term SmallDomainCheck bound must require provenance";
+		}
+
+		// K12. Audit Final P0 #K-F3: single-survivor Boolean Phi refinement MUST invalidate
+		//      places written in the merge block before `if (phi)` so stale predecessor facts
+		//      (`x == 0`) never intersect with post-store (`x == 1`) into a fake contradiction!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_phi_single_survivor(bool c, bool v)
+{
+    u32 x = 0;
+    bool flag = c && v;
+    x = 1;
+    if (flag) {
+        assert false;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, 0u}};
+			ob.witness.farkas.vc_hash  = 503;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}}, 0},
+				KernelLinearConstraint{{{0u, -1}}, -1},
+			};
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			ob.witness.farkas.nodes = {leaf};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "single-survivor Phi must not reimport stale pre-write place facts";
+		}
+
+		// K13. Audit Final P1 #K-F4: nested loop where outer iteration resets only `i = 0`
+		//      (leaving `j` incremented) MUST NOT inject unsound `i == j` into the inner header!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_nested_cursors(u32 n)
+requires n <= 10
+{
+    u32 i = 0;
+    u32 j = 0;
+    for (u32 outer = 0; outer < 2; outer++)
+    decreases 2 - outer {
+        i = 0;
+        while (i < n && j < 20)
+        decreases n - i {
+            assert i == j;
+            i += 1;
+            j += 1;
+        }
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			// Find places for `i` and `j`.
+			std::uint32_t pi = 0;
+			std::uint32_t pj = 0;
+			for (std::uint32_t p = 0; p < fn.places.size(); ++p)
+			{
+				if (fn.places[p].symbol.IsValid()
+				    && fn.places[p].symbol.value < fn.symbols.size())
+				{
+					const auto nm = mod.String(fn.symbols[fn.places[p].symbol.value].name);
+					if (nm == "i")
+						pi = p;
+					else if (nm == "j")
+						pj = p;
+				}
+			}
+			ASSERT_NE(pi, pj);
+
+			// Forge Farkas claiming `i - j <= 0` and `j - i <= 0` contradicting `i != j`.
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, pi},
+                {1u, KernelIrVarKind::Place, pj},
+            };
+			ob.witness.farkas.vc_hash = 504;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}, {1u, -1}}, 0},
+				KernelLinearConstraint{{{1u, 1}, {0u, -1}}, 0},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{0u, 1}, {1u, -1}}, -1}},
+					{KernelLinearConstraint{{{1u, 1}, {0u, -1}}, -1}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{1u, 1}, {2u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{0u, 1}, {2u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "non-inductive nested loop cursor equality must be rejected";
+		}
+
+		// K14. Audit Final P1 #K-F5: historical `Load(p)` before `p = false` MUST NOT alias
+		//      current `Place(p)` in `VerifyRupProvenance`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_historical_load_rup(bool p)
+{
+    bool old_p = p;
+    if (old_p) {
+        p = false;
+        assert p;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::RupProof;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, 0u}};
+			ob.witness.rup.num_vars    = 2;
+			ob.witness.rup.vc_hash     = 505;
+			ob.witness.rup.initial_clauses = {
+				{1u, {2u}},  // claimed from historical `old_p`
+				{2u, {3u}},  // negated goal `!p`
+			};
+			ob.witness.rup.steps = {{false, 3u, {}, {1u, 2u}}};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "historical Load before Store must not alias current Place in RUP";
+		}
+
+		// K15. Audit Final P1 #K-F6: non-short-circuit shared-false Boolean Phi (`a ? (b ? r : false) : false`)
+		//      MUST NOT drop outer condition `a` in `AddNegatedConditionConstraints`!
+		{
+			// Construct a minimal CFG with shared `b_false` entered from BOTH `B_a --False--> b_false`
+			// and `B_b --False--> b_false`, while `B_b --True--> b_rhs` (producing `x > 0`), and
+			// merge `M` has `phi = Phi(b_false -> false, b_rhs -> (x > 0))` followed by `assert phi;`
+			// under assumptions `b == true` (`y == 1`) and `x == 1`, while `a` (`z == 0`) is false!
+			VerificationModule mod = build_ir(R"rhn(
+void bad_shared_false_phi(u32 a, u32 b, u32 x)
+requires b == 1 && x == 1
+{
+    bool ok = (a == 1) ? ((b == 1) ? (x == 1) : false) : false;
+    assert ok;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			// Find places for `b` and `x`.
+			std::uint32_t pb = 0;
+			std::uint32_t px = 0;
+			for (std::uint32_t p = 0; p < fn.places.size(); ++p)
+			{
+				if (fn.places[p].symbol.IsValid()
+				    && fn.places[p].symbol.value < fn.symbols.size())
+				{
+					const auto nm = mod.String(fn.symbols[fn.places[p].symbol.value].name);
+					if (nm == "b")
+						pb = p;
+					else if (nm == "x")
+						px = p;
+				}
+			}
+			ASSERT_NE(pb, px);
+
+			// Forged Farkas refuting only `b != 1 || x != 1` (dropping `a != 1`): MUST FAIL!
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, pb},
+                {1u, KernelIrVarKind::Place, px},
+            };
+			ob.witness.farkas.vc_hash = 506;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}}, 1},
+				KernelLinearConstraint{{{0u, -1}}, -1},
+				KernelLinearConstraint{{{1u, 1}}, 1},
+				KernelLinearConstraint{{{1u, -1}}, -1},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{0u, 1}}, 0}},
+					{KernelLinearConstraint{{{0u, -1}}, -2}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{1u, 1}, {4u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{0u, 1}, {4u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "non-short-circuit Boolean Phi must not drop outer condition";
+		}
+
+		// K16. Audit Re-Check P0: `out`-argument call (`WritePlace` effect) resetting one cursor
+		//      inside a loop MUST disqualify `loop_cursors` equality `i == j`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void reset_u32(out u32 dst)
+ensures dst == 0
+{
+    dst = 0;
+}
+
+void bad_out_call_cursor(u32 n)
+requires n <= 10
+{
+    u32 i = 0;
+    u32 j = 0;
+    while (i < n && j < 20)
+    decreases 20 - j {
+        if (j == 2) {
+            reset_u32(i);
+        }
+        assert i == j;
+        i += 1;
+        j += 1;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			std::uint32_t pi = 0;
+			std::uint32_t pj = 0;
+			for (std::uint32_t p = 0; p < fn.places.size(); ++p)
+			{
+				if (fn.places[p].symbol.IsValid()
+				    && fn.places[p].symbol.value < fn.symbols.size())
+				{
+					const auto nm = mod.String(fn.symbols[fn.places[p].symbol.value].name);
+					if (nm == "i")
+						pi = p;
+					else if (nm == "j")
+						pj = p;
+				}
+			}
+			ASSERT_NE(pi, pj);
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, pi},
+                {1u, KernelIrVarKind::Place, pj},
+            };
+			ob.witness.farkas.vc_hash = 507;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}, {1u, -1}}, 0},
+				KernelLinearConstraint{{{1u, 1}, {0u, -1}}, 0},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{0u, 1}, {1u, -1}}, -1}},
+					{KernelLinearConstraint{{{1u, 1}, {0u, -1}}, -1}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{1u, 1}, {2u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{0u, 1}, {2u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			KernelVerifyOptions check_only = strict;
+			check_only.check_ir_coverage   = false;
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, check_only).ok)
+				<< "out-argument WritePlace mutation inside loop must disqualify cursor equality";
+		}
+
+		// K17. Thread-count-independent `.rhcert` determinism: max_threads=1 and max_threads=4
+		//      MUST emit byte-for-byte identical serialized proof certificates!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+u32 f1(u32 a, u32 b) requires a < 100 && b < 100 { return a + b; }
+u32 f2(u32 a, u32 b) requires a < 200 && b < 200 { return a + b; }
+u32 f3(u32 a, u32 b) requires a < 300 && b < 300 { return a + b; }
+u32 f4(u32 a, u32 b) requires a < 400 && b < 400 { return a + b; }
+u32 f5(u32 a, u32 b) requires a < 500 && b < 500 { return a + b; }
+)rhn");
+			ProofOptions p1;
+			p1.strict_kernel = true;
+			p1.max_threads   = 1;
+			ProofOptions p4  = p1;
+			p4.max_threads   = 4;
+			const auto r1    = ProveVerificationIR(mod, p1);
+			const auto r4    = ProveVerificationIR(mod, p4);
+			ASSERT_TRUE(r1.complete);
+			ASSERT_TRUE(r4.complete);
+			EXPECT_EQ(SerializeProofCertificate(r1.certificate),
+			          SerializeProofCertificate(r4.certificate))
+				<< "max_threads=1 and max_threads=4 must emit byte-identical .rhcert";
+		}
+	}
 }  // namespace

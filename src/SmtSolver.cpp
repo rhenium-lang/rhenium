@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -32,7 +34,15 @@ namespace Rhenium
 			return -(SmtInt128{1} << (decl.bit_width - 1));
 		}
 
-		std::optional<SmtInt128> ParseSmtIntAtom(std::string_view text)
+		struct ParsedSmtModelAtom
+		{
+			bool       has_signed   = false;
+			bool       has_unsigned = false;
+			SmtInt128  sval         = 0;
+			SmtUInt128 uval         = 0;
+		};
+
+		std::optional<ParsedSmtModelAtom> ParseSmtModelAtom(std::string_view text)
 		{
 			while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
 				text.remove_prefix(1);
@@ -41,17 +51,38 @@ namespace Rhenium
 			if (text.empty())
 				return std::nullopt;
 			if (text == "true")
-				return SmtInt128{1};
+				return ParsedSmtModelAtom{true, true, SmtInt128{1}, SmtUInt128{1}};
 			if (text == "false")
-				return SmtInt128{0};
-			bool neg = false;
+				return ParsedSmtModelAtom{true, true, SmtInt128{0}, SmtUInt128{0}};
+			bool neg   = false;
+			bool is_bv = false;
 			if (text.size() >= 4 && text.front() == '(' && text.back() == ')')
 			{
 				text.remove_prefix(1);
 				text.remove_suffix(1);
 				while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
 					text.remove_prefix(1);
-				if (!text.empty() && text.front() == '-')
+				while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+					text.remove_suffix(1);
+				if (text.size() >= 4 && text[0] == '_'
+				    && std::isspace(static_cast<unsigned char>(text[1])))
+				{
+					// SMT-LIB indexed BV literal: `(_ bv<dec> <width>)`.
+					text.remove_prefix(1);
+					while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+						text.remove_prefix(1);
+					if (text.size() < 3 || text[0] != 'b' || text[1] != 'v')
+						return std::nullopt;
+					text.remove_prefix(2);
+					std::size_t sp = 0;
+					while (sp < text.size() && !std::isspace(static_cast<unsigned char>(text[sp])))
+						++sp;
+					if (sp == 0 || sp >= text.size())
+						return std::nullopt;
+					text  = text.substr(0, sp);
+					is_bv = true;
+				}
+				else if (!text.empty() && text.front() == '-')
 				{
 					neg = true;
 					text.remove_prefix(1);
@@ -69,7 +100,10 @@ namespace Rhenium
 			SmtUInt128 mag = 0;
 			if (text.size() >= 2 && text[0] == '#' && (text[1] == 'x' || text[1] == 'X'))
 			{
+				is_bv = true;
 				text.remove_prefix(2);
+				if (text.empty())
+					return std::nullopt;
 				for (char c: text)
 				{
 					unsigned d = 0;
@@ -88,7 +122,10 @@ namespace Rhenium
 			}
 			else if (text.size() >= 2 && text[0] == '#' && (text[1] == 'b' || text[1] == 'B'))
 			{
+				is_bv = true;
 				text.remove_prefix(2);
+				if (text.empty())
+					return std::nullopt;
 				for (char c: text)
 				{
 					if (c != '0' && c != '1')
@@ -112,21 +149,30 @@ namespace Rhenium
 			}
 			if (!neg)
 			{
-				if (mag > static_cast<SmtUInt128>(kInt128Max))
+				ParsedSmtModelAtom out;
+				out.has_unsigned = true;
+				out.uval         = mag;
+				if (mag <= static_cast<SmtUInt128>(kInt128Max))
+				{
+					out.has_signed = true;
+					out.sval       = static_cast<SmtInt128>(mag);
+				}
+				else if (!is_bv)
 					return std::nullopt;
-				return static_cast<SmtInt128>(mag);
+				return out;
 			}
-			if (mag > (SmtUInt128{1} << 127))
+			if (is_bv || mag > (SmtUInt128{1} << 127))
 				return std::nullopt;
-			if (mag == (SmtUInt128{1} << 127))
-				return kInt128Min;
-			return -static_cast<SmtInt128>(mag);
+			ParsedSmtModelAtom out;
+			out.has_signed = true;
+			out.sval = (mag == (SmtUInt128{1} << 127)) ? kInt128Min : -static_cast<SmtInt128>(mag);
+			return out;
 		}
 
 		// Parse `(define-fun vN () <Sort> <val>)` entries from SMT-LIB2 get-model output.
-		std::unordered_map<std::string, SmtInt128> ParseSmtModel(std::string_view output)
+		std::unordered_map<std::string, ParsedSmtModelAtom> ParseSmtModel(std::string_view output)
 		{
-			std::unordered_map<std::string, SmtInt128> parsed;
+			std::unordered_map<std::string, ParsedSmtModelAtom> parsed;
 			std::size_t                                pos = 0;
 			while ((pos = output.find("define-fun", pos)) != std::string_view::npos)
 			{
@@ -194,7 +240,7 @@ namespace Rhenium
 						++pos;
 				}
 				const std::string_view val_text = output.substr(val_begin, pos - val_begin);
-				if (const auto val = ParseSmtIntAtom(val_text))
+				if (const auto val = ParseSmtModelAtom(val_text))
 					parsed[name] = *val;
 			}
 			return parsed;
@@ -276,47 +322,187 @@ namespace Rhenium
 				close(in_pipe[0]);
 				close(out_pipe[1]);
 
-				const std::string& script  = canonical.smtlib2;
-				std::size_t        written = 0;
-				while (written < script.size())
-				{
-					const ssize_t n =
-						write(in_pipe[1], script.data() + written, script.size() - written);
-					if (n <= 0)
-						break;
-					written += static_cast<std::size_t>(n);
-				}
-				close(in_pipe[1]);
+				// Use nonblocking bidirectional poll() under a single monotonic deadline so
+				// large scripts cannot deadlock on a full pipe buffer while the child writes
+				// stdout, and slow/streaming solvers cannot extend the timeout indefinitely.
+				const int in_flags  = fcntl(in_pipe[1], F_GETFL, 0);
+				const int out_flags = fcntl(out_pipe[0], F_GETFL, 0);
+				if (in_flags >= 0)
+					(void)fcntl(in_pipe[1], F_SETFL, in_flags | O_NONBLOCK);
+				if (out_flags >= 0)
+					(void)fcntl(out_pipe[0], F_SETFL, out_flags | O_NONBLOCK);
 
-				std::string output;
-				char        buf[4096];
-				bool        timed_out = false;
-				for (;;)
+				using Clock               = std::chrono::steady_clock;
+				const auto deadline       = Clock::now() + std::chrono::milliseconds(5000);
+				const std::string& script = canonical.smtlib2;
+				std::size_t        written   = 0;
+				bool               in_open   = !script.empty();
+				bool               out_open  = true;
+				bool               timed_out = false;
+				std::string        output;
+				char               buf[4096];
+
+				if (!in_open)
+					close(in_pipe[1]);
+
+				while (in_open || out_open)
 				{
-					pollfd pfd{};
-					pfd.fd       = out_pipe[0];
-					pfd.events   = POLLIN;
-					const int pr = poll(&pfd, 1, 5000);
+					const auto now = Clock::now();
+					if (now >= deadline)
+					{
+						timed_out = true;
+						break;
+					}
+					const auto rem_ms =
+						std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+							.count();
+					const int wait_ms = rem_ms > 0 ? static_cast<int>(rem_ms) : 1;
+
+					pollfd pfds[2]{};
+					nfds_t nfds    = 0;
+					int    in_idx  = -1;
+					int    out_idx = -1;
+					if (in_open)
+					{
+						in_idx           = static_cast<int>(nfds);
+						pfds[nfds].fd     = in_pipe[1];
+						pfds[nfds].events = POLLOUT;
+						++nfds;
+					}
+					if (out_open)
+					{
+						out_idx           = static_cast<int>(nfds);
+						pfds[nfds].fd     = out_pipe[0];
+						pfds[nfds].events = POLLIN;
+						++nfds;
+					}
+
+					const int pr = poll(pfds, nfds, wait_ms);
 					if (pr == 0)
 					{
 						timed_out = true;
 						break;
 					}
 					if (pr < 0)
+					{
+						if (errno == EINTR)
+							continue;
 						break;
-					const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-					if (n <= 0)
-						break;
-					output.append(buf, static_cast<std::size_t>(n));
-					if (output.size() > 1024u * 1024u)
-						break;
+					}
+
+					if (in_idx >= 0)
+					{
+						const short rev = pfds[in_idx].revents;
+						if (rev & (POLLERR | POLLHUP | POLLNVAL))
+						{
+							close(in_pipe[1]);
+							in_open = false;
+						}
+						else if (rev & POLLOUT)
+						{
+							const ssize_t n = write(
+								in_pipe[1], script.data() + written, script.size() - written
+							);
+							if (n > 0)
+							{
+								written += static_cast<std::size_t>(n);
+								if (written >= script.size())
+								{
+									close(in_pipe[1]);
+									in_open = false;
+								}
+							}
+							else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+							         && errno != EINTR)
+							{
+								close(in_pipe[1]);
+								in_open = false;
+							}
+						}
+					}
+
+					if (out_idx >= 0)
+					{
+						const short rev = pfds[out_idx].revents;
+						if (rev & (POLLIN | POLLHUP | POLLERR))
+						{
+							for (;;)
+							{
+								const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+								if (n > 0)
+								{
+									output.append(buf, static_cast<std::size_t>(n));
+									if (output.size() > 1024u * 1024u)
+									{
+										close(out_pipe[0]);
+										out_open = false;
+										break;
+									}
+								}
+								else if (n == 0)
+								{
+									close(out_pipe[0]);
+									out_open = false;
+									break;
+								}
+								else if (errno == EAGAIN || errno == EWOULDBLOCK)
+								{
+									break;
+								}
+								else if (errno == EINTR)
+								{
+									continue;
+								}
+								else
+								{
+									close(out_pipe[0]);
+									out_open = false;
+									break;
+								}
+							}
+						}
+					}
 				}
-				close(out_pipe[0]);
-				if (timed_out)
+				if (in_open)
+					close(in_pipe[1]);
+				if (out_open)
+					close(out_pipe[0]);
+
+				int  status = 0;
+				bool reaped = false;
+				if (!timed_out)
+				{
+					const auto reap_deadline =
+						Clock::now() + std::chrono::milliseconds(500);
+					for (;;)
+					{
+						const pid_t wr = waitpid(child, &status, WNOHANG);
+						if (wr == child)
+						{
+							reaped = true;
+							break;
+						}
+						if (wr < 0)
+						{
+							if (errno == EINTR)
+								continue;
+							break;
+						}
+						if (Clock::now() >= reap_deadline)
+						{
+							timed_out = true;
+							break;
+						}
+						poll(nullptr, 0, 5);
+					}
+				}
+				if (!reaped)
+				{
 					kill(child, SIGKILL);
-				int status = 0;
-				waitpid(child, &status, 0);
-				if (timed_out || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+					while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+					{}
+				}
+				if (timed_out)
 					return res;
 
 				std::istringstream lines(output);
@@ -329,11 +515,16 @@ namespace Rhenium
 					if (!first_line.empty())
 						break;
 				}
-				if (first_line == "unsat")
+				// Solvers like Z3/cvc5/Bitwuzla may exit non-zero on a trailing `(get-model)`
+				// after printing `unsat`; accept `unsat` on clean process exit even if exit code
+				// is non-zero, while still failing closed on crashes/signals or empty output.
+				if (first_line == "unsat" && WIFEXITED(status))
 				{
 					res.verdict = SmtVerdict::Unsat;
 					return res;
 				}
+				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+					return res;
 				if (first_line == "sat")
 				{
 					const auto                  parsed_model = ParseSmtModel(output);
@@ -342,25 +533,41 @@ namespace Rhenium
 					decoded.vars.resize(query.Vars().size());
 					for (std::size_t ci = 0; ci < order.size(); ++ci)
 					{
-						const SmtVarId    orig = order[ci];
-						const SmtVarDecl& decl = query.Vars()[orig];
-						const std::string cname = "v" + std::to_string(ci);
-						SmtInt128         val   = VarMinValue(decl);
-						if (const auto it = parsed_model.find(cname); it != parsed_model.end())
-							val = it->second;
-						SmtModelValue mv;
-						const SmtSortKind sk =
+						const SmtVarId      orig  = order[ci];
+						const SmtVarDecl&   decl  = query.Vars()[orig];
+						const std::string   cname = "v" + std::to_string(ci);
+						const SmtSortKind   sk =
 							decl.sort < query.Sorts().size()
 								? query.Sorts()[decl.sort].kind
 								: (decl.is_bool ? SmtSortKind::Bool : SmtSortKind::Int);
+						SmtModelValue mv;
 						mv.kind      = sk;
 						mv.bit_width = decl.bit_width;
+						const auto it = parsed_model.find(cname);
 						if (sk == SmtSortKind::Bool)
-							mv.bool_val = (val != 0);
+						{
+							const SmtInt128 sv =
+								(it != parsed_model.end() && it->second.has_signed)
+									? it->second.sval
+									: VarMinValue(decl);
+							mv.bool_val = (sv != 0);
+						}
 						else if (sk == SmtSortKind::BitVec)
-							mv.bv_val = static_cast<SmtUInt128>(val);
+						{
+							if (it != parsed_model.end() && it->second.has_unsigned)
+								mv.bv_val = it->second.uval;
+							else if (it != parsed_model.end() && it->second.has_signed)
+								mv.bv_val = static_cast<SmtUInt128>(it->second.sval);
+							else
+								mv.bv_val = static_cast<SmtUInt128>(VarMinValue(decl));
+						}
 						else
-							mv.int_val = val;
+						{
+							mv.int_val =
+								(it != parsed_model.end() && it->second.has_signed)
+									? it->second.sval
+									: VarMinValue(decl);
+						}
 						decoded.vars[orig] = std::move(mv);
 					}
 					std::string eval_err;

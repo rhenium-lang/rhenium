@@ -32,6 +32,9 @@ struct PendingSplit {
     u32 u3;
     bool b0;
     bool b1;
+    u32 orig_kind;
+    u32 orig_a;
+    u32 orig_b;
 }
 
 struct SplitCon {
@@ -106,10 +109,68 @@ struct BuildState {
     u32 split_term_used;
     u32 div_cnt;
     u32 mul_cnt;
+    u32 aux_cnt;
+    u32[96] aux_kind;
+    u32[96] aux_v0;
+    u32[96] aux_v1;
+    u32[96] aux_v2;
+    u32[96] aux_node;
+    u32[96] aux_flag;
     bool has_unmodeled_goal;
     bool has_nia_relax;
     bool saw_bitwise;
     bool overflow;
+}
+
+void record_lia_aux(out BuildState bs, u32 kind, u32 v0, u32 v1, u32 v2, u32 node_id, u32 flag)
+modifies bs
+{
+    if (bs.aux_cnt >= 96) {
+        bs.overflow = true;
+        return;
+    }
+    const usize idx = usize(bs.aux_cnt);
+    bs.aux_kind[idx] = kind;
+    bs.aux_v0[idx] = v0;
+    bs.aux_v1[idx] = v1;
+    bs.aux_v2[idx] = v2;
+    bs.aux_node[idx] = node_id;
+    bs.aux_flag[idx] = flag;
+    bs.aux_cnt += 1;
+}
+
+bool find_recorded_lia_aux(
+    const BuildState bs,
+    u32 kind,
+    u32 node_id,
+    u32 flag,
+    out u32 v0,
+    out u32 v1,
+    out u32 v2
+)
+modifies v0, v1, v2
+{
+    v0 = 0;
+    v1 = 0;
+    v2 = 0;
+    u32 limit = bs.aux_cnt;
+    if (limit > 96) {
+        limit = 96;
+    }
+    for (u32 i = 0; i < limit; i++)
+    invariant i <= limit
+    invariant limit <= 96
+    decreases limit - i
+    {
+        if (bs.aux_kind[usize(i)] == kind && bs.aux_node[usize(i)] == node_id
+            && bs.aux_flag[usize(i)] == flag) {
+            v0 = bs.aux_v0[usize(i)];
+            v1 = bs.aux_v1[usize(i)];
+            v2 = bs.aux_v2[usize(i)];
+            return true;
+        }
+    }
+    return false;
 }
 
 struct BuildCheckpoint {
@@ -596,12 +657,22 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
         const u32 cc = wire.get_arg(query, qv, nr.arg_begin);
         const u32 ct = wire.get_arg(query, qv, nr.arg_begin + 1);
         const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
-        const u32 aux = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
-        if (lp_meta.overflow) { return; }
+        u32 aux = 0;
+        u32 _u1 = 0;
+        u32 _u2 = 0;
+        if (!find_recorded_lia_aux(bs, status.LIA_AUX_ITE, node_id, 0, aux, _u1, _u2)) {
+            aux = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+            if (lp_meta.overflow) { return; }
+            record_lia_aux(bs, status.LIA_AUX_ITE, aux, 0, 0, node_id, 0);
+            if (bs.overflow) { return; }
+        }
         PendingSplit sp = {
             .kind = SPLIT_ITE_INT,
             .u0 = cc, .u1 = ct, .u2 = ce, .u3 = aux,
             .b0 = false, .b1 = false,
+            .orig_kind = status.DISJ_ORIG_ITE_AUX,
+            .orig_a = aux,
+            .orig_b = node_id,
         };
         push_pending_split(bs, splits, sp);
         af_set_var(dst, aux);
@@ -664,8 +735,15 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
                 }
             }
         }
-        const u32 zv = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
-        if (lp_meta.overflow) { return; }
+        u32 zv = 0;
+        u32 _mu1 = 0;
+        u32 _mu2 = 0;
+        if (!find_recorded_lia_aux(bs, status.LIA_AUX_MUL, node_id, 0, zv, _mu1, _mu2)) {
+            zv = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+            if (lp_meta.overflow) { return; }
+            record_lia_aux(bs, status.LIA_AUX_MUL, zv, 0, 0, node_id, 0);
+            if (bs.overflow) { return; }
+        }
         bs.has_nia_relax = true;
         if (bs.mul_cnt < 256 && usize(bs.mul_cnt) < mul_cache.len) {
             mul_cache[usize(bs.mul_cnt)].a_node = c0;
@@ -714,8 +792,15 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             }
 
             if (qv_id == lia_simplex.NO_NODE) {
-                qv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
-                if (lp_meta.overflow) { return; }
+                const u32 eflag = is_euclid ? 1 : 0;
+                u32 _du1 = 0;
+                u32 _du2 = 0;
+                if (!find_recorded_lia_aux(bs, status.LIA_AUX_DIV_CONST, node_id, eflag, qv_id, _du1, _du2)) {
+                    qv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                    if (lp_meta.overflow) { return; }
+                    record_lia_aux(bs, status.LIA_AUX_DIV_CONST, qv_id, 0, 0, node_id, eflag);
+                    if (bs.overflow) { return; }
+                }
                 if (bs.div_cnt < 256 && usize(bs.div_cnt) < div_cache.len) {
                     div_cache[usize(bs.div_cnt)].num_node = c0;
                     div_cache[usize(bs.div_cnt)].den_node = c1;
@@ -765,6 +850,9 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
                             .kind = SPLIT_CON_RANGE,
                             .u0 = a_off, .u1 = 3, .u2 = b_off, .u3 = 3,
                             .b0 = false, .b1 = false,
+                            .orig_kind = status.DISJ_ORIG_DIV_SIGN,
+                            .orig_a = qv_id,
+                            .orig_b = node_id,
                         };
                         push_pending_split(bs, splits, sp);
                     }
@@ -808,10 +896,16 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
                 }
             }
             if (qv_id == lia_simplex.NO_NODE) {
-                qv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
-                rv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
-                const u32 pv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
-                if (lp_meta.overflow) { return; }
+                const u32 eflag = is_euclid ? 1 : 0;
+                u32 pv_id = 0;
+                if (!find_recorded_lia_aux(bs, status.LIA_AUX_DIV_SYM, node_id, eflag, qv_id, rv_id, pv_id)) {
+                    qv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                    rv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                    pv_id = lia_simplex.lp_add_aux_var(lp_meta, lp_vars);
+                    if (lp_meta.overflow) { return; }
+                    record_lia_aux(bs, status.LIA_AUX_DIV_SYM, qv_id, rv_id, pv_id, node_id, eflag);
+                    if (bs.overflow) { return; }
+                }
                 bs.has_nia_relax = true;
                 if (bs.div_cnt < 256 && usize(bs.div_cnt) < div_cache.len) {
                     div_cache[usize(bs.div_cnt)].num_node = c0;
@@ -915,8 +1009,14 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
         const u32 ce = wire.get_arg(query, qv, nr.arg_begin + 2);
         // (c && (negated ? !t : t)) || (!c && (negated ? !e : e))
         // Encode via 2 bool-pair splits OR dedicated ITE_BOOL: even cleaner, split on (c => t') && (!c => e')!
-        PendingSplit sp1 = { .kind = SPLIT_BOOL_PAIR, .u0 = cc, .u1 = ct, .u2 = 0, .u3 = 0, .b0 = true, .b1 = negated };
-        PendingSplit sp2 = { .kind = SPLIT_BOOL_PAIR, .u0 = cc, .u1 = ce, .u2 = 0, .u3 = 0, .b0 = false, .b1 = negated };
+        PendingSplit sp1 = {
+            .kind = SPLIT_BOOL_PAIR, .u0 = cc, .u1 = ct, .u2 = 0, .u3 = 0, .b0 = true, .b1 = negated,
+            .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = (negated ? 1 : 0),
+        };
+        PendingSplit sp2 = {
+            .kind = SPLIT_BOOL_PAIR, .u0 = cc, .u1 = ce, .u2 = 0, .u3 = 0, .b0 = false, .b1 = negated,
+            .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = 2 | (negated ? 1 : 0),
+        };
         push_pending_split(bs, splits, sp1);
         push_pending_split(bs, splits, sp2);
         return !bs.overflow;
@@ -943,13 +1043,19 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             );
             return aok && bok;
         }
-        PendingSplit sp = { .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = true, .b1 = true };
+        PendingSplit sp = {
+            .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = true, .b1 = true,
+            .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = 1,
+        };
         push_pending_split(bs, splits, sp);
         return !bs.overflow;
     }
     if (op == status.OP_OR) {
         if (!negated) {
-            PendingSplit sp = { .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = false, .b1 = false };
+            PendingSplit sp = {
+                .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = false, .b1 = false,
+                .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = 0,
+            };
             push_pending_split(bs, splits, sp);
             return !bs.overflow;
         }
@@ -967,7 +1073,10 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
     }
     if (op == status.OP_IMPLIES) {
         if (!negated) {
-            PendingSplit sp = { .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = true, .b1 = false };
+            PendingSplit sp = {
+                .kind = SPLIT_BOOL_PAIR, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = true, .b1 = false,
+                .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = 0,
+            };
             push_pending_split(bs, splits, sp);
             return !bs.overflow;
         }
@@ -984,7 +1093,10 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
         return aok && bok;
     }
     if (op == status.OP_XOR) {
-        PendingSplit sp = { .kind = SPLIT_BOOL_EQ, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = negated, .b1 = false };
+        PendingSplit sp = {
+            .kind = SPLIT_BOOL_EQ, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = negated, .b1 = false,
+            .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = (negated ? 1 : 0),
+        };
         push_pending_split(bs, splits, sp);
         return !bs.overflow;
     }
@@ -995,7 +1107,10 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             const wire.SortRec s0 = wire.get_sort(query, qv, r0.sort_id);
             if (s0.kind == status.SORT_BOOL) {
                 const bool want_same = (op == status.OP_EQ) ? !negated : negated;
-                PendingSplit sp = { .kind = SPLIT_BOOL_EQ, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = want_same, .b1 = false };
+                PendingSplit sp = {
+                    .kind = SPLIT_BOOL_EQ, .u0 = c0, .u1 = c1, .u2 = 0, .u3 = 0, .b0 = want_same, .b1 = false,
+                    .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = (negated ? 1 : 0),
+                };
                 push_pending_split(bs, splits, sp);
                 return !bs.overflow;
             }
@@ -1058,7 +1173,10 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             if (from_goal) { bs.has_unmodeled_goal = true; }
             return false;
         }
-        PendingSplit sp = { .kind = SPLIT_CON_RANGE, .u0 = a_off, .u1 = 1, .u2 = b_off, .u3 = 1, .b0 = false, .b1 = false };
+        PendingSplit sp = {
+            .kind = SPLIT_CON_RANGE, .u0 = a_off, .u1 = 1, .u2 = b_off, .u3 = 1, .b0 = false, .b1 = false,
+            .orig_kind = status.DISJ_ORIG_FORMULA, .orig_a = node_id, .orig_b = (negated ? 1 : 0),
+        };
         push_pending_split(bs, splits, sp);
         return !bs.overflow;
     }
@@ -1606,6 +1724,9 @@ modifies split_budget, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons
                 disjs[usize(didx)].a_len = a_len;
                 disjs[usize(didx)].b_off = b_off;
                 disjs[usize(didx)].b_len = b_len;
+                disjs[usize(didx)].orig_kind = sp.orig_kind;
+                disjs[usize(didx)].orig_a = sp.orig_a;
+                disjs[usize(didx)].orig_b = sp.orig_b;
                 pm.disj_count = didx + 1;
 
                 const u32 nid = pm.node_count;
@@ -1693,7 +1814,7 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms
                 }
             }
         }
-        if (ovf || free_cnt < 2 || bigint.bi_is_zero(g) || bigint.bi_is_one(g)) {
+        if (ovf || free_cnt < 2 || g.len == 0 || bigint.bi_is_one(g)) {
             continue;
         }
         bigint.BigInt rq = bigint.bi_zero();
@@ -1800,12 +1921,17 @@ modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, 
 
     lia_simplex.LpMeta lp_meta = lia_simplex.lp_meta_init(qv.var_count);
     lia_simplex.ProofMeta pm = lia_simplex.proof_meta_init();
-    BuildState bs = {
-        .split_cnt = 0, .split_con_used = 0, .split_term_used = 0,
-        .div_cnt = 0, .mul_cnt = 0,
-        .has_unmodeled_goal = false, .has_nia_relax = false,
-        .saw_bitwise = false, .overflow = false,
-    };
+    BuildState bs;
+    bs.split_cnt = 0;
+    bs.split_con_used = 0;
+    bs.split_term_used = 0;
+    bs.div_cnt = 0;
+    bs.mul_cnt = 0;
+    bs.aux_cnt = 0;
+    bs.has_unmodeled_goal = false;
+    bs.has_nia_relax = false;
+    bs.saw_bitwise = false;
+    bs.overflow = false;
 
     // Initialize variable type bounds from VarRec.
     for (u32 vi = 0; vi < qv.var_count; vi++)
@@ -1879,16 +2005,51 @@ modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, 
         }
         if (sol.verdict == status.VERDICT_UNSAT && sol.proof_node != lia_simplex.NO_NODE) {
             wire.ReplyWriter pw = { .pos = 64, .cap = reply.len, .overflow = false };
-            if (lia_simplex.serialize_farkas_proof(
-                    reply, pw, qv.vc_hash, sol.proof_node, pm,
-                    audit_cons, audit_terms, disjs, disj_cons, disj_terms, pnodes, mults, boxes
-                ) && pw.pos <= 0xFFFF_FFFF) {
+            const bool f_ok = lia_simplex.serialize_farkas_proof(
+                reply, pw, qv.vc_hash, sol.proof_node, pm,
+                audit_cons, audit_terms, disjs, disj_cons, disj_terms, pnodes, mults, boxes
+            );
+            if (f_ok && !pw.overflow && pw.pos >= 88 && reply.len >= 72) {
+                reply[70] = u8(status.PROOF_FLAG_HAS_BINDING & 0xFF);
+                reply[71] = u8((status.PROOF_FLAG_HAS_BINDING >> 8) & 0xFF);
+                wire.write_u32_le(reply, pw, status.BIND_LIA_FARKAS);
+                wire.write_u32_le(reply, pw, bs.aux_cnt);
+                for (u32 ai = 0; ai < bs.aux_cnt; ai++)
+                invariant ai <= bs.aux_cnt
+                invariant pw.cap == reply.len
+                decreases bs.aux_cnt - ai
+                {
+                    if (ai < 96) {
+                        wire.write_u32_le(reply, pw, bs.aux_kind[usize(ai)]);
+                        wire.write_u32_le(reply, pw, bs.aux_v0[usize(ai)]);
+                        wire.write_u32_le(reply, pw, bs.aux_v1[usize(ai)]);
+                        wire.write_u32_le(reply, pw, bs.aux_v2[usize(ai)]);
+                        wire.write_u32_le(reply, pw, bs.aux_node[usize(ai)]);
+                        wire.write_u32_le(reply, pw, bs.aux_flag[usize(ai)]);
+                    }
+                }
+                wire.write_u32_le(reply, pw, pm.disj_count);
+                for (u32 di = 0; di < pm.disj_count; di++)
+                invariant di <= pm.disj_count
+                invariant pw.cap == reply.len
+                decreases pm.disj_count - di
+                {
+                    if (usize(di) < disjs.len) {
+                        wire.write_u32_le(reply, pw, disjs[usize(di)].orig_kind);
+                        wire.write_u32_le(reply, pw, disjs[usize(di)].orig_a);
+                        wire.write_u32_le(reply, pw, disjs[usize(di)].orig_b);
+                    }
+                }
+            }
+            if (f_ok && !pw.overflow && pw.pos <= 0xFFFF_FFFF) {
                 const u32 total = u32(pw.pos);
                 const u32 plen = total >= 64 ? total - 64 : 0;
                 wire.write_reply_header(reply, total, status.VERDICT_UNSAT, status.REASON_NONE, fuel.used, 0, 0, 64, plen, 0, total);
                 return status.TRANSPORT_OK;
             }
-            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 131_072);
+            const u32 fail_reason = pw.overflow ? status.REASON_REPLY_BUFFER_EXHAUSTED : status.REASON_ARITHMETIC_CAPACITY;
+            const u32 fail_need = pw.overflow ? 131_072 : 64;
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, fail_reason, fuel.used, 0, 0, 0, 0, 0, fail_need);
             return status.TRANSPORT_OK;
         }
     }

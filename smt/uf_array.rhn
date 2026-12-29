@@ -32,6 +32,9 @@ struct LVarRec {
     u32 sort_id;
     u32 bit_width;
     u32 flags;
+    u32 orig_kind;
+    u32 orig_a;
+    u32 orig_b;
 }
 
 struct LNodeRec {
@@ -90,6 +93,7 @@ struct BuilderMeta {
     u32 int_lsort;
     u32 uninterp_lsort;
     u32 uninterp_bw;
+    u32 lower_budget;
     bool has_incomplete_quant;
     bool overflow;
 }
@@ -314,6 +318,9 @@ modifies bm, lvars
     lvars[usize(vid)].sort_id = lsort;
     lvars[usize(vid)].bit_width = bw;
     lvars[usize(vid)].flags = flags;
+    lvars[usize(vid)].orig_kind = 0;
+    lvars[usize(vid)].orig_a = 0;
+    lvars[usize(vid)].orig_b = 0;
     bm.var_cnt = vid + 1;
     return vid;
 }
@@ -551,6 +558,11 @@ modifies bm, lvars, lnodes, largs, lprems
         }
     }
     const u32 hv = lb_add_var(bm, lvars, sid, bw, flags);
+    if (usize(hv) < lvars.len) {
+        lvars[usize(hv)].orig_kind = status.UF_ORIG_BIND;
+        lvars[usize(hv)].orig_a = lnode;
+        lvars[usize(hv)].orig_b = 0;
+    }
     const u32 vn = lb_var_node(bm, lvars, lnodes, largs, hv);
     const u32 eq = lb_eq(bm, lnodes, largs, vn, lnode);
     lb_add_premise(bm, lprems, eq);
@@ -654,6 +666,11 @@ modifies bm, lsorts, lvars, lnodes, largs, lprems, base_reads
         return lb_var_node(bm, lvars, lnodes, largs, val_lvar);
     }
     const u32 ridx = bm.base_read_cnt;
+    if (usize(val_lvar) < lvars.len) {
+        lvars[usize(val_lvar)].orig_kind = status.UF_ORIG_BASE_READ;
+        lvars[usize(val_lvar)].orig_a = ridx;
+        lvars[usize(val_lvar)].orig_b = arr_var;
+    }
     base_reads[usize(ridx)].arr_var = arr_var;
     base_reads[usize(ridx)].idx_lnode = idx_lnode;
     base_reads[usize(ridx)].idx_lvar = idx_lvar;
@@ -742,6 +759,11 @@ modifies bm, lsorts, lvars, lnodes, largs, lprems, uf_apps
         return lb_var_node(bm, lvars, lnodes, largs, res_lvar);
     }
     const u32 uidx = bm.uf_app_cnt;
+    if (usize(res_lvar) < lvars.len) {
+        lvars[usize(res_lvar)].orig_kind = status.UF_ORIG_APP;
+        lvars[usize(res_lvar)].orig_a = uidx;
+        lvars[usize(res_lvar)].orig_b = uf_id;
+    }
     uf_apps[usize(uidx)].uf_id = uf_id;
     uf_apps[usize(uidx)].arity = arity;
     uf_apps[usize(uidx)].res_lvar = res_lvar;
@@ -905,10 +927,11 @@ u32 lower_node(
 decreases depth_rem
 modifies arr_default_lvar, bm, lsorts, lvars, lnodes, largs, llits, lprems, base_reads, uf_apps, ext_pairs, memo_scalar
 {
-    if (depth_rem == 0 || orig_nid >= qv.node_count || bm.overflow) {
+    if (depth_rem == 0 || orig_nid >= qv.node_count || bm.overflow || bm.lower_budget == 0) {
         bm.overflow = true;
         return 0;
     }
+    bm.lower_budget -= 1;
     const wire.NodeRec nr = wire.get_node(query, qv, orig_nid);
     const u16 op = nr.opcode;
     if (nr.arg_begin > status.MAX_ARGS) {
@@ -1151,9 +1174,13 @@ modifies arr_default_lvar, bm, lsorts, lvars, lnodes, largs, llits, lprems, base
             const u32 idx_lsort = lb_map_scalar_sort(query, qv, idx_orig_sort, bm, lsorts, ibw, iflags);
 
             // Exact finite-domain enumeration for Bool (dom=2) and tiny BV(1..4) (dom<=16)!
-            if (idx_sr.kind == status.SORT_BOOL
-                || (idx_sr.kind == status.SORT_BITVEC && idx_sr.param0 >= 1 && idx_sr.param0 <= 4)) {
-                const u32 dom = idx_sr.kind == status.SORT_BOOL ? 2 : (u32(1) << idx_sr.param0);
+            u32 dom = 0;
+            if (idx_sr.kind == status.SORT_BOOL) {
+                dom = 2;
+            } else if (idx_sr.kind == status.SORT_BITVEC && idx_sr.param0 >= 1 && idx_sr.param0 <= 4) {
+                dom = u32(1) << idx_sr.param0;
+            }
+            if (dom > 0) {
                 u32 conj = lb_bool_const(bm, lnodes, largs, true);
                 for (u32 k = 0; k < dom; k++)
                 invariant k <= dom
@@ -1205,9 +1232,15 @@ modifies arr_default_lvar, bm, lsorts, lvars, lnodes, largs, llits, lprems, base
             if (w_lvar == NO_ID) {
                 w_lvar = lb_add_var(bm, lvars, idx_lsort, ibw, iflags);
                 if (bm.ext_pair_cnt < 32 && usize(bm.ext_pair_cnt) < ext_pairs.len) {
-                    ext_pairs[usize(bm.ext_pair_cnt)].lhs_orig = pa;
-                    ext_pairs[usize(bm.ext_pair_cnt)].rhs_orig = pb;
-                    ext_pairs[usize(bm.ext_pair_cnt)].w_lvar = w_lvar;
+                    const u32 eidx = bm.ext_pair_cnt;
+                    if (usize(w_lvar) < lvars.len) {
+                        lvars[usize(w_lvar)].orig_kind = status.UF_ORIG_EXT_KEY;
+                        lvars[usize(w_lvar)].orig_a = eidx;
+                        lvars[usize(w_lvar)].orig_b = 0;
+                    }
+                    ext_pairs[usize(eidx)].lhs_orig = pa;
+                    ext_pairs[usize(eidx)].rhs_orig = pb;
+                    ext_pairs[usize(eidx)].w_lvar = w_lvar;
                     bm.ext_pair_cnt += 1;
                 }
             }
@@ -1842,6 +1875,7 @@ modifies reply, fuel
         .int_lsort = 0,
         .uninterp_lsort = 0,
         .uninterp_bw = qv.node_count > 200 ? 16 : 8,
+        .lower_budget = 65536,
         .has_incomplete_quant = false,
         .overflow = false,
     };
@@ -1875,7 +1909,13 @@ modifies reply, fuel
             bw = vr.bit_width;
             fl = vr.flags & 15;
         }
-        orig_var_to_lvar[usize(vi)] = lb_add_var(bm, lvars, lsid, bw, fl);
+        const u32 ov_lv = lb_add_var(bm, lvars, lsid, bw, fl);
+        if (usize(ov_lv) < lvars.len) {
+            lvars[usize(ov_lv)].orig_kind = status.UF_ORIG_VAR;
+            lvars[usize(ov_lv)].orig_a = vi;
+            lvars[usize(ov_lv)].orig_b = 0;
+        }
+        orig_var_to_lvar[usize(vi)] = ov_lv;
     }
 
     // 2. Pre-scan free index terms from `ArraySelect` / `ArrayStore` for array extensionality & triggers.
@@ -1923,6 +1963,11 @@ modifies reply, fuel
         const u32 hi_orig = wire.get_arg(query, qv, gnr.arg_begin + 1);
         const u32 body_orig = wire.get_arg(query, qv, gnr.arg_begin + 2);
         const u32 sk_lvar = lb_add_var(bm, lvars, bm.int_lsort, 0, 1);
+        if (usize(sk_lvar) < lvars.len) {
+            lvars[usize(sk_lvar)].orig_kind = status.UF_ORIG_FORALL_SK;
+            lvars[usize(sk_lvar)].orig_a = qv.goal_node;
+            lvars[usize(sk_lvar)].orig_b = gnr.payload0;
+        }
         if (bm.skolem_cnt < 16) {
             skolem_lvars[usize(bm.skolem_cnt)] = sk_lvar;
             bm.skolem_cnt += 1;
@@ -2130,25 +2175,108 @@ modifies reply, fuel
     const u32 sub_mlen = wire.read_u32_le(sub_reply, 36);
     const u32 sub_req = wire.read_u32_le(sub_reply, 52);
 
-    // On UNSAT: sub_reply ALREADY contains the exact ProofKernel-verified RUP or Farkas proof
-    // bound to `qv.vc_hash`! Copy directly into `reply`.
+    // On UNSAT: sub_reply ALREADY contains the exact RUP or Farkas proof + inner binding trailer
+    // bound to `qv.vc_hash`. Copy it into `reply`, mark `PROOF_FLAG_HAS_UF_WRAPPER`, and append
+    // the lowered `sub_query` + `UfLoweringMap` so `SmtProofChecker` independently verifies the
+    // entire UF/Array/ForallRange reduction against the original `SmtQuery`!
     if (sub_verdict == status.VERDICT_UNSAT) {
-        if (usize(sub_total) > reply.len) {
-            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, sub_total);
+        if (usize(sub_total) > reply.len || sub_total < 88 || usize(sub_total) > sub_reply.len) {
+            const u32 need0 = sub_total <= 0xFFFF_FFFF - 65_536 ? sub_total + 65_536 : 4_194_304;
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, need0);
             return status.TRANSPORT_OK;
         }
-        if (sub_total < 0xFFFF_FFFF && usize(sub_total) <= sub_reply.len) {
-            for (u32 i = 0; i < sub_total; i++)
-            invariant i <= sub_total
-            invariant sub_total < 0xFFFF_FFFF
-            invariant usize(sub_total) <= reply.len
-            invariant usize(sub_total) <= sub_reply.len
-            decreases sub_total - i
-            {
-                reply[usize(i)] = sub_reply[usize(i)];
+        for (u32 i = 0; i < sub_total; i++)
+        invariant i <= sub_total
+        invariant usize(sub_total) <= reply.len
+        invariant usize(sub_total) <= sub_reply.len
+        decreases sub_total - i
+        {
+            reply[usize(i)] = sub_reply[usize(i)];
+        }
+        // Mark `PROOF_FLAG_HAS_UF_WRAPPER` in RSPF `pflags` at byte offset 70.
+        reply[70] = reply[70] | u8(status.PROOF_FLAG_HAS_UF_WRAPPER & 0xFF);
+
+        wire.ReplyWriter uw = { .pos = usize(sub_total), .cap = reply.len, .overflow = false };
+        const u32 sub_qlen32 = u32(sub_qlen);
+        wire.write_u32_le(reply, uw, sub_qlen32);
+        for (u32 qi = 0; qi < sub_qlen32; qi++)
+        invariant qi <= sub_qlen32
+        invariant uw.cap == reply.len
+        decreases sub_qlen32 - qi
+        {
+            if (usize(qi) < sub_query.len) {
+                wire.write_u8(reply, uw, sub_query[usize(qi)]);
             }
+        }
+        wire.write_u32_le(reply, uw, bm.var_cnt);
+        for (u32 vi = 0; vi < bm.var_cnt; vi++)
+        invariant vi <= bm.var_cnt
+        invariant uw.cap == reply.len
+        decreases bm.var_cnt - vi
+        {
+            if (usize(vi) < lvars.len) {
+                wire.write_u32_le(reply, uw, lvars[usize(vi)].orig_kind);
+                wire.write_u32_le(reply, uw, lvars[usize(vi)].orig_a);
+                wire.write_u32_le(reply, uw, lvars[usize(vi)].orig_b);
+            }
+        }
+        wire.write_u32_le(reply, uw, bm.base_read_cnt);
+        for (u32 ri = 0; ri < bm.base_read_cnt; ri++)
+        invariant ri <= bm.base_read_cnt
+        invariant uw.cap == reply.len
+        decreases bm.base_read_cnt - ri
+        {
+            if (usize(ri) < base_reads.len) {
+                wire.write_u32_le(reply, uw, base_reads[usize(ri)].arr_var);
+                wire.write_u32_le(reply, uw, base_reads[usize(ri)].idx_lnode);
+                wire.write_u32_le(reply, uw, base_reads[usize(ri)].idx_lvar);
+                wire.write_u32_le(reply, uw, base_reads[usize(ri)].val_lvar);
+            }
+        }
+        wire.write_u32_le(reply, uw, bm.uf_app_cnt);
+        for (u32 ui = 0; ui < bm.uf_app_cnt; ui++)
+        invariant ui <= bm.uf_app_cnt
+        invariant uw.cap == reply.len
+        decreases bm.uf_app_cnt - ui
+        {
+            if (usize(ui) < uf_apps.len) {
+                const UfAppRec ur = uf_apps[usize(ui)];
+                const u32 ar = ur.arity <= 8 ? ur.arity : 8;
+                wire.write_u32_le(reply, uw, ur.uf_id);
+                wire.write_u32_le(reply, uw, ar);
+                wire.write_u32_le(reply, uw, ur.res_lvar);
+                for (u32 ai = 0; ai < ar; ai++)
+                invariant ai <= ar
+                invariant uw.cap == reply.len
+                decreases ar - ai
+                {
+                    if (ai < 8) {
+                        wire.write_u32_le(reply, uw, ur.arg_lvars[usize(ai)]);
+                    }
+                }
+            }
+        }
+        wire.write_u32_le(reply, uw, bm.ext_pair_cnt);
+        for (u32 ei = 0; ei < bm.ext_pair_cnt; ei++)
+        invariant ei <= bm.ext_pair_cnt
+        invariant uw.cap == reply.len
+        decreases bm.ext_pair_cnt - ei
+        {
+            if (usize(ei) < ext_pairs.len) {
+                wire.write_u32_le(reply, uw, ext_pairs[usize(ei)].lhs_orig);
+                wire.write_u32_le(reply, uw, ext_pairs[usize(ei)].rhs_orig);
+                wire.write_u32_le(reply, uw, ext_pairs[usize(ei)].w_lvar);
+            }
+        }
+        if (uw.overflow || uw.pos > 0xFFFF_FFFF) {
+            const u32 need = sub_total <= 0xFFFF_FFFF - sub_qlen32 - 65_536 ? sub_total + sub_qlen32 + 65_536 : 4_194_304;
+            wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, need);
             return status.TRANSPORT_OK;
         }
+        const u32 full_total = u32(uw.pos);
+        const u32 full_plen = full_total >= 64 ? full_total - 64 : 0;
+        wire.write_reply_header(reply, full_total, status.VERDICT_UNSAT, status.REASON_NONE, fuel.used, 0, 0, 64, full_plen, 0, full_total);
+        return status.TRANSPORT_OK;
     }
 
     // On SAT: fail closed if incomplete quantifier instantiation was used!

@@ -166,6 +166,92 @@ namespace Rhenium
 		Farkas = 2,
 	};
 
+	enum class SmtProofBindingKind : std::uint32_t
+	{
+		None         = 0,
+		BoolTseitin  = 1,
+		BvAig        = 2,
+		LiaFarkas    = 3,
+		IntViaBv     = 4,
+		TrivialConst = 5,
+	};
+
+	struct SmtBvDivAuxBinding
+	{
+		std::uint32_t              node_id   = 0;
+		bool                       is_signed = false;
+		std::uint32_t              width     = 0;
+		std::vector<std::uint32_t> uq_sat_vars;
+		std::vector<std::uint32_t> ur_sat_vars;
+	};
+
+	struct SmtLiaAuxBinding
+	{
+		std::uint32_t kind    = 0;  // 1=ITE, 2=DIV_CONST, 3=DIV_SYM, 4=MUL
+		std::uint32_t v0      = 0;
+		std::uint32_t v1      = 0;
+		std::uint32_t v2      = 0;
+		std::uint32_t node_id = 0;
+		std::uint32_t flag    = 0;
+	};
+
+	struct SmtLiaDisjOrigin
+	{
+		std::uint32_t kind = 0;  // 1=FORMULA, 2=ITE_AUX, 3=DIV_SIGN
+		std::uint32_t a    = 0;
+		std::uint32_t b    = 0;
+	};
+
+	struct SmtProofBinding
+	{
+		SmtProofBindingKind                        kind          = SmtProofBindingKind::None;
+		std::uint32_t                              int_bv_width  = 0;
+		bool                                       int_bv_signed = false;
+		std::vector<std::vector<std::uint32_t>>    var_sat_vars;
+		std::vector<std::pair<SmtUInt128, SmtUInt128>> int_bv_bounds;
+		std::vector<SmtBvDivAuxBinding>            div_aux;
+		std::vector<SmtLiaAuxBinding>              lia_aux;
+		std::vector<SmtLiaDisjOrigin>              lia_disj_origins;
+	};
+
+	struct SmtUfOriginRec
+	{
+		std::uint32_t kind = 0;  // 1=VAR, 2=BIND, 3=BASE_READ, 4=APP, 5=EXT_KEY, 6=FORALL_SK
+		std::uint32_t a    = 0;
+		std::uint32_t b    = 0;
+	};
+
+	struct SmtUfBaseReadRec
+	{
+		std::uint32_t arr_var   = 0;
+		std::uint32_t idx_lnode = 0;
+		std::uint32_t idx_lvar  = 0;
+		std::uint32_t val_lvar  = 0;
+	};
+
+	struct SmtUfAppRec
+	{
+		std::uint32_t              uf_id    = 0;
+		std::uint32_t              res_lvar = 0;
+		std::vector<std::uint32_t> arg_lvars;
+	};
+
+	struct SmtUfExtPairRec
+	{
+		std::uint32_t lhs_orig = 0;
+		std::uint32_t rhs_orig = 0;
+		std::uint32_t w_lvar   = 0;
+	};
+
+	struct SmtUfLoweringWrapper
+	{
+		std::vector<std::uint8_t>     sub_query_bytes;
+		std::vector<SmtUfOriginRec>   lvar_origins;
+		std::vector<SmtUfBaseReadRec> base_reads;
+		std::vector<SmtUfAppRec>      uf_apps;
+		std::vector<SmtUfExtPairRec>  ext_pairs;
+	};
+
 	struct SmtModelValue
 	{
 		SmtSortKind kind      = SmtSortKind::Int;
@@ -203,6 +289,8 @@ namespace Rhenium
 		bool                                   has_model = false;
 		std::optional<KernelRupCertificate>    rup_proof;
 		std::optional<KernelFarkasCertificate> farkas_proof;
+		SmtProofBinding                        proof_binding;
+		std::optional<SmtUfLoweringWrapper>    uf_wrapper;
 	};
 
 	// Encode a typed `SmtQuery` into canonical RSMT v1 binary wire bytes.
@@ -213,6 +301,16 @@ namespace Rhenium
 		std::vector<std::uint8_t>&  out_bytes,
 		std::vector<SmtVarId>&      canonical_vars,
 		std::string&                error_out
+	);
+
+	// Decode an RSMT v1 binary query packet back into a typed `SmtQuery`.
+	bool DecodeSmtQueryWire(
+		const std::uint8_t*    data,
+		std::size_t            size,
+		SmtQuery&              out_query,
+		std::vector<SmtVarId>& out_canonical_vars,
+		std::uint64_t&         out_vc_hash,
+		std::string&           error_out
 	);
 
 	// Decode an RSMR v1 binary reply emitted by `rhn_smt_solve`.
@@ -238,5 +336,16 @@ namespace Rhenium
 	std::vector<SmtCounterexampleEntry> FormatDecodedSmtModel(
 		const SmtQuery&        query,
 		const DecodedSmtModel& model
+	);
+
+	// Remap a Farkas certificate's variable IDs from canonical wire order (or UF-lowered
+	// sub-query variable space when `uf_wrapper != nullptr`) back into the original
+	// `SmtQuery`'s `SmtVarId` space, shifting solver-internal and lowered auxiliary vars
+	// above `query_var_count` to avoid collisions. Call after `VerifySmtProofAgainstQuery`.
+	void RemapFarkasCertificateVarsToQuery(
+		KernelFarkasCertificate&     cert,
+		std::uint32_t                query_var_count,
+		const std::vector<SmtVarId>& canonical_vars,
+		const SmtUfLoweringWrapper*  uf_wrapper = nullptr
 	);
 }  // namespace Rhenium

@@ -498,11 +498,12 @@ modifies a
 
 /// Exact unsigned division `|a| = q * |b| + r` (`0 <= r < |b|`).
 pub void bi_divmod_abs(const BigInt a, const BigInt b, out BigInt out_q, out BigInt out_r)
+requires b.len > 0
 modifies out_q, out_r
 {
     out_q = bi_zero();
     out_r = bi_abs(a);
-    if (b.len == 0 || bi_cmp_abs(a, b) < 0) {
+    if (bi_cmp_abs(a, b) < 0) {
         return;
     }
     if (bi_abs_is_one(b)) {
@@ -630,12 +631,18 @@ pub BigRat br_neg(const BigRat a)
     return r;
 }
 
-pub void br_norm(out BigRat r)
-modifies r
+pub void br_norm(out BigRat r, out bool ovf)
+modifies r, ovf
 {
     bi_norm(r.num);
     bi_norm(r.den);
-    if (r.num.len == 0 || r.den.len == 0) {
+    if (r.den.len == 0) {
+        ovf = true;
+        r.num = bi_zero();
+        r.den = bi_one();
+        return;
+    }
+    if (r.num.len == 0) {
         r.num = bi_zero();
         r.den = bi_one();
         return;
@@ -700,7 +707,7 @@ modifies ovf
         r.den = bi_mul(a.den, b.den, ovf);
     }
     if (!ovf) {
-        br_norm(r);
+        br_norm(r, ovf);
     }
     return r;
 }
@@ -714,6 +721,10 @@ modifies ovf
 pub BigRat br_mul(const BigRat a, const BigRat b, out bool ovf)
 modifies ovf
 {
+    if (a.den.len == 0 || b.den.len == 0) {
+        ovf = true;
+        return br_zero();
+    }
     if (a.num.len == 0 || b.num.len == 0) {
         return br_zero();
     }
@@ -721,7 +732,7 @@ modifies ovf
     r.num = bi_mul(a.num, b.num, ovf);
     r.den = bi_mul(a.den, b.den, ovf);
     if (!ovf) {
-        br_norm(r);
+        br_norm(r, ovf);
     }
     return r;
 }
@@ -729,14 +740,18 @@ modifies ovf
 pub BigRat br_div(const BigRat a, const BigRat b, out bool ovf)
 modifies ovf
 {
-    if (a.num.len == 0 || b.num.len == 0) {
+    if (a.den.len == 0 || b.den.len == 0 || b.num.len == 0) {
+        ovf = true;
+        return br_zero();
+    }
+    if (a.num.len == 0) {
         return br_zero();
     }
     BigRat r = br_zero();
     r.num = bi_mul(a.num, b.den, ovf);
     r.den = bi_mul(a.den, b.num, ovf);
     if (!ovf) {
-        br_norm(r);
+        br_norm(r, ovf);
     }
     return r;
 }
@@ -744,6 +759,10 @@ modifies ovf
 pub BigInt br_floor(const BigRat a, out bool ovf)
 modifies ovf
 {
+    if (a.den.len == 0) {
+        ovf = true;
+        return bi_zero();
+    }
     if (bi_is_one(a.den)) {
         return a.num;
     }
@@ -765,6 +784,10 @@ modifies ovf
 pub BigInt br_ceil(const BigRat a, out bool ovf)
 modifies ovf
 {
+    if (a.den.len == 0) {
+        ovf = true;
+        return bi_zero();
+    }
     if (bi_is_one(a.den)) {
         return a.num;
     }

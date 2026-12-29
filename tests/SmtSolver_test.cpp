@@ -295,6 +295,42 @@ namespace
 			auto ext = CreateExternalSmtLibBackend(crash_script.string());
 			EXPECT_EQ(ext->Check(q, 12345).verdict, SmtVerdict::Unknown);
 		}
+		// Post-UNSAT non-zero exit (e.g. solver errors on trailing `(get-model)` after `unsat`)
+		// must still be accepted as Unsat while keeping crash/empty output as Unknown.
+		{
+			const fs::path unsat_nonzero_script = temp.Path() / "fake_unsat_nonzero.sh";
+			{
+				std::ofstream f(unsat_nonzero_script);
+				f << "#!/bin/sh\ncat > /dev/null\necho unsat\necho '(error \"no model\")'\nexit 1\n";
+			}
+			chmod(unsat_nonzero_script.c_str(), 0755);
+			auto ext = CreateExternalSmtLibBackend(unsat_nonzero_script.string());
+			EXPECT_EQ(ext->Check(q, 12345).verdict, SmtVerdict::Unsat);
+		}
+		// Large SMT-LIB2 script (>128 KiB, exceeding Linux 64 KiB pipe buffer) with a child
+		// that writes output while reading stdin must not deadlock under bidirectional poll().
+		{
+			const fs::path large_io_script = temp.Path() / "fake_large_io.sh";
+			{
+				std::ofstream f(large_io_script);
+				f << "#!/bin/sh\n"
+				  << "echo unsat\n"
+				  << "dd if=/dev/zero bs=4096 count=20 2>/dev/null | tr '\\0' ' '\n"
+				  << "cat > /dev/null\n";
+			}
+			chmod(large_io_script.c_str(), 0755);
+			SmtQuery big_q;
+			SmtExprId sum = big_q.IntConst(0);
+			for (int i = 0; i < 400; ++i)
+			{
+				const SmtVarId v = big_q.AddVar("big_var_name_padding_" + std::to_string(i), 32, false);
+				big_q.AddPremise(big_q.Binary(SmtExprKind::Le, big_q.Var(v), big_q.IntConst(10)));
+				sum = big_q.Binary(SmtExprKind::Add, sum, big_q.Var(v));
+			}
+			big_q.SetGoal(big_q.Binary(SmtExprKind::Ge, sum, big_q.IntConst(0)));
+			auto ext = CreateExternalSmtLibBackend(large_io_script.string());
+			EXPECT_EQ(ext->Check(big_q, 12345).verdict, SmtVerdict::Unsat);
+		}
 		{
 			auto none = CreateSmtBackend(SmtOptions{"none", 1000});
 			EXPECT_EQ(none, nullptr);

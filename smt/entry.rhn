@@ -148,7 +148,12 @@ export c u32 rhn_smt_solve(
     if (has_false_premise || goal_is_true) {
         wire.ReplyWriter rw = { .pos = 64, .cap = reply.len, .overflow = false };
         const bool ok = wire.write_empty_clause_rup_proof(reply, rw, qv.vc_hash);
-        if (!ok || rw.pos > 0xFFFF_FFFF) {
+        if (ok && !rw.overflow && rw.pos >= 88 && reply.len >= 72) {
+            reply[70] = u8(status.PROOF_FLAG_HAS_BINDING & 0xFF);
+            reply[71] = u8((status.PROOF_FLAG_HAS_BINDING >> 8) & 0xFF);
+            wire.write_u32_le(reply, rw, status.BIND_TRIVIAL_CONST);
+        }
+        if (!ok || rw.overflow || rw.pos > 0xFFFF_FFFF) {
             wire.write_reply_header(
                 reply,
                 64,

@@ -63,7 +63,7 @@ RHENIUMC=/usr/bin/rheniumc \
 
 Rhenium discharges 90–95%+ of proof obligations in microseconds using its Tier-1 SSA abstract interpreter, and resolves remaining bitvector, arithmetic, array, UF, and bounded-quantifier obligations in-process using its **self-hosted SMT solver written in pure verified Rhenium** (`--smt-solver=rhenium`, the default under `--smt-solver=auto` when `RHENIUM_SMT_SOLVER` is unset; `--smt-solver=builtin` is accepted as an alias). **Zero external SMT binaries are required on `PATH`.**
 
-The self-hosted solver (`smt/*.rhn`) is compiled and proved by the solver-free Stage-0 seed (`rheniumc_stage0 --smt-solver=none --no-abort-alloc`), linked into `rheniumc`, and verified bit-exact across Stages 1, 2, and 4.
+The self-hosted solver (`smt/*.rhn`) is compiled and proved by the solver-free Stage-0 seed (`rheniumc_stage0 --smt-solver=none --no-abort-alloc`), linked into `rheniumc`, and self-verified in Stage 4 with `--smt-solver=rhenium --strict-kernel --verify-translation` (12/12 strict `.rhcert` v4 certificates verified and 26/26 Stage-1 == Stage-2 == Stage-4 artifacts bit-exact).
 
 For offline cross-checking against external SMT-LIB2 solvers (`z3`, `cvc5`, or `bitwuzla`), you can explicitly opt in via `--smt-solver` or `RHENIUM_SMT_SOLVER`:
 

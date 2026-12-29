@@ -1,15 +1,18 @@
 #include "ProofCache.h"
 
+#include "SmtProofChecker.h"
+#include "SmtWire.h"
+
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace Rhenium
@@ -17,87 +20,18 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]        = {'R', 'V', 'C', '\0'};
-		constexpr std::uint32_t kFormatVersion   = 3;
-		constexpr std::uint32_t kMaxCacheEntries = 262144;
-		constexpr std::uint32_t kMaxModelValues  = 1024;
-		constexpr std::uint32_t kMaxStringBytes  = 4096;
-		constexpr std::uint32_t kMaxFarkasItems  = 65536;
+		constexpr std::uint32_t kFormatVersion   = 4u;
+		constexpr std::uint32_t kMaxCacheEntries = 262144u;
+		constexpr std::uint32_t kMaxStringBytes  = 4096u;
+		constexpr std::uint32_t kMaxReplyBytes   = 8u * 1024u * 1024u;
+		constexpr char          kSchemaDomain[]  = "RHN-RVC-v4-RSMT1-RSPF1";
 
 		void WriteU8(std::vector<std::uint8_t>& buf, std::uint8_t v) { buf.push_back(v); }
 
 		void WriteU32(std::vector<std::uint8_t>& buf, std::uint32_t v)
 		{
-			for (unsigned s = 0; s < 32; s += 8)
+			for (unsigned s = 0; s < 32u; s += 8u)
 				buf.push_back(static_cast<std::uint8_t>((v >> s) & 0xffu));
-		}
-
-		void WriteU64(std::vector<std::uint8_t>& buf, std::uint64_t v)
-		{
-			for (unsigned s = 0; s < 64; s += 8)
-				buf.push_back(static_cast<std::uint8_t>((v >> s) & 0xffu));
-		}
-
-		void WriteI128(std::vector<std::uint8_t>& buf, KernelInt128 v)
-		{
-			const KernelUInt128 u = static_cast<KernelUInt128>(v);
-			WriteU64(buf, static_cast<std::uint64_t>(u));
-			WriteU64(buf, static_cast<std::uint64_t>(u >> 64));
-		}
-
-		void WriteLinearConstraint(
-			std::vector<std::uint8_t>&    buf,
-			const KernelLinearConstraint& c
-		)
-		{
-			WriteU32(buf, static_cast<std::uint32_t>(c.terms.size()));
-			for (const auto& [var_id, coeff]: c.terms)
-			{
-				WriteU32(buf, var_id);
-				WriteI128(buf, coeff);
-			}
-			WriteI128(buf, c.rhs);
-		}
-
-		void WriteFarkas(std::vector<std::uint8_t>& buf, const KernelFarkasCertificate& fc)
-		{
-			WriteU32(buf, static_cast<std::uint32_t>(fc.base_constraints.size()));
-			for (const auto& c: fc.base_constraints)
-				WriteLinearConstraint(buf, c);
-			WriteU32(buf, static_cast<std::uint32_t>(fc.disjunctions.size()));
-			for (const auto& [lhs, rhs]: fc.disjunctions)
-			{
-				WriteU32(buf, static_cast<std::uint32_t>(lhs.size()));
-				for (const auto& c: lhs)
-					WriteLinearConstraint(buf, c);
-				WriteU32(buf, static_cast<std::uint32_t>(rhs.size()));
-				for (const auto& c: rhs)
-					WriteLinearConstraint(buf, c);
-			}
-			WriteU32(buf, static_cast<std::uint32_t>(fc.nodes.size()));
-			for (const auto& n: fc.nodes)
-			{
-				WriteU8(buf, static_cast<std::uint8_t>(n.kind));
-				WriteU32(buf, static_cast<std::uint32_t>(n.farkas.multipliers.size()));
-				for (const auto& [ci, w]: n.farkas.multipliers)
-				{
-					WriteU32(buf, ci);
-					WriteI128(buf, w);
-				}
-				WriteU32(buf, n.split_var);
-				WriteI128(buf, n.split_floor);
-				WriteU32(buf, n.disjunction_index);
-				WriteU32(buf, n.left_child);
-				WriteU32(buf, n.right_child);
-				WriteU32(buf, static_cast<std::uint32_t>(n.small_domain_boxes.size()));
-				for (const auto& [vid, iv]: n.small_domain_boxes)
-				{
-					WriteU32(buf, vid);
-					WriteI128(buf, iv.lo);
-					WriteI128(buf, iv.hi);
-				}
-			}
-			WriteU32(buf, fc.root);
-			WriteU64(buf, fc.vc_hash);
 		}
 
 		void WriteString(std::vector<std::uint8_t>& buf, std::string_view s)
@@ -105,6 +39,12 @@ namespace Rhenium
 			WriteU32(buf, static_cast<std::uint32_t>(s.size()));
 			for (char c: s)
 				buf.push_back(static_cast<std::uint8_t>(c));
+		}
+
+		void WriteBytes(std::vector<std::uint8_t>& buf, const std::vector<std::uint8_t>& bytes)
+		{
+			WriteU32(buf, static_cast<std::uint32_t>(bytes.size()));
+			buf.insert(buf.end(), bytes.begin(), bytes.end());
 		}
 
 		class Reader
@@ -120,7 +60,7 @@ namespace Rhenium
 
 			std::uint8_t U8()
 			{
-				if (!m_ok || m_pos + 1 > m_size)
+				if (!m_ok || m_pos + 1u > m_size)
 				{
 					m_ok = false;
 					return 0;
@@ -130,167 +70,52 @@ namespace Rhenium
 
 			std::uint32_t U32()
 			{
-				if (!m_ok || m_pos + 4 > m_size)
+				if (!m_ok || m_pos + 4u > m_size)
 				{
 					m_ok = false;
 					return 0;
 				}
 				std::uint32_t v = 0;
-				for (unsigned s = 0; s < 32; s += 8)
+				for (unsigned s = 0; s < 32u; s += 8u)
 					v |= static_cast<std::uint32_t>(m_data[m_pos++]) << s;
 				return v;
 			}
 
-			std::uint64_t U64()
+			std::array<std::uint8_t, 32> Digest32()
 			{
-				if (!m_ok || m_pos + 8 > m_size)
+				std::array<std::uint8_t, 32> out{};
+				if (!m_ok || m_pos + 32u > m_size)
 				{
 					m_ok = false;
-					return 0;
+					return out;
 				}
-				std::uint64_t v = 0;
-				for (unsigned s = 0; s < 64; s += 8)
-					v |= static_cast<std::uint64_t>(m_data[m_pos++]) << s;
-				return v;
-			}
-
-			KernelInt128 I128()
-			{
-				const std::uint64_t lo = U64();
-				const std::uint64_t hi = U64();
-				return static_cast<KernelInt128>(
-					(static_cast<KernelUInt128>(hi) << 64) | static_cast<KernelUInt128>(lo)
-				);
-			}
-
-			KernelLinearConstraint ReadLinearConstraint()
-			{
-				KernelLinearConstraint c;
-				const std::uint32_t    n = U32();
-				if (!m_ok || n > kMaxFarkasItems)
-				{
-					m_ok = false;
-					return c;
-				}
-				c.terms.reserve(n);
-				for (std::uint32_t i = 0; i < n && m_ok; ++i)
-				{
-					const std::uint32_t vid   = U32();
-					const KernelInt128  coeff = I128();
-					c.terms.emplace_back(vid, coeff);
-				}
-				c.rhs = I128();
-				return c;
-			}
-
-			KernelFarkasCertificate ReadFarkas()
-			{
-				KernelFarkasCertificate fc;
-				const std::uint32_t     bc = U32();
-				if (!m_ok || bc > kMaxFarkasItems)
-				{
-					m_ok = false;
-					return fc;
-				}
-				fc.base_constraints.reserve(bc);
-				for (std::uint32_t i = 0; i < bc && m_ok; ++i)
-					fc.base_constraints.push_back(ReadLinearConstraint());
-				const std::uint32_t dc = U32();
-				if (!m_ok || dc > kMaxFarkasItems)
-				{
-					m_ok = false;
-					return fc;
-				}
-				fc.disjunctions.reserve(dc);
-				for (std::uint32_t i = 0; i < dc && m_ok; ++i)
-				{
-					const std::uint32_t ln = U32();
-					if (!m_ok || ln > kMaxFarkasItems)
-					{
-						m_ok = false;
-						return fc;
-					}
-					std::vector<KernelLinearConstraint> lhs;
-					lhs.reserve(ln);
-					for (std::uint32_t j = 0; j < ln && m_ok; ++j)
-						lhs.push_back(ReadLinearConstraint());
-					const std::uint32_t rn = U32();
-					if (!m_ok || rn > kMaxFarkasItems)
-					{
-						m_ok = false;
-						return fc;
-					}
-					std::vector<KernelLinearConstraint> rhs;
-					rhs.reserve(rn);
-					for (std::uint32_t j = 0; j < rn && m_ok; ++j)
-						rhs.push_back(ReadLinearConstraint());
-					fc.disjunctions.emplace_back(std::move(lhs), std::move(rhs));
-				}
-				const std::uint32_t nc = U32();
-				if (!m_ok || nc > kMaxFarkasItems)
-				{
-					m_ok = false;
-					return fc;
-				}
-				fc.nodes.reserve(nc);
-				for (std::uint32_t i = 0; i < nc && m_ok; ++i)
-				{
-					KernelProofNode n;
-					const std::uint8_t k = U8();
-					if (k > static_cast<std::uint8_t>(KernelProofNode::Kind::SmallDomainCheck))
-					{
-						m_ok = false;
-						return fc;
-					}
-					n.kind = static_cast<KernelProofNode::Kind>(k);
-					const std::uint32_t wc = U32();
-					if (!m_ok || wc > kMaxFarkasItems)
-					{
-						m_ok = false;
-						return fc;
-					}
-					n.farkas.multipliers.reserve(wc);
-					for (std::uint32_t j = 0; j < wc && m_ok; ++j)
-					{
-						const std::uint32_t ci = U32();
-						const KernelInt128  w  = I128();
-						n.farkas.multipliers.emplace_back(ci, w);
-					}
-					n.split_var         = U32();
-					n.split_floor       = I128();
-					n.disjunction_index = U32();
-					n.left_child        = U32();
-					n.right_child       = U32();
-					const std::uint32_t bcnt = U32();
-					if (!m_ok || bcnt > kMaxFarkasItems)
-					{
-						m_ok = false;
-						return fc;
-					}
-					n.small_domain_boxes.reserve(bcnt);
-					for (std::uint32_t j = 0; j < bcnt && m_ok; ++j)
-					{
-						const std::uint32_t vid = U32();
-						const KernelInt128  lo  = I128();
-						const KernelInt128  hi  = I128();
-						n.small_domain_boxes.emplace_back(vid, KernelInterval{lo, hi});
-					}
-					fc.nodes.push_back(std::move(n));
-				}
-				fc.root    = U32();
-				fc.vc_hash = U64();
-				return fc;
+				std::memcpy(out.data(), m_data + m_pos, 32u);
+				m_pos += 32u;
+				return out;
 			}
 
 			std::string String()
 			{
 				const std::uint32_t len = U32();
-				if (!m_ok || len > kMaxStringBytes || m_pos + len > m_size)
+				if (!m_ok || len > kMaxStringBytes || len > m_size - m_pos)
 				{
 					m_ok = false;
 					return {};
 				}
 				std::string out(reinterpret_cast<const char*>(m_data + m_pos), len);
+				m_pos += len;
+				return out;
+			}
+
+			std::vector<std::uint8_t> Bytes(std::uint32_t max_len)
+			{
+				const std::uint32_t len = U32();
+				if (!m_ok || len > max_len || len > m_size - m_pos)
+				{
+					m_ok = false;
+					return {};
+				}
+				std::vector<std::uint8_t> out(m_data + m_pos, m_data + m_pos + len);
 				m_pos += len;
 				return out;
 			}
@@ -301,6 +126,106 @@ namespace Rhenium
 			std::size_t         m_pos  = 0;
 			bool                m_ok   = true;
 		};
+
+		// Compute canonical alpha-invariant 256-bit SHA-256 key directly from the
+		// canonical RSMT v1 wire encoding of `query` (with vc_hash zeroed in header).
+		bool ComputeCanonicalQueryDigest(
+			const SmtQuery&               query,
+			std::array<std::uint8_t, 32>& out_digest,
+			std::vector<SmtVarId>&        out_canonical_vars
+		)
+		{
+			std::vector<std::uint8_t> wire_bytes;
+			std::string               err;
+			if (!EncodeSmtQueryWire(query, 0u, wire_bytes, out_canonical_vars, err))
+				return false;
+			std::vector<std::uint8_t> preimage;
+			preimage.reserve(sizeof(kSchemaDomain) + wire_bytes.size());
+			preimage.insert(
+				preimage.end(),
+				reinterpret_cast<const std::uint8_t*>(kSchemaDomain),
+				reinterpret_cast<const std::uint8_t*>(kSchemaDomain) + sizeof(kSchemaDomain)
+			);
+			preimage.insert(preimage.end(), wire_bytes.begin(), wire_bytes.end());
+			out_digest = Sha256(preimage.data(), preimage.size());
+			return true;
+		}
+
+		// Independently replay a cached RSMR v1 reply against the live `SmtQuery`.
+		bool ReplayCachedEntry(
+			const SmtQuery&              query,
+			const std::vector<SmtVarId>& canonical_vars,
+			std::uint64_t                vc_hash,
+			std::string_view             solver_version,
+			const CachedVcEntry&         entry,
+			SmtResult&                   out_res
+		)
+		{
+			if (entry.reply_wire.size() < kWireHeaderBytes)
+				return false;
+			DecodedSmtReply decoded;
+			std::string     err;
+			if (!DecodeSmtReplyWire(
+					entry.reply_wire.data(),
+					entry.reply_wire.size(),
+					query,
+					canonical_vars,
+					0u,
+					decoded,
+					err
+				))
+				return false;
+
+			out_res                     = SmtResult{};
+			out_res.solver_version      = std::string(solver_version);
+			out_res.vc_hash             = vc_hash;
+			out_res.cache_hit           = true;
+			out_res.verified_reply_wire = entry.reply_wire;
+
+			if (entry.verdict == SmtVerdict::Unsat)
+			{
+				if (decoded.verdict != SmtWireVerdict::Unsat)
+					return false;
+				if (!VerifySmtProofAgainstQuery(query, canonical_vars, 0u, decoded, err))
+					return false;
+				if (decoded.rup_proof.has_value())
+				{
+					decoded.rup_proof->vc_hash = vc_hash;
+					out_res.verdict            = SmtVerdict::Unsat;
+					out_res.rup_proof          = std::move(decoded.rup_proof);
+					out_res.proof_verified     = true;
+					return true;
+				}
+				if (decoded.farkas_proof.has_value())
+				{
+					RemapFarkasCertificateVarsToQuery(
+						*decoded.farkas_proof,
+						static_cast<std::uint32_t>(query.Vars().size()),
+						canonical_vars,
+						decoded.uf_wrapper ? &*decoded.uf_wrapper : nullptr
+					);
+					decoded.farkas_proof->vc_hash = vc_hash;
+					out_res.verdict               = SmtVerdict::Unsat;
+					out_res.proof                 = std::move(decoded.farkas_proof);
+					out_res.proof_verified        = true;
+					return true;
+				}
+				return false;
+			}
+
+			if (entry.verdict == SmtVerdict::Sat)
+			{
+				if (decoded.verdict != SmtWireVerdict::Sat || !decoded.has_model)
+					return false;
+				if (!EvaluateSmtQueryModel(query, decoded.model, err))
+					return false;
+				out_res.verdict = SmtVerdict::Sat;
+				out_res.model   = FormatDecodedSmtModel(query, decoded.model);
+				return true;
+			}
+
+			return false;
+		}
 	}  // namespace
 
 	bool ProofCache::LoadFromFile(const std::string& path)
@@ -324,22 +249,20 @@ namespace Rhenium
 			if (in.eof())
 				break;
 		}
-		if (in.bad())
+		if (in.bad() || bytes.size() < 40u)
 			return false;
-		if (bytes.size() < 40)
-			return false;
-		if (std::memcmp(bytes.data(), kMagic, 4) != 0)
+		if (std::memcmp(bytes.data(), kMagic, 4u) != 0)
 			return false;
 
-		Reader              hdr(bytes.data() + 4, 4);
+		Reader              hdr(bytes.data() + 4u, 4u);
 		const std::uint32_t version = hdr.U32();
 		if (version != kFormatVersion)
 			return false;
-		const auto actual_digest = Sha256(bytes.data() + 40, bytes.size() - 40);
-		if (std::memcmp(bytes.data() + 8, actual_digest.data(), 32) != 0)
+		const auto actual_digest = Sha256(bytes.data() + 40u, bytes.size() - 40u);
+		if (std::memcmp(bytes.data() + 8u, actual_digest.data(), 32u) != 0)
 			return false;
 
-		Reader body(bytes.data() + 40, bytes.size() - 40);
+		Reader              body(bytes.data() + 40u, bytes.size() - 40u);
 		const std::uint32_t count = body.U32();
 		if (!body.Ok() || count > kMaxCacheEntries)
 			return false;
@@ -349,25 +272,15 @@ namespace Rhenium
 		for (std::uint32_t i = 0; i < count && body.Ok(); ++i)
 		{
 			Key key;
-			key.vc_hash        = body.U64();
-			key.solver_version = body.String();
+			key.query_sha256        = body.Digest32();
+			key.solver_version      = body.String();
 			const std::uint8_t vtag = body.U8();
-			if (vtag != 0 && vtag != 1)
+			if (vtag != 0u && vtag != 1u)
 				return false;
 			CachedVcEntry entry;
-			entry.verdict = vtag == 0 ? SmtVerdict::Unsat : SmtVerdict::Sat;
-			const std::uint32_t mcount = body.U32();
-			if (!body.Ok() || mcount > kMaxModelValues)
-				return false;
-			entry.canonical_values.reserve(mcount);
-			for (std::uint32_t m = 0; m < mcount && body.Ok(); ++m)
-				entry.canonical_values.push_back(body.String());
-			const std::uint8_t has_proof = body.U8();
-			if (has_proof > 1)
-				return false;
-			if (has_proof == 1)
-				entry.proof = body.ReadFarkas();
-			if (!body.Ok())
+			entry.verdict    = (vtag == 0u) ? SmtVerdict::Unsat : SmtVerdict::Sat;
+			entry.reply_wire = body.Bytes(kMaxReplyBytes);
+			if (!body.Ok() || entry.reply_wire.size() < kWireHeaderBytes)
 				return false;
 			loaded.emplace(std::move(key), std::move(entry));
 		}
@@ -394,8 +307,8 @@ namespace Rhenium
 			snapshot.end(),
 			[](const auto& a, const auto& b)
 			{
-				if (a.first.vc_hash != b.first.vc_hash)
-					return a.first.vc_hash < b.first.vc_hash;
+				if (a.first.query_sha256 != b.first.query_sha256)
+					return a.first.query_sha256 < b.first.query_sha256;
 				return a.first.solver_version < b.first.solver_version;
 			}
 		);
@@ -404,26 +317,15 @@ namespace Rhenium
 		WriteU32(payload, static_cast<std::uint32_t>(snapshot.size()));
 		for (const auto& [k, e]: snapshot)
 		{
-			WriteU64(payload, k.vc_hash);
+			payload.insert(payload.end(), k.query_sha256.begin(), k.query_sha256.end());
 			WriteString(payload, k.solver_version);
 			WriteU8(payload, e.verdict == SmtVerdict::Unsat ? 0u : 1u);
-			WriteU32(payload, static_cast<std::uint32_t>(e.canonical_values.size()));
-			for (const std::string& v: e.canonical_values)
-				WriteString(payload, v);
-			if (e.proof)
-			{
-				WriteU8(payload, 1u);
-				WriteFarkas(payload, *e.proof);
-			}
-			else
-			{
-				WriteU8(payload, 0u);
-			}
+			WriteBytes(payload, e.reply_wire);
 		}
 
 		std::vector<std::uint8_t> full;
-		full.reserve(40 + payload.size());
-		full.insert(full.end(), kMagic, kMagic + 4);
+		full.reserve(40u + payload.size());
+		full.insert(full.end(), kMagic, kMagic + 4u);
 		WriteU32(full, kFormatVersion);
 		const auto digest = Sha256(payload.data(), payload.size());
 		full.insert(full.end(), digest.begin(), digest.end());
@@ -475,7 +377,12 @@ namespace Rhenium
 		std::string_view solver_version
 	) const
 	{
-		Key key{vc_hash, std::string(solver_version)};
+		std::array<std::uint8_t, 32> digest{};
+		std::vector<SmtVarId>        canonical_vars;
+		if (!ComputeCanonicalQueryDigest(query, digest, canonical_vars))
+			return std::nullopt;
+
+		Key           key{digest, std::string(solver_version)};
 		CachedVcEntry entry;
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
@@ -485,74 +392,44 @@ namespace Rhenium
 			entry = it->second;
 		}
 
-		SmtResult res;
-		res.verdict        = entry.verdict;
-		res.solver_version = std::string(solver_version);
-		res.vc_hash        = vc_hash;
-		res.cache_hit      = true;
-		res.proof          = entry.proof;
-		if (entry.verdict == SmtVerdict::Sat)
-		{
-			const std::vector<SmtVarId> order = CanonicalSmtVarOrder(query);
-			if (entry.canonical_values.size() != order.size())
-				return std::nullopt;
-			// Map canonical v0..vN values back to the querying VC's real source variable names
-			// in declaration order.
-			std::vector<std::string> by_var(query.Vars().size());
-			for (std::size_t ci = 0; ci < order.size(); ++ci)
-				if (order[ci] < by_var.size())
-					by_var[order[ci]] = entry.canonical_values[ci];
-			res.model.reserve(query.Vars().size());
-			for (std::size_t vi = 0; vi < query.Vars().size(); ++vi)
-				res.model.push_back(SmtCounterexampleEntry{query.Vars()[vi].name, by_var[vi]});
-		}
-		return res;
+		// ALWAYS replay the cached proof / model against the live `SmtQuery`!
+		SmtResult replayed;
+		if (!ReplayCachedEntry(query, canonical_vars, vc_hash, solver_version, entry, replayed))
+			return std::nullopt;
+		return replayed;
 	}
 
 	void ProofCache::Store(const SmtQuery& query, const SmtResult& result)
 	{
 		if (result.verdict != SmtVerdict::Unsat && result.verdict != SmtVerdict::Sat)
 			return;
-		if (result.vc_hash == 0 || result.solver_version.empty()
-		    || result.solver_version.size() > kMaxStringBytes)
+		if (result.solver_version.empty() || result.solver_version.size() > kMaxStringBytes)
 			return;
-		if (result.proof)
-		{
-			const auto& fc = *result.proof;
-			if (fc.base_constraints.size() > kMaxFarkasItems
-			    || fc.disjunctions.size() > kMaxFarkasItems
-			    || fc.nodes.size() > kMaxFarkasItems)
-				return;
-		}
+		if (result.verified_reply_wire.size() < kWireHeaderBytes
+		    || result.verified_reply_wire.size() > kMaxReplyBytes)
+			return;
+
+		std::array<std::uint8_t, 32> digest{};
+		std::vector<SmtVarId>        canonical_vars;
+		if (!ComputeCanonicalQueryDigest(query, digest, canonical_vars))
+			return;
 
 		CachedVcEntry entry;
-		entry.verdict = result.verdict;
-		entry.proof   = result.proof;
-		if (result.verdict == SmtVerdict::Sat)
-		{
-			std::unordered_map<std::string, std::string> by_name;
-			for (const auto& m: result.model)
-				by_name[m.name] = m.value;
-			const std::vector<SmtVarId> order = CanonicalSmtVarOrder(query);
-			if (order.size() > kMaxModelValues)
-				return;
-			entry.canonical_values.reserve(order.size());
-			for (SmtVarId vid: order)
-			{
-				if (vid >= query.Vars().size())
-					return;
-				const auto it = by_name.find(query.Vars()[vid].name);
-				if (it == by_name.end() || it->second.size() > kMaxStringBytes)
-					return;
-				entry.canonical_values.push_back(it->second);
-			}
-		}
+		entry.verdict    = result.verdict;
+		entry.reply_wire = result.verified_reply_wire;
+
+		// Only cache entries that independently replay cleanly against `query`!
+		SmtResult verify_tmp;
+		if (!ReplayCachedEntry(
+				query, canonical_vars, result.vc_hash, result.solver_version, entry, verify_tmp
+			))
+			return;
 
 		std::lock_guard<std::mutex> lock(m_mutex);
 		if (m_entries.size() >= kMaxCacheEntries)
 			return;
-		m_entries[Key{result.vc_hash, result.solver_version}] = std::move(entry);
-		m_dirty                                               = true;
+		m_entries[Key{digest, result.solver_version}] = std::move(entry);
+		m_dirty                                       = true;
 	}
 
 	std::size_t ProofCache::Size() const

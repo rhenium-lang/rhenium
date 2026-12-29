@@ -133,10 +133,31 @@ namespace
 		EXPECT_FALSE(cache.LoadFromFile(cache_file.string()));
 		EXPECT_EQ(cache.Size(), 0u);
 
-		// Concurrent Store/Lookup across 4 threads under ASan.
-		SmtQuery q;
-		const SmtVarId x = q.AddVar("x", 32, false);
-		q.SetGoal(q.Binary(SmtExprKind::Ge, q.Var(x), q.IntConst(0)));
+		// Concurrent Store/Lookup across 4 threads under ASan using real verified proofs.
+		auto solver = CreateBuiltinSmtBackend();
+		std::vector<SmtQuery>  queries(16);
+		std::vector<SmtResult> results(16);
+		for (int i = 0; i < 16; ++i)
+		{
+			SmtQuery&      q = queries[i];
+			const SmtVarId x = q.AddVar("x", 32, false);
+			q.AddPremise(q.Binary(SmtExprKind::Le, q.Var(x), q.IntConst(i + 1)));
+			q.SetGoal(q.Binary(SmtExprKind::Le, q.Var(x), q.IntConst(i + 10)));
+			results[i] = solver->Check(q, 50000);
+			ASSERT_EQ(results[i].verdict, SmtVerdict::Unsat);
+			ASSERT_FALSE(results[i].verified_reply_wire.empty());
+		}
+
+		// Forged proof-less UNSAT entry must NEVER be cached!
+		{
+			SmtResult forged;
+			forged.verdict        = SmtVerdict::Unsat;
+			forged.vc_hash        = 0x12345ULL;
+			forged.solver_version = "forged-v1";
+			cache.Store(queries[0], forged);
+			EXPECT_EQ(cache.Size(), 0u);
+		}
+
 		std::vector<std::thread> threads;
 		for (int t = 0; t < 4; ++t)
 		{
@@ -144,19 +165,22 @@ namespace
 			{
 				for (int i = 0; i < 64; ++i)
 				{
-					SmtResult r;
-					r.verdict        = SmtVerdict::Unsat;
-					r.vc_hash        = static_cast<std::uint64_t>(t * 1000 + i + 1);
-					r.solver_version = "v1";
-					cache.Store(q, r);
-					auto found = cache.Lookup(q, r.vc_hash, "v1");
+					const int idx = (t * 4 + i) % 16;
+					cache.Store(queries[idx], results[idx]);
+					auto found =
+						cache.Lookup(queries[idx], results[idx].vc_hash, results[idx].solver_version);
 					EXPECT_TRUE(found.has_value());
+					if (found.has_value())
+					{
+						EXPECT_EQ(found->verdict, SmtVerdict::Unsat);
+						EXPECT_TRUE(found->proof_verified);
+					}
 				}
 			});
 		}
 		for (auto& th: threads)
 			th.join();
-		EXPECT_EQ(cache.Size(), 256u);
+		EXPECT_EQ(cache.Size(), 16u);
 	}
 
 	TEST(RheniumProofCache, Pass11PersistsFarkasCertificatesInV3AndReportsWriteFailure)
@@ -253,5 +277,66 @@ namespace
 		ProofCache huge_reader;
 		EXPECT_FALSE(huge_reader.LoadFromFile(huge_file.string()));
 		EXPECT_EQ(huge_reader.Size(), 0u);
+	}
+
+	TEST(RheniumProofCache, FormatV4ReplaysBothRupAndFarkasAndRejectsWrongQueryOrTamperedProof)
+	{
+		TempDirectory  temp;
+		const fs::path cache_file = temp.Path() / "v4_replay.rvc";
+		auto           solver     = CreateBuiltinSmtBackend();
+
+		// 1. QF_BV UNSAT (RUP proof) + QF_LIA UNSAT (Farkas proof) both round-trip & replay!
+		SmtQuery q_bv;
+		const SmtVarId x = q_bv.AddBvVar("x", 16);
+		q_bv.SetGoal(
+			q_bv.Binary(
+				SmtExprKind::Eq,
+				q_bv.Binary(SmtExprKind::BvXor, q_bv.Var(x), q_bv.Var(x)),
+				q_bv.BvConst(16, 0)
+			)
+		);
+		const SmtResult r_bv = solver->Check(q_bv, 200000);
+		ASSERT_EQ(r_bv.verdict, SmtVerdict::Unsat);
+		ASSERT_TRUE(r_bv.rup_proof.has_value());
+
+		SmtQuery q_lia;
+		const SmtVarId a = q_lia.AddVar("a", 32, false);
+		q_lia.AddPremise(q_lia.Binary(SmtExprKind::Le, q_lia.Var(a), q_lia.IntConst(5)));
+		q_lia.SetGoal(q_lia.Binary(SmtExprKind::Le, q_lia.Var(a), q_lia.IntConst(6)));
+		const SmtResult r_lia = solver->Check(q_lia, 200000);
+		ASSERT_EQ(r_lia.verdict, SmtVerdict::Unsat);
+		ASSERT_TRUE(r_lia.proof.has_value());
+
+		ProofCache writer;
+		writer.Store(q_bv, r_bv);
+		writer.Store(q_lia, r_lia);
+		ASSERT_EQ(writer.Size(), 2u);
+		ASSERT_TRUE(writer.SaveToFile(cache_file.string()));
+
+		ProofCache reader;
+		ASSERT_TRUE(reader.LoadFromFile(cache_file.string()));
+		const auto hit_bv = reader.Lookup(q_bv, r_bv.vc_hash, r_bv.solver_version);
+		ASSERT_TRUE(hit_bv.has_value());
+		EXPECT_TRUE(hit_bv->cache_hit);
+		EXPECT_TRUE(hit_bv->proof_verified);
+		EXPECT_TRUE(hit_bv->rup_proof.has_value());
+
+		const auto hit_lia = reader.Lookup(q_lia, r_lia.vc_hash, r_lia.solver_version);
+		ASSERT_TRUE(hit_lia.has_value());
+		EXPECT_TRUE(hit_lia->cache_hit);
+		EXPECT_TRUE(hit_lia->proof_verified);
+		EXPECT_TRUE(hit_lia->proof.has_value());
+
+		// 2. Trying to store a valid proof from `q_bv` under an unrelated SAT query `q_false`
+		//    MUST be rejected because ProofCache v4 replays `VerifySmtProofAgainstQuery`!
+		SmtQuery q_false;
+		const SmtVarId z = q_false.AddBvVar("z", 16);
+		q_false.SetGoal(q_false.Binary(SmtExprKind::Eq, q_false.Var(z), q_false.BvConst(16, 1)));
+		SmtResult transplanted = r_bv;
+		transplanted.vc_hash   = CanonicalizeSmtQuery(q_false).hash;
+		ProofCache bad_cache;
+		bad_cache.Store(q_false, transplanted);
+		EXPECT_EQ(bad_cache.Size(), 0u);
+		EXPECT_FALSE(bad_cache.Lookup(q_false, transplanted.vc_hash, transplanted.solver_version).has_value());
 	}
 }  // namespace

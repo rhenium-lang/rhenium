@@ -1,3 +1,4 @@
+#include "SmtProofChecker.h"
 #include "SmtSolver.h"
 #include "SmtWire.h"
 #include "rhenium_smt.h"
@@ -35,11 +36,11 @@ namespace Rhenium
 				// Bounded progressive workspace & reply buffer sizing (max 16 MiB work, 8 MiB reply).
 				std::size_t work_words  = 65536u;   // 256 KiB initial workspace
 				std::size_t reply_bytes = 65536u;   // 64 KiB initial reply buffer
-				constexpr std::size_t kMaxWorkWords  = 4u * 1024u * 1024u;
 				constexpr std::size_t kMaxReplyBytes = 8u * 1024u * 1024u;
 
-				DecodedSmtReply decoded;
-				bool            got_reply = false;
+				DecodedSmtReply           decoded;
+				std::vector<std::uint8_t> raw_reply_slice;
+				bool                      got_reply = false;
 
 				for (unsigned attempt = 0; attempt < 5u; ++attempt)
 				{
@@ -70,14 +71,8 @@ namespace Rhenium
 						))
 						return res;
 
-					if (decoded.verdict == SmtWireVerdict::Unknown
-					    && decoded.reason == SmtWireReason::WorkspaceExhausted
-					    && decoded.work_high_water_words > 0
-					    && work_words < kMaxWorkWords)
-					{
-						work_words = std::min(work_words * 4u, kMaxWorkWords);
-						continue;
-					}
+					// Fixed-capacity scratch inside `smt/*.rhn` does not scale with `work_words`;
+					// only retry when `reply_bytes` was insufficient for the serialized model/proof.
 					if (decoded.verdict == SmtWireVerdict::Unknown
 					    && decoded.reason == SmtWireReason::ReplyBufferExhausted
 					    && reply_bytes < kMaxReplyBytes)
@@ -87,6 +82,16 @@ namespace Rhenium
 							next = decoded.required_reply_bytes;
 						reply_bytes = std::min(next, kMaxReplyBytes);
 						continue;
+					}
+					if (reply.size() >= kWireHeaderBytes)
+					{
+						const std::uint32_t total =
+							static_cast<std::uint32_t>(reply[8])
+							| (static_cast<std::uint32_t>(reply[9]) << 8u)
+							| (static_cast<std::uint32_t>(reply[10]) << 16u)
+							| (static_cast<std::uint32_t>(reply[11]) << 24u);
+						if (total >= kWireHeaderBytes && total <= reply.size())
+							raw_reply_slice.assign(reply.begin(), reply.begin() + total);
 					}
 					got_reply = true;
 					break;
@@ -105,60 +110,45 @@ namespace Rhenium
 					std::string eval_err;
 					if (!EvaluateSmtQueryModel(query, decoded.model, eval_err))
 						return res;
-					res.verdict = SmtVerdict::Sat;
-					res.model   = FormatDecodedSmtModel(query, decoded.model);
+					res.verdict             = SmtVerdict::Sat;
+					res.model               = FormatDecodedSmtModel(query, decoded.model);
+					res.verified_reply_wire = std::move(raw_reply_slice);
 					return res;
 				}
 
 				if (decoded.verdict == SmtWireVerdict::Unsat)
 				{
-					// NEVER trust a solver's UNSAT claim without independent ProofKernel verification!
+					// NEVER trust a solver's UNSAT claim without independent query-bound
+					// ProofKernel verification against the ORIGINAL typed `SmtQuery`!
 					std::string kerr;
+					if (!VerifySmtProofAgainstQuery(
+							query,
+							canonical_vars,
+							canonical.hash,
+							decoded,
+							kerr
+						))
+						return res;
 					if (decoded.rup_proof.has_value())
 					{
-						// Reject initial empty clauses unless the original query literally has a
-						// `BoolConst(false)` premise or `BoolConst(true)` goal!
-						bool has_initial_empty = false;
-						for (const KernelRupClause& c: decoded.rup_proof->initial_clauses)
-							if (c.lits.empty())
-							{
-								has_initial_empty = true;
-								break;
-							}
-						if (has_initial_empty)
-						{
-							bool query_trivially_unsat =
-								(query.Goal() < query.Exprs().size()
-								 && query.Exprs()[query.Goal()].kind == SmtExprKind::BoolConst
-								 && query.Exprs()[query.Goal()].bool_val);
-							if (!query_trivially_unsat)
-							{
-								for (SmtExprId pid: query.Premises())
-									if (pid < query.Exprs().size()
-									    && query.Exprs()[pid].kind == SmtExprKind::BoolConst
-									    && !query.Exprs()[pid].bool_val)
-									{
-										query_trivially_unsat = true;
-										break;
-									}
-							}
-							if (!query_trivially_unsat)
-								return res;
-						}
-						if (!VerifyRupCertificateBound(*decoded.rup_proof, canonical.hash, kerr))
-							return res;
-						res.verdict        = SmtVerdict::Unsat;
-						res.rup_proof      = std::move(decoded.rup_proof);
-						res.proof_verified = true;
+						res.verdict             = SmtVerdict::Unsat;
+						res.rup_proof           = std::move(decoded.rup_proof);
+						res.verified_reply_wire = std::move(raw_reply_slice);
+						res.proof_verified      = true;
 						return res;
 					}
 					if (decoded.farkas_proof.has_value())
 					{
-						if (!VerifyFarkasCertificateBound(*decoded.farkas_proof, canonical.hash, kerr))
-							return res;
-						res.verdict        = SmtVerdict::Unsat;
-						res.proof          = std::move(decoded.farkas_proof);
-						res.proof_verified = true;
+						RemapFarkasCertificateVarsToQuery(
+							*decoded.farkas_proof,
+							static_cast<std::uint32_t>(query.Vars().size()),
+							canonical_vars,
+							decoded.uf_wrapper ? &*decoded.uf_wrapper : nullptr
+						);
+						res.verdict             = SmtVerdict::Unsat;
+						res.proof               = std::move(decoded.farkas_proof);
+						res.verified_reply_wire = std::move(raw_reply_slice);
+						res.proof_verified      = true;
 						return res;
 					}
 					// Proof-less UNSAT is rejected (fail closed!).

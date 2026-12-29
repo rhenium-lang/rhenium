@@ -63,6 +63,9 @@ pub struct DisjPair {
     u32 a_len;
     u32 b_off;
     u32 b_len;
+    u32 orig_kind;
+    u32 orig_a;
+    u32 orig_b;
 }
 
 pub struct ProofNode {
@@ -237,7 +240,8 @@ modifies m, vars
             }
         }
     }
-    m.num_vars = cp.num_vars;
+    // Keep `m.num_vars` monotonic so every auxiliary variable ID keeps one unique
+    // origin across DisjunctionSplit branches in emitted Farkas proof bindings.
     m.row_count = cp.row_count;
     m.term_used = cp.term_used;
     m.audit_count = cp.audit_count;
@@ -727,6 +731,9 @@ modifies pm, pnodes, mults
     {
         if (!bigint.bi_is_one(wvals[usize(i)].den)) {
             const bigint.BigInt g = bigint.bi_gcd(common_den, wvals[usize(i)].den);
+            if (g.len == 0) {
+                return NO_NODE;
+            }
             bigint.BigInt q = bigint.bi_zero();
             bigint.BigInt r = bigint.bi_zero();
             bigint.bi_divmod_abs(common_den, g, q, r);
@@ -746,9 +753,13 @@ modifies pm, pnodes, mults
     invariant mcnt <= 98
     decreases wcnt - i
     {
+        const bigint.BigInt wden = wvals[usize(i)].den;
+        if (wden.len == 0) {
+            return NO_NODE;
+        }
         bigint.BigInt scale = bigint.bi_zero();
         bigint.BigInt r = bigint.bi_zero();
-        bigint.bi_divmod_abs(common_den, wvals[usize(i)].den, scale, r);
+        bigint.bi_divmod_abs(common_den, wden, scale, r);
         const bigint.BigInt scaled = bigint.bi_mul(wvals[usize(i)].num, scale, ovf);
         if (ovf || bigint.bi_is_zero(scaled) || bigint.bi_is_neg(scaled)) {
             return NO_NODE;

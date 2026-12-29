@@ -152,6 +152,22 @@ namespace Rhenium
 		Round,
 	};
 
+	enum class KernelIrVarKind : std::uint8_t
+	{
+		Aux         = 0,
+		Value       = 1,
+		Place       = 2,
+		ValueLength = 3,
+		PlaceLength = 4,
+	};
+
+	struct KernelIrVarBinding
+	{
+		std::uint32_t   var_id = 0;
+		KernelIrVarKind kind   = KernelIrVarKind::Aux;
+		std::uint32_t   ir_id  = 0;
+	};
+
 	struct ProofWitness
 	{
 		ProofWitnessKind kind = ProofWitnessKind::DomainStep;
@@ -179,6 +195,10 @@ namespace Rhenium
 		// RupProof: complete independently verifiable RUP / LRAT SAT refutation certificate.
 		KernelRupCertificate rup;
 
+		// IR variable provenance bindings for FarkasTree / RupProof.
+		bool                            has_ir_bindings = false;
+		std::vector<KernelIrVarBinding> ir_bindings;
+
 		// FloatInterval: IEEE-754 interval witness for FloatToIntFits.
 		double               float_lo         = 0.0;
 		double               float_hi         = 0.0;
@@ -204,7 +224,7 @@ namespace Rhenium
 		ProofWitness               witness;
 	};
 
-	constexpr std::uint32_t kProofCertificateVersion = 3;
+	constexpr std::uint32_t kProofCertificateVersion = 4;
 
 	struct ProofCertificate
 	{
@@ -278,14 +298,17 @@ namespace Rhenium
 		const KernelVerifyOptions& options = {}
 	);
 
-	// Independently verify all mathematical witnesses inside a standalone deserialized
-	// `.rhcert` ProofCertificate (without requiring the source or compiler).
+	// Independently replay all serialized mathematical witnesses inside a standalone
+	// `.rhcert` ProofCertificate (without VerificationModule). Note: standalone replay
+	// validates witness integrity (rejecting `DomainStep`, `ConstantEval`, and empty
+	// certificates in `--strict` mode), whereas IR obligation coverage and IR-to-witness
+	// provenance checks require module-bound `VerifyProofCertificate(module, cert, opts)`.
 	KernelVerifyResult VerifyStandaloneCertificate(
 		const ProofCertificate&    certificate,
 		const KernelVerifyOptions& options = {}
 	);
 
-	// Binary `.rhcert` serialization (`"RCRT"` v2 + trailing 32-byte SHA-256 digest).
+	// Binary `.rhcert` serialization (`"RCRT"` v4 + trailing 32-byte SHA-256 digest).
 	std::vector<std::uint8_t> SerializeProofCertificate(const ProofCertificate& certificate);
 
 	std::optional<ProofCertificate> DeserializeProofCertificate(

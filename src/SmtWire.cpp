@@ -37,14 +37,6 @@ namespace Rhenium
 			return static_cast<SmtInt128>(masked);
 		}
 
-		bool CheckedAdd128(SmtInt128 a, SmtInt128 b, SmtInt128& out)
-		{
-			if ((b > 0 && a > kI128Max - b) || (b < 0 && a < kI128Min - b))
-				return false;
-			out = a + b;
-			return true;
-		}
-
 		bool CheckedSub128(SmtInt128 a, SmtInt128 b, SmtInt128& out)
 		{
 			if ((b < 0 && a > kI128Max + b) || (b > 0 && a < kI128Min + b))
@@ -242,6 +234,99 @@ namespace Rhenium
 			return SmtWireSortKind::Int;
 		}
 
+		bool FromWireSortKind(std::uint16_t k, SmtSortKind& out)
+		{
+			switch (static_cast<SmtWireSortKind>(k))
+			{
+				case SmtWireSortKind::Bool: out = SmtSortKind::Bool; return true;
+				case SmtWireSortKind::Int: out = SmtSortKind::Int; return true;
+				case SmtWireSortKind::BitVec: out = SmtSortKind::BitVec; return true;
+				case SmtWireSortKind::Array: out = SmtSortKind::Array; return true;
+				case SmtWireSortKind::Uninterpreted: out = SmtSortKind::Uninterpreted; return true;
+			}
+			return false;
+		}
+
+		bool FromWireOpcode(std::uint16_t op, SmtExprKind& out)
+		{
+			switch (static_cast<SmtWireOpcode>(op))
+			{
+				case SmtWireOpcode::Var: out = SmtExprKind::Var; return true;
+				case SmtWireOpcode::BoolConst: out = SmtExprKind::BoolConst; return true;
+				case SmtWireOpcode::IntConst: out = SmtExprKind::IntConst; return true;
+				case SmtWireOpcode::BvConst: out = SmtExprKind::BvConst; return true;
+				case SmtWireOpcode::Not: out = SmtExprKind::Not; return true;
+				case SmtWireOpcode::And: out = SmtExprKind::And; return true;
+				case SmtWireOpcode::Or: out = SmtExprKind::Or; return true;
+				case SmtWireOpcode::Xor: out = SmtExprKind::Xor; return true;
+				case SmtWireOpcode::Implies: out = SmtExprKind::Implies; return true;
+				case SmtWireOpcode::Ite: out = SmtExprKind::Ite; return true;
+				case SmtWireOpcode::Eq: out = SmtExprKind::Eq; return true;
+				case SmtWireOpcode::Ne: out = SmtExprKind::Ne; return true;
+				case SmtWireOpcode::IntNeg: out = SmtExprKind::Neg; return true;
+				case SmtWireOpcode::IntAdd: out = SmtExprKind::Add; return true;
+				case SmtWireOpcode::IntSub: out = SmtExprKind::Sub; return true;
+				case SmtWireOpcode::IntMul: out = SmtExprKind::Mul; return true;
+				case SmtWireOpcode::IntDivTrunc: out = SmtExprKind::Div; return true;
+				case SmtWireOpcode::IntModTrunc: out = SmtExprKind::Mod; return true;
+				case SmtWireOpcode::IntDivEuclid: out = SmtExprKind::DivEuclid; return true;
+				case SmtWireOpcode::IntModEuclid: out = SmtExprKind::ModEuclid; return true;
+				case SmtWireOpcode::IntLt: out = SmtExprKind::Lt; return true;
+				case SmtWireOpcode::IntLe: out = SmtExprKind::Le; return true;
+				case SmtWireOpcode::IntGt: out = SmtExprKind::Gt; return true;
+				case SmtWireOpcode::IntGe: out = SmtExprKind::Ge; return true;
+				case SmtWireOpcode::IntBitAnd: out = SmtExprKind::BitAnd; return true;
+				case SmtWireOpcode::IntBitOr: out = SmtExprKind::BitOr; return true;
+				case SmtWireOpcode::IntBitXor: out = SmtExprKind::BitXor; return true;
+				case SmtWireOpcode::IntShl: out = SmtExprKind::Shl; return true;
+				case SmtWireOpcode::IntShr: out = SmtExprKind::Shr; return true;
+				case SmtWireOpcode::BvNeg: out = SmtExprKind::BvNeg; return true;
+				case SmtWireOpcode::BvNot: out = SmtExprKind::BvNot; return true;
+				case SmtWireOpcode::BvAdd: out = SmtExprKind::BvAdd; return true;
+				case SmtWireOpcode::BvSub: out = SmtExprKind::BvSub; return true;
+				case SmtWireOpcode::BvMul: out = SmtExprKind::BvMul; return true;
+				case SmtWireOpcode::BvUDiv: out = SmtExprKind::BvUDiv; return true;
+				case SmtWireOpcode::BvURem: out = SmtExprKind::BvURem; return true;
+				case SmtWireOpcode::BvSDiv: out = SmtExprKind::BvSDiv; return true;
+				case SmtWireOpcode::BvSRem: out = SmtExprKind::BvSRem; return true;
+				case SmtWireOpcode::BvAnd: out = SmtExprKind::BvAnd; return true;
+				case SmtWireOpcode::BvOr: out = SmtExprKind::BvOr; return true;
+				case SmtWireOpcode::BvXor: out = SmtExprKind::BvXor; return true;
+				case SmtWireOpcode::BvShl: out = SmtExprKind::BvShl; return true;
+				case SmtWireOpcode::BvLShr: out = SmtExprKind::BvLShr; return true;
+				case SmtWireOpcode::BvAShr: out = SmtExprKind::BvAShr; return true;
+				case SmtWireOpcode::BvULt: out = SmtExprKind::BvULt; return true;
+				case SmtWireOpcode::BvULe: out = SmtExprKind::BvULe; return true;
+				case SmtWireOpcode::BvSLt: out = SmtExprKind::BvSLt; return true;
+				case SmtWireOpcode::BvSLe: out = SmtExprKind::BvSLe; return true;
+				case SmtWireOpcode::BvZExt: out = SmtExprKind::BvZExt; return true;
+				case SmtWireOpcode::BvSExt: out = SmtExprKind::BvSExt; return true;
+				case SmtWireOpcode::BvTrunc: out = SmtExprKind::BvTrunc; return true;
+				case SmtWireOpcode::BvExtract: out = SmtExprKind::BvExtract; return true;
+				case SmtWireOpcode::BvConcat: out = SmtExprKind::BvConcat; return true;
+				case SmtWireOpcode::BvUAddOvf: out = SmtExprKind::BvUAddOvf; return true;
+				case SmtWireOpcode::BvSAddOvf: out = SmtExprKind::BvSAddOvf; return true;
+				case SmtWireOpcode::BvUSubOvf: out = SmtExprKind::BvUSubOvf; return true;
+				case SmtWireOpcode::BvSSubOvf: out = SmtExprKind::BvSSubOvf; return true;
+				case SmtWireOpcode::BvUMulOvf: out = SmtExprKind::BvUMulOvf; return true;
+				case SmtWireOpcode::BvSMulOvf: out = SmtExprKind::BvSMulOvf; return true;
+				case SmtWireOpcode::BvToUInt: out = SmtExprKind::BvToUInt; return true;
+				case SmtWireOpcode::BvToSInt: out = SmtExprKind::BvToSInt; return true;
+				case SmtWireOpcode::IntToBv: out = SmtExprKind::IntToBv; return true;
+				case SmtWireOpcode::BvPopcount: out = SmtExprKind::BvPopcount; return true;
+				case SmtWireOpcode::BvBswap: out = SmtExprKind::BvBswap; return true;
+				case SmtWireOpcode::BvCtlz: out = SmtExprKind::BvCtlz; return true;
+				case SmtWireOpcode::BvCttz: out = SmtExprKind::BvCttz; return true;
+				case SmtWireOpcode::UfApp: out = SmtExprKind::UfApp; return true;
+				case SmtWireOpcode::ArraySelect: out = SmtExprKind::ArraySelect; return true;
+				case SmtWireOpcode::ArrayStore: out = SmtExprKind::ArrayStore; return true;
+				case SmtWireOpcode::ArrayConst: out = SmtExprKind::ArrayConst; return true;
+				case SmtWireOpcode::ForallRange: out = SmtExprKind::ForallRange; return true;
+				case SmtWireOpcode::Invalid: return false;
+			}
+			return false;
+		}
+
 		SmtWireOpcode ToWireOpcode(SmtExprKind k)
 		{
 			switch (k)
@@ -339,6 +424,359 @@ namespace Rhenium
 		}
 
 		// =========================================================================
+		// Exact Arbitrary-Precision Signed Integer for Model Evaluation (up to 2048 bits)
+		// =========================================================================
+
+		struct ModelBigInt
+		{
+			static constexpr std::size_t kMaxLimbs = 64u;  // 2048 bits
+			bool                         neg       = false;
+			std::vector<std::uint32_t>   limbs;  // little-endian base 2^32
+
+			void Norm()
+			{
+				while (!limbs.empty() && limbs.back() == 0u)
+					limbs.pop_back();
+				if (limbs.empty())
+					neg = false;
+			}
+
+			bool IsZero() const { return limbs.empty(); }
+			bool IsNeg() const { return neg && !limbs.empty(); }
+
+			static ModelBigInt FromU128(SmtUInt128 u)
+			{
+				ModelBigInt r;
+				while (u != 0u)
+				{
+					r.limbs.push_back(static_cast<std::uint32_t>(u & 0xFFFFFFFFu));
+					u >>= 32u;
+				}
+				return r;
+			}
+
+			static ModelBigInt FromI128(SmtInt128 v)
+			{
+				if (v == 0)
+					return ModelBigInt{};
+				bool       is_neg = v < 0;
+				SmtUInt128 mag    = is_neg ? (SmtUInt128{0} - static_cast<SmtUInt128>(v))
+				                           : static_cast<SmtUInt128>(v);
+				ModelBigInt r     = FromU128(mag);
+				r.neg             = is_neg;
+				return r;
+			}
+
+			bool ToU128(SmtUInt128& out) const
+			{
+				if (neg || limbs.size() > 4u)
+					return false;
+				SmtUInt128 u = 0;
+				for (std::size_t i = limbs.size(); i > 0; --i)
+					u = (u << 32u) | limbs[i - 1u];
+				out = u;
+				return true;
+			}
+
+			bool ToI128(SmtInt128& out) const
+			{
+				if (limbs.size() > 4u)
+					return false;
+				SmtUInt128 mag = 0;
+				for (std::size_t i = limbs.size(); i > 0; --i)
+					mag = (mag << 32u) | limbs[i - 1u];
+				if (!neg)
+				{
+					if (mag > static_cast<SmtUInt128>(kI128Max))
+						return false;
+					out = static_cast<SmtInt128>(mag);
+					return true;
+				}
+				const SmtUInt128 min_mag = SmtUInt128{1} << 127u;
+				if (mag > min_mag)
+					return false;
+				if (mag == min_mag)
+				{
+					out = kI128Min;
+					return true;
+				}
+				out = -static_cast<SmtInt128>(mag);
+				return true;
+			}
+
+			SmtUInt128 Low128TwosComplement() const
+			{
+				SmtUInt128 mag = 0;
+				const std::size_t n = std::min<std::size_t>(limbs.size(), 4u);
+				for (std::size_t i = n; i > 0; --i)
+					mag = (mag << 32u) | limbs[i - 1u];
+				return neg ? (SmtUInt128{0} - mag) : mag;
+			}
+
+			static int CmpAbs(const ModelBigInt& a, const ModelBigInt& b)
+			{
+				if (a.limbs.size() != b.limbs.size())
+					return a.limbs.size() < b.limbs.size() ? -1 : 1;
+				for (std::size_t i = a.limbs.size(); i > 0; --i)
+				{
+					if (a.limbs[i - 1u] != b.limbs[i - 1u])
+						return a.limbs[i - 1u] < b.limbs[i - 1u] ? -1 : 1;
+				}
+				return 0;
+			}
+
+			static int Cmp(const ModelBigInt& a, const ModelBigInt& b)
+			{
+				const bool an = a.IsNeg();
+				const bool bn = b.IsNeg();
+				if (an != bn)
+					return an ? -1 : 1;
+				const int c = CmpAbs(a, b);
+				return an ? -c : c;
+			}
+
+			bool operator==(const ModelBigInt& o) const { return Cmp(*this, o) == 0; }
+			bool operator<(const ModelBigInt& o) const { return Cmp(*this, o) < 0; }
+			bool operator<=(const ModelBigInt& o) const { return Cmp(*this, o) <= 0; }
+			bool operator>(const ModelBigInt& o) const { return Cmp(*this, o) > 0; }
+			bool operator>=(const ModelBigInt& o) const { return Cmp(*this, o) >= 0; }
+
+			static bool AddAbs(const ModelBigInt& a, const ModelBigInt& b, ModelBigInt& out)
+			{
+				const std::size_t n = std::max(a.limbs.size(), b.limbs.size());
+				ModelBigInt       res;
+				res.limbs.assign(n, 0u);
+				std::uint64_t carry = 0;
+				for (std::size_t i = 0; i < n; ++i)
+				{
+					const std::uint64_t av = i < a.limbs.size() ? a.limbs[i] : 0u;
+					const std::uint64_t bv = i < b.limbs.size() ? b.limbs[i] : 0u;
+					const std::uint64_t s  = av + bv + carry;
+					res.limbs[i]           = static_cast<std::uint32_t>(s & 0xFFFFFFFFu);
+					carry                  = s >> 32u;
+				}
+				if (carry != 0u)
+					res.limbs.push_back(static_cast<std::uint32_t>(carry));
+				res.neg = false;
+				res.Norm();
+				const bool ok = res.limbs.size() <= kMaxLimbs;
+				out           = std::move(res);
+				return ok;
+			}
+
+			// Assumes |a| >= |b|.
+			static void SubAbs(const ModelBigInt& a, const ModelBigInt& b, ModelBigInt& out)
+			{
+				ModelBigInt res;
+				res.limbs.assign(a.limbs.size(), 0u);
+				std::int64_t borrow = 0;
+				for (std::size_t i = 0; i < a.limbs.size(); ++i)
+				{
+					const std::int64_t av = a.limbs[i];
+					const std::int64_t bv = i < b.limbs.size() ? b.limbs[i] : 0;
+					std::int64_t       d  = av - bv - borrow;
+					if (d < 0)
+					{
+						d += (std::int64_t{1} << 32);
+						borrow = 1;
+					}
+					else
+						borrow = 0;
+					res.limbs[i] = static_cast<std::uint32_t>(d);
+				}
+				res.neg = false;
+				res.Norm();
+				out = std::move(res);
+			}
+
+			static ModelBigInt Neg(ModelBigInt a)
+			{
+				if (!a.limbs.empty())
+					a.neg = !a.neg;
+				return a;
+			}
+
+			static bool Add(const ModelBigInt& a, const ModelBigInt& b, ModelBigInt& out)
+			{
+				const bool a_neg = a.neg;
+				const bool b_neg = b.neg;
+				if (a_neg == b_neg)
+				{
+					if (!AddAbs(a, b, out))
+						return false;
+					out.neg = a_neg && !out.limbs.empty();
+					return true;
+				}
+				const int c = CmpAbs(a, b);
+				if (c == 0)
+				{
+					out = ModelBigInt{};
+					return true;
+				}
+				if (c > 0)
+				{
+					SubAbs(a, b, out);
+					out.neg = a_neg && !out.limbs.empty();
+				}
+				else
+				{
+					SubAbs(b, a, out);
+					out.neg = b_neg && !out.limbs.empty();
+				}
+				return true;
+			}
+
+			static bool Sub(const ModelBigInt& a, const ModelBigInt& b, ModelBigInt& out)
+			{
+				return Add(a, Neg(b), out);
+			}
+
+			static bool Mul(const ModelBigInt& a, const ModelBigInt& b, ModelBigInt& out)
+			{
+				if (a.IsZero() || b.IsZero())
+				{
+					out = ModelBigInt{};
+					return true;
+				}
+				if (a.limbs.size() + b.limbs.size() > kMaxLimbs + 1u)
+					return false;
+				ModelBigInt res;
+				res.limbs.assign(a.limbs.size() + b.limbs.size(), 0u);
+				for (std::size_t i = 0; i < a.limbs.size(); ++i)
+				{
+					std::uint64_t carry = 0;
+					for (std::size_t j = 0; j < b.limbs.size(); ++j)
+					{
+						const std::uint64_t prod =
+							static_cast<std::uint64_t>(a.limbs[i]) * b.limbs[j]
+							+ res.limbs[i + j] + carry;
+						res.limbs[i + j] = static_cast<std::uint32_t>(prod & 0xFFFFFFFFu);
+						carry            = prod >> 32u;
+					}
+					res.limbs[i + b.limbs.size()] += static_cast<std::uint32_t>(carry);
+				}
+				res.neg = (a.neg != b.neg);
+				res.Norm();
+				const bool ok = res.limbs.size() <= kMaxLimbs;
+				out           = std::move(res);
+				return ok;
+			}
+
+			static bool DivModAbs(
+				const ModelBigInt& a,
+				const ModelBigInt& b,
+				ModelBigInt&       q_out,
+				ModelBigInt&       r_out
+			)
+			{
+				if (b.IsZero())
+					return false;
+				q_out = ModelBigInt{};
+				r_out = a;
+				r_out.neg = false;
+				if (CmpAbs(r_out, b) < 0)
+					return true;
+				ModelBigInt b_abs = b;
+				b_abs.neg         = false;
+				std::size_t bits  = a.limbs.size() * 32u;
+				while (bits > 0u)
+				{
+					const std::size_t bi = bits - 1u;
+					if (((a.limbs[bi / 32u] >> (bi % 32u)) & 1u) != 0u)
+						break;
+					--bits;
+				}
+				q_out.limbs.assign(a.limbs.size(), 0u);
+				r_out = ModelBigInt{};
+				for (std::size_t idx = bits; idx > 0u; --idx)
+				{
+					const std::size_t bit = idx - 1u;
+					// r = (r << 1) | bit_i(a)
+					std::uint32_t carry = (a.limbs[bit / 32u] >> (bit % 32u)) & 1u;
+					for (std::uint32_t& limb: r_out.limbs)
+					{
+						const std::uint32_t next_c = limb >> 31u;
+						limb                       = (limb << 1u) | carry;
+						carry                      = next_c;
+					}
+					if (carry != 0u)
+						r_out.limbs.push_back(carry);
+					r_out.Norm();
+					if (CmpAbs(r_out, b_abs) >= 0)
+					{
+						ModelBigInt diff;
+						SubAbs(r_out, b_abs, diff);
+						r_out = std::move(diff);
+						q_out.limbs[bit / 32u] |= (std::uint32_t{1} << (bit % 32u));
+					}
+				}
+				q_out.Norm();
+				r_out.Norm();
+				return true;
+			}
+
+			static bool Shl(const ModelBigInt& a, std::uint32_t sh, ModelBigInt& out)
+			{
+				if (a.IsNeg() || sh >= kMaxLimbs * 32u)
+					return false;
+				if (a.IsZero() || sh == 0u)
+				{
+					out = a;
+					return true;
+				}
+				const std::size_t word_sh = sh / 32u;
+				const unsigned    bit_sh  = sh % 32u;
+				if (a.limbs.size() + word_sh + (bit_sh ? 1u : 0u) > kMaxLimbs)
+					return false;
+				ModelBigInt res;
+				res.limbs.assign(word_sh, 0u);
+				std::uint32_t carry = 0;
+				for (std::uint32_t limb: a.limbs)
+				{
+					if (bit_sh == 0u)
+						res.limbs.push_back(limb);
+					else
+					{
+						res.limbs.push_back((limb << bit_sh) | carry);
+						carry = limb >> (32u - bit_sh);
+					}
+				}
+				if (carry != 0u)
+					res.limbs.push_back(carry);
+				res.neg = false;
+				res.Norm();
+				const bool ok = res.limbs.size() <= kMaxLimbs;
+				out           = std::move(res);
+				return ok;
+			}
+
+			static bool Shr(const ModelBigInt& a, std::uint32_t sh, ModelBigInt& out)
+			{
+				if (a.IsNeg())
+					return false;
+				const std::size_t word_sh = sh / 32u;
+				const unsigned    bit_sh  = sh % 32u;
+				if (word_sh >= a.limbs.size())
+				{
+					out = ModelBigInt{};
+					return true;
+				}
+				ModelBigInt res;
+				for (std::size_t i = word_sh; i < a.limbs.size(); ++i)
+				{
+					std::uint32_t v = a.limbs[i] >> bit_sh;
+					if (bit_sh != 0u && i + 1u < a.limbs.size())
+						v |= a.limbs[i + 1u] << (32u - bit_sh);
+					res.limbs.push_back(v);
+				}
+				res.neg = false;
+				res.Norm();
+				out = std::move(res);
+				return true;
+			}
+		};
+
+		// =========================================================================
 		// Exact Typed Model Evaluation Helpers
 		// =========================================================================
 
@@ -348,7 +786,7 @@ namespace Rhenium
 			SmtSortKind   kind      = SmtSortKind::Int;
 			std::uint32_t bit_width = 0;
 			bool          b         = false;
-			SmtInt128     i         = 0;
+			ModelBigInt   i;
 			SmtUInt128    bv        = 0;
 			SmtUInt128    arr_def   = 0;
 			std::vector<std::pair<SmtUInt128, SmtUInt128>> arr_ov;
@@ -359,7 +797,14 @@ namespace Rhenium
 			switch (v.kind)
 			{
 				case SmtSortKind::Bool: out = v.b ? 1u : 0u; return true;
-				case SmtSortKind::Int: out = static_cast<SmtUInt128>(v.i); return true;
+				case SmtSortKind::Int:
+					{
+						SmtInt128 i128 = 0;
+						if (!v.i.ToI128(i128))
+							return false;
+						out = static_cast<SmtUInt128>(i128);
+						return true;
+					}
 				case SmtSortKind::BitVec:
 					if (v.bit_width == 0 || v.bit_width > 128)
 						return false;
@@ -506,7 +951,7 @@ namespace Rhenium
 					return finish(true);
 				case SmtExprKind::IntConst:
 					r.kind = SmtSortKind::Int;
-					r.i    = e.int_value;
+					r.i    = ModelBigInt::FromI128(e.int_value);
 					return finish(true);
 				case SmtExprKind::BvConst:
 					r.kind      = SmtSortKind::BitVec;
@@ -518,7 +963,7 @@ namespace Rhenium
 						if (auto bit = bound_env.find(e.var); bit != bound_env.end())
 						{
 							r.kind = SmtSortKind::Int;
-							r.i    = bit->second;
+							r.i    = ModelBigInt::FromI128(bit->second);
 							return finish(true);
 						}
 						if (e.var >= query.Vars().size() || e.var >= model.vars.size()
@@ -531,7 +976,7 @@ namespace Rhenium
 						r.kind                  = mv.kind;
 						r.bit_width             = mv.bit_width;
 						r.b                     = mv.bool_val;
-						r.i                     = mv.int_val;
+						r.i                     = ModelBigInt::FromI128(mv.int_val);
 						r.bv                    = mv.bv_val;
 						r.arr_def               = mv.array_default;
 						r.arr_ov                = mv.array_overrides;
@@ -672,10 +1117,8 @@ namespace Rhenium
 						EvalVal a;
 						if (!eval_child(e.a, a) || a.kind != SmtSortKind::Int)
 							return false;
-						if (a.i == kI128Min)
-							return false;
 						r.kind = SmtSortKind::Int;
-						r.i    = -a.i;
+						r.i    = ModelBigInt::Neg(a.i);
 						return finish(true);
 					}
 				case SmtExprKind::Add:
@@ -698,82 +1141,84 @@ namespace Rhenium
 						r.kind = SmtSortKind::Int;
 						if (e.kind == SmtExprKind::Add)
 						{
-							if (!CheckedAdd128(a.i, b.i, r.i))
+							if (!ModelBigInt::Add(a.i, b.i, r.i))
 								return false;
 						}
 						else if (e.kind == SmtExprKind::Sub)
 						{
-							if (!CheckedSub128(a.i, b.i, r.i))
+							if (!ModelBigInt::Sub(a.i, b.i, r.i))
 								return false;
 						}
 						else if (e.kind == SmtExprKind::Mul)
 						{
-							if (!CheckedMul128(a.i, b.i, r.i))
+							if (!ModelBigInt::Mul(a.i, b.i, r.i))
 								return false;
 						}
-						else if (e.kind == SmtExprKind::Div)
-						{
-							if (b.i == 0 || (a.i == kI128Min && b.i == -1))
-								return false;
-							r.i = a.i / b.i;
-						}
-						else if (e.kind == SmtExprKind::Mod)
-						{
-							if (b.i == 0 || (a.i == kI128Min && b.i == -1))
-								return false;
-							r.i = a.i % b.i;
-						}
-						else if (e.kind == SmtExprKind::DivEuclid
+						else if (e.kind == SmtExprKind::Div || e.kind == SmtExprKind::Mod
+						         || e.kind == SmtExprKind::DivEuclid
 						         || e.kind == SmtExprKind::ModEuclid)
 						{
-							if (b.i == 0 || (a.i == kI128Min && b.i == -1))
+							if (b.i.IsZero())
 								return false;
-							SmtInt128 q = a.i / b.i;
-							SmtInt128 m = a.i % b.i;
-							if (m < 0)
+							ModelBigInt q, m;
+							if (!ModelBigInt::DivModAbs(a.i, b.i, q, m))
+								return false;
+							if (!q.IsZero() && a.i.IsNeg() != b.i.IsNeg())
+								q.neg = true;
+							if (!m.IsZero() && a.i.IsNeg())
+								m.neg = true;
+							if (e.kind == SmtExprKind::DivEuclid || e.kind == SmtExprKind::ModEuclid)
 							{
-								if (b.i > 0)
+								if (m.IsNeg())
 								{
-									q -= 1;
-									m += b.i;
-								}
-								else
-								{
-									q += 1;
-									m -= b.i;
+									const ModelBigInt one = ModelBigInt::FromI128(1);
+									if (!b.i.IsNeg())
+									{
+										if (!ModelBigInt::Sub(q, one, q)
+										    || !ModelBigInt::Add(m, b.i, m))
+											return false;
+									}
+									else
+									{
+										if (!ModelBigInt::Add(q, one, q)
+										    || !ModelBigInt::Sub(m, b.i, m))
+											return false;
+									}
 								}
 							}
-							r.i = (e.kind == SmtExprKind::DivEuclid) ? q : m;
+							r.i = (e.kind == SmtExprKind::Div || e.kind == SmtExprKind::DivEuclid)
+							        ? std::move(q)
+							        : std::move(m);
 						}
-						else if (e.kind == SmtExprKind::BitAnd)
-							r.i = static_cast<SmtInt128>(
-								static_cast<SmtUInt128>(a.i) & static_cast<SmtUInt128>(b.i)
-							);
-						else if (e.kind == SmtExprKind::BitOr)
-							r.i = static_cast<SmtInt128>(
-								static_cast<SmtUInt128>(a.i) | static_cast<SmtUInt128>(b.i)
-							);
-						else if (e.kind == SmtExprKind::BitXor)
-							r.i = static_cast<SmtInt128>(
-								static_cast<SmtUInt128>(a.i) ^ static_cast<SmtUInt128>(b.i)
-							);
+						else if (e.kind == SmtExprKind::BitAnd || e.kind == SmtExprKind::BitOr
+						         || e.kind == SmtExprKind::BitXor)
+						{
+							SmtInt128 ai = 0, bi = 0;
+							if (!a.i.ToI128(ai) || !b.i.ToI128(bi))
+								return false;
+							const SmtUInt128 ua = static_cast<SmtUInt128>(ai);
+							const SmtUInt128 ub = static_cast<SmtUInt128>(bi);
+							const SmtUInt128 uv = e.kind == SmtExprKind::BitAnd
+							                        ? (ua & ub)
+							                        : (e.kind == SmtExprKind::BitOr ? (ua | ub)
+							                                                        : (ua ^ ub));
+							r.i = ModelBigInt::FromI128(static_cast<SmtInt128>(uv));
+						}
 						else if (e.kind == SmtExprKind::Shl)
 						{
-							if (b.i < 0 || b.i >= 127 || a.i < 0)
+							SmtInt128 bi = 0;
+							if (!b.i.ToI128(bi) || bi < 0 || bi >= 1024 || a.i.IsNeg())
 								return false;
-							const unsigned   sh = static_cast<unsigned>(b.i);
-							const SmtUInt128 ua = static_cast<SmtUInt128>(a.i);
-							if (ua != 0u && sh > 0u && (ua >> (127u - sh)) != 0u)
+							if (!ModelBigInt::Shl(a.i, static_cast<std::uint32_t>(bi), r.i))
 								return false;
-							r.i = static_cast<SmtInt128>(ua << sh);
 						}
 						else if (e.kind == SmtExprKind::Shr)
 						{
-							if (b.i < 0 || b.i >= 127 || a.i < 0)
+							SmtInt128 bi = 0;
+							if (!b.i.ToI128(bi) || bi < 0 || bi >= 1024 || a.i.IsNeg())
 								return false;
-							r.i = static_cast<SmtInt128>(
-								static_cast<SmtUInt128>(a.i) >> static_cast<unsigned>(b.i)
-							);
+							if (!ModelBigInt::Shr(a.i, static_cast<std::uint32_t>(bi), r.i))
+								return false;
 						}
 						return finish(true);
 					}
@@ -1046,10 +1491,8 @@ namespace Rhenium
 						    || a.bit_width == 0u || a.bit_width > 128u)
 							return false;
 						const SmtUInt128 u = a.bv & BvMask(a.bit_width);
-						if (u > static_cast<SmtUInt128>(kI128Max))
-							return false;
-						r.kind = SmtSortKind::Int;
-						r.i    = static_cast<SmtInt128>(u);
+						r.kind             = SmtSortKind::Int;
+						r.i                = ModelBigInt::FromU128(u);
 						return finish(true);
 					}
 				case SmtExprKind::BvToSInt:
@@ -1059,7 +1502,7 @@ namespace Rhenium
 						    || a.bit_width == 0u || a.bit_width > 128u)
 							return false;
 						r.kind = SmtSortKind::Int;
-						r.i    = BvSignExtend128(a.bv, a.bit_width);
+						r.i    = ModelBigInt::FromI128(BvSignExtend128(a.bv, a.bit_width));
 						return finish(true);
 					}
 				case SmtExprKind::IntToBv:
@@ -1071,7 +1514,7 @@ namespace Rhenium
 						const std::uint32_t w = e.bit_width;
 						r.kind                = SmtSortKind::BitVec;
 						r.bit_width           = w;
-						r.bv                  = static_cast<SmtUInt128>(a.i) & BvMask(w);
+						r.bv                  = a.i.Low128TwosComplement() & BvMask(w);
 						return finish(true);
 					}
 				case SmtExprKind::ArrayConst:
@@ -1137,12 +1580,12 @@ namespace Rhenium
 								r.bv = val;
 							}
 							else
-								r.i = static_cast<SmtInt128>(val);
+								r.i = ModelBigInt::FromI128(static_cast<SmtInt128>(val));
 						}
 						else
 						{
 							r.kind = SmtSortKind::Int;
-							r.i    = static_cast<SmtInt128>(val);
+							r.i    = ModelBigInt::FromI128(static_cast<SmtInt128>(val));
 						}
 						return finish(true);
 					}
@@ -1191,7 +1634,7 @@ namespace Rhenium
 						r.kind      = chosen->kind;
 						r.bit_width = chosen->bit_width;
 						r.b         = chosen->bool_val;
-						r.i         = chosen->int_val;
+						r.i         = ModelBigInt::FromI128(chosen->int_val);
 						r.bv        = chosen->bv_val;
 						return finish(true);
 					}
@@ -1207,8 +1650,9 @@ namespace Rhenium
 							r.b = true;
 							return finish(true);
 						}
-						SmtInt128 span = 0;
-						if (!CheckedSub128(hi_v.i, lo_v.i, span) || span > 1024)
+						SmtInt128 lo128 = 0, hi128 = 0, span = 0;
+						if (!lo_v.i.ToI128(lo128) || !hi_v.i.ToI128(hi128)
+						    || !CheckedSub128(hi128, lo128, span) || span > 1024)
 						{
 							err = "bounded forall range too large for exact model check";
 							return false;
@@ -1225,7 +1669,7 @@ namespace Rhenium
 								bound_env.erase(e.var);
 						};
 						bool all_true = true;
-						for (SmtInt128 k = lo_v.i; k < hi_v.i; ++k)
+						for (SmtInt128 k = lo128; k < hi128; ++k)
 						{
 							bound_env[e.var] = k;
 							EvalVal bv;
@@ -1606,6 +2050,586 @@ namespace Rhenium
 		return true;
 	}
 
+	bool DecodeSmtQueryWire(
+		const std::uint8_t*    data,
+		std::size_t            size,
+		SmtQuery&              out_query,
+		std::vector<SmtVarId>& out_canonical_vars,
+		std::uint64_t&         out_vc_hash,
+		std::string&           error_out
+	)
+	{
+		out_query          = SmtQuery{};
+		out_canonical_vars.clear();
+		out_vc_hash = 0;
+		if (!data || size < kWireHeaderBytes)
+		{
+			error_out = "RSMT query packet shorter than 64-byte header";
+			return false;
+		}
+		WireReader          r(data, size);
+		const std::uint32_t magic      = r.U32();
+		const std::uint16_t version    = r.U16();
+		const std::uint16_t hdr_bytes  = r.U16();
+		const std::uint32_t total      = r.U32();
+		const std::uint32_t flags      = r.U32();
+		const std::uint32_t sort_cnt   = r.U32();
+		const std::uint32_t var_cnt    = r.U32();
+		const std::uint32_t uf_cnt     = r.U32();
+		const std::uint32_t node_cnt   = r.U32();
+		const std::uint32_t arg_cnt    = r.U32();
+		const std::uint32_t lit_bytes  = r.U32();
+		const std::uint32_t prem_cnt   = r.U32();
+		const std::uint32_t goal_node  = r.U32();
+		const std::uint64_t vc_hash    = r.U64();
+		(void)r.U64();
+		(void)flags;
+
+		if (!r.Ok() || magic != kWireQueryMagic || version != kWireVersion
+		    || hdr_bytes != kWireHeaderBytes || total < kWireHeaderBytes || total > size)
+		{
+			error_out = "invalid RSMT v1 query header";
+			return false;
+		}
+		if (sort_cnt > 4096u || var_cnt > 16384u || uf_cnt > 2048u || node_cnt == 0u
+		    || node_cnt > 65536u || arg_cnt > 262144u || lit_bytes > 1048576u
+		    || prem_cnt > 16384u || goal_node >= node_cnt)
+		{
+			error_out = "RSMT query section counts out of bounds";
+			return false;
+		}
+		out_vc_hash = vc_hash;
+
+		struct RawSort
+		{
+			SmtSortKind   kind   = SmtSortKind::Int;
+			std::uint32_t param0 = 0;
+			std::uint32_t param1 = 0;
+		};
+		std::vector<RawSort> raw_sorts(sort_cnt);
+		for (std::uint32_t i = 0; i < sort_cnt; ++i)
+		{
+			const std::uint16_t sk = r.U16();
+			(void)r.U16();
+			raw_sorts[i].param0 = r.U32();
+			raw_sorts[i].param1 = r.U32();
+			if (!r.Ok() || !FromWireSortKind(sk, raw_sorts[i].kind))
+			{
+				error_out = "invalid sort record in RSMT query";
+				return false;
+			}
+		}
+
+		struct RawVar
+		{
+			std::uint32_t sort_id   = 0;
+			std::uint32_t bit_width = 0;
+			std::uint32_t flags     = 0;
+		};
+		std::vector<RawVar> raw_vars(var_cnt);
+		for (std::uint32_t i = 0; i < var_cnt; ++i)
+		{
+			raw_vars[i].sort_id   = r.U32();
+			raw_vars[i].bit_width = r.U32();
+			raw_vars[i].flags     = r.U32();
+			(void)r.U32();
+			if (!r.Ok() || raw_vars[i].sort_id >= sort_cnt)
+			{
+				error_out = "invalid var record in RSMT query";
+				return false;
+			}
+		}
+
+		struct RawUf
+		{
+			std::uint32_t result_sort = 0;
+			std::uint32_t param_begin = 0;
+			std::uint32_t param_count = 0;
+		};
+		std::vector<RawUf> raw_ufs(uf_cnt);
+		for (std::uint32_t i = 0; i < uf_cnt; ++i)
+		{
+			raw_ufs[i].result_sort = r.U32();
+			raw_ufs[i].param_begin = r.U32();
+			raw_ufs[i].param_count = r.U32();
+			if (!r.Ok() || raw_ufs[i].result_sort >= sort_cnt || raw_ufs[i].param_count > 32u
+			    || raw_ufs[i].param_begin > arg_cnt
+			    || raw_ufs[i].param_count > arg_cnt - raw_ufs[i].param_begin)
+			{
+				error_out = "invalid UF record in RSMT query";
+				return false;
+			}
+		}
+
+		struct RawNode
+		{
+			SmtExprKind   kind      = SmtExprKind::BoolConst;
+			std::uint32_t sort_id   = 0;
+			std::uint32_t arg_begin = 0;
+			std::uint32_t arg_count = 0;
+			std::uint32_t payload0  = 0;
+			std::uint32_t payload1  = 0;
+		};
+		std::vector<RawNode> raw_nodes(node_cnt);
+		for (std::uint32_t i = 0; i < node_cnt; ++i)
+		{
+			const std::uint16_t op = r.U16();
+			(void)r.U16();
+			raw_nodes[i].sort_id   = r.U32();
+			raw_nodes[i].arg_begin = r.U32();
+			raw_nodes[i].arg_count = r.U32();
+			raw_nodes[i].payload0  = r.U32();
+			raw_nodes[i].payload1  = r.U32();
+			if (!r.Ok() || !FromWireOpcode(op, raw_nodes[i].kind)
+			    || raw_nodes[i].sort_id >= sort_cnt || raw_nodes[i].arg_count > 32u
+			    || raw_nodes[i].arg_begin > arg_cnt
+			    || raw_nodes[i].arg_count > arg_cnt - raw_nodes[i].arg_begin)
+			{
+				error_out = "invalid node record in RSMT query";
+				return false;
+			}
+		}
+
+		std::vector<std::uint32_t> arg_pool(arg_cnt);
+		for (std::uint32_t i = 0; i < arg_cnt; ++i)
+			arg_pool[i] = r.U32();
+		if (!r.Ok())
+		{
+			error_out = "truncated RSMT arg pool";
+			return false;
+		}
+
+		const std::size_t lit_off = r.Pos();
+		if (lit_off + lit_bytes > total)
+		{
+			error_out = "truncated RSMT lit pool";
+			return false;
+		}
+		const std::uint8_t* lit_ptr = data + lit_off;
+		std::size_t         after_lit = lit_off + lit_bytes;
+		after_lit                     = (after_lit + 3u) & ~std::size_t{3u};
+		if (!r.Seek(after_lit))
+		{
+			error_out = "truncated RSMT lit pool padding";
+			return false;
+		}
+
+		std::vector<std::uint32_t> raw_prems(prem_cnt);
+		for (std::uint32_t i = 0; i < prem_cnt; ++i)
+		{
+			raw_prems[i] = r.U32();
+			if (!r.Ok() || raw_prems[i] >= node_cnt)
+			{
+				error_out = "invalid premise node ID in RSMT query";
+				return false;
+			}
+		}
+		if (!r.Ok() || r.Pos() != total)
+		{
+			error_out = "RSMT query length mismatch";
+			return false;
+		}
+
+		// Reconstruct sorts (resolving non-array sorts first, then array sorts).
+		std::vector<SmtSortId> sort_map(sort_cnt, kInvalidSmtSort);
+		for (std::uint32_t i = 0; i < sort_cnt; ++i)
+		{
+			const RawSort& rs = raw_sorts[i];
+			if (rs.kind == SmtSortKind::Bool)
+				sort_map[i] = out_query.BoolSort();
+			else if (rs.kind == SmtSortKind::Int)
+				sort_map[i] = out_query.IntSort();
+			else if (rs.kind == SmtSortKind::BitVec)
+			{
+				if (rs.param0 == 0u || rs.param0 > 128u)
+				{
+					error_out = "RSMT BitVec sort width out of range [1, 128]";
+					return false;
+				}
+				sort_map[i] = out_query.BitVecSort(rs.param0);
+			}
+			else if (rs.kind == SmtSortKind::Uninterpreted)
+				sort_map[i] = out_query.UninterpretedSort(rs.param0);
+		}
+		for (std::uint32_t i = 0; i < sort_cnt; ++i)
+		{
+			if (raw_sorts[i].kind != SmtSortKind::Array)
+				continue;
+			const std::uint32_t isid = raw_sorts[i].param0;
+			const std::uint32_t esid = raw_sorts[i].param1;
+			if (isid >= sort_cnt || esid >= sort_cnt || sort_map[isid] == kInvalidSmtSort
+			    || sort_map[esid] == kInvalidSmtSort)
+			{
+				error_out = "RSMT Array sort references invalid or nested sort";
+				return false;
+			}
+			sort_map[i] = out_query.ArraySort(sort_map[isid], sort_map[esid]);
+		}
+
+		// Reconstruct variables in exact wire var order `0 .. var_cnt - 1`.
+		out_canonical_vars.reserve(var_cnt);
+		for (std::uint32_t i = 0; i < var_cnt; ++i)
+		{
+			const RawVar&  rv = raw_vars[i];
+			const RawSort& rs = raw_sorts[rv.sort_id];
+			const std::string vname = "w" + std::to_string(i);
+			SmtVarId          vid   = kInvalidSmtVar;
+			if (rs.kind == SmtSortKind::Bool)
+				vid = out_query.AddVar(vname, 1u, false, true);
+			else if (rs.kind == SmtSortKind::Int)
+			{
+				const bool is_signed = (rv.flags & 1u) != 0u;
+				vid                  = out_query.AddVar(vname, rv.bit_width, is_signed, false);
+				const SmtVarDecl& decl = out_query.Vars()[vid];
+				if (VarHasBoundedMin(decl) != ((rv.flags & 4u) != 0u)
+				    || VarHasBoundedMax(decl) != ((rv.flags & 8u) != 0u))
+				{
+					error_out = "RSMT Int var flags inconsistent with bit_width/signedness";
+					return false;
+				}
+			}
+			else if (rs.kind == SmtSortKind::BitVec)
+			{
+				if (rv.bit_width != rs.param0)
+				{
+					error_out = "RSMT BitVec var bit_width disagrees with sort width";
+					return false;
+				}
+				vid = out_query.AddBvVar(vname, rs.param0);
+			}
+			else if (rs.kind == SmtSortKind::Array)
+				vid = out_query.AddArrayVar(
+					vname, sort_map[rs.param0], sort_map[rs.param1]
+				);
+			else
+				vid = out_query.AddSortedVar(vname, sort_map[rv.sort_id]);
+			out_canonical_vars.push_back(vid);
+		}
+
+		// Reconstruct UF declarations.
+		for (std::uint32_t i = 0; i < uf_cnt; ++i)
+		{
+			std::vector<SmtSortId> ps;
+			ps.reserve(raw_ufs[i].param_count);
+			for (std::uint32_t p = 0; p < raw_ufs[i].param_count; ++p)
+			{
+				const std::uint32_t raw_psid = arg_pool[raw_ufs[i].param_begin + p];
+				if (raw_psid >= sort_cnt || sort_map[raw_psid] == kInvalidSmtSort)
+				{
+					error_out = "RSMT UF parameter sort out of range";
+					return false;
+				}
+				ps.push_back(sort_map[raw_psid]);
+			}
+			out_query.AddUfDecl("uf" + std::to_string(i), std::move(ps), sort_map[raw_ufs[i].result_sort]);
+		}
+
+		auto read_lit_u128 = [&](std::uint32_t off, std::uint32_t len, SmtUInt128& out) -> bool
+		{
+			if (len != 16u || off > lit_bytes || 16u > lit_bytes - off)
+				return false;
+			WireReader lr(lit_ptr + off, 16u);
+			out = lr.U128();
+			return lr.Ok();
+		};
+
+		// Reconstruct DAG nodes in strict topological order (1-to-1 with wire node IDs!).
+		std::vector<SmtExprId> node_map(node_cnt, kInvalidSmtExpr);
+		for (std::uint32_t i = 0; i < node_cnt; ++i)
+		{
+			const RawNode& rn = raw_nodes[i];
+			for (std::uint32_t a = 0; a < rn.arg_count; ++a)
+			{
+				if (arg_pool[rn.arg_begin + a] >= i)
+				{
+					error_out = "RSMT query node DAG is not strictly topological";
+					return false;
+				}
+			}
+			auto arg_e = [&](std::uint32_t k) -> SmtExprId
+			{
+				return node_map[arg_pool[rn.arg_begin + k]];
+			};
+			auto arg_sort = [&](std::uint32_t k) -> SmtSortId
+			{
+				return out_query.ExprSort(arg_e(k));
+			};
+			auto sort_kind_of = [&](SmtSortId sid) -> SmtSortKind
+			{
+				return out_query.Sorts()[sid].kind;
+			};
+			auto bv_w_of = [&](SmtSortId sid) -> std::uint32_t
+			{
+				return out_query.Sorts()[sid].kind == SmtSortKind::BitVec
+				         ? out_query.Sorts()[sid].param0
+				         : 0u;
+			};
+			const SmtSortId expected_sort = sort_map[rn.sort_id];
+			SmtExprId       eid           = kInvalidSmtExpr;
+			switch (rn.kind)
+			{
+				case SmtExprKind::Var:
+					if (rn.arg_count != 0u || rn.payload0 >= var_cnt)
+					{
+						error_out = "RSMT Var node references invalid variable ID";
+						return false;
+					}
+					eid = out_query.Var(rn.payload0);
+					break;
+				case SmtExprKind::BoolConst:
+					if (rn.arg_count != 0u)
+						return false;
+					eid = out_query.BoolConst(rn.payload0 != 0u);
+					break;
+				case SmtExprKind::IntConst:
+					{
+						SmtUInt128 raw = 0;
+						if (rn.arg_count != 0u || !read_lit_u128(rn.payload0, rn.payload1, raw))
+						{
+							error_out = "RSMT IntConst literal out of bounds";
+							return false;
+						}
+						eid = out_query.IntConst(static_cast<SmtInt128>(raw));
+						break;
+					}
+				case SmtExprKind::BvConst:
+					{
+						SmtUInt128 raw = 0;
+						if (rn.arg_count != 0u || raw_sorts[rn.sort_id].kind != SmtSortKind::BitVec
+						    || !read_lit_u128(rn.payload0, rn.payload1, raw))
+						{
+							error_out = "RSMT BvConst literal or sort invalid";
+							return false;
+						}
+						const std::uint32_t w = raw_sorts[rn.sort_id].param0;
+						eid                   = out_query.BvConst(w, raw & BvMask(w));
+						break;
+					}
+				case SmtExprKind::Not:
+					if (rn.arg_count != 1u || sort_kind_of(arg_sort(0)) != SmtSortKind::Bool)
+						return false;
+					eid = out_query.Unary(rn.kind, arg_e(0));
+					break;
+				case SmtExprKind::Neg:
+					if (rn.arg_count != 1u || sort_kind_of(arg_sort(0)) != SmtSortKind::Int)
+						return false;
+					eid = out_query.Unary(rn.kind, arg_e(0));
+					break;
+				case SmtExprKind::BvNeg:
+				case SmtExprKind::BvNot:
+				case SmtExprKind::BvToUInt:
+				case SmtExprKind::BvToSInt:
+				case SmtExprKind::BvPopcount:
+				case SmtExprKind::BvBswap:
+				case SmtExprKind::BvCtlz:
+				case SmtExprKind::BvCttz:
+					if (rn.arg_count != 1u || sort_kind_of(arg_sort(0)) != SmtSortKind::BitVec)
+						return false;
+					if (rn.kind == SmtExprKind::BvBswap && (bv_w_of(arg_sort(0)) % 8u) != 0u)
+						return false;
+					eid = out_query.Unary(rn.kind, arg_e(0));
+					break;
+				case SmtExprKind::BvZExt:
+				case SmtExprKind::BvSExt:
+				case SmtExprKind::BvTrunc:
+					{
+						if (rn.arg_count != 1u || rn.payload0 == 0u || rn.payload0 > 128u
+						    || sort_kind_of(arg_sort(0)) != SmtSortKind::BitVec)
+							return false;
+						const std::uint32_t sw = bv_w_of(arg_sort(0));
+						if ((rn.kind == SmtExprKind::BvZExt || rn.kind == SmtExprKind::BvSExt)
+						    && rn.payload0 < sw)
+							return false;
+						if (rn.kind == SmtExprKind::BvTrunc && rn.payload0 > sw)
+							return false;
+						eid = out_query.BvResize(rn.kind, arg_e(0), rn.payload0);
+						break;
+					}
+				case SmtExprKind::IntToBv:
+					if (rn.arg_count != 1u || rn.payload0 == 0u || rn.payload0 > 128u
+					    || sort_kind_of(arg_sort(0)) != SmtSortKind::Int)
+						return false;
+					eid = out_query.IntToBv(arg_e(0), rn.payload0);
+					break;
+				case SmtExprKind::BvExtract:
+					{
+						if (rn.arg_count != 1u
+						    || sort_kind_of(arg_sort(0)) != SmtSortKind::BitVec)
+							return false;
+						const std::uint32_t sw = bv_w_of(arg_sort(0));
+						if (rn.payload1 > rn.payload0 || rn.payload0 >= sw)
+							return false;
+						eid = out_query.BvExtract(arg_e(0), rn.payload0, rn.payload1);
+						break;
+					}
+				case SmtExprKind::Ite:
+					if (rn.arg_count != 3u || sort_kind_of(arg_sort(0)) != SmtSortKind::Bool
+					    || arg_sort(1) != arg_sort(2))
+						return false;
+					eid = out_query.Ite(arg_e(0), arg_e(1), arg_e(2));
+					break;
+				case SmtExprKind::ArraySelect:
+					{
+						if (rn.arg_count != 2u || sort_kind_of(arg_sort(0)) != SmtSortKind::Array)
+							return false;
+						const SmtSort& as = out_query.Sorts()[arg_sort(0)];
+						if (arg_sort(1) != as.param0)
+							return false;
+						eid = out_query.ArraySelect(arg_e(0), arg_e(1));
+						break;
+					}
+				case SmtExprKind::ArrayStore:
+					{
+						if (rn.arg_count != 3u || sort_kind_of(arg_sort(0)) != SmtSortKind::Array)
+							return false;
+						const SmtSort& as = out_query.Sorts()[arg_sort(0)];
+						if (arg_sort(1) != as.param0 || arg_sort(2) != as.param1)
+							return false;
+						eid = out_query.ArrayStore(arg_e(0), arg_e(1), arg_e(2));
+						break;
+					}
+				case SmtExprKind::ArrayConst:
+					if (rn.arg_count != 1u || raw_sorts[rn.sort_id].kind != SmtSortKind::Array
+					    || arg_sort(0) != sort_map[raw_sorts[rn.sort_id].param1])
+						return false;
+					eid = out_query.ArrayConst(
+						sort_map[raw_sorts[rn.sort_id].param0],
+						sort_map[raw_sorts[rn.sort_id].param1],
+						arg_e(0)
+					);
+					break;
+				case SmtExprKind::UfApp:
+					{
+						if (rn.payload0 >= uf_cnt)
+							return false;
+						const SmtUfDecl& ud = out_query.UfDecls()[rn.payload0];
+						if (rn.arg_count != ud.param_sorts.size())
+							return false;
+						std::vector<SmtExprId> uargs;
+						uargs.reserve(rn.arg_count);
+						for (std::uint32_t k = 0; k < rn.arg_count; ++k)
+						{
+							if (arg_sort(k) != ud.param_sorts[k])
+								return false;
+							uargs.push_back(arg_e(k));
+						}
+						eid = out_query.UfApp(rn.payload0, std::move(uargs));
+						break;
+					}
+				case SmtExprKind::ForallRange:
+					if (rn.arg_count != 3u || rn.payload0 >= var_cnt
+					    || sort_kind_of(out_query.Vars()[rn.payload0].sort) != SmtSortKind::Int
+					    || sort_kind_of(arg_sort(0)) != SmtSortKind::Int
+					    || sort_kind_of(arg_sort(1)) != SmtSortKind::Int
+					    || sort_kind_of(arg_sort(2)) != SmtSortKind::Bool)
+						return false;
+					eid = out_query.ForallRange(rn.payload0, arg_e(0), arg_e(1), arg_e(2));
+					break;
+				case SmtExprKind::And:
+				case SmtExprKind::Or:
+				case SmtExprKind::Xor:
+				case SmtExprKind::Implies:
+					if (rn.arg_count != 2u || sort_kind_of(arg_sort(0)) != SmtSortKind::Bool
+					    || sort_kind_of(arg_sort(1)) != SmtSortKind::Bool)
+						return false;
+					eid = out_query.Binary(rn.kind, arg_e(0), arg_e(1));
+					break;
+				case SmtExprKind::Eq:
+				case SmtExprKind::Ne:
+					if (rn.arg_count != 2u || arg_sort(0) != arg_sort(1))
+						return false;
+					eid = out_query.Binary(rn.kind, arg_e(0), arg_e(1));
+					break;
+				case SmtExprKind::Add:
+				case SmtExprKind::Sub:
+				case SmtExprKind::Mul:
+				case SmtExprKind::Div:
+				case SmtExprKind::Mod:
+				case SmtExprKind::DivEuclid:
+				case SmtExprKind::ModEuclid:
+				case SmtExprKind::BitAnd:
+				case SmtExprKind::BitOr:
+				case SmtExprKind::BitXor:
+				case SmtExprKind::Shl:
+				case SmtExprKind::Shr:
+				case SmtExprKind::Lt:
+				case SmtExprKind::Le:
+				case SmtExprKind::Gt:
+				case SmtExprKind::Ge:
+					if (rn.arg_count != 2u || sort_kind_of(arg_sort(0)) != SmtSortKind::Int
+					    || sort_kind_of(arg_sort(1)) != SmtSortKind::Int)
+						return false;
+					eid = out_query.Binary(rn.kind, arg_e(0), arg_e(1));
+					break;
+				case SmtExprKind::BvConcat:
+					if (rn.arg_count != 2u || sort_kind_of(arg_sort(0)) != SmtSortKind::BitVec
+					    || sort_kind_of(arg_sort(1)) != SmtSortKind::BitVec
+					    || bv_w_of(arg_sort(0)) + bv_w_of(arg_sort(1)) > 128u)
+						return false;
+					eid = out_query.Binary(rn.kind, arg_e(0), arg_e(1));
+					break;
+				case SmtExprKind::BvAdd:
+				case SmtExprKind::BvSub:
+				case SmtExprKind::BvMul:
+				case SmtExprKind::BvUDiv:
+				case SmtExprKind::BvURem:
+				case SmtExprKind::BvSDiv:
+				case SmtExprKind::BvSRem:
+				case SmtExprKind::BvAnd:
+				case SmtExprKind::BvOr:
+				case SmtExprKind::BvXor:
+				case SmtExprKind::BvShl:
+				case SmtExprKind::BvLShr:
+				case SmtExprKind::BvAShr:
+				case SmtExprKind::BvULt:
+				case SmtExprKind::BvULe:
+				case SmtExprKind::BvSLt:
+				case SmtExprKind::BvSLe:
+				case SmtExprKind::BvUAddOvf:
+				case SmtExprKind::BvSAddOvf:
+				case SmtExprKind::BvUSubOvf:
+				case SmtExprKind::BvSSubOvf:
+				case SmtExprKind::BvUMulOvf:
+				case SmtExprKind::BvSMulOvf:
+					if (rn.arg_count != 2u || sort_kind_of(arg_sort(0)) != SmtSortKind::BitVec
+					    || arg_sort(0) != arg_sort(1))
+						return false;
+					eid = out_query.Binary(rn.kind, arg_e(0), arg_e(1));
+					break;
+				default:
+					return false;
+			}
+			if (eid != i)
+			{
+				error_out = "RSMT decoded node ID deviated from topological wire index";
+				return false;
+			}
+			if (out_query.ExprSort(eid) != expected_sort)
+			{
+				error_out = "RSMT node sort disagrees with opcode-inferred sort";
+				return false;
+			}
+			node_map[i] = eid;
+		}
+
+		for (std::uint32_t p: raw_prems)
+		{
+			if (out_query.Sorts()[out_query.ExprSort(node_map[p])].kind != SmtSortKind::Bool)
+			{
+				error_out = "RSMT premise does not have Bool sort";
+				return false;
+			}
+			out_query.AddPremise(node_map[p]);
+		}
+		if (out_query.Sorts()[out_query.ExprSort(node_map[goal_node])].kind != SmtSortKind::Bool)
+		{
+			error_out = "RSMT goal does not have Bool sort";
+			return false;
+		}
+		out_query.SetGoal(node_map[goal_node]);
+		return true;
+	}
+
 	bool DecodeSmtReplyWire(
 		const std::uint8_t*          data,
 		std::size_t                  size,
@@ -1884,7 +2908,6 @@ namespace Rhenium
 			const std::uint32_t pkind    = pr.U32();
 			(void)pr.U32();
 			const std::uint64_t pvc_hash = pr.U64();
-			(void)pflags;
 			if (!pr.Ok() || pmagic != kWireProofMagic || pver != kWireVersion)
 			{
 				error_out = "invalid RSPF v1 proof header";
@@ -2061,6 +3084,239 @@ namespace Rhenium
 			else if (pkind != static_cast<std::uint32_t>(SmtWireProofKind::None))
 			{
 				error_out = "unknown RSPF proof kind";
+				return false;
+			}
+
+			// Decode optional query-binding trailer (`PROOF_FLAG_HAS_BINDING = 1`).
+			if ((pflags & 1u) != 0u)
+			{
+				const std::uint32_t bkind = pr.U32();
+				if (!pr.Ok())
+				{
+					error_out = "truncated RSPF proof binding header";
+					return false;
+				}
+				if (bkind == static_cast<std::uint32_t>(SmtProofBindingKind::BoolTseitin))
+				{
+					out_reply.proof_binding.kind = SmtProofBindingKind::BoolTseitin;
+				}
+				else if (bkind == static_cast<std::uint32_t>(SmtProofBindingKind::TrivialConst))
+				{
+					out_reply.proof_binding.kind = SmtProofBindingKind::TrivialConst;
+				}
+				else if (bkind == static_cast<std::uint32_t>(SmtProofBindingKind::BvAig)
+				         || bkind == static_cast<std::uint32_t>(SmtProofBindingKind::IntViaBv))
+				{
+					const bool is_ivb =
+						(bkind == static_cast<std::uint32_t>(SmtProofBindingKind::IntViaBv));
+					out_reply.proof_binding.kind =
+						is_ivb ? SmtProofBindingKind::IntViaBv : SmtProofBindingKind::BvAig;
+					if (is_ivb)
+					{
+						out_reply.proof_binding.int_bv_width  = pr.U32();
+						out_reply.proof_binding.int_bv_signed = (pr.U32() != 0u);
+					}
+					const std::uint32_t vcnt = pr.U32();
+					if (!pr.Ok() || vcnt > 16384u)
+					{
+						error_out = "RSPF BV binding variable count out of range";
+						return false;
+					}
+					out_reply.proof_binding.var_sat_vars.resize(vcnt);
+					if (is_ivb)
+						out_reply.proof_binding.int_bv_bounds.resize(vcnt);
+					for (std::uint32_t vi = 0; vi < vcnt; ++vi)
+					{
+						const std::uint32_t vw = pr.U32();
+						if (!pr.Ok() || vw > 128u)
+						{
+							error_out = "RSPF BV binding variable width out of range";
+							return false;
+						}
+						out_reply.proof_binding.var_sat_vars[vi].resize(vw);
+						for (std::uint32_t b = 0; b < vw; ++b)
+							out_reply.proof_binding.var_sat_vars[vi][b] = pr.U32();
+						if (is_ivb)
+						{
+							const SmtUInt128 blo = pr.U128();
+							const SmtUInt128 bhi = pr.U128();
+							out_reply.proof_binding.int_bv_bounds[vi] = {blo, bhi};
+						}
+					}
+					const std::uint32_t dcnt = pr.U32();
+					if (!pr.Ok() || dcnt > 256u)
+					{
+						error_out = "RSPF BV binding div aux count out of range";
+						return false;
+					}
+					out_reply.proof_binding.div_aux.reserve(dcnt);
+					for (std::uint32_t di = 0; di < dcnt; ++di)
+					{
+						SmtBvDivAuxBinding db;
+						db.node_id          = pr.U32();
+						db.is_signed        = (pr.U32() != 0u);
+						db.width            = pr.U32();
+						if (!pr.Ok() || db.width == 0u || db.width > 128u)
+						{
+							error_out = "RSPF BV binding div aux width invalid";
+							return false;
+						}
+						db.uq_sat_vars.resize(db.width);
+						db.ur_sat_vars.resize(db.width);
+						for (std::uint32_t b = 0; b < db.width; ++b)
+							db.uq_sat_vars[b] = pr.U32();
+						for (std::uint32_t b = 0; b < db.width; ++b)
+							db.ur_sat_vars[b] = pr.U32();
+						out_reply.proof_binding.div_aux.push_back(std::move(db));
+					}
+				}
+				else if (bkind == static_cast<std::uint32_t>(SmtProofBindingKind::LiaFarkas))
+				{
+					out_reply.proof_binding.kind = SmtProofBindingKind::LiaFarkas;
+					const std::uint32_t acnt     = pr.U32();
+					if (!pr.Ok() || acnt > 1024u)
+					{
+						error_out = "RSPF LIA binding aux count out of range";
+						return false;
+					}
+					out_reply.proof_binding.lia_aux.reserve(acnt);
+					for (std::uint32_t ai = 0; ai < acnt; ++ai)
+					{
+						SmtLiaAuxBinding ab;
+						ab.kind    = pr.U32();
+						ab.v0      = pr.U32();
+						ab.v1      = pr.U32();
+						ab.v2      = pr.U32();
+						ab.node_id = pr.U32();
+						ab.flag    = pr.U32();
+						out_reply.proof_binding.lia_aux.push_back(ab);
+					}
+					const std::uint32_t docnt = pr.U32();
+					if (!pr.Ok() || docnt > 4096u)
+					{
+						error_out = "RSPF LIA binding disjunction origin count out of range";
+						return false;
+					}
+					out_reply.proof_binding.lia_disj_origins.reserve(docnt);
+					for (std::uint32_t di = 0; di < docnt; ++di)
+					{
+						SmtLiaDisjOrigin dorg;
+						dorg.kind = pr.U32();
+						dorg.a    = pr.U32();
+						dorg.b    = pr.U32();
+						out_reply.proof_binding.lia_disj_origins.push_back(dorg);
+					}
+				}
+				else
+				{
+					error_out = "unknown RSPF proof binding kind";
+					return false;
+				}
+				if (!pr.Ok())
+				{
+					error_out = "truncated RSPF proof binding payload";
+					return false;
+				}
+			}
+
+			// Decode optional UF/Array/ForallRange lowering wrapper (`PROOF_FLAG_HAS_UF_WRAPPER = 2`).
+			if ((pflags & 2u) != 0u)
+			{
+				SmtUfLoweringWrapper uw;
+				const std::uint32_t  sub_qlen = pr.U32();
+				if (!pr.Ok() || sub_qlen < kWireHeaderBytes || sub_qlen > 4u * 1024u * 1024u
+				    || pr.Remaining() < sub_qlen)
+				{
+					error_out = "RSPF UF wrapper sub_query length out of bounds";
+					return false;
+				}
+				uw.sub_query_bytes.resize(sub_qlen);
+				for (std::uint32_t i = 0; i < sub_qlen; ++i)
+					uw.sub_query_bytes[i] = pr.U8();
+
+				const std::uint32_t lv_cnt = pr.U32();
+				if (!pr.Ok() || lv_cnt > 16384u)
+				{
+					error_out = "RSPF UF wrapper lvar count out of range";
+					return false;
+				}
+				uw.lvar_origins.reserve(lv_cnt);
+				for (std::uint32_t i = 0; i < lv_cnt; ++i)
+				{
+					SmtUfOriginRec o;
+					o.kind = pr.U32();
+					o.a    = pr.U32();
+					o.b    = pr.U32();
+					uw.lvar_origins.push_back(o);
+				}
+
+				const std::uint32_t br_cnt = pr.U32();
+				if (!pr.Ok() || br_cnt > 4096u)
+				{
+					error_out = "RSPF UF wrapper base_read count out of range";
+					return false;
+				}
+				uw.base_reads.reserve(br_cnt);
+				for (std::uint32_t i = 0; i < br_cnt; ++i)
+				{
+					SmtUfBaseReadRec br;
+					br.arr_var   = pr.U32();
+					br.idx_lnode = pr.U32();
+					br.idx_lvar  = pr.U32();
+					br.val_lvar  = pr.U32();
+					uw.base_reads.push_back(br);
+				}
+
+				const std::uint32_t ua_cnt = pr.U32();
+				if (!pr.Ok() || ua_cnt > 4096u)
+				{
+					error_out = "RSPF UF wrapper uf_app count out of range";
+					return false;
+				}
+				uw.uf_apps.reserve(ua_cnt);
+				for (std::uint32_t i = 0; i < ua_cnt; ++i)
+				{
+					SmtUfAppRec         ua;
+					ua.uf_id              = pr.U32();
+					const std::uint32_t ar = pr.U32();
+					ua.res_lvar           = pr.U32();
+					if (!pr.Ok() || ar > 32u)
+					{
+						error_out = "RSPF UF wrapper uf_app arity invalid";
+						return false;
+					}
+					ua.arg_lvars.resize(ar);
+					for (std::uint32_t k = 0; k < ar; ++k)
+						ua.arg_lvars[k] = pr.U32();
+					uw.uf_apps.push_back(std::move(ua));
+				}
+
+				const std::uint32_t ep_cnt = pr.U32();
+				if (!pr.Ok() || ep_cnt > 1024u)
+				{
+					error_out = "RSPF UF wrapper ext_pair count out of range";
+					return false;
+				}
+				uw.ext_pairs.reserve(ep_cnt);
+				for (std::uint32_t i = 0; i < ep_cnt; ++i)
+				{
+					SmtUfExtPairRec ep;
+					ep.lhs_orig = pr.U32();
+					ep.rhs_orig = pr.U32();
+					ep.w_lvar   = pr.U32();
+					uw.ext_pairs.push_back(ep);
+				}
+				if (!pr.Ok())
+				{
+					error_out = "truncated RSPF UF wrapper payload";
+					return false;
+				}
+				out_reply.uf_wrapper = std::move(uw);
+			}
+
+			if (!pr.Ok() || pr.Remaining() != 0u)
+			{
+				error_out = "RSPF proof section contains unconsumed trailing bytes";
 				return false;
 			}
 		}
@@ -2241,5 +3497,58 @@ namespace Rhenium
 			out.push_back(SmtCounterexampleEntry{decl.name, std::move(val_str)});
 		}
 		return out;
+	}
+
+	void RemapFarkasCertificateVarsToQuery(
+		KernelFarkasCertificate&     cert,
+		std::uint32_t                query_var_count,
+		const std::vector<SmtVarId>& canonical_vars,
+		const SmtUfLoweringWrapper*  uf_wrapper
+	)
+	{
+		const std::uint32_t canon_n = static_cast<std::uint32_t>(canonical_vars.size());
+		std::unordered_map<std::uint32_t, std::uint32_t> aux_remap;
+		std::uint32_t                                    next_aux = query_var_count;
+		auto map_var = [&](std::uint32_t v) -> std::uint32_t
+		{
+			if (uf_wrapper)
+			{
+				if (v < uf_wrapper->lvar_origins.size())
+				{
+					const SmtUfOriginRec& orig = uf_wrapper->lvar_origins[v];
+					if (orig.kind == 1u && orig.a < canon_n)
+						return canonical_vars[orig.a];
+				}
+				auto [it, inserted] = aux_remap.emplace(v, next_aux);
+				if (inserted)
+					++next_aux;
+				return it->second;
+			}
+			if (v < canon_n)
+				return canonical_vars[v];
+			return query_var_count + (v - canon_n);
+		};
+		auto remap_con = [&](KernelLinearConstraint& c)
+		{
+			for (auto& [vid, coeff]: c.terms)
+				vid = map_var(vid);
+		};
+		for (auto& c: cert.base_constraints)
+			remap_con(c);
+		for (auto& [lhs, rhs]: cert.disjunctions)
+		{
+			for (auto& c: lhs)
+				remap_con(c);
+			for (auto& c: rhs)
+				remap_con(c);
+		}
+		for (auto& n: cert.nodes)
+		{
+			if (n.kind == KernelProofNode::Kind::IntBoundSplit)
+				n.split_var = map_var(n.split_var);
+			else if (n.kind == KernelProofNode::Kind::SmallDomainCheck)
+				for (auto& [vid, box]: n.small_domain_boxes)
+					vid = map_var(vid);
+		}
 	}
 }  // namespace Rhenium

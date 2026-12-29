@@ -350,6 +350,12 @@ modifies reply, fuel
     );
 
     if (st.verdict == sat_cdcl.SAT_RESULT_UNSAT) {
+        // Append query-binding trailer (`BIND_BOOL_TSEITIN`) and mark `PROOF_FLAG_HAS_BINDING`.
+        if (!rw.overflow && rw.pos >= 88 && reply.len >= 72) {
+            reply[70] = u8(status.PROOF_FLAG_HAS_BINDING & 0xFF);
+            reply[71] = u8((status.PROOF_FLAG_HAS_BINDING >> 8) & 0xFF);
+            wire.write_u32_le(reply, rw, status.BIND_BOOL_TSEITIN);
+        }
         if (rw.overflow || rw.pos > 0xFFFF_FFFF) {
             wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 65536);
             return status.TRANSPORT_OK;

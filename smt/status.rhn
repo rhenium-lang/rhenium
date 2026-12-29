@@ -42,10 +42,36 @@ pub const u16 SORT_BITVEC = 3;
 pub const u16 SORT_ARRAY = 4;
 pub const u16 SORT_UNINTERPRETED = 5;
 
-// Proof payload kinds (RSPF v1).
+// Proof payload kinds (RSPF v1) & query-binding trailer flags/tags.
 pub const u32 PROOF_NONE = 0;
 pub const u32 PROOF_RUP = 1;
 pub const u32 PROOF_FARKAS = 2;
+
+pub const u16 PROOF_FLAG_HAS_BINDING = 1;
+pub const u16 PROOF_FLAG_HAS_UF_WRAPPER = 2;
+
+pub const u32 BIND_BOOL_TSEITIN = 1;
+pub const u32 BIND_BV_AIG = 2;
+pub const u32 BIND_LIA_FARKAS = 3;
+pub const u32 BIND_INT_VIA_BV = 4;
+pub const u32 BIND_TRIVIAL_CONST = 5;
+
+pub const u32 LIA_AUX_ITE = 1;
+pub const u32 LIA_AUX_DIV_CONST = 2;
+pub const u32 LIA_AUX_DIV_SYM = 3;
+pub const u32 LIA_AUX_MUL = 4;
+
+pub const u32 DISJ_ORIG_FORMULA = 1;
+pub const u32 DISJ_ORIG_ITE_AUX = 2;
+pub const u32 DISJ_ORIG_DIV_SIGN = 3;
+
+pub const u32 UF_ORIG_VAR = 1;
+pub const u32 UF_ORIG_BIND = 2;
+pub const u32 UF_ORIG_BASE_READ = 3;
+pub const u32 UF_ORIG_APP = 4;
+pub const u32 UF_ORIG_EXT_KEY = 5;
+pub const u32 UF_ORIG_FORALL_SK = 6;
+pub const u32 UF_ORIG_ARR_DEFAULT = 7;
 
 // Permanent wire opcodes (matching `include/SmtWire.h`).
 pub const u16 OP_INVALID = 0;

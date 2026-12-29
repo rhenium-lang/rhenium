@@ -1149,8 +1149,7 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
                 return st;
             }
         }
-        if (usize(pf_steps_used) > pf_steps.len
-            || !serialize_rup_proof(
+        if (!serialize_rup_proof(
                 reply, rw, vc_hash, num_vars, in_clause_count,
                 clauses, cl_lits, pf_steps, pf_lits, pf_hints, pf_steps_used
             )) {

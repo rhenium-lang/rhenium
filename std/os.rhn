@@ -1,0 +1,139 @@
+//! Minimal process argument, environment, and monotonic-clock boundary backed by `runtime/rhenium_os.c`.
+//!
+//! Hosted programs register `argc`/`argv` once from `export c i32 main(i32 argc, c_char** argv)`
+//! (or `wmain(i32 argc, u16** argv)` on Windows) using `init_args` / `init_wargs`.
+module std.os;
+/// Portable OS query error codes.
+pub enum OsError: u8 {
+    invalid_arg = 1, out_of_range = 2, not_found = 3, buffer_too_small = 4, invalid_encoding = 5, not_initialized = 6, system_error = 7,
+}
+
+/// Non-discardable status returned by `std.os` operations.
+pub must_use union OsResult {
+    void ok;
+    OsError err;
+}
+
+extern unsafe void rhn_os_set_args(i32 argc, c_char** argv);
+extern unsafe void rhn_os_set_wargs(i32 argc, u16** wargv);
+extern unsafe usize rhn_os_arg_count();
+extern unsafe i32 rhn_os_arg_copy(usize idx, u8[] dst, out usize out_n);
+extern unsafe i32 rhn_os_env_copy(const u8[] name, u8[] dst, out usize out_n);
+extern unsafe i32 rhn_os_monotonic_ns(out u64 out_ns);
+OsError map_os_error(i32 rc) {
+    match rc {
+        1 => {
+            return .invalid_arg;
+        }
+        2 => {
+            return .out_of_range;
+        }
+        3 => {
+            return .not_found;
+        }
+        4 => {
+            return .buffer_too_small;
+        }
+        5 => {
+            return .invalid_encoding;
+        }
+        6 => {
+            return .not_initialized;
+        }
+        _ => {
+            return .system_error;
+        }
+    }
+}
+
+/// Registers POSIX `main(argc, argv)` arguments for subsequent `arg_count` / `arg_copy` calls.
+/// Must be called once on startup with valid `argv[0..argc]` pointers that live for the process lifetime.
+pub unsafe void init_args(i32 argc, c_char** argv) {
+    unsafe {
+        rhn_os_set_args(argc, argv);
+    }
+}
+
+/// Registers Windows `wmain(argc, wargv)` UTF-16 arguments for subsequent `arg_count` / `arg_copy` calls.
+/// Must be called once on startup with valid `wargv[0..argc]` pointers that live for the process lifetime.
+pub unsafe void init_wargs(i32 argc, u16** wargv) {
+    unsafe {
+        rhn_os_set_wargs(argc, wargv);
+    }
+}
+
+/// Returns the number of registered command-line arguments (including `argv[0]`), or `0` if uninitialized.
+pub usize arg_count() {
+    usize c = 0;
+    unsafe {
+        c = rhn_os_arg_count();
+    }
+    return c;
+}
+
+/// Copies registered argument `idx` into `dst` without a trailing NUL byte.
+///
+/// Writes `n <= dst.len` on every path (`n = 0` on error, leaving `dst` unmodified on
+/// `OsError.buffer_too_small`). Empty arguments succeed with `n == 0`.
+pub OsResult arg_copy(usize idx, u8[] dst, out usize n)
+ensures n <= dst.len
+modifies dst, n
+{
+    n = 0;
+    usize got = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_arg_copy(idx, dst, got);
+    }
+    if (rc != 0) {
+        return .err(map_os_error(rc));
+    }
+    if (got > dst.len) {
+        return .err(.system_error);
+    }
+    n = got;
+    return .ok;
+}
+
+/// Copies the value of environment variable `name` into `dst` without a trailing NUL byte.
+///
+/// Rejects empty names, embedded NUL bytes, and `'='` with `OsError.invalid_arg`.
+/// Distinguishes missing variables (`OsError.not_found`) from empty values (`.ok` with `n == 0`)
+/// and undersized destinations (`OsError.buffer_too_small`, leaving `dst` unmodified).
+pub OsResult env_copy(const u8[] name, u8[] dst, out usize n)
+ensures n <= dst.len
+modifies dst, n
+{
+    n = 0;
+    usize got = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_env_copy(name, dst, got);
+    }
+    if (rc != 0) {
+        return .err(map_os_error(rc));
+    }
+    if (got > dst.len) {
+        return .err(.system_error);
+    }
+    n = got;
+    return .ok;
+}
+
+/// Reads a monotonic high-resolution timestamp in nanoseconds (`CLOCK_MONOTONIC` / `QueryPerformanceCounter`).
+/// Writes `0` and returns `OsError.system_error` if the host clock fails or overflows `u64`.
+pub OsResult monotonic_ns(out u64 ns)
+modifies ns
+{
+    ns = 0;
+    u64 v = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_monotonic_ns(v);
+    }
+    if (rc != 0) {
+        return .err(map_os_error(rc));
+    }
+    ns = v;
+    return .ok;
+}

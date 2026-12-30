@@ -1,0 +1,349 @@
+//! Minimal linear-handle file and standard-stream I/O backed by the opt-in C11 shim (`runtime/rhenium_os.c`).
+//!
+//! All foreign OS calls are quarantined inside private `unsafe` blocks. Programs that do not
+//! import `std.io` or `std.os` carry zero dependency on `librhenium_os`.
+module std.io;
+/// Portable I/O error classification mapped from POSIX `errno` or Win32 `GetLastError()`.
+pub enum IoError: u8 {
+    invalid_arg = 1, not_found = 2, permission_denied = 3, already_exists = 4, not_directory = 5, is_directory = 6, name_too_long = 7, bad_handle = 8, buffer_too_small = 9, no_space = 10, resource_exhausted = 11, unsupported = 12, io_error = 13,
+}
+
+/// Linear file handle enforcing cooperative single-owner cleanup via `close(file)`.
+///
+/// Ownership boundary: callers must obtain `File` values only from `open_read` or
+/// `create_truncate` and must not manually construct or duplicate `File.handle`.
+/// When moving a `File` into a tagged union, always use a qualified union constructor
+/// (`OpenResult.ok(f)`) rather than shorthand `.ok(f)`.
+pub consume struct File {
+    const u64 handle;
+    invariant handle != 0;
+}
+
+/// Non-discardable result returned by file-opening functions.
+pub must_use union OpenResult {
+    File ok;
+    IoError err;
+}
+
+/// Non-discardable status returned by I/O operations.
+pub must_use union IoResult {
+    void ok;
+    IoError err;
+}
+
+extern unsafe i32 rhn_os_open_read(const u8[] path, out u64 out_handle);
+extern unsafe i32 rhn_os_create_truncate(const u8[] path, out u64 out_handle);
+extern unsafe i32 rhn_os_close(u64 handle);
+extern unsafe i32 rhn_os_read(u64 handle, u8[] dst, out usize out_n);
+extern unsafe i32 rhn_os_write(u64 handle, const u8[] src, out usize out_n);
+extern unsafe i32 rhn_os_write_std(i32 which, const u8[] src, out usize out_n);
+extern unsafe i32 rhn_os_file_size(u64 handle, out u64 out_size);
+extern unsafe i32 rhn_os_mkdir_all(const u8[] path);
+IoError map_io_error(i32 rc) {
+    match rc {
+        1 => {
+            return .invalid_arg;
+        }
+        2 => {
+            return .not_found;
+        }
+        3 => {
+            return .permission_denied;
+        }
+        4 => {
+            return .already_exists;
+        }
+        5 => {
+            return .not_directory;
+        }
+        6 => {
+            return .is_directory;
+        }
+        7 => {
+            return .name_too_long;
+        }
+        8 => {
+            return .bad_handle;
+        }
+        9 => {
+            return .buffer_too_small;
+        }
+        10 => {
+            return .no_space;
+        }
+        11 => {
+            return .resource_exhausted;
+        }
+        12 => {
+            return .unsupported;
+        }
+        _ => {
+            return .io_error;
+        }
+    }
+}
+
+/// Opens an existing non-directory file at `path` for reading.
+/// Rejects empty paths and paths containing embedded NUL bytes with `IoError.invalid_arg`.
+pub OpenResult open_read(const u8[] path) {
+    u64 raw = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_open_read(path, raw);
+    }
+    if (rc != 0) {
+        return OpenResult.err(map_io_error(rc));
+    }
+    if (raw == 0) {
+        return OpenResult.err(.io_error);
+    }
+    return OpenResult.ok(File{ .handle = raw });
+}
+
+/// Creates or truncates a file at `path` for writing.
+/// Does not create missing parent directories; call `mkdir_all` first if needed.
+pub OpenResult create_truncate(const u8[] path) {
+    u64 raw = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_create_truncate(path, raw);
+    }
+    if (rc != 0) {
+        return OpenResult.err(map_io_error(rc));
+    }
+    if (raw == 0) {
+        return OpenResult.err(.io_error);
+    }
+    return OpenResult.ok(File{ .handle = raw });
+}
+
+/// Consumes and closes `f`. Always releases handle ownership, even when returning an error.
+pub IoResult close(consume File f) {
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_close(f.handle);
+    }
+    if (rc != 0) {
+        return .err(map_io_error(rc));
+    }
+    return .ok;
+}
+
+/// Performs one bounded read from `f` into `dst`, retrying `EINTR` internally.
+///
+/// Writes `n <= dst.len` on every path (`n == 0` on error or EOF). Short reads are allowed;
+/// callers needing a complete file read should use `read_all` or `read_file_into`.
+pub IoResult read(File f, u8[] dst, out usize n)
+ensures n <= dst.len
+modifies dst, n
+{
+    n = 0;
+    if (dst.len == 0) {
+        return .ok;
+    }
+    usize got = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_read(f.handle, dst, got);
+    }
+    if (rc != 0) {
+        return .err(map_io_error(rc));
+    }
+    if (got > dst.len) {
+        return .err(.io_error);
+    }
+    n = got;
+    return .ok;
+}
+
+/// Reads from `f` until EOF into `dst`, probing one extra byte if `dst` fills completely.
+///
+/// Returns `IoError.buffer_too_small` (with `n = 0`) if unread bytes remain after filling `dst`.
+/// Note: on an open pipe or stream, the trailing EOF probe consumes one byte if more data arrives.
+pub IoResult read_all(File f, u8[] dst, out usize n)
+ensures n <= dst.len
+modifies dst, n
+{
+    n = 0;
+    usize pos = 0;
+    while (pos < dst.len)
+    invariant pos <= dst.len
+    decreases dst.len - pos {
+        usize got = 0;
+        IoResult step = read(f, dst[pos..dst.len], got);
+        match step {
+            .ok => {
+            }
+            .err(e) => {
+                return .err(e);
+            }
+        }
+        if (got == 0) {
+            n = pos;
+            return .ok;
+        }
+        assert got <= dst.len - pos;
+        pos += got;
+    }
+    u8[1] probe;
+    usize extra = 0;
+    IoResult eof_step = read(f, probe, extra);
+    match eof_step {
+        .ok => {
+        }
+        .err(e) => {
+            return .err(e);
+        }
+    }
+    if (extra != 0) {
+        return .err(.buffer_too_small);
+    }
+    n = pos;
+    return .ok;
+}
+
+/// Writes every byte of `src` to `f`, looping on short writes and `EINTR`.
+/// Returns an error if a non-empty write makes zero progress or fails; partial data may
+/// already have been written before an error occurs.
+///
+/// Note on POSIX pipes/sockets: `std.io` does not modify process-wide `SIGPIPE` disposition.
+/// Programs writing to pipes or sockets that want `IoError.io_error` instead of `SIGPIPE`
+/// termination should configure signal handling at the host boundary.
+pub IoResult write_all(File f, const u8[] src) {
+    usize pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    decreases src.len - pos {
+        usize wrote = 0;
+        i32 rc = 0;
+        unsafe {
+            rc = rhn_os_write(f.handle, src[pos..src.len], wrote);
+        }
+        if (rc != 0) {
+            return .err(map_io_error(rc));
+        }
+        if (wrote == 0 || wrote > src.len - pos) {
+            return .err(.io_error);
+        }
+        pos += wrote;
+    }
+    return .ok;
+}
+
+IoResult write_std_all(i32 which, const u8[] src) {
+    usize pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    decreases src.len - pos {
+        usize wrote = 0;
+        i32 rc = 0;
+        unsafe {
+            rc = rhn_os_write_std(which, src[pos..src.len], wrote);
+        }
+        if (rc != 0) {
+            return .err(map_io_error(rc));
+        }
+        if (wrote == 0 || wrote > src.len - pos) {
+            return .err(.io_error);
+        }
+        pos += wrote;
+    }
+    return .ok;
+}
+
+/// Portably writes all bytes of `src` to standard output (POSIX `STDOUT_FILENO` / Win32 `STD_OUTPUT_HANDLE`).
+pub IoResult write_stdout_all(const u8[] src) {
+    return write_std_all(1, src);
+}
+
+/// Portably writes all bytes of `src` to standard error (POSIX `STDERR_FILENO` / Win32 `STD_ERROR_HANDLE`).
+pub IoResult write_stderr_all(const u8[] src) {
+    return write_std_all(2, src);
+}
+
+/// Queries the byte size of an open regular file `f`.
+/// Returns `IoError.unsupported` for pipes/sockets/devices and `IoError.is_directory` for directories.
+pub IoResult file_size(File f, out u64 size)
+modifies size
+{
+    size = 0;
+    u64 sz = 0;
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_file_size(f.handle, sz);
+    }
+    if (rc != 0) {
+        return .err(map_io_error(rc));
+    }
+    size = sz;
+    return .ok;
+}
+
+/// Opens `path`, reads its complete contents into `dst` without relying on `file_size`, and closes the handle.
+/// Returns `IoError.buffer_too_small` if the file contains more than `dst.len` bytes.
+pub IoResult read_file_into(const u8[] path, u8[] dst, out usize n)
+ensures n <= dst.len
+modifies dst, n
+{
+    n = 0;
+    match open_read(path) {
+        .err(e) => {
+            return .err(e);
+        }
+        .ok(f) => {
+            usize got = 0;
+            IoResult rr = read_all(f, dst, got);
+            IoResult cl = close(f);
+            match rr {
+                .err(e) => {
+                    return .err(e);
+                }
+                .ok => {
+                    match cl {
+                        .err(e) => {
+                            return .err(e);
+                        }
+                        .ok => {
+                            n = got;
+                            return .ok;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Creates or truncates `path`, writes all bytes of `src`, and checks both write and close status.
+pub IoResult write_file(const u8[] path, const u8[] src) {
+    match create_truncate(path) {
+        .err(e) => {
+            return .err(e);
+        }
+        .ok(f) => {
+            IoResult wr = write_all(f, src);
+            IoResult cl = close(f);
+            match wr {
+                .err(e) => {
+                    return .err(e);
+                }
+                .ok => {
+                    return cl;
+                }
+            }
+        }
+    }
+}
+
+/// Recursively creates `path` and any missing parent directories.
+/// Succeeds if `path` already exists as a directory; fails if an existing component is not a directory.
+pub IoResult mkdir_all(const u8[] path) {
+    i32 rc = 0;
+    unsafe {
+        rc = rhn_os_mkdir_all(path);
+    }
+    if (rc != 0) {
+        return .err(map_io_error(rc));
+    }
+    return .ok;
+}

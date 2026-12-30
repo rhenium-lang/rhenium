@@ -1,0 +1,273 @@
+//! Allocation-free integer formatting into `std.core.buf.Writer` and strict ASCII integer parsing.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module std.core.fmt;
+import std.core.buf;
+/// Error codes returned by decimal and hexadecimal integer parsers.
+pub enum ParseError: u8 {
+    empty = 1, invalid_char = 2, overflow = 3,
+}
+
+/// Non-discardable result of parsing an unsigned 64-bit integer.
+pub must_use union ParseU64Result {
+    u64 ok;
+    ParseError err;
+}
+
+/// Non-discardable result of parsing a signed 64-bit integer.
+pub must_use union ParseI64Result {
+    i64 ok;
+    ParseError err;
+}
+
+/// Atomically appends the unsigned decimal representation of `val` into `dst` at `w`.
+pub void put_u64_dec(u8[] dst, out buf.Writer w, u64 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    u8[20] rev;
+    usize n = 0;
+    if (val == 0) {
+        rev[0] = b'0';
+        n = 1;
+    } else {
+        u64 v = val;
+        while (v > 0 && n < 20)
+        invariant n <= 20
+        decreases 20 - n {
+            rev[n] = u8(48 + (v % 10));
+            v /= 10;
+            n += 1;
+        }
+    }
+    u8[20] out_digits;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    invariant n <= 20
+    decreases n - i {
+        out_digits[i] = rev[n - 1 - i];
+    }
+    buf.put_slice(dst, w, out_digits[0..n]);
+}
+
+/// Atomically appends the signed decimal representation of `val` (including `i64.min`) into `dst` at `w`.
+pub void put_i64_dec(u8[] dst, out buf.Writer w, i64 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (val >= 0) {
+        put_u64_dec(dst, w, u64(val));
+        return;
+    }
+    const u64 mag = u64(-(val + 1)) + 1;
+    u8[20] rev;
+    usize n = 0;
+    u64 v = mag;
+    while (v > 0 && n < 20)
+    invariant n <= 20
+    decreases 20 - n {
+        rev[n] = u8(48 + (v % 10));
+        v /= 10;
+        n += 1;
+    }
+    u8[21] out_digits;
+    out_digits[0] = b'-';
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    invariant n <= 20
+    decreases n - i {
+        out_digits[1 + i] = rev[n - 1 - i];
+    }
+    buf.put_slice(dst, w, out_digits[0..(n + 1)]);
+}
+
+/// Atomically appends the hexadecimal representation of `val` into `dst` at `w`,
+/// zero-padded on the left to at least `min_width` characters (never truncating digits).
+pub void put_u64_hex_padded(u8[] dst, out buf.Writer w, u64 val, usize min_width, bool uppercase)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    const u8[16] digits_lo = b"0123456789abcdef";
+    const u8[16] digits_hi = b"0123456789ABCDEF";
+    u8[16] rev;
+    usize n = 0;
+    if (val == 0) {
+        rev[0] = b'0';
+        n = 1;
+    } else {
+        u64 v = val;
+        while (v > 0 && n < 16)
+        invariant n <= 16
+        decreases 16 - n {
+            const usize d = usize(v & 15);
+            rev[n] = uppercase ? digits_hi[d] : digits_lo[d];
+            v >>= 4;
+            n += 1;
+        }
+    }
+    usize pad = 0;
+    if (min_width > n) {
+        pad = min_width - n;
+    }
+    const usize avail = w.cap - w.pos;
+    if (n > avail) {
+        w.overflow = true;
+        return;
+    }
+    if (pad > avail - n) {
+        w.overflow = true;
+        return;
+    }
+    for (usize i = 0; i < pad; i++)
+    invariant i <= pad
+    invariant w.cap == dst.len
+    decreases pad - i {
+        buf.put_u8(dst, w, b'0');
+    }
+    u8[16] out_digits;
+    for (usize j = 0; j < n; j++)
+    invariant j <= n
+    invariant n <= 16
+    decreases n - j {
+        out_digits[j] = rev[n - 1 - j];
+    }
+    buf.put_slice(dst, w, out_digits[0..n]);
+}
+
+/// Atomically appends the lowercase hexadecimal representation of `val` (no `0x` prefix).
+pub void put_u64_hex(u8[] dst, out buf.Writer w, u64 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    put_u64_hex_padded(dst, w, val, 1, false);
+}
+
+/// Atomically appends the uppercase hexadecimal representation of `val` (no `0x` prefix).
+pub void put_u64_hex_upper(u8[] dst, out buf.Writer w, u64 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    put_u64_hex_padded(dst, w, val, 1, true);
+}
+
+/// Strictly parses an unsigned ASCII decimal integer (`[0-9]+`) into `u64`.
+/// Rejects empty input, signs, whitespace, separators, and overflow.
+pub ParseU64Result parse_u64(const u8[] s) {
+    if (s.len == 0) {
+        return .err(.empty);
+    }
+    u64 acc = 0;
+    for (usize i = 0; i < s.len; i++)
+    invariant i <= s.len
+    decreases s.len - i {
+        const u8 c = s[i];
+        if (c < b'0' || c > b'9') {
+            return .err(.invalid_char);
+        }
+        const u64 digit = u64(c - b'0');
+        if (acc > u64.max / 10) {
+            return .err(.overflow);
+        }
+        const u64 scaled = acc * 10;
+        if (digit > u64.max - scaled) {
+            return .err(.overflow);
+        }
+        acc = scaled + digit;
+    }
+    return .ok(acc);
+}
+
+/// Strictly parses a signed ASCII decimal integer (`-?[0-9]+`) into `i64`.
+/// Accepts `i64.min` (`-9223372036854775808`) and `-0`. Rejects empty input,
+/// leading `'+'`, bare `'-'`, whitespace, separators, and overflow.
+pub ParseI64Result parse_i64(const u8[] s) {
+    if (s.len == 0) {
+        return .err(.empty);
+    }
+    bool neg = false;
+    usize start = 0;
+    if (s[0] == b'-') {
+        neg = true;
+        start = 1;
+        if (s.len == 1) {
+            return .err(.invalid_char);
+        }
+    }
+    u64 acc = 0;
+    for (usize i = start; i < s.len; i++)
+    invariant i >= start
+    invariant i <= s.len
+    decreases s.len - i {
+        const u8 c = s[i];
+        if (c < b'0' || c > b'9') {
+            return .err(.invalid_char);
+        }
+        const u64 digit = u64(c - b'0');
+        if (acc > u64.max / 10) {
+            return .err(.overflow);
+        }
+        const u64 scaled = acc * 10;
+        if (digit > u64.max - scaled) {
+            return .err(.overflow);
+        }
+        acc = scaled + digit;
+    }
+    if (!neg) {
+        if (acc > u64(i64.max)) {
+            return .err(.overflow);
+        }
+        return .ok(i64(acc));
+    }
+    const u64 min_mag = u64(i64.max) + 1;
+    if (acc > min_mag) {
+        return .err(.overflow);
+    }
+    if (acc == min_mag) {
+        return .ok(i64.min);
+    }
+    if (acc == 0) {
+        return .ok(0);
+    }
+    return .ok(-i64(acc));
+}
+
+/// Strictly parses an unsigned ASCII hexadecimal integer (`[0-9a-fA-F]+`, no `0x` prefix) into `u64`.
+pub ParseU64Result parse_u64_hex(const u8[] s) {
+    if (s.len == 0) {
+        return .err(.empty);
+    }
+    u64 acc = 0;
+    for (usize i = 0; i < s.len; i++)
+    invariant i <= s.len
+    decreases s.len - i {
+        const u8 c = s[i];
+        u64 digit = 0;
+        if (c >= b'0' && c <= b'9') {
+            digit = u64(c - b'0');
+        } else if (c >= b'a' && c <= b'f') {
+            digit = u64(c - b'a') + 10;
+        } else if (c >= b'A' && c <= b'F') {
+            digit = u64(c - b'A') + 10;
+        } else {
+            return .err(.invalid_char);
+        }
+        if (acc > (u64.max >> 4)) {
+            return .err(.overflow);
+        }
+        acc = (acc << 4) | digit;
+    }
+    return .ok(acc);
+}

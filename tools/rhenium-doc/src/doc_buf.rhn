@@ -1,82 +1,42 @@
 //! Bounded zero-`unsafe` buffer, escaping, linear tag-guard, and range utilities for `rhenium-doc`.
+//! Built on top of `std.core.span`, `std.core.buf`, `std.core.fmt`, and `std.core.ascii`.
 module rdoc.buf;
-
+import std.core.ascii;
+import std.core.buf as corebuf;
+import std.core.fmt;
+import std.core.span;
 /// Invariant-free half-open byte range `[start, end)` suitable for runtime-sized heap arenas.
-pub struct RawSpan {
-    usize start;
-    usize end;
-}
-
+pub type RawSpan = span.RawSpan;
 /// Verified half-open byte range `[start, end)` with statically enforced ordering invariant.
-pub struct Span {
-    usize start;
-    usize end;
-    invariant start <= end;
-}
-
+pub type Span = span.Span;
 /// Output write cursor tracking written length against capacity.
-pub struct BufCursor {
-    usize pos;
-    usize cap;
-    bool truncated;
-    invariant pos <= cap;
-}
-
+pub type BufCursor = corebuf.Writer;
 /// Linear handle proving every opened HTML element is explicitly closed.
 pub consume struct HtmlTagGuard {
     u8 tag_id;
 }
 
 /// Well-known HTML container tags guarded by linear `HtmlTagGuard` handles.
-pub enum HtmlTag : u8 {
-    div = 0,
-    section = 1,
-    article = 2,
-    p = 3,
-    pre = 4,
-    code = 5,
-    ul = 6,
-    ol = 7,
-    li = 8,
-    blockquote = 9,
-    table = 10,
-    thead = 11,
-    tbody = 12,
-    tr = 13,
-    th = 14,
-    td = 15,
-    aside = 16,
-    nav = 17,
+pub enum HtmlTag: u8 {
+    div = 0, section = 1, article = 2, p = 3, pre = 4, code = 5, ul = 6, ol = 7, li = 8, blockquote = 9, table = 10, thead = 11, tbody = 12, tr = 13, th = 14, td = 15, aside = 16, nav = 17,
 }
 
-/// Append a single byte if space permits; sets `cur.truncated` on overflow without trapping.
+/// Append a single byte if space permits; sets `cur.overflow` on overflow without trapping.
 pub void buf_put_byte(u8[] dst, out BufCursor cur, u8 b)
 requires cur.cap == dst.len
 ensures cur.cap == dst.len
 modifies dst, cur
 {
-    if (cur.pos < cur.cap) {
-        dst[cur.pos] = b;
-        cur.pos += 1;
-    } else {
-        cur.truncated = true;
-    }
+    corebuf.put_u8(dst, cur, b);
 }
 
 /// Append a raw byte slice into `dst` at `cur`.
 pub void buf_put_slice(noalias u8[] dst, out BufCursor cur, noalias const u8[] src)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
-    for (usize i = 0; i < src.len; i++)
-    invariant i <= src.len
-    invariant cur.cap == dst.len
-    decreases src.len - i
-    {
-        buf_put_byte(dst, cur, src[i]);
-    }
+    corebuf.put_slice(dst, cur, src);
 }
 
 /// Append an unsigned decimal integer (`u32`) into `dst`.
@@ -85,56 +45,32 @@ requires cur.cap == dst.len
 ensures cur.cap == dst.len
 modifies dst, cur
 {
-    if (val == 0) {
-        buf_put_byte(dst, cur, 48);
-        return;
-    }
-    u8[16] digits;
-    usize count = 0;
-    u32 v = val;
-    while (v > 0 && count < 16)
-    invariant count <= 16
-    decreases 16 - count
-    {
-        digits[count] = u8(48 + (v % 10));
-        v /= 10;
-        count += 1;
-    }
-    while (count > 0)
-    invariant count <= 16
-    invariant cur.cap == dst.len
-    decreases count
-    {
-        count -= 1;
-        buf_put_byte(dst, cur, digits[count]);
-    }
+    fmt.put_u64_dec(dst, cur, u64(val));
 }
 
 /// Append HTML-escaped text (`&`, `<`, `>`, `"`, `'`) into `dst`.
 pub void buf_put_html_escaped(noalias u8[] dst, out BufCursor cur, noalias const u8[] src)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
     for (usize i = 0; i < src.len; i++)
     invariant i <= src.len
     invariant cur.cap == dst.len
-    decreases src.len - i
-    {
+    decreases src.len - i {
         const u8 ch = src[i];
         if (ch == 38) {
-            buf_put_slice(dst, cur, b"&amp;");
+            corebuf.put_slice(dst, cur, b"&amp;");
         } else if (ch == 60) {
-            buf_put_slice(dst, cur, b"&lt;");
+            corebuf.put_slice(dst, cur, b"&lt;");
         } else if (ch == 62) {
-            buf_put_slice(dst, cur, b"&gt;");
+            corebuf.put_slice(dst, cur, b"&gt;");
         } else if (ch == 34) {
-            buf_put_slice(dst, cur, b"&quot;");
+            corebuf.put_slice(dst, cur, b"&quot;");
         } else if (ch == 39) {
-            buf_put_slice(dst, cur, b"&#39;");
+            corebuf.put_slice(dst, cur, b"&#39;");
         } else {
-            buf_put_byte(dst, cur, ch);
+            corebuf.put_u8(dst, cur, ch);
         }
     }
 }
@@ -142,36 +78,33 @@ modifies dst, cur
 /// Append a C string literal (including surrounding quotes) escaping `\` and `"`.
 pub void buf_put_c_string(noalias u8[] dst, out BufCursor cur, noalias const u8[] src)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
-    buf_put_byte(dst, cur, 34);
+    corebuf.put_u8(dst, cur, 34);
     for (usize i = 0; i < src.len; i++)
     invariant i <= src.len
     invariant cur.cap == dst.len
-    decreases src.len - i
-    {
+    decreases src.len - i {
         const u8 ch = src[i];
         if (ch == 92) {
-            buf_put_slice(dst, cur, b"\\\\");
+            corebuf.put_slice(dst, cur, b"\\\\");
         } else if (ch == 34) {
-            buf_put_slice(dst, cur, b"\\\"");
+            corebuf.put_slice(dst, cur, b"\\\"");
         } else if (ch == 10) {
-            buf_put_slice(dst, cur, b"\\n");
+            corebuf.put_slice(dst, cur, b"\\n");
         } else if (ch == 13) {
-            buf_put_slice(dst, cur, b"\\r");
+            corebuf.put_slice(dst, cur, b"\\r");
         } else {
-            buf_put_byte(dst, cur, ch);
+            corebuf.put_u8(dst, cur, ch);
         }
     }
-    buf_put_byte(dst, cur, 34);
+    corebuf.put_u8(dst, cur, 34);
 }
 
 /// Append a JSON-string-escaped sequence (without outer quotes) into `dst`.
 pub void buf_put_json_escaped(noalias u8[] dst, out BufCursor cur, noalias const u8[] src)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
@@ -179,25 +112,24 @@ modifies dst, cur
     for (usize i = 0; i < src.len; i++)
     invariant i <= src.len
     invariant cur.cap == dst.len
-    decreases src.len - i
-    {
+    decreases src.len - i {
         const u8 ch = src[i];
         if (ch == 34) {
-            buf_put_slice(dst, cur, b"\\\"");
+            corebuf.put_slice(dst, cur, b"\\\"");
         } else if (ch == 92) {
-            buf_put_slice(dst, cur, b"\\\\");
+            corebuf.put_slice(dst, cur, b"\\\\");
         } else if (ch == 10) {
-            buf_put_slice(dst, cur, b"\\n");
+            corebuf.put_slice(dst, cur, b"\\n");
         } else if (ch == 13) {
-            buf_put_slice(dst, cur, b"\\r");
+            corebuf.put_slice(dst, cur, b"\\r");
         } else if (ch == 9) {
-            buf_put_slice(dst, cur, b"\\t");
+            corebuf.put_slice(dst, cur, b"\\t");
         } else if (ch < 32) {
-            buf_put_slice(dst, cur, b"\\u00");
-            buf_put_byte(dst, cur, hex[usize((ch >> 4) & 15)]);
-            buf_put_byte(dst, cur, hex[usize(ch & 15)]);
+            corebuf.put_slice(dst, cur, b"\\u00");
+            corebuf.put_u8(dst, cur, hex[usize((ch >> 4) & 15)]);
+            corebuf.put_u8(dst, cur, hex[usize(ch & 15)]);
         } else {
-            buf_put_byte(dst, cur, ch);
+            corebuf.put_u8(dst, cur, ch);
         }
     }
 }
@@ -205,7 +137,6 @@ modifies dst, cur
 /// Emit a URL-safe lowercase anchor slug (falling back to `"section"` if input has no alnum).
 pub void buf_put_slug(noalias u8[] dst, out BufCursor cur, noalias const u8[] title)
 requires cur.cap == dst.len
-requires title.len <= 65_536
 ensures cur.cap == dst.len
 modifies dst, cur
 {
@@ -214,26 +145,21 @@ modifies dst, cur
     for (usize i = 0; i < title.len; i++)
     invariant i <= title.len
     invariant cur.cap == dst.len
-    decreases title.len - i
-    {
+    decreases title.len - i {
         const u8 ch = title[i];
-        if (ch >= 65 && ch <= 90) {
-            buf_put_byte(dst, cur, ch + 32);
-            prev_dash = false;
-            wrote_any = true;
-        } else if ((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57)) {
-            buf_put_byte(dst, cur, ch);
+        if (ascii.is_alnum(ch)) {
+            corebuf.put_u8(dst, cur, ascii.to_lower(ch));
             prev_dash = false;
             wrote_any = true;
         } else if (ch == 95 || ch == 45 || ch == 32 || ch == 47 || ch == 46) {
             if (!prev_dash) {
-                buf_put_byte(dst, cur, 45);
+                corebuf.put_u8(dst, cur, 45);
                 prev_dash = true;
             }
         }
     }
     if (!wrote_any) {
-        buf_put_slice(dst, cur, b"section");
+        corebuf.put_slice(dst, cur, b"section");
     }
 }
 
@@ -243,60 +169,59 @@ ensures cur.cap == dst.len
 modifies dst, cur
 {
     if (tag_id == 0) {
-        buf_put_slice(dst, cur, b"div");
+        corebuf.put_slice(dst, cur, b"div");
     } else if (tag_id == 1) {
-        buf_put_slice(dst, cur, b"section");
+        corebuf.put_slice(dst, cur, b"section");
     } else if (tag_id == 2) {
-        buf_put_slice(dst, cur, b"article");
+        corebuf.put_slice(dst, cur, b"article");
     } else if (tag_id == 3) {
-        buf_put_slice(dst, cur, b"p");
+        corebuf.put_slice(dst, cur, b"p");
     } else if (tag_id == 4) {
-        buf_put_slice(dst, cur, b"pre");
+        corebuf.put_slice(dst, cur, b"pre");
     } else if (tag_id == 5) {
-        buf_put_slice(dst, cur, b"code");
+        corebuf.put_slice(dst, cur, b"code");
     } else if (tag_id == 6) {
-        buf_put_slice(dst, cur, b"ul");
+        corebuf.put_slice(dst, cur, b"ul");
     } else if (tag_id == 7) {
-        buf_put_slice(dst, cur, b"ol");
+        corebuf.put_slice(dst, cur, b"ol");
     } else if (tag_id == 8) {
-        buf_put_slice(dst, cur, b"li");
+        corebuf.put_slice(dst, cur, b"li");
     } else if (tag_id == 9) {
-        buf_put_slice(dst, cur, b"blockquote");
+        corebuf.put_slice(dst, cur, b"blockquote");
     } else if (tag_id == 10) {
-        buf_put_slice(dst, cur, b"table");
+        corebuf.put_slice(dst, cur, b"table");
     } else if (tag_id == 11) {
-        buf_put_slice(dst, cur, b"thead");
+        corebuf.put_slice(dst, cur, b"thead");
     } else if (tag_id == 12) {
-        buf_put_slice(dst, cur, b"tbody");
+        corebuf.put_slice(dst, cur, b"tbody");
     } else if (tag_id == 13) {
-        buf_put_slice(dst, cur, b"tr");
+        corebuf.put_slice(dst, cur, b"tr");
     } else if (tag_id == 14) {
-        buf_put_slice(dst, cur, b"th");
+        corebuf.put_slice(dst, cur, b"th");
     } else if (tag_id == 15) {
-        buf_put_slice(dst, cur, b"td");
+        corebuf.put_slice(dst, cur, b"td");
     } else if (tag_id == 16) {
-        buf_put_slice(dst, cur, b"aside");
+        corebuf.put_slice(dst, cur, b"aside");
     } else {
-        buf_put_slice(dst, cur, b"nav");
+        corebuf.put_slice(dst, cur, b"nav");
     }
 }
 
 /// Open an HTML tag with an optional CSS class, returning a linear `HtmlTagGuard` that must be closed.
 pub HtmlTagGuard html_open_tag(noalias u8[] dst, out BufCursor cur, HtmlTag tag, noalias const u8[] cls)
 requires cur.cap == dst.len
-requires cls.len <= 1024
 ensures cur.cap == dst.len
 modifies dst, cur
 {
     const u8 tid = u8(tag);
-    buf_put_byte(dst, cur, 60);
+    corebuf.put_u8(dst, cur, 60);
     write_tag_name(dst, cur, tid);
     if (cls.len > 0) {
-        buf_put_slice(dst, cur, b" class=\"");
+        corebuf.put_slice(dst, cur, b" class=\"");
         buf_put_html_escaped(dst, cur, cls);
-        buf_put_byte(dst, cur, 34);
+        corebuf.put_u8(dst, cur, 34);
     }
-    buf_put_byte(dst, cur, 62);
+    corebuf.put_u8(dst, cur, 62);
     return { .tag_id = tid };
 }
 
@@ -306,63 +231,35 @@ requires cur.cap == dst.len
 ensures cur.cap == dst.len
 modifies dst, cur
 {
-    buf_put_slice(dst, cur, b"</");
+    corebuf.put_slice(dst, cur, b"</");
     write_tag_name(dst, cur, guard.tag_id);
-    buf_put_byte(dst, cur, 62);
+    corebuf.put_u8(dst, cur, 62);
 }
 
-/// Exact byte-slice equality helper.
-pub bool slice_eq(const u8[] a, const u8[] b)
-requires a.len <= 16_777_216
-requires b.len <= 16_777_216
-{
-    if (a.len != b.len) {
-        return false;
-    }
-    for (usize i = 0; i < a.len; i++)
-    invariant i <= a.len
-    decreases a.len - i
-    {
-        if (a[i] != b[i]) {
-            return false;
-        }
-    }
-    return true;
+/// Exact byte-slice equality helper backed by `std.core.span.slice_eq`.
+pub bool slice_eq(const u8[] a, const u8[] b) {
+    return span.slice_eq(a, b);
 }
 
-/// Returns true iff `hay` starts with `prefix`.
-pub bool slice_starts_with(const u8[] hay, const u8[] prefix)
-requires hay.len <= 16_777_216
-requires prefix.len <= 16_777_216
-{
-    if (prefix.len > hay.len) {
-        return false;
-    }
-    return slice_eq(hay[0..prefix.len], prefix);
+/// Returns true iff `hay` starts with `prefix` (backed by `std.core.span.slice_starts_with`).
+pub bool slice_starts_with(const u8[] hay, const u8[] prefix) {
+    return span.slice_starts_with(hay, prefix);
 }
 
 /// Find the end of the current line (index of `\n` or `src.len`).
 pub usize find_eol(const u8[] src, usize pos)
-requires src.len <= 16_777_216
 requires pos <= src.len
 ensures result >= pos
 ensures result <= src.len
 {
-    usize p = pos;
-    while (p < src.len && src[p] != 10)
-    invariant p >= pos && p <= src.len
-    decreases src.len - p
-    {
-        p += 1;
-    }
-    return p;
+    return span.slice_find_eol(src, pos);
 }
 
 /// Advance from `eol` to the start of the next line with proved strict progress over `pos`.
 pub usize next_line_after(const u8[] src, usize pos, usize eol)
-requires src.len <= 16_777_216
 requires pos < src.len
-requires eol >= pos && eol <= src.len
+requires eol >= pos
+requires eol <= src.len
 ensures result > pos
 ensures result <= src.len
 {
@@ -375,18 +272,16 @@ ensures result <= src.len
 /// Safe `RawSpan` slice writers (bounds-checked once per call).
 pub void buf_put_raw_slice(noalias u8[] dst, out BufCursor cur, noalias const u8[] src, RawSpan sp)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
     if (sp.start <= sp.end && sp.end <= src.len) {
-        buf_put_slice(dst, cur, src[sp.start..sp.end]);
+        corebuf.put_slice(dst, cur, src[sp.start..sp.end]);
     }
 }
 
 pub void buf_put_raw_html(noalias u8[] dst, out BufCursor cur, noalias const u8[] src, RawSpan sp)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
@@ -397,7 +292,6 @@ modifies dst, cur
 
 pub void buf_put_raw_json(noalias u8[] dst, out BufCursor cur, noalias const u8[] src, RawSpan sp)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
@@ -408,7 +302,6 @@ modifies dst, cur
 
 pub void buf_put_raw_c_string(noalias u8[] dst, out BufCursor cur, noalias const u8[] src, RawSpan sp)
 requires cur.cap == dst.len
-requires src.len <= 16_777_216
 ensures cur.cap == dst.len
 modifies dst, cur
 {
@@ -417,34 +310,36 @@ modifies dst, cur
     }
 }
 
-pub bool raw_span_eq(const u8[] src, RawSpan sp, const u8[] lit)
-requires src.len <= 16_777_216
-requires lit.len <= 16_777_216
-{
+pub bool raw_span_eq(const u8[] src, RawSpan sp, const u8[] lit) {
     if (sp.start <= sp.end && sp.end <= src.len) {
-        return slice_eq(src[sp.start..sp.end], lit);
+        return span.slice_eq(src[sp.start..sp.end], lit);
     }
     return false;
 }
 
-/// Trim ASCII spaces, tabs, and CR from absolute range `[begin, end)` inside `src`.
+/// Trim horizontal spaces, tabs, and CR from absolute range `[begin, end)` inside `src`.
 pub void trim_range(const u8[] src, usize begin, usize end, out usize out_lo, out usize out_hi)
-requires src.len <= 16_777_216
-requires begin <= end && end <= src.len
-ensures out_lo >= begin && out_lo <= out_hi && out_hi <= end
+requires begin <= end
+requires end <= src.len
+ensures out_lo >= begin
+ensures out_lo <= out_hi
+ensures out_hi <= end
+modifies out_lo, out_hi
 {
     usize lo = begin;
     usize hi = end;
     while (lo < hi && (src[lo] == 32 || src[lo] == 9 || src[lo] == 13))
-    invariant lo >= begin && lo <= hi && hi <= end
-    decreases hi - lo
-    {
+    invariant lo >= begin
+    invariant lo <= hi
+    invariant hi <= end
+    decreases hi - lo {
         lo += 1;
     }
     while (hi > lo && (src[hi - 1] == 32 || src[hi - 1] == 9 || src[hi - 1] == 13))
-    invariant lo >= begin && lo <= hi && hi <= end
-    decreases hi - lo
-    {
+    invariant lo >= begin
+    invariant lo <= hi
+    invariant hi <= end
+    decreases hi - lo {
         hi -= 1;
     }
     out_lo = lo;

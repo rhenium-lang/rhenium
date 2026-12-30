@@ -149,7 +149,7 @@ Two production-grade codebases ship in `examples/` and pass full cross-architect
 | PNG Encode L6 Adaptive (Path A) | `examples/png/` vs. system `libpng 1.6.37` | SHA-256 bit-exact | Proved + `--verify-translation` |
 | IEEE CRC-32 (`clmul_u64x2`) | `zlib.checksum` (PCLMUL / PMULL) | Hardware line-rate | Proved x86-64 & AArch64 |
 | RFC 8439 ChaCha20-Poly1305 | `examples/chacha20_poly1305.rhn` | AVX-512 / AVX2 / 128-bit | Constant-time `secret` proved |
-| Documentation Generator (`rhenium-doc`) | `tools/rhenium-doc/` (6 modules, ~1.9k LOC) | Sub-10 ms site build | Proved + ASan/LSan + AArch64 bit-exact |
+| Documentation Generator (`rhenium-doc`) | `tools/rhenium-doc/` (7 Rhenium modules over `std.*`, zero custom C) | Sub-10 ms site build | Proved + ASan/LSan/UBSan + AArch64 bit-exact |
 
 ## Quickstart
 

@@ -1,20 +1,35 @@
-# Standard prelude and hosted I/O
+# Standard library and hosted I/O
+
+Rhenium's standard surface is organized into a small predeclared prelude and two
+explicitly layered library tiers:
+
+- **Layer 1 (`std.core.*`)**: pure, zero-`unsafe`, zero-OS, zero-allocation
+  Rhenium modules usable in freestanding, embedded, kernel, and `--no-abort-alloc`
+  programs.
+- **Layer 2 (`std.io`, `std.os`)**: a minimal linear-handle OS boundary backed
+  by an opt-in C11 POSIX/Win32 runtime shim (`runtime/rhenium_os.c`). Programs
+  that do not import `std.io` or `std.os` carry zero dependency on `librhenium_os`.
+
+Every `std.*` module is compiled with `--strict-kernel --no-abort-alloc --verify-translation`
+and verified offline by `rhenium-verify-cert --strict`.
+
+---
 
 ## Specification-only functions
 
 Rhenium has no hardcoded mathematical specification intrinsics in the prelude.
 Instead, programs define pure ghost specifications directly in Rhenium using
 `spec` functions, `lemma` declarations, and bounded `forall` quantifiers
-(for example, `examples/n_choose_k.rhn` defines `spec choose_bounded` and
-inductive Pascal lemmas in ordinary source code). All `spec`, `lemma`,
-`assert`, and contract clauses are verified at compile time and erased
-completely before LLVM code generation.
+(for example, `examples/n_choose_k.rhn`). All `spec`, `lemma`, `assert`, and
+contract clauses are verified at compile time and erased before LLVM code
+generation.
 
-## Hosted byte output
+---
 
-Rhenium's first standard-library surface is intentionally byte-oriented. The
-following functions are predeclared; source files call them without an
-`extern` declaration or import:
+## Predeclared hosted byte output
+
+Four byte-oriented output functions are predeclared without an `extern`
+declaration or `import`:
 
 ```rhenium
 isize write_stdout(const u8[] bytes);
@@ -24,53 +39,218 @@ void eprint(const u8[] text);
 ```
 
 A compatible byte array or byte-string literal converts to the slice parameter
-at a call; mutable and read-only byte slices are both accepted. The complete
-slice length is passed to the host, including embedded zero bytes.
-`write_stdout` writes to standard output and `write_stderr` writes to standard
-error. They return the host `write` result: a nonnegative byte count or a
-negative error result.
+at a call; mutable and read-only slices are both accepted, including embedded
+zero bytes. `print` and `eprint` append a trailing newline and ignore write
+errors.
 
-`print` and `eprint` write the supplied bytes to standard output and standard
-error respectively, then write one newline. Their return type is `void`.
+These predeclared functions currently lower directly to the POSIX `write` ABI on
+descriptors 1 and 2. For portable POSIX and Win32 output that loops on short
+writes and `EINTR`, use `std.io.write_stdout_all` and `std.io.write_stderr_all`.
+
+The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and `write`
+are reserved at top level, along with `calloc`, `free`, and `abort` used by
+runtime-sized array lowering.
+
+---
+
+## Layer 1: `std.core.*` (pure, zero-`unsafe`, zero-OS, zero-allocation)
+
+### `std.core.span` (`std/core/span.rhn`)
+
+Byte-range types, slice operations, and constant-time comparison:
+
+- `RawSpan { usize start; usize end; }` — unchecked half-open byte range
+  suitable for storage in runtime-sized arrays.
+- `Span { usize start; usize end; invariant start <= end; }` — verified
+  half-open range.
+- `span_valid(RawSpan s, usize limit) -> bool`, `span_len(Span s) -> usize`
+- `slice_eq(const u8[] a, const u8[] b) -> bool`
+- `slice_cmp(const u8[] a, const u8[] b) -> i32` (unsigned lexicographic order: `-1`, `0`, `1`)
+- `slice_copy(noalias u8[] dst, noalias const u8[] src) -> usize`
+- `slice_fill(u8[] dst, u8 val)`
+- `slice_starts_with`, `slice_ends_with`
+- `slice_find_byte(const u8[] hay, usize start, u8 needle) -> usize` (returns `hay.len` if absent)
+- `slice_rfind_byte(const u8[] hay, u8 needle) -> usize` (returns `hay.len` if absent)
+- `slice_find_eol(const u8[] hay, usize start) -> usize`
+- `ct_eq(const secret u8[] a, const secret u8[] b) -> secret bool` — compares
+  every byte without secret-dependent branches and returns a `secret bool` that
+  callers must explicitly `declassify(...)` at output boundaries. Slice lengths
+  are public; mismatched lengths return `false` immediately.
+
+### `std.core.buf` (`std/core/buf.rhn`)
+
+Bounded, atomic, sticky-failure output writers and checked little/big-endian
+input readers over caller-owned buffers:
+
+- `Writer { usize pos; usize cap; bool overflow; invariant pos <= cap; }`
+  - `writer_init(usize cap, out Writer w)`
+  - `writer_remaining(Writer w) -> usize`, `writer_written(Writer w) -> usize`
+  - `put_u8`, `put_slice`, `put_u16_le/be`, `put_u32_le/be`, `put_u64_le/be`
+  - **Atomic sticky-failure behavior**: once `w.overflow` is `true`, or when
+    fewer bytes than needed remain in `w.cap - w.pos`, `w.overflow` is set to
+    `true` and neither `w.pos` nor `dst` is modified; subsequent writes are
+    no-ops. The `.rhi` interface statically proves `w.pos <= w.cap`,
+    `w.cap == dst.len`, and `w.pos >= old(w.pos)` across calls; the sticky
+    `overflow` and untouched-byte properties are verified by exhaustive runtime
+    tests (`std_core_test`).
+- `Reader { usize pos; usize len; invariant pos <= len; }`
+  - `reader_init(usize len, out Reader r)`, `reader_remaining(Reader r) -> usize`
+  - `must_use bool` operations: `take_u8`, `take_u16_le/be`, `take_u32_le/be`,
+    `take_u64_le/be`, and `take_slice(const u8[] src, out Reader r, usize count, out span.Span out_span)`
+    (`ensures out_span.end <= src.len`). Failure leaves `r.pos` unchanged and
+    writes zero / `[0, 0)`.
+
+### `std.core.fmt` (`std/core/fmt.rhn`)
+
+Allocation-free integer formatting into `std.core.buf.Writer` and strict ASCII
+integer parsing:
+
+- Formatting (atomic with respect to `Writer.overflow`):
+  - `put_u64_dec`, `put_i64_dec` (handles `i64.min` without signed overflow)
+  - `put_u64_hex`, `put_u64_hex_upper`, `put_u64_hex_padded(dst, w, val, min_width, uppercase)`
+- Parsing (`enum ParseError { empty = 1, invalid_char = 2, overflow = 3 }`,
+  `must_use union ParseU64Result`, `must_use union ParseI64Result`):
+  - `parse_u64`, `parse_i64` (accepts `i64.min` and `-0`, rejects leading `+`,
+    bare `-`, whitespace, and separators), `parse_u64_hex` (accepts `[0-9a-fA-F]+`,
+    no `0x` prefix).
+
+Shortest round-tripping floating-point formatting (`put_f64`) remains a planned
+addition built on an audited allocation-free Ryu conversion core.
+
+### `std.core.ascii` (`std/core/ascii.rhn`)
+
+ASCII-only byte classification, case folding, and whitespace trimming:
+
+- `is_digit`, `is_hex`, `is_alpha`, `is_upper`, `is_lower`, `is_alnum`
+- `is_space` (`0x09..=0x0D` and `0x20`), `is_hspace` (`0x09` and `0x20`)
+- `to_lower`, `to_upper`, `eq_ignore_case`
+- `trim_range(const u8[] src, usize begin, usize end, out usize out_lo, out usize out_hi)`
+
+### `std.core.utf8` (`std/core/utf8.rhn`)
+
+Strict RFC 3629 UTF-8 validation and scalar-value decoding:
+
+- `validate(const u8[] s) -> bool`
+- `next_codepoint(const u8[] s, usize pos, out u32 cp, out usize next) -> bool`
+  (`ensures cp <= 0x10_FFFF`, `ensures next >= pos`, `ensures next <= s.len`).
+
+Rejects overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`), code points
+above `U+10FFFF`, and truncated sequences. Accepts embedded NUL, BOM, and
+Unicode noncharacters; path-level NUL rejection belongs at `std.io`/`std.os`.
+
+### `std.core.math` (`std/core/math.rhn`)
+
+- `min_*`, `max_*`, `clamp_*` (`requires lo <= hi`) for `u32`, `u64`, `usize`, `i32`, `i64`
+- `must_use bool align_up_usize(usize val, usize align, out usize out_val)` (rejects zero, non-powers-of-two, and overflow)
+- `must_use bool` checked arithmetic: `checked_add/sub/mul` for `u64`, `usize`, and `i64`
+- Saturating unsigned arithmetic: `saturating_add/sub` for `u64` and `usize`
+
+---
+
+## Layer 2: `std.io` and `std.os` (opt-in OS boundary)
+
+Layer 2 pairs two verified Rhenium modules (`std/io.rhn`, `std/os.rhn`) with a
+portable C11 shim (`runtime/rhenium_os.c`, compiled with
+`-std=c11 -Wall -Wextra -Wpedantic -Werror` on POSIX and Win32).
+
+### `std.io` (`std/io.rhn`)
+
+- `enum IoError : u8` (`invalid_arg`, `not_found`, `permission_denied`,
+  `already_exists`, `not_directory`, `is_directory`, `name_too_long`,
+  `bad_handle`, `buffer_too_small`, `no_space`, `resource_exhausted`,
+  `unsupported`, `io_error`)
+- `consume struct File { const u64 handle; invariant handle != 0; }`
+- `must_use union OpenResult { File ok; IoError err; }`
+- `must_use union IoResult { void ok; IoError err; }`
+- Operations:
+  - `open_read(const u8[] path) -> OpenResult` (rejects empty paths, embedded NUL, and directories; sets `O_CLOEXEC` on POSIX; UTF-8 -> UTF-16 on Win32)
+  - `create_truncate(const u8[] path) -> OpenResult`
+  - `close(consume File f) -> IoResult`
+  - `read(File f, u8[] dst, out usize n) -> IoResult` (`ensures n <= dst.len`; retries `EINTR`; short reads allowed)
+  - `read_all(File f, u8[] dst, out usize n) -> IoResult` (`ensures n <= dst.len`; loops until EOF and probes 1 byte on full buffer to detect `buffer_too_small` without trusting `file_size`)
+  - `write_all(File f, const u8[] src) -> IoResult` (loops on short writes and `EINTR`; does not alter process-wide `SIGPIPE` handling on POSIX)
+  - `write_stdout_all(const u8[] src) -> IoResult`, `write_stderr_all(const u8[] src) -> IoResult`
+  - `file_size(File f, out u64 size) -> IoResult` (regular files only)
+  - `read_file_into(const u8[] path, u8[] dst, out usize n) -> IoResult` (`ensures n <= dst.len`)
+  - `write_file(const u8[] path, const u8[] src) -> IoResult` (checks both `write_all` and `close`)
+  - `mkdir_all(const u8[] path) -> IoResult` (verifies existing components are directories)
+
+#### Ownership boundary for `File`
+
+`File` is a linear `consume struct`: forgetting to close it on any control-flow
+path, closing it twice, or using it after `close` is a compile-time error. For
+read-only cleanup, pair `open_read` with `defer { _ = io.close(f); }`; for write
+paths, call `io.close(f)` explicitly so flush/close errors are checked.
+
+Linear ownership here is **cooperative**: Rhenium structs do not yet have
+module-private fields, so callers must obtain `File` values only from
+`std.io.open_read` / `std.io.create_truncate` and must not manually construct
+`File { .handle = ... }`. When moving a `File` into a tagged union, always use a
+qualified constructor (`OpenResult.ok(f)`) rather than shorthand `.ok(f)`.
+
+### `std.os` (`std/os.rhn`)
+
+- `enum OsError : u8` (`invalid_arg`, `out_of_range`, `not_found`,
+  `buffer_too_small`, `invalid_encoding`, `not_initialized`, `system_error`)
+- `must_use union OsResult { void ok; OsError err; }`
+- Hosted startup registration (no hidden constructors or `/proc` reads):
+  - `pub unsafe void init_args(i32 argc, c_char** argv)` (from `export c i32 main(i32 argc, c_char** argv)`)
+  - `pub unsafe void init_wargs(i32 argc, u16** wargv)` (from `export c i32 wmain(i32 argc, u16** argv)` on Windows)
+- Queries:
+  - `arg_count() -> usize`
+  - `arg_copy(usize idx, u8[] dst, out usize n) -> OsResult` (`ensures n <= dst.len`)
+  - `env_copy(const u8[] name, u8[] dst, out usize n) -> OsResult` (`ensures n <= dst.len`; rejects empty names, embedded NUL, and `'='`; distinguishes `not_found` from empty values)
+  - `monotonic_ns(out u64 ns) -> OsResult` (`CLOCK_MONOTONIC` / overflow-safe `QueryPerformanceCounter`)
+
+`std.os` intentionally omits `exit(i32)` so process termination flows through
+`main`'s `i32` return value, preserving `defer` cleanups and linear handle checks.
+
+---
+
+## Building and linking
+
+In Buck (`BUILD`):
+
+- Core-only programs depend on `:std_core_*` (or `:librhenium_std_core`) with no
+  OS runtime dependency.
+- Hosted programs additionally depend on `:std_io`, `:std_os` (or
+  `:librhenium_std_hosted`), and `:rhenium_os_runtime`.
+
+Example CLI program using `std.io` and `std.os`:
 
 ```rhenium
-i32 main() {
-    print(b"hello from Rhenium");
-    eprint(b"diagnostic text");
+import std.io;
+import std.os;
 
-    if (write_stdout(b"no implicit newline") < 0isize) {
-        return 1i32;
+i32 run() {
+    if (os.arg_count() < 2) {
+        _ = io.write_stderr_all(b"usage: cat1 <file>\n");
+        return 2;
     }
-    return 0i32;
+    u8[1024] path_buf;
+    usize plen = 0;
+    match os.arg_copy(1, path_buf, plen) {
+        .err(_) => { return 2; }
+        .ok => {}
+    }
+    const usize cap = 65_536;
+    u8[cap] data else { return 1; };
+    usize n = 0;
+    match io.read_file_into(path_buf[0..plen], data, n) {
+        .err(_) => { return 1; }
+        .ok => {
+            match io.write_stdout_all(data[0..n]) {
+                .ok => { return 0; }
+                .err(_) => { return 1; }
+            }
+        }
+    }
+}
+
+export c i32 main(i32 argc, c_char** argv) {
+    unsafe {
+        os.init_args(argc, argv);
+    }
+    return run();
 }
 ```
-
-These operations currently lower to the POSIX `write` function with file
-descriptors 1 and 2. Each `write_stdout` or `write_stderr` call is one write
-attempt; callers that need to recover from partial writes should inspect the
-returned count. `print` and `eprint` make one attempt for the text and one for
-the newline, and deliberately ignore write errors. Programs that use this
-hosted surface therefore have the normal system C library dependency. Programs
-that do not use it retain no Rhenium runtime dependency.
-
-This interface is byte output, not a formatting library. `print` accepts one
-byte sequence; it does not accept multiple values, `{}` placeholders, format
-specifications, integers, or enums.
-Floating-point formatting is likewise not yet part of the hosted surface.
-
-The planned first numeric-formatting primitive is deliberately smaller than a
-`printf`-style API: it will write a locale-independent, shortest round-tripping
-representation into a caller-supplied `u8[]` and return the written length (or
-an explicit destination-too-small result). It will not allocate, own a string,
-or hide output. The implementation should copy the audited allocation-free
-conversion core from the repository's Ryu implementation into the Rhenium
-runtime, adapted to Rhenium's spelling policy for signed zero, infinity, and
-NaN; Rhenium will not take a library dependency on the C++ wrapper. Binary16
-can use the same integer conversion machinery with its format parameters, and
-the generic path already provides the required binary128 shape. This remains a
-documented next step rather than unused runtime code in the compiler today.
-
-The identifiers `print`, `eprint`, `write_stdout`, `write_stderr`, and the host
-symbol `write` are reserved at top level. The automatic-storage lowering also
-reserves its host ABI symbols `calloc`, `free`, and `abort`; source cannot
-shadow an allocator or cleanup target selected by code generation.

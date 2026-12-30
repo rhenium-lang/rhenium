@@ -1,0 +1,441 @@
+//! Verified C-ABI test bridge exercising every public function in `std.core.*`
+//! across real `.rhi` module interfaces under `--strict-kernel --no-abort-alloc`.
+module tests.std_core_bridge;
+import std.core.ascii;
+import std.core.buf;
+import std.core.fmt;
+import std.core.math;
+import std.core.span;
+import std.core.utf8;
+/* --- std.core.span --- */
+export c bool t_span_valid(usize start, usize end, usize limit) {
+    const span.RawSpan rs = { .start = start, .end = end };
+    return span.span_valid(rs, limit);
+}
+
+export c usize t_span_len(usize start, usize end) {
+    if (start > end) {
+        return 0;
+    }
+    const span.Span sp = { .start = start, .end = end };
+    return span.span_len(sp);
+}
+
+export c bool t_slice_eq(const u8[] a, const u8[] b) {
+    return span.slice_eq(a, b);
+}
+
+export c i32 t_slice_cmp(const u8[] a, const u8[] b) {
+    return span.slice_cmp(a, b);
+}
+
+export c usize t_slice_copy(noalias u8[] dst, noalias const u8[] src) {
+    return span.slice_copy(dst, src);
+}
+
+export c void t_slice_fill(u8[] dst, u8 val) {
+    span.slice_fill(dst, val);
+}
+
+export c bool t_slice_starts_with(const u8[] hay, const u8[] prefix) {
+    return span.slice_starts_with(hay, prefix);
+}
+
+export c bool t_slice_ends_with(const u8[] hay, const u8[] suffix) {
+    return span.slice_ends_with(hay, suffix);
+}
+
+export c usize t_slice_find_byte(const u8[] hay, usize start, u8 needle) {
+    if (start > hay.len) {
+        return hay.len;
+    }
+    return span.slice_find_byte(hay, start, needle);
+}
+
+export c usize t_slice_rfind_byte(const u8[] hay, u8 needle) {
+    return span.slice_rfind_byte(hay, needle);
+}
+
+export c usize t_slice_find_eol(const u8[] hay, usize start) {
+    if (start > hay.len) {
+        return hay.len;
+    }
+    return span.slice_find_eol(hay, start);
+}
+
+export c bool t_ct_eq(const u8[] a, const u8[] b) {
+    // Public slices widen implicitly to `const secret u8[]` at the call site;
+    // explicit `declassify` happens solely at this test boundary.
+    return declassify(span.ct_eq(a, b));
+}
+
+/* --- std.core.buf --- */
+export c bool t_buf_roundtrip(
+    u8[] storage,
+    u8 b8,
+    u16 u16l,
+    u16 u16b,
+    u32 u32l,
+    u32 u32b,
+    u64 u64l,
+    u64 u64b,
+    const u8[] tag,
+    out usize written_out
+)
+{
+    written_out = 0;
+    buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
+    buf.writer_init(storage.len, w);
+    buf.put_u8(storage, w, b8);
+    buf.put_u16_le(storage, w, u16l);
+    buf.put_u16_be(storage, w, u16b);
+    buf.put_u32_le(storage, w, u32l);
+    buf.put_u32_be(storage, w, u32b);
+    buf.put_u64_le(storage, w, u64l);
+    buf.put_u64_be(storage, w, u64b);
+    // Use distinct local buffer for `tag` to satisfy `noalias` on `put_slice`.
+    if (tag.len > 64) {
+        return false;
+    }
+    u8[64] tag_copy;
+    const usize tag_n = span.slice_copy(tag_copy, tag);
+    buf.put_slice(storage, w, tag_copy[0..tag_n]);
+    if (w.overflow) {
+        return false;
+    }
+    const usize total = buf.writer_written(w);
+    const usize rem = buf.writer_remaining(w);
+    assert rem == storage.len - total;
+    written_out = total;
+    const u8[] encoded = storage[0..total];
+    buf.Reader r = { .pos = 0, .len = 0 };
+    buf.reader_init(encoded.len, r);
+    u8 g8 = 0;
+    u16 g16l = 0;
+    u16 g16b = 0;
+    u32 g32l = 0;
+    u32 g32b = 0;
+    u64 g64l = 0;
+    u64 g64b = 0;
+    span.Span gsp = { .start = 0, .end = 0 };
+    if (!buf.take_u8(encoded, r, g8) || g8 != b8) {
+        return false;
+    }
+    if (!buf.take_u16_le(encoded, r, g16l) || g16l != u16l) {
+        return false;
+    }
+    if (!buf.take_u16_be(encoded, r, g16b) || g16b != u16b) {
+        return false;
+    }
+    if (!buf.take_u32_le(encoded, r, g32l) || g32l != u32l) {
+        return false;
+    }
+    if (!buf.take_u32_be(encoded, r, g32b) || g32b != u32b) {
+        return false;
+    }
+    if (!buf.take_u64_le(encoded, r, g64l) || g64l != u64l) {
+        return false;
+    }
+    if (!buf.take_u64_be(encoded, r, g64b) || g64b != u64b) {
+        return false;
+    }
+    if (!buf.take_slice(encoded, r, tag_n, gsp)) {
+        return false;
+    }
+    if (!span.slice_eq(encoded[gsp.start..gsp.end], tag_copy[0..tag_n])) {
+        return false;
+    }
+    if (buf.reader_remaining(r) != 0) {
+        return false;
+    }
+    // Verify EOF reads fail cleanly without advancing `r.pos`.
+    u8 extra = 99;
+    if (buf.take_u8(encoded, r, extra) || extra != 0 || r.pos != total) {
+        return false;
+    }
+    u32 extra32 = 99;
+    if (buf.take_u32_le(encoded, r, extra32) || extra32 != 0 || r.pos != total) {
+        return false;
+    }
+    span.Span extra_sp = { .start = 1, .end = 1 };
+    if (buf.take_slice(encoded, r, 1, extra_sp) || extra_sp.start != 0 || extra_sp.end != 0) {
+        return false;
+    }
+    return true;
+}
+
+export c bool t_buf_atomic_sticky_overflow(u8[] dst, out usize pos_out, out bool overflow_out) {
+    pos_out = 0;
+    overflow_out = false;
+    buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
+    buf.writer_init(dst.len, w);
+    buf.put_u8(dst, w, 0xAA);
+    // Attempt 4-byte write that overflows a 3-byte destination: must NOT modify dst[1..3] or advance pos.
+    buf.put_u32_le(dst, w, 0x11223344);
+    // Subsequent 1-byte write must ALSO be rejected because overflow is sticky!
+    buf.put_u8(dst, w, 0xBB);
+    pos_out = w.pos;
+    overflow_out = w.overflow;
+    return true;
+}
+
+/* --- std.core.fmt --- */
+export c bool t_fmt_u64_dec(u64 val, u8[] dst, out usize out_len) {
+    out_len = 0;
+    buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
+    buf.writer_init(dst.len, w);
+    fmt.put_u64_dec(dst, w, val);
+    out_len = w.pos;
+    return !w.overflow;
+}
+
+export c bool t_fmt_i64_dec(i64 val, u8[] dst, out usize out_len) {
+    out_len = 0;
+    buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
+    buf.writer_init(dst.len, w);
+    fmt.put_i64_dec(dst, w, val);
+    out_len = w.pos;
+    return !w.overflow;
+}
+
+export c bool t_fmt_u64_hex(u64 val, bool upper, u8[] dst, out usize out_len) {
+    out_len = 0;
+    buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
+    buf.writer_init(dst.len, w);
+    if (upper) {
+        fmt.put_u64_hex_upper(dst, w, val);
+    } else {
+        fmt.put_u64_hex(dst, w, val);
+    }
+    out_len = w.pos;
+    return !w.overflow;
+}
+
+export c bool t_fmt_u64_hex_padded(u64 val, usize min_w, bool upper, u8[] dst, out usize out_len) {
+    out_len = 0;
+    buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
+    buf.writer_init(dst.len, w);
+    fmt.put_u64_hex_padded(dst, w, val, min_w, upper);
+    out_len = w.pos;
+    return !w.overflow;
+}
+
+export c u8 t_parse_u64(const u8[] s, out u64 out_val) {
+    out_val = 0;
+    match fmt.parse_u64(s) {
+        .ok(v) => {
+            out_val = v;
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_parse_i64(const u8[] s, out i64 out_val) {
+    out_val = 0;
+    match fmt.parse_i64(s) {
+        .ok(v) => {
+            out_val = v;
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_parse_u64_hex(const u8[] s, out u64 out_val) {
+    out_val = 0;
+    match fmt.parse_u64_hex(s) {
+        .ok(v) => {
+            out_val = v;
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+/* --- std.core.ascii --- */
+export c u32 t_ascii_flags(u8 c) {
+    u32 bits = 0;
+    if (ascii.is_digit(c)) {
+        bits |= 1;
+    }
+    if (ascii.is_hex(c)) {
+        bits |= 2;
+    }
+    if (ascii.is_alpha(c)) {
+        bits |= 4;
+    }
+    if (ascii.is_upper(c)) {
+        bits |= 8;
+    }
+    if (ascii.is_lower(c)) {
+        bits |= 16;
+    }
+    if (ascii.is_alnum(c)) {
+        bits |= 32;
+    }
+    if (ascii.is_space(c)) {
+        bits |= 64;
+    }
+    if (ascii.is_hspace(c)) {
+        bits |= 128;
+    }
+    return bits;
+}
+
+export c u8 t_ascii_to_lower(u8 c) {
+    return ascii.to_lower(c);
+}
+
+export c u8 t_ascii_to_upper(u8 c) {
+    return ascii.to_upper(c);
+}
+
+export c bool t_ascii_eq_ignore_case(const u8[] a, const u8[] b) {
+    return ascii.eq_ignore_case(a, b);
+}
+
+export c void t_ascii_trim_range(const u8[] src, usize begin, usize end, out usize lo, out usize hi) {
+    lo = 0;
+    hi = 0;
+    if (begin <= end && end <= src.len) {
+        ascii.trim_range(src, begin, end, lo, hi);
+    }
+}
+
+/* --- std.core.utf8 --- */
+export c bool t_utf8_validate(const u8[] s) {
+    return utf8.validate(s);
+}
+
+export c bool t_utf8_next(const u8[] s, usize pos, out u32 cp, out usize next) {
+    cp = 0;
+    next = pos;
+    if (pos > s.len) {
+        return false;
+    }
+    return utf8.next_codepoint(s, pos, cp, next);
+}
+
+/* --- std.core.math --- */
+export c u32 t_min_u32(u32 a, u32 b) {
+    return math.min_u32(a, b);
+}
+
+export c u32 t_max_u32(u32 a, u32 b) {
+    return math.max_u32(a, b);
+}
+
+export c u32 t_clamp_u32(u32 v, u32 lo, u32 hi) {
+    return lo <= hi ? math.clamp_u32(v, lo, hi) : lo;
+}
+
+export c u64 t_min_u64(u64 a, u64 b) {
+    return math.min_u64(a, b);
+}
+
+export c u64 t_max_u64(u64 a, u64 b) {
+    return math.max_u64(a, b);
+}
+
+export c u64 t_clamp_u64(u64 v, u64 lo, u64 hi) {
+    return lo <= hi ? math.clamp_u64(v, lo, hi) : lo;
+}
+
+export c usize t_min_usize(usize a, usize b) {
+    return math.min_usize(a, b);
+}
+
+export c usize t_max_usize(usize a, usize b) {
+    return math.max_usize(a, b);
+}
+
+export c usize t_clamp_usize(usize v, usize lo, usize hi) {
+    return lo <= hi ? math.clamp_usize(v, lo, hi) : lo;
+}
+
+export c i32 t_min_i32(i32 a, i32 b) {
+    return math.min_i32(a, b);
+}
+
+export c i32 t_max_i32(i32 a, i32 b) {
+    return math.max_i32(a, b);
+}
+
+export c i32 t_clamp_i32(i32 v, i32 lo, i32 hi) {
+    return lo <= hi ? math.clamp_i32(v, lo, hi) : lo;
+}
+
+export c i64 t_min_i64(i64 a, i64 b) {
+    return math.min_i64(a, b);
+}
+
+export c i64 t_max_i64(i64 a, i64 b) {
+    return math.max_i64(a, b);
+}
+
+export c i64 t_clamp_i64(i64 v, i64 lo, i64 hi) {
+    return lo <= hi ? math.clamp_i64(v, lo, hi) : lo;
+}
+
+export c bool t_align_up_usize(usize val, usize align, out usize out_val) {
+    return math.align_up_usize(val, align, out_val);
+}
+
+export c bool t_checked_add_u64(u64 a, u64 b, out u64 out_val) {
+    return math.checked_add_u64(a, b, out_val);
+}
+
+export c bool t_checked_sub_u64(u64 a, u64 b, out u64 out_val) {
+    return math.checked_sub_u64(a, b, out_val);
+}
+
+export c bool t_checked_mul_u64(u64 a, u64 b, out u64 out_val) {
+    return math.checked_mul_u64(a, b, out_val);
+}
+
+export c bool t_checked_add_usize(usize a, usize b, out usize out_val) {
+    return math.checked_add_usize(a, b, out_val);
+}
+
+export c bool t_checked_sub_usize(usize a, usize b, out usize out_val) {
+    return math.checked_sub_usize(a, b, out_val);
+}
+
+export c bool t_checked_mul_usize(usize a, usize b, out usize out_val) {
+    return math.checked_mul_usize(a, b, out_val);
+}
+
+export c bool t_checked_add_i64(i64 a, i64 b, out i64 out_val) {
+    return math.checked_add_i64(a, b, out_val);
+}
+
+export c bool t_checked_sub_i64(i64 a, i64 b, out i64 out_val) {
+    return math.checked_sub_i64(a, b, out_val);
+}
+
+export c bool t_checked_mul_i64(i64 a, i64 b, out i64 out_val) {
+    return math.checked_mul_i64(a, b, out_val);
+}
+
+export c u64 t_saturating_add_u64(u64 a, u64 b) {
+    return math.saturating_add_u64(a, b);
+}
+
+export c u64 t_saturating_sub_u64(u64 a, u64 b) {
+    return math.saturating_sub_u64(a, b);
+}
+
+export c usize t_saturating_add_usize(usize a, usize b) {
+    return math.saturating_add_usize(a, b);
+}
+
+export c usize t_saturating_sub_usize(usize a, usize b) {
+    return math.saturating_sub_usize(a, b);
+}

@@ -1,0 +1,110 @@
+//! Strict RFC 3629 UTF-8 validation and scalar-value decoding.
+//! Rejects overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`), values above `U+10FFFF`,
+//! and truncated sequences. Zero `unsafe`, zero OS dependencies, and zero allocation.
+module std.core.utf8;
+usize decode_step(const u8[] s, usize pos, out u32 cp)
+requires pos <= s.len
+ensures result >= pos
+ensures result <= s.len
+ensures cp <= 0x10_FFFF
+modifies cp
+{
+    cp = 0;
+    if (pos >= s.len) {
+        return pos;
+    }
+    const u8 b0 = s[pos];
+    if (b0 < 0x80) {
+        cp = u32(b0);
+        return pos + 1;
+    }
+    if (b0 < 0xC2 || b0 > 0xF4) {
+        return pos;
+    }
+    if (s.len - pos < 2) {
+        return pos;
+    }
+    const u8 b1 = s[pos + 1];
+    if (b1 < 0x80 || b1 > 0xBF) {
+        return pos;
+    }
+    if (b0 < 0xE0) {
+        cp = (u32(b0 & 0x1F) << 6) | u32(b1 & 0x3F);
+        return pos + 2;
+    }
+    if (s.len - pos < 3) {
+        return pos;
+    }
+    const u8 b2 = s[pos + 2];
+    if (b2 < 0x80 || b2 > 0xBF) {
+        return pos;
+    }
+    if (b0 == 0xE0 && b1 < 0xA0) {
+        return pos;
+    }
+    if (b0 == 0xED && b1 >= 0xA0) {
+        return pos;
+    }
+    if (b0 < 0xF0) {
+        cp = (u32(b0 & 0x0F) << 12) | (u32(b1 & 0x3F) << 6) | u32(b2 & 0x3F);
+        return pos + 3;
+    }
+    if (s.len - pos < 4) {
+        return pos;
+    }
+    const u8 b3 = s[pos + 3];
+    if (b3 < 0x80 || b3 > 0xBF) {
+        return pos;
+    }
+    if (b0 == 0xF0 && b1 < 0x90) {
+        return pos;
+    }
+    if (b0 == 0xF4 && b1 >= 0x90) {
+        return pos;
+    }
+    const u32 decoded = (u32(b0 & 0x07) << 18) | (u32(b1 & 0x3F) << 12) | (u32(b2 & 0x3F) << 6) | u32(b3 & 0x3F);
+    if (decoded > 0x10_FFFF) {
+        return pos;
+    }
+    cp = decoded;
+    return pos + 4;
+}
+
+/// Decodes one RFC 3629 Unicode scalar value starting at byte offset `pos` in `s`.
+///
+/// Returns `true` with `cp` set to the decoded scalar value and `next > pos` on success.
+/// Returns `false` with `cp = 0` and `next = pos` at end-of-input or on invalid UTF-8.
+pub bool next_codepoint(const u8[] s, usize pos, out u32 cp, out usize next)
+requires pos <= s.len
+ensures next >= pos
+ensures next <= s.len
+ensures cp <= 0x10_FFFF
+modifies cp, next
+{
+    u32 out_cp = 0;
+    const usize end = decode_step(s, pos, out_cp);
+    if (end <= pos) {
+        cp = 0;
+        next = pos;
+        return false;
+    }
+    cp = out_cp;
+    next = end;
+    return true;
+}
+
+/// Returns `true` iff the entire byte slice `s` is valid RFC 3629 UTF-8.
+pub bool validate(const u8[] s) {
+    usize pos = 0;
+    while (pos < s.len)
+    invariant pos <= s.len
+    decreases s.len - pos {
+        u32 cp = 0;
+        const usize end = decode_step(s, pos, cp);
+        if (end <= pos) {
+            return false;
+        }
+        pos = end;
+    }
+    return true;
+}

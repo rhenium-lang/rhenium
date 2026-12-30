@@ -1,0 +1,102 @@
+//! Pure ASCII character classification, case folding, and trimming utilities.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module std.core.ascii;
+/// Returns `true` iff `c` is an ASCII decimal digit (`'0'..'9'`).
+pub bool is_digit(u8 c) {
+    return c >= b'0' && c <= b'9';
+}
+
+/// Returns `true` iff `c` is an ASCII hexadecimal digit (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`).
+pub bool is_hex(u8 c) {
+    return (c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f') || (c >= b'A' && c <= b'F');
+}
+
+/// Returns `true` iff `c` is an ASCII uppercase letter (`'A'..'Z'`).
+pub bool is_upper(u8 c) {
+    return c >= b'A' && c <= b'Z';
+}
+
+/// Returns `true` iff `c` is an ASCII lowercase letter (`'a'..'z'`).
+pub bool is_lower(u8 c) {
+    return c >= b'a' && c <= b'z';
+}
+
+/// Returns `true` iff `c` is an ASCII alphabetic letter (`'A'..'Z'` or `'a'..'z'`).
+pub bool is_alpha(u8 c) {
+    return is_upper(c) || is_lower(c);
+}
+
+/// Returns `true` iff `c` is an ASCII alphanumeric character.
+pub bool is_alnum(u8 c) {
+    return is_alpha(c) || is_digit(c);
+}
+
+/// Returns `true` iff `c` is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\v'`, `'\f'`, `'\r'`).
+pub bool is_space(u8 c) {
+    return c == b' ' || (c >= 9 && c <= 13);
+}
+
+/// Returns `true` iff `c` is horizontal ASCII whitespace (`' '` or `'\t'`).
+pub bool is_hspace(u8 c) {
+    return c == b' ' || c == b'\t';
+}
+
+/// Converts ASCII uppercase `'A'..'Z'` to lowercase; leaves all other bytes unchanged.
+pub u8 to_lower(u8 c) {
+    if (c >= b'A' && c <= b'Z') {
+        return c + 32;
+    }
+    return c;
+}
+
+/// Converts ASCII lowercase `'a'..'z'` to uppercase; leaves all other bytes unchanged.
+pub u8 to_upper(u8 c) {
+    if (c >= b'a' && c <= b'z') {
+        return c - 32;
+    }
+    return c;
+}
+
+/// Returns `true` iff `a` and `b` match under ASCII case folding.
+pub bool eq_ignore_case(const u8[] a, const u8[] b) {
+    if (a.len != b.len) {
+        return false;
+    }
+    for (usize i = 0; i < a.len; i++)
+    invariant i <= a.len
+    decreases a.len - i {
+        if (to_lower(a[i]) != to_lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Trims leading and trailing ASCII whitespace (`is_space`) from `[begin, end)` in `src`.
+pub void trim_range(const u8[] src, usize begin, usize end, out usize out_lo, out usize out_hi)
+requires begin <= end
+requires end <= src.len
+ensures out_lo >= begin
+ensures out_lo <= out_hi
+ensures out_hi <= end
+modifies out_lo, out_hi
+{
+    usize lo = begin;
+    usize hi = end;
+    while (lo < hi && is_space(src[lo]))
+    invariant lo >= begin
+    invariant lo <= hi
+    invariant hi <= end
+    decreases hi - lo {
+        lo += 1;
+    }
+    while (hi > lo && is_space(src[hi - 1]))
+    invariant lo >= begin
+    invariant lo <= hi
+    invariant hi <= end
+    decreases hi - lo {
+        hi -= 1;
+    }
+    out_lo = lo;
+    out_hi = hi;
+}

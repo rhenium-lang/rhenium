@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable build script for `rhenium-doc` (6 verified Rhenium modules + thin C11 I/O shell).
+# Portable build script for `rhenium-doc` (100% Rhenium source over `std.core.*`, `std.io`, `std.os`
+# + opt-in portable C11 POSIX/Win32 OS shim `runtime/rhenium_os.c`).
 # Usage:
-#   RHENIUMC=/path/to/rheniumc ./build_rhenium_doc.sh [OUT_DIR] [--target TRIPLE] [--cc CC] [--cflags FLAGS]
+#   RHENIUMC=/path/to/rheniumc ./build_rhenium_doc.sh [OUT_DIR] [--target TRIPLE] [--cc CC] [--cflag FLAG]...
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RHENIUM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SRC_DIR="$SCRIPT_DIR/src"
+STD_DIR="$RHENIUM_ROOT/std"
+RUNTIME_DIR="$RHENIUM_ROOT/runtime"
 OUT_DIR="$SCRIPT_DIR/build"
 if [[ $# -gt 0 && "$1" != --* ]]; then
   OUT_DIR="$1"
@@ -23,16 +27,22 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
       TARGET_ARGS=("--target" "$2")
-      RHN_EXTRA_FLAGS=()
       shift 2
       ;;
     --cc)
       CC="$2"
       shift 2
       ;;
+    --cflag)
+      EXTRA_CFLAGS+=("$2")
+      shift 2
+      ;;
     --cflags)
+      # Legacy space-separated flag list (split with globbing disabled).
+      set -f
       # shellcheck disable=SC2206
       EXTRA_CFLAGS+=($2)
+      set +f
       shift 2
       ;;
     *)
@@ -44,50 +54,70 @@ done
 
 mkdir -p "$OUT_DIR"
 
-"$RHENIUMC" "${TARGET_ARGS[@]}" -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
-  --emit-interface="$OUT_DIR/rdoc.buf.rhi" \
-  --emit-obj="$OUT_DIR/doc_buf.o" \
-  "$SRC_DIR/doc_buf.rhn"
+# 1. Build Layer 1 (`std.core.*`) and Layer 2 (`std.io`, `std.os`) standard library modules
+for pair in \
+  "std.core.span:core/span.rhn" \
+  "std.core.ascii:core/ascii.rhn" \
+  "std.core.math:core/math.rhn" \
+  "std.core.buf:core/buf.rhn" \
+  "std.core.fmt:core/fmt.rhn" \
+  "std.core.utf8:core/utf8.rhn" \
+  "std.io:io.rhn" \
+  "std.os:os.rhn"
+do
+  mod="${pair%%:*}"
+  rel="${pair##*:}"
+  "$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --smt-solver=rhenium --strict-kernel --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
+    -I "$OUT_DIR" \
+    --emit-interface="$OUT_DIR/$mod.rhi" \
+    --emit-obj="$OUT_DIR/$mod.o" \
+    "$STD_DIR/$rel"
+done
 
-"$RHENIUMC" "${TARGET_ARGS[@]}" -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
-  -I "$OUT_DIR" \
-  --emit-interface="$OUT_DIR/rdoc.highlight.rhi" \
-  --emit-obj="$OUT_DIR/rhn_highlight.o" \
-  "$SRC_DIR/rhn_highlight.rhn"
+# 2. Build all 7 Rhenium modules of `rhenium-doc`
+for pair in \
+  "rdoc.buf:doc_buf.rhn" \
+  "rdoc.highlight:rhn_highlight.rhn" \
+  "rdoc.markdown:md_parser.rhn" \
+  "rdoc.builtins:builtins_parser.rhn" \
+  "rdoc.extract:rhn_doc_extract.rhn" \
+  "rdoc.site:doc_site.rhn"
+do
+  mod="${pair%%:*}"
+  file="${pair##*:}"
+  "$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
+    -I "$OUT_DIR" \
+    --emit-interface="$OUT_DIR/$mod.rhi" \
+    --emit-obj="$OUT_DIR/$mod.o" \
+    "$SRC_DIR/$file"
+done
 
-"$RHENIUMC" "${TARGET_ARGS[@]}" -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
+"$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
   -I "$OUT_DIR" \
-  --emit-interface="$OUT_DIR/rdoc.markdown.rhi" \
-  --emit-obj="$OUT_DIR/md_parser.o" \
-  "$SRC_DIR/md_parser.rhn"
+  --emit-obj="$OUT_DIR/rdoc.main.o" \
+  "$SRC_DIR/main.rhn"
 
-"$RHENIUMC" "${TARGET_ARGS[@]}" -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
-  -I "$OUT_DIR" \
-  --emit-interface="$OUT_DIR/rdoc.builtins.rhi" \
-  --emit-obj="$OUT_DIR/builtins_parser.o" \
-  "$SRC_DIR/builtins_parser.rhn"
+# 3. Compile opt-in portable C11 OS runtime shim and link
+"$CC" -std=c11 -O2 -g -Wall -Wextra -Wpedantic -Werror ${EXTRA_CFLAGS[@]+"${EXTRA_CFLAGS[@]}"} \
+  -c "$RUNTIME_DIR/rhenium_os.c" -o "$OUT_DIR/rhenium_os.o"
 
-"$RHENIUMC" "${TARGET_ARGS[@]}" -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
-  -I "$OUT_DIR" \
-  --emit-interface="$OUT_DIR/rdoc.extract.rhi" \
-  --emit-obj="$OUT_DIR/rhn_doc_extract.o" \
-  "$SRC_DIR/rhn_doc_extract.rhn"
-
-"$RHENIUMC" "${TARGET_ARGS[@]}" -O2 -g --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
-  -I "$OUT_DIR" \
-  --emit-header="$OUT_DIR/doc_site.h" \
-  --emit-obj="$OUT_DIR/doc_site.o" \
-  "$SRC_DIR/doc_site.rhn"
-
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror "${EXTRA_CFLAGS[@]}" \
-  -I "$OUT_DIR" \
-  "$SRC_DIR/main.c" \
-  "$OUT_DIR/doc_buf.o" \
-  "$OUT_DIR/rhn_highlight.o" \
-  "$OUT_DIR/md_parser.o" \
-  "$OUT_DIR/builtins_parser.o" \
-  "$OUT_DIR/rhn_doc_extract.o" \
-  "$OUT_DIR/doc_site.o" \
+"$CC" -O2 -g ${EXTRA_CFLAGS[@]+"${EXTRA_CFLAGS[@]}"} \
+  "$OUT_DIR/rdoc.main.o" \
+  "$OUT_DIR/rdoc.site.o" \
+  "$OUT_DIR/rdoc.extract.o" \
+  "$OUT_DIR/rdoc.builtins.o" \
+  "$OUT_DIR/rdoc.markdown.o" \
+  "$OUT_DIR/rdoc.highlight.o" \
+  "$OUT_DIR/rdoc.buf.o" \
+  "$OUT_DIR/std.core.span.o" \
+  "$OUT_DIR/std.core.ascii.o" \
+  "$OUT_DIR/std.core.math.o" \
+  "$OUT_DIR/std.core.buf.o" \
+  "$OUT_DIR/std.core.fmt.o" \
+  "$OUT_DIR/std.core.utf8.o" \
+  "$OUT_DIR/std.io.o" \
+  "$OUT_DIR/std.os.o" \
+  "$OUT_DIR/rhenium_os.o" \
   -o "$OUT_DIR/rhenium-doc"
 
 echo "Built $OUT_DIR/rhenium-doc"

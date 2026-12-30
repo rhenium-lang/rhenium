@@ -1,0 +1,178 @@
+//! Pure byte-slice utilities, verified byte spans, and constant-time comparison.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module std.core.span;
+/// Unchecked half-open byte range `[start, end)` suitable for storage in
+/// runtime-sized arrays where element types cannot carry struct invariants.
+pub struct RawSpan {
+    usize start;
+    usize end;
+}
+
+/// Verified half-open byte range `[start, end)` with statically enforced `start <= end`.
+pub struct Span {
+    usize start;
+    usize end;
+    invariant start <= end;
+}
+
+/// Returns `true` iff `s` represents a valid half-open range within `[0, limit]`.
+pub bool span_valid(RawSpan s, usize limit) {
+    return s.start <= s.end && s.end <= limit;
+}
+
+/// Returns the byte length `s.end - s.start` of a verified `Span`.
+pub usize span_len(Span s)
+ensures result == s.end - s.start
+{
+    return s.end - s.start;
+}
+
+/// Returns `true` iff byte slices `a` and `b` have identical length and contents.
+pub bool slice_eq(const u8[] a, const u8[] b) {
+    if (a.len != b.len) {
+        return false;
+    }
+    for (usize i = 0; i < a.len; i++)
+    invariant i <= a.len
+    decreases a.len - i {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Lexicographically compares byte slices `a` and `b` using unsigned byte order.
+/// Returns `-1` if `a < b`, `0` if `a == b`, and `1` if `a > b`.
+pub i32 slice_cmp(const u8[] a, const u8[] b)
+ensures result >= -1
+ensures result <= 1
+{
+    const usize n = a.len < b.len ? a.len : b.len;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        if (a[i] < b[i]) {
+            return -1;
+        }
+        if (a[i] > b[i]) {
+            return 1;
+        }
+    }
+    if (a.len < b.len) {
+        return -1;
+    }
+    if (a.len > b.len) {
+        return 1;
+    }
+    return 0;
+}
+
+/// Copies `min(dst.len, src.len)` bytes from disjoint slice `src` into `dst`
+/// and returns the number of bytes copied.
+pub usize slice_copy(noalias u8[] dst, noalias const u8[] src)
+ensures result <= dst.len
+ensures result <= src.len
+modifies dst
+{
+    const usize n = dst.len < src.len ? dst.len : src.len;
+    for (usize i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i {
+        dst[i] = src[i];
+    }
+    return n;
+}
+
+/// Fills every byte of `dst` with `val`.
+pub void slice_fill(u8[] dst, u8 val)
+modifies dst
+{
+    for (usize i = 0; i < dst.len; i++)
+    invariant i <= dst.len
+    decreases dst.len - i {
+        dst[i] = val;
+    }
+}
+
+/// Returns `true` iff `hay` begins with `prefix`.
+pub bool slice_starts_with(const u8[] hay, const u8[] prefix) {
+    if (prefix.len > hay.len) {
+        return false;
+    }
+    return slice_eq(hay[0..prefix.len], prefix);
+}
+
+/// Returns `true` iff `hay` ends with `suffix`.
+pub bool slice_ends_with(const u8[] hay, const u8[] suffix) {
+    if (suffix.len > hay.len) {
+        return false;
+    }
+    const usize start = hay.len - suffix.len;
+    return slice_eq(hay[start..hay.len], suffix);
+}
+
+/// Searches `hay[start..hay.len]` for the first occurrence of `needle`.
+/// Returns its index in `hay`, or `hay.len` if not found.
+pub usize slice_find_byte(const u8[] hay, usize start, u8 needle)
+requires start <= hay.len
+ensures result >= start
+ensures result <= hay.len
+{
+    usize p = start;
+    while (p < hay.len)
+    invariant p >= start
+    invariant p <= hay.len
+    decreases hay.len - p {
+        if (hay[p] == needle) {
+            return p;
+        }
+        p += 1;
+    }
+    return hay.len;
+}
+
+/// Searches `hay` from right to left for the last occurrence of `needle`.
+/// Returns its index in `hay`, or `hay.len` if not found.
+pub usize slice_rfind_byte(const u8[] hay, u8 needle)
+ensures result <= hay.len
+{
+    usize p = hay.len;
+    while (p > 0)
+    invariant p <= hay.len
+    decreases p {
+        p -= 1;
+        if (hay[p] == needle) {
+            return p;
+        }
+    }
+    return hay.len;
+}
+
+/// Finds the end of the current line starting at `start` (index of `'\n'` or `hay.len`).
+pub usize slice_find_eol(const u8[] hay, usize start)
+requires start <= hay.len
+ensures result >= start
+ensures result <= hay.len
+{
+    return slice_find_byte(hay, start, 10);
+}
+
+/// Constant-time comparison of two secret byte slices.
+///
+/// Slice lengths (`a.len`, `b.len`) are public; differing lengths return `false`
+/// immediately without reading bytes. When lengths match, every byte pair is
+/// inspected without secret-dependent branches and the result remains `secret`
+/// until the caller explicitly applies `declassify(...)`.
+pub secret bool ct_eq(const secret u8[] a, const secret u8[] b) {
+    if (a.len != b.len) {
+        return false;
+    }
+    secret u8 diff = 0;
+    for (usize i = 0; i < a.len; i++)
+    invariant i <= a.len
+    decreases a.len - i {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}

@@ -1,0 +1,2417 @@
+//! Pure Rhenium CLI driver for `rhenium-doc`, powered by `std.core.*`, `std.io`, and `std.os`.
+//!
+//! Replaces the legacy C11 driver (`main.c`) completely: handles argument parsing, manifest
+//! validation, theme/KaTeX asset copying, streaming `searchindex.json`/`llms.txt`/`llms-full.txt`/
+//! `doctests.jsonl` generation, HTML page-shell assembly, and `--emit-builtins-inc`.
+module rdoc.main;
+import rdoc.buf;
+import rdoc.site;
+import std.core.ascii;
+import std.core.buf as corebuf;
+import std.core.fmt;
+import std.core.span;
+import std.core.utf8;
+import std.io;
+import std.os;
+const usize kMaxPath = 2048;
+const usize kMaxPages = 128;
+const usize kMaxInputFile = 16_777_216;
+struct PageEntry {
+    span.RawSpan section;
+    span.RawSpan slug;
+    span.RawSpan title;
+    span.RawSpan input_spec;
+    span.RawSpan kind;
+    span.RawSpan excerpt;
+}
+
+void log_err(const u8[] msg) {
+    _ = io.write_stderr_all(msg);
+}
+
+void log_err_path(const u8[] prefix, const u8[] path, const u8[] suffix) {
+    _ = io.write_stderr_all(prefix);
+    _ = io.write_stderr_all(path);
+    _ = io.write_stderr_all(suffix);
+}
+
+bool ensure_parent_dir(const u8[] file_path) {
+    const usize fwd = span.slice_rfind_byte(file_path, b'/');
+    const usize bwd = span.slice_rfind_byte(file_path, b'\\');
+    usize sep = file_path.len;
+    if (fwd < file_path.len && bwd < file_path.len) {
+        sep = fwd > bwd ? fwd : bwd;
+    } else if (fwd < file_path.len) {
+        sep = fwd;
+    } else if (bwd < file_path.len) {
+        sep = bwd;
+    }
+    if (sep >= file_path.len || sep == 0) {
+        return true;
+    }
+    // Preserve Windows drive root `C:\foo` without trying to create `C:`.
+    if (sep == 2 && file_path[1] == b':') {
+        return true;
+    }
+    match io.mkdir_all(file_path[0..sep]) {
+        .ok => {
+            return true;
+        }
+        .err(_) => {
+            return false;
+        }
+    }
+}
+
+usize trimmed_dir_len(const u8[] p)
+ensures result <= p.len
+{
+    usize n = p.len;
+    while (n > 1 && (p[n - 1] == b'/' || p[n - 1] == b'\\'))
+    invariant n <= p.len
+    decreases n {
+        n -= 1;
+    }
+    return n;
+}
+
+bool paths_same_dir(const u8[] a, const u8[] b) {
+    const usize na = trimmed_dir_len(a);
+    const usize nb = trimmed_dir_len(b);
+    return span.slice_eq(a[0..na], b[0..nb]);
+}
+
+bool write_file_checked(const u8[] path, const u8[] data) {
+    if (!ensure_parent_dir(path)) {
+        log_err_path(b"rhenium-doc: cannot create parent dir for `", path, b"`\n");
+        return false;
+    }
+    match io.write_file(path, data) {
+        .ok => {
+            return true;
+        }
+        .err(_) => {
+            log_err_path(b"rhenium-doc: cannot write `", path, b"`\n");
+            return false;
+        }
+    }
+}
+
+bool copy_file_stream(const u8[] src_path, const u8[] dst_path, u8[] scratch) {
+    if (scratch.len == 0) {
+        return false;
+    }
+    if (span.slice_eq(src_path, dst_path)) {
+        return true;
+    }
+    if (!ensure_parent_dir(dst_path)) {
+        log_err_path(b"rhenium-doc: cannot create parent dir for `", dst_path, b"`\n");
+        return false;
+    }
+    match io.open_read(src_path) {
+        .err(_) => {
+            log_err_path(b"rhenium-doc: cannot open `", src_path, b"`\n");
+            return false;
+        }
+        .ok(rf) => {
+            defer {
+                _ = io.close(rf);
+            }
+            match io.create_truncate(dst_path) {
+                .err(_) => {
+                    log_err_path(b"rhenium-doc: cannot write `", dst_path, b"`\n");
+                    return false;
+                }
+                .ok(wf) => {
+                    bool ok = true;
+                    while (ok) {
+                        usize got = 0;
+                        match io.read(rf, scratch, got) {
+                            .err(_) => {
+                                ok = false;
+                            }
+                            .ok => {
+                                if (got == 0) {
+                                    break;
+                                }
+                                match io.write_all(wf, scratch[0..got]) {
+                                    .err(_) => {
+                                        ok = false;
+                                    }
+                                    .ok => {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    io.IoResult cl = io.close(wf);
+                    if (!ok) {
+                        log_err_path(b"rhenium-doc: failed copying to `", dst_path, b"`\n");
+                        return false;
+                    }
+                    match cl {
+                        .ok => {
+                            return true;
+                        }
+                        .err(_) => {
+                            log_err_path(b"rhenium-doc: close failed for `", dst_path, b"`\n");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool join_path2(noalias u8[] dst, out usize out_len, noalias const u8[] a, noalias const u8[] b)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    corebuf.Writer w = { .pos = 0, .cap = dst.len, .overflow = false };
+    corebuf.put_slice(dst, w, a);
+    corebuf.put_u8(dst, w, b'/');
+    corebuf.put_slice(dst, w, b);
+    if (w.overflow) {
+        return false;
+    }
+    out_len = w.pos;
+    return true;
+}
+
+bool join_path3(
+    noalias u8[] dst,
+    out usize out_len,
+    noalias const u8[] a,
+    noalias const u8[] b,
+    noalias const u8[] c
+)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    corebuf.Writer w = { .pos = 0, .cap = dst.len, .overflow = false };
+    corebuf.put_slice(dst, w, a);
+    corebuf.put_u8(dst, w, b'/');
+    corebuf.put_slice(dst, w, b);
+    corebuf.put_slice(dst, w, c);
+    if (w.overflow) {
+        return false;
+    }
+    out_len = w.pos;
+    return true;
+}
+
+bool join_asset_path(
+    noalias u8[] dst,
+    out usize out_len,
+    noalias const u8[] base,
+    noalias const u8[] mid,
+    noalias const u8[] leaf
+)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    corebuf.Writer w = { .pos = 0, .cap = dst.len, .overflow = false };
+    corebuf.put_slice(dst, w, base);
+    corebuf.put_slice(dst, w, mid);
+    corebuf.put_slice(dst, w, leaf);
+    if (w.overflow) {
+        return false;
+    }
+    out_len = w.pos;
+    return true;
+}
+
+bool read_whole_file_bounded(const u8[] path, u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    usize n = 0;
+    match io.read_file_into(path, dst, n) {
+        .ok => {
+            out_len = n;
+            return true;
+        }
+        .err(e) => {
+            if (e == .buffer_too_small) {
+                log_err_path(b"rhenium-doc: input file exceeds size limit: `", path, b"`\n");
+            } else {
+                log_err_path(b"rhenium-doc: cannot read `", path, b"`\n");
+            }
+            return false;
+        }
+    }
+}
+
+bool copy_katex_font(
+    noalias const u8[] theme_dir,
+    noalias const u8[] out_site,
+    noalias const u8[] font_name,
+    u8[] scratch
+)
+{
+    u8[2048] src;
+    u8[2048] dst;
+    usize slen = 0;
+    usize dlen = 0;
+    if (!join_asset_path(src, slen, theme_dir, b"/katex/fonts/", font_name)) {
+        return false;
+    }
+    if (!join_asset_path(dst, dlen, out_site, b"/assets/katex/fonts/", font_name)) {
+        return false;
+    }
+    return copy_file_stream(src[0..slen], dst[0..dlen], scratch);
+}
+
+bool copy_all_theme_assets(noalias const u8[] theme_dir, noalias const u8[] out_site, u8[] scratch) {
+    u8[2048] src;
+    u8[2048] dst;
+    usize slen = 0;
+    usize dlen = 0;
+    if (
+        !join_asset_path(src, slen, theme_dir, b"/rhenium-docs.css", b"") || !join_asset_path(
+            dst,
+            dlen,
+            out_site,
+            b"/assets/rhenium-docs.css",
+            b""
+        ) || !copy_file_stream(src[0..slen], dst[0..dlen], scratch)
+    ) {
+        return false;
+    }
+    if (
+        !join_asset_path(src, slen, theme_dir, b"/rhenium-docs.js", b"") || !join_asset_path(
+            dst,
+            dlen,
+            out_site,
+            b"/assets/rhenium-docs.js",
+            b""
+        ) || !copy_file_stream(src[0..slen], dst[0..dlen], scratch)
+    ) {
+        return false;
+    }
+    if (
+        !join_asset_path(src, slen, theme_dir, b"/katex/katex.min.css", b"") || !join_asset_path(
+            dst,
+            dlen,
+            out_site,
+            b"/assets/katex/katex.min.css",
+            b""
+        ) || !copy_file_stream(src[0..slen], dst[0..dlen], scratch)
+    ) {
+        return false;
+    }
+    if (
+        !join_asset_path(src, slen, theme_dir, b"/katex/katex.min.js", b"") || !join_asset_path(
+            dst,
+            dlen,
+            out_site,
+            b"/assets/katex/katex.min.js",
+            b""
+        ) || !copy_file_stream(src[0..slen], dst[0..dlen], scratch)
+    ) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_AMS-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Caligraphic-Bold.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Caligraphic-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Fraktur-Bold.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Fraktur-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Main-Bold.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Main-BoldItalic.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Main-Italic.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Main-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Math-BoldItalic.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Math-Italic.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_SansSerif-Bold.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_SansSerif-Italic.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_SansSerif-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Script-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Size1-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Size2-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Size3-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Size4-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Typewriter-Regular.woff2", scratch)) {
+        return false;
+    }
+    return true;
+}
+
+bool is_windows_reserved_name(const u8[] comp) {
+    if (comp.len == 3) {
+        return ascii.eq_ignore_case(comp, b"CON") || ascii.eq_ignore_case(comp, b"PRN") || ascii.eq_ignore_case(
+            comp,
+            b"AUX"
+        ) || ascii.eq_ignore_case(comp, b"NUL");
+    }
+    if (comp.len == 4) {
+        const u8 d = comp[3];
+        if (d >= b'1' && d <= b'9') {
+            return ascii.eq_ignore_case(comp[0..3], b"COM") || ascii.eq_ignore_case(comp[0..3], b"LPT");
+        }
+    }
+    return false;
+}
+
+bool valid_slug(const u8[] slug) {
+    if (slug.len == 0 || slug.len > 251) {
+        return false;
+    }
+    if (slug[0] == b'/' || slug[slug.len - 1] == b'/') {
+        return false;
+    }
+    usize depth = 0;
+    usize comp_start = 0;
+    usize i = 0;
+    while (i < slug.len)
+    invariant i <= slug.len
+    invariant comp_start <= i
+    decreases slug.len - i {
+        const u8 c = slug[i];
+        const bool ok = ascii.is_alnum(c) || c == b'-' || c == b'_' || c == b'/';
+        if (!ok) {
+            return false;
+        }
+        if (c == b'/') {
+            const usize comp_len = i - comp_start;
+            if (comp_len == 0 || comp_len > 250) {
+                return false;
+            }
+            if (is_windows_reserved_name(slug[comp_start..i])) {
+                return false;
+            }
+            if (depth >= 16) {
+                return false;
+            }
+            depth += 1;
+            i += 1;
+            comp_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    const usize tail_len = slug.len - comp_start;
+    if (tail_len == 0 || tail_len > 250) {
+        return false;
+    }
+    if (is_windows_reserved_name(slug[comp_start..slug.len])) {
+        return false;
+    }
+    return true;
+}
+
+bool valid_rel_input(const u8[] p) {
+    if (p.len == 0 || p.len > 511) {
+        return false;
+    }
+    if (p[0] == b'/' || p[0] == b'\\') {
+        return false;
+    }
+    usize comp_start = 0;
+    usize i = 0;
+    while (i < p.len)
+    invariant i <= p.len
+    invariant comp_start <= i
+    decreases p.len - i {
+        if (p[i] == 0 || p[i] == b'\\') {
+            return false;
+        }
+        if (p[i] == b'/') {
+            const usize comp_len = i - comp_start;
+            if (comp_len == 0) {
+                return false;
+            }
+            if (comp_len == 2 && p[comp_start] == b'.' && p[comp_start + 1] == b'.') {
+                return false;
+            }
+            i += 1;
+            comp_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    const usize tail_len = p.len - comp_start;
+    if (tail_len == 0) {
+        return false;
+    }
+    if (tail_len == 2 && p[comp_start] == b'.' && p[comp_start + 1] == b'.') {
+        return false;
+    }
+    return true;
+}
+
+bool has_nul_byte(const u8[] s) {
+    return span.slice_find_byte(s, 0, 0) != s.len;
+}
+
+i32 parse_manifest(const u8[] text, PageEntry[] out_pages)
+requires out_pages.len == kMaxPages
+ensures result >= -1
+ensures result <= 128
+modifies out_pages
+{
+    usize count = 0;
+    usize pos = 0;
+    while (pos < text.len)
+    invariant pos <= text.len
+    invariant count <= kMaxPages
+    decreases text.len - pos {
+        const usize eol = span.slice_find_eol(text, pos);
+        const usize next_p = eol < text.len ? eol + 1 : text.len;
+        usize end = eol;
+        while (end > pos && (text[end - 1] == b'\r' || text[end - 1] == b' '))
+        invariant end >= pos
+        invariant end <= eol
+        decreases end - pos {
+            end -= 1;
+        }
+        if (end > pos && text[pos] != b'#') {
+            if (count >= kMaxPages) {
+                log_err(b"rhenium-doc: manifest exceeds 128 page limit\n");
+                return -1;
+            }
+            if (end - pos > 1599) {
+                log_err(b"rhenium-doc: manifest line exceeds length limit\n");
+                return -1;
+            }
+            span.RawSpan[6] fields;
+            for (usize k = 0; k < 6; k++)
+            invariant k <= 6
+            decreases 6 - k {
+                fields[k] = { .start = 0, .end = 0 };
+            }
+            usize nf = 0;
+            usize fstart = pos;
+            usize scan = pos;
+            while (scan < end)
+            invariant scan >= pos
+            invariant scan <= end
+            invariant fstart >= pos
+            invariant fstart <= scan
+            invariant nf <= 6
+            decreases end - scan {
+                if (text[scan] == b'\t') {
+                    if (nf >= 5) {
+                        log_err(b"rhenium-doc: manifest line has more than 6 fields\n");
+                        return -1;
+                    }
+                    fields[nf] = { .start = fstart, .end = scan };
+                    nf += 1;
+                    scan += 1;
+                    fstart = scan;
+                } else {
+                    scan += 1;
+                }
+            }
+            if (nf < 6) {
+                fields[nf] = { .start = fstart, .end = end };
+                nf += 1;
+            }
+            if (nf < 5) {
+                log_err(b"rhenium-doc: manifest line has fewer than 5 fields\n");
+                return -1;
+            }
+            const span.RawSpan f_sec = fields[0];
+            const span.RawSpan f_slug = fields[1];
+            const span.RawSpan f_title = fields[2];
+            const span.RawSpan f_spec = fields[3];
+            const span.RawSpan f_kind = fields[4];
+            const span.RawSpan f_exc = nf >= 6 ? fields[5] : span.RawSpan{ .start = 0, .end = 0 };
+            if (
+                !(f_sec.start <= f_sec.end && f_sec.end <= text.len) || !(
+                    f_slug.start <= f_slug.end && f_slug.end <= text.len
+                ) || !(f_title.start <= f_title.end && f_title.end <= text.len) || !(
+                    f_spec.start <= f_spec.end && f_spec.end <= text.len
+                ) || !(f_kind.start <= f_kind.end && f_kind.end <= text.len) || !(
+                    f_exc.start <= f_exc.end && f_exc.end <= text.len
+                )
+            ) {
+                return -1;
+            }
+            const u8[] s_sec = text[f_sec.start..f_sec.end];
+            const u8[] s_slug = text[f_slug.start..f_slug.end];
+            const u8[] s_title = text[f_title.start..f_title.end];
+            const u8[] s_spec = text[f_spec.start..f_spec.end];
+            const u8[] s_kind = text[f_kind.start..f_kind.end];
+            const u8[] s_exc = text[f_exc.start..f_exc.end];
+            const bool is_md = span.slice_eq(s_kind, b"md");
+            const bool is_builtins = span.slice_eq(s_kind, b"builtins");
+            const bool is_api = span.slice_eq(s_kind, b"api");
+            if (!is_md && !is_builtins && !is_api) {
+                log_err_path(b"rhenium-doc: unknown manifest kind `", s_kind, b"`\n");
+                return -1;
+            }
+            if (
+                s_sec.len == 0 || s_sec.len > 63 || s_title.len == 0 || s_title.len > 255 || s_spec.len > 511 || s_kind.len == 0 || s_kind.len > 31 || s_exc.len > 511
+            ) {
+                log_err(b"rhenium-doc: manifest line has empty or oversized field\n");
+                return -1;
+            }
+            if (is_builtins && s_spec.len > 128) {
+                log_err(b"rhenium-doc: builtins category filter exceeds 128-byte limit\n");
+                return -1;
+            }
+            if (
+                has_nul_byte(s_sec) || has_nul_byte(s_title) || has_nul_byte(s_spec) || has_nul_byte(s_kind) || has_nul_byte(
+                    s_exc
+                )
+            ) {
+                log_err(b"rhenium-doc: manifest line contains NUL byte\n");
+                return -1;
+            }
+            if (!valid_slug(s_slug)) {
+                log_err_path(b"rhenium-doc: invalid manifest slug `", s_slug, b"`\n");
+                return -1;
+            }
+            if ((is_md || is_api) && !valid_rel_input(s_spec)) {
+                log_err_path(b"rhenium-doc: invalid manifest input_spec `", s_spec, b"`\n");
+                return -1;
+            }
+            for (usize prev = 0; prev < count; prev++)
+            invariant prev <= count
+            decreases count - prev {
+                const span.RawSpan ps = out_pages[prev].slug;
+                if (ps.start <= ps.end && ps.end <= text.len) {
+                    if (ascii.eq_ignore_case(text[ps.start..ps.end], s_slug)) {
+                        log_err_path(b"rhenium-doc: duplicate manifest slug `", s_slug, b"`\n");
+                        return -1;
+                    }
+                }
+            }
+            out_pages[count] = { .section = f_sec, .slug = f_slug, .title = f_title, .input_spec = f_spec, .kind = f_kind, .excerpt = f_exc, };
+            count += 1;
+        }
+        pos = next_p;
+    }
+    return i32(count);
+}
+
+void put_root_prefix(u8[] dst, out corebuf.Writer w, const u8[] slug)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    usize depth = 0;
+    for (usize i = 0; i < slug.len; i++)
+    invariant i <= slug.len
+    decreases slug.len - i {
+        if (slug[i] == b'/' && depth < 16) {
+            depth += 1;
+        }
+    }
+    if (depth == 0) {
+        corebuf.put_u8(dst, w, b'.');
+        corebuf.put_u8(dst, w, b'/');
+        return;
+    }
+    for (usize d = 0; d < depth; d++)
+    invariant d <= depth
+    invariant w.cap == dst.len
+    decreases depth - d {
+        corebuf.put_u8(dst, w, b'.');
+        corebuf.put_u8(dst, w, b'.');
+        corebuf.put_u8(dst, w, b'/');
+    }
+}
+
+u8 top_tab_id(const u8[] sec) {
+    if (span.slice_eq(sec, b"Get Started")) {
+        return 0;
+    }
+    if (span.slice_eq(sec, b"Tutorials")) {
+        return 1;
+    }
+    if (span.slice_eq(sec, b"Concepts")) {
+        return 2;
+    }
+    return 3;
+}
+
+bool flush_writer(io.File f, const u8[] buf_mem, out corebuf.Writer w)
+requires w.cap == buf_mem.len
+ensures w.cap == buf_mem.len
+modifies w
+{
+    if (w.overflow) {
+        return false;
+    }
+    const usize n = w.pos;
+    w.pos = 0;
+    if (n == 0) {
+        return true;
+    }
+    match io.write_all(f, buf_mem[0..n]) {
+        .ok => {
+            return true;
+        }
+        .err(_) => {
+            return false;
+        }
+    }
+}
+
+bool put_sidebar_section(
+    io.File f,
+    noalias u8[] dst,
+    out corebuf.Writer w,
+    noalias const u8[] man,
+    const PageEntry[] pages,
+    usize npages,
+    usize active_idx,
+    noalias const u8[] root,
+    noalias const u8[] sec_name,
+    bool default_open
+)
+requires w.cap == dst.len
+requires npages <= pages.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    bool any = false;
+    bool has_active = false;
+    for (usize i = 0; i < npages; i++)
+    invariant i <= npages
+    decreases npages - i {
+        const span.RawSpan s = pages[i].section;
+        if (s.start <= s.end && s.end <= man.len && span.slice_eq(man[s.start..s.end], sec_name)) {
+            any = true;
+            if (i == active_idx) {
+                has_active = true;
+            }
+        }
+    }
+    if (!any) {
+        return true;
+    }
+    if (w.cap - w.pos < 2048) {
+        if (!flush_writer(f, dst, w)) {
+            return false;
+        }
+    }
+    corebuf.put_slice(dst, w, b"<details data-section=\"");
+    buf.buf_put_html_escaped(dst, w, sec_name);
+    corebuf.put_u8(dst, w, b'"');
+    if (has_active || default_open) {
+        corebuf.put_slice(dst, w, b" open");
+    }
+    corebuf.put_slice(dst, w, b"><summary>");
+    buf.buf_put_html_escaped(dst, w, sec_name);
+    corebuf.put_slice(dst, w, b"</summary><ul class=\"rhn-nav-list\">\n");
+    for (usize i = 0; i < npages; i++)
+    invariant i <= npages
+    invariant w.cap == dst.len
+    decreases npages - i {
+        const span.RawSpan s = pages[i].section;
+        if (
+            !(s.start <= s.end && s.end <= man.len) || !span.slice_eq(man[s.start..s.end], sec_name)
+        ) {
+            continue;
+        }
+        const span.RawSpan sl = pages[i].slug;
+        const span.RawSpan ti = pages[i].title;
+        if (
+            !(sl.start <= sl.end && sl.end <= man.len) || !(ti.start <= ti.end && ti.end <= man.len)
+        ) {
+            continue;
+        }
+        if (w.cap - w.pos < 2048) {
+            if (!flush_writer(f, dst, w)) {
+                return false;
+            }
+        }
+        corebuf.put_slice(dst, w, b"<li><a href=\"");
+        corebuf.put_slice(dst, w, root);
+        corebuf.put_slice(dst, w, man[sl.start..sl.end]);
+        corebuf.put_slice(dst, w, b".html\"");
+        if (i == active_idx) {
+            corebuf.put_slice(dst, w, b" aria-current=\"page\"");
+        }
+        corebuf.put_u8(dst, w, b'>');
+        buf.buf_put_html_escaped(dst, w, man[ti.start..ti.end]);
+        corebuf.put_slice(dst, w, b"</a></li>\n");
+    }
+    corebuf.put_slice(dst, w, b"</ul></details>\n");
+    return flush_writer(f, dst, w);
+}
+
+void put_nav_tab(
+    noalias u8[] dst,
+    out corebuf.Writer w,
+    noalias const u8[] root,
+    noalias const u8[] href,
+    noalias const u8[] label,
+    bool active
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    corebuf.put_slice(dst, w, b"<a href=\"");
+    corebuf.put_slice(dst, w, root);
+    corebuf.put_slice(dst, w, href);
+    corebuf.put_u8(dst, w, b'"');
+    if (active) {
+        corebuf.put_slice(dst, w, b" aria-current=\"true\"");
+    }
+    corebuf.put_u8(dst, w, b'>');
+    corebuf.put_slice(dst, w, label);
+    corebuf.put_slice(dst, w, b"</a>\n");
+}
+
+void put_drawer_tab(
+    noalias u8[] dst,
+    out corebuf.Writer w,
+    noalias const u8[] root,
+    noalias const u8[] href,
+    noalias const u8[] label
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+modifies dst, w
+{
+    corebuf.put_slice(dst, w, b"<a href=\"");
+    corebuf.put_slice(dst, w, root);
+    corebuf.put_slice(dst, w, href);
+    corebuf.put_slice(dst, w, b"\">");
+    corebuf.put_slice(dst, w, label);
+    corebuf.put_slice(dst, w, b"</a>");
+}
+
+bool write_full_html_page(
+    const u8[] out_path,
+    noalias const u8[] man,
+    const PageEntry[] pages,
+    usize npages,
+    usize idx,
+    const u8[] body_html,
+    const u8[] toc_html,
+    bool has_math,
+    noalias u8[] shell_buf
+)
+requires idx < npages
+requires npages <= pages.len
+modifies shell_buf
+{
+    const span.RawSpan sl_sp = pages[idx].slug;
+    const span.RawSpan ti_sp = pages[idx].title;
+    const span.RawSpan se_sp = pages[idx].section;
+    if (
+        !(sl_sp.start <= sl_sp.end && sl_sp.end <= man.len) || !(
+            ti_sp.start <= ti_sp.end && ti_sp.end <= man.len
+        ) || !(se_sp.start <= se_sp.end && se_sp.end <= man.len)
+    ) {
+        return false;
+    }
+    u8[128] root_mem;
+    corebuf.Writer rw = { .pos = 0, .cap = root_mem.len, .overflow = false };
+    put_root_prefix(root_mem, rw, man[sl_sp.start..sl_sp.end]);
+    if (rw.overflow) {
+        return false;
+    }
+    const usize root_len = rw.pos;
+    const u8 active_tab = top_tab_id(man[se_sp.start..se_sp.end]);
+    if (!ensure_parent_dir(out_path)) {
+        log_err_path(b"rhenium-doc: cannot create parent dir for `", out_path, b"`\n");
+        return false;
+    }
+    match io.create_truncate(out_path) {
+        .err(_) => {
+            log_err_path(b"rhenium-doc: cannot write `", out_path, b"`\n");
+            return false;
+        }
+        .ok(f) => {
+            corebuf.Writer w = { .pos = 0, .cap = shell_buf.len, .overflow = false };
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+            );
+            corebuf.put_slice(shell_buf, w, b"<meta name=\"rhn-root\" content=\"");
+            corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+            corebuf.put_slice(shell_buf, w, b"\">\n<title>");
+            buf.buf_put_html_escaped(shell_buf, w, man[ti_sp.start..ti_sp.end]);
+            corebuf.put_slice(shell_buf, w, b" \xe2\x80\x94 Rhenium Documentation</title>\n");
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<script>try{if(localStorage.getItem(\"rhn.theme\")===\"dark\")document.documentElement.dataset.theme=\"dark\";}catch{}</script>\n"
+            );
+            corebuf.put_slice(shell_buf, w, b"<link rel=\"stylesheet\" href=\"");
+            corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+            corebuf.put_slice(shell_buf, w, b"assets/rhenium-docs.css\">\n");
+            if (has_math) {
+                corebuf.put_slice(shell_buf, w, b"<link rel=\"stylesheet\" href=\"");
+                corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                corebuf.put_slice(shell_buf, w, b"assets/katex/katex.min.css\">\n<script defer src=\"");
+                corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                corebuf.put_slice(shell_buf, w, b"assets/katex/katex.min.js\"></script>\n");
+            }
+            corebuf.put_slice(shell_buf, w, b"<script defer src=\"");
+            corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+            corebuf.put_slice(shell_buf, w, b"assets/rhenium-docs.js\"></script>\n</head>\n<body>\n");
+            corebuf.put_slice(shell_buf, w, b"<a class=\"rhn-skip\" href=\"#main-content\">Skip to content</a>\n");
+            corebuf.put_slice(shell_buf, w, b"<header class=\"rhn-navbar\"><div class=\"rhn-nav-inner\">\n");
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<button class=\"rhn-menu-btn\" type=\"button\" data-drawer-open aria-label=\"Open navigation\" aria-expanded=\"false\">"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<svg width=\"20\" height=\"20\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M3 6h18M3 12h18M3 18h18\"/></svg></button>\n"
+            );
+            corebuf.put_slice(shell_buf, w, b"<a class=\"rhn-brand\" href=\"");
+            corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+            corebuf.put_slice(shell_buf, w, b"index.html\"><span class=\"rhn-brand-mark\">Re</span>Rhenium</a>\n");
+            corebuf.put_slice(shell_buf, w, b"<span class=\"rhn-version\">0.1</span>\n");
+            corebuf.put_slice(shell_buf, w, b"<nav class=\"rhn-tabs\" aria-label=\"Primary\">\n");
+            put_nav_tab(
+                shell_buf,
+                w,
+                root_mem[0..root_len],
+                b"getting-started/installation.html",
+                b"Get Started",
+                active_tab == 0 && idx != 0
+            );
+            put_nav_tab(
+                shell_buf,
+                w,
+                root_mem[0..root_len],
+                b"tutorials/01-exact-types-and-contracts.html",
+                b"Tutorials",
+                active_tab == 1 && idx != 0
+            );
+            put_nav_tab(
+                shell_buf,
+                w,
+                root_mem[0..root_len],
+                b"concepts/01-prover-and-obligations.html",
+                b"Concepts",
+                active_tab == 2 && idx != 0
+            );
+            put_nav_tab(
+                shell_buf,
+                w,
+                root_mem[0..root_len],
+                b"reference/builtins-scalar.html",
+                b"Reference",
+                active_tab == 3 && idx != 0
+            );
+            corebuf.put_slice(shell_buf, w, b"</nav>\n<div class=\"rhn-nav-spacer\"></div>\n");
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<button class=\"rhn-search-trigger\" type=\"button\" data-search-open aria-label=\"Search documentation\">"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-3.5-3.5\"/></svg>"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<span class=\"rhn-search-label\">Search docs</span><kbd>Ctrl K</kbd></button>\n"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<button class=\"rhn-icon-btn\" type=\"button\" data-theme-toggle aria-pressed=\"false\" aria-label=\"Switch to dark mode\">"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<svg class=\"rhn-icon-moon\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><path d=\"M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z\"/></svg>"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<svg class=\"rhn-icon-sun\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41\"/></svg></button>\n"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<a class=\"rhn-icon-btn\" href=\"https://github.com/rhenium-lang/rhenium\" aria-label=\"Rhenium on GitHub\" rel=\"noopener\">"
+            );
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55v-1.95c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13v3.16c0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z\"/></svg></a>\n"
+            );
+            corebuf.put_slice(shell_buf, w, b"</div></header>\n");
+            corebuf.put_slice(shell_buf, w, b"<div class=\"rhn-layout\">\n");
+            corebuf.put_slice(shell_buf, w, b"<nav class=\"rhn-sidebar\" aria-label=\"Documentation sections\">\n");
+            bool ok = flush_writer(f, shell_buf, w);
+            if (ok) {
+                ok = put_sidebar_section(
+                    f,
+                    shell_buf,
+                    w,
+                    man,
+                    pages,
+                    npages,
+                    idx,
+                    root_mem[0..root_len],
+                    b"Get Started",
+                    true
+                );
+            }
+            if (ok) {
+                ok = put_sidebar_section(
+                    f,
+                    shell_buf,
+                    w,
+                    man,
+                    pages,
+                    npages,
+                    idx,
+                    root_mem[0..root_len],
+                    b"Tutorials",
+                    true
+                );
+            }
+            if (ok) {
+                ok = put_sidebar_section(
+                    f,
+                    shell_buf,
+                    w,
+                    man,
+                    pages,
+                    npages,
+                    idx,
+                    root_mem[0..root_len],
+                    b"Concepts",
+                    true
+                );
+            }
+            if (ok) {
+                ok = put_sidebar_section(
+                    f,
+                    shell_buf,
+                    w,
+                    man,
+                    pages,
+                    npages,
+                    idx,
+                    root_mem[0..root_len],
+                    b"Builtins Reference",
+                    false
+                );
+            }
+            if (ok) {
+                ok = put_sidebar_section(
+                    f,
+                    shell_buf,
+                    w,
+                    man,
+                    pages,
+                    npages,
+                    idx,
+                    root_mem[0..root_len],
+                    b"API Reference",
+                    false
+                );
+            }
+            if (ok) {
+                corebuf.put_slice(shell_buf, w, b"</nav>\n");
+                corebuf.put_slice(shell_buf, w, b"<main class=\"rhn-main\" id=\"main-content\">\n");
+                if (idx != 0) {
+                    corebuf.put_slice(shell_buf, w, b"<nav class=\"rhn-breadcrumbs\" aria-label=\"Breadcrumb\"><ol>");
+                    corebuf.put_slice(shell_buf, w, b"<li><a href=\"");
+                    corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                    corebuf.put_slice(shell_buf, w, b"index.html\">Home</a></li><li>");
+                    buf.buf_put_html_escaped(shell_buf, w, man[se_sp.start..se_sp.end]);
+                    corebuf.put_slice(shell_buf, w, b"</li><li aria-current=\"page\">");
+                    buf.buf_put_html_escaped(shell_buf, w, man[ti_sp.start..ti_sp.end]);
+                    corebuf.put_slice(shell_buf, w, b"</li></ol></nav>\n");
+                }
+                ok = flush_writer(f, shell_buf, w);
+            }
+            if (ok && toc_html.len > 28) {
+                match io.write_all(f, b"<details class=\"rhn-inline-toc\"><summary>On this page</summary>") {
+                    .ok => {
+                    }
+                    .err(_) => {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    match io.write_all(f, toc_html) {
+                        .ok => {
+                        }
+                        .err(_) => {
+                            ok = false;
+                        }
+                    }
+                }
+                if (ok) {
+                    match io.write_all(f, b"</details>\n") {
+                        .ok => {
+                        }
+                        .err(_) => {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                match io.write_all(f, b"<article class=\"rhn-article\">\n") {
+                    .ok => {
+                    }
+                    .err(_) => {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                match io.write_all(f, body_html) {
+                    .ok => {
+                    }
+                    .err(_) => {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"</article>\n<nav class=\"rhn-prev-next\" aria-label=\"Pagination\">\n"
+                );
+                if (idx > 0) {
+                    const span.RawSpan psl = pages[idx - 1].slug;
+                    const span.RawSpan pti = pages[idx - 1].title;
+                    if (
+                        psl.start <= psl.end && psl.end <= man.len && pti.start <= pti.end && pti.end <= man.len
+                    ) {
+                        corebuf.put_slice(shell_buf, w, b"<a rel=\"prev\" href=\"");
+                        corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                        corebuf.put_slice(shell_buf, w, man[psl.start..psl.end]);
+                        corebuf.put_slice(
+                            shell_buf,
+                            w,
+                            b".html\"><span class=\"rhn-pn-dir\">Previous</span><span class=\"rhn-pn-title\">"
+                        );
+                        buf.buf_put_html_escaped(shell_buf, w, man[pti.start..pti.end]);
+                        corebuf.put_slice(shell_buf, w, b"</span></a>\n");
+                    }
+                }
+                if (idx + 1 < npages) {
+                    const span.RawSpan nsl = pages[idx + 1].slug;
+                    const span.RawSpan nti = pages[idx + 1].title;
+                    if (
+                        nsl.start <= nsl.end && nsl.end <= man.len && nti.start <= nti.end && nti.end <= man.len
+                    ) {
+                        corebuf.put_slice(shell_buf, w, b"<a rel=\"next\" href=\"");
+                        corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                        corebuf.put_slice(shell_buf, w, man[nsl.start..nsl.end]);
+                        corebuf.put_slice(
+                            shell_buf,
+                            w,
+                            b".html\"><span class=\"rhn-pn-dir\">Next</span><span class=\"rhn-pn-title\">"
+                        );
+                        buf.buf_put_html_escaped(shell_buf, w, man[nti.start..nti.end]);
+                        corebuf.put_slice(shell_buf, w, b"</span></a>\n");
+                    }
+                }
+                corebuf.put_slice(shell_buf, w, b"</nav>\n");
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<footer class=\"rhn-footer\"><span>Built by <code>rhenium-doc</code> (verified Rhenium).</span>"
+                );
+                corebuf.put_slice(shell_buf, w, b"<span><a href=\"");
+                corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                corebuf.put_slice(shell_buf, w, b"llms.txt\">llms.txt</a> \xc2\xb7 <a href=\"");
+                corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                corebuf.put_slice(shell_buf, w, b"llms-full.txt\">llms-full.txt</a></span></footer>\n");
+                corebuf.put_slice(shell_buf, w, b"</main>\n<aside class=\"rhn-toc\" aria-label=\"On this page\">\n");
+                corebuf.put_slice(shell_buf, w, b"<div class=\"rhn-toc-title\">On this page</div>\n");
+                ok = flush_writer(f, shell_buf, w);
+            }
+            if (ok) {
+                match io.write_all(f, toc_html) {
+                    .ok => {
+                    }
+                    .err(_) => {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                corebuf.put_slice(shell_buf, w, b"</aside>\n</div>\n");
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<dialog class=\"rhn-search-dialog\" aria-label=\"Search documentation\">\n"
+                );
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<div class=\"rhn-search-head\"><input class=\"rhn-search-input\" type=\"search\" aria-label=\"Search documentation\" role=\"combobox\" aria-expanded=\"true\" aria-controls=\"rhn-search-list\" placeholder=\"Search builtins, tutorials, contracts...\" autocomplete=\"off\">"
+                );
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<button class=\"rhn-copy\" type=\"button\" data-search-close>Esc</button></div>\n"
+                );
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<ul class=\"rhn-search-results\" id=\"rhn-search-list\" role=\"listbox\"></ul>\n"
+                );
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<div class=\"rhn-search-status\" aria-live=\"polite\"></div>\n</dialog>\n"
+                );
+                corebuf.put_slice(shell_buf, w, b"<dialog class=\"rhn-drawer\" aria-label=\"Navigation\">\n");
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<div class=\"rhn-drawer-head\"><strong>Rhenium Docs</strong><button class=\"rhn-copy\" type=\"button\" data-drawer-close>Close</button></div>\n"
+                );
+                corebuf.put_slice(shell_buf, w, b"<div class=\"rhn-drawer-tabs\">");
+                put_drawer_tab(
+                    shell_buf,
+                    w,
+                    root_mem[0..root_len],
+                    b"getting-started/installation.html",
+                    b"Get Started"
+                );
+                put_drawer_tab(
+                    shell_buf,
+                    w,
+                    root_mem[0..root_len],
+                    b"tutorials/01-exact-types-and-contracts.html",
+                    b"Tutorials"
+                );
+                put_drawer_tab(
+                    shell_buf,
+                    w,
+                    root_mem[0..root_len],
+                    b"concepts/01-prover-and-obligations.html",
+                    b"Concepts"
+                );
+                put_drawer_tab(
+                    shell_buf,
+                    w,
+                    root_mem[0..root_len],
+                    b"reference/builtins-scalar.html",
+                    b"Reference"
+                );
+                corebuf.put_slice(shell_buf, w, b"</div><div data-drawer-nav></div></dialog>\n</body>\n</html>\n");
+                ok = flush_writer(f, shell_buf, w);
+            }
+            io.IoResult cl = io.close(f);
+            if (!ok) {
+                log_err_path(b"rhenium-doc: failed writing `", out_path, b"`\n");
+                return false;
+            }
+            match cl {
+                .ok => {
+                    return true;
+                }
+                .err(_) => {
+                    log_err_path(b"rhenium-doc: close failed for `", out_path, b"`\n");
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+bool stream_search_jsonl(io.File sf, const u8[] jsonl, out bool first_entry)
+modifies first_entry
+{
+    usize pos = 0;
+    while (pos < jsonl.len)
+    invariant pos <= jsonl.len
+    decreases jsonl.len - pos {
+        const usize eol = span.slice_find_eol(jsonl, pos);
+        if (eol > pos) {
+            if (!first_entry) {
+                match io.write_all(sf, b",\n") {
+                    .ok => {
+                    }
+                    .err(_) => {
+                        return false;
+                    }
+                }
+            }
+            first_entry = false;
+            match io.write_all(sf, jsonl[pos..eol]) {
+                .ok => {
+                }
+                .err(_) => {
+                    return false;
+                }
+            }
+        }
+        pos = eol < jsonl.len ? eol + 1 : jsonl.len;
+    }
+    return true;
+}
+
+bool write_llms_page_sep(io.File lf, const u8[] slug) {
+    match io.write_all(lf, b"\n---\n<!-- PAGE: ") {
+        .ok => {
+        }
+        .err(_) => {
+            return false;
+        }
+    }
+    match io.write_all(lf, slug) {
+        .ok => {
+        }
+        .err(_) => {
+            return false;
+        }
+    }
+    match io.write_all(lf, b" -->\n\n") {
+        .ok => {
+        }
+        .err(_) => {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool query_file_alloc_cap(const u8[] path, out usize out_cap)
+ensures out_cap <= kMaxInputFile
+modifies out_cap
+{
+    out_cap = 0;
+    match io.open_read(path) {
+        .err(_) => {
+            log_err_path(b"rhenium-doc: cannot open `", path, b"`\n");
+            return false;
+        }
+        .ok(f) => {
+            defer {
+                _ = io.close(f);
+            }
+            u64 sz = 0;
+            match io.file_size(f, sz) {
+                .err(_) => {
+                    // Non-regular stream fallback: use 2 MiB bounded cap.
+                    out_cap = 2_097_152;
+                    return true;
+                }
+                .ok => {
+                    if (sz > u64(kMaxInputFile)) {
+                        log_err_path(b"rhenium-doc: input file exceeds 16 MiB limit: `", path, b"`\n");
+                        return false;
+                    }
+                    out_cap = sz == 0 ? 1 : usize(sz);
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+i32 run_emit_builtins_inc(const u8[] def_path, const u8[] out_path) {
+    if (def_path.len == 0 || out_path.len == 0) {
+        log_err(b"rhenium-doc: empty path argument\n");
+        return 2;
+    }
+    if (span.slice_eq(def_path, out_path)) {
+        log_err(b"rhenium-doc: input and output paths must differ\n");
+        return 1;
+    }
+    usize in_cap = 0;
+    if (!query_file_alloc_cap(def_path, in_cap)) {
+        return 1;
+    }
+    u8[in_cap] def_buf else {
+        log_err(b"rhenium-doc: out of memory allocating input buffer\n");
+        return 1;
+    };
+    usize def_len = 0;
+    if (!read_whole_file_bounded(def_path, def_buf, def_len)) {
+        return 1;
+    }
+    const usize out_cap = 524_288;
+    u8[out_cap] out_buf else {
+        log_err(b"rhenium-doc: out of memory allocating output buffer\n");
+        return 1;
+    };
+    const i64 written = site.rhn_doc_emit_builtins_inc(def_buf[0..def_len], out_buf);
+    if (written < 0 || usize(written) > out_buf.len) {
+        log_err(b"rhenium-doc: emit_builtins_inc failed\n");
+        return 1;
+    }
+    if (!write_file_checked(out_path, out_buf[0..usize(written)])) {
+        return 1;
+    }
+    return 0;
+}
+
+bool copy_cli_arg(usize idx, u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    usize n = 0;
+    match os.arg_copy(idx, dst, n) {
+        .ok => {
+            out_len = n;
+            return true;
+        }
+        .err(_) => {
+            return false;
+        }
+    }
+}
+
+void print_usage() {
+    log_err(
+        b"Usage:\n  rhenium-doc --emit-builtins-inc <builtins.def> <out.inc>\n  rhenium-doc --build-site --docs-dir DIR --builtins DEF --theme DIR\n              --out-site DIR --out-agent DIR --out-doctests JSONL [--doc-ir-dir DIR]\n"
+    );
+}
+
+i32 run_build_site(
+    noalias const u8[] docs_dir,
+    noalias const u8[] builtins_def,
+    noalias const u8[] theme_dir,
+    noalias const u8[] out_site,
+    noalias const u8[] out_agent,
+    noalias const u8[] out_doctests,
+    noalias const u8[] doc_ir_dir,
+    bool has_doc_ir
+)
+{
+    u8[2048] path_buf;
+    usize plen = 0;
+    if (!join_path2(path_buf, plen, docs_dir, b"site.manifest")) {
+        log_err(b"rhenium-doc: manifest path too long\n");
+        return 1;
+    }
+    const usize man_cap = 1_048_576;
+    u8[man_cap] man_buf else {
+        log_err(b"rhenium-doc: out of memory allocating manifest buffer\n");
+        return 1;
+    };
+    usize man_len = 0;
+    if (!read_whole_file_bounded(path_buf[0..plen], man_buf, man_len)) {
+        return 1;
+    }
+    if (!utf8.validate(man_buf[0..man_len])) {
+        log_err(b"rhenium-doc: site.manifest contains invalid UTF-8\n");
+        return 1;
+    }
+    const usize pages_cap = kMaxPages;
+    PageEntry[pages_cap] pages else {
+        log_err(b"rhenium-doc: out of memory allocating page table\n");
+        return 1;
+    };
+    const i32 npages_i32 = parse_manifest(man_buf[0..man_len], pages);
+    if (npages_i32 <= 0) {
+        if (npages_i32 == 0) {
+            log_err(b"rhenium-doc: empty manifest\n");
+        }
+        return 1;
+    }
+    const usize npages = usize(npages_i32);
+    u8[2048] search_path;
+    usize search_plen = 0;
+    u8[2048] llms_path;
+    usize llms_plen = 0;
+    u8[2048] llms_full_path;
+    usize llms_full_plen = 0;
+    if (
+        !join_path2(search_path, search_plen, out_site, b"searchindex.json") || !join_path2(
+            llms_path,
+            llms_plen,
+            out_site,
+            b"llms.txt"
+        ) || !join_path2(llms_full_path, llms_full_plen, out_site, b"llms-full.txt")
+    ) {
+        log_err(b"rhenium-doc: output path too long\n");
+        return 1;
+    }
+    // Preflight all path/input collisions and required --doc-ir-dir BEFORE creating any outputs.
+    if (
+        span.slice_eq(out_doctests, builtins_def) || span.slice_eq(out_doctests, path_buf[0..plen]) || span.slice_eq(
+            out_doctests,
+            search_path[0..search_plen]
+        ) || span.slice_eq(out_doctests, llms_path[0..llms_plen]) || span.slice_eq(
+            out_doctests,
+            llms_full_path[0..llms_full_plen]
+        )
+    ) {
+        log_err(b"rhenium-doc: --out-doctests collides with an input or output file\n");
+        return 1;
+    }
+    for (usize pi = 0; pi < npages; pi++)
+    invariant pi <= npages
+    decreases npages - pi {
+        const span.RawSpan sp_k = pages[pi].kind;
+        const span.RawSpan sp_s = pages[pi].input_spec;
+        if (sp_k.start <= sp_k.end && sp_k.end <= man_len && sp_s.start <= sp_s.end && sp_s.end <= man_len) {
+            u8[32] k_mem;
+            const usize k_len = span.slice_copy(k_mem, man_buf[sp_k.start..sp_k.end]);
+            u8[512] s_mem;
+            const usize s_len = span.slice_copy(s_mem, man_buf[sp_s.start..sp_s.end]);
+            if (span.slice_eq(k_mem[0..k_len], b"api")) {
+                if (!has_doc_ir) {
+                    log_err(b"rhenium-doc: --doc-ir-dir required for api pages\n");
+                    return 1;
+                }
+                u8[2048] check_p;
+                usize check_l = 0;
+                if (
+                    join_path2(check_p, check_l, doc_ir_dir, s_mem[0..s_len]) && span.slice_eq(
+                        out_doctests,
+                        check_p[0..check_l]
+                    )
+                ) {
+                    log_err(b"rhenium-doc: --out-doctests collides with an API input file\n");
+                    return 1;
+                }
+            } else if (span.slice_eq(k_mem[0..k_len], b"md")) {
+                u8[2048] check_p;
+                usize check_l = 0;
+                if (
+                    join_path2(check_p, check_l, docs_dir, s_mem[0..s_len]) && span.slice_eq(
+                        out_doctests,
+                        check_p[0..check_l]
+                    )
+                ) {
+                    log_err(b"rhenium-doc: --out-doctests collides with a Markdown input file\n");
+                    return 1;
+                }
+            }
+        }
+    }
+    usize def_cap = 0;
+    if (!query_file_alloc_cap(builtins_def, def_cap)) {
+        return 1;
+    }
+    u8[def_cap] def_buf else {
+        log_err(b"rhenium-doc: out of memory allocating builtins buffer\n");
+        return 1;
+    };
+    usize def_len = 0;
+    if (!read_whole_file_bounded(builtins_def, def_buf, def_len)) {
+        return 1;
+    }
+    const usize copy_cap = 65_536;
+    u8[copy_cap] copy_buf else {
+        log_err(b"rhenium-doc: out of memory allocating copy buffer\n");
+        return 1;
+    };
+    if (!copy_all_theme_assets(theme_dir, out_site, copy_buf)) {
+        return 1;
+    }
+    const usize html_cap = 2_097_152;
+    u8[html_cap] html_buf else {
+        return 1;
+    };
+    const usize toc_cap = 262_144;
+    u8[toc_cap] toc_buf else {
+        return 1;
+    };
+    const usize md_cap = 2_097_152;
+    u8[md_cap] md_buf else {
+        return 1;
+    };
+    const usize dt_cap = 1_048_576;
+    u8[dt_cap] dt_buf else {
+        return 1;
+    };
+    const usize search_cap = 1_048_576;
+    u8[search_cap] search_buf else {
+        return 1;
+    };
+    const usize in_cap = 2_097_152;
+    u8[in_cap] in_buf else {
+        return 1;
+    };
+    const usize shell_cap = 65_536;
+    u8[shell_cap] shell_buf else {
+        return 1;
+    };
+    const bool same_out_dir = paths_same_dir(out_site, out_agent);
+    if (
+        !ensure_parent_dir(search_path[0..search_plen]) || !ensure_parent_dir(llms_path[0..llms_plen]) || !ensure_parent_dir(
+            llms_full_path[0..llms_full_plen]
+        ) || !ensure_parent_dir(out_doctests)
+    ) {
+        log_err(b"rhenium-doc: cannot create output directories\n");
+        return 1;
+    }
+    match io.create_truncate(search_path[0..search_plen]) {
+        .err(_) => {
+            log_err(b"rhenium-doc: cannot create searchindex.json\n");
+            return 1;
+        }
+        .ok(sf) => {
+            match io.create_truncate(llms_path[0..llms_plen]) {
+                .err(_) => {
+                    _ = io.close(sf);
+                    log_err(b"rhenium-doc: cannot create llms.txt\n");
+                    return 1;
+                }
+                .ok(lf) => {
+                    match io.create_truncate(llms_full_path[0..llms_full_plen]) {
+                        .err(_) => {
+                            _ = io.close(lf);
+                            _ = io.close(sf);
+                            log_err(b"rhenium-doc: cannot create llms-full.txt\n");
+                            return 1;
+                        }
+                        .ok(lff) => {
+                            match io.create_truncate(out_doctests) {
+                                .err(_) => {
+                                    _ = io.close(lff);
+                                    _ = io.close(lf);
+                                    _ = io.close(sf);
+                                    log_err(b"rhenium-doc: cannot create doctests.jsonl\n");
+                                    return 1;
+                                }
+                                .ok(dtf) => {
+                                    bool ok = true;
+                                    bool first_search = true;
+                                    u64 total_doctests = 0;
+                                    match io.write_all(sf, b"{\"version\":1,\"entries\":[\n") {
+                                        .ok => {
+                                        }
+                                        .err(_) => {
+                                            ok = false;
+                                        }
+                                    }
+                                    if (ok) {
+                                        match io.write_all(
+                                            lf,
+                                            b"# Rhenium Programming Language Documentation\n\n> Verified systems programming language with exact-width integers, portable SIMD,\n> constant-time `secret` types, zero-runtime-overhead safety proofs, and C/C++ FFI.\n\n"
+                                        ) {
+                                            .ok => {
+                                            }
+                                            .err(_) => {
+                                                ok = false;
+                                            }
+                                        }
+                                    }
+                                    u8[64] last_sec;
+                                    usize last_sec_len = 0;
+                                    for (usize i = 0; i < npages && ok; i++)
+                                    invariant i <= npages
+                                    invariant last_sec_len <= last_sec.len
+                                    decreases npages - i {
+                                        const span.RawSpan sp_sec = pages[i].section;
+                                        const span.RawSpan sp_slug = pages[i].slug;
+                                        const span.RawSpan sp_title = pages[i].title;
+                                        const span.RawSpan sp_spec = pages[i].input_spec;
+                                        const span.RawSpan sp_kind = pages[i].kind;
+                                        const span.RawSpan sp_exc = pages[i].excerpt;
+                                        if (
+                                            !(sp_sec.start <= sp_sec.end && sp_sec.end <= man_len) || !(
+                                                sp_slug.start <= sp_slug.end && sp_slug.end <= man_len
+                                            ) || !(sp_title.start <= sp_title.end && sp_title.end <= man_len) || !(
+                                                sp_spec.start <= sp_spec.end && sp_spec.end <= man_len
+                                            ) || !(sp_kind.start <= sp_kind.end && sp_kind.end <= man_len) || !(
+                                                sp_exc.start <= sp_exc.end && sp_exc.end <= man_len
+                                            )
+                                        ) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        // Copy short per-page manifest fields into distinct local buffers
+                                        // to satisfy strict `noalias` requirements of downstream renderers.
+                                        u8[64] pg_sec_mem;
+                                        const usize pg_sec_len = span.slice_copy(
+                                            pg_sec_mem,
+                                            man_buf[sp_sec.start..sp_sec.end]
+                                        );
+                                        u8[256] pg_slug_mem;
+                                        const usize pg_slug_len = span.slice_copy(
+                                            pg_slug_mem,
+                                            man_buf[sp_slug.start..sp_slug.end]
+                                        );
+                                        u8[256] pg_title_mem;
+                                        const usize pg_title_len = span.slice_copy(
+                                            pg_title_mem,
+                                            man_buf[sp_title.start..sp_title.end]
+                                        );
+                                        u8[512] pg_spec_mem;
+                                        const usize pg_spec_len = span.slice_copy(
+                                            pg_spec_mem,
+                                            man_buf[sp_spec.start..sp_spec.end]
+                                        );
+                                        u8[32] pg_kind_mem;
+                                        const usize pg_kind_len = span.slice_copy(
+                                            pg_kind_mem,
+                                            man_buf[sp_kind.start..sp_kind.end]
+                                        );
+                                        u8[512] pg_exc_mem;
+                                        const usize pg_exc_len = span.slice_copy(
+                                            pg_exc_mem,
+                                            man_buf[sp_exc.start..sp_exc.end]
+                                        );
+                                        u8[320] url_mem;
+                                        corebuf.Writer uw = { .pos = 0, .cap = url_mem.len, .overflow = false };
+                                        corebuf.put_slice(url_mem, uw, pg_slug_mem[0..pg_slug_len]);
+                                        corebuf.put_slice(url_mem, uw, b".html");
+                                        if (uw.overflow) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        const usize url_len = uw.pos;
+                                        // Append section header and entry to llms.txt
+                                        if (
+                                            !span.slice_eq(
+                                                last_sec[0..last_sec_len],
+                                                pg_sec_mem[0..pg_sec_len]
+                                            )
+                                        ) {
+                                            last_sec_len = span.slice_copy(last_sec, pg_sec_mem[0..pg_sec_len]);
+                                            match io.write_all(lf, b"## ") {
+                                                .ok => {
+                                                }
+                                                .err(_) => {
+                                                    ok = false;
+                                                }
+                                            }
+                                            if (ok) {
+                                                match io.write_all(lf, pg_sec_mem[0..pg_sec_len]) {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                            if (ok) {
+                                                match io.write_all(lf, b"\n\n") {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (ok) {
+                                            corebuf.Writer lw = { .pos = 0, .cap = shell_buf.len, .overflow = false };
+                                            corebuf.put_slice(shell_buf, lw, b"- [");
+                                            corebuf.put_slice(shell_buf, lw, pg_title_mem[0..pg_title_len]);
+                                            corebuf.put_slice(shell_buf, lw, b"](");
+                                            corebuf.put_slice(shell_buf, lw, pg_slug_mem[0..pg_slug_len]);
+                                            corebuf.put_slice(shell_buf, lw, b".md): ");
+                                            corebuf.put_slice(shell_buf, lw, pg_exc_mem[0..pg_exc_len]);
+                                            corebuf.put_u8(shell_buf, lw, b'\n');
+                                            if (lw.overflow) {
+                                                ok = false;
+                                            } else {
+                                                match io.write_all(lf, shell_buf[0..lw.pos]) {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!ok) {
+                                            break;
+                                        }
+                                        // Page-level search entry
+                                        const i64 se_n = site.rhn_doc_format_search_entry(
+                                            url_mem[0..url_len],
+                                            pg_title_mem[0..pg_title_len],
+                                            pg_sec_mem[0..pg_sec_len],
+                                            pg_kind_mem[0..pg_kind_len],
+                                            pg_exc_mem[0..pg_exc_len],
+                                            search_buf
+                                        );
+                                        if (se_n < 0 || usize(se_n) > search_buf.len) {
+                                            log_err(b"rhenium-doc: search entry failed\n");
+                                            ok = false;
+                                            break;
+                                        }
+                                        if (
+                                            !stream_search_jsonl(sf, search_buf[0..usize(se_n)], first_search)
+                                        ) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        usize html_len = 0;
+                                        usize toc_len = 0;
+                                        bool has_math = false;
+                                        if (span.slice_eq(pg_kind_mem[0..pg_kind_len], b"md")) {
+                                            if (
+                                                !join_path2(
+                                                    path_buf,
+                                                    plen,
+                                                    docs_dir,
+                                                    pg_spec_mem[0..pg_spec_len]
+                                                )
+                                            ) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            usize in_len = 0;
+                                            if (!read_whole_file_bounded(path_buf[0..plen], in_buf, in_len)) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            u32[8] stats = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                                            const i64 n = site.rhn_doc_render_markdown_body(
+                                                pg_slug_mem[0..pg_slug_len],
+                                                in_buf[0..in_len],
+                                                html_buf,
+                                                toc_buf,
+                                                dt_buf,
+                                                stats
+                                            );
+                                            const usize st_toc = usize(stats[5]);
+                                            const usize st_dt = usize(stats[6]);
+                                            if (
+                                                n < 0 || usize(n) > html_buf.len || st_toc > toc_buf.len || st_dt > dt_buf.len
+                                            ) {
+                                                log_err_path(
+                                                    b"rhenium-doc: markdown render failed on `",
+                                                    path_buf[0..plen],
+                                                    b"`\n"
+                                                );
+                                                ok = false;
+                                                break;
+                                            }
+                                            html_len = usize(n);
+                                            toc_len = st_toc;
+                                            has_math = stats[4] != 0;
+                                            const u64 page_dts = u64(stats[3]);
+                                            if (total_doctests <= u64.max - page_dts) {
+                                                total_doctests += page_dts;
+                                            }
+                                            if (st_dt > 0) {
+                                                match io.write_all(dtf, dt_buf[0..st_dt]) {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                            if (ok) {
+                                                if (
+                                                    !join_path3(
+                                                        path_buf,
+                                                        plen,
+                                                        out_agent,
+                                                        pg_slug_mem[0..pg_slug_len],
+                                                        b".md"
+                                                    ) || !write_file_checked(
+                                                        path_buf[0..plen],
+                                                        in_buf[0..in_len]
+                                                    )
+                                                ) {
+                                                    ok = false;
+                                                }
+                                            }
+                                            if (ok) {
+                                                if (
+                                                    !join_path3(
+                                                        path_buf,
+                                                        plen,
+                                                        out_site,
+                                                        pg_slug_mem[0..pg_slug_len],
+                                                        b".md"
+                                                    ) || !write_file_checked(
+                                                        path_buf[0..plen],
+                                                        in_buf[0..in_len]
+                                                    )
+                                                ) {
+                                                    ok = false;
+                                                }
+                                            }
+                                            if (ok) {
+                                                ok = write_llms_page_sep(lff, pg_slug_mem[0..pg_slug_len]);
+                                            }
+                                            if (ok) {
+                                                match io.write_all(lff, in_buf[0..in_len]) {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                            if (ok) {
+                                                match io.write_all(lff, b"\n") {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                        } else if (span.slice_eq(pg_kind_mem[0..pg_kind_len], b"builtins")) {
+                                            u32[8] lens = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                                            const i64 count = site.rhn_doc_render_builtins_category(
+                                                def_buf[0..def_len],
+                                                pg_spec_mem[0..pg_spec_len],
+                                                url_mem[0..url_len],
+                                                pg_title_mem[0..pg_title_len],
+                                                in_buf,
+                                                toc_buf,
+                                                md_buf,
+                                                dt_buf,
+                                                search_buf,
+                                                lens
+                                            );
+                                            const usize b_html = usize(lens[1]);
+                                            const usize b_toc = usize(lens[2]);
+                                            const usize b_md = usize(lens[3]);
+                                            const usize b_dt = usize(lens[4]);
+                                            const usize b_search = usize(lens[5]);
+                                            if (
+                                                count < 0 || b_html > in_buf.len || b_toc > toc_buf.len || b_md > md_buf.len || b_dt > dt_buf.len || b_search > search_buf.len
+                                            ) {
+                                                log_err_path(
+                                                    b"rhenium-doc: builtins render failed for `",
+                                                    pg_spec_mem[0..pg_spec_len],
+                                                    b"`\n"
+                                                );
+                                                ok = false;
+                                                break;
+                                            }
+                                            corebuf.Writer hw = { .pos = 0, .cap = html_buf.len, .overflow = false };
+                                            corebuf.put_slice(html_buf, hw, b"<h1>");
+                                            buf.buf_put_html_escaped(html_buf, hw, pg_title_mem[0..pg_title_len]);
+                                            corebuf.put_slice(html_buf, hw, b"</h1>\n<p>");
+                                            buf.buf_put_html_escaped(html_buf, hw, pg_exc_mem[0..pg_exc_len]);
+                                            corebuf.put_slice(html_buf, hw, b"</p>\n");
+                                            corebuf.put_slice(html_buf, hw, in_buf[0..b_html]);
+                                            if (hw.overflow) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            html_len = hw.pos;
+                                            toc_len = b_toc;
+                                            has_math = lens[6] != 0;
+                                            if (b_dt > 0) {
+                                                match io.write_all(dtf, dt_buf[0..b_dt]) {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
+                                                }
+                                            }
+                                            if (ok && b_search > 0) {
+                                                ok = stream_search_jsonl(
+                                                    sf,
+                                                    search_buf[0..b_search],
+                                                    first_search
+                                                );
+                                            }
+                                            if (ok) {
+                                                corebuf.Writer mw = { .pos = 0, .cap = in_buf.len, .overflow = false };
+                                                corebuf.put_slice(in_buf, mw, b"# ");
+                                                corebuf.put_slice(in_buf, mw, pg_title_mem[0..pg_title_len]);
+                                                corebuf.put_slice(in_buf, mw, b"\n\n");
+                                                corebuf.put_slice(in_buf, mw, pg_exc_mem[0..pg_exc_len]);
+                                                corebuf.put_slice(in_buf, mw, b"\n\n");
+                                                corebuf.put_slice(in_buf, mw, md_buf[0..b_md]);
+                                                if (mw.overflow) {
+                                                    ok = false;
+                                                } else {
+                                                    const usize md_full_len = mw.pos;
+                                                    if (
+                                                        !join_path3(
+                                                            path_buf,
+                                                            plen,
+                                                            out_agent,
+                                                            pg_slug_mem[0..pg_slug_len],
+                                                            b".md"
+                                                        ) || !write_file_checked(
+                                                            path_buf[0..plen],
+                                                            in_buf[0..md_full_len]
+                                                        )
+                                                    ) {
+                                                        ok = false;
+                                                    }
+                                                    if (
+                                                        ok && (
+                                                            !join_path3(
+                                                                path_buf,
+                                                                plen,
+                                                                out_site,
+                                                                pg_slug_mem[0..pg_slug_len],
+                                                                b".md"
+                                                            ) || !write_file_checked(
+                                                                path_buf[0..plen],
+                                                                in_buf[0..md_full_len]
+                                                            )
+                                                        )
+                                                    ) {
+                                                        ok = false;
+                                                    }
+                                                    if (ok) {
+                                                        ok = write_llms_page_sep(lff, pg_slug_mem[0..pg_slug_len]);
+                                                    }
+                                                    if (ok) {
+                                                        match io.write_all(lff, in_buf[0..md_full_len]) {
+                                                            .ok => {
+                                                            }
+                                                            .err(_) => {
+                                                                ok = false;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            if (!has_doc_ir) {
+                                                log_err_path(
+                                                    b"rhenium-doc: --doc-ir-dir required for api page `",
+                                                    pg_slug_mem[0..pg_slug_len],
+                                                    b"`\n"
+                                                );
+                                                ok = false;
+                                                break;
+                                            }
+                                            if (
+                                                !join_path2(
+                                                    path_buf,
+                                                    plen,
+                                                    doc_ir_dir,
+                                                    pg_spec_mem[0..pg_spec_len]
+                                                )
+                                            ) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            usize ir_len = 0;
+                                            if (!read_whole_file_bounded(path_buf[0..plen], in_buf, ir_len)) {
+                                                ok = false;
+                                                break;
+                                            }
+                                            u32[8] lens = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                                            const i64 items = site.rhn_doc_render_module_api(
+                                                in_buf[0..ir_len],
+                                                url_mem[0..url_len],
+                                                pg_title_mem[0..pg_title_len],
+                                                html_buf,
+                                                toc_buf,
+                                                md_buf,
+                                                search_buf,
+                                                lens
+                                            );
+                                            const usize a_html = usize(lens[1]);
+                                            const usize a_toc = usize(lens[2]);
+                                            const usize a_md = usize(lens[3]);
+                                            const usize a_search = usize(lens[4]);
+                                            if (
+                                                items < 0 || a_html > html_buf.len || a_toc > toc_buf.len || a_md > md_buf.len || a_search > search_buf.len
+                                            ) {
+                                                log_err_path(
+                                                    b"rhenium-doc: api render failed for `",
+                                                    pg_spec_mem[0..pg_spec_len],
+                                                    b"`\n"
+                                                );
+                                                ok = false;
+                                                break;
+                                            }
+                                            html_len = a_html;
+                                            toc_len = a_toc;
+                                            has_math = lens[5] != 0;
+                                            if (a_search > 0) {
+                                                ok = stream_search_jsonl(
+                                                    sf,
+                                                    search_buf[0..a_search],
+                                                    first_search
+                                                );
+                                            }
+                                            if (ok) {
+                                                if (
+                                                    !join_path3(
+                                                        path_buf,
+                                                        plen,
+                                                        out_agent,
+                                                        pg_slug_mem[0..pg_slug_len],
+                                                        b".md"
+                                                    ) || !write_file_checked(
+                                                        path_buf[0..plen],
+                                                        md_buf[0..a_md]
+                                                    )
+                                                ) {
+                                                    ok = false;
+                                                }
+                                                if (
+                                                    ok && (
+                                                        !join_path3(
+                                                            path_buf,
+                                                            plen,
+                                                            out_site,
+                                                            pg_slug_mem[0..pg_slug_len],
+                                                            b".md"
+                                                        ) || !write_file_checked(
+                                                            path_buf[0..plen],
+                                                            md_buf[0..a_md]
+                                                        )
+                                                    )
+                                                ) {
+                                                    ok = false;
+                                                }
+                                                if (ok) {
+                                                    ok = write_llms_page_sep(lff, pg_slug_mem[0..pg_slug_len]);
+                                                }
+                                                if (ok) {
+                                                    match io.write_all(lff, md_buf[0..a_md]) {
+                                                        .ok => {
+                                                        }
+                                                        .err(_) => {
+                                                            ok = false;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (ok) {
+                                            if (
+                                                !join_path3(
+                                                    path_buf,
+                                                    plen,
+                                                    out_site,
+                                                    pg_slug_mem[0..pg_slug_len],
+                                                    b".html"
+                                                )
+                                            ) {
+                                                ok = false;
+                                            } else {
+                                                ok = write_full_html_page(
+                                                    path_buf[0..plen],
+                                                    man_buf[0..man_len],
+                                                    pages,
+                                                    npages,
+                                                    i,
+                                                    html_buf[0..html_len],
+                                                    toc_buf[0..toc_len],
+                                                    has_math,
+                                                    shell_buf
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if (ok) {
+                                        match io.write_all(sf, b"\n]}\n") {
+                                            .ok => {
+                                            }
+                                            .err(_) => {
+                                                ok = false;
+                                            }
+                                        }
+                                    }
+                                    io.IoResult cl_dt = io.close(dtf);
+                                    io.IoResult cl_lff = io.close(lff);
+                                    io.IoResult cl_lf = io.close(lf);
+                                    io.IoResult cl_sf = io.close(sf);
+                                    if (!ok) {
+                                        return 1;
+                                    }
+                                    match cl_dt {
+                                        .ok => {
+                                        }
+                                        .err(_) => {
+                                            return 1;
+                                        }
+                                    }
+                                    match cl_lff {
+                                        .ok => {
+                                        }
+                                        .err(_) => {
+                                            return 1;
+                                        }
+                                    }
+                                    match cl_lf {
+                                        .ok => {
+                                        }
+                                        .err(_) => {
+                                            return 1;
+                                        }
+                                    }
+                                    match cl_sf {
+                                        .ok => {
+                                        }
+                                        .err(_) => {
+                                            return 1;
+                                        }
+                                    }
+                                    // Mirror llms.txt and llms-full.txt to out_agent/ safely:
+                                    // skip when out_site == out_agent, and buffer through RAM when
+                                    // size <= md_buf.len so even symlinked/relative alias dirs never
+                                    // truncate the source before reading!
+                                    if (!same_out_dir) {
+                                        if (!join_path2(path_buf, plen, out_agent, b"llms.txt")) {
+                                            return 1;
+                                        }
+                                        usize llms_sz = 0;
+                                        match io.read_file_into(llms_path[0..llms_plen], md_buf, llms_sz) {
+                                            .ok => {
+                                                if (
+                                                    !write_file_checked(
+                                                        path_buf[0..plen],
+                                                        md_buf[0..llms_sz]
+                                                    )
+                                                ) {
+                                                    return 1;
+                                                }
+                                            }
+                                            .err(e) => {
+                                                if (
+                                                    e != .buffer_too_small || !copy_file_stream(
+                                                        llms_path[0..llms_plen],
+                                                        path_buf[0..plen],
+                                                        copy_buf
+                                                    )
+                                                ) {
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                        if (!join_path2(path_buf, plen, out_agent, b"llms-full.txt")) {
+                                            return 1;
+                                        }
+                                        usize llms_full_sz = 0;
+                                        match io.read_file_into(
+                                            llms_full_path[0..llms_full_plen],
+                                            md_buf,
+                                            llms_full_sz
+                                        ) {
+                                            .ok => {
+                                                if (
+                                                    !write_file_checked(
+                                                        path_buf[0..plen],
+                                                        md_buf[0..llms_full_sz]
+                                                    )
+                                                ) {
+                                                    return 1;
+                                                }
+                                            }
+                                            .err(e) => {
+                                                if (
+                                                    e != .buffer_too_small || !copy_file_stream(
+                                                        llms_full_path[0..llms_full_plen],
+                                                        path_buf[0..plen],
+                                                        copy_buf
+                                                    )
+                                                ) {
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Print build summary to stdout
+                                    u8[256] msg_buf;
+                                    corebuf.Writer mw = { .pos = 0, .cap = msg_buf.len, .overflow = false };
+                                    corebuf.put_slice(msg_buf, mw, b"rhenium-doc: generated ");
+                                    fmt.put_u64_dec(msg_buf, mw, u64(npages));
+                                    corebuf.put_slice(msg_buf, mw, b" pages (");
+                                    fmt.put_u64_dec(msg_buf, mw, total_doctests);
+                                    corebuf.put_slice(msg_buf, mw, b" md doctests)\n");
+                                    if (!mw.overflow) {
+                                        _ = io.write_stdout_all(msg_buf[0..mw.pos]);
+                                    }
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+i32 run_cli() {
+    const usize argc = os.arg_count();
+    if (argc < 2) {
+        print_usage();
+        return 2;
+    }
+    u8[2048] arg_buf;
+    usize arg_len = 0;
+    if (argc == 4) {
+        if (!copy_cli_arg(1, arg_buf, arg_len)) {
+            print_usage();
+            return 2;
+        }
+        if (span.slice_eq(arg_buf[0..arg_len], b"--emit-builtins-inc")) {
+            u8[2048] def_path;
+            usize def_len = 0;
+            u8[2048] out_path;
+            usize out_len = 0;
+            if (!copy_cli_arg(2, def_path, def_len) || !copy_cli_arg(3, out_path, out_len)) {
+                log_err(b"rhenium-doc: path argument too long\n");
+                return 2;
+            }
+            return run_emit_builtins_inc(def_path[0..def_len], out_path[0..out_len]);
+        }
+    }
+    bool has_build_site = false;
+    u8[2048] docs_dir;
+    usize docs_dir_len = 0;
+    bool has_docs_dir = false;
+    u8[2048] builtins_def;
+    usize builtins_def_len = 0;
+    bool has_builtins = false;
+    u8[2048] theme_dir;
+    usize theme_dir_len = 0;
+    bool has_theme = false;
+    u8[2048] out_site;
+    usize out_site_len = 0;
+    bool has_out_site = false;
+    u8[2048] out_agent;
+    usize out_agent_len = 0;
+    bool has_out_agent = false;
+    u8[2048] out_doctests;
+    usize out_doctests_len = 0;
+    bool has_out_doctests = false;
+    u8[2048] doc_ir_dir;
+    usize doc_ir_dir_len = 0;
+    bool has_doc_ir = false;
+    usize i = 1;
+    while (i < argc)
+    invariant i <= argc
+    invariant docs_dir_len <= docs_dir.len
+    invariant builtins_def_len <= builtins_def.len
+    invariant theme_dir_len <= theme_dir.len
+    invariant out_site_len <= out_site.len
+    invariant out_agent_len <= out_agent.len
+    invariant out_doctests_len <= out_doctests.len
+    invariant doc_ir_dir_len <= doc_ir_dir.len
+    decreases argc - i {
+        if (!copy_cli_arg(i, arg_buf, arg_len)) {
+            log_err(b"rhenium-doc: argument too long\n");
+            return 2;
+        }
+        const u8[] flag = arg_buf[0..arg_len];
+        const usize next_i = i + 1;
+        if (span.slice_eq(flag, b"--build-site")) {
+            has_build_site = true;
+            i = next_i;
+        } else if (span.slice_eq(flag, b"--docs-dir") && next_i < argc) {
+            if (!copy_cli_arg(next_i, docs_dir, docs_dir_len) || docs_dir_len == 0) {
+                return 2;
+            }
+            has_docs_dir = true;
+            i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--builtins") && next_i < argc) {
+            if (!copy_cli_arg(next_i, builtins_def, builtins_def_len) || builtins_def_len == 0) {
+                return 2;
+            }
+            has_builtins = true;
+            i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--theme") && next_i < argc) {
+            if (!copy_cli_arg(next_i, theme_dir, theme_dir_len) || theme_dir_len == 0) {
+                return 2;
+            }
+            has_theme = true;
+            i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--out-site") && next_i < argc) {
+            if (!copy_cli_arg(next_i, out_site, out_site_len) || out_site_len == 0) {
+                return 2;
+            }
+            has_out_site = true;
+            i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--out-agent") && next_i < argc) {
+            if (!copy_cli_arg(next_i, out_agent, out_agent_len) || out_agent_len == 0) {
+                return 2;
+            }
+            has_out_agent = true;
+            i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--out-doctests") && next_i < argc) {
+            if (!copy_cli_arg(next_i, out_doctests, out_doctests_len) || out_doctests_len == 0) {
+                return 2;
+            }
+            has_out_doctests = true;
+            i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--doc-ir-dir") && next_i < argc) {
+            if (!copy_cli_arg(next_i, doc_ir_dir, doc_ir_dir_len) || doc_ir_dir_len == 0) {
+                return 2;
+            }
+            has_doc_ir = true;
+            i = next_i + 1;
+        } else {
+            print_usage();
+            return 2;
+        }
+    }
+    if (
+        !has_build_site || !has_docs_dir || !has_builtins || !has_theme || !has_out_site || !has_out_agent || !has_out_doctests
+    ) {
+        log_err(b"rhenium-doc: missing required --build-site arguments\n");
+        return 2;
+    }
+    return run_build_site(
+        docs_dir[0..docs_dir_len],
+        builtins_def[0..builtins_def_len],
+        theme_dir[0..theme_dir_len],
+        out_site[0..out_site_len],
+        out_agent[0..out_agent_len],
+        out_doctests[0..out_doctests_len],
+        doc_ir_dir[0..doc_ir_dir_len],
+        has_doc_ir
+    );
+}
+
+/// Hosted program entrypoint: registers OS CLI arguments once and runs `rhenium-doc`.
+export c i32 main(i32 argc, c_char** argv) {
+    unsafe {
+        os.init_args(argc, argv);
+    }
+    return run_cli();
+}

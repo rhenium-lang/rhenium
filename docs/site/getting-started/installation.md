@@ -45,7 +45,7 @@ make test
 
 ## Building `rhenium-doc`
 
-`rhenium-doc` itself is written in six verified Rhenium modules (`tools/rhenium-doc/src/*.rhn`) paired with a portable C11 I/O shell (`main.c`). Use the bundled build script to compile it natively or cross-compile for AArch64:
+`rhenium-doc` itself is written in seven verified Rhenium modules (`tools/rhenium-doc/src/*.rhn`) built on `std.core.*`, `std.io`, `std.os`, and the opt-in C11 POSIX/Win32 OS runtime shim (`runtime/rhenium_os.c`), with zero custom C glue. Use `make` or the bundled standalone build script:
 
 ```bash
 # Native x86-64 build (with -O2, --no-abort-alloc, and --verify-translation)

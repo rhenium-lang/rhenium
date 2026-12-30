@@ -1,0 +1,358 @@
+//! Bounded, atomic, sticky-failure byte writers and checked little/big-endian readers.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module std.core.buf;
+import std.core.span;
+/// Bounded output cursor over a caller-owned `u8[]` buffer.
+///
+/// All `put_*` operations are atomic and sticky: if `overflow` is already set
+/// or fewer than the required bytes remain, `overflow` becomes `true` and
+/// neither `pos` nor `dst` is modified.
+pub struct Writer {
+    usize pos;
+    usize cap;
+    bool overflow;
+    invariant pos <= cap;
+}
+
+/// Bounded input cursor over a caller-owned `const u8[]` buffer.
+pub struct Reader {
+    usize pos;
+    usize len;
+    invariant pos <= len;
+}
+
+/// Initializes `w` as an empty `Writer` for a buffer of capacity `cap`.
+pub void writer_init(usize cap, out Writer w)
+ensures w.pos == 0
+ensures w.cap == cap
+modifies w
+{
+    w = { .pos = 0, .cap = cap, .overflow = false };
+}
+
+/// Returns the number of unwritten bytes remaining in `w`.
+pub usize writer_remaining(Writer w)
+ensures result == w.cap - w.pos
+{
+    return w.cap - w.pos;
+}
+
+/// Returns the number of bytes written so far into `w`.
+pub usize writer_written(Writer w)
+ensures result == w.pos
+{
+    return w.pos;
+}
+
+/// Atomically appends a single byte `b` to `dst` at `w`.
+pub void put_u8(u8[] dst, out Writer w, u8 b)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 1
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.pos >= w.cap) {
+        w.overflow = true;
+        return;
+    }
+    dst[w.pos] = b;
+    w.pos += 1;
+}
+
+/// Atomically appends all bytes of `src` to disjoint buffer `dst` at `w`.
+/// If insufficient space remains, sets `w.overflow = true` without modifying `dst` or `w.pos`.
+pub void put_slice(noalias u8[] dst, out Writer w, noalias const u8[] src)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= src.len
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (src.len > w.cap - w.pos) {
+        w.overflow = true;
+        return;
+    }
+    const usize p = w.pos;
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    decreases src.len - i {
+        dst[p + i] = src[i];
+    }
+    w.pos = p + src.len;
+}
+
+/// Atomically appends a 16-bit unsigned integer in little-endian byte order.
+pub void put_u16_le(u8[] dst, out Writer w, u16 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 2
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.cap - w.pos < 2) {
+        w.overflow = true;
+        return;
+    }
+    store_le16(dst, w.pos, val);
+    w.pos += 2;
+}
+
+/// Atomically appends a 16-bit unsigned integer in big-endian byte order.
+pub void put_u16_be(u8[] dst, out Writer w, u16 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 2
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.cap - w.pos < 2) {
+        w.overflow = true;
+        return;
+    }
+    store_be16(dst, w.pos, val);
+    w.pos += 2;
+}
+
+/// Atomically appends a 32-bit unsigned integer in little-endian byte order.
+pub void put_u32_le(u8[] dst, out Writer w, u32 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 4
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.cap - w.pos < 4) {
+        w.overflow = true;
+        return;
+    }
+    store_le32(dst, w.pos, val);
+    w.pos += 4;
+}
+
+/// Atomically appends a 32-bit unsigned integer in big-endian byte order.
+pub void put_u32_be(u8[] dst, out Writer w, u32 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 4
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.cap - w.pos < 4) {
+        w.overflow = true;
+        return;
+    }
+    store_be32(dst, w.pos, val);
+    w.pos += 4;
+}
+
+/// Atomically appends a 64-bit unsigned integer in little-endian byte order.
+pub void put_u64_le(u8[] dst, out Writer w, u64 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 8
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.cap - w.pos < 8) {
+        w.overflow = true;
+        return;
+    }
+    store_le64(dst, w.pos, val);
+    w.pos += 8;
+}
+
+/// Atomically appends a 64-bit unsigned integer in big-endian byte order.
+pub void put_u64_be(u8[] dst, out Writer w, u64 val)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures w.pos >= old(w.pos)
+ensures w.pos - old(w.pos) <= 8
+modifies dst, w
+{
+    if (w.overflow) {
+        return;
+    }
+    if (w.cap - w.pos < 8) {
+        w.overflow = true;
+        return;
+    }
+    store_be64(dst, w.pos, val);
+    w.pos += 8;
+}
+
+/// Initializes `r` positioned at offset `0` over an input buffer of length `len`.
+pub void reader_init(usize len, out Reader r)
+ensures r.pos == 0
+ensures r.len == len
+modifies r
+{
+    r = { .pos = 0, .len = len };
+}
+
+/// Returns the number of unread bytes remaining in `r`.
+pub usize reader_remaining(Reader r)
+ensures result == r.len - r.pos
+{
+    return r.len - r.pos;
+}
+
+/// Reads one byte from `src` at `r`. Returns `false` (leaving `r.pos` unchanged and setting `val = 0`) if EOF.
+pub must_use bool take_u8(const u8[] src, out Reader r, out u8 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 1 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 1) {
+        val = 0;
+        return false;
+    }
+    val = src[r.pos];
+    r.pos += 1;
+    return true;
+}
+
+/// Reads a little-endian `u16` from `src` at `r`.
+pub must_use bool take_u16_le(const u8[] src, out Reader r, out u16 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 2 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 2) {
+        val = 0;
+        return false;
+    }
+    val = load_le16(src, r.pos);
+    r.pos += 2;
+    return true;
+}
+
+/// Reads a big-endian `u16` from `src` at `r`.
+pub must_use bool take_u16_be(const u8[] src, out Reader r, out u16 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 2 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 2) {
+        val = 0;
+        return false;
+    }
+    val = load_be16(src, r.pos);
+    r.pos += 2;
+    return true;
+}
+
+/// Reads a little-endian `u32` from `src` at `r`.
+pub must_use bool take_u32_le(const u8[] src, out Reader r, out u32 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 4 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 4) {
+        val = 0;
+        return false;
+    }
+    val = load_le32(src, r.pos);
+    r.pos += 4;
+    return true;
+}
+
+/// Reads a big-endian `u32` from `src` at `r`.
+pub must_use bool take_u32_be(const u8[] src, out Reader r, out u32 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 4 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 4) {
+        val = 0;
+        return false;
+    }
+    val = load_be32(src, r.pos);
+    r.pos += 4;
+    return true;
+}
+
+/// Reads a little-endian `u64` from `src` at `r`.
+pub must_use bool take_u64_le(const u8[] src, out Reader r, out u64 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 8 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 8) {
+        val = 0;
+        return false;
+    }
+    val = load_le64(src, r.pos);
+    r.pos += 8;
+    return true;
+}
+
+/// Reads a big-endian `u64` from `src` at `r`.
+pub must_use bool take_u64_be(const u8[] src, out Reader r, out u64 val)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures r.pos - old(r.pos) == (result ? 8 : 0)
+modifies r, val
+{
+    if (r.len - r.pos < 8) {
+        val = 0;
+        return false;
+    }
+    val = load_be64(src, r.pos);
+    r.pos += 8;
+    return true;
+}
+
+/// Advances `r` by `count` bytes and returns the corresponding verified `Span` within `src`.
+/// On insufficient remaining bytes, leaves `r.pos` unchanged, writes `[0, 0)`, and returns `false`.
+pub must_use bool take_slice(const u8[] src, out Reader r, usize count, out span.Span out_span)
+requires r.len == src.len
+ensures r.len == src.len
+ensures r.pos >= old(r.pos)
+ensures out_span.end <= src.len
+modifies r, out_span
+{
+    if (count > r.len - r.pos) {
+        out_span = { .start = 0, .end = 0 };
+        return false;
+    }
+    const usize start = r.pos;
+    const usize end = start + count;
+    r.pos = end;
+    out_span = { .start = start, .end = end };
+    return true;
+}

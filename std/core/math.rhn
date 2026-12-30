@@ -1,0 +1,351 @@
+//! Pure integer bounds, alignment, checked arithmetic, and saturating arithmetic helpers.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module std.core.math;
+/// Returns the smaller of `a` and `b`.
+pub u32 min_u32(u32 a, u32 b)
+ensures result <= a
+ensures result <= b
+{
+    return a < b ? a : b;
+}
+
+/// Returns the larger of `a` and `b`.
+pub u32 max_u32(u32 a, u32 b)
+ensures result >= a
+ensures result >= b
+{
+    return a > b ? a : b;
+}
+
+/// Clamps `v` into the closed interval `[lo, hi]`.
+pub u32 clamp_u32(u32 v, u32 lo, u32 hi)
+requires lo <= hi
+ensures result >= lo
+ensures result <= hi
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+/// Returns the smaller of `a` and `b`.
+pub u64 min_u64(u64 a, u64 b)
+ensures result <= a
+ensures result <= b
+{
+    return a < b ? a : b;
+}
+
+/// Returns the larger of `a` and `b`.
+pub u64 max_u64(u64 a, u64 b)
+ensures result >= a
+ensures result >= b
+{
+    return a > b ? a : b;
+}
+
+/// Clamps `v` into the closed interval `[lo, hi]`.
+pub u64 clamp_u64(u64 v, u64 lo, u64 hi)
+requires lo <= hi
+ensures result >= lo
+ensures result <= hi
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+/// Returns the smaller of `a` and `b`.
+pub usize min_usize(usize a, usize b)
+ensures result <= a
+ensures result <= b
+{
+    return a < b ? a : b;
+}
+
+/// Returns the larger of `a` and `b`.
+pub usize max_usize(usize a, usize b)
+ensures result >= a
+ensures result >= b
+{
+    return a > b ? a : b;
+}
+
+/// Clamps `v` into the closed interval `[lo, hi]`.
+pub usize clamp_usize(usize v, usize lo, usize hi)
+requires lo <= hi
+ensures result >= lo
+ensures result <= hi
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+/// Returns the smaller of `a` and `b`.
+pub i32 min_i32(i32 a, i32 b)
+ensures result <= a
+ensures result <= b
+{
+    return a < b ? a : b;
+}
+
+/// Returns the larger of `a` and `b`.
+pub i32 max_i32(i32 a, i32 b)
+ensures result >= a
+ensures result >= b
+{
+    return a > b ? a : b;
+}
+
+/// Clamps `v` into the closed interval `[lo, hi]`.
+pub i32 clamp_i32(i32 v, i32 lo, i32 hi)
+requires lo <= hi
+ensures result >= lo
+ensures result <= hi
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+/// Returns the smaller of `a` and `b`.
+pub i64 min_i64(i64 a, i64 b)
+ensures result <= a
+ensures result <= b
+{
+    return a < b ? a : b;
+}
+
+/// Returns the larger of `a` and `b`.
+pub i64 max_i64(i64 a, i64 b)
+ensures result >= a
+ensures result >= b
+{
+    return a > b ? a : b;
+}
+
+/// Clamps `v` into the closed interval `[lo, hi]`.
+pub i64 clamp_i64(i64 v, i64 lo, i64 hi)
+requires lo <= hi
+ensures result >= lo
+ensures result <= hi
+{
+    if (v < lo) {
+        return lo;
+    }
+    if (v > hi) {
+        return hi;
+    }
+    return v;
+}
+
+/// Rounds `val` up to the next multiple of power-of-two `align`.
+/// Returns `false` (and writes `0`) if `align` is zero, not a power of two, or if rounding overflows `usize`.
+pub must_use bool align_up_usize(usize val, usize align, out usize out_val)
+modifies out_val
+{
+    out_val = 0;
+    if (align == 0) {
+        return false;
+    }
+    const usize mask = align - 1;
+    if ((align & mask) != 0) {
+        return false;
+    }
+    if (val > usize.max - mask) {
+        return false;
+    }
+    out_val = (val + mask) & ~mask;
+    return true;
+}
+
+/// Checked unsigned 64-bit addition. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_add_u64(u64 a, u64 b, out u64 out_val)
+modifies out_val
+{
+    if (a > u64.max - b) {
+        out_val = 0;
+        return false;
+    }
+    out_val = a + b;
+    return true;
+}
+
+/// Checked unsigned 64-bit subtraction. Writes `0` and returns `false` on underflow.
+pub must_use bool checked_sub_u64(u64 a, u64 b, out u64 out_val)
+modifies out_val
+{
+    if (a < b) {
+        out_val = 0;
+        return false;
+    }
+    out_val = a - b;
+    return true;
+}
+
+/// Checked unsigned 64-bit multiplication. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_mul_u64(u64 a, u64 b, out u64 out_val)
+modifies out_val
+{
+    u64 hi = 0;
+    const u64 lo = mul_wide_u64(a, b, hi);
+    if (hi != 0) {
+        out_val = 0;
+        return false;
+    }
+    out_val = lo;
+    return true;
+}
+
+/// Checked `usize` addition. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_add_usize(usize a, usize b, out usize out_val)
+modifies out_val
+{
+    if (a > usize.max - b) {
+        out_val = 0;
+        return false;
+    }
+    out_val = a + b;
+    return true;
+}
+
+/// Checked `usize` subtraction. Writes `0` and returns `false` on underflow.
+pub must_use bool checked_sub_usize(usize a, usize b, out usize out_val)
+modifies out_val
+{
+    if (a < b) {
+        out_val = 0;
+        return false;
+    }
+    out_val = a - b;
+    return true;
+}
+
+/// Checked `usize` multiplication. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_mul_usize(usize a, usize b, out usize out_val)
+modifies out_val
+{
+    u64 hi = 0;
+    const u64 lo = mul_wide_u64(u64(a), u64(b), hi);
+    if (hi != 0) {
+        out_val = 0;
+        return false;
+    }
+    out_val = usize(lo);
+    return true;
+}
+
+/// Checked signed 64-bit addition. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_add_i64(i64 a, i64 b, out i64 out_val)
+modifies out_val
+{
+    if (b > 0) {
+        if (a > i64.max - b) {
+            out_val = 0;
+            return false;
+        }
+        out_val = a + b;
+        return true;
+    }
+    if (b < 0) {
+        if (a < i64.min - b) {
+            out_val = 0;
+            return false;
+        }
+        out_val = a + b;
+        return true;
+    }
+    out_val = a;
+    return true;
+}
+
+/// Checked signed 64-bit subtraction. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_sub_i64(i64 a, i64 b, out i64 out_val)
+modifies out_val
+{
+    if (b > 0) {
+        if (a < i64.min + b) {
+            out_val = 0;
+            return false;
+        }
+        out_val = a - b;
+        return true;
+    }
+    if (b < 0) {
+        if (a > i64.max + b) {
+            out_val = 0;
+            return false;
+        }
+        out_val = a - b;
+        return true;
+    }
+    out_val = a;
+    return true;
+}
+
+/// Checked signed 64-bit multiplication. Writes `0` and returns `false` on overflow.
+pub must_use bool checked_mul_i64(i64 a, i64 b, out i64 out_val)
+modifies out_val
+{
+    i64 hi = 0;
+    const u64 low_bits = mul_wide_i64(a, b, hi);
+    i64 lo = 0;
+    wrapping {
+        lo = i64(low_bits);
+    }
+    if ((lo >= 0 && hi == 0) || (lo < 0 && hi == -1)) {
+        out_val = lo;
+        return true;
+    }
+    out_val = 0;
+    return false;
+}
+
+/// Saturating unsigned 64-bit addition (clamps at `u64.max`).
+pub u64 saturating_add_u64(u64 a, u64 b) {
+    if (a > u64.max - b) {
+        return u64.max;
+    }
+    return a + b;
+}
+
+/// Saturating unsigned 64-bit subtraction (clamps at `0`).
+pub u64 saturating_sub_u64(u64 a, u64 b) {
+    if (a < b) {
+        return 0;
+    }
+    return a - b;
+}
+
+/// Saturating `usize` addition (clamps at `usize.max`).
+pub usize saturating_add_usize(usize a, usize b) {
+    if (a > usize.max - b) {
+        return usize.max;
+    }
+    return a + b;
+}
+
+/// Saturating `usize` subtraction (clamps at `0`).
+pub usize saturating_sub_usize(usize a, usize b) {
+    if (a < b) {
+        return 0;
+    }
+    return a - b;
+}

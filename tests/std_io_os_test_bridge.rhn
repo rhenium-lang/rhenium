@@ -1,0 +1,136 @@
+//! Verified C-ABI test bridge exercising `std.io` and `std.os` across `.rhi` interfaces,
+//! including linear `consume struct File` + `defer { _ = io.close(f); }`.
+module tests.std_io_os_bridge;
+import std.io;
+import std.os;
+export c u8 t_io_write_file(const u8[] path, const u8[] src) {
+    match io.write_file(path, src) {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_io_read_file_into(const u8[] path, u8[] dst, out usize out_n) {
+    out_n = 0;
+    match io.read_file_into(path, dst, out_n) {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_io_open_size_read_defer(const u8[] path, u8[] dst, out u64 out_size, out usize out_n) {
+    out_size = 0;
+    out_n = 0;
+    match io.open_read(path) {
+        .err(e) => {
+            return u8(e);
+        }
+        .ok(f) => {
+            defer {
+                _ = io.close(f);
+            }
+            match io.file_size(f, out_size) {
+                .err(e) => {
+                    return u8(e);
+                }
+                .ok => {
+                }
+            }
+            match io.read_all(f, dst, out_n) {
+                .err(e) => {
+                    return u8(e);
+                }
+                .ok => {
+                    return 0;
+                }
+            }
+        }
+    }
+}
+
+export c u8 t_io_mkdir_all(const u8[] path) {
+    match io.mkdir_all(path) {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_io_write_stdout_empty() {
+    match io.write_stdout_all(b"") {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_io_write_stderr_empty() {
+    match io.write_stderr_all(b"") {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c void t_os_init_args(i32 argc, c_char** argv) {
+    unsafe {
+        os.init_args(argc, argv);
+    }
+}
+
+export c usize t_os_arg_count() {
+    return os.arg_count();
+}
+
+export c u8 t_os_arg_copy(usize idx, u8[] dst, out usize out_n) {
+    out_n = 0;
+    match os.arg_copy(idx, dst, out_n) {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_os_env_copy(const u8[] name, u8[] dst, out usize out_n) {
+    out_n = 0;
+    match os.env_copy(name, dst, out_n) {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}
+
+export c u8 t_os_monotonic_ns(out u64 out_ns) {
+    out_ns = 0;
+    match os.monotonic_ns(out_ns) {
+        .ok => {
+            return 0;
+        }
+        .err(e) => {
+            return u8(e);
+        }
+    }
+}

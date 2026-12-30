@@ -75,6 +75,7 @@
 	X(clang_disposeTokens)                                                                         \
 	X(clang_getCString)                                                                            \
 	X(clang_disposeString)                                                                         \
+	X(clang_getClangVersion)                                                                       \
 	X(clang_getNumDiagnostics)                                                                     \
 	X(clang_getDiagnostic)                                                                         \
 	X(clang_disposeDiagnostic)                                                                     \
@@ -115,6 +116,9 @@ namespace Rhenium
 				return m_library != nullptr;
 			}
 
+			unsigned           MajorVersion() const noexcept { return m_major_version; }
+			const std::string& LoadedLibDir() const noexcept { return m_loaded_lib_dir; }
+
 #define RHENIUM_DECLARE_CLANG_FN(name) decltype(&::name) name = nullptr;
 			RHENIUM_LIBCLANG_C_API_FUNCTIONS(RHENIUM_DECLARE_CLANG_FN)
 #undef RHENIUM_DECLARE_CLANG_FN
@@ -130,13 +134,37 @@ namespace Rhenium
 				}
 				else
 				{
+#if defined(__APPLE__)
+					candidates.emplace_back("libclang.dylib");
+					candidates.emplace_back("/opt/homebrew/opt/llvm/lib/libclang.dylib");
+					candidates.emplace_back("/usr/local/opt/llvm/lib/libclang.dylib");
+					candidates.emplace_back("/Library/Developer/CommandLineTools/usr/lib/libclang.dylib");
+					candidates.emplace_back("/opt/homebrew/opt/llvm@22/lib/libclang.dylib");
+					candidates.emplace_back("/opt/homebrew/opt/llvm@21/lib/libclang.dylib");
+					candidates.emplace_back("/opt/homebrew/opt/llvm@20/lib/libclang.dylib");
+					candidates.emplace_back("/opt/homebrew/opt/llvm@19/lib/libclang.dylib");
+#else
 #if defined(RHENIUM_SYSTEM_LIB_DIR)
 					candidates.emplace_back(std::string(RHENIUM_SYSTEM_LIB_DIR) + "/libclang.so");
 #endif
-					candidates.emplace_back("libclang.so");
+					candidates.emplace_back("libclang-22.so");
+					candidates.emplace_back("libclang-22.so.1");
 					candidates.emplace_back("libclang.so.22.1");
 					candidates.emplace_back("libclang.so.22");
+					candidates.emplace_back("libclang-21.so");
+					candidates.emplace_back("libclang-21.so.1");
+					candidates.emplace_back("libclang.so.21.1");
 					candidates.emplace_back("libclang.so.21");
+					candidates.emplace_back("libclang-20.so");
+					candidates.emplace_back("libclang-20.so.1");
+					candidates.emplace_back("libclang.so.20.1");
+					candidates.emplace_back("libclang.so.20");
+					candidates.emplace_back("libclang-19.so");
+					candidates.emplace_back("libclang-19.so.1");
+					candidates.emplace_back("libclang.so.19.1");
+					candidates.emplace_back("libclang.so.19");
+					candidates.emplace_back("libclang.so");
+#endif
 				}
 				std::ostringstream failures;
 				for (const std::string& candidate: candidates)
@@ -158,6 +186,43 @@ namespace Rhenium
 					if (complete)
 					{
 						m_library = lib;
+						const CXString ver_cx = clang_getClangVersion();
+						const char*    ver_s  = clang_getCString(ver_cx);
+						if (ver_s != nullptr)
+						{
+							const std::string_view sv(ver_s);
+							const std::size_t      pos = sv.find("version ");
+							if (pos != std::string_view::npos)
+							{
+								std::size_t idx = pos + 8;
+								while (idx < sv.size() && sv[idx] == ' ')
+									++idx;
+								unsigned major = 0;
+								bool     any   = false;
+								while (idx < sv.size() && sv[idx] >= '0' && sv[idx] <= '9')
+								{
+									major = major * 10u + static_cast<unsigned>(sv[idx] - '0');
+									any   = true;
+									++idx;
+								}
+								if (any)
+									m_major_version = major;
+							}
+						}
+						clang_disposeString(ver_cx);
+
+						Dl_info dl_info{};
+						if (dladdr(reinterpret_cast<const void*>(clang_createIndex), &dl_info) != 0
+						    && dl_info.dli_fname != nullptr && dl_info.dli_fname[0] != '\0')
+						{
+							std::error_code ec;
+							const std::filesystem::path p =
+								std::filesystem::weakly_canonical(dl_info.dli_fname, ec);
+							const std::filesystem::path dir =
+								ec ? std::filesystem::path(dl_info.dli_fname).parent_path()
+								   : p.parent_path();
+							m_loaded_lib_dir = dir.string();
+						}
 						return;
 					}
 					failures << candidate << ": " << sym_err << '\n';
@@ -166,7 +231,9 @@ namespace Rhenium
 				m_error = "unable to load libclang\n" + failures.str();
 			}
 
-			void*          m_library = nullptr;
+			void*          m_library       = nullptr;
+			unsigned       m_major_version = 0;
+			std::string    m_loaded_lib_dir;
 			std::once_flag m_once;
 			std::string    m_error;
 		};
@@ -187,7 +254,15 @@ namespace Rhenium
 
 		std::string DefaultTargetTriple()
 		{
-#if defined(__aarch64__)
+#if defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+			return "arm64-apple-darwin";
+#elif defined(__x86_64__)
+			return "x86_64-apple-darwin";
+#else
+			return "unknown-apple-darwin";
+#endif
+#elif defined(__aarch64__)
 			return "aarch64-unknown-linux-gnu";
 #elif defined(__x86_64__)
 			return "x86_64-unknown-linux-gnu";
@@ -196,15 +271,72 @@ namespace Rhenium
 #endif
 		}
 
-		std::string FindClangBuiltinIncludeDir()
+		std::string FindClangBuiltinIncludeDir(
+			unsigned           libclang_major,
+			const std::string& loaded_lib_dir
+		)
 		{
 			namespace fs = std::filesystem;
 			std::vector<std::string> roots;
+			auto add_root = [&](const fs::path& p)
+			{
+				const std::string s = p.string();
+				if (!s.empty() && std::find(roots.begin(), roots.end(), s) == roots.end())
+					roots.push_back(s);
+			};
+
+			if (!loaded_lib_dir.empty())
+			{
+				const fs::path lib_dir(loaded_lib_dir);
+				add_root(lib_dir / "clang");
+				if (lib_dir.has_parent_path())
+					add_root(lib_dir.parent_path() / "lib" / "clang");
+			}
+			add_root("/usr/lib/clang");
+			add_root("/usr/lib64/clang");
 #if defined(RHENIUM_SYSTEM_LIB_DIR)
-			roots.emplace_back(std::string(RHENIUM_SYSTEM_LIB_DIR) + "/clang");
+			add_root(fs::path(RHENIUM_SYSTEM_LIB_DIR) / "clang");
 #endif
-			roots.emplace_back("/usr/lib/clang");
-			roots.emplace_back("/usr/lib64/clang");
+#if defined(__APPLE__)
+			add_root("/opt/homebrew/opt/llvm/lib/clang");
+			add_root("/usr/local/opt/llvm/lib/clang");
+			add_root("/Library/Developer/CommandLineTools/usr/lib/clang");
+#endif
+
+			// Pass 1: prefer builtin headers whose major version matches the loaded `libclang`.
+			if (libclang_major > 0)
+			{
+				const std::string exact  = std::to_string(libclang_major);
+				const std::string prefix = exact + ".";
+				for (const std::string& root: roots)
+				{
+					std::error_code ec;
+					if (!fs::is_directory(root, ec))
+						continue;
+					std::vector<std::string> matched;
+					for (const auto& entry: fs::directory_iterator(root, ec))
+					{
+						if (!entry.is_directory(ec))
+							continue;
+						const std::string name = entry.path().filename().string();
+						if (name != exact && name.rfind(prefix, 0) != 0)
+							continue;
+						const fs::path inc = entry.path() / "include";
+						if (fs::is_directory(inc, ec))
+							matched.push_back(inc.string());
+					}
+					if (!matched.empty())
+					{
+						std::sort(matched.begin(), matched.end());
+						return matched.back();
+					}
+				}
+			}
+
+			// Pass 2: only fall back to the newest available Clang builtin directory when
+			// `libclang` did not report a major version. Never inject mismatched major headers.
+			if (libclang_major > 0)
+				return {};
 			for (const std::string& root: roots)
 			{
 				std::error_code ec;
@@ -1144,7 +1276,11 @@ namespace Rhenium
 		};
 		if (!options.sysroot.empty())
 			clang_args.push_back("--sysroot=" + options.sysroot);
-		if (const std::string builtin_inc = FindClangBuiltinIncludeDir(); !builtin_inc.empty())
+		if (const std::string builtin_inc = FindClangBuiltinIncludeDir(
+				LibClang().MajorVersion(),
+				LibClang().LoadedLibDir()
+			);
+		    !builtin_inc.empty())
 		{
 			clang_args.push_back("-isystem");
 			clang_args.push_back(builtin_inc);

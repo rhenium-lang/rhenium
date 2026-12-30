@@ -4419,9 +4419,30 @@ namespace Rhenium
 
 	void TypeChecker::ConsumeLinearExpr(const Expr& expression)
 	{
-		if (expression.kind != Expr::Kind::Name)
+		if (m_contract_depth > 0 || m_assert_depth > 0 || m_in_lemma
+		    || (m_current_function && m_current_function->is_spec))
+		{
+			AddError(
+				expression.span,
+				"cannot consume linear value in proof-only context",
+				"assertions, contracts, and lemmas are erased before code generation"
+			);
 			return;
-		const ExpressionInfo* info = m_model.Get(&expression);
+		}
+		const Expr* target = &expression;
+		if (target->kind == Expr::Kind::Index
+		    || (target->kind == Expr::Kind::Unary && target->text == "*"))
+		{
+			AddError(
+				target->span,
+				"cannot consume linear value from indexed or dereferenced storage",
+				"move linear handles directly from a local variable or `consume` parameter"
+			);
+			return;
+		}
+		if (target->kind != Expr::Kind::Name)
+			return;
+		const ExpressionInfo* info = m_model.Get(target);
 		if (!info || !info->symbol)
 			return;
 		const auto it = m_linear_states.find(info->symbol);
@@ -4433,7 +4454,7 @@ namespace Rhenium
 		if (binding.state == LinearState::Borrowed)
 		{
 			AddError(
-				expression.span,
+				target->span,
 				"cannot consume borrowed linear parameter `" + binding.name + "`",
 				"mark the parameter `consume` to transfer ownership into this function"
 			);
@@ -4442,7 +4463,7 @@ namespace Rhenium
 		if (binding.state == LinearState::Deferred)
 		{
 			AddError(
-				expression.span,
+				target->span,
 				"linear variable `" + binding.name
 					+ "` is already scheduled for consumption by `defer`",
 				"remove either the manual consumption or the `defer` statement"
@@ -6207,13 +6228,26 @@ namespace Rhenium
 									);
 								RecordOriginFlow(dst_root, statement.expression.get());
 							}
-						if (replacing_name && target.symbol && TypeContainsConsume(target.type))
+						if (TypeContainsConsume(target.type))
 						{
-							ConsumeLinearExpr(*statement.expression);
-							const auto lin_it = m_linear_states.find(target.symbol);
-							if (lin_it != m_linear_states.end()
-							    && lin_it->second.state != LinearState::Borrowed)
-								lin_it->second.state = LinearState::Live;
+							if (replacing_name && target.symbol)
+							{
+								ConsumeLinearExpr(*statement.expression);
+								const auto lin_it = m_linear_states.find(target.symbol);
+								if (lin_it != m_linear_states.end()
+								    && lin_it->second.state != LinearState::Borrowed)
+									lin_it->second.state = LinearState::Live;
+							}
+							else
+							{
+								AddError(
+									statement.condition->span,
+									"cannot assign linear `consume` value through indexed or "
+									"dereferenced storage",
+									"store linear handles in local variables rather than "
+									"overwriting slice or pointer elements"
+								);
+							}
 						}
 					}
 					if ((statement.operation == "/=" || statement.operation == "%=")
@@ -7453,8 +7487,9 @@ namespace Rhenium
 					break;
 				}
 			case Expr::Kind::Bool:
-				result.type     = Type::Bool();
-				result.interval = Interval::Exact(expression.bool_value ? 1 : 0);
+				result.type          = Type::Bool();
+				result.interval      = Interval::Exact(expression.bool_value ? 1 : 0);
+				result.comptime_bool = expression.bool_value;
 				break;
 			case Expr::Kind::Null:
 				result.type = (expected && expected->kind == Type::Kind::Pointer) ? *expected
@@ -7970,6 +8005,7 @@ namespace Rhenium
 					const Type* branch_expected =
 						expected && expected->IsConcreteInteger() ? nullptr : expected;
 					const auto               saved_features = m_active_target_features;
+					const auto               before_linear  = m_linear_states;
 					std::vector<std::string> then_features;
 					std::vector<std::string> else_features;
 					ExtractGuaranteedCpuFeatures(expression.first.get(), true, then_features);
@@ -7982,7 +8018,9 @@ namespace Rhenium
 					}
 					ExpressionInfo then_value =
 						CheckExpression(*expression.second, branch_expected);
+					const auto then_linear   = m_linear_states;
 					m_active_target_features = saved_features;
+					m_linear_states          = before_linear;
 					if (!else_features.empty())
 					{
 						for (const std::string& f: else_features)
@@ -7990,7 +8028,33 @@ namespace Rhenium
 						ExpandTargetFeatureSet(m_active_target_features);
 					}
 					ExpressionInfo else_value = CheckExpression(*expression.third, branch_expected);
+					const auto else_linear    = m_linear_states;
 					m_active_target_features  = saved_features;
+					m_linear_states           = before_linear;
+					for (auto& [sym, binding]: m_linear_states)
+					{
+						const auto t_it = then_linear.find(sym);
+						const auto e_it = else_linear.find(sym);
+						if (t_it == then_linear.end() || e_it == else_linear.end())
+							continue;
+						if (t_it->second.state != e_it->second.state)
+						{
+							AddError(
+								expression.span,
+								"linear variable `" + binding.name
+									+ "` is consumed on one branch of `?:` but not the other",
+								"consume `" + binding.name
+									+ "` consistently on both branches, or use an `if`/`else` "
+									  "statement"
+							);
+							binding.state = LinearState::Consumed;
+						}
+						else
+						{
+							binding.state       = t_it->second.state;
+							binding.defer_scope = t_it->second.defer_scope;
+						}
+					}
 					if (then_value.type.kind == Type::Kind::UntypedInteger
 					    && else_value.type.kind == Type::Kind::UntypedInteger && expected
 					    && expected->IsConcreteInteger())
@@ -8653,6 +8717,8 @@ namespace Rhenium
 				variant.type,
 				"union variant `" + variant.name + "` payload"
 			);
+			if (TypeContainsConsume(variant.type))
+				ConsumeLinearExpr(*expression.arguments[0]);
 			result.type     = *expected;
 			result.interval = Interval::Exact(variant.tag);
 			return result;
@@ -10985,14 +11051,26 @@ namespace Rhenium
 					consumed_call_symbols.insert(argument.symbol);
 				ConsumeLinearExpr(*expression.arguments[index]);
 			}
-			else if (TypeContainsConsume(parameter.type) && argument.symbol)
+			else if (TypeContainsConsume(parameter.type))
 			{
-				if (consumed_call_symbols.count(argument.symbol) != 0)
+				if (argument.symbol)
+				{
+					if (consumed_call_symbols.count(argument.symbol) != 0)
+						AddError(
+							expression.arguments[index]->span,
+							"linear variable cannot be both borrowed and consumed in the same call"
+						);
+					borrowed_call_symbols.insert(argument.symbol);
+				}
+				else if (!argument.type.IsError())
+				{
 					AddError(
 						expression.arguments[index]->span,
-						"linear variable cannot be both borrowed and consumed in the same call"
+						"cannot pass temporary linear value to borrowed parameter `"
+							+ parameter.name + "`",
+						"bind the linear value to a local variable first so it can be consumed"
 					);
-				borrowed_call_symbols.insert(argument.symbol);
+				}
 			}
 			const bool             arg_array_elem_secret =
 				argument.type.is_secret
@@ -11729,6 +11807,7 @@ namespace Rhenium
 			if (expression.text == "&&" || expression.text == "||")
 			{
 				const auto               saved_features = m_active_target_features;
+				const auto               before_linear  = m_linear_states;
 				std::vector<std::string> extra;
 				ExtractGuaranteedCpuFeatures(
 					expression.first.get(),
@@ -11743,6 +11822,29 @@ namespace Rhenium
 				}
 				right                    = CheckExpression(*expression.second, right_expected);
 				m_active_target_features = saved_features;
+				const bool rhs_always_runs =
+					left.comptime_bool.has_value()
+					&& (*left.comptime_bool == (expression.text == "&&"));
+				if (!rhs_always_runs)
+				{
+					for (const auto& [sym, before]: before_linear)
+					{
+						const auto cur = m_linear_states.find(sym);
+						if (cur != m_linear_states.end() && cur->second.state != before.state)
+						{
+							AddError(
+								expression.second->span,
+								"linear variable `" + before.name
+									+ "` cannot be conditionally consumed on the right-hand side "
+									  "of `"
+									+ expression.text + "`",
+								"use an `if` statement so every path consumes `" + before.name
+									+ "` consistently"
+							);
+							cur->second.state = LinearState::Consumed;
+						}
+					}
+				}
 			}
 			else
 			{

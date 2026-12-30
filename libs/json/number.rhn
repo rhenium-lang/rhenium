@@ -1,0 +1,334 @@
+//! Verified RFC 8259 JSON number grammar scanner, exact i64/u64/float classifier,
+//! and budget-checked decimal integer formatter.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module json.number;
+
+import std.core.buf;
+import std.core.fmt;
+
+const u32 TOK_INT = 2;
+const u32 TOK_UINT = 3;
+const u32 TOK_FLOAT = 4;
+
+const u32 ERR_OK = 0;
+const u32 ERR_INVALID_NUMBER = 10;
+const u32 ERR_LIMIT_EXCEEDED = 11;
+const u32 ERR_MALFORMED_TAPE = 12;
+
+usize scan_digits(const u8[] src, usize pos)
+requires pos <= src.len
+ensures result >= pos
+ensures result <= src.len
+{
+    usize p = pos;
+    while (p < src.len && src[p] >= b'0' && src[p] <= b'9')
+    invariant p >= pos
+    invariant p <= src.len
+    decreases src.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+u32 scan_int_part(const u8[] src, usize pos, out usize out_end)
+requires pos < src.len
+ensures out_end > pos
+ensures out_end <= src.len
+modifies out_end
+{
+    out_end = pos + 1;
+    const u8 first = src[pos];
+    if (first == b'0') {
+        const usize next = pos + 1;
+        // RFC 8259 forbids leading zeros such as `00`, `01`, `-01`.
+        if (next < src.len && src[next] >= b'0' && src[next] <= b'9') {
+            return ERR_INVALID_NUMBER;
+        }
+        out_end = next;
+        return ERR_OK;
+    }
+    if (first >= b'1' && first <= b'9') {
+        out_end = scan_digits(src, pos + 1);
+        return ERR_OK;
+    }
+    return ERR_INVALID_NUMBER;
+}
+
+u32 scan_frac_part(const u8[] src, usize pos, out usize out_end, out bool out_found)
+requires pos <= src.len
+ensures out_end >= pos
+ensures out_end <= src.len
+modifies out_end, out_found
+{
+    out_end = pos;
+    out_found = false;
+    if (pos >= src.len || src[pos] != b'.') {
+        return ERR_OK;
+    }
+    const usize f0 = pos + 1;
+    if (f0 >= src.len || src[f0] < b'0' || src[f0] > b'9') {
+        return ERR_INVALID_NUMBER;
+    }
+    out_end = scan_digits(src, f0 + 1);
+    out_found = true;
+    return ERR_OK;
+}
+
+u32 scan_exp_part(const u8[] src, usize pos, out usize out_end, out bool out_found)
+requires pos <= src.len
+ensures out_end >= pos
+ensures out_end <= src.len
+modifies out_end, out_found
+{
+    out_end = pos;
+    out_found = false;
+    if (pos >= src.len || (src[pos] != b'e' && src[pos] != b'E')) {
+        return ERR_OK;
+    }
+    const usize e0 = pos + 1;
+    if (e0 >= src.len) {
+        return ERR_INVALID_NUMBER;
+    }
+    if (src[e0] == b'+' || src[e0] == b'-') {
+        const usize e1 = e0 + 1;
+        if (e1 >= src.len || src[e1] < b'0' || src[e1] > b'9') {
+            return ERR_INVALID_NUMBER;
+        }
+        out_end = scan_digits(src, e1 + 1);
+        out_found = true;
+        return ERR_OK;
+    }
+    if (src[e0] < b'0' || src[e0] > b'9') {
+        return ERR_INVALID_NUMBER;
+    }
+    out_end = scan_digits(src, e0 + 1);
+    out_found = true;
+    return ERR_OK;
+}
+
+u32 scan_number_body(
+    const u8[] src,
+    usize p0,
+    out usize out_end,
+    out bool out_has_frac_or_exp
+)
+requires p0 < src.len
+ensures out_end > p0
+ensures out_end <= src.len
+modifies out_end, out_has_frac_or_exp
+{
+    out_end = p0 + 1;
+    out_has_frac_or_exp = false;
+
+    usize p1 = p0 + 1;
+    const u32 rc1 = scan_int_part(src, p0, p1);
+    if (rc1 != ERR_OK) {
+        return rc1;
+    }
+
+    usize p2 = p1;
+    bool has_frac = false;
+    const u32 rc2 = scan_frac_part(src, p1, p2, has_frac);
+    if (rc2 != ERR_OK) {
+        return rc2;
+    }
+
+    usize p3 = p2;
+    bool has_exp = false;
+    const u32 rc3 = scan_exp_part(src, p2, p3, has_exp);
+    if (rc3 != ERR_OK) {
+        return rc3;
+    }
+
+    out_end = p3;
+    out_has_frac_or_exp = has_frac || has_exp;
+    return ERR_OK;
+}
+
+u32 scan_number_span(
+    const u8[] src,
+    usize start,
+    out usize out_end,
+    out bool out_is_neg,
+    out bool out_has_frac_or_exp
+)
+requires start < src.len
+ensures out_end > start
+ensures out_end <= src.len
+modifies out_end, out_is_neg, out_has_frac_or_exp
+{
+    out_end = start + 1;
+    out_is_neg = false;
+    out_has_frac_or_exp = false;
+
+    if (src[start] == b'-') {
+        out_is_neg = true;
+        const usize p0 = start + 1;
+        if (p0 >= src.len) {
+            return ERR_INVALID_NUMBER;
+        }
+        usize end = p0 + 1;
+        bool has_fe = false;
+        const u32 rc = scan_number_body(src, p0, end, has_fe);
+        if (rc != ERR_OK) {
+            return rc;
+        }
+        out_end = end;
+        out_has_frac_or_exp = has_fe;
+        return ERR_OK;
+    }
+
+    usize end = start + 1;
+    bool has_fe = false;
+    const u32 rc = scan_number_body(src, start, end, has_fe);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+    out_end = end;
+    out_has_frac_or_exp = has_fe;
+    return ERR_OK;
+}
+
+/// Scans an RFC 8259 number at `src[start..]` and classifies it into `TOK_INT`
+/// (`[i64.min, i64.max]`), `TOK_UINT` (`> i64.max && <= u64.max`), or `TOK_FLOAT`.
+pub u32 scan_and_classify_number(
+    const u8[] src,
+    usize start,
+    out usize out_end,
+    out u32 out_tag,
+    out u64 out_payload
+)
+requires start < src.len
+ensures out_end > start
+ensures out_end <= src.len
+modifies out_end, out_tag, out_payload
+{
+    out_end = start + 1;
+    out_tag = TOK_FLOAT;
+    out_payload = 0;
+
+    usize end = start + 1;
+    bool is_neg = false;
+    bool has_frac_or_exp = false;
+    const u32 rc = scan_number_span(src, start, end, is_neg, has_frac_or_exp);
+    if (rc != ERR_OK) {
+        return rc;
+    }
+
+    out_end = end;
+    if (has_frac_or_exp) {
+        out_tag = TOK_FLOAT;
+        out_payload = 0;
+        return ERR_OK;
+    }
+
+    const fmt.ParseI64Result pi = fmt.parse_i64(src[start..end]);
+    match (pi) {
+        .ok(iv) => {
+            u64 bits = 0;
+            wrapping {
+                bits = u64(iv);
+            }
+            out_tag = TOK_INT;
+            out_payload = bits;
+            return ERR_OK;
+        }
+        .err(_) => {}
+    }
+
+    if (!is_neg) {
+        const fmt.ParseU64Result pu = fmt.parse_u64(src[start..end]);
+        match (pu) {
+            .ok(uv) => {
+                out_tag = TOK_UINT;
+                out_payload = uv;
+                return ERR_OK;
+            }
+            .err(_) => {}
+        }
+    }
+
+    out_tag = TOK_FLOAT;
+    out_payload = 0;
+    return ERR_OK;
+}
+
+/// Returns `true` iff `s` is non-empty and matches RFC 8259 number grammar over all bytes.
+pub bool validate_number_exact(const u8[] s) {
+    if (s.len == 0) {
+        return false;
+    }
+    usize end = 0;
+    bool is_neg = false;
+    bool has_frac_or_exp = false;
+    const u32 rc = scan_number_span(s, 0, end, is_neg, has_frac_or_exp);
+    return rc == ERR_OK && end == s.len;
+}
+
+/// Formats signed 64-bit integer `iv` into `dst` with checked output budget accounting.
+pub u32 write_i64_checked(
+    i64 iv,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_delta
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta
+{
+    out_delta = 0;
+    u8[24] tmp;
+    for (usize i = 0; i < 24; i++)
+    invariant i <= 24
+    decreases 24 - i {
+        tmp[i] = 0;
+    }
+    buf.Writer t = { .pos = 0, .cap = 24, .overflow = false };
+    fmt.put_i64_dec(tmp, t, iv);
+    const usize n = t.pos;
+    if (t.overflow || n == 0 || n > 24) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (n > remaining_budget) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    buf.put_slice(dst, w, tmp[0..n]);
+    out_delta = n;
+    return ERR_OK;
+}
+
+/// Formats unsigned 64-bit integer `uv` into `dst` with checked output budget accounting.
+pub u32 write_u64_checked(
+    u64 uv,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_delta
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta
+{
+    out_delta = 0;
+    u8[24] tmp;
+    for (usize i = 0; i < 24; i++)
+    invariant i <= 24
+    decreases 24 - i {
+        tmp[i] = 0;
+    }
+    buf.Writer t = { .pos = 0, .cap = 24, .overflow = false };
+    fmt.put_u64_dec(tmp, t, uv);
+    const usize n = t.pos;
+    if (t.overflow || n == 0 || n > 24) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (n > remaining_budget) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    buf.put_slice(dst, w, tmp[0..n]);
+    out_delta = n;
+    return ERR_OK;
+}

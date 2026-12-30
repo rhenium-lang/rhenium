@@ -1,0 +1,596 @@
+//! Verified RFC 8259 JSON string scanning, unescaping, UTF-16 surrogate-pair decoding,
+//! and strict/U+FFFD-replacing UTF-8 JSON string escaping.
+//! Zero `unsafe`, zero OS dependencies, and zero allocation.
+module json.string;
+
+import std.core.buf;
+import std.core.utf8;
+
+const u32 ERR_OK = 0;
+const u32 ERR_UNEXPECTED_EOF = 2;
+const u32 ERR_UNEXPECTED_TOKEN = 3;
+const u32 ERR_INVALID_ESCAPE = 6;
+const u32 ERR_INVALID_SURROGATE = 7;
+const u32 ERR_UNESCAPED_CONTROL = 8;
+const u32 ERR_INVALID_UTF8 = 9;
+const u32 ERR_LIMIT_EXCEEDED = 11;
+
+bool parse_hex_digit(u8 c, out u32 val)
+ensures val <= 15
+modifies val
+{
+    if (c >= b'0' && c <= b'9') {
+        val = u32(c - b'0');
+        return true;
+    }
+    if (c >= b'a' && c <= b'f') {
+        val = u32(c - b'a') + 10;
+        return true;
+    }
+    if (c >= b'A' && c <= b'F') {
+        val = u32(c - b'A') + 10;
+        return true;
+    }
+    val = 0;
+    return false;
+}
+
+bool parse_hex4(const u8[] src, usize pos, out u32 val)
+requires pos <= src.len
+ensures val <= 0xFFFF
+modifies val
+{
+    val = 0;
+    if (src.len - pos < 4) {
+        return false;
+    }
+    u32 d0 = 0;
+    u32 d1 = 0;
+    u32 d2 = 0;
+    u32 d3 = 0;
+    if (!parse_hex_digit(src[pos], d0)) {
+        return false;
+    }
+    if (!parse_hex_digit(src[pos + 1], d1)) {
+        return false;
+    }
+    if (!parse_hex_digit(src[pos + 2], d2)) {
+        return false;
+    }
+    if (!parse_hex_digit(src[pos + 3], d3)) {
+        return false;
+    }
+    val = d0 * 4096 + d1 * 256 + d2 * 16 + d3;
+    return true;
+}
+
+/// Combines a validated UTF-16 high/low surrogate pair into a Unicode scalar value.
+pub u32 combine_surrogates(u32 hi, u32 lo)
+ensures result <= 0x10_FFFF
+{
+    if (hi < 0xD800 || hi > 0xDBFF) {
+        return 0;
+    }
+    if (lo < 0xDC00 || lo > 0xDFFF) {
+        return 0;
+    }
+    return 0x10000 + (hi - 0xD800) * 1024 + (lo - 0xDC00);
+}
+
+usize encode_utf8_scalar(u32 cp, noalias u8[] dst, out buf.Writer w)
+requires cp <= 0x10_FFFF
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures result >= 1
+ensures result <= 4
+modifies dst, w
+{
+    if (cp <= 0x7F) {
+        buf.put_u8(dst, w, u8(cp));
+        return 1;
+    }
+    if (cp <= 0x7FF) {
+        const u8 b0 = u8(0xC0 | ((cp >> 6) & 0x1F));
+        const u8 b1 = u8(0x80 | (cp & 0x3F));
+        const u8[2] seq = { b0, b1 };
+        buf.put_slice(dst, w, seq);
+        return 2;
+    }
+    if (cp <= 0xFFFF) {
+        const u8 b0 = u8(0xE0 | ((cp >> 12) & 0x0F));
+        const u8 b1 = u8(0x80 | ((cp >> 6) & 0x3F));
+        const u8 b2 = u8(0x80 | (cp & 0x3F));
+        const u8[3] seq = { b0, b1, b2 };
+        buf.put_slice(dst, w, seq);
+        return 3;
+    }
+    const u8 b0 = u8(0xF0 | ((cp >> 18) & 0x07));
+    const u8 b1 = u8(0x80 | ((cp >> 12) & 0x3F));
+    const u8 b2 = u8(0x80 | ((cp >> 6) & 0x3F));
+    const u8 b3 = u8(0x80 | (cp & 0x3F));
+    const u8[4] seq = { b0, b1, b2, b3 };
+    buf.put_slice(dst, w, seq);
+    return 4;
+}
+
+/// Computes the Unicode 16.0 Chapter 3 D93b maximal subpart length of an ill-formed
+/// UTF-8 subsequence starting at `s[pos]`.
+pub usize maximal_subpart_len(const u8[] s, usize pos)
+requires pos < s.len
+ensures result >= 1
+ensures result <= s.len - pos
+{
+    const u8 b0 = s[pos];
+    const usize rem = s.len - pos;
+    if (b0 < 0xC2 || b0 > 0xF4) {
+        return 1;
+    }
+    if (b0 <= 0xDF) {
+        return 1;
+    }
+    if (rem < 2) {
+        return 1;
+    }
+    const u8 b1 = s[pos + 1];
+    if (b0 <= 0xEF) {
+        bool valid_b1 = false;
+        if (b0 == 0xE0) {
+            valid_b1 = b1 >= 0xA0 && b1 <= 0xBF;
+        } else if (b0 == 0xED) {
+            valid_b1 = b1 >= 0x80 && b1 <= 0x9F;
+        } else {
+            valid_b1 = b1 >= 0x80 && b1 <= 0xBF;
+        }
+        if (valid_b1) {
+            return 2;
+        }
+        return 1;
+    }
+    bool valid_b1_4 = false;
+    if (b0 == 0xF0) {
+        valid_b1_4 = b1 >= 0x90 && b1 <= 0xBF;
+    } else if (b0 == 0xF4) {
+        valid_b1_4 = b1 >= 0x80 && b1 <= 0x8F;
+    } else {
+        valid_b1_4 = b1 >= 0x80 && b1 <= 0xBF;
+    }
+    if (!valid_b1_4) {
+        return 1;
+    }
+    if (rem >= 3) {
+        const u8 b2 = s[pos + 2];
+        if (b2 >= 0x80 && b2 <= 0xBF) {
+            return 3;
+        }
+    }
+    return 2;
+}
+
+/// Scans an RFC 8259 string starting at `src[start]` (`"`).
+///
+/// Unescaped strings take a zero-copy fast path (`out_used_pool == false`, `pool_delta == 0`).
+/// Strings containing escapes unescape into `pool` via `w` (`out_used_pool == true`),
+/// continuing full validation and exact logical `pool_delta` tracking even if `w.overflow` sets.
+pub u32 scan_and_unescape_string(
+    noalias const u8[] src,
+    usize start,
+    noalias u8[] pool,
+    out buf.Writer w,
+    out usize pool_delta,
+    out usize out_end,
+    out bool out_used_pool,
+    out usize out_err_off
+)
+requires start < src.len
+requires w.cap == pool.len
+ensures w.cap == pool.len
+ensures out_end > start
+ensures out_end <= src.len
+ensures pool_delta <= out_end - start
+modifies pool, w, pool_delta, out_end, out_used_pool, out_err_off
+{
+    pool_delta = 0;
+    out_end = start + 1;
+    out_used_pool = false;
+    out_err_off = start;
+
+    if (src[start] != b'"') {
+        out_err_off = start;
+        return ERR_UNEXPECTED_TOKEN;
+    }
+
+    usize p = start + 1;
+
+    // Phase 1: zero-copy fast path until closing `"` or first `\`.
+    while (p < src.len)
+    invariant p >= start + 1
+    invariant p <= src.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'"') {
+            pool_delta = 0;
+            out_end = p + 1;
+            out_used_pool = false;
+            out_err_off = 0;
+            return ERR_OK;
+        }
+        if (c == b'\\') {
+            break;
+        }
+        if (c < 0x20) {
+            out_end = start + 1;
+            out_err_off = p;
+            return ERR_UNESCAPED_CONTROL;
+        }
+        if (c < 0x80) {
+            p += 1;
+            continue;
+        }
+        u32 cp = 0;
+        usize next = p;
+        const bool ok = utf8.next_codepoint(src, p, cp, next);
+        if (!ok || next <= p) {
+            out_end = start + 1;
+            out_err_off = p;
+            return ERR_INVALID_UTF8;
+        }
+        p = next;
+    }
+
+    if (p >= src.len) {
+        out_end = start + 1;
+        out_err_off = src.len;
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    // Phase 2: copy unescaped prefix once, then unescape into `pool` until closing `"`.
+    const usize prefix_len = p - (start + 1);
+    if (prefix_len > 0) {
+        buf.put_slice(pool, w, src[(start + 1)..p]);
+    }
+    usize delta = prefix_len;
+
+    while (p < src.len)
+    invariant p >= start + 1
+    invariant p <= src.len
+    invariant delta <= p - start
+    invariant w.cap == pool.len
+    decreases src.len - p {
+        const u8 c = src[p];
+        if (c == b'"') {
+            pool_delta = delta;
+            out_end = p + 1;
+            out_used_pool = true;
+            out_err_off = 0;
+            return ERR_OK;
+        }
+        if (c == b'\\') {
+            if (src.len - p < 2) {
+                out_end = p;
+                out_err_off = src.len;
+                return ERR_UNEXPECTED_EOF;
+            }
+            const u8 esc = src[p + 1];
+            if (esc == b'"' || esc == b'\\' || esc == b'/'
+                || esc == b'b' || esc == b'f' || esc == b'n' || esc == b'r' || esc == b't') {
+                u8 mapped = esc;
+                if (esc == b'b') {
+                    mapped = 0x08;
+                } else if (esc == b'f') {
+                    mapped = 0x0C;
+                } else if (esc == b'n') {
+                    mapped = 0x0A;
+                } else if (esc == b'r') {
+                    mapped = 0x0D;
+                } else if (esc == b't') {
+                    mapped = 0x09;
+                }
+                buf.put_u8(pool, w, mapped);
+                delta += 1;
+                p += 2;
+                continue;
+            }
+            if (esc == b'u') {
+                if (src.len - p < 6) {
+                    usize k = p + 2;
+                    while (k < src.len)
+                    invariant k >= p + 2
+                    invariant k <= src.len
+                    decreases src.len - k {
+                        u32 tmp_hex = 0;
+                        if (!parse_hex_digit(src[k], tmp_hex)) {
+                            out_end = p;
+                            out_err_off = p;
+                            return ERR_INVALID_ESCAPE;
+                        }
+                        k += 1;
+                    }
+                    out_end = p;
+                    out_err_off = src.len;
+                    return ERR_UNEXPECTED_EOF;
+                }
+                u32 u1 = 0;
+                if (!parse_hex4(src, p + 2, u1)) {
+                    out_end = p;
+                    out_err_off = p;
+                    return ERR_INVALID_ESCAPE;
+                }
+                if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+                    out_end = p;
+                    out_err_off = p;
+                    return ERR_INVALID_SURROGATE;
+                }
+                if (u1 >= 0xD800 && u1 <= 0xDBFF) {
+                    const usize p2 = p + 6;
+                    if (src.len - p2 < 2 || src[p2] != b'\\' || src[p2 + 1] != b'u') {
+                        out_end = p;
+                        out_err_off = p;
+                        return ERR_INVALID_SURROGATE;
+                    }
+                    if (src.len - p2 < 6) {
+                        usize k2 = p2 + 2;
+                        while (k2 < src.len)
+                        invariant k2 >= p2 + 2
+                        invariant k2 <= src.len
+                        decreases src.len - k2 {
+                            u32 tmp_hex2 = 0;
+                            if (!parse_hex_digit(src[k2], tmp_hex2)) {
+                                out_end = p;
+                                out_err_off = p2;
+                                return ERR_INVALID_ESCAPE;
+                            }
+                            k2 += 1;
+                        }
+                        out_end = p;
+                        out_err_off = src.len;
+                        return ERR_UNEXPECTED_EOF;
+                    }
+                    u32 u2 = 0;
+                    if (!parse_hex4(src, p2 + 2, u2)) {
+                        out_end = p;
+                        out_err_off = p2;
+                        return ERR_INVALID_ESCAPE;
+                    }
+                    if (u2 < 0xDC00 || u2 > 0xDFFF) {
+                        out_end = p;
+                        out_err_off = p;
+                        return ERR_INVALID_SURROGATE;
+                    }
+                    const u32 cp = combine_surrogates(u1, u2);
+                    const usize enc = encode_utf8_scalar(cp, pool, w);
+                    delta += enc;
+                    p += 12;
+                    continue;
+                }
+                const usize enc = encode_utf8_scalar(u1, pool, w);
+                delta += enc;
+                p += 6;
+                continue;
+            }
+            out_end = p;
+            out_err_off = p;
+            return ERR_INVALID_ESCAPE;
+        }
+        if (c < 0x20) {
+            out_end = p;
+            out_err_off = p;
+            return ERR_UNESCAPED_CONTROL;
+        }
+        if (c < 0x80) {
+            buf.put_u8(pool, w, c);
+            delta += 1;
+            p += 1;
+            continue;
+        }
+        u32 cp = 0;
+        usize next = p;
+        const bool ok = utf8.next_codepoint(src, p, cp, next);
+        if (!ok || next <= p) {
+            out_end = p;
+            out_err_off = p;
+            return ERR_INVALID_UTF8;
+        }
+        const usize old_p = p;
+        const usize old_delta = delta;
+        assert old_delta <= old_p - start;
+        buf.put_slice(pool, w, src[old_p..next]);
+        const usize step = next - old_p;
+        delta = old_delta + step;
+        p = next;
+    }
+
+    out_end = src.len;
+    out_err_off = src.len;
+    return ERR_UNEXPECTED_EOF;
+}
+
+/// Escapes and writes the contents of UTF-8 string `s` (without surrounding quotes) into `dst`.
+///
+/// Enforces `remaining_budget` on logical output bytes without overflowing arithmetic.
+/// If `replace_invalid_utf8` is `false`, returns `ERR_INVALID_UTF8` at the first invalid byte;
+/// otherwise replaces each Unicode D93b maximal ill-formed subpart with U+FFFD (`EF BF BD`).
+pub u32 put_escaped_string_contents(
+    noalias const u8[] s,
+    bool replace_invalid_utf8,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_delta,
+    out usize out_err_off
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta, out_err_off
+{
+    const u8[16] hex = b"0123456789abcdef";
+    const u8[3] fffd = { 0xEF, 0xBF, 0xBD };
+    usize pos = 0;
+    usize delta = 0;
+    out_delta = 0;
+    out_err_off = 0;
+
+    while (pos < s.len)
+    invariant pos <= s.len
+    invariant delta <= remaining_budget
+    invariant w.cap == dst.len
+    decreases s.len - pos {
+        const u8 c = s[pos];
+        if (c < 0x80) {
+            if (c == b'"') {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\\"");
+                delta += 2;
+            } else if (c == b'\\') {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\\\");
+                delta += 2;
+            } else if (c == 0x08) {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\b");
+                delta += 2;
+            } else if (c == 0x0C) {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\f");
+                delta += 2;
+            } else if (c == 0x0A) {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\n");
+                delta += 2;
+            } else if (c == 0x0D) {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\r");
+                delta += 2;
+            } else if (c == 0x09) {
+                if (2 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_slice(dst, w, b"\\t");
+                delta += 2;
+            } else if (c < 0x20) {
+                if (6 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize hi = usize((c >> 4) & 0x0F);
+                const usize lo = usize(c & 0x0F);
+                const u8[6] esc = { b'\\', b'u', b'0', b'0', hex[hi], hex[lo] };
+                buf.put_slice(dst, w, esc);
+                delta += 6;
+            } else {
+                if (1 > remaining_budget - delta) {
+                    out_delta = delta;
+                    out_err_off = pos;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                buf.put_u8(dst, w, c);
+                delta += 1;
+            }
+            pos += 1;
+            continue;
+        }
+        u32 cp = 0;
+        usize next = pos;
+        const bool ok = utf8.next_codepoint(s, pos, cp, next);
+        if (!ok || next <= pos) {
+            if (!replace_invalid_utf8) {
+                out_delta = delta;
+                out_err_off = pos;
+                return ERR_INVALID_UTF8;
+            }
+            if (3 > remaining_budget - delta) {
+                out_delta = delta;
+                out_err_off = pos;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            buf.put_slice(dst, w, fffd);
+            delta += 3;
+            const usize step = maximal_subpart_len(s, pos);
+            pos += step;
+            continue;
+        }
+        const usize span_len = next - pos;
+        if (span_len > remaining_budget - delta) {
+            out_delta = delta;
+            out_err_off = pos;
+            return ERR_LIMIT_EXCEEDED;
+        }
+        buf.put_slice(dst, w, s[pos..next]);
+        delta += span_len;
+        pos = next;
+    }
+
+    out_delta = delta;
+    out_err_off = 0;
+    return ERR_OK;
+}
+
+/// Escapes and writes a full JSON string literal (including surrounding `"..."`) into `dst`.
+pub u32 write_escaped_string(
+    noalias const u8[] s,
+    bool replace_invalid_utf8,
+    usize remaining_budget,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_delta,
+    out usize out_err_off
+)
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_delta <= remaining_budget
+modifies dst, w, out_delta, out_err_off
+{
+    out_delta = 0;
+    out_err_off = 0;
+    if (remaining_budget < 2) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    buf.put_u8(dst, w, b'"');
+    usize inner_delta = 0;
+    usize inner_err = 0;
+    const u32 rc = put_escaped_string_contents(
+        s,
+        replace_invalid_utf8,
+        remaining_budget - 2,
+        dst,
+        w,
+        inner_delta,
+        inner_err
+    );
+    if (rc != ERR_OK) {
+        out_delta = inner_delta + 1;
+        out_err_off = inner_err;
+        return rc;
+    }
+    buf.put_u8(dst, w, b'"');
+    out_delta = inner_delta + 2;
+    out_err_off = 0;
+    return ERR_OK;
+}

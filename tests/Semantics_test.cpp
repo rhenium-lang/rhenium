@@ -1723,4 +1723,212 @@ requires n < u32.max
 			EXPECT_TRUE(checked.semantics.proof_checked);
 		}
 	}
+
+	TEST(RheniumSemantics, ShorthandUnionConstructionConsumesLinearPayload)
+	{
+		CheckedSource ok = Check(R"rhn(
+consume struct Handle {
+    u32 fd;
+}
+
+union OpenResult {
+    Handle ok;
+    u32 err;
+}
+
+u32 drop_handle(consume Handle h) {
+    return h.fd;
+}
+
+OpenResult wrap_shorthand(u32 fd) {
+    Handle h = { .fd = fd };
+    return .ok(h);
+}
+
+u32 use_result() {
+    OpenResult r = wrap_shorthand(7);
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok.semantics.diagnostics));
+
+		CheckedSource double_use = Check(R"rhn(
+consume struct Handle {
+    u32 fd;
+}
+
+union OpenResult {
+    Handle ok;
+    u32 err;
+}
+
+u32 drop_handle(consume Handle h) {
+    return h.fd;
+}
+
+OpenResult bad_double_use(u32 fd) {
+    Handle h = { .fd = fd };
+    OpenResult r = .ok(h);
+    u32 x = drop_handle(h);
+    if (x == 0) {
+        return r;
+    }
+    return r;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(double_use.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(double_use.semantics.diagnostics));
+		EXPECT_TRUE(HasPhase(double_use.semantics.diagnostics, DiagnosticPhase::TypeChecker));
+
+		// Conditional `?:` must consume on both arms (one-arm leak rejected, both-arm ok).
+		CheckedSource ternary_one_arm = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 finish(consume OpenResult r) {
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+u32 bad_ternary(bool cond, u32 fd) {
+    Handle h = { .fd = fd };
+    return cond ? finish(.ok(h)) : 0u32;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ternary_one_arm.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(ternary_one_arm.semantics.diagnostics));
+
+		CheckedSource ternary_both_arms = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 finish(consume OpenResult r) {
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+u32 ok_ternary(bool cond, u32 fd) {
+    Handle h = { .fd = fd };
+    return cond ? finish(.ok(h)) : drop_handle(h);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ternary_both_arms.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ternary_both_arms.semantics.diagnostics));
+
+		// Short-circuit `&&` RHS cannot conditionally consume a linear handle.
+		CheckedSource short_circuit_consume = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 finish(consume OpenResult r) {
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+bool bad_short_circuit(bool cond, u32 fd) {
+    Handle h = { .fd = fd };
+    return cond && finish(.ok(h)) == 1;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(short_circuit_consume.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(short_circuit_consume.semantics.diagnostics));
+
+		// Indexing a slice of linear handles cannot consume an element out of the slice.
+		CheckedSource slice_consume = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 finish(consume OpenResult r) {
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+OpenResult bad_slice_consume(const Handle[] p) requires p.len > 0 {
+    u32 x = finish(.ok(p[0]));
+    if (x == 0) {
+        return .ok(p[0]);
+    }
+    return .err(x);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(slice_consume.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(slice_consume.semantics.diagnostics));
+
+		// Proof-only assertions cannot consume linear handles.
+		CheckedSource assert_consume = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 finish(consume OpenResult r) {
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+void bad_assert_consume(u32 fd) {
+    Handle h = { .fd = fd };
+    assert finish(.ok(h)) >= 0;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(assert_consume.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(assert_consume.semantics.diagnostics));
+
+		// Passing a temporary linear union to a borrowed parameter must be rejected.
+		CheckedSource borrowed_temp = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 observe(OpenResult r) {
+    match (r) {
+        .ok(h) => { return h.fd; }
+        .err(e) => { return e; }
+    }
+}
+u32 bad_borrowed_temp(u32 fd) {
+    Handle h = { .fd = fd };
+    return observe(.ok(h));
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(borrowed_temp.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(borrowed_temp.semantics.diagnostics));
+
+		// Writing linear handles through slice indexing must be rejected.
+		CheckedSource slice_assign = Check(R"rhn(
+consume struct Handle { u32 fd; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 bad_slice_assign(Handle[] p, u32 fd) requires p.len > 0 {
+    Handle h = { .fd = fd };
+    p[0] = h;
+    return drop_handle(h);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(slice_assign.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(slice_assign.semantics.diagnostics));
+
+		// Constant `true && ...` unconditionally evaluates RHS and accepts linear consumption.
+		CheckedSource const_short_circuit = Check(R"rhn(
+consume struct Handle { u32 fd; }
+union OpenResult { Handle ok; u32 err; }
+u32 drop_handle(consume Handle h) { return h.fd; }
+u32 finish(consume OpenResult r) {
+    match (r) {
+        .ok(h) => { return drop_handle(h); }
+        .err(e) => { return e; }
+    }
+}
+bool ok_const_short_circuit(u32 fd) {
+    Handle h = { .fd = fd };
+    return true && finish(.ok(h)) == fd;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(const_short_circuit.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(const_short_circuit.semantics.diagnostics));
+	}
 }  // namespace

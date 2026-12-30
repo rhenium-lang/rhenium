@@ -1,16 +1,81 @@
 #include "LLVMDynamic.h"
 
+#ifndef RHENIUM_STATIC_LLVM
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
+#endif
 
 namespace Rhenium
 {
+#ifdef RHENIUM_STATIC_LLVM
+	bool DynamicLLVMApi::EnsureLoaded(std::string& error)
+	{
+		error.clear();
+		return true;
+	}
+#else
 	namespace
 	{
+#if defined(_WIN32)
+		void* OpenDynamicLibrary(const std::string& path, std::string& error)
+		{
+			HMODULE library = LoadLibraryA(path.c_str());
+			if (library == nullptr)
+			{
+				error = "LoadLibraryA failed (error " + std::to_string(GetLastError()) + ")";
+				return nullptr;
+			}
+			return static_cast<void*>(library);
+		}
+
+		void CloseDynamicLibrary(void* library)
+		{
+			if (library != nullptr)
+				FreeLibrary(static_cast<HMODULE>(library));
+		}
+
+		template<typename Function>
+		bool
+		ResolveFunction(void* library, const char* name, Function& function, std::string& error)
+		{
+			FARPROC address = GetProcAddress(static_cast<HMODULE>(library), name);
+			if (address == nullptr)
+			{
+				error = std::string("missing LLVM C API symbol `") + name + "`";
+				return false;
+			}
+			function = reinterpret_cast<Function>(reinterpret_cast<void*>(address));
+			return true;
+		}
+#else
+		void* OpenDynamicLibrary(const std::string& path, std::string& error)
+		{
+			dlerror();
+			void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+			if (library == nullptr)
+			{
+				const char* msg = dlerror();
+				error           = msg == nullptr ? "unable to load" : msg;
+				return nullptr;
+			}
+			return library;
+		}
+
+		void CloseDynamicLibrary(void* library)
+		{
+			if (library != nullptr)
+				dlclose(library);
+		}
+
 		template<typename Function>
 		bool
 		ResolveFunction(void* library, const char* name, Function& function, std::string& error)
@@ -28,6 +93,7 @@ namespace Rhenium
 			function = reinterpret_cast<Function>(address);
 			return true;
 		}
+#endif
 	}  // namespace
 
 	bool DynamicLLVMApi::EnsureLoaded(std::string& error)
@@ -47,23 +113,52 @@ namespace Rhenium
 		}
 		else
 		{
+#if defined(__APPLE__)
 			candidates = {
-				"libLLVM.so",
+				"libLLVM.dylib",
+				"/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+				"/usr/local/opt/llvm/lib/libLLVM.dylib",
+				"/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib",
+				"/opt/homebrew/opt/llvm@21/lib/libLLVM.dylib",
+				"/opt/homebrew/opt/llvm@20/lib/libLLVM.dylib",
+				"/opt/homebrew/opt/llvm@19/lib/libLLVM.dylib",
+			};
+#elif defined(_WIN32)
+			candidates = {
+				"LLVM-C.dll",
+				"libLLVM.dll",
+			};
+#else
+			candidates = {
+				"libLLVM-22.so",
+				"libLLVM-22.so.1",
 				"libLLVM.so.22.1",
 				"libLLVM.so.22",
+				"libLLVM-21.so",
+				"libLLVM-21.so.1",
 				"libLLVM.so.21.1",
+				"libLLVM.so.21",
+				"libLLVM-20.so",
+				"libLLVM-20.so.1",
+				"libLLVM.so.20.1",
+				"libLLVM.so.20",
+				"libLLVM-19.so",
+				"libLLVM-19.so.1",
+				"libLLVM.so.19.1",
+				"libLLVM.so.19",
+				"libLLVM.so",
 			};
+#endif
 		}
 
 		std::ostringstream failures;
 		for (const std::string& candidate: candidates)
 		{
-			void* library = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
+			std::string open_error;
+			void*       library = OpenDynamicLibrary(candidate, open_error);
 			if (library == nullptr)
 			{
-				const char* error = dlerror();
-				failures << candidate << ": " << (error == nullptr ? "unable to load" : error)
-						 << '\n';
+				failures << candidate << ": " << open_error << '\n';
 				continue;
 			}
 
@@ -82,11 +177,12 @@ namespace Rhenium
 			}
 
 			failures << candidate << ": " << symbol_error << '\n';
-			dlclose(library);
+			CloseDynamicLibrary(library);
 		}
 
 		m_load_error = "unable to load a complete LLVM C API\n" + failures.str();
 	}
+#endif
 
 	void DynamicLLVMApi::InitializeTargets()
 	{

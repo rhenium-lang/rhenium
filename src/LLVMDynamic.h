@@ -149,6 +149,7 @@
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTypeKind)                                                                             \
 	X(LLVMGetUndef)                                                                                \
+	X(LLVMGetVersion)                                                                              \
 	X(LLVMHalfTypeInContext)                                                                       \
 	X(LLVMInt1TypeInContext)                                                                       \
 	X(LLVMInt64TypeInContext)                                                                      \
@@ -209,17 +210,23 @@ namespace Rhenium
 		bool EnsureLoaded(std::string& error);
 		void InitializeTargets();
 
+#ifdef RHENIUM_STATIC_LLVM
+#define RHENIUM_DECLARE_LLVM_FUNCTION(name) decltype(&::name) name = &::name;
+#else
 #define RHENIUM_DECLARE_LLVM_FUNCTION(name) decltype(&::name) name = nullptr;
+#endif
 		RHENIUM_LLVM_C_API_FUNCTIONS(RHENIUM_DECLARE_LLVM_FUNCTION)
 #undef RHENIUM_DECLARE_LLVM_FUNCTION
 
 	private:
+#ifndef RHENIUM_STATIC_LLVM
 		void Load();
 
 		void*          m_library = nullptr;
 		std::once_flag m_load_once;
-		std::once_flag m_target_once;
 		std::string    m_load_error;
+#endif
+		std::once_flag m_target_once;
 	};
 
 	DynamicLLVMApi& LLVM();

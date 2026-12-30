@@ -1,6 +1,7 @@
 //! Bounded zero-`unsafe` buffer, escaping, linear tag-guard, and range utilities for `rhenium-doc`.
 //! Built on top of `std.core.span`, `std.core.buf`, `std.core.fmt`, and `std.core.ascii`.
 module rdoc.buf;
+import json.string as jstr;
 import std.core.ascii;
 import std.core.buf as corebuf;
 import std.core.fmt;
@@ -108,29 +109,19 @@ requires cur.cap == dst.len
 ensures cur.cap == dst.len
 modifies dst, cur
 {
-    const u8[16] hex = b"0123456789abcdef";
-    for (usize i = 0; i < src.len; i++)
-    invariant i <= src.len
-    invariant cur.cap == dst.len
-    decreases src.len - i {
-        const u8 ch = src[i];
-        if (ch == 34) {
-            corebuf.put_slice(dst, cur, b"\\\"");
-        } else if (ch == 92) {
-            corebuf.put_slice(dst, cur, b"\\\\");
-        } else if (ch == 10) {
-            corebuf.put_slice(dst, cur, b"\\n");
-        } else if (ch == 13) {
-            corebuf.put_slice(dst, cur, b"\\r");
-        } else if (ch == 9) {
-            corebuf.put_slice(dst, cur, b"\\t");
-        } else if (ch < 32) {
-            corebuf.put_slice(dst, cur, b"\\u00");
-            corebuf.put_u8(dst, cur, hex[usize((ch >> 4) & 15)]);
-            corebuf.put_u8(dst, cur, hex[usize(ch & 15)]);
-        } else {
-            corebuf.put_u8(dst, cur, ch);
-        }
+    usize delta = 0;
+    usize err_off = 0;
+    const u32 rc = jstr.put_escaped_string_contents(
+        src,
+        true,
+        268_435_456,
+        dst,
+        cur,
+        delta,
+        err_off
+    );
+    if (rc != 0) {
+        cur.overflow = true;
     }
 }
 

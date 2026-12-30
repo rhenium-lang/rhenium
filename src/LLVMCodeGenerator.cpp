@@ -453,6 +453,21 @@ namespace Rhenium
 				return m_triple.rfind("aarch64", 0) == 0 || m_triple.rfind("arm64", 0) == 0;
 			}
 
+			bool IsDarwinTarget() const
+			{
+				return m_triple.find("apple") != std::string::npos
+				    || m_triple.find("darwin") != std::string::npos;
+			}
+
+			static unsigned RuntimeLlvmMajorVersion()
+			{
+				unsigned major = 0;
+				unsigned minor = 0;
+				unsigned patch = 0;
+				LLVM().LLVMGetVersion(&major, &minor, &patch);
+				return major;
+			}
+
 			bool FeatureBelongsToTarget(std::string_view feat) const
 			{
 				if (feat == "aes")
@@ -896,51 +911,92 @@ namespace Rhenium
 				}
 				else if (IsAArch64Target())
 				{
-					// Linux AArch64 runtime detection via libc getauxval(AT_HWCAP=16).
-					LLVMTypeRef  g_params[1] = {i64_ty};
-					LLVMTypeRef  g_fty       = LLVM().LLVMFunctionType(i64_ty, g_params, 1, 0);
-					LLVMValueRef getauxval   = LLVM().LLVMGetNamedFunction(m_module.get(), "getauxval");
-					if (!getauxval)
-						getauxval = LLVM().LLVMAddFunction(m_module.get(), "getauxval", g_fty);
-					LLVMValueRef g_args[1] = {LLVM().LLVMConstInt(i64_ty, 16, false)};
-					LLVMValueRef hwcap = LLVM().LLVMBuildCall2(
-						m_builder.get(),
-						g_fty,
-						getauxval,
-						g_args,
-						1,
-						"hwcap"
-					);
-					auto test_hwcap = [&](unsigned bit)
+					if (IsDarwinTarget())
 					{
-						LLVMValueRef masked = LLVM().LLVMBuildAnd(
-							m_builder.get(),
-							hwcap,
-							LLVM().LLVMConstInt(i64_ty, std::uint64_t{1} << bit, false),
-							"hc.and"
+						// macOS arm64 (Apple Silicon M1+) guarantees NEON + AES + PMULL + SHA2
+						// + CRC32 + DOTPROD (no SVE). iOS/tvOS/watchOS arm64 targets may run on
+						// older Apple A-series CPUs (A7-A12), so only assert the universal A7+
+						// baseline (NEON + AES + PMULL + SHA2).
+						const bool is_embedded_apple =
+							m_triple.find("ios") != std::string::npos
+							|| m_triple.find("tvos") != std::string::npos
+							|| m_triple.find("watchos") != std::string::npos;
+						std::uint64_t darwin_bits = (std::uint64_t{1} << 63)
+						                          | (std::uint64_t{1} << 17)
+						                          | (std::uint64_t{1} << 5)
+						                          | (std::uint64_t{1} << 18)
+						                          | (std::uint64_t{1} << 19);
+						if (!is_embedded_apple)
+							darwin_bits |= (std::uint64_t{1} << 20) | (std::uint64_t{1} << 21);
+						LLVMValueRef mask = LLVM().LLVMConstInt(i64_ty, darwin_bits, false);
+						LLVMValueRef st =
+							LLVM().LLVMBuildStore(m_builder.get(), mask, cache_global);
+						LLVM().LLVMSetAlignment(st, 8);
+						LLVM().LLVMBuildRet(m_builder.get(), mask);
+					}
+					else if (m_triple.find("linux") != std::string::npos)
+					{
+						// Linux AArch64 runtime detection via libc getauxval(AT_HWCAP=16).
+						LLVMTypeRef  g_params[1] = {i64_ty};
+						LLVMTypeRef  g_fty       = LLVM().LLVMFunctionType(i64_ty, g_params, 1, 0);
+						LLVMValueRef getauxval =
+							LLVM().LLVMGetNamedFunction(m_module.get(), "getauxval");
+						if (!getauxval)
+							getauxval = LLVM().LLVMAddFunction(m_module.get(), "getauxval", g_fty);
+						LLVMValueRef g_args[1] = {LLVM().LLVMConstInt(i64_ty, 16, false)};
+						LLVMValueRef hwcap     = LLVM().LLVMBuildCall2(
+                            m_builder.get(),
+                            g_fty,
+                            getauxval,
+                            g_args,
+                            1,
+                            "hwcap"
+                        );
+						auto test_hwcap = [&](unsigned bit)
+						{
+							LLVMValueRef masked = LLVM().LLVMBuildAnd(
+								m_builder.get(),
+								hwcap,
+								LLVM().LLVMConstInt(i64_ty, std::uint64_t{1} << bit, false),
+								"hc.and"
+							);
+							return LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntNE,
+								masked,
+								LLVM().LLVMConstInt(i64_ty, 0, false),
+								"hc.nz"
+							);
+						};
+						LLVMValueRef mask = LLVM().LLVMConstInt(
+							i64_ty,
+							(std::uint64_t{1} << 63) | (std::uint64_t{1} << 17),  // init + neon
+							false
 						);
-						return LLVM().LLVMBuildICmp(
-							m_builder.get(),
-							LLVMIntNE,
-							masked,
-							LLVM().LLVMConstInt(i64_ty, 0, false),
-							"hc.nz"
+						mask = set_bit_if(mask, test_hwcap(3), 5);   // HWCAP_AES -> aes
+						mask = set_bit_if(mask, test_hwcap(4), 18);  // HWCAP_PMULL -> pmull
+						mask = set_bit_if(mask, test_hwcap(6), 19);  // HWCAP_SHA2 -> sha2
+						mask = set_bit_if(mask, test_hwcap(7), 20);  // HWCAP_CRC32 -> crc
+						mask = set_bit_if(mask, test_hwcap(20), 21); // HWCAP_ASIMDDP -> dotprod
+						mask = set_bit_if(mask, test_hwcap(22), 22); // HWCAP_SVE -> sve
+						LLVMValueRef st =
+							LLVM().LLVMBuildStore(m_builder.get(), mask, cache_global);
+						LLVM().LLVMSetAlignment(st, 8);
+						LLVM().LLVMBuildRet(m_builder.get(), mask);
+					}
+					else
+					{
+						// Other AArch64 targets (e.g. Windows/FreeBSD): baseline NEON without getauxval.
+						LLVMValueRef mask = LLVM().LLVMConstInt(
+							i64_ty,
+							(std::uint64_t{1} << 63) | (std::uint64_t{1} << 17),
+							false
 						);
-					};
-					LLVMValueRef mask = LLVM().LLVMConstInt(
-						i64_ty,
-						(std::uint64_t{1} << 63) | (std::uint64_t{1} << 17),  // init + neon
-						false
-					);
-					mask = set_bit_if(mask, test_hwcap(3), 5);   // HWCAP_AES -> aes
-					mask = set_bit_if(mask, test_hwcap(4), 18);  // HWCAP_PMULL -> pmull
-					mask = set_bit_if(mask, test_hwcap(6), 19);  // HWCAP_SHA2 -> sha2
-					mask = set_bit_if(mask, test_hwcap(7), 20);  // HWCAP_CRC32 -> crc
-					mask = set_bit_if(mask, test_hwcap(20), 21); // HWCAP_ASIMDDP -> dotprod
-					mask = set_bit_if(mask, test_hwcap(22), 22); // HWCAP_SVE -> sve
-					LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), mask, cache_global);
-					LLVM().LLVMSetAlignment(st, 8);
-					LLVM().LLVMBuildRet(m_builder.get(), mask);
+						LLVMValueRef st =
+							LLVM().LLVMBuildStore(m_builder.get(), mask, cache_global);
+						LLVM().LLVMSetAlignment(st, 8);
+						LLVM().LLVMBuildRet(m_builder.get(), mask);
+					}
 				}
 				else
 				{
@@ -1395,10 +1451,7 @@ namespace Rhenium
 				// AAPCS64 (AArch64 Linux/ELF) passes narrow integers unextended in registers,
 				// so callers do not sign/zero-extend and callees must extend internally;
 				// Darwin arm64 and System V x86-64 require `signext`/`zeroext`.
-				const bool is_darwin =
-					m_triple.find("apple") != std::string::npos
-					|| m_triple.find("darwin") != std::string::npos;
-				if (IsAArch64Target() && !is_darwin)
+				if (IsAArch64Target() && !IsDarwinTarget())
 					return nullptr;
 				if (type == Type::Bool()
 				    || ((type.kind == Type::Kind::Integer || type.kind == Type::Kind::Enum)
@@ -6497,21 +6550,39 @@ namespace Rhenium
 							);
 							const std::string iname =
 								"llvm.masked.load." + VectorIntrinsicSuffix(type) + ".p0";
-							LLVMValueRef call = EmitIntrinsicCall(
-								iname,
-								vec_ty,
-								{ptr_ty, mask_ty, vec_ty},
-								{ptr, mask, LLVM().LLVMConstNull(vec_ty)},
-								"vload.part"
-							);
-							const unsigned align_kind =
-								LLVM().LLVMGetEnumAttributeKindForName("align", 5);
-							if (align_kind != 0)
-								LLVM().LLVMAddCallSiteAttribute(
-									call,
-									1,
-									LLVM().LLVMCreateEnumAttribute(m_context.get(), align_kind, 1)
+							LLVMValueRef call = nullptr;
+							if (RuntimeLlvmMajorVersion() >= 22)
+							{
+								call = EmitIntrinsicCall(
+									iname,
+									vec_ty,
+									{ptr_ty, mask_ty, vec_ty},
+									{ptr, mask, LLVM().LLVMConstNull(vec_ty)},
+									"vload.part"
 								);
+								const unsigned align_kind =
+									LLVM().LLVMGetEnumAttributeKindForName("align", 5);
+								if (align_kind != 0)
+									LLVM().LLVMAddCallSiteAttribute(
+										call,
+										1,
+										LLVM().LLVMCreateEnumAttribute(m_context.get(), align_kind, 1)
+									);
+							}
+							else
+							{
+								LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+								call               = EmitIntrinsicCall(
+                                    iname,
+                                    vec_ty,
+                                    {ptr_ty, i32_ty, mask_ty, vec_ty},
+                                    {ptr,
+                                     LLVM().LLVMConstInt(i32_ty, 1, false),
+                                     mask,
+                                     LLVM().LLVMConstNull(vec_ty)},
+                                    "vload.part"
+                                );
+							}
 							result.value = call;
 						}
 						else
@@ -6589,21 +6660,35 @@ namespace Rhenium
 							);
 							const std::string iname =
 								"llvm.masked.store." + VectorIntrinsicSuffix(vec.type) + ".p0";
-							LLVMValueRef call = EmitIntrinsicCall(
-								iname,
-								LLVM().LLVMVoidTypeInContext(m_context.get()),
-								{vec_ty, ptr_ty, mask_ty},
-								{val, ptr, mask},
-								""
-							);
-							const unsigned align_kind =
-								LLVM().LLVMGetEnumAttributeKindForName("align", 5);
-							if (align_kind != 0)
-								LLVM().LLVMAddCallSiteAttribute(
-									call,
-									2,
-									LLVM().LLVMCreateEnumAttribute(m_context.get(), align_kind, 1)
+							if (RuntimeLlvmMajorVersion() >= 22)
+							{
+								LLVMValueRef call = EmitIntrinsicCall(
+									iname,
+									LLVM().LLVMVoidTypeInContext(m_context.get()),
+									{vec_ty, ptr_ty, mask_ty},
+									{val, ptr, mask},
+									""
 								);
+								const unsigned align_kind =
+									LLVM().LLVMGetEnumAttributeKindForName("align", 5);
+								if (align_kind != 0)
+									LLVM().LLVMAddCallSiteAttribute(
+										call,
+										2,
+										LLVM().LLVMCreateEnumAttribute(m_context.get(), align_kind, 1)
+									);
+							}
+							else
+							{
+								LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+								(void)EmitIntrinsicCall(
+									iname,
+									LLVM().LLVMVoidTypeInContext(m_context.get()),
+									{vec_ty, ptr_ty, i32_ty, mask_ty},
+									{val, ptr, LLVM().LLVMConstInt(i32_ty, 1, false), mask},
+									""
+								);
+							}
 						}
 						else
 						{

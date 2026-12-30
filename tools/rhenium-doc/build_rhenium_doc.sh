@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RHENIUM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SRC_DIR="$SCRIPT_DIR/src"
 STD_DIR="$RHENIUM_ROOT/std"
+JSON_DIR="$RHENIUM_ROOT/libs/json"
 RUNTIME_DIR="$RHENIUM_ROOT/runtime"
 OUT_DIR="$SCRIPT_DIR/build"
 if [[ $# -gt 0 && "$1" != --* ]]; then
@@ -74,6 +75,13 @@ do
     "$STD_DIR/$rel"
 done
 
+# 1b. Build verified `json.string` module reused by `rdoc.buf`
+"$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --smt-solver=rhenium --strict-kernel --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
+  -I "$OUT_DIR" \
+  --emit-interface="$OUT_DIR/json.string.rhi" \
+  --emit-obj="$OUT_DIR/json.string.o" \
+  "$JSON_DIR/string.rhn"
+
 # 2. Build all 7 Rhenium modules of `rhenium-doc`
 for pair in \
   "rdoc.buf:doc_buf.rhn" \
@@ -109,6 +117,7 @@ done
   "$OUT_DIR/rdoc.markdown.o" \
   "$OUT_DIR/rdoc.highlight.o" \
   "$OUT_DIR/rdoc.buf.o" \
+  "$OUT_DIR/json.string.o" \
   "$OUT_DIR/std.core.span.o" \
   "$OUT_DIR/std.core.ascii.o" \
   "$OUT_DIR/std.core.math.o" \

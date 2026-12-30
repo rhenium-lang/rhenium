@@ -95,6 +95,19 @@ namespace
 		EXPECT_NE(output.str().find("--emit-ir"), std::string::npos);
 		EXPECT_NE(output.str().find("--static-library"), std::string::npos);
 		EXPECT_NE(output.str().find("--emit-header"), std::string::npos);
+		EXPECT_NE(output.str().find("--version"), std::string::npos);
+
+		output.str("");
+		error.str("");
+		EXPECT_EQ(RunCompilerCLI({"--version"}, input, output, error), 0);
+		EXPECT_EQ(output.str(), "rheniumc 0.1.0\n");
+		EXPECT_TRUE(error.str().empty());
+
+		output.str("");
+		error.str("");
+		EXPECT_EQ(RunCompilerCLI({"-V"}, input, output, error), 0);
+		EXPECT_EQ(output.str(), "rheniumc 0.1.0\n");
+		EXPECT_TRUE(error.str().empty());
 
 		output.str("");
 		EXPECT_EQ(RunCompilerCLI({}, input, output, error), 2);

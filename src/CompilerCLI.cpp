@@ -24,6 +24,7 @@ namespace Rhenium
 					  "for stdin.\n\n"
 				   << "Options:\n"
 				   << "  -h, --help                Show this help\n"
+				   << "  -V, --version             Show compiler version\n"
 				   << "  -o PATH                   Write the linked output to PATH (default: a.out)\n"
 				   << "  -I DIR, --module-path=DIR Add a search directory for `.rhi` interfaces\n"
 				   << "      --check               Parse, type-check, and prove only\n"
@@ -134,6 +135,11 @@ namespace Rhenium
 			if (options_active && (argument == "-h" || argument == "--help"))
 			{
 				PrintUsage(standard_output);
+				return 0;
+			}
+			if (options_active && (argument == "-V" || argument == "--version"))
+			{
+				standard_output << "rheniumc 0.1.0\n";
 				return 0;
 			}
 			if (options_active && argument == "-o")

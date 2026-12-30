@@ -1128,6 +1128,17 @@ export c u64 ct_pick(secret u64 a, secret u64 b, secret u64 x, secret u64 y) {
 			EXPECT_NE(gen.llvm_ir.find("@getauxval"), std::string::npos);
 			EXPECT_NE(gen.llvm_ir.find("+aes"), std::string::npos);
 		}
+
+		// 3. Darwin arm64 cross-compile: avoids Linux-only getauxval(16).
+		{
+			LLVMCodegenOptions opts;
+			opts.target_triple = "arm64-apple-darwin";
+			opts.cpu           = "generic";
+			opts.optimize      = true;
+			LLVMCodegenResult gen = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+			EXPECT_EQ(gen.llvm_ir.find("@getauxval"), std::string::npos);
+		}
 	}
 
 	TEST(RheniumLLVMCodeGenerator, Pass10SeparatesAArch64AesFromPmullAndUsesPointerAbiForTargetFeatureVectors)

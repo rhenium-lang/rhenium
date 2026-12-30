@@ -80,9 +80,20 @@ namespace Rhenium
 			return true;
 		}
 
+		std::string TempDirectory()
+		{
+			const char* env_tmp = std::getenv("TMPDIR");
+			std::string dir     = (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : "/tmp";
+			while (dir.size() > 1 && dir.back() == '/')
+				dir.pop_back();
+			return dir;
+		}
+
 		std::string TemporaryObject(std::vector<Diagnostic>& diagnostics)
 		{
-			std::vector<char> pattern{'/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-', 'X', 'X', 'X', 'X', 'X', 'X', '\0'};
+			const std::string tmpl = TempDirectory() + "/rhenium-XXXXXX";
+			std::vector<char> pattern(tmpl.begin(), tmpl.end());
+			pattern.push_back('\0');
 			const int         descriptor = mkstemp(pattern.data());
 			if (descriptor < 0)
 			{
@@ -97,6 +108,33 @@ namespace Rhenium
 			return pattern.data();
 		}
 
+		std::string FindExecutableOnPath(std::string_view tool)
+		{
+			const char* path_env = std::getenv("PATH");
+			if (!path_env || !*path_env)
+				return {};
+			std::string_view remaining(path_env);
+			while (!remaining.empty())
+			{
+				const std::size_t sep = remaining.find(':');
+				const std::string_view dir =
+					sep == std::string_view::npos ? remaining : remaining.substr(0, sep);
+				if (!dir.empty())
+				{
+					std::string candidate(dir);
+					if (candidate.back() != '/')
+						candidate.push_back('/');
+					candidate.append(tool.data(), tool.size());
+					if (access(candidate.c_str(), X_OK) == 0)
+						return candidate;
+				}
+				if (sep == std::string_view::npos)
+					break;
+				remaining.remove_prefix(sep + 1);
+			}
+			return {};
+		}
+
 		std::string PinnedTool(std::string_view tool)
 		{
 #if defined(RHENIUM_SYSTEM_BIN_DIR)
@@ -109,6 +147,21 @@ namespace Rhenium
 			return {};
 		}
 
+		bool DriverAcceptsClangTargetFlag(std::string_view driver)
+		{
+			const std::size_t      slash = driver.find_last_of("/\\");
+			const std::string_view base  = slash == std::string_view::npos
+			                                 ? driver
+			                                 : driver.substr(slash + 1);
+			if (base.find("clang") != std::string_view::npos)
+				return true;
+#if defined(__APPLE__)
+			if (base == "cc")
+				return true;
+#endif
+			return false;
+		}
+
 		std::string LinkerDriver()
 		{
 			const char* configured = std::getenv("RHENIUM_CC");
@@ -118,7 +171,17 @@ namespace Rhenium
 				return pinned;
 			if (access("/usr/bin/clang", X_OK) == 0)
 				return "/usr/bin/clang";
-			return "clang";
+			if (std::string on_path = FindExecutableOnPath("clang"); !on_path.empty())
+				return on_path;
+			if (access("/usr/bin/cc", X_OK) == 0)
+				return "/usr/bin/cc";
+			if (std::string on_path = FindExecutableOnPath("cc"); !on_path.empty())
+				return on_path;
+			if (access("/usr/bin/gcc", X_OK) == 0)
+				return "/usr/bin/gcc";
+			if (std::string on_path = FindExecutableOnPath("gcc"); !on_path.empty())
+				return on_path;
+			return "cc";
 		}
 
 		std::string ArchiveDriver()
@@ -224,7 +287,15 @@ namespace Rhenium
 
 		std::string HostDefaultTriple()
 		{
-#if defined(__aarch64__)
+#if defined(__APPLE__)
+#if defined(__aarch64__) || defined(__arm64__)
+			return "arm64-apple-darwin";
+#elif defined(__x86_64__)
+			return "x86_64-apple-darwin";
+#else
+			return "unknown-apple-darwin";
+#endif
+#elif defined(__aarch64__)
 			return "aarch64-unknown-linux-gnu";
 #elif defined(__x86_64__)
 			return "x86_64-unknown-linux-gnu";
@@ -887,8 +958,9 @@ namespace Rhenium
 			return result;
 		}
 
-		std::vector<char> dir_pattern{'/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-', 'm', 'o', 'd', 's', '-', 'X', 'X', 'X', 'X', 'X',
-		                              'X', '\0'};
+		const std::string dir_tmpl = TempDirectory() + "/rhenium-mods-XXXXXX";
+		std::vector<char> dir_pattern(dir_tmpl.begin(), dir_tmpl.end());
+		dir_pattern.push_back('\0');
 		char*             created_dir = mkdtemp(dir_pattern.data());
 		if (!created_dir)
 		{
@@ -1013,10 +1085,27 @@ namespace Rhenium
 		std::vector<Diagnostic>&        diagnostics
 	) const
 	{
+		const char*              explicit_cc = std::getenv("RHENIUM_CC");
+		const bool               has_explicit_cc = explicit_cc != nullptr && explicit_cc[0] != '\0';
 		const std::string        driver = LinkerDriver();
 		std::vector<std::string> arguments_storage;
 		if (!target_triple.empty())
-			arguments_storage.push_back("--target=" + target_triple);
+		{
+			if (DriverAcceptsClangTargetFlag(driver))
+			{
+				arguments_storage.push_back("--target=" + target_triple);
+			}
+			else if (!has_explicit_cc && !TargetsCompatible(target_triple, HostDefaultTriple()))
+			{
+				DriverError(
+					diagnostics,
+					"linker driver `" + driver + "` does not support cross-target `--target="
+						+ target_triple + "`",
+					"install `clang` or set `RHENIUM_CC` to a target-specific cross-compiler"
+				);
+				return false;
+			}
+		}
 		if (shared)
 			arguments_storage.push_back("-shared");
 		for (const std::string& obj: object_paths)

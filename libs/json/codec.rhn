@@ -1,0 +1,1342 @@
+//! Verified iterative flat-tape RFC 8259 JSON parser and validating serializer.
+//! Zero `unsafe`, zero OS dependencies, zero recursion, and zero heap allocation.
+module json.codec;
+
+import json.number as jnum;
+import json.string as jstr;
+import std.core.buf;
+
+/// Canonical 24-byte flat-tape JSON token (`sizeof == 24`, zero padding).
+pub struct JsonToken {
+    u32 tag;
+    u32 flags;
+    u64 a;
+    u64 b;
+}
+
+/// Output metadata returned by `rhn_json_parse` (`sizeof == 32`).
+pub struct JsonParseInfo {
+    usize token_count;
+    usize string_bytes;
+    usize error_offset;
+    u32 max_depth_seen;
+    u32 reserved;
+}
+
+/// Output metadata returned by `rhn_json_serialize` (`sizeof == 32`).
+pub struct JsonWriteInfo {
+    usize bytes_needed;
+    usize bytes_written;
+    usize error_index;
+    u32 error_byte;
+    u32 reserved;
+}
+
+const usize MAX_DEPTH = 64;
+const usize MAX_INPUT_BYTES = 67_108_864;
+const usize MAX_TOKENS = 16_777_216;
+const usize MAX_OUTPUT_BYTES = 268_435_456;
+
+const u32 SRC_INPUT = 0;
+const u32 SRC_POOL = 1;
+
+const u32 TOK_NULL = 0;
+const u32 TOK_BOOL = 1;
+const u32 TOK_INT = 2;
+const u32 TOK_UINT = 3;
+const u32 TOK_FLOAT = 4;
+const u32 TOK_STRING = 5;
+const u32 TOK_KEY = 6;
+const u32 TOK_ARRAY_BEGIN = 7;
+const u32 TOK_ARRAY_END = 8;
+const u32 TOK_OBJECT_BEGIN = 9;
+const u32 TOK_OBJECT_END = 10;
+
+const u32 ERR_OK = 0;
+const u32 ERR_BUF_TOO_SMALL = 1;
+const u32 ERR_UNEXPECTED_EOF = 2;
+const u32 ERR_UNEXPECTED_TOKEN = 3;
+const u32 ERR_TRAILING_DATA = 4;
+const u32 ERR_DEPTH_LIMIT = 5;
+const u32 ERR_LIMIT_EXCEEDED = 11;
+const u32 ERR_MALFORMED_TAPE = 12;
+
+const u8 KIND_ARRAY = 1;
+const u8 KIND_OBJECT = 2;
+
+const u8 ST_VALUE = 0;
+const u8 ST_ARRAY_FIRST = 1;
+const u8 ST_ARRAY_AFTER = 2;
+const u8 ST_OBJ_FIRST = 3;
+const u8 ST_OBJ_KEY = 4;
+const u8 ST_OBJ_COLON = 5;
+const u8 ST_OBJ_AFTER = 6;
+const u8 ST_DONE = 7;
+
+bool is_json_ws(u8 c) {
+    return c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D;
+}
+
+usize skip_ws(const u8[] input, usize pos)
+requires pos <= input.len
+ensures result >= pos
+ensures result <= input.len
+{
+    usize p = pos;
+    while (p < input.len && is_json_ws(input[p]))
+    invariant p >= pos
+    invariant p <= input.len
+    decreases input.len - p {
+        p += 1;
+    }
+    return p;
+}
+
+u32 match_literal(
+    const u8[] input,
+    usize pos,
+    const u8[] lit,
+    out usize out_end,
+    out usize out_err_off
+)
+requires pos < input.len
+requires input.len <= MAX_INPUT_BYTES
+requires lit.len >= 1
+requires lit.len <= 16
+ensures out_end > pos
+ensures out_end <= input.len
+modifies out_end, out_err_off
+{
+    out_end = pos + 1;
+    out_err_off = pos;
+    for (usize i = 0; i < lit.len; i++)
+    invariant i <= lit.len
+    decreases lit.len - i {
+        if (i >= input.len - pos) {
+            out_err_off = input.len;
+            return ERR_UNEXPECTED_EOF;
+        }
+        if (input[pos + i] != lit[i]) {
+            out_err_off = pos + i;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+    }
+    const usize end = pos + lit.len;
+    if (end > input.len) {
+        out_err_off = input.len;
+        return ERR_UNEXPECTED_EOF;
+    }
+    out_end = end;
+    out_err_off = 0;
+    return ERR_OK;
+}
+
+u32 clamp_u32(usize v) {
+    if (v > usize(u32.max)) {
+        return u32.max;
+    }
+    return u32(v);
+}
+
+u32 finish_parsed_value(
+    const u8[] frame_kind,
+    u64[] frame_count,
+    usize depth,
+    out u8 out_state
+)
+requires frame_kind.len == MAX_DEPTH
+requires frame_count.len == MAX_DEPTH
+requires depth <= MAX_DEPTH
+modifies frame_count, out_state
+{
+    if (depth == 0) {
+        out_state = ST_DONE;
+        return ERR_OK;
+    }
+    const usize parent = depth - 1;
+    if (frame_count[parent] >= u64(MAX_TOKENS)) {
+        out_state = ST_DONE;
+        return ERR_LIMIT_EXCEEDED;
+    }
+    frame_count[parent] += 1;
+    out_state = frame_kind[parent] == KIND_ARRAY ? ST_ARRAY_AFTER : ST_OBJ_AFTER;
+    return ERR_OK;
+}
+
+u32 emit_byte_checked(
+    u8 b,
+    usize cur_needed,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (1 > MAX_OUTPUT_BYTES - cur_needed) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    buf.put_u8(dst, w, b);
+    out_needed = cur_needed + 1;
+    return ERR_OK;
+}
+
+u32 emit_comma_if_needed(
+    bool need_comma,
+    usize cur_needed,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    if (!need_comma) {
+        out_needed = cur_needed;
+        return ERR_OK;
+    }
+    return emit_byte_checked(b',', cur_needed, dst, w, out_needed);
+}
+
+u32 emit_literal_checked(
+    noalias const u8[] lit,
+    usize cur_needed,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (lit.len > MAX_OUTPUT_BYTES - cur_needed) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+    buf.put_slice(dst, w, lit);
+    out_needed = cur_needed + lit.len;
+    return ERR_OK;
+}
+
+u32 emit_token_string_checked(
+    JsonToken tok,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    bool replace_utf8,
+    usize cur_needed,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_needed,
+    out u32 out_err_byte
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed, out_err_byte
+{
+    out_needed = cur_needed;
+    out_err_byte = 0;
+    if (tok.flags == SRC_INPUT) {
+        if (tok.a > u64(input.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(input.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        usize delta = 0;
+        usize err_off = 0;
+        const u32 rc = jstr.write_escaped_string(
+            input[off..(off + slen)],
+            replace_utf8,
+            MAX_OUTPUT_BYTES - cur_needed,
+            dst,
+            w,
+            delta,
+            err_off
+        );
+        if (rc != ERR_OK) {
+            out_err_byte = clamp_u32(err_off);
+            return rc;
+        }
+        out_needed = cur_needed + delta;
+        return ERR_OK;
+    }
+    if (tok.flags == SRC_POOL) {
+        if (tok.a > u64(str_pool.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(str_pool.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        usize delta = 0;
+        usize err_off = 0;
+        const u32 rc = jstr.write_escaped_string(
+            str_pool[off..(off + slen)],
+            replace_utf8,
+            MAX_OUTPUT_BYTES - cur_needed,
+            dst,
+            w,
+            delta,
+            err_off
+        );
+        if (rc != ERR_OK) {
+            out_err_byte = clamp_u32(err_off);
+            return rc;
+        }
+        out_needed = cur_needed + delta;
+        return ERR_OK;
+    }
+    return ERR_MALFORMED_TAPE;
+}
+
+u32 emit_token_float_checked(
+    JsonToken tok,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    usize cur_needed,
+    noalias u8[] dst,
+    out buf.Writer w,
+    out usize out_needed
+)
+requires cur_needed <= MAX_OUTPUT_BYTES
+requires w.cap == dst.len
+ensures w.cap == dst.len
+ensures out_needed <= MAX_OUTPUT_BYTES
+modifies dst, w, out_needed
+{
+    out_needed = cur_needed;
+    if (tok.b == 0) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (tok.flags == SRC_INPUT) {
+        if (tok.a > u64(input.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(input.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        if (!jnum.validate_number_exact(input[off..(off + slen)])) {
+            return ERR_MALFORMED_TAPE;
+        }
+        if (slen > MAX_OUTPUT_BYTES - cur_needed) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        buf.put_slice(dst, w, input[off..(off + slen)]);
+        out_needed = cur_needed + slen;
+        return ERR_OK;
+    }
+    if (tok.flags == SRC_POOL) {
+        if (tok.a > u64(str_pool.len)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize off = usize(tok.a);
+        if (tok.b > u64(str_pool.len - off)) {
+            return ERR_MALFORMED_TAPE;
+        }
+        const usize slen = usize(tok.b);
+        if (!jnum.validate_number_exact(str_pool[off..(off + slen)])) {
+            return ERR_MALFORMED_TAPE;
+        }
+        if (slen > MAX_OUTPUT_BYTES - cur_needed) {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        buf.put_slice(dst, w, str_pool[off..(off + slen)]);
+        out_needed = cur_needed + slen;
+        return ERR_OK;
+    }
+    return ERR_MALFORMED_TAPE;
+}
+
+/// Parses an RFC 8259 UTF-8 JSON document into a caller-owned flat token tape (`tokens`)
+/// and unescaped string pool (`str_pool`).
+///
+/// Validates all syntax, Unicode, depth, and resource limits independently of output buffer
+/// capacities. On `RHN_JSON_ERR_BUF_TOO_SMALL`, `out_info` holds exact required sizes for retry.
+export c u32 rhn_json_parse(
+    noalias const u8[] input,
+    noalias JsonToken[] tokens,
+    noalias u8[] str_pool,
+    u32 max_depth,
+    out JsonParseInfo out_info
+)
+modifies tokens, str_pool, out_info
+{
+    out_info = {
+        .token_count = 0,
+        .string_bytes = 0,
+        .error_offset = 0,
+        .max_depth_seen = 0,
+        .reserved = 0,
+    };
+
+    if (input.len > MAX_INPUT_BYTES) {
+        out_info.error_offset = MAX_INPUT_BYTES;
+        return ERR_LIMIT_EXCEEDED;
+    }
+
+    const usize eff_max_depth =
+        (max_depth == 0 || usize(max_depth) > MAX_DEPTH) ? MAX_DEPTH : usize(max_depth);
+
+    u8[64] frame_kind;
+    usize[64] frame_open_tok;
+    u64[64] frame_count;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        frame_kind[i] = 0;
+        frame_open_tok[i] = 0;
+        frame_count[i] = 0;
+    }
+
+    buf.Writer w = { .pos = 0, .cap = str_pool.len, .overflow = false };
+    usize pos = 0;
+    usize tok_count = 0;
+    usize str_needed = 0;
+    usize depth = 0;
+    u32 max_depth_seen = 0;
+    u8 state = ST_VALUE;
+    bool buf_too_small = false;
+
+    while (pos < input.len)
+    invariant pos <= input.len
+    invariant tok_count <= pos
+    invariant tok_count <= MAX_TOKENS
+    invariant str_needed <= pos
+    invariant depth <= eff_max_depth
+    invariant eff_max_depth <= MAX_DEPTH
+    invariant w.cap == str_pool.len
+    decreases input.len - pos {
+        const usize iter_pos = pos;
+        const usize tok_start = skip_ws(input, iter_pos);
+        if (tok_start >= input.len) {
+            pos = tok_start;
+            break;
+        }
+
+        const u8 ch = input[tok_start];
+
+        if (state == ST_DONE) {
+            out_info.error_offset = tok_start;
+            return ERR_TRAILING_DATA;
+        }
+
+        if (state == ST_ARRAY_AFTER) {
+            if (ch == b',') {
+                pos = tok_start + 1;
+                state = ST_VALUE;
+                continue;
+            }
+            if (ch == b']') {
+                if (depth == 0 || frame_kind[depth - 1] != KIND_ARRAY) {
+                    out_info.error_offset = tok_start;
+                    return ERR_UNEXPECTED_TOKEN;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize d = depth - 1;
+                const usize open_idx = frame_open_tok[d];
+                const u64 elem_count = frame_count[d];
+                if (open_idx >= tok_count) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                const usize close_idx = tok_count;
+                if (open_idx < tokens.len) {
+                    tokens[open_idx].a = elem_count;
+                    tokens[open_idx].b = u64(close_idx);
+                }
+                if (close_idx < tokens.len) {
+                    tokens[close_idx] = { .tag = TOK_ARRAY_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                depth = d;
+                pos = tok_start + 1;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        if (state == ST_OBJ_AFTER) {
+            if (ch == b',') {
+                pos = tok_start + 1;
+                state = ST_OBJ_KEY;
+                continue;
+            }
+            if (ch == b'}') {
+                if (depth == 0 || frame_kind[depth - 1] != KIND_OBJECT) {
+                    out_info.error_offset = tok_start;
+                    return ERR_UNEXPECTED_TOKEN;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize d = depth - 1;
+                const usize open_idx = frame_open_tok[d];
+                const u64 elem_count = frame_count[d];
+                if (open_idx >= tok_count) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                const usize close_idx = tok_count;
+                if (open_idx < tokens.len) {
+                    tokens[open_idx].a = elem_count;
+                    tokens[open_idx].b = u64(close_idx);
+                }
+                if (close_idx < tokens.len) {
+                    tokens[close_idx] = { .tag = TOK_OBJECT_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                depth = d;
+                pos = tok_start + 1;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        if (state == ST_OBJ_COLON) {
+            if (ch == b':') {
+                pos = tok_start + 1;
+                state = ST_VALUE;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        if (state == ST_OBJ_FIRST || state == ST_OBJ_KEY) {
+            if (state == ST_OBJ_FIRST && ch == b'}') {
+                if (depth == 0 || frame_kind[depth - 1] != KIND_OBJECT) {
+                    out_info.error_offset = tok_start;
+                    return ERR_UNEXPECTED_TOKEN;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                const usize d = depth - 1;
+                const usize open_idx = frame_open_tok[d];
+                const u64 elem_count = frame_count[d];
+                if (open_idx >= tok_count) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                const usize close_idx = tok_count;
+                if (open_idx < tokens.len) {
+                    tokens[open_idx].a = elem_count;
+                    tokens[open_idx].b = u64(close_idx);
+                }
+                if (close_idx < tokens.len) {
+                    tokens[close_idx] = { .tag = TOK_OBJECT_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                depth = d;
+                pos = tok_start + 1;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            if (ch == b'"') {
+                const usize pool_off = str_needed;
+                usize pool_delta = 0;
+                usize str_end = tok_start + 1;
+                bool used_pool = false;
+                usize err_off = tok_start;
+                const u32 rc = jstr.scan_and_unescape_string(
+                    input,
+                    tok_start,
+                    str_pool,
+                    w,
+                    pool_delta,
+                    str_end,
+                    used_pool,
+                    err_off
+                );
+                if (rc != ERR_OK) {
+                    out_info.error_offset = err_off;
+                    return rc;
+                }
+                if (tok_count >= MAX_TOKENS) {
+                    out_info.error_offset = tok_start;
+                    return ERR_LIMIT_EXCEEDED;
+                }
+                if (used_pool) {
+                    if (tok_count < tokens.len) {
+                        tokens[tok_count] = { .tag = TOK_KEY, .flags = SRC_POOL, .a = u64(pool_off), .b = u64(pool_delta) };
+                    } else {
+                        buf_too_small = true;
+                    }
+                    str_needed = pool_off + pool_delta;
+                    tok_count += 1;
+                    pos = str_end;
+                    state = ST_OBJ_COLON;
+                    continue;
+                }
+                if (str_end - tok_start < 2) {
+                    out_info.error_offset = tok_start;
+                    return ERR_MALFORMED_TAPE;
+                }
+                if (tok_count < tokens.len) {
+                    tokens[tok_count] = { .tag = TOK_KEY, .flags = SRC_INPUT, .a = u64(tok_start + 1), .b = u64(str_end - tok_start - 2) };
+                } else {
+                    buf_too_small = true;
+                }
+                tok_count += 1;
+                pos = str_end;
+                state = ST_OBJ_COLON;
+                continue;
+            }
+            out_info.error_offset = tok_start;
+            return ERR_UNEXPECTED_TOKEN;
+        }
+
+        // ST_VALUE or ST_ARRAY_FIRST
+        if (state == ST_ARRAY_FIRST && ch == b']') {
+            if (depth == 0 || frame_kind[depth - 1] != KIND_ARRAY) {
+                out_info.error_offset = tok_start;
+                return ERR_UNEXPECTED_TOKEN;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            const usize d = depth - 1;
+            const usize open_idx = frame_open_tok[d];
+            const u64 elem_count = frame_count[d];
+            if (open_idx >= tok_count) {
+                out_info.error_offset = tok_start;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize close_idx = tok_count;
+            if (open_idx < tokens.len) {
+                tokens[open_idx].a = elem_count;
+                tokens[open_idx].b = u64(close_idx);
+            }
+            if (close_idx < tokens.len) {
+                tokens[close_idx] = { .tag = TOK_ARRAY_END, .flags = 0, .a = u64(open_idx), .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            depth = d;
+            pos = tok_start + 1;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'[') {
+            if (depth >= eff_max_depth) {
+                out_info.error_offset = tok_start;
+                return ERR_DEPTH_LIMIT;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_ARRAY_BEGIN, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            frame_kind[depth] = KIND_ARRAY;
+            frame_open_tok[depth] = tok_count;
+            frame_count[depth] = 0;
+            tok_count += 1;
+            depth += 1;
+            const u32 d32 = u32(depth);
+            if (d32 > max_depth_seen) {
+                max_depth_seen = d32;
+            }
+            pos = tok_start + 1;
+            state = ST_ARRAY_FIRST;
+            continue;
+        }
+
+        if (ch == b'{') {
+            if (depth >= eff_max_depth) {
+                out_info.error_offset = tok_start;
+                return ERR_DEPTH_LIMIT;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_OBJECT_BEGIN, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            frame_kind[depth] = KIND_OBJECT;
+            frame_open_tok[depth] = tok_count;
+            frame_count[depth] = 0;
+            tok_count += 1;
+            depth += 1;
+            const u32 d32 = u32(depth);
+            if (d32 > max_depth_seen) {
+                max_depth_seen = d32;
+            }
+            pos = tok_start + 1;
+            state = ST_OBJ_FIRST;
+            continue;
+        }
+
+        if (ch == b'"') {
+            const usize pool_off = str_needed;
+            usize pool_delta = 0;
+            usize str_end = tok_start + 1;
+            bool used_pool = false;
+            usize err_off = tok_start;
+            const u32 rc = jstr.scan_and_unescape_string(
+                input,
+                tok_start,
+                str_pool,
+                w,
+                pool_delta,
+                str_end,
+                used_pool,
+                err_off
+            );
+            if (rc != ERR_OK) {
+                out_info.error_offset = err_off;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (used_pool) {
+                if (tok_count < tokens.len) {
+                    tokens[tok_count] = { .tag = TOK_STRING, .flags = SRC_POOL, .a = u64(pool_off), .b = u64(pool_delta) };
+                } else {
+                    buf_too_small = true;
+                }
+                str_needed = pool_off + pool_delta;
+                tok_count += 1;
+                pos = str_end;
+                u8 next_st = ST_DONE;
+                const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+                if (frc != ERR_OK) {
+                    out_info.error_offset = tok_start;
+                    return frc;
+                }
+                state = next_st;
+                continue;
+            }
+            if (str_end - tok_start < 2) {
+                out_info.error_offset = tok_start;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_STRING, .flags = SRC_INPUT, .a = u64(tok_start + 1), .b = u64(str_end - tok_start - 2) };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = str_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b't') {
+            usize lit_end = tok_start + 1;
+            usize err_off = tok_start;
+            const u32 rc = match_literal(input, tok_start, b"true", lit_end, err_off);
+            if (rc != ERR_OK) {
+                out_info.error_offset = err_off;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_BOOL, .flags = 0, .a = 1, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = lit_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'f') {
+            usize lit_end = tok_start + 1;
+            usize err_off = tok_start;
+            const u32 rc = match_literal(input, tok_start, b"false", lit_end, err_off);
+            if (rc != ERR_OK) {
+                out_info.error_offset = err_off;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_BOOL, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = lit_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'n') {
+            usize lit_end = tok_start + 1;
+            usize err_off = tok_start;
+            const u32 rc = match_literal(input, tok_start, b"null", lit_end, err_off);
+            if (rc != ERR_OK) {
+                out_info.error_offset = err_off;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                tokens[tok_count] = { .tag = TOK_NULL, .flags = 0, .a = 0, .b = 0 };
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = lit_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        if (ch == b'-' || (ch >= b'0' && ch <= b'9')) {
+            usize num_end = tok_start + 1;
+            u32 num_tag = TOK_FLOAT;
+            u64 num_payload = 0;
+            const u32 rc = jnum.scan_and_classify_number(
+                input,
+                tok_start,
+                num_end,
+                num_tag,
+                num_payload
+            );
+            if (rc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return rc;
+            }
+            if (tok_count >= MAX_TOKENS) {
+                out_info.error_offset = tok_start;
+                return ERR_LIMIT_EXCEEDED;
+            }
+            if (tok_count < tokens.len) {
+                if (num_tag == TOK_FLOAT) {
+                    tokens[tok_count] = { .tag = TOK_FLOAT, .flags = SRC_INPUT, .a = u64(tok_start), .b = u64(num_end - tok_start) };
+                } else {
+                    tokens[tok_count] = { .tag = num_tag, .flags = 0, .a = num_payload, .b = 0 };
+                }
+            } else {
+                buf_too_small = true;
+            }
+            tok_count += 1;
+            pos = num_end;
+            u8 next_st = ST_DONE;
+            const u32 frc = finish_parsed_value(frame_kind, frame_count, depth, next_st);
+            if (frc != ERR_OK) {
+                out_info.error_offset = tok_start;
+                return frc;
+            }
+            state = next_st;
+            continue;
+        }
+
+        out_info.error_offset = tok_start;
+        return ERR_UNEXPECTED_TOKEN;
+    }
+
+    if (state != ST_DONE || depth != 0) {
+        out_info.error_offset = input.len;
+        return ERR_UNEXPECTED_EOF;
+    }
+
+    out_info = {
+        .token_count = tok_count,
+        .string_bytes = str_needed,
+        .error_offset = 0,
+        .max_depth_seen = max_depth_seen,
+        .reserved = 0,
+    };
+
+    if (buf_too_small || w.overflow) {
+        return ERR_BUF_TOO_SMALL;
+    }
+    if (w.pos != str_needed) {
+        return ERR_MALFORMED_TAPE;
+    }
+    return ERR_OK;
+}
+
+/// Validates and serializes a flat token tape (`tokens`) backed by dual provenance slices
+/// (`input` for `SRC_INPUT=0`, `str_pool` for `SRC_POOL=1`) into compact RFC 8259 JSON.
+export c u32 rhn_json_serialize(
+    noalias const JsonToken[] tokens,
+    noalias const u8[] input,
+    noalias const u8[] str_pool,
+    u32 flags,
+    noalias u8[] output,
+    out JsonWriteInfo out_info
+)
+modifies output, out_info
+{
+    out_info = {
+        .bytes_needed = 0,
+        .bytes_written = 0,
+        .error_index = 0,
+        .error_byte = 0,
+        .reserved = 0,
+    };
+
+    if (flags > 1) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (tokens.len == 0) {
+        return ERR_MALFORMED_TAPE;
+    }
+    if (tokens.len > MAX_TOKENS) {
+        return ERR_LIMIT_EXCEEDED;
+    }
+
+    const bool replace_utf8 = flags == 1;
+
+    u8[64] f_kind;
+    usize[64] f_open_idx;
+    u64[64] f_expected_end;
+    u64[64] f_decl_count;
+    u64[64] f_actual_count;
+    bool[64] f_expect_val;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        f_kind[i] = 0;
+        f_open_idx[i] = 0;
+        f_expected_end[i] = 0;
+        f_decl_count[i] = 0;
+        f_actual_count[i] = 0;
+        f_expect_val[i] = false;
+    }
+
+    buf.Writer w = { .pos = 0, .cap = output.len, .overflow = false };
+    usize needed = 0;
+    usize depth = 0;
+    bool root_done = false;
+
+    for (usize idx = 0; idx < tokens.len; idx++)
+    invariant idx <= tokens.len
+    invariant depth <= MAX_DEPTH
+    invariant needed <= MAX_OUTPUT_BYTES
+    invariant w.cap == output.len
+    decreases tokens.len - idx {
+        if (root_done) {
+            out_info.error_index = idx;
+            return ERR_MALFORMED_TAPE;
+        }
+
+        const JsonToken tok = tokens[idx];
+
+        if (tok.tag == TOK_ARRAY_END) {
+            if (tok.flags != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth == 0 || f_kind[depth - 1] != KIND_ARRAY) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize d = depth - 1;
+            if (tok.a != u64(f_open_idx[d]) || f_expected_end[d] != u64(idx) || f_decl_count[d] != f_actual_count[d]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            usize next_needed = needed;
+            const u32 rc = emit_byte_checked(b']', needed, output, w, next_needed);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = next_needed;
+            depth = d;
+            if (depth == 0) {
+                root_done = true;
+            } else {
+                const usize parent = depth - 1;
+                if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                    out_info.error_index = idx;
+                    return ERR_MALFORMED_TAPE;
+                }
+                f_actual_count[parent] += 1;
+                if (f_kind[parent] == KIND_OBJECT) {
+                    f_expect_val[parent] = false;
+                }
+            }
+            continue;
+        }
+
+        if (tok.tag == TOK_OBJECT_END) {
+            if (tok.flags != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth == 0 || f_kind[depth - 1] != KIND_OBJECT || f_expect_val[depth - 1]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize d = depth - 1;
+            if (tok.a != u64(f_open_idx[d]) || f_expected_end[d] != u64(idx) || f_decl_count[d] != f_actual_count[d]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            usize next_needed = needed;
+            const u32 rc = emit_byte_checked(b'}', needed, output, w, next_needed);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = next_needed;
+            depth = d;
+            if (depth == 0) {
+                root_done = true;
+            } else {
+                const usize parent = depth - 1;
+                if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                    out_info.error_index = idx;
+                    return ERR_MALFORMED_TAPE;
+                }
+                f_actual_count[parent] += 1;
+                if (f_kind[parent] == KIND_OBJECT) {
+                    f_expect_val[parent] = false;
+                }
+            }
+            continue;
+        }
+
+        if (tok.tag == TOK_KEY) {
+            if (depth == 0 || f_kind[depth - 1] != KIND_OBJECT || f_expect_val[depth - 1]) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const usize cur = depth - 1;
+            usize n1 = needed;
+            const u32 crc = emit_comma_if_needed(f_actual_count[cur] > 0, needed, output, w, n1);
+            if (crc != ERR_OK) {
+                out_info.error_index = idx;
+                return crc;
+            }
+            usize n2 = n1;
+            u32 err_b = 0;
+            const u32 src_rc = emit_token_string_checked(
+                tok,
+                input,
+                str_pool,
+                replace_utf8,
+                n1,
+                output,
+                w,
+                n2,
+                err_b
+            );
+            if (src_rc != ERR_OK) {
+                out_info.error_index = idx;
+                out_info.error_byte = err_b;
+                return src_rc;
+            }
+            usize n3 = n2;
+            const u32 colon_rc = emit_byte_checked(b':', n2, output, w, n3);
+            if (colon_rc != ERR_OK) {
+                out_info.error_index = idx;
+                return colon_rc;
+            }
+            needed = n3;
+            f_expect_val[cur] = true;
+            continue;
+        }
+
+        // Value token: check parent context and optional array comma.
+        bool need_arr_comma = false;
+        if (depth > 0) {
+            const usize cur = depth - 1;
+            if (f_kind[cur] == KIND_OBJECT) {
+                if (!f_expect_val[cur]) {
+                    out_info.error_index = idx;
+                    return ERR_MALFORMED_TAPE;
+                }
+            } else {
+                need_arr_comma = f_actual_count[cur] > 0;
+            }
+        }
+        usize cur_needed = needed;
+        const u32 comma_rc = emit_comma_if_needed(need_arr_comma, needed, output, w, cur_needed);
+        if (comma_rc != ERR_OK) {
+            out_info.error_index = idx;
+            return comma_rc;
+        }
+
+        if (tok.tag == TOK_ARRAY_BEGIN) {
+            if (tok.flags != 0 || tok.a > u64(MAX_TOKENS) || tok.b <= u64(idx) || tok.b >= u64(tokens.len)) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth >= MAX_DEPTH) {
+                out_info.error_index = idx;
+                return ERR_DEPTH_LIMIT;
+            }
+            usize n1 = cur_needed;
+            const u32 rc = emit_byte_checked(b'[', cur_needed, output, w, n1);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = n1;
+            f_kind[depth] = KIND_ARRAY;
+            f_open_idx[depth] = idx;
+            f_expected_end[depth] = tok.b;
+            f_decl_count[depth] = tok.a;
+            f_actual_count[depth] = 0;
+            f_expect_val[depth] = false;
+            depth += 1;
+            continue;
+        }
+
+        if (tok.tag == TOK_OBJECT_BEGIN) {
+            if (tok.flags != 0 || tok.a > u64(MAX_TOKENS) || tok.b <= u64(idx) || tok.b >= u64(tokens.len)) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (depth >= MAX_DEPTH) {
+                out_info.error_index = idx;
+                return ERR_DEPTH_LIMIT;
+            }
+            usize n1 = cur_needed;
+            const u32 rc = emit_byte_checked(b'{', cur_needed, output, w, n1);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            needed = n1;
+            f_kind[depth] = KIND_OBJECT;
+            f_open_idx[depth] = idx;
+            f_expected_end[depth] = tok.b;
+            f_decl_count[depth] = tok.a;
+            f_actual_count[depth] = 0;
+            f_expect_val[depth] = false;
+            depth += 1;
+            continue;
+        }
+
+        // Scalar value tokens.
+        usize after_val = cur_needed;
+        if (tok.tag == TOK_NULL) {
+            if (tok.flags != 0 || tok.a != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            const u32 rc = emit_literal_checked(b"null", cur_needed, output, w, after_val);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+        } else if (tok.tag == TOK_BOOL) {
+            if (tok.flags != 0 || tok.a > 1 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            if (tok.a == 1) {
+                const u32 rc = emit_literal_checked(b"true", cur_needed, output, w, after_val);
+                if (rc != ERR_OK) {
+                    out_info.error_index = idx;
+                    return rc;
+                }
+            } else {
+                const u32 rc = emit_literal_checked(b"false", cur_needed, output, w, after_val);
+                if (rc != ERR_OK) {
+                    out_info.error_index = idx;
+                    return rc;
+                }
+            }
+        } else if (tok.tag == TOK_INT) {
+            if (tok.flags != 0 || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            i64 iv = 0;
+            wrapping {
+                iv = i64(tok.a);
+            }
+            usize delta = 0;
+            const u32 rc = jnum.write_i64_checked(iv, MAX_OUTPUT_BYTES - cur_needed, output, w, delta);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            after_val = cur_needed + delta;
+        } else if (tok.tag == TOK_UINT) {
+            if (tok.flags != 0 || tok.a <= u64(i64.max) || tok.b != 0) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            usize delta = 0;
+            const u32 rc = jnum.write_u64_checked(tok.a, MAX_OUTPUT_BYTES - cur_needed, output, w, delta);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+            after_val = cur_needed + delta;
+        } else if (tok.tag == TOK_FLOAT) {
+            const u32 rc = emit_token_float_checked(tok, input, str_pool, cur_needed, output, w, after_val);
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                return rc;
+            }
+        } else if (tok.tag == TOK_STRING) {
+            u32 err_b = 0;
+            const u32 rc = emit_token_string_checked(
+                tok,
+                input,
+                str_pool,
+                replace_utf8,
+                cur_needed,
+                output,
+                w,
+                after_val,
+                err_b
+            );
+            if (rc != ERR_OK) {
+                out_info.error_index = idx;
+                out_info.error_byte = err_b;
+                return rc;
+            }
+        } else {
+            out_info.error_index = idx;
+            return ERR_MALFORMED_TAPE;
+        }
+
+        if (after_val > MAX_OUTPUT_BYTES) {
+            out_info.error_index = idx;
+            return ERR_LIMIT_EXCEEDED;
+        }
+        needed = after_val;
+
+        if (depth == 0) {
+            root_done = true;
+        } else {
+            const usize parent = depth - 1;
+            if (f_actual_count[parent] >= u64(MAX_TOKENS)) {
+                out_info.error_index = idx;
+                return ERR_MALFORMED_TAPE;
+            }
+            f_actual_count[parent] += 1;
+            if (f_kind[parent] == KIND_OBJECT) {
+                f_expect_val[parent] = false;
+            }
+        }
+    }
+
+    if (depth != 0 || !root_done) {
+        out_info.error_index = tokens.len;
+        return ERR_MALFORMED_TAPE;
+    }
+
+    if (w.overflow) {
+        out_info = {
+            .bytes_needed = needed,
+            .bytes_written = 0,
+            .error_index = 0,
+            .error_byte = 0,
+            .reserved = 0,
+        };
+        return ERR_BUF_TOO_SMALL;
+    }
+    if (w.pos != needed) {
+        out_info.error_index = tokens.len;
+        return ERR_MALFORMED_TAPE;
+    }
+
+    out_info = {
+        .bytes_needed = needed,
+        .bytes_written = w.pos,
+        .error_index = 0,
+        .error_byte = 0,
+        .reserved = 0,
+    };
+    return ERR_OK;
+}

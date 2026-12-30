@@ -141,8 +141,9 @@ The extension prefers `rhenium-lsp`, then can build
 ## System dependencies and package
 
 `system-llvm` supplies LLVM headers and the runtime library location.
-GoogleTest and optional backward-cpp are external dependencies
-of their respective test/server targets.
+GoogleTest and backward-cpp are normal repository dependencies of their
+respective test/server targets; JSON parsing and serialization are provided by
+the in-tree verified Rhenium library `libs/json/`.
 
 ```bash
 make

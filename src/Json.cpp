@@ -18,6 +18,8 @@
 
 #if defined(__APPLE__)
 #include <xlocale.h>
+#elif !defined(_WIN32)
+#include <locale.h>
 #endif
 
 namespace Rhenium
@@ -129,8 +131,14 @@ namespace Rhenium
 		}
 
 		template<typename FloatT>
-		bool TryFromCharsFloat(std::string_view lexeme, FloatT& out_val, bool& attempted) noexcept
+		bool TryFromCharsFloat(
+			std::string_view lexeme,
+			FloatT&          out_val,
+			bool&            attempted,
+			bool&            out_of_range
+		) noexcept
 		{
+			out_of_range = false;
 #if RHENIUM_LIBCPP_CAN_FLOAT_FROM_CHARS
 			if constexpr (HasFloatFromChars<FloatT>::value)
 			{
@@ -139,6 +147,13 @@ namespace Rhenium
 				const char* const last  = first + lexeme.size();
 				FloatT            val   = 0;
 				const auto        res   = std::from_chars(first, last, val);
+				if (res.ec == std::errc::result_out_of_range)
+				{
+					// GCC 11 libstdc++ (PR102247) returns `result_out_of_range` for valid
+					// nonzero binary64 subnormals such as `1e-308` and `5e-324`.
+					out_of_range = true;
+					return false;
+				}
 				if (res.ec != std::errc{} || res.ptr != last || !std::isfinite(val))
 					return false;
 				out_val = val;
@@ -175,20 +190,21 @@ namespace Rhenium
 		{
 			if (lexeme.empty())
 				return false;
-			double parsed    = 0.0;
-			bool   attempted = false;
-			if (TryFromCharsFloat<double>(lexeme, parsed, attempted))
+			double parsed       = 0.0;
+			bool   attempted    = false;
+			bool   out_of_range = false;
+			if (TryFromCharsFloat<double>(lexeme, parsed, attempted, out_of_range))
 			{
 				out_val = parsed;
 				return true;
 			}
-			if (attempted)
+			if (attempted && !out_of_range)
 				return false;
 
-#if defined(__APPLE__)
-			// Apple's `strtod_l(..., nullptr)` uses the C locale and returns correctly rounded
-			// nonzero subnormals (e.g. `1e-308`, `5e-324`) even while setting `errno = ERANGE`,
-			// whereas libc++ `std::istringstream` treats `ERANGE` as a parse failure.
+#if !defined(_WIN32)
+			// C-locale `strtod_l` returns correctly rounded nonzero subnormals (e.g. `1e-308`,
+			// `5e-324`) even while setting `errno = ERANGE`, covering both older Apple libc++
+			// (no float `from_chars`) and GCC 11 libstdc++ PR102247 (subnormal `result_out_of_range`).
 			char        stack_buf[128];
 			std::string heap_buf;
 			const char* cstr = nullptr;
@@ -204,7 +220,24 @@ namespace Rhenium
 				cstr = heap_buf.c_str();
 			}
 			char* end = nullptr;
-			parsed    = strtod_l(cstr, &end, nullptr);
+#if defined(__APPLE__)
+			parsed = strtod_l(cstr, &end, nullptr);
+#else
+			struct CLocaleGuard
+			{
+				locale_t loc = static_cast<locale_t>(0);
+				CLocaleGuard() noexcept : loc(newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0))) {}
+				~CLocaleGuard() noexcept
+				{
+					if (loc != static_cast<locale_t>(0))
+						freelocale(loc);
+				}
+			};
+			static const CLocaleGuard c_locale;
+			if (c_locale.loc == static_cast<locale_t>(0))
+				return false;
+			parsed = strtod_l(cstr, &end, c_locale.loc);
+#endif
 			if (end != cstr + lexeme.size() || !std::isfinite(parsed))
 				return false;
 #else

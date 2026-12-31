@@ -1,5 +1,7 @@
 #include "VerificationProver.h"
 
+#include "PlatformThread.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -6991,7 +6993,8 @@ namespace Rhenium
 									seen.push_back(canon);
 									while (!work.empty() && seen.size() < 24)
 									{
-										const auto [cur, strict_so_far] = work.back();
+										const TermId cur           = work.back().first;
+										const bool   strict_so_far = work.back().second;
 										work.pop_back();
 										auto apply_upper = [&](const Interval& uiv, bool strict)
 										{
@@ -21403,12 +21406,12 @@ namespace Rhenium
 
 		if (!uncached_slots.empty())
 		{
-			std::vector<std::thread> workers;
+			std::vector<SizedThread> workers;
 			workers.reserve(worker_count - 1);
 			for (std::size_t t = 1; t < worker_count; ++t)
 				workers.emplace_back(worker_loop);
 			worker_loop();
-			for (std::thread& t: workers)
+			for (SizedThread& t: workers)
 				t.join();
 		}
 

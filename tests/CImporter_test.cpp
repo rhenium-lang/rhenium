@@ -59,6 +59,8 @@ namespace
 
 	std::string FindClang()
 	{
+		if (const char* configured = std::getenv("RHENIUM_CC"); configured && *configured)
+			return configured;
 #if defined(RHENIUM_SYSTEM_BIN_DIR)
 		const std::string pinned = std::string(RHENIUM_SYSTEM_BIN_DIR) + "/clang";
 		if (access(pinned.c_str(), X_OK) == 0)
@@ -888,6 +890,46 @@ int pdos_fn(const int* const p MY_PDOS);
 			std::vector<Diagnostic> parse_diags;
 			EXPECT_FALSE(ParseCApiSpec("c_api bad { /* unterminated", parsed_spec, parse_diags));
 			EXPECT_TRUE(HasErrors(parse_diags));
+		}
+
+		// Darwin Mach-O identity `__asm("_fn")` (used by Apple SDK `__DARWIN_ALIAS_I` on arm64)
+		// is accepted on Darwin targets, while non-identity redirects (`$INODE64`, missing `_`,
+		// custom symbols, or ELF `_fn`) remain rejected.
+		{
+			WriteFile(temp.Path() / "darwin_asm.h", R"c(
+int darwin_id(int x) __asm("_darwin_id");
+int darwin_no_us(int x) __asm("darwin_no_us");
+int darwin_inode(int x) __asm("_darwin_inode$INODE64");
+)c");
+			CImportOptions darwin_opts;
+			darwin_opts.target_triple = "arm64-apple-darwin";
+
+			CApiSpec ok_spec;
+			ok_spec.module_name  = "c.darwin_ok";
+			ok_spec.headers      = {"darwin_asm.h"};
+			ok_spec.include_dirs = {temp.Path().string()};
+			ok_spec.imports      = {"darwin_id"};
+			const CImportResult ok_res = ImportCApi(ok_spec, darwin_opts);
+			ASSERT_FALSE(HasErrors(ok_res.diagnostics))
+				<< (ok_res.diagnostics.empty() ? "" : ok_res.diagnostics.front().message);
+			EXPECT_NE(ok_res.summary.find("i32 darwin_id(i32 x);"), std::string::npos)
+				<< ok_res.summary;
+
+			for (const char* bad_sym: {"darwin_no_us", "darwin_inode"})
+			{
+				CApiSpec bad_spec;
+				bad_spec.module_name  = "c.darwin_bad";
+				bad_spec.headers      = {"darwin_asm.h"};
+				bad_spec.include_dirs = {temp.Path().string()};
+				bad_spec.imports      = {bad_sym};
+				EXPECT_TRUE(HasErrors(ImportCApi(bad_spec, darwin_opts).diagnostics))
+					<< "expected Darwin rejection for `" << bad_sym << "`";
+			}
+
+			// On ELF, `__asm("_darwin_id")` IS a redirect away from `darwin_id` and MUST fail.
+			CImportOptions elf_opts;
+			elf_opts.target_triple = "x86_64-unknown-linux-gnu";
+			EXPECT_TRUE(HasErrors(ImportCApi(ok_spec, elf_opts).diagnostics));
 		}
 	}
 }  // namespace

@@ -271,6 +271,68 @@ namespace Rhenium
 #endif
 		}
 
+		bool IsDarwinTargetTriple(std::string_view triple)
+		{
+			return triple.find("darwin") != std::string_view::npos
+			    || triple.find("apple") != std::string_view::npos
+			    || triple.find("macos") != std::string_view::npos;
+		}
+
+#if defined(__APPLE__)
+		std::string FindDarwinSdkSysroot()
+		{
+			namespace fs = std::filesystem;
+			auto valid_sdk = [](const fs::path& p)
+			{
+				std::error_code ec;
+				return !p.empty() && fs::is_directory(p / "usr" / "include", ec);
+			};
+
+			if (const char* env_sdk = std::getenv("SDKROOT"); env_sdk && *env_sdk)
+			{
+				const fs::path p(env_sdk);
+				if (valid_sdk(p))
+					return p.string();
+			}
+
+			static constexpr const char* kDirectSdks[] = {
+				"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+				"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+			};
+			for (const char* cand: kDirectSdks)
+			{
+				if (valid_sdk(cand))
+					return cand;
+			}
+
+			static constexpr const char* kSdkDirs[] = {
+				"/Library/Developer/CommandLineTools/SDKs",
+				"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs",
+			};
+			for (const char* dir: kSdkDirs)
+			{
+				std::error_code ec;
+				if (!fs::is_directory(dir, ec))
+					continue;
+				std::vector<std::string> found;
+				for (const auto& entry: fs::directory_iterator(dir, ec))
+				{
+					if (!entry.is_directory(ec))
+						continue;
+					const std::string name = entry.path().filename().string();
+					if (name.rfind("MacOSX", 0) == 0 && valid_sdk(entry.path()))
+						found.push_back(entry.path().string());
+				}
+				if (!found.empty())
+				{
+					std::sort(found.begin(), found.end());
+					return found.back();
+				}
+			}
+			return {};
+		}
+#endif
+
 		std::string FindClangBuiltinIncludeDir(
 			unsigned           libclang_major,
 			const std::string& loaded_lib_dir
@@ -1276,6 +1338,16 @@ namespace Rhenium
 		};
 		if (!options.sysroot.empty())
 			clang_args.push_back("--sysroot=" + options.sysroot);
+#if defined(__APPLE__)
+		else if (IsDarwinTargetTriple(target))
+		{
+			if (const std::string sdk = FindDarwinSdkSysroot(); !sdk.empty())
+			{
+				clang_args.push_back("-isysroot");
+				clang_args.push_back(sdk);
+			}
+		}
+#endif
 		if (const std::string builtin_inc = FindClangBuiltinIncludeDir(
 				LibClang().MajorVersion(),
 				LibClang().LoadedLibDir()
@@ -1961,15 +2033,19 @@ namespace Rhenium
 			return hit;
 		};
 
+		const bool is_darwin_target = IsDarwinTargetTriple(target);
+
 		for (const std::string& sym: function_imports)
 		{
-			const auto& decls = collected.function_decls.at(sym);
-			bool        non_external_linkage = false;
-			bool        has_asm_label        = false;
-			bool        has_non_plain_mangle = false;
-			bool        has_pass_obj_size    = false;
-			CXCursor    best_cursor          = decls.front();
-			int         best_rank            = -1;
+			const auto&       decls = collected.function_decls.at(sym);
+			const std::string expected_plain_sym =
+				is_darwin_target ? ("_" + sym) : sym;
+			bool     non_external_linkage = false;
+			bool     has_asm_label        = false;
+			bool     has_non_plain_mangle = false;
+			bool     has_pass_obj_size    = false;
+			CXCursor best_cursor          = decls.front();
+			int      best_rank            = -1;
 
 			for (const CXCursor& cur: decls)
 			{
@@ -1979,22 +2055,36 @@ namespace Rhenium
 				    || LibClang().clang_Cursor_isFunctionInlined(cur) != 0)
 					non_external_linkage = true;
 
+				// Reject custom `__asm__` symbol redirects while permitting exact identity
+				// labels emitted by platform headers (e.g., Apple SDK `__DARWIN_ALIAS_I(opendir)`
+				// expanding to `__asm("_opendir")` on arm64-apple-darwin).
+				struct AsmLabelCheckCtx
+				{
+					const std::string* expected_sym;
+					bool*              found_redirect;
+				} asm_ctx{&expected_plain_sym, &has_asm_label};
 				LibClang().clang_visitChildren(
 					cur,
 					[](CXCursor child, CXCursor, CXClientData data) -> CXChildVisitResult
 					{
 						if (LibClang().clang_getCursorKind(child) == CXCursor_AsmLabelAttr)
 						{
-							*static_cast<bool*>(data) = true;
-							return CXChildVisit_Break;
+							auto*             ctx = static_cast<AsmLabelCheckCtx*>(data);
+							const std::string label =
+								ToStdString(LibClang().clang_getCursorSpelling(child));
+							if (label != *ctx->expected_sym)
+							{
+								*ctx->found_redirect = true;
+								return CXChildVisit_Break;
+							}
 						}
 						return CXChildVisit_Continue;
 					},
-					&has_asm_label
+					&asm_ctx
 				);
 
 				const std::string mangled = ToStdString(LibClang().clang_Cursor_getMangling(cur));
-				if (!mangled.empty() && mangled != sym && mangled != ("_" + sym))
+				if (!mangled.empty() && mangled != expected_plain_sym)
 					has_non_plain_mangle = true;
 
 				const int n_p = LibClang().clang_Cursor_getNumArguments(cur);

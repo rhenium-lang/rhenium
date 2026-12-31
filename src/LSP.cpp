@@ -8,6 +8,7 @@
 #include "LspSourceText.h"
 #include "ModuleInterface.h"
 #include "Parser.h"
+#include "PlatformThread.h"
 #include "ProofCache.h"
 #include "Semantics.h"
 #include "Source.h"
@@ -3245,7 +3246,7 @@ namespace
 			, m_options(std::move(options))
 		{
 			if (m_async_proving)
-				m_proof_worker = std::thread([this]() { ProofWorkerLoop(); });
+				m_proof_worker = SizedThread([this]() { ProofWorkerLoop(); });
 		}
 
 		~LspServer() { StopWorker(); }
@@ -4814,7 +4815,7 @@ namespace
 		std::deque<ProofJob>                                                m_queue;
 		bool                                                                m_stop_worker = false;
 		bool                                                                m_worker_busy = false;
-		std::thread                                                         m_proof_worker;
+		SizedThread                                                         m_proof_worker;
 	};
 
 	enum class FrameStatus

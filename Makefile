@@ -161,26 +161,29 @@ endif
 # -------------------------------------------------------------------------
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
-  HOST_OS             := windows
-  EXE                 := .exe
-  DL_LIBS             :=
-  PTHREAD_LIBS        := -pthread
-  RPATH_FLAG           =
-  GC_SECTIONS_LDFLAGS := -Wl,--gc-sections
+  HOST_OS              := windows
+  EXE                  := .exe
+  DL_LIBS              :=
+  PTHREAD_LIBS         := -pthread
+  RPATH_FLAG            =
+  GC_SECTIONS_LDFLAGS  := -Wl,--gc-sections
+  DARWIN_STACK_LDFLAGS :=
 else ifeq ($(UNAME_S),Darwin)
-  HOST_OS             := darwin
-  EXE                 :=
-  DL_LIBS             :=
-  PTHREAD_LIBS        := -pthread
-  RPATH_FLAG           = -Wl,-rpath,$(1)
-  GC_SECTIONS_LDFLAGS := -Wl,-dead_strip
+  HOST_OS              := darwin
+  EXE                  :=
+  DL_LIBS              :=
+  PTHREAD_LIBS         := -pthread
+  RPATH_FLAG            = -Wl,-rpath,$(1)
+  GC_SECTIONS_LDFLAGS  := -Wl,-dead_strip
+  DARWIN_STACK_LDFLAGS := -Wl,-stack_size,0x1000000
 else
-  HOST_OS             := linux
-  EXE                 :=
-  DL_LIBS             := -ldl
-  PTHREAD_LIBS        := -pthread
-  RPATH_FLAG           = -Wl,-rpath,$(1)
-  GC_SECTIONS_LDFLAGS := -Wl,--gc-sections
+  HOST_OS              := linux
+  EXE                  :=
+  DL_LIBS              := -ldl
+  PTHREAD_LIBS         := -pthread
+  RPATH_FLAG            = -Wl,-rpath,$(1)
+  GC_SECTIONS_LDFLAGS  := -Wl,--gc-sections
+  DARWIN_STACK_LDFLAGS :=
 endif
 
 # -------------------------------------------------------------------------
@@ -396,7 +399,7 @@ BASE_CPPFLAGS         := -Isrc -I$(GENERATED_DIR)
 PROOF_KERNEL_CXXFLAGS := -std=c++17 $(MODE_FLAGS) $(WARN_FLAGS) $(SAN_FLAGS) $(PTHREAD_LIBS) $(CXXFLAGS) $(EXTRA_CXXFLAGS)
 BASE_CXXFLAGS         := $(PROOF_KERNEL_CXXFLAGS) $(LLVM_STATIC_CXXFLAGS)
 BASE_CFLAGS           := -std=c11 $(MODE_FLAGS) $(C11_WARN) $(SAN_FLAGS) $(CFLAGS) $(EXTRA_CFLAGS)
-BASE_LDFLAGS          := $(SAN_FLAGS) $(PTHREAD_LIBS) $(LDFLAGS) $(EXTRA_LDFLAGS)
+BASE_LDFLAGS          := $(SAN_FLAGS) $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS)
 
 # Stage-0 bootstrap compiler (`rheniumc_stage0`) is ALWAYS built optimized (`STAGE0_OPT`,
 # default `-O2`) without sanitizers or dev `-O0 -g` flags so compiling the 12 Stage-1
@@ -407,7 +410,7 @@ BASE_LDFLAGS          := $(SAN_FLAGS) $(PTHREAD_LIBS) $(LDFLAGS) $(EXTRA_LDFLAGS
 STAGE0_NDEBUG      := $(if $(filter -O0,$(STAGE0_OPT)),,-DNDEBUG)
 STAGE0_PK_CXXFLAGS := -std=c++17 $(STAGE0_OPT) $(STAGE0_NDEBUG) $(WARN_FLAGS) $(PTHREAD_LIBS) $(STAGE0_EXTRA_CXXFLAGS)
 STAGE0_CXXFLAGS    := $(STAGE0_PK_CXXFLAGS) $(LLVM_STATIC_CXXFLAGS)
-STAGE0_LDFLAGS     := $(PTHREAD_LIBS) $(STAGE0_EXTRA_LDFLAGS)
+STAGE0_LDFLAGS     := $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(STAGE0_EXTRA_LDFLAGS)
 
 STAGE0_SEPARATE := 1
 ifeq ($(strip $(STAGE0_CXXFLAGS)),$(strip $(BASE_CXXFLAGS)))
@@ -1062,7 +1065,7 @@ $(foreach m,$(RDOC_MODULES),$(eval $(call DEFINE_RDOC_MODULE,$(m))))
 
 $(RDOC_BIN): $(RDOC_STAMPS) $(JSON_DIR)/json.string.stamp $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) | $(BIN_DIR)
 	$(call LOG,LD,$@)
-	$(Q)$(CC) $(SAN_FLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS) $(RDOC_OBJS) $(JSON_DIR)/json.string.o $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) -o "$@"
+	$(Q)$(CC) $(SAN_FLAGS) $(DARWIN_STACK_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS) $(RDOC_OBJS) $(JSON_DIR)/json.string.o $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) -o "$@"
 
 # -------------------------------------------------------------------------
 # Zero-Python C++17 Doctest Runner (`tools/rhenium_doctest.cpp`)

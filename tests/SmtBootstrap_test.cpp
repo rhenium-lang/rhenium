@@ -1,3 +1,4 @@
+#include "PlatformThread.h"
 #include "ProofKernel.h"
 #include "SmtProofChecker.h"
 #include "SmtSolver.h"
@@ -2427,6 +2428,49 @@ namespace Rhenium
 					q, CanonicalSmtVarOrder(q), fc.vc_hash, r, err
 				)) << "45-deep shared And DAG must verify in O(N) time: " << err;
 			}
+		}
+
+		TEST(SmtBootstrap, SizedThreadHandlesLargeStackAndLiaWorkerQuery)
+		{
+			// Regression test for macOS arm64 SIGBUS ("Bus error: 10"): default pthread
+			// worker stacks on macOS are only 512 KiB, whereas recursive LIA frames in
+			// `smt.lia_solver` exceed 750 KiB. Verify `SizedThread` handles >1 MiB worker
+			// stack frames plus a real self-hosted LIA SMT query cleanly.
+			bool         stack_ok = false;
+			SmtVerdict   verdict  = SmtVerdict::Unknown;
+			bool         verified = false;
+			SizedThread  worker(
+				[&]()
+				{
+					volatile unsigned char probe[1024 * 1024];
+					probe[0]                     = 0x5Au;
+					probe[sizeof(probe) - 1]     = 0xA5u;
+					stack_ok                     = (probe[0] == 0x5Au && probe[sizeof(probe) - 1] == 0xA5u);
+
+					auto backend = CreateRheniumSmtBackend();
+					if (!backend)
+						return;
+					SmtQuery       q;
+					const SmtVarId x = q.AddSortedVar("x", q.IntSort());
+					const SmtVarId y = q.AddSortedVar("y", q.IntSort());
+					q.AddPremise(q.Binary(SmtExprKind::Ge, q.Var(x), q.IntConst(0)));
+					q.AddPremise(q.Binary(SmtExprKind::Le, q.Var(x), q.IntConst(100)));
+					q.AddPremise(q.Binary(SmtExprKind::Ge, q.Var(y), q.IntConst(0)));
+					q.AddPremise(q.Binary(SmtExprKind::Le, q.Var(y), q.IntConst(50)));
+					q.SetGoal(q.Binary(
+						SmtExprKind::Le,
+						q.Binary(SmtExprKind::Add, q.Var(x), q.Var(y)),
+						q.IntConst(150)
+					));
+					const SmtResult r = backend->Check(q, 500000);
+					verdict           = r.verdict;
+					verified          = r.proof_verified;
+				}
+			);
+			worker.join();
+			EXPECT_TRUE(stack_ok);
+			EXPECT_EQ(verdict, SmtVerdict::Unsat);
+			EXPECT_TRUE(verified);
 		}
 	}  // namespace
 }  // namespace Rhenium

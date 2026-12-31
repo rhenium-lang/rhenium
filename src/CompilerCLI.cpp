@@ -68,7 +68,7 @@ namespace Rhenium
 				return path.size() >= suffix.size()
 				    && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
 			};
-			return ends_with(".o") || ends_with(".a") || ends_with(".so");
+			return ends_with(".o") || ends_with(".a") || ends_with(".so") || ends_with(".dylib");
 		}
 
 		std::optional<std::string> ReadInput(const std::string& path, std::istream& standard_input)
@@ -693,10 +693,18 @@ namespace Rhenium
 					return 2;
 				}
 			if (library_mode && !output_given)
+			{
+				constexpr std::string_view kSharedExt =
+#if defined(__APPLE__)
+					".dylib";
+#else
+					".so";
+#endif
 				options.output_path = LibraryPath(
 					rhn_inputs.front(),
-					options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : ".so"
+					options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : kSharedExt
 				);
+			}
 			CompileResult      result    = Compiler().CompileFiles(rhn_inputs, options);
 			const std::string& diag_file =
 				result.diagnostic_file.empty() ? std::string("rheniumc") : result.diagnostic_file;
@@ -723,10 +731,18 @@ namespace Rhenium
 		if (emit_object && !options.object_path)
 			options.object_path = input_path == "-" ? "a.o" : ReplaceExtension(input_path, ".o");
 		if (library_mode && !output_given)
+		{
+			constexpr std::string_view kSharedExt =
+#if defined(__APPLE__)
+				".dylib";
+#else
+				".so";
+#endif
 			options.output_path = LibraryPath(
 				input_path,
-				options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : ".so"
+				options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : kSharedExt
 			);
+		}
 		if (emit_header && !options.header_path)
 			options.header_path =
 				input_path == "-" ? "rhenium.h" : ReplaceExtension(input_path, ".h");

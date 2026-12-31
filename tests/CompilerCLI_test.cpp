@@ -352,7 +352,11 @@ int main() {
 		TempDirectory  temp;
 		const fs::path source  = temp.Path() / "answer.rhn";
 		const fs::path header  = temp.Path() / "answer.h";
+#if defined(__APPLE__)
+		const fs::path library = temp.Path() / "libanswer.dylib";
+#else
 		const fs::path library = temp.Path() / "libanswer.so";
+#endif
 		WriteFile(source, "export c u32 answer() { return 42u32; }\n");
 		std::istringstream input;
 		std::ostringstream output;

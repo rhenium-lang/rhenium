@@ -27,7 +27,8 @@ i32 main() {
 		);
 
 #ifdef RHENIUM_STATIC_LLVM
-		std::remove(options.object_path.c_str());
+		if (options.object_path)
+			std::remove(options.object_path->c_str());
 		EXPECT_FALSE(HasErrors(result.diagnostics));
 		EXPECT_TRUE(result.object_emitted);
 		EXPECT_FALSE(result.llvm_ir.empty());

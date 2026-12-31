@@ -2074,29 +2074,70 @@ namespace Rhenium
 			return out;
 		}
 
+		bool IsStrictlySortedNonZero(
+			const std::vector<std::pair<std::uint32_t, KernelInt128>>& terms
+		) noexcept
+		{
+			for (std::size_t i = 0; i < terms.size(); ++i)
+			{
+				if (terms[i].second == 0)
+					return false;
+				if (i > 0 && terms[i - 1].first >= terms[i].first)
+					return false;
+			}
+			return true;
+		}
+
 		KernelLinearConstraint NormalizeLinearConstraint(const KernelLinearConstraint& in)
 		{
-			std::unordered_map<std::uint32_t, KernelInt128> acc;
-			for (const auto& [v, c]: in.terms)
-			{
-				if (c == 0)
-					continue;
-				KernelInt128 sum = 0;
-				if (!CheckedAdd128(acc[v], c, sum))
-					return in;
-				acc[v] = sum;
-			}
+			if (IsStrictlySortedNonZero(in.terms))
+				return in;
 			KernelLinearConstraint out;
 			out.rhs = in.rhs;
-			out.terms.reserve(acc.size());
-			for (const auto& [v, c]: acc)
+			out.terms.reserve(in.terms.size());
+			for (const auto& [v, c]: in.terms)
 				if (c != 0)
 					out.terms.emplace_back(v, c);
-			std::sort(
-				out.terms.begin(),
-				out.terms.end(),
-				[](const auto& a, const auto& b) { return a.first < b.first; }
-			);
+			// Stable sort preserves exact left-to-right duplicate accumulation order
+			// (matching CheckedAdd128 overflow behavior identically to the map version).
+			if (out.terms.size() <= 16)
+			{
+				for (std::size_t i = 1; i < out.terms.size(); ++i)
+				{
+					const auto  key = out.terms[i];
+					std::size_t j   = i;
+					while (j > 0 && out.terms[j - 1].first > key.first)
+					{
+						out.terms[j] = out.terms[j - 1];
+						--j;
+					}
+					out.terms[j] = key;
+				}
+			}
+			else
+			{
+				std::stable_sort(
+					out.terms.begin(),
+					out.terms.end(),
+					[](const auto& a, const auto& b) { return a.first < b.first; }
+				);
+			}
+			std::size_t w = 0;
+			for (std::size_t i = 0; i < out.terms.size();)
+			{
+				const std::uint32_t key = out.terms[i].first;
+				KernelInt128        sum = out.terms[i].second;
+				++i;
+				while (i < out.terms.size() && out.terms[i].first == key)
+				{
+					if (!CheckedAdd128(sum, out.terms[i].second, sum))
+						return in;
+					++i;
+				}
+				if (sum != 0)
+					out.terms[w++] = {key, sum};
+			}
+			out.terms.resize(w);
 			return out;
 		}
 
@@ -2162,23 +2203,25 @@ namespace Rhenium
 			}
 		}
 
-		bool LinearConstraintImpliedBySingle(
-			const KernelLinearConstraint& target,
-			const KernelLinearConstraint& premise
+		bool LinearConstraintImpliedBySingleTerms(
+			const KernelLinearConstraint&                 target,
+			const std::pair<std::uint32_t, KernelInt128>* premise_terms,
+			std::size_t                                   premise_len,
+			KernelInt128                                  premise_rhs
 		)
 		{
-			if (target.terms.size() != premise.terms.size())
+			if (target.terms.size() != premise_len)
 				return false;
 			if (target.terms.empty())
-				return target.rhs >= premise.rhs;
+				return target.rhs >= premise_rhs;
 			KernelInt128 scale_num = 0;
 			KernelInt128 scale_den = 0;
 			for (std::size_t i = 0; i < target.terms.size(); ++i)
 			{
-				if (target.terms[i].first != premise.terms[i].first)
+				if (target.terms[i].first != premise_terms[i].first)
 					return false;
 				const KernelInt128 tc = target.terms[i].second;
-				const KernelInt128 pc = premise.terms[i].second;
+				const KernelInt128 pc = premise_terms[i].second;
 				if ((tc < 0) != (pc < 0))
 					return false;
 				KernelInt128 atc = tc;
@@ -2206,9 +2249,19 @@ namespace Rhenium
 			KernelInt128 lhs_r = 0;
 			KernelInt128 rhs_r = 0;
 			if (!CheckedMul128(target.rhs, scale_den, lhs_r)
-			    || !CheckedMul128(premise.rhs, scale_num, rhs_r))
+			    || !CheckedMul128(premise_rhs, scale_num, rhs_r))
 				return false;
 			return lhs_r >= rhs_r;
+		}
+
+		bool LinearConstraintImpliedBySingle(
+			const KernelLinearConstraint& target,
+			const KernelLinearConstraint& premise
+		)
+		{
+			return LinearConstraintImpliedBySingleTerms(
+				target, premise.terms.data(), premise.terms.size(), premise.rhs
+			);
 		}
 
 		bool IsTautologicalLinearDisjunction(
@@ -2772,15 +2825,26 @@ namespace Rhenium
 				const IrState&                st
 			) const
 			{
-				const KernelLinearConstraint target = NormalizeLinearConstraint(raw_target);
+				KernelLinearConstraint        owned_target;
+				const KernelLinearConstraint* target_ptr = &raw_target;
+				if (!IsStrictlySortedNonZero(raw_target.terms))
+				{
+					owned_target = NormalizeLinearConstraint(raw_target);
+					target_ptr   = &owned_target;
+				}
+				const KernelLinearConstraint& target = *target_ptr;
 				if (target.terms.empty())
 					return target.rhs >= 0;
-				auto expr_max = [&](const std::vector<std::pair<std::uint32_t, KernelInt128>>& terms,
-				                    KernelInt128& out_hi) -> bool
+				const bool target_sorted = IsStrictlySortedNonZero(target.terms);
+				auto expr_max = [&](const std::pair<std::uint32_t, KernelInt128>* terms,
+				                    std::size_t                                   len,
+				                    KernelInt128&                                 out_hi) -> bool
 				{
 					KernelInt128 hi = 0;
-					for (const auto& [aid, c]: terms)
+					for (std::size_t idx = 0; idx < len; ++idx)
 					{
+						const std::uint32_t aid = terms[idx].first;
+						const KernelInt128  c   = terms[idx].second;
 						if (c == 0)
 							continue;
 						const OptInterval iv = EvalAtomIvConst(aid, st);
@@ -2796,7 +2860,8 @@ namespace Rhenium
 				};
 				{
 					KernelInt128 direct_hi = 0;
-					if (expr_max(target.terms, direct_hi) && direct_hi <= target.rhs)
+					if (expr_max(target.terms.data(), target.terms.size(), direct_hi)
+					    && direct_hi <= target.rhs)
 						return true;
 				}
 				// Check single fact implication AND `target = lf + rem` where `lf.rhs + max(rem) <= target.rhs`.
@@ -2804,6 +2869,85 @@ namespace Rhenium
 				{
 					if (LinearConstraintImpliedBySingle(target, lf))
 						return true;
+					if (target_sorted && IsStrictlySortedNonZero(lf.terms))
+					{
+						std::pair<std::uint32_t, KernelInt128> rem_buf[4];
+						std::size_t                            rem_len  = 0;
+						std::size_t                            ti       = 0;
+						std::size_t                            li       = 0;
+						bool                                   ok_r     = true;
+						bool                                   too_many = false;
+						bool                                   fallback = false;
+						while (ti < target.terms.size() || li < lf.terms.size())
+						{
+							if (li == lf.terms.size()
+							    || (ti < target.terms.size()
+							        && target.terms[ti].first < lf.terms[li].first))
+							{
+								if (rem_len >= 3)
+								{
+									too_many = true;
+									break;
+								}
+								rem_buf[rem_len++] = target.terms[ti++];
+							}
+							else if (ti == target.terms.size()
+							         || lf.terms[li].first < target.terms[ti].first)
+							{
+								KernelInt128 nc = 0;
+								if (!CheckedNeg128(lf.terms[li].second, nc))
+								{
+									ok_r = false;
+									break;
+								}
+								if (rem_len >= 3)
+								{
+									too_many = true;
+									break;
+								}
+								rem_buf[rem_len++] = {lf.terms[li].first, nc};
+								++li;
+							}
+							else
+							{
+								KernelInt128 nc = 0;
+								if (!CheckedNeg128(lf.terms[li].second, nc))
+								{
+									ok_r = false;
+									break;
+								}
+								KernelInt128 sum = 0;
+								if (!CheckedAdd128(target.terms[ti].second, nc, sum))
+								{
+									fallback = true;
+									break;
+								}
+								if (sum != 0)
+								{
+									if (rem_len >= 3)
+									{
+										too_many = true;
+										break;
+									}
+									rem_buf[rem_len++] = {target.terms[ti].first, sum};
+								}
+								++ti;
+								++li;
+							}
+						}
+						if (!fallback)
+						{
+							if (ok_r && !too_many)
+							{
+								KernelInt128 rhi   = 0;
+								KernelInt128 total = 0;
+								if (expr_max(rem_buf, rem_len, rhi)
+								    && CheckedAdd128(lf.rhs, rhi, total) && total <= target.rhs)
+									return true;
+							}
+							continue;
+						}
+					}
 					KernelLinearConstraint rem;
 					rem.terms = target.terms;
 					bool ok_r = true;
@@ -2824,8 +2968,8 @@ namespace Rhenium
 					{
 						KernelInt128 rhi   = 0;
 						KernelInt128 total = 0;
-						if (expr_max(rem.terms, rhi) && CheckedAdd128(lf.rhs, rhi, total)
-						    && total <= target.rhs)
+						if (expr_max(rem.terms.data(), rem.terms.size(), rhi)
+						    && CheckedAdd128(lf.rhs, rhi, total) && total <= target.rhs)
 							return true;
 					}
 				}
@@ -2854,6 +2998,35 @@ namespace Rhenium
 						}
 						if (!shares)
 							continue;
+						const bool f1_sorted = target_sorted && IsStrictlySortedNonZero(f1.terms);
+						std::pair<std::uint32_t, KernelInt128> need_cancel[3];
+						std::size_t                            need_len = 0;
+						bool                                   f1_possible = true;
+						if (f1_sorted)
+						{
+							for (const auto& [fv, fc]: f1.terms)
+							{
+								bool in_target = false;
+								for (const auto& [tv, _tc]: target.terms)
+									if (tv == fv)
+									{
+										in_target = true;
+										break;
+									}
+								if (!in_target)
+								{
+									KernelInt128 neg_fc = 0;
+									if (!CheckedNeg128(fc, neg_fc))
+									{
+										f1_possible = false;
+										break;
+									}
+									need_cancel[need_len++] = {fv, neg_fc};
+								}
+							}
+						}
+						if (!f1_possible)
+							continue;
 						for (std::size_t b = 0; b < lim; ++b)
 						{
 							if (b == a)
@@ -2864,6 +3037,83 @@ namespace Rhenium
 							KernelInt128 srhs = 0;
 							if (!CheckedAdd128(f1.rhs, f2.rhs, srhs))
 								continue;
+							if (f1_sorted && IsStrictlySortedNonZero(f2.terms))
+							{
+								bool cancels_all = true;
+								for (std::size_t k = 0; k < need_len; ++k)
+								{
+									bool found = false;
+									for (const auto& [fv2, fc2]: f2.terms)
+										if (fv2 == need_cancel[k].first
+										    && fc2 == need_cancel[k].second)
+										{
+											found = true;
+											break;
+										}
+									if (!found)
+									{
+										cancels_all = false;
+										break;
+									}
+								}
+								if (!cancels_all)
+									continue;
+								std::pair<std::uint32_t, KernelInt128> sum_buf[4];
+								std::size_t                            sum_len = 0;
+								std::size_t                            i1      = 0;
+								std::size_t                            i2      = 0;
+								bool                                   ok_s    = true;
+								while (i1 < f1.terms.size() || i2 < f2.terms.size())
+								{
+									if (i2 == f2.terms.size()
+									    || (i1 < f1.terms.size()
+									        && f1.terms[i1].first < f2.terms[i2].first))
+									{
+										if (sum_len >= target.terms.size())
+										{
+											ok_s = false;
+											break;
+										}
+										sum_buf[sum_len++] = f1.terms[i1++];
+									}
+									else if (i1 == f1.terms.size()
+									         || f2.terms[i2].first < f1.terms[i1].first)
+									{
+										if (sum_len >= target.terms.size())
+										{
+											ok_s = false;
+											break;
+										}
+										sum_buf[sum_len++] = f2.terms[i2++];
+									}
+									else
+									{
+										KernelInt128 csum = 0;
+										if (!CheckedAdd128(
+												f1.terms[i1].second, f2.terms[i2].second, csum))
+										{
+											ok_s = false;
+											break;
+										}
+										if (csum != 0)
+										{
+											if (sum_len >= target.terms.size())
+											{
+												ok_s = false;
+												break;
+											}
+											sum_buf[sum_len++] = {f1.terms[i1].first, csum};
+										}
+										++i1;
+										++i2;
+									}
+								}
+								if (ok_s
+								    && LinearConstraintImpliedBySingleTerms(
+										target, sum_buf, sum_len, srhs))
+									return true;
+								continue;
+							}
 							KernelLinearConstraint sum;
 							sum.rhs   = srhs;
 							sum.terms = f1.terms;
@@ -2959,6 +3209,72 @@ namespace Rhenium
 									KernelInt128 srhs = 0;
 									if (!CheckedAdd128(tri[i]->rhs, tri[j]->rhs, srhs))
 										continue;
+									if (IsStrictlySortedNonZero(tri[i]->terms)
+									    && IsStrictlySortedNonZero(tri[j]->terms))
+									{
+										std::pair<std::uint32_t, KernelInt128> sum_buf[3];
+										std::size_t                            sum_len = 0;
+										std::size_t                            i1      = 0;
+										std::size_t                            i2      = 0;
+										bool                                   ok_s    = true;
+										const auto&                            t1 = tri[i]->terms;
+										const auto&                            t2 = tri[j]->terms;
+										while (i1 < t1.size() || i2 < t2.size())
+										{
+											if (i2 == t2.size()
+											    || (i1 < t1.size() && t1[i1].first < t2[i2].first))
+											{
+												if (sum_len >= 2)
+												{
+													ok_s = false;
+													break;
+												}
+												sum_buf[sum_len++] = t1[i1++];
+											}
+											else if (i1 == t1.size()
+											         || t2[i2].first < t1[i1].first)
+											{
+												if (sum_len >= 2)
+												{
+													ok_s = false;
+													break;
+												}
+												sum_buf[sum_len++] = t2[i2++];
+											}
+											else
+											{
+												KernelInt128 csum = 0;
+												if (!CheckedAdd128(
+														t1[i1].second, t2[i2].second, csum))
+												{
+													ok_s = false;
+													break;
+												}
+												if (csum != 0)
+												{
+													if (sum_len >= 2)
+													{
+														ok_s = false;
+														break;
+													}
+													sum_buf[sum_len++] = {t1[i1].first, csum};
+												}
+												++i1;
+												++i2;
+											}
+										}
+										if (ok_s && sum_len == 2)
+										{
+											if (sum_buf[0].second == 1 && sum_buf[1].second == -1)
+												edges.push_back(
+													DiffEdge{sum_buf[0].first, sum_buf[1].first, srhs});
+											else if (sum_buf[0].second == -1
+											         && sum_buf[1].second == 1)
+												edges.push_back(
+													DiffEdge{sum_buf[1].first, sum_buf[0].first, srhs});
+										}
+										continue;
+									}
 									KernelLinearConstraint sum;
 									sum.rhs   = srhs;
 									sum.terms = tri[i]->terms;

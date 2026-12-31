@@ -22,7 +22,7 @@ Official release archives are built with `STATIC_LLVM=1` so `rheniumc` is self-c
 
 ```bash
 tar -xJf rhenium-0.1.0-linux-x86_64.tar.xz
-export PATH="./rhenium-0.1.0-linux-x86_64/bin:$PATH"
+export PATH="$PWD/rhenium-0.1.0-linux-x86_64/bin:$PATH"
 rheniumc --help
 rhenium-fmt --help
 ```

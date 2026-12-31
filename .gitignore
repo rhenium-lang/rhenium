@@ -1,0 +1,46 @@
+# Build directories & local Make configuration
+build/
+build-*/
+out/
+.deps/
+config.mk
+compile_commands.json
+
+# Compiled objects, archives, and Rhenium build artifacts
+*.o
+*.obj
+*.d
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.rhi
+*.rhidoc
+*.rhcert
+*.rvc
+*.docir
+
+# Documentation & tool build outputs
+docs/generated/
+tools/rhenium-doc/build/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# VS Code packaging artifacts
+tools/vscode-rhenium/*.vsix
+tools/vscode-rhenium/node_modules/
+
+# Fuzzing / local scratch outputs
+fuzz_repros/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

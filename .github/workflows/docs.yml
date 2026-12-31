@@ -1,0 +1,103 @@
+name: Deploy Docs to rhenium-lang.org
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/site/**"
+      - "spec/builtins.def"
+      - "tools/gen_builtins.cpp"
+      - "tools/rhenium_doctest.cpp"
+      - "tools/rhenium_lsp_annotate.cpp"
+      - "tools/rhenium-doc/**"
+      - "src/**"
+      - "std/**"
+      - "libs/json/**"
+      - "runtime/**"
+      - "examples/chacha20_poly1305.rhn"
+      - "Makefile"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 20 and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            make llvm-20-dev libllvm20 clang-20 lld-20
+          LLVM_LIBDIR="$(llvm-config-20 --libdir)"
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)"
+          LIBLLVM=""
+          for cand in "$LLVM_LIBDIR/libLLVM-20.so" "$LLVM_LIBDIR/libLLVM.so.20.1" "$LLVM_LIBDIR/libLLVM-20.so.1" \
+                      "/usr/lib/${MULTIARCH}/libLLVM-20.so" "/usr/lib/${MULTIARCH}/libLLVM-20.so.1"; do
+            if [ -r "$cand" ]; then LIBLLVM="$cand"; break; fi
+          done
+          if [ -z "$LIBLLVM" ]; then
+            LIBLLVM="$(find "$LLVM_LIBDIR" "/usr/lib/${MULTIARCH}" -maxdepth 2 \( -name 'libLLVM-20.so*' -o -name 'libLLVM.so.20*' \) 2>/dev/null | LC_ALL=C sort | head -n1)"
+          fi
+          test -r "$LIBLLVM"
+          echo "RHENIUM_LLVM_LIBRARY=$LIBLLVM" >> "$GITHUB_ENV"
+          echo "RHENIUM_CC=clang-20" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=llvm-ar-20" >> "$GITHUB_ENV"
+
+      - name: Build rheniumc, rhenium-doc, rhenium-doctest, site, and verify 100% of doctests
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++-20 \
+            CC=clang-20 \
+            AR=llvm-ar-20 \
+            LLVM_CONFIG=llvm-config-20 \
+            ENABLE_C_IMPORT=0 \
+            docs
+
+      - name: Add CNAME, .nojekyll, 404.html, robots.txt, and sitemap.xml
+        run: |
+          SITE="$PWD/build/docs-out/site"
+          printf 'rhenium-lang.org\n' > "$SITE/CNAME"
+          touch "$SITE/.nojekyll"
+          if [ -f docs/site/404.html ]; then
+            cp docs/site/404.html "$SITE/404.html"
+          fi
+          printf 'User-agent: *\nAllow: /\nSitemap: https://rhenium-lang.org/sitemap.xml\n' > "$SITE/robots.txt"
+          {
+            printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+            printf '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            (cd "$SITE" && find . -type f -name '*.html' | sed 's|^\./||' | LC_ALL=C sort) | while IFS= read -r rel; do
+              [ "$rel" = "404.html" ] && continue
+              if [ "$rel" = "index.html" ]; then
+                printf '  <url><loc>https://rhenium-lang.org/</loc></url>\n'
+              else
+                printf '  <url><loc>https://rhenium-lang.org/%s</loc></url>\n' "$rel"
+              fi
+            done
+            printf '</urlset>\n'
+          } > "$SITE/sitemap.xml"
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/docs-out/site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -94,7 +94,7 @@ make build/bin/rhenium-verify-cert
 To cross-compile a standalone AArch64 `rhenium-doc` binary directly from its eight verified Rhenium modules, `std.*`, `json.string`, and `runtime/rhenium_os.c`:
 
 ```bash
-RHENIUMC="./build/bin/rheniumc" \
+RHENIUMC="$PWD/build/bin/rheniumc" \
   ./tools/rhenium-doc/build_rhenium_doc.sh ./build/rhenium-doc-arm64 \
   --target aarch64-unknown-linux-gnu \
   --cc aarch64-linux-gnu-gcc \

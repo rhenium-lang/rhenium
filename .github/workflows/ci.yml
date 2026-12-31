@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and LLVM 20
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates make nodejs \
+            libgtest-dev \
+            llvm-20-dev libllvm20 libclang-20-dev clang-20 lld-20
+          echo "LLVM_LIBDIR=$(llvm-config-20 --libdir)" >> "$GITHUB_ENV"
+          echo "RHENIUM_CC=clang-20" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=llvm-ar-20" >> "$GITHUB_ENV"
+
+      - name: Resolve dynamic LLVM and libclang library paths
+        run: |
+          resolve_lib() {
+            for cand in "$@"; do
+              if [ -r "$cand" ]; then
+                printf '%s\n' "$cand"
+                return 0
+              fi
+            done
+            return 1
+          }
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)"
+          LIBLLVM="$(resolve_lib \
+            "$LLVM_LIBDIR/libLLVM-20.so" \
+            "$LLVM_LIBDIR/libLLVM.so.20.1" \
+            "$LLVM_LIBDIR/libLLVM-20.so.1" \
+            "/usr/lib/${MULTIARCH}/libLLVM-20.so" \
+            "/usr/lib/${MULTIARCH}/libLLVM-20.so.1" \
+            || find "$LLVM_LIBDIR" "/usr/lib/${MULTIARCH}" -maxdepth 2 \( -name 'libLLVM-20.so*' -o -name 'libLLVM.so.20*' \) 2>/dev/null | LC_ALL=C sort | head -n1)"
+          LIBCLANG="$(resolve_lib \
+            "$LLVM_LIBDIR/libclang-20.so" \
+            "$LLVM_LIBDIR/libclang-20.so.1" \
+            "/usr/lib/${MULTIARCH}/libclang-20.so" \
+            "/usr/lib/${MULTIARCH}/libclang-20.so.1" \
+            || find "$LLVM_LIBDIR" "/usr/lib/${MULTIARCH}" -maxdepth 2 \( -name 'libclang-20.so*' -o -name 'libclang.so.20*' \) 2>/dev/null | LC_ALL=C sort | head -n1)"
+          test -r "$LIBLLVM"
+          test -r "$LIBCLANG"
+          echo "RHENIUM_LLVM_LIBRARY=$LIBLLVM" >> "$GITHUB_ENV"
+          echo "RHENIUM_LIBCLANG=$LIBCLANG" >> "$GITHUB_ENV"
+
+      - name: Build full toolchain (Stage 0 -> Stage 1 -> Stage 2 + rhenium-doc)
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++-20 \
+            CC=clang-20 \
+            AR=llvm-ar-20 \
+            LLVM_CONFIG=llvm-config-20 \
+            ENABLE_C_IMPORT=1 \
+            all
+
+      - name: Run full verification suite (GTests + C11 OS API test, Stage-2 fixed-point, 23 strict certs, docs + doctests, VS Code)
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++-20 \
+            CC=clang-20 \
+            AR=llvm-ar-20 \
+            LLVM_CONFIG=llvm-config-20 \
+            ENABLE_C_IMPORT=1 \
+            REQUIRE_NODE=1 \
+            check
+
+  macos-experimental:
+    name: macOS (arm64 — experimental portability gate)
+    # macOS host portability (Darwin triple, libLLVM.dylib, sysctl cpu_has) is tracked separately.
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 20 and GoogleTest via Homebrew
+        run: |
+          brew install llvm@20 googletest
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          GTEST_PREFIX="$(brew --prefix googletest)"
+          echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "GTEST_PREFIX=$GTEST_PREFIX" >> "$GITHUB_ENV"
+          echo "RHENIUM_LLVM_LIBRARY=$LLVM_PREFIX/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+          echo "RHENIUM_LIBCLANG=$LLVM_PREFIX/lib/libclang.dylib" >> "$GITHUB_ENV"
+          echo "RHENIUM_CC=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=$LLVM_PREFIX/bin/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Build and test with stock macOS /usr/bin/make (GNU Make 3.81)
+        run: |
+          /usr/bin/make --version
+          /usr/bin/make -j"$(sysctl -n hw.ncpu)" \
+            CXX="$LLVM_PREFIX/bin/clang++" \
+            CC="$LLVM_PREFIX/bin/clang" \
+            AR="$LLVM_PREFIX/bin/llvm-ar" \
+            LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" \
+            GTEST_DIR="$GTEST_PREFIX" \
+            all check
+
+  windows-mingw64-cross-target:
+    name: Windows MinGW64 (cross-compilation target smoke)
+    # Verifies Windows x86_64-w64-windows-gnu object emission from Linux and PE32+ linking via MinGW64.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain, LLVM 20, and MinGW64 cross-linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            make llvm-20-dev libllvm20 clang-20 lld-20 gcc-mingw-w64-x86-64
+          LLVM_LIBDIR="$(llvm-config-20 --libdir)"
+          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)"
+          LIBLLVM=""
+          for cand in "$LLVM_LIBDIR/libLLVM-20.so" "$LLVM_LIBDIR/libLLVM.so.20.1" "$LLVM_LIBDIR/libLLVM-20.so.1" \
+                      "/usr/lib/${MULTIARCH}/libLLVM-20.so" "/usr/lib/${MULTIARCH}/libLLVM-20.so.1"; do
+            if [ -r "$cand" ]; then LIBLLVM="$cand"; break; fi
+          done
+          if [ -z "$LIBLLVM" ]; then
+            LIBLLVM="$(find "$LLVM_LIBDIR" "/usr/lib/${MULTIARCH}" -maxdepth 2 \( -name 'libLLVM-20.so*' -o -name 'libLLVM.so.20*' \) 2>/dev/null | LC_ALL=C sort | head -n1)"
+          fi
+          test -r "$LIBLLVM"
+          echo "RHENIUM_LLVM_LIBRARY=$LIBLLVM" >> "$GITHUB_ENV"
+          echo "RHENIUM_CC=clang-20" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=llvm-ar-20" >> "$GITHUB_ENV"
+
+      - name: Build rheniumc
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++-20 \
+            CC=clang-20 \
+            AR=llvm-ar-20 \
+            LLVM_CONFIG=llvm-config-20 \
+            ENABLE_C_IMPORT=0 \
+            build/bin/rheniumc
+
+      - name: Emit x86_64-w64-windows-gnu object and link Windows PE binary
+        run: |
+          ./build/bin/rheniumc -O2 --target x86_64-w64-windows-gnu \
+            --emit-obj=build/gcd.win.o examples/gcd.rhn
+          x86_64-w64-mingw32-gcc build/gcd.win.o -o build/gcd.exe
+          file build/gcd.exe | grep -q "PE32+ executable"

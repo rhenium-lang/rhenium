@@ -7,7 +7,7 @@ rules, hosted declarations, and diagnostic phases directly.
 Start it with:
 
 ```bash
-run rhenium_lsp
+rhenium-lsp
 ```
 
 The repo-local [VS Code extension](../tools/vscode-rhenium/README.md)

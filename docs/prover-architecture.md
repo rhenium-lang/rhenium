@@ -14,6 +14,7 @@ DWARF debug info (`-g`), explicit `unsafe` blocks + standalone `libclang` C API
 importer (`rhenium-c-import`), fallible `T[n] buf else { ... };` runtime
 arrays (`--no-abort-alloc`), and static call-graph stack budgets
 (`stack_limit N`, `--max-stack-bytes=N`). Proof-certificate kernel separation
+and expanded differential fuzzing remain in Pass 7 (see `audit-and-roadmap.md`).
 
 ## Executive assessment
 

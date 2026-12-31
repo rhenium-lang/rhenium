@@ -1,0 +1,45 @@
+# Optional local build overrides for Rhenium's Makefile.
+# Copy this file to `config.mk` (ignored by Git) and uncomment variables to persist settings.
+# Command-line arguments (e.g. `make CXX=clang++`) always override values set here.
+# Note: keep comments on their own lines (avoid trailing inline comments after values).
+
+# C++17 and C11 compilers, host generator compiler, and archiver (GNU ar or llvm-ar)
+# CXX     = clang++
+# CC      = clang
+# AR      = llvm-ar
+# HOSTCXX = clang++
+
+# LLVM 19-22 C header discovery (by default libLLVM is loaded dynamically via dlopen at runtime)
+# LLVM_CONFIG = llvm-config-20
+# LLVM_INCDIR = /usr/lib/llvm-20/include
+# LLVM_LIBDIR = /usr/lib/llvm-20/lib
+
+# Optional static LLVM linking for rheniumc (default: 0 = dlopen libLLVM).
+# Requires RHENIUM_STATIC_LLVM support in src/LLVMDynamic.{h,cpp}, static LLVM archives
+# (`llvm-config --link-static --libfiles ...`), and a compatible C++ runtime/compiler.
+# Use a separate BUILD_DIR (e.g. BUILD_DIR=build-static) when switching modes.
+# STATIC_LLVM = 0
+
+# Optional libclang C header/library directories (for rhenium-c-import; auto-detected by default)
+# LIBCLANG_INCDIR = /usr/lib/llvm-20/include
+# LIBCLANG_LIBDIR = /usr/lib/llvm-20/lib
+# ENABLE_C_IMPORT = 1
+
+# Optional GoogleTest location (source tree like /usr/src/googletest or .deps/googletest,
+# or install prefix containing include/gtest/gtest.h and lib/ or lib64/)
+# GTEST_DIR = .deps/googletest
+
+# Optional Google Benchmark location (for `make bench`)
+# BENCHMARK_DIR = /usr/local
+
+# Build configuration
+# BUILD_DIR  = build
+# OPT        = -O2
+# STAGE0_OPT = -O2
+# DEBUG      = 0
+# SANITIZE   = 0
+# WERROR     = 0
+# V          = 0
+
+# Installation prefix (must be absolute when DESTDIR is set; use $(HOME)/.local for user installs)
+# PREFIX = /usr/local

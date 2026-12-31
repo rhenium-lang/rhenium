@@ -10,7 +10,7 @@ file can be formatted while its type or proof errors are still being edited.
 Print one formatted file:
 
 ```bash
-rhenium-fmt ./program.rhn
+rhenium-fmt program.rhn
 ```
 
 Read from standard input:
@@ -22,19 +22,19 @@ rhenium-fmt -
 Replace files atomically:
 
 ```bash
-rhenium-fmt --in-place ./first.rhn ./second.rhn
+rhenium-fmt --in-place first.rhn $PWD/second.rhn
 ```
 
 Check formatting without writing:
 
 ```bash
-rhenium-fmt --check ./first.rhn ./second.rhn
+rhenium-fmt --check first.rhn $PWD/second.rhn
 ```
 
 Read additional paths from a file, one complete path per line:
 
 ```bash
-rhenium-fmt --check --files ./sources.txt
+rhenium-fmt --check --files sources.txt
 ```
 
 Spaces in paths are preserved. Empty lines are ignored. `--` ends option
@@ -90,7 +90,7 @@ cannot replace malformed input with a partial rendering.
 
 ## Library and LSP use
 
-`rhenium_formatter` exposes:
+`rhenium_fmtter` exposes:
 
 ```cpp
 std::string Formatter::Format(

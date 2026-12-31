@@ -99,7 +99,7 @@ rheniumc \
   --static-library \
   --emit-header=/tmp/foreign_exports.h \
   -o /tmp/libforeign_exports.a \
-  "./examples/foreign_exports.rhn"
+  examples/foreign_exports.rhn
 ```
 
 `--static-library` defaults to `lib<source-stem>.a`; an explicit path may also
@@ -115,7 +115,7 @@ rheniumc \
   --shared-library \
   --emit-header=/tmp/foreign_exports.h \
   -o /tmp/libforeign_exports.so \
-  "./examples/foreign_exports.rhn"
+  examples/foreign_exports.rhn
 ```
 
 `--shared-library` defaults to `lib<source-stem>.so`. It invokes the native

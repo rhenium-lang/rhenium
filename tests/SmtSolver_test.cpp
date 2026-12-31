@@ -351,7 +351,7 @@ namespace
 			EXPECT_NE(r.verdict, SmtVerdict::Unsat);
 		}
 
-		// 2. External SMT-LIB2 emits truncating `tn_tdiv`/`tn_tmod` (not Euclidean `div`/`mod`),
+		// 2. External SMT-LIB2 emits truncating `rhn_tdiv`/`rhn_tmod` (not Euclidean `div`/`mod`),
 		//    fails closed (`Unknown`) on `uses_bv` queries, and reflects extra args in `Version()`.
 		{
 			const fs::path tmp_dir =
@@ -369,7 +369,7 @@ namespace
 			auto ext_b = CreateExternalSmtLibBackend(script.string(), {"-b"});
 			EXPECT_NE(ext_a->Version(), ext_b->Version());
 
-			// Truncating div query must emit `tn_tdiv`.
+			// Truncating div and mod queries must emit `rhn_tdiv` / `rhn_tmod` (never `tn_*`).
 			SmtQuery div_q;
 			const SmtVarId a = div_q.AddVar("a", 32, true);
 			div_q.AddPremise(div_q.Binary(SmtExprKind::Eq, div_q.Var(a), div_q.IntConst(-7)));
@@ -382,7 +382,28 @@ namespace
 			{
 				std::ifstream in(captured);
 				std::string   smt((std::istreambuf_iterator<char>(in)), {});
-				EXPECT_NE(smt.find("define-fun tn_tdiv"), std::string::npos);
+				EXPECT_NE(smt.find("define-fun rhn_tdiv"), std::string::npos);
+				EXPECT_NE(smt.find("(rhn_tdiv "), std::string::npos);
+				EXPECT_EQ(smt.find("tn_tdiv"), std::string::npos);
+				EXPECT_EQ(smt.find("tn_tmod"), std::string::npos);
+			}
+
+			SmtQuery mod_q;
+			const SmtVarId m = mod_q.AddVar("m", 32, true);
+			mod_q.AddPremise(mod_q.Binary(SmtExprKind::Eq, mod_q.Var(m), mod_q.IntConst(-7)));
+			mod_q.SetGoal(mod_q.Binary(
+				SmtExprKind::Eq,
+				mod_q.Binary(SmtExprKind::Mod, mod_q.Var(m), mod_q.IntConst(2)),
+				mod_q.IntConst(-1)
+			));
+			EXPECT_EQ(ext_a->Check(mod_q, 10000).verdict, SmtVerdict::Unsat);
+			{
+				std::ifstream in(captured);
+				std::string   smt((std::istreambuf_iterator<char>(in)), {});
+				EXPECT_NE(smt.find("define-fun rhn_tmod"), std::string::npos);
+				EXPECT_NE(smt.find("(rhn_tmod "), std::string::npos);
+				EXPECT_EQ(smt.find("tn_tdiv"), std::string::npos);
+				EXPECT_EQ(smt.find("tn_tmod"), std::string::npos);
 			}
 
 			// Bitwise (`uses_bv`) query must fail closed (`Unknown`) on external LIA backend.

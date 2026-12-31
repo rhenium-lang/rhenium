@@ -815,7 +815,7 @@ import core.util as u;     // binds explicit alias `u`
 - Imported types and symbols are referenced qualified as `alias.Type`,
   `alias.fn(...)`, `alias.Enum.Case`, `alias.Union.Variant(...)`, and
   `alias.global`.
-- `rheniumc --emit-interface[=PATH]` emits a compact binary `.rhi` v5 file
+- `rheniumc --emit-interface[=PATH]` emits a compact binary `.rhi` v6 file
   containing only public signatures, layouts, contracts, `target_feature`
   metadata, `spec` bodies, and a SHA-256 contract hash plus dependency hashes
   and full payload SHA-256 checksum. Editing private items or runtime function
@@ -1001,7 +1001,7 @@ bounds check or emit an unchecked GEP.
 
 Implemented and tested end to end:
 
-- modules, `import a.b [as alias];`, `pub` visibility, compact binary `.rhi` v5
+- modules, `import a.b [as alias];`, `pub` visibility, compact binary `.rhi` v6
   module interfaces with SHA-256 contract and dependency hashing, and
   topologically sorted multi-file compilation/linking;
 - global constants, `struct` (with `const` fields and checked `invariant`s),

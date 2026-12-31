@@ -1,0 +1,48 @@
+//! Clean-room RFC 2083 Section 6.6 PNG Paeth scanline unfilter (RGBA8, bpp = 4).
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module bench.png_paeth_unfilter;
+/// Reconstructs one RGBA8 (`bpp = 4`) PNG scanline unfiltered with the Paeth predictor.
+/// Returns `filtered.len` on success or `0` if slice lengths mismatch or are below `4`.
+export c usize rhn_png_paeth_unfilter(
+    noalias const u8[] filtered,
+    noalias const u8[] previous,
+    noalias u8[] dst
+)
+{
+    if (filtered.len != previous.len || filtered.len != dst.len || filtered.len < 4) {
+        return 0;
+    }
+    // First pixel (bpp = 4): left (a) and upper-left (c) are 0, so Paeth(0, b, 0) == b.
+    for (usize i = 0; i < 4; i += 1)
+    invariant i <= 4
+    decreases 4 - i {
+        wrapping {
+            dst[i] = filtered[i] + previous[i];
+        }
+    }
+    for (usize i = 4; i < filtered.len; i += 1)
+    invariant i >= 4 && i <= filtered.len
+    decreases filtered.len - i {
+        const i32 a = i32(dst[i - 4]);
+        const i32 b = i32(previous[i]);
+        const i32 c = i32(previous[i - 4]);
+        const i32 p = a + b - c;
+        i32 pa = p - a;
+        if (pa < 0) {
+            pa = -pa;
+        }
+        i32 pb = p - b;
+        if (pb < 0) {
+            pb = -pb;
+        }
+        i32 pc = p - c;
+        if (pc < 0) {
+            pc = -pc;
+        }
+        const i32 pred = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+        wrapping {
+            dst[i] = filtered[i] + u8(pred);
+        }
+    }
+    return filtered.len;
+}

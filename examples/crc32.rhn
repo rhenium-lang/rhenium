@@ -1,4 +1,7 @@
+//! Bitwise IEEE 802.3 CRC-32 checksum over byte slices.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.crc32;
+/// Computes the standard IEEE 802.3 CRC-32 (reflected polynomial `0xedb88320`).
 u32 crc32(const u8[] input) {
     u32 crc = 0xffffffff;
     for (u8 byte in input) {
@@ -18,9 +21,12 @@ u32 crc32(const u8[] input) {
 
 const u8[9] check_text = b"123456789";
 i32 main() {
-    // Standard CRC-32 is 0xcbf43926; return its low byte.
-    const u32 checksum = crc32(check_text);
-    wrapping {
-        return i32(u8(checksum));
+    // Standard ISO 3309 / IEEE 802.3 check value for ASCII "123456789".
+    if (crc32(check_text) != 0xcbf43926) {
+        return 1;
     }
+    if (crc32(check_text[0..0]) != 0) {
+        return 2;
+    }
+    return 0;
 }

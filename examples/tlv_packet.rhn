@@ -1,8 +1,13 @@
+//! Zero-copy TLV packet parser demonstrating `struct` invariants, tagged `union` payload
+//! `match`, half-open sub-slices, `defer`, linear `consume` session handles, and layout queries.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.tlv_packet;
+/// Wire frame discriminator byte.
 enum FrameKind: u8 {
     header, data, checksum,
 }
 
+/// Validated 4-byte TLV header; the invariant enforces protocol version 1 everywhere.
 struct FrameHeader {
     const u8 version;
     FrameKind kind;
@@ -10,11 +15,13 @@ struct FrameHeader {
     invariant version == 1;
 }
 
+/// Zero-copy frame referencing a sub-slice of the caller's packet buffer.
 struct Frame {
     FrameHeader header;
     const u8[] payload;
 }
 
+/// Result of parsing a single TLV frame.
 union ParseResult {
     void truncated;
     void bad_version;
@@ -22,17 +29,29 @@ union ParseResult {
     Frame ok;
 }
 
+/// Linear session handle that must be explicitly consumed via `close_session`.
 consume struct ParseSession {
     u32 session_id;
     u32 frames_seen;
     invariant session_id > 0;
 }
 
+/// Result of opening a `ParseSession`.
 union OpenSession {
     void invalid_id;
     ParseSession ok;
 }
 
+/// Result of processing a complete TLV stream.
+/// Distinguishes a valid zero checksum (`.ok(0)`) from session, framing, and checksum errors.
+union StreamResult {
+    void invalid_session;
+    void parse_error;
+    void bad_checksum;
+    u32 ok;
+}
+
+/// Opens a validated `ParseSession` for a positive session identifier.
 OpenSession open_session(u32 id) {
     if (id == 0) {
         return .invalid_id;
@@ -40,20 +59,24 @@ OpenSession open_session(u32 id) {
     return OpenSession.ok({ .session_id = id, .frames_seen = 0 });
 }
 
+/// Consumes `session` and reports how many frames were decoded before closing.
 void close_session(consume ParseSession session, out u32 final_count) {
     final_count = session.frames_seen;
 }
 
+/// Computes the initial checksum seed from a validated session (`session_id > 0`).
 u32 session_seed(ParseSession session) {
     return session.session_id - 1;
 }
 
+/// Decodes a big-endian 16-bit unsigned integer from a slice of at least two bytes.
 u16 read_u16_be(const u8[] bytes)
 requires bytes.len >= 2
 {
     return (u16(bytes[0]) << 8) | u16(bytes[1]);
 }
 
+/// Parses one TLV frame from `stream`, advancing `rest` to the remaining unread bytes.
 ParseResult parse_next(const u8[] stream, out const u8[] rest) {
     if (stream.len < 4) {
         rest = stream;
@@ -92,12 +115,17 @@ ParseResult parse_next(const u8[] stream, out const u8[] rest) {
     return ParseResult.ok(frame);
 }
 
-u32 process_stream(const u8[] packet, u32 session_id, out u32 decoded_frames) {
+/// Parses and verifies all frames in `packet`, always closing the linear session via `defer`.
+///
+/// Checksum frames are optional; when present, each must carry an exact 2-byte big-endian
+/// low-16-bit checksum matching the rolling hash of preceding `data` frames. Decoded frames
+/// (including a frame whose checksum check fails) increment `decoded_frames`, saturating at `u32.max`.
+StreamResult process_stream(const u8[] packet, u32 session_id, out u32 decoded_frames) {
     decoded_frames = 0;
     OpenSession opened = open_session(session_id);
     match opened {
         .invalid_id => {
-            return 0;
+            return .invalid_session;
         }
         .ok(session) => {
             defer close_session(session, decoded_frames);
@@ -108,13 +136,13 @@ u32 process_stream(const u8[] packet, u32 session_id, out u32 decoded_frames) {
                 ParseResult step = parse_next(cur, next);
                 match step {
                     .truncated => {
-                        return 0;
+                        return .parse_error;
                     }
                     .bad_version => {
-                        return 0;
+                        return .parse_error;
                     }
                     .bad_kind => {
-                        return 0;
+                        return .parse_error;
                     }
                     .ok(frame) => {
                         if (session.frames_seen < u32.max) {
@@ -126,17 +154,64 @@ u32 process_stream(const u8[] packet, u32 session_id, out u32 decoded_frames) {
                                     checksum = checksum * 31 + u32(byte);
                                 }
                             }
-                        } else if (frame.header.kind == .checksum && frame.payload.len >= 2) {
+                        } else if (frame.header.kind == .checksum) {
+                            if (frame.payload.len != 2) {
+                                return .bad_checksum;
+                            }
                             const u32 expected = u32(read_u16_be(frame.payload[0..2]));
-                            if (checksum & 0xffff != expected) {
-                                return 0;
+                            if ((checksum & 0xffff) != expected) {
+                                return .bad_checksum;
                             }
                         }
                     }
                 }
                 cur = next;
             }
-            return checksum;
+            return StreamResult.ok(checksum);
+        }
+    }
+}
+
+bool is_ok_checksum(StreamResult res, u32 expected) {
+    match res {
+        .ok(value) => {
+            return value == expected;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+bool is_invalid_session(StreamResult res) {
+    match res {
+        .invalid_session => {
+            return true;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+bool is_parse_error(StreamResult res) {
+    match res {
+        .parse_error => {
+            return true;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+bool is_bad_checksum(StreamResult res) {
+    match res {
+        .bad_checksum => {
+            return true;
+        }
+        _ => {
+            return false;
         }
     }
 }
@@ -148,23 +223,42 @@ i32 main() {
     // Frame 3: checksum (v=1, kind=2, len=2, payload={0x78, 0x62})
     const u8[18] packet = { 1, 0, 0, 1, 7, 1, 1, 0, 3, 97, 98, 99, 1, 2, 0, 2, 0x78, 0x62 };
     u32 frames = 0;
-    const u32 checksum = process_stream(packet, 1, frames);
-    if (checksum != 96354 || frames != 3) {
+    if (!is_ok_checksum(process_stream(packet, 1, frames), 96354) || frames != 3) {
         return 1;
+    }
+    // Valid zero checksum is distinguishable from errors via `StreamResult.ok(0)`.
+    const u8[6] zero_checksum_packet = { 1, 2, 0, 2, 0x00, 0x00 };
+    u32 zero_frames = 0;
+    if (!is_ok_checksum(process_stream(zero_checksum_packet, 1, zero_frames), 0) || zero_frames != 1) {
+        return 2;
     }
     // Invalid session id must fail cleanly via tagged union without leaking handles.
     u32 empty_frames = 99;
-    if (process_stream(packet, 0, empty_frames) != 0 || empty_frames != 0) {
-        return 2;
-    }
-    // Truncated packet must still trigger defer close_session on early return.
-    u32 partial_frames = 0;
-    if (process_stream(packet[0..14], 1, partial_frames) != 0 || partial_frames != 2) {
+    if (!is_invalid_session(process_stream(packet, 0, empty_frames)) || empty_frames != 0) {
         return 3;
+    }
+    // Truncated packet must still trigger `defer close_session` on early return.
+    u32 partial_frames = 0;
+    if (!is_parse_error(process_stream(packet[0..14], 1, partial_frames)) || partial_frames != 2) {
+        return 4;
+    }
+    // Checksum frames with wrong payload length or wrong value must fail explicitly.
+    const u8[5] short_checksum = { 1, 2, 0, 1, 0x00 };
+    const u8[7] long_checksum = { 1, 2, 0, 3, 0x00, 0x00, 0x00 };
+    const u8[6] wrong_checksum = { 1, 2, 0, 2, 0x00, 0x01 };
+    u32 bad_frames = 0;
+    if (!is_bad_checksum(process_stream(short_checksum, 1, bad_frames)) || bad_frames != 1) {
+        return 5;
+    }
+    if (!is_bad_checksum(process_stream(long_checksum, 1, bad_frames)) || bad_frames != 1) {
+        return 6;
+    }
+    if (!is_bad_checksum(process_stream(wrong_checksum, 1, bad_frames)) || bad_frames != 1) {
+        return 7;
     }
     usize[2] header_layout = { sizeof(FrameHeader), alignof(FrameHeader) };
     if (header_layout[0] != 4 || header_layout[1] != 2) {
-        return 4;
+        return 8;
     }
     return 0;
 }

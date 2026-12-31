@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -167,8 +168,10 @@ namespace Rhenium
 				{
 					VerifyModule("LLVM module verification failed");
 				}
-				std::string pre_opt_ir;
-				if (!HasErrors(m_diagnostics) && m_options.optimize)
+				const OptLevel opt_level    = m_options.EffectiveOptLevel();
+				const bool     is_optimized = opt_level != OptLevel::O0;
+				std::string    pre_opt_ir;
+				if (!HasErrors(m_diagnostics) && is_optimized)
 				{
 					if (m_options.verify_translation)
 					{
@@ -179,10 +182,20 @@ namespace Rhenium
 							LLVM().LLVMDisposeMessage(pre_ir);
 						}
 					}
+					const char* pass_pipeline = "default<O2>";
+					switch (opt_level)
+					{
+						case OptLevel::O0: pass_pipeline = "default<O0>"; break;
+						case OptLevel::O1: pass_pipeline = "default<O1>"; break;
+						case OptLevel::O2: pass_pipeline = "default<O2>"; break;
+						case OptLevel::O3: pass_pipeline = "default<O3>"; break;
+						case OptLevel::Os: pass_pipeline = "default<Os>"; break;
+						case OptLevel::Oz: pass_pipeline = "default<Oz>"; break;
+					}
 					PassBuilderOptionsPtr pass_options(LLVM().LLVMCreatePassBuilderOptions());
 					if (LLVMErrorRef pass_error = LLVM().LLVMRunPasses(
 							m_module.get(),
-							"default<O2>",
+							pass_pipeline,
 							m_target_machine.get(),
 							pass_options.get()
 						))
@@ -198,6 +211,8 @@ namespace Rhenium
 					}
 					else
 					{
+						if (opt_level == OptLevel::O2 || opt_level == OptLevel::O3)
+							UnsinkConstantStepLoopUpdates();
 						VerifyModule("LLVM optimized module verification failed");
 					}
 				}
@@ -209,7 +224,7 @@ namespace Rhenium
 						result.llvm_ir = ir;
 						LLVM().LLVMDisposeMessage(ir);
 					}
-					if (m_options.optimize && m_options.verify_translation && !pre_opt_ir.empty())
+					if (is_optimized && m_options.verify_translation && !pre_opt_ir.empty())
 					{
 						TranslationValidationResult tv = ValidateLLVMTranslation(
 							pre_opt_ir,
@@ -401,13 +416,23 @@ namespace Rhenium
 				}
 				m_resolved_cpu      = resolved_cpu;
 				m_resolved_features = resolved_features;
+				LLVMCodeGenOptLevel codegen_opt_level = LLVMCodeGenLevelAggressive;
+				switch (m_options.EffectiveOptLevel())
+				{
+					case OptLevel::O0: codegen_opt_level = LLVMCodeGenLevelNone; break;
+					case OptLevel::O1:
+					case OptLevel::Os:
+					case OptLevel::Oz: codegen_opt_level = LLVMCodeGenLevelDefault; break;
+					case OptLevel::O2:
+					case OptLevel::O3: codegen_opt_level = LLVMCodeGenLevelAggressive; break;
+				}
 				m_target_machine.reset(
 					LLVM().LLVMCreateTargetMachine(
 						target,
 						m_triple.c_str(),
 						resolved_cpu.c_str(),
 						resolved_features.c_str(),
-						m_options.optimize ? LLVMCodeGenLevelAggressive : LLVMCodeGenLevelNone,
+						codegen_opt_level,
 						LLVMRelocPIC,
 						LLVMCodeModelDefault
 					)
@@ -1645,19 +1670,28 @@ namespace Rhenium
 							             : nullptr;
 						LLVMTypeRef global_type =
 							initializer ? LLVM().LLVMTypeOf(initializer) : type;
-						LLVMValueRef value = LLVM().LLVMAddGlobal(
+						LLVMValueRef value = LLVM().LLVMGetNamedGlobal(
 							m_module.get(),
-							global_type,
 							symbol->second.link_name.c_str()
 						);
-						if (symbol->second.type.kind == Type::Kind::Union)
+						if (!value)
 						{
-							if (const auto u = m_semantics.unions.find(symbol->second.type.name);
-							    u != m_semantics.unions.end() && u->second.align > 1)
-								LLVM().LLVMSetAlignment(value, static_cast<unsigned>(u->second.align));
+							value = LLVM().LLVMAddGlobal(
+								m_module.get(),
+								global_type,
+								symbol->second.link_name.c_str()
+							);
+							if (symbol->second.type.kind == Type::Kind::Union)
+							{
+								if (const auto u = m_semantics.unions.find(symbol->second.type.name);
+								    u != m_semantics.unions.end() && u->second.align > 1)
+									LLVM().LLVMSetAlignment(
+										value, static_cast<unsigned>(u->second.align)
+									);
+							}
+							LLVM().LLVMSetGlobalConstant(value, 1);
+							LLVM().LLVMSetLinkage(value, LLVMExternalLinkage);
 						}
-						LLVM().LLVMSetGlobalConstant(value, 1);
-						LLVM().LLVMSetLinkage(value, LLVMExternalLinkage);
 						m_globals.emplace(key, value);
 						if (initializer)
 							m_global_initializers.emplace(key, initializer);
@@ -1682,6 +1716,16 @@ namespace Rhenium
 						initializer = LLVM().LLVMConstNull(type);
 					}
 					LLVMTypeRef  global_type = LLVM().LLVMTypeOf(initializer);
+					if (LLVM().LLVMGetNamedGlobal(m_module.get(), symbol->second.link_name.c_str())
+					    != nullptr)
+					{
+						AddError(
+							global.span,
+							"native symbol `" + symbol->second.link_name
+								+ "` collides with an existing global"
+						);
+						continue;
+					}
 					LLVMValueRef value       = LLVM().LLVMAddGlobal(
                         m_module.get(),
                         global_type,
@@ -2503,14 +2547,22 @@ namespace Rhenium
 					const std::string& native_name = symbol.link_name;
 					LLVMValueRef       value       = nullptr;
 					bool               reused      = false;
-					if (function.is_extern)
+					if (LLVM().LLVMGetNamedGlobal(m_module.get(), native_name.c_str()) != nullptr)
 					{
-						if (LLVMValueRef existing =
-						        LLVM().LLVMGetNamedFunction(m_module.get(), native_name.c_str()))
+						AddError(
+							function.span,
+							"native symbol `" + native_name + "` collides with an existing global"
+						);
+						return;
+					}
+					if (LLVMValueRef existing =
+					        LLVM().LLVMGetNamedFunction(m_module.get(), native_name.c_str()))
+					{
+						if (function.is_extern)
 						{
 							const auto prev_ty = m_declared_extern_types.find(native_name);
-							if (prev_ty != m_declared_extern_types.end()
-							    && prev_ty->second != function_type)
+							if (prev_ty == m_declared_extern_types.end()
+							    || prev_ty->second != function_type)
 							{
 								AddError(
 									function.span,
@@ -2520,6 +2572,21 @@ namespace Rhenium
 							}
 							value  = existing;
 							reused = true;
+						}
+						else if (symbol.is_imported)
+						{
+							// Same imported module referenced under multiple aliases shares one decl.
+							value  = existing;
+							reused = true;
+						}
+						else
+						{
+							AddError(
+								function.span,
+								"native symbol `" + native_name
+									+ "` collides with an existing function"
+							);
+							return;
 						}
 					}
 					if (!value)
@@ -2552,9 +2619,11 @@ namespace Rhenium
 						AddAttribute(value, llvm_index + 1, "nonnull");
 						++llvm_index;
 					}
-					for (const ParameterSymbol& parameter: symbol.parameters)
+					for (std::size_t param_index = 0; param_index < symbol.parameters.size();
+					     ++param_index)
 					{
-						LLVMValueRef argument = LLVM().LLVMGetParam(value, llvm_index);
+						const ParameterSymbol& parameter = symbol.parameters[param_index];
+						LLVMValueRef           argument  = LLVM().LLVMGetParam(value, llvm_index);
 						LLVM().LLVMSetValueName2(
 							argument,
 							parameter.name.c_str(),
@@ -2582,6 +2651,34 @@ namespace Rhenium
 								.LLVMSetValueName2(length, length_name.c_str(), length_name.size());
 							++llvm_index;
 						}
+					}
+					if (!symbol.is_imported && !function.is_extern)
+					{
+						const OptLevel fn_opt = m_options.EffectiveOptLevel();
+						if (fn_opt == OptLevel::Os || fn_opt == OptLevel::Oz)
+							AddAttribute(value, LLVMAttributeFunctionIndex, "optsize");
+						if (fn_opt == OptLevel::Oz)
+							AddAttribute(value, LLVMAttributeFunctionIndex, "minsize");
+					}
+					if (!symbol.is_imported && !function.is_extern && !m_resolved_cpu.empty()
+					    && m_resolved_cpu != "generic")
+					{
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							value,
+							"target-cpu",
+							m_resolved_cpu.c_str()
+						);
+						// Abstract x86-64 psABI levels (`x86-64`, `x86-64-v2/3/4`) tune for
+						// `"generic"` (matching Clang's `-march=x86-64 -mtune=generic`) rather
+						// than legacy 2003 K8/P4 microarchitecture quirks like `SlowIncDec`.
+						const bool is_abstract_x86_level =
+							m_resolved_cpu == "x86-64" || m_resolved_cpu == "x86-64-v2"
+							|| m_resolved_cpu == "x86-64-v3" || m_resolved_cpu == "x86-64-v4";
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							value,
+							"tune-cpu",
+							is_abstract_x86_level ? "generic" : m_resolved_cpu.c_str()
+						);
 					}
 					if (!symbol.target_features.empty())
 					{
@@ -2634,6 +2731,798 @@ namespace Rhenium
 					const auto symbol_it = m_semantics.functions.find(declaration->function->name);
 					if (symbol_it != m_semantics.functions.end())
 						declare_one(declaration->function->name, symbol_it->second);
+				}
+				ApplyVerifiedFunctionAttributes();
+			}
+
+			static bool IsLiteralUnitInt(const Expr* expr)
+			{
+				return expr && expr->kind == Expr::Kind::Integer && expr->integer_literal_valid
+				    && expr->integer_value == 1;
+			}
+
+			bool InvolvesRawPointerDereference(const Expr* expr) const
+			{
+				while (expr)
+				{
+					if (expr->kind == Expr::Kind::Unary && expr->text == "*")
+						return true;
+					if (expr->kind == Expr::Kind::Index)
+					{
+						const ExpressionInfo* bi = m_semantics.Get(expr->first.get());
+						if (bi && bi->type.kind == Type::Kind::Pointer)
+							return true;
+						expr = expr->first.get();
+						continue;
+					}
+					if (expr->kind == Expr::Kind::Member)
+					{
+						expr = expr->first.get();
+						continue;
+					}
+					if (expr->kind == Expr::Kind::Conditional)
+						return InvolvesRawPointerDereference(expr->second.get())
+						    || InvolvesRawPointerDereference(expr->third.get());
+					break;
+				}
+				return false;
+			}
+
+			void CollectEscapedSymbolsInBody(
+				const Stmt*                      body,
+				std::unordered_set<const void*>& local_vars,
+				std::unordered_set<const void*>& escaped
+			) const
+			{
+				if (!body)
+					return;
+				auto mark_escaped_expr = [&](const Expr* e)
+				{
+					if (const void* root = CallArgRootSymbol(e))
+						escaped.insert(root);
+				};
+				auto scan_expr = [&](auto&& self, const Expr* e) -> void
+				{
+					if (!e)
+						return;
+					if (e->kind == Expr::Kind::Unary && e->text == "&" && e->first)
+						mark_escaped_expr(e->first.get());
+					else if (e->kind == Expr::Kind::Index && e->second
+					         && e->second->kind == Expr::Kind::Range && e->first)
+						mark_escaped_expr(e->first.get());
+					else if (e->kind == Expr::Kind::Call)
+					{
+						for (const auto& arg: e->arguments)
+						{
+							const ExpressionInfo* ai = m_semantics.Get(arg.get());
+							if (ai && (ai->type.kind == Type::Kind::Array
+							           || ai->type.kind == Type::Kind::DynamicArray))
+								mark_escaped_expr(arg.get());
+						}
+					}
+					self(self, e->first.get());
+					self(self, e->second.get());
+					self(self, e->third.get());
+					for (const auto& a: e->arguments)
+						self(self, a.get());
+					for (const auto& it: e->initializers)
+						self(self, it.value.get());
+				};
+				auto scan_stmt = [&](auto&& self, const Stmt* s) -> void
+				{
+					if (!s)
+						return;
+					if (s->kind == Stmt::Kind::Variable)
+					{
+						local_vars.insert(static_cast<const void*>(s));
+						if (s->expression)
+						{
+							const ExpressionInfo* ii = m_semantics.Get(s->expression.get());
+							if (ii && (ii->type.kind == Type::Kind::Array
+							           || ii->type.kind == Type::Kind::DynamicArray))
+								mark_escaped_expr(s->expression.get());
+						}
+					}
+					scan_expr(scan_expr, s->array_extent.get());
+					scan_expr(scan_expr, s->expression.get());
+					scan_expr(scan_expr, s->condition.get());
+					scan_expr(scan_expr, s->decreases.get());
+					for (const auto& inv: s->invariants)
+						scan_expr(scan_expr, inv.get());
+					for (const auto& pat: s->patterns)
+						scan_expr(scan_expr, pat.get());
+					self(self, s->initializer.get());
+					self(self, s->iteration.get());
+					self(self, s->then_branch.get());
+					self(self, s->else_branch.get());
+					for (const auto& c: s->statements)
+						self(self, c.get());
+					for (const auto& a: s->arms)
+						self(self, a.get());
+				};
+				scan_stmt(scan_stmt, body);
+			}
+
+			static bool StatementContainsLabel(const Stmt* stmt)
+			{
+				if (!stmt)
+					return false;
+				if (stmt->kind == Stmt::Kind::Label)
+					return true;
+				if (StatementContainsLabel(stmt->initializer.get())
+				    || StatementContainsLabel(stmt->iteration.get())
+				    || StatementContainsLabel(stmt->then_branch.get())
+				    || StatementContainsLabel(stmt->else_branch.get()))
+					return true;
+				for (const auto& child: stmt->statements)
+					if (StatementContainsLabel(child.get()))
+						return true;
+				for (const auto& arm: stmt->arms)
+					if (StatementContainsLabel(arm.get()))
+						return true;
+				return false;
+			}
+
+			struct CountedAscendingCForInfo
+			{
+				const void* iv_symbol  = nullptr;
+				const Expr* limit_expr = nullptr;
+				Type        iv_type;
+			};
+
+			std::optional<CountedAscendingCForInfo> AnalyzeCountedAscendingCFor(
+				const Stmt&                            statement,
+				const std::unordered_set<const void*>& escaped_symbols,
+				const FunctionSymbol*                  enclosing_function
+			) const
+			{
+				if (statement.kind != Stmt::Kind::CFor || !statement.initializer
+				    || !statement.condition || !statement.iteration)
+					return std::nullopt;
+				if (statement.initializer->kind != Stmt::Kind::Variable
+				    || statement.initializer->is_const || !statement.initializer->expression)
+					return std::nullopt;
+				const void* iv_symbol = static_cast<const void*>(statement.initializer.get());
+				if (escaped_symbols.count(iv_symbol) != 0)
+					return std::nullopt;
+				const auto type_it = m_semantics.statement_types.find(statement.initializer.get());
+				if (type_it == m_semantics.statement_types.end()
+				    || type_it->second.kind != Type::Kind::Integer)
+					return std::nullopt;
+				const Type& iv_type = type_it->second;
+
+				// Condition must be `i < limit` or `limit > i` on the same concrete integer type.
+				const Expr& cond = *statement.condition;
+				if (cond.kind != Expr::Kind::Binary || !cond.first || !cond.second)
+					return std::nullopt;
+				const Expr* iv_cond_expr = nullptr;
+				const Expr* limit_expr   = nullptr;
+				if (cond.text == "<")
+				{
+					iv_cond_expr = cond.first.get();
+					limit_expr   = cond.second.get();
+				}
+				else if (cond.text == ">")
+				{
+					limit_expr   = cond.first.get();
+					iv_cond_expr = cond.second.get();
+				}
+				else
+					return std::nullopt;
+				const ExpressionInfo* iv_cond_info = m_semantics.Get(iv_cond_expr);
+				const ExpressionInfo* limit_info   = m_semantics.Get(limit_expr);
+				if (!iv_cond_info || iv_cond_expr->kind != Expr::Kind::Name
+				    || iv_cond_info->symbol != iv_symbol || !limit_info
+				    || limit_info->type.WithoutRefinement().WithoutSecret()
+				           != iv_type.WithoutRefinement().WithoutSecret())
+					return std::nullopt;
+
+				// Iteration must be a pure literal unit ascending step (`i++`, `i += 1`,
+				// `i = i + 1`, or `i = 1 + i`) with no calls, casts, or constant-folder reliance.
+				const Stmt& iter = *statement.iteration;
+				if (iter.kind != Stmt::Kind::Assignment || !iter.condition
+				    || iter.condition->kind != Expr::Kind::Name)
+					return std::nullopt;
+				const ExpressionInfo* iter_lhs_info = m_semantics.Get(iter.condition.get());
+				if (!iter_lhs_info || iter_lhs_info->symbol != iv_symbol)
+					return std::nullopt;
+				bool is_unit_step = false;
+				if (iter.operation == "++" && !iter.expression)
+					is_unit_step = true;
+				else if (iter.operation == "+=" && IsLiteralUnitInt(iter.expression.get()))
+					is_unit_step = true;
+				else if (iter.operation == "=" && iter.expression
+				         && iter.expression->kind == Expr::Kind::Binary
+				         && iter.expression->text == "+" && iter.expression->first
+				         && iter.expression->second)
+				{
+					const ExpressionInfo* lhs_i = m_semantics.Get(iter.expression->first.get());
+					const ExpressionInfo* rhs_i = m_semantics.Get(iter.expression->second.get());
+					if (lhs_i && iter.expression->first->kind == Expr::Kind::Name
+					    && lhs_i->symbol == iv_symbol
+					    && IsLiteralUnitInt(iter.expression->second.get()))
+						is_unit_step = true;
+					else if (rhs_i && iter.expression->second->kind == Expr::Kind::Name
+					         && rhs_i->symbol == iv_symbol
+					         && IsLiteralUnitInt(iter.expression->first.get()))
+						is_unit_step = true;
+				}
+				if (!is_unit_step)
+					return std::nullopt;
+
+				// Reject if body contains any label (goto could bypass entry check) or mutates `i`
+				// or any symbol referenced by `limit_expr`.
+				if (StatementContainsLabel(statement.then_branch.get()))
+					return std::nullopt;
+				std::unordered_set<const void*> out_param_symbols;
+				if (enclosing_function)
+					for (const ParameterSymbol& param: enclosing_function->parameters)
+						if (param.out && param.symbol)
+							out_param_symbols.insert(param.symbol);
+				std::unordered_set<const void*> mutated_symbols;
+				auto record_call_mutations = [&](auto&& self, const Expr* e) -> void
+				{
+					if (!e)
+						return;
+					if (e->kind == Expr::Kind::Call)
+					{
+						const auto  rc     = m_semantics.resolved_calls.find(e);
+						const auto* callee = [&]() -> const FunctionSymbol*
+						{
+							if (rc != m_semantics.resolved_calls.end())
+							{
+								const auto it = m_semantics.functions.find(rc->second);
+								return it == m_semantics.functions.end() ? nullptr : &it->second;
+							}
+							if (e->first && e->first->kind == Expr::Kind::Name)
+							{
+								const auto it = m_semantics.functions.find(e->first->text);
+								return it == m_semantics.functions.end() ? nullptr : &it->second;
+							}
+							return nullptr;
+						}();
+						for (std::size_t ai = 0; ai < e->arguments.size(); ++ai)
+						{
+							const bool may_mutate =
+								!callee
+								|| (ai < callee->parameters.size() && callee->parameters[ai].out);
+							if (may_mutate)
+								if (const void* root = CallArgRootSymbol(e->arguments[ai].get()))
+									mutated_symbols.insert(root);
+						}
+					}
+					self(self, e->first.get());
+					self(self, e->second.get());
+					self(self, e->third.get());
+					for (const auto& arg: e->arguments)
+						self(self, arg.get());
+					for (const auto& init: e->initializers)
+						self(self, init.value.get());
+				};
+				auto collect_mutations = [&](auto&& self, const Stmt* s) -> void
+				{
+					if (!s)
+						return;
+					if (s->kind == Stmt::Kind::Assignment && s->condition)
+					{
+						// Direct variable mutation (`x = ...`, `x += ...`, `x++`).
+						// Indexing (`dst[i] = ...`) mutates elements, not `dst.len`,
+						// while direct root symbol is still conservatively tracked for scalar vars.
+						if (s->condition->kind == Expr::Kind::Name)
+						{
+							if (const ExpressionInfo* lhs = m_semantics.Get(s->condition.get());
+							    lhs && lhs->symbol)
+								mutated_symbols.insert(lhs->symbol);
+						}
+						else if (s->condition->kind == Expr::Kind::Member)
+						{
+							if (const void* root = CallArgRootSymbol(s->condition.get()))
+								mutated_symbols.insert(root);
+						}
+					}
+					record_call_mutations(record_call_mutations, s->array_extent.get());
+					record_call_mutations(record_call_mutations, s->expression.get());
+					record_call_mutations(record_call_mutations, s->condition.get());
+					self(self, s->initializer.get());
+					self(self, s->iteration.get());
+					self(self, s->then_branch.get());
+					self(self, s->else_branch.get());
+					for (const auto& child: s->statements)
+						self(self, child.get());
+					for (const auto& arm: s->arms)
+						self(self, arm.get());
+				};
+				collect_mutations(collect_mutations, statement.then_branch.get());
+				if (mutated_symbols.count(iv_symbol) != 0)
+					return std::nullopt;
+
+				// Verify `limit_expr` is pure and loop-invariant (constant, const global,
+				// non-escaped unmodified scalar local/param, or `.len` of a non-escaped unmodified
+				// sequence local/param).
+				auto is_loop_invariant_limit = [&](const Expr* lim) -> bool
+				{
+					if (!lim)
+						return false;
+					if (lim->kind == Expr::Kind::Integer)
+						return true;
+					if (lim->kind == Expr::Kind::Name)
+					{
+						if (const auto rg = m_semantics.resolved_globals.find(lim);
+						    rg != m_semantics.resolved_globals.end())
+						{
+							const auto git = m_semantics.globals.find(rg->second);
+							return git != m_semantics.globals.end()
+							    && git->second.declaration != nullptr;
+						}
+						if (const auto git = m_semantics.globals.find(lim->text);
+						    git != m_semantics.globals.end() && git->second.declaration != nullptr
+						    && (!limit_info || limit_info->symbol == git->second.symbol))
+							return true;
+						if (!limit_info || !limit_info->symbol || limit_info->symbol == iv_symbol)
+							return false;
+						return out_param_symbols.count(limit_info->symbol) == 0
+						    && escaped_symbols.count(limit_info->symbol) == 0
+						    && mutated_symbols.count(limit_info->symbol) == 0;
+					}
+					if (lim->kind == Expr::Kind::Member && lim->text == "len" && lim->first
+					    && lim->first->kind == Expr::Kind::Name)
+					{
+						const ExpressionInfo* seq_info = m_semantics.Get(lim->first.get());
+						if (!seq_info || !seq_info->type.IsSequence())
+							return false;
+						if (seq_info->type.kind == Type::Kind::Array)
+							return true;
+						if (!seq_info->symbol || seq_info->symbol == iv_symbol)
+							return false;
+						return out_param_symbols.count(seq_info->symbol) == 0
+						    && escaped_symbols.count(seq_info->symbol) == 0
+						    && mutated_symbols.count(seq_info->symbol) == 0;
+					}
+					return false;
+				};
+				if (!is_loop_invariant_limit(limit_expr))
+					return std::nullopt;
+
+				return CountedAscendingCForInfo{iv_symbol, limit_expr, iv_type};
+			}
+
+			void ApplyVerifiedFunctionAttributes()
+			{
+				struct FnInfo
+				{
+					const FunctionDecl*      decl   = nullptr;
+					const FunctionSymbol*    symbol = nullptr;
+					LLVMValueRef             fn     = nullptr;
+					std::vector<std::string> local_callees;
+					bool                     direct_nounwind   = true;
+					bool                     direct_willreturn = true;
+				};
+				std::unordered_map<std::string, FnInfo> infos;
+				for (const auto& declaration: m_ast.declarations)
+				{
+					if (declaration->kind != Decl::Kind::Function || !declaration->function
+					    || declaration->function->is_extern || declaration->function->is_spec
+					    || declaration->function->is_lemma)
+						continue;
+					const FunctionDecl& fn_decl = *declaration->function;
+					const auto          sym_it  = m_semantics.functions.find(fn_decl.name);
+					const auto          val_it  = m_functions.find(fn_decl.name);
+					if (sym_it == m_semantics.functions.end() || val_it == m_functions.end())
+						continue;
+					FnInfo fi;
+					fi.decl   = &fn_decl;
+					fi.symbol = &sym_it->second;
+					fi.fn     = val_it->second;
+					if (fi.symbol->is_unsafe || !fn_decl.body)
+						fi.direct_willreturn = false;
+					std::unordered_set<const void*> local_vars;
+					std::unordered_set<const void*> escaped;
+					CollectEscapedSymbolsInBody(fn_decl.body.get(), local_vars, escaped);
+
+					auto scan_expr = [&](auto&& self, const Expr* e) -> void
+					{
+						if (!e)
+							return;
+						if (e->kind == Expr::Kind::Call)
+						{
+							const auto rc = m_semantics.resolved_calls.find(e);
+							const std::string callee_name =
+								rc != m_semantics.resolved_calls.end()
+									? rc->second
+									: (e->first ? e->first->text : std::string{});
+							if (rc == m_semantics.resolved_calls.end()
+							    && IsHostedIOFunction(callee_name))
+							{
+								fi.direct_nounwind   = false;
+								fi.direct_willreturn = false;
+							}
+							else if (const auto cit = m_semantics.functions.find(callee_name);
+							         cit != m_semantics.functions.end())
+							{
+								if (cit->second.is_extern || cit->second.is_imported)
+								{
+									fi.direct_nounwind   = false;
+									fi.direct_willreturn = false;
+								}
+								else if (!cit->second.is_spec && !cit->second.is_lemma)
+								{
+									fi.local_callees.push_back(callee_name);
+								}
+							}
+						}
+						self(self, e->first.get());
+						self(self, e->second.get());
+						self(self, e->third.get());
+						for (const auto& a: e->arguments)
+							self(self, a.get());
+						for (const auto& it: e->initializers)
+							self(self, it.value.get());
+					};
+					auto scan_stmt = [&](auto&& self, const Stmt* s) -> void
+					{
+						if (!s)
+							return;
+						if (s->kind == Stmt::Kind::Goto || s->kind == Stmt::Kind::Label
+						    || s->kind == Stmt::Kind::Unsafe)
+							fi.direct_willreturn = false;
+						if (s->kind == Stmt::Kind::Variable && s->array_extent && !s->else_branch)
+							fi.direct_willreturn = false;  // Aborting allocation may call @abort.
+						if (s->kind == Stmt::Kind::While)
+							fi.direct_willreturn = false;
+						if (s->kind == Stmt::Kind::CFor
+						    && !AnalyzeCountedAscendingCFor(*s, escaped, fi.symbol).has_value())
+							fi.direct_willreturn = false;
+						scan_expr(scan_expr, s->array_extent.get());
+						scan_expr(scan_expr, s->expression.get());
+						scan_expr(scan_expr, s->condition.get());
+						self(self, s->initializer.get());
+						self(self, s->iteration.get());
+						self(self, s->then_branch.get());
+						self(self, s->else_branch.get());
+						for (const auto& c: s->statements)
+							self(self, c.get());
+						for (const auto& a: s->arms)
+							self(self, a.get());
+					};
+					scan_stmt(scan_stmt, fn_decl.body.get());
+					infos.emplace(fn_decl.name, std::move(fi));
+				}
+
+				// Conservatively withhold `willreturn` + `mustprogress` on any call-graph cycle.
+				for (auto& [name, fi]: infos)
+				{
+					if (!fi.direct_willreturn)
+						continue;
+					std::unordered_set<std::string> visited;
+					std::queue<std::string>         work;
+					for (const std::string& callee: fi.local_callees)
+						if (visited.insert(callee).second)
+							work.push(callee);
+					bool in_cycle = false;
+					while (!work.empty())
+					{
+						const std::string cur = std::move(work.front());
+						work.pop();
+						if (cur == name)
+						{
+							in_cycle = true;
+							break;
+						}
+						const auto it = infos.find(cur);
+						if (it == infos.end())
+							continue;
+						for (const std::string& next: it->second.local_callees)
+							if (visited.insert(next).second)
+								work.push(next);
+					}
+					if (in_cycle)
+						fi.direct_willreturn = false;
+				}
+
+				// Monotone fixed-point propagation over local callees.
+				std::unordered_map<std::string, bool> is_nounwind;
+				std::unordered_map<std::string, bool> is_willreturn;
+				for (const auto& [name, fi]: infos)
+				{
+					is_nounwind[name]   = fi.direct_nounwind;
+					is_willreturn[name] = fi.direct_willreturn;
+				}
+				bool changed = true;
+				while (changed)
+				{
+					changed = false;
+					for (const auto& [name, fi]: infos)
+					{
+						for (const std::string& callee: fi.local_callees)
+						{
+							const auto cit = infos.find(callee);
+							if (cit == infos.end())
+							{
+								if (is_nounwind[name])
+								{
+									is_nounwind[name] = false;
+									changed           = true;
+								}
+								if (is_willreturn[name])
+								{
+									is_willreturn[name] = false;
+									changed             = true;
+								}
+								continue;
+							}
+							if (is_nounwind[name] && !is_nounwind[callee])
+							{
+								is_nounwind[name] = false;
+								changed           = true;
+							}
+							if (is_willreturn[name] && !is_willreturn[callee])
+							{
+								is_willreturn[name] = false;
+								changed             = true;
+							}
+						}
+					}
+				}
+
+				for (const auto& [name, fi]: infos)
+				{
+					if (is_nounwind[name])
+						AddAttribute(fi.fn, LLVMAttributeFunctionIndex, "nounwind");
+					if (is_willreturn[name])
+					{
+						AddAttribute(fi.fn, LLVMAttributeFunctionIndex, "willreturn");
+						AddAttribute(fi.fn, LLVMAttributeFunctionIndex, "mustprogress");
+					}
+				}
+			}
+
+			// Unsinks constant-step loop induction updates that SimplifyCFG's common-instruction
+			// sinking merged into a latch `add %iv, phi(C_1, C_2, ...)` across >=3 arms (such as
+			// multi-branch decoders and state machines). Moving the constant adds back into the
+			// predecessors restores dedicated immediate increments (e.g. `incq` on unit-step hot
+			// paths) and preserves loop-top alignment in MachineBlockPlacement.
+			void UnsinkConstantStepLoopUpdates()
+			{
+				for (LLVMValueRef fn = LLVM().LLVMGetFirstFunction(m_module.get()); fn != nullptr;
+				     fn              = LLVM().LLVMGetNextFunction(fn))
+				{
+					LLVMBasicBlockRef entry = LLVM().LLVMGetFirstBasicBlock(fn);
+					if (!entry)
+						continue;
+
+					// Precompute reachable blocks from entry once per function.
+					std::unordered_set<LLVMBasicBlockRef> reachable;
+					{
+						std::queue<LLVMBasicBlockRef> q;
+						reachable.insert(entry);
+						q.push(entry);
+						while (!q.empty())
+						{
+							LLVMBasicBlockRef cur  = q.front();
+							q.pop();
+							LLVMValueRef      term = LLVM().LLVMGetBasicBlockTerminator(cur);
+							if (!term)
+								continue;
+							const unsigned ns = LLVM().LLVMGetNumSuccessors(term);
+							for (unsigned si = 0; si < ns; ++si)
+							{
+								LLVMBasicBlockRef succ = LLVM().LLVMGetSuccessor(term, si);
+								if (succ && reachable.insert(succ).second)
+									q.push(succ);
+							}
+						}
+					}
+
+					auto dominates = [&](LLVMBasicBlockRef dom, LLVMBasicBlockRef target) -> bool
+					{
+						if (dom == target)
+							return true;
+						if (reachable.count(target) == 0)
+							return false;
+						if (dom == entry)
+							return true;
+						std::unordered_set<LLVMBasicBlockRef> visited;
+						std::queue<LLVMBasicBlockRef>         q;
+						visited.insert(entry);
+						q.push(entry);
+						while (!q.empty())
+						{
+							LLVMBasicBlockRef cur = q.front();
+							q.pop();
+							if (cur == target)
+								return false;  // Reached target without passing through dom.
+							LLVMValueRef term = LLVM().LLVMGetBasicBlockTerminator(cur);
+							if (!term)
+								continue;
+							const unsigned ns = LLVM().LLVMGetNumSuccessors(term);
+							for (unsigned si = 0; si < ns; ++si)
+							{
+								LLVMBasicBlockRef succ = LLVM().LLVMGetSuccessor(term, si);
+								if (!succ || succ == dom)
+									continue;
+								if (visited.insert(succ).second)
+									q.push(succ);
+							}
+						}
+						return true;
+					};
+
+					struct Candidate
+					{
+						LLVMValueRef      step_phi = nullptr;
+						LLVMValueRef      add_inst = nullptr;
+						LLVMValueRef      base_phi = nullptr;
+						LLVMBasicBlockRef latch_bb = nullptr;
+					};
+					std::vector<Candidate> candidates;
+
+					for (LLVMBasicBlockRef bb = entry; bb != nullptr;
+					     bb                   = LLVM().LLVMGetNextBasicBlock(bb))
+					{
+						for (LLVMValueRef inst = LLVM().LLVMGetFirstInstruction(bb);
+						     inst != nullptr && LLVM().LLVMIsAPHINode(inst) != nullptr;
+						     inst              = LLVM().LLVMGetNextInstruction(inst))
+						{
+							LLVMTypeRef ty = LLVM().LLVMTypeOf(inst);
+							if (!ty || LLVM().LLVMGetTypeKind(ty) != LLVMIntegerTypeKind)
+								continue;
+							const unsigned n_in = LLVM().LLVMCountIncoming(inst);
+							if (n_in < 3)
+								continue;
+							// Must have exactly one user, an `add` in the same basic block.
+							LLVMUseRef first_use = LLVM().LLVMGetFirstUse(inst);
+							if (!first_use || LLVM().LLVMGetNextUse(first_use) != nullptr)
+								continue;
+							LLVMValueRef user = LLVM().LLVMGetUser(first_use);
+							if (!user || LLVM().LLVMIsAInstruction(user) == nullptr
+							    || LLVM().LLVMGetInstructionOpcode(user) != LLVMAdd
+							    || LLVM().LLVMGetInstructionParent(user) != bb
+							    || LLVM().LLVMGetNumOperands(user) != 2)
+								continue;
+							LLVMValueRef op0 = LLVM().LLVMGetOperand(user, 0);
+							LLVMValueRef op1 = LLVM().LLVMGetOperand(user, 1);
+							if ((op0 == inst) == (op1 == inst))
+								continue;
+							LLVMValueRef base = (op0 == inst) ? op1 : op0;
+							if (!base || LLVM().LLVMIsAPHINode(base) == nullptr)
+								continue;
+							LLVMBasicBlockRef header_bb = LLVM().LLVMGetInstructionParent(base);
+							if (!header_bb || header_bb == bb)
+								continue;
+
+							// Verify `base` is a loop induction PHI receiving `user` from `bb`.
+							bool is_iv_backedge = false;
+							const unsigned base_in = LLVM().LLVMCountIncoming(base);
+							for (unsigned bi = 0; bi < base_in; ++bi)
+							{
+								if (LLVM().LLVMGetIncomingBlock(base, bi) == bb
+								    && LLVM().LLVMGetIncomingValue(base, bi) == user)
+								{
+									is_iv_backedge = true;
+									break;
+								}
+							}
+							if (!is_iv_backedge)
+								continue;
+
+							// All incoming values must be ConstantInt, with >=2 distinct values,
+							// and every predecessor must be dominated by `header_bb` and end in
+							// a plain `br` or `switch` terminator.
+							bool                                               ok = true;
+							LLVMValueRef                                       first_val = nullptr;
+							bool                                               has_diff  = false;
+							std::unordered_map<LLVMBasicBlockRef, LLVMValueRef> pred_vals;
+							for (unsigned i = 0; i < n_in; ++i)
+							{
+								LLVMValueRef      val  = LLVM().LLVMGetIncomingValue(inst, i);
+								LLVMBasicBlockRef pred = LLVM().LLVMGetIncomingBlock(inst, i);
+								if (!val || !pred || LLVM().LLVMIsAConstantInt(val) == nullptr)
+								{
+									ok = false;
+									break;
+								}
+								if (!first_val)
+									first_val = val;
+								else if (val != first_val)
+									has_diff = true;
+								if (const auto pit = pred_vals.find(pred); pit != pred_vals.end())
+								{
+									if (pit->second != val)
+									{
+										ok = false;
+										break;
+									}
+									continue;
+								}
+								if (!dominates(header_bb, pred))
+								{
+									ok = false;
+									break;
+								}
+								LLVMValueRef term = LLVM().LLVMGetBasicBlockTerminator(pred);
+								if (!term)
+								{
+									ok = false;
+									break;
+								}
+								const LLVMOpcode top = LLVM().LLVMGetInstructionOpcode(term);
+								if (top != LLVMBr && top != LLVMSwitch)
+								{
+									ok = false;
+									break;
+								}
+								pred_vals.emplace(pred, val);
+							}
+							if (ok && has_diff)
+								candidates.push_back(Candidate{inst, user, base, bb});
+						}
+					}
+
+					for (const Candidate& cand: candidates)
+					{
+						const unsigned n_in = LLVM().LLVMCountIncoming(cand.step_phi);
+						LLVMTypeRef    ty   = LLVM().LLVMTypeOf(cand.add_inst);
+						const LLVMBool nuw  = LLVM().LLVMGetNUW(cand.add_inst);
+						const LLVMBool nsw  = LLVM().LLVMGetNSW(cand.add_inst);
+
+						std::unordered_map<LLVMBasicBlockRef, LLVMValueRef> pred_incs;
+						std::vector<LLVMValueRef>                           new_vals;
+						std::vector<LLVMBasicBlockRef>                      new_bbs;
+						new_vals.reserve(n_in);
+						new_bbs.reserve(n_in);
+
+						for (unsigned i = 0; i < n_in; ++i)
+						{
+							LLVMValueRef      cval = LLVM().LLVMGetIncomingValue(cand.step_phi, i);
+							LLVMBasicBlockRef pred = LLVM().LLVMGetIncomingBlock(cand.step_phi, i);
+							LLVMValueRef      inc  = nullptr;
+							if (const auto it = pred_incs.find(pred); it != pred_incs.end())
+							{
+								inc = it->second;
+							}
+							else
+							{
+								if (LLVM().LLVMIsNull(cval))
+								{
+									inc = cand.base_phi;
+								}
+								else
+								{
+									LLVMValueRef term = LLVM().LLVMGetBasicBlockTerminator(pred);
+									LLVM().LLVMPositionBuilderBefore(m_builder.get(), term);
+									inc = LLVM().LLVMBuildAdd(
+										m_builder.get(),
+										cand.base_phi,
+										cval,
+										"step.inc"
+									);
+									if (LLVM().LLVMIsAInstruction(inc))
+									{
+										if (nuw)
+											LLVM().LLVMSetNUW(inc, 1);
+										if (nsw)
+											LLVM().LLVMSetNSW(inc, 1);
+									}
+								}
+								pred_incs.emplace(pred, inc);
+							}
+							new_vals.push_back(inc);
+							new_bbs.push_back(pred);
+						}
+
+						LLVM().LLVMPositionBuilderBefore(m_builder.get(), cand.step_phi);
+						LLVMValueRef new_phi =
+							LLVM().LLVMBuildPhi(m_builder.get(), ty, "iv.next");
+						LLVM().LLVMAddIncoming(
+							new_phi,
+							new_vals.data(),
+							new_bbs.data(),
+							n_in
+						);
+						LLVM().LLVMReplaceAllUsesWith(cand.add_inst, new_phi);
+						LLVM().LLVMInstructionEraseFromParent(cand.add_inst);
+						LLVM().LLVMInstructionEraseFromParent(cand.step_phi);
+					}
 				}
 			}
 
@@ -2696,7 +3585,7 @@ namespace Rhenium
                     m_di_file,
                     producer.c_str(),
                     producer.size(),
-                    m_options.optimize ? 1 : 0,
+                    m_options.EffectiveOptLevel() != OptLevel::O0 ? 1 : 0,
                     "",
                     0,
                     0,
@@ -3284,7 +4173,7 @@ namespace Rhenium
 						1,
 						scope_line,
 						LLVMDIFlagPrototyped,
-						m_options.optimize ? 1 : 0
+						m_options.EffectiveOptLevel() != OptLevel::O0 ? 1 : 0
 					);
 					LLVM().LLVMSetSubprogram(m_current_function, m_current_subprogram);
 				}
@@ -3304,75 +4193,11 @@ namespace Rhenium
 				m_wrapping_depth = 0;
 				// Walk function body to collect local variable symbols and any local whose address
 				// or sub-slice escapes (used to preserve exact value semantics for const structs).
-				if (function.body)
-				{
-					auto mark_escaped_expr = [&](const Expr* e)
-					{
-						if (const void* root = CallArgRootSymbol(e))
-							m_escaped_local_symbols.insert(root);
-					};
-					auto scan_expr = [&](auto&& self, const Expr* e) -> void
-					{
-						if (!e)
-							return;
-						if (e->kind == Expr::Kind::Unary && e->text == "&" && e->first)
-							mark_escaped_expr(e->first.get());
-						else if (e->kind == Expr::Kind::Index && e->second
-						         && e->second->kind == Expr::Kind::Range && e->first)
-							mark_escaped_expr(e->first.get());
-						else if (e->kind == Expr::Kind::Call)
-						{
-							for (const auto& arg: e->arguments)
-							{
-								const ExpressionInfo* ai = m_semantics.Get(arg.get());
-								if (ai && (ai->type.kind == Type::Kind::Array
-								           || ai->type.kind == Type::Kind::DynamicArray))
-									mark_escaped_expr(arg.get());
-							}
-						}
-						self(self, e->first.get());
-						self(self, e->second.get());
-						self(self, e->third.get());
-						for (const auto& a: e->arguments)
-							self(self, a.get());
-						for (const auto& it: e->initializers)
-							self(self, it.value.get());
-					};
-					auto scan_stmt = [&](auto&& self, const Stmt* s) -> void
-					{
-						if (!s)
-							return;
-						if (s->kind == Stmt::Kind::Variable)
-						{
-							m_local_var_symbols.insert(static_cast<const void*>(s));
-							// If initializing a slice/pointer from an array/struct field, mark it escaped.
-							if (s->expression)
-							{
-								const ExpressionInfo* ii = m_semantics.Get(s->expression.get());
-								if (ii && (ii->type.kind == Type::Kind::Array
-								           || ii->type.kind == Type::Kind::DynamicArray))
-									mark_escaped_expr(s->expression.get());
-							}
-						}
-						scan_expr(scan_expr, s->array_extent.get());
-						scan_expr(scan_expr, s->expression.get());
-						scan_expr(scan_expr, s->condition.get());
-						scan_expr(scan_expr, s->decreases.get());
-						for (const auto& inv: s->invariants)
-							scan_expr(scan_expr, inv.get());
-						for (const auto& pat: s->patterns)
-							scan_expr(scan_expr, pat.get());
-						self(self, s->initializer.get());
-						self(self, s->iteration.get());
-						self(self, s->then_branch.get());
-						self(self, s->else_branch.get());
-						for (const auto& child: s->statements)
-							self(self, child.get());
-						for (const auto& arm: s->arms)
-							self(self, arm.get());
-					};
-					scan_stmt(scan_stmt, function.body.get());
-				}
+				CollectEscapedSymbolsInBody(
+					function.body.get(),
+					m_local_var_symbols,
+					m_escaped_local_symbols
+				);
 				if (function.body && function.body->kind == Stmt::Kind::Block)
 					for (const auto& statement: function.body->statements)
 						if (statement->kind == Stmt::Kind::Label)
@@ -4391,18 +5216,19 @@ namespace Rhenium
 				if (!length || !pointer)
 					return;
 				const Type   element_type = *sequence.type.element;
+				LLVMTypeRef  i64_ty       = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMValueRef zero         = LLVM().LLVMConstInt(i64_ty, 0, false);
 				LLVMValueRef index_address =
 					CreateAlloca(Type::Integer(64, false, "usize"), statement.name + ".index");
-				LLVM().LLVMBuildStore(
-					m_builder.get(),
-					LLVM().LLVMConstInt(LLVM().LLVMInt64TypeInContext(m_context.get()), 0, false),
-					index_address
-				);
-				LLVMBasicBlockRef condition_block = LLVM().LLVMAppendBasicBlockInContext(
-					m_context.get(),
-					m_current_function,
-					"for.cond"
-				);
+				LLVM().LLVMBuildStore(m_builder.get(), zero, index_address);
+				const bool        use_guarded = !StatementContainsLabel(statement.then_branch.get());
+				LLVMBasicBlockRef condition_block =
+					use_guarded ? nullptr
+					            : LLVM().LLVMAppendBasicBlockInContext(
+									  m_context.get(),
+									  m_current_function,
+									  "for.cond"
+								  );
 				LLVMBasicBlockRef body_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
@@ -4418,26 +5244,49 @@ namespace Rhenium
 					m_current_function,
 					"for.end"
 				);
-				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
-				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
-				LLVMValueRef index = LLVM().LLVMBuildLoad2(
-					m_builder.get(),
-					LLVM().LLVMInt64TypeInContext(m_context.get()),
-					index_address,
-					"for.index"
-				);
-				LLVMValueRef test =
-					LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntULT, index, length, "for.test");
-				LLVM().LLVMBuildCondBr(m_builder.get(), test, body_block, end_block);
-				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
-				LLVMValueRef element_address = LLVM().LLVMBuildGEP2(
-					m_builder.get(),
-					LowerType(element_type),
-					pointer,
-					&index,
-					1,
-					"for.element"
-				);
+				LLVMValueRef index = nullptr;
+				if (use_guarded)
+				{
+					LLVMValueRef init_test = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntULT,
+						zero,
+						length,
+						"for.init.test"
+					);
+					LLVM().LLVMBuildCondBr(m_builder.get(), init_test, body_block, end_block);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
+					index = LLVM().LLVMBuildLoad2(m_builder.get(), i64_ty, index_address, "for.index");
+				}
+				else
+				{
+					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
+					index = LLVM().LLVMBuildLoad2(m_builder.get(), i64_ty, index_address, "for.index");
+					LLVMValueRef test =
+						LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntULT, index, length, "for.test");
+					LLVM().LLVMBuildCondBr(m_builder.get(), test, body_block, end_block);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
+				}
+				const bool   allow_inbounds = !InvolvesRawPointerDereference(statement.expression.get());
+				LLVMValueRef element_address =
+					allow_inbounds
+						? LLVM().LLVMBuildInBoundsGEP2(
+							  m_builder.get(),
+							  LowerType(element_type),
+							  pointer,
+							  &index,
+							  1,
+							  "for.element"
+						  )
+						: LLVM().LLVMBuildGEP2(
+							  m_builder.get(),
+							  LowerType(element_type),
+							  pointer,
+							  &index,
+							  1,
+							  "for.element"
+						  );
 				const std::size_t outer_scope_depth = m_scopes.size();
 				PushScope(statement.then_branch ? statement.then_branch->span : statement.span);
 				m_scopes.back().locals[statement.name] =
@@ -4453,20 +5302,32 @@ namespace Rhenium
 				if (!IsTerminated(m_builder.get()))
 					LLVM().LLVMBuildBr(m_builder.get(), latch_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), latch_block);
-				LLVMValueRef old_index = LLVM().LLVMBuildLoad2(
-					m_builder.get(),
-					LLVM().LLVMInt64TypeInContext(m_context.get()),
-					index_address,
-					"for.old"
-				);
+				LLVMValueRef old_index =
+					LLVM().LLVMBuildLoad2(m_builder.get(), i64_ty, index_address, "for.old");
 				LLVMValueRef next = LLVM().LLVMBuildAdd(
 					m_builder.get(),
 					old_index,
-					LLVM().LLVMConstInt(LLVM().LLVMInt64TypeInContext(m_context.get()), 1, false),
+					LLVM().LLVMConstInt(i64_ty, 1, false),
 					"for.next"
 				);
+				if (LLVM().LLVMIsAInstruction(next))
+					LLVM().LLVMSetNUW(next, 1);
 				LLVM().LLVMBuildStore(m_builder.get(), next, index_address);
-				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				if (use_guarded)
+				{
+					LLVMValueRef latch_test = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntNE,
+						next,
+						length,
+						"for.latch.test"
+					);
+					LLVM().LLVMBuildCondBr(m_builder.get(), latch_test, body_block, end_block);
+				}
+				else
+				{
+					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				}
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 			}
 
@@ -4476,11 +5337,110 @@ namespace Rhenium
 				if (statement.initializer)
 					EmitStatement(*statement.initializer);
 				const std::size_t loop_scope_depth = m_scopes.size();
-				LLVMBasicBlockRef condition_block  = LLVM().LLVMAppendBasicBlockInContext(
-                    m_context.get(),
-                    m_current_function,
-                    "cfor.cond"
-                );
+
+				// For a unit-stride ascending counted loop `for (T i = start; i < limit; i += 1)`
+				// with unmodified `i`, pure loop-invariant `limit`, and no labels in the body,
+				// guarding entry with `start < limit` guarantees `i < limit` before each `+1`
+				// increment so `i + 1 <= limit` and the post-increment test `i + 1 != limit` is
+				// unconditionally equivalent to `i + 1 < limit` while keeping SCEV's trip count
+				// exact even when `limit` carries `nuw`/`nsw`.
+				if (const auto counted = AnalyzeCountedAscendingCFor(
+				        statement,
+				        m_escaped_local_symbols,
+				        m_current_symbol
+				    ))
+				{
+					if (const Local* iv_local = LookupLocal(statement.initializer->name);
+					    iv_local && iv_local->address)
+					{
+						LLVMTypeRef  iv_llvm_ty = LowerType(counted->iv_type);
+						LLVMValueRef start_val  = LLVM().LLVMBuildLoad2(
+                            m_builder.get(),
+                            iv_llvm_ty,
+                            iv_local->address,
+                            "cfor.start"
+                        );
+						LLVMValueRef limit_val = EmitExpression(*counted->limit_expr).value;
+						if (start_val && limit_val)
+						{
+							LLVMBasicBlockRef body_block = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(),
+								m_current_function,
+								"cfor.body"
+							);
+							LLVMBasicBlockRef iteration_block = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(),
+								m_current_function,
+								"cfor.iter"
+							);
+							LLVMBasicBlockRef end_block = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(),
+								m_current_function,
+								"cfor.end"
+							);
+							LLVMValueRef init_cond = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								counted->iv_type.is_signed ? LLVMIntSLT : LLVMIntULT,
+								start_val,
+								limit_val,
+								"cfor.init.lt"
+							);
+							LLVM().LLVMBuildCondBr(
+								m_builder.get(),
+								init_cond,
+								body_block,
+								end_block
+							);
+
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
+							m_break_targets.push_back(BranchTarget{end_block, loop_scope_depth});
+							m_continue_targets.push_back(
+								BranchTarget{iteration_block, loop_scope_depth}
+							);
+							if (statement.then_branch)
+								EmitStatement(*statement.then_branch);
+							m_continue_targets.pop_back();
+							m_break_targets.pop_back();
+							if (!IsTerminated(m_builder.get()))
+								LLVM().LLVMBuildBr(m_builder.get(), iteration_block);
+
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), iteration_block);
+							EmitStatement(*statement.iteration);
+							if (!IsTerminated(m_builder.get()))
+							{
+								LLVMValueRef next_val = LLVM().LLVMBuildLoad2(
+									m_builder.get(),
+									iv_llvm_ty,
+									iv_local->address,
+									"cfor.next"
+								);
+								LLVMValueRef latch_cond = LLVM().LLVMBuildICmp(
+									m_builder.get(),
+									LLVMIntNE,
+									next_val,
+									limit_val,
+									"cfor.latch.ne"
+								);
+								LLVM().LLVMBuildCondBr(
+									m_builder.get(),
+									latch_cond,
+									body_block,
+									end_block
+								);
+							}
+
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
+							PopScope();
+							return;
+						}
+					}
+				}
+
+				LLVMBasicBlockRef condition_block = LLVM().LLVMAppendBasicBlockInContext(
+					m_context.get(),
+					m_current_function,
+					"cfor.cond"
+				);
 				LLVMBasicBlockRef body_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
@@ -4881,14 +5841,26 @@ namespace Rhenium
 									to_usize(start_val.value, "subslice.start");
 								LLVMValueRef end_i64  = to_usize(end_val.value, "subslice.end");
 								LLVMValueRef base_ptr = SequencePointer(sequence);
-								LLVMValueRef sub_ptr  = LLVM().LLVMBuildGEP2(
-                                    m_builder.get(),
-                                    LowerType(*result.type.element),
-                                    base_ptr,
-                                    &start_i64,
-                                    1,
-                                    "subslice.ptr"
-                                );
+								LLVMValueRef sub_ptr  = (sequence.type.kind != Type::Kind::Pointer
+								                         && !InvolvesRawPointerDereference(
+															 expression.first.get()
+														 ))
+								                          ? LLVM().LLVMBuildInBoundsGEP2(
+																m_builder.get(),
+																LowerType(*result.type.element),
+																base_ptr,
+																&start_i64,
+																1,
+																"subslice.ptr"
+															)
+								                          : LLVM().LLVMBuildGEP2(
+																m_builder.get(),
+																LowerType(*result.type.element),
+																base_ptr,
+																&start_i64,
+																1,
+																"subslice.ptr"
+															);
 								LLVMValueRef sub_len = LLVM().LLVMBuildSub(
 									m_builder.get(),
 									end_i64,
@@ -5873,14 +6845,26 @@ namespace Rhenium
 						LLVMValueRef base = SequencePointer(seq);
 						LLVMValueRef idx  = to_i64_index(off);
 						LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef gep  = LLVM().LLVMBuildGEP2(
-                            m_builder.get(),
-                            i8ty,
-                            base,
-                            &idx,
-                            1,
-                            "load.wide.ptr"
-                        );
+						LLVMValueRef gep  = (seq.type.kind != Type::Kind::Pointer
+						                     && !InvolvesRawPointerDereference(
+												 expression.arguments[0].get()
+											 ))
+						                      ? LLVM().LLVMBuildInBoundsGEP2(
+													m_builder.get(),
+													i8ty,
+													base,
+													&idx,
+													1,
+													"load.wide.ptr"
+												)
+						                      : LLVM().LLVMBuildGEP2(
+													m_builder.get(),
+													i8ty,
+													base,
+													&idx,
+													1,
+													"load.wide.ptr"
+												);
 						LLVMTypeRef  ity = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
 						LLVMValueRef ld =
 							LLVM().LLVMBuildLoad2(m_builder.get(), ity, gep, "load.wide");
@@ -5909,14 +6893,26 @@ namespace Rhenium
 						LLVMValueRef base = SequencePointer(seq);
 						LLVMValueRef idx  = to_i64_index(off);
 						LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef gep  = LLVM().LLVMBuildGEP2(
-                            m_builder.get(),
-                            i8ty,
-                            base,
-                            &idx,
-                            1,
-                            "store.wide.ptr"
-                        );
+						LLVMValueRef gep  = (seq.type.kind != Type::Kind::Pointer
+						                     && !InvolvesRawPointerDereference(
+												 expression.arguments[0].get()
+											 ))
+						                      ? LLVM().LLVMBuildInBoundsGEP2(
+													m_builder.get(),
+													i8ty,
+													base,
+													&idx,
+													1,
+													"store.wide.ptr"
+												)
+						                      : LLVM().LLVMBuildGEP2(
+													m_builder.get(),
+													i8ty,
+													base,
+													&idx,
+													1,
+													"store.wide.ptr"
+												);
 						LLVMValueRef stored_val = val.value;
 						const bool   target_be =
 							m_target_data
@@ -8346,6 +9342,7 @@ namespace Rhenium
 						false,
 						"index.usize"
 					);
+				const bool allow_inbounds = !InvolvesRawPointerDereference(expression.first.get());
 				if (sequence.type.kind == Type::Kind::Array)
 				{
 					LLVMValueRef array_address = sequence.address;
@@ -8362,16 +9359,36 @@ namespace Rhenium
 						false
 					);
 					LLVMValueRef indices[] = {zero, index_value};
-					return LLVM().LLVMBuildGEP2(
-						m_builder.get(),
-						LowerType(sequence.type),
-						array_address,
-						indices,
-						2,
-						"index.address"
-					);
+					return allow_inbounds
+					         ? LLVM().LLVMBuildInBoundsGEP2(
+								   m_builder.get(),
+								   LowerType(sequence.type),
+								   array_address,
+								   indices,
+								   2,
+								   "index.address"
+							   )
+					         : LLVM().LLVMBuildGEP2(
+								   m_builder.get(),
+								   LowerType(sequence.type),
+								   array_address,
+								   indices,
+								   2,
+								   "index.address"
+							   );
 				}
 				LLVMValueRef pointer = SequencePointer(sequence);
+				if (allow_inbounds
+				    && (sequence.type.kind == Type::Kind::Slice
+				        || sequence.type.kind == Type::Kind::DynamicArray))
+					return LLVM().LLVMBuildInBoundsGEP2(
+						m_builder.get(),
+						LowerType(*sequence.type.element),
+						pointer,
+						&index_value,
+						1,
+						"index.address"
+					);
 				return LLVM().LLVMBuildGEP2(
 					m_builder.get(),
 					LowerType(*sequence.type.element),
@@ -8435,7 +9452,7 @@ namespace Rhenium
 							false
 						);
 						LLVMValueRef indices[] = {zero, zero};
-						return LLVM().LLVMBuildGEP2(
+						return LLVM().LLVMBuildInBoundsGEP2(
 							m_builder.get(),
 							LowerType(sequence.type),
 							array_address,

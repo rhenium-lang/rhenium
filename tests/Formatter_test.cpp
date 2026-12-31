@@ -659,4 +659,181 @@ const u32[16] tbl = { 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 1000
 			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
 		}
 	}
+
+	TEST(RheniumFormatter, PreservesSpdxLicenseHeadersAndModuleDocstringsIdempotently)
+	{
+		// 1. SPDX immediately followed by `//!`.
+		{
+			const std::string src =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"//! Module overview.\n"
+				"module demo.spdx;\n"
+				"pub u32 id(u32 x){return x;}\n";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_NE(
+				f1.find("// SPDX-License-Identifier: Apache-2.0 OR MIT\n//! Module overview.\nmodule demo.spdx;\n"),
+				std::string::npos
+			) << f1;
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+
+		// 2. Multi-line license header + blank line(s) + `//!` preserves a single blank line.
+		{
+			const std::string src =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"// Copyright (c) 2026 Rhenium Contributors\n"
+				"\n"
+				"\n"
+				"//! Module overview.\n"
+				"module demo.spdx_blank;\n"
+				"pub u32 id(u32 x){return x;}\n";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_NE(
+				f1.find(
+					"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+					"// Copyright (c) 2026 Rhenium Contributors\n"
+					"\n"
+					"//! Module overview.\n"
+					"module demo.spdx_blank;\n"
+				),
+				std::string::npos
+			) << f1;
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+
+		// 3. Block license header + single newline vs blank line before `//!`.
+		{
+			const std::string no_blank =
+				"/* SPDX-License-Identifier: Apache-2.0 OR MIT */\n"
+				"//! Immediate after block.\n"
+				"module demo.blk1;\n";
+			ParseResult p1 = Parser(no_blank).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(no_blank, *p1.module);
+			EXPECT_EQ(f1, no_blank);
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+
+			const std::string with_blank =
+				"/* SPDX-License-Identifier: Apache-2.0 OR MIT */\n"
+				"\n"
+				"//! After block and blank.\n"
+				"module demo.blk2;\n";
+			ParseResult q1 = Parser(with_blank).ParseModule();
+			ASSERT_FALSE(HasErrors(q1.diagnostics));
+			const std::string g1 = Formatter().Format(with_blank, *q1.module);
+			EXPECT_EQ(g1, with_blank);
+			ParseResult q2 = Parser(g1).ParseModule();
+			ASSERT_FALSE(HasErrors(q2.diagnostics));
+			EXPECT_EQ(Formatter().Format(g1, *q2.module), g1);
+		}
+
+		// 4. `//!` on line 1 followed by `// SPDX...`.
+		{
+			const std::string src =
+				"//! Module overview.\n"
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"module demo.spdx_after;\n";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_EQ(f1, src);
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+
+		// 5. Multi-paragraph header before `//!` preserves single blank separators; mid-file `//!`
+		//    does not gain header-only blank-line preservation.
+		{
+			const std::string src =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"\n"
+				"// Copyright (c) 2026 Rhenium Contributors\n"
+				"\n"
+				"//! Module overview.\n"
+				"module demo.multi_para;\n"
+				"pub void a() {}\n"
+				"// note\n"
+				"\n"
+				"//! late\n"
+				"pub void b() {}\n";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_NE(
+				f1.find(
+					"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+					"\n"
+					"// Copyright (c) 2026 Rhenium Contributors\n"
+					"\n"
+					"//! Module overview.\n"
+				),
+				std::string::npos
+			) << f1;
+			EXPECT_NE(f1.find("// note\n//! late\npub void b()"), std::string::npos) << f1;
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+
+		// 6. Multiline CRLF / bare-CR block license headers normalize completely to LF.
+		for (const std::string& src: {
+				 std::string("/* A\r\n * B\r\n */\r\n\r\n//! M\r\nmodule m;\r\n"),
+				 std::string("/* A\r * B\r */\r\r//! M\rmodule m;\r"),
+			 })
+		{
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_EQ(f1.find('\r'), std::string::npos) << f1;
+			EXPECT_EQ(f1, "/* A\n * B\n */\n\n//! M\nmodule m;\n");
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+
+		// 7. Form-feed / vertical-tab before trailing `///` keeps the comment trailing on the
+		//    same physical line so it never mutates attachment of a following item docstring.
+		for (char ws: {'\f', '\v'})
+		{
+			const std::string src =
+				std::string("// SPDX-License-Identifier: Apache-2.0 OR MIT\n")
+				+ "//! Header\n"
+				+ "module review;" + ws + "/// fake\n"
+				+ "/// real\n"
+				+ "pub void b() {}\n";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_NE(f1.find("module review; /// fake\n/// real\npub void b()"), std::string::npos)
+				<< f1;
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+
+		// 8. Consecutive same-line block comments + trailing `//!` stay intact on one line.
+		{
+			const std::string src =
+				"/* A */ /* B */ //! trailing\n"
+				"module demo.blocks;\n";
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string f1 = Formatter().Format(src, *p1.module);
+			EXPECT_EQ(f1, src);
+			ParseResult p2 = Parser(f1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+		}
+	}
 }  // namespace

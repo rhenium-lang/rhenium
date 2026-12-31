@@ -38,12 +38,20 @@ namespace Rhenium
 		ProofOptions                 proof_options;
 		std::optional<std::uint64_t> max_stack_bytes;
 		bool                         forbid_abort_alloc = false;
-		bool                         check_only         = false;
-		bool                         optimize           = true;
+		bool                         check_only = false;
+		bool                         optimize   = true;
+		std::optional<OptLevel>      opt_level;
 		bool                         debug_info         = false;
 		bool                         verify_translation = false;
 		TranslationValidationOptions translation_validation;
-		bool                         link               = true;
+		bool                         link = true;
+
+		OptLevel EffectiveOptLevel() const
+		{
+			if (opt_level.has_value())
+				return *opt_level;
+			return optimize ? OptLevel::O2 : OptLevel::O0;
+		}
 	};
 
 	struct CompileResult

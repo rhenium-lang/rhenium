@@ -402,7 +402,7 @@ int main(void) { return answer() == 42 ? 0 : 1; }
 		fs::create_directories(ifaces_dir);
 		const fs::path mod_src = temp.Path() / "bounds.rhn";
 		const fs::path mod_obj = temp.Path() / "bounds.o";
-		const fs::path mod_tni = ifaces_dir / "math.bounds.rhi";
+		const fs::path mod_rhi = ifaces_dir / "math.bounds.rhi";
 		const fs::path app_src = temp.Path() / "app.rhn";
 		const fs::path app_bin = temp.Path() / "app";
 
@@ -500,7 +500,7 @@ i32 main() {
 				{
 					"-O2",
 					"--emit-obj=" + mod_obj.string(),
-					"--emit-interface=" + mod_tni.string(),
+					"--emit-interface=" + mod_rhi.string(),
 					mod_src.string(),
 				},
 				input,
@@ -510,7 +510,7 @@ i32 main() {
 			0
 		) << error.str();
 		ASSERT_TRUE(fs::exists(mod_obj));
-		ASSERT_TRUE(fs::exists(mod_tni));
+		ASSERT_TRUE(fs::exists(mod_rhi));
 
 		error.str("");
 		ASSERT_EQ(
@@ -538,7 +538,7 @@ i32 main() {
 		// importing both must fail with a stale-interface error.
 		const fs::path mid_src = temp.Path() / "mid.rhn";
 		const fs::path mid_obj = temp.Path() / "mid.o";
-		const fs::path mid_tni = ifaces_dir / "math.mid.rhi";
+		const fs::path mid_rhi = ifaces_dir / "math.mid.rhi";
 		WriteFile(mid_src, R"rhn(
 module math.mid;
 import math.bounds;
@@ -556,7 +556,7 @@ ensures result <= 10
 					"-I",
 					ifaces_dir.string(),
 					"--emit-obj=" + mid_obj.string(),
-					"--emit-interface=" + mid_tni.string(),
+					"--emit-interface=" + mid_rhi.string(),
 					mid_src.string(),
 				},
 				input,
@@ -576,7 +576,7 @@ pub const u32 k_limit = 200;
 			RunCompilerCLI(
 				{
 					"--emit-obj=" + mod_obj.string(),
-					"--emit-interface=" + mod_tni.string(),
+					"--emit-interface=" + mod_rhi.string(),
 					mod_src.string(),
 				},
 				input,
@@ -875,7 +875,7 @@ i32 main() {
 		}
 	}
 
-	TEST(CompilerCLI, EnforcesNoAbortAllocAndCrossModuleMaxStackBytesViaTni)
+	TEST(CompilerCLI, EnforcesNoAbortAllocAndCrossModuleMaxStackBytesViaRhi)
 	{
 		TempDirectory  temp;
 		const fs::path ifaces_dir = temp.Path() / "ifaces";
@@ -883,7 +883,7 @@ i32 main() {
 
 		const fs::path lib_src = temp.Path() / "heavy.rhn";
 		const fs::path lib_obj = temp.Path() / "heavy.o";
-		const fs::path lib_tni = ifaces_dir / "mem.heavy.rhi";
+		const fs::path lib_rhi = ifaces_dir / "mem.heavy.rhi";
 		const fs::path app_src = temp.Path() / "app.rhn";
 		const fs::path app_bin = temp.Path() / "app_bin";
 		const fs::path bad_src = temp.Path() / "infallible.rhn";
@@ -933,7 +933,7 @@ i32 main() {
 				{
 					"-O2",
 					"--emit-obj=" + lib_obj.string(),
-					"--emit-interface=" + lib_tni.string(),
+					"--emit-interface=" + lib_rhi.string(),
 					lib_src.string(),
 				},
 				input,
@@ -1384,5 +1384,233 @@ pub u32 get(u32 x) requires x < 100 { return x + 2; }
 			1
 		);
 		EXPECT_NE(error.str().find("stale"), std::string::npos) << error.str();
+	}
+
+	TEST(CompilerCLI, CheckEmitDocIrPreservesModuleDocsAfterSpdxHeader)
+	{
+		TempDirectory  temp;
+		const fs::path src    = temp.Path() / "spdx_mod.rhn";
+		const fs::path doc_ir = temp.Path() / "spdx_mod.docir";
+		WriteFile(
+			src,
+			"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			"// Copyright (c) 2026 Rhenium Contributors\n"
+			"\n"
+			"//! Module doc preserved after SPDX header.\n"
+			"module cli.spdx;\n"
+			"\n"
+			"/// Doubles input.\n"
+			"pub u32 twice(u32 x) requires x <= 1000 { return x + x; }\n"
+		);
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"--check", "--emit-doc-ir=" + doc_ir.string(), src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+		ASSERT_TRUE(fs::exists(doc_ir));
+		std::ifstream     ir_in(doc_ir, std::ios::binary);
+		const std::string ir((std::istreambuf_iterator<char>(ir_in)), {});
+		EXPECT_NE(
+			ir.find("MODULE cli.spdx\nDOC_BEGIN\nD|Module doc preserved after SPDX header.\nDOC_END\n"),
+			std::string::npos
+		) << ir;
+	}
+
+	TEST(CompilerCLI, RejectsConflictingExternAgainstImportedMangledSymbol)
+	{
+		TempDirectory  temp;
+		const fs::path ifaces  = temp.Path() / "ifaces";
+		fs::create_directories(ifaces);
+		const fs::path lib_src = temp.Path() / "status.rhn";
+		const fs::path lib_obj = temp.Path() / "status.o";
+		const fs::path lib_rhi = ifaces / "demo.status.rhi";
+		const fs::path bad_src = temp.Path() / "bad_caller.rhn";
+
+		WriteFile(lib_src, R"rhn(
+module demo.status;
+pub const u32 k_ver = 1;
+pub u32 init_fuel(u64 limit) { return limit > 0 ? 1 : 0; }
+)rhn");
+		WriteFile(bad_src, R"rhn(
+import demo.status;
+extern u32 __rhn_4demo6status__init_fuel();
+pub u32 f() { return __rhn_4demo6status__init_fuel(); }
+)rhn");
+
+		std::istringstream input;
+		std::ostringstream output;
+		std::ostringstream error;
+		ASSERT_EQ(
+			RunCompilerCLI(
+				{"--emit-obj=" + lib_obj.string(),
+				 "--emit-interface=" + lib_rhi.string(),
+				 lib_src.string()},
+				input,
+				output,
+				error
+			),
+			0
+		) << error.str();
+
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"-I", ifaces.string(), "--check", bad_src.string()},
+				input,
+				output,
+				error
+			),
+			1
+		);
+		EXPECT_NE(error.str().find("__rhn_4demo6status__init_fuel"), std::string::npos)
+			<< error.str();
+	}
+
+	TEST(CompilerCLI, MinimalTcbIsCanonicalPrimaryFlagWithStrictKernelAlias)
+	{
+		TempDirectory  temp;
+		const fs::path ok_src   = temp.Path() / "minimal_ok.rhn";
+		const fs::path ok_cert  = temp.Path() / "minimal_ok.rhcert";
+		const fs::path dom_src  = temp.Path() / "minimal_dom.rhn";
+		WriteFile(ok_src, R"rhn(
+module cli.minimal_ok;
+
+pub u32 add_bounded(u32 a, u32 b)
+requires a <= 10
+requires b <= 20
+ensures result <= 30
+{
+    assert 3 * a + 2 * b <= 70;
+    return a + b;
+}
+)rhn");
+		WriteFile(dom_src, R"rhn(
+module cli.minimal_dom;
+
+void quantifier_proof() {
+    assert forall (u32 k in 0..4) k < 4;
+}
+)rhn");
+
+		// 1. `--help` advertises `--minimal-tcb` as the primary flag (not `--strict-kernel`).
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			ASSERT_EQ(RunCompilerCLI({"--help"}, input, output, error), 0);
+			EXPECT_NE(output.str().find("--minimal-tcb"), std::string::npos) << output.str();
+			EXPECT_EQ(output.str().find("--strict-kernel"), std::string::npos) << output.str();
+		}
+
+		// 2. `--minimal-tcb` accepts elementary kernel-only proofs and emits a `.rhcert`.
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--minimal-tcb",
+						"--emit-certificate=" + ok_cert.string(),
+						ok_src.string(),
+					},
+					input,
+					output,
+					error
+				),
+				0
+			) << error.str();
+			EXPECT_TRUE(fs::exists(ok_cert));
+		}
+
+		// 3. Both `--minimal-tcb` and legacy alias `--strict-kernel` reject DomainStep proofs.
+		for (const char* flag: {"--minimal-tcb", "--strict-kernel"})
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(RunCompilerCLI({"--check", flag, dom_src.string()}, input, output, error), 1)
+				<< flag;
+			EXPECT_NE(error.str().find("strict kernel mode rejects"), std::string::npos)
+				<< flag << ": " << error.str();
+		}
+	}
+
+	TEST(CompilerCLI, SupportsO0ThroughO3OsOzAndRejectsOfast)
+	{
+		TempDirectory  temp;
+		const fs::path src = temp.Path() / "opt_levels.rhn";
+		WriteFile(src, R"rhn(
+module cli.opt_levels;
+
+pub u32 sum_up(const u8[] xs)
+requires xs.len <= 1024
+{
+    u32 acc = 0;
+    for (usize i = 0; i < xs.len; i += 1)
+    invariant i <= xs.len
+    invariant acc <= u32(i) * 255
+    {
+        acc += u32(xs[i]);
+    }
+    return acc;
+}
+
+i32 main() {
+    const u8[4] data = {1, 2, 3, 4};
+    return sum_up(data) == 10 ? 0 : 1;
+}
+)rhn");
+
+		// 1. `--help` lists all supported optimization levels (and never `-Ofast`).
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			ASSERT_EQ(RunCompilerCLI({"--help"}, input, output, error), 0);
+			for (const char* flag: {"-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"})
+				EXPECT_NE(output.str().find(flag), std::string::npos) << flag << "\n" << output.str();
+			EXPECT_EQ(output.str().find("-Ofast"), std::string::npos) << output.str();
+		}
+
+		// 2. `-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz` compile, pass `--verify-translation`, and run.
+		for (const char* flag: {"-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"})
+		{
+			const fs::path bin = temp.Path() / (std::string("app") + flag);
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{flag, "--verify-translation", "-o", bin.string(), src.string()},
+					input,
+					output,
+					error
+				),
+				0
+			) << flag << ": " << error.str();
+			ASSERT_TRUE(fs::exists(bin)) << flag;
+			EXPECT_EQ(RunCommand({bin.string()}), 0) << flag;
+		}
+
+		// 3. `-Ofast` is explicitly rejected with a clear IEEE-754 soundness explanation and `-O3` hint.
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(RunCompilerCLI({"-Ofast", "--check", src.string()}, input, output, error), 2);
+			EXPECT_NE(error.str().find("-Ofast"), std::string::npos) << error.str();
+			EXPECT_NE(error.str().find("IEEE-754"), std::string::npos) << error.str();
+			EXPECT_NE(error.str().find("-O3"), std::string::npos) << error.str();
+		}
 	}
 }  // namespace

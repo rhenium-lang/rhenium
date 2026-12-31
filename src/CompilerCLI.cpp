@@ -36,7 +36,7 @@ namespace Rhenium
 				   << "      --emit-interface=PATH Emit a binary `.rhi` module interface to PATH\n"
 				   << "      --emit-certificate    Emit a verifiable `.rhcert` proof certificate\n"
 				   << "      --emit-certificate=PATH Emit a `.rhcert` proof certificate to PATH\n"
-				   << "      --strict-kernel       Require 100% elementary kernel-verified witnesses\n"
+				   << "      --minimal-tcb         Require 100% elementary kernel-verified witnesses (minimal TCB)\n"
 				   << "      --emit-header         Emit a C/C++ header beside the input\n"
 				   << "      --emit-header=PATH    Emit a C/C++ header to PATH\n"
 				   << "      --emit-doc-ir=PATH    Emit structured API documentation IR (`RHNDOC1`) to PATH\n"
@@ -53,11 +53,12 @@ namespace Rhenium
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
 				   << "      --no-abort-alloc      Require explicit `else` OOM handlers on runtime arrays\n"
 				   << "      --max-stack-bytes=N   Enforce static call-graph worst-case stack budget\n"
-				   << "      --verify-translation  Validate pre-opt vs post-O2 LLVM IR refinement\n"
+				   << "      --verify-translation  Validate pre-opt vs optimized LLVM IR refinement\n"
 				   << "      --require-formal-tv   Fail translation validation if any function is structural-only\n"
 				   << "      --translation-validator=MODE  Select validator: builtin (default) or alive-tv\n"
 				   << "  -g, --debug-info          Emit DWARF debug information\n"
-				   << "  -O0, -O2                  Select code-generation optimization\n";
+				   << "  -O0, -O1, -O2, -O3, -Os, -Oz\n"
+				   << "                            Select code-generation optimization level (default: -O2)\n";
 		}
 
 		bool HasNativeLinkExtension(std::string_view path)
@@ -110,7 +111,7 @@ namespace Rhenium
 	)
 	{
 		CompileOptions           options;
-		std::vector<std::string> tn_inputs;
+		std::vector<std::string> rhn_inputs;
 		bool                     print_ir       = false;
 		bool                     emit_object    = false;
 		bool                     emit_header    = false;
@@ -206,13 +207,48 @@ namespace Rhenium
 			}
 			if (options_active && argument == "-O0")
 			{
-				options.optimize = false;
+				options.optimize  = false;
+				options.opt_level = OptLevel::O0;
+				continue;
+			}
+			if (options_active && argument == "-O1")
+			{
+				options.optimize  = true;
+				options.opt_level = OptLevel::O1;
 				continue;
 			}
 			if (options_active && argument == "-O2")
 			{
-				options.optimize = true;
+				options.optimize  = true;
+				options.opt_level = OptLevel::O2;
 				continue;
+			}
+			if (options_active && argument == "-O3")
+			{
+				options.optimize  = true;
+				options.opt_level = OptLevel::O3;
+				continue;
+			}
+			if (options_active && argument == "-Os")
+			{
+				options.optimize  = true;
+				options.opt_level = OptLevel::Os;
+				continue;
+			}
+			if (options_active && argument == "-Oz")
+			{
+				options.optimize  = true;
+				options.opt_level = OptLevel::Oz;
+				continue;
+			}
+			if (options_active && argument == "-Ofast")
+			{
+				standard_error
+					<< "rheniumc: `-Ofast` is unsupported because fast-math transformations "
+					   "(assuming no NaNs/infinities and reassociating floating-point "
+					   "operations) violate Rhenium's IEEE-754 floating-point soundness proofs; "
+					   "use `-O3` instead\n";
+				return 2;
 			}
 			if (options_active && (argument == "-g" || argument == "--debug-info"))
 			{
@@ -448,7 +484,7 @@ namespace Rhenium
 				emit_certificate         = true;
 				continue;
 			}
-			if (options_active && argument == "--strict-kernel")
+			if (options_active && (argument == "--minimal-tcb" || argument == "--strict-kernel"))
 			{
 				options.proof_options.strict_kernel = true;
 				continue;
@@ -613,10 +649,10 @@ namespace Rhenium
 			if (HasNativeLinkExtension(argument))
 				options.extra_link_inputs.push_back(argument);
 			else
-				tn_inputs.push_back(argument);
+				rhn_inputs.push_back(argument);
 		}
 
-		if (tn_inputs.empty())
+		if (rhn_inputs.empty())
 		{
 			PrintUsage(standard_error);
 			return 2;
@@ -638,7 +674,7 @@ namespace Rhenium
 			standard_error << "rheniumc: -o names a linked output; use --emit-obj=PATH\n";
 			return 2;
 		}
-		if (tn_inputs.size() > 1)
+		if (rhn_inputs.size() > 1)
 		{
 			if (print_ir || options.ir_path || emit_object || options.object_path || emit_header
 			    || emit_interface || emit_certificate || options.certificate_path
@@ -649,7 +685,7 @@ namespace Rhenium
 					   "inputs\n";
 				return 2;
 			}
-			for (const std::string& p: tn_inputs)
+			for (const std::string& p: rhn_inputs)
 				if (p == "-")
 				{
 					standard_error
@@ -658,10 +694,10 @@ namespace Rhenium
 				}
 			if (library_mode && !output_given)
 				options.output_path = LibraryPath(
-					tn_inputs.front(),
+					rhn_inputs.front(),
 					options.output_kind == LinkedOutputKind::StaticLibrary ? ".a" : ".so"
 				);
-			CompileResult      result    = Compiler().CompileFiles(tn_inputs, options);
+			CompileResult      result    = Compiler().CompileFiles(rhn_inputs, options);
 			const std::string& diag_file =
 				result.diagnostic_file.empty() ? std::string("rheniumc") : result.diagnostic_file;
 			if (json_diagnostics)
@@ -683,7 +719,7 @@ namespace Rhenium
 			return HasErrors(result.diagnostics) ? 1 : 0;
 		}
 
-		const std::string& input_path = tn_inputs.front();
+		const std::string& input_path = rhn_inputs.front();
 		if (emit_object && !options.object_path)
 			options.object_path = input_path == "-" ? "a.o" : ReplaceExtension(input_path, ".o");
 		if (library_mode && !output_given)

@@ -1,33 +1,65 @@
+//! IEEE 754 floating-point widths (`float16`, `float32`, `float64`, `float128`),
+//! explicit numeric conversions, special values (infinity/NaN), and proved float-to-integer rounding.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.floating_point;
+/// Simple binary32 linear interpolation (illustrative; not exact at endpoints for large ranges).
 float32 lerp(float32 start, float32 end, float32 weight) {
     return start + (end - start) * weight;
 }
 
+/// Converts degrees Celsius to degrees Fahrenheit in binary64 precision.
 float64 celsius_to_fahrenheit(float64 celsius) {
     return celsius * 1.8 + 32.0;
 }
 
+/// Doubles an IEEE binary16 value.
 float16 double_half(float16 value) {
     return value * 2.0;
 }
 
+/// Squares an IEEE binary128 value.
 float128 square_quad(float128 value) {
     return value * value;
 }
 
+/// Writes an IEEE binary128 constant through an `out` parameter.
 void assign_quad(out float128 destination) {
     destination = 3.0;
 }
 
+/// Quantizes a finite unit-interval value in `[0.0, 1.0]` to an 8-bit unsigned integer.
+/// The `finite` and range preconditions discharge the float-to-integer conversion proof.
+u8 quantize_unit(float64 unit)
+requires finite(unit) && unit >= 0.0 && unit <= 1.0
+{
+    return u8(round(unit * 255.0));
+}
+
 i32 main() {
     const float32 midpoint = lerp(2.0, 6.0, .5);
+    assert midpoint == 4.0;
     const float64 boiling = celsius_to_fahrenheit(100.0);
+    assert boiling == 212.0;
+    // `7u32` deliberately specifies the concrete integer source width for conversion to `float64`.
     const float64 converted_count = float64(7u32) / 2.0;
+    assert converted_count == 3.5;
     const float16 doubled_half = double_half(1.5);
+    if (doubled_half != 3.0) {
+        return 1;
+    }
     float128 quad_value = 0.0;
     assign_quad(quad_value);
-    const float128 squared_quad = square_quad(quad_value);
+    if (square_quad(quad_value) != 9.0) {
+        return 2;
+    }
     const float64 infinity = 1.0 / 0.0;
     const float64 not_a_number = 0.0 / 0.0;
-    return midpoint == 4.0 && boiling == 212.0 && converted_count == 3.5 && doubled_half == 3.0 && squared_quad == 9.0 && infinity > 1.0 && not_a_number != not_a_number ? 0 : 1;
+    if (!(infinity > 1.0) || !(not_a_number != not_a_number)) {
+        return 3;
+    }
+    const u8 q0 = quantize_unit(0.0);
+    const u8 q_half = quantize_unit(0.5);
+    const u8 q1 = quantize_unit(1.0);
+    assert q0 == 0 && q_half == 128 && q1 == 255;
+    return 0;
 }

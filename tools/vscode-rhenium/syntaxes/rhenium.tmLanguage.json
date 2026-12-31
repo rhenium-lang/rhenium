@@ -1,0 +1,388 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Rhenium",
+  "scopeName": "source.rhenium",
+  "fileTypes": [
+    "rhn"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#declarations"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#members"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.rhenium",
+          "begin": "//(?:/|!)",
+          "end": "$"
+        },
+        {
+          "name": "comment.line.double-slash.rhenium",
+          "begin": "//",
+          "end": "$"
+        },
+        {
+          "name": "comment.block.rhenium",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.byte.rhenium",
+          "begin": "b\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.byte.rhenium",
+          "begin": "b'",
+          "end": "'|$",
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.rhenium",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.rhenium",
+          "begin": "'",
+          "end": "'|$",
+          "patterns": [
+            {
+              "include": "#escapes"
+            }
+          ]
+        }
+      ]
+    },
+    "escapes": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.rhenium",
+          "match": "\\\\(?:[\\\\'\"0nrt]|x[0-9A-Fa-f]{2})"
+        },
+        {
+          "name": "invalid.illegal.escape.rhenium",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.rhenium",
+          "match": "(?<![A-Za-z0-9_])(?:(?:[0-9](?:_?[0-9])*\\.(?!\\.)(?:[0-9](?:_?[0-9])*)?|\\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[0-9](?:_?[0-9])*[eE][+-]?[0-9](?:_?[0-9])*)(?:float(?:16|32|64|128))?(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "constant.numeric.integer.hexadecimal.rhenium",
+          "match": "\\b0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*(?:usize|isize|u(?:[1-9]|[1-5][0-9]|6[0-4])|i(?:[2-9]|[1-5][0-9]|6[0-4]))?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.binary.rhenium",
+          "match": "\\b0[bB][01](?:_?[01])*(?:usize|isize|u(?:[1-9]|[1-5][0-9]|6[0-4])|i(?:[2-9]|[1-5][0-9]|6[0-4]))?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.decimal.rhenium",
+          "match": "\\b[0-9](?:_?[0-9])*(?:usize|isize|u(?:[1-9]|[1-5][0-9]|6[0-4])|i(?:[2-9]|[1-5][0-9]|6[0-4]))?\\b"
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "meta.module.rhenium",
+          "match": "\\b(module)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.module.rhenium"
+            },
+            "2": {
+              "name": "entity.name.namespace.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.import.rhenium",
+          "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\\s+(as)\\s+([A-Za-z_][A-Za-z0-9_]*))?",
+          "captures": {
+            "1": {
+              "name": "keyword.other.import.rhenium"
+            },
+            "2": {
+              "name": "entity.name.namespace.rhenium"
+            },
+            "3": {
+              "name": "keyword.other.as.rhenium"
+            },
+            "4": {
+              "name": "entity.name.namespace.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.enum.rhenium",
+          "match": "\\b(enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.enum.rhenium"
+            },
+            "2": {
+              "name": "entity.name.type.enum.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.struct.rhenium",
+          "match": "\\b(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.struct.rhenium"
+            },
+            "2": {
+              "name": "entity.name.type.struct.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.union.rhenium",
+          "match": "\\b(union)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.union.rhenium"
+            },
+            "2": {
+              "name": "entity.name.type.union.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.type.alias.rhenium",
+          "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.alias.rhenium"
+            },
+            "2": {
+              "name": "entity.name.type.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.lemma.rhenium",
+          "match": "\\b(lemma)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "keyword.other.contract.rhenium"
+            },
+            "2": {
+              "name": "entity.name.function.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.function.definition.rhenium",
+          "match": "^\\s*((?:(?:pub|export\\s+c(?:\\+\\+)?(?![A-Za-z0-9_+])|export|inline|extern|spec|must_use|const|secret|target_feature\\s*\\([^)]*\\))\\s+)*)(?!(?:module|import|pub|export|inline|extern|target_feature|spec|lemma|forall|enum|struct|union|type|where|must_use|const|secret|noalias|out|consume|defer|requires|ensures|modifies|reads|decreases|invariant|assert|old|result|if|else|while|for|in|return|break|continue|goto|wrapping|unsafe|match|lut|default|sizeof|alignof|true|false|null|declassify|cfg)\\b)((?:bool|void|usize|isize|float(?:16|32|64|128)|(?:[ui](?:8x(?:8|16|32|64)|16x(?:4|8|16|32)|32x(?:2|4|8|16)|64x(?:2|4|8))|f(?:32x(?:2|4|8|16)|64x(?:2|4|8))|mask(?:2|4|8|16|32|64))|u(?:[1-9]|[1-5][0-9]|6[0-4])|i(?:[2-9]|[1-5][0-9]|6[0-4])|c_(?:char|schar|uchar|short|ushort|int|uint|long|ulong|longlong|ulonglong|size_t|ssize_t|void)|[A-Za-z_][A-Za-z0-9_]*)(?:\\*|\\[[0-9_]*\\])*)\\s+(?!(?:if|else|while|for|in|return|break|continue|goto|wrapping|unsafe|match|requires|ensures|invariant|decreases|reads|modifies|assert|forall|old|target_feature|sizeof|alignof|declassify|cfg)\\b)([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "patterns": [
+                {
+                  "include": "#strings"
+                },
+                {
+                  "include": "#keywords"
+                }
+              ]
+            },
+            "2": {
+              "name": "storage.type.function.return.rhenium"
+            },
+            "3": {
+              "name": "entity.name.function.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.binding.rhenium",
+          "match": "\\b(const)\\s+(?:(secret)\\s+)?(?!(?:module|import|pub|export|inline|extern|target_feature|spec|lemma|forall|enum|struct|union|type|where|must_use|const|secret|noalias|out|consume|defer|requires|ensures|modifies|reads|decreases|invariant|assert|old|result|if|else|while|for|in|return|break|continue|goto|wrapping|unsafe|match|lut|default|sizeof|alignof|true|false|null)\\b)((?:bool|usize|isize|float(?:16|32|64|128)|(?:[ui](?:8x(?:8|16|32|64)|16x(?:4|8|16|32)|32x(?:2|4|8|16)|64x(?:2|4|8))|f(?:32x(?:2|4|8|16)|64x(?:2|4|8))|mask(?:2|4|8|16|32|64))|u(?:[1-9]|[1-5][0-9]|6[0-4])|i(?:[2-9]|[1-5][0-9]|6[0-4])|c_(?:char|schar|uchar|short|ushort|int|uint|long|ulong|longlong|ulonglong|size_t|ssize_t|void)|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*(?:\\*|\\[[0-9_]*\\]))*)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b(?!\\s*\\()",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.rhenium"
+            },
+            "2": {
+              "name": "storage.modifier.secret.rhenium"
+            },
+            "3": {
+              "name": "storage.type.rhenium"
+            },
+            "4": {
+              "name": "variable.other.definition.rhenium"
+            }
+          }
+        },
+        {
+          "name": "meta.label.rhenium",
+          "match": "^(?!\\s*default\\b)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*:",
+          "captures": {
+            "1": {
+              "name": "entity.name.label.rhenium"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "storage.modifier.linkage.rhenium",
+          "match": "\\bexport\\s+c(?:\\+\\+)?(?![A-Za-z0-9_+])"
+        },
+        {
+          "name": "keyword.control.rhenium",
+          "match": "\\b(?:if|else|while|for|in|return|break|continue|goto|wrapping|unsafe|match|defer)\\b"
+        },
+        {
+          "name": "keyword.other.contract.rhenium",
+          "match": "\\b(?:requires|ensures|invariant|decreases|reads|modifies|spec|lemma|forall|assert|old)\\b|\\bstack_limit\\b(?=\\s+[0-9])"
+        },
+        {
+          "name": "variable.language.result.rhenium",
+          "match": "(?<!\\.)\\bresult\\b"
+        },
+        {
+          "name": "storage.modifier.secret.rhenium",
+          "match": "\\bsecret\\b"
+        },
+        {
+          "name": "storage.modifier.rhenium",
+          "match": "\\b(?:pub|export|inline|extern|const|noalias|out|consume|must_use|target_feature)\\b"
+        },
+        {
+          "name": "keyword.other.rhenium",
+          "match": "\\b(?:module|import|enum|struct|union|type|where|lut|default|sizeof|alignof)\\b"
+        },
+        {
+          "name": "constant.language.boolean.rhenium",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "constant.language.null.rhenium",
+          "match": "\\bnull\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.simd.rhenium",
+          "match": "\\b(?:[ui](?:8x(?:8|16|32|64)|16x(?:4|8|16|32)|32x(?:2|4|8|16)|64x(?:2|4|8))|f(?:32x(?:2|4|8|16)|64x(?:2|4|8))|mask(?:2|4|8|16|32|64))\\b"
+        },
+        {
+          "name": "storage.type.builtin.rhenium",
+          "match": "\\b(?:bool|void|usize|isize|float(?:16|32|64|128)|u(?:[1-9]|[1-5][0-9]|6[0-4])|i(?:[2-9]|[1-5][0-9]|6[0-4]))\\b"
+        },
+        {
+          "name": "storage.type.ffi.rhenium",
+          "match": "\\b(?:c_(?:char|schar|uchar|short|ushort|int|uint|long|ulong|longlong|ulonglong|size_t|ssize_t|void))\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.rhenium",
+          "match": "\\b(?:declassify|cfg|cpu_has|ct_select|prefetch_read|prefetch_write)\\b(?=\\s*\\()"
+        },
+        {
+          "name": "support.function.rhenium",
+          "match": "\\b(?:write_stdout|write_stderr|print|eprint)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "members": {
+      "patterns": [
+        {
+          "match": "(?<!\\.)(\\.)([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "punctuation.accessor.rhenium"
+            },
+            "2": {
+              "name": "variable.other.member.rhenium"
+            }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.range.rhenium",
+          "match": "\\.\\.=|\\.\\.|=>|\\?"
+        },
+        {
+          "name": "keyword.operator.assignment.rhenium",
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|=(?![=>])"
+        },
+        {
+          "name": "keyword.operator.logical.rhenium",
+          "match": "&&|\\|\\||!(?!=)"
+        },
+        {
+          "name": "keyword.operator.comparison.rhenium",
+          "match": "==|!=|<=|>=|<(?![<=])|>(?![>=])"
+        },
+        {
+          "name": "keyword.operator.bitwise.rhenium",
+          "match": "<<|>>|&|\\||\\^|~"
+        },
+        {
+          "name": "keyword.operator.arithmetic.rhenium",
+          "match": "\\+\\+|--|\\+|-|\\*|/|%"
+        }
+      ]
+    }
+  }
+}

@@ -15,8 +15,10 @@ namespace Rhenium
 		Item,
 	};
 
-	// Allocation-free trivia scan finding either leading `//!` module docs or
-	// immediately-attached `///` item docs in `token.leading_trivia`.
+	// Allocation-free trivia scan finding either file-leading `//!` module docs
+	// (allowing preceding non-doc header comments such as SPDX / license headers
+	// and blank lines before the first token) or immediately-attached `///` item
+	// docs in `token.leading_trivia`.
 	// `source` must be the exact buffer from which `token` was lexed.
 	DocRange FindLeadingDocumentation(
 		const Token&     token,

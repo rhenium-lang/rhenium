@@ -224,7 +224,7 @@ allocate maps or per-substitution strings.
 See [foreign-exports.md](foreign-exports.md) for the supported ABI types and
 caller obligations.
 
-The driver loads imported `.rhi` v5 module interfaces from `-I` /
+The driver loads imported `.rhi` v6 module interfaces from `-I` /
 `--module-path`, verifies target-triple compatibility and SHA-256 dependency
 hashes, and propagates any recorded `-l<lib>` link libraries and companion C
 shim objects automatically to the native linker. See

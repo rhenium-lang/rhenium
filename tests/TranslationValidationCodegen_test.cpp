@@ -209,7 +209,6 @@ i32 main() {
 	{
 		const std::vector<std::string> examples = {
 			"examples/gcd.rhn",
-			"examples/fibonacci.rhn",
 			"examples/parse_decimal.rhn",
 			"examples/crc32.rhn",
 			"examples/utf8_validate.rhn",

@@ -1,29 +1,26 @@
-//! Constant-time RFC 8439 ChaCha20-Poly1305 AEAD in verified Rhenium.
+//! Constant-time RFC 8439 ChaCha20-Poly1305 AEAD in Rhenium.
 //!
 //! Keys, plaintexts, quarter-round state vectors, and Poly1305 accumulators carry the
 //! `secret` qualifier, statically forbidding secret-dependent branches, memory indices,
-//! division, and shift counts. Runtime `cpu_has` dispatch selects between 16-block
-//! AVX-512 (`u32x16`), 8-block AVX2 (`u32x8`), and portable 1-block SIMD (`u32x4`).
+//! division, and shift counts at the source/IR level (nonces and AAD are public wire inputs
+//! per RFC 8439). Explicit `declassify(...)` in the AEAD implementation appears only at
+//! ciphertext/tag output boundaries and final constant-time MAC verification (self-tests
+//! also declassify outputs to compare against RFC 8439 test vectors).
+//!
+//! Runtime `cpu_has` dispatch selects between 16-block AVX-512 (`u32x16`), 8-block AVX2
+//! (`u32x8`), and portable 1-block SIMD (`u32x4`), paired with radix-2^64 Poly1305 using
+//! `mul_wide_u64`, `addc_u64`, and branchless `ct_select`.
+//!
+//! Security notes for callers:
+//! - Nonces MUST be unique per key (RFC 8439 Section 2.8); reusing a `(key, nonce)` pair
+//!   breaks confidentiality and Poly1305 authenticity.
+//! - Each call accepts up to 64 MiB of plaintext/AAD; C ABI entrypoints require non-overlapping
+//!   (`noalias`) buffers.
+//! - Static verification proves memory/bounds/overflow safety and `secret` non-interference in
+//!   Rhenium; hardware microarchitectural timing properties remain target-dependent. Functional
+//!   correctness is validated against RFC 8439 Sections 2.3.2, 2.4.2, 2.5.2, and 2.8.2 vectors.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module crypto.chacha20_poly1305;
-// ============================================================================
-// Verified Constant-Time RFC 8439 ChaCha20-Poly1305 AEAD in Pure Rhenium
-//
-// Demonstrates Rhenium's "portable, provable almost-assembly" primitives:
-//  - `secret` constant-time type system: keys, plaintexts, state words, and
-//    Poly1305 accumulators carry `secret` qualification (nonces and AAD are
-//    public wire inputs per RFC 8439), statically forbidding secret-dependent
-//    branches, memory indices, division, and secret shift counts at compile time.
-//  - Explicit `declassify(...)` ONLY at ciphertext/tag outputs and constant-time
-//    MAC verification.
-//  - Portable `secret u32x4` SIMD ChaCha20 with `vshuffle` diagonal rounds.
-//  - `target_feature("avx2")` 8-block parallel ChaCha20 (`secret u32x8` x 16
-//    registers = 512 bytes/iter) dispatched at runtime via `cpu_has("avx2")`.
-//  - Radix-2^64 Poly1305 MAC using `mul_wide_u64`, `addc_u64`, and branchless
-//    masked `ct_select` for final mod (2^130 - 5) reduction.
-//
-// Zero `unsafe`, zero `@abort`, 100% proved memory/UB safety and constant-time
-// non-interference, verified against RFC 8439 Sections 2.3.2, 2.4.2, 2.5.2, 2.8.2.
-// ============================================================================
 const u32 kSigma0 = 0x61707865;
 const u32 kSigma1 = 0x3320646e;
 const u32 kSigma2 = 0x79622d32;
@@ -404,7 +401,7 @@ pub void chacha20_xor(
     u32 init_counter,
     const u8[] nonce,
     const secret u8[] input,
-    secret u8[] output
+    noalias secret u8[] output
 )
 requires key.len == 32
 requires nonce.len == 12
@@ -426,9 +423,6 @@ requires u64(init_counter) * 64 + u64(input.len) <= 274_877_906_944
                 ctr += 16;
             }
         }
-    }
-    if (pos > n) {
-        return;
     }
     if (n - pos >= 512 && cpu_has("avx2")) {
         while (pos + 512 <= n)
@@ -676,8 +670,8 @@ pub void aead_seal(
     const u8[] nonce,
     const u8[] aad,
     const secret u8[] plaintext,
-    u8[] ciphertext,
-    u8[] tag
+    noalias u8[] ciphertext,
+    noalias u8[] tag
 )
 requires key.len == 32
 requires nonce.len == 12
@@ -767,7 +761,7 @@ pub bool aead_open(
     const u8[] aad,
     const u8[] ciphertext,
     const u8[] tag,
-    secret u8[] plaintext
+    noalias secret u8[] plaintext
 )
 requires key.len == 32
 requires nonce.len == 12
@@ -855,7 +849,7 @@ export c i32 rhn_chacha20_poly1305_open(
 
 // ============================================================================
 // Self-Test Harness: Official RFC 8439 Sections 2.3.2, 2.4.2, 2.5.2, 2.8.2
-// + 8-Block AVX2 vs 1-Block Reference Parity
+// + Multi-Block SIMD Dispatch vs Portable 1-Block Reference Parity
 // ============================================================================
 bool eq_bytes(const u8[] a, const u8[] b)
 requires a.len == b.len
@@ -1027,7 +1021,55 @@ bool test_rfc8439_aead() {
     return true;
 }
 
-bool test_multiblock_avx2_parity() {
+bool chacha20_xor_matches_portable(const secret u8[] key, u32 init_counter, const u8[] nonce, const u8[] pt)
+requires key.len == 32
+requires nonce.len == 12
+requires pt.len <= 4200
+requires init_counter <= 1_000_000
+{
+    secret u8[4200] ct_fast;
+    for (usize i = 0; i < 4200; i++)
+    invariant i <= 4200
+    decreases 4200 - i {
+        ct_fast[i] = 0;
+    }
+    chacha20_xor(key, init_counter, nonce, pt, ct_fast[0..pt.len]);
+    secret u8[64] blk;
+    for (usize i = 0; i < 64; i++)
+    invariant i <= 64
+    decreases 64 - i {
+        blk[i] = 0;
+    }
+    usize pos = 0;
+    u32 ctr = init_counter;
+    while (pos < pt.len)
+    invariant pos <= pt.len
+    decreases pt.len - pos {
+        chacha20_block_secret(key, ctr, nonce, blk);
+        usize chunk = pt.len - pos;
+        if (chunk > 64) {
+            chunk = 64;
+        }
+        assert chunk >= 1;
+        assert pos + chunk <= pt.len;
+        for (usize j = 0; j < chunk; j++)
+        invariant j <= chunk
+        decreases chunk - j {
+            assert pos + j < pt.len;
+            assert pos + j < 4200;
+            if (declassify(ct_fast[pos + j]) != declassify(pt[pos + j] ^ blk[j])) {
+                return false;
+            }
+        }
+        pos += chunk;
+        wrapping {
+            ctr += 1;
+        }
+    }
+    return true;
+}
+
+bool test_multiblock_dispatch_parity() {
     secret u8[32] key;
     for (usize i = 0; i < 32; i++)
     invariant i <= 32
@@ -1035,41 +1077,59 @@ bool test_multiblock_avx2_parity() {
         key[i] = u8((i * 7 + 3) & 255);
     }
     const u8[12] nonce = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    u8[1600] pt;
-    secret u8[1600] ct_fast;
-    secret u8[1600] ct_ref;
-    for (usize i = 0; i < 1600; i++)
-    invariant i <= 1600
-    decreases 1600 - i {
+    u8[4113] pt;
+    for (usize i = 0; i < 4113; i++)
+    invariant i <= 4113
+    decreases 4113 - i {
         pt[i] = u8((i * 131 + 19) & 255);
-        ct_fast[i] = 0;
-        ct_ref[i] = 0;
     }
-    // Exercises 16-block AVX-512 (1024B) + 8-block AVX2 (512B) + 1-block (64B)!
-    chacha20_xor(key, 1, nonce, pt, ct_fast);
-    // Reference 1-block path for exact bit-for-bit comparison.
-    secret u8[64] blk;
-    for (usize i = 0; i < 64; i++)
-    invariant i <= 64
-    decreases 64 - i {
-        blk[i] = 0;
+    // Check empty, 512B (AVX2), 1024B (AVX-512), 1600B (combined), and 4113B (>4096B + partial tail).
+    if (!chacha20_xor_matches_portable(key, 1, nonce, pt[0..0])) {
+        return false;
     }
-    for (usize b = 0; b < 25; b++)
-    invariant b <= 25
-    decreases 25 - b {
-        chacha20_block_secret(key, u32(1 + b), nonce, blk);
-        const usize base = b * 64;
-        assert base + 64 <= 1600;
-        for (usize j = 0; j < 64; j++)
-        invariant j <= 64
-        decreases 64 - j {
-            ct_ref[base + j] = pt[base + j] ^ blk[j];
-        }
+    if (!chacha20_xor_matches_portable(key, 1, nonce, pt[0..512])) {
+        return false;
     }
-    for (usize i = 0; i < 1600; i++)
-    invariant i <= 1600
-    decreases 1600 - i {
-        if (declassify(ct_fast[i]) != declassify(ct_ref[i])) {
+    if (!chacha20_xor_matches_portable(key, 1, nonce, pt[0..1024])) {
+        return false;
+    }
+    if (!chacha20_xor_matches_portable(key, 1, nonce, pt[0..1600])) {
+        return false;
+    }
+    if (!chacha20_xor_matches_portable(key, 1, nonce, pt)) {
+        return false;
+    }
+    // Round-trip AEAD across empty and 4113-byte (multi-chunk + partial tail) messages,
+    // using distinct per-message nonces per RFC 8439 Section 2.8.
+    const u8[12] nonce_empty = { 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const u8[12] nonce_4113 = { 3, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const u8[5] aad = b"hdr01";
+    u8[4113] ct;
+    secret u8[4113] pt_out;
+    u8[16] tag;
+    for (usize i = 0; i < 4113; i++)
+    invariant i <= 4113
+    decreases 4113 - i {
+        ct[i] = 0;
+        pt_out[i] = 0;
+    }
+    for (usize i = 0; i < 16; i++)
+    invariant i <= 16
+    decreases 16 - i {
+        tag[i] = 0;
+    }
+    aead_seal(key, nonce_empty, aad, pt[0..0], ct[0..0], tag);
+    if (!aead_open(key, nonce_empty, aad, ct[0..0], tag, pt_out[0..0])) {
+        return false;
+    }
+    aead_seal(key, nonce_4113, aad, pt, ct, tag);
+    if (!aead_open(key, nonce_4113, aad, ct, tag, pt_out)) {
+        return false;
+    }
+    for (usize i = 0; i < 4113; i++)
+    invariant i <= 4113
+    decreases 4113 - i {
+        if (declassify(pt_out[i]) != pt[i]) {
             return false;
         }
     }
@@ -1093,10 +1153,18 @@ i32 main() {
         print(b"FAIL: RFC 8439 2.8.2 AEAD seal/open");
         return 3;
     }
-    if (!test_multiblock_avx2_parity()) {
-        print(b"FAIL: 8-block AVX2 vs 1-block parity");
+    if (!test_multiblock_dispatch_parity()) {
+        print(b"FAIL: multi-block dispatch vs portable parity");
         return 4;
     }
-    print(b"PASS: RFC 8439 ChaCha20-Poly1305 (constant-time + AVX2 8-block dispatch)");
+    if (cpu_has("avx512f") && cpu_has("avx2")) {
+        print(b"PASS: RFC 8439 ChaCha20-Poly1305 (verified vectors + avx512f/avx2/u32x4 dispatch)");
+    } else if (cpu_has("avx512f")) {
+        print(b"PASS: RFC 8439 ChaCha20-Poly1305 (verified vectors + avx512f/u32x4 dispatch)");
+    } else if (cpu_has("avx2")) {
+        print(b"PASS: RFC 8439 ChaCha20-Poly1305 (verified vectors + avx2/u32x4 dispatch)");
+    } else {
+        print(b"PASS: RFC 8439 ChaCha20-Poly1305 (verified vectors + portable u32x4 dispatch)");
+    }
     return 0;
 }

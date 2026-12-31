@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <optional>
 #include <string>
 #include <utility>
@@ -331,5 +332,11 @@ namespace Rhenium
 	std::string FormatProofCertificateSummary(
 		const ProofCertificate&   certificate,
 		const KernelVerifyResult& result
+	);
+
+	int RunVerifyCertCLI(
+		const std::vector<std::string>& arguments,
+		std::ostream&                   standard_output,
+		std::ostream&                   standard_error
 	);
 }  // namespace Rhenium

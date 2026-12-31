@@ -4155,6 +4155,22 @@ namespace
 			std::optional<Token> token  = TokenAt(*document, offset);
 			if (token)
 			{
+				if (const auto header = ScanModuleHeaderFromSource(document->text);
+				    header && ContainsOffset(header->span, token->span.begin.offset))
+				{
+					const std::string doc =
+						document->ast ? NormalizeDocumentation(document->text, document->ast->doc)
+						              : std::string{};
+					const std::string value = FormatHoverMarkdown("module " + header->name, doc);
+					SendResult(
+						id,
+						{
+							{"contents", {{"kind", "markdown"}, {"value", value}}},
+							{   "range",             document->Range(header->span)}
+						}
+					);
+					return;
+				}
 				if (const auto builtin = BuiltinNamed(token->text))
 				{
 					const std::string value =

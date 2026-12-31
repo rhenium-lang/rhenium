@@ -1,0 +1,7 @@
+test/**
+BUILD
+*.vsix
+.gitignore
+.vscode/**
+**/.DS_Store
+**/*.map

@@ -1,4 +1,13 @@
+//! Verified binary search with functional postconditions, `reads` frame, and termination proof.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.binary_search;
+/// Searches a sorted byte slice `values` for `needle`.
+///
+/// The contract statically proves termination (`decreases`), bounds safety, a read frame
+/// restricted to `values` (`reads values`, alongside `const u8[]` immutability), and that any
+/// non-negative result is a valid index holding `needle`.
+/// Completeness (returning an index whenever `needle` is present) assumes `values` is sorted
+/// in non-decreasing order.
 isize binary_search(const u8[] values, u8 needle)
 requires values.len <= usize(isize.max)
 ensures result >= -1
@@ -26,11 +35,34 @@ reads values
 }
 
 const u8[8] sorted = b"\x03\x08\x0d\x15\x22\x37\x59\x90";
+const u8[5] with_duplicates = { 0x05, 0x10, 0x10, 0x10, 0x20 };
 i32 main() {
-    const isize index = binary_search(sorted, 0x22);
-    assert index >= -1 && index < 8;
-    if (index >= 0) {
-        assert sorted[usize(index)] == 0x22;
+    const isize mid = binary_search(sorted, 0x22);
+    // Callers rely solely on `binary_search`'s opaque contract to prove these assertions.
+    assert mid >= -1 && mid < 8;
+    if (mid >= 0) {
+        assert sorted[usize(mid)] == 0x22;
     }
-    return index == 4 ? 4 : 1;
+    if (mid != 4) {
+        return 1;
+    }
+    if (binary_search(sorted, 0x03) != 0 || binary_search(sorted, 0x90) != 7) {
+        return 2;
+    }
+    if (binary_search(sorted, 0x08) != 1 || binary_search(sorted, 0x59) != 6) {
+        return 3;
+    }
+    if (
+        binary_search(sorted, 0x01) != -1 || binary_search(sorted, 0x20) != -1 || binary_search(sorted, 0xff) != -1
+    ) {
+        return 4;
+    }
+    const isize dup_index = binary_search(with_duplicates, 0x10);
+    if (dup_index < 0 || with_duplicates[usize(dup_index)] != 0x10) {
+        return 5;
+    }
+    // Empty slice is statically proved to return `-1` from the opaque contract alone.
+    const isize empty_index = binary_search(sorted[0..0], 0x03);
+    assert empty_index == -1;
+    return 0;
 }

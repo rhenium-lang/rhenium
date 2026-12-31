@@ -1,4 +1,8 @@
+//! Euclidean greatest common divisor demonstrating checked remainder and mutable locals.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.gcd;
+/// Computes the greatest common divisor of `first` and `second`.
+/// The loop condition `right != 0` statically discharges the division-by-zero obligation.
 u64 gcd(u64 first, u64 second) {
     u64 left = first;
     u64 right = second;
@@ -11,5 +15,17 @@ u64 gcd(u64 first, u64 second) {
 }
 
 i32 main() {
-    return gcd(48, 18) == 6 ? 6 : 1;
+    if (gcd(48, 18) != 6) {
+        return 1;
+    }
+    if (gcd(17, 0) != 17) {
+        return 2;
+    }
+    if (gcd(0, 0) != 0) {
+        return 3;
+    }
+    if (gcd(1071, 462) != 21) {
+        return 4;
+    }
+    return 0;
 }

@@ -22,7 +22,7 @@ namespace
 	public:
 		TempDirectory()
 		{
-			std::vector<char> pattern{'/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-', 't', 'n', 'i', '-',
+			std::vector<char> pattern{'/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-', 'r', 'h', 'i', '-',
 			                          'X', 'X', 'X', 'X', 'X', 'X', '\0'};
 			char*             created = mkdtemp(pattern.data());
 			if (created == nullptr)
@@ -44,10 +44,66 @@ namespace
 
 	TEST(RheniumModuleInterface, ManglesModuleSymbolsWithoutSegmentCollisions)
 	{
-		EXPECT_EQ(MangleModuleSymbol("math.bounds", "clamp"), "__rhn_4math6bounds__clamp");
-		EXPECT_EQ(MangleModuleSymbol("", "helper"), "__rhn_0__helper");
+		const std::string clamped = MangleModuleSymbol("math.bounds", "clamp");
+		const std::string helper  = MangleModuleSymbol("", "helper");
+		EXPECT_EQ(clamped, "__rhn_4math6bounds__clamp");
+		EXPECT_EQ(helper, "__rhn_0__helper");
+		EXPECT_EQ(clamped.rfind("__rhn_", 0), 0u);
+		EXPECT_EQ(helper.rfind("__rhn_", 0), 0u);
+		EXPECT_EQ(clamped.find("__tn_"), std::string::npos);
+		EXPECT_EQ(helper.find("__tn_"), std::string::npos);
 		EXPECT_NE(MangleModuleSymbol("a_b.c", "f"), MangleModuleSymbol("a.b_c", "f"));
 		EXPECT_NE(MangleModuleSymbol("ab.c", "f"), MangleModuleSymbol("a.bc", "f"));
+	}
+
+	TEST(RheniumModuleInterface, PublicRheniumSymbolsMangleWithRhnPrefixWhileForeignExportsKeepAbiNames)
+	{
+		const std::string src = R"rhn(
+module math.bounds;
+
+pub const u32 k_limit = 100;
+const u32 k_priv = 7;
+
+extern u32 ext_helper(u32 x);
+
+u32 private_helper(u32 x) { return x; }
+
+pub u32 clamp(u32 x, u32 hi) { return x > hi ? hi : x; }
+
+export c u32 c_clamp(u32 x, u32 hi) { return x > hi ? hi : x; }
+
+export c++ u32 cxx_clamp(u32 x, u32 hi) { return x > hi ? hi : x; }
+
+i32 main() { return 0; }
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics));
+
+		EXPECT_EQ(sem.functions.at("clamp").link_name, "__rhn_4math6bounds__clamp");
+		EXPECT_EQ(sem.globals.at("k_limit").link_name, "__rhn_4math6bounds__k_limit");
+		EXPECT_EQ(sem.globals.at("k_priv").link_name, "k_priv");
+		EXPECT_EQ(sem.functions.at("private_helper").link_name, "private_helper");
+		EXPECT_EQ(sem.functions.at("ext_helper").link_name, "ext_helper");
+		EXPECT_EQ(sem.functions.at("main").link_name, "main");
+		// Foreign exports keep their unmangled C / Itanium C++ ABI names.
+		EXPECT_EQ(sem.functions.at("c_clamp").link_name, "c_clamp");
+		EXPECT_EQ(sem.functions.at("cxx_clamp").link_name, "_ZN4math6bounds9cxx_clampEjj");
+
+		for (const auto& [name, fn]: sem.functions)
+			EXPECT_EQ(fn.link_name.find("__tn_"), std::string::npos) << name << " -> " << fn.link_name;
+		for (const auto& [name, glob]: sem.globals)
+			EXPECT_EQ(glob.link_name.find("__tn_"), std::string::npos)
+				<< name << " -> " << glob.link_name;
+
+		// Anonymous module public functions use `__rhn_0__<name>`.
+		const std::string anon_src = "pub u32 anon_fn(u32 x) { return x; }\n";
+		ParseResult       anon_p   = Parser(anon_src).ParseModule();
+		ASSERT_FALSE(HasErrors(anon_p.diagnostics));
+		SemanticModel anon_sem = TypeChecker().Check(*anon_p.module);
+		ASSERT_FALSE(HasErrors(anon_sem.diagnostics));
+		EXPECT_EQ(anon_sem.functions.at("anon_fn").link_name, "__rhn_0__anon_fn");
 	}
 
 	TEST(RheniumModuleInterface, SerializesAndDeserializesPublicInterfaceExcludingBodies)
@@ -319,6 +375,14 @@ ensures result == bump_spec(x)
 				DeserializeModuleInterface(bad_magic.data(), bad_magic.size(), error).has_value()
 			);
 			EXPECT_NE(error.find("magic"), std::string::npos);
+		}
+		{
+			std::vector<std::uint8_t> old_v5 = emitted.bytes;
+			old_v5[4]                        = 5;
+			EXPECT_FALSE(
+				DeserializeModuleInterface(old_v5.data(), old_v5.size(), error).has_value()
+			);
+			EXPECT_NE(error.find("version 5"), std::string::npos);
 		}
 		{
 			std::vector<std::uint8_t> bad_ver = emitted.bytes;
@@ -623,6 +687,70 @@ pub struct Box { u32 x; invariant x < k_priv; }
 			ParseResult p2 = Parser(bad_inv).ParseModule();
 			ASSERT_FALSE(HasErrors(p2.diagnostics));
 			EXPECT_TRUE(HasErrors(TypeChecker().Check(*p2.module).diagnostics));
+		}
+	}
+
+	TEST(RheniumModuleInterface, RejectsLocalExternCollisionsWithImportedMangledSymbols)
+	{
+		const std::string lib_src = R"rhn(
+module smt.status;
+
+pub const u32 SOLVER_VERSION = 1;
+pub u32 fuel_init(u64 limit) { return limit > 0 ? 1 : 0; }
+)rhn";
+		ParseResult lib_parsed = Parser(lib_src).ParseModule();
+		ASSERT_FALSE(HasErrors(lib_parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*lib_parsed.module);
+		ASSERT_TRUE(emitted.error.empty()) << emitted.error;
+		std::string err;
+		auto        loaded =
+			DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded.has_value()) << err;
+
+		auto make_import = [&]()
+		{
+			std::vector<std::shared_ptr<LoadedModuleInterface>> imports;
+			auto reparsed =
+				DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+			EXPECT_TRUE(reparsed.has_value()) << err;
+			auto imp   = std::make_shared<LoadedModuleInterface>(std::move(*reparsed));
+			imp->alias = "status";
+			imports.push_back(std::move(imp));
+			return imports;
+		};
+
+		// 1. Local `extern` colliding with imported mangled `pub` function must be rejected.
+		{
+			const std::string bad_fn = R"rhn(
+import smt.status;
+
+extern u32 __rhn_3smt6status__fuel_init();
+
+pub u32 f() { return __rhn_3smt6status__fuel_init(); }
+)rhn";
+			ParseResult p = Parser(bad_fn).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*p.module, make_import());
+			ASSERT_TRUE(HasErrors(sem.diagnostics));
+			EXPECT_NE(sem.diagnostics.front().message.find("__rhn_3smt6status__fuel_init"),
+			          std::string::npos);
+		}
+
+		// 2. Local `extern` colliding with imported mangled `pub const` global must be rejected.
+		{
+			const std::string bad_glob = R"rhn(
+import smt.status;
+
+extern u32 __rhn_3smt6status__SOLVER_VERSION();
+
+pub u32 g() { return __rhn_3smt6status__SOLVER_VERSION(); }
+)rhn";
+			ParseResult p = Parser(bad_glob).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*p.module, make_import());
+			ASSERT_TRUE(HasErrors(sem.diagnostics));
+			EXPECT_NE(sem.diagnostics.front().message.find("__rhn_3smt6status__SOLVER_VERSION"),
+			          std::string::npos);
 		}
 	}
 }  // namespace

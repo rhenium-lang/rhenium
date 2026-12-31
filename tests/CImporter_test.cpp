@@ -28,7 +28,7 @@ namespace
 	public:
 		TempDir()
 		{
-			std::vector<char> pat{'/', 't', 'm', 'p', '/', 't', 'n', '-', 'c', 'i', 'm',
+			std::vector<char> pat{'/', 't', 'm', 'p', '/', 'r', 'h', 'n', '-', 'c', 'i', 'm',
 			                      'p', '-', 'X', 'X', 'X', 'X', 'X', 'X', '\0'};
 			char*             dir = mkdtemp(pat.data());
 			EXPECT_NE(dir, nullptr);
@@ -248,9 +248,9 @@ c_api demo.sample {
 #include <stddef.h>
 #include <stdint.h>
 
-DIR* tn_opendir_slice(const uint8_t* path, size_t path_len);
+DIR* rhn_opendir_slice(const uint8_t* path, size_t path_len);
 // Returns: 1 = entry written to `name_out[0..*name_len_out]`, 0 = end of directory, -1 = error.
-int32_t tn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_len_out);
+int32_t rhn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_len_out);
 )c");
 		WriteFile(shim_c, R"c(
 #include "dirent_shim.h"
@@ -258,7 +258,7 @@ int32_t tn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_le
 #include <stdlib.h>
 #include <string.h>
 
-DIR* tn_opendir_slice(const uint8_t* path, size_t path_len) {
+DIR* rhn_opendir_slice(const uint8_t* path, size_t path_len) {
     for (size_t i = 0; i < path_len; ++i) {
         if (path[i] == 0) return NULL;
     }
@@ -271,7 +271,7 @@ DIR* tn_opendir_slice(const uint8_t* path, size_t path_len) {
     return d;
 }
 
-int32_t tn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_len_out) {
+int32_t rhn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_len_out) {
     if (!dir || !name_len_out) return -1;
     errno = 0;
     struct dirent* ent = readdir(dir);
@@ -304,12 +304,12 @@ int32_t tn_readdir_copy(DIR* dir, uint8_t* name_out, size_t cap, size_t* name_le
 		// 2. Run `rhenium-c-import` CLI on `<dirent.h>` + `"dirent_shim.h"` to produce
 		// target-stamped `posix.dirent.rhi` carrying `-lc` and `dirent_shim.o`.
 		const fs::path capi_spec = temp.Path() / "posix_dirent.capi";
-		const fs::path tni_path  = ifaces_dir / "posix.dirent.rhi";
+		const fs::path rhi_path  = ifaces_dir / "posix.dirent.rhi";
 		WriteFile(capi_spec, R"(
 c_api posix.dirent {
     header "<dirent.h>";
     header "\"dirent_shim.h\"";
-    import DIR, dirent, opendir, readdir, closedir, tn_opendir_slice, tn_readdir_copy;
+    import DIR, dirent, opendir, readdir, closedir, rhn_opendir_slice, rhn_readdir_copy;
     link "c";
     shim "dirent_shim.o";
 }
@@ -323,7 +323,7 @@ c_api posix.dirent {
 						"-I",
 						temp.Path().string(),
 						"-o",
-						tni_path.string(),
+						rhi_path.string(),
 						"--emit-summary",
 						capi_spec.string(),
 					},
@@ -332,7 +332,7 @@ c_api posix.dirent {
 				),
 				0
 			) << err.str();
-			EXPECT_TRUE(fs::exists(tni_path));
+			EXPECT_TRUE(fs::exists(rhi_path));
 			EXPECT_NE(out.str().find("pub extern struct DIR;"), std::string::npos);
 			EXPECT_NE(out.str().find("pub extern unsafe i32 closedir(DIR*"), std::string::npos);
 		}
@@ -367,7 +367,7 @@ enum ReadStatus : u8 {
 OpenResult open_directory(const u8[] path) {
     dirent.DIR* raw = null;
     unsafe {
-        raw = dirent.tn_opendir_slice(raw_ptr(path), path.len);
+        raw = dirent.rhn_opendir_slice(raw_ptr(path), path.len);
     }
     if (raw == null) {
         return .failed;
@@ -379,7 +379,7 @@ ReadStatus next_directory_entry(Directory dir, u8[] name_buf, out usize name_len
     i32 status = -1;
     usize copied = 0;
     unsafe {
-        status = dirent.tn_readdir_copy(dir.handle, raw_ptr(name_buf), name_buf.len, &copied);
+        status = dirent.rhn_readdir_copy(dir.handle, raw_ptr(name_buf), name_buf.len, &copied);
     }
     name_len = copied;
     if (status == 1) {
@@ -507,7 +507,7 @@ void bad(dirent.DIR* d) {
 		{
 			const fs::path wrong_dir = temp.Path() / "wrong_target";
 			fs::create_directories(wrong_dir);
-			const fs::path wrong_tni = wrong_dir / "posix.dirent.rhi";
+			const fs::path wrong_rhi = wrong_dir / "posix.dirent.rhi";
 			std::ostringstream out;
 			std::ostringstream err;
 			// Stamp interface with an opposite architecture triple.
@@ -523,7 +523,7 @@ void bad(dirent.DIR* d) {
 						"-I",
 						temp.Path().string(),
 						"-o",
-						wrong_tni.string(),
+						wrong_rhi.string(),
 						capi_spec.string(),
 					},
 					out,

@@ -1,0 +1,38 @@
+//! Clean-room RFC 1950 Section 8 scalar Adler-32 checksum (5552-byte chunks).
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module bench.adler32_scalar;
+const u32 ADLER32_MOD = 65521;
+// Maximum chunk length before u32 s2 can overflow:
+// after n=5552 bytes from s1,s2 <= 65520, s2 <= 5553*65520 + 255*5552*5553/2 = 4,294,690,200 <= u32.max.
+const usize ADLER32_NMAX = 5552;
+/// Computes the RFC 1950 Adler-32 checksum of `src`.
+export c u32 rhn_adler32_scalar(noalias const u8[] src) {
+    u32 s1 = 1;
+    u32 s2 = 0;
+    usize pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    decreases src.len - pos {
+        usize chunk = src.len - pos;
+        if (chunk > ADLER32_NMAX) {
+            chunk = ADLER32_NMAX;
+        }
+        assert chunk >= 1;
+        const usize end = pos + chunk;
+        assert end <= src.len;
+        for (usize i = pos; i < end; i += 1)
+        invariant i <= end
+        decreases end - i {
+            // Mathematically bounded <= 4,294,690,200 (quadratic in chunk length);
+            // narrow `wrapping` covers only the two accumulators while keeping index proofs checked.
+            wrapping {
+                s1 += u32(src[i]);
+                s2 += s1;
+            }
+        }
+        s1 %= ADLER32_MOD;
+        s2 %= ADLER32_MOD;
+        pos += chunk;
+    }
+    return (s2 << 16) | s1;
+}

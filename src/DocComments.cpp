@@ -254,6 +254,8 @@ namespace Rhenium
 		if (tr_begin < src_begin || tr_end > src_end)
 			return DocRange{};
 
+		if (kind == DocKind::Module && tr_begin != src_begin)
+			return DocRange{};
 		const std::uint32_t base_offset = static_cast<std::uint32_t>(tr_begin - src_begin);
 		const bool          at_line_start =
 			(base_offset == 0) || IsLineBreak(source[base_offset - 1]);
@@ -317,10 +319,12 @@ namespace Rhenium
 						block_begin = 0;
 						block_end   = 0;
 					}
-					else if (kind == DocKind::Module && !line_has_prior)
+					else if (kind == DocKind::Module && IsDocItemPrefix(trivia, i))
 					{
-						// An ordinary or `///` comment before any `//!` prevents a later
-						// `//!` from claiming module doc status.
+						// Any `///` item doc comment (standalone or inline after a block
+						// comment) before `//!` prevents a later `//!` from claiming module
+						// doc status, whereas leading non-doc header comments (e.g. SPDX /
+						// license headers) are skipped.
 						return DocRange{};
 					}
 					i              = SkipLineBreak(trivia, line_end);
@@ -338,10 +342,6 @@ namespace Rhenium
 					in_block    = false;
 					block_begin = 0;
 					block_end   = 0;
-				}
-				else if (kind == DocKind::Module && !line_has_prior)
-				{
-					return DocRange{};
 				}
 				const std::size_t close = trivia.find("*/", i + 2);
 				if (close == std::string_view::npos)

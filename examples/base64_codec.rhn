@@ -1,7 +1,11 @@
+//! Strict RFC 4648 Base64 encoder and decoder demonstrating `u6` sub-byte integers,
+//! compile-time `lut` tables, bit-slice extraction (`.bits[lo..hi]`), caller contracts,
+//! `noalias` slice views, fallible runtime-sized allocation (`--no-abort-alloc`), and hosted I/O.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.base64_codec;
 const u8[64] alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const u8 invalid = 0x80;
-// This becomes an ordinary 256-byte static array in the native object.
+// Compiled to a plain 256-byte static lookup table in the native object.
 const u8[256] inverse = lut(default = invalid) {
     b'A' ..= b'Z' => 0 ..= 25;
     b'a' ..= b'z' => 26 ..= 51;
@@ -9,21 +13,20 @@ const u8[256] inverse = lut(default = invalid) {
     b'+' => 62;
     b'/' => 63;
 };
+/// Error classification for strict RFC 4648 Base64 decoding.
 enum DecodeError: u8 {
     none, invalid_byte, invalid_padding, noncanonical_tail,
 }
 
+/// Returns the exact Base64 encoded length in bytes for a `count`-byte input.
 inline usize encoded_len(usize count)
 requires count <= 3 * (usize.max / 4)
 {
     return ((count + 2) / 3) * 4;
 }
 
-inline usize decoded_capacity(usize count) {
-    return (count / 4) * 3;
-}
-
-// Encode any byte slice. The destination contract is a caller obligation.
+/// Encodes `source` into caller-supplied `destination`.
+/// The capacity check is a caller contract, eliminating bounds checks in the loop.
 usize encode(noalias const u8[] source, noalias u8[] destination)
 requires source.len <= 3 * (usize.max / 4)
 requires destination.len >= encoded_len(source.len)
@@ -39,7 +42,7 @@ requires destination.len <= usize.max - 3
         const u6 i1 = u6(((a & 0x03) << 4) | ((b & 0xf0) >> 4));
         const u6 i2 = u6(((b & 0x0f) << 2) | ((c & 0xc0) >> 6));
         const u6 i3 = u6(c & 0x3f);
-        // The u6 values prove all alphabet accesses are in bounds.
+        // `u6` has range 0..63, proving every `alphabet[...]` access is in bounds.
         destination[destination_pos + 0] = alphabet[i0];
         destination[destination_pos + 1] = alphabet[i1];
         destination[destination_pos + 2] = alphabet[i2];
@@ -68,12 +71,15 @@ requires destination.len <= usize.max - 3
     return destination_pos;
 }
 
-// Decode an arbitrary number of complete Base64 quanta. Padding is accepted
-// only in the final quantum, and unused tail bits must be zero.
+/// Strictly decodes RFC 4648 Base64 quanta from `source` into `destination`.
+///
+/// Padding is accepted only in the final quantum, and unused trailing bits must be zero.
+/// On error, `destination_len` is set to `0` (prior quanta may already have written into
+/// `destination`).
 DecodeError decode(noalias const u8[] source, noalias u8[] destination, out usize destination_len)
-requires source.len <= usize.max - 3
-requires destination.len >= decoded_capacity(source.len)
-requires destination.len <= usize.max - 3
+requires source.len <= usize.max / 4
+requires destination.len <= usize.max / 4
+requires destination.len * 4 >= source.len * 3
 {
     usize source_pos = 0;
     usize destination_pos = 0;
@@ -81,7 +87,10 @@ requires destination.len <= usize.max - 3
     if (source.len % 4 != 0) {
         return .invalid_padding;
     }
-    while (source_pos < source.len) {
+    while (source_pos + 4 <= source.len)
+    invariant source_pos <= source.len
+    invariant destination_pos * 4 == source_pos * 3
+    decreases source.len - source_pos {
         const u8 c0 = source[source_pos + 0];
         const u8 c1 = source[source_pos + 1];
         const u8 c2 = source[source_pos + 2];
@@ -90,7 +99,7 @@ requires destination.len <= usize.max - 3
         if (c0 == b'=' || c1 == b'=') {
             return .invalid_padding;
         }
-        // A u8 has range 0..255, so these table accesses need no check.
+        // `u8` has range 0..255, proving every `inverse[...]` access is in bounds.
         const u8 v0 = inverse[c0];
         const u8 v1 = inverse[c1];
         if (v0 == invalid || v1 == invalid) {
@@ -156,6 +165,55 @@ bool bytes_equal(const u8[] left, const u8[] right) {
     return true;
 }
 
+/// Result status for `verify_decode_alloc`, which uses fallible runtime-sized allocation.
+enum AllocCheckStatus: u8 {
+    ok, out_of_memory, mismatch,
+}
+
+/// Decodes `encoded` into a fallible runtime-sized buffer (`--no-abort-alloc` clean)
+/// and verifies that the decoded bytes match `expected`.
+AllocCheckStatus verify_decode_alloc(const u8[] encoded, const u8[] expected)
+requires encoded.len <= 1_048_576
+{
+    u8[encoded.len] decoded else {
+        return .out_of_memory;
+    };
+    usize decoded_len = 0;
+    if (decode(encoded, decoded, decoded_len) != DecodeError.none) {
+        return .mismatch;
+    }
+    if (
+        decoded_len != expected.len || decoded_len > decoded.len || !bytes_equal(
+            decoded[0..decoded_len],
+            expected
+        )
+    ) {
+        return .mismatch;
+    }
+    return .ok;
+}
+
+bool test_empty_and_binary_alphabet() {
+    const u8[2] high_bytes = { 0xfb, 0xff };
+    const u8[4] expected_high = b"+/8=";
+    u8[4] encoded;
+    u8[3] decoded;
+    usize decoded_len = 99;
+    if (encode(high_bytes[0..0], encoded) != 0) {
+        return false;
+    }
+    if (decode(encoded[0..0], decoded, decoded_len) != DecodeError.none || decoded_len != 0) {
+        return false;
+    }
+    if (encode(high_bytes, encoded) != 4 || !bytes_equal(encoded, expected_high)) {
+        return false;
+    }
+    return decode(encoded, decoded, decoded_len) == DecodeError.none && decoded_len == 2 && bytes_equal(
+        decoded[0..2],
+        high_bytes
+    );
+}
+
 bool test_one_byte_tail() {
     const u8[1] plain = b"M";
     const u8[4] expected = b"TQ==";
@@ -194,18 +252,24 @@ bool test_full_group_and_tail() {
 
 bool test_invalid_input() {
     const u8[4] invalid_byte = b"TW$u";
+    const u8[8] invalid_after_valid = b"TWFuTW$u";
     const u8[4] invalid_padding = b"T=Fu";
     const u8[8] early_padding = b"TQ==TQ==";
-    const u8[4] noncanonical_tail = b"TR==";
+    const u8[4] noncanonical_one = b"TR==";
+    const u8[4] noncanonical_two = b"TWF=";
     const u8[3] incomplete_quantum = b"TQ=";
     u8[6] decoded;
     usize decoded_len = 0;
     return decode(invalid_byte, decoded, decoded_len) == DecodeError.invalid_byte && decode(
-        invalid_padding,
+        invalid_after_valid,
         decoded,
         decoded_len
-    ) == DecodeError.invalid_padding && decode(early_padding, decoded, decoded_len) == DecodeError.invalid_padding && decode(
-        noncanonical_tail,
+    ) == DecodeError.invalid_byte && decoded_len == 0 && decode(invalid_padding, decoded, decoded_len) == DecodeError.invalid_padding && decode(
+        early_padding,
+        decoded,
+        decoded_len
+    ) == DecodeError.invalid_padding && decode(noncanonical_one, decoded, decoded_len) == DecodeError.noncanonical_tail && decode(
+        noncanonical_two,
         decoded,
         decoded_len
     ) == DecodeError.noncanonical_tail && decode(incomplete_quantum, decoded, decoded_len) == DecodeError.invalid_padding;
@@ -226,11 +290,21 @@ i32 main() {
     if (decoded_len != plain.len || !bytes_equal(decoded, plain)) {
         return 3;
     }
-    if (!test_one_byte_tail() || !test_two_byte_tail() || !test_full_group_and_tail()) {
+    if (
+        !test_empty_and_binary_alphabet() || !test_one_byte_tail() || !test_two_byte_tail() || !test_full_group_and_tail()
+    ) {
         return 4;
     }
     if (!test_invalid_input()) {
         return 5;
+    }
+    if (
+        verify_decode_alloc(expected, plain) != AllocCheckStatus.ok || verify_decode_alloc(
+            expected[0..0],
+            plain[0..0]
+        ) != AllocCheckStatus.ok
+    ) {
+        return 6;
     }
     print(encoded);
     print(decoded);

@@ -775,6 +775,7 @@ namespace Rhenium
 		codegen_options.cpu           = options.cpu;
 		codegen_options.features      = options.features;
 		codegen_options.optimize      = options.optimize;
+		codegen_options.opt_level     = options.opt_level;
 		codegen_options.debug_info             = options.debug_info;
 		codegen_options.verify_translation     = options.verify_translation;
 		codegen_options.translation_validation = options.translation_validation;
@@ -999,6 +1000,7 @@ namespace Rhenium
 			unit_opts.max_stack_bytes        = options.max_stack_bytes;
 			unit_opts.forbid_abort_alloc     = options.forbid_abort_alloc;
 			unit_opts.optimize               = options.optimize;
+			unit_opts.opt_level              = options.opt_level;
 			unit_opts.debug_info             = options.debug_info;
 			unit_opts.verify_translation     = options.verify_translation;
 			unit_opts.translation_validation = options.translation_validation;

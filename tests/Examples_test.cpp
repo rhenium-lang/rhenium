@@ -22,8 +22,9 @@ namespace
 	{
 		const char* name;
 		int         expected_status;
-		const char* expected_stdout = "";
-		const char* expected_stderr = "";
+		const char* expected_stdout        = "";
+		const char* expected_stderr        = "";
+		bool        expected_stdout_prefix = false;
 	};
 
 	struct CapturedExecution
@@ -112,21 +113,17 @@ namespace
 									  "Rhenium contracts + LLVM!!!\n";
 		const char*   base64_stderr = "base64 round trip ok\n";
 		const Example examples[]    = {
-            {"gcd.rhn", 6},
-            {"fibonacci.rhn", 55},
-            {"wildcard_match.rhn", 0},
-            {"mini_regex.rhn", 0},
-            {"crc32.rhn", 38},
+            {"gcd.rhn", 0},
+            {"crc32.rhn", 0},
             {"utf8_validate.rhn", 0},
-            {"binary_search.rhn", 4},
-            {"fnv1a.rhn", 0},
+            {"binary_search.rhn", 0},
             {"base64_codec.rhn", 0, base64_stdout, base64_stderr},
-            {"parse_decimal.rhn", 255},
+            {"parse_decimal.rhn", 0},
             {"n_choose_k.rhn", 0},
             {"gregorian_to_julian_day.rhn", 0},
             {"floating_point.rhn", 0},
             {"tlv_packet.rhn", 0},
-            {"chacha20_poly1305.rhn", 0, "PASS: RFC 8439 ChaCha20-Poly1305 (constant-time + AVX2 8-block dispatch)\n"},
+            {"chacha20_poly1305.rhn", 0, "PASS: RFC 8439 ChaCha20-Poly1305 (verified vectors + ", "", true},
         };
 
 		std::size_t contract_count = 0;
@@ -156,7 +153,17 @@ namespace
 			ASSERT_TRUE(result.executable_linked);
 			const CapturedExecution execution = RunExecutable(output_path);
 			EXPECT_EQ(execution.status, example.expected_status);
-			EXPECT_EQ(execution.standard_output, example.expected_stdout);
+			if (example.expected_stdout_prefix)
+			{
+				EXPECT_EQ(execution.standard_output.rfind(example.expected_stdout, 0), 0u)
+					<< execution.standard_output;
+				EXPECT_NE(execution.standard_output.find(" dispatch)\n"), std::string::npos)
+					<< execution.standard_output;
+			}
+			else
+			{
+				EXPECT_EQ(execution.standard_output, example.expected_stdout);
+			}
 			EXPECT_EQ(execution.standard_error, example.expected_stderr);
 			std::remove(output_path.c_str());
 		}
@@ -169,18 +176,14 @@ namespace
 			"base64_codec.rhn",
 			"binary_search.rhn",
 			"crc32.rhn",
-			"fibonacci.rhn",
 			"floating_point.rhn",
-			"fnv1a.rhn",
 			"foreign_exports.rhn",
 			"gcd.rhn",
 			"gregorian_to_julian_day.rhn",
-			"mini_regex.rhn",
 			"n_choose_k.rhn",
 			"parse_decimal.rhn",
 			"tlv_packet.rhn",
 			"utf8_validate.rhn",
-			"wildcard_match.rhn",
 		};
 		std::vector<std::string> suffixed_literals;
 		for (const char* example: examples)
@@ -214,14 +217,15 @@ namespace
 		{
 			const char* valid_call;
 			const char* invalid_call;
+			const char* expected_error;
 		};
 		const InvalidDate invalid_dates[] = {
-			{     "gregorian_to_julian_day(1, 1, 1)",     "gregorian_to_julian_day(0, 1, 1)"},
-			{  "gregorian_to_julian_day(1970, 1, 1)",  "gregorian_to_julian_day(1970, 0, 1)"},
-			{  "gregorian_to_julian_day(2000, 1, 1)", "gregorian_to_julian_day(2000, 13, 1)"},
-			{"gregorian_to_julian_day(1582, 10, 15)", "gregorian_to_julian_day(1582, 10, 0)"},
-			{ "gregorian_to_julian_day(2024, 2, 29)", "gregorian_to_julian_day(2023, 2, 29)"},
-			{  "gregorian_to_julian_day(1900, 3, 1)", "gregorian_to_julian_day(1900, 4, 31)"},
+			{     "gregorian_to_julian_day(1, 1, 1)",     "gregorian_to_julian_day(0, 1, 1)", "cannot establish refinement predicate"},
+			{  "gregorian_to_julian_day(1970, 1, 1)",  "gregorian_to_julian_day(1970, 0, 1)",                 "provably always false"},
+			{  "gregorian_to_julian_day(2000, 1, 1)", "gregorian_to_julian_day(2000, 13, 1)", "cannot establish refinement predicate"},
+			{"gregorian_to_julian_day(1582, 10, 15)", "gregorian_to_julian_day(1582, 10, 0)",                 "provably always false"},
+			{ "gregorian_to_julian_day(2024, 2, 29)", "gregorian_to_julian_day(2023, 2, 29)",             "cannot establish contract"},
+			{  "gregorian_to_julian_day(1900, 3, 1)", "gregorian_to_julian_day(1900, 4, 31)",             "cannot establish contract"},
 		};
 
 		for (const InvalidDate& invalid: invalid_dates)
@@ -235,7 +239,7 @@ namespace
 			options.input_name = "gregorian_to_julian_day_invalid.rhn";
 			options.check_only = true;
 			const CompileResult result = Compiler().Compile(source, options);
-			EXPECT_TRUE(HasErrorContaining(result.diagnostics, "cannot establish contract"));
+			EXPECT_TRUE(HasErrorContaining(result.diagnostics, invalid.expected_error));
 			EXPECT_FALSE(result.object_emitted);
 			EXPECT_FALSE(result.executable_linked);
 		}

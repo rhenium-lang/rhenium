@@ -1,0 +1,22 @@
+//! Clean-room half-open lower-bound binary search over sorted `u64[]`.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module bench.binary_search;
+/// Returns the first index `i` in `0..=values.len` where `values[i] >= key` (or `values.len`).
+export c usize rhn_binary_search(noalias const u64[] values, u64 key)
+ensures result <= values.len
+reads values
+{
+    usize lo = 0;
+    usize hi = values.len;
+    while (lo < hi)
+    invariant lo <= hi && hi <= values.len
+    decreases hi - lo {
+        const usize mid = lo + (hi - lo) / 2;
+        if (values[mid] < key) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}

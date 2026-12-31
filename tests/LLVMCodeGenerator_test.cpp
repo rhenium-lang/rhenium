@@ -1245,4 +1245,530 @@ export c i16 call_ext(i8 x) {
 		EXPECT_NE(gen_x64.llvm_ir.find("declare signext i8 @ext_neg(i8 signext)"), std::string::npos)
 			<< gen_x64.llvm_ir;
 	}
+
+	TEST(RheniumLLVMCodeGenerator, PublicModuleFunctionsEmitRhnMangledSymbolsWithoutBreakingForeignExports)
+	{
+		const std::string src = R"rhn(
+module math.bounds;
+
+pub const u32 k_limit = 100;
+pub u32 clamp(u32 x, u32 hi) { return x > hi ? hi : x; }
+export c u32 c_clamp(u32 x, u32 hi) { return x > hi ? hi : x; }
+export c++ u32 cxx_clamp(u32 x, u32 hi) { return x > hi ? hi : x; }
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		LLVMCodegenOptions opts = UnoptimizedOptions();
+		LLVMCodegenResult  gen  = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+		ASSERT_FALSE(HasErrors(gen.diagnostics)) << gen.diagnostics.front().detail;
+
+		EXPECT_NE(gen.llvm_ir.find("@__rhn_4math6bounds__clamp("), std::string::npos)
+			<< gen.llvm_ir;
+		EXPECT_NE(gen.llvm_ir.find("@__rhn_4math6bounds__k_limit ="), std::string::npos)
+			<< gen.llvm_ir;
+		EXPECT_NE(gen.llvm_ir.find("@c_clamp("), std::string::npos) << gen.llvm_ir;
+		EXPECT_NE(gen.llvm_ir.find("@_ZN4math6bounds9cxx_clampEjj("), std::string::npos)
+			<< gen.llvm_ir;
+		EXPECT_EQ(gen.llvm_ir.find("__tn_"), std::string::npos) << gen.llvm_ir;
+	}
+
+	TEST(RheniumLLVMCodeGenerator, VerificationDrivenAttributesAndCountedLoopUnsinking)
+	{
+		const std::string src = R"rhn(
+extern unsafe void ext_side_effect();
+
+struct ArrBox { u8[1] a; }
+
+ArrBox mutate_limit(out usize n) {
+    n = 0;
+    ArrBox b;
+    return b;
+}
+
+bool reset_measure(out u32 x)
+ensures x == 5
+ensures result
+{
+    x = 5;
+    return true;
+}
+
+u32 internal_sum4(noalias const u8[] buf)
+requires buf.len >= 4
+{
+    u32 acc = 0;
+    for (usize i = 0; i < 4; i += 1)
+    invariant i <= 4
+    decreases 4 - i {
+        wrapping { acc += u32(buf[i]); }
+    }
+    return acc;
+}
+
+export c u32 exported_sum4(noalias const u8[] buf)
+requires buf.len >= 4
+{
+    return internal_sum4(buf);
+}
+
+export c void copy_framed(noalias u8[] src, noalias u8[] dst)
+requires src.len == dst.len
+reads src
+modifies dst
+{
+    for (usize i = 0; i < src.len; i += 1)
+    invariant i <= src.len
+    decreases src.len - i {
+        dst[i] = src[i];
+    }
+}
+
+export c u32 mutated_iv_loop(usize n) {
+    u32 acc = 0;
+    for (usize i = 0; i < n; i += 1) {
+        wrapping { acc += 1; }
+        if (i + 1 < n) {
+            i += 1;
+        }
+    }
+    return acc;
+}
+
+// Regression A1: `out` parameter as loop limit may alias slice storage; must NOT rotate/cache.
+export c u32 out_param_limit_loop(out u32 n, u32[] xs)
+requires xs.len == 1
+{
+    u32 cnt = 0;
+    n = 3;
+    for (u32 i = 0; i < n; i++) {
+        xs[0] = 0;
+        wrapping { cnt++; }
+    }
+    return cnt;
+}
+
+// Regression A2: side-effecting step expression `mutate_limit(n).a.len` must NOT rotate.
+export c usize side_effect_step_loop() {
+    usize n = 3;
+    usize cnt = 0;
+    for (usize i = 0; i < n; i += mutate_limit(n).a.len) {
+        wrapping { cnt++; }
+    }
+    return cnt;
+}
+
+// Regression B4: u128 shift step (`1u128 << 64`) must NOT rotate or get willreturn.
+export c u32 wide_shift_step_loop() {
+    u32 cnt = 0;
+    const u128 lim = 5;
+    for (u128 i = 0; i < lim; i += (1u128 << 64)) {
+        wrapping { cnt += 1; }
+    }
+    return cnt;
+}
+
+export c u32 multi_step_scan(noalias const u8[] src) {
+    if (src.len > usize.max - 4) {
+        return 0;
+    }
+    usize i = 0;
+    while (i < src.len) {
+        const u8 b = src[i];
+        if (b < 0x80) {
+            i += 1;
+        } else if (b < 0xe0) {
+            if (i + 1 >= src.len) { return 0; }
+            i += 2;
+        } else if (b < 0xf0) {
+            if (i + 2 >= src.len) { return 0; }
+            i += 3;
+        } else {
+            if (i + 3 >= src.len) { return 0; }
+            i += 4;
+        }
+    }
+    return 1;
+}
+
+export c u8 raw_ptr_load(const u8* p) {
+    u8 v = 0;
+    unsafe {
+        v = p[1];
+    }
+    return v;
+}
+
+// Regression (raw pointer to array): `&((*p)[1])` must NOT emit `getelementptr inbounds`.
+export c u8 raw_array_ptr_elem() {
+    u8[64] arr;
+    u8 v = 0;
+    unsafe {
+        const u8[64]* p = &arr;
+        const u8* q = &((*p)[1]);
+        v = *q;
+    }
+    return v;
+}
+
+export c void calls_extern() {
+    unsafe {
+        ext_side_effect();
+    }
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		auto extract_fn = [](const std::string& ir, const std::string& header_prefix) -> std::string
+		{
+			const std::size_t pos = ir.find(header_prefix);
+			if (pos == std::string::npos)
+				return {};
+			const std::size_t end = ir.find("\n}\n", pos);
+			return end == std::string::npos ? ir.substr(pos) : ir.substr(pos, end - pos + 3);
+		};
+		auto fn_attr_group = [&](const std::string& ir, const std::string& fn_ir) -> std::string
+		{
+			const std::size_t nl = fn_ir.find('\n');
+			const std::string line = nl == std::string::npos ? fn_ir : fn_ir.substr(0, nl);
+			const std::size_t hash = line.rfind(" #");
+			if (hash == std::string::npos)
+				return {};
+			const std::size_t end_num = line.find_first_not_of("0123456789", hash + 2);
+			const std::string id      = line.substr(hash + 1, end_num - (hash + 1));
+			const std::string key     = "attributes " + id + " = {";
+			const std::size_t apos    = ir.find(key);
+			if (apos == std::string::npos)
+				return {};
+			const std::size_t aend = ir.find('}', apos);
+			return aend == std::string::npos ? ir.substr(apos) : ir.substr(apos, aend - apos + 1);
+		};
+
+		// 1. Pre-O2 IR checks: guarded counted loops, soundness regressions, inbounds vs raw ptr,
+		//    per-function nounwind/willreturn/mustprogress, tune-cpu=generic.
+		LLVMCodegenOptions o0 = UnoptimizedOptions();
+		o0.target_triple      = "x86_64-unknown-linux-gnu";
+		o0.cpu                = "x86-64";
+		LLVMCodegenResult gen0 = LLVMCodeGenerator().Generate(*parsed.module, sem, o0);
+		ASSERT_FALSE(HasErrors(gen0.diagnostics)) << gen0.diagnostics.front().detail;
+
+		// No unsound dereferenceable or frame-derived readonly/writeonly on non-const slices.
+		EXPECT_EQ(gen0.llvm_ir.find("dereferenceable("), std::string::npos) << gen0.llvm_ir;
+		EXPECT_NE(
+			gen0.llvm_ir.find("define void @copy_framed(ptr noalias %src, i64 %src.len, ptr noalias %dst"),
+			std::string::npos
+		) << gen0.llvm_ir;
+
+		// Valid counted loop rotates; mutated-IV, out-param limit, side-effect step, wrapped cast
+		// step, and u128 shift step all stay unrotated (`cfor.cond:`).
+		const std::string sum4_fn = extract_fn(gen0.llvm_ir, "define internal i32 @internal_sum4(");
+		ASSERT_FALSE(sum4_fn.empty());
+		EXPECT_NE(sum4_fn.find("cfor.init.lt"), std::string::npos) << sum4_fn;
+		EXPECT_NE(sum4_fn.find("cfor.latch.ne"), std::string::npos) << sum4_fn;
+		EXPECT_NE(sum4_fn.find("getelementptr inbounds i8, ptr %buf"), std::string::npos);
+
+		for (const char* non_rotated: {
+		         "define i32 @mutated_iv_loop(",
+		         "define i32 @out_param_limit_loop(",
+		         "define i64 @side_effect_step_loop(",
+		         "define i32 @wide_shift_step_loop(",
+		     })
+		{
+			const std::string fn_ir = extract_fn(gen0.llvm_ir, non_rotated);
+			ASSERT_FALSE(fn_ir.empty()) << non_rotated;
+			EXPECT_NE(fn_ir.find("cfor.cond:"), std::string::npos) << non_rotated << "\n" << fn_ir;
+			EXPECT_EQ(fn_ir.find("cfor.latch.ne"), std::string::npos)
+				<< non_rotated << "\n"
+				<< fn_ir;
+		}
+
+		// Raw pointer indexing and raw-pointer-to-array indexing must NOT emit `inbounds`.
+		for (const char* raw_hdr: {
+		         "define zeroext i8 @raw_ptr_load(",
+		         "define zeroext i8 @raw_array_ptr_elem(",
+		     })
+		{
+			const std::string raw_fn = extract_fn(gen0.llvm_ir, raw_hdr);
+			ASSERT_FALSE(raw_fn.empty()) << raw_hdr;
+			EXPECT_EQ(raw_fn.find("getelementptr inbounds"), std::string::npos) << raw_fn;
+			EXPECT_NE(raw_fn.find("getelementptr "), std::string::npos) << raw_fn;
+		}
+
+		// Abstract `x86-64` tunes for `generic`, not legacy K8/P4 `x86-64`.
+		EXPECT_NE(gen0.llvm_ir.find("\"target-cpu\"=\"x86-64\""), std::string::npos);
+		EXPECT_NE(gen0.llvm_ir.find("\"tune-cpu\"=\"generic\""), std::string::npos);
+
+		// Strict per-function attribute checks:
+		// - exported_sum4: nounwind + willreturn + mustprogress
+		// - side_effect_while_cond, wrapped_cast_step_loop, wide_shift_step_loop, multi_step_scan:
+		//   nounwind ONLY (no willreturn / mustprogress)
+		// - calls_extern: neither nounwind nor willreturn
+		{
+			const std::string attrs =
+				fn_attr_group(gen0.llvm_ir, extract_fn(gen0.llvm_ir, "define i32 @exported_sum4("));
+			EXPECT_NE(attrs.find("nounwind"), std::string::npos) << attrs;
+			EXPECT_NE(attrs.find("willreturn"), std::string::npos) << attrs;
+			EXPECT_NE(attrs.find("mustprogress"), std::string::npos) << attrs;
+		}
+		for (const char* no_willret_hdr: {
+		         "define i32 @wide_shift_step_loop(",
+		         "define i32 @multi_step_scan(",
+		     })
+		{
+			const std::string attrs =
+				fn_attr_group(gen0.llvm_ir, extract_fn(gen0.llvm_ir, no_willret_hdr));
+			EXPECT_NE(attrs.find("nounwind"), std::string::npos) << no_willret_hdr << ": " << attrs;
+			EXPECT_EQ(attrs.find("willreturn"), std::string::npos)
+				<< no_willret_hdr << ": " << attrs;
+			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos)
+				<< no_willret_hdr << ": " << attrs;
+		}
+		{
+			const std::string attrs =
+				fn_attr_group(gen0.llvm_ir, extract_fn(gen0.llvm_ir, "define void @calls_extern("));
+			EXPECT_EQ(attrs.find("nounwind"), std::string::npos) << attrs;
+			EXPECT_EQ(attrs.find("willreturn"), std::string::npos) << attrs;
+		}
+
+		// 2. Post-O2 IR + translation validation: multi_step_scan has no sunk constant-step phi,
+		//    and exported_sum4 calling internal_sum4 passes translation validation cleanly (B5).
+		LLVMCodegenOptions o2;
+		o2.target_triple      = "x86_64-unknown-linux-gnu";
+		o2.cpu                = "x86-64";
+		o2.optimize           = true;
+		o2.verify_translation = true;
+		LLVMCodegenResult gen2 = LLVMCodeGenerator().Generate(*parsed.module, sem, o2);
+		ASSERT_FALSE(HasErrors(gen2.diagnostics)) << gen2.diagnostics.front().detail;
+		ASSERT_TRUE(gen2.translation_validation.has_value());
+		EXPECT_TRUE(gen2.translation_validation->ok);
+		{
+			const std::string scan_fn = extract_fn(gen2.llvm_ir, "@multi_step_scan(");
+			ASSERT_FALSE(scan_fn.empty());
+			EXPECT_EQ(scan_fn.find("%.sink = phi"), std::string::npos) << scan_fn;
+			EXPECT_NE(scan_fn.find("%iv.next = phi"), std::string::npos) << scan_fn;
+		}
+
+		// 3. Regressions A3 & B1/A7: genuine infinite loops with wrapped truncated step or
+		//    side-effecting while condition must NOT get willreturn/mustprogress or fold away at -O2.
+		const std::string inf_src = R"rhn(
+bool reset_measure(out u32 x)
+ensures x == 5
+ensures result
+{
+    x = 5;
+    return true;
+}
+
+export c u32 wrapped_cast_step_loop() {
+    wrapping {
+        for (u32 i = 0; i < 3; i += (u32(u8(u32(256))) >> 8)) {}
+    }
+    return 7;
+}
+
+export c u32 side_effect_while_cond() {
+    u32 x = 0;
+    while (reset_measure(x))
+    decreases x {
+        x = 0;
+    }
+    return 55;
+}
+
+// Regression n13: while-decreases loop whose body mutates state through aliased slice table
+// must NOT get willreturn/mustprogress or collapse to `unreachable` at -O2.
+void alias_write(u8[] p, u8[] q)
+requires p.len >= 1
+requires q.len >= 1
+modifies q
+{
+    u8[][2] arr = {q, q};
+    u8[][] x = arr;
+    u8[][] y = arr;
+    x[0] = p;
+    const usize k = 0;
+    u8[] z = y[k];
+    if (z.len >= 1) {
+        z[0] = 1;
+    }
+}
+
+export c u32 alias_decreases_while(u8[] other)
+requires other.len >= 1
+{
+    u8[8] a = {5, 5, 5, 5, 5, 5, 5, 5};
+    u32 n = 3;
+    while (n > 0)
+    decreases n {
+        a[0] = 0;
+        alias_write(a, other);
+        n -= 1 - u32(a[0]);
+    }
+    return 7;
+}
+)rhn";
+		ParseResult inf_parsed = Parser(inf_src).ParseModule();
+		ASSERT_FALSE(HasErrors(inf_parsed.diagnostics));
+		SemanticModel inf_sem = TypeChecker().Check(*inf_parsed.module);
+		ASSERT_FALSE(HasErrors(inf_sem.diagnostics)) << inf_sem.diagnostics.front().message;
+		Prover().Prove(*inf_parsed.module, inf_sem);
+		ASSERT_TRUE(inf_sem.proof_complete);
+
+		LLVMCodegenResult inf0 = LLVMCodeGenerator().Generate(*inf_parsed.module, inf_sem, o0);
+		ASSERT_FALSE(HasErrors(inf0.diagnostics)) << inf0.diagnostics.front().detail;
+		{
+			const std::string fn_ir = extract_fn(inf0.llvm_ir, "define i32 @wrapped_cast_step_loop(");
+			EXPECT_NE(fn_ir.find("cfor.cond:"), std::string::npos) << fn_ir;
+			EXPECT_EQ(fn_ir.find("cfor.latch.ne"), std::string::npos) << fn_ir;
+			const std::string attrs = fn_attr_group(inf0.llvm_ir, fn_ir);
+			EXPECT_EQ(attrs.find("willreturn"), std::string::npos) << attrs;
+			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos) << attrs;
+		}
+		{
+			const std::string fn_ir = extract_fn(inf0.llvm_ir, "define i32 @side_effect_while_cond(");
+			const std::string attrs = fn_attr_group(inf0.llvm_ir, fn_ir);
+			EXPECT_EQ(attrs.find("willreturn"), std::string::npos) << attrs;
+			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos) << attrs;
+		}
+		{
+			const std::string fn_ir = extract_fn(inf0.llvm_ir, "define i32 @alias_decreases_while(");
+			const std::string attrs = fn_attr_group(inf0.llvm_ir, fn_ir);
+			EXPECT_EQ(attrs.find("willreturn"), std::string::npos) << attrs;
+			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos) << attrs;
+		}
+		LLVMCodegenOptions inf_o2;
+		inf_o2.target_triple = "x86_64-unknown-linux-gnu";
+		inf_o2.cpu           = "x86-64";
+		inf_o2.optimize      = true;
+		LLVMCodegenResult inf2 = LLVMCodeGenerator().Generate(*inf_parsed.module, inf_sem, inf_o2);
+		ASSERT_FALSE(HasErrors(inf2.diagnostics)) << inf2.diagnostics.front().detail;
+		{
+			const std::string fn_ir = extract_fn(inf2.llvm_ir, "@wrapped_cast_step_loop(");
+			EXPECT_EQ(fn_ir.find("unreachable"), std::string::npos) << fn_ir;
+			EXPECT_EQ(fn_ir.find("ret i32 7"), std::string::npos) << fn_ir;
+		}
+		{
+			const std::string fn_ir = extract_fn(inf2.llvm_ir, "@side_effect_while_cond(");
+			EXPECT_EQ(fn_ir.find("unreachable"), std::string::npos) << fn_ir;
+			EXPECT_EQ(fn_ir.find("ret i32 55"), std::string::npos) << fn_ir;
+		}
+		{
+			const std::string fn_ir = extract_fn(inf2.llvm_ir, "@alias_decreases_while(");
+			EXPECT_EQ(fn_ir.find("unreachable"), std::string::npos) << fn_ir;
+			EXPECT_EQ(fn_ir.find("ret i32 7"), std::string::npos) << fn_ir;
+		}
+	}
+
+	TEST(RheniumLLVMCodeGenerator, OptLevelsO1O2O3OsOzPipelineAttributesAndUnsinkingPolicy)
+	{
+		const std::string src = R"rhn(
+export c u32 multi_step_scan(noalias const u8[] src) {
+    if (src.len > usize.max - 4) {
+        return 0;
+    }
+    usize i = 0;
+    while (i < src.len) {
+        const u8 b = src[i];
+        if (b < 0x80) {
+            i += 1;
+        } else if (b < 0xe0) {
+            if (i + 1 >= src.len) { return 0; }
+            i += 2;
+        } else if (b < 0xf0) {
+            if (i + 2 >= src.len) { return 0; }
+            i += 3;
+        } else {
+            if (i + 3 >= src.len) { return 0; }
+            i += 4;
+        }
+    }
+    return 1;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		auto extract_fn = [](const std::string& ir, const std::string& header_prefix) -> std::string
+		{
+			const std::size_t pos = ir.find(header_prefix);
+			if (pos == std::string::npos)
+				return {};
+			const std::size_t end = ir.find("\n}\n", pos);
+			return end == std::string::npos ? ir.substr(pos) : ir.substr(pos, end - pos + 3);
+		};
+		auto fn_attr_group = [&](const std::string& ir, const std::string& fn_ir) -> std::string
+		{
+			const std::size_t nl   = fn_ir.find('\n');
+			const std::string line = nl == std::string::npos ? fn_ir : fn_ir.substr(0, nl);
+			const std::size_t hash = line.rfind(" #");
+			if (hash == std::string::npos)
+				return {};
+			const std::size_t end_num = line.find_first_not_of("0123456789", hash + 2);
+			const std::string id      = line.substr(hash + 1, end_num - (hash + 1));
+			const std::string key     = "attributes " + id + " = {";
+			const std::size_t apos    = ir.find(key);
+			if (apos == std::string::npos)
+				return {};
+			const std::size_t aend = ir.find('}', apos);
+			return aend == std::string::npos ? ir.substr(apos) : ir.substr(apos, aend - apos + 1);
+		};
+
+		for (OptLevel level: {OptLevel::O1, OptLevel::O2, OptLevel::O3, OptLevel::Os, OptLevel::Oz})
+		{
+			LLVMCodegenOptions opts;
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.cpu                = "x86-64";
+			opts.opt_level          = level;
+			opts.verify_translation = true;
+
+			LLVMCodegenResult gen = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(gen.diagnostics))
+				<< "opt_level=" << static_cast<int>(level) << ": "
+				<< gen.diagnostics.front().detail;
+			ASSERT_TRUE(gen.translation_validation.has_value());
+			EXPECT_TRUE(gen.translation_validation->ok);
+
+			const std::string scan_fn = extract_fn(gen.llvm_ir, "@multi_step_scan(");
+			ASSERT_FALSE(scan_fn.empty());
+			const std::string attrs = fn_attr_group(gen.llvm_ir, scan_fn);
+
+			if (level == OptLevel::O2 || level == OptLevel::O3)
+			{
+				EXPECT_NE(scan_fn.find("%iv.next = phi"), std::string::npos) << scan_fn;
+				EXPECT_EQ(attrs.find("optsize"), std::string::npos) << attrs;
+				EXPECT_EQ(attrs.find("minsize"), std::string::npos) << attrs;
+			}
+			else if (level == OptLevel::Os)
+			{
+				EXPECT_EQ(scan_fn.find("%iv.next = phi"), std::string::npos) << scan_fn;
+				EXPECT_NE(attrs.find("optsize"), std::string::npos) << attrs;
+				EXPECT_EQ(attrs.find("minsize"), std::string::npos) << attrs;
+			}
+			else if (level == OptLevel::Oz)
+			{
+				EXPECT_EQ(scan_fn.find("%iv.next = phi"), std::string::npos) << scan_fn;
+				EXPECT_NE(attrs.find("optsize"), std::string::npos) << attrs;
+				EXPECT_NE(attrs.find("minsize"), std::string::npos) << attrs;
+			}
+			else if (level == OptLevel::O1)
+			{
+				EXPECT_EQ(scan_fn.find("%iv.next = phi"), std::string::npos) << scan_fn;
+				EXPECT_EQ(attrs.find("optsize"), std::string::npos) << attrs;
+				EXPECT_EQ(attrs.find("minsize"), std::string::npos) << attrs;
+			}
+		}
+	}
 }  // namespace

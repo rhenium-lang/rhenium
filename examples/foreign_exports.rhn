@@ -1,28 +1,41 @@
+//! C and C++ ABI interoperability library example.
+//!
+//! Compile as a static or shared library with `--emit-header` to generate a matching
+//! C/C++ header (`rheniumc --static-library --emit-header=foreign.h -o libforeign.a foreign_exports.rhn`).
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module interop.math;
+/// Enum exported across C and C++ boundaries (`uint8_t` in the C ABI; `enum class Mode` in C++).
 enum Mode: u8 {
     off, on,
 }
 
+/// Wrapping 32-bit unsigned addition exported with C linkage.
 export c u32 c_add(u32 left, u32 right) {
     wrapping {
         return left + right;
     }
 }
 
+/// Returns the first byte of a non-empty slice exported as `(const uint8_t* bytes, size_t bytes_len)`.
+///
+/// External C callers must guarantee `bytes_len > 0` and a valid non-null `bytes` pointer.
 export c u8 first(noalias const u8[] bytes)
 requires bytes.len > 0
 {
     return bytes[0];
 }
 
+/// Identity helper over `Mode` exported with C linkage.
 export c Mode c_echo(Mode value) {
     return value;
 }
 
+/// Widening 32-bit addition exported in C++ namespace `interop::math`.
 export c++ u64 add(u32 left, u32 right) {
     return u64(left) + u64(right);
 }
 
+/// Identity helper over `Mode` exported in C++ namespace `interop::math`.
 export c++ Mode echo(Mode value) {
     return value;
 }

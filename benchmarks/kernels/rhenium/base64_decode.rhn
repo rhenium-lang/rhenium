@@ -1,0 +1,91 @@
+//! Clean-room strict canonical RFC 4648 Base64 decoder.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+module bench.base64_decode;
+const u8 B64_INVALID = 0x80;
+// Compile-time 256-byte inverse lookup table lowered to a static array in the object.
+const u8[256] kBase64Inverse = lut(default = B64_INVALID) {
+    b'A' ..= b'Z' => 0 ..= 25;
+    b'a' ..= b'z' => 26 ..= 51;
+    b'0' ..= b'9' => 52 ..= 61;
+    b'+' => 62;
+    b'/' => 63;
+};
+/// Decodes strict canonical RFC 4648 Base64 from `src` into `dst`.
+/// Returns the decoded byte count on success, or `usize.max` on invalid input or insufficient capacity.
+export c usize rhn_base64_decode(noalias const u8[] src, noalias u8[] dst) {
+    if (src.len == 0) {
+        return 0;
+    }
+    if (
+        src.len < 4 || src.len % 4 != 0 || src.len > usize.max / 4 - 4 || dst.len > usize.max / 4 - 4 || dst.len * 4 < src.len * 3
+    ) {
+        return usize.max;
+    }
+    const usize limit = src.len - 4;
+    usize sp = 0;
+    usize dp = 0;
+    // Non-final quanta: padding '=' maps to B64_INVALID (0x80) and is rejected in one check.
+    while (sp + 4 <= limit)
+    invariant sp <= limit
+    invariant dp * 4 == sp * 3
+    decreases limit - sp {
+        const u8 v0 = kBase64Inverse[src[sp + 0]];
+        const u8 v1 = kBase64Inverse[src[sp + 1]];
+        const u8 v2 = kBase64Inverse[src[sp + 2]];
+        const u8 v3 = kBase64Inverse[src[sp + 3]];
+        if (((v0 | v1 | v2 | v3) & B64_INVALID) != 0) {
+            return usize.max;
+        }
+        const u32 acc = (u32(v0) << 18) | (u32(v1) << 12) | (u32(v2) << 6) | u32(v3);
+        dst[dp + 0] = acc.bits[16..24];
+        dst[dp + 1] = acc.bits[8..16];
+        dst[dp + 2] = acc.bits[0..8];
+        const usize next_sp = sp + 4;
+        const usize next_dp = dp + 3;
+        assert next_dp * 4 == next_sp * 3;
+        sp = next_sp;
+        dp = next_dp;
+    }
+    // Final quantum (sp == src.len - 4, dp + 3 <= dst.len).
+    assert sp + 4 <= src.len;
+    assert dp + 3 <= dst.len;
+    const u8 c0 = src[sp + 0];
+    const u8 c1 = src[sp + 1];
+    const u8 c2 = src[sp + 2];
+    const u8 c3 = src[sp + 3];
+    const u8 v0 = kBase64Inverse[c0];
+    const u8 v1 = kBase64Inverse[c1];
+    if (((v0 | v1) & B64_INVALID) != 0) {
+        return usize.max;
+    }
+    const u32 prefix = (u32(v0) << 18) | (u32(v1) << 12);
+    if (c2 == b'=') {
+        if (c3 != b'=' || (v1 & 0x0f) != 0) {
+            return usize.max;
+        }
+        dst[dp + 0] = prefix.bits[16..24];
+        return dp + 1;
+    }
+    const u8 v2 = kBase64Inverse[c2];
+    if ((v2 & B64_INVALID) != 0) {
+        return usize.max;
+    }
+    const u32 first_three = prefix | (u32(v2) << 6);
+    if (c3 == b'=') {
+        if ((v2 & 0x03) != 0) {
+            return usize.max;
+        }
+        dst[dp + 0] = first_three.bits[16..24];
+        dst[dp + 1] = first_three.bits[8..16];
+        return dp + 2;
+    }
+    const u8 v3 = kBase64Inverse[c3];
+    if ((v3 & B64_INVALID) != 0) {
+        return usize.max;
+    }
+    const u32 all_four = first_three | u32(v3);
+    dst[dp + 0] = all_four.bits[16..24];
+    dst[dp + 1] = all_four.bits[8..16];
+    dst[dp + 2] = all_four.bits[0..8];
+    return dp + 3;
+}

@@ -1,8 +1,13 @@
+//! Checked unsigned decimal integer parser with explicit error enums and `out` parameters.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.parse_decimal;
+/// Error status returned by `parse_decimal`.
 enum ParseError: u8 {
     none, empty, invalid_byte, overflow,
 }
 
+/// Parses an ASCII base-10 integer into `value` without risking arithmetic overflow.
+/// On error, `value` is always reset to `0`.
 ParseError parse_decimal(const u8[] input, out u32 value) {
     if (input.len == 0) {
         value = 0;
@@ -31,12 +36,36 @@ ParseError parse_decimal(const u8[] input, out u32 value) {
 }
 
 const u8[4] digits = b"4095";
+const u8[1] zero_digits = b"0";
+const u8[5] leading_zeros = b"00042";
+const u8[10] max_u32_digits = b"4294967295";
+const u8[10] overflow_digits = b"4294967296";
+const u8[4] bad_digits = b"12a4";
 i32 main() {
-    u32 value = 0;
-    if (parse_decimal(digits, value) != ParseError.none) {
+    u32 value = 99;
+    if (parse_decimal(digits, value) != ParseError.none || value != 4095) {
         return 1;
     }
-    wrapping {
-        return i32(u8(value));
+    if (parse_decimal(zero_digits, value) != ParseError.none || value != 0) {
+        return 2;
     }
+    if (parse_decimal(leading_zeros, value) != ParseError.none || value != 42) {
+        return 3;
+    }
+    if (parse_decimal(max_u32_digits, value) != ParseError.none || value != u32.max) {
+        return 4;
+    }
+    value = 77;
+    if (parse_decimal(overflow_digits, value) != ParseError.overflow || value != 0) {
+        return 5;
+    }
+    value = 77;
+    if (parse_decimal(digits[0..0], value) != ParseError.empty || value != 0) {
+        return 6;
+    }
+    value = 77;
+    if (parse_decimal(bad_digits, value) != ParseError.invalid_byte || value != 0) {
+        return 7;
+    }
+    return 0;
 }

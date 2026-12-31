@@ -3477,12 +3477,101 @@ namespace Rhenium
 
 		if (is_imported)
 			return;
-		std::unordered_map<std::string, std::string> native_symbols;
+		struct NativeSymbolEntry
+		{
+			std::string           source_name;
+			std::string           symbol_name;
+			std::string           origin_module;
+			bool                  is_extern   = false;
+			bool                  is_imported = false;
+			bool                  is_function = false;
+			const FunctionSymbol* extern_fn   = nullptr;
+		};
+		auto extern_sigs_match = [](const FunctionSymbol& a, const FunctionSymbol& b) -> bool
+		{
+			if (a.return_type != b.return_type || a.parameters.size() != b.parameters.size())
+				return false;
+			for (std::size_t i = 0; i < a.parameters.size(); ++i)
+			{
+				const ParameterSymbol& pa = a.parameters[i];
+				const ParameterSymbol& pb = b.parameters[i];
+				if (pa.type != pb.type || pa.out != pb.out || pa.noalias != pb.noalias
+				    || pa.is_consume != pb.is_consume)
+					return false;
+			}
+			return true;
+		};
+		std::unordered_map<std::string, NativeSymbolEntry> native_symbols;
+		for (const auto& [key, global]: m_model.globals)
+		{
+			if (!global.is_imported || global.link_name.empty())
+				continue;
+			const auto [it, inserted] = native_symbols.try_emplace(
+				global.link_name,
+				NativeSymbolEntry{
+					key, global.name, global.origin_module, false, true, false, nullptr
+				}
+			);
+			if (!inserted)
+			{
+				const bool same_origin_global =
+					!it->second.is_function && it->second.is_imported
+					&& !global.origin_module.empty()
+					&& it->second.origin_module == global.origin_module
+					&& it->second.symbol_name == global.name;
+				if (!same_origin_global)
+					AddError(
+						module.span,
+						"native symbol `" + global.link_name
+							+ "` is produced by multiple imported declarations",
+						"`" + key + "` collides with `" + it->second.source_name
+							+ "` after linkage naming"
+					);
+			}
+		}
+		for (const auto& [key, fn]: m_model.functions)
+		{
+			if (!fn.is_imported || fn.is_spec || fn.is_lemma || fn.link_name.empty())
+				continue;
+			const auto [it, inserted] = native_symbols.try_emplace(
+				fn.link_name,
+				NativeSymbolEntry{
+					key,
+					fn.name,
+					fn.origin_module,
+					fn.is_extern,
+					true,
+					true,
+					fn.is_extern ? &fn : nullptr
+				}
+			);
+			if (!inserted)
+			{
+				const bool same_origin_fn =
+					it->second.is_function && it->second.is_imported && !fn.origin_module.empty()
+					&& it->second.origin_module == fn.origin_module
+					&& it->second.symbol_name == fn.name;
+				const bool matching_extern =
+					fn.is_extern && it->second.is_extern && it->second.extern_fn != nullptr
+					&& extern_sigs_match(*it->second.extern_fn, fn);
+				if (!same_origin_fn && !matching_extern)
+					AddError(
+						module.span,
+						"native symbol `" + fn.link_name
+							+ "` is produced by multiple imported declarations",
+						"`" + key + "` collides with `" + it->second.source_name
+							+ "` after linkage naming"
+					);
+			}
+		}
 		for (const auto& declaration: module.declarations)
 		{
-			std::string source_name;
-			std::string native_name;
-			SourceSpan  span;
+			std::string           source_name;
+			std::string           native_name;
+			SourceSpan            span;
+			bool                  is_local_extern = false;
+			bool                  is_local_fn     = false;
+			const FunctionSymbol* local_extern_fn = nullptr;
 			if (declaration->function)
 			{
 				if (declaration->function->is_spec || declaration->function->is_lemma)
@@ -3490,9 +3579,13 @@ namespace Rhenium
 				const auto symbol = m_model.functions.find(declaration->function->name);
 				if (symbol == m_model.functions.end())
 					continue;
-				source_name = declaration->function->name;
-				native_name = symbol->second.link_name;
-				span        = declaration->function->name_span;
+				source_name     = declaration->function->name;
+				native_name     = symbol->second.link_name;
+				span            = declaration->function->name_span;
+				is_local_extern = symbol->second.is_extern;
+				is_local_fn     = true;
+				if (is_local_extern)
+					local_extern_fn = &symbol->second;
 			}
 			else if (declaration->global)
 			{
@@ -3505,14 +3598,32 @@ namespace Rhenium
 			}
 			else
 				continue;
-			const auto [previous, inserted] = native_symbols.emplace(native_name, source_name);
-			if (!inserted && previous->second != source_name)
-				AddError(
-					span,
-					"native symbol `" + native_name + "` is produced by multiple declarations",
-					"`" + source_name + "` collides with `" + previous->second
-						+ "` after linkage naming"
-				);
+			const auto [previous, inserted] = native_symbols.emplace(
+				native_name,
+				NativeSymbolEntry{
+					source_name,
+					source_name,
+					{},
+					is_local_extern,
+					false,
+					is_local_fn,
+					local_extern_fn
+				}
+			);
+			if (!inserted && previous->second.source_name != source_name)
+			{
+				const bool matching_extern =
+					is_local_extern && previous->second.is_extern
+					&& previous->second.extern_fn != nullptr && local_extern_fn != nullptr
+					&& extern_sigs_match(*previous->second.extern_fn, *local_extern_fn);
+				if (!matching_extern)
+					AddError(
+						span,
+						"native symbol `" + native_name + "` is produced by multiple declarations",
+						"`" + source_name + "` collides with `" + previous->second.source_name
+							+ "` after linkage naming"
+					);
+			}
 		}
 	}
 

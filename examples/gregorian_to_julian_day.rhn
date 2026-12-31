@@ -1,12 +1,24 @@
+//! Proleptic Gregorian date to Julian Day Number conversion using refinement types and
+//! a compile-time calendar contract.
+//!
+//! Invalid years, months, or out-of-range days (such as non-leap February 29 or April 31)
+//! are rejected statically at call sites with zero runtime validation branches inside the
+//! conversion itself.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.gregorian_to_julian_day;
-bool is_gregorian_leap_year(u32 year) {
+/// Common Era year (`1..=u32.max`).
+type Year = u32 where self >= 1;
+/// Calendar month (`1..=12`).
+type Month = u8 where 1 ..= 12;
+/// Day of month (`1..=31`; exact per-month upper bound is enforced by `days_in_gregorian_month`).
+type Day = u8 where 1 ..= 31;
+/// Returns whether `year` is a leap year under the proleptic Gregorian rule.
+bool is_gregorian_leap_year(Year year) {
     return year % 400 == 0 || year % 4 == 0 && year % 100 != 0;
 }
 
-u8 days_in_gregorian_month(u32 year, u8 month)
-requires month >= 1
-requires month <= 12
-{
+/// Returns the number of calendar days (`28`, `29`, `30`, or `31`) in `(year, month)`.
+u8 days_in_gregorian_month(Year year, Month month) {
     if (month == 2) {
         return is_gregorian_leap_year(year) ? 29 : 28;
     }
@@ -16,15 +28,12 @@ requires month <= 12
     return 31;
 }
 
-u64 gregorian_to_julian_day(u32 year, u8 month, u8 day)
-requires year >= 1
-requires month >= 1
-requires month <= 12
-requires day >= 1
+/// Converts a validated proleptic Gregorian date to its integer Julian Day Number.
+u64 gregorian_to_julian_day(Year year, Month month, Day day)
 requires day <= days_in_gregorian_month(year, month)
 {
     // A March-based calendar makes every month term nonnegative. Splitting the
-    // shifted year into eras keeps the Gregorian leap correction additive.
+    // shifted year into 400-year eras keeps every leap correction additive.
     const u64 shifted_year = u64(year) + (month > 2 ? 4800 : 4799);
     const u64 shifted_month = month > 2 ? u64(month) - 3 : u64(month) + 9;
     const u64 era = shifted_year / 400;

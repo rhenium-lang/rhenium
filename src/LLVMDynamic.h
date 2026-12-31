@@ -45,6 +45,7 @@
 	X(LLVMBuildFSub)                                                                               \
 	X(LLVMBuildGEP2)                                                                               \
 	X(LLVMBuildICmp)                                                                               \
+	X(LLVMBuildInBoundsGEP2)                                                                       \
 	X(LLVMBuildInsertElement)                                                                      \
 	X(LLVMBuildInsertValue)                                                                        \
 	X(LLVMBuildIntCast2)                                                                           \
@@ -89,6 +90,7 @@
 	X(LLVMContextCreate)                                                                           \
 	X(LLVMContextDispose)                                                                          \
 	X(LLVMCopyStringRepOfTargetData)                                                               \
+	X(LLVMCountIncoming)                                                                           \
 	X(LLVMCreateBuilderInContext)                                                                  \
 	X(LLVMCreateDIBuilder)                                                                         \
 	X(LLVMCreateEnumAttribute)                                                                     \
@@ -135,27 +137,49 @@
 	X(LLVMGetDefaultTargetTriple)                                                                  \
 	X(LLVMGetEnumAttributeKindForName)                                                             \
 	X(LLVMGetErrorMessage)                                                                         \
+	X(LLVMGetFirstBasicBlock)                                                                      \
+	X(LLVMGetFirstFunction)                                                                        \
 	X(LLVMGetFirstInstruction)                                                                     \
+	X(LLVMGetFirstUse)                                                                             \
 	X(LLVMGetHostCPUFeatures)                                                                      \
 	X(LLVMGetHostCPUName)                                                                          \
+	X(LLVMGetIncomingBlock)                                                                        \
+	X(LLVMGetIncomingValue)                                                                        \
 	X(LLVMGetInlineAsm)                                                                            \
 	X(LLVMGetInsertBlock)                                                                          \
+	X(LLVMGetInstructionOpcode)                                                                    \
+	X(LLVMGetInstructionParent)                                                                    \
 	X(LLVMGetIntTypeWidth)                                                                         \
 	X(LLVMGetIntrinsicDeclaration)                                                                 \
 	X(LLVMGetMDKindIDInContext)                                                                    \
 	X(LLVMGetNamedFunction)                                                                        \
 	X(LLVMGetNamedGlobal)                                                                          \
+	X(LLVMGetNextBasicBlock)                                                                       \
+	X(LLVMGetNextFunction)                                                                         \
+	X(LLVMGetNextInstruction)                                                                      \
+	X(LLVMGetNextUse)                                                                              \
+	X(LLVMGetNSW)                                                                                  \
+	X(LLVMGetNUW)                                                                                  \
+	X(LLVMGetNumOperands)                                                                          \
+	X(LLVMGetNumSuccessors)                                                                        \
+	X(LLVMGetOperand)                                                                              \
 	X(LLVMGetParam)                                                                                \
+	X(LLVMGetSuccessor)                                                                            \
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTypeKind)                                                                             \
 	X(LLVMGetUndef)                                                                                \
+	X(LLVMGetUser)                                                                                 \
 	X(LLVMGetVersion)                                                                              \
 	X(LLVMHalfTypeInContext)                                                                       \
+	X(LLVMInstructionEraseFromParent)                                                              \
 	X(LLVMInt1TypeInContext)                                                                       \
 	X(LLVMInt64TypeInContext)                                                                      \
 	X(LLVMInt8TypeInContext)                                                                       \
 	X(LLVMIntTypeInContext)                                                                        \
+	X(LLVMIsAConstantInt)                                                                          \
 	X(LLVMIsAInstruction)                                                                          \
+	X(LLVMIsAPHINode)                                                                              \
+	X(LLVMIsNull)                                                                                  \
 	X(LLVMLookupIntrinsicID)                                                                       \
 	X(LLVMMDNodeInContext2)                                                                        \
 	X(LLVMMDStringInContext2)                                                                      \
@@ -167,6 +191,7 @@
 	X(LLVMPositionBuilderBefore)                                                                   \
 	X(LLVMPointerSize)                                                                             \
 	X(LLVMPrintModuleToString)                                                                     \
+	X(LLVMReplaceAllUsesWith)                                                                      \
 	X(LLVMRunPasses)                                                                               \
 	X(LLVMSetAlignment)                                                                            \
 	X(LLVMSetCurrentDebugLocation2)                                                                \

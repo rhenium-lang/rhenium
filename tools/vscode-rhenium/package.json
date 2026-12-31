@@ -1,0 +1,114 @@
+{
+  "name": "rhenium",
+  "displayName": "Rhenium Language Support",
+  "description": "Syntax highlighting, proof diagnostics, hover contracts, navigation, rename, symbols, completion, and formatting for Rhenium (.rhn) files.",
+  "version": "0.1.0",
+  "publisher": "rhenium-lang",
+  "license": "Apache-2.0 OR MIT",
+  "icon": "media/icon.png",
+  "homepage": "https://rhenium-lang.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rhenium-lang/rhenium.git",
+    "directory": "tools/vscode-rhenium"
+  },
+  "bugs": {
+    "url": "https://github.com/rhenium-lang/rhenium/issues"
+  },
+  "qna": "https://github.com/rhenium-lang/rhenium/issues",
+  "keywords": [
+    "rhenium",
+    "systems",
+    "formal-verification",
+    "smt",
+    "llvm",
+    "lsp"
+  ],
+  "galleryBanner": {
+    "color": "#111827",
+    "theme": "dark"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "activationEvents": [],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "rhenium",
+        "aliases": [
+          "Rhenium",
+          "rhenium"
+        ],
+        "extensions": [
+          ".rhn"
+        ],
+        "configuration": "./syntaxes/rhenium.configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rhenium",
+        "scopeName": "source.rhenium",
+        "path": "./syntaxes/rhenium.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "rhenium.showOutput",
+        "title": "Rhenium: Show Language Server Output"
+      },
+      {
+        "command": "rhenium.restartServer",
+        "title": "Rhenium: Restart Language Server"
+      },
+      {
+        "command": "rhenium.associateCurrentFile",
+        "title": "Rhenium: Treat Current File as Rhenium"
+      }
+    ],
+    "configuration": {
+      "title": "Rhenium",
+      "properties": {
+        "rhenium.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Explicit path to the rhenium-lsp executable. Supports ${workspaceFolder}. When empty, rhenium-lsp is resolved from PATH (falling back to /usr/local/bin/rhenium-lsp)."
+        },
+        "rhenium.serverArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra command-line arguments passed to rhenium-lsp (e.g., [\"-I\", \"ifaces\", \"--cfg\", \"fast_encode\"])."
+        },
+        "rhenium.trace": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages"
+          ],
+          "default": "off",
+          "description": "Trace JSON-RPC messages in the Rhenium output channel."
+        },
+        "rhenium.format.lineLength": {
+          "type": "number",
+          "default": 120,
+          "minimum": 40,
+          "maximum": 400,
+          "description": "Maximum line length passed to the Rhenium formatter."
+        }
+      }
+    }
+  },
+  "extensionKind": [
+    "workspace"
+  ]
+}

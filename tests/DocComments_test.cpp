@@ -2,16 +2,19 @@
 #include "DocComments.h"
 #include "Formatter.h"
 #include "Json.h"
+#include "Lexer.h"
 #include "LSP.h"
 #include "ModuleInterface.h"
 #include "Parser.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -20,6 +23,30 @@ namespace
 	using namespace Rhenium;
 	namespace fs = std::filesystem;
 	using json   = Rhenium::JsonValue;
+
+	class ScopedTempDir
+	{
+	public:
+		ScopedTempDir()
+		{
+			std::string       tmpl = (fs::temp_directory_path() / "rhenium_doc_test_XXXXXX").string();
+			std::vector<char> buf(tmpl.begin(), tmpl.end());
+			buf.push_back('\0');
+			char* created = mkdtemp(buf.data());
+			if (created == nullptr)
+				throw std::runtime_error("mkdtemp failed");
+			m_path = created;
+		}
+		~ScopedTempDir()
+		{
+			std::error_code ec;
+			fs::remove_all(m_path, ec);
+		}
+		const fs::path& Path() const { return m_path; }
+
+	private:
+		fs::path m_path;
+	};
 
 	std::string CollectDocSnapshot(const Module& mod, std::string_view src)
 	{
@@ -519,5 +546,338 @@ pub u32 ping(u32 x) { return x; }
 		EXPECT_EQ(find_hover(2).find("Stale module doc."), std::string::npos);
 		EXPECT_EQ(find_hover(3).find("Stale fn doc."), std::string::npos);
 		fs::remove_all(tmp, ec);
+	}
+
+	TEST(RheniumDocComments, LeadingSpdxAndLicenseHeadersPreserveModuleDocsAcrossDocIrLspAndFormatter)
+	{
+		// 1. SPDX header on line 1 + `//!` immediately on line 2.
+		const std::string spdx_immediate =
+			"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			"//! Module doc right after SPDX.\n"
+			"module demo.spdx_imm;\n"
+			"\n"
+			"/// Public identity.\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		// 2. Multi-line license header + blank line + multi-line `//!`.
+		const std::string multiline_license =
+			"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			"// Copyright (c) 2026 Rhenium Contributors\n"
+			"\n"
+			"//! Multi-line module overview.\n"
+			"//!\n"
+			"//! Second paragraph.\n"
+			"module demo.spdx_multi;\n"
+			"\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		// 3. Block-comment license header + blank line + `//!`.
+		const std::string block_license =
+			"/*\n"
+			" * SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			" * Copyright (c) 2026 Rhenium Contributors\n"
+			" */\n"
+			"\n"
+			"//! Module doc after block license.\n"
+			"module demo.spdx_block;\n"
+			"\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		// 4. `//!` on line 1 + `// SPDX...` after `//!` (immediately and after a blank line).
+		const std::string doc_before_spdx =
+			"//! Module doc before SPDX.\n"
+			"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			"module demo.spdx_after;\n"
+			"\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		const std::string doc_blank_spdx =
+			"//! Module doc before blank + SPDX.\n"
+			"\n"
+			"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			"module demo.spdx_blank_after;\n"
+			"\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		// 5. Anonymous module with leading SPDX + `//!` + `///` before first declaration.
+		const std::string anon_spdx =
+			"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+			"//! Anonymous module doc.\n"
+			"/// First fn doc.\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		// 5b. Inline `//!` after block comment followed by genuine standalone `//!`.
+		const std::string after_inline_mod_doc =
+			"/* SPDX-License-Identifier: Apache-2.0 OR MIT */ //! inline note\n"
+			"//! Genuine standalone module doc.\n"
+			"module demo.after_inline_mod;\n"
+			"\n"
+			"pub u32 id(u32 x) { return x; }\n";
+
+		struct PositiveCase
+		{
+			const char* name;
+			std::string source;
+			std::string expected_mod_doc;
+			std::string expected_ir_line;
+			bool        expect_blank_before_mod_doc;
+		};
+		const std::vector<PositiveCase> cases{
+			{"spdx_immediate", spdx_immediate, "Module doc right after SPDX.", "D|Module doc right after SPDX.\n", false},
+			{"multiline_license", multiline_license, "Multi-line module overview.\n\nSecond paragraph.", "D|Multi-line module overview.\nD|\nD|Second paragraph.\n", true},
+			{"block_license", block_license, "Module doc after block license.", "D|Module doc after block license.\n", true},
+			{"doc_before_spdx", doc_before_spdx, "Module doc before SPDX.", "D|Module doc before SPDX.\n", false},
+			{"doc_blank_spdx", doc_blank_spdx, "Module doc before blank + SPDX.", "D|Module doc before blank + SPDX.\n", false},
+			{"anon_spdx", anon_spdx, "Anonymous module doc.", "D|Anonymous module doc.\n", false},
+			{"after_inline_mod_doc", after_inline_mod_doc, "Genuine standalone module doc.", "D|Genuine standalone module doc.\n", false},
+		};
+
+		ScopedTempDir  temp_dir;
+		const fs::path tmp = temp_dir.Path();
+		fs::create_directories(tmp / "ifaces");
+
+		for (const PositiveCase& tc: cases)
+		{
+			SCOPED_TRACE(tc.name);
+			ParseResult parsed = Parser(tc.source).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			ASSERT_NE(parsed.module, nullptr);
+			EXPECT_EQ(NormalizeDocumentation(tc.source, parsed.module->doc), tc.expected_mod_doc);
+			if (std::string(tc.name) == "anon_spdx")
+			{
+				ASSERT_EQ(parsed.module->declarations.size(), 1u);
+				EXPECT_EQ(
+					NormalizeDocumentation(tc.source, parsed.module->declarations[0]->doc),
+					"First fn doc."
+				);
+			}
+
+			// Verify `--check --emit-doc-ir=...` (Compiler::Compile) emits module doc.
+			const fs::path ir_path = tmp / (std::string(tc.name) + ".docir");
+			CompileOptions copts;
+			copts.input_name  = std::string(tc.name) + ".rhn";
+			copts.check_only  = true;
+			copts.link        = false;
+			copts.doc_ir_path = ir_path.string();
+			const CompileResult cres = Compiler().Compile(tc.source, copts);
+			ASSERT_FALSE(HasErrors(cres.diagnostics));
+			ASSERT_TRUE(fs::exists(ir_path));
+			std::ifstream ir_in(ir_path);
+			const std::string ir((std::istreambuf_iterator<char>(ir_in)), {});
+			const std::string expected_block = "DOC_BEGIN\n" + tc.expected_ir_line + "DOC_END\n";
+			const std::size_t mod_pos        = ir.find("MODULE ");
+			const std::size_t item_pos       = ir.find("ITEM_BEGIN\n");
+			const std::size_t doc_pos        = ir.find(expected_block);
+			ASSERT_NE(mod_pos, std::string::npos) << ir;
+			ASSERT_NE(item_pos, std::string::npos) << ir;
+			ASSERT_NE(doc_pos, std::string::npos) << ir;
+			EXPECT_GT(doc_pos, mod_pos);
+			EXPECT_LT(doc_pos, item_pos);
+
+			// Verify `rhenium-fmt` preserves both SPDX header and `//!` doc semantics idempotently.
+			const std::string snap1 = CollectDocSnapshot(*parsed.module, tc.source);
+			const std::string fmt1  = Formatter().Format(tc.source, *parsed.module);
+			EXPECT_NE(fmt1.find("SPDX-License-Identifier: Apache-2.0 OR MIT"), std::string::npos)
+				<< fmt1;
+			EXPECT_NE(fmt1.find("//!"), std::string::npos) << fmt1;
+			if (tc.expect_blank_before_mod_doc)
+			{
+				EXPECT_NE(fmt1.find("\n\n//!"), std::string::npos) << fmt1;
+			}
+
+			ParseResult reparsed = Parser(fmt1).ParseModule();
+			ASSERT_FALSE(HasErrors(reparsed.diagnostics)) << fmt1;
+			EXPECT_EQ(CollectDocSnapshot(*reparsed.module, fmt1), snap1);
+			const std::string fmt2 = Formatter().Format(fmt1, *reparsed.module);
+			EXPECT_EQ(fmt1, fmt2);
+		}
+
+		// 5c. Comment-only EOF file (no module/declarations) preserves SPDX + `//!` doc.
+		{
+			const std::string eof_doc =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"\n"
+				"//! Comment-only module doc.\n";
+			ParseResult p = Parser(eof_doc).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_EQ(NormalizeDocumentation(eof_doc, p.module->doc), "Comment-only module doc.");
+			const std::string ir = EmitModuleDocIR(*p.module, eof_doc);
+			EXPECT_NE(
+				ir.find("MODULE anonymous\nDOC_BEGIN\nD|Comment-only module doc.\nDOC_END\nRHNDOC_END\n"),
+				std::string::npos
+			) << ir;
+			const std::string fmt1 = Formatter().Format(eof_doc, *p.module);
+			EXPECT_EQ(fmt1, eof_doc);
+			ParseResult p2 = Parser(fmt1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			EXPECT_EQ(Formatter().Format(fmt1, *p2.module), fmt1);
+		}
+
+		// 6. Negative cases: `//!` after `module ...;`, after declarations / mid-file, after `///`
+		//    (standalone or inline after `/* ... */`), inline after `/* ... */`, or in a second
+		//    disconnected `//!` block must NOT mis-attach, even across two formatting passes.
+		auto verify_format_invariant = [&](const std::string& src)
+		{
+			ParseResult p1 = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			const std::string snap1 = CollectDocSnapshot(*p1.module, src);
+			const std::string ir1   = EmitModuleDocIR(*p1.module, src);
+			const std::string fmt1  = Formatter().Format(src, *p1.module);
+			ParseResult       p2    = Parser(fmt1).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics)) << fmt1;
+			EXPECT_EQ(CollectDocSnapshot(*p2.module, fmt1), snap1) << fmt1;
+			EXPECT_EQ(EmitModuleDocIR(*p2.module, fmt1), ir1) << fmt1;
+			const std::string fmt2 = Formatter().Format(fmt1, *p2.module);
+			EXPECT_EQ(fmt1, fmt2);
+		};
+		{
+			const std::string after_module =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"module demo.after_mod;\n"
+				"//! Must not attach after module declaration.\n"
+				"pub u32 f() { return 0; }\n";
+			ParseResult p = Parser(after_module).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_TRUE(p.module->doc.Empty());
+			ASSERT_EQ(p.module->declarations.size(), 1u);
+			EXPECT_TRUE(p.module->declarations[0]->doc.Empty());
+			verify_format_invariant(after_module);
+		}
+		{
+			const std::string mid_file =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"pub u32 first() { return 1; }\n"
+				"//! Must not attach mid-file.\n"
+				"pub u32 second() { return 2; }\n";
+			ParseResult p = Parser(mid_file).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_TRUE(p.module->doc.Empty());
+			ASSERT_EQ(p.module->declarations.size(), 2u);
+			EXPECT_TRUE(p.module->declarations[0]->doc.Empty());
+			EXPECT_TRUE(p.module->declarations[1]->doc.Empty());
+			verify_format_invariant(mid_file);
+
+			// Calling FindLeadingDocumentation(later_token, DocKind::Module, ...) directly on the
+			// `pub` token whose leading_trivia actually contains `//!` must reject non-zero offsets.
+			Lexer lexer(mid_file);
+			Token tok = lexer.Next();
+			while (tok.kind != TokenKind::End
+			       && tok.leading_trivia.find("//!") == std::string_view::npos)
+				tok = lexer.Next();
+			ASSERT_EQ(tok.kind, TokenKind::KwPub);
+			ASSERT_NE(tok.leading_trivia.find("//!"), std::string_view::npos);
+			ASSERT_NE(tok.leading_trivia.data(), mid_file.data());
+			EXPECT_TRUE(FindLeadingDocumentation(tok, DocKind::Module, mid_file).Empty());
+		}
+		{
+			const std::string item_doc_before_mod_doc =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"/// Outer item doc before inner module doc.\n"
+				"//! Should not claim module doc after `///`.\n"
+				"pub u32 f() { return 0; }\n";
+			ParseResult p = Parser(item_doc_before_mod_doc).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_TRUE(p.module->doc.Empty());
+			ASSERT_EQ(p.module->declarations.size(), 1u);
+			EXPECT_TRUE(p.module->declarations[0]->doc.Empty());
+			verify_format_invariant(item_doc_before_mod_doc);
+		}
+		{
+			const std::string inline_item_doc_before_mod_doc =
+				"/* license */ /// Item marker after block comment.\n"
+				"//! Must not attach after inline `///`.\n"
+				"module demo.after_inline_item;\n"
+				"pub u32 f() { return 0; }\n";
+			ParseResult p = Parser(inline_item_doc_before_mod_doc).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_TRUE(p.module->doc.Empty());
+			verify_format_invariant(inline_item_doc_before_mod_doc);
+		}
+		{
+			const std::string inline_after_block =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"/* note */ //! inline trailing must not attach\n"
+				"module demo.inline_doc;\n"
+				"pub u32 f() { return 0; }\n";
+			ParseResult p = Parser(inline_after_block).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_TRUE(p.module->doc.Empty());
+			verify_format_invariant(inline_after_block);
+		}
+		{
+			const std::string split_blocks =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"//! First module doc block.\n"
+				"// Separator comment.\n"
+				"//! Second block ignored.\n"
+				"module demo.split;\n";
+			ParseResult p = Parser(split_blocks).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			EXPECT_EQ(NormalizeDocumentation(split_blocks, p.module->doc), "First module doc block.");
+			verify_format_invariant(split_blocks);
+		}
+
+		// 7. `.rhidoc` companion and `rhenium-lsp` hover (imported + local module declaration,
+		//    including when the module name matches a builtin) preserve module doc after SPDX.
+		{
+			const std::string mod_src =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"// Copyright (c) 2026 Rhenium Contributors\n"
+				"\n"
+				"//! SPDX-prefixed binary module doc.\n"
+				"module ext.spdxmod;\n"
+				"\n"
+				"/// Increment by one.\n"
+				"pub u32 inc(u32 x) requires x < 1000 { return x + 1; }\n";
+			CompileOptions copts;
+			copts.input_name     = "spdxmod.rhn";
+			copts.check_only     = false;
+			copts.link           = false;
+			copts.interface_path = (tmp / "ifaces" / "ext.spdxmod.rhi").string();
+			const CompileResult cres = Compiler().Compile(mod_src, copts);
+			ASSERT_FALSE(HasErrors(cres.diagnostics));
+			ASSERT_TRUE(fs::exists(tmp / "ifaces" / "ext.spdxmod.rhidoc"));
+
+			const std::string caller_src =
+				"// SPDX-License-Identifier: Apache-2.0 OR MIT\n"
+				"//! Local builtin-named module doc.\n"
+				"module load_le32;\n"
+				"import ext.spdxmod;\n"
+				"pub u32 run(u32 x) requires x < 1000 { return spdxmod.inc(x); }\n";
+			const fs::path caller_path = tmp / "caller_spdx.rhn";
+			{
+				std::ofstream out(caller_path);
+				out << caller_src;
+			}
+			const std::string caller_uri = "file://" + caller_path.string();
+			std::string lsp_in;
+			lsp_in += FrameLsp({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", {{"rootUri", "file://" + tmp.string()}}}});
+			lsp_in += FrameLsp({{"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"}, {"params", {{"textDocument", {{"uri", caller_uri}, {"languageId", "rhenium"}, {"version", 1}, {"text", caller_src}}}}}});
+			// Hover on imported `ext.spdxmod` (line 3, col 12)
+			lsp_in += FrameLsp({{"jsonrpc", "2.0"}, {"id", 2}, {"method", "textDocument/hover"}, {"params", {{"textDocument", {{"uri", caller_uri}}}, {"position", {{"line", 3}, {"character", 12}}}}}});
+			// Hover on local `module load_le32;` (line 2, col 9) — must show local module doc, not builtin!
+			lsp_in += FrameLsp({{"jsonrpc", "2.0"}, {"id", 3}, {"method", "textDocument/hover"}, {"params", {{"textDocument", {{"uri", caller_uri}}}, {"position", {{"line", 2}, {"character", 9}}}}}});
+			lsp_in += FrameLsp({{"jsonrpc", "2.0"}, {"id", 4}, {"method", "shutdown"}, {"params", nullptr}});
+			lsp_in += FrameLsp({{"jsonrpc", "2.0"}, {"method", "exit"}, {"params", nullptr}});
+			std::istringstream in(lsp_in);
+			std::ostringstream out;
+			LspOptions lopts;
+			lopts.module_paths.push_back((tmp / "ifaces").string());
+			ASSERT_EQ(RunLspServer(in, out, lopts), 0);
+			const std::vector<json> responses = ParseLspResponses(out.str());
+			auto hover_for = [&](int id) -> std::string
+			{
+				for (const json& msg: responses)
+					if (msg.Contains("id") && msg["id"] == id && msg.Contains("result")
+					    && msg["result"].IsObject() && msg["result"].Contains("contents"))
+						return msg["result"]["contents"].Value("value", "");
+				return "";
+			};
+			EXPECT_NE(hover_for(2).find("SPDX-prefixed binary module doc."), std::string::npos)
+				<< hover_for(2);
+			EXPECT_NE(hover_for(3).find("module load_le32"), std::string::npos) << hover_for(3);
+			EXPECT_NE(hover_for(3).find("Local builtin-named module doc."), std::string::npos)
+				<< hover_for(3);
+		}
 	}
 }  // namespace

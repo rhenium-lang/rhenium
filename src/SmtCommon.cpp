@@ -645,13 +645,13 @@ namespace Rhenium
 								flags.uses_nia = true;
 							break;
 						case SmtExprKind::Div:
-							op = "tn_tdiv";
+							op = "rhn_tdiv";
 							if (e.b < query.Exprs().size()
 							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
 								flags.uses_nia = true;
 							break;
 						case SmtExprKind::Mod:
-							op = "tn_tmod";
+							op = "rhn_tmod";
 							if (e.b < query.Exprs().size()
 							    && query.Exprs()[e.b].kind != SmtExprKind::IntConst)
 								flags.uses_nia = true;
@@ -1697,17 +1697,18 @@ namespace Rhenium
 		if (rlimit > 0)
 			smt << "(set-option :rlimit " << rlimit << ")\n";
 		smt << "(set-logic " << logic << ")\n";
-		bool uses_tdiv_tmod = (goal_str.find("tn_tdiv") != std::string::npos
-		                       || goal_str.find("tn_tmod") != std::string::npos);
+		bool uses_tdiv_tmod = (goal_str.find("rhn_tdiv") != std::string::npos
+		                       || goal_str.find("rhn_tmod") != std::string::npos);
 		for (const std::string& ps: premise_strs)
-			if (ps.find("tn_tdiv") != std::string::npos || ps.find("tn_tmod") != std::string::npos)
+			if (ps.find("rhn_tdiv") != std::string::npos
+			    || ps.find("rhn_tmod") != std::string::npos)
 				uses_tdiv_tmod = true;
 		if (uses_tdiv_tmod)
 		{
-			smt << "(define-fun tn_tdiv ((a Int) (b Int)) Int "
+			smt << "(define-fun rhn_tdiv ((a Int) (b Int)) Int "
 			       "(ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) "
 			       "(ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))\n";
-			smt << "(define-fun tn_tmod ((a Int) (b Int)) Int (- a (* (tn_tdiv a b) b)))\n";
+			smt << "(define-fun rhn_tmod ((a Int) (b Int)) Int (- a (* (rhn_tdiv a b) b)))\n";
 		}
 		for (const SmtSort& s: query.Sorts())
 			if (s.kind == SmtSortKind::Uninterpreted)

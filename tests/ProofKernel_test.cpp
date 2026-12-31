@@ -2327,4 +2327,127 @@ u32 f5(u32 a, u32 b) requires a < 500 && b < 500 { return a + b; }
 				<< "max_threads=1 and max_threads=4 must emit byte-identical .rhcert";
 		}
 	}
+
+	TEST(RheniumProofKernel, VerifyCertCliMinimalTcbAndStatusOutputDistinction)
+	{
+		TempDirectory  temp;
+		const fs::path ok_src   = temp.Path() / "vcert_ok.rhn";
+		const fs::path ok_cert  = temp.Path() / "vcert_ok.rhcert";
+		const fs::path dom_src  = temp.Path() / "vcert_dom.rhn";
+		const fs::path dom_cert = temp.Path() / "vcert_dom.rhcert";
+
+		WriteFile(ok_src, R"rhn(
+module vcert.ok;
+
+pub u32 bounded_sum(u32 a, u32 b)
+requires a <= 10
+requires b <= 20
+ensures result <= 30
+{
+    assert 3 * a + 2 * b <= 70;
+    return a + b;
+}
+)rhn");
+
+		WriteFile(dom_src, R"rhn(
+module vcert.dom;
+
+void quantifier_proof() {
+    assert forall (u32 k in 0..4) k < 4;
+}
+)rhn");
+
+		// 1. `--help` documents `--minimal-tcb` as the primary flag (not `--strict`).
+		{
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunVerifyCertCLI({"--help"}, out, err), 0);
+			EXPECT_NE(out.str().find("--minimal-tcb"), std::string::npos) << out.str();
+			EXPECT_EQ(out.str().find("--strict"), std::string::npos) << out.str();
+		}
+
+		// 2. Emit kernel-only `.rhcert` with `rheniumc --minimal-tcb` and verify via `rhenium-verify-cert`.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--minimal-tcb",
+						"--emit-certificate=" + ok_cert.string(),
+						ok_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(ok_cert));
+		}
+
+		for (const std::vector<std::string>& args: std::vector<std::vector<std::string>>{
+		         {ok_cert.string()},
+		         {"--minimal-tcb", ok_cert.string()},
+		         {"--strict", ok_cert.string()},
+		     })
+		{
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunVerifyCertCLI(args, out, err), 0) << err.str();
+			EXPECT_NE(
+				out.str().find("status: VERIFIED (kernel-only, 0 prover-trusted steps)\n"),
+				std::string::npos
+			) << out.str();
+		}
+
+		// 3. Emit default-mode `.rhcert` containing DomainStep obligations:
+		//    - default `rhenium-verify-cert` exits 0 and prints prover-trusted step count
+		//    - `--minimal-tcb` and legacy `--strict` exit 1 and print REJECTED
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--emit-certificate=" + dom_cert.string(),
+						dom_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(dom_cert));
+		}
+
+		{
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunVerifyCertCLI({dom_cert.string()}, out, err), 0) << err.str();
+			EXPECT_NE(
+				out.str().find("status: VERIFIED (prover-trusted: "),
+				std::string::npos
+			) << out.str();
+			EXPECT_NE(out.str().find(" abstract-interpretation steps)\n"), std::string::npos)
+				<< out.str();
+			EXPECT_EQ(out.str().find("kernel-only"), std::string::npos) << out.str();
+		}
+
+		for (const char* flag: {"--minimal-tcb", "--strict"})
+		{
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(RunVerifyCertCLI({flag, dom_cert.string()}, out, err), 1) << flag;
+			EXPECT_NE(out.str().find("status: REJECTED\n"), std::string::npos)
+				<< flag << ": " << out.str();
+			EXPECT_NE(err.str().find("strict kernel mode rejects"), std::string::npos)
+				<< flag << ": " << err.str();
+		}
+	}
 }  // namespace

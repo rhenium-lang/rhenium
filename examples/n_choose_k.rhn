@@ -1,3 +1,10 @@
+//! Verified binomial coefficient `C(n, k)` using ghost `spec` functions, inductive `lemma`s,
+//! and `forall` loop invariants to prove exactness and overflow freedom with zero runtime
+//! arithmetic or bounds checks.
+//!
+//! Reading order: start at `n_choose_k` near the bottom to see the dynamic-programming loop and
+//! its `forall` invariants, then inspect `choose_bounded` and `pascal_update_lemma` above it.
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 module examples.n_choose_k;
 spec u64 sat_add(u64 a, u64 b, u64 cap)
 requires a <= cap
@@ -218,6 +225,11 @@ ensures result == a || result == b
     }
 }
 
+/// Computes the exact binomial coefficient `C(n, k)` in `O(n * (s + 1))` time
+/// and `O(s + 1)` space, where `s = min(k, n - k)`.
+///
+/// The precondition requires the mathematical value to fit in `u32`, which proves every
+/// intermediate Pascal addition `dp[column] += dp[column - 1]` cannot overflow.
 u32 n_choose_k(u32 n, u32 k)
 requires k <= n
 requires choose_bounded(n, k, u64(u32.max) + 1) <= u64(u32.max)
@@ -249,7 +261,16 @@ ensures u64(result) == choose_bounded(n, k, u64(u32.max) + 1)
 }
 
 i32 main() {
+    // Every identity below is discharged statically from `n_choose_k`'s `ensures` contract.
+    const u32 c00 = n_choose_k(0, 0);
+    const u32 c10_0 = n_choose_k(10, 0);
+    const u32 c10_10 = n_choose_k(10, 10);
     const u32 r = n_choose_k(10, 3);
-    assert r == 120;
-    return r == 120 ? 0 : 1;
+    const u32 sym = n_choose_k(10, 7);
+    assert c00 == 1 && c10_0 == 1 && c10_10 == 1;
+    assert r == 120 && sym == 120;
+    // C(34, 17) = 2,333,606,220 fits in u32 (whereas C(35, 17) = 4,537,567,650 is rejected at compile time).
+    const u32 near_max = n_choose_k(34, 17);
+    assert near_max == 2_333_606_220;
+    return r == 120 && near_max == 2_333_606_220 ? 0 : 1;
 }

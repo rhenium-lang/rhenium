@@ -11,6 +11,16 @@
 
 namespace Rhenium
 {
+	enum class OptLevel
+	{
+		O0,
+		O1,
+		O2,
+		O3,
+		Os,
+		Oz,
+	};
+
 	struct LLVMCodegenOptions
 	{
 		std::string                  module_name = "rhenium.module";
@@ -18,10 +28,18 @@ namespace Rhenium
 		std::string                  target_triple;
 		std::string                  cpu = "generic";
 		std::string                  features;
-		bool                         optimize           = true;
+		bool                         optimize = true;
+		std::optional<OptLevel>      opt_level;
 		bool                         debug_info         = false;
 		bool                         verify_translation = false;
 		TranslationValidationOptions translation_validation;
+
+		OptLevel EffectiveOptLevel() const
+		{
+			if (opt_level.has_value())
+				return *opt_level;
+			return optimize ? OptLevel::O2 : OptLevel::O0;
+		}
 	};
 
 	struct LLVMCodegenResult

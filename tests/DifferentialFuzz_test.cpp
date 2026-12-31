@@ -143,8 +143,8 @@ namespace
 		TempDir temp;
 		Rng     rng(BaseFuzzSeed() ^ 0x1111ULL);
 
-		std::ostringstream tn;
-		tn << "module fuzz.arith;\n\n";
+		std::ostringstream rhn;
+		rhn << "module fuzz.arith;\n\n";
 
 		std::ostringstream checks;
 		checks << "i32 main() {\n";
@@ -159,16 +159,16 @@ namespace
 				const std::int32_t k1 = static_cast<std::int32_t>(rng.RangeI64(-100, 100));
 				const std::int32_t k2 = static_cast<std::int32_t>(rng.RangeI64(1, 31));
 				const std::int32_t k3 = static_cast<std::int32_t>(rng.RangeI64(-50, 50));
-				tn << "i32 fn_s32_" << id << "(i32 a, i32 b)\n"
-				   << "requires a >= -1000 && a <= 1000\n"
-				   << "requires b >= 1 && b <= 500\n"
-				   << "{\n"
-				   << "    const i32 s = a + " << k1 << ";\n"
-				   << "    const i32 d = s - b;\n"
-				   << "    const i32 q = d / " << k2 << ";\n"
-				   << "    const i32 r = d % b;\n"
-				   << "    return q + r + " << k3 << ";\n"
-				   << "}\n\n";
+				rhn << "i32 fn_s32_" << id << "(i32 a, i32 b)\n"
+				    << "requires a >= -1000 && a <= 1000\n"
+				    << "requires b >= 1 && b <= 500\n"
+				    << "{\n"
+				    << "    const i32 s = a + " << k1 << ";\n"
+				    << "    const i32 d = s - b;\n"
+				    << "    const i32 q = d / " << k2 << ";\n"
+				    << "    const i32 r = d % b;\n"
+				    << "    return q + r + " << k3 << ";\n"
+				    << "}\n\n";
 
 				const std::int32_t test_a[4] = {-1000, -1, 0, 1000};
 				const std::int32_t test_b[4] = {1, 7, 13, 500};
@@ -188,17 +188,17 @@ namespace
 				// Signed i64 wrapping arithmetic including MIN / -1 and MIN % -1!
 				const std::int64_t c1 = rng.RangeI64(-1000, 1000);
 				const std::uint32_t sh = static_cast<std::uint32_t>(rng.RangeU64(0, 7));
-				tn << "i64 fn_w64_" << id << "(i64 a, i64 b)\n"
-				   << "requires b != 0\n"
-				   << "{\n"
-				   << "    i64 acc = a;\n"
-				   << "    wrapping {\n"
-				   << "        const i64 q = acc / b;\n"
-				   << "        const i64 r = acc % b;\n"
-				   << "        acc = ((q + r) << " << sh << "u32) - " << c1 << ";\n"
-				   << "    }\n"
-				   << "    return acc;\n"
-				   << "}\n\n";
+				rhn << "i64 fn_w64_" << id << "(i64 a, i64 b)\n"
+				    << "requires b != 0\n"
+				    << "{\n"
+				    << "    i64 acc = a;\n"
+				    << "    wrapping {\n"
+				    << "        const i64 q = acc / b;\n"
+				    << "        const i64 r = acc % b;\n"
+				    << "        acc = ((q + r) << " << sh << "u32) - " << c1 << ";\n"
+				    << "    }\n"
+				    << "    return acc;\n"
+				    << "}\n\n";
 
 				const std::int64_t min64 = std::numeric_limits<std::int64_t>::min();
 				const std::int64_t max64 = std::numeric_limits<std::int64_t>::max();
@@ -228,15 +228,15 @@ namespace
 			{
 				// Narrow signed i8 checked negation, subtraction, and bitwise ops.
 				const std::int8_t k = static_cast<std::int8_t>(rng.RangeI64(-20, 20));
-				tn << "i8 fn_s8_" << id << "(i8 a, i8 b)\n"
-				   << "requires a >= -50 && a <= 50\n"
-				   << "requires b >= -40 && b <= 40\n"
-				   << "{\n"
-				   << "    const i8 neg_a = -a;\n"
-				   << "    const i8 diff = neg_a - b;\n"
-				   << "    return diff >= 0 ? (diff - " << static_cast<int>(k >= 0 ? k : -k)
-				   << ") : (diff + " << static_cast<int>(k >= 0 ? k : -k) << ");\n"
-				   << "}\n\n";
+				rhn << "i8 fn_s8_" << id << "(i8 a, i8 b)\n"
+				    << "requires a >= -50 && a <= 50\n"
+				    << "requires b >= -40 && b <= 40\n"
+				    << "{\n"
+				    << "    const i8 neg_a = -a;\n"
+				    << "    const i8 diff = neg_a - b;\n"
+				    << "    return diff >= 0 ? (diff - " << static_cast<int>(k >= 0 ? k : -k)
+				    << ") : (diff + " << static_cast<int>(k >= 0 ? k : -k) << ");\n"
+				    << "}\n\n";
 				const int          ka       = k >= 0 ? k : -k;
 				const std::pair<int, int> cases[3] = {{-50, 40}, {50, -40}, {0, 0}};
 				for (const auto& [a, b]: cases)
@@ -252,14 +252,14 @@ namespace
 				// Unsigned u32 bitwise/shift/division with exact masks.
 				const std::uint32_t mask = static_cast<std::uint32_t>(rng.RangeU64(1, 255));
 				const std::uint32_t sh   = static_cast<std::uint32_t>(rng.RangeU64(1, 15));
-				tn << "u32 fn_u32_" << id << "(u32 x, u32 y)\n"
-				   << "requires x <= 65535\n"
-				   << "requires y >= 1 && y <= 1000\n"
-				   << "{\n"
-				   << "    const u32 lo = (x & " << mask << ") << " << sh << ";\n"
-				   << "    const u32 hi = (x >> 1) | (y & " << mask << ");\n"
-				   << "    return (lo ^ hi) / y + (lo % y);\n"
-				   << "}\n\n";
+				rhn << "u32 fn_u32_" << id << "(u32 x, u32 y)\n"
+				    << "requires x <= 65535\n"
+				    << "requires y >= 1 && y <= 1000\n"
+				    << "{\n"
+				    << "    const u32 lo = (x & " << mask << ") << " << sh << ";\n"
+				    << "    const u32 hi = (x >> 1) | (y & " << mask << ");\n"
+				    << "    return (lo ^ hi) / y + (lo % y);\n"
+				    << "}\n\n";
 				const std::pair<std::uint32_t, std::uint32_t> cases[3] = {
 					{0, 1},
 					{65535, 17},
@@ -277,8 +277,8 @@ namespace
 		}
 
 		checks << "    return 0;\n}\n";
-		tn << checks.str();
-		CompileAndRunBothO0AndO2(tn.str(), "arith_fuzz", temp.Path());
+		rhn << checks.str();
+		CompileAndRunBothO0AndO2(rhn.str(), "arith_fuzz", temp.Path());
 	}
 
 	// =========================================================================
@@ -290,8 +290,8 @@ namespace
 		TempDir temp;
 		Rng     rng(BaseFuzzSeed() ^ 0x2222ULL);
 
-		std::ostringstream tn;
-		tn << R"rhn(module fuzz.aggregates;
+		std::ostringstream rhn;
+		rhn << R"rhn(module fuzz.aggregates;
 
 struct Window {
     usize lo;
@@ -363,15 +363,15 @@ i32 main() {
 		for (int trial = 0; trial < 20; ++trial)
 		{
 			std::uint8_t arr[16];
-			tn << "    u8[16] b" << trial << " = { ";
+			rhn << "    u8[16] b" << trial << " = { ";
 			for (int i = 0; i < 16; ++i)
 			{
 				arr[i] = static_cast<std::uint8_t>(rng.RangeU64(0, 240));
 				if (i > 0)
-					tn << ", ";
-				tn << static_cast<unsigned>(arr[i]);
+					rhn << ", ";
+				rhn << static_cast<unsigned>(arr[i]);
 			}
-			tn << " };\n";
+			rhn << " };\n";
 
 			const std::size_t lo1   = static_cast<std::size_t>(rng.RangeU64(0, 16));
 			const std::size_t hi1   = static_cast<std::size_t>(rng.RangeU64(lo1, 16));
@@ -386,16 +386,16 @@ i32 main() {
 			for (std::size_t i = lo2; i < hi2; ++i)
 				sum += arr[i];
 
-			tn << "    add_in_subslice(b" << trial << ", " << lo1 << ", " << hi1 << ", "
-			   << static_cast<unsigned>(delta) << ");\n"
-			   << "    Window w" << trial << " = { .lo = " << lo2 << ", .hi = " << hi2 << " };\n"
-			   << "    if (!check_window(b" << trial << ", w" << trial << ", " << (hi2 - lo2)
-			   << ", " << (lo2 == hi2 ? "true" : "false") << ", " << sum << ")) { return "
-			   << (trial + 1) << "; }\n";
+			rhn << "    add_in_subslice(b" << trial << ", " << lo1 << ", " << hi1 << ", "
+			    << static_cast<unsigned>(delta) << ");\n"
+			    << "    Window w" << trial << " = { .lo = " << lo2 << ", .hi = " << hi2 << " };\n"
+			    << "    if (!check_window(b" << trial << ", w" << trial << ", " << (hi2 - lo2)
+			    << ", " << (lo2 == hi2 ? "true" : "false") << ", " << sum << ")) { return "
+			    << (trial + 1) << "; }\n";
 		}
 
-		tn << "    return 0;\n}\n";
-		CompileAndRunBothO0AndO2(tn.str(), "aggregates_fuzz", temp.Path());
+		rhn << "    return 0;\n}\n";
+		CompileAndRunBothO0AndO2(rhn.str(), "aggregates_fuzz", temp.Path());
 	}
 
 	// =========================================================================
@@ -463,8 +463,8 @@ requires finite(x) && x >= 0.0 && x <= 1.0
 }
 )rhn";
 
-		const fs::path tn_file = temp.Path() / "interop.rhn";
-		WriteText(tn_file, lib_src);
+		const fs::path rhn_file = temp.Path() / "interop.rhn";
+		WriteText(rhn_file, lib_src);
 
 		// Build randomized C++20 consumer calling both C and C++ exports.
 		std::ostringstream cxx;
@@ -553,7 +553,7 @@ requires finite(x) && x >= 0.0 && x <= 1.0
 						"--emit-header=" + hdr.string(),
 						"-o",
 						archive.string(),
-						tn_file.string(),
+						rhn_file.string(),
 					},
 					in,
 					out,
@@ -578,8 +578,8 @@ requires finite(x) && x >= 0.0 && x <= 1.0
 		TempDir temp;
 		Rng     rng(BaseFuzzSeed() ^ 0x4444ULL);
 
-		std::ostringstream tn;
-		tn << R"rhn(module fuzz.floats;
+		std::ostringstream rhn;
+		rhn << R"rhn(module fuzz.floats;
 
 i64 round_all_f64(float64 x) {
     if (!finite(x) || x < -1000000.0 || x > 1000000.0) {
@@ -617,16 +617,16 @@ i32 main() {
 			                                 + static_cast<std::int64_t>(std::floor(x)) * 3
 			                                 + static_cast<std::int64_t>(std::ceil(x)) * 5
 			                                 + static_cast<std::int64_t>(std::round(x)) * 7;
-			tn << "    if (round_all_f64(" << std::setprecision(17) << std::showpoint << x
-			   << ") != " << exp << ") { return " << (i + 1) << "; }\n";
+			rhn << "    if (round_all_f64(" << std::setprecision(17) << std::showpoint << x
+			    << ") != " << exp << ") { return " << (i + 1) << "; }\n";
 		}
 
 		// Also test runtime NaN and +/-Inf produced via parameterized 0.0/0.0 and 1.0/0.0.
-		tn << "    const float64 z = 0.0;\n"
-		   << "    const float64 one = 1.0;\n"
-		   << "    if (round_all_f64(z / z) != -9999999) { return 200; }\n"
-		   << "    if (round_all_f64(one / z) != -9999999) { return 201; }\n"
-		   << "    if (round_all_f64(-one / z) != -9999999) { return 202; }\n";
+		rhn << "    const float64 z = 0.0;\n"
+		    << "    const float64 one = 1.0;\n"
+		    << "    if (round_all_f64(z / z) != -9999999) { return 200; }\n"
+		    << "    if (round_all_f64(one / z) != -9999999) { return 201; }\n"
+		    << "    if (round_all_f64(-one / z) != -9999999) { return 202; }\n";
 
 		std::vector<float> f32_samples = {0.0f, -0.0f, 0.5f, -0.5f, 3.7f, -3.7f, 9999.25f, -9999.25f};
 		for (std::size_t i = 0; i < f32_samples.size(); ++i)
@@ -636,12 +636,12 @@ i32 main() {
 			                       + static_cast<std::int32_t>(std::floor(x)) * 3
 			                       + static_cast<std::int32_t>(std::ceil(x)) * 5
 			                       + static_cast<std::int32_t>(std::round(x)) * 7;
-			tn << "    if (round_all_f32(" << std::setprecision(9) << std::showpoint << x
-			   << "float32) != " << exp << ") { return " << (100 + i) << "; }\n";
+			rhn << "    if (round_all_f32(" << std::setprecision(9) << std::showpoint << x
+			    << "float32) != " << exp << ") { return " << (100 + i) << "; }\n";
 		}
 
-		tn << "    return 0;\n}\n";
-		CompileAndRunBothO0AndO2(tn.str(), "float_fuzz", temp.Path());
+		rhn << "    return 0;\n}\n";
+		CompileAndRunBothO0AndO2(rhn.str(), "float_fuzz", temp.Path());
 	}
 
 	// =========================================================================
@@ -752,8 +752,8 @@ i32 main() {
 		TempDir temp;
 		Rng     rng(BaseFuzzSeed() ^ 0x6666ULL);
 
-		std::ostringstream tn;
-		tn << R"rhn(module fuzz.refinements;
+		std::ostringstream rhn;
+		rhn << R"rhn(module fuzz.refinements;
 
 type Percent = u8 where 0..=100;
 type SignedTemp = i16 where -40..=125;
@@ -803,10 +803,10 @@ i32 main() {
 			const std::int32_t ret = t < 0 ? (static_cast<std::int32_t>(t) * p)
 			                               : (static_cast<std::int32_t>(t) * 2 + p);
 			ref_acc += static_cast<std::int32_t>(p) + static_cast<std::int32_t>(t);
-			tn << "    if (scale_and_bump(" << static_cast<unsigned>(p) << ", "
-			   << static_cast<int>(t) << ", acc) != " << ret << ") { return " << (i + 1) << "; }\n";
+			rhn << "    if (scale_and_bump(" << static_cast<unsigned>(p) << ", "
+			    << static_cast<int>(t) << ", acc) != " << ret << ") { return " << (i + 1) << "; }\n";
 		}
-		tn << "    assert acc == " << ref_acc << ";\n";
+		rhn << "    assert acc == " << ref_acc << ";\n";
 
 		for (int i = 0; i < 12; ++i)
 		{
@@ -815,15 +815,15 @@ i32 main() {
 			std::int32_t       tot  = 0;
 			for (std::size_t k = 0; k < n; ++k)
 				tot += static_cast<std::int32_t>((static_cast<std::size_t>(seed) + k) % 256);
-			tn << "    if (fallible_copy_sum(" << n << ", " << static_cast<unsigned>(seed)
-			   << ") != " << tot << ") { return " << (60 + i) << "; }\n";
+			rhn << "    if (fallible_copy_sum(" << n << ", " << static_cast<unsigned>(seed)
+			    << ") != " << tot << ") { return " << (60 + i) << "; }\n";
 		}
-		tn << "    return acc - " << ref_acc << ";\n}\n";
+		rhn << "    return acc - " << ref_acc << ";\n}\n";
 
 		// Verify strict-kernel certification (zero DomainStep, every obligation verified!)
 		const fs::path src_path  = temp.Path() / "refinements_fuzz.rhn";
 		const fs::path cert_path = temp.Path() / "refinements_fuzz.rhcert";
-		WriteText(src_path, tn.str());
+		WriteText(src_path, rhn.str());
 		{
 			std::istringstream in;
 			std::ostringstream out;
@@ -844,6 +844,6 @@ i32 main() {
 			) << err.str();
 		}
 
-		CompileAndRunBothO0AndO2(tn.str(), "refinements_fuzz", temp.Path());
+		CompileAndRunBothO0AndO2(rhn.str(), "refinements_fuzz", temp.Path());
 	}
 }  // namespace

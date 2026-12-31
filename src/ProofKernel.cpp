@@ -12,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <ostream>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -16338,7 +16339,21 @@ namespace Rhenium
 		out << "certificate: " << (certificate.module_name.empty() ? "<unnamed>" : certificate.module_name)
 		    << " (v" << certificate.format_version << ", ir_hash=0x" << std::hex
 		    << certificate.ir_hash << std::dec << ")\n"
-		    << "status: " << (result.ok ? "VERIFIED" : "REJECTED") << "\n"
+		    << "status: ";
+		if (!result.ok)
+		{
+			out << "REJECTED";
+		}
+		else if (result.domain_step_present == 0)
+		{
+			out << "VERIFIED (kernel-only, 0 prover-trusted steps)";
+		}
+		else
+		{
+			out << "VERIFIED (prover-trusted: " << result.domain_step_present
+			    << " abstract-interpretation steps)";
+		}
+		out << "\n"
 		    << "obligations: " << result.total_obligations
 		    << " (elementary=" << result.elementary_verified
 		    << " [interval=" << result.interval_verified
@@ -16356,5 +16371,74 @@ namespace Rhenium
 		            : std::string())
 		    << ")\n";
 		return out.str();
+	}
+
+	int RunVerifyCertCLI(
+		const std::vector<std::string>& arguments,
+		std::ostream&                   standard_output,
+		std::ostream&                   standard_error
+	)
+	{
+		KernelVerifyOptions options;
+		bool                print_summary = true;
+		std::string         cert_path;
+
+		for (const std::string& arg: arguments)
+		{
+			if (arg == "-h" || arg == "--help")
+			{
+				standard_output
+					<< "Usage: rhenium-verify-cert [OPTIONS] CERT.rhcert\n\n"
+					<< "Independently verify a Rhenium binary proof certificate using only\n"
+					<< "the standalone proof-checking kernel (zero prover/SMT/LLVM deps).\n\n"
+					<< "Options:\n"
+					<< "  -h, --help     Show this help\n"
+					<< "  --minimal-tcb  Reject non-elementary domain-step witnesses (minimal TCB)\n"
+					<< "  --quiet        Suppress summary output on success\n";
+				return 0;
+			}
+			if (arg == "--minimal-tcb" || arg == "--strict")
+			{
+				options.strict_kernel = true;
+				continue;
+			}
+			if (arg == "--quiet")
+			{
+				print_summary = false;
+				continue;
+			}
+			if (!arg.empty() && arg[0] == '-')
+			{
+				standard_error << "rhenium-verify-cert: unknown option `" << arg << "`\n";
+				return 2;
+			}
+			if (!cert_path.empty())
+			{
+				standard_error << "rhenium-verify-cert: expected a single certificate path\n";
+				return 2;
+			}
+			cert_path = arg;
+		}
+
+		if (cert_path.empty())
+		{
+			standard_error << "rhenium-verify-cert: missing `.rhcert` path\n";
+			return 2;
+		}
+
+		std::string error;
+		const auto  cert = ReadProofCertificateFile(cert_path, error);
+		if (!cert)
+		{
+			standard_error << "rhenium-verify-cert: " << error << "\n";
+			return 1;
+		}
+
+		const KernelVerifyResult result = VerifyStandaloneCertificate(*cert, options);
+		if (print_summary || !result.ok)
+			standard_output << FormatProofCertificateSummary(*cert, result);
+		for (const Diagnostic& d: result.diagnostics)
+			standard_error << FormatDiagnostic(d, cert_path) << "\n";
+		return result.ok ? 0 : 1;
 	}
 }  // namespace Rhenium

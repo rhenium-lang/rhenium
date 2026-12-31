@@ -19,10 +19,11 @@ namespace Rhenium
 {
 	namespace
 	{
-		constexpr std::uint8_t  kMagic[4]    = {'R', 'H', 'I', '\0'};
-		constexpr std::uint32_t kFormatVer   = 5;
-		constexpr std::size_t   kMaxDepth    = 128;
-		constexpr std::uint32_t kMaxVecItems = 65536;
+		constexpr std::uint8_t  kMagic[4]     = {'R', 'H', 'I', '\0'};
+		constexpr std::uint32_t kFormatVer    = 6;
+		constexpr std::uint32_t kNativeAbiVer = 2;  // v2: `__rhn_` module symbol mangling
+		constexpr std::size_t   kMaxDepth     = 128;
+		constexpr std::uint32_t kMaxVecItems  = 65536;
 
 		class BinaryWriter
 		{
@@ -718,6 +719,7 @@ namespace Rhenium
 			    && decl->function->name == "cfg")
 				has_user_cfg_fn = true;
 		BinaryWriter payload(&alias_to_canonical, &cfg_flags, has_user_cfg_fn);
+		payload.U32(kNativeAbiVer);
 		payload.String(module.name);
 		payload.String(metadata.target_triple);
 		payload.CheckCount(metadata.link_libraries.size(), "link library");
@@ -1004,6 +1006,13 @@ namespace Rhenium
 		}
 
 		BinaryReader reader(data + 52, contract_len);
+		const std::uint32_t native_abi_ver = reader.U32();
+		if (!reader.Ok() || native_abi_ver != kNativeAbiVer)
+		{
+			error_out = "unsupported module interface native ABI version "
+			          + std::to_string(native_abi_ver);
+			return std::nullopt;
+		}
 		LoadedModuleInterface loaded;
 		loaded.interface_hash = hash;
 		loaded.module         = std::make_unique<Module>();

@@ -100,6 +100,8 @@ namespace Rhenium
 		unsigned                  max_threads   = 0;
 		SmtOptions                smt;
 		std::string               cache_path;
+		std::string               function_cache_dir;
+		std::string               target_triple;
 		ProofCache*               shared_cache   = nullptr;
 		FunctionProofCache*       function_cache = nullptr;
 		const std::atomic<bool>*  cancel_flag    = nullptr;

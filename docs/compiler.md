@@ -247,6 +247,10 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--minimal-tcb` (legacy alias `--strict-kernel`): require 100% elementary kernel-verified witnesses (reject
   all fallback `DomainStep`s);
 - `--emit-header` / `--emit-header=PATH`: generate a C/C++ declaration header;
+- `--checked-exports`: emit defensive `<sym>_checked(...)` C-boundary wrappers
+  (and declarations in `--emit-header`) validating nullability, alignment,
+  slice size/address overflow, pairwise overlap, type refinements/enums/bools/invariants,
+  and `requires` clauses before calling each proved `export c` kernel;
 - `--static-library` / `--shared-library`: build a static or shared library;
 - `-I DIR`, `--module-path=DIR`: search directory for `.rhi` interfaces;
 - `-o PATH`: choose the executable or library path;
@@ -259,8 +263,11 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--cfg NAME[=true|false]`, `-D NAME[=true|false]`: define a compile-time
   `cfg("NAME")` boolean flag (default `true` when `=value` is omitted);
 - `--diagnostics=text|json`: select human-readable or JSON diagnostics;
-- `--smt-solver=...`, `--smt-rlimit=N`, `--proof-cache=PATH`: configure Tier-2
-  SMT fallback and persistent VC caching;
+- `--smt-solver=...`, `--smt-rlimit=N`, `--proof-cache=PATH`,
+  `--proof-cache-dir=DIR`: configure Tier-2 SMT fallback, per-VC cache file,
+  and persistent SHA-256 content-addressed per-function proof cache directory
+  (also configurable via `RHENIUM_PROOF_CACHE`; setting `RHENIUM_PROOF_CACHE=`
+  empty disables disk caching);
 - `--no-abort-alloc`: forbid bare infallible `T[n] buf;` runtime arrays;
 - `--max-stack-bytes=N`: enforce static call-graph worst-case stack budget;
 - `--verify-translation` / `--translation-validator=builtin|alive-tv`: run

@@ -59,6 +59,7 @@
 	X(LLVMBuildNot)                                                                                \
 	X(LLVMBuildOr)                                                                                 \
 	X(LLVMBuildPhi)                                                                                \
+	X(LLVMBuildPtrToInt)                                                                           \
 	X(LLVMBuildRet)                                                                                \
 	X(LLVMBuildRetVoid)                                                                            \
 	X(LLVMBuildSDiv)                                                                               \

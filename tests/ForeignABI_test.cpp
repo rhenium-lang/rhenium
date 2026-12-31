@@ -395,4 +395,66 @@ export c++ void mixed_ptrs(const u64* a, const usize* b, const u64* c, isize d) 
 			);
 		}
 	}
+
+	TEST(RheniumForeignABI, EmitsCheckedExportDeclarationsAndAvoidsOutResultCollision)
+	{
+		const std::string src = R"rhn(
+module checked_hdr;
+
+export c u32 div_safe(u32 a, u32 b)
+requires b != 0
+{
+    return a / b;
+}
+
+export c void copy_slice(u8[] dst, const u8[] src)
+requires dst.len == src.len
+{
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    decreases src.len - i {
+        dst[i] = src[i];
+    }
+}
+
+export c u32 collide_name(u32 out_result) {
+    return out_result;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics));
+
+		// Default header omits checked wrappers.
+		const std::string plain_hdr = GenerateForeignHeader(*parsed.module, sem, false);
+		EXPECT_EQ(plain_hdr.find("rhenium_checked_status_t"), std::string::npos);
+		EXPECT_EQ(plain_hdr.find("div_safe_checked"), std::string::npos);
+
+		// Checked header emits status enum and `<sym>_checked` declarations.
+		const std::string checked_hdr = GenerateForeignHeader(*parsed.module, sem, true);
+		EXPECT_NE(checked_hdr.find("RHENIUM_CHECKED_OK = 0"), std::string::npos) << checked_hdr;
+		EXPECT_NE(checked_hdr.find("RHENIUM_CHECKED_ERR_OVERLAP = 2"), std::string::npos)
+			<< checked_hdr;
+		EXPECT_NE(checked_hdr.find("RHENIUM_CHECKED_ERR_MISALIGNED = 6"), std::string::npos)
+			<< checked_hdr;
+		EXPECT_NE(
+			checked_hdr.find(
+				"rhenium_checked_status_t div_safe_checked(uint32_t a, uint32_t b, uint32_t* out_result);"
+			),
+			std::string::npos
+		) << checked_hdr;
+		EXPECT_NE(
+			checked_hdr.find(
+				"rhenium_checked_status_t copy_slice_checked(uint8_t* dst, size_t dst_len, const uint8_t* src, size_t src_len);"
+			),
+			std::string::npos
+		) << checked_hdr;
+		EXPECT_NE(
+			checked_hdr.find(
+				"rhenium_checked_status_t collide_name_checked(uint32_t out_result, uint32_t* out_result_0);"
+			),
+			std::string::npos
+		) << checked_hdr;
+	}
 }  // namespace

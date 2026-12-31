@@ -536,12 +536,20 @@ human diagnostics (`counterexample: input.len = 0, index = 0`) and
 machine-readable `--diagnostics=json` output alongside the structured
 `obligation` identifier and remediation `suggestion`.
 
-VCs are alpha-normalized and hashed with 64-bit FNV-1a (`(canonical_vc_hash,
-solver_version)`). Passing `--proof-cache=PATH` (or setting
-`RHENIUM_PROOF_CACHE=PATH`) persists definitive `Unsat` and verified `Sat`
-verdicts in a checksummed binary cache (`RVC\0` v1) written atomically, so
-unchanged obligations hit in microseconds across rebuilds and editor sessions.
-`Unknown` results are never cached.
+VCs are alpha-normalized and hashed (`(canonical_vc_hash, solver_version)`).
+Passing `--proof-cache=PATH` persists individual SMT VC verdicts in a
+checksummed binary `.rvc` cache file. Passing `--proof-cache-dir=DIR` (or
+setting `RHENIUM_PROOF_CACHE=DIR`; passing a directory path to
+`RHENIUM_PROOF_CACHE` selects directory mode, while setting
+`RHENIUM_PROOF_CACHE=` empty disables disk caching) enables the persistent
+content-addressed per-function proof cache (`.rhfn` files keyed by the full
+SHA-256 of canonical per-function `VerificationIR`, transitive callee
+contracts, compiler version, proof options, `--minimal-tcb`, and target
+triple). Only elementary proofs (`domain_step=0`) are persisted to `.rhfn`;
+every cache hit is replayed live through `VerifyProofCertificate` against the
+current module and preserves full `--emit-certificate` output (failing closed
+and re-proving from scratch on any mismatch or tampering). `Unknown` results
+are never cached.
 
 ## Isolated proof-certificate checking kernel
 
@@ -573,6 +581,10 @@ remaining `DomainStep`. Passing `--emit-certificate[=PATH]` writes a
 SHA-256-authenticated binary `.rhcert` v5 file (`"RCRT"` v5 + 32-byte SHA-256
 `ir_hash` + 32-byte SHA-256 trailer) that can be audited offline by the
 standalone `rhenium-verify-cert [--minimal-tcb] FILE.rhcert` binary.
+`rhenium-verify-cert` prints `VERIFIED (kernel-only, 0 prover-trusted steps)`
+when `domain_step=0` and `VERIFIED-PARTIAL (prover-trusted: N
+abstract-interpretation steps)` whenever any non-elementary `DomainStep`
+remains (unless `--minimal-tcb` rejects it with exit code 1).
 
 **TCB boundary note:** `:rhenium_proof_kernel` independently verifies IR hash
 integrity, reachable obligation coverage, and the mathematical validity of

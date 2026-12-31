@@ -90,6 +90,39 @@ condition. These are compile-time facts for Rhenium callers and do not become
 hidden checks in an exported function. The generated header records that rule,
 but C and C++ type systems cannot prove it.
 
+## Defensive C-boundary wrappers (`--checked-exports`)
+
+Pass `--checked-exports` to `rheniumc` to generate a defensive C-callable
+wrapper `<sym>_checked(...)` alongside each `export c` symbol (and matching
+declarations plus `rhenium_checked_status_t` in `--emit-header`). Each wrapper
+takes the same parameters as `<sym>` (plus a trailing `out_result` pointer for
+non-`void` returns), omits LLVM `noalias`/`nonnull`/`readonly` parameter
+attributes on the wrapper itself, and validates boundary contracts **before**
+invoking the zero-check proved kernel `<sym>`:
+
+- `RHENIUM_CHECKED_OK = 0`: all checks passed and the kernel returned normally.
+- `RHENIUM_CHECKED_ERR_NULL_POINTER = 1`: null `out`, `out_result`, or
+  non-empty slice pointer.
+- `RHENIUM_CHECKED_ERR_OVERLAP = 2`: pairwise byte-interval overlap involving a
+  mutable slice, `out`, `out_result`, or `noalias` slice.
+- `RHENIUM_CHECKED_ERR_PRECONDITION = 3`: a `requires` clause evaluated to
+  `false` or overflowed.
+- `RHENIUM_CHECKED_ERR_REFINEMENT = 4`: a type refinement, enum case,
+  memory-resident `bool` byte (`> 1`), struct invariant, or `out` entry
+  invariant failed.
+- `RHENIUM_CHECKED_ERR_SIZE_OVERFLOW = 5`: slice byte size overflowed `size_t`
+  / `INT64_MAX` or `ptr + byte_len` wrapped the address space.
+- `RHENIUM_CHECKED_ERR_MISALIGNED = 6`: a non-null pointer (`out`,
+  `out_result`, non-empty slice, or typed raw pointer) did not meet target ABI
+  alignment.
+
+Constructs that cannot be soundly validated at the C boundary (such as
+quantified `forall` preconditions, `noalias` raw pointers without lengths,
+refined raw-pointer pointees, arbitrary calls in `requires`, or runtime
+branches on `secret` data) fail closed at compile time. Callers must still
+ensure referenced buffers are mapped for their stated lengths and are not
+mutated concurrently by another thread during the call.
+
 ## Building libraries
 
 Using [`examples/foreign_exports.rhn`](../examples/foreign_exports.rhn):

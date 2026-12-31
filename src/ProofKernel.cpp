@@ -2530,7 +2530,7 @@ namespace Rhenium
 				return m_unreachable_insts.count(inst_idx) != 0;
 			}
 
-			OptInterval EvalValIv(ValueId v, const IrState& st) const
+			OptInterval EvalValIv(ValueId v, const IrState& st, unsigned depth = 0) const
 			{
 				if (!v.IsValid() || v.value >= m_fn.values.size())
 					return OptInterval::Unknown();
@@ -2556,7 +2556,7 @@ namespace Rhenium
 					out = KernelDeclaredInterval(m_module, val.type);
 				// Sound 1-step linear-fact bound tightening for linear expressions (e.g.
 				// `i + j` when `i + j - w <= -1` is in `st.linear_facts`).
-				if (out.known && !st.linear_facts.empty() && val.definition.IsValid()
+				if (depth == 0 && out.known && !st.linear_facts.empty() && val.definition.IsValid()
 				    && val.definition.value < m_fn.instructions.size())
 				{
 					const VerificationOperation op =
@@ -2565,6 +2565,10 @@ namespace Rhenium
 					    || op == VerificationOperation::CheckedSubtract
 					    || op == VerificationOperation::CheckedMultiply
 					    || op == VerificationOperation::CheckedNegate
+					    || op == VerificationOperation::WrappingAdd
+					    || op == VerificationOperation::WrappingSubtract
+					    || op == VerificationOperation::WrappingMultiply
+					    || op == VerificationOperation::WrappingNegate
 					    || op == VerificationOperation::Convert
 					    || op == VerificationOperation::Load)
 					{
@@ -3877,6 +3881,240 @@ namespace Rhenium
 							default: break;
 						}
 					}
+					// Sound pure-expression structural congruence reflexivity (`X == X`, `X <= X`,
+					// `X >= X`) for nonlinear callee requires clauses (e.g. `usize(height) * stride
+					// <= pixels.len` when caller passes `pixels[0..raw_size]` with
+					// `raw_size = usize(height) * stride`). Every operand is verified linearly
+					// equal in `caller_st`, so mutations invalidate stale aliases automatically.
+					if (def.operation == VerificationOperation::Equal
+					    || def.operation == VerificationOperation::LessEqual
+					    || def.operation == VerificationOperation::GreaterEqual)
+					{
+						auto linear_forms_equal = [&](const LinearForm& a,
+						                              const LinearForm& b) -> bool
+						{
+							if (!a.valid || !b.valid)
+								return false;
+							KernelLinearConstraint c1;
+							KernelLinearConstraint c2;
+							return MakeDiffLe(a, b, 0, c1) && MakeDiffLe(b, a, 0, c2)
+							    && IsLinearConEntailedByIr(c1, caller_st)
+							    && IsLinearConEntailedByIr(c2, caller_st);
+						};
+						auto resolve_caller_len_val = [&](ValueId seq) -> ValueId
+						{
+							if (!seq.IsValid() || seq.value >= m_fn.values.size())
+								return ValueId::Invalid();
+							const InstructionId sd = m_fn.values[seq.value].definition;
+							if (!sd.IsValid() || sd.value >= m_fn.instructions.size())
+								return ValueId::Invalid();
+							const VerificationInstruction& si = m_fn.instructions[sd.value];
+							if (si.operation == VerificationOperation::SubSlice
+							    && si.operand_count >= 3
+							    && si.first_operand + 2 < m_fn.operands.size())
+							{
+								const ValueId start_v = m_fn.operands[si.first_operand + 1];
+								const ValueId end_v   = m_fn.operands[si.first_operand + 2];
+								const OptInterval siv = EvalValIv(start_v, caller_st);
+								if (siv.known && siv.lo == 0 && siv.hi == 0)
+									return end_v;
+							}
+							return ValueId::Invalid();
+						};
+						auto unwrap_caller_val = [&](const auto& self, ValueId v,
+						                             unsigned d) -> ValueId
+						{
+							if (d > 8 || !v.IsValid() || v.value >= m_fn.values.size())
+								return v;
+							const InstructionId vd = m_fn.values[v.value].definition;
+							if (!vd.IsValid() || vd.value >= m_fn.instructions.size())
+								return v;
+							const VerificationInstruction& vi = m_fn.instructions[vd.value];
+							const bool is_nonbool_convert =
+								vi.operation == VerificationOperation::Convert && !vi.in_wrapping
+								&& vi.type.IsValid() && vi.type.value < m_module.types.size()
+								&& m_module.types[vi.type.value].kind != VerificationTypeKind::Bool
+								&& vi.operand_count >= 1 && vi.first_operand < m_fn.operands.size()
+								&& m_fn.operands[vi.first_operand].IsValid()
+								&& m_fn.operands[vi.first_operand].value < m_fn.values.size()
+								&& m_fn.values[m_fn.operands[vi.first_operand].value].type.IsValid()
+								&& m_fn.values[m_fn.operands[vi.first_operand].value].type.value
+								       < m_module.types.size()
+								&& m_module
+								       .types[m_fn.values[m_fn.operands[vi.first_operand].value]
+								                  .type.value]
+								       .kind
+								       != VerificationTypeKind::Bool;
+							if (is_nonbool_convert
+							    || vi.operation == VerificationOperation::Declassify)
+							{
+								if (vi.operand_count >= 1
+								    && vi.first_operand < m_fn.operands.size())
+									return self(self, m_fn.operands[vi.first_operand], d + 1);
+							}
+							if ((vi.operation == VerificationOperation::Load
+							     || vi.operation == VerificationOperation::Parameter)
+							    && vi.place.IsValid())
+							{
+								const auto ait = caller_st.val_place_alias.find(v.value);
+								if (ait != caller_st.val_place_alias.end())
+								{
+									const std::uint32_t cp =
+										CanonicalPlace(ait->second, caller_st);
+									for (const auto& [cand_v, cand_p]: caller_st.val_place_alias)
+									{
+										if (CanonicalPlace(cand_p, caller_st) != cp
+										    || cand_v >= m_fn.values.size())
+											continue;
+										const InstructionId cd = m_fn.values[cand_v].definition;
+										if (!cd.IsValid() || cd.value >= m_fn.instructions.size())
+											continue;
+										const auto cop_kind = m_fn.instructions[cd.value].operation;
+										if (cop_kind == VerificationOperation::CheckedMultiply
+										    || cop_kind == VerificationOperation::Divide
+										    || cop_kind == VerificationOperation::Remainder
+										    || cop_kind == VerificationOperation::BitAnd
+										    || cop_kind == VerificationOperation::BitOr
+										    || cop_kind == VerificationOperation::BitXor)
+											return ValueId::FromIndex(cand_v);
+									}
+								}
+							}
+							return v;
+						};
+						auto callee_to_caller_expr = [&](ValueId cv, ValueId& out_cv,
+						                                 bool& is_caller_val) -> bool
+						{
+							out_cv        = cv;
+							is_caller_val = false;
+							if (!cv.IsValid() || cv.value >= callee.values.size())
+								return false;
+							const InstructionId cd = callee.values[cv.value].definition;
+							if (!cd.IsValid() || cd.value >= callee.instructions.size())
+								return false;
+							const VerificationInstruction& ci = callee.instructions[cd.value];
+							if (ci.operation == VerificationOperation::Length
+							    && ci.operand_count >= 1
+							    && ci.first_operand < callee.operands.size())
+							{
+								const ValueId cseq = callee.operands[ci.first_operand];
+								if (cseq.IsValid() && cseq.value < callee.values.size())
+								{
+									const InstructionId sd = callee.values[cseq.value].definition;
+									if (sd.IsValid() && sd.value < callee.instructions.size())
+									{
+										const VerificationInstruction& si =
+											callee.instructions[sd.value];
+										if ((si.operation == VerificationOperation::Load
+										     || si.operation == VerificationOperation::Parameter)
+										    && si.place.IsValid())
+										{
+											if (auto pit = param_map.find(si.place.value);
+											    pit != param_map.end())
+											{
+												const ValueId len_v =
+													resolve_caller_len_val(pit->second);
+												if (len_v.IsValid())
+												{
+													out_cv        = len_v;
+													is_caller_val = true;
+													return true;
+												}
+											}
+										}
+									}
+								}
+							}
+							return true;
+						};
+						auto callee_matches_caller = [&](const auto& self, ValueId cv,
+						                                 ValueId caller_v, unsigned d) -> bool
+						{
+							if (d > 8 || !cv.IsValid() || !caller_v.IsValid()
+							    || cv.value >= callee.values.size()
+							    || caller_v.value >= m_fn.values.size())
+								return false;
+							const LinearForm clf = ExtractCalleeLinearForm(
+								callee, cv, param_map, caller_st, false);
+							const LinearForm vlf = ExtractLinearFormConst(caller_v, caller_st);
+							if (clf.valid && vlf.valid && linear_forms_equal(clf, vlf))
+								return true;
+							const InstructionId cd = callee.values[cv.value].definition;
+							if (!cd.IsValid() || cd.value >= callee.instructions.size())
+								return false;
+							const VerificationInstruction& ci = callee.instructions[cd.value];
+							const bool is_callee_nonbool_convert =
+								ci.operation == VerificationOperation::Convert && !ci.in_wrapping
+								&& ci.type.IsValid() && ci.type.value < m_module.types.size()
+								&& m_module.types[ci.type.value].kind != VerificationTypeKind::Bool
+								&& ci.operand_count >= 1
+								&& ci.first_operand < callee.operands.size()
+								&& callee.operands[ci.first_operand].IsValid()
+								&& callee.operands[ci.first_operand].value < callee.values.size()
+								&& callee.values[callee.operands[ci.first_operand].value]
+								       .type.IsValid()
+								&& callee.values[callee.operands[ci.first_operand].value].type.value
+								       < m_module.types.size()
+								&& m_module
+								       .types[callee.values[callee.operands[ci.first_operand].value]
+								                  .type.value]
+								       .kind
+								       != VerificationTypeKind::Bool;
+							if (is_callee_nonbool_convert
+							    || ci.operation == VerificationOperation::Declassify)
+							{
+								if (ci.operand_count >= 1
+								    && ci.first_operand < callee.operands.size())
+									return self(
+										self, callee.operands[ci.first_operand], caller_v, d + 1);
+							}
+							const ValueId u_caller =
+								unwrap_caller_val(unwrap_caller_val, caller_v, 0);
+							if (!u_caller.IsValid() || u_caller.value >= m_fn.values.size())
+								return false;
+							const InstructionId ud = m_fn.values[u_caller.value].definition;
+							if (!ud.IsValid() || ud.value >= m_fn.instructions.size())
+								return false;
+							const VerificationInstruction& ui = m_fn.instructions[ud.value];
+							if (ci.operation == ui.operation && ci.operand_count == 2
+							    && ui.operand_count == 2
+							    && ci.first_operand + 1 < callee.operands.size()
+							    && ui.first_operand + 1 < m_fn.operands.size()
+							    && (ci.operation == VerificationOperation::CheckedMultiply
+							        || ci.operation == VerificationOperation::Divide
+							        || ci.operation == VerificationOperation::Remainder
+							        || ci.operation == VerificationOperation::BitAnd
+							        || ci.operation == VerificationOperation::BitOr
+							        || ci.operation == VerificationOperation::BitXor))
+							{
+								const ValueId ca0 = callee.operands[ci.first_operand];
+								const ValueId ca1 = callee.operands[ci.first_operand + 1];
+								const ValueId ua0 = m_fn.operands[ui.first_operand];
+								const ValueId ua1 = m_fn.operands[ui.first_operand + 1];
+								if (self(self, ca0, ua0, d + 1) && self(self, ca1, ua1, d + 1))
+									return true;
+								const bool comm =
+									(ci.operation == VerificationOperation::CheckedMultiply
+									 || ci.operation == VerificationOperation::BitAnd
+									 || ci.operation == VerificationOperation::BitOr
+									 || ci.operation == VerificationOperation::BitXor);
+								if (comm && self(self, ca0, ua1, d + 1)
+								    && self(self, ca1, ua0, d + 1))
+									return true;
+							}
+							return false;
+						};
+						ValueId lhs_v = ValueId::Invalid();
+						ValueId rhs_v = ValueId::Invalid();
+						bool    lhs_c = false;
+						bool    rhs_c = false;
+						callee_to_caller_expr(cop(0), lhs_v, lhs_c);
+						callee_to_caller_expr(cop(1), rhs_v, rhs_c);
+						if (!lhs_c && rhs_c && callee_matches_caller(callee_matches_caller, lhs_v, rhs_v, 0))
+							return true;
+						if (lhs_c && !rhs_c && callee_matches_caller(callee_matches_caller, rhs_v, lhs_v, 0))
+							return true;
+					}
 				}
 				return std::nullopt;
 			}
@@ -4515,6 +4753,77 @@ namespace Rhenium
 				return false;
 			}
 
+			// Sound non-wrapping check: when a wrapping integer operation's operand intervals
+			// provably keep the mathematical result within its declared type domain, the
+			// operation cannot wrap and is mathematically identical to exact arithmetic.
+			bool WrappingInstIsExact(
+				const VerificationInstruction& def,
+				const IrState&                 st,
+				unsigned                       depth = 0
+			) const
+			{
+				if (depth > 8)
+					return false;
+				const OptInterval decl = KernelDeclaredInterval(m_module, def.type);
+				if (!decl.known)
+					return false;
+				auto dop = [&](std::uint32_t i) -> ValueId
+				{
+					return (i < def.operand_count && def.first_operand + i < m_fn.operands.size())
+					         ? m_fn.operands[def.first_operand + i]
+					         : ValueId::Invalid();
+				};
+				if (def.operation == VerificationOperation::Convert)
+				{
+					if (def.type.IsValid() && def.type.value < m_module.types.size()
+					    && m_module.types[def.type.value].kind == VerificationTypeKind::Bool)
+						return false;
+					const OptInterval a = EvalValIv(dop(0), st, depth + 1);
+					return a.known && a.lo >= decl.lo && a.hi <= decl.hi;
+				}
+				if (def.operation == VerificationOperation::WrappingNegate)
+				{
+					const OptInterval a = EvalValIv(dop(0), st, depth + 1);
+					KernelInt128      lo = 0, hi = 0;
+					return a.known && CheckedNeg128(a.hi, lo) && CheckedNeg128(a.lo, hi)
+					    && lo >= decl.lo && hi <= decl.hi;
+				}
+				if (def.operation == VerificationOperation::WrappingAdd)
+				{
+					const OptInterval a = EvalValIv(dop(0), st, depth + 1);
+					const OptInterval b = EvalValIv(dop(1), st, depth + 1);
+					KernelInt128      lo = 0, hi = 0;
+					return a.known && b.known && CheckedAdd128(a.lo, b.lo, lo)
+					    && CheckedAdd128(a.hi, b.hi, hi) && lo >= decl.lo && hi <= decl.hi;
+				}
+				if (def.operation == VerificationOperation::WrappingSubtract)
+				{
+					const OptInterval a = EvalValIv(dop(0), st, depth + 1);
+					const OptInterval b = EvalValIv(dop(1), st, depth + 1);
+					KernelInt128      lo = 0, hi = 0;
+					return a.known && b.known && CheckedSub128(a.lo, b.hi, lo)
+					    && CheckedSub128(a.hi, b.lo, hi) && lo >= decl.lo && hi <= decl.hi;
+				}
+				if (def.operation == VerificationOperation::WrappingMultiply)
+				{
+					const OptInterval a = EvalValIv(dop(0), st, depth + 1);
+					const OptInterval b = EvalValIv(dop(1), st, depth + 1);
+					if (!a.known || !b.known)
+						return false;
+					const KernelInt128 av[2] = {a.lo, a.hi};
+					const KernelInt128 bv[2] = {b.lo, b.hi};
+					for (int i = 0; i < 2; ++i)
+						for (int j = 0; j < 2; ++j)
+						{
+							KernelInt128 p = 0;
+							if (!CheckedMul128(av[i], bv[j], p) || p < decl.lo || p > decl.hi)
+								return false;
+						}
+					return true;
+				}
+				return false;
+			}
+
 			bool MapValueToSmtLinearForm(
 				ValueId                                                 v,
 				const IrState&                                          st,
@@ -4585,9 +4894,9 @@ namespace Rhenium
 						return MapValueToSmtLinearForm(
 							dop(0), st, atom_to_smt_var, out, false, depth + 1);
 					case VerificationOperation::Convert:
-						if (!def.in_wrapping && def.type.IsValid()
-						    && def.type.value < m_module.types.size()
-						    && m_module.types[def.type.value].kind != VerificationTypeKind::Bool)
+						if (def.type.IsValid() && def.type.value < m_module.types.size()
+						    && m_module.types[def.type.value].kind != VerificationTypeKind::Bool
+						    && (!def.in_wrapping || WrappingInstIsExact(def, st)))
 							return MapValueToSmtLinearForm(
 								dop(0), st, atom_to_smt_var, out, false, depth + 1);
 						return false;
@@ -4640,7 +4949,11 @@ namespace Rhenium
 							return false;
 						}
 					case VerificationOperation::CheckedNegate:
+					case VerificationOperation::WrappingNegate:
 						{
+							if (def.operation == VerificationOperation::WrappingNegate
+							    && !WrappingInstIsExact(def, st))
+								return false;
 							LinearForm a;
 							if (!MapValueToSmtLinearForm(
 									dop(0), st, atom_to_smt_var, a, false, depth + 1))
@@ -4661,7 +4974,14 @@ namespace Rhenium
 						}
 					case VerificationOperation::CheckedAdd:
 					case VerificationOperation::CheckedSubtract:
+					case VerificationOperation::WrappingAdd:
+					case VerificationOperation::WrappingSubtract:
 						{
+							const bool is_wrap =
+								def.operation == VerificationOperation::WrappingAdd
+								|| def.operation == VerificationOperation::WrappingSubtract;
+							if (is_wrap && !WrappingInstIsExact(def, st))
+								return false;
 							LinearForm a;
 							LinearForm b;
 							if (!MapValueToSmtLinearForm(
@@ -4670,7 +4990,8 @@ namespace Rhenium
 									dop(1), st, atom_to_smt_var, b, false, depth + 1))
 								return false;
 							const bool is_sub =
-								def.operation == VerificationOperation::CheckedSubtract;
+								def.operation == VerificationOperation::CheckedSubtract
+								|| def.operation == VerificationOperation::WrappingSubtract;
 							KernelInt128 csum = 0;
 							if (is_sub ? !CheckedSub128(a.constant, b.constant, csum)
 							           : !CheckedAdd128(a.constant, b.constant, csum))
@@ -4687,7 +5008,11 @@ namespace Rhenium
 							return true;
 						}
 					case VerificationOperation::CheckedMultiply:
+					case VerificationOperation::WrappingMultiply:
 						{
+							if (def.operation == VerificationOperation::WrappingMultiply
+							    && !WrappingInstIsExact(def, st))
+								return false;
 							LinearForm a;
 							LinearForm b;
 							if (!MapValueToSmtLinearForm(
@@ -6501,6 +6826,87 @@ namespace Rhenium
 								break;
 							}
 						}
+					}
+				}
+
+				// Ground solver-internal integer-division aux variables (`OP_DIV(E, d)` ->
+				// `d * v_q - E <= 0` and `E - d * v_q <= d - 1` for `d > 0` and `E >= 0`) to the
+				// matching VerificationIR `Divide(a, d)` ValueId. Because `d > 0`, the two integer
+				// inequalities uniquely determine `v_q == floor(E / d) == a / d` over Z!
+				{
+					std::vector<KernelLinearConstraint> norm_div_base;
+					norm_div_base.reserve(w.farkas.base_constraints.size());
+					for (const auto& raw_c: w.farkas.base_constraints)
+						norm_div_base.push_back(NormalizeLinearConstraint(raw_c));
+
+					for (int round = 0; round < 3; ++round)
+					{
+						bool progressed = false;
+						for (const VerificationInstruction& di: m_fn.instructions)
+						{
+							if (di.operation != VerificationOperation::Divide || !di.result.IsValid()
+							    || di.operand_count != 2
+							    || di.first_operand + 1 >= m_fn.operands.size())
+								continue;
+							const std::uint32_t dv_aid =
+								InternAtom(AtomKey{KernelIrVarKind::Value, di.result.value});
+							if (atom_to_smt_var.count(dv_aid) != 0)
+								continue;
+							const ValueId     num_v = m_fn.operands[di.first_operand];
+							const ValueId     den_v = m_fn.operands[di.first_operand + 1];
+							const OptInterval niv   = EvalValIv(num_v, st);
+							const OptInterval div   = EvalValIv(den_v, st);
+							if (!niv.known || niv.lo < 0 || !div.known || div.lo != div.hi
+							    || div.lo <= 0)
+								continue;
+							const KernelInt128 k = div.lo;
+							LinearForm         num_lf;
+							if (!MapValueToSmtLinearForm(num_v, st, atom_to_smt_var, num_lf, false))
+								continue;
+
+							// Find candidate unbound solver variable `vq` occurring with coeff `k`
+							// or `-k` in `norm_div_base`.
+							std::unordered_set<std::uint32_t> cand_vq;
+							for (const auto& bc: norm_div_base)
+								for (const auto& [sv, coeff]: bc.terms)
+									if ((coeff == k || coeff == -k) && var_bind.count(sv) == 0
+									    && grounded_aux.count(sv) == 0)
+										cand_vq.insert(sv);
+							for (std::uint32_t vq: cand_vq)
+							{
+								LinearForm kq_lf;
+								kq_lf.valid = true;
+								kq_lf.terms = {{vq, k}};
+								KernelLinearConstraint want_lo;
+								KernelLinearConstraint want_hi;
+								if (!MakeDiffLe(kq_lf, num_lf, 0, want_lo)
+								    || !MakeDiffLe(num_lf, kq_lf, k - 1, want_hi))
+									continue;
+								bool has_lo = false;
+								bool has_hi = false;
+								for (const auto& bc: norm_div_base)
+								{
+									if (!has_lo && LinearConstraintEqual(bc, want_lo))
+										has_lo = true;
+									if (!has_hi && LinearConstraintEqual(bc, want_hi))
+										has_hi = true;
+									if (has_lo && has_hi)
+										break;
+								}
+								if (has_lo && has_hi)
+								{
+									atom_to_smt_var[dv_aid] = vq;
+									grounded_aux.insert(vq);
+									var_bind[vq] = KernelIrVarBinding{
+										vq, KernelIrVarKind::Value, di.result.value};
+									smt_var_iv[vq] = EvalValIv(di.result, st);
+									progressed     = true;
+									break;
+								}
+							}
+						}
+						if (!progressed)
+							break;
 					}
 				}
 
@@ -12051,9 +12457,9 @@ namespace Rhenium
 						case VerificationOperation::Declassify:
 							return ExtractLinearForm(op(0), st, allow_intern, depth + 1);
 						case VerificationOperation::Convert:
-							if (!def.in_wrapping && def.type.IsValid()
-							    && def.type.value < m_module.types.size()
-							    && m_module.types[def.type.value].kind != VerificationTypeKind::Bool)
+							if (def.type.IsValid() && def.type.value < m_module.types.size()
+							    && m_module.types[def.type.value].kind != VerificationTypeKind::Bool
+							    && (!def.in_wrapping || WrappingInstIsExact(def, st)))
 								return ExtractLinearForm(op(0), st, allow_intern, depth + 1);
 							break;
 						case VerificationOperation::Load:
@@ -12135,7 +12541,11 @@ namespace Rhenium
 								break;
 							}
 						case VerificationOperation::CheckedNegate:
+						case VerificationOperation::WrappingNegate:
 							{
+								if (def.operation == VerificationOperation::WrappingNegate
+								    && !WrappingInstIsExact(def, st))
+									break;
 								LinearForm a = ExtractLinearForm(op(0), st, allow_intern, depth + 1);
 								if (a.valid)
 								{
@@ -12156,13 +12566,21 @@ namespace Rhenium
 							}
 						case VerificationOperation::CheckedAdd:
 						case VerificationOperation::CheckedSubtract:
+						case VerificationOperation::WrappingAdd:
+						case VerificationOperation::WrappingSubtract:
 							{
+								const bool is_wrap =
+									def.operation == VerificationOperation::WrappingAdd
+									|| def.operation == VerificationOperation::WrappingSubtract;
+								if (is_wrap && !WrappingInstIsExact(def, st))
+									break;
 								LinearForm a = ExtractLinearForm(op(0), st, allow_intern, depth + 1);
 								LinearForm b = ExtractLinearForm(op(1), st, allow_intern, depth + 1);
 								if (a.valid && b.valid)
 								{
 									const bool is_sub =
-										def.operation == VerificationOperation::CheckedSubtract;
+										def.operation == VerificationOperation::CheckedSubtract
+										|| def.operation == VerificationOperation::WrappingSubtract;
 									KernelInt128 csum = 0;
 									if (is_sub ? !CheckedSub128(a.constant, b.constant, csum)
 									           : !CheckedAdd128(a.constant, b.constant, csum))
@@ -12180,7 +12598,11 @@ namespace Rhenium
 								break;
 							}
 						case VerificationOperation::CheckedMultiply:
+						case VerificationOperation::WrappingMultiply:
 							{
+								if (def.operation == VerificationOperation::WrappingMultiply
+								    && !WrappingInstIsExact(def, st))
+									break;
 								LinearForm a = ExtractLinearForm(op(0), st, allow_intern, depth + 1);
 								LinearForm b = ExtractLinearForm(op(1), st, allow_intern, depth + 1);
 								if (a.valid && b.valid)
@@ -12730,6 +13152,27 @@ namespace Rhenium
 				join_u32_map(a.place_len_alias, b.place_len_alias, out.place_len_alias);
 				join_u32_map(a.val_saved_place, b.val_saved_place, out.val_saved_place);
 
+				{
+					std::unordered_set<std::uint32_t> arr_keys;
+					for (const auto& [p, _]: a.array_ver)
+						arr_keys.insert(p);
+					for (const auto& [p, _]: b.array_ver)
+						arr_keys.insert(p);
+					for (std::uint32_t p: arr_keys)
+					{
+						const auto          ia = a.array_ver.find(p);
+						const auto          ib = b.array_ver.find(p);
+						const std::uint64_t va = ia != a.array_ver.end() ? ia->second : 0ULL;
+						const std::uint64_t vb = ib != b.array_ver.end() ? ib->second : 0ULL;
+						if (va == vb)
+							out.array_ver[p] = va;
+						else
+							out.array_ver[p] = 0x4000000000000000ULL
+							                 | (static_cast<std::uint64_t>(merge_tag) << 30)
+							                 | static_cast<std::uint64_t>(p);
+					}
+				}
+
 				if (drop_relational)
 				{
 					// Even under aggressive widening (`drop_relational`), exact-equal
@@ -12796,7 +13239,12 @@ namespace Rhenium
 							found = true;
 						}
 					if (found)
+					{
+						if (out_rhs > target.rhs && !widen && target.terms.size() <= 2
+						    && IsLinearConEntailedByIr(target, other))
+							out_rhs = target.rhs;
 						return true;
+					}
 					KernelLinearConstraint can;
 					if (canon_constraint_in(target, other, can) && !can.terms.empty())
 					{
@@ -12911,6 +13359,67 @@ namespace Rhenium
 					};
 					join_aliased_facts(a, b);
 					join_aliased_facts(b, a);
+					// Preserve `Place(p) <= Place(q)` when a branch assigns distinct exact
+					// constants to `p` correlated with a branch-split interval on `q`
+					// (e.g. `m = 2; if (max_len >= 10) m = 10;` => `m <= max_len`) and joining
+					// their intervals independently would lose the ordering!
+					{
+						std::size_t                added_iv_rel = 0;
+						std::vector<std::uint32_t> diff_places;
+						for (const auto& [pid, aiv]: a.place_iv)
+						{
+							if (!aiv.known || aiv.lo != aiv.hi)
+								continue;
+							auto bit = b.place_iv.find(pid);
+							if (bit == b.place_iv.end() || !bit->second.known
+							    || bit->second.lo != bit->second.hi)
+								continue;
+							if (aiv.lo != bit->second.lo)
+								diff_places.push_back(pid);
+						}
+						for (std::uint32_t p: diff_places)
+						{
+							if (added_iv_rel >= 8)
+								break;
+							const OptInterval ap = EvalPlaceIv(PlaceId::FromIndex(p), a);
+							const OptInterval bp = EvalPlaceIv(PlaceId::FromIndex(p), b);
+							const OptInterval op = EvalPlaceIv(PlaceId::FromIndex(p), out);
+							if (!ap.known || !bp.known || !op.known)
+								continue;
+							for (const auto& [q, oq]: out.place_iv)
+							{
+								if (added_iv_rel >= 8)
+									break;
+								if (q == p || !oq.known)
+									continue;
+								const OptInterval aq = EvalPlaceIv(PlaceId::FromIndex(q), a);
+								const OptInterval bq = EvalPlaceIv(PlaceId::FromIndex(q), b);
+								if (!aq.known || !bq.known
+								    || (aq.lo == bq.lo && aq.hi == bq.hi))
+									continue;
+								if (ap.hi <= aq.lo && bp.hi <= bq.lo && op.hi > oq.lo)
+								{
+									const std::uint32_t pa =
+										InternAtom(AtomKey{KernelIrVarKind::Place, p});
+									const std::uint32_t qa =
+										InternAtom(AtomKey{KernelIrVarKind::Place, q});
+									AddLinearFact(
+										out, KernelLinearConstraint{{{pa, 1}, {qa, -1}}, 0});
+									++added_iv_rel;
+								}
+								else if (aq.hi <= ap.lo && bq.hi <= bp.lo && oq.hi > op.lo)
+								{
+									const std::uint32_t pa =
+										InternAtom(AtomKey{KernelIrVarKind::Place, p});
+									const std::uint32_t qa =
+										InternAtom(AtomKey{KernelIrVarKind::Place, q});
+									AddLinearFact(
+										out, KernelLinearConstraint{{{qa, 1}, {pa, -1}}, 0});
+									++added_iv_rel;
+								}
+							}
+						}
+					}
 				}
 				auto arm_eq = [](const std::vector<KernelLinearConstraint>& x,
 				                 const std::vector<KernelLinearConstraint>& y) -> bool
@@ -13002,26 +13511,6 @@ namespace Rhenium
 					if (std::find(b.spec_atoms.begin(), b.spec_atoms.end(), sa)
 					    != b.spec_atoms.end())
 						out.spec_atoms.push_back(sa);
-				{
-					std::unordered_set<std::uint32_t> arr_keys;
-					for (const auto& [p, _]: a.array_ver)
-						arr_keys.insert(p);
-					for (const auto& [p, _]: b.array_ver)
-						arr_keys.insert(p);
-					for (std::uint32_t p: arr_keys)
-					{
-						const auto ia = a.array_ver.find(p);
-						const auto ib = b.array_ver.find(p);
-						const std::uint64_t va = ia != a.array_ver.end() ? ia->second : 0ULL;
-						const std::uint64_t vb = ib != b.array_ver.end() ? ib->second : 0ULL;
-						if (va == vb)
-							out.array_ver[p] = va;
-						else
-							out.array_ver[p] = 0x4000000000000000ULL
-							                 | (static_cast<std::uint64_t>(merge_tag) << 30)
-							                 | static_cast<std::uint64_t>(p);
-					}
-				}
 				for (const auto& zk: a.zero_init_vers)
 					if (b.zero_init_vers.count(zk) != 0)
 						out.zero_init_vers.insert(zk);
@@ -13772,7 +14261,7 @@ namespace Rhenium
 				std::optional<std::pair<std::uint32_t, KernelInt128>> excl_pc = std::nullopt
 			) const
 			{
-				if (st.state_disjs.empty() || st.contradictory)
+				if ((st.state_disjs.empty() && st.disj_facts.empty()) || st.contradictory)
 					return;
 				auto arm_consistent =
 					[&](const std::unordered_map<std::uint32_t, OptInterval>&      arm,
@@ -13812,24 +14301,106 @@ namespace Rhenium
 					if (!arm_lin.empty() && !st.contradictory)
 						PropagateLinearBounds(st);
 				};
-				std::vector<IrState::StateDisj> remaining;
-				for (auto& sd: st.state_disjs)
+				if (!st.state_disjs.empty())
 				{
-					const bool ok_a = arm_consistent(sd.place_iv_a, sd.excl_a);
-					const bool ok_b = arm_consistent(sd.place_iv_b, sd.excl_b);
-					if (!ok_a && !ok_b)
+					std::vector<IrState::StateDisj> remaining;
+					for (auto& sd: st.state_disjs)
 					{
-						st.contradictory = true;
-						break;
+						const bool ok_a = arm_consistent(sd.place_iv_a, sd.excl_a);
+						const bool ok_b = arm_consistent(sd.place_iv_b, sd.excl_b);
+						if (!ok_a && !ok_b)
+						{
+							st.contradictory = true;
+							break;
+						}
+						if (!ok_a)
+							apply_arm(sd.place_iv_b, sd.lin_b);
+						else if (!ok_b)
+							apply_arm(sd.place_iv_a, sd.lin_a);
+						else
+							remaining.push_back(std::move(sd));
 					}
-					if (!ok_a)
-						apply_arm(sd.place_iv_b, sd.lin_b);
-					else if (!ok_b)
-						apply_arm(sd.place_iv_a, sd.lin_a);
-					else
-						remaining.push_back(std::move(sd));
+					st.state_disjs = std::move(remaining);
 				}
-				st.state_disjs = std::move(remaining);
+				// Sound disjunctive syllogism on `st.disj_facts` (survives merges even when
+				// `state_disjs` was discharged on one branch of an earlier short-circuit `if`):
+				// if all states in `st` refute arm A, then arm B holds unconditionally!
+				if (!st.disj_facts.empty() && !st.contradictory)
+				{
+					auto lin_arm_refuted = [&](const std::vector<KernelLinearConstraint>& arm) -> bool
+					{
+						for (const auto& c: arm)
+						{
+							if (c.terms.empty())
+							{
+								if (c.rhs < 0)
+									return true;
+								continue;
+							}
+							KernelInt128 lo = 0;
+							bool         ok = true;
+							for (const auto& [aid, k]: c.terms)
+							{
+								if (k == 0)
+									continue;
+								const OptInterval iv = EvalAtomIvConst(aid, st);
+								if (!iv.known)
+								{
+									ok = false;
+									break;
+								}
+								const KernelInt128 ep = k > 0 ? iv.lo : iv.hi;
+								KernelInt128       p  = 0;
+								if (!CheckedMul128(k, ep, p) || !CheckedAdd128(lo, p, lo))
+								{
+									ok = false;
+									break;
+								}
+							}
+							if (ok && lo > c.rhs)
+								return true;
+						}
+						return false;
+					};
+					for (int pass = 0; pass < 2 && !st.contradictory; ++pass)
+					{
+						bool added_any = false;
+						const auto snap = st.disj_facts;
+						for (const auto& [da, db]: snap)
+						{
+							const bool ref_a = lin_arm_refuted(da);
+							const bool ref_b = lin_arm_refuted(db);
+							if (ref_a && ref_b)
+							{
+								st.contradictory = true;
+								break;
+							}
+							if (ref_a)
+							{
+								for (const auto& c: db)
+								{
+									const std::size_t before = st.linear_facts.size();
+									AddLinearFact(st, c);
+									if (st.linear_facts.size() != before)
+										added_any = true;
+								}
+							}
+							else if (ref_b)
+							{
+								for (const auto& c: da)
+								{
+									const std::size_t before = st.linear_facts.size();
+									AddLinearFact(st, c);
+									if (st.linear_facts.size() != before)
+										added_any = true;
+								}
+							}
+						}
+						if (!added_any)
+							break;
+						PropagateLinearBounds(st);
+					}
+				}
 			}
 
 			void RefineCond(
@@ -15800,7 +16371,10 @@ namespace Rhenium
 														break;
 													const auto& di = m_fn.instructions[did.value];
 													if ((di.operation == VerificationOperation::Convert
-													     && !di.in_wrapping)
+													     && !di.in_wrapping && di.type.IsValid()
+													     && di.type.value < m_module.types.size()
+													     && m_module.types[di.type.value].kind
+													            != VerificationTypeKind::Bool)
 													    || di.operation
 													           == VerificationOperation::Declassify)
 													{
@@ -15990,10 +16564,56 @@ namespace Rhenium
 											 1}};
 										KernelLinearConstraint c1;
 										KernelLinearConstraint c2;
-										if (MakeDiffLe(vlen_lf, diff_lf, 0, c1))
+										const bool             ok_c1 =
+											MakeDiffLe(vlen_lf, diff_lf, 0, c1);
+										if (ok_c1)
 											AddLinearFact(st, c1);
-										if (MakeDiffLe(diff_lf, vlen_lf, 0, c2))
+										const bool ok_c2 = MakeDiffLe(diff_lf, vlen_lf, 0, c2);
+										if (ok_c2)
 											AddLinearFact(st, c2);
+										// Derive <=2-term linear consequences of `vlen == end - start`
+										// against existing 2/3-term bounded-coefficient linear facts
+										// (e.g. `(vlen - data_end + data_pos <= 0) +
+										// (data_end - data_pos - clen <= 0)` => `vlen - clen <= 0`).
+										std::vector<KernelLinearConstraint> sub_derived;
+										auto bounded_coeffs = [](const KernelLinearConstraint& c)
+										{
+											for (const auto& [_v, k]: c.terms)
+												if (k < -64 || k > 64)
+													return false;
+											return true;
+										};
+										auto combine_sub = [&](const KernelLinearConstraint& base_c)
+										{
+											if (base_c.terms.empty() || base_c.terms.size() > 3
+											    || !bounded_coeffs(base_c))
+												return;
+											for (const auto& lf: st.linear_facts)
+											{
+												if (lf.terms.size() < 2 || lf.terms.size() > 3
+												    || !bounded_coeffs(lf))
+													continue;
+												KernelInt128 srhs = 0;
+												if (!CheckedAdd128(base_c.rhs, lf.rhs, srhs))
+													continue;
+												KernelLinearConstraint sum;
+												sum.rhs   = srhs;
+												sum.terms = base_c.terms;
+												sum.terms.insert(
+													sum.terms.end(), lf.terms.begin(), lf.terms.end());
+												sum = NormalizeLinearConstraint(sum);
+												if (!sum.terms.empty() && sum.terms.size() <= 2
+												    && IsStrictlySortedNonZero(sum.terms)
+												    && sub_derived.size() < 16)
+													sub_derived.push_back(std::move(sum));
+											}
+										};
+										if (ok_c1 && !c1.terms.empty())
+											combine_sub(c1);
+										if (ok_c2 && !c2.terms.empty())
+											combine_sub(c2);
+										for (const auto& sd: sub_derived)
+											AddLinearFact(st, sd);
 										PropagateLinearBounds(st);
 									}
 								}
@@ -16374,7 +16994,7 @@ namespace Rhenium
 							// Sound exact division bounds for non-negative numerator `a >= 0` and
 							// positive constant divisor `k > 0`: `k * q <= a <= k * q + (k - 1)`.
 							if (a.known && a.lo >= 0 && b.known && b.lo == b.hi && b.lo > 0
-							    && b.lo <= 1024)
+							    && b.lo <= (KernelInt128{1} << 62))
 							{
 								const LinearForm alf = ExtractLinearForm(op(0), st, true);
 								if (alf.valid && alf.terms.size() <= 2)
@@ -17778,11 +18398,32 @@ namespace Rhenium
 							return OptInterval::Range(0, static_cast<KernelInt128>(kU64Max));
 						}
 					case VerificationOperation::Declassify:
+						return EvalCalleeExprIv(
+							callee, cop(0), param_map, caller_st, depth + 1, call_result);
 					case VerificationOperation::Convert:
-						if (!def.in_wrapping)
-							return EvalCalleeExprIv(
+						{
+							const OptInterval src = EvalCalleeExprIv(
 								callee, cop(0), param_map, caller_st, depth + 1, call_result);
-						return KernelDeclaredInterval(m_module, def.type);
+							const OptInterval decl = KernelDeclaredInterval(m_module, def.type);
+							if (def.type.IsValid() && def.type.value < m_module.types.size()
+							    && m_module.types[def.type.value].kind
+							           == VerificationTypeKind::Bool)
+							{
+								if (src.known)
+								{
+									if (src.lo == 0 && src.hi == 0)
+										return OptInterval::Exact(0);
+									if (src.lo > 0 || src.hi < 0)
+										return OptInterval::Exact(1);
+								}
+								return OptInterval::Range(0, 1);
+							}
+							if (!def.in_wrapping)
+								return src;
+							if (src.known && decl.known && src.lo >= decl.lo && src.hi <= decl.hi)
+								return src;
+							return decl;
+						}
 					case VerificationOperation::CheckedAdd:
 					case VerificationOperation::CheckedSubtract:
 					case VerificationOperation::CheckedMultiply:
@@ -18659,7 +19300,9 @@ namespace Rhenium
 						const auto& xi = callee.instructions[xd.value];
 						if (xi.operation == VerificationOperation::ReturnResult)
 							return true;
-						if (((xi.operation == VerificationOperation::Convert && !xi.in_wrapping)
+						if (((xi.operation == VerificationOperation::Convert && !xi.in_wrapping
+						      && xi.type.IsValid() && xi.type.value < m_module.types.size()
+						      && m_module.types[xi.type.value].kind != VerificationTypeKind::Bool)
 						     || xi.operation == VerificationOperation::Declassify)
 						    && xi.operand_count >= 1 && xi.first_operand < callee.operands.size())
 						{
@@ -18971,7 +19614,10 @@ namespace Rhenium
 															callee.instructions[xd.value];
 														if ((xi.operation
 														         == VerificationOperation::Convert
-														     && !xi.in_wrapping)
+														     && !xi.in_wrapping && xi.type.IsValid()
+														     && xi.type.value < m_module.types.size()
+														     && m_module.types[xi.type.value].kind
+														            != VerificationTypeKind::Bool)
 														    || xi.operation
 														           == VerificationOperation::
 														               Declassify)
@@ -19362,7 +20008,11 @@ namespace Rhenium
 							}
 							if (xi.operation == VerificationOperation::CheckedAdd
 							    || xi.operation == VerificationOperation::CheckedSubtract
-							    || xi.operation == VerificationOperation::Convert
+							    || (xi.operation == VerificationOperation::Convert
+							        && !xi.in_wrapping && xi.type.IsValid()
+							        && xi.type.value < m_module.types.size()
+							        && m_module.types[xi.type.value].kind
+							               != VerificationTypeKind::Bool)
 							    || xi.operation == VerificationOperation::Declassify)
 							{
 								for (std::uint32_t k = 0;
@@ -19448,7 +20098,10 @@ namespace Rhenium
 								}
 								return NormalizeLinearForm(a);
 							}
-							if ((xi.operation == VerificationOperation::Convert && !xi.in_wrapping)
+							if ((xi.operation == VerificationOperation::Convert && !xi.in_wrapping
+							     && xi.type.IsValid() && xi.type.value < m_module.types.size()
+							     && m_module.types[xi.type.value].kind
+							            != VerificationTypeKind::Bool)
 							    || xi.operation == VerificationOperation::Declassify)
 								return self(self, callee.operands[xi.first_operand], repl, d + 1);
 							return ExtractCalleeLinearForm(
@@ -19856,6 +20509,22 @@ namespace Rhenium
 								found = true;
 								break;
 							}
+						}
+						if (!found)
+						{
+							auto arm_entailed =
+								[&](const std::vector<KernelLinearConstraint>& arm) -> bool
+							{
+								if (arm.empty())
+									return false;
+								for (const auto& c: arm)
+									if (!IsLinearConEntailedByIr(c, sub)
+									    && !IsLinearConEntailedByIr(canon_in_sub(c), sub))
+										return false;
+								return true;
+							};
+							if (arm_entailed(d.first) || arm_entailed(d.second))
+								found = true;
 						}
 						if (!found)
 							return false;
@@ -22907,22 +23576,92 @@ namespace Rhenium
 					std::vector<KernelLinearConstraint>>>& D
 			)
 			{
-				// Sound 3-term pair cancellation: adding two 3-term constraints whose shared
-				// 2-term sub-expression cancels (e.g. `(end - pos - chunk <= 0) + (pos + chunk - len <= 0)`
-				// => `end - len <= 0`, or `(sub.len - end + pos == 0) + (end - pos - chunk == 0)`
-				// => `sub.len == chunk`) yields a sound 1- or 2-term linear consequence.
+				// Sound 3-term + 2-term -> <=3-term linear substitution followed by
+				// 3-term + 3-term -> <=2-term cancellation (e.g.
+				// `(pos + advance - len <= 0) + (clen - advance <= -12) + (data_pos - pos <= 8)
+				//  + (data_end - data_pos - clen <= 0) => data_end - len <= -4`).
 				{
-					std::vector<std::size_t> tri_idx;
-					for (std::size_t i = 0; i < J.size() && tri_idx.size() < 48; ++i)
-						if (J[i].terms.size() == 3)
-							tri_idx.push_back(i);
-					std::vector<KernelLinearConstraint> derived;
-					for (std::size_t a = 0; a < tri_idx.size() && derived.size() < 64; ++a)
+					auto is_unit_coeffs = [](const KernelLinearConstraint& c) -> bool
 					{
-						for (std::size_t b = a + 1; b < tri_idx.size() && derived.size() < 64; ++b)
+						for (const auto& [_v, k]: c.terms)
+							if (k != 1 && k != -1)
+								return false;
+						return true;
+					};
+					std::vector<KernelLinearConstraint> tri_list;
+					std::vector<KernelLinearConstraint> bin_list;
+					for (const auto& c: J)
+					{
+						if (c.terms.size() == 3 && is_unit_coeffs(c) && tri_list.size() < 64)
+							tri_list.push_back(c);
+						else if (c.terms.size() == 2 && is_unit_coeffs(c) && bin_list.size() < 96)
+							bin_list.push_back(c);
+					}
+					auto push_tri = [&](KernelLinearConstraint&& cand)
+					{
+						if (cand.terms.size() != 3 || !is_unit_coeffs(cand))
+							return;
+						for (auto& ex: tri_list)
+							if (ex.terms == cand.terms)
+							{
+								if (cand.rhs < ex.rhs)
+									ex.rhs = cand.rhs;
+								return;
+							}
+						if (tri_list.size() < 128)
+							tri_list.push_back(std::move(cand));
+					};
+					std::vector<KernelLinearConstraint> derived;
+					auto push_derived = [&](KernelLinearConstraint&& cand)
+					{
+						if (cand.terms.empty() || cand.terms.size() > 2 || derived.size() >= 128)
+							return;
+						for (auto& ex: derived)
+							if (ex.terms == cand.terms)
+							{
+								if (cand.rhs < ex.rhs)
+									ex.rhs = cand.rhs;
+								return;
+							}
+						derived.push_back(std::move(cand));
+					};
+					const std::size_t orig_tri = tri_list.size();
+					for (int round = 0; round < 2; ++round)
+					{
+						const std::size_t n_tri = tri_list.size();
+						for (std::size_t ti = 0; ti < n_tri; ++ti)
 						{
-							const auto&  c1   = J[tri_idx[a]];
-							const auto&  c2   = J[tri_idx[b]];
+							const auto c3 = tri_list[ti];
+							for (const auto& c2: bin_list)
+							{
+								bool opp_shared = false;
+								for (const auto& [v3, k3]: c3.terms)
+									for (const auto& [v2, k2]: c2.terms)
+										if (v3 == v2 && k3 == -k2)
+											opp_shared = true;
+								if (!opp_shared)
+									continue;
+								KernelInt128 srhs = 0;
+								if (!CheckedAdd128(c3.rhs, c2.rhs, srhs))
+									continue;
+								KernelLinearConstraint sum;
+								sum.rhs   = srhs;
+								sum.terms = c3.terms;
+								sum.terms.insert(sum.terms.end(), c2.terms.begin(), c2.terms.end());
+								sum = NormalizeLinearConstraint(sum);
+								if (sum.terms.size() == 3)
+									push_tri(std::move(sum));
+								else if (!sum.terms.empty() && sum.terms.size() <= 2)
+									push_derived(std::move(sum));
+							}
+						}
+					}
+					for (std::size_t a = 0; a < tri_list.size() && derived.size() < 128; ++a)
+					{
+						for (std::size_t b = a + 1; b < tri_list.size() && derived.size() < 128; ++b)
+						{
+							const auto&  c1   = tri_list[a];
+							const auto&  c2   = tri_list[b];
 							KernelInt128 srhs = 0;
 							if (!CheckedAdd128(c1.rhs, c2.rhs, srhs))
 								continue;
@@ -22932,9 +23671,11 @@ namespace Rhenium
 							sum.terms.insert(sum.terms.end(), c2.terms.begin(), c2.terms.end());
 							sum = NormalizeLinearConstraint(sum);
 							if (!sum.terms.empty() && sum.terms.size() <= 2)
-								derived.push_back(std::move(sum));
+								push_derived(std::move(sum));
 						}
 					}
+					for (std::size_t i = orig_tri; i < tri_list.size() && J.size() < 512; ++i)
+						J.push_back(std::move(tri_list[i]));
 					for (auto& d: derived)
 						J.push_back(std::move(d));
 				}
@@ -23167,8 +23908,17 @@ namespace Rhenium
 								return it->second;
 							return std::nullopt;
 						case VerificationOperation::Declassify:
-						case VerificationOperation::Convert:
 							return self(self, dop(0), env, depth + 1);
+						case VerificationOperation::Convert:
+							if (auto a = self(self, dop(0), env, depth + 1))
+							{
+								if (d.type.IsValid() && d.type.value < m_module.types.size()
+								    && m_module.types[d.type.value].kind
+								           == VerificationTypeKind::Bool)
+									return *a != 0 ? KernelInt128{1} : KernelInt128{0};
+								return *a;
+							}
+							return std::nullopt;
 						case VerificationOperation::LogicalNot:
 							if (auto a = self(self, dop(0), env, depth + 1))
 								return *a == 0 ? 1 : 0;
@@ -25852,7 +26602,7 @@ namespace Rhenium
 		}
 		else
 		{
-			out << "VERIFIED (prover-trusted: " << result.domain_step_present
+			out << "VERIFIED-PARTIAL (prover-trusted: " << result.domain_step_present
 			    << " abstract-interpretation steps)";
 		}
 		out << "\n"

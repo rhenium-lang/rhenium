@@ -2509,4 +2509,50 @@ void bad() {
 		EXPECT_FALSE(HasErrors(bad_i65_max.parse_result.diagnostics));
 		EXPECT_TRUE(HasErrors(bad_i65_max.semantics.diagnostics));
 	}
+
+	TEST(RheniumSemantics, RejectsSecretMaskOnPextAndPdep)
+	{
+		// Negative: `secret` mask MUST be rejected on all four pext/pdep intrinsics
+		// (variable latency on AMD Zen 1/2 BMI2 hardware), regardless of whether `x` is public or secret.
+		const std::vector<std::string> bad_cases = {
+			"pub secret u32 f(u32 x, secret u32 m) { return pext32(x, m); }",
+			"pub secret u32 f(secret u32 x, secret u32 m) { return pext32(x, m); }",
+			"pub secret u64 f(u64 x, secret u64 m) { return pext64(x, m); }",
+			"pub secret u64 f(secret u64 x, secret u64 m) { return pext64(x, m); }",
+			"pub secret u32 f(u32 x, secret u32 m) { return pdep32(x, m); }",
+			"pub secret u32 f(secret u32 x, secret u32 m) { return pdep32(x, m); }",
+			"pub secret u64 f(u64 x, secret u64 m) { return pdep64(x, m); }",
+			"pub secret u64 f(secret u64 x, secret u64 m) { return pdep64(x, m); }",
+		};
+		for (const std::string& src: bad_cases)
+		{
+			CheckedSource checked = Check(src);
+			EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics)) << src;
+			EXPECT_TRUE(HasErrors(checked.semantics.diagnostics)) << src;
+			if (!checked.semantics.diagnostics.empty())
+			{
+				EXPECT_NE(
+					checked.semantics.diagnostics.front().message.find("mask cannot be `secret`"),
+					std::string::npos
+				) << checked.semantics.diagnostics.front().message;
+			}
+		}
+
+		// Positive: public mask + `secret` value is allowed and propagates `secret` to the result.
+		CheckedSource good = Check(R"rhn(
+pub secret u32 ok_pext32(secret u32 x, u32 m) { return pext32(x, m); }
+pub secret u64 ok_pext64(secret u64 x, u64 m) { return pext64(x, m); }
+pub secret u32 ok_pdep32(secret u32 x, u32 m) { return pdep32(x, m); }
+pub secret u64 ok_pdep64(secret u64 x, u64 m) { return pdep64(x, m); }
+)rhn");
+		EXPECT_FALSE(HasErrors(good.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(good.semantics.diagnostics));
+
+		// Negative: cannot silently drop `secret` from pext/pdep output when `x` is secret.
+		CheckedSource leak = Check(R"rhn(
+pub u32 bad_leak(secret u32 x, u32 m) { return pext32(x, m); }
+)rhn");
+		EXPECT_FALSE(HasErrors(leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(leak.semantics.diagnostics));
+	}
 }  // namespace

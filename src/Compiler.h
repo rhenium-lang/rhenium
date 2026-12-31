@@ -42,6 +42,7 @@ namespace Rhenium
 		bool                         optimize   = true;
 		std::optional<OptLevel>      opt_level;
 		bool                         debug_info         = false;
+		bool                         checked_exports    = false;
 		bool                         verify_translation = false;
 		TranslationValidationOptions translation_validation;
 		bool                         link = true;

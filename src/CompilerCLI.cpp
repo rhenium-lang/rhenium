@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -39,6 +40,7 @@ namespace Rhenium
 				   << "      --minimal-tcb         Require 100% elementary kernel-verified witnesses (minimal TCB)\n"
 				   << "      --emit-header         Emit a C/C++ header beside the input\n"
 				   << "      --emit-header=PATH    Emit a C/C++ header to PATH\n"
+				   << "      --checked-exports     Emit `<sym>_checked` C-boundary wrappers validating contracts & overlap\n"
 				   << "      --emit-doc-ir=PATH    Emit structured API documentation IR (`RHNDOC1`) to PATH\n"
 				   << "      --static-library      Build a static library (use -o to name it)\n"
 				   << "      --shared-library      Build a shared library (use -o to name it)\n"
@@ -51,6 +53,7 @@ namespace Rhenium
 				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|rhenium|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
 				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
+				   << "      --proof-cache-dir=DIR Persist content-addressed per-function proof cache in DIR\n"
 				   << "      --no-abort-alloc      Require explicit `else` OOM handlers on runtime arrays\n"
 				   << "      --max-stack-bytes=N   Enforce static call-graph worst-case stack budget\n"
 				   << "      --verify-translation  Validate pre-opt vs optimized LLVM IR refinement\n"
@@ -123,7 +126,16 @@ namespace Rhenium
 		bool                     options_active  = true;
 		if (const char* env_cache = std::getenv("RHENIUM_PROOF_CACHE");
 		    env_cache && env_cache[0] != '\0')
-			options.proof_options.cache_path = env_cache;
+		{
+			const std::string val(env_cache);
+			std::error_code   ec;
+			const bool        ends_rvc =
+				val.size() >= 4 && val.compare(val.size() - 4, 4, ".rvc") == 0;
+			if (ends_rvc || std::filesystem::is_regular_file(val, ec))
+				options.proof_options.cache_path = val;
+			else
+				options.proof_options.function_cache_dir = val;
+		}
 
 		for (std::size_t index = 0; index < arguments.size(); ++index)
 		{
@@ -576,9 +588,19 @@ namespace Rhenium
 				options.proof_options.cache_path = argument.substr(14);
 				continue;
 			}
+			if (options_active && argument.compare(0, 18, "--proof-cache-dir=") == 0)
+			{
+				options.proof_options.function_cache_dir = argument.substr(18);
+				continue;
+			}
 			if (options_active && argument == "--no-abort-alloc")
 			{
 				options.forbid_abort_alloc = true;
+				continue;
+			}
+			if (options_active && argument == "--checked-exports")
+			{
+				options.checked_exports = true;
 				continue;
 			}
 			if (options_active && argument.compare(0, 18, "--max-stack-bytes=") == 0)

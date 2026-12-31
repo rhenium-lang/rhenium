@@ -16,11 +16,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -164,6 +166,8 @@ namespace Rhenium
 				if (!HasErrors(m_diagnostics))
 				{
 					EmitFunctions();
+					if (!HasErrors(m_diagnostics) && m_options.checked_exports)
+						EmitCheckedExportWrappers();
 				}
 				if (m_di_builder)
 					LLVM().LLVMDIBuilderFinalize(m_di_builder.get());
@@ -610,67 +614,241 @@ namespace Rhenium
 				}
 			}
 
-			bool HasTargetFeature(std::string_view feat) const
+			bool BaselineTargetHasFeature(std::string_view feat) const
 			{
-				if (IsX86Target() && (feat == "sse" || feat == "sse2"))
-					return true;
-				if (IsAArch64Target() && feat == "neon")
-					return true;
-				if (!FeatureBelongsToTarget(feat))
-					return false;
-				if (m_current_symbol && !m_current_symbol->target_features.empty())
+				auto is_baseline_or_target_feat = [&](std::string_view name) -> bool
 				{
-					std::vector<std::string> closed = m_current_symbol->target_features;
-					ExpandFeatureClosure(closed);
-					for (const std::string& f: closed)
-						if (f == feat)
-							return true;
+					if (FeatureBelongsToTarget(name))
+						return true;
+					if (IsX86Target()
+					    && (name == "sse" || name == "sse2" || name == "sse3"
+					        || name == "f16c"))
+						return true;
+					if (IsAArch64Target() && (name == "fp-armv8" || name == "fullfp16"))
+						return true;
+					return false;
+				};
+				if (!is_baseline_or_target_feat(feat))
+					return false;
+
+				auto expand_baseline_closure = [&](std::vector<std::string>& feats)
+				{
+					auto has = [&](std::string_view name)
+					{
+						return std::find(feats.begin(), feats.end(), name) != feats.end();
+					};
+					bool changed = true;
+					while (changed)
+					{
+						changed    = false;
+						auto imply = [&](const char* from, const char* to)
+						{
+							if (has(from) && !has(to))
+							{
+								feats.emplace_back(to);
+								changed = true;
+							}
+						};
+						if (IsX86Target())
+						{
+							imply("avx512bw", "avx512f");
+							imply("avx512dq", "avx512f");
+							imply("avx512vl", "avx512f");
+							imply("avx512f", "avx2");
+							imply("avx512f", "fma");
+							imply("avx512f", "f16c");
+							imply("avx2", "avx");
+							imply("fma", "avx");
+							imply("f16c", "avx");
+							imply("avx", "sse4.2");
+							imply("sse4.2", "sse4.1");
+							imply("sse4.1", "ssse3");
+							imply("ssse3", "sse3");
+							imply("sse3", "sse2");
+							imply("sse2", "sse");
+							imply("pclmul", "sse2");
+							imply("aes", "sse2");
+							imply("sha", "sse2");
+						}
+						else if (IsAArch64Target())
+						{
+							imply("aes", "neon");
+							imply("pmull", "neon");
+							imply("sha2", "neon");
+							imply("dotprod", "neon");
+							imply("sve", "fullfp16");
+							imply("fullfp16", "fp-armv8");
+							imply("neon", "fp-armv8");
+						}
+					}
+				};
+
+				std::unordered_set<std::string> enabled;
+				auto add_with_closure = [&](std::string_view name)
+				{
+					std::vector<std::string> list{std::string(name)};
+					expand_baseline_closure(list);
+					for (const std::string& f: list)
+						enabled.insert(f);
+				};
+				auto remove_with_dependents = [&](std::string_view name)
+				{
+					for (auto it = enabled.begin(); it != enabled.end();)
+					{
+						std::vector<std::string> closure{*it};
+						expand_baseline_closure(closure);
+						if (std::find(closure.begin(), closure.end(), name) != closure.end())
+							it = enabled.erase(it);
+						else
+							++it;
+					}
+				};
+
+				// Conservative baseline microarchitecture feature implications matching LLVM's
+				// MCSubtargetInfo tables for named `--mcpu` values.
+				if (IsX86Target())
+				{
+					add_with_closure("sse2");
+					const bool is_v2 = (m_resolved_cpu == "x86-64-v2");
+					const bool is_v3 =
+						(m_resolved_cpu == "x86-64-v3" || m_resolved_cpu == "haswell"
+						 || m_resolved_cpu == "broadwell" || m_resolved_cpu == "skylake"
+						 || m_resolved_cpu == "znver1" || m_resolved_cpu == "znver2"
+						 || m_resolved_cpu == "znver3" || m_resolved_cpu == "alderlake"
+						 || m_resolved_cpu == "raptorlake");
+					const bool is_v4 =
+						(m_resolved_cpu == "x86-64-v4" || m_resolved_cpu == "skylake-avx512"
+						 || m_resolved_cpu == "icelake-client"
+						 || m_resolved_cpu == "icelake-server"
+						 || m_resolved_cpu == "tigerlake"
+						 || m_resolved_cpu == "sapphirerapids" || m_resolved_cpu == "znver4"
+						 || m_resolved_cpu == "znver5");
+					const bool has_pclmul =
+						(m_resolved_cpu == "haswell" || m_resolved_cpu == "broadwell"
+						 || m_resolved_cpu == "skylake" || m_resolved_cpu == "skylake-avx512"
+						 || m_resolved_cpu == "icelake-client"
+						 || m_resolved_cpu == "icelake-server"
+						 || m_resolved_cpu == "tigerlake" || m_resolved_cpu == "alderlake"
+						 || m_resolved_cpu == "raptorlake"
+						 || m_resolved_cpu == "sapphirerapids" || m_resolved_cpu == "znver1"
+						 || m_resolved_cpu == "znver2" || m_resolved_cpu == "znver3"
+						 || m_resolved_cpu == "znver4" || m_resolved_cpu == "znver5");
+					// Note: LLVM's X86 CPU table does NOT enable `+aes` on `haswell` or
+					// `broadwell`; only `skylake`+ and `znver1`+ enable `+aes` by default.
+					const bool has_aes =
+						(m_resolved_cpu == "skylake" || m_resolved_cpu == "skylake-avx512"
+						 || m_resolved_cpu == "icelake-client"
+						 || m_resolved_cpu == "icelake-server"
+						 || m_resolved_cpu == "tigerlake" || m_resolved_cpu == "alderlake"
+						 || m_resolved_cpu == "raptorlake"
+						 || m_resolved_cpu == "sapphirerapids" || m_resolved_cpu == "znver1"
+						 || m_resolved_cpu == "znver2" || m_resolved_cpu == "znver3"
+						 || m_resolved_cpu == "znver4" || m_resolved_cpu == "znver5");
+					const bool has_adx =
+						(m_resolved_cpu == "broadwell" || m_resolved_cpu == "skylake"
+						 || m_resolved_cpu == "skylake-avx512"
+						 || m_resolved_cpu == "icelake-client"
+						 || m_resolved_cpu == "icelake-server"
+						 || m_resolved_cpu == "tigerlake" || m_resolved_cpu == "alderlake"
+						 || m_resolved_cpu == "raptorlake"
+						 || m_resolved_cpu == "sapphirerapids" || m_resolved_cpu == "znver1"
+						 || m_resolved_cpu == "znver2" || m_resolved_cpu == "znver3"
+						 || m_resolved_cpu == "znver4" || m_resolved_cpu == "znver5");
+					const bool has_sha =
+						(m_resolved_cpu == "icelake-client"
+						 || m_resolved_cpu == "icelake-server"
+						 || m_resolved_cpu == "tigerlake" || m_resolved_cpu == "alderlake"
+						 || m_resolved_cpu == "raptorlake"
+						 || m_resolved_cpu == "sapphirerapids" || m_resolved_cpu == "znver1"
+						 || m_resolved_cpu == "znver2" || m_resolved_cpu == "znver3"
+						 || m_resolved_cpu == "znver4" || m_resolved_cpu == "znver5");
+					if (is_v2 || is_v3 || is_v4)
+					{
+						add_with_closure("sse4.2");
+						add_with_closure("popcnt");
+					}
+					if (is_v3 || is_v4)
+					{
+						add_with_closure("avx2");
+						add_with_closure("fma");
+						add_with_closure("f16c");
+						add_with_closure("bmi1");
+						add_with_closure("bmi2");
+					}
+					if (has_pclmul)
+						add_with_closure("pclmul");
+					if (has_aes)
+						add_with_closure("aes");
+					if (has_adx)
+						add_with_closure("adx");
+					if (has_sha)
+						add_with_closure("sha");
+					if (is_v4)
+					{
+						add_with_closure("avx512f");
+						add_with_closure("avx512bw");
+						add_with_closure("avx512vl");
+						add_with_closure("avx512dq");
+					}
 				}
-				const std::string llvm_name = FeatureToLLVMName(feat);
-				const std::string plus_raw  = "+" + std::string(feat);
-				const std::string plus_llvm = "+" + llvm_name;
-				std::size_t       pos       = 0;
+				else if (IsAArch64Target())
+				{
+					add_with_closure("neon");
+				}
+
+				// Apply explicit --mattr / native host LLVM feature tokens left-to-right
+				// (last toggle wins). Only recognize REAL LLVM feature names — ignore
+				// Rhenium-only aliases (`bmi1`, AArch64 `pmull`) that LLVM itself ignores.
+				std::size_t pos = 0;
 				while (pos < m_resolved_features.size())
 				{
 					const std::size_t comma = m_resolved_features.find(',', pos);
 					const std::size_t end =
 						comma == std::string::npos ? m_resolved_features.size() : comma;
-					const std::string_view tok(
-						m_resolved_features.data() + pos,
-						end - pos
-					);
-					if (tok == plus_raw || tok == plus_llvm)
-						return true;
+					const std::string_view tok(m_resolved_features.data() + pos, end - pos);
+					if (tok.size() > 1 && (tok.front() == '+' || tok.front() == '-'))
+					{
+						const bool             on  = (tok.front() == '+');
+						const std::string_view raw = tok.substr(1);
+						auto apply = [&](std::string_view rhn_name)
+						{
+							if (on)
+								add_with_closure(rhn_name);
+							else
+								remove_with_dependents(rhn_name);
+						};
+						if (IsX86Target() && raw == "bmi")
+							apply("bmi1");
+						else if (IsX86Target() && raw == "bmi1")
+							;  // Ignored by LLVM (`+bmi` is the real LLVM x86 feature name).
+						else if (IsAArch64Target() && raw == "aes")
+						{
+							apply("aes");
+							apply("pmull");
+						}
+						else if (IsAArch64Target() && raw == "pmull")
+							;  // Ignored by LLVM (`+aes` enables PMULL on AArch64 in LLVM).
+						else if (is_baseline_or_target_feat(raw))
+							apply(raw);
+					}
 					if (comma == std::string::npos)
 						break;
 					pos = comma + 1;
 				}
-				// Standard x86-64 microarchitecture level implications when --mcpu is named.
-				if (IsX86Target() && (m_resolved_cpu == "x86-64-v2" || m_resolved_cpu == "x86-64-v3"
-				                      || m_resolved_cpu == "x86-64-v4"
-				                      || m_resolved_cpu == "haswell" || m_resolved_cpu == "skylake"
-				                      || m_resolved_cpu == "skylake-avx512"
-				                      || m_resolved_cpu == "znver3" || m_resolved_cpu == "znver4"))
+				return enabled.count(std::string(feat)) != 0;
+			}
+
+			bool HasTargetFeature(std::string_view feat) const
+			{
+				if (m_current_symbol && !m_current_symbol->target_features.empty())
 				{
-					if (feat == "ssse3" || feat == "sse4.1" || feat == "sse4.2"
-					    || feat == "popcnt")
-						return true;
-					if ((m_resolved_cpu == "haswell" || m_resolved_cpu == "skylake"
-					     || m_resolved_cpu == "skylake-avx512" || m_resolved_cpu == "znver3"
-					     || m_resolved_cpu == "znver4")
-					    && (feat == "pclmul" || feat == "aes"))
-						return true;
-					if (m_resolved_cpu != "x86-64-v2"
-					    && (feat == "avx" || feat == "avx2" || feat == "fma" || feat == "bmi1"
-					        || feat == "bmi2"))
-						return true;
-					if ((m_resolved_cpu == "x86-64-v4" || m_resolved_cpu == "skylake-avx512"
-					     || m_resolved_cpu == "znver4")
-					    && (feat == "avx512f" || feat == "avx512bw" || feat == "avx512vl"
-					        || feat == "avx512dq"))
-						return true;
+					std::vector<std::string> closed = m_current_symbol->target_features;
+					ExpandFeatureClosure(closed);
+					for (const std::string& f: closed)
+						if (f == feat && FeatureBelongsToTarget(f))
+							return true;
 				}
-				return false;
+				return BaselineTargetHasFeature(feat);
 			}
 
 			LLVMValueRef EmitCpuFeaturesHelper()
@@ -2866,10 +3044,13 @@ namespace Rhenium
 						std::vector<std::string> closed = symbol.target_features;
 						ExpandFeatureClosure(closed);
 						std::string attr_feats = m_resolved_features;
+						bool        requires_extra_features = false;
 						for (const std::string& f: closed)
 						{
 							if (!FeatureBelongsToTarget(f))
 								continue;
+							if (!BaselineTargetHasFeature(f))
+								requires_extra_features = true;
 							if (!attr_feats.empty())
 								attr_feats += ',';
 							attr_feats += '+';
@@ -2883,10 +3064,20 @@ namespace Rhenium
 							);
 						if (!symbol.is_imported)
 						{
-							if (function.is_inline)
-								AddAttribute(value, LLVMAttributeFunctionIndex, "inlinehint");
-							else
-								AddAttribute(value, LLVMAttributeFunctionIndex, "noinline");
+							if (requires_extra_features)
+							{
+								// Preserve `noinline` whenever the function requires ISA
+								// features not enabled in the baseline target so LLVM never
+								// hoists unsupported instructions across a `cpu_has(...)` guard.
+								if (function.is_inline)
+									AddAttribute(value, LLVMAttributeFunctionIndex, "inlinehint");
+								else
+									AddAttribute(value, LLVMAttributeFunctionIndex, "noinline");
+							}
+							else if (function.is_inline)
+							{
+								AddAttribute(value, LLVMAttributeFunctionIndex, "alwaysinline");
+							}
 						}
 					}
 					else if (!symbol.is_imported && function.is_inline)
@@ -3716,6 +3907,2331 @@ namespace Rhenium
 					    || declaration->function->is_lemma)
 						continue;
 					EmitFunction(*declaration->function);
+				}
+			}
+
+			void EmitCheckedExportWrappers()
+			{
+				// Status codes matching `rhenium_checked_status_t` in `ForeignABI.cpp`.
+				constexpr std::uint64_t kStatusOk           = 0;
+				constexpr std::uint64_t kStatusNullPointer  = 1;
+				constexpr std::uint64_t kStatusOverlap      = 2;
+				constexpr std::uint64_t kStatusPrecondition = 3;
+				constexpr std::uint64_t kStatusRefinement   = 4;
+				constexpr std::uint64_t kStatusSizeOverflow = 5;
+				constexpr std::uint64_t kStatusMisaligned   = 6;
+
+				LLVMTypeRef i1_ty  = LLVM().LLVMInt1TypeInContext(m_context.get());
+				LLVMTypeRef i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+				LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVMTypeRef i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+				const unsigned ptr_bits =
+					LLVM().LLVMPointerSize(m_target_data.get()) * 8u;
+				LLVMTypeRef ptr_int_ty =
+					LLVM().LLVMIntTypeInContext(m_context.get(), ptr_bits > 0 ? ptr_bits : 64u);
+
+				for (const auto& declaration: m_ast.declarations)
+				{
+					if (declaration->kind != Decl::Kind::Function || !declaration->function
+					    || declaration->function->is_extern || declaration->function->is_spec
+					    || declaration->function->is_lemma
+					    || declaration->function->export_linkage != ExportLinkage::C)
+						continue;
+					const FunctionDecl& function = *declaration->function;
+					const auto          sym_it   = m_semantics.functions.find(function.name);
+					if (sym_it == m_semantics.functions.end())
+						continue;
+					const FunctionSymbol& symbol = sym_it->second;
+					const auto            fn_it  = m_functions.find(function.name);
+					const auto            ft_it  = m_function_types.find(function.name);
+					if (fn_it == m_functions.end() || ft_it == m_function_types.end())
+						continue;
+
+					// Fail closed if `export c` requires target features not enabled in baseline.
+					for (const std::string& feat: function.target_features)
+					{
+						if (!BaselineTargetHasFeature(feat))
+						{
+							AddError(
+								function.span,
+								"cannot emit `--checked-exports` wrapper for `" + function.name
+									+ "` requiring non-baseline target_feature `" + feat + "`",
+								"compile with matching `--mcpu`/`--mattr` or dispatch internally via `cpu_has`"
+							);
+							break;
+						}
+					}
+					if (HasErrors(m_diagnostics))
+						continue;
+
+					const std::string wrapper_name = symbol.link_name + "_checked";
+					if (LLVM().LLVMGetNamedGlobal(m_module.get(), wrapper_name.c_str()) != nullptr
+					    || LLVM().LLVMGetNamedFunction(m_module.get(), wrapper_name.c_str())
+					           != nullptr)
+					{
+						AddError(
+							function.span,
+							"checked export wrapper symbol `" + wrapper_name
+								+ "` collides with an existing declaration"
+						);
+						continue;
+					}
+
+					const bool has_ret = symbol.return_type.kind != Type::Kind::Void;
+					std::vector<LLVMTypeRef> wrapper_param_tys;
+					for (const ParameterSymbol& parameter: symbol.parameters)
+					{
+						if (parameter.out)
+							wrapper_param_tys.push_back(ptr_ty);
+						else if (parameter.type.kind == Type::Kind::Slice)
+						{
+							wrapper_param_tys.push_back(ptr_ty);
+							wrapper_param_tys.push_back(i64_ty);
+						}
+						else
+							wrapper_param_tys.push_back(LowerType(parameter.type));
+					}
+					if (has_ret)
+						wrapper_param_tys.push_back(ptr_ty);
+
+					LLVMTypeRef wrapper_fn_ty = LLVM().LLVMFunctionType(
+						i32_ty,
+						wrapper_param_tys.data(),
+						static_cast<unsigned>(wrapper_param_tys.size()),
+						false
+					);
+					LLVMValueRef wrapper_fn = LLVM().LLVMAddFunction(
+						m_module.get(), wrapper_name.c_str(), wrapper_fn_ty
+					);
+					// CRITICAL SOUNDNESS INVARIANT: NEVER add `noalias`, `nonnull`, `readonly`,
+					// or `dereferenceable` attributes to `<sym>_checked` parameters! Hostile C
+					// callers may pass NULL or overlapping buffers and MUST be rejected safely.
+					// Preserve only C-ABI scalar signext/zeroext attributes.
+					{
+						unsigned idx = 0;
+						for (const ParameterSymbol& parameter: symbol.parameters)
+						{
+							LLVMValueRef arg = LLVM().LLVMGetParam(wrapper_fn, idx);
+							LLVM().LLVMSetValueName2(
+								arg, parameter.name.c_str(), parameter.name.size()
+							);
+							if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+								if (const char* ext = ExtensionAttribute(parameter.type))
+									AddAttribute(wrapper_fn, idx + 1, ext);
+							++idx;
+							if (!parameter.out && parameter.type.kind == Type::Kind::Slice)
+							{
+								LLVMValueRef      len_arg  = LLVM().LLVMGetParam(wrapper_fn, idx);
+								const std::string len_name = parameter.name + ".len";
+								LLVM().LLVMSetValueName2(
+									len_arg, len_name.c_str(), len_name.size()
+								);
+								++idx;
+							}
+						}
+						if (has_ret)
+						{
+							LLVMValueRef out_arg = LLVM().LLVMGetParam(wrapper_fn, idx);
+							LLVM().LLVMSetValueName2(out_arg, "out_result", 10);
+						}
+					}
+					if (!m_resolved_cpu.empty() && m_resolved_cpu != "generic")
+					{
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							wrapper_fn, "target-cpu", m_resolved_cpu.c_str()
+						);
+						const bool is_abstract_x86_level =
+							m_resolved_cpu == "x86-64" || m_resolved_cpu == "x86-64-v2"
+							|| m_resolved_cpu == "x86-64-v3" || m_resolved_cpu == "x86-64-v4";
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							wrapper_fn,
+							"tune-cpu",
+							is_abstract_x86_level ? "generic" : m_resolved_cpu.c_str()
+						);
+					}
+					if (!m_resolved_features.empty())
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							wrapper_fn, "target-features", m_resolved_features.c_str()
+						);
+
+					LLVM().LLVMSetCurrentDebugLocation2(m_builder.get(), nullptr);
+
+					LLVMBasicBlockRef entry_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "entry"
+					);
+					LLVMBasicBlockRef fail_null_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "fail.null"
+					);
+					LLVMBasicBlockRef fail_overlap_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "fail.overlap"
+					);
+					LLVMBasicBlockRef fail_precond_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "fail.precond"
+					);
+					LLVMBasicBlockRef fail_refine_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "fail.refine"
+					);
+					LLVMBasicBlockRef fail_overflow_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "fail.overflow"
+					);
+					LLVMBasicBlockRef fail_misaligned_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "fail.misaligned"
+					);
+
+					auto populate_fail = [&](LLVMBasicBlockRef bb, std::uint64_t code)
+					{
+						LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), bb);
+						LLVM().LLVMBuildRet(
+							m_builder.get(), LLVM().LLVMConstInt(i32_ty, code, false)
+						);
+					};
+					populate_fail(fail_null_bb, kStatusNullPointer);
+					populate_fail(fail_overlap_bb, kStatusOverlap);
+					populate_fail(fail_precond_bb, kStatusPrecondition);
+					populate_fail(fail_refine_bb, kStatusRefinement);
+					populate_fail(fail_overflow_bb, kStatusSizeOverflow);
+					populate_fail(fail_misaligned_bb, kStatusMisaligned);
+
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), entry_bb);
+
+					auto create_wrapper_entry_alloca = [&](LLVMTypeRef ll_ty, const char* name)
+						-> LLVMValueRef
+					{
+						BuilderPtr ab(LLVM().LLVMCreateBuilderInContext(m_context.get()));
+						if (LLVMValueRef first = LLVM().LLVMGetFirstInstruction(entry_bb))
+							LLVM().LLVMPositionBuilderBefore(ab.get(), first);
+						else
+							LLVM().LLVMPositionBuilderAtEnd(ab.get(), entry_bb);
+						return LLVM().LLVMBuildAlloca(ab.get(), ll_ty, name);
+					};
+
+					auto checked_type_align = [&](const Type& ty) -> std::uint64_t
+					{
+						if (ty.kind == Type::Kind::Void)
+							return 1;
+						const std::uint64_t llvm_al = LLVM().LLVMABIAlignmentOfType(
+							m_target_data.get(), LowerType(ty)
+						);
+						const std::uint64_t sem_al =
+							static_cast<std::uint64_t>(TypeABIAlignment(ty));
+						return std::max<std::uint64_t>({1, llvm_al, sem_al});
+					};
+
+					auto guard_cond = [&](LLVMValueRef      ok_cond,
+					                      LLVMBasicBlockRef fail_bb,
+					                      const char*       next_name)
+					{
+						LLVMBasicBlockRef next_bb = LLVM().LLVMAppendBasicBlockInContext(
+							m_context.get(), wrapper_fn, next_name
+						);
+						LLVM().LLVMBuildCondBr(m_builder.get(), ok_cond, next_bb, fail_bb);
+						LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), next_bb);
+					};
+
+					struct CheckedParamVal
+					{
+						const ParameterSymbol* sym = nullptr;
+						LLVMValueRef           val = nullptr;
+						LLVMValueRef           ptr = nullptr;
+						LLVMValueRef           len = nullptr;
+					};
+					std::vector<CheckedParamVal>                     checked_params;
+					std::unordered_map<std::string, CheckedParamVal> param_by_name;
+					std::vector<LLVMValueRef>                        kernel_args;
+					{
+						unsigned idx = 0;
+						for (const ParameterSymbol& parameter: symbol.parameters)
+						{
+							CheckedParamVal cp;
+							cp.sym = &parameter;
+							if (parameter.out)
+							{
+								cp.ptr = LLVM().LLVMGetParam(wrapper_fn, idx++);
+								kernel_args.push_back(cp.ptr);
+							}
+							else if (parameter.type.kind == Type::Kind::Slice)
+							{
+								cp.ptr = LLVM().LLVMGetParam(wrapper_fn, idx++);
+								cp.len = LLVM().LLVMGetParam(wrapper_fn, idx++);
+								kernel_args.push_back(cp.ptr);
+								kernel_args.push_back(cp.len);
+							}
+							else
+							{
+								cp.val = LLVM().LLVMGetParam(wrapper_fn, idx++);
+								kernel_args.push_back(cp.val);
+							}
+							checked_params.push_back(cp);
+							param_by_name.emplace(parameter.name, cp);
+						}
+					}
+					LLVMValueRef out_result_ptr =
+						has_ret ? LLVM().LLVMGetParam(
+									  wrapper_fn, static_cast<unsigned>(kernel_args.size())
+								  )
+						        : nullptr;
+
+					struct CheckedRegion
+					{
+						LLVMValueRef start      = nullptr;
+						LLVMValueRef end        = nullptr;
+						LLVMValueRef nonempty   = nullptr;
+						bool         is_mutable = false;
+						bool         is_noalias = false;
+					};
+					std::vector<CheckedRegion> regions;
+					LLVMValueRef               null_ptr = LLVM().LLVMConstNull(ptr_ty);
+					LLVMValueRef               zero_i64 = LLVM().LLVMConstInt(i64_ty, 0, false);
+					LLVMValueRef               max_i63  = LLVM().LLVMConstInt(
+                        i64_ty, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
+                        false
+                    );
+
+					auto emit_uadd_ov_i64 = [&](LLVMValueRef a, LLVMValueRef b,
+					                            const char* name)
+						-> std::pair<LLVMValueRef, LLVMValueRef>
+					{
+						LLVMTypeRef flds[2] = {ptr_int_ty, i1_ty};
+						LLVMTypeRef ov_ty =
+							LLVM().LLVMStructTypeInContext(m_context.get(), flds, 2, 0);
+						const std::string iname =
+							"llvm.uadd.with.overflow.i" + std::to_string(ptr_bits > 0 ? ptr_bits : 64u);
+						LLVMValueRef res = EmitIntrinsicCall(
+							iname, ov_ty, {ptr_int_ty, ptr_int_ty}, {a, b}, name
+						);
+						return {
+							LLVM().LLVMBuildExtractValue(m_builder.get(), res, 0, "uadd.val"),
+							LLVM().LLVMBuildExtractValue(m_builder.get(), res, 1, "uadd.ov"),
+						};
+					};
+					auto emit_umul_ov_i64 = [&](LLVMValueRef a, LLVMValueRef b,
+					                            const char* name)
+						-> std::pair<LLVMValueRef, LLVMValueRef>
+					{
+						LLVMTypeRef flds[2] = {i64_ty, i1_ty};
+						LLVMTypeRef ov_ty =
+							LLVM().LLVMStructTypeInContext(m_context.get(), flds, 2, 0);
+						LLVMValueRef res = EmitIntrinsicCall(
+							"llvm.umul.with.overflow.i64", ov_ty, {i64_ty, i64_ty}, {a, b}, name
+						);
+						return {
+							LLVM().LLVMBuildExtractValue(m_builder.get(), res, 0, "umul.val"),
+							LLVM().LLVMBuildExtractValue(m_builder.get(), res, 1, "umul.ov"),
+						};
+					};
+					auto cast_to_ptr_int = [&](LLVMValueRef v64) -> LLVMValueRef
+					{
+						if (ptr_int_ty == i64_ty)
+							return v64;
+						return LLVM().LLVMBuildIntCast2(
+							m_builder.get(), v64, ptr_int_ty, false, "len.pi"
+						);
+					};
+
+					auto guard_aligned = [&](LLVMValueRef  addr_int,
+					                         LLVMValueRef  cond_needed,
+					                         std::uint64_t align,
+					                         const char*   next_name)
+					{
+						if (align <= 1 || (align & (align - 1)) != 0)
+							return;
+						LLVMValueRef mask = LLVM().LLVMConstInt(ptr_int_ty, align - 1, false);
+						LLVMValueRef rem =
+							LLVM().LLVMBuildAnd(m_builder.get(), addr_int, mask, "al.rem");
+						LLVMValueRef is_al = LLVM().LLVMBuildICmp(
+							m_builder.get(),
+							LLVMIntEQ,
+							rem,
+							LLVM().LLVMConstInt(ptr_int_ty, 0, false),
+							"al.ok"
+						);
+						LLVMValueRef ok =
+							cond_needed
+								? LLVM().LLVMBuildOr(
+									  m_builder.get(),
+									  LLVM().LLVMBuildNot(m_builder.get(), cond_needed, "al.skip"),
+									  is_al,
+									  "al.chk"
+								  )
+								: is_al;
+						guard_cond(ok, fail_misaligned_bb, next_name);
+					};
+
+					// Step 1: Non-null `out_result` and `out` parameters + alignment + address-wrap checks.
+					auto register_fixed_ptr_region = [&](LLVMValueRef  ptr_val,
+					                                     std::uint64_t byte_size,
+					                                     std::uint64_t align,
+					                                     bool          is_mutable,
+					                                     bool          is_noalias)
+					{
+						LLVMValueRef not_null = LLVM().LLVMBuildICmp(
+							m_builder.get(), LLVMIntNE, ptr_val, null_ptr, "out.nn"
+						);
+						guard_cond(not_null, fail_null_bb, "out.ok");
+						LLVMValueRef start_i = LLVM().LLVMBuildPtrToInt(
+							m_builder.get(), ptr_val, ptr_int_ty, "out.addr"
+						);
+						guard_aligned(start_i, nullptr, align, "out.al.ok");
+						LLVMValueRef sz_c =
+							LLVM().LLVMConstInt(ptr_int_ty, byte_size, false);
+						const auto [end_i, wrap_ov] =
+							emit_uadd_ov_i64(start_i, sz_c, "out.end");
+						LLVMValueRef no_wrap =
+							LLVM().LLVMBuildNot(m_builder.get(), wrap_ov, "out.nowrap");
+						guard_cond(no_wrap, fail_overflow_bb, "out.range.ok");
+						regions.push_back(CheckedRegion{
+							start_i,
+							end_i,
+							LLVM().LLVMConstInt(i1_ty, byte_size > 0 ? 1 : 0, false),
+							is_mutable,
+							is_noalias,
+						});
+					};
+
+					if (has_ret)
+					{
+						const std::uint64_t ret_sz = LLVM().LLVMABISizeOfType(
+							m_target_data.get(), LowerType(symbol.return_type)
+						);
+						const std::uint64_t ret_al = checked_type_align(symbol.return_type);
+						register_fixed_ptr_region(out_result_ptr, ret_sz, ret_al, true, true);
+					}
+					for (const CheckedParamVal& cp: checked_params)
+					{
+						if (cp.sym->out)
+						{
+							const std::uint64_t out_sz = LLVM().LLVMABISizeOfType(
+								m_target_data.get(), LowerType(cp.sym->type)
+							);
+							const std::uint64_t out_al = checked_type_align(cp.sym->type);
+							register_fixed_ptr_region(cp.ptr, out_sz, out_al, true, true);
+						}
+					}
+
+					// Step 2: Slice non-null (when len > 0), alignment (when len > 0),
+					//         element-size multiplication overflow, signed GEP limit (`<= INT64_MAX`),
+					//         and pointer address-wrap checks.
+					for (const CheckedParamVal& cp: checked_params)
+					{
+						if (cp.sym->out || cp.sym->type.kind != Type::Kind::Slice
+						    || !cp.sym->type.element)
+							continue;
+						LLVMValueRef nonempty = LLVM().LLVMBuildICmp(
+							m_builder.get(), LLVMIntNE, cp.len, zero_i64, "sl.ne"
+						);
+						LLVMValueRef ptr_nn = LLVM().LLVMBuildICmp(
+							m_builder.get(), LLVMIntNE, cp.ptr, null_ptr, "sl.ptr.nn"
+						);
+						LLVMValueRef empty_or_nn = LLVM().LLVMBuildOr(
+							m_builder.get(),
+							LLVM().LLVMBuildNot(m_builder.get(), nonempty, "sl.empty"),
+							ptr_nn,
+							"sl.null.ok"
+						);
+						guard_cond(empty_or_nn, fail_null_bb, "sl.nn.ok");
+
+						const std::uint64_t elem_sz = LLVM().LLVMABISizeOfType(
+							m_target_data.get(), LowerType(*cp.sym->type.element)
+						);
+						const std::uint64_t elem_al =
+							checked_type_align(*cp.sym->type.element);
+						LLVMValueRef start_i = LLVM().LLVMBuildPtrToInt(
+							m_builder.get(), cp.ptr, ptr_int_ty, "sl.addr"
+						);
+						guard_aligned(start_i, nonempty, elem_al, "sl.al.ok");
+						LLVMValueRef byte_len = zero_i64;
+						if (elem_sz > 0)
+						{
+							const auto [bl, mul_ov] = emit_umul_ov_i64(
+								cp.len,
+								LLVM().LLVMConstInt(i64_ty, elem_sz, false),
+								"sl.bytes"
+							);
+							byte_len = bl;
+							LLVMValueRef fits_gep = LLVM().LLVMBuildICmp(
+								m_builder.get(), LLVMIntULE, byte_len, max_i63, "sl.gep.ok"
+							);
+							LLVMValueRef mul_ok = LLVM().LLVMBuildAnd(
+								m_builder.get(),
+								LLVM().LLVMBuildNot(m_builder.get(), mul_ov, "sl.nomulov"),
+								fits_gep,
+								"sl.sz.ok"
+							);
+							guard_cond(mul_ok, fail_overflow_bb, "sl.sz.pass");
+						}
+						const auto [end_i, add_ov] = emit_uadd_ov_i64(
+							start_i, cast_to_ptr_int(byte_len), "sl.end"
+						);
+						LLVMValueRef bytes_ne = LLVM().LLVMBuildICmp(
+							m_builder.get(), LLVMIntNE, byte_len, zero_i64, "sl.bne"
+						);
+						LLVMValueRef range_ok = LLVM().LLVMBuildOr(
+							m_builder.get(),
+							LLVM().LLVMBuildNot(m_builder.get(), bytes_ne, "sl.bempty"),
+							LLVM().LLVMBuildNot(m_builder.get(), add_ov, "sl.nowrap"),
+							"sl.range.ok"
+						);
+						guard_cond(range_ok, fail_overflow_bb, "sl.range.pass");
+
+						regions.push_back(CheckedRegion{
+							start_i,
+							end_i,
+							bytes_ne,
+							!cp.sym->type.is_const,
+							cp.sym->noalias,
+						});
+					}
+
+					// Step 2b: Alignment checks on non-null raw pointer parameters (`T*`, T != void).
+					for (const CheckedParamVal& cp: checked_params)
+					{
+						if (cp.sym->out || cp.sym->type.kind != Type::Kind::Pointer
+						    || !cp.sym->type.element
+						    || cp.sym->type.element->kind == Type::Kind::Void)
+							continue;
+						const std::uint64_t p_al =
+							checked_type_align(*cp.sym->type.element);
+						if (p_al > 1)
+						{
+							LLVMValueRef p_nn = LLVM().LLVMBuildICmp(
+								m_builder.get(), LLVMIntNE, cp.val, null_ptr, "rp.nn"
+							);
+							LLVMValueRef p_addr = LLVM().LLVMBuildPtrToInt(
+								m_builder.get(), cp.val, ptr_int_ty, "rp.addr"
+							);
+							guard_aligned(p_addr, p_nn, p_al, "rp.al.ok");
+						}
+					}
+
+					// Step 3: Pairwise half-open byte-interval overlap checks for every pair
+					//         involving a mutable slice, `out`, `out_result`, or `noalias` param.
+					for (std::size_t i = 0; i < regions.size(); ++i)
+					{
+						for (std::size_t j = i + 1; j < regions.size(); ++j)
+						{
+							if (!regions[i].is_mutable && !regions[j].is_mutable
+							    && !regions[i].is_noalias && !regions[j].is_noalias)
+								continue;
+							LLVMValueRef both_ne = LLVM().LLVMBuildAnd(
+								m_builder.get(),
+								regions[i].nonempty,
+								regions[j].nonempty,
+								"ov.both"
+							);
+							LLVMValueRef lt1 = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntULT,
+								regions[i].start,
+								regions[j].end,
+								"ov.lt1"
+							);
+							LLVMValueRef lt2 = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntULT,
+								regions[j].start,
+								regions[i].end,
+								"ov.lt2"
+							);
+							LLVMValueRef overlaps = LLVM().LLVMBuildAnd(
+								m_builder.get(),
+								both_ne,
+								LLVM().LLVMBuildAnd(m_builder.get(), lt1, lt2, "ov.int"),
+								"ov.hit"
+							);
+							LLVMValueRef disjoint =
+								LLVM().LLVMBuildNot(m_builder.get(), overlaps, "ov.ok");
+							guard_cond(disjoint, fail_overlap_bb, "ov.pass");
+						}
+					}
+
+					// Overflow-safe, side-effect-free contract & refinement evaluator.
+					// Fails closed at compile time on any unexpressible contract construct.
+					struct EvalEnv
+					{
+						std::optional<std::pair<Type, LLVMValueRef>>                   self_val;
+						std::optional<LLVMValueRef>                                    self_len;
+						std::unordered_map<std::string, std::pair<Type, LLVMValueRef>> fields;
+						LLVMBasicBlockRef                                              fail_bb = nullptr;
+						bool                                                           allow_params = false;
+					};
+					bool contract_error = false;
+
+					auto fail_unsupported = [&](SourceSpan span, const std::string& detail)
+					{
+						if (!contract_error)
+						{
+							AddError(
+								span,
+								"cannot generate `--checked-exports` check for `" + function.name
+									+ "`",
+								detail
+							);
+							contract_error = true;
+						}
+					};
+
+					auto type_contains_raw_ptr = [&](const auto& self, const Type& t,
+					                                 std::unordered_set<std::string>& seen) -> bool
+					{
+						if (t.kind == Type::Kind::Pointer)
+							return true;
+						if (t.kind == Type::Kind::Struct && seen.insert(t.name).second)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit != m_semantics.structs.end())
+								for (const StructFieldSymbol& f: sit->second.fields)
+									if (self(self, f.type, seen))
+										return true;
+						}
+						if (t.element)
+							return self(self, *t.element, seen);
+						return false;
+					};
+
+					// Soundness invariant: if a function mixes ANY raw pointer (parameter or
+					// nested struct field) with ANY mutable slice, `noalias` slice, or `out`
+					// parameter, we cannot verify byte-interval disjointness against an
+					// unbounded raw pointer; fail closed at compile time so LLVM `noalias`
+					// can never be violated by an aliasing raw pointer!
+					{
+						bool has_raw_ptr       = false;
+						bool has_exclusive_mem = false;
+						for (const CheckedParamVal& cp: checked_params)
+						{
+							if (cp.sym->out || cp.sym->noalias
+							    || (cp.sym->type.kind == Type::Kind::Slice
+							        && !cp.sym->type.is_const))
+								has_exclusive_mem = true;
+							std::unordered_set<std::string> rpseen;
+							if (type_contains_raw_ptr(type_contains_raw_ptr, cp.sym->type, rpseen))
+								has_raw_ptr = true;
+						}
+						if (has_raw_ptr && has_exclusive_mem)
+						{
+							fail_unsupported(
+								function.span,
+								"cannot mix raw pointer parameter or field with mutable, "
+								"`noalias`, or `out` parameters in `--checked-exports` because "
+								"raw pointer extent cannot be overlap-checked"
+							);
+						}
+					}
+
+					auto type_contains_secret = [&](const auto& self, const Type& t,
+					                                std::unordered_set<std::string>& seen) -> bool
+					{
+						if (t.is_secret)
+							return true;
+						if (t.kind == Type::Kind::Struct && seen.insert(t.name).second)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit != m_semantics.structs.end())
+								for (const StructFieldSymbol& f: sit->second.fields)
+									if (self(self, f.type, seen))
+										return true;
+						}
+						if (t.element)
+							return self(self, *t.element, seen);
+						return false;
+					};
+
+					auto type_contains_value_bool =
+						[&](const auto& self, const Type& t,
+						    std::unordered_set<std::string>& seen) -> bool
+					{
+						if (t.kind == Type::Kind::Bool)
+							return true;
+						if (t.kind == Type::Kind::Array && t.element)
+							return self(self, *t.element, seen);
+						if (t.kind == Type::Kind::Struct && seen.insert(t.name).second)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit != m_semantics.structs.end())
+								for (const StructFieldSymbol& f: sit->second.fields)
+									if (self(self, f.type, seen))
+										return true;
+						}
+						return false;
+					};
+
+					auto type_needs_value_refinement =
+						[&](const auto& self, const Type& t,
+						    std::unordered_set<std::string>& seen) -> bool
+					{
+						if (t.kind == Type::Kind::Bool || t.kind == Type::Kind::Enum
+						    || !t.refinement.empty())
+							return true;
+						if (t.kind == Type::Kind::Struct && seen.insert(t.name).second)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit != m_semantics.structs.end())
+							{
+								if (sit->second.declaration
+								    && !sit->second.declaration->invariants.empty())
+									return true;
+								for (const StructFieldSymbol& f: sit->second.fields)
+									if (self(self, f.type, seen))
+										return true;
+							}
+						}
+						if (t.element)
+							return self(self, *t.element, seen);
+						return false;
+					};
+
+					// Includes both value refinements/invariants/enums/bools AND typed pointer
+					// fields requiring ABI alignment validation inside slice/out elements.
+					auto type_needs_elem_check = [&](const auto& self, const Type& t,
+					                                 std::unordered_set<std::string>& seen) -> bool
+					{
+						if (t.kind == Type::Kind::Bool || t.kind == Type::Kind::Enum
+						    || !t.refinement.empty())
+							return true;
+						if (t.kind == Type::Kind::Pointer && t.element)
+						{
+							if (t.element->kind != Type::Kind::Void
+							    && checked_type_align(*t.element) > 1)
+								return true;
+							std::unordered_set<std::string> pseen;
+							return type_needs_value_refinement(
+								type_needs_value_refinement, *t.element, pseen
+							);
+						}
+						if (t.kind == Type::Kind::Struct && seen.insert(t.name).second)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit != m_semantics.structs.end())
+							{
+								if (sit->second.declaration
+								    && !sit->second.declaration->invariants.empty())
+									return true;
+								for (const StructFieldSymbol& f: sit->second.fields)
+									if (self(self, f.type, seen))
+										return true;
+							}
+						}
+						if (t.element)
+							return self(self, *t.element, seen);
+						return false;
+					};
+
+					// Validate every memory-resident `bool` byte is strictly 0 or 1 (`i8 <= 1`)
+					// before loading as LLVM `i1` (prevents non-canonical C `_Bool` bytes).
+					std::function<void(LLVMValueRef, const Type&, LLVMBasicBlockRef)>
+						validate_mem_bools;
+					validate_mem_bools = [&](LLVMValueRef      base_ptr,
+					                         const Type&       t,
+					                         LLVMBasicBlockRef fail_bb)
+					{
+						std::unordered_set<std::string> bseen;
+						if (!type_contains_value_bool(type_contains_value_bool, t, bseen))
+							return;
+						if (t.kind == Type::Kind::Bool)
+						{
+							LLVMValueRef raw =
+								LLVM().LLVMBuildLoad2(m_builder.get(), i8_ty, base_ptr, "b.raw");
+							LLVMValueRef valid = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntULE,
+								raw,
+								LLVM().LLVMConstInt(i8_ty, 1, false),
+								"b.ok"
+							);
+							guard_cond(valid, fail_bb, "b.pass");
+							return;
+						}
+						if (t.kind == Type::Kind::Struct)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit == m_semantics.structs.end())
+								return;
+							LLVMTypeRef st_ll = LowerType(t);
+							for (std::size_t fi = 0; fi < sit->second.fields.size(); ++fi)
+							{
+								const StructFieldSymbol& f = sit->second.fields[fi];
+								std::unordered_set<std::string> fseen;
+								if (!type_contains_value_bool(
+										type_contains_value_bool, f.type, fseen
+									))
+									continue;
+								LLVMValueRef fp = LLVM().LLVMBuildStructGEP2(
+									m_builder.get(),
+									st_ll,
+									base_ptr,
+									static_cast<unsigned>(fi),
+									"bf.p"
+								);
+								validate_mem_bools(fp, f.type, fail_bb);
+							}
+							return;
+						}
+						if (t.kind == Type::Kind::Array && t.element && t.array_length > 0)
+						{
+							LLVMBasicBlockRef pre_bb =
+								LLVM().LLVMGetInsertBlock(m_builder.get());
+							LLVMBasicBlockRef hdr_bb = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(), wrapper_fn, "ba.hdr"
+							);
+							LLVMBasicBlockRef body_bb = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(), wrapper_fn, "ba.body"
+							);
+							LLVMBasicBlockRef done_bb = LLVM().LLVMAppendBasicBlockInContext(
+								m_context.get(), wrapper_fn, "ba.done"
+							);
+							LLVM().LLVMBuildBr(m_builder.get(), hdr_bb);
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), hdr_bb);
+							LLVMValueRef idx_phi =
+								LLVM().LLVMBuildPhi(m_builder.get(), i64_ty, "ba.i");
+							LLVMValueRef more = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntULT,
+								idx_phi,
+								LLVM().LLVMConstInt(i64_ty, t.array_length, false),
+								"ba.more"
+							);
+							LLVM().LLVMBuildCondBr(m_builder.get(), more, body_bb, done_bb);
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_bb);
+							LLVMValueRef ep = LLVM().LLVMBuildGEP2(
+								m_builder.get(),
+								LowerType(*t.element),
+								base_ptr,
+								&idx_phi,
+								1,
+								"ba.p"
+							);
+							validate_mem_bools(ep, *t.element, fail_bb);
+							LLVMValueRef next_i = LLVM().LLVMBuildAdd(
+								m_builder.get(),
+								idx_phi,
+								LLVM().LLVMConstInt(i64_ty, 1, false),
+								"ba.next"
+							);
+							LLVMBasicBlockRef latch_bb =
+								LLVM().LLVMGetInsertBlock(m_builder.get());
+							LLVM().LLVMBuildBr(m_builder.get(), hdr_bb);
+							LLVMValueRef      ivs[2] = {zero_i64, next_i};
+							LLVMBasicBlockRef ibs[2] = {pre_bb, latch_bb};
+							LLVM().LLVMAddIncoming(idx_phi, ivs, ibs, 2);
+							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), done_bb);
+						}
+					};
+
+					auto emit_checked_mem_load = [&](LLVMValueRef      ptr,
+					                                 const Type&       ty,
+					                                 LLVMBasicBlockRef fail_bb) -> LLVMValueRef
+					{
+						if (ty.kind == Type::Kind::Bool)
+						{
+							LLVMValueRef raw =
+								LLVM().LLVMBuildLoad2(m_builder.get(), i8_ty, ptr, "b.raw");
+							LLVMValueRef valid = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntULE,
+								raw,
+								LLVM().LLVMConstInt(i8_ty, 1, false),
+								"b.ok"
+							);
+							guard_cond(valid, fail_bb, "b.pass");
+							return LLVM().LLVMBuildTrunc(m_builder.get(), raw, i1_ty, "b.v");
+						}
+						validate_mem_bools(ptr, ty, fail_bb);
+						return LLVM().LLVMBuildLoad2(m_builder.get(), LowerType(ty), ptr, "el.v");
+					};
+
+					auto is_scalar_type_conversion = [&](const std::string& name) -> bool
+					{
+						if (name == "u8" || name == "u16" || name == "u32" || name == "u64"
+						    || name == "usize" || name == "i8" || name == "i16" || name == "i32"
+						    || name == "i64" || name == "isize" || name == "bool")
+							return true;
+						if (m_semantics.enums.count(name) != 0)
+							return true;
+						if (const auto ait = m_semantics.type_aliases.find(name);
+						    ait != m_semantics.type_aliases.end())
+						{
+							const Type base = ait->second.resolved_type.WithoutSecret();
+							return base.IsConcreteInteger() || base.kind == Type::Kind::Enum
+							    || base == Type::Bool();
+						}
+						return false;
+					};
+
+					auto integer_bounds = [](const Type& ty)
+						-> std::pair<Int128, Int128>
+					{
+						const std::uint32_t w = ty.bit_width;
+						if (ty.is_signed)
+						{
+							const Int128 lo =
+								w >= 64 ? static_cast<Int128>(std::numeric_limits<std::int64_t>::min())
+								        : -(Int128{1} << (w - 1));
+							const Int128 hi =
+								w >= 64 ? static_cast<Int128>(std::numeric_limits<std::int64_t>::max())
+								        : (Int128{1} << (w - 1)) - 1;
+							return {lo, hi};
+						}
+						const Int128 hi =
+							w >= 64 ? static_cast<Int128>(std::numeric_limits<std::uint64_t>::max())
+							        : (Int128{1} << w) - 1;
+						return {0, hi};
+					};
+
+					auto resolve_enum_underlying = [&](const Type& ty) -> Type
+					{
+						if (ty.kind != Type::Kind::Enum)
+							return ty;
+						if (const auto eit = m_semantics.enums.find(ty.name);
+						    eit != m_semantics.enums.end() && eit->second.type.element)
+							return *eit->second.type.element;
+						return Type::Integer(32, false, "u32");
+					};
+
+					auto emit_enum_valid = [&](const Type&       enum_ty,
+					                           LLVMValueRef      val,
+					                           LLVMBasicBlockRef fail_bb)
+					{
+						const auto eit = m_semantics.enums.find(enum_ty.name);
+						if (eit == m_semantics.enums.end() || eit->second.cases.empty())
+						{
+							fail_unsupported(
+								function.span,
+								"unknown or empty enum `" + enum_ty.name + "` in checked export"
+							);
+							return;
+						}
+						LLVMTypeRef  ity = LowerType(enum_ty);
+						LLVMValueRef any = LLVM().LLVMConstInt(i1_ty, 0, false);
+						for (const auto& [cname, cval]: eit->second.cases)
+						{
+							(void)cname;
+							LLVMValueRef eq = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntEQ,
+								val,
+								LLVM().LLVMConstInt(ity, cval, false),
+								"enum.eq"
+							);
+							any = LLVM().LLVMBuildOr(m_builder.get(), any, eq, "enum.any");
+						}
+						guard_cond(any, fail_bb, "enum.ok");
+					};
+
+					auto emit_checked_int_cast = [&](LLVMValueRef      src_val,
+					                                 const Type&       src_raw,
+					                                 const Type&       dst_raw,
+					                                 LLVMBasicBlockRef fail_bb) -> LLVMValueRef
+					{
+						const Type src_ty = resolve_enum_underlying(src_raw);
+						const Type dst_ty = resolve_enum_underlying(dst_raw);
+						LLVMTypeRef dst_ll = LowerType(dst_ty);
+						if (dst_ty == Type::Bool())
+						{
+							if (src_ty == Type::Bool())
+								return src_val;
+							LLVMTypeRef src_ll = LowerType(src_ty);
+							return LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								LLVMIntNE,
+								src_val,
+								LLVM().LLVMConstInt(src_ll, 0, false),
+								"to.bool"
+							);
+						}
+						if (src_ty == Type::Bool())
+							return LLVM().LLVMBuildZExt(m_builder.get(), src_val, dst_ll, "b2i");
+						const auto [s_lo, s_hi] = integer_bounds(src_ty);
+						const auto [d_lo, d_hi] = integer_bounds(dst_ty);
+						LLVMTypeRef src_ll      = LowerType(src_ty);
+						if (s_lo < d_lo)
+						{
+							LLVMValueRef ge_lo = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								src_ty.is_signed ? LLVMIntSGE : LLVMIntUGE,
+								src_val,
+								LLVM().LLVMConstInt(
+									src_ll, static_cast<std::uint64_t>(d_lo), src_ty.is_signed
+								),
+								"cast.ge"
+							);
+							guard_cond(ge_lo, fail_bb, "cast.lo.ok");
+						}
+						if (s_hi > d_hi)
+						{
+							LLVMValueRef le_hi = LLVM().LLVMBuildICmp(
+								m_builder.get(),
+								src_ty.is_signed ? LLVMIntSLE : LLVMIntULE,
+								src_val,
+								LLVM().LLVMConstInt(
+									src_ll, static_cast<std::uint64_t>(d_hi), src_ty.is_signed
+								),
+								"cast.le"
+							);
+							guard_cond(le_hi, fail_bb, "cast.hi.ok");
+						}
+						if (src_ty.bit_width == dst_ty.bit_width)
+							return src_val;
+						if (src_ty.bit_width < dst_ty.bit_width)
+							return src_ty.is_signed
+							         ? LLVM().LLVMBuildSExt(m_builder.get(), src_val, dst_ll, "cast.sx")
+							         : LLVM().LLVMBuildZExt(m_builder.get(), src_val, dst_ll, "cast.zx");
+						return LLVM().LLVMBuildTrunc(m_builder.get(), src_val, dst_ll, "cast.tr");
+					};
+
+					std::function<std::pair<Type, LLVMValueRef>(
+						const Expr&, const Type*, const EvalEnv&
+					)> eval_expr;
+					std::function<void(const Type&, LLVMValueRef, LLVMValueRef, LLVMBasicBlockRef)>
+						check_type_refinements;
+
+					eval_expr = [&](const Expr&    expr,
+					                const Type*    expected_ty,
+					                const EvalEnv& env) -> std::pair<Type, LLVMValueRef>
+					{
+						if (contract_error)
+							return {Type::Error(), nullptr};
+						const ExpressionInfo* info = m_semantics.Get(&expr);
+						Type                  ty   = info ? info->type.WithoutSecret() : Type::Error();
+						if ((ty.IsError() || ty.kind == Type::Kind::UntypedInteger) && expected_ty
+						    && !expected_ty->IsError())
+							ty = expected_ty->WithoutSecret();
+
+						switch (expr.kind)
+						{
+							case Expr::Kind::Bool:
+								return {
+									Type::Bool(),
+									LLVM().LLVMConstInt(i1_ty, expr.bool_value ? 1 : 0, false),
+								};
+							case Expr::Kind::Null:
+								return {ty, LLVM().LLVMConstNull(ptr_ty)};
+							case Expr::Kind::ByteCharacter:
+							case Expr::Kind::Integer:
+								{
+									const Type conc =
+										(ty.IsConcreteInteger() || ty.kind == Type::Kind::Enum)
+											? resolve_enum_underlying(ty)
+											: Type::Integer(64, false, "usize");
+									std::uint64_t bits = expr.integer_value;
+									if (info && info->signed_constant.known)
+										bits = static_cast<std::uint64_t>(
+											info->signed_constant.value
+										);
+									else if (info && info->interval.known
+									         && info->interval.lower == info->interval.upper)
+										bits = info->interval.lower;
+									return {
+										conc,
+										LLVM().LLVMConstInt(
+											LowerType(conc), bits, conc.is_signed
+										),
+									};
+								}
+							case Expr::Kind::EnumShorthand:
+								{
+									if (info && info->interval.known)
+									{
+										const Type ety = ty.kind == Type::Kind::Enum
+										                   ? ty
+										                   : (expected_ty ? *expected_ty : ty);
+										return {
+											ety,
+											LLVM().LLVMConstInt(
+												LowerType(ety), info->interval.lower, false
+											),
+										};
+									}
+									fail_unsupported(
+										expr.span, "unresolvable enum literal in checked contract"
+									);
+									return {Type::Error(), nullptr};
+								}
+							case Expr::Kind::Name:
+								{
+									if (expr.text == "self" && env.self_val.has_value())
+									{
+										std::unordered_set<std::string> sseen;
+										if (type_contains_secret(
+												type_contains_secret, env.self_val->first, sseen
+											))
+										{
+											fail_unsupported(
+												expr.span,
+												"cannot branch on `secret` value `self` in "
+												"`--checked-exports`"
+											);
+											return {Type::Error(), nullptr};
+										}
+										return *env.self_val;
+									}
+									if (expr.text == "len" && env.self_len.has_value())
+										return {
+											Type::Integer(64, false, "usize"), *env.self_len
+										};
+									if (const auto fit = env.fields.find(expr.text);
+									    fit != env.fields.end())
+									{
+										std::unordered_set<std::string> sseen;
+										if (type_contains_secret(
+												type_contains_secret, fit->second.first, sseen
+											))
+										{
+											fail_unsupported(
+												expr.span,
+												"cannot branch on `secret` field `" + expr.text
+													+ "` in `--checked-exports`"
+											);
+											return {Type::Error(), nullptr};
+										}
+										return fit->second;
+									}
+									if (env.allow_params)
+									{
+										if (const auto pit = param_by_name.find(expr.text);
+										    pit != param_by_name.end())
+										{
+											std::unordered_set<std::string> sseen;
+											if (type_contains_secret(
+													type_contains_secret, pit->second.sym->type,
+													sseen
+												))
+											{
+												fail_unsupported(
+													expr.span,
+													"cannot branch on `secret` parameter `"
+														+ expr.text + "` in `--checked-exports`"
+												);
+												return {Type::Error(), nullptr};
+											}
+											if (pit->second.sym->out)
+											{
+												LLVMValueRef loaded = emit_checked_mem_load(
+													pit->second.ptr,
+													pit->second.sym->type,
+													env.fail_bb
+												);
+												return {pit->second.sym->type, loaded};
+											}
+											if (pit->second.sym->type.kind == Type::Kind::Slice)
+											{
+												fail_unsupported(
+													expr.span,
+													"bare slice `" + expr.text
+														+ "` cannot be evaluated as a scalar"
+												);
+												return {Type::Error(), nullptr};
+											}
+											return {pit->second.sym->type, pit->second.val};
+										}
+									}
+									// Constant scalar globals (`const usize kMax = ...`).
+									if (info && info->signed_constant.known && ty.IsConcreteInteger())
+										return {
+											ty,
+											LLVM().LLVMConstInt(
+												LowerType(ty),
+												static_cast<std::uint64_t>(
+													info->signed_constant.value
+												),
+												ty.is_signed
+											),
+										};
+									if (info && info->interval.known
+									    && info->interval.lower == info->interval.upper
+									    && (ty.IsConcreteInteger() || ty.kind == Type::Kind::Enum
+									        || ty == Type::Bool()))
+										return {
+											ty,
+											LLVM().LLVMConstInt(
+												LowerType(ty), info->interval.lower, ty.is_signed
+											),
+										};
+									fail_unsupported(
+										expr.span,
+										"unsupported identifier `" + expr.text
+											+ "` in checked contract"
+									);
+									return {Type::Error(), nullptr};
+								}
+							case Expr::Kind::Sizeof:
+							case Expr::Kind::Alignof:
+								if (info && info->interval.known
+								    && info->interval.lower == info->interval.upper)
+									return {
+										Type::Integer(64, false, "usize"),
+										LLVM().LLVMConstInt(i64_ty, info->interval.lower, false),
+									};
+								fail_unsupported(expr.span, "unresolvable sizeof/alignof");
+								return {Type::Error(), nullptr};
+							case Expr::Kind::Member:
+								{
+									if (!expr.first)
+									{
+										fail_unsupported(expr.span, "invalid member expression");
+										return {Type::Error(), nullptr};
+									}
+									if (expr.text == "len")
+									{
+										if (expr.first->kind == Expr::Kind::Name)
+										{
+											if (expr.first->text == "self" && env.self_len.has_value())
+												return {
+													Type::Integer(64, false, "usize"), *env.self_len
+												};
+											if (const auto fit = env.fields.find(expr.first->text);
+											    fit != env.fields.end()
+											    && fit->second.first.kind == Type::Kind::Array)
+												return {
+													Type::Integer(64, false, "usize"),
+													LLVM().LLVMConstInt(
+														i64_ty,
+														fit->second.first.array_length,
+														false
+													),
+												};
+											if (env.allow_params)
+											{
+												if (const auto pit =
+												        param_by_name.find(expr.first->text);
+												    pit != param_by_name.end()
+												    && !pit->second.sym->out
+												    && pit->second.sym->type.kind
+												           == Type::Kind::Slice)
+													return {
+														Type::Integer(64, false, "usize"),
+														pit->second.len,
+													};
+											}
+										}
+										const ExpressionInfo* base_info =
+											m_semantics.Get(expr.first.get());
+										if (base_info
+										    && base_info->type.kind == Type::Kind::Array)
+											return {
+												Type::Integer(64, false, "usize"),
+												LLVM().LLVMConstInt(
+													i64_ty, base_info->type.array_length, false
+												),
+											};
+									}
+									// Enum qualified literal (`Mode.on`) or constant expression.
+									if (info && info->interval.known
+									    && info->interval.lower == info->interval.upper
+									    && (ty.kind == Type::Kind::Enum || ty.IsConcreteInteger()))
+										return {
+											ty,
+											LLVM().LLVMConstInt(
+												LowerType(ty), info->interval.lower, ty.is_signed
+											),
+										};
+									const auto [base_ty, base_val] =
+										eval_expr(*expr.first, nullptr, env);
+									if (contract_error || !base_val)
+										return {Type::Error(), nullptr};
+									if (base_ty.kind == Type::Kind::Struct)
+									{
+										const auto sit = m_semantics.structs.find(base_ty.name);
+										if (sit != m_semantics.structs.end())
+										{
+											for (std::size_t fi = 0;
+											     fi < sit->second.fields.size(); ++fi)
+											{
+												if (sit->second.fields[fi].name == expr.text)
+												{
+													std::unordered_set<std::string> sseen;
+													if (type_contains_secret(
+															type_contains_secret,
+															sit->second.fields[fi].type,
+															sseen
+														))
+													{
+														fail_unsupported(
+															expr.span,
+															"cannot branch on `secret` field `."
+																+ expr.text
+																+ "` in `--checked-exports`"
+														);
+														return {Type::Error(), nullptr};
+													}
+													LLVMValueRef fv = LLVM().LLVMBuildExtractValue(
+														m_builder.get(),
+														base_val,
+														static_cast<unsigned>(fi),
+														"fld"
+													);
+													return {sit->second.fields[fi].type, fv};
+												}
+											}
+										}
+									}
+									fail_unsupported(
+										expr.span,
+										"unsupported member access `." + expr.text
+											+ "` in checked contract"
+									);
+									return {Type::Error(), nullptr};
+								}
+							case Expr::Kind::Index:
+								{
+									if (!env.allow_params || !expr.first || !expr.second
+									    || expr.first->kind != Expr::Kind::Name)
+									{
+										fail_unsupported(
+											expr.span,
+											"only direct slice parameter indexing in `requires` is "
+											"supported in `--checked-exports`"
+										);
+										return {Type::Error(), nullptr};
+									}
+									const auto pit = param_by_name.find(expr.first->text);
+									if (pit == param_by_name.end() || pit->second.sym->out
+									    || pit->second.sym->type.kind != Type::Kind::Slice
+									    || !pit->second.sym->type.element)
+									{
+										fail_unsupported(
+											expr.span,
+											"indexing non-slice `" + expr.first->text
+												+ "` is not supported in `--checked-exports`"
+										);
+										return {Type::Error(), nullptr};
+									}
+									{
+										std::unordered_set<std::string> sseen;
+										if (type_contains_secret(
+												type_contains_secret,
+												*pit->second.sym->type.element,
+												sseen
+											))
+										{
+											fail_unsupported(
+												expr.span,
+												"cannot branch on `secret` slice element `"
+													+ expr.first->text + "[...]` in "
+													"`--checked-exports`"
+											);
+											return {Type::Error(), nullptr};
+										}
+									}
+									const Type usize_ty = Type::Integer(64, false, "usize");
+									const auto [idx_ty, idx_val] =
+										eval_expr(*expr.second, &usize_ty, env);
+									if (contract_error || !idx_val || !idx_ty.IsConcreteInteger())
+									{
+										fail_unsupported(
+											expr.span, "invalid index in checked contract"
+										);
+										return {Type::Error(), nullptr};
+									}
+									LLVMValueRef idx64 =
+										emit_checked_int_cast(idx_val, idx_ty, usize_ty, env.fail_bb);
+									LLVMValueRef in_b = LLVM().LLVMBuildICmp(
+										m_builder.get(),
+										LLVMIntULT,
+										idx64,
+										pit->second.len,
+										"idx.ok"
+									);
+									guard_cond(in_b, env.fail_bb, "idx.pass");
+									const Type  elem_ty = *pit->second.sym->type.element;
+									LLVMTypeRef elem_ll = LowerType(elem_ty);
+									LLVMValueRef gep = LLVM().LLVMBuildGEP2(
+										m_builder.get(), elem_ll, pit->second.ptr, &idx64, 1, "el.p"
+									);
+									LLVMValueRef ld =
+										emit_checked_mem_load(gep, elem_ty, env.fail_bb);
+									return {elem_ty, ld};
+								}
+							case Expr::Kind::Range:
+								{
+									if (!env.self_val.has_value() || !expr.first || !expr.second)
+									{
+										fail_unsupported(
+											expr.span, "range expression outside refinement"
+										);
+										return {Type::Error(), nullptr};
+									}
+									const Type s_ty = resolve_enum_underlying(env.self_val->first);
+									if (!s_ty.IsConcreteInteger())
+									{
+										fail_unsupported(
+											expr.span, "non-integer range refinement"
+										);
+										return {Type::Error(), nullptr};
+									}
+									const auto [lo_ty, lo_v] =
+										eval_expr(*expr.first, &s_ty, env);
+									const auto [hi_ty, hi_v] =
+										eval_expr(*expr.second, &s_ty, env);
+									(void)lo_ty;
+									(void)hi_ty;
+									if (contract_error || !lo_v || !hi_v)
+										return {Type::Error(), nullptr};
+									const bool inclusive = (expr.text == "..=");
+									LLVMValueRef ge_lo = LLVM().LLVMBuildICmp(
+										m_builder.get(),
+										s_ty.is_signed ? LLVMIntSGE : LLVMIntUGE,
+										env.self_val->second,
+										lo_v,
+										"rng.lo"
+									);
+									LLVMValueRef cmp_hi = LLVM().LLVMBuildICmp(
+										m_builder.get(),
+										inclusive
+											? (s_ty.is_signed ? LLVMIntSLE : LLVMIntULE)
+											: (s_ty.is_signed ? LLVMIntSLT : LLVMIntULT),
+										env.self_val->second,
+										hi_v,
+										"rng.hi"
+									);
+									return {
+										Type::Bool(),
+										LLVM().LLVMBuildAnd(
+											m_builder.get(), ge_lo, cmp_hi, "rng.ok"
+										),
+									};
+								}
+							case Expr::Kind::Unary:
+								{
+									if (!expr.first)
+									{
+										fail_unsupported(expr.span, "invalid unary expression");
+										return {Type::Error(), nullptr};
+									}
+									if (expr.text == "!")
+									{
+										const Type bty = Type::Bool();
+										const auto [ot, ov] = eval_expr(*expr.first, &bty, env);
+										(void)ot;
+										if (contract_error || !ov)
+											return {Type::Error(), nullptr};
+										return {
+											Type::Bool(),
+											LLVM().LLVMBuildNot(m_builder.get(), ov, "lnot"),
+										};
+									}
+									if (expr.text == "~")
+									{
+										const auto [ot, ov] = eval_expr(*expr.first, &ty, env);
+										if (contract_error || !ov || !ot.IsConcreteInteger())
+										{
+											fail_unsupported(expr.span, "unsupported `~` operand");
+											return {Type::Error(), nullptr};
+										}
+										return {
+											ot,
+											LLVM().LLVMBuildNot(m_builder.get(), ov, "bnot"),
+										};
+									}
+									if (expr.text == "-")
+									{
+										// Fold signed integer constants (including `-INT_MIN`,
+										// e.g. `-128` for `i8` or `-9223372036854775808` for `i64`)
+										// before evaluating the positive magnitude.
+										if (ty.IsConcreteInteger())
+										{
+											const auto [lo, hi] = integer_bounds(ty);
+											if (info && info->signed_constant.known
+											    && info->signed_constant.value >= lo
+											    && info->signed_constant.value <= hi)
+												return {
+													ty,
+													LLVM().LLVMConstInt(
+														LowerType(ty),
+														static_cast<std::uint64_t>(
+															info->signed_constant.value
+														),
+														ty.is_signed
+													),
+												};
+											if (ty.is_signed
+											    && expr.first->kind == Expr::Kind::Integer)
+											{
+												const Int128 neg =
+													-static_cast<Int128>(expr.first->integer_value);
+												if (neg >= lo && neg <= hi)
+													return {
+														ty,
+														LLVM().LLVMConstInt(
+															LowerType(ty),
+															static_cast<std::uint64_t>(neg),
+															true
+														),
+													};
+											}
+										}
+										const auto [ot, ov] = eval_expr(*expr.first, &ty, env);
+										if (contract_error || !ov || !ot.IsConcreteInteger())
+										{
+											fail_unsupported(expr.span, "unsupported unary `-`");
+											return {Type::Error(), nullptr};
+										}
+										LLVMTypeRef ity  = LowerType(ot);
+										LLVMValueRef zero = LLVM().LLVMConstInt(ity, 0, false);
+										LLVMTypeRef flds[2] = {ity, i1_ty};
+										LLVMTypeRef ov_ty = LLVM().LLVMStructTypeInContext(
+											m_context.get(), flds, 2, 0
+										);
+										const std::string iname =
+											(ot.is_signed ? "llvm.ssub.with.overflow.i"
+											              : "llvm.usub.with.overflow.i")
+											+ std::to_string(ot.bit_width);
+										LLVMValueRef r = EmitIntrinsicCall(
+											iname, ov_ty, {ity, ity}, {zero, ov}, "neg.ov"
+										);
+										LLVMValueRef nv = LLVM().LLVMBuildExtractValue(
+											m_builder.get(), r, 0, "neg.v"
+										);
+										LLVMValueRef ovf = LLVM().LLVMBuildExtractValue(
+											m_builder.get(), r, 1, "neg.f"
+										);
+										guard_cond(
+											LLVM().LLVMBuildNot(m_builder.get(), ovf, "neg.ok"),
+											env.fail_bb,
+											"neg.pass"
+										);
+										return {ot, nv};
+									}
+									fail_unsupported(
+										expr.span,
+										"unsupported unary operator `" + expr.text
+											+ "` in checked contract"
+									);
+									return {Type::Error(), nullptr};
+								}
+							case Expr::Kind::Binary:
+								{
+									if (!expr.first || !expr.second)
+									{
+										fail_unsupported(expr.span, "invalid binary expression");
+										return {Type::Error(), nullptr};
+									}
+									// Short-circuit `&&` and `||`.
+									if (expr.text == "&&" || expr.text == "||")
+									{
+										const Type bty = Type::Bool();
+										const auto [lt, lv] = eval_expr(*expr.first, &bty, env);
+										(void)lt;
+										if (contract_error || !lv)
+											return {Type::Error(), nullptr};
+										LLVMBasicBlockRef lhs_bb =
+											LLVM().LLVMGetInsertBlock(m_builder.get());
+										LLVMBasicBlockRef rhs_bb =
+											LLVM().LLVMAppendBasicBlockInContext(
+												m_context.get(), wrapper_fn, "sc.rhs"
+											);
+										LLVMBasicBlockRef merge_bb =
+											LLVM().LLVMAppendBasicBlockInContext(
+												m_context.get(), wrapper_fn, "sc.merge"
+											);
+										const bool is_and = (expr.text == "&&");
+										LLVM().LLVMBuildCondBr(
+											m_builder.get(),
+											lv,
+											is_and ? rhs_bb : merge_bb,
+											is_and ? merge_bb : rhs_bb
+										);
+										LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), rhs_bb);
+										const auto [rt, rv] = eval_expr(*expr.second, &bty, env);
+										(void)rt;
+										if (contract_error || !rv)
+											return {Type::Error(), nullptr};
+										LLVMBasicBlockRef rhs_end_bb =
+											LLVM().LLVMGetInsertBlock(m_builder.get());
+										LLVM().LLVMBuildBr(m_builder.get(), merge_bb);
+										LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_bb);
+										LLVMValueRef phi =
+											LLVM().LLVMBuildPhi(m_builder.get(), i1_ty, "sc.val");
+										LLVMValueRef short_c = LLVM().LLVMConstInt(
+											i1_ty, is_and ? 0 : 1, false
+										);
+										LLVMValueRef      in_vals[2] = {short_c, rv};
+										LLVMBasicBlockRef in_bbs[2]  = {lhs_bb, rhs_end_bb};
+										LLVM().LLVMAddIncoming(phi, in_vals, in_bbs, 2);
+										return {Type::Bool(), phi};
+									}
+
+									const ExpressionInfo* li = m_semantics.Get(expr.first.get());
+									const ExpressionInfo* ri = m_semantics.Get(expr.second.get());
+									Type peer_ty = ty;
+									if (li && !li->type.IsError()
+									    && li->type.kind != Type::Kind::UntypedInteger)
+										peer_ty = li->type.WithoutSecret();
+									else if (ri && !ri->type.IsError()
+									         && ri->type.kind != Type::Kind::UntypedInteger)
+										peer_ty = ri->type.WithoutSecret();
+
+									const bool is_shift =
+										(expr.text == "<<" || expr.text == ">>");
+									const auto [lt, lv] =
+										eval_expr(*expr.first, &peer_ty, env);
+									const Type rhs_exp =
+										is_shift ? Type::Integer(32, false, "u32") : lt;
+									const auto [rt, rv] =
+										eval_expr(*expr.second, &rhs_exp, env);
+									if (contract_error || !lv || !rv)
+										return {Type::Error(), nullptr};
+
+									// Comparisons (pointer, bool, enum, integer).
+									if (expr.text == "==" || expr.text == "!=" || expr.text == "<"
+									    || expr.text == "<=" || expr.text == ">"
+									    || expr.text == ">=")
+									{
+										if (lt.kind == Type::Kind::Pointer
+										    || rt.kind == Type::Kind::Pointer)
+										{
+											if (expr.text != "==" && expr.text != "!=")
+											{
+												fail_unsupported(
+													expr.span,
+													"ordered pointer comparison not supported in "
+													"`--checked-exports`"
+												);
+												return {Type::Error(), nullptr};
+											}
+											return {
+												Type::Bool(),
+												LLVM().LLVMBuildICmp(
+													m_builder.get(),
+													expr.text == "==" ? LLVMIntEQ : LLVMIntNE,
+													lv,
+													rv,
+													"pcmp"
+												),
+											};
+										}
+										const Type ct = resolve_enum_underlying(lt);
+										if (!ct.IsConcreteInteger() && ct != Type::Bool())
+										{
+											fail_unsupported(
+												expr.span,
+												"unsupported comparison operand type `"
+													+ lt.ToString() + "` in checked contract"
+											);
+											return {Type::Error(), nullptr};
+										}
+										LLVMIntPredicate pred = LLVMIntEQ;
+										if (expr.text == "==")
+											pred = LLVMIntEQ;
+										else if (expr.text == "!=")
+											pred = LLVMIntNE;
+										else if (expr.text == "<")
+											pred = ct.is_signed ? LLVMIntSLT : LLVMIntULT;
+										else if (expr.text == "<=")
+											pred = ct.is_signed ? LLVMIntSLE : LLVMIntULE;
+										else if (expr.text == ">")
+											pred = ct.is_signed ? LLVMIntSGT : LLVMIntUGT;
+										else
+											pred = ct.is_signed ? LLVMIntSGE : LLVMIntUGE;
+										return {
+											Type::Bool(),
+											LLVM().LLVMBuildICmp(
+												m_builder.get(), pred, lv, rv, "cmp"
+											),
+										};
+									}
+
+									if (!lt.IsConcreteInteger())
+									{
+										fail_unsupported(
+											expr.span,
+											"non-integer binary operator `" + expr.text
+												+ "` in checked contract"
+										);
+										return {Type::Error(), nullptr};
+									}
+									LLVMTypeRef ity = LowerType(lt);
+									if (expr.text == "+" || expr.text == "-" || expr.text == "*")
+									{
+										const char* op_prefix =
+											expr.text == "+"
+												? (lt.is_signed ? "llvm.sadd.with.overflow.i"
+												                : "llvm.uadd.with.overflow.i")
+											: expr.text == "-"
+												? (lt.is_signed ? "llvm.ssub.with.overflow.i"
+												                : "llvm.usub.with.overflow.i")
+												: (lt.is_signed ? "llvm.smul.with.overflow.i"
+												                : "llvm.umul.with.overflow.i");
+										LLVMTypeRef flds[2] = {ity, i1_ty};
+										LLVMTypeRef ov_ty = LLVM().LLVMStructTypeInContext(
+											m_context.get(), flds, 2, 0
+										);
+										LLVMValueRef r = EmitIntrinsicCall(
+											std::string(op_prefix) + std::to_string(lt.bit_width),
+											ov_ty,
+											{ity, ity},
+											{lv, rv},
+											"arith.ov"
+										);
+										LLVMValueRef av = LLVM().LLVMBuildExtractValue(
+											m_builder.get(), r, 0, "arith.v"
+										);
+										LLVMValueRef ovf = LLVM().LLVMBuildExtractValue(
+											m_builder.get(), r, 1, "arith.f"
+										);
+										guard_cond(
+											LLVM().LLVMBuildNot(m_builder.get(), ovf, "arith.ok"),
+											env.fail_bb,
+											"arith.pass"
+										);
+										return {lt, av};
+									}
+									if (expr.text == "/" || expr.text == "%")
+									{
+										LLVMValueRef nz = LLVM().LLVMBuildICmp(
+											m_builder.get(),
+											LLVMIntNE,
+											rv,
+											LLVM().LLVMConstInt(ity, 0, false),
+											"div.nz"
+										);
+										guard_cond(nz, env.fail_bb, "div.nz.ok");
+										if (lt.is_signed)
+										{
+											const auto [smin, _smax] = integer_bounds(lt);
+											LLVMValueRef is_min = LLVM().LLVMBuildICmp(
+												m_builder.get(),
+												LLVMIntEQ,
+												lv,
+												LLVM().LLVMConstInt(
+													ity, static_cast<std::uint64_t>(smin), true
+												),
+												"div.min"
+											);
+											LLVMValueRef is_m1 = LLVM().LLVMBuildICmp(
+												m_builder.get(),
+												LLVMIntEQ,
+												rv,
+												LLVM().LLVMConstInt(ity, ~std::uint64_t{0}, true),
+												"div.m1"
+											);
+											LLVMValueRef no_ov = LLVM().LLVMBuildNot(
+												m_builder.get(),
+												LLVM().LLVMBuildAnd(
+													m_builder.get(), is_min, is_m1, "div.ov"
+												),
+												"div.noov"
+											);
+											guard_cond(no_ov, env.fail_bb, "div.ov.ok");
+										}
+										LLVMValueRef res =
+											expr.text == "/"
+												? (lt.is_signed
+												       ? LLVM().LLVMBuildSDiv(
+															 m_builder.get(), lv, rv, "sdiv"
+														 )
+												       : LLVM().LLVMBuildUDiv(
+															 m_builder.get(), lv, rv, "udiv"
+														 ))
+												: (lt.is_signed
+												       ? LLVM().LLVMBuildSRem(
+															 m_builder.get(), lv, rv, "srem"
+														 )
+												       : LLVM().LLVMBuildURem(
+															 m_builder.get(), lv, rv, "urem"
+														 ));
+										return {lt, res};
+									}
+									if (expr.text == "&")
+										return {
+											lt, LLVM().LLVMBuildAnd(m_builder.get(), lv, rv, "band")
+										};
+									if (expr.text == "|")
+										return {
+											lt, LLVM().LLVMBuildOr(m_builder.get(), lv, rv, "bor")
+										};
+									if (expr.text == "^")
+										return {
+											lt, LLVM().LLVMBuildXor(m_builder.get(), lv, rv, "bxor")
+										};
+									if (is_shift)
+									{
+										if (!rt.IsConcreteInteger())
+										{
+											fail_unsupported(
+												expr.span, "non-integer shift count in contract"
+											);
+											return {Type::Error(), nullptr};
+										}
+										LLVMValueRef amt =
+											emit_checked_int_cast(rv, rt, lt, env.fail_bb);
+										LLVMValueRef in_rng = LLVM().LLVMBuildICmp(
+											m_builder.get(),
+											LLVMIntULT,
+											amt,
+											LLVM().LLVMConstInt(ity, lt.bit_width, false),
+											"sh.ok"
+										);
+										guard_cond(in_rng, env.fail_bb, "sh.pass");
+										if (expr.text == "<<")
+										{
+											// Checked shift-left: reject losing significant bits.
+											LLVMValueRef shifted = LLVM().LLVMBuildShl(
+												m_builder.get(), lv, amt, "shl"
+											);
+											LLVMValueRef back =
+												lt.is_signed
+													? LLVM().LLVMBuildAShr(
+														  m_builder.get(), shifted, amt, "shl.chk"
+													  )
+													: LLVM().LLVMBuildLShr(
+														  m_builder.get(), shifted, amt, "shl.chk"
+													  );
+											LLVMValueRef exact = LLVM().LLVMBuildICmp(
+												m_builder.get(), LLVMIntEQ, back, lv, "shl.exact"
+											);
+											guard_cond(exact, env.fail_bb, "shl.ok");
+											return {lt, shifted};
+										}
+										LLVMValueRef shr =
+											lt.is_signed
+												? LLVM().LLVMBuildAShr(
+													  m_builder.get(), lv, amt, "ashr"
+												  )
+												: LLVM().LLVMBuildLShr(
+													  m_builder.get(), lv, amt, "lshr"
+												  );
+										return {lt, shr};
+									}
+									fail_unsupported(
+										expr.span,
+										"unsupported binary operator `" + expr.text
+											+ "` in checked contract"
+									);
+									return {Type::Error(), nullptr};
+								}
+							case Expr::Kind::Conditional:
+								{
+									if (!expr.first || !expr.second || !expr.third)
+									{
+										fail_unsupported(expr.span, "invalid ternary expression");
+										return {Type::Error(), nullptr};
+									}
+									const Type bty = Type::Bool();
+									const auto [ct, cv] = eval_expr(*expr.first, &bty, env);
+									(void)ct;
+									if (contract_error || !cv)
+										return {Type::Error(), nullptr};
+									LLVMBasicBlockRef t_bb = LLVM().LLVMAppendBasicBlockInContext(
+										m_context.get(), wrapper_fn, "tern.t"
+									);
+									LLVMBasicBlockRef f_bb = LLVM().LLVMAppendBasicBlockInContext(
+										m_context.get(), wrapper_fn, "tern.f"
+									);
+									LLVMBasicBlockRef m_bb = LLVM().LLVMAppendBasicBlockInContext(
+										m_context.get(), wrapper_fn, "tern.m"
+									);
+									LLVM().LLVMBuildCondBr(m_builder.get(), cv, t_bb, f_bb);
+									LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), t_bb);
+									const auto [tt, tv] = eval_expr(*expr.second, &ty, env);
+									if (contract_error || !tv)
+										return {Type::Error(), nullptr};
+									LLVMBasicBlockRef t_end =
+										LLVM().LLVMGetInsertBlock(m_builder.get());
+									LLVM().LLVMBuildBr(m_builder.get(), m_bb);
+									LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), f_bb);
+									const auto [ft, fv] = eval_expr(*expr.third, &tt, env);
+									(void)ft;
+									if (contract_error || !fv)
+										return {Type::Error(), nullptr};
+									LLVMBasicBlockRef f_end =
+										LLVM().LLVMGetInsertBlock(m_builder.get());
+									LLVM().LLVMBuildBr(m_builder.get(), m_bb);
+									LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), m_bb);
+									LLVMValueRef phi = LLVM().LLVMBuildPhi(
+										m_builder.get(), LowerType(tt), "tern.v"
+									);
+									LLVMValueRef      vals[2] = {tv, fv};
+									LLVMBasicBlockRef bbs[2]  = {t_end, f_end};
+									LLVM().LLVMAddIncoming(phi, vals, bbs, 2);
+									return {tt, phi};
+								}
+							case Expr::Kind::Call:
+								{
+									// Support ONLY explicit scalar/enum/refinement type
+									// conversions (e.g., `usize(w) * usize(h) <= dst.len`).
+									// Fail closed on ALL builtins (`popcnt32`, `ctz32`, ...)
+									// and arbitrary function/`spec` calls.
+									if (expr.first && expr.first->kind == Expr::Kind::Name
+									    && expr.arguments.size() == 1
+									    && is_scalar_type_conversion(expr.first->text)
+									    && m_semantics.resolved_calls.count(&expr) == 0
+									    && m_semantics.functions.count(expr.first->text) == 0
+									    && (ty.IsConcreteInteger() || ty.kind == Type::Kind::Enum
+									        || ty == Type::Bool()))
+									{
+										const auto [at, av] =
+											eval_expr(*expr.arguments[0], nullptr, env);
+										if (contract_error || !av)
+											return {Type::Error(), nullptr};
+										if (!at.IsConcreteInteger() && at.kind != Type::Kind::Enum
+										    && at != Type::Bool())
+										{
+											fail_unsupported(
+												expr.span,
+												"non-scalar conversion operand `" + at.ToString()
+													+ "` in `--checked-exports` contract"
+											);
+											return {Type::Error(), nullptr};
+										}
+										LLVMValueRef converted =
+											emit_checked_int_cast(av, at, ty, env.fail_bb);
+										if (ty.kind == Type::Kind::Enum)
+											emit_enum_valid(ty, converted, env.fail_bb);
+										if (!ty.refinement.empty())
+											check_type_refinements(
+												ty, converted, nullptr, env.fail_bb
+											);
+										return {ty, converted};
+									}
+									fail_unsupported(
+										expr.span,
+										"function, builtin, or spec call in `requires` cannot be "
+										"checked at the C boundary"
+									);
+									return {Type::Error(), nullptr};
+								}
+							default:
+								fail_unsupported(
+									expr.span,
+									"unsupported expression construct in `--checked-exports` "
+									"contract"
+								);
+								return {Type::Error(), nullptr};
+						}
+					};
+
+					check_type_refinements = [&](const Type&       t,
+					                             LLVMValueRef      val,
+					                             LLVMValueRef      len_val,
+					                             LLVMBasicBlockRef fail_bb)
+					{
+						if (contract_error)
+							return;
+						if (t.kind == Type::Kind::Enum && val)
+							emit_enum_valid(t, val, fail_bb);
+						if (!t.refinement.empty())
+						{
+							std::vector<const TypeAliasDecl*> chain;
+							std::unordered_set<std::string>   visited;
+							std::string                       cur = t.refinement;
+							while (!cur.empty() && visited.insert(cur).second)
+							{
+								const auto ait = m_semantics.type_aliases.find(cur);
+								if (ait == m_semantics.type_aliases.end())
+									break;
+								if (ait->second.declaration && ait->second.declaration->predicate)
+									chain.push_back(ait->second.declaration);
+								cur = ait->second.parent_refinement;
+							}
+							// Check parent refinements first, then derived refinements.
+							for (auto it = chain.rbegin(); it != chain.rend() && !contract_error;
+							     ++it)
+							{
+								EvalEnv renv;
+								renv.fail_bb = fail_bb;
+								if (val)
+									renv.self_val = {t.WithoutRefinement(), val};
+								if (len_val)
+									renv.self_len = len_val;
+								const Type bty = Type::Bool();
+								const auto [pt, pv] =
+									eval_expr(*(*it)->predicate, &bty, renv);
+								(void)pt;
+								if (contract_error || !pv)
+									return;
+								guard_cond(pv, fail_bb, "ref.ok");
+							}
+						}
+						if (t.kind == Type::Kind::Pointer && t.element)
+						{
+							std::unordered_set<std::string> pseen;
+							if (type_needs_value_refinement(
+									type_needs_value_refinement, *t.element, pseen
+								))
+							{
+								fail_unsupported(
+									function.span,
+									"raw pointer field or element with refined, enum, bool, or "
+									"invariant pointee cannot be validated without length"
+								);
+								return;
+							}
+							if (val && t.element->kind != Type::Kind::Void)
+							{
+								const std::uint64_t p_al = checked_type_align(*t.element);
+								if (p_al > 1)
+								{
+									LLVMValueRef p_nn = LLVM().LLVMBuildICmp(
+										m_builder.get(), LLVMIntNE, val, null_ptr, "pf.nn"
+									);
+									LLVMValueRef p_addr = LLVM().LLVMBuildPtrToInt(
+										m_builder.get(), val, ptr_int_ty, "pf.addr"
+									);
+									guard_aligned(p_addr, p_nn, p_al, "pf.al.ok");
+								}
+							}
+							return;
+						}
+						if (t.kind == Type::Kind::Array && t.element && val)
+						{
+							std::unordered_set<std::string> aseen;
+							if (type_needs_elem_check(type_needs_elem_check, *t.element, aseen))
+							{
+								if (t.array_length <= 16)
+								{
+									for (std::uint64_t ei = 0;
+									     ei < t.array_length && !contract_error; ++ei)
+									{
+										LLVMValueRef ev = LLVM().LLVMBuildExtractValue(
+											m_builder.get(),
+											val,
+											static_cast<unsigned>(ei),
+											"ae"
+										);
+										check_type_refinements(*t.element, ev, nullptr, fail_bb);
+									}
+								}
+								else
+								{
+									LLVMValueRef tmp =
+										create_wrapper_entry_alloca(LowerType(t), "arr.chk");
+									LLVM().LLVMBuildStore(m_builder.get(), val, tmp);
+									LLVMBasicBlockRef pre_bb =
+										LLVM().LLVMGetInsertBlock(m_builder.get());
+									LLVMBasicBlockRef hdr_bb =
+										LLVM().LLVMAppendBasicBlockInContext(
+											m_context.get(), wrapper_fn, "ae.hdr"
+										);
+									LLVMBasicBlockRef body_bb =
+										LLVM().LLVMAppendBasicBlockInContext(
+											m_context.get(), wrapper_fn, "ae.body"
+										);
+									LLVMBasicBlockRef done_bb =
+										LLVM().LLVMAppendBasicBlockInContext(
+											m_context.get(), wrapper_fn, "ae.done"
+										);
+									LLVM().LLVMBuildBr(m_builder.get(), hdr_bb);
+									LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), hdr_bb);
+									LLVMValueRef idx_phi =
+										LLVM().LLVMBuildPhi(m_builder.get(), i64_ty, "ae.i");
+									LLVMValueRef more = LLVM().LLVMBuildICmp(
+										m_builder.get(),
+										LLVMIntULT,
+										idx_phi,
+										LLVM().LLVMConstInt(i64_ty, t.array_length, false),
+										"ae.more"
+									);
+									LLVM().LLVMBuildCondBr(
+										m_builder.get(), more, body_bb, done_bb
+									);
+									LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_bb);
+									LLVMTypeRef  el_ll = LowerType(*t.element);
+									LLVMValueRef ep = LLVM().LLVMBuildGEP2(
+										m_builder.get(), el_ll, tmp, &idx_phi, 1, "ae.p"
+									);
+									LLVMValueRef ev = LLVM().LLVMBuildLoad2(
+										m_builder.get(), el_ll, ep, "ae.v"
+									);
+									check_type_refinements(*t.element, ev, nullptr, fail_bb);
+									if (!contract_error)
+									{
+										LLVMValueRef next_i = LLVM().LLVMBuildAdd(
+											m_builder.get(),
+											idx_phi,
+											LLVM().LLVMConstInt(i64_ty, 1, false),
+											"ae.next"
+										);
+										LLVMBasicBlockRef latch_bb =
+											LLVM().LLVMGetInsertBlock(m_builder.get());
+										LLVM().LLVMBuildBr(m_builder.get(), hdr_bb);
+										LLVMValueRef      ivs[2] = {zero_i64, next_i};
+										LLVMBasicBlockRef ibs[2] = {pre_bb, latch_bb};
+										LLVM().LLVMAddIncoming(idx_phi, ivs, ibs, 2);
+										LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), done_bb);
+									}
+								}
+							}
+							return;
+						}
+						if (t.kind == Type::Kind::Struct && val)
+						{
+							const auto sit = m_semantics.structs.find(t.name);
+							if (sit != m_semantics.structs.end())
+							{
+								EvalEnv senv;
+								senv.fail_bb = fail_bb;
+								for (std::size_t fi = 0; fi < sit->second.fields.size(); ++fi)
+								{
+									const StructFieldSymbol& f = sit->second.fields[fi];
+									LLVMValueRef fv = LLVM().LLVMBuildExtractValue(
+										m_builder.get(), val, static_cast<unsigned>(fi), "sf"
+									);
+									LLVMValueRef f_len =
+										f.type.kind == Type::Kind::Array
+											? LLVM().LLVMConstInt(
+												  i64_ty, f.type.array_length, false
+											  )
+											: nullptr;
+									check_type_refinements(f.type, fv, f_len, fail_bb);
+									senv.fields.emplace(f.name, std::make_pair(f.type, fv));
+								}
+								if (sit->second.declaration)
+								{
+									const Type bty = Type::Bool();
+									for (const auto& inv: sit->second.declaration->invariants)
+									{
+										if (contract_error)
+											return;
+										const auto [it, iv] = eval_expr(*inv, &bty, senv);
+										(void)it;
+										if (contract_error || !iv)
+											return;
+										guard_cond(iv, fail_bb, "sinv.ok");
+									}
+								}
+							}
+						}
+					};
+
+					// Step 4: Validate parameter refinements, enums, `bool` memory bytes,
+					//         struct invariants, `out` entry invariants, and slice elements.
+					for (const CheckedParamVal& cp: checked_params)
+					{
+						if (contract_error)
+							break;
+						if (cp.sym->out)
+						{
+							std::unordered_set<std::string> seen;
+							if (type_needs_elem_check(
+									type_needs_elem_check, cp.sym->type, seen
+								))
+							{
+								std::unordered_set<std::string> sseen;
+								if (type_contains_secret(
+										type_contains_secret, cp.sym->type, sseen
+									))
+								{
+									fail_unsupported(
+										function.span,
+										"cannot emit runtime entry check on `secret` `out` "
+										"parameter `"
+											+ cp.sym->name + "` in `--checked-exports`"
+									);
+									break;
+								}
+								LLVMValueRef init_val = emit_checked_mem_load(
+									cp.ptr, cp.sym->type, fail_refine_bb
+								);
+								check_type_refinements(
+									cp.sym->type, init_val, nullptr, fail_refine_bb
+								);
+							}
+							continue;
+						}
+						if (cp.sym->type.kind == Type::Kind::Pointer && cp.sym->type.element)
+						{
+							if (cp.sym->noalias)
+							{
+								fail_unsupported(
+									function.span,
+									"`noalias` raw pointer parameter `" + cp.sym->name
+										+ "` cannot have overlap validated without a length; "
+										  "use a slice instead"
+								);
+								break;
+							}
+							if (!cp.sym->type.refinement.empty())
+							{
+								std::unordered_set<std::string> sseen;
+								if (type_contains_secret(
+										type_contains_secret, cp.sym->type, sseen
+									))
+								{
+									fail_unsupported(
+										function.span,
+										"cannot emit runtime check on `secret` pointer `"
+											+ cp.sym->name + "` in `--checked-exports`"
+									);
+									break;
+								}
+								check_type_refinements(
+									cp.sym->type, cp.val, nullptr, fail_refine_bb
+								);
+							}
+							std::unordered_set<std::string> seen;
+							if (!contract_error
+							    && type_needs_value_refinement(
+									type_needs_value_refinement, *cp.sym->type.element, seen
+								))
+							{
+								fail_unsupported(
+									function.span,
+									"raw pointer parameter `" + cp.sym->name
+										+ "` with refined, enum, bool, or invariant pointee "
+										  "cannot be validated without length"
+								);
+								break;
+							}
+							continue;
+						}
+						if (cp.sym->type.kind == Type::Kind::Slice && cp.sym->type.element)
+						{
+							if (!cp.sym->type.refinement.empty())
+								check_type_refinements(
+									cp.sym->type, nullptr, cp.len, fail_refine_bb
+								);
+							std::unordered_set<std::string> seen;
+							if (!contract_error
+							    && type_needs_elem_check(
+									type_needs_elem_check, *cp.sym->type.element, seen
+								))
+							{
+								std::unordered_set<std::string> sseen;
+								if (type_contains_secret(
+										type_contains_secret, *cp.sym->type.element, sseen
+									))
+								{
+									fail_unsupported(
+										function.span,
+										"cannot emit runtime element branch on `secret` slice `"
+											+ cp.sym->name + "` in `--checked-exports`"
+									);
+									break;
+								}
+								// Bounded runtime loop verifying every readable slice element.
+								LLVMBasicBlockRef pre_bb =
+									LLVM().LLVMGetInsertBlock(m_builder.get());
+								LLVMBasicBlockRef hdr_bb = LLVM().LLVMAppendBasicBlockInContext(
+									m_context.get(), wrapper_fn, "el.chk.hdr"
+								);
+								LLVMBasicBlockRef body_bb = LLVM().LLVMAppendBasicBlockInContext(
+									m_context.get(), wrapper_fn, "el.chk.body"
+								);
+								LLVMBasicBlockRef done_bb = LLVM().LLVMAppendBasicBlockInContext(
+									m_context.get(), wrapper_fn, "el.chk.done"
+								);
+								LLVM().LLVMBuildBr(m_builder.get(), hdr_bb);
+								LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), hdr_bb);
+								LLVMValueRef idx_phi =
+									LLVM().LLVMBuildPhi(m_builder.get(), i64_ty, "el.i");
+								LLVMValueRef more = LLVM().LLVMBuildICmp(
+									m_builder.get(), LLVMIntULT, idx_phi, cp.len, "el.more"
+								);
+								LLVM().LLVMBuildCondBr(m_builder.get(), more, body_bb, done_bb);
+								LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_bb);
+								LLVMTypeRef  elem_ll = LowerType(*cp.sym->type.element);
+								LLVMValueRef gep = LLVM().LLVMBuildGEP2(
+									m_builder.get(), elem_ll, cp.ptr, &idx_phi, 1, "el.p"
+								);
+								LLVMValueRef el_val = emit_checked_mem_load(
+									gep, *cp.sym->type.element, fail_refine_bb
+								);
+								check_type_refinements(
+									*cp.sym->type.element, el_val, nullptr, fail_refine_bb
+								);
+								if (!contract_error)
+								{
+									LLVMValueRef next_i = LLVM().LLVMBuildAdd(
+										m_builder.get(),
+										idx_phi,
+										LLVM().LLVMConstInt(i64_ty, 1, false),
+										"el.next"
+									);
+									LLVMBasicBlockRef latch_bb =
+										LLVM().LLVMGetInsertBlock(m_builder.get());
+									LLVM().LLVMBuildBr(m_builder.get(), hdr_bb);
+									LLVMValueRef      ivs[2] = {zero_i64, next_i};
+									LLVMBasicBlockRef ibs[2] = {pre_bb, latch_bb};
+									LLVM().LLVMAddIncoming(idx_phi, ivs, ibs, 2);
+									LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), done_bb);
+								}
+							}
+							continue;
+						}
+						{
+							if (cp.sym->type.kind == Type::Kind::Enum
+							    || !cp.sym->type.refinement.empty())
+							{
+								std::unordered_set<std::string> sseen;
+								if (type_contains_secret(
+										type_contains_secret, cp.sym->type, sseen
+									))
+								{
+									fail_unsupported(
+										function.span,
+										"cannot emit runtime check on `secret` parameter `"
+											+ cp.sym->name + "` in `--checked-exports`"
+									);
+									break;
+								}
+							}
+						}
+						check_type_refinements(cp.sym->type, cp.val, nullptr, fail_refine_bb);
+					}
+
+					// Step 5: Validate every `requires` precondition clause in declaration order.
+					for (const auto& contract: function.contracts)
+					{
+						if (contract_error)
+							break;
+						EvalEnv penv;
+						penv.fail_bb      = fail_precond_bb;
+						penv.allow_params = true;
+						const Type bty    = Type::Bool();
+						const auto [ct, cv] = eval_expr(*contract, &bty, penv);
+						(void)ct;
+						if (contract_error || !cv)
+							break;
+						guard_cond(cv, fail_precond_bb, "req.ok");
+					}
+
+					if (contract_error)
+					{
+						// Keep LLVM IR well-formed if we bailed out after recording diagnostics.
+						if (!IsTerminated(m_builder.get()))
+							LLVM().LLVMBuildRet(
+								m_builder.get(),
+								LLVM().LLVMConstInt(i32_ty, kStatusPrecondition, false)
+							);
+						continue;
+					}
+
+					// Step 6: All boundary contracts satisfied — invoke proved zero-check kernel.
+					LLVMBasicBlockRef call_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(), wrapper_fn, "call.kernel"
+					);
+					LLVM().LLVMBuildBr(m_builder.get(), call_bb);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), call_bb);
+					LLVMValueRef res_val = LLVM().LLVMBuildCall2(
+						m_builder.get(),
+						ft_it->second,
+						fn_it->second,
+						kernel_args.empty() ? nullptr : kernel_args.data(),
+						static_cast<unsigned>(kernel_args.size()),
+						has_ret ? "kernel.res" : ""
+					);
+					// Mirror C-ABI `signext`/`zeroext` call-site attributes matching the kernel
+					// declaration (required by LLVM LangRef ABI lowering).
+					if (const char* ret_ext = ExtensionAttribute(symbol.return_type))
+						AddCallAttribute(res_val, LLVMAttributeReturnIndex, ret_ext);
+					{
+						unsigned call_idx = 0;
+						for (const ParameterSymbol& parameter: symbol.parameters)
+						{
+							if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+								if (const char* arg_ext = ExtensionAttribute(parameter.type))
+									AddCallAttribute(res_val, call_idx + 1, arg_ext);
+							call_idx +=
+								(!parameter.out && parameter.type.kind == Type::Kind::Slice)
+									? 2u
+									: 1u;
+						}
+					}
+					if (has_ret)
+						LLVM().LLVMBuildStore(m_builder.get(), res_val, out_result_ptr);
+					LLVM().LLVMBuildRet(
+						m_builder.get(), LLVM().LLVMConstInt(i32_ty, kStatusOk, false)
+					);
 				}
 			}
 

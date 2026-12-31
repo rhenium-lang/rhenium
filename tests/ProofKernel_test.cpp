@@ -2479,11 +2479,12 @@ void quantifier_proof() {
 			std::ostringstream err;
 			ASSERT_EQ(RunVerifyCertCLI({dom_cert.string()}, out, err), 0) << err.str();
 			EXPECT_NE(
-				out.str().find("status: VERIFIED (prover-trusted: "),
+				out.str().find("status: VERIFIED-PARTIAL (prover-trusted: "),
 				std::string::npos
 			) << out.str();
 			EXPECT_NE(out.str().find(" abstract-interpretation steps)\n"), std::string::npos)
 				<< out.str();
+			EXPECT_EQ(out.str().find("status: VERIFIED ("), std::string::npos) << out.str();
 			EXPECT_EQ(out.str().find("kernel-only"), std::string::npos) << out.str();
 		}
 
@@ -3591,6 +3592,340 @@ void bad_req_spec_caller()
 			cert2.obligations.push_back(ob2);
 			EXPECT_FALSE(VerifyProofCertificate(mod2, cert2, strict).ok)
 				<< "spec function with unsatisfied requires must not unfold ensures or body";
+		}
+	}
+
+	TEST(RheniumProofKernel, MinimalTcbThreeMinimizedRegressionsPassWithZeroDomainStepsAndSoundNegatives)
+	{
+		auto prove_strict = [](const std::string& src) -> SemanticModel
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			ProofOptions opts;
+			opts.strict_kernel = true;
+			Prover().Prove(*parsed.module, sem, opts);
+			return sem;
+		};
+
+		// (a) Scaled-division Farkas witness provenance: `n + (n / 16384) * 5 + 64` (and general divisors > 1024).
+		{
+			const SemanticModel sem = prove_strict(R"rhn(
+module scaled_div_minimal_tcb;
+
+pub usize bound(usize n)
+requires n <= 33_554_432
+ensures result >= n + 64
+ensures result <= 67_108_864
+{
+    return n + (n / 16384) * 5 + 64;
+}
+
+pub usize general_div(usize n)
+requires n <= 100_000_000
+ensures result <= 100_005_000
+{
+    return n + (n / 65536) * 3 + 12;
+}
+)rhn");
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			EXPECT_TRUE(sem.proof_complete);
+			EXPECT_TRUE(sem.kernel_result.ok);
+			EXPECT_EQ(sem.kernel_result.domain_step_present, 0u);
+			EXPECT_EQ(sem.kernel_result.constant_verified, 0u);
+		}
+
+		// (b) Bounds-checked indexing inside `wrapping` blocks (`src[pos + 2]`):
+		//     positive when `pos + 2` provably fits `usize` without wrapping,
+		//     negative when `pos + 2` CAN wrap past `usize` max!
+		{
+			const SemanticModel ok_sem = prove_strict(R"rhn(
+module wrap_index_ok;
+
+pub u32 hash3(const u8[] src, usize pos, u32 h)
+requires src.len <= 33_554_432
+requires pos < src.len
+requires pos + 2 < src.len
+{
+    u32 res = 0;
+    wrapping {
+        res = ((h << 5) ^ u32(src[pos + 2])) & 32767;
+    }
+    return res;
+}
+)rhn");
+			EXPECT_FALSE(HasErrors(ok_sem.diagnostics));
+			EXPECT_TRUE(ok_sem.proof_complete);
+			EXPECT_TRUE(ok_sem.kernel_result.ok);
+			EXPECT_EQ(ok_sem.kernel_result.domain_step_present, 0u);
+			EXPECT_EQ(ok_sem.kernel_result.constant_verified, 0u);
+
+			// Negative soundness check: inside `wrapping`, if `pos` is unconstrained `usize`,
+			// `pos + 2` can wrap to 0 or 1, and `src[pos + 2]` MUST be rejected when `src.len` may be 0 or 1!
+			const SemanticModel bad_sem = prove_strict(R"rhn(
+module wrap_index_bad;
+
+pub u8 bad_wrap_idx(const u8[] src, usize pos)
+requires src.len >= 1
+{
+    u8 res = 0;
+    wrapping {
+        res = src[pos + 2];
+    }
+    return res;
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_sem.diagnostics));
+			EXPECT_FALSE(bad_sem.proof_complete);
+		}
+
+		// (c) Negated boolean path guard `if (!has_prev) { return cur[i]; } return prev[i];`
+		//     discharging `!has_prev || prev.len == cur.len` at `--minimal-tcb` without
+		//     spurious unreachable counterexample `has_prev = false`.
+		{
+			const SemanticModel ok_sem = prove_strict(R"rhn(
+module neg_bool_guard_ok;
+
+pub u8 pick(const u8[] cur, const u8[] prev, bool has_prev, usize i)
+requires i < cur.len
+requires !has_prev || prev.len == cur.len
+{
+    if (!has_prev) {
+        return cur[i];
+    }
+    return prev[i];
+}
+)rhn");
+			EXPECT_FALSE(HasErrors(ok_sem.diagnostics));
+			EXPECT_TRUE(ok_sem.proof_complete);
+			EXPECT_TRUE(ok_sem.kernel_result.ok);
+			EXPECT_EQ(ok_sem.kernel_result.domain_step_present, 0u);
+			EXPECT_EQ(ok_sem.kernel_result.constant_verified, 0u);
+
+			// Negative soundness check: without `!has_prev || prev.len == cur.len`, `prev[i]`
+			// MUST still be rejected, and any counterexample MUST NOT report `has_prev = false`!
+			const SemanticModel bad_sem = prove_strict(R"rhn(
+module neg_bool_guard_bad;
+
+pub u8 pick_bad(const u8[] cur, const u8[] prev, bool has_prev, usize i)
+requires i < cur.len
+{
+    if (!has_prev) {
+        return cur[i];
+    }
+    return prev[i];
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_sem.diagnostics));
+			EXPECT_FALSE(bad_sem.proof_complete);
+			for (const Diagnostic& d: bad_sem.diagnostics)
+				EXPECT_EQ(d.detail.find("has_prev = false"), std::string::npos) << d.detail;
+		}
+
+		// (d) Soundness regression (B2): `Convert` to/from `bool` MUST NEVER be stripped in
+		//     `EvalCalleeBool`, `EvalCalleeExprIv`, `WrappingInstIsExact`, or small-domain `Eval`
+		//     — BOTH fresh prover AND standalone strict `VerifyProofCertificate` with a forged
+		//     transplanted certificate MUST reject `usize(bool(2)) == 2`!
+		{
+			const SemanticModel bad_bool_cast = prove_strict(R"rhn(
+module bool_convert_soundness;
+
+void need_match(const u8[] data, usize n)
+requires usize(bool(n)) == data.len
+{}
+
+pub void bad_caller(const u8[] data, usize n)
+requires n == data.len
+{
+    need_match(data, n);
+}
+)rhn");
+			EXPECT_TRUE(HasErrors(bad_bool_cast.diagnostics));
+			EXPECT_FALSE(bad_bool_cast.proof_complete);
+
+			// Direct kernel replay forgery test (Bool-to-int Convert must not be stripped):
+			// Transplant valid certificate from `need(1)` onto `need(0..3)` — kernel MUST
+			// accept ONLY `n == 0` and `n == 1`, and REJECT `n == 2` and `n == 3`!
+			auto build_need_ir = [](int n) -> VerificationModule
+			{
+				const std::string src =
+					"void need(usize n) requires usize(bool(n)) == n {}\n"
+					"pub void test() { need(" + std::to_string(n) + "); }\n";
+				ParseResult p = Parser(src).ParseModule();
+				EXPECT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				EXPECT_FALSE(HasErrors(s.diagnostics));
+				return BuildVerificationIR(*p.module, s).module;
+			};
+			ProofOptions po;
+			po.strict_kernel = true;
+			KernelVerifyOptions ko;
+			ko.strict_kernel     = true;
+			ko.check_ir_coverage = true;
+
+			const VerificationModule      m1   = build_need_ir(1);
+			const VerificationProofResult pr1  = ProveVerificationIR(m1, po);
+			ASSERT_TRUE(pr1.complete);
+			ASSERT_TRUE(pr1.kernel_result.ok);
+
+			for (int n = 0; n < 4; ++n)
+			{
+				const VerificationModule      mn   = build_need_ir(n);
+				const VerificationProofResult fr   = ProveVerificationIR(mn, po);
+				ProofCertificate              cert = pr1.certificate;
+				cert.ir_hash                       = ComputeVerificationIRHash(mn);
+				const KernelVerifyResult kr = VerifyProofCertificate(mn, cert, ko);
+				const bool               ok = (static_cast<std::size_t>(n != 0) == static_cast<std::size_t>(n));
+				EXPECT_EQ(fr.complete, ok) << "fresh prover mismatch for n=" << n;
+				EXPECT_EQ(kr.ok, ok) << "strict kernel replay mismatch for n=" << n;
+			}
+
+			// Direct strict replay test for `ApplyCalleeEnsuresCond::is_ret`:
+			// `ensures usize(bool(result)) <= 1` MUST NOT constrain integer `result` to `[0, 1]`!
+			{
+				const std::string bad_post_src = R"rhn(
+module bool_ensures_soundness;
+u32 ret_big()
+ensures usize(bool(result)) <= 1
+{
+    return 100;
+}
+pub u32 bad_caller() {
+    const u32 r = ret_big();
+    assert r <= 1;
+    return r;
+}
+)rhn";
+				const SemanticModel sem_bad = prove_strict(bad_post_src);
+				EXPECT_TRUE(HasErrors(sem_bad.diagnostics));
+				EXPECT_FALSE(sem_bad.proof_complete);
+
+				// Also test direct strict kernel replay with a REAL valid `FarkasTree`
+				// witness asserting `r <= 1` (with `check_ir_coverage = false` so rejection
+				// specifically proves `ApplyCalleeEnsuresCond` did NOT entail `r <= 1`!).
+				ParseResult p = Parser(bad_post_src).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics));
+				const VerificationModule mod = BuildVerificationIR(*p.module, s).module;
+				ProofCertificate         forged;
+				forged.ir_hash = ComputeVerificationIRHash(mod);
+				for (const VerificationFunction& fn: mod.functions)
+				{
+					if (mod.String(fn.name) != "bad_caller")
+						continue;
+					std::uint32_t r_place = ~0u;
+					for (std::uint32_t pi = 0; pi < fn.places.size(); ++pi)
+						if (fn.places[pi].symbol.IsValid()
+						    && fn.places[pi].symbol.value < fn.symbols.size()
+						    && mod.String(fn.symbols[fn.places[pi].symbol.value].name) == "r")
+							r_place = pi;
+					ASSERT_NE(r_place, ~0u);
+					for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+					{
+						if (fn.instructions[i].operation == VerificationOperation::Assert)
+						{
+							ObligationCertificate ob;
+							ob.function_id             = fn.id;
+							ob.block_id                = fn.instructions[i].block;
+							ob.instruction_id          = InstructionId{i};
+							ob.kind                    = VerificationObligationKind::Assert;
+							ob.witness.kind            = ProofWitnessKind::FarkasTree;
+							ob.witness.has_ir_bindings = true;
+							ob.witness.ir_bindings     = {
+                                {0u, KernelIrVarKind::Place, r_place},
+                            };
+							ob.witness.farkas.vc_hash = 9001;
+							// Constraint 0: r <= 1 (claimed from `ensures`);
+							// Constraint 1: -r <= -2 (negated `assert r <= 1`).
+							ob.witness.farkas.base_constraints = {
+								KernelLinearConstraint{{{0u, 1}}, 1},
+								KernelLinearConstraint{{{0u, -1}}, -2},
+							};
+							KernelProofNode leaf;
+							leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+							leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+							ob.witness.farkas.nodes = {leaf};
+							forged.obligations.push_back(ob);
+						}
+					}
+				}
+				ASSERT_EQ(forged.obligations.size(), 1u);
+				KernelVerifyOptions no_cov_strict;
+				no_cov_strict.strict_kernel     = true;
+				no_cov_strict.check_ir_coverage = false;
+				const KernelVerifyResult kr_post =
+					VerifyProofCertificate(mod, forged, no_cov_strict);
+				EXPECT_FALSE(kr_post.ok)
+					<< "ensures usize(bool(result)) <= 1 must not allow kernel to prove r <= 1";
+				bool saw_not_entailed = false;
+				for (const Diagnostic& d: kr_post.diagnostics)
+					if (d.detail.find("not entailed") != std::string::npos)
+						saw_not_entailed = true;
+				EXPECT_TRUE(saw_not_entailed);
+			}
+
+			// Direct regression for `ForallBodyReadsRegionOnlyAtVar`:
+			// Writing `a[1] = 0` MUST invalidate `forall (usize i in 2..4) a[usize(bool(i))] == 7`
+			// in BOTH default (non-strict) and strict modes!
+			{
+				const std::string bad_fa_src = R"rhn(
+module bool_forall_idx_soundness;
+pub void bad_invalidation(u8[] a)
+requires a.len >= 4
+requires forall (usize i in 2..4) a[usize(bool(i))] == 7
+{
+    a[1] = 0;
+    assert forall (usize i in 2..4) a[usize(bool(i))] == 7;
+}
+)rhn";
+				for (bool strict_mode: {false, true})
+				{
+					ParseResult p = Parser(bad_fa_src).ParseModule();
+					ASSERT_FALSE(HasErrors(p.diagnostics));
+					SemanticModel s = TypeChecker().Check(*p.module);
+					ASSERT_FALSE(HasErrors(s.diagnostics));
+					ProofOptions po_mode;
+					po_mode.strict_kernel = strict_mode;
+					Prover().Prove(*p.module, s, po_mode);
+					EXPECT_TRUE(HasErrors(s.diagnostics)) << "strict=" << strict_mode;
+					EXPECT_FALSE(s.proof_complete) << "strict=" << strict_mode;
+				}
+			}
+
+			// Direct regression for `ParseScaledQuotient`:
+			// All three bool/wrapping Convert cases MUST be rejected in default (non-strict) mode!
+			{
+				auto expect_default_rejected = [](const char* label, const std::string& src)
+				{
+					ParseResult p = Parser(src).ParseModule();
+					ASSERT_FALSE(HasErrors(p.diagnostics)) << label;
+					SemanticModel s = TypeChecker().Check(*p.module);
+					ASSERT_FALSE(HasErrors(s.diagnostics)) << label;
+					ProofOptions def_opts;
+					def_opts.strict_kernel = false;
+					Prover().Prove(*p.module, s, def_opts);
+					EXPECT_TRUE(HasErrors(s.diagnostics)) << label << " unexpectedly proved!";
+					EXPECT_FALSE(s.proof_complete) << label << " unexpectedly proved!";
+				};
+				expect_default_rejected(
+					"scaled_quot_bool",
+					"pub void f(u32 x) { assert x / 4 <= u32(bool(x / 4)); }\n"
+				);
+				expect_default_rejected(
+					"scaled_quot_wrapping",
+					"pub void f(u32 x) { u8 y = 0; wrapping { y = u8(x / 4); } "
+					"assert x / 4 <= u32(y); }\n"
+				);
+				expect_default_rejected(
+					"scaled_quot_oob",
+					"pub u8 f(const u8[] d, u32 x) requires d.len == 2 {\n"
+					"    const u32 q = x / 4; const u32 r = u32(bool(q));\n"
+					"    assert q <= r; return d[usize(q)];\n"
+					"}\n"
+				);
+			}
 		}
 	}
 }  // namespace

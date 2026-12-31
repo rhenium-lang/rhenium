@@ -639,7 +639,13 @@ namespace Rhenium
 		SemanticModel semantics =
 			TypeChecker().Check(*parsed.module, loaded_interfaces, check_options);
 		if (!HasErrors(semantics.diagnostics))
-			Prover().Prove(*parsed.module, semantics, options.proof_options);
+		{
+			ProofOptions proof_options = options.proof_options;
+			if (proof_options.target_triple.empty())
+				proof_options.target_triple =
+					options.target_triple.empty() ? HostDefaultTriple() : options.target_triple;
+			Prover().Prove(*parsed.module, semantics, proof_options);
+		}
 		Append(result.diagnostics, semantics.diagnostics);
 		if (HasErrors(result.diagnostics))
 			return result;
@@ -777,6 +783,7 @@ namespace Rhenium
 		codegen_options.optimize      = options.optimize;
 		codegen_options.opt_level     = options.opt_level;
 		codegen_options.debug_info             = options.debug_info;
+		codegen_options.checked_exports        = options.checked_exports;
 		codegen_options.verify_translation     = options.verify_translation;
 		codegen_options.translation_validation = options.translation_validation;
 		LLVMCodegenResult generated =
@@ -787,7 +794,8 @@ namespace Rhenium
 		Append(result.diagnostics, std::move(generated.diagnostics));
 		if (!HasErrors(result.diagnostics) && options.header_path)
 		{
-			result.foreign_header = GenerateForeignHeader(*parsed.module, semantics);
+			result.foreign_header =
+				GenerateForeignHeader(*parsed.module, semantics, options.checked_exports);
 			result.header_emitted =
 				WriteText(*options.header_path, result.foreign_header, result.diagnostics);
 		}
@@ -1002,6 +1010,7 @@ namespace Rhenium
 			unit_opts.optimize               = options.optimize;
 			unit_opts.opt_level              = options.opt_level;
 			unit_opts.debug_info             = options.debug_info;
+			unit_opts.checked_exports        = options.checked_exports;
 			unit_opts.verify_translation     = options.verify_translation;
 			unit_opts.translation_validation = options.translation_validation;
 			unit_opts.check_only             = options.check_only;

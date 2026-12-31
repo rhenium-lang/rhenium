@@ -903,20 +903,27 @@ and AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions:
     `ct_select`, `prefetch_read`, `prefetch_write`.
 - **Verified runtime CPU feature dispatch**: functions annotated with
   `target_feature("avx2,pclmul")`, `target_feature("avx512f")`, or
-  `target_feature("pmull")` receive per-function LLVM `"target-features"` and
-  `noinline` barriers so a single `--mcpu=generic` binary can dispatch at
-  runtime via `cpu_has("...")` (cached x86-64 `cpuid`+`xgetbv` or AArch64
-  `getauxval(AT_HWCAP)`). Calling a `target_feature` function without a
-  dominating `cpu_has(...)` guard or matching caller annotation is a compile
-  error; cross-architecture `cpu_has` checks fold to `false` at codegen.
+  `target_feature("pmull")` receive per-function LLVM `"target-features"`.
+  When any annotated feature is absent from the compilation baseline
+  (`--mcpu`/`--mattr`), non-`inline` callees receive an LLVM `noinline` barrier
+  so a single `--mcpu=generic` binary can dispatch safely at runtime via
+  `cpu_has("...")` (cached x86-64 `cpuid`+`xgetbv` or AArch64
+  `getauxval(AT_HWCAP)`) without hoisting unsupported instructions across the
+  guard; when the baseline target already enables every annotated feature,
+  `noinline` is omitted so LLVM can inline freely. Calling a `target_feature`
+  function without a dominating `cpu_has(...)` guard or matching caller
+  annotation is a compile error; cross-architecture `cpu_has` checks fold to
+  `false` at codegen.
 - **Constant-time `secret` type qualifier**: qualifying integers, booleans,
   integer vectors, masks, enums, structs, unions, arrays, or slice elements
   with `secret` statically rejects secret-dependent branches (`if`, `while`,
   `for`, `match`, `?:`, `&&`, `||`), secret memory/lane indices, `/` and `%`,
-  secret shift/rotate counts, and implicit conversion to public types. Use
-  bitwise `&`/`|` on `secret bool`, branchless masked `ct_select` (protected
-  by an LLVM inline-asm optimizer barrier), `vselect`, `vpshufb`, and explicit
-  `declassify(...)` at intentional public outputs.
+  secret shift/rotate counts, `secret` masks to `pext32/64` and `pdep32/64`
+  (variable-latency on AMD Zen 1/2 microarchitectures; public masks with
+  `secret` source values remain allowed), and implicit conversion to public
+  types. Use bitwise `&`/`|` on `secret bool`, branchless masked `ct_select`
+  (protected by an LLVM inline-asm optimizer barrier), `vselect`, `vpshufb`,
+  and explicit `declassify(...)` at intentional public outputs.
 
 ### Compile-time feature flags (`cfg`)
 

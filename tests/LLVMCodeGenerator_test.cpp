@@ -2121,4 +2121,455 @@ pub u64 bits64_struct(MaskWrap w) {
 			EXPECT_EQ(res.llvm_ir.find("\"min-legal-vector-width\"=\"64\""), std::string::npos);
 		}
 	}
+
+	TEST(RheniumLLVMCodeGenerator, TargetFeatureNoinlineOnlyWhenFeatureExceedsBaselineTarget)
+	{
+		const std::string src = R"rhn(
+module tf_inline_test;
+
+target_feature("avx2") u32 avx2_leaf(u32 x) {
+    wrapping { return (x * 3) + 1; }
+}
+
+target_feature("ssse3") u32 ssse3_leaf(u32 x) {
+    wrapping { return x ^ 7; }
+}
+
+target_feature("avx512f") u32 avx512_leaf(u32 x) {
+    wrapping { return x + 9; }
+}
+
+export c u32 entry(u32 x) {
+    u32 r = 0;
+    if (cpu_has("avx2")) {
+        r = avx2_leaf(x);
+    }
+    if (cpu_has("ssse3")) {
+        const u32 t = ssse3_leaf(x);
+        wrapping { r = r + t; }
+    }
+    if (cpu_has("avx512f")) {
+        const u32 t = avx512_leaf(x);
+        wrapping { r = r + t; }
+    }
+    return r;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics));
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		auto fn_has_noinline = [](const std::string& ir, const std::string& fn_name) -> bool
+		{
+			const std::string needle = "@" + fn_name + "(";
+			const std::size_t pos    = ir.find(needle);
+			if (pos == std::string::npos)
+				return false;
+			const std::size_t eol = ir.find('\n', pos);
+			const std::string line = ir.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+			const std::size_t hash = line.find('#');
+			if (hash == std::string::npos)
+				return false;
+			std::size_t end = hash + 1;
+			while (end < line.size() && line[end] >= '0' && line[end] <= '9')
+				++end;
+			const std::string attr_group = "attributes " + line.substr(hash, end - hash) + " = {";
+			const std::size_t apos       = ir.find(attr_group);
+			if (apos == std::string::npos)
+				return false;
+			const std::size_t aeol = ir.find('\n', apos);
+			const std::string aline = ir.substr(apos, aeol == std::string::npos ? std::string::npos : aeol - apos);
+			return aline.find("noinline") != std::string::npos;
+		};
+
+		// 1. Baseline x86-64 `--mcpu=generic`: ALL three require features beyond baseline -> MUST keep `noinline`.
+		{
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.cpu                = "generic";
+			LLVMCodegenResult res   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx2_leaf")) << res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "ssse3_leaf")) << res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx512_leaf")) << res.llvm_ir;
+		}
+
+		// 2. `--mcpu=x86-64-v3`: enables AVX2 + SSSE3 (closure), NOT AVX-512F.
+		//    `avx2_leaf` and `ssse3_leaf` MUST NOT emit `noinline`; `avx512_leaf` MUST keep `noinline`.
+		{
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.cpu                = "x86-64-v3";
+			LLVMCodegenResult res   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_FALSE(fn_has_noinline(res.llvm_ir, "avx2_leaf")) << res.llvm_ir;
+			EXPECT_FALSE(fn_has_noinline(res.llvm_ir, "ssse3_leaf")) << res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx512_leaf")) << res.llvm_ir;
+		}
+
+		// 3. `--mcpu=x86-64-v3` with `-O2`: LLVM actually inlines `avx2_leaf` & `ssse3_leaf` while
+		//    preserving the `noinline` call to `avx512_leaf`.
+		{
+			LLVMCodegenOptions opts;
+			opts.target_triple = "x86_64-unknown-linux-gnu";
+			opts.cpu           = "x86-64-v3";
+			opts.optimize      = true;
+			LLVMCodegenResult res = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_EQ(res.llvm_ir.find("@avx2_leaf("), std::string::npos) << res.llvm_ir;
+			EXPECT_EQ(res.llvm_ir.find("@ssse3_leaf("), std::string::npos) << res.llvm_ir;
+			EXPECT_NE(res.llvm_ir.find("@avx512_leaf("), std::string::npos) << res.llvm_ir;
+		}
+
+		// 4. Explicit `--mattr=-avx2` on `--mcpu=x86-64-v3` MUST re-enable `noinline` on `avx2_leaf`
+		//    (fail-closed), while `ssse3_leaf` remains baseline-enabled.
+		{
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.cpu                = "x86-64-v3";
+			opts.features           = "-avx2";
+			LLVMCodegenResult res   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx2_leaf")) << res.llvm_ir;
+			EXPECT_FALSE(fn_has_noinline(res.llvm_ir, "ssse3_leaf")) << res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx512_leaf")) << res.llvm_ir;
+		}
+
+		// 5. Explicit `--mattr=+avx2` on `--mcpu=generic` enables both `avx2_leaf` and implied `ssse3_leaf`.
+		{
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.cpu                = "generic";
+			opts.features           = "+avx2";
+			LLVMCodegenResult res   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_FALSE(fn_has_noinline(res.llvm_ir, "avx2_leaf")) << res.llvm_ir;
+			EXPECT_FALSE(fn_has_noinline(res.llvm_ir, "ssse3_leaf")) << res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx512_leaf")) << res.llvm_ir;
+		}
+
+		// 6. AArch64: `neon` is baseline (no `noinline`), `dotprod` requires `--mattr=+dotprod`.
+		{
+			const std::string arm_src = R"rhn(
+module arm_tf_inline_test;
+target_feature("neon") u32 neon_leaf(u32 x) { wrapping { return x + 1; } }
+target_feature("dotprod") u32 dotprod_leaf(u32 x) { wrapping { return x + 2; } }
+export c u32 run(u32 x) {
+    u32 r = 0;
+    if (cpu_has("neon")) {
+        r = neon_leaf(x);
+    }
+    if (cpu_has("dotprod")) {
+        const u32 t = dotprod_leaf(x);
+        wrapping { r = r + t; }
+    }
+    return r;
+}
+)rhn";
+			ParseResult ap = Parser(arm_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			ASSERT_FALSE(HasErrors(as.diagnostics));
+			Prover().Prove(*ap.module, as);
+			ASSERT_TRUE(as.proof_complete);
+
+			LLVMCodegenOptions generic_arm = UnoptimizedOptions();
+			generic_arm.target_triple      = "aarch64-unknown-linux-gnu";
+			generic_arm.cpu                = "generic";
+			LLVMCodegenResult g_res = LLVMCodeGenerator().Generate(*ap.module, as, generic_arm);
+			ASSERT_FALSE(HasErrors(g_res.diagnostics));
+			EXPECT_FALSE(fn_has_noinline(g_res.llvm_ir, "neon_leaf")) << g_res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(g_res.llvm_ir, "dotprod_leaf")) << g_res.llvm_ir;
+
+			LLVMCodegenOptions dot_arm = UnoptimizedOptions();
+			dot_arm.target_triple      = "aarch64-unknown-linux-gnu";
+			dot_arm.cpu                = "generic";
+			dot_arm.features           = "+dotprod";
+			LLVMCodegenResult d_res = LLVMCodeGenerator().Generate(*ap.module, as, dot_arm);
+			ASSERT_FALSE(HasErrors(d_res.diagnostics));
+			EXPECT_FALSE(fn_has_noinline(d_res.llvm_ir, "neon_leaf")) << d_res.llvm_ir;
+			EXPECT_FALSE(fn_has_noinline(d_res.llvm_ir, "dotprod_leaf")) << d_res.llvm_ir;
+
+			// 6b. AArch64 `-fp-armv8` disables baseline `neon` transitively (`noinline` kept).
+			LLVMCodegenOptions no_fp_arm = UnoptimizedOptions();
+			no_fp_arm.target_triple      = "aarch64-unknown-linux-gnu";
+			no_fp_arm.cpu                = "generic";
+			no_fp_arm.features           = "-fp-armv8";
+			LLVMCodegenResult nf_res = LLVMCodeGenerator().Generate(*ap.module, as, no_fp_arm);
+			ASSERT_FALSE(HasErrors(nf_res.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(nf_res.llvm_ir, "neon_leaf")) << nf_res.llvm_ir;
+		}
+
+		// 7. Target-feature baseline transitive stripping and CPU implications:
+		//    - `--mcpu=haswell --mattr=-sse3` transitively disables `ssse3`..`avx2` (`noinline` kept).
+		//    - `--mcpu=broadwell` enables `adx` (no `noinline`), while `--mcpu=haswell` keeps `noinline`.
+		//    - AArch64 `--mattr=+aes,-neon` transitively disables `aes` (`noinline` kept).
+		{
+			LLVMCodegenOptions no_sse3 = UnoptimizedOptions();
+			no_sse3.target_triple      = "x86_64-unknown-linux-gnu";
+			no_sse3.cpu                = "haswell";
+			no_sse3.features           = "-sse3";
+			LLVMCodegenResult res      = LLVMCodeGenerator().Generate(*parsed.module, sem, no_sse3);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "avx2_leaf")) << res.llvm_ir;
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "ssse3_leaf")) << res.llvm_ir;
+		}
+		{
+			const std::string adx_src = R"rhn(
+module adx_tf_test;
+target_feature("adx") u32 adx_leaf(u32 x) { wrapping { return x + 7; } }
+export c u32 run(u32 x) {
+    if (cpu_has("adx")) { return adx_leaf(x); }
+    return x;
+}
+)rhn";
+			ParseResult ap = Parser(adx_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			ASSERT_FALSE(HasErrors(as.diagnostics));
+			Prover().Prove(*ap.module, as);
+			ASSERT_TRUE(as.proof_complete);
+
+			LLVMCodegenOptions haswell = UnoptimizedOptions();
+			haswell.target_triple      = "x86_64-unknown-linux-gnu";
+			haswell.cpu                = "haswell";
+			LLVMCodegenResult h_res    = LLVMCodeGenerator().Generate(*ap.module, as, haswell);
+			ASSERT_FALSE(HasErrors(h_res.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(h_res.llvm_ir, "adx_leaf")) << h_res.llvm_ir;
+
+			LLVMCodegenOptions broadwell = UnoptimizedOptions();
+			broadwell.target_triple      = "x86_64-unknown-linux-gnu";
+			broadwell.cpu                = "broadwell";
+			LLVMCodegenResult b_res      = LLVMCodeGenerator().Generate(*ap.module, as, broadwell);
+			ASSERT_FALSE(HasErrors(b_res.diagnostics));
+			EXPECT_FALSE(fn_has_noinline(b_res.llvm_ir, "adx_leaf")) << b_res.llvm_ir;
+		}
+		{
+			const std::string arm_aes_src = R"rhn(
+module arm_aes_tf_test;
+target_feature("aes") u32 aes_leaf(u32 x) { wrapping { return x + 5; } }
+export c u32 run(u32 x) {
+    if (cpu_has("aes")) { return aes_leaf(x); }
+    return x;
+}
+)rhn";
+			ParseResult ap = Parser(arm_aes_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			ASSERT_FALSE(HasErrors(as.diagnostics));
+			Prover().Prove(*ap.module, as);
+			ASSERT_TRUE(as.proof_complete);
+
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "aarch64-unknown-linux-gnu";
+			opts.cpu                = "generic";
+			opts.features           = "+aes,-neon";
+			LLVMCodegenResult res   = LLVMCodeGenerator().Generate(*ap.module, as, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(res.llvm_ir, "aes_leaf")) << res.llvm_ir;
+		}
+
+		// 8. LLVM CPU table exact alignment:
+		//    - `haswell` & `broadwell` do NOT enable `aes` in LLVM -> keep `noinline`;
+		//      `skylake` DOES enable `aes` -> omit `noinline`.
+		//    - `--mcpu=x86-64-v4 --mattr=-f16c` strips `avx512f` -> keep `noinline`.
+		//    - AArch64 `--mattr=+sve,-fullfp16` strips `sve` -> keep `noinline`.
+		//    - Non-LLVM alias `--mattr=+bmi1` / AArch64 `--mattr=+pmull` are ignored by LLVM
+		//      -> keep `noinline`, while real LLVM `--mattr=+bmi` / `+aes` omit `noinline`.
+		{
+			const std::string aes_src = R"rhn(
+module x86_aes_tf_test;
+target_feature("aes") u32 aes_leaf(u32 x) { wrapping { return x + 1; } }
+target_feature("bmi1") u32 bmi1_leaf(u32 x) { wrapping { return x + 2; } }
+export c u32 run(u32 x) {
+    u32 r = x;
+    if (cpu_has("aes")) { r = aes_leaf(r); }
+    if (cpu_has("bmi1")) { r = bmi1_leaf(r); }
+    return r;
+}
+)rhn";
+			ParseResult ap = Parser(aes_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			ASSERT_FALSE(HasErrors(as.diagnostics));
+			Prover().Prove(*ap.module, as);
+			ASSERT_TRUE(as.proof_complete);
+
+			for (const char* cpu: {"haswell", "broadwell"})
+			{
+				LLVMCodegenOptions o = UnoptimizedOptions();
+				o.target_triple      = "x86_64-unknown-linux-gnu";
+				o.cpu                = cpu;
+				LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*ap.module, as, o);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				EXPECT_TRUE(fn_has_noinline(r.llvm_ir, "aes_leaf")) << cpu << "\n" << r.llvm_ir;
+				EXPECT_FALSE(fn_has_noinline(r.llvm_ir, "bmi1_leaf")) << cpu << "\n" << r.llvm_ir;
+			}
+			{
+				LLVMCodegenOptions sk = UnoptimizedOptions();
+				sk.target_triple      = "x86_64-unknown-linux-gnu";
+				sk.cpu                = "skylake";
+				LLVMCodegenResult r   = LLVMCodeGenerator().Generate(*ap.module, as, sk);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				EXPECT_FALSE(fn_has_noinline(r.llvm_ir, "aes_leaf")) << r.llvm_ir;
+			}
+			{
+				LLVMCodegenOptions bad_bmi = UnoptimizedOptions();
+				bad_bmi.target_triple      = "x86_64-unknown-linux-gnu";
+				bad_bmi.cpu                = "generic";
+				bad_bmi.features           = "+bmi1";
+				LLVMCodegenResult r        = LLVMCodeGenerator().Generate(*ap.module, as, bad_bmi);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				EXPECT_TRUE(fn_has_noinline(r.llvm_ir, "bmi1_leaf")) << r.llvm_ir;
+
+				LLVMCodegenOptions good_bmi = UnoptimizedOptions();
+				good_bmi.target_triple      = "x86_64-unknown-linux-gnu";
+				good_bmi.cpu                = "generic";
+				good_bmi.features           = "+bmi";
+				LLVMCodegenResult r2        = LLVMCodeGenerator().Generate(*ap.module, as, good_bmi);
+				ASSERT_FALSE(HasErrors(r2.diagnostics));
+				EXPECT_FALSE(fn_has_noinline(r2.llvm_ir, "bmi1_leaf")) << r2.llvm_ir;
+			}
+			{
+				LLVMCodegenOptions no_f16c = UnoptimizedOptions();
+				no_f16c.target_triple      = "x86_64-unknown-linux-gnu";
+				no_f16c.cpu                = "x86-64-v4";
+				no_f16c.features           = "-f16c";
+				LLVMCodegenResult r = LLVMCodeGenerator().Generate(*parsed.module, sem, no_f16c);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				EXPECT_TRUE(fn_has_noinline(r.llvm_ir, "avx512_leaf")) << r.llvm_ir;
+				EXPECT_FALSE(fn_has_noinline(r.llvm_ir, "avx2_leaf")) << r.llvm_ir;
+			}
+		}
+		{
+			const std::string arm_sve_src = R"rhn(
+module arm_sve_pmull_tf_test;
+target_feature("sve") u32 sve_leaf(u32 x) { wrapping { return x + 1; } }
+target_feature("pmull") u32 pmull_leaf(u32 x) { wrapping { return x + 2; } }
+export c u32 run(u32 x) {
+    u32 r = x;
+    if (cpu_has("sve")) { r = sve_leaf(r); }
+    if (cpu_has("pmull")) { r = pmull_leaf(r); }
+    return r;
+}
+)rhn";
+			ParseResult ap = Parser(arm_sve_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			ASSERT_FALSE(HasErrors(as.diagnostics));
+			Prover().Prove(*ap.module, as);
+			ASSERT_TRUE(as.proof_complete);
+
+			LLVMCodegenOptions no_fp16 = UnoptimizedOptions();
+			no_fp16.target_triple      = "aarch64-unknown-linux-gnu";
+			no_fp16.cpu                = "generic";
+			no_fp16.features           = "+sve,-fullfp16";
+			LLVMCodegenResult r1       = LLVMCodeGenerator().Generate(*ap.module, as, no_fp16);
+			ASSERT_FALSE(HasErrors(r1.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(r1.llvm_ir, "sve_leaf")) << r1.llvm_ir;
+
+			LLVMCodegenOptions bad_pm = UnoptimizedOptions();
+			bad_pm.target_triple      = "aarch64-unknown-linux-gnu";
+			bad_pm.cpu                = "generic";
+			bad_pm.features           = "+pmull";
+			LLVMCodegenResult r2      = LLVMCodeGenerator().Generate(*ap.module, as, bad_pm);
+			ASSERT_FALSE(HasErrors(r2.diagnostics));
+			EXPECT_TRUE(fn_has_noinline(r2.llvm_ir, "pmull_leaf")) << r2.llvm_ir;
+
+			LLVMCodegenOptions good_pm = UnoptimizedOptions();
+			good_pm.target_triple      = "aarch64-unknown-linux-gnu";
+			good_pm.cpu                = "generic";
+			good_pm.features           = "+aes";
+			LLVMCodegenResult r3       = LLVMCodeGenerator().Generate(*ap.module, as, good_pm);
+			ASSERT_FALSE(HasErrors(r3.diagnostics));
+			EXPECT_FALSE(fn_has_noinline(r3.llvm_ir, "pmull_leaf")) << r3.llvm_ir;
+		}
+
+		// 9. `sve` does NOT imply `neon` in LLVM AArch64 baseline:
+		//    - Under `+sve` (with baseline `neon`), neither `neon_leaf` nor `sve_leaf` has `noinline`.
+		//    - Under BOTH `-neon,+sve` AND `+sve,-neon`, `neon` stays disabled in baseline
+		//      (`neon_leaf` keeps `noinline`, `cpu_has("neon")` stays a runtime check) while
+		//      `cpu_has("sve")` folds to `true` (and `sve_leaf` conservatively keeps `noinline`
+		//      because Rhenium's `target_feature("sve")` feature closure includes `+neon`).
+		{
+			const std::string arm_sn = R"rhn(
+module arm_sve_neon_indep;
+target_feature("neon") u32 neon_leaf(u32 x) { wrapping { return x + 1; } }
+target_feature("sve") u32 sve_leaf(u32 x) { wrapping { return x + 2; } }
+export c u32 run(u32 x) {
+    u32 r = x;
+    if (cpu_has("neon")) { r = neon_leaf(r); }
+    if (cpu_has("sve")) { r = sve_leaf(r); }
+    return r;
+}
+)rhn";
+			ParseResult ap = Parser(arm_sn).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			ASSERT_FALSE(HasErrors(as.diagnostics));
+			Prover().Prove(*ap.module, as);
+			ASSERT_TRUE(as.proof_complete);
+
+			{
+				LLVMCodegenOptions o = UnoptimizedOptions();
+				o.target_triple      = "aarch64-unknown-linux-gnu";
+				o.cpu                = "generic";
+				o.features           = "+sve";
+				LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*ap.module, as, o);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				EXPECT_FALSE(fn_has_noinline(r.llvm_ir, "neon_leaf")) << r.llvm_ir;
+				EXPECT_FALSE(fn_has_noinline(r.llvm_ir, "sve_leaf")) << r.llvm_ir;
+			}
+			for (const char* mattr: {"-neon,+sve", "+sve,-neon"})
+			{
+				LLVMCodegenOptions o = UnoptimizedOptions();
+				o.target_triple      = "aarch64-unknown-linux-gnu";
+				o.cpu                = "generic";
+				o.features           = mattr;
+				LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*ap.module, as, o);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				EXPECT_TRUE(fn_has_noinline(r.llvm_ir, "neon_leaf")) << mattr << "\n" << r.llvm_ir;
+				EXPECT_NE(r.llvm_ir.find("call i64 @__rhenium_cpu_features()"), std::string::npos)
+					<< mattr << "\n" << r.llvm_ir;
+				EXPECT_NE(r.llvm_ir.find("br i1 true"), std::string::npos)
+					<< mattr << "\n" << r.llvm_ir;
+				EXPECT_TRUE(fn_has_noinline(r.llvm_ir, "sve_leaf")) << mattr << "\n" << r.llvm_ir;
+			}
+		}
+
+		// 10. Checked-export wrapper call to kernel MUST carry matching
+		//     C-ABI `signext`/`zeroext` attributes on narrow scalar args and return at -O0!
+		{
+			const std::string narrow_src = R"rhn(
+module checked_call_ext_test;
+export c u8 narrow_kernel(u8 a, i8 b, bool flag) {
+    return flag ? a : u8(b >= 0 ? b : 0);
+}
+)rhn";
+			ParseResult np = Parser(narrow_src).ParseModule();
+			ASSERT_FALSE(HasErrors(np.diagnostics));
+			SemanticModel ns = TypeChecker().Check(*np.module);
+			ASSERT_FALSE(HasErrors(ns.diagnostics));
+			Prover().Prove(*np.module, ns);
+			ASSERT_TRUE(ns.proof_complete);
+
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.checked_exports    = true;
+			LLVMCodegenResult r     = LLVMCodeGenerator().Generate(*np.module, ns, opts);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			const std::size_t call_pos = r.llvm_ir.find("call zeroext i8 @narrow_kernel(");
+			ASSERT_NE(call_pos, std::string::npos) << r.llvm_ir;
+			const std::size_t line_end = r.llvm_ir.find('\n', call_pos);
+			const std::string call_line =
+				r.llvm_ir.substr(call_pos, line_end == std::string::npos ? std::string::npos
+				                                                         : line_end - call_pos);
+			EXPECT_NE(call_line.find("i8 zeroext %a"), std::string::npos) << call_line;
+			EXPECT_NE(call_line.find("i8 signext %b"), std::string::npos) << call_line;
+			EXPECT_NE(call_line.find("i1 zeroext %flag"), std::string::npos) << call_line;
+		}
+	}
 }  // namespace

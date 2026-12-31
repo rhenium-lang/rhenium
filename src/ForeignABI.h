@@ -26,5 +26,9 @@ namespace Rhenium
 		std::string_view      target_triple = {}
 	);
 
-	std::string GenerateForeignHeader(const Module& module, const SemanticModel& semantics);
+	std::string GenerateForeignHeader(
+		const Module&        module,
+		const SemanticModel& semantics,
+		bool                 checked_exports = false
+	);
 }  // namespace Rhenium

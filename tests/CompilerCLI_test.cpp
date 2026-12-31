@@ -1632,4 +1632,115 @@ i32 main() {
 			EXPECT_NE(error.str().find("-O3"), std::string::npos) << error.str();
 		}
 	}
+
+	TEST(CompilerCLI, PersistentProofCacheDirAndEnvVarEmitIdenticalCertificates)
+	{
+		TempDirectory  temp;
+		const fs::path src = temp.Path() / "cached.rhn";
+		WriteFile(src, R"rhn(
+module cli_cache_test;
+
+pub usize bound(usize n)
+requires n <= 33_554_432
+ensures result >= n + 64
+{
+    return n + (n / 16384) * 5 + 64;
+}
+)rhn");
+		const fs::path cache_dir = temp.Path() / "proof_cache_dir";
+		const fs::path cert_cold = temp.Path() / "cold.rhcert";
+		const fs::path cert_warm = temp.Path() / "warm.rhcert";
+
+		// 1. Cold compile with `--proof-cache-dir` + `--minimal-tcb` + `--emit-certificate`.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--proof-cache-dir=" + cache_dir.string(),
+					 "--emit-certificate=" + cert_cold.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(cert_cold));
+		}
+
+		// Verify `.rhfn` entries were created under `cache_dir`.
+		std::size_t rhfn_files = 0;
+		for (const auto& entry: fs::recursive_directory_iterator(cache_dir))
+			if (entry.is_regular_file() && entry.path().extension() == ".rhfn")
+				++rhfn_files;
+		EXPECT_GE(rhfn_files, 1u);
+
+		// 2. Warm compile with `--proof-cache-dir` emits BIT-IDENTICAL verified `.rhcert`!
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--proof-cache-dir=" + cache_dir.string(),
+					 "--emit-certificate=" + cert_warm.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(cert_warm));
+		}
+		auto read_bytes = [](const fs::path& p)
+		{
+			std::ifstream f(p, std::ios::binary);
+			return std::string((std::istreambuf_iterator<char>(f)), {});
+		};
+		EXPECT_EQ(read_bytes(cert_cold), read_bytes(cert_warm));
+
+		// 3. `RHENIUM_PROOF_CACHE=` (empty) disables cache cleanly without creating any directory.
+		const char*       prev_env  = std::getenv("RHENIUM_PROOF_CACHE");
+		const std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+		const bool        had_env   = prev_env != nullptr;
+		const fs::path    env_dir   = temp.Path() / "env_cache_dir";
+		setenv("RHENIUM_PROOF_CACHE", "", 1);
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunCompilerCLI({"--check", "--minimal-tcb", src.string()}, in, out, err), 0)
+				<< err.str();
+		}
+		EXPECT_FALSE(fs::exists(env_dir));
+
+		// 4. `RHENIUM_PROOF_CACHE=<dir>` populates `<dir>`, and `--proof-cache-dir=` overrides/disables.
+		setenv("RHENIUM_PROOF_CACHE", env_dir.c_str(), 1);
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--proof-cache-dir=", src.string()}, in, out, err
+				),
+				0
+			) << err.str();
+		}
+		EXPECT_FALSE(fs::exists(env_dir));
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunCompilerCLI({"--check", "--minimal-tcb", src.string()}, in, out, err), 0)
+				<< err.str();
+		}
+		EXPECT_TRUE(fs::exists(env_dir));
+
+		if (had_env)
+			setenv("RHENIUM_PROOF_CACHE", saved_env.c_str(), 1);
+		else
+			unsetenv("RHENIUM_PROOF_CACHE");
+	}
 }  // namespace

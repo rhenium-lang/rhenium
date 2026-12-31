@@ -10008,8 +10008,10 @@ namespace Rhenium
 			if (name == "umulh_u64" || name == "smulh_i64" || name == "pext32" || name == "pext64"
 			    || name == "pdep32" || name == "pdep64")
 			{
-				const bool is_signed = (name == "smulh_i64");
-				const bool is32      = (name == "pext32" || name == "pdep32");
+				const bool is_signed    = (name == "smulh_i64");
+				const bool is_pext_pdep = (name == "pext32" || name == "pext64"
+				                           || name == "pdep32" || name == "pdep64");
+				const bool is32         = (name == "pext32" || name == "pdep32");
 				const Type ty = Type::Integer(
 					is32 ? 32 : 64,
 					is_signed,
@@ -10025,6 +10027,18 @@ namespace Rhenium
 				ExpressionInfo b = CheckExpression(*expression.arguments[1], &ty);
 				if (a.type.IsError() || b.type.IsError())
 				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (is_pext_pdep && b.type.is_secret)
+				{
+					AddError(
+						expression.arguments[1]->span,
+						"`" + name + "` mask cannot be `secret`",
+						"hardware BMI2 `pext`/`pdep` has mask-dependent variable latency on AMD "
+						"Zen 1/2 microarchitectures; pass a public mask or use constant-time bit "
+						"manipulation"
+					);
 					result.type = Type::Error();
 					return result;
 				}

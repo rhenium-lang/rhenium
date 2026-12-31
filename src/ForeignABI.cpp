@@ -894,6 +894,85 @@ namespace Rhenium
 			output += ");\n";
 		}
 
+		std::string CheckedOutResultName(
+			const FunctionSymbol& function,
+			const SemanticModel&  semantics
+		)
+		{
+			auto collides = [&](const std::string& candidate) -> bool
+			{
+				if (NameCollidesWithType(semantics, candidate))
+					return true;
+				for (std::size_t index = 0; index < function.parameters.size(); ++index)
+				{
+					const std::string pname = ParameterName(function, index, semantics);
+					if (pname == candidate)
+						return true;
+					const ParameterSymbol& param = function.parameters[index];
+					if (!param.out && param.type.kind == Type::Kind::Slice && param.type.element)
+						if (SliceLengthName(function, index, pname, semantics) == candidate)
+							return true;
+				}
+				return false;
+			};
+			if (!collides("out_result"))
+				return "out_result";
+			for (std::size_t suffix = 0;; ++suffix)
+			{
+				const std::string candidate = "out_result_" + std::to_string(suffix);
+				if (!collides(candidate))
+					return candidate;
+			}
+		}
+
+		void AppendCheckedDeclaration(
+			std::string&          output,
+			const FunctionSymbol& function,
+			const SemanticModel&  semantics
+		)
+		{
+			output += "rhenium_checked_status_t " + function.name + "_checked(";
+			bool first = true;
+			for (std::size_t index = 0; index < function.parameters.size(); ++index)
+			{
+				const ParameterSymbol& parameter = function.parameters[index];
+				const std::string      name      = ParameterName(function, index, semantics);
+				auto                   append_decl = [&](const std::string& decl)
+				{
+					if (!first)
+						output += ", ";
+					output += decl;
+					first   = false;
+				};
+				if (parameter.out)
+				{
+					Type ptr = Type::Pointer(parameter.type, false);
+					append_decl(RenderDeclarator(ptr, false, name, false));
+				}
+				else if (parameter.type.kind == Type::Kind::Slice && parameter.type.element)
+				{
+					Type ptr = Type::Pointer(*parameter.type.element, parameter.type.is_const);
+					append_decl(RenderDeclarator(ptr, false, name, false));
+					append_decl("size_t " + SliceLengthName(function, index, name, semantics));
+				}
+				else
+					append_decl(RenderDeclarator(parameter.type, false, name, false));
+			}
+			if (function.return_type.kind != Type::Kind::Void)
+			{
+				if (!first)
+					output += ", ";
+				Type out_ptr = Type::Pointer(function.return_type, false);
+				output += RenderDeclarator(
+					out_ptr, false, CheckedOutResultName(function, semantics), false
+				);
+				first = false;
+			}
+			if (first)
+				output += "void";
+			output += ");\n";
+		}
+
 		void OpenNamespaces(std::string& output, const ModuleParts& parts)
 		{
 			for (std::size_t index = 0; index < parts.size; ++index)
@@ -1196,7 +1275,11 @@ namespace Rhenium
 		return mangler.Finish(has_parameters);
 	}
 
-	std::string GenerateForeignHeader(const Module& module, const SemanticModel& semantics)
+	std::string GenerateForeignHeader(
+		const Module&        module,
+		const SemanticModel& semantics,
+		bool                 checked_exports
+	)
 	{
 		std::string output;
 		output +=
@@ -1212,6 +1295,21 @@ namespace Rhenium
 		if (has_c_exports)
 		{
 			output += "#if defined(__cplusplus)\nextern \"C\" {\n#endif\n\n";
+			if (checked_exports)
+			{
+				output += "#ifndef RHENIUM_CHECKED_STATUS_DEFINED\n"
+				          "#define RHENIUM_CHECKED_STATUS_DEFINED\n"
+				          "typedef enum rhenium_checked_status {\n"
+				          "    RHENIUM_CHECKED_OK = 0,\n"
+				          "    RHENIUM_CHECKED_ERR_NULL_POINTER = 1,\n"
+				          "    RHENIUM_CHECKED_ERR_OVERLAP = 2,\n"
+				          "    RHENIUM_CHECKED_ERR_PRECONDITION = 3,\n"
+				          "    RHENIUM_CHECKED_ERR_REFINEMENT = 4,\n"
+				          "    RHENIUM_CHECKED_ERR_SIZE_OVERFLOW = 5,\n"
+				          "    RHENIUM_CHECKED_ERR_MISALIGNED = 6\n"
+				          "} rhenium_checked_status_t;\n"
+				          "#endif\n\n";
+			}
 			AppendStructDefinitions(
 				output,
 				semantics,
@@ -1318,6 +1416,8 @@ namespace Rhenium
 							        + "` throughout execution; violations are undefined behavior. */\n";
 					}
 					AppendDeclaration(output, symbol->second, semantics, false);
+					if (checked_exports)
+						AppendCheckedDeclaration(output, symbol->second, semantics);
 				}
 			}
 			output += "\n#if defined(__cplusplus)\n}  // extern \"C\"\n#endif\n";

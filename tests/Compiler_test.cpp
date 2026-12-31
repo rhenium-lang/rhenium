@@ -2300,4 +2300,495 @@ i32 main() {
 			std::remove(output.c_str());
 		}
 	}
+
+	TEST(RheniumCompiler, CheckedExportsValidateBoundaryContractsOverlapAndNeverAssumeNoaliasEarly)
+	{
+		const std::string rhn_src = R"rhn(
+module checked_boundary;
+
+type Percent = u8 where 0 ..= 100;
+type NonZero = u32 where self != 0;
+enum Mode : u8 { off = 0, on = 1 }
+
+struct Pack {
+    Percent[4] scores;
+}
+
+struct BigPack {
+    Percent[20] scores;
+}
+
+struct FlagRow {
+    bool[4] bits;
+}
+
+struct PlainPtr {
+    const u32* p;
+}
+
+struct Bound {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+}
+
+export c u32 safe_div(u32 a, u32 b)
+requires b != 0
+{
+    return a / b;
+}
+
+export c u8 read_at_plus4(const u8[] src, usize pos)
+requires src.len <= 1024
+requires pos <= src.len
+requires pos + 4 <= src.len
+{
+    return src[pos + 3];
+}
+
+export c void copy_buf(noalias u8[] dst, noalias const u8[] src)
+requires dst.len == src.len
+{
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    decreases src.len - i {
+        dst[i] = src[i];
+    }
+}
+
+export c u32 sum_two_readonly(const u8[] a, const u8[] b)
+requires a.len == b.len && a.len <= 1024
+{
+    u32 acc = 0;
+    for (usize i = 0; i < a.len; i++)
+    invariant i <= a.len && acc <= u32(i) * 510
+    decreases a.len - i {
+        acc += u32(a[i]) + u32(b[i]);
+    }
+    return acc;
+}
+
+export c u32 sum_noalias_readonly(noalias const u8[] a, noalias const u8[] b)
+requires a.len == b.len && a.len <= 1024
+{
+    u32 acc = 0;
+    for (usize i = 0; i < a.len; i++)
+    invariant i <= a.len && acc <= u32(i) * 510
+    decreases a.len - i {
+        acc += u32(a[i]) + u32(b[i]);
+    }
+    return acc;
+}
+
+export c u32 sum_u32(const u32[] xs)
+requires xs.len <= 16
+{
+    u32 acc = 0;
+    for (usize i = 0; i < xs.len; i++)
+    invariant i <= xs.len
+    decreases xs.len - i {
+        wrapping { acc = acc + xs[i]; }
+    }
+    return acc;
+}
+
+export c u8 use_refined(Percent p, Mode m, const Percent[] items, out u32 written)
+requires items.len <= 32
+{
+    u32 total = u32(p);
+    for (usize i = 0; i < items.len; i++)
+    invariant i <= items.len && total <= 100 + u32(i) * 100
+    decreases items.len - i {
+        total += u32(items[i]);
+    }
+    written = total;
+    return m == .on ? u8(1) : u8(0);
+}
+
+export c u32 sum_pack(const Pack[] packs)
+requires packs.len <= 8
+{
+    u32 acc = 0;
+    for (usize i = 0; i < packs.len; i++)
+    invariant i <= packs.len && acc <= u32(i) * 400
+    decreases packs.len - i {
+        acc += u32(packs[i].scores[0]) + u32(packs[i].scores[1])
+             + u32(packs[i].scores[2]) + u32(packs[i].scores[3]);
+    }
+    return acc;
+}
+
+export c u32 check_bound_shadow(u32 lo, const Bound[] bs)
+requires bs.len == 1
+{
+    wrapping {
+        return bs[0].hi - bs[0].lo + (lo & 1);
+    }
+}
+
+export c u32 inc_out_nonzero(out NonZero v) {
+    const u32 cur = u32(v);
+    if (cur < 1000) {
+        v = NonZero(cur + 1);
+    }
+    return cur;
+}
+
+export c u32 count_true(const bool[] flags)
+requires flags.len <= 16
+{
+    u32 c = 0;
+    for (usize i = 0; i < flags.len; i++)
+    invariant i <= flags.len
+    decreases flags.len - i {
+        if (flags[i]) {
+            wrapping { c = c + 1; }
+        }
+    }
+    return c;
+}
+
+export c i8 accept_i8_min(i8 x)
+requires x == -128 || x >= 0
+{
+    return x;
+}
+
+export c u32 secret_len_only(const secret u8[] key)
+requires key.len == 32
+{
+    return u32(key.len);
+}
+
+export c u32 first_big_pack(const BigPack[] ps)
+requires ps.len == 1
+{
+    return u32(ps[0].scores[19]);
+}
+
+export c u32 count_flag_row(const FlagRow[] rows)
+requires rows.len == 1
+{
+    u32 n = 0;
+    for (usize i = 0; i < 4; i++)
+    invariant i <= 4
+    decreases 4 - i {
+        if (rows[0].bits[i]) {
+            wrapping { n = n + 1; }
+        }
+    }
+    return n;
+}
+
+export c u32 check_raw_u32_ptr(const u32* p) {
+    return p != null ? u32(1) : u32(0);
+}
+
+export c u32 check_plain_ptr_slice(const PlainPtr[] ps)
+requires ps.len == 1
+{
+    return ps[0].p != null ? u32(1) : u32(0);
+}
+)rhn";
+
+		const std::string obj_path = TemporaryPath() + ".o";
+		const std::string hdr_path = TemporaryPath() + ".h";
+		const std::string c_path   = TemporaryPath() + ".c";
+		const std::string exe_path = TemporaryPath();
+
+		CompileOptions opts;
+		opts.input_name         = "checked_boundary.rhn";
+		opts.object_path        = obj_path;
+		opts.header_path        = hdr_path;
+		opts.link               = false;
+		opts.optimize           = true;
+		opts.opt_level          = OptLevel::O2;
+		opts.checked_exports    = true;
+		opts.verify_translation = true;
+		CompileResult res       = Compiler().Compile(rhn_src, opts);
+		for (const Diagnostic& d: res.diagnostics)
+			EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+				<< FormatDiagnostic(d, opts.input_name, rhn_src);
+		ASSERT_TRUE(res.object_emitted);
+		ASSERT_TRUE(res.header_emitted);
+
+		// Verify LLVM IR at -O2 NEVER attaches `noalias`, `nonnull`, or `readonly` to
+		// `@copy_buf_checked` parameters!
+		auto fn_sig_line = [&](const std::string& name) -> std::string
+		{
+			const std::string needle = "@" + name + "(";
+			const std::size_t pos    = res.llvm_ir.find(needle);
+			if (pos == std::string::npos)
+				return {};
+			const std::size_t line_start = res.llvm_ir.rfind('\n', pos);
+			const std::size_t line_end   = res.llvm_ir.find('\n', pos);
+			return res.llvm_ir.substr(
+				line_start == std::string::npos ? 0 : line_start + 1,
+				line_end == std::string::npos
+					? std::string::npos
+					: line_end - (line_start == std::string::npos ? 0 : line_start + 1)
+			);
+		};
+		const std::string copy_sig = fn_sig_line("copy_buf_checked");
+		ASSERT_FALSE(copy_sig.empty()) << res.llvm_ir;
+		EXPECT_EQ(copy_sig.find("noalias"), std::string::npos) << copy_sig;
+		EXPECT_EQ(copy_sig.find("nonnull"), std::string::npos) << copy_sig;
+		EXPECT_EQ(copy_sig.find("readonly"), std::string::npos) << copy_sig;
+
+		// Compile and run a real C harness calling every `<sym>_checked` wrapper.
+		const std::string c_harness = "#include \"" + hdr_path + "\"\n" + R"c(
+#include <stdint.h>
+#include <stddef.h>
+
+int main(void) {
+    /* 1. Divisor precondition & NULL out_result */
+    uint32_t q = 0;
+    if (safe_div_checked(20, 4, &q) != RHENIUM_CHECKED_OK || q != 5) return 1;
+    if (safe_div_checked(20, 0, &q) != RHENIUM_CHECKED_ERR_PRECONDITION) return 2;
+    if (safe_div_checked(20, 4, NULL) != RHENIUM_CHECKED_ERR_NULL_POINTER) return 3;
+
+    /* 2. Overflow-bypass attempt: pos = SIZE_MAX on `requires pos + 4 <= src.len` */
+    uint8_t bytes[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    uint8_t b = 0;
+    if (read_at_plus4_checked(bytes, 8, 2, &b) != RHENIUM_CHECKED_OK || b != 60) return 4;
+    if (read_at_plus4_checked(bytes, 8, SIZE_MAX, &b) != RHENIUM_CHECKED_ERR_PRECONDITION) return 5;
+    if (read_at_plus4_checked(bytes, 8, SIZE_MAX - 2, &b) != RHENIUM_CHECKED_ERR_PRECONDITION) return 6;
+    if (read_at_plus4_checked(NULL, 8, 0, &b) != RHENIUM_CHECKED_ERR_NULL_POINTER) return 7;
+
+    /* 3. Overlap rejection on mutable/noalias slices (including partial overlap) */
+    uint8_t buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t dst[4] = {0, 0, 0, 0};
+    if (copy_buf_checked(dst, 4, buf, 4) != RHENIUM_CHECKED_OK) return 8;
+    if (dst[0] != 1 || dst[3] != 4) return 9;
+    if (copy_buf_checked(buf + 2, 4, buf, 4) != RHENIUM_CHECKED_ERR_OVERLAP) return 10;
+    if (copy_buf_checked(buf, 4, buf + 2, 4) != RHENIUM_CHECKED_ERR_OVERLAP) return 11;
+    if (copy_buf_checked(buf, 4, buf, 4) != RHENIUM_CHECKED_ERR_OVERLAP) return 12;
+    /* Adjacent non-overlapping slices MUST succeed */
+    if (copy_buf_checked(buf + 4, 4, buf, 4) != RHENIUM_CHECKED_OK) return 13;
+    /* Empty slices (even with NULL pointer) MUST succeed when length matches */
+    if (copy_buf_checked(NULL, 0, NULL, 0) != RHENIUM_CHECKED_OK) return 14;
+    if (copy_buf_checked(dst, 4, buf, 3) != RHENIUM_CHECKED_ERR_PRECONDITION) return 15;
+
+    /* 4. Overlapping two non-noalias const slices is allowed; noalias const overlap is rejected */
+    uint32_t s = 0;
+    if (sum_two_readonly_checked(buf, 4, buf, 4, &s) != RHENIUM_CHECKED_OK || s != 20) return 16;
+    if (sum_noalias_readonly_checked(buf, 4, buf, 4, &s) != RHENIUM_CHECKED_ERR_OVERLAP) return 17;
+    if (sum_noalias_readonly_checked(buf, 4, buf + 4, 4, &s) != RHENIUM_CHECKED_OK) return 18;
+
+    /* 5. Slice byte-size overflow (`len * sizeof(u32)` overflows u64 / exceeds INT64_MAX) */
+    uint32_t xs[2] = {3, 4};
+    if (sum_u32_checked(xs, 2, &s) != RHENIUM_CHECKED_OK || s != 7) return 19;
+    if (sum_u32_checked(xs, (SIZE_MAX / 4) + 1, &s) != RHENIUM_CHECKED_ERR_SIZE_OVERFLOW) return 20;
+
+    /* 6. Refinements, enum validity, refined slice elements, and `out` overlap / NULL */
+    uint8_t ok_items[3]  = {10, 50, 100};
+    uint8_t bad_items[3] = {10, 101, 20};
+    uint32_t written = 0;
+    uint8_t flag = 0;
+    if (use_refined_checked(25, 1, ok_items, 3, &written, &flag) != RHENIUM_CHECKED_OK
+        || written != 185 || flag != 1) return 21;
+    if (use_refined_checked(101, 1, ok_items, 3, &written, &flag) != RHENIUM_CHECKED_ERR_REFINEMENT) return 22;
+    if (use_refined_checked(25, 2, ok_items, 3, &written, &flag) != RHENIUM_CHECKED_ERR_REFINEMENT) return 23;
+    if (use_refined_checked(25, 1, bad_items, 3, &written, &flag) != RHENIUM_CHECKED_ERR_REFINEMENT) return 24;
+    if (use_refined_checked(25, 1, ok_items, 3, NULL, &flag) != RHENIUM_CHECKED_ERR_NULL_POINTER) return 25;
+    if (use_refined_checked(25, 1, ok_items, 3, &written, (uint8_t*)&written) != RHENIUM_CHECKED_ERR_OVERLAP) return 26;
+
+    /* 7. Array field of refined elements inside struct (`Pack.scores`) */
+    struct Pack ok_pack = { { 10, 20, 30, 100 } };
+    struct Pack bad_pack = { { 10, 20, 101, 40 } };
+    uint32_t psum = 0;
+    if (sum_pack_checked(&ok_pack, 1, &psum) != RHENIUM_CHECKED_OK || psum != 160) return 27;
+    if (sum_pack_checked(&bad_pack, 1, &psum) != RHENIUM_CHECKED_ERR_REFINEMENT) return 28;
+
+    /* 8. Struct invariant field `lo` must NOT be shadowed by parameter `lo` */
+    struct Bound ok_b = { 2, 7 };
+    struct Bound bad_b = { 9, 3 };
+    uint32_t bres = 0;
+    if (check_bound_shadow_checked(999, &ok_b, 1, &bres) != RHENIUM_CHECKED_OK || bres != 6) return 29;
+    if (check_bound_shadow_checked(0, &bad_b, 1, &bres) != RHENIUM_CHECKED_ERR_REFINEMENT) return 30;
+
+    /* 9. Pointer ABI alignment (`RHENIUM_CHECKED_ERR_MISALIGNED = 6`) */
+    _Alignas(8) uint8_t unaligned_buf[16] = {0};
+    if (sum_u32_checked((const uint32_t*)(unaligned_buf + 1), 2, &s) != RHENIUM_CHECKED_ERR_MISALIGNED) return 31;
+    if (safe_div_checked(20, 4, (uint32_t*)(unaligned_buf + 1)) != RHENIUM_CHECKED_ERR_MISALIGNED) return 32;
+
+    /* 10. Entry refinement validation on `out NonZero` parameter */
+    uint32_t nz_ok = 5;
+    uint32_t nz_bad = 0;
+    uint32_t nz_ret = 0;
+    if (inc_out_nonzero_checked(&nz_ok, &nz_ret) != RHENIUM_CHECKED_OK || nz_ret != 5 || nz_ok != 6) return 33;
+    if (inc_out_nonzero_checked(&nz_bad, &nz_ret) != RHENIUM_CHECKED_ERR_REFINEMENT) return 34;
+
+    /* 11. Memory-resident `bool` byte validation (`<= 1`) */
+    uint8_t ok_flags[3] = { 0, 1, 1 };
+    uint8_t bad_flags[3] = { 0, 2, 1 };
+    uint32_t bcnt = 0;
+    if (count_true_checked((const bool*)ok_flags, 3, &bcnt) != RHENIUM_CHECKED_OK || bcnt != 2) return 35;
+    if (count_true_checked((const bool*)bad_flags, 3, &bcnt) != RHENIUM_CHECKED_ERR_REFINEMENT) return 36;
+
+    /* 12. Unary minus of `INT8_MIN` (`-128`) in `requires` */
+    int8_t i8_out = 0;
+    if (accept_i8_min_checked(-128, &i8_out) != RHENIUM_CHECKED_OK || i8_out != -128) return 37;
+    if (accept_i8_min_checked(-1, &i8_out) != RHENIUM_CHECKED_ERR_PRECONDITION) return 40;
+
+    /* 13. `secret u8[]` with public `.len` contract succeeds cleanly */
+    uint8_t skey[32] = {0};
+    uint32_t klen = 0;
+    if (secret_len_only_checked(skey, 32, &klen) != RHENIUM_CHECKED_OK || klen != 32) return 38;
+    if (secret_len_only_checked(skey, 16, &klen) != RHENIUM_CHECKED_ERR_PRECONDITION) return 39;
+
+    /* 14. >16-element array loop, nested `bool[4]` array, and raw `u32*` alignment */
+    struct BigPack ok_bp = { { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,100 } };
+    struct BigPack bad_bp = ok_bp;
+    bad_bp.scores[19] = 101;
+    uint32_t bplast = 0;
+    if (first_big_pack_checked(&ok_bp, 1, &bplast) != RHENIUM_CHECKED_OK || bplast != 100) return 41;
+    if (first_big_pack_checked(&bad_bp, 1, &bplast) != RHENIUM_CHECKED_ERR_REFINEMENT) return 42;
+
+    uint8_t ok_fr[4] = { 1, 0, 1, 0 };
+    uint8_t bad_fr[4] = { 1, 0, 3, 0 };
+    uint32_t fcnt = 0;
+    if (count_flag_row_checked((const struct FlagRow*)ok_fr, 1, &fcnt) != RHENIUM_CHECKED_OK || fcnt != 2) return 43;
+    if (count_flag_row_checked((const struct FlagRow*)bad_fr, 1, &fcnt) != RHENIUM_CHECKED_ERR_REFINEMENT) return 44;
+
+    uint32_t aligned_u32 = 7;
+    uint32_t rp_res = 0;
+    if (check_raw_u32_ptr_checked(NULL, &rp_res) != RHENIUM_CHECKED_OK || rp_res != 0) return 45;
+    if (check_raw_u32_ptr_checked(&aligned_u32, &rp_res) != RHENIUM_CHECKED_OK || rp_res != 1) return 46;
+    if (check_raw_u32_ptr_checked((const uint32_t*)(unaligned_buf + 1), &rp_res) != RHENIUM_CHECKED_ERR_MISALIGNED) return 47;
+
+    /* 15. Plain typed pointer field inside read-only slice element */
+    struct PlainPtr ok_pp = { &aligned_u32 };
+    struct PlainPtr null_pp = { NULL };
+    struct PlainPtr bad_pp = { (const uint32_t*)(unaligned_buf + 1) };
+    if (check_plain_ptr_slice_checked(&ok_pp, 1, &rp_res) != RHENIUM_CHECKED_OK || rp_res != 1) return 48;
+    if (check_plain_ptr_slice_checked(&null_pp, 1, &rp_res) != RHENIUM_CHECKED_OK || rp_res != 0) return 49;
+    if (check_plain_ptr_slice_checked(&bad_pp, 1, &rp_res) != RHENIUM_CHECKED_ERR_MISALIGNED) return 50;
+    return 0;
+}
+)c";
+		{
+			FILE* fp = std::fopen(c_path.c_str(), "wb");
+			ASSERT_NE(fp, nullptr);
+			ASSERT_EQ(std::fwrite(c_harness.data(), 1, c_harness.size(), fp), c_harness.size());
+			std::fclose(fp);
+		}
+		const char* const env_cc = std::getenv("RHENIUM_CC");
+		const std::string cc_bin = (env_cc && env_cc[0] != '\0') ? env_cc : "clang";
+		const std::string cc_cmd = "\"" + cc_bin + "\" -O2 -Wall -Wextra -Werror \"" + c_path
+		                         + "\" \"" + obj_path + "\" -o \"" + exe_path + "\"";
+		ASSERT_EQ(std::system(cc_cmd.c_str()), 0) << cc_cmd;
+		EXPECT_EQ(RunExecutable(exe_path), 0);
+
+		std::remove(obj_path.c_str());
+		std::remove(hdr_path.c_str());
+		std::remove(c_path.c_str());
+		std::remove(exe_path.c_str());
+
+		// 7. Fail-closed compile-time rejection on unexpressible `forall` requires clause
+		//    and on `<sym>_checked` symbol collision.
+		{
+			CompileOptions bad_opts;
+			bad_opts.input_name      = "bad_forall.rhn";
+			bad_opts.link            = false;
+			bad_opts.checked_exports = true;
+			CompileResult bad_res = Compiler().Compile(R"rhn(
+export c u8 first_nz(const u8[] xs)
+requires xs.len > 0
+requires forall (usize i in 0 .. xs.len) xs[i] != 0
+{
+    return xs[0];
+}
+)rhn", bad_opts);
+			EXPECT_TRUE(HasErrors(bad_res.diagnostics));
+		}
+		{
+			CompileOptions col_opts;
+			col_opts.input_name      = "bad_collision.rhn";
+			col_opts.link            = false;
+			col_opts.checked_exports = true;
+			CompileResult col_res = Compiler().Compile(R"rhn(
+export c u32 foo(u32 x) { return x; }
+export c u32 foo_checked(u32 x) { return x; }
+)rhn", col_opts);
+			EXPECT_TRUE(HasErrors(col_res.diagnostics));
+		}
+
+		// 8. Fail-closed compile-time rejections for uncheckable boundary constructs:
+		//    - H1: Builtin call (`popcnt32`) in `requires` must NOT be treated as a cast!
+		//    - H3: Struct containing a raw pointer to a refined type fails closed.
+		//    - H5: `noalias` raw pointer parameter without length fails closed.
+		//    - L2: `secret` parameter with runtime check (`requires` or refinement) fails closed.
+		auto expect_checked_compile_error = [](const char* name, const std::string& src)
+		{
+			CompileOptions opts;
+			opts.input_name      = name;
+			opts.link            = false;
+			opts.checked_exports = true;
+			CompileResult r      = Compiler().Compile(src, opts);
+			EXPECT_TRUE(HasErrors(r.diagnostics)) << name << " unexpectedly succeeded";
+		};
+		expect_checked_compile_error("bad_h1_builtin.rhn", R"rhn(
+export c u32 pop_req(u32 x)
+requires popcnt32(x) == 3
+{
+    return x;
+}
+)rhn");
+		expect_checked_compile_error("bad_h3_ptr_field.rhn", R"rhn(
+type Percent = u8 where 0 ..= 100;
+struct BadPtr { const Percent* p; }
+export c usize take_bad(const BadPtr[] xs) { return xs.len; }
+)rhn");
+		expect_checked_compile_error("bad_h5_noalias_ptr.rhn", R"rhn(
+export c u32 take_noalias(noalias const u8* p) {
+    return p != null ? u32(1) : u32(0);
+}
+)rhn");
+		expect_checked_compile_error("bad_l2_secret_req.rhn", R"rhn(
+export c u32 bad_secret_req(secret u32 x)
+requires x > 0
+{
+    return 1;
+}
+)rhn");
+		expect_checked_compile_error("bad_l2_secret_ref.rhn", R"rhn(
+type NonZero = u32 where self != 0;
+export c u32 bad_secret_ref(secret NonZero x) {
+    _ = x;
+    return 1;
+}
+)rhn");
+		// Reject raw pointer mixed with `noalias`/mutable slice or `out` param
+		// MUST fail closed at compile time so LLVM `noalias` can never be violated!
+		expect_checked_compile_error("bad_raw_ptr_with_noalias_slice.rhn", R"rhn(
+export c u8 mix_noalias(noalias u8[] dst, const u8* p)
+requires dst.len > 0 && p != null
+{
+    dst[0] = 4;
+    u8 v = 0;
+    unsafe { v = *p; }
+    return v;
+}
+)rhn");
+		expect_checked_compile_error("bad_raw_ptr_with_out.rhn", R"rhn(
+export c u8 mix_out(out u8 dst, const u8* p)
+requires p != null
+{
+    dst = 4;
+    u8 v = 0;
+    unsafe { v = *p; }
+    return v;
+}
+)rhn");
+		expect_checked_compile_error("bad_struct_raw_ptr_with_noalias_slice.rhn", R"rhn(
+struct PtrHolder { const u8* p; }
+export c u8 mix_struct_ptr(noalias u8[] dst, const PtrHolder[] hs)
+requires dst.len > 0 && hs.len > 0
+{
+    dst[0] = 4;
+    return hs[0].p != null ? u8(1) : u8(0);
+}
+)rhn");
+	}
 }  // namespace

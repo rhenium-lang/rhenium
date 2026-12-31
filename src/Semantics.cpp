@@ -393,7 +393,7 @@ namespace Rhenium
 			{
 				return IntegerMaximum(*type.element);
 			}
-			if (type.kind != Type::Kind::Integer)
+			if (type.kind != Type::Kind::Integer || type.bit_width == 0)
 			{
 				return 0;
 			}
@@ -401,9 +401,7 @@ namespace Rhenium
 			{
 				return UnsignedMaximum(type.bit_width);
 			}
-			return type.bit_width >= 64
-			         ? static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-			         : ((std::uint64_t{1} << (type.bit_width - 1)) - 1);
+			return UnsignedMaximum(type.bit_width - 1);
 		}
 
 		std::uint32_t PositiveValueBits(const Type& type)
@@ -411,6 +409,8 @@ namespace Rhenium
 			if (type.kind == Type::Kind::Enum && type.element)
 				return PositiveValueBits(*type.element);
 			if (!type.IsConcreteInteger() && type.kind != Type::Kind::Enum)
+				return 0;
+			if (type.bit_width == 0)
 				return 0;
 			return type.bit_width - (type.is_signed ? 1u : 0u);
 		}
@@ -428,7 +428,7 @@ namespace Rhenium
 		{
 			if (magnitude == 0)
 				return true;
-			if (!target.IsConcreteInteger() || !target.is_signed)
+			if (!target.IsConcreteInteger() || !target.is_signed || target.bit_width == 0)
 				return false;
 			if (target.bit_width > 64)
 				return true;
@@ -516,7 +516,10 @@ namespace Rhenium
 							return std::nullopt;
 						if (element->size != 0
 						    && type.array_length
-						           > std::numeric_limits<std::uint64_t>::max() / element->size)
+						           > static_cast<std::uint64_t>(
+										 std::numeric_limits<std::int64_t>::max()
+									 )
+						                 / element->size)
 							return std::nullopt;
 						return TypeLayout{type.array_length * element->size, element->align};
 					}
@@ -1616,6 +1619,7 @@ namespace Rhenium
 		DeclareTopLevel(module, {}, module.name);
 		ValidatePublicVisibility(module);
 		ComputeContractPurity();
+		ComputeInferredGlobalReads();
 
 		PushScope();
 		std::unordered_set<std::string> initialized_globals;
@@ -1708,38 +1712,128 @@ namespace Rhenium
 		return std::move(m_model);
 	}
 
-	std::optional<std::uint64_t> TypeChecker::EvaluateConstExtent(
+	std::optional<TypeChecker::ConstExtentValue> TypeChecker::EvaluateConstExtentTyped(
 		const Expr&                      expr,
-		std::unordered_set<const void*>& visiting
+		std::unordered_set<const void*>& visiting,
+		bool                             allow_locals
 	)
 	{
+		auto parse_int_type_spec = [](const std::string& tname,
+		                              std::uint32_t&     width,
+		                              bool&              is_signed) -> bool
+		{
+			if (tname == "usize")
+			{
+				width     = 64;
+				is_signed = false;
+				return true;
+			}
+			if (tname == "isize")
+			{
+				width     = 64;
+				is_signed = true;
+				return true;
+			}
+			if (tname.size() < 2 || (tname[0] != 'u' && tname[0] != 'i'))
+				return false;
+			try
+			{
+				const unsigned long parsed = std::stoul(tname.substr(1));
+				if (parsed == 0 || parsed > 65535)
+					return false;
+				width     = static_cast<std::uint32_t>(parsed);
+				is_signed = (tname[0] == 'i');
+				return true;
+			}
+			catch (...)
+			{
+				return false;
+			}
+		};
+		auto fits_width = [](std::uint64_t val, std::uint32_t width, bool is_signed) -> bool
+		{
+			if (width == 0)
+				return true;
+			const std::uint32_t pos_bits = width - (is_signed ? 1u : 0u);
+			return FitsPositiveBits(val, pos_bits);
+		};
 		switch (expr.kind)
 		{
 			case Expr::Kind::Integer:
-				if (!expr.integer_literal_valid)
-					return std::nullopt;
-				return expr.integer_value;
+				{
+					if (!expr.integer_literal_valid)
+						return std::nullopt;
+					const std::string_view suffix = expr.IntegerSuffix();
+					if (suffix.empty())
+						return ConstExtentValue{expr.integer_value, 0, false};
+					std::uint32_t width     = 0;
+					bool          is_signed = false;
+					if (!parse_int_type_spec(std::string(suffix), width, is_signed))
+						return std::nullopt;
+					if (!fits_width(expr.integer_value, width, is_signed))
+						return std::nullopt;
+					return ConstExtentValue{expr.integer_value, width, is_signed};
+				}
 			case Expr::Kind::Name:
 				{
-					// Check local `const` integer bindings first.
+					const bool eff_allow_locals = allow_locals && !m_in_global_extent_eval;
+					// Check local `const` integer bindings first (only when evaluating in local
+					// lexical scope, never when expanding a module-level global's initializer).
+					if (eff_allow_locals)
 					if (const Variable* local = LookupVariable(expr.text))
 					{
-						if (local->is_mutable)
+						if (local->is_mutable || !local->type.IsConcreteInteger())
 							return std::nullopt;
 						if (const auto* decl_stmt = static_cast<const Stmt*>(local->symbol);
 						    decl_stmt && decl_stmt->kind == Stmt::Kind::Variable
-						    && decl_stmt->is_const && decl_stmt->expression
-						    && visiting.insert(local->symbol).second)
+						    && decl_stmt->is_const && decl_stmt->expression)
 						{
-							const auto v = EvaluateConstExtent(*decl_stmt->expression, visiting);
-							visiting.erase(local->symbol);
-							return v;
+							// If the initializer was already type-checked, trust only its
+							// checked constant interval (preventing wrapping/overflowing
+							// `const u8 n = 255u8 + 2` from being re-evaluated untyped!).
+							if (const ExpressionInfo* init_info =
+							        m_model.Get(decl_stmt->expression.get()))
+							{
+								if (init_info->interval.known
+								    && init_info->interval.lower == init_info->interval.upper
+								    && fits_width(
+									    init_info->interval.lower,
+									    local->type.bit_width,
+									    local->type.is_signed
+								    ))
+									return ConstExtentValue{
+										init_info->interval.lower,
+										local->type.bit_width,
+										local->type.is_signed,
+									};
+								return std::nullopt;
+							}
+							if (visiting.insert(local->symbol).second)
+							{
+								const auto v = EvaluateConstExtentTyped(
+									*decl_stmt->expression,
+									visiting,
+									true
+								);
+								visiting.erase(local->symbol);
+								if (v
+								    && fits_width(
+									    v->value,
+									    local->type.bit_width,
+									    local->type.is_signed
+								    ))
+									return ConstExtentValue{
+										v->value,
+										local->type.bit_width,
+										local->type.is_signed,
+									};
+							}
 						}
 						return std::nullopt;
 					}
 					// Check module-scoped / imported global `const` declarations.
 					auto lookup_global = [&](const std::string& key)
-						-> std::optional<std::uint64_t>
+						-> std::optional<ConstExtentValue>
 					{
 						const auto it = m_model.globals.find(key);
 						if (it == m_model.globals.end() || !it->second.declaration
@@ -1757,11 +1851,38 @@ namespace Rhenium
 									break;
 								}
 						}
-						const auto v =
-							EvaluateConstExtent(*it->second.declaration->value, visiting);
-						m_current_import_alias = saved_alias;
+						const bool saved_in_global = m_in_global_extent_eval;
+						m_in_global_extent_eval    = true;
+						const auto v = EvaluateConstExtentTyped(
+							*it->second.declaration->value,
+							visiting,
+							false
+						);
+						m_in_global_extent_eval = saved_in_global;
+						m_current_import_alias  = saved_alias;
 						visiting.erase(it->second.declaration);
-						return v;
+						if (!v)
+							return std::nullopt;
+						std::uint32_t g_width  = v->bit_width;
+						bool          g_signed = v->is_signed;
+						if (it->second.type.IsConcreteInteger())
+						{
+							g_width  = it->second.type.bit_width;
+							g_signed = it->second.type.is_signed;
+						}
+						else if (it->second.declaration->type.kind == TypeSyntax::Kind::Named)
+						{
+							std::uint32_t pw = 0;
+							bool          ps = false;
+							if (parse_int_type_spec(it->second.declaration->type.name, pw, ps))
+							{
+								g_width  = pw;
+								g_signed = ps;
+							}
+						}
+						if (!fits_width(v->value, g_width, g_signed))
+							return std::nullopt;
+						return ConstExtentValue{v->value, g_width, g_signed};
 					};
 					if (!m_current_import_alias.empty())
 						if (auto v = lookup_global(m_current_import_alias + "." + expr.text))
@@ -1787,34 +1908,53 @@ namespace Rhenium
 									m_current_import_alias = iface->alias;
 									break;
 								}
-							const auto v =
-								EvaluateConstExtent(*it->second.declaration->value, visiting);
-							m_current_import_alias = saved_alias;
+							const bool saved_in_global = m_in_global_extent_eval;
+							m_in_global_extent_eval    = true;
+							const auto v = EvaluateConstExtentTyped(
+								*it->second.declaration->value,
+								visiting,
+								false
+							);
+							m_in_global_extent_eval = saved_in_global;
+							m_current_import_alias  = saved_alias;
 							visiting.erase(it->second.declaration);
-							return v;
+							if (!v)
+								return std::nullopt;
+							std::uint32_t g_width  = v->bit_width;
+							bool          g_signed = v->is_signed;
+							if (it->second.type.IsConcreteInteger())
+							{
+								g_width  = it->second.type.bit_width;
+								g_signed = it->second.type.is_signed;
+							}
+							if (!fits_width(v->value, g_width, g_signed))
+								return std::nullopt;
+							return ConstExtentValue{v->value, g_width, g_signed};
 						}
 					}
 					if (expr.text == "lanes" && expr.first && expr.first->kind == Expr::Kind::Name)
 					{
 						if (const auto vt = Type::ParseBuiltinVectorTypeName(expr.first->text))
-							return vt->array_length;
-						if (const Variable* local = LookupVariable(expr.first->text);
-						    local && (local->type.IsVector() || local->type.IsVectorMask()))
-							return local->type.array_length;
+							return ConstExtentValue{vt->array_length, 64, false};
+						if (allow_locals && !m_in_global_extent_eval)
+							if (const Variable* local = LookupVariable(expr.first->text);
+							    local && (local->type.IsVector() || local->type.IsVectorMask()))
+								return ConstExtentValue{local->type.array_length, 64, false};
 					}
 					if (expr.text == "len" && expr.first && expr.first->kind == Expr::Kind::Name)
 					{
-						if (const Variable* local = LookupVariable(expr.first->text);
-						    local && local->type.kind == Type::Kind::Array)
-							return local->type.array_length;
+						if (allow_locals && !m_in_global_extent_eval)
+							if (const Variable* local = LookupVariable(expr.first->text);
+							    local && local->type.kind == Type::Kind::Array)
+								return ConstExtentValue{local->type.array_length, 64, false};
 						auto global_array_len =
-							[&](const std::string& key) -> std::optional<std::uint64_t>
+							[&](const std::string& key) -> std::optional<ConstExtentValue>
 						{
 							const auto it = m_model.globals.find(key);
 							if (it == m_model.globals.end())
 								return std::nullopt;
 							if (it->second.type.kind == Type::Kind::Array)
-								return it->second.type.array_length;
+								return ConstExtentValue{it->second.type.array_length, 64, false};
 							if (it->second.declaration
 							    && it->second.declaration->type.kind == TypeSyntax::Kind::Array)
 							{
@@ -1822,14 +1962,25 @@ namespace Rhenium
 								{
 									if (!visiting.insert(it->second.declaration).second)
 										return std::nullopt;
-									const auto v = EvaluateConstExtent(
+									const bool saved_in_global = m_in_global_extent_eval;
+									m_in_global_extent_eval    = true;
+									const auto v = EvaluateConstExtentTyped(
 										*it->second.declaration->type.array_length_expr,
-										visiting
+										visiting,
+										false
 									);
+									m_in_global_extent_eval = saved_in_global;
 									visiting.erase(it->second.declaration);
-									return v;
+									return v ? std::optional<ConstExtentValue>(
+												   ConstExtentValue{v->value, 64, false}
+											   )
+									         : std::nullopt;
 								}
-								return it->second.declaration->type.array_length;
+								return ConstExtentValue{
+									it->second.declaration->type.array_length,
+									64,
+									false,
+								};
 							}
 							return std::nullopt;
 						};
@@ -1845,50 +1996,109 @@ namespace Rhenium
 				}
 			case Expr::Kind::Unary:
 				if (expr.text == "+" && expr.first)
-					return EvaluateConstExtent(*expr.first, visiting);
+					return EvaluateConstExtentTyped(*expr.first, visiting, allow_locals);
 				return std::nullopt;
 			case Expr::Kind::Binary:
 				{
 					if (!expr.first || !expr.second)
 						return std::nullopt;
-					const auto lhs = EvaluateConstExtent(*expr.first, visiting);
-					const auto rhs = EvaluateConstExtent(*expr.second, visiting);
+					const auto lhs =
+						EvaluateConstExtentTyped(*expr.first, visiting, allow_locals);
+					const auto rhs =
+						EvaluateConstExtentTyped(*expr.second, visiting, allow_locals);
 					if (!lhs || !rhs)
 						return std::nullopt;
-					const std::uint64_t a = *lhs;
-					const std::uint64_t b = *rhs;
+					const std::uint64_t a = lhs->value;
+					const std::uint64_t b = rhs->value;
+					if (expr.text == "<<" || expr.text == ">>")
+					{
+						if (rhs->bit_width != 0 && rhs->is_signed)
+							return std::nullopt;
+						const std::uint32_t lw = lhs->bit_width;
+						const bool          ls = lhs->is_signed;
+						if (b >= (lw != 0 ? lw : 64u))
+							return std::nullopt;
+						std::uint64_t res = 0;
+						if (expr.text == "<<")
+						{
+							if (a == 0)
+								res = 0;
+							else if (b >= 64
+							         || a > (std::numeric_limits<std::uint64_t>::max() >> b))
+								return std::nullopt;
+							else
+								res = a << b;
+						}
+						else
+						{
+							res = b >= 64 ? std::uint64_t{0} : (a >> b);
+						}
+						if (!fits_width(res, lw, ls))
+							return std::nullopt;
+						return ConstExtentValue{res, lw, ls};
+					}
+					if (lhs->bit_width != 0 && rhs->bit_width != 0
+					    && (lhs->bit_width != rhs->bit_width
+					        || lhs->is_signed != rhs->is_signed))
+						return std::nullopt;
+					const std::uint32_t res_w =
+						lhs->bit_width != 0 ? lhs->bit_width : rhs->bit_width;
+					const bool res_s =
+						lhs->bit_width != 0 ? lhs->is_signed : rhs->is_signed;
+					if (!fits_width(a, res_w, res_s) || !fits_width(b, res_w, res_s))
+						return std::nullopt;
+					std::optional<std::uint64_t> res;
 					if (expr.text == "+")
-						return (b <= std::numeric_limits<std::uint64_t>::max() - a)
-						         ? std::optional<std::uint64_t>(a + b)
-						         : std::nullopt;
-					if (expr.text == "-")
-						return a >= b ? std::optional<std::uint64_t>(a - b) : std::nullopt;
-					if (expr.text == "*")
-						return (a == 0 || b <= std::numeric_limits<std::uint64_t>::max() / a)
-						         ? std::optional<std::uint64_t>(a * b)
-						         : std::nullopt;
-					if (expr.text == "/")
-						return b != 0 ? std::optional<std::uint64_t>(a / b) : std::nullopt;
-					if (expr.text == "%")
-						return b != 0 ? std::optional<std::uint64_t>(a % b) : std::nullopt;
-					if (expr.text == "<<")
-						return (b < 64 && (a == 0 || a <= (std::numeric_limits<std::uint64_t>::max() >> b)))
-						         ? std::optional<std::uint64_t>(a << b)
-						         : std::nullopt;
-					if (expr.text == ">>")
-						return b < 64 ? std::optional<std::uint64_t>(a >> b) : std::nullopt;
-					if (expr.text == "&")
-						return a & b;
-					if (expr.text == "|")
-						return a | b;
-					if (expr.text == "^")
-						return a ^ b;
-					return std::nullopt;
+					{
+						if (b <= std::numeric_limits<std::uint64_t>::max() - a)
+							res = a + b;
+					}
+					else if (expr.text == "-")
+					{
+						if (a >= b)
+							res = a - b;
+					}
+					else if (expr.text == "*")
+					{
+						if (a == 0 || b <= std::numeric_limits<std::uint64_t>::max() / a)
+							res = a * b;
+					}
+					else if (expr.text == "/")
+					{
+						if (b != 0)
+							res = a / b;
+					}
+					else if (expr.text == "%")
+					{
+						if (b != 0)
+							res = a % b;
+					}
+					else if (expr.text == "&")
+						res = a & b;
+					else if (expr.text == "|")
+						res = a | b;
+					else if (expr.text == "^")
+						res = a ^ b;
+					if (!res || !fits_width(*res, res_w, res_s))
+						return std::nullopt;
+					return ConstExtentValue{*res, res_w, res_s};
 				}
 			case Expr::Kind::Call:
 				if (expr.first && expr.first->kind == Expr::Kind::Name
 				    && expr.arguments.size() == 1 && IsIntegerTypeName(expr.first->text))
-					return EvaluateConstExtent(*expr.arguments[0], visiting);
+				{
+					const auto inner =
+						EvaluateConstExtentTyped(*expr.arguments[0], visiting, allow_locals);
+					if (!inner)
+						return std::nullopt;
+					std::uint32_t width     = 64;
+					bool          is_signed = false;
+					if (!parse_int_type_spec(expr.first->text, width, is_signed))
+						return std::nullopt;
+					if (!fits_width(inner->value, width, is_signed))
+						return std::nullopt;
+					return ConstExtentValue{inner->value, width, is_signed};
+				}
 				return std::nullopt;
 			case Expr::Kind::Sizeof:
 			case Expr::Kind::Alignof:
@@ -1896,11 +2106,24 @@ namespace Rhenium
 				{
 					const Type t = ResolveType(*expr.type_operand);
 					if (const auto layout = ComputeTypeLayout(t, m_model))
-						return expr.kind == Expr::Kind::Sizeof ? layout->size : layout->align;
+						return ConstExtentValue{
+							expr.kind == Expr::Kind::Sizeof ? layout->size : layout->align,
+							64,
+							false,
+						};
 				}
 				return std::nullopt;
 			default: return std::nullopt;
 		}
+	}
+
+	std::optional<std::uint64_t> TypeChecker::EvaluateConstExtent(
+		const Expr&                      expr,
+		std::unordered_set<const void*>& visiting
+	)
+	{
+		const auto typed = EvaluateConstExtentTyped(expr, visiting);
+		return typed ? std::optional<std::uint64_t>(typed->value) : std::nullopt;
 	}
 
 	namespace
@@ -1945,6 +2168,7 @@ namespace Rhenium
 			if (!syntax.element)
 				return Type::Error();
 			Type elem = ResolveType(*syntax.element);
+			std::uint64_t len = syntax.array_length;
 			if (syntax.array_length_expr)
 			{
 				std::unordered_set<const void*> visiting;
@@ -1959,9 +2183,27 @@ namespace Rhenium
 					);
 					return Type::Error();
 				}
-				return apply_secret(Type::Array(std::move(elem), *const_len));
+				len = *const_len;
 			}
-			return apply_secret(Type::Array(std::move(elem), syntax.array_length));
+			if (!elem.IsError())
+			{
+				if (const auto elem_layout = ComputeTypeLayout(elem, m_model);
+				    elem_layout && elem_layout->size != 0
+				    && len
+				           > static_cast<std::uint64_t>(
+								 std::numeric_limits<std::int64_t>::max()
+							 )
+				                 / elem_layout->size)
+				{
+					AddError(
+						syntax.span,
+						"fixed array size overflows address space",
+						"reduce the array length so element_size * length fits in `isize`"
+					);
+					return Type::Error();
+				}
+			}
+			return apply_secret(Type::Array(std::move(elem), len));
 		}
 		if (syntax.kind == TypeSyntax::Kind::Slice)
 		{
@@ -2232,7 +2474,24 @@ namespace Rhenium
 		{
 			std::unordered_set<const void*> visiting;
 			if (const auto const_len = EvaluateConstExtent(*statement.array_extent, visiting))
+			{
+				if (const auto elem_layout = ComputeTypeLayout(element, m_model);
+				    elem_layout && elem_layout->size != 0
+				    && *const_len
+				           > static_cast<std::uint64_t>(
+								 std::numeric_limits<std::int64_t>::max()
+							 )
+				                 / elem_layout->size)
+				{
+					AddError(
+						statement.array_extent->span,
+						"fixed array size overflows address space",
+						"reduce the array length so element_size * length fits in `isize`"
+					);
+					return Type::Error();
+				}
 				return Type::Array(std::move(element), *const_len);
+			}
 		}
 		return Type::DynamicArray(std::move(element));
 	}
@@ -2323,12 +2582,18 @@ namespace Rhenium
 			std::int64_t        next_signed   = 0;
 			bool                next_is_valid = true;
 			const std::int64_t  signed_min    =
-				underlying.is_signed
+				underlying.is_signed && underlying.bit_width > 0
 					? (underlying.bit_width >= 64
 					       ? std::numeric_limits<std::int64_t>::min()
-					       : -(std::int64_t{1} << (underlying.bit_width - 1)))
+					       : static_cast<std::int64_t>(
+								 std::uint64_t{0}
+								 - (std::uint64_t{1} << (underlying.bit_width - 1))
+							 ))
 					: 0;
-			const std::int64_t  signed_max    = static_cast<std::int64_t>(maximum);
+			const std::int64_t  signed_max    =
+				underlying.is_signed && underlying.bit_width >= 64
+					? std::numeric_limits<std::int64_t>::max()
+					: static_cast<std::int64_t>(maximum);
 			for (const EnumCase& item: enumeration.cases)
 			{
 				if (item.value)
@@ -2843,8 +3108,19 @@ namespace Rhenium
 					if (valid)
 					{
 						const auto total = align_up(offset, max_align);
-						if (!total)
+						if (!total
+						    || *total > static_cast<std::uint64_t>(
+								            std::numeric_limits<std::int64_t>::max()
+							            ))
+						{
 							valid = false;
+							if (!symbol.is_imported && symbol.declaration)
+								AddError(
+									symbol.declaration->span,
+									"struct `" + symbol.name + "` size overflows address space",
+									"reduce field sizes so total struct size fits in `isize`"
+								);
+						}
 						else
 							offset = *total;
 					}
@@ -2905,8 +3181,20 @@ namespace Rhenium
 								payload_offset   = *p_off;
 								payload_size     = *p_sz;
 								const auto total = align_up(payload_offset + payload_size, total_align);
-								if (!total)
+								if (!total
+								    || *total > static_cast<std::uint64_t>(
+										            std::numeric_limits<std::int64_t>::max()
+									            ))
+								{
 									valid = false;
+									if (!symbol.is_imported && symbol.declaration)
+										AddError(
+											symbol.declaration->span,
+											"union `" + symbol.name
+												+ "` size overflows address space",
+											"reduce variant sizes so total union size fits in `isize`"
+										);
+								}
 								else
 									total_size = *total;
 							}
@@ -3131,6 +3419,58 @@ namespace Rhenium
 							"foreign code cannot be proved to establish Rhenium lifetimes or "
 							"invariants"
 						);
+					if (function.is_extern)
+					{
+						std::unordered_set<std::string> visited_extern_types;
+						auto has_mutable_invariant_view = [&](const auto& self, const Type& t) -> bool
+						{
+							if ((t.kind == Type::Kind::Slice || t.kind == Type::Kind::Pointer)
+							    && t.element)
+							{
+								if (!t.is_const
+								    && (TypeContainsInvariants(*t.element)
+								        || TypeContainsRefinementPredicate(*t.element)))
+									return true;
+								return self(self, *t.element);
+							}
+							if ((t.kind == Type::Kind::Array || t.kind == Type::Kind::DynamicArray)
+							    && t.element)
+								return self(self, *t.element);
+							if (t.kind == Type::Kind::Struct)
+							{
+								if (!visited_extern_types.insert("S:" + t.name).second)
+									return false;
+								const auto fit = m_model.structs.find(t.name);
+								if (fit == m_model.structs.end())
+									return false;
+								for (const StructFieldSymbol& f: fit->second.fields)
+									if (self(self, f.type))
+										return true;
+								return false;
+							}
+							if (t.kind == Type::Kind::Union)
+							{
+								if (!visited_extern_types.insert("U:" + t.name).second)
+									return false;
+								const auto uit = m_model.unions.find(t.name);
+								if (uit == m_model.unions.end())
+									return false;
+								for (const UnionVariantSymbol& v: uit->second.variants)
+									if (self(self, v.type))
+										return true;
+								return false;
+							}
+							return false;
+						};
+						if (has_mutable_invariant_view(has_mutable_invariant_view, type))
+							AddError(
+								parameter.span,
+								"extern function cannot accept a mutable slice or pointer to a "
+								"refined or invariant-bearing type",
+								"pass an unrefined buffer to foreign code and validate into a "
+								"refined type"
+							);
+					}
 					if ((function.is_spec || function.is_lemma)
 					    && (parameter.out || parameter.is_consume
 					        || ((type.kind == Type::Kind::Slice || type.kind == Type::Kind::Pointer)
@@ -4036,6 +4376,178 @@ namespace Rhenium
 		}
 	}
 
+	void TypeChecker::ComputeInferredGlobalReads()
+	{
+		// For defined functions without an explicit `reads` clause, collect all
+		// module/imported globals read directly or transitively so callers with
+		// `reads` clauses cannot silently read globals through unannotated callees.
+		std::unordered_map<std::string, std::vector<std::string>> callees;
+		for (auto& kv: m_model.functions)
+		{
+			const std::string& fn_key = kv.first;
+			FunctionSymbol&    fn_sym = kv.second;
+			if (fn_sym.has_reads || !fn_sym.declaration || !fn_sym.declaration->body)
+				continue;
+			std::string import_alias;
+			if (fn_sym.is_imported)
+			{
+				for (const auto& iface: m_model.imported_modules)
+					if (iface->module_name == fn_sym.origin_module)
+					{
+						import_alias = iface->alias;
+						break;
+					}
+			}
+			std::vector<std::unordered_set<std::string>> shadowed(1);
+			for (const ParameterSymbol& p: fn_sym.parameters)
+				shadowed.back().insert(p.name);
+			auto is_shadowed = [&](const std::string& name) -> bool
+			{
+				for (const auto& sc: shadowed)
+					if (sc.count(name) != 0)
+						return true;
+				return false;
+			};
+			auto walk_expr = [&](const auto& self, const Expr* e) -> void
+			{
+				if (!e)
+					return;
+				if (e->kind == Expr::Kind::Name && !is_shadowed(e->text))
+				{
+					const std::string gkey =
+						!import_alias.empty() ? (import_alias + "." + e->text) : e->text;
+					if (const auto git = m_model.globals.find(gkey); git != m_model.globals.end())
+						fn_sym.reads_globals.insert(git->second.symbol);
+				}
+				else if (e->kind == Expr::Kind::Member && e->first
+				         && e->first->kind == Expr::Kind::Name && !is_shadowed(e->first->text)
+				         && m_model.import_aliases.count(e->first->text) != 0)
+				{
+					const std::string qkey = e->first->text + "." + e->text;
+					if (const auto git = m_model.globals.find(qkey); git != m_model.globals.end())
+						fn_sym.reads_globals.insert(git->second.symbol);
+				}
+				else if (e->kind == Expr::Kind::Call && e->first)
+				{
+					std::string target;
+					if (e->first->kind == Expr::Kind::Name)
+					{
+						const std::string scoped = !import_alias.empty()
+						                             ? (import_alias + "." + e->first->text)
+						                             : e->first->text;
+						if (m_model.functions.count(scoped) != 0)
+							target = scoped;
+						else if (m_model.functions.count(e->first->text) != 0)
+							target = e->first->text;
+					}
+					else if (e->first->kind == Expr::Kind::Member && e->first->first
+					         && e->first->first->kind == Expr::Kind::Name)
+					{
+						const std::string qkey = e->first->first->text + "." + e->first->text;
+						if (m_model.functions.count(qkey) != 0)
+							target = qkey;
+					}
+					if (!target.empty())
+						callees[fn_key].push_back(target);
+				}
+				self(self, e->first.get());
+				self(self, e->second.get());
+				self(self, e->third.get());
+				for (const auto& a: e->arguments)
+					self(self, a.get());
+				for (const auto& it: e->initializers)
+					self(self, it.value.get());
+			};
+			auto walk_stmt = [&](const auto& self, const Stmt* s) -> void
+			{
+				if (!s)
+					return;
+				if (s->kind == Stmt::Kind::Block)
+				{
+					shadowed.emplace_back();
+					for (const auto& c: s->statements)
+						self(self, c.get());
+					shadowed.pop_back();
+					return;
+				}
+				if (s->kind == Stmt::Kind::Variable)
+				{
+					walk_expr(walk_expr, s->expression.get());
+					walk_expr(walk_expr, s->array_extent.get());
+					self(self, s->else_branch.get());
+					shadowed.back().insert(s->name);
+					return;
+				}
+				if (s->kind == Stmt::Kind::RangeFor)
+				{
+					walk_expr(walk_expr, s->expression.get());
+					shadowed.emplace_back();
+					shadowed.back().insert(s->name);
+					self(self, s->then_branch.get());
+					shadowed.pop_back();
+					return;
+				}
+				if (s->kind == Stmt::Kind::CFor)
+				{
+					shadowed.emplace_back();
+					self(self, s->initializer.get());
+					walk_expr(walk_expr, s->condition.get());
+					self(self, s->iteration.get());
+					self(self, s->then_branch.get());
+					shadowed.pop_back();
+					return;
+				}
+				if (s->kind == Stmt::Kind::Match)
+				{
+					walk_expr(walk_expr, s->expression.get());
+					for (std::size_t idx = 0; idx < s->arms.size(); ++idx)
+					{
+						shadowed.emplace_back();
+						if (idx < s->patterns.size() && s->patterns[idx]
+						    && s->patterns[idx]->kind == Expr::Kind::Call
+						    && s->patterns[idx]->arguments.size() == 1
+						    && s->patterns[idx]->arguments[0]
+						    && s->patterns[idx]->arguments[0]->kind == Expr::Kind::Name
+						    && s->patterns[idx]->arguments[0]->text != "_")
+							shadowed.back().insert(s->patterns[idx]->arguments[0]->text);
+						self(self, s->arms[idx].get());
+						shadowed.pop_back();
+					}
+					return;
+				}
+				if (s->kind == Stmt::Kind::Assert)
+					return;
+				walk_expr(walk_expr, s->condition.get());
+				walk_expr(walk_expr, s->expression.get());
+				self(self, s->then_branch.get());
+				self(self, s->else_branch.get());
+				for (const auto& arm: s->arms)
+					self(self, arm.get());
+			};
+			walk_stmt(walk_stmt, fn_sym.declaration->body.get());
+		}
+		bool changed = true;
+		for (std::size_t iter = 0; changed && iter <= m_model.functions.size() + 2; ++iter)
+		{
+			changed = false;
+			for (const auto& [caller_key, targets]: callees)
+			{
+				auto cit = m_model.functions.find(caller_key);
+				if (cit == m_model.functions.end())
+					continue;
+				for (const std::string& callee_key: targets)
+				{
+					const auto fit = m_model.functions.find(callee_key);
+					if (fit == m_model.functions.end())
+						continue;
+					for (const void* gsym: fit->second.reads_globals)
+						if (cit->second.reads_globals.insert(gsym).second)
+							changed = true;
+				}
+			}
+		}
+	}
+
 	bool TypeChecker::ComputeContractPurity(FunctionSymbol& function)
 	{
 		using Purity = FunctionSymbol::ContractPurity;
@@ -4148,11 +4660,10 @@ namespace Rhenium
 
 	bool TypeChecker::TypeHasRefinementPredicate(const Type& type) const
 	{
-		std::string cur  = type.refinement;
-		unsigned    hops = 0;
-		while (!cur.empty() && hops < 32)
+		std::unordered_set<std::string> visited;
+		std::string                     cur = type.refinement;
+		while (!cur.empty() && visited.insert(cur).second)
 		{
-			++hops;
 			const auto it = m_model.type_aliases.find(cur);
 			if (it == m_model.type_aliases.end())
 				break;
@@ -4165,11 +4676,10 @@ namespace Rhenium
 
 	bool TypeChecker::TypeIsMustUse(const Type& type) const
 	{
-		std::string cur  = type.refinement;
-		unsigned    hops = 0;
-		while (!cur.empty() && hops < 32)
+		std::unordered_set<std::string> visited;
+		std::string                     cur = type.refinement;
+		while (!cur.empty() && visited.insert(cur).second)
 		{
-			++hops;
 			const auto it = m_model.type_aliases.find(cur);
 			if (it == m_model.type_aliases.end())
 				break;
@@ -4330,6 +4840,49 @@ namespace Rhenium
 			return false;
 		};
 		return walk(walk, type);
+	}
+
+	bool TypeChecker::TypeContainsSliceThroughPointers(const Type& type) const
+	{
+		std::unordered_set<std::string> visited;
+		auto walk = [&](const auto& self, const Type& cur, bool inside_pointer) -> bool
+		{
+			if (cur.kind == Type::Kind::Slice)
+				return true;
+			if (cur.kind == Type::Kind::Pointer && cur.element)
+				return self(self, *cur.element, true);
+			if ((cur.kind == Type::Kind::Array || cur.kind == Type::Kind::DynamicArray)
+			    && cur.element)
+				return inside_pointer || self(self, *cur.element, inside_pointer);
+			if (cur.kind == Type::Kind::Struct)
+			{
+				const std::string key = (inside_pointer ? "PS:" : "S:") + cur.name;
+				if (!visited.insert(key).second)
+					return false;
+				const auto found = m_model.structs.find(cur.name);
+				if (found == m_model.structs.end())
+					return false;
+				for (const StructFieldSymbol& field: found->second.fields)
+					if (self(self, field.type, inside_pointer))
+						return true;
+				return false;
+			}
+			if (cur.kind == Type::Kind::Union)
+			{
+				const std::string key = (inside_pointer ? "PU:" : "U:") + cur.name;
+				if (!visited.insert(key).second)
+					return false;
+				const auto found = m_model.unions.find(cur.name);
+				if (found == m_model.unions.end())
+					return false;
+				for (const UnionVariantSymbol& variant: found->second.variants)
+					if (self(self, variant.type, inside_pointer))
+						return true;
+				return false;
+			}
+			return false;
+		};
+		return walk(walk, type, false);
 	}
 
 	bool TypeChecker::TypeContainsSliceOrPointer(const Type& type) const
@@ -4712,7 +5265,7 @@ namespace Rhenium
 						sources.push_back(info->symbol);
 						return;
 					}
-					if (TypeContainsSlice(info->type))
+					if (TypeContainsSliceThroughPointers(info->type))
 						sources.push_back(info->symbol);
 					return;
 				}
@@ -4723,7 +5276,8 @@ namespace Rhenium
 					const ExpressionInfo* seq_info = m_model.Get(expression.first.get());
 					if (!seq_info)
 						return;
-					if (seq_info->type.kind == Type::Kind::Slice)
+					if (seq_info->type.kind == Type::Kind::Slice
+					    || seq_info->type.kind == Type::Kind::Pointer)
 					{
 						CollectExprLifetimeSources(*expression.first, sources, floor_depth);
 						return;
@@ -4805,11 +5359,76 @@ namespace Rhenium
 					{
 						const ExpressionInfo* item_info = m_model.Get(item.value.get());
 						if (item_info
-						    && (TypeContainsSlice(item_info->type)
+						    && (TypeContainsSliceThroughPointers(item_info->type)
 						        || item_info->type.kind == Type::Kind::Array
 						        || item_info->type.kind == Type::Kind::DynamicArray))
 							CollectExprLifetimeSources(*item.value, sources, floor_depth);
 					}
+				return;
+			case Expr::Kind::Unary:
+				if (expression.text == "&" && expression.first)
+				{
+					// Taking `&local` of a local array or struct/union containing an inline array
+					// produces a pointer whose dereference can decay to a view of that stack
+					// storage (`S* p = &s; o = (*p).a;` or `M* p = &m; o = (*p).a;`). Raise
+					// floor_depth whenever the pointee contains an inline array, while letting
+					// `&slice_var` inherit the slice's own view sources via recursion below.
+					const ExpressionInfo* inner_info = m_model.Get(expression.first.get());
+					std::unordered_set<std::string> visited_arr;
+					auto contains_inline_array = [&](const auto& self, const Type& cur) -> bool
+					{
+						if (cur.kind == Type::Kind::Array || cur.kind == Type::Kind::DynamicArray)
+							return true;
+						if (cur.kind == Type::Kind::Struct)
+						{
+							if (!visited_arr.insert("S:" + cur.name).second)
+								return false;
+							const auto found = m_model.structs.find(cur.name);
+							if (found == m_model.structs.end())
+								return false;
+							for (const StructFieldSymbol& f: found->second.fields)
+								if (self(self, f.type))
+									return true;
+							return false;
+						}
+						if (cur.kind == Type::Kind::Union)
+						{
+							if (!visited_arr.insert("U:" + cur.name).second)
+								return false;
+							const auto found = m_model.unions.find(cur.name);
+							if (found == m_model.unions.end())
+								return false;
+							for (const UnionVariantSymbol& v: found->second.variants)
+								if (self(self, v.type))
+									return true;
+							return false;
+						}
+						return false;
+					};
+					if (inner_info && contains_inline_array(contains_inline_array, inner_info->type))
+					{
+						if (const void* root = RegionRoot(expression.first.get(), m_model))
+						{
+							bool is_global = false;
+							if (const Expr* base = RegionBase(expression.first.get()))
+								if (const auto g = m_model.globals.find(base->text);
+								    g != m_model.globals.end() && g->second.symbol == root)
+									is_global = true;
+							if (!is_global)
+							{
+								const auto sc = m_var_decl_scope.find(root);
+								const std::uint32_t depth =
+									sc != m_var_decl_scope.end() ? sc->second : CurrentScopeDepth();
+								floor_depth =
+									std::max(floor_depth, std::max<std::uint32_t>(2, depth));
+								sources.push_back(root);
+							}
+						}
+					}
+					CollectExprLifetimeSources(*expression.first, sources, floor_depth);
+				}
+				else if (expression.text == "*" && expression.first)
+					CollectExprLifetimeSources(*expression.first, sources, floor_depth);
 				return;
 			case Expr::Kind::Conditional:
 				if (expression.second)
@@ -4824,7 +5443,7 @@ namespace Rhenium
 						continue;
 					const ExpressionInfo* arg_info = m_model.Get(argument.get());
 					if (arg_info
-					    && (TypeContainsSlice(arg_info->type)
+					    && (TypeContainsSliceThroughPointers(arg_info->type)
 					        || arg_info->type.kind == Type::Kind::Array
 					        || arg_info->type.kind == Type::Kind::DynamicArray))
 						CollectExprLifetimeSources(*argument, sources, floor_depth);
@@ -4856,28 +5475,66 @@ namespace Rhenium
 				);
 	}
 
-	void TypeChecker::RecordOriginFlow(const void* dst_root, const Expr* source_expr)
+	void TypeChecker::RecordOriginFlow(
+		const void* dst_root,
+		const Expr* source_expr,
+		const Expr* target_expr,
+		bool        through_view,
+		bool        is_store_into_storage
+	)
 	{
 		if (!dst_root || !source_expr)
 			return;
+		const std::uint32_t defer_depth = m_defer_depth > 0 ? m_defer_scope_depth : 0u;
+		const bool          store_storage =
+			is_store_into_storage || through_view
+			|| m_address_taken_symbols.count(dst_root) != 0;
+
 		std::unordered_set<const void*> roots;
 		CollectFrameRoots(source_expr, m_model, m_view_param_origins, roots);
-		if (!roots.empty())
-		{
-			m_view_param_origins[dst_root].insert(roots.begin(), roots.end());
-			for (const void* src: roots)
-				if (src && src != dst_root)
-					m_origin_edges.push_back(OriginEdge{dst_root, src, m_stmt_order});
-		}
-		// Also collect direct symbol roots (before current origin expansion) so
-		// multi-hop loop/goto edges `v = w; w = a;` chain even when `w = a` appears
-		// after `v = w` in source order.
+		// Collect direct symbol roots (before current origin expansion) so
+		// multi-hop loop/goto/StoreThrough edges chain cleanly in O(E) space.
 		std::unordered_set<const void*> direct;
 		static const std::unordered_map<const void*, std::unordered_set<const void*>> kEmpty;
 		CollectFrameRoots(source_expr, m_model, kEmpty, direct);
-		for (const void* src: direct)
-			if (src && src != dst_root)
-				m_origin_edges.push_back(OriginEdge{dst_root, src, m_stmt_order});
+		if (direct.empty())
+			direct = roots;
+
+		std::unordered_set<const void*> dst_targets;
+		dst_targets.insert(dst_root);
+		if (through_view && target_expr)
+		{
+			std::unordered_set<const void*> lhs_roots;
+			CollectFrameRoots(target_expr, m_model, m_view_param_origins, lhs_roots);
+			for (const void* lr: lhs_roots)
+				if (lr && m_view_container_symbols.count(lr) != 0)
+					dst_targets.insert(lr);
+		}
+
+		for (const void* tgt: dst_targets)
+		{
+			if (!roots.empty())
+				m_view_param_origins[tgt].insert(roots.begin(), roots.end());
+			for (const void* src: direct)
+				if (src && src != tgt)
+					m_origin_edges.push_back(
+						OriginEdge{tgt, src, m_stmt_order, store_storage, false, defer_depth}
+					);
+		}
+
+		if (through_view && target_expr)
+		{
+			std::unordered_set<const void*> lhs_direct;
+			CollectFrameRoots(target_expr, m_model, kEmpty, lhs_direct);
+			if (lhs_direct.empty())
+				lhs_direct.insert(dst_root);
+			for (const void* ld: lhs_direct)
+				for (const void* src: direct)
+					if (ld && src)
+						m_origin_edges.push_back(
+							OriginEdge{ld, src, m_stmt_order, true, true, defer_depth}
+						);
+		}
 	}
 
 	void TypeChecker::RecordFrameAccess(
@@ -4901,8 +5558,10 @@ namespace Rhenium
 			return;
 		FrameAccess access;
 		access.direct_roots.assign(direct.begin(), direct.end());
+		access.decl_order           = m_stmt_order;
 		access.order                = m_stmt_order;
 		access.defer_scope_depth    = m_defer_depth > 0 ? m_defer_scope_depth : 0u;
+		access.is_defer             = m_defer_depth > 0;
 		access.span                 = span;
 		access.is_write             = is_write;
 		access.requires_out_or_view = requires_out_or_view;
@@ -5125,12 +5784,19 @@ namespace Rhenium
 			return;
 		bool has_defer_access = false;
 		for (const FrameAccess& fa: m_frame_accesses)
-			if (fa.defer_scope_depth > 0)
+			if (fa.is_defer)
 			{
 				has_defer_access = true;
 				break;
 			}
-		if (m_backedge_ranges.empty() && !has_defer_access)
+		bool has_storage_edge = false;
+		for (const OriginEdge& edge: m_origin_edges)
+			if (edge.is_store_through || edge.is_store_into_storage)
+			{
+				has_storage_edge = true;
+				break;
+			}
+		if (m_backedge_ranges.empty() && !has_defer_access && !has_storage_edge)
 			return;
 
 		// Merge overlapping backedge intervals into SCC-exact reachability intervals:
@@ -5157,6 +5823,130 @@ namespace Rhenium
 			return false;
 		};
 
+		using AdjMap = std::unordered_map<const void*, std::vector<OriginEdge>>;
+		auto expand_roots_with_adj = [&](const std::vector<const void*>& start_roots,
+		                                 const AdjMap&                   adj,
+		                                 bool                            allow_backedges,
+		                                 std::uint32_t                   eff_order)
+		{
+			auto edge_active = [&](std::uint32_t edge_order, std::uint32_t limit) -> bool
+			{
+				return allow_backedges ? reaches(edge_order, limit) : (edge_order <= limit);
+			};
+			std::unordered_set<const void*>                    found;
+			std::vector<std::pair<const void*, std::uint32_t>> work;
+			std::unordered_map<const void*, std::uint32_t>     best_order;
+			for (const void* root: start_roots)
+			{
+				if (!root)
+					continue;
+				found.insert(root);
+				best_order[root] = eff_order;
+				work.emplace_back(root, eff_order);
+			}
+			while (!work.empty())
+			{
+				const auto [cur, cur_order] = work.back();
+				work.pop_back();
+				const auto ait = adj.find(cur);
+				if (ait == adj.end())
+					continue;
+				for (const OriginEdge& edge: ait->second)
+				{
+					// Storage mutations (`arr[0] = p`, `*px = p`, `slot = p` with `&slot`)
+					// are visible through any alias alive at `eff_order`, even if the alias
+					// was bound before the mutation.
+					const std::uint32_t limit =
+						edge.is_store_into_storage ? eff_order : cur_order;
+					if (!edge_active(edge.order, limit))
+						continue;
+					found.insert(edge.src);
+					const std::uint32_t next_order =
+						edge.is_store_into_storage ? std::max(edge.order, cur_order) : edge.order;
+					auto [it, inserted] = best_order.emplace(edge.src, next_order);
+					if (inserted || next_order > it->second)
+					{
+						it->second = next_order;
+						work.emplace_back(edge.src, next_order);
+					}
+				}
+			}
+			return found;
+		};
+
+		// Build the `StoreThrough`-closed adjacency graph ONCE per mode (forward vs
+		// backedge-closed) rather than per `FrameAccess`, keeping runtime linear in
+		// the number of statements/accesses.
+		auto build_effective_adj = [&](bool allow_backedges) -> AdjMap
+		{
+			struct EdgeKey
+			{
+				const void* dst;
+				const void* src;
+				bool        store_storage;
+				bool        operator==(const EdgeKey& o) const noexcept
+				{
+					return dst == o.dst && src == o.src && store_storage == o.store_storage;
+				}
+			};
+			struct EdgeKeyHash
+			{
+				std::size_t operator()(const EdgeKey& k) const noexcept
+				{
+					const std::size_t h1 = reinterpret_cast<std::uintptr_t>(k.dst);
+					const std::size_t h2 = reinterpret_cast<std::uintptr_t>(k.src);
+					return h1 ^ (h2 * 11400714819323198485ull) ^ (k.store_storage ? 1u : 0u);
+				}
+			};
+			AdjMap adj;
+			// Keep at most the earliest (most permissive for `<=`) and latest (for backedge
+			// SCCs) order per `(dst, src, store_storage)` key, or dedup exact orders.
+			std::unordered_map<EdgeKey, std::unordered_set<std::uint32_t>, EdgeKeyHash> seen;
+			auto add_edge = [&](const OriginEdge& e) -> bool
+			{
+				if (!e.dst || !e.src || e.dst == e.src || e.is_store_through)
+					return false;
+				auto& orders = seen[EdgeKey{e.dst, e.src, e.is_store_into_storage}];
+				if (!orders.insert(e.order).second)
+					return false;
+				adj[e.dst].push_back(e);
+				return true;
+			};
+			std::vector<OriginEdge> store_throughs;
+			for (const OriginEdge& e: m_origin_edges)
+			{
+				if (e.is_store_through)
+					store_throughs.push_back(e);
+				else
+					add_edge(e);
+			}
+			if (!store_throughs.empty())
+			{
+				bool changed = true;
+				for (std::size_t iter = 0; changed && iter <= store_throughs.size() + 4; ++iter)
+				{
+					changed = false;
+					for (const OriginEdge& st: store_throughs)
+					{
+						const auto ptr_targets =
+							expand_roots_with_adj({st.dst}, adj, allow_backedges, st.order);
+						for (const void* container: ptr_targets)
+						{
+							if (!container || container == st.src
+							    || m_view_container_symbols.count(container) == 0)
+								continue;
+							if (add_edge(OriginEdge{container, st.src, st.order, true, false, 0u}))
+								changed = true;
+						}
+					}
+				}
+			}
+			return adj;
+		};
+
+		const AdjMap fwd_adj  = build_effective_adj(false);
+		const AdjMap full_adj = m_backedge_ranges.empty() ? fwd_adj : build_effective_adj(true);
+
 		std::unordered_set<std::uint64_t> reported;
 		auto diag_key = [](const SourceSpan& s, const void* sym, bool is_write) -> std::uint64_t
 		{
@@ -5169,48 +5959,13 @@ namespace Rhenium
 
 		for (const FrameAccess& access: m_frame_accesses)
 		{
-			// Collect symbols reachable strictly BEFORE the declaration-point check vs
-			// reachable at the effective execution order (including scope-exit defer and
-			// merged backedge SCCs), avoiding duplicate diagnostics.
-			auto expand = [&](bool allow_backedges, std::uint32_t eff_order)
-			{
-				std::unordered_set<const void*>               found;
-				std::vector<std::pair<const void*, std::uint32_t>> work;
-				std::unordered_map<const void*, std::uint32_t>     best_order;
-				for (const void* root: access.direct_roots)
-				{
-					found.insert(root);
-					best_order[root] = eff_order;
-					work.emplace_back(root, eff_order);
-				}
-				while (!work.empty())
-				{
-					const auto [cur, cur_order] = work.back();
-					work.pop_back();
-					for (const OriginEdge& edge: m_origin_edges)
-					{
-						if (edge.dst != cur)
-							continue;
-						const bool ok = allow_backedges ? reaches(edge.order, cur_order)
-						                                : (edge.order <= cur_order);
-						if (!ok)
-							continue;
-						found.insert(edge.src);
-						auto [it, inserted] = best_order.emplace(edge.src, edge.order);
-						if (inserted || edge.order > it->second)
-						{
-							it->second = edge.order;
-							work.emplace_back(edge.src, edge.order);
-						}
-					}
-				}
-				return found;
-			};
-
+			// Symbols already checked during the forward declaration-point pass vs
+			// symbols reachable at the effective execution order (including scope-exit
+			// `defer`, indirect `StoreThrough` writes, and merged backedge SCCs).
 			const auto forward_only =
-				access.defer_scope_depth > 0 ? std::unordered_set<const void*>{}
-				                             : expand(false, access.order);
-			const auto full_roots = expand(true, access.order);
+				expand_roots_with_adj(access.direct_roots, fwd_adj, false, access.decl_order);
+			const auto full_roots =
+				expand_roots_with_adj(access.direct_roots, full_adj, true, access.order);
 			for (const ParameterSymbol& p: m_current_function->parameters)
 			{
 				if (full_roots.count(p.symbol) == 0 || forward_only.count(p.symbol) != 0)
@@ -5240,8 +5995,23 @@ namespace Rhenium
 
 	void TypeChecker::ValidateBackedgeDisjointness()
 	{
-		if (!m_current_function || m_backedge_ranges.empty() || m_disjoint_calls.empty()
-		    || m_origin_edges.empty())
+		if (!m_current_function || m_disjoint_calls.empty() || m_origin_edges.empty())
+			return;
+		bool has_defer_call = false;
+		for (const DisjointCallRecord& dc: m_disjoint_calls)
+			if (dc.is_defer)
+			{
+				has_defer_call = true;
+				break;
+			}
+		bool has_storage_edge = false;
+		for (const OriginEdge& edge: m_origin_edges)
+			if (edge.is_store_through || edge.is_store_into_storage)
+			{
+				has_storage_edge = true;
+				break;
+			}
+		if (m_backedge_ranges.empty() && !has_defer_call && !has_storage_edge)
 			return;
 
 		std::vector<std::pair<std::uint32_t, std::uint32_t>> merged = m_backedge_ranges;
@@ -5268,19 +6038,40 @@ namespace Rhenium
 		{
 			if (!rec.call || !rec.function || m_reported_disjoint_calls.count(rec.call) != 0)
 				continue;
-			// Build backedge-closed origin map for edges reachable at `rec.order`.
+			// Build backedge-closed and StoreThrough-closed origin map for edges
+			// reachable at `rec.order`.
 			std::unordered_map<const void*, std::unordered_set<const void*>> closed;
 			for (const OriginEdge& edge: m_origin_edges)
-				if (reaches(edge.order, rec.order))
+				if (!edge.is_store_through && reaches(edge.order, rec.order))
 					closed[edge.dst].insert(edge.src);
 			bool changed = true;
-			for (std::size_t iter = 0; changed && iter <= m_origin_edges.size() + 2; ++iter)
+			for (std::size_t iter = 0; changed && iter <= m_origin_edges.size() + 4; ++iter)
 			{
 				changed = false;
 				for (const OriginEdge& edge: m_origin_edges)
 				{
 					if (!reaches(edge.order, rec.order))
 						continue;
+					if (edge.is_store_through)
+					{
+						std::unordered_set<const void*> targets;
+						if (m_view_container_symbols.count(edge.dst) != 0)
+							targets.insert(edge.dst);
+						if (const auto dit = closed.find(edge.dst); dit != closed.end())
+							for (const void* c: dit->second)
+								if (m_view_container_symbols.count(c) != 0)
+									targets.insert(c);
+						for (const void* container: targets)
+						{
+							if (container != edge.src && closed[container].insert(edge.src).second)
+								changed = true;
+							if (const auto sit = closed.find(edge.src); sit != closed.end())
+								for (const void* root: sit->second)
+									if (container != root && closed[container].insert(root).second)
+										changed = true;
+						}
+						continue;
+					}
 					const auto sit = closed.find(edge.src);
 					if (sit == closed.end())
 						continue;
@@ -5570,6 +6361,8 @@ namespace Rhenium
 		m_allowed_modifies.clear();
 		m_allowed_reads.clear();
 		m_view_param_origins.clear();
+		m_view_container_symbols.clear();
+		m_address_taken_symbols.clear();
 		m_var_decl_order.clear();
 		m_local_arrays.clear();
 		m_origin_edges.clear();
@@ -5659,6 +6452,8 @@ namespace Rhenium
 			m_var_decl_order[parameter.symbol]        = 0;
 			m_var_lifetime[parameter.symbol]          = 1;
 			m_var_min_pointee_scope[parameter.symbol] = 1;
+			if (parameter.out || TypeContainsSliceOrPointer(parameter.type))
+				m_view_container_symbols.insert(parameter.symbol);
 			const bool is_linear = TypeContainsConsume(parameter.type);
 			const bool binding_const =
 				parameter.is_const && parameter.type.kind != Type::Kind::Pointer;
@@ -5898,10 +6693,6 @@ namespace Rhenium
 						CheckStatement(*child);
 					if (!m_linear_terminated)
 						CheckLinearExitScope(CurrentScopeDepth(), statement.span, "scope exit");
-					const std::uint32_t exiting_depth = CurrentScopeDepth();
-					for (FrameAccess& fa: m_frame_accesses)
-						if (fa.defer_scope_depth == exiting_depth)
-							fa.order = m_stmt_order;
 					PopScope();
 					m_active_target_features = saved_features;
 					break;
@@ -5924,6 +6715,13 @@ namespace Rhenium
 							"opaque foreign struct `" + type.name
 								+ "` cannot be instantiated by value",
 							"hold a pointer `" + type.name + "*` instead"
+						);
+					if (type.kind == Type::Kind::Array && !type.IsError()
+					    && !ComputeTypeLayout(type, m_model))
+						AddError(
+							statement.span,
+							"fixed array size overflows address space",
+							"reduce the array length so element_size * length fits in `isize`"
 						);
 					if ((type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
 					    && type.element && TypeContainsConsume(*type.element))
@@ -6046,7 +6844,9 @@ namespace Rhenium
 					if (type.kind == Type::Kind::Array || type.kind == Type::Kind::DynamicArray)
 						m_local_arrays.insert(&statement);
 					m_var_lifetime[&statement]      = 0;
-					if (statement.expression && TypeContainsSlice(type))
+					if (TypeContainsSliceOrPointer(type))
+						m_view_container_symbols.insert(&statement);
+					if (statement.expression && TypeContainsSliceThroughPointers(type))
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (statement.expression && TypeContainsSliceOrPointer(type))
 						RecordOriginFlow(&statement, statement.expression.get());
@@ -6345,13 +7145,48 @@ namespace Rhenium
 					{
 						MakeAssignable(*statement.expression, value, target.type, "assignment");
 						if (TypeContainsSliceOrPointer(target.type))
-							if (const void* dst_root = RegionRoot(statement.condition.get(), m_model))
+						{
+							const bool through_view =
+								IsTargetThroughSliceOrPointer(statement.condition.get(), m_model)
+								|| IsIndexOrDerefWrite(statement.condition.get());
+							const bool is_storage_mutation =
+								through_view
+								|| statement.condition->kind == Expr::Kind::Index
+								|| statement.condition->kind == Expr::Kind::Member;
+							const void* direct_root = RegionRoot(statement.condition.get(), m_model);
+							std::unordered_set<const void*> dst_roots;
+							if (direct_root)
+								dst_roots.insert(direct_root);
+							if (through_view || !direct_root)
 							{
-								const bool through_view = IsTargetThroughSliceOrPointer(
+								static const std::unordered_map<
+									const void*,
+									std::unordered_set<const void*>>
+									kEmpty;
+								std::unordered_set<const void*> direct_lhs;
+								CollectFrameRoots(
 									statement.condition.get(),
-									m_model
+									m_model,
+									kEmpty,
+									direct_lhs
 								);
-								if (TypeContainsSlice(target.type))
+								for (const void* r: direct_lhs)
+									if (r)
+										dst_roots.insert(r);
+								std::unordered_set<const void*> expanded_lhs;
+								CollectFrameRoots(
+									statement.condition.get(),
+									m_model,
+									m_view_param_origins,
+									expanded_lhs
+								);
+								for (const void* r: expanded_lhs)
+									if (r && m_view_container_symbols.count(r) != 0)
+										dst_roots.insert(r);
+							}
+							for (const void* dst_root: dst_roots)
+							{
+								if (TypeContainsSliceThroughPointers(target.type))
 									RecordViewFlow(
 										dst_root,
 										*statement.expression,
@@ -6359,8 +7194,15 @@ namespace Rhenium
 										false,
 										through_view
 									);
-								RecordOriginFlow(dst_root, statement.expression.get());
+								RecordOriginFlow(
+									dst_root,
+									statement.expression.get(),
+									statement.condition.get(),
+									through_view,
+									is_storage_mutation
+								);
 							}
+						}
 						if (TypeContainsConsume(target.type))
 						{
 							if (replacing_name && target.symbol)
@@ -6476,7 +7318,7 @@ namespace Rhenium
 						m_current_function->return_type,
 						"return value"
 					);
-					if (TypeContainsSlice(m_current_function->return_type))
+					if (TypeContainsSliceThroughPointers(m_current_function->return_type))
 						RecordViewFlow(nullptr, *statement.expression, statement.span, true);
 					if (TypeContainsConsume(m_current_function->return_type))
 						ConsumeLinearExpr(*statement.expression);
@@ -6599,8 +7441,9 @@ namespace Rhenium
 				}
 			case Stmt::Kind::While:
 				{
-					const Type     bool_type = Type::Bool();
-					ExpressionInfo condition = CheckExpression(*statement.condition, &bool_type);
+					const std::uint32_t loop_start = m_stmt_order;
+					const Type          bool_type  = Type::Bool();
+					ExpressionInfo      condition  = CheckExpression(*statement.condition, &bool_type);
 					if (condition.type.is_secret)
 						AddError(
 							statement.condition->span,
@@ -6654,7 +7497,6 @@ namespace Rhenium
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
-					const std::uint32_t loop_start = m_stmt_order;
 					++m_loop_depth;
 					if (statement.then_branch)
 						CheckStatement(*statement.then_branch);
@@ -6712,6 +7554,15 @@ namespace Rhenium
 								+ loop_type.ToString()
 						);
 					}
+					else if (!TypesMatchRefinementCompat(*sequence.type.element, loop_type, true))
+					{
+						AddError(
+							statement.type.span,
+							"range-for variable has incompatible refinement type",
+							"sequence element is `" + sequence.type.element->ToString()
+								+ "`, while loop variable requires `" + loop_type.ToString() + "`"
+						);
+					}
 					if (m_enforce_reads && m_contract_depth == 0 && m_current_function
 					    && (sequence.type.kind == Type::Kind::Slice
 					        || sequence.type.kind == Type::Kind::Pointer))
@@ -6743,7 +7594,9 @@ namespace Rhenium
 					m_var_decl_scope[&statement]   = loop_scope;
 					m_var_decl_order[&statement]   = m_stmt_order;
 					m_var_lifetime[&statement]     = 0;
-					if (TypeContainsSlice(loop_type))
+					if (TypeContainsSliceOrPointer(loop_type))
+						m_view_container_symbols.insert(&statement);
+					if (TypeContainsSliceThroughPointers(loop_type))
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (TypeContainsSliceOrPointer(loop_type))
 						RecordOriginFlow(&statement, statement.expression.get());
@@ -6803,7 +7656,8 @@ namespace Rhenium
 					PushScope();
 					if (statement.initializer)
 						CheckStatement(*statement.initializer);
-					const Type bool_type = Type::Bool();
+					const std::uint32_t cfor_start = m_stmt_order;
+					const Type          bool_type  = Type::Bool();
 					if (statement.condition)
 					{
 						ExpressionInfo condition =
@@ -6865,7 +7719,6 @@ namespace Rhenium
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
-					const std::uint32_t cfor_start = m_stmt_order;
 					++m_loop_depth;
 					if (statement.iteration)
 						CheckStatement(*statement.iteration);
@@ -7093,7 +7946,9 @@ namespace Rhenium
 								m_var_decl_scope[binding_expr]  = arm_scope;
 								m_var_decl_order[binding_expr]  = m_stmt_order;
 								m_var_lifetime[binding_expr]    = 0;
-								if (TypeContainsSlice(variant.type))
+								if (TypeContainsSliceOrPointer(variant.type))
+									m_view_container_symbols.insert(binding_expr);
+								if (TypeContainsSliceThroughPointers(variant.type))
 									RecordViewFlow(
 										binding_expr,
 										*statement.expression,
@@ -7344,13 +8199,16 @@ namespace Rhenium
 							}
 						}
 					}
-					if (!exhaustive && value.type.IsConcreteInteger() && value.type.bit_width <= 64
-					    && !coverage.empty())
+					if (!exhaustive && value.type.IsConcreteInteger() && value.type.bit_width >= 1
+					    && value.type.bit_width <= 64 && !coverage.empty())
 					{
 						std::sort(coverage.begin(), coverage.end());
-						const Int128 minimum = value.type.is_signed
-						                         ? -(Int128{1} << (value.type.bit_width - 1))
-						                         : Int128{0};
+						const Int128 minimum =
+							value.type.is_signed
+								? -static_cast<Int128>(
+									  std::uint64_t{1} << (value.type.bit_width - 1)
+								  )
+								: Int128{0};
 						const Int128 maximum = static_cast<Int128>(IntegerMaximum(value.type));
 						Int128       next    = minimum;
 						bool         reached_maximum = false;
@@ -7573,11 +8431,14 @@ namespace Rhenium
 									expression.integer_value,
 									PositiveValueBits(result.type)
 								))
+							{
 								AddError(
 									expression.span,
 									"integer literal `" + expression.text + "` does not fit "
 										+ result.type.ToString()
 								);
+								result.interval = Interval{};
+							}
 						}
 					}
 					else
@@ -7594,6 +8455,7 @@ namespace Rhenium
 								expression.span,
 								"integer literal does not fit " + result.type.ToString()
 							);
+							result.interval = Interval{};
 						}
 					}
 					break;
@@ -7935,9 +8797,13 @@ namespace Rhenium
 								&& expected->IsConcreteFloat()
 							? expected
 							: nullptr;
+					const bool was_plain_target = m_in_plain_assign_target;
+					if (expression.text == "*")
+						m_in_plain_assign_target = false;
 					ExpressionInfo operand =
 						expression.first ? CheckExpression(*expression.first, operand_expected)
 										 : ExpressionInfo{};
+					m_in_plain_assign_target = was_plain_target;
 					if (expression.first && expected && expected->IsConcreteInteger()
 					    && operand.type.kind == Type::Kind::UntypedInteger
 					    && (expression.text == "+" || expression.text == "-"
@@ -8001,11 +8867,14 @@ namespace Rhenium
 								"cannot take address of a SIMD vector or mask lane",
 								"extract the lane into a scalar local variable first"
 							);
+						if (expression.first)
+							if (const void* addr_root = RegionRoot(expression.first.get(), m_model))
+								m_address_taken_symbols.insert(addr_root);
 						result.type = Type::Pointer(operand.type, !operand.is_mutable);
 					}
 					else if (expression.text == "*")
 					{
-						if (m_enforce_reads && m_contract_depth == 0 && !m_in_plain_assign_target
+						if (m_enforce_reads && m_contract_depth == 0 && !was_plain_target
 						    && m_current_function)
 						{
 							RecordFrameAccess(expression.first.get(), expression.span, false);
@@ -8188,20 +9057,26 @@ namespace Rhenium
 							binding.defer_scope = t_it->second.defer_scope;
 						}
 					}
+					auto strip_scalar_refinement = [](Type t)
+					{
+						t.refinement.clear();
+						return t;
+					};
 					if (then_value.type.kind == Type::Kind::UntypedInteger
 					    && else_value.type.kind == Type::Kind::UntypedInteger && expected
 					    && expected->IsConcreteInteger())
 					{
+						const Type unrefined = strip_scalar_refinement(*expected);
 						MakeAssignable(
 							*expression.second,
 							then_value,
-							*expected,
+							unrefined,
 							"conditional branch"
 						);
 						MakeAssignable(
 							*expression.third,
 							else_value,
-							*expected,
+							unrefined,
 							"conditional branch"
 						);
 					}
@@ -8210,7 +9085,7 @@ namespace Rhenium
 						MakeAssignable(
 							*expression.second,
 							then_value,
-							else_value.type,
+							strip_scalar_refinement(else_value.type),
 							"conditional branch"
 						);
 					if (else_value.type.kind == Type::Kind::UntypedInteger
@@ -8218,7 +9093,7 @@ namespace Rhenium
 						MakeAssignable(
 							*expression.third,
 							else_value,
-							then_value.type,
+							strip_scalar_refinement(then_value.type),
 							"conditional branch"
 						);
 					if (then_value.type.kind == Type::Kind::Null
@@ -8243,7 +9118,50 @@ namespace Rhenium
 							expression.span,
 							"conditional branches must have the same exact type"
 						);
-					result.type = then_value.type.WithSecret(
+					bool cond_ref_incompatible = false;
+					auto join_cond_type = [&](const auto& self,
+					                          const Type& a,
+					                          const Type& b,
+					                          bool        inside_mutable) -> Type
+					{
+						Type joined = a;
+						if (a.refinement != b.refinement
+						    && (TypeHasRefinementPredicate(a) || TypeHasRefinementPredicate(b)))
+						{
+							if (inside_mutable)
+								cond_ref_incompatible = true;
+							joined.refinement.clear();
+						}
+						if ((a.kind == Type::Kind::Slice || a.kind == Type::Kind::Pointer
+						     || a.kind == Type::Kind::Array || a.kind == Type::Kind::DynamicArray)
+						    && a.element && b.element)
+						{
+							const bool next_mutable =
+								inside_mutable
+								|| ((a.kind == Type::Kind::Slice || a.kind == Type::Kind::Pointer)
+								        ? (!a.is_const || !b.is_const)
+								        : true);
+							joined.element = std::make_shared<Type>(
+								self(self, *a.element, *b.element, next_mutable)
+							);
+						}
+						return joined;
+					};
+					Type joined_type = then_value.type;
+					if (!then_value.type.IsError() && !else_value.type.IsError()
+					    && then_value.type.WithoutSecret() == else_value.type.WithoutSecret())
+					{
+						joined_type =
+							join_cond_type(join_cond_type, then_value.type, else_value.type, false);
+						if (cond_ref_incompatible)
+							AddError(
+								expression.span,
+								"conditional branches have incompatible refinement types",
+								"mutable views and arrays require identical element refinement "
+								"types on both branches"
+							);
+					}
+					result.type = joined_type.WithSecret(
 						then_value.type.is_secret || else_value.type.is_secret
 					);
 					if (condition.comptime_bool.has_value())
@@ -9180,6 +10098,7 @@ namespace Rhenium
 			if (m_enforce_reads && m_contract_depth == 0 && m_current_function
 			    && (seq.type.kind == Type::Kind::Slice || seq.type.kind == Type::Kind::Pointer))
 			{
+				RecordFrameAccess(expression.arguments[0].get(), expression.span, false);
 				std::unordered_set<const void*> roots;
 				CollectFrameRoots(
 					expression.arguments[0].get(),
@@ -9292,6 +10211,16 @@ namespace Rhenium
 			}
 			if (m_enforce_modifies && m_current_function)
 			{
+				const bool through_view =
+					seq.type.kind == Type::Kind::Slice || seq.type.kind == Type::Kind::Pointer
+					|| IsTargetThroughSliceOrPointer(expression.arguments[0].get(), m_model);
+				RecordFrameAccess(
+					expression.arguments[0].get(),
+					expression.span,
+					true,
+					true,
+					through_view
+				);
 				std::unordered_set<const void*> roots;
 				CollectFrameRoots(
 					expression.arguments[0].get(),
@@ -9300,7 +10229,8 @@ namespace Rhenium
 					roots
 				);
 				for (const ParameterSymbol& p: m_current_function->parameters)
-					if (roots.count(p.symbol) != 0 && m_allowed_modifies.count(p.symbol) == 0)
+					if (roots.count(p.symbol) != 0 && (p.out || through_view)
+					    && m_allowed_modifies.count(p.symbol) == 0)
 						AddError(
 							expression.span,
 							"cannot modify parameter `" + p.name + "` not listed in `modifies`"
@@ -9384,10 +10314,13 @@ namespace Rhenium
 				}
 				if (m_enforce_modifies && m_current_function)
 				{
+					const bool through_view = IsIndexOrDerefWrite(&out_expr);
+					RecordFrameAccess(&out_expr, out_expr.span, true, true, through_view);
 					std::unordered_set<const void*> roots;
 					CollectFrameRoots(&out_expr, m_model, m_view_param_origins, roots);
 					for (const ParameterSymbol& p: m_current_function->parameters)
-						if (roots.count(p.symbol) != 0 && m_allowed_modifies.count(p.symbol) == 0)
+						if (roots.count(p.symbol) != 0 && (p.out || through_view)
+						    && m_allowed_modifies.count(p.symbol) == 0)
 							AddError(
 								out_expr.span,
 								"cannot modify parameter `" + p.name
@@ -9766,6 +10699,65 @@ namespace Rhenium
 					result.type = Type::Error();
 					return result;
 				}
+				if (name == "prefetch_read")
+				{
+					if (m_enforce_reads && m_contract_depth == 0 && m_current_function
+					    && (seq.type.kind == Type::Kind::Slice
+					        || seq.type.kind == Type::Kind::Pointer))
+					{
+						RecordFrameAccess(expression.arguments[0].get(), expression.span, false);
+						std::unordered_set<const void*> roots;
+						CollectFrameRoots(
+							expression.arguments[0].get(),
+							m_model,
+							m_view_param_origins,
+							roots
+						);
+						for (const ParameterSymbol& p: m_current_function->parameters)
+							if (roots.count(p.symbol) != 0
+							    && m_allowed_reads.count(p.symbol) == 0)
+								AddError(
+									expression.span,
+									"cannot read parameter `" + p.name
+										+ "` not listed in `reads`"
+								);
+					}
+				}
+				else
+				{
+					if (m_enforce_modifies && m_contract_depth == 0 && m_current_function)
+					{
+						const bool through_view =
+							seq.type.kind == Type::Kind::Slice
+							|| seq.type.kind == Type::Kind::Pointer
+							|| IsTargetThroughSliceOrPointer(
+								expression.arguments[0].get(),
+								m_model
+							);
+						RecordFrameAccess(
+							expression.arguments[0].get(),
+							expression.span,
+							true,
+							true,
+							through_view
+						);
+						std::unordered_set<const void*> roots;
+						CollectFrameRoots(
+							expression.arguments[0].get(),
+							m_model,
+							m_view_param_origins,
+							roots
+						);
+						for (const ParameterSymbol& p: m_current_function->parameters)
+							if (roots.count(p.symbol) != 0 && (p.out || through_view)
+							    && m_allowed_modifies.count(p.symbol) == 0)
+								AddError(
+									expression.span,
+									"cannot modify parameter `" + p.name
+										+ "` not listed in `modifies`"
+								);
+					}
+				}
 				result.type = Type::Void();
 				return result;
 			}
@@ -9842,6 +10834,7 @@ namespace Rhenium
 					if (sinfo.type.kind != Type::Kind::Slice
 					    && sinfo.type.kind != Type::Kind::Pointer)
 						continue;
+					RecordFrameAccess(expression.arguments[ai].get(), expression.span, false);
 					std::unordered_set<const void*> roots;
 					CollectFrameRoots(
 						expression.arguments[ai].get(),
@@ -9912,6 +10905,7 @@ namespace Rhenium
 				    && (seq_info.type.kind == Type::Kind::Slice
 				        || seq_info.type.kind == Type::Kind::Pointer))
 				{
+					RecordFrameAccess(&seq_expr, expression.span, false);
 					std::unordered_set<const void*> roots;
 					CollectFrameRoots(&seq_expr, m_model, m_view_param_origins, roots);
 					for (const ParameterSymbol& p: m_current_function->parameters)
@@ -9922,14 +10916,20 @@ namespace Rhenium
 							);
 				}
 			};
-			auto check_seq_modifies = [&](const Expr& seq_expr)
+			auto check_seq_modifies = [&](const Expr& seq_expr, const ExpressionInfo& seq_info)
 			{
 				if (m_enforce_modifies && m_current_function)
 				{
+					const bool through_view =
+						seq_info.type.kind == Type::Kind::Slice
+						|| seq_info.type.kind == Type::Kind::Pointer
+						|| IsTargetThroughSliceOrPointer(&seq_expr, m_model);
+					RecordFrameAccess(&seq_expr, expression.span, true, true, through_view);
 					std::unordered_set<const void*> roots;
 					CollectFrameRoots(&seq_expr, m_model, m_view_param_origins, roots);
 					for (const ParameterSymbol& p: m_current_function->parameters)
-						if (roots.count(p.symbol) != 0 && m_allowed_modifies.count(p.symbol) == 0)
+						if (roots.count(p.symbol) != 0 && (p.out || through_view)
+						    && m_allowed_modifies.count(p.symbol) == 0)
 							AddError(
 								expression.span,
 								"cannot modify parameter `" + p.name
@@ -10150,7 +11150,7 @@ namespace Rhenium
 					result.type = Type::Error();
 					return result;
 				}
-				check_seq_modifies(*expression.arguments[0]);
+				check_seq_modifies(*expression.arguments[0], seq);
 				result.type = Type::Void();
 				return result;
 			}
@@ -10956,9 +11956,22 @@ namespace Rhenium
 				    || expression.arguments[0]->first->text == "floor"
 				    || expression.arguments[0]->first->text == "ceil"
 				    || expression.arguments[0]->first->text == "round");
+			const bool target_is_container =
+				target.kind == Type::Kind::Slice || target.kind == Type::Kind::Pointer
+				|| target.kind == Type::Kind::Array || target.kind == Type::Kind::DynamicArray;
+			const bool target_is_readonly_view =
+				(target.kind == Type::Kind::Slice || target.kind == Type::Kind::Pointer)
+				&& target.is_const;
 			const bool alias_refinement_cast =
 				m_model.type_aliases.count(name) != 0
-				&& source.type.WithoutSecret() == target.WithoutSecret();
+				&& source.type.WithoutSecret() == target.WithoutSecret()
+				&& (!target_is_container
+				    || (!TypeHasRefinementPredicate(target)
+				        && TypesMatchRefinementCompat(
+							source.type,
+							target,
+							target_is_readonly_view
+						)));
 			const bool allowed = alias_refinement_cast || rounded_float_to_int
 			                  || (target.IsConcreteFloat() ? source_integer || source.type.IsFloat()
 			                                               : target_integer && source_integer);
@@ -11000,15 +12013,53 @@ namespace Rhenium
 			}
 			else if (!target.IsConcreteFloat())
 			{
-				result.interval = source.interval;
-				if (source.signed_constant.known && source.signed_constant.value < 0
-				    && target.IsConcreteInteger() && target.is_signed && target.bit_width <= 64)
+				const Type underlying =
+					(target.kind == Type::Kind::Enum && target.element) ? *target.element : target;
+				auto fold_wrapping_bits = [&](std::uint64_t raw)
 				{
-					const std::uint64_t magnitude =
-						std::uint64_t{0}
-						- static_cast<std::uint64_t>(source.signed_constant.value);
-					if (FitsNegativeMagnitude(magnitude, target))
-						result.signed_constant = source.signed_constant;
+					const std::uint32_t w = underlying.bit_width;
+					if (w == 0 || w > 64)
+						return;
+					const std::uint64_t masked = raw & UnsignedMaximum(w);
+					if (!underlying.is_signed)
+					{
+						result.interval = Interval::Exact(masked);
+						return;
+					}
+					const std::uint64_t sign_bit = std::uint64_t{1} << (w - 1);
+					if ((masked & sign_bit) == 0)
+						result.interval = Interval::Exact(masked);
+					else
+					{
+						const std::uint64_t sign_ext =
+							w == 64 ? masked : (masked | (~std::uint64_t{0} << w));
+						result.signed_constant =
+							SignedConstant::Exact(static_cast<std::int64_t>(sign_ext));
+					}
+				};
+				if (underlying.IsConcreteInteger())
+				{
+					if (source.interval.known)
+					{
+						if (FitsPositiveBits(source.interval.upper, PositiveValueBits(underlying)))
+							result.interval = source.interval;
+						else if (m_wrapping_depth > 0
+						         && source.interval.lower == source.interval.upper)
+							fold_wrapping_bits(source.interval.lower);
+					}
+					if (source.signed_constant.known && source.signed_constant.value < 0)
+					{
+						const std::uint64_t magnitude =
+							std::uint64_t{0}
+							- static_cast<std::uint64_t>(source.signed_constant.value);
+						if (underlying.is_signed && underlying.bit_width <= 64
+						    && FitsNegativeMagnitude(magnitude, underlying))
+							result.signed_constant = source.signed_constant;
+						else if (m_wrapping_depth > 0)
+							fold_wrapping_bits(
+								static_cast<std::uint64_t>(source.signed_constant.value)
+							);
+					}
 				}
 			}
 			return result;
@@ -11459,18 +12510,35 @@ namespace Rhenium
 				|| is_mut_view_container;
 			if (!accepts_view_store)
 				continue;
-			const bool dst_has_slice = TypeContainsSlice(parameter.type);
+			const bool dst_has_slice = TypeContainsSliceThroughPointers(parameter.type);
 			const bool through_view  = !parameter.out;
+			const void* direct = RegionRoot(expression.arguments[index].get(), m_model);
+			const bool arg_through_view =
+				through_view || !direct
+				|| IsTargetThroughSliceOrPointer(expression.arguments[index].get(), m_model);
 			std::unordered_set<const void*> dst_roots;
-			if (const void* direct = RegionRoot(expression.arguments[index].get(), m_model))
+			if (direct)
 				dst_roots.insert(direct);
-			if (through_view)
+			if (arg_through_view)
+			{
+				static const std::unordered_map<const void*, std::unordered_set<const void*>>
+					kEmpty;
+				std::unordered_set<const void*> direct_arg;
+				CollectFrameRoots(expression.arguments[index].get(), m_model, kEmpty, direct_arg);
+				for (const void* r: direct_arg)
+					if (r)
+						dst_roots.insert(r);
+				std::unordered_set<const void*> expanded;
 				CollectFrameRoots(
 					expression.arguments[index].get(),
 					m_model,
 					m_view_param_origins,
-					dst_roots
+					expanded
 				);
+				for (const void* r: expanded)
+					if (r && (r == direct || m_view_container_symbols.count(r) != 0))
+						dst_roots.insert(r);
+			}
 			for (const void* dst_root: dst_roots)
 			{
 				for (std::size_t other = 0; other < count; ++other)
@@ -11480,7 +12548,7 @@ namespace Rhenium
 					const ExpressionInfo* other_info =
 						m_model.Get(expression.arguments[other].get());
 					if (other_info
-					    && (TypeContainsSlice(other_info->type)
+					    && (TypeContainsSliceThroughPointers(other_info->type)
 					        || other_info->type.kind == Type::Kind::Array
 					        || other_info->type.kind == Type::Kind::DynamicArray))
 						if (dst_has_slice)
@@ -11489,17 +12557,29 @@ namespace Rhenium
 								*expression.arguments[other],
 								expression.arguments[index]->span,
 								false,
-								through_view
+								arg_through_view
 							);
 					if (other_info
 					    && (TypeContainsSliceOrPointer(other_info->type)
 					        || other_info->type.kind == Type::Kind::Array
 					        || other_info->type.kind == Type::Kind::DynamicArray))
-						RecordOriginFlow(dst_root, expression.arguments[other].get());
+						RecordOriginFlow(
+							dst_root,
+							expression.arguments[other].get(),
+							expression.arguments[index].get(),
+							arg_through_view,
+							true
+						);
 				}
 			}
 		}
-		m_disjoint_calls.push_back(DisjointCallRecord{&expression, &symbol, m_stmt_order});
+		m_disjoint_calls.push_back(DisjointCallRecord{
+			&expression,
+			&symbol,
+			m_stmt_order,
+			m_defer_depth > 0 ? m_defer_scope_depth : 0u,
+			m_defer_depth > 0,
+		});
 		CheckCallDisjointness(expression, symbol);
 		result.type   = symbol.return_type;
 		result.symbol = symbol.declaration;
@@ -12304,10 +13384,16 @@ namespace Rhenium
 				const std::uint64_t value  = left.interval.lower;
 				const std::uint64_t amount = right.interval.lower;
 				if (expression.text == ">>")
-					result.interval = Interval::Exact(value >> amount);
-				else if (value <= IntegerMaximum(left.type)
-				         && value <= (IntegerMaximum(left.type) >> amount))
-					result.interval = Interval::Exact(value << amount);
+					result.interval =
+						Interval::Exact(amount >= 64 ? std::uint64_t{0} : (value >> amount));
+				else if (value == 0)
+					result.interval = Interval::Exact(0);
+				else if (amount < 64)
+				{
+					const std::uint64_t max_val = IntegerMaximum(left.type);
+					if (value <= max_val && value <= (max_val >> amount))
+						result.interval = Interval::Exact(value << amount);
+				}
 			}
 			return result;
 		}
@@ -12502,12 +13588,14 @@ namespace Rhenium
 				return result;
 			}
 			result.type = left.type.WithoutRefinement().WithSecret(combined_secret);
-			if (result.type.is_signed && result.type.bit_width <= 64)
+			if (result.type.is_signed && result.type.bit_width >= 1 && result.type.bit_width <= 64)
 			{
 				if (const auto lhs = ExactWideConstant(left), rhs = ExactWideConstant(right);
 				    lhs && rhs)
 				{
-					const Int128          minimum = -(Int128{1} << (result.type.bit_width - 1));
+					const Int128 minimum = -static_cast<Int128>(
+						std::uint64_t{1} << (result.type.bit_width - 1)
+					);
 					const Int128          maximum = static_cast<Int128>(IntegerMaximum(result.type));
 					std::optional<Int128> value;
 					if (expression.text == "+")
@@ -12884,8 +13972,10 @@ namespace Rhenium
 		}
 		if (expression.text == "bits" && base.type.IsConcreteInteger())
 		{
-			// `bits` is a compile-time projection consumed by the following index.
+			// `bits` is a compile-time projection consumed by the following index;
+			// strip refinement so `.bits` can never launder an expression's refinement.
 			result.type = base.type;
+			result.type.refinement.clear();
 			return result;
 		}
 		if (base.type.kind == Type::Kind::Struct)
@@ -14422,7 +15512,28 @@ namespace Rhenium
 	void TypeChecker::PopScope()
 	{
 		if (!m_scopes.empty())
+		{
+			const std::uint32_t exiting_depth = CurrentScopeDepth();
+			for (FrameAccess& fa: m_frame_accesses)
+				if (fa.defer_scope_depth == exiting_depth)
+				{
+					fa.order             = m_stmt_order;
+					fa.defer_scope_depth = 0;
+				}
+			for (DisjointCallRecord& dc: m_disjoint_calls)
+				if (dc.defer_scope_depth == exiting_depth)
+				{
+					dc.order             = m_stmt_order;
+					dc.defer_scope_depth = 0;
+				}
+			for (OriginEdge& oe: m_origin_edges)
+				if (oe.defer_scope_depth == exiting_depth)
+				{
+					oe.order             = m_stmt_order;
+					oe.defer_scope_depth = 0;
+				}
 			m_scopes.pop_back();
+		}
 	}
 
 	void Prover::Prove(const Module& module, SemanticModel& model, const ProofOptions& options)

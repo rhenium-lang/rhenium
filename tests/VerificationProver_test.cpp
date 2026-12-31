@@ -3912,4 +3912,517 @@ requires a < 32 && b < 32
 			EXPECT_TRUE(shift_cycle.proof.complete);
 		}
 	}
+
+	TEST(RheniumVerificationProver, RejectsAliasedSliceContainersRangeForMatchAndUnsafeWrites)
+	{
+		// n14: aliased slice-of-slice write must invalidate both aliased slice elements and lengths.
+		{
+			ProvedSource bad_n14_elem = Prove(R"rhn(
+u8 test_n14_elem(u8[][] arr, u8[] p)
+requires arr.len >= 1 && p.len >= 1
+requires p[0] == 0
+{
+    u8[][] x = arr;
+    u8[][] y = arr;
+    x[0] = p;
+    u8[] z = y[0];
+    if (z.len >= 1) {
+        z[0] = 99;
+    }
+    assert p[0] == 0;
+    return p[0];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_n14_elem.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_n14_elem.semantics.diagnostics));
+			ASSERT_TRUE(bad_n14_elem.proof.checked);
+			EXPECT_FALSE(bad_n14_elem.proof.complete);
+
+			ProvedSource bad_n14_len = Prove(R"rhn(
+u8 test_n14_len(u8[][] arr, u8[] empty_s)
+requires arr.len >= 1 && arr[0].len >= 4
+requires empty_s.len == 0
+{
+    u8[][] x = arr;
+    u8[][] y = arr;
+    x[0] = empty_s;
+    return y[0][3];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_n14_len.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_n14_len.semantics.diagnostics));
+			ASSERT_TRUE(bad_n14_len.proof.checked);
+			EXPECT_FALSE(bad_n14_len.proof.complete);
+		}
+
+		// Passing a struct or array-of-struct element containing a mutable slice to a callee
+		// must invalidate the underlying slice.
+		{
+			ProvedSource bad_box_call = Prove(R"rhn(
+struct Box { u8[] buf; }
+void clobber_box(Box b) {
+    if (b.buf.len >= 1) { b.buf[0] = 77; }
+}
+u8 f(u8[] p)
+requires p.len >= 1 && p[0] == 0
+{
+    clobber_box(Box{ .buf = p });
+    assert p[0] == 0;
+    return p[0];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_box_call.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_box_call.semantics.diagnostics));
+			ASSERT_TRUE(bad_box_call.proof.checked);
+			EXPECT_FALSE(bad_box_call.proof.complete);
+
+			ProvedSource bad_arr_struct_call = Prove(R"rhn(
+struct S { u8[] s; }
+void w(S x) {
+    if (x.s.len >= 1) { x.s[0] = 55; }
+}
+u8 f(u8[] p)
+requires p.len >= 1 && p[0] == 0
+{
+    S[1] a = { S{ .s = p } };
+    w(a[0]);
+    assert p[0] == 0;
+    return p[0];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_arr_struct_call.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_arr_struct_call.semantics.diagnostics));
+			ASSERT_TRUE(bad_arr_struct_call.proof.checked);
+			EXPECT_FALSE(bad_arr_struct_call.proof.complete);
+		}
+
+		// RangeFor over u8[][] must alias element slices conservatively.
+		{
+			ProvedSource bad_rangefor = Prove(R"rhn(
+u8 f(u8[][] arr, u8[] p)
+requires arr.len >= 1 && p.len >= 1 && p[0] == 0
+{
+    arr[0] = p;
+    for (u8[] elem in arr) {
+        if (elem.len >= 1) { elem[0] = 42; }
+    }
+    assert p[0] == 0;
+    return p[0];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_rangefor.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_rangefor.semantics.diagnostics));
+			ASSERT_TRUE(bad_rangefor.proof.checked);
+			EXPECT_FALSE(bad_rangefor.proof.complete);
+
+			ProvedSource bad_rangefor_decreases = Prove(R"rhn(
+void f(u8[][] arr, u8[] p)
+requires arr.len >= 1 && p.len >= 1
+{
+    arr[0] = p;
+    while (p[0] > 0)
+    decreases p[0]
+    {
+        p[0] -= 1;
+        for (u8[] elem in arr) {
+            if (elem.len >= 1) { elem[0] = 10; }
+        }
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_rangefor_decreases.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_rangefor_decreases.semantics.diagnostics));
+			ASSERT_TRUE(bad_rangefor_decreases.proof.checked);
+			EXPECT_FALSE(bad_rangefor_decreases.proof.complete);
+		}
+
+		// Match union payload binding must alias parameter slices conservatively.
+		{
+			ProvedSource bad_match_param = Prove(R"rhn(
+union U { u8[] s; void none; }
+u8 f(U u, u8[] p)
+requires p.len >= 1 && p[0] == 0
+{
+    match (u) {
+        U.s(v) => { if (v.len >= 1) { v[0] = 88; } }
+        U.none => {}
+    }
+    assert p[0] == 0;
+    return p[0];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_match_param.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_match_param.semantics.diagnostics));
+			ASSERT_TRUE(bad_match_param.proof.checked);
+			EXPECT_FALSE(bad_match_param.proof.complete);
+		}
+
+		// Unsafe raw pointer indexed writes (`p[0] = 1`, `set(p[0])`) must invalidate address-taken locals.
+		{
+			ProvedSource bad_ptr_idx_store = Prove(R"rhn(
+u32 f() {
+    u32 x = 0;
+    unsafe {
+        u32* p = &x;
+        p[0] = 1;
+    }
+    assert x == 0;
+    return x;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_ptr_idx_store.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_ptr_idx_store.semantics.diagnostics));
+			ASSERT_TRUE(bad_ptr_idx_store.proof.checked);
+			EXPECT_FALSE(bad_ptr_idx_store.proof.complete);
+
+			ProvedSource bad_ptr_idx_out = Prove(R"rhn(
+void set(out u32 v) { v = 9; }
+u32 f() {
+    u32 x = 0;
+    unsafe {
+        u32* p = &x;
+        set(p[0]);
+    }
+    assert x == 0;
+    return x;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_ptr_idx_out.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_ptr_idx_out.semantics.diagnostics));
+			ASSERT_TRUE(bad_ptr_idx_out.proof.checked);
+			EXPECT_FALSE(bad_ptr_idx_out.proof.complete);
+
+			// Passing a struct variable holding a raw pointer to a mutating callee must
+			// invalidate address-taken locals (even outside an `unsafe` call site).
+			ProvedSource bad_struct_ptr_call = Prove(R"rhn(
+struct Box { usize* p; }
+void edit(Box b) {
+    unsafe { *(b.p) = 7; }
+}
+usize f() {
+    usize x = 0;
+    unsafe {
+        Box b = Box{ .p = &x };
+        edit(b);
+    }
+    assert x == 0;
+    return x;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_struct_ptr_call.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_struct_ptr_call.semantics.diagnostics));
+			ASSERT_TRUE(bad_struct_ptr_call.proof.checked);
+			EXPECT_FALSE(bad_struct_ptr_call.proof.complete);
+
+			// Calling `edit(b)` OUTSIDE `unsafe` (and using `x` as array index) must also fail!
+			ProvedSource bad_struct_ptr_outside_unsafe = Prove(R"rhn(
+struct Box { usize* p; }
+void edit(Box b) {
+    unsafe { *(b.p) = 1000000; }
+}
+u8 f() {
+    usize x = 0;
+    u8[4] arr = { 1, 2, 3, 4 };
+    Box b = Box{ .p = null };
+    unsafe {
+        b = Box{ .p = &x };
+    }
+    edit(b);
+    assert x < 4;
+    return arr[x];
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_struct_ptr_outside_unsafe.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_struct_ptr_outside_unsafe.semantics.diagnostics));
+			ASSERT_TRUE(bad_struct_ptr_outside_unsafe.proof.checked);
+			EXPECT_FALSE(bad_struct_ptr_outside_unsafe.proof.complete);
+
+			// Writing through a direct offset subslice `a[1..2][0] = 1` must invalidate `a[1]`.
+			ProvedSource bad_subslice_write = Prove(R"rhn(
+void f(u8[] a)
+requires a.len >= 2
+{
+    a[1] = 0;
+    a[1..2][0] = 1;
+    assert a[1] == 0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_subslice_write.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_subslice_write.semantics.diagnostics));
+			ASSERT_TRUE(bad_subslice_write.proof.checked);
+			EXPECT_FALSE(bad_subslice_write.proof.complete);
+
+			ProvedSource bad_subslice_local = Prove(R"rhn(
+void f() {
+    u8[2] a;
+    a[1] = 0;
+    a[1..2][0] = 1;
+    assert a[1] == 0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_subslice_local.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_subslice_local.semantics.diagnostics));
+			ASSERT_TRUE(bad_subslice_local.proof.checked);
+			EXPECT_FALSE(bad_subslice_local.proof.complete);
+
+			// Sibling slice fields in the same struct (`h.x = a[0..2]; h.y = a[1..2]`) must not
+			// treat `h.y[0] = 1` as provably distinct from `h.x[1]`!
+			ProvedSource bad_struct_sibling_slices = Prove(R"rhn(
+struct H { u8[] x; u8[] y; }
+void f(u8[] a)
+requires a.len >= 2
+{
+    H h = H{ .x = a[0..2], .y = a[1..2] };
+    h.x[1] = 0;
+    h.y[0] = 1;
+    assert h.x[1] == 0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_struct_sibling_slices.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_struct_sibling_slices.semantics.diagnostics));
+			ASSERT_TRUE(bad_struct_sibling_slices.proof.checked);
+			EXPECT_FALSE(bad_struct_sibling_slices.proof.complete);
+
+			// Inline wrapping runtime array extent `u8[255u8 + 2]` wraps to 1, so `a[1]` must fail!
+			ProvedSource bad_wrapping_inline_extent = Prove(R"rhn(
+void f() {
+    wrapping {
+        u8[255u8 + 2] a;
+        a[1] = 5;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_wrapping_inline_extent.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_wrapping_inline_extent.semantics.diagnostics));
+			ASSERT_TRUE(bad_wrapping_inline_extent.proof.checked);
+			EXPECT_FALSE(bad_wrapping_inline_extent.proof.complete);
+		}
+
+		// `defer` declared outside `wrapping` must still check overflow even when exited inside `wrapping`.
+		{
+			ProvedSource bad_defer_wrapping = Prove(R"rhn(
+u8 f(u8 x) {
+    u8 y = x;
+    defer { y = y + 1; }
+    wrapping {
+        return y;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_defer_wrapping.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_defer_wrapping.semantics.diagnostics));
+			ASSERT_TRUE(bad_defer_wrapping.proof.checked);
+			EXPECT_FALSE(bad_defer_wrapping.proof.complete);
+
+			ProvedSource ok_defer_wrapping = Prove(R"rhn(
+u8 f(u8 x) {
+    u8 y = x;
+    wrapping {
+        defer { y = y + 1; }
+    }
+    return y;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_defer_wrapping.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_defer_wrapping.semantics.diagnostics));
+			ASSERT_TRUE(ok_defer_wrapping.proof.checked);
+			EXPECT_TRUE(ok_defer_wrapping.proof.complete) << ProofMessages(ok_defer_wrapping);
+
+			// `goto` jumping out of `wrapping` must still check a `defer` declared outside `wrapping`.
+			ProvedSource bad_goto_defer_wrapping = Prove(R"rhn(
+u8 f(u8 x) {
+    u8 y = x;
+    {
+        defer { y = y + 1; }
+        wrapping {
+            goto done;
+        }
+    }
+done:
+    return y;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_goto_defer_wrapping.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_goto_defer_wrapping.semantics.diagnostics));
+			ASSERT_TRUE(bad_goto_defer_wrapping.proof.checked);
+			EXPECT_FALSE(bad_goto_defer_wrapping.proof.complete);
+		}
+	}
+
+	TEST(RheniumVerificationProver, RejectsSideEffectingLoopConditionDecreasesBypass)
+	{
+		// Side-effecting `while` condition resetting the decreases variable must be rejected.
+		{
+			ProvedSource bad_while = Prove(R"rhn(
+bool bump(out u64 x) {
+    x = 10;
+    return true;
+}
+void inf_while() {
+    u64 x = 10;
+    while (bump(x))
+    decreases x
+    {
+        if (x > 0) { x -= 1; }
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_while.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_while.semantics.diagnostics));
+			ASSERT_TRUE(bad_while.proof.checked);
+			EXPECT_FALSE(bad_while.proof.complete);
+		}
+
+		// Side-effecting `for` condition resetting the decreases variable (including `continue`) must fail.
+		{
+			ProvedSource bad_for = Prove(R"rhn(
+bool bump(out u64 x) {
+    x = 10;
+    return true;
+}
+void inf_for(bool flag) {
+    for (u64 x = 10; bump(x); x -= 1)
+    decreases x
+    {
+        if (flag) { continue; }
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_for.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_for.semantics.diagnostics));
+			ASSERT_TRUE(bad_for.proof.checked);
+			EXPECT_FALSE(bad_for.proof.complete);
+		}
+
+		// Side-effecting condition mutating a slice element used in `decreases` must be rejected.
+		{
+			ProvedSource bad_slice_cond = Prove(R"rhn(
+bool reset_elem(u64[] s) requires s.len >= 1 {
+    s[0] = 5;
+    return true;
+}
+void inf_slice(u64[] s)
+requires s.len >= 1
+{
+    while (reset_elem(s))
+    decreases s[0]
+    {
+        if (s[0] > 0) { s[0] -= 1; }
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_slice_cond.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_slice_cond.semantics.diagnostics));
+			ASSERT_TRUE(bad_slice_cond.proof.checked);
+			EXPECT_FALSE(bad_slice_cond.proof.complete);
+		}
+
+		// Pure loop conditions with valid decreases must continue to prove cleanly.
+		{
+			ProvedSource ok_loops = Prove(R"rhn(
+u64 countdown(u64 n) {
+    u64 x = n;
+    while (x > 0)
+    decreases x
+    {
+        x -= 1;
+    }
+    u64 sum = 0;
+    for (u64 i = 0; i < n; i++)
+    invariant i <= n
+    decreases n - i
+    {
+        wrapping { sum = sum + 1; }
+    }
+    return x + sum;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_loops.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_loops.semantics.diagnostics));
+			ASSERT_TRUE(ok_loops.proof.checked);
+			EXPECT_TRUE(ok_loops.proof.complete) << ProofMessages(ok_loops);
+		}
+	}
+
+	TEST(RheniumVerificationProver, SoundWideIntegerWrappingAndShifts)
+	{
+		// Unsigned wrapping above 64 bits must not stay negative in interval/SMT domain.
+		{
+			ProvedSource bad_u128_sub = Prove(R"rhn(
+void bad() {
+    wrapping {
+        u128 x = 0u128 - 1u128;
+        assert x <= 5;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_u128_sub.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_u128_sub.semantics.diagnostics));
+			ASSERT_TRUE(bad_u128_sub.proof.checked);
+			EXPECT_FALSE(bad_u128_sub.proof.complete);
+
+			ProvedSource bad_u128_neg = Prove(R"rhn(
+void bad() {
+    wrapping {
+        u128 a = 1u128;
+        u128 x = -a;
+        assert x <= 5;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_u128_neg.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_u128_neg.semantics.diagnostics));
+			ASSERT_TRUE(bad_u128_neg.proof.checked);
+			EXPECT_FALSE(bad_u128_neg.proof.complete);
+
+			ProvedSource bad_u128_cast = Prove(R"rhn(
+void bad() {
+    wrapping {
+        u128 x = u128(i64(-1));
+        assert x <= 5;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_u128_cast.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_u128_cast.semantics.diagnostics));
+			ASSERT_TRUE(bad_u128_cast.proof.checked);
+			EXPECT_FALSE(bad_u128_cast.proof.complete);
+		}
+
+		// `u127` addition overflow must not be masked by signed 128-bit overflow in `BinaryResultFits`.
+		{
+			ProvedSource bad_u127_add = Prove(R"rhn(
+u127 bad() {
+    u127 a = u127(1) << 126;
+    return a + a;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_u127_add.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_u127_add.semantics.diagnostics));
+			ASSERT_TRUE(bad_u127_add.proof.checked);
+			EXPECT_FALSE(bad_u127_add.proof.complete);
+		}
+
+		// Wide shifts (`u128`, `u256`, `i128`) must prove cleanly without C++ UB.
+		{
+			ProvedSource ok_wide_shifts = Prove(R"rhn(
+u128 wide_shifts() {
+    u128 a = u128(1) << 64;
+    u128 b = (u128(1) << 100) >> 100;
+    u256 c = (u256(1) << 200) >> 200;
+    i128 d = i128(-1) >> 64u32;
+    i128 e = i128(-1) >> 127u32;
+    _ = b;
+    _ = c;
+    _ = d;
+    _ = e;
+    return a;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_wide_shifts.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_wide_shifts.semantics.diagnostics));
+			ASSERT_TRUE(ok_wide_shifts.proof.checked);
+			EXPECT_TRUE(ok_wide_shifts.proof.complete) << ProofMessages(ok_wide_shifts);
+		}
+	}
 }  // namespace

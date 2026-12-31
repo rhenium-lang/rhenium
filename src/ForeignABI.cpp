@@ -1160,8 +1160,9 @@ namespace Rhenium
 		std::string output;
 		output +=
 			"#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n";
-		output += "/* Foreign callers must satisfy every Rhenium requires, noalias, and out "
-				  "contract. */\n\n";
+		output += "/* Foreign callers must satisfy every Rhenium requires, noalias, out, and "
+				  "refinement type predicate contract (including all readable refined elements); "
+				  "violations are undefined behavior. */\n\n";
 		bool has_c_exports = false;
 		for (const auto& declaration: module.declarations)
 			if (declaration->function && declaration->function->export_linkage == ExportLinkage::C)
@@ -1184,7 +1185,99 @@ namespace Rhenium
 					continue;
 				const auto symbol = semantics.functions.find(declaration->function->name);
 				if (symbol != semantics.functions.end())
+				{
+					auto render_pred_expr = [&](const auto& self, const Expr* e) -> std::string
+					{
+						if (!e)
+							return "";
+						switch (e->kind)
+						{
+							case Expr::Kind::Integer:
+								return e->text.empty() ? std::to_string(e->integer_value) : e->text;
+							case Expr::Kind::Bool:
+								return e->bool_value ? "true" : "false";
+							case Expr::Kind::Name:
+								return e->text;
+							case Expr::Kind::Unary:
+								return e->text + self(self, e->first.get());
+							case Expr::Kind::Binary:
+								return "(" + self(self, e->first.get()) + " " + e->text + " "
+								     + self(self, e->second.get()) + ")";
+							case Expr::Kind::Range:
+								return self(self, e->first.get()) + e->text
+								     + self(self, e->second.get());
+							case Expr::Kind::Member:
+								return self(self, e->first.get()) + "." + e->text;
+							default:
+								return "...";
+						}
+					};
+					auto describe_refinement = [&](const std::string& ref_name) -> std::string
+					{
+						std::string                     desc;
+						std::unordered_set<std::string> visited_aliases;
+						std::string                     cur = ref_name;
+						while (!cur.empty() && visited_aliases.insert(cur).second)
+						{
+							const auto ait = semantics.type_aliases.find(cur);
+							if (ait == semantics.type_aliases.end())
+								break;
+							if (ait->second.declaration && ait->second.declaration->predicate)
+							{
+								if (!desc.empty())
+									desc += " && ";
+								desc += render_pred_expr(
+									render_pred_expr,
+									ait->second.declaration->predicate.get()
+								);
+							}
+							cur = ait->second.parent_refinement;
+						}
+						if (desc.empty())
+							return ref_name;
+						return ref_name + " (" + desc + ")";
+					};
+					auto collect_ref_names = [&](const auto&                      self,
+					                             const Type&                      t,
+					                             std::unordered_set<std::string>& seen_structs,
+					                             std::unordered_set<std::string>& seen_refs,
+					                             std::string&                     out) -> void
+					{
+						if (!t.refinement.empty() && seen_refs.insert(t.refinement).second)
+						{
+							if (!out.empty())
+								out += ", ";
+							out += describe_refinement(t.refinement);
+						}
+						if (t.element)
+							self(self, *t.element, seen_structs, seen_refs, out);
+						if (t.kind == Type::Kind::Struct && seen_structs.insert(t.name).second)
+						{
+							const auto sit = semantics.structs.find(t.name);
+							if (sit != semantics.structs.end())
+								for (const StructFieldSymbol& f: sit->second.fields)
+									self(self, f.type, seen_structs, seen_refs, out);
+						}
+					};
+					for (const ParameterSymbol& param: symbol->second.parameters)
+					{
+						std::unordered_set<std::string> seen_structs;
+						std::unordered_set<std::string> seen_refs;
+						std::string                     refs;
+						collect_ref_names(
+							collect_ref_names,
+							param.type,
+							seen_structs,
+							seen_refs,
+							refs
+						);
+						if (!refs.empty())
+							output += "/* Contract: parameter `" + param.name
+							        + "` must satisfy Rhenium refinement `" + refs
+							        + "` throughout execution; violations are undefined behavior. */\n";
+					}
 					AppendDeclaration(output, symbol->second, semantics, false);
+				}
 			}
 			output += "\n#if defined(__cplusplus)\n}  // extern \"C\"\n#endif\n";
 		}

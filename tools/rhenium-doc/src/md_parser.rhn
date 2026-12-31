@@ -1294,6 +1294,38 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
+        // Image: `![alt](src)` (restricted to safe allowlisted URLs)
+        if (ch == 33 && i + 1 < text.len && text[i + 1] == 91) {
+            usize close_b = i + 2;
+            while (close_b < text.len && text[close_b] != 93 && text[close_b] != 10)
+            invariant close_b >= i + 2 && close_b <= text.len
+            decreases text.len - close_b {
+                close_b += 1;
+            }
+            if (close_b + 2 < text.len && text[close_b] == 93 && text[close_b + 1] == 40) {
+                usize close_p = close_b + 2;
+                while (close_p < text.len && text[close_p] != 41 && text[close_p] != 10)
+                invariant close_p >= close_b + 2 && close_p <= text.len
+                decreases text.len - close_p {
+                    close_p += 1;
+                }
+                if (close_p < text.len && text[close_p] == 41) {
+                    if (is_safe_href(text[(close_b + 2)..close_p])) {
+                        buf.buf_put_slice(dst, cur, b"<img src=\"");
+                        buf.buf_put_html_escaped(dst, cur, text[(close_b + 2)..close_p]);
+                        buf.buf_put_slice(dst, cur, b"\" alt=\"");
+                        buf.buf_put_html_escaped(dst, cur, text[(i + 2)..close_b]);
+                        buf.buf_put_slice(
+                            dst,
+                            cur,
+                            b"\" loading=\"lazy\" style=\"max-width:100%;height:auto;border-radius:6px;border:1px solid var(--rhn-border);display:block;margin:1rem 0;\">"
+                        );
+                        i = close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
         // Link: `[label](href)` with balanced parentheses in URLs and formatted label
         if (ch == 91) {
             usize close_b = i + 1;

@@ -652,6 +652,17 @@ bool copy_all_theme_assets(noalias const u8[] theme_dir, noalias const u8[] out_
     ) {
         return false;
     }
+    if (
+        !copy_optional_theme_asset(
+            theme_dir,
+            out_site,
+            b"/og/og-beyond-c.png",
+            b"/assets/og/og-beyond-c.png",
+            scratch
+        )
+    ) {
+        return false;
+    }
     return true;
 }
 

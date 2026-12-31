@@ -104,9 +104,12 @@ namespace Rhenium
 		{
 			if (shift == 0)
 				return value;
+			if (shift >= 128)
+				return value < 0 ? Int128{-1} : Int128{0};
 			if (value >= 0)
-				return value >> shift;
-			return -(((-value - 1) >> shift) + 1);
+				return static_cast<Int128>(static_cast<UInt128>(value) >> shift);
+			const UInt128 inv = ~static_cast<UInt128>(value);
+			return static_cast<Int128>(~(inv >> shift));
 		}
 
 		Int128 FloorDiv128(Int128 numerator, Int128 denominator)
@@ -714,18 +717,28 @@ namespace Rhenium
 
 		Int128 TypeMinimum(const VerificationType& type)
 		{
-			if (type.kind == VerificationTypeKind::Bool || !type.is_signed)
+			if (type.kind == VerificationTypeKind::Bool || !type.is_signed || type.bit_width == 0)
 				return 0;
-			return -(Int128{1} << (type.bit_width - 1));
+			if (type.bit_width >= 128)
+				return kInt128Min;
+			return -static_cast<Int128>(UInt128{1} << (type.bit_width - 1));
 		}
 
 		Int128 TypeMaximum(const VerificationType& type)
 		{
 			if (type.kind == VerificationTypeKind::Bool)
 				return 1;
+			if (type.bit_width == 0)
+				return 0;
 			if (!type.is_signed)
-				return static_cast<Int128>(UnsignedMaximum(type.bit_width));
-			return (Int128{1} << (type.bit_width - 1)) - 1;
+			{
+				if (type.bit_width >= 127)
+					return kInt128Max;
+				return static_cast<Int128>((UInt128{1} << type.bit_width) - 1);
+			}
+			if (type.bit_width >= 128)
+				return kInt128Max;
+			return static_cast<Int128>((UInt128{1} << (type.bit_width - 1)) - 1);
 		}
 
 		bool FitsType(Int128 value, const VerificationType& type)
@@ -747,8 +760,8 @@ namespace Rhenium
 			}
 			if (type.bit_width >= 128)
 				return true;
-			const Int128 minimum = -(Int128{1} << (type.bit_width - 1));
-			const Int128 maximum = (Int128{1} << (type.bit_width - 1)) - 1;
+			const Int128 minimum = -static_cast<Int128>(UInt128{1} << (type.bit_width - 1));
+			const Int128 maximum = static_cast<Int128>((UInt128{1} << (type.bit_width - 1)) - 1);
 			return value >= minimum && value <= maximum;
 		}
 
@@ -862,8 +875,10 @@ namespace Rhenium
 				}
 				if (right.upper >= 127)
 					return false;
-				const Int128 scale_lo = Int128{1} << static_cast<std::uint32_t>(right.lower);
-				const Int128 scale_hi = Int128{1} << static_cast<std::uint32_t>(right.upper);
+				const Int128 scale_lo =
+					static_cast<Int128>(UInt128{1} << static_cast<std::uint32_t>(right.lower));
+				const Int128 scale_hi =
+					static_cast<Int128>(UInt128{1} << static_cast<std::uint32_t>(right.upper));
 				const auto   p1       = Mul128(left.lower, scale_lo);
 				const auto   p2       = Mul128(left.lower, scale_hi);
 				const auto   p3       = Mul128(left.upper, scale_lo);
@@ -883,7 +898,7 @@ namespace Rhenium
 				if (lo && hi)
 					return FitsType(*lo, type) && FitsType(*hi, type);
 				return !type.is_signed && left.lower >= 0 && right.lower >= 0
-				    && type.bit_width >= 65;
+				    && type.bit_width >= 128;
 			}
 			if (operation == VerificationOperation::CheckedSubtract)
 			{
@@ -2868,15 +2883,18 @@ namespace Rhenium
 			void UpdateForallsOnElementStore(
 				const VerificationFunction& function,
 				RegionId                    written_region,
+				TermId                      written_seq,
 				TermId                      written_index,
 				Facts&                      facts
 			) const;
 			bool ForallBodyReadsRegionOnlyAtVar(
-				TermId     body,
-				FunctionId owner,
-				PlaceId    var_place,
-				RegionId   region,
-				bool&      reads_region
+				TermId       body,
+				FunctionId   owner,
+				PlaceId      var_place,
+				RegionId     region,
+				TermId       written_seq,
+				const Facts& facts,
+				bool&        reads_region
 			) const;
 			TransferResult TransferBlock(
 				const VerificationFunction& function,
@@ -3286,6 +3304,8 @@ namespace Rhenium
 						ff->owner,
 						ff->var_place,
 						region,
+						InvalidTerm,
+						facts,
 						reads_region
 					);
 					if (reads_region)
@@ -3304,6 +3324,17 @@ namespace Rhenium
 			{
 				if (!region)
 					return;
+				if (InRange(region, function.regions.size())
+				    && function.regions[region.value].kind == VerificationRegionKind::Unknown)
+				{
+					for (TermId r: facts.region_intervals.Keys())
+						facts.region_intervals.Erase(r);
+					facts.element_facts.clear();
+					facts.forall_facts.clear();
+					facts.disjunctions.clear();
+					InvalidateAddressTakenPlaces(function, facts);
+					return;
+				}
 				const auto& aliases = MayAliasRegions(function, region);
 				if (aliases.empty())
 				{
@@ -3312,6 +3343,10 @@ namespace Rhenium
 				}
 				for (RegionId alias_reg: aliases)
 					InvalidateSingleRegion(alias_reg, facts);
+				if (!function.unknown_alias_regions.empty()
+				    && InRange(region, function.regions.size())
+				    && function.regions[region.value].kind != VerificationRegionKind::Global)
+					InvalidateAddressTakenPlaces(function, facts);
 			}
 
 			void InvalidateAddressTakenPlaces(
@@ -3948,10 +3983,20 @@ namespace Rhenium
 				if (!value.known || term->operation == TermOperation::Constant)
 					return value;
 				const VerificationType* type = Type(term_id);
-				const Interval domain = type ? DeclaredInterval(*type) : Interval::Unknown();
-				return domain.known && (value.lower < domain.lower || value.upper > domain.upper)
-				         ? Interval::Unknown()
-				         : value;
+				if (!type)
+					return value;
+				const Interval domain = DeclaredInterval(*type);
+				if (domain.known)
+					return (value.lower < domain.lower || value.upper > domain.upper)
+					         ? Interval::Unknown()
+					         : value;
+				if (type->kind == VerificationTypeKind::Integer
+				    || type->kind == VerificationTypeKind::Enum)
+				{
+					if (!FitsType(value.lower, *type) || !FitsType(value.upper, *type))
+						return Interval::Unknown();
+				}
+				return value;
 			};
 			if (term->operation == TermOperation::Length)
 			{
@@ -4376,8 +4421,12 @@ namespace Rhenium
 					{
 						if (right.lower < 0 || right.upper >= 127)
 							return Interval::Unknown();
-						const Int128 scale_lo = Int128{1} << static_cast<std::uint32_t>(right.lower);
-						const Int128 scale_hi = Int128{1} << static_cast<std::uint32_t>(right.upper);
+						const Int128 scale_lo = static_cast<Int128>(
+							UInt128{1} << static_cast<std::uint32_t>(right.lower)
+						);
+						const Int128 scale_hi = static_cast<Int128>(
+							UInt128{1} << static_cast<std::uint32_t>(right.upper)
+						);
 						const auto   p1       = Mul128(left.lower, scale_lo);
 						const auto   p2       = Mul128(left.lower, scale_hi);
 						const auto   p3       = Mul128(left.upper, scale_lo);
@@ -13428,12 +13477,16 @@ namespace Rhenium
 										{
 											const Int128 sign_ext =
 												static_cast<Int128>(bits)
-												- (Int128{1} << res_type->bit_width);
+												- static_cast<Int128>(
+													UInt128{1} << res_type->bit_width
+												);
 											set_res(sign_ext);
 										}
 										else
 											set_res(static_cast<Int128>(bits));
 									}
+									else if (ins.in_wrapping)
+										return std::nullopt;
 									else
 										set_res(*v);
 								}
@@ -13543,10 +13596,13 @@ namespace Rhenium
 								const auto l = op(0);
 								const auto r = op(1);
 								if (!l || !r || !res_type || *r < 0
-								    || *r >= static_cast<Int128>(res_type->bit_width))
+								    || *r >= static_cast<Int128>(res_type->bit_width)
+								    || *r >= 128)
 									return std::nullopt;
 								if (res_type->is_signed)
-									set_res(*l >> static_cast<unsigned>(*r));
+									set_res(ArithmeticShiftRight128(*l, static_cast<std::uint32_t>(*r)));
+								else if (*l < 0)
+									return std::nullopt;
 								else
 									set_res(static_cast<Int128>(
 										static_cast<UInt128>(*l) >> static_cast<unsigned>(*r)
@@ -13560,10 +13616,20 @@ namespace Rhenium
 								if (!l || !r || !res_type || *r < 0
 								    || *r >= static_cast<Int128>(res_type->bit_width))
 									return std::nullopt;
-								const Int128 shifted = *l * (Int128{1} << static_cast<unsigned>(*r));
-								if (!FitsType(shifted, *res_type))
+								if (*l == 0)
+								{
+									set_res(0);
+									break;
+								}
+								if (*r >= 127)
 									return std::nullopt;
-								set_res(shifted);
+								const auto shifted = Mul128(
+									*l,
+									static_cast<Int128>(UInt128{1} << static_cast<unsigned>(*r))
+								);
+								if (!shifted || !FitsType(*shifted, *res_type))
+									return std::nullopt;
+								set_res(*shifted);
 								break;
 							}
 						case VerificationOperation::Equal:
@@ -14762,11 +14828,13 @@ namespace Rhenium
 		}
 
 		bool IRProver::ForallBodyReadsRegionOnlyAtVar(
-			TermId     body,
-			FunctionId owner,
-			PlaceId    var_place,
-			RegionId   region,
-			bool&      reads_region
+			TermId       body,
+			FunctionId   owner,
+			PlaceId      var_place,
+			RegionId     region,
+			TermId       written_seq,
+			const Facts& facts,
+			bool&        reads_region
 		) const
 		{
 			reads_region = false;
@@ -14812,7 +14880,10 @@ namespace Rhenium
 					}
 					if (!seq_region || seq_region == region)
 					{
-						reads_region   = true;
+						reads_region = true;
+						if (written_seq == InvalidTerm
+						    || CanonicalAlias(t->left, facts) != written_seq)
+							return false;
 						const Term* ix = m_terms.Get(t->right);
 						while (ix && ix->operation == TermOperation::Convert)
 							ix = m_terms.Get(ix->left);
@@ -14867,6 +14938,7 @@ namespace Rhenium
 		void IRProver::UpdateForallsOnElementStore(
 			const VerificationFunction& function,
 			RegionId                    written_region,
+			TermId                      written_seq,
 			TermId                      written_index,
 			Facts&                      facts
 		) const
@@ -14882,6 +14954,8 @@ namespace Rhenium
                     ff.owner,
                     ff.var_place,
                     written_region,
+                    written_seq,
+                    facts,
                     reads_region
                 );
 				if (!reads_region)
@@ -15768,7 +15842,8 @@ namespace Rhenium
 							else if (instruction.operation == VerificationOperation::ShiftRight
 							         && !elem_type->is_signed && l_iv.lower >= 0
 							         && r_iv.lower >= 0
-							         && r_iv.upper < static_cast<Int128>(elem_type->bit_width))
+							         && r_iv.upper < static_cast<Int128>(elem_type->bit_width)
+							         && r_iv.upper < 128)
 							{
 								const unsigned lo_s = static_cast<unsigned>(r_iv.lower);
 								const unsigned hi_s = static_cast<unsigned>(r_iv.upper);
@@ -15781,7 +15856,8 @@ namespace Rhenium
 							else if (instruction.operation == VerificationOperation::CheckedShiftLeft
 							         && !elem_type->is_signed && l_iv.lower >= 0
 							         && r_iv.lower >= 0
-							         && r_iv.upper < static_cast<Int128>(elem_type->bit_width))
+							         && r_iv.upper < static_cast<Int128>(elem_type->bit_width)
+							         && r_iv.upper < 127)
 							{
 								const unsigned lo_s = static_cast<unsigned>(r_iv.lower);
 								const unsigned hi_s = static_cast<unsigned>(r_iv.upper);
@@ -17779,7 +17855,8 @@ namespace Rhenium
 					++m_result.statistics.region_range_updates;
 				}
 				const Term* extent_term = m_terms.Get(extent);
-				if (extent_term && extent_term->operation == TermOperation::Add)
+				if (extent_term && extent_term->operation == TermOperation::Add
+				    && !extent_term->is_wrapping)
 				{
 					const Interval addition = EvaluateTerm(extent_term->right, facts);
 					if (addition.known && addition.lower > 0)
@@ -17858,8 +17935,42 @@ namespace Rhenium
 							function.instructions[function.values[target_val.value].definition.value];
 						if (def.operation == VerificationOperation::Index && def.operand_count == 2)
 						{
-							written_seq   = CanonicalAlias(OperandTerm(function, def, 0), facts);
-							written_index = CanonicalAlias(OperandTerm(function, def, 1), facts);
+							// Only preserve sibling-index element facts on `instruction.region`
+							// when the indexed base is a direct unshifted view of the region
+							// (not an offset `SubSlice`, `Phi`, `Call`, etc., whose index `0`
+							// may alias a nonzero index of `instruction.region`).
+							auto is_direct_unshifted_base = [&](const auto& self, ValueId v, int depth) -> bool
+							{
+								if (depth > 8 || !InRange(v, function.values.size()))
+									return false;
+								const InstructionId did = function.values[v.value].definition;
+								if (!InRange(did, function.instructions.size()))
+									return false;
+								const VerificationInstruction& base_def =
+									function.instructions[did.value];
+								if (base_def.operation == VerificationOperation::Load
+								    || base_def.operation == VerificationOperation::Parameter
+								    || base_def.operation == VerificationOperation::AllocateAutomatic)
+									return true;
+								if (base_def.operation == VerificationOperation::Member
+								    && base_def.operand_count == 1)
+									return self(
+										self,
+										function.operands[base_def.first_operand],
+										depth + 1
+									);
+								return false;
+							};
+							if (is_direct_unshifted_base(
+									is_direct_unshifted_base,
+									function.operands[def.first_operand],
+									0
+								))
+							{
+								written_seq = CanonicalAlias(OperandTerm(function, def, 0), facts);
+								written_index =
+									CanonicalAlias(OperandTerm(function, def, 1), facts);
+							}
 						}
 					}
 					for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
@@ -17870,7 +17981,8 @@ namespace Rhenium
 							continue;
 						}
 						const bool provably_distinct =
-							written_index != InvalidTerm
+							written_seq != InvalidTerm && written_index != InvalidTerm
+							&& ef->sequence == written_seq
 							&& (ProveStrictLess(ef->index, written_index, facts)
 							    || ProveStrictLess(written_index, ef->index, facts));
 						if (provably_distinct)
@@ -17881,6 +17993,7 @@ namespace Rhenium
 					UpdateForallsOnElementStore(
 						function,
 						instruction.region,
+						written_seq,
 						written_index,
 						facts
 					);
@@ -17943,6 +18056,11 @@ namespace Rhenium
 							continue;
 						InvalidateSingleRegion(alias_reg, facts);
 					}
+					if (!function.unknown_alias_regions.empty()
+					    && InRange(instruction.region, function.regions.size())
+					    && function.regions[instruction.region.value].kind
+					           != VerificationRegionKind::Global)
+						InvalidateAddressTakenPlaces(function, facts);
 				}
 				else if (instruction.operand_count == 1
 				         && InRange(instruction.place, function.places.size())
@@ -17987,14 +18105,16 @@ namespace Rhenium
 					}
 				}
 			}
-			if (instruction.operation == VerificationOperation::Store && !instruction.place)
+			if (instruction.operation == VerificationOperation::Store
+			    && (!instruction.place || instruction.effect_count > 0))
 			{
 				for (std::uint32_t effect_index = instruction.first_effect;
 				     effect_index < instruction.first_effect + instruction.effect_count;
 				     ++effect_index)
 				{
 					const VerificationEffect& effect = function.effects[effect_index];
-					if (effect.kind == VerificationEffectKind::WritePlace && effect.place)
+					if (effect.kind == VerificationEffectKind::WritePlace && effect.place
+					    && effect.place != instruction.place)
 					{
 						const TermId target = m_terms.Place(function.id, effect.place);
 						ReparentAliases(facts, target);

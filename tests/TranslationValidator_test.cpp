@@ -1178,4 +1178,98 @@ define i32 @unnamed_entry_unnamed_param(i1, i32) {
 				<< (ok_res2.diagnostics.empty() ? "" : ok_res2.diagnostics[0].detail);
 		}
 	}
+
+	TEST(RheniumTranslationValidator, ValidatesLoadRangeMetadataAndRejectsInventedRange)
+	{
+		TranslationValidationOptions strict;
+		strict.require_formal = true;
+
+		// Source load carries `!range !{i16 0, i16 4096}`; target folds `v < 4096` to `true`.
+		const std::string src_range = R"ir(
+define i1 @lt4096_ranged(i16 %x) {
+entry:
+  %p = alloca i16, align 2
+  store i16 %x, ptr %p, align 2
+  %v = load i16, ptr %p, align 2, !range !0
+  %c = icmp ult i16 %v, 4096
+  ret i1 %c
+}
+!0 = !{i16 0, i16 4096}
+)ir";
+		const std::string tgt_true = R"ir(
+define i1 @lt4096_ranged(i16 %x) {
+entry:
+  ret i1 true
+}
+)ir";
+		const std::string tgt_invented_range = R"ir(
+define i1 @lt4096_ranged(i16 %x) {
+entry:
+  %p = alloca i16, align 2
+  store i16 %x, ptr %p, align 2
+  %v = load i16, ptr %p, align 2, !range !0
+  %c = icmp ult i16 %v, 4096
+  ret i1 %c
+}
+!0 = !{i16 0, i16 4096}
+)ir";
+		const std::string src_no_range = R"ir(
+define i1 @lt4096_ranged(i16 %x) {
+entry:
+  %p = alloca i16, align 2
+  store i16 %x, ptr %p, align 2
+  %v = load i16, ptr %p, align 2
+  %c = icmp ult i16 %v, 4096
+  ret i1 %c
+}
+)ir";
+		const auto ok_res = ValidateLLVMTranslation(src_range, tgt_true, strict);
+		EXPECT_TRUE(ok_res.ok)
+			<< (ok_res.diagnostics.empty() ? "" : ok_res.diagnostics[0].detail);
+		// Without source !range, folding `v < 4096` to `true` is unsound (wrong for x >= 4096)
+		// and optimizer-invented !range must be rejected!
+		EXPECT_FALSE(ValidateLLVMTranslation(src_no_range, tgt_true, strict).ok);
+		EXPECT_FALSE(ValidateLLVMTranslation(src_no_range, tgt_invented_range, strict).ok);
+
+		// Per-function call-graph reachability: `!range` in `@f` does NOT allow optimizer to
+		// invent `!range` in unrelated function `@g` that never calls `@f`.
+		const std::string src_unrelated = R"ir(
+declare void @consume(i8)
+define void @g(ptr %p) {
+entry:
+  %v = load i8, ptr %p, align 1
+  call void @consume(i8 %v)
+  ret void
+}
+define i8 @f(i8 %x) {
+entry:
+  %p = alloca i8, align 1
+  store i8 %x, ptr %p, align 1
+  %v = load i8, ptr %p, align 1, !range !0
+  ret i8 7
+}
+!0 = !{i8 0, i8 2}
+)ir";
+		const std::string tgt_unrelated_invented = R"ir(
+declare void @consume(i8)
+define void @g(ptr %p) {
+entry:
+  %v = load i8, ptr %p, align 1, !range !0
+  call void @consume(i8 %v)
+  ret void
+}
+define i8 @f(i8 %x) {
+entry:
+  %p = alloca i8, align 1
+  store i8 %x, ptr %p, align 1
+  %v = load i8, ptr %p, align 1, !range !0
+  ret i8 7
+}
+!0 = !{i8 0, i8 2}
+)ir";
+		TranslationValidationOptions default_opts;
+		EXPECT_FALSE(
+			ValidateLLVMTranslation(src_unrelated, tgt_unrelated_invented, default_opts).ok
+		);
+	}
 }  // namespace

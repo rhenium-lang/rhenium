@@ -151,33 +151,57 @@ We separate two distinct performance questions across two companion repositories
 
 ### Clean-room paired kernels vs. Clang `-O2`
 
-Measured single-threaded on Intel Xeon Silver 4110 (`-mcpu=x86-64`, 64-byte aligned, pinned physical core, 15 alternating runs) against Clang 21.1.3 `-O2` sharing the exact same `libLLVM.so.21.1`. All six verified kernels emit **0 compiler-inserted bounds checks and 0 traps**. Values `< 1.000×` mean Rhenium took less time than Clang:
+Measured single-threaded on Intel Xeon Silver 4110 (`-mcpu=x86-64`, 64-byte aligned, pinned logical CPU 11, 36 balanced blocks) against Clang 21.1.3 `-O2` sharing the exact same `/usr/lib64/libLLVM.so.21.1`. All six verified kernels pass `--minimal-tcb` and emit **0 compiler-inserted bounds checks and 0 traps**. Values `< 1.000×` mean Rhenium took less time than Clang:
 
 | Kernel | Dataset | Clang `-O2` | Rhenium `-O2` | Elapsed Rhn / Clang (< 1.000× faster) [95% CI] |
 | --- | --- | ---: | ---: | ---: |
-| `base64_decode` | 1 MiB encoded | 1.49 GiB/s | 1.66 GiB/s | **0.898×** `[0.884, 0.906]` |
-| `utf8_validate` | 1 MiB ASCII | 2.61 GiB/s | 2.66 GiB/s | **0.983×** `[0.971, 1.002]` |
-| `utf8_validate` | 1 MiB mixed | 0.44 GiB/s | 0.44 GiB/s | **0.996×** `[0.990, 0.998]` |
-| `crc32_scalar` | 1 MiB random | 0.32 GiB/s | 0.32 GiB/s | **0.992×** `[0.978, 1.002]` |
-| `adler32_scalar` | 1 MiB random | 1.73 GiB/s | 1.73 GiB/s | **0.993×** `[0.984, 1.002]` |
-| `png_paeth_unfilter` | 1024×256 grad | 0.46 GiB/s | 0.46 GiB/s | **0.997×** `[0.994, 1.003]` |
-| `binary_search` | 2K / 50K / 8M keys | 100.6 / 160.5 / 428.7 ns | 100.5 / 160.3 / 427.4 ns | **0.997×–1.000×** |
+| `base64_decode` | 1 MiB encoded | 1.47 GiB/s | 1.64 GiB/s | **0.892×** `[0.887, 0.894]` |
+| `utf8_validate` | 1 MiB mixed | 0.73 GiB/s | 0.73 GiB/s | **0.986×** `[0.984, 0.999]` |
+| `utf8_validate` | 1 MiB ASCII | 2.70 GiB/s | 2.68 GiB/s | **1.002×** `[0.998, 1.005]` |
+| `crc32_scalar` | 1 MiB random | 0.33 GiB/s | 0.34 GiB/s | **1.000×** `[0.980, 1.011]` |
+| `adler32_scalar` | 1 MiB random | 1.83 GiB/s | 1.84 GiB/s | **1.000×** `[0.993, 1.014]` |
+| `png_paeth_unfilter` | 1024×256 grad / rand | 0.47 / 0.47 GiB/s | 0.47 / 0.47 GiB/s | **1.001×–1.003×** |
+| `binary_search` | 2K / 50K / 8M keys | 67.6 / 106.7 / 343.0 ns | 67.6 / 106.3 / 343.0 ns | **0.998×–1.003×** |
 
-On `-mcpu=skylake-avx512`, all six kernels likewise stay within 1.2% of Clang or faster (`0.899×` to `1.012×` elapsed time).
+On `-mcpu=skylake-avx512`, all six kernels likewise stay within 0.8% of Clang or faster (`0.897×` to `1.008×` elapsed time; identical-code Clang A/A controls measured `0.989×–1.006×` across all 20 datasets).
 
-### Scalar `zlib 1.2.11` parity (`rhenium-lang/benchmarks`)
+### When Compile-Time Proofs Outperform Idiomatic C
 
-In [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks), `zlib-scalar` translates `zlib 1.2.11` to pure scalar Rhenium (2,900/2,900 offline-verified obligations, zero packed SIMD instructions verified by `objdump` disassembly audit, 12/12 SHA-256 byte-exact deflate output across four corpora):
+**Compile-time proofs can give LLVM facts that ordinary C doesn't.**
 
-| Operation (`zlib-scalar`, 4 MiB corpora) | Rhenium Scalar | System C `zlib 1.2.11` | Throughput Ratio (> 1.00× faster) |
-| --- | ---: | ---: | ---: |
-| Deflate L1 (4 corpora, SHA-256 identical) | 38.5–321.0 MiB/s | 35.0–183.9 MiB/s | 1.10×–1.75× |
-| Deflate L6 (4 corpora, SHA-256 identical) | 18.7–77.0 MiB/s | 18.5–67.3 MiB/s | 1.01×–1.14× |
-| Deflate L9 (4 corpora, SHA-256 identical) | 1.9–22.8 MiB/s | 1.9–21.0 MiB/s | 0.98×–1.09× |
-| Inflate (12 streams, 11-bit vs. 9-bit LUT) | 172.0–890.2 MiB/s | 156.3–732.5 MiB/s | 1.08×–1.27× |
-| Adler-32 (1:1 `DO16`) | 1,920.6 MiB/s | 2,462.0 MiB/s | 0.78× |
+Using the same LLVM 21.1.3 `-O2` backend (`libLLVM.so.21.1`), Rhenium lowers statically verified refinement types, proved non-wrapping `u32` arithmetic, and cross-module `.rhi` contracts to `!range`, `udiv exact`, `nuw`, and omitted callee checks. On selected refinement and cross-module kernels in the reproducible `beyond-c/` suite at [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks), this cuts runtime by approximately **10–48%** (and up to **87%** on some `uint32_t`-indexed loops) against straightforward `restrict`-annotated C11. Other kernels are at parity, one shows an observed SSE2 slowdown (`avg12_u16`), and tuned C or strict C++ enums match most of these results. Measured on one Intel Xeon Silver 4110 (each run pinned to one logical CPU) across three x86 target levels (`x86-64`, `x86-64-v3`, `skylake-avx512` at matched YMM width).
 
-Structural differences (contiguous one-shot slice API vs. streaming `z_stream`, `u32` vs. `u16` hash tables, slice-by-8 vs. slice-by-4 CRC-32, and 11-bit vs. 9-bit inflate LUT) are documented in `rhenium-lang/benchmarks`.
+![Compile-time proofs can give LLVM facts that ordinary C doesn't](assets/og/og-beyond-c.png)
+
+**Evidence (runtime relative to Clang 21.1.3 `-O2`; lower is better):**
+
+- **Bounded division** (`u16 where 0..=4095`, `a / 7`): **0.519–0.554×** (uniform), or **0.581–0.592×** with four hot buckets. `__builtin_assume` did not recover the bounded-division optimization (`0.988–1.012×`). Both a full-range UB-free multiply-shift (`((uint64_t)a * 74899u) >> 19`, `0.518–0.553×` / `0.578–0.595×`) and C++20 unfixed enums over genuine enum arrays under `-fstrict-enums -fshort-enums` (`0.513–0.551×` / `0.578–0.597×`) match Rhenium.
+- **Narrowed SIMD multiply** (10-bit × 5-bit, `hdr10_gain`): **0.737–0.775×**. UB-free C with explicit `&` masks matches on AVX2 (`0.774×`) and Skylake-AVX512 (`0.761×`), and reaches `0.788×` on SSE2; UB-free 16-bit truncating C matches on all three targets (`0.735–0.769×`).
+- **Exact division** (`u32 where self % 12 == 0`, `off / 12`): **0.880×** on AVX2, **0.903×** on Skylake-AVX512, parity (`0.998×`) on SSE2. `__builtin_assume(off % 12 == 0)` did not help Clang (`0.995–1.002×`). The unchecked hand-written inverse matches on AVX2 and Skylake-AVX512 (`0.881–0.901×`), with parity on SSE2 (`0.999×`).
+- **Separate-module 8×8 blocks (`-fno-lto`):** **0.711–0.762×** against defensive separate-TU C that rechecks its arguments on every call (`0.737–0.802×` against unrolled defensive C, which itself runs at `0.951–0.964×`). Unchecked separate-TU C is faster (`0.606–0.641×`; Rhenium is 11–24% slower, and its callee receives nine machine arguments versus six for unchecked C), as are `static inline` headers (`0.504–0.632×`) and whole-program LTO (`0.479–0.631×`).
+- **`u32` indexing (`nuw`):** `down4_u32` **0.436× / 0.964× / 0.920×** and `rgb24_gray` **0.509× / 0.135× / 0.135×** (SSE2 / AVX2 / Skylake-AVX512) against C with `uint32_t` indices. C rewritten with `size_t` or pixel-count loops matches or comes within about 6% (`0.462× / 0.964× / 0.920×` and `0.138× / 0.135×`), except `rgb24_gray` on SSE2 (`0.635×`).
+
+**Caveats:**
+
+1. **C/C++ can usually match this.** Options include `&` masks, exact reciprocal constants, `size_t` loops, header inlining, or LTO; C++20 enums without a fixed underlying type under `-fstrict-enums -fshort-enums` give Clang the same `!range` fact for bounds of the form $2^n - 1$. Some options are fully safe; others rely on unchecked UB assumptions. Rhenium's advantage is deriving the fact from a checked type.
+2. **Validation isn't free, and isn't in the timed refinement kernels.** Rhenium callers are checked at compile time; generated C headers describe the benchmark refinement predicates, and foreign callers across `export c` must satisfy all Rhenium preconditions (violating them is UB). With our scalar early-exit validator, scanning valid raw inputs costs `0.70–0.74 ns/row` on SSE2/AVX2 for `weekly_hist` (~1.0–1.3 passes to break even across all three targets), `0.84–0.87 ns/px` on `hdr10_gain` (~9–11 passes), `0.83–0.85 ns/elem` on `norm24_f32` (~5.5–21 passes on SSE2/AVX2), and `1.25–1.32 ns/vert` on `vertex_div12` (~39–54 `/12` passes on AVX2/Skylake-AVX512). These estimates measure a separate validation scan over valid inputs and exclude conversion or copying into refined storage; validation effectively never pays back where there is little or no speedup (`norm24_f32` on Skylake-AVX512, `vertex_div12` on SSE2).
+3. **Results vary by target and measurement noise.** `norm24_f32` runs in `0.615×` (SSE2) / `0.844×` (AVX2) and `0.998×` (AVX-512F). `avg12_u16` shows an observed SSE2 slowdown (`1.016–1.056×` across runs due to `pavgw` pattern matching) and is at parity on AVX2/Skylake-AVX512. Identical-code Clang A/A controls had median `1.001×` (`0.998–1.029×` across 27 suite×target pairs), so treat differences of ~3% as noise. AArch64 was inspected as disassembly only, not timed. All ten benchmark modules pass `--verify-translation` via the structural-safety layer (not formal SMT memory refinement), and `make check-san` sanitizes the C harness/kernels only.
+4. **Larger scalar code is mixed.** See the `zlib-scalar` Clang 21 parity table below.
+
+### Scalar `zlib` parity (`rhenium-lang/benchmarks`)
+
+In [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks), `zlib-scalar` translates scalar `zlib` deflate/inflate and checksums to pure scalar Rhenium (2,900/2,900 offline-verified obligations, zero packed SIMD instructions verified by `objdump` disassembly audit, 12/12 SHA-256 byte-exact deflate streams across four corpora). Measured against `zlib 1.3.1.2-audit` compiled with the identical Clang 21.1.3 `-O2 -march=x86-64` backend (pinned logical CPU 11):
+
+| Operation (`zlib-scalar`, 4 MiB corpora) | Runtime Ratio (< 1.00× faster) | Throughput Ratio (> 1.00× faster) | Notes |
+| --- | ---: | ---: | --- |
+| Adler-32 (1:1 `DO16`) | **0.99×** (`2.23` vs. `2.26 ms`) | **1.01×** (`1,790.7` vs. `1,770.7 MiB/s`) | Full parity on identical Clang 21 `-O2 -march=x86-64` |
+| Deflate L1 (4 corpora, SHA-256 identical) | **0.93×–1.02×** | **0.98×–1.08×** | Parity to slight edge on fast match-finding |
+| Deflate L6 (4 corpora, SHA-256 identical) | **1.03×–1.11×** | **0.90×–0.97×** | 3–11% trailing on deeper hash-chain search |
+| Deflate L9 (4 corpora, SHA-256 identical) | **1.03×–1.15×** | **0.87×–0.97×** | 3–15% trailing on longest-match loops |
+| Inflate L1/L6/L9 (4 corpora, 12 streams) | **0.74×–0.96×** | **1.04×–1.35×** | Algorithmic: 11-bit vs. 9-bit primary Huffman LUT (not a compiler-proof win) |
+| CRC-32 (4 MiB) | **2.14×** (`2.91` vs. `1.36 ms`) | **0.47×** (`1,374.4` vs. `2,936.9 MiB/s`) | Algorithmic: `zlib 1.3.1.2-audit` uses 5-way braided CRC-32 vs. Rhenium's slice-by-8 |
+
+Structural differences (contiguous one-shot slice API vs. streaming `z_stream`, `u32` vs. `u16` hash tables, slice-by-8 vs. 5-way braided CRC-32, and 11-bit vs. 9-bit inflate LUT) are documented in `rhenium-lang/benchmarks`.
 
 ### SIMD verified libraries (`rhenium-lang/libs`)
 

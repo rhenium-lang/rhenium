@@ -55,7 +55,7 @@ requires expected_tag.len == 16
 
 **Proved before LLVM code generation:** slice and array bounds, integer overflow outside `wrapping { ... }`, shift widths, divisors, float-to-integer conversions, lexical lifetimes, linear `consume` handles, and user `requires`/`ensures`/`invariant`/`decreases` contracts. Raw pointers and C FFI are quarantined inside `unsafe { ... }`.
 
-Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary witnesses checked by Rhenium's isolated ~24k LOC checkers (`ProofKernel` ~16.4k LOC + `SmtProofChecker` ~8.0k LOC), which are independent of LLVM, the parser, and proof search.
+Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary witnesses checked by Rhenium's isolated ~33.6k LOC checkers (`ProofKernel` ~25.6k LOC + `SmtProofChecker` ~8.0k LOC), which are independent of LLVM, the parser, and proof search.
 
 **Trusted or outside scope:** the frontend parser, type/alias/`secret` checker, `VerificationIR` lowering, `ProofKernel` and `SmtProofChecker` themselves; functional behavior omitted from your contracts; foreign C callers upholding exported `requires`/`noalias` contracts; LLVM machine code generation (after optional `--verify-translation`); and CPU microarchitectural side channels beyond source/IR `secret` discipline. See [Proof Kernel & TCB Boundaries](docs/site/concepts/02-proof-kernel-and-tcb.md).
 

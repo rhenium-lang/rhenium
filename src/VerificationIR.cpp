@@ -31,6 +31,206 @@ namespace Rhenium
 			bool          neg = false;
 		};
 
+		bool IsBuiltinPureIntrinsicName(std::string_view name)
+		{
+#define RHN_INTRINSIC(id, iname, category, sig, is_pure, is_unsafe, summary) \
+			if ((is_pure) && name == (iname))                                 \
+				return true;
+#include "BuiltinsCatalog.inc"
+			return false;
+		}
+
+		bool IsBuiltinTypeConversionName(const std::string& name)
+		{
+			if (name == "usize" || name == "isize" || name == "bool" || name == "float8"
+			    || name == "float16" || name == "float32" || name == "float64"
+			    || name == "float128" || name == "c_char" || name == "c_schar"
+			    || name == "c_uchar" || name == "c_short" || name == "c_ushort"
+			    || name == "c_int" || name == "c_uint" || name == "c_long" || name == "c_ulong"
+			    || name == "c_longlong" || name == "c_ulonglong" || name == "c_size_t"
+			    || name == "c_ssize_t" || name == "c_ptrdiff_t" || name == "c_intptr_t"
+			    || name == "c_uintptr_t" || Type::ParseBuiltinVectorTypeName(name).has_value())
+				return true;
+			if (name.size() >= 2 && (name[0] == 'u' || name[0] == 'i'))
+			{
+				bool all_digits = true;
+				for (std::size_t i = 1; i < name.size(); ++i)
+					if (name[i] < '0' || name[i] > '9')
+					{
+						all_digits = false;
+						break;
+					}
+				if (all_digits)
+					return true;
+			}
+			return false;
+		}
+
+		bool TypeContainsSliceOrPointer(const Type& root, const SemanticModel& model)
+		{
+			std::unordered_set<std::string> visited;
+			auto walk = [&](const auto& self, const Type& t) -> bool
+			{
+				if (t.kind == Type::Kind::Slice || t.kind == Type::Kind::Pointer)
+					return true;
+				if ((t.kind == Type::Kind::Array || t.kind == Type::Kind::DynamicArray)
+				    && t.element)
+					return self(self, *t.element);
+				if (t.kind == Type::Kind::Struct)
+				{
+					if (!visited.insert("S:" + t.name).second)
+						return false;
+					const auto it = model.structs.find(t.name);
+					if (it == model.structs.end())
+						return false;
+					for (const StructFieldSymbol& f: it->second.fields)
+						if (self(self, f.type))
+							return true;
+					return false;
+				}
+				if (t.kind == Type::Kind::Union)
+				{
+					if (!visited.insert("U:" + t.name).second)
+						return false;
+					const auto it = model.unions.find(t.name);
+					if (it == model.unions.end())
+						return false;
+					for (const UnionVariantSymbol& v: it->second.variants)
+						if (self(self, v.type))
+							return true;
+					return false;
+				}
+				return false;
+			};
+			return walk(walk, root);
+		}
+
+		bool TypeContainsMutableViewOrPointer(const Type& root, const SemanticModel& model)
+		{
+			std::unordered_set<std::string> visited;
+			auto walk = [&](const auto& self, const Type& t) -> bool
+			{
+				if (t.kind == Type::Kind::Slice || t.kind == Type::Kind::Pointer)
+				{
+					if (!t.is_const)
+						return true;
+					return t.element ? self(self, *t.element) : false;
+				}
+				if ((t.kind == Type::Kind::Array || t.kind == Type::Kind::DynamicArray)
+				    && t.element)
+					return self(self, *t.element);
+				if (t.kind == Type::Kind::Struct)
+				{
+					if (!visited.insert("S:" + t.name).second)
+						return false;
+					const auto it = model.structs.find(t.name);
+					if (it == model.structs.end())
+						return false;
+					for (const StructFieldSymbol& f: it->second.fields)
+						if (self(self, f.type))
+							return true;
+					return false;
+				}
+				if (t.kind == Type::Kind::Union)
+				{
+					if (!visited.insert("U:" + t.name).second)
+						return false;
+					const auto it = model.unions.find(t.name);
+					if (it == model.unions.end())
+						return false;
+					for (const UnionVariantSymbol& v: it->second.variants)
+						if (self(self, v.type))
+							return true;
+					return false;
+				}
+				return false;
+			};
+			return walk(walk, root);
+		}
+
+		bool TypeContainsMutablePointer(const Type& root, const SemanticModel& model)
+		{
+			std::unordered_set<std::string> visited;
+			auto walk = [&](const auto& self, const Type& t) -> bool
+			{
+				if (t.kind == Type::Kind::Pointer)
+					return !t.is_const || (t.element && self(self, *t.element));
+				if ((t.kind == Type::Kind::Slice || t.kind == Type::Kind::Array
+				     || t.kind == Type::Kind::DynamicArray)
+				    && t.element)
+					return self(self, *t.element);
+				if (t.kind == Type::Kind::Struct)
+				{
+					if (!visited.insert("S:" + t.name).second)
+						return false;
+					const auto it = model.structs.find(t.name);
+					if (it == model.structs.end())
+						return false;
+					for (const StructFieldSymbol& f: it->second.fields)
+						if (self(self, f.type))
+							return true;
+					return false;
+				}
+				if (t.kind == Type::Kind::Union)
+				{
+					if (!visited.insert("U:" + t.name).second)
+						return false;
+					const auto it = model.unions.find(t.name);
+					if (it == model.unions.end())
+						return false;
+					for (const UnionVariantSymbol& v: it->second.variants)
+						if (self(self, v.type))
+							return true;
+					return false;
+				}
+				return false;
+			};
+			return walk(walk, root);
+		}
+
+		bool TypeHasNestedMutableViewOrPointer(const Type& root, const SemanticModel& model)
+		{
+			std::unordered_set<std::string> visited;
+			auto walk = [&](const auto& self, const Type& t) -> bool
+			{
+				if (t.kind == Type::Kind::Slice || t.kind == Type::Kind::Pointer)
+				{
+					if (t.element && TypeContainsMutableViewOrPointer(*t.element, model))
+						return true;
+					return false;
+				}
+				if ((t.kind == Type::Kind::Array || t.kind == Type::Kind::DynamicArray)
+				    && t.element)
+					return self(self, *t.element);
+				if (t.kind == Type::Kind::Struct)
+				{
+					if (!visited.insert("S:" + t.name).second)
+						return false;
+					const auto it = model.structs.find(t.name);
+					if (it == model.structs.end())
+						return false;
+					for (const StructFieldSymbol& f: it->second.fields)
+						if (self(self, f.type))
+							return true;
+					return false;
+				}
+				if (t.kind == Type::Kind::Union)
+				{
+					if (!visited.insert("U:" + t.name).second)
+						return false;
+					const auto it = model.unions.find(t.name);
+					if (it == model.unions.end())
+						return false;
+					for (const UnionVariantSymbol& v: it->second.variants)
+						if (self(self, v.type))
+							return true;
+					return false;
+				}
+				return false;
+			};
+			return walk(walk, root);
+		}
+
 		bool SignedMagLess(SignedMag a, SignedMag b)
 		{
 			if (a.neg != b.neg)
@@ -598,8 +798,10 @@ namespace Rhenium
 
 			struct DeferEntry
 			{
-				const Stmt* body               = nullptr;
-				std::size_t declaration_offset = 0;
+				const Stmt*   body               = nullptr;
+				std::size_t   declaration_offset = 0;
+				std::uint32_t wrapping_depth     = 0;
+				std::uint32_t unsafe_depth       = 0;
 			};
 
 			struct DeferScope
@@ -732,6 +934,8 @@ namespace Rhenium
 			PlaceId  FieldPlace(PlaceId parent, std::uint32_t field_index) const;
 			PlaceId  PlaceForExpression(const Expr& expression, OriginId origin);
 			RegionId RegionForExpression(const Expr& expression, OriginId origin);
+			RegionId TargetWriteRegion(const Expr& expression, OriginId origin);
+			bool     ConditionMayHaveSideEffects(const Expr* expression) const;
 			RegionId UnknownRegion(OriginId origin);
 			ValueId  LoadExpressionPlace(const Expr& expression, OriginId origin);
 			ValueId  LowerConstantStructExpr(
@@ -2482,9 +2686,136 @@ namespace Rhenium
 
 		RegionId FunctionBuilder::RegionForExpression(const Expr& expression, OriginId origin)
 		{
-			const PlaceId place = PlaceForExpression(expression, origin);
-			return InRange(place, m_function.places.size()) ? m_function.places[place.value].region
-			                                                : RegionId::Invalid();
+			if (expression.kind == Expr::Kind::Old && expression.first)
+			{
+				const bool saved_old = m_in_old;
+				m_in_old             = true;
+				const RegionId res   = RegionForExpression(*expression.first, origin);
+				m_in_old             = saved_old;
+				return res;
+			}
+			if (expression.kind == Expr::Kind::Name)
+			{
+				const PlaceId place = PlaceForExpression(expression, origin);
+				return InRange(place, m_function.places.size())
+				         ? m_function.places[place.value].region
+				         : RegionId::Invalid();
+			}
+			if (expression.kind == Expr::Kind::Index && expression.first)
+			{
+				// Sub-slicing `s[a..b]` preserves `s`'s pointee region.
+				if (expression.second && expression.second->kind == Expr::Kind::Range)
+					return RegionForExpression(*expression.first, origin);
+				// Element indexing `s[i]` that yields a slice, pointer, or view-bearing
+				// aggregate loads view descriptor(s) out of memory; their pointee region
+				// is NOT `s`'s container region!
+				const ExpressionInfo* info = m_model.Get(&expression);
+				if (info && TypeContainsSliceOrPointer(info->type, m_model))
+					return RegionId::Invalid();
+				return RegionForExpression(*expression.first, origin);
+			}
+			if (expression.kind == Expr::Kind::Member && expression.first)
+			{
+				if (m_model.resolved_globals.count(&expression) != 0
+				    || IsDirectPlaceChain(expression))
+				{
+					const PlaceId place = PlaceForExpression(expression, origin);
+					return InRange(place, m_function.places.size())
+					         ? m_function.places[place.value].region
+					         : RegionId::Invalid();
+				}
+				const ExpressionInfo* info = m_model.Get(&expression);
+				if (info && TypeContainsSliceOrPointer(info->type, m_model))
+					return RegionId::Invalid();
+				return RegionForExpression(*expression.first, origin);
+			}
+			if (expression.kind == Expr::Kind::Unary && expression.first)
+			{
+				if (expression.text == "*")
+					return RegionId::Invalid();
+				if (expression.text == "&")
+					return RegionForExpression(*expression.first, origin);
+			}
+			return RegionId::Invalid();
+		}
+
+		RegionId FunctionBuilder::TargetWriteRegion(const Expr& expression, OriginId origin)
+		{
+			if (expression.kind == Expr::Kind::Unary && expression.text == "*")
+				return RegionId::Invalid();
+			if (expression.kind == Expr::Kind::Index && expression.first)
+			{
+				if (const ExpressionInfo* bi = m_model.Get(expression.first.get());
+				    bi && bi->type.kind == Type::Kind::Pointer)
+					return RegionId::Invalid();
+				return RegionForExpression(*expression.first, origin);
+			}
+			if (expression.kind == Expr::Kind::Member && expression.first)
+			{
+				if (const ExpressionInfo* bi = m_model.Get(expression.first.get());
+				    bi && bi->type.kind == Type::Kind::Pointer)
+					return RegionId::Invalid();
+				if (IsDirectPlaceChain(expression))
+				{
+					const PlaceId place = PlaceForExpression(expression, origin);
+					return InRange(place, m_function.places.size())
+					         ? m_function.places[place.value].region
+					         : RegionId::Invalid();
+				}
+				return RegionForExpression(*expression.first, origin);
+			}
+			return RegionForExpression(expression, origin);
+		}
+
+		bool FunctionBuilder::ConditionMayHaveSideEffects(const Expr* expression) const
+		{
+			if (!expression)
+				return false;
+			if (expression->kind == Expr::Kind::Call)
+			{
+				if (const auto cit = m_model.resolved_calls.find(expression);
+				    cit != m_model.resolved_calls.end())
+				{
+					const auto fit = m_model.functions.find(cit->second);
+					if (fit == m_model.functions.end()
+					    || fit->second.contract_purity != FunctionSymbol::ContractPurity::Pure)
+						return true;
+				}
+				else if (expression->first && expression->first->kind == Expr::Kind::Name)
+				{
+					const std::string& raw = expression->first->text;
+					const bool         known_pure =
+						IsBuiltinTypeConversionName(raw) || IsBuiltinPureIntrinsicName(raw)
+						|| raw == "cpu_has" || raw == "cfg" || raw == "declassify"
+						|| raw == "ct_select" || m_model.enums.count(raw) != 0
+						|| m_model.type_aliases.count(raw) != 0;
+					if (!known_pure)
+						return true;
+				}
+				else if (expression->first && expression->first->kind == Expr::Kind::Member)
+				{
+					// Union constructors (`U.Variant(...)` / `mod.U.Variant(...)`) are pure
+					// unless their arguments have side effects; reject unknown member calls.
+					const ExpressionInfo* call_info = m_model.Get(expression);
+					if (!call_info || call_info->type.kind != Type::Kind::Union)
+						return true;
+				}
+				else
+				{
+					return true;
+				}
+			}
+			if (ConditionMayHaveSideEffects(expression->first.get())
+			    || ConditionMayHaveSideEffects(expression->second.get())
+			    || ConditionMayHaveSideEffects(expression->third.get()))
+				return true;
+			for (const auto& arg: expression->arguments)
+				if (ConditionMayHaveSideEffects(arg.get()))
+					return true;
+			for (const auto& item: expression->initializers)
+				if (ConditionMayHaveSideEffects(item.value.get()))
+					return true;
+			return false;
 		}
 
 		RegionId FunctionBuilder::UnknownRegion(OriginId origin)
@@ -2973,11 +3304,10 @@ namespace Rhenium
 			if (type.refinement.empty() || !value || !HasCurrent())
 				return;
 			std::vector<const TypeAliasSymbol*> chain;
-			std::string                         cur  = type.refinement;
-			unsigned                            hops = 0;
-			while (!cur.empty() && hops < 32)
+			std::unordered_set<std::string>     visited;
+			std::string                         cur = type.refinement;
+			while (!cur.empty() && visited.insert(cur).second)
 			{
-				++hops;
 				const auto it = m_model.type_aliases.find(cur);
 				if (it == m_model.type_aliases.end())
 					break;
@@ -3365,20 +3695,28 @@ namespace Rhenium
 										return RegionId::Invalid();
 									const VerificationInstruction& def =
 										m_function.instructions[did.value];
-									if (def.region)
-										return def.region;
-									if (def.place && InRange(def.place, m_function.places.size())
-									    && m_function.places[def.place.value].region)
-										return m_function.places[def.place.value].region;
+									if (def.operation == VerificationOperation::Load)
+									{
+										if (def.region)
+											return def.region;
+										if (def.place
+										    && InRange(def.place, m_function.places.size())
+										    && m_function.places[def.place.value].region)
+											return m_function.places[def.place.value].region;
+									}
 									if ((def.operation == VerificationOperation::SubSlice
 									     || def.operation == VerificationOperation::Convert)
 									    && def.operand_count >= 1
 									    && def.first_operand < m_function.operands.size())
+									{
+										if (def.region)
+											return def.region;
 										return self(
 											self,
 											m_function.operands[def.first_operand],
 											d + 1
 										);
+									}
 									return RegionId::Invalid();
 								};
 								src_reg = val_reg(val_reg, field_value, 0);
@@ -3695,21 +4033,28 @@ namespace Rhenium
 											return RegionId::Invalid();
 										const VerificationInstruction& def =
 											m_function.instructions[did.value];
-										if (def.region)
-											return def.region;
-										if (def.place
-										    && InRange(def.place, m_function.places.size())
-										    && m_function.places[def.place.value].region)
-											return m_function.places[def.place.value].region;
+										if (def.operation == VerificationOperation::Load)
+										{
+											if (def.region)
+												return def.region;
+											if (def.place
+											    && InRange(def.place, m_function.places.size())
+											    && m_function.places[def.place.value].region)
+												return m_function.places[def.place.value].region;
+										}
 										if ((def.operation == VerificationOperation::SubSlice
 										     || def.operation == VerificationOperation::Convert)
 										    && def.operand_count >= 1
 										    && def.first_operand < m_function.operands.size())
+										{
+											if (def.region)
+												return def.region;
 											return self(
 												self,
 												m_function.operands[def.first_operand],
 												d + 1
 											);
+										}
 										return RegionId::Invalid();
 									};
 									const RegionId src_reg = val_reg(val_reg, payload_val, 0);
@@ -4043,24 +4388,182 @@ namespace Rhenium
 							VerificationEffect{
 								VerificationEffectKind::UnknownWrite,
 								place,
-								region,
+								UnknownRegion(origin),
 							}
 						);
 					else if (IsDirectPlaceChain(argument))
+					{
 						AddRecursivePlaceWriteEffects(instruction, place, region);
+						// If an `out` slice/pointer/view-aggregate parameter is written by
+						// the callee, it may now alias any other slice/array/aggregate
+						// argument passed into the call (or an unknown region if any
+						// argument has no concrete region or is a nested view container).
+						if (TypeContainsSliceOrPointer(parameter.type, m_model) && region)
+						{
+							bool linked_unknown = callee->is_extern;
+							for (std::size_t other = 0; other < count; ++other)
+							{
+								if (other == index)
+									continue;
+								const Expr& other_arg = *expression.arguments[other];
+								const ExpressionInfo* oi = m_model.Get(&other_arg);
+								if (!oi)
+									continue;
+								const bool carries_mem =
+									TypeContainsSliceOrPointer(oi->type, m_model)
+									|| oi->type.kind == Type::Kind::Array
+									|| oi->type.kind == Type::Kind::DynamicArray;
+								if (!carries_mem)
+									continue;
+								if (TypeHasNestedMutableViewOrPointer(oi->type, m_model))
+								{
+									linked_unknown = true;
+									continue;
+								}
+								const RegionId oreg = RegionForExpression(other_arg, origin);
+								if (oreg && oreg != region)
+									m_function.region_alias_edges.emplace_back(region, oreg);
+								else if (!oreg)
+									linked_unknown = true;
+							}
+							if (linked_unknown)
+								m_function.unknown_alias_regions.push_back(region);
+						}
+					}
 					else
+					{
+						const RegionId write_reg = TargetWriteRegion(argument, origin);
+						if (write_reg)
+							AddEffect(
+								instruction,
+								VerificationEffect{
+									VerificationEffectKind::WriteRegion,
+									place,
+									write_reg,
+								}
+							);
+						else
+						{
+							AddEffect(
+								instruction,
+								VerificationEffect{
+									VerificationEffectKind::UnknownWrite,
+									place,
+									UnknownRegion(origin),
+								}
+							);
+							for (PlaceId escaped: m_address_taken_places)
+								AddRecursivePlaceWriteEffects(
+									instruction,
+									escaped,
+									RegionId::Invalid()
+								);
+						}
+					}
+				}
+				const bool has_mut_view = TypeContainsMutableViewOrPointer(parameter.type, m_model);
+				const bool has_mut_ptr  = TypeContainsMutablePointer(parameter.type, m_model);
+				const bool has_nested_mut_view =
+					TypeHasNestedMutableViewOrPointer(parameter.type, m_model);
+				if (parameter.type.kind != Type::Kind::Slice
+				    && parameter.type.kind != Type::Kind::Pointer)
+				{
+					if (!callee_modifies || !has_mut_view)
+						continue;
+					if (has_nested_mut_view || has_mut_ptr)
+					{
+						if (region)
+							AddEffect(
+								instruction,
+								VerificationEffect{
+									VerificationEffectKind::WriteRegion,
+									place,
+									region,
+								}
+							);
 						AddEffect(
 							instruction,
 							VerificationEffect{
-								VerificationEffectKind::WriteRegion,
+								m_unsafe_depth > 0 ? VerificationEffectKind::UnknownWrite
+								                   : VerificationEffectKind::WriteRegion,
 								place,
-								region,
+								UnknownRegion(origin),
 							}
 						);
-				}
-				if (parameter.type.kind != Type::Kind::Slice
-				    && parameter.type.kind != Type::Kind::Pointer)
+						for (PlaceId escaped: m_address_taken_places)
+							AddRecursivePlaceWriteEffects(
+								instruction,
+								escaped,
+								RegionId::Invalid()
+							);
+						continue;
+					}
+					bool any_unknown = false;
+					auto collect_lit_regions = [&](const auto& self, const Expr& e) -> void
+					{
+						if (e.kind == Expr::Kind::CompoundLiteral)
+						{
+							for (const Expr::InitializerItem& item: e.initializers)
+							{
+								if (!item.value)
+									continue;
+								const ExpressionInfo* vi = m_model.Get(item.value.get());
+								if (!vi)
+									continue;
+								const bool may_mut =
+									TypeContainsMutableViewOrPointer(vi->type, m_model)
+									|| vi->type.kind == Type::Kind::Array
+									|| vi->type.kind == Type::Kind::DynamicArray;
+								if (!may_mut)
+									continue;
+								if (item.value->kind == Expr::Kind::CompoundLiteral)
+									self(self, *item.value);
+								else if (const RegionId r = RegionForExpression(*item.value, origin))
+									AddEffect(
+										instruction,
+										VerificationEffect{
+											VerificationEffectKind::WriteRegion,
+											PlaceForExpression(*item.value, origin),
+											r,
+										}
+									);
+								else
+									any_unknown = true;
+							}
+							return;
+						}
+						if (const RegionId r = RegionForExpression(e, origin))
+							AddEffect(
+								instruction,
+								VerificationEffect{
+									VerificationEffectKind::WriteRegion,
+									PlaceForExpression(e, origin),
+									r,
+								}
+							);
+						else
+							any_unknown = true;
+					};
+					collect_lit_regions(collect_lit_regions, argument);
+					if (any_unknown)
+					{
+						AddEffect(
+							instruction,
+							VerificationEffect{
+								VerificationEffectKind::UnknownWrite,
+								place,
+								UnknownRegion(origin),
+							}
+						);
+						for (PlaceId escaped: m_address_taken_places)
+							AddRecursivePlaceWriteEffects(
+								instruction,
+								escaped,
+								RegionId::Invalid()
+							);
+					}
 					continue;
+				}
 				if (parameter.type.kind == Type::Kind::Pointer && !parameter.type.is_const
 				    && callee_modifies && argument.kind == Expr::Kind::Unary
 				    && argument.text == "&" && argument.first)
@@ -4078,7 +4581,7 @@ namespace Rhenium
 				{
 					effective_region = RegionForExpression(*argument.arguments[0], origin);
 				}
-				if (parameter.type.is_const || !callee_modifies)
+				if ((parameter.type.is_const && !has_mut_view) || !callee_modifies)
 					AddEffect(
 						instruction,
 						VerificationEffect{
@@ -4087,10 +4590,11 @@ namespace Rhenium
 							effective_region ? effective_region : UnknownRegion(origin),
 						}
 					);
-				else if (parameter.type.kind == Type::Kind::Pointer)
+				else if (parameter.type.kind == Type::Kind::Pointer || has_nested_mut_view)
 				{
-					// A mutable raw pointer argument can alias any address-taken
-					// local or any slice/array region via `raw_ptr(...)`.
+					// A mutable raw pointer or nested mutable view container (e.g. `u8[][]`,
+					// `Box[]`) can mutate memory reachable via inner slices/pointers or
+					// address-taken locals.
 					if (effective_region)
 						AddEffect(
 							instruction,
@@ -4100,12 +4604,13 @@ namespace Rhenium
 								effective_region,
 							}
 						);
-					if (m_unsafe_depth > 0 || callee->is_unsafe || callee->is_extern
-					    || !effective_region)
+					if (has_nested_mut_view || has_mut_ptr || m_unsafe_depth > 0
+					    || callee->is_unsafe || callee->is_extern || !effective_region)
 						AddEffect(
 							instruction,
 							VerificationEffect{
-								VerificationEffectKind::UnknownWrite,
+								m_unsafe_depth > 0 ? VerificationEffectKind::UnknownWrite
+								                   : VerificationEffectKind::WriteRegion,
 								place,
 								UnknownRegion(origin),
 							}
@@ -4151,7 +4656,13 @@ namespace Rhenium
 						}
 					);
 				for (PlaceId escaped: m_address_taken_places)
-					AddRecursivePlaceWriteEffects(instruction, escaped, RegionId::Invalid());
+				{
+					const RegionId escaped_reg =
+						InRange(escaped, m_function.places.size())
+							? m_function.places[escaped.value].region
+							: RegionId::Invalid();
+					AddRecursivePlaceWriteEffects(instruction, escaped, escaped_reg);
+				}
 			}
 		}
 
@@ -4418,7 +4929,10 @@ namespace Rhenium
 							arguments.data(),
 							3
 						);
-						const PlaceId out_p = PlaceForExpression(*expression.arguments[3], origin);
+						const bool    direct_out = IsDirectPlaceChain(*expression.arguments[3]);
+						const PlaceId out_p      = direct_out
+						                             ? PlaceForExpression(*expression.arguments[3], origin)
+						                             : PlaceId::Invalid();
 						if (out_p)
 						{
 							// Emit an opaque `out_carry` value with known `[0, 1]` range via
@@ -4455,19 +4969,39 @@ namespace Rhenium
 						}
 						else
 						{
+							const RegionId target_reg =
+								TargetWriteRegion(*expression.arguments[3], origin);
 							const InstructionId eff = Emit(
 								VerificationOperation::Discard,
 								VerificationTypeId::Invalid(),
 								origin
 							);
-							AddEffect(
-								eff,
-								VerificationEffect{
-									VerificationEffectKind::UnknownWrite,
-									PlaceId::Invalid(),
-									RegionId::Invalid(),
-								}
-							);
+							if (target_reg)
+								AddEffect(
+									eff,
+									VerificationEffect{
+										VerificationEffectKind::WriteRegion,
+										PlaceId::Invalid(),
+										target_reg,
+									}
+								);
+							else
+							{
+								AddEffect(
+									eff,
+									VerificationEffect{
+										VerificationEffectKind::UnknownWrite,
+										PlaceId::Invalid(),
+										UnknownRegion(origin),
+									}
+								);
+								for (PlaceId escaped: m_address_taken_places)
+									AddRecursivePlaceWriteEffects(
+										eff,
+										escaped,
+										RegionId::Invalid()
+									);
+							}
 						}
 						return m_function.instructions[ins.value].result;
 					}
@@ -4480,7 +5014,10 @@ namespace Rhenium
 							                         : VerificationOperation::MulWide;
 						const InstructionId ins =
 							Emit(op, TypeFor(expression), origin, arguments.data(), 2);
-						const PlaceId hi_p = PlaceForExpression(*expression.arguments[2], origin);
+						const bool    direct_hi = IsDirectPlaceChain(*expression.arguments[2]);
+						const PlaceId hi_p      = direct_hi
+						                            ? PlaceForExpression(*expression.arguments[2], origin)
+						                            : PlaceId::Invalid();
 						if (hi_p)
 						{
 							const InstructionId hi_ins =
@@ -4509,19 +5046,39 @@ namespace Rhenium
 						}
 						else
 						{
+							const RegionId target_reg =
+								TargetWriteRegion(*expression.arguments[2], origin);
 							const InstructionId eff = Emit(
 								VerificationOperation::Discard,
 								VerificationTypeId::Invalid(),
 								origin
 							);
-							AddEffect(
-								eff,
-								VerificationEffect{
-									VerificationEffectKind::UnknownWrite,
-									PlaceId::Invalid(),
-									RegionId::Invalid(),
-								}
-							);
+							if (target_reg)
+								AddEffect(
+									eff,
+									VerificationEffect{
+										VerificationEffectKind::WriteRegion,
+										PlaceId::Invalid(),
+										target_reg,
+									}
+								);
+							else
+							{
+								AddEffect(
+									eff,
+									VerificationEffect{
+										VerificationEffectKind::UnknownWrite,
+										PlaceId::Invalid(),
+										UnknownRegion(origin),
+									}
+								);
+								for (PlaceId escaped: m_address_taken_places)
+									AddRecursivePlaceWriteEffects(
+										eff,
+										escaped,
+										RegionId::Invalid()
+									);
+							}
 						}
 						return m_function.instructions[ins.value].result;
 					}
@@ -5707,7 +6264,8 @@ namespace Rhenium
 							2
 						);
 						m_function.instructions[instruction.value].place = PlaceForExpression(expression, origin);
-						m_function.instructions[instruction.value].region = RegionForExpression(expression, origin);
+						m_function.instructions[instruction.value].region =
+							RegionForExpression(*expression.first, origin);
 						AddEffect(
 							instruction,
 							VerificationEffect{
@@ -5885,7 +6443,8 @@ namespace Rhenium
 						);
 						m_function.instructions[instruction.value].member = String(expression.text);
 						m_function.instructions[instruction.value].place = PlaceForExpression(expression, origin);
-						m_function.instructions[instruction.value].region = RegionForExpression(expression, origin);
+						m_function.instructions[instruction.value].region =
+							RegionForExpression(*expression.first, origin);
 						if (expression.first)
 						{
 							const ExpressionInfo* base_info = m_model.Get(expression.first.get());
@@ -5920,12 +6479,106 @@ namespace Rhenium
 					}
 				case Expr::Kind::Lut:
 					{
+						const ExpressionInfo* info = m_model.Get(&expression);
+						if (info && info->type.kind == Type::Kind::Array && info->type.element)
+						{
+							const Type& elem_type = *info->type.element;
+							// Always lower the default expression so nested aggregate
+							// refinements and struct invariants are proved even when the
+							// immediate element type is a struct or nested array.
+							if (expression.first)
+							{
+								const ValueId def_val = LowerExpression(*expression.first, origin);
+								if (def_val && !elem_type.refinement.empty())
+									EmitRefinementForValue(
+										elem_type,
+										def_val,
+										VerificationInvariantRole::RefinementCheck,
+										origin
+									);
+							}
+							if (!elem_type.refinement.empty())
+							{
+								for (std::size_t index = 0;
+								     index + 1 < expression.arguments.size();
+								     index += 2)
+								{
+									const Expr& val_expr = *expression.arguments[index + 1];
+									if (val_expr.kind == Expr::Kind::Range && val_expr.first
+									    && val_expr.second)
+									{
+										const ValueId lo_val =
+											LowerExpression(*val_expr.first, origin);
+										const ValueId hi_val =
+											LowerExpression(*val_expr.second, origin);
+										if (lo_val && hi_val)
+										{
+											const ValueId sym_val = EmitValue(
+												VerificationOperation::RangeElement,
+												TypeFor(elem_type),
+												origin,
+												nullptr,
+												0
+											);
+											const ValueId ge_ops[2] = {sym_val, lo_val};
+											const ValueId ge_cond   = EmitValue(
+												VerificationOperation::GreaterEqual,
+												TypeFor(Type::Bool()),
+												origin,
+												ge_ops,
+												2
+											);
+											Emit(
+												VerificationOperation::Assume,
+												VerificationTypeId::Invalid(),
+												origin,
+												&ge_cond,
+												1
+											);
+											const ValueId hi_ops[2] = {sym_val, hi_val};
+											const ValueId hi_cond   = EmitValue(
+												val_expr.text == ".."
+													? VerificationOperation::Less
+													: VerificationOperation::LessEqual,
+												TypeFor(Type::Bool()),
+												origin,
+												hi_ops,
+												2
+											);
+											Emit(
+												VerificationOperation::Assume,
+												VerificationTypeId::Invalid(),
+												origin,
+												&hi_cond,
+												1
+											);
+											EmitRefinementForValue(
+												elem_type,
+												sym_val,
+												VerificationInvariantRole::RefinementCheck,
+												origin
+											);
+										}
+									}
+									else
+									{
+										const ValueId entry_val = LowerExpression(val_expr, origin);
+										if (entry_val)
+											EmitRefinementForValue(
+												elem_type,
+												entry_val,
+												VerificationInvariantRole::RefinementCheck,
+												origin
+											);
+									}
+								}
+							}
+						}
 						const InstructionId instruction = Emit(
 							VerificationOperation::LookupTable,
 							TypeFor(expression),
 							origin
 						);
-						const ExpressionInfo* info = m_model.Get(&expression);
 						if (info && info->type.kind == Type::Kind::Array)
 							m_function.instructions[instruction.value].immediate = info->type.array_length;
 						return m_function.instructions[instruction.value].result;
@@ -6133,38 +6786,50 @@ namespace Rhenium
 
 		void FunctionBuilder::EmitDefersToDepth(std::size_t depth, OriginId origin)
 		{
-			std::vector<const Stmt*> pending;
+			std::vector<DeferEntry> pending;
 			for (std::size_t idx = m_defer_scopes.size(); idx > depth; --idx)
 			{
 				const auto& entries = m_defer_scopes[idx - 1].entries;
 				for (auto it = entries.rbegin(); it != entries.rend(); ++it)
 					if (it->body)
-						pending.push_back(it->body);
+						pending.push_back(*it);
 			}
-			for (const Stmt* body: pending)
+			for (const DeferEntry& entry: pending)
 			{
 				if (!HasCurrent())
 					break;
-				LowerStatement(*body, origin);
+				const std::uint32_t saved_wrapping = m_wrapping_depth;
+				const std::uint32_t saved_unsafe   = m_unsafe_depth;
+				m_wrapping_depth                   = entry.wrapping_depth;
+				m_unsafe_depth                     = entry.unsafe_depth;
+				LowerStatement(*entry.body, origin);
+				m_wrapping_depth = saved_wrapping;
+				m_unsafe_depth   = saved_unsafe;
 			}
 		}
 
 		void FunctionBuilder::EmitGotoDefers(std::size_t target_offset, OriginId origin)
 		{
-			std::vector<const Stmt*> pending;
+			std::vector<DeferEntry> pending;
 			for (auto scope = m_defer_scopes.rbegin(); scope != m_defer_scopes.rend(); ++scope)
 			{
 				const bool target_in_scope = scope->span.begin.offset <= target_offset
 				                          && target_offset < scope->span.end.offset;
 				for (auto it = scope->entries.rbegin(); it != scope->entries.rend(); ++it)
 					if (it->body && (!target_in_scope || it->declaration_offset > target_offset))
-						pending.push_back(it->body);
+						pending.push_back(*it);
 			}
-			for (const Stmt* body: pending)
+			for (const DeferEntry& entry: pending)
 			{
 				if (!HasCurrent())
 					break;
-				LowerStatement(*body, origin);
+				const std::uint32_t saved_wrapping = m_wrapping_depth;
+				const std::uint32_t saved_unsafe   = m_unsafe_depth;
+				m_wrapping_depth                   = entry.wrapping_depth;
+				m_unsafe_depth                     = entry.unsafe_depth;
+				LowerStatement(*entry.body, origin);
+				m_wrapping_depth = saved_wrapping;
+				m_unsafe_depth   = saved_unsafe;
 			}
 		}
 
@@ -6636,9 +7301,17 @@ namespace Rhenium
 								store_operand_count
 							);
 							m_function.instructions[store.value].place = place;
-							if (InRange(place, m_function.places.size()))
+							if (simple_name)
+							{
+								if (InRange(place, m_function.places.size()))
+									m_function.instructions[store.value].region =
+										m_function.places[place.value].region;
+							}
+							else
+							{
 								m_function.instructions[store.value].region =
-									m_function.places[place.value].region;
+									TargetWriteRegion(*statement.condition, origin);
+							}
 							auto writes_through_raw_pointer = [&](const Expr* cur) -> bool
 							{
 								while (cur)
@@ -6671,11 +7344,13 @@ namespace Rhenium
 							};
 							if (writes_through_raw_pointer(statement.condition.get()))
 							{
+								m_function.instructions[store.value].place  = PlaceId::Invalid();
+								m_function.instructions[store.value].region = RegionId::Invalid();
 								AddEffect(
 									store,
 									VerificationEffect{
 										VerificationEffectKind::UnknownWrite,
-										place,
+										PlaceId::Invalid(),
 										UnknownRegion(origin),
 									}
 								);
@@ -6895,11 +7570,15 @@ namespace Rhenium
 								VerificationInvariantRole::Assume,
 								origin
 							);
+						const bool cond_may_mutate =
+							ConditionMayHaveSideEffects(statement.condition.get());
+						PlaceId dec_place;
+						if (statement.decreases && cond_may_mutate)
+							dec_place = EmitDecreasesEntry(*statement.decreases, origin);
 						const ValueId condition = LowerCondition(*statement.condition, origin);
 						TerminateBranch(condition, body, exit, origin, true);
 						SetCurrent(body);
-						PlaceId dec_place;
-						if (statement.decreases)
+						if (statement.decreases && !cond_may_mutate)
 							dec_place = EmitDecreasesEntry(*statement.decreases, origin);
 						m_loops.push_back(
 							LoopTargets{
@@ -7004,6 +7683,15 @@ namespace Rhenium
 								}
 							);
 						}
+						if (TypeContainsSliceOrPointer(element_type, m_model))
+						{
+							const PlaceId loop_place = m_function.symbols[symbol.value].place;
+							if (InRange(loop_place, m_function.places.size())
+							    && m_function.places[loop_place.value].region)
+								m_function.unknown_alias_regions.push_back(
+									m_function.places[loop_place.value].region
+								);
+						}
 						m_loops.push_back(
 							LoopTargets{
 								exit,
@@ -7042,6 +7730,7 @@ namespace Rhenium
 						    && statement.initializer->kind == Stmt::Kind::Variable
 						    && !statement.initializer->is_const
 						    && statement.initializer->expression && statement.condition
+						    && !ConditionMayHaveSideEffects(statement.condition.get())
 						    && statement.condition->kind == Expr::Kind::Binary
 						    && statement.condition->text == "<" && statement.condition->first
 						    && statement.condition->first->kind == Expr::Kind::Name
@@ -7226,6 +7915,12 @@ namespace Rhenium
 							);
 						else
 							emit_auto_lower_bound(VerificationInvariantRole::Assume);
+						const bool cond_may_mutate =
+							statement.condition
+							&& ConditionMayHaveSideEffects(statement.condition.get());
+						PlaceId dec_place;
+						if (statement.decreases && cond_may_mutate)
+							dec_place = EmitDecreasesEntry(*statement.decreases, origin);
 						if (statement.condition)
 							TerminateBranch(
 								LowerCondition(*statement.condition, origin),
@@ -7237,8 +7932,7 @@ namespace Rhenium
 						else
 							TerminateJump(body, VerificationEdgeKind::Normal, origin);
 						SetCurrent(body);
-						PlaceId dec_place;
-						if (statement.decreases)
+						if (statement.decreases && !cond_may_mutate)
 							dec_place = EmitDecreasesEntry(*statement.decreases, origin);
 						m_loops.push_back(
 							LoopTargets{
@@ -7412,6 +8106,35 @@ namespace Rhenium
 												1
 											);
 											m_function.instructions[st.value].place = bind_place;
+											if (TypeContainsSliceOrPointer(
+													arm_info.payload_type,
+													m_model
+												)
+											    && InRange(bind_place, m_function.places.size()))
+											{
+												const RegionId dr =
+													m_function.places[bind_place.value].region;
+												const RegionId sr =
+													InRange(
+														src_payload_place,
+														m_function.places.size()
+													)
+														? m_function.places[src_payload_place.value]
+															  .region
+														: RegionId::Invalid();
+												if (dr)
+												{
+													if (sr && sr != dr)
+														m_function.region_alias_edges.emplace_back(
+															dr,
+															sr
+														);
+													else if (!sr)
+														m_function.unknown_alias_regions.push_back(
+															dr
+														);
+												}
+											}
 											AddEffect(
 												st,
 												VerificationEffect{
@@ -7503,6 +8226,15 @@ namespace Rhenium
 												);
 											}
 										}
+										if (TypeContainsSliceOrPointer(
+												arm_info.payload_type,
+												m_model
+											)
+										    && InRange(bind_place, m_function.places.size())
+										    && m_function.places[bind_place.value].region)
+											m_function.unknown_alias_regions.push_back(
+												m_function.places[bind_place.value].region
+											);
 									}
 								}
 								LowerStatement(*statement.arms[index], origin);
@@ -7658,7 +8390,12 @@ namespace Rhenium
 				case Stmt::Kind::Defer:
 					if (!m_defer_scopes.empty() && statement.then_branch)
 						m_defer_scopes.back().entries.push_back(
-							DeferEntry{statement.then_branch.get(), statement.span.begin.offset}
+							DeferEntry{
+								statement.then_branch.get(),
+								statement.span.begin.offset,
+								m_wrapping_depth,
+								m_unsafe_depth,
+							}
 						);
 					break;
 				case Stmt::Kind::Assert:

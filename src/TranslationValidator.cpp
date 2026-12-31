@@ -304,6 +304,10 @@ namespace Rhenium
 			std::string              call_ret_ext_attr;
 			std::vector<std::string> call_arg_ext_attrs;
 			bool                     has_nobuiltin = false;
+			bool                     has_range_md  = false;
+			bool                     has_unknown_range_md = false;
+			std::string              range_md_id;
+			std::vector<std::pair<UInt128, UInt128>> load_ranges;
 			std::string              raw_line;
 		};
 
@@ -347,6 +351,7 @@ namespace Rhenium
 			bool                 calls_builtin_calloc   = false;
 			bool                 has_literal_ret_poison = false;
 			bool                 has_unreachable        = false;
+			bool                 has_load_range_md      = false;
 			std::size_t          ct_barrier_count       = 0;
 		};
 
@@ -368,11 +373,19 @@ namespace Rhenium
 			std::string raw_line;
 		};
 
+		struct RangeMetadataDef
+		{
+			std::uint32_t                            bit_width = 0;
+			std::vector<std::pair<UInt128, UInt128>> pairs;
+			bool                                     valid = false;
+		};
+
 		struct IRModule
 		{
-			std::unordered_map<std::string, std::string> attr_groups;
-			std::unordered_map<std::string, IRDecl>      decls;
-			std::unordered_map<std::string, IRGlobal>    globals;
+			std::unordered_map<std::string, std::string>      attr_groups;
+			std::unordered_map<std::string, IRDecl>           decls;
+			std::unordered_map<std::string, IRGlobal>         globals;
+			std::unordered_map<std::string, RangeMetadataDef> range_metadata;
 			std::vector<IRFunction>                      functions;
 			std::unordered_map<std::string, std::size_t> func_index;
 			std::size_t                                  unparsed_defines = 0;
@@ -1058,6 +1071,20 @@ namespace Rhenium
 					inst.operands.push_back(ParseOperand(ptok, ParseType(pty)));
 				}
 				inst.align = parse_align_from_parts(parts, 2);
+				for (std::size_t i = 2; i < parts.size(); ++i)
+				{
+					std::size_t       mp = 0;
+					const std::string t1 = ReadToken(parts[i], mp);
+					if (t1 == "!range")
+					{
+						inst.has_range_md = true;
+						const std::string t2 = ReadToken(parts[i], mp);
+						if (!t2.empty() && t2[0] == '!')
+							inst.range_md_id = t2;
+						else
+							inst.has_unknown_range_md = true;
+					}
+				}
 				return inst;
 			}
 			if (op == "store")
@@ -1086,6 +1113,20 @@ namespace Rhenium
 					inst.operands.push_back(ParseOperand(ptr_tok, ParseType(pty)));
 				}
 				inst.align = parse_align_from_parts(parts, 2);
+				for (std::size_t i = 2; i < parts.size(); ++i)
+				{
+					std::size_t       mp = 0;
+					const std::string t1 = ReadToken(parts[i], mp);
+					if (t1 == "!range")
+					{
+						inst.has_range_md = true;
+						const std::string t2 = ReadToken(parts[i], mp);
+						if (!t2.empty() && t2[0] == '!')
+							inst.range_md_id = t2;
+						else
+							inst.has_unknown_range_md = true;
+					}
+				}
 				return inst;
 			}
 
@@ -1540,6 +1581,67 @@ namespace Rhenium
 				}
 			}
 
+			// Pass 1c: collect module-level `!N = !{iW lo, iW hi, ...}` metadata nodes
+			// for exact `!range` load validation.
+			for (const std::string& line: lines)
+			{
+				if (line.size() < 6 || line[0] != '!')
+					continue;
+				const std::size_t eq = line.find('=');
+				if (eq == std::string::npos)
+					continue;
+				const std::string key(Trim(std::string_view(line).substr(0, eq)));
+				if (key.size() < 2 || !std::isdigit(static_cast<unsigned char>(key[1])))
+					continue;
+				const std::string_view rhs_m = Trim(std::string_view(line).substr(eq + 1));
+				if (rhs_m.size() < 3 || rhs_m.rfind("!{", 0) != 0 || rhs_m.back() != '}')
+					continue;
+				const std::string_view inner = Trim(rhs_m.substr(2, rhs_m.size() - 3));
+				const auto             elems = SplitTopLevel(inner, ',');
+				if (elems.empty() || (elems.size() % 2u) != 0)
+					continue;
+				RangeMetadataDef def;
+				bool             ok = true;
+				for (std::size_t i = 0; i < elems.size(); i += 2)
+				{
+					std::size_t       p0  = 0;
+					const IRType      ty0 = ParseType(ReadToken(elems[i], p0));
+					const std::string v0s = ReadToken(elems[i], p0);
+					std::size_t       p1  = 0;
+					const IRType      ty1 = ParseType(ReadToken(elems[i + 1], p1));
+					const std::string v1s = ReadToken(elems[i + 1], p1);
+					Int128            v0  = 0;
+					Int128            v1  = 0;
+					if (!ty0.IsInt() || !ty1.IsInt() || ty0.bit_width != ty1.bit_width
+					    || ty0.bit_width == 0 || ty0.bit_width > 128
+					    || !ParseDecimalInt128(v0s, v0) || !ParseDecimalInt128(v1s, v1))
+					{
+						ok = false;
+						break;
+					}
+					if (def.bit_width == 0)
+						def.bit_width = ty0.bit_width;
+					else if (def.bit_width != ty0.bit_width)
+					{
+						ok = false;
+						break;
+					}
+					const UInt128 lo = TruncBits(static_cast<UInt128>(v0), def.bit_width);
+					const UInt128 hi = TruncBits(static_cast<UInt128>(v1), def.bit_width);
+					if (lo == hi)
+					{
+						ok = false;
+						break;
+					}
+					def.pairs.emplace_back(lo, hi);
+				}
+				if (ok && !def.pairs.empty())
+				{
+					def.valid                = true;
+					mod.range_metadata[key] = std::move(def);
+				}
+			}
+
 			// Pass 2: parse `define<ws>... { ... }` bodies (supporting tabs as well as spaces!).
 			for (std::size_t li = 0; li < lines.size(); ++li)
 			{
@@ -1625,6 +1727,20 @@ namespace Rhenium
 							++next_anon_reg;
 					}
 					IRInst inst = ParseInstruction(cur, mod.attr_groups, next_anon_reg);
+					if (inst.kind == IRInstKind::Load && inst.has_range_md)
+					{
+						fn.has_load_range_md = true;
+						if (!inst.has_unknown_range_md)
+						{
+							const auto mit = mod.range_metadata.find(inst.range_md_id);
+							if (mit != mod.range_metadata.end() && mit->second.valid
+							    && inst.type.IsInt()
+							    && mit->second.bit_width == inst.type.bit_width)
+								inst.load_ranges = mit->second.pairs;
+							else
+								inst.has_unknown_range_md = true;
+						}
+					}
 					if (inst.kind == IRInstKind::Call
 					    && inst.callee.rfind("@llvm.dbg.", 0) == 0)
 						continue;
@@ -1686,6 +1802,7 @@ namespace Rhenium
 		bool AuditFunctionStructure(
 			const IRFunction&            src,
 			const IRFunction&            tgt,
+			bool                         src_can_have_range_md,
 			TranslationValidationResult& res,
 			std::string&                 failure_detail,
 			bool&                        signature_compatible
@@ -1798,6 +1915,17 @@ namespace Rhenium
 					"optimizer stripped constant-time `ct_select` inline-asm barrier ("
 					+ std::to_string(src.ct_barrier_count) + " -> "
 					+ std::to_string(tgt.ct_barrier_count) + ")";
+				AddCodegenError(
+					res,
+					"LLVM translation validation failed for `" + src.name + "`",
+					failure_detail
+				);
+				return false;
+			}
+			if (!src_can_have_range_md && tgt.has_load_range_md)
+			{
+				failure_detail =
+					"optimizer introduced `!range` metadata on load not reachable from source IR";
 				AddCodegenError(
 					res,
 					"LLVM translation validation failed for `" + src.name + "`",
@@ -2273,7 +2401,27 @@ namespace Rhenium
 								const auto it = slots.find(inst.operands[0].name);
 								if (it == slots.end())
 									return ExecOutcome{ExecOutcome::Status::Unsupported, {}};
-								regs[inst.result] = it->second;
+								ConcreteVal loaded = it->second;
+								if (inst.has_range_md)
+								{
+									if (inst.has_unknown_range_md || inst.load_ranges.empty())
+										return ExecOutcome{ExecOutcome::Status::Unsupported, {}};
+									if (!loaded.is_poison)
+									{
+										const UInt128 x = TruncBits(loaded.bits, w);
+										bool          in_any = false;
+										for (const auto& [lo, hi]: inst.load_ranges)
+										{
+											if (lo < hi)
+												in_any = in_any || (x >= lo && x < hi);
+											else
+												in_any = in_any || (x >= lo || x < hi);
+										}
+										if (!in_any)
+											loaded.is_poison = true;
+									}
+								}
+								regs[inst.result] = loaded;
 								break;
 							}
 						case IRInstKind::Store:
@@ -3647,10 +3795,39 @@ namespace Rhenium
 								if ((!load_ptr && (!inst.type.IsInt() || w > 128))
 								    || inst.operands.empty())
 									return {};
+								auto apply_load_range_smt = [&](SmtExprId val_expr,
+								                                SmtExprId def_expr,
+								                                std::uint32_t bitw) -> std::optional<SmtExprId>
+								{
+									if (!inst.has_range_md)
+										return def_expr;
+									if (inst.has_unknown_range_md || inst.load_ranges.empty()
+									    || load_ptr)
+										return std::nullopt;
+									SmtExprId in_any = sb.q.BoolConst(false);
+									for (const auto& [lo, hi]: inst.load_ranges)
+									{
+										const SmtExprId c_lo = sb.q.BvConst(bitw, lo);
+										const SmtExprId c_hi = sb.q.BvConst(bitw, hi);
+										const SmtExprId ge =
+											sb.Not(sb.q.Binary(SmtExprKind::BvULt, val_expr, c_lo));
+										const SmtExprId lt =
+											sb.q.Binary(SmtExprKind::BvULt, val_expr, c_hi);
+										const SmtExprId pair_ok =
+											(lo < hi) ? sb.And(ge, lt) : sb.Or(ge, lt);
+										in_any = sb.Or(in_any, pair_ok);
+									}
+									return sb.And(def_expr, in_any);
+								};
 								if (const auto it = local_mem.find(inst.operands[0].name);
 								    it != local_mem.end())
 								{
-									regs[inst.result] = it->second;
+									SymVal lv = it->second;
+									auto   nd = apply_load_range_smt(lv.val, lv.def, lv.width);
+									if (!nd)
+										return {};
+									lv.def            = *nd;
+									regs[inst.result] = lv;
 									break;
 								}
 								const std::uint32_t lw = load_ptr ? 64u : w;
@@ -3669,9 +3846,12 @@ namespace Rhenium
 									lw / 8u,
 									inst.align
 								);
-								const SmtExprId v = sb.ReadBytesLE(byte_mem, ptr->val, lw);
-								const SmtExprId d = sb.ReadBytesDef(byte_def_mem, ptr->val, lw);
-								regs[inst.result] = SymVal{v, d, lw, load_ptr, false, 0};
+								const SmtExprId v  = sb.ReadBytesLE(byte_mem, ptr->val, lw);
+								const SmtExprId d0 = sb.ReadBytesDef(byte_def_mem, ptr->val, lw);
+								auto            d  = apply_load_range_smt(v, d0, lw);
+								if (!d)
+									return {};
+								regs[inst.result] = SymVal{v, *d, lw, load_ptr, false, 0};
 								break;
 							}
 
@@ -5406,6 +5586,41 @@ namespace Rhenium
 		smt_opts.rlimit     = options.smt_rlimit;
 		std::unique_ptr<SmtBackend> backend = CreateSmtBackend(smt_opts);
 
+		// Per-function reachability of `!range` metadata in `src_mod`'s static call graph:
+		// permits legal inlining of `!range`-bearing callees while rejecting optimizer-invented
+		// `!range` metadata in unrelated functions.
+		auto src_reaches_range_md = [&](const IRFunction& start) -> bool
+		{
+			if (start.has_load_range_md)
+				return true;
+			std::unordered_set<std::string> visited;
+			std::vector<const IRFunction*>  worklist;
+			visited.insert(start.name);
+			worklist.push_back(&start);
+			while (!worklist.empty())
+			{
+				const IRFunction* cur = worklist.back();
+				worklist.pop_back();
+				for (const IRBlock& bb: cur->blocks)
+				{
+					for (const IRInst& inst: bb.insts)
+					{
+						if (inst.kind != IRInstKind::Call || inst.callee.empty())
+							continue;
+						const auto cit = src_mod.func_index.find(inst.callee);
+						if (cit == src_mod.func_index.end())
+							continue;
+						const IRFunction& callee = src_mod.functions[cit->second];
+						if (callee.has_load_range_md)
+							return true;
+						if (visited.insert(callee.name).second)
+							worklist.push_back(&callee);
+					}
+				}
+			}
+			return false;
+		};
+
 		// Validate every function present in BOTH src and tgt.
 		for (const IRFunction& sfn: src_mod.functions)
 		{
@@ -5417,7 +5632,14 @@ namespace Rhenium
 
 			std::string struct_err;
 			bool        sig_compat = true;
-			if (!AuditFunctionStructure(sfn, tfn, res, struct_err, sig_compat))
+			if (!AuditFunctionStructure(
+					sfn,
+					tfn,
+					src_reaches_range_md(sfn),
+					res,
+					struct_err,
+					sig_compat
+				))
 			{
 				res.reports.push_back(
 					FunctionValidationReport{

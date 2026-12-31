@@ -90,6 +90,9 @@ namespace Rhenium
 		using PassBuilderOptionsPtr =
 			std::unique_ptr<LLVMOpaquePassBuilderOptions, PassBuilderOptionsDisposer>;
 
+		__extension__ using Int128  = __int128;
+		__extension__ using UInt128 = unsigned __int128;
+
 		std::uint64_t MaskBits(std::uint64_t value, std::uint32_t width)
 		{
 			return width >= 64 ? value : (value & ((std::uint64_t{1} << width) - 1));
@@ -320,10 +323,21 @@ namespace Rhenium
 			struct Local
 			{
 				Type         type;
-				LLVMValueRef address  = nullptr;
-				LLVMValueRef pointer  = nullptr;
-				LLVMValueRef length   = nullptr;
-				bool         is_const = false;
+				LLVMValueRef address          = nullptr;
+				LLVMValueRef pointer          = nullptr;
+				LLVMValueRef length           = nullptr;
+				bool         is_const         = false;
+				bool         is_range_element = false;
+				std::string  range_global_key;
+			};
+
+			struct ConstArrayRangeInfo
+			{
+				bool                       is_signed = false;
+				std::uint32_t              bit_width = 0;
+				Int128                     min_val   = 0;
+				Int128                     max_val   = 0;
+				std::vector<std::uint64_t> u64_values;
 			};
 
 			struct Cleanup
@@ -334,10 +348,11 @@ namespace Rhenium
 					Defer,
 				};
 
-				Kind         kind               = Kind::Free;
-				LLVMValueRef pointer            = nullptr;
-				const Stmt*  defer_body         = nullptr;
-				std::size_t  declaration_offset = 0;
+				Kind          kind               = Kind::Free;
+				LLVMValueRef  pointer            = nullptr;
+				const Stmt*   defer_body         = nullptr;
+				std::size_t   declaration_offset = 0;
+				std::uint32_t wrapping_depth     = 0;
 			};
 
 			struct Scope
@@ -1745,6 +1760,72 @@ namespace Rhenium
 					m_global_initializers.emplace(global.name, initializer);
 					if (auto bits = EvaluateConstantBits(*global.value, symbol->second.type))
 						m_global_int_values.emplace(global.name, *bits);
+					// Record definitive non-interposable internal `const` integer array bounds
+					// directly from the lowered LLVM constant initializer.
+					if (!global.is_pub && initializer
+					    && symbol->second.type.kind == Type::Kind::Array
+					    && symbol->second.type.element
+					    && symbol->second.type.element->IsConcreteInteger()
+					    && !symbol->second.type.element->is_secret)
+					{
+						const Type&         et = *symbol->second.type.element;
+						const std::uint32_t w  = et.bit_width;
+						LLVMTypeRef         it = LLVM().LLVMTypeOf(initializer);
+						if ((w == 8 || w == 16 || w == 32 || w == 64)
+						    && LLVM().LLVMGetTypeKind(it) == LLVMArrayTypeKind)
+						{
+							const std::uint64_t len = LLVM().LLVMGetArrayLength2(it);
+							if (len > 0 && len <= 65536)
+							{
+								ConstArrayRangeInfo info;
+								info.is_signed = et.is_signed;
+								info.bit_width = w;
+								bool all_const = true;
+								if (!et.is_signed)
+									info.u64_values.reserve(static_cast<std::size_t>(len));
+								for (std::uint64_t idx = 0; idx < len; ++idx)
+								{
+									LLVMValueRef elem = LLVM().LLVMGetAggregateElement(
+										initializer,
+										static_cast<unsigned>(idx)
+									);
+									if (!elem || !LLVM().LLVMIsAConstantInt(elem))
+									{
+										all_const = false;
+										break;
+									}
+									Int128 cur = 0;
+									if (et.is_signed)
+									{
+										const std::uint64_t raw =
+											LLVM().LLVMConstIntGetZExtValue(elem);
+										cur = static_cast<Int128>(SignExtendBits(raw, w));
+									}
+									else
+									{
+										const std::uint64_t raw =
+											MaskBits(LLVM().LLVMConstIntGetZExtValue(elem), w);
+										cur = static_cast<Int128>(raw);
+										info.u64_values.push_back(raw);
+									}
+									if (idx == 0)
+									{
+										info.min_val = cur;
+										info.max_val = cur;
+									}
+									else
+									{
+										if (cur < info.min_val)
+											info.min_val = cur;
+										if (cur > info.max_val)
+											info.max_val = cur;
+									}
+								}
+								if (all_const)
+									m_const_array_info.emplace(global.name, std::move(info));
+							}
+						}
+					}
 				}
 			}
 
@@ -2678,6 +2759,93 @@ namespace Rhenium
 							value,
 							"tune-cpu",
 							is_abstract_x86_level ? "generic" : m_resolved_cpu.c_str()
+						);
+					}
+					if (!symbol.is_imported && !function.is_extern
+					    && (m_triple.rfind("x86_64", 0) == 0 || m_triple.rfind("i386", 0) == 0
+					        || m_triple.rfind("i686", 0) == 0))
+					{
+						// Match Clang's X86 legalization width policy (`min-legal-vector-width`),
+						// raised to the widest explicit vector type present in signature or body.
+						std::uint32_t max_vec_bits = 0;
+						std::unordered_set<std::string> visited_vec_types;
+						auto scan_type_vec = [&](const auto& self, const Type& t) -> void
+						{
+							if (t.IsVector() && t.element)
+							{
+								const std::uint64_t bits =
+									t.array_length * static_cast<std::uint64_t>(t.element->bit_width);
+								if (bits > max_vec_bits && bits <= 4096)
+									max_vec_bits = static_cast<std::uint32_t>(bits);
+								return;
+							}
+							if (t.IsVectorMask())
+							{
+								// On x86 AVX-512, <N x i1> masks legalize at N * 8 bits (e.g., mask64 -> 512 / zmm0).
+								const std::uint64_t bits = t.array_length * 8;
+								if (bits > max_vec_bits && bits <= 4096)
+									max_vec_bits = static_cast<std::uint32_t>(bits);
+								return;
+							}
+							if (t.element)
+								self(self, *t.element);
+							if (t.kind == Type::Kind::Struct && visited_vec_types.insert("S:" + t.name).second)
+							{
+								if (const auto sit = m_semantics.structs.find(t.name);
+								    sit != m_semantics.structs.end())
+									for (const StructFieldSymbol& f: sit->second.fields)
+										self(self, f.type);
+							}
+							if (t.kind == Type::Kind::Union && visited_vec_types.insert("U:" + t.name).second)
+							{
+								if (const auto uit = m_semantics.unions.find(t.name);
+								    uit != m_semantics.unions.end())
+									for (const UnionVariantSymbol& v: uit->second.variants)
+										self(self, v.type);
+							}
+						};
+						scan_type_vec(scan_type_vec, symbol.return_type);
+						for (const ParameterSymbol& p: symbol.parameters)
+							scan_type_vec(scan_type_vec, p.type);
+						auto scan_expr_vec = [&](const auto& self, const Expr* e) -> void
+						{
+							if (!e)
+								return;
+							if (const ExpressionInfo* ei = m_semantics.Get(e))
+								scan_type_vec(scan_type_vec, ei->type);
+							self(self, e->first.get());
+							self(self, e->second.get());
+							self(self, e->third.get());
+							for (const auto& a: e->arguments)
+								self(self, a.get());
+							for (const auto& item: e->initializers)
+								self(self, item.value.get());
+						};
+						auto scan_stmt_vec = [&](const auto& self, const Stmt* s) -> void
+						{
+							if (!s)
+								return;
+							if (const auto sit = m_semantics.statement_types.find(s);
+							    sit != m_semantics.statement_types.end())
+								scan_type_vec(scan_type_vec, sit->second);
+							scan_expr_vec(scan_expr_vec, s->condition.get());
+							scan_expr_vec(scan_expr_vec, s->expression.get());
+							scan_expr_vec(scan_expr_vec, s->array_extent.get());
+							self(self, s->initializer.get());
+							self(self, s->iteration.get());
+							self(self, s->then_branch.get());
+							self(self, s->else_branch.get());
+							for (const auto& sub: s->statements)
+								self(self, sub.get());
+							for (const auto& arm: s->arms)
+								self(self, arm.get());
+						};
+						scan_stmt_vec(scan_stmt_vec, function.body.get());
+						const std::string min_width_str = std::to_string(max_vec_bits);
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							value,
+							"min-legal-vector-width",
+							min_width_str.c_str()
 						);
 					}
 					if (!symbol.target_features.empty())
@@ -4190,7 +4358,30 @@ namespace Rhenium
 				m_continue_targets.clear();
 				m_label_blocks.clear();
 				m_label_offsets.clear();
-				m_wrapping_depth = 0;
+				m_wrapping_depth             = 0;
+				m_current_function_has_unsafe = m_current_symbol->is_unsafe;
+				if (!m_current_function_has_unsafe && function.body)
+				{
+					auto has_unsafe_stmt = [&](const auto& self, const Stmt* s) -> bool
+					{
+						if (!s)
+							return false;
+						if (s->kind == Stmt::Kind::Unsafe)
+							return true;
+						if (self(self, s->initializer.get()) || self(self, s->iteration.get())
+						    || self(self, s->then_branch.get()) || self(self, s->else_branch.get()))
+							return true;
+						for (const auto& sub: s->statements)
+							if (self(self, sub.get()))
+								return true;
+						for (const auto& arm: s->arms)
+							if (self(self, arm.get()))
+								return true;
+						return false;
+					};
+					m_current_function_has_unsafe =
+						has_unsafe_stmt(has_unsafe_stmt, function.body.get());
+				}
 				// Walk function body to collect local variable symbols and any local whose address
 				// or sub-slice escapes (used to preserve exact value semantics for const structs).
 				CollectEscapedSymbolsInBody(
@@ -4574,7 +4765,12 @@ namespace Rhenium
 				if (cleanup.kind == Cleanup::Kind::Free)
 					EmitFree(cleanup.pointer);
 				else if (cleanup.defer_body && !IsTerminated(m_builder.get()))
+				{
+					const std::uint32_t saved_wrapping = m_wrapping_depth;
+					m_wrapping_depth                   = cleanup.wrapping_depth;
 					EmitStatement(*cleanup.defer_body);
+					m_wrapping_depth = saved_wrapping;
+				}
 			}
 
 			void EmitCleanupsToDepth(std::size_t depth)
@@ -5005,6 +5201,7 @@ namespace Rhenium
 									nullptr,
 									statement.then_branch.get(),
 									statement.span.begin.offset,
+									m_wrapping_depth,
 								}
 							);
 						break;
@@ -5287,10 +5484,23 @@ namespace Rhenium
 							  1,
 							  "for.element"
 						  );
+				std::string range_global_key;
+				if (allow_inbounds && statement.expression
+				    && statement.expression->kind == Expr::Kind::Name
+				    && !LookupLocal(statement.expression->text)
+				    && m_const_array_info.count(statement.expression->text) != 0)
+					range_global_key = statement.expression->text;
 				const std::size_t outer_scope_depth = m_scopes.size();
 				PushScope(statement.then_branch ? statement.then_branch->span : statement.span);
-				m_scopes.back().locals[statement.name] =
-					Local{element_type, element_address, nullptr, nullptr, true};
+				m_scopes.back().locals[statement.name] = Local{
+					element_type,
+					element_address,
+					nullptr,
+					nullptr,
+					true,
+					allow_inbounds,
+					std::move(range_global_key)
+				};
 				EmitDebugLocalDeclare(statement.name, element_type, element_address, statement.span);
 				m_break_targets.push_back(BranchTarget{end_block, outer_scope_depth});
 				m_continue_targets.push_back(BranchTarget{latch_block, outer_scope_depth});
@@ -5902,12 +6112,31 @@ namespace Rhenium
 									false
 								);
 							else if (!IsLargeAggregate(result.type))
+							{
 								result.value = LLVM().LLVMBuildLoad2(
 									m_builder.get(),
 									LowerType(result.type),
 									result.address,
 									"index.value"
 								);
+								const ExpressionInfo* idx_base_info =
+									m_semantics.Get(expression.first.get());
+								if (idx_base_info && idx_base_info->type.kind != Type::Kind::Pointer
+								    && !InvolvesRawPointerDereference(&expression))
+								{
+									std::string direct_global_key;
+									if (expression.first
+									    && expression.first->kind == Expr::Kind::Name
+									    && !LookupLocal(expression.first->text)
+									    && m_const_array_info.count(expression.first->text) != 0)
+										direct_global_key = expression.first->text;
+									AttachLoadRangeMetadata(
+										result.value,
+										result.type,
+										direct_global_key
+									);
+								}
+							}
 							break;
 						}
 					case Expr::Kind::Range: break;
@@ -5976,6 +6205,12 @@ namespace Rhenium
 							local->address,
 							expression.text.c_str()
 						);
+						if (local->is_range_element)
+							AttachLoadRangeMetadata(
+								result.value,
+								type,
+								local->range_global_key
+							);
 					}
 					return result;
 				}
@@ -6170,12 +6405,16 @@ namespace Rhenium
 												false
 											);
 										else if (!IsLargeAggregate(type))
+										{
 											result.value = LLVM().LLVMBuildLoad2(
 												m_builder.get(),
 												LowerType(type),
 												result.address,
 												("field." + expression.text).c_str()
 											);
+											if (!InvolvesRawPointerDereference(&expression))
+												AttachLoadRangeMetadata(result.value, type, {});
+										}
 									}
 									return result;
 								}
@@ -6196,12 +6435,16 @@ namespace Rhenium
 											false
 										);
 									else if (!IsLargeAggregate(type))
+									{
 										result.value = LLVM().LLVMBuildLoad2(
 											m_builder.get(),
 											LowerType(type),
 											result.address,
 											("field." + expression.text).c_str()
 										);
+										if (!InvolvesRawPointerDereference(&expression))
+											AttachLoadRangeMetadata(result.value, type, {});
+									}
 									return result;
 								}
 								LLVMValueRef agg = MaterializeValue(
@@ -6446,6 +6689,37 @@ namespace Rhenium
 						"ge"
 					);
 				else
+				{
+					if (expression.text == "/" && m_wrapping_depth == 0
+					    && !m_current_function_has_unsafe && left.type.IsConcreteInteger()
+					    && !left.type.is_signed && !left.type.is_secret
+					    && (left.type.bit_width == 8 || left.type.bit_width == 16
+					        || left.type.bit_width == 32 || left.type.bit_width == 64))
+					{
+						if (auto d_val = EvaluateConstPredicateInt128(*expression.second))
+						{
+							const UInt128 max_u =
+								left.type.bit_width == 64
+									? ~std::uint64_t{0}
+									: ((std::uint64_t{1} << left.type.bit_width) - 1);
+							if (*d_val > 1
+							    && static_cast<UInt128>(*d_val) <= max_u
+							    && IsExactDivisibleExpr(
+									*expression.first,
+									left.type,
+									static_cast<std::uint64_t>(*d_val)
+								))
+							{
+								result.value = LLVM().LLVMBuildExactUDiv(
+									m_builder.get(),
+									left.value,
+									right.value,
+									"udiv.exact"
+								);
+								return result;
+							}
+						}
+					}
 					result.value = EmitIntegerOperation(
 						expression.text,
 						left.value,
@@ -6453,7 +6727,371 @@ namespace Rhenium
 						left.type,
 						"binary"
 					);
+				}
 				return result;
+			}
+
+			std::optional<Int128> EvaluateConstPredicateInt128(const Expr& expr) const
+			{
+				if (expr.kind == Expr::Kind::Integer)
+				{
+					if (expr.integer_value > static_cast<UInt128>(
+												 std::numeric_limits<std::uint64_t>::max()))
+						return std::nullopt;
+					return static_cast<Int128>(expr.integer_value);
+				}
+				if (expr.kind == Expr::Kind::Unary && expr.first)
+				{
+					auto inner = EvaluateConstPredicateInt128(*expr.first);
+					if (!inner)
+						return std::nullopt;
+					if (expr.text == "+")
+						return *inner;
+					if (expr.text == "-")
+						return -(*inner);
+					return std::nullopt;
+				}
+				if (expr.kind == Expr::Kind::Name || expr.kind == Expr::Kind::Member)
+				{
+					// Resolve module-scoped global constants strictly via resolved_globals
+					// (never bare text lookup across .rhi imports).
+					const auto rg = m_semantics.resolved_globals.find(&expr);
+					if (rg == m_semantics.resolved_globals.end())
+						return std::nullopt;
+					const auto git = m_global_int_values.find(rg->second);
+					const auto sym = m_semantics.globals.find(rg->second);
+					if (git == m_global_int_values.end() || sym == m_semantics.globals.end()
+					    || !sym->second.type.IsConcreteInteger()
+					    || sym->second.type.bit_width > 64)
+						return std::nullopt;
+					if (sym->second.type.is_signed)
+						return static_cast<Int128>(
+							SignExtendBits(git->second, sym->second.type.bit_width)
+						);
+					return static_cast<Int128>(
+						MaskBits(git->second, sym->second.type.bit_width)
+					);
+				}
+				return std::nullopt;
+			}
+
+			bool IsSelfRefExpr(const Expr& expr) const
+			{
+				return expr.kind == Expr::Kind::Name && expr.text == "self"
+				    && m_semantics.resolved_globals.count(&expr) == 0;
+			}
+
+			static std::pair<Int128, Int128> IntTypeBounds128(const Type& type)
+			{
+				const std::uint32_t w = type.bit_width;
+				if (type.is_signed)
+				{
+					const UInt128 mag = static_cast<UInt128>(1) << (w - 1);
+					return {-static_cast<Int128>(mag), static_cast<Int128>(mag - 1)};
+				}
+				const UInt128 max_u =
+					(w == 64) ? static_cast<UInt128>(~std::uint64_t{0})
+					          : ((static_cast<UInt128>(1) << w) - 1);
+				return {0, static_cast<Int128>(max_u)};
+			}
+
+			std::optional<std::pair<Int128, Int128>> ComputeRefinementClosedRange(
+				const Type& type
+			) const
+			{
+				if (type.refinement.empty() || !type.IsConcreteInteger()
+				    || !(type.bit_width == 8 || type.bit_width == 16 || type.bit_width == 32
+				         || type.bit_width == 64))
+					return std::nullopt;
+				const auto [type_min, type_max] = IntTypeBounds128(type);
+				Int128 lo                       = type_min;
+				Int128 hi                       = type_max;
+				bool   tightened                = false;
+
+				auto apply_conjunct = [&](const auto& self, const Expr* pred) -> void
+				{
+					if (!pred)
+						return;
+					if (pred->kind == Expr::Kind::Binary && pred->text == "&&" && pred->first
+					    && pred->second)
+					{
+						self(self, pred->first.get());
+						self(self, pred->second.get());
+						return;
+					}
+					if (pred->kind == Expr::Kind::Range && pred->first && pred->second)
+					{
+						auto rlo = EvaluateConstPredicateInt128(*pred->first);
+						auto rhi = EvaluateConstPredicateInt128(*pred->second);
+						if (!rlo || !rhi)
+							return;
+						const Int128 c_lo = *rlo;
+						const Int128 c_hi = (pred->text == "..") ? (*rhi - 1) : *rhi;
+						if (c_lo > lo)
+							lo = c_lo;
+						if (c_hi < hi)
+							hi = c_hi;
+						tightened = true;
+						return;
+					}
+					if (pred->kind == Expr::Kind::Binary && pred->first && pred->second)
+					{
+						auto tighten = [&](const std::string& op, Int128 c)
+						{
+							if (op == ">=")
+							{
+								if (c > lo)
+									lo = c;
+								tightened = true;
+							}
+							else if (op == ">")
+							{
+								if (c + 1 > lo)
+									lo = c + 1;
+								tightened = true;
+							}
+							else if (op == "<=")
+							{
+								if (c < hi)
+									hi = c;
+								tightened = true;
+							}
+							else if (op == "<")
+							{
+								if (c - 1 < hi)
+									hi = c - 1;
+								tightened = true;
+							}
+							else if (op == "==")
+							{
+								if (c > lo)
+									lo = c;
+								if (c < hi)
+									hi = c;
+								tightened = true;
+							}
+						};
+						if (IsSelfRefExpr(*pred->first))
+						{
+							if (auto c = EvaluateConstPredicateInt128(*pred->second))
+								tighten(pred->text, *c);
+						}
+						else if (IsSelfRefExpr(*pred->second))
+						{
+							if (auto c = EvaluateConstPredicateInt128(*pred->first))
+							{
+								if (pred->text == "<=")
+									tighten(">=", *c);
+								else if (pred->text == "<")
+									tighten(">", *c);
+								else if (pred->text == ">=")
+									tighten("<=", *c);
+								else if (pred->text == ">")
+									tighten("<", *c);
+								else if (pred->text == "==")
+									tighten("==", *c);
+							}
+						}
+					}
+				};
+
+				std::unordered_set<std::string> visited;
+				std::string                     cur = type.refinement;
+				while (!cur.empty() && visited.insert(cur).second)
+				{
+					const auto it = m_semantics.type_aliases.find(cur);
+					if (it == m_semantics.type_aliases.end())
+						break;
+					if (it->second.declaration && it->second.declaration->predicate)
+						apply_conjunct(apply_conjunct, it->second.declaration->predicate.get());
+					cur = it->second.parent_refinement;
+				}
+				if (!tightened || lo > hi || (lo == type_min && hi == type_max))
+					return std::nullopt;
+				return std::pair{lo, hi};
+			}
+
+			void AttachLoadRangeMetadata(
+				LLVMValueRef       load_inst,
+				const Type&        elem_type,
+				const std::string& direct_const_global_key
+			)
+			{
+				if (!load_inst || !LLVM().LLVMIsAInstruction(load_inst)
+				    || m_current_function_has_unsafe || !elem_type.IsConcreteInteger()
+				    || elem_type.is_secret
+				    || !(elem_type.bit_width == 8 || elem_type.bit_width == 16
+				         || elem_type.bit_width == 32 || elem_type.bit_width == 64))
+					return;
+				const auto [type_min, type_max] = IntTypeBounds128(elem_type);
+				Int128 lo                       = type_min;
+				Int128 hi                       = type_max;
+				bool   have_bound               = false;
+
+				if (!direct_const_global_key.empty())
+				{
+					const auto cit = m_const_array_info.find(direct_const_global_key);
+					if (cit != m_const_array_info.end()
+					    && cit->second.is_signed == elem_type.is_signed
+					    && cit->second.bit_width == elem_type.bit_width)
+					{
+						// For definitive internal `const` arrays, the scanned LLVM initializer
+						// is the exact finite set of runtime values; never emit a narrower
+						// range that contradicts actual constant bytes in memory.
+						lo         = cit->second.min_val;
+						hi         = cit->second.max_val;
+						have_bound = true;
+					}
+				}
+				if (!have_bound)
+				{
+					if (auto rr = ComputeRefinementClosedRange(elem_type))
+					{
+						if (rr->first > lo)
+							lo = rr->first;
+						if (rr->second < hi)
+							hi = rr->second;
+						have_bound = true;
+					}
+				}
+				if (!have_bound || lo > hi || (lo == type_min && hi == type_max))
+					return;
+				const std::uint32_t w    = elem_type.bit_width;
+				const std::uint64_t mask = (w == 64) ? ~std::uint64_t{0}
+				                                     : ((std::uint64_t{1} << w) - 1);
+				// Compute half-open modular upper bound `(hi + 1) mod 2^w` in unsigned 128-bit
+				// arithmetic (zero C++ signed-overflow UB even at INT64_MAX).
+				const std::uint64_t lo_bits =
+					static_cast<std::uint64_t>(static_cast<UInt128>(lo)) & mask;
+				const std::uint64_t hi_excl_bits =
+					static_cast<std::uint64_t>(static_cast<UInt128>(hi) + static_cast<UInt128>(1))
+					& mask;
+				if (lo_bits == hi_excl_bits)
+					return;
+				LLVMTypeRef load_ty = LLVM().LLVMTypeOf(load_inst);
+				if (!load_ty || LLVM().LLVMGetTypeKind(load_ty) != LLVMIntegerTypeKind
+				    || LLVM().LLVMGetIntTypeWidth(load_ty) != w)
+					return;
+				LLVMValueRef    lo_const = LLVM().LLVMConstInt(load_ty, lo_bits, 0);
+				LLVMValueRef    hi_const = LLVM().LLVMConstInt(load_ty, hi_excl_bits, 0);
+				LLVMMetadataRef ops[2]   = {
+                    LLVM().LLVMValueAsMetadata(lo_const),
+                    LLVM().LLVMValueAsMetadata(hi_const),
+                };
+				LLVMMetadataRef md_node =
+					LLVM().LLVMMDNodeInContext2(m_context.get(), ops, 2);
+				LLVMValueRef md_val = LLVM().LLVMMetadataAsValue(m_context.get(), md_node);
+				const unsigned range_kind =
+					LLVM().LLVMGetMDKindIDInContext(m_context.get(), "range", 5);
+				LLVM().LLVMSetMetadata(load_inst, range_kind, md_val);
+			}
+
+			bool RefinementProvesDivisibleBy(const Type& type, std::uint64_t divisor) const
+			{
+				if (type.refinement.empty() || divisor <= 1 || !type.IsConcreteInteger()
+				    || type.is_signed || type.bit_width > 64)
+					return false;
+				const UInt128 max_u =
+					type.bit_width == 64
+						? ~std::uint64_t{0}
+						: ((std::uint64_t{1} << type.bit_width) - 1);
+				bool proved = false;
+				auto scan_pred = [&](const auto& self, const Expr* pred) -> void
+				{
+					if (!pred || proved)
+						return;
+					if (pred->kind == Expr::Kind::Binary && pred->text == "&&" && pred->first
+					    && pred->second)
+					{
+						self(self, pred->first.get());
+						self(self, pred->second.get());
+						return;
+					}
+					if (pred->kind == Expr::Kind::Binary && pred->text == "==" && pred->first
+					    && pred->second)
+					{
+						auto check_mod_eq_zero = [&](const Expr& mod_expr, const Expr& zero_expr)
+						{
+							auto z = EvaluateConstPredicateInt128(zero_expr);
+							if (!z || *z != 0)
+								return;
+							if (mod_expr.kind != Expr::Kind::Binary || mod_expr.text != "%"
+							    || !mod_expr.first || !mod_expr.second)
+								return;
+							if (!IsSelfRefExpr(*mod_expr.first))
+								return;
+							auto k = EvaluateConstPredicateInt128(*mod_expr.second);
+							if (!k || *k <= 0 || static_cast<UInt128>(*k) > max_u)
+								return;
+							if ((static_cast<UInt128>(*k) % static_cast<UInt128>(divisor)) == 0)
+								proved = true;
+						};
+						check_mod_eq_zero(*pred->first, *pred->second);
+						check_mod_eq_zero(*pred->second, *pred->first);
+					}
+				};
+				std::unordered_set<std::string> visited;
+				std::string                     cur = type.refinement;
+				while (!cur.empty() && visited.insert(cur).second && !proved)
+				{
+					const auto it = m_semantics.type_aliases.find(cur);
+					if (it == m_semantics.type_aliases.end())
+						break;
+					if (it->second.declaration && it->second.declaration->predicate)
+						scan_pred(scan_pred, it->second.declaration->predicate.get());
+					cur = it->second.parent_refinement;
+				}
+				return proved;
+			}
+
+			bool IsExactDivisibleExpr(
+				const Expr&   lhs_expr,
+				const Type&   lhs_type,
+				std::uint64_t divisor
+			) const
+			{
+				if (divisor <= 1 || m_current_function_has_unsafe || m_wrapping_depth != 0
+				    || !lhs_type.IsConcreteInteger() || lhs_type.is_signed || lhs_type.is_secret)
+					return false;
+				// Gate strictly on direct provenance (index, field, or named binding);
+				// never look through casts, wrapping arithmetic, or ternaries.
+				if (lhs_expr.kind != Expr::Kind::Index && lhs_expr.kind != Expr::Kind::Member
+				    && lhs_expr.kind != Expr::Kind::Name)
+					return false;
+				if (InvolvesRawPointerDereference(&lhs_expr))
+					return false;
+				if (lhs_expr.kind == Expr::Kind::Member)
+				{
+					const ExpressionInfo* bi = m_semantics.Get(lhs_expr.first.get());
+					if (!bi || bi->type.kind != Type::Kind::Struct)
+						return false;
+				}
+				if (lhs_expr.kind == Expr::Kind::Index)
+				{
+					const ExpressionInfo* bi = m_semantics.Get(lhs_expr.first.get());
+					if (!bi || bi->type.kind == Type::Kind::Pointer)
+						return false;
+				}
+				// For definitive internal `const` arrays, verify divisibility directly on
+				// the actual lowered LLVM initializer rather than trusting an alias alone.
+				if (lhs_expr.kind == Expr::Kind::Index && lhs_expr.first
+				    && lhs_expr.first->kind == Expr::Kind::Name
+				    && !LookupLocal(lhs_expr.first->text))
+				{
+					const auto cit = m_const_array_info.find(lhs_expr.first->text);
+					if (cit != m_const_array_info.end() && !cit->second.is_signed
+					    && cit->second.bit_width == lhs_type.bit_width
+					    && !cit->second.u64_values.empty())
+					{
+						for (std::uint64_t v: cit->second.u64_values)
+							if (v % divisor != 0)
+								return false;
+						return true;
+					}
+				}
+				if (RefinementProvesDivisibleBy(lhs_type, divisor))
+					return true;
+				return false;
 			}
 
 			LLVMValueRef EmitFloatingOperation(
@@ -9601,9 +10239,10 @@ namespace Rhenium
 			std::string                                        m_resolved_cpu;
 			std::string                                        m_resolved_features;
 			std::vector<Diagnostic>                            m_diagnostics;
-			std::unordered_map<std::string, LLVMValueRef>      m_globals;
-			std::unordered_map<std::string, LLVMValueRef>      m_global_initializers;
-			std::unordered_map<std::string, std::uint64_t>     m_global_int_values;
+			std::unordered_map<std::string, LLVMValueRef>        m_globals;
+			std::unordered_map<std::string, LLVMValueRef>        m_global_initializers;
+			std::unordered_map<std::string, std::uint64_t>       m_global_int_values;
+			std::unordered_map<std::string, ConstArrayRangeInfo> m_const_array_info;
 			std::unordered_map<std::string, LLVMTypeRef>       m_struct_types;
 			std::unordered_map<std::string, LLVMTypeRef>       m_union_types;
 			std::unordered_map<std::string, LLVMValueRef>      m_functions;
@@ -9616,7 +10255,8 @@ namespace Rhenium
 			std::vector<BranchTarget>                          m_continue_targets;
 			std::unordered_map<std::string, LLVMBasicBlockRef> m_label_blocks;
 			std::unordered_map<std::string, std::size_t>       m_label_offsets;
-			std::uint32_t                                      m_wrapping_depth   = 0;
+			std::uint32_t                                      m_wrapping_depth              = 0;
+			bool                                               m_current_function_has_unsafe = false;
 			const FunctionSymbol*                              m_current_symbol   = nullptr;
 			LLVMValueRef                                       m_current_function = nullptr;
 			LLVMValueRef                                       m_current_sret     = nullptr;

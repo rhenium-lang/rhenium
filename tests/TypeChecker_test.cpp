@@ -3094,4 +3094,102 @@ requires dst.len >= 4
 			EXPECT_TRUE(HasErrors(bad_cond_alias.model.diagnostics));
 		}
 	}
+
+	TEST(RheniumTypeChecker, RejectsRefinementLaunderingAndExternMutableRefinedViews)
+	{
+		// Blocker A1: conditional joining refined and unrefined const slice strips refinement.
+		Checked bad_const_slice_ternary = TypeCheck(R"rhn(
+type A = u32 where self % 12 == 0 && self <= 4095;
+u32 f(bool b) {
+    A[1] x = {12};
+    u32[1] y = {5000};
+    const A[] z = b ? x[0..1] : y[0..1];
+    if (z.len > 0) { return z[0] / 12; }
+    return 0;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_const_slice_ternary.model.diagnostics));
+
+		// Blocker A2: conditional joining mutable refined and unrefined slices is rejected.
+		Checked bad_mut_slice_ternary = TypeCheck(R"rhn(
+type Small = u16 where 0..=9;
+void f(bool c, Small[] s, u16[] r)
+requires s.len > 0
+requires r.len > 0
+{
+    u16[] v = c ? r : s;
+    v[0] = 500;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_mut_slice_ternary.model.diagnostics));
+
+		// Blocker C: extern function cannot accept mutable refined slice.
+		Checked bad_extern_mut_ref = TypeCheck(R"rhn(
+type Small = u16 where 0..=9;
+extern void fill(Small[] a);
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_extern_mut_ref.model.diagnostics));
+
+		// Blocker B: refinement alias chains deeper than 32 hops remain enforced.
+		std::string deep = "type A0 = u32 where self <= 4095;\n";
+		for (int i = 1; i <= 35; ++i)
+			deep += "type A" + std::to_string(i) + " = A" + std::to_string(i - 1) + ";\n";
+		deep += "void g(const u32[] raw) { const A35[] bad = raw; }\n";
+		Checked deep_checked = TypeCheck(deep);
+		EXPECT_TRUE(HasErrors(deep_checked.model.diagnostics));
+
+		// Range-for cannot silently strengthen unrefined elements to a refined loop variable.
+		Checked bad_range_for = TypeCheck(R"rhn(
+type ByteOff = u32 where self % 12 == 0;
+u32 f(const u32[] raw) {
+    for (ByteOff x in raw) { return x / 12; }
+    return 0;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_range_for.model.diagnostics));
+
+		// Reading refined elements by value as unrefined scalar in range-for remains allowed.
+		Checked ok_range_for = TypeCheck(R"rhn(
+type ByteOff = u32 where self % 12 == 0;
+u32 f(const ByteOff[] xs) {
+    for (u32 x in xs) { return x; }
+    return 0;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_range_for.model.diagnostics));
+
+		// Explicit container type-alias conversions cannot launder or strip mutable refinements.
+		Checked bad_arr_alias_cast = TypeCheck(R"rhn(
+type ByteOff = u32 where self % 12 == 0;
+type List = ByteOff[1];
+u32 f() {
+    u32[1] raw = {50};
+    List xs = List(raw);
+    return xs[0] / 12;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_arr_alias_cast.model.diagnostics));
+
+		Checked bad_slice_alias_cast = TypeCheck(R"rhn(
+type ByteOff = u32 where self % 12 == 0;
+type List = const ByteOff[];
+u32 f(const u32[] raw) {
+    const ByteOff[] xs = List(raw);
+    if (xs.len > 0) { return xs[0] / 12; }
+    return 0;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_slice_alias_cast.model.diagnostics));
+
+		Checked bad_mut_slice_alias_cast = TypeCheck(R"rhn(
+type ByteOff = u32 where self % 12 == 0;
+type RawMut = u32[];
+u32 f(ByteOff[] xs) requires xs.len > 0 {
+    u32[] v = RawMut(xs);
+    if (v.len > 0) { v[0] = 50; }
+    return xs[0] / 12;
+}
+)rhn");
+		EXPECT_TRUE(HasErrors(bad_mut_slice_alias_cast.model.diagnostics));
+	}
 }  // namespace

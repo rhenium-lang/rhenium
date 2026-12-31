@@ -376,17 +376,22 @@ namespace Rhenium
 
 		struct OriginEdge
 		{
-			const void*   dst   = nullptr;
-			const void*   src   = nullptr;
-			std::uint32_t order = 0;
+			const void*   dst                   = nullptr;
+			const void*   src                   = nullptr;
+			std::uint32_t order                 = 0;
+			bool          is_store_into_storage = false;
+			bool          is_store_through      = false;
+			std::uint32_t defer_scope_depth     = 0;
 		};
 
 		struct FrameAccess
 		{
 			std::vector<const void*> direct_roots;
+			std::uint32_t            decl_order           = 0;
 			std::uint32_t            order                = 0;
 			std::uint32_t            defer_scope_depth    = 0;
 			SourceSpan               span;
+			bool                     is_defer             = false;
 			bool                     is_write             = false;
 			bool                     requires_out_or_view = false;
 			bool                     through_view         = false;
@@ -394,9 +399,11 @@ namespace Rhenium
 
 		struct DisjointCallRecord
 		{
-			const Expr*           call     = nullptr;
-			const FunctionSymbol* function = nullptr;
-			std::uint32_t         order    = 0;
+			const Expr*           call              = nullptr;
+			const FunctionSymbol* function          = nullptr;
+			std::uint32_t         order             = 0;
+			std::uint32_t         defer_scope_depth = 0;
+			bool                  is_defer          = false;
 		};
 
 		enum class LinearState : std::uint8_t
@@ -426,13 +433,26 @@ namespace Rhenium
 			std::unordered_map<const void*, LinearBinding> states;
 		};
 
-		Type                         ResolveType(const TypeSyntax& syntax);
-		Type                         ResolveTypeAlias(const std::string& key);
-		Type                         ResolveLocalType(const Stmt& statement);
+		struct ConstExtentValue
+		{
+			std::uint64_t value     = 0;
+			std::uint32_t bit_width = 0;  // 0 = untyped ideal integer
+			bool          is_signed = false;
+		};
+
+		Type                           ResolveType(const TypeSyntax& syntax);
+		Type                           ResolveTypeAlias(const std::string& key);
+		Type                           ResolveLocalType(const Stmt& statement);
+		std::optional<ConstExtentValue> EvaluateConstExtentTyped(
+			const Expr&                      expr,
+			std::unordered_set<const void*>& visiting,
+			bool                             allow_locals = true
+		);
 		std::optional<std::uint64_t> EvaluateConstExtent(
 			const Expr&                      expr,
 			std::unordered_set<const void*>& visiting
 		);
+		void           ComputeInferredGlobalReads();
 		void           DeclareTopLevel(
 			const Module&      module,
 			const std::string& import_alias  = {},
@@ -469,6 +489,7 @@ namespace Rhenium
 		bool           TypeHasRefinementPredicate(const Type& type) const;
 		bool           TypeIsMustUse(const Type& type) const;
 		bool           TypeContainsSlice(const Type& type) const;
+		bool           TypeContainsSliceThroughPointers(const Type& type) const;
 		bool           TypeContainsSliceOrPointer(const Type& type) const;
 		bool           TypeContainsMutableViewOrPointer(const Type& type) const;
 		bool           TypeContainsConsume(const Type& type) const;
@@ -513,7 +534,13 @@ namespace Rhenium
 			bool              is_return,
 			bool              through_view = false
 		);
-		void           RecordOriginFlow(const void* dst_root, const Expr* source_expr);
+		void           RecordOriginFlow(
+			const void* dst_root,
+			const Expr* source_expr,
+			const Expr* target_expr           = nullptr,
+			bool        through_view          = false,
+			bool        is_store_into_storage = false
+		);
 		void           RecordFrameAccess(
 			const Expr*       target_expr,
 			const SourceSpan& span,
@@ -622,6 +649,8 @@ namespace Rhenium
 		std::unordered_set<const void*>                        m_allowed_modifies;
 		std::unordered_set<const void*>                        m_allowed_reads;
 		std::unordered_map<const void*, std::unordered_set<const void*>> m_view_param_origins;
+		std::unordered_set<const void*>                        m_view_container_symbols;
+		std::unordered_set<const void*>                        m_address_taken_symbols;
 		std::unordered_set<std::string>                        m_active_target_features;
 		std::unordered_set<std::string>                        m_base_target_features;
 		bool                                                   m_enforce_modifies        = false;
@@ -631,6 +660,7 @@ namespace Rhenium
 		bool                                                   m_in_expression_stmt      = false;
 		bool                                                   m_linear_terminated       = false;
 		bool                                                   m_checking_assignment_lhs = false;
+		bool                                                   m_in_global_extent_eval   = false;
 	};
 
 	class Prover

@@ -31,6 +31,7 @@
 	X(LLVMBuildBr)                                                                                 \
 	X(LLVMBuildCall2)                                                                              \
 	X(LLVMBuildCondBr)                                                                             \
+	X(LLVMBuildExactUDiv)                                                                          \
 	X(LLVMBuildExtractElement)                                                                     \
 	X(LLVMBuildExtractValue)                                                                       \
 	X(LLVMBuildFAdd)                                                                               \
@@ -80,6 +81,8 @@
 	X(LLVMByteOrder)                                                                               \
 	X(LLVMConstArray2)                                                                             \
 	X(LLVMConstInt)                                                                                \
+	X(LLVMConstIntGetSExtValue)                                                                    \
+	X(LLVMConstIntGetZExtValue)                                                                    \
 	X(LLVMConstNamedStruct)                                                                        \
 	X(LLVMConstRealOfStringAndSize)                                                                \
 	X(LLVMConstStructInContext)                                                                    \
@@ -133,6 +136,8 @@
 	X(LLVMFloatTypeInContext)                                                                      \
 	X(LLVMFP128TypeInContext)                                                                      \
 	X(LLVMFunctionType)                                                                            \
+	X(LLVMGetAggregateElement)                                                                     \
+	X(LLVMGetArrayLength2)                                                                         \
 	X(LLVMGetBasicBlockTerminator)                                                                 \
 	X(LLVMGetDefaultTargetTriple)                                                                  \
 	X(LLVMGetEnumAttributeKindForName)                                                             \

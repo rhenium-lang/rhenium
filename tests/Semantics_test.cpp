@@ -1931,4 +1931,582 @@ bool ok_const_short_circuit(u32 fd) {
 		EXPECT_FALSE(HasErrors(const_short_circuit.parse_result.diagnostics));
 		EXPECT_FALSE(HasErrors(const_short_circuit.semantics.diagnostics));
 	}
+
+	TEST(RheniumSemantics, FrameAccessTracksMemoryBuiltinsOutArgsDeferAndLoops)
+	{
+		// Endian load/store builtins must honor `reads` and `modifies` clauses.
+		CheckedSource bad_store_le = Check(R"rhn(
+void bad(u8[] buf)
+requires buf.len >= 4
+modifies;
+{
+    store_le32(buf, 0, 1u32);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_store_le.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_store_le.semantics.diagnostics));
+
+		CheckedSource bad_load_le = Check(R"rhn(
+u32 bad(const u8[] buf)
+requires buf.len >= 4
+reads;
+{
+    return load_le32(buf, 0);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_load_le.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_load_le.semantics.diagnostics));
+
+		// Builtin `out` arguments (`addc_u32`, `mul_wide_u64`) must record write frame accesses.
+		CheckedSource bad_addc_out = Check(R"rhn(
+u32 bad(u32[] carry)
+requires carry.len >= 1
+modifies;
+{
+    return addc_u32(1u32, 2u32, 0u32, carry[0]);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_addc_out.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_addc_out.semantics.diagnostics));
+
+		CheckedSource bad_mul_wide_out = Check(R"rhn(
+u64 bad(u64[] hi)
+requires hi.len >= 1
+modifies;
+{
+    return mul_wide_u64(3u64, 4u64, hi[0]);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_mul_wide_out.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_mul_wide_out.semantics.diagnostics));
+
+		// SIMD memory & prefetch builtins must honor `reads` and `modifies`.
+		CheckedSource bad_vstore = Check(R"rhn(
+void bad(u8[] dst, const u8[] src)
+requires dst.len >= 16 && src.len >= 16
+modifies;
+{
+    u8x16 v = vload_bytes(src, 0);
+    vstore_bytes(dst, 0, v);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_vstore.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_vstore.semantics.diagnostics));
+
+		CheckedSource bad_vload = Check(R"rhn(
+u8x16 bad(const u8[] src)
+requires src.len >= 16
+reads;
+{
+    return vload_bytes(src, 0);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_vload.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_vload.semantics.diagnostics));
+
+		CheckedSource bad_mismatch = Check(R"rhn(
+u32 bad(const u8[] a, const u8[] b)
+requires a.len >= 16 && b.len >= 16
+reads;
+{
+    return simd_mismatch_u8x16(a, 0, b, 0);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_mismatch.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_mismatch.semantics.diagnostics));
+
+		CheckedSource bad_prefetch = Check(R"rhn(
+void bad(const u8[] a)
+requires a.len >= 16
+reads;
+{
+    prefetch_read(a, 0);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_prefetch.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_prefetch.semantics.diagnostics));
+
+		// `defer` bodies must enforce frame clauses, and sibling scopes must not clobber defer tracking.
+		CheckedSource bad_defer = Check(R"rhn(
+void bad(u8[] buf)
+requires buf.len >= 4
+modifies;
+{
+    defer { store_le32(buf, 0, 1u32); }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_defer.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_defer.semantics.diagnostics));
+
+		CheckedSource ok_sibling_defer = Check(R"rhn(
+void ok(u8[] buf)
+requires buf.len >= 4
+modifies buf;
+{
+    {
+        defer { store_le32(buf, 0, 1u32); }
+    }
+    {
+        u32 x = load_le32(buf, 0);
+        _ = x;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_sibling_defer.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok_sibling_defer.semantics.diagnostics));
+
+		// Loop condition accesses must be tracked by frame checking.
+		CheckedSource bad_while_cond = Check(R"rhn(
+void bad(const u8[] buf)
+requires buf.len >= 1
+reads;
+{
+    while (buf[0] != 0)
+    decreases 0
+    {
+        break;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_while_cond.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_while_cond.semantics.diagnostics));
+
+		// Transitive global reads through an unannotated callee must not bypass caller `reads;`.
+		CheckedSource bad_transitive_global = Check(R"rhn(
+const u32 g_secret = 42;
+u32 read_secret() {
+    return g_secret;
+}
+u32 caller()
+reads;
+{
+    return read_secret();
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_transitive_global.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_transitive_global.semantics.diagnostics));
+	}
+
+	TEST(RheniumSemantics, AliasedSliceOfSliceAndUnsafeStoresPropagateOrigins)
+	{
+		// n14: writing slice `p` into aliased `u8[][]` `x[0]` and mutating `y[0]` modifies `p`.
+		CheckedSource bad_n14 = Check(R"rhn(
+void bad(u8[][] arr, u8[] p)
+requires arr.len >= 1 && p.len >= 1
+modifies arr;
+{
+    u8[][] x = arr;
+    u8[][] y = arr;
+    x[0] = p;
+    u8[] z = y[0];
+    if (z.len >= 1) {
+        z[0] = 99;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_n14.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_n14.semantics.diagnostics));
+
+		// Loop backedge n14: writing `p` into `x[0]` in a loop aliases `y[0]` on next iteration.
+		CheckedSource bad_n14_loop = Check(R"rhn(
+void bad(u8[][] arr, u8[] p)
+requires arr.len >= 1 && p.len >= 1
+modifies arr;
+{
+    u8[][] x = arr;
+    u8[][] y = arr;
+    for (u32 i = 0; i < 2; i++)
+    invariant i <= 2
+    decreases 2 - i
+    {
+        u8[] z = y[0];
+        if (i == 1 && z.len >= 1) {
+            z[0] = 7;
+        }
+        x[0] = p;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_n14_loop.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_n14_loop.semantics.diagnostics));
+
+		// Unsafe pointer store of a slice must propagate origin to dereferenced target.
+		CheckedSource bad_ptr_store = Check(R"rhn(
+void bad(u8[]* pz, u8[] p)
+requires p.len >= 1
+modifies pz;
+{
+    unsafe {
+        *pz = p;
+        u8[] z = *pz;
+        if (z.len >= 1) {
+            z[0] = 1;
+        }
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_store.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_store.semantics.diagnostics));
+
+		// Unsafe raw_ptr store of slice must propagate origin.
+		CheckedSource bad_raw_ptr_store = Check(R"rhn(
+void bad(u8[][] arr, u8[] p)
+requires arr.len >= 1 && p.len >= 1
+modifies arr;
+{
+    unsafe {
+        u8[]* rp = raw_ptr(arr);
+        rp[0] = p;
+    }
+    u8[] z = arr[0];
+    if (z.len >= 1) {
+        z[0] = 2;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_raw_ptr_store.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_raw_ptr_store.semantics.diagnostics));
+
+		// Escaping stack-allocated array via raw pointer store or `out` dereference must be rejected.
+		CheckedSource bad_stack_leak = Check(R"rhn(
+void leak(u8[]* out_ptr) {
+    u8[4] local = { 1, 2, 3, 4 };
+    unsafe {
+        *out_ptr = local;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_stack_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_stack_leak.semantics.diagnostics));
+
+		CheckedSource bad_out_deref_leak = Check(R"rhn(
+void leak(out u8[] o) {
+    u8[64] l;
+    l[0] = 42;
+    u8[] z = l;
+    unsafe {
+        u8[]* p = &z;
+        o = *p;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_out_deref_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_out_deref_leak.semantics.diagnostics));
+
+		// Pointer to inline local array or struct-with-array must also block dangling view escapes.
+		CheckedSource bad_ptr_array_ret_leak = Check(R"rhn(
+u8[] leak(u8[] d) {
+    u8[64] l;
+    l[0] = 42;
+    unsafe {
+        u8[64]* p = &l;
+        return *p;
+    }
+    return d;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_array_ret_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_array_ret_leak.semantics.diagnostics));
+
+		CheckedSource bad_ptr_array_out_leak = Check(R"rhn(
+void leak(out u8[] o) {
+    u8[64] l;
+    l[0] = 42;
+    unsafe {
+        u8[64]* p = &l;
+        o = (*p)[0..64];
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_array_out_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_array_out_leak.semantics.diagnostics));
+
+		CheckedSource bad_ptr_struct_arr_out_leak = Check(R"rhn(
+struct ArrBox { u8[64] a; }
+void leak(out u8[] o) {
+    ArrBox s;
+    unsafe {
+        ArrBox* p = &s;
+        o = (*p).a;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_struct_arr_out_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_struct_arr_out_leak.semantics.diagnostics));
+
+		// Pointer indexing `p[0]`, `p[0][0..64]`, `u8[]* p = &z; return p[0]`, and mixed
+		// struct-with-slice-and-array must also block dangling view escapes.
+		CheckedSource bad_ptr_idx_ret_leak = Check(R"rhn(
+u8[] leak(u8[] d) {
+    u8[64] l;
+    unsafe {
+        u8[64]* p = &l;
+        return p[0];
+    }
+    return d;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_idx_ret_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_idx_ret_leak.semantics.diagnostics));
+
+		CheckedSource bad_ptr_idx_subslice_leak = Check(R"rhn(
+void leak(out u8[] o) {
+    u8[64] l;
+    unsafe {
+        u8[64]* p = &l;
+        o = p[0][0..64];
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_idx_subslice_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_idx_subslice_leak.semantics.diagnostics));
+
+		CheckedSource bad_ptr_idx_slice_leak = Check(R"rhn(
+u8[] leak(u8[] d) {
+    u8[64] l;
+    u8[] z = l;
+    unsafe {
+        u8[]* p = &z;
+        return p[0];
+    }
+    return d;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_ptr_idx_slice_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_ptr_idx_slice_leak.semantics.diagnostics));
+
+		CheckedSource bad_mixed_struct_ptr_leak = Check(R"rhn(
+struct Mixed { u8[] s; u8[64] a; }
+void leak(u8[] d, out u8[] o) {
+    Mixed* p = null;
+    {
+        Mixed m = Mixed{ .s = d };
+        unsafe { p = &m; }
+    }
+    unsafe { o = (*p).a; }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_mixed_struct_ptr_leak.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_mixed_struct_ptr_leak.semantics.diagnostics));
+
+		// Match arm binding shadowing a global const must not report a spurious global read.
+		CheckedSource ok_match_shadow_global = Check(R"rhn(
+const u8 G = 0;
+union U { u8 V; }
+u8 get(U u) {
+    match (u) {
+        .V(G) => { return G; }
+    }
+}
+u8 f(U u)
+reads;
+{
+    return get(u);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_match_shadow_global.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok_match_shadow_global.semantics.diagnostics));
+
+		// Double-deref / conditional-deref assignment target still reads intermediate pointers.
+		CheckedSource bad_double_deref_reads = Check(R"rhn(
+void bad(u8** p)
+reads;
+{
+    unsafe {
+        **p = 1;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_double_deref_reads.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_double_deref_reads.semantics.diagnostics));
+
+		CheckedSource bad_cond_deref_reads = Check(R"rhn(
+void bad(bool c, u8** p, u8** q)
+reads;
+{
+    unsafe {
+        *(c ? *p : *q) = 1;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_cond_deref_reads.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_cond_deref_reads.semantics.diagnostics));
+
+		CheckedSource bad_cond_deref_modifies = Check(R"rhn(
+void bad(bool c, u8* p, u8* q)
+modifies;
+{
+    unsafe {
+        *(c ? p : q) = 1;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_cond_deref_modifies.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_cond_deref_modifies.semantics.diagnostics));
+	}
+
+	TEST(RheniumSemantics, ConstantFoldingAndExtentsAvoidShiftUBAndTruncation)
+	{
+		// `1u128 << 64` and `>> 64` must fold/check cleanly without C++ uint64_t shift UB.
+		CheckedSource ok_u128_shift = Check(R"rhn(
+u128 shift_roundtrip() {
+    const u128 hi = u128(1) << 64;
+    const u128 lo = hi >> 64;
+    return lo;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_u128_shift.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok_u128_shift.semantics.diagnostics));
+
+		// Narrowing cast `u32(u8(u32(256))) >> 8` must NOT fold to 1; outside wrapping it overflows.
+		CheckedSource bad_narrow_outside_wrapping = Check(R"rhn(
+u32 bad() {
+    return u32(u8(u32(256))) >> 8;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_narrow_outside_wrapping.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_narrow_outside_wrapping.semantics.diagnostics));
+
+		// Inside wrapping, `u32(u8(u32(256))) >> 8` folds to 0 (rejecting empty bit slice `0..0`),
+		// while `u32(u8(u32(257))) + 1` wraps to 2 (accepting valid bit slice `0..2`).
+		CheckedSource bad_narrow_empty_bits = Check(R"rhn(
+u32 bad_bits(u8 x) {
+    wrapping {
+        return u32(x.bits[0..(u32(u8(u32(256))) >> 8)]);
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_narrow_empty_bits.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_narrow_empty_bits.semantics.diagnostics));
+
+		CheckedSource ok_narrow_in_wrapping = Check(R"rhn(
+u32 ok_bits(u8 x) {
+    wrapping {
+        return u32(x.bits[0..(u32(u8(u32(257))) + 1)]);
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_narrow_in_wrapping.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok_narrow_in_wrapping.semantics.diagnostics));
+
+		// Array extents must respect operand bit widths and reject out-of-range shifts / overflows.
+		CheckedSource bad_extent_shl = Check(R"rhn(
+void bad() {
+    u8[1u8 << 8] a;
+    _ = a;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_extent_shl.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_extent_shl.semantics.diagnostics));
+
+		CheckedSource bad_extent_shr = Check(R"rhn(
+void bad() {
+    u8[1u8 >> 8] a;
+    _ = a;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_extent_shr.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_extent_shr.semantics.diagnostics));
+
+		CheckedSource bad_extent_add_overflow = Check(R"rhn(
+void bad() {
+    u8[255u8 + 2] a;
+    _ = a;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_extent_add_overflow.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_extent_add_overflow.semantics.diagnostics));
+
+		CheckedSource bad_extent_const_add_overflow = Check(R"rhn(
+const u8 A = 200;
+const u8 B = 100;
+void bad() {
+    u8[usize(A + B)] a;
+    _ = a;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_extent_const_add_overflow.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_extent_const_add_overflow.semantics.diagnostics));
+
+		// Wrapping const extent must NOT fold `255u8 + 2` to 257 (so `a[200]` must be rejected).
+		CheckedSource bad_wrapping_extent_oob = Check(R"rhn(
+void bad() {
+    wrapping {
+        const u8 n = 255u8 + 2;
+        u8[n] a;
+        a[200] = 0;
+    }
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_wrapping_extent_oob.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_wrapping_extent_oob.semantics.diagnostics));
+
+		// Global const extent (including through `sizeof(u8[A])`) must not be captured by a shadowing local const.
+		CheckedSource ok_global_extent_not_shadowed = Check(R"rhn(
+const usize A = 2;
+const usize B = A;
+const usize C = sizeof(u8[A]);
+void ok() {
+    const usize A = 3;
+    u8[B] x;
+    u8[C] y;
+    assert x.len == 2;
+    assert x.len == B;
+    assert y.len == 2;
+    assert y.len == C;
+    _ = A;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_global_extent_not_shadowed.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok_global_extent_not_shadowed.semantics.diagnostics));
+
+		// Untyped shift count >= 64 in array extent must be rejected.
+		CheckedSource bad_untyped_extent_shift = Check(R"rhn(
+struct S {
+    u8[(1 >> 64) + 1] buf;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_untyped_extent_shift.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_untyped_extent_shift.semantics.diagnostics));
+
+		// Fixed array or struct total byte size overflowing address space (`isize`) must be rejected.
+		CheckedSource bad_fixed_array_overflow = Check(R"rhn(
+void bad() {
+    u64[2305843009213693952] c;
+    _ = c;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_fixed_array_overflow.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_fixed_array_overflow.semantics.diagnostics));
+
+		CheckedSource bad_struct_size_overflow = Check(R"rhn(
+struct Huge {
+    u8[4611686018427387904] a;
+    u8[4611686018427387904] b;
+}
+void bad() {
+    Huge s;
+    _ = s;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_struct_size_overflow.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_struct_size_overflow.semantics.diagnostics));
+
+		// `i65.max` must be 2^64 - 1 (18446744073709551615), not INT64_MAX.
+		CheckedSource ok_i65_max = Check(R"rhn(
+void ok() {
+    assert i65.max == 18446744073709551615i65;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok_i65_max.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok_i65_max.semantics.diagnostics));
+
+		CheckedSource bad_i65_max = Check(R"rhn(
+void bad() {
+    assert i65.max == 9223372036854775807i65;
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(bad_i65_max.parse_result.diagnostics));
+		EXPECT_TRUE(HasErrors(bad_i65_max.semantics.diagnostics));
+	}
 }  // namespace

@@ -101,7 +101,7 @@ make run RHEN=/path/to/rheniumc VERIFY=/path/to/rhenium-verify-cert LLVM_LIB=/us
 
 ## Environment (reference measurements below)
 
-- **CPU:** Intel Xeon Silver 4110 @ 2.10 GHz (Skylake-SP, 32 KiB L1D / 1 MiB L2 per core, 11 MiB L3 per socket), pinned to CPU 2 (`taskset -c 2`), `performance` governor, turbo enabled.
+- **CPU:** Intel Xeon Silver 4110 @ 2.10 GHz (Skylake-SP, 32 KiB L1D / 1 MiB L2 per core, 11 MiB L3 per socket), pinned to logical CPU 11 (`taskset -c 11`), `performance` governor, turbo enabled.
 - **OS / Kernel:** Linux 6.18.1-1.el9.elrepo.x86_64 (`x86_64-redhat-linux-gnu`).
 - **Compilers:** `rheniumc 0.1.0` + `clang 21.1.3` (shared `/usr/lib64/libLLVM.so.21.1`, SHA-256 `46288054487b4a62...`), `gcc 11.5.0`.
 
@@ -129,35 +129,35 @@ for both compilers. All six kernels emit 0 traps, 0 aborts, and 0 external calls
 
 | Kernel | Dataset | Clang -O2 | Rhenium -O2 | Rhenium / Clang [95% CI] | Clang A/A [95% CI] |
 | --- | --- | ---: | ---: | :---: | :---: |
-| `crc32_scalar` | 1 MiB random | 0.32 GiB/s | 0.32 GiB/s | `0.992x` `[0.978, 1.002]` (`-0.8%`) | `1.002x` `[0.998, 1.016]` |
-| `adler32_scalar` | 1 MiB random | 1.73 GiB/s | 1.73 GiB/s | `0.993x` `[0.984, 1.002]` (`-0.7%`) | `1.000x` `[0.987, 1.010]` |
-| `png_paeth_unfilter` | 1024x256 grad | 0.46 GiB/s | 0.46 GiB/s | `0.997x` `[0.994, 1.003]` (`-0.3%`) | `0.998x` `[0.992, 1.010]` |
-| `png_paeth_unfilter` | 1024x256 rand | 0.45 GiB/s | 0.45 GiB/s | `1.002x` `[0.995, 1.005]` (`+0.2%`) | `1.002x` `[0.992, 1.019]` |
-| `base64_decode` | 1 MiB encoded | 1.49 GiB/s | 1.66 GiB/s | `0.898x` `[0.884, 0.906]` (`-10.2%`) | `0.997x` `[0.987, 1.016]` |
-| `utf8_validate` | 1 MiB ASCII | 2.61 GiB/s | 2.66 GiB/s | `0.983x` `[0.971, 1.002]` (`-1.7%`) | `1.006x` `[0.993, 1.014]` |
-| `utf8_validate` | 1 MiB mixed | 0.44 GiB/s | 0.44 GiB/s | `0.996x` `[0.990, 0.998]` (`-0.4%`) | `0.998x` `[0.993, 1.005]` |
-| `binary_search` | 2K keys (L1) | 100.62 ns | 100.52 ns | `0.997x` `[0.991, 1.005]` (`-0.3%`) | `1.006x` `[0.998, 1.008]` |
-| `binary_search` | 50K keys (L2) | 160.47 ns | 160.26 ns | `1.000x` `[0.997, 1.004]` (`-0.0%`) | `1.002x` `[0.993, 1.042]` |
-| `binary_search` | 8M keys (>LLC) | 428.74 ns | 427.40 ns | `0.997x` `[0.979, 1.020]` (`-0.3%`) | `0.997x` `[0.986, 1.007]` |
+| `crc32_scalar` | 1 MiB random | 0.33 GiB/s | 0.34 GiB/s | `1.000x` `[0.980, 1.011]` (`-0.0%`) | `1.003x` `[0.987, 1.011]` |
+| `adler32_scalar` | 1 MiB random | 1.83 GiB/s | 1.84 GiB/s | `1.000x` `[0.993, 1.014]` (`+0.0%`) | `1.000x` `[0.991, 1.017]` |
+| `png_paeth_unfilter` | 1024x256 grad | 0.47 GiB/s | 0.47 GiB/s | `1.003x` `[0.996, 1.010]` (`+0.3%`) | `1.006x` `[1.000, 1.010]` |
+| `png_paeth_unfilter` | 1024x256 rand | 0.47 GiB/s | 0.47 GiB/s | `1.001x` `[0.991, 1.007]` (`+0.1%`) | `1.002x` `[0.989, 1.014]` |
+| `base64_decode` | 1 MiB encoded | 1.47 GiB/s | 1.64 GiB/s | `0.892x` `[0.887, 0.894]` (`-10.8%`) | `0.989x` `[0.983, 0.994]` |
+| `utf8_validate` | 1 MiB ASCII | 2.70 GiB/s | 2.68 GiB/s | `1.002x` `[0.998, 1.005]` (`+0.2%`) | `0.997x` `[0.985, 1.014]` |
+| `utf8_validate` | 1 MiB mixed | 0.73 GiB/s | 0.73 GiB/s | `0.986x` `[0.984, 0.999]` (`-1.4%`) | `1.005x` `[0.984, 1.012]` |
+| `binary_search` | 2K keys (L1) | 67.55 ns | 67.64 ns | `1.003x` `[0.992, 1.014]` (`+0.3%`) | `1.005x` `[0.988, 1.011]` |
+| `binary_search` | 50K keys (L2) | 106.66 ns | 106.25 ns | `0.998x` `[0.982, 1.020]` (`-0.2%`) | `1.004x` `[0.996, 1.011]` |
+| `binary_search` | 8M keys (>LLC) | 343.01 ns | 343.03 ns | `0.999x` `[0.994, 1.002]` (`-0.1%`) | `1.002x` `[0.999, 1.005]` |
 
 ### Skylake-SP (`CPU=skylake-avx512`, `-march=skylake-avx512` / `--mcpu=skylake-avx512`)
 
 | Kernel | Dataset | Clang -O2 | Rhenium -O2 | Rhenium / Clang [95% CI] | Clang A/A [95% CI] |
 | --- | --- | ---: | ---: | :---: | :---: |
-| `crc32_scalar` | 1 MiB random | 0.34 GiB/s | 0.34 GiB/s | `1.005x` `[1.002, 1.011]` (`+0.5%`) | `1.002x` `[0.994, 1.011]` |
-| `adler32_scalar` | 1 MiB random | 1.87 GiB/s | 1.86 GiB/s | `1.012x` `[1.008, 1.013]` (`+1.2%`) | `1.003x` `[1.000, 1.008]` |
-| `png_paeth_unfilter` | 1024x256 grad | 0.58 GiB/s | 0.59 GiB/s | `0.992x` `[0.985, 0.998]` (`-0.8%`) | `1.010x` `[0.991, 1.020]` |
-| `png_paeth_unfilter` | 1024x256 rand | 0.59 GiB/s | 0.59 GiB/s | `1.001x` `[0.999, 1.005]` (`+0.1%`) | `0.998x` `[0.993, 1.006]` |
-| `base64_decode` | 1 MiB encoded | 1.49 GiB/s | 1.66 GiB/s | `0.899x` `[0.894, 0.921]` (`-10.1%`) | `1.002x` `[0.992, 1.012]` |
-| `utf8_validate` | 1 MiB ASCII | 2.73 GiB/s | 2.72 GiB/s | `1.005x` `[0.998, 1.011]` (`+0.5%`) | `1.003x` `[0.994, 1.010]` |
-| `utf8_validate` | 1 MiB mixed | 0.74 GiB/s | 0.75 GiB/s | `0.982x` `[0.982, 0.984]` (`-1.8%`) | `0.998x` `[0.994, 1.007]` |
-| `binary_search` | 2K keys (L1) | 66.48 ns | 66.41 ns | `1.001x` `[0.998, 1.002]` (`+0.1%`) | `1.000x` `[0.991, 1.004]` |
-| `binary_search` | 50K keys (L2) | 104.58 ns | 103.85 ns | `0.993x` `[0.988, 1.002]` (`-0.7%`) | `1.009x` `[1.002, 1.013]` |
-| `binary_search` | 8M keys (>LLC) | 342.08 ns | 342.31 ns | `1.000x` `[0.997, 1.002]` (`-0.0%`) | `1.000x` `[0.997, 1.004]` |
+| `crc32_scalar` | 1 MiB random | 0.34 GiB/s | 0.34 GiB/s | `0.996x` `[0.994, 0.998]` (`-0.4%`) | `0.993x` `[0.986, 1.000]` |
+| `adler32_scalar` | 1 MiB random | 1.87 GiB/s | 1.86 GiB/s | `1.008x` `[1.003, 1.011]` (`+0.8%`) | `0.998x` `[0.989, 1.004]` |
+| `png_paeth_unfilter` | 1024x256 grad | 0.61 GiB/s | 0.60 GiB/s | `1.000x` `[0.997, 1.005]` (`+0.0%`) | `1.002x` `[0.991, 1.010]` |
+| `png_paeth_unfilter` | 1024x256 rand | 0.60 GiB/s | 0.61 GiB/s | `0.995x` `[0.988, 1.006]` (`-0.5%`) | `1.001x` `[0.995, 1.006]` |
+| `base64_decode` | 1 MiB encoded | 1.50 GiB/s | 1.67 GiB/s | `0.897x` `[0.887, 0.905]` (`-10.3%`) | `0.998x` `[0.983, 1.004]` |
+| `utf8_validate` | 1 MiB ASCII | 2.73 GiB/s | 2.72 GiB/s | `1.001x` `[0.999, 1.008]` (`+0.1%`) | `1.001x` `[0.995, 1.005]` |
+| `utf8_validate` | 1 MiB mixed | 0.74 GiB/s | 0.75 GiB/s | `0.993x` `[0.981, 0.996]` (`-0.7%`) | `1.005x` `[1.001, 1.010]` |
+| `binary_search` | 2K keys (L1) | 66.66 ns | 66.84 ns | `1.001x` `[0.994, 1.008]` (`+0.1%`) | `0.997x` `[0.989, 1.004]` |
+| `binary_search` | 50K keys (L2) | 104.65 ns | 104.22 ns | `0.997x` `[0.994, 1.007]` (`-0.3%`) | `0.999x` `[0.994, 1.006]` |
+| `binary_search` | 8M keys (>LLC) | 340.96 ns | 342.64 ns | `1.005x` `[1.002, 1.010]` (`+0.5%`) | `0.999x` `[0.994, 1.000]` |
 
-All 20 Clang A/A 95% confidence intervals span `1.000x`; sub-2% differences
-between implementations should be treated as within measurement/layout noise
-unless reproduced across multiple independent runs.
+All 20 Clang A/A controls measured within `0.989x–1.006x` (~1.1% noise floor);
+sub-2% differences between implementations should be treated as within
+measurement/layout noise unless reproduced across multiple independent runs.
 
 ## Disassembly Analysis of Measured Results
 
@@ -173,13 +173,13 @@ Zero compiler-inserted bounds checks appear in any of the six Rhenium kernels:
      outer-loop bytes (`236 B` vs. `252 B` on `x86-64`; `284 B` vs. `300 B` on
      `skylake-avx512`).
    - `png_paeth_unfilter` auto-vectorizes the 4-byte pixel recurrence with XMM
-     under both Rhenium and Clang, matching Clang within 0.8% (and running
-     ~3.0–5.4x faster than GCC 11.5 `-O2`, which does not vectorize this loop).
+     under both Rhenium and Clang, matching Clang within 0.5% (and running
+     ~3.1–5.5x faster than GCC 11.5 `-O2`, which does not vectorize this loop).
    - `utf8_validate` unsinks constant-step loop induction updates after
      `default<O2>`, producing a 16-byte-aligned 5-instruction `incq` ASCII fast
      path (`349 B / 101 ins` vs. Clang's `371 B / 105 ins`) and matching or
-     slightly beating Clang on both ASCII and mixed workloads (`0.982x`–`1.005x`).
-2. **Rhenium faster on `base64_decode` (`-10.1%` to `-10.2%`, formulation-sensitive):**
+     slightly beating Clang on both ASCII and mixed workloads (`0.986x`–`1.002x`).
+2. **Rhenium faster on `base64_decode` (`-10.3%` to `-10.8%`, formulation-sensitive):**
    - Because Rhenium proves `sp + 4` cannot overflow (`add nuw`), LLVM folds the
      loop condition `sp + 4 <= limit` into a 3-instruction latch with a
      macro-fusion-eligible `cmpq`/`jb` pair (`addq $4, %r8; cmpq %rsi, %r8; jb`).

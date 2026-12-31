@@ -13312,6 +13312,34 @@ namespace Rhenium
 				if (!rid.IsValid())
 					return;
 				st.mem_written_in_block = true;
+				auto is_unknown_alias_reg = [&](std::uint32_t r) -> bool
+				{
+					for (RegionId ur: m_fn.unknown_alias_regions)
+						if (ur.IsValid() && ur.value == r)
+							return true;
+					return false;
+				};
+				auto param_disjoint = [&](std::uint32_t r) -> bool
+				{
+					if (r >= m_fn.regions.size())
+						return false;
+					const VerificationRegion& reg = m_fn.regions[r];
+					if (reg.kind != VerificationRegionKind::Parameter)
+						return true;
+					if (!reg.root.IsValid() || reg.root.value >= m_fn.symbols.size())
+						return false;
+					const VerificationSymbol& sym = m_fn.symbols[reg.root.value];
+					return sym.noalias || sym.out;
+				};
+				// If `unknown_alias_regions` is non-empty and we write to any non-global
+				// region, the unknown-origin region may alias it (and any other non-global
+				// region), matching `MayAliasRegions`.
+				if (!m_fn.unknown_alias_regions.empty() && rid.value < m_fn.regions.size()
+				    && m_fn.regions[rid.value].kind != VerificationRegionKind::Global)
+				{
+					InvalidateUnknownWrite(st, ver_tag);
+					return;
+				}
 				std::unordered_set<std::uint32_t> affected;
 				std::vector<std::uint32_t>        work;
 				affected.insert(rid.value);
@@ -13321,12 +13349,20 @@ namespace Rhenium
 				{
 					const std::uint32_t cur = work.back();
 					work.pop_back();
-					if (cur < m_fn.regions.size()
-					    && m_fn.regions[cur].kind == VerificationRegionKind::Unknown)
+					if ((cur < m_fn.regions.size()
+					     && m_fn.regions[cur].kind == VerificationRegionKind::Unknown)
+					    || is_unknown_alias_reg(cur))
 						touches_unknown = true;
-					for (RegionId ur: m_fn.unknown_alias_regions)
-						if (ur.IsValid() && ur.value == cur)
-							touches_unknown = true;
+					if (cur < m_fn.regions.size()
+					    && m_fn.regions[cur].kind == VerificationRegionKind::Parameter
+					    && !param_disjoint(cur))
+					{
+						for (std::uint32_t ri = 0; ri < m_fn.regions.size(); ++ri)
+							if (ri != cur
+							    && m_fn.regions[ri].kind == VerificationRegionKind::Parameter
+							    && !param_disjoint(ri) && affected.insert(ri).second)
+								work.push_back(ri);
+					}
 					for (const auto& [a, b]: m_fn.region_alias_edges)
 					{
 						if (a.value == cur && affected.insert(b.value).second)
@@ -15149,6 +15185,11 @@ namespace Rhenium
 									           == st.elem_writes.end())
 										st.elem_writes.push_back(std::move(pew));
 							}
+						}
+						else
+						{
+							InvalidateUnknownWrite(
+								st, (static_cast<std::uint64_t>(inst_idx) << 16) | 1ULL);
 						}
 						break;
 					case VerificationOperation::Length:
@@ -19911,7 +19952,12 @@ namespace Rhenium
 										continue;
 									disqualify_place_family(ef.place);
 								}
-								else if (ef.kind == VerificationEffectKind::UnknownWrite)
+								else if (ef.kind == VerificationEffectKind::UnknownWrite
+								         || (ef.kind == VerificationEffectKind::WriteRegion
+								             && ef.region.IsValid()
+								             && ef.region.value < m_fn.regions.size()
+								             && m_fn.regions[ef.region.value].kind
+								                    == VerificationRegionKind::Unknown))
 									all_disqualified = true;
 							}
 						};

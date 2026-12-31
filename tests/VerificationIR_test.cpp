@@ -675,4 +675,169 @@ u8 choose(u8 left, u8 right, bool first) {
 			DumpVerificationIR(second.verification.module)
 		);
 	}
+
+	TEST(RheniumVerificationIR, SnapshotsDecreasesBeforeSideEffectingLoopCondition)
+	{
+		LoweredSource lowered_while = Lower(R"rhn(
+bool bump(out u64 x) {
+    x = 10;
+    return true;
+}
+void loop_while() {
+    u64 x = 10;
+    while (bump(x))
+    decreases x
+    {
+        if (x > 0) { x -= 1; }
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered_while.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(lowered_while.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered_while.verification.module).empty());
+		const VerificationFunction& while_fn = Function(lowered_while.verification.module, "loop_while");
+		// Find first TerminationCheck (entry snapshot) and first Call in the loop header block.
+		bool seen_entry_before_call = false;
+		for (const VerificationBlock& block: while_fn.blocks)
+		{
+			if (lowered_while.verification.module.String(block.name).find("while.header") == std::string_view::npos)
+				continue;
+			int first_term_idx = -1;
+			int first_call_idx = -1;
+			int idx            = 0;
+			for (InstructionId id = block.first_instruction; id.IsValid();
+			     id = while_fn.instructions[id.value].next, ++idx)
+			{
+				const VerificationInstruction& ins = while_fn.instructions[id.value];
+				if (ins.operation == VerificationOperation::TerminationCheck && first_term_idx < 0)
+					first_term_idx = idx;
+				if (ins.operation == VerificationOperation::Call && first_call_idx < 0)
+					first_call_idx = idx;
+			}
+			if (first_term_idx >= 0 && first_call_idx >= 0 && first_term_idx < first_call_idx)
+				seen_entry_before_call = true;
+		}
+		EXPECT_TRUE(seen_entry_before_call) << DumpVerificationIR(lowered_while.verification.module);
+
+		LoweredSource lowered_for = Lower(R"rhn(
+bool bump(out u64 x) {
+    x = 10;
+    return true;
+}
+void loop_for() {
+    for (u64 x = 10; bump(x); )
+    decreases x
+    {
+        if (x > 0) { x -= 1; }
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered_for.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(lowered_for.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered_for.verification.module).empty());
+		const VerificationFunction& for_fn = Function(lowered_for.verification.module, "loop_for");
+		bool for_entry_before_call = false;
+		for (const VerificationBlock& block: for_fn.blocks)
+		{
+			if (lowered_for.verification.module.String(block.name).find("for.header") == std::string_view::npos)
+				continue;
+			int first_term_idx = -1;
+			int first_call_idx = -1;
+			int idx            = 0;
+			for (InstructionId id = block.first_instruction; id.IsValid();
+			     id = for_fn.instructions[id.value].next, ++idx)
+			{
+				const VerificationInstruction& ins = for_fn.instructions[id.value];
+				if (ins.operation == VerificationOperation::TerminationCheck && first_term_idx < 0)
+					first_term_idx = idx;
+				if (ins.operation == VerificationOperation::Call && first_call_idx < 0)
+					first_call_idx = idx;
+			}
+			if (first_term_idx >= 0 && first_call_idx >= 0 && first_term_idx < first_call_idx)
+				for_entry_before_call = true;
+		}
+		EXPECT_TRUE(for_entry_before_call) << DumpVerificationIR(lowered_for.verification.module);
+	}
+
+	TEST(RheniumVerificationIR, PreservesDeferWrappingModeFromDeclarationSite)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+u8 outside_defer(u8 x) {
+    u8 y = x;
+    defer { y = y + 1; }
+    wrapping {
+        return y;
+    }
+}
+
+u8 inside_defer(u8 x) {
+    u8 y = x;
+    wrapping {
+        defer { y = y + 1; }
+    }
+    return y;
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+
+		const VerificationFunction& outside_fn = Function(lowered.verification.module, "outside_defer");
+		bool found_outside_checked_add = false;
+		for (const VerificationInstruction& ins: outside_fn.instructions)
+		{
+			if (ins.operation == VerificationOperation::CheckedAdd)
+			{
+				found_outside_checked_add = true;
+				EXPECT_FALSE(ins.in_wrapping);
+			}
+			EXPECT_NE(ins.operation, VerificationOperation::WrappingAdd);
+		}
+		EXPECT_TRUE(found_outside_checked_add);
+
+		const VerificationFunction& inside_fn = Function(lowered.verification.module, "inside_defer");
+		bool found_inside_wrapping_add = false;
+		for (const VerificationInstruction& ins: inside_fn.instructions)
+		{
+			if (ins.operation == VerificationOperation::WrappingAdd)
+			{
+				found_inside_wrapping_add = true;
+				EXPECT_TRUE(ins.in_wrapping);
+			}
+			EXPECT_NE(ins.operation, VerificationOperation::CheckedAdd);
+		}
+		EXPECT_TRUE(found_inside_wrapping_add);
+	}
+
+	TEST(RheniumVerificationIR, MarksNestedSliceBindingsInUnknownAliasRegions)
+	{
+		LoweredSource lowered = Lower(R"rhn(
+union U { u8[] s; void none; }
+void inspect(u8[][] arr, U u, U[] u_arr)
+requires arr.len >= 1 && u_arr.len >= 1
+{
+    u8[] z = arr[0];
+    _ = z;
+    for (u8[] elem in arr) {
+        _ = elem;
+    }
+    match (u) {
+        U.s(v) => { _ = v; }
+        U.none => {}
+    }
+    match (u_arr[0]) {
+        U.s(w) => { _ = w; }
+        U.none => {}
+    }
+}
+)rhn");
+		ASSERT_FALSE(HasErrors(lowered.parsed.diagnostics));
+		ASSERT_FALSE(HasErrors(lowered.semantics.diagnostics));
+		ASSERT_TRUE(VerifyVerificationIR(lowered.verification.module).empty());
+		const VerificationFunction& fn = Function(lowered.verification.module, "inspect");
+		// z (`arr[0]`), elem (`for`), and w (`match (u_arr[0])`) go into unknown_alias_regions;
+		// v (`match (u)` on a parameter union) gets a region_alias_edge to u's payload region.
+		EXPECT_GE(fn.unknown_alias_regions.size(), 3u);
+		EXPECT_FALSE(fn.region_alias_edges.empty());
+	}
 }  // namespace

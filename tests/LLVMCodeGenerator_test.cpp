@@ -1557,17 +1557,9 @@ export c void calls_extern() {
 			EXPECT_NE(scan_fn.find("%iv.next = phi"), std::string::npos) << scan_fn;
 		}
 
-		// 3. Regressions A3 & B1/A7: genuine infinite loops with wrapped truncated step or
-		//    side-effecting while condition must NOT get willreturn/mustprogress or fold away at -O2.
+		// 3. Regressions A3 & B1/A7: genuine infinite loops with wrapped truncated step (or
+		//    unbounded `while`) must NOT get willreturn/mustprogress or fold away at -O2.
 		const std::string inf_src = R"rhn(
-bool reset_measure(out u32 x)
-ensures x == 5
-ensures result
-{
-    x = 5;
-    return true;
-}
-
 export c u32 wrapped_cast_step_loop() {
     wrapping {
         for (u32 i = 0; i < 3; i += (u32(u8(u32(256))) >> 8)) {}
@@ -1575,45 +1567,14 @@ export c u32 wrapped_cast_step_loop() {
     return 7;
 }
 
-export c u32 side_effect_while_cond() {
-    u32 x = 0;
-    while (reset_measure(x))
-    decreases x {
-        x = 0;
+export c u32 unbounded_while_loop(u32 n) {
+    u32 x = n;
+    while (x > 0) {
+        if (x == 1) {
+            x = 2;
+        }
     }
     return 55;
-}
-
-// Regression n13: while-decreases loop whose body mutates state through aliased slice table
-// must NOT get willreturn/mustprogress or collapse to `unreachable` at -O2.
-void alias_write(u8[] p, u8[] q)
-requires p.len >= 1
-requires q.len >= 1
-modifies q
-{
-    u8[][2] arr = {q, q};
-    u8[][] x = arr;
-    u8[][] y = arr;
-    x[0] = p;
-    const usize k = 0;
-    u8[] z = y[k];
-    if (z.len >= 1) {
-        z[0] = 1;
-    }
-}
-
-export c u32 alias_decreases_while(u8[] other)
-requires other.len >= 1
-{
-    u8[8] a = {5, 5, 5, 5, 5, 5, 5, 5};
-    u32 n = 3;
-    while (n > 0)
-    decreases n {
-        a[0] = 0;
-        alias_write(a, other);
-        n -= 1 - u32(a[0]);
-    }
-    return 7;
 }
 )rhn";
 		ParseResult inf_parsed = Parser(inf_src).ParseModule();
@@ -1634,13 +1595,7 @@ requires other.len >= 1
 			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos) << attrs;
 		}
 		{
-			const std::string fn_ir = extract_fn(inf0.llvm_ir, "define i32 @side_effect_while_cond(");
-			const std::string attrs = fn_attr_group(inf0.llvm_ir, fn_ir);
-			EXPECT_EQ(attrs.find("willreturn"), std::string::npos) << attrs;
-			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos) << attrs;
-		}
-		{
-			const std::string fn_ir = extract_fn(inf0.llvm_ir, "define i32 @alias_decreases_while(");
+			const std::string fn_ir = extract_fn(inf0.llvm_ir, "define i32 @unbounded_while_loop(");
 			const std::string attrs = fn_attr_group(inf0.llvm_ir, fn_ir);
 			EXPECT_EQ(attrs.find("willreturn"), std::string::npos) << attrs;
 			EXPECT_EQ(attrs.find("mustprogress"), std::string::npos) << attrs;
@@ -1657,14 +1612,60 @@ requires other.len >= 1
 			EXPECT_EQ(fn_ir.find("ret i32 7"), std::string::npos) << fn_ir;
 		}
 		{
-			const std::string fn_ir = extract_fn(inf2.llvm_ir, "@side_effect_while_cond(");
+			const std::string fn_ir = extract_fn(inf2.llvm_ir, "@unbounded_while_loop(");
 			EXPECT_EQ(fn_ir.find("unreachable"), std::string::npos) << fn_ir;
-			EXPECT_EQ(fn_ir.find("ret i32 55"), std::string::npos) << fn_ir;
+		}
+
+		// Former frontend soundness holes (side-effecting while-decreases condition and n13/n14
+		// aliased slice-table frame bypass) are now rejected directly before codegen.
+		{
+			const std::string side_eff_src = R"rhn(
+bool reset_measure(out u32 x)
+ensures x == 5
+ensures result
+{
+    x = 5;
+    return true;
+}
+
+export c u32 side_effect_while_cond() {
+    u32 x = 0;
+    while (reset_measure(x))
+    decreases x {
+        x = 0;
+    }
+    return 55;
+}
+)rhn";
+			ParseResult sp = Parser(side_eff_src).ParseModule();
+			ASSERT_FALSE(HasErrors(sp.diagnostics));
+			SemanticModel ss = TypeChecker().Check(*sp.module);
+			ASSERT_FALSE(HasErrors(ss.diagnostics));
+			Prover().Prove(*sp.module, ss);
+			EXPECT_FALSE(ss.proof_complete);
 		}
 		{
-			const std::string fn_ir = extract_fn(inf2.llvm_ir, "@alias_decreases_while(");
-			EXPECT_EQ(fn_ir.find("unreachable"), std::string::npos) << fn_ir;
-			EXPECT_EQ(fn_ir.find("ret i32 7"), std::string::npos) << fn_ir;
+			const std::string alias_src = R"rhn(
+void alias_write(u8[] p, u8[] q)
+requires p.len >= 1
+requires q.len >= 1
+modifies q
+{
+    u8[][2] arr = {q, q};
+    u8[][] x = arr;
+    u8[][] y = arr;
+    x[0] = p;
+    const usize k = 0;
+    u8[] z = y[k];
+    if (z.len >= 1) {
+        z[0] = 1;
+    }
+}
+)rhn";
+			ParseResult ap = Parser(alias_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ap.diagnostics));
+			SemanticModel as = TypeChecker().Check(*ap.module);
+			EXPECT_TRUE(HasErrors(as.diagnostics));
 		}
 	}
 
@@ -1769,6 +1770,301 @@ export c u32 multi_step_scan(noalias const u8[] src) {
 				EXPECT_EQ(attrs.find("optsize"), std::string::npos) << attrs;
 				EXPECT_EQ(attrs.find("minsize"), std::string::npos) << attrs;
 			}
+		}
+	}
+
+	TEST(LLVMCodeGeneratorTest, EmitsVerifiedRangeMetadataAndExactUDivSoundly)
+	{
+		const std::string src = R"rhn(
+module range_exact_test;
+
+pub type ByteOffset = u32 where self % 12 == 0;
+pub type Age = u16 where 0..=4095;
+pub type SignedSmall = i8 where -40..=125;
+pub type HighEdge = i64 where 0..=9223372036854775807;
+
+const u16[4] kLut = { 12, 24, 36, 48 };
+
+export c u32 div_exact_ref(noalias const ByteOffset[] offsets, usize i)
+requires i < offsets.len
+{
+    return offsets[i] / 12;
+}
+
+export c u16 div_exact_lut(usize i)
+requires i < 4
+{
+    return kLut[i] / 12;
+}
+
+export c u32 no_exact_on_ternary(bool c, noalias const ByteOffset[] a, noalias const u32[] b)
+requires a.len > 0
+requires b.len > 0
+{
+    return (c ? a[0] : b[0]) / 12;
+}
+
+export c u32 no_exact_in_wrapping(noalias const ByteOffset[] a)
+requires a.len > 0
+{
+    wrapping {
+        return a[0] / 12;
+    }
+}
+
+export c u16 read_age(noalias const Age[] ages, usize i)
+requires i < ages.len
+{
+    return ages[i];
+}
+
+export c i8 read_signed(noalias const SignedSmall[] xs, usize i)
+requires i < xs.len
+{
+    return xs[i];
+}
+
+export c i64 read_high_edge(noalias const HighEdge[] xs, usize i)
+requires i < xs.len
+{
+    return xs[i];
+}
+
+export c u16 read_secret_age(noalias const secret Age[] ages, usize i)
+requires i < ages.len
+{
+    return declassify(ages[i]);
+}
+
+export c u16 read_unsafe_age(noalias const Age[] ages, usize i)
+requires i < ages.len
+{
+    u16 val = 0;
+    unsafe {
+        const u16* p = raw_ptr(ages);
+        val = p[i];
+    }
+    return val;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+		Prover().Prove(*parsed.module, sem);
+		ASSERT_TRUE(sem.proof_complete);
+
+		LLVMCodegenOptions opts;
+		opts.target_triple = "x86_64-unknown-linux-gnu";
+		opts.cpu           = "x86-64";
+		opts.optimize      = false;
+		LLVMCodegenResult res0 = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+		ASSERT_FALSE(HasErrors(res0.diagnostics)) << res0.diagnostics.front().detail;
+
+		auto extract_fn = [](const std::string& ir, const std::string& needle) -> std::string
+		{
+			const std::size_t pos = ir.find(needle);
+			if (pos == std::string::npos)
+				return {};
+			const std::size_t end = ir.find("\n}\n", pos);
+			return end == std::string::npos ? ir.substr(pos) : ir.substr(pos, end - pos + 3);
+		};
+
+		// Exact udiv emitted for refined slice element & const LUT array, suppressed on ternary/wrapping.
+		EXPECT_NE(extract_fn(res0.llvm_ir, "@div_exact_ref(").find("udiv exact i32"), std::string::npos);
+		EXPECT_NE(extract_fn(res0.llvm_ir, "@div_exact_lut(").find("udiv exact i16"), std::string::npos);
+		EXPECT_EQ(extract_fn(res0.llvm_ir, "@no_exact_on_ternary(").find("udiv exact"), std::string::npos);
+		EXPECT_EQ(extract_fn(res0.llvm_ir, "@no_exact_in_wrapping(").find("udiv exact"), std::string::npos);
+
+		// !range emitted for safe refined & const LUT loads, suppressed for secret and unsafe loads.
+		EXPECT_NE(extract_fn(res0.llvm_ir, "@read_age(").find("!range !"), std::string::npos);
+		EXPECT_NE(extract_fn(res0.llvm_ir, "@read_signed(").find("!range !"), std::string::npos);
+		EXPECT_NE(extract_fn(res0.llvm_ir, "@read_high_edge(").find("!range !"), std::string::npos);
+		EXPECT_NE(extract_fn(res0.llvm_ir, "@div_exact_lut(").find("!range !"), std::string::npos);
+		EXPECT_EQ(extract_fn(res0.llvm_ir, "@read_secret_age(").find("!range !"), std::string::npos);
+		EXPECT_EQ(extract_fn(res0.llvm_ir, "@read_unsafe_age(").find("!range !"), std::string::npos);
+
+		// Scalar x86-64 functions emit Clang-matching `"min-legal-vector-width"="0"`.
+		EXPECT_NE(res0.llvm_ir.find("\"min-legal-vector-width\"=\"0\""), std::string::npos);
+
+		// Full -O2 + --verify-translation passes cleanly.
+		LLVMCodegenOptions opts2 = opts;
+		opts2.optimize           = true;
+		opts2.verify_translation = true;
+		LLVMCodegenResult res2   = LLVMCodeGenerator().Generate(*parsed.module, sem, opts2);
+		ASSERT_FALSE(HasErrors(res2.diagnostics)) << res2.diagnostics.front().detail;
+		ASSERT_TRUE(res2.translation_validation.has_value());
+		EXPECT_TRUE(res2.translation_validation->ok);
+	}
+
+	TEST(RheniumCodegen, SoundnessGatesBitsTernaryLutAndMask64VectorWidth)
+	{
+		// 1. `(c ? x : 5).bits / 12` must NOT emit `udiv exact` (literal 5 is not proved % 12 == 0).
+		{
+			const std::string_view src = R"rhn(
+module bits_ternary_test;
+pub type ByteOffset = u32 where self % 12 == 0;
+export c u32 no_exact_on_bits_ternary(bool c, ByteOffset x) {
+    return (c ? x : 5).bits / 12;
+}
+export c u32 valid_ternary_into_refined(bool c, ByteOffset x) {
+    ByteOffset y = c ? x : 12;
+    return y / 12;
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenOptions opts;
+			opts.target_triple = "x86_64-unknown-linux-gnu";
+			opts.cpu           = "x86-64";
+			opts.optimize      = false;
+			LLVMCodegenResult res = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			const std::size_t p1 = res.llvm_ir.find("@no_exact_on_bits_ternary(");
+			const std::size_t e1 = res.llvm_ir.find("\n}\n", p1);
+			ASSERT_NE(p1, std::string::npos);
+			EXPECT_EQ(res.llvm_ir.substr(p1, e1 - p1).find("udiv exact"), std::string::npos);
+			const std::size_t p2 = res.llvm_ir.find("@valid_ternary_into_refined(");
+			const std::size_t e2 = res.llvm_ir.find("\n}\n", p2);
+			ASSERT_NE(p2, std::string::npos);
+			EXPECT_NE(res.llvm_ir.substr(p2, e2 - p2).find("udiv exact"), std::string::npos);
+		}
+
+		// 2. `lut(...)` into a refined element array must prove default & every entry/range.
+		{
+			const std::string_view bad_lut_default = R"rhn(
+module lut_bad_default;
+type A = u32 where self % 12 == 0 && self <= 48;
+const A[2] xs = lut(default = 50) { 0 => 12; };
+export c u32 f(usize i) requires i < 2 { return xs[i] / 12; }
+)rhn";
+			ParseResult p1 = Parser(bad_lut_default).ParseModule();
+			ASSERT_FALSE(HasErrors(p1.diagnostics));
+			SemanticModel s1 = TypeChecker().Check(*p1.module);
+			ASSERT_FALSE(HasErrors(s1.diagnostics));
+			Prover().Prove(*p1.module, s1);
+			EXPECT_FALSE(s1.proof_complete);
+
+			const std::string_view bad_lut_range = R"rhn(
+module lut_bad_range;
+type A = u32 where self % 12 == 0 && self <= 48;
+const A[4] xs = lut(default = 12) { 0..=2 => 12..=14; };
+export c u32 f(usize i) requires i < 4 { return xs[i] / 12; }
+)rhn";
+			ParseResult p2 = Parser(bad_lut_range).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			SemanticModel s2 = TypeChecker().Check(*p2.module);
+			ASSERT_FALSE(HasErrors(s2.diagnostics));
+			Prover().Prove(*p2.module, s2);
+			EXPECT_FALSE(s2.proof_complete);
+
+			const std::string_view good_lut = R"rhn(
+module lut_good;
+type A = u32 where self <= 48;
+const A[4] xs = lut(default = 12) { 0..=2 => 10..=12; };
+export c u32 f(usize i) requires i < 4 { return xs[i]; }
+)rhn";
+			ParseResult p3 = Parser(good_lut).ParseModule();
+			ASSERT_FALSE(HasErrors(p3.diagnostics));
+			SemanticModel s3 = TypeChecker().Check(*p3.module);
+			ASSERT_FALSE(HasErrors(s3.diagnostics));
+			Prover().Prove(*p3.module, s3);
+			EXPECT_TRUE(s3.proof_complete);
+
+			// Nested aggregate LUT defaults (struct with refined field, nested refined array,
+			// and struct invariant) must all be proved; valid struct default must pass.
+			const std::string_view bad_lut_struct = R"rhn(
+module lut_bad_struct;
+pub type ByteOffset = u32 where self % 12 == 0;
+pub struct R { ByteOffset a; }
+const R[4] T = lut(default = R{ .a = 5 }) { };
+export c u32 f(usize i) requires i < 4 { return T[i].a / 12; }
+)rhn";
+			ParseResult p4 = Parser(bad_lut_struct).ParseModule();
+			ASSERT_FALSE(HasErrors(p4.diagnostics));
+			SemanticModel s4 = TypeChecker().Check(*p4.module);
+			ASSERT_FALSE(HasErrors(s4.diagnostics));
+			Prover().Prove(*p4.module, s4);
+			EXPECT_FALSE(s4.proof_complete);
+
+			const std::string_view bad_lut_nested_arr = R"rhn(
+module lut_bad_nested_arr;
+type A = u32 where self % 12 == 0 && self <= 48;
+const A[2][1] t = lut(default = {50, 12}) { };
+export c bool f(usize i) requires i < 2 { return t[0][i] <= 48; }
+)rhn";
+			ParseResult p5 = Parser(bad_lut_nested_arr).ParseModule();
+			ASSERT_FALSE(HasErrors(p5.diagnostics));
+			SemanticModel s5 = TypeChecker().Check(*p5.module);
+			ASSERT_FALSE(HasErrors(s5.diagnostics));
+			Prover().Prove(*p5.module, s5);
+			EXPECT_FALSE(s5.proof_complete);
+
+			const std::string_view bad_lut_struct_inv = R"rhn(
+module lut_bad_struct_inv;
+pub struct Pair {
+    u32 lo;
+    u32 hi;
+    invariant lo <= hi;
+}
+const Pair[2] T = lut(default = Pair{ .lo = 10, .hi = 5 }) { };
+export c u32 f(usize i) requires i < 2 { return T[i].lo; }
+)rhn";
+			ParseResult p6 = Parser(bad_lut_struct_inv).ParseModule();
+			ASSERT_FALSE(HasErrors(p6.diagnostics));
+			SemanticModel s6 = TypeChecker().Check(*p6.module);
+			ASSERT_FALSE(HasErrors(s6.diagnostics));
+			Prover().Prove(*p6.module, s6);
+			EXPECT_FALSE(s6.proof_complete);
+
+			const std::string_view good_lut_struct = R"rhn(
+module lut_good_struct;
+pub type ByteOffset = u32 where self % 12 == 0;
+pub struct R { ByteOffset a; }
+const R[4] T = lut(default = R{ .a = 12 }) { };
+export c u32 f(usize i) requires i < 4 { return T[i].a / 12; }
+)rhn";
+			ParseResult p7 = Parser(good_lut_struct).ParseModule();
+			ASSERT_FALSE(HasErrors(p7.diagnostics));
+			SemanticModel s7 = TypeChecker().Check(*p7.module);
+			ASSERT_FALSE(HasErrors(s7.diagnostics));
+			Prover().Prove(*p7.module, s7);
+			EXPECT_TRUE(s7.proof_complete);
+		}
+
+		// 3. `mask64` (direct param or inside struct) must emit `"min-legal-vector-width"="512"`
+		// so AVX-512 ABI matches zmm0 calling convention across TUs.
+		{
+			const std::string_view mask_src = R"rhn(
+module mask64_abi_test;
+pub struct MaskWrap {
+    mask64 m;
+}
+pub u64 bits64_direct(mask64 m) {
+    return vmovemask(m);
+}
+pub u64 bits64_struct(MaskWrap w) {
+    return vmovemask(w.m);
+}
+)rhn";
+			ParseResult parsed = Parser(mask_src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+			LLVMCodegenOptions opts;
+			opts.target_triple = "x86_64-unknown-linux-gnu";
+			opts.cpu           = "skylake-avx512";
+			opts.optimize      = false;
+			LLVMCodegenResult res = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(res.diagnostics));
+			EXPECT_NE(res.llvm_ir.find("\"min-legal-vector-width\"=\"512\""), std::string::npos);
+			EXPECT_EQ(res.llvm_ir.find("\"min-legal-vector-width\"=\"64\""), std::string::npos);
 		}
 	}
 }  // namespace

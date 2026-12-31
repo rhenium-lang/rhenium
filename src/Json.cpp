@@ -99,21 +99,23 @@ namespace Rhenium
 			))>> : std::true_type
 		{};
 
-// Apple libc++ declares floating-point `std::from_chars`/`std::to_chars` with deployment-target
-// availability attributes that fail compilation when targeting older macOS/iOS SDK versions, even
-// though SFINAE detects the declaration. Respect libc++ availability feature macros directly.
-#if defined(_LIBCPP_VERSION) && defined(_LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT)
-#define RHENIUM_LIBCPP_CAN_FLOAT_FROM_CHARS (_LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT)
-#elif defined(__APPLE__) && defined(_LIBCPP_VERSION)
+// On macOS, newer upstream/Homebrew libc++ headers declare floating-point
+// `std::from_chars`/`std::to_chars` backed by out-of-line runtime symbols
+// (`std::__1::__from_chars_floating_point`) absent from Apple's system `/usr/lib/libc++.1.dylib`,
+// and older Apple SDK deployment targets fail availability checks even when SFINAE detects
+// the declarations. Use the locale-independent C-locale fallback unconditionally on `__APPLE__`.
+#if defined(__APPLE__) && defined(_LIBCPP_VERSION)
 #define RHENIUM_LIBCPP_CAN_FLOAT_FROM_CHARS 0
+#elif defined(_LIBCPP_VERSION) && defined(_LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT)
+#define RHENIUM_LIBCPP_CAN_FLOAT_FROM_CHARS (_LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT)
 #else
 #define RHENIUM_LIBCPP_CAN_FLOAT_FROM_CHARS 1
 #endif
 
-#if defined(_LIBCPP_VERSION) && defined(_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT)
-#define RHENIUM_LIBCPP_CAN_FLOAT_TO_CHARS (_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT)
-#elif defined(__APPLE__) && defined(_LIBCPP_VERSION)
+#if defined(__APPLE__) && defined(_LIBCPP_VERSION)
 #define RHENIUM_LIBCPP_CAN_FLOAT_TO_CHARS 0
+#elif defined(_LIBCPP_VERSION) && defined(_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT)
+#define RHENIUM_LIBCPP_CAN_FLOAT_TO_CHARS (_LIBCPP_AVAILABILITY_HAS_TO_CHARS_FLOATING_POINT)
 #else
 #define RHENIUM_LIBCPP_CAN_FLOAT_TO_CHARS 1
 #endif

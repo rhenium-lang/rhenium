@@ -16,6 +16,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -138,8 +139,12 @@ c_api demo.sample {
 			EXPECT_NE(res.summary.find("pub extern struct OpaqueHandle;"), std::string::npos);
 			EXPECT_NE(res.summary.find("pub enum SampleMode"), std::string::npos);
 			EXPECT_NE(res.summary.find("pub type SampleId = i32;"), std::string::npos);
+			const std::string expected_char_ptr =
+				std::is_signed_v<char> ? "noalias const i8*" : "noalias const u8*";
 			EXPECT_NE(
-				res.summary.find("pub extern unsafe OpaqueHandle* sample_open(noalias const i8*"),
+				res.summary.find(
+					"pub extern unsafe OpaqueHandle* sample_open(" + expected_char_ptr
+				),
 				std::string::npos
 			);
 			EXPECT_NE(

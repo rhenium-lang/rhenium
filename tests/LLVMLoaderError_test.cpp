@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -25,6 +26,12 @@ i32 main() {
 			options
 		);
 
+#ifdef RHENIUM_STATIC_LLVM
+		std::remove(options.object_path.c_str());
+		EXPECT_FALSE(HasErrors(result.diagnostics));
+		EXPECT_TRUE(result.object_emitted);
+		EXPECT_FALSE(result.llvm_ir.empty());
+#else
 		ASSERT_TRUE(HasErrors(result.diagnostics));
 		ASSERT_FALSE(result.diagnostics.empty());
 		EXPECT_EQ(result.diagnostics.back().phase, DiagnosticPhase::CodeGenerator);
@@ -35,5 +42,6 @@ i32 main() {
 		);
 		EXPECT_FALSE(result.object_emitted);
 		EXPECT_TRUE(result.llvm_ir.empty());
+#endif
 	}
 }  // namespace

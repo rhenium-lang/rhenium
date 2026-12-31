@@ -107,24 +107,25 @@ ifneq ($(filter . .. src include smt std libs runtime tests tools docs examples 
 endif
 _BUILD_DIR_SAFE := $(strip $(shell \
   b="$(_BUILD_DIR)"; \
-  if [ "$${b#/}" != "$$b" ]; then raw="$$b"; else raw="$(CURDIR)/$$b"; fi; \
+  if [ "$$(printf '%s' "$$b" | cut -c1)" = "/" ]; then raw="$$b"; else raw="$(CURDIR)/$$b"; fi; \
   cur="$$(CDPATH= cd -- "$(CURDIR)" 2>/dev/null && pwd -P)"; \
   probe="$$raw"; suffix=""; \
   while [ ! -d "$$probe" ]; do \
-    base="$${probe##*/}"; parent="$${probe%/*}"; \
-    [ -z "$$parent" ] && parent="/"; \
-    if [ -n "$$base" ] && [ "$$base" != "." ]; then suffix="/$$base$$suffix"; fi; \
+    base="$$(basename "$$probe")"; parent="$$(dirname "$$probe")"; \
+    if [ -n "$$base" ] && [ "$$base" != "." ] && [ "$$base" != "/" ]; then suffix="/$$base$$suffix"; fi; \
     [ "$$parent" = "$$probe" ] && break; \
     probe="$$parent"; \
   done; \
   res="$$(CDPATH= cd -- "$$probe" 2>/dev/null && pwd -P)"; \
   if [ "$$res" = "/" ]; then abs="$${suffix:-/}"; else abs="$$res$$suffix"; fi; \
-  if [ -z "$$abs" ] || [ "$$abs" = "/" ] || [ "$$abs" = "$$cur" ] || [ "$${cur#$$abs/}" != "$$cur" ]; then \
+  is_ancestor="$$(awk -v s="$$cur" -v p="$$abs/" 'BEGIN { print (index(s, p) == 1) ? 1 : 0 }')"; \
+  if [ -z "$$abs" ] || [ "$$abs" = "/" ] || [ "$$abs" = "$$cur" ] || [ "$$is_ancestor" = "1" ]; then \
     echo bad; \
   else \
     bad=0; \
     for d in src include smt std libs runtime tests tools docs examples spec scripts benchmarks .agents .github .git; do \
-      if [ "$$abs" = "$$cur/$$d" ] || [ "$${abs#$$cur/$$d/}" != "$$abs" ]; then bad=1; break; fi; \
+      in_dir="$$(awk -v s="$$abs" -v p="$$cur/$$d/" 'BEGIN { print (index(s, p) == 1) ? 1 : 0 }')"; \
+      if [ "$$abs" = "$$cur/$$d" ] || [ "$$in_dir" = "1" ]; then bad=1; break; fi; \
     done; \
     if [ "$$bad" = "1" ]; then \
       echo bad; \

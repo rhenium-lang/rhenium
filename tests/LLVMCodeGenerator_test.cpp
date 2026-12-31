@@ -18,6 +18,15 @@ namespace
 		return options;
 	}
 
+	std::string HostU8Type()
+	{
+#if defined(__aarch64__) && !defined(__APPLE__)
+		return "i8";
+#else
+		return "zeroext i8";
+#endif
+	}
+
 	TEST(RheniumLLVMCodeGenerator, EmitsVerifiedIRWithRealAugmentedAssignment)
 	{
 		const std::string source = R"rhn(
@@ -109,7 +118,7 @@ i32 main() { return sum() == 10 && minus_one() == -1 ? 0 : 1; }
 		EXPECT_NE(generated.llvm_ir.find("define internal i32 @minus_one"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("ret i32 -1"), std::string::npos);
 		EXPECT_NE(
-			generated.llvm_ir.find("define internal zeroext i8 @middle_byte"),
+			generated.llvm_ir.find("define internal " + HostU8Type() + " @middle_byte"),
 			std::string::npos
 		);
 		EXPECT_NE(generated.llvm_ir.find("lshr i16"), std::string::npos);
@@ -230,16 +239,20 @@ i32 main() {
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, options);
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
 		EXPECT_NE(
-			generated.llvm_ir.find("define internal zeroext i8 @first(ptr noalias readonly"),
+			generated.llvm_ir.find(
+				"define internal " + HostU8Type() + " @first(ptr noalias readonly"
+			),
 			std::string::npos
 		);
 		EXPECT_NE(
-			generated.llvm_ir.find("define zeroext i8 @exported_first(ptr noalias readonly"),
+			generated.llvm_ir.find(
+				"define " + HostU8Type() + " @exported_first(ptr noalias readonly"
+			),
 			std::string::npos
 		);
 		EXPECT_EQ(generated.llvm_ir.find("define internal i8 @exported_first"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("i64 %input.len"), std::string::npos);
-		EXPECT_NE(generated.llvm_ir.find("call zeroext i8 @first"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("call " + HostU8Type() + " @first"), std::string::npos);
 		EXPECT_EQ(generated.llvm_ir.find("icmp"), std::string::npos)
 			<< "requires clauses are proof facts, not runtime checks";
 	}
@@ -478,8 +491,9 @@ requires count > 0usize
 		LLVMCodegenResult generated =
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, UnoptimizedOptions());
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
-		const std::size_t call =
-			generated.llvm_ir.find("call zeroext i8 @first(ptr %values.storage, i64");
+		const std::size_t call = generated.llvm_ir.find(
+			"call " + HostU8Type() + " @first(ptr %values.storage, i64"
+		);
 		const std::size_t cleanup = generated.llvm_ir.find("call void @free(ptr %values.storage)");
 		ASSERT_NE(call, std::string::npos);
 		ASSERT_NE(cleanup, std::string::npos);

@@ -24,31 +24,34 @@ Under Alive2-compatible LLVM poison semantics, the optimizer may refine `poison`
 
 ## Built-In Native `QF_BV` + `QF_AUFBV` Validator (Default)
 
-`--verify-translation` (`--translation-validator=builtin`) runs completely in-process with **zero external solver dependencies**, powered directly by Rhenium's self-hosted SMT solver:
+`--verify-translation` (`--translation-validator=builtin`) runs completely in-process with **zero external solver dependencies**, powered directly by Rhenium's built-in SMT solver (`src/smt/`):
 
 1. **Module & ABI integrity**: Verifies that every `define` header parses cleanly, preserves calling convention, variadic/address-space/ABI attributes (`zeroext`/`signext`/`inreg`/`sret`/`byval`), forbids strengthening parameter preconditions (`noundef`/`nonnull`/`dereferenceable`/`range`), verifies target return `range(iN lo, hi)` attributes, preserves exported global definitions (while permitting benign `GlobalOpt` `unnamed_addr`/`dso_local` annotations and dead-stripping of unused `external` declarations), preserves `nobuiltin` on fallible `@calloc`, and requires exact Rhenium constant-time `asm sideeffect "", "=r,0"` barriers.
 2. **Formal 1..128-bit `QF_BV` + `QF_AUFBV` symbolic refinement**:
    - Models every SSA value as a `(value, defined)` pair with symbolic `arg_def_i` for non-`noundef` arguments and exact LLVM `nsw`/`nuw`/`exact`/shift/division/overflow/GEP `inbounds`/`nuw`/`nusw` poison semantics.
    - Models byte-addressed memory using three symbolic arrays over the full 64-bit address space: `mem_val0` (bytes), `mem_def0` (per-byte definedness), and `mem_valid0` (allocation validity), plus symbolic non-null, aligned, mutually disjoint stack frame bases initialized with `def = false`.
-   - Enforces alignment, non-wrapping address ranges, exact power-of-2 element strides, and LLVM 22 equal-or-disjoint overlap UB semantics for `@llvm.memcpy`, while failing closed (`Unknown`) on unsupported features (`volatile`/`atomic` accesses, `i1` byte memory, dynamic `alloca`, `@llvm.lifetime.*` with stack allocas, or nondeterministic source `freeze` over poison).
-   - Verifies both return values and post-state memory agreement at a universally quantified valid probe address via the self-hosted `QF_AUFBV` solver, with every `UNSAT` refinement proof independently checked against the query by `SmtProofChecker`.
-3. **Differential & structural tiers**: Loop-bearing or opaque-call functions that exceed acyclic symbolic encoding fall back to bounded concrete differential execution (checking immediate UB before return-value comparison) and structural/ABI verification unless `--require-formal-tv` is passed. All 11 `translation_validator_test` cases pass natively on x86-64, under `@mode/opt-asan`, and under AArch64 `qemu-aarch64-static`.
+   - Enforces alignment, non-wrapping address ranges, exact power-of-2 element strides, and LLVM's equal-or-disjoint overlap UB semantics for `@llvm.memcpy`, while failing closed (`Unknown`) on unsupported features (`volatile`/`atomic` accesses, `i1` byte memory, dynamic `alloca`, `@llvm.lifetime.*` with stack allocas, or nondeterministic source `freeze` over poison).
+   - Verifies both return values and post-state memory agreement at a universally quantified valid probe address via the built-in `QF_AUFBV` solver (`src/smt/`), with every `UNSAT` refinement proof independently checked against the query by `SmtProofChecker`.
+3. **Differential & structural tiers**: Loop-bearing or opaque-call functions that exceed acyclic symbolic encoding fall back to bounded concrete differential execution (checking immediate UB before return-value comparison) and structural/ABI verification:
+   - `--verify-translation`: enables all tiers (formal `QF_BV`/`QF_AUFBV` where supported, bounded differential execution, and structural/ABI checks).
+   - `--require-formal-tv`: forbids structural-only fallback (still permitting bounded differential verification on loop-bearing functions).
+   - `--require-exact-formal-tv`: forbids both structural and differential fallback, requiring exact formal `QF_BV`/`QF_AUFBV` refinement for every function in the module.
 
 ```bash
 # Default in-process validation on release builds (zero external binaries)
 rheniumc -O2 -g --no-abort-alloc --verify-translation --emit-obj=mod.o mod.rhn
 
-# Fail compilation if any function cannot be formally verified in QF_BV / QF_AUFBV
-rheniumc -O2 --require-formal-tv --emit-obj=kernel.o kernel.rhn
+# Require exact formal QF_BV / QF_AUFBV refinement with no differential or structural fallback
+rheniumc -O2 --verify-translation --require-exact-formal-tv --emit-obj=kernel.o kernel.rhn
 ```
 
 ## Optional External Alive2 Cross-Check (`--translation-validator=alive-tv`)
 
-For independent cross-checking against upstream Alive2 on critical kernels, you can opt into `--translation-validator=alive-tv`:
+For independent cross-checking against upstream Alive2 on critical loop-free or unrolled kernels, opt into `--translation-validator=alive-tv`:
 
 ```bash
 rheniumc -O2 --verify-translation --translation-validator=alive-tv --require-formal-tv \
-  --emit-obj=chacha20.o examples/chacha20_poly1305.rhn
+  --emit-obj=kernel.o kernel.rhn
 ```
 
 ## Defense in Depth: Grammar Fuzzing + Cross-Arch Parity

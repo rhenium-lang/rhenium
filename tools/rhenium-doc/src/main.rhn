@@ -4,6 +4,7 @@
 //! theme/KaTeX asset copying, streaming `searchindex.json`/`llms.txt`/`llms-full.txt`/
 //! `doctests.jsonl` generation, and HTML page-shell assembly.
 module rdoc.main;
+import rdoc.annotations;
 import rdoc.buf;
 import rdoc.site;
 import std.core.ascii;
@@ -460,6 +461,35 @@ modifies dst, out_len
     }
 }
 
+bool copy_optional_theme_asset(
+    noalias const u8[] theme_dir,
+    noalias const u8[] out_site,
+    noalias const u8[] rel_src,
+    noalias const u8[] rel_dst,
+    u8[] scratch
+)
+{
+    u8[2048] src;
+    u8[2048] dst;
+    usize slen = 0;
+    usize dlen = 0;
+    if (!join_asset_path(src, slen, theme_dir, rel_src, b"")) {
+        return false;
+    }
+    if (!join_asset_path(dst, dlen, out_site, rel_dst, b"")) {
+        return false;
+    }
+    match io.open_read(src[0..slen]) {
+        .err(_) => {
+            return true;
+        }
+        .ok(rf) => {
+            _ = io.close(rf);
+        }
+    }
+    return copy_file_stream(src[0..slen], dst[0..dlen], scratch);
+}
+
 bool copy_katex_font(
     noalias const u8[] theme_dir,
     noalias const u8[] out_site,
@@ -587,6 +617,39 @@ bool copy_all_theme_assets(noalias const u8[] theme_dir, noalias const u8[] out_
         return false;
     }
     if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Typewriter-Regular.woff2", scratch)) {
+        return false;
+    }
+    if (!copy_optional_theme_asset(theme_dir, out_site, b"/favicon.svg", b"/assets/favicon.svg", scratch)) {
+        return false;
+    }
+    if (!copy_optional_theme_asset(theme_dir, out_site, b"/favicon-32.png", b"/assets/favicon-32.png", scratch)) {
+        return false;
+    }
+    if (
+        !copy_optional_theme_asset(theme_dir, out_site, b"/og/og-launch.png", b"/assets/og/og-launch.png", scratch)
+    ) {
+        return false;
+    }
+    if (
+        !copy_optional_theme_asset(
+            theme_dir,
+            out_site,
+            b"/og/og-bug-catch.png",
+            b"/assets/og/og-bug-catch.png",
+            scratch
+        )
+    ) {
+        return false;
+    }
+    if (
+        !copy_optional_theme_asset(
+            theme_dir,
+            out_site,
+            b"/og/og-benchmarks.png",
+            b"/assets/og/og-benchmarks.png",
+            scratch
+        )
+    ) {
         return false;
     }
     return true;
@@ -1050,10 +1113,13 @@ modifies shell_buf
     const span.RawSpan sl_sp = pages[idx].slug;
     const span.RawSpan ti_sp = pages[idx].title;
     const span.RawSpan se_sp = pages[idx].section;
+    const span.RawSpan ex_sp = pages[idx].excerpt;
     if (
         !(sl_sp.start <= sl_sp.end && sl_sp.end <= man.len) || !(
             ti_sp.start <= ti_sp.end && ti_sp.end <= man.len
-        ) || !(se_sp.start <= se_sp.end && se_sp.end <= man.len)
+        ) || !(se_sp.start <= se_sp.end && se_sp.end <= man.len) || !(
+            ex_sp.start <= ex_sp.end && ex_sp.end <= man.len
+        )
     ) {
         return false;
     }
@@ -1091,6 +1157,40 @@ modifies shell_buf
             corebuf.put_slice(shell_buf, w, b"\">\n<title>");
             buf.buf_put_html_escaped(shell_buf, w, man[ti_sp.start..ti_sp.end]);
             corebuf.put_slice(shell_buf, w, b" \xe2\x80\x94 Rhenium Documentation</title>\n");
+            corebuf.put_slice(shell_buf, w, b"<meta name=\"description\" content=\"");
+            buf.buf_put_html_escaped(shell_buf, w, man[ex_sp.start..ex_sp.end]);
+            corebuf.put_slice(shell_buf, w, b"\">\n<link rel=\"canonical\" href=\"https://rhenium-lang.org/");
+            if (!span.slice_eq(man[sl_sp.start..sl_sp.end], b"index")) {
+                corebuf.put_slice(shell_buf, w, man[sl_sp.start..sl_sp.end]);
+                corebuf.put_slice(shell_buf, w, b".html");
+            }
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"\">\n<meta property=\"og:type\" content=\"website\">\n<meta property=\"og:site_name\" content=\"Rhenium\">\n<meta property=\"og:url\" content=\"https://rhenium-lang.org/"
+            );
+            if (!span.slice_eq(man[sl_sp.start..sl_sp.end], b"index")) {
+                corebuf.put_slice(shell_buf, w, man[sl_sp.start..sl_sp.end]);
+                corebuf.put_slice(shell_buf, w, b".html");
+            }
+            corebuf.put_slice(shell_buf, w, b"\">\n<meta property=\"og:title\" content=\"");
+            buf.buf_put_html_escaped(shell_buf, w, man[ti_sp.start..ti_sp.end]);
+            corebuf.put_slice(shell_buf, w, b" \xe2\x80\x94 Rhenium\">\n<meta property=\"og:description\" content=\"");
+            buf.buf_put_html_escaped(shell_buf, w, man[ex_sp.start..ex_sp.end]);
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"\">\n<meta property=\"og:image\" content=\"https://rhenium-lang.org/assets/og/og-launch.png\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n"
+            );
+            corebuf.put_slice(shell_buf, w, b"<link rel=\"icon\" type=\"image/svg+xml\" href=\"");
+            corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"assets/favicon.svg\">\n<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\""
+            );
+            corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+            corebuf.put_slice(shell_buf, w, b"assets/favicon-32.png\">\n");
             corebuf.put_slice(
                 shell_buf,
                 w,
@@ -1123,7 +1223,11 @@ modifies shell_buf
             );
             corebuf.put_slice(shell_buf, w, b"<a class=\"rhn-brand\" href=\"");
             corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
-            corebuf.put_slice(shell_buf, w, b"index.html\"><span class=\"rhn-brand-mark\">Re</span>Rhenium</a>\n");
+            corebuf.put_slice(
+                shell_buf,
+                w,
+                b"index.html\"><svg class=\"rhn-brand-svg\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 26 26\" width=\"26\" height=\"26\" aria-hidden=\"true\"><path d=\"M4 0 H22 A4 4 0 0 1 26 4 V22 A4 4 0 0 1 22 26 H4 A4 4 0 0 1 0 22 V4 A4 4 0 0 1 4 0 Z M4 2 A2 2 0 0 0 2 4 V22 A2 2 0 0 0 4 24 H22 A2 2 0 0 0 24 22 V4 A2 2 0 0 0 22 2 Z\" fill=\"var(--rhn-accent)\" fill-rule=\"evenodd\"/><path d=\"M4.5 6.5 H9.2 C11.7 6.5 13.1 8.0 13.1 10.4 C13.1 12.2 12.1 13.5 10.6 14.0 L13.4 19.5 H10.8 L8.3 14.4 H6.8 V19.5 H4.5 Z M6.8 8.6 V12.3 H8.9 C10.1 12.3 10.8 11.6 10.8 10.45 C10.8 9.3 10.1 8.6 8.9 8.6 Z\" fill=\"currentColor\" fill-rule=\"evenodd\"/><path d=\"M18.0 9.4 C20.4 9.4 21.9 11.1 21.9 13.9 V15.4 H16.2 C16.4 16.9 17.2 17.7 18.6 17.7 C19.6 17.7 20.4 17.3 21.1 16.7 L21.8 18.2 C20.9 19.2 19.7 19.7 18.2 19.7 C15.6 19.7 14.0 17.8 14.0 14.6 C14.0 11.4 15.6 9.4 18.0 9.4 Z M16.2 13.6 H19.7 C19.6 12.1 19.0 11.3 18.0 11.3 C17.0 11.3 16.4 12.1 16.2 13.6 Z\" fill=\"currentColor\" fill-rule=\"evenodd\"/></svg>Rhenium</a>\n"
+            );
             corebuf.put_slice(shell_buf, w, b"<span class=\"rhn-version\">0.1</span>\n");
             corebuf.put_slice(shell_buf, w, b"<nav class=\"rhn-tabs\" aria-label=\"Primary\">\n");
             put_nav_tab(
@@ -1592,7 +1696,7 @@ modifies dst, out_len
 
 void print_usage() {
     log_err(
-        b"Usage:\n  rhenium-doc --build-site --docs-dir DIR --builtins DEF --theme DIR\n              --out-site DIR --out-agent DIR --out-doctests JSONL [--doc-ir-dir DIR]\n"
+        b"Usage:\n  rhenium-doc --build-site --docs-dir DIR --builtins DEF --theme DIR\n              --out-site DIR --out-agent DIR --out-doctests JSONL\n              [--doc-ir-dir DIR] [--annotations JSONL]\n"
     );
 }
 
@@ -1604,7 +1708,9 @@ i32 run_build_site(
     noalias const u8[] out_agent,
     noalias const u8[] out_doctests,
     noalias const u8[] doc_ir_dir,
-    bool has_doc_ir
+    bool has_doc_ir,
+    noalias const u8[] annotations_path,
+    bool has_annotations
 )
 {
     u8[2048] path_buf;
@@ -1677,6 +1783,17 @@ i32 run_build_site(
     ) {
         log_err(b"rhenium-doc: --out-doctests collides with an input or output file\n");
         return 1;
+    }
+    if (has_annotations) {
+        if (
+            paths_same_lexical(out_doctests, annotations_path) || path_in_or_eq_dir_lexical(annotations_path, out_site) || path_in_or_eq_dir_lexical(
+                annotations_path,
+                out_agent
+            )
+        ) {
+            log_err(b"rhenium-doc: --annotations collides with an output path\n");
+            return 1;
+        }
     }
     for (usize pi = 0; pi < npages; pi++)
     invariant pi <= npages
@@ -1788,6 +1905,60 @@ i32 run_build_site(
     u8[shell_cap] shell_buf else {
         return 1;
     };
+    const usize ann_pool_cap = 2_097_152;
+    u8[ann_pool_cap] ann_pool else {
+        log_err(b"rhenium-doc: out of memory allocating annotations pool\n");
+        return 1;
+    };
+    usize ann_pool_len = 0;
+    const usize ann_cards_cap = annotations.kMaxCards;
+    annotations.HoverCard[ann_cards_cap] ann_cards else {
+        log_err(b"rhenium-doc: out of memory allocating hover cards\n");
+        return 1;
+    };
+    u32 ann_card_count = 0;
+    const usize ann_snips_cap = annotations.kMaxSnippets;
+    annotations.HoverSnippet[ann_snips_cap] ann_snippets else {
+        log_err(b"rhenium-doc: out of memory allocating hover snippets\n");
+        return 1;
+    };
+    u32 ann_snippet_count = 0;
+    const usize ann_spans_cap = annotations.kMaxSpans;
+    annotations.HoverSpan[ann_spans_cap] ann_spans else {
+        log_err(b"rhenium-doc: out of memory allocating hover spans\n");
+        return 1;
+    };
+    u32 ann_span_count = 0;
+    if (has_annotations) {
+        usize ann_raw_cap = 0;
+        if (!query_file_alloc_cap(annotations_path, ann_raw_cap)) {
+            return 1;
+        }
+        u8[ann_raw_cap] ann_raw else {
+            log_err(b"rhenium-doc: out of memory allocating annotations input buffer\n");
+            return 1;
+        };
+        usize ann_raw_len = 0;
+        if (!read_whole_file_bounded(annotations_path, ann_raw, ann_raw_len)) {
+            return 1;
+        }
+        if (
+            !annotations.parse_annotations_jsonl(
+                ann_raw[0..ann_raw_len],
+                ann_pool,
+                ann_pool_len,
+                ann_cards,
+                ann_card_count,
+                ann_snippets,
+                ann_snippet_count,
+                ann_spans,
+                ann_span_count
+            )
+        ) {
+            log_err_path(b"rhenium-doc: malformed annotations JSONL `", annotations_path, b"`\n");
+            return 1;
+        }
+    }
     const bool same_out_dir = paths_same_dir(out_site, out_agent);
     if (
         !ensure_parent_dir(search_path[0..search_plen]) || !ensure_parent_dir(llms_path[0..llms_plen]) || !ensure_parent_dir(
@@ -1840,7 +2011,7 @@ i32 run_build_site(
                                     if (ok) {
                                         match io.write_all(
                                             lf,
-                                            b"# Rhenium Programming Language Documentation\n\n> Verified systems programming language with exact-width integers, portable SIMD,\n> constant-time `secret` types, zero-runtime-overhead safety proofs, and C/C++ FFI.\n\n"
+                                            b"# Rhenium Programming Language Documentation\n\n> Verified systems programming language with exact-width integers, portable SIMD,\n> constant-time `secret` types, compile-time safety proofs, no Rhenium runtime library, and C/C++ FFI.\n\n"
                                         ) {
                                             .ok => {
                                             }
@@ -1921,12 +2092,23 @@ i32 run_build_site(
                                                 pg_sec_mem[0..pg_sec_len]
                                             )
                                         ) {
+                                            const bool had_prev_sec = last_sec_len > 0;
                                             last_sec_len = span.slice_copy(last_sec, pg_sec_mem[0..pg_sec_len]);
-                                            match io.write_all(lf, b"## ") {
-                                                .ok => {
+                                            if (had_prev_sec) {
+                                                match io.write_all(lf, b"\n## ") {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
                                                 }
-                                                .err(_) => {
-                                                    ok = false;
+                                            } else {
+                                                match io.write_all(lf, b"## ") {
+                                                    .ok => {
+                                                    }
+                                                    .err(_) => {
+                                                        ok = false;
+                                                    }
                                                 }
                                             }
                                             if (ok) {
@@ -2013,13 +2195,19 @@ i32 run_build_site(
                                                 break;
                                             }
                                             u32[8] stats = { 0, 0, 0, 0, 0, 0, 0, 0 };
-                                            const i64 n = site.rhn_doc_render_markdown_body(
+                                            const i64 n = site.render_markdown_body_annotated(
                                                 pg_slug_mem[0..pg_slug_len],
                                                 in_buf[0..in_len],
                                                 html_buf,
                                                 toc_buf,
                                                 dt_buf,
-                                                stats
+                                                stats,
+                                                ann_pool[0..ann_pool_len],
+                                                ann_cards,
+                                                ann_card_count,
+                                                ann_snippets,
+                                                ann_snippet_count,
+                                                ann_spans
                                             );
                                             const usize st_toc = usize(stats[5]);
                                             const usize st_dt = usize(stats[6]);
@@ -2105,7 +2293,7 @@ i32 run_build_site(
                                             }
                                         } else if (span.slice_eq(pg_kind_mem[0..pg_kind_len], b"builtins")) {
                                             u32[8] lens = { 0, 0, 0, 0, 0, 0, 0, 0 };
-                                            const i64 count = site.rhn_doc_render_builtins_category(
+                                            const i64 count = site.render_builtins_category_annotated(
                                                 def_buf[0..def_len],
                                                 pg_spec_mem[0..pg_spec_len],
                                                 url_mem[0..url_len],
@@ -2115,7 +2303,13 @@ i32 run_build_site(
                                                 md_buf,
                                                 dt_buf,
                                                 search_buf,
-                                                lens
+                                                lens,
+                                                ann_pool[0..ann_pool_len],
+                                                ann_cards,
+                                                ann_card_count,
+                                                ann_snippets,
+                                                ann_snippet_count,
+                                                ann_spans
                                             );
                                             const usize b_html = usize(lens[1]);
                                             const usize b_toc = usize(lens[2]);
@@ -2512,6 +2706,9 @@ i32 run_cli() {
     u8[2048] doc_ir_dir;
     usize doc_ir_dir_len = 0;
     bool has_doc_ir = false;
+    u8[2048] annotations_path;
+    usize annotations_path_len = 0;
+    bool has_annotations = false;
     usize i = 1;
     while (i < argc)
     invariant i <= argc
@@ -2522,6 +2719,7 @@ i32 run_cli() {
     invariant out_agent_len <= out_agent.len
     invariant out_doctests_len <= out_doctests.len
     invariant doc_ir_dir_len <= doc_ir_dir.len
+    invariant annotations_path_len <= annotations_path.len
     decreases argc - i {
         if (!copy_cli_arg(i, arg_buf, arg_len)) {
             log_err(b"rhenium-doc: argument too long\n");
@@ -2574,6 +2772,12 @@ i32 run_cli() {
             }
             has_doc_ir = true;
             i = next_i + 1;
+        } else if (span.slice_eq(flag, b"--annotations") && next_i < argc) {
+            if (!copy_cli_arg(next_i, annotations_path, annotations_path_len) || annotations_path_len == 0) {
+                return 2;
+            }
+            has_annotations = true;
+            i = next_i + 1;
         } else {
             print_usage();
             return 2;
@@ -2593,7 +2797,9 @@ i32 run_cli() {
         out_agent[0..out_agent_len],
         out_doctests[0..out_doctests_len],
         doc_ir_dir[0..doc_ir_dir_len],
-        has_doc_ir
+        has_doc_ir,
+        annotations_path[0..annotations_path_len],
+        has_annotations
     );
 }
 

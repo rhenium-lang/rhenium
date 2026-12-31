@@ -117,7 +117,8 @@ namespace Rhenium
 			// `.rhcert` binary round-trip with ProofWitnessKind::RupProof
 			ProofCertificate pc;
 			pc.module_name = "rup.test";
-			pc.ir_hash     = 0xCAFEBABEULL;
+			for (std::size_t i = 0; i < pc.ir_hash.size(); ++i)
+				pc.ir_hash[i] = static_cast<std::uint8_t>(0xCAu ^ i);
 			ObligationCertificate ob;
 			ob.kind             = VerificationObligationKind::Assert;
 			ob.witness.kind     = ProofWitnessKind::RupProof;
@@ -127,6 +128,7 @@ namespace Rhenium
 			const auto bytes = SerializeProofCertificate(pc);
 			auto       round = DeserializeProofCertificate(bytes.data(), bytes.size(), err);
 			ASSERT_TRUE(round.has_value()) << err;
+			EXPECT_EQ(round->ir_hash, pc.ir_hash);
 			KernelVerifyOptions opts;
 			opts.strict_kernel = true;
 			const KernelVerifyResult kr = VerifyStandaloneCertificate(*round, opts);

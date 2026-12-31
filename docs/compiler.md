@@ -244,7 +244,7 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--emit-interface` / `--emit-interface=PATH`: emit a binary `.rhi` interface;
 - `--emit-certificate` / `--emit-certificate=PATH`: emit a binary `.rhcert`
   proof certificate verifiable offline by `rhenium-verify-cert`;
-- `--strict-kernel`: require 100% elementary kernel-verified witnesses (reject
+- `--minimal-tcb` (legacy alias `--strict-kernel`): require 100% elementary kernel-verified witnesses (reject
   all fallback `DomainStep`s);
 - `--emit-header` / `--emit-header=PATH`: generate a C/C++ declaration header;
 - `--static-library` / `--shared-library`: build a static or shared library;

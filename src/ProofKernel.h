@@ -3,6 +3,7 @@
 #include "Source.h"
 #include "VerificationIR.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -225,12 +226,12 @@ namespace Rhenium
 		ProofWitness               witness;
 	};
 
-	constexpr std::uint32_t kProofCertificateVersion = 4;
+	constexpr std::uint32_t kProofCertificateVersion = 5;
 
 	struct ProofCertificate
 	{
 		std::uint32_t                      format_version = kProofCertificateVersion;
-		std::uint64_t                      ir_hash        = 0;
+		std::array<std::uint8_t, 32>       ir_hash{};
 		std::string                        module_name;
 		std::vector<ObligationCertificate> obligations;
 	};
@@ -262,8 +263,9 @@ namespace Rhenium
 		std::vector<Diagnostic> diagnostics;
 	};
 
-	// Canonical structural hash binding a ProofCertificate to a VerificationModule.
-	std::uint64_t ComputeVerificationIRHash(const VerificationModule& module);
+	// Canonical full 256-bit SHA-256 structural hash binding a ProofCertificate
+	// to a VerificationModule (FIPS 180-4 SHA-256, zero truncation).
+	std::array<std::uint8_t, 32> ComputeVerificationIRHash(const VerificationModule& module);
 
 	// Independently verify a single Farkas / Branch-and-Bound / Disjunction proof tree.
 	bool VerifyFarkasCertificate(
@@ -309,7 +311,8 @@ namespace Rhenium
 		const KernelVerifyOptions& options = {}
 	);
 
-	// Binary `.rhcert` serialization (`"RCRT"` v4 + trailing 32-byte SHA-256 digest).
+	// Binary `.rhcert` serialization (`"RCRT"` v5 + 32-byte SHA-256 `ir_hash`
+	// + trailing 32-byte SHA-256 file digest).
 	std::vector<std::uint8_t> SerializeProofCertificate(const ProofCertificate& certificate);
 
 	std::optional<ProofCertificate> DeserializeProofCertificate(

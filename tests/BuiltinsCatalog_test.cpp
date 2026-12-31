@@ -639,7 +639,12 @@ requires l.has_bounded_tz(y)
 		{
 			std::string out;
 			for (const Diagnostic& d: diags)
-				out += d.message + "\n";
+			{
+				out += d.message;
+				if (!d.detail.empty())
+					out += " (" + d.detail + ")";
+				out += "\n";
+			}
 			return out;
 		};
 		ParseResult consumer_parsed = Parser(consumer_src).ParseModule();

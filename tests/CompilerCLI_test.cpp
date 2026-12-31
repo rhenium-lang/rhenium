@@ -1532,14 +1532,29 @@ void quantifier_proof() {
 			EXPECT_TRUE(fs::exists(ok_cert));
 		}
 
-		// 3. Both `--minimal-tcb` and legacy alias `--strict-kernel` reject DomainStep proofs.
+		// 3. Bounded quantifier now closes under `--minimal-tcb` with the self-hosted solver;
+		//    forcing `--smt-solver=none` triggers the `DomainStep` fallback, which passes default
+		//    `--check` and is rejected by both `--minimal-tcb` and legacy alias `--strict-kernel`.
+		{
+			std::istringstream input;
+			std::ostringstream output;
+			std::ostringstream error;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--minimal-tcb", dom_src.string()}, input, output, error),
+				0
+			) << error.str();
+		}
 		for (const char* flag: {"--minimal-tcb", "--strict-kernel"})
 		{
 			std::istringstream input;
 			std::ostringstream output;
 			std::ostringstream error;
-			EXPECT_EQ(RunCompilerCLI({"--check", flag, dom_src.string()}, input, output, error), 1)
-				<< flag;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--check", flag, "--smt-solver=none", dom_src.string()}, input, output, error
+				),
+				1
+			) << flag;
 			EXPECT_NE(error.str().find("strict kernel mode rejects"), std::string::npos)
 				<< flag << ": " << error.str();
 		}

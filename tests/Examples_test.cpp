@@ -3,14 +3,19 @@
 #include "Lexer.h"
 #include "Literals.h"
 #include "Parser.h"
+#include "ProofKernel.h"
+#include "Semantics.h"
 #include "Source.h"
+#include "VerificationIR.h"
 
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -242,6 +247,106 @@ namespace
 			EXPECT_TRUE(HasErrorContaining(result.diagnostics, invalid.expected_error));
 			EXPECT_FALSE(result.object_emitted);
 			EXPECT_FALSE(result.executable_linked);
+		}
+	}
+
+	TEST(RheniumExamples, StrictKernelAndStandaloneCertificates)
+	{
+		// All 12 curated public examples + all 6 clean-room microkernels MUST pass
+		// `--minimal-tcb` and standalone `rhenium-verify-cert --minimal-tcb` with
+		// `.rhcert` v5, non-zero 256-bit SHA-256 `ir_hash`, 0 `DomainStep`, 0 `ConstantEval`.
+		const char* sources[] = {
+			"examples/base64_codec.rhn",
+			"examples/binary_search.rhn",
+			"examples/chacha20_poly1305.rhn",
+			"examples/crc32.rhn",
+			"examples/floating_point.rhn",
+			"examples/foreign_exports.rhn",
+			"examples/gcd.rhn",
+			"examples/gregorian_to_julian_day.rhn",
+			"examples/n_choose_k.rhn",
+			"examples/parse_decimal.rhn",
+			"examples/tlv_packet.rhn",
+			"examples/utf8_validate.rhn",
+			"benchmarks/kernels/rhenium/adler32_scalar.rhn",
+			"benchmarks/kernels/rhenium/base64_decode.rhn",
+			"benchmarks/kernels/rhenium/binary_search.rhn",
+			"benchmarks/kernels/rhenium/crc32_scalar.rhn",
+			"benchmarks/kernels/rhenium/png_paeth_unfilter.rhn",
+			"benchmarks/kernels/rhenium/utf8_validate.rhn",
+		};
+
+		KernelVerifyOptions strict_opts;
+		strict_opts.strict_kernel = true;
+
+		for (const char* source_path: sources)
+		{
+			SCOPED_TRACE(source_path);
+			const std::string cert_path = TemporaryPath();
+			const std::string source    = Read(source_path);
+
+			CompileOptions options;
+			options.input_name                  = source_path;
+			options.check_only                  = true;
+			options.proof_options.strict_kernel = true;
+			options.certificate_path            = cert_path;
+
+			const CompileResult result = Compiler().Compile(source, options);
+			for (const Diagnostic& diagnostic: result.diagnostics)
+				EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error)
+					<< FormatDiagnostic(diagnostic, source_path, source);
+			ASSERT_TRUE(result.certificate_emitted) << source_path;
+
+			const std::string raw = Read(cert_path);
+			ASSERT_FALSE(raw.empty()) << source_path;
+
+			// Standalone `rhenium-verify-cert --minimal-tcb` CLI check.
+			{
+				std::ostringstream cli_out;
+				std::ostringstream cli_err;
+				EXPECT_EQ(
+					RunVerifyCertCLI({"--minimal-tcb", cert_path}, cli_out, cli_err),
+					0
+				) << source_path << ": " << cli_err.str();
+				EXPECT_NE(
+					cli_out.str().find("(v5, ir_hash=sha256:"),
+					std::string::npos
+				) << cli_out.str();
+				EXPECT_NE(
+					cli_out.str().find("status: VERIFIED (kernel-only, 0 prover-trusted steps)\n"),
+					std::string::npos
+				) << cli_out.str();
+				EXPECT_NE(cli_out.str().find(", const=0], domain_step=0)"), std::string::npos)
+					<< cli_out.str();
+			}
+			std::remove(cert_path.c_str());
+
+			std::string deserialize_err;
+			const auto  cert = DeserializeProofCertificate(
+                reinterpret_cast<const std::uint8_t*>(raw.data()),
+                raw.size(),
+                deserialize_err
+            );
+			ASSERT_TRUE(cert.has_value()) << source_path << ": " << deserialize_err;
+			EXPECT_EQ(cert->format_version, kProofCertificateVersion);
+			EXPECT_EQ(cert->format_version, 5u);
+			EXPECT_NE(cert->ir_hash, (std::array<std::uint8_t, 32>{}))
+				<< "256-bit SHA-256 ir_hash must be non-zero";
+			ASSERT_GT(cert->obligations.size(), 0u) << source_path;
+
+			for (const ObligationCertificate& ob: cert->obligations)
+			{
+				EXPECT_NE(ob.witness.kind, ProofWitnessKind::DomainStep) << source_path;
+				EXPECT_NE(ob.witness.kind, ProofWitnessKind::ConstantEval) << source_path;
+			}
+
+			const KernelVerifyResult standalone =
+				VerifyStandaloneCertificate(*cert, strict_opts);
+			EXPECT_TRUE(standalone.ok) << source_path;
+			EXPECT_EQ(standalone.domain_step_accepted, 0u) << source_path;
+			EXPECT_EQ(standalone.constant_verified, 0u) << source_path;
+			EXPECT_EQ(standalone.elementary_verified, cert->obligations.size())
+				<< source_path;
 		}
 	}
 }  // namespace

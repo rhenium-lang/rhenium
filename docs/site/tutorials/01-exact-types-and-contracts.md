@@ -5,11 +5,11 @@ section: Tutorials
 
 # 1. Exact Types and Contracts
 
-Rhenium eliminates the C integer promotion rules and undefined behavior that make low-level systems code fragile, while keeping C's familiar type-before-name syntax and zero-overhead machine representation.
+Rhenium eliminates the C integer promotion rules and undefined behavior that make low-level systems code fragile, while keeping C's familiar type-before-name syntax and direct machine representation.
 
 ## Exact-Width Integers and Contextual Literals
 
-Rhenium provides signed and unsigned integers of exact bit width: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `usize`, `isize`, plus arbitrary fixed widths (`u1` through `u64` and `i2` through `i64`—for example, `u6` holds `0..=63` and safely indexes a `T[64]` table without any bounds check).
+Rhenium provides signed and unsigned integers of exact bit width: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `usize`, `isize`, plus arbitrary exact widths `uN` (`u1`..`u65535`) and `iN` (`i2`..`i65535`)—for example, `u6` holds `0..=63` and safely indexes a `T[64]` table without any bounds check.
 
 Integer literals are **contextually typed**: they take the type required by their surrounding expression and are rejected at compile time if they do not fit. There are no silent integer promotions and no implicit narrowing conversions.
 
@@ -81,12 +81,29 @@ pub u32 bad_sum(u32 a, u32 b) {
 }
 ```
 
-## Slices, `const` Mutability, and `requires` Contracts
+## Slices, `const` Mutability, and Exact `requires` Bounds
 
 Slices (`const T[]` for read-only views, `T[]` for mutable views) carry their pointer and element length together. A `const` array or `const T[]` slice can never coerce to a mutable `T[]` slice.
 
+When proving accumulator overflow freedom, derive the precondition directly from the exact type maximum—for example, `usize(u32.max / 255)` (= 16,843,009 bytes) is the exact largest slice whose byte sum always fits in `u32`:
+
 ```rhenium check
 module tut.slices;
+
+/// Sum all bytes into a `u32` using the exact representable length bound.
+pub u32 sum_bytes(const u8[] data)
+requires data.len <= usize(u32.max / 255)
+ensures result <= u32(data.len) * 255
+{
+    u32 acc = 0;
+    for (usize i = 0; i < data.len; i++)
+    invariant i <= data.len
+    invariant acc <= u32(i) * 255
+    decreases data.len - i {
+        acc += u32(data[i]);
+    }
+    return acc;
+}
 
 /// Copy `count` bytes from `src[src_off..]` into `dst[dst_off..]`.
 pub void copy_window(
@@ -129,11 +146,11 @@ ensures result <= 40_000_000
 }
 ```
 
-## Loop `invariant` and `decreases`
+## Loop `invariant` and Optional `decreases`
 
-Every loop proves two properties:
+Loops support two verification clauses:
 
-1. **Inductive safety (`invariant`)**: facts preserved across every iteration (such as index bounds and running accumulator bounds).
-2. **Termination (`decreases`)**: a non-negative integer measure that strictly decreases on every iteration, preventing accidental infinite loops.
+1. **Inductive safety (`invariant`)**: facts preserved across every iteration (such as index bounds and running accumulator bounds) needed to prove array indexing and arithmetic safe.
+2. **Optional termination (`decreases`)**: when supplied, the prover verifies that the non-negative integer measure strictly decreases on every back-edge, ruling out infinite loops. Omitting `decreases` on ordinary executable loops leaves termination unchecked—useful for event loops or intentionally unbounded drivers (`decreases` is required on `lemma` loops and recursive `spec` functions).
 
 In the next tutorial, you will combine structs, tagged unions, sub-slices, linear `consume` handles, and `defer` to build a zero-copy binary parser.

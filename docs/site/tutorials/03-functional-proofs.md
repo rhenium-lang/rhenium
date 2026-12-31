@@ -14,7 +14,7 @@ Every `ensures` clause is verified against all return paths of the function and 
 ```rhenium check
 module tut.postconditions;
 
-/// Clamp `x` into `[lo, hi]` with proved range and monotonicity guarantees.
+/// Clamp `x` into `[lo, hi]` with proved range and in-range identity guarantees.
 pub i64 clamp_i64(i64 x, i64 lo, i64 hi)
 requires lo <= hi
 ensures result >= lo
@@ -80,7 +80,7 @@ ensures result == sat_add(b, a, cap)
 ```
 
 > [!TIP]
-> Use `assert` statements inside complex functions as intermediate proof checkpoints. Breaking a multi-step arithmetic derivation into two or three short `assert` steps keeps Tier-1 and Tier-2 proof times linear instead of triggering deep SMT search.
+> Use `assert` statements inside complex functions as intermediate proof checkpoints. Breaking a multi-step arithmetic derivation into two or three short `assert` steps keeps verification focused instead of triggering deep SMT search.
 
 ## Bounded `forall` Quantifiers Over Slices
 
@@ -119,10 +119,11 @@ ensures forall (usize k in 0 .. dst.len) dst[k] == src[k]
 
 ## Emitting and Checking `.rhcert` Proof Certificates
 
-To remove the main prover from your trusted computing base for critical arithmetic and bounds obligations, emit a `.rhcert` certificate and enforce `--strict-kernel`:
+Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from your trusted computing base by requiring elementary `ProofKernel` witnesses for every obligation (modules that rely on quantified or `spec`-heavy proofs stay in default mode, while arithmetic and bounds modules such as `examples/gcd.rhn` certify directly under `--minimal-tcb`):
 
 ```bash
-rheniumc --check --strict-kernel --emit-certificate=proof.rhcert my_module.rhn
+rheniumc --check --minimal-tcb --emit-certificate=proof.rhcert examples/gcd.rhn
+rhenium-verify-cert --minimal-tcb proof.rhcert
 ```
 
-In `--strict-kernel` mode, every proof obligation must produce an elementary witness checked by Rhenium's small, self-contained `ProofKernel` (using Farkas linear-programming certificates and interval/congruence checks). See **[Proof Kernel & TCB Boundaries](../concepts/02-proof-kernel-and-tcb.html)** for the full mathematical formulation.
+In `--minimal-tcb` mode, every proof obligation must produce an elementary witness checked by Rhenium's isolated `ProofKernel` (using Farkas linear-programming certificates and interval/congruence checks). See **[Proof Kernel & TCB Boundaries](../concepts/02-proof-kernel-and-tcb.html)** for the full mathematical formulation.

@@ -10,8 +10,8 @@ explicitly layered library tiers:
   by an opt-in C11 POSIX/Win32 runtime shim (`runtime/rhenium_os.c`). Programs
   that do not import `std.io` or `std.os` carry zero dependency on `librhenium_os`.
 
-Every `std.*` module is compiled with `--strict-kernel --no-abort-alloc --verify-translation`
-and verified offline by `rhenium-verify-cert --strict`.
+Every `std.*` module is compiled with `--minimal-tcb --no-abort-alloc --verify-translation`
+and verified offline by `rhenium-verify-cert --minimal-tcb`.
 
 ---
 

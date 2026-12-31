@@ -2,11 +2,246 @@
 //! Every entrypoint is pure, zero-`unsafe`, `--no-abort-alloc`-clean, and propagates every
 //! truncation or arena-exhaustion condition explicitly as a negative error code.
 module rdoc.site;
+import rdoc.annotations;
 import rdoc.buf;
 import rdoc.builtins;
 import rdoc.extract;
 import rdoc.highlight;
 import rdoc.markdown;
+/// Parse and render a Markdown document into HTML body (with precomputed hover spans + page-level
+/// `<details class="rhn-symbols">` cards), sticky right-sidebar TOC, and JSONL doctests.
+pub i64 render_markdown_body_annotated(
+    noalias const u8[] page_id,
+    noalias const u8[] md_src,
+    noalias u8[] html_out,
+    noalias u8[] toc_out,
+    noalias u8[] doctest_out,
+    noalias u32[] out_stats,
+    noalias const u8[] ann_pool,
+    noalias const annotations.HoverCard[] ann_cards,
+    u32 ann_card_count,
+    noalias const annotations.HoverSnippet[] ann_snippets,
+    u32 ann_snippet_count,
+    noalias const annotations.HoverSpan[] ann_spans
+)
+requires ann_pool.len <= 16_777_216
+requires usize(ann_card_count) <= ann_cards.len
+requires usize(ann_snippet_count) <= ann_snippets.len
+{
+    if (page_id.len > 256 || md_src.len > 16_777_216) {
+        return -1;
+    }
+    if (html_out.len > 16_777_216 || toc_out.len > 1_048_576 || doctest_out.len > 16_777_216) {
+        return -2;
+    }
+    u32 st_nodes = 0;
+    u32 st_headings = 0;
+    u32 st_code = 0;
+    u32 st_doctests = 0;
+    u32 st_has_math = 0;
+    u32 st_toc_bytes = 0;
+    u32 st_dt_bytes = 0;
+    defer {
+        if (out_stats.len >= 7) {
+            out_stats[0] = st_nodes;
+            out_stats[1] = st_headings;
+            out_stats[2] = st_code;
+            out_stats[3] = st_doctests;
+            out_stats[4] = st_has_math;
+            out_stats[5] = st_toc_bytes;
+            out_stats[6] = st_dt_bytes;
+        }
+    }
+    const usize arena_cap = 4096;
+    markdown.MdNode[arena_cap] arena else {
+        return -3;
+    };
+    bool arena_overflow = false;
+    const u32 n_nodes = markdown.parse_markdown(md_src, arena, arena_overflow);
+    if (arena_overflow) {
+        return -4;
+    }
+    const usize g2l_cap = annotations.kMaxCards;
+    u32[g2l_cap] g2l else {
+        return -3;
+    };
+    for (usize k = 0; k < g2l.len; k++)
+    invariant k <= g2l.len
+    decreases g2l.len - k {
+        g2l[k] = annotations.kNoCard;
+    }
+    const usize pc_cap = annotations.kMaxPageCards;
+    u32[pc_cap] page_cards else {
+        return -3;
+    };
+    u32 page_card_count = 0;
+    buf.BufCursor html_cur = { .pos = 0, .cap = html_out.len, .overflow = false };
+    buf.BufCursor toc_cur = { .pos = 0, .cap = toc_out.len, .overflow = false };
+    buf.BufCursor dt_cur = { .pos = 0, .cap = doctest_out.len, .overflow = false };
+    const markdown.RenderStats st = markdown.render_markdown_dom_annotated(
+        md_src,
+        arena,
+        n_nodes,
+        page_id,
+        html_out,
+        html_cur,
+        toc_out,
+        toc_cur,
+        doctest_out,
+        dt_cur,
+        ann_pool,
+        ann_snippets,
+        ann_snippet_count,
+        ann_spans,
+        ann_card_count,
+        g2l,
+        page_cards,
+        page_card_count
+    );
+    if (page_card_count > 0) {
+        markdown.render_page_symbols_html(
+            html_out,
+            html_cur,
+            ann_pool,
+            ann_cards,
+            ann_card_count,
+            page_cards,
+            page_card_count
+        );
+    }
+    st_nodes = st.node_count;
+    st_headings = st.heading_count;
+    st_code = st.code_block_count;
+    st_doctests = st.doctest_count;
+    st_has_math = st.has_math ? 1 : 0;
+    st_toc_bytes = toc_cur.pos <= 0xFFFF_FFFF ? u32(toc_cur.pos) : 0xFFFF_FFFF;
+    st_dt_bytes = dt_cur.pos <= 0xFFFF_FFFF ? u32(dt_cur.pos) : 0xFFFF_FFFF;
+    if (html_cur.overflow || toc_cur.overflow || dt_cur.overflow) {
+        return -5;
+    }
+    return i64(html_cur.pos);
+}
+
+/// Render a filtered category of `spec/builtins.def` with precomputed LSP hover cards.
+pub i64 render_builtins_category_annotated(
+    noalias const u8[] def_src,
+    noalias const u8[] category_filter,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    noalias u8[] toc_out,
+    noalias u8[] md_out,
+    noalias u8[] doctest_out,
+    noalias u8[] search_out,
+    noalias u32[] out_lens,
+    noalias const u8[] ann_pool,
+    noalias const annotations.HoverCard[] ann_cards,
+    u32 ann_card_count,
+    noalias const annotations.HoverSnippet[] ann_snippets,
+    u32 ann_snippet_count,
+    noalias const annotations.HoverSpan[] ann_spans
+)
+requires ann_pool.len <= 16_777_216
+requires usize(ann_card_count) <= ann_cards.len
+requires usize(ann_snippet_count) <= ann_snippets.len
+{
+    if (def_src.len > 16_777_216 || category_filter.len > 128 || page_url.len > 256 || section_label.len > 256) {
+        return -1;
+    }
+    if (
+        html_out.len > 16_777_216 || toc_out.len > 1_048_576 || md_out.len > 16_777_216 || doctest_out.len > 16_777_216 || search_out.len > 16_777_216
+    ) {
+        return -2;
+    }
+    const usize max_entries = 512;
+    builtins.BuiltinEntry[max_entries] entries else {
+        return -3;
+    };
+    bool overflow = false;
+    const u32 total = builtins.parse_builtins_def(def_src, entries, overflow);
+    if (overflow) {
+        return -4;
+    }
+    const usize g2l_cap = annotations.kMaxCards;
+    u32[g2l_cap] g2l else {
+        return -3;
+    };
+    for (usize k = 0; k < g2l.len; k++)
+    invariant k <= g2l.len
+    decreases g2l.len - k {
+        g2l[k] = annotations.kNoCard;
+    }
+    const usize pc_cap = annotations.kMaxPageCards;
+    u32[pc_cap] page_cards else {
+        return -3;
+    };
+    u32 page_card_count = 0;
+    buf.BufCursor h_cur = { .pos = 0, .cap = html_out.len, .overflow = false };
+    buf.BufCursor t_cur = { .pos = 0, .cap = toc_out.len, .overflow = false };
+    buf.BufCursor m_cur = { .pos = 0, .cap = md_out.len, .overflow = false };
+    buf.BufCursor d_cur = { .pos = 0, .cap = doctest_out.len, .overflow = false };
+    buf.BufCursor s_cur = { .pos = 0, .cap = search_out.len, .overflow = false };
+    bool saw_math = false;
+    const u32 emitted = builtins.emit_builtins_filtered_annotated(
+        def_src,
+        entries,
+        total,
+        category_filter,
+        page_url,
+        section_label,
+        html_out,
+        h_cur,
+        toc_out,
+        t_cur,
+        md_out,
+        m_cur,
+        doctest_out,
+        d_cur,
+        search_out,
+        s_cur,
+        saw_math,
+        ann_pool,
+        ann_snippets,
+        ann_snippet_count,
+        ann_spans,
+        ann_card_count,
+        g2l,
+        page_cards,
+        page_card_count
+    );
+    if (page_card_count > 0) {
+        markdown.render_page_symbols_html(
+            html_out,
+            h_cur,
+            ann_pool,
+            ann_cards,
+            ann_card_count,
+            page_cards,
+            page_card_count
+        );
+    }
+    if (out_lens.len >= 7) {
+        out_lens[0] = emitted;
+        out_lens[1] = h_cur.pos <= 0xFFFF_FFFF ? u32(h_cur.pos) : 0xFFFF_FFFF;
+        out_lens[2] = t_cur.pos <= 0xFFFF_FFFF ? u32(t_cur.pos) : 0xFFFF_FFFF;
+        out_lens[3] = m_cur.pos <= 0xFFFF_FFFF ? u32(m_cur.pos) : 0xFFFF_FFFF;
+        out_lens[4] = d_cur.pos <= 0xFFFF_FFFF ? u32(d_cur.pos) : 0xFFFF_FFFF;
+        out_lens[5] = s_cur.pos <= 0xFFFF_FFFF ? u32(s_cur.pos) : 0xFFFF_FFFF;
+        out_lens[6] = saw_math ? 1 : 0;
+    } else if (out_lens.len >= 6) {
+        out_lens[0] = emitted;
+        out_lens[1] = h_cur.pos <= 0xFFFF_FFFF ? u32(h_cur.pos) : 0xFFFF_FFFF;
+        out_lens[2] = t_cur.pos <= 0xFFFF_FFFF ? u32(t_cur.pos) : 0xFFFF_FFFF;
+        out_lens[3] = m_cur.pos <= 0xFFFF_FFFF ? u32(m_cur.pos) : 0xFFFF_FFFF;
+        out_lens[4] = d_cur.pos <= 0xFFFF_FFFF ? u32(d_cur.pos) : 0xFFFF_FFFF;
+        out_lens[5] = s_cur.pos <= 0xFFFF_FFFF ? u32(s_cur.pos) : 0xFFFF_FFFF;
+    }
+    if (h_cur.overflow || t_cur.overflow || m_cur.overflow || d_cur.overflow || s_cur.overflow) {
+        return -5;
+    }
+    return i64(emitted);
+}
+
 /// Parse and render a Markdown document into HTML body, sticky right-sidebar TOC, and JSONL doctests.
 /// Returns bytes written to `html_out` (>= 0) on success, or negative error code on truncation/overflow.
 /// `out_stats` (len >= 7): [nodes, headings, code_blocks, doctests, has_math, toc_bytes, doctest_bytes].

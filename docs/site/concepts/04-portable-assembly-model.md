@@ -7,21 +7,21 @@ section: Concepts
 
 Modern systems kernels—codecs, compressors, network parsers, and cryptographic primitives—sit in an uncomfortable gap between portable C (where compilers miss vector idioms and offer no memory/UB guarantees) and raw target-specific assembly (which is fast, unportable, and unverified).
 
-Rhenium occupies the middle ground: **first-class, statically verified low-level machine primitives** that lower predictably to optimal x86-64 and AArch64 instructions while remaining subject to the full bounds, overflow, `secret`, and translation-validation checks.
+Rhenium occupies the middle ground: **first-class, statically verified low-level machine primitives** that lower predictably to x86-64 and AArch64 instructions while remaining subject to the full bounds, overflow, `secret`, and translation-validation checks.
 
 ## Primitive Taxonomy
 
-Every low-level machine operation in Rhenium is a first-class compiler builtin specified once in `spec/builtins.def` with explicit prover obligations and per-architecture lowering:
+Every low-level machine operation in Rhenium is documented in the Rhenium Builtin Catalog (`spec/builtins.def`, 140 entries: 136 published builtins + 4 reserved slots) and implemented directly in the compiler with explicit prover obligations and per-architecture lowering (instructions marked with an extension name require that target feature; otherwise LLVM emits the portable baseline sequence):
 
 | Domain | Representative Builtins | x86-64 Lowering | AArch64 Lowering |
 | --- | --- | --- | --- |
-| Unaligned endian I/O | `load_le16/32/64`, `load_be16/32/64`, `store_le*`, `store_be*` | `mov` / `movbe` / `bswap` | `ldr` / `rev` / `str` |
+| Unaligned endian I/O | `load_le16/32/64`, `load_be16/32/64`, `store_le*`, `store_be*` | `mov` / `bswap` (`movbe` when enabled) | `ldr` / `rev` / `str` |
 | Wide & carry arithmetic | `mul_wide_u64`, `mul_wide_i64`, `addc_u64`, `subb_u64` | `mul`, `imul`, `adc`, `sbb` | `mul` + `umulh`, `adds`/`adcs` |
-| Bit manipulation | `clz32/64`, `ctz32/64`, `popcnt32/64`, `rotl32/64`, `bswap*` | `lzcnt`/`tzcnt`/`popcnt`/`rol` | `clz`/`rbit+clz`/`cnt`/`ror` |
+| Bit manipulation | `clz32/64`, `ctz32/64`, `popcnt32/64`, `rotl32/64`, `bswap*` | `bsr`/`bsf` (`lzcnt`/`tzcnt`/`popcnt` with BMI/POPCNT), `rol` | `clz`/`rbit+clz`/`cnt`/`ror` |
 | Carryless multiply | `clmul_u64`, `clmul_u64x2` | `pclmulqdq` (`pclmul`) | `pmull`/`pmull2` (`pmull`) |
-| Portable SIMD memory | `vload`, `vstore`, `vload_bytes`, `vstore_bytes`, `vbitcast` | `movdqu` / `vmovdqu` | `ld1` / `st1` |
-| SIMD arithmetic & masks | `vadd_sat`, `vsub_sat`, `vavg`, `vmin`, `vmax`, `==`/`<`/`>=`, `vselect` | `paddusb`, `pavgb`, `vpblendvb` | `uqadd`, `urhadd`, `bsl` |
-| Shuffles & reductions | `vshuffle`, `vpshufb`, `vmovemask`, `vsad`, `vhsum`, `vdot_*` | `pshufb`, `pmovmskb`, `vpsadbw`, `vpmaddubsw` | `tbl`, `uabd`+`addv`, `sdot` |
+| Portable SIMD memory | `vload`, `vstore`, `vload_bytes`, `vstore_bytes`, `vbitcast` | `movdqu` (128-bit) / `vmovdqu` (`avx2`) | `ld1` / `st1` |
+| SIMD arithmetic & masks | `vadd_sat`, `vsub_sat`, `vavg`, `vmin`, `vmax`, `==`/`<`/`>=`, `vselect` | `paddusb`, `pavgb`, `pand`/`pandn`/`por` (`vpblendvb` with `avx2`) | `uqadd`, `urhadd`, `bsl` |
+| Shuffles & reductions | `vshuffle`, `vpshufb`, `vmovemask`, `vsad`, `vhsum`, `vdot_*` | `pshufb` (`ssse3`), `pmovmskb`, `psadbw`, `vpmaddubsw` (`avx2`) | `tbl`, `uabd`+`addv`, `sdot` (`dotprod`) |
 
 ## Static Bounds Obligations for Vector Memory Access
 
@@ -33,7 +33,7 @@ For typed element loads `vload(V, slice, idx)` where `V` has lane count $L$ and 
 
 $$\text{idx} \le \text{slice.len} \;\land\; L \le \text{slice.len} - \text{idx}$$
 
-Because these obligations are proved statically, LLVM lowers `vload_bytes` directly to a single unaligned vector load (`movdqu` / `vmovdqu` / `ld1`) with zero runtime bounds guards.
+Because these obligations are proved statically, LLVM lowers `vload_bytes` directly to unaligned vector loads (`movdqu` / `ld1` for 128-bit vectors; single `vmovdqu` under `target_feature("avx2")` / `avx512f`, or split 128-bit loads on generic SSE2/NEON) with zero runtime bounds guards.
 
 ## Static CPU Feature Discharge (`target_feature` + `cpu_has`)
 
@@ -43,8 +43,8 @@ $$F(g) \;\subseteq\; F(f) \;\cup\; \text{DomFeatures}(p)$$
 
 where $\text{DomFeatures}(p)$ is the set of features proved true by dominating `cpu_has("feat")` branch conditions along every control-flow path reaching $p$.
 
-- On x86-64, `cpu_has("avx2")`, `cpu_has("avx512f")`, `cpu_has("pclmul")`, and `cpu_has("ssse3")` query cached CPUID flags once and fold to zero-overhead loads.
-- On AArch64, `cpu_has("pmull")` / `cpu_has("neon")` query hardware capabilities (and x86-only feature checks like `cpu_has("avx2")` fold cleanly to `false`, eliminating dead x86 paths at compile time while keeping the shared source portable).
+- On x86-64, `cpu_has("avx2")`, `cpu_has("avx512f")`, `cpu_has("pclmul")`, and `cpu_has("ssse3")` query cached CPUID flags via an inline helper.
+- On AArch64, `cpu_has("pmull")` / `cpu_has("neon")` query hardware capabilities via Linux `getauxval(AT_HWCAP)` (and x86-only feature checks like `cpu_has("avx2")` fold cleanly to `false`, eliminating dead x86 paths at compile time while keeping the shared source portable).
 
 ## Exact Lane Semantics Without Undefined Behavior
 
@@ -52,4 +52,22 @@ Unlike C intrinsics where lane shuffles or out-of-range shift counts can produce
 
 1. `vshuffle(a, b, i_0, ..., i_{L-1})` checks statically that every index satisfies $0 \le i_k < 2L$.
 2. Vector shifts check statically that every shift amount lies strictly in $[0, \text{lane\_bits} - 1]$.
-3. `vpshufb(table, idx)` enforces deterministic zeroing on indices with bit 7 set (`idx[k] & 0x80 != 0`), matching SSSE3 `pshufb` and masking indices safely on NEON `vtbl` so x86-64 and AArch64 produce bit-identical results on every input.
+3. `vpshufb(table, idx)` enforces deterministic zeroing on indices with bit 7 set (`idx[k] & 0x80 != 0`), matching SSSE3 `pshufb` and masking indices safely on AArch64 NEON `tbl` so x86-64 and AArch64 produce bit-identical results on every input.
+
+## No Rhenium Runtime Library: Object-Symbol Footprint
+
+Rhenium has no garbage collector, unwinder, scheduler, or language support library to link. Objects emitted with `rheniumc -O2 --mcpu=generic --emit-obj=...` introduce undefined external symbols (`nm -u`) **only** for the specific features a module uses:
+
+| Language / Library Feature Used | x86-64 `nm -u` | AArch64 `nm -u` | Notes |
+| --- | --- | --- | --- |
+| Pure arithmetic, slices, portable SIMD (`u8x16`), `secret`, `export c` | *(empty — 0 symbols)* | *(empty — 0 symbols)* | 100% freestanding native objects |
+| Bulk byte copy / fill (`std.core.span`, `std.core.buf`) | `memcpy`, `memset` (`memmove`) | `memcpy`, `memset` (`memmove`) | Standard freestanding LLVM builtins (same as `-ffreestanding` C) |
+| `float16` arithmetic | `__extendhfsf2`, `__truncsfhf2` | *(empty — 0 symbols)* | Compiler-rt / libgcc soft-half helpers on generic x86-64 |
+| `float128` arithmetic & 128-bit division | `__addtf3`, `__multf3`, `__udivti3` | `__addtf3`, `__multf3`, `__udivti3` | Standard compiler-rt / libgcc helpers |
+| Float math without generic HW instruction (`floor`, `round`, `vfma`) | `floor`, `round`, `fmaf` | *(empty for `floor`)* | `libm` calls on generic SSE2 (`frintm` is native on AArch64) |
+| Runtime CPU detection (`cpu_has`) | *(empty — 0 symbols)* | `getauxval` | Inline `cpuid`+`xgetbv` on x86-64; Linux `getauxval(AT_HWCAP)` on AArch64 |
+| Fallible runtime array (`T[n] buf else { ... };`, `--no-abort-alloc`) | `calloc`, `free` | `calloc`, `free` | Allocator-only; zero `abort` |
+| Infallible runtime array (`T[n] buf;`, no `else`) | `calloc`, `free`, `abort` | `calloc`, `free`, `abort` | Adds `abort` on OOM (forbidden globally by `--no-abort-alloc`) |
+| Predeclared hosted output (`print`, `eprint`, `write_stdout`, `write_stderr`) | `write` | `write` | Lowers directly to POSIX `write(2)` |
+| Layer-2 `std.io` & `std.os` | `rhn_os_*` | `rhn_os_*` | Opt-in C11 shim (`runtime/rhenium_os.c`) |
+| Linked executable (`rheniumc -O2 app.rhn -o app`) | `libc.so.6`, `libm.so.6` (`ldd`) | `libc.so.6`, `libm.so.6` (`ldd`) | Host CC driver links CRT, `libc`, and `-lm`; use `--emit-obj` for freestanding links |

@@ -3012,7 +3012,13 @@ namespace Rhenium
 					SmtQuery&,
 					const std::function<SmtExprId(TermId)>&,
 					const std::function<SmtExprId(TermId)>&
-				)>&                        build_goal
+				)>&                        build_goal,
+				const std::function<void(
+					SmtQuery&,
+					const std::function<SmtExprId(TermId)>&,
+					const std::function<SmtExprId(TermId)>&,
+					bool
+				)>&                        add_extra_premises = {}
 			);
 			SmtFallbackOutcome TrySmtConditionFallback(
 				VerificationObligationKind kind,
@@ -3698,15 +3704,30 @@ namespace Rhenium
 							factor   = &right;
 							variable = &left;
 						}
-						if (!factor || !variable || !variable->known)
+						if (!factor || !variable)
 							return Congruence::Unknown();
+						if (factor->residue == 0)
+							return Congruence::Exact(0);
+						if (!variable->known)
+							return factor->residue > 1
+							         ? Congruence{true, factor->residue, 0}
+							         : Congruence::Unknown();
 						if (variable->modulus == 0)
 						{
-							if (factor->residue != 0
-							    && variable->residue
-							           > std::numeric_limits<std::uint64_t>::max() / factor->residue)
+							if (variable->residue
+							    > std::numeric_limits<std::uint64_t>::max() / factor->residue)
 								return Congruence::Unknown();
 							return Congruence::Exact(variable->residue * factor->residue);
+						}
+						if (variable->modulus
+						    <= std::numeric_limits<std::uint64_t>::max() / factor->residue)
+						{
+							const std::uint64_t m = variable->modulus * factor->residue;
+							return Congruence{
+								true,
+								m,
+								multiply_modulo(variable->residue, factor->residue, m),
+							};
 						}
 						return Congruence{
 							true,
@@ -8626,7 +8647,13 @@ namespace Rhenium
 				SmtQuery&,
 				const std::function<SmtExprId(TermId)>&,
 				const std::function<SmtExprId(TermId)>&
-			)>&                        build_goal
+			)>&                        build_goal,
+			const std::function<void(
+				SmtQuery&,
+				const std::function<SmtExprId(TermId)>&,
+				const std::function<SmtExprId(TermId)>&,
+				bool
+			)>&                        add_extra_premises
 		)
 		{
 			SmtFallbackOutcome out;
@@ -8648,7 +8675,8 @@ namespace Rhenium
 					case TermOperation::Constant:
 					case TermOperation::Place:
 					case TermOperation::Length:
-					case TermOperation::Opaque: return true;
+					case TermOperation::Opaque:
+					case TermOperation::SpecCall: return true;
 					case TermOperation::Convert:
 						{
 							const VerificationType* dst = Type(t->type);
@@ -8685,11 +8713,15 @@ namespace Rhenium
 			// pass_mode:
 			//   0 = direct pure-linear slice (value_sources + both_only + reverse value_sources bridge)
 			//   1 = pure-linear with bounded per-leaf frontier expansion
-			//   2 = full pass (with composite intervals, !=, nonzero, disjunctions, ITE)
+			//   2 = focused extra-premises pass WITHOUT spec base-case splits (minimal splits!)
+			//   3 = focused extra-premises pass WITH spec base-case splits
+			//   4 = full pass (with composite intervals, !=, nonzero, disjunctions, ITE)
 			auto run_pass = [&](int pass_mode, SmtFallbackOutcome& pass_out) -> bool
 			{
-				const bool direct_only = (pass_mode == 0);
-				const bool linear_only = (pass_mode <= 1);
+				const bool direct_only       = (pass_mode == 0 || pass_mode == 2 || pass_mode == 3);
+				const bool linear_only       = (pass_mode <= 1);
+				const bool focused_extra     = (pass_mode == 2 || pass_mode == 3);
+				const bool include_spec_base = (pass_mode >= 3);
 				pass_out               = SmtFallbackOutcome{};
 				SmtQuery query;
 				query.obligation_kind = VerificationObligationKindName(kind);
@@ -9100,6 +9132,21 @@ namespace Rhenium
 							}
 							break;
 						}
+					case TermOperation::FloatIsFinite:
+					case TermOperation::FloatEqual:
+					case TermOperation::FloatNotEqual:
+					case TermOperation::FloatLess:
+					case TermOperation::FloatLessEqual:
+					case TermOperation::FloatGreater:
+					case TermOperation::FloatGreaterEqual:
+						{
+							const Interval bv = EvaluateTerm(tid, facts);
+							if (bv.known && bv.lower == bv.upper)
+								e = query.BoolConst(bv.lower != 0);
+							else if (translating_goal)
+								has_approximated_leaf = true;
+							break;
+						}
 					case TermOperation::SpecCall:
 						has_ite_or_spec = true;
 						e = get_or_add_leaf(tid, true);
@@ -9149,6 +9196,8 @@ namespace Rhenium
 			if (goal_expr == kInvalidSmtExpr)
 				return false;
 			query.SetGoal(goal_expr);
+			if (add_extra_premises && !linear_only)
+				add_extra_premises(query, translate_val, translate_len, include_spec_base);
 
 			// Helper: collect all canonical leaf TermIds referenced inside a term DAG.
 			auto touches_relevant = [&](TermId root) -> bool
@@ -9220,7 +9269,8 @@ namespace Rhenium
 			};
 
 			std::size_t       added_premises = 0;
-			const std::size_t kMaxPremises   = direct_only ? 48u : (linear_only ? 64u : 128u);
+			const std::size_t kMaxPremises =
+				focused_extra ? 36u : (direct_only ? 48u : (linear_only ? 64u : 128u));
 			std::unordered_set<std::uint64_t> seen_le;
 			std::unordered_set<std::uint64_t> seen_lt;
 			std::unordered_set<TermId>        seen_composite_iv;
@@ -9278,7 +9328,9 @@ namespace Rhenium
 				return false;
 			};
 
-			for (unsigned hop = 0; hop < 3 && added_premises < kMaxPremises; ++hop)
+			const unsigned max_hops = focused_extra ? 2u : (linear_only ? 3u : 4u);
+			std::unordered_set<std::uint64_t> seen_disj;
+			for (unsigned hop = 0; hop < max_hops && added_premises < kMaxPremises; ++hop)
 			{
 				const std::size_t prev_leaves = relevant_leaves.size();
 
@@ -9387,24 +9439,27 @@ namespace Rhenium
 								++added_premises;
 							}
 						}
-						if (const TermId* lt_seq = facts.less_than_length.Get(leaf);
-						    lt_seq && *lt_seq != InvalidTerm && added_premises < kMaxPremises)
+						if (!focused_extra)
 						{
-							const SmtExprId len_e = translate_len(*lt_seq);
-							if (len_e != kInvalidSmtExpr)
+							if (const TermId* lt_seq = facts.less_than_length.Get(leaf);
+							    lt_seq && *lt_seq != InvalidTerm && added_premises < kMaxPremises)
 							{
-								query.AddPremise(query.Binary(SmtExprKind::Lt, leaf_e, len_e));
-								++added_premises;
+								const SmtExprId len_e = translate_len(*lt_seq);
+								if (len_e != kInvalidSmtExpr)
+								{
+									query.AddPremise(query.Binary(SmtExprKind::Lt, leaf_e, len_e));
+									++added_premises;
+								}
 							}
-						}
-						if (const TermId* le_seq = facts.at_most_length.Get(leaf);
-						    le_seq && *le_seq != InvalidTerm && added_premises < kMaxPremises)
-						{
-							const SmtExprId len_e = translate_len(*le_seq);
-							if (len_e != kInvalidSmtExpr)
+							if (const TermId* le_seq = facts.at_most_length.Get(leaf);
+							    le_seq && *le_seq != InvalidTerm && added_premises < kMaxPremises)
 							{
-								query.AddPremise(query.Binary(SmtExprKind::Le, leaf_e, len_e));
-								++added_premises;
+								const SmtExprId len_e = translate_len(*le_seq);
+								if (len_e != kInvalidSmtExpr)
+								{
+									query.AddPremise(query.Binary(SmtExprKind::Le, leaf_e, len_e));
+									++added_premises;
+								}
 							}
 						}
 					}
@@ -9412,7 +9467,8 @@ namespace Rhenium
 					if (const TermId* src = facts.value_sources.Get(leaf);
 					    src && *src != InvalidTerm && *src != leaf
 					    && ((is_b && is_bool_term(*src)) || (!is_b && is_int_term(*src)))
-					    && (!linear_only || (!is_b && is_pure_linear_term(is_pure_linear_term, *src, 0)))
+					    && ((!linear_only && !focused_extra)
+					        || (!is_b && is_pure_linear_term(is_pure_linear_term, *src, 0)))
 					    && added_premises < kMaxPremises)
 					{
 						const SmtExprId src_e = translate_term(*src, 0);
@@ -9475,6 +9531,112 @@ namespace Rhenium
 							if (lsrc_e != kInvalidSmtExpr && lsrc_e != leaf_e)
 							{
 								query.AddPremise(query.Binary(SmtExprKind::Eq, leaf_e, lsrc_e));
+								++added_premises;
+							}
+						}
+					}
+					// Sound UF congruence pull-in for pure `SpecCall` leaves:
+					// if `facts` knows intervals or relations on another `SpecCall` term `other`
+					// calling the same function whose arguments are proved equal to `leaf`'s,
+					// pull `other` into the query via `leaf == other`!
+					if (lt && lt->operation == TermOperation::SpecCall
+					    && added_premises < kMaxPremises)
+					{
+						const FunctionId target_fn = lt->function;
+						std::size_t      uf_pulled = 0;
+						auto try_pull_spec = [&](TermId raw_cand)
+						{
+							if (uf_pulled >= 6 || added_premises >= kMaxPremises)
+								return;
+							const TermId cand = CanonicalAlias(raw_cand, facts);
+							if (cand == leaf)
+								return;
+							const Term* ct = m_terms.Get(cand);
+							if (!ct || ct->operation != TermOperation::SpecCall
+							    || ct->function != target_fn)
+								return;
+							if (!TermsCongruent(leaf, cand, facts))
+								return;
+							if (!seen_le.insert(pair_key(leaf, cand)).second)
+								return;
+							seen_le.insert(pair_key(cand, leaf));
+							const SmtExprId ce = translate_term(cand, 0);
+							if (ce != kInvalidSmtExpr && ce != leaf_e)
+							{
+								query.AddPremise(query.Binary(SmtExprKind::Eq, leaf_e, ce));
+								++added_premises;
+								++uf_pulled;
+							}
+						};
+						for (const auto& [lhs, rhs]: facts.less_equal)
+						{
+							try_pull_spec(lhs);
+							try_pull_spec(rhs);
+						}
+						for (const auto& [lhs, rhs]: facts.less_than)
+						{
+							try_pull_spec(lhs);
+							try_pull_spec(rhs);
+						}
+						for (TermId k: facts.intervals.Keys())
+							try_pull_spec(k);
+					}
+					// Sound universal instantiation for relevant `Element(seq, idx)` leaves
+					// (e.g. `dp[column]` and `dp[column - 1]` in `dp[column] += dp[column - 1]`):
+					// if `facts.forall_facts` proves `forall v in [lo, hi]. body(v)` and `idx`
+					// is provably in `[lo, hi]`, instantiate `body[v := idx]` into the query!
+					if (!linear_only && lt && lt->operation == TermOperation::Element
+					    && added_premises < kMaxPremises && !facts.forall_facts.empty())
+					{
+						const TermId elem_seq = CanonicalAlias(lt->left, facts);
+						const TermId elem_idx = CanonicalAlias(lt->right, facts);
+						for (const Facts::ForallFact& ff: facts.forall_facts)
+						{
+							if (added_premises >= kMaxPremises)
+								break;
+							// Check if `ff.body` mentions `Element(elem_seq, ...)`.
+							bool touches_seq = false;
+							{
+								std::array<TermId, 64> stk{};
+								std::size_t            sp = 0;
+								stk[sp++]                 = ff.body;
+								while (sp != 0)
+								{
+									const Term* tn = m_terms.Get(stk[--sp]);
+									if (!tn)
+										continue;
+									if (tn->operation == TermOperation::Element
+									    && CanonicalAlias(tn->left, facts) == elem_seq)
+									{
+										touches_seq = true;
+										break;
+									}
+									if (tn->left != InvalidTerm && sp < stk.size())
+										stk[sp++] = tn->left;
+									if (tn->right != InvalidTerm && sp < stk.size())
+										stk[sp++] = tn->right;
+								}
+							}
+							if (!touches_seq)
+								continue;
+							const bool in_lo = ProvesTermLessEqual(ff.lo, elem_idx, facts);
+							const bool in_hi = ff.inclusive
+							                     ? ProvesTermLessEqual(elem_idx, ff.hi, facts)
+							                     : ProveStrictLess(elem_idx, ff.hi, facts);
+							if (!in_lo || !in_hi)
+								continue;
+							Substitution sub;
+							sub.Add(PlaceKey{ff.owner, ff.var_place}, elem_idx);
+							BoundedTermRewrite rw;
+							TermId             inst_body =
+								SubstituteSummaryTerm(ff.body, ff.owner, sub, rw, true);
+							if (inst_body == InvalidTerm || rw.exhausted)
+								continue;
+							inst_body = SimplifyAdditiveTerm(inst_body);
+							const SmtExprId be = translate_term(inst_body, 0);
+							if (be != kInvalidSmtExpr && is_bool_expr(be))
+							{
+								query.AddPremise(be);
 								++added_premises;
 							}
 						}
@@ -9545,7 +9707,8 @@ namespace Rhenium
 						case TermOperation::Constant:
 						case TermOperation::Place:
 						case TermOperation::Length:
-						case TermOperation::Opaque: return 0;
+						case TermOperation::Opaque:
+						case TermOperation::SpecCall: return 0;
 						case TermOperation::Convert:
 							return !t->is_wrapping ? self(self, t->left, cap) : 2;
 						case TermOperation::Negate:
@@ -9671,7 +9834,18 @@ namespace Rhenium
 						const SmtExprId b = as_int_expr(translate_term(cr, 0));
 						if (a != kInvalidSmtExpr && b != kInvalidSmtExpr)
 						{
-							query.AddPremise(query.Binary(SmtExprKind::Lt, a, b));
+							const std::uint64_t gap = CommonCongruenceGap(
+								EvaluateCongruence(cl, facts), EvaluateCongruence(cr, facts));
+							if (gap > 1 && gap <= 1024)
+								query.AddPremise(query.Binary(
+									SmtExprKind::Le,
+									query.Binary(
+										SmtExprKind::Add,
+										a,
+										query.IntConst(static_cast<SmtInt128>(gap))),
+									b));
+							else
+								query.AddPremise(query.Binary(SmtExprKind::Lt, a, b));
 							++added_premises;
 							if (!both_only)
 								++leaf_edges[tl ? rl : rr];
@@ -9774,7 +9948,7 @@ namespace Rhenium
 							))
 							continue;
 						bool want = (relevant_leaves.count(cl) != 0);
-						if (!want && touches_relevant(cr))
+						if (!want && !focused_extra && touches_relevant(cr))
 						{
 							if (const TermId* le_s = facts.at_most_length.Get(cl);
 							    le_s && touches_relevant(m_terms.Intern(Term{
@@ -9832,7 +10006,7 @@ namespace Rhenium
 				// where `next_lits <= cl_lits.len`): if an unreferenced Place `k` has a
 				// pure-linear source touching relevant leaves AND participates in a
 				// `less_equal` / `less_than` with a relevant leaf, pull `k == src` in!
-				if (hop <= 1 && added_premises < kMaxPremises)
+				if (!focused_extra && hop <= 1 && added_premises < kMaxPremises)
 				{
 					std::size_t rev_added = 0;
 					for (TermId cand: facts.value_sources.Keys())
@@ -10026,14 +10200,55 @@ namespace Rhenium
 							++added_premises;
 						}
 					}
-					if (hop == 0)
+					if (hop <= 1)
 					{
 						for (const auto& [d1, d2]: facts.disjunctions)
 						{
 							if (added_premises >= kMaxPremises)
 								break;
-							if (!is_bool_term(d1) || !is_bool_term(d2)
-							    || (!touches_relevant(d1) && !touches_relevant(d2)))
+							if (!is_bool_term(d1) || !is_bool_term(d2))
+								continue;
+							if (focused_extra
+							        ? (!touches_relevant(d1) || !touches_relevant(d2))
+							        : (!touches_relevant(d1) && !touches_relevant(d2)))
+								continue;
+							if (focused_extra)
+							{
+								// In focused mode, keep only disjunctions whose leaves are
+								// already relevant (prevents dragging in unrelated variables!).
+								bool all_in = true;
+								auto check_leaves = [&](TermId root)
+								{
+									std::array<TermId, 32> stk{};
+									std::size_t            sp = 0;
+									stk[sp++]                 = root;
+									while (sp != 0 && all_in)
+									{
+										const TermId c = CanonicalAlias(stk[--sp], facts);
+										const Term*  t = m_terms.Get(c);
+										if (!t || t->operation == TermOperation::Constant)
+											continue;
+										if (t->operation == TermOperation::Place
+										    || t->operation == TermOperation::Opaque
+										    || t->operation == TermOperation::SpecCall
+										    || t->operation == TermOperation::Element)
+										{
+											if (relevant_leaves.count(c) == 0)
+												all_in = false;
+											continue;
+										}
+										if (t->left != InvalidTerm && sp < stk.size())
+											stk[sp++] = t->left;
+										if (t->right != InvalidTerm && sp < stk.size())
+											stk[sp++] = t->right;
+									}
+								};
+								check_leaves(d1);
+								check_leaves(d2);
+								if (!all_in)
+									continue;
+							}
+							if (!seen_disj.insert(pair_key(d1, d2)).second)
 								continue;
 							const SmtExprId a = translate_term(d1, 0);
 							const SmtExprId b = translate_term(d2, 0);
@@ -10100,6 +10315,183 @@ namespace Rhenium
 									query.Binary(SmtExprKind::Le, leaf_e, query.IntConst(liv->upper)));
 								++flush_added;
 							}
+						}
+					}
+				}
+			}
+
+			// Sound post-BFS congruence tightening across all discovered relevant leaves:
+			// if `a ≡ b (mod g)` (`g > 1`) and `a < b`, then `a + g <= b` (pure linear!).
+			if (relevant_leaves.size() >= 2 && relevant_leaves.size() <= 32)
+			{
+				auto eval_leaf_cong = [&](TermId t) -> Congruence
+				{
+					Congruence cg = EvaluateCongruence(t, facts);
+					if (cg.known)
+						return cg;
+					const Term* tn = m_terms.Get(t);
+					if (tn && tn->operation == TermOperation::Length)
+					{
+						const TermId seq = CanonicalAlias(tn->left, facts);
+						for (TermId k: facts.congruences.Keys())
+						{
+							const Term* kn = m_terms.Get(k);
+							if (kn && kn->operation == TermOperation::Length
+							    && CanonicalAlias(kn->left, facts) == seq)
+							{
+								if (const Congruence* kcg = facts.congruences.Get(k);
+								    kcg && kcg->known)
+									return *kcg;
+							}
+						}
+					}
+					return Congruence::Unknown();
+				};
+				std::vector<std::pair<TermId, Congruence>> cong_leaves;
+				for (TermId leaf: relevant_leaves)
+				{
+					const Congruence cg = eval_leaf_cong(leaf);
+					if (cg.known && cg.modulus > 1 && cg.modulus <= 1024)
+						cong_leaves.emplace_back(leaf, cg);
+				}
+				std::size_t cong_added = 0;
+				for (std::size_t i = 0; i < cong_leaves.size() && cong_added < 12; ++i)
+				{
+					for (std::size_t j = 0; j < cong_leaves.size() && cong_added < 12; ++j)
+					{
+						if (i == j)
+							continue;
+						const std::uint64_t gap =
+							CommonCongruenceGap(cong_leaves[i].second, cong_leaves[j].second);
+						if (gap <= 1 || gap > 1024)
+							continue;
+						const TermId a_tid = cong_leaves[i].first;
+						const TermId b_tid = cong_leaves[j].first;
+						// For Length terms with Invalid type, also check typed Length in `facts`.
+						auto proves_lt = [&](TermId x, TermId y) -> bool
+						{
+							if (ProveStrictLess(x, y, facts))
+								return true;
+							const Term* yn = m_terms.Get(y);
+							if (yn && yn->operation == TermOperation::Length)
+							{
+								const TermId seq = CanonicalAlias(yn->left, facts);
+								if (ProvesTermBelowLength(x, seq, facts))
+									return true;
+							}
+							if (const Term* xn = m_terms.Get(x))
+							{
+								const Term   xcopy = *xn;
+								const TermId one   = m_terms.Intern(Term{
+                                    TermOperation::Constant,
+                                    InvalidTerm,
+                                    InvalidTerm,
+                                    xcopy.type,
+                                    xcopy.function,
+                                    PlaceId::Invalid(),
+                                    1,
+                                    false,
+                                });
+								const TermId succ = m_terms.Intern(Term{
+									TermOperation::Add,
+									x,
+									one,
+									xcopy.type,
+									xcopy.function,
+									PlaceId::Invalid(),
+									0,
+									false,
+								});
+								if (ProvesTermLessEqual(succ, y, facts))
+									return true;
+							}
+							return false;
+						};
+						if (!proves_lt(a_tid, b_tid))
+							continue;
+						const SmtExprId ae = as_int_expr(translate_term(a_tid, 0));
+						const SmtExprId be = as_int_expr(translate_term(b_tid, 0));
+						if (ae != kInvalidSmtExpr && be != kInvalidSmtExpr && ae != be)
+						{
+							query.AddPremise(query.Binary(
+								SmtExprKind::Le,
+								query.Binary(
+									SmtExprKind::Add,
+									ae,
+									query.IntConst(static_cast<SmtInt128>(gap))),
+								be));
+							++cong_added;
+						}
+					}
+				}
+			}
+
+			// Sound UF & Array-Element congruence across all discovered leaves in `relevant_leaves`:
+			// 1) Two `SpecCall` leaves of the same function with congruent args => `s1 == s2`.
+			// 2) Two `Element(seq, idx)` leaves on the same canonical array with congruent
+			//    indices (ignoring `Term::function` / widening `Convert` differences!) => `e1 == e2`.
+			{
+				std::vector<TermId> spec_leaves;
+				std::vector<TermId> elem_leaves;
+				for (TermId leaf: relevant_leaves)
+				{
+					const Term* lt = m_terms.Get(leaf);
+					if (lt && lt->operation == TermOperation::SpecCall)
+						spec_leaves.push_back(leaf);
+					else if (lt && lt->operation == TermOperation::Element)
+						elem_leaves.push_back(leaf);
+				}
+				std::size_t uf_pairs = 0;
+				for (std::size_t i = 0; i < spec_leaves.size() && uf_pairs < 16; ++i)
+				{
+					const Term* t1 = m_terms.Get(spec_leaves[i]);
+					if (!t1)
+						continue;
+					for (std::size_t j = i + 1; j < spec_leaves.size() && uf_pairs < 16; ++j)
+					{
+						const Term* t2 = m_terms.Get(spec_leaves[j]);
+						if (!t2 || t2->function != t1->function)
+							continue;
+						if (!TermsCongruent(spec_leaves[i], spec_leaves[j], facts))
+							continue;
+						if (!seen_le.insert(pair_key(spec_leaves[i], spec_leaves[j])).second)
+							continue;
+						seen_le.insert(pair_key(spec_leaves[j], spec_leaves[i]));
+						const SmtExprId e1 = translate_term(spec_leaves[i], 0);
+						const SmtExprId e2 = translate_term(spec_leaves[j], 0);
+						if (e1 != kInvalidSmtExpr && e2 != kInvalidSmtExpr && e1 != e2)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Eq, e1, e2));
+							++uf_pairs;
+						}
+					}
+				}
+				for (std::size_t i = 0; i < elem_leaves.size() && uf_pairs < 24; ++i)
+				{
+					const Term* t1 = m_terms.Get(elem_leaves[i]);
+					if (!t1)
+						continue;
+					const TermId s1 = CanonicalAlias(t1->left, facts);
+					const TermId i1 = UnwrapValuePreservingConvert(t1->right, facts);
+					for (std::size_t j = i + 1; j < elem_leaves.size() && uf_pairs < 24; ++j)
+					{
+						const Term* t2 = m_terms.Get(elem_leaves[j]);
+						if (!t2)
+							continue;
+						if (CanonicalAlias(t2->left, facts) != s1)
+							continue;
+						const TermId i2 = UnwrapValuePreservingConvert(t2->right, facts);
+						if (!TermsCongruent(i1, i2, facts))
+							continue;
+						if (!seen_le.insert(pair_key(elem_leaves[i], elem_leaves[j])).second)
+							continue;
+						seen_le.insert(pair_key(elem_leaves[j], elem_leaves[i]));
+						const SmtExprId e1 = translate_term(elem_leaves[i], 0);
+						const SmtExprId e2 = translate_term(elem_leaves[j], 0);
+						if (e1 != kInvalidSmtExpr && e2 != kInvalidSmtExpr && e1 != e2)
+						{
+							query.AddPremise(query.Binary(SmtExprKind::Eq, e1, e2));
+							++uf_pairs;
 						}
 					}
 				}
@@ -10205,8 +10597,8 @@ namespace Rhenium
 				);
 				return true;
 			}
-			if (!linear_only && smt_res.verdict == SmtVerdict::Sat && !has_approximated_leaf
-			    && !smt_res.model.empty())
+			if (!linear_only && !focused_extra && smt_res.verdict == SmtVerdict::Sat
+			    && !has_approximated_leaf && !smt_res.model.empty())
 			{
 				++m_result.statistics.smt_counterexamples;
 				pass_out.counterexample.reserve(smt_res.model.size());
@@ -10214,18 +10606,22 @@ namespace Rhenium
 					pass_out.counterexample.emplace_back(entry.name, entry.value);
 				return false;
 			}
-			if (!linear_only)
+			if (!linear_only && !focused_extra)
 				++m_result.statistics.smt_unknowns;
 			return false;
 			};
 
 			// Fast Tier-2a0 direct pure-linear slice, then Tier-2a1 per-leaf frontier
-			// pure-linear slice, then full pass (with composite intervals, !=, ITE, disjunctions).
+			// pure-linear slice, then focused extra-premises passes (if provided), then full pass.
 			if (run_pass(0, out))
 				return out;
 			if (run_pass(1, out))
 				return out;
-			(void)run_pass(2, out);
+			if (add_extra_premises && run_pass(2, out))
+				return out;
+			if (add_extra_premises && run_pass(3, out))
+				return out;
+			(void)run_pass(4, out);
 			return out;
 		}
 
@@ -10235,6 +10631,468 @@ namespace Rhenium
 			const Facts&               facts
 		)
 		{
+			const TermId cond_canon = CanonicalAlias(condition, facts);
+			const Term*  cond_node  = m_terms.Get(cond_canon);
+			if (cond_node && cond_node->operation == TermOperation::Forall)
+			{
+				const Term   fc     = *cond_node;
+				const Term*  bounds = m_terms.Get(fc.right);
+				if (!bounds || bounds->operation != TermOperation::Choice
+				    || fc.left == InvalidTerm || bounds->left == InvalidTerm
+				    || bounds->right == InvalidTerm)
+					return {};
+				const TermId lo        = CanonicalAlias(bounds->left, facts);
+				const TermId hi        = CanonicalAlias(bounds->right, facts);
+				const TermId body      = fc.left;
+				const bool   inclusive = (fc.value != 0);
+				const TermId sk        = m_terms.Place(fc.function, fc.place);
+				if (sk == InvalidTerm)
+					return {};
+
+				Facts sk_facts = facts;
+				sk_facts.live_places.Set(sk, 1);
+				if (const VerificationType* sk_ty = Type(sk))
+				{
+					const Interval dom = DeclaredInterval(*sk_ty);
+					if (dom.known)
+						sk_facts.intervals.Set(sk, dom);
+				}
+				InsertSortedUnique(sk_facts.less_equal, std::pair<TermId, TermId>{lo, sk});
+				if (inclusive)
+					InsertSortedUnique(sk_facts.less_equal, std::pair<TermId, TermId>{sk, hi});
+				else
+				{
+					InsertSortedUnique(sk_facts.less_than, std::pair<TermId, TermId>{sk, hi});
+					InsertSortedUnique(sk_facts.less_equal, std::pair<TermId, TermId>{sk, hi});
+				}
+				ReduceFacts(sk_facts);
+
+				return RunSmtFallback(
+					kind,
+					sk_facts,
+					[&](SmtQuery&                               q,
+					    const std::function<SmtExprId(TermId)>& tr_val,
+					    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+					{
+						const SmtExprId sk_e = tr_val(sk);
+						const SmtExprId lo_e = tr_val(lo);
+						const SmtExprId hi_e = tr_val(hi);
+						const SmtExprId bd_e = tr_val(body);
+						if (sk_e == kInvalidSmtExpr || lo_e == kInvalidSmtExpr
+						    || hi_e == kInvalidSmtExpr || bd_e == kInvalidSmtExpr)
+							return kInvalidSmtExpr;
+						const SmtExprId range_e = q.Binary(
+							SmtExprKind::And,
+							q.Binary(SmtExprKind::Le, lo_e, sk_e),
+							q.Binary(
+								inclusive ? SmtExprKind::Le : SmtExprKind::Lt, sk_e, hi_e));
+						return q.Binary(SmtExprKind::Implies, range_e, bd_e);
+					},
+					[&](SmtQuery&                               q,
+					    const std::function<SmtExprId(TermId)>& tr_val,
+					    const std::function<SmtExprId(TermId)>&,
+					    bool                                    include_spec_base)
+					{
+						const SmtExprId sk_e = tr_val(sk);
+						if (sk_e == kInvalidSmtExpr)
+							return;
+						std::vector<TermId> all_specs;
+						std::vector<TermId> body_seqs;
+						auto collect_body_info = [&](TermId root, bool collect_s)
+						{
+							std::array<TermId, 96> stk{};
+							std::size_t            sp = 0;
+							stk[sp++]                 = root;
+							while (sp != 0 && all_specs.size() < 24)
+							{
+								const TermId cur = CanonicalAlias(stk[--sp], sk_facts);
+								const Term*  tn  = m_terms.Get(cur);
+								if (!tn)
+									continue;
+								if (collect_s && tn->operation == TermOperation::Element)
+								{
+									const TermId sq = CanonicalAlias(tn->left, sk_facts);
+									if (std::find(body_seqs.begin(), body_seqs.end(), sq)
+									    == body_seqs.end())
+										body_seqs.push_back(sq);
+								}
+								if (tn->operation == TermOperation::SpecCall)
+								{
+									if (std::find(all_specs.begin(), all_specs.end(), cur)
+									    == all_specs.end())
+										all_specs.push_back(cur);
+									SmallVector<TermId, 8> sargs;
+									if (m_terms.UnpackSpecCall(cur, sargs))
+										for (TermId sa: sargs)
+											if (sp < stk.size())
+												stk[sp++] = sa;
+									continue;
+								}
+								if (tn->left != InvalidTerm && sp < stk.size())
+									stk[sp++] = tn->left;
+								if (tn->right != InvalidTerm && sp < stk.size())
+									stk[sp++] = tn->right;
+							}
+						};
+						auto term_mentions_sk = [&](TermId root) -> bool
+						{
+							std::array<TermId, 64> stk{};
+							std::size_t            sp = 0;
+							stk[sp++]                 = root;
+							while (sp != 0)
+							{
+								const TermId cur = CanonicalAlias(stk[--sp], sk_facts);
+								if (cur == sk)
+									return true;
+								const Term* tn = m_terms.Get(cur);
+								if (!tn)
+									continue;
+								if (tn->operation == TermOperation::SpecCall)
+								{
+									SmallVector<TermId, 8> sargs;
+									if (m_terms.UnpackSpecCall(cur, sargs))
+										for (TermId sa: sargs)
+											if (sp < stk.size())
+												stk[sp++] = sa;
+									continue;
+								}
+								if (tn->left != InvalidTerm && sp < stk.size())
+									stk[sp++] = tn->left;
+								if (tn->right != InvalidTerm && sp < stk.size())
+									stk[sp++] = tn->right;
+							}
+							return false;
+						};
+						auto term_touches_body_seq = [&](TermId root) -> bool
+						{
+							if (body_seqs.empty())
+								return true;
+							std::array<TermId, 64> stk{};
+							std::size_t            sp = 0;
+							stk[sp++]                 = root;
+							while (sp != 0)
+							{
+								const Term* tn = m_terms.Get(CanonicalAlias(stk[--sp], sk_facts));
+								if (!tn)
+									continue;
+								if (tn->operation == TermOperation::Element)
+								{
+									const TermId sq = CanonicalAlias(tn->left, sk_facts);
+									if (std::find(body_seqs.begin(), body_seqs.end(), sq)
+									    != body_seqs.end())
+										return true;
+								}
+								if (tn->left != InvalidTerm && sp < stk.size())
+									stk[sp++] = tn->left;
+								if (tn->right != InvalidTerm && sp < stk.size())
+									stk[sp++] = tn->right;
+							}
+							return false;
+						};
+						collect_body_info(body, true);
+
+						// 1) Instantiate every active overlapping `forall_facts` at `sk` as a
+						//    guarded implication `(ff.lo <= sk && sk <= ff.hi) => ff.body[v := sk]`.
+						for (const Facts::ForallFact& ff: facts.forall_facts)
+						{
+							if (!term_touches_body_seq(ff.body))
+								continue;
+							// Skip `ff` provably disjoint from `[lo, hi]`.
+							const bool disjoint_below =
+								ff.inclusive ? ProveStrictLess(ff.hi, lo, sk_facts)
+								             : ProvesTermLessEqual(ff.hi, lo, sk_facts);
+							const bool disjoint_above =
+								inclusive ? ProveStrictLess(hi, ff.lo, sk_facts)
+								          : ProvesTermLessEqual(hi, ff.lo, sk_facts);
+							if (disjoint_below || disjoint_above)
+								continue;
+							Substitution sub;
+							sub.Add(PlaceKey{ff.owner, ff.var_place}, sk);
+							BoundedTermRewrite rw;
+							TermId             inst_body =
+								SubstituteSummaryTerm(ff.body, ff.owner, sub, rw, true);
+							if (inst_body == InvalidTerm || rw.exhausted)
+								continue;
+							inst_body = SimplifyAdditiveTerm(inst_body);
+							// If `ff`'s range is a single constant `k` (`ff.lo == ff.hi == k`,
+							// inclusive), simplify any `Conditional` inside `inst_body` under `sk == k`
+							// (e.g. `c in 0..=0 => 0 <= row_old` eliminates the inner `ite`!).
+							const Interval flo_iv = EvaluateTerm(ff.lo, sk_facts);
+							const Interval fhi_iv = EvaluateTerm(ff.hi, sk_facts);
+							const bool     exact_singleton =
+								ff.inclusive && flo_iv.known && fhi_iv.known
+								&& flo_iv.lower == flo_iv.upper
+								&& fhi_iv.lower == fhi_iv.upper
+								&& flo_iv.lower == fhi_iv.lower;
+							if (exact_singleton)
+							{
+								Facts pt_facts = sk_facts;
+								pt_facts.intervals.Set(sk, flo_iv);
+								ReduceFacts(pt_facts);
+								const Term* ib = m_terms.Get(inst_body);
+								if (ib && ib->operation == TermOperation::Equal)
+								{
+									const Term   ib_copy = *ib;
+									const TermId sl      = SimplifyTerm(ib_copy.left, pt_facts);
+									const TermId sr      = SimplifyTerm(ib_copy.right, pt_facts);
+									if (sl != InvalidTerm && sr != InvalidTerm
+									    && (sl != ib_copy.left || sr != ib_copy.right))
+										inst_body = m_terms.Intern(Term{
+											TermOperation::Equal, sl, sr, ib_copy.type,
+											FunctionId::Invalid(), PlaceId::Invalid(), 0, false});
+								}
+							}
+							collect_body_info(inst_body, false);
+							const SmtExprId fl_e = tr_val(ff.lo);
+							const SmtExprId fh_e = tr_val(ff.hi);
+							const SmtExprId fb_e = tr_val(inst_body);
+							if (fl_e == kInvalidSmtExpr || fh_e == kInvalidSmtExpr
+							    || fb_e == kInvalidSmtExpr)
+								continue;
+							const bool known_lo = ProvesTermLessEqual(ff.lo, sk, sk_facts);
+							const bool known_hi = ff.inclusive
+							                        ? ProvesTermLessEqual(sk, ff.hi, sk_facts)
+							                        : ProveStrictLess(sk, ff.hi, sk_facts);
+							if (known_lo && known_hi)
+								q.AddPremise(fb_e);
+							else
+							{
+								SmtExprId g = kInvalidSmtExpr;
+								if (known_lo)
+									g = q.Binary(
+										ff.inclusive ? SmtExprKind::Le : SmtExprKind::Lt,
+										sk_e,
+										fh_e);
+								else if (known_hi)
+									g = q.Binary(SmtExprKind::Le, fl_e, sk_e);
+								else
+									g = q.Binary(
+										SmtExprKind::And,
+										q.Binary(SmtExprKind::Le, fl_e, sk_e),
+										q.Binary(
+											ff.inclusive ? SmtExprKind::Le : SmtExprKind::Lt,
+											sk_e,
+											fh_e));
+								q.AddPremise(q.Binary(SmtExprKind::Implies, g, fb_e));
+							}
+						}
+
+						// 2) McCarthy read-over-write for every in-range `element_facts` entry on
+						//    sequences touched by `body`: `(sk == ef.index) => (seq[sk] == ef.value)`.
+						for (const Facts::ElementFact& ef: facts.element_facts)
+						{
+							const TermId ef_seq = CanonicalAlias(ef.sequence, sk_facts);
+							if (!body_seqs.empty()
+							    && std::find(body_seqs.begin(), body_seqs.end(), ef_seq)
+							           == body_seqs.end())
+								continue;
+							if (ProveStrictLess(ef.index, lo, sk_facts)
+							    || (inclusive ? ProveStrictLess(hi, ef.index, sk_facts)
+							                  : ProvesTermLessEqual(hi, ef.index, sk_facts)))
+								continue;
+							const VerificationType* seq_ty = Type(ef.sequence);
+							const VerificationTypeId elem_ty =
+								(seq_ty && seq_ty->element)
+									? seq_ty->element
+									: (m_terms.Get(ef.value) ? m_terms.Get(ef.value)->type
+									                         : VerificationTypeId::Invalid());
+							if (!elem_ty)
+								continue;
+							const TermId elem_sk = m_terms.Intern(Term{
+								TermOperation::Element,
+								ef_seq,
+								sk,
+								elem_ty,
+								FunctionId::Invalid(),
+								PlaceId::Invalid(),
+								0,
+								false,
+							});
+							collect_body_info(ef.value, false);
+							const SmtExprId idx_e  = tr_val(ef.index);
+							const SmtExprId val_e  = tr_val(ef.value);
+							const SmtExprId elem_e = tr_val(elem_sk);
+							if (idx_e == kInvalidSmtExpr || val_e == kInvalidSmtExpr
+							    || elem_e == kInvalidSmtExpr)
+								continue;
+							q.AddPremise(q.Binary(
+								SmtExprKind::Implies,
+								q.Binary(SmtExprKind::Eq, sk_e, idx_e),
+								q.Binary(SmtExprKind::Eq, elem_e, val_e)));
+						}
+
+						// 3) Non-recursive guarded base-case unfolding from `m_function_summaries`
+						//    for `SpecCall`s mentioning `sk` (simplifying tautological/false guards
+						//    so DPLL split depth stays minimal!).
+						auto simplify_guard_term = [&](const auto& self, TermId raw, int d) -> TermId
+						{
+							if (d > 8 || raw == InvalidTerm)
+								return raw;
+							const TermId cur = CanonicalAlias(raw, sk_facts);
+							const Term*  tn  = m_terms.Get(cur);
+							if (!tn)
+								return cur;
+							if (tn->operation == TermOperation::LogicalAnd)
+							{
+								const TermId a = self(self, tn->left, d + 1);
+								const TermId b = self(self, tn->right, d + 1);
+								if (a == InvalidTerm || b == InvalidTerm)
+									return InvalidTerm;
+								const auto is_taut = [&](TermId t) -> bool
+								{
+									const Term* x = m_terms.Get(t);
+									if (!x || x->operation != TermOperation::LogicalOr)
+										return false;
+									const Term* xl = m_terms.Get(x->left);
+									const Term* xr = m_terms.Get(x->right);
+									return (xr && xr->operation == TermOperation::LogicalNot
+									        && xr->left == x->left)
+									    || (xl && xl->operation == TermOperation::LogicalNot
+									        && xl->left == x->right);
+								};
+								if (is_taut(a) || ProveCondition(a, sk_facts))
+									return b;
+								if (is_taut(b) || ProveCondition(b, sk_facts))
+									return a;
+								if (a == tn->left && b == tn->right)
+									return cur;
+								return m_terms.Intern(Term{
+									TermOperation::LogicalAnd, a, b, tn->type,
+									FunctionId::Invalid(), PlaceId::Invalid(), 0, false});
+							}
+							if (tn->operation == TermOperation::LogicalOr)
+							{
+								const TermId a = self(self, tn->left, d + 1);
+								const TermId b = self(self, tn->right, d + 1);
+								if (a == InvalidTerm || b == InvalidTerm)
+									return InvalidTerm;
+								if (ProveConditionFalse(a, sk_facts))
+									return b;
+								if (ProveConditionFalse(b, sk_facts))
+									return a;
+								if (a == tn->left && b == tn->right)
+									return cur;
+								return m_terms.Intern(Term{
+									TermOperation::LogicalOr, a, b, tn->type,
+									FunctionId::Invalid(), PlaceId::Invalid(), 0, false});
+							}
+							return cur;
+						};
+						for (TermId stid: all_specs)
+						{
+							if (!include_spec_base)
+								break;
+							if (!term_mentions_sk(stid))
+								continue;
+							const Term* sn = m_terms.Get(stid);
+							if (!sn || sn->operation != TermOperation::SpecCall
+							    || !InRange(sn->function, m_module.functions.size())
+							    || !InRange(sn->function, m_function_summaries.size())
+							    || m_function_summary_states[sn->function.value] != 2)
+								continue;
+							const auto& callee  = m_module.functions[sn->function.value];
+							const auto& summary = m_function_summaries[sn->function.value];
+							if (!summary.guarded_complete)
+								continue;
+							SmallVector<TermId, 8> sargs;
+							if (!m_terms.UnpackSpecCall(stid, sargs))
+								continue;
+							Substitution  sub;
+							std::uint32_t pi = 0;
+							for (const VerificationSymbol& sym: callee.symbols)
+							{
+								if (sym.kind == VerificationSymbolKind::Parameter
+								    && pi < sargs.size())
+									sub.Add(PlaceKey{callee.id, sym.place}, sargs[pi++]);
+							}
+							const SmtExprId se = tr_val(stid);
+							if (se == kInvalidSmtExpr)
+								continue;
+							for (const GuardedResultCase& gc: summary.guarded_results)
+							{
+								// Only emit base-case (non-SpecCall) guarded equations here.
+								const Term* rn = m_terms.Get(gc.result);
+								if (!rn || rn->operation == TermOperation::SpecCall)
+									continue;
+								BoundedTermRewrite rw;
+								TermId g_t =
+									SubstituteSummaryTerm(gc.guard, callee.id, sub, rw);
+								const TermId r_t =
+									SubstituteSummaryTerm(gc.result, callee.id, sub, rw);
+								if (g_t == InvalidTerm || r_t == InvalidTerm || rw.exhausted)
+									continue;
+								g_t = simplify_guard_term(
+									simplify_guard_term, SimplifyAdditiveTerm(g_t), 0);
+								if (g_t == InvalidTerm || ProveConditionFalse(g_t, sk_facts))
+									continue;
+								const SmtExprId re = tr_val(SimplifyAdditiveTerm(r_t));
+								if (re == kInvalidSmtExpr)
+									continue;
+								if (ProveCondition(g_t, sk_facts))
+								{
+									q.AddPremise(q.Binary(SmtExprKind::Eq, se, re));
+									continue;
+								}
+								const SmtExprId ge = tr_val(g_t);
+								if (ge != kInvalidSmtExpr)
+									q.AddPremise(q.Binary(
+										SmtExprKind::Implies,
+										ge,
+										q.Binary(SmtExprKind::Eq, se, re)));
+							}
+						}
+
+						// 4) Conditional UF congruence for `SpecCall` pairs differing in 1 arg
+						//    where at least one mentions `sk` and the differing arg is not provably
+						//    unequal: `(a_j == b_j) => (s1 == s2)`.
+						for (std::size_t i = 0; i < all_specs.size(); ++i)
+						{
+							const Term*            t1 = m_terms.Get(all_specs[i]);
+							SmallVector<TermId, 8> a1;
+							if (!t1 || !m_terms.UnpackSpecCall(all_specs[i], a1))
+								continue;
+							const bool m1 = term_mentions_sk(all_specs[i]);
+							for (std::size_t j = i + 1; j < all_specs.size(); ++j)
+							{
+								if (!m1 && !term_mentions_sk(all_specs[j]))
+									continue;
+								const Term*            t2 = m_terms.Get(all_specs[j]);
+								SmallVector<TermId, 8> a2;
+								if (!t2 || t2->function != t1->function
+								    || !m_terms.UnpackSpecCall(all_specs[j], a2)
+								    || a1.size() != a2.size())
+									continue;
+								int diff_idx = -1;
+								int diff_cnt = 0;
+								for (std::size_t k = 0; k < a1.size(); ++k)
+								{
+									if (!TermsCongruent(a1[k], a2[k], sk_facts))
+									{
+										diff_idx = static_cast<int>(k);
+										++diff_cnt;
+									}
+								}
+								if (diff_cnt == 1)
+								{
+									if (ProveStrictLess(a1[diff_idx], a2[diff_idx], sk_facts)
+									    || ProveStrictLess(a2[diff_idx], a1[diff_idx], sk_facts))
+										continue;
+									const SmtExprId s1e = tr_val(all_specs[i]);
+									const SmtExprId s2e = tr_val(all_specs[j]);
+									const SmtExprId x1e = tr_val(a1[diff_idx]);
+									const SmtExprId x2e = tr_val(a2[diff_idx]);
+									if (s1e != kInvalidSmtExpr && s2e != kInvalidSmtExpr
+									    && x1e != kInvalidSmtExpr && x2e != kInvalidSmtExpr)
+										q.AddPremise(q.Binary(
+											SmtExprKind::Implies,
+											q.Binary(SmtExprKind::Eq, x1e, x2e),
+											q.Binary(SmtExprKind::Eq, s1e, s2e)));
+								}
+							}
+						}
+					}
+				);
+			}
 			return RunSmtFallback(
 				kind,
 				facts,
@@ -11798,13 +12656,80 @@ namespace Rhenium
 						}
 						else
 						{
-							const Term* cond_node =
-								caller_cond != InvalidTerm ? m_terms.Get(caller_cond) : nullptr;
-							if (proved && cond_node && cond_node->operation == TermOperation::Constant
-							    && !cond_node->is_negative && cond_node->value >= 1)
+							// If the callee's requires clause evaluated to exact constant `true`
+							// strictly from constant call arguments or float predicates (e.g.
+							// pure `encoded_len(27) <= 36`, `day <= days_in_gregorian_month(2024, 2)`,
+							// `finite(0.5) && ...`, `choose_bounded(34, 17, cap) <= u32.max`), emit
+							// a genuine verified RUP witness (never `DomainStep` or `ConstantEval`),
+							// which ProofKernel independently re-evaluates from VerificationIR!
+							auto clause_is_const_or_float = [&](TermId root, const Facts& f) -> bool
 							{
-								pw.kind           = ProofWitnessKind::ConstantEval;
-								pw.constant_holds = true;
+								if (root == InvalidTerm)
+									return false;
+								if (ContainsFloatPredicate(root))
+									return true;
+								SmallVector<TermId, 32> stack;
+								SmallVector<TermId, 32> visited;
+								stack.push_back(root);
+								while (!stack.empty() && visited.size() < 64)
+								{
+									const TermId cur = CanonicalAlias(stack.back(), f);
+									stack.pop_back();
+									if (std::find(visited.begin(), visited.end(), cur)
+									    != visited.end())
+										continue;
+									visited.push_back(cur);
+									const Term* tn = m_terms.Get(cur);
+									if (!tn)
+										return false;
+									if (tn->operation == TermOperation::Place
+									    || tn->operation == TermOperation::Length
+									    || tn->operation == TermOperation::Opaque)
+									{
+										const Interval iv = EvaluateTerm(cur, f);
+										if (!iv.known || iv.lower != iv.upper)
+											return false;
+										continue;
+									}
+									if (tn->operation == TermOperation::Element)
+										return false;
+									if (tn->operation == TermOperation::SpecCall)
+									{
+										SmallVector<TermId, 8> sargs;
+										if (!m_terms.UnpackSpecCall(cur, sargs))
+											return false;
+										for (TermId sa: sargs)
+											stack.push_back(sa);
+										continue;
+									}
+									if (tn->left != InvalidTerm)
+										stack.push_back(tn->left);
+									if (tn->right != InvalidTerm)
+										stack.push_back(tn->right);
+								}
+								return !visited.empty();
+							};
+							const Interval blk_eval =
+								proved ? EvaluateTerm(condition, block_facts) : Interval::Unknown();
+							const Interval cal_eval =
+								(proved && caller_cond != InvalidTerm)
+									? EvaluateTerm(caller_cond, caller_facts)
+									: Interval::Unknown();
+							if (proved
+							    && ((cal_eval.known && cal_eval.lower == 1 && cal_eval.upper == 1
+							         && clause_is_const_or_float(caller_cond, caller_facts))
+							        || (blk_eval.known && blk_eval.lower == 1 && blk_eval.upper == 1
+							            && clause_is_const_or_float(condition, block_facts))))
+							{
+								SmtFallbackOutcome const_smt = RunSmtFallback(
+									VerificationObligationKind::RequiresClause,
+									caller_facts,
+									[&](SmtQuery& q,
+									    const std::function<SmtExprId(TermId)>&,
+									    const std::function<SmtExprId(TermId)>&) -> SmtExprId
+									{ return q.BoolConst(true); });
+								if (!AttachSmtProof(pw, const_smt))
+									pw.rule_name = "abstract_domain_requires_clause";
 							}
 							else
 								pw.rule_name = "abstract_domain_requires_clause";
@@ -16822,19 +17747,22 @@ namespace Rhenium
 			}
 			if (instruction.operation == VerificationOperation::Phi && instruction.result)
 			{
-				Interval joined = Interval::Unknown();
-				bool first = true;
+				const TermId phi_term = m_terms.ForValue(function.id, instruction.result);
+				Interval     joined   = Interval::Unknown();
+				bool         first    = true;
 				for (std::uint32_t index = instruction.first_phi_input;
 				     index < instruction.first_phi_input + instruction.phi_input_count;
 				     ++index)
 				{
-					const TermId input = m_terms.ForValue(function.id, function.phi_inputs[index].value);
+					const TermId   input = m_terms.ForValue(function.id, function.phi_inputs[index].value);
 					const Interval value = EvaluateTerm(input, facts);
-					joined = first ? value : JoinIntervals(joined, value);
-					first = false;
+					joined               = first ? value : JoinIntervals(joined, value);
+					first                = false;
 				}
+				if (const Interval* pre = facts.intervals.Get(phi_term); pre && pre->known)
+					joined = joined.known ? IntersectIntervals(*pre, joined) : *pre;
 				if (joined.known)
-					facts.intervals.Set(m_terms.ForValue(function.id, instruction.result), joined);
+					facts.intervals.Set(phi_term, joined);
 			}
 			if (instruction.operation == VerificationOperation::AllocateAutomatic)
 			{
@@ -18455,6 +19383,42 @@ namespace Rhenium
 						Interval{true, case_lower, case_upper}
 					);
 				}
+				// Pre-evaluate incoming `Phi` operands of `edge.to` under this outgoing
+				// edge's branch-refined `edge_facts` BEFORE `JoinFacts` merges predecessors
+				// (e.g. `month > 2 ? month - 3 : month + 9` joins `[0, 9]` and `[10, 11]`
+				// into `[0, 11]` instead of evaluating both arms under `[1, 12]`).
+				if (InRange(edge.to, function.blocks.size()))
+				{
+					const VerificationBlock& succ_blk = function.blocks[edge.to.value];
+					for (InstructionId si = succ_blk.first_instruction;
+					     si && InRange(si, function.instructions.size());
+					     si = function.instructions[si.value].next)
+					{
+						const VerificationInstruction& sinst = function.instructions[si.value];
+						if (sinst.operation != VerificationOperation::Phi)
+							break;
+						if (!sinst.result)
+							continue;
+						for (std::uint32_t pi = sinst.first_phi_input;
+						     pi < sinst.first_phi_input + sinst.phi_input_count
+						     && pi < function.phi_inputs.size();
+						     ++pi)
+						{
+							if (function.phi_inputs[pi].predecessor != block_id)
+								continue;
+							const TermId phi_res = m_terms.ForValue(function.id, sinst.result);
+							const TermId in_term =
+								m_terms.ForValue(function.id, function.phi_inputs[pi].value);
+							const Interval in_iv = EvaluateTerm(in_term, edge_facts);
+							if (in_iv.known)
+								edge_facts.intervals.Set(phi_res, in_iv);
+							const FloatRange in_fr = EvaluateFloatTerm(in_term, edge_facts);
+							if (in_fr.Known())
+								edge_facts.float_ranges.Set(phi_res, in_fr);
+							break;
+						}
+					}
+				}
 				result.successors.emplace_back(edge.to, std::move(edge_facts));
 			}
 			return result;
@@ -19002,16 +19966,93 @@ namespace Rhenium
 				{
 					if (!cfg_reachable[block])
 						continue;
-					// Record semantically unreachable instructions as dead-block domain steps
-					// so independent IR coverage verification accounts for them transparently.
+					// Record semantically unreachable instructions with a genuine elementary
+					// SMT witness refuting reachability of the dead frontier edge whenever
+					// available (falling back to `unreachable_block` only if no single live
+					// frontier edge can be refuted by SMT).
 					const BlockId dead_bid = BlockId::FromIndex(static_cast<std::uint32_t>(block));
-					auto          record_dead =
+					ProofWitness  dead_witness;
+					dead_witness.kind      = ProofWitnessKind::DomainStep;
+					dead_witness.rule_name = "unreachable_block";
+					{
+						// Walk backwards through unreachable predecessors to locate the dead
+						// frontier edges entering from reachable blocks.
+						std::vector<BlockId>                                    dead_q{dead_bid};
+						std::vector<bool>                                       dead_seen(
+                            function.blocks.size(), false);
+						dead_seen[dead_bid.value] = true;
+						std::vector<std::pair<BlockId, VerificationEdgeKind>>   live_edges;
+						for (std::size_t qi = 0; qi < dead_q.size(); ++qi)
+						{
+							const BlockId cur = dead_q[qi];
+							for (std::size_t p = 0; p < function.blocks.size(); ++p)
+							{
+								const VerificationTerminator& pt = function.blocks[p].terminator;
+								for (std::uint32_t ei = pt.first_edge;
+								     ei < pt.first_edge + pt.edge_count && ei < function.edges.size();
+								     ++ei)
+								{
+									if (function.edges[ei].to != cur)
+										continue;
+									if (inputs[p].facts)
+									{
+										live_edges.emplace_back(
+											BlockId::FromIndex(static_cast<std::uint32_t>(p)),
+											function.edges[ei].kind);
+									}
+									else if (!dead_seen[p])
+									{
+										dead_seen[p] = true;
+										dead_q.push_back(
+											BlockId::FromIndex(static_cast<std::uint32_t>(p)));
+									}
+								}
+							}
+						}
+						if (live_edges.size() == 1)
+						{
+							const BlockId              lp = live_edges[0].first;
+							const VerificationEdgeKind ek = live_edges[0].second;
+							const VerificationTerminator& pt = function.blocks[lp.value].terminator;
+							if (pt.kind == VerificationTerminatorKind::Branch && pt.value
+							    && (ek == VerificationEdgeKind::True
+							        || ek == VerificationEdgeKind::False))
+							{
+								Facts pred_end = *inputs[lp.value].facts;
+								for (InstructionId pi = function.blocks[lp.value].first_instruction;
+								     pi && InRange(pi, function.instructions.size());
+								     pi = function.instructions[pi.value].next)
+									ProcessInstruction(
+										function, function.instructions[pi.value], pred_end, false);
+								TermId edge_cond = m_terms.ForValue(function.id, pt.value);
+								TermId prove_cond =
+									(ek == VerificationEdgeKind::True)
+										? m_terms.Intern(Term{
+											  TermOperation::LogicalNot,
+											  edge_cond,
+											  InvalidTerm,
+											  pt.value.value < function.values.size()
+												  ? function.values[pt.value.value].type
+												  : VerificationTypeId::Invalid(),
+											  function.id,
+											  PlaceId::Invalid(),
+											  0,
+											  false,
+										  })
+										: edge_cond;
+								SmtFallbackOutcome smt_dead = TrySmtConditionFallback(
+									VerificationObligationKind::Assert, prove_cond, pred_end);
+								ProofWitness cand;
+								if (AttachSmtProof(cand, smt_dead))
+									dead_witness = std::move(cand);
+							}
+						}
+					}
+					auto record_dead =
 						[&](InstructionId iid, const VerificationInstruction& inst,
 					        VerificationObligationKind kind)
 					{
-						ProofWitness pw;
-						pw.kind      = ProofWitnessKind::DomainStep;
-						pw.rule_name = "unreachable_block";
+						ProofWitness pw = dead_witness;
 						std::uint32_t clause_idx = 0;
 						for (std::size_t i = m_result.certificate.obligations.size(); i > 0; --i)
 						{
@@ -19289,6 +20330,57 @@ namespace Rhenium
 				}
 				if (incoming_edges.size() < 2 || incoming_edges.size() > 8)
 					continue;
+				// In `--strict-kernel` mode, first try lifting per-edge proved
+				// `TerminationCheck(next_m, old_m)` facts (`next_m < old_m` holding on EVERY
+				// reachable incoming edge) into the joined block state so `TransferBlock` emits
+				// a genuine elementary `FarkasTree` instead of `path_sensitive_merge`!
+				if (m_options.strict_kernel)
+				{
+					Facts lifted = *inputs[block].facts;
+					bool  added_term_fact = false;
+					for (InstructionId ti = function.blocks[block].first_instruction;
+					     ti && InRange(ti, function.instructions.size());
+					     ti = function.instructions[ti.value].next)
+					{
+						const VerificationInstruction& tinst = function.instructions[ti.value];
+						if (tinst.operation == VerificationOperation::TerminationCheck
+						    && tinst.immediate == 1 && tinst.operand_count == 2)
+						{
+							const TermId next_m = OperandTerm(function, tinst, 0);
+							const TermId old_m  = OperandTerm(function, tinst, 1);
+							bool         all_ok = true;
+							for (const Facts& ef: incoming_edges)
+							{
+								const Interval niv = EvaluateTerm(next_m, ef);
+								if (!niv.known || niv.lower < 0
+								    || !ProveStrictLess(next_m, old_m, ef))
+								{
+									all_ok = false;
+									break;
+								}
+							}
+							if (all_ok)
+							{
+								InsertSortedUnique(
+									lifted.less_than,
+									std::pair<TermId, TermId>{
+										CanonicalAlias(next_m, lifted),
+										CanonicalAlias(old_m, lifted)});
+								added_term_fact = true;
+							}
+						}
+					}
+					if (added_term_fact)
+					{
+						m_result.diagnostics.resize(prev_diags);
+						m_result.outcomes.resize(prev_outcomes);
+						m_result.certificate.obligations.resize(prev_certs);
+						m_result.unresolved_count = prev_unresolved;
+						TransferBlock(function, block_id, lifted, true);
+						if (m_result.unresolved_count == prev_unresolved)
+							continue;
+					}
+				}
 				const std::size_t saved_unresolved = m_result.unresolved_count;
 				const std::size_t saved_diags      = m_result.diagnostics.size();
 				const std::size_t saved_outcomes   = m_result.outcomes.size();

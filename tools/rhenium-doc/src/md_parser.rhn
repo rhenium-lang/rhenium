@@ -1,10 +1,9 @@
 //! Arena-based rich Markdown AST/DOM parser, structured HTML renderer, KaTeX math preserver,
 //! TOC builder, and JSONL doctest extractor.
 module rdoc.markdown;
-
+import rdoc.annotations;
 import rdoc.buf;
 import rdoc.highlight;
-
 pub const u8 kKindHeading = 1;
 pub const u8 kKindParagraph = 2;
 pub const u8 kKindCodeFence = 3;
@@ -17,7 +16,7 @@ pub const u8 kKindDisplayMath = 9;
 pub const u8 kKindTable = 10;
 pub const u8 kKindTableRow = 11;
 pub const u8 kKindRawSvg = 12;
-
+pub const u8 kKindHeroDemo = 13;
 /// Invariant-free hierarchical DOM node stored in a bounded runtime-sized arena.
 pub struct MdNode {
     u8 kind;
@@ -40,7 +39,6 @@ pub struct RenderStats {
 }
 
 const u32 kNoNode = 0xFFFF_FFFF;
-
 /// Append a child node into `arena` in O(1) time via `last_child`.
 u32 push_node(
     MdNode[] arena,
@@ -62,16 +60,7 @@ modifies arena, count, overflow
         return kNoNode;
     }
     const u32 idx = count;
-    arena[usize(idx)] = {
-        .kind = kind,
-        .aux = aux,
-        .text = text,
-        .info = info,
-        .parent = parent_idx,
-        .first_child = kNoNode,
-        .last_child = kNoNode,
-        .next_sibling = kNoNode,
-    };
+    arena[usize(idx)] = { .kind = kind, .aux = aux, .text = text, .info = info, .parent = parent_idx, .first_child = kNoNode, .last_child = kNoNode, .next_sibling = kNoNode, };
     count += 1;
     if (parent_idx != kNoNode && usize(parent_idx) < usize(idx)) {
         const u32 last = arena[usize(parent_idx)].last_child;
@@ -96,8 +85,7 @@ requires line.len <= 16_777_216
     bool saw_pipe = false;
     for (usize i = 0; i < line.len; i++)
     invariant i <= line.len
-    decreases line.len - i
-    {
+    decreases line.len - i {
         const u8 c = line[i];
         if (c == 45) {
             saw_dash = true;
@@ -117,8 +105,7 @@ requires line.len <= 16_777_216
 {
     for (usize i = 0; i < line.len; i++)
     invariant i <= line.len
-    decreases line.len - i
-    {
+    decreases line.len - i {
         if (line[i] == 124) {
             return true;
         }
@@ -135,8 +122,7 @@ ensures result <= 8
     usize p = 0;
     while (p < line.len && p < 6 && line[p] >= 48 && line[p] <= 57)
     invariant p <= line.len && p <= 6
-    decreases 6 - p
-    {
+    decreases 6 - p {
         p += 1;
     }
     if (p > 0 && p + 2 <= line.len && line[p] == 46 && line[p + 1] == 32) {
@@ -160,8 +146,7 @@ ensures after_pos <= src.len
     }
     while (pos < src.len)
     invariant pos <= src.len
-    decreases src.len - pos
-    {
+    decreases src.len - pos {
         const usize eol = buf.find_eol(src, pos);
         usize l0 = pos;
         usize l1 = eol;
@@ -196,15 +181,15 @@ ensures out_end <= src.len
     while (scan < src.len)
     invariant scan >= start && scan <= src.len
     invariant out_end <= src.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize eol = buf.find_eol(src, scan);
         usize l0 = scan;
         usize l1 = eol;
         buf.trim_range(src, scan, eol, l0, l1);
         out_end = l1;
-        const bool is_close = (l0 + 2 <= l1 && buf.slice_starts_with(src[l0..l1], b"$$"))
-            || (l1 >= l0 + 2 && src[l1 - 2] == 36 && src[l1 - 1] == 36);
+        const bool is_close = (l0 + 2 <= l1 && buf.slice_starts_with(src[l0..l1], b"$$")) || (
+            l1 >= l0 + 2 && src[l1 - 2] == 36 && src[l1 - 1] == 36
+        );
         if (is_close) {
             closed = true;
             if (eol < src.len) {
@@ -233,15 +218,15 @@ ensures out_end <= src.len
     while (scan < src.len)
     invariant scan >= start && scan <= src.len
     invariant out_end <= src.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize eol = buf.find_eol(src, scan);
         usize l0 = scan;
         usize l1 = eol;
         buf.trim_range(src, scan, eol, l0, l1);
         out_end = eol;
-        const bool closed = buf.slice_starts_with(src[l0..l1], b"</svg>")
-            || (l1 >= l0 + 6 && buf.slice_eq(src[(l1 - 6)..l1], b"</svg>"));
+        const bool closed = buf.slice_starts_with(src[l0..l1], b"</svg>") || (
+            l1 >= l0 + 6 && buf.slice_eq(src[(l1 - 6)..l1], b"</svg>")
+        );
         if (closed) {
             if (eol < src.len) {
                 return eol + 1;
@@ -266,8 +251,7 @@ requires min_ticks >= 3 && min_ticks <= 16
     }
     for (usize k = 0; k < line.len; k++)
     invariant k <= line.len
-    decreases line.len - k
-    {
+    decreases line.len - k {
         if (line[k] != 96) {
             return false;
         }
@@ -290,8 +274,7 @@ ensures out_body_end <= src.len
     while (scan < src.len)
     invariant scan >= start && scan <= src.len
     invariant out_body_end >= start && out_body_end <= src.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize eol = buf.find_eol(src, scan);
         usize l0 = scan;
         usize l1 = eol;
@@ -325,8 +308,7 @@ ensures out_end <= src.len
     while (scan < src.len)
     invariant scan >= start && scan <= src.len
     invariant out_end <= src.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize eol = buf.find_eol(src, scan);
         usize l0 = scan;
         usize l1 = eol;
@@ -365,8 +347,7 @@ modifies arena, count, overflow
     while (scan < src.len && usize(count) < arena.len)
     invariant scan >= start && scan <= src.len
     invariant usize(count) <= arena.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize reol = buf.find_eol(src, scan);
         usize rl0 = scan;
         usize rl1 = reol;
@@ -375,7 +356,18 @@ modifies arena, count, overflow
             return scan;
         }
         if (tbl_id != kNoNode) {
-            _ = push_node(arena, count, overflow, kKindTableRow, 0, { .start = rl0, .end = rl1 }, { .start = 0, .end = 0 }, tbl_id);
+            _ = push_node(
+                arena,
+                count,
+                overflow,
+                kKindTableRow,
+                0,
+                { .start = rl0,
+                .end = rl1 },
+                { .start = 0,
+                .end = 0 },
+                tbl_id
+            );
         }
         if (reol < src.len) {
             scan = reol + 1;
@@ -398,8 +390,7 @@ ensures out_end <= src.len
     while (scan < src.len)
     invariant scan >= start && scan <= src.len
     invariant out_end <= src.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize peol = buf.find_eol(src, scan);
         usize pl0 = scan;
         usize pl1 = peol;
@@ -453,28 +444,46 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
     usize l0 = pos;
     usize l1 = eol;
     buf.trim_range(src, pos, eol, l0, l1);
-
     if (l0 >= l1) {
         list_depth = 0;
         return next_p;
     }
-
     const usize raw_indent = l0 - pos;
     const u8 indent_col = raw_indent <= 255 ? u8(raw_indent) : 255;
     const u8[] line = src[l0..l1];
-
     // 1. Horizontal rule `---` or `***`
     if (buf.slice_eq(line, b"---") || buf.slice_eq(line, b"***")) {
         list_depth = 0;
-        _ = push_node(arena, count, overflow, kKindThematicBreak, 0, { .start = l0, .end = l1 }, { .start = 0, .end = 0 }, kNoNode);
+        _ = push_node(
+            arena,
+            count,
+            overflow,
+            kKindThematicBreak,
+            0,
+            { .start = l0,
+            .end = l1 },
+            { .start = 0,
+            .end = 0 },
+            kNoNode
+        );
         return next_p;
     }
-
     // 2. Display math block `$$ ... $$`
     if (buf.slice_starts_with(line, b"$$")) {
         list_depth = 0;
         if (line.len >= 4 && line[line.len - 2] == 36 && line[line.len - 1] == 36) {
-            _ = push_node(arena, count, overflow, kKindDisplayMath, 0, { .start = l0, .end = l1 }, { .start = 0, .end = 0 }, kNoNode);
+            _ = push_node(
+                arena,
+                count,
+                overflow,
+                kKindDisplayMath,
+                0,
+                { .start = l0,
+                .end = l1 },
+                { .start = 0,
+                .end = 0 },
+                kNoNode
+            );
             return next_p;
         }
         usize m_end = l1;
@@ -484,36 +493,72 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
             overflow = true;
         }
         if (m_end >= l0) {
-            _ = push_node(arena, count, overflow, kKindDisplayMath, 0, { .start = l0, .end = m_end }, { .start = 0, .end = 0 }, kNoNode);
+            _ = push_node(
+                arena,
+                count,
+                overflow,
+                kKindDisplayMath,
+                0,
+                { .start = l0,
+                .end = m_end },
+                { .start = 0,
+                .end = 0 },
+                kNoNode
+            );
         }
         if (after_m > pos) {
             return after_m;
         }
         return next_p;
     }
-
+    // 3a. Embedded interactive proof-to-assembly hero workbench directive
+    if (buf.slice_eq(line, b"<!-- rhn:hero-demo -->")) {
+        list_depth = 0;
+        _ = push_node(
+            arena,
+            count,
+            overflow,
+            kKindHeroDemo,
+            0,
+            { .start = l0,
+            .end = l1 },
+            { .start = 0,
+            .end = 0 },
+            kNoNode
+        );
+        return next_p;
+    }
     // 3. Raw inline technical `<svg ...>...</svg>` block
     if (buf.slice_starts_with(line, b"<svg")) {
         list_depth = 0;
         usize s_end = l1;
         const usize after_s = scan_raw_svg(src, pos, l1, s_end);
         if (s_end >= l0) {
-            _ = push_node(arena, count, overflow, kKindRawSvg, 0, { .start = l0, .end = s_end }, { .start = 0, .end = 0 }, kNoNode);
+            _ = push_node(
+                arena,
+                count,
+                overflow,
+                kKindRawSvg,
+                0,
+                { .start = l0,
+                .end = s_end },
+                { .start = 0,
+                .end = 0 },
+                kNoNode
+            );
         }
         if (after_s > pos) {
             return after_s;
         }
         return next_p;
     }
-
     // 4. ATX Heading `#`..`######`
     if (line[0] == 35) {
         list_depth = 0;
         u8 lvl = 0;
         while (usize(lvl) < line.len && lvl < 6 && line[usize(lvl)] == 35)
         invariant lvl <= 6
-        decreases 6 - lvl
-        {
+        decreases 6 - lvl {
             lvl += 1;
         }
         if (usize(lvl) < line.len && line[usize(lvl)] == 32) {
@@ -522,20 +567,29 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
                 usize hl0 = h0;
                 usize hl1 = l1;
                 buf.trim_range(src, h0, l1, hl0, hl1);
-                _ = push_node(arena, count, overflow, kKindHeading, lvl, { .start = hl0, .end = hl1 }, { .start = 0, .end = 0 }, kNoNode);
+                _ = push_node(
+                    arena,
+                    count,
+                    overflow,
+                    kKindHeading,
+                    lvl,
+                    { .start = hl0,
+                    .end = hl1 },
+                    { .start = 0,
+                    .end = 0 },
+                    kNoNode
+                );
                 return next_p;
             }
         }
     }
-
     // 5. Fenced code block ```..``` lang [mode] ... ```..``` (supports 3..16 backticks)
     if (buf.slice_starts_with(line, b"```")) {
         list_depth = 0;
         usize fence_len = 3;
         while (fence_len < line.len && fence_len < 16 && line[fence_len] == 96)
         invariant fence_len >= 3 && fence_len <= 16
-        decreases 16 - fence_len
-        {
+        decreases 16 - fence_len {
             fence_len += 1;
         }
         usize info0 = l1;
@@ -549,31 +603,61 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
         if (!f_closed) {
             overflow = true;
         }
-        _ = push_node(arena, count, overflow, kKindCodeFence, 0, { .start = next_p, .end = body_end }, { .start = info0, .end = info1 }, kNoNode);
+        _ = push_node(
+            arena,
+            count,
+            overflow,
+            kKindCodeFence,
+            0,
+            { .start = next_p,
+            .end = body_end },
+            { .start = info0,
+            .end = info1 },
+            kNoNode
+        );
         if (after_f > pos) {
             return after_f;
         }
         return next_p;
     }
-
     // 6. Admonition (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`) or plain Blockquote (`> ...`)
     if (line[0] == 62) {
         list_depth = 0;
         u8 adm_kind = 255;
         usize adm_pfx = 0;
-        if (buf.slice_starts_with(line, b"> [!NOTE]") && (line.len == 9 || (line.len > 9 && (line[9] == 32 || line[9] == 9)))) {
+        if (
+            buf.slice_starts_with(line, b"> [!NOTE]") && (
+                line.len == 9 || (line.len > 9 && (line[9] == 32 || line[9] == 9))
+            )
+        ) {
             adm_kind = 0;
             adm_pfx = 9;
-        } else if (buf.slice_starts_with(line, b"> [!TIP]") && (line.len == 8 || (line.len > 8 && (line[8] == 32 || line[8] == 9)))) {
+        } else if (
+            buf.slice_starts_with(line, b"> [!TIP]") && (
+                line.len == 8 || (line.len > 8 && (line[8] == 32 || line[8] == 9))
+            )
+        ) {
             adm_kind = 1;
             adm_pfx = 8;
-        } else if (buf.slice_starts_with(line, b"> [!IMPORTANT]") && (line.len == 14 || (line.len > 14 && (line[14] == 32 || line[14] == 9)))) {
+        } else if (
+            buf.slice_starts_with(line, b"> [!IMPORTANT]") && (
+                line.len == 14 || (line.len > 14 && (line[14] == 32 || line[14] == 9))
+            )
+        ) {
             adm_kind = 2;
             adm_pfx = 14;
-        } else if (buf.slice_starts_with(line, b"> [!WARNING]") && (line.len == 12 || (line.len > 12 && (line[12] == 32 || line[12] == 9)))) {
+        } else if (
+            buf.slice_starts_with(line, b"> [!WARNING]") && (
+                line.len == 12 || (line.len > 12 && (line[12] == 32 || line[12] == 9))
+            )
+        ) {
             adm_kind = 3;
             adm_pfx = 12;
-        } else if (buf.slice_starts_with(line, b"> [!CAUTION]") && (line.len == 12 || (line.len > 12 && (line[12] == 32 || line[12] == 9)))) {
+        } else if (
+            buf.slice_starts_with(line, b"> [!CAUTION]") && (
+                line.len == 12 || (line.len > 12 && (line[12] == 32 || line[12] == 9))
+            )
+        ) {
             adm_kind = 4;
             adm_pfx = 12;
         }
@@ -586,7 +670,18 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
             usize body_end = next_p;
             const usize after_a = scan_quote_lines(src, next_p, next_p, body_end);
             if (body_end >= next_p) {
-                _ = push_node(arena, count, overflow, kKindAdmonition, adm_kind, { .start = next_p, .end = body_end }, { .start = inline0, .end = inline1 }, kNoNode);
+                _ = push_node(
+                    arena,
+                    count,
+                    overflow,
+                    kKindAdmonition,
+                    adm_kind,
+                    { .start = next_p,
+                    .end = body_end },
+                    { .start = inline0,
+                    .end = inline1 },
+                    kNoNode
+                );
             }
             if (after_a > pos) {
                 return after_a;
@@ -596,14 +691,24 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
         usize q_end = l1;
         const usize after_q = scan_quote_lines(src, next_p, l1, q_end);
         if (q_end >= l0) {
-            _ = push_node(arena, count, overflow, kKindBlockquote, 0, { .start = l0, .end = q_end }, { .start = 0, .end = 0 }, kNoNode);
+            _ = push_node(
+                arena,
+                count,
+                overflow,
+                kKindBlockquote,
+                0,
+                { .start = l0,
+                .end = q_end },
+                { .start = 0,
+                .end = 0 },
+                kNoNode
+            );
         }
         if (after_q > pos) {
             return after_q;
         }
         return next_p;
     }
-
     // 7. Markdown table (header line with `|` followed by delimiter line `|---|`)
     if (line_has_pipe(line) && next_p < src.len) {
         const usize d_eol = buf.find_eol(src, next_p);
@@ -613,13 +718,30 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
         if (dl0 < dl1 && is_table_delim_line(src[dl0..dl1])) {
             list_depth = 0;
             const u32 tbl_id = push_node(
-                arena, count, overflow, kKindTable, 0,
-                { .start = l0, .end = l1 },
-                { .start = dl0, .end = dl1 },
+                arena,
+                count,
+                overflow,
+                kKindTable,
+                0,
+                { .start = l0,
+                .end = l1 },
+                { .start = dl0,
+                .end = dl1 },
                 kNoNode
             );
             if (tbl_id != kNoNode) {
-                _ = push_node(arena, count, overflow, kKindTableRow, 1, { .start = l0, .end = l1 }, { .start = 0, .end = 0 }, tbl_id);
+                _ = push_node(
+                    arena,
+                    count,
+                    overflow,
+                    kKindTableRow,
+                    1,
+                    { .start = l0,
+                    .end = l1 },
+                    { .start = 0,
+                    .end = 0 },
+                    tbl_id
+                );
             }
             const usize rows_start = buf.next_line_after(src, next_p, d_eol);
             const usize after_t = scan_table_body(src, rows_start, arena, count, overflow, tbl_id);
@@ -629,30 +751,35 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
             return next_p;
         }
     }
-
     // 8. Nested Unordered (`- ` / `* `) and Ordered (`1. `) Lists
     const bool is_ul = line.len >= 2 && (line[0] == 45 || line[0] == 42) && line[1] == 32;
     const usize ol_pfx = is_ul ? 0 : ordered_list_prefix_len(line);
     if (is_ul || ol_pfx > 0) {
         const u8 want_ord = ol_pfx > 0 ? 1 : 0;
         const usize item_off = is_ul ? 2 : ol_pfx;
-
         while (list_depth > 0 && indent_col < list_indents[list_depth - 1])
         invariant list_depth <= 16
-        decreases list_depth
-        {
+        decreases list_depth {
             list_depth -= 1;
         }
-        if (list_depth > 0 && indent_col == list_indents[list_depth - 1] && list_ordered[list_depth - 1] != want_ord) {
+        if (
+            list_depth > 0 && indent_col == list_indents[list_depth - 1] && list_ordered[list_depth - 1] != want_ord
+        ) {
             list_depth -= 1;
         }
         if (list_depth == 0 || indent_col > list_indents[list_depth - 1]) {
             if (list_depth < 16) {
                 const u32 parent_item = list_depth > 0 ? list_items[list_depth - 1] : kNoNode;
                 const u32 list_id = push_node(
-                    arena, count, overflow, kKindList, want_ord,
-                    { .start = l0, .end = l0 },
-                    { .start = 0, .end = 0 },
+                    arena,
+                    count,
+                    overflow,
+                    kKindList,
+                    want_ord,
+                    { .start = l0,
+                    .end = l0 },
+                    { .start = 0,
+                    .end = 0 },
                     parent_item
                 );
                 if (list_id != kNoNode) {
@@ -669,9 +796,15 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
         if (list_depth > 0 && item_off <= 8 && l0 + item_off <= l1) {
             const u32 parent_list = list_nodes[list_depth - 1];
             const u32 item_id = push_node(
-                arena, count, overflow, kKindListItem, indent_col,
-                { .start = l0 + item_off, .end = l1 },
-                { .start = 0, .end = 0 },
+                arena,
+                count,
+                overflow,
+                kKindListItem,
+                indent_col,
+                { .start = l0 + item_off,
+                .end = l1 },
+                { .start = 0,
+                .end = 0 },
                 parent_list
             );
             if (item_id != kNoNode) {
@@ -680,13 +813,23 @@ modifies arena, count, overflow, list_nodes, list_items, list_indents, list_orde
         }
         return next_p;
     }
-
     // 9. Paragraph block (accumulate consecutive plain lines)
     list_depth = 0;
     usize p_end = l1;
     const usize after_p = scan_paragraph(src, next_p, l1, p_end);
     if (p_end >= l0) {
-        _ = push_node(arena, count, overflow, kKindParagraph, 0, { .start = l0, .end = p_end }, { .start = 0, .end = 0 }, kNoNode);
+        _ = push_node(
+            arena,
+            count,
+            overflow,
+            kKindParagraph,
+            0,
+            { .start = l0,
+            .end = p_end },
+            { .start = 0,
+            .end = 0 },
+            kNoNode
+        );
     }
     if (after_p > pos) {
         return after_p;
@@ -705,47 +848,125 @@ modifies arena, overflow
     overflow = false;
     u32 count = 0;
     usize pos = 0;
-
     // Nested list frame stack (depth up to 16)
     u32[16] list_nodes;
     u32[16] list_items;
     u8[16] list_indents;
     u8[16] list_ordered;
     usize list_depth = 0;
-
     usize fm_end = 0;
     if (find_frontmatter_end(src, fm_end)) {
         pos = fm_end;
     }
-
     while (pos < src.len && usize(count) < arena.len)
     invariant pos <= src.len
     invariant usize(count) <= arena.len
     invariant list_depth <= 16
-    decreases src.len - pos
-    {
+    decreases src.len - pos {
         pos = parse_one_block(
-            src, pos, arena, count, overflow,
-            list_nodes, list_items, list_indents, list_ordered, list_depth
+            src,
+            pos,
+            arena,
+            count,
+            overflow,
+            list_nodes,
+            list_items,
+            list_indents,
+            list_ordered,
+            list_depth
         );
     }
-
     if (pos < src.len) {
         overflow = true;
     }
     return count;
 }
 
-bool is_safe_href(const u8[] href)
-requires href.len <= 16_777_216
+bool ascii_starts_with_ci(const u8[] s, const u8[] prefix)
+requires s.len <= 16_777_216
+requires prefix.len <= 64
 {
-    if (buf.slice_starts_with(href, b"javascript:") || buf.slice_starts_with(href, b"JAVASCRIPT:") || buf.slice_starts_with(href, b"data:")) {
+    if (s.len < prefix.len) {
         return false;
+    }
+    for (usize i = 0; i < prefix.len; i++)
+    invariant i <= prefix.len
+    decreases prefix.len - i {
+        u8 a = s[i];
+        u8 b = prefix[i];
+        if (a >= 65 && a <= 90) {
+            a += 32;
+        }
+        if (b >= 65 && b <= 90) {
+            b += 32;
+        }
+        if (a != b) {
+            return false;
+        }
     }
     return true;
 }
 
-void render_inline_leaf(
+/// Strict href allowlist: permits `#fragment`, single-leading-slash paths,
+/// `http://`, `https://`, `mailto:`, and scheme-free relative paths, while
+/// rejecting control characters, protocol-relative `//`, and untrusted schemes
+/// (`javascript:`, `vbscript:`, `data:`, etc., case-insensitive).
+bool is_safe_href(const u8[] href)
+requires href.len <= 16_777_216
+{
+    usize lo = 0;
+    while (lo < href.len && href[lo] <= 32)
+    invariant lo <= href.len
+    decreases href.len - lo {
+        lo += 1;
+    }
+    usize hi = href.len;
+    while (hi > lo && href[hi - 1] <= 32)
+    invariant hi >= lo && hi <= href.len
+    decreases hi - lo {
+        hi -= 1;
+    }
+    if (lo >= hi) {
+        return false;
+    }
+    const u8[] s = href[lo..hi];
+    for (usize k = 0; k < s.len; k++)
+    invariant k <= s.len
+    decreases s.len - k {
+        if (s[k] < 32 || s[k] == 127) {
+            return false;
+        }
+    }
+    if (s[0] == 35) {
+        return true;
+    }
+    if (s[0] == 47) {
+        return !(s.len >= 2 && s[1] == 47);
+    }
+    if (
+        ascii_starts_with_ci(s, b"http://") || ascii_starts_with_ci(s, b"https://") || ascii_starts_with_ci(
+            s,
+            b"mailto:"
+        )
+    ) {
+        return true;
+    }
+    for (usize k = 0; k < s.len; k++)
+    invariant k <= s.len
+    decreases s.len - k {
+        const u8 c = s[k];
+        if (c == 58) {
+            // Colon before any `/`, `?`, or `#` denotes an unapproved URI scheme.
+            return false;
+        }
+        if (c == 47 || c == 63 || c == 35) {
+            return true;
+        }
+    }
+    return true;
+}
+
+void render_inline_code_math(
     noalias u8[] dst,
     out buf.BufCursor cur,
     noalias const u8[] text,
@@ -761,15 +982,13 @@ modifies dst, cur, saw_math
     while (i < text.len)
     invariant i <= text.len
     invariant cur.cap == dst.len
-    decreases text.len - i
-    {
+    decreases text.len - i {
         const u8 ch = text[i];
         if (ch == 96) {
             usize j = i + 1;
             while (j < text.len && text[j] != 96)
             invariant j >= i + 1 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 j += 1;
             }
             if (j < text.len && text[j] == 96 && j > i + 1) {
@@ -784,8 +1003,7 @@ modifies dst, cur, saw_math
             usize j = i + 2;
             while (j + 1 < text.len && !(text[j] == 92 && text[j + 1] == 41))
             invariant j >= i + 2 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 j += 1;
             }
             if (j + 2 <= text.len) {
@@ -801,8 +1019,7 @@ modifies dst, cur, saw_math
             usize j = i + 1;
             while (j < text.len && text[j] != 36 && text[j] != 10)
             invariant j >= i + 1 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 if (text[j] == 92 && j + 2 <= text.len) {
                     j += 2;
                 } else {
@@ -816,6 +1033,119 @@ modifies dst, cur, saw_math
                 buf.buf_put_slice(dst, cur, b"\\)</span>");
                 i = j + 1;
                 continue;
+            }
+        }
+        if (ch != 13) {
+            buf.buf_put_html_escaped(dst, cur, text[i..(i + 1)]);
+        }
+        i += 1;
+    }
+}
+
+void render_inline_leaf(noalias u8[] dst, out buf.BufCursor cur, noalias const u8[] text, out bool saw_math)
+requires cur.cap == dst.len
+requires text.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur, saw_math
+{
+    saw_math = false;
+    usize i = 0;
+    while (i < text.len)
+    invariant i <= text.len
+    invariant cur.cap == dst.len
+    decreases text.len - i {
+        const u8 ch = text[i];
+        if (ch == 96) {
+            usize j = i + 1;
+            while (j < text.len && text[j] != 96)
+            invariant j >= i + 1 && j <= text.len
+            decreases text.len - j {
+                j += 1;
+            }
+            if (j < text.len && text[j] == 96 && j > i + 1) {
+                buf.HtmlTagGuard cg = buf.html_open_tag(dst, cur, .code, b"");
+                buf.buf_put_html_escaped(dst, cur, text[(i + 1)..j]);
+                buf.html_close_tag(dst, cur, cg);
+                i = j + 1;
+                continue;
+            }
+        }
+        if (ch == 92 && i + 1 < text.len && text[i + 1] == 40) {
+            usize j = i + 2;
+            while (j + 1 < text.len && !(text[j] == 92 && text[j + 1] == 41))
+            invariant j >= i + 2 && j <= text.len
+            decreases text.len - j {
+                j += 1;
+            }
+            if (j + 2 <= text.len) {
+                saw_math = true;
+                buf.buf_put_slice(dst, cur, b"<span class=\"math-inline\">");
+                buf.buf_put_html_escaped(dst, cur, text[i..(j + 2)]);
+                buf.buf_put_slice(dst, cur, b"</span>");
+                i = j + 2;
+                continue;
+            }
+        }
+        if (ch == 36 && i + 1 < text.len && text[i + 1] != 36 && text[i + 1] != 32) {
+            usize j = i + 1;
+            while (j < text.len && text[j] != 36 && text[j] != 10)
+            invariant j >= i + 1 && j <= text.len
+            decreases text.len - j {
+                if (text[j] == 92 && j + 2 <= text.len) {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if (j < text.len && text[j] == 36 && j > i + 1 && text[j - 1] != 32) {
+                saw_math = true;
+                buf.buf_put_slice(dst, cur, b"<span class=\"math-inline\">\\(");
+                buf.buf_put_html_escaped(dst, cur, text[(i + 1)..j]);
+                buf.buf_put_slice(dst, cur, b"\\)</span>");
+                i = j + 1;
+                continue;
+            }
+        }
+        if (ch == 91) {
+            usize close_b = i + 1;
+            while (close_b < text.len && text[close_b] != 93 && text[close_b] != 10)
+            invariant close_b >= i + 1 && close_b <= text.len
+            decreases text.len - close_b {
+                close_b += 1;
+            }
+            if (close_b + 2 < text.len && text[close_b] == 93 && text[close_b + 1] == 40) {
+                usize close_p = close_b + 2;
+                u32 paren_depth = 0;
+                while (close_p < text.len && text[close_p] != 10)
+                invariant close_p >= close_b + 2 && close_p <= text.len
+                decreases text.len - close_p {
+                    if (text[close_p] == 40) {
+                        if (paren_depth < 64) {
+                            paren_depth += 1;
+                        }
+                    } else if (text[close_p] == 41) {
+                        if (paren_depth == 0) {
+                            break;
+                        }
+                        paren_depth -= 1;
+                    }
+                    close_p += 1;
+                }
+                if (close_p < text.len && text[close_p] == 41) {
+                    if (is_safe_href(text[(close_b + 2)..close_p])) {
+                        buf.buf_put_slice(dst, cur, b"<a href=\"");
+                        buf.buf_put_html_escaped(dst, cur, text[(close_b + 2)..close_p]);
+                        buf.buf_put_slice(dst, cur, b"\">");
+                        bool lm = false;
+                        render_inline_code_math(dst, cur, text[(i + 1)..close_b], lm);
+                        if (lm) {
+                            saw_math = true;
+                        }
+                        buf.buf_put_slice(dst, cur, b"</a>");
+                        i = close_p + 1;
+                        continue;
+                    }
+                }
             }
         }
         if (ch != 13) {
@@ -845,8 +1175,7 @@ modifies dst, cur, saw_math
     while (i < text.len)
     invariant i <= text.len
     invariant cur.cap == dst.len
-    decreases text.len - i
-    {
+    decreases text.len - i {
         if (strip_quotes && at_line_start) {
             if (text[i] == 32 || text[i] == 9) {
                 i += 1;
@@ -862,9 +1191,7 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
-
         const u8 ch = text[i];
-
         // Escaped punctuation `\$`, `\|`, `\*`, `\\` and inline LaTeX math `\(...\)`
         if (ch == 92 && i + 1 < text.len) {
             const u8 nxt = text[i + 1];
@@ -872,8 +1199,7 @@ modifies dst, cur, saw_math
                 usize j = i + 2;
                 while (j + 1 < text.len && !(text[j] == 92 && text[j + 1] == 41))
                 invariant j >= i + 2 && j <= text.len
-                decreases text.len - j
-                {
+                decreases text.len - j {
                     j += 1;
                 }
                 if (j + 2 <= text.len) {
@@ -891,14 +1217,12 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
-
         // Inline code: `...`
         if (ch == 96) {
             usize j = i + 1;
             while (j < text.len && text[j] != 96)
             invariant j >= i + 1 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 j += 1;
             }
             if (j < text.len) {
@@ -909,14 +1233,12 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
-
         // Inline math `$...$` (converted to `\(...\)` for KaTeX)
         if (ch == 36 && i + 1 < text.len && text[i + 1] != 36 && text[i + 1] != 32) {
             usize j = i + 1;
             while (j < text.len && text[j] != 36 && text[j] != 10)
             invariant j >= i + 1 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 if (text[j] == 92 && j + 2 <= text.len) {
                     j += 2;
                 } else {
@@ -932,14 +1254,12 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
-
         // Bold: `**...**` (supports nested code and math spans)
         if (ch == 42 && i + 1 < text.len && text[i + 1] == 42) {
             usize j = i + 2;
             while (j + 1 < text.len && !(text[j] == 42 && text[j + 1] == 42))
             invariant j >= i + 2 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 j += 1;
             }
             if (j + 2 <= text.len) {
@@ -954,14 +1274,12 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
-
         // Italic: `*...*` (supports nested code and math spans)
         if (ch == 42 && i + 1 < text.len && text[i + 1] != 32 && text[i + 1] != 42) {
             usize j = i + 1;
             while (j < text.len && text[j] != 42 && text[j] != 10)
             invariant j >= i + 1 && j <= text.len
-            decreases text.len - j
-            {
+            decreases text.len - j {
                 j += 1;
             }
             if (j < text.len && text[j] == 42 && j > i + 1) {
@@ -976,14 +1294,12 @@ modifies dst, cur, saw_math
                 continue;
             }
         }
-
         // Link: `[label](href)` with balanced parentheses in URLs and formatted label
         if (ch == 91) {
             usize close_b = i + 1;
             while (close_b < text.len && text[close_b] != 93 && text[close_b] != 10)
             invariant close_b >= i + 1 && close_b <= text.len
-            decreases text.len - close_b
-            {
+            decreases text.len - close_b {
                 close_b += 1;
             }
             if (close_b + 2 < text.len && text[close_b] == 93 && text[close_b + 1] == 40) {
@@ -991,8 +1307,7 @@ modifies dst, cur, saw_math
                 u32 paren_depth = 0;
                 while (close_p < text.len && text[close_p] != 10)
                 invariant close_p >= close_b + 2 && close_p <= text.len
-                decreases text.len - close_p
-                {
+                decreases text.len - close_p {
                     if (text[close_p] == 40) {
                         if (paren_depth < 64) {
                             paren_depth += 1;
@@ -1022,7 +1337,6 @@ modifies dst, cur, saw_math
                 }
             }
         }
-
         if (ch == 10) {
             buf.buf_put_byte(dst, cur, 32);
             at_line_start = true;
@@ -1041,8 +1355,7 @@ modifies out_align, out_cols
 {
     for (usize k = 0; k < 16; k++)
     invariant k <= 16
-    decreases 16 - k
-    {
+    decreases 16 - k {
         out_align[k] = 0;
     }
     out_cols = 0;
@@ -1053,13 +1366,11 @@ modifies out_align, out_cols
     while (p < delim.len && out_cols < 16)
     invariant p <= delim.len
     invariant out_cols <= 16
-    decreases delim.len - p
-    {
+    decreases delim.len - p {
         usize q = p;
         while (q < delim.len && delim[q] != 124)
         invariant q >= p && q <= delim.len
-        decreases delim.len - q
-        {
+        decreases delim.len - q {
             q += 1;
         }
         usize c0 = p;
@@ -1120,16 +1431,14 @@ modifies dst, cur, saw_math
     invariant col <= 16
     invariant guard_steps <= 32
     invariant cur.cap == dst.len
-    decreases 32 - guard_steps
-    {
+    decreases 32 - guard_steps {
         guard_steps += 1;
         usize q = p;
         bool in_code = false;
         bool in_math = false;
         while (q < end_lim)
         invariant q >= p && q <= end_lim
-        decreases end_lim - q
-        {
+        decreases end_lim - q {
             const u8 ch = row[q];
             if (ch == 96 && !in_math) {
                 in_code = !in_code;
@@ -1214,7 +1523,6 @@ modifies html_out, html_cur, saw_math
     u8[36] stk_is_list;
     u8[36] stk_ord;
     usize sp = 0;
-
     const MdNode rn = arena[usize(root_list)];
     if (rn.aux == 1) {
         buf.buf_put_slice(html_out, html_cur, b"<ol>\n");
@@ -1226,13 +1534,11 @@ modifies html_out, html_cur, saw_math
     stk_is_list[0] = 1;
     stk_ord[0] = rn.aux;
     sp = 1;
-
     u32 budget = 16_384;
     while (sp > 0 && budget > 0)
     invariant sp <= 36
     invariant html_cur.cap == html_out.len
-    decreases budget
-    {
+    decreases budget {
         budget -= 1;
         const u32 ch_idx = stk_child[sp - 1];
         if (ch_idx == kNoNode || ch_idx >= node_count) {
@@ -1250,12 +1556,17 @@ modifies html_out, html_cur, saw_math
         }
         const MdNode child = arena[usize(ch_idx)];
         stk_child[sp - 1] = child.next_sibling;
-
         if (child.kind == kKindListItem) {
             buf.buf_put_slice(html_out, html_cur, b"<li>");
             if (child.text.start <= child.text.end && child.text.end <= src.len) {
                 bool im = false;
-                render_inline_html(html_out, html_cur, src[child.text.start..child.text.end], false, im);
+                render_inline_html(
+                    html_out,
+                    html_cur,
+                    src[child.text.start..child.text.end],
+                    false,
+                    im
+                );
                 if (im) {
                     saw_math = true;
                 }
@@ -1286,8 +1597,7 @@ modifies html_out, html_cur, saw_math
     while (sp > 0)
     invariant sp <= 36
     invariant html_cur.cap == html_out.len
-    decreases sp
-    {
+    decreases sp {
         sp -= 1;
         if (stk_is_list[sp] == 1) {
             if (stk_ord[sp] == 1) {
@@ -1309,8 +1619,7 @@ requires heading.len <= 65_536
     bool wrote = false;
     for (usize i = 0; i < heading.len; i++)
     invariant i <= heading.len
-    decreases heading.len - i
-    {
+    decreases heading.len - i {
         const u8 c = heading[i];
         u8 out_c = 0;
         if (c >= 65 && c <= 90) {
@@ -1349,20 +1658,14 @@ modifies dst, cur
     for (usize i = 0; i < heading.len; i++)
     invariant i <= heading.len
     invariant cur.cap == dst.len
-    decreases heading.len - i
-    {
+    decreases heading.len - i {
         if (heading[i] != 96) {
             buf.buf_put_html_escaped(dst, cur, heading[i..(i + 1)]);
         }
     }
 }
 
-void emit_unique_slug(
-    noalias u8[] dst,
-    out buf.BufCursor cur,
-    noalias const u8[] heading,
-    u32 dup_num
-)
+void emit_unique_slug(noalias u8[] dst, out buf.BufCursor cur, noalias const u8[] heading, u32 dup_num)
 requires cur.cap == dst.len
 requires heading.len <= 16_777_216
 ensures cur.cap == dst.len
@@ -1379,8 +1682,134 @@ modifies dst, cur
     }
 }
 
-/// Render parsed `arena` DOM into structured HTML body, sticky right-sidebar TOC, and JSONL doctests.
-pub RenderStats render_markdown_dom(
+void emit_hero_demo_fallback(noalias u8[] dst, out buf.BufCursor cur)
+requires cur.cap == dst.len
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    buf.buf_put_slice(
+        dst,
+        cur,
+        b"<section class=\"rhn-hero-wb\" data-rhn-hero aria-label=\"Interactive proof-to-assembly demonstration\">\n"
+    );
+    buf.buf_put_slice(dst, cur, b"<div class=\"rhn-wb-fallback\"><div class=\"rhn-wb-fallback-grid\">\n");
+    buf.buf_put_slice(
+        dst,
+        cur,
+        b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">net/frame.rhn · PROVED (--minimal-tcb)</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>"
+    );
+    highlight.highlight_rhenium_html(
+        dst,
+        cur,
+        b"module net.frame;\n\npub u32 read_be32(const u8[] pkt, usize off)\nrequires pkt.len >= 4\nrequires off <= pkt.len - 4\n{\n    u32 b0 = u32(pkt[off]);\n    u32 b1 = u32(pkt[off + 1]);\n    u32 b2 = u32(pkt[off + 2]);\n    u32 b3 = u32(pkt[off + 3]);\n    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;\n}\n"
+    );
+    buf.buf_put_slice(dst, cur, b"</code></pre></div>\n");
+    buf.buf_put_slice(
+        dst,
+        cur,
+        b"<div class=\"rhn-code rhn-wb-asm-static\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">read_be32 · x86-64 -O2 · 3 insns · 6 bytes</span></div><pre><code>mov   eax, DWORD PTR [rdi+rdx*1]  ; 8b 04 17\nbswap eax                         ; 0f c8\nret                               ; c3</code></pre></div>\n"
+    );
+    buf.buf_put_slice(
+        dst,
+        cur,
+        b"</div><p class=\"rhn-wb-boundary\"><strong>Where did the bounds check go?</strong> To the caller. Inside Rhenium, callers must prove <code>pkt.len &gt;= 4</code> and <code>off &lt;= pkt.len - 4</code> before calling <code>read_be32</code>; untrusted wire inputs still need a runtime <code>if</code> at the parser boundary. Foreign C callers across <code>export c</code> must uphold exported preconditions themselves.</p></div>\n"
+    );
+    buf.buf_put_slice(dst, cur, b"</section>\n");
+}
+
+void render_card_doc_paragraphs(noalias u8[] dst, out buf.BufCursor cur, noalias const u8[] doc)
+requires cur.cap == dst.len
+requires doc.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    usize pos = 0;
+    bool in_p = false;
+    while (pos < doc.len)
+    invariant pos <= doc.len
+    invariant cur.cap == dst.len
+    decreases doc.len - pos {
+        const usize eol = buf.find_eol(doc, pos);
+        const usize next_p = buf.next_line_after(doc, pos, eol);
+        usize l0 = pos;
+        usize l1 = eol;
+        buf.trim_range(doc, pos, eol, l0, l1);
+        if (l0 >= l1) {
+            if (in_p) {
+                buf.buf_put_slice(dst, cur, b"</p>\n");
+                in_p = false;
+            }
+        } else {
+            if (!in_p) {
+                buf.buf_put_slice(dst, cur, b"<p>");
+                in_p = true;
+            } else {
+                buf.buf_put_byte(dst, cur, 32);
+            }
+            bool dm = false;
+            render_inline_html(dst, cur, doc[l0..l1], false, dm);
+        }
+        pos = next_p;
+    }
+    if (in_p) {
+        buf.buf_put_slice(dst, cur, b"</p>\n");
+    }
+}
+
+/// Pre-render each distinct hover card referenced on the current page once inside a collapsible
+/// `<details class="rhn-symbols">` disclosure (accessible without JS, cloned into hover popover with JS).
+pub void render_page_symbols_html(
+    noalias u8[] dst,
+    out buf.BufCursor cur,
+    noalias const u8[] ann_pool,
+    noalias const annotations.HoverCard[] cards,
+    u32 card_count,
+    noalias const u32[] page_cards,
+    u32 page_card_count
+)
+requires cur.cap == dst.len
+requires ann_pool.len <= 16_777_216
+requires usize(card_count) <= cards.len
+requires usize(page_card_count) <= page_cards.len
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    if (page_card_count == 0) {
+        return;
+    }
+    buf.buf_put_slice(dst, cur, b"<details class=\"rhn-symbols\"><summary>Symbols on this page (");
+    buf.buf_put_u32(dst, cur, page_card_count);
+    buf.buf_put_slice(dst, cur, b")</summary><div class=\"rhn-symbols-list\">\n");
+    for (u32 i = 0; i < page_card_count; i++)
+    invariant i <= page_card_count
+    invariant cur.cap == dst.len
+    decreases page_card_count - i {
+        const u32 cid = page_cards[usize(i)];
+        if (cid >= card_count) {
+            continue;
+        }
+        const annotations.HoverCard card = cards[usize(cid)];
+        buf.buf_put_slice(dst, cur, b"<div id=\"rhn-sym-s");
+        buf.buf_put_u32(dst, cur, i);
+        buf.buf_put_slice(dst, cur, b"\" class=\"rhn-sym-card\">");
+        if (card.sig.start < card.sig.end && card.sig.end <= ann_pool.len) {
+            buf.buf_put_slice(dst, cur, b"<pre class=\"rhn-sym-sig\"><code>");
+            highlight.highlight_rhenium_html(dst, cur, ann_pool[card.sig.start..card.sig.end]);
+            buf.buf_put_slice(dst, cur, b"</code></pre>");
+        }
+        if (card.doc.start < card.doc.end && card.doc.end <= ann_pool.len) {
+            buf.buf_put_slice(dst, cur, b"<div class=\"rhn-sym-doc\">");
+            render_card_doc_paragraphs(dst, cur, ann_pool[card.doc.start..card.doc.end]);
+            buf.buf_put_slice(dst, cur, b"</div>");
+        }
+        buf.buf_put_slice(dst, cur, b"</div>\n");
+    }
+    buf.buf_put_slice(dst, cur, b"</div></details>\n");
+}
+
+/// Render parsed `arena` DOM into structured HTML body, sticky right-sidebar TOC, and JSONL doctests,
+/// attaching precomputed static LSP hover spans when `ann_snippet_count > 0`.
+pub RenderStats render_markdown_dom_annotated(
     noalias const u8[] src,
     noalias const MdNode[] arena,
     u32 node_count,
@@ -1390,7 +1819,15 @@ pub RenderStats render_markdown_dom(
     noalias u8[] toc_out,
     out buf.BufCursor toc_cur,
     noalias u8[] doctest_out,
-    out buf.BufCursor doctest_cur
+    out buf.BufCursor doctest_cur,
+    noalias const u8[] ann_pool,
+    noalias const annotations.HoverSnippet[] ann_snippets,
+    u32 ann_snippet_count,
+    noalias const annotations.HoverSpan[] ann_spans,
+    u32 ann_card_count,
+    noalias u32[] global_to_local,
+    noalias u32[] page_cards,
+    out u32 page_card_count
 )
 requires src.len <= 16_777_216
 requires arena.len <= 8192
@@ -1399,50 +1836,48 @@ requires page_id.len <= 256
 requires html_cur.cap == html_out.len
 requires toc_cur.cap == toc_out.len
 requires doctest_cur.cap == doctest_out.len
+requires usize(ann_snippet_count) <= ann_snippets.len
+requires usize(page_card_count) <= page_cards.len
 ensures html_cur.cap == html_out.len
 ensures toc_cur.cap == toc_out.len
 ensures doctest_cur.cap == doctest_out.len
-modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
+ensures usize(page_card_count) <= page_cards.len
+modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur, global_to_local, page_cards, page_card_count
 {
-    RenderStats stats = {
-        .node_count = node_count,
-        .heading_count = 0,
-        .code_block_count = 0,
-        .doctest_count = 0,
-        .has_math = false,
-    };
+    RenderStats stats = { .node_count = node_count, .heading_count = 0, .code_block_count = 0, .doctest_count = 0, .has_math = false, };
     buf.HtmlTagGuard toc_ul = buf.html_open_tag(toc_out, toc_cur, .ul, b"toc-list");
     u64[256] slug_hashes;
     u32[256] slug_counts;
     for (usize s = 0; s < 256; s++)
     invariant s <= 256
-    decreases 256 - s
-    {
+    decreases 256 - s {
         slug_hashes[s] = 0;
         slug_counts[s] = 0;
     }
     usize slug_len = 0;
-
     for (u32 i = 0; i < node_count; i++)
     invariant i <= node_count
     invariant slug_len <= 256
     invariant html_cur.cap == html_out.len
     invariant toc_cur.cap == toc_out.len
     invariant doctest_cur.cap == doctest_out.len
-    decreases node_count - i
-    {
+    invariant usize(page_card_count) <= page_cards.len
+    decreases node_count - i {
         const MdNode node = arena[usize(i)];
         if (node.parent != kNoNode) {
             continue;
         }
-        if (!(node.text.start <= node.text.end && node.text.end <= src.len && node.info.start <= node.info.end && node.info.end <= src.len)) {
+        if (
+            !(
+                node.text.start <= node.text.end && node.text.end <= src.len && node.info.start <= node.info.end && node.info.end <= src.len
+            )
+        ) {
             continue;
         }
         const usize b0 = node.text.start;
         const usize b1 = node.text.end;
         const usize f0 = node.info.start;
         const usize f1 = node.info.end;
-
         if (node.kind == kKindHeading) {
             const u8 lvl = node.aux >= 1 && node.aux <= 6 ? node.aux : 2;
             const u64 sh = (b1 - b0 <= 65_536) ? hash_slug_bytes(src[b0..b1]) : 0x53454354494F4E00;
@@ -1450,8 +1885,7 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             bool found_slug = false;
             for (usize s = 0; s < slug_len; s++)
             invariant s <= slug_len && slug_len <= 256
-            decreases slug_len - s
-            {
+            decreases slug_len - s {
                 if (slug_hashes[s] == sh) {
                     if (slug_counts[s] < 1_000_000) {
                         slug_counts[s] += 1;
@@ -1466,7 +1900,6 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
                 slug_counts[slug_len] = 1;
                 slug_len += 1;
             }
-
             buf.buf_put_slice(html_out, html_cur, b"<h");
             buf.buf_put_u32(html_out, html_cur, u32(lvl));
             buf.buf_put_slice(html_out, html_cur, b" id=\"");
@@ -1485,7 +1918,6 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             buf.buf_put_slice(html_out, html_cur, b"</h");
             buf.buf_put_u32(html_out, html_cur, u32(lvl));
             buf.buf_put_slice(html_out, html_cur, b">\n");
-
             if (lvl == 2 || lvl == 3) {
                 if (lvl == 2) {
                     buf.buf_put_slice(toc_out, toc_cur, b"<li class=\"toc-h2\"><a href=\"#");
@@ -1513,34 +1945,68 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             usize sp_pos = f0;
             while (sp_pos < f1 && src[sp_pos] != 32 && src[sp_pos] != 9)
             invariant sp_pos >= f0 && sp_pos <= f1
-            decreases f1 - sp_pos
-            {
+            decreases f1 - sp_pos {
                 sp_pos += 1;
             }
             usize mode0 = sp_pos;
             usize mode1 = f1;
             buf.trim_range(src, sp_pos, f1, mode0, mode1);
-            const bool is_rhenium = buf.slice_eq(src[f0..sp_pos], b"rhenium") || buf.slice_eq(src[f0..sp_pos], b"rhn");
-
-            buf.buf_put_slice(html_out, html_cur, b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">");
+            const bool is_rhenium = buf.slice_eq(src[f0..sp_pos], b"rhenium") || buf.slice_eq(
+                src[f0..sp_pos],
+                b"rhn"
+            );
+            buf.buf_put_slice(
+                html_out,
+                html_cur,
+                b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">"
+            );
             if (sp_pos > f0) {
                 buf.buf_put_html_escaped(html_out, html_cur, src[f0..sp_pos]);
             } else {
                 buf.buf_put_slice(html_out, html_cur, b"text");
             }
-            buf.buf_put_slice(html_out, html_cur, b"</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>");
+            buf.buf_put_slice(
+                html_out,
+                html_cur,
+                b"</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>"
+            );
             if (is_rhenium) {
-                highlight.highlight_rhenium_html(html_out, html_cur, src[b0..b1]);
+                const u32 sn_idx = ann_snippet_count > 0 ? annotations.find_matching_snippet(
+                    page_id,
+                    src[b0..b1],
+                    ann_pool,
+                    ann_snippets,
+                    ann_snippet_count
+                ) : annotations.kNoCard;
+                if (sn_idx != annotations.kNoCard && usize(sn_idx) < ann_snippets.len) {
+                    const annotations.HoverSnippet sn = ann_snippets[usize(sn_idx)];
+                    annotations.highlight_rhenium_with_hover(
+                        html_out,
+                        html_cur,
+                        src[b0..b1],
+                        ann_spans,
+                        sn.span_start,
+                        sn.span_count,
+                        ann_card_count,
+                        global_to_local,
+                        page_cards,
+                        page_card_count
+                    );
+                } else {
+                    highlight.highlight_rhenium_html(html_out, html_cur, src[b0..b1]);
+                }
             } else {
                 buf.buf_put_html_escaped(html_out, html_cur, src[b0..b1]);
             }
             buf.buf_put_slice(html_out, html_cur, b"</code></pre></div>\n");
-
             if (stats.code_block_count < 1_000_000) {
                 stats.code_block_count += 1;
             }
-
-            if (is_rhenium && (buf.slice_eq(src[mode0..mode1], b"check") || buf.slice_eq(src[mode0..mode1], b"compile_fail"))) {
+            if (
+                is_rhenium && (
+                    buf.slice_eq(src[mode0..mode1], b"check") || buf.slice_eq(src[mode0..mode1], b"compile_fail")
+                )
+            ) {
                 buf.buf_put_slice(doctest_out, doctest_cur, b"{\"id\":\"");
                 buf.buf_put_json_escaped(doctest_out, doctest_cur, page_id);
                 buf.buf_put_slice(doctest_out, doctest_cur, b"#");
@@ -1558,15 +2024,35 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             }
         } else if (node.kind == kKindAdmonition) {
             if (node.aux == 1) {
-                buf.buf_put_slice(html_out, html_cur, b"<aside class=\"rhn-admonition rhn-tip\"><p class=\"rhn-admonition-title\">Tip</p><p>");
+                buf.buf_put_slice(
+                    html_out,
+                    html_cur,
+                    b"<aside class=\"rhn-admonition rhn-tip\"><p class=\"rhn-admonition-title\">Tip</p><p>"
+                );
             } else if (node.aux == 2) {
-                buf.buf_put_slice(html_out, html_cur, b"<aside class=\"rhn-admonition rhn-important\"><p class=\"rhn-admonition-title\">Important</p><p>");
+                buf.buf_put_slice(
+                    html_out,
+                    html_cur,
+                    b"<aside class=\"rhn-admonition rhn-important\"><p class=\"rhn-admonition-title\">Important</p><p>"
+                );
             } else if (node.aux == 3) {
-                buf.buf_put_slice(html_out, html_cur, b"<aside class=\"rhn-admonition rhn-warning\"><p class=\"rhn-admonition-title\">Warning</p><p>");
+                buf.buf_put_slice(
+                    html_out,
+                    html_cur,
+                    b"<aside class=\"rhn-admonition rhn-warning\"><p class=\"rhn-admonition-title\">Warning</p><p>"
+                );
             } else if (node.aux == 4) {
-                buf.buf_put_slice(html_out, html_cur, b"<aside class=\"rhn-admonition rhn-caution\"><p class=\"rhn-admonition-title\">Caution</p><p>");
+                buf.buf_put_slice(
+                    html_out,
+                    html_cur,
+                    b"<aside class=\"rhn-admonition rhn-caution\"><p class=\"rhn-admonition-title\">Caution</p><p>"
+                );
             } else {
-                buf.buf_put_slice(html_out, html_cur, b"<aside class=\"rhn-admonition rhn-note\"><p class=\"rhn-admonition-title\">Note</p><p>");
+                buf.buf_put_slice(
+                    html_out,
+                    html_cur,
+                    b"<aside class=\"rhn-admonition rhn-note\"><p class=\"rhn-admonition-title\">Note</p><p>"
+                );
             }
             bool am = false;
             if (f0 < f1) {
@@ -1599,6 +2085,8 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             buf.buf_put_slice(html_out, html_cur, b"<div class=\"rhn-math-block\">");
             buf.buf_put_html_escaped(html_out, html_cur, src[b0..b1]);
             buf.buf_put_slice(html_out, html_cur, b"</div>\n");
+        } else if (node.kind == kKindHeroDemo) {
+            emit_hero_demo_fallback(html_out, html_cur);
         } else if (node.kind == kKindRawSvg) {
             buf.buf_put_slice(html_out, html_cur, b"<div class=\"rhn-diagram\">");
             buf.buf_put_slice(html_out, html_cur, src[b0..b1]);
@@ -1619,8 +2107,7 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             } else {
                 for (usize k = 0; k < 16; k++)
                 invariant k <= 16
-                decreases 16 - k
-                {
+                decreases 16 - k {
                     align[k] = 1;
                 }
             }
@@ -1632,8 +2119,7 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             while (row_idx != kNoNode && row_idx < node_count && steps < 4096)
             invariant steps <= 4096
             invariant html_cur.cap == html_out.len
-            decreases 4096 - steps
-            {
+            decreases 4096 - steps {
                 const MdNode rn = arena[usize(row_idx)];
                 if (rn.kind == kKindTableRow && rn.text.start <= rn.text.end && rn.text.end <= src.len) {
                     const usize r0 = rn.text.start;
@@ -1668,7 +2154,59 @@ modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
             buf.buf_put_byte(html_out, html_cur, 10);
         }
     }
-
     buf.html_close_tag(toc_out, toc_cur, toc_ul);
     return stats;
+}
+
+/// Render parsed `arena` DOM without LSP hover annotations.
+pub RenderStats render_markdown_dom(
+    noalias const u8[] src,
+    noalias const MdNode[] arena,
+    u32 node_count,
+    noalias const u8[] page_id,
+    noalias u8[] html_out,
+    out buf.BufCursor html_cur,
+    noalias u8[] toc_out,
+    out buf.BufCursor toc_cur,
+    noalias u8[] doctest_out,
+    out buf.BufCursor doctest_cur
+)
+requires src.len <= 16_777_216
+requires arena.len <= 8192
+requires usize(node_count) <= arena.len
+requires page_id.len <= 256
+requires html_cur.cap == html_out.len
+requires toc_cur.cap == toc_out.len
+requires doctest_cur.cap == doctest_out.len
+ensures html_cur.cap == html_out.len
+ensures toc_cur.cap == toc_out.len
+ensures doctest_cur.cap == doctest_out.len
+modifies html_out, html_cur, toc_out, toc_cur, doctest_out, doctest_cur
+{
+    u8[1] d_pool = { 0 };
+    annotations.HoverSnippet[1] d_snips = { { .source = { .start = 0, .end = 0 }, .code = { .start = 0, .end = 0 }, .span_start = 0, .span_count = 0 } };
+    annotations.HoverSpan[1] d_spans = { { .start = 0, .end = 0, .card_id = 0 } };
+    u32[1] d_g2l = { annotations.kNoCard };
+    u32[1] d_pc = { 0 };
+    u32 pc_cnt = 0;
+    return render_markdown_dom_annotated(
+        src,
+        arena,
+        node_count,
+        page_id,
+        html_out,
+        html_cur,
+        toc_out,
+        toc_cur,
+        doctest_out,
+        doctest_cur,
+        d_pool,
+        d_snips,
+        0,
+        d_spans,
+        0,
+        d_g2l,
+        d_pc,
+        pc_cnt
+    );
 }

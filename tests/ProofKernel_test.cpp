@@ -324,14 +324,48 @@ requires finite(f) && f >= 0.0 && f <= 200.0
 			EXPECT_NE(bad.diagnostics[0].message.find("missing certificate"), std::string::npos);
 		}
 
-		// 2. Tamper: flipping the IR hash causes kernel to reject!
+		// 2. Tamper: flipping ANY single bit in byte 0, byte 15, or byte 31 of the
+		// 256-bit SHA-256 `ir_hash` (including after re-serializing with a valid
+		// outer file SHA-256 checksum) MUST be rejected when verified against the IR!
 		{
-			ProofCertificate wrong_hash = proof.certificate;
-			wrong_hash.ir_hash ^= 1u;
-			KernelVerifyResult bad = VerifyProofCertificate(ir.module, wrong_hash);
-			EXPECT_FALSE(bad.ok);
-			ASSERT_FALSE(bad.diagnostics.empty());
-			EXPECT_NE(bad.diagnostics[0].message.find("IR hash mismatch"), std::string::npos);
+			const std::string summary =
+				FormatProofCertificateSummary(proof.certificate, proof.kernel_result);
+			const std::string expected_hex = Sha256Hex(proof.certificate.ir_hash);
+			EXPECT_EQ(expected_hex.size(), 64u);
+			EXPECT_NE(summary.find("ir_hash=sha256:" + expected_hex), std::string::npos);
+
+			// Determinism: recomputing produces the exact same 256-bit digest.
+			EXPECT_EQ(ComputeVerificationIRHash(ir.module), proof.certificate.ir_hash);
+
+			for (const std::size_t byte_idx: {std::size_t{0}, std::size_t{15}, std::size_t{31}})
+			{
+				for (unsigned bit = 0; bit < 8; ++bit)
+				{
+					ProofCertificate wrong_hash = proof.certificate;
+					wrong_hash.ir_hash[byte_idx] ^= static_cast<std::uint8_t>(1u << bit);
+					// Direct in-memory rejection:
+					KernelVerifyResult bad = VerifyProofCertificate(ir.module, wrong_hash);
+					EXPECT_FALSE(bad.ok) << "byte=" << byte_idx << " bit=" << bit;
+					ASSERT_FALSE(bad.diagnostics.empty());
+					EXPECT_NE(bad.diagnostics[0].message.find("IR hash mismatch"), std::string::npos);
+
+					// Re-serialized with valid outer `.rhcert` checksum, deserialized, then verified against IR:
+					const auto  tampered_bytes = SerializeProofCertificate(wrong_hash);
+					std::string deser_err;
+					auto        reloaded = DeserializeProofCertificate(
+                        tampered_bytes.data(), tampered_bytes.size(), deser_err
+                    );
+					ASSERT_TRUE(reloaded.has_value()) << deser_err;
+					EXPECT_EQ(reloaded->ir_hash, wrong_hash.ir_hash);
+					KernelVerifyResult bad_roundtrip = VerifyProofCertificate(ir.module, *reloaded);
+					EXPECT_FALSE(bad_roundtrip.ok) << "roundtrip byte=" << byte_idx << " bit=" << bit;
+					ASSERT_FALSE(bad_roundtrip.diagnostics.empty());
+					EXPECT_NE(
+						bad_roundtrip.diagnostics[0].message.find("IR hash mismatch"),
+						std::string::npos
+					);
+				}
+			}
 		}
 
 		// 3. Binary `.rhcert` roundtrip + checksum tampering detection!
@@ -418,13 +452,27 @@ void quantifier_proof() {
 		EXPECT_GE(res.farkas_verified, 1u);
 		EXPECT_EQ(res.domain_step_accepted, 0u);
 
-		// 2. Program relying on relational `DomainStep` passes default check, rejected by `--strict-kernel`.
+		// 2. Bounded quantifier now closes under `--strict-kernel` with the self-hosted solver;
+		//    forcing `--smt-solver=none` triggers the `DomainStep` fallback, which passes default
+		//    `--check` and is rejected by `--strict-kernel`.
 		error.str("");
-		EXPECT_EQ(RunCompilerCLI({"--check", dom_src.string()}, input, output, error), 0)
+		EXPECT_EQ(RunCompilerCLI({"--check", "--strict-kernel", dom_src.string()}, input, output, error), 0)
 			<< error.str();
 		error.str("");
 		EXPECT_EQ(
-			RunCompilerCLI({"--check", "--strict-kernel", dom_src.string()}, input, output, error),
+			RunCompilerCLI(
+				{"--check", "--smt-solver=none", dom_src.string()}, input, output, error
+			),
+			0
+		) << error.str();
+		error.str("");
+		EXPECT_EQ(
+			RunCompilerCLI(
+				{"--check", "--strict-kernel", "--smt-solver=none", dom_src.string()},
+				input,
+				output,
+				error
+			),
 			1
 		);
 		EXPECT_NE(error.str().find("strict kernel mode rejects"), std::string::npos) << error.str();
@@ -882,11 +930,11 @@ requires r < 32
 		// P0 #8: Changing `fn.values[v].type` MUST change `ComputeVerificationIRHash`.
 		{
 			VerificationModule mod = build_ir("u8 f(const u8[] s) requires s.len > 0 { return s[0]; }\n");
-			const std::uint64_t h1 = ComputeVerificationIRHash(mod);
+			const std::array<std::uint8_t, 32> h1 = ComputeVerificationIRHash(mod);
 			ASSERT_FALSE(mod.functions.empty());
 			ASSERT_FALSE(mod.functions[0].values.empty());
 			mod.functions[0].values[0].type.value += 1u;
-			const std::uint64_t h2 = ComputeVerificationIRHash(mod);
+			const std::array<std::uint8_t, 32> h2 = ComputeVerificationIRHash(mod);
 			EXPECT_NE(h1, h2);
 		}
 
@@ -2448,6 +2496,1101 @@ void quantifier_proof() {
 				<< flag << ": " << out.str();
 			EXPECT_NE(err.str().find("strict kernel mode rejects"), std::string::npos)
 				<< flag << ": " << err.str();
+		}
+	}
+
+	TEST(RheniumProofKernel, StrictKernelNewWitnessSoundnessRegressions)
+	{
+		auto build_ir = [](const std::string& src) -> VerificationModule
+		{
+			ParseResult parsed = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			EXPECT_FALSE(HasErrors(sem.diagnostics));
+			VerificationBuildResult built = BuildVerificationIR(*parsed.module, sem);
+			EXPECT_FALSE(HasErrors(built.diagnostics));
+			return std::move(built.module);
+		};
+
+		auto find_place = [](const VerificationModule&   mod,
+		                     const VerificationFunction& fn,
+		                     const char*                 name) -> std::uint32_t
+		{
+			for (std::uint32_t p = 0; p < fn.places.size(); ++p)
+			{
+				if (fn.places[p].symbol.IsValid()
+				    && fn.places[p].symbol.value < fn.symbols.size()
+				    && mod.String(fn.symbols[fn.places[p].symbol.value].name) == name)
+					return p;
+			}
+			return ~0u;
+		};
+
+		KernelVerifyOptions strict;
+		strict.strict_kernel     = true;
+		strict.check_ir_coverage = false;
+
+		// K18. Forged `ScaledAuxDef` / `scaled_div_rels`: without IR congruence `x + 2 ≡ 0 (mod 3)`,
+		//      a witness claiming `3 * q == x + 2` (omitting remainder) MUST be rejected!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+inline u32 scaled_div(u32 x)
+requires x <= 1_000_000
+{
+    return ((x + 2) / 3) * 4;
+}
+
+void bad_scaled_div(u32 x)
+requires x <= 1_000_000
+{
+    const u32 y = scaled_div(x);
+    assert y == 0;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+			const std::uint32_t px = find_place(mod, fn, "x");
+			const std::uint32_t py = find_place(mod, fn, "y");
+			ASSERT_NE(px, ~0u);
+			ASSERT_NE(py, ~0u);
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, px},
+                {1u, KernelIrVarKind::Place, py},
+            };
+			ob.witness.farkas.vc_hash = 601;
+			// Forged exact divisibility: `3 * v2 == x + 2`, `y == 4 * v2`, `v2 <= 0`.
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{2u, 3}, {0u, -1}}, 2},
+				KernelLinearConstraint{{{0u, 1}, {2u, -3}}, -2},
+				KernelLinearConstraint{{{1u, 1}, {2u, -4}}, 0},
+				KernelLinearConstraint{{{2u, 4}, {1u, -1}}, 0},
+				KernelLinearConstraint{{{1u, 1}}, 0},
+				KernelLinearConstraint{{{1u, -1}}, -1},
+			};
+			KernelProofNode leaf;
+			leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf.farkas.multipliers = {{4u, 1}, {5u, 1}};
+			ob.witness.farkas.nodes = {leaf};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "forged scaled-division witness without mod proof must be rejected";
+		}
+
+		// K19. Forged `GuardedElemEq` after region write: mutating `a[usize(idx)] = 999`
+		//      MUST invalidate guarded element postcondition `idx < 0 || a[usize(idx)] == needle`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+i32 find_val(const u32[] a, u32 needle)
+requires a.len <= 1024
+ensures result >= -1 && result < i32(a.len)
+ensures result < 0 || a[usize(result)] == needle
+{
+    for (usize i = 0; i < a.len; i += 1)
+    invariant i <= a.len
+    decreases a.len - i {
+        if (a[i] == needle) {
+            return i32(i);
+        }
+    }
+    return -1;
+}
+
+void bad_stale_guarded_elem(u32[] a, u32 needle)
+requires a.len == 4 && needle == 7
+modifies a
+{
+    const i32 idx = find_val(a, needle);
+    if (idx >= 0) {
+        a[usize(idx)] = 999;
+        assert a[usize(idx)] == needle;
+    }
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			ValueId       load_elem;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::Index)
+					load_elem = fn.instructions[i].result;
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_TRUE(load_elem.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Value, load_elem.value}};
+			ob.witness.farkas.vc_hash  = 602;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}}, 7},
+				KernelLinearConstraint{{{0u, -1}}, -7},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{0u, 1}}, 6}},
+					{KernelLinearConstraint{{{0u, -1}}, -8}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{1u, 1}, {2u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{0u, 1}, {2u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "stale GuardedElemEq after array write must be rejected";
+		}
+
+		// K20. Forged multi-way disjunction dropping an arm (`a == 1 || a == 2 || a == 3`
+		//      must NOT authorize 2-way split `a == 1 || a == 2` to prove `a <= 2`)!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_dropped_disj_arm(u32 a)
+requires a == 1 || a == 2 || a == 3
+{
+    assert a <= 2;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+			const std::uint32_t pa = find_place(mod, fn, "a");
+			ASSERT_NE(pa, ~0u);
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Place, pa}};
+			ob.witness.farkas.vc_hash  = 603;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, -1}}, -3},  // negated goal `a >= 3`
+			};
+			// Forged 2-way disjunction dropping `a == 3`!
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{0u, 1}}, 1}},
+					{KernelLinearConstraint{{{0u, 1}}, 2}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "2-way disjunction dropping third arm of 3-way disjunction must be rejected";
+		}
+
+		// K21. Forged `SpecCall` unfolding ignoring branch guard (`k == 0`) MUST be rejected!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+spec u64 toy_spec(u32 n, u32 k)
+requires k <= n
+decreases n
+{
+    if (k == 0 || k == n) {
+        return 1;
+    }
+    return toy_spec(n - 1, k - 1) + toy_spec(n - 1, k);
+}
+
+void bad_spec_unfold(u32 n, u32 k)
+requires k <= n && n <= 10
+{
+    assert toy_spec(n, k) == 1;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			ValueId       spec_val;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::SpecCall)
+					spec_val = fn.instructions[i].result;
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_TRUE(spec_val.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {{0u, KernelIrVarKind::Value, spec_val.value}};
+			ob.witness.farkas.vc_hash  = 604;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}}, 1},
+				KernelLinearConstraint{{{0u, -1}}, -1},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{0u, 1}}, 0}},
+					{KernelLinearConstraint{{{0u, -1}}, -2}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{1u, 1}, {2u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{0u, 1}, {2u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "forged SpecCall base-case unfolding without guard must be rejected";
+		}
+
+		// K22. Forged `Forall` `FarkasTree`:
+		//      (a) forged `A: [] || B: [0 <= -1]` or ungrounded empty-branch split MUST be rejected;
+		//      (b) stale McCarthy read-over-write after an intervening unknown-index write MUST
+		//          be rejected!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_forall_splits(u32 idx)
+requires idx < 4
+{
+    u32[4] a;
+    a[0] = 1;
+    assert forall (u32 c in 0 ..= 3) a[c] == 1;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			std::uint32_t c_place = ~0u;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::Forall)
+					c_place = fn.instructions[i].place.value;
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_NE(c_place, ~0u);
+
+			// (a1) Forged `A: [] || B: [0 <= -1]` empty-branch split!
+			{
+				ProofCertificate cert;
+				cert.ir_hash = ComputeVerificationIRHash(mod);
+				ObligationCertificate ob;
+				ob.function_id             = fn.id;
+				ob.block_id                = assert_bid;
+				ob.instruction_id          = assert_iid;
+				ob.kind                    = VerificationObligationKind::Assert;
+				ob.witness.kind            = ProofWitnessKind::FarkasTree;
+				ob.witness.has_ir_bindings = true;
+				ob.witness.ir_bindings     = {
+                    {0u, KernelIrVarKind::Place, c_place},
+                    {1u, KernelIrVarKind::Aux, 0u},
+                };
+				ob.witness.farkas.vc_hash = 605;
+				ob.witness.farkas.base_constraints = {
+					KernelLinearConstraint{{{0u, -1}}, 0},
+					KernelLinearConstraint{{{0u, 1}}, 3},
+				};
+				ob.witness.farkas.disjunctions = {
+					{{}, {KernelLinearConstraint{{}, -1}}},
+					{
+						{KernelLinearConstraint{{{0u, 1}}, -1}},
+						{KernelLinearConstraint{{{0u, -1}}, -1}},
+					},
+				};
+				KernelProofNode bad_leaf;
+				bad_leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+				bad_leaf.farkas.multipliers = {{2u, 1}};
+				KernelProofNode root;
+				root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+				root.disjunction_index = 0;
+				root.left_child        = 1;
+				root.right_child       = 1;
+				ob.witness.farkas.nodes = {root, bad_leaf};
+				cert.obligations.push_back(ob);
+
+				EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+					<< "forged A:[] || B:[0<=-1] Forall split must be rejected";
+			}
+
+			// (a2) Forged `A: [] || B: [elem == 1]` where `A` does NOT actually refute `c != 0`!
+			{
+				ProofCertificate cert;
+				cert.ir_hash = ComputeVerificationIRHash(mod);
+				ObligationCertificate ob;
+				ob.function_id             = fn.id;
+				ob.block_id                = assert_bid;
+				ob.instruction_id          = assert_iid;
+				ob.kind                    = VerificationObligationKind::Assert;
+				ob.witness.kind            = ProofWitnessKind::FarkasTree;
+				ob.witness.has_ir_bindings = true;
+				ob.witness.ir_bindings     = {
+                    {0u, KernelIrVarKind::Place, c_place},
+                    {1u, KernelIrVarKind::Aux, 0u},
+                };
+				ob.witness.farkas.vc_hash = 606;
+				ob.witness.farkas.base_constraints = {
+					KernelLinearConstraint{{{0u, -1}}, 0},
+					KernelLinearConstraint{{{0u, 1}}, 3},
+					KernelLinearConstraint{{{1u, 1}}, 1},
+					KernelLinearConstraint{{{1u, -1}}, -1},
+				};
+				ob.witness.farkas.disjunctions = {
+					{
+						{KernelLinearConstraint{{{1u, 1}}, 0}},
+						{KernelLinearConstraint{{{1u, -1}}, -2}},
+					},
+				};
+				KernelProofNode l0;
+				l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+				l0.farkas.multipliers = {{3u, 1}, {4u, 1}};
+				KernelProofNode l1;
+				l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+				l1.farkas.multipliers = {{2u, 1}, {4u, 1}};
+				KernelProofNode root;
+				root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+				root.disjunction_index = 0;
+				root.left_child        = 1;
+				root.right_child       = 2;
+				ob.witness.farkas.nodes = {root, l0, l1};
+				cert.obligations.push_back(ob);
+
+				EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+					<< "unconditional elem == 1 outside write index must be rejected";
+			}
+		}
+
+		// K22b. Stale McCarthy read-over-write after intervening write at unknown index `idx`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_stale_mccarthy(u32 idx)
+requires idx < 4
+{
+    u32[4] a;
+    a[0] = 1;
+    a[usize(idx)] = 2;
+    assert forall (u32 c in 0 ..= 0) a[c] == 1;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			std::uint32_t c_place = ~0u;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::Forall)
+					c_place = fn.instructions[i].place.value;
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_NE(c_place, ~0u);
+
+			// Forge `A: [] || B: [elem == 1]` trying to reuse pre-mutation `a[0] = 1`!
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, c_place},
+                {1u, KernelIrVarKind::Aux, 0u},
+            };
+			ob.witness.farkas.vc_hash = 607;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, -1}}, 0},
+				KernelLinearConstraint{{{0u, 1}}, 0},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{},
+					{
+						KernelLinearConstraint{{{1u, 1}}, 1},
+						KernelLinearConstraint{{{1u, -1}}, -1},
+					},
+				},
+				{
+					{KernelLinearConstraint{{{0u, 1}}, -1}},
+					{KernelLinearConstraint{{{0u, -1}}, -1}},
+				},
+				{
+					{KernelLinearConstraint{{{1u, 1}}, 0}},
+					{KernelLinearConstraint{{{1u, -1}}, -2}},
+				},
+			};
+			// Left branch of d[0] (`A: []`): splits d[1] (`c < 0 || c > 0`), both contradict `0 <= c <= 0`.
+			KernelProofNode l_lt;
+			l_lt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l_lt.farkas.multipliers = {{0u, 1}, {2u, 1}};
+			KernelProofNode l_gt;
+			l_gt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l_gt.farkas.multipliers = {{1u, 1}, {2u, 1}};
+			KernelProofNode split_c;
+			split_c.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			split_c.disjunction_index = 1;
+			split_c.left_child        = 2;
+			split_c.right_child       = 3;
+			// Right branch of d[0] (`B: [elem == 1]`): splits d[2] (`elem < 1 || elem > 1`),
+			// contradicting `elem <= 1` (cid 2) and `-elem <= -1` (cid 3).
+			KernelProofNode r_lt;
+			r_lt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			r_lt.farkas.multipliers = {{3u, 1}, {4u, 1}};
+			KernelProofNode r_gt;
+			r_gt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			r_gt.farkas.multipliers = {{2u, 1}, {4u, 1}};
+			KernelProofNode split_e;
+			split_e.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			split_e.disjunction_index = 2;
+			split_e.left_child        = 5;
+			split_e.right_child       = 6;
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 4;
+			ob.witness.farkas.nodes = {root, split_c, l_lt, l_gt, split_e, r_lt, r_gt};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "stale McCarthy write after intervening a[idx] = 2 must be rejected";
+		}
+
+		// K23. Forged float NaN & symbolic pure-function requires RUP witnesses MUST be rejected!
+		{
+			// (a) Unconstrained `float64 x`: `assert x == x` is FALSE for NaN!
+			const VerificationModule fmod = build_ir(R"rhn(
+void bad_nan_eq(float64 x)
+{
+    assert x == x;
+}
+)rhn");
+			ASSERT_EQ(fmod.functions.size(), 1u);
+			const auto&   ffn = fmod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < ffn.instructions.size(); ++i)
+				if (ffn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = ffn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(fmod);
+			ObligationCertificate ob;
+			ob.function_id                 = ffn.id;
+			ob.block_id                    = assert_bid;
+			ob.instruction_id              = assert_iid;
+			ob.kind                        = VerificationObligationKind::Assert;
+			ob.witness.kind                = ProofWitnessKind::RupProof;
+			ob.witness.has_ir_bindings     = true;
+			ob.witness.rup.num_vars        = 1;
+			ob.witness.rup.vc_hash         = 608;
+			ob.witness.rup.initial_clauses = {{1u, {}}};
+			ob.witness.rup.steps           = {};
+			cert.obligations.push_back(ob);
+			EXPECT_FALSE(VerifyProofCertificate(fmod, cert, strict).ok)
+				<< "forged empty-clause RUP for NaN-possible `x == x` must be rejected";
+
+			// (b) Symbolic call to pure function: `requires pure_double(x) <= 10` for unconstrained `x`!
+			const VerificationModule cmod = build_ir(R"rhn(
+u32 pure_double(u32 x)
+requires x <= 100
+{
+    return x + x;
+}
+
+void needs_small(u32 x)
+requires x <= 100
+requires pure_double(x) <= 10
+{
+    _ = x;
+}
+
+void bad_sym_requires(u32 x)
+requires x <= 100
+{
+    needs_small(x);
+}
+)rhn");
+			ASSERT_EQ(cmod.functions.size(), 3u);
+			const auto&   cfn = cmod.functions[2];
+			InstructionId call_iid;
+			BlockId       call_bid;
+			for (std::uint32_t i = 0; i < cfn.instructions.size(); ++i)
+				if (cfn.instructions[i].operation == VerificationOperation::Call)
+				{
+					call_iid = InstructionId{i};
+					call_bid = cfn.instructions[i].block;
+				}
+			ASSERT_TRUE(call_iid.IsValid());
+
+			ProofCertificate ccert;
+			ccert.ir_hash = ComputeVerificationIRHash(cmod);
+			ObligationCertificate cob;
+			cob.function_id                 = cfn.id;
+			cob.block_id                    = call_bid;
+			cob.instruction_id              = call_iid;
+			cob.kind                        = VerificationObligationKind::RequiresClause;
+			cob.clause_index                = 1;  // `pure_double(x) <= 10`
+			cob.witness.kind                = ProofWitnessKind::RupProof;
+			cob.witness.has_ir_bindings     = true;
+			cob.witness.rup.num_vars        = 1;
+			cob.witness.rup.vc_hash         = 609;
+			cob.witness.rup.initial_clauses = {{1u, {}}};
+			cob.witness.rup.steps           = {};
+			ccert.obligations.push_back(cob);
+			EXPECT_FALSE(VerifyProofCertificate(cmod, ccert, strict).ok)
+				<< "forged constant-eval RUP on symbolic pure-function requires must be rejected";
+		}
+
+		// K24. Positive end-to-end strict check on McCarthy Forall + pure constant requires +
+		//      v5 256-bit SHA-256 round-trip + standalone strict verification!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+u32 pure_inc(u32 x)
+requires x <= 100
+{
+    return x + 1;
+}
+
+void use_inc(u32 x)
+requires x <= 100
+requires pure_inc(x) <= 10
+{
+    _ = x;
+}
+
+void good_strict_bundle(u32 n)
+requires n <= 4
+{
+    use_inc(5);
+    u32[n + 1] a;
+    a[0] = 1;
+    assert forall (u32 c in 0 ..= n) a[c] == (c <= 0 ? 1 : 0);
+}
+)rhn");
+			ProofOptions popts;
+			popts.strict_kernel = true;
+			const VerificationProofResult pr = ProveVerificationIR(mod, popts);
+			ASSERT_TRUE(pr.complete);
+			ASSERT_TRUE(pr.kernel_result.ok);
+			ASSERT_GT(pr.certificate.obligations.size(), 0u);
+			EXPECT_EQ(pr.kernel_result.domain_step_accepted, 0u);
+			EXPECT_EQ(pr.kernel_result.constant_verified, 0u);
+
+			const auto bytes = SerializeProofCertificate(pr.certificate);
+			std::string err;
+			const auto  loaded = DeserializeProofCertificate(bytes.data(), bytes.size(), err);
+			ASSERT_TRUE(loaded.has_value()) << err;
+			EXPECT_EQ(loaded->format_version, kProofCertificateVersion);
+			EXPECT_EQ(loaded->ir_hash, ComputeVerificationIRHash(mod));
+			KernelVerifyOptions full_strict = strict;
+			full_strict.check_ir_coverage   = true;
+			EXPECT_TRUE(VerifyProofCertificate(mod, *loaded, full_strict).ok);
+			EXPECT_TRUE(VerifyStandaloneCertificate(*loaded, full_strict).ok);
+		}
+
+		// K25. Audit P0 #1: singleton-range quantified equality `forall (c in 0..=0) a[1] == 1`
+		//      MUST NOT emit `(c == 0) => a[c] == 1` and turn a true fact about `a[1]` into a false
+		//      fact about `a[0]`!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void bad_singleton_a1_to_a0(const u32[] a)
+requires a.len == 2
+requires forall (u32 c in 0 ..= 0) a[1] == 1
+{
+    assert forall (u32 c in 0 ..= 0) a[c] == 1;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 1u);
+			const auto&   fn = mod.functions[0];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			std::uint32_t c_place = ~0u;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::Forall)
+					c_place = fn.instructions[i].place.value;
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_NE(c_place, ~0u);
+
+			// Forge `A: [] || B: [elem == 1]` trying to fire the singleton `c == 0 => a[c] == 1` rule!
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, c_place},
+                {1u, KernelIrVarKind::Aux, 0u},
+            };
+			ob.witness.farkas.vc_hash = 625;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, -1}}, 0},
+				KernelLinearConstraint{{{0u, 1}}, 0},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{},
+					{
+						KernelLinearConstraint{{{1u, 1}}, 1},
+						KernelLinearConstraint{{{1u, -1}}, -1},
+					},
+				},
+				{
+					{KernelLinearConstraint{{{0u, 1}}, -1}},
+					{KernelLinearConstraint{{{0u, -1}}, -1}},
+				},
+				{
+					{KernelLinearConstraint{{{1u, 1}}, 0}},
+					{KernelLinearConstraint{{{1u, -1}}, -2}},
+				},
+			};
+			KernelProofNode l_lt;
+			l_lt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l_lt.farkas.multipliers = {{0u, 1}, {2u, 1}};
+			KernelProofNode l_gt;
+			l_gt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l_gt.farkas.multipliers = {{1u, 1}, {2u, 1}};
+			KernelProofNode split_c;
+			split_c.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			split_c.disjunction_index = 1;
+			split_c.left_child        = 2;
+			split_c.right_child       = 3;
+			KernelProofNode r_lt;
+			r_lt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			r_lt.farkas.multipliers = {{3u, 1}, {4u, 1}};
+			KernelProofNode r_gt;
+			r_gt.kind               = KernelProofNode::Kind::FarkasLeaf;
+			r_gt.farkas.multipliers = {{2u, 1}, {4u, 1}};
+			KernelProofNode split_e;
+			split_e.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			split_e.disjunction_index = 2;
+			split_e.left_child        = 5;
+			split_e.right_child       = 6;
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 4;
+			ob.witness.farkas.nodes = {root, split_c, l_lt, l_gt, split_e, r_lt, r_gt};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "singleton forall on a[1] must never synthesize equality on a[0]";
+		}
+
+		// K26. Audit P0 #2: two separate mutating calls MUST receive distinct array versions
+		//      so a `forall` fact established after call #1 NEVER survives call #2!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+void clobber(u32[] a)
+requires a.len == 4
+modifies a
+{
+    a[0] = 99;
+}
+
+void bad_two_mut_calls(u32[] a)
+requires a.len == 4
+modifies a
+{
+    clobber(a);
+    assert forall (u32 c in 0 ..= 3) a[c] == 1;
+    clobber(a);
+    assert forall (u32 c in 0 ..= 3) a[c] == 1;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			std::uint32_t c_place = ~0u;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+			{
+				if (fn.instructions[i].operation == VerificationOperation::Forall)
+					c_place = fn.instructions[i].place.value;
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					// Take the SECOND `assert forall` (after the second `clobber(a)`).
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid.IsValid());
+			ASSERT_NE(c_place, ~0u);
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, c_place},
+                {1u, KernelIrVarKind::Aux, 0u},
+            };
+			ob.witness.farkas.vc_hash = 626;
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, -1}}, 0},
+				KernelLinearConstraint{{{0u, 1}}, 3},
+				KernelLinearConstraint{{{1u, 1}}, 1},
+				KernelLinearConstraint{{{1u, -1}}, -1},
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{1u, 1}}, 0}},
+					{KernelLinearConstraint{{{1u, -1}}, -2}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{3u, 1}, {4u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{2u, 1}, {4u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "second mutating call must invalidate prior forall array version";
+		}
+
+		// K27. Audit P0 #3: two `scaled_div` calls MUST NOT share the same unbound quotient
+		//      variable `v_q` (`4*v_q == r1` and `4*v_q == r2` must NOT prove `r1 == r2`)!
+		{
+			const VerificationModule mod = build_ir(R"rhn(
+inline u32 scaled_div2(u32 x)
+requires x <= 1_000_000
+{
+    return ((x + 2) / 3) * 4;
+}
+
+void bad_shared_quot(u32 x1, u32 x2)
+requires x1 <= 1_000_000 && x2 <= 1_000_000
+{
+    const u32 r1 = scaled_div2(x1);
+    const u32 r2 = scaled_div2(x2);
+    assert r1 == r2;
+}
+)rhn");
+			ASSERT_EQ(mod.functions.size(), 2u);
+			const auto&   fn = mod.functions[1];
+			InstructionId assert_iid;
+			BlockId       assert_bid;
+			for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+				if (fn.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid = InstructionId{i};
+					assert_bid = fn.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid.IsValid());
+			const std::uint32_t px1 = find_place(mod, fn, "x1");
+			const std::uint32_t px2 = find_place(mod, fn, "x2");
+			const std::uint32_t pr1 = find_place(mod, fn, "r1");
+			const std::uint32_t pr2 = find_place(mod, fn, "r2");
+			ASSERT_NE(px1, ~0u);
+			ASSERT_NE(px2, ~0u);
+			ASSERT_NE(pr1, ~0u);
+			ASSERT_NE(pr2, ~0u);
+
+			ProofCertificate cert;
+			cert.ir_hash = ComputeVerificationIRHash(mod);
+			ObligationCertificate ob;
+			ob.function_id             = fn.id;
+			ob.block_id                = assert_bid;
+			ob.instruction_id          = assert_iid;
+			ob.kind                    = VerificationObligationKind::Assert;
+			ob.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob.witness.has_ir_bindings = true;
+			ob.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, px1},
+                {1u, KernelIrVarKind::Place, px2},
+                {2u, KernelIrVarKind::Place, pr1},
+                {3u, KernelIrVarKind::Place, pr2},
+            };
+			ob.witness.farkas.vc_hash = 627;
+			// Both `4*v99 == r1` and `4*v99 == r2` reuse the SAME unbound `v99`!
+			ob.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{99u, 4}, {2u, -1}}, 0},  // 0: 4*v99 - r1 <= 0
+				KernelLinearConstraint{{{2u, 1}, {99u, -4}}, 0},  // 1: r1 - 4*v99 <= 0
+				KernelLinearConstraint{{{99u, 4}, {3u, -1}}, 0},  // 2: 4*v99 - r2 <= 0
+				KernelLinearConstraint{{{3u, 1}, {99u, -4}}, 0},  // 3: r2 - 4*v99 <= 0
+			};
+			ob.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{2u, 1}, {3u, -1}}, -1}},  // r1 - r2 <= -1
+					{KernelLinearConstraint{{{3u, 1}, {2u, -1}}, -1}},  // r2 - r1 <= -1
+				},
+			};
+			// Left branch (`r1 - r2 <= -1`): `(4*v99 - r1) + (r2 - 4*v99) + (r1 - r2) <= -1`
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{0u, 1}, {3u, 1}, {4u, 1}};
+			// Right branch (`r2 - r1 <= -1`): `(r1 - 4*v99) + (4*v99 - r2) + (r2 - r1) <= -1`
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{1u, 1}, {2u, 1}, {4u, 1}};
+			KernelProofNode root;
+			root.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root.disjunction_index = 0;
+			root.left_child        = 1;
+			root.right_child       = 2;
+			ob.witness.farkas.nodes = {root, l0, l1};
+			cert.obligations.push_back(ob);
+
+			EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+				<< "shared quotient variable across two scaled_div calls must be rejected";
+		}
+
+		// K28. Audit P0 #4: parameter-mutating 2-arm helper MUST NOT emit min/max summary,
+		//      and `spec` function with unsatisfied `requires` MUST NOT unfold `ensures`!
+		{
+			// (a) `bad_mut(a, b)` mutates `a = 999` on the `a < b` return path!
+			const VerificationModule mod1 = build_ir(R"rhn(
+u32 bad_mut_min(u32 a, u32 b)
+{
+    if (a < b) {
+        a = 999;
+        return a;
+    }
+    return b;
+}
+
+void bad_caller(u32 a, u32 b)
+requires a <= 10 && b <= 20
+{
+    const u32 m = bad_mut_min(a, b);
+    assert m <= a;
+}
+)rhn");
+			ASSERT_EQ(mod1.functions.size(), 2u);
+			const auto&   fn1 = mod1.functions[1];
+			InstructionId assert_iid1;
+			BlockId       assert_bid1;
+			for (std::uint32_t i = 0; i < fn1.instructions.size(); ++i)
+				if (fn1.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid1 = InstructionId{i};
+					assert_bid1 = fn1.instructions[i].block;
+				}
+			ASSERT_TRUE(assert_iid1.IsValid());
+			const std::uint32_t pa = find_place(mod1, fn1, "a");
+			const std::uint32_t pm = find_place(mod1, fn1, "m");
+			ASSERT_NE(pa, ~0u);
+			ASSERT_NE(pm, ~0u);
+
+			ProofCertificate cert1;
+			cert1.ir_hash = ComputeVerificationIRHash(mod1);
+			ObligationCertificate ob1;
+			ob1.function_id             = fn1.id;
+			ob1.block_id                = assert_bid1;
+			ob1.instruction_id          = assert_iid1;
+			ob1.kind                    = VerificationObligationKind::Assert;
+			ob1.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob1.witness.has_ir_bindings = true;
+			ob1.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, pm},
+                {1u, KernelIrVarKind::Place, pa},
+            };
+			ob1.witness.farkas.vc_hash = 628;
+			ob1.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, 1}, {1u, -1}}, 0},   // forged `m <= a`
+				KernelLinearConstraint{{{1u, 1}, {0u, -1}}, -1},  // negated goal `m > a`
+			};
+			KernelProofNode leaf1;
+			leaf1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			leaf1.farkas.multipliers = {{0u, 1}, {1u, 1}};
+			ob1.witness.farkas.nodes = {leaf1};
+			cert1.obligations.push_back(ob1);
+			EXPECT_FALSE(VerifyProofCertificate(mod1, cert1, strict).ok)
+				<< "mutating 2-arm helper must not emit false min summary";
+
+			// (b) `spec` function with unsatisfied `requires x == 0` MUST NOT unfold `ensures result == 1`
+			//     inside `Forall` (`UnfoldSpecTerm` / `CollectGuardedSpecBaseCases`)!
+			const VerificationModule mod2 = build_ir(R"rhn(
+spec u64 req_zero_spec(u32 x)
+requires x == 0
+ensures result == 1
+{
+    return x == 0 ? 1 : 0;
+}
+
+void bad_req_spec_caller()
+{
+    assert forall (u32 c in 0 ..= 3) req_zero_spec(c) == 1;
+}
+)rhn");
+			ASSERT_EQ(mod2.functions.size(), 2u);
+			const auto&   fn2 = mod2.functions[1];
+			InstructionId assert_iid2;
+			BlockId       assert_bid2;
+			std::uint32_t c_place2 = ~0u;
+			for (std::uint32_t i = 0; i < fn2.instructions.size(); ++i)
+			{
+				if (fn2.instructions[i].operation == VerificationOperation::Forall)
+					c_place2 = fn2.instructions[i].place.value;
+				if (fn2.instructions[i].operation == VerificationOperation::Assert)
+				{
+					assert_iid2 = InstructionId{i};
+					assert_bid2 = fn2.instructions[i].block;
+				}
+			}
+			ASSERT_TRUE(assert_iid2.IsValid());
+			ASSERT_NE(c_place2, ~0u);
+
+			ProofCertificate cert2;
+			cert2.ir_hash = ComputeVerificationIRHash(mod2);
+			ObligationCertificate ob2;
+			ob2.function_id             = fn2.id;
+			ob2.block_id                = assert_bid2;
+			ob2.instruction_id          = assert_iid2;
+			ob2.kind                    = VerificationObligationKind::Assert;
+			ob2.witness.kind            = ProofWitnessKind::FarkasTree;
+			ob2.witness.has_ir_bindings = true;
+			ob2.witness.ir_bindings     = {
+                {0u, KernelIrVarKind::Place, c_place2},
+                {1u, KernelIrVarKind::Aux, 0u},
+            };
+			ob2.witness.farkas.vc_hash = 629;
+			ob2.witness.farkas.base_constraints = {
+				KernelLinearConstraint{{{0u, -1}}, 0},
+				KernelLinearConstraint{{{0u, 1}}, 3},
+				KernelLinearConstraint{{{1u, 1}}, 1},
+				KernelLinearConstraint{{{1u, -1}}, -1},
+			};
+			ob2.witness.farkas.disjunctions = {
+				{
+					{KernelLinearConstraint{{{1u, 1}}, 0}},
+					{KernelLinearConstraint{{{1u, -1}}, -2}},
+				},
+			};
+			KernelProofNode l0;
+			l0.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l0.farkas.multipliers = {{3u, 1}, {4u, 1}};
+			KernelProofNode l1;
+			l1.kind               = KernelProofNode::Kind::FarkasLeaf;
+			l1.farkas.multipliers = {{2u, 1}, {4u, 1}};
+			KernelProofNode root2;
+			root2.kind              = KernelProofNode::Kind::DisjunctionSplit;
+			root2.disjunction_index = 0;
+			root2.left_child        = 1;
+			root2.right_child       = 2;
+			ob2.witness.farkas.nodes = {root2, l0, l1};
+			cert2.obligations.push_back(ob2);
+			EXPECT_FALSE(VerifyProofCertificate(mod2, cert2, strict).ok)
+				<< "spec function with unsatisfied requires must not unfold ensures or body";
 		}
 	}
 }  // namespace

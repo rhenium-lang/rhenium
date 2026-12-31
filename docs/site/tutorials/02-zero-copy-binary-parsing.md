@@ -9,7 +9,7 @@ Binary network protocols and file formats are a classic source of buffer over-re
 
 - `struct` with built-in structural `invariant` clauses
 - `must_use union` tagged sums for exhaustive error handling
-- Sub-slices (`buf[start..end]`) and unaligned endian loads (`load_be16`, `load_be32`)
+- Sub-slices (`buf[start..end]`) and unaligned endian loads (`load_be16`)
 - Linear `consume struct` handles and `defer` for deterministic resource finalization
 
 ## Defining Wire Errors and Structural Invariants
@@ -77,7 +77,7 @@ requires off <= pkt.len
 
 ## Sub-Slicing and Exhaustive `match`
 
-Callers inspect `FrameResult` using an exhaustive `match` expression. Because `Span` enforces `begin <= end` as a struct invariant and `parse_frame` checked `body_end <= pkt.len`, slicing the payload is safe with zero copies:
+Callers inspect tagged union results using an exhaustive `match` expression. The compact 4-byte frame helper below (`[0..2] magic, [2..4] payload_len`) illustrates zero-copy sub-slicing and modular verification: because `parse_payload_len` exposes no `ensures` contract tying `.len(n)` back to `pkt.len`, `checksum_first_frame` validates `n` before slicing `pkt[4..(4 + n)]`:
 
 ```rhenium check
 module tut.wire_dispatch;
@@ -116,6 +116,8 @@ requires pkt.len <= 16_777_216
             return 0;
         }
         .len(n) => {
+            // Modular verification: `parse_payload_len` is opaque without an `ensures`
+            // clause tying `.len(n)` back to `pkt.len`, so the caller validates `n`.
             if (pkt.len < 4 || n > pkt.len - 4) {
                 return 0;
             }
@@ -138,7 +140,7 @@ requires pkt.len <= 16_777_216
 
 When a parser or emitter opens a scoped resource (a checksum state, a frame writer, or a balanced XML/HTML tag), marking the guard struct `consume` makes it **linear**: every control-flow path must pass the handle to a `consume` parameter exactly once. Neither leaking it nor double-closing it will compile.
 
-Pairing `consume` with `defer` guarantees cleanup on every early return:
+Pairing `consume` with `defer` keeps exit-path bookkeeping uniform: in `emit_guarded` below, each branch must consume `guard` via `end_section`, while `defer` updates `active_depth` on every exit path:
 
 ```rhenium check
 module tut.linear_defer;

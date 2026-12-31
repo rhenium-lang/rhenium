@@ -1,6 +1,7 @@
 //! Read-only `spec/builtins.def` parser and renderer for structured HTML cards,
 //! Agent Markdown, JSONL doctests, and `searchindex.json` records.
 module rdoc.builtins;
+import rdoc.annotations;
 import rdoc.buf;
 import rdoc.highlight;
 import rdoc.markdown;
@@ -243,8 +244,9 @@ modifies dst, cur, saw_math
 }
 
 /// Emit structured `.rhn-api` HTML reference cards, right-sidebar TOC, Agent Markdown,
-/// JSONL doctests, and `searchindex.json` lines for all entries matching `category_filter`.
-pub u32 emit_builtins_filtered(
+/// JSONL doctests, and `searchindex.json` lines for all entries matching `category_filter`,
+/// attaching precomputed LSP hover spans to builtin example blocks when available.
+pub u32 emit_builtins_filtered_annotated(
     noalias const u8[] src,
     noalias const BuiltinEntry[] entries,
     u32 count,
@@ -261,7 +263,15 @@ pub u32 emit_builtins_filtered(
     out buf.BufCursor doctest_cur,
     noalias u8[] search_out,
     out buf.BufCursor search_cur,
-    out bool saw_math
+    out bool saw_math,
+    noalias const u8[] ann_pool,
+    noalias const annotations.HoverSnippet[] ann_snippets,
+    u32 ann_snippet_count,
+    noalias const annotations.HoverSpan[] ann_spans,
+    u32 ann_card_count,
+    noalias u32[] global_to_local,
+    noalias u32[] page_cards,
+    out u32 page_card_count
 )
 requires src.len <= 16_777_216
 requires entries.len <= 512
@@ -274,12 +284,15 @@ requires toc_cur.cap == toc_out.len
 requires md_cur.cap == md_out.len
 requires doctest_cur.cap == doctest_out.len
 requires search_cur.cap == search_out.len
+requires usize(ann_snippet_count) <= ann_snippets.len
+requires usize(page_card_count) <= page_cards.len
 ensures html_cur.cap == html_out.len
 ensures toc_cur.cap == toc_out.len
 ensures md_cur.cap == md_out.len
 ensures doctest_cur.cap == doctest_out.len
 ensures search_cur.cap == search_out.len
-modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doctest_cur, search_out, search_cur, saw_math
+ensures usize(page_card_count) <= page_cards.len
+modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doctest_cur, search_out, search_cur, saw_math, global_to_local, page_cards, page_card_count
 {
     saw_math = false;
     u32 emitted = 0;
@@ -292,6 +305,7 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
     invariant md_cur.cap == md_out.len
     invariant doctest_cur.cap == doctest_out.len
     invariant search_cur.cap == search_out.len
+    invariant usize(page_card_count) <= page_cards.len
     decreases count - i {
         const BuiltinEntry e = entries[usize(i)];
         if (!entry_matches_filter(src, e, category_filter)) {
@@ -345,13 +359,40 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
             }
             buf.buf_put_slice(html_out, html_cur, b"</tbody></table>\n");
         }
-        if (e.example_code.start < e.example_code.end) {
+        if (e.example_code.start < e.example_code.end && e.example_code.end <= src.len) {
             buf.buf_put_slice(
                 html_out,
                 html_cur,
                 b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">rhenium</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>"
             );
-            highlight.highlight_raw_span(html_out, html_cur, src, e.example_code);
+            const u32 sn_idx = ann_snippet_count > 0 ? annotations.find_matching_snippet(
+                b"spec/builtins.def",
+                src[e.example_code.start..e.example_code.end],
+                ann_pool,
+                ann_snippets,
+                ann_snippet_count
+            ) : annotations.kNoCard;
+            if (sn_idx != annotations.kNoCard && usize(sn_idx) < ann_snippets.len) {
+                const annotations.HoverSnippet sn = ann_snippets[usize(sn_idx)];
+                annotations.highlight_rhenium_with_hover(
+                    html_out,
+                    html_cur,
+                    src[e.example_code.start..e.example_code.end],
+                    ann_spans,
+                    sn.span_start,
+                    sn.span_count,
+                    ann_card_count,
+                    global_to_local,
+                    page_cards,
+                    page_card_count
+                );
+            } else {
+                highlight.highlight_rhenium_html(
+                    html_out,
+                    html_cur,
+                    src[e.example_code.start..e.example_code.end]
+                );
+            }
             buf.buf_put_slice(html_out, html_cur, b"</code></pre></div>\n");
             // Emit JSONL doctest manifest entry
             buf.buf_put_slice(doctest_out, doctest_cur, b"{\"id\":\"builtin.");
@@ -428,4 +469,77 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
     }
     buf.html_close_tag(toc_out, toc_cur, toc_ul);
     return emitted;
+}
+
+/// Emit structured `.rhn-api` HTML reference cards without LSP hover annotations.
+pub u32 emit_builtins_filtered(
+    noalias const u8[] src,
+    noalias const BuiltinEntry[] entries,
+    u32 count,
+    noalias const u8[] category_filter,
+    noalias const u8[] page_url,
+    noalias const u8[] section_label,
+    noalias u8[] html_out,
+    out buf.BufCursor html_cur,
+    noalias u8[] toc_out,
+    out buf.BufCursor toc_cur,
+    noalias u8[] md_out,
+    out buf.BufCursor md_cur,
+    noalias u8[] doctest_out,
+    out buf.BufCursor doctest_cur,
+    noalias u8[] search_out,
+    out buf.BufCursor search_cur,
+    out bool saw_math
+)
+requires src.len <= 16_777_216
+requires entries.len <= 512
+requires usize(count) <= entries.len
+requires category_filter.len <= 128
+requires page_url.len <= 256
+requires section_label.len <= 256
+requires html_cur.cap == html_out.len
+requires toc_cur.cap == toc_out.len
+requires md_cur.cap == md_out.len
+requires doctest_cur.cap == doctest_out.len
+requires search_cur.cap == search_out.len
+ensures html_cur.cap == html_out.len
+ensures toc_cur.cap == toc_out.len
+ensures md_cur.cap == md_out.len
+ensures doctest_cur.cap == doctest_out.len
+ensures search_cur.cap == search_out.len
+modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doctest_cur, search_out, search_cur, saw_math
+{
+    u8[1] d_pool = { 0 };
+    annotations.HoverSnippet[1] d_snips = { { .source = { .start = 0, .end = 0 }, .code = { .start = 0, .end = 0 }, .span_start = 0, .span_count = 0 } };
+    annotations.HoverSpan[1] d_spans = { { .start = 0, .end = 0, .card_id = 0 } };
+    u32[1] d_g2l = { annotations.kNoCard };
+    u32[1] d_pc = { 0 };
+    u32 pc_cnt = 0;
+    return emit_builtins_filtered_annotated(
+        src,
+        entries,
+        count,
+        category_filter,
+        page_url,
+        section_label,
+        html_out,
+        html_cur,
+        toc_out,
+        toc_cur,
+        md_out,
+        md_cur,
+        doctest_out,
+        doctest_cur,
+        search_out,
+        search_cur,
+        saw_math,
+        d_pool,
+        d_snips,
+        0,
+        d_spans,
+        0,
+        d_g2l,
+        d_pc,
+        pc_cnt
+    );
 }

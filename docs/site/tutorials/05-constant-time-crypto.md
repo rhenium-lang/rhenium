@@ -13,8 +13,8 @@ Rhenium enforces constant-time discipline **in the type system and IR**: qualify
 
 | Operation on `secret` Data | Status | Reason |
 | --- | --- | --- |
-| Bitwise ops (`&`, `|`, `^`, `~`), fixed-count shifts/rotations | Allowed | Constant-latency ALU instructions |
-| Add/sub/mul, `mul_wide_u64`, `addc_u64`, `subb_u64` | Allowed | Constant-time on 64-bit x86-64 / AArch64 |
+| Bitwise ops (`&`, `|`, `^`, `~`), shifts/rotations with public counts | Allowed | Constant-latency ALU instructions |
+| Add/sub/mul, `mul_wide_u64`, `addc_u64`, `subb_u64` | Allowed | Constant-time on modern 64-bit x86-64 / AArch64 cores (older 32-bit/embedded cores may have variable-latency multipliers) |
 | SIMD lane arithmetic & `vshuffle` (`secret u32x4`, `secret u32x8`) | Allowed | Fixed-lane vector ops |
 | Branchless `ct_select(cond, a, b)` | Allowed | Lowers via opaque barrier preventing LLVM branch folding |
 | `if (s)`, `while (s)`, `s ? a : b`, `match (s)` | **Rejected** | Secret-dependent control flow |
@@ -43,7 +43,7 @@ requires actual.len == 16
     return declassify(diff == 0);
 }
 
-/// Conditional constant-time reduction modulo `p` using `ct_select`.
+/// Conditional constant-time subtraction (`x - p` if `x >= p`, reducing modulo `p` when `x < 2 * p`).
 pub secret u64 ct_sub_if_ge(secret u64 x, u64 p)
 requires p >= 1
 {
@@ -126,8 +126,8 @@ pub void mul64x64_secret(
 ```
 
 > [!WARNING]
-> Treat every `declassify(...)` call as an auditable security boundary. In a full AEAD construction such as `examples/chacha20_poly1305.rhn`, `declassify` appears in exactly three places: emitting ciphertext bytes, emitting the 16-byte authentication tag, and returning the single boolean tag-verification result.
+> Treat every `declassify(...)` call as an auditable security boundary. In a full AEAD construction such as `examples/chacha20_poly1305.rhn`, `declassify` appears at three distinct boundary kinds: emitting ciphertext bytes, emitting the 16-byte authentication tag, and returning the single-bit MAC verification result.
 
 ## Full Cryptographic Case Study
 
-Inspect **[`crypto.chacha20_poly1305` API Reference](../api/chacha20_poly1305.html)** to see a complete, RFC 8439-verified ChaCha20-Poly1305 AEAD combining `secret u32x16` AVX-512, `secret u32x8` AVX2, portable `secret u32x4` SIMD, and constant-time radix-$2^{64}$ Poly1305.
+Inspect **[`crypto.chacha20_poly1305` API Reference](../api/chacha20_poly1305.html)** to see a complete ChaCha20-Poly1305 AEAD tested against RFC 8439 vectors, combining `secret u32x16` AVX-512, `secret u32x8` AVX2, portable `secret u32x4` SIMD, and constant-time radix-$2^{64}$ Poly1305.

@@ -41,26 +41,38 @@ namespace
 		{
 			if (const char* env_bin = std::getenv("RHENIUM_DOC");
 			    env_bin != nullptr && env_bin[0] != '\0' && fs::exists(env_bin))
-				return fs::path(env_bin);
+				return fs::absolute(fs::path(env_bin));
 		}
 		if (rel == "rhenium_doctest" || rel == "rhenium-doctest")
 		{
 			if (const char* env_bin = std::getenv("RHENIUM_DOCTEST");
 			    env_bin != nullptr && env_bin[0] != '\0' && fs::exists(env_bin))
-				return fs::path(env_bin);
+				return fs::absolute(fs::path(env_bin));
+		}
+		if (rel == "rhenium_lsp" || rel == "rhenium-lsp")
+		{
+			if (const char* env_bin = std::getenv("RHENIUM_LSP");
+			    env_bin != nullptr && env_bin[0] != '\0' && fs::exists(env_bin))
+				return fs::absolute(fs::path(env_bin));
+		}
+		if (rel == "rhenium_lsp_annotate" || rel == "rhenium-lsp-annotate")
+		{
+			if (const char* env_bin = std::getenv("RHENIUM_LSP_ANNOTATE");
+			    env_bin != nullptr && env_bin[0] != '\0' && fs::exists(env_bin))
+				return fs::absolute(fs::path(env_bin));
 		}
 		for (const fs::path& cand :
 		     {fs::path(rel), fs::path("build/bin") / rel})
 		{
 			if (fs::exists(cand))
-				return cand;
+				return fs::absolute(cand);
 		}
 		std::error_code   ec;
 		const std::string fname = fs::path(rel).filename().string();
 		for (const auto& entry : fs::recursive_directory_iterator(fs::current_path(), ec))
 		{
 			if (entry.is_regular_file(ec) && entry.path().filename() == fname)
-				return entry.path();
+				return fs::absolute(entry.path());
 		}
 		return {};
 	}
@@ -676,6 +688,210 @@ namespace
 				def.string(),
 				"--theme",
 				theme_dir.string(),
+				"--out-site",
+				out_site.string(),
+				"--out-agent",
+				out_agent.string(),
+				"--out-doctests",
+				out_dt.string(),
+			}),
+			1
+		);
+	}
+
+	TEST(RheniumDocPureRhenium, BoldLinksHrefAllowlistAndStaticLspHoverAnnotations)
+	{
+		const fs::path bin     = FindResource("rhenium-doc");
+		const fs::path def     = FindResource("spec/builtins.def");
+		const fs::path lsp_bin = FindResource("rhenium-lsp");
+		const fs::path ann_bin = FindResource("rhenium-lsp-annotate");
+		ASSERT_FALSE(bin.empty());
+		ASSERT_FALSE(def.empty());
+		ASSERT_FALSE(lsp_bin.empty());
+		ASSERT_FALSE(ann_bin.empty());
+
+		ScopedTempDir  tmp;
+		const fs::path docs_dir  = tmp.path / "docs";
+		const fs::path theme_dir = tmp.path / "theme";
+		const fs::path out_site  = tmp.path / "out_site";
+		const fs::path out_agent = tmp.path / "out_agent";
+		const fs::path out_dt    = tmp.path / "doctests.jsonl";
+		const fs::path out_ann   = tmp.path / "annotations.jsonl";
+
+		WriteFile(theme_dir / "rhenium-docs.css", "body{}\n");
+		WriteFile(theme_dir / "rhenium-docs.js", "// js\n");
+		WriteFile(theme_dir / "katex/katex.min.css", ".katex{}\n");
+		WriteFile(theme_dir / "katex/katex.min.js", "// katex\n");
+		static const char* kFonts[] = {
+			"KaTeX_AMS-Regular.woff2",         "KaTeX_Caligraphic-Bold.woff2",
+			"KaTeX_Caligraphic-Regular.woff2", "KaTeX_Fraktur-Bold.woff2",
+			"KaTeX_Fraktur-Regular.woff2",     "KaTeX_Main-Bold.woff2",
+			"KaTeX_Main-BoldItalic.woff2",     "KaTeX_Main-Italic.woff2",
+			"KaTeX_Main-Regular.woff2",        "KaTeX_Math-BoldItalic.woff2",
+			"KaTeX_Math-Italic.woff2",         "KaTeX_SansSerif-Bold.woff2",
+			"KaTeX_SansSerif-Italic.woff2",    "KaTeX_SansSerif-Regular.woff2",
+			"KaTeX_Script-Regular.woff2",      "KaTeX_Size1-Regular.woff2",
+			"KaTeX_Size2-Regular.woff2",       "KaTeX_Size3-Regular.woff2",
+			"KaTeX_Size4-Regular.woff2",       "KaTeX_Typewriter-Regular.woff2",
+		};
+		for (const char* font : kFonts)
+			WriteFile(theme_dir / "katex/fonts" / font, "WOFF2");
+
+		WriteFile(
+			docs_dir / "index.md",
+			"# Home\n\n"
+			"- **[Guide](guide.html)** and *[Ref](https://rhenium-lang.org/)*\n"
+			"- [bad1](JavaScript:alert(1)) [bad2](  vbscript:x) [bad3](//evil.test/x)\n\n"
+			"```rhenium check\n"
+			"module demo.hover;\n\n"
+			"/// Add two bounded values.\n"
+			"pub u32 add_safe(u32 a, u32 b)\n"
+			"requires a <= 100\n"
+			"requires b <= 100\n"
+			"{\n"
+			"    return a + b;\n"
+			"}\n"
+			"```\n"
+		);
+		WriteFile(docs_dir / "guide.md", "# Guide\n\nHello.\n");
+		WriteFile(
+			docs_dir / "site.manifest",
+			"Get Started\tindex\tHome\tindex.md\tmd\tHome excerpt.\n"
+			"Tutorials\tguide\tGuide\tguide.md\tmd\tGuide excerpt.\n"
+		);
+
+		// Pass 1: generate doctests.jsonl
+		ASSERT_EQ(
+			RunProcess({
+				bin.string(),
+				"--build-site",
+				"--docs-dir",
+				docs_dir.string(),
+				"--builtins",
+				def.string(),
+				"--theme",
+				theme_dir.string(),
+				"--out-site",
+				out_site.string(),
+				"--out-agent",
+				out_agent.string(),
+				"--out-doctests",
+				out_dt.string(),
+			}),
+			0
+		);
+
+		// Annotate with live `rhenium-lsp-annotate`
+		ASSERT_EQ(
+			RunProcess({
+				ann_bin.string(),
+				"--lsp",
+				lsp_bin.string(),
+				"--doctests",
+				out_dt.string(),
+				"--docs-dir",
+				docs_dir.string(),
+				"--out",
+				out_ann.string(),
+			}),
+			0
+		);
+		EXPECT_FALSE(ReadFile(out_ann).empty());
+
+		// Pass 2: render with precomputed hover cards
+		ASSERT_EQ(
+			RunProcess({
+				bin.string(),
+				"--build-site",
+				"--docs-dir",
+				docs_dir.string(),
+				"--builtins",
+				def.string(),
+				"--theme",
+				theme_dir.string(),
+				"--annotations",
+				out_ann.string(),
+				"--out-site",
+				out_site.string(),
+				"--out-agent",
+				out_agent.string(),
+				"--out-doctests",
+				out_dt.string(),
+			}),
+			0
+		);
+
+		const std::string html = ReadFile(out_site / "index.html");
+		EXPECT_NE(html.find("<strong><a href=\"guide.html\">Guide</a></strong>"), std::string::npos);
+		EXPECT_NE(html.find("<em><a href=\"https://rhenium-lang.org/\">Ref</a></em>"), std::string::npos);
+		EXPECT_EQ(html.find("<strong>["), std::string::npos);
+		EXPECT_EQ(html.find("href=\"JavaScript:"), std::string::npos);
+		EXPECT_EQ(html.find("href=\"  vbscript:"), std::string::npos);
+		EXPECT_EQ(html.find("href=\"vbscript:"), std::string::npos);
+		EXPECT_EQ(html.find("href=\"//evil.test"), std::string::npos);
+		EXPECT_NE(html.find("rel=\"canonical\" href=\"https://rhenium-lang.org/\""), std::string::npos);
+		EXPECT_NE(html.find("property=\"og:url\" content=\"https://rhenium-lang.org/\""), std::string::npos);
+		EXPECT_NE(html.find("class=\"rhn-symbols\""), std::string::npos);
+		EXPECT_NE(html.find("rhn-sym\" data-sym=\"s0\""), std::string::npos);
+		EXPECT_EQ(html.find("rhn-sym\" data-sym=\"s0\" tabindex=\"0\""), std::string::npos);
+
+		// Verify blank line separates sections in llms.txt
+		const std::string llms = ReadFile(out_site / "llms.txt");
+		EXPECT_NE(llms.find("\n\n## Tutorials\n\n"), std::string::npos);
+
+		// Negative tests: malformed annotations.jsonl lines MUST be rejected with exit 1
+		const std::vector<std::string> bad_payloads = {
+			"{\"kind\":\"card\",\"id\":0,\"sig\":\"u32\",\"doc\":\"x\",}\n",
+			"{\"kind\":\"card\",\"id\":0,\"sig\":\"u32\",\"doc\":\"x\"} trailing\n",
+			"{\"kind\":\"unknown\",\"id\":0}\n",
+			"{\"kind\":\"card\",\"id\":0,\"sig\":\"u32\"}\n",
+			"{\"kind\":\"card\",\"id\":0,\"sig\":\"u32\",\"doc\":\"\"}\n"
+			"{\"kind\":\"snippet\",\"source\":\"index\",\"code\":\"ab\",\"spans\":[[0,5,0]]}\n",
+			"{\"kind\":\"card\",\"id\":0,\"sig\":\"u32\",\"doc\":\"\"}\n"
+			"{\"kind\":\"snippet\",\"source\":\"index\",\"code\":\"abcd\",\"spans\":[[0,2,99]]}\n",
+			"{\"kind\":\"card\",\"id\":0,\"sig\":\"u32\",\"doc\":\"\"}\n"
+			"{\"kind\":\"snippet\",\"source\":\"index\",\"code\":\"abcd\",\"spans\":[[0,3,0],[2,4,0]]}\n",
+		};
+		for (size_t bi = 0; bi < bad_payloads.size(); ++bi)
+		{
+			const fs::path bad_ann = tmp.path / ("bad_ann_" + std::to_string(bi) + ".jsonl");
+			WriteFile(bad_ann, bad_payloads[bi]);
+			EXPECT_EQ(
+				RunProcess({
+					bin.string(),
+					"--build-site",
+					"--docs-dir",
+					docs_dir.string(),
+					"--builtins",
+					def.string(),
+					"--theme",
+					theme_dir.string(),
+					"--annotations",
+					bad_ann.string(),
+					"--out-site",
+					out_site.string(),
+					"--out-agent",
+					out_agent.string(),
+					"--out-doctests",
+					out_dt.string(),
+				}),
+				1
+			) << "failed to reject bad_payloads[" << bi << "]";
+		}
+
+		// Negative test: --annotations colliding with --out-site MUST fail cleanly
+		EXPECT_EQ(
+			RunProcess({
+				bin.string(),
+				"--build-site",
+				"--docs-dir",
+				docs_dir.string(),
+				"--builtins",
+				def.string(),
+				"--theme",
+				theme_dir.string(),
+				"--annotations",
+				(out_site / "index.html").string(),
 				"--out-site",
 				out_site.string(),
 				"--out-agent",

@@ -54,7 +54,7 @@ requires buf.len <= 16_777_216
 
 ## Lane Shuffles, Masks, and Horizontal Reductions
 
-`vshuffle` validates every lane index at compile time against the vector width, `vpshufb` performs dynamic 16-byte table lookup (lowering to SSSE3 `pshufb` or NEON `vtbl`), and `vmovemask` / `vhsum` / `vsad` bridge vector lanes back to scalars:
+`vshuffle` validates every lane index at compile time against the vector width, `vpshufb` performs dynamic 16-byte table lookup (lowering to SSSE3 `pshufb` or AArch64 NEON `tbl`), and `vmovemask` / `vhsum` / `vsad` bridge vector lanes back to scalars:
 
 ```rhenium check
 module tut.simd_masks;
@@ -95,7 +95,7 @@ ensures result <= buf.len
 
 To exploit wider ISA extensions—such as AVX2 (`u8x32`, `u32x8`), AVX-512 (`u32x16`), x86-64 `pclmul`, or AArch64 `pmull`—annotate the fast kernel with `target_feature("...")` and guard calls with `cpu_has("...")`.
 
-The compiler treats `target_feature("avx2")` as a **static precondition**: calling an AVX2 function without either inheriting `target_feature("avx2")` or dominating the call with `if (cpu_has("avx2"))` is a compile-time error, making accidental `SIGILL` crashes impossible:
+The compiler treats `target_feature("avx2")` as a **static precondition**: calling an AVX2 function without either inheriting `target_feature("avx2")` or dominating the call with `if (cpu_has("avx2"))` is a compile-time error, preventing unguarded calls to CPU extensions outside your baseline `--mcpu` target:
 
 ```rhenium check
 module tut.simd_dispatch;
@@ -184,4 +184,5 @@ requires a.len == 32
 ## Real-World Examples
 
 - **[`crypto.chacha20_poly1305` API Reference](../api/chacha20_poly1305.html)** — Constant-time RFC 8439 ChaCha20-Poly1305 AEAD with `target_feature("avx512f")`/`target_feature("avx2")` and `cpu_has` dispatch.
+- **[Verified SIMD Libraries (`github.com/rhenium-lang/libs`)](https://github.com/rhenium-lang/libs)** — Verified SIMD `zlib` (CLMUL CRC-32, AVX2 Adler-32) and `png` codecs.
 - **[Portable SIMD Builtins Reference](../reference/builtins-simd.html)** — Complete reference of verified SIMD load/store, arithmetic, shuffle, mask, and reduction intrinsics.

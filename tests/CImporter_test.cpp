@@ -504,9 +504,23 @@ void bad(dirent.DIR* d) {
 		}
 
 		// 6. Negative check C: target-mismatched `.rhi` is rejected deterministically!
+		// Use a self-contained header (no host system `#include`s) so stamping an opposite
+		// architecture triple works portably even without cross-arch multiarch `/usr/include`.
 		{
-			const fs::path wrong_dir = temp.Path() / "wrong_target";
+			const fs::path wrong_dir  = temp.Path() / "wrong_target";
+			const fs::path wrong_hdr  = wrong_dir / "wrong_dirent_stub.h";
+			const fs::path wrong_capi = wrong_dir / "wrong_dirent.capi";
 			fs::create_directories(wrong_dir);
+			WriteFile(wrong_hdr, R"c(
+typedef struct DIR DIR;
+int closedir(DIR* dirp);
+)c");
+			WriteFile(wrong_capi, R"(
+c_api posix.dirent {
+    header "\"wrong_dirent_stub.h\"";
+    import DIR, closedir;
+}
+)");
 			const fs::path wrong_rhi = wrong_dir / "posix.dirent.rhi";
 			std::ostringstream out;
 			std::ostringstream err;
@@ -521,10 +535,10 @@ void bad(dirent.DIR* d) {
 					{
 						"--target=" + opposite,
 						"-I",
-						temp.Path().string(),
+						wrong_dir.string(),
 						"-o",
 						wrong_rhi.string(),
-						capi_spec.string(),
+						wrong_capi.string(),
 					},
 					out,
 					err

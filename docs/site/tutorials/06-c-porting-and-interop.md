@@ -5,18 +5,18 @@ section: Tutorials
 
 # 6. C Porting & FFI Interop
 
-Rhenium is designed to drop cleanly into existing C and C++ codebases—and to make porting critical C parsers, codecs, and libraries (`zlib`, `libpng`, crypto primitives) systematic and mechanical rather than an architectural rewrite.
+Rhenium is designed to drop cleanly into existing C and C++ codebases—and to make porting critical C parsers, codecs, and libraries (`zlib`, `libpng`, crypto primitives) systematic rather than an architectural rewrite.
 
 ## Exporting Verified Rhenium to C and C++
 
-Mark entrypoints `export c` (C linkage) or `export cpp` (Itanium C++ name mangling) and pass `--emit-header=PATH` to generate an exact, compile-ready header file.
+Mark entrypoints `export c` (C linkage) or `export c++` (Itanium C++ name mangling) and pass `--emit-header=PATH` to generate an exact, compile-ready header file.
 
-Slices (`const T[]`, `T[]`) flatten cleanly at the C ABI boundary into `(const T* ptr, size_t len)` pairs, and `noalias` maps onto standard pointer disjointness assumptions:
+Slices flatten cleanly at the C ABI boundary (`const T[]` to `(const T* ptr, size_t len)` and mutable `T[]` to `(T* ptr, size_t len)`), and `noalias` documents a pointer-disjointness contract that foreign C callers must uphold:
 
 ```rhenium check
 module tut.c_export;
 
-/// Compute the 32-bit Fletcher-style sum of a byte buffer from C.
+/// Compute the exact byte sum of a buffer from C.
 /// Returns `-1` if the buffer exceeds the 16 MiB contract bound.
 export c i64 rhn_buffer_checksum(noalias const u8[] data) {
     if (data.len > 16_777_216) {
@@ -47,19 +47,33 @@ rheniumc -O2 --static-library \
 
 ## Calling Foreign C Functions (`extern "C"` & `rhenium-c-import`)
 
-When Rhenium code needs to call an existing C library, declare `extern "C"` signatures (or generate them automatically from C headers using `rhenium-c-import`) and quarantine raw pointer dereferences inside an explicit `unsafe { ... }` block:
+When Rhenium code needs to call an existing C library, write a compact `.capi` allowlist specification and compile it into a target-stamped `.rhi` interface with `rhenium-c-import`, quarantining foreign calls inside explicit `unsafe { ... }` blocks.
 
-```bash
-# Automatically generate typed Rhenium FFI bindings from a C header
-rhenium-c-import /usr/include/zlib.h -o zlib_ffi.rhn
+Create `zlib.capi`:
+
+```text
+c_api c.zlib {
+    header "<zlib.h>";
+    import crc32, adler32, compressBound;
+    link "z";
+}
 ```
 
-## Mechanical C-to-Rhenium Translation Checklist
+Generate the target-stamped `.rhi` interface:
 
-Porting real C libraries (`zlib`, `libpng`, JSON parsers, and cryptographic primitives) into verified Rhenium modules established a repeatable pattern for mechanical C ports:
+```bash
+mkdir -p build
+rhenium-c-import zlib.capi -o build/c.zlib.rhi
+```
 
-1. **Replace raw `(ptr, len)` pointers with `const T[]` / `T[]` slices** and mark output buffers `noalias` so LLVM matches or exceeds C `restrict` auto-vectorization.
-2. **Use `out Struct` for stateful C context pointers** (like `z_stream*` or `PngInfo*`) and pass large read-only lookup structs by `const` parameter (automatically passed by immutable reference in the ABI, avoiding stack copies).
+Then import `c.zlib` with `-I build` and call its imported foreign C functions inside an explicit `unsafe { ... }` wrapper that validates slice lengths and handles errors cleanly.
+
+## C-to-Rhenium Translation Checklist
+
+Porting real C libraries (`zlib` and `libpng` in [github.com/rhenium-lang/libs](https://github.com/rhenium-lang/libs), `zlib-scalar` in [github.com/rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks), JSON parsers, and cryptographic primitives) into verified Rhenium modules established a repeatable set of transformations:
+
+1. **Replace raw `(ptr, len)` pointers with `const T[]` / `T[]` slices** and mark output buffers `noalias` so LLVM matches C `restrict` auto-vectorization (on `export c`, remember C callers must uphold `noalias` disjointness).
+2. **Use `out Struct` for stateful C context pointers** (like `z_stream*` or `PngInfo*`) and pass large read-only lookup structs by `const` parameter on internal Rhenium calls (passed by immutable reference internally, avoiding stack copies; `export c` follows standard platform C ABI).
 3. **Wrap intentional bit-twiddling overflow in `wrapping { ... }`** while leaving index, length, and stride arithmetic checked outside `wrapping`.
 4. **Replace C `malloc` / `free` scratch buffers with fallible runtime arrays** `u8[n] tmp else { return .err(.out_of_memory); };` and compile with `--no-abort-alloc`.
 5. **Use compile-time feature flags (`cfg("...")`)** instead of `#ifdef` preprocessor macros so both build configurations are type-checked cleanly:

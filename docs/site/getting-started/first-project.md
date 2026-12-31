@@ -5,9 +5,9 @@ section: Get Started
 
 # Your First Verified Program
 
-This walkthrough creates a two-module Rhenium project: a verified checksum library (`math.ringbuf`) and a caller module (`app.main`) that imports its compiled `.rhi` interface, checks proofs with `--strict-kernel`, emits a C header, and compiles to a native binary.
+This walkthrough creates a two-module Rhenium project: a verified bounded ring-buffer cursor library (`math.ringbuf`) and a caller module (`app.main`) that imports its compiled `.rhi` interface, verifies proofs with `--minimal-tcb`, emits a C header, and compiles to native object files.
 
-## 1. Write a Verified Library Module
+## 1. Write a Verified Ring-Buffer Module
 
 Create `ringbuf.rhn`. Notice how `//!` documents the module itself, `///` documents public items and struct fields, and `invariant` guarantees structural consistency at every boundary:
 
@@ -24,19 +24,22 @@ pub struct RingCursor {
     /// Fixed positive capacity (`1 ..= 65536`).
     usize cap;
 
-    invariant cap >= 1 && cap <= 65536;
+    invariant cap >= 1;
+    invariant cap <= 65536;
     invariant head < cap;
     invariant len <= cap;
 }
 
-/// Construct an empty cursor with capacity `cap`.
-pub RingCursor cursor_new(usize cap)
-requires cap >= 1 && cap <= 65536
-ensures result.cap == cap
-ensures result.head == 0
-ensures result.len == 0
+/// Initialize `c` as an empty cursor with capacity `cap`.
+pub void cursor_init(usize cap, out RingCursor c)
+requires cap >= 1
+requires cap <= 65536
+ensures c.cap == cap
+ensures c.head == 0
+ensures c.len == 0
+modifies c
 {
-    return RingCursor{ .head = 0, .len = 0, .cap = cap };
+    c = { .head = 0, .len = 0, .cap = cap };
 }
 
 /// Compute the write slot index `(head + len) mod cap` without division or overflow.
@@ -50,72 +53,96 @@ ensures result < c.cap
     return sum;
 }
 
-/// Advance the cursor after pushing one element, returning `false` if already full.
-pub bool cursor_push(out RingCursor dst, RingCursor src)
-ensures dst.cap == src.cap
+/// Advance `c` after pushing one element, returning `false` if already full.
+pub bool cursor_push(out RingCursor c)
+ensures c.cap == old(c.cap)
+modifies c
 {
-    if (src.len == src.cap) {
-        dst = src;
+    if (c.len == c.cap) {
         return false;
     }
-    dst = RingCursor{ .head = src.head, .len = src.len + 1, .cap = src.cap };
+    c.len += 1;
     return true;
 }
 ```
 
 ## 2. Check, Emit Module Interface, and Certify
 
-Compile the library module into three artifacts:
+Compile `ringbuf.rhn` into a binary module interface, proof certificate, and optimized object file. Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary `ProofKernel` witnesses:
 
-- `math.ringbuf.rhi` — binary module interface (signatures, layouts, and opaque contracts)
-- `math.ringbuf.rhidoc` — companion documentation binary automatically consumed by `rhenium-lsp`
-- `ringbuf.o` — native optimized object file
+- `build/math.ringbuf.rhi` — binary module interface (signatures, layouts, and opaque contracts)
+- `build/math.ringbuf.rhidoc` — companion documentation binary consumed by `rhenium-lsp`
+- `build/ringbuf.rhcert` — deterministic binary proof certificate verified offline by `rhenium-verify-cert`
+- `build/ringbuf.o` — native optimized object file
 
 ```bash
-rheniumc -O2 -g --no-abort-alloc --verify-translation \
+mkdir -p build
+rheniumc -O2 -g --no-abort-alloc --minimal-tcb --verify-translation \
   --emit-interface=build/math.ringbuf.rhi \
   --emit-certificate=build/ringbuf.rhcert \
   --emit-obj=build/ringbuf.o \
   ringbuf.rhn
+
+rhenium-verify-cert --minimal-tcb build/ringbuf.rhcert
 ```
 
 > [!IMPORTANT]
 > Separate compilation is strictly modular. Callers see only `math.ringbuf.rhi`'s contracts (`requires`, `ensures`, `modifies`, struct `invariant`), never the body of `ringbuf.rhn`. Editing an implementation without changing its contract never invalidates callers' proofs.
 
-## 3. Export a C-Callable Entrypoint
+## 3. Import `math.ringbuf` and Export a C-Callable Entrypoint
 
-Any `export c` function automatically maps Rhenium slices (`const u8[]`, `u8[]`) onto standard C `(ptr, len)` pairs and generates a standalone `.h` header via `--emit-header`:
+Create `main.rhn`. It imports `math.ringbuf`, validates raw foreign lengths at the C boundary (keeping the `export c` entrypoint precondition-free), uses `rb.cursor_write_slot` to prove every `dst[slot]` write in bounds with zero runtime checks, and exports a standard C function:
 
-```rhenium check
-module app.entry;
+```rhenium
+module app.main;
 
-/// Return the index of the first matching byte in `haystack`, or `-1` if absent.
-export c i64 find_byte(noalias const u8[] haystack, u8 needle) {
-    if (haystack.len > 16_777_216) {
-        return -2;
+import math.ringbuf as rb;
+
+/// Push bytes from `src` into a ring buffer of capacity `dst.len`,
+/// returning the number of bytes written (or `-1` if `dst.len` or `src.len` is out of range).
+export c i64 ring_write_batch(noalias u8[] dst, noalias const u8[] src) {
+    if (dst.len < 1 || dst.len > 65536 || src.len > 65536) {
+        return -1;
     }
-    for (usize i = 0; i < haystack.len; i++)
-    invariant i <= haystack.len
-    decreases haystack.len - i {
-        if (haystack[i] == needle) {
-            return i64(i);
+    rb.RingCursor cur = { .head = 0, .len = 0, .cap = 1 };
+    rb.cursor_init(dst.len, cur);
+    usize written = 0;
+    for (usize i = 0; i < src.len; i++)
+    invariant i <= src.len
+    invariant written <= i
+    invariant cur.cap == dst.len
+    decreases src.len - i {
+        const usize slot = rb.cursor_write_slot(cur);
+        if (!rb.cursor_push(cur)) {
+            break;
         }
+        dst[slot] = src[i];
+        written += 1;
     }
-    return -1;
+    return i64(written);
 }
 ```
 
-Generate the C header and object file:
+Compile `main.rhn` against `build/math.ringbuf.rhi` and emit the standalone C header:
 
 ```bash
-rheniumc -O2 --emit-header=build/entry.h --emit-obj=build/entry.o entry.rhn
+rheniumc -O2 -g --no-abort-alloc --minimal-tcb --verify-translation \
+  -I build \
+  --emit-certificate=build/main.rhcert \
+  --emit-header=build/ring_app.h \
+  --emit-obj=build/main.o \
+  main.rhn
+
+rhenium-verify-cert --minimal-tcb build/main.rhcert
 ```
 
-`build/entry.h` declares:
+`build/ring_app.h` declares:
 
 ```c
-int64_t find_byte(const uint8_t* haystack, size_t haystack_len, uint8_t needle);
+int64_t ring_write_batch(uint8_t* dst, size_t dst_len, const uint8_t* src, size_t src_len);
 ```
+
+Because `dst` and `src` are marked `noalias`, foreign C callers must pass valid, non-overlapping buffers matching `dst_len` and `src_len`. Link `build/ringbuf.o` and `build/main.o` directly into any C or C++ program—with no Rhenium runtime library required.
 
 ## 4. Machine-Readable Diagnostics and Proof Caching
 
@@ -128,4 +155,4 @@ rheniumc --check \
   ringbuf.rhn
 ```
 
-Unchanged verification conditions hit the cache in microseconds, keeping incremental verification fast even on multi-thousand-line codecs.
+Unchanged verification conditions reuse cached results, keeping incremental verification fast even on multi-thousand-line codecs.

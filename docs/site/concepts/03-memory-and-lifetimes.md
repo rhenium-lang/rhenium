@@ -5,7 +5,7 @@ section: Concepts
 
 # Memory Safety & Lifetimes
 
-Rhenium enforces spatial memory safety, temporal (use-after-free) safety, aliasing discipline, and deterministic resource management **without garbage collection and without a Rust-style lifetime annotation calculus**.
+Rhenium enforces spatial memory safety, temporal (use-after-free) safety, aliasing discipline, and deterministic resource management **without garbage collection and without lifetime annotation parameters**.
 
 ## Lexical Regions Instead of Lifetime Annotations
 
@@ -28,11 +28,11 @@ Rhenium tracks mutability on both bindings and slice views:
 - A `const T[N]` array or `const T[]` view can never be passed where a mutable `T[]` slice is expected—preventing `.rodata` write faults and silent const mutation.
 - Marking slice parameters `noalias` asserts that no two `noalias` slice arguments at a call site overlap in memory (and an immutable string/byte literal `b"..."` never aliases any mutable buffer).
 
-At every internal Rhenium call site, the compiler statically checks origin disjointness:
+At every **internal Rhenium call site**, the compiler statically proves origin disjointness:
 
 $$\forall i \ne j.\; \text{noalias}(p_i) \land \text{mutable}(p_i \lor p_j) \implies \text{Origin}(a_i) \cap \text{Origin}(a_j) = \emptyset$$
 
-When the prover discharges disjointness, LLVM receives exact `noalias` and `readonly` parameter attributes—unlocking vectorization and load hoisting equivalent to C `restrict` without C's undefined-behavior hazard.
+When the prover discharges disjointness, LLVM receives exact `noalias` and `readonly` parameter attributes—unlocking vectorization and load hoisting equivalent to C `restrict`. On **`export c` / `export c++` boundaries**, `noalias` is a contract on the foreign C/C++ caller: just like C `restrict`, the Rhenium compiler cannot inspect separate C translation units, so callers across the FFI boundary must uphold disjointness themselves.
 
 ## `out` Parameters and Definite Initialization
 
@@ -46,7 +46,7 @@ C programs routinely pass pointers to uninitialized structs (`PngInfo* info`) or
 
 Heap buffers, file descriptors, locks, and protocol guards must be finalized exactly once.
 
-- A **`consume struct`** value has affine-linear ownership: moving it into a `consume` parameter destroys the caller's binding; leaving scope with an unconsumed handle—or attempting to use it twice—is a compile-time error.
+- A **`consume struct`** value has **linear** ownership: moving it into a `consume` parameter transfers ownership and invalidates the caller's binding; leaving scope with an unconsumed handle—or attempting to use it twice—is a compile-time error.
 - **`defer { ... }`** registers a lexical cleanup block that runs in LIFO order on every exit path from the enclosing scope (normal fallthrough, `return`, `break`, `continue`), and is verified alongside every path's `consume` obligations.
 
 ## Fallible Heap Allocation (`--no-abort-alloc`)
@@ -75,9 +75,6 @@ requires src.len <= 1_048_576
     u8[src.len] copy else {
         return .err(.out_of_memory);
     };
-    if (copy.len != src.len) {
-        return .err(.out_of_memory);
-    }
     u64 acc = 0;
     for (usize i = 0; i < src.len; i++)
     invariant i <= src.len
@@ -90,8 +87,8 @@ requires src.len <= 1_048_576
 }
 ```
 
-Under `--no-abort-alloc`, every runtime-sized array declaration **must** supply an `else { ... }` OOM handler that exits the current scope, guaranteeing zero hidden `abort()` calls anywhere in the generated object file.
+Under `--no-abort-alloc`, every runtime-sized array declaration **must** supply an `else { ... }` OOM handler that exits the current scope, eliminating compiler-inserted OOM `abort()` calls from runtime array allocations.
 
 ## Explicit `unsafe` Quarantine
 
-Raw pointers (`T*`), pointer arithmetic, and `extern "C"` calls are allowed only inside an explicit `unsafe { ... }` block. Safe modules like `std.core.*`, `libs/json/*`, `examples/chacha20_poly1305.rhn`, and `tools/rhenium-doc/` require **zero `unsafe` blocks**, keeping auditing focused strictly on FFI boundaries.
+Raw pointers (`T*`), pointer arithmetic, and `extern "C"` calls are allowed only inside an explicit `unsafe { ... }` block. Pure modules across `src/smt/`, `std.core.*`, `libs/json/`, `examples/chacha20_poly1305.rhn`, and the rendering core of `tools/rhenium-doc/` contain **zero `unsafe` blocks**, keeping auditing focused strictly on the FFI boundaries in `std.io`, `std.os`, and `tools/rhenium-doc/src/main.rhn`.

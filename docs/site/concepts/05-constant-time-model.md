@@ -5,21 +5,21 @@ section: Concepts
 
 # Constant-Time Security Model
 
-Cryptographic implementations fail catastrophically when execution timing, branch prediction history, or data-cache access patterns depend on secret keys or plaintexts. Rhenium embeds a **security-type information-flow discipline** directly into the language and LLVM lowering so constant-time guarantees are verified at compile time rather than audited manually in disassembly.
+Cryptographic implementations fail catastrophically when execution timing, branch prediction history, or data-cache access patterns depend on secret keys or plaintexts. Rhenium embeds a **security-type information-flow discipline** directly into the language and LLVM IR lowering so secret-dependent control flow, indexing, and variable-latency operations are rejected at compile time rather than audited manually after the fact.
 
 ## Observational Non-Interference
 
-Partition a program's inputs into **public** inputs $p$ (nonces, message lengths, associated data, protocol headers) and **secret** inputs $s$ (keys, plaintexts, authentication tags, private exponents). Define the hardware leakage trace $\text{Obs}(P, p, s)$ as the ordered sequence of:
+Partition a program's inputs into **public** inputs $p$ (nonces, message lengths, associated data, protocol headers) and **secret** inputs $s$ (keys, plaintexts, authentication tags, private exponents). Define the source/IR leakage trace $\text{Obs}(P, p, s)$ as the ordered sequence of:
 
-- Program counter (control-flow branch) addresses executed,
+- Program counter (control-flow branch) decisions executed,
 - Memory addresses loaded and stored (cache-line trace), and
-- Variable-latency operand values (integer division operands and variable shift counts).
+- Variable-latency operand values (integer division operands and secret shift counts).
 
-A Rhenium function $P$ without `declassify` satisfies **constant-time observational non-interference**:
+A Rhenium function $P$ without `declassify` satisfies **constant-time observational non-interference** at the language and LLVM-IR level:
 
 $$\forall p,\; \forall s_1, s_2.\quad \text{Obs}(P, p, s_1) \;=\; \text{Obs}(P, p, s_2)$$
 
-In words: two executions with identical public inputs and arbitrary secret inputs execute the **exact same sequence of branches, memory addresses, and constant-latency instructions**.
+In words: two executions with identical public inputs and arbitrary secret inputs execute the **exact same sequence of branches, memory addresses, and constant-latency IR operations**.
 
 ## Security Lattice and Typing Rules
 
@@ -40,12 +40,12 @@ The type checker enforces four core rules:
 
 ## Protecting Constant-Time Selection Across LLVM `-O2`
 
-A well-known pitfall in C cryptography is that LLVM's middle-end optimizer (`SimplifyCFG`, `InstCombine`) can legally convert a branchless bitwise mask `((m & a) | (~m & b))` or `select i1` back into a conditional branch when it thinks a branch is faster.
+A well-known pitfall in C cryptography is that LLVM's middle-end optimizer (`SimplifyCFG`, `InstCombine`) can legally convert a branchless bitwise mask `((m & a) | (~m & b))` or `select i1` back into a conditional branch when it estimates a branch is faster.
 
-Rhenium prevents this at the codegen boundary:
+Rhenium prevents middle-end branch re-introduction at the LLVM IR boundary:
 
-- **`ct_select(cond, a, b)`** lowers through an opaque value barrier (`asm ""` / `optnone` fence on the mask predicate) before blending `a` and `b`, forcing x86-64 `cmov` / bitwise mask (`pand`/`pandn`/`por`) and AArch64 `csel` / `bsl` and blocking `SimplifyCFG` from ever re-introducing secret-dependent jumps.
-- All `secret` vectors (`secret u32x4`, `secret u32x8`, `secret u32x16`) keep lane-level vector instructions intact across `-O2`.
+- **`ct_select(cond, a, b)`** sign-extends the `secret bool` condition to a full-width integer mask (`sext i1` to `iN`, or `i8` for `secret bool`), passes that mask through an opaque inline-assembly barrier (`asm sideeffect "", "=r,0"`) for scalar widths up to 64 bits, `bool`, and vector masks (wider scalar integers `> 64` bits use bitwise masking without the scalar inline-asm barrier), and blends the operands with bitwise `(a & mask) | (b & ~mask)`. Because the barrier makes the mask opaque to LLVM's IR optimizer, `SimplifyCFG` and `InstCombine` cannot fold `ct_select` back into a secret-dependent branch, and `--verify-translation` asserts that these inline-assembly barriers are preserved across `-O2`.
+- All `secret` vectors (`secret u32x4`, `secret u32x8`, `secret u32x16`) keep lane-level vector operations intact across `-O2`.
 
 ## Auditing `declassify(...)` Boundaries
 
@@ -56,4 +56,4 @@ Because every transition from `Secret` back to `Public` must be spelled `declass
 - **MAC verification boolean**: single bit `declassify(diff == 0)` computed only after XOR-accumulating all 16 tag bytes.
 
 > [!CAUTION]
-> The `secret` type system guarantees constant-time execution in compiled Rhenium code, including against cache-timing and branch-predictor attacks, but does not model physical power/EM side channels or hardware speculative execution beyond standard architectural control flow. Always pair `secret` typing with audited cryptographic protocols (fresh nonces, authenticate-then-decrypt).
+> **Threat model boundary:** The `secret` qualifier enforces constant-time discipline at the Rhenium type-system and LLVM-IR level. LLVM's machine code generation (instruction selection, register allocation, and target-specific backend peepholes) and CPU microarchitectural side channels (speculative execution, power/EM leakage, silent stores, or data-dependent multiplier timing on older cores) remain outside this model. Always verify generated assembly on your target CPU when shipping production cryptography, and pair `secret` typing with audited cryptographic protocols (fresh nonces, authenticate-then-decrypt).

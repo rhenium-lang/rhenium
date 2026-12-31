@@ -33,7 +33,7 @@ Build or run them with `make`:
 
 ```bash
 make
-rheniumc --check --strict-kernel --emit-certificate=/tmp/source.rhcert ./source.rhn
+rheniumc --check --minimal-tcb --emit-certificate=/tmp/source.rhcert ./source.rhn
 rhenium-verify-cert --strict /tmp/source.rhcert
 rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc ./source.rhn
 rheniumc -g -O2 --verify-translation --no-abort-alloc --max-stack-bytes=8192 -o /tmp/app ./source.rhn
@@ -58,7 +58,7 @@ Relevant `rheniumc` flags:
   content-addressed binary VC proof cache.
 - `--emit-certificate[=PATH]`: write a binary `.rhcert` proof certificate
   re-checkable offline by `rhenium-verify-cert`.
-- `--strict-kernel`: require 100% elementary kernel-verified witnesses (reject
+- `--minimal-tcb` (legacy alias `--strict-kernel`): require 100% elementary kernel-verified witnesses (reject
   all non-elementary `DomainStep` entries).
 - `--verify-translation` / `--translation-validator=builtin|alive-tv`: validate
   pre-opt against post-`-O2` LLVM IR under Alive2 poison/UB refinement

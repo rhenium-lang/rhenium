@@ -128,14 +128,10 @@ certificates: $(RHN_CERTS)
 		$(VERIFY) "$$cert"; \
 	done; \
 	$(RHEN) --version >/dev/null; \
-	echo "=== Checking --strict-kernel status per kernel ==="; \
+	echo "=== Checking --minimal-tcb status per kernel ==="; \
 	for k in $(KERNELS); do \
-		$(RHEN) --check --no-abort-alloc "rhenium/$$k.rhn"; \
-		if $(RHEN) --check --no-abort-alloc --strict-kernel "rhenium/$$k.rhn" >/dev/null 2>&1; then \
-			printf "  %-22s strict-kernel: PASS\n" "$$k"; \
-		else \
-			printf "  %-22s strict-kernel: default-only\n" "$$k"; \
-		fi; \
+		$(RHEN) --check --no-abort-alloc --minimal-tcb "rhenium/$$k.rhn"; \
+		printf "  %-22s minimal-tcb: PASS\n" "$$k"; \
 	done
 
 audit: $(BENCH_BIN) $(RHN_IRS) $(CLANG_IRS)

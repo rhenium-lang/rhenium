@@ -68,7 +68,7 @@ for pair in \
 do
   mod="${pair%%:*}"
   rel="${pair##*:}"
-  "$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --smt-solver=rhenium --strict-kernel --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
+  "$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --smt-solver=rhenium --minimal-tcb --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
     -I "$OUT_DIR" \
     --emit-interface="$OUT_DIR/$mod.rhi" \
     --emit-obj="$OUT_DIR/$mod.o" \
@@ -76,16 +76,17 @@ do
 done
 
 # 1b. Build verified `json.string` module reused by `rdoc.buf`
-"$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --smt-solver=rhenium --strict-kernel --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
+"$RHENIUMC" ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} -O2 -g --smt-solver=rhenium --minimal-tcb --no-abort-alloc "${RHN_EXTRA_FLAGS[@]}" \
   -I "$OUT_DIR" \
   --emit-interface="$OUT_DIR/json.string.rhi" \
   --emit-obj="$OUT_DIR/json.string.o" \
   "$JSON_DIR/string.rhn"
 
-# 2. Build all 7 Rhenium modules of `rhenium-doc`
+# 2. Build all 8 Rhenium modules of `rhenium-doc`
 for pair in \
   "rdoc.buf:doc_buf.rhn" \
   "rdoc.highlight:rhn_highlight.rhn" \
+  "rdoc.annotations:annotations.rhn" \
   "rdoc.markdown:md_parser.rhn" \
   "rdoc.builtins:builtins_parser.rhn" \
   "rdoc.extract:rhn_doc_extract.rhn" \
@@ -115,6 +116,7 @@ done
   "$OUT_DIR/rdoc.extract.o" \
   "$OUT_DIR/rdoc.builtins.o" \
   "$OUT_DIR/rdoc.markdown.o" \
+  "$OUT_DIR/rdoc.annotations.o" \
   "$OUT_DIR/rdoc.highlight.o" \
   "$OUT_DIR/rdoc.buf.o" \
   "$OUT_DIR/json.string.o" \

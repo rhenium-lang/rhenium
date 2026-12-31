@@ -6,8 +6,9 @@ set -euo pipefail
 #   RHENIUMC=/path/to/rheniumc RHENIUM_DOC=/path/to/rhenium-doc \
 #   RHENIUM_DOCTEST=/path/to/rhenium-doctest ./build_site.sh [OUT_ROOT]
 #
-# Optional: set STD_IFACE_DIR and JSON_IFACE_DIR to reuse prebuilt `.rhi` interfaces
-# (avoids regenerating `.rhi`/`.o` when invoked from `make docs`).
+# Optional:
+#   STD_IFACE_DIR / JSON_IFACE_DIR  Reuse prebuilt `.rhi` interfaces (`make docs`).
+#   SKIP_LSP_ANNOTATE=1             Explicitly skip static LSP hover annotation pass.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 RHENIUM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
@@ -52,11 +53,6 @@ if [[ "$OUT_ROOT_ABS" == "/" || "$OUT_ROOT_ABS" == "$RHENIUM_ROOT" || "$OUT_ROOT
   exit 2
 fi
 
-DOC_IR_DIR="$OUT_ROOT_ABS/docir"
-SITE_DIR="$OUT_ROOT_ABS/site"
-AGENT_DIR="$OUT_ROOT_ABS/agent-docs"
-DOCTESTS_JSONL="$OUT_ROOT_ABS/doctests.jsonl"
-
 for protected in \
   "$RHENIUM_ROOT/docs/site" \
   "$RHENIUM_ROOT/spec" \
@@ -68,7 +64,7 @@ for protected in \
   "$RHENIUM_ROOT/tests" \
   "$RHENIUM_ROOT/benchmarks" \
   "$RHENIUM_ROOT/tools"; do
-  for out_sub in "$OUT_ROOT_ABS" "$DOC_IR_DIR" "$SITE_DIR" "$AGENT_DIR"; do
+  for out_sub in "$OUT_ROOT_ABS" "$OUT_ROOT_ABS/docir" "$OUT_ROOT_ABS/site" "$OUT_ROOT_ABS/agent-docs"; do
     if paths_overlap "$out_sub" "$protected"; then
       echo "ERROR: output directory '$out_sub' overlaps protected source path '$protected'" >&2
       exit 2
@@ -79,8 +75,50 @@ done
 RHENIUMC="${RHENIUMC:-rheniumc}"
 RHENIUM_DOC="${RHENIUM_DOC:-$SCRIPT_DIR/build/rhenium-doc}"
 RHENIUM_DOCTEST="${RHENIUM_DOCTEST:-rhenium-doctest}"
+RHENIUM_LSP="${RHENIUM_LSP:-}"
+RHENIUM_LSP_ANNOTATE="${RHENIUM_LSP_ANNOTATE:-}"
+SKIP_LSP_ANNOTATE="${SKIP_LSP_ANNOTATE:-0}"
 
-rm -rf "$DOC_IR_DIR" "$SITE_DIR" "$AGENT_DIR"
+resolve_tool() {
+  local explicit="$1"
+  local fallback_name="$2"
+  if [[ -n "$explicit" ]]; then
+    if [[ -x "$explicit" ]]; then
+      printf '%s\n' "$explicit"
+      return 0
+    fi
+    command -v "$explicit" 2>/dev/null && return 0
+    return 1
+  fi
+  local sibling="$(dirname "$RHENIUMC")/$fallback_name"
+  if [[ -x "$sibling" ]]; then
+    printf '%s\n' "$sibling"
+    return 0
+  fi
+  command -v "$fallback_name" 2>/dev/null && return 0
+  return 1
+}
+
+if [[ "$SKIP_LSP_ANNOTATE" != "1" ]]; then
+  RHENIUM_LSP="$(resolve_tool "$RHENIUM_LSP" rhenium-lsp || true)"
+  RHENIUM_LSP_ANNOTATE="$(resolve_tool "$RHENIUM_LSP_ANNOTATE" rhenium-lsp-annotate || true)"
+  if [[ -z "$RHENIUM_LSP" || ! -x "$RHENIUM_LSP" || -z "$RHENIUM_LSP_ANNOTATE" || ! -x "$RHENIUM_LSP_ANNOTATE" ]]; then
+    echo "ERROR: rhenium-lsp and rhenium-lsp-annotate are required for hover-card generation (set RHENIUM_LSP/RHENIUM_LSP_ANNOTATE or pass SKIP_LSP_ANNOTATE=1)" >&2
+    exit 1
+  fi
+fi
+
+# Build inside a clean staging directory so a failed Pass 1, doctest, or Pass 2
+# never leaves partial artifacts in OUT_ROOT_ABS.
+mkdir -p "$OUT_ROOT_ABS"
+STAGE_DIR="$(mktemp -d "$OUT_ROOT_ABS/.staging.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+DOC_IR_DIR="$STAGE_DIR/docir"
+SITE_DIR="$STAGE_DIR/site"
+AGENT_DIR="$STAGE_DIR/agent-docs"
+DOCTESTS_JSONL="$STAGE_DIR/doctests.jsonl"
+ANNOTATIONS_JSONL="$STAGE_DIR/annotations.jsonl"
 mkdir -p "$DOC_IR_DIR" "$SITE_DIR" "$AGENT_DIR"
 
 # 1. Extract compiler-authoritative RHNDOC1 IR for std.*, libs/json/*, and showcase modules
@@ -146,7 +184,7 @@ emit_dep_module "json.number" "json_number.docir" "$RHENIUM_ROOT/libs/json/numbe
   --emit-doc-ir="$DOC_IR_DIR/chacha20_poly1305.docir" \
   "$RHENIUM_ROOT/examples/chacha20_poly1305.rhn"
 
-# 2. Generate static HTML site, Agent Markdown, llms.txt, llms-full.txt, searchindex.json, doctests.jsonl
+# 2. Pass 1: Generate initial static site, Agent Markdown, and extract `doctests.jsonl`
 "$RHENIUM_DOC" --build-site \
   --docs-dir "$RHENIUM_ROOT/docs/site" \
   --builtins "$RHENIUM_ROOT/spec/builtins.def" \
@@ -158,3 +196,43 @@ emit_dep_module "json.number" "json_number.docir" "$RHENIUM_ROOT/libs/json/numbe
 
 # 3. Verify 100% of extracted doctests with `rhenium-doctest` (zero Python)
 "$RHENIUM_DOCTEST" --rheniumc "$RHENIUMC" --doctests "$DOCTESTS_JSONL"
+
+# 4. Precompute static LSP hover cards (`rhenium-lsp-annotate`, zero Python) and re-render Pass 2
+if [[ "$SKIP_LSP_ANNOTATE" != "1" ]]; then
+  "$RHENIUM_LSP_ANNOTATE" \
+    --lsp "$RHENIUM_LSP" \
+    --doctests "$DOCTESTS_JSONL" \
+    --docs-dir "$RHENIUM_ROOT/docs/site" \
+    --out "$ANNOTATIONS_JSONL"
+  SITE_P2="$STAGE_DIR/site.p2"
+  AGENT_P2="$STAGE_DIR/agent-docs.p2"
+  mkdir -p "$SITE_P2" "$AGENT_P2"
+  "$RHENIUM_DOC" --build-site \
+    --docs-dir "$RHENIUM_ROOT/docs/site" \
+    --builtins "$RHENIUM_ROOT/spec/builtins.def" \
+    --theme "$SCRIPT_DIR/theme" \
+    --doc-ir-dir "$DOC_IR_DIR" \
+    --annotations "$ANNOTATIONS_JSONL" \
+    --out-site "$SITE_P2" \
+    --out-agent "$AGENT_P2" \
+    --out-doctests "$DOCTESTS_JSONL"
+  rm -rf "$SITE_DIR" "$AGENT_DIR"
+  mv "$SITE_P2" "$SITE_DIR"
+  mv "$AGENT_P2" "$AGENT_DIR"
+fi
+
+if [[ -f "$RHENIUM_ROOT/docs/site/404.html" ]]; then
+  cp "$RHENIUM_ROOT/docs/site/404.html" "$SITE_DIR/404.html"
+fi
+
+# 5. Promote staged outputs into OUT_ROOT_ABS only after all checks pass
+rm -rf "$OUT_ROOT_ABS/docir" "$OUT_ROOT_ABS/site" "$OUT_ROOT_ABS/agent-docs"
+mv "$DOC_IR_DIR" "$OUT_ROOT_ABS/docir"
+mv "$SITE_DIR" "$OUT_ROOT_ABS/site"
+mv "$AGENT_DIR" "$OUT_ROOT_ABS/agent-docs"
+mv "$DOCTESTS_JSONL" "$OUT_ROOT_ABS/doctests.jsonl"
+if [[ -f "$ANNOTATIONS_JSONL" ]]; then
+  mv "$ANNOTATIONS_JSONL" "$OUT_ROOT_ABS/annotations.jsonl"
+else
+  rm -f "$OUT_ROOT_ABS/annotations.jsonl"
+fi

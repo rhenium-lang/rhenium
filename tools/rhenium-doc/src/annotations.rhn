@@ -1,0 +1,765 @@
+//! Verified zero-`unsafe` JSONL parser and token-span annotator for build-time
+//! precomputed `rhenium-lsp` hover cards (`annotations.jsonl`).
+module rdoc.annotations;
+import json.string as jstr;
+import rdoc.buf;
+import rdoc.highlight;
+import std.core.buf as corebuf;
+import std.core.span;
+pub const u32 kNoCard = 0xFFFF_FFFF;
+pub const usize kMaxCards = 2048;
+pub const usize kMaxSnippets = 512;
+pub const usize kMaxSpans = 32_768;
+pub const usize kMaxPageCards = 512;
+/// Deduplicated LSP hover payload referencing unescaped UTF-8 slices in `pool`.
+pub struct HoverCard {
+    buf.RawSpan sig;
+    buf.RawSpan doc;
+}
+
+/// Half-open UTF-8 byte range `[start, end)` mapped to a `HoverCard` index.
+pub struct HoverSpan {
+    u32 start;
+    u32 end;
+    u32 card_id;
+}
+
+/// Code block annotation entry matched against exact source bytes.
+pub struct HoverSnippet {
+    buf.RawSpan source;
+    buf.RawSpan code;
+    u32 span_start;
+    u32 span_count;
+}
+
+usize skip_ws(const u8[] s, usize pos, usize end)
+requires pos <= end
+requires end <= s.len
+ensures result >= pos
+ensures result <= end
+{
+    usize p = pos;
+    while (p < end && (s[p] == 32 || s[p] == 9 || s[p] == 13 || s[p] == 10))
+    invariant p >= pos && p <= end
+    decreases end - p {
+        p += 1;
+    }
+    return p;
+}
+
+bool parse_json_u32(const u8[] s, usize pos, usize end, out u32 out_val, out usize out_next)
+requires s.len <= 16_777_216
+requires pos <= end
+requires end <= s.len
+ensures out_next >= pos
+ensures out_next <= end
+modifies out_val, out_next
+{
+    out_val = 0;
+    out_next = pos;
+    usize p = skip_ws(s, pos, end);
+    if (p >= end || s[p] < 48 || s[p] > 57) {
+        return false;
+    }
+    u64 acc = 0;
+    while (p < end)
+    invariant p >= pos && p <= end
+    decreases end - p {
+        const u8 ch = s[p];
+        if (ch < 48 || ch > 57) {
+            break;
+        }
+        const u64 digit = u64(ch - 48);
+        if (acc > 429_496_729) {
+            return false;
+        }
+        acc = acc * 10 + digit;
+        if (acc > 0xFFFF_FFFF) {
+            return false;
+        }
+        p += 1;
+    }
+    out_val = u32(acc);
+    out_next = p;
+    return true;
+}
+
+/// Parse an RFC 8259 string at `s[pos]` (`"`) and materialize its unescaped UTF-8 bytes
+/// into `pool`, returning its `RawSpan` in `pool`.
+bool parse_json_str_to_pool(
+    noalias const u8[] s,
+    usize pos,
+    usize end,
+    noalias u8[] pool,
+    out corebuf.Writer pw,
+    out buf.RawSpan out_span,
+    out usize out_next
+)
+requires s.len <= 16_777_216
+requires pos < end
+requires end <= s.len
+requires pw.cap == pool.len
+ensures pw.cap == pool.len
+ensures out_next > pos
+ensures out_next <= end
+modifies pool, pw, out_span, out_next
+{
+    out_span = { .start = 0, .end = 0 };
+    out_next = pos + 1;
+    if (s[pos] != 34) {
+        return false;
+    }
+    const usize before = pw.pos;
+    usize delta = 0;
+    usize str_end = pos + 1;
+    bool used_pool = false;
+    usize err_off = 0;
+    const u32 rc = jstr.scan_and_unescape_string(
+        s[0..end],
+        pos,
+        pool,
+        pw,
+        delta,
+        str_end,
+        used_pool,
+        err_off
+    );
+    if (rc != 0 || pw.overflow || str_end <= pos + 1 || str_end > end) {
+        return false;
+    }
+    if (!used_pool) {
+        corebuf.put_slice(pool, pw, s[(pos + 1)..(str_end - 1)]);
+        if (pw.overflow) {
+            return false;
+        }
+    }
+    if (before > pw.pos || pw.pos > pool.len) {
+        return false;
+    }
+    out_span = { .start = before, .end = pw.pos };
+    out_next = str_end;
+    return true;
+}
+
+/// Skip any JSON string literal at `s[pos]` without appending to `pool`.
+bool skip_json_string(const u8[] s, usize pos, usize end, out usize out_next)
+requires s.len <= 16_777_216
+requires pos < end
+requires end <= s.len
+ensures out_next > pos
+ensures out_next <= end
+modifies out_next
+{
+    out_next = pos + 1;
+    if (s[pos] != 34) {
+        return false;
+    }
+    usize p = pos + 1;
+    while (p < end)
+    invariant p >= pos + 1 && p <= end
+    decreases end - p {
+        if (s[p] == 92 && p + 2 <= end) {
+            p += 2;
+        } else if (s[p] == 34) {
+            out_next = p + 1;
+            return true;
+        } else {
+            p += 1;
+        }
+    }
+    return false;
+}
+
+/// Skip a balanced JSON value (string, number, bool, null, array, or object).
+bool skip_json_value(const u8[] s, usize pos, usize end, out usize out_next)
+requires s.len <= 16_777_216
+requires pos <= end
+requires end <= s.len
+ensures out_next >= pos
+ensures out_next <= end
+modifies out_next
+{
+    out_next = pos;
+    usize p = skip_ws(s, pos, end);
+    if (p >= end) {
+        return false;
+    }
+    const u8 c = s[p];
+    if (c == 34) {
+        usize nxt = p + 1;
+        const bool ok = skip_json_string(s, p, end, nxt);
+        out_next = nxt;
+        return ok;
+    }
+    if (c == 91 || c == 123) {
+        u32 depth = 1;
+        p += 1;
+        while (p < end && depth > 0)
+        invariant p >= pos && p <= end
+        decreases end - p {
+            const u8 ch = s[p];
+            if (ch == 34) {
+                usize nxt = p + 1;
+                if (!skip_json_string(s, p, end, nxt)) {
+                    return false;
+                }
+                p = nxt;
+            } else if (ch == 91 || ch == 123) {
+                if (depth >= 64) {
+                    return false;
+                }
+                depth += 1;
+                p += 1;
+            } else if (ch == 93 || ch == 125) {
+                depth -= 1;
+                p += 1;
+            } else {
+                p += 1;
+            }
+        }
+        if (depth != 0) {
+            return false;
+        }
+        out_next = p;
+        return true;
+    }
+    usize q = p;
+    while (
+        q < end && s[q] != 44 && s[q] != 125 && s[q] != 93 && s[q] != 32 && s[q] != 9 && s[q] != 13 && s[q] != 10
+    )
+    invariant q >= p && q <= end
+    decreases end - q {
+        q += 1;
+    }
+    if (q == p) {
+        return false;
+    }
+    out_next = q;
+    return true;
+}
+
+/// Parse `"spans": [[start, end, card_id], ...]` into `spans[span_count..]`.
+/// Enforces strict non-overlapping ascending byte spans and rejects trailing commas.
+bool parse_spans_array(
+    noalias const u8[] s,
+    usize pos,
+    usize end,
+    noalias HoverSpan[] spans,
+    out u32 span_count,
+    out u32 out_start,
+    out u32 out_count,
+    out usize out_next
+)
+requires s.len <= 16_777_216
+requires pos <= end
+requires end <= s.len
+requires spans.len == kMaxSpans
+requires usize(span_count) <= spans.len
+ensures usize(span_count) <= spans.len
+ensures out_next >= pos
+ensures out_next <= end
+modifies spans, span_count, out_start, out_count, out_next
+{
+    out_start = span_count;
+    out_count = 0;
+    out_next = pos;
+    usize p = skip_ws(s, pos, end);
+    if (p >= end || s[p] != 91) {
+        return false;
+    }
+    const usize p1 = p + 1;
+    p = skip_ws(s, p1, end);
+    if (p < end && s[p] == 93) {
+        out_next = p + 1;
+        return true;
+    }
+    u32 prev_end = 0;
+    while (p < end)
+    invariant p >= pos && p <= end
+    invariant usize(span_count) <= spans.len
+    decreases end - p {
+        const usize iter_start = p;
+        const usize p_ws = skip_ws(s, p, end);
+        if (p_ws >= end || s[p_ws] != 91) {
+            return false;
+        }
+        u32 v0 = 0;
+        u32 v1 = 0;
+        u32 v2 = 0;
+        usize np = p_ws + 1;
+        if (!parse_json_u32(s, np, end, v0, np)) {
+            return false;
+        }
+        np = skip_ws(s, np, end);
+        if (np >= end || s[np] != 44) {
+            return false;
+        }
+        if (!parse_json_u32(s, np + 1, end, v1, np)) {
+            return false;
+        }
+        np = skip_ws(s, np, end);
+        if (np >= end || s[np] != 44) {
+            return false;
+        }
+        if (!parse_json_u32(s, np + 1, end, v2, np)) {
+            return false;
+        }
+        np = skip_ws(s, np, end);
+        if (np >= end || s[np] != 93) {
+            return false;
+        }
+        np += 1;
+        if (v0 >= v1 || v0 < prev_end) {
+            return false;
+        }
+        if (usize(span_count) >= spans.len) {
+            return false;
+        }
+        spans[usize(span_count)] = { .start = v0, .end = v1, .card_id = v2 };
+        span_count += 1;
+        prev_end = v1;
+        if (out_count < 0xFFFF_FFFF) {
+            out_count += 1;
+        }
+        const usize after = skip_ws(s, np, end);
+        if (after <= iter_start || after < pos) {
+            return false;
+        }
+        p = after;
+        if (p < end && s[p] == 44) {
+            const usize next_elem = skip_ws(s, p + 1, end);
+            if (next_elem <= iter_start || next_elem < pos || next_elem >= end || s[next_elem] == 93) {
+                return false;
+            }
+            p = next_elem;
+            continue;
+        }
+        if (p < end && s[p] == 93) {
+            out_next = p + 1;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool parse_one_annotation_line(
+    noalias const u8[] raw,
+    usize line_start,
+    usize line_end,
+    noalias u8[] pool,
+    out corebuf.Writer pw,
+    noalias HoverCard[] cards,
+    out u32 card_count,
+    noalias HoverSnippet[] snippets,
+    out u32 snippet_count,
+    noalias HoverSpan[] spans,
+    out u32 span_count
+)
+requires raw.len <= 16_777_216
+requires line_start <= line_end
+requires line_end <= raw.len
+requires pw.cap == pool.len
+requires cards.len == kMaxCards
+requires snippets.len == kMaxSnippets
+requires spans.len == kMaxSpans
+requires usize(card_count) <= cards.len
+requires usize(snippet_count) <= snippets.len
+requires usize(span_count) <= spans.len
+ensures pw.cap == pool.len
+ensures usize(card_count) <= cards.len
+ensures usize(snippet_count) <= snippets.len
+ensures usize(span_count) <= spans.len
+modifies pool, pw, cards, card_count, snippets, snippet_count, spans, span_count
+{
+    usize p = skip_ws(raw, line_start, line_end);
+    if (p >= line_end) {
+        return true;
+    }
+    if (raw[p] != 123) {
+        return false;
+    }
+    const usize p1 = p + 1;
+    p = skip_ws(raw, p1, line_end);
+    u8 rec_kind = 0; // 1 = card, 2 = snippet
+    u32 rec_id = 0;
+    bool has_id = false;
+    bool has_sig = false;
+    bool has_doc = false;
+    bool has_source = false;
+    bool has_code = false;
+    bool has_spans = false;
+    buf.RawSpan sig_sp = { .start = 0, .end = 0 };
+    buf.RawSpan doc_sp = { .start = 0, .end = 0 };
+    buf.RawSpan src_sp = { .start = 0, .end = 0 };
+    buf.RawSpan code_sp = { .start = 0, .end = 0 };
+    u32 sp_start = span_count;
+    u32 sp_count = 0;
+    while (p < line_end && raw[p] != 125)
+    invariant p >= line_start && p <= line_end
+    invariant pw.cap == pool.len
+    invariant usize(span_count) <= spans.len
+    decreases line_end - p {
+        const usize iter_start = p;
+        p = skip_ws(raw, p, line_end);
+        if (p >= line_end || raw[p] != 34) {
+            return false;
+        }
+        const usize k_open = p;
+        usize k_after = p + 1;
+        if (!skip_json_string(raw, k_open, line_end, k_after) || k_after <= k_open + 1) {
+            return false;
+        }
+        const u8[] key = raw[(k_open + 1)..(k_after - 1)];
+        p = skip_ws(raw, k_after, line_end);
+        if (p >= line_end || raw[p] != 58) {
+            return false;
+        }
+        p = skip_ws(raw, p + 1, line_end);
+        if (p >= line_end) {
+            return false;
+        }
+        if (span.slice_eq(key, b"kind")) {
+            const usize v_open = p;
+            usize v_after = p + 1;
+            if (!skip_json_string(raw, v_open, line_end, v_after) || v_after <= v_open + 1) {
+                return false;
+            }
+            const u8[] kv = raw[(v_open + 1)..(v_after - 1)];
+            if (span.slice_eq(kv, b"card")) {
+                rec_kind = 1;
+            } else if (span.slice_eq(kv, b"snippet")) {
+                rec_kind = 2;
+            } else {
+                return false;
+            }
+            p = v_after;
+        } else if (span.slice_eq(key, b"id") && raw[p] >= 48 && raw[p] <= 57) {
+            usize v_after = p;
+            if (!parse_json_u32(raw, p, line_end, rec_id, v_after)) {
+                return false;
+            }
+            has_id = true;
+            p = v_after;
+        } else if (span.slice_eq(key, b"sig")) {
+            usize v_after = p + 1;
+            if (!parse_json_str_to_pool(raw, p, line_end, pool, pw, sig_sp, v_after)) {
+                return false;
+            }
+            has_sig = true;
+            p = v_after;
+        } else if (span.slice_eq(key, b"doc")) {
+            usize v_after = p + 1;
+            if (!parse_json_str_to_pool(raw, p, line_end, pool, pw, doc_sp, v_after)) {
+                return false;
+            }
+            has_doc = true;
+            p = v_after;
+        } else if (span.slice_eq(key, b"source")) {
+            usize v_after = p + 1;
+            if (!parse_json_str_to_pool(raw, p, line_end, pool, pw, src_sp, v_after)) {
+                return false;
+            }
+            has_source = true;
+            p = v_after;
+        } else if (span.slice_eq(key, b"code")) {
+            usize v_after = p + 1;
+            if (!parse_json_str_to_pool(raw, p, line_end, pool, pw, code_sp, v_after)) {
+                return false;
+            }
+            has_code = true;
+            p = v_after;
+        } else if (span.slice_eq(key, b"spans")) {
+            usize v_after = p;
+            if (!parse_spans_array(raw, p, line_end, spans, span_count, sp_start, sp_count, v_after)) {
+                return false;
+            }
+            has_spans = true;
+            p = v_after;
+        } else {
+            usize v_after = p;
+            if (!skip_json_value(raw, p, line_end, v_after) || v_after <= p) {
+                return false;
+            }
+            p = v_after;
+        }
+        const usize next_tok = skip_ws(raw, p, line_end);
+        if (next_tok <= iter_start) {
+            return false;
+        }
+        p = next_tok;
+        if (p < line_end && raw[p] == 44) {
+            const usize next_field = skip_ws(raw, p + 1, line_end);
+            if (
+                next_field <= iter_start || next_field < line_start || next_field >= line_end || raw[next_field] == 125
+            ) {
+                return false;
+            }
+            p = next_field;
+            continue;
+        }
+        if (p < line_end && raw[p] == 125) {
+            break;
+        }
+        return false;
+    }
+    if (p >= line_end || raw[p] != 125) {
+        return false;
+    }
+    const usize tail = skip_ws(raw, p + 1, line_end);
+    if (tail != line_end) {
+        return false;
+    }
+    if (rec_kind == 1) {
+        if (!has_id || !has_sig || !has_doc || rec_id != card_count || usize(card_count) >= cards.len) {
+            return false;
+        }
+        cards[usize(card_count)] = { .sig = sig_sp, .doc = doc_sp };
+        card_count += 1;
+        return true;
+    }
+    if (rec_kind == 2) {
+        if (!has_source || !has_code || !has_spans || usize(snippet_count) >= snippets.len) {
+            return false;
+        }
+        const usize code_len = code_sp.end >= code_sp.start ? (code_sp.end - code_sp.start) : 0;
+        const usize sp_end_lim = usize(sp_start) <= spans.len && usize(sp_count) <= spans.len - usize(sp_start) ? usize(
+            sp_start
+        ) + usize(sp_count) : 0;
+        if (usize(sp_start) > sp_end_lim) {
+            return false;
+        }
+        for (usize k = usize(sp_start); k < sp_end_lim; k++)
+        invariant k >= usize(sp_start) && k <= sp_end_lim
+        decreases sp_end_lim - k {
+            const HoverSpan hs = spans[k];
+            if (usize(hs.end) > code_len || hs.card_id >= card_count) {
+                return false;
+            }
+        }
+        snippets[usize(snippet_count)] = { .source = src_sp, .code = code_sp, .span_start = sp_start, .span_count = sp_count, };
+        snippet_count += 1;
+        return true;
+    }
+    return false;
+}
+
+/// Parse an entire `annotations.jsonl` buffer into caller-owned bounded arenas.
+pub bool parse_annotations_jsonl(
+    noalias const u8[] raw,
+    noalias u8[] pool,
+    out usize pool_len,
+    noalias HoverCard[] cards,
+    out u32 card_count,
+    noalias HoverSnippet[] snippets,
+    out u32 snippet_count,
+    noalias HoverSpan[] spans,
+    out u32 span_count
+)
+requires raw.len <= 16_777_216
+requires cards.len == kMaxCards
+requires snippets.len == kMaxSnippets
+requires spans.len == kMaxSpans
+ensures pool_len <= pool.len
+ensures usize(card_count) <= cards.len
+ensures usize(snippet_count) <= snippets.len
+ensures usize(span_count) <= spans.len
+modifies pool, pool_len, cards, card_count, snippets, snippet_count, spans, span_count
+{
+    pool_len = 0;
+    card_count = 0;
+    snippet_count = 0;
+    span_count = 0;
+    corebuf.Writer pw = { .pos = 0, .cap = pool.len, .overflow = false };
+    usize pos = 0;
+    while (pos < raw.len)
+    invariant pos <= raw.len
+    invariant pw.cap == pool.len
+    invariant usize(card_count) <= cards.len
+    invariant usize(snippet_count) <= snippets.len
+    invariant usize(span_count) <= spans.len
+    decreases raw.len - pos {
+        const usize eol = span.slice_find_eol(raw, pos);
+        const usize next_p = eol < raw.len ? eol + 1 : raw.len;
+        if (
+            !parse_one_annotation_line(
+                raw,
+                pos,
+                eol,
+                pool,
+                pw,
+                cards,
+                card_count,
+                snippets,
+                snippet_count,
+                spans,
+                span_count
+            )
+        ) {
+            return false;
+        }
+        pos = next_p;
+    }
+    if (pw.overflow || pw.pos > pool.len) {
+        return false;
+    }
+    pool_len = pw.pos;
+    return true;
+}
+
+/// Find the annotated snippet matching exact `(source, code)` bytes.
+/// Returns snippet index in `0..snippet_count`, or `kNoCard` if no exact match exists.
+pub u32 find_matching_snippet(
+    const u8[] source,
+    const u8[] code,
+    const u8[] pool,
+    const HoverSnippet[] snippets,
+    u32 snippet_count
+)
+requires usize(snippet_count) <= snippets.len
+ensures result == kNoCard || result < snippet_count
+{
+    for (u32 i = 0; i < snippet_count; i++)
+    invariant i <= snippet_count
+    decreases snippet_count - i {
+        const HoverSnippet sn = snippets[usize(i)];
+        if (
+            sn.source.start <= sn.source.end && sn.source.end <= pool.len && sn.code.start <= sn.code.end && sn.code.end <= pool.len && span.slice_eq(
+                pool[sn.source.start..sn.source.end],
+                source
+            ) && span.slice_eq(pool[sn.code.start..sn.code.end], code)
+        ) {
+            return i;
+        }
+    }
+    return kNoCard;
+}
+
+void emit_annotated_tok_span(
+    noalias u8[] dst,
+    out buf.BufCursor cur,
+    highlight.TokKind kind,
+    noalias const u8[] text,
+    u32 local_sym_id
+)
+requires cur.cap == dst.len
+requires text.len <= 16_777_216
+ensures cur.cap == dst.len
+modifies dst, cur
+{
+    if (kind == .ws) {
+        buf.buf_put_slice(dst, cur, text);
+        return;
+    }
+    if (local_sym_id == kNoCard) {
+        if (kind == .ident || kind == .op) {
+            buf.buf_put_html_escaped(dst, cur, text);
+            return;
+        }
+        buf.buf_put_slice(dst, cur, b"<span class=\"");
+        if (kind == .kw) {
+            buf.buf_put_slice(dst, cur, b"tok-kw");
+        } else if (kind == .ty) {
+            buf.buf_put_slice(dst, cur, b"tok-ty");
+        } else if (kind == .num) {
+            buf.buf_put_slice(dst, cur, b"tok-num");
+        } else if (kind == .str_lit) {
+            buf.buf_put_slice(dst, cur, b"tok-str");
+        } else if (kind == .cmt) {
+            buf.buf_put_slice(dst, cur, b"tok-cmt");
+        } else {
+            buf.buf_put_slice(dst, cur, b"tok-fn");
+        }
+        buf.buf_put_slice(dst, cur, b"\">");
+        buf.buf_put_html_escaped(dst, cur, text);
+        buf.buf_put_slice(dst, cur, b"</span>");
+        return;
+    }
+    // Hoverable token: combine syntax token class (if any) + `rhn-sym`, preserving exact textContent.
+    // Progressive enhancement installs roving keyboard focus (one Tab stop per code block) so
+    // non-JS readers do not encounter hundreds of inert Tab stops.
+    buf.buf_put_slice(dst, cur, b"<span class=\"");
+    if (kind == .kw) {
+        buf.buf_put_slice(dst, cur, b"tok-kw ");
+    } else if (kind == .ty) {
+        buf.buf_put_slice(dst, cur, b"tok-ty ");
+    } else if (kind == .num) {
+        buf.buf_put_slice(dst, cur, b"tok-num ");
+    } else if (kind == .str_lit) {
+        buf.buf_put_slice(dst, cur, b"tok-str ");
+    } else if (kind == .cmt) {
+        buf.buf_put_slice(dst, cur, b"tok-cmt ");
+    } else if (kind == .fn_call) {
+        buf.buf_put_slice(dst, cur, b"tok-fn ");
+    }
+    buf.buf_put_slice(dst, cur, b"rhn-sym\" data-sym=\"s");
+    buf.buf_put_u32(dst, cur, local_sym_id);
+    buf.buf_put_slice(dst, cur, b"\">");
+    buf.buf_put_html_escaped(dst, cur, text);
+    buf.buf_put_slice(dst, cur, b"</span>");
+}
+
+/// Highlight Rhenium source with static LSP hover spans attached to matching lexical tokens,
+/// registering each unique global card once per page in `page_cards[0..page_card_count]`.
+pub void highlight_rhenium_with_hover(
+    noalias u8[] dst,
+    out buf.BufCursor cur,
+    noalias const u8[] src,
+    noalias const HoverSpan[] spans,
+    u32 span_start,
+    u32 span_count,
+    u32 total_cards,
+    noalias u32[] global_to_local,
+    noalias u32[] page_cards,
+    out u32 page_card_count
+)
+requires cur.cap == dst.len
+requires src.len <= 16_777_216
+requires usize(page_card_count) <= page_cards.len
+ensures cur.cap == dst.len
+ensures usize(page_card_count) <= page_cards.len
+modifies dst, cur, global_to_local, page_cards, page_card_count
+{
+    const usize sp_end_lim = usize(span_start) <= spans.len && usize(span_count) <= spans.len - usize(span_start) ? usize(
+        span_start
+    ) + usize(span_count) : 0;
+    usize sp_idx = usize(span_start) <= sp_end_lim ? usize(span_start) : sp_end_lim;
+    usize pos = 0;
+    while (pos < src.len)
+    invariant pos <= src.len
+    invariant cur.cap == dst.len
+    invariant sp_idx <= sp_end_lim
+    invariant sp_end_lim <= spans.len
+    invariant usize(page_card_count) <= page_cards.len
+    decreases src.len - pos {
+        highlight.TokKind kind = .ws;
+        const usize end_pos = highlight.scan_next_token(src, pos, kind);
+        while (sp_idx < sp_end_lim && usize(spans[sp_idx].end) <= pos)
+        invariant sp_idx <= sp_end_lim
+        decreases sp_end_lim - sp_idx {
+            sp_idx += 1;
+        }
+        u32 local_sym = kNoCard;
+        if (sp_idx < sp_end_lim) {
+            const HoverSpan hs = spans[sp_idx];
+            if (usize(hs.start) == pos && usize(hs.end) == end_pos) {
+                const u32 gcid = hs.card_id;
+                if (gcid < total_cards && usize(gcid) < global_to_local.len) {
+                    u32 lid = global_to_local[usize(gcid)];
+                    if (lid == kNoCard && usize(page_card_count) < page_cards.len && page_card_count < 0xFFFF_FFFE) {
+                        lid = page_card_count;
+                        page_cards[usize(lid)] = gcid;
+                        global_to_local[usize(gcid)] = lid;
+                        page_card_count += 1;
+                    }
+                    if (lid < page_card_count) {
+                        local_sym = lid;
+                    }
+                }
+                sp_idx += 1;
+            }
+        }
+        emit_annotated_tok_span(dst, cur, kind, src[pos..end_pos], local_sym);
+        pos = end_pos;
+    }
+}

@@ -567,11 +567,12 @@ and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
 
 Any obligation discharged solely by Tier-1 abstract interpretation without an
 elementary witness is recorded transparently as a named `DomainStep`. Passing
-`--strict-kernel` causes the prover to synthesize elementary Farkas witnesses
-and instructs the kernel to reject any remaining `DomainStep`. Passing
-`--emit-certificate[=PATH]` writes a SHA-256-authenticated binary `.rhcert` v2
-file (`"RCRT"` v2 + 32-byte SHA-256 trailer) that can be audited offline by the
-standalone `rhenium-verify-cert [--strict] FILE.rhcert` binary.
+`--minimal-tcb` (legacy alias `--strict-kernel`) causes the prover to synthesize
+elementary Farkas/RUP/interval witnesses and instructs the kernel to reject any
+remaining `DomainStep`. Passing `--emit-certificate[=PATH]` writes a
+SHA-256-authenticated binary `.rhcert` v5 file (`"RCRT"` v5 + 32-byte SHA-256
+`ir_hash` + 32-byte SHA-256 trailer) that can be audited offline by the
+standalone `rhenium-verify-cert [--minimal-tcb] FILE.rhcert` binary.
 
 **TCB boundary note:** `:rhenium_proof_kernel` independently verifies IR hash
 integrity, reachable obligation coverage, and the mathematical validity of

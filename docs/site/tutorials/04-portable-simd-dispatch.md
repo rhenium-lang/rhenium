@@ -183,5 +183,5 @@ requires a.len == 32
 
 ## Real-World Examples
 
-- **[`zlib.checksum` API Reference](../api/zlib_checksum.html)** — Hardware 4-way 128-bit `clmul_u64x2` CRC-32 (`pclmul` on x86-64, `pmull` on AArch64) and AVX2 `u8x32` Adler-32 (`vsad` + `vdot_u8_i8` + `vdot_i16`).
-- **[`png.filters` API Reference](../api/png_filters.html)** — Single-pass `u8x32` AVX2 adaptive PNG filter scoring.
+- **[`crypto.chacha20_poly1305` API Reference](../api/chacha20_poly1305.html)** — Constant-time RFC 8439 ChaCha20-Poly1305 AEAD with `target_feature("avx512f")`/`target_feature("avx2")` and `cpu_has` dispatch.
+- **[Portable SIMD Builtins Reference](../reference/builtins-simd.html)** — Complete reference of verified SIMD load/store, arithmetic, shuffle, mask, and reduction intrinsics.

@@ -76,33 +76,6 @@ modifies dst, cur
     }
 }
 
-/// Append a C string literal (including surrounding quotes) escaping `\` and `"`.
-pub void buf_put_c_string(noalias u8[] dst, out BufCursor cur, noalias const u8[] src)
-requires cur.cap == dst.len
-ensures cur.cap == dst.len
-modifies dst, cur
-{
-    corebuf.put_u8(dst, cur, 34);
-    for (usize i = 0; i < src.len; i++)
-    invariant i <= src.len
-    invariant cur.cap == dst.len
-    decreases src.len - i {
-        const u8 ch = src[i];
-        if (ch == 92) {
-            corebuf.put_slice(dst, cur, b"\\\\");
-        } else if (ch == 34) {
-            corebuf.put_slice(dst, cur, b"\\\"");
-        } else if (ch == 10) {
-            corebuf.put_slice(dst, cur, b"\\n");
-        } else if (ch == 13) {
-            corebuf.put_slice(dst, cur, b"\\r");
-        } else {
-            corebuf.put_u8(dst, cur, ch);
-        }
-    }
-    corebuf.put_u8(dst, cur, 34);
-}
-
 /// Append a JSON-string-escaped sequence (without outer quotes) into `dst`.
 pub void buf_put_json_escaped(noalias u8[] dst, out BufCursor cur, noalias const u8[] src)
 requires cur.cap == dst.len
@@ -111,15 +84,7 @@ modifies dst, cur
 {
     usize delta = 0;
     usize err_off = 0;
-    const u32 rc = jstr.put_escaped_string_contents(
-        src,
-        true,
-        268_435_456,
-        dst,
-        cur,
-        delta,
-        err_off
-    );
+    const u32 rc = jstr.put_escaped_string_contents(src, true, 268_435_456, dst, cur, delta, err_off);
     if (rc != 0) {
         cur.overflow = true;
     }
@@ -288,16 +253,6 @@ modifies dst, cur
 {
     if (sp.start <= sp.end && sp.end <= src.len) {
         buf_put_json_escaped(dst, cur, src[sp.start..sp.end]);
-    }
-}
-
-pub void buf_put_raw_c_string(noalias u8[] dst, out BufCursor cur, noalias const u8[] src, RawSpan sp)
-requires cur.cap == dst.len
-ensures cur.cap == dst.len
-modifies dst, cur
-{
-    if (sp.start <= sp.end && sp.end <= src.len) {
-        buf_put_c_string(dst, cur, src[sp.start..sp.end]);
     }
 }
 

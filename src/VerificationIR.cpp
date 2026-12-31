@@ -4226,7 +4226,7 @@ namespace Rhenium
 								arguments.data(),
 								1
 							);
-						if (fn_name == "raw_ptr")
+						if (fn_name == "raw_ptr" && info && info->type.kind == Type::Kind::Pointer)
 							return EmitValue(
 								VerificationOperation::RawPointer,
 								TypeFor(expression),

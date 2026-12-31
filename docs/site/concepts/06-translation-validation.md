@@ -53,7 +53,7 @@ rheniumc -O2 --verify-translation --translation-validator=alive-tv --require-for
 
 ## Defense in Depth: Grammar Fuzzing + Cross-Arch Parity
 
-Translation validation pairs with Rhenium's multi-feature differential fuzzer (`tools/rhenium_fuzz.py`), which generates random proved programs across structs, unions, slices, `wrapping`, SIMD, `secret`, `consume`, and `defer`, and asserts:
+Translation validation pairs with Rhenium's multi-feature differential fuzzer (`tests/fuzz/rhenium_fuzz.py`), which generates random proved programs across structs, unions, slices, `wrapping`, SIMD, `secret`, `consume`, and `defer`, and asserts:
 
 1. **Zero sanitizer traps**: compiles and runs under `-O0` with ASan + runtime UB trap assertions.
 2. **Optimization parity**: `-O0` output equals `-O2 --verify-translation` output bit-for-bit.

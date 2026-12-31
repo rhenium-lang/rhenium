@@ -988,7 +988,7 @@ The write functions return the host byte count; `print` and `eprint` append one
 newline. They lower directly to the system `write` ABI without an allocator or
 dynamic formatting model. Formatting arguments and placeholders are outside
 the current standard-library surface. See
-[Hosted standard I/O](standard_library.md).
+[Standard library and hosted I/O](standard-library.md).
 
 Foreign callers that violate exported `noalias` or `out`-disjointness promises
 are outside safe-language semantics; Rhenium-to-Rhenium calls are checked.

@@ -7846,7 +7846,7 @@ namespace Rhenium
                         );
 						return result;
 					}
-					if (name == "raw_ptr")
+					if (name == "raw_ptr" && type.kind == Type::Kind::Pointer)
 					{
 						result.value = SequencePointer(source);
 						return result;

@@ -306,7 +306,13 @@ int main(int argc, char** argv)
 	for (int i = 1; i < argc; ++i)
 	{
 		const std::string arg = argv[i];
-		if (arg.rfind("--suite=", 0) == 0)
+		if (arg == "-h" || arg == "--help")
+		{
+			std::cout << "Usage: smt_parity_driver [--suite=qf_bv|qf_lia|qf_nia|qf_aufbv|qf_auflia] "
+			             "[--count=N] [--seed=HEX_OR_DEC] [--rlimit=N] [--dump-smt2-dir=DIR]\n";
+			return 0;
+		}
+		else if (arg.rfind("--suite=", 0) == 0)
 			suite = arg.substr(8);
 		else if (arg.rfind("--count=", 0) == 0)
 			count = static_cast<std::uint32_t>(std::stoul(arg.substr(8)));

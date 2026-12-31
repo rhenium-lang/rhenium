@@ -2,11 +2,11 @@
 
 ## Goals & Non-Negotiable Invariants
 
-Rhenium ships a **zero-external-solver-dependency**, in-process SMT solver written in **pure verified Rhenium** (`smt/*.rhn`), powering both Tier-2 source verification (`VerificationProver`) and native 1..128-bit `QF_BV` + `QF_AUFBV` LLVM `-O2` optimization validation (`TranslationValidator`). The legacy C++ simplex backend has been retired; production `rheniumc` links `librhenium_smt.a` directly and requires zero external SMT binaries on `PATH`.
+Rhenium ships a **zero-external-solver-dependency**, in-process SMT solver written in **pure verified Rhenium** (`src/smt/*.rhn`), powering both Tier-2 source verification (`VerificationProver`) and native 1..128-bit `QF_BV` + `QF_AUFBV` LLVM `-O2` optimization validation (`TranslationValidator`). The legacy C++ simplex backend has been retired; production `rheniumc` links `librhenium_smt.a` directly and requires zero external SMT binaries on `PATH`.
 
 Five invariants govern the solver architecture:
 
-1. **Non-circular Stage-0 verification**: All 12 modules under `smt/*.rhn` verify and compile under `rheniumc_stage0` with `--smt-solver=none --no-abort-alloc -O2` (Tier-1 SSA abstract interpretation only; Stage 0 links only `SmtBackendNone.cpp`, zero solver code, and ignores `RHENIUM_SMT_SOLVER`).
+1. **Non-circular Stage-0 verification**: All 12 modules under `src/smt/*.rhn` verify and compile under `rheniumc_stage0` with `--smt-solver=none --no-abort-alloc -O2` (Tier-1 SSA abstract interpretation only; Stage 0 links only `SmtBackendNone.cpp`, zero solver code, and ignores `RHENIUM_SMT_SOLVER`).
 2. **Zero `unsafe` & deterministic resource bounds**: Solver modules contain zero `unsafe` blocks, zero raw pointers, zero foreign calls, and zero aborting allocations. Every loop operates over bounded caller-owned arenas with explicit `rlimit` fuel accounting (`decreases fuel`).
 3. **Query-bound proof-carrying `UNSAT` witnesses**: Every `UNSAT` verdict carries a serialized `RSPF` v1 refutation witness (RUP clause derivation or Farkas LP/B&B/Disjunction tree, with UF/Array lowering origins when applicable) independently checked against the original typed `SmtQuery` by `SmtProofChecker` inside the isolated `rhenium_proof_kernel` target.
 4. **Independent `SAT` model checking**: Every `SAT` verdict is decoded from `RSMR` v1 and independently evaluated against the original typed `SmtQuery` by `EvaluateSmtQueryModel` (enforcing declared bit-widths, exact canonical array equality, checked `i128` arithmetic, and scoped bounded quantifiers).
@@ -14,7 +14,7 @@ Five invariants govern the solver architecture:
 
 ---
 
-## Implemented Theories (`smt/`)
+## Implemented Theories (`src/smt/`)
 
 | Module(s) | Theory / Engine | Role in Rhenium |
 |---|---|---|
@@ -35,18 +35,18 @@ STAGE 0 (exec platform — solver-free C++17 seed):
 
 STAGE 1 (target platform — compiled & proved by rheniumc_stage0):
   :rheniumc_stage0 [-O2 --smt-solver=none --no-abort-alloc]
-    -> smt/*.rhn  (12 modules: .o, .rhi, .rhcert v4 + rhenium_smt.h)
+    -> src/smt/*.rhn  (12 modules: .o, .rhi, .rhcert v4 + rhenium_smt.h)
     -> ar rcsD -> librhenium_smt.a (:librhenium_smt via cc_import)
 
 STAGE 2 (final zero-dependency compiler & fixed-point check):
   :librhenium_smt + :rhenium_smt_backend
     -> :rhenium_frontend -> :rheniumc, :rhenium_lsp, :rhenium_translation_validator
-  :smt_fixed_point_test recompiles smt/*.rhn with :rheniumc [--smt-solver=none --no-abort-alloc -O2]
+  :smt_fixed_point_test recompiles src/smt/*.rhn with :rheniumc [--smt-solver=none --no-abort-alloc -O2]
     -> asserts 26/26 byte-identical .o, .rhi, rhenium_smt.h, and librhenium_smt.a
 
 STAGE 4 (full strict-kernel self-verification & LLVM -O2 translation validation):
   :rheniumc [-O2 --smt-solver=rhenium --no-abort-alloc --strict-kernel --verify-translation]
-    -> recompiles all 12 smt/*.rhn modules with strict module-bound ProofKernel checking + native TV
+    -> recompiles all 12 src/smt/*.rhn modules with strict module-bound ProofKernel checking + native TV
     -> :smt_stage4_self_verify_test asserts 26/26 byte-identical Stage-1 == Stage-4 artifacts
     -> :smt_stage4_cert_default_test & :smt_stage4_cert_strict_test verify 12/12 Stage-4 .rhcert v4 files
 ```
@@ -75,7 +75,7 @@ Additional verification gates passing cleanly on the final tree:
   - Stage 2 (`--smt-solver=none`): **12/12** default, **0/12** `--strict` (`10,165` obligations: `4,554` elementary, `5,611` `DomainStep` rejected under `--strict`).
   - Stage 4 (`--smt-solver=rhenium --strict-kernel --verify-translation`): **12/12** default, **12/12** `--strict` (`10,165/10,165` elementary: `4,554` interval + `5,611` Farkas, `0` `DomainStep`).
 - **Bit-exact `.rhcert` determinism:** Verified 3/3 bit-identical across fresh invocations of `@mode/opt` `rheniumc` on `smt.sat_cdcl` (`796,243` bytes, `.rhcert`/`.o`/`.rhi` SHA-256 identical) and across thread counts (`-j1 == -j4` in `ProofKernel_test`).
-- **Real-world corpus (`-O2 --no-abort-alloc --verify-translation`, `PATH=/usr/bin:/bin`):** `rhenium-doc` (all 6 modules + C11 binary), `chacha20_poly1305.rhn`, and all 5 PNG/Zlib modules (`zlib.checksum`, `zlib.inflate`, `zlib.deflate`, `png.filters`, `png.codec`) build and verify cleanly.
+- **Real-world corpus (`-O2 --no-abort-alloc --verify-translation`, `PATH=/usr/bin:/bin`):** `rhenium-doc` (all 7 modules), `std.*` (8 modules), `libs/json/*` (3 modules), and `examples/chacha20_poly1305.rhn` build and verify cleanly.
 - **ASan / LSan / UBSan (`@mode/opt-asan`):** **118/118** tests passing across `smt_bootstrap_test`, `smt_solver_test`, `proof_kernel_test`, `proof_cache_test`, `translation_validator_test`, `frontend_test`, and `verification_prover_test` with zero findings.
 - **AArch64 cross-compile + QEMU (`@mode/opt-aarch64`):** `smt_bootstrap_test` **14/14** passing and `translation_validator_test` **11/11** passing under `qemu-aarch64-static` with zero skips (using native AArch64 LLVM headers).
 
@@ -83,7 +83,7 @@ Additional verification gates passing cleanly on the final tree:
 
 ## Pure C ABI & Wire Protocol (`RSMT` v1 / `RSMR` v1)
 
-Entry point exported from `smt/entry.rhn`:
+Entry point exported from `src/smt/entry.rhn`:
 
 ```rhenium
 export c u32 rhn_smt_solve(
@@ -112,7 +112,7 @@ An explicit accounting of what is independently verified outside the solver and 
   - **Standalone certificate checking (`rhenium-verify-cert`)**: Replays serialized `.rhcert` v4 witness arithmetic, unique coverage, `ir_hash` binding, and strict rejection of `DomainStep`/`ConstantEval`/0-obligation certificates without access to the `VerificationIR`. Full IR-to-witness provenance requires module-bound verification (`--strict-kernel`); standalone `rhenium-verify-cert` attests witness integrity and replay rather than re-deriving IR semantics.
 - **Remaining TCB boundaries:**
   - Frontend parsing, type/alias/`secret` checking, `VerificationIR` lowering, `ProofKernel` / `SmtProofChecker` themselves, and LLVM machine code generation (after `-O2` translation validation) remain inside the TCB.
-  - Stage 4 compiles all 12 `smt/*.rhn` modules with `--smt-solver=rhenium --no-abort-alloc --strict-kernel --verify-translation` (passing module-bound strict verification and 12/12 standalone `--strict` replay across all `10,165` obligations, with zero `DomainStep`). Loop-bearing LLVM functions in `--verify-translation` fall back to bounded differential + structural/ABI checking unless `--require-formal-tv` is passed.
+  - Stage 4 compiles all 12 `src/smt/*.rhn` modules with `--smt-solver=rhenium --no-abort-alloc --strict-kernel --verify-translation` (passing module-bound strict verification and 12/12 standalone `--strict` replay across all `10,165` obligations, with zero `DomainStep`). Loop-bearing LLVM functions in `--verify-translation` fall back to bounded differential + structural/ABI checking unless `--require-formal-tv` is passed.
   - Independent static re-audit closure confirmed **0 open P0** and **0 open P1** defects across the SMT backend, `SmtProofChecker`, `SmtWire`, `ProofKernel`, `VerificationProver`, and `TranslationValidator`.
 
 ---
@@ -123,7 +123,7 @@ Rhenium preserves a **pure from-scratch C++ bootstrap** (zero prebuilt binary bl
 
 1. **Permanent Minimal Stage-0 Seed (C++17, zero external solver dependencies):** Frontend (Lexer, Parser, TypeChecker, VerificationIR lowering), Tier-1 Prover, compact `ProofKernel`, and LLVM codegen glue (`SmtBackendNone.cpp`, 20 LOC).
 2. **Verified Rhenium Subsystems (single canonical implementation, compiled by Stage 0):**
-   - Self-hosted Tier-2 SMT solver (`smt/*.rhn`) — single canonical in-process backend.
-   - Documentation generator (`tools/rhenium-doc/`) — verified Rhenium core over a thin POSIX C11 I/O shell.
+   - Self-hosted Tier-2 SMT solver (`src/smt/*.rhn`) — single canonical in-process backend.
+   - Documentation generator (`tools/rhenium-doc/`) — verified Rhenium core over `std.*` and the opt-in C11 OS shim.
    - Planned future Rhenium migrations outside Stage 0: `rhenium-fmt`, `rhenium-c-import`, and symbolic encoding helpers for `TranslationValidator`.
 3. **Single-Owner Rule:** Avoid parallel C++ and Rhenium implementations of the Parser, TypeChecker, or Tier-1 Prover unless Stage 0 is explicitly frozen as a static seed compiler.

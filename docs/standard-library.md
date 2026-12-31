@@ -209,12 +209,12 @@ qualified constructor (`OpenResult.ok(f)`) rather than shorthand `.ok(f)`.
 
 ## Building and linking
 
-In Buck (`BUILD`):
+With GNU Make (`Makefile`):
 
-- Core-only programs depend on `:std_core_*` (or `:librhenium_std_core`) with no
-  OS runtime dependency.
-- Hosted programs additionally depend on `:std_io`, `:std_os` (or
-  `:librhenium_std_hosted`), and `:rhenium_os_runtime`.
+- Core-only programs link `build/lib/librhenium_std_core.a` (interfaces in
+  `build/std/ifaces/`) with no OS runtime dependency.
+- Hosted programs additionally link `build/lib/librhenium_std_hosted.a` and
+  `build/lib/librhenium_os_runtime.a` (`runtime/rhenium_os.c`).
 
 Example CLI program using `std.io` and `std.os`:
 

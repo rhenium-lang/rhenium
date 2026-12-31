@@ -275,14 +275,38 @@ namespace Rhenium
 			}
 		}
 
+		struct BuiltinIntrinsicDescriptor
+		{
+			std::string_view name;
+			bool             is_pure;
+			bool             is_unsafe;
+		};
+
+		// Driven directly by spec/builtins.def via BuiltinsCatalog.inc.
+		constexpr BuiltinIntrinsicDescriptor kBuiltinIntrinsics[] = {
+#define RHN_INTRINSIC(id, iname, category, sig, is_pure, is_unsafe, summary) \
+			{iname, is_pure, is_unsafe},
+#include "BuiltinsCatalog.inc"
+		};
+
+		const BuiltinIntrinsicDescriptor* FindBuiltinIntrinsicDescriptor(std::string_view name)
+		{
+			for (const BuiltinIntrinsicDescriptor& descriptor: kBuiltinIntrinsics)
+				if (descriptor.name == name)
+					return &descriptor;
+			return nullptr;
+		}
+
 		bool IsBuiltinPureIntrinsicName(std::string_view name)
 		{
-			// Driven directly by spec/builtins.def via BuiltinsCatalog.inc.
-#define RHN_INTRINSIC(id, iname, category, sig, is_pure, is_unsafe, summary) \
-			if ((is_pure) && name == (iname))                                 \
-				return true;
-#include "generated/BuiltinsCatalog.inc"
-			return false;
+			const BuiltinIntrinsicDescriptor* descriptor = FindBuiltinIntrinsicDescriptor(name);
+			return descriptor != nullptr && descriptor->is_pure;
+		}
+
+		bool IsBuiltinUnsafeIntrinsicName(std::string_view name)
+		{
+			const BuiltinIntrinsicDescriptor* descriptor = FindBuiltinIntrinsicDescriptor(name);
+			return descriptor != nullptr && descriptor->is_unsafe;
 		}
 
 		bool IsBuiltinTypeName(const std::string& name)
@@ -3964,16 +3988,14 @@ namespace Rhenium
 					|| (IsCTypeAliasName(raw) && raw != "c_void")
 					|| Type::ParseBuiltinVectorTypeName(raw).has_value() || raw == "float8"
 					|| raw == "bool" || m_model.enums.count(scoped) != 0
-					|| m_model.enums.count(raw) != 0 || m_model.type_aliases.count(scoped) != 0
-					|| m_model.type_aliases.count(raw) != 0;
+					|| m_model.type_aliases.count(scoped) != 0;
 				if (!is_type_conversion)
 				{
-					// Resolve user-defined / imported functions BEFORE builtin intrinsic purity so
-					// a user function shadowing a pure builtin (e.g. `ctz32`) cannot inherit the
-					// builtin's purity.
+					// Resolve user-defined / imported functions in the active module scope BEFORE
+					// builtin intrinsic purity so a user function shadowing a pure builtin (e.g.
+					// `ctz32`) cannot inherit the builtin's purity, while consumer declarations
+					// never shadow builtins inside an imported module's spec/contract body.
 					auto function = m_model.functions.find(scoped);
-					if (function == m_model.functions.end() && scoped != raw)
-						function = m_model.functions.find(raw);
 					if (function != m_model.functions.end())
 					{
 						if (!ComputeContractPurity(function->second))
@@ -8860,10 +8882,39 @@ namespace Rhenium
 			result.type = Type::Error();
 			return result;
 		}
-		if (!qualified_import_call
+		// When checking inside an imported module's spec/contract (`!m_current_import_alias.empty()`),
+		// any function/type defined in that imported module was already rewritten to `alias.name`
+		// above; an unqualified `name` must NOT be shadowed by consumer-side declarations.
+		const bool in_scope_user_function =
+			(!m_current_import_alias.empty() && name.find('.') == std::string::npos)
+				? false
+				: (m_model.functions.count(name) != 0);
+		const bool in_scope_user_type =
+			(!m_current_import_alias.empty() && name.find('.') == std::string::npos)
+				? false
+				: (m_model.type_aliases.count(name) != 0 || m_model.enums.count(name) != 0);
+		const bool allow_builtin_intrinsic =
+			!qualified_import_call && !in_scope_user_function && !in_scope_user_type;
+
+		if (allow_builtin_intrinsic && IsBuiltinUnsafeIntrinsicName(name))
+		{
+			if (m_contract_depth != 0 || m_in_lemma
+			    || (m_current_function && m_current_function->is_spec))
+				AddError(
+					expression.span,
+					"`" + name + "` cannot be used inside specifications, contracts, or lemmas"
+				);
+			else if (m_unsafe_depth == 0)
+				AddError(
+					expression.span,
+					"`" + name + "` requires an `unsafe { ... }` block",
+					"wrap calls to unsafe intrinsic `" + name
+						+ "` in an explicit `unsafe { ... }` block"
+				);
+		}
+		if (allow_builtin_intrinsic
 		    && (name == "finite" || name == "trunc" || name == "floor" || name == "ceil"
-		        || name == "round")
-		    && m_model.functions.count(name) == 0)
+		        || name == "round"))
 		{
 			if (expression.arguments.size() != 1)
 			{
@@ -8902,20 +8953,8 @@ namespace Rhenium
 			result.type = name == "finite" ? Type::Bool() : arg.type.WithoutRefinement();
 			return result;
 		}
-		if (!qualified_import_call && name == "raw_ptr" && m_model.functions.count(name) == 0)
+		if (allow_builtin_intrinsic && name == "raw_ptr")
 		{
-			if (m_contract_depth != 0 || m_in_lemma
-			    || (m_current_function && m_current_function->is_spec))
-				AddError(
-					expression.span,
-					"`raw_ptr` cannot be used inside specifications, contracts, or lemmas"
-				);
-			else if (m_unsafe_depth == 0)
-				AddError(
-					expression.span,
-					"`raw_ptr` requires an `unsafe { ... }` block",
-					"wrap raw pointer extraction in an explicit `unsafe { ... }` block"
-				);
 			if (expression.arguments.size() != 1)
 			{
 				AddError(expression.span, "`raw_ptr` requires exactly one slice or array argument");
@@ -8944,12 +8983,11 @@ namespace Rhenium
 			result.type = Type::Pointer(arg.type.element->WithoutRefinement(), is_const);
 			return result;
 		}
-		if (!qualified_import_call
+		if (allow_builtin_intrinsic
 		    && (name == "ctz32" || name == "ctz64" || name == "clz32" || name == "clz64"
 		        || name == "popcnt32" || name == "popcnt64" || name == "bswap16"
 		        || name == "bswap32" || name == "bswap64" || name == "bitreverse32"
-		        || name == "bitreverse64")
-		    && m_model.functions.count(name) == 0)
+		        || name == "bitreverse64"))
 		{
 			const bool is16 = (name == "bswap16");
 			const bool is64 = (name == "ctz64" || name == "clz64" || name == "popcnt64"
@@ -8985,10 +9023,9 @@ namespace Rhenium
 			result.type = ret_type.WithSecret(arg.type.is_secret);
 			return result;
 		}
-		if (!qualified_import_call
+		if (allow_builtin_intrinsic
 		    && (name == "load_le16" || name == "load_le32" || name == "load_le64"
-		        || name == "load_be16" || name == "load_be32" || name == "load_be64")
-		    && m_model.functions.count(name) == 0)
+		        || name == "load_be16" || name == "load_be32" || name == "load_be64"))
 		{
 			const std::uint32_t bits =
 				(name == "load_le64" || name == "load_be64") ? 64
@@ -9051,10 +9088,9 @@ namespace Rhenium
 			result.type = ret_type.WithSecret(is_sec);
 			return result;
 		}
-		if (!qualified_import_call
+		if (allow_builtin_intrinsic
 		    && (name == "store_le16" || name == "store_le32" || name == "store_le64"
-		        || name == "store_be16" || name == "store_be32" || name == "store_be64")
-		    && m_model.functions.count(name) == 0)
+		        || name == "store_be16" || name == "store_be32" || name == "store_be64"))
 		{
 			if (m_contract_depth != 0 || m_in_lemma
 			    || (m_current_function && m_current_function->is_spec))
@@ -9165,7 +9201,7 @@ namespace Rhenium
 		// =====================================================================
 		// Pass 9b: First-class portable assembly builtins
 		// =====================================================================
-		if (!qualified_import_call && m_model.functions.count(name) == 0)
+		if (allow_builtin_intrinsic)
 		{
 			auto is_vector_lane_expr = [&](const Expr& e) -> bool
 			{
@@ -9623,8 +9659,7 @@ namespace Rhenium
 				return result;
 			}
 		}
-		if (!qualified_import_call && name == "simd_mismatch_u8x16"
-		    && m_model.functions.count(name) == 0)
+		if (allow_builtin_intrinsic && name == "simd_mismatch_u8x16")
 		{
 			const Type idx_type = Type::Integer(64, false, "usize");
 			if (expression.arguments.size() != 4)
@@ -9717,7 +9752,7 @@ namespace Rhenium
 			result.type = Type::Integer(32, false, "u32").WithSecret(is_sec);
 			return result;
 		}
-		if (!qualified_import_call && name == "cfg" && m_model.functions.count(name) == 0)
+		if (allow_builtin_intrinsic && name == "cfg")
 		{
 			if (expression.arguments.size() != 1
 			    || expression.arguments[0]->kind != Expr::Kind::String)
@@ -9758,7 +9793,7 @@ namespace Rhenium
 		// =====================================================================
 		// Pass 9a: First-class verified portable SIMD builtins
 		// =====================================================================
-		if (!qualified_import_call && m_model.functions.count(name) == 0)
+		if (allow_builtin_intrinsic)
 		{
 			auto check_seq_reads = [&](const Expr& seq_expr, const ExpressionInfo& seq_info)
 			{
@@ -10711,8 +10746,8 @@ namespace Rhenium
 			}
 		}
 
-		if (!qualified_import_call && Type::ParseBuiltinVectorTypeName(name).has_value()
-		    && m_model.functions.count(name) == 0)
+		if (!qualified_import_call && !in_scope_user_function
+		    && Type::ParseBuiltinVectorTypeName(name).has_value())
 		{
 			const Type target = *Type::ParseBuiltinVectorTypeName(name);
 			if (expression.arguments.size() != 1)

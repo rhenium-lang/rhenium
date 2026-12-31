@@ -23,7 +23,7 @@ namespace Rhenium
 		bool             appends_newline;
 	};
 
-	// clang-format off: generated from spec/builtins.def.
+	// clang-format off: generated from spec/builtins.def by tools/gen_builtins.cpp.
 	inline constexpr HostedIODescriptor kHostedIOFunctions[] = {
 #define RHN_HOSTED_IO(id, name, signature, summary, writes_stderr, appends_newline) \
 		{                                                                            \
@@ -34,7 +34,7 @@ namespace Rhenium
 			writes_stderr,                                                           \
 			appends_newline,                                                         \
 		},
-#include "generated/BuiltinsCatalog.inc"
+#include "BuiltinsCatalog.inc"
 	};
 	// clang-format on
 
@@ -77,7 +77,7 @@ namespace Rhenium
 #define RHN_RESERVED(id, rname) \
 		if (name == rname)      \
 			return true;
-#include "generated/BuiltinsCatalog.inc"
+#include "BuiltinsCatalog.inc"
 		return false;
 	}
 

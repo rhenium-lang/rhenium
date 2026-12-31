@@ -12,7 +12,7 @@ Rhenium ships four core executables and editor tooling from a single unified fro
 | `rheniumc` | Compiler, multi-tier verifier, `.rhi` interface emitter, `.rhcert` kernel, and C/C++ header generator |
 | `rhenium-fmt` | Canonical formatter preserving `///` and `//!` documentation comments |
 | `rhenium-lsp` | Language Server Protocol daemon (diagnostics, hover with contracts & docs, go-to-definition, completions) |
-| `rhenium-doc` | Verified-Rhenium static HTML, Agent Markdown, and `BuiltinsCatalog.inc` generator |
+| `rhenium-doc` | Verified-Rhenium static HTML, Agent Markdown, and `llms.txt` documentation generator |
 | `rhenium-c-import` | C header importer that generates typed Rhenium `extern "C"` bindings |
 | `tools/vscode-rhenium` | VS Code extension source (TextMate grammar + `rhenium-lsp` client) |
 
@@ -63,7 +63,7 @@ RHENIUMC=/usr/bin/rheniumc \
 
 Rhenium discharges 90–95%+ of proof obligations in microseconds using its Tier-1 SSA abstract interpreter, and resolves remaining bitvector, arithmetic, array, UF, and bounded-quantifier obligations in-process using its **self-hosted SMT solver written in pure verified Rhenium** (`--smt-solver=rhenium`, the default under `--smt-solver=auto` when `RHENIUM_SMT_SOLVER` is unset; `--smt-solver=builtin` is accepted as an alias). **Zero external SMT binaries are required on `PATH`.**
 
-The self-hosted solver (`smt/*.rhn`) is compiled and proved by the solver-free Stage-0 seed (`rheniumc_stage0 --smt-solver=none --no-abort-alloc`), linked into `rheniumc`, and self-verified in Stage 4 with `--smt-solver=rhenium --strict-kernel --verify-translation` (12/12 strict `.rhcert` v4 certificates verified and 26/26 Stage-1 == Stage-2 == Stage-4 artifacts bit-exact).
+The self-hosted solver (`src/smt/*.rhn`) is compiled and proved by the solver-free Stage-0 seed (`rheniumc_stage0 --smt-solver=none --no-abort-alloc`), linked into `rheniumc`, and self-verified in Stage 4 with `--smt-solver=rhenium --strict-kernel --verify-translation` (12/12 strict `.rhcert` v4 certificates verified and 26/26 Stage-1 == Stage-2 == Stage-4 artifacts bit-exact).
 
 For offline cross-checking against external SMT-LIB2 solvers (`z3`, `cvc5`, or `bitwuzla`), you can explicitly opt in via `--smt-solver` or `RHENIUM_SMT_SOLVER`:
 

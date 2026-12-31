@@ -56,7 +56,7 @@ rhenium-c-import /usr/include/zlib.h -o zlib_ffi.rhn
 
 ## Mechanical C-to-Rhenium Translation Checklist
 
-Porting `zlib` (inflate + deflate + CRC-32 + Adler-32) and `libpng` (all 5 color types, 1/2/4/8/12/16-bit, PLTE/tRNS/sBIT, Adam7 interlacing) from C into 5 verified Rhenium modules (`examples/png/`) established a repeatable pattern for mechanical C ports:
+Porting real C libraries (`zlib`, `libpng`, JSON parsers, and cryptographic primitives) into verified Rhenium modules established a repeatable pattern for mechanical C ports:
 
 1. **Replace raw `(ptr, len)` pointers with `const T[]` / `T[]` slices** and mark output buffers `noalias` so LLVM matches or exceeds C `restrict` auto-vectorization.
 2. **Use `out Struct` for stateful C context pointers** (like `z_stream*` or `PngInfo*`) and pass large read-only lookup structs by `const` parameter (automatically passed by immutable reference in the ABI, avoiding stack copies).

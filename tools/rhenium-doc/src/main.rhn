@@ -1,8 +1,8 @@
 //! Pure Rhenium CLI driver for `rhenium-doc`, powered by `std.core.*`, `std.io`, and `std.os`.
 //!
-//! Replaces the legacy C11 driver (`main.c`) completely: handles argument parsing, manifest
-//! validation, theme/KaTeX asset copying, streaming `searchindex.json`/`llms.txt`/`llms-full.txt`/
-//! `doctests.jsonl` generation, HTML page-shell assembly, and `--emit-builtins-inc`.
+//! Read-only documentation generator handling argument parsing, manifest validation,
+//! theme/KaTeX asset copying, streaming `searchindex.json`/`llms.txt`/`llms-full.txt`/
+//! `doctests.jsonl` generation, and HTML page-shell assembly.
 module rdoc.main;
 import rdoc.buf;
 import rdoc.site;
@@ -63,22 +63,235 @@ bool ensure_parent_dir(const u8[] file_path) {
     }
 }
 
-usize trimmed_dir_len(const u8[] p)
-ensures result <= p.len
+usize scan_path_comp(const u8[] raw, usize pos)
+requires pos < raw.len
+ensures result > pos
+ensures result <= raw.len
 {
-    usize n = p.len;
-    while (n > 1 && (p[n - 1] == b'/' || p[n - 1] == b'\\'))
-    invariant n <= p.len
-    decreases n {
-        n -= 1;
+    usize i = pos + 1;
+    while (i < raw.len && raw[i] != b'/' && raw[i] != b'\\')
+    invariant i > pos
+    invariant i <= raw.len
+    decreases raw.len - i {
+        i += 1;
     }
-    return n;
+    return i;
+}
+
+usize find_last_slash(const u8[] dst, usize root_len, usize end_pos)
+requires root_len <= end_pos
+requires end_pos <= dst.len
+ensures result >= root_len
+ensures result <= end_pos
+{
+    usize prev = end_pos;
+    while (prev > root_len && dst[prev - 1] != b'/')
+    invariant prev >= root_len
+    invariant prev <= end_pos
+    decreases prev - root_len {
+        prev -= 1;
+    }
+    return prev;
+}
+
+bool normalize_path_lexical(noalias const u8[] raw, noalias u8[] dst, out usize out_len)
+ensures out_len <= dst.len
+modifies dst, out_len
+{
+    out_len = 0;
+    if (raw.len == 0 || dst.len == 0) {
+        return false;
+    }
+    const bool is_abs = raw[0] == b'/' || raw[0] == b'\\';
+    usize root_len = 0;
+    usize i = 0;
+    corebuf.Writer w = { .pos = 0, .cap = dst.len, .overflow = false };
+    if (is_abs) {
+        corebuf.put_u8(dst, w, b'/');
+        root_len = 1;
+        i = 1;
+    }
+    while (i < raw.len)
+    invariant i <= raw.len
+    invariant root_len <= 1
+    invariant w.cap == dst.len
+    invariant w.pos <= dst.len
+    decreases raw.len - i {
+        if (raw[i] == b'/' || raw[i] == b'\\') {
+            i += 1;
+            continue;
+        }
+        const usize start = i;
+        const usize end = scan_path_comp(raw, start);
+        i = end;
+        const usize comp_len = end - start;
+        if (comp_len == 1 && raw[start] == b'.') {
+            continue;
+        }
+        if (comp_len == 2 && raw[start] == b'.' && raw[start + 1] == b'.') {
+            if (w.pos > root_len) {
+                const usize prev = find_last_slash(dst, root_len, w.pos);
+                const usize seg_len = w.pos - prev;
+                const bool last_is_dotdot = seg_len == 2 && prev + 2 <= dst.len && dst[prev] == b'.' && dst[prev + 1] == b'.';
+                if (!last_is_dotdot) {
+                    if (prev > root_len) {
+                        w.pos = prev - 1;
+                    } else {
+                        w.pos = root_len;
+                    }
+                    continue;
+                }
+            } else if (is_abs) {
+                continue;
+            }
+        }
+        if (w.pos > root_len) {
+            corebuf.put_u8(dst, w, b'/');
+        }
+        corebuf.put_slice(dst, w, raw[start..end]);
+        if (w.overflow) {
+            return false;
+        }
+    }
+    if (w.pos == 0) {
+        corebuf.put_u8(dst, w, b'.');
+        if (w.overflow) {
+            return false;
+        }
+    }
+    if (w.pos > dst.len) {
+        return false;
+    }
+    out_len = w.pos;
+    return true;
+}
+
+bool paths_same_lexical(const u8[] a, const u8[] b) {
+    u8[2048] na;
+    usize la = 0;
+    u8[2048] nb;
+    usize lb = 0;
+    if (!normalize_path_lexical(a, na, la) || !normalize_path_lexical(b, nb, lb)) {
+        return span.slice_eq(a, b);
+    }
+    return span.slice_eq(na[0..la], nb[0..lb]);
+}
+
+bool path_in_or_eq_dir_lexical(const u8[] path, const u8[] dir) {
+    u8[2048] np;
+    usize lp = 0;
+    u8[2048] nd;
+    usize ld = 0;
+    if (!normalize_path_lexical(path, np, lp) || !normalize_path_lexical(dir, nd, ld)) {
+        return span.slice_eq(path, dir);
+    }
+    if (span.slice_eq(np[0..lp], nd[0..ld])) {
+        return true;
+    }
+    if (ld == 1 && nd[0] == b'/') {
+        return lp > 0 && np[0] == b'/';
+    }
+    if (ld == 1 && nd[0] == b'.') {
+        return lp > 0 && np[0] != b'/' && !(
+            lp >= 2 && np[0] == b'.' && np[1] == b'.' && (lp == 2 || np[2] == b'/')
+        );
+    }
+    return lp > ld && span.slice_eq(np[0..ld], nd[0..ld]) && np[ld] == b'/';
 }
 
 bool paths_same_dir(const u8[] a, const u8[] b) {
-    const usize na = trimmed_dir_len(a);
-    const usize nb = trimmed_dir_len(b);
-    return span.slice_eq(a[0..na], b[0..nb]);
+    return paths_same_lexical(a, b);
+}
+
+bool dirs_overlap_lexical(const u8[] a, const u8[] b) {
+    if (path_in_or_eq_dir_lexical(a, b)) {
+        return true;
+    }
+    return path_in_or_eq_dir_lexical(b, a);
+}
+
+bool check_site_dir_collisions(
+    const u8[] out_site,
+    const u8[] out_agent,
+    const u8[] docs_dir,
+    const u8[] theme_dir
+)
+{
+    if (dirs_overlap_lexical(out_site, docs_dir)) {
+        return false;
+    }
+    if (dirs_overlap_lexical(out_site, theme_dir)) {
+        return false;
+    }
+    if (dirs_overlap_lexical(out_agent, docs_dir)) {
+        return false;
+    }
+    if (dirs_overlap_lexical(out_agent, theme_dir)) {
+        return false;
+    }
+    return true;
+}
+
+bool check_doctests_path_ok(
+    const u8[] out_doctests,
+    const u8[] builtins_def,
+    const u8[] manifest_path,
+    const u8[] docs_dir,
+    const u8[] theme_dir,
+    const u8[] doc_ir_dir,
+    bool has_doc_ir,
+    const u8[] search_path,
+    const u8[] llms_path,
+    const u8[] llms_full_path
+)
+{
+    if (paths_same_lexical(out_doctests, builtins_def)) {
+        return false;
+    }
+    if (paths_same_lexical(out_doctests, manifest_path)) {
+        return false;
+    }
+    if (path_in_or_eq_dir_lexical(out_doctests, docs_dir)) {
+        return false;
+    }
+    if (path_in_or_eq_dir_lexical(out_doctests, theme_dir)) {
+        return false;
+    }
+    if (has_doc_ir && path_in_or_eq_dir_lexical(out_doctests, doc_ir_dir)) {
+        return false;
+    }
+    if (paths_same_lexical(out_doctests, search_path)) {
+        return false;
+    }
+    if (paths_same_lexical(out_doctests, llms_path)) {
+        return false;
+    }
+    if (paths_same_lexical(out_doctests, llms_full_path)) {
+        return false;
+    }
+    return true;
+}
+
+bool check_page_output_collision(
+    noalias const u8[] base_dir,
+    noalias const u8[] slug,
+    noalias const u8[] ext,
+    const u8[] out_doctests,
+    const u8[] builtins_def
+)
+{
+    u8[2048] out_p;
+    usize out_l = 0;
+    if (!join_path3(out_p, out_l, base_dir, slug, ext) || out_l > out_p.len) {
+        return false;
+    }
+    if (paths_same_lexical(out_doctests, out_p[0..out_l])) {
+        return true;
+    }
+    if (paths_same_lexical(builtins_def, out_p[0..out_l])) {
+        return true;
+    }
+    return false;
 }
 
 bool write_file_checked(const u8[] path, const u8[] data) {
@@ -101,7 +314,7 @@ bool copy_file_stream(const u8[] src_path, const u8[] dst_path, u8[] scratch) {
     if (scratch.len == 0) {
         return false;
     }
-    if (span.slice_eq(src_path, dst_path)) {
+    if (paths_same_lexical(src_path, dst_path)) {
         return true;
     }
     if (!ensure_parent_dir(dst_path)) {
@@ -1360,43 +1573,6 @@ modifies out_cap
     }
 }
 
-i32 run_emit_builtins_inc(const u8[] def_path, const u8[] out_path) {
-    if (def_path.len == 0 || out_path.len == 0) {
-        log_err(b"rhenium-doc: empty path argument\n");
-        return 2;
-    }
-    if (span.slice_eq(def_path, out_path)) {
-        log_err(b"rhenium-doc: input and output paths must differ\n");
-        return 1;
-    }
-    usize in_cap = 0;
-    if (!query_file_alloc_cap(def_path, in_cap)) {
-        return 1;
-    }
-    u8[in_cap] def_buf else {
-        log_err(b"rhenium-doc: out of memory allocating input buffer\n");
-        return 1;
-    };
-    usize def_len = 0;
-    if (!read_whole_file_bounded(def_path, def_buf, def_len)) {
-        return 1;
-    }
-    const usize out_cap = 524_288;
-    u8[out_cap] out_buf else {
-        log_err(b"rhenium-doc: out of memory allocating output buffer\n");
-        return 1;
-    };
-    const i64 written = site.rhn_doc_emit_builtins_inc(def_buf[0..def_len], out_buf);
-    if (written < 0 || usize(written) > out_buf.len) {
-        log_err(b"rhenium-doc: emit_builtins_inc failed\n");
-        return 1;
-    }
-    if (!write_file_checked(out_path, out_buf[0..usize(written)])) {
-        return 1;
-    }
-    return 0;
-}
-
 bool copy_cli_arg(usize idx, u8[] dst, out usize out_len)
 ensures out_len <= dst.len
 modifies dst, out_len
@@ -1416,7 +1592,7 @@ modifies dst, out_len
 
 void print_usage() {
     log_err(
-        b"Usage:\n  rhenium-doc --emit-builtins-inc <builtins.def> <out.inc>\n  rhenium-doc --build-site --docs-dir DIR --builtins DEF --theme DIR\n              --out-site DIR --out-agent DIR --out-doctests JSONL [--doc-ir-dir DIR]\n"
+        b"Usage:\n  rhenium-doc --build-site --docs-dir DIR --builtins DEF --theme DIR\n              --out-site DIR --out-agent DIR --out-doctests JSONL [--doc-ir-dir DIR]\n"
     );
 }
 
@@ -1481,12 +1657,21 @@ i32 run_build_site(
         return 1;
     }
     // Preflight all path/input collisions and required --doc-ir-dir BEFORE creating any outputs.
+    if (!check_site_dir_collisions(out_site, out_agent, docs_dir, theme_dir)) {
+        log_err(b"rhenium-doc: output directory overlaps --docs-dir or --theme\n");
+        return 1;
+    }
     if (
-        span.slice_eq(out_doctests, builtins_def) || span.slice_eq(out_doctests, path_buf[0..plen]) || span.slice_eq(
+        !check_doctests_path_ok(
             out_doctests,
-            search_path[0..search_plen]
-        ) || span.slice_eq(out_doctests, llms_path[0..llms_plen]) || span.slice_eq(
-            out_doctests,
+            builtins_def,
+            path_buf[0..plen],
+            docs_dir,
+            theme_dir,
+            doc_ir_dir,
+            has_doc_ir,
+            search_path[0..search_plen],
+            llms_path[0..llms_plen],
             llms_full_path[0..llms_full_plen]
         )
     ) {
@@ -1498,11 +1683,32 @@ i32 run_build_site(
     decreases npages - pi {
         const span.RawSpan sp_k = pages[pi].kind;
         const span.RawSpan sp_s = pages[pi].input_spec;
-        if (sp_k.start <= sp_k.end && sp_k.end <= man_len && sp_s.start <= sp_s.end && sp_s.end <= man_len) {
+        const span.RawSpan sp_sl = pages[pi].slug;
+        if (
+            sp_k.start <= sp_k.end && sp_k.end <= man_len && sp_s.start <= sp_s.end && sp_s.end <= man_len && sp_sl.start <= sp_sl.end && sp_sl.end <= man_len
+        ) {
             u8[32] k_mem;
             const usize k_len = span.slice_copy(k_mem, man_buf[sp_k.start..sp_k.end]);
             u8[512] s_mem;
             const usize s_len = span.slice_copy(s_mem, man_buf[sp_s.start..sp_s.end]);
+            u8[512] sl_mem;
+            const usize sl_len = span.slice_copy(sl_mem, man_buf[sp_sl.start..sp_sl.end]);
+            if (
+                check_page_output_collision(out_site, sl_mem[0..sl_len], b".html", out_doctests, builtins_def)
+            ) {
+                log_err(b"rhenium-doc: generated page path collides with --out-doctests or --builtins\n");
+                return 1;
+            }
+            if (check_page_output_collision(out_site, sl_mem[0..sl_len], b".md", out_doctests, builtins_def)) {
+                log_err(b"rhenium-doc: generated page path collides with --out-doctests or --builtins\n");
+                return 1;
+            }
+            if (
+                check_page_output_collision(out_agent, sl_mem[0..sl_len], b".md", out_doctests, builtins_def)
+            ) {
+                log_err(b"rhenium-doc: generated page path collides with --out-doctests or --builtins\n");
+                return 1;
+            }
             if (span.slice_eq(k_mem[0..k_len], b"api")) {
                 if (!has_doc_ir) {
                     log_err(b"rhenium-doc: --doc-ir-dir required for api pages\n");
@@ -1511,7 +1717,7 @@ i32 run_build_site(
                 u8[2048] check_p;
                 usize check_l = 0;
                 if (
-                    join_path2(check_p, check_l, doc_ir_dir, s_mem[0..s_len]) && span.slice_eq(
+                    join_path2(check_p, check_l, doc_ir_dir, s_mem[0..s_len]) && paths_same_lexical(
                         out_doctests,
                         check_p[0..check_l]
                     )
@@ -1523,7 +1729,7 @@ i32 run_build_site(
                 u8[2048] check_p;
                 usize check_l = 0;
                 if (
-                    join_path2(check_p, check_l, docs_dir, s_mem[0..s_len]) && span.slice_eq(
+                    join_path2(check_p, check_l, docs_dir, s_mem[0..s_len]) && paths_same_lexical(
                         out_doctests,
                         check_p[0..check_l]
                     )
@@ -2284,23 +2490,6 @@ i32 run_cli() {
     }
     u8[2048] arg_buf;
     usize arg_len = 0;
-    if (argc == 4) {
-        if (!copy_cli_arg(1, arg_buf, arg_len)) {
-            print_usage();
-            return 2;
-        }
-        if (span.slice_eq(arg_buf[0..arg_len], b"--emit-builtins-inc")) {
-            u8[2048] def_path;
-            usize def_len = 0;
-            u8[2048] out_path;
-            usize out_len = 0;
-            if (!copy_cli_arg(2, def_path, def_len) || !copy_cli_arg(3, out_path, out_len)) {
-                log_err(b"rhenium-doc: path argument too long\n");
-                return 2;
-            }
-            return run_emit_builtins_inc(def_path[0..def_len], out_path[0..out_len]);
-        }
-    }
     bool has_build_site = false;
     u8[2048] docs_dir;
     usize docs_dir_len = 0;

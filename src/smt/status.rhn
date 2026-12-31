@@ -1,15 +1,13 @@
 //! Protocol constants, status/verdict codes, and deterministic fuel accounting
-//! for the self-hosted verified Rhenium SMT solver (`smt/`).
+//! for the self-hosted verified Rhenium SMT solver (`src/smt/`).
 //! Verified in Stage 0 with `--smt-solver=none --no-abort-alloc`, zero `unsafe`.
 module smt.status;
-
 pub const u32 WIRE_QUERY_MAGIC = 0x544D_5352;
 pub const u32 WIRE_REPLY_MAGIC = 0x524D_5352;
 pub const u32 WIRE_PROOF_MAGIC = 0x4650_5352;
 pub const u16 WIRE_VERSION = 1;
 pub const u16 WIRE_HEADER_BYTES = 64;
 pub const u32 SOLVER_VERSION = 1;
-
 // Transport return codes from `rhn_smt_solve`.
 pub const u32 TRANSPORT_OK = 0;
 pub const u32 TRANSPORT_MALFORMED_QUERY = 1;
@@ -17,12 +15,10 @@ pub const u32 TRANSPORT_REPLY_TOO_SMALL = 2;
 pub const u32 TRANSPORT_UNSUPPORTED_VERSION = 3;
 pub const u32 TRANSPORT_INVALID_LIMITS = 4;
 pub const u32 TRANSPORT_INTERNAL_ERROR = 5;
-
 // Semantic verdicts in RSMR reply header.
 pub const u32 VERDICT_UNKNOWN = 0;
 pub const u32 VERDICT_SAT = 1;
 pub const u32 VERDICT_UNSAT = 2;
-
 // Reason codes in RSMR reply header.
 pub const u32 REASON_NONE = 0;
 pub const u32 REASON_RESOURCE_LIMIT = 1;
@@ -34,37 +30,30 @@ pub const u32 REASON_UNSUPPORTED_OP = 6;
 pub const u32 REASON_INCOMPLETE_INST = 7;
 pub const u32 REASON_MODEL_FAILED = 8;
 pub const u32 REASON_INTERNAL_INVARIANT = 9;
-
 // Sort kinds (RSMT v1).
 pub const u16 SORT_BOOL = 1;
 pub const u16 SORT_INT = 2;
 pub const u16 SORT_BITVEC = 3;
 pub const u16 SORT_ARRAY = 4;
 pub const u16 SORT_UNINTERPRETED = 5;
-
 // Proof payload kinds (RSPF v1) & query-binding trailer flags/tags.
 pub const u32 PROOF_NONE = 0;
 pub const u32 PROOF_RUP = 1;
 pub const u32 PROOF_FARKAS = 2;
-
 pub const u16 PROOF_FLAG_HAS_BINDING = 1;
 pub const u16 PROOF_FLAG_HAS_UF_WRAPPER = 2;
-
 pub const u32 BIND_BOOL_TSEITIN = 1;
 pub const u32 BIND_BV_AIG = 2;
 pub const u32 BIND_LIA_FARKAS = 3;
 pub const u32 BIND_INT_VIA_BV = 4;
 pub const u32 BIND_TRIVIAL_CONST = 5;
-
 pub const u32 LIA_AUX_ITE = 1;
 pub const u32 LIA_AUX_DIV_CONST = 2;
 pub const u32 LIA_AUX_DIV_SYM = 3;
 pub const u32 LIA_AUX_MUL = 4;
-
 pub const u32 DISJ_ORIG_FORMULA = 1;
 pub const u32 DISJ_ORIG_ITE_AUX = 2;
 pub const u32 DISJ_ORIG_DIV_SIGN = 3;
-
 pub const u32 UF_ORIG_VAR = 1;
 pub const u32 UF_ORIG_BIND = 2;
 pub const u32 UF_ORIG_BASE_READ = 3;
@@ -72,14 +61,12 @@ pub const u32 UF_ORIG_APP = 4;
 pub const u32 UF_ORIG_EXT_KEY = 5;
 pub const u32 UF_ORIG_FORALL_SK = 6;
 pub const u32 UF_ORIG_ARR_DEFAULT = 7;
-
-// Permanent wire opcodes (matching `include/SmtWire.h`).
+// Permanent wire opcodes (matching `src/SmtWire.h`).
 pub const u16 OP_INVALID = 0;
 pub const u16 OP_VAR = 1;
 pub const u16 OP_BOOL_CONST = 2;
 pub const u16 OP_INT_CONST = 3;
 pub const u16 OP_BV_CONST = 4;
-
 pub const u16 OP_NOT = 10;
 pub const u16 OP_AND = 11;
 pub const u16 OP_OR = 12;
@@ -88,7 +75,6 @@ pub const u16 OP_IMPLIES = 14;
 pub const u16 OP_ITE = 15;
 pub const u16 OP_EQ = 16;
 pub const u16 OP_NE = 17;
-
 pub const u16 OP_INT_NEG = 20;
 pub const u16 OP_INT_ADD = 21;
 pub const u16 OP_INT_SUB = 22;
@@ -106,7 +92,6 @@ pub const u16 OP_INT_BIT_OR = 33;
 pub const u16 OP_INT_BIT_XOR = 34;
 pub const u16 OP_INT_SHL = 35;
 pub const u16 OP_INT_SHR = 36;
-
 pub const u16 OP_BV_NEG = 40;
 pub const u16 OP_BV_NOT = 41;
 pub const u16 OP_BV_ADD = 42;
@@ -144,13 +129,11 @@ pub const u16 OP_BV_POPCOUNT = 73;
 pub const u16 OP_BV_BSWAP = 74;
 pub const u16 OP_BV_CTLZ = 75;
 pub const u16 OP_BV_CTTZ = 76;
-
 pub const u16 OP_UF_APP = 80;
 pub const u16 OP_ARRAY_SELECT = 81;
 pub const u16 OP_ARRAY_STORE = 82;
 pub const u16 OP_ARRAY_CONST = 83;
 pub const u16 OP_FORALL_RANGE = 84;
-
 // Structural safety caps on query sizes.
 pub const u32 MAX_SORTS = 4096;
 pub const u32 MAX_VARS = 16384;
@@ -159,7 +142,6 @@ pub const u32 MAX_NODES = 65536;
 pub const u32 MAX_ARGS = 262144;
 pub const u32 MAX_LIT_BYTES = 1_048_576;
 pub const u32 MAX_PREMISES = 16384;
-
 /// Deterministic resource-limit fuel budget tracking consumption across all theories.
 pub struct Fuel {
     u64 remaining;

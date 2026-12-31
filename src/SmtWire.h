@@ -17,7 +17,7 @@ namespace Rhenium
 	// =========================================================================
 	// Every integer is little-endian; all offsets/counts are u32; zero padding
 	// aligns sections to 4 bytes. Opcodes and sort kinds are permanent wire IDs
-	// mirrored identically in `smt/status.rhn`.
+	// mirrored identically in `src/smt/status.rhn`.
 
 	constexpr std::uint32_t kWireQueryMagic  = 0x544d5352u;  // "RSMT" LE
 	constexpr std::uint32_t kWireReplyMagic  = 0x524d5352u;  // "RSMR" LE

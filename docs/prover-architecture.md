@@ -903,7 +903,7 @@ arbitrary declared integer widths and remains documented as a language limit.
 
 ### Phase 3 (Roadmap Pass 5): solver-backed verification — complete
 
-- Backend-neutral incremental SMT interface (`include/SmtSolver.h`,
+- Backend-neutral incremental SMT interface (`src/SmtSolver.h`,
   `src/SmtSolver.cpp`) providing both a zero-dependency exact `QF_LIA` backend
   (Dutertre–de Moura Simplex + Branch-and-Bound + DPLL(T) + positive-constant
   `div`/`mod` + small-domain checker + verified counterexample synthesis) and an
@@ -913,7 +913,7 @@ arbitrary declared integer widths and remains documented as a language limit.
   unresolved obligation's leaves (skipping unreferenced `old(...)` snapshots
   and redundant declared-type bounds) under a deterministic `--smt-rlimit`
   budget (never wall-clock timeouts).
-- Persistent content-addressed binary VC proof cache (`include/ProofCache.h`,
+- Persistent content-addressed binary VC proof cache (`src/ProofCache.h`,
   `src/ProofCache.cpp`, `"RVC\0"` v1, FNV-1a integrity checksum, atomic write)
   keyed by `(canonical_vc_hash, solver_version)` caches definitive `Unsat` and
   verified `Sat` results across invocations and remaps canonical variable order
@@ -952,7 +952,7 @@ arbitrary declared integer widths and remains documented as a language limit.
 ### Phase 7 (Roadmap Pass 7): proof-checking kernel, differential fuzzing, and translation validation — complete
 
 - Isolated proof-certificate checking kernel (`:rhenium_proof_kernel`,
-  `include/ProofKernel.h`, `src/ProofKernel.cpp`) enforced at the Makefile build
+  `src/ProofKernel.h`, `src/ProofKernel.cpp`) enforced at the Makefile build
   graph boundary to depend only on `:rhenium_source` and header-only
   `VerificationIR.h`—forbidding links to `VerificationProver`, `SmtSolver`,
   `Parser`, `Semantics`, or LLVM.
@@ -969,7 +969,7 @@ arbitrary declared integer widths and remains documented as a language limit.
   unsoundness mutants across `-O0` and `-O2` against an independent C++
   reference model.
 - Alive2-style LLVM translation validation (`:rhenium_translation_validator`,
-  `include/TranslationValidator.h`, `src/TranslationValidator.cpp`,
+  `src/TranslationValidator.h`, `src/TranslationValidator.cpp`,
   `--verify-translation` / `--translation-validator=builtin|alive-tv`) verifies
   pre-opt vs post-`-O2` LLVM IR via module-wide structural safety audits,
   formal Alive2 poison/UB SMT refinement proofs with counterexample

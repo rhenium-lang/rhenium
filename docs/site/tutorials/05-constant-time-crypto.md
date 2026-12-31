@@ -80,7 +80,9 @@ requires b.len == 16
 ```rhenium compile_fail
 module tut.ct_index_rejected;
 
-pub secret u8 leaky_sbox(const u8[256] sbox, secret u8 x) {
+pub secret u8 leaky_sbox(const u8[] sbox, secret u8 x)
+requires sbox.len == 256
+{
     // Rejected: indexing memory with a `secret` value leaks cache timing.
     return sbox[usize(x)];
 }

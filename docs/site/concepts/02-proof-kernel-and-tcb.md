@@ -16,7 +16,7 @@ Be explicit about what is independently verified versus what remains inside the 
 | Parser, Type, Alias & `secret` Checker | Inside TCB | Inside TCB |
 | `VerificationIR` Lowering | Inside TCB | Inside TCB |
 | `VerificationProver` Tier-1 & `DomainStep` proofs | Inside TCB | **Outside TCB**: `DomainStep` rejected; `ProofKernel` independently derives IR operand bounds, path assumptions, and witness provenance |
-| Self-Hosted SMT Solver (`smt/*.rhn`) | Verified by Stage 0 + query-bound `SmtProofChecker` | **Outside TCB**: `SmtProofChecker` checks RUP/Farkas proofs directly against the original `SmtQuery`; `EvaluateSmtQueryModel` checks every `SAT` model |
+| Self-Hosted SMT Solver (`src/smt/*.rhn`) | Verified by Stage 0 + query-bound `SmtProofChecker` | **Outside TCB**: `SmtProofChecker` checks RUP/Farkas proofs directly against the original `SmtQuery`; `EvaluateSmtQueryModel` checks every `SAT` model |
 | `ProofKernel` & `SmtProofChecker` | Optional (`rhenium-verify-cert`) | **Inside TCB** |
 | LLVM `-O2` Optimizer | Inside TCB | Checked by native `QF_BV` + `QF_AUFBV` Translation Validation (or Alive2) |
 | LLVM Machine Codegen & Assembler | Inside TCB | Inside TCB |

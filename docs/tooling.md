@@ -75,7 +75,7 @@ Relevant `rheniumc` flags:
 - `-g`, `--debug-info`: emit DWARF debug metadata via `LLVMDIBuilder` (verified
   with `llvm-dwarfdump --verify` across `-O0` and `-O2`).
 
-For AI-agent verification workflows, see [SKILL.md](../SKILL.md).
+For AI-agent verification workflows, see [SKILL.md](../.agents/skills/rhenium/SKILL.md).
 
 ## Tests
 

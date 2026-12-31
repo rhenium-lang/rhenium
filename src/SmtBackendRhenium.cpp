@@ -71,7 +71,7 @@ namespace Rhenium
 						))
 						return res;
 
-					// Fixed-capacity scratch inside `smt/*.rhn` does not scale with `work_words`;
+					// Fixed-capacity scratch inside `src/smt/*.rhn` does not scale with `work_words`;
 					// only retry when `reply_bytes` was insufficient for the serialized model/proof.
 					if (decoded.verdict == SmtWireVerdict::Unknown
 					    && decoded.reason == SmtWireReason::ReplyBufferExhausted

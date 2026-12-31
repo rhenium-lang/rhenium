@@ -2054,7 +2054,7 @@ namespace Rhenium
 
 		// Parse ALL clauses of `rup_cert.initial_clauses`:
 		// - Fast O(C) path for consecutive Tseitin triples `(!z v a), (!z v b), (z v !a v !b)`
-		//   emitted by `smt/bv_aig.rhn` (zero maps, zero sorting!).
+		//   emitted by `src/smt/bv_aig.rhn` (zero maps, zero sorting!).
 		// - Order-independent flat sorted-vector fallback for arbitrary-order CNFs (zero std::map!).
 		struct ParsedSolverAig
 		{

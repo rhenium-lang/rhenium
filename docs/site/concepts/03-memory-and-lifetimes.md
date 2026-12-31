@@ -94,4 +94,4 @@ Under `--no-abort-alloc`, every runtime-sized array declaration **must** supply 
 
 ## Explicit `unsafe` Quarantine
 
-Raw pointers (`T*`), pointer arithmetic, and `extern "C"` calls are allowed only inside an explicit `unsafe { ... }` block. Safe modules like `examples/png/`, `examples/chacha20_poly1305.rhn`, and `tools/rhenium-doc/` require **zero `unsafe` blocks**, keeping auditing focused strictly on FFI boundaries.
+Raw pointers (`T*`), pointer arithmetic, and `extern "C"` calls are allowed only inside an explicit `unsafe { ... }` block. Safe modules like `std.core.*`, `libs/json/*`, `examples/chacha20_poly1305.rhn`, and `tools/rhenium-doc/` require **zero `unsafe` blocks**, keeping auditing focused strictly on FFI boundaries.

@@ -19,12 +19,6 @@ cache:
 rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc file.rhn
 ```
 
-When working inside this repository via `make`:
-
-```bash
-rheniumc --check --diagnostics=json --proof-cache=/tmp/rhenium.rvc ./file.rhn
-```
-
 On success (`exit 0`), stderr prints:
 
 ```json
@@ -196,8 +190,9 @@ rheniumc -O2 -o app main.rhn bounds.rhn
 
 SMT and cache controls:
 
-- `--smt-solver=builtin` (default): zero-dependency exact `QF_LIA` solver
-  (Simplex + Branch-and-Bound + DPLL(T) + small-domain checker).
+- `--smt-solver=rhenium` (default; alias `builtin`): zero-dependency in-process
+  verified Rhenium SMT solver (`QF_BV`, `QF_LIA`, restricted `QF_NIA`, `QF_UF`,
+  `QF_AUFBV`, `QF_AUFLIA`, `ForallRange`).
 - `--smt-solver=z3|cvc5|bitwuzla|<path>`: external SMT-LIB2 solver over stdio.
 - `--smt-solver=none`: Tier-1 abstract interpretation only.
 - `--smt-rlimit=N`: deterministic solver step budget (default `20000`).

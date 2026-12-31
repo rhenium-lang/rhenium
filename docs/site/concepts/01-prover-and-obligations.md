@@ -69,7 +69,7 @@ Only obligations that Tier 1 cannot discharge are lowered to Verification Condit
 
 1. The prover computes the **cone of influence** (backward dependency slice of facts touching symbols in $\varphi$) to discard irrelevant context.
 2. A canonical $O(N)$ bottom-up DAG hash $H(\text{VC}_{\text{norm}}, \text{solver\_ver})$ queries the persistent `--proof-cache` file; hits return in microseconds.
-3. Cache misses serialize the typed query DAG into the binary `RSMT` v1 wire format and invoke Rhenium's **in-process, zero-dependency SMT solver** (`smt/*.rhn`, compiled by the solver-free Stage-0 seed with `--smt-solver=none --no-abort-alloc`) under a deterministic step limit (`--smt-rlimit`, never wall-clock timeouts):
+3. Cache misses serialize the typed query DAG into the binary `RSMT` v1 wire format and invoke Rhenium's **in-process, zero-dependency SMT solver** (`src/smt/*.rhn`, compiled by the solver-free Stage-0 seed with `--smt-solver=none --no-abort-alloc`) under a deterministic step limit (`--smt-rlimit`, never wall-clock timeouts):
    - **CDCL SAT**: 2-watched literals with blocking literals, 1-UIP conflict analysis + clause minimization, EVSIDS, Luby/LBD restarts, and online RUP logging.
    - **`QF_BV` (1..128-bit)**: Word-level rewrites, known-bits propagation, hash-consed AIG + Tseitin lowering for exact arithmetic, division/remainder, shifts, overflow predicates, and bit manipulation.
    - **`QF_LIA` & Restricted `QF_NIA`**: Exact arbitrary-precision `BigInt`/`BigRat`, Dutertre–de Moura Dual Simplex with Bland anti-cycling, branch-and-bound with Farkas certificates, Euclidean/truncating division axioms, interval-McCormick envelopes, and bounded bitvector bridging.

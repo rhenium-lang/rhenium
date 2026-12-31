@@ -3035,12 +3035,12 @@ namespace
 		int              completion_kind;
 	};
 
-	// Single source of truth generated from spec/builtins.def.
+	// Generated from spec/builtins.def by tools/gen_builtins.cpp.
 	constexpr Builtin kBuiltinTypes[] = {
 #define RHN_TYPE(id, name, signature, summary) {name, signature, summary, 7},
 #define RHN_INTRINSIC(id, name, category, signature, is_pure, is_unsafe, summary) \
 		{name, signature, summary, 3},
-#include "generated/BuiltinsCatalog.inc"
+#include "BuiltinsCatalog.inc"
 	};
 
 	std::optional<Builtin> BuiltinNamed(std::string_view name)

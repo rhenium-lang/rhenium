@@ -1,11 +1,9 @@
-//! Single-source-of-truth `spec/builtins.def` parser and emitter for structured HTML cards,
-//! Agent Markdown, `BuiltinsCatalog.inc`, JSONL doctests, and `searchindex.json` records.
+//! Read-only `spec/builtins.def` parser and renderer for structured HTML cards,
+//! Agent Markdown, JSONL doctests, and `searchindex.json` records.
 module rdoc.builtins;
-
 import rdoc.buf;
 import rdoc.highlight;
 import rdoc.markdown;
-
 /// Invariant-free builtin catalog record suitable for runtime-sized heap arenas.
 pub struct BuiltinEntry {
     buf.RawSpan id;
@@ -29,21 +27,8 @@ pub struct BuiltinEntry {
 BuiltinEntry empty_entry() {
     const buf.RawSpan z = { .start = 0, .end = 0 };
     return {
-        .id = z,
-        .name = z,
-        .kind = z,
-        .category = z,
-        .signature = z,
-        .is_pure = z,
-        .is_unsafe = z,
-        .writes_stderr = z,
-        .appends_newline = z,
-        .obligations = z,
-        .secret_policy = z,
-        .x86_64 = z,
-        .aarch64 = z,
-        .summary = z,
-        .example_mode = z,
+        .id = z, .name = z, .kind = z, .category = z, .signature = z, .is_pure = z, .is_unsafe = z, .writes_stderr = z,
+        .appends_newline = z, .obligations = z, .secret_policy = z, .x86_64 = z, .aarch64 = z, .summary = z, .example_mode = z,
         .example_code = z,
     };
 }
@@ -62,8 +47,7 @@ ensures out_ex_end <= src.len
     while (scan < src.len)
     invariant scan >= start && scan <= src.len
     invariant out_ex_end >= start && out_ex_end <= src.len
-    decreases src.len - scan
-    {
+    decreases src.len - scan {
         const usize eeol = buf.find_eol(src, scan);
         usize el0 = scan;
         usize el1 = eeol;
@@ -98,18 +82,15 @@ modifies out_entries, overflow
     bool have_cur = false;
     BuiltinEntry cur = empty_entry();
     usize pos = 0;
-
     while (pos < src.len)
     invariant pos <= src.len
     invariant usize(count) <= out_entries.len
-    decreases src.len - pos
-    {
+    decreases src.len - pos {
         const usize eol = buf.find_eol(src, pos);
         const usize next_p = buf.next_line_after(src, pos, eol);
         usize l0 = pos;
         usize l1 = eol;
         buf.trim_range(src, pos, eol, l0, l1);
-
         if (l0 >= l1 || src[l0] == 35) {
             pos = next_p;
             continue;
@@ -129,7 +110,6 @@ modifies out_entries, overflow
             pos = next_p;
             continue;
         }
-
         // Multi-line example block: `example_begin [mode]` ... `example_end`
         if (have_cur && buf.slice_starts_with(line, b"example_begin")) {
             usize m0 = l1;
@@ -149,13 +129,11 @@ modifies out_entries, overflow
             pos = scan;
             continue;
         }
-
         if (have_cur) {
             usize eq_pos = l0;
             while (eq_pos < l1 && src[eq_pos] != 61)
             invariant eq_pos >= l0 && eq_pos <= l1
-            decreases l1 - eq_pos
-            {
+            decreases l1 - eq_pos {
                 eq_pos += 1;
             }
             if (eq_pos > l0 && eq_pos < l1) {
@@ -200,7 +178,6 @@ modifies out_entries, overflow
         }
         pos = next_p;
     }
-
     if (have_cur) {
         if (usize(count) < out_entries.len) {
             out_entries[usize(count)] = cur;
@@ -220,103 +197,31 @@ requires filter.len <= 128
         return !buf.raw_span_eq(src, e.kind, b"reserved");
     }
     if (buf.slice_eq(filter, b"simd_all")) {
-        return buf.raw_span_eq(src, e.category, b"simd_memory")
-            || buf.raw_span_eq(src, e.category, b"simd_arithmetic")
-            || buf.raw_span_eq(src, e.category, b"simd_masks_shuffles")
-            || buf.raw_span_eq(src, e.category, b"simd_reductions");
+        return buf.raw_span_eq(src, e.category, b"simd_memory") || buf.raw_span_eq(
+            src,
+            e.category,
+            b"simd_arithmetic"
+        ) || buf.raw_span_eq(src, e.category, b"simd_masks_shuffles") || buf.raw_span_eq(
+            src,
+            e.category,
+            b"simd_reductions"
+        );
     }
     if (buf.slice_eq(filter, b"scalar_all")) {
-        return buf.raw_span_eq(src, e.category, b"memory_endian")
-            || buf.raw_span_eq(src, e.category, b"wide_arithmetic")
-            || buf.raw_span_eq(src, e.category, b"bit_manipulation")
-            || buf.raw_span_eq(src, e.category, b"crypto_dispatch")
-            || buf.raw_span_eq(src, e.category, b"floating_point");
+        return buf.raw_span_eq(src, e.category, b"memory_endian") || buf.raw_span_eq(
+            src,
+            e.category,
+            b"wide_arithmetic"
+        ) || buf.raw_span_eq(src, e.category, b"bit_manipulation") || buf.raw_span_eq(
+            src,
+            e.category,
+            b"crypto_dispatch"
+        ) || buf.raw_span_eq(src, e.category, b"floating_point");
     }
     if (buf.slice_eq(filter, b"types_io")) {
-        return buf.raw_span_eq(src, e.category, b"hosted_io")
-            || buf.raw_span_eq(src, e.category, b"builtin_types");
+        return buf.raw_span_eq(src, e.category, b"hosted_io") || buf.raw_span_eq(src, e.category, b"builtin_types");
     }
     return buf.raw_span_eq(src, e.category, filter);
-}
-
-/// Emit deterministic C++ X-macro header `include/generated/BuiltinsCatalog.inc` from `spec/builtins.def`.
-pub void emit_builtins_inc(
-    noalias const u8[] src,
-    noalias const BuiltinEntry[] entries,
-    u32 count,
-    noalias u8[] out_buf,
-    out buf.BufCursor cur
-)
-requires src.len <= 16_777_216
-requires entries.len <= 512
-requires usize(count) <= entries.len
-requires cur.cap == out_buf.len
-ensures cur.cap == out_buf.len
-modifies out_buf, cur
-{
-    buf.buf_put_slice(out_buf, cur, b"// AUTO-GENERATED FROM spec/builtins.def \xe2\x80\x94 DO NOT EDIT BY HAND.\n");
-    buf.buf_put_slice(out_buf, cur, b"// Regenerate via `rhenium-doc --emit-builtins-inc spec/builtins.def include/generated/BuiltinsCatalog.inc`.\n\n");
-    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_INTRINSIC\n#define RHN_INTRINSIC(id, name, category, signature, is_pure, is_unsafe, summary)\n#endif\n");
-    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_HOSTED_IO\n#define RHN_HOSTED_IO(id, name, signature, summary, writes_stderr, appends_newline)\n#endif\n");
-    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_TYPE\n#define RHN_TYPE(id, name, signature, summary)\n#endif\n");
-    buf.buf_put_slice(out_buf, cur, b"#ifndef RHN_RESERVED\n#define RHN_RESERVED(id, name)\n#endif\n\n");
-
-    for (u32 i = 0; i < count; i++)
-    invariant i <= count
-    invariant cur.cap == out_buf.len
-    decreases count - i
-    {
-        const BuiltinEntry e = entries[usize(i)];
-        if (buf.raw_span_eq(src, e.kind, b"intrinsic")) {
-            buf.buf_put_slice(out_buf, cur, b"RHN_INTRINSIC(");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.category);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.signature);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.is_pure);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.is_unsafe);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.summary);
-            buf.buf_put_slice(out_buf, cur, b")\n");
-        } else if (buf.raw_span_eq(src, e.kind, b"hosted_io")) {
-            buf.buf_put_slice(out_buf, cur, b"RHN_HOSTED_IO(");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.signature);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.summary);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.writes_stderr);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.appends_newline);
-            buf.buf_put_slice(out_buf, cur, b")\n");
-        } else if (buf.raw_span_eq(src, e.kind, b"type")) {
-            buf.buf_put_slice(out_buf, cur, b"RHN_TYPE(");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.signature);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.summary);
-            buf.buf_put_slice(out_buf, cur, b")\n");
-        } else if (buf.raw_span_eq(src, e.kind, b"reserved")) {
-            buf.buf_put_slice(out_buf, cur, b"RHN_RESERVED(");
-            buf.buf_put_raw_slice(out_buf, cur, src, e.id);
-            buf.buf_put_slice(out_buf, cur, b", ");
-            buf.buf_put_raw_c_string(out_buf, cur, src, e.name);
-            buf.buf_put_slice(out_buf, cur, b")\n");
-        }
-    }
-
-    buf.buf_put_slice(out_buf, cur, b"\n#undef RHN_INTRINSIC\n#undef RHN_HOSTED_IO\n#undef RHN_TYPE\n#undef RHN_RESERVED\n");
 }
 
 void emit_inline_raw(
@@ -379,7 +284,6 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
     saw_math = false;
     u32 emitted = 0;
     buf.HtmlTagGuard toc_ul = buf.html_open_tag(toc_out, toc_cur, .ul, b"toc-list");
-
     for (u32 i = 0; i < count; i++)
     invariant i <= count
     invariant emitted <= count
@@ -388,13 +292,11 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
     invariant md_cur.cap == md_out.len
     invariant doctest_cur.cap == doctest_out.len
     invariant search_cur.cap == search_out.len
-    decreases count - i
-    {
+    decreases count - i {
         const BuiltinEntry e = entries[usize(i)];
         if (!entry_matches_filter(src, e, category_filter)) {
             continue;
         }
-
         // --- Structured `.rhn-api` HTML card ---
         buf.buf_put_slice(html_out, html_cur, b"<section class=\"rhn-api\" aria-labelledby=\"");
         buf.buf_put_raw_html(html_out, html_cur, src, e.name);
@@ -415,7 +317,6 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
             saw_math = true;
         }
         buf.buf_put_slice(html_out, html_cur, b"</p>\n");
-
         if (e.obligations.start < e.obligations.end || e.x86_64.start < e.x86_64.end) {
             buf.buf_put_slice(html_out, html_cur, b"<table class=\"rhn-meta\"><tbody>");
             if (e.obligations.start < e.obligations.end) {
@@ -444,12 +345,14 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
             }
             buf.buf_put_slice(html_out, html_cur, b"</tbody></table>\n");
         }
-
         if (e.example_code.start < e.example_code.end) {
-            buf.buf_put_slice(html_out, html_cur, b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">rhenium</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>");
+            buf.buf_put_slice(
+                html_out,
+                html_cur,
+                b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">rhenium</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>"
+            );
             highlight.highlight_raw_span(html_out, html_cur, src, e.example_code);
             buf.buf_put_slice(html_out, html_cur, b"</code></pre></div>\n");
-
             // Emit JSONL doctest manifest entry
             buf.buf_put_slice(doctest_out, doctest_cur, b"{\"id\":\"builtin.");
             buf.buf_put_raw_json(doctest_out, doctest_cur, src, e.name);
@@ -464,14 +367,12 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
             buf.buf_put_slice(doctest_out, doctest_cur, b"\"}\n");
         }
         buf.buf_put_slice(html_out, html_cur, b"</section>\n");
-
         // --- Right-sidebar TOC item ---
         buf.buf_put_slice(toc_out, toc_cur, b"<li class=\"toc-h2\"><a href=\"#");
         buf.buf_put_raw_html(toc_out, toc_cur, src, e.name);
         buf.buf_put_slice(toc_out, toc_cur, b"\">");
         buf.buf_put_raw_html(toc_out, toc_cur, src, e.name);
         buf.buf_put_slice(toc_out, toc_cur, b"</a></li>\n");
-
         // --- Agent Markdown ---
         buf.buf_put_slice(md_out, md_cur, b"## `");
         buf.buf_put_raw_slice(md_out, md_cur, src, e.name);
@@ -503,7 +404,6 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
             buf.buf_put_slice(md_out, md_cur, b"```\n");
         }
         buf.buf_put_byte(md_out, md_cur, 10);
-
         // --- Search index JSONL entry ---
         buf.buf_put_slice(search_out, search_cur, b"{\"url\":\"");
         buf.buf_put_json_escaped(search_out, search_cur, page_url);
@@ -522,12 +422,10 @@ modifies html_out, html_cur, toc_out, toc_cur, md_out, md_cur, doctest_out, doct
         buf.buf_put_slice(search_out, search_cur, b"\"],\"excerpt\":\"");
         buf.buf_put_raw_json(search_out, search_cur, src, e.summary);
         buf.buf_put_slice(search_out, search_cur, b"\"}\n");
-
         if (emitted < count) {
             emitted += 1;
         }
     }
-
     buf.html_close_tag(toc_out, toc_cur, toc_ul);
     return emitted;
 }

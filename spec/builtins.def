@@ -1,11 +1,10 @@
-# Rhenium Canonical Builtins Catalog (Single Source of Truth)
+# Rhenium Builtin Catalog
 #
-# Drives:
-# - include/generated/BuiltinsCatalog.inc (LSP hover/completions,
-#   StandardLibrary.h hosted I/O & reserved names, Semantics.cpp pure-intrinsic table)
-# - structured HTML builtin reference pages (rhenium-doc)
-# - Agent-ready Markdown reference pages + llms-full.txt
-# - Extracted compiler-checked doctests (rheniumc --check)
+# This catalog defines builtin metadata used by selected compiler tables
+# (hosted I/O descriptors, reserved runtime names, intrinsic purity/unsafety
+# tables), editor hover/completions, documentation, and doctests. Intrinsic
+# type rules, verification obligations, and target-specific LLVM lowering are
+# implemented independently in the compiler.
 
 # ============================================================================
 # 1. Memory, Endianness, Cache Prefetch, and Raw Pointer Escape
@@ -244,7 +243,7 @@ category = memory_endian
 signature = T* raw_ptr(T[] seq)
 pure = false
 unsafe = true
-obligations = Must execute inside an `unsafe` block or `unsafe` function.
+obligations = Must execute inside an `unsafe { ... }` block.
 secret = Preserves `const` and `secret` element qualification on the resulting pointer.
 x86_64 = extractvalue ptr (zero instructions)
 aarch64 = extractvalue ptr (zero instructions)

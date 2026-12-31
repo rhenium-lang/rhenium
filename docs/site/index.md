@@ -144,10 +144,9 @@ Two production-grade codebases ship in `examples/` and pass full cross-architect
 
 | Workload | Implementation | Speed / Ratio | Verification Status |
 | --- | --- | ---: | --- |
-| Self-Hosted SMT Solver (`librhenium_smt`) | `smt/*.rhn` (12 modules, CDCL/BV/LIA/NIA/UF/Arrays) | 2.34× faster than Z3 (1,700 VCs) | 0/1,700 mismatches; Stage 4 `--strict-kernel` 12/12; Stage 1=2=4 bit-exact |
-| PNG Decode (2048×2048 RGBA) | `examples/png/` vs. system `libpng 1.6.37` | 1.35× faster | 188/188 cross-arch parity, 0 `unsafe` |
-| PNG Encode L6 Adaptive (Path A) | `examples/png/` vs. system `libpng 1.6.37` | SHA-256 bit-exact | Proved + `--verify-translation` |
-| IEEE CRC-32 (`clmul_u64x2`) | `zlib.checksum` (PCLMUL / PMULL) | Hardware line-rate | Proved x86-64 & AArch64 |
+| Self-Hosted SMT Solver (`librhenium_smt`) | `src/smt/*.rhn` (12 modules, CDCL/BV/LIA/NIA/UF/Arrays) | 2.34× faster than Z3 (1,700 VCs) | 0/1,700 mismatches; Stage 4 `--strict-kernel` 12/12; Stage 1=2=4 bit-exact |
+| Layered Standard Library (`std.*`) | `std/core/*.rhn`, `std/{io,os}.rhn` (8 modules) | Zero-overhead static slices | Stage-4 `--strict-kernel` 8/8 + `--verify-translation` |
+| RFC 8259 JSON (`libs/json/*`) | `libs/json/{string,number,codec}.rhn` (3 modules) | Zero-alloc flat-tape parser | `--strict-kernel` 3/3 + `--verify-translation` |
 | RFC 8439 ChaCha20-Poly1305 | `examples/chacha20_poly1305.rhn` | AVX-512 / AVX2 / 128-bit | Constant-time `secret` proved |
 | Documentation Generator (`rhenium-doc`) | `tools/rhenium-doc/` (7 Rhenium modules over `std.*`, zero custom C) | Sub-10 ms site build | Proved + ASan/LSan/UBSan + AArch64 bit-exact |
 
@@ -173,4 +172,4 @@ rhenium-fmt --write hello.rhn
 - **[Your First Verified Program](getting-started/first-project.html)** — Build a multi-module project with `.rhi` interfaces, C headers, and certificates.
 - **[Tutorials](tutorials/01-exact-types-and-contracts.html)** — Six hands-on lessons from exact integers to portable SIMD and constant-time crypto.
 - **[Concepts](concepts/01-prover-and-obligations.html)** — Mathematical foundations of the prover, Farkas proof kernel, memory model, and translation validation.
-- **[Builtins Reference](reference/builtins-scalar.html)** — Complete single-source-of-truth catalog of all 140 compiler builtins and types.
+- **[Builtins Reference](reference/builtins-scalar.html)** — Complete catalog of all 140 compiler builtins and types.

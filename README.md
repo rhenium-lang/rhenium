@@ -254,14 +254,11 @@ Important rules:
   with zero `unsafe`; and `cfg("NAME")` (`--cfg` / `-D`) provides compile-time
   dead-branch-pruned feature flags.
 
-Fourteen executable programs live in [examples](examples/README.md),
+Fifteen executable programs live in [examples](examples/README.md),
 including Base64, CRC-32, UTF-8 validation, wildcard matching, a zero-copy TLV
-packet parser with linear session handles, and a compact regular-expression
-matcher. A separate source demonstrates C/C++ exports, and
-[examples/png](examples/png/README.md) provides a full multi-module verified
-RFC 1950/1951 Zlib + ISO 15948 PNG encoder/decoder (SHA-256 identical to
-`zlib 1.2.11` / `libpng 1.6.37` on the standard benchmark and large-image
-fixtures in default mode, with optional `--cfg fast_encode`).
+packet parser with linear session handles, a compact regular-expression matcher,
+and constant-time RFC 8439 ChaCha20-Poly1305 AEAD. A separate source
+demonstrates C/C++ exports.
 Every executable is compiled, linked, and run; the foreign source is archived,
 included from generated C/C++ declarations, linked, and called by both host
 languages in the test suite.
@@ -270,14 +267,15 @@ languages in the test suite.
 
 - [Documentation index](docs/README.md)
 - [Language reference](docs/language.md)
-- [Canonical grammar](grammar.md)
+- [Canonical grammar](spec/grammar.md)
 - [Type checking and proofs](docs/proofs.md)
+- [Self-hosted SMT solver](docs/smt-solver.md)
 - [Compiler architecture](docs/compiler.md)
 - [C/C++ exports and native libraries](docs/foreign-exports.md)
 - [C API import and unsafe boundary](docs/c-interop.md)
-- [Hosted standard I/O](docs/standard_library.md)
+- [Standard library and hosted I/O](docs/standard-library.md)
 - [Formatter](docs/formatter.md)
 - [Language server](docs/lsp.md)
-- [Agent verification skill](SKILL.md)
+- [Agent verification skill](.agents/skills/rhenium/SKILL.md)
 - [VS Code extension](tools/vscode-rhenium/README.md)
 - [Build targets and validation](docs/tooling.md)

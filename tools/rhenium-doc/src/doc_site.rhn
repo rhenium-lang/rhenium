@@ -80,29 +80,7 @@ pub export c i64 rhn_doc_render_markdown_body(
     return i64(html_cur.pos);
 }
 
-/// Emit `include/generated/BuiltinsCatalog.inc` deterministically from `spec/builtins.def`.
-pub export c i64 rhn_doc_emit_builtins_inc(noalias const u8[] def_src, noalias u8[] inc_out) {
-    if (def_src.len > 16_777_216 || inc_out.len > 16_777_216) {
-        return -1;
-    }
-    const usize max_entries = 512;
-    builtins.BuiltinEntry[max_entries] entries else {
-        return -2;
-    };
-    bool overflow = false;
-    const u32 count = builtins.parse_builtins_def(def_src, entries, overflow);
-    if (overflow) {
-        return -3;
-    }
-    buf.BufCursor cur = { .pos = 0, .cap = inc_out.len, .overflow = false };
-    builtins.emit_builtins_inc(def_src, entries, count, inc_out, cur);
-    if (cur.overflow) {
-        return -4;
-    }
-    return i64(cur.pos);
-}
-
-/// Render a filtered category of `spec/builtins.def` into PyTorch `.rhn-api` HTML, TOC,
+/// Render a filtered category of `spec/builtins.def` into structured `.rhn-api` HTML, TOC,
 /// Agent Markdown, JSONL doctests, and `searchindex.json` records.
 /// `out_lens` (len >= 6): [emitted_count, html_bytes, toc_bytes, md_bytes, dt_bytes, search_bytes].
 pub export c i64 rhn_doc_render_builtins_category(

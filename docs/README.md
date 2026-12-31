@@ -5,7 +5,7 @@ home:
 
 - [`language.md`](language.md) defines source-level semantics and the supported
   language surface.
-- [`../grammar.md`](../grammar.md) is the parser-facing EBNF.
+- [`../spec/grammar.md`](../spec/grammar.md) is the parser-facing EBNF.
 - [`proofs.md`](proofs.md) describes the type checker/prover boundary and the
   facts the current prover can establish.
 - [`prover-architecture.md`](prover-architecture.md) audits the current prover
@@ -19,8 +19,10 @@ home:
   linkage, generated headers, ABI types, and static/shared library commands.
 - [`c-interop.md`](c-interop.md) describes `unsafe` foreign boundaries,
   target-stamped `.rhi` C bindings, and the standalone `rhenium-c-import` tool.
-- [`standard_library.md`](standard_library.md) defines the hosted byte-output
-  functions.
+- [`smt-solver.md`](smt-solver.md) documents the built-in verified Rhenium SMT
+  solver, four-stage bootstrap, and TCB boundaries.
+- [`standard-library.md`](standard-library.md) defines the layered standard
+  library (`std.core.*`, `std.io`, `std.os`) and hosted byte-output functions.
 - [`formatter.md`](formatter.md) defines formatting behavior and its CLI.
 - [`lsp.md`](lsp.md) documents the JSON-RPC language server and its exact
   capabilities.

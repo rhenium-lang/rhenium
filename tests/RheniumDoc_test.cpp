@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,12 +37,25 @@ namespace
 
 	fs::path FindResource(const std::string& rel)
 	{
-		for (const fs::path& cand : {fs::path(rel), fs::path("projects/rhenium") / rel})
+		if (rel == "rhenium_doc" || rel == "rhenium-doc")
+		{
+			if (const char* env_bin = std::getenv("RHENIUM_DOC");
+			    env_bin != nullptr && env_bin[0] != '\0' && fs::exists(env_bin))
+				return fs::path(env_bin);
+		}
+		if (rel == "rhenium_doctest" || rel == "rhenium-doctest")
+		{
+			if (const char* env_bin = std::getenv("RHENIUM_DOCTEST");
+			    env_bin != nullptr && env_bin[0] != '\0' && fs::exists(env_bin))
+				return fs::path(env_bin);
+		}
+		for (const fs::path& cand :
+		     {fs::path(rel), fs::path("build/bin") / rel})
 		{
 			if (fs::exists(cand))
 				return cand;
 		}
-		std::error_code ec;
+		std::error_code   ec;
 		const std::string fname = fs::path(rel).filename().string();
 		for (const auto& entry : fs::recursive_directory_iterator(fs::current_path(), ec))
 		{
@@ -98,22 +112,220 @@ namespace
 		}
 	};
 
-	TEST(RheniumDocPureRhenium, EmitBuiltinsIncByteIdentical)
+	TEST(RheniumDocPureRhenium, RejectsRemovedEmitBuiltinsIncMode)
 	{
 		const fs::path bin = FindResource("rhenium-doc");
 		const fs::path def = FindResource("spec/builtins.def");
-		const fs::path inc = FindResource("include/generated/BuiltinsCatalog.inc");
 		ASSERT_FALSE(bin.empty());
 		ASSERT_FALSE(def.empty());
-		ASSERT_FALSE(inc.empty());
 
-		ScopedTempDir tmp;
-		const fs::path out_inc = tmp.path / "nested/dir/BuiltinsCatalog.inc";
-		const int      rc      = RunProcess(
-            {bin.string(), "--emit-builtins-inc", def.string(), out_inc.string()}
-        );
-		ASSERT_EQ(rc, 0);
-		EXPECT_EQ(ReadFile(out_inc), ReadFile(inc));
+		ScopedTempDir  tmp;
+		const fs::path out_inc = tmp.path / "BuiltinsCatalog.inc";
+		EXPECT_EQ(
+			RunProcess({bin.string(), "--emit-builtins-inc", def.string(), out_inc.string()}),
+			2
+		);
+		EXPECT_FALSE(fs::exists(out_inc));
+	}
+
+	TEST(RheniumDocPureRhenium, DoctestRunnerDistinguishesCheckCompileFailCrashAndTimeout)
+	{
+		const fs::path runner = FindResource("rhenium-doctest");
+		ASSERT_FALSE(runner.empty());
+
+		ScopedTempDir  tmp;
+		const fs::path fake_compiler = tmp.path / "fake_rheniumc.sh";
+		WriteFile(
+			fake_compiler,
+			"#!/bin/sh\n"
+			"if [ \"$1\" != \"--check\" ] || [ \"$2\" != \"--diagnostics=json\" ]; then\n"
+			"  echo 'unexpected flags' >&2\n"
+			"  exit 2\n"
+			"fi\n"
+			"src=\"$3\"\n"
+			"content=\"$(cat \"$src\")\"\n"
+			"case \"$content\" in\n"
+			"  *OK_CASE*) echo '{\"ok\":true,\"diagnostics\":[]}' >&2; exit 0 ;;\n"
+			"  *DIAG_FAIL*) echo '{\"ok\":false,\"diagnostics\":[{\"severity\":\"error\",\"message\":\"bad proof\"}]}' >&2; exit 1 ;;\n"
+			"  *DRIVER_ERR*) echo 'rheniumc: cannot read input: Permission denied' >&2; exit 1 ;;\n"
+			"  *CLI_ERR*) echo 'rheniumc: bad flag' >&2; exit 2 ;;\n"
+			"  *SILENT_FAIL*) exit 1 ;;\n"
+			"  *CRASH_CASE*) kill -9 $$ ;;\n"
+			"  *HANG_CASE*) sleep 30 ;;\n"
+			"  *) exit 0 ;;\n"
+			"esac\n"
+		);
+		ASSERT_EQ(chmod(fake_compiler.c_str(), 0755), 0);
+
+		const fs::path non_exec = tmp.path / "not_executable.sh";
+		WriteFile(non_exec, "#!/bin/sh\nexit 0\n");
+		ASSERT_EQ(chmod(non_exec.c_str(), 0644), 0);
+
+		// 1. Passing manifest with check, compile_fail, and fail modes + parallel 32-entry stress
+		const fs::path pass_jsonl = tmp.path / "pass.jsonl";
+		{
+			std::ostringstream ss;
+			ss << "{\"id\":\"t1\",\"mode\":\"check\",\"code\":\"// OK_CASE\"}\n"
+			   << "{\"page\":\"p\",\"index\":1,\"mode\":\"compile_fail\",\"code\":\"// DIAG_FAIL\"}\n"
+			   << "{\"source\":\"s\",\"index\":2,\"mode\":\"fail\",\"code\":\"// DIAG_FAIL\"}\n";
+			for (int i = 0; i < 32; ++i)
+			{
+				if (i % 2 == 0)
+					ss << "{\"id\":\"par_" << i << "\",\"mode\":\"check\",\"code\":\"// OK_CASE\"}\n";
+				else
+					ss << "{\"id\":\"par_" << i
+					   << "\",\"mode\":\"compile_fail\",\"code\":\"// DIAG_FAIL\"}\n";
+			}
+			WriteFile(pass_jsonl, ss.str());
+		}
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 pass_jsonl.string(), "--jobs", "4", "--timeout", "10"}
+			),
+			0
+		);
+
+		// 2. Missing compiler binary MUST fail even on compile_fail/fail-only manifest!
+		const fs::path neg_only = tmp.path / "neg_only.jsonl";
+		WriteFile(
+			neg_only,
+			"{\"id\":\"n1\",\"mode\":\"compile_fail\",\"code\":\"// DIAG_FAIL\"}\n"
+			"{\"id\":\"n2\",\"mode\":\"fail\",\"code\":\"// DIAG_FAIL\"}\n"
+		);
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", (tmp.path / "does_not_exist_rheniumc").string(),
+				 "--doctests", neg_only.string(), "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 3. Non-executable compiler path MUST fail even on compile_fail!
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", non_exec.string(), "--doctests", neg_only.string(),
+				 "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 4. Plain-text driver error (exit 1 without JSON diagnostics) MUST fail compile_fail!
+		const fs::path driver_err_jsonl = tmp.path / "driver_err.jsonl";
+		WriteFile(
+			driver_err_jsonl,
+			"{\"id\":\"d1\",\"mode\":\"compile_fail\",\"code\":\"// DRIVER_ERR\"}\n"
+		);
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 driver_err_jsonl.string(), "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 5. CLI error (exit 2) MUST fail compile_fail!
+		const fs::path cli_err_jsonl = tmp.path / "cli_err.jsonl";
+		WriteFile(
+			cli_err_jsonl,
+			"{\"id\":\"e1\",\"mode\":\"compile_fail\",\"code\":\"// CLI_ERR\"}\n"
+		);
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 cli_err_jsonl.string(), "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 6. Crash on compile_fail MUST fail (never treated as valid diagnostic failure!)
+		const fs::path crash_jsonl = tmp.path / "crash.jsonl";
+		WriteFile(crash_jsonl, "{\"id\":\"c1\",\"mode\":\"compile_fail\",\"code\":\"// CRASH_CASE\"}\n");
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 crash_jsonl.string(), "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 7. Silent non-zero exit on compile_fail MUST fail
+		const fs::path silent_jsonl = tmp.path / "silent.jsonl";
+		WriteFile(
+			silent_jsonl,
+			"{\"id\":\"s1\",\"mode\":\"compile_fail\",\"code\":\"// SILENT_FAIL\"}\n"
+		);
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 silent_jsonl.string(), "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 8. Clean exit 0 on compile_fail MUST fail
+		const fs::path unexpected_ok = tmp.path / "unexpected_ok.jsonl";
+		WriteFile(
+			unexpected_ok,
+			"{\"id\":\"u1\",\"mode\":\"compile_fail\",\"code\":\"// OK_CASE\"}\n"
+		);
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 unexpected_ok.string(), "--jobs", "1", "--timeout", "5"}
+			),
+			1
+		);
+
+		// 9. Timeout MUST kill child and fail
+		const fs::path hang_jsonl = tmp.path / "hang.jsonl";
+		WriteFile(hang_jsonl, "{\"id\":\"h1\",\"mode\":\"check\",\"code\":\"// HANG_CASE\"}\n");
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 hang_jsonl.string(), "--jobs", "1", "--timeout", "1"}
+			),
+			1
+		);
+
+		// 10. Inherited closed STDERR_FILENO must not lose child stderr diagnostics!
+		{
+			const pid_t pid = fork();
+			ASSERT_GE(pid, 0);
+			if (pid == 0)
+			{
+				close(STDERR_FILENO);
+				execl(
+					runner.c_str(),
+					runner.c_str(),
+					"--rheniumc",
+					fake_compiler.c_str(),
+					"--doctests",
+					neg_only.c_str(),
+					"--jobs",
+					"1",
+					"--timeout",
+					"5",
+					nullptr
+				);
+				_exit(127);
+			}
+			int status = 0;
+			ASSERT_EQ(waitpid(pid, &status, 0), pid);
+			ASSERT_TRUE(WIFEXITED(status));
+			EXPECT_EQ(WEXITSTATUS(status), 0);
+		}
+
+		// 11. Invalid JSONL MUST exit 2
+		const fs::path bad_jsonl = tmp.path / "bad.jsonl";
+		WriteFile(bad_jsonl, "{not valid json\n");
+		EXPECT_EQ(
+			RunProcess(
+				{runner.string(), "--rheniumc", fake_compiler.string(), "--doctests",
+				 bad_jsonl.string()}
+			),
+			2
+		);
 	}
 
 	TEST(RheniumDocPureRhenium, BuildSiteAndValidateOutputsAndRejections)
@@ -323,7 +535,8 @@ namespace
 			2
 		);
 
-		// Negative test: --out-doctests colliding with an input file must fail WITHOUT erasing input!
+		// Negative test: --out-doctests colliding with an input file (including lexical alias
+		// with `./` and `..`) and --out-site overlapping --docs-dir must fail WITHOUT erasing input!
 		WriteFile(
 			docs_dir / "site.manifest",
 			"Get Started\tindex\tHome\tindex.md\tmd\tHome.\n"
@@ -344,7 +557,28 @@ namespace
 				"--out-agent",
 				out_agent.string(),
 				"--out-doctests",
-				(docs_dir / "index.md").string(),
+				(docs_dir / "./index.md").string(),
+			}),
+			1
+		);
+		EXPECT_EQ(ReadFile(docs_dir / "index.md"), orig_index);
+
+		EXPECT_EQ(
+			RunProcess({
+				bin.string(),
+				"--build-site",
+				"--docs-dir",
+				docs_dir.string(),
+				"--builtins",
+				def.string(),
+				"--theme",
+				theme_dir.string(),
+				"--out-site",
+				(docs_dir / "nested_out").string(),
+				"--out-agent",
+				out_agent.string(),
+				"--out-doctests",
+				out_dt.string(),
 			}),
 			1
 		);

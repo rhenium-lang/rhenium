@@ -5,7 +5,7 @@ section: Concepts
 
 # Proof Kernel & TCB Boundaries
 
-A large verifier or SMT solver can itself contain soundness defects. Rhenium narrows its Trusted Computing Base (TCB) by separating **proof search** (Tier-1 abstract interpretation and the built-in Tier-2 SMT solver) from two isolated C++17 checkers—`ProofKernel.cpp` (~25.6k LOC) and `SmtProofChecker.cpp` (~8.0k LOC)—that are independent of LLVM, the parser, and SMT search heuristics.
+A large verifier or SMT solver can itself contain soundness defects. Rhenium narrows its Trusted Computing Base (TCB) by separating **proof search** (Tier-1 abstract interpretation and the built-in Tier-2 SMT solver) from two isolated C++17 checkers—`ProofKernel.cpp` (~25.9k LOC) and `SmtProofChecker.cpp` (~8.0k LOC)—that are independent of LLVM, the parser, and SMT search heuristics.
 
 Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the TCB by requiring elementary `ProofKernel` witnesses for every obligation.
 
@@ -23,7 +23,7 @@ Compilation fails if any required obligation remains unproved; passing `--minima
 | `VerificationProver` Tier-1 & `DomainStep` proofs | Inside TCB | **Outside TCB**: `DomainStep` rejected; `ProofKernel` independently derives IR operand bounds, path assumptions, and witness provenance |
 | Built-In SMT Solver (`src/smt/*.rhn`) | **Outside TCB** for `UNSAT`/`SAT` verdicts (`SmtProofChecker` + `EvaluateSmtQueryModel` active) | **Outside TCB** (`SmtProofChecker` + `EvaluateSmtQueryModel` active) |
 | `SmtProofChecker` (~8.0k LOC) | **Inside TCB** (checks built-in SMT `UNSAT` proofs) | **Inside TCB** |
-| `ProofKernel` (~25.6k LOC) | Optional (`--emit-certificate`) | **Inside TCB** (mandatory module-bound checking) |
+| `ProofKernel` (~25.9k LOC) | Optional (`--emit-certificate`) | **Inside TCB** (mandatory module-bound checking) |
 | LLVM `-O2` Optimizer | Inside TCB | Formally validated on acyclic/supported functions; differential + structural fallback on loops unless `--require-exact-formal-tv` |
 | LLVM Machine Codegen & Assembler | Inside TCB | Inside TCB |
 

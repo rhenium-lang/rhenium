@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rhenium — Prove the bounds. Drop the checks.</title>
+<meta name="description" content="Write parsers, codecs, and crypto in Rhenium. Unproved bounds, overflow, and contracts stop the build—what compiles links into C and C++ with zero compiler-inserted bounds checks and no Rhenium runtime.">
+<link rel="canonical" href="https://rhenium-lang.org/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Rhenium">
+<meta property="og:url" content="https://rhenium-lang.org/">
+<meta property="og:title" content="Rhenium — Prove the bounds. Drop the checks.">
+<meta property="og:description" content="Write parsers, codecs, and crypto in Rhenium. Unproved bounds, overflow, and contracts stop the build—what compiles links into C and C++ with zero compiler-inserted bounds checks and no Rhenium runtime.">
+<meta property="og:image" content="https://rhenium-lang.org/assets/og/og-launch.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
+<link rel="stylesheet" href="assets/landing.css">
+<script>document.documentElement.classList.add("js");</script>
+<script defer src="assets/landing.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <div class="shell topbar-inner">
+    <a class="brand" href="./" aria-label="Rhenium home">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26" width="26" height="26" aria-hidden="true">
+        <path d="M4 0 H22 A4 4 0 0 1 26 4 V22 A4 4 0 0 1 22 26 H4 A4 4 0 0 1 0 22 V4 A4 4 0 0 1 4 0 Z M4 2 A2 2 0 0 0 2 4 V22 A2 2 0 0 0 4 24 H22 A2 2 0 0 0 24 22 V4 A2 2 0 0 0 22 2 Z" fill="#ee4c2c" fill-rule="evenodd"/>
+        <path d="M4.5 6.5 H9.2 C11.7 6.5 13.1 8.0 13.1 10.4 C13.1 12.2 12.1 13.5 10.6 14.0 L13.4 19.5 H10.8 L8.3 14.4 H6.8 V19.5 H4.5 Z M6.8 8.6 V12.3 H8.9 C10.1 12.3 10.8 11.6 10.8 10.45 C10.8 9.3 10.1 8.6 8.9 8.6 Z" fill="#f3f5f7" fill-rule="evenodd"/>
+        <path d="M18.0 9.4 C20.4 9.4 21.9 11.1 21.9 13.9 V15.4 H16.2 C16.4 16.9 17.2 17.7 18.6 17.7 C19.6 17.7 20.4 17.3 21.1 16.7 L21.8 18.2 C20.9 19.2 19.7 19.7 18.2 19.7 C15.6 19.7 14.0 17.8 14.0 14.6 C14.0 11.4 15.6 9.4 18.0 9.4 Z M16.2 13.6 H19.7 C19.6 12.1 19.0 11.3 18.0 11.3 C17.0 11.3 16.4 12.1 16.2 13.6 Z" fill="#f3f5f7" fill-rule="evenodd"/>
+      </svg>
+      <span>Rhenium</span>
+      <span class="brand-ver">v0.1</span>
+    </a>
+    <nav class="topnav" aria-label="Primary">
+      <a href="docs/">Docs</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a class="nav-hide-sm" href="https://github.com/rhenium-lang/libs" rel="noopener">Libs</a>
+      <a class="nav-cta" href="https://github.com/rhenium-lang/rhenium" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <!-- Above-the-Fold Hero -->
+  <section class="hero">
+    <div class="shell">
+      <div class="hero-grid">
+        <div>
+          <p class="eyebrow">A Verified Systems Language for C and C++ Projects</p>
+          <h1 class="hero-h1">Prove the bounds.<br>Drop the checks<span class="dot">.</span></h1>
+          <p class="hero-thesis">Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds and no integer overflows, the code doesn't compile.</p>
+          <p class="hero-sub">Compiles to a plain C/C++ object file and header—with <a class="inline-accent" href="#proof-to-assembly">zero compiler-inserted bounds checks</a> and <a class="inline-accent" href="#c-interop">no Rhenium runtime library</a>.</p>
+        </div>
+
+        <div class="film-stage" aria-label="Launch film preview">
+          <div class="film-viewport">
+            <video data-hero-loop poster="assets/media/rotor-poster.jpg" muted loop playsinline preload="none" width="1280" height="536" aria-label="Machined rhenium-alloy turbine rotor preview loop">
+              <source data-src="assets/media/rotor-loop.webm" type="video/webm">
+              <source data-src="assets/media/rotor-loop.mp4" type="video/mp4">
+              <img src="assets/media/rotor-poster.jpg" alt="Machined rhenium-alloy turbine rotor with heated cooling pores" width="1280" height="536">
+            </video>
+          </div>
+          <div class="film-caption-bar">
+            <span class="film-tag">Element 75 · 3,186 °C</span>
+            <div class="film-actions">
+              <a class="btn-film-ghost" href="assets/media/tech-34s.mp4" data-open-film="tech">▶ 34s demo</a>
+              <a class="btn-film-ghost" href="assets/media/seated-28s.mp4" data-open-film="seated">28s film</a>
+              <button class="btn-loop-toggle js-only" type="button" data-loop-toggle aria-pressed="false" aria-label="Pause background loop">Pause</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TERMINAL | AGENT Switcher (Terminal default) -->
+      <div class="install-box" data-install-box>
+        <div class="install-head">
+          <div class="install-tabs" role="group" aria-label="Setup mode">
+            <button class="install-tab" type="button" aria-pressed="true" data-inst-tab="terminal">Terminal</button>
+            <button class="install-tab" type="button" aria-pressed="false" data-inst-tab="agent">Agent</button>
+          </div>
+          <div class="install-links">
+            <span class="inst-meta">v0.1, pre-stable · Linux x86-64 &amp; AArch64 · sequential &amp; SIMD</span>
+            <span class="inst-sep" aria-hidden="true">·</span>
+            <a class="inst-link" href="https://github.com/rhenium-lang/rhenium/releases" rel="noopener">Linux tarballs ↗</a>
+            <a class="inst-primary" href="docs/getting-started/installation.html">Get started →</a>
+          </div>
+        </div>
+        <div class="install-body">
+          <pre class="install-cmd"><span class="install-prompt" data-inst-prompt>$</span><code data-inst-code>git clone https://github.com/rhenium-lang/rhenium &amp;&amp; cd rhenium &amp;&amp; make -j$(nproc)</code></pre>
+          <button class="btn-copy js-only" type="button" data-inst-copy>Copy</button>
+        </div>
+      </div>
+
+      <!-- 4 Core Guarantees -->
+      <div class="moats" aria-label="Core engineering guarantees">
+        <div class="moat">
+          <p class="moat-k"><span class="moat-num">01</span>If it isn't proved, it doesn't compile</p>
+          <p class="moat-d">Out-of-bounds accesses, integer overflow, bad shifts, division by zero, and use-after-scope stop the build. Opt-outs are explicit: <code>wrapping { ... }</code> for modular math, <code>unsafe { ... }</code> for raw pointers and C calls.</p>
+        </div>
+        <div class="moat">
+          <p class="moat-k"><span class="moat-num">02</span>Your own rules, proved too</p>
+          <p class="moat-d">State what callers must supply and what functions guarantee. Verified at every Rhenium call site with zero runtime assertions.</p>
+        </div>
+        <div class="moat">
+          <p class="moat-k"><span class="moat-num">03</span>Proofs you can check yourself</p>
+          <p class="moat-d">Built-in SMT solver (no external Z3/cvc5 install). Export a proof certificate and verify it offline with an independent checker—no LLVM or solver required.</p>
+        </div>
+        <div class="moat">
+          <p class="moat-k"><span class="moat-num">04</span>Links straight into C and C++</p>
+          <p class="moat-d">Ships an ordinary object file and C/C++ header. Pure slice code like the example below emits zero undefined symbols—no GC, unwinder, or support library.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Module 01: Proof -> Assembly Live Scrubber -->
+  <section class="shell module" id="proof-to-assembly" aria-labelledby="m1-h">
+    <div class="rail">
+      <p class="mod-label">01 / Proof → Assembly</p>
+      <h2 class="mod-title" id="m1-h">Four bytes.<br>Three instructions.</h2>
+      <p class="mod-thesis">The obvious guard, <code>off + 4 &lt;= pkt.len</code>, can overflow and let a bad offset through. Rhenium rejects it with the failing input—fix the contract, and it compiles to the same three x86-64 instructions as unchecked C, with every Rhenium call site proved.</p>
+      <p class="mod-note"><strong>Where did the bounds check go?</strong> To the caller. Untrusted input still validates once at entry; Rhenium callers prove preconditions statically, while foreign C callers must uphold them (violating them is UB).</p>
+      <div class="mod-links">
+        <a href="docs/concepts/01-prover-and-obligations.html">How the prover works →</a>
+        <a href="docs/tutorials/01-exact-types-and-contracts.html">Contracts tutorial →</a>
+      </div>
+    </div>
+
+    <div class="exhibit" data-m1>
+      <div class="ex-bar">
+        <div class="ex-tabs" role="group" aria-label="Proof progression">
+          <button class="ex-tab" type="button" aria-pressed="false" data-m1-stop="0">1. Guard Overflow</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m1-stop="1">2. Off-by-One</button>
+          <button class="ex-tab is-proved" type="button" aria-pressed="true" data-m1-stop="2">3. Proved · 6 Bytes</button>
+        </div>
+        <div class="ex-pills">
+          <span class="status-pill ok" data-m1-pill>PROVED · exit 0</span>
+          <button class="pill-btn js-only" type="button" data-m1-copy>Copy .rhn</button>
+        </div>
+      </div>
+
+      <div class="m1-split">
+        <div class="m1-left">
+          <div class="code-pane" data-m1-code>
+            <div class="cl"><span class="ln">1</span><span class="ct"><span class="tk-kw">module</span> net.frame;</span></div>
+            <div class="cl"><span class="ln">2</span><span class="ct"></span></div>
+            <div class="cl"><span class="ln">3</span><span class="ct"><span class="tk-kw">pub</span> <span class="tk-ty">u32</span> <span class="tk-fn">read_be32</span>(<span class="tk-kw">const</span> <span class="tk-ty">u8</span>[] pkt, <span class="tk-ty">usize</span> off)</span></div>
+            <div class="cl hl-ok"><span class="ln">4</span><span class="ct"><span class="tk-kw">requires</span> pkt.len &gt;= <span class="tk-nm">4</span></span></div>
+            <div class="cl hl-ok"><span class="ln">5</span><span class="ct"><span class="tk-kw">requires</span> off &lt;= pkt.len - <span class="tk-nm">4</span></span></div>
+            <div class="cl"><span class="ln">6</span><span class="ct">{</span></div>
+            <div class="cl"><span class="ln">7</span><span class="ct">    <span class="tk-ty">u32</span> b0 = <span class="tk-ty">u32</span>(pkt[off]);</span></div>
+            <div class="cl"><span class="ln">8</span><span class="ct">    <span class="tk-ty">u32</span> b1 = <span class="tk-ty">u32</span>(pkt[off + <span class="tk-nm">1</span>]);</span></div>
+            <div class="cl"><span class="ln">9</span><span class="ct">    <span class="tk-ty">u32</span> b2 = <span class="tk-ty">u32</span>(pkt[off + <span class="tk-nm">2</span>]);</span></div>
+            <div class="cl hl-ok"><span class="ln">10</span><span class="ct">    <span class="tk-ty">u32</span> b3 = <span class="tk-ty">u32</span>(pkt[off + <span class="tk-nm">3</span>]);</span></div>
+            <div class="cl"><span class="ln">11</span><span class="ct">    <span class="tk-kw">return</span> (b0 &lt;&lt; <span class="tk-nm">24</span>) | (b1 &lt;&lt; <span class="tk-nm">16</span>) | (b2 &lt;&lt; <span class="tk-nm">8</span>) | b3;</span></div>
+            <div class="cl"><span class="ln">12</span><span class="ct">}</span></div>
+          </div>
+          <div class="m1-scrub js-only">
+            <label for="m1-range">Scrub proof</label>
+            <input id="m1-range" type="range" min="0" max="2" step="1" value="2" aria-label="Scrub proof" aria-valuetext="Step 3 of 3: Proved, 6 bytes">
+          </div>
+        </div>
+
+        <div class="m1-right" data-m1-out>
+          <div class="byte-strip">
+            <span>Proved in bounds:</span>
+            <span class="bcell ok">+0</span><span class="bcell ok">+1</span><span class="bcell ok">+2</span><span class="bcell ok">+3</span>
+          </div>
+          <div class="asm-box">
+            <div class="asm-hdr"><span>read_be32 · x86-64 -O2</span><span class="proved-txt">3 insns · 6 bytes</span></div>
+            <div class="asm-ln"><span class="asm-off">0:</span><span class="asm-op">mov</span><span class="asm-args"><span class="asm-rg">eax</span>, DWORD PTR [<span class="asm-rg">rdi</span>+<span class="asm-rg">rdx</span>*1]</span><span class="asm-cm">; 8b 04 17</span></div>
+            <div class="asm-ln"><span class="asm-off">3:</span><span class="asm-op">bswap</span><span class="asm-args"><span class="asm-rg">eax</span></span><span class="asm-cm">; 0f c8</span></div>
+            <div class="asm-ln"><span class="asm-off">5:</span><span class="asm-op">ret</span><span class="asm-args"></span><span class="asm-cm">; c3</span></div>
+          </div>
+          <div class="reg-row" aria-label="System V ABI register usage">
+            <span class="reg-chip">rdi · pkt.ptr</span>
+            <span class="reg-chip">rdx · off</span>
+            <span class="reg-chip unused">rsi<span> · pkt.len · never read</span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="ex-foot">
+        <span>Reproduce:<code data-m1-cmd>rheniumc --check --minimal-tcb net/frame.rhn &amp;&amp;
+rheniumc -O2 --emit-obj=frame.o net/frame.rhn</code></span>
+        <span class="ex-meta">Recorded · rheniumc v0.1.0 · x86-64</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Module 02: Interactive Benchmark Explorer -->
+  <section class="shell module" id="benchmarks" aria-labelledby="m2-h">
+    <div class="rail">
+      <p class="mod-label">02 / Performance</p>
+      <h2 class="mod-title" id="m2-h">Parity is the baseline. Proofs sometimes buy more.</h2>
+      <p class="mod-thesis">We compared six kernels with C versions built by Clang on the same LLVM version. On the headline datasets, one takes 10.8% less time and the other five land within 0.3%. We also show where C wins.</p>
+      <p class="mod-note"><strong>Methodology:</strong> Elapsed time, lower is faster. Single thread on one pinned core of an Intel Xeon Silver 4110 (36 balanced blocks), shared LLVM 21.1.3 backend (<code>libLLVM.so.21.1</code>).</p>
+      <div class="mod-links">
+        <a href="https://github.com/rhenium-lang/benchmarks" rel="noopener">rhenium-lang/benchmarks ↗</a>
+        <a href="docs/#performance">Full tables &amp; caveats →</a>
+      </div>
+    </div>
+
+    <div class="exhibit" data-m2>
+      <div class="ex-bar">
+        <div class="ex-tabs" role="group" aria-label="Benchmark suite">
+          <button class="ex-tab" type="button" aria-pressed="true" data-m2-tab="parity">Matched Kernels</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m2-tab="beyond">Where Proofs Help</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m2-tab="zlib">Scalar Zlib</button>
+        </div>
+        <div class="ex-pills" data-m2-controls>
+          <button class="pill-btn js-only" type="button" aria-pressed="false" data-m2-all10>All 10 datasets</button>
+        </div>
+      </div>
+
+      <div class="bench-body" data-m2-body>
+        <div class="bench-lead">
+          <p class="bench-headline"><code>base64_decode</code> takes 10.8% less time (0.892×, via verified <code>add nuw</code> induction). The other five point estimates shown here are within 0.3% of Clang -O2.</p>
+          <span class="bench-axis-note">← faster · 1.000× Clang 21.1.3 -O2</span>
+        </div>
+        <div class="bench-svg-wrap">
+          <svg class="bench-svg" viewBox="0 0 800 226" role="img" aria-label="Matched kernels elapsed time relative to Clang -O2 dot-and-whisker chart">
+            <rect x="503.0" y="22" width="37.1" height="176" fill="#232a35"/>
+            <line x1="527.0" y1="18" x2="527.0" y2="200" stroke="#7f8d9e" stroke-dasharray="4 3"/>
+            <text x="200" y="14" fill="#adb9c7" font-family="IBM Plex Mono, monospace" font-size="11">0.85×</text>
+            <text x="363.5" y="14" fill="#adb9c7" font-family="IBM Plex Mono, monospace" font-size="11" text-anchor="middle">0.925×</text>
+            <text x="527.0" y="14" fill="#f3f5f7" font-family="IBM Plex Mono, monospace" font-size="11" text-anchor="middle">1.000× Clang</text>
+            <text x="636" y="14" fill="#adb9c7" font-family="IBM Plex Mono, monospace" font-size="11" text-anchor="end">1.05×</text>
+            <g font-family="IBM Plex Mono, monospace" font-size="12">
+              <text x="8" y="46" fill="#f3f5f7">base64_decode</text>
+              <line x1="280.7" y1="42" x2="295.9" y2="42" stroke="#68b5ff" stroke-width="2.4"/>
+              <circle cx="291.6" cy="42" r="5" fill="#68b5ff"/>
+              <text x="792" y="46" fill="#68b5ff" text-anchor="end">0.892× [0.887, 0.894]</text>
+
+              <text x="8" y="74" fill="#e7ebf0">crc32_scalar</text>
+              <line x1="483.4" y1="70" x2="551.0" y2="70" stroke="#8fa3b8" stroke-width="2.4"/>
+              <circle cx="527.0" cy="70" r="4.2" fill="#8fa3b8"/>
+              <text x="792" y="74" fill="#adb9c7" text-anchor="end">1.000× [0.980, 1.011]</text>
+
+              <text x="8" y="102" fill="#e7ebf0">adler32_scalar</text>
+              <line x1="511.7" y1="98" x2="557.5" y2="98" stroke="#8fa3b8" stroke-width="2.4"/>
+              <circle cx="527.0" cy="98" r="4.2" fill="#8fa3b8"/>
+              <text x="792" y="102" fill="#adb9c7" text-anchor="end">1.000× [0.993, 1.014]</text>
+
+              <text x="8" y="130" fill="#e7ebf0">utf8_validate (ASCII)</text>
+              <line x1="522.6" y1="126" x2="537.9" y2="126" stroke="#8fa3b8" stroke-width="2.4"/>
+              <circle cx="531.4" cy="126" r="4.2" fill="#8fa3b8"/>
+              <text x="792" y="130" fill="#adb9c7" text-anchor="end">1.002× [0.998, 1.005]</text>
+
+              <text x="8" y="158" fill="#e7ebf0">binary_search (2K)</text>
+              <line x1="509.6" y1="154" x2="557.5" y2="154" stroke="#8fa3b8" stroke-width="2.4"/>
+              <circle cx="533.5" cy="154" r="4.2" fill="#8fa3b8"/>
+              <text x="792" y="158" fill="#adb9c7" text-anchor="end">1.003× [0.992, 1.014]</text>
+
+              <text x="8" y="186" fill="#e7ebf0">png_paeth (grad)</text>
+              <line x1="518.3" y1="182" x2="548.8" y2="182" stroke="#8fa3b8" stroke-width="2.4"/>
+              <circle cx="533.5" cy="182" r="4.2" fill="#8fa3b8"/>
+              <text x="792" y="186" fill="#adb9c7" text-anchor="end">1.003× [0.996, 1.010]</text>
+            </g>
+            <text x="400" y="218" fill="#adb9c7" font-family="IBM Plex Mono, monospace" font-size="11" text-anchor="middle">Shaded band: measurement noise — identical Clang code timed against itself gave 0.989×–1.006×</text>
+          </svg>
+        </div>
+        <div class="bench-mobile-list" aria-label="Matched kernels results">
+          <div class="bm-row"><div class="bm-top"><code>base64_decode</code><strong class="bm-fast">0.892×</strong></div><div class="bm-ci">95% CI [0.887, 0.894] · 10.8% less time</div></div>
+          <div class="bm-row"><div class="bm-top"><code>crc32_scalar</code><strong>1.000×</strong></div><div class="bm-ci">95% CI [0.980, 1.011]</div></div>
+          <div class="bm-row"><div class="bm-top"><code>adler32_scalar</code><strong>1.000×</strong></div><div class="bm-ci">95% CI [0.993, 1.014]</div></div>
+          <div class="bm-row"><div class="bm-top"><code>utf8_validate (ASCII)</code><strong>1.002×</strong></div><div class="bm-ci">95% CI [0.998, 1.005]</div></div>
+          <div class="bm-row"><div class="bm-top"><code>binary_search (2K)</code><strong>1.003×</strong></div><div class="bm-ci">95% CI [0.992, 1.014]</div></div>
+          <div class="bm-row"><div class="bm-top"><code>png_paeth (grad)</code><strong>1.003×</strong></div><div class="bm-ci">95% CI [0.996, 1.010]</div></div>
+        </div>
+        <p class="bench-caveat"><strong>Skylake-AVX512:</strong> Tuned for Skylake-AVX512, all six kernels stay faster than Clang or within 0.8% of it (<code>0.897×–1.008×</code>). All verified under <code>--minimal-tcb</code> with zero compiler-inserted bounds checks.</p>
+      </div>
+
+      <div class="ex-foot">
+        <span>Suite: <code>github.com/rhenium-lang/benchmarks</code> · Clang 21.1.3 -O2 · Xeon Silver 4110</span>
+        <span class="ex-meta">0 compiler-inserted bounds checks</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Module 03: Compile-Time secret Constant-Time Lab -->
+  <section class="shell module" id="constant-time" aria-labelledby="m3-h">
+    <div class="rail">
+      <p class="mod-label">03 / Constant-Time</p>
+      <h2 class="mod-title" id="m3-h">A secret-dependent branch is a type error.</h2>
+      <p class="mod-thesis">Mark sensitive bytes <code>secret</code>. Rhenium rejects secret branches, memory indices, division, and secret shift counts before codegen.</p>
+      <p class="mod-note"><strong>What this doesn't cover:</strong> Checked on source and IR operations (<code>ct_select</code> lowers to a branchless mask behind an optimizer barrier). Final machine codegen and CPU microarchitecture remain outside this model—inspect assembly for high-stakes crypto.</p>
+      <div class="mod-links">
+        <a href="docs/concepts/05-constant-time-model.html">Constant-time model →</a>
+        <a href="docs/api/chacha20_poly1305.html">ChaCha20-Poly1305 API →</a>
+      </div>
+    </div>
+
+    <div class="exhibit" data-m3>
+      <div class="ex-bar">
+        <div class="ex-tabs" role="group" aria-label="Constant-time implementation">
+          <button class="ex-tab" type="button" aria-pressed="true" data-m3-mode="bug">if (Early Exit)</button>
+          <button class="ex-tab is-proved" type="button" aria-pressed="false" data-m3-mode="fixed">ct_select (Fixed Work)</button>
+        </div>
+        <span class="status-pill err" data-m3-pill>REJECTED · exit 1</span>
+      </div>
+
+      <div class="m3-split">
+        <div class="m3-left">
+          <div class="code-pane" data-m3-code>
+            <div class="cl"><span class="ln">1</span><span class="ct"><span class="tk-kw">module</span> crypto.mac;</span></div>
+            <div class="cl"><span class="ln">2</span><span class="ct"></span></div>
+            <div class="cl"><span class="ln">3</span><span class="ct"><span class="tk-kw">pub</span> <span class="tk-ty">u8</span> <span class="tk-fn">tag_equal</span>(</span></div>
+            <div class="cl"><span class="ln">4</span><span class="ct">    <span class="tk-kw">const secret</span> <span class="tk-ty">u8</span>[] a,</span></div>
+            <div class="cl"><span class="ln">5</span><span class="ct">    <span class="tk-kw">const secret</span> <span class="tk-ty">u8</span>[] b)</span></div>
+            <div class="cl"><span class="ln">6</span><span class="ct"><span class="tk-kw">requires</span> a.len == <span class="tk-nm">16</span> &amp;&amp; b.len == <span class="tk-nm">16</span></span></div>
+            <div class="cl"><span class="ln">7</span><span class="ct">{</span></div>
+            <div class="cl"><span class="ln">8</span><span class="ct">    <span class="tk-kw">for</span> (<span class="tk-ty">usize</span> i = <span class="tk-nm">0</span>; i &lt; <span class="tk-nm">16</span>; i++)</span></div>
+            <div class="cl"><span class="ln">9</span><span class="ct">    <span class="tk-kw">decreases</span> <span class="tk-nm">16</span> - i {</span></div>
+            <div class="cl hl-err"><span class="ln">10</span><span class="ct">        <span class="tk-kw">if</span> (<span class="tk-er">a[i] != b[i]</span>) { <span class="tk-kw">return</span> <span class="tk-nm">0</span>; }</span></div>
+            <div class="cl"><span class="ln">11</span><span class="ct">    }</span></div>
+            <div class="cl"><span class="ln">12</span><span class="ct">    <span class="tk-kw">return</span> <span class="tk-nm">1</span>;</span></div>
+            <div class="cl"><span class="ln">13</span><span class="ct">}</span></div>
+          </div>
+          <div class="slider-bar js-only">
+            <label for="m3-byte">Differing byte index: <strong class="ink-strong" data-m3-idx>3</strong></label>
+            <input id="m3-byte" type="range" min="0" max="15" step="1" value="3">
+          </div>
+        </div>
+
+        <div class="m3-right" data-m3-out>
+          <div class="diag-box">
+            <div class="diag-err">mac.rhn:10:13: error[type]: cannot branch on `secret` condition in `if`</div>
+            <div class="diag-sub">= note: use constant-time `ct_select(cond, a, b)` or `vselect(mask, a, b)` instead</div>
+          </div>
+          <div class="trace-card">
+            <div class="trace-hdr"><span>Source operations</span><span class="ember-txt">Early exit leaks index 3</span></div>
+            <div class="trace-row">
+              <span>Input A</span>
+              <div class="trace-cells" data-m3-a>
+                <span class="tcell run-err"></span><span class="tcell run-err"></span><span class="tcell run-err"></span><span class="tcell hit"></span>
+                <span class="tcell"></span><span class="tcell"></span><span class="tcell"></span><span class="tcell"></span>
+                <span class="tcell"></span><span class="tcell"></span><span class="tcell"></span><span class="tcell"></span>
+                <span class="tcell"></span><span class="tcell"></span><span class="tcell"></span><span class="tcell"></span>
+              </div>
+              <span class="trace-cnt ember-txt">4 / 16</span>
+            </div>
+            <div class="trace-row">
+              <span>Input B</span>
+              <div class="trace-cells" data-m3-b>
+                <span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span>
+                <span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span>
+                <span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span>
+                <span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span><span class="tcell run-ok"></span>
+              </div>
+              <span class="trace-cnt muted-txt">16 / 16</span>
+            </div>
+            <div class="trace-foot">Conceptual source iterations (not hardware timing).</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ex-foot">
+        <span>Reproduce:<code data-m3-cmd>rheniumc --check crypto/mac.rhn</code></span>
+        <span class="ex-meta">Recorded · rheniumc v0.1.0 · x86-64</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Module 04: 3-Layer .rhcert v5 Proof-Kernel Inspector -->
+  <section class="shell module" id="proof-kernel" aria-labelledby="m4-h">
+    <div class="rail">
+      <p class="mod-label">04 / Proof Kernel</p>
+      <h2 class="mod-title" id="m4-h">Don't trust the prover. Replay the proof.</h2>
+      <p class="mod-thesis">Export a proof certificate and verify it offline with a separate checker that links neither LLVM nor the SMT solver. A bug in the prover cannot slip an invalid witness past it.</p>
+      <p class="mod-note"><strong>What you still trust:</strong> The parser, type/alias/<code>secret</code> checker, IR lowering, LLVM, and the proof checkers (~33.9k LOC C++17). Layers 1–2 replay offline via <code>rhenium-verify-cert --minimal-tcb</code>; Layer 3 checks module-bound coverage via <code>rheniumc --verify-certificate</code>.</p>
+      <div class="mod-links">
+        <a href="assets/artifacts/gcd.rhcert" download>Download gcd.rhcert (190 B) ↓</a>
+        <a href="docs/concepts/02-proof-kernel-and-tcb.html">Proof Kernel &amp; TCB →</a>
+      </div>
+    </div>
+
+    <div class="exhibit" data-m4>
+      <div class="ex-bar">
+        <div class="ex-tabs" role="group" aria-label="Certificate tamper scenarios">
+          <button class="ex-tab is-proved" type="button" aria-pressed="true" data-m4-case="orig">Original</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m4-case="checksum">1. Flip Raw Byte</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m4-case="witness">2. Alter Witness + Reseal</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m4-case="irhash">3. Alter ir_hash + Reseal</button>
+        </div>
+        <span class="status-pill ok" data-m4-pill>VERIFIED · 3.7 ms</span>
+      </div>
+
+      <div class="m4-body" data-m4-body>
+        <div class="hex-panel">
+          <div class="hex-hdr">
+            <span>examples/gcd.rhcert · 190 B · proves gcd never divides by zero</span>
+            <span>ir_hash = sha256:98bb0dc9…20d01d69</span>
+          </div>
+          <div class="hex-row"><span class="hex-off">0x00</span><span class="hex-bytes"><span class="hb-magic">52 43 52 54</span> <span class="hb-ver">05 00 00 00</span> <span class="hb-hash">98 bb 0d c9 4e 43 bb c9</span></span><span class="hex-tag">File magic ("RCRT") · v5 · module hash[0..7]</span></div>
+          <div class="hex-row"><span class="hex-off">0x78</span><span class="hex-bytes">00 00 00 00 00 00 00 ff ff ff ff ff ff ff ff 00</span><span class="hex-tag">divisor_nonzero interval witness</span></div>
+          <div class="hex-row"><span class="hex-off">0x9e</span><span class="hex-bytes">eb df 55 b1 30 8f c3 09 …</span><span class="hex-tag">trailing SHA-256 file checksum</span></div>
+        </div>
+
+        <div class="layers-grid">
+          <div class="layer-card pass">
+            <div class="layer-num">Layer 1 · Offline File Integrity</div>
+            <div class="layer-name">SHA-256 File Checksum</div>
+            <div class="layer-status">✓ PASS · intact (ebdf55b1…)</div>
+          </div>
+          <div class="layer-card pass">
+            <div class="layer-num">Layer 2 · Offline Kernel</div>
+            <div class="layer-name">rhenium-verify-cert --minimal-tcb</div>
+            <div class="layer-status">✓ PASS · 1/1 elementary witness (3.7 ms)</div>
+          </div>
+          <div class="layer-card pass">
+            <div class="layer-num">Layer 3 · Module-Bound</div>
+            <div class="layer-name">rheniumc --verify-certificate</div>
+            <div class="layer-status">✓ PASS · 256-bit ir_hash matches module</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ex-foot">
+        <span>Reproduce:<code data-m4-cmd>rheniumc --check --minimal-tcb --emit-certificate=gcd.rhcert examples/gcd.rhn &amp;&amp;
+rhenium-verify-cert --minimal-tcb gcd.rhcert</code></span>
+        <span class="ex-meta">Recorded · rhenium-verify-cert v0.1.0</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Module 05: Zero-Runtime C/C++ Drop-In Explorer -->
+  <section class="shell module" id="c-interop" aria-labelledby="m5-h">
+    <div class="rail">
+      <p class="mod-label">05 / C/C++ Drop-In</p>
+      <h2 class="mod-title" id="m5-h">Ship an object file,<br>not a runtime.</h2>
+      <p class="mod-thesis">Your C or C++ build sees an ordinary object file and generated header (with <code>extern "C"</code> guards). Link them as you would any other library.</p>
+      <p class="mod-note"><strong>Link dependencies:</strong> The pure slice example here has zero undefined symbols. Allocation, hosted I/O, and some float or wide-integer operations pull in standard platform symbols (and optional <code>std.io</code>/<code>std.os</code> opt into the small C11 OS shim), and LLVM may emit helpers such as <code>memcpy</code>. C callers must uphold every contract in the header—violating one is UB.</p>
+      <div class="mod-links">
+        <a href="docs/concepts/04-portable-assembly-model.html#no-rhenium-runtime-library-object-symbol-footprint">Full symbol table →</a>
+        <a href="docs/tutorials/06-c-porting-and-interop.html">C porting guide →</a>
+      </div>
+    </div>
+
+    <div class="exhibit" data-m5>
+      <div class="ex-bar">
+        <div class="ex-tabs" role="group" aria-label="Interop artifacts">
+          <button class="ex-tab" type="button" aria-pressed="true" data-m5-file="rhn">first.rhn</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m5-file="hdr">first.h</button>
+          <button class="ex-tab" type="button" aria-pressed="false" data-m5-file="caller">caller.c</button>
+        </div>
+        <div class="ex-pills" role="group" aria-label="Feature footprint selector">
+          <button class="pill-btn proved" type="button" aria-pressed="true" data-m5-feat="pure">Pure Slice</button>
+          <button class="pill-btn" type="button" aria-pressed="false" data-m5-feat="alloc">Fallible Alloc</button>
+          <button class="pill-btn" type="button" aria-pressed="false" data-m5-feat="io">Hosted I/O</button>
+        </div>
+      </div>
+
+      <div class="m5-split">
+        <div class="m5-left">
+          <div class="code-pane" data-m5-code>
+            <div class="cl"><span class="ln">1</span><span class="ct"><span class="tk-kw">module</span> net.frame;</span></div>
+            <div class="cl"><span class="ln">2</span><span class="ct"></span></div>
+            <div class="cl"><span class="ln">3</span><span class="ct"><span class="tk-kw">export c</span> <span class="tk-ty">u32</span> <span class="tk-fn">read_be32_c</span>(<span class="tk-kw">noalias const</span> <span class="tk-ty">u8</span>[] pkt, <span class="tk-ty">usize</span> off)</span></div>
+            <div class="cl"><span class="ln">4</span><span class="ct"><span class="tk-kw">requires</span> pkt.len &gt;= <span class="tk-nm">4</span></span></div>
+            <div class="cl"><span class="ln">5</span><span class="ct"><span class="tk-kw">requires</span> off &lt;= pkt.len - <span class="tk-nm">4</span></span></div>
+            <div class="cl"><span class="ln">6</span><span class="ct">{</span></div>
+            <div class="cl"><span class="ln">7</span><span class="ct">    <span class="tk-kw">return</span> <span class="tk-fn">load_be32</span>(pkt, off);</span></div>
+            <div class="cl"><span class="ln">8</span><span class="ct">}</span></div>
+          </div>
+          <div class="code-caption" data-m5-cap><code>noalias</code>: caller promises no other pointer overlaps this buffer (like C <code>restrict</code>).</div>
+        </div>
+
+        <div class="m5-right">
+          <div class="nm-terminal" data-m5-nm>
+            <div class="nm-cmd">$ <strong>nm -u</strong> first.o</div>
+            <div class="nm-empty">✓ 0 undefined symbols</div>
+            <div class="nm-sub">6 bytes .text · no GC · no unwinder · no Rhenium runtime library</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ex-foot">
+        <span>Build:<code data-m5-cmd>rheniumc -O2 --emit-header=first.h --emit-obj=first.o first.rhn &amp;&amp; nm -u first.o</code></span>
+        <span class="ex-meta">Recorded · Linux x86-64 ELF</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Where Rhenium Fits -->
+  <section class="shell compare-section" id="where-rhenium-fits" aria-labelledby="fit-h">
+    <div class="compare-head">
+      <p class="mod-label">Positioning</p>
+      <h2 class="mod-title" id="fit-h">Where Rhenium fits.</h2>
+      <p class="mod-thesis fit-lead">Use Rhenium for the small, exposed parts of a C or C++ system: parsers, codecs, and crypto. Keep the rest of your codebase.</p>
+    </div>
+
+    <div class="table-scroll-hint" aria-hidden="true">Scroll table horizontally →</div>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Language comparison">
+      <table class="fit-table">
+        <thead>
+          <tr>
+            <th scope="col">Dimension</th>
+            <th scope="col" class="col-rhn">Rhenium</th>
+            <th scope="col">Unchecked C / C++</th>
+            <th scope="col">Rust</th>
+            <th scope="col">Wuffs</th>
+            <th scope="col">SPARK / Verus / Dafny</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Bounds &amp; overflow</th>
+            <td class="col-rhn">Proved statically at compile time; compilation fails on unproved accesses or overflow outside <code>wrapping</code>.</td>
+            <td>Unchecked by default; relies on programmer discipline or runtime sanitizers.</td>
+            <td>Bounds checked at runtime unless optimized out; overflow panics in debug and wraps in release by default.</td>
+            <td>Proved statically at compile time; zero bounds checks in generated C codecs.</td>
+            <td>Also prove bounds and overflow statically; more mature with broader ecosystems.</td>
+          </tr>
+          <tr>
+            <th scope="row">Contracts &amp; specs</th>
+            <td class="col-rhn">Preconditions, postconditions, invariants, and lemmas checked statically at zero runtime cost.</td>
+            <td>Runtime <code>assert</code> or unchecked comments and attributes.</td>
+            <td>Runtime assertions/panics; formal contracts require external tools like Verus or Kani.</td>
+            <td>Facts and bounds assertions focused on safe file-format decoding; no general postcondition/lemma prover.</td>
+            <td>Rich specification languages and modular contract verification.</td>
+          </tr>
+          <tr>
+            <th scope="row">Independent audit</th>
+            <td class="col-rhn">Exports offline-checkable proof certificates plus optional structural-safety &amp; loop-free SMT translation validation; parser, type/secret checker, lowering, LLVM, and checkers (~33.9k LOC) remain trusted.</td>
+            <td>No proof certificate emitted by standard compilers.</td>
+            <td>No exported proof; compiler frontend and LLVM are trusted.</td>
+            <td>Readable generated C output; trusts the Wuffs transpiler and downstream C compiler.</td>
+            <td>Typically trust an external SMT solver or verification toolchain.</td>
+          </tr>
+          <tr>
+            <th scope="row">Constant-time &amp; SIMD</th>
+            <td class="col-rhn">Type system rejects branches and indexing on <code>secret</code> data; portable SIMD and runtime <code>cpu_has</code> dispatch (compile-time target-feature checks).</td>
+            <td>Manual intrinsics and assembly barriers; no secret taint typing.</td>
+            <td>SIMD available; constant-time relies on libraries and manual inspection.</td>
+            <td>Targeted SIMD via C intrinsics; no constant-time secret type system.</td>
+            <td>Specialized frameworks exist (e.g., Jasmin, Fiat-Crypto) alongside general verifiers.</td>
+          </tr>
+          <tr>
+            <th scope="row">C/C++ deployment</th>
+            <td class="col-rhn">Drop-in native object file and C/C++ header; zero undefined symbols for pure slice code like the example above; sequential &amp; SIMD focus in v0.1.</td>
+            <td>Native C/C++ ABI baseline.</td>
+            <td>FFI supported; often carries panic, unwind, or Cargo toolchain conventions.</td>
+            <td>Transpiles to hermetic single-file C library; mature production codec suite.</td>
+            <td>Varies by tool—from direct C/Ada codegen to extracted runtimes.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Closing Install Band -->
+  <section class="shell close-band" aria-labelledby="close-h">
+    <div class="close-head">
+      <div>
+        <p class="mod-label">Get Started</p>
+        <h2 class="mod-title" id="close-h">Verify your first module.</h2>
+      </div>
+    </div>
+
+    <div class="install-box" data-install-box>
+      <div class="install-head">
+        <div class="install-tabs" role="group" aria-label="Setup mode">
+          <button class="install-tab" type="button" aria-pressed="true" data-inst-tab="terminal">Terminal</button>
+          <button class="install-tab" type="button" aria-pressed="false" data-inst-tab="agent">Agent</button>
+        </div>
+        <div class="install-links">
+          <a class="inst-link" href="docs/getting-started/installation.html">Full build guide →</a>
+          <span class="inst-sep" aria-hidden="true">·</span>
+          <a class="inst-link" href="https://github.com/rhenium-lang/rhenium/releases" rel="noopener">Prebuilt tarballs ↗</a>
+        </div>
+      </div>
+      <div class="install-body">
+        <pre class="install-cmd"><span class="install-prompt" data-inst-prompt>$</span><code data-inst-code>git clone https://github.com/rhenium-lang/rhenium &amp;&amp; cd rhenium &amp;&amp; make -j$(nproc)</code></pre>
+        <button class="btn-copy js-only" type="button" data-inst-copy>Copy</button>
+      </div>
+    </div>
+
+    <div class="close-links">
+      <a class="close-card" href="docs/">
+        <span class="close-card-t">Documentation →</span>
+        <span class="close-card-d">Tutorials, core concepts, and the full language reference.</span>
+      </a>
+      <a class="close-card" href="https://github.com/rhenium-lang/benchmarks" rel="noopener">
+        <span class="close-card-t">Benchmarks ↗</span>
+        <span class="close-card-d">Every result, including where C wins, with scripts to reproduce them.</span>
+      </a>
+      <a class="close-card" href="docs/concepts/02-proof-kernel-and-tcb.html">
+        <span class="close-card-t">Trust Model →</span>
+        <span class="close-card-d">What is proved, what is re-checked offline, and what you still trust.</span>
+      </a>
+      <a class="close-card" href="https://github.com/rhenium-lang/rhenium" rel="noopener">
+        <span class="close-card-t">GitHub ↗</span>
+        <span class="close-card-d">Source code, v0.1 releases, and issue tracker.</span>
+      </a>
+    </div>
+  </section>
+</main>
+
+<footer class="shell site-footer">
+  <span>Rhenium v0.1 · Apache-2.0 / MIT · Named for rhenium (element 75, melts at 3,186 °C).</span>
+  <span><a href="docs/">Docs</a> · <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a> · <a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs</a></span>
+</footer>
+
+<!-- Cinema Film Modal Player -->
+<dialog class="film-modal" data-film-modal aria-label="Rhenium launch films">
+  <div class="modal-bar">
+    <div class="ex-tabs" role="group" aria-label="Select film">
+      <button class="ex-tab" type="button" aria-pressed="true" data-film-tab="tech">Technical Walkthrough (0:34)</button>
+      <button class="ex-tab" type="button" aria-pressed="false" data-film-tab="seated">Launch Film (0:28)</button>
+    </div>
+    <button class="pill-btn modal-close" type="button" data-film-close autofocus>Close (Esc)</button>
+  </div>
+  <div class="modal-video-wrap">
+    <video data-modal-video controls playsinline preload="none" poster="assets/media/rotor-poster.jpg"></video>
+  </div>
+</dialog>
+
+<div class="sr-only" aria-live="polite" data-live-announce></div>
+</body>
+</html>

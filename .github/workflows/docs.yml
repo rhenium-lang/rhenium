@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "docs/landing/**"
       - "docs/site/**"
       - "spec/builtins.def"
       - "tools/gen_builtins.cpp"
@@ -78,8 +79,13 @@ jobs:
             printf '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
             (cd "$SITE" && find . -type f -name '*.html' | sed 's|^\./||' | LC_ALL=C sort) | while IFS= read -r rel; do
               [ "$rel" = "404.html" ] && continue
+              if grep -q 'http-equiv="refresh"' "$SITE/$rel"; then
+                continue
+              fi
               if [ "$rel" = "index.html" ]; then
                 printf '  <url><loc>https://rhenium-lang.org/</loc></url>\n'
+              elif [ "$rel" = "docs/index.html" ]; then
+                printf '  <url><loc>https://rhenium-lang.org/docs/</loc></url>\n'
               else
                 printf '  <url><loc>https://rhenium-lang.org/%s</loc></url>\n' "$rel"
               fi

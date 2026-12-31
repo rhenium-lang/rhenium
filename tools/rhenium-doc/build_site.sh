@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end Rhenium documentation site, Agent Markdown, and doctest builder (zero Python).
+# End-to-end Rhenium product landing page (`/`), `/docs/` manual, Agent Markdown,
+# static LSP hover cards, legacy redirects, and doctest builder (zero Python).
+#
 # Usage:
 #   RHENIUMC=/path/to/rheniumc RHENIUM_DOC=/path/to/rhenium-doc \
 #   RHENIUM_DOCTEST=/path/to/rhenium-doctest ./build_site.sh [OUT_ROOT]
@@ -55,6 +57,7 @@ fi
 
 for protected in \
   "$RHENIUM_ROOT/docs/site" \
+  "$RHENIUM_ROOT/docs/landing" \
   "$RHENIUM_ROOT/spec" \
   "$RHENIUM_ROOT/src" \
   "$RHENIUM_ROOT/std" \
@@ -116,10 +119,11 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 DOC_IR_DIR="$STAGE_DIR/docir"
 SITE_DIR="$STAGE_DIR/site"
+DOCS_OUT="$SITE_DIR/docs"
 AGENT_DIR="$STAGE_DIR/agent-docs"
 DOCTESTS_JSONL="$STAGE_DIR/doctests.jsonl"
 ANNOTATIONS_JSONL="$STAGE_DIR/annotations.jsonl"
-mkdir -p "$DOC_IR_DIR" "$SITE_DIR" "$AGENT_DIR"
+mkdir -p "$DOC_IR_DIR" "$SITE_DIR" "$DOCS_OUT" "$AGENT_DIR"
 
 # 1. Extract compiler-authoritative RHNDOC1 IR for std.*, libs/json/*, and showcase modules
 emit_dep_module() {
@@ -184,13 +188,14 @@ emit_dep_module "json.number" "json_number.docir" "$RHENIUM_ROOT/libs/json/numbe
   --emit-doc-ir="$DOC_IR_DIR/chacha20_poly1305.docir" \
   "$RHENIUM_ROOT/examples/chacha20_poly1305.rhn"
 
-# 2. Pass 1: Generate initial static site, Agent Markdown, and extract `doctests.jsonl`
+# 2. Pass 1: Generate 3-column documentation manual under `/docs/`, Agent Markdown, and `doctests.jsonl`
 "$RHENIUM_DOC" --build-site \
   --docs-dir "$RHENIUM_ROOT/docs/site" \
   --builtins "$RHENIUM_ROOT/spec/builtins.def" \
   --theme "$SCRIPT_DIR/theme" \
   --doc-ir-dir "$DOC_IR_DIR" \
-  --out-site "$SITE_DIR" \
+  --site-base "docs/" \
+  --out-site "$DOCS_OUT" \
   --out-agent "$AGENT_DIR" \
   --out-doctests "$DOCTESTS_JSONL"
 
@@ -204,28 +209,105 @@ if [[ "$SKIP_LSP_ANNOTATE" != "1" ]]; then
     --doctests "$DOCTESTS_JSONL" \
     --docs-dir "$RHENIUM_ROOT/docs/site" \
     --out "$ANNOTATIONS_JSONL"
-  SITE_P2="$STAGE_DIR/site.p2"
+  DOCS_P2="$STAGE_DIR/docs.p2"
   AGENT_P2="$STAGE_DIR/agent-docs.p2"
-  mkdir -p "$SITE_P2" "$AGENT_P2"
+  mkdir -p "$DOCS_P2" "$AGENT_P2"
   "$RHENIUM_DOC" --build-site \
     --docs-dir "$RHENIUM_ROOT/docs/site" \
     --builtins "$RHENIUM_ROOT/spec/builtins.def" \
     --theme "$SCRIPT_DIR/theme" \
     --doc-ir-dir "$DOC_IR_DIR" \
     --annotations "$ANNOTATIONS_JSONL" \
-    --out-site "$SITE_P2" \
+    --site-base "docs/" \
+    --out-site "$DOCS_P2" \
     --out-agent "$AGENT_P2" \
     --out-doctests "$DOCTESTS_JSONL"
-  rm -rf "$SITE_DIR" "$AGENT_DIR"
-  mv "$SITE_P2" "$SITE_DIR"
+  rm -rf "$DOCS_OUT" "$AGENT_DIR"
+  mv "$DOCS_P2" "$DOCS_OUT"
   mv "$AGENT_P2" "$AGENT_DIR"
 fi
+
+# 5. Mount full-bleed product landing page at `/` and shared root assets
+LANDING_SRC="$RHENIUM_ROOT/docs/landing"
+if [[ ! -f "$LANDING_SRC/index.html" ]]; then
+  echo "ERROR: missing product landing page '$LANDING_SRC/index.html'" >&2
+  exit 1
+fi
+mkdir -p "$SITE_DIR/assets/og" "$SITE_DIR/assets/fonts" "$SITE_DIR/assets/media" "$SITE_DIR/assets/artifacts"
+cp "$LANDING_SRC/index.html" "$SITE_DIR/index.html"
+cp "$LANDING_SRC/landing.css" "$SITE_DIR/assets/landing.css"
+cp "$LANDING_SRC/landing.js" "$SITE_DIR/assets/landing.js"
+if [[ -d "$LANDING_SRC/fonts" ]]; then
+  cp -a "$LANDING_SRC/fonts/." "$SITE_DIR/assets/fonts/"
+fi
+if [[ -d "$LANDING_SRC/media" ]]; then
+  cp -a "$LANDING_SRC/media/." "$SITE_DIR/assets/media/"
+fi
+if [[ -d "$LANDING_SRC/artifacts" ]]; then
+  cp -a "$LANDING_SRC/artifacts/." "$SITE_DIR/assets/artifacts/"
+fi
+cp "$SCRIPT_DIR/theme/favicon.svg" "$SITE_DIR/assets/favicon.svg"
+cp "$SCRIPT_DIR/theme/favicon-32.png" "$SITE_DIR/assets/favicon-32.png"
+if [[ -d "$SCRIPT_DIR/theme/og" ]]; then
+  cp -a "$SCRIPT_DIR/theme/og/." "$SITE_DIR/assets/og/"
+fi
+
+# Emit a fresh verifiable .rhcert v5 artifact directly from examples/gcd.rhn for download!
+"$RHENIUMC" --check --minimal-tcb \
+  --emit-certificate="$SITE_DIR/assets/artifacts/gcd.rhcert" \
+  "$RHENIUM_ROOT/examples/gcd.rhn"
+chmod 0644 "$SITE_DIR/assets/artifacts/gcd.rhcert"
+
+# 6. Mirror llms.txt (rewriting doc slugs under `docs/`) and llms-full.txt to site root
+if [[ -f "$DOCS_OUT/llms.txt" ]]; then
+  sed -E 's|\(([^):/][^)]*\.md)\)|(docs/\1)|g' "$DOCS_OUT/llms.txt" > "$SITE_DIR/llms.txt"
+fi
+if [[ -f "$DOCS_OUT/llms-full.txt" ]]; then
+  cp "$DOCS_OUT/llms-full.txt" "$SITE_DIR/llms-full.txt"
+fi
+
+# 7. Emit static HTML redirects from legacy top-level doc URLs -> `/docs/...` (zero broken bookmarks!)
+write_redirect() {
+  local stub_path="$1"
+  local target_rel="$2"
+  mkdir -p "$(dirname "$stub_path")"
+  cat > "$stub_path" <<EOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Moved — Rhenium Documentation</title>
+<link rel="canonical" href="https://rhenium-lang.org/${target_rel}">
+<meta http-equiv="refresh" content="0; url=/${target_rel}">
+<style>body{margin:0;padding:3rem 1.5rem;background:#0d0f13;color:#e7ebf0;font:16px/1.6 system-ui,-apple-system,sans-serif}a{color:#ff9075}</style>
+</head>
+<body>
+<p>This documentation page has moved to <a href="/${target_rel}">/${target_rel}</a>.</p>
+<script>location.replace("/${target_rel}" + location.search + location.hash);</script>
+</body>
+</html>
+EOF
+}
+
+for section in getting-started tutorials concepts reference api; do
+  if [[ -d "$DOCS_OUT/$section" ]]; then
+    while IFS= read -r rel_html; do
+      write_redirect "$SITE_DIR/$rel_html" "docs/$rel_html"
+    done < <(cd "$DOCS_OUT" && find "$section" -type f -name '*.html' | LC_ALL=C sort)
+  fi
+done
+write_redirect "$SITE_DIR/getting-started/index.html" "docs/getting-started/installation.html"
+write_redirect "$SITE_DIR/tutorials/index.html" "docs/tutorials/01-exact-types-and-contracts.html"
+write_redirect "$SITE_DIR/concepts/index.html" "docs/concepts/01-prover-and-obligations.html"
+write_redirect "$SITE_DIR/reference/index.html" "docs/reference/builtins-scalar.html"
+write_redirect "$SITE_DIR/api/index.html" "docs/api/std_core_span.html"
 
 if [[ -f "$RHENIUM_ROOT/docs/site/404.html" ]]; then
   cp "$RHENIUM_ROOT/docs/site/404.html" "$SITE_DIR/404.html"
 fi
 
-# 5. Promote staged outputs into OUT_ROOT_ABS only after all checks pass
+# 8. Promote staged outputs into OUT_ROOT_ABS only after all checks pass
 rm -rf "$OUT_ROOT_ABS/docir" "$OUT_ROOT_ABS/site" "$OUT_ROOT_ABS/agent-docs"
 mv "$DOC_IR_DIR" "$OUT_ROOT_ABS/docir"
 mv "$SITE_DIR" "$OUT_ROOT_ABS/site"

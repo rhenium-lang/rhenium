@@ -1,15 +1,15 @@
 # Rhenium
 
-Rhenium is a statically verified systems programming language with C-like syntax, exact-width integers and IEEE-754 floats, portable SIMD, constant-time `secret` types, and LLVM native code generation. Every slice index, sub-range, integer overflow, shift width, divisor, float-to-integer conversion, lexical lifetime, and user contract is proved at compile time with zero compiler-inserted runtime bounds checks.
+Rhenium is a systems language for the parts of a C or C++ project that cannot afford a memory bug: parsers, codecs, and cryptographic kernels. The compiler proves that every slice and array index is in bounds, no integer overflows outside `wrapping { ... }`, and every contract you write holds. If it cannot prove a safety condition, compilation stops—showing a concrete counterexample when available. What compiles is an ordinary native library with zero compiler-inserted bounds checks and no Rhenium runtime library—and you can export its proofs for offline verification.
 
 > **Status (`v0.1.0`):** Pre-stable release focused on sequential and portable SIMD systems programming on Linux x86-64 and AArch64. Structured concurrency and GPU targets are planned post-`v0.1.0`.
 
-- **Documentation:** [rhenium-lang.org](https://rhenium-lang.org) ([llms.txt](https://rhenium-lang.org/llms.txt))
+- **Website & Docs:** [rhenium-lang.org](https://rhenium-lang.org) · [Documentation](https://rhenium-lang.org/docs/) · [llms.txt](https://rhenium-lang.org/llms.txt)
 - **Installation & Building:** [docs/building.md](docs/building.md) · [Releases](https://github.com/rhenium-lang/rhenium/releases)
 
 ## Parse a framed record and compare its tag
 
-Untrusted wire bytes, portable 128-bit SIMD, and `secret` tag comparison—proved safe at compile time with zero loop invariants and zero inserted bounds checks (82 bytes on generic x86-64 `-O2` with LLVM 21, empty `nm -u`):
+This function takes untrusted wire bytes, validates the length prefix, and compares a 16-byte tag without branching on individual secret bytes. The two `if` checks on `msg.len` are the only length guards in the program; the compiler proves they are sufficient:
 
 ```rhenium
 module demo.open_record;
@@ -45,28 +45,41 @@ requires expected_tag.len == 16
 }
 ```
 
+Compiled with `rheniumc -O2 --emit-obj`, `open_record` emits 82 bytes of x86-64 machine code with zero undefined symbols (`nm -u` is empty).
+
+Break any of these checks and compilation stops:
+
 | One-line mutation | Compile-time rejection |
 | --- | --- |
 | Change `msg.len < 18` to `msg.len < 2` | ``error[proof]: cannot establish that `-` does not overflow`` (`msg.len = 2`) |
-| Change `msg.len - 18` to `msg.len - 2` | `error[proof]: cannot establish that this sub-slice range is in bounds` (`n = 1, msg.len = 18`) |
+| Change `msg.len - 18` to `msg.len - 2` | `vload_bytes(u8x16, msg, 2 + n)`: `error[proof]: cannot establish that this sub-slice range is in bounds` (`n = 1, msg.len = 18`) |
 | Remove `declassify(...)` | ``error[type]: cannot branch on `secret` condition in `if` `` |
 
 ## What is proved—and what remains trusted
 
-**Proved before LLVM code generation:** slice and array bounds, integer overflow outside `wrapping { ... }`, shift widths, divisors, float-to-integer conversions, lexical lifetimes, linear `consume` handles, and user `requires`/`ensures`/`invariant`/`decreases` contracts. Raw pointers and C FFI are quarantined inside `unsafe { ... }`.
+**Proved at compile time:** all slice and array indexing is in bounds; integers do not overflow outside `wrapping { ... }`; shift widths, divisors, and float-to-integer conversions are valid; references do not outlive their data; linear `consume` handles are consumed cleanly; and user `requires`/`ensures`/`invariant`/`decreases` contracts hold. Raw pointers and foreign C calls are allowed only inside `unsafe { ... }`.
 
-Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary witnesses checked by Rhenium's isolated ~33.6k LOC checkers (`ProofKernel` ~25.6k LOC + `SmtProofChecker` ~8.0k LOC), which are independent of LLVM, the parser, and proof search.
+If any required obligation remains unproved, compilation fails. With `--minimal-tcb`, you do not have to trust the prover either: every proof must be re-checked by Rhenium's isolated checkers (`ProofKernel.cpp` ~25.9k LOC + `SmtProofChecker.cpp` ~8.0k LOC; ~33.9k LOC combined), which are independent of LLVM, the parser, and proof search.
 
-**Trusted or outside scope:** the frontend parser, type/alias/`secret` checker, `VerificationIR` lowering, `ProofKernel` and `SmtProofChecker` themselves; functional behavior omitted from your contracts; foreign C callers upholding exported `requires`/`noalias` contracts; LLVM machine code generation (after optional `--verify-translation`); and CPU microarchitectural side channels beyond source/IR `secret` discipline. See [Proof Kernel & TCB Boundaries](docs/site/concepts/02-proof-kernel-and-tcb.md).
+**Still trusted:** the parser, the type/alias/`secret` checker, `VerificationIR` lowering, the proof checkers themselves (`~33.9k LOC` C++17), and LLVM (`--verify-translation` adds structural-safety and loop-free SMT refinement checks on LLVM's optimizer).
+
+**Not covered:** behavior omitted from your contracts, foreign C callers that violate exported `requires`/`noalias` contracts (which is UB across `export c`), and CPU microarchitectural timing channels beyond source/IR `secret` discipline. See [Proof Kernel & TCB Boundaries](docs/site/concepts/02-proof-kernel-and-tcb.md).
 
 ## Quick start
 
-Building requires only GNU Make, a C++17/C11 compiler, and LLVM 19–22 headers/`libLLVM`—**no external SMT solver and no Python** for `make`, `make check`, and `make docs` (GoogleTest is needed only for `make check`; `libclang` is optional for `rhenium-c-import`).
+Build the compiler, verify the included Base64 codec, and run it.
+
+**Prerequisites:** Linux, GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files—no external SMT solver and no Python are required for `make`, `make check`, or `make docs` (GoogleTest is needed only for `make check`; `libclang` is optional for `rhenium-c-import`).
 
 ```bash
 make -j"$(nproc)"
 ./build/bin/rheniumc --check examples/base64_codec.rhn
 ./build/bin/rheniumc -O2 examples/base64_codec.rhn -o /tmp/rhenium-base64 && /tmp/rhenium-base64
+```
+
+Export an offline proof certificate, check it with the standalone verifier, or format code:
+
+```bash
 ./build/bin/rheniumc --check --minimal-tcb --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn
 ./build/bin/rhenium-verify-cert --minimal-tcb /tmp/gcd.rhcert
 ./build/bin/rhenium-fmt --in-place examples/gcd.rhn
@@ -74,25 +87,25 @@ make -j"$(nproc)"
 
 ## No Rhenium runtime library
 
-Rhenium has no garbage collector, unwinder, scheduler, or language support library to link. `open_record` above compiles to a native object with zero undefined symbols on both x86-64 and AArch64 Linux.
+Rhenium has no garbage collector, unwinder, scheduler, or language support library to link. `open_record` above compiles to an object file with zero undefined symbols on both x86-64 and AArch64 Linux.
 
-External symbols appear only when you use features that require them: runtime-sized arrays (`T[n]`) call `calloc` and `free` (plus `abort` unless you write an `else` handler; `--no-abort-alloc` makes handlers mandatory), predeclared `print`/`write_*` call POSIX `write`, `cpu_has` uses `getauxval` on Linux AArch64, optional `std.io`/`std.os` call the small C11 shim `runtime/rhenium_os.c`, and LLVM may emit standard memory, `libm`, or compiler-rt helpers (`memcpy`, `floor`, `__addtf3`). Executables linked via `rheniumc -o` link normal platform CRT, `libc`, and `libm`; emit `.o` files with `--emit-obj` for freestanding linking. See the [object-symbol table](docs/site/concepts/04-portable-assembly-model.md).
+Platform symbols appear only when you opt into features that need them: runtime-sized arrays (`T[n]`) call `calloc` and `free` (plus `abort` unless you write an `else` handler; `--no-abort-alloc` makes handlers mandatory), predeclared `print`/`write_*` call POSIX `write`, `cpu_has` uses `getauxval` on Linux AArch64, optional `std.io`/`std.os` call `runtime/rhenium_os.c`, and LLVM may emit standard helpers (`memcpy`, `floor`, `__addtf3`). Executables built with `rheniumc -o` link normal platform CRT, `libc`, and `libm`; use `--emit-obj` for freestanding objects. See the [object-symbol table](docs/site/concepts/04-portable-assembly-model.md).
 
-## Libraries, SMT solver, and benchmarks
+## Libraries, solver, and benchmarks
 
-- **Verified libraries & codecs:** `std.core.*` / `std.{io,os}` (`std/`), experimental RFC 8259 JSON (`libs/json/`, powering `rhenium-lsp` and `rhenium-doc`), RFC 8439 ChaCha20-Poly1305 cryptographic showcase (`examples/chacha20_poly1305.rhn`), and SIMD `zlib` + `png` libraries at [github.com/rhenium-lang/libs](https://github.com/rhenium-lang/libs).
-- **Paired C-parity benchmarks:** Clean-room paired kernels against Clang `-O2` (same `libLLVM`) and bitstream-compatible scalar `zlib 1.2.11` live at [github.com/rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
-- **Built-in SMT solver (`src/smt/`):** Written in verified Rhenium so no external solver binary is needed, cross-checked differentially against Z3, Bitwuzla, and cvc5. Across 1,700 differential queries (`QF_BV`, `QF_LIA`, `QF_NIA`, `QF_AUFBV`, `QF_AUFLIA` + `ForallRange`), it decided 1,690 (876 `SAT`, 814 `UNSAT` all independently checked by `SmtProofChecker`), returned fail-closed `unknown` on 10, and had **0 disagreements** with Z3, Bitwuzla, and cvc5.
+- **Verified libraries & codecs:** `std.core.*` / `std.{io,os}` (`std/`), experimental RFC 8259 JSON (`libs/json/`, powering `rhenium-lsp` and `rhenium-doc`), an RFC 8439 ChaCha20-Poly1305 example (`examples/chacha20_poly1305.rhn`), and SIMD `zlib` + `png` libraries at [github.com/rhenium-lang/libs](https://github.com/rhenium-lang/libs).
+- **Benchmarks:** Matched Rhenium and Clang `-O2` kernels (same `libLLVM`), refinement-type microbenchmarks, and a bitstream-compatible scalar `zlib` port (compared against `zlib 1.3.1.2-audit`), including wins, losses, and reproduction scripts: [github.com/rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
+- **Built-in solver (`src/smt/`):** Written in Rhenium (memory- and bounds-verified) so there is no external solver to install. Across 1,700 differential queries (`QF_BV`, `QF_LIA`, `QF_NIA`, `QF_AUFBV`, `QF_AUFLIA` + `ForallRange`), it never disagreed with Z3, Bitwuzla, or cvc5 (1,690 decided, 10 fail-closed `unknown`).
 
 ## Building and bootstrap
 
-Rhenium builds from source with no prebuilt binary blobs and no network access. A solver-free C++17 seed compiler proves and compiles the built-in SMT solver (`src/smt/*.rhn`), and the finished toolchain rebuilds and self-verifies it to byte-identical artifacts (`make verify-fixed-point`, `make verify-certs`). Only the built-in SMT solver, standard library, JSON library, and documentation generator are written in Rhenium; the compiler frontend, prover, and proof checkers are C++17.
+Rhenium builds from source with no prebuilt binary blobs and no network access. A solver-free C++17 seed compiler proves and builds the built-in SMT solver (`src/smt/*.rhn`), and the finished toolchain rebuilds it and confirms byte-for-byte identical artifacts (`make verify-fixed-point`, `make verify-certs`). The built-in solver, standard library, JSON library, and documentation generator are written in Rhenium; the compiler frontend, prover, and proof checkers are C++17.
 
 See [docs/building.md](docs/building.md) for prerequisites, `STATIC_LLVM=0` vs. `STATIC_LLVM=1`, and bootstrap reproduction.
 
 ## Documentation and license
 
-- [Documentation site](https://rhenium-lang.org) · [Language reference](docs/language.md) · [Grammar](spec/grammar.md) · [Rhenium Builtin Catalog (`spec/builtins.def`, 140 entries)](spec/builtins.def)
+- [Website](https://rhenium-lang.org) · [Documentation](https://rhenium-lang.org/docs/) · [Language reference](docs/language.md) · [Grammar](spec/grammar.md) · [Rhenium Builtin Catalog (`spec/builtins.def`, 140 entries)](spec/builtins.def)
 - [Building & bootstrap](docs/building.md) · [Proofs](docs/proofs.md) · [SMT architecture](docs/smt-solver.md) · [C/C++ exports](docs/foreign-exports.md) · [C API import](docs/c-interop.md) · [LSP](docs/lsp.md)
 
 Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) at your option. See [GOVERNANCE.md](GOVERNANCE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -901,5 +901,49 @@ namespace
 			}),
 			1
 		);
+
+		// Subdirectory mount test: --site-base docs/ updates canonical/og:url,
+		// brand link (back to landing root), and breadcrumb root label.
+		const fs::path out_sub_site  = tmp.path / "out_sub_site";
+		const fs::path out_sub_agent = tmp.path / "out_sub_agent";
+		const fs::path out_sub_dt    = tmp.path / "sub_doctests.jsonl";
+		ASSERT_EQ(
+			RunProcess({
+				bin.string(),
+				"--build-site",
+				"--docs-dir",
+				docs_dir.string(),
+				"--builtins",
+				def.string(),
+				"--theme",
+				theme_dir.string(),
+				"--site-base",
+				"docs/",
+				"--out-site",
+				out_sub_site.string(),
+				"--out-agent",
+				out_sub_agent.string(),
+				"--out-doctests",
+				out_sub_dt.string(),
+			}),
+			0
+		);
+		const std::string sub_index = ReadFile(out_sub_site / "index.html");
+		const std::string sub_guide = ReadFile(out_sub_site / "guide.html");
+		EXPECT_NE(
+			sub_index.find("rel=\"canonical\" href=\"https://rhenium-lang.org/docs/\""),
+			std::string::npos
+		);
+		EXPECT_NE(
+			sub_index.find("property=\"og:url\" content=\"https://rhenium-lang.org/docs/\""),
+			std::string::npos
+		);
+		EXPECT_NE(sub_index.find("class=\"rhn-brand\" href=\"../\""), std::string::npos);
+		EXPECT_NE(
+			sub_guide.find("rel=\"canonical\" href=\"https://rhenium-lang.org/docs/guide.html\""),
+			std::string::npos
+		);
+		EXPECT_NE(sub_guide.find("<a href=\"./index.html\">Docs</a>"), std::string::npos);
+		EXPECT_NE(sub_guide.find("class=\"rhn-brand\" href=\"../\""), std::string::npos);
 	}
 }  // namespace

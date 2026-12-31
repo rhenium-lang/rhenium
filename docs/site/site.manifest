@@ -1,13 +1,13 @@
 # Rhenium Documentation Site Manifest
 # Columns (tab-separated): section	slug	title	input_spec	kind	excerpt
-Get Started	index	Rhenium Programming Language	index.md	md	Verified systems programming with exact-width arithmetic, portable SIMD, constant-time secret types, and zero runtime bounds checks.
+Get Started	index	Rhenium Programming Language	index.md	md	Statically verified systems language for C and C++ libraries: compile-time bounds, overflow, and contract proofs with zero compiler-inserted bounds checks and no Rhenium runtime library.
 Get Started	getting-started/installation	Installation & Building	getting-started/installation.md	md	Install prebuilt Rhenium archives or build rheniumc, rhenium-fmt, rhenium-lsp, and rhenium-doc from source with zero Python.
 Get Started	getting-started/first-project	Your First Verified Program	getting-started/first-project.md	md	Write, prove, certify, and export a two-module verified ring-buffer library with .rhi interfaces and a generated C header.
 Tutorials	tutorials/01-exact-types-and-contracts	1. Exact Types and Contracts	tutorials/01-exact-types-and-contracts.md	md	Master exact-width integers, contextual literals, checked vs. wrapping arithmetic, slices, requires, and loop invariants.
 Tutorials	tutorials/02-zero-copy-binary-parsing	2. Zero-Copy Binary Parsing	tutorials/02-zero-copy-binary-parsing.md	md	Build a bounds-proved packet decoder using structs, tagged unions, sub-slices, linear consume handles, and defer.
 Tutorials	tutorials/03-functional-proofs	3. Functional Correctness Proofs	tutorials/03-functional-proofs.md	md	Prove behavioral specifications with ensures, pure spec functions, lemma calls, forall quantifiers, and .rhcert certificates.
 Tutorials	tutorials/04-portable-simd-dispatch	4. Portable SIMD & CPU Dispatch	tutorials/04-portable-simd-dispatch.md	md	Write portable vector kernels with u8x16/u8x32/u32x8, target_feature specializations, and runtime cpu_has dispatch.
-Tutorials	tutorials/05-constant-time-crypto	5. Constant-Time Cryptography	tutorials/05-constant-time-crypto.md	md	Eliminate timing side channels statically with secret types, ct_select, mul_wide_u64, addc_u64, and explicit declassify.
+Tutorials	tutorials/05-constant-time-crypto	5. Constant-Time Cryptography	tutorials/05-constant-time-crypto.md	md	Reject secret-dependent branches, indices, shifts, and division at compile time with secret types, ct_select, mul_wide_u64, addc_u64, and explicit declassify.
 Tutorials	tutorials/06-c-porting-and-interop	6. C Porting & FFI Interop	tutorials/06-c-porting-and-interop.md	md	Export verified C/C++ libraries, import C headers with rhenium-c-import, and port C parsers and codecs to Rhenium.
 Concepts	concepts/01-prover-and-obligations	Verification Pipeline & Prover	concepts/01-prover-and-obligations.md	md	How Rhenium discharges safety and functional proof obligations across Type-Level, SSA Reduced-Product AI, and Built-In Tier-2 SMT.
 Concepts	concepts/02-proof-kernel-and-tcb	Proof Kernel & TCB Boundaries	concepts/02-proof-kernel-and-tcb.md	md	Independent .rhcert verification via Farkas linear-programming refutation, outward IEEE rounding, and --minimal-tcb mode.
@@ -24,8 +24,8 @@ API Reference	api/std_core_fmt	std.core.fmt	std_core_fmt.docir	api	Allocation-fr
 API Reference	api/std_core_ascii	std.core.ascii	std_core_ascii.docir	api	Pure ASCII byte classification, case folding, and range trimming utilities.
 API Reference	api/std_core_utf8	std.core.utf8	std_core_utf8.docir	api	Strict RFC 3629 UTF-8 validation and scalar-value decoding with zero allocation.
 API Reference	api/std_core_math	std.core.math	std_core_math.docir	api	Pure integer bounds, power-of-two alignment, checked arithmetic, and saturating arithmetic helpers.
-API Reference	api/std_io	std.io	std_io.docir	api	Linear-handle file and standard-stream I/O backed by the opt-in C11 POSIX/Win32 OS shim.
-API Reference	api/std_os	std.os	std_os.docir	api	Process argument, environment variable, and monotonic-clock queries over the opt-in C11 OS shim.
+API Reference	api/std_io	std.io	std_io.docir	api	Linear-handle file and standard-stream I/O backed by the opt-in C11 POSIX OS shim (experimental Win32 MinGW64 cross-compile).
+API Reference	api/std_os	std.os	std_os.docir	api	Process argument, environment variable, and monotonic-clock queries over the opt-in C11 POSIX OS shim (experimental Win32 MinGW64 cross-compile).
 API Reference	api/json_string	json.string	json_string.docir	api	Verified RFC 8259 JSON string scanning, unescaping, UTF-16 surrogate decoding, and UTF-8 escaping.
 API Reference	api/json_number	json.number	json_number.docir	api	Verified RFC 8259 JSON number grammar scanner, exact i64/u64/float classifier, and integer formatter.
 API Reference	api/json_codec	json.codec	json_codec.docir	api	Verified iterative flat-tape RFC 8259 JSON parser and validating serializer with zero heap allocation.

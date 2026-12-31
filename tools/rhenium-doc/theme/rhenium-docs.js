@@ -971,7 +971,7 @@
       { at: 4500, guard: "good", idx: 4 },
       { at: 9000, guard: "good", idx: 3 },
     ];
-    let playing = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let playing = false;
     let hovered = false;
     let focused = false;
     let offscreen = false;
@@ -980,12 +980,8 @@
     let rafId = null;
     let copyTimer = null;
 
-    if (!playing) {
-      boundsGuard = "good";
-      boundsIdx = 3;
-      playBtn.setAttribute("aria-pressed", "false");
-      playBtn.textContent = "Play";
-    }
+    playBtn.setAttribute("aria-pressed", "false");
+    playBtn.textContent = "Play";
 
     function stopAutoplay() {
       if (!playing) return;
@@ -1015,13 +1011,13 @@
       if (renderedToggleTab === activeTab) return;
       renderedToggleTab = activeTab;
       if (activeTab === "bounds") {
-        togglesEl.innerHTML = `<span class="rhn-wb-tlbl">Guard:</span>
+        togglesEl.innerHTML = `<span class="rhn-wb-toggle-group"><span class="rhn-wb-tlbl">Guard:</span>
           <button class="rhn-wb-btn" type="button" data-act="gb" aria-pressed="false">off + 4 &lt;= pkt.len</button>
-          <button class="rhn-wb-btn" type="button" data-act="gg" aria-pressed="false">off &lt;= pkt.len - 4</button>
-          <span class="rhn-wb-tlbl" style="margin-left:4px">4th read:</span>
+          <button class="rhn-wb-btn" type="button" data-act="gg" aria-pressed="false">off &lt;= pkt.len - 4</button></span>
+          <span class="rhn-wb-toggle-group"><span class="rhn-wb-tlbl">4th read:</span>
           <button class="rhn-wb-btn" type="button" data-act="i4" aria-pressed="false">off + 4</button>
           <button class="rhn-wb-btn" type="button" data-act="i3" aria-pressed="false">off + 3</button>
-          <button class="rhn-wb-btn" type="button" data-act="i2" aria-pressed="false">off + 2 (scope)</button>`;
+          <button class="rhn-wb-btn" type="button" data-act="i2" aria-pressed="false">off + 2 (scope)</button></span>`;
       } else if (activeTab === "overflow") {
         togglesEl.innerHTML = `<span class="rhn-wb-tlbl">Midpoint:</span>
           <button class="rhn-wb-btn" type="button" data-act="ob" aria-pressed="false">(lo + hi) / 2</button>

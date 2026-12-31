@@ -233,8 +233,18 @@ namespace Rhenium
 			output.append(name);
 		}
 
-		char IntegerEncoding(const Type& type)
+		bool IsDarwinLp64Target(std::string_view triple)
 		{
+			return triple.find("darwin") != std::string_view::npos
+			    || triple.find("apple") != std::string_view::npos
+			    || triple.find("macos") != std::string_view::npos;
+		}
+
+		char IntegerEncoding(const Type& type, bool darwin_lp64)
+		{
+			// On both Linux LP64 and Darwin LP64: size_t is unsigned long ('m') and
+			// ptrdiff_t is long ('l'). However, on Darwin LP64 (arm64/x86_64-apple-darwin),
+			// int64_t / uint64_t are `long long` ('x' / 'y'), distinct from `long` ('l' / 'm').
 			if (type.name == "usize")
 				return 'm';
 			if (type.name == "isize")
@@ -245,6 +255,8 @@ namespace Rhenium
 				return type.is_signed ? 's' : 't';
 			if (type.bit_width == 32)
 				return type.is_signed ? 'i' : 'j';
+			if (darwin_lp64)
+				return type.is_signed ? 'x' : 'y';
 			return type.is_signed ? 'l' : 'm';
 		}
 
@@ -256,7 +268,7 @@ namespace Rhenium
 			Pointer,
 		};
 
-		bool ForeignTypesEqual(const Type& a, const Type& b)
+		bool ForeignTypesEqual(const Type& a, const Type& b, bool darwin_lp64)
 		{
 			if (a.kind != b.kind)
 				return false;
@@ -265,7 +277,7 @@ namespace Rhenium
 				case Type::Kind::Void:
 				case Type::Kind::Bool: return true;
 				case Type::Kind::Integer:
-					return IntegerEncoding(a) == IntegerEncoding(b);
+					return IntegerEncoding(a, darwin_lp64) == IntegerEncoding(b, darwin_lp64);
 				case Type::Kind::Float: return a.bit_width == b.bit_width;
 				case Type::Kind::Enum:
 				case Type::Kind::Struct: return a.name == b.name;
@@ -274,7 +286,7 @@ namespace Rhenium
 						return false;
 					if (!a.element || !b.element)
 						return a.element == b.element;
-					return ForeignTypesEqual(*a.element, *b.element);
+					return ForeignTypesEqual(*a.element, *b.element, darwin_lp64);
 				default: return a == b;
 			}
 		}
@@ -285,6 +297,7 @@ namespace Rhenium
 			std::size_t      namespace_depth = 0;
 			const Type*      type            = nullptr;
 			bool             pointee_const   = false;
+			bool             darwin_lp64     = false;
 
 			bool operator==(const Substitution& other) const
 			{
@@ -293,15 +306,20 @@ namespace Rhenium
 					return false;
 				if (type == nullptr || other.type == nullptr)
 					return type == other.type;
-				return ForeignTypesEqual(*type, *other.type);
+				return ForeignTypesEqual(*type, *other.type, darwin_lp64);
 			}
 		};
 
 		class ItaniumMangler
 		{
 		public:
-			ItaniumMangler(std::string_view module_name, std::string_view function_name)
+			ItaniumMangler(
+				std::string_view module_name,
+				std::string_view function_name,
+				bool             darwin_lp64 = false
+			)
 				: m_parts(SplitModule(module_name))
+				, m_darwin_lp64(darwin_lp64)
 			{
 				m_output.reserve(module_name.size() + function_name.size() + 48);
 				m_output = "_Z";
@@ -314,7 +332,13 @@ namespace Rhenium
 					{
 						AppendLengthName(m_output, m_parts.values[index]);
 						AddSubstitution(
-							Substitution{SubstitutionKind::Namespace, index + 1, nullptr, false}
+							Substitution{
+								SubstitutionKind::Namespace,
+								index + 1,
+								nullptr,
+								false,
+								m_darwin_lp64,
+							}
 						);
 					}
 					AppendLengthName(m_output, function_name);
@@ -378,7 +402,7 @@ namespace Rhenium
 
 			void EncodeEnum(const Type& type)
 			{
-				const Substitution key{SubstitutionKind::Enum, 0, &type, false};
+				const Substitution key{SubstitutionKind::Enum, 0, &type, false, m_darwin_lp64};
 				if (EmitSubstitution(key))
 					return;
 				if (m_parts.size == 0)
@@ -387,7 +411,13 @@ namespace Rhenium
 				{
 					m_output += 'N';
 					if (!EmitSubstitution(
-							Substitution{SubstitutionKind::Namespace, m_parts.size, nullptr, false}
+							Substitution{
+								SubstitutionKind::Namespace,
+								m_parts.size,
+								nullptr,
+								false,
+								m_darwin_lp64,
+							}
 						))
 						for (std::size_t index = 0; index < m_parts.size; ++index)
 							AppendLengthName(m_output, m_parts.values[index]);
@@ -399,7 +429,9 @@ namespace Rhenium
 
 			void EncodeQualified(const Type& type)
 			{
-				const Substitution key{SubstitutionKind::Qualified, 0, &type, false};
+				const Substitution key{
+					SubstitutionKind::Qualified, 0, &type, false, m_darwin_lp64
+				};
 				if (EmitSubstitution(key))
 					return;
 				m_output += 'K';
@@ -409,7 +441,9 @@ namespace Rhenium
 
 			void EncodePointer(const Type& pointee, bool pointee_const)
 			{
-				const Substitution key{SubstitutionKind::Pointer, 0, &pointee, pointee_const};
+				const Substitution key{
+					SubstitutionKind::Pointer, 0, &pointee, pointee_const, m_darwin_lp64
+				};
 				if (EmitSubstitution(key))
 					return;
 				m_output += 'P';
@@ -426,7 +460,9 @@ namespace Rhenium
 				{
 					case Type::Kind::Void: m_output += 'v'; break;
 					case Type::Kind::Bool: m_output += 'b'; break;
-					case Type::Kind::Integer: m_output += IntegerEncoding(type); break;
+					case Type::Kind::Integer:
+						m_output += IntegerEncoding(type, m_darwin_lp64);
+						break;
 					case Type::Kind::Float:
 						m_output += type.bit_width == 32 ? 'f' : type.bit_width == 64 ? 'd' : 'g';
 						break;
@@ -442,6 +478,7 @@ namespace Rhenium
 
 			std::string               m_output;
 			ModuleParts               m_parts;
+			bool                      m_darwin_lp64 = false;
 			std::vector<Substitution> m_substitutions;
 		};
 
@@ -1127,11 +1164,15 @@ namespace Rhenium
 		);
 	}
 
-	std::string ForeignSymbolName(std::string_view module_name, const FunctionSymbol& function)
+	std::string ForeignSymbolName(
+		std::string_view      module_name,
+		const FunctionSymbol& function,
+		std::string_view      target_triple
+	)
 	{
 		if (function.export_linkage != ExportLinkage::Cxx)
 			return function.name;
-		ItaniumMangler mangler(module_name, function.name);
+		ItaniumMangler mangler(module_name, function.name, IsDarwinLp64Target(target_triple));
 		bool           has_parameters = false;
 		for (const ParameterSymbol& parameter: function.parameters)
 		{

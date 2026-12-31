@@ -296,10 +296,50 @@ export c++ u32 identity(u32 value) { return value; }
 		EXPECT_TRUE(HasErrors(generated.diagnostics));
 		ASSERT_FALSE(generated.diagnostics.empty());
 		EXPECT_NE(
-			generated.diagnostics.front().message.find("64-bit Linux LP64"),
+			generated.diagnostics.front().message.find("LP64"),
 			std::string::npos
 		);
 		EXPECT_TRUE(generated.llvm_ir.empty());
+
+		// Darwin LP64 targets (`arm64-apple-darwin`) support C++ exports with Darwin's
+		// `int64_t = long long` ('x') / `uint64_t = unsigned long long` ('y') mangling.
+		{
+			ParseResult darwin_parsed = Parser(R"rhn(
+module fuzz.interop;
+enum OpKind : u8 { add = 0 }
+export c++ i64 cxx_dispatch(OpKind op, i32 a, i32 b, out i64 diff) {
+    diff = 0;
+    return 0;
+}
+export c++ void mixed_ptrs(const u64* a, const usize* b, const u64* c, isize d) {
+    _ = a;
+    _ = b;
+    _ = c;
+    _ = d;
+}
+)rhn")
+			                                .ParseModule();
+			ASSERT_FALSE(HasErrors(darwin_parsed.diagnostics));
+			SemanticModel darwin_sem = TypeChecker().Check(*darwin_parsed.module);
+			ASSERT_FALSE(HasErrors(darwin_sem.diagnostics));
+			Prover().Prove(*darwin_parsed.module, darwin_sem);
+			ASSERT_TRUE(darwin_sem.proof_complete);
+
+			LLVMCodegenOptions darwin_opts = UnoptimizedOptions();
+			darwin_opts.target_triple      = "arm64-apple-darwin";
+			LLVMCodegenResult darwin_gen =
+				LLVMCodeGenerator().Generate(*darwin_parsed.module, darwin_sem, darwin_opts);
+			ASSERT_FALSE(HasErrors(darwin_gen.diagnostics))
+				<< (darwin_gen.diagnostics.empty() ? "" : darwin_gen.diagnostics.front().detail);
+			EXPECT_NE(
+				darwin_gen.llvm_ir.find("@_ZN4fuzz7interop12cxx_dispatchENS0_6OpKindEiiPx("),
+				std::string::npos
+			) << darwin_gen.llvm_ir;
+			EXPECT_NE(
+				darwin_gen.llvm_ir.find("@_ZN4fuzz7interop10mixed_ptrsEPKyPKmS2_l("),
+				std::string::npos
+			) << darwin_gen.llvm_ir;
+		}
 	}
 
 	TEST(RheniumLLVMCodeGenerator, RefusesToRunWithoutACompletedProof)

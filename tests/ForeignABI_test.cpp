@@ -348,5 +348,51 @@ export c void touch(const NodeA* p) { _ = p; }
 			const std::string sym = ForeignSymbolName(parsed.module->name, sem.functions.at("many"));
 			EXPECT_FALSE(sym.empty());
 		}
+
+		// Darwin LP64 Itanium mangling: int64_t/uint64_t are long long ('x'/'y'),
+		// distinct from ptrdiff_t/size_t ('l'/'m'), so pointer substitutions stay distinct.
+		{
+			const std::string src = R"rhn(
+module fuzz.interop;
+enum OpKind : u8 { add = 0 }
+export c++ i64 cxx_dispatch(OpKind op, i32 a, i32 b, out i64 diff) {
+    diff = 0;
+    return 0;
+}
+export c++ void mixed_ptrs(const u64* a, const usize* b, const u64* c, isize d) {
+    _ = a;
+    _ = b;
+    _ = c;
+    _ = d;
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+
+			const auto& dispatch_fn = sem.functions.at("cxx_dispatch");
+			const auto& mixed_fn    = sem.functions.at("mixed_ptrs");
+			EXPECT_EQ(
+				ForeignSymbolName(parsed.module->name, dispatch_fn, "x86_64-unknown-linux-gnu"),
+				"_ZN4fuzz7interop12cxx_dispatchENS0_6OpKindEiiPl"
+			);
+			EXPECT_EQ(
+				ForeignSymbolName(parsed.module->name, dispatch_fn, "arm64-apple-darwin"),
+				"_ZN4fuzz7interop12cxx_dispatchENS0_6OpKindEiiPx"
+			);
+			EXPECT_EQ(
+				ForeignSymbolName(parsed.module->name, mixed_fn, "x86_64-unknown-linux-gnu"),
+				"_ZN4fuzz7interop10mixed_ptrsEPKmS2_S2_l"
+			);
+			EXPECT_EQ(
+				ForeignSymbolName(parsed.module->name, mixed_fn, "arm64-apple-darwin"),
+				"_ZN4fuzz7interop10mixed_ptrsEPKyPKmS2_l"
+			);
+			EXPECT_EQ(
+				ForeignSymbolName(parsed.module->name, mixed_fn, "x86_64-apple-darwin"),
+				"_ZN4fuzz7interop10mixed_ptrsEPKyPKmS2_l"
+			);
+		}
 	}
 }  // namespace

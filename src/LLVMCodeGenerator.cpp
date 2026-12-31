@@ -298,11 +298,12 @@ namespace Rhenium
 				for (const auto& declaration: m_ast.declarations)
 					if (declaration->function
 					    && declaration->function->export_linkage == ExportLinkage::Cxx
-					    && m_triple.find("linux") == std::string::npos)
+					    && m_triple.find("linux") == std::string::npos
+					    && !IsDarwinTarget())
 					{
 						AddError(
 							declaration->function->span,
-							"C++ exports currently require a 64-bit Linux LP64 target",
+							"C++ exports currently require a 64-bit Linux or macOS LP64 target",
 							"the GCC/Clang Itanium mangler does not yet model `usize` and "
 							"`isize` on `"
 								+ m_triple + "`"
@@ -310,6 +311,18 @@ namespace Rhenium
 						return false;
 					}
 				return true;
+			}
+
+			std::string NativeFunctionSymbolName(const FunctionSymbol& symbol) const
+			{
+				if (symbol.export_linkage == ExportLinkage::Cxx)
+				{
+					const std::string_view origin =
+						symbol.origin_module.empty() ? std::string_view(m_ast.name)
+						                             : std::string_view(symbol.origin_module);
+					return ForeignSymbolName(origin, symbol, m_triple);
+				}
+				return symbol.link_name;
 			}
 
 			struct Value
@@ -2625,7 +2638,7 @@ namespace Rhenium
 						parameters.size(),
 						false
 					);
-					const std::string& native_name = symbol.link_name;
+					const std::string native_name = NativeFunctionSymbolName(symbol);
 					LLVMValueRef       value       = nullptr;
 					bool               reused      = false;
 					if (LLVM().LLVMGetNamedGlobal(m_module.get(), native_name.c_str()) != nullptr)
@@ -4327,13 +4340,14 @@ namespace Rhenium
 						function.body && function.body->span.begin.line > 0
 							? static_cast<unsigned>(function.body->span.begin.line)
 							: m_current_function_line;
+					const std::string linkage_name = NativeFunctionSymbolName(*m_current_symbol);
 					m_current_subprogram = LLVM().LLVMDIBuilderCreateFunction(
 						m_di_builder.get(),
 						m_di_file,
 						function.name.c_str(),
 						function.name.size(),
-						m_current_symbol->link_name.c_str(),
-						m_current_symbol->link_name.size(),
+						linkage_name.c_str(),
+						linkage_name.size(),
 						m_di_file,
 						m_current_function_line,
 						sub_type,

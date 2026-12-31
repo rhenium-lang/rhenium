@@ -20,7 +20,11 @@ namespace Rhenium
 		bool                 behind_pointer = false
 	);
 
-	std::string ForeignSymbolName(std::string_view module_name, const FunctionSymbol& function);
+	std::string ForeignSymbolName(
+		std::string_view      module_name,
+		const FunctionSymbol& function,
+		std::string_view      target_triple = {}
+	);
 
 	std::string GenerateForeignHeader(const Module& module, const SemanticModel& semantics);
 }  // namespace Rhenium

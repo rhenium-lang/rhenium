@@ -361,12 +361,12 @@ EOF
     RHENIUM
 
     system bin/"rhenium-fmt", "--check", testpath/"safe_add.rhn"
-    system bin/"rheniumc", "--check", "--minimal-tcb",
+    system bin/"rheniumc", "--check",
            "--emit-certificate=#{testpath}/safe_add.rhcert",
            testpath/"safe_add.rhn"
     assert_path_exists testpath/"safe_add.rhcert"
-    system bin/"rhenium-verify-cert", "--minimal-tcb", testpath/"safe_add.rhcert"
-    system bin/"rheniumc", "-O2", "--minimal-tcb",
+    system bin/"rhenium-verify-cert", testpath/"safe_add.rhcert"
+    system bin/"rheniumc", "-O2",
            "--emit-obj=#{testpath}/safe_add.o",
            testpath/"safe_add.rhn"
     assert_path_exists testpath/"safe_add.o"

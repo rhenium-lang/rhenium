@@ -5,7 +5,7 @@ section: Get Started
 
 # Your First Verified Program
 
-This walkthrough creates a two-module Rhenium project: a verified bounded ring-buffer cursor library (`math.ringbuf`) and a caller module (`app.main`) that imports its compiled `.rhi` interface, verifies proofs with `--minimal-tcb`, emits a C header, and compiles to native object files.
+This walkthrough creates a two-module Rhenium project: a verified bounded ring-buffer cursor library (`math.ringbuf`) and a caller module (`app.main`) that imports its compiled `.rhi` interface, emits a kernel-checked `.rhcert` proof certificate, emits a C header, and compiles to native object files.
 
 ## 1. Write a Verified Ring-Buffer Module
 
@@ -68,7 +68,7 @@ modifies c
 
 ## 2. Check, Emit Module Interface, and Certify
 
-Compile `ringbuf.rhn` into a binary module interface, proof certificate, and optimized object file. Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary `ProofKernel` witnesses:
+Compile `ringbuf.rhn` into a binary module interface, proof certificate, and optimized object file. Compilation fails if any required obligation remains unproved; `--emit-certificate` removes the prover from the trusted computing base by default by requiring elementary `ProofKernel` witnesses:
 
 - `build/math.ringbuf.rhi` — binary module interface (signatures, layouts, and opaque contracts)
 - `build/math.ringbuf.rhidoc` — companion documentation binary consumed by `rhenium-lsp`
@@ -77,13 +77,13 @@ Compile `ringbuf.rhn` into a binary module interface, proof certificate, and opt
 
 ```bash
 mkdir -p build
-rheniumc -O2 -g --no-abort-alloc --minimal-tcb --verify-translation \
+rheniumc -O2 -g --no-abort-alloc --verify-translation \
   --emit-interface=build/math.ringbuf.rhi \
   --emit-certificate=build/ringbuf.rhcert \
   --emit-obj=build/ringbuf.o \
   ringbuf.rhn
 
-rhenium-verify-cert --minimal-tcb build/ringbuf.rhcert
+rhenium-verify-cert build/ringbuf.rhcert
 ```
 
 > [!IMPORTANT]
@@ -126,14 +126,14 @@ export c i64 ring_write_batch(noalias u8[] dst, noalias const u8[] src) {
 Compile `main.rhn` against `build/math.ringbuf.rhi` and emit the standalone C header:
 
 ```bash
-rheniumc -O2 -g --no-abort-alloc --minimal-tcb --verify-translation \
+rheniumc -O2 -g --no-abort-alloc --verify-translation \
   -I build \
   --emit-certificate=build/main.rhcert \
   --emit-header=build/ring_app.h \
   --emit-obj=build/main.o \
   main.rhn
 
-rhenium-verify-cert --minimal-tcb build/main.rhcert
+rhenium-verify-cert build/main.rhcert
 ```
 
 `build/ring_app.h` declares:

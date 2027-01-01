@@ -1457,13 +1457,13 @@
     const replayBtn = $("[data-x3-replay]", root), resealBtn = $("[data-x3-reseal]", root), irLine = $("[data-x3-irline]", root);
     if (!stage || gates.length !== 3) return null;
 
-    /* Real bytes of examples/gcd.rhcert (190 B, RCRT v5). Only these 40 are shown; nothing else is invented. */
+    /* Real bytes of examples/gcd.rhcert (190 B, RCRT v1). Only these 40 are shown; nothing else is invented. */
     const STRIPS = {
-      hdr: { base: 0x00, vals: [0x52, 0x43, 0x52, 0x54, 0x05, 0, 0, 0, 0x98, 0xbb, 0x0d, 0xc9, 0x4e, 0x43, 0xbb, 0xc9], locked: 8 },
+      hdr: { base: 0x00, vals: [0x52, 0x43, 0x52, 0x54, 0x01, 0, 0, 0, 0x98, 0xbb, 0x0d, 0xc9, 0x4e, 0x43, 0xbb, 0xc9], locked: 8 },
       wit: { base: 0x78, vals: [0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0], locked: 0 },
-      sum: { base: 0x9e, vals: [0xeb, 0xdf, 0x55, 0xb1, 0x30, 0x8f, 0xc3, 0x09], locked: 0 },
+      sum: { base: 0x9e, vals: [0x00, 0xc0, 0x41, 0xd2, 0xf1, 0xc5, 0xb6, 0xaf], locked: 0 },
     };
-    const SEALS = { "126": "cc 8a 7b 90 b8 e2 a9 be", "8": "a8 fa 51 62 0c b6 54 04" }; /* resealed digests for presets 2 and 3 */
+    const SEALS = { "126": "e1 ea ef b3 65 83 b3 ba", "8": "47 96 0b f4 7a 15 77 e9" }; /* resealed digests for presets 2 and 3 */
     const PRESETS = {
       orig: { mut: [], reseal: false },
       flip: { mut: [0x7c], reseal: false },
@@ -1557,7 +1557,7 @@
       const bytes = list => `byte${list.length === 1 ? "" : "s"} ${list.map(o => "0x" + hex2(o)).join(", ")}`;
       if (!all.length) {
         return {
-          g: [["pass", "✓ PASS · file intact (ebdf55b1…)"], ["pass", "✓ PASS · 1/1 elementary interval witness · standalone offline replay"], ["pass", "✓ PASS · 256-bit ir_hash matches module"]],
+          g: [["pass", "✓ PASS · file intact (00c041d2…)"], ["pass", "✓ PASS · 1/1 elementary interval witness · standalone offline replay"], ["pass", "✓ PASS · 256-bit ir_hash matches module"]],
           stamp: ["VERIFIED · 2.7 ms", "ok"], diag: null,
           say: "Verified. All three gates pass with one of one elementary witness.",
         };

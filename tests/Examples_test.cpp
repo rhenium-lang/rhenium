@@ -254,7 +254,7 @@ namespace
 	{
 		// All 12 curated public examples + all 6 clean-room microkernels MUST pass
 		// `--minimal-tcb` and standalone `rhenium-verify-cert --minimal-tcb` with
-		// `.rhcert` v5, non-zero 256-bit SHA-256 `ir_hash`, 0 `DomainStep`, 0 `ConstantEval`.
+		// `.rhcert` v1, non-zero 256-bit SHA-256 `ir_hash`, 0 `DomainStep`, 0 `ConstantEval`.
 		const char* sources[] = {
 			"examples/base64_codec.rhn",
 			"examples/binary_search.rhn",
@@ -309,7 +309,7 @@ namespace
 					0
 				) << source_path << ": " << cli_err.str();
 				EXPECT_NE(
-					cli_out.str().find("(v5, ir_hash=sha256:"),
+					cli_out.str().find("(v1, ir_hash=sha256:"),
 					std::string::npos
 				) << cli_out.str();
 				EXPECT_NE(
@@ -329,7 +329,7 @@ namespace
             );
 			ASSERT_TRUE(cert.has_value()) << source_path << ": " << deserialize_err;
 			EXPECT_EQ(cert->format_version, kProofCertificateVersion);
-			EXPECT_EQ(cert->format_version, 5u);
+			EXPECT_EQ(cert->format_version, 1u);
 			EXPECT_NE(cert->ir_hash, (std::array<std::uint8_t, 32>{}))
 				<< "256-bit SHA-256 ir_hash must be non-zero";
 			ASSERT_GT(cert->obligations.size(), 0u) << source_path;

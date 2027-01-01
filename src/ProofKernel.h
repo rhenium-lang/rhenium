@@ -226,7 +226,7 @@ namespace Rhenium
 		ProofWitness               witness;
 	};
 
-	constexpr std::uint32_t kProofCertificateVersion = 5;
+	constexpr std::uint32_t kProofCertificateVersion = 1;
 
 	struct ProofCertificate
 	{
@@ -311,7 +311,7 @@ namespace Rhenium
 		const KernelVerifyOptions& options = {}
 	);
 
-	// Binary `.rhcert` serialization (`"RCRT"` v5 + 32-byte SHA-256 `ir_hash`
+	// Binary `.rhcert` serialization (`"RCRT"` v1 + 32-byte SHA-256 `ir_hash`
 	// + trailing 32-byte SHA-256 file digest).
 	std::vector<std::uint8_t> SerializeProofCertificate(const ProofCertificate& certificate);
 

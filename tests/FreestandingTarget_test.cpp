@@ -334,7 +334,7 @@ export c u64 ct_select_u64(secret bool cond, secret u64 a, secret u64 b) {
 		for (const char* sym: {"read_be32", "adler32", "div_u64", "binary_search", "ct_select_u64"})
 			EXPECT_NE(header.find(sym), std::string::npos) << sym;
 
-		// 3. Offline standalone `.rhcert` v5 verification passes under `--minimal-tcb` (0 domain_step).
+		// 3. Offline standalone `.rhcert` verification passes kernel-only (0 domain_step).
 		std::string                     read_err;
 		std::optional<ProofCertificate> cert = ReadProofCertificateFile(cert_path.string(), read_err);
 		ASSERT_TRUE(cert.has_value()) << read_err;

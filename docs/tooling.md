@@ -23,7 +23,7 @@ dependencies:
 4. **Stage 4 (`make verify-certs`):** Recompiles all 12 `src/smt/*.rhn` modules with
    `rheniumc --smt-solver=rhenium --minimal-tcb --verify-translation`, checks
    byte-exact parity against Stage 1 (26/26 with deterministic `ar`, 25/25
-   objects/interfaces/header otherwise), and verifies **23/23** `.rhcert` v5
+   objects/interfaces/header otherwise), and verifies **23/23** `.rhcert`
    certificates (12 Stage-4 SMT + 8 `std.*` + 3 `libs/json/*`) with standalone
    `rhenium-verify-cert --minimal-tcb`.
 

@@ -35,7 +35,7 @@ PHASE 1 (Seed compiler — solver-free C++17):
 
 PHASE 2 (Initial solver build — proved & compiled by rheniumc_stage0):
   rheniumc_stage0 [-O2 --smt-solver=none --no-abort-alloc]
-    -> src/smt/*.rhn  (12 modules: .o, .rhi, .rhcert v5 + rhenium_smt.h)
+    -> src/smt/*.rhn  (12 modules: .o, .rhi, .rhcert + rhenium_smt.h)
     -> ar rcsD -> librhenium_smt.a
 
 PHASE 3 (Full toolchain & fixed-point parity — `make`, `make verify-fixed-point`):
@@ -48,7 +48,7 @@ PHASE 4 (Minimal-TCB self-verification & translation validation — `make verify
   rheniumc [-O2 --smt-solver=rhenium --no-abort-alloc --minimal-tcb --verify-translation]
     -> recompiles all 12 src/smt/*.rhn modules with module-bound ProofKernel checking + native TV
     -> asserts 26/26 byte-identical parity against the initial solver build
-    -> replays all 23/23 .rhcert v5 files (12 SMT + 8 std + 3 json) via `rhenium-verify-cert --minimal-tcb`
+    -> replays all 23/23 .rhcert files (12 SMT + 8 std + 3 json) via `rhenium-verify-cert`
 ```
 
 ---
@@ -69,7 +69,7 @@ Offline differential parity sweeps compare `librhenium_smt` (running in-process 
 Undecided (`unknown`) counts (1 in `QF_LIA`, 9 in `QF_NIA`) are strictly fail-closed completeness limits rather than soundness disagreements (`0 / 1,700` disagreements).
 
 Additional verification gates:
-- **Zero-external-solver test suite (`PATH=/usr/bin:/bin make check -j4`):** Full C++17 unit/integration tests, 26/26 fixed-point parity, 26/26 self-verification parity, and 23/23 standalone strict `.rhcert` v5 certificate checks.
+- **Zero-external-solver test suite (`PATH=/usr/bin:/bin make check -j4`):** Full C++17 unit/integration tests, 26/26 fixed-point parity, 26/26 self-verification parity, and 23/23 standalone kernel-only `.rhcert` certificate checks.
 - **Standalone certificate breakdown across the 12 SMT modules (`10,165` obligations):**
   - Seed & fixed-point builds (`--smt-solver=none`): **12/12** default, **0/12** `--strict` (`4,554` elementary + `5,611` `DomainStep`).
   - Final minimal-TCB self-verification build (`--smt-solver=rhenium --minimal-tcb --verify-translation`): **12/12** default, **12/12** `--strict` (`4,554` interval + `5,611` Farkas, `0` `DomainStep`).
@@ -105,7 +105,7 @@ export c u32 rhn_smt_solve(
   - **Query-bound SMT proof checking (`SmtProofChecker`)**: Independently validates typed wire DAG sorts/widths, reconstructs bit-blasting, Tseitin gates, LP base constraints, disjunctions, division/remainder axioms, McCarthy array read-over-write lemmas, finite-domain extensionality, `ForallRange` unrollings, and acyclic UF/Array origins directly against the original `SmtQuery`, then replays RUP unit propagation or exact bounded multi-limb (`CheckBigInt`) Farkas refutations.
   - **Independent `SAT` model checking**: `EvaluateSmtQueryModel` evaluates every accepted `SAT` model directly against the original typed `SmtQuery` (canonical sorts/widths, exact array equality, checked `i128` arithmetic, scoped bounded quantifiers).
   - **Module-bound IR provenance checking (`ProofKernel`)**: During compilation with `--minimal-tcb`, `ProofKernel` independently replays a verified abstract interpreter over `VerificationIR`, validates every `Interval`, `FarkasTree`, `RupProof`, `FloatInterval`, `EnumMembership`, and `ConstantEval` obligation against IR-derived operand bounds, path assumptions, SSA-versioned mutable places, and unique `(fn, inst, kind, clause_index)` coverage, and rejects non-elementary `DomainStep` witnesses.
-  - **Standalone certificate checking (`rhenium-verify-cert`)**: Replays serialized `.rhcert` v5 witness arithmetic, unique coverage, `ir_hash` binding, and strict rejection of `DomainStep`/`ConstantEval`/0-obligation certificates without access to `VerificationIR`. Full IR-to-witness provenance requires module-bound verification (`--minimal-tcb`); standalone `rhenium-verify-cert` attests serialized witness integrity and replay rather than re-deriving IR semantics.
+  - **Standalone certificate checking (`rhenium-verify-cert`)**: Replays serialized `.rhcert` witness arithmetic, unique coverage, `ir_hash` binding, and strict rejection of `DomainStep`/`ConstantEval`/0-obligation certificates by default without access to `VerificationIR`. Full IR-to-witness provenance requires module-bound verification (automatic with `--emit-certificate` or `--minimal-tcb`); standalone `rhenium-verify-cert` attests serialized witness integrity and replay rather than re-deriving IR semantics.
 - **Remaining TCB boundaries:**
   - Frontend parsing, type/alias/`secret` checking, `VerificationIR` lowering, `ProofKernel` / `SmtProofChecker` themselves, and LLVM machine code generation (after optional `-O2` translation validation) remain inside the TCB.
   - Loop-bearing LLVM functions in `--verify-translation` fall back to bounded differential + structural/ABI checking unless `--require-formal-tv` or `--require-exact-formal-tv` is passed.

@@ -667,7 +667,7 @@ RH_WASM_EXPORT std::int32_t rh1_replay(std::uint32_t source_bytes, std::uint32_t
 	}
 }
 
-// Re-signs a `.rhcert` v5 certificate with a mutated mathematical witness (valid SHA-256
+// Re-signs a `.rhcert` certificate with a mutated mathematical witness (valid SHA-256
 // integrity footer, invalid mathematical proof!) so playground users can verify that
 // ProofKernel checks the math itself rather than only trusting a file checksum.
 RH_WASM_EXPORT std::int32_t rh1_tamper_witness_resign(void)
@@ -683,7 +683,7 @@ RH_WASM_EXPORT std::int32_t rh1_tamper_witness_resign(void)
 			SetOutputText(RH_JSON, "{\"ok\":false,\"error\":\"certificate has no obligations to tamper\"}");
 			return 1;
 		}
-		// Mutate the first obligation witness mathematically while keeping a valid `.rhcert` v5 format + SHA-256!
+		// Mutate the first obligation witness mathematically while keeping a valid `.rhcert` format + SHA-256!
 		Rhenium::ObligationCertificate& ob = cert->obligations[0];
 		std::string                     desc;
 		switch (ob.witness.kind)

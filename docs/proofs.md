@@ -575,16 +575,18 @@ and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
 
 Any obligation discharged solely by Tier-1 abstract interpretation without an
 elementary witness is recorded transparently as a named `DomainStep`. Passing
-`--minimal-tcb` (legacy alias `--strict-kernel`) causes the prover to synthesize
-elementary Farkas/RUP/interval witnesses and instructs the kernel to reject any
-remaining `DomainStep`. Passing `--emit-certificate[=PATH]` writes a
-SHA-256-authenticated binary `.rhcert` v5 file (`"RCRT"` v5 + 32-byte SHA-256
+`--emit-certificate[=PATH]` (or `--minimal-tcb`, legacy alias `--strict-kernel`)
+causes the prover to synthesize elementary Farkas/RUP/interval witnesses and
+instructs the kernel to reject any remaining `DomainStep` (pass
+`--allow-prover-steps` to opt out). `--emit-certificate[=PATH]` writes a
+SHA-256-authenticated binary `.rhcert` file (`"RCRT"` v1 + 32-byte SHA-256
 `ir_hash` + 32-byte SHA-256 trailer) that can be audited offline by the
-standalone `rhenium-verify-cert [--minimal-tcb] FILE.rhcert` binary.
-`rhenium-verify-cert` prints `VERIFIED (kernel-only, 0 prover-trusted steps)`
-when `domain_step=0` and `VERIFIED-PARTIAL (prover-trusted: N
-abstract-interpretation steps)` whenever any non-elementary `DomainStep`
-remains (unless `--minimal-tcb` rejects it with exit code 1).
+standalone `rhenium-verify-cert FILE.rhcert` binary, which requires kernel-only
+witnesses by default (`domain_step=0`, printing
+`VERIFIED (kernel-only, 0 prover-trusted steps)`). Passing
+`--allow-prover-steps` to `rhenium-verify-cert` permits prover-trusted
+`DomainStep` witnesses and prints
+`VERIFIED-PARTIAL (prover-trusted: N abstract-interpretation steps)`.
 
 **TCB boundary note:** `:rhenium_proof_kernel` independently verifies IR hash
 integrity, reachable obligation coverage, and the mathematical validity of

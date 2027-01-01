@@ -332,9 +332,9 @@ requires a.len == 16 &amp;&amp; b.len == 16
             <div class="gate-door" data-gate-door aria-hidden="true"></div>
             <div class="hex" data-hex="sum">
               <p class="hex-h"><span>0x9e</span> trailing 32-byte SHA-256 file checksum</p>
-              <p class="hex-b">eb df 55 b1 30 8f c3 09 …</p>
+              <p class="hex-b">00 c0 41 d2 f1 c5 b6 af …</p>
             </div>
-            <p class="gate-s pass" data-gate-status>✓ PASS · file intact (ebdf55b1…)</p>
+            <p class="gate-s pass" data-gate-status>✓ PASS · file intact (00c041d2…)</p>
           </div>
           <div class="gate" data-gate="2">
             <p class="gate-k">Gate 2 · Witness</p>
@@ -351,8 +351,8 @@ requires a.len == 16 &amp;&amp; b.len == 16
             <p class="gate-t"><code>VerifyProofCertificate(ir.module, cert)</code></p>
             <div class="gate-door" data-gate-door aria-hidden="true"></div>
             <div class="hex" data-hex="hdr">
-              <p class="hex-h"><span>0x00</span> "RCRT" magic · v5 · ir_hash[0..7]</p>
-              <p class="hex-b">52 43 52 54 05 00 00 00 98 bb 0d c9 4e 43 bb c9</p>
+              <p class="hex-h"><span>0x00</span> "RCRT" magic · header · ir_hash[0..7]</p>
+              <p class="hex-b">52 43 52 54 01 00 00 00 98 bb 0d c9 4e 43 bb c9</p>
             </div>
             <p class="gate-s pass" data-gate-status>✓ PASS · 256-bit ir_hash matches module</p>
           </div>
@@ -369,8 +369,8 @@ requires a.len == 16 &amp;&amp; b.len == 16
           <p class="fallback-h">Tamper replays (static view)</p>
           <ol>
             <li><strong>Flip raw byte</strong> (<code>0x7c</code>, 00→01, no reseal): Gate 1 rejects — <code>rhenium-verify-cert: proof certificate checksum mismatch (file corrupted or tampered)</code>. Gates 2 and 3 are not reached.</li>
-            <li><strong>Forge witness + reseal</strong> (<code>0x7e</code>, 00→01, SHA-256 resealed to <code>cc 8a 7b 90 b8 e2 a9 be …</code>): Gate 1 passes, Gate 2 rejects — <code>error[proof]: proof kernel rejected 'divisor_nonzero' certificate</code> / <code>note: interval witness has inverted endpoints (lo &gt; hi)</code>.</li>
-            <li><strong>Swap IR hash + reseal</strong> (<code>0x08</code>, 98→99, SHA-256 resealed to <code>a8 fa 51 62 0c b6 54 04 …</code>): Gates 1 and 2 pass (the standalone checker has no VerificationIR), and module-bound verification rejects — <code>error[proof]: proof certificate IR hash mismatch</code>.</li>
+            <li><strong>Forge witness + reseal</strong> (<code>0x7e</code>, 00→01, SHA-256 resealed to <code>e1 ea ef b3 65 83 b3 ba …</code>): Gate 1 passes, Gate 2 rejects — <code>error[proof]: proof kernel rejected 'divisor_nonzero' certificate</code> / <code>note: interval witness has inverted endpoints (lo &gt; hi)</code>.</li>
+            <li><strong>Swap IR hash + reseal</strong> (<code>0x08</code>, 98→99, SHA-256 resealed to <code>47 96 0b f4 7a 15 77 e9 …</code>): Gates 1 and 2 pass (the standalone checker has no VerificationIR), and module-bound verification rejects — <code>error[proof]: proof certificate IR hash mismatch</code>.</li>
           </ol>
         </div>
       </div>

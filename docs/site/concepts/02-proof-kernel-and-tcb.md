@@ -7,11 +7,11 @@ section: Concepts
 
 A large verifier or SMT solver can itself contain soundness defects. Rhenium narrows its Trusted Computing Base (TCB) by separating **proof search** (Tier-1 abstract interpretation and the built-in Tier-2 SMT solver) from two isolated C++17 checkers—`ProofKernel.cpp` (~25.9k LOC) and `SmtProofChecker.cpp` (~8.0k LOC)—that are independent of LLVM, the parser, and SMT search heuristics.
 
-Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the TCB by requiring elementary `ProofKernel` witnesses for every obligation.
+Compilation fails if any required obligation remains unproved; emitting a `.rhcert` certificate (`--emit-certificate`) removes the prover from the TCB by default by requiring elementary `ProofKernel` witnesses for every obligation.
 
 ## Architecture Split: `ProofKernel` vs. `SmtProofChecker`
 
-- **`ProofKernel` (`ProofKernel.o` + `Source.o`):** Compiled into `librhenium_proof_kernel.a` and the standalone `rhenium-verify-cert` binary, with zero LLVM, parser, prover, or SMT dependencies. During compilation with `--minimal-tcb`, `ProofKernel` validates elementary witnesses against `VerificationIR`; offline, `rhenium-verify-cert` replays serialized `.rhcert` v5 certificates.
+- **`ProofKernel` (`ProofKernel.o` + `Source.o`):** Compiled into `librhenium_proof_kernel.a` and the standalone `rhenium-verify-cert` binary, with zero LLVM, parser, prover, or SMT dependencies. During certificate emission (or with `--minimal-tcb`), `ProofKernel` validates elementary witnesses against `VerificationIR`; offline, `rhenium-verify-cert` replays serialized `.rhcert` certificates and enforces kernel-only witnesses by default.
 - **`SmtProofChecker` (inside `rheniumc`):** Always active inside `rheniumc`'s SMT verification layer whenever the built-in solver returns `UNSAT`, checking every refutation directly against the original typed `SmtQuery` before the prover accepts it.
 
 ## Trusted Computing Base (TCB) Boundaries
@@ -55,24 +55,23 @@ $$\left[l_1, u_1\right] \oplus \left[l_2, u_2\right] \;=\; \left[\,\nabla(l_1 + 
 
 where lower bounds widen toward $-\infty$ and upper bounds widen toward $+\infty$ via adjacent representable IEEE-754 values (`nextafter`), preserving mathematical enclosure across every binary32 and binary64 ulp boundary without depending on mutable FPU rounding-mode state.
 
-## `.rhcert` v5 Format, Determinism & Verification Modes
+## `.rhcert` Format, Determinism & Verification Modes
 
-A `.rhcert` v5 binary certificate is emitted **bit-deterministically** across runs and worker thread counts and records:
+A `.rhcert` binary certificate is emitted **bit-deterministically** across runs and worker thread counts and records:
 
-1. Schema version (`5`), module name, and full 256-bit SHA-256 `ir_hash` binding the canonical `VerificationIR` (covering instructions, operands, control-flow structure, and value type/definition metadata).
+1. Schema version (`1`), module name, and full 256-bit SHA-256 `ir_hash` binding the canonical `VerificationIR` (covering instructions, operands, control-flow structure, and value type/definition metadata).
 2. Per-function obligation records uniquely keyed by `(fn, inst, kind, clause_index)`—preventing duplicate proofs of one `requires` clause from satisfying coverage for distinct clauses.
 3. Witness payloads (`Interval`, `FarkasTree`, `RupProof`, `FloatInterval`, `EnumMembership`, `ConstantEval`, or non-elementary `DomainStep`).
 
 ```bash
-# Module-bound minimal-TCB verification (re-derives IR bounds, path assumptions, and witness provenance)
-rheniumc --check --minimal-tcb --emit-certificate=build/mod.rhcert mod.rhn
+# Module-bound kernel-only verification (re-derives IR bounds, path assumptions, and witness provenance)
+rheniumc --check --emit-certificate=build/mod.rhcert mod.rhn
 
-# Standalone witness replay (default mode prints prover-trusted step count; --minimal-tcb requires elementary witnesses only)
+# Standalone witness replay (enforces elementary kernel-only witnesses by default; pass --allow-prover-steps for partial certs)
 rhenium-verify-cert build/mod.rhcert
-rhenium-verify-cert --minimal-tcb build/mod.rhcert
 ```
 
 > [!NOTE]
-> **Module-bound verification vs. standalone replay:** During compilation with `--minimal-tcb`, `ProofKernel` has full access to `VerificationIR` and independently validates operand bounds, control-flow reachability, SSA-versioned places, inductive loop invariants, witness provenance, and complete IR obligation coverage across every function. Standalone `rhenium-verify-cert` reads only the serialized `.rhcert` file (not `VerificationIR`): it checks binary integrity, schema format, unique per-key coverage within the certificate, and elementary witness replay while rejecting `DomainStep`, `ConstantEval`, and empty certificates under `--minimal-tcb`, but cannot re-derive IR-to-witness coverage without `VerificationIR`.
+> **Module-bound verification vs. standalone replay:** During compilation with `--emit-certificate` (or `--minimal-tcb`), `ProofKernel` has full access to `VerificationIR` and independently validates operand bounds, control-flow reachability, SSA-versioned places, inductive loop invariants, witness provenance, and complete IR obligation coverage across every function. Standalone `rhenium-verify-cert` reads only the serialized `.rhcert` file (not `VerificationIR`): it checks binary integrity, schema format, unique per-key coverage within the certificate, and elementary witness replay while rejecting `DomainStep`, `ConstantEval`, and empty certificates by default, but cannot re-derive IR-to-witness coverage without `VerificationIR`.
 >
 > Across the 12 built-in SMT solver modules (`10,165` obligations): the seed-compiler and fixed-point builds (`--smt-solver=none`) pass 12/12 in default mode (`5,611` `DomainStep` obligations), whereas the final minimal-TCB self-verification build (`--smt-solver=rhenium --minimal-tcb --verify-translation`) passes **12/12** module-bound verification and **12/12** standalone `--minimal-tcb` replay (`4,554` interval + `5,611` Farkas witnesses, `0` `DomainStep`).

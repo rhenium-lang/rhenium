@@ -35,7 +35,7 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]        = {'R', 'V', 'C', '\0'};
-		constexpr std::uint32_t kFormatVersion   = 4u;
+		constexpr std::uint32_t kFormatVersion   = 1u;
 		constexpr std::uint32_t kMaxCacheEntries = 262144u;
 		constexpr std::uint32_t kMaxStringBytes  = 4096u;
 		constexpr std::uint32_t kMaxReplyBytes   = 8u * 1024u * 1024u;

@@ -1559,7 +1559,7 @@ verify-certs: \
 		certs=$$((certs + 1)); \
 	done; \
 	test "$$certs" -eq "$(ALL_CERT_COUNT)" || { echo "CERT COUNT ERROR: $$certs != $(ALL_CERT_COUNT)" >&2; exit 1; }; \
-	printf '  PASS    rhenium-verify-cert --minimal-tcb (%s/%s v5 .rhcert certificates: %s SMT + %s std + %s json)\n' \
+	printf '  PASS    rhenium-verify-cert (%s/%s .rhcert certificates: %s SMT + %s std + %s json)\n' \
 		"$$certs" "$(ALL_CERT_COUNT)" "$(SMT_MODULE_COUNT)" "$(words $(STD_ALL_MODULES))" "$(words $(JSON_MODULES))"
 
 # -------------------------------------------------------------------------

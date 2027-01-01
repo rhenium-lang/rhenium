@@ -50,8 +50,8 @@ i32 main() {
 }
 EOF
 
-rheniumc --check --minimal-tcb --emit-certificate=safe_add.rhcert safe_add.rhn
-rhenium-verify-cert --minimal-tcb safe_add.rhcert
+rheniumc --check --emit-certificate=safe_add.rhcert safe_add.rhn
+rhenium-verify-cert safe_add.rhcert
 rheniumc -O2 safe_add.rhn -o safe_add && ./safe_add
 ```
 

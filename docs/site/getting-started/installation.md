@@ -9,8 +9,8 @@ Rhenium ships its compiler, verifier, formatter, language server, C header impor
 
 | Binary / Artifact | Purpose |
 | --- | --- |
-| `rheniumc` | Compiler, multi-tier verifier, `.rhi` interface emitter, `.rhcert` v5 emitter, and C/C++ header generator |
-| `rhenium-verify-cert` | Standalone isolated `.rhcert` v5 proof-certificate checker (links only `ProofKernel.o` and `Source.o`; zero prover, SMT, or LLVM dependencies) |
+| `rheniumc` | Compiler, multi-tier verifier, `.rhi` interface emitter, `.rhcert` proof-certificate emitter, and C/C++ header generator |
+| `rhenium-verify-cert` | Standalone isolated `.rhcert` proof-certificate checker (links only `ProofKernel.o` and `Source.o`; zero prover, SMT, or LLVM dependencies) |
 | `rhenium-fmt` | Canonical formatter preserving `///` and `//!` documentation comments |
 | `rhenium-lsp` | Language Server Protocol daemon (diagnostics, contract hover, go-to-definition, completions, formatting) |
 | `rhenium-doc` | Verified-Rhenium static HTML, Agent Markdown, and `llms.txt` documentation generator |
@@ -73,7 +73,7 @@ make docs -j"$(nproc)"
 
 Rhenium's Tier-1 SSA abstract interpreter discharges the bulk of local bounds, overflow, shift, and loop obligations in microseconds, and resolves remaining bitvector, linear/nonlinear arithmetic, array, UF, and bounded-quantifier obligations in-process using its **built-in SMT solver written in verified Rhenium** (`src/smt/`, `--smt-solver=rhenium`, the default under `--smt-solver=auto` when `RHENIUM_SMT_SOLVER` is unset). **Zero external SMT binaries are required on `PATH`.**
 
-Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary `ProofKernel` witnesses. During `make verify-certs`, the finished compiler recompiles all 12 `src/smt/*.rhn` modules with `--smt-solver=rhenium --minimal-tcb --verify-translation`, checks byte-identical parity against the seed build, and replays all 23 `.rhcert` v5 certificates through `rhenium-verify-cert --minimal-tcb`.
+Compilation fails if any required obligation remains unproved; emitting a `.rhcert` certificate (`--emit-certificate`) removes the prover from the trusted computing base by default by requiring elementary `ProofKernel` witnesses. During `make verify-certs`, the finished compiler recompiles all 12 `src/smt/*.rhn` modules with `--smt-solver=rhenium --verify-translation`, checks byte-identical parity against the seed build, and replays all 23 `.rhcert` certificates through `rhenium-verify-cert`.
 
 For offline cross-checking against external SMT-LIB2 solvers (`z3`, `cvc5`, or `bitwuzla`), explicitly opt in via `--smt-solver` or `RHENIUM_SMT_SOLVER`:
 

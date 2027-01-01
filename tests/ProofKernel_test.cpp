@@ -3198,7 +3198,7 @@ requires x <= 100
 		}
 
 		// K24. Positive end-to-end strict check on McCarthy Forall + pure constant requires +
-		//      v5 256-bit SHA-256 round-trip + standalone strict verification!
+		//      v1 256-bit SHA-256 round-trip + standalone strict verification!
 		{
 			const VerificationModule mod = build_ir(R"rhn(
 u32 pure_inc(u32 x)

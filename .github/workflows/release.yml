@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   resolve-tag:
@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - id: validate
         name: Validate tag format and resolve immutable commit SHA
@@ -40,7 +41,7 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
   build-linux:
-    name: Build Release (${{ matrix.target }})
+    name: Build Portable Linux Release (${{ matrix.target }})
     needs: [resolve-tag]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -55,106 +56,48 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
 
-      - name: Install toolchain and LLVM 20
+      - name: Build manylinux_2_28 (AlmaLinux 8, glibc <= 2.28) builder image
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            make nodejs libgtest-dev \
-            llvm-20-dev libllvm20 libclang-20-dev clang-20 lld-20
-          LLVM_LIBDIR="$(llvm-config-20 --libdir)"
-          MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || uname -m)"
-          LIBLLVM=""
-          for cand in "$LLVM_LIBDIR/libLLVM-20.so" "$LLVM_LIBDIR/libLLVM.so.20.1" "$LLVM_LIBDIR/libLLVM-20.so.1" \
-                      "/usr/lib/${MULTIARCH}/libLLVM-20.so" "/usr/lib/${MULTIARCH}/libLLVM-20.so.1"; do
-            if [ -r "$cand" ]; then LIBLLVM="$cand"; break; fi
-          done
-          if [ -z "$LIBLLVM" ]; then
-            LIBLLVM="$(find "$LLVM_LIBDIR" "/usr/lib/${MULTIARCH}" -maxdepth 2 \( -name 'libLLVM-20.so*' -o -name 'libLLVM.so.20*' \) 2>/dev/null | LC_ALL=C sort | head -n1)"
-          fi
-          LIBCLANG=""
-          for cand in "$LLVM_LIBDIR/libclang-20.so" "$LLVM_LIBDIR/libclang-20.so.1" \
-                      "/usr/lib/${MULTIARCH}/libclang-20.so" "/usr/lib/${MULTIARCH}/libclang-20.so.1"; do
-            if [ -r "$cand" ]; then LIBCLANG="$cand"; break; fi
-          done
-          if [ -z "$LIBCLANG" ]; then
-            LIBCLANG="$(find "$LLVM_LIBDIR" "/usr/lib/${MULTIARCH}" -maxdepth 2 \( -name 'libclang-20.so*' -o -name 'libclang.so.20*' \) 2>/dev/null | LC_ALL=C sort | head -n1)"
-          fi
-          test -r "$LIBLLVM"
-          test -r "$LIBCLANG"
-          echo "RHENIUM_LLVM_LIBRARY=$LIBLLVM" >> "$GITHUB_ENV"
-          echo "RHENIUM_LIBCLANG=$LIBCLANG" >> "$GITHUB_ENV"
-          echo "RHENIUM_CC=clang-20" >> "$GITHUB_ENV"
-          echo "RHENIUM_AR=llvm-ar-20" >> "$GITHUB_ENV"
+          docker build \
+            -f packaging/linux/Dockerfile.manylinux_2_28 \
+            -t rhenium-manylinux-2-28:ci \
+            .
 
-      - name: Build and verify (STATIC_LLVM=1 self-contained binary + Stage-4 strict-kernel + doctests)
-        run: |
-          llvm-config-20 --link-static --libfiles core target passes scalaropts x86 aarch64 riscv >/dev/null
-          RHENIUM_REQUIRE_RISCV_TEST=1 make -j"$(nproc)" \
-            CXX=clang++-20 \
-            CC=clang-20 \
-            AR=llvm-ar-20 \
-            LLVM_CONFIG=llvm-config-20 \
-            STATIC_LLVM=1 \
-            ENABLE_C_IMPORT=1 \
-            REQUIRE_NODE=1 \
-            all check
-
-      - name: Package and verify release tarball
+      - name: Build, verify, ELF-audit (<= GLIBC_2.28), and package (.tar.xz, .deb, .rpm)
         env:
           RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
         run: |
-          PKG="rhenium-${RELEASE_VER}-${{ matrix.target }}"
-          STAGE="$PWD/dist/$PKG"
-          mkdir -p "$STAGE/share/doc/rhenium"
-          make \
-            CXX=clang++-20 \
-            CC=clang-20 \
-            AR=llvm-ar-20 \
-            LLVM_CONFIG=llvm-config-20 \
-            STATIC_LLVM=1 \
-            ENABLE_C_IMPORT=1 \
-            DESTDIR="" \
-            PREFIX="$STAGE" \
-            install
-          for bin in rheniumc rhenium-fmt rhenium-lsp rhenium-verify-cert rhenium-doc rhenium-c-import; do
-            test -x "$STAGE/bin/$bin" || { echo "ERROR: missing installed binary $bin" >&2; exit 1; }
-          done
-          ldd_out="$(ldd "$STAGE/bin/rheniumc")"
-          if printf '%s\n' "$ldd_out" | grep -qi libLLVM; then
-            echo "ERROR: STATIC_LLVM=1 release binary unexpectedly dynamically links libLLVM" >&2
-            printf '%s\n' "$ldd_out" >&2
-            exit 1
-          fi
-          cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md GOVERNANCE.md README.md "$STAGE/share/doc/rhenium/"
-          tar -C dist -cJf "dist/${PKG}.tar.xz" "$PKG"
+          mkdir -p "$PWD/dist"
+          docker run --rm \
+            -v "$PWD:/workspace:rw" \
+            -v "$PWD/dist:/out:rw" \
+            -w /workspace \
+            rhenium-manylinux-2-28:ci \
+            sh /workspace/packaging/linux/build_portable_linux.sh \
+              --in-container \
+              --version "$RELEASE_VER" \
+              --release 1 \
+              --max-glibc 2.28 \
+              --out-dir /out
 
-          # Verify extracted tarball runs standalone without dynamic libLLVM fallback.
-          SMOKE="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE"' EXIT
-          tar -C "$SMOKE" -xJf "dist/${PKG}.tar.xz"
-          SMOKE_BIN="$SMOKE/$PKG/bin"
-          env RHENIUM_LLVM_LIBRARY="/nonexistent/libLLVM.so" sh -eu -c '
-            SMOKE_BIN="$1"
-            SMOKE="$2"
-            "$SMOKE_BIN/rheniumc" --version | grep -q "^rheniumc "
-            "$SMOKE_BIN/rheniumc" --check --minimal-tcb --explain-proof \
-              --emit-certificate="$SMOKE/binary_search.rhcert" examples/binary_search.rhn
-            "$SMOKE_BIN/rhenium-verify-cert" --minimal-tcb "$SMOKE/binary_search.rhcert"
-            "$SMOKE_BIN/rheniumc" -O2 --target=aarch64-none-elf --no-abort-alloc \
-              --max-stack-bytes=256 --minimal-tcb \
-              --emit-obj="$SMOKE/bs_a64.o" examples/binary_search.rhn
-            test -s "$SMOKE/bs_a64.o"
-            "$SMOKE_BIN/rheniumc" -O2 --target=riscv64-unknown-elf --no-abort-alloc \
-              --max-stack-bytes=256 --minimal-tcb \
-              --emit-obj="$SMOKE/bs_rv64.o" examples/binary_search.rhn
-            test -s "$SMOKE/bs_rv64.o"
-          ' -- "$SMOKE_BIN" "$SMOKE"
+      - name: Verify produced release artifacts exist
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          ls -lh dist/
+          test -s "dist/rhenium-${RELEASE_VER}-${{ matrix.target }}.tar.xz"
+          test -n "$(find dist -maxdepth 1 -name 'rhenium_*.deb' -size +0c)"
+          test -n "$(find dist -maxdepth 1 -name 'rhenium-*.rpm' -size +0c)"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.tar.xz
+          path: |
+            dist/*.tar.xz
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
 
   build-macos-arm64:
@@ -165,6 +108,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
 
       - name: Install LLVM 20, GoogleTest, and static zstd via Homebrew
         run: |
@@ -211,7 +155,7 @@ jobs:
             REQUIRE_NODE=1 \
             all check
 
-      - name: Package, audit Mach-O dynamic dependencies & LC_RPATH, and smoke-test extracted tarball
+      - name: Stage release prefix, audit Mach-O dependencies & LC_RPATH, and smoke-test
         env:
           RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
           MACOSX_DEPLOYMENT_TARGET: "15.0"
@@ -275,16 +219,17 @@ jobs:
             fi
             echo "  LC_BUILD_VERSION minos=$minos (OK <= 15.0)"
           done
+          test -f "$STAGE/share/rhenium/std/ifaces/std.core.fmt.rhi"
+          test -f "$STAGE/lib/rhenium/librhenium_std_core.a"
           cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md GOVERNANCE.md README.md "$STAGE/share/doc/rhenium/"
-          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -cJf "dist/${PKG}.tar.xz" "$PKG"
 
-          # Verify the extracted tarball runs standalone without dynamic libLLVM fallback.
-          # Note: rhenium-c-import loads libclang.dylib lazily via dlopen (from Xcode CLT or Homebrew).
+          # Verify staged binaries run standalone without dynamic libLLVM fallback,
+          # including zero-`-I` stdlib import discovery.
           SMOKE="$(mktemp -d)"
           trap 'rm -rf "$SMOKE"' EXIT
-          tar -C "$SMOKE" -xJf "dist/${PKG}.tar.xz"
+          cp -R "$STAGE" "$SMOKE/$PKG"
           SMOKE_BIN="$SMOKE/$PKG/bin"
-          env -u RHENIUM_LIBCLANG -u RHENIUM_CC -u RHENIUM_AR \
+          env -u RHENIUM_LIBCLANG -u RHENIUM_CC -u RHENIUM_AR -u RHENIUM_MODULE_PATH \
             RHENIUM_LLVM_LIBRARY="/nonexistent/libLLVM.dylib" \
             PATH="/usr/bin:/bin:/usr/sbin:/sbin" sh -eu -c '
               SMOKE_BIN="$1"
@@ -304,6 +249,20 @@ jobs:
                 --max-stack-bytes=256 --minimal-tcb \
                 --emit-obj="$SMOKE/binary_search_rv64.o" examples/binary_search.rhn
               test -s "$SMOKE/binary_search_rv64.o"
+              printf "%s\n" \
+                "module macos_std_smoke;" \
+                "import std.core.fmt;" \
+                "pub u64 parse_or_zero(const u8[] s) {" \
+                "    match fmt.parse_u64(s) {" \
+                "        .ok(v) => {" \
+                "            return v;" \
+                "        }" \
+                "        .err(_) => {" \
+                "            return 0;" \
+                "        }" \
+                "    }" \
+                "}" > "$SMOKE/std_smoke.rhn"
+              ( cd "$SMOKE" && "$SMOKE_BIN/rheniumc" --check "$SMOKE/std_smoke.rhn" )
               "$SMOKE_BIN/rhenium-fmt" --check examples/binary_search.rhn
               init_msg="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
               shut_msg="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}"
@@ -351,7 +310,7 @@ jobs:
               throw new Error("invalid LSP shutdown response: " + JSON.stringify(r2));
           ' "$SMOKE/lsp.out"
 
-          # Exercise a real rhenium-c-import using explicitly selected Apple libclang.dylib.
+          # Exercise a real rhenium-c-import using Apple libclang.dylib (auto-discovered or explicit).
           DEV_DIR="$(xcode-select -p)"
           APPLE_LIBCLANG=""
           for cand in \
@@ -379,10 +338,527 @@ jobs:
               --emit-interface="$SMOKE/smoke.rhi" "$SMOKE/smoke.capi"
           test -s "$SMOKE/smoke.rhi"
 
+      - name: Configure ephemeral Apple signing keychain and notary API key
+        id: apple_signing
+        env:
+          APP_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_APP_P12_B64 }}
+          INST_P12_B64: ${{ secrets.APPLE_DEVELOPER_ID_INST_P12_B64 }}
+          P12_PASS: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_B64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          any_set=0
+          for v in "$APP_P12_B64" "$INST_P12_B64" "$P12_PASS" "$NOTARY_KEY_B64" "$NOTARY_KEY_ID" "$NOTARY_ISSUER_ID"; do
+            if [ -n "$v" ]; then any_set=1; break; fi
+          done
+          if [ "$any_set" = "0" ]; then
+            echo "::notice::Apple signing secrets are not configured; building ad-hoc signed macOS tarball only (skipping notarization and .pkg)."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          missing=""
+          [ -n "$APP_P12_B64" ]      || missing="$missing APPLE_DEVELOPER_ID_APP_P12_B64"
+          [ -n "$P12_PASS" ]         || missing="$missing APPLE_DEVELOPER_ID_P12_PASSWORD"
+          [ -n "$NOTARY_KEY_B64" ]   || missing="$missing APPLE_NOTARY_KEY_B64"
+          [ -n "$NOTARY_KEY_ID" ]    || missing="$missing APPLE_NOTARY_KEY_ID"
+          [ -n "$NOTARY_ISSUER_ID" ] || missing="$missing APPLE_NOTARY_ISSUER_ID"
+          if [ -n "$missing" ]; then
+            echo "ERROR: Apple signing is partially configured; missing required secret(s):$missing" >&2
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/rhenium-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          echo "::add-mask::$KEYCHAIN_PASS"
+
+          APP_P12="$RUNNER_TEMP/rhenium-app.p12"
+          INST_P12="$RUNNER_TEMP/rhenium-inst.p12"
+          NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey_${NOTARY_KEY_ID}.p8"
+
+          umask 077
+          printf '%s' "$APP_P12_B64" | tr -d '[:space:]' | base64 --decode > "$APP_P12"
+          printf '%s' "$NOTARY_KEY_B64" | tr -d '[:space:]' | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 0600 "$APP_P12" "$NOTARY_KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          security import "$APP_P12" \
+            -P "$P12_PASS" \
+            -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/productbuild \
+            -T /usr/bin/productsign \
+            -T /usr/bin/security
+
+          if [ -n "$INST_P12_B64" ]; then
+            printf '%s' "$INST_P12_B64" | tr -d '[:space:]' | base64 --decode > "$INST_P12"
+            chmod 0600 "$INST_P12"
+            security import "$INST_P12" \
+              -P "$P12_PASS" \
+              -t cert -f pkcs12 \
+              -k "$KEYCHAIN_PATH" \
+              -T /usr/bin/productbuild \
+              -T /usr/bin/productsign \
+              -T /usr/bin/security
+          fi
+
+          existing_keychains="$(security list-keychains -d user | tr -d '"')"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $existing_keychains
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          app_matches="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | awk '/"Developer ID Application:/ { print $2 }')"
+          inst_matches="$(security find-identity -v -p basic "$KEYCHAIN_PATH" \
+            | awk '/"Developer ID Installer:/ { print $2 }')"
+
+          app_count="$(printf '%s\n' "$app_matches" | awk 'NF { c++ } END { print c + 0 }')"
+          inst_count="$(printf '%s\n' "$inst_matches" | awk 'NF { c++ } END { print c + 0 }')"
+          if [ "$app_count" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 valid 'Developer ID Application' identity in keychain (found $app_count)" >&2
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" >&2 || true
+            exit 1
+          fi
+          if [ "$inst_count" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 valid 'Developer ID Installer' identity in keychain (found $inst_count)" >&2
+            security find-identity -v -p basic "$KEYCHAIN_PATH" >&2 || true
+            exit 1
+          fi
+
+          APP_IDENTITY="$(printf '%s\n' "$app_matches" | head -n 1)"
+          INST_IDENTITY="$(printf '%s\n' "$inst_matches" | head -n 1)"
+
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          echo "notary_key_path=$NOTARY_KEY_PATH" >> "$GITHUB_OUTPUT"
+          echo "app_identity=$APP_IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "inst_identity=$INST_IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Sign and notarize macOS arm64 binaries, pack tarball, and build signed+notarized .pkg
+        if: steps.apple_signing.outputs.enabled == 'true'
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+          KEYCHAIN_PATH: ${{ steps.apple_signing.outputs.keychain_path }}
+          APP_IDENTITY: ${{ steps.apple_signing.outputs.app_identity }}
+          INST_IDENTITY: ${{ steps.apple_signing.outputs.inst_identity }}
+          NOTARY_KEY_PATH: ${{ steps.apple_signing.outputs.notary_key_path }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          PKG="rhenium-${RELEASE_VER}-macos-arm64"
+          STAGE="$PWD/dist/$PKG"
+
+          ./packaging/macos/sign_and_notarize_stage.sh \
+            --stage "$STAGE" \
+            --keychain "$KEYCHAIN_PATH" \
+            --sign-app-identity "$APP_IDENTITY" \
+            --notarize \
+            --notary-key "$NOTARY_KEY_PATH" \
+            --notary-key-id "$NOTARY_KEY_ID" \
+            --notary-issuer-id "$NOTARY_ISSUER_ID"
+
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -cJf "dist/${PKG}.tar.xz" "$PKG"
+
+          ./packaging/macos/build_pkg.sh \
+            --input "$STAGE" \
+            --version "$RELEASE_VER" \
+            --output "dist/${PKG}.pkg" \
+            --prefix /usr/local \
+            --min-macos 15.0 \
+            --keychain "$KEYCHAIN_PATH" \
+            --skip-bin-sign \
+            --sign-installer-identity "$INST_IDENTITY" \
+            --notarize \
+            --notary-key "$NOTARY_KEY_PATH" \
+            --notary-key-id "$NOTARY_KEY_ID" \
+            --notary-issuer-id "$NOTARY_ISSUER_ID"
+
+      - name: Pack ad-hoc signed macOS tarball (when Apple signing secrets are absent)
+        if: steps.apple_signing.outputs.enabled != 'true'
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          PKG="rhenium-${RELEASE_VER}-macos-arm64"
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -cJf "dist/${PKG}.tar.xz" "$PKG"
+
+      - name: Clean up ephemeral Apple signing keychain and credentials
+        if: always()
+        run: |
+          set +e
+          if [ -f "$RUNNER_TEMP/rhenium-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/rhenium-signing.keychain-db"
+          fi
+          rm -f \
+            "$RUNNER_TEMP/rhenium-app.p12" \
+            "$RUNNER_TEMP/rhenium-inst.p12" \
+            "$RUNNER_TEMP"/AuthKey_*.p8
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
-          path: dist/*.tar.xz
+          path: |
+            dist/*.tar.xz
+            dist/*.pkg
+          if-no-files-found: error
+
+  build-windows-x86_64:
+    name: Build Release (windows-x86_64)
+    needs: [resolve-tag]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup MSYS2 CLANG64 with LLVM/Clang and static runtime archives
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            make
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-zstd
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-libxml2
+            mingw-w64-clang-x86_64-gtest
+
+      - name: Verify CLANG64 toolchain, supported LLVM version (19-23), and static archives
+        run: |
+          which clang++ clang llvm-ar llvm-config llvm-objdump llvm-windres
+          LLVM_VER="$(llvm-config --version | tr -d '\r')"
+          echo "MSYS2 CLANG64 LLVM version: $LLVM_VER"
+          LLVM_MAJOR="${LLVM_VER%%.*}"
+          if [ "$LLVM_MAJOR" -lt 19 ] || [ "$LLVM_MAJOR" -gt 23 ]; then
+            echo "ERROR: unsupported MSYS2 LLVM major version $LLVM_VER (expected 19-23)" >&2
+            exit 1
+          fi
+          llvm-config --link-static --libfiles core target passes scalaropts x86 aarch64 riscv >/dev/null
+          echo "Raw llvm-config --link-static --system-libs:"
+          llvm-config --link-static --system-libs core target passes scalaropts x86 aarch64 riscv | tr -d '\r'
+          echo "RHENIUM_CC=$(cygpath -m "$(which clang)")" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=$(cygpath -m "$(which llvm-ar)")" >> "$GITHUB_ENV"
+          echo "RHENIUM_LIBCLANG=$(cygpath -m /clang64/bin/libclang.dll)" >> "$GITHUB_ENV"
+
+      - name: Build self-contained toolchain (STATIC_LLVM=1 + static C++/runtime + UTF-8 manifest)
+        run: |
+          NPROC="$(nproc)"
+          make \
+            CXX=clang++ \
+            CC=clang \
+            AR=llvm-ar \
+            WINDRES=llvm-windres \
+            LLVM_CONFIG=llvm-config \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            WERROR=1 \
+            require-static-llvm
+          make -j"$NPROC" \
+            CXX=clang++ \
+            CC=clang \
+            AR=llvm-ar \
+            WINDRES=llvm-windres \
+            LLVM_CONFIG=llvm-config \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            WERROR=1 \
+            EXTRA_LDFLAGS="-static" \
+            STAGE0_EXTRA_LDFLAGS="-static" \
+            all
+
+      - name: Verify Stage-2 fixed-point, 23/23 strict .rhcert, standalone install, and C11 OS API test
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++ \
+            CC=clang \
+            AR=llvm-ar \
+            WINDRES=llvm-windres \
+            LLVM_CONFIG=llvm-config \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            WERROR=1 \
+            EXTRA_LDFLAGS="-static" \
+            STAGE0_EXTRA_LDFLAGS="-static" \
+            test-rhenium_os_c11_api_test verify-fixed-point verify-certs verify-install
+
+      - name: Audit PE32+ import tables (stock Windows DLLs only; zero MSYS2/LLVM/zstd DLLs)
+        run: |
+          ALLOW_RE='^(kernel32|ucrtbase|api-ms-win-crt-[a-z0-9-]+|advapi32|ole32|shell32|psapi|ws2_32|ntdll|user32|bcrypt|rpcrt4|uuid|shlwapi|version|imagehlp|dbghelp|crypt32)\.dll$'
+          for bin in rheniumc.exe rhenium-fmt.exe rhenium-lsp.exe rhenium-verify-cert.exe rhenium-doc.exe rhenium-c-import.exe; do
+            exe="build/bin/$bin"
+            test -f "$exe" || { echo "ERROR: missing $exe" >&2; exit 1; }
+            echo "=== PE import audit: $bin ==="
+            deps="$(llvm-objdump -p "$exe" | awk '/DLL Name:/ {print tolower($3)}' | tr -d '\r' | sort -u)"
+            printf '%s\n' "$deps"
+            bad="$(printf '%s\n' "$deps" | grep -Ev "$ALLOW_RE" || true)"
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin imports non-stock Windows DLL(s):" >&2
+              printf '%s\n' "$bad" >&2
+              exit 1
+            fi
+          done
+
+      - name: Setup .NET 8 SDK for WiX v5 MSI build
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.x"
+
+      - name: Package portable ZIP and WiX v5 MSI installer (with ICE validation)
+        shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          pwsh -NoProfile -File packaging/windows/build_msi.ps1 `
+            -Version $env:RELEASE_VER `
+            -BinDir build/bin `
+            -BuildDir build `
+            -OutDir dist `
+            -IncludeCImport 1
+
+      - name: Standalone clean-environment smoke test (zero MSYS2 on PATH, zero LLVM DLL, zero -I std import)
+        shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VER
+          $zip = (Resolve-Path "dist\rhenium-$ver-windows-x86_64.zip").Path
+          $smoke = Join-Path ([System.IO.Path]::GetTempPath()) ("rhn-win-smoke-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $smoke -Force
+            $binDir = Join-Path $smoke "rhenium-$ver-windows-x86_64\bin"
+
+            $savedPath = $env:PATH
+            $savedLlvm = $env:RHENIUM_LLVM_LIBRARY
+            $savedClang = $env:RHENIUM_LIBCLANG
+            $savedMod = $env:RHENIUM_MODULE_PATH
+            try {
+              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+              $env:RHENIUM_LLVM_LIBRARY = 'C:\nonexistent\LLVM-C.dll'
+              Remove-Item Env:RHENIUM_LIBCLANG -ErrorAction SilentlyContinue
+              Remove-Item Env:RHENIUM_MODULE_PATH -ErrorAction SilentlyContinue
+
+              $v = (& "$binDir\rheniumc.exe" --version).Trim()
+              if ($LASTEXITCODE -ne 0 -or -not $v.StartsWith('rheniumc ')) {
+                throw "Unexpected rheniumc --version output: $v"
+              }
+
+              & "$binDir\rheniumc.exe" --check --minimal-tcb --explain-proof `
+                "--emit-certificate=$smoke\binary_search.rhcert" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0) { throw 'rheniumc --check failed' }
+
+              & "$binDir\rhenium-verify-cert.exe" --minimal-tcb "$smoke\binary_search.rhcert"
+              if ($LASTEXITCODE -ne 0) { throw 'rhenium-verify-cert failed' }
+
+              # Verify installed std/ interfaces are discovered automatically with zero -I flags.
+              Set-Content -LiteralPath "$smoke\std_smoke.rhn" -Encoding Ascii -Value @(
+                'module win_std_smoke;',
+                'import std.core.fmt;',
+                'pub u64 parse_or_zero(const u8[] s) {',
+                '    match fmt.parse_u64(s) {',
+                '        .ok(v) => {',
+                '            return v;',
+                '        }',
+                '        .err(_) => {',
+                '            return 0;',
+                '        }',
+                '    }',
+                '}'
+              )
+              Push-Location $smoke
+              try {
+                & "$binDir\rheniumc.exe" --check "$smoke\std_smoke.rhn"
+                if ($LASTEXITCODE -ne 0) { throw 'rheniumc zero--I import std.core.fmt check failed' }
+              } finally {
+                Pop-Location
+              }
+
+              & "$binDir\rheniumc.exe" -O2 --minimal-tcb "--emit-obj=$smoke\bs_win.o" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\bs_win.o")) { throw 'native COFF emit-obj failed' }
+              & "$binDir\rheniumc.exe" -O2 --target=aarch64-none-elf --no-abort-alloc --max-stack-bytes=256 --minimal-tcb `
+                "--emit-obj=$smoke\bs_a64.o" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\bs_a64.o")) { throw 'aarch64 emit-obj failed' }
+              & "$binDir\rheniumc.exe" -O2 --target=riscv64-unknown-elf --no-abort-alloc --max-stack-bytes=256 --minimal-tcb `
+                "--emit-obj=$smoke\bs_rv64.o" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\bs_rv64.o")) { throw 'riscv64 emit-obj failed' }
+
+              & "$binDir\rhenium-fmt.exe" --check examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0) { throw 'rhenium-fmt --check failed' }
+
+              $initMsg = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+              $shutMsg = '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+              $exitMsg = '{"jsonrpc":"2.0","method":"exit","params":null}'
+              $lspBytes = [System.Text.Encoding]::UTF8.GetBytes(
+                "Content-Length: $($initMsg.Length)`r`n`r`n$initMsg" +
+                "Content-Length: $($shutMsg.Length)`r`n`r`n$shutMsg" +
+                "Content-Length: $($exitMsg.Length)`r`n`r`n$exitMsg"
+              )
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = "$binDir\rhenium-lsp.exe"
+              $psi.RedirectStandardInput = $true
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+              $psi.UseShellExecute = $false
+              $proc = [System.Diagnostics.Process]::Start($psi)
+              $errTask = $proc.StandardError.ReadToEndAsync()
+              $ms = New-Object System.IO.MemoryStream
+              $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($ms)
+              $proc.StandardInput.BaseStream.Write($lspBytes, 0, $lspBytes.Length)
+              $proc.StandardInput.BaseStream.Close()
+              if (-not $proc.WaitForExit(15000)) {
+                $proc.Kill()
+                throw 'rhenium-lsp timed out after 15s'
+              }
+              $outTask.Wait(5000) | Out-Null
+              $errTask.Wait(5000) | Out-Null
+              if ($proc.ExitCode -ne 0) {
+                throw "rhenium-lsp exited with $($proc.ExitCode): $($errTask.Result)"
+              }
+              $rawOut = $ms.ToArray()
+              $asciiOut = [System.Text.Encoding]::ASCII.GetString($rawOut)
+              if ($asciiOut.Contains("`r`r`n")) {
+                throw 'rhenium-lsp stdout corrupted with CRLF double-CR (\r\r\n); missing _O_BINARY!'
+              }
+              $off = 0
+              $ids = @()
+              while ($off -lt $rawOut.Length) {
+                $sepIdx = -1
+                for ($i = $off; $i -le $rawOut.Length - 4; $i++) {
+                  if ($rawOut[$i] -eq 13 -and $rawOut[$i+1] -eq 10 -and $rawOut[$i+2] -eq 13 -and $rawOut[$i+3] -eq 10) {
+                    $sepIdx = $i; break
+                  }
+                }
+                if ($sepIdx -lt 0) { throw "Malformed LSP frame header at offset $off" }
+                $hdr = [System.Text.Encoding]::ASCII.GetString($rawOut, $off, $sepIdx - $off)
+                if ($hdr -notmatch 'Content-Length:\s*(\d+)') { throw "Missing Content-Length: $hdr" }
+                $len = [int]$Matches[1]
+                $bodyStart = $sepIdx + 4
+                if ($bodyStart + $len -gt $rawOut.Length) { throw 'Truncated LSP frame body' }
+                $jsonStr = [System.Text.Encoding]::UTF8.GetString($rawOut, $bodyStart, $len)
+                $obj = $jsonStr | ConvertFrom-Json
+                if ($null -ne $obj.id) { $ids += [int]$obj.id }
+                $off = $bodyStart + $len
+              }
+              if (-not ($ids -contains 1) -or -not ($ids -contains 2)) {
+                throw "Expected LSP responses for ids 1 and 2, got: $($ids -join ',')"
+              }
+
+              $docProc = Start-Process -FilePath "$binDir\rhenium-doc.exe" -ArgumentList '--help' `
+                -NoNewWindow -Wait -PassThru -RedirectStandardError "$smoke\doc.err"
+              if ($docProc.ExitCode -ne 2 -or -not (Select-String -Path "$smoke\doc.err" -Pattern 'Usage:' -Quiet)) {
+                throw "Unexpected rhenium-doc --help exit=$($docProc.ExitCode)"
+              }
+
+              $env:RHENIUM_LIBCLANG = $savedClang
+              Set-Content -LiteralPath "$smoke\smoke.h" -Encoding Ascii -Value @(
+                '#include <stdint.h>',
+                'int32_t smoke_add(int32_t a, int32_t b);'
+              )
+              Set-Content -LiteralPath "$smoke\smoke.capi" -Encoding Ascii -Value @(
+                'c_api smoke.ffi {',
+                '    header "\"smoke.h\"";',
+                '    import smoke_add;',
+                '}'
+              )
+              & "$binDir\rhenium-c-import.exe" -I $smoke "--emit-interface=$smoke\smoke.rhi" "$smoke\smoke.capi"
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\smoke.rhi")) {
+                throw 'rhenium-c-import smoke test failed'
+              }
+            } finally {
+              $env:PATH = $savedPath
+              $env:RHENIUM_LLVM_LIBRARY = $savedLlvm
+              $env:RHENIUM_LIBCLANG = $savedClang
+              $env:RHENIUM_MODULE_PATH = $savedMod
+            }
+          } finally {
+            Remove-Item -Recurse -Force -LiteralPath $smoke -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify silent per-user & per-machine MSI install/uninstall
+        shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VER
+          $msiPath = "dist\rhenium-$ver-windows-x86_64.msi"
+          if (-not (Test-Path -LiteralPath $msiPath)) {
+            Write-Host "No MSI built for prerelease $ver; skipping MSI install check."
+            exit 0
+          }
+          $msi = (Resolve-Path $msiPath).Path
+          $installRoot = Join-Path $env:LOCALAPPDATA 'Programs\Rhenium'
+          $installBin = Join-Path $installRoot 'bin'
+
+          $pInst = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($pInst.ExitCode -ne 0) { throw "per-user msiexec install failed with $($pInst.ExitCode)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $installBin 'rheniumc.exe'))) {
+            throw "MSI did not install rheniumc.exe into $installBin"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'std\ifaces\std.core.fmt.rhi'))) {
+            throw "MSI did not install std\ifaces\std.core.fmt.rhi into $installRoot\std\ifaces"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'lib\rhenium\librhenium_std_core.a'))) {
+            throw "MSI did not install librhenium_std_core.a into $installRoot\lib\rhenium"
+          }
+          $userPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path
+          if ($userPath -notlike "*$installBin*") {
+            throw "MSI did not register $installBin in HKCU:\Environment\Path (got: $userPath)"
+          }
+          & (Join-Path $installBin 'rheniumc.exe') --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Installed rheniumc.exe --version failed' }
+
+          $pUninst = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($pUninst.ExitCode -ne 0) { throw "per-user msiexec uninstall failed with $($pUninst.ExitCode)" }
+          if (Test-Path -LiteralPath (Join-Path $installBin 'rheniumc.exe')) {
+            throw "MSI uninstall left behind $installBin\rheniumc.exe"
+          }
+          $userPathAfter = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path -ErrorAction SilentlyContinue).Path
+          if ($userPathAfter -like "*$installBin*") {
+            throw "MSI uninstall left behind $installBin in HKCU:\Environment\Path"
+          }
+
+          $machRoot = Join-Path $env:ProgramFiles 'Rhenium'
+          $machBin = Join-Path $machRoot 'bin'
+          $pMach = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", 'ALLUSERS=1', '/qn', '/norestart') -Wait -PassThru
+          if ($pMach.ExitCode -ne 0) { throw "per-machine msiexec install failed with $($pMach.ExitCode)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $machBin 'rheniumc.exe'))) {
+            throw "Per-machine MSI did not install into $machBin"
+          }
+          $machPath = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name Path).Path
+          if ($machPath -notlike "*$machBin*") {
+            throw "Per-machine MSI did not register $machBin in HKLM Path"
+          }
+          $pMachUn = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($pMachUn.ExitCode -ne 0) { throw "per-machine msiexec uninstall failed with $($pMachUn.ExitCode)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.msi.productcode.txt
           if-no-files-found: error
 
   build-vsix:
@@ -393,6 +869,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
 
       - name: Verify extension manifest version, run unit tests, and build .vsix
         env:
@@ -424,32 +901,129 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
+    name: Publish Draft GitHub Release
     runs-on: ubuntu-24.04
-    needs: [resolve-tag, build-linux, build-macos-arm64, build-vsix]
+    permissions:
+      contents: write
+    needs: [resolve-tag, build-linux, build-macos-arm64, build-windows-x86_64, build-vsix]
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Verify expected artifacts and generate SHA256SUMS.txt
-        working-directory: release-artifacts
+      - name: Normalize filenames, verify artifacts, generate SHA256SUMS.txt, and render Windows manifests
         env:
           RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
-          for f in \
-            "rhenium-${RELEASE_VER}-linux-x86_64.tar.xz" \
-            "rhenium-${RELEASE_VER}-linux-aarch64.tar.xz" \
-            "rhenium-${RELEASE_VER}-macos-arm64.tar.xz" \
-            "rhenium-${RELEASE_VER}.vsix"; do
+          set -euo pipefail
+          cd release-artifacts
+          PKG_VER="$(printf '%s\n' "$RELEASE_VER" | sed 's/-/~/')"
+          if [ "$PKG_VER" != "$RELEASE_VER" ]; then
+            for arch in amd64 arm64; do
+              mv "rhenium_${PKG_VER}-1_${arch}.deb" "rhenium_${RELEASE_VER}-1_${arch}.deb"
+            done
+            for arch in x86_64 aarch64; do
+              mv "rhenium-${PKG_VER}-1.${arch}.rpm" "rhenium-${RELEASE_VER}-1.${arch}.rpm"
+            done
+          fi
+
+          IS_PRERELEASE=0
+          case "$RELEASE_VER" in
+            *-*) IS_PRERELEASE=1 ;;
+          esac
+
+          ASSETS=(
+            "rhenium-${RELEASE_VER}-linux-x86_64.tar.xz"
+            "rhenium-${RELEASE_VER}-linux-aarch64.tar.xz"
+            "rhenium_${RELEASE_VER}-1_amd64.deb"
+            "rhenium_${RELEASE_VER}-1_arm64.deb"
+            "rhenium-${RELEASE_VER}-1.x86_64.rpm"
+            "rhenium-${RELEASE_VER}-1.aarch64.rpm"
+            "rhenium-${RELEASE_VER}-macos-arm64.tar.xz"
+          )
+
+          PKG_ASSET="rhenium-${RELEASE_VER}-macos-arm64.pkg"
+          if [ -s "$PKG_ASSET" ]; then
+            ASSETS+=("$PKG_ASSET")
+          fi
+
+          ASSETS+=("rhenium-${RELEASE_VER}-windows-x86_64.zip")
+
+          MSI_ASSET="rhenium-${RELEASE_VER}-windows-x86_64.msi"
+          if [ "$IS_PRERELEASE" -eq 0 ] || [ -s "$MSI_ASSET" ]; then
+            ASSETS+=("$MSI_ASSET")
+          fi
+
+          ASSETS+=("rhenium-${RELEASE_VER}.vsix")
+
+          for f in "${ASSETS[@]}"; do
             test -s "$f" || { echo "ERROR: missing release artifact $f" >&2; exit 1; }
           done
-          sha256sum \
-            "rhenium-${RELEASE_VER}-linux-x86_64.tar.xz" \
-            "rhenium-${RELEASE_VER}-linux-aarch64.tar.xz" \
-            "rhenium-${RELEASE_VER}-macos-arm64.tar.xz" \
-            "rhenium-${RELEASE_VER}.vsix" > SHA256SUMS.txt
+
+          sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
+          printf '%s\n' "${ASSETS[@]}" > .release-assets.list
+
+          cd ..
+          MANIFEST_ARGS=(
+            --version "$RELEASE_VER"
+            --repo "$REPO"
+            --sums "release-artifacts/SHA256SUMS.txt"
+            --out-dir "windows-manifests"
+            --release-date "$(date -u +%Y-%m-%d)"
+          )
+          PC_FILE="release-artifacts/rhenium-${RELEASE_VER}-windows-x86_64.msi.productcode.txt"
+          if [ -s "$PC_FILE" ]; then
+            PRODUCT_CODE="$(tr -d '\r\n' < "$PC_FILE")"
+            MANIFEST_ARGS+=(--product-code "$PRODUCT_CODE")
+          fi
+          sh packaging/windows/render_manifests.sh "${MANIFEST_ARGS[@]}"
+
+      - name: Optionally GPG-sign SHA256SUMS.txt -> SHA256SUMS.txt.asc
+        env:
+          GPG_KEY: ${{ secrets.RHENIUM_GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.RHENIUM_GPG_KEY_ID }}
+          GPG_PASS: ${{ secrets.RHENIUM_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GPG_KEY" ] && [ -z "$GPG_KEY_ID" ] && [ -z "$GPG_PASS" ]; then
+            echo "::notice::RHENIUM_GPG_* secrets are not configured; skipping SHA256SUMS.txt.asc detached signature."
+            exit 0
+          fi
+          if [ -z "$GPG_KEY" ] || [ -z "$GPG_KEY_ID" ]; then
+            echo "ERROR: RHENIUM_GPG_* secrets are partially configured; both RHENIUM_GPG_PRIVATE_KEY and RHENIUM_GPG_KEY_ID are required." >&2
+            exit 1
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          chmod 0700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          export GNUPGHOME
+          printf '%s\n' "$GPG_KEY" | gpg --batch --import
+          unset GPG_KEY
+          if [ -n "$GPG_PASS" ]; then
+            printf '%s\n' "$GPG_PASS" | gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --local-user "$GPG_KEY_ID" \
+              --armor --detach-sign --output release-artifacts/SHA256SUMS.txt.asc \
+              release-artifacts/SHA256SUMS.txt
+          else
+            gpg --batch --yes --local-user "$GPG_KEY_ID" \
+              --armor --detach-sign --output release-artifacts/SHA256SUMS.txt.asc \
+              release-artifacts/SHA256SUMS.txt
+          fi
+          test -s release-artifacts/SHA256SUMS.txt.asc
+
+      - name: Upload rendered Scoop & WinGet manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-manifests-${{ needs.resolve-tag.outputs.version }}
+          path: windows-manifests/
+          if-no-files-found: error
 
       - name: Create Draft GitHub Release
         env:
@@ -457,25 +1031,88 @@ jobs:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
           RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
         run: |
-          NOTES="$(cat <<EOF
-          ## Prebuilt Release Archives
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          case "$RELEASE_VER" in
+            *-*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
 
-          - \`rhenium-${RELEASE_VER}-linux-x86_64.tar.xz\` — Linux x86-64 (\`STATIC_LLVM=1\`)
-          - \`rhenium-${RELEASE_VER}-linux-aarch64.tar.xz\` — Linux AArch64 (\`STATIC_LLVM=1\`)
-          - \`rhenium-${RELEASE_VER}-macos-arm64.tar.xz\` — macOS 15+ Apple Silicon arm64 (\`STATIC_LLVM=1\`, statically linked LLVM & zstd; \`rhenium-c-import\` loads \`libclang.dylib\` lazily via Xcode Command Line Tools or Homebrew LLVM)
+          UPLOAD_FILES=()
+          while IFS= read -r asset; do
+            UPLOAD_FILES+=("release-artifacts/${asset}")
+          done < release-artifacts/.release-assets.list
+          UPLOAD_FILES+=("release-artifacts/SHA256SUMS.txt")
+          if [ -s release-artifacts/SHA256SUMS.txt.asc ]; then
+            UPLOAD_FILES+=("release-artifacts/SHA256SUMS.txt.asc")
+          fi
+
+          PKG_LINE=""
+          if [ -s "release-artifacts/rhenium-${RELEASE_VER}-macos-arm64.pkg" ]; then
+            PKG_LINE="- \`rhenium-${RELEASE_VER}-macos-arm64.pkg\` — macOS 15+ Apple Silicon signed & notarized installer (\`/usr/local\`)"
+          fi
+          MSI_LINE=""
+          if [ -s "release-artifacts/rhenium-${RELEASE_VER}-windows-x86_64.msi" ]; then
+            MSI_LINE="- \`rhenium-${RELEASE_VER}-windows-x86_64.msi\` — Windows x86-64 native installer (per-user default, zero UAC, registers User \`PATH\`; supports \`ALLUSERS=1\`)"
+          fi
+          ASC_LINE=""
+          if [ -s "release-artifacts/SHA256SUMS.txt.asc" ]; then
+            ASC_LINE="- \`SHA256SUMS.txt.asc\` — GPG detached signature for \`SHA256SUMS.txt\`"
+          fi
+
+          NOTES="$(cat <<EOF
+          ## Install
+
+          ### Universal Installer (Linux & macOS Apple Silicon)
+          \`\`\`sh
+          curl -fsSL https://rhenium-lang.org/install.sh | sh
+          \`\`\`
+
+          ### Windows (PowerShell, zero Administrator)
+          \`\`\`powershell
+          irm https://rhenium-lang.org/install.ps1 | iex
+          \`\`\`
+
+          ### Homebrew (macOS Apple Silicon & Linux)
+          \`\`\`sh
+          brew install rhenium-lang/tap/rhenium
+          \`\`\`
+
+          ### Debian / Ubuntu (APT)
+          \`\`\`sh
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://packages.rhenium-lang.org/rhenium.gpg | sudo tee /etc/apt/keyrings/rhenium.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/rhenium.asc] https://packages.rhenium-lang.org/apt stable main" | sudo tee /etc/apt/sources.list.d/rhenium.list >/dev/null
+          sudo apt-get update && sudo apt-get install -y rhenium
+          \`\`\`
+
+          ### Fedora / RHEL / Rocky / AlmaLinux (DNF / YUM)
+          \`\`\`sh
+          sudo curl -fsSL https://packages.rhenium-lang.org/rpm/rhenium.repo -o /etc/yum.repos.d/rhenium.repo
+          sudo dnf install -y rhenium
+          \`\`\`
+
+          ## Prebuilt Release Artifacts
+
+          - \`rhenium-${RELEASE_VER}-linux-x86_64.tar.xz\` — Portable Linux x86-64 (\`manylinux_2_28\`, glibc &ge; 2.28, \`STATIC_LLVM=1\`)
+          - \`rhenium-${RELEASE_VER}-linux-aarch64.tar.xz\` — Portable Linux AArch64 (\`manylinux_2_28\`, glibc &ge; 2.28, \`STATIC_LLVM=1\`)
+          - \`rhenium_${RELEASE_VER}-1_amd64.deb\`, \`rhenium_${RELEASE_VER}-1_arm64.deb\` — Debian/Ubuntu packages
+          - \`rhenium-${RELEASE_VER}-1.x86_64.rpm\`, \`rhenium-${RELEASE_VER}-1.aarch64.rpm\` — Fedora/RHEL/Rocky/AlmaLinux/openSUSE packages
+          - \`rhenium-${RELEASE_VER}-macos-arm64.tar.xz\` — macOS 15+ Apple Silicon arm64 (\`STATIC_LLVM=1\`)
+          ${PKG_LINE}
+          ${MSI_LINE}
+          - \`rhenium-${RELEASE_VER}-windows-x86_64.zip\` — Windows x86-64 portable archive (\`STATIC_LLVM=1\`, stock Windows DLLs only)
           - \`rhenium-${RELEASE_VER}.vsix\` — VS Code extension
           - \`SHA256SUMS.txt\` — SHA-256 checksums for all release artifacts
+          ${ASC_LINE}
           EOF
           )"
+          # shellcheck disable=SC2086
           gh release create "$TAG" \
-            "release-artifacts/rhenium-${RELEASE_VER}-linux-x86_64.tar.xz" \
-            "release-artifacts/rhenium-${RELEASE_VER}-linux-aarch64.tar.xz" \
-            "release-artifacts/rhenium-${RELEASE_VER}-macos-arm64.tar.xz" \
-            "release-artifacts/rhenium-${RELEASE_VER}.vsix" \
-            "release-artifacts/SHA256SUMS.txt" \
+            "${UPLOAD_FILES[@]}" \
             --repo "${{ github.repository }}" \
             --verify-tag \
             --title "Rhenium $TAG" \
             --draft \
+            ${PRERELEASE_FLAG} \
             --notes "$NOTES" \
             --generate-notes

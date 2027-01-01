@@ -13,6 +13,20 @@
 #include <climits>
 #include <pthread.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <cerrno>
+#include <climits>
+#include <process.h>
+#include <windows.h>
 #else
 #include <thread>
 #endif
@@ -99,6 +113,60 @@ namespace Rhenium
 
 			payload.release();
 			m_joinable = true;
+#elif defined(_WIN32)
+			using DecayFn = std::decay_t<Fn>;
+			struct Payload
+			{
+				DecayFn fn;
+			};
+			struct Runner
+			{
+				static unsigned __stdcall Run(void* raw) noexcept
+				{
+					std::unique_ptr<Payload> payload(static_cast<Payload*>(raw));
+					try
+					{
+						payload->fn();
+					}
+					catch (...)
+					{
+						std::terminate();
+					}
+					return 0u;
+				}
+			};
+
+			std::size_t effective_stack = stack_bytes;
+			if (effective_stack < 65536u)
+				effective_stack = 65536u;
+			if (effective_stack > static_cast<std::size_t>(UINT_MAX))
+				effective_stack = static_cast<std::size_t>(UINT_MAX);
+
+			auto payload = std::make_unique<Payload>(Payload{std::forward<Fn>(fn)});
+			uintptr_t raw_handle = _beginthreadex(
+				nullptr,
+				static_cast<unsigned>(effective_stack),
+				&Runner::Run,
+				payload.get(),
+				STACK_SIZE_PARAM_IS_A_RESERVATION,
+				nullptr
+			);
+			if (raw_handle == 0u)
+			{
+				raw_handle = _beginthreadex(
+					nullptr,
+					static_cast<unsigned>(effective_stack),
+					&Runner::Run,
+					payload.get(),
+					0u,
+					nullptr
+				);
+			}
+			if (raw_handle == 0u)
+				throw std::system_error(errno, std::generic_category(), "_beginthreadex");
+
+			payload.release();
+			m_handle = reinterpret_cast<HANDLE>(raw_handle);
 #else
 			(void)stack_bytes;
 			m_thread = std::thread(std::forward<Fn>(fn));
@@ -122,6 +190,9 @@ namespace Rhenium
 			m_handle         = other.m_handle;
 			m_joinable       = other.m_joinable;
 			other.m_joinable = false;
+#elif defined(_WIN32)
+			m_handle       = other.m_handle;
+			other.m_handle = nullptr;
 #else
 			m_thread = std::move(other.m_thread);
 #endif
@@ -139,6 +210,9 @@ namespace Rhenium
 			m_handle         = other.m_handle;
 			m_joinable       = other.m_joinable;
 			other.m_joinable = false;
+#elif defined(_WIN32)
+			m_handle       = other.m_handle;
+			other.m_handle = nullptr;
 #else
 			m_thread = std::move(other.m_thread);
 #endif
@@ -151,6 +225,8 @@ namespace Rhenium
 			return false;
 #elif defined(__unix__) || defined(__APPLE__)
 			return m_joinable;
+#elif defined(_WIN32)
+			return m_handle != nullptr;
 #else
 			return m_thread.joinable();
 #endif
@@ -173,6 +249,26 @@ namespace Rhenium
 			m_joinable   = false;
 			if (rc != 0)
 				throw std::system_error(rc, std::generic_category(), "pthread_join");
+#elif defined(_WIN32)
+			if (m_handle == nullptr)
+				throw std::system_error(
+					std::make_error_code(std::errc::invalid_argument),
+					"SizedThread::join"
+				);
+			if (GetThreadId(m_handle) == GetCurrentThreadId())
+				throw std::system_error(
+					std::make_error_code(std::errc::resource_deadlock_would_occur),
+					"SizedThread::join"
+				);
+			HANDLE h     = m_handle;
+			m_handle     = nullptr;
+			const DWORD rc = WaitForSingleObject(h, INFINITE);
+			const DWORD err = rc == WAIT_OBJECT_0 ? 0u : GetLastError();
+			CloseHandle(h);
+			if (rc != WAIT_OBJECT_0)
+				throw std::system_error(
+					static_cast<int>(err), std::system_category(), "WaitForSingleObject"
+				);
 #else
 			m_thread.join();
 #endif
@@ -183,6 +279,8 @@ namespace Rhenium
 #elif defined(__unix__) || defined(__APPLE__)
 		pthread_t m_handle{};
 		bool      m_joinable = false;
+#elif defined(_WIN32)
+		HANDLE m_handle = nullptr;
 #else
 		std::thread m_thread;
 #endif

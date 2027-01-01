@@ -1,11 +1,30 @@
 #include "SmtSolver.h"
 #include "SmtWire.h"
 
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <cctype>
 #include <cerrno>
@@ -276,6 +295,380 @@ namespace Rhenium
 				if (query.Goal() == kInvalidSmtExpr || rlimit == 0 || canonical.legacy_int_bv)
 					return res;
 
+#if defined(_WIN32)
+				auto ends_with_ci = [](std::string_view s, std::string_view suf) -> bool
+				{
+					if (s.size() < suf.size())
+						return false;
+					const std::size_t off = s.size() - suf.size();
+					for (std::size_t i = 0; i < suf.size(); ++i)
+						if (std::tolower(static_cast<unsigned char>(s[off + i]))
+						    != std::tolower(static_cast<unsigned char>(suf[i])))
+							return false;
+					return true;
+				};
+				auto file_exists = [](const std::string& p) -> bool
+				{
+					const DWORD attr = GetFileAttributesA(p.c_str());
+					return attr != INVALID_FILE_ATTRIBUTES
+					    && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+				};
+				auto is_abs_dir = [](std::string_view dir) -> bool
+				{
+					return (dir.size() >= 3 && std::isalpha(static_cast<unsigned char>(dir[0]))
+					        && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/'))
+					    || (dir.size() >= 2 && (dir[0] == '\\' || dir[0] == '/')
+					        && (dir[1] == '\\' || dir[1] == '/'));
+				};
+				auto resolve_exe = [&](std::string_view exe) -> std::string
+				{
+					if (exe.empty() || ends_with_ci(exe, ".bat") || ends_with_ci(exe, ".cmd"))
+						return {};
+					if (exe.find_first_of("\\/") != std::string_view::npos)
+					{
+						auto try_full = [&](const std::string& p) -> std::string
+						{
+							char        full_buf[32768];
+							const DWORD n = GetFullPathNameA(
+								p.c_str(), static_cast<DWORD>(sizeof(full_buf)), full_buf, nullptr
+							);
+							if (n == 0 || n >= sizeof(full_buf))
+								return {};
+							std::string full(full_buf, n);
+							if (ends_with_ci(full, ".bat") || ends_with_ci(full, ".cmd"))
+								return {};
+							return file_exists(full) ? full : std::string{};
+						};
+						const std::string raw(exe);
+						if (std::string r = try_full(raw); !r.empty())
+							return r;
+						if (!ends_with_ci(raw, ".exe"))
+						{
+							if (std::string r = try_full(raw + ".exe"); !r.empty())
+								return r;
+						}
+						return {};
+					}
+					const char* path_env = std::getenv("PATH");
+					if (!path_env || !*path_env)
+						return {};
+					std::string_view rem(path_env);
+					while (!rem.empty())
+					{
+						const std::size_t sep = rem.find(';');
+						std::string_view  dir =
+							sep == std::string_view::npos ? rem : rem.substr(0, sep);
+						while (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"')
+						{
+							dir.remove_prefix(1);
+							dir.remove_suffix(1);
+						}
+						if (is_abs_dir(dir))
+						{
+							std::string base(dir);
+							if (base.back() != '\\' && base.back() != '/')
+								base.push_back('\\');
+							base.append(exe.data(), exe.size());
+							if (ends_with_ci(exe, ".exe"))
+							{
+								if (file_exists(base))
+									return base;
+							}
+							else
+							{
+								if (file_exists(base + ".exe"))
+									return base + ".exe";
+								if (file_exists(base))
+									return base;
+							}
+						}
+						if (sep == std::string_view::npos)
+							break;
+						rem.remove_prefix(sep + 1);
+					}
+					return {};
+				};
+
+				const std::string resolved_exe = resolve_exe(m_executable);
+				if (resolved_exe.empty())
+					return res;
+
+				auto quote_arg = [](std::string_view arg) -> std::string
+				{
+					if (!arg.empty()
+					    && arg.find_first_of(" \t\n\v\"") == std::string_view::npos)
+						return std::string(arg);
+					std::string out;
+					out.push_back('"');
+					for (std::size_t i = 0; i < arg.size();)
+					{
+						std::size_t bs = 0;
+						while (i < arg.size() && arg[i] == '\\')
+						{
+							++bs;
+							++i;
+						}
+						if (i == arg.size())
+						{
+							out.append(bs * 2u, '\\');
+							break;
+						}
+						if (arg[i] == '"')
+						{
+							out.append(bs * 2u + 1u, '\\');
+							out.push_back('"');
+							++i;
+						}
+						else
+						{
+							out.append(bs, '\\');
+							out.push_back(arg[i]);
+							++i;
+						}
+					}
+					out.push_back('"');
+					return out;
+				};
+
+				struct ScopedHandle
+				{
+					HANDLE h = nullptr;
+					ScopedHandle() = default;
+					explicit ScopedHandle(HANDLE v) : h(v) {}
+					~ScopedHandle() { Reset(); }
+					ScopedHandle(const ScopedHandle&)            = delete;
+					ScopedHandle& operator=(const ScopedHandle&) = delete;
+					void Reset(HANDLE v = nullptr)
+					{
+						if (h != nullptr && h != INVALID_HANDLE_VALUE)
+							CloseHandle(h);
+						h = v;
+					}
+					HANDLE Release()
+					{
+						HANDLE out = h;
+						h          = nullptr;
+						return out;
+					}
+				};
+
+				SECURITY_ATTRIBUTES sa{};
+				sa.nLength        = sizeof(sa);
+				sa.bInheritHandle = TRUE;
+
+				HANDLE raw_in_r = nullptr, raw_in_w = nullptr;
+				HANDLE raw_out_r = nullptr, raw_out_w = nullptr;
+				if (!CreatePipe(&raw_in_r, &raw_in_w, &sa, 0))
+					return res;
+				ScopedHandle in_read(raw_in_r), in_write(raw_in_w);
+				if (!CreatePipe(&raw_out_r, &raw_out_w, &sa, 0))
+					return res;
+				ScopedHandle out_read(raw_out_r), out_write(raw_out_w);
+				SetHandleInformation(in_write.h, HANDLE_FLAG_INHERIT, 0);
+				SetHandleInformation(out_read.h, HANDLE_FLAG_INHERIT, 0);
+
+				ScopedHandle nul_err(CreateFileA(
+					"NUL",
+					GENERIC_WRITE,
+					FILE_SHARE_READ | FILE_SHARE_WRITE,
+					&sa,
+					OPEN_EXISTING,
+					FILE_ATTRIBUTE_NORMAL,
+					nullptr
+				));
+
+				std::string cmdline = quote_arg(resolved_exe);
+				for (const std::string& arg: m_extra_args)
+				{
+					cmdline.push_back(' ');
+					cmdline += quote_arg(arg);
+				}
+				std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+				cmd_buf.push_back('\0');
+
+				HANDLE inherit_list[3]{in_read.h, out_write.h, nullptr};
+				DWORD  inherit_count = 2;
+				if (nul_err.h != INVALID_HANDLE_VALUE)
+					inherit_list[inherit_count++] = nul_err.h;
+
+				STARTUPINFOEXA siex{};
+				siex.StartupInfo.cb         = sizeof(siex);
+				siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+				siex.StartupInfo.hStdInput  = in_read.h;
+				siex.StartupInfo.hStdOutput = out_write.h;
+				siex.StartupInfo.hStdError  =
+					nul_err.h != INVALID_HANDLE_VALUE ? nul_err.h : GetStdHandle(STD_ERROR_HANDLE);
+
+				std::vector<char> attr_buf;
+				bool              has_attr_list = false;
+				SIZE_T            attr_size     = 0;
+				InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+				if (attr_size > 0)
+				{
+					attr_buf.resize(attr_size);
+					auto* attr_list =
+						reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+					if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size))
+					{
+						if (UpdateProcThreadAttribute(
+						        attr_list,
+						        0,
+						        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+						        inherit_list,
+						        inherit_count * sizeof(HANDLE),
+						        nullptr,
+						        nullptr
+						    ))
+						{
+							siex.lpAttributeList = attr_list;
+							has_attr_list        = true;
+						}
+						else
+						{
+							DeleteProcThreadAttributeList(attr_list);
+						}
+					}
+				}
+
+				PROCESS_INFORMATION pi{};
+				const DWORD         create_flags =
+					CREATE_SUSPENDED | CREATE_NO_WINDOW
+					| (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+				const BOOL spawned = CreateProcessA(
+					resolved_exe.c_str(),
+					cmd_buf.data(),
+					nullptr,
+					nullptr,
+					TRUE,
+					create_flags,
+					nullptr,
+					nullptr,
+					&siex.StartupInfo,
+					&pi
+				);
+				if (has_attr_list)
+					DeleteProcThreadAttributeList(siex.lpAttributeList);
+				in_read.Reset();
+				out_write.Reset();
+				nul_err.Reset();
+				if (!spawned)
+					return res;
+
+				ScopedHandle proc_h(pi.hProcess);
+				ScopedHandle thread_h(pi.hThread);
+				ScopedHandle job(CreateJobObjectA(nullptr, nullptr));
+				if (job.h != nullptr)
+				{
+					JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+					jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+					if (!SetInformationJobObject(
+					        job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)
+					    )
+					    || !AssignProcessToJobObject(job.h, proc_h.h))
+					{
+						job.Reset();
+					}
+				}
+				ResumeThread(thread_h.h);
+				thread_h.Reset();
+
+				const std::string& script = canonical.smtlib2;
+				std::string        output;
+				std::thread        writer;
+				std::thread        reader;
+				auto               abort_child = [&]()
+				{
+					if (job.h != nullptr)
+						TerminateJobObject(job.h, 1u);
+					if (proc_h.h != nullptr)
+					{
+						TerminateProcess(proc_h.h, 1u);
+						WaitForSingleObject(proc_h.h, 2000u);
+					}
+					job.Reset();
+					proc_h.Reset();
+				};
+				try
+				{
+					HANDLE wh = in_write.Release();
+					writer    = std::thread(
+						[wh, &script]()
+						{
+							std::size_t off = 0;
+							while (off < script.size())
+							{
+								const DWORD chunk = static_cast<DWORD>(
+									std::min<std::size_t>(script.size() - off, 0x7fff0000u)
+								);
+								DWORD wrote = 0;
+								if (!WriteFile(wh, script.data() + off, chunk, &wrote, nullptr)
+								    || wrote == 0)
+									break;
+								off += static_cast<std::size_t>(wrote);
+							}
+							CloseHandle(wh);
+						}
+					);
+					HANDLE rh = out_read.Release();
+					reader    = std::thread(
+						[rh, &output]()
+						{
+							char  buf[4096];
+							DWORD got = 0;
+							while (ReadFile(rh, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr)
+							       && got > 0)
+							{
+								output.append(buf, static_cast<std::size_t>(got));
+								if (output.size() > 1024u * 1024u)
+									break;
+							}
+							CloseHandle(rh);
+						}
+					);
+				}
+				catch (...)
+				{
+					abort_child();
+					if (writer.joinable())
+						writer.join();
+					if (reader.joinable())
+						reader.join();
+					return res;
+				}
+
+				bool        timed_out = false;
+				const DWORD wait_rc   = WaitForSingleObject(proc_h.h, 5000u);
+				if (wait_rc != WAIT_OBJECT_0)
+				{
+					timed_out = true;
+					abort_child();
+				}
+				DWORD      exit_code = 1u;
+				const bool got_exit =
+					!timed_out && proc_h.h != nullptr
+					&& GetExitCodeProcess(proc_h.h, &exit_code) != 0;
+				const bool had_job = job.h != nullptr;
+				proc_h.Reset();
+				job.Reset();
+
+				if (timed_out && !had_job)
+				{
+					if (writer.joinable())
+						(void)CancelSynchronousIo(reinterpret_cast<HANDLE>(writer.native_handle()));
+					if (reader.joinable())
+						(void)CancelSynchronousIo(reinterpret_cast<HANDLE>(reader.native_handle()));
+				}
+				if (writer.joinable())
+					writer.join();
+				if (reader.joinable())
+					reader.join();
+				if (timed_out || !got_exit)
+					return res;
+
+				// Reject NTSTATUS/SEH crash codes (>= 0x80000000) and UCRT abort() (3).
+				const bool clean_exit = exit_code < 0x80000000u && exit_code != 3u;
+				const int  exit_val   = static_cast<int>(exit_code);
+#else
 				int in_pipe[2]  = {-1, -1};
 				int out_pipe[2] = {-1, -1};
 				if (pipe(in_pipe) != 0)
@@ -504,6 +897,9 @@ namespace Rhenium
 				}
 				if (timed_out)
 					return res;
+				const bool clean_exit = WIFEXITED(status);
+				const int  exit_val   = clean_exit ? WEXITSTATUS(status) : -1;
+#endif
 
 				std::istringstream lines(output);
 				std::string        first_line;
@@ -518,12 +914,12 @@ namespace Rhenium
 				// Solvers like Z3/cvc5/Bitwuzla may exit non-zero on a trailing `(get-model)`
 				// after printing `unsat`; accept `unsat` on clean process exit even if exit code
 				// is non-zero, while still failing closed on crashes/signals or empty output.
-				if (first_line == "unsat" && WIFEXITED(status))
+				if (first_line == "unsat" && clean_exit)
 				{
 					res.verdict = SmtVerdict::Unsat;
 					return res;
 				}
-				if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+				if (!clean_exit || exit_val != 0)
 					return res;
 				if (first_line == "sat")
 				{

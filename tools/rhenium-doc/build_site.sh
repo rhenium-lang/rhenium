@@ -98,6 +98,7 @@ for protected in \
   "$RHENIUM_ROOT/libs" \
   "$RHENIUM_ROOT/runtime" \
   "$RHENIUM_ROOT/examples" \
+  "$RHENIUM_ROOT/scripts" \
   "$RHENIUM_ROOT/tests" \
   "$RHENIUM_ROOT/benchmarks" \
   "$RHENIUM_ROOT/tools"; do
@@ -425,6 +426,14 @@ write_redirect "$SITE_DIR/api/index.html" "docs/api/std_core_span.html"
 if [[ -f "$RHENIUM_ROOT/docs/site/404.html" ]]; then
   cp "$RHENIUM_ROOT/docs/site/404.html" "$SITE_DIR/404.html"
 fi
+
+# 7b. Publish universal zero-sudo installers at `/install.sh` and `/install.ps1` (zero Python)
+for installer_script in install.sh install.ps1; do
+  if [[ -f "$RHENIUM_ROOT/scripts/$installer_script" ]]; then
+    cp "$RHENIUM_ROOT/scripts/$installer_script" "$SITE_DIR/$installer_script"
+    chmod 0644 "$SITE_DIR/$installer_script"
+  fi
+done
 
 # 8. Promote staged outputs into OUT_ROOT_ABS only after all checks pass
 rm -rf "$OUT_ROOT_ABS/docir" "$OUT_ROOT_ABS/site" "$OUT_ROOT_ABS/agent-docs"

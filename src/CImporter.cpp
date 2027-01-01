@@ -3,8 +3,21 @@
 #include "Lexer.h"
 
 #include <clang-c/Index.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -92,6 +105,17 @@ namespace Rhenium
 		template<typename Function>
 		bool ResolveSymbol(void* library, const char* name, Function& fn, std::string& error)
 		{
+#if defined(_WIN32)
+			FARPROC address = GetProcAddress(static_cast<HMODULE>(library), name);
+			if (address == nullptr)
+			{
+				error = std::string("missing libclang symbol `") + name + "`";
+				return false;
+			}
+			static_assert(sizeof(fn) == sizeof(address));
+			std::memcpy(&fn, &address, sizeof(fn));
+			return true;
+#else
 			dlerror();
 			void*       address       = dlsym(library, name);
 			const char* dynamic_error = dlerror();
@@ -104,6 +128,7 @@ namespace Rhenium
 			}
 			fn = reinterpret_cast<Function>(address);
 			return true;
+#endif
 		}
 
 		class DynamicLibClangApi
@@ -139,10 +164,20 @@ namespace Rhenium
 					candidates.emplace_back("/opt/homebrew/opt/llvm/lib/libclang.dylib");
 					candidates.emplace_back("/usr/local/opt/llvm/lib/libclang.dylib");
 					candidates.emplace_back("/Library/Developer/CommandLineTools/usr/lib/libclang.dylib");
+					candidates.emplace_back(
+						"/Applications/Xcode.app/Contents/Developer/Toolchains/"
+						"XcodeDefault.xctoolchain/usr/lib/libclang.dylib"
+					);
 					candidates.emplace_back("/opt/homebrew/opt/llvm@22/lib/libclang.dylib");
 					candidates.emplace_back("/opt/homebrew/opt/llvm@21/lib/libclang.dylib");
 					candidates.emplace_back("/opt/homebrew/opt/llvm@20/lib/libclang.dylib");
 					candidates.emplace_back("/opt/homebrew/opt/llvm@19/lib/libclang.dylib");
+#elif defined(_WIN32)
+					candidates.emplace_back("libclang.dll");
+					if (const char* pf = std::getenv("ProgramFiles"); pf && pf[0] != '\0')
+						candidates.emplace_back(std::string(pf) + "\\LLVM\\bin\\libclang.dll");
+					else
+						candidates.emplace_back("C:\\Program Files\\LLVM\\bin\\libclang.dll");
 #else
 #if defined(RHENIUM_SYSTEM_LIB_DIR)
 					candidates.emplace_back(std::string(RHENIUM_SYSTEM_LIB_DIR) + "/libclang.so");
@@ -169,6 +204,32 @@ namespace Rhenium
 				std::ostringstream failures;
 				for (const std::string& candidate: candidates)
 				{
+#if defined(_WIN32)
+					HMODULE hlib = nullptr;
+					if (candidate.find_first_of("\\/") != std::string::npos)
+					{
+						hlib = LoadLibraryExA(
+							candidate.c_str(),
+							nullptr,
+							LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+						);
+						if (!hlib)
+							hlib = LoadLibraryExA(
+								candidate.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH
+							);
+					}
+					else
+					{
+						hlib = LoadLibraryA(candidate.c_str());
+					}
+					void* lib = static_cast<void*>(hlib);
+					if (!lib)
+					{
+						failures << candidate << ": LoadLibrary failed (error "
+						         << GetLastError() << ")\n";
+						continue;
+					}
+#else
 					void* lib = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
 					if (!lib)
 					{
@@ -176,6 +237,7 @@ namespace Rhenium
 						failures << candidate << ": " << (err ? err : "unable to load") << '\n';
 						continue;
 					}
+#endif
 					bool        complete = true;
 					std::string sym_err;
 #define RHENIUM_LOAD_CLANG_FN(name)                                                               \
@@ -211,6 +273,32 @@ namespace Rhenium
 						}
 						clang_disposeString(ver_cx);
 
+#if defined(_WIN32)
+						std::vector<char> mod_path(MAX_PATH, '\0');
+						for (;;)
+						{
+							const DWORD got = GetModuleFileNameA(
+								hlib, mod_path.data(), static_cast<DWORD>(mod_path.size())
+							);
+							if (got == 0)
+								break;
+							if (got < mod_path.size())
+							{
+								const std::string mod_str(mod_path.data(), got);
+								std::error_code   ec;
+								const std::filesystem::path p =
+									std::filesystem::weakly_canonical(mod_str, ec);
+								const std::filesystem::path dir =
+									ec ? std::filesystem::path(mod_str).parent_path()
+									   : p.parent_path();
+								m_loaded_lib_dir = dir.string();
+								break;
+							}
+							if (mod_path.size() >= 32768u)
+								break;
+							mod_path.resize(mod_path.size() * 2u, '\0');
+						}
+#else
 						Dl_info dl_info{};
 						if (dladdr(reinterpret_cast<const void*>(clang_createIndex), &dl_info) != 0
 						    && dl_info.dli_fname != nullptr && dl_info.dli_fname[0] != '\0')
@@ -223,10 +311,15 @@ namespace Rhenium
 								   : p.parent_path();
 							m_loaded_lib_dir = dir.string();
 						}
+#endif
 						return;
 					}
 					failures << candidate << ": " << sym_err << '\n';
+#if defined(_WIN32)
+					FreeLibrary(hlib);
+#else
 					dlclose(lib);
+#endif
 				}
 				m_error = "unable to load libclang\n" + failures.str();
 			}
@@ -261,6 +354,22 @@ namespace Rhenium
 			return "x86_64-apple-darwin";
 #else
 			return "unknown-apple-darwin";
+#endif
+#elif defined(_WIN32)
+#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+			return "aarch64-pc-windows-msvc";
+#else
+			return "aarch64-w64-windows-gnu";
+#endif
+#elif defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+			return "x86_64-pc-windows-msvc";
+#else
+			return "x86_64-w64-windows-gnu";
+#endif
+#else
+			return "unknown-w64-windows-gnu";
 #endif
 #elif defined(__aarch64__)
 			return "aarch64-unknown-linux-gnu";
@@ -420,6 +529,11 @@ namespace Rhenium
 			add_root("/opt/homebrew/opt/llvm/lib/clang");
 			add_root("/usr/local/opt/llvm/lib/clang");
 			add_root("/Library/Developer/CommandLineTools/usr/lib/clang");
+#elif defined(_WIN32)
+			if (const char* pf = std::getenv("ProgramFiles"); pf && pf[0] != '\0')
+				add_root(fs::path(pf) / "LLVM" / "lib" / "clang");
+			else
+				add_root("C:\\Program Files\\LLVM\\lib\\clang");
 #endif
 
 			// Pass 1: prefer builtin headers whose major version matches the loaded `libclang`.

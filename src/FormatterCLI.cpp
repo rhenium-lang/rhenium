@@ -4,9 +4,24 @@
 #include "Parser.h"
 #include "Source.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <chrono>
+#include <random>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -116,6 +131,7 @@ namespace Rhenium
 			return Formatter().Format(source, *parsed.module, line_length);
 		}
 
+#if !defined(_WIN32)
 		bool WriteAll(int descriptor, std::string_view contents)
 		{
 			std::size_t written = 0;
@@ -131,6 +147,7 @@ namespace Rhenium
 			}
 			return true;
 		}
+#endif
 
 		bool WriteAtomically(
 			const std::string& path,
@@ -141,6 +158,97 @@ namespace Rhenium
 			const fs::path destination(path);
 			const fs::path directory =
 				destination.has_parent_path() ? destination.parent_path() : fs::path(".");
+#if defined(_WIN32)
+			const DWORD pid = GetCurrentProcessId();
+			std::mt19937_64 rng(
+				static_cast<std::uint64_t>(
+					std::chrono::steady_clock::now().time_since_epoch().count()
+				)
+				^ (static_cast<std::uint64_t>(pid) << 32u)
+			);
+			HANDLE      handle = INVALID_HANDLE_VALUE;
+			std::string temporary;
+			DWORD       last_err = 0;
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				const std::uint64_t tag = rng();
+				temporary = (directory
+				             / (destination.filename().string() + ".rhenium-fmt."
+				                + std::to_string(pid) + "." + std::to_string(tag)))
+				                .string();
+				handle = CreateFileA(
+					temporary.c_str(),
+					GENERIC_WRITE,
+					0,
+					nullptr,
+					CREATE_NEW,
+					FILE_ATTRIBUTE_NORMAL,
+					nullptr
+				);
+				if (handle != INVALID_HANDLE_VALUE)
+					break;
+				last_err = GetLastError();
+				if (last_err != ERROR_FILE_EXISTS)
+					break;
+			}
+			if (handle == INVALID_HANDLE_VALUE)
+			{
+				error << "rhenium-fmt: cannot create a temporary file for `" << path
+				      << "`: Win32 error " << last_err << '\n';
+				return false;
+			}
+			bool        success = true;
+			std::size_t written = 0;
+			while (written < contents.size())
+			{
+				const DWORD chunk = static_cast<DWORD>(
+					std::min<std::size_t>(contents.size() - written, 0x7fff0000u)
+				);
+				DWORD got = 0;
+				if (!WriteFile(handle, contents.data() + written, chunk, &got, nullptr)
+				    || got == 0)
+				{
+					last_err = GetLastError();
+					success  = false;
+					error << "rhenium-fmt: failed to write `" << path << "`: Win32 error "
+					      << last_err << '\n';
+					break;
+				}
+				written += static_cast<std::size_t>(got);
+			}
+			if (!CloseHandle(handle) && success)
+			{
+				last_err = GetLastError();
+				success  = false;
+				error << "rhenium-fmt: failed to close `" << path << "`: Win32 error "
+				      << last_err << '\n';
+			}
+			if (success)
+			{
+				bool moved = false;
+				for (int retry = 0; retry < 20; ++retry)
+				{
+					if (MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+					{
+						moved = true;
+						break;
+					}
+					last_err = GetLastError();
+					if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED)
+						break;
+					Sleep(50u);
+				}
+				if (!moved)
+				{
+					success = false;
+					error << "rhenium-fmt: cannot replace `" << path << "`: Win32 error "
+					      << last_err << '\n';
+				}
+			}
+			if (!success)
+				DeleteFileA(temporary.c_str());
+			return success;
+#else
 			std::string pattern =
 				(directory / (destination.filename().string() + ".rhenium-fmt.XXXXXX"))
 					.string();
@@ -179,6 +287,7 @@ namespace Rhenium
 			if (!success)
 				unlink(temporary.c_str());
 			return success;
+#endif
 		}
 	}  // namespace
 

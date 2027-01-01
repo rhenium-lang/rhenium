@@ -161,29 +161,36 @@ endif
 # -------------------------------------------------------------------------
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
-  HOST_OS              := windows
-  EXE                  := .exe
-  DL_LIBS              :=
-  PTHREAD_LIBS         := -pthread
-  RPATH_FLAG            =
-  GC_SECTIONS_LDFLAGS  := -Wl,--gc-sections
-  DARWIN_STACK_LDFLAGS :=
+  HOST_OS               := windows
+  EXE                   := .exe
+  DL_LIBS               :=
+  PTHREAD_LIBS          := -pthread
+  RPATH_FLAG             =
+  GC_SECTIONS_LDFLAGS   := -Wl,--gc-sections
+  DARWIN_STACK_LDFLAGS  :=
+  WINDOWS_STACK_LDFLAGS := -Wl,--stack,16777216
+  WINDRES               ?= $(or $(shell command -v llvm-windres 2>/dev/null),$(shell command -v windres 2>/dev/null),windres)
+  WINDOWS_RES_OBJ        = $(OBJ_SRC_DIR)/rhenium_win_res.o
 else ifeq ($(UNAME_S),Darwin)
-  HOST_OS              := darwin
-  EXE                  :=
-  DL_LIBS              :=
-  PTHREAD_LIBS         := -pthread
-  RPATH_FLAG            = -Wl,-rpath,$(1)
-  GC_SECTIONS_LDFLAGS  := -Wl,-dead_strip
-  DARWIN_STACK_LDFLAGS := -Wl,-stack_size,0x1000000
+  HOST_OS               := darwin
+  EXE                   :=
+  DL_LIBS               :=
+  PTHREAD_LIBS          := -pthread
+  RPATH_FLAG             = -Wl,-rpath,$(1)
+  GC_SECTIONS_LDFLAGS   := -Wl,-dead_strip
+  DARWIN_STACK_LDFLAGS  := -Wl,-stack_size,0x1000000
+  WINDOWS_STACK_LDFLAGS :=
+  WINDOWS_RES_OBJ       :=
 else
-  HOST_OS              := linux
-  EXE                  :=
-  DL_LIBS              := -ldl
-  PTHREAD_LIBS         := -pthread
-  RPATH_FLAG            = -Wl,-rpath,$(1)
-  GC_SECTIONS_LDFLAGS  := -Wl,--gc-sections
-  DARWIN_STACK_LDFLAGS :=
+  HOST_OS               := linux
+  EXE                   :=
+  DL_LIBS               := -ldl
+  PTHREAD_LIBS          := -pthread
+  RPATH_FLAG             = -Wl,-rpath,$(1)
+  GC_SECTIONS_LDFLAGS   := -Wl,--gc-sections
+  DARWIN_STACK_LDFLAGS  :=
+  WINDOWS_STACK_LDFLAGS :=
+  WINDOWS_RES_OBJ       :=
 endif
 
 # -------------------------------------------------------------------------
@@ -214,24 +221,24 @@ ifeq ($(MAINT_ONLY),0)
 
   ifeq ($(strip $(LLVM_INCDIR)),)
     ifneq ($(strip $(LLVM_CONFIG)),)
-      LLVM_INCDIR := $(strip $(shell "$(LLVM_CONFIG)" --includedir 2>/dev/null))
+      LLVM_INCDIR := $(strip $(shell "$(LLVM_CONFIG)" --includedir 2>/dev/null | tr -d '\r'))
     endif
   endif
   ifeq ($(strip $(LLVM_INCDIR)),)
     LLVM_INCDIR := $(strip $(shell \
-      for d in /usr/include /usr/local/include /opt/homebrew/opt/llvm/include /mingw64/include; do \
+      for d in /usr/include /usr/local/include /opt/homebrew/opt/llvm/include /clang64/include /ucrt64/include /mingw64/include; do \
         if [ -f "$$d/llvm-c/Core.h" ]; then printf '%s\n' "$$d"; break; fi; \
       done))
   endif
 
   ifeq ($(strip $(LLVM_LIBDIR)),)
     ifneq ($(strip $(LLVM_CONFIG)),)
-      LLVM_LIBDIR := $(strip $(shell "$(LLVM_CONFIG)" --libdir 2>/dev/null))
+      LLVM_LIBDIR := $(strip $(shell "$(LLVM_CONFIG)" --libdir 2>/dev/null | tr -d '\r'))
     endif
   endif
 
   ifneq ($(strip $(LLVM_CONFIG)),)
-    LLVM_BINDIR := $(strip $(shell "$(LLVM_CONFIG)" --bindir 2>/dev/null))
+    LLVM_BINDIR := $(strip $(shell "$(LLVM_CONFIG)" --bindir 2>/dev/null | tr -d '\r'))
   endif
 
   ifneq ($(wildcard $(LLVM_INCDIR)/llvm-c/Core.h),)
@@ -240,7 +247,7 @@ ifeq ($(MAINT_ONLY),0)
 
   ifeq ($(strip $(LIBCLANG_INCDIR)),)
     LIBCLANG_INCDIR := $(strip $(shell \
-      for d in "$(LLVM_INCDIR)" /usr/include /usr/local/include /opt/homebrew/opt/llvm/include /mingw64/include; do \
+      for d in "$(LLVM_INCDIR)" /usr/include /usr/local/include /opt/homebrew/opt/llvm/include /clang64/include /ucrt64/include /mingw64/include; do \
         if [ -n "$$d" ] && [ -f "$$d/clang-c/Index.h" ]; then printf '%s\n' "$$d"; break; fi; \
       done))
   endif
@@ -288,25 +295,25 @@ ifeq ($(STATIC_LLVM),1)
     else ifeq ($(strip $(LLVM_CONFIG)),)
       LLVM_STATIC_ERR := STATIC_LLVM=1 requires llvm-config (pass LLVM_CONFIG=...).
     else
-      _LLVM_TARGETS_BUILT := $(strip $(shell "$(LLVM_CONFIG)" --targets-built 2>/dev/null))
+      _LLVM_TARGETS_BUILT := $(strip $(shell out="$$("$(LLVM_CONFIG)" --targets-built 2>/dev/null)" && printf '%s\n' "$$out" | tr -d '\r'))
       _LLVM_STATIC_COMPONENTS := core target passes scalaropts x86 aarch64
       ifneq ($(filter RISCV,$(_LLVM_TARGETS_BUILT)),)
-        _LLVM_RISCV_OK := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 riscv 2>/dev/null)" && [ -n "$$out" ] && { ok=1; for f in $$out; do [ -r "$$f" ] || { ok=0; break; }; done; [ "$$ok" = "1" ]; } && echo 1))
+        _LLVM_RISCV_OK := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 riscv 2>/dev/null)" && out="$$(printf '%s' "$$out" | tr -d '\r')" && [ -n "$$out" ] && { ok=1; for f in $$out; do [ -r "$$f" ] || { ok=0; break; }; done; [ "$$ok" = "1" ]; } && echo 1))
         ifeq ($(_LLVM_RISCV_OK),1)
           _LLVM_STATIC_COMPONENTS += riscv
           LLVM_STATIC_RISCV_CPPFLAGS := -DRHENIUM_LLVM_HAS_RISCV
         endif
       endif
       ifneq ($(filter WebAssembly,$(_LLVM_TARGETS_BUILT)),)
-        _LLVM_WASM_OK := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 webassembly 2>/dev/null)" && [ -n "$$out" ] && { ok=1; for f in $$out; do [ -r "$$f" ] || { ok=0; break; }; done; [ "$$ok" = "1" ]; } && echo 1))
+        _LLVM_WASM_OK := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 webassembly 2>/dev/null)" && out="$$(printf '%s' "$$out" | tr -d '\r')" && [ -n "$$out" ] && { ok=1; for f in $$out; do [ -r "$$f" ] || { ok=0; break; }; done; [ "$$ok" = "1" ]; } && echo 1))
         ifeq ($(_LLVM_WASM_OK),1)
           _LLVM_STATIC_COMPONENTS += webassembly
           LLVM_STATIC_WASM_CPPFLAGS := -DRHENIUM_LLVM_HAS_WEBASSEMBLY
         endif
       endif
-      _LLVM_LD_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --ldflags 2>/dev/null)" && printf '%s __OK__' "$$out"))
-      _LLVM_LF_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles $(_LLVM_STATIC_COMPONENTS) 2>/dev/null)" && printf '%s __OK__' "$$out"))
-      _LLVM_SYS_RAW := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --system-libs $(_LLVM_STATIC_COMPONENTS) 2>/dev/null)" && printf '%s __OK__' "$$out"))
+      _LLVM_LD_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --ldflags 2>/dev/null)" && printf '%s __OK__' "$$out" | tr -d '\r'))
+      _LLVM_LF_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles $(_LLVM_STATIC_COMPONENTS) 2>/dev/null)" && printf '%s __OK__' "$$out" | tr -d '\r'))
+      _LLVM_SYS_RAW := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --system-libs $(_LLVM_STATIC_COMPONENTS) 2>/dev/null)" && printf '%s __OK__' "$$out" | tr -d '\r'))
       ifeq ($(filter __OK__,$(_LLVM_LD_RAW)),)
         LLVM_STATIC_ERR := STATIC_LLVM=1 failed: "$(LLVM_CONFIG) --ldflags" exited non-zero.
       else ifeq ($(filter __OK__,$(_LLVM_LF_RAW)),)
@@ -331,6 +338,15 @@ ifeq ($(STATIC_LLVM),1)
           else
             LLVM_STATIC_LDFLAGS := $(filter-out __OK__,$(_LLVM_LD_NORM))
             LLVM_STATIC_SYSLIBS := $(filter-out __OK__,$(_LLVM_SYS_NORM))
+          endif
+        endif
+        ifeq ($(HOST_OS),windows)
+          _LLVM_WIN_SYS_NORM := $(strip $(shell sh packaging/windows/windows-static-llvm-flags.sh --libdir "$(LLVM_LIBDIR)" -- $(LLVM_STATIC_SYSLIBS)))
+          ifeq ($(filter __OK__,$(_LLVM_WIN_SYS_NORM)),)
+            _LLVM_DARWIN_NORM_OK := 0
+            LLVM_STATIC_ERR := STATIC_LLVM=1 on Windows failed to normalize LLVM --system-libs via packaging/windows/windows-static-llvm-flags.sh (install static libzstd.a / libz.a).
+          else
+            LLVM_STATIC_SYSLIBS := $(filter-out __OK__,$(_LLVM_WIN_SYS_NORM))
           endif
         endif
         ifeq ($(_LLVM_DARWIN_NORM_OK),1)
@@ -438,7 +454,7 @@ BASE_CPPFLAGS         := -Isrc -I$(GENERATED_DIR)
 PROOF_KERNEL_CXXFLAGS := -std=c++17 $(MODE_FLAGS) $(WARN_FLAGS) $(SAN_FLAGS) $(PTHREAD_LIBS) $(CXXFLAGS) $(EXTRA_CXXFLAGS)
 BASE_CXXFLAGS         := $(PROOF_KERNEL_CXXFLAGS) $(LLVM_STATIC_CXXFLAGS)
 BASE_CFLAGS           := -std=c11 $(MODE_FLAGS) $(C11_WARN) $(SAN_FLAGS) $(CFLAGS) $(EXTRA_CFLAGS)
-BASE_LDFLAGS          := $(SAN_FLAGS) $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS)
+BASE_LDFLAGS          := $(SAN_FLAGS) $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(WINDOWS_STACK_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS)
 
 # Stage-0 bootstrap compiler (`rheniumc_stage0`) is ALWAYS built optimized (`STAGE0_OPT`,
 # default `-O2`) without sanitizers or dev `-O0 -g` flags so compiling the 12 Stage-1
@@ -449,7 +465,7 @@ BASE_LDFLAGS          := $(SAN_FLAGS) $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(
 STAGE0_NDEBUG      := $(if $(filter -O0,$(STAGE0_OPT)),,-DNDEBUG)
 STAGE0_PK_CXXFLAGS := -std=c++17 $(STAGE0_OPT) $(STAGE0_NDEBUG) $(WARN_FLAGS) $(PTHREAD_LIBS) $(STAGE0_EXTRA_CXXFLAGS)
 STAGE0_CXXFLAGS    := $(STAGE0_PK_CXXFLAGS) $(LLVM_STATIC_CXXFLAGS)
-STAGE0_LDFLAGS     := $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(STAGE0_EXTRA_LDFLAGS)
+STAGE0_LDFLAGS     := $(PTHREAD_LIBS) $(DARWIN_STACK_LDFLAGS) $(WINDOWS_STACK_LDFLAGS) $(STAGE0_EXTRA_LDFLAGS)
 
 STAGE0_SEPARATE := 1
 ifeq ($(strip $(STAGE0_CXXFLAGS)),$(strip $(BASE_CXXFLAGS)))
@@ -747,10 +763,16 @@ $(JSON_CPP_LIB): $(OBJ_SRC_DIR)/Json.o | $(LIB_DIR)
 	$(call LOG,AR,$@)
 	$(Q)rm -f "$@.tmp" && $(AR) $(ARFLAGS_DET) "$@.tmp" $^ && mv -f "$@.tmp" "$@"
 
+ifeq ($(HOST_OS),windows)
+$(OBJ_SRC_DIR)/rhenium_win_res.o: packaging/windows/rhenium.rc packaging/windows/rhenium.manifest packaging/windows/rhenium.ico $(CONFIG_STAMP) | $(OBJ_SRC_DIR)
+	$(call LOG,WINDRES,$<)
+	$(Q)$(WINDRES) -I packaging/windows "$<" -O coff -o "$@"
+endif
+
 # -------------------------------------------------------------------------
 # Standalone TCB Proof-Certificate Verifier (links ONLY librhenium_proof_kernel.a)
 # -------------------------------------------------------------------------
-$(VERIFY_CERT_BIN): $(OBJ_SRC_DIR)/rhenium-verify-cert-main.o $(PROOF_KERNEL_LIB) | $(BIN_DIR)
+$(VERIFY_CERT_BIN): $(OBJ_SRC_DIR)/rhenium-verify-cert-main.o $(PROOF_KERNEL_LIB) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD,$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $^ -o "$@"
 
@@ -902,15 +924,15 @@ FMTTER_CLI_LIBS   := $(FMTTER_CLI_LIB) $(FMTTER_LIBS)
 LSP_LIBS          := $(LSP_LIB) $(FMTTER_LIBS) $(JSON_LIBS)
 C_IMPORTER_LIBS   := $(C_IMPORTER_LIB) $(FRONTEND_LIBS)
 
-$(RHENIUMC_BIN): $(OBJ_SRC_DIR)/rheniumc-main.o $(COMPILER_CLI_LIBS) | require-static-llvm $(BIN_DIR)
+$(RHENIUMC_BIN): $(OBJ_SRC_DIR)/rheniumc-main.o $(COMPILER_CLI_LIBS) $(WINDOWS_RES_OBJ) | require-static-llvm $(BIN_DIR)
 	$(call LOG,LD,$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $(LLVM_CODEGEN_LDFLAGS) $^ $(LLVM_CODEGEN_LDLIBS) -o "$@"
 
-$(FMT_BIN): $(OBJ_SRC_DIR)/rhenium-fmt-main.o $(FMTTER_CLI_LIBS) | $(BIN_DIR)
+$(FMT_BIN): $(OBJ_SRC_DIR)/rhenium-fmt-main.o $(FMTTER_CLI_LIBS) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD,$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $^ -o "$@"
 
-$(C_IMPORT_BIN): $(OBJ_SRC_DIR)/rhenium-c-import-main.o $(C_IMPORTER_LIBS) | $(BIN_DIR)
+$(C_IMPORT_BIN): $(OBJ_SRC_DIR)/rhenium-c-import-main.o $(C_IMPORTER_LIBS) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD,$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $(LIBCLANG_RPATH) $^ $(DL_LIBS) -o "$@"
 
@@ -1043,7 +1065,7 @@ $(JSON_ARCHIVE): $(JSON_STAMPS) | $(JSON_DIR)
 # -------------------------------------------------------------------------
 # STAGE 2B: Language Server (`rhenium-lsp`, backed by verified `Rhenium::JsonValue`)
 # -------------------------------------------------------------------------
-$(LSP_BIN): $(OBJ_SRC_DIR)/rhenium-lsp-main.o $(LSP_LIBS) | $(BIN_DIR)
+$(LSP_BIN): $(OBJ_SRC_DIR)/rhenium-lsp-main.o $(LSP_LIBS) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD,$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $^ -o "$@"
 
@@ -1102,9 +1124,9 @@ endef
 
 $(foreach m,$(RDOC_MODULES),$(eval $(call DEFINE_RDOC_MODULE,$(m))))
 
-$(RDOC_BIN): $(RDOC_STAMPS) $(JSON_DIR)/json.string.stamp $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) | $(BIN_DIR)
+$(RDOC_BIN): $(RDOC_STAMPS) $(JSON_DIR)/json.string.stamp $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD,$@)
-	$(Q)$(CC) $(SAN_FLAGS) $(DARWIN_STACK_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS) $(RDOC_OBJS) $(JSON_DIR)/json.string.o $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) -o "$@"
+	$(Q)$(CC) $(SAN_FLAGS) $(DARWIN_STACK_LDFLAGS) $(WINDOWS_STACK_LDFLAGS) $(LDFLAGS) $(EXTRA_LDFLAGS) $(RDOC_OBJS) $(JSON_DIR)/json.string.o $(STD_HOSTED_LIB) $(STD_CORE_LIB) $(OS_RUNTIME_LIB) $(WINDOWS_RES_OBJ) -o "$@"
 
 # -------------------------------------------------------------------------
 # Zero-Python C++17 Doctest Runner (`tools/rhenium_doctest.cpp`)
@@ -1113,7 +1135,7 @@ $(OBJ_TOOL_DIR)/rhenium_doctest.o: tools/rhenium_doctest.cpp $(CONFIG_STAMP) | $
 	$(call LOG,CXX[tool],$<)
 	$(Q)$(CXX) $(BASE_CPPFLAGS) $(BASE_CXXFLAGS) $(DEP_FLAGS) -c "$<" -o "$@" $(DEP_COMMIT)
 
-$(DOCTEST_BIN): $(OBJ_TOOL_DIR)/rhenium_doctest.o $(JSON_LIBS) | $(BIN_DIR)
+$(DOCTEST_BIN): $(OBJ_TOOL_DIR)/rhenium_doctest.o $(JSON_LIBS) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD[tool],$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $^ -o "$@"
 
@@ -1124,7 +1146,7 @@ $(OBJ_TOOL_DIR)/rhenium_lsp_annotate.o: tools/rhenium_lsp_annotate.cpp $(CONFIG_
 	$(call LOG,CXX[tool],$<)
 	$(Q)$(CXX) $(BASE_CPPFLAGS) $(BASE_CXXFLAGS) $(DEP_FLAGS) -c "$<" -o "$@" $(DEP_COMMIT)
 
-$(LSP_ANNOTATE_BIN): $(OBJ_TOOL_DIR)/rhenium_lsp_annotate.o $(JSON_LIBS) | $(BIN_DIR)
+$(LSP_ANNOTATE_BIN): $(OBJ_TOOL_DIR)/rhenium_lsp_annotate.o $(JSON_LIBS) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD[tool],$@)
 	$(Q)$(CXX) $(BASE_LDFLAGS) $^ -o "$@"
 
@@ -1265,11 +1287,11 @@ ifeq ($(NEED_GTEST),1)
     GTEST_SRC_ROOT := /usr/src/gtest
   else
     GTEST_SYS_INC := $(strip $(shell \
-      for d in /usr/include /usr/local/include /opt/homebrew/include /mingw64/include; do \
+      for d in /usr/include /usr/local/include /opt/homebrew/include /clang64/include /ucrt64/include /mingw64/include; do \
         if [ -f "$$d/gtest/gtest.h" ]; then printf '%s\n' "$$d"; break; fi; \
       done))
     GTEST_SYS_LIB := $(strip $(shell \
-      for d in /usr/lib64 /usr/lib /usr/local/lib /opt/homebrew/lib /mingw64/lib; do \
+      for d in /usr/lib64 /usr/lib /usr/local/lib /opt/homebrew/lib /clang64/lib /ucrt64/lib /mingw64/lib; do \
         if [ -f "$$d/libgtest_main.a" ] || [ -f "$$d/libgtest_main.so" ] || [ -f "$$d/libgtest_main.dylib" ] || [ -f "$$d/libgtest_main.dll.a" ]; then \
           printf '%s\n' "$$d"; break; \
         fi; \
@@ -1724,7 +1746,7 @@ print(f"  GEN     compile_commands.json ({len(entries)} entries)")'
 # -------------------------------------------------------------------------
 # Top-Level Public Targets
 # -------------------------------------------------------------------------
-.PHONY: all stage0 std json check test check-gtest install uninstall clean distclean help
+.PHONY: all stage0 std json check test check-gtest verify-install install uninstall clean distclean help
 
 all: $(INSTALL_BINS) $(DOCTEST_BIN) $(LSP_ANNOTATE_BIN) $(STD_CORE_LIB) $(STD_HOSTED_LIB) $(OS_RUNTIME_LIB) $(JSON_ARCHIVE)
 
@@ -1736,25 +1758,88 @@ json: $(JSON_ARCHIVE) $(JSON_CPP_LIB) $(JSON_HEADER)
 
 check-gtest: $(addprefix test-,$(TESTS))
 
-check: check-gtest test-rhenium_os_c11_api_test verify-fixed-point verify-certs docs test-vscode
+check: check-gtest test-rhenium_os_c11_api_test verify-fixed-point verify-certs verify-install docs test-vscode
 	@printf '==> All Rhenium checks completed.\n'
 
 test: check
 
-install: all
-	$(Q)set -eu; \
-	prefix="$(PREFIX)"; \
-	destdir="$(DESTDIR)"; \
+define DO_INSTALL_PREFIX_SH
 	test -n "$$prefix" || { echo "ERROR: PREFIX must not be empty" >&2; exit 1; }; \
 	if [ -n "$$destdir" ]; then \
 		case "$$prefix" in /*) ;; *) echo "ERROR: PREFIX must be an absolute path when DESTDIR is set (got '$$prefix')" >&2; exit 1 ;; esac; \
 	fi; \
 	bindir="$${destdir}$${prefix}/bin"; \
-	mkdir -p "$$bindir"; \
+	libdir="$${destdir}$${prefix}/lib/rhenium"; \
+	stddir="$${destdir}$${prefix}/share/rhenium/std"; \
+	stdifacedir="$${stddir}/ifaces"; \
+	runtimedir="$${destdir}$${prefix}/share/rhenium/runtime"; \
+	examplesdir="$${destdir}$${prefix}/share/doc/rhenium/examples"; \
+	mkdir -p "$$bindir" "$$libdir" "$$stddir/core" "$$stdifacedir" "$$runtimedir" "$$examplesdir"; \
 	for bin in $(INSTALL_BINS); do \
 		"$(INSTALL)" $(INSTALLFLAGS) -m 0755 "$$bin" "$$bindir/$${bin##*/}"; \
 	done; \
-	printf 'Installed %s into %s\n' "$(notdir $(INSTALL_BINS))" "$$bindir"
+	for lib in $(STD_CORE_LIB) $(STD_HOSTED_LIB) $(OS_RUNTIME_LIB); do \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$lib" "$$libdir/$${lib##*/}"; \
+	done; \
+	for f in "$(STD_IFACE_DIR)"/*.rhi "$(STD_IFACE_DIR)"/*.rhidoc; do \
+		[ -f "$$f" ] || continue; \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$stdifacedir/$${f##*/}"; \
+	done; \
+	for f in std/*.rhn; do \
+		[ -f "$$f" ] || continue; \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$stddir/$${f##*/}"; \
+	done; \
+	for f in std/core/*.rhn; do \
+		[ -f "$$f" ] || continue; \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$stddir/core/$${f##*/}"; \
+	done; \
+	for f in runtime/rhenium_os.c runtime/rhenium_os.h; do \
+		[ -f "$$f" ] || continue; \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$runtimedir/$${f##*/}"; \
+	done; \
+	for f in examples/*.rhn examples/README.md; do \
+		[ -f "$$f" ] || continue; \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$examplesdir/$${f##*/}"; \
+	done
+endef
+
+install: all
+	$(Q)set -eu; prefix="$(PREFIX)"; destdir="$(DESTDIR)"; \
+	$(DO_INSTALL_PREFIX_SH)
+	@printf 'Installed %s, std/ interfaces, runtime archives, and examples into %s\n' "$(notdir $(INSTALL_BINS))" "$(DESTDIR)$(PREFIX)"
+
+verify-install: all
+	$(Q)set -eu; \
+	tmp_root="$$(mktemp -d "$${TMPDIR:-/tmp}/rhenium-install-smoke.XXXXXX")"; \
+	trap 'rm -rf -- "$$tmp_root"' EXIT; \
+	tmp_prefix="$$tmp_root/prefix"; \
+	tmp_work="$$tmp_root/isolated"; \
+	mkdir -p "$$tmp_work"; \
+	prefix="$$tmp_prefix"; destdir=""; \
+	$(DO_INSTALL_PREFIX_SH); \
+	test -x "$$tmp_prefix/bin/rheniumc$(EXE)"; \
+	test -f "$$tmp_prefix/share/rhenium/std/ifaces/std.core.fmt.rhi"; \
+	test -f "$$tmp_prefix/lib/rhenium/librhenium_std_core.a"; \
+	test -f "$$tmp_prefix/lib/rhenium/librhenium_std_hosted.a"; \
+	test -f "$$tmp_prefix/lib/rhenium/librhenium_os_runtime.a"; \
+	test -f "$$tmp_prefix/share/rhenium/std/core/fmt.rhn"; \
+	test -f "$$tmp_prefix/share/doc/rhenium/examples/binary_search.rhn"; \
+	printf '%s\n' \
+		'module standalone_std_smoke;' \
+		'import std.core.fmt;' \
+		'pub u64 parse_or_zero(const u8[] s) {' \
+		'    match fmt.parse_u64(s) {' \
+		'        .ok(v) => {' \
+		'            return v;' \
+		'        }' \
+		'        .err(_) => {' \
+		'            return 0;' \
+		'        }' \
+		'    }' \
+		'}' > "$$tmp_work/hello_fmt.rhn"; \
+	( cd "$$tmp_work" && env -u RHENIUM_MODULE_PATH "$$tmp_prefix/bin/rheniumc$(EXE)" --check "$$tmp_work/hello_fmt.rhn" ); \
+	( cd "$$tmp_work" && env -u RHENIUM_MODULE_PATH PATH="$$tmp_prefix/bin:$$PATH" rheniumc$(EXE) --check "$$tmp_work/hello_fmt.rhn" ); \
+	printf '  PASS    Standalone prefix install & zero--I import std.core.fmt smoke test\n'
 
 uninstall:
 	$(Q)set -eu; \
@@ -1765,9 +1850,26 @@ uninstall:
 		case "$$prefix" in /*) ;; *) echo "ERROR: PREFIX must be an absolute path when DESTDIR is set (got '$$prefix')" >&2; exit 1 ;; esac; \
 	fi; \
 	bindir="$${destdir}$${prefix}/bin"; \
+	libdir="$${destdir}$${prefix}/lib/rhenium"; \
+	stddir="$${destdir}$${prefix}/share/rhenium/std"; \
+	stdifacedir="$${stddir}/ifaces"; \
+	runtimedir="$${destdir}$${prefix}/share/rhenium/runtime"; \
+	examplesdir="$${destdir}$${prefix}/share/doc/rhenium/examples"; \
 	for name in rheniumc$(EXE) rhenium-fmt$(EXE) rhenium-lsp$(EXE) rhenium-verify-cert$(EXE) rhenium-doc$(EXE) rhenium-c-import$(EXE); do \
 		rm -f "$$bindir/$$name"; \
-	done
+	done; \
+	for lib in librhenium_std_core.a librhenium_std_hosted.a librhenium_os_runtime.a; do \
+		rm -f "$$libdir/$$lib"; \
+	done; \
+	for m in $(foreach m,$(STD_ALL_MODULES),$(STD_MOD_$(m))); do \
+		rm -f "$$stdifacedir/$$m.rhi" "$$stdifacedir/$$m.rhidoc"; \
+	done; \
+	for f in std/*.rhn; do [ -f "$$f" ] && rm -f "$$stddir/$${f##*/}"; done; \
+	for f in std/core/*.rhn; do [ -f "$$f" ] && rm -f "$$stddir/core/$${f##*/}"; done; \
+	rm -f "$$runtimedir/rhenium_os.c" "$$runtimedir/rhenium_os.h"; \
+	for f in examples/*.rhn examples/README.md; do [ -f "$$f" ] && rm -f "$$examplesdir/$${f##*/}"; done; \
+	rmdir "$$stdifacedir" "$$stddir/core" "$$stddir" "$$runtimedir" "$${destdir}$${prefix}/share/rhenium" \
+		"$$examplesdir" "$${destdir}$${prefix}/share/doc/rhenium" "$$libdir" 2>/dev/null || true
 
 clean:
 	$(Q)if [ -e "$(_BUILD_DIR)" ]; then \
@@ -1806,8 +1908,8 @@ help:
 		'  make docs                  Generate HTML/Agent-Markdown docs and verify 100% doctests' \
 		'  make bench                 Build benchmarks (smt_parity_driver + Google Benchmark)' \
 		'  make compile_commands.json Generate clangd compilation database' \
-		'  make install               Install binaries to $$(DESTDIR)$$(PREFIX)/bin' \
-		'  make uninstall             Remove installed binaries from $$(DESTDIR)$$(PREFIX)/bin' \
+		'  make install               Install binaries, std/ interfaces, runtime libs, and examples into $$(DESTDIR)$$(PREFIX)' \
+		'  make uninstall             Remove installed Rhenium files from $$(DESTDIR)$$(PREFIX)' \
 		'  make clean / distclean     Remove owned $$(BUILD_DIR) (or owned build dirs & fetched gtest)' \
 		'' \
 		'Key Variables (override on CLI or in config.mk):' \

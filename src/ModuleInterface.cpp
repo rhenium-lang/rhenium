@@ -10,8 +10,23 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <chrono>
+#include <random>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <unordered_set>
 #include <utility>
 
@@ -665,8 +680,13 @@ namespace Rhenium
 
 		bool FileExists(const std::string& path)
 		{
+#if defined(_WIN32)
+			const DWORD attr = GetFileAttributesA(path.c_str());
+			return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
 			struct stat st{};
 			return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#endif
 		}
 	}  // namespace
 
@@ -1317,7 +1337,12 @@ namespace Rhenium
 		const std::string flat = std::string(module_name) + ".rhi";
 		for (const std::string& dir: search_paths)
 		{
+#if defined(_WIN32)
+			const std::string prefix =
+				(dir.empty() || dir.back() == '/' || dir.back() == '\\') ? dir : dir + "/";
+#else
 			const std::string prefix = dir.empty() || dir.back() == '/' ? dir : dir + "/";
+#endif
 			if (FileExists(prefix + nested))
 				return prefix + nested;
 			if (FileExists(prefix + flat))
@@ -1332,6 +1357,89 @@ namespace Rhenium
 		std::string&                     error_out
 	)
 	{
+#if defined(_WIN32)
+		const DWORD pid = GetCurrentProcessId();
+		std::mt19937_64 rng(
+			static_cast<std::uint64_t>(
+				std::chrono::steady_clock::now().time_since_epoch().count()
+			)
+			^ (static_cast<std::uint64_t>(pid) << 32u)
+		);
+		HANDLE      handle = INVALID_HANDLE_VALUE;
+		std::string tmp_path;
+		DWORD       last_err = 0;
+		for (int attempt = 0; attempt < 256; ++attempt)
+		{
+			tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(rng());
+			handle   = CreateFileA(
+				tmp_path.c_str(),
+				GENERIC_WRITE,
+				0,
+				nullptr,
+				CREATE_NEW,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr
+			);
+			if (handle != INVALID_HANDLE_VALUE)
+				break;
+			last_err = GetLastError();
+			if (last_err != ERROR_FILE_EXISTS)
+				break;
+		}
+		if (handle == INVALID_HANDLE_VALUE)
+		{
+			error_out = "cannot create temporary interface file for `" + path + "`: Win32 error "
+			          + std::to_string(last_err);
+			return false;
+		}
+		std::size_t written = 0;
+		while (written < bytes.size())
+		{
+			const DWORD chunk =
+				static_cast<DWORD>(std::min<std::size_t>(bytes.size() - written, 0x7fff0000u));
+			DWORD got = 0;
+			if (!WriteFile(handle, bytes.data() + written, chunk, &got, nullptr) || got == 0)
+			{
+				const DWORD err = GetLastError();
+				CloseHandle(handle);
+				DeleteFileA(tmp_path.c_str());
+				error_out = "failed while writing interface file `" + path + "`: Win32 error "
+				          + std::to_string(err);
+				return false;
+			}
+			written += static_cast<std::size_t>(got);
+		}
+		if (!CloseHandle(handle))
+		{
+			const DWORD err = GetLastError();
+			DeleteFileA(tmp_path.c_str());
+			error_out = "failed while closing interface file `" + path + "`: Win32 error "
+			          + std::to_string(err);
+			return false;
+		}
+		bool  moved = false;
+		DWORD mv_err = 0;
+		for (int retry = 0; retry < 20; ++retry)
+		{
+			if (MoveFileExA(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+			{
+				moved = true;
+				break;
+			}
+			mv_err = GetLastError();
+			if (mv_err != ERROR_SHARING_VIOLATION && mv_err != ERROR_ACCESS_DENIED)
+				break;
+			Sleep(50u);
+		}
+		if (!moved)
+		{
+			DeleteFileA(tmp_path.c_str());
+			error_out = "failed while publishing interface file `" + path + "`: Win32 error "
+			          + std::to_string(mv_err);
+			return false;
+		}
+		return true;
+#else
 		// Atomic write via sibling mkstemp + rename so concurrent builds and LSP
 		// readers never observe a half-written `.rhi` file.
 		std::string tmpl = path + ".tmp.XXXXXX";
@@ -1379,6 +1487,7 @@ namespace Rhenium
 			return false;
 		}
 		return true;
+#endif
 	}
 
 	std::optional<LoadedModuleInterface> ReadModuleInterfaceFile(

@@ -154,20 +154,52 @@ namespace
 			return true;
 		};
 		std::string_view encoded;
+		bool             has_authority = false;
 		if (starts_with_ci(uri, "file://localhost/"))
 			encoded = uri.substr(16);
 		else if (starts_with_ci(uri, "file://"))
-			encoded = uri.substr(7);
+		{
+			encoded       = uri.substr(7);
+			has_authority = !encoded.empty() && encoded.front() != '/';
+		}
 		else if (starts_with_ci(uri, "file:/"))
 			encoded = uri.substr(5);
 		else
 			return std::string(uri);
+#ifdef _WIN32
+		std::string decoded = PercentDecode(encoded);
+		if (has_authority)
+			decoded.insert(0, "//");
+		else if (decoded.size() >= 3 && decoded[0] == '/'
+		         && std::isalpha(static_cast<unsigned char>(decoded[1])) && decoded[2] == ':')
+			decoded.erase(0, 1);
+		std::string norm = NormalizePath(decoded);
+		if (norm.size() >= 2 && std::isalpha(static_cast<unsigned char>(norm[0])) && norm[1] == ':')
+			norm[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(norm[0])));
+		return norm;
+#else
+		(void)has_authority;
 		return NormalizePath(PercentDecode(encoded));
+#endif
 	}
 
 	std::string PathToUri(const std::string& path)
 	{
+#ifdef _WIN32
+		std::string normalized = NormalizePath(path);
+		if (normalized.size() >= 2 && std::isalpha(static_cast<unsigned char>(normalized[0]))
+		    && normalized[1] == ':')
+			normalized[0] =
+				static_cast<char>(std::toupper(static_cast<unsigned char>(normalized[0])));
+		std::replace(normalized.begin(), normalized.end(), '\\', '/');
+		if (normalized.size() >= 2 && normalized[0] == '/' && normalized[1] == '/')
+			return "file:" + PercentEncodePath(normalized);
+		if (!normalized.empty() && normalized[0] != '/')
+			return "file:///" + PercentEncodePath(normalized);
+		return "file://" + PercentEncodePath(normalized);
+#else
 		return "file://" + PercentEncodePath(NormalizePath(path));
+#endif
 	}
 
 	std::string SanitizeUtf8(std::string_view text)

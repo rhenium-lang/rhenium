@@ -1,0 +1,215 @@
+name: Update Homebrew Tap
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub Release tag (e.g. v0.1.0)"
+        required: true
+      dry_run:
+        description: "Render, lint, and verify URLs without pushing to homebrew-tap"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homebrew-tap-update
+  cancel-in-progress: false
+
+jobs:
+  # Stage 1: Render Formula/rhenium.rb from the published release's SHA256SUMS.txt,
+  # lint offline, and verify every archive URL + SHA-256 digest live.
+  render-homebrew-formula:
+    name: Render and Verify Formula/rhenium.rb
+    runs-on: ubuntu-24.04
+    outputs:
+      skip_release: ${{ steps.render.outputs.skip_release }}
+      tag: ${{ steps.render.outputs.tag }}
+      version: ${{ steps.render.outputs.version }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.release.draft != true && github.event.release.prerelease != true)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag, download SHA256SUMS.txt, and render Formula/rhenium.rb
+        id: render
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! awk 'BEGIN { exit !(ARGV[1] ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/ && index(ARGV[1], "\n") == 0) }' "$EVENT_TAG"; then
+            echo "ERROR: release tag must match vX.Y.Z[-prerelease] (got '$EVENT_TAG')" >&2
+            exit 1
+          fi
+          VERSION="${EVENT_TAG#v}"
+
+          # Refuse to publish Drafts or prereleases into the public stable tap,
+          # even when triggered manually via workflow_dispatch.
+          IS_DRAFT="$(gh release view "$EVENT_TAG" --repo "$REPO" --json isDraft --jq '.isDraft')"
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "::notice::Release $EVENT_TAG is still a Draft; skipping Homebrew tap update."
+            echo "skip_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          IS_PRE="$(gh release view "$EVENT_TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')"
+          case "$VERSION" in
+            *-*) IS_PRE="true" ;;
+          esac
+          if [ "$IS_PRE" = "true" ]; then
+            echo "::notice::Release $EVENT_TAG is a prerelease; skipping stable Homebrew tap update."
+            echo "skip_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          gh release download "$EVENT_TAG" \
+            --repo "$REPO" \
+            --pattern "SHA256SUMS.txt" \
+            --dir "$WORK"
+          test -s "$WORK/SHA256SUMS.txt"
+
+          mkdir -p "$RUNNER_TEMP/homebrew"
+          ./packaging/homebrew/render_formula.sh \
+            --version "$VERSION" \
+            --repo "$REPO" \
+            --checksums "$WORK/SHA256SUMS.txt" \
+            --output "$RUNNER_TEMP/homebrew/rhenium.rb"
+
+          ./packaging/homebrew/lint_formula.sh "$RUNNER_TEMP/homebrew/rhenium.rb"
+
+          # Verify every unique download URL in the rendered formula is publicly
+          # reachable (HTTP 200) and its SHA-256 matches the formula verbatim.
+          awk '
+            /^[ ]*url "/ {
+              u = $0; sub(/^[ ]*url "/, "", u); sub(/"$/, "", u); last_url = u
+            }
+            /^[ ]*sha256 "/ {
+              s = $0; sub(/^[ ]*sha256 "/, "", s); sub(/"$/, "", s);
+              if (!(last_url in seen)) {
+                seen[last_url] = 1
+                print last_url, s
+              }
+            }
+          ' "$RUNNER_TEMP/homebrew/rhenium.rb" | while read -r url expected_sha; do
+            echo "Verifying published release asset: $url"
+            curl -fsSLI --retry 3 "$url" >/dev/null
+            actual_sha="$(curl -fsSL --retry 3 "$url" | sha256sum | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "ERROR: SHA-256 mismatch for $url (expected $expected_sha, got $actual_sha)" >&2
+              exit 1
+            fi
+          done
+
+          echo "skip_release=false" >> "$GITHUB_OUTPUT"
+          echo "tag=$EVENT_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload rendered Formula/rhenium.rb artifact
+        if: steps.render.outputs.skip_release != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula-${{ steps.render.outputs.version }}
+          path: ${{ runner.temp }}/homebrew/rhenium.rb
+          if-no-files-found: error
+
+  # Stage 2: Audit, install, and test the rendered formula on macOS Apple Silicon
+  # BEFORE pushing anything to the public tap (never publishes a broken formula).
+  verify-macos-homebrew:
+    name: Audit, Install, and Test Formula (macos-15 arm64)
+    needs: [render-homebrew-formula]
+    if: >-
+      needs.render-homebrew-formula.result == 'success' &&
+      needs.render-homebrew-formula.outputs.skip_release != 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula-${{ needs.render-homebrew-formula.outputs.version }}
+          path: ${{ runner.temp }}/rhenium-formula
+      - name: Run ruby -c, brew style, brew audit --strict, brew install, and brew test
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/rhenium-formula/rhenium.rb"
+          ruby -c "$RUNNER_TEMP/rhenium-formula/rhenium.rb"
+          brew tap-new --no-git local/rhenium-ci
+          TAP_REPO_DIR="$(brew --repository local/rhenium-ci)"
+          cp "$RUNNER_TEMP/rhenium-formula/rhenium.rb" "$TAP_REPO_DIR/Formula/rhenium.rb"
+          if brew help trust >/dev/null 2>&1; then
+            brew trust local/rhenium-ci
+          fi
+          brew style local/rhenium-ci/rhenium
+          brew audit --strict --online local/rhenium-ci/rhenium
+          brew install local/rhenium-ci/rhenium
+          brew test local/rhenium-ci/rhenium
+
+  # Stage 3: Push the audited, verified Formula/rhenium.rb to rhenium-lang/homebrew-tap
+  # (skips cleanly if HOMEBREW_TAP_TOKEN is unset or dry_run is true).
+  push-homebrew-tap:
+    name: Push Verified Formula to rhenium-lang/homebrew-tap
+    needs: [render-homebrew-formula, verify-macos-homebrew]
+    if: >-
+      needs.render-homebrew-formula.outputs.skip_release != 'true' &&
+      inputs.dry_run != true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula-${{ needs.render-homebrew-formula.outputs.version }}
+          path: ${{ runner.temp }}/homebrew
+
+      - name: Commit and push Formula/rhenium.rb to rhenium-lang/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: rhenium-lang/homebrew-tap
+          TAG: ${{ needs.render-homebrew-formula.outputs.tag }}
+          VERSION: ${{ needs.render-homebrew-formula.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; verified Formula/rhenium.rb is available as a workflow artifact (skipping push to ${TAP_REPO})."
+            exit 0
+          fi
+
+          TAP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TAP_DIR"' EXIT
+          AUTH_B64="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 | tr -d '\n\r')"
+          echo "::add-mask::$AUTH_B64"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 "https://github.com/${TAP_REPO}.git" "$TAP_DIR"
+
+          mkdir -p "$TAP_DIR/Formula"
+          cp "$RUNNER_TEMP/homebrew/rhenium.rb" "$TAP_DIR/Formula/rhenium.rb"
+          if [ ! -f "$TAP_DIR/README.md" ]; then
+            cp packaging/homebrew/tap_README.md "$TAP_DIR/README.md"
+          fi
+
+          cd "$TAP_DIR"
+          git config user.name "rhenium-release-bot[bot]"
+          git config user.email "release-bot@rhenium-lang.org"
+          git add Formula/rhenium.rb
+          if [ -f README.md ] && ! git ls-files --error-unmatch README.md >/dev/null 2>&1; then
+            git add README.md
+          fi
+
+          if git diff --cached --quiet; then
+            echo "Formula/rhenium.rb is already up to date for $TAG."
+            exit 0
+          fi
+
+          git commit -m "rhenium ${VERSION}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin HEAD

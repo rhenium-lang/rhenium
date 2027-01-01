@@ -13,7 +13,24 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <chrono>
+#include <random>
+#else
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -24,9 +41,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -21944,6 +21959,57 @@ namespace Rhenium
 			// directories or files; open non-blocking so a planted FIFO can never stall.
 			const std::filesystem::path shard_dir = path.parent_path();
 			const std::filesystem::path root_dir  = shard_dir.parent_path();
+#if defined(_WIN32)
+			const DWORD root_attr  = GetFileAttributesA(root_dir.string().c_str());
+			const DWORD shard_attr = GetFileAttributesA(shard_dir.string().c_str());
+			if (root_attr == INVALID_FILE_ATTRIBUTES
+			    || (root_attr & FILE_ATTRIBUTE_DIRECTORY) == 0
+			    || (root_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+				return false;
+			if (shard_attr == INVALID_FILE_ATTRIBUTES
+			    || (shard_attr & FILE_ATTRIBUTE_DIRECTORY) == 0
+			    || (shard_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+				return false;
+			HANDLE h = CreateFileA(
+				path.string().c_str(),
+				GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_FLAG_OPEN_REPARSE_POINT,
+				nullptr
+			);
+			if (h == INVALID_HANDLE_VALUE)
+				return false;
+			BY_HANDLE_FILE_INFORMATION fi{};
+			LARGE_INTEGER              fsize{};
+			if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &fi)
+			    || (fi.dwFileAttributes
+			        & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+			           != 0
+			    || !GetFileSizeEx(h, &fsize) || fsize.QuadPart < 72
+			    || static_cast<std::uint64_t>(fsize.QuadPart)
+			           > static_cast<std::uint64_t>(kDiskFnMaxCertBytes + 1024u * 1024u))
+			{
+				CloseHandle(h);
+				return false;
+			}
+			std::vector<std::uint8_t> buf(static_cast<std::size_t>(fsize.QuadPart));
+			std::size_t               got = 0;
+			while (got < buf.size())
+			{
+				const DWORD chunk =
+					static_cast<DWORD>(std::min<std::size_t>(buf.size() - got, 0x7fff0000u));
+				DWORD n = 0;
+				if (!ReadFile(h, buf.data() + got, chunk, &n, nullptr) || n == 0)
+				{
+					CloseHandle(h);
+					return false;
+				}
+				got += static_cast<std::size_t>(n);
+			}
+			CloseHandle(h);
+#else
 			struct stat root_st{};
 			struct stat dir_st{};
 			if (lstat(root_dir.c_str(), &root_st) != 0 || !S_ISDIR(root_st.st_mode)
@@ -21985,6 +22051,7 @@ namespace Rhenium
 				got += static_cast<std::size_t>(n);
 			}
 			close(fd);
+#endif
 
 			if (std::memcmp(buf.data(), kDiskFnCacheMagic, 4u) != 0)
 				return false;
@@ -22198,6 +22265,75 @@ namespace Rhenium
 			if (ec)
 				return false;
 
+#if defined(_WIN32)
+			const DWORD     pid = GetCurrentProcessId();
+			std::mt19937_64 rng(
+				static_cast<std::uint64_t>(
+					std::chrono::steady_clock::now().time_since_epoch().count()
+				)
+				^ (static_cast<std::uint64_t>(pid) << 32u)
+			);
+			HANDLE      h = INVALID_HANDLE_VALUE;
+			std::string tmp_path;
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				tmp_path = (path.parent_path()
+				            / (".rhfn-tmp-" + std::to_string(pid) + "-" + std::to_string(rng())))
+				               .string();
+				h = CreateFileA(
+					tmp_path.c_str(),
+					GENERIC_WRITE,
+					0,
+					nullptr,
+					CREATE_NEW,
+					FILE_ATTRIBUTE_NORMAL,
+					nullptr
+				);
+				if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
+					break;
+			}
+			if (h == INVALID_HANDLE_VALUE)
+				return false;
+			std::size_t written = 0;
+			while (written < file_bytes.size())
+			{
+				const DWORD chunk = static_cast<DWORD>(
+					std::min<std::size_t>(file_bytes.size() - written, 0x7fff0000u)
+				);
+				DWORD n = 0;
+				if (!WriteFile(h, file_bytes.data() + written, chunk, &n, nullptr) || n == 0)
+				{
+					CloseHandle(h);
+					DeleteFileA(tmp_path.c_str());
+					return false;
+				}
+				written += static_cast<std::size_t>(n);
+			}
+			if (!CloseHandle(h))
+			{
+				DeleteFileA(tmp_path.c_str());
+				return false;
+			}
+			bool moved = false;
+			for (int retry = 0; retry < 20; ++retry)
+			{
+				if (MoveFileExA(tmp_path.c_str(), path.string().c_str(), MOVEFILE_REPLACE_EXISTING))
+				{
+					moved = true;
+					break;
+				}
+				const DWORD err = GetLastError();
+				if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)
+					break;
+				Sleep(50u);
+			}
+			if (!moved)
+			{
+				DeleteFileA(tmp_path.c_str());
+				return false;
+			}
+			return true;
+#else
 			const std::string tmpl = (path.parent_path() / ".rhfn-tmp-XXXXXX").string();
 			std::vector<char> pattern(tmpl.begin(), tmpl.end());
 			pattern.push_back('\0');
@@ -22231,6 +22367,7 @@ namespace Rhenium
 				return false;
 			}
 			return true;
+#endif
 		}
 
 		void TallyObligationKind(FunctionProofExplain& fn_rep, VerificationObligationKind kind)

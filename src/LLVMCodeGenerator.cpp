@@ -37,6 +37,9 @@
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <filesystem>
+#include <io.h>
 #endif
 
 namespace Rhenium
@@ -1335,8 +1338,17 @@ namespace Rhenium
 					written += static_cast<std::size_t>(n);
 				}
 #else
-				std::fwrite(payload.data(), 1, payload.size(), stderr);
-				std::fflush(stderr);
+				std::size_t written = 0;
+				while (written < payload.size())
+				{
+					const unsigned chunk = static_cast<unsigned>(
+						std::min<std::size_t>(payload.size() - written, 0x7fffffffu)
+					);
+					const int n = ::_write(g_fatal_json_fd, payload.data() + written, chunk);
+					if (n <= 0)
+						break;
+					written += static_cast<std::size_t>(n);
+				}
 #endif
 			}
 			std::_Exit(1);
@@ -17296,6 +17308,10 @@ namespace Rhenium
 		struct stat st
 		{};
 		if (::stat(object_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+			return std::nullopt;
+#else
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(object_path, ec))
 			return std::nullopt;
 #endif
 		std::ifstream in(object_path, std::ios::binary);

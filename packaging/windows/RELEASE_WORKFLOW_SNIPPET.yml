@@ -1,0 +1,364 @@
+# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# Drop-in Windows x86-64 release job snippet for `.github/workflows/release.yml`.
+#
+# Integration steps:
+#   1. Insert `build-windows-x86_64:` under `jobs:` in `.github/workflows/release.yml`.
+#   2. Add `build-windows-x86_64` to `publish.needs`.
+#   3. Add `rhenium-${RELEASE_VER}-windows-x86_64.zip` and
+#      `rhenium-${RELEASE_VER}-windows-x86_64.msi` (and optional manifest rendering
+#      from `*.msi.productcode.txt`) to the `publish` job.
+
+  build-windows-x86_64:
+    name: Build Release (windows-x86_64)
+    needs: [resolve-tag]
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Preserve LF line endings on Windows checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+
+      - name: Setup MSYS2 CLANG64 with LLVM/Clang and static runtime archives
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            make
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-llvm
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-zstd
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-libxml2
+            mingw-w64-clang-x86_64-gtest
+
+      - name: Verify CLANG64 toolchain, supported LLVM version (19-23), and static archives
+        run: |
+          which clang++ clang llvm-ar llvm-config llvm-objdump llvm-windres
+          LLVM_VER="$(llvm-config --version | tr -d '\r')"
+          echo "MSYS2 CLANG64 LLVM version: $LLVM_VER"
+          LLVM_MAJOR="${LLVM_VER%%.*}"
+          if [ "$LLVM_MAJOR" -lt 19 ] || [ "$LLVM_MAJOR" -gt 23 ]; then
+            echo "ERROR: unsupported MSYS2 LLVM major version $LLVM_VER (expected 19-23)" >&2
+            exit 1
+          fi
+          llvm-config --link-static --libfiles core target passes scalaropts x86 aarch64 riscv >/dev/null
+          echo "Raw llvm-config --link-static --system-libs:"
+          llvm-config --link-static --system-libs core target passes scalaropts x86 aarch64 riscv | tr -d '\r'
+          echo "RHENIUM_CC=$(cygpath -m "$(which clang)")" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=$(cygpath -m "$(which llvm-ar)")" >> "$GITHUB_ENV"
+          echo "RHENIUM_LIBCLANG=$(cygpath -m /clang64/bin/libclang.dll)" >> "$GITHUB_ENV"
+
+      - name: Build self-contained toolchain (STATIC_LLVM=1 + static C++/runtime + UTF-8 manifest)
+        run: |
+          NPROC="$(nproc)"
+          make \
+            CXX=clang++ \
+            CC=clang \
+            AR=llvm-ar \
+            WINDRES=llvm-windres \
+            LLVM_CONFIG=llvm-config \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            WERROR=1 \
+            require-static-llvm
+          make -j"$NPROC" \
+            CXX=clang++ \
+            CC=clang \
+            AR=llvm-ar \
+            WINDRES=llvm-windres \
+            LLVM_CONFIG=llvm-config \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            WERROR=1 \
+            EXTRA_LDFLAGS="-static" \
+            STAGE0_EXTRA_LDFLAGS="-static" \
+            all
+
+      - name: Verify Stage-2 fixed-point, 23/23 strict .rhcert, and C11 OS API test
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++ \
+            CC=clang \
+            AR=llvm-ar \
+            WINDRES=llvm-windres \
+            LLVM_CONFIG=llvm-config \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            WERROR=1 \
+            EXTRA_LDFLAGS="-static" \
+            STAGE0_EXTRA_LDFLAGS="-static" \
+            test-rhenium_os_c11_api_test verify-fixed-point verify-certs
+
+      - name: Audit PE32+ import tables (stock Windows DLLs only; zero MSYS2/LLVM/zstd DLLs)
+        run: |
+          ALLOW_RE='^(kernel32|ucrtbase|api-ms-win-crt-[a-z0-9-]+|advapi32|ole32|shell32|psapi|ws2_32|ntdll|user32|bcrypt|rpcrt4|uuid|shlwapi|version|imagehlp|dbghelp|crypt32)\.dll$'
+          for bin in rheniumc.exe rhenium-fmt.exe rhenium-lsp.exe rhenium-verify-cert.exe rhenium-doc.exe rhenium-c-import.exe; do
+            exe="build/bin/$bin"
+            test -f "$exe" || { echo "ERROR: missing $exe" >&2; exit 1; }
+            echo "=== PE import audit: $bin ==="
+            deps="$(llvm-objdump -p "$exe" | awk '/DLL Name:/ {print tolower($3)}' | tr -d '\r' | sort -u)"
+            printf '%s\n' "$deps"
+            bad="$(printf '%s\n' "$deps" | grep -Ev "$ALLOW_RE" || true)"
+            if [ -n "$bad" ]; then
+              echo "ERROR: $bin imports non-stock Windows DLL(s):" >&2
+              printf '%s\n' "$bad" >&2
+              exit 1
+            fi
+          done
+
+      - name: Setup .NET 8 SDK for WiX v5 MSI build
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.x"
+
+      - name: Package portable ZIP and WiX v5 MSI installer (with ICE validation)
+        shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          pwsh -NoProfile -File packaging/windows/build_msi.ps1 `
+            -Version $env:RELEASE_VER `
+            -BinDir build/bin `
+            -OutDir dist `
+            -IncludeCImport 1
+
+      - name: Standalone clean-environment smoke test (zero MSYS2 on PATH, zero LLVM DLL)
+        shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VER
+          $zip = (Resolve-Path "dist\rhenium-$ver-windows-x86_64.zip").Path
+          $smoke = Join-Path ([System.IO.Path]::GetTempPath()) ("rhn-win-smoke-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $smoke -Force
+            $binDir = Join-Path $smoke "rhenium-$ver-windows-x86_64\bin"
+
+            $savedPath = $env:PATH
+            $savedLlvm = $env:RHENIUM_LLVM_LIBRARY
+            $savedClang = $env:RHENIUM_LIBCLANG
+            try {
+              # Strip MSYS2 completely from PATH to prove zero runtime DLL dependencies.
+              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+              $env:RHENIUM_LLVM_LIBRARY = 'C:\nonexistent\LLVM-C.dll'
+              Remove-Item Env:RHENIUM_LIBCLANG -ErrorAction SilentlyContinue
+
+              $v = (& "$binDir\rheniumc.exe" --version).Trim()
+              if ($LASTEXITCODE -ne 0 -or -not $v.StartsWith('rheniumc ')) {
+                throw "Unexpected rheniumc --version output: $v"
+              }
+
+              & "$binDir\rheniumc.exe" --check --minimal-tcb --explain-proof `
+                "--emit-certificate=$smoke\binary_search.rhcert" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0) { throw 'rheniumc --check failed' }
+
+              & "$binDir\rhenium-verify-cert.exe" --minimal-tcb "$smoke\binary_search.rhcert"
+              if ($LASTEXITCODE -ne 0) { throw 'rhenium-verify-cert failed' }
+
+              # Native Windows COFF + bare-metal cross-targets.
+              & "$binDir\rheniumc.exe" -O2 --minimal-tcb "--emit-obj=$smoke\bs_win.o" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\bs_win.o")) { throw 'native COFF emit-obj failed' }
+              & "$binDir\rheniumc.exe" -O2 --target=aarch64-none-elf --no-abort-alloc --max-stack-bytes=256 --minimal-tcb `
+                "--emit-obj=$smoke\bs_a64.o" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\bs_a64.o")) { throw 'aarch64 emit-obj failed' }
+              & "$binDir\rheniumc.exe" -O2 --target=riscv64-unknown-elf --no-abort-alloc --max-stack-bytes=256 --minimal-tcb `
+                "--emit-obj=$smoke\bs_rv64.o" examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\bs_rv64.o")) { throw 'riscv64 emit-obj failed' }
+
+              & "$binDir\rhenium-fmt.exe" --check examples\binary_search.rhn
+              if ($LASTEXITCODE -ne 0) { throw 'rhenium-fmt --check failed' }
+
+              # Strict binary CRLF framing test for rhenium-lsp.exe (detects any \r\r\n text-mode corruption).
+              $initMsg = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}'
+              $shutMsg = '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+              $exitMsg = '{"jsonrpc":"2.0","method":"exit","params":null}'
+              $lspBytes = [System.Text.Encoding]::UTF8.GetBytes(
+                "Content-Length: $($initMsg.Length)`r`n`r`n$initMsg" +
+                "Content-Length: $($shutMsg.Length)`r`n`r`n$shutMsg" +
+                "Content-Length: $($exitMsg.Length)`r`n`r`n$exitMsg"
+              )
+              $psi = New-Object System.Diagnostics.ProcessStartInfo
+              $psi.FileName = "$binDir\rhenium-lsp.exe"
+              $psi.RedirectStandardInput = $true
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+              $psi.UseShellExecute = $false
+              $proc = [System.Diagnostics.Process]::Start($psi)
+              $errTask = $proc.StandardError.ReadToEndAsync()
+              $ms = New-Object System.IO.MemoryStream
+              $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($ms)
+              $proc.StandardInput.BaseStream.Write($lspBytes, 0, $lspBytes.Length)
+              $proc.StandardInput.BaseStream.Close()
+              if (-not $proc.WaitForExit(15000)) {
+                $proc.Kill()
+                throw 'rhenium-lsp timed out after 15s'
+              }
+              $outTask.Wait(5000) | Out-Null
+              $errTask.Wait(5000) | Out-Null
+              if ($proc.ExitCode -ne 0) {
+                throw "rhenium-lsp exited with $($proc.ExitCode): $($errTask.Result)"
+              }
+              $rawOut = $ms.ToArray()
+              $asciiOut = [System.Text.Encoding]::ASCII.GetString($rawOut)
+              if ($asciiOut.Contains("`r`r`n")) {
+                throw 'rhenium-lsp stdout corrupted with CRLF double-CR (\r\r\n); missing _O_BINARY!'
+              }
+              $off = 0
+              $ids = @()
+              while ($off -lt $rawOut.Length) {
+                $sepIdx = -1
+                for ($i = $off; $i -le $rawOut.Length - 4; $i++) {
+                  if ($rawOut[$i] -eq 13 -and $rawOut[$i+1] -eq 10 -and $rawOut[$i+2] -eq 13 -and $rawOut[$i+3] -eq 10) {
+                    $sepIdx = $i; break
+                  }
+                }
+                if ($sepIdx -lt 0) { throw "Malformed LSP frame header at offset $off" }
+                $hdr = [System.Text.Encoding]::ASCII.GetString($rawOut, $off, $sepIdx - $off)
+                if ($hdr -notmatch 'Content-Length:\s*(\d+)') { throw "Missing Content-Length: $hdr" }
+                $len = [int]$Matches[1]
+                $bodyStart = $sepIdx + 4
+                if ($bodyStart + $len -gt $rawOut.Length) { throw 'Truncated LSP frame body' }
+                $jsonStr = [System.Text.Encoding]::UTF8.GetString($rawOut, $bodyStart, $len)
+                $obj = $jsonStr | ConvertFrom-Json
+                if ($null -ne $obj.id) { $ids += [int]$obj.id }
+                $off = $bodyStart + $len
+              }
+              if (-not ($ids -contains 1) -or -not ($ids -contains 2)) {
+                throw "Expected LSP responses for ids 1 and 2, got: $($ids -join ',')"
+              }
+
+              # rhenium-doc --help exits 2 with Usage: on stderr.
+              $docProc = Start-Process -FilePath "$binDir\rhenium-doc.exe" -ArgumentList '--help' `
+                -NoNewWindow -Wait -PassThru -RedirectStandardError "$smoke\doc.err"
+              if ($docProc.ExitCode -ne 2 -or -not (Select-String -Path "$smoke\doc.err" -Pattern 'Usage:' -Quiet)) {
+                throw "Unexpected rhenium-doc --help exit=$($docProc.ExitCode)"
+              }
+
+              # rhenium-c-import against the runner's MSYS2 libclang.dll (zero MSYS2 on PATH;
+              # verifies LoadLibraryExA LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR resolves sibling DLLs).
+              $env:RHENIUM_LIBCLANG = $savedClang
+              Set-Content -LiteralPath "$smoke\smoke.h" -Encoding Ascii -Value @(
+                '#include <stdint.h>',
+                'int32_t smoke_add(int32_t a, int32_t b);'
+              )
+              Set-Content -LiteralPath "$smoke\smoke.capi" -Encoding Ascii -Value @(
+                'c_api smoke.ffi {',
+                '    header "\"smoke.h\"";',
+                '    import smoke_add;',
+                '}'
+              )
+              & "$binDir\rhenium-c-import.exe" -I $smoke "--emit-interface=$smoke\smoke.rhi" "$smoke\smoke.capi"
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$smoke\smoke.rhi")) {
+                throw 'rhenium-c-import smoke test failed'
+              }
+            } finally {
+              $env:PATH = $savedPath
+              $env:RHENIUM_LLVM_LIBRARY = $savedLlvm
+              $env:RHENIUM_LIBCLANG = $savedClang
+            }
+          } finally {
+            Remove-Item -Recurse -Force -LiteralPath $smoke -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify silent per-user & per-machine MSI install/uninstall and manifest validation
+        shell: pwsh
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VER
+          $msiPath = "dist\rhenium-$ver-windows-x86_64.msi"
+          if (-not (Test-Path -LiteralPath $msiPath)) {
+            Write-Host "No MSI built for prerelease $ver; skipping MSI install check."
+            exit 0
+          }
+          $msi = (Resolve-Path $msiPath).Path
+          $installRoot = Join-Path $env:LOCALAPPDATA 'Programs\Rhenium'
+          $installBin = Join-Path $installRoot 'bin'
+
+          # 1. Default per-user silent install -> %LocalAppData%\Programs\Rhenium + HKCU\Environment\Path
+          $pInst = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($pInst.ExitCode -ne 0) { throw "per-user msiexec install failed with $($pInst.ExitCode)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $installBin 'rheniumc.exe'))) {
+            throw "MSI did not install rheniumc.exe into $installBin"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'std\core\span.rhn'))) {
+            throw "MSI did not install std/ into $installRoot\std"
+          }
+          $userPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path
+          if ($userPath -notlike "*$installBin*") {
+            throw "MSI did not register $installBin in HKCU:\Environment\Path (got: $userPath)"
+          }
+          & (Join-Path $installBin 'rheniumc.exe') --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'Installed rheniumc.exe --version failed' }
+
+          # Clean per-user uninstall
+          $pUninst = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($pUninst.ExitCode -ne 0) { throw "per-user msiexec uninstall failed with $($pUninst.ExitCode)" }
+          if (Test-Path -LiteralPath (Join-Path $installBin 'rheniumc.exe')) {
+            throw "MSI uninstall left behind $installBin\rheniumc.exe"
+          }
+          $userPathAfter = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path -ErrorAction SilentlyContinue).Path
+          if ($userPathAfter -like "*$installBin*") {
+            throw "MSI uninstall left behind $installBin in HKCU:\Environment\Path"
+          }
+
+          # 2. Per-machine silent install (ALLUSERS=1 alone!) -> C:\Program Files\Rhenium + HKLM Path
+          $machRoot = Join-Path $env:ProgramFiles 'Rhenium'
+          $machBin = Join-Path $machRoot 'bin'
+          $pMach = Start-Process msiexec.exe -ArgumentList @('/i', "`"$msi`"", 'ALLUSERS=1', '/qn', '/norestart') -Wait -PassThru
+          if ($pMach.ExitCode -ne 0) { throw "per-machine msiexec install failed with $($pMach.ExitCode)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $machBin 'rheniumc.exe'))) {
+            throw "Per-machine MSI did not install into $machBin"
+          }
+          $machPath = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name Path).Path
+          if ($machPath -notlike "*$machBin*") {
+            throw "Per-machine MSI did not register $machBin in HKLM Path"
+          }
+          $pMachUn = Start-Process msiexec.exe -ArgumentList @('/x', "`"$msi`"", '/qn', '/norestart') -Wait -PassThru
+          if ($pMachUn.ExitCode -ne 0) { throw "per-machine msiexec uninstall failed with $($pMachUn.ExitCode)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.msi.productcode.txt
+          if-no-files-found: error
+
+# -------------------------------------------------------------------------
+# Corresponding additions to the `publish` job in `.github/workflows/release.yml`:
+#
+#   needs: [resolve-tag, build-linux, build-macos-arm64, build-windows-x86_64, build-vsix]
+#
+#   Add to expected artifact verification loop & sha256sum & gh release create:
+#     "rhenium-${RELEASE_VER}-windows-x86_64.zip"
+#     "rhenium-${RELEASE_VER}-windows-x86_64.msi"
+#
+#   Optional automated Scoop & WinGet manifest rendering step in `publish`:
+#     PRODUCT_CODE="$(tr -d '\r\n' < "release-artifacts/rhenium-${RELEASE_VER}-windows-x86_64.msi.productcode.txt")"
+#     ./packaging/windows/render_manifests.sh \
+#       --version "$RELEASE_VER" \
+#       --sums release-artifacts/SHA256SUMS.txt \
+#       --out-dir release-artifacts/windows-manifests \
+#       --release-date "$(date -u +%Y-%m-%d)" \
+#       --product-code "$PRODUCT_CODE"
+#
+#   Add to release notes:
+#     - `rhenium-${RELEASE_VER}-windows-x86_64.msi` — Windows x86-64 native installer (per-user default, zero UAC, registers User `PATH`; supports `ALLUSERS=1` for per-machine)
+#     - `rhenium-${RELEASE_VER}-windows-x86_64.zip` — Windows x86-64 portable archive (self-contained, `STATIC_LLVM=1`, stock Windows DLLs only)
+# -------------------------------------------------------------------------

@@ -5,6 +5,21 @@
 #endif
 
 #include <cstdlib>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -29,6 +44,9 @@ namespace
 
 int main(int argc, char** argv)
 {
+#ifdef _WIN32
+	(void)SetDllDirectoryA("");
+#endif
 #ifdef RHENIUM_ENABLE_BACKWARD
 	[[maybe_unused]] backward::SignalHandling signal_handler;
 #endif
@@ -57,6 +75,10 @@ int main(int argc, char** argv)
 				10
 			));
 	}
+#ifdef _WIN32
+	(void)_setmode(_fileno(stdin), _O_BINARY);
+	(void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
 	std::ios::sync_with_stdio(false);
 	std::cin.tie(nullptr);
 	return Rhenium::RunLspServer(std::move(options));

@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+#
+# Portable Linux (manylinux_2_28, glibc 2.28) release builder image for Rhenium.
+#
+# Supports BOTH linux/amd64 (x86_64) and linux/arm64 (aarch64) identically with
+# official prebuilt AlmaLinux 8 AppStream LLVM 22.1.8 static archives (including
+# X86, AArch64, RISCV, and WebAssembly targets) and GCC 14 static libstdc++.
+#
+# Produced binaries require ONLY core glibc <= GLIBC_2.28 and run unchanged across:
+#   Ubuntu 20.04-26.04, Debian 11-13, Fedora 38-44, RHEL/Rocky/Alma 8/9/10,
+#   CentOS Stream 9/10, openSUSE Leap/Tumbleweed, and Arch Linux.
+
+FROM docker.io/library/almalinux:8
+
+ARG LLVM_VERSION=22.1.8
+ARG ZSTD_VERSION=1.5.7
+ARG ZSTD_SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+
+RUN set -eux; \
+    dnf -y install dnf-plugins-core; \
+    dnf config-manager --set-enabled powertools; \
+    dnf -y module reset nodejs; \
+    dnf -y module enable nodejs:20; \
+    dnf -y install \
+      "llvm-${LLVM_VERSION}" \
+      "llvm-devel-${LLVM_VERSION}" \
+      "llvm-static-${LLVM_VERSION}" \
+      "clang-${LLVM_VERSION}" \
+      "clang-devel-${LLVM_VERSION}" \
+      "lld-${LLVM_VERSION}" \
+      zlib-devel \
+      zlib-static \
+      make \
+      tar \
+      xz \
+      gzip \
+      diffutils \
+      file \
+      which \
+      python3 \
+      nodejs \
+      rpm-build \
+      rpm-sign \
+      createrepo_c \
+      gnupg2 \
+      curl \
+      ca-certificates \
+      git; \
+    dnf clean all; \
+    rm -rf /var/cache/dnf
+
+# Build static libzstd.a against glibc 2.28 so STATIC_LLVM=1 never dynamically links libzstd.so
+RUN set -eux; \
+    tmp="$(mktemp -d)"; \
+    trap 'rm -rf "$tmp"' EXIT; \
+    curl -fsSL --proto '=https' --tlsv1.2 \
+      -o "${tmp}/zstd.tar.gz" \
+      "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz"; \
+    printf '%s  %s\n' "${ZSTD_SHA256}" "${tmp}/zstd.tar.gz" | sha256sum -c -; \
+    tar -xzf "${tmp}/zstd.tar.gz" -C "${tmp}"; \
+    make -C "${tmp}/zstd-${ZSTD_VERSION}/lib" -j"$(nproc)" \
+      CC=clang CFLAGS="-O2 -fPIC -ffunction-sections -fdata-sections" \
+      libzstd.a; \
+    install -d /usr/local/lib; \
+    install -m 0644 "${tmp}/zstd-${ZSTD_VERSION}/lib/libzstd.a" /usr/local/lib/libzstd.a
+
+ENV RHENIUM_MANYLINUX_CONTAINER=1
+ENV RHENIUM_STATIC_ZLIB_LIB=/usr/lib64/libz.a
+ENV RHENIUM_STATIC_ZSTD_LIB=/usr/local/lib/libzstd.a
+WORKDIR /workspace

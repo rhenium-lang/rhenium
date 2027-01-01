@@ -9,6 +9,7 @@
 #endif
 
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -39,10 +40,24 @@ namespace Rhenium
 #if defined(_WIN32)
 		void* OpenDynamicLibrary(const std::string& path, std::string& error)
 		{
-			HMODULE library = LoadLibraryA(path.c_str());
+			HMODULE library = nullptr;
+			if (path.find_first_of("\\/") != std::string::npos)
+			{
+				library = LoadLibraryExA(
+					path.c_str(),
+					nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+				);
+				if (library == nullptr)
+					library = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			}
+			else
+			{
+				library = LoadLibraryA(path.c_str());
+			}
 			if (library == nullptr)
 			{
-				error = "LoadLibraryA failed (error " + std::to_string(GetLastError()) + ")";
+				error = "LoadLibrary failed (error " + std::to_string(GetLastError()) + ")";
 				return nullptr;
 			}
 			return static_cast<void*>(library);
@@ -64,7 +79,8 @@ namespace Rhenium
 				error = std::string("missing LLVM C API symbol `") + name + "`";
 				return false;
 			}
-			function = reinterpret_cast<Function>(reinterpret_cast<void*>(address));
+			static_assert(sizeof(function) == sizeof(address));
+			std::memcpy(&function, &address, sizeof(function));
 			return true;
 		}
 #else
@@ -151,6 +167,11 @@ namespace Rhenium
 #elif defined(_WIN32)
 			candidates = {
 				"LLVM-C.dll",
+				"libLLVM-23.dll",
+				"libLLVM-22.dll",
+				"libLLVM-21.dll",
+				"libLLVM-20.dll",
+				"libLLVM-19.dll",
 				"libLLVM.dll",
 			};
 #else

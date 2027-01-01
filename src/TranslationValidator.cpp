@@ -1,8 +1,27 @@
 #include "TranslationValidator.h"
 
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <chrono>
+#include <random>
+#include <thread>
+#else
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -24,7 +43,9 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
 extern char** environ;
+#endif
 
 namespace Rhenium
 {
@@ -5285,6 +5306,374 @@ namespace Rhenium
 		)
 		{
 			TranslationValidationResult res;
+#if defined(_WIN32)
+			char        tmp_buf[MAX_PATH + 1]{};
+			const DWORD tmp_len = GetTempPathA(static_cast<DWORD>(sizeof(tmp_buf) - 1), tmp_buf);
+			std::string base_tmp =
+				(tmp_len > 0 && tmp_len < sizeof(tmp_buf)) ? std::string(tmp_buf, tmp_len) : ".";
+			while (base_tmp.size() > 1 && (base_tmp.back() == '\\' || base_tmp.back() == '/')
+			       && !(base_tmp.size() == 3 && base_tmp[1] == ':'))
+				base_tmp.pop_back();
+			const DWORD     pid = GetCurrentProcessId();
+			std::mt19937_64 rng(
+				static_cast<std::uint64_t>(
+					std::chrono::steady_clock::now().time_since_epoch().count()
+				)
+				^ (static_cast<std::uint64_t>(pid) << 32u)
+			);
+			std::string dir;
+			DWORD       dir_err = 0;
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				std::string cand = base_tmp + "\\rhenium-alive-" + std::to_string(pid) + "-"
+				                 + std::to_string(rng());
+				if (CreateDirectoryA(cand.c_str(), nullptr))
+				{
+					dir = std::move(cand);
+					break;
+				}
+				dir_err = GetLastError();
+				if (dir_err != ERROR_ALREADY_EXISTS)
+					break;
+			}
+			if (dir.empty())
+			{
+				AddCodegenError(
+					res,
+					"cannot create temporary directory for `alive-tv`",
+					"Win32 error " + std::to_string(dir_err)
+				);
+				return res;
+			}
+			const std::string src_path = dir + "\\src.ll";
+			const std::string tgt_path = dir + "\\tgt.ll";
+			const std::string out_path = dir + "\\alive.out";
+			auto              cleanup  = [&]()
+			{
+				DeleteFileA(src_path.c_str());
+				DeleteFileA(tgt_path.c_str());
+				DeleteFileA(out_path.c_str());
+				RemoveDirectoryA(dir.c_str());
+			};
+			{
+				std::ofstream sf(src_path, std::ios::binary);
+				std::ofstream tf(tgt_path, std::ios::binary);
+				sf << source_ir;
+				tf << target_ir;
+				if (!sf || !tf)
+				{
+					cleanup();
+					AddCodegenError(res, "cannot write temporary IR files for `alive-tv`");
+					return res;
+				}
+			}
+
+			auto ends_with_ci = [](std::string_view s, std::string_view suf) -> bool
+			{
+				if (s.size() < suf.size())
+					return false;
+				const std::size_t off = s.size() - suf.size();
+				for (std::size_t i = 0; i < suf.size(); ++i)
+					if (std::tolower(static_cast<unsigned char>(s[off + i]))
+					    != std::tolower(static_cast<unsigned char>(suf[i])))
+						return false;
+				return true;
+			};
+			auto file_exists = [](const std::string& p) -> bool
+			{
+				const DWORD attr = GetFileAttributesA(p.c_str());
+				return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+			};
+			auto is_abs_dir = [](std::string_view d) -> bool
+			{
+				return (d.size() >= 3 && std::isalpha(static_cast<unsigned char>(d[0]))
+				        && d[1] == ':' && (d[2] == '\\' || d[2] == '/'))
+				    || (d.size() >= 2 && (d[0] == '\\' || d[0] == '/')
+				        && (d[1] == '\\' || d[1] == '/'));
+			};
+			auto resolve_exe = [&](std::string_view exe) -> std::string
+			{
+				if (exe.empty() || ends_with_ci(exe, ".bat") || ends_with_ci(exe, ".cmd"))
+					return {};
+				if (exe.find_first_of("\\/") != std::string_view::npos)
+				{
+					auto try_full = [&](const std::string& p) -> std::string
+					{
+						char        full_buf[32768];
+						const DWORD n = GetFullPathNameA(
+							p.c_str(), static_cast<DWORD>(sizeof(full_buf)), full_buf, nullptr
+						);
+						if (n == 0 || n >= sizeof(full_buf))
+							return {};
+						std::string full(full_buf, n);
+						if (ends_with_ci(full, ".bat") || ends_with_ci(full, ".cmd"))
+							return {};
+						return file_exists(full) ? full : std::string{};
+					};
+					const std::string raw(exe);
+					if (std::string r = try_full(raw); !r.empty())
+						return r;
+					if (!ends_with_ci(raw, ".exe"))
+					{
+						if (std::string r = try_full(raw + ".exe"); !r.empty())
+							return r;
+					}
+					return {};
+				}
+				const char* path_env = std::getenv("PATH");
+				if (!path_env || !*path_env)
+					return {};
+				std::string_view rem(path_env);
+				while (!rem.empty())
+				{
+					const std::size_t sep = rem.find(';');
+					std::string_view  d =
+						sep == std::string_view::npos ? rem : rem.substr(0, sep);
+					while (d.size() >= 2 && d.front() == '"' && d.back() == '"')
+					{
+						d.remove_prefix(1);
+						d.remove_suffix(1);
+					}
+					if (is_abs_dir(d))
+					{
+						std::string base(d);
+						if (base.back() != '\\' && base.back() != '/')
+							base.push_back('\\');
+						base.append(exe.data(), exe.size());
+						if (ends_with_ci(exe, ".exe"))
+						{
+							if (file_exists(base))
+								return base;
+						}
+						else
+						{
+							if (file_exists(base + ".exe"))
+								return base + ".exe";
+							if (file_exists(base))
+								return base;
+						}
+					}
+					if (sep == std::string_view::npos)
+						break;
+					rem.remove_prefix(sep + 1);
+				}
+				return {};
+			};
+
+			const std::string resolved_alive = resolve_exe(options.alive_tv_path);
+			if (resolved_alive.empty())
+			{
+				cleanup();
+				AddCodegenError(
+					res,
+					"failed to launch external `alive-tv` (`" + options.alive_tv_path + "`)",
+					"executable not found on PATH; install Alive2 or use "
+					"`--translation-validator=builtin`"
+				);
+				return res;
+			}
+
+			auto quote_arg = [](std::string_view arg) -> std::string
+			{
+				if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string_view::npos)
+					return std::string(arg);
+				std::string out;
+				out.push_back('"');
+				for (std::size_t i = 0; i < arg.size();)
+				{
+					std::size_t bs = 0;
+					while (i < arg.size() && arg[i] == '\\')
+					{
+						++bs;
+						++i;
+					}
+					if (i == arg.size())
+					{
+						out.append(bs * 2u, '\\');
+						break;
+					}
+					if (arg[i] == '"')
+					{
+						out.append(bs * 2u + 1u, '\\');
+						out.push_back('"');
+						++i;
+					}
+					else
+					{
+						out.append(bs, '\\');
+						out.push_back(arg[i]);
+						++i;
+					}
+				}
+				out.push_back('"');
+				return out;
+			};
+
+			SECURITY_ATTRIBUTES sa{};
+			sa.nLength        = sizeof(sa);
+			sa.bInheritHandle = TRUE;
+
+			HANDLE read_pipe  = nullptr;
+			HANDLE write_pipe = nullptr;
+			if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0))
+			{
+				const DWORD err = GetLastError();
+				cleanup();
+				AddCodegenError(
+					res, "cannot create pipe for `alive-tv`", "Win32 error " + std::to_string(err)
+				);
+				return res;
+			}
+			SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+			HANDLE nul_in = CreateFileA(
+				"NUL",
+				GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE,
+				&sa,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr
+			);
+
+			std::string cmdline = quote_arg(resolved_alive) + " --quiet "
+			                    + quote_arg(src_path) + " " + quote_arg(tgt_path);
+			std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+			cmd_buf.push_back('\0');
+
+			HANDLE inherit_list[2]{write_pipe, nullptr};
+			DWORD  inherit_count = 1;
+			if (nul_in != INVALID_HANDLE_VALUE)
+				inherit_list[inherit_count++] = nul_in;
+
+			STARTUPINFOEXA siex{};
+			siex.StartupInfo.cb         = sizeof(siex);
+			siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+			siex.StartupInfo.hStdInput  =
+				nul_in != INVALID_HANDLE_VALUE ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
+			siex.StartupInfo.hStdOutput = write_pipe;
+			siex.StartupInfo.hStdError  = write_pipe;
+
+			std::vector<char> attr_buf;
+			bool              has_attr_list = false;
+			SIZE_T            attr_size     = 0;
+			InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+			if (attr_size > 0)
+			{
+				attr_buf.resize(attr_size);
+				auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+				if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size))
+				{
+					if (UpdateProcThreadAttribute(
+					        attr_list,
+					        0,
+					        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+					        inherit_list,
+					        inherit_count * sizeof(HANDLE),
+					        nullptr,
+					        nullptr
+					    ))
+					{
+						siex.lpAttributeList = attr_list;
+						has_attr_list        = true;
+					}
+					else
+					{
+						DeleteProcThreadAttributeList(attr_list);
+					}
+				}
+			}
+
+			PROCESS_INFORMATION pi{};
+			const DWORD         create_flags =
+				CREATE_SUSPENDED | CREATE_NO_WINDOW
+				| (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+			const BOOL spawned = CreateProcessA(
+				resolved_alive.c_str(),
+				cmd_buf.data(),
+				nullptr,
+				nullptr,
+				TRUE,
+				create_flags,
+				nullptr,
+				nullptr,
+				&siex.StartupInfo,
+				&pi
+			);
+			const DWORD spawn_err = spawned ? 0u : GetLastError();
+			if (has_attr_list)
+				DeleteProcThreadAttributeList(siex.lpAttributeList);
+			CloseHandle(write_pipe);
+			if (nul_in != INVALID_HANDLE_VALUE)
+				CloseHandle(nul_in);
+
+			if (!spawned)
+			{
+				CloseHandle(read_pipe);
+				cleanup();
+				AddCodegenError(
+					res,
+					"failed to launch external `alive-tv` (`" + options.alive_tv_path + "`)",
+					"Win32 error " + std::to_string(spawn_err)
+						+ "; install Alive2 or use `--translation-validator=builtin`"
+				);
+				return res;
+			}
+
+			HANDLE job = CreateJobObjectA(nullptr, nullptr);
+			if (job != nullptr)
+			{
+				JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+				jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+				if (!SetInformationJobObject(
+				        job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)
+				    )
+				    || !AssignProcessToJobObject(job, pi.hProcess))
+				{
+					CloseHandle(job);
+					job = nullptr;
+				}
+			}
+			ResumeThread(pi.hThread);
+			CloseHandle(pi.hThread);
+
+			std::string output;
+			std::thread reader(
+				[read_pipe, &output]()
+				{
+					char  buf[1024];
+					DWORD got = 0;
+					while (ReadFile(read_pipe, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr)
+					       && got > 0)
+						output.append(buf, static_cast<std::size_t>(got));
+					CloseHandle(read_pipe);
+				}
+			);
+
+			const DWORD wait_rc   = WaitForSingleObject(pi.hProcess, 60000u);
+			bool        timed_out = (wait_rc != WAIT_OBJECT_0);
+			if (timed_out)
+			{
+				if (job != nullptr)
+					TerminateJobObject(job, 1u);
+				TerminateProcess(pi.hProcess, 1u);
+				WaitForSingleObject(pi.hProcess, 2000u);
+			}
+			DWORD      exit_code = 1;
+			const BOOL got_code  = !timed_out && GetExitCodeProcess(pi.hProcess, &exit_code);
+			CloseHandle(pi.hProcess);
+			if (job != nullptr)
+				CloseHandle(job);
+			reader.join();
+			cleanup();
+
+			if (timed_out)
+			{
+				AddCodegenError(res, "external `alive-tv` timed out after 60s", output);
+				return res;
+			}
+			const bool failed_exit = !got_code || exit_code != 0;
+#else
 			std::vector<char>           dir_tpl{
                 '/', 't', 'm', 'p', '/', 'r', 'h', 'e', 'n', 'i', 'u', 'm', '-',
                 'a', 'l', 'i', 'v', 'e', '-', 'X', 'X', 'X', 'X', 'X', 'X', '\0',
@@ -5402,6 +5791,8 @@ namespace Rhenium
 				);
 				return res;
 			}
+			const bool failed_exit = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+#endif
 
 			auto has_exact_zero_count = [&](std::string_view label) -> bool
 			{
@@ -5417,7 +5808,6 @@ namespace Rhenium
 				}
 				return false;
 			};
-			const bool failed_exit = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 			const bool has_mismatch =
 				output.find("Transformation doesn't verify") != std::string::npos
 				|| !has_exact_zero_count("incorrect transformations")

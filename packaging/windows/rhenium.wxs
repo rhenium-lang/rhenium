@@ -1,0 +1,224 @@
+<!-- Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+     SPDX-License-Identifier: Apache-2.0 OR MIT -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Rhenium Toolchain"
+           Manufacturer="Stanislav Pidhorskyi"
+           Version="$(var.RheniumMsiVersion)"
+           UpgradeCode="A9C7E4B2-75F1-4D8E-9A3C-6E2F5B814075"
+           Language="1033"
+           Scope="perUserOrMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="Rhenium $(var.RheniumDisplayVersion) Toolchain (x64)"
+                        Manufacturer="Stanislav Pidhorskyi" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+                  AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add/Remove Programs (Settings -> Installed Apps) metadata.
+         Note: ARPNOMODIFY is already defined by stock WixUI_InstallDir. -->
+    <Icon Id="RheniumIcon.ico" SourceFile="$(var.PkgDir)\rhenium.ico" />
+    <Property Id="ARPPRODUCTICON" Value="RheniumIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://rhenium-lang.org/docs/" />
+    <Property Id="ARPURLINFOABOUT" Value="https://rhenium-lang.org/" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/rhenium-lang/rhenium/releases" />
+    <Property Id="ARPCOMMENTS" Value="Rhenium $(var.RheniumDisplayVersion) Verified Systems Programming Toolchain" />
+
+    <!-- Detect existing per-user / per-machine installations to prevent split-scope
+         duplicates and preserve custom INSTALLFOLDER paths across same-scope upgrades. -->
+    <Property Id="EXISTING_USER_INSTALLDIR" Secure="yes">
+      <RegistrySearch Id="FindUserInstallDir"
+                      Root="HKCU"
+                      Key="Software\Rhenium\Toolchain"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+    <Property Id="EXISTING_MACHINE_INSTALLDIR" Secure="yes">
+      <RegistrySearch Id="FindMachineInstallDir"
+                      Root="HKLM"
+                      Key="Software\Rhenium\Toolchain"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+
+    <Launch Condition="Installed OR NOT (EXISTING_MACHINE_INSTALLDIR AND NOT (ALLUSERS = 1))"
+            Message="A per-machine installation of [ProductName] already exists at [EXISTING_MACHINE_INSTALLDIR]. Uninstall it first, or run this installer elevated with ALLUSERS=1." />
+    <Launch Condition="Installed OR NOT (EXISTING_USER_INSTALLDIR AND ALLUSERS = 1)"
+            Message="A per-user installation of [ProductName] already exists at [EXISTING_USER_INSTALLDIR]. Uninstall it first before installing per-machine (ALLUSERS=1)." />
+
+    <SetDirectory Id="INSTALLFOLDER"
+                  Value="[EXISTING_USER_INSTALLDIR]"
+                  Condition="NOT Installed AND NOT (ALLUSERS = 1) AND EXISTING_USER_INSTALLDIR" />
+    <SetDirectory Id="INSTALLFOLDER"
+                  Value="[EXISTING_MACHINE_INSTALLDIR]"
+                  Condition="NOT Installed AND ALLUSERS = 1 AND EXISTING_MACHINE_INSTALLDIR" />
+
+    <!--
+      Scope="perUserOrMachine" sets ALLUSERS=2 and MSIINSTALLPERUSER=1 by default:
+        * Default (per-user, zero UAC prompt):
+            ProgramFiles6432Folder -> %LocalAppData%\Programs\Rhenium
+            PATH entry             -> HKCU\Environment\PATH
+        * Optional per-machine (elevated CLI: msiexec /i rhenium.msi ALLUSERS=1):
+            ProgramFiles6432Folder -> C:\Program Files\Rhenium
+            PATH entry             -> HKLM\...\Environment\PATH
+    -->
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="Rhenium">
+        <Directory Id="BinFolder" Name="bin" />
+        <Directory Id="StdFolder" Name="std" />
+        <?if $(var.IncludeLibs) = "1"?>
+        <Directory Id="LibFolder" Name="lib" />
+        <?endif?>
+        <?if $(var.IncludeRuntime) = "1"?>
+        <Directory Id="RuntimeFolder" Name="runtime" />
+        <?endif?>
+        <?if $(var.IncludeExamples) = "1"?>
+        <Directory Id="ExamplesFolder" Name="examples" />
+        <?endif?>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ToolchainFeature"
+             Title="Rhenium Toolchain"
+             Description="Rhenium compiler (rheniumc), formatter, LSP, proof-certificate verifier, documentation generator, C importer, and standard library."
+             Level="1">
+      <ComponentGroupRef Id="BinComponents" />
+      <ComponentGroupRef Id="DocComponents" />
+      <ComponentGroupRef Id="StdComponents" />
+      <?if $(var.IncludeLibs) = "1"?>
+      <ComponentGroupRef Id="LibComponents" />
+      <?endif?>
+      <?if $(var.IncludeRuntime) = "1"?>
+      <ComponentGroupRef Id="RuntimeComponents" />
+      <?endif?>
+      <?if $(var.IncludeExamples) = "1"?>
+      <ComponentGroupRef Id="ExamplesComponents" />
+      <?endif?>
+      <ComponentGroupRef Id="PathComponents" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.PkgDir)\LICENSE.rtf" />
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="BinComponents" Directory="BinFolder">
+      <Component Id="CmpRheniumc">
+        <File Id="FileRheniumc" Source="$(var.StageDir)\bin\rheniumc.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpRheniumFmt">
+        <File Id="FileRheniumFmt" Source="$(var.StageDir)\bin\rhenium-fmt.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpRheniumLsp">
+        <File Id="FileRheniumLsp" Source="$(var.StageDir)\bin\rhenium-lsp.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpRheniumVerifyCert">
+        <File Id="FileRheniumVerifyCert" Source="$(var.StageDir)\bin\rhenium-verify-cert.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpRheniumDoc">
+        <File Id="FileRheniumDoc" Source="$(var.StageDir)\bin\rhenium-doc.exe" KeyPath="yes" />
+      </Component>
+      <?if $(var.IncludeCImport) = "1"?>
+      <Component Id="CmpRheniumCImport">
+        <File Id="FileRheniumCImport" Source="$(var.StageDir)\bin\rhenium-c-import.exe" KeyPath="yes" />
+      </Component>
+      <?endif?>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DocComponents" Directory="INSTALLFOLDER">
+      <Component Id="CmpLicenseApache">
+        <File Id="FileLicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpLicenseMit">
+        <File Id="FileLicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpThirdPartyNotices">
+        <File Id="FileThirdPartyNotices" Source="$(var.StageDir)\THIRD_PARTY_NOTICES.md" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpGovernance">
+        <File Id="FileGovernance" Source="$(var.StageDir)\GOVERNANCE.md" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpReadme">
+        <File Id="FileReadme" Source="$(var.StageDir)\README.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StdComponents" Directory="StdFolder">
+      <Files Include="$(var.StageDir)\std\**" />
+    </ComponentGroup>
+
+    <?if $(var.IncludeLibs) = "1"?>
+    <ComponentGroup Id="LibComponents" Directory="LibFolder">
+      <Files Include="$(var.StageDir)\lib\**" />
+    </ComponentGroup>
+    <?endif?>
+
+    <?if $(var.IncludeRuntime) = "1"?>
+    <ComponentGroup Id="RuntimeComponents" Directory="RuntimeFolder">
+      <Files Include="$(var.StageDir)\runtime\**" />
+    </ComponentGroup>
+    <?endif?>
+
+    <?if $(var.IncludeExamples) = "1"?>
+    <ComponentGroup Id="ExamplesComponents" Directory="ExamplesFolder">
+      <Files Include="$(var.StageDir)\examples\**" />
+    </ComponentGroup>
+    <?endif?>
+
+    <ComponentGroup Id="PathComponents" Directory="BinFolder">
+      <!-- Windows Installer normalizes ALLUSERS to "" (per-user) or "1" (per-machine)
+           after evaluating Scope="perUserOrMachine", even when ALLUSERS=1 is passed
+           without clearing MSIINSTALLPERUSER. -->
+      <Component Id="EnvPathUser"
+                 Guid="B82E4C10-5D75-4B9E-A012-7F3E21C89001"
+                 Condition="NOT (ALLUSERS = 1)">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Rhenium\Toolchain"
+                       Name="PathRegistered"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Rhenium\Toolchain"
+                       Name="InstallDir"
+                       Type="string"
+                       Value="[INSTALLFOLDER]" />
+        <Environment Id="RheniumUserPath"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]bin"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="no" />
+      </Component>
+
+      <Component Id="EnvPathMachine"
+                 Guid="B82E4C10-5D75-4B9E-A012-7F3E21C89002"
+                 Condition="ALLUSERS = 1">
+        <RegistryValue Root="HKLM"
+                       Key="Software\Rhenium\Toolchain"
+                       Name="PathRegistered"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Rhenium\Toolchain"
+                       Name="InstallDir"
+                       Type="string"
+                       Value="[INSTALLFOLDER]" />
+        <Environment Id="RheniumMachinePath"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]bin"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

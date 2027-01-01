@@ -3,6 +3,26 @@
 #include "Compiler.h"
 #include "Source.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#else
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
@@ -77,7 +97,12 @@ namespace Rhenium
 				return path.size() >= suffix.size()
 				    && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
 			};
+#if defined(_WIN32)
+			return ends_with(".o") || ends_with(".obj") || ends_with(".a") || ends_with(".lib")
+			    || ends_with(".dll");
+#else
 			return ends_with(".o") || ends_with(".a") || ends_with(".so") || ends_with(".dylib");
+#endif
 		}
 
 		std::optional<std::string> ReadInput(const std::string& path, std::istream& standard_input)
@@ -130,13 +155,241 @@ namespace Rhenium
 			    || arg == "--module-path";
 		}
 
+		bool HasPathSeparator(std::string_view path)
+		{
+#if defined(_WIN32)
+			return path.find_first_of("/\\") != std::string_view::npos;
+#else
+			return path.find('/') != std::string_view::npos;
+#endif
+		}
+
+		void PushUniquePath(
+			std::vector<std::filesystem::path>& dirs,
+			const std::filesystem::path&        dir
+		)
+		{
+			if (dir.empty())
+				return;
+			const std::filesystem::path normalized = dir.lexically_normal();
+			for (const std::filesystem::path& existing: dirs)
+			{
+				if (existing == normalized)
+					return;
+			}
+			dirs.push_back(normalized);
+		}
+
+		void AddExecutableDirsFromPath(
+			std::vector<std::filesystem::path>& dirs,
+			const std::filesystem::path&        raw_exe_path
+		)
+		{
+			if (raw_exe_path.empty())
+				return;
+			std::error_code       ec;
+			std::filesystem::path abs_exe = raw_exe_path;
+			if (abs_exe.is_relative())
+			{
+				const std::filesystem::path resolved = std::filesystem::absolute(abs_exe, ec);
+				if (!ec && !resolved.empty())
+					abs_exe = resolved;
+			}
+			PushUniquePath(dirs, abs_exe.parent_path());
+
+			ec.clear();
+			const std::filesystem::path canon_exe = std::filesystem::weakly_canonical(abs_exe, ec);
+			if (!ec && !canon_exe.empty())
+				PushUniquePath(dirs, canon_exe.parent_path());
+		}
+
+		std::optional<std::filesystem::path> FindExecutableOnPath(std::string_view cmd)
+		{
+			if (cmd.empty())
+				return std::nullopt;
+			const char* path_env = std::getenv("PATH");
+			if (path_env == nullptr || path_env[0] == '\0')
+				return std::nullopt;
+
+#if defined(_WIN32)
+			constexpr char kPathListSep = ';';
+			bool           has_exe_ext  = false;
+			if (cmd.size() >= 4)
+			{
+				std::string tail(cmd.substr(cmd.size() - 4));
+				for (char& ch: tail)
+					ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+				has_exe_ext = (tail == ".exe");
+			}
+#else
+			constexpr char kPathListSep = ':';
+#endif
+			const std::string_view path_view(path_env);
+			std::size_t            pos = 0;
+			while (pos <= path_view.size())
+			{
+				const std::size_t      sep = path_view.find(kPathListSep, pos);
+				const std::string_view seg = sep == std::string_view::npos
+				                               ? path_view.substr(pos)
+				                               : path_view.substr(pos, sep - pos);
+				if (!seg.empty())
+				{
+					const std::filesystem::path dir(seg);
+					std::error_code             ec;
+					const std::filesystem::path direct = dir / std::filesystem::path(cmd);
+#if defined(_WIN32)
+					if (std::filesystem::is_regular_file(direct, ec) && !ec)
+						return direct;
+					if (!has_exe_ext)
+					{
+						ec.clear();
+						const std::filesystem::path with_exe =
+							dir / std::filesystem::path(std::string(cmd) + ".exe");
+						if (std::filesystem::is_regular_file(with_exe, ec) && !ec)
+							return with_exe;
+					}
+#else
+					if (std::filesystem::is_regular_file(direct, ec) && !ec
+					    && ::access(direct.c_str(), X_OK) == 0)
+					{
+						return direct;
+					}
+#endif
+				}
+				if (sep == std::string_view::npos)
+					break;
+				pos = sep + 1;
+			}
+			return std::nullopt;
+		}
+
+		std::vector<std::filesystem::path> ResolveExecutableDirs(std::string_view executable_path)
+		{
+			std::vector<std::filesystem::path> dirs;
+			if (!executable_path.empty() && HasPathSeparator(executable_path))
+			{
+				AddExecutableDirsFromPath(dirs, std::filesystem::path(executable_path));
+				return dirs;
+			}
+
+#if defined(_WIN32)
+			{
+				std::vector<char> buf(1024);
+				for (;;)
+				{
+					SetLastError(ERROR_SUCCESS);
+					const DWORD len =
+						GetModuleFileNameA(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+					if (len == 0)
+						break;
+					if (len < buf.size() - 1 && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+					{
+						AddExecutableDirsFromPath(
+							dirs, std::filesystem::path(std::string(buf.data(), len))
+						);
+						break;
+					}
+					if (buf.size() >= 32768u)
+						break;
+					buf.resize(buf.size() * 2u);
+				}
+			}
+#elif defined(__APPLE__)
+			{
+				uint32_t size = 0;
+				if (_NSGetExecutablePath(nullptr, &size) == -1 && size > 0 && size <= 32768u)
+				{
+					std::vector<char> buf(size);
+					if (_NSGetExecutablePath(buf.data(), &size) == 0)
+						AddExecutableDirsFromPath(dirs, std::filesystem::path(buf.data()));
+				}
+			}
+#endif
+
+			if (!executable_path.empty())
+			{
+				if (const auto found = FindExecutableOnPath(executable_path))
+					AddExecutableDirsFromPath(dirs, *found);
+			}
+			return dirs;
+		}
+
+		void AppendDefaultModuleSearchPaths(
+			std::vector<std::string>& search_paths,
+			std::string_view          executable_path
+		)
+		{
+			auto append_unique = [&](const std::string& candidate)
+			{
+				if (candidate.empty())
+					return;
+				if (std::find(search_paths.begin(), search_paths.end(), candidate)
+				    == search_paths.end())
+				{
+					search_paths.push_back(candidate);
+				}
+			};
+			auto append_existing_dir = [&](const std::filesystem::path& candidate)
+			{
+				std::error_code ec;
+				if (!std::filesystem::is_directory(candidate, ec) || ec)
+					return;
+				append_unique(candidate.lexically_normal().string());
+			};
+
+			// 1. Environment override (appended after explicit -I / --module-path flags).
+			if (const char* env_paths = std::getenv("RHENIUM_MODULE_PATH");
+			    env_paths != nullptr && env_paths[0] != '\0')
+			{
+#if defined(_WIN32)
+				constexpr char kEnvSep = ';';
+#else
+				constexpr char kEnvSep = ':';
+#endif
+				const std::string_view view(env_paths);
+				std::size_t            pos = 0;
+				while (pos <= view.size())
+				{
+					const std::size_t      sep = view.find(kEnvSep, pos);
+					const std::string_view seg = sep == std::string_view::npos
+					                               ? view.substr(pos)
+					                               : view.substr(pos, sep - pos);
+					if (!seg.empty())
+						append_unique(std::string(seg));
+					if (sep == std::string_view::npos)
+						break;
+					pos = sep + 1;
+				}
+			}
+
+			// 2. Binary-relative installed stdlib interface directories (POSIX & Windows layouts).
+			for (const std::filesystem::path& exe_dir: ResolveExecutableDirs(executable_path))
+			{
+				append_existing_dir(exe_dir / ".." / "share" / "rhenium" / "std" / "ifaces");
+				append_existing_dir(exe_dir / ".." / "std" / "ifaces");
+			}
+
+			// 3. Compiled-in prefix and standard system prefix fallbacks.
+#if defined(RHENIUM_DEFAULT_PREFIX)
+			append_existing_dir(
+				std::filesystem::path(RHENIUM_DEFAULT_PREFIX) / "share" / "rhenium" / "std"
+				/ "ifaces"
+			);
+#endif
+#if !defined(_WIN32)
+			append_existing_dir(std::filesystem::path("/usr/local/share/rhenium/std/ifaces"));
+			append_existing_dir(std::filesystem::path("/usr/share/rhenium/std/ifaces"));
+#endif
+		}
+
 		int RunCompilerCLIImpl(
 			const std::vector<std::string>& arguments,
 			std::istream&                   standard_input,
 			std::ostream&                   standard_output,
 			std::ostream&                   standard_error,
 			bool                            use_diagnostic_color,
-			const CliOutputPolicy&          output_policy
+			const CliOutputPolicy&          output_policy,
+			std::string_view                executable_path
 		)
 		{
 			CompileOptions           options;
@@ -783,6 +1036,7 @@ namespace Rhenium
 			standard_error << "rheniumc: -o names a linked output; use --emit-obj=PATH\n";
 			return 2;
 		}
+		AppendDefaultModuleSearchPaths(options.module_paths, executable_path);
 		if (rhn_inputs.size() > 1)
 		{
 			if (print_ir || options.ir_path || emit_object || options.object_path || emit_header
@@ -898,6 +1152,8 @@ namespace Rhenium
 			constexpr std::string_view kSharedExt =
 #if defined(__APPLE__)
 				".dylib";
+#elif defined(_WIN32)
+				".dll";
 #else
 				".so";
 #endif
@@ -1055,7 +1311,8 @@ namespace Rhenium
 		std::istream&                   standard_input,
 		std::ostream&                   standard_output,
 		std::ostream&                   standard_error,
-		bool                            use_diagnostic_color
+		bool                            use_diagnostic_color,
+		std::string_view                executable_path
 	)
 	{
 		const CliOutputPolicy policy = ResolveCliOutputPolicy(arguments);
@@ -1067,7 +1324,8 @@ namespace Rhenium
 				standard_output,
 				standard_error,
 				use_diagnostic_color,
-				policy
+				policy,
+				executable_path
 			);
 		}
 		std::ostringstream local_err;
@@ -1077,7 +1335,8 @@ namespace Rhenium
 			standard_output,
 			local_err,
 			false,
-			policy
+			policy,
+			executable_path
 		);
 		std::string err_text = local_err.str();
 		if (rc == 2 && !err_text.empty() && err_text.front() != '{')

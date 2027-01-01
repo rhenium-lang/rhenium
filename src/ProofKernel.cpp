@@ -1,6 +1,21 @@
 #include "ProofKernel.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <chrono>
+#include <random>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -26625,7 +26640,80 @@ namespace Rhenium
 		std::string&            error_out
 	)
 	{
-		const std::vector<std::uint8_t> bytes    = SerializeProofCertificate(certificate);
+		const std::vector<std::uint8_t> bytes = SerializeProofCertificate(certificate);
+#if defined(_WIN32)
+		const DWORD pid = GetCurrentProcessId();
+		std::mt19937_64 rng(
+			static_cast<std::uint64_t>(
+				std::chrono::steady_clock::now().time_since_epoch().count()
+			)
+			^ (static_cast<std::uint64_t>(pid) << 32u)
+		);
+		HANDLE      handle = INVALID_HANDLE_VALUE;
+		std::string tmp_path;
+		for (int attempt = 0; attempt < 256; ++attempt)
+		{
+			tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(rng());
+			handle   = CreateFileA(
+				tmp_path.c_str(),
+				GENERIC_WRITE,
+				0,
+				nullptr,
+				CREATE_NEW,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr
+			);
+			if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
+				break;
+		}
+		if (handle == INVALID_HANDLE_VALUE)
+		{
+			error_out = "cannot open `" + path + "` for writing";
+			return false;
+		}
+		std::size_t written = 0;
+		bool        ok      = true;
+		while (written < bytes.size())
+		{
+			const DWORD chunk =
+				static_cast<DWORD>(std::min<std::size_t>(bytes.size() - written, 0x7fff0000u));
+			DWORD got = 0;
+			if (!WriteFile(handle, bytes.data() + written, chunk, &got, nullptr) || got == 0)
+			{
+				ok = false;
+				break;
+			}
+			written += static_cast<std::size_t>(got);
+		}
+		if (!CloseHandle(handle))
+			ok = false;
+		if (!ok)
+		{
+			DeleteFileA(tmp_path.c_str());
+			error_out = "failed writing proof certificate `" + path + "`";
+			return false;
+		}
+		bool moved = false;
+		for (int retry = 0; retry < 20; ++retry)
+		{
+			if (MoveFileExA(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+			{
+				moved = true;
+				break;
+			}
+			const DWORD err = GetLastError();
+			if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)
+				break;
+			Sleep(50u);
+		}
+		if (!moved)
+		{
+			DeleteFileA(tmp_path.c_str());
+			error_out = "failed finalizing proof certificate `" + path + "`";
+			return false;
+		}
+		return true;
+#else
 		std::string                     tmp_tmpl = path + ".tmp.XXXXXX";
 		std::vector<char>               tmp_buf(tmp_tmpl.begin(), tmp_tmpl.end());
 		tmp_buf.push_back('\0');
@@ -26662,6 +26750,7 @@ namespace Rhenium
 			return false;
 		}
 		return true;
+#endif
 	}
 
 	std::optional<ProofCertificate> ReadProofCertificateFile(

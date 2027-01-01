@@ -3,7 +3,22 @@
 #include "SmtProofChecker.h"
 #include "SmtWire.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <chrono>
+#include <random>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -337,6 +352,75 @@ namespace Rhenium
 		if (target.has_parent_path())
 			fs::create_directories(target.parent_path(), ec);
 
+#if defined(_WIN32)
+		const DWORD pid = GetCurrentProcessId();
+		std::mt19937_64 rng(
+			static_cast<std::uint64_t>(
+				std::chrono::steady_clock::now().time_since_epoch().count()
+			)
+			^ (static_cast<std::uint64_t>(pid) << 32u)
+		);
+		HANDLE      handle = INVALID_HANDLE_VALUE;
+		std::string tmp_path;
+		for (int attempt = 0; attempt < 256; ++attempt)
+		{
+			tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(rng());
+			handle   = CreateFileA(
+				tmp_path.c_str(),
+				GENERIC_WRITE,
+				0,
+				nullptr,
+				CREATE_NEW,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr
+			);
+			if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
+				break;
+		}
+		if (handle == INVALID_HANDLE_VALUE)
+			return false;
+
+		std::size_t written = 0;
+		bool        ok      = true;
+		while (written < full.size())
+		{
+			const DWORD chunk =
+				static_cast<DWORD>(std::min<std::size_t>(full.size() - written, 0x7fff0000u));
+			DWORD got = 0;
+			if (!WriteFile(handle, full.data() + written, chunk, &got, nullptr) || got == 0)
+			{
+				ok = false;
+				break;
+			}
+			written += static_cast<std::size_t>(got);
+		}
+		if (!CloseHandle(handle))
+			ok = false;
+		if (!ok)
+		{
+			DeleteFileA(tmp_path.c_str());
+			return false;
+		}
+		bool moved = false;
+		for (int retry = 0; retry < 20; ++retry)
+		{
+			if (MoveFileExA(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+			{
+				moved = true;
+				break;
+			}
+			const DWORD err = GetLastError();
+			if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)
+				break;
+			Sleep(50u);
+		}
+		if (!moved)
+		{
+			DeleteFileA(tmp_path.c_str());
+			return false;
+		}
+		return true;
+#else
 		std::string       tmp_tmpl = path + ".tmp.XXXXXX";
 		std::vector<char> tmp_buf(tmp_tmpl.begin(), tmp_tmpl.end());
 		tmp_buf.push_back('\0');
@@ -369,6 +453,7 @@ namespace Rhenium
 			return false;
 		}
 		return true;
+#endif
 	}
 
 	std::optional<SmtResult> ProofCache::Lookup(

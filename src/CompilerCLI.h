@@ -2,6 +2,7 @@
 
 #include <iosfwd>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Rhenium
@@ -30,6 +31,7 @@ namespace Rhenium
 		std::istream&                   standard_input,
 		std::ostream&                   standard_output,
 		std::ostream&                   standard_error,
-		bool                            use_diagnostic_color = false
+		bool                            use_diagnostic_color = false,
+		std::string_view                executable_path      = {}
 	);
 }  // namespace Rhenium

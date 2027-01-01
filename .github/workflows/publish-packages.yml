@@ -1,0 +1,203 @@
+name: Publish APT & DNF Package Repositories
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published GitHub Release tag (e.g. v0.1.0)"
+        required: true
+      dry_run:
+        description: "Build and verify repository metadata without pushing to rhenium-lang/packages"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-linux-packages
+  cancel-in-progress: false
+
+jobs:
+  publish-packages:
+    name: Publish GPG-Signed APT & DNF Repositories
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.release.draft != true && github.event.release.prerelease != true)
+    steps:
+      - name: Check signing and deploy secret configuration
+        id: gate
+        env:
+          DEPLOY_TOKEN: ${{ secrets.PACKAGES_DEPLOY_TOKEN }}
+          GPG_KEY: ${{ secrets.RHENIUM_GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.RHENIUM_GPG_KEY_ID }}
+          GPG_PASS: ${{ secrets.RHENIUM_GPG_PASSPHRASE }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          any_set=0
+          for v in "$DEPLOY_TOKEN" "$GPG_KEY" "$GPG_KEY_ID" "$GPG_PASS"; do
+            if [ -n "$v" ]; then any_set=1; break; fi
+          done
+          if [ "$any_set" = "0" ]; then
+            echo "::notice::PACKAGES_DEPLOY_TOKEN and RHENIUM_GPG_* secrets are not configured; skipping APT/DNF repository publication."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          missing=""
+          [ -n "$GPG_KEY" ]    || missing="$missing RHENIUM_GPG_PRIVATE_KEY"
+          [ -n "$GPG_KEY_ID" ] || missing="$missing RHENIUM_GPG_KEY_ID"
+          if [ "$DRY_RUN" != "true" ]; then
+            [ -n "$DEPLOY_TOKEN" ] || missing="$missing PACKAGES_DEPLOY_TOKEN"
+          fi
+          if [ -n "$missing" ]; then
+            echo "ERROR: package repository publishing is partially configured; missing secret(s):$missing" >&2
+            exit 1
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Validate published release tag and download verified .deb/.rpm packages
+        id: fetch
+        if: steps.gate.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$EVENT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: release tag must match vX.Y.Z[-prerelease] (got '$EVENT_TAG')" >&2
+            exit 1
+          fi
+          VERSION="${EVENT_TAG#v}"
+
+          case "$EVENT_TAG" in
+            v0.0.*)
+              echo "::notice::Release $EVENT_TAG is a v0.0.* test tag; skipping public APT/DNF publish."
+              echo "skip_release=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+          esac
+
+          IS_DRAFT="$(gh release view "$EVENT_TAG" --repo "$REPO" --json isDraft --jq '.isDraft')"
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "::notice::Release $EVENT_TAG is still a Draft; skipping APT/DNF repository publish."
+            echo "skip_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          IS_PRE="$(gh release view "$EVENT_TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')"
+          case "$VERSION" in
+            *-*) IS_PRE="true" ;;
+          esac
+          if [ "$IS_PRE" = "true" ]; then
+            echo "::notice::Release $EVENT_TAG is a prerelease; skipping stable APT/DNF repository publish."
+            echo "skip_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mkdir -p pkg-artifacts
+          gh release download "$EVENT_TAG" \
+            --repo "$REPO" \
+            --pattern "SHA256SUMS.txt" \
+            --pattern "rhenium_${VERSION}-1_*.deb" \
+            --pattern "rhenium-${VERSION}-1.*.rpm" \
+            --dir pkg-artifacts
+
+          (
+            cd pkg-artifacts
+            for f in \
+              "rhenium_${VERSION}-1_amd64.deb" \
+              "rhenium_${VERSION}-1_arm64.deb" \
+              "rhenium-${VERSION}-1.x86_64.rpm" \
+              "rhenium-${VERSION}-1.aarch64.rpm"; do
+              test -s "$f" || { echo "ERROR: missing release package $f" >&2; exit 1; }
+              awk -v target="$f" '
+                { gsub(/\r$/, ""); if (NF >= 2) { name = $2; sub(/^\*/, "", name); if (name == target) print $1 "  " name } }
+              ' SHA256SUMS.txt | sha256sum -c -
+            done
+          )
+
+          echo "skip_release=false" >> "$GITHUB_OUTPUT"
+          echo "tag=$EVENT_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install repo publishing tools (createrepo_c, rpm, gnupg)
+        if: steps.gate.outputs.enabled == 'true' && steps.fetch.outputs.skip_release != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            createrepo-c rpm gnupg python3
+
+      - name: Checkout existing packages repo (preserve prior releases)
+        if: steps.gate.outputs.enabled == 'true' && steps.fetch.outputs.skip_release != 'true' && inputs.dry_run != true
+        uses: actions/checkout@v4
+        with:
+          repository: rhenium-lang/packages
+          ref: gh-pages
+          token: ${{ secrets.PACKAGES_DEPLOY_TOKEN }}
+          persist-credentials: false
+          path: packages-site
+
+      - name: Import signing key, publish signed APT & DNF repos, and check size limits
+        if: steps.gate.outputs.enabled == 'true' && steps.fetch.outputs.skip_release != 'true'
+        env:
+          RHENIUM_GPG_PRIVATE_KEY: ${{ secrets.RHENIUM_GPG_PRIVATE_KEY }}
+          RHENIUM_GPG_KEY_ID: ${{ secrets.RHENIUM_GPG_KEY_ID }}
+          RHENIUM_GPG_PASSPHRASE: ${{ secrets.RHENIUM_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p packages-site
+          GNUPGHOME="$(mktemp -d)"
+          chmod 0700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          export GNUPGHOME
+
+          printf '%s\n' "$RHENIUM_GPG_PRIVATE_KEY" | gpg --batch --import
+          unset RHENIUM_GPG_PRIVATE_KEY
+
+          sh packaging/repos/publish_apt_rpm_repos.sh \
+            --out-dir packages-site \
+            --base-url "https://packages.rhenium-lang.org" \
+            --gpg-key "$RHENIUM_GPG_KEY_ID" \
+            --gpg-home "$GNUPGHOME" \
+            --deb-dir pkg-artifacts \
+            --rpm-dir pkg-artifacts
+
+          printf 'packages.rhenium-lang.org\n' > packages-site/CNAME
+
+          oversized="$(find packages-site -not -path 'packages-site/.git/*' -type f -size +95M)"
+          if [ -n "$oversized" ]; then
+            echo "ERROR: file exceeds 95 MiB GitHub Pages limit: $oversized" >&2
+            exit 1
+          fi
+
+      - name: Commit and push updated APT & DNF repositories
+        if: steps.gate.outputs.enabled == 'true' && steps.fetch.outputs.skip_release != 'true' && inputs.dry_run != true
+        working-directory: packages-site
+        env:
+          RELEASE_TAG: ${{ steps.fetch.outputs.tag }}
+          PACKAGES_DEPLOY_TOKEN: ${{ secrets.PACKAGES_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "rhenium-release-bot[bot]"
+          git config user.email "release-bot@rhenium-lang.org"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No repository changes to publish."
+            exit 0
+          fi
+          git commit -m "Publish Rhenium ${RELEASE_TAG} APT and DNF packages"
+          AUTH_B64="$(printf 'x-access-token:%s' "$PACKAGES_DEPLOY_TOKEN" | base64 | tr -d '\n\r')"
+          echo "::add-mask::$AUTH_B64"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            push origin HEAD:refs/heads/gh-pages

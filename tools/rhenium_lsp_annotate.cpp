@@ -15,12 +15,33 @@
 
 #include "Json.h"
 
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <random>
+#include <thread>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -351,6 +372,591 @@ namespace
 		out_doc = trimmed;
 	}
 
+#if defined(_WIN32)
+	bool EndsWithCaseInsensitive(std::string_view s, std::string_view suf)
+	{
+		if (s.size() < suf.size())
+			return false;
+		const std::size_t off = s.size() - suf.size();
+		for (std::size_t i = 0; i < suf.size(); ++i)
+			if (std::tolower(static_cast<unsigned char>(s[off + i]))
+			    != std::tolower(static_cast<unsigned char>(suf[i])))
+				return false;
+		return true;
+	}
+
+	bool Win32FileExists(const std::string& p)
+	{
+		const DWORD attr = GetFileAttributesA(p.c_str());
+		return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+	}
+
+	std::string ResolveWindowsExe(std::string_view exe)
+	{
+		if (exe.empty() || EndsWithCaseInsensitive(exe, ".bat")
+		    || EndsWithCaseInsensitive(exe, ".cmd"))
+			return {};
+		if (exe.find_first_of("\\/") != std::string_view::npos)
+		{
+			auto try_full = [&](const std::string& p) -> std::string
+			{
+				char        full_buf[32768];
+				const DWORD n = GetFullPathNameA(
+					p.c_str(), static_cast<DWORD>(sizeof(full_buf)), full_buf, nullptr
+				);
+				if (n == 0 || n >= sizeof(full_buf))
+					return {};
+				std::string full(full_buf, n);
+				if (EndsWithCaseInsensitive(full, ".bat") || EndsWithCaseInsensitive(full, ".cmd"))
+					return {};
+				return Win32FileExists(full) ? full : std::string{};
+			};
+			const std::string raw(exe);
+			if (std::string r = try_full(raw); !r.empty())
+				return r;
+			if (!EndsWithCaseInsensitive(raw, ".exe"))
+				if (std::string r = try_full(raw + ".exe"); !r.empty())
+					return r;
+			return {};
+		}
+		const char* path_env = std::getenv("PATH");
+		if (!path_env || !*path_env)
+			return {};
+		std::string_view rem(path_env);
+		while (!rem.empty())
+		{
+			const std::size_t sep = rem.find(';');
+			std::string_view  d   = sep == std::string_view::npos ? rem : rem.substr(0, sep);
+			while (d.size() >= 2 && d.front() == '"' && d.back() == '"')
+			{
+				d.remove_prefix(1);
+				d.remove_suffix(1);
+			}
+			const bool is_abs =
+				(d.size() >= 3 && std::isalpha(static_cast<unsigned char>(d[0])) && d[1] == ':'
+				 && (d[2] == '\\' || d[2] == '/'))
+				|| (d.size() >= 2 && (d[0] == '\\' || d[0] == '/')
+				    && (d[1] == '\\' || d[1] == '/'));
+			if (is_abs)
+			{
+				std::string base(d);
+				if (base.back() != '\\' && base.back() != '/')
+					base.push_back('\\');
+				base.append(exe.data(), exe.size());
+				if (EndsWithCaseInsensitive(exe, ".exe"))
+				{
+					if (Win32FileExists(base))
+						return base;
+				}
+				else
+				{
+					if (Win32FileExists(base + ".exe"))
+						return base + ".exe";
+					if (Win32FileExists(base))
+						return base;
+				}
+			}
+			if (sep == std::string_view::npos)
+				break;
+			rem.remove_prefix(sep + 1);
+		}
+		return {};
+	}
+
+	std::string QuoteWindowsArg(std::string_view arg)
+	{
+		if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string_view::npos)
+			return std::string(arg);
+		std::string out;
+		out.push_back('"');
+		for (std::size_t i = 0; i < arg.size();)
+		{
+			std::size_t bs = 0;
+			while (i < arg.size() && arg[i] == '\\')
+			{
+				++bs;
+				++i;
+			}
+			if (i == arg.size())
+			{
+				out.append(bs * 2u, '\\');
+				break;
+			}
+			if (arg[i] == '"')
+			{
+				out.append(bs * 2u + 1u, '\\');
+				out.push_back('"');
+				++i;
+			}
+			else
+			{
+				out.append(bs, '\\');
+				out.push_back(arg[i]);
+				++i;
+			}
+		}
+		out.push_back('"');
+		return out;
+	}
+
+	class LspClient
+	{
+	public:
+		explicit LspClient(int timeout_sec) : m_timeout_sec(timeout_sec) {}
+
+		~LspClient() { ShutdownAndClose(true); }
+
+		bool Start(const std::string& lsp_bin, std::string& err)
+		{
+			const std::string resolved_exe = ResolveWindowsExe(lsp_bin);
+			if (resolved_exe.empty())
+			{
+				err = "cannot execute `" + lsp_bin + "`: executable not found";
+				return false;
+			}
+
+			SECURITY_ATTRIBUTES sa{};
+			sa.nLength        = sizeof(sa);
+			sa.bInheritHandle = TRUE;
+
+			HANDLE in_r = nullptr, in_w = nullptr;
+			HANDLE out_r = nullptr, out_w = nullptr;
+			HANDLE err_r = nullptr, err_w = nullptr;
+			auto close_all = [&]()
+			{
+				for (HANDLE h: {in_r, in_w, out_r, out_w, err_r, err_w})
+					if (h) CloseHandle(h);
+			};
+
+			if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0)
+			    || !CreatePipe(&err_r, &err_w, &sa, 0))
+			{
+				err = "CreatePipe() failed: Win32 error " + std::to_string(GetLastError());
+				close_all();
+				return false;
+			}
+			SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+			SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+			SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+			std::string       cmdline = QuoteWindowsArg(resolved_exe);
+			std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+			cmd_buf.push_back('\0');
+
+			HANDLE inherit_list[3]{in_r, out_w, err_w};
+			STARTUPINFOEXA siex{};
+			siex.StartupInfo.cb         = sizeof(siex);
+			siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+			siex.StartupInfo.hStdInput  = in_r;
+			siex.StartupInfo.hStdOutput = out_w;
+			siex.StartupInfo.hStdError  = err_w;
+
+			std::vector<char> attr_buf;
+			bool              has_attr_list = false;
+			SIZE_T            attr_size     = 0;
+			InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+			if (attr_size > 0)
+			{
+				attr_buf.resize(attr_size);
+				auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+				if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size))
+				{
+					if (UpdateProcThreadAttribute(
+					        attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit_list,
+					        sizeof(inherit_list), nullptr, nullptr
+					    ))
+					{
+						siex.lpAttributeList = attr_list;
+						has_attr_list        = true;
+					}
+					else
+					{
+						DeleteProcThreadAttributeList(attr_list);
+					}
+				}
+			}
+
+			PROCESS_INFORMATION pi{};
+			const DWORD         create_flags =
+				CREATE_SUSPENDED | CREATE_NO_WINDOW
+				| (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+			const BOOL ok = CreateProcessA(
+				resolved_exe.c_str(), cmd_buf.data(), nullptr, nullptr, TRUE, create_flags, nullptr,
+				nullptr, &siex.StartupInfo, &pi
+			);
+			const DWORD spawn_err = ok ? 0u : GetLastError();
+			if (has_attr_list)
+				DeleteProcThreadAttributeList(siex.lpAttributeList);
+			CloseHandle(in_r);
+			CloseHandle(out_w);
+			CloseHandle(err_w);
+			if (!ok)
+			{
+				CloseHandle(in_w);
+				CloseHandle(out_r);
+				CloseHandle(err_r);
+				err = "CreateProcessA() failed: Win32 error " + std::to_string(spawn_err);
+				return false;
+			}
+
+			m_job = CreateJobObjectA(nullptr, nullptr);
+			if (m_job != nullptr)
+			{
+				JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+				jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+				if (!SetInformationJobObject(
+				        m_job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)
+				    )
+				    || !AssignProcessToJobObject(m_job, pi.hProcess))
+				{
+					CloseHandle(m_job);
+					m_job = nullptr;
+				}
+			}
+			ResumeThread(pi.hThread);
+			CloseHandle(pi.hThread);
+
+			m_proc  = pi.hProcess;
+			m_to    = in_w;
+			m_alive = true;
+
+			// Dedicated reader threads continuously drain stdout and stderr so large
+			// `Send()` frames can never deadlock against server diagnostics.
+			m_out_thread = std::thread(
+				[this, out_r]()
+				{
+					char  buf[8192];
+					DWORD got = 0;
+					while (ReadFile(out_r, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr)
+					       && got > 0)
+					{
+						std::lock_guard<std::mutex> lk(m_io_mu);
+						m_buf.append(buf, static_cast<std::size_t>(got));
+						m_io_cv.notify_all();
+					}
+					CloseHandle(out_r);
+					std::lock_guard<std::mutex> lk(m_io_mu);
+					m_out_eof = true;
+					m_io_cv.notify_all();
+				}
+			);
+			m_err_thread = std::thread(
+				[this, err_r]()
+				{
+					char  buf[1024];
+					DWORD got = 0;
+					while (ReadFile(err_r, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr)
+					       && got > 0)
+					{
+						std::lock_guard<std::mutex> lk(m_io_mu);
+						if (m_stderr_buf.size() < kMaxStderrBytes)
+						{
+							const std::size_t take = std::min<std::size_t>(
+								static_cast<std::size_t>(got), kMaxStderrBytes - m_stderr_buf.size()
+							);
+							m_stderr_buf.append(buf, take);
+						}
+					}
+					CloseHandle(err_r);
+				}
+			);
+			return true;
+		}
+
+		bool Send(const Rhenium::JsonValue& msg, std::string& err)
+		{
+			const std::string body = msg.Dump();
+			const std::string frame =
+				"Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+			HANDLE self_thread = nullptr;
+			(void)DuplicateHandle(
+				GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_thread,
+				THREAD_ALL_ACCESS, FALSE, 0
+			);
+			std::mutex              wd_mu;
+			std::condition_variable wd_cv;
+			bool                    wd_done      = false;
+			bool                    wd_timed_out = false;
+			const auto              deadline =
+				Clock::now() + std::chrono::seconds(std::max(1, m_timeout_sec));
+			std::thread watchdog(
+				[&]()
+				{
+					std::unique_lock<std::mutex> lk(wd_mu);
+					if (!wd_cv.wait_until(lk, deadline, [&]() { return wd_done; }))
+					{
+						wd_timed_out = true;
+						if (self_thread != nullptr)
+							(void)CancelSynchronousIo(self_thread);
+					}
+				}
+			);
+
+			bool        ok  = true;
+			DWORD       werr = 0;
+			std::size_t off = 0;
+			while (off < frame.size())
+			{
+				const DWORD chunk = static_cast<DWORD>(
+					std::min<std::size_t>(frame.size() - off, 65536u)
+				);
+				DWORD wrote = 0;
+				if (!WriteFile(m_to, frame.data() + off, chunk, &wrote, nullptr) || wrote == 0)
+				{
+					werr = GetLastError();
+					ok   = false;
+					break;
+				}
+				off += static_cast<std::size_t>(wrote);
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(wd_mu);
+				wd_done = true;
+			}
+			wd_cv.notify_all();
+			watchdog.join();
+			if (self_thread != nullptr)
+				CloseHandle(self_thread);
+
+			if (!ok)
+			{
+				m_transport_failed = true;
+				err                = FormatFailure(
+					wd_timed_out
+						? "timed out writing to rhenium-lsp"
+						: ("WriteFile() to rhenium-lsp failed: Win32 error "
+						   + std::to_string(werr))
+				);
+				return false;
+			}
+			return true;
+		}
+
+		std::optional<Rhenium::JsonValue> RecvResponse(std::int64_t want_id, std::string& err)
+		{
+			const auto deadline = Clock::now() + std::chrono::seconds(m_timeout_sec);
+			for (;;)
+			{
+				auto msg = ReadOneMessage(deadline, err);
+				if (!msg)
+				{
+					m_transport_failed = true;
+					err                = FormatFailure(err);
+					return std::nullopt;
+				}
+				if (msg->IsObject() && msg->Contains("id") && (*msg)["id"].IsInteger()
+				    && (*msg)["id"].AsInt64() == want_id)
+				{
+					return msg;
+				}
+			}
+		}
+
+		bool ShutdownAndClose(bool graceful)
+		{
+			if (!m_alive)
+				return true;
+			bool        clean_exit = true;
+			std::string ignore;
+			if (graceful && !m_transport_failed && m_to != nullptr)
+			{
+				const int saved_timeout = m_timeout_sec;
+				m_timeout_sec           = std::min(m_timeout_sec, 3);
+				Rhenium::JsonValue req  = {
+					{"id", static_cast<std::int64_t>(999999)},
+					{"jsonrpc", "2.0"},
+					{"method", "shutdown"},
+					{"params", nullptr},
+				};
+				if (Send(req, ignore))
+					(void)RecvResponse(999999, ignore);
+				Rhenium::JsonValue exit_msg = {
+					{"jsonrpc", "2.0"},
+					{"method", "exit"},
+					{"params", nullptr},
+				};
+				(void)Send(exit_msg, ignore);
+				m_timeout_sec = saved_timeout;
+			}
+			if (m_to != nullptr) { CloseHandle(m_to); m_to = nullptr; }
+			if (m_proc != nullptr)
+			{
+				DWORD wait_rc = WAIT_TIMEOUT;
+				if (graceful && !m_transport_failed)
+					wait_rc = WaitForSingleObject(m_proc, 2000u);
+				if (wait_rc != WAIT_OBJECT_0)
+				{
+					if (m_job != nullptr)
+						TerminateJobObject(m_job, 1u);
+					TerminateProcess(m_proc, 1u);
+					WaitForSingleObject(m_proc, 2000u);
+					clean_exit = false;
+				}
+				DWORD code = 1u;
+				if (GetExitCodeProcess(m_proc, &code))
+				{
+					m_exit_status_known = true;
+					m_exit_status       = static_cast<int>(code);
+					if (code != 0u)
+						clean_exit = false;
+				}
+				CloseHandle(m_proc);
+				m_proc = nullptr;
+			}
+			if (m_job != nullptr) { CloseHandle(m_job); m_job = nullptr; }
+			if (m_out_thread.joinable())
+				m_out_thread.join();
+			if (m_err_thread.joinable())
+				m_err_thread.join();
+			m_alive = false;
+			return clean_exit;
+		}
+
+		std::string LastDiagnostics() const { return FormatChildState(); }
+
+	private:
+		std::string FormatChildState() const
+		{
+			std::ostringstream os;
+			if (m_exit_status_known && m_exit_status != 0)
+				os << " (child exited with code " << m_exit_status << ")";
+			std::string stderr_copy;
+			{
+				std::lock_guard<std::mutex> lk(m_io_mu);
+				stderr_copy = m_stderr_buf;
+			}
+			const std::string stderr_trimmed = Trim(stderr_copy);
+			if (!stderr_trimmed.empty())
+				os << " [stderr: " << stderr_trimmed << "]";
+			return os.str();
+		}
+
+		std::string FormatFailure(const std::string& base) { return base + FormatChildState(); }
+
+		bool FillBufferLocked(
+			std::unique_lock<std::mutex>& lk,
+			std::size_t                   min_bytes,
+			Clock::time_point             deadline,
+			std::string&                  err
+		)
+		{
+			while (m_buf.size() < min_bytes)
+			{
+				if (m_out_eof)
+				{
+					err = "unexpected EOF from rhenium-lsp";
+					return false;
+				}
+				if (!m_io_cv.wait_until(
+				        lk, deadline, [&]() { return m_buf.size() >= min_bytes || m_out_eof; }
+				    ))
+				{
+					err = "timed out waiting for response from rhenium-lsp";
+					return false;
+				}
+			}
+			return true;
+		}
+
+		std::optional<Rhenium::JsonValue> ReadOneMessage(Clock::time_point deadline, std::string& err)
+		{
+			std::unique_lock<std::mutex> lk(m_io_mu);
+			std::size_t                  header_end = std::string::npos;
+			while ((header_end = m_buf.find("\r\n\r\n")) == std::string::npos)
+			{
+				if (m_buf.size() > kMaxLspHeaderBytes)
+				{
+					err = "LSP header exceeded 64 KiB limit";
+					return std::nullopt;
+				}
+				const std::size_t want = m_buf.size() + 1u;
+				if (!FillBufferLocked(lk, want, deadline, err))
+					return std::nullopt;
+			}
+			if (header_end > kMaxLspHeaderBytes)
+			{
+				err = "LSP header exceeded 64 KiB limit";
+				return std::nullopt;
+			}
+
+			const std::string_view headers(m_buf.data(), header_end);
+			std::size_t            content_length = 0;
+			bool                   found_len      = false;
+			std::size_t            hpos           = 0;
+			while (hpos < headers.size())
+			{
+				const std::size_t      eol = headers.find("\r\n", hpos);
+				const std::string_view line =
+					(eol == std::string_view::npos) ? headers.substr(hpos) : headers.substr(hpos, eol - hpos);
+				const std::size_t colon = line.find(':');
+				if (colon != std::string_view::npos)
+				{
+					std::string key = Trim(line.substr(0, colon));
+					for (char& ch: key)
+						ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+					if (key == "content-length")
+					{
+						if (found_len)
+						{
+							err = "duplicate Content-Length header in LSP message";
+							return std::nullopt;
+						}
+						const std::string val = Trim(line.substr(colon + 1));
+						std::uint64_t     len = 0;
+						if (!ParseStrictUnsigned(val, len) || len > kMaxLspBodyBytes)
+						{
+							err = "invalid or oversized Content-Length header `" + val + "`";
+							return std::nullopt;
+						}
+						content_length = static_cast<std::size_t>(len);
+						found_len      = true;
+					}
+				}
+				if (eol == std::string_view::npos)
+					break;
+				hpos = eol + 2;
+			}
+			if (!found_len)
+			{
+				err = "LSP message missing Content-Length header";
+				return std::nullopt;
+			}
+
+			const std::size_t body_start = header_end + 4;
+			if (!FillBufferLocked(lk, body_start + content_length, deadline, err))
+				return std::nullopt;
+			const std::string body = m_buf.substr(body_start, content_length);
+			m_buf.erase(0, body_start + content_length);
+			lk.unlock();
+
+			Rhenium::JsonParseResult diag;
+			auto                     parsed = Rhenium::JsonValue::TryParse(body, &diag);
+			if (!parsed)
+			{
+				err = "invalid JSON from rhenium-lsp: " + diag.error_message;
+				return std::nullopt;
+			}
+			return parsed;
+		}
+
+		int                             m_timeout_sec       = 30;
+		HANDLE                          m_proc              = nullptr;
+		HANDLE                          m_job               = nullptr;
+		HANDLE                          m_to                = nullptr;
+		std::thread                     m_out_thread;
+		std::thread                     m_err_thread;
+		mutable std::mutex              m_io_mu;
+		std::condition_variable         m_io_cv;
+		bool                            m_out_eof           = false;
+		bool                            m_alive             = false;
+		bool                            m_transport_failed  = false;
+		bool                            m_exit_status_known = false;
+		int                             m_exit_status       = 0;
+		std::string                     m_buf;
+		std::string                     m_stderr_buf;
+	};
+#else
 	bool SetFdFlags(int fd, int flags_to_add, bool is_fd_flag)
 	{
 		const int get_cmd = is_fd_flag ? F_GETFD : F_GETFL;
@@ -848,6 +1454,7 @@ namespace
 		std::string m_buf;
 		std::string m_stderr_buf;
 	};
+#endif
 
 	// Also scan plain ```rhenium / ```rhn fences from Markdown pages listed in `site.manifest`
 	// so non-doctest illustrative snippets (e.g. multi-module imports) also get hover cards.
@@ -951,6 +1558,7 @@ namespace
 		}
 	}
 
+#if !defined(_WIN32)
 	bool WriteAllFd(int fd, std::string_view data, std::string& err)
 	{
 		std::size_t off = 0;
@@ -973,6 +1581,7 @@ namespace
 		}
 		return true;
 	}
+#endif
 
 	bool WriteAtomicFile(const fs::path& final_out, const std::string& payload, std::string& err)
 	{
@@ -984,6 +1593,86 @@ namespace
 			err = "cannot create directory `" + parent.string() + "`: " + ec.message();
 			return false;
 		}
+#if defined(_WIN32)
+		const DWORD     pid = GetCurrentProcessId();
+		std::mt19937_64 rng(
+			static_cast<std::uint64_t>(Clock::now().time_since_epoch().count())
+			^ (static_cast<std::uint64_t>(pid) << 32u)
+		);
+		HANDLE      h = INVALID_HANDLE_VALUE;
+		std::string tmp_str;
+		DWORD       last_err = 0;
+		for (int attempt = 0; attempt < 256; ++attempt)
+		{
+			tmp_str = (parent
+			           / (final_out.filename().string() + ".tmp." + std::to_string(pid) + "."
+			              + std::to_string(rng())))
+			              .string();
+			h = CreateFileA(
+				tmp_str.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+				nullptr
+			);
+			if (h != INVALID_HANDLE_VALUE)
+				break;
+			last_err = GetLastError();
+			if (last_err != ERROR_FILE_EXISTS)
+				break;
+		}
+		if (h == INVALID_HANDLE_VALUE)
+		{
+			err = "CreateFileA() failed: Win32 error " + std::to_string(last_err);
+			return false;
+		}
+		bool        ok  = true;
+		std::size_t off = 0;
+		while (off < payload.size())
+		{
+			const DWORD chunk = static_cast<DWORD>(
+				std::min<std::size_t>(payload.size() - off, 0x7fff0000u)
+			);
+			DWORD wrote = 0;
+			if (!WriteFile(h, payload.data() + off, chunk, &wrote, nullptr) || wrote == 0)
+			{
+				err = "WriteFile() failed: Win32 error " + std::to_string(GetLastError());
+				ok  = false;
+				break;
+			}
+			off += static_cast<std::size_t>(wrote);
+		}
+		if (!CloseHandle(h))
+		{
+			if (ok)
+				err = "CloseHandle() failed: Win32 error " + std::to_string(GetLastError());
+			ok = false;
+		}
+		if (!ok)
+		{
+			DeleteFileA(tmp_str.c_str());
+			return false;
+		}
+		bool  moved  = false;
+		DWORD mv_err = 0;
+		for (int retry = 0; retry < 20; ++retry)
+		{
+			if (MoveFileExA(tmp_str.c_str(), final_out.string().c_str(), MOVEFILE_REPLACE_EXISTING))
+			{
+				moved = true;
+				break;
+			}
+			mv_err = GetLastError();
+			if (mv_err != ERROR_SHARING_VIOLATION && mv_err != ERROR_ACCESS_DENIED)
+				break;
+			Sleep(50u);
+		}
+		if (!moved)
+		{
+			DeleteFileA(tmp_str.c_str());
+			err = "MoveFileExA `" + tmp_str + "` -> `" + final_out.string()
+			    + "` failed: Win32 error " + std::to_string(mv_err);
+			return false;
+		}
+		return true;
+#else
 		std::string       tmpl = (parent / (final_out.filename().string() + ".tmp.XXXXXX")).string();
 		std::vector<char> buf(tmpl.begin(), tmpl.end());
 		buf.push_back('\0');
@@ -1014,6 +1703,7 @@ namespace
 			return false;
 		}
 		return true;
+#endif
 	}
 
 	void PrintUsage()
@@ -1025,7 +1715,11 @@ namespace
 
 int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+	(void)SetDllDirectoryA("");
+#else
 	signal(SIGPIPE, SIG_IGN);
+#endif
 
 	std::string lsp_path;
 	std::string doctests_path;

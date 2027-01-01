@@ -21,7 +21,11 @@ namespace Rhenium
 	struct CompileOptions
 	{
 		std::string                input_name  = "<memory>";
+#if defined(_WIN32)
+		std::string                output_path = "a.exe";
+#else
 		std::string                output_path = "a.out";
+#endif
 		std::optional<std::string> ir_path;
 		std::optional<std::string> object_path;
 		std::optional<std::string> header_path;

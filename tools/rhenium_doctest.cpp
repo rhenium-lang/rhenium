@@ -11,12 +11,30 @@
 
 #include "Json.h"
 
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <cctype>
+#include <random>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -89,6 +107,35 @@ namespace
 
 		bool Create()
 		{
+#if defined(_WIN32)
+			char        buf[MAX_PATH + 1]{};
+			const DWORD len = GetTempPathA(static_cast<DWORD>(sizeof(buf) - 1), buf);
+			std::string base =
+				(len > 0 && len < sizeof(buf)) ? std::string(buf, len) : ".";
+			while (base.size() > 1 && (base.back() == '\\' || base.back() == '/')
+			       && !(base.size() == 3 && base[1] == ':'))
+				base.pop_back();
+			const DWORD     pid = GetCurrentProcessId();
+			std::mt19937_64 rng(
+				static_cast<std::uint64_t>(
+					Clock::now().time_since_epoch().count()
+				)
+				^ (static_cast<std::uint64_t>(pid) << 32u)
+			);
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				const std::string cand =
+					base + "\\rhn_doctest_" + std::to_string(pid) + "_" + std::to_string(rng());
+				if (CreateDirectoryA(cand.c_str(), nullptr))
+				{
+					path = cand;
+					return true;
+				}
+				if (GetLastError() != ERROR_ALREADY_EXISTS)
+					break;
+			}
+			return false;
+#else
 			const char* env_tmp = std::getenv("TMPDIR");
 			std::string base =
 				(env_tmp != nullptr && env_tmp[0] != '\0') ? std::string(env_tmp) : "/tmp";
@@ -102,6 +149,7 @@ namespace
 				return false;
 			path = made;
 			return true;
+#endif
 		}
 
 		~ScopedTempDir()
@@ -114,6 +162,312 @@ namespace
 		}
 	};
 
+#if defined(_WIN32)
+	bool EndsWithCaseInsensitive(std::string_view s, std::string_view suf)
+	{
+		if (s.size() < suf.size())
+			return false;
+		const std::size_t off = s.size() - suf.size();
+		for (std::size_t i = 0; i < suf.size(); ++i)
+			if (std::tolower(static_cast<unsigned char>(s[off + i]))
+			    != std::tolower(static_cast<unsigned char>(suf[i])))
+				return false;
+		return true;
+	}
+
+	bool Win32FileExists(const std::string& p)
+	{
+		const DWORD attr = GetFileAttributesA(p.c_str());
+		return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+	}
+
+	std::string ResolveWindowsExe(std::string_view exe)
+	{
+		if (exe.empty() || EndsWithCaseInsensitive(exe, ".bat")
+		    || EndsWithCaseInsensitive(exe, ".cmd"))
+			return {};
+		if (exe.find_first_of("\\/") != std::string_view::npos)
+		{
+			auto try_full = [&](const std::string& p) -> std::string
+			{
+				char        full_buf[32768];
+				const DWORD n = GetFullPathNameA(
+					p.c_str(), static_cast<DWORD>(sizeof(full_buf)), full_buf, nullptr
+				);
+				if (n == 0 || n >= sizeof(full_buf))
+					return {};
+				std::string full(full_buf, n);
+				if (EndsWithCaseInsensitive(full, ".bat") || EndsWithCaseInsensitive(full, ".cmd"))
+					return {};
+				return Win32FileExists(full) ? full : std::string{};
+			};
+			const std::string raw(exe);
+			if (std::string r = try_full(raw); !r.empty())
+				return r;
+			if (!EndsWithCaseInsensitive(raw, ".exe"))
+				if (std::string r = try_full(raw + ".exe"); !r.empty())
+					return r;
+			return {};
+		}
+		const char* path_env = std::getenv("PATH");
+		if (!path_env || !*path_env)
+			return {};
+		std::string_view rem(path_env);
+		while (!rem.empty())
+		{
+			const std::size_t sep = rem.find(';');
+			std::string_view  d   = sep == std::string_view::npos ? rem : rem.substr(0, sep);
+			while (d.size() >= 2 && d.front() == '"' && d.back() == '"')
+			{
+				d.remove_prefix(1);
+				d.remove_suffix(1);
+			}
+			const bool is_abs =
+				(d.size() >= 3 && std::isalpha(static_cast<unsigned char>(d[0])) && d[1] == ':'
+				 && (d[2] == '\\' || d[2] == '/'))
+				|| (d.size() >= 2 && (d[0] == '\\' || d[0] == '/')
+				    && (d[1] == '\\' || d[1] == '/'));
+			if (is_abs)
+			{
+				std::string base(d);
+				if (base.back() != '\\' && base.back() != '/')
+					base.push_back('\\');
+				base.append(exe.data(), exe.size());
+				if (EndsWithCaseInsensitive(exe, ".exe"))
+				{
+					if (Win32FileExists(base))
+						return base;
+				}
+				else
+				{
+					if (Win32FileExists(base + ".exe"))
+						return base + ".exe";
+					if (Win32FileExists(base))
+						return base;
+				}
+			}
+			if (sep == std::string_view::npos)
+				break;
+			rem.remove_prefix(sep + 1);
+		}
+		return {};
+	}
+
+	std::string QuoteWindowsArg(std::string_view arg)
+	{
+		if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string_view::npos)
+			return std::string(arg);
+		std::string out;
+		out.push_back('"');
+		for (std::size_t i = 0; i < arg.size();)
+		{
+			std::size_t bs = 0;
+			while (i < arg.size() && arg[i] == '\\')
+			{
+				++bs;
+				++i;
+			}
+			if (i == arg.size())
+			{
+				out.append(bs * 2u, '\\');
+				break;
+			}
+			if (arg[i] == '"')
+			{
+				out.append(bs * 2u + 1u, '\\');
+				out.push_back('"');
+				++i;
+			}
+			else
+			{
+				out.append(bs, '\\');
+				out.push_back(arg[i]);
+				++i;
+			}
+		}
+		out.push_back('"');
+		return out;
+	}
+
+	std::mutex g_spawn_mutex;
+
+	ProcessResult RunRheniumcCheck(
+		const std::string& rheniumc,
+		const std::string& file_path,
+		int                timeout_sec
+	)
+	{
+		ProcessResult     res;
+		const std::string resolved_exe = ResolveWindowsExe(rheniumc);
+		if (resolved_exe.empty())
+		{
+			res.error_detail = "cannot execute `" + rheniumc + "`: executable not found";
+			return res;
+		}
+		SECURITY_ATTRIBUTES sa{};
+		sa.nLength        = sizeof(sa);
+		sa.bInheritHandle = TRUE;
+
+		HANDLE              out_r = nullptr, out_w = nullptr;
+		HANDLE              err_r = nullptr, err_w = nullptr;
+		PROCESS_INFORMATION pi{};
+		HANDLE              job = nullptr;
+		{
+			std::lock_guard<std::mutex> lock(g_spawn_mutex);
+			if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0))
+			{
+				res.error_detail = "CreatePipe() failed: Win32 error " + std::to_string(GetLastError());
+				if (out_r) CloseHandle(out_r);
+				if (out_w) CloseHandle(out_w);
+				if (err_r) CloseHandle(err_r);
+				if (err_w) CloseHandle(err_w);
+				return res;
+			}
+			SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+			SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+			HANDLE nul_in = CreateFileA(
+				"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL, nullptr
+			);
+
+			std::string cmdline = QuoteWindowsArg(resolved_exe) + " --check --diagnostics=json "
+			                    + QuoteWindowsArg(file_path);
+			std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+			cmd_buf.push_back('\0');
+
+			HANDLE inherit_list[3]{out_w, err_w, nullptr};
+			DWORD  inherit_count = 2;
+			if (nul_in != INVALID_HANDLE_VALUE)
+				inherit_list[inherit_count++] = nul_in;
+
+			STARTUPINFOEXA siex{};
+			siex.StartupInfo.cb         = sizeof(siex);
+			siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+			siex.StartupInfo.hStdInput  =
+				nul_in != INVALID_HANDLE_VALUE ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
+			siex.StartupInfo.hStdOutput = out_w;
+			siex.StartupInfo.hStdError  = err_w;
+
+			std::vector<char> attr_buf;
+			bool              has_attr_list = false;
+			SIZE_T            attr_size     = 0;
+			InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+			if (attr_size > 0)
+			{
+				attr_buf.resize(attr_size);
+				auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+				if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size))
+				{
+					if (UpdateProcThreadAttribute(
+					        attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit_list,
+					        inherit_count * sizeof(HANDLE), nullptr, nullptr
+					    ))
+					{
+						siex.lpAttributeList = attr_list;
+						has_attr_list        = true;
+					}
+					else
+					{
+						DeleteProcThreadAttributeList(attr_list);
+					}
+				}
+			}
+
+			const DWORD create_flags =
+				CREATE_SUSPENDED | CREATE_NO_WINDOW
+				| (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+			const BOOL ok = CreateProcessA(
+				resolved_exe.c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
+				create_flags, nullptr, nullptr, &siex.StartupInfo, &pi
+			);
+			const DWORD spawn_err = ok ? 0u : GetLastError();
+			if (has_attr_list)
+				DeleteProcThreadAttributeList(siex.lpAttributeList);
+			CloseHandle(out_w);
+			CloseHandle(err_w);
+			if (nul_in != INVALID_HANDLE_VALUE)
+				CloseHandle(nul_in);
+			if (!ok)
+			{
+				CloseHandle(out_r);
+				CloseHandle(err_r);
+				res.error_detail =
+					"cannot execute `" + rheniumc + "`: Win32 error " + std::to_string(spawn_err);
+				return res;
+			}
+			job = CreateJobObjectA(nullptr, nullptr);
+			if (job != nullptr)
+			{
+				JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+				jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+				if (!SetInformationJobObject(
+				        job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)
+				    )
+				    || !AssignProcessToJobObject(job, pi.hProcess))
+				{
+					CloseHandle(job);
+					job = nullptr;
+				}
+			}
+			ResumeThread(pi.hThread);
+			CloseHandle(pi.hThread);
+		}
+
+		res.spawn_ok = true;
+		auto drain_pipe = [](HANDLE h, std::string& dst)
+		{
+			char  buf[4096];
+			DWORD got = 0;
+			while (ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr) && got > 0)
+			{
+				if (dst.size() < kMaxCapturedBytes)
+				{
+					const std::size_t keep = std::min<std::size_t>(
+						static_cast<std::size_t>(got), kMaxCapturedBytes - dst.size()
+					);
+					dst.append(buf, keep);
+				}
+			}
+			CloseHandle(h);
+		};
+		std::thread t_out(drain_pipe, out_r, std::ref(res.stdout_text));
+		std::thread t_err(drain_pipe, err_r, std::ref(res.stderr_text));
+
+		const DWORD wait_ms =
+			timeout_sec > 0 ? static_cast<DWORD>(timeout_sec) * 1000u : 1000u;
+		const DWORD wait_rc = WaitForSingleObject(pi.hProcess, wait_ms);
+		if (wait_rc == WAIT_TIMEOUT)
+		{
+			res.timed_out = true;
+			if (job != nullptr)
+				TerminateJobObject(job, 1u);
+			TerminateProcess(pi.hProcess, 1u);
+			WaitForSingleObject(pi.hProcess, 2000u);
+		}
+		else if (wait_rc == WAIT_OBJECT_0)
+		{
+			DWORD code = 1u;
+			if (GetExitCodeProcess(pi.hProcess, &code))
+			{
+				res.exited    = true;
+				res.exit_code = static_cast<int>(code);
+			}
+		}
+		else
+		{
+			res.io_error = true;
+			res.error_detail =
+				"WaitForSingleObject() failed: Win32 error " + std::to_string(GetLastError());
+		}
+		CloseHandle(pi.hProcess);
+		if (job != nullptr)
+			CloseHandle(job);
+		t_out.join();
+		t_err.join();
+		return res;
+	}
+#else
 	bool SetFdFlags(int fd, int flags_to_add, bool is_fd_flag)
 	{
 		const int get_cmd = is_fd_flag ? F_GETFD : F_GETFL;
@@ -499,6 +853,7 @@ namespace
 		}
 		return res;
 	}
+#endif
 
 	bool HasStructuredCompilerErrorJson(std::string_view output)
 	{
@@ -643,6 +998,9 @@ namespace
 
 int main(int argc, char** argv)
 {
+#if defined(_WIN32)
+	(void)SetDllDirectoryA("");
+#endif
 	std::string        rheniumc_path;
 	std::string        doctests_path;
 	const unsigned int hw          = std::thread::hardware_concurrency();

@@ -6,9 +6,29 @@
 #include "Parser.h"
 #include "Semantics.h"
 
+#if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef NOGDI
+#define NOGDI
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <random>
+#else
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstdio>
@@ -24,7 +44,9 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
 extern char** environ;
+#endif
 
 namespace Rhenium
 {
@@ -82,15 +104,262 @@ namespace Rhenium
 
 		std::string TempDirectory()
 		{
+#if defined(_WIN32)
+			char        buf[MAX_PATH + 1]{};
+			const DWORD len = GetTempPathA(static_cast<DWORD>(sizeof(buf) - 1), buf);
+			std::string dir;
+			if (len > 0 && len < sizeof(buf))
+			{
+				dir.assign(buf, len);
+			}
+			else if (const char* env_tmp = std::getenv("TEMP"); env_tmp && env_tmp[0] != '\0')
+			{
+				dir = env_tmp;
+			}
+			else if (const char* env_tmp2 = std::getenv("TMP"); env_tmp2 && env_tmp2[0] != '\0')
+			{
+				dir = env_tmp2;
+			}
+			else
+			{
+				dir = ".";
+			}
+			while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')
+			       && !(dir.size() == 3 && dir[1] == ':'))
+				dir.pop_back();
+			return dir;
+#else
 			const char* env_tmp = std::getenv("TMPDIR");
 			std::string dir     = (env_tmp && env_tmp[0] != '\0') ? std::string(env_tmp) : "/tmp";
 			while (dir.size() > 1 && dir.back() == '/')
 				dir.pop_back();
 			return dir;
+#endif
 		}
+
+#if defined(_WIN32)
+		bool Win32FileExists(const std::string& path)
+		{
+			const DWORD attr = GetFileAttributesA(path.c_str());
+			return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+		}
+
+		bool EndsWithCaseInsensitive(std::string_view s, std::string_view suffix)
+		{
+			if (s.size() < suffix.size())
+				return false;
+			const std::size_t off = s.size() - suffix.size();
+			for (std::size_t i = 0; i < suffix.size(); ++i)
+			{
+				if (std::tolower(static_cast<unsigned char>(s[off + i]))
+				    != std::tolower(static_cast<unsigned char>(suffix[i])))
+					return false;
+			}
+			return true;
+		}
+
+		std::string QuoteWindowsArg(std::string_view arg)
+		{
+			if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string_view::npos)
+				return std::string(arg);
+			std::string out;
+			out.push_back('"');
+			for (std::size_t i = 0; i < arg.size();)
+			{
+				std::size_t bs = 0;
+				while (i < arg.size() && arg[i] == '\\')
+				{
+					++bs;
+					++i;
+				}
+				if (i == arg.size())
+				{
+					out.append(bs * 2u, '\\');
+					break;
+				}
+				if (arg[i] == '"')
+				{
+					out.append(bs * 2u + 1u, '\\');
+					out.push_back('"');
+					++i;
+				}
+				else
+				{
+					out.append(bs, '\\');
+					out.push_back(arg[i]);
+					++i;
+				}
+			}
+			out.push_back('"');
+			return out;
+		}
+
+		bool IsAbsoluteWindowsDir(std::string_view dir)
+		{
+			if (dir.size() >= 3 && std::isalpha(static_cast<unsigned char>(dir[0])) && dir[1] == ':'
+			    && (dir[2] == '\\' || dir[2] == '/'))
+				return true;
+			if (dir.size() >= 2 && (dir[0] == '\\' || dir[0] == '/')
+			    && (dir[1] == '\\' || dir[1] == '/'))
+				return true;
+			return false;
+		}
+
+		bool IsUnsafeBatchDriver(std::string_view path)
+		{
+			return EndsWithCaseInsensitive(path, ".bat") || EndsWithCaseInsensitive(path, ".cmd");
+		}
+
+		std::string ResolveWindowsExecutable(std::string_view tool, std::string& reason_out)
+		{
+			reason_out.clear();
+			if (tool.empty())
+			{
+				reason_out = "empty executable path";
+				return {};
+			}
+			if (IsUnsafeBatchDriver(tool))
+			{
+				reason_out = "refusing to execute batch script driver (.bat/.cmd)";
+				return {};
+			}
+			if (tool.find_first_of("\\/") != std::string_view::npos)
+			{
+				auto try_full = [&](const std::string& p) -> std::string
+				{
+					char        full_buf[32768];
+					const DWORD n = GetFullPathNameA(
+						p.c_str(), static_cast<DWORD>(sizeof(full_buf)), full_buf, nullptr
+					);
+					if (n == 0 || n >= sizeof(full_buf))
+						return {};
+					std::string full(full_buf, n);
+					if (IsUnsafeBatchDriver(full))
+						return {};
+					return Win32FileExists(full) ? full : std::string{};
+				};
+				const std::string raw(tool);
+				if (std::string resolved = try_full(raw); !resolved.empty())
+					return resolved;
+				if (!EndsWithCaseInsensitive(raw, ".exe"))
+				{
+					if (std::string resolved = try_full(raw + ".exe"); !resolved.empty())
+						return resolved;
+				}
+				reason_out = "executable not found";
+				return {};
+			}
+			const char* path_env = std::getenv("PATH");
+			if (!path_env || !*path_env)
+			{
+				reason_out = "executable not found on PATH";
+				return {};
+			}
+			std::string_view remaining(path_env);
+			while (!remaining.empty())
+			{
+				const std::size_t sep = remaining.find(';');
+				std::string_view  dir =
+					sep == std::string_view::npos ? remaining : remaining.substr(0, sep);
+				while (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"')
+				{
+					dir.remove_prefix(1);
+					dir.remove_suffix(1);
+				}
+				// Security: skip empty and relative PATH entries (e.g. `.`) so CWD is never searched.
+				if (IsAbsoluteWindowsDir(dir))
+				{
+					std::string base(dir);
+					if (base.back() != '\\' && base.back() != '/')
+						base.push_back('\\');
+					base.append(tool.data(), tool.size());
+					if (EndsWithCaseInsensitive(tool, ".exe"))
+					{
+						if (Win32FileExists(base))
+							return base;
+					}
+					else
+					{
+						const std::string with_exe = base + ".exe";
+						if (Win32FileExists(with_exe))
+							return with_exe;
+						if (Win32FileExists(base) && !IsUnsafeBatchDriver(base))
+							return base;
+					}
+				}
+				if (sep == std::string_view::npos)
+					break;
+				remaining.remove_prefix(sep + 1);
+			}
+			reason_out = "executable not found on PATH";
+			return {};
+		}
+
+		std::string CreateUniqueTempDirWin32(const std::string& prefix, DWORD& out_err)
+		{
+			const DWORD     pid = GetCurrentProcessId();
+			std::mt19937_64 rng(
+				static_cast<std::uint64_t>(
+					std::chrono::steady_clock::now().time_since_epoch().count()
+				)
+				^ (static_cast<std::uint64_t>(pid) << 32u)
+			);
+			out_err = 0;
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				std::string candidate =
+					prefix + std::to_string(pid) + "-" + std::to_string(rng());
+				if (CreateDirectoryA(candidate.c_str(), nullptr))
+					return candidate;
+				out_err = GetLastError();
+				if (out_err != ERROR_ALREADY_EXISTS)
+					return {};
+			}
+			return {};
+		}
+#endif
 
 		std::string TemporaryObject(std::vector<Diagnostic>& diagnostics)
 		{
+#if defined(_WIN32)
+			const DWORD     pid = GetCurrentProcessId();
+			std::mt19937_64 rng(
+				static_cast<std::uint64_t>(
+					std::chrono::steady_clock::now().time_since_epoch().count()
+				)
+				^ (static_cast<std::uint64_t>(pid) << 32u)
+			);
+			const std::string base     = TempDirectory();
+			DWORD             last_err = 0;
+			for (int attempt = 0; attempt < 256; ++attempt)
+			{
+				std::string candidate = base + "\\rhenium-" + std::to_string(pid) + "-"
+				                      + std::to_string(rng()) + ".o";
+				HANDLE h = CreateFileA(
+					candidate.c_str(),
+					GENERIC_WRITE,
+					0,
+					nullptr,
+					CREATE_NEW,
+					FILE_ATTRIBUTE_NORMAL,
+					nullptr
+				);
+				if (h != INVALID_HANDLE_VALUE)
+				{
+					CloseHandle(h);
+					return candidate;
+				}
+				last_err = GetLastError();
+				if (last_err != ERROR_FILE_EXISTS)
+					break;
+			}
+			DriverError(
+				diagnostics,
+				"cannot create a temporary object file",
+				"Win32 error " + std::to_string(last_err)
+			);
+			return {};
+#else
 			const std::string tmpl = TempDirectory() + "/rhenium-XXXXXX";
 			std::vector<char> pattern(tmpl.begin(), tmpl.end());
 			pattern.push_back('\0');
@@ -106,10 +375,15 @@ namespace Rhenium
 			}
 			close(descriptor);
 			return pattern.data();
+#endif
 		}
 
 		std::string FindExecutableOnPath(std::string_view tool)
 		{
+#if defined(_WIN32)
+			std::string ignore_reason;
+			return ResolveWindowsExecutable(tool, ignore_reason);
+#else
 			const char* path_env = std::getenv("PATH");
 			if (!path_env || !*path_env)
 				return {};
@@ -133,14 +407,22 @@ namespace Rhenium
 				remaining.remove_prefix(sep + 1);
 			}
 			return {};
+#endif
 		}
 
 		std::string PinnedTool(std::string_view tool)
 		{
 #if defined(RHENIUM_SYSTEM_BIN_DIR)
 			std::string path = std::string(RHENIUM_SYSTEM_BIN_DIR) + "/" + std::string(tool);
+#if defined(_WIN32)
+			if (!EndsWithCaseInsensitive(tool, ".exe") && Win32FileExists(path + ".exe"))
+				return path + ".exe";
+			if (Win32FileExists(path))
+				return path;
+#else
 			if (access(path.c_str(), X_OK) == 0)
 				return path;
+#endif
 #else
 			(void)tool;
 #endif
@@ -169,6 +451,15 @@ namespace Rhenium
 				return configured;
 			if (std::string pinned = PinnedTool("clang"); !pinned.empty())
 				return pinned;
+#if defined(_WIN32)
+			if (std::string on_path = FindExecutableOnPath("clang"); !on_path.empty())
+				return on_path;
+			if (std::string on_path = FindExecutableOnPath("gcc"); !on_path.empty())
+				return on_path;
+			if (std::string on_path = FindExecutableOnPath("cc"); !on_path.empty())
+				return on_path;
+			return "clang";
+#else
 			if (access("/usr/bin/clang", X_OK) == 0)
 				return "/usr/bin/clang";
 			if (std::string on_path = FindExecutableOnPath("clang"); !on_path.empty())
@@ -182,6 +473,7 @@ namespace Rhenium
 			if (std::string on_path = FindExecutableOnPath("gcc"); !on_path.empty())
 				return on_path;
 			return "cc";
+#endif
 		}
 
 		std::string ArchiveDriver()
@@ -191,11 +483,19 @@ namespace Rhenium
 				return configured;
 			if (std::string pinned = PinnedTool("llvm-ar"); !pinned.empty())
 				return pinned;
+#if defined(_WIN32)
+			if (std::string on_path = FindExecutableOnPath("llvm-ar"); !on_path.empty())
+				return on_path;
+			if (std::string on_path = FindExecutableOnPath("ar"); !on_path.empty())
+				return on_path;
+			return "llvm-ar";
+#else
 			if (access("/usr/bin/llvm-ar", X_OK) == 0)
 				return "/usr/bin/llvm-ar";
 			if (access("/usr/bin/ar", X_OK) == 0)
 				return "/usr/bin/ar";
 			return "llvm-ar";
+#endif
 		}
 
 		bool RunDriver(
@@ -205,6 +505,195 @@ namespace Rhenium
 			std::vector<Diagnostic>& diagnostics
 		)
 		{
+#if defined(_WIN32)
+			std::string       resolve_err;
+			const std::string resolved_exe = ResolveWindowsExecutable(driver, resolve_err);
+			if (resolved_exe.empty())
+			{
+				DriverError(
+					diagnostics,
+					"failed to start native " + std::string(action) + " driver `" + driver + "`",
+					resolve_err
+				);
+				return false;
+			}
+			std::string cmdline = QuoteWindowsArg(resolved_exe);
+			for (const std::string& arg: arguments_storage)
+			{
+				cmdline.push_back(' ');
+				cmdline += QuoteWindowsArg(arg);
+			}
+			std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+			cmd_buf.push_back('\0');
+
+			SECURITY_ATTRIBUTES sa{};
+			sa.nLength        = sizeof(sa);
+			sa.bInheritHandle = TRUE;
+
+			HANDLE read_pipe  = nullptr;
+			HANDLE write_pipe = nullptr;
+			bool   has_pipe   = CreatePipe(&read_pipe, &write_pipe, &sa, 0) != 0;
+			if (has_pipe)
+				SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+			HANDLE nul_in = CreateFileA(
+				"NUL",
+				GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE,
+				&sa,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr
+			);
+
+			STARTUPINFOEXA           siex{};
+			siex.StartupInfo.cb = sizeof(siex);
+			HANDLE                   inherit_list[2]{};
+			DWORD                    inherit_count = 0;
+			if (has_pipe)
+			{
+				siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+				siex.StartupInfo.hStdInput  =
+					nul_in != INVALID_HANDLE_VALUE ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
+				siex.StartupInfo.hStdOutput = write_pipe;
+				siex.StartupInfo.hStdError  = write_pipe;
+				inherit_list[inherit_count++] = write_pipe;
+				if (nul_in != INVALID_HANDLE_VALUE)
+					inherit_list[inherit_count++] = nul_in;
+			}
+
+			std::vector<char> attr_buf;
+			bool              has_attr_list = false;
+			if (inherit_count > 0)
+			{
+				SIZE_T attr_size = 0;
+				InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+				if (attr_size > 0)
+				{
+					attr_buf.resize(attr_size);
+					auto* attr_list =
+						reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+					if (InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size))
+					{
+						if (UpdateProcThreadAttribute(
+						        attr_list,
+						        0,
+						        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+						        inherit_list,
+						        inherit_count * sizeof(HANDLE),
+						        nullptr,
+						        nullptr
+						    ))
+						{
+							siex.lpAttributeList = attr_list;
+							has_attr_list        = true;
+						}
+						else
+						{
+							DeleteProcThreadAttributeList(attr_list);
+						}
+					}
+				}
+			}
+
+			PROCESS_INFORMATION pi{};
+			const DWORD         create_flags =
+				CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0u);
+			const BOOL ok = CreateProcessA(
+				resolved_exe.c_str(),
+				cmd_buf.data(),
+				nullptr,
+				nullptr,
+				inherit_count > 0 ? TRUE : FALSE,
+				create_flags,
+				nullptr,
+				nullptr,
+				&siex.StartupInfo,
+				&pi
+			);
+			const DWORD spawn_err = ok ? 0u : GetLastError();
+			if (has_attr_list)
+				DeleteProcThreadAttributeList(siex.lpAttributeList);
+			if (nul_in != INVALID_HANDLE_VALUE)
+				CloseHandle(nul_in);
+			if (has_pipe)
+				CloseHandle(write_pipe);
+			if (!ok)
+			{
+				if (has_pipe)
+					CloseHandle(read_pipe);
+				DriverError(
+					diagnostics,
+					"failed to start native " + std::string(action) + " driver `" + driver + "`",
+					"Win32 error " + std::to_string(spawn_err)
+				);
+				return false;
+			}
+			CloseHandle(pi.hThread);
+
+			std::string child_output;
+			if (has_pipe)
+			{
+				char  buf[1024];
+				DWORD got = 0;
+				while (ReadFile(read_pipe, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr)
+				       && got > 0)
+				{
+					if (child_output.size() < 8192u)
+						child_output.append(
+							buf,
+							std::min<std::size_t>(
+								static_cast<std::size_t>(got), 8192u - child_output.size()
+							)
+						);
+				}
+				CloseHandle(read_pipe);
+				while (!child_output.empty()
+				       && (child_output.back() == '\n' || child_output.back() == '\r'
+				           || child_output.back() == ' ' || child_output.back() == '\t'))
+					child_output.pop_back();
+			}
+
+			const DWORD wait_rc = WaitForSingleObject(pi.hProcess, INFINITE);
+			DWORD       exit_code = 1;
+			const BOOL  got_code  = (wait_rc == WAIT_OBJECT_0)
+			                        && GetExitCodeProcess(pi.hProcess, &exit_code);
+			const DWORD wait_err  = got_code ? 0u : GetLastError();
+			CloseHandle(pi.hProcess);
+
+			if (wait_rc != WAIT_OBJECT_0 || !got_code)
+			{
+				DriverError(
+					diagnostics,
+					"failed while waiting for native " + std::string(action),
+					"Win32 error " + std::to_string(wait_err)
+				);
+				return false;
+			}
+			if (exit_code != 0)
+			{
+				std::string detail = "exit status " + std::to_string(exit_code);
+				if (!child_output.empty())
+					detail += ": " + child_output;
+				DriverError(
+					diagnostics,
+					"native " + std::string(action) + " failed",
+					std::move(detail)
+				);
+				return false;
+			}
+			if (!child_output.empty())
+			{
+				diagnostics.push_back(Diagnostic{
+					DiagnosticSeverity::Warning,
+					DiagnosticPhase::Driver,
+					SourceSpan{},
+					"native " + std::string(action) + " driver output",
+					std::move(child_output),
+				});
+			}
+			return true;
+#else
 			arguments_storage.insert(arguments_storage.begin(), driver);
 			std::vector<char*> arguments;
 			arguments.reserve(arguments_storage.size() + 1);
@@ -329,6 +818,7 @@ namespace Rhenium
 				});
 			}
 			return true;
+#endif
 		}
 
 		struct TemporaryArchiveLocation
@@ -342,6 +832,20 @@ namespace Rhenium
 			std::vector<Diagnostic>& diagnostics
 		)
 		{
+#if defined(_WIN32)
+			DWORD             err       = 0;
+			const std::string directory = CreateUniqueTempDirWin32(output_path + ".dir-", err);
+			if (directory.empty())
+			{
+				DriverError(
+					diagnostics,
+					"cannot create a temporary directory beside `" + output_path + "`",
+					"Win32 error " + std::to_string(err)
+				);
+				return {};
+			}
+			return TemporaryArchiveLocation{directory, directory + "\\archive.a"};
+#else
 			const std::string template_path = output_path + ".dir-XXXXXX";
 			std::vector<char> pattern(template_path.begin(), template_path.end());
 			pattern.push_back('\0');
@@ -357,6 +861,7 @@ namespace Rhenium
 			}
 			std::string directory(created);
 			return TemporaryArchiveLocation{directory, directory + "/archive.a"};
+#endif
 		}
 
 		std::string DirectoryOf(const std::string& path)
@@ -378,6 +883,22 @@ namespace Rhenium
 			return "x86_64-apple-darwin";
 #else
 			return "unknown-apple-darwin";
+#endif
+#elif defined(_WIN32)
+#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+			return "aarch64-pc-windows-msvc";
+#else
+			return "aarch64-w64-windows-gnu";
+#endif
+#elif defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+			return "x86_64-pc-windows-msvc";
+#else
+			return "x86_64-w64-windows-gnu";
+#endif
+#else
+			return "unknown-w64-windows-gnu";
 #endif
 #elif defined(__aarch64__)
 			return "aarch64-unknown-linux-gnu";
@@ -1215,6 +1736,20 @@ namespace Rhenium
 			return result;
 		}
 
+#if defined(_WIN32)
+		DWORD             staging_err = 0;
+		const std::string staging_dir =
+			CreateUniqueTempDirWin32(TempDirectory() + "\\rhenium-mods-", staging_err);
+		if (staging_dir.empty())
+		{
+			DriverError(
+				result.diagnostics,
+				"cannot create temporary module staging directory",
+				"Win32 error " + std::to_string(staging_err)
+			);
+			return result;
+		}
+#else
 		const std::string dir_tmpl = TempDirectory() + "/rhenium-mods-XXXXXX";
 		std::vector<char> dir_pattern(dir_tmpl.begin(), dir_tmpl.end());
 		dir_pattern.push_back('\0');
@@ -1229,13 +1764,18 @@ namespace Rhenium
 			return result;
 		}
 		const std::string        staging_dir(created_dir);
+#endif
 		std::vector<std::string> temp_files;
 		std::vector<std::string> object_paths;
 		auto cleanup = [&]()
 		{
 			for (const std::string& f: temp_files)
 				std::remove(f.c_str());
+#if defined(_WIN32)
+			RemoveDirectoryA(staging_dir.c_str());
+#else
 			rmdir(staging_dir.c_str());
+#endif
 		};
 
 		std::vector<std::string>        collected_link_objects;
@@ -1392,8 +1932,9 @@ namespace Rhenium
 				has_libm = true;
 			arguments_storage.push_back("-l" + lib);
 		}
-		if (!has_libm && target_triple.find("windows") == std::string::npos
-		    && target_triple.find("msvc") == std::string::npos)
+		const std::string link_triple = target_triple.empty() ? HostDefaultTriple() : target_triple;
+		if (!has_libm && link_triple.find("windows") == std::string::npos
+		    && link_triple.find("msvc") == std::string::npos)
 			arguments_storage.push_back("-lm");
 		arguments_storage.push_back("-o");
 		arguments_storage.push_back(output_path);
@@ -1416,9 +1957,43 @@ namespace Rhenium
 		if (!RunDriver(driver, std::move(args), "archiver", diagnostics))
 		{
 			std::remove(temporary.archive.c_str());
+#if defined(_WIN32)
+			RemoveDirectoryA(temporary.directory.c_str());
+#else
 			rmdir(temporary.directory.c_str());
+#endif
 			return false;
 		}
+#if defined(_WIN32)
+		bool  moved  = false;
+		DWORD mv_err = 0;
+		for (int retry = 0; retry < 20; ++retry)
+		{
+			if (MoveFileExA(
+			        temporary.archive.c_str(), output_path.c_str(), MOVEFILE_REPLACE_EXISTING
+			    ))
+			{
+				moved = true;
+				break;
+			}
+			mv_err = GetLastError();
+			if (mv_err != ERROR_SHARING_VIOLATION && mv_err != ERROR_ACCESS_DENIED)
+				break;
+			Sleep(50u);
+		}
+		if (!moved)
+		{
+			DriverError(
+				diagnostics,
+				"cannot replace static library `" + output_path + "`",
+				"Win32 error " + std::to_string(mv_err)
+			);
+			DeleteFileA(temporary.archive.c_str());
+			RemoveDirectoryA(temporary.directory.c_str());
+			return false;
+		}
+		RemoveDirectoryA(temporary.directory.c_str());
+#else
 		if (std::rename(temporary.archive.c_str(), output_path.c_str()) != 0)
 		{
 			DriverError(
@@ -1431,6 +2006,7 @@ namespace Rhenium
 			return false;
 		}
 		rmdir(temporary.directory.c_str());
+#endif
 		return true;
 	}
 }  // namespace Rhenium

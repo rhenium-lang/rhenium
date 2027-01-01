@@ -51,8 +51,44 @@ SOFTWARE.
 
 | Component | License | Usage |
 | --- | --- | --- |
-| **LLVM / libLLVM** (`llvm-c/*.h`) | Apache-2.0 WITH LLVM-exception | Code generation C headers; `libLLVM` loaded dynamically at runtime (`STATIC_LLVM=0`) or optionally statically linked (`STATIC_LLVM=1`) |
-| **Clang / libclang** (`clang-c/Index.h`) | Apache-2.0 WITH LLVM-exception | Optional; dynamically loaded by `rhenium-c-import` |
+| **LLVM / libLLVM** (`llvm-c/*.h`) | Apache-2.0 WITH LLVM-exception | Code generation C headers; `libLLVM` loaded dynamically at runtime (`STATIC_LLVM=0`) or statically linked in self-contained release binaries (`STATIC_LLVM=1`) |
+| **Zstandard (`zstd`)** | BSD-3-Clause OR GPL-2.0 | Statically linked (`libzstd.a`) via LLVM bitcode/compression support in self-contained `STATIC_LLVM=1` macOS release binaries (distributed under BSD-3-Clause below) |
+| **Clang / libclang** (`clang-c/Index.h`) | Apache-2.0 WITH LLVM-exception | Optional; dynamically loaded at runtime by `rhenium-c-import` |
 | **GoogleTest** | BSD-3-Clause | Unit and integration test suite (`make check` / `make test`) |
 | **Google Benchmark** | Apache-2.0 | Optional microbenchmarks (`make bench`) |
 | **backward-cpp** | MIT | Optional crash signal handler (`RHENIUM_ENABLE_BACKWARD` off by default) |
+
+### Zstandard (`zstd`, BSD-3-Clause notice for `STATIC_LLVM=1` binary distributions)
+
+```text
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

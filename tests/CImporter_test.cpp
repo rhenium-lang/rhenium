@@ -931,5 +931,68 @@ int darwin_inode(int x) __asm("_darwin_inode$INODE64");
 			elf_opts.target_triple = "x86_64-unknown-linux-gnu";
 			EXPECT_TRUE(HasErrors(ImportCApi(ok_spec, elf_opts).diagnostics));
 		}
+
+		// Authoritative RV64 producer ABI stamping via libclang macros across hosted and
+		// bare-metal targets (fuchsia/rtems/haiku/gnu -> lp64d, elf -> lp64), plus rejection
+		// of `;abi=...` metadata injection on `--target`.
+		{
+			WriteFile(temp.Path() / "rv_abi_probe.h", "int rv_add1(int x);\n");
+			CApiSpec rv_spec;
+			rv_spec.module_name  = "c.rv_abi_probe";
+			rv_spec.headers      = {"rv_abi_probe.h"};
+			rv_spec.include_dirs = {temp.Path().string()};
+			rv_spec.imports      = {"rv_add1"};
+
+			struct RvCase
+			{
+				const char* triple;
+				const char* expected_abi;
+			};
+			for (const RvCase& tc:
+			     std::initializer_list<RvCase>{
+					 {"riscv64-unknown-fuchsia", "lp64d"},
+					 {"riscv64-unknown-rtems", "lp64d"},
+					 {"riscv64-unknown-haiku", "lp64d"},
+					 {"riscv64-unknown-gnu", "lp64d"},
+					 {"riscv64-unknown-elf", "lp64"},
+				 })
+			{
+				CImportOptions rv_opts;
+				rv_opts.target_triple    = tc.triple;
+				const CImportResult r    = ImportCApi(rv_spec, rv_opts);
+				ASSERT_FALSE(HasErrors(r.diagnostics))
+					<< tc.triple << ": "
+					<< (r.diagnostics.empty() ? "" : r.diagnostics.front().message);
+				std::string derr;
+				auto        loaded =
+					DeserializeModuleInterface(r.interface.bytes.data(), r.interface.bytes.size(), derr);
+				ASSERT_TRUE(loaded.has_value()) << tc.triple << ": " << derr;
+				EXPECT_EQ(
+					loaded->target_triple,
+					std::string(tc.triple) + ";abi=" + tc.expected_abi
+				) << tc.triple;
+			}
+
+			// User `-D__riscv_float_abi_double=1` MUST NOT spoof libclang's real RV64 soft-float ABI.
+			{
+				CImportOptions spoof_opts;
+				spoof_opts.target_triple = "riscv64-unknown-elf";
+				spoof_opts.extra_defines = {"__riscv_float_abi_double=1"};
+				const CImportResult r    = ImportCApi(rv_spec, spoof_opts);
+				ASSERT_FALSE(HasErrors(r.diagnostics));
+				std::string derr;
+				auto        loaded =
+					DeserializeModuleInterface(r.interface.bytes.data(), r.interface.bytes.size(), derr);
+				ASSERT_TRUE(loaded.has_value()) << derr;
+				EXPECT_EQ(loaded->target_triple, "riscv64-unknown-elf;abi=lp64");
+			}
+
+			// `;` delimiter injection in C importer target MUST be rejected.
+			{
+				CImportOptions bad_opts;
+				bad_opts.target_triple = "riscv64-unknown-linux-gnu;abi=lp64";
+				EXPECT_TRUE(HasErrors(ImportCApi(rv_spec, bad_opts).diagnostics));
+			}
+		}
 	}
 }  // namespace

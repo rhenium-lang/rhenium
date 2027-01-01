@@ -4,6 +4,7 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/DebugInfo.h>
 #include <llvm-c/Error.h>
+#include <llvm-c/ErrorHandling.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
@@ -93,6 +94,7 @@
 	X(LLVMConstVector)                                                                             \
 	X(LLVMContextCreate)                                                                           \
 	X(LLVMContextDispose)                                                                          \
+	X(LLVMContextSetDiagnosticHandler)                                                             \
 	X(LLVMCopyStringRepOfTargetData)                                                               \
 	X(LLVMCountIncoming)                                                                           \
 	X(LLVMCreateBuilderInContext)                                                                  \
@@ -128,6 +130,7 @@
 	X(LLVMDisposeBuilder)                                                                          \
 	X(LLVMDisposeDIBuilder)                                                                        \
 	X(LLVMDisposeErrorMessage)                                                                     \
+	X(LLVMDisposeMemoryBuffer)                                                                     \
 	X(LLVMDisposeMessage)                                                                          \
 	X(LLVMDisposeModule)                                                                           \
 	X(LLVMDisposePassBuilderOptions)                                                               \
@@ -140,7 +143,11 @@
 	X(LLVMGetAggregateElement)                                                                     \
 	X(LLVMGetArrayLength2)                                                                         \
 	X(LLVMGetBasicBlockTerminator)                                                                 \
+	X(LLVMGetBufferSize)                                                                           \
+	X(LLVMGetBufferStart)                                                                          \
 	X(LLVMGetDefaultTargetTriple)                                                                  \
+	X(LLVMGetDiagInfoDescription)                                                                  \
+	X(LLVMGetDiagInfoSeverity)                                                                     \
 	X(LLVMGetEnumAttributeKindForName)                                                             \
 	X(LLVMGetErrorMessage)                                                                         \
 	X(LLVMGetFirstBasicBlock)                                                                      \
@@ -172,11 +179,13 @@
 	X(LLVMGetParam)                                                                                \
 	X(LLVMGetSuccessor)                                                                            \
 	X(LLVMGetTargetFromTriple)                                                                     \
+	X(LLVMGetTargetName)                                                                           \
 	X(LLVMGetTypeKind)                                                                             \
 	X(LLVMGetUndef)                                                                                \
 	X(LLVMGetUser)                                                                                 \
 	X(LLVMGetVersion)                                                                              \
 	X(LLVMHalfTypeInContext)                                                                       \
+	X(LLVMInstallFatalErrorHandler)                                                                \
 	X(LLVMInstructionEraseFromParent)                                                              \
 	X(LLVMInt1TypeInContext)                                                                       \
 	X(LLVMInt64TypeInContext)                                                                      \
@@ -192,12 +201,14 @@
 	X(LLVMMetadataAsValue)                                                                         \
 	X(LLVMMetadataReplaceAllUsesWith)                                                              \
 	X(LLVMModuleCreateWithNameInContext)                                                           \
+	X(LLVMNormalizeTargetTriple)                                                                   \
 	X(LLVMPointerTypeInContext)                                                                    \
 	X(LLVMPositionBuilderAtEnd)                                                                    \
 	X(LLVMPositionBuilderBefore)                                                                   \
 	X(LLVMPointerSize)                                                                             \
 	X(LLVMPrintModuleToString)                                                                     \
 	X(LLVMReplaceAllUsesWith)                                                                      \
+	X(LLVMResetFatalErrorHandler)                                                                  \
 	X(LLVMRunPasses)                                                                               \
 	X(LLVMSetAlignment)                                                                            \
 	X(LLVMSetCurrentDebugLocation2)                                                                \
@@ -217,6 +228,7 @@
 	X(LLVMStructSetBody)                                                                           \
 	X(LLVMStructTypeInContext)                                                                     \
 	X(LLVMTargetMachineEmitToFile)                                                                 \
+	X(LLVMTargetMachineEmitToMemoryBuffer)                                                         \
 	X(LLVMTypeOf)                                                                                  \
 	X(LLVMValueAsMetadata)                                                                         \
 	X(LLVMVectorType)                                                                              \
@@ -233,13 +245,24 @@
 	X(LLVMInitializeAArch64AsmPrinter)                                                             \
 	X(LLVMInitializeAArch64AsmParser)
 
+#define RHENIUM_LLVM_OPTIONAL_RISCV_FUNCTIONS(X)                                                  \
+	X(LLVMInitializeRISCVTargetInfo)                                                               \
+	X(LLVMInitializeRISCVTarget)                                                                   \
+	X(LLVMInitializeRISCVTargetMC)                                                                 \
+	X(LLVMInitializeRISCVAsmPrinter)                                                               \
+	X(LLVMInitializeRISCVAsmParser)
+
 namespace Rhenium
 {
 	class DynamicLLVMApi
 	{
 	public:
 		bool EnsureLoaded(std::string& error);
+		bool IsLoaded() const;
 		void InitializeTargets();
+		bool HasRISCVTarget() const;
+		void RegisterFatalErrorHandler(LLVMFatalErrorHandler handler);
+		void ClearFatalErrorHandler();
 
 #ifdef RHENIUM_STATIC_LLVM
 #define RHENIUM_DECLARE_LLVM_FUNCTION(name) decltype(&::name) name = &::name;
@@ -249,6 +272,14 @@ namespace Rhenium
 		RHENIUM_LLVM_C_API_FUNCTIONS(RHENIUM_DECLARE_LLVM_FUNCTION)
 #undef RHENIUM_DECLARE_LLVM_FUNCTION
 
+#if defined(RHENIUM_STATIC_LLVM) && defined(RHENIUM_LLVM_HAS_RISCV)
+#define RHENIUM_DECLARE_RISCV_FUNCTION(name) void (*name)(void) = &::name;
+#else
+#define RHENIUM_DECLARE_RISCV_FUNCTION(name) void (*name)(void) = nullptr;
+#endif
+		RHENIUM_LLVM_OPTIONAL_RISCV_FUNCTIONS(RHENIUM_DECLARE_RISCV_FUNCTION)
+#undef RHENIUM_DECLARE_RISCV_FUNCTION
+
 	private:
 #ifndef RHENIUM_STATIC_LLVM
 		void Load();
@@ -257,7 +288,10 @@ namespace Rhenium
 		std::once_flag m_load_once;
 		std::string    m_load_error;
 #endif
-		std::once_flag m_target_once;
+		std::once_flag        m_target_once;
+		std::mutex            m_fatal_mutex;
+		LLVMFatalErrorHandler m_pending_fatal_handler = nullptr;
+		bool                  m_fatal_installed       = false;
 	};
 
 	DynamicLLVMApi& LLVM();

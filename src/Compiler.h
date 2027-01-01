@@ -45,7 +45,9 @@ namespace Rhenium
 		bool                         checked_exports    = false;
 		bool                         verify_translation = false;
 		TranslationValidationOptions translation_validation;
-		bool                         link = true;
+		bool                         link            = true;
+		bool                         explain_proof   = false;
+		bool                         explain_codegen = false;
 
 		OptLevel EffectiveOptLevel() const
 		{
@@ -73,6 +75,10 @@ namespace Rhenium
 		bool                                       linked_output_emitted = false;
 		bool                                       executable_linked     = false;
 		std::optional<TranslationValidationResult> translation_validation;
+		std::optional<ProofExplainReport>          proof_report;
+		std::optional<CodegenExplainReport>        codegen_report;
+		std::vector<ProofExplainReport>            unit_proof_reports;
+		std::vector<CodegenExplainReport>          unit_codegen_reports;
 	};
 
 	class Compiler

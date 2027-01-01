@@ -212,11 +212,46 @@ namespace Rhenium
 				arguments.push_back(argument.data());
 			arguments.push_back(nullptr);
 
+			int  pipe_fds[2] = {-1, -1};
+			bool has_pipe    = ::pipe(pipe_fds) == 0;
+			posix_spawn_file_actions_t actions;
+			bool                       actions_init = false;
+			if (has_pipe)
+			{
+				if (posix_spawn_file_actions_init(&actions) == 0)
+				{
+					actions_init = true;
+					posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+					posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+					posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDERR_FILENO);
+					posix_spawn_file_actions_addclose(&actions, pipe_fds[1]);
+				}
+				else
+				{
+					::close(pipe_fds[0]);
+					::close(pipe_fds[1]);
+					has_pipe = false;
+				}
+			}
+
 			pid_t     process = 0;
-			const int spawn_status =
-				posix_spawnp(&process, driver.c_str(), nullptr, nullptr, arguments.data(), environ);
+			const int spawn_status = posix_spawnp(
+				&process,
+				driver.c_str(),
+				actions_init ? &actions : nullptr,
+				nullptr,
+				arguments.data(),
+				environ
+			);
+			if (actions_init)
+				posix_spawn_file_actions_destroy(&actions);
 			if (spawn_status != 0)
 			{
+				if (has_pipe)
+				{
+					::close(pipe_fds[0]);
+					::close(pipe_fds[1]);
+				}
 				DriverError(
 					diagnostics,
 					"failed to start native " + std::string(action) + " driver `" + driver + "`",
@@ -224,9 +259,44 @@ namespace Rhenium
 				);
 				return false;
 			}
-			int status = 0;
-			if (waitpid(process, &status, 0) < 0)
+			std::string child_output;
+			if (has_pipe)
 			{
+				::close(pipe_fds[1]);
+				char buf[1024];
+				for (;;)
+				{
+					const ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf));
+					if (n > 0)
+					{
+						if (child_output.size() < 8192u)
+							child_output.append(
+								buf,
+								std::min<std::size_t>(
+									static_cast<std::size_t>(n), 8192u - child_output.size()
+								)
+							);
+					}
+					else if (n < 0 && errno == EINTR)
+					{
+						continue;
+					}
+					else
+					{
+						break;
+					}
+				}
+				::close(pipe_fds[0]);
+				while (!child_output.empty()
+				       && (child_output.back() == '\n' || child_output.back() == '\r'
+				           || child_output.back() == ' ' || child_output.back() == '\t'))
+					child_output.pop_back();
+			}
+			int status = 0;
+			while (waitpid(process, &status, 0) < 0)
+			{
+				if (errno == EINTR)
+					continue;
 				DriverError(
 					diagnostics,
 					"failed while waiting for native " + std::string(action),
@@ -236,13 +306,27 @@ namespace Rhenium
 			}
 			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 			{
+				std::string detail = WIFEXITED(status)
+				                       ? ("exit status " + std::to_string(WEXITSTATUS(status)))
+				                       : "terminated by a signal";
+				if (!child_output.empty())
+					detail += ": " + child_output;
 				DriverError(
 					diagnostics,
 					"native " + std::string(action) + " failed",
-					WIFEXITED(status) ? "exit status " + std::to_string(WEXITSTATUS(status))
-									  : "terminated by a signal"
+					std::move(detail)
 				);
 				return false;
+			}
+			if (!child_output.empty())
+			{
+				diagnostics.push_back(Diagnostic{
+					DiagnosticSeverity::Warning,
+					DiagnosticPhase::Driver,
+					SourceSpan{},
+					"native " + std::string(action) + " driver output",
+					std::move(child_output),
+				});
 			}
 			return true;
 		}
@@ -304,87 +388,128 @@ namespace Rhenium
 #endif
 		}
 
-		struct NormalizedTriple
+		bool ValidateTargetPointerWidthEarly(
+			const CompileOptions&    options,
+			std::vector<Diagnostic>& diagnostics,
+			bool                     emit_feature_warnings = true
+		)
 		{
-			std::string arch;
-			std::string os;
-			std::string abi;
-		};
-
-		NormalizedTriple NormalizeTripleArchOsAbi(std::string_view triple)
-		{
-			auto split = [](std::string_view s)
+			if (!options.target_triple.empty())
 			{
-				std::vector<std::string> parts;
-				std::size_t              pos = 0;
-				while (pos <= s.size())
+				const CanonicalTargetTriple parsed =
+					ParseCanonicalTargetTriple(options.target_triple, false);
+				if (parsed.has_delimiter)
 				{
-					const std::size_t dash = s.find('-', pos);
-					parts.emplace_back(
-						dash == std::string_view::npos ? s.substr(pos) : s.substr(pos, dash - pos)
+					DriverError(
+						diagnostics,
+						"target triple `" + options.target_triple
+							+ "` contains invalid metadata delimiter `;`",
+						"ABI metadata tags are reserved for `.rhi` interface records"
 					);
-					if (dash == std::string_view::npos)
-						break;
-					pos = dash + 1;
+					return false;
 				}
-				return parts;
-			};
-			const auto parts = split(triple);
-			NormalizedTriple out;
-			out.arch = parts.empty() ? "" : parts[0];
-			if (out.arch == "amd64")
-				out.arch = "x86_64";
-			else if (out.arch == "arm64")
-				out.arch = "aarch64";
-			for (std::size_t i = 1; i < parts.size(); ++i)
-			{
-				const std::string& p = parts[i];
-				if (out.os.empty())
+				if (parsed.unsupported_format)
 				{
-					if (p.find("linux") != std::string::npos)
-						out.os = "linux";
-					else if (p.find("windows") != std::string::npos
-					         || p.find("win32") != std::string::npos
-					         || p.find("mingw") != std::string::npos)
-						out.os = "windows";
-					else if (p.find("darwin") != std::string::npos
-					         || p.find("macos") != std::string::npos)
-						out.os = "darwin";
+					DriverError(
+						diagnostics,
+						"target `" + options.target_triple
+							+ "` uses an unsupported object format `" + parsed.format + "`",
+						"supported object formats are ELF, COFF, and Mach-O"
+					);
+					return false;
 				}
-				if (p == "gnux32" || p == "x32" || p.find("x32") != std::string::npos)
-					out.abi = "gnux32";
-				else if (p.find("musl") != std::string::npos)
-					out.abi = "musl";
-				else if (p.find("android") != std::string::npos)
-					out.abi = "android";
-				else if (p.find("msvc") != std::string::npos)
-					out.abi = "msvc";
-				else if (p.find("mingw") != std::string::npos)
-					out.abi = "gnu";
-				else if (p.find("gnueabihf") != std::string::npos)
-					out.abi = "gnueabihf";
-				else if (p.find("gnueabi") != std::string::npos)
-					out.abi = "gnueabi";
-				else if (p.find("gnu") != std::string::npos)
-					out.abi = "gnu";
-				else if (p.find("eabihf") != std::string::npos)
-					out.abi = "eabihf";
-				else if (p.find("eabi") != std::string::npos)
-					out.abi = "eabi";
+				if (!parsed.valid)
+				{
+					DriverError(
+						diagnostics,
+						"target `" + options.target_triple
+							+ "` does not use 64-bit pointers or is not a supported 64-bit target",
+						"the current usize/isize model supports only lowercase 64-bit x86_64, "
+						"AArch64, and RISC-V 64 targets"
+					);
+					return false;
+				}
 			}
-			return out;
+			const std::string effective_triple =
+				options.target_triple.empty() ? HostDefaultTriple() : options.target_triple;
+			return ValidateTargetCpuAndFeaturesEarly(
+				effective_triple,
+				options.cpu,
+				options.features,
+				emit_feature_warnings && options.check_only,
+				diagnostics
+			);
 		}
 
-		bool TargetsCompatible(std::string_view iface_triple, std::string_view active_triple)
+		bool TargetsCompatible(
+			std::string_view iface_triple,
+			std::string_view active_triple,
+			std::string_view active_cpu      = {},
+			std::string_view active_features = {},
+			std::string*     abi_mismatch    = nullptr
+		)
 		{
 			if (iface_triple.empty())
 				return true;
-			const auto a = NormalizeTripleArchOsAbi(iface_triple);
-			const auto b = NormalizeTripleArchOsAbi(active_triple);
-			if (a.arch.empty() || a.arch != b.arch || a.os != b.os)
+			const CanonicalTargetTriple b = ParseCanonicalTargetTriple(active_triple, false);
+			if (b.has_delimiter)
+			{
+				if (abi_mismatch)
+					*abi_mismatch = "active target triple `" + std::string(active_triple)
+					              + "` contains invalid metadata delimiter `;`";
+				return false;
+			}
+			const CanonicalTargetTriple a = ParseCanonicalTargetTriple(iface_triple, true);
+			if (!a.valid || !b.valid || a.arch.empty() || a.arch != b.arch || a.os != b.os
+			    || a.format != b.format)
 				return false;
 			if (!a.abi.empty() && !b.abi.empty() && a.abi != b.abi)
 				return false;
+
+			// Authoritative calling-convention and floating-point ABI compatibility check
+			// backed directly by LLVM across x86-64, AArch64, and RISC-V 64 (catches
+			// `+soft-float`, `-sse,-x87`, `-fp-armv8`, RV64 `lp64`/`lp64f`/`lp64d`/`lp64e`,
+			// and SysV64 vs Win64 mismatches).
+			std::string iface_abi = a.abi_tag;
+			if (iface_abi.empty())
+			{
+				const std::size_t      semi      = iface_triple.find(';');
+				const std::string_view base_view =
+					semi == std::string_view::npos ? iface_triple : iface_triple.substr(0, semi);
+				const TargetProbeResult iface_probe = ProbeTargetConfig(base_view, "generic", "");
+				if (!iface_probe.error.empty())
+				{
+					if (abi_mismatch)
+						*abi_mismatch = iface_probe.error;
+					return false;
+				}
+				iface_abi = iface_probe.target_abi;
+			}
+			const TargetProbeResult active_probe =
+				ProbeTargetConfig(active_triple, active_cpu, active_features);
+			if (!active_probe.error.empty())
+			{
+				if (abi_mismatch)
+					*abi_mismatch = active_probe.error;
+				return false;
+			}
+			const std::string& active_abi = active_probe.target_abi;
+			if (iface_abi.empty() || active_abi.empty())
+			{
+				if (abi_mismatch)
+					*abi_mismatch = "cannot verify target ABI compatibility for `"
+					              + std::string(iface_triple)
+					              + "` (LLVM target ABI could not be resolved)";
+				return false;
+			}
+			if (iface_abi != active_abi)
+			{
+				if (abi_mismatch)
+					*abi_mismatch = "interface expects target ABI `" + iface_abi
+					              + "`, but current target/cpu/features select `" + active_abi
+					              + "`";
+				return false;
+			}
 			return true;
 		}
 
@@ -435,6 +560,8 @@ namespace Rhenium
 			const Module&                   module,
 			const std::vector<std::string>& search_paths,
 			const std::string&              active_target_triple,
+			const std::string&              active_cpu,
+			const std::string&              active_features,
 			std::vector<Diagnostic>&        diagnostics
 		)
 		{
@@ -490,7 +617,14 @@ namespace Rhenium
 					});
 					return nullptr;
 				}
-				if (!TargetsCompatible(iface->target_triple, effective_target))
+				std::string abi_mismatch;
+				if (!TargetsCompatible(
+						iface->target_triple,
+						effective_target,
+						active_cpu,
+						active_features,
+						&abi_mismatch
+					))
 				{
 					failed_modules.insert(mod_name);
 					diagnostics.push_back(Diagnostic{
@@ -498,8 +632,10 @@ namespace Rhenium
 						DiagnosticPhase::Driver,
 						span,
 						"target mismatch for imported module interface `" + *path + "`",
-						"interface was generated for `" + iface->target_triple
-							+ "`, but current compilation target is `" + effective_target + "`",
+						abi_mismatch.empty()
+							? ("interface was generated for `" + iface->target_triple
+							   + "`, but current compilation target is `" + effective_target + "`")
+							: abi_mismatch,
 					});
 					return nullptr;
 				}
@@ -615,6 +751,8 @@ namespace Rhenium
 	CompileResult Compiler::Compile(const std::string& source, const CompileOptions& options) const
 	{
 		CompileResult result;
+		if (!ValidateTargetPointerWidthEarly(options, result.diagnostics))
+			return result;
 		ParseResult   parsed = Parser(source).ParseModule();
 		Append(result.diagnostics, parsed.diagnostics);
 		if (HasErrors(result.diagnostics) || !parsed.module)
@@ -627,6 +765,8 @@ namespace Rhenium
 			*parsed.module,
 			search_paths,
 			options.target_triple,
+			options.cpu,
+			options.features,
 			result.diagnostics
 		);
 		if (HasErrors(result.diagnostics))
@@ -644,7 +784,35 @@ namespace Rhenium
 			if (proof_options.target_triple.empty())
 				proof_options.target_triple =
 					options.target_triple.empty() ? HostDefaultTriple() : options.target_triple;
+			proof_options.collect_explain = options.explain_proof;
 			Prover().Prove(*parsed.module, semantics, proof_options);
+			if (options.explain_proof && semantics.proof_checked)
+			{
+				ProofExplainReport rep;
+				rep.module_name =
+					parsed.module->name.empty() ? options.input_name : parsed.module->name;
+				rep.proved                      = semantics.proof_complete;
+				rep.codegen_eligible            = semantics.proof_complete;
+				rep.codegen_attempted           = false;
+				rep.codegen_succeeded           = false;
+				rep.checked_exports             = options.checked_exports;
+				rep.minimal_tcb_requested       = proof_options.strict_kernel;
+				rep.kernel_verified             = semantics.proof_complete && semantics.kernel_result.ok;
+				rep.kernel_total_obligations    = semantics.kernel_result.total_obligations;
+				rep.kernel_elementary_verified  = semantics.kernel_result.elementary_verified;
+				rep.kernel_domain_step_accepted = semantics.kernel_result.domain_step_accepted;
+				rep.prover_trusted_steps        = semantics.kernel_result.domain_step_present;
+				if (rep.prover_trusted_steps == 0)
+				{
+					for (const FunctionProofExplain& fn_rep: semantics.proof_function_reports)
+						rep.prover_trusted_steps += fn_rep.witness_domain_step;
+				}
+				rep.rejected_obligations = semantics.kernel_result.rejected_obligations;
+				rep.minimal_tcb_passed   = proof_options.strict_kernel && rep.kernel_verified
+				                        && rep.prover_trusted_steps == 0;
+				rep.functions            = std::move(semantics.proof_function_reports);
+				result.proof_report      = std::move(rep);
+			}
 		}
 		Append(result.diagnostics, semantics.diagnostics);
 		if (HasErrors(result.diagnostics))
@@ -682,10 +850,40 @@ namespace Rhenium
 					masks.emplace_back(ps.out_fields_known, ps.out_written_field_mask);
 				out_field_masks.emplace(fn_name, std::move(masks));
 			}
+			InterfaceMetadata iface_meta;
+			const std::string effective_iface_triple =
+				options.target_triple.empty() ? HostDefaultTriple() : options.target_triple;
+			bool iface_meta_ok = true;
+			{
+				const TargetProbeResult probe =
+					ProbeTargetConfig(effective_iface_triple, options.cpu, options.features);
+				if (!probe.error.empty() || probe.target_abi.empty())
+				{
+					DriverError(
+						result.diagnostics,
+						"cannot emit module interface `" + *options.interface_path
+							+ "` without authoritative LLVM target ABI metadata",
+						probe.error.empty()
+							? "an LLVM target backend is required to stamp authoritative ABI "
+							  "metadata onto `.rhi` interfaces"
+							: probe.error
+					);
+					iface_meta_ok = false;
+				}
+				else
+				{
+					const std::string base = probe.normalized_triple.empty()
+					                           ? effective_iface_triple
+					                           : probe.normalized_triple;
+					iface_meta.target_triple = base + ";abi=" + probe.target_abi;
+				}
+			}
+			if (iface_meta_ok)
+			{
 			InterfaceEmitResult emitted = SerializeModuleInterface(
 				*parsed.module,
 				deps,
-				InterfaceMetadata{},
+				iface_meta,
 				semantics.function_stack_bytes,
 				out_field_masks,
 				options.cfg_flags
@@ -741,6 +939,7 @@ namespace Rhenium
 					}
 				}
 			}
+			}
 		}
 		if (!HasErrors(result.diagnostics) && options.doc_ir_path)
 		{
@@ -786,12 +985,34 @@ namespace Rhenium
 		codegen_options.checked_exports        = options.checked_exports;
 		codegen_options.verify_translation     = options.verify_translation;
 		codegen_options.translation_validation = options.translation_validation;
+		codegen_options.explain_codegen        = options.explain_codegen;
 		LLVMCodegenResult generated =
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, codegen_options, object_path);
 		result.llvm_ir                = std::move(generated.llvm_ir);
 		result.object_emitted         = generated.object_emitted;
 		result.translation_validation = std::move(generated.translation_validation);
+		const bool codegen_ok         = !HasErrors(generated.diagnostics);
+		if (result.proof_report)
+		{
+			result.proof_report->codegen_attempted = true;
+			result.proof_report->codegen_succeeded = codegen_ok;
+		}
 		Append(result.diagnostics, std::move(generated.diagnostics));
+		if (!HasErrors(result.diagnostics) && options.explain_codegen)
+		{
+			CodegenExplainReport report = AnalyzeLLVMIRForExplain(
+				result.llvm_ir,
+				codegen_options.module_name,
+				options.EffectiveOptLevel(),
+				generated.target_triple,
+				generated.resolved_cpu,
+				generated.resolved_features,
+				generated.target_abi
+			);
+			if (result.object_emitted)
+				report.object_undefined_symbols = std::move(generated.object_undefined_symbols);
+			result.codegen_report = std::move(report);
+		}
 		if (!HasErrors(result.diagnostics) && options.header_path)
 		{
 			result.foreign_header =
@@ -843,6 +1064,8 @@ namespace Rhenium
 	) const
 	{
 		CompileResult result;
+		if (!ValidateTargetPointerWidthEarly(options, result.diagnostics, false))
+			return result;
 		if (input_paths.empty())
 		{
 			DriverError(result.diagnostics, "no input files specified");
@@ -875,6 +1098,9 @@ namespace Rhenium
 			{
 				result.diagnostic_file   = path;
 				result.diagnostic_source = std::move(*source);
+				for (Diagnostic& d: parsed.diagnostics)
+					if (d.file.empty())
+						d.file = path;
 				Append(result.diagnostics, std::move(parsed.diagnostics));
 				return result;
 			}
@@ -1011,6 +1237,8 @@ namespace Rhenium
 			unit_opts.opt_level              = options.opt_level;
 			unit_opts.debug_info             = options.debug_info;
 			unit_opts.checked_exports        = options.checked_exports;
+			unit_opts.explain_proof          = options.explain_proof;
+			unit_opts.explain_codegen        = options.explain_codegen;
 			unit_opts.verify_translation     = options.verify_translation;
 			unit_opts.translation_validation = options.translation_validation;
 			unit_opts.check_only             = options.check_only;
@@ -1037,11 +1265,25 @@ namespace Rhenium
 				object_paths.push_back(obj_path);
 			}
 			CompileResult unit_res = Compile(unit.source, unit_opts);
-			if (HasErrors(unit_res.diagnostics))
+			if (unit_res.proof_report)
+				result.unit_proof_reports.push_back(std::move(*unit_res.proof_report));
+			if (unit_res.codegen_report)
+				result.unit_codegen_reports.push_back(std::move(*unit_res.codegen_report));
+			const bool unit_has_errors = HasErrors(unit_res.diagnostics);
+			if (!unit_res.diagnostics.empty())
 			{
-				result.diagnostic_file   = unit.path;
-				result.diagnostic_source = unit.source;
+				for (Diagnostic& d: unit_res.diagnostics)
+					if (d.file.empty())
+						d.file = unit.path;
+				if (unit_has_errors || result.diagnostic_file.empty())
+				{
+					result.diagnostic_file   = unit.path;
+					result.diagnostic_source = unit.source;
+				}
 				Append(result.diagnostics, std::move(unit_res.diagnostics));
+			}
+			if (unit_has_errors)
+			{
 				cleanup();
 				return result;
 			}

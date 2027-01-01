@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <istream>
 #include <iterator>
+#include <locale>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -327,80 +328,148 @@ namespace Rhenium
 
 	namespace
 	{
-		void AppendJsonString(std::ostringstream& out, std::string_view text)
+	}  // namespace
+
+	void AppendJsonString(std::ostream& out, std::string_view text)
+	{
+		static constexpr char hex[] = "0123456789abcdef";
+		out << '"';
+		for (std::size_t i = 0; i < text.size();)
 		{
-			static constexpr char hex[] = "0123456789abcdef";
-			out << '"';
-			for (std::size_t i = 0; i < text.size();)
+			const unsigned char ch = static_cast<unsigned char>(text[i]);
+			switch (ch)
 			{
-				const unsigned char ch = static_cast<unsigned char>(text[i]);
-				switch (ch)
-				{
-					case '"': out << "\\\""; ++i; break;
-					case '\\': out << "\\\\"; ++i; break;
-					case '\b': out << "\\b"; ++i; break;
-					case '\f': out << "\\f"; ++i; break;
-					case '\n': out << "\\n"; ++i; break;
-					case '\r': out << "\\r"; ++i; break;
-					case '\t': out << "\\t"; ++i; break;
-					default:
-						if (ch < 0x20u)
+				case '"': out << "\\\""; ++i; break;
+				case '\\': out << "\\\\"; ++i; break;
+				case '\b': out << "\\b"; ++i; break;
+				case '\f': out << "\\f"; ++i; break;
+				case '\n': out << "\\n"; ++i; break;
+				case '\r': out << "\\r"; ++i; break;
+				case '\t': out << "\\t"; ++i; break;
+				default:
+					if (ch < 0x20u)
+					{
+						out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0fu];
+						++i;
+					}
+					else if (ch < 0x80u)
+					{
+						out << static_cast<char>(ch);
+						++i;
+					}
+					else
+					{
+						std::size_t len = 0;
+						if ((ch & 0xE0u) == 0xC0u && ch >= 0xC2u)
+							len = 2;
+						else if ((ch & 0xF0u) == 0xE0u)
+							len = 3;
+						else if ((ch & 0xF8u) == 0xF0u && ch <= 0xF4u)
+							len = 4;
+						bool ok = len >= 2 && i + len <= text.size();
+						if (ok)
+						{
+							for (std::size_t k = 1; k < len; ++k)
+								if ((static_cast<unsigned char>(text[i + k]) & 0xC0u) != 0x80u)
+									ok = false;
+							if (ok && len == 3)
+							{
+								const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+								if ((ch == 0xE0u && c1 < 0xA0u)
+								    || (ch == 0xEDu && c1 >= 0xA0u))
+									ok = false;
+							}
+							else if (ok && len == 4)
+							{
+								const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+								if ((ch == 0xF0u && c1 < 0x90u)
+								    || (ch == 0xF4u && c1 >= 0x90u))
+									ok = false;
+							}
+						}
+						if (ok)
+						{
+							out.write(text.data() + i, static_cast<std::streamsize>(len));
+							i += len;
+						}
+						else
 						{
 							out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0fu];
 							++i;
 						}
-						else if (ch < 0x80u)
-						{
-							out << static_cast<char>(ch);
-							++i;
-						}
-						else
-						{
-							std::size_t len = 0;
-							if ((ch & 0xE0u) == 0xC0u && ch >= 0xC2u)
-								len = 2;
-							else if ((ch & 0xF0u) == 0xE0u)
-								len = 3;
-							else if ((ch & 0xF8u) == 0xF0u && ch <= 0xF4u)
-								len = 4;
-							bool ok = len >= 2 && i + len <= text.size();
-							if (ok)
-							{
-								for (std::size_t k = 1; k < len; ++k)
-									if ((static_cast<unsigned char>(text[i + k]) & 0xC0u) != 0x80u)
-										ok = false;
-								if (ok && len == 3)
-								{
-									const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
-									if ((ch == 0xE0u && c1 < 0xA0u)
-									    || (ch == 0xEDu && c1 >= 0xA0u))
-										ok = false;
-								}
-								else if (ok && len == 4)
-								{
-									const unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
-									if ((ch == 0xF0u && c1 < 0x90u)
-									    || (ch == 0xF4u && c1 >= 0x90u))
-										ok = false;
-								}
-							}
-							if (ok)
-							{
-								out.write(text.data() + i, static_cast<std::streamsize>(len));
-								i += len;
-							}
-							else
-							{
-								out << "\\u00" << hex[ch >> 4] << hex[ch & 0x0fu];
-								++i;
-							}
-						}
-						break;
-				}
+					}
+					break;
 			}
-			out << '"';
 		}
-	}  // namespace
+		out << '"';
+	}
+
+	void AppendDiagnosticsJsonArray(
+		std::ostream&                  out,
+		const std::vector<Diagnostic>& diagnostics,
+		const std::string&             file_name
+	)
+	{
+		std::ostringstream local;
+		local.imbue(std::locale::classic());
+		local << '[';
+		for (std::size_t i = 0; i < diagnostics.size(); ++i)
+		{
+			const Diagnostic& d = diagnostics[i];
+			if (i != 0)
+				local << ',';
+			local << '{';
+			local << "\"file\":";
+			const std::string& diag_file = !d.file.empty()
+			                                 ? d.file
+			                                 : (file_name.empty() ? std::string("unknown_file")
+			                                                      : file_name);
+			AppendJsonString(local, diag_file);
+			local << ",\"severity\":";
+			AppendJsonString(local, DiagnosticSeverityName(d.severity));
+			local << ",\"phase\":";
+			AppendJsonString(local, DiagnosticPhaseName(d.phase));
+			local << ",\"span\":{\"start\":{\"line\":" << std::max<std::uint32_t>(1, d.span.begin.line)
+			      << ",\"column\":" << std::max<std::uint32_t>(1, d.span.begin.column)
+			      << ",\"offset\":" << d.span.begin.offset
+			      << "},\"end\":{\"line\":" << std::max<std::uint32_t>(1, d.span.end.line)
+			      << ",\"column\":" << std::max<std::uint32_t>(1, d.span.end.column)
+			      << ",\"offset\":" << d.span.end.offset << "}}";
+			local << ",\"message\":";
+			AppendJsonString(local, d.message);
+			if (!d.detail.empty())
+			{
+				local << ",\"detail\":";
+				AppendJsonString(local, d.detail);
+			}
+			if (!d.obligation.empty())
+			{
+				local << ",\"obligation\":";
+				AppendJsonString(local, d.obligation);
+			}
+			if (!d.counterexample.empty())
+			{
+				local << ",\"counterexample\":{";
+				for (std::size_t k = 0; k < d.counterexample.size(); ++k)
+				{
+					if (k != 0)
+						local << ',';
+					AppendJsonString(local, d.counterexample[k].first);
+					local << ':';
+					AppendJsonString(local, d.counterexample[k].second);
+				}
+				local << '}';
+			}
+			if (!d.suggestion.empty())
+			{
+				local << ",\"suggestion\":";
+				AppendJsonString(local, d.suggestion);
+			}
+			local << '}';
+		}
+		local << ']';
+		out << local.str();
+	}
 
 	std::string FormatDiagnosticsJson(
 		const std::vector<Diagnostic>& diagnostics,
@@ -410,58 +479,10 @@ namespace Rhenium
 	{
 		(void)source;
 		std::ostringstream out;
-		out << "{\"ok\":" << (HasErrors(diagnostics) ? "false" : "true") << ",\"diagnostics\":[";
-		for (std::size_t i = 0; i < diagnostics.size(); ++i)
-		{
-			const Diagnostic& d = diagnostics[i];
-			if (i != 0)
-				out << ',';
-			out << '{';
-			out << "\"file\":";
-			AppendJsonString(out, file_name.empty() ? "unknown_file" : file_name);
-			out << ",\"severity\":";
-			AppendJsonString(out, DiagnosticSeverityName(d.severity));
-			out << ",\"phase\":";
-			AppendJsonString(out, DiagnosticPhaseName(d.phase));
-			out << ",\"span\":{\"start\":{\"line\":" << std::max<std::uint32_t>(1, d.span.begin.line)
-			    << ",\"column\":" << std::max<std::uint32_t>(1, d.span.begin.column)
-			    << ",\"offset\":" << d.span.begin.offset
-			    << "},\"end\":{\"line\":" << std::max<std::uint32_t>(1, d.span.end.line)
-			    << ",\"column\":" << std::max<std::uint32_t>(1, d.span.end.column)
-			    << ",\"offset\":" << d.span.end.offset << "}}";
-			out << ",\"message\":";
-			AppendJsonString(out, d.message);
-			if (!d.detail.empty())
-			{
-				out << ",\"detail\":";
-				AppendJsonString(out, d.detail);
-			}
-			if (!d.obligation.empty())
-			{
-				out << ",\"obligation\":";
-				AppendJsonString(out, d.obligation);
-			}
-			if (!d.counterexample.empty())
-			{
-				out << ",\"counterexample\":{";
-				for (std::size_t k = 0; k < d.counterexample.size(); ++k)
-				{
-					if (k != 0)
-						out << ',';
-					AppendJsonString(out, d.counterexample[k].first);
-					out << ':';
-					AppendJsonString(out, d.counterexample[k].second);
-				}
-				out << '}';
-			}
-			if (!d.suggestion.empty())
-			{
-				out << ",\"suggestion\":";
-				AppendJsonString(out, d.suggestion);
-			}
-			out << '}';
-		}
-		out << "]}";
+		out.imbue(std::locale::classic());
+		out << "{\"ok\":" << (HasErrors(diagnostics) ? "false" : "true") << ",\"diagnostics\":";
+		AppendDiagnosticsJsonArray(out, diagnostics, file_name);
+		out << '}';
 		return out.str();
 	}
 

@@ -18,9 +18,11 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -22152,6 +22154,117 @@ namespace Rhenium
 			return true;
 		}
 
+		void TallyObligationKind(FunctionProofExplain& fn_rep, VerificationObligationKind kind)
+		{
+			switch (kind)
+			{
+				case VerificationObligationKind::IndexInBounds:
+				case VerificationObligationKind::SubSliceInBounds:
+				case VerificationObligationKind::RawPointerSafety:
+					++fn_rep.kind_bounds;
+					break;
+				case VerificationObligationKind::ArithmeticFits:
+				case VerificationObligationKind::SignedDivisionFits:
+				case VerificationObligationKind::ConversionPreservesValue:
+				case VerificationObligationKind::AutomaticExtentFits:
+				case VerificationObligationKind::AutomaticAllocationFits:
+					++fn_rep.kind_overflow;
+					break;
+				case VerificationObligationKind::ShiftCountInRange:
+					++fn_rep.kind_shift;
+					break;
+				case VerificationObligationKind::DivisorNonzero:
+					++fn_rep.kind_div_zero;
+					break;
+				case VerificationObligationKind::FloatToIntFits:
+					++fn_rep.kind_float_to_int;
+					break;
+				case VerificationObligationKind::ConversionProducesValidEnum:
+					++fn_rep.kind_enum;
+					break;
+				case VerificationObligationKind::RequiresClause:
+					++fn_rep.kind_requires;
+					break;
+				case VerificationObligationKind::EnsuresClause:
+					++fn_rep.kind_ensures;
+					break;
+				case VerificationObligationKind::Assert:
+					++fn_rep.kind_assert;
+					break;
+				case VerificationObligationKind::LoopInvariant:
+				case VerificationObligationKind::StructInvariant:
+				case VerificationObligationKind::RefinementHolds:
+					++fn_rep.kind_invariant;
+					break;
+				case VerificationObligationKind::TerminationDecreases:
+					++fn_rep.kind_decreases;
+					break;
+				case VerificationObligationKind::PossibleCondition:
+				case VerificationObligationKind::NonredundantRequires:
+					++fn_rep.kind_other;
+					break;
+			}
+		}
+
+		void TallyWitnessKind(FunctionProofExplain& fn_rep, ProofWitnessKind kind)
+		{
+			switch (kind)
+			{
+				case ProofWitnessKind::IntervalArithmetic: ++fn_rep.witness_interval; break;
+				case ProofWitnessKind::FarkasTree: ++fn_rep.witness_farkas; break;
+				case ProofWitnessKind::RupProof: ++fn_rep.witness_rup; break;
+				case ProofWitnessKind::FloatInterval: ++fn_rep.witness_float; break;
+				case ProofWitnessKind::EnumMembership: ++fn_rep.witness_enum; break;
+				case ProofWitnessKind::ConstantEval: ++fn_rep.witness_const; break;
+				case ProofWitnessKind::DomainStep: ++fn_rep.witness_domain_step; break;
+			}
+		}
+
+		bool VerificationTypeHasSecret(
+			const VerificationModule& module,
+			VerificationTypeId        tid
+		)
+		{
+			for (unsigned depth = 0; depth < 16u && tid && tid.value < module.types.size(); ++depth)
+			{
+				const VerificationType& t = module.types[tid.value];
+				if (t.is_secret)
+					return true;
+				tid = t.element;
+			}
+			return false;
+		}
+
+		bool VerificationFunctionUsesSecret(
+			const VerificationModule&   module,
+			const VerificationFunction& fn
+		)
+		{
+			if (VerificationTypeHasSecret(module, fn.return_type))
+				return true;
+			for (const VerificationSymbol& sym: fn.symbols)
+				if (VerificationTypeHasSecret(module, sym.type))
+					return true;
+			for (const VerificationPlace& place: fn.places)
+				if (VerificationTypeHasSecret(module, place.type))
+					return true;
+			for (const VerificationValue& val: fn.values)
+				if (VerificationTypeHasSecret(module, val.type))
+					return true;
+			return false;
+		}
+
+		const char* CacheHitKindName(FunctionCacheHitKind kind)
+		{
+			switch (kind)
+			{
+				case FunctionCacheHitKind::Miss: return "miss";
+				case FunctionCacheHitKind::Memory: return "hit(mem)";
+				case FunctionCacheHitKind::Disk: return "hit(disk)";
+			}
+			return "miss";
+		}
+
 		void FinalizeAndVerifyKernelCertificate(
 			const VerificationModule& module,
 			const ProofOptions&       options,
@@ -22416,12 +22529,27 @@ namespace Rhenium
 			}
 		};
 
+		std::size_t spawned_workers = 0;
 		if (!uncached_slots.empty())
 		{
 			std::vector<SizedThread> workers;
 			workers.reserve(worker_count - 1);
 			for (std::size_t t = 1; t < worker_count; ++t)
-				workers.emplace_back(worker_loop);
+			{
+				try
+				{
+					workers.emplace_back(worker_loop);
+				}
+				catch (const std::system_error&)
+				{
+					break;
+				}
+				catch (const std::bad_alloc&)
+				{
+					break;
+				}
+			}
+			spawned_workers = workers.size();
 			worker_loop();
 			for (SizedThread& t: workers)
 				t.join();
@@ -22433,7 +22561,7 @@ namespace Rhenium
 		merged.checked                        = true;
 		merged.supported                      = true;
 		merged.cancelled                      = any_cancelled.load(std::memory_order_relaxed);
-		merged.statistics.worker_threads_used = worker_count;
+		merged.statistics.worker_threads_used = spawned_workers + 1;
 		if (base_prover.has_value())
 		{
 			const auto& bs = base_prover->Statistics();
@@ -22490,6 +22618,37 @@ namespace Rhenium
 				std::make_move_iterator(slot.certificate.obligations.begin()),
 				std::make_move_iterator(slot.certificate.obligations.end())
 			);
+			if (options.collect_explain)
+			{
+				const VerificationFunction& fn_info = module.functions[work[si]];
+				FunctionProofExplain        fn_rep;
+				fn_rep.name                  = std::string(module.String(fn_info.name));
+				fn_rep.is_global_initializer = fn_info.is_global_initializer;
+				fn_rep.uses_secret_types     = VerificationFunctionUsesSecret(module, fn_info);
+				fn_rep.cache_hit =
+					disk_hit[si]
+						? FunctionCacheHitKind::Disk
+						: (mem_hit[si] ? FunctionCacheHitKind::Memory : FunctionCacheHitKind::Miss);
+				fn_rep.candidate_obligations  = ob_count;
+				fn_rep.unresolved_obligations = slot.unresolved_count;
+				fn_rep.smt_queries            = slot.statistics.smt_queries;
+				fn_rep.smt_proved             = slot.statistics.smt_proved;
+				fn_rep.smt_cache_hits         = slot.statistics.smt_cache_hits;
+				for (std::size_t oi = 0; oi < ob_count; ++oi)
+				{
+					const ObligationCertificate& ob =
+						merged.certificate.obligations[ob_begin + oi];
+					TallyObligationKind(fn_rep, ob.kind);
+					TallyWitnessKind(fn_rep, ob.witness.kind);
+				}
+				for (std::size_t ui = 0; ui < out_count; ++ui)
+				{
+					const VerificationObligationOutcome& outc = merged.outcomes[out_begin + ui];
+					if (!outc.proved)
+						TallyObligationKind(fn_rep, outc.kind);
+				}
+				merged.function_reports.push_back(std::move(fn_rep));
+			}
 			merged.unresolved_count += slot.unresolved_count;
 			merged.supported = merged.supported && slot.supported;
 			merged.cancelled = merged.cancelled || slot.cancelled;
@@ -22553,6 +22712,42 @@ namespace Rhenium
 			fresh_opts.function_cache_dir.clear();
 			return ProveVerificationIR(module, fresh_opts);
 		}
+		if (options.collect_explain)
+		{
+			// Reconcile per-function proved vs rejected counts strictly against final
+			// ProofKernel outcomes so individually verified elementary obligations are
+			// preserved while rejected or unverified candidates are never reported as proved.
+			const KernelVerifyResult& kr        = merged.kernel_result;
+			const bool                kernel_ok = merged.complete && kr.ok;
+			const bool                exact_strict_domain_rejections =
+				pre_kernel_complete && options.strict_kernel
+				&& kr.rejected_obligations == kr.domain_step_present
+				&& kr.elementary_verified + kr.domain_step_present == kr.total_obligations;
+			const bool                all_cert_obligations_verified =
+				pre_kernel_complete && !options.strict_kernel && kr.rejected_obligations == 0
+				&& kr.elementary_verified + kr.domain_step_accepted == kr.total_obligations;
+			for (FunctionProofExplain& fn_rep: merged.function_reports)
+			{
+				if (kernel_ok || all_cert_obligations_verified)
+				{
+					fn_rep.proved_obligations   = fn_rep.candidate_obligations;
+					fn_rep.rejected_obligations = 0;
+				}
+				else if (exact_strict_domain_rejections)
+				{
+					fn_rep.rejected_obligations = fn_rep.witness_domain_step;
+					fn_rep.proved_obligations =
+						fn_rep.candidate_obligations > fn_rep.witness_domain_step
+							? (fn_rep.candidate_obligations - fn_rep.witness_domain_step)
+							: 0u;
+				}
+				else
+				{
+					fn_rep.proved_obligations   = 0;
+					fn_rep.rejected_obligations = 0;
+				}
+			}
+		}
 		// Persist newly proved function certificates ONLY AFTER live ProofKernel verification
 		// has succeeded on the complete module.
 		if (use_disk_cache && merged.complete && merged.kernel_result.ok
@@ -22607,5 +22802,301 @@ namespace Rhenium
 		ProofOptions options;
 		options.max_threads = max_threads;
 		return ProveVerificationIR(module, options);
+	}
+
+	namespace
+	{
+		struct ProofReportTotals
+		{
+			std::size_t total_proved     = 0;
+			std::size_t total_candidates = 0;
+			std::size_t total_rejected   = 0;
+			std::size_t total_unresolved = 0;
+			std::size_t total_cached     = 0;
+			std::size_t tot_interval     = 0;
+			std::size_t tot_farkas       = 0;
+			std::size_t tot_rup          = 0;
+			std::size_t tot_float        = 0;
+			std::size_t tot_enum         = 0;
+			std::size_t tot_const        = 0;
+			std::size_t tot_domain       = 0;
+			std::size_t tot_smt_queries  = 0;
+			std::size_t tot_smt_proved   = 0;
+			std::size_t tot_smt_hits     = 0;
+		};
+
+		ProofReportTotals SummarizeProofReport(const ProofExplainReport& report)
+		{
+			ProofReportTotals t;
+			for (const FunctionProofExplain& f: report.functions)
+			{
+				t.total_proved += f.proved_obligations;
+				t.total_candidates += f.candidate_obligations;
+				t.total_rejected += f.rejected_obligations;
+				t.total_unresolved += f.unresolved_obligations;
+				if (f.cache_hit != FunctionCacheHitKind::Miss)
+					++t.total_cached;
+				t.tot_interval += f.witness_interval;
+				t.tot_farkas += f.witness_farkas;
+				t.tot_rup += f.witness_rup;
+				t.tot_float += f.witness_float;
+				t.tot_enum += f.witness_enum;
+				t.tot_const += f.witness_const;
+				t.tot_domain += f.witness_domain_step;
+				t.tot_smt_queries += f.smt_queries;
+				t.tot_smt_proved += f.smt_proved;
+				t.tot_smt_hits += f.smt_cache_hits;
+			}
+			return t;
+		}
+	}  // namespace
+
+	std::string FormatProofExplainText(const ProofExplainReport& report)
+	{
+		const ProofReportTotals t                   = SummarizeProofReport(report);
+		const std::size_t       elementary_verified = report.kernel_elementary_verified;
+		const std::size_t       module_proved =
+			report.kernel_elementary_verified + report.kernel_domain_step_accepted;
+		const std::size_t       rejected_total =
+			std::max(report.rejected_obligations, t.total_rejected);
+		const std::size_t       unverified_candidates =
+			t.total_candidates > (module_proved + rejected_total)
+				? (t.total_candidates - (module_proved + rejected_total))
+				: 0u;
+		const bool              codegen_emitted_ok =
+			report.codegen_attempted && report.codegen_succeeded;
+
+		std::ostringstream out;
+		out.imbue(std::locale::classic());
+		out << "[rhenium:explain-proof] module="
+		    << (report.module_name.empty() ? "<unnamed>" : report.module_name)
+		    << " status=" << (report.proved ? "PROVED" : "FAILED") << " minimal_tcb=";
+		if (report.minimal_tcb_requested)
+		{
+			if (report.minimal_tcb_passed)
+				out << "PASS (0 prover-trusted steps)";
+			else
+				out << "FAIL (" << report.prover_trusted_steps << " prover-trusted steps, "
+				    << rejected_total << " rejected)";
+		}
+		else if (report.proved && report.prover_trusted_steps == 0)
+		{
+			out << "ready (0 prover-trusted steps)";
+		}
+		else
+		{
+			out << "not-enforced (" << report.prover_trusted_steps << " prover-trusted steps)";
+		}
+		if (codegen_emitted_ok)
+		{
+			out << " runtime_bounds_checks=0";
+			if (report.checked_exports)
+				out << " (checked_exports=enabled)";
+		}
+		else if (report.codegen_attempted && !report.codegen_succeeded)
+		{
+			out << " codegen=failed";
+		}
+		else if (report.codegen_eligible)
+		{
+			out << " codegen=not-run";
+		}
+		else
+		{
+			out << " codegen=refused";
+		}
+		out << '\n';
+
+		for (const FunctionProofExplain& f: report.functions)
+		{
+			out << "  fn " << (f.name.empty() ? "<unnamed>" : f.name);
+			if (f.is_global_initializer)
+				out << " [global_init]";
+			out << "  obligations=" << f.proved_obligations << " proved";
+			if (f.candidate_obligations > f.proved_obligations)
+				out << " (" << f.candidate_obligations << " candidate)";
+			if (f.rejected_obligations > 0)
+				out << " (" << f.rejected_obligations << " rejected)";
+			if (f.unresolved_obligations > 0)
+				out << " (" << f.unresolved_obligations << " unresolved)";
+			out << "  cache=" << CacheHitKindName(f.cache_hit);
+			if (f.uses_secret_types)
+				out << "  secret_flow=typechecked";
+			out << '\n';
+
+			out << "    kinds:     ";
+			bool any_kind = false;
+			auto emit_kv  = [&](const char* label, std::size_t val)
+			{
+				if (val == 0)
+					return;
+				if (any_kind)
+					out << ' ';
+				out << label << '=' << val;
+				any_kind = true;
+			};
+			emit_kv("bounds", f.kind_bounds);
+			emit_kv("overflow", f.kind_overflow);
+			emit_kv("shift", f.kind_shift);
+			emit_kv("div_zero", f.kind_div_zero);
+			emit_kv("float_to_int", f.kind_float_to_int);
+			emit_kv("enum", f.kind_enum);
+			emit_kv("requires", f.kind_requires);
+			emit_kv("ensures", f.kind_ensures);
+			emit_kv("assert", f.kind_assert);
+			emit_kv("invariant", f.kind_invariant);
+			emit_kv("decreases", f.kind_decreases);
+			emit_kv("other", f.kind_other);
+			if (!any_kind)
+				out << "none";
+			out << '\n';
+
+			out << "    witnesses: interval=" << f.witness_interval
+			    << " farkas=" << f.witness_farkas;
+			if (f.witness_rup > 0)
+				out << " rup=" << f.witness_rup;
+			if (f.witness_float > 0)
+				out << " float=" << f.witness_float;
+			if (f.witness_enum > 0)
+				out << " enum=" << f.witness_enum;
+			out << " const=" << f.witness_const
+			    << " domain_step=" << f.witness_domain_step
+			    << " smt=" << f.smt_proved << '/' << f.smt_queries;
+			if (f.smt_cache_hits > 0)
+				out << " (vc_cache_hits=" << f.smt_cache_hits << ')';
+			out << '\n';
+		}
+
+		out << "[rhenium:explain-proof] total: " << report.functions.size() << " functions ("
+		    << t.total_cached << " cached), " << module_proved << " proved obligations";
+		if (unverified_candidates > 0)
+			out << " (" << unverified_candidates << " unverified candidates)";
+		if (rejected_total > 0)
+			out << " (" << rejected_total << " rejected)";
+		if (t.total_unresolved > 0)
+			out << " (" << t.total_unresolved << " unresolved)";
+		out << ", elementary_verified=" << elementary_verified
+		    << " [interval=" << t.tot_interval
+		    << ", farkas=" << t.tot_farkas
+		    << ", rup=" << t.tot_rup
+		    << ", float=" << t.tot_float
+		    << ", enum=" << t.tot_enum
+		    << ", const=" << t.tot_const
+		    << "], domain_step=" << t.tot_domain
+		    << ", smt=" << t.tot_smt_proved << '/' << t.tot_smt_queries;
+		if (t.tot_smt_hits > 0)
+			out << " (vc_cache_hits=" << t.tot_smt_hits << ')';
+		if (codegen_emitted_ok)
+		{
+			out << "; 0 compiler-inserted runtime bounds checks";
+			if (report.checked_exports)
+				out << " in proved kernel bodies (--checked-exports C-boundary wrappers enabled)";
+		}
+		else if (report.codegen_attempted && !report.codegen_succeeded)
+		{
+			out << "; codegen failed";
+		}
+		else if (report.codegen_eligible)
+		{
+			out << "; 0 compiler-inserted runtime bounds checks required by proof (check-only; "
+			       "codegen not run)";
+		}
+		else
+		{
+			out << "; codegen refused";
+		}
+		out << '\n';
+		return out.str();
+	}
+
+	std::string FormatProofExplainJson(const ProofExplainReport& report)
+	{
+		const ProofReportTotals t                   = SummarizeProofReport(report);
+		const std::size_t       elementary_verified = report.kernel_elementary_verified;
+		const std::size_t       module_proved =
+			report.kernel_elementary_verified + report.kernel_domain_step_accepted;
+		const std::size_t       rejected_total =
+			std::max(report.rejected_obligations, t.total_rejected);
+		const bool              codegen_emitted_ok =
+			report.codegen_attempted && report.codegen_succeeded;
+
+		std::ostringstream out;
+		out.imbue(std::locale::classic());
+		out << "{\"kind\":\"explain-proof\",\"module\":";
+		AppendJsonString(out, report.module_name.empty() ? "<unnamed>" : report.module_name);
+		out << ",\"status\":\"" << (report.proved ? "proved" : "failed")
+		    << "\",\"codegen_eligible\":" << (report.codegen_eligible ? "true" : "false")
+		    << ",\"codegen_succeeded\":";
+		if (!report.codegen_attempted)
+			out << "null";
+		else
+			out << (report.codegen_succeeded ? "true" : "false");
+		out << ",\"checked_exports\":" << (report.checked_exports ? "true" : "false")
+		    << ",\"kernel_verified\":" << (report.kernel_verified ? "true" : "false")
+		    << ",\"minimal_tcb_requested\":" << (report.minimal_tcb_requested ? "true" : "false")
+		    << ",\"minimal_tcb_passed\":" << (report.minimal_tcb_passed ? "true" : "false")
+		    << ",\"prover_trusted_steps\":" << report.prover_trusted_steps
+		    << ",\"rejected_obligations\":" << rejected_total
+		    << ",\"proof_requires_runtime_bounds_checks\":"
+		    << (report.codegen_eligible ? "false" : "null")
+		    << ",\"kernel_runtime_bounds_checks\":"
+		    << (codegen_emitted_ok ? "0" : "null")
+		    << ",\"totals\":{\"functions\":" << report.functions.size()
+		    << ",\"functions_cached\":" << t.total_cached
+		    << ",\"obligations_proved\":" << module_proved
+		    << ",\"obligations_candidate\":" << t.total_candidates
+		    << ",\"obligations_rejected\":" << rejected_total
+		    << ",\"obligations_unresolved\":" << t.total_unresolved
+		    << ",\"elementary_verified\":" << elementary_verified
+		    << ",\"witnesses\":{\"interval\":" << t.tot_interval
+		    << ",\"farkas\":" << t.tot_farkas
+		    << ",\"rup\":" << t.tot_rup
+		    << ",\"float\":" << t.tot_float
+		    << ",\"enum\":" << t.tot_enum
+		    << ",\"const\":" << t.tot_const
+		    << ",\"domain_step\":" << t.tot_domain << "}"
+		    << ",\"smt\":{\"queries\":" << t.tot_smt_queries
+		    << ",\"proved\":" << t.tot_smt_proved
+		    << ",\"cache_hits\":" << t.tot_smt_hits << "}}"
+		    << ",\"functions\":[";
+		for (std::size_t i = 0; i < report.functions.size(); ++i)
+		{
+			const FunctionProofExplain& f = report.functions[i];
+			if (i != 0)
+				out << ',';
+			out << "{\"name\":";
+			AppendJsonString(out, f.name.empty() ? "<unnamed>" : f.name);
+			out << ",\"is_global_initializer\":" << (f.is_global_initializer ? "true" : "false")
+			    << ",\"cache\":\"" << CacheHitKindName(f.cache_hit)
+			    << "\",\"uses_secret_types\":" << (f.uses_secret_types ? "true" : "false")
+			    << ",\"obligations_proved\":" << f.proved_obligations
+			    << ",\"obligations_candidate\":" << f.candidate_obligations
+			    << ",\"obligations_rejected\":" << f.rejected_obligations
+			    << ",\"obligations_unresolved\":" << f.unresolved_obligations
+			    << ",\"kinds\":{\"bounds\":" << f.kind_bounds
+			    << ",\"overflow\":" << f.kind_overflow
+			    << ",\"shift\":" << f.kind_shift
+			    << ",\"div_zero\":" << f.kind_div_zero
+			    << ",\"float_to_int\":" << f.kind_float_to_int
+			    << ",\"enum\":" << f.kind_enum
+			    << ",\"requires\":" << f.kind_requires
+			    << ",\"ensures\":" << f.kind_ensures
+			    << ",\"assert\":" << f.kind_assert
+			    << ",\"invariant\":" << f.kind_invariant
+			    << ",\"decreases\":" << f.kind_decreases
+			    << ",\"other\":" << f.kind_other << "}"
+			    << ",\"witnesses\":{\"interval\":" << f.witness_interval
+			    << ",\"farkas\":" << f.witness_farkas
+			    << ",\"rup\":" << f.witness_rup
+			    << ",\"float\":" << f.witness_float
+			    << ",\"enum\":" << f.witness_enum
+			    << ",\"const\":" << f.witness_const
+			    << ",\"domain_step\":" << f.witness_domain_step << "}"
+			    << ",\"smt\":{\"queries\":" << f.smt_queries
+			    << ",\"proved\":" << f.smt_proved
+			    << ",\"cache_hits\":" << f.smt_cache_hits << "}}";
+		}
+		out << "]}";
+		return out.str();
 	}
 }  // namespace Rhenium

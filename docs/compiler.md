@@ -177,11 +177,66 @@ small maximum byte count. Whole-stack availability requires target probing and
 call-chain/recursion summaries and is intentionally a separate resource-proof
 problem.
 
-The target implementation initializes x86 and AArch64 backends and currently
-requires a 64-bit target data layout, matching the implemented `usize`/`isize`
-model. With no target option it uses LLVM's host triple. `--target TRIPLE`
-selects another initialized 64-bit target; object-only cross compilation does
-not invoke a host linker.
+The target implementation initializes x86-64, AArch64, and (when built into the
+linked LLVM libraries) RISC-V 64 backends, and requires a 64-bit target data
+layout matching the implemented `usize`/`isize` model. With no target option it
+uses LLVM's host triple. `--target TRIPLE` selects another initialized 64-bit
+target; object-only cross compilation does not invoke a host linker.
+
+## Freestanding and bare-metal targets
+
+Because Rhenium compiles verified modules directly to relocatable native objects
+without a garbage collector, unwinder, or language support library, pure kernels
+using integer arithmetic, slices, endian/bit builtins, integer SIMD operations,
+and `secret` constant-time primitives (such as `read_be32`, `adler32`,
+`binary_search`, and `ct_select`) cross-compile to freestanding 64-bit ELF
+targets with zero undefined external symbols (`nm -u` empty):
+
+- `aarch64-none-elf` (AAPCS64, 64-bit ARM bare-metal ELF)
+- `riscv64-unknown-elf` (RV64 psABI with `signext` on 32-bit integers; when
+  `--mcpu` and `--mattr` are omitted, defaults to `generic-rv64` with
+  `+m,+a,+c` (`RV64IMAC`, `lp64` soft-float ABI) so 32/64-bit integer
+  multiply/divide lower without compiler-rt helpers; passing explicit `--mcpu`
+  or `--mattr` preserves exact CPU/ABI selection, e.g. `--mattr=+m,+a,+f,+d,+c`
+  for `lp64d` hardware floating point)
+- `x86_64-unknown-none-elf` (64-bit x86 bare-metal ELF, emitting `noredzone` on
+  every generated function definition including compiler-synthesized helpers
+  for interrupt-safe kernel/firmware stacks)
+
+Pair `--target=<triple>` with `--no-abort-alloc`, `--max-stack-bytes=<N>`,
+`--minimal-tcb`, `--emit-obj`, `--emit-header`, and `--emit-certificate` to
+produce auditable firmware objects:
+
+```bash
+rheniumc -O2 --target=aarch64-none-elf \
+  --no-abort-alloc --max-stack-bytes=256 --minimal-tcb \
+  --emit-obj=kernels.o --emit-header=kernels.h --emit-certificate=kernels.rhcert \
+  kernels.rhn
+rhenium-verify-cert --minimal-tcb kernels.rhcert
+```
+
+Note the scope of each guarantee:
+
+- `--no-abort-alloc` forbids bare infallible `T[n]` arrays (eliminating `@abort`
+  calls), while fallible `T[n] buf else { ... }` still calls `calloc`/`free` if
+  used; omit runtime arrays entirely for zero-allocator firmware.
+- `--max-stack-bytes=N` enforces a static source-level call-graph stack frame
+  estimate (base frame + locals/inlined callees); validate final machine-code
+  stack usage with target toolchain analysis for hard real-time budgets.
+- Target-dependent helper and math-library lowering follows standard freestanding
+  LLVM rules: bulk memory copies (`memcpy`/`memset`/`memmove`), 128-bit
+  division (`__udivti3`), soft-float arithmetic on `RV64IMAC` (`__adddf3`), and
+  floating-point builtins without a baseline hardware instruction on the chosen
+  target features (such as `vfma` -> `fmaf`, `round` -> `round`, `floor` ->
+  `floor`) emit standard compiler-rt/libgcc or libm calls. Use
+  `--explain-codegen` (`object_undefined_symbols`) or `nm -u` to verify the
+  exact symbol footprint of any emitted object.
+
+Non-64-bit targets (32/16-bit architectures such as `thumbv7em-none-eabi`,
+`riscv32-unknown-elf`, `i686-unknown-none-elf`, `arm64_32-apple-watchos`, and
+ILP32/x32 environments such as `aarch64-unknown-linux-gnu_ilp32`) are rejected
+fail-closed before proving or object emission because `usize` and `isize` are
+fixed at 64 bits across type checking, VerificationIR, and the proof kernel.
 
 ## Driver and linking
 
@@ -263,6 +318,37 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--cfg NAME[=true|false]`, `-D NAME[=true|false]`: define a compile-time
   `cfg("NAME")` boolean flag (default `true` when `=value` is omitted);
 - `--diagnostics=text|json`: select human-readable or JSON diagnostics;
+- `--explain-proof[=text|json]`: print a read-only per-function verification
+  summary to stderr showing kernel-accepted vs. rejected/unresolved obligations,
+  breakdown by obligation kind (`bounds`, `overflow`, `shift`, `div_zero`,
+  `float_to_int`, `enum`, `requires`, `ensures`, `assert`, `invariant`,
+  `decreases`), frontend `secret` type-presence status, witness tier breakdown
+  (`interval`, `farkas`, `rup`, `float`, `enum`, `const`, `domain_step`, plus
+  Tier-2 SMT activity and function cache hit/miss), `--minimal-tcb` status,
+  proof eligibility (`codegen_eligible`) vs. actual codegen completion
+  (`codegen_succeeded`), and post-codegen confirmation of
+  `0 compiler-inserted runtime bounds checks` in proved kernel bodies
+  (`kernel_runtime_bounds_checks: 0` when codegen succeeds, `null` in
+  `--check` or on failure, noting `--checked-exports` C-boundary wrappers
+  separately when enabled); works with `--check`, `--emit-obj`, `--minimal-tcb`,
+  and `--proof-cache-dir` without affecting emitted objects or proof soundness;
+- `--explain-codegen[=text|json]`: print a read-only per-function post-opt LLVM
+  IR summary to stderr showing optimization level, target triple, effective ABI
+  (`sysv64`, `aapcs64`, `lp64`, `lp64f`, `lp64d`, etc.), resolved CPU and
+  target feature overrides, observed annotation counts (`nuw`, `nsw`, `noalias`
+  parameters, `!range` metadata, `udiv exact`/`sdiv exact`, branchless `secret`
+  `ct_select` barriers), emitted trap intrinsics
+  (`llvm.trap`/`llvm.ubsantrap`), IR external declarations, LLVM memory
+  intrinsics, and—for emitted ELF64 objects (little- or big-endian)—actual
+  object-level `SHT_SYMTAB` undefined symbols; cannot be combined with
+  `--check` and produces byte-identical `.o` files. Any JSON mode
+  (`--diagnostics=json`, `--explain-proof=json`, `--explain-codegen=json`)
+  emits a single valid RFC 8259 JSON document (`{"ok":...,"diagnostics":[...]}`
+  plus `"explain_proof"` / `"explain_codegen"` for single-file builds or
+  `"explain_proof_units"` / `"explain_codegen_units"` arrays for multi-file
+  builds) on stderr; bare `--explain-proof` / `--explain-codegen` automatically
+  emit JSON when paired with a JSON flag, while combining any JSON flag with
+  explicit `=text` anywhere on the command line is rejected with exit status 2;
 - `--smt-solver=...`, `--smt-rlimit=N`, `--proof-cache=PATH`,
   `--proof-cache-dir=DIR`: configure Tier-2 SMT fallback, per-VC cache file,
   and persistent SHA-256 content-addressed per-function proof cache directory

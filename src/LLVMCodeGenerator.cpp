@@ -15,16 +15,29 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
+#include <locale>
 #include <memory>
+#include <mutex>
 #include <queue>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace Rhenium
 {
@@ -83,6 +96,1223 @@ namespace Rhenium
 			}
 		};
 
+		std::string LowerAscii(std::string_view text)
+		{
+			std::string out;
+			out.reserve(text.size());
+			for (char ch: text)
+				out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+			return out;
+		}
+
+		std::string TripleArchLower(std::string_view triple)
+		{
+			const std::size_t dash = triple.find('-');
+			return LowerAscii(dash == std::string_view::npos ? triple : triple.substr(0, dash));
+		}
+
+		bool MatchesPrefixWithOptionalVersion(std::string_view seg, std::string_view prefix)
+		{
+			if (seg == prefix)
+				return true;
+			if (seg.size() <= prefix.size() || seg.rfind(prefix, 0) != 0)
+				return false;
+			const char next = seg[prefix.size()];
+			return next >= '0' && next <= '9';
+		}
+
+		bool EndsWith(std::string_view s, std::string_view suf)
+		{
+			return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+		}
+
+		bool IsX86Triple(std::string_view triple)
+		{
+			const std::string arch = TripleArchLower(triple);
+			return arch == "x86_64" || arch == "amd64" || arch == "x86_64h" || arch == "i386"
+			    || arch == "i686";
+		}
+
+		bool IsAArch64Triple(std::string_view triple)
+		{
+			const std::string arch = TripleArchLower(triple);
+			return arch == "aarch64" || arch == "aarch64_be" || arch == "arm64"
+			    || arch == "arm64e";
+		}
+
+		bool IsRISCV64Triple(std::string_view triple)
+		{
+			const std::string arch = TripleArchLower(triple);
+			return arch == "riscv64";
+		}
+
+		bool IsWindowsTriple(std::string_view triple)
+		{
+			const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(triple);
+			return parsed.os == "windows" || parsed.os == "uefi";
+		}
+
+		bool IsBareMetalTriple(std::string_view triple)
+		{
+			const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(triple);
+			return parsed.valid && parsed.os == "none";
+		}
+
+		bool IsRiscV64HostedDoubleFloatTarget(std::string_view triple)
+		{
+			const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(triple);
+			return parsed.valid && parsed.os != "none" && parsed.os != "vxworks";
+		}
+
+		bool NormalizedTripleMatchesCanonical(
+			const CanonicalTargetTriple& raw,
+			const CanonicalTargetTriple& norm
+		)
+		{
+			if (!raw.valid || !norm.valid)
+				return false;
+			if (raw.arch != norm.arch || raw.os != norm.os || raw.format != norm.format)
+				return false;
+			if (!raw.abi.empty() && !norm.abi.empty() && raw.abi != norm.abi)
+				return false;
+			return true;
+		}
+
+		// Sorted CPU and subtarget feature tables for supported 64-bit LLVM backends.
+		// Used to validate user-supplied `--mcpu` / `--mattr` BEFORE `LLVMCreateTargetMachine`
+		// so invalid/32-bit CPUs and incompatible subtarget combinations become structured
+		// diagnostics and unrecognized user features emit structured `Warning`s without raw
+		// stderr writes.
+		constexpr std::string_view kX8664ValidCpus[] = {
+			"alderlake", "amdfam10", "arrowlake", "arrowlake-s", "arrowlake_s", "athlon-fx",
+			"athlon64", "athlon64-sse3", "atom", "atom_sse4_2", "atom_sse4_2_movbe", "barcelona",
+			"bdver1", "bdver2", "bdver3", "bdver4", "bonnell", "broadwell", "btver1", "btver2",
+			"cannonlake", "cascadelake", "clearwaterforest", "cooperlake", "core-avx-i",
+			"core-avx2", "core2", "core_2_duo_sse4_1", "core_2_duo_ssse3", "core_2nd_gen_avx",
+			"core_3rd_gen_avx", "core_4th_gen_avx", "core_4th_gen_avx_tsx", "core_5th_gen_avx",
+			"core_5th_gen_avx_tsx", "core_aes_pclmulqdq", "core_i7_sse4_2", "corei7",
+			"corei7-avx", "diamondrapids", "emeraldrapids", "generic", "goldmont", "goldmont-plus",
+			"goldmont_plus", "gracemont", "grandridge", "graniterapids", "graniterapids-d",
+			"graniterapids_d", "haswell", "icelake-client", "icelake-server", "icelake_client",
+			"icelake_server", "ivybridge", "k8", "k8-sse3", "knl", "knm", "lunarlake",
+			"meteorlake", "mic_avx512", "nehalem", "nocona", "opteron", "opteron-sse3",
+			"pantherlake", "penryn", "raptorlake", "rocketlake", "sandybridge", "sapphirerapids",
+			"sierraforest", "silvermont", "skx", "skylake", "skylake-avx512", "skylake_avx512",
+			"slm", "tigerlake", "tremont", "westmere", "x86-64", "x86-64-v2", "x86-64-v3",
+			"x86-64-v4", "znver1", "znver2", "znver3", "znver4", "znver5",
+		};
+
+		constexpr std::string_view kX8632OnlyCpus[] = {
+			"athlon", "athlon-4", "athlon-mp", "athlon-tbird", "athlon-xp", "c3", "c3-2", "geode",
+			"i386", "i486", "i586", "i686", "k6", "k6-2", "k6-3", "lakemont", "pentium",
+			"pentium-m", "pentium-mmx", "pentium2", "pentium3", "pentium3m", "pentium4",
+			"pentium4m", "pentium_4", "pentium_4_sse3", "pentium_ii", "pentium_iii",
+			"pentium_iii_no_xmm_regs", "pentium_m", "pentium_mmx", "pentium_pro", "pentiumpro",
+			"prescott", "winchip-c6", "winchip2", "yonah",
+		};
+
+		constexpr std::string_view kAArch64ValidCpus[] = {
+			"a64fx", "ampere1", "ampere1a", "ampere1b", "apple-a10", "apple-a11", "apple-a12",
+			"apple-a13", "apple-a14", "apple-a15", "apple-a16", "apple-a17", "apple-a18",
+			"apple-a7", "apple-a8", "apple-a9", "apple-m1", "apple-m2", "apple-m3", "apple-m4",
+			"apple-s10", "apple-s4", "apple-s5", "apple-s6", "apple-s7", "apple-s8", "apple-s9",
+			"carmel", "cobalt-100", "cortex-a320", "cortex-a34", "cortex-a35", "cortex-a510",
+			"cortex-a520", "cortex-a520ae", "cortex-a53", "cortex-a55", "cortex-a57", "cortex-a65",
+			"cortex-a65ae", "cortex-a710", "cortex-a715", "cortex-a72", "cortex-a720",
+			"cortex-a720ae", "cortex-a725", "cortex-a73", "cortex-a75", "cortex-a76",
+			"cortex-a76ae", "cortex-a77", "cortex-a78", "cortex-a78ae", "cortex-a78c",
+			"cortex-r82", "cortex-r82ae", "cortex-x1", "cortex-x1c", "cortex-x2", "cortex-x3",
+			"cortex-x4", "cortex-x925", "cyclone", "exynos-m3", "exynos-m4", "exynos-m5",
+			"falkor", "fujitsu-monaka", "gb10", "generic", "grace", "kryo", "neoverse-512tvb",
+			"neoverse-e1", "neoverse-n1", "neoverse-n2", "neoverse-n3", "neoverse-v1",
+			"neoverse-v2", "neoverse-v3", "neoverse-v3ae", "olympus", "oryon-1", "saphira",
+			"thunderx", "thunderx2t99", "thunderx3t110", "thunderxt81", "thunderxt83",
+			"thunderxt88", "tsv110",
+		};
+
+		constexpr std::string_view kRiscV64ValidCpus[] = {
+			"andes-ax25", "andes-ax45", "andes-ax45mpv", "andes-nx45", "generic", "generic-rv64",
+			"mips-p8700", "rocket-rv64", "sifive-p450", "sifive-p470", "sifive-p550",
+			"sifive-p670", "sifive-p870", "sifive-s21", "sifive-s51", "sifive-s54", "sifive-s76",
+			"sifive-u54", "sifive-u74", "sifive-x280", "sifive-x390", "spacemit-x60",
+			"syntacore-scr3-rv64", "syntacore-scr4-rv64", "syntacore-scr5-rv64", "syntacore-scr7",
+			"tt-ascalon-d8", "veyron-v1", "xiangshan-kunminghu", "xiangshan-nanhu",
+		};
+
+		constexpr std::string_view kRiscV32OnlyCpus[] = {
+			"andes-45-series", "andes-a25", "andes-a45", "andes-n45", "generic-ooo",
+			"generic-rv32", "rocket", "rocket-rv32", "rp2350-hazard3", "sifive-7-series",
+			"sifive-e20", "sifive-e21", "sifive-e24", "sifive-e31", "sifive-e34", "sifive-e76",
+			"syntacore-scr1-base", "syntacore-scr1-max", "syntacore-scr3-rv32",
+			"syntacore-scr4-rv32", "syntacore-scr5-rv32",
+		};
+
+		constexpr std::string_view kX86KnownFeatures[] = {
+			"16bit-mode", "32bit-mode", "64bit", "64bit-mode", "adx", "aes",
+			"allow-light-256-bit", "amx-avx512", "amx-bf16", "amx-complex", "amx-fp16", "amx-fp8",
+			"amx-int8", "amx-movrs", "amx-tf32", "amx-tile", "amx-transpose", "avx", "avx10.1-256",
+			"avx10.1-512", "avx10.2-256", "avx10.2-512", "avx2", "avx512bf16", "avx512bitalg",
+			"avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512fp16", "avx512ifma",
+			"avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni", "avx512vp2intersect",
+			"avx512vpopcntdq", "avxifma", "avxneconvert", "avxvnni", "avxvnniint16", "avxvnniint8",
+			"bmi", "bmi2", "branch-hint", "branchfusion", "ccmp", "cf", "cldemote", "clflushopt",
+			"clwb", "clzero", "cmov", "cmpccxadd", "crc32", "cx16", "cx8", "egpr", "enqcmd",
+			"ermsb", "evex512", "f16c", "false-deps-getmant", "false-deps-lzcnt-tzcnt",
+			"false-deps-mulc", "false-deps-mullq", "false-deps-perm", "false-deps-popcnt",
+			"false-deps-range", "fast-11bytenop", "fast-15bytenop", "fast-7bytenop", "fast-bextr",
+			"fast-dpwssd", "fast-gather", "fast-hops", "fast-imm16", "fast-lzcnt", "fast-movbe",
+			"fast-scalar-fsqrt", "fast-scalar-shift-masks", "fast-shld-rotate",
+			"fast-variable-crosslane-shuffle", "fast-variable-perlane-shuffle",
+			"fast-vector-fsqrt", "fast-vector-shift-masks", "faster-shift-than-shuffle", "fma",
+			"fma4", "fsgsbase", "fsrm", "fxsr", "gfni", "harden-sls-ijmp", "harden-sls-ret",
+			"hreset", "idivl-to-divb", "idivq-to-divl", "inline-asm-use-gpr32", "invpcid", "kl",
+			"lea-sp", "lea-uses-ag", "lvi-cfi", "lvi-load-hardening", "lwp", "lzcnt",
+			"macrofusion", "mmx", "movbe", "movdir64b", "movdiri", "movrs", "mwaitx", "ndd", "nf",
+			"no-bypass-delay", "no-bypass-delay-blend", "no-bypass-delay-mov",
+			"no-bypass-delay-shuffle", "nopl", "pad-short-functions", "pclmul", "pconfig", "pku",
+			"popcnt", "ppx", "prefer-128-bit", "prefer-256-bit", "prefer-mask-registers",
+			"prefer-movmsk-over-vtest", "prefer-no-gather", "prefer-no-scatter", "prefetchi",
+			"prfchw", "ptwrite", "push2pop2", "raoint", "rdpid", "rdpru", "rdrnd", "rdseed",
+			"retpoline", "retpoline-external-thunk", "retpoline-indirect-branches",
+			"retpoline-indirect-calls", "rtm", "sahf", "sbb-dep-breaking", "serialize", "seses",
+			"sgx", "sha", "sha512", "shstk", "slow-3ops-lea", "slow-incdec", "slow-lea",
+			"slow-pmaddwd", "slow-pmulld", "slow-shld", "slow-two-mem-ops",
+			"slow-unaligned-mem-16", "slow-unaligned-mem-32", "sm3", "sm4", "soft-float", "sse",
+			"sse-unaligned-mem", "sse2", "sse3", "sse4.1", "sse4.2", "sse4a", "ssse3",
+			"tagged-globals", "tbm", "tsxldtrk", "tuning-fast-imm-vector-shift", "uintr",
+			"use-glm-div-sqrt-costs", "use-slm-arith-costs", "usermsr", "vaes", "vpclmulqdq",
+			"vzeroupper", "waitpkg", "wbnoinvd", "widekl", "x87", "xop", "xsave", "xsavec",
+			"xsaveopt", "xsaves", "zu",
+		};
+
+		constexpr std::string_view kAArch64KnownFeatures[] = {
+			"CONTEXTIDREL2", "a320", "a35", "a510", "a520", "a520ae", "a53", "a55", "a57",
+			"a64fx", "a65", "a710", "a715", "a72", "a720", "a720ae", "a73", "a75", "a76", "a77",
+			"a78", "a78ae", "a78c", "addr-lsl-slow-14", "aes", "aggressive-fma", "all",
+			"alternate-sextload-cvt-f32-pattern", "altnzcv", "alu-lsl-fast", "am", "ampere1",
+			"ampere1a", "ampere1b", "amvs", "apple-a10", "apple-a11", "apple-a12", "apple-a13",
+			"apple-a14", "apple-a15", "apple-a16", "apple-a17", "apple-a7", "apple-m4",
+			"arith-bcc-fusion", "arith-cbz-fusion", "ascend-store-address", "avoid-ldapur",
+			"balance-fp-ops", "bf16", "brbe", "bti", "call-saved-x10", "call-saved-x11",
+			"call-saved-x12", "call-saved-x13", "call-saved-x14", "call-saved-x15",
+			"call-saved-x18", "call-saved-x8", "call-saved-x9", "carmel", "ccdp", "ccidx", "ccpp",
+			"chk", "clrbhb", "cmp-bcc-fusion", "cmpbr", "complxnum", "cortex-a725", "cortex-r82",
+			"cortex-r82ae", "cortex-x1", "cortex-x2", "cortex-x3", "cortex-x4", "cortex-x925",
+			"cpa", "crc", "crypto", "cssc", "d128", "disable-fast-inc-vl",
+			"disable-latency-sched-heuristic", "disable-ldp", "disable-stp", "dit", "dotprod",
+			"ecv", "el2vmsa", "el3", "enable-select-opt", "ete", "execute-only",
+			"exynos-cheap-as-move", "exynosm3", "exynosm4", "f32mm", "f64mm", "f8f16mm",
+			"f8f32mm", "falkor", "faminmax", "fgt", "fix-cortex-a53-835769", "flagm", "fmv",
+			"force-32bit-jump-tables", "fp-armv8", "fp16fml", "fp8", "fp8dot2", "fp8dot4",
+			"fp8fma", "fpac", "fprcvt", "fptoint", "fujitsu-monaka", "fullfp16", "fuse-address",
+			"fuse-addsub-2reg-const1", "fuse-adrp-add", "fuse-aes", "fuse-arith-logic",
+			"fuse-crypto-eor", "fuse-csel", "fuse-literals", "gcs", "harden-sls-blr",
+			"harden-sls-nocomdat", "harden-sls-retbr", "hbc", "hcx", "i8mm", "ite", "jsconv",
+			"kryo", "ldp-aligned-only", "lor", "ls64", "lse", "lse128", "lse2", "lsfe", "lsui",
+			"lut", "mec", "mops", "mpam", "mte", "neon", "neoverse512tvb", "neoversee1",
+			"neoversen1", "neoversen2", "neoversen3", "neoversev1", "neoversev2", "neoversev3",
+			"neoversev3AE", "nmi", "no-bti-at-return-twice", "no-neg-immediates",
+			"no-sve-fp-ld1r", "no-zcz-fp", "nv", "occmo", "olympus", "oryon-1", "outline-atomics",
+			"pan", "pan-rwv", "pauth", "pauth-lr", "pcdphint", "perfmon", "pops",
+			"predictable-select-expensive", "predres", "prfm-slc-target", "rand", "ras", "rasv2",
+			"rcpc", "rcpc-immo", "rcpc3", "rdm", "reserve-lr-for-ra", "reserve-x1", "reserve-x10",
+			"reserve-x11", "reserve-x12", "reserve-x13", "reserve-x14", "reserve-x15",
+			"reserve-x18", "reserve-x2", "reserve-x20", "reserve-x21", "reserve-x22",
+			"reserve-x23", "reserve-x24", "reserve-x25", "reserve-x26", "reserve-x27",
+			"reserve-x28", "reserve-x3", "reserve-x4", "reserve-x5", "reserve-x6", "reserve-x7",
+			"reserve-x9", "rme", "saphira", "sb", "sel2", "sha2", "sha3",
+			"slow-misaligned-128store", "slow-paired-128", "slow-strqro-store", "sm4", "sme",
+			"sme-b16b16", "sme-f16f16", "sme-f64f64", "sme-f8f16", "sme-f8f32", "sme-fa64",
+			"sme-i16i64", "sme-lutv2", "sme-mop4", "sme-tmop", "sme2", "sme2p1", "sme2p2", "spe",
+			"spe-eef", "specres2", "specrestrict", "ssbs", "ssve-aes", "ssve-bitperm",
+			"ssve-fexpa", "ssve-fp8dot2", "ssve-fp8dot4", "ssve-fp8fma", "store-pair-suppress",
+			"stp-aligned-only", "strict-align", "sve", "sve-aes", "sve-aes2", "sve-b16b16",
+			"sve-bfscale", "sve-bitperm", "sve-f16f32mm", "sve-sha3", "sve-sm4", "sve2",
+			"sve2-aes", "sve2-bitperm", "sve2-sha3", "sve2-sm4", "sve2p1", "sve2p2",
+			"tagged-globals", "the", "thunderx", "thunderx2t99", "thunderx3t110", "thunderxt81",
+			"thunderxt83", "thunderxt88", "tlb-rmi", "tlbiw", "tme", "tpidr-el1", "tpidr-el2",
+			"tpidr-el3", "tpidrro-el0", "tracev8.4", "trbe", "tsv110", "uaops",
+			"use-experimental-zeroing-pseudos", "use-fixed-over-scalable-if-equal-cost",
+			"use-postra-scheduler", "use-reciprocal-square-root", "v8.1a", "v8.2a", "v8.3a",
+			"v8.4a", "v8.5a", "v8.6a", "v8.7a", "v8.8a", "v8.9a", "v8a", "v8r", "v9.1a", "v9.2a",
+			"v9.3a", "v9.4a", "v9.5a", "v9.6a", "v9a", "vh", "wfxt", "xs", "zcm-fpr32",
+			"zcm-fpr64", "zcm-gpr32", "zcm-gpr64", "zcz", "zcz-fp-workaround", "zcz-gp",
+		};
+
+		constexpr std::string_view kRiscV64KnownFeatures[] = {
+			"32bit", "64bit", "a", "andes45", "auipc-addi-fusion", "b", "c",
+			"conditional-cmv-fusion", "d", "disable-latency-sched-heuristic", "dlen-factor-2", "e",
+			"exact-asm", "experimental", "experimental-p", "experimental-rvm23u32",
+			"experimental-smctr", "experimental-ssctr", "experimental-svukte", "experimental-xqccmp",
+			"experimental-xqcia", "experimental-xqciac", "experimental-xqcibi",
+			"experimental-xqcibm", "experimental-xqcicli", "experimental-xqcicm",
+			"experimental-xqcics", "experimental-xqcicsr", "experimental-xqciint",
+			"experimental-xqciio", "experimental-xqcilb", "experimental-xqcili",
+			"experimental-xqcilia", "experimental-xqcilo", "experimental-xqcilsm",
+			"experimental-xqcisim", "experimental-xqcisls", "experimental-xqcisync",
+			"experimental-xrivosvisni", "experimental-xrivosvizip", "experimental-xsfmclic",
+			"experimental-xsfsclic", "experimental-zalasr", "experimental-zicfilp",
+			"experimental-zicfiss", "experimental-zvbc32e", "experimental-zvkgs",
+			"experimental-zvqdotq", "f", "forced-atomics", "h", "i", "ld-add-fusion",
+			"log-vrgather", "lui-addi-fusion", "m", "mips-p8700", "no-default-unroll",
+			"no-sink-splat-operands", "no-trailing-seq-cst-fence",
+			"optimized-nf2-segment-load-store", "optimized-nf3-segment-load-store",
+			"optimized-nf4-segment-load-store", "optimized-nf5-segment-load-store",
+			"optimized-nf6-segment-load-store", "optimized-nf7-segment-load-store",
+			"optimized-nf8-segment-load-store", "optimized-zero-stride-load",
+			"predictable-select-expensive", "prefer-vsetvli-over-read-vlenb", "prefer-w-inst", "q",
+			"relax", "reserve-x1", "reserve-x10", "reserve-x11", "reserve-x12", "reserve-x13",
+			"reserve-x14", "reserve-x15", "reserve-x16", "reserve-x17", "reserve-x18",
+			"reserve-x19", "reserve-x2", "reserve-x20", "reserve-x21", "reserve-x22",
+			"reserve-x23", "reserve-x24", "reserve-x25", "reserve-x26", "reserve-x27",
+			"reserve-x28", "reserve-x29", "reserve-x3", "reserve-x30", "reserve-x31", "reserve-x4",
+			"reserve-x5", "reserve-x6", "reserve-x7", "reserve-x8", "reserve-x9", "rva20s64",
+			"rva20u64", "rva22s64", "rva22u64", "rva23s64", "rva23u64", "rvb23s64", "rvb23u64",
+			"rvi20u32", "rvi20u64", "save-restore", "sdext", "sdtrig", "sha", "shcounterenw",
+			"shgatpa", "shifted-zextw-fusion", "shlcofideleg", "short-forward-branch-opt",
+			"shtvala", "shvsatpa", "shvstvala", "shvstvecd", "sifive7", "smaia", "smcdeleg",
+			"smcntrpmf", "smcsrind", "smdbltrp", "smepmp", "smmpm", "smnpm", "smrnmi",
+			"smstateen", "ssaia", "ssccfg", "ssccptr", "sscofpmf", "sscounterenw", "sscsrind",
+			"ssdbltrp", "ssnpm", "sspm", "ssqosid", "ssstateen", "ssstrict", "sstc", "sstvala",
+			"sstvecd", "ssu64xl", "supm", "svade", "svadu", "svbare", "svinval", "svnapot",
+			"svpbmt", "svvptc", "tagged-globals", "unaligned-scalar-mem", "unaligned-vector-mem",
+			"use-postra-scheduler", "v", "ventana-veyron", "vl-dependent-latency",
+			"vxrm-pipeline-flush", "xandesbfhcvt", "xandesperf", "xandesvbfhcvt", "xandesvdot",
+			"xandesvpackfph", "xandesvsintload", "xcvalu", "xcvbi", "xcvbitmanip", "xcvelw",
+			"xcvmac", "xcvmem", "xcvsimd", "xmipscbop", "xmipscmov", "xmipslsp", "xsfcease",
+			"xsfmm128t", "xsfmm16t", "xsfmm32a16f", "xsfmm32a32f", "xsfmm32a8f", "xsfmm32a8i",
+			"xsfmm32t", "xsfmm64a64f", "xsfmm64t", "xsfmmbase", "xsfvcp", "xsfvfnrclipxfqf",
+			"xsfvfwmaccqqq", "xsfvqmaccdod", "xsfvqmaccqoq", "xsifivecdiscarddlone",
+			"xsifivecflushdlone", "xtheadba", "xtheadbb", "xtheadbs", "xtheadcmo",
+			"xtheadcondmov", "xtheadfmemidx", "xtheadmac", "xtheadmemidx", "xtheadmempair",
+			"xtheadsync", "xtheadvdot", "xventanacondops", "xwchc", "za128rs", "za64rs", "zaamo",
+			"zabha", "zacas", "zalrsc", "zama16b", "zawrs", "zba", "zbb", "zbc", "zbkb", "zbkc",
+			"zbkx", "zbs", "zca", "zcb", "zcd", "zce", "zcf", "zclsd", "zcmop", "zcmp", "zcmt",
+			"zdinx", "zexth-fusion", "zextw-fusion", "zfa", "zfbfmin", "zfh", "zfhmin", "zfinx",
+			"zhinx", "zhinxmin", "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccamoc",
+			"ziccif", "zicclsm", "ziccrse", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
+			"zihintpause", "zihpm", "zilsd", "zimop", "zk", "zkn", "zknd", "zkne", "zknh", "zkr",
+			"zks", "zksed", "zksh", "zkt", "zmmul", "ztso", "zvbb", "zvbc", "zve32f", "zve32x",
+			"zve64d", "zve64f", "zve64x", "zvfbfmin", "zvfbfwma", "zvfh", "zvfhmin", "zvkb",
+			"zvkg", "zvkn", "zvknc", "zvkned", "zvkng", "zvknha", "zvknhb", "zvks", "zvksc",
+			"zvksed", "zvksg", "zvksh", "zvkt", "zvl1024b", "zvl128b", "zvl16384b", "zvl2048b",
+			"zvl256b", "zvl32768b", "zvl32b", "zvl4096b", "zvl512b", "zvl64b", "zvl65536b",
+			"zvl8192b",
+		};
+
+		// RV64 CPUs with vector (`v`/`zve*`) enabled by default vs integer-only cores (no `f`/`d`/`c`).
+		constexpr std::string_view kRiscV64VectorCpus[] = {
+			"andes-ax45mpv", "sifive-p470", "sifive-p670", "sifive-p870", "sifive-x280",
+			"sifive-x390", "spacemit-x60", "syntacore-scr7", "tt-ascalon-d8",
+			"xiangshan-kunminghu",
+		};
+
+		constexpr std::string_view kRiscV64IntOnlyCpus[] = {
+			"generic", "generic-rv64", "rocket-rv64", "sifive-s21", "sifive-s51",
+			"syntacore-scr3-rv64",
+		};
+
+		constexpr std::string_view kRiscV64NoCCpus[] = {
+			"generic", "generic-rv64", "rocket-rv64",
+		};
+
+		// Exact transitive implication sets extracted from LLVM 21's RV64 subtarget tables
+		// for every extension touching the RV64 fatal consistency invariants (`f`/`zfinx`,
+		// `zvl*b`/`v`+`zve*`, and `zcmp`+`zcmt`+`xqccmp`/`c`+`zcd`+`d`).
+		constexpr std::string_view kRiscV64ImpliesF[] = {
+			"d", "f", "q", "rva20s64", "rva20u64", "rva22s64", "rva22u64", "rva23s64", "rva23u64",
+			"rvb23s64", "rvb23u64", "v", "xandesbfhcvt", "xandesvbfhcvt", "xandesvpackfph",
+			"xsfmm32a16f", "xsfmm32a32f", "xsfmm32a8f", "xsfmm64a64f", "xsfvfnrclipxfqf",
+			"xsfvfwmaccqqq", "xtheadvdot", "zcd", "zfa", "zfbfmin", "zfh", "zfhmin", "zve32f",
+			"zve64d", "zve64f", "zvfbfmin", "zvfbfwma", "zvfh", "zvfhmin",
+		};
+
+		constexpr std::string_view kRiscV64ImpliesZfinx[] = {
+			"zdinx", "zfinx", "zhinx", "zhinxmin",
+		};
+
+		constexpr std::string_view kRiscV64ImpliesVec[] = {
+			"experimental-zvbc32e", "experimental-zvkgs", "experimental-zvqdotq", "rva23s64",
+			"rva23u64", "v", "xandesvbfhcvt", "xandesvdot", "xandesvsintload", "xsfmm128t",
+			"xsfmm16t", "xsfmm32a16f", "xsfmm32a32f", "xsfmm32a8f", "xsfmm32a8i", "xsfmm32t",
+			"xsfmm64a64f", "xsfmm64t", "xsfmmbase", "xsfvcp", "xsfvfnrclipxfqf", "xsfvfwmaccqqq",
+			"xsfvqmaccdod", "xsfvqmaccqoq", "xtheadvdot", "zvbb", "zvbc", "zve32f", "zve32x",
+			"zve64d", "zve64f", "zve64x", "zvfbfmin", "zvfbfwma", "zvfh", "zvfhmin", "zvkb",
+			"zvkg", "zvkn", "zvknc", "zvkned", "zvkng", "zvknha", "zvknhb", "zvks", "zvksc",
+			"zvksed", "zvksg", "zvksh",
+		};
+
+		constexpr std::string_view kRiscV64ImpliesD[] = {
+			"d", "q", "rva20s64", "rva20u64", "rva22s64", "rva22u64", "rva23s64", "rva23u64",
+			"rvb23s64", "rvb23u64", "v", "xsfmm64a64f", "xtheadvdot", "zcd", "zve64d",
+		};
+
+		constexpr std::string_view kRiscV64ImpliesC[] = {
+			"c", "rva20s64", "rva20u64", "rva22s64", "rva22u64", "rva23s64", "rva23u64",
+			"rvb23s64", "rvb23u64",
+		};
+
+		// x86-64 subtarget features that transitively enable SSE2 (and SSE) in LLVM's
+		// subtarget DAG, used to model `-sse`/`-sse2` recovery accurately without LLVM.
+		constexpr std::string_view kX86ImpliesSse2[] = {
+			"aes", "avx", "avx10.1-256", "avx10.1-512", "avx10.2-256", "avx10.2-512", "avx2",
+			"avx512bf16", "avx512bitalg", "avx512bw", "avx512cd", "avx512dq", "avx512f",
+			"avx512fp16", "avx512ifma", "avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni",
+			"avx512vp2intersect", "avx512vpopcntdq", "avxifma", "avxneconvert", "avxvnni",
+			"avxvnniint16", "avxvnniint8", "f16c", "fma", "fma4", "gfni", "kl", "pclmul", "sha",
+			"sha512", "sm3", "sm4", "sse2", "sse3", "sse4.1", "sse4.2", "sse4a", "ssse3", "vaes",
+			"vpclmulqdq", "widekl", "xop",
+		};
+
+		// Allowed lowercase vendor tokens for canonical 64-bit target triples.
+		constexpr std::string_view kAllowedVendors[] = {
+			"almalinux", "alpine", "amazon", "amd", "apple", "arch", "arm", "azurelinux", "bios",
+			"buildroot", "centos", "clearlinux", "conda", "cros", "debian", "espressif", "fedora",
+			"gentoo", "ibm", "intel", "mageia", "mandriva", "mariner", "nixos", "none", "nvidia",
+			"oe", "openeuler", "openmandriva", "oracle", "pc", "poky", "portbld", "redhat",
+			"rocky", "sifive", "slackware", "suse", "ubuntu", "unknown", "void", "w64", "wrs",
+		};
+
+		// CPUs and features introduced in LLVM 21 (absent in LLVM 20). When the loaded
+		// LLVM library is major version < 21, rejecting/warning on these prevents LLVM 20
+		// fatal errors and raw stderr warnings.
+		constexpr std::string_view kAArch64CpusLlvm21Only[] = {
+			"apple-a18", "apple-s10", "apple-s6", "apple-s7", "apple-s8", "apple-s9",
+			"cortex-a320", "gb10", "olympus",
+		};
+
+		constexpr std::string_view kRiscV64CpusLlvm21Only[] = {
+			"andes-ax25", "andes-ax45", "andes-ax45mpv", "andes-nx45", "sifive-p870",
+			"sifive-x390", "xiangshan-kunminghu",
+		};
+
+		constexpr std::string_view kAArch64FeaturesLlvm21Only[] = {
+			"a320", "disable-fast-inc-vl", "execute-only", "olympus", "ssve-fexpa",
+			"sve-sha3", "sve-sm4", "zcm-fpr32", "zcm-fpr64", "zcm-gpr32", "zcm-gpr64",
+		};
+
+		constexpr std::string_view kRiscV64FeaturesLlvm21Only[] = {
+			"andes45", "exact-asm", "experimental-p", "experimental-xqccmp", "experimental-xqcibi",
+			"experimental-xqcibm", "experimental-xqciio", "experimental-xqcilb",
+			"experimental-xqcili", "experimental-xqcilia", "experimental-xqcisim",
+			"experimental-xqcisync", "experimental-xrivosvisni", "experimental-xrivosvizip",
+			"experimental-xsfmclic", "experimental-xsfsclic", "experimental-zvqdotq",
+			"log-vrgather", "prefer-vsetvli-over-read-vlenb", "q", "sdext", "sdtrig",
+			"shlcofideleg", "smcntrpmf", "vl-dependent-latency", "xandesbfhcvt", "xandesperf",
+			"xandesvbfhcvt", "xandesvdot", "xandesvpackfph", "xandesvsintload", "xmipscbop",
+			"xmipscmov", "xsfmm128t", "xsfmm16t", "xsfmm32a16f", "xsfmm32a32f", "xsfmm32a8f",
+			"xsfmm32a8i", "xsfmm32t", "xsfmm64a64f", "xsfmm64t", "xsfmmbase", "zclsd",
+			"ziccamoc", "zilsd",
+		};
+
+		template <std::size_t N>
+		bool InSortedTable(const std::string_view (&table)[N], std::string_view key)
+		{
+			return std::binary_search(std::begin(table), std::end(table), key);
+		}
+
+		// Validates user-supplied CPU and `--mattr` feature tokens WITHOUT invoking LLVM.
+		// Rejects 32-bit/invalid CPUs and fatal subtarget mode/extension combinations as
+		// structured errors, and strips unrecognized user features into deduplicated
+		// structured warnings. `llvm_major == 0` means LLVM is not yet loaded (`--check`).
+		bool ValidateAndSanitizeUserCpuAndFeatures(
+			std::string_view          triple,
+			std::string_view          req_cpu,
+			std::string_view          req_features,
+			unsigned                  llvm_major,
+			std::string&              out_cpu,
+			std::string&              out_features,
+			std::string&              out_error,
+			std::vector<std::string>& out_warnings
+		)
+		{
+			out_cpu.assign(req_cpu);
+			out_features.clear();
+			out_error.clear();
+			out_warnings.clear();
+
+			if (triple.find(';') != std::string_view::npos)
+			{
+				out_error = "target triple `" + std::string(triple)
+				          + "` contains invalid metadata delimiter `;`";
+				return false;
+			}
+
+			const bool is_x86      = IsX86Triple(triple);
+			const bool is_arm64    = IsAArch64Triple(triple);
+			const bool is_rv64     = IsRISCV64Triple(triple);
+			const bool pre_llvm_21 = llvm_major > 0 && llvm_major < 21u;
+
+			if (!req_cpu.empty() && req_cpu != "generic" && req_cpu != "native")
+			{
+				if (is_x86)
+				{
+					if (InSortedTable(kX8632OnlyCpus, req_cpu))
+					{
+						out_error = "CPU `" + std::string(req_cpu)
+						          + "` is a 32-bit x86 processor and cannot be used with 64-bit "
+						            "target `"
+						          + std::string(triple) + "`";
+						return false;
+					}
+					if (!InSortedTable(kX8664ValidCpus, req_cpu))
+					{
+						out_error = "CPU `" + std::string(req_cpu)
+						          + "` is not a recognized 64-bit x86 processor for target `"
+						          + std::string(triple) + "`";
+						return false;
+					}
+				}
+				else if (is_rv64)
+				{
+					const bool looks_rv32 = InSortedTable(kRiscV32OnlyCpus, req_cpu)
+					                     || req_cpu.find("rv32") != std::string_view::npos
+					                     || req_cpu.rfind("sifive-e", 0) == 0
+					                     || req_cpu.rfind("esp32", 0) == 0;
+					if (looks_rv32)
+					{
+						out_error = "CPU `" + std::string(req_cpu)
+						          + "` is a 32-bit or non-RV64 RISC-V processor and cannot be "
+						            "used with 64-bit target `"
+						          + std::string(triple) + "`";
+						return false;
+					}
+					if (!InSortedTable(kRiscV64ValidCpus, req_cpu)
+					    || (pre_llvm_21 && InSortedTable(kRiscV64CpusLlvm21Only, req_cpu)))
+					{
+						out_error = "CPU `" + std::string(req_cpu)
+						          + "` is not a recognized 64-bit RISC-V processor for target `"
+						          + std::string(triple) + "`";
+						return false;
+					}
+				}
+				else if (is_arm64)
+				{
+					if (!InSortedTable(kAArch64ValidCpus, req_cpu)
+					    || (pre_llvm_21 && InSortedTable(kAArch64CpusLlvm21Only, req_cpu)))
+					{
+						out_warnings.push_back(
+							"'" + std::string(req_cpu)
+							+ "' is not a recognized processor for this target (ignoring processor)"
+						);
+						out_cpu = "generic";
+					}
+				}
+			}
+
+			if (req_features.empty())
+				return true;
+
+			std::unordered_set<std::string> seen_warned;
+			const std::string_view          eff_cpu =
+				(req_cpu.empty() || req_cpu == "native") ? std::string_view("generic") : req_cpu;
+			const bool cpu_has_v = is_rv64 && InSortedTable(kRiscV64VectorCpus, eff_cpu);
+			bool rv_has_e        = false;
+			bool rv_has_vec      = cpu_has_v;
+			bool rv_has_zvl      = cpu_has_v;
+			bool rv_has_f        = is_rv64 && !InSortedTable(kRiscV64IntOnlyCpus, eff_cpu);
+			bool rv_has_d        = rv_has_f;
+			bool rv_has_c        = is_rv64 && !InSortedTable(kRiscV64NoCCpus, eff_cpu);
+			bool rv_has_zcd      = false;
+			bool rv_has_zfinx    = false;
+			bool rv_has_zcmp     = false;
+			bool rv_has_zcmt     = false;
+			bool rv_has_xqccmp   = false;
+			bool x86_soft_float  = false;
+			bool x86_has_sse     = true;
+			bool x86_has_sse2    = true;
+			bool x86_has_x87     = true;
+			bool x86_user_sse    = false;
+
+			std::size_t pos = 0;
+			while (pos <= req_features.size())
+			{
+				const std::size_t comma = req_features.find(',', pos);
+				std::string_view  tok =
+					comma == std::string_view::npos
+						? req_features.substr(pos)
+						: req_features.substr(pos, comma - pos);
+				if (!tok.empty())
+				{
+					// LLVM's `LLVMCreateTargetMachine` interprets any feature token without a
+					// leading `+` as disabling (and debug LLVM asserts), so require explicit
+					// `+` or `-` prefixes on all user-supplied `--mattr` tokens.
+					if (tok.front() != '+' && tok.front() != '-')
+					{
+						out_error = "target feature token `" + std::string(tok)
+						          + "` must begin with `+` or `-`";
+						return false;
+					}
+					const bool             enabling = tok.front() == '+';
+					const std::string_view name     = tok.substr(1);
+
+					if (is_x86
+					    && ((!enabling && (name == "64bit" || name == "64bit-mode"))
+					        || (enabling && (name == "32bit-mode" || name == "16bit-mode"))))
+					{
+						out_error = "target feature `" + std::string(tok)
+						          + "` is incompatible with 64-bit x86-64 target `"
+						          + std::string(triple) + "`";
+						return false;
+					}
+					if (is_arm64 && enabling
+					    && (name.rfind("call-saved-x", 0) == 0 || name.rfind("reserve-x", 0) == 0
+					        || name == "reserve-lr-for-ra"))
+					{
+						out_error = "target feature `" + std::string(tok)
+						          + "` alters the AArch64 register/calling-convention ABI and is "
+						            "not supported";
+						return false;
+					}
+					if (is_rv64)
+					{
+						if (enabling && name.rfind("reserve-x", 0) == 0)
+						{
+							out_error = "target feature `" + std::string(tok)
+							          + "` alters the RISC-V register reservation ABI and is not "
+							            "supported";
+							return false;
+						}
+						if (!enabling && name == "64bit")
+						{
+							out_error = "target feature `-64bit` is incompatible with 64-bit "
+							            "RISC-V target `"
+							          + std::string(triple) + "`";
+							return false;
+						}
+						if (enabling
+						    && (name == "32bit" || name == "rvi20u32"
+						        || name == "experimental-rvm23u32" || name == "zcf"
+						        || name == "zclsd" || name == "zilsd" || name == "xwchc"
+						        || (name.rfind("experimental-xqci", 0) == 0)))
+						{
+							out_error = "target feature `" + std::string(tok)
+							          + "` is RV32-only and incompatible with 64-bit RISC-V "
+							            "target `"
+							          + std::string(triple) + "`";
+							return false;
+						}
+						// Track `experimental-xqccmp` conflict even on pre-LLVM-21 runtimes so
+						// `+zcmp,+experimental-xqccmp` fails consistently across LLVM 20 and 21.
+						if (name == "experimental-xqccmp")
+							rv_has_xqccmp = enabling;
+					}
+
+					bool recognized = true;
+					if (is_x86)
+						recognized = !name.empty() && InSortedTable(kX86KnownFeatures, name);
+					else if (is_arm64)
+						recognized = !name.empty() && InSortedTable(kAArch64KnownFeatures, name)
+						          && !(pre_llvm_21
+						               && InSortedTable(kAArch64FeaturesLlvm21Only, name));
+					else if (is_rv64)
+						recognized = !name.empty() && InSortedTable(kRiscV64KnownFeatures, name)
+						          && !(pre_llvm_21
+						               && InSortedTable(kRiscV64FeaturesLlvm21Only, name));
+
+					if (recognized)
+					{
+						if (is_x86)
+						{
+							if (enabling)
+							{
+								if (name == "soft-float")
+									x86_soft_float = true;
+								else if (name == "sse")
+								{
+									x86_has_sse  = true;
+									x86_user_sse = true;
+								}
+								else if (InSortedTable(kX86ImpliesSse2, name))
+								{
+									x86_has_sse  = true;
+									x86_has_sse2 = true;
+									x86_user_sse = true;
+								}
+								else if (name == "x87")
+									x86_has_x87 = true;
+							}
+							else
+							{
+								if (name == "soft-float")
+									x86_soft_float = false;
+								else if (name == "sse")
+								{
+									x86_has_sse  = false;
+									x86_has_sse2 = false;
+									x86_user_sse = false;
+								}
+								else if (name == "sse2")
+									x86_has_sse2 = false;
+								else if (name == "x87")
+									x86_has_x87 = false;
+							}
+						}
+						if (is_rv64)
+						{
+							if (enabling)
+							{
+								if (name == "e")
+									rv_has_e = true;
+								if (InSortedTable(kRiscV64ImpliesF, name))
+									rv_has_f = true;
+								if (InSortedTable(kRiscV64ImpliesZfinx, name))
+									rv_has_zfinx = true;
+								if (InSortedTable(kRiscV64ImpliesVec, name))
+								{
+									rv_has_vec = true;
+									rv_has_zvl = true;
+								}
+								if (name.rfind("zvl", 0) == 0 && name.back() == 'b')
+									rv_has_zvl = true;
+								if (InSortedTable(kRiscV64ImpliesD, name))
+									rv_has_d = true;
+								if (InSortedTable(kRiscV64ImpliesC, name))
+									rv_has_c = true;
+								if (name == "zcd")
+									rv_has_zcd = true;
+								if (name == "zcmp")
+									rv_has_zcmp = true;
+								if (name == "zcmt")
+									rv_has_zcmt = true;
+								if (name == "zce")
+								{
+									rv_has_zcmp = true;
+									rv_has_zcmt = true;
+								}
+								if (name == "experimental-xqccmp")
+									rv_has_xqccmp = true;
+							}
+							else
+							{
+								// Exact transitive disable transitions matching LLVM's
+								// `SubtargetFeatures::ToggleFeature` TableGen dependency DAG.
+								// Note: `-zca` leaves `c` enabled conservatively because LLVM 20
+								// does not make `c` depend transitively on `zca` (use `-c` to
+								// disable `c` portably across LLVM 20 and LLVM 21).
+								if (name == "zicsr")
+								{
+									rv_has_vec   = false;
+									rv_has_f     = false;
+									rv_has_d     = false;
+									rv_has_zcd   = false;
+									rv_has_zfinx = false;
+									rv_has_zcmt  = false;
+								}
+								else if (name == "zve32x")
+								{
+									rv_has_vec = false;
+								}
+								else if (name == "zvl32b")
+								{
+									rv_has_zvl = false;
+									rv_has_vec = false;
+								}
+								else if (name == "f")
+								{
+									rv_has_f   = false;
+									rv_has_d   = false;
+									rv_has_zcd = false;
+								}
+								else if (name == "d")
+								{
+									rv_has_d   = false;
+									rv_has_zcd = false;
+								}
+								else if (name == "c")
+								{
+									rv_has_c = false;
+								}
+								else if (name == "zcd")
+								{
+									rv_has_zcd = false;
+								}
+								else if (name == "zca")
+								{
+									rv_has_zcd    = false;
+									rv_has_zcmp   = false;
+									rv_has_zcmt   = false;
+									rv_has_xqccmp = false;
+								}
+								else if (name == "zfinx")
+								{
+									rv_has_zfinx = false;
+								}
+								else if (name == "zcmp")
+								{
+									rv_has_zcmp = false;
+								}
+								else if (name == "zcmt")
+								{
+									rv_has_zcmt = false;
+								}
+								else if (name == "e")
+								{
+									rv_has_e = false;
+								}
+								else if (name == "experimental-xqccmp")
+								{
+									rv_has_xqccmp = false;
+								}
+							}
+						}
+						if (!out_features.empty())
+							out_features.push_back(',');
+						out_features.append(tok.data(), tok.size());
+					}
+					else
+					{
+						const std::string tok_str(tok);
+						if (seen_warned.insert(tok_str).second)
+							out_warnings.push_back(
+								"'" + tok_str
+								+ "' is not a recognized feature for this target (ignoring feature)"
+							);
+					}
+				}
+				if (comma == std::string_view::npos)
+					break;
+				pos = comma + 1;
+			}
+
+			if (is_x86 && x86_soft_float && x86_user_sse)
+			{
+				out_error = "target feature `+soft-float` on 64-bit x86-64 target `"
+				          + std::string(triple)
+				          + "` cannot be combined with hardware SSE/AVX extensions";
+				return false;
+			}
+			if (is_x86 && x86_soft_float)
+			{
+				// LLVM's X86 backend requires SSE/x87 to be disabled alongside `+soft-float`
+				// (leaving `HasSSE2 && UseSoftFloat` triggers crashes during vector legalization).
+				if (x86_has_sse || x86_has_sse2)
+				{
+					if (!out_features.empty())
+						out_features.push_back(',');
+					out_features += "-sse";
+				}
+				if (x86_has_x87)
+				{
+					if (!out_features.empty())
+						out_features.push_back(',');
+					out_features += "-x87";
+				}
+			}
+			if (is_x86 && !x86_soft_float && (!x86_has_sse || !x86_has_sse2)
+			    && (x86_has_x87 || x86_has_sse))
+			{
+				out_error = "disabling SSE/SSE2 on 64-bit x86-64 target `" + std::string(triple)
+				          + "` without `+soft-float` or `-sse,-x87` produces an unsupported "
+				            "floating-point ABI";
+				return false;
+			}
+			if (is_rv64)
+			{
+				if (rv_has_e && rv_has_vec)
+				{
+					out_error = "RISC-V `e` (`lp64e`) extension cannot be combined with vector "
+					            "extensions (`+v`/`+zve*`)";
+					return false;
+				}
+				if (rv_has_zvl && !rv_has_vec)
+				{
+					out_error = "RISC-V `zvl*b` feature requires `+v` or `+zve*` extension to "
+					            "also be specified";
+					return false;
+				}
+				if (rv_has_f && rv_has_zfinx)
+				{
+					out_error = "RISC-V `f` and `zfinx` extensions are incompatible";
+					return false;
+				}
+				if (rv_has_zcmp && rv_has_xqccmp)
+				{
+					out_error =
+						"RISC-V `zcmp` and `experimental-xqccmp` extensions are incompatible";
+					return false;
+				}
+				if ((rv_has_zcmp || rv_has_zcmt || rv_has_xqccmp) && rv_has_d
+				    && (rv_has_c || rv_has_zcd))
+				{
+					out_error = "RISC-V `zcmp`/`zcmt`/`xqccmp` extension is incompatible with "
+					            "`c`/`zcd` when `d` extension is enabled";
+					return false;
+				}
+			}
+			return true;
+		}
+
+		std::string NormalizeWithLLVM(std::string_view raw_triple)
+		{
+			std::string input(raw_triple);
+			if (input.empty())
+			{
+				char* def = LLVM().LLVMGetDefaultTargetTriple();
+				input     = def == nullptr ? std::string{} : std::string(def);
+				if (def)
+					LLVM().LLVMDisposeMessage(def);
+			}
+			if (input.empty())
+				return input;
+			char*       norm = LLVM().LLVMNormalizeTargetTriple(input.c_str());
+			std::string out  = norm == nullptr ? input : std::string(norm);
+			if (norm)
+				LLVM().LLVMDisposeMessage(norm);
+			return out;
+		}
+
+		// Single authoritative CPU & target-feature resolver shared by `ProbeTargetConfig`
+		// and `LLVMCodeGenerator::ConfigureTarget`. Expects already-validated user CPU and
+		// user features (`raw_req_features_empty` reflects whether the caller omitted `--mattr`).
+		void ResolveTargetCpuAndFeatures(
+			const std::string& normalized_triple,
+			bool               triple_was_empty,
+			bool               implicit_default_cpu,
+			bool               raw_req_features_empty,
+			std::string_view   sanitized_cpu,
+			std::string_view   sanitized_features,
+			std::string&       out_cpu,
+			std::string&       out_features
+		)
+		{
+			out_cpu.assign(sanitized_cpu);
+			out_features.assign(sanitized_features);
+			if (out_cpu == "native")
+			{
+				const std::string host_norm = NormalizeWithLLVM("");
+				const bool matches_host     = triple_was_empty || normalized_triple == host_norm;
+				if (matches_host)
+				{
+					if (char* host_cpu = LLVM().LLVMGetHostCPUName())
+					{
+						out_cpu = host_cpu;
+						LLVM().LLVMDisposeMessage(host_cpu);
+					}
+					else
+					{
+						out_cpu = "generic";
+					}
+					if (out_features.empty() && raw_req_features_empty)
+					{
+						if (char* host_feats = LLVM().LLVMGetHostCPUFeatures())
+						{
+							out_features = host_feats;
+							LLVM().LLVMDisposeMessage(host_feats);
+						}
+					}
+				}
+				else
+				{
+					out_cpu = "generic";
+				}
+			}
+			if (IsRISCV64Triple(normalized_triple))
+			{
+				// Only inject Clang-compatible default ISA extensions when the caller
+				// omitted `--mcpu` (leaving the `"generic"` placeholder) and `--mattr`.
+				// Preserve explicit `--mcpu=generic-rv64` (RV64I, `lp64`, `e_flags=0x0`)
+				// and named CPUs untouched so cross-language linking with Clang matches.
+				if (out_cpu.empty() || out_cpu == "generic")
+					out_cpu = "generic-rv64";
+				// Inject Clang-compatible default ISA extensions whenever the caller omitted
+				// `--mcpu` and passed no recognized `--mattr` overrides (so ignored bogus
+				// feature flags never silently downgrade `lp64d` to `lp64`).
+				if (implicit_default_cpu && out_features.empty())
+				{
+					if (IsRiscV64HostedDoubleFloatTarget(normalized_triple))
+						out_features = "+m,+a,+f,+d,+c";
+					else
+						out_features = "+m,+a,+c";
+				}
+			}
+		}
+
+		bool IsDarwinOs(std::string_view os)
+		{
+			return os == "darwin" || os == "ios" || os == "tvos" || os == "watchos"
+			    || os == "xros";
+		}
+
+		bool IsDarwinTargetTriple(std::string_view triple)
+		{
+			const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(triple, true);
+			return parsed.valid && IsDarwinOs(parsed.os);
+		}
+
+		void InspectObjectBytesFormatAndAbi(
+			const std::uint8_t* bytes,
+			std::size_t         size,
+			std::string_view    normalized_triple,
+			std::string&        out_format,
+			std::string&        out_abi
+		)
+		{
+			out_format.clear();
+			out_abi.clear();
+			if (bytes == nullptr || size < 4u)
+				return;
+
+			// 1. ELF64 (little-endian or big-endian)
+			if (size >= 64u && bytes[0] == 0x7fu && bytes[1] == 'E' && bytes[2] == 'L'
+			    && bytes[3] == 'F' && bytes[4] == 2u && (bytes[5] == 1u || bytes[5] == 2u))
+			{
+				out_format    = "elf";
+				const bool be = bytes[5] == 2u;
+				auto rd16     = [&](std::size_t off) -> std::uint16_t
+				{
+					if (be)
+						return static_cast<std::uint16_t>(
+							(static_cast<std::uint16_t>(bytes[off]) << 8u) | bytes[off + 1]
+						);
+					return static_cast<std::uint16_t>(
+						bytes[off] | (static_cast<std::uint16_t>(bytes[off + 1]) << 8u)
+					);
+				};
+				auto rd32 = [&](std::size_t off) -> std::uint32_t
+				{
+					if (be)
+						return (static_cast<std::uint32_t>(bytes[off]) << 24u)
+						     | (static_cast<std::uint32_t>(bytes[off + 1]) << 16u)
+						     | (static_cast<std::uint32_t>(bytes[off + 2]) << 8u)
+						     | static_cast<std::uint32_t>(bytes[off + 3]);
+					return static_cast<std::uint32_t>(bytes[off])
+					     | (static_cast<std::uint32_t>(bytes[off + 1]) << 8u)
+					     | (static_cast<std::uint32_t>(bytes[off + 2]) << 16u)
+					     | (static_cast<std::uint32_t>(bytes[off + 3]) << 24u);
+				};
+				const std::uint16_t e_machine = rd16(18u);
+				if (e_machine == 243u)  // EM_RISCV
+				{
+					const std::uint32_t e_flags = rd32(48u);
+					if ((e_flags & 0x8u) != 0u)
+						out_abi = "lp64e";
+					else if ((e_flags & 0x6u) == 0x4u)
+						out_abi = "lp64d";
+					else if ((e_flags & 0x6u) == 0x2u)
+						out_abi = "lp64f";
+					else if ((e_flags & 0x6u) == 0x6u)
+						out_abi = "lp64q";
+					else
+						out_abi = "lp64";
+				}
+				else if (e_machine == 62u)  // EM_X86_64
+				{
+					out_abi = IsWindowsTriple(normalized_triple) ? "win64" : "sysv64";
+				}
+				else if (e_machine == 183u)  // EM_AARCH64
+				{
+					out_abi = IsWindowsTriple(normalized_triple)
+					            ? "win64"
+					            : (IsDarwinTargetTriple(normalized_triple) ? "aapcs64-darwin"
+					                                                       : "aapcs64");
+				}
+				return;
+			}
+
+			// 2. Mach-O 64 (little-endian MH_MAGIC_64 or big-endian MH_CIGAM_64)
+			if ((bytes[0] == 0xcfu && bytes[1] == 0xfau && bytes[2] == 0xedu && bytes[3] == 0xfeu)
+			    || (bytes[0] == 0xfeu && bytes[1] == 0xedu && bytes[2] == 0xfau
+			        && bytes[3] == 0xcfu))
+			{
+				out_format = "macho";
+				if (IsWindowsTriple(normalized_triple))
+					out_abi = "win64";
+				else if (IsAArch64Triple(normalized_triple))
+					out_abi =
+						IsDarwinTargetTriple(normalized_triple) ? "aapcs64-darwin" : "aapcs64";
+				else if (IsX86Triple(normalized_triple))
+					out_abi = "sysv64";
+				return;
+			}
+
+			// 3. PE/COFF relocatable object (AMD64 = 0x8664, ARM64 = 0xAA64)
+			const std::uint16_t coff_machine = static_cast<std::uint16_t>(
+				bytes[0] | (static_cast<std::uint16_t>(bytes[1]) << 8u)
+			);
+			if (coff_machine == 0x8664u || coff_machine == 0xaa64u)
+			{
+				out_format = "coff";
+				out_abi    = "win64";
+				return;
+			}
+		}
+
+		std::optional<std::vector<std::string>> ReadElf64UndefinedSymbolsFromBytes(
+			const std::uint8_t* bytes,
+			std::size_t         size
+		)
+		{
+			if (bytes == nullptr || size < 64u || bytes[0] != 0x7fu || bytes[1] != 'E'
+			    || bytes[2] != 'L' || bytes[3] != 'F' || bytes[4] != 2u
+			    || (bytes[5] != 1u && bytes[5] != 2u))
+				return std::nullopt;
+			const bool is_be = bytes[5] == 2u;
+
+			auto rd16 = [&](std::size_t off) -> std::uint16_t
+			{
+				if (is_be)
+					return static_cast<std::uint16_t>(
+						(static_cast<std::uint16_t>(bytes[off]) << 8u) | bytes[off + 1]
+					);
+				return static_cast<std::uint16_t>(bytes[off])
+				     | static_cast<std::uint16_t>(static_cast<std::uint16_t>(bytes[off + 1]) << 8u);
+			};
+			auto rd32 = [&](std::size_t off) -> std::uint32_t
+			{
+				if (is_be)
+					return (static_cast<std::uint32_t>(bytes[off]) << 24u)
+					     | (static_cast<std::uint32_t>(bytes[off + 1]) << 16u)
+					     | (static_cast<std::uint32_t>(bytes[off + 2]) << 8u)
+					     | static_cast<std::uint32_t>(bytes[off + 3]);
+				return static_cast<std::uint32_t>(bytes[off])
+				     | (static_cast<std::uint32_t>(bytes[off + 1]) << 8u)
+				     | (static_cast<std::uint32_t>(bytes[off + 2]) << 16u)
+				     | (static_cast<std::uint32_t>(bytes[off + 3]) << 24u);
+			};
+			auto rd64 = [&](std::size_t off) -> std::uint64_t
+			{
+				std::uint64_t v = 0;
+				if (is_be)
+				{
+					for (unsigned i = 0; i < 8u; ++i)
+						v = (v << 8u) | static_cast<std::uint64_t>(bytes[off + i]);
+				}
+				else
+				{
+					for (unsigned i = 0; i < 8u; ++i)
+						v |= static_cast<std::uint64_t>(bytes[off + i]) << (i * 8u);
+				}
+				return v;
+			};
+
+			if (rd16(16u) != 1u)  // ET_REL
+				return std::nullopt;
+			const std::uint64_t shoff   = rd64(40u);
+			const std::uint16_t shentsz = rd16(58u);
+			const std::uint16_t shnum   = rd16(60u);
+			if (shentsz < 64u || shnum == 0u || shoff > size
+			    || static_cast<std::uint64_t>(shnum) * shentsz > size - shoff)
+				return std::nullopt;
+
+			std::unordered_set<std::string> undef_set;
+			bool                            saw_symtab = false;
+			for (std::uint16_t si = 0; si < shnum; ++si)
+			{
+				const std::size_t sh_off =
+					static_cast<std::size_t>(shoff + static_cast<std::uint64_t>(si) * shentsz);
+				if (rd32(sh_off + 4u) != 2u)  // SHT_SYMTAB
+					continue;
+				saw_symtab                    = true;
+				const std::uint64_t sym_off   = rd64(sh_off + 24u);
+				const std::uint64_t sym_size  = rd64(sh_off + 32u);
+				const std::uint32_t str_idx   = rd32(sh_off + 40u);
+				const std::uint64_t sym_entsz = rd64(sh_off + 56u);
+				if (sym_entsz < 24u || (sym_size % sym_entsz) != 0u || str_idx >= shnum
+				    || sym_off > size || sym_size > size - sym_off)
+					return std::nullopt;
+				const std::size_t str_sh_off = static_cast<std::size_t>(
+					shoff + static_cast<std::uint64_t>(str_idx) * shentsz
+				);
+				if (rd32(str_sh_off + 4u) != 3u)  // SHT_STRTAB
+					return std::nullopt;
+				const std::uint64_t str_off  = rd64(str_sh_off + 24u);
+				const std::uint64_t str_size = rd64(str_sh_off + 32u);
+				if (str_off > size || str_size > size - str_off)
+					return std::nullopt;
+
+				const std::size_t count = static_cast<std::size_t>(sym_size / sym_entsz);
+				for (std::size_t i = 1; i < count; ++i)
+				{
+					const std::size_t ent_off = static_cast<std::size_t>(
+						sym_off + static_cast<std::uint64_t>(i) * sym_entsz
+					);
+					const std::uint32_t st_name  = rd32(ent_off + 0u);
+					const std::uint8_t  st_info  = bytes[ent_off + 4u];
+					const std::uint16_t st_shndx = rd16(ent_off + 6u);
+					const std::uint8_t  st_type  = static_cast<std::uint8_t>(st_info & 0x0fu);
+					if (st_shndx != 0u || st_type == 3u || st_type == 4u || st_name == 0u)
+						continue;
+					if (st_name >= str_size)
+						return std::nullopt;
+					const char*       start = reinterpret_cast<const char*>(bytes + str_off + st_name);
+					const std::size_t avail = static_cast<std::size_t>(str_size - st_name);
+					std::size_t       len   = 0;
+					while (len < avail && start[len] != '\0')
+						++len;
+					if (len == avail)
+						return std::nullopt;
+					if (len > 0)
+						undef_set.emplace(start, len);
+				}
+			}
+			if (!saw_symtab)
+				return std::nullopt;
+			std::vector<std::string> undefs(undef_set.begin(), undef_set.end());
+			std::sort(undefs.begin(), undefs.end());
+			return undefs;
+		}
+
+		void SilentDiagnosticHandler(LLVMDiagnosticInfoRef, void*) {}
+
+		void CollectorDiagnosticHandler(LLVMDiagnosticInfoRef info, void* user_data)
+		{
+			if (!info || !user_data)
+				return;
+			const LLVMDiagnosticSeverity sev = LLVM().LLVMGetDiagInfoSeverity(info);
+			if (sev != LLVMDSError && sev != LLVMDSWarning)
+				return;
+			char* msg = LLVM().LLVMGetDiagInfoDescription(info);
+			if (!msg)
+				return;
+			auto* diags = static_cast<std::vector<Diagnostic>*>(user_data);
+			diags->push_back(Diagnostic{
+				sev == LLVMDSError ? DiagnosticSeverity::Error : DiagnosticSeverity::Warning,
+				DiagnosticPhase::CodeGenerator,
+				SourceSpan{},
+				std::string(msg),
+				{},
+			});
+			LLVM().LLVMDisposeMessage(msg);
+		}
+
+		int g_fatal_json_fd = -1;
+
+		void JsonLLVMFatalHandler(const char* reason)
+		{
+			if (g_fatal_json_fd >= 0)
+			{
+				std::ostringstream out;
+				out.imbue(std::locale::classic());
+				const std::vector<Diagnostic> diags{Diagnostic{
+					DiagnosticSeverity::Error,
+					DiagnosticPhase::CodeGenerator,
+					SourceSpan{},
+					std::string("LLVM fatal error: ") + (reason ? reason : "unknown fatal error"),
+					{},
+				}};
+				out << "{\"ok\":false,\"diagnostics\":";
+				AppendDiagnosticsJsonArray(out, diags, "rheniumc");
+				out << "}\n";
+				const std::string payload = out.str();
+#if !defined(_WIN32)
+				std::size_t written = 0;
+				while (written < payload.size())
+				{
+					const ssize_t n =
+						::write(g_fatal_json_fd, payload.data() + written, payload.size() - written);
+					if (n <= 0)
+						break;
+					written += static_cast<std::size_t>(n);
+				}
+#else
+				std::fwrite(payload.data(), 1, payload.size(), stderr);
+				std::fflush(stderr);
+#endif
+			}
+			std::_Exit(1);
+		}
+
 		using ContextPtr            = std::unique_ptr<LLVMOpaqueContext, ContextDisposer>;
 		using ModulePtr             = std::unique_ptr<LLVMOpaqueModule, ModuleDisposer>;
 		using BuilderPtr            = std::unique_ptr<LLVMOpaqueBuilder, BuilderDisposer>;
@@ -133,7 +1363,11 @@ namespace Rhenium
 					  )
 				  )
 				, m_builder(LLVM().LLVMCreateBuilderInContext(m_context.get()))
-			{}
+			{
+				LLVM().LLVMContextSetDiagnosticHandler(
+					m_context.get(), &CollectorDiagnosticHandler, &m_diagnostics
+				);
+			}
 
 			LLVMCodegenResult Run(const std::optional<std::string>& object_path)
 			{
@@ -168,6 +1402,19 @@ namespace Rhenium
 					EmitFunctions();
 					if (!HasErrors(m_diagnostics) && m_options.checked_exports)
 						EmitCheckedExportWrappers();
+					// Ensure EVERY generated function definition (user functions, checked-export
+					// wrappers, and compiler-emitted helpers like __rhenium_pext64/__rhenium_clmul64/
+					// __rhenium_cpu_features) carries `noredzone` on bare-metal x86-64.
+					if (!HasErrors(m_diagnostics) && IsX86Target() && IsBareMetalTarget())
+					{
+						for (LLVMValueRef fn = LLVM().LLVMGetFirstFunction(m_module.get());
+						     fn != nullptr;
+						     fn = LLVM().LLVMGetNextFunction(fn))
+						{
+							if (LLVM().LLVMGetFirstBasicBlock(fn) != nullptr)
+								AddAttribute(fn, LLVMAttributeFunctionIndex, "noredzone");
+						}
+					}
 				}
 				if (m_di_builder)
 					LLVM().LLVMDIBuilderFinalize(m_di_builder.get());
@@ -244,17 +1491,21 @@ namespace Rhenium
 					}
 					if (!HasErrors(m_diagnostics) && object_path)
 					{
-						char*             error = nullptr;
-						std::vector<char> writable_path(object_path->begin(), object_path->end());
-						writable_path.push_back('\0');
-						if (LLVM().LLVMTargetMachineEmitToFile(
+						// Emit to an in-memory LLVM buffer first so object ABI, format, and
+						// ELF64 undefined symbols are inspected without ever reopening the
+						// destination path (safe for non-seekable pipes like `/dev/stdout`
+						// across ELF, Mach-O, and COFF).
+						char*               error = nullptr;
+						LLVMMemoryBufferRef buf   = nullptr;
+						if (LLVM().LLVMTargetMachineEmitToMemoryBuffer(
 								m_target_machine.get(),
 								m_module.get(),
-								writable_path.data(),
 								LLVMObjectFile,
-								&error
+								&error,
+								&buf
 							)
-						    != 0)
+						        != 0
+						    || buf == nullptr)
 						{
 							AddError(
 								SourceSpan{},
@@ -262,16 +1513,75 @@ namespace Rhenium
 								error == nullptr ? std::string{} : std::string(error)
 							);
 						}
+						else if (!HasErrors(m_diagnostics))
+						{
+							const auto* data = reinterpret_cast<const std::uint8_t*>(
+								LLVM().LLVMGetBufferStart(buf)
+							);
+							const std::size_t sz = LLVM().LLVMGetBufferSize(buf);
+							InspectObjectBytesFormatAndAbi(
+								data, sz, m_triple, result.object_format, result.target_abi
+							);
+							if (m_options.explain_codegen)
+								result.object_undefined_symbols =
+									ReadElf64UndefinedSymbolsFromBytes(data, sz);
+
+							std::ofstream out(*object_path, std::ios::binary);
+							if (!out)
+							{
+								AddError(
+									SourceSpan{},
+									"failed to open object output `" + *object_path + "`",
+									std::strerror(errno)
+								);
+							}
+							else
+							{
+								if (sz > 0)
+									out.write(
+										reinterpret_cast<const char*>(data),
+										static_cast<std::streamsize>(sz)
+									);
+								out.flush();
+								out.close();
+								if (!out)
+								{
+									AddError(
+										SourceSpan{},
+										"failed to write object output `" + *object_path + "`",
+										std::strerror(errno)
+									);
+								}
+								else
+								{
+									result.object_emitted = true;
+								}
+							}
+							LLVM().LLVMDisposeMemoryBuffer(buf);
+						}
 						else
 						{
-							result.object_emitted = true;
+							LLVM().LLVMDisposeMemoryBuffer(buf);
 						}
 						if (error)
 							LLVM().LLVMDisposeMessage(error);
 					}
 				}
-				result.target_triple = m_triple;
-				result.diagnostics   = std::move(m_diagnostics);
+				result.target_triple     = m_triple;
+				result.resolved_cpu      = m_resolved_cpu;
+				result.resolved_features = m_resolved_features;
+				if (m_target_machine && !HasErrors(m_diagnostics)
+				    && (result.target_abi.empty() || !IsRISCV64Target()))
+				{
+					const TargetProbeResult probe = ProbeTargetConfig(
+						m_options.target_triple, m_options.cpu, m_options.features
+					);
+					if (!probe.target_abi.empty())
+						result.target_abi = probe.target_abi;
+					if (result.object_format.empty() && !probe.object_format.empty())
+						result.object_format = probe.object_format;
+				}
+				result.diagnostics = std::move(m_diagnostics);
 				return result;
 			}
 
@@ -299,11 +1609,13 @@ namespace Rhenium
 
 			bool ValidateForeignTarget()
 			{
+				const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(m_triple);
+				const bool                  lp64_supported =
+					parsed.valid && (parsed.os == "linux" || IsDarwinOs(parsed.os));
 				for (const auto& declaration: m_ast.declarations)
 					if (declaration->function
 					    && declaration->function->export_linkage == ExportLinkage::Cxx
-					    && m_triple.find("linux") == std::string::npos
-					    && !IsDarwinTarget())
+					    && !lp64_supported)
 					{
 						AddError(
 							declaration->function->span,
@@ -388,18 +1700,65 @@ namespace Rhenium
 
 			bool ConfigureTarget(LLVMCodegenResult& result)
 			{
-				LLVM().InitializeTargets();
-				if (m_options.target_triple.empty())
+				CanonicalTargetTriple raw_parsed;
+				if (!m_options.target_triple.empty())
 				{
-					char* default_triple = LLVM().LLVMGetDefaultTargetTriple();
-					m_triple =
-						default_triple == nullptr ? std::string{} : std::string(default_triple);
-					if (default_triple)
-						LLVM().LLVMDisposeMessage(default_triple);
+					raw_parsed = ParseCanonicalTargetTriple(m_options.target_triple, false);
+					if (raw_parsed.has_delimiter)
+					{
+						AddError(
+							SourceSpan{},
+							"target triple `" + m_options.target_triple
+								+ "` contains invalid metadata delimiter `;`",
+							"ABI metadata tags are reserved for `.rhi` interface records"
+						);
+						result.diagnostics = m_diagnostics;
+						return false;
+					}
+					if (raw_parsed.unsupported_format)
+					{
+						AddError(
+							SourceSpan{},
+							"target `" + m_options.target_triple
+								+ "` uses an unsupported object format `" + raw_parsed.format + "`",
+							"supported object formats are ELF, COFF, and Mach-O"
+						);
+						result.diagnostics = m_diagnostics;
+						return false;
+					}
+					if (!raw_parsed.valid)
+					{
+						AddError(
+							SourceSpan{},
+							"target `" + m_options.target_triple
+								+ "` does not use 64-bit pointers or is not a supported 64-bit "
+								  "target",
+							"the current usize/isize model supports only lowercase 64-bit x86_64, "
+							"AArch64, and RISC-V 64 targets"
+						);
+						result.diagnostics = m_diagnostics;
+						return false;
+					}
 				}
-				else
+				LLVM().InitializeTargets();
+				m_triple = NormalizeWithLLVM(m_options.target_triple);
 				{
-					m_triple = m_options.target_triple;
+					const CanonicalTargetTriple norm_parsed =
+						ParseCanonicalTargetTriple(m_triple, false);
+					if (!norm_parsed.valid
+					    || (!m_options.target_triple.empty()
+					        && !NormalizedTripleMatchesCanonical(raw_parsed, norm_parsed)))
+					{
+						AddError(
+							SourceSpan{},
+							"normalized target `" + m_triple + "` is not a supported 64-bit target",
+							"target triple `" + m_options.target_triple
+								+ "` normalizes to an unsupported or ambiguous ABI/format "
+								  "combination"
+						);
+						result.diagnostics = m_diagnostics;
+						return false;
+					}
 				}
 				LLVMTargetRef target = nullptr;
 				char*         error  = nullptr;
@@ -415,37 +1774,53 @@ namespace Rhenium
 					result.diagnostics = m_diagnostics;
 					return false;
 				}
-				std::string resolved_cpu      = m_options.cpu;
-				std::string resolved_features = m_options.features;
-				if (resolved_cpu == "native")
+				const char* target_name = LLVM().LLVMGetTargetName(target);
+				m_target_name           = target_name == nullptr ? std::string{} : target_name;
+
+				std::string              sanitized_cpu;
+				std::string              sanitized_features;
+				std::string              val_error;
+				std::vector<std::string> val_warnings;
+				if (!ValidateAndSanitizeUserCpuAndFeatures(
+						m_triple,
+						m_options.cpu,
+						m_options.features,
+						RuntimeLlvmMajorVersion(),
+						sanitized_cpu,
+						sanitized_features,
+						val_error,
+						val_warnings
+					))
 				{
-					char* host_triple = LLVM().LLVMGetDefaultTargetTriple();
-					const bool matches_host =
-						m_options.target_triple.empty()
-						|| (host_triple != nullptr && m_triple == host_triple);
-					if (host_triple)
-						LLVM().LLVMDisposeMessage(host_triple);
-					if (matches_host)
-					{
-						if (char* host_cpu = LLVM().LLVMGetHostCPUName())
-						{
-							resolved_cpu = host_cpu;
-							LLVM().LLVMDisposeMessage(host_cpu);
-						}
-						else
-							resolved_cpu = "generic";
-						if (resolved_features.empty())
-						{
-							if (char* host_feats = LLVM().LLVMGetHostCPUFeatures())
-							{
-								resolved_features = host_feats;
-								LLVM().LLVMDisposeMessage(host_feats);
-							}
-						}
-					}
-					else
-						resolved_cpu = "generic";
+					AddError(SourceSpan{}, val_error);
+					result.diagnostics = m_diagnostics;
+					return false;
 				}
+				for (const std::string& w: val_warnings)
+				{
+					m_diagnostics.push_back(Diagnostic{
+						DiagnosticSeverity::Warning,
+						DiagnosticPhase::CodeGenerator,
+						SourceSpan{},
+						w,
+						{},
+					});
+				}
+
+				std::string resolved_cpu;
+				std::string resolved_features;
+				const bool  implicit_default_cpu =
+					m_options.cpu.empty() || m_options.cpu == "generic";
+				ResolveTargetCpuAndFeatures(
+					m_triple,
+					m_options.target_triple.empty(),
+					implicit_default_cpu,
+					m_options.features.empty(),
+					sanitized_cpu,
+					sanitized_features,
+					resolved_cpu,
+					resolved_features
+				);
 				m_resolved_cpu      = resolved_cpu;
 				m_resolved_features = resolved_features;
 				LLVMCodeGenOptLevel codegen_opt_level = LLVMCodeGenLevelAggressive;
@@ -501,19 +1876,29 @@ namespace Rhenium
 
 			bool IsX86Target() const
 			{
-				return m_triple.rfind("x86_64", 0) == 0 || m_triple.rfind("i386", 0) == 0
-				    || m_triple.rfind("i686", 0) == 0;
+				return m_target_name == "x86-64" || m_target_name == "x86"
+				    || IsX86Triple(m_triple);
 			}
 
 			bool IsAArch64Target() const
 			{
-				return m_triple.rfind("aarch64", 0) == 0 || m_triple.rfind("arm64", 0) == 0;
+				return m_target_name == "aarch64" || m_target_name == "aarch64_be"
+				    || m_target_name == "arm64" || IsAArch64Triple(m_triple);
+			}
+
+			bool IsRISCV64Target() const
+			{
+				return m_target_name == "riscv64" || IsRISCV64Triple(m_triple);
+			}
+
+			bool IsBareMetalTarget() const
+			{
+				return IsBareMetalTriple(m_triple);
 			}
 
 			bool IsDarwinTarget() const
 			{
-				return m_triple.find("apple") != std::string::npos
-				    || m_triple.find("darwin") != std::string::npos;
+				return IsDarwinTargetTriple(m_triple);
 			}
 
 			static unsigned RuntimeLlvmMajorVersion()
@@ -817,7 +2202,12 @@ namespace Rhenium
 							else
 								remove_with_dependents(rhn_name);
 						};
-						if (IsX86Target() && raw == "bmi")
+						if (IsX86Target() && raw == "soft-float")
+						{
+							if (on)
+								remove_with_dependents("sse");
+						}
+						else if (IsX86Target() && raw == "bmi")
 							apply("bmi1");
 						else if (IsX86Target() && raw == "bmi1")
 							;  // Ignored by LLVM (`+bmi` is the real LLVM x86 feature name).
@@ -872,6 +2262,8 @@ namespace Rhenium
 				LLVMValueRef fn = LLVM().LLVMAddFunction(m_module.get(), fn_name, fty);
 				LLVM().LLVMSetLinkage(fn, LLVMInternalLinkage);
 				AddAttribute(fn, LLVMAttributeFunctionIndex, "noinline");
+				if (IsX86Target() && IsBareMetalTarget())
+					AddAttribute(fn, LLVMAttributeFunctionIndex, "noredzone");
 
 				LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
 				LLVMBasicBlockRef entry =
@@ -1142,16 +2534,16 @@ namespace Rhenium
 				}
 				else if (IsAArch64Target())
 				{
-					if (IsDarwinTarget())
+					const CanonicalTargetTriple parsed_triple = ParseCanonicalTargetTriple(m_triple);
+					if (parsed_triple.valid && IsDarwinOs(parsed_triple.os))
 					{
 						// macOS arm64 (Apple Silicon M1+) guarantees NEON + AES + PMULL + SHA2
 						// + CRC32 + DOTPROD (no SVE). iOS/tvOS/watchOS arm64 targets may run on
 						// older Apple A-series CPUs (A7-A12), so only assert the universal A7+
 						// baseline (NEON + AES + PMULL + SHA2).
 						const bool is_embedded_apple =
-							m_triple.find("ios") != std::string::npos
-							|| m_triple.find("tvos") != std::string::npos
-							|| m_triple.find("watchos") != std::string::npos;
+							parsed_triple.os == "ios" || parsed_triple.os == "tvos"
+							|| parsed_triple.os == "watchos";
 						std::uint64_t darwin_bits = (std::uint64_t{1} << 63)
 						                          | (std::uint64_t{1} << 17)
 						                          | (std::uint64_t{1} << 5)
@@ -1165,7 +2557,7 @@ namespace Rhenium
 						LLVM().LLVMSetAlignment(st, 8);
 						LLVM().LLVMBuildRet(m_builder.get(), mask);
 					}
-					else if (m_triple.find("linux") != std::string::npos)
+					else if (parsed_triple.valid && parsed_triple.os == "linux")
 					{
 						// Linux AArch64 runtime detection via libc getauxval(AT_HWCAP=16).
 						LLVMTypeRef  g_params[1] = {i64_ty};
@@ -1201,9 +2593,10 @@ namespace Rhenium
 						};
 						LLVMValueRef mask = LLVM().LLVMConstInt(
 							i64_ty,
-							(std::uint64_t{1} << 63) | (std::uint64_t{1} << 17),  // init + neon
+							(std::uint64_t{1} << 63),  // init sentinel; query ASIMD/NEON via HWCAP
 							false
 						);
+						mask = set_bit_if(mask, test_hwcap(1), 17);  // HWCAP_ASIMD -> neon
 						mask = set_bit_if(mask, test_hwcap(3), 5);   // HWCAP_AES -> aes
 						mask = set_bit_if(mask, test_hwcap(4), 18);  // HWCAP_PMULL -> pmull
 						mask = set_bit_if(mask, test_hwcap(6), 19);  // HWCAP_SHA2 -> sha2
@@ -1217,12 +2610,25 @@ namespace Rhenium
 					}
 					else
 					{
-						// Other AArch64 targets (e.g. Windows/FreeBSD): baseline NEON without getauxval.
-						LLVMValueRef mask = LLVM().LLVMConstInt(
-							i64_ty,
-							(std::uint64_t{1} << 63) | (std::uint64_t{1} << 17),
-							false
-						);
+						// Freestanding and other AArch64 targets without runtime discovery:
+						// conservatively advertise only features guaranteed by the compiled
+						// target baseline (never advertise NEON under `-neon` or `-fp-armv8`).
+						std::uint64_t baseline_bits = (std::uint64_t{1} << 63);
+						if (BaselineTargetHasFeature("neon"))
+							baseline_bits |= (std::uint64_t{1} << 17);
+						if (BaselineTargetHasFeature("aes"))
+							baseline_bits |= (std::uint64_t{1} << 5);
+						if (BaselineTargetHasFeature("pmull"))
+							baseline_bits |= (std::uint64_t{1} << 18);
+						if (BaselineTargetHasFeature("sha2"))
+							baseline_bits |= (std::uint64_t{1} << 19);
+						if (BaselineTargetHasFeature("crc"))
+							baseline_bits |= (std::uint64_t{1} << 20);
+						if (BaselineTargetHasFeature("dotprod"))
+							baseline_bits |= (std::uint64_t{1} << 21);
+						if (BaselineTargetHasFeature("sve"))
+							baseline_bits |= (std::uint64_t{1} << 22);
+						LLVMValueRef mask = LLVM().LLVMConstInt(i64_ty, baseline_bits, false);
 						LLVMValueRef st =
 							LLVM().LLVMBuildStore(m_builder.get(), mask, cache_global);
 						LLVM().LLVMSetAlignment(st, 8);
@@ -1279,6 +2685,17 @@ namespace Rhenium
 				}
 				if (all_static)
 					return LLVM().LLVMConstInt(i1_ty, 1, false);
+				// Targets without runtime CPU feature discovery (e.g. freestanding AArch64,
+				// RISC-V) can only rely on compile-time baseline features; fold non-baseline
+				// `cpu_has(...)` queries directly to `false` so dead SIMD branches and
+				// unreachable `target_feature(...)` helpers are eliminated completely.
+				const CanonicalTargetTriple parsed_triple = ParseCanonicalTargetTriple(m_triple);
+				const bool has_runtime_discovery =
+					IsX86Target()
+					|| (IsAArch64Target() && parsed_triple.valid
+					    && (parsed_triple.os == "linux" || IsDarwinOs(parsed_triple.os)));
+				if (!has_runtime_discovery)
+					return LLVM().LLVMConstInt(i1_ty, 0, false);
 
 				LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
 				LLVMTypeRef  fty    = LLVM().LLVMFunctionType(i64_ty, nullptr, 0, 0);
@@ -1394,6 +2811,8 @@ namespace Rhenium
 				{
 					fn = LLVM().LLVMAddFunction(m_module.get(), fn_name.c_str(), fty);
 					LLVM().LLVMSetLinkage(fn, LLVMInternalLinkage);
+					if (IsX86Target() && IsBareMetalTarget())
+						AddAttribute(fn, LLVMAttributeFunctionIndex, "noredzone");
 					LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
 					LLVMBasicBlockRef entry =
 						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "entry");
@@ -1508,6 +2927,8 @@ namespace Rhenium
 				{
 					fn = LLVM().LLVMAddFunction(m_module.get(), fn_name, fty);
 					LLVM().LLVMSetLinkage(fn, LLVMInternalLinkage);
+					if (IsX86Target() && IsBareMetalTarget())
+						AddAttribute(fn, LLVMAttributeFunctionIndex, "noredzone");
 					LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
 					LLVMBasicBlockRef entry =
 						LLVM().LLVMAppendBasicBlockInContext(m_context.get(), fn, "entry");
@@ -1681,10 +3102,15 @@ namespace Rhenium
 			{
 				// AAPCS64 (AArch64 Linux/ELF) passes narrow integers unextended in registers,
 				// so callers do not sign/zero-extend and callees must extend internally;
-				// Darwin arm64 and System V x86-64 require `signext`/`zeroext`.
+				// Darwin arm64 and System V x86-64 require `signext`/`zeroext` for < 32-bit;
+				// RV64 psABI additionally requires `signext` for all 32-bit integers.
 				if (IsAArch64Target() && !IsDarwinTarget())
 					return nullptr;
-				if (type == Type::Bool()
+				if (IsRISCV64Target()
+				    && (type.kind == Type::Kind::Integer || type.kind == Type::Kind::Enum)
+				    && type.bit_width == 32)
+					return "signext";
+				if (type.WithoutSecret() == Type::Bool()
 				    || ((type.kind == Type::Kind::Integer || type.kind == Type::Kind::Enum)
 				        && type.bit_width < 32))
 					return type.is_signed ? "signext" : "zeroext";
@@ -2931,6 +4357,8 @@ namespace Rhenium
 							AddAttribute(value, LLVMAttributeFunctionIndex, "optsize");
 						if (fn_opt == OptLevel::Oz)
 							AddAttribute(value, LLVMAttributeFunctionIndex, "minsize");
+						if (IsX86Target() && IsBareMetalTarget())
+							AddAttribute(value, LLVMAttributeFunctionIndex, "noredzone");
 					}
 					if (!symbol.is_imported && !function.is_extern && !m_resolved_cpu.empty()
 					    && m_resolved_cpu != "generic")
@@ -2952,9 +4380,7 @@ namespace Rhenium
 							is_abstract_x86_level ? "generic" : m_resolved_cpu.c_str()
 						);
 					}
-					if (!symbol.is_imported && !function.is_extern
-					    && (m_triple.rfind("x86_64", 0) == 0 || m_triple.rfind("i386", 0) == 0
-					        || m_triple.rfind("i686", 0) == 0))
+					if (!symbol.is_imported && !function.is_extern && IsX86Target())
 					{
 						// Match Clang's X86 legalization width policy (`min-legal-vector-width`),
 						// raised to the widest explicit vector type present in signature or body.
@@ -3043,7 +4469,7 @@ namespace Rhenium
 					{
 						std::vector<std::string> closed = symbol.target_features;
 						ExpandFeatureClosure(closed);
-						std::string attr_feats = m_resolved_features;
+						std::string attr_feats              = m_resolved_features;
 						bool        requires_extra_features = false;
 						for (const std::string& f: closed)
 						{
@@ -3055,6 +4481,146 @@ namespace Rhenium
 								attr_feats += ',';
 							attr_feats += '+';
 							attr_feats += FeatureToLLVMName(f);
+						}
+						// Guard against a per-function `target_feature(...)` silently flipping
+						// the floating-point/vector calling convention relative to a soft-float
+						// or no-FP baseline (e.g. `target_feature("avx2")` on `-sse,-x87`, or
+						// `target_feature("neon")` on `-fp-armv8`), in BOTH directions: either
+						// the function's own signature touches float/vector types, OR its body
+						// performs calls or float/vector operations under a changed ABI.
+						if (requires_extra_features)
+						{
+							const TargetProbeResult base_probe =
+								ProbeTargetConfig(m_triple, m_options.cpu, m_resolved_features);
+							const TargetProbeResult fn_probe =
+								ProbeTargetConfig(m_triple, m_options.cpu, attr_feats);
+							const bool abi_flipped =
+								!base_probe.target_abi.empty() && !fn_probe.target_abi.empty()
+								&& base_probe.target_abi != fn_probe.target_abi;
+							if (!fn_probe.error.empty() || abi_flipped)
+							{
+								std::unordered_set<std::string> visited_types;
+								auto type_touches_fp_or_vec =
+									[&](auto&& self, const Type& ty) -> bool
+								{
+									if (ty.kind == Type::Kind::Float
+									    || ty.kind == Type::Kind::UntypedFloat
+									    || ty.kind == Type::Kind::Vector
+									    || ty.kind == Type::Kind::VectorMask)
+										return true;
+									if (ty.kind == Type::Kind::Array && ty.element)
+										return self(self, *ty.element);
+									if (ty.kind == Type::Kind::Struct)
+									{
+										if (!visited_types.insert("S:" + ty.name).second)
+											return false;
+										const auto it = m_semantics.structs.find(ty.name);
+										if (it != m_semantics.structs.end())
+											for (const StructFieldSymbol& f: it->second.fields)
+												if (self(self, f.type))
+													return true;
+									}
+									if (ty.kind == Type::Kind::Union)
+									{
+										if (!visited_types.insert("U:" + ty.name).second)
+											return false;
+										const auto it = m_semantics.unions.find(ty.name);
+										if (it != m_semantics.unions.end())
+											for (const UnionVariantSymbol& v: it->second.variants)
+												if (self(self, v.type))
+													return true;
+									}
+									return false;
+								};
+								bool touches_abi_sensitive = type_touches_fp_or_vec(
+									type_touches_fp_or_vec, symbol.return_type
+								);
+								for (const ParameterSymbol& ps: symbol.parameters)
+									if (!touches_abi_sensitive
+									    && type_touches_fp_or_vec(
+											type_touches_fp_or_vec, ps.type
+										))
+										touches_abi_sensitive = true;
+								if (!touches_abi_sensitive && !symbol.is_imported && function.body)
+								{
+									auto scan_expr_abi = [&](const auto& self,
+									                         const Expr* e) -> bool
+									{
+										if (!e)
+											return false;
+										if (e->kind == Expr::Kind::Call)
+											return true;
+										if (const ExpressionInfo* ei = m_semantics.Get(e))
+											if (type_touches_fp_or_vec(
+													type_touches_fp_or_vec, ei->type
+												))
+												return true;
+										if (self(self, e->first.get())
+										    || self(self, e->second.get())
+										    || self(self, e->third.get()))
+											return true;
+										for (const auto& a: e->arguments)
+											if (self(self, a.get()))
+												return true;
+										for (const auto& item: e->initializers)
+											if (self(self, item.value.get()))
+												return true;
+										return false;
+									};
+									auto scan_stmt_abi = [&](const auto& self,
+									                         const Stmt* s) -> bool
+									{
+										if (!s)
+											return false;
+										if (const auto sit = m_semantics.statement_types.find(s);
+										    sit != m_semantics.statement_types.end())
+											if (type_touches_fp_or_vec(
+													type_touches_fp_or_vec, sit->second
+												))
+												return true;
+										if (scan_expr_abi(scan_expr_abi, s->condition.get())
+										    || scan_expr_abi(scan_expr_abi, s->expression.get())
+										    || scan_expr_abi(scan_expr_abi, s->array_extent.get()))
+											return true;
+										if (self(self, s->initializer.get())
+										    || self(self, s->iteration.get())
+										    || self(self, s->then_branch.get())
+										    || self(self, s->else_branch.get()))
+											return true;
+										for (const auto& sub: s->statements)
+											if (self(self, sub.get()))
+												return true;
+										for (const auto& arm: s->arms)
+											if (self(self, arm.get()))
+												return true;
+										return false;
+									};
+									touches_abi_sensitive =
+										scan_stmt_abi(scan_stmt_abi, function.body.get());
+								}
+								if (!fn_probe.error.empty())
+								{
+									AddError(
+										function.span,
+										"target_feature function `" + symbol.name
+											+ "` selects an invalid subtarget configuration",
+										fn_probe.error
+									);
+								}
+								else if (touches_abi_sensitive)
+								{
+									AddError(
+										function.span,
+										"target_feature function `" + symbol.name
+											+ "` alters the calling convention from baseline ABI `"
+											+ base_probe.target_abi + "` to `"
+											+ fn_probe.target_abi + "`",
+										"functions whose `target_feature` overrides change the "
+										"baseline FP calling convention cannot use float/vector "
+										"types or call other functions"
+									);
+								}
+							}
 						}
 						if (!attr_feats.empty())
 							LLVM().LLVMAddTargetDependentFunctionAttr(
@@ -4004,6 +5570,10 @@ namespace Rhenium
 					LLVMValueRef wrapper_fn = LLVM().LLVMAddFunction(
 						m_module.get(), wrapper_name.c_str(), wrapper_fn_ty
 					);
+					if (const char* ret_ext = ExtensionAttribute(Type::Integer(32, true, "i32")))
+						AddAttribute(wrapper_fn, LLVMAttributeReturnIndex, ret_ext);
+					if (IsX86Target() && IsBareMetalTarget())
+						AddAttribute(wrapper_fn, LLVMAttributeFunctionIndex, "noredzone");
 					// CRITICAL SOUNDNESS INVARIANT: NEVER add `noalias`, `nonnull`, `readonly`,
 					// or `dereferenceable` attributes to `<sym>_checked` parameters! Hostile C
 					// callers may pass NULL or overlapping buffers and MUST be rejected safely.
@@ -11371,7 +12941,7 @@ namespace Rhenium
 							);
 							return result;
 						}
-						if (IsAArch64Target())
+						if (IsAArch64Target() && HasTargetFeature("neon"))
 						{
 							LLVMTypeRef i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
 							LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
@@ -11689,7 +13259,7 @@ namespace Rhenium
 						const unsigned lanes  = static_cast<unsigned>(a.type.array_length);
 						LLVMTypeRef    v_ty   = LowerType(a.type);
 						LLVMTypeRef    i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
-						if (IsX86Target() && lanes == 16)
+						if (IsX86Target() && lanes == 16 && HasTargetFeature("sse2"))
 						{
 							LLVMTypeRef  v2i64 = LLVM().LLVMVectorType(i64_ty, 2);
 							LLVMValueRef p = EmitIntrinsicCall(
@@ -11777,7 +13347,7 @@ namespace Rhenium
 						LLVMTypeRef    i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
 						if (name == "vdot_i16")
 						{
-							if (IsX86Target() && lanes == 8)
+							if (IsX86Target() && lanes == 8 && HasTargetFeature("sse2"))
 							{
 								result.value = EmitIntrinsicCall(
 									"llvm.x86.sse2.pmadd.wd",
@@ -12372,6 +13942,8 @@ namespace Rhenium
 					);
 					m_host_write =
 						LLVM().LLVMAddFunction(m_module.get(), "write", m_host_write_type);
+					if (const char* fd_ext = ExtensionAttribute(Type::Integer(32, true, "i32")))
+						AddAttribute(m_host_write, 1, fd_ext);
 				}
 				LLVMValueRef arguments[] = {
 					LLVM().LLVMConstInt(
@@ -12390,6 +13962,8 @@ namespace Rhenium
 					3,
 					type.kind == Type::Kind::Void ? "" : "written"
 				);
+				if (const char* fd_ext = ExtensionAttribute(Type::Integer(32, true, "i32")))
+					AddCallAttribute(written, 1, fd_ext);
 				if (HostedIOAppendsNewline(hosted_function))
 				{
 					if (!m_newline)
@@ -12413,7 +13987,7 @@ namespace Rhenium
 						LLVM()
 							.LLVMConstInt(LLVM().LLVMInt64TypeInContext(m_context.get()), 1, false),
 					};
-					LLVM().LLVMBuildCall2(
+					LLVMValueRef nl_call = LLVM().LLVMBuildCall2(
 						m_builder.get(),
 						m_host_write_type,
 						m_host_write,
@@ -12421,6 +13995,8 @@ namespace Rhenium
 						3,
 						""
 					);
+					if (const char* fd_ext = ExtensionAttribute(Type::Integer(32, true, "i32")))
+						AddCallAttribute(nl_call, 1, fd_ext);
 					return result;
 				}
 				result.value = written;
@@ -12766,6 +14342,7 @@ namespace Rhenium
 			TargetMachinePtr                                   m_target_machine;
 			TargetDataPtr                                      m_target_data;
 			std::string                                        m_triple;
+			std::string                                        m_target_name;
 			std::string                                        m_resolved_cpu;
 			std::string                                        m_resolved_features;
 			std::vector<Diagnostic>                            m_diagnostics;
@@ -12804,6 +14381,898 @@ namespace Rhenium
 		};
 	}  // namespace
 
+	CanonicalTargetTriple ParseCanonicalTargetTriple(
+		std::string_view raw_triple,
+		bool             allow_abi_tag
+	)
+	{
+		CanonicalTargetTriple out;
+		if (raw_triple.empty())
+			return out;
+
+		std::string_view  base = raw_triple;
+		const std::size_t semi = raw_triple.find(';');
+		if (semi != std::string_view::npos)
+		{
+			if (!allow_abi_tag || raw_triple.compare(semi, 5, ";abi=") != 0)
+			{
+				out.has_delimiter = true;
+				return out;
+			}
+			base        = raw_triple.substr(0, semi);
+			out.abi_tag = std::string(raw_triple.substr(semi + 5));
+			if (out.abi_tag.find(';') != std::string::npos)
+			{
+				out.has_delimiter = true;
+				return out;
+			}
+		}
+
+		for (char ch: base)
+		{
+			if (ch >= 'A' && ch <= 'Z')
+			{
+				out.has_uppercase = true;
+				return out;
+			}
+		}
+
+		std::vector<std::string_view> parts;
+		{
+			std::size_t pos = 0;
+			while (pos <= base.size())
+			{
+				const std::size_t dash = base.find('-', pos);
+				parts.push_back(
+					dash == std::string_view::npos ? base.substr(pos) : base.substr(pos, dash - pos)
+				);
+				if (dash == std::string_view::npos)
+					break;
+				pos = dash + 1;
+			}
+		}
+		if (parts.empty() || parts.size() > 5u)
+			return out;
+		for (std::string_view seg: parts)
+			if (seg.empty())
+				return out;
+
+		std::string_view arch = parts[0];
+		if (arch == "amd64")
+			arch = "x86_64";
+		else if (arch == "arm64" || arch == "arm64e")
+			arch = "aarch64";
+		out.arch.assign(arch);
+
+		const bool supported_arch = (out.arch == "x86_64" || out.arch == "x86_64h"
+		                             || out.arch == "aarch64" || out.arch == "aarch64_be"
+		                             || out.arch == "riscv64");
+
+		auto parse_known_os = [](std::string_view p) -> std::string_view
+		{
+			if (MatchesPrefixWithOptionalVersion(p, "linux"))
+				return "linux";
+			if (MatchesPrefixWithOptionalVersion(p, "windows")
+			    || MatchesPrefixWithOptionalVersion(p, "win32")
+			    || MatchesPrefixWithOptionalVersion(p, "mingw") || p == "mingw32"
+			    || MatchesPrefixWithOptionalVersion(p, "cygwin"))
+				return "windows";
+			if (MatchesPrefixWithOptionalVersion(p, "darwin")
+			    || MatchesPrefixWithOptionalVersion(p, "macos")
+			    || MatchesPrefixWithOptionalVersion(p, "macosx"))
+				return "darwin";
+			if (MatchesPrefixWithOptionalVersion(p, "ios"))
+				return "ios";
+			if (MatchesPrefixWithOptionalVersion(p, "tvos"))
+				return "tvos";
+			if (MatchesPrefixWithOptionalVersion(p, "watchos"))
+				return "watchos";
+			if (MatchesPrefixWithOptionalVersion(p, "xros")
+			    || MatchesPrefixWithOptionalVersion(p, "visionos"))
+				return "xros";
+			if (MatchesPrefixWithOptionalVersion(p, "freebsd"))
+				return "freebsd";
+			if (MatchesPrefixWithOptionalVersion(p, "netbsd"))
+				return "netbsd";
+			if (MatchesPrefixWithOptionalVersion(p, "openbsd"))
+				return "openbsd";
+			if (MatchesPrefixWithOptionalVersion(p, "dragonfly"))
+				return "dragonfly";
+			if (MatchesPrefixWithOptionalVersion(p, "fuchsia"))
+				return "fuchsia";
+			if (MatchesPrefixWithOptionalVersion(p, "rtems"))
+				return "rtems";
+			if (MatchesPrefixWithOptionalVersion(p, "haiku"))
+				return "haiku";
+			if (MatchesPrefixWithOptionalVersion(p, "hurd"))
+				return "hurd";
+			if (MatchesPrefixWithOptionalVersion(p, "solaris"))
+				return "solaris";
+			if (MatchesPrefixWithOptionalVersion(p, "uefi"))
+				return "uefi";
+			if (MatchesPrefixWithOptionalVersion(p, "vxworks"))
+				return "vxworks";
+			if (MatchesPrefixWithOptionalVersion(p, "nacl"))
+				return "nacl";
+			return {};
+		};
+		auto is_known_vendor = [](std::string_view p) -> bool
+		{
+			return InSortedTable(kAllowedVendors, p);
+		};
+		auto apply_os_token = [&](std::string_view tok, std::string_view canon_os)
+		{
+			out.os.assign(canon_os);
+			if (MatchesPrefixWithOptionalVersion(tok, "cygwin"))
+				out.abi = "cygnus";
+			else if (tok == "mingw32" || MatchesPrefixWithOptionalVersion(tok, "mingw"))
+				out.abi = "gnu";
+		};
+
+		// Strictly positional `ARCH[-VENDOR]-OS[-ENV]` decomposition with positive
+		// allowlists for vendor, OS, environment, and object format so LLVM normalization
+		// can never relocate an environment/format token into an unintended ABI or format.
+		std::size_t env_start        = parts.size();
+		bool        explicit_none_os = false;
+		if (parts.size() == 1u)
+		{
+			out.os = "none";
+		}
+		else if (parts.size() == 2u)
+		{
+			const std::string_view os1 = parse_known_os(parts[1]);
+			if (!os1.empty())
+			{
+				apply_os_token(parts[1], os1);
+				env_start = 2u;
+			}
+			else if (parts[1] == "none" || parts[1] == "unknown")
+			{
+				out.os           = "none";
+				explicit_none_os = (parts[1] == "none");
+				env_start        = 2u;
+			}
+			else if (parts[1] == "elf")
+			{
+				out.os    = "none";
+				env_start = 1u;
+			}
+			else
+			{
+				return out;
+			}
+		}
+		else
+		{
+			const std::string_view os1 = parse_known_os(parts[1]);
+			const std::string_view os2 = parse_known_os(parts[2]);
+			if (!os1.empty())
+			{
+				// Vendor-omitted triple (`x86_64-linux-gnu`, `x86_64-windows-msvc`).
+				// Reject ambiguous double-OS triples (`x86_64-linux-windows-gnu-elf`).
+				if (!os2.empty())
+					return out;
+				apply_os_token(parts[1], os1);
+				env_start = 2u;
+			}
+			else if (parts[1] == "none" && os2.empty() && parts[2] != "none"
+			         && parts[2] != "unknown")
+			{
+				// Vendor-omitted bare-metal spelling (`aarch64-none-elf`,
+				// `x86_64-none-gnu-elf`, `riscv64-none-gnu-elf`), normalized identically
+				// to `ARCH-unknown-none-...`.
+				out.os           = "none";
+				explicit_none_os = true;
+				env_start        = 2u;
+			}
+			else
+			{
+				// Standard `ARCH-VENDOR-OS[-ENV...]`: vendor MUST be positively allowlisted.
+				if (!is_known_vendor(parts[1]))
+					return out;
+
+				if (!os2.empty())
+				{
+					apply_os_token(parts[2], os2);
+					env_start = 3u;
+				}
+				else if (parts[2] == "none")
+				{
+					out.os           = "none";
+					explicit_none_os = true;
+					env_start        = 3u;
+				}
+				else if (parts[2] == "unknown")
+				{
+					out.os    = "none";
+					env_start = 3u;
+				}
+				else if (parts[2] == "elf" || parts[2] == "eabi" || parts[2] == "eabihf")
+				{
+					out.os    = "none";
+					env_start = 2u;
+				}
+				else if (parts[2] == "gnu")
+				{
+					out.os    = "gnu";
+					out.abi   = "gnu";
+					env_start = 3u;
+				}
+				else
+				{
+					return out;
+				}
+			}
+		}
+
+		if (out.os == "nacl")
+			out.narrow_pointer_env = true;
+
+		for (std::size_t i = env_start; i < parts.size(); ++i)
+		{
+			const std::string_view p = parts[i];
+			if (p == "gnux32" || p == "x32" || p.find("x32") != std::string_view::npos
+			    || p.find("ilp32") != std::string_view::npos
+			    || p.find("abin32") != std::string_view::npos || p == "n32"
+			    || MatchesPrefixWithOptionalVersion(p, "nacl"))
+			{
+				out.narrow_pointer_env = true;
+				return out;
+			}
+
+			// Unsupported object formats (check `xcoff` before `coff`).
+			if (EndsWith(p, "wasm") || EndsWith(p, "xcoff") || EndsWith(p, "spirv")
+			    || EndsWith(p, "goff") || EndsWith(p, "dxcontainer"))
+			{
+				out.unsupported_format = true;
+				out.format.assign(p);
+				return out;
+			}
+
+			// Standalone object format token.
+			if (p == "elf" || p == "coff" || p == "macho")
+			{
+				if (!out.format.empty() && out.format != p)
+					return out;
+				out.format.assign(p);
+				continue;
+			}
+
+			// Explicit Windows fused `msvcelf` spelling (`x86_64-pc-windows-msvcelf`).
+			if (out.os == "windows" && p == "msvcelf")
+			{
+				if (!out.format.empty() && out.format != "elf")
+					return out;
+				out.abi    = "msvc";
+				out.format = "elf";
+				continue;
+			}
+
+			// Reject any other fused object-format suffix (e.g. `mingw32coff`, `gnumacho`).
+			if (EndsWith(p, "coff") || EndsWith(p, "macho") || EndsWith(p, "elf"))
+			{
+				out.unsupported_format = true;
+				out.format.assign(p);
+				return out;
+			}
+
+			// Positive per-OS environment allowlist; any unrecognized or contradictory
+			// environment token (including duplicate conflicting ABIs such as
+			// `linux-gnu-musl` or `windows-gnu-msvc`) fails closed.
+			auto set_abi_checked = [&](std::string_view new_abi) -> bool
+			{
+				if (!out.abi.empty() && out.abi != new_abi)
+					return false;
+				out.abi.assign(new_abi);
+				return true;
+			};
+			if (out.os == "linux")
+			{
+				if (p == "gnu")
+				{
+					if (!set_abi_checked("gnu"))
+						return out;
+				}
+				else if (p == "musl")
+				{
+					if (!set_abi_checked("musl"))
+						return out;
+				}
+				else if (MatchesPrefixWithOptionalVersion(p, "android"))
+				{
+					if (!set_abi_checked("android"))
+						return out;
+				}
+				else
+					return out;
+			}
+			else if (out.os == "windows")
+			{
+				if (MatchesPrefixWithOptionalVersion(p, "msvc"))
+				{
+					if (!set_abi_checked("msvc"))
+						return out;
+				}
+				else if (p == "gnu")
+				{
+					if (!set_abi_checked("gnu"))
+						return out;
+				}
+				else if (p == "cygnus")
+				{
+					if (!set_abi_checked("cygnus"))
+						return out;
+				}
+				else if (p == "itanium")
+				{
+					if (!set_abi_checked("itanium"))
+						return out;
+				}
+				else
+					return out;
+			}
+			else if (out.os == "none")
+			{
+				if (p == "gnu")
+				{
+					if (!set_abi_checked("gnu"))
+						return out;
+				}
+				else if (p == "eabi")
+				{
+					if (!set_abi_checked("eabi"))
+						return out;
+				}
+				else if (p == "eabihf")
+				{
+					if (!set_abi_checked("eabihf"))
+						return out;
+				}
+				else if (!explicit_none_os && p == "cygnus")
+				{
+					if (!set_abi_checked("cygnus"))
+						return out;
+				}
+				else if (!explicit_none_os && MatchesPrefixWithOptionalVersion(p, "cygwin"))
+				{
+					// Matches LLVM's normalization of `ARCH-VENDOR-unknown-cygwin[-elf]`
+					// to `ARCH-VENDOR-windows-cygnus[-elf]`. Explicit `none` OS refuses
+					// `cygwin`/`mingw*` so calling conventions are never silently flipped.
+					if (!set_abi_checked("cygnus"))
+						return out;
+					out.os = "windows";
+				}
+				else
+				{
+					return out;
+				}
+			}
+			else if (out.os == "darwin" || out.os == "ios" || out.os == "tvos"
+			         || out.os == "watchos" || out.os == "xros")
+			{
+				if (p == "simulator")
+				{
+					if (!set_abi_checked("simulator"))
+						return out;
+				}
+				else if (p == "macabi")
+				{
+					if (!set_abi_checked("macabi"))
+						return out;
+				}
+				else
+					return out;
+			}
+			else if (out.os == "hurd")
+			{
+				if (p == "gnu")
+				{
+					if (!set_abi_checked("gnu"))
+						return out;
+				}
+				else
+					return out;
+			}
+			else if (out.os == "freebsd" || out.os == "netbsd" || out.os == "openbsd"
+			         || out.os == "dragonfly" || out.os == "fuchsia" || out.os == "rtems"
+			         || out.os == "haiku" || out.os == "solaris" || out.os == "vxworks")
+			{
+				if (p == "gnu")
+				{
+					if (!set_abi_checked("gnu"))
+						return out;
+				}
+				else if (p == "eabi")
+				{
+					if (!set_abi_checked("eabi"))
+						return out;
+				}
+				else if (p == "eabihf")
+				{
+					if (!set_abi_checked("eabihf"))
+						return out;
+				}
+				else
+					return out;
+			}
+			else
+			{
+				// `os == "gnu"` or `os == "uefi"` accept only optional format tokens above.
+				return out;
+			}
+		}
+
+		// LLVM normalizes `riscv64-unknown-gnu` to `riscv64-unknown-unknown-gnu`, where OS
+		// slot is `"unknown"` (NOT explicit `"none"`) and env is `"gnu"`. Preserve OS=`"gnu"`
+		// there while keeping explicit `*-none-gnu-elf` bare-metal (`os == "none"`).
+		if (!explicit_none_os && out.os == "none" && out.abi == "gnu" && parts.size() >= 4u
+		    && parts[2] == "unknown" && parts[3] == "gnu")
+		{
+			out.os = "gnu";
+		}
+
+		if (out.format.empty())
+		{
+			if (out.arch == "riscv64" || out.arch == "aarch64_be")
+				out.format = "elf";
+			else if (out.os == "darwin" || out.os == "ios" || out.os == "tvos"
+			         || out.os == "watchos" || out.os == "xros")
+				out.format = "macho";
+			else if (out.os == "windows" || out.os == "uefi")
+				out.format = "coff";
+			else
+				out.format = "elf";
+		}
+
+		// Enforce exact LLVM backend `(arch, os, format)` support so unsupported combos
+		// (e.g. `riscv64-*-macho`, `riscv64-*-uefi`, `x86_64-unknown-uefi-elf`,
+		// `x86_64-unknown-linux-coff`, `x86_64-unknown-linux-macho`) fail closed before
+		// proving or LLVM MC setup.
+		if ((out.arch == "riscv64" || out.arch == "aarch64_be")
+		    && (out.format != "elf" || out.os == "uefi"))
+		{
+			out.unsupported_format = true;
+			return out;
+		}
+		if (out.os == "uefi" && out.format != "coff")
+		{
+			out.unsupported_format = true;
+			return out;
+		}
+		if (out.format == "coff" && out.os != "windows" && out.os != "uefi")
+		{
+			out.unsupported_format = true;
+			return out;
+		}
+		if (out.format == "macho" && out.os != "darwin" && out.os != "ios" && out.os != "tvos"
+		    && out.os != "watchos" && out.os != "xros" && out.os != "windows"
+		    && out.os != "none")
+		{
+			out.unsupported_format = true;
+			return out;
+		}
+
+		out.valid = supported_arch && !out.narrow_pointer_env && !out.unsupported_format;
+		return out;
+	}
+
+	bool ValidateTargetCpuAndFeaturesEarly(
+		std::string_view         triple,
+		std::string_view         cpu,
+		std::string_view         features,
+		bool                     emit_feature_warnings,
+		std::vector<Diagnostic>& diagnostics
+	)
+	{
+		std::string              sanitized_cpu;
+		std::string              sanitized_features;
+		std::string              val_error;
+		std::vector<std::string> val_warnings;
+		if (!ValidateAndSanitizeUserCpuAndFeatures(
+				triple,
+				cpu,
+				features,
+				0u,
+				sanitized_cpu,
+				sanitized_features,
+				val_error,
+				val_warnings
+			))
+		{
+			diagnostics.push_back(Diagnostic{
+				DiagnosticSeverity::Error,
+				DiagnosticPhase::Driver,
+				SourceSpan{},
+				std::move(val_error),
+				{},
+			});
+			return false;
+		}
+		if (emit_feature_warnings)
+		{
+			for (std::string& w: val_warnings)
+			{
+				diagnostics.push_back(Diagnostic{
+					DiagnosticSeverity::Warning,
+					DiagnosticPhase::CodeGenerator,
+					SourceSpan{},
+					std::move(w),
+					{},
+				});
+			}
+		}
+		return true;
+	}
+
+	TargetProbeResult ProbeTargetConfig(
+		std::string_view triple,
+		std::string_view cpu,
+		std::string_view features
+	)
+	{
+		static std::mutex                                         cache_mutex;
+		static std::unordered_map<std::string, TargetProbeResult> cache;
+
+		const std::string key =
+			std::string(triple) + '\x1f' + std::string(cpu) + '\x1f' + std::string(features);
+		{
+			std::lock_guard<std::mutex> lock(cache_mutex);
+			if (const auto it = cache.find(key); it != cache.end())
+				return it->second;
+		}
+
+		TargetProbeResult res;
+		CanonicalTargetTriple pre;
+		if (!triple.empty())
+		{
+			pre = ParseCanonicalTargetTriple(triple, false);
+			if (pre.has_delimiter)
+			{
+				res.error = "target triple `" + std::string(triple)
+				          + "` contains invalid metadata delimiter `;`";
+				return res;
+			}
+			if (pre.unsupported_format)
+			{
+				res.error = "target `" + std::string(triple)
+				          + "` uses an unsupported object format `" + pre.format + "`";
+				return res;
+			}
+			if (!pre.valid)
+			{
+				res.error = "target `" + std::string(triple)
+				          + "` does not use 64-bit pointers or is not a supported 64-bit target";
+				return res;
+			}
+		}
+		std::string load_err;
+		if (!LLVM().EnsureLoaded(load_err))
+			return res;
+		res.llvm_available = true;
+		LLVM().InitializeTargets();
+
+		res.normalized_triple = NormalizeWithLLVM(triple);
+		if (!res.normalized_triple.empty())
+		{
+			const CanonicalTargetTriple post =
+				ParseCanonicalTargetTriple(res.normalized_triple, false);
+			if (!post.valid
+			    || (!triple.empty() && !NormalizedTripleMatchesCanonical(pre, post)))
+			{
+				res.error = "normalized target `" + res.normalized_triple
+				          + "` is not a supported 64-bit target";
+				std::lock_guard<std::mutex> lock(cache_mutex);
+				cache.emplace(key, res);
+				return res;
+			}
+		}
+
+		unsigned llvm_major = 0;
+		unsigned llvm_minor = 0;
+		unsigned llvm_patch = 0;
+		LLVM().LLVMGetVersion(&llvm_major, &llvm_minor, &llvm_patch);
+
+		std::string              sanitized_cpu;
+		std::string              sanitized_features;
+		std::string              val_error;
+		std::vector<std::string> val_warnings;
+		if (!ValidateAndSanitizeUserCpuAndFeatures(
+				res.normalized_triple,
+				cpu,
+				features,
+				llvm_major,
+				sanitized_cpu,
+				sanitized_features,
+				val_error,
+				val_warnings
+			))
+		{
+			res.error = std::move(val_error);
+			std::lock_guard<std::mutex> lock(cache_mutex);
+			cache.emplace(key, res);
+			return res;
+		}
+
+		const bool implicit_default_cpu = cpu.empty() || cpu == "generic";
+		ResolveTargetCpuAndFeatures(
+			res.normalized_triple,
+			triple.empty(),
+			implicit_default_cpu,
+			features.empty(),
+			sanitized_cpu,
+			sanitized_features,
+			res.resolved_cpu,
+			res.resolved_features
+		);
+
+		LLVMTargetRef target = nullptr;
+		char*         err    = nullptr;
+		if (LLVM().LLVMGetTargetFromTriple(res.normalized_triple.c_str(), &target, &err) != 0)
+		{
+			if (err)
+				LLVM().LLVMDisposeMessage(err);
+			std::lock_guard<std::mutex> lock(cache_mutex);
+			cache.emplace(key, res);
+			return res;
+		}
+		res.target_supported = true;
+
+		TargetMachinePtr tm(LLVM().LLVMCreateTargetMachine(
+			target,
+			res.normalized_triple.c_str(),
+			res.resolved_cpu.c_str(),
+			res.resolved_features.c_str(),
+			LLVMCodeGenLevelDefault,
+			LLVMRelocPIC,
+			LLVMCodeModelDefault
+		));
+		if (tm)
+		{
+			TargetDataPtr td(LLVM().LLVMCreateTargetDataLayout(tm.get()));
+			if (td)
+			{
+				res.pointer_size_bytes = LLVM().LLVMPointerSize(td.get());
+				if (res.pointer_size_bytes == 8u)
+				{
+					ContextPtr ctx(LLVM().LLVMContextCreate());
+					if (ctx)
+					{
+						LLVM().LLVMContextSetDiagnosticHandler(
+							ctx.get(), &SilentDiagnosticHandler, nullptr
+						);
+						ModulePtr mod(LLVM().LLVMModuleCreateWithNameInContext(
+							"rhenium.probe", ctx.get()
+						));
+						if (mod)
+						{
+							LLVM().LLVMSetTarget(mod.get(), res.normalized_triple.c_str());
+							if (char* dl = LLVM().LLVMCopyStringRepOfTargetData(td.get()))
+							{
+								LLVM().LLVMSetDataLayout(mod.get(), dl);
+								LLVM().LLVMDisposeMessage(dl);
+							}
+							LLVMMemoryBufferRef buf      = nullptr;
+							char*               emit_err = nullptr;
+							if (LLVM().LLVMTargetMachineEmitToMemoryBuffer(
+									tm.get(), mod.get(), LLVMObjectFile, &emit_err, &buf
+								)
+							        == 0
+							    && buf != nullptr)
+							{
+								const auto* data = reinterpret_cast<const std::uint8_t*>(
+									LLVM().LLVMGetBufferStart(buf)
+								);
+								const std::size_t sz = LLVM().LLVMGetBufferSize(buf);
+								InspectObjectBytesFormatAndAbi(
+									data, sz, res.normalized_triple, res.object_format, res.target_abi
+								);
+								LLVM().LLVMDisposeMemoryBuffer(buf);
+							}
+							if (emit_err)
+							{
+								LLVM().LLVMDisposeMessage(emit_err);
+								emit_err = nullptr;
+							}
+
+							// For x86-64 and AArch64, probe LLVM's actual emitted calling
+							// convention for `i64(i64, i64)` and `double(double, double)` so
+							// Win64 vs SysV64 and feature-dependent FP ABIs (`+soft-float`,
+							// `-sse,-x87`, `-fp-armv8`, UEFI) are captured authoritatively.
+							if (!res.target_abi.empty()
+							    && (IsX86Triple(res.normalized_triple)
+							        || IsAArch64Triple(res.normalized_triple)))
+							{
+								auto add_second_arg_fn = [&](const char* name, LLVMTypeRef ty)
+								{
+									LLVMTypeRef params[2] = {ty, ty};
+									LLVMTypeRef fty       = LLVM().LLVMFunctionType(ty, params, 2, 0);
+									LLVMValueRef fn = LLVM().LLVMAddFunction(mod.get(), name, fty);
+									LLVMBasicBlockRef bb =
+										LLVM().LLVMAppendBasicBlockInContext(ctx.get(), fn, "e");
+									BuilderPtr b(LLVM().LLVMCreateBuilderInContext(ctx.get()));
+									LLVM().LLVMPositionBuilderAtEnd(b.get(), bb);
+									LLVM().LLVMBuildRet(b.get(), LLVM().LLVMGetParam(fn, 1));
+								};
+								add_second_arg_fn(
+									"__rhenium_abi_probe_i64",
+									LLVM().LLVMInt64TypeInContext(ctx.get())
+								);
+								add_second_arg_fn(
+									"__rhenium_abi_probe_f32",
+									LLVM().LLVMFloatTypeInContext(ctx.get())
+								);
+								add_second_arg_fn(
+									"__rhenium_abi_probe_f64",
+									LLVM().LLVMDoubleTypeInContext(ctx.get())
+								);
+								LLVMMemoryBufferRef asm_buf = nullptr;
+								char*               asm_err = nullptr;
+								if (LLVM().LLVMTargetMachineEmitToMemoryBuffer(
+										tm.get(), mod.get(), LLVMAssemblyFile, &asm_err, &asm_buf
+									)
+								        == 0
+								    && asm_buf != nullptr)
+								{
+									const std::string_view asm_text(
+										LLVM().LLVMGetBufferStart(asm_buf),
+										LLVM().LLVMGetBufferSize(asm_buf)
+									);
+									auto extract_fn_body = [&](std::string_view sym) -> std::string
+									{
+										std::string body;
+										bool        in_fn = false;
+										std::size_t pos   = 0;
+										while (pos <= asm_text.size())
+										{
+											const std::size_t nl = asm_text.find('\n', pos);
+											std::string_view  line =
+												nl == std::string_view::npos
+													? asm_text.substr(pos)
+													: asm_text.substr(pos, nl - pos);
+											while (!line.empty()
+											       && (line.front() == ' ' || line.front() == '\t'))
+												line.remove_prefix(1);
+											while (!line.empty()
+											       && (line.back() == '\r' || line.back() == ' '
+											           || line.back() == '\t'))
+												line.remove_suffix(1);
+											if (!in_fn)
+											{
+												if ((line.size() == sym.size() + 1u
+												     && line.rfind(sym, 0) == 0 && line.back() == ':')
+												    || (line.size() == sym.size() + 2u
+												        && line.front() == '_'
+												        && line.substr(1, sym.size()) == sym
+												        && line.back() == ':'))
+												{
+													in_fn = true;
+												}
+											}
+											else if (!line.empty() && line.front() != '.'
+											         && line.front() != '#' && line.front() != ';'
+											         && line.rfind("//", 0) != 0)
+											{
+												if (line.back() == ':')
+													break;
+												const std::size_t c1  = line.find('#');
+												const std::size_t c2  = line.find("//");
+												const std::size_t cut = std::min(c1, c2);
+												std::string_view  insn =
+													cut == std::string_view::npos
+														? line
+														: line.substr(0, cut);
+												body.append(insn.data(), insn.size());
+												body.push_back('\n');
+												if (insn.rfind("ret", 0) == 0)
+													break;
+											}
+											if (nl == std::string_view::npos)
+												break;
+											pos = nl + 1;
+										}
+										return body;
+									};
+									auto has_reg_token =
+										[](std::string_view body, std::string_view reg) -> bool
+									{
+										auto is_id = [](char c)
+										{
+											return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+											    || (c >= '0' && c <= '9') || c == '_';
+										};
+										std::size_t p = 0;
+										while ((p = body.find(reg, p)) != std::string_view::npos)
+										{
+											const bool left_ok =
+												p == 0 || !is_id(body[p - 1]);
+											const std::size_t end = p + reg.size();
+											const bool right_ok =
+												end == body.size() || !is_id(body[end]);
+											if (left_ok && right_ok)
+												return true;
+											p += reg.size();
+										}
+										return false;
+									};
+									const std::string i64_body =
+										extract_fn_body("__rhenium_abi_probe_i64");
+									const std::string f32_body =
+										extract_fn_body("__rhenium_abi_probe_f32");
+									const std::string f64_body =
+										extract_fn_body("__rhenium_abi_probe_f64");
+									if (IsX86Triple(res.normalized_triple))
+									{
+										std::string base = res.target_abi;
+										if (has_reg_token(i64_body, "rdx"))
+											base = "win64";
+										else if (has_reg_token(i64_body, "rsi"))
+											base = "sysv64";
+										const bool f32_xmm =
+											f32_body.find("xmm") != std::string::npos;
+										const bool f64_xmm =
+											f64_body.find("xmm") != std::string::npos;
+										if (f32_xmm && f64_xmm)
+											res.target_abi = base;
+										else if (!f32_xmm && !f64_xmm)
+											res.target_abi = base + "-softfloat";
+										else if (f32_xmm && !f64_xmm)
+											res.target_abi = base + "-sse1only";
+										else
+											res.target_abi = base + "-f64only";
+									}
+									else if (IsAArch64Triple(res.normalized_triple))
+									{
+										// Apple Silicon (e.g. `apple-m1` on LLVM 21) lowers 32-bit
+										// float moves to `fmov d0, d1` to avoid partial-register
+										// stalls, so check all FP/SIMD register classes uniformly.
+										auto has_arm_fp_reg = [&](std::string_view body) -> bool
+										{
+											return has_reg_token(body, "s0")
+											    || has_reg_token(body, "s1")
+											    || has_reg_token(body, "d0")
+											    || has_reg_token(body, "d1")
+											    || has_reg_token(body, "v0")
+											    || has_reg_token(body, "v1")
+											    || has_reg_token(body, "q0")
+											    || has_reg_token(body, "q1");
+										};
+										const bool f32_fp = has_arm_fp_reg(f32_body);
+										const bool f64_fp = has_arm_fp_reg(f64_body);
+										if (!f32_fp && !f64_fp)
+											res.target_abi += "-nofp";
+										else if (!f32_fp || !f64_fp)
+											res.target_abi += "-partialfp";
+									}
+									LLVM().LLVMDisposeMemoryBuffer(asm_buf);
+								}
+								if (asm_err)
+									LLVM().LLVMDisposeMessage(asm_err);
+							}
+						}
+					}
+				}
+			}
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(cache_mutex);
+			cache.emplace(key, res);
+		}
+		return res;
+	}
+
+	void TryInstallLLVMFatalJsonErrorHandler(int output_fd)
+	{
+		g_fatal_json_fd = output_fd;
+		LLVM().RegisterFatalErrorHandler(&JsonLLVMFatalHandler);
+	}
+
+	void ResetLLVMFatalJsonErrorHandler()
+	{
+		LLVM().ClearFatalErrorHandler();
+		g_fatal_json_fd = -1;
+	}
+
 	LLVMCodegenResult LLVMCodeGenerator::Generate(
 		const Module&                     module,
 		const SemanticModel&              semantics,
@@ -12827,5 +15296,814 @@ namespace Rhenium
 			return result;
 		}
 		return Backend(module, semantics, options).Run(object_path);
+	}
+
+	const char* OptLevelFlagName(OptLevel level)
+	{
+		switch (level)
+		{
+			case OptLevel::O0: return "-O0";
+			case OptLevel::O1: return "-O1";
+			case OptLevel::O2: return "-O2";
+			case OptLevel::O3: return "-O3";
+			case OptLevel::Os: return "-Os";
+			case OptLevel::Oz: return "-Oz";
+		}
+		return "-O2";
+	}
+
+	namespace
+	{
+		bool IsLLVMIdentChar(char ch)
+		{
+			const unsigned char c = static_cast<unsigned char>(ch);
+			return std::isalnum(c) != 0 || ch == '_' || ch == '.' || ch == '$' || ch == '-';
+		}
+
+		bool ContainsWholeWordOutsideQuotes(std::string_view text, std::string_view word)
+		{
+			if (word.empty() || text.size() < word.size())
+				return false;
+			bool in_quotes = false;
+			bool escaped   = false;
+			for (std::size_t i = 0; i < text.size(); ++i)
+			{
+				const char ch = text[i];
+				if (in_quotes)
+				{
+					if (escaped)
+						escaped = false;
+					else if (ch == '\\')
+						escaped = true;
+					else if (ch == '"')
+						in_quotes = false;
+					continue;
+				}
+				if (ch == '"')
+				{
+					in_quotes = true;
+					continue;
+				}
+				if (i + word.size() <= text.size()
+				    && text.compare(i, word.size(), word) == 0)
+				{
+					const bool left_ok =
+						(i == 0) || (!IsLLVMIdentChar(text[i - 1]) && text[i - 1] != '%');
+					const std::size_t end = i + word.size();
+					const bool        right_ok =
+						(end == text.size()) || !IsLLVMIdentChar(text[end]);
+					if (left_ok && right_ok)
+						return true;
+				}
+			}
+			return false;
+		}
+
+		bool ContainsSubstringOutsideQuotes(std::string_view text, std::string_view needle)
+		{
+			if (needle.empty() || text.size() < needle.size())
+				return false;
+			bool in_quotes = false;
+			bool escaped   = false;
+			for (std::size_t i = 0; i < text.size(); ++i)
+			{
+				const char ch = text[i];
+				if (in_quotes)
+				{
+					if (escaped)
+						escaped = false;
+					else if (ch == '\\')
+						escaped = true;
+					else if (ch == '"')
+						in_quotes = false;
+					continue;
+				}
+				if (ch == '"')
+				{
+					in_quotes = true;
+					continue;
+				}
+				if (i + needle.size() <= text.size()
+				    && text.compare(i, needle.size(), needle) == 0)
+					return true;
+			}
+			return false;
+		}
+
+		std::string_view StripIRComment(std::string_view line)
+		{
+			bool in_quotes = false;
+			bool escaped   = false;
+			for (std::size_t i = 0; i < line.size(); ++i)
+			{
+				const char ch = line[i];
+				if (in_quotes)
+				{
+					if (escaped)
+						escaped = false;
+					else if (ch == '\\')
+						escaped = true;
+					else if (ch == '"')
+						in_quotes = false;
+					continue;
+				}
+				if (ch == '"')
+					in_quotes = true;
+				else if (ch == ';')
+					return line.substr(0, i);
+			}
+			return line;
+		}
+
+		int HexDigitValue(char ch)
+		{
+			if (ch >= '0' && ch <= '9')
+				return ch - '0';
+			if (ch >= 'a' && ch <= 'f')
+				return 10 + (ch - 'a');
+			if (ch >= 'A' && ch <= 'F')
+				return 10 + (ch - 'A');
+			return -1;
+		}
+
+		bool ParseLLVMSymbolAt(
+			std::string_view text,
+			std::size_t      at_pos,
+			std::string&     name_out,
+			std::size_t&     after_pos
+		)
+		{
+			if (at_pos >= text.size() || text[at_pos] != '@')
+				return false;
+			std::size_t i = at_pos + 1;
+			if (i >= text.size())
+				return false;
+			if (text[i] == '"')
+			{
+				++i;
+				std::string decoded;
+				while (i < text.size())
+				{
+					const char c = text[i];
+					if (c == '\\')
+					{
+						if (i + 2 < text.size())
+						{
+							const int hi = HexDigitValue(text[i + 1]);
+							const int lo = HexDigitValue(text[i + 2]);
+							if (hi >= 0 && lo >= 0)
+							{
+								decoded.push_back(static_cast<char>((hi << 4) | lo));
+								i += 3;
+								continue;
+							}
+						}
+						if (i + 1 < text.size())
+						{
+							decoded.push_back(text[i + 1]);
+							i += 2;
+							continue;
+						}
+						return false;
+					}
+					if (c == '"')
+						break;
+					decoded.push_back(c);
+					++i;
+				}
+				if (i >= text.size())
+					return false;
+				name_out  = std::move(decoded);
+				after_pos = i + 1;
+				return true;
+			}
+			const std::size_t start = i;
+			while (i < text.size() && IsLLVMIdentChar(text[i]))
+				++i;
+			if (i == start)
+				return false;
+			name_out.assign(text.substr(start, i - start));
+			after_pos = i;
+			return true;
+		}
+
+		// Finds an assignment separator ` = ` after a `%result` local operand without
+		// matching ` = ` inside a quoted identifier such as `%"a = b" = add nuw ...`.
+		std::size_t FindAssignmentEquals(std::string_view line, std::size_t pos)
+		{
+			if (pos >= line.size() || line[pos] != '%')
+				return std::string_view::npos;
+			std::size_t i = pos + 1;
+			if (i < line.size() && line[i] == '"')
+			{
+				++i;
+				bool esc = false;
+				while (i < line.size())
+				{
+					const char c = line[i];
+					if (esc)
+						esc = false;
+					else if (c == '\\')
+						esc = true;
+					else if (c == '"')
+					{
+						++i;
+						break;
+					}
+					++i;
+				}
+			}
+			else
+			{
+				while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '=')
+					++i;
+			}
+			while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+				++i;
+			if (i < line.size() && line[i] == '=')
+				return i + 1;
+			return std::string_view::npos;
+		}
+
+		bool ExtractFunctionHeader(
+			std::string_view  line,
+			std::string&      name_out,
+			std::string_view& params_out
+		)
+		{
+			bool in_quotes = false;
+			bool escaped   = false;
+			for (std::size_t i = 0; i < line.size(); ++i)
+			{
+				const char ch = line[i];
+				if (in_quotes)
+				{
+					if (escaped)
+						escaped = false;
+					else if (ch == '\\')
+						escaped = true;
+					else if (ch == '"')
+						in_quotes = false;
+					continue;
+				}
+				if (ch == '"')
+				{
+					in_quotes = true;
+					continue;
+				}
+				if (ch != '@')
+					continue;
+				std::string sym;
+				std::size_t after = 0;
+				if (!ParseLLVMSymbolAt(line, i, sym, after))
+					continue;
+				if (after >= line.size() || line[after] != '(')
+					continue;
+				int         depth = 0;
+				bool        q     = false;
+				bool        q_esc = false;
+				std::size_t close = std::string_view::npos;
+				for (std::size_t j = after; j < line.size(); ++j)
+				{
+					const char c = line[j];
+					if (q)
+					{
+						if (q_esc)
+							q_esc = false;
+						else if (c == '\\')
+							q_esc = true;
+						else if (c == '"')
+							q = false;
+						continue;
+					}
+					if (c == '"')
+						q = true;
+					else if (c == '(')
+						++depth;
+					else if (c == ')')
+					{
+						--depth;
+						if (depth == 0)
+						{
+							close = j;
+							break;
+						}
+					}
+				}
+				if (close == std::string_view::npos)
+					return false;
+				name_out   = std::move(sym);
+				params_out = line.substr(after + 1, close - (after + 1));
+				return true;
+			}
+			return false;
+		}
+
+		std::size_t CountNoaliasParams(std::string_view params)
+		{
+			if (params.empty())
+				return 0;
+			std::size_t count = 0;
+			std::size_t start = 0;
+			int         paren = 0;
+			int         brace = 0;
+			int         angle = 0;
+			int         brack = 0;
+			bool        q     = false;
+			bool        q_esc = false;
+			auto        check = [&](std::string_view seg)
+			{
+				if (ContainsWholeWordOutsideQuotes(seg, "noalias"))
+					++count;
+			};
+			for (std::size_t i = 0; i < params.size(); ++i)
+			{
+				const char c = params[i];
+				if (q)
+				{
+					if (q_esc)
+						q_esc = false;
+					else if (c == '\\')
+						q_esc = true;
+					else if (c == '"')
+						q = false;
+					continue;
+				}
+				if (c == '"')
+					q = true;
+				else if (c == '(') ++paren;
+				else if (c == ')') --paren;
+				else if (c == '{') ++brace;
+				else if (c == '}') --brace;
+				else if (c == '<') ++angle;
+				else if (c == '>') --angle;
+				else if (c == '[') ++brack;
+				else if (c == ']') --brack;
+				else if (c == ',' && paren == 0 && brace == 0 && angle == 0 && brack == 0)
+				{
+					check(params.substr(start, i - start));
+					start = i + 1;
+				}
+			}
+			check(params.substr(start));
+			return count;
+		}
+
+		std::string_view NextToken(std::string_view text, std::size_t& pos)
+		{
+			while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t'))
+				++pos;
+			const std::size_t begin = pos;
+			while (pos < text.size() && text[pos] != ' ' && text[pos] != '\t' && text[pos] != ',')
+				++pos;
+			return text.substr(begin, pos - begin);
+		}
+
+		// Structurally parses a top-level global declaration `@name = <linkage> ...`
+		// without substring-matching inside string/byte initializers.
+		bool ParseExternalGlobalDecl(std::string_view line, std::string& sym_out)
+		{
+			if (line.empty() || line.front() != '@')
+				return false;
+			std::string sym;
+			std::size_t pos = 0;
+			if (!ParseLLVMSymbolAt(line, 0, sym, pos))
+				return false;
+			while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
+				++pos;
+			if (pos >= line.size() || line[pos] != '=')
+				return false;
+			++pos;
+			const std::string_view linkage = NextToken(line, pos);
+			if (linkage != "external" && linkage != "extern_weak")
+				return false;
+			if (sym.rfind("llvm.", 0) == 0)
+				return false;
+			sym_out = std::move(sym);
+			return true;
+		}
+
+		bool IsMemoryIntrinsicName(std::string_view sym)
+		{
+			return sym.rfind("llvm.memcpy.", 0) == 0 || sym.rfind("llvm.memset.", 0) == 0
+			    || sym.rfind("llvm.memmove.", 0) == 0;
+		}
+	}  // namespace
+
+	std::optional<std::vector<std::string>> ReadElf64UndefinedSymbols(
+		const std::string& object_path
+	)
+	{
+#if !defined(_WIN32)
+		struct stat st
+		{};
+		if (::stat(object_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+			return std::nullopt;
+#endif
+		std::ifstream in(object_path, std::ios::binary);
+		if (!in)
+			return std::nullopt;
+		const std::vector<std::uint8_t> bytes(
+			(std::istreambuf_iterator<char>(in)),
+			std::istreambuf_iterator<char>()
+		);
+		return ReadElf64UndefinedSymbolsFromBytes(bytes.data(), bytes.size());
+	}
+
+	CodegenExplainReport AnalyzeLLVMIRForExplain(
+		std::string_view llvm_ir,
+		std::string      module_name,
+		OptLevel         opt_level,
+		std::string      target_triple,
+		std::string      cpu,
+		std::string      features,
+		std::string      target_abi
+	)
+	{
+		CodegenExplainReport report;
+		report.module_name   = std::move(module_name);
+		report.opt_level     = opt_level;
+		report.target_triple = std::move(target_triple);
+		report.cpu           = std::move(cpu);
+		report.features      = std::move(features);
+		report.target_abi    = target_abi;
+		if (report.target_abi.empty() && !report.target_triple.empty())
+		{
+			const TargetProbeResult probe =
+				ProbeTargetConfig(report.target_triple, report.cpu, report.features);
+			if (!probe.target_abi.empty())
+				report.target_abi = probe.target_abi;
+		}
+
+		std::vector<std::string_view> lines;
+		{
+			std::size_t pos = 0;
+			while (pos <= llvm_ir.size())
+			{
+				const std::size_t nl = llvm_ir.find('\n', pos);
+				std::string_view  ln =
+					nl == std::string_view::npos ? llvm_ir.substr(pos) : llvm_ir.substr(pos, nl - pos);
+				if (!ln.empty() && ln.back() == '\r')
+					ln.remove_suffix(1);
+				lines.push_back(ln);
+				if (nl == std::string_view::npos)
+					break;
+				pos = nl + 1;
+			}
+		}
+
+		// Pass 1: collect IR-level external declarations and LLVM memory intrinsics.
+		std::unordered_set<std::string> declared_extern_fns;
+		std::unordered_set<std::string> external_sym_set;
+		std::unordered_set<std::string> mem_intrinsic_set;
+		for (std::string_view raw_line: lines)
+		{
+			const std::string_view line = StripIRComment(raw_line);
+			if (line.rfind("declare ", 0) == 0)
+			{
+				std::string      sym;
+				std::string_view params;
+				if (ExtractFunctionHeader(line, sym, params))
+				{
+					if (sym.rfind("llvm.", 0) != 0)
+					{
+						declared_extern_fns.insert(sym);
+						external_sym_set.insert(sym);
+					}
+					else if (IsMemoryIntrinsicName(sym))
+					{
+						mem_intrinsic_set.insert(sym);
+					}
+				}
+			}
+			else
+			{
+				std::string gsym;
+				if (ParseExternalGlobalDecl(line, gsym))
+					external_sym_set.insert(std::move(gsym));
+			}
+		}
+		report.ir_external_declarations.assign(external_sym_set.begin(), external_sym_set.end());
+		std::sort(report.ir_external_declarations.begin(), report.ir_external_declarations.end());
+		report.memory_intrinsics.assign(mem_intrinsic_set.begin(), mem_intrinsic_set.end());
+		std::sort(report.memory_intrinsics.begin(), report.memory_intrinsics.end());
+
+		// Pass 2: inspect each defined function body in deterministic IR order.
+		bool                            in_function = false;
+		FunctionCodegenExplain          cur_fn;
+		std::unordered_set<std::string> cur_ext_calls;
+		for (std::string_view raw_line: lines)
+		{
+			const std::string_view line = StripIRComment(raw_line);
+			if (!in_function)
+			{
+				if (line.rfind("define ", 0) == 0)
+				{
+					std::string      fn_name;
+					std::string_view params;
+					if (ExtractFunctionHeader(line, fn_name, params))
+					{
+						in_function = true;
+						cur_fn      = FunctionCodegenExplain{};
+						cur_ext_calls.clear();
+						cur_fn.name = std::move(fn_name);
+						cur_fn.is_internal =
+							line.rfind("define internal ", 0) == 0
+							|| line.rfind("define private ", 0) == 0;
+						cur_fn.noalias_params = CountNoaliasParams(params);
+					}
+				}
+				continue;
+			}
+			if (!raw_line.empty() && raw_line.front() == '}')
+			{
+				cur_fn.external_calls.assign(cur_ext_calls.begin(), cur_ext_calls.end());
+				std::sort(cur_fn.external_calls.begin(), cur_fn.external_calls.end());
+				report.total_nuw_ops += cur_fn.nuw_ops;
+				report.total_nsw_ops += cur_fn.nsw_ops;
+				report.total_noalias_params += cur_fn.noalias_params;
+				report.total_range_metadata += cur_fn.range_metadata;
+				report.total_udiv_exact_ops += cur_fn.udiv_exact_ops;
+				report.total_sdiv_exact_ops += cur_fn.sdiv_exact_ops;
+				report.total_ct_select_barriers += cur_fn.ct_select_barriers;
+				report.total_trap_calls += cur_fn.trap_calls;
+				report.functions.push_back(std::move(cur_fn));
+				in_function = false;
+				continue;
+			}
+			// Skip blank lines and basic block labels (column 0).
+			if (line.empty() || (line.front() != ' ' && line.front() != '\t'))
+				continue;
+
+			if (ContainsSubstringOutsideQuotes(line, ", !range !"))
+				++cur_fn.range_metadata;
+			if (ContainsSubstringOutsideQuotes(line, "@llvm.trap(")
+			    || ContainsSubstringOutsideQuotes(line, "@llvm.ubsantrap("))
+				++cur_fn.trap_calls;
+
+			// Parse instruction opcode (skipping optional `%result = ` prefix, quote-aware).
+			std::size_t pos = 0;
+			while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
+				++pos;
+			if (pos < line.size() && line[pos] == '%')
+			{
+				const std::size_t after_eq = FindAssignmentEquals(line, pos);
+				if (after_eq != std::string_view::npos)
+					pos = after_eq;
+			}
+			const std::string_view op = NextToken(line, pos);
+			if (op == "add" || op == "sub" || op == "mul" || op == "shl" || op == "trunc")
+			{
+				for (unsigned k = 0; k < 2; ++k)
+				{
+					const std::string_view flag = NextToken(line, pos);
+					if (flag == "nuw")
+						++cur_fn.nuw_ops;
+					else if (flag == "nsw")
+						++cur_fn.nsw_ops;
+					else
+						break;
+				}
+			}
+			else if (op == "getelementptr")
+			{
+				for (unsigned k = 0; k < 3; ++k)
+				{
+					const std::string_view flag = NextToken(line, pos);
+					if (flag == "nuw")
+						++cur_fn.nuw_ops;
+					else if (flag == "inbounds" || flag == "nusw")
+						continue;
+					else
+						break;
+				}
+			}
+			else if (op == "udiv")
+			{
+				if (NextToken(line, pos) == "exact")
+					++cur_fn.udiv_exact_ops;
+			}
+			else if (op == "sdiv")
+			{
+				if (NextToken(line, pos) == "exact")
+					++cur_fn.sdiv_exact_ops;
+			}
+			else if (op == "call" || op == "tail" || op == "musttail" || op == "notail"
+			         || op == "invoke")
+			{
+				const std::string_view rest = line.substr(pos);
+				if (ContainsWholeWordOutsideQuotes(rest, "asm")
+				    && rest.find("asm sideeffect \"\", \"=r,0\"") != std::string_view::npos)
+					++cur_fn.ct_select_barriers;
+				bool in_q = false;
+				bool esc  = false;
+				for (std::size_t i = pos; i < line.size(); ++i)
+				{
+					const char ch = line[i];
+					if (in_q)
+					{
+						if (esc)
+							esc = false;
+						else if (ch == '\\')
+							esc = true;
+						else if (ch == '"')
+							in_q = false;
+						continue;
+					}
+					if (ch == '"')
+					{
+						in_q = true;
+						continue;
+					}
+					if (ch != '@')
+						continue;
+					std::string sym;
+					std::size_t after = 0;
+					if (ParseLLVMSymbolAt(line, i, sym, after) && after < line.size()
+					    && line[after] == '(' && declared_extern_fns.count(sym) != 0)
+						cur_ext_calls.insert(sym);
+				}
+			}
+		}
+		return report;
+	}
+
+	std::string FormatCodegenExplainText(const CodegenExplainReport& report)
+	{
+		std::ostringstream out;
+		out.imbue(std::locale::classic());
+		out << "[rhenium:explain-codegen] module="
+		    << (report.module_name.empty() ? "<unnamed>" : report.module_name)
+		    << " opt=" << OptLevelFlagName(report.opt_level)
+		    << " target=" << (report.target_triple.empty() ? "<default>" : report.target_triple)
+		    << " abi=" << (report.target_abi.empty() ? "default" : report.target_abi)
+		    << " cpu=" << (report.cpu.empty() ? "generic" : report.cpu)
+		    << " target_features=" << (report.features.empty() ? "default" : report.features)
+		    << " traps=" << report.total_trap_calls
+		    << " ir_externs=" << report.ir_external_declarations.size();
+		if (report.object_undefined_symbols.has_value())
+			out << " obj_undef=" << report.object_undefined_symbols->size();
+		out << '\n';
+		for (const FunctionCodegenExplain& fn: report.functions)
+		{
+			out << "  fn " << fn.name << (fn.is_internal ? " [internal]" : " [external]")
+			    << "  nuw=" << fn.nuw_ops
+			    << " nsw=" << fn.nsw_ops
+			    << " noalias=" << fn.noalias_params
+			    << " range=" << fn.range_metadata
+			    << " udiv_exact=" << fn.udiv_exact_ops
+			    << " sdiv_exact=" << fn.sdiv_exact_ops
+			    << " ct_select=" << fn.ct_select_barriers
+			    << " traps=" << fn.trap_calls
+			    << " extern_calls=";
+			if (fn.external_calls.empty())
+				out << "none";
+			else
+			{
+				for (std::size_t i = 0; i < fn.external_calls.size(); ++i)
+				{
+					if (i != 0)
+						out << ',';
+					out << fn.external_calls[i];
+				}
+			}
+			out << '\n';
+		}
+		out << "[rhenium:explain-codegen] total: " << report.functions.size() << " functions, "
+		    << "nuw=" << report.total_nuw_ops
+		    << ", nsw=" << report.total_nsw_ops
+		    << ", noalias_params=" << report.total_noalias_params
+		    << ", range_md=" << report.total_range_metadata
+		    << ", udiv_exact=" << report.total_udiv_exact_ops
+		    << ", sdiv_exact=" << report.total_sdiv_exact_ops
+		    << ", ct_select=" << report.total_ct_select_barriers
+		    << ", traps=" << report.total_trap_calls << ", ";
+		if (report.ir_external_declarations.empty())
+		{
+			out << "0 external IR declarations";
+		}
+		else
+		{
+			out << report.ir_external_declarations.size() << " external IR declarations [";
+			for (std::size_t i = 0; i < report.ir_external_declarations.size(); ++i)
+			{
+				if (i != 0)
+					out << ", ";
+				out << report.ir_external_declarations[i];
+			}
+			out << ']';
+		}
+		if (!report.memory_intrinsics.empty())
+			out << ", mem_intrinsics=" << report.memory_intrinsics.size();
+		if (report.object_undefined_symbols.has_value())
+		{
+			if (report.object_undefined_symbols->empty())
+			{
+				out << "; object_undef=0 (0 external runtime symbols)";
+			}
+			else
+			{
+				out << "; object_undef=" << report.object_undefined_symbols->size() << " [";
+				for (std::size_t i = 0; i < report.object_undefined_symbols->size(); ++i)
+				{
+					if (i != 0)
+						out << ", ";
+					out << (*report.object_undefined_symbols)[i];
+				}
+				out << ']';
+			}
+		}
+		out << '\n';
+		return out.str();
+	}
+
+	std::string FormatCodegenExplainJson(const CodegenExplainReport& report)
+	{
+		std::ostringstream out;
+		out.imbue(std::locale::classic());
+		out << "{\"kind\":\"explain-codegen\",\"module\":";
+		AppendJsonString(out, report.module_name.empty() ? "<unnamed>" : report.module_name);
+		out << ",\"opt\":\"" << OptLevelFlagName(report.opt_level) << "\",\"target\":";
+		AppendJsonString(out, report.target_triple);
+		out << ",\"abi\":";
+		AppendJsonString(out, report.target_abi.empty() ? "default" : report.target_abi);
+		out << ",\"cpu\":";
+		AppendJsonString(out, report.cpu.empty() ? "generic" : report.cpu);
+		out << ",\"target_features\":";
+		AppendJsonString(out, report.features);
+		out << ",\"totals\":{\"functions\":" << report.functions.size()
+		    << ",\"nuw_ops\":" << report.total_nuw_ops
+		    << ",\"nsw_ops\":" << report.total_nsw_ops
+		    << ",\"noalias_params\":" << report.total_noalias_params
+		    << ",\"range_metadata\":" << report.total_range_metadata
+		    << ",\"udiv_exact_ops\":" << report.total_udiv_exact_ops
+		    << ",\"sdiv_exact_ops\":" << report.total_sdiv_exact_ops
+		    << ",\"ct_select_barriers\":" << report.total_ct_select_barriers
+		    << ",\"trap_calls\":" << report.total_trap_calls
+		    << ",\"ir_external_declaration_count\":" << report.ir_external_declarations.size()
+		    << ",\"memory_intrinsic_count\":" << report.memory_intrinsics.size()
+		    << ",\"object_undefined_symbol_count\":";
+		if (report.object_undefined_symbols.has_value())
+			out << report.object_undefined_symbols->size();
+		else
+			out << "null";
+		out << "},\"ir_external_declarations\":[";
+		for (std::size_t i = 0; i < report.ir_external_declarations.size(); ++i)
+		{
+			if (i != 0)
+				out << ',';
+			AppendJsonString(out, report.ir_external_declarations[i]);
+		}
+		out << "],\"memory_intrinsics\":[";
+		for (std::size_t i = 0; i < report.memory_intrinsics.size(); ++i)
+		{
+			if (i != 0)
+				out << ',';
+			AppendJsonString(out, report.memory_intrinsics[i]);
+		}
+		out << "],\"object_undefined_symbols\":";
+		if (report.object_undefined_symbols.has_value())
+		{
+			out << '[';
+			for (std::size_t i = 0; i < report.object_undefined_symbols->size(); ++i)
+			{
+				if (i != 0)
+					out << ',';
+				AppendJsonString(out, (*report.object_undefined_symbols)[i]);
+			}
+			out << ']';
+		}
+		else
+		{
+			out << "null";
+		}
+		out << ",\"functions\":[";
+		for (std::size_t i = 0; i < report.functions.size(); ++i)
+		{
+			const FunctionCodegenExplain& fn = report.functions[i];
+			if (i != 0)
+				out << ',';
+			out << "{\"name\":";
+			AppendJsonString(out, fn.name);
+			out << ",\"linkage\":\"" << (fn.is_internal ? "internal" : "external")
+			    << "\",\"nuw_ops\":" << fn.nuw_ops
+			    << ",\"nsw_ops\":" << fn.nsw_ops
+			    << ",\"noalias_params\":" << fn.noalias_params
+			    << ",\"range_metadata\":" << fn.range_metadata
+			    << ",\"udiv_exact_ops\":" << fn.udiv_exact_ops
+			    << ",\"sdiv_exact_ops\":" << fn.sdiv_exact_ops
+			    << ",\"ct_select_barriers\":" << fn.ct_select_barriers
+			    << ",\"trap_calls\":" << fn.trap_calls
+			    << ",\"external_calls\":[";
+			for (std::size_t j = 0; j < fn.external_calls.size(); ++j)
+			{
+				if (j != 0)
+					out << ',';
+				AppendJsonString(out, fn.external_calls[j]);
+			}
+			out << "]}";
+		}
+		out << "]}";
+		return out.str();
 	}
 }  // namespace Rhenium

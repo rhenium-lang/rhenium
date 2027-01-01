@@ -88,3 +88,14 @@ Only obligations that Tier 1 cannot discharge are lowered to Verification Condit
 | Narrowing casts | Source value fits in destination exact width | Explicit bitmask or `wrapping` |
 | Loop termination (`decreases`) | When supplied, checks measure $m \ge 0$ and $m' < m$ on every back-edge | Optional on ordinary loops (required on `lemma` loops and recursive `spec` functions) |
 | Contracts & invariants | Callee `requires`, function `ensures`, struct `invariant`, `assert` | None |
+
+## Inspecting Proofs and Codegen (`--explain-proof` / `--explain-codegen`)
+
+Pass `--explain-proof` (or `--explain-proof=json`) to print a read-only per-function verification summary to `stderr` showing kernel-accepted vs. rejected/unresolved obligations, obligation kind breakdown (`bounds`, `overflow`, `shift`, `div_zero`, `float_to_int`, `enum`, `requires`, `ensures`, `assert`, `invariant`, `decreases`), frontend `secret`-type status, witness tier (`interval`, `farkas`, `rup`, `float`, `enum`, `const`, `domain_step`), Tier-2 SMT activity, function cache hit/miss status, `--minimal-tcb` verdict, and confirmation of zero compiler-inserted runtime bounds checks in proved kernel bodies.
+
+Pass `--explain-codegen` (or `--explain-codegen=json`) during object or IR emission to print a read-only per-function summary of the post-optimization LLVM IR: optimization level, target triple, resolved CPU and feature overrides, observed annotations (`nuw`, `nsw`, `noalias` parameters, `!range` metadata, `udiv exact`/`sdiv exact`, branchless `secret` `ct_select` barriers), trap intrinsic count (`llvm.trap`/`llvm.ubsantrap`), IR external declarations, memory intrinsics, and—for emitted ELF64 objects—actual object-level `SHT_SYMTAB` undefined symbols. Combine `--diagnostics=json` with `--explain-*=json` for a single combined JSON document on `stderr`. Both flags are strictly read-only and emit byte-identical object files.
+
+```bash
+rheniumc --check --minimal-tcb --explain-proof examples/binary_search.rhn
+rheniumc -O2 --minimal-tcb --explain-proof --explain-codegen --emit-obj=bs.o examples/binary_search.rhn
+```

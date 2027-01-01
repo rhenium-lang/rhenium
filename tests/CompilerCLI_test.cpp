@@ -1,15 +1,19 @@
 #include "CompilerCLI.h"
 
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -1742,5 +1746,990 @@ ensures result >= n + 64
 			setenv("RHENIUM_PROOF_CACHE", saved_env.c_str(), 1);
 		else
 			unsetenv("RHENIUM_PROOF_CACHE");
+	}
+
+	TEST(CompilerCLI, ExplainProofAndExplainCodegenDeterminismCacheAndBitIdenticalObj)
+	{
+		TempDirectory  temp;
+		const fs::path src = temp.Path() / "explain_sample.rhn";
+		WriteFile(src, R"rhn(
+module cli.explain_sample;
+
+type EvenU32 = u32 where self % 2 == 0;
+const u8[4] small_lut = { 1, 2, 3, 4 };
+
+export c u32 div_even(EvenU32 x) {
+    return x / 2;
+}
+
+export c u32 sum_lut(noalias const u8[] xs, usize n)
+requires n <= xs.len && n <= 16
+{
+    u32 acc = 0;
+    for (usize i = 0; i < n; i += 1)
+    invariant i <= n
+    invariant acc <= u32(i) * 4
+    decreases n - i
+    {
+        const u8 idx = xs[i] & 3;
+        acc += u32(small_lut[idx]);
+    }
+    return acc;
+}
+
+export c u64 choose_secret(secret bool cond, secret u64 a, secret u64 b) {
+    return declassify(ct_select(cond, a, b));
+}
+)rhn");
+
+		// 1. `--help` lists both `--explain-proof` and `--explain-codegen`.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunCompilerCLI({"--help"}, in, out, err), 0);
+			EXPECT_NE(out.str().find("--explain-proof"), std::string::npos);
+			EXPECT_NE(out.str().find("--explain-codegen"), std::string::npos);
+		}
+
+		// 2. Invalid explain formats and `--check --explain-codegen` are rejected with exit 2.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(RunCompilerCLI({"--explain-proof=xml", "--check", src.string()}, in, out, err), 2);
+			EXPECT_NE(err.str().find("--explain-proof must be"), std::string::npos);
+
+			err.str("");
+			EXPECT_EQ(RunCompilerCLI({"--explain-codegen=yaml", "--emit-obj", src.string()}, in, out, err), 2);
+			EXPECT_NE(err.str().find("--explain-codegen must be"), std::string::npos);
+
+			err.str("");
+			EXPECT_EQ(RunCompilerCLI({"--check", "--explain-codegen", src.string()}, in, out, err), 2);
+			EXPECT_NE(err.str().find("--check cannot be combined with --explain-codegen"), std::string::npos);
+		}
+
+		// 3. `--explain-proof` text & JSON determinism, `--minimal-tcb`, and warm `--proof-cache-dir`.
+		const fs::path cache_dir = temp.Path() / "explain_cache";
+		std::string    cold_text;
+		std::string    warm_text_1;
+		std::string    warm_text_2;
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--explain-proof",
+					 "--proof-cache-dir=" + cache_dir.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			EXPECT_TRUE(out.str().empty());
+			cold_text = err.str();
+			EXPECT_NE(cold_text.find("[rhenium:explain-proof]"), std::string::npos) << cold_text;
+			EXPECT_NE(cold_text.find("minimal_tcb=PASS (0 prover-trusted steps)"), std::string::npos)
+				<< cold_text;
+			EXPECT_NE(cold_text.find("0 compiler-inserted runtime bounds checks"), std::string::npos)
+				<< cold_text;
+			EXPECT_NE(cold_text.find("fn sum_lut"), std::string::npos) << cold_text;
+			EXPECT_NE(cold_text.find("fn choose_secret"), std::string::npos) << cold_text;
+			EXPECT_NE(cold_text.find("secret_flow=typechecked"), std::string::npos) << cold_text;
+			EXPECT_NE(cold_text.find("cache=miss"), std::string::npos) << cold_text;
+			EXPECT_NE(cold_text.find("decreases="), std::string::npos) << cold_text;
+		}
+		for (std::string* dst: {&warm_text_1, &warm_text_2})
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--explain-proof",
+					 "--proof-cache-dir=" + cache_dir.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			EXPECT_TRUE(out.str().empty());
+			*dst = err.str();
+		}
+		EXPECT_EQ(warm_text_1, warm_text_2);
+		EXPECT_NE(warm_text_1.find("cache=hit(disk)"), std::string::npos) << warm_text_1;
+		EXPECT_NE(warm_text_1.find("minimal_tcb=PASS (0 prover-trusted steps)"), std::string::npos)
+			<< warm_text_1;
+		EXPECT_NE(warm_text_1.find("domain_step=0"), std::string::npos) << warm_text_1;
+
+		// Strict RFC 8259 single-document JSON + UTF-8 validator helper.
+		auto is_valid_single_json_doc = [](std::string_view s) -> bool
+		{
+			// 1. Validate UTF-8 across the entire output.
+			for (std::size_t i = 0; i < s.size();)
+			{
+				const unsigned char c = static_cast<unsigned char>(s[i]);
+				if (c < 0x80u)
+				{
+					++i;
+					continue;
+				}
+				std::size_t len = 0;
+				if ((c & 0xE0u) == 0xC0u && c >= 0xC2u) len = 2;
+				else if ((c & 0xF0u) == 0xE0u) len = 3;
+				else if ((c & 0xF8u) == 0xF0u && c <= 0xF4u) len = 4;
+				else return false;
+				if (i + len > s.size()) return false;
+				for (std::size_t k = 1; k < len; ++k)
+					if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return false;
+				i += len;
+			}
+			std::size_t p = 0;
+			auto skip_ws = [&]()
+			{
+				while (p < s.size()
+				       && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n'))
+					++p;
+			};
+			auto parse_str = [&]() -> bool
+			{
+				if (p >= s.size() || s[p] != '"') return false;
+				++p;
+				while (p < s.size())
+				{
+					const unsigned char c = static_cast<unsigned char>(s[p++]);
+					if (c == '"') return true;
+					if (c < 0x20u) return false;
+					if (c == '\\')
+					{
+						if (p >= s.size()) return false;
+						const char e = s[p++];
+						if (e == 'u')
+						{
+							if (p + 4 > s.size()) return false;
+							for (int k = 0; k < 4; ++k)
+							{
+								const char h = s[p++];
+								if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f')
+								      || (h >= 'A' && h <= 'F')))
+									return false;
+							}
+						}
+						else if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f'
+						         && e != 'n' && e != 'r' && e != 't')
+							return false;
+					}
+				}
+				return false;
+			};
+			auto parse_val = [&](auto&& self) -> bool
+			{
+				skip_ws();
+				if (p >= s.size()) return false;
+				const char c = s[p];
+				if (c == '"') return parse_str();
+				if (c == '{')
+				{
+					++p;
+					skip_ws();
+					if (p < s.size() && s[p] == '}') { ++p; return true; }
+					for (;;)
+					{
+						skip_ws();
+						if (!parse_str()) return false;
+						skip_ws();
+						if (p >= s.size() || s[p] != ':') return false;
+						++p;
+						if (!self(self)) return false;
+						skip_ws();
+						if (p >= s.size()) return false;
+						if (s[p] == '}') { ++p; return true; }
+						if (s[p] != ',') return false;
+						++p;
+					}
+				}
+				if (c == '[')
+				{
+					++p;
+					skip_ws();
+					if (p < s.size() && s[p] == ']') { ++p; return true; }
+					for (;;)
+					{
+						if (!self(self)) return false;
+						skip_ws();
+						if (p >= s.size()) return false;
+						if (s[p] == ']') { ++p; return true; }
+						if (s[p] != ',') return false;
+						++p;
+					}
+				}
+				if (s.compare(p, 4, "true") == 0) { p += 4; return true; }
+				if (s.compare(p, 5, "false") == 0) { p += 5; return true; }
+				if (s.compare(p, 4, "null") == 0) { p += 4; return true; }
+				if (c == '-' || (c >= '0' && c <= '9'))
+				{
+					if (s[p] == '-') ++p;
+					if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+					while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+					return true;
+				}
+				return false;
+			};
+			if (!parse_val(parse_val)) return false;
+			skip_ws();
+			return p == s.size();
+		};
+
+		// JSON mode determinism (warm cache).
+		{
+			std::istringstream in1, in2;
+			std::ostringstream out1, out2;
+			std::ostringstream err1, err2;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--explain-proof=json",
+					 "--proof-cache-dir=" + cache_dir.string(), src.string()},
+					in1,
+					out1,
+					err1
+				),
+				0
+			);
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--explain-proof=json",
+					 "--proof-cache-dir=" + cache_dir.string(), src.string()},
+					in2,
+					out2,
+					err2
+				),
+				0
+			);
+			EXPECT_EQ(err1.str(), err2.str());
+			EXPECT_TRUE(is_valid_single_json_doc(err1.str())) << err1.str();
+			EXPECT_NE(err1.str().find("\"kind\":\"explain-proof\""), std::string::npos);
+			EXPECT_NE(err1.str().find("\"minimal_tcb_passed\":true"), std::string::npos);
+			EXPECT_NE(err1.str().find("\"codegen_eligible\":true"), std::string::npos);
+			EXPECT_NE(err1.str().find("\"codegen_succeeded\":null"), std::string::npos);
+			EXPECT_NE(err1.str().find("\"proof_requires_runtime_bounds_checks\":false"), std::string::npos);
+			EXPECT_NE(err1.str().find("\"kernel_runtime_bounds_checks\":null"), std::string::npos);
+			EXPECT_NE(err1.str().find("\"cache\":\"hit(disk)\""), std::string::npos);
+		}
+
+		// 3b. Rejected `--minimal-tcb` obligation must NOT be reported as proved or elementary_verified.
+		{
+			const fs::path dom_src = temp.Path() / "dom_step_reject.rhn";
+			WriteFile(dom_src, R"rhn(
+module cli.dom_reject;
+
+void quantifier_proof() {
+    assert forall (u32 k in 0..4) k < 4;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--smt-solver=none",
+					 "--diagnostics=json", "--explain-proof=json", dom_src.string()},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"minimal_tcb_passed\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"codegen_eligible\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"kernel_runtime_bounds_checks\":null"), std::string::npos)
+				<< err.str();
+			EXPECT_NE(err.str().find("\"obligations_proved\":0"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"elementary_verified\":0"), std::string::npos) << err.str();
+		}
+
+		// 3c. Mixed kernel outcome: one elementary-verified function + one strict-rejected
+		//     DomainStep must preserve authoritative individual elementary verification counts
+		//     while keeping module status failed and codegen refused.
+		{
+			const fs::path mixed_src = temp.Path() / "mixed_reject.rhn";
+			WriteFile(mixed_src, R"rhn(
+module cli.mixed_reject;
+
+export c u32 inc(u32 x) requires x < 100 {
+    return x + 1;
+}
+
+void quantifier_proof() {
+    assert forall (u32 k in 0..4) k < 4;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--smt-solver=none",
+					 "--diagnostics=json", "--explain-proof=json", mixed_src.string()},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"status\":\"failed\""), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"codegen_eligible\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"obligations_proved\":1"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"obligations_candidate\":2"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"obligations_rejected\":1"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"elementary_verified\":1"), std::string::npos) << err.str();
+
+			// Same strict rejection with BOTH explain JSON flags (without `--diagnostics=json`)
+			// MUST still emit ONE valid RFC 8259 JSON document on stderr.
+			std::istringstream in2;
+			std::ostringstream out2;
+			std::ostringstream err2;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--minimal-tcb", "--smt-solver=none",
+					 "--emit-obj=" + (temp.Path() / "mixed_fail.o").string(),
+					 "--explain-proof=json", "--explain-codegen=json", mixed_src.string()},
+					in2,
+					out2,
+					err2
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err2.str())) << err2.str();
+			EXPECT_NE(err2.str().find("\"ok\":false"), std::string::npos) << err2.str();
+			EXPECT_NE(err2.str().find("\"explain_proof\":"), std::string::npos) << err2.str();
+		}
+
+		// 3d. Proof-eligible module whose `--checked-exports` codegen fails MUST report
+		//     `codegen_eligible: true`, `codegen_succeeded: false`, and
+		//     `kernel_runtime_bounds_checks: null`.
+		{
+			const fs::path ce_src = temp.Path() / "ce_fail.rhn";
+			WriteFile(ce_src, R"rhn(
+module cli.ce_fail;
+
+target_feature("avx512f")
+export c u32 need_avx512(u32 x) requires x < 100 {
+    return x + 1;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--target=x86_64-unknown-linux-gnu", "--mcpu=generic",
+					 "--checked-exports", "--diagnostics=json", "--explain-proof=json",
+					 "--emit-obj=" + (temp.Path() / "ce_fail.o").string(), ce_src.string()},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"codegen_eligible\":true"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"codegen_succeeded\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"kernel_runtime_bounds_checks\":null"), std::string::npos)
+				<< err.str();
+		}
+
+		// 4. Bit-identical `.o` invariance with and without `--explain-proof` / `--explain-codegen`.
+		const fs::path obj_plain   = temp.Path() / "plain.o";
+		const fs::path obj_proof   = temp.Path() / "with_proof.o";
+		const fs::path obj_both    = temp.Path() / "with_both.o";
+		std::string    codegen_txt;
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--minimal-tcb", "--emit-obj=" + obj_plain.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--minimal-tcb", "--explain-proof",
+					 "--emit-obj=" + obj_proof.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--minimal-tcb", "--explain-proof", "--explain-codegen",
+					 "--emit-obj=" + obj_both.string(), src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			codegen_txt = err.str();
+		}
+		auto read_bytes = [](const fs::path& p)
+		{
+			std::ifstream f(p, std::ios::binary);
+			return std::string((std::istreambuf_iterator<char>(f)), {});
+		};
+		const std::string plain_bytes = read_bytes(obj_plain);
+		ASSERT_FALSE(plain_bytes.empty());
+		EXPECT_EQ(plain_bytes, read_bytes(obj_proof));
+		EXPECT_EQ(plain_bytes, read_bytes(obj_both));
+
+		EXPECT_NE(codegen_txt.find("[rhenium:explain-codegen]"), std::string::npos) << codegen_txt;
+		EXPECT_NE(codegen_txt.find("opt=-O2"), std::string::npos) << codegen_txt;
+		EXPECT_NE(codegen_txt.find("traps=0, 0 external IR declarations"), std::string::npos)
+			<< codegen_txt;
+		EXPECT_NE(codegen_txt.find("ct_select=1"), std::string::npos) << codegen_txt;
+
+		// 5. Combined `--diagnostics=json --explain-proof=json --explain-codegen=json`
+		//    and `--explain-proof=json --explain-codegen=json` emit ONE valid JSON doc on stderr,
+		//    while `--emit-ir` keeps stdout clean.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--emit-ir", "--emit-obj=" + (temp.Path() / "ir.o").string(),
+					 "--diagnostics=json", "--explain-proof=json", "--explain-codegen=json",
+					 src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			);
+			EXPECT_EQ(out.str().find("[rhenium:explain"), std::string::npos);
+			EXPECT_EQ(out.str().find("\"kind\":\"explain-codegen\""), std::string::npos);
+			EXPECT_NE(out.str().find("define "), std::string::npos);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"explain_proof\":"), std::string::npos);
+			EXPECT_NE(err.str().find("\"explain_codegen\":"), std::string::npos);
+			EXPECT_NE(err.str().find("\"codegen_succeeded\":true"), std::string::npos);
+			EXPECT_NE(err.str().find("\"kernel_runtime_bounds_checks\":0"), std::string::npos);
+			EXPECT_NE(err.str().find("\"trap_calls\":0"), std::string::npos);
+			EXPECT_NE(err.str().find("\"ir_external_declaration_count\":0"), std::string::npos);
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--emit-obj=" + (temp.Path() / "both.o").string(),
+					 "--explain-proof=json", "--explain-codegen=json", src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"ok\":true"), std::string::npos);
+			EXPECT_NE(err.str().find("\"explain_proof\":"), std::string::npos);
+			EXPECT_NE(err.str().find("\"explain_codegen\":"), std::string::npos);
+		}
+
+		// 5b. Mixed implicit flags, explicit conflicting text+JSON, CLI argument errors,
+		//     post-codegen failure, missing input file, and native linker failure MUST all
+		//     emit ONE valid RFC 8259 JSON document on stderr.
+		{
+			for (const std::vector<std::string>& implicit_json_case:
+			     {std::vector<std::string>{
+					  "--check", "--diagnostics=json", "--explain-proof", src.string()},
+			      std::vector<std::string>{
+					  "-O2", "--emit-obj=" + (temp.Path() / "mix1.o").string(),
+					  "--explain-proof=json", "--explain-codegen", src.string()},
+			      std::vector<std::string>{
+					  "-O2", "--emit-obj=" + (temp.Path() / "mix2.o").string(),
+					  "--explain-proof", "--explain-codegen=json", src.string()}})
+			{
+				std::istringstream in;
+				std::ostringstream out, err;
+				EXPECT_EQ(RunCompilerCLI(implicit_json_case, in, out, err), 0) << err.str();
+				EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+				EXPECT_NE(err.str().find("\"ok\":true"), std::string::npos) << err.str();
+				EXPECT_NE(err.str().find("\"explain_proof\":"), std::string::npos) << err.str();
+			}
+			for (const std::vector<std::string>& cli_err_case:
+			     {std::vector<std::string>{"--diagnostics=json"},
+			      std::vector<std::string>{"--diagnostics=json", "--check", "--explain-codegen",
+			                               src.string()},
+			      std::vector<std::string>{"--diagnostics=json", "--explain-proof=text",
+			                               src.string()}})
+			{
+				std::istringstream in;
+				std::ostringstream out, err;
+				EXPECT_EQ(RunCompilerCLI(cli_err_case, in, out, err), 2);
+				EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+				EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			}
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"-O2", "--emit-obj=" + (temp.Path() / "hdr_fail.o").string(),
+					 "--emit-header=" + (temp.Path() / "no_such_dir" / "out.h").string(),
+					 "--explain-proof=json", "--explain-codegen=json", src.string()},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("\"explain_codegen\":"), std::string::npos) << err.str();
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--diagnostics=json", "--explain-proof=json", "--explain-codegen=json",
+					 (temp.Path() / "does_not_exist.rhn").string()},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("cannot read"), std::string::npos) << err.str();
+		}
+		{
+			// Native linker failure must capture linker diagnostics inside the JSON envelope.
+			const fs::path link_fail_src = temp.Path() / "link_fail.rhn";
+			WriteFile(link_fail_src, R"rhn(
+extern i32 definitely_undefined_rhenium_sym();
+i32 main() {
+    return definitely_undefined_rhenium_sym();
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--diagnostics=json", "-o", (temp.Path() / "link_fail_bin").string(),
+					 link_fail_src.string()},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("native linker failed"), std::string::npos) << err.str();
+			EXPECT_NE(err.str().find("definitely_undefined_rhenium_sym"), std::string::npos)
+				<< err.str();
+		}
+
+		// 5c. Whole-executable stderr verification (when RHENIUMC_BIN is set):
+		//     verifies TMPDIR=/nonexistent + unknown `--mattr` backend warning and
+		//     mixed `--diagnostics=json --explain-proof` emit ONE valid JSON doc on real stderr.
+		if (const char* rheniumc_bin = std::getenv("RHENIUMC_BIN");
+		    rheniumc_bin != nullptr && rheniumc_bin[0] != '\0')
+		{
+			auto run_capture_stderr = [](const std::string& cmd, int& exit_code) -> std::string
+			{
+				FILE* p = popen((cmd + " 2>&1 >/dev/null").c_str(), "r");
+				if (!p)
+				{
+					exit_code = -1;
+					return {};
+				}
+				std::string captured;
+				char        buf[1024];
+				while (const std::size_t n = std::fread(buf, 1, sizeof(buf), p))
+					captured.append(buf, n);
+				const int st = pclose(p);
+				exit_code    = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+				return captured;
+			};
+
+			int               rc1 = -1;
+			const std::string cmd1 =
+				"TMPDIR=/nonexistent/rhenium_no_tmp '" + std::string(rheniumc_bin)
+				+ "' -O2 --mattr=+bogus_nonexistent_feat --diagnostics=json "
+				  "--explain-proof=json --explain-codegen=json --emit-obj='"
+				+ (temp.Path() / "exec_bogus.o").string() + "' '" + src.string() + "'";
+			const std::string err1 = run_capture_stderr(cmd1, rc1);
+			EXPECT_EQ(rc1, 0) << err1;
+			EXPECT_TRUE(is_valid_single_json_doc(err1)) << err1;
+			EXPECT_NE(err1.find("\"ok\":true"), std::string::npos) << err1;
+			EXPECT_NE(err1.find("bogus_nonexistent_feat"), std::string::npos) << err1;
+
+			int               rc2 = -1;
+			const std::string cmd2 = "'" + std::string(rheniumc_bin)
+			                       + "' --check --diagnostics=json --explain-proof '"
+			                       + src.string() + "'";
+			const std::string err2 = run_capture_stderr(cmd2, rc2);
+			EXPECT_EQ(rc2, 0) << err2;
+			EXPECT_TRUE(is_valid_single_json_doc(err2)) << err2;
+			EXPECT_NE(err2.find("\"explain_proof\":"), std::string::npos) << err2;
+
+			// Repeated format flags resolve consistently under ONE policy across all occurrences.
+			{
+				std::istringstream in;
+				std::ostringstream out, err;
+				EXPECT_EQ(
+					RunCompilerCLI(
+						{"--check", "--explain-proof=json", "--explain-proof", src.string()},
+						in, out, err
+					),
+					0
+				) << err.str();
+				EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+				EXPECT_NE(err.str().find("\"explain_proof\":"), std::string::npos) << err.str();
+			}
+			for (const std::vector<std::string>& bad_repeat:
+			     {std::vector<std::string>{
+					  "--check", "--explain-codegen=json", "--explain-codegen", src.string()},
+			      std::vector<std::string>{
+					  "--check", "--explain-proof=json", "--explain-proof=text", src.string()},
+			      std::vector<std::string>{
+					  "--check", "--diagnostics=json", "--diagnostics=text", src.string()},
+			      std::vector<std::string>{
+					  "--check", "--diagnostics=text", "--diagnostics=json", src.string()}})
+			{
+				std::istringstream in;
+				std::ostringstream out, err;
+				EXPECT_EQ(RunCompilerCLI(bad_repeat, in, out, err), 2);
+				EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+				EXPECT_NE(err.str().find("\"ok\":false"), std::string::npos) << err.str();
+			}
+
+			// Non-seekable `/dev/stdout` pipe object emission MUST succeed cleanly without
+			// hanging or silently losing bytes across ELF, Mach-O, and COFF, for both immediate
+			// and delayed readers. Uses portable POSIX `fork`/`pipe`/`poll` with a 5s deadline
+			// (no dependency on GNU `timeout`, so stock macOS runners execute this identically).
+			auto run_stdout_pipe_with_deadline =
+				[&](const std::vector<std::string>& argv,
+				    bool                            delayed_reader,
+				    std::string&                    out_stdout,
+				    std::string&                    out_stderr,
+				    int&                            out_exit,
+				    bool&                           timed_out)
+			{
+				out_stdout.clear();
+				out_stderr.clear();
+				out_exit  = -1;
+				timed_out = false;
+				int out_pipe[2] = {-1, -1};
+				int err_pipe[2] = {-1, -1};
+				ASSERT_EQ(::pipe(out_pipe), 0);
+				ASSERT_EQ(::pipe(err_pipe), 0);
+				std::vector<char*> cargv;
+				cargv.reserve(argv.size() + 1);
+				for (const std::string& a: argv)
+					cargv.push_back(const_cast<char*>(a.c_str()));
+				cargv.push_back(nullptr);
+				const pid_t pid = ::fork();
+				ASSERT_GE(pid, 0);
+				if (pid == 0)
+				{
+					::close(out_pipe[0]);
+					::close(err_pipe[0]);
+					(void)::dup2(out_pipe[1], STDOUT_FILENO);
+					(void)::dup2(err_pipe[1], STDERR_FILENO);
+					::close(out_pipe[1]);
+					::close(err_pipe[1]);
+					::execv(cargv[0], cargv.data());
+					_exit(127);
+				}
+				::close(out_pipe[1]);
+				::close(err_pipe[1]);
+				if (delayed_reader)
+					std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+				const auto deadline =
+					std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				bool out_open = true;
+				bool err_open = true;
+				while (out_open || err_open)
+				{
+					const auto now = std::chrono::steady_clock::now();
+					if (now >= deadline)
+					{
+						timed_out = true;
+						::kill(pid, SIGKILL);
+						break;
+					}
+					const int rem_ms = static_cast<int>(
+						std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+							.count()
+					);
+					struct pollfd pfds[2]{};
+					nfds_t        nfds = 0;
+					int           oi   = -1;
+					int           ei   = -1;
+					if (out_open)
+					{
+						oi            = static_cast<int>(nfds);
+						pfds[nfds++]  = pollfd{out_pipe[0], POLLIN | POLLHUP, 0};
+					}
+					if (err_open)
+					{
+						ei            = static_cast<int>(nfds);
+						pfds[nfds++]  = pollfd{err_pipe[0], POLLIN | POLLHUP, 0};
+					}
+					const int pr = ::poll(pfds, nfds, rem_ms > 0 ? rem_ms : 1);
+					if (pr == 0)
+					{
+						timed_out = true;
+						::kill(pid, SIGKILL);
+						break;
+					}
+					if (pr < 0)
+					{
+						if (errno == EINTR)
+							continue;
+						::kill(pid, SIGKILL);
+						break;
+					}
+					char buf[4096];
+					if (oi >= 0 && (pfds[oi].revents & (POLLIN | POLLHUP | POLLERR)))
+					{
+						const ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
+						if (n > 0)
+							out_stdout.append(buf, static_cast<std::size_t>(n));
+						else if (n == 0 || errno != EINTR)
+							out_open = false;
+					}
+					if (ei >= 0 && (pfds[ei].revents & (POLLIN | POLLHUP | POLLERR)))
+					{
+						const ssize_t n = ::read(err_pipe[0], buf, sizeof(buf));
+						if (n > 0)
+							out_stderr.append(buf, static_cast<std::size_t>(n));
+						else if (n == 0 || errno != EINTR)
+							err_open = false;
+					}
+				}
+				::close(out_pipe[0]);
+				::close(err_pipe[0]);
+				int st = 0;
+				while (::waitpid(pid, &st, 0) < 0 && errno == EINTR)
+				{}
+				out_exit = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+			};
+
+			struct PipeTargetCase
+			{
+				const char*  flag;
+				std::uint8_t magic0;
+				std::uint8_t magic1;
+			};
+			for (const PipeTargetCase& tc:
+			     std::initializer_list<PipeTargetCase>{
+					 {"--target=x86_64-unknown-none-elf", 0x7fu, 'E'},
+					 {"--target=arm64-apple-macosx15.0", 0xcfu, 0xfau},
+					 {"--target=x86_64-pc-windows-msvc", 0x64u, 0x86u},
+				 })
+			{
+				for (bool delayed_reader: {false, true})
+				{
+					std::string obj_bytes;
+					std::string err_json;
+					int         prod_rc   = -1;
+					bool        timed_out = false;
+					run_stdout_pipe_with_deadline(
+						{std::string(rheniumc_bin), tc.flag, "--diagnostics=json",
+						 "--explain-codegen=json", "--emit-obj=/dev/stdout", src.string()},
+						delayed_reader,
+						obj_bytes,
+						err_json,
+						prod_rc,
+						timed_out
+					);
+					EXPECT_FALSE(timed_out) << tc.flag << " delayed=" << delayed_reader;
+					EXPECT_EQ(prod_rc, 0)
+						<< tc.flag << " delayed=" << delayed_reader << " err=" << err_json;
+					EXPECT_TRUE(is_valid_single_json_doc(err_json)) << err_json;
+					EXPECT_NE(err_json.find("\"ok\":true"), std::string::npos) << err_json;
+					ASSERT_GT(obj_bytes.size(), 64u)
+						<< tc.flag << " delayed=" << delayed_reader;
+					EXPECT_EQ(static_cast<std::uint8_t>(obj_bytes[0]), tc.magic0) << tc.flag;
+					EXPECT_EQ(static_cast<std::uint8_t>(obj_bytes[1]), tc.magic1) << tc.flag;
+				}
+			}
+
+			// If JSON stderr capture initialization fails (e.g. fd exhaustion via `ulimit -n`),
+			// the standalone CLI MUST fail closed with a valid RFC 8259 JSON setup error instead
+			// of falling back to uncaptured stderr.
+			{
+				const fs::path err_file = temp.Path() / "ulimit_json.err";
+#if defined(__linux__)
+				const char* fd_limit = "4";
+#else
+				const char* fd_limit = "5";
+#endif
+				const std::string shell_cmd =
+					"(ulimit -n " + std::string(fd_limit) + "; exec '" + std::string(rheniumc_bin)
+					+ "' --check --target=x86_64-unknown-none-elf "
+					  "--mattr=+bogus_nonexistent_feat --diagnostics=json '"
+					+ src.string() + "') >/dev/null 2>'" + err_file.string() + "'";
+				const int         st   = std::system(shell_cmd.c_str());
+				const int         rc3  = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+				const std::string err3 = read_bytes(err_file);
+				EXPECT_EQ(rc3, 1) << err3;
+				EXPECT_TRUE(is_valid_single_json_doc(err3)) << err3;
+				EXPECT_NE(err3.find("\"ok\":false"), std::string::npos) << err3;
+				EXPECT_NE(err3.find("stderr capture"), std::string::npos) << err3;
+			}
+
+			// Deterministic object-write failure (nonexistent directory) emits valid JSON.
+			{
+				int               rc4  = -1;
+				const std::string cmd4 =
+					"'" + std::string(rheniumc_bin)
+					+ "' --diagnostics=json --emit-obj=/nonexistent/rhenium_no_dir/out.o '"
+					+ src.string() + "'";
+				const std::string err4 = run_capture_stderr(cmd4, rc4);
+				EXPECT_EQ(rc4, 1) << err4;
+				EXPECT_TRUE(is_valid_single_json_doc(err4)) << err4;
+				EXPECT_NE(err4.find("\"ok\":false"), std::string::npos) << err4;
+			}
+
+#if defined(__linux__)
+			// Tight virtual-memory sandbox (`ulimit -v`) with multiple functions in JSON
+			// mode MUST fall back gracefully to fewer/serial verification workers instead of
+			// aborting with empty stderr. Skip under ASan/TSan (multi-TiB shadow mappings).
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+			{
+				bool under_clang_san = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+				under_clang_san = true;
+#endif
+#endif
+				if (!under_clang_san)
+				{
+					const fs::path multi_fn_src = temp.Path() / "multi_fn_ulimit.rhn";
+					WriteFile(
+						multi_fn_src,
+						"pub u64 f0(u64 x){return x;}\n"
+						"pub u64 f1(u64 x){return x;}\n"
+						"pub u64 f2(u64 x){return x;}\n"
+						"pub u64 f3(u64 x){return x;}\n"
+					);
+					const fs::path    err_file = temp.Path() / "ulimit_v_json.err";
+					const std::string shell_cmd =
+						"(ulimit -c 0; ulimit -s 8192; ulimit -v 57344; exec '"
+						+ std::string(rheniumc_bin) + "' --check --diagnostics=json '"
+						+ multi_fn_src.string() + "') >/dev/null 2>'" + err_file.string() + "'";
+					const int         st   = std::system(shell_cmd.c_str());
+					const int         rc5  = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+					const std::string err5 = read_bytes(err_file);
+					EXPECT_EQ(rc5, 0) << err5;
+					EXPECT_TRUE(is_valid_single_json_doc(err5)) << err5;
+					EXPECT_NE(err5.find("\"ok\":true"), std::string::npos) << err5;
+				}
+			}
+#endif
+
+			// Regression for `scripts/darwin-static-llvm-flags.sh` long-form aliases
+			// (`--library-directory`, `--library`, `--rpath`) when present in repo tree.
+			if (fs::exists("scripts/darwin-static-llvm-flags.sh"))
+			{
+				const fs::path fake_zstd = temp.Path() / "libzstd.a";
+				WriteFile(fake_zstd, "!<arch>\n");
+				const fs::path out_file = temp.Path() / "darwin_flags.out";
+				const std::string cmd_ld =
+					"sh scripts/darwin-static-llvm-flags.sh --zstd-lib '" + fake_zstd.string()
+					+ "' --ldflags -- "
+					  "--library-directory=/opt/homebrew/opt/llvm@20/lib/c++ "
+					  "--library-directory /usr/local/lib "
+					  "-Wl,--library-directory=/opt/homebrew/lib "
+					  "-Xlinker --library-directory -Xlinker /opt/homebrew/opt/zstd/lib "
+					  "-Wl,--rpath=/opt/homebrew/opt/llvm@20/lib "
+					  "-Wl,--rpath,/opt/homebrew/lib "
+					  "-Wl,-search_paths_first >'"
+					+ out_file.string() + "' 2>&1";
+				EXPECT_EQ(std::system(cmd_ld.c_str()), 0);
+				const std::string ld_out = read_bytes(out_file);
+				EXPECT_EQ(ld_out.find("/opt/homebrew"), std::string::npos) << ld_out;
+				EXPECT_EQ(ld_out.find("/usr/local"), std::string::npos) << ld_out;
+				EXPECT_NE(ld_out.find("-Wl,-search_paths_first"), std::string::npos) << ld_out;
+				EXPECT_NE(ld_out.find("__OK__"), std::string::npos) << ld_out;
+
+				const std::string cmd_sys =
+					"sh scripts/darwin-static-llvm-flags.sh --zstd-lib '" + fake_zstd.string()
+					+ "' --system-libs -- "
+					  "-lm -lz --library=zstd --library zstd --library=c++ --library LLVM-20 "
+					  "--library-directory=/opt/homebrew/lib -lcurses >'"
+					+ out_file.string() + "' 2>&1";
+				EXPECT_EQ(std::system(cmd_sys.c_str()), 0);
+				const std::string sys_out = read_bytes(out_file);
+				EXPECT_EQ(sys_out.find("/opt/homebrew"), std::string::npos) << sys_out;
+				EXPECT_EQ(sys_out.find("LLVM-20"), std::string::npos) << sys_out;
+				EXPECT_EQ(sys_out.find("c++"), std::string::npos) << sys_out;
+				EXPECT_NE(sys_out.find(fake_zstd.string()), std::string::npos) << sys_out;
+				EXPECT_NE(sys_out.find("__OK__"), std::string::npos) << sys_out;
+			}
+#endif
+		}
+
+		// 6. Multi-file compilation emits ONE valid JSON doc covering all units.
+		{
+			const fs::path mod_a = temp.Path() / "multi_a.rhn";
+			const fs::path mod_b = temp.Path() / "multi_b.rhn";
+			const fs::path lib_a = temp.Path() / "libmulti.a";
+			WriteFile(mod_a, "module multi_a;\npub u32 f(u32 x) requires x < 10 { return x + 1; }\n");
+			WriteFile(mod_b, "module multi_b;\nimport multi_a;\npub u32 g() { return multi_a.f(2); }\n");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--static-library=" + lib_a.string(), "--diagnostics=json",
+					 "--explain-proof=json", "--explain-codegen=json",
+					 mod_a.string(), mod_b.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
+			EXPECT_NE(err.str().find("\"explain_proof_units\":["), std::string::npos);
+			EXPECT_NE(err.str().find("\"explain_codegen_units\":["), std::string::npos);
+		}
 	}
 }  // namespace

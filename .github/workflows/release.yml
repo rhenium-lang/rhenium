@@ -89,22 +89,13 @@ jobs:
 
       - name: Build and verify (STATIC_LLVM=1 self-contained binary + Stage-4 strict-kernel + doctests)
         run: |
-          # Note: For maximally portable glibc-2.28 releases (Debian 11+, RHEL 8+, Ubuntu 20.04+),
-          # run this exact `make STATIC_LLVM=1` step inside `manylinux_2_28_{x86_64,aarch64}`
-          # with our cached trimmed static LLVM (`X86;AArch64`, optional external deps OFF).
-          # On standard Ubuntu 24.04 runners, `STATIC_LLVM=1` still validates static LLVM linking
-          # against llvm-20-dev static archives (falling back to dlopen only if static libs are absent).
-          STATIC_FLAG=0
-          if llvm-config-20 --link-static --libs core target x86 aarch64 >/dev/null 2>&1; then
-            STATIC_FLAG=1
-          fi
-          echo "RHENIUM_RELEASE_STATIC_LLVM=$STATIC_FLAG" >> "$GITHUB_ENV"
-          make -j"$(nproc)" \
+          llvm-config-20 --link-static --libfiles core target passes scalaropts x86 aarch64 riscv >/dev/null
+          RHENIUM_REQUIRE_RISCV_TEST=1 make -j"$(nproc)" \
             CXX=clang++-20 \
             CC=clang-20 \
             AR=llvm-ar-20 \
             LLVM_CONFIG=llvm-config-20 \
-            STATIC_LLVM="$STATIC_FLAG" \
+            STATIC_LLVM=1 \
             ENABLE_C_IMPORT=1 \
             REQUIRE_NODE=1 \
             all check
@@ -121,7 +112,7 @@ jobs:
             CC=clang-20 \
             AR=llvm-ar-20 \
             LLVM_CONFIG=llvm-config-20 \
-            STATIC_LLVM="${RHENIUM_RELEASE_STATIC_LLVM:-0}" \
+            STATIC_LLVM=1 \
             ENABLE_C_IMPORT=1 \
             DESTDIR="" \
             PREFIX="$STAGE" \
@@ -129,23 +120,268 @@ jobs:
           for bin in rheniumc rhenium-fmt rhenium-lsp rhenium-verify-cert rhenium-doc rhenium-c-import; do
             test -x "$STAGE/bin/$bin" || { echo "ERROR: missing installed binary $bin" >&2; exit 1; }
           done
-          if [ "${RHENIUM_RELEASE_STATIC_LLVM:-0}" = "1" ]; then
-            if ldd "$STAGE/bin/rheniumc" | grep -qi libLLVM; then
-              echo "ERROR: STATIC_LLVM=1 release binary unexpectedly dynamically links libLLVM" >&2
-              ldd "$STAGE/bin/rheniumc" >&2
-              exit 1
-            fi
+          ldd_out="$(ldd "$STAGE/bin/rheniumc")"
+          if printf '%s\n' "$ldd_out" | grep -qi libLLVM; then
+            echo "ERROR: STATIC_LLVM=1 release binary unexpectedly dynamically links libLLVM" >&2
+            printf '%s\n' "$ldd_out" >&2
+            exit 1
           fi
-          "$STAGE/bin/rheniumc" --version | grep -q "^rheniumc "
-          "$STAGE/bin/rheniumc" --check --minimal-tcb --emit-certificate="$PWD/dist/smoke.rhcert" examples/gcd.rhn
-          "$STAGE/bin/rhenium-verify-cert" --minimal-tcb "$PWD/dist/smoke.rhcert"
-          rm -f "$PWD/dist/smoke.rhcert"
           cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md GOVERNANCE.md README.md "$STAGE/share/doc/rhenium/"
           tar -C dist -cJf "dist/${PKG}.tar.xz" "$PKG"
+
+          # Verify extracted tarball runs standalone without dynamic libLLVM fallback.
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          tar -C "$SMOKE" -xJf "dist/${PKG}.tar.xz"
+          SMOKE_BIN="$SMOKE/$PKG/bin"
+          env RHENIUM_LLVM_LIBRARY="/nonexistent/libLLVM.so" sh -eu -c '
+            SMOKE_BIN="$1"
+            SMOKE="$2"
+            "$SMOKE_BIN/rheniumc" --version | grep -q "^rheniumc "
+            "$SMOKE_BIN/rheniumc" --check --minimal-tcb --explain-proof \
+              --emit-certificate="$SMOKE/binary_search.rhcert" examples/binary_search.rhn
+            "$SMOKE_BIN/rhenium-verify-cert" --minimal-tcb "$SMOKE/binary_search.rhcert"
+            "$SMOKE_BIN/rheniumc" -O2 --target=aarch64-none-elf --no-abort-alloc \
+              --max-stack-bytes=256 --minimal-tcb \
+              --emit-obj="$SMOKE/bs_a64.o" examples/binary_search.rhn
+            test -s "$SMOKE/bs_a64.o"
+            "$SMOKE_BIN/rheniumc" -O2 --target=riscv64-unknown-elf --no-abort-alloc \
+              --max-stack-bytes=256 --minimal-tcb \
+              --emit-obj="$SMOKE/bs_rv64.o" examples/binary_search.rhn
+            test -s "$SMOKE/bs_rv64.o"
+          ' -- "$SMOKE_BIN" "$SMOKE"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
+          path: dist/*.tar.xz
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build Release (macos-arm64)
+    needs: [resolve-tag]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+
+      - name: Install LLVM 20, GoogleTest, and static zstd via Homebrew
+        run: |
+          brew install llvm@20 googletest zstd
+          if ! command -v node >/dev/null 2>&1; then
+            brew install node
+          fi
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          GTEST_PREFIX="$(brew --prefix googletest)"
+          ZSTD_PREFIX="$(brew --prefix zstd)"
+          test -x "$LLVM_PREFIX/bin/llvm-config"
+          test -r "$ZSTD_PREFIX/lib/libzstd.a"
+          test -r "$LLVM_PREFIX/lib/libclang.dylib"
+          "$LLVM_PREFIX/bin/llvm-config" --link-static --libfiles core target passes scalaropts x86 aarch64 riscv >/dev/null
+          echo "LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "GTEST_PREFIX=$GTEST_PREFIX" >> "$GITHUB_ENV"
+          echo "ZSTD_PREFIX=$ZSTD_PREFIX" >> "$GITHUB_ENV"
+          echo "RHENIUM_LIBCLANG=$LLVM_PREFIX/lib/libclang.dylib" >> "$GITHUB_ENV"
+          echo "RHENIUM_CC=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
+          echo "RHENIUM_AR=$LLVM_PREFIX/bin/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Build and verify (STATIC_LLVM=1 self-contained macOS arm64 binary + Stage-4 strict-kernel + doctests)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          /usr/bin/make --version
+          /usr/bin/make \
+            CXX="$LLVM_PREFIX/bin/clang++" \
+            CC="$LLVM_PREFIX/bin/clang" \
+            AR="$LLVM_PREFIX/bin/llvm-ar" \
+            LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" \
+            LLVM_STATIC_ZSTD_LIB="$ZSTD_PREFIX/lib/libzstd.a" \
+            STATIC_LLVM=1 \
+            require-static-llvm
+          RHENIUM_REQUIRE_RISCV_TEST=1 /usr/bin/make -j"$(sysctl -n hw.ncpu)" \
+            CXX="$LLVM_PREFIX/bin/clang++" \
+            CC="$LLVM_PREFIX/bin/clang" \
+            AR="$LLVM_PREFIX/bin/llvm-ar" \
+            LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" \
+            GTEST_DIR="$GTEST_PREFIX" \
+            LLVM_STATIC_ZSTD_LIB="$ZSTD_PREFIX/lib/libzstd.a" \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            REQUIRE_NODE=1 \
+            all check
+
+      - name: Package, audit Mach-O dynamic dependencies & LC_RPATH, and smoke-test extracted tarball
+        env:
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          PKG="rhenium-${RELEASE_VER}-macos-arm64"
+          STAGE="$PWD/dist/$PKG"
+          mkdir -p "$STAGE/share/doc/rhenium"
+          /usr/bin/make \
+            CXX="$LLVM_PREFIX/bin/clang++" \
+            CC="$LLVM_PREFIX/bin/clang" \
+            AR="$LLVM_PREFIX/bin/llvm-ar" \
+            LLVM_CONFIG="$LLVM_PREFIX/bin/llvm-config" \
+            LLVM_STATIC_ZSTD_LIB="$ZSTD_PREFIX/lib/libzstd.a" \
+            STATIC_LLVM=1 \
+            ENABLE_C_IMPORT=1 \
+            DESTDIR="" \
+            PREFIX="$STAGE" \
+            install
+          for bin in rheniumc rhenium-fmt rhenium-lsp rhenium-verify-cert rhenium-doc rhenium-c-import; do
+            test -x "$STAGE/bin/$bin" || { echo "ERROR: missing installed binary $bin" >&2; exit 1; }
+            echo "=== Mach-O audit: $bin ==="
+            archs="$(lipo -archs "$STAGE/bin/$bin")"
+            if [ "$archs" != "arm64" ]; then
+              echo "ERROR: expected arm64 Mach-O for $bin (got '$archs')" >&2
+              exit 1
+            fi
+            otool_L="$(otool -L "$STAGE/bin/$bin")"
+            printf '%s\n' "$otool_L"
+            bad_deps="$(printf '%s\n' "$otool_L" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+            if [ -n "$bad_deps" ]; then
+              echo "ERROR: $bin has non-system dynamic library dependencies:" >&2
+              echo "$bad_deps" >&2
+              exit 1
+            fi
+            otool_l="$(otool -l "$STAGE/bin/$bin")"
+            if printf '%s\n' "$otool_l" | grep -q "cmd LC_RPATH"; then
+              echo "ERROR: $bin unexpectedly embeds LC_RPATH load commands:" >&2
+              printf '%s\n' "$otool_l" | grep -A 3 "cmd LC_RPATH" >&2
+              exit 1
+            fi
+            minos="$(printf '%s\n' "$otool_l" | awk '
+              /cmd LC_BUILD_VERSION/ { in_bv=1; next }
+              in_bv && /cmd / { in_bv=0 }
+              in_bv && $1 == "minos" { print $2; exit }
+            ')"
+            if [ -z "$minos" ]; then
+              echo "ERROR: $bin missing LC_BUILD_VERSION minos deployment target" >&2
+              exit 1
+            fi
+            if ! printf '%s\n' "$minos" | awk -F. '
+              $0 !~ /^[0-9]+(\.[0-9]+){0,2}$/ { exit 1 }
+              {
+                maj = $1 + 0;
+                min = ($2 == "" ? 0 : $2 + 0);
+                pat = ($3 == "" ? 0 : $3 + 0);
+                if (maj > 15 || (maj == 15 && (min > 0 || pat > 0))) exit 1;
+              }
+            '; then
+              echo "ERROR: $bin targets macOS $minos (> advertised macOS 15.0 baseline)" >&2
+              exit 1
+            fi
+            echo "  LC_BUILD_VERSION minos=$minos (OK <= 15.0)"
+          done
+          cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md GOVERNANCE.md README.md "$STAGE/share/doc/rhenium/"
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -cJf "dist/${PKG}.tar.xz" "$PKG"
+
+          # Verify the extracted tarball runs standalone without dynamic libLLVM fallback.
+          # Note: rhenium-c-import loads libclang.dylib lazily via dlopen (from Xcode CLT or Homebrew).
+          SMOKE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE"' EXIT
+          tar -C "$SMOKE" -xJf "dist/${PKG}.tar.xz"
+          SMOKE_BIN="$SMOKE/$PKG/bin"
+          env -u RHENIUM_LIBCLANG -u RHENIUM_CC -u RHENIUM_AR \
+            RHENIUM_LLVM_LIBRARY="/nonexistent/libLLVM.dylib" \
+            PATH="/usr/bin:/bin:/usr/sbin:/sbin" sh -eu -c '
+              SMOKE_BIN="$1"
+              SMOKE="$2"
+              "$SMOKE_BIN/rheniumc" --version | grep -q "^rheniumc "
+              "$SMOKE_BIN/rheniumc" --check --minimal-tcb --explain-proof \
+                --emit-certificate="$SMOKE/binary_search.rhcert" examples/binary_search.rhn
+              "$SMOKE_BIN/rhenium-verify-cert" --minimal-tcb "$SMOKE/binary_search.rhcert"
+              "$SMOKE_BIN/rheniumc" -O2 --minimal-tcb --explain-codegen \
+                --emit-obj="$SMOKE/binary_search.o" examples/binary_search.rhn
+              test -s "$SMOKE/binary_search.o"
+              "$SMOKE_BIN/rheniumc" -O2 --target=aarch64-none-elf --no-abort-alloc \
+                --max-stack-bytes=256 --minimal-tcb \
+                --emit-obj="$SMOKE/binary_search_a64.o" examples/binary_search.rhn
+              test -s "$SMOKE/binary_search_a64.o"
+              "$SMOKE_BIN/rheniumc" -O2 --target=riscv64-unknown-elf --no-abort-alloc \
+                --max-stack-bytes=256 --minimal-tcb \
+                --emit-obj="$SMOKE/binary_search_rv64.o" examples/binary_search.rhn
+              test -s "$SMOKE/binary_search_rv64.o"
+              "$SMOKE_BIN/rhenium-fmt" --check examples/binary_search.rhn
+              init_msg="{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
+              shut_msg="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}"
+              exit_msg="{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"
+              {
+                printf "Content-Length: %d\r\n\r\n%s" "${#init_msg}" "$init_msg"
+                printf "Content-Length: %d\r\n\r\n%s" "${#shut_msg}" "$shut_msg"
+                printf "Content-Length: %d\r\n\r\n%s" "${#exit_msg}" "$exit_msg"
+              } > "$SMOKE/lsp.in"
+              "$SMOKE_BIN/rhenium-lsp" < "$SMOKE/lsp.in" > "$SMOKE/lsp.out"
+              set +e
+              doc_out="$("$SMOKE_BIN/rhenium-doc" --help 2>&1)"
+              doc_rc=$?
+              set -e
+              test "$doc_rc" -eq 2
+              printf "%s\n" "$doc_out" | grep -q "Usage:"
+            ' -- "$SMOKE_BIN" "$SMOKE"
+
+          # Validate BOTH framed JSON-RPC LSP responses (initialize + shutdown) strictly.
+          node -e '
+            const fs = require("fs");
+            const buf = fs.readFileSync(process.argv[1]);
+            const msgs = [];
+            let off = 0;
+            while (off < buf.length) {
+              const hdrEnd = buf.indexOf("\r\n\r\n", off);
+              if (hdrEnd < 0) throw new Error("malformed LSP header at offset " + off);
+              const hdr = buf.slice(off, hdrEnd).toString("ascii");
+              const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+              if (!m) throw new Error("missing Content-Length: " + hdr);
+              const len = Number(m[1]);
+              const bodyStart = hdrEnd + 4;
+              const bodyEnd = bodyStart + len;
+              if (bodyEnd > buf.length) throw new Error("truncated LSP frame");
+              msgs.push(JSON.parse(buf.slice(bodyStart, bodyEnd).toString("utf8")));
+              off = bodyEnd;
+            }
+            const r1 = msgs.find(m => m.id === 1);
+            const r2 = msgs.find(m => m.id === 2);
+            if (!r1 || r1.jsonrpc !== "2.0" || ("error" in r1) || !r1.result
+                || r1.result.capabilities === null || typeof r1.result.capabilities !== "object"
+                || Array.isArray(r1.result.capabilities))
+              throw new Error("invalid LSP initialize response: " + JSON.stringify(r1));
+            if (!r2 || r2.jsonrpc !== "2.0" || ("error" in r2) || r2.result !== null)
+              throw new Error("invalid LSP shutdown response: " + JSON.stringify(r2));
+          ' "$SMOKE/lsp.out"
+
+          # Exercise a real rhenium-c-import using explicitly selected Apple libclang.dylib.
+          DEV_DIR="$(xcode-select -p)"
+          APPLE_LIBCLANG=""
+          for cand in \
+            "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" \
+            "/Library/Developer/CommandLineTools/usr/lib/libclang.dylib" \
+            "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib"; do
+            if [ -r "$cand" ]; then APPLE_LIBCLANG="$cand"; break; fi
+          done
+          test -r "$APPLE_LIBCLANG" || { echo "ERROR: Apple libclang.dylib not found" >&2; exit 1; }
+          cat > "$SMOKE/smoke.h" <<'EOF'
+          #include <stdint.h>
+          int32_t smoke_add(int32_t a, int32_t b);
+          EOF
+          cat > "$SMOKE/smoke.capi" <<'EOF'
+          c_api smoke.ffi {
+              header "\"smoke.h\"";
+              import smoke_add;
+          }
+          EOF
+          env -u RHENIUM_CC -u RHENIUM_AR \
+            RHENIUM_LLVM_LIBRARY="/nonexistent/libLLVM.dylib" \
+            RHENIUM_LIBCLANG="$APPLE_LIBCLANG" \
+            PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$SMOKE_BIN/rhenium-c-import" -I "$SMOKE" \
+              --emit-interface="$SMOKE/smoke.rhi" "$SMOKE/smoke.capi"
+          test -s "$SMOKE/smoke.rhi"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
           path: dist/*.tar.xz
           if-no-files-found: error
 
@@ -190,7 +426,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [resolve-tag, build-linux, build-vsix]
+    needs: [resolve-tag, build-linux, build-macos-arm64, build-vsix]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -205,22 +441,41 @@ jobs:
           for f in \
             "rhenium-${RELEASE_VER}-linux-x86_64.tar.xz" \
             "rhenium-${RELEASE_VER}-linux-aarch64.tar.xz" \
+            "rhenium-${RELEASE_VER}-macos-arm64.tar.xz" \
             "rhenium-${RELEASE_VER}.vsix"; do
             test -s "$f" || { echo "ERROR: missing release artifact $f" >&2; exit 1; }
           done
           sha256sum \
             "rhenium-${RELEASE_VER}-linux-x86_64.tar.xz" \
             "rhenium-${RELEASE_VER}-linux-aarch64.tar.xz" \
+            "rhenium-${RELEASE_VER}-macos-arm64.tar.xz" \
             "rhenium-${RELEASE_VER}.vsix" > SHA256SUMS.txt
 
       - name: Create Draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.resolve-tag.outputs.tag }}
+          RELEASE_VER: ${{ needs.resolve-tag.outputs.version }}
         run: |
-          gh release create "$TAG" release-artifacts/* \
+          NOTES="$(cat <<EOF
+          ## Prebuilt Release Archives
+
+          - \`rhenium-${RELEASE_VER}-linux-x86_64.tar.xz\` — Linux x86-64 (\`STATIC_LLVM=1\`)
+          - \`rhenium-${RELEASE_VER}-linux-aarch64.tar.xz\` — Linux AArch64 (\`STATIC_LLVM=1\`)
+          - \`rhenium-${RELEASE_VER}-macos-arm64.tar.xz\` — macOS 15+ Apple Silicon arm64 (\`STATIC_LLVM=1\`, statically linked LLVM & zstd; \`rhenium-c-import\` loads \`libclang.dylib\` lazily via Xcode Command Line Tools or Homebrew LLVM)
+          - \`rhenium-${RELEASE_VER}.vsix\` — VS Code extension
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all release artifacts
+          EOF
+          )"
+          gh release create "$TAG" \
+            "release-artifacts/rhenium-${RELEASE_VER}-linux-x86_64.tar.xz" \
+            "release-artifacts/rhenium-${RELEASE_VER}-linux-aarch64.tar.xz" \
+            "release-artifacts/rhenium-${RELEASE_VER}-macos-arm64.tar.xz" \
+            "release-artifacts/rhenium-${RELEASE_VER}.vsix" \
+            "release-artifacts/SHA256SUMS.txt" \
             --repo "${{ github.repository }}" \
             --verify-tag \
             --title "Rhenium $TAG" \
             --draft \
+            --notes "$NOTES" \
             --generate-notes

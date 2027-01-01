@@ -337,6 +337,7 @@ namespace Rhenium
 		std::vector<Diagnostic>                         diagnostics;
 		ProofCertificate                                proof_certificate;
 		KernelVerifyResult                              kernel_result;
+		std::vector<FunctionProofExplain>               proof_function_reports;
 		bool                                            type_checked   = false;
 		bool                                            proof_checked  = false;
 		bool                                            proof_complete = false;

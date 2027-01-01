@@ -50,6 +50,10 @@ namespace Rhenium
 				   << "      --cfg NAME[=true|false], -D NAME[=true|false]\n"
 				   << "                            Set a compile-time `cfg(\"NAME\")` boolean flag\n"
 				   << "      --diagnostics=FORMAT  Select diagnostic output: text (default) or json\n"
+				   << "      --explain-proof[=FORMAT]\n"
+				   << "                            Print per-function verification summary (text or json)\n"
+				   << "      --explain-codegen[=FORMAT]\n"
+				   << "                            Print per-function LLVM IR annotation & symbol summary (text or json)\n"
 				   << "      --smt-solver=SOLVER   Select Tier-2 SMT backend (auto|rhenium|builtin|none|z3|cvc5|bitwuzla|PATH)\n"
 				   << "      --smt-rlimit=N        Set deterministic Tier-2 SMT step/resource budget\n"
 				   << "      --proof-cache=PATH    Persist content-addressed VC proof cache at PATH\n"
@@ -103,27 +107,46 @@ namespace Rhenium
 			return input.substr(0, begin) + "lib" + input.substr(begin, end - begin)
 			     + std::string(extension);
 		}
-	}  // namespace
+		void EmitCliErrorJson(std::ostream& out, const std::string& message)
+		{
+			const std::vector<Diagnostic> diags{Diagnostic{
+				DiagnosticSeverity::Error,
+				DiagnosticPhase::Driver,
+				SourceSpan{},
+				message,
+				{},
+			}};
+			out << "{\"ok\":false,\"diagnostics\":";
+			AppendDiagnosticsJsonArray(out, diags, "rheniumc");
+			out << "}\n";
+		}
 
-	int RunCompilerCLI(
-		const std::vector<std::string>& arguments,
-		std::istream&                   standard_input,
-		std::ostream&                   standard_output,
-		std::ostream&                   standard_error,
-		bool                            use_diagnostic_color
-	)
-	{
-		CompileOptions           options;
-		std::vector<std::string> rhn_inputs;
-		bool                     print_ir       = false;
-		bool                     emit_object    = false;
-		bool                     emit_header    = false;
-		bool                     emit_interface = false;
-		bool                     emit_certificate = false;
-		bool                     library_mode    = false;
-		bool                     output_given    = false;
-		bool                     json_diagnostics = false;
-		bool                     options_active  = true;
+		bool FlagTakesSeparateArg(const std::string& arg)
+		{
+			return arg == "-o" || arg == "-I" || arg == "-D" || arg == "--cfg"
+			    || arg == "--target" || arg == "--mcpu" || arg == "--mattr"
+			    || arg == "--module-path";
+		}
+
+		int RunCompilerCLIImpl(
+			const std::vector<std::string>& arguments,
+			std::istream&                   standard_input,
+			std::ostream&                   standard_output,
+			std::ostream&                   standard_error,
+			bool                            use_diagnostic_color,
+			const CliOutputPolicy&          output_policy
+		)
+		{
+			CompileOptions           options;
+			std::vector<std::string> rhn_inputs;
+			bool                     print_ir         = false;
+			bool                     emit_object      = false;
+			bool                     emit_header      = false;
+			bool                     emit_interface   = false;
+			bool                     emit_certificate = false;
+			bool                     library_mode     = false;
+			bool                     output_given     = false;
+			bool                     options_active   = true;
 		if (const char* env_cache = std::getenv("RHENIUM_PROOF_CACHE");
 		    env_cache && env_cache[0] != '\0')
 		{
@@ -542,15 +565,43 @@ namespace Rhenium
 			if (options_active && argument.compare(0, 14, "--diagnostics=") == 0)
 			{
 				const std::string fmt = argument.substr(14);
-				if (fmt == "text")
-					json_diagnostics = false;
-				else if (fmt == "json")
-					json_diagnostics = true;
-				else
+				if (fmt != "text" && fmt != "json")
 				{
 					standard_error << "rheniumc: --diagnostics must be `text` or `json`\n";
 					return 2;
 				}
+				continue;
+			}
+			if (options_active
+			    && (argument == "--explain-proof"
+			        || argument.compare(0, 16, "--explain-proof=") == 0))
+			{
+				if (argument != "--explain-proof")
+				{
+					const std::string fmt = argument.substr(16);
+					if (fmt != "text" && fmt != "json")
+					{
+						standard_error << "rheniumc: --explain-proof must be `text` or `json`\n";
+						return 2;
+					}
+				}
+				options.explain_proof = true;
+				continue;
+			}
+			if (options_active
+			    && (argument == "--explain-codegen"
+			        || argument.compare(0, 18, "--explain-codegen=") == 0))
+			{
+				if (argument != "--explain-codegen")
+				{
+					const std::string fmt = argument.substr(18);
+					if (fmt != "text" && fmt != "json")
+					{
+						standard_error << "rheniumc: --explain-codegen must be `text` or `json`\n";
+						return 2;
+					}
+				}
+				options.explain_codegen = true;
 				continue;
 			}
 			if (options_active && argument.compare(0, 13, "--smt-solver=") == 0)
@@ -674,9 +725,28 @@ namespace Rhenium
 				rhn_inputs.push_back(argument);
 		}
 
+		const bool                any_json            = output_policy.json_mode;
+		const ExplainOutputFormat explain_proof_fmt   = output_policy.explain_proof_format;
+		const ExplainOutputFormat explain_codegen_fmt = output_policy.explain_codegen_format;
+		if (output_policy.conflict_json_and_text)
+		{
+			standard_error
+				<< "rheniumc: cannot combine JSON output mode with explicit `=text` output\n";
+			return 2;
+		}
+
 		if (rhn_inputs.empty())
 		{
-			PrintUsage(standard_error);
+			if (any_json)
+				standard_error << "rheniumc: no input files specified\n";
+			else
+				PrintUsage(standard_error);
+			return 2;
+		}
+		if (options.check_only && options.explain_codegen)
+		{
+			standard_error
+				<< "rheniumc: --check cannot be combined with --explain-codegen\n";
 			return 2;
 		}
 		if (options.check_only
@@ -730,23 +800,77 @@ namespace Rhenium
 			CompileResult      result    = Compiler().CompileFiles(rhn_inputs, options);
 			const std::string& diag_file =
 				result.diagnostic_file.empty() ? std::string("rheniumc") : result.diagnostic_file;
-			if (json_diagnostics)
-				standard_error << FormatDiagnosticsJson(
-									  result.diagnostics,
-									  diag_file,
-									  result.diagnostic_source
-								  )
-				               << '\n';
+			const bool has_errors = HasErrors(result.diagnostics);
+			const bool proof_json =
+				explain_proof_fmt == ExplainOutputFormat::Json && !result.unit_proof_reports.empty();
+			const bool codegen_json =
+				explain_codegen_fmt == ExplainOutputFormat::Json
+				&& !result.unit_codegen_reports.empty();
+			auto emit_proof_units_json = [&](std::ostream& out)
+			{
+				out << '[';
+				for (std::size_t ui = 0; ui < result.unit_proof_reports.size(); ++ui)
+				{
+					if (ui != 0)
+						out << ',';
+					out << FormatProofExplainJson(result.unit_proof_reports[ui]);
+				}
+				out << ']';
+			};
+			auto emit_codegen_units_json = [&](std::ostream& out)
+			{
+				out << '[';
+				for (std::size_t ui = 0; ui < result.unit_codegen_reports.size(); ++ui)
+				{
+					if (ui != 0)
+						out << ',';
+					out << FormatCodegenExplainJson(result.unit_codegen_reports[ui]);
+				}
+				out << ']';
+			};
+			if (any_json)
+			{
+				standard_error << "{\"ok\":" << (has_errors ? "false" : "true")
+				               << ",\"diagnostics\":";
+				AppendDiagnosticsJsonArray(standard_error, result.diagnostics, diag_file);
+				if (proof_json)
+				{
+					standard_error << ",\"explain_proof_units\":";
+					emit_proof_units_json(standard_error);
+				}
+				if (codegen_json)
+				{
+					standard_error << ",\"explain_codegen_units\":";
+					emit_codegen_units_json(standard_error);
+				}
+				standard_error << "}\n";
+			}
 			else
+			{
+				static const std::string kEmptySource;
 				for (const Diagnostic& diagnostic: result.diagnostics)
+				{
+					const std::string& unit_file =
+						diagnostic.file.empty() ? diag_file : diagnostic.file;
+					const std::string& unit_src =
+						unit_file == result.diagnostic_file ? result.diagnostic_source
+						                                    : kEmptySource;
 					standard_error << FormatDiagnostic(
 										  diagnostic,
-										  diag_file,
-										  result.diagnostic_source,
+										  unit_file,
+										  unit_src,
 										  use_diagnostic_color
 									  )
 					               << '\n';
-			return HasErrors(result.diagnostics) ? 1 : 0;
+				}
+				if (explain_proof_fmt == ExplainOutputFormat::Text)
+					for (const ProofExplainReport& rep: result.unit_proof_reports)
+						standard_error << FormatProofExplainText(rep);
+				if (explain_codegen_fmt == ExplainOutputFormat::Text)
+					for (const CodegenExplainReport& rep: result.unit_codegen_reports)
+						standard_error << FormatCodegenExplainText(rep);
+			}
+			return has_errors ? 1 : 0;
 		}
 
 		const std::string& input_path = rhn_inputs.front();
@@ -779,22 +903,177 @@ namespace Rhenium
 		std::optional<std::string> source = ReadInput(input_path, standard_input);
 		if (!source)
 		{
-			standard_error << "rheniumc: cannot read `" << input_path
-						   << "`: " << std::strerror(errno) << '\n';
+			if (any_json)
+			{
+				const std::vector<Diagnostic> io_diags{Diagnostic{
+					DiagnosticSeverity::Error,
+					DiagnosticPhase::Driver,
+					SourceSpan{},
+					"cannot read `" + input_path + "`",
+					std::strerror(errno),
+				}};
+				standard_error << "{\"ok\":false,\"diagnostics\":";
+				AppendDiagnosticsJsonArray(standard_error, io_diags, options.input_name);
+				standard_error << "}\n";
+			}
+			else
+			{
+				standard_error << "rheniumc: cannot read `" << input_path
+				               << "`: " << std::strerror(errno) << '\n';
+			}
 			return 1;
 		}
 
-		CompileResult result = Compiler().Compile(*source, options);
-		if (json_diagnostics)
-			standard_error
-				<< FormatDiagnosticsJson(result.diagnostics, options.input_name, *source) << '\n';
+		CompileResult result     = Compiler().Compile(*source, options);
+		const bool    has_errors = HasErrors(result.diagnostics);
+		const bool    proof_json =
+			explain_proof_fmt == ExplainOutputFormat::Json && result.proof_report.has_value();
+		const bool codegen_json =
+			explain_codegen_fmt == ExplainOutputFormat::Json && result.codegen_report.has_value();
+		if (any_json)
+		{
+			// Emit one consistent, valid RFC 8259 JSON envelope across all JSON modes.
+			standard_error << "{\"ok\":" << (has_errors ? "false" : "true")
+			               << ",\"diagnostics\":";
+			AppendDiagnosticsJsonArray(standard_error, result.diagnostics, options.input_name);
+			if (proof_json)
+				standard_error << ",\"explain_proof\":"
+				               << FormatProofExplainJson(*result.proof_report);
+			if (codegen_json)
+				standard_error << ",\"explain_codegen\":"
+				               << FormatCodegenExplainJson(*result.codegen_report);
+			standard_error << "}\n";
+		}
 		else
+		{
 			for (const Diagnostic& diagnostic: result.diagnostics)
 				standard_error
 					<< FormatDiagnostic(diagnostic, options.input_name, *source, use_diagnostic_color)
 					<< '\n';
-		if (print_ir && !HasErrors(result.diagnostics))
+			if (explain_proof_fmt == ExplainOutputFormat::Text && result.proof_report)
+				standard_error << FormatProofExplainText(*result.proof_report);
+			if (explain_codegen_fmt == ExplainOutputFormat::Text && result.codegen_report)
+				standard_error << FormatCodegenExplainText(*result.codegen_report);
+		}
+		if (print_ir && !has_errors)
 			standard_output << result.llvm_ir;
-		return HasErrors(result.diagnostics) ? 1 : 0;
+		return has_errors ? 1 : 0;
+		}
+	}  // namespace
+
+	CliOutputPolicy ResolveCliOutputPolicy(const std::vector<std::string>& arguments)
+	{
+		bool saw_explicit_json   = false;
+		bool saw_explicit_text   = false;
+		bool saw_explain_proof   = false;
+		bool saw_explain_codegen = false;
+		for (std::size_t i = 0; i < arguments.size(); ++i)
+		{
+			const std::string& arg = arguments[i];
+			if (arg == "--")
+				break;
+			if (FlagTakesSeparateArg(arg))
+			{
+				++i;
+				continue;
+			}
+			if (arg == "--diagnostics=json")
+			{
+				saw_explicit_json = true;
+			}
+			else if (arg == "--diagnostics=text")
+			{
+				saw_explicit_text = true;
+			}
+			else if (arg == "--explain-proof")
+			{
+				saw_explain_proof = true;
+			}
+			else if (arg == "--explain-proof=json")
+			{
+				saw_explain_proof = true;
+				saw_explicit_json = true;
+			}
+			else if (arg == "--explain-proof=text")
+			{
+				saw_explain_proof = true;
+				saw_explicit_text = true;
+			}
+			else if (arg == "--explain-codegen")
+			{
+				saw_explain_codegen = true;
+			}
+			else if (arg == "--explain-codegen=json")
+			{
+				saw_explain_codegen = true;
+				saw_explicit_json   = true;
+			}
+			else if (arg == "--explain-codegen=text")
+			{
+				saw_explain_codegen = true;
+				saw_explicit_text   = true;
+			}
+		}
+
+		CliOutputPolicy policy;
+		policy.json_mode              = saw_explicit_json;
+		policy.conflict_json_and_text = saw_explicit_json && saw_explicit_text;
+		policy.diagnostics_json       = saw_explicit_json;
+		if (saw_explain_proof)
+			policy.explain_proof_format =
+				policy.json_mode ? ExplainOutputFormat::Json : ExplainOutputFormat::Text;
+		if (saw_explain_codegen)
+			policy.explain_codegen_format =
+				policy.json_mode ? ExplainOutputFormat::Json : ExplainOutputFormat::Text;
+		return policy;
+	}
+
+	bool HasJsonOutputFlag(const std::vector<std::string>& arguments)
+	{
+		return ResolveCliOutputPolicy(arguments).json_mode;
+	}
+
+	int RunCompilerCLI(
+		const std::vector<std::string>& arguments,
+		std::istream&                   standard_input,
+		std::ostream&                   standard_output,
+		std::ostream&                   standard_error,
+		bool                            use_diagnostic_color
+	)
+	{
+		const CliOutputPolicy policy = ResolveCliOutputPolicy(arguments);
+		if (!policy.json_mode)
+		{
+			return RunCompilerCLIImpl(
+				arguments,
+				standard_input,
+				standard_output,
+				standard_error,
+				use_diagnostic_color,
+				policy
+			);
+		}
+		std::ostringstream local_err;
+		const int          rc = RunCompilerCLIImpl(
+			arguments,
+			standard_input,
+			standard_output,
+			local_err,
+			false,
+			policy
+		);
+		std::string err_text = local_err.str();
+		if (rc == 2 && !err_text.empty() && err_text.front() != '{')
+		{
+			while (!err_text.empty()
+			       && (err_text.back() == '\n' || err_text.back() == '\r'))
+				err_text.pop_back();
+			if (err_text.rfind("rheniumc: ", 0) == 0)
+				err_text.erase(0, 10);
+			EmitCliErrorJson(standard_error, err_text);
+			return rc;
+		}
+		standard_error << err_text;
+		return rc;
 	}
 }  // namespace Rhenium

@@ -20,6 +20,17 @@ namespace Rhenium
 	bool DynamicLLVMApi::EnsureLoaded(std::string& error)
 	{
 		error.clear();
+		std::lock_guard<std::mutex> lock(m_fatal_mutex);
+		if (m_pending_fatal_handler != nullptr && !m_fatal_installed)
+		{
+			LLVMInstallFatalErrorHandler(m_pending_fatal_handler);
+			m_fatal_installed = true;
+		}
+		return true;
+	}
+
+	bool DynamicLLVMApi::IsLoaded() const
+	{
 		return true;
 	}
 #else
@@ -100,6 +111,20 @@ namespace Rhenium
 	{
 		std::call_once(m_load_once, [this]() { Load(); });
 		error = m_load_error;
+		if (m_library == nullptr)
+			return false;
+		std::lock_guard<std::mutex> lock(m_fatal_mutex);
+		if (m_pending_fatal_handler != nullptr && !m_fatal_installed
+		    && LLVMInstallFatalErrorHandler != nullptr)
+		{
+			LLVMInstallFatalErrorHandler(m_pending_fatal_handler);
+			m_fatal_installed = true;
+		}
+		return true;
+	}
+
+	bool DynamicLLVMApi::IsLoaded() const
+	{
 		return m_library != nullptr;
 	}
 
@@ -172,6 +197,12 @@ namespace Rhenium
 
 			if (complete)
 			{
+				std::string optional_error;
+#define RHENIUM_LOAD_OPTIONAL_RISCV_FUNCTION(name)                                                \
+	if (!ResolveFunction(library, #name, name, optional_error))                                   \
+		name = nullptr;
+				RHENIUM_LLVM_OPTIONAL_RISCV_FUNCTIONS(RHENIUM_LOAD_OPTIONAL_RISCV_FUNCTION)
+#undef RHENIUM_LOAD_OPTIONAL_RISCV_FUNCTION
 				m_library = library;
 				return;
 			}
@@ -183,6 +214,33 @@ namespace Rhenium
 		m_load_error = "unable to load a complete LLVM C API\n" + failures.str();
 	}
 #endif
+
+	void DynamicLLVMApi::RegisterFatalErrorHandler(LLVMFatalErrorHandler handler)
+	{
+		std::lock_guard<std::mutex> lock(m_fatal_mutex);
+		m_pending_fatal_handler = handler;
+		if (IsLoaded() && handler != nullptr && LLVMInstallFatalErrorHandler != nullptr)
+		{
+			LLVMInstallFatalErrorHandler(handler);
+			m_fatal_installed = true;
+		}
+	}
+
+	void DynamicLLVMApi::ClearFatalErrorHandler()
+	{
+		std::lock_guard<std::mutex> lock(m_fatal_mutex);
+		m_pending_fatal_handler = nullptr;
+		if (m_fatal_installed && IsLoaded() && LLVMResetFatalErrorHandler != nullptr)
+			LLVMResetFatalErrorHandler();
+		m_fatal_installed = false;
+	}
+
+	bool DynamicLLVMApi::HasRISCVTarget() const
+	{
+		return LLVMInitializeRISCVTargetInfo != nullptr && LLVMInitializeRISCVTarget != nullptr
+		    && LLVMInitializeRISCVTargetMC != nullptr && LLVMInitializeRISCVAsmPrinter != nullptr
+		    && LLVMInitializeRISCVAsmParser != nullptr;
+	}
 
 	void DynamicLLVMApi::InitializeTargets()
 	{
@@ -200,6 +258,14 @@ namespace Rhenium
 				LLVMInitializeAArch64TargetMC();
 				LLVMInitializeAArch64AsmPrinter();
 				LLVMInitializeAArch64AsmParser();
+				if (HasRISCVTarget())
+				{
+					LLVMInitializeRISCVTargetInfo();
+					LLVMInitializeRISCVTarget();
+					LLVMInitializeRISCVTargetMC();
+					LLVMInitializeRISCVAsmPrinter();
+					LLVMInitializeRISCVAsmParser();
+				}
 			}
 		);
 	}

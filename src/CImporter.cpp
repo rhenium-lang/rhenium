@@ -271,11 +271,68 @@ namespace Rhenium
 #endif
 		}
 
+		bool MatchesDarwinOsSegment(std::string_view seg)
+		{
+			auto has_prefix_and_ver = [](std::string_view s, std::string_view prefix)
+			{
+				if (s.size() < prefix.size() || s.rfind(prefix, 0) != 0)
+					return false;
+				for (std::size_t i = prefix.size(); i < s.size(); ++i)
+				{
+					const unsigned char c = static_cast<unsigned char>(s[i]);
+					if (!std::isdigit(c) && c != '.')
+						return false;
+				}
+				return true;
+			};
+			return has_prefix_and_ver(seg, "darwin") || has_prefix_and_ver(seg, "macos")
+			    || has_prefix_and_ver(seg, "macosx") || has_prefix_and_ver(seg, "ios")
+			    || has_prefix_and_ver(seg, "tvos") || has_prefix_and_ver(seg, "watchos")
+			    || has_prefix_and_ver(seg, "xros") || has_prefix_and_ver(seg, "visionos");
+		}
+
+		std::vector<std::string> SplitLowerTripleSegments(std::string_view triple)
+		{
+			const std::size_t semi = triple.find(';');
+			if (semi != std::string_view::npos)
+				triple = triple.substr(0, semi);
+			std::vector<std::string> parts;
+			std::size_t              pos = 0;
+			while (pos <= triple.size())
+			{
+				const std::size_t dash = triple.find('-', pos);
+				std::string       seg(
+                    dash == std::string_view::npos ? triple.substr(pos)
+                                                   : triple.substr(pos, dash - pos)
+                );
+				for (char& ch: seg)
+					ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+				parts.push_back(std::move(seg));
+				if (dash == std::string_view::npos)
+					break;
+				pos = dash + 1;
+			}
+			return parts;
+		}
+
 		bool IsDarwinTargetTriple(std::string_view triple)
 		{
-			return triple.find("darwin") != std::string_view::npos
-			    || triple.find("apple") != std::string_view::npos
-			    || triple.find("macos") != std::string_view::npos;
+			const std::vector<std::string> parts = SplitLowerTripleSegments(triple);
+			return (parts.size() >= 2u && MatchesDarwinOsSegment(parts[1]))
+			    || (parts.size() >= 3u && MatchesDarwinOsSegment(parts[2]));
+		}
+
+		bool IsMachOTargetTriple(std::string_view triple)
+		{
+			const std::vector<std::string> parts = SplitLowerTripleSegments(triple);
+			for (std::size_t i = 1; i < parts.size(); ++i)
+			{
+				if (parts[i] == "macho")
+					return true;
+				if (parts[i] == "elf" || parts[i] == "coff")
+					return false;
+			}
+			return IsDarwinTargetTriple(triple);
 		}
 
 #if defined(__APPLE__)
@@ -1318,6 +1375,15 @@ namespace Rhenium
 		const std::string target =
 			options.target_triple.empty() ? DefaultTargetTriple() : options.target_triple;
 		result.target_triple = target;
+		if (target.find(';') != std::string::npos)
+		{
+			AddImportError(
+				result.diagnostics,
+				"target triple `" + target + "` contains invalid metadata delimiter `;`",
+				"ABI metadata tags are reserved for `.rhi` interface records"
+			);
+			return result;
+		}
 
 		std::ostringstream umbrella;
 		for (const std::string& header: spec.headers)
@@ -1327,6 +1393,13 @@ namespace Rhenium
 			else
 				umbrella << "#include <" << header << ">\n";
 		}
+		std::string target_lower;
+		target_lower.reserve(target.size());
+		for (char ch: target)
+			target_lower.push_back(
+				static_cast<char>(std::tolower(static_cast<unsigned char>(ch)))
+			);
+		const bool is_riscv64_target = target_lower.rfind("riscv64", 0) == 0;
 		const std::string umbrella_src = umbrella.str();
 		const std::string virtual_name = "__rhenium_c_import.c";
 
@@ -2033,13 +2106,13 @@ namespace Rhenium
 			return hit;
 		};
 
-		const bool is_darwin_target = IsDarwinTargetTriple(target);
+		const bool is_macho_target = IsMachOTargetTriple(target);
 
 		for (const std::string& sym: function_imports)
 		{
 			const auto&       decls = collected.function_decls.at(sym);
 			const std::string expected_plain_sym =
-				is_darwin_target ? ("_" + sym) : sym;
+				is_macho_target ? ("_" + sym) : sym;
 			bool     non_external_linkage = false;
 			bool     has_asm_label        = false;
 			bool     has_non_plain_mangle = false;
@@ -2340,14 +2413,105 @@ namespace Rhenium
 			module->declarations.push_back(std::move(d));
 		}
 
+		std::string probed_rv64_abi;
+		if (is_riscv64_target)
+		{
+			// Probe libclang's authoritative builtin RV64 ABI macros in an isolated TU with
+			// NO user headers or `-D` defines so user macros (e.g. `-D__riscv_float_abi_double=1`)
+			// can never spoof the target ABI.
+			static constexpr const char kRvAbiProbeSrc[] =
+				"#if defined(__riscv_abi_rve)\n"
+				"enum __rhenium_internal_rv_abi_probe_e { __rhenium_internal_rv_abi_probe = 4 };\n"
+				"#elif defined(__riscv_float_abi_quad)\n"
+				"enum __rhenium_internal_rv_abi_probe_e { __rhenium_internal_rv_abi_probe = 5 };\n"
+				"#elif defined(__riscv_float_abi_double)\n"
+				"enum __rhenium_internal_rv_abi_probe_e { __rhenium_internal_rv_abi_probe = 3 };\n"
+				"#elif defined(__riscv_float_abi_single)\n"
+				"enum __rhenium_internal_rv_abi_probe_e { __rhenium_internal_rv_abi_probe = 2 };\n"
+				"#elif defined(__riscv_float_abi_soft)\n"
+				"enum __rhenium_internal_rv_abi_probe_e { __rhenium_internal_rv_abi_probe = 1 };\n"
+				"#endif\n";
+			const std::string        probe_target_arg = "--target=" + target;
+			const char*              probe_argv[]     = {"-x", "c", "-std=c11", probe_target_arg.c_str()};
+			CXUnsavedFile            probe_unsaved{};
+			probe_unsaved.Filename                    = "__rhenium_rv_abi_probe.c";
+			probe_unsaved.Contents                    = kRvAbiProbeSrc;
+			probe_unsaved.Length                      = sizeof(kRvAbiProbeSrc) - 1u;
+			CXTranslationUnit probe_tu                = nullptr;
+			if (LibClang().clang_parseTranslationUnit2(
+					index,
+					probe_unsaved.Filename,
+					probe_argv,
+					4,
+					&probe_unsaved,
+					1,
+					CXTranslationUnit_None,
+					&probe_tu
+				)
+			        == CXError_Success
+			    && probe_tu != nullptr)
+			{
+				struct ProbeCtx
+				{
+					std::string* abi;
+				} pctx{&probed_rv64_abi};
+				LibClang().clang_visitChildren(
+					LibClang().clang_getTranslationUnitCursor(probe_tu),
+					[](CXCursor cur, CXCursor, CXClientData data) -> CXChildVisitResult
+					{
+						if (LibClang().clang_getCursorKind(cur) == CXCursor_EnumDecl
+						    && ToStdString(LibClang().clang_getCursorSpelling(cur))
+						           == "__rhenium_internal_rv_abi_probe_e")
+						{
+							EnumCollector ec;
+							ec.is_unsigned = false;
+							LibClang().clang_visitChildren(cur, CollectEnumCasesVisitor, &ec);
+							auto* ctx = static_cast<ProbeCtx*>(data);
+							for (const auto& [ename, eval]: ec.signed_cases)
+							{
+								if (ename != "__rhenium_internal_rv_abi_probe")
+									continue;
+								if (eval == 5)
+									*ctx->abi = "lp64q";
+								else if (eval == 4)
+									*ctx->abi = "lp64e";
+								else if (eval == 3)
+									*ctx->abi = "lp64d";
+								else if (eval == 2)
+									*ctx->abi = "lp64f";
+								else if (eval == 1)
+									*ctx->abi = "lp64";
+							}
+							return CXChildVisit_Break;
+						}
+						return CXChildVisit_Continue;
+					},
+					&pctx
+				);
+				LibClang().clang_disposeTranslationUnit(probe_tu);
+			}
+		}
+
 		LibClang().clang_disposeTranslationUnit(tu);
 		LibClang().clang_disposeIndex(index);
 
 		if (HasErrors(result.diagnostics))
 			return result;
 
+		if (is_riscv64_target && probed_rv64_abi.empty())
+		{
+			AddImportError(
+				result.diagnostics,
+				"cannot determine authoritative RV64 floating-point ABI from libclang for target `"
+					+ target + "`",
+				"refusing to emit an untagged RV64 C-import interface"
+			);
+			return result;
+		}
+
 		InterfaceMetadata metadata;
-		metadata.target_triple  = target;
+		metadata.target_triple =
+			probed_rv64_abi.empty() ? target : (target + ";abi=" + probed_rv64_abi);
 		metadata.link_libraries = spec.link_libraries;
 		metadata.link_objects   = spec.link_objects;
 		metadata.link_objects.insert(

@@ -54,6 +54,76 @@ namespace Rhenium
 		std::unordered_map<std::string, CachedFunctionProof> m_entries;
 	};
 
+	enum class FunctionCacheHitKind : std::uint8_t
+	{
+		Miss,
+		Memory,
+		Disk,
+	};
+
+	struct FunctionProofExplain
+	{
+		std::string          name;
+		bool                 is_global_initializer = false;
+		bool                 uses_secret_types     = false;
+		FunctionCacheHitKind cache_hit             = FunctionCacheHitKind::Miss;
+
+		std::size_t proved_obligations     = 0;
+		std::size_t candidate_obligations  = 0;
+		std::size_t rejected_obligations   = 0;
+		std::size_t unresolved_obligations = 0;
+
+		// Breakdown by obligation category:
+		std::size_t kind_bounds       = 0;  // IndexInBounds, SubSliceInBounds, RawPointerSafety
+		std::size_t kind_overflow     = 0;  // ArithmeticFits, SignedDivisionFits, ConversionPreservesValue, AutomaticExtentFits, AutomaticAllocationFits
+		std::size_t kind_shift        = 0;  // ShiftCountInRange
+		std::size_t kind_div_zero     = 0;  // DivisorNonzero
+		std::size_t kind_float_to_int = 0;  // FloatToIntFits
+		std::size_t kind_enum         = 0;  // ConversionProducesValidEnum
+		std::size_t kind_requires     = 0;  // RequiresClause
+		std::size_t kind_ensures      = 0;  // EnsuresClause
+		std::size_t kind_assert       = 0;  // Assert
+		std::size_t kind_invariant    = 0;  // LoopInvariant, StructInvariant, RefinementHolds
+		std::size_t kind_decreases    = 0;  // TerminationDecreases
+		std::size_t kind_other        = 0;  // PossibleCondition, NonredundantRequires
+
+		// Breakdown by witness / discharge tier (read-only from ProofCertificate):
+		std::size_t witness_interval    = 0;
+		std::size_t witness_farkas      = 0;
+		std::size_t witness_rup         = 0;
+		std::size_t witness_float       = 0;
+		std::size_t witness_enum        = 0;
+		std::size_t witness_const       = 0;
+		std::size_t witness_domain_step = 0;
+
+		// Tier-2 SMT activity (0 on warm function-cache hits):
+		std::size_t smt_queries    = 0;
+		std::size_t smt_proved     = 0;
+		std::size_t smt_cache_hits = 0;
+	};
+
+	struct ProofExplainReport
+	{
+		std::string                       module_name;
+		bool                              proved                      = false;
+		bool                              codegen_eligible            = false;
+		bool                              codegen_attempted           = false;
+		bool                              codegen_succeeded           = false;
+		bool                              checked_exports             = false;
+		bool                              minimal_tcb_requested       = false;
+		bool                              minimal_tcb_passed          = false;
+		bool                              kernel_verified             = false;
+		std::size_t                       kernel_total_obligations    = 0;
+		std::size_t                       kernel_elementary_verified  = 0;
+		std::size_t                       kernel_domain_step_accepted = 0;
+		std::size_t                       prover_trusted_steps        = 0;
+		std::size_t                       rejected_obligations        = 0;
+		std::vector<FunctionProofExplain> functions;
+	};
+
+	std::string FormatProofExplainText(const ProofExplainReport& report);
+	std::string FormatProofExplainJson(const ProofExplainReport& report);
+
 	struct VerificationProofResult
 	{
 		struct Statistics
@@ -86,6 +156,7 @@ namespace Rhenium
 		std::vector<VerificationObligationOutcome> outcomes;
 		ProofCertificate                            certificate;
 		KernelVerifyResult                          kernel_result;
+		std::vector<FunctionProofExplain>           function_reports;
 		Statistics                                  statistics;
 		std::size_t                                 unresolved_count = 0;
 		bool                                        checked           = false;
@@ -104,8 +175,9 @@ namespace Rhenium
 		std::string               target_triple;
 		ProofCache*               shared_cache   = nullptr;
 		FunctionProofCache*       function_cache = nullptr;
-		const std::atomic<bool>*  cancel_flag    = nullptr;
-		bool                      strict_kernel  = false;
+		const std::atomic<bool>*  cancel_flag     = nullptr;
+		bool                      strict_kernel   = false;
+		bool                      collect_explain = false;
 	};
 
 	// Proves the safety operations encoded in VerificationIR.  It has no AST

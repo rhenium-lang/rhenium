@@ -71,3 +71,21 @@ Rhenium has no garbage collector, unwinder, scheduler, or language support libra
 | Predeclared hosted output (`print`, `eprint`, `write_stdout`, `write_stderr`) | `write` | `write` | Lowers directly to POSIX `write(2)` |
 | Layer-2 `std.io` & `std.os` | `rhn_os_*` | `rhn_os_*` | Opt-in C11 shim (`runtime/rhenium_os.c`) |
 | Linked executable (`rheniumc -O2 app.rhn -o app`) | `libc.so.6`, `libm.so.6` (`ldd`) | `libc.so.6`, `libm.so.6` (`ldd`) | Host CC driver links CRT, `libc`, and `-lm`; use `--emit-obj` for freestanding links |
+
+## Freestanding Bare-Metal Cross-Compilation
+
+Pure kernels using integer arithmetic, slices, endian/bit builtins, integer SIMD operations, and `secret` constant-time primitives (such as `read_be32`, `adler32`, `binary_search`, and `ct_select`) emit standalone relocatable ELF64 objects with **0 undefined symbols** on 64-bit bare-metal targets (`aarch64-none-elf`, `riscv64-unknown-elf`, and `x86_64-unknown-none-elf`, which emits `noredzone` on every generated function definition for interrupt-safe stacks). On `riscv64-unknown-elf`, `rheniumc` defaults to `generic-rv64` with `+m,+a,+c` (`RV64IMAC`, `lp64` soft-float ABI) when `--mcpu` and `--mattr` are omitted and applies RV64 psABI `signext` attributes to 32-bit integers so 32/64-bit integer multiply/divide kernels lower natively without compiler-rt helpers; explicit `--mcpu` and `--mattr` overrides are preserved verbatim. Target-dependent operations requiring runtime helpers—fallible `T[n] else` arrays (`calloc`/`free`), bulk copies (`memcpy`/`memset`/`memmove`), 128-bit division (`__udivti3`), soft-float arithmetic on `RV64IMAC` (`__adddf3`), and floating-point builtins without a baseline hardware instruction (`vfma` → `fmaf`, `round` → `round`, `floor` → `floor`)—emit standard freestanding compiler-rt/libgcc or libm calls; use `--explain-codegen` (`object_undefined_symbols`) or `nm -u` to verify any object's symbol footprint. `--max-stack-bytes=N` enforces a static source-level call-graph stack estimate; verify final machine-code stack usage with target toolchain tools for hard real-time budgets.
+
+```bash
+rheniumc -O2 --target=aarch64-none-elf \
+  --no-abort-alloc --max-stack-bytes=256 --minimal-tcb \
+  --emit-obj=kernels.o --emit-header=kernels.h --emit-certificate=kernels.rhcert \
+  kernels.rhn
+
+rheniumc -O2 --target=riscv64-unknown-elf \
+  --no-abort-alloc --max-stack-bytes=256 --minimal-tcb \
+  --emit-obj=kernels_rv64.o --emit-certificate=kernels_rv64.rhcert \
+  kernels.rhn
+```
+
+Non-64-bit targets such as `thumbv7em-none-eabi`, `riscv32-unknown-elf`, `i686-unknown-none-elf`, `arm64_32-apple-watchos`, and `aarch64-unknown-linux-gnu_ilp32` are rejected fail-closed before proving or codegen because Rhenium's `usize`/`isize` model requires 64-bit target pointers.

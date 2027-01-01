@@ -5,7 +5,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -2790,5 +2792,332 @@ requires dst.len > 0 && hs.len > 0
     return hs[0].p != null ? u8(1) : u8(0);
 }
 )rhn");
+	}
+
+	TEST(RheniumCompiler, ExplainProofAndExplainCodegenStructuredReportsMatchIrAndPreserveObjBytes)
+	{
+		const std::string source = R"rhn(
+module explain.structured;
+
+type EvenU32 = u32 where self % 2 == 0;
+const u8[4] table = { 1, 2, 3, 4 };
+
+export c u32 exact_half(EvenU32 x) {
+    return x / 2;
+}
+
+export c i32 signed_step(i32 x)
+requires x >= -1000 && x <= 1000
+{
+    return x + 1;
+}
+
+export c u32 lut_sum(noalias const u8[] xs, usize n)
+requires n <= xs.len && n <= 8
+{
+    u32 acc = 0;
+    for (usize i = 0; i < n; i += 1)
+    invariant i <= n
+    invariant acc <= u32(i) * 4
+    {
+        const u8 idx = xs[i] & 3;
+        acc += u32(table[idx]);
+    }
+    return acc;
+}
+
+export c u64 ct_pick(secret bool cond, secret u64 a, secret u64 b) {
+    return declassify(ct_select(cond, a, b));
+}
+)rhn";
+		const std::string obj_base = TemporaryPath();
+		const std::string obj_expl = TemporaryPath();
+
+		CompileOptions base_opts;
+		base_opts.input_name                  = "explain_structured.rhn";
+		base_opts.opt_level                   = OptLevel::O0;
+		base_opts.proof_options.strict_kernel = true;
+		base_opts.object_path                 = obj_base;
+		base_opts.link                        = false;
+
+		CompileOptions expl_opts = base_opts;
+		expl_opts.object_path    = obj_expl;
+		expl_opts.explain_proof  = true;
+		expl_opts.explain_codegen = true;
+
+		const CompileResult base_res = Compiler().Compile(source, base_opts);
+		const CompileResult expl_res = Compiler().Compile(source, expl_opts);
+		ASSERT_FALSE(HasErrors(base_res.diagnostics));
+		ASSERT_FALSE(HasErrors(expl_res.diagnostics));
+		ASSERT_TRUE(base_res.object_emitted);
+		ASSERT_TRUE(expl_res.object_emitted);
+		EXPECT_FALSE(base_res.proof_report.has_value());
+		EXPECT_FALSE(base_res.codegen_report.has_value());
+		ASSERT_TRUE(expl_res.proof_report.has_value());
+		ASSERT_TRUE(expl_res.codegen_report.has_value());
+
+		// Bit-identical LLVM IR and object bytes with/without explain flags.
+		EXPECT_EQ(base_res.llvm_ir, expl_res.llvm_ir);
+		{
+			std::ifstream f1(obj_base, std::ios::binary);
+			std::ifstream f2(obj_expl, std::ios::binary);
+			const std::string b1((std::istreambuf_iterator<char>(f1)), {});
+			const std::string b2((std::istreambuf_iterator<char>(f2)), {});
+			ASSERT_FALSE(b1.empty());
+			EXPECT_EQ(b1, b2);
+		}
+		std::remove(obj_base.c_str());
+		std::remove(obj_expl.c_str());
+
+		// Verify proof report facts.
+		const ProofExplainReport& pr = *expl_res.proof_report;
+		EXPECT_EQ(pr.module_name, "explain.structured");
+		EXPECT_TRUE(pr.proved);
+		EXPECT_TRUE(pr.codegen_eligible);
+		EXPECT_TRUE(pr.codegen_attempted);
+		EXPECT_TRUE(pr.codegen_succeeded);
+		EXPECT_TRUE(pr.kernel_verified);
+		EXPECT_TRUE(pr.minimal_tcb_requested);
+		EXPECT_TRUE(pr.minimal_tcb_passed);
+		EXPECT_EQ(pr.prover_trusted_steps, 0u);
+		bool saw_ct = false;
+		for (const FunctionProofExplain& fn: pr.functions)
+			if (fn.name == "ct_pick")
+				saw_ct = fn.uses_secret_types;
+		EXPECT_TRUE(saw_ct);
+
+		// Verify codegen report proof-derived annotations at -O0 (before LLVM folds ops away).
+		const CodegenExplainReport& cr = *expl_res.codegen_report;
+		EXPECT_EQ(cr.opt_level, OptLevel::O0);
+		EXPECT_GT(cr.total_nuw_ops, 0u);
+		EXPECT_GT(cr.total_nsw_ops, 0u);
+		EXPECT_GE(cr.total_noalias_params, 1u);
+		EXPECT_GE(cr.total_range_metadata, 1u);
+		EXPECT_GE(cr.total_udiv_exact_ops, 1u);
+		EXPECT_GE(cr.total_ct_select_barriers, 1u);
+		EXPECT_EQ(cr.total_trap_calls, 0u);
+		EXPECT_TRUE(cr.ir_external_declarations.empty());
+#if defined(__linux__)
+		ASSERT_TRUE(cr.object_undefined_symbols.has_value());
+		EXPECT_TRUE(cr.object_undefined_symbols->empty());
+#endif
+	}
+
+	TEST(RheniumCompiler, ExplainCodegenHandlesLibcallsStringLiteralsAndEdgeIrConstructs)
+	{
+		// 1. Byte literal containing `= external ` must NOT be misclassified as an external global,
+		//    and `u128` division on ELF64 surfaces real object-level `__udivti3` undefined symbol.
+		const std::string obj = TemporaryPath();
+		CompileOptions    opts;
+		opts.input_name      = "edge_codegen.rhn";
+		opts.target_triple   = "aarch64-none-elf";
+		opts.opt_level       = OptLevel::O2;
+		opts.object_path     = obj;
+		opts.link            = false;
+		opts.explain_codegen = true;
+		const CompileResult res = Compiler().Compile(
+			R"rhn(
+module edge_codegen;
+const u8[11] marker = b"= external ";
+pub u128 div128(u128 a, u128 b)
+requires b > 0
+{
+    wrapping {
+        return (a / b) + u128(marker[0]);
+    }
+}
+)rhn",
+			opts
+		);
+		std::remove(obj.c_str());
+		ASSERT_FALSE(HasErrors(res.diagnostics));
+		ASSERT_TRUE(res.codegen_report.has_value());
+		EXPECT_TRUE(res.codegen_report->ir_external_declarations.empty());
+		ASSERT_TRUE(res.codegen_report->object_undefined_symbols.has_value());
+		EXPECT_NE(
+			std::find(
+				res.codegen_report->object_undefined_symbols->begin(),
+				res.codegen_report->object_undefined_symbols->end(),
+				"__udivti3"
+			),
+			res.codegen_report->object_undefined_symbols->end()
+		);
+
+		// 1b. Big-endian ELF64 (`aarch64_be-none-elf`) undefined symbol reader must also work.
+		{
+			const std::string be_obj = TemporaryPath();
+			CompileOptions    be_opts = opts;
+			be_opts.target_triple     = "aarch64_be-none-elf";
+			be_opts.object_path       = be_obj;
+			const CompileResult be_res = Compiler().Compile(
+				R"rhn(
+module edge_codegen_be;
+pub u128 div128(u128 a, u128 b)
+requires b > 0
+{
+    wrapping {
+        return a / b;
+    }
+}
+)rhn",
+				be_opts
+			);
+			std::remove(be_obj.c_str());
+			ASSERT_FALSE(HasErrors(be_res.diagnostics));
+			ASSERT_TRUE(be_res.codegen_report.has_value());
+			ASSERT_TRUE(be_res.codegen_report->object_undefined_symbols.has_value());
+			EXPECT_NE(
+				std::find(
+					be_res.codegen_report->object_undefined_symbols->begin(),
+					be_res.codegen_report->object_undefined_symbols->end(),
+					"__udivti3"
+				),
+				be_res.codegen_report->object_undefined_symbols->end()
+			);
+		}
+
+		// 2. Direct IR analyzer unit test: trunc nuw, gep nuw, sdiv exact, traps, extern_weak,
+		//    quoted LHS with ` = `, hex-escaped quoted symbols, and UTF-8-safe JSON escaping.
+		const std::string synthetic_ir =
+			"@str = private constant [20 x i8] c\"\\\" = external \\\\\\\" ;\" ; comment\n"
+			"@\"ext\\20weak\" = extern_weak global i32\n"
+			"define i32 @f(ptr noalias %p, i32 %noalias, i64 %n) {\n"
+			"entry:\n"
+			"  %g = getelementptr inbounds nuw i8, ptr %p, i64 %n\n"
+			"  %t = trunc nuw nsw i64 %n to i32\n"
+			"  %\"a = b\" = add nuw nsw i32 %t, 1\n"
+			"  %d = sdiv exact i32 %\"a = b\", 2\n"
+			"  call void @llvm.trap()\n"
+			"  call void @llvm.ubsantrap(i8 0)\n"
+			"  ret i32 %d\n"
+			"}\n"
+			"declare void @llvm.trap()\n"
+			"declare void @llvm.ubsantrap(i8)\n"
+			"declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n";
+		const CodegenExplainReport rep = AnalyzeLLVMIRForExplain(
+			synthetic_ir,
+			std::string("bad\xffname"),
+			OptLevel::O2,
+			"x86_64-unknown-none-elf",
+			"generic",
+			""
+		);
+		EXPECT_EQ(rep.total_noalias_params, 1u);
+		EXPECT_EQ(rep.total_nuw_ops, 3u);
+		EXPECT_EQ(rep.total_nsw_ops, 2u);
+		EXPECT_EQ(rep.total_sdiv_exact_ops, 1u);
+		EXPECT_EQ(rep.total_trap_calls, 2u);
+		ASSERT_EQ(rep.ir_external_declarations.size(), 1u);
+		EXPECT_EQ(rep.ir_external_declarations[0], "ext weak");
+		ASSERT_EQ(rep.memory_intrinsics.size(), 1u);
+		const std::string json = FormatCodegenExplainJson(rep);
+		EXPECT_NE(json.find("\"bad\\u00ffname\""), std::string::npos) << json;
+		EXPECT_NE(json.find("\"abi\":\"sysv64\""), std::string::npos) << json;
+
+		// 3. Multi-unit `CompileFiles` MUST preserve per-unit source attribution for warnings
+		//    and errors (both when both units succeed and when a later unit fails).
+		{
+			const std::string p1 = TemporaryPath() + "_w1.rhn";
+			const std::string p2 = TemporaryPath() + "_w2.rhn";
+			const std::string p3 = TemporaryPath() + "_w3_fail.rhn";
+			{
+				std::ofstream f(p1, std::ios::binary);
+				f << "module warn_u1;\npub u32 f(u32 x) requires x < 10 { return x + 1; }\n";
+			}
+			{
+				std::ofstream f(p2, std::ios::binary);
+				f << "module warn_u2;\nimport warn_u1;\npub u32 g() { return warn_u1.f(2); }\n";
+			}
+			{
+				std::ofstream f(p3, std::ios::binary);
+				f << "module warn_u3;\nimport warn_u1;\npub u32 h(u32 x) { return x + 1; }\n";
+			}
+			CompileOptions mf_opts;
+			mf_opts.check_only                       = true;
+			mf_opts.link                             = false;
+			mf_opts.proof_options.function_cache_dir = "/nonexistent/rhenium_cache_dir_xyz";
+			const CompileResult mf_res               = Compiler().CompileFiles({p1, p2}, mf_opts);
+			EXPECT_FALSE(HasErrors(mf_res.diagnostics));
+			bool saw_p1_warn = false;
+			bool saw_p2_warn = false;
+			for (const Diagnostic& d: mf_res.diagnostics)
+			{
+				if (d.severity == DiagnosticSeverity::Warning && d.file == p1)
+					saw_p1_warn = true;
+				if (d.severity == DiagnosticSeverity::Warning && d.file == p2)
+					saw_p2_warn = true;
+			}
+			EXPECT_TRUE(saw_p1_warn);
+			EXPECT_TRUE(saw_p2_warn);
+
+			// When unit 2 fails, unit 1's warning MUST still be attributed to `p1`, not `p3`.
+			const CompileResult mf_fail = Compiler().CompileFiles({p1, p3}, mf_opts);
+			EXPECT_TRUE(HasErrors(mf_fail.diagnostics));
+			bool saw_u1_warn_on_fail = false;
+			bool saw_u3_err_on_fail  = false;
+			for (const Diagnostic& d: mf_fail.diagnostics)
+			{
+				if (d.severity == DiagnosticSeverity::Warning && d.file == p1)
+					saw_u1_warn_on_fail = true;
+				if (d.severity == DiagnosticSeverity::Error && d.file == p3)
+					saw_u3_err_on_fail = true;
+			}
+			EXPECT_TRUE(saw_u1_warn_on_fail);
+			EXPECT_TRUE(saw_u3_err_on_fail);
+
+			std::remove(p1.c_str());
+			std::remove(p2.c_str());
+			std::remove(p3.c_str());
+		}
+
+		// 4. Library callers with unrecognized `--mattr` features MUST receive a structured
+		//    Warning diagnostic without LLVM writing raw warnings to process stderr.
+		{
+			const std::string lib_obj = TemporaryPath();
+			CompileOptions    feat_opts;
+			feat_opts.input_name  = "bogus_feat.rhn";
+			feat_opts.features    = "+bogus_nonexistent_feat";
+			feat_opts.object_path = lib_obj;
+			feat_opts.link        = false;
+
+			int pipe_fds[2] = {-1, -1};
+			ASSERT_EQ(::pipe(pipe_fds), 0);
+			std::fflush(stderr);
+			const int saved_stderr = ::dup(STDERR_FILENO);
+			ASSERT_GE(saved_stderr, 0);
+			ASSERT_GE(::dup2(pipe_fds[1], STDERR_FILENO), 0);
+			::close(pipe_fds[1]);
+
+			const CompileResult feat_res = Compiler().Compile(
+				"export c u32 inc(u32 x) requires x < 10 { return x + 1; }\n",
+				feat_opts
+			);
+
+			std::fflush(stderr);
+			ASSERT_GE(::dup2(saved_stderr, STDERR_FILENO), 0);
+			::close(saved_stderr);
+			std::string raw_stderr;
+			char        rbuf[256];
+			for (;;)
+			{
+				const ssize_t n = ::read(pipe_fds[0], rbuf, sizeof(rbuf));
+				if (n > 0)
+					raw_stderr.append(rbuf, static_cast<std::size_t>(n));
+				else
+					break;
+			}
+			::close(pipe_fds[0]);
+			std::remove(lib_obj.c_str());
+
+			EXPECT_TRUE(raw_stderr.empty()) << "unexpected raw stderr: " << raw_stderr;
+			EXPECT_FALSE(HasErrors(feat_res.diagnostics));
+			EXPECT_TRUE(feat_res.object_emitted);
+			bool saw_feat_warn = false;
+			for (const Diagnostic& d: feat_res.diagnostics)
+				if (d.severity == DiagnosticSeverity::Warning
+				    && d.message.find("bogus_nonexistent_feat") != std::string::npos)
+					saw_feat_warn = true;
+			EXPECT_TRUE(saw_feat_warn);
+		}
 	}
 }  // namespace

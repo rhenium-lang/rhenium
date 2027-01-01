@@ -233,11 +233,51 @@ namespace Rhenium
 			output.append(name);
 		}
 
+		bool MatchesDarwinOsSegment(std::string_view seg)
+		{
+			auto has_prefix_and_ver = [](std::string_view s, std::string_view prefix)
+			{
+				if (s.size() < prefix.size() || s.rfind(prefix, 0) != 0)
+					return false;
+				for (std::size_t i = prefix.size(); i < s.size(); ++i)
+				{
+					const unsigned char c = static_cast<unsigned char>(s[i]);
+					if (!std::isdigit(c) && c != '.')
+						return false;
+				}
+				return true;
+			};
+			return has_prefix_and_ver(seg, "darwin") || has_prefix_and_ver(seg, "macos")
+			    || has_prefix_and_ver(seg, "macosx") || has_prefix_and_ver(seg, "ios")
+			    || has_prefix_and_ver(seg, "tvos") || has_prefix_and_ver(seg, "watchos")
+			    || has_prefix_and_ver(seg, "xros") || has_prefix_and_ver(seg, "visionos");
+		}
+
 		bool IsDarwinLp64Target(std::string_view triple)
 		{
-			return triple.find("darwin") != std::string_view::npos
-			    || triple.find("apple") != std::string_view::npos
-			    || triple.find("macos") != std::string_view::npos;
+			const std::size_t semi = triple.find(';');
+			if (semi != std::string_view::npos)
+				triple = triple.substr(0, semi);
+			std::vector<std::string> parts;
+			std::size_t              pos = 0;
+			while (pos <= triple.size())
+			{
+				const std::size_t dash = triple.find('-', pos);
+				std::string       seg(
+                    dash == std::string_view::npos ? triple.substr(pos)
+                                                   : triple.substr(pos, dash - pos)
+                );
+				for (char& ch: seg)
+					ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+				parts.push_back(std::move(seg));
+				if (dash == std::string_view::npos)
+					break;
+				pos = dash + 1;
+			}
+			// OS sits in slot 1 (ARCH-OS[-ENV]) or slot 2 (ARCH-VENDOR-OS[-ENV]); vendor
+			// `"apple"` alone with non-Darwin OS (`aarch64-apple-linux-gnu`) is NOT Darwin LP64.
+			return (parts.size() >= 2u && MatchesDarwinOsSegment(parts[1]))
+			    || (parts.size() >= 3u && MatchesDarwinOsSegment(parts[2]));
 		}
 
 		char IntegerEncoding(const Type& type, bool darwin_lp64)

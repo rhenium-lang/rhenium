@@ -15190,8 +15190,73 @@ namespace Rhenium
 
 		VerificationProofResult verification_proof =
 			ProveVerificationIR(verification.module, options);
-		model.proof_certificate = std::move(verification_proof.certificate);
-		model.kernel_result     = std::move(verification_proof.kernel_result);
+		model.proof_certificate      = std::move(verification_proof.certificate);
+		model.kernel_result          = std::move(verification_proof.kernel_result);
+		model.proof_function_reports = std::move(verification_proof.function_reports);
+		if (options.collect_explain)
+		{
+			auto type_has_secret = [&](const auto& self, const Type& t) -> bool
+			{
+				if (t.is_secret)
+					return true;
+				if (t.element && self(self, *t.element))
+					return true;
+				if (t.kind == Type::Kind::Struct)
+				{
+					const auto sit = model.structs.find(t.name);
+					if (sit != model.structs.end() && sit->second.contains_secret)
+						return true;
+				}
+				if (t.kind == Type::Kind::Union)
+				{
+					const auto uit = model.unions.find(t.name);
+					if (uit != model.unions.end() && uit->second.contains_secret)
+						return true;
+				}
+				return false;
+			};
+			auto stmt_uses_secret = [&](const auto& self, const Stmt* stmt) -> bool
+			{
+				if (!stmt)
+					return false;
+				if (const auto sit = model.statement_types.find(stmt);
+				    sit != model.statement_types.end()
+				    && type_has_secret(type_has_secret, sit->second))
+					return true;
+				for (const auto& child: stmt->statements)
+					if (self(self, child.get()))
+						return true;
+				for (const auto& arm: stmt->arms)
+					if (self(self, arm.get()))
+						return true;
+				if (self(self, stmt->initializer.get()) || self(self, stmt->iteration.get())
+				    || self(self, stmt->then_branch.get()) || self(self, stmt->else_branch.get()))
+					return true;
+				return false;
+			};
+			for (FunctionProofExplain& fn_rep: model.proof_function_reports)
+			{
+				if (fn_rep.uses_secret_types)
+					continue;
+				const auto fit = model.functions.find(fn_rep.name);
+				if (fit == model.functions.end())
+					continue;
+				if (type_has_secret(type_has_secret, fit->second.return_type))
+				{
+					fn_rep.uses_secret_types = true;
+					continue;
+				}
+				for (const ParameterSymbol& ps: fit->second.parameters)
+					if (type_has_secret(type_has_secret, ps.type))
+					{
+						fn_rep.uses_secret_types = true;
+						break;
+					}
+				if (!fn_rep.uses_secret_types && fit->second.declaration
+				    && stmt_uses_secret(stmt_uses_secret, fit->second.declaration->body.get()))
+					fn_rep.uses_secret_types = true;
+			}
+		}
 		model.diagnostics.insert(
 			model.diagnostics.end(),
 			std::make_move_iterator(verification_proof.diagnostics.begin()),

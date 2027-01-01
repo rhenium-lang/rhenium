@@ -8,9 +8,10 @@ Only the built-in SMT solver (`src/smt/*.rhn`), the standard library (`std/`), t
 
 | Platform | Host Build | Cross-Compile Target | Notes |
 | --- | --- | --- | --- |
-| Linux x86-64 | Primary | Primary | Full toolchain, `make check`, and official release archives |
-| Linux AArch64 | Primary | Primary | Full toolchain, `make check`, and official release archives |
-| macOS (arm64 / x86-64) | In progress | — | GNU Make portability wired (`-dead_strip`, Homebrew LLVM paths); not yet CI-gated |
+| Linux x86-64 | Primary | Primary | Full toolchain, `make check`, and official `STATIC_LLVM=1` release archives |
+| Linux AArch64 | Primary | Primary | Full toolchain, `make check`, and official `STATIC_LLVM=1` release archives |
+| macOS (arm64) | Primary | Primary | Full toolchain, `make check`, and official `STATIC_LLVM=1` release archives (macOS 15+ Apple Silicon; static LLVM + zstd; `rhenium-c-import` loads `libclang.dylib` lazily) |
+| Freestanding 64-bit ELF (`aarch64-none-elf`, `riscv64-unknown-elf`, `x86_64-unknown-none-elf`) | — | Supported | Relocatable `.o` emission with `--no-abort-alloc`, static `--max-stack-bytes`, and `--minimal-tcb` (`noredzone` on bare-metal x86-64) |
 | Windows (MinGW64) | — | Supported | Cross-compilation target for emitted objects and binaries |
 
 ## Prerequisites

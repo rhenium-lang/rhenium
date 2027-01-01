@@ -56,6 +56,7 @@ namespace Rhenium
 		std::string                                      obligation;
 		std::vector<std::pair<std::string, std::string>> counterexample;
 		std::string                                      suggestion;
+		std::string                                      file;
 
 		Diagnostic() = default;
 
@@ -135,6 +136,18 @@ namespace Rhenium
 		const std::vector<Diagnostic>& diagnostics,
 		const std::string&             file_name,
 		std::string_view               source = {}
+	);
+
+	// Appends a valid RFC 8259 JSON string literal with UTF-8 validation (replacing
+	// invalid byte sequences with `\u00XX` escapes) to `out`.
+	void AppendJsonString(std::ostream& out, std::string_view text);
+
+	// Appends a valid RFC 8259 JSON array of serialized diagnostics (`[...]`) to `out`
+	// using classic-locale numeric formatting and UTF-8 string escaping.
+	void AppendDiagnosticsJsonArray(
+		std::ostream&                  out,
+		const std::vector<Diagnostic>& diagnostics,
+		const std::string&             file_name
 	);
 
 	// Self-contained FIPS 180-4 SHA-256 helpers (zero external dependencies) used

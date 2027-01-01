@@ -264,17 +264,21 @@ endif
 LLVM_CPPFLAGS     := $(if $(filter-out /usr/include,$(LLVM_INCDIR)),-isystem $(LLVM_INCDIR))
 LIBCLANG_CPPFLAGS := $(if $(filter-out /usr/include,$(LIBCLANG_INCDIR)),-isystem $(LIBCLANG_INCDIR))
 LLVM_RPATH        := $(if $(strip $(LLVM_LIBDIR)),$(call RPATH_FLAG,$(LLVM_LIBDIR)))
-LIBCLANG_RPATH    := $(if $(strip $(LIBCLANG_LIBDIR)),$(call RPATH_FLAG,$(LIBCLANG_LIBDIR)),$(LLVM_RPATH))
+LIBCLANG_RPATH    := $(if $(and $(filter 1,$(STATIC_LLVM)),$(filter darwin,$(HOST_OS))),,$(if $(strip $(LIBCLANG_LIBDIR)),$(call RPATH_FLAG,$(LIBCLANG_LIBDIR)),$(LLVM_RPATH)))
 
 # Optional static LLVM linking for rheniumc (default: STATIC_LLVM=0 uses dlopen).
 # When STATIC_LLVM=1, compiles codegen with -DRHENIUM_STATIC_LLVM -ffunction-sections -fdata-sections
 # and links rheniumc/rheniumc_stage0 against static LLVM archives (--link-static --libfiles
-# core target passes scalaropts x86 aarch64 + --system-libs) with --gc-sections / -dead_strip.
+# core target passes scalaropts x86 aarch64 [riscv] + --system-libs) with --gc-sections / -dead_strip.
+# On macOS (Darwin), normalizes Homebrew llvm-config flags so static libzstd.a is linked instead
+# of Homebrew dylibs and Homebrew libc++/libunwind/rpath flags never leak into the binary.
 LLVM_STATIC_CPPFLAGS :=
+LLVM_STATIC_RISCV_CPPFLAGS :=
 LLVM_STATIC_CXXFLAGS :=
 LLVM_STATIC_LDFLAGS  :=
 LLVM_STATIC_LIBFILES :=
 LLVM_STATIC_SYSLIBS  :=
+LLVM_STATIC_ZSTD_LIB ?=
 ifeq ($(STATIC_LLVM),1)
   ifeq ($(MAINT_ONLY),0)
     LLVM_STATIC_SRC_OK := $(strip $(shell grep -q RHENIUM_STATIC_LLVM src/LLVMDynamic.h src/LLVMDynamic.cpp 2>/dev/null && echo 1))
@@ -283,28 +287,55 @@ ifeq ($(STATIC_LLVM),1)
     else ifeq ($(strip $(LLVM_CONFIG)),)
       LLVM_STATIC_ERR := STATIC_LLVM=1 requires llvm-config (pass LLVM_CONFIG=...).
     else
+      _LLVM_TARGETS_BUILT := $(strip $(shell "$(LLVM_CONFIG)" --targets-built 2>/dev/null))
+      _LLVM_STATIC_COMPONENTS := core target passes scalaropts x86 aarch64
+      ifneq ($(filter RISCV,$(_LLVM_TARGETS_BUILT)),)
+        _LLVM_RISCV_OK := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 riscv 2>/dev/null)" && [ -n "$$out" ] && { ok=1; for f in $$out; do [ -r "$$f" ] || { ok=0; break; }; done; [ "$$ok" = "1" ]; } && echo 1))
+        ifeq ($(_LLVM_RISCV_OK),1)
+          _LLVM_STATIC_COMPONENTS += riscv
+          LLVM_STATIC_RISCV_CPPFLAGS := -DRHENIUM_LLVM_HAS_RISCV
+        endif
+      endif
       _LLVM_LD_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --ldflags 2>/dev/null)" && printf '%s __OK__' "$$out"))
-      _LLVM_LF_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 2>/dev/null)" && printf '%s __OK__' "$$out"))
-      _LLVM_SYS_RAW := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --system-libs 2>/dev/null)" && printf '%s __OK__' "$$out"))
+      _LLVM_LF_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles $(_LLVM_STATIC_COMPONENTS) 2>/dev/null)" && printf '%s __OK__' "$$out"))
+      _LLVM_SYS_RAW := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --system-libs $(_LLVM_STATIC_COMPONENTS) 2>/dev/null)" && printf '%s __OK__' "$$out"))
       ifeq ($(filter __OK__,$(_LLVM_LD_RAW)),)
         LLVM_STATIC_ERR := STATIC_LLVM=1 failed: "$(LLVM_CONFIG) --ldflags" exited non-zero.
       else ifeq ($(filter __OK__,$(_LLVM_LF_RAW)),)
-        LLVM_STATIC_ERR := STATIC_LLVM=1 failed: "$(LLVM_CONFIG) --link-static --libfiles core target passes scalaropts x86 aarch64" failed (install static LLVM archives or build with STATIC_LLVM=0).
+        LLVM_STATIC_ERR := STATIC_LLVM=1 failed: "$(LLVM_CONFIG) --link-static --libfiles $(_LLVM_STATIC_COMPONENTS)" failed (install static LLVM archives or build with STATIC_LLVM=0).
       else ifeq ($(filter __OK__,$(_LLVM_SYS_RAW)),)
-        LLVM_STATIC_ERR := STATIC_LLVM=1 failed: "$(LLVM_CONFIG) --link-static --system-libs" exited non-zero.
+        LLVM_STATIC_ERR := STATIC_LLVM=1 failed: "$(LLVM_CONFIG) --link-static --system-libs $(_LLVM_STATIC_COMPONENTS)" exited non-zero.
       else
         LLVM_STATIC_LDFLAGS  := $(filter-out __OK__,$(_LLVM_LD_RAW))
         LLVM_STATIC_LIBFILES := $(filter-out __OK__,$(_LLVM_LF_RAW))
         LLVM_STATIC_SYSLIBS  := $(filter-out __OK__,$(_LLVM_SYS_RAW))
-        ifeq ($(LLVM_STATIC_LIBFILES),)
-          LLVM_STATIC_ERR := STATIC_LLVM=1 failed: llvm-config returned an empty static library list.
-        else
-          LLVM_STATIC_OK := 1
+        _LLVM_DARWIN_NORM_OK := 1
+        ifeq ($(HOST_OS),darwin)
+          _LLVM_ZSTD_ARG := $(if $(strip $(LLVM_STATIC_ZSTD_LIB)),--zstd-lib "$(LLVM_STATIC_ZSTD_LIB)")
+          _LLVM_LD_NORM  := $(strip $(shell sh scripts/darwin-static-llvm-flags.sh $(_LLVM_ZSTD_ARG) --ldflags -- $(LLVM_STATIC_LDFLAGS)))
+          _LLVM_SYS_NORM := $(strip $(shell sh scripts/darwin-static-llvm-flags.sh $(_LLVM_ZSTD_ARG) --system-libs -- $(LLVM_STATIC_SYSLIBS)))
+          ifeq ($(filter __OK__,$(_LLVM_LD_NORM)),)
+            _LLVM_DARWIN_NORM_OK := 0
+            LLVM_STATIC_ERR := STATIC_LLVM=1 on macOS failed to normalize LLVM --ldflags via scripts/darwin-static-llvm-flags.sh.
+          else ifeq ($(filter __OK__,$(_LLVM_SYS_NORM)),)
+            _LLVM_DARWIN_NORM_OK := 0
+            LLVM_STATIC_ERR := STATIC_LLVM=1 on macOS failed to normalize LLVM --system-libs (ensure static libzstd.a is available or pass LLVM_STATIC_ZSTD_LIB=/path/to/libzstd.a).
+          else
+            LLVM_STATIC_LDFLAGS := $(filter-out __OK__,$(_LLVM_LD_NORM))
+            LLVM_STATIC_SYSLIBS := $(filter-out __OK__,$(_LLVM_SYS_NORM))
+          endif
+        endif
+        ifeq ($(_LLVM_DARWIN_NORM_OK),1)
+          ifeq ($(LLVM_STATIC_LIBFILES),)
+            LLVM_STATIC_ERR := STATIC_LLVM=1 failed: llvm-config returned an empty static library list.
+          else
+            LLVM_STATIC_OK := 1
+          endif
         endif
       endif
     endif
   endif
-  LLVM_STATIC_CPPFLAGS := -DRHENIUM_STATIC_LLVM
+  LLVM_STATIC_CPPFLAGS := -DRHENIUM_STATIC_LLVM $(LLVM_STATIC_RISCV_CPPFLAGS)
   LLVM_STATIC_CXXFLAGS := -ffunction-sections -fdata-sections
   LLVM_CODEGEN_LDFLAGS := $(LLVM_STATIC_LDFLAGS) $(GC_SECTIONS_LDFLAGS)
   LLVM_CODEGEN_LDLIBS  := $(LLVM_STATIC_LIBFILES) $(LLVM_STATIC_SYSLIBS)
@@ -466,10 +497,10 @@ $(ALL_DIRS):
 
 _SQ     := '
 _SQ_ESC := '\''
-CONFIG_SIG    := CXX=$(CXX)|CC=$(CC)|AR=$(AR)|HOSTCXX=$(HOSTCXX)|HOSTCXXFLAGS=$(HOSTCXXFLAGS)|OPT=$(OPT)|DEBUG=$(DEBUG)|SANITIZE=$(SANITIZE)|STATIC_LLVM=$(STATIC_LLVM)|WERROR=$(WERROR)|ENABLE_C_IMPORT=$(ENABLE_C_IMPORT)|LLVM_INCDIR=$(LLVM_INCDIR)|LLVM_LIBDIR=$(LLVM_LIBDIR)|LIBCLANG_INCDIR=$(LIBCLANG_INCDIR)|LIBCLANG_LIBDIR=$(LIBCLANG_LIBDIR)|CFLAGS=$(CFLAGS)|CXXFLAGS=$(CXXFLAGS)|LDFLAGS=$(LDFLAGS)|EXTRA_CFLAGS=$(EXTRA_CFLAGS)|EXTRA_CXXFLAGS=$(EXTRA_CXXFLAGS)|EXTRA_LDFLAGS=$(EXTRA_LDFLAGS)
+CONFIG_SIG    := CXX=$(CXX)|CC=$(CC)|AR=$(AR)|HOSTCXX=$(HOSTCXX)|HOSTCXXFLAGS=$(HOSTCXXFLAGS)|OPT=$(OPT)|DEBUG=$(DEBUG)|SANITIZE=$(SANITIZE)|STATIC_LLVM=$(STATIC_LLVM)|LLVM_STATIC_RISCV=$(LLVM_STATIC_RISCV_CPPFLAGS)|LLVM_STATIC_ZSTD_LIB=$(LLVM_STATIC_ZSTD_LIB)|WERROR=$(WERROR)|ENABLE_C_IMPORT=$(ENABLE_C_IMPORT)|LLVM_INCDIR=$(LLVM_INCDIR)|LLVM_LIBDIR=$(LLVM_LIBDIR)|LIBCLANG_INCDIR=$(LIBCLANG_INCDIR)|LIBCLANG_LIBDIR=$(LIBCLANG_LIBDIR)|CFLAGS=$(CFLAGS)|CXXFLAGS=$(CXXFLAGS)|LDFLAGS=$(LDFLAGS)|EXTRA_CFLAGS=$(EXTRA_CFLAGS)|EXTRA_CXXFLAGS=$(EXTRA_CXXFLAGS)|EXTRA_LDFLAGS=$(EXTRA_LDFLAGS)
 _CONFIG_SIG_Q := $(subst $(_SQ),$(_SQ_ESC),$(CONFIG_SIG))
 
-STAGE0_CONFIG_SIG    := CXX=$(CXX)|STAGE0_OPT=$(STAGE0_OPT)|STATIC_LLVM=$(STATIC_LLVM)|WERROR=$(WERROR)|LLVM_INCDIR=$(LLVM_INCDIR)|LLVM_LIBDIR=$(LLVM_LIBDIR)|STAGE0_EXTRA_CXXFLAGS=$(STAGE0_EXTRA_CXXFLAGS)|STAGE0_EXTRA_LDFLAGS=$(STAGE0_EXTRA_LDFLAGS)
+STAGE0_CONFIG_SIG    := CXX=$(CXX)|STAGE0_OPT=$(STAGE0_OPT)|STATIC_LLVM=$(STATIC_LLVM)|LLVM_STATIC_RISCV=$(LLVM_STATIC_RISCV_CPPFLAGS)|LLVM_STATIC_ZSTD_LIB=$(LLVM_STATIC_ZSTD_LIB)|WERROR=$(WERROR)|LLVM_INCDIR=$(LLVM_INCDIR)|LLVM_LIBDIR=$(LLVM_LIBDIR)|STAGE0_EXTRA_CXXFLAGS=$(STAGE0_EXTRA_CXXFLAGS)|STAGE0_EXTRA_LDFLAGS=$(STAGE0_EXTRA_LDFLAGS)
 _STAGE0_CONFIG_SIG_Q := $(subst $(_SQ),$(_SQ_ESC),$(STAGE0_CONFIG_SIG))
 
 ifeq ($(NEED_BUILD_DIR),1)
@@ -1325,6 +1356,7 @@ GTEST_SUITES := \
   llvm_loader_error_test \
   compiler_test \
   compiler_cli_test \
+  freestanding_target_test \
   examples_test \
   translation_validator_test \
   translation_validation_codegen_test \
@@ -1418,7 +1450,8 @@ $(eval $(call DEFINE_GTEST,differential_fuzz_test,tests/DifferentialFuzz_test.cp
 $(eval $(call DEFINE_GTEST,foreign_abi_test,tests/ForeignABI_test.cpp,,,$(FRONTEND_LIBS),,,,))
 $(eval $(call DEFINE_GTEST,llvm_loader_error_test,tests/LLVMLoaderError_test.cpp,$(LLVM_STATIC_CPPFLAGS),,$(COMPILER_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),,))
 $(eval $(call DEFINE_GTEST,compiler_test,tests/Compiler_test.cpp,,,$(COMPILER_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),,))
-$(eval $(call DEFINE_GTEST,compiler_cli_test,tests/CompilerCLI_test.cpp,,,$(COMPILER_CLI_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),,))
+$(eval $(call DEFINE_GTEST,compiler_cli_test,tests/CompilerCLI_test.cpp,,,$(COMPILER_CLI_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),$(RHENIUMC_BIN),RHENIUMC_BIN="$(abspath $(RHENIUMC_BIN))"))
+$(eval $(call DEFINE_GTEST,freestanding_target_test,tests/FreestandingTarget_test.cpp,,,$(COMPILER_CLI_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),,))
 $(eval $(call DEFINE_GTEST,examples_test,tests/Examples_test.cpp,,,$(COMPILER_LIB) $(CODEGEN_LIB) $(TV_LIB) $(FMTTER_LIB) $(FRONTEND_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),,))
 $(eval $(call DEFINE_GTEST,translation_validator_test,tests/TranslationValidator_test.cpp,,,$(TV_LIBS),,,,))
 $(eval $(call DEFINE_GTEST,translation_validation_codegen_test,tests/TranslationValidationCodegen_test.cpp,,,$(COMPILER_CLI_LIBS),$(LLVM_CODEGEN_LDFLAGS),$(LLVM_CODEGEN_LDLIBS),,))

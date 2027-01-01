@@ -559,22 +559,24 @@ PROOF_KERNEL_OBJS := $(patsubst src/%.cpp,$(OBJ_SRC_DIR)/%.o,$(PROOF_KERNEL_SRCS
 PROOF_KERNEL_LIB  := $(LIB_DIR)/librhenium_proof_kernel.a
 
 # 2. Solver-independent SMT common layer (typed IR, wire codec, proof checker)
-SMT_COMMON_SRCS := src/SmtCommon.cpp src/SmtProofChecker.cpp src/SmtWire.cpp
+# Heaviest translation units first for parallel critical-path scheduling.
+SMT_COMMON_SRCS := src/SmtProofChecker.cpp src/SmtCommon.cpp src/SmtWire.cpp
 SMT_COMMON_OBJS := $(patsubst src/%.cpp,$(OBJ_SRC_DIR)/%.o,$(SMT_COMMON_SRCS))
 SMT_COMMON_LIB  := $(LIB_DIR)/librhenium_smt_common.a
 
 # 3. Solver-independent frontend core shared between Stage 0 and Stage 2
+# Heaviest translation units first so `make -j` launches them at t=0.
 FRONTEND_CORE_SRCS := \
-  src/DocComments.cpp \
-  src/ForeignABI.cpp \
-  src/Lexer.cpp \
-  src/Literals.cpp \
-  src/ModuleInterface.cpp \
-  src/Parser.cpp \
-  src/ProofCache.cpp \
+  src/VerificationProver.cpp \
   src/Semantics.cpp \
   src/VerificationIR.cpp \
-  src/VerificationProver.cpp
+  src/Parser.cpp \
+  src/ModuleInterface.cpp \
+  src/Lexer.cpp \
+  src/ForeignABI.cpp \
+  src/DocComments.cpp \
+  src/Literals.cpp \
+  src/ProofCache.cpp
 FRONTEND_CORE_OBJS := $(patsubst src/%.cpp,$(OBJ_SRC_DIR)/%.o,$(FRONTEND_CORE_SRCS))
 FRONTEND_CORE_LIB  := $(LIB_DIR)/librhenium_frontend_core.a
 
@@ -785,21 +787,22 @@ STAGE0_LIBS := \
   $(COMPILER_CLI_LIB) $(COMPILER_LIB) $(CODEGEN_LIB) $(TV_LIB) \
   $(FRONTEND_CORE_LIB) $(STAGE0_SMT_OBJ) $(SMT_COMMON_LIB) $(PROOF_KERNEL_LIB)
 
-$(STAGE0_BIN): $(OBJ_SRC_DIR)/rheniumc-main.o $(STAGE0_LIBS) | require-static-llvm $(BIN_DIR)
+# Schedule gen_builtins + heaviest Stage-0 libraries first while preserving exact left-to-right link order.
+$(STAGE0_BIN): $(BUILTINS_CATALOG_INC) $(PROOF_KERNEL_LIB) $(FRONTEND_CORE_LIB) $(CODEGEN_LIB) $(SMT_COMMON_LIB) $(OBJ_SRC_DIR)/rheniumc-main.o $(STAGE0_LIBS) | require-static-llvm $(BIN_DIR)
 	$(call LOG,LD,$@)
-	$(Q)$(CXX) $(STAGE0_LDFLAGS) $(LLVM_CODEGEN_LDFLAGS) $^ $(LLVM_CODEGEN_LDLIBS) -o "$@"
+	$(Q)$(CXX) $(STAGE0_LDFLAGS) $(LLVM_CODEGEN_LDFLAGS) $(OBJ_SRC_DIR)/rheniumc-main.o $(STAGE0_LIBS) $(LLVM_CODEGEN_LDLIBS) -o "$@"
 else
 STAGE0_ALL_SRCS := \
-  src/rheniumc-main.cpp \
-  src/CompilerCLI.cpp \
-  src/Compiler.cpp \
-  src/LLVMCodeGenerator.cpp \
-  src/LLVMDynamic.cpp \
-  src/TranslationValidator.cpp \
+  $(PROOF_KERNEL_SRCS) \
   $(FRONTEND_CORE_SRCS) \
-  src/SmtBackendNone.cpp \
+  src/LLVMCodeGenerator.cpp \
   $(SMT_COMMON_SRCS) \
-  $(PROOF_KERNEL_SRCS)
+  src/TranslationValidator.cpp \
+  src/Compiler.cpp \
+  src/CompilerCLI.cpp \
+  src/LLVMDynamic.cpp \
+  src/SmtBackendNone.cpp \
+  src/rheniumc-main.cpp
 STAGE0_OBJS := $(patsubst src/%.cpp,$(OBJ_STAGE0_DIR)/%.o,$(STAGE0_ALL_SRCS))
 
 $(OBJ_STAGE0_DIR)/%.o: src/%.cpp $(STAGE0_CONFIG_STAMP) | $(OBJ_STAGE0_DIR)
@@ -841,8 +844,8 @@ rhn-missing-output:
 # Verified Rhenium SMT Solver Modules (12 src/smt/*.rhn modules in topological DAG)
 # -------------------------------------------------------------------------
 SMT_MODULES := \
-  status wire sat_cdcl bool_solver bv_aig bv_solver \
-  bigint lia_simplex lia_eval lia_solver uf_array entry
+  status wire sat_cdcl bv_aig bv_solver \
+  bigint lia_simplex lia_eval lia_solver uf_array bool_solver entry
 
 SMT_DEPS_status      :=
 SMT_DEPS_bigint      :=
@@ -924,9 +927,10 @@ FMTTER_CLI_LIBS   := $(FMTTER_CLI_LIB) $(FMTTER_LIBS)
 LSP_LIBS          := $(LSP_LIB) $(FMTTER_LIBS) $(JSON_LIBS)
 C_IMPORTER_LIBS   := $(C_IMPORTER_LIB) $(FRONTEND_LIBS)
 
-$(RHENIUMC_BIN): $(OBJ_SRC_DIR)/rheniumc-main.o $(COMPILER_CLI_LIBS) $(WINDOWS_RES_OBJ) | require-static-llvm $(BIN_DIR)
+# Schedule Stage-1 SMT archive first so `rheniumc_stage0` starts compiling at t=0.
+$(RHENIUMC_BIN): $(SMT_stage1_ARCHIVE) $(OBJ_SRC_DIR)/rheniumc-main.o $(COMPILER_CLI_LIBS) $(WINDOWS_RES_OBJ) | require-static-llvm $(BIN_DIR)
 	$(call LOG,LD,$@)
-	$(Q)$(CXX) $(BASE_LDFLAGS) $(LLVM_CODEGEN_LDFLAGS) $^ $(LLVM_CODEGEN_LDLIBS) -o "$@"
+	$(Q)$(CXX) $(BASE_LDFLAGS) $(LLVM_CODEGEN_LDFLAGS) $(OBJ_SRC_DIR)/rheniumc-main.o $(COMPILER_CLI_LIBS) $(WINDOWS_RES_OBJ) $(LLVM_CODEGEN_LDLIBS) -o "$@"
 
 $(FMT_BIN): $(OBJ_SRC_DIR)/rhenium-fmt-main.o $(FMTTER_CLI_LIBS) $(WINDOWS_RES_OBJ) | $(BIN_DIR)
 	$(call LOG,LD,$@)

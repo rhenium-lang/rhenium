@@ -4378,4 +4378,383 @@ pub EU f4() { return 18446744073709551615; }
 				check_valid_enum_conv("boundary_i128_u128_ok", boundary_ok, false);
 			}
 	}
+
+	TEST(RheniumProofKernel, Sha256DeserScratchReuseFlatKeySetAndNegativeGates)
+		{
+			// 1. KernelSha256 bit-exact equivalence with Rhenium::Sha256 across all SHA-256
+			//    block-padding boundaries (55, 56, 63, 64, 65, 119, 120, 127, 128, 129 bytes)
+			//    and multi-block payloads, plus 1-bit tamper rejection at every offset class.
+			for (std::size_t name_len:
+			     {0u, 1u, 15u, 16u, 17u, 23u, 24u, 25u, 55u, 56u, 63u, 64u, 65u, 119u, 120u,
+			      127u, 128u, 129u, 513u, 4097u})
+			{
+				ProofCertificate cert;
+				cert.module_name.assign(name_len, static_cast<char>('a' + (name_len % 26u)));
+				ObligationCertificate ob;
+				ob.function_id            = FunctionId{0u};
+				ob.block_id               = BlockId{0u};
+				ob.instruction_id         = InstructionId{0u};
+				ob.kind                   = VerificationObligationKind::Assert;
+				ob.witness.kind           = ProofWitnessKind::FarkasTree;
+				ob.witness.farkas.vc_hash = 0x123456789ABCDEF0ULL ^ name_len;
+				ob.witness.farkas.base_constraints = {
+					KernelLinearConstraint{{{0u, 1}}, 5},
+					KernelLinearConstraint{{{0u, -1}}, -6},
+				};
+				KernelProofNode leaf;
+				leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+				leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+				ob.witness.farkas.nodes = {leaf};
+				cert.obligations.push_back(ob);
+
+				const std::vector<std::uint8_t> bytes = SerializeProofCertificate(cert);
+				ASSERT_GE(bytes.size(), 40u);
+				// Independent SHA-256 trailer check against Rhenium::Sha256!
+				const auto ref_digest = Sha256(bytes.data(), bytes.size() - 32u);
+				EXPECT_EQ(
+					std::memcmp(ref_digest.data(), bytes.data() + bytes.size() - 32u, 32u), 0
+				) << "KernelSha256 diverged from Rhenium::Sha256 at name_len=" << name_len;
+
+				// Round-trip + determinism.
+				std::string err;
+				const auto  dec = DeserializeProofCertificate(bytes.data(), bytes.size(), err);
+				ASSERT_TRUE(dec.has_value()) << err;
+				EXPECT_EQ(SerializeProofCertificate(*dec), bytes);
+
+				// 1-bit flip in header, payload, and digest trailer MUST all be rejected.
+				for (std::size_t flip_pos:
+				     {std::size_t{0u}, bytes.size() / 2u, bytes.size() - 33u, bytes.size() - 1u})
+				{
+					std::vector<std::uint8_t> tampered = bytes;
+					tampered[flip_pos] ^= 0x01u;
+					std::string terr;
+					EXPECT_FALSE(
+						DeserializeProofCertificate(tampered.data(), tampered.size(), terr)
+							.has_value()
+					) << "1-bit flip at " << flip_pos << " unexpectedly accepted";
+				}
+			}
+
+			// 2. Truncated wire payloads with freshly recomputed SHA-256 MUST fail cleanly
+			//    across ReadTermPairs, ReadU32Vec, ReadU64Vec, and trailing-byte gates.
+			{
+				ProofCertificate cert;
+				cert.module_name = "trunc_test";
+				// Obligation 0: FarkasTree (exercises ReadTermPairs & Constraint)
+				ObligationCertificate ob0;
+				ob0.function_id            = FunctionId{0u};
+				ob0.instruction_id         = InstructionId{0u};
+				ob0.kind                   = VerificationObligationKind::Assert;
+				ob0.witness.kind           = ProofWitnessKind::FarkasTree;
+				ob0.witness.farkas.vc_hash = 42u;
+				ob0.witness.farkas.base_constraints = {
+					KernelLinearConstraint{{{0u, 1}}, 0},
+					KernelLinearConstraint{{{0u, -1}}, -1},
+				};
+				KernelProofNode leaf;
+				leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+				leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+				ob0.witness.farkas.nodes = {leaf};
+				cert.obligations.push_back(ob0);
+				// Obligation 1: RupProof (exercises ReadU32Vec)
+				ObligationCertificate ob1;
+				ob1.function_id                 = FunctionId{0u};
+				ob1.instruction_id              = InstructionId{1u};
+				ob1.kind                        = VerificationObligationKind::Assert;
+				ob1.witness.kind                = ProofWitnessKind::RupProof;
+				ob1.witness.rup.num_vars        = 1u;
+				ob1.witness.rup.vc_hash         = 43u;
+				ob1.witness.rup.initial_clauses = {{1u, {0u}}, {2u, {1u}}};
+				ob1.witness.rup.steps           = {{false, 3u, {}, {1u, 2u}}};
+				cert.obligations.push_back(ob1);
+				// Obligation 2: EnumMembership (exercises ReadU64Vec)
+				ObligationCertificate ob2;
+				ob2.function_id              = FunctionId{0u};
+				ob2.instruction_id           = InstructionId{2u};
+				ob2.kind                     = VerificationObligationKind::ConversionProducesValidEnum;
+				ob2.witness.kind             = ProofWitnessKind::EnumMembership;
+				ob2.witness.enum_interval    = {0, 2};
+				ob2.witness.target_bit_width = 32u;
+				ob2.witness.enum_cases       = {0u, 1u, 2u};
+				cert.obligations.push_back(ob2);
+
+				const std::vector<std::uint8_t> full = SerializeProofCertificate(cert);
+				ASSERT_GT(full.size(), 44u);
+				// Re-sign every truncated prefix with a valid SHA-256 trailer to test parser gates.
+				for (std::size_t cut = 4u; cut < full.size() - 32u; cut += 7u)
+				{
+					std::vector<std::uint8_t> trunc(full.begin(), full.begin() + cut);
+					const auto                dig = Sha256(trunc.data(), trunc.size());
+					trunc.insert(trunc.end(), dig.begin(), dig.end());
+					std::string err;
+					EXPECT_FALSE(
+						DeserializeProofCertificate(trunc.data(), trunc.size(), err).has_value()
+					) << "truncated cert of payload len " << cut << " was accepted";
+				}
+				// Extra trailing byte with valid SHA-256 MUST also be rejected.
+				{
+					std::vector<std::uint8_t> extra(full.begin(), full.end() - 32u);
+					extra.push_back(0x00u);
+					const auto dig = Sha256(extra.data(), extra.size());
+					extra.insert(extra.end(), dig.begin(), dig.end());
+					std::string err;
+					EXPECT_FALSE(
+						DeserializeProofCertificate(extra.data(), extra.size(), err).has_value()
+					);
+				}
+			}
+
+			// 3. FlatObligationKeySet rehash (> 300 distinct obligations) + duplicate rejection
+			//    + FarkasVerifyScratch reuse across dense, sparse (var >= 65536), valid, and
+			//    forged obligations (zero cross-obligation scratch contamination!).
+			{
+				ProofCertificate cert;
+				cert.module_name = "scratch_and_keyset";
+				constexpr std::uint32_t kN = 320u;
+				for (std::uint32_t i = 0u; i < kN; ++i)
+				{
+					ObligationCertificate ob;
+					ob.function_id            = FunctionId{i / 64u};
+					ob.instruction_id         = InstructionId{i % 64u};
+					ob.kind                   = VerificationObligationKind::Assert;
+					ob.clause_index           = 0u;
+					ob.witness.kind           = ProofWitnessKind::FarkasTree;
+					ob.witness.farkas.vc_hash = 1000u + i;
+					// Alternate dense variables and sparse variables (>= 65536).
+					const std::uint32_t v = (i % 2u == 0u) ? (i % 17u) : (100000u + i * 37u);
+					ob.witness.farkas.base_constraints = {
+						KernelLinearConstraint{{{v, 1}}, static_cast<KernelInt128>(i)},
+						KernelLinearConstraint{{{v, -1}}, -static_cast<KernelInt128>(i) - 1},
+					};
+					KernelProofNode leaf;
+					leaf.kind               = KernelProofNode::Kind::FarkasLeaf;
+					leaf.farkas.multipliers = {{0u, 1}, {1u, 1}};
+					ob.witness.farkas.nodes = {leaf};
+					cert.obligations.push_back(std::move(ob));
+				}
+
+				KernelVerifyOptions strict;
+				strict.strict_kernel = true;
+				const KernelVerifyResult ok_res = VerifyStandaloneCertificate(cert, strict);
+				EXPECT_TRUE(ok_res.ok);
+				EXPECT_EQ(ok_res.farkas_verified, kN);
+				EXPECT_EQ(ok_res.domain_step_present, 0u);
+
+				// Duplicate obligation key after rehash MUST be rejected!
+				ProofCertificate dup_cert = cert;
+				dup_cert.obligations.push_back(cert.obligations[17u]);
+				EXPECT_FALSE(VerifyStandaloneCertificate(dup_cert, strict).ok);
+
+				// Inject a forged sparse leaf (non-cancelling variable) right after 320 valid
+				// leaves sharing the same `FarkasVerifyScratch` -> MUST reject!
+				ProofCertificate bad_cert = cert;
+				ObligationCertificate forged = cert.obligations.back();
+				forged.instruction_id = InstructionId{999u};
+				forged.witness.farkas.base_constraints[1].terms[0].second = -2;
+				bad_cert.obligations.push_back(std::move(forged));
+				const KernelVerifyResult bad_res = VerifyStandaloneCertificate(bad_cert, strict);
+				EXPECT_FALSE(bad_res.ok);
+				EXPECT_EQ(bad_res.rejected_obligations, 1u);
+
+				// DomainStep MUST remain strictly rejected under `--minimal-tcb`.
+				ProofCertificate dom_cert = cert;
+				ObligationCertificate dom;
+				dom.function_id       = FunctionId{9u};
+				dom.instruction_id    = InstructionId{0u};
+				dom.kind              = VerificationObligationKind::Assert;
+				dom.witness.kind      = ProofWitnessKind::DomainStep;
+				dom.witness.rule_name = "untrusted_rule";
+				dom_cert.obligations.push_back(std::move(dom));
+				EXPECT_FALSE(VerifyStandaloneCertificate(dom_cert, strict).ok);
+			}
+
+			// 4. AtomEntailmentCtx + PropagateLinearBounds negative soundness:
+			//    equality chains and tight off-by-one bounds MUST NOT over-entail!
+			{
+				const std::string tight_neg = R"rhn(
+module kernel_tight_neg;
+pub void off_by_one(u32 a, u32 b, u32 c)
+requires a <= 1000 && b <= 1000 && c <= 1000
+requires a == b && b <= c + 1
+{
+    assert a <= c;
+}
+)rhn";
+				ParseResult p = Parser(tight_neg).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics));
+				ProofOptions po;
+				po.strict_kernel = true;
+				Prover().Prove(*p.module, s, po);
+				EXPECT_TRUE(HasErrors(s.diagnostics));
+				EXPECT_FALSE(s.proof_complete);
+			}
+
+			// 5. EvalPureIrFunction `wrap_int` 128-bit unsigned / signed wrapping soundness:
+			//    (a) `u128` (`bw=128, is_signed=false`) wrapping underflow `0 -% 1` MUST fail
+			//        closed rather than aliasing signed `-1` and folding `0 -% 1 < 0` to true!
+			//    (b) Valid signed `i8` wrapping (`127 +% 1 == -128`) still evaluates accurately.
+			{
+				const std::string src = R"rhn(
+module kernel_wrap_int_test;
+u64 pure_underflow_is_neg() {
+    wrapping {
+        const u64 z = 0;
+        const u64 o = 1;
+        const u64 d = z - o;
+        if (d < z) {
+            return 1;
+        }
+        return 0;
+    }
+}
+void bad_u128_wrap_check() {
+    assert pure_underflow_is_neg() == 1;
+}
+)rhn";
+				ParseResult p = Parser(src).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics));
+				VerificationBuildResult built = BuildVerificationIR(*p.module, s);
+				ASSERT_FALSE(HasErrors(built.diagnostics));
+				VerificationModule mod = std::move(built.module);
+				ASSERT_EQ(mod.functions.size(), 2u);
+				// Promote `u64` type to `u128` (`bw=128, is_signed=false`) in the IR.
+				bool promoted = false;
+				for (auto& ty: mod.types)
+					if (ty.kind == VerificationTypeKind::Integer && ty.bit_width == 64u
+					    && !ty.is_signed)
+					{
+						ty.bit_width = 128u;
+						promoted     = true;
+					}
+				ASSERT_TRUE(promoted);
+
+				const auto&   fn = mod.functions[1];
+				InstructionId assert_iid;
+				BlockId       assert_bid;
+				for (std::uint32_t i = 0; i < fn.instructions.size(); ++i)
+					if (fn.instructions[i].operation == VerificationOperation::Assert)
+					{
+						assert_iid = InstructionId{i};
+						assert_bid = fn.instructions[i].block;
+					}
+				ASSERT_TRUE(assert_iid.IsValid());
+
+				ProofCertificate cert;
+				cert.ir_hash = ComputeVerificationIRHash(mod);
+				ObligationCertificate ob;
+				ob.function_id                 = fn.id;
+				ob.block_id                    = assert_bid;
+				ob.instruction_id              = assert_iid;
+				ob.kind                        = VerificationObligationKind::Assert;
+				ob.witness.kind                = ProofWitnessKind::RupProof;
+				ob.witness.has_ir_bindings     = true;
+				ob.witness.rup.num_vars        = 1;
+				ob.witness.rup.vc_hash         = 777;
+				ob.witness.rup.initial_clauses = {{1u, {}}};
+				ob.witness.rup.steps           = {};
+				cert.obligations.push_back(ob);
+
+				KernelVerifyOptions strict;
+				strict.strict_kernel     = true;
+				strict.check_ir_coverage = false;
+				EXPECT_FALSE(VerifyProofCertificate(mod, cert, strict).ok)
+					<< "u128 wrapping underflow 0 -% 1 MUST fail closed, never alias -1 < 0";
+
+				// (b) Signed `i8` wrapping (`127 +% 1 == -128`) and signed `i128` wrapping
+				//     (`0 -% 1 == -1`) evaluate accurately in `EvalPureIrFunction::wrap_int`,
+				//     while a wrong signed-wrap claim (`127 +% 1 == 127`) is rejected!
+				auto check_pure_const_assert = [](const std::string& rhn_src,
+				                                  bool               promote_i64_to_i128) -> bool
+				{
+					ParseResult sp = Parser(rhn_src).ParseModule();
+					EXPECT_FALSE(HasErrors(sp.diagnostics));
+					SemanticModel ss = TypeChecker().Check(*sp.module);
+					EXPECT_FALSE(HasErrors(ss.diagnostics));
+					VerificationBuildResult sb = BuildVerificationIR(*sp.module, ss);
+					EXPECT_FALSE(HasErrors(sb.diagnostics));
+					VerificationModule smod = std::move(sb.module);
+					if (promote_i64_to_i128)
+					{
+						for (auto& ty: smod.types)
+							if (ty.kind == VerificationTypeKind::Integer && ty.bit_width == 64u
+							    && ty.is_signed)
+								ty.bit_width = 128u;
+					}
+					const auto&   sfn = smod.functions.back();
+					InstructionId sai;
+					BlockId       sab;
+					for (std::uint32_t i = 0; i < sfn.instructions.size(); ++i)
+						if (sfn.instructions[i].operation == VerificationOperation::Assert)
+						{
+							sai = InstructionId{i};
+							sab = sfn.instructions[i].block;
+						}
+					EXPECT_TRUE(sai.IsValid());
+					ProofCertificate scert;
+					scert.ir_hash = ComputeVerificationIRHash(smod);
+					ObligationCertificate sob;
+					sob.function_id                 = sfn.id;
+					sob.block_id                    = sab;
+					sob.instruction_id              = sai;
+					sob.kind                        = VerificationObligationKind::Assert;
+					sob.witness.kind                = ProofWitnessKind::RupProof;
+					sob.witness.has_ir_bindings     = true;
+					sob.witness.rup.num_vars        = 1;
+					sob.witness.rup.vc_hash         = 778;
+					sob.witness.rup.initial_clauses = {{1u, {}}};
+					sob.witness.rup.steps           = {};
+					scert.obligations.push_back(sob);
+					KernelVerifyOptions sstrict;
+					sstrict.strict_kernel     = true;
+					sstrict.check_ir_coverage = false;
+					return VerifyProofCertificate(smod, scert, sstrict).ok;
+				};
+				EXPECT_TRUE(check_pure_const_assert(R"rhn(
+module kernel_signed_wrap_ok;
+i8 pure_i8_wrap() {
+    wrapping {
+        const i8 a = 127;
+        const i8 b = 1;
+        return a + b;
+    }
+}
+void ok_signed_wrap() {
+    assert pure_i8_wrap() == -128;
+}
+)rhn",
+				                                    false));
+				EXPECT_FALSE(check_pure_const_assert(R"rhn(
+module kernel_signed_wrap_bad;
+i8 pure_i8_wrap() {
+    wrapping {
+        const i8 a = 127;
+        const i8 b = 1;
+        return a + b;
+    }
+}
+void bad_signed_wrap() {
+    assert pure_i8_wrap() == 127;
+}
+)rhn",
+				                                     false));
+				EXPECT_TRUE(check_pure_const_assert(R"rhn(
+module kernel_i128_wrap_ok;
+i64 pure_i128_sub() {
+    wrapping {
+        const i64 a = 0;
+        const i64 b = 1;
+        return a - b;
+    }
+}
+void ok_i128_wrap() {
+    assert pure_i128_sub() == -1;
+}
+)rhn",
+				                                    true));
+			}
+		}
 }  // namespace

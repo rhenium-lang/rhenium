@@ -1803,27 +1803,41 @@ modifies reply, w
     return !w.overflow;
 }
 
-/// Top-level solver for `QF_UF`, `QF_AUFBV`, `QF_AUFLIA`, and bounded `ForallRange`.
-pub u32 solve_uf_array_query(
+/// Parameterized UF/Array lowering + sub-solver dispatch for 2-tier adaptive arena sizing.
+u32 solve_uf_array_with_caps(
     const u8[] query,
     const wire.QueryView qv,
     u32 mode,
+    usize lv_max,
+    usize ln_cap,
+    usize la_cap,
+    usize ll_cap,
+    usize lp_cap,
+    usize br_cap,
+    usize ua_cap,
+    usize sub_qcap,
+    usize min_sub_rcap,
+    bool allow_retry,
     u8[] reply,
+    out bool needs_retry,
     out status.Fuel fuel
 )
 requires reply.len >= 64
-modifies reply, fuel
+requires qv.var_count <= 512 && qv.node_count <= 4096
+requires lv_max >= 1 && lv_max <= 1024
+requires ln_cap >= 1 && ln_cap <= 8192
+requires la_cap >= 1 && la_cap <= 32_768
+requires ll_cap >= 1 && ll_cap <= 16_384
+requires lp_cap >= 1 && lp_cap <= 4096
+requires br_cap >= 1 && br_cap <= 256
+requires ua_cap >= 1 && ua_cap <= 256
+requires sub_qcap >= 64 && sub_qcap <= 524_288
+requires min_sub_rcap >= 64 && min_sub_rcap <= 65_536
+modifies reply, needs_retry, fuel
 {
-    if (mode != MODE_AUFBV && mode != MODE_AUFLIA) {
-        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_UNSUPPORTED_THEORY, fuel.used, 0, 0, 0, 0, 0, 64);
-        return status.TRANSPORT_OK;
-    }
-    if (qv.var_count > 512 || qv.node_count > 4096) {
-        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
-        return status.TRANSPORT_OK;
-    }
-
-    const usize v_cap = 512;
+    needs_retry = false;
+    const usize v_cap = usize(qv.var_count) + 1;
+    const usize memo_cap = usize(qv.node_count) + 1;
     u32[v_cap] orig_var_to_lvar else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
     u32[v_cap] arr_default_lvar else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
     u32[32] known_idx_nodes;
@@ -1831,14 +1845,6 @@ modifies reply, fuel
     u32[16] skolem_lvars;
 
     const usize s_cap = 64;
-    const usize lv_max = 1024;
-    const usize ln_cap = 8192;
-    const usize la_cap = 32_768;
-    const usize ll_cap = 16_384;
-    const usize lp_cap = 4096;
-    const usize br_cap = 256;
-    const usize ua_cap = 256;
-    const usize memo_cap = 4096;
     LSortRec[s_cap] lsorts else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
     LVarRec[lv_max] lvars else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
     LNodeRec[ln_cap] lnodes else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
@@ -2129,15 +2135,22 @@ modifies reply, fuel
     }
 
     if (bm.overflow) {
+        if (allow_retry) {
+            needs_retry = true;
+            return status.TRANSPORT_OK;
+        }
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
 
     // 5. Serialize lowered RSMT v1 packet and dispatch directly to `bv_solver` or `lia_solver`!
-    const usize sub_qcap = 524_288;
     u8[sub_qcap] sub_query else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
     usize sub_qlen = 0;
     if (!serialize_lowered_rsmt(bm, qv.vc_hash, goal_lnode, lsorts, lvars, lnodes, largs, llits, lprems, sub_query, sub_qlen)) {
+        if (allow_retry) {
+            needs_retry = true;
+            return status.TRANSPORT_OK;
+        }
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
@@ -2155,7 +2168,7 @@ modifies reply, fuel
 
     // Allocate scratch reply for sub-solver so we can pass through UNSAT proofs untouched
     // and cleanly reconstruct SAT models (with Array overrides + UF tables) into `reply`.
-    const usize sub_rcap = reply.len >= 65_536 ? reply.len : 65_536;
+    const usize sub_rcap = reply.len >= min_sub_rcap ? reply.len : min_sub_rcap;
     u8[sub_rcap] sub_reply else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
 
     u32 rc = status.TRANSPORT_OK;
@@ -2286,11 +2299,11 @@ modifies reply, fuel
     }
 
     // On SAT: decode lowered scalar assignment and reconstruct full Array + UF + scalar model!
-    if (sub_verdict == status.VERDICT_SAT && bm.var_cnt <= 1024) {
-        const usize lv_cap = 1024;
-        u64[lv_cap] lv_lo else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-        u64[lv_cap] lv_hi else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-        if (decode_lowered_model(sub_reply, sub_moff, sub_mlen, bm.var_cnt, lv_lo, lv_hi)) {
+    if (sub_verdict == status.VERDICT_SAT && usize(bm.var_cnt) <= lv_max) {
+        u64[lv_max] lv_lo else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+        u64[lv_max] lv_hi else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+        if (usize(bm.var_cnt) <= lv_lo.len && lv_lo.len == lv_hi.len
+            && decode_lowered_model(sub_reply, sub_moff, sub_mlen, bm.var_cnt, lv_lo, lv_hi)) {
             wire.ReplyWriter mw = { .pos = 64, .cap = reply.len, .overflow = false };
             if (write_reconstructed_model(
                     query, qv, bm, orig_var_to_lvar, arr_default_lvar,
@@ -2308,4 +2321,45 @@ modifies reply, fuel
 
     wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, sub_reason, fuel.used, 0, 0, 0, 0, 0, sub_req >= 64 ? sub_req : 64);
     return status.TRANSPORT_OK;
+}
+
+/// Top-level solver for `QF_UF`, `QF_AUFBV`, `QF_AUFLIA`, and bounded `ForallRange`.
+pub u32 solve_uf_array_query(
+    const u8[] query,
+    const wire.QueryView qv,
+    u32 mode,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies reply, fuel
+{
+    if (mode != MODE_AUFBV && mode != MODE_AUFLIA) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_UNSUPPORTED_THEORY, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+    if (qv.var_count > 512 || qv.node_count > 4096) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    bool needs_retry = false;
+    // Tier 1: compact arenas (~60 KiB instead of 1.1 MiB) for typical UF/Array queries.
+    if (qv.node_count <= 256 && qv.var_count <= 64) {
+        const u32 rc1 = solve_uf_array_with_caps(
+            query, qv, mode,
+            128, 512, 2048, 1024, 256, 64, 64, 32_768, 16_384, true,
+            reply, needs_retry, fuel
+        );
+        if (!needs_retry) {
+            return rc1;
+        }
+    }
+
+    // Tier 2: full capacity fallback (exact original limits).
+    return solve_uf_array_with_caps(
+        query, qv, mode,
+        1024, 8192, 32_768, 16_384, 4096, 256, 256, 524_288, 65_536, false,
+        reply, needs_retry, fuel
+    );
 }

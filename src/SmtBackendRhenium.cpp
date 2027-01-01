@@ -4,7 +4,9 @@
 #include "rhenium_smt.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,27 +35,49 @@ namespace Rhenium
 				if (!EncodeSmtQueryWire(query, canonical.hash, wire_query, canonical_vars, err))
 					return res;
 
-				// Bounded progressive workspace & reply buffer sizing (max 16 MiB work, 8 MiB reply).
-				std::size_t work_words  = 65536u;   // 256 KiB initial workspace
-				std::size_t reply_bytes = 65536u;   // 64 KiB initial reply buffer
-				constexpr std::size_t kMaxReplyBytes = 8u * 1024u * 1024u;
+				// Compact stack-allocated work buffer + reusable thread-local 64 KiB reply buffer
+				// (zero heap allocation and zero 64 KiB memset per query in the common path;
+				// grows up to 8 MiB only on `ReplyBufferExhausted`, then shrinks back if > 256 KiB).
+				std::array<std::uint32_t, 64>          work{};
+				static thread_local std::vector<std::uint8_t> tls_reply;
+				constexpr std::size_t                  kInitReplyBytes   = 65536u;
+				constexpr std::size_t                  kRetainReplyBytes = 262144u;
+				constexpr std::size_t                  kMaxReplyBytes    = 8u * 1024u * 1024u;
+				if (tls_reply.size() < kInitReplyBytes)
+					tls_reply.assign(kInitReplyBytes, 0u);
+				std::size_t reply_bytes = kInitReplyBytes;
+
+				struct ReplyShrinkGuard
+				{
+					std::vector<std::uint8_t>& buf;
+					~ReplyShrinkGuard()
+					{
+						if (buf.size() > kRetainReplyBytes)
+						{
+							buf.resize(kInitReplyBytes);
+							buf.shrink_to_fit();
+						}
+					}
+				} shrink_guard{tls_reply};
 
 				DecodedSmtReply           decoded;
 				std::vector<std::uint8_t> raw_reply_slice;
 				bool                      got_reply = false;
 
-				for (unsigned attempt = 0; attempt < 5u; ++attempt)
+				for (unsigned attempt = 0; attempt < 6u; ++attempt)
 				{
-					std::vector<std::uint32_t> work(work_words, 0u);
-					std::vector<std::uint8_t>  reply(reply_bytes, 0u);
+					if (tls_reply.size() < reply_bytes)
+						tls_reply.resize(reply_bytes, 0u);
+					std::memset(tls_reply.data(), 0, kWireHeaderBytes);
+					std::uint8_t* const reply_ptr = tls_reply.data();
 
 					const std::uint32_t status = rhn_smt_solve(
 						wire_query.data(),
 						wire_query.size(),
 						work.data(),
 						work.size(),
-						reply.data(),
-						reply.size(),
+						reply_ptr,
+						reply_bytes,
 						rlimit
 					);
 					if (status != static_cast<std::uint32_t>(SmtWireTransportStatus::Ok))
@@ -61,8 +85,8 @@ namespace Rhenium
 
 					err.clear();
 					if (!DecodeSmtReplyWire(
-							reply.data(),
-							reply.size(),
+							reply_ptr,
+							reply_bytes,
 							query,
 							canonical_vars,
 							canonical.hash,
@@ -71,7 +95,7 @@ namespace Rhenium
 						))
 						return res;
 
-					// Fixed-capacity scratch inside `src/smt/*.rhn` does not scale with `work_words`;
+					// Fixed-capacity scratch inside `src/smt/*.rhn` does not scale with `work`;
 					// only retry when `reply_bytes` was insufficient for the serialized model/proof.
 					if (decoded.verdict == SmtWireVerdict::Unknown
 					    && decoded.reason == SmtWireReason::ReplyBufferExhausted
@@ -83,15 +107,15 @@ namespace Rhenium
 						reply_bytes = std::min(next, kMaxReplyBytes);
 						continue;
 					}
-					if (reply.size() >= kWireHeaderBytes)
+					if (reply_bytes >= kWireHeaderBytes)
 					{
 						const std::uint32_t total =
-							static_cast<std::uint32_t>(reply[8])
-							| (static_cast<std::uint32_t>(reply[9]) << 8u)
-							| (static_cast<std::uint32_t>(reply[10]) << 16u)
-							| (static_cast<std::uint32_t>(reply[11]) << 24u);
-						if (total >= kWireHeaderBytes && total <= reply.size())
-							raw_reply_slice.assign(reply.begin(), reply.begin() + total);
+							static_cast<std::uint32_t>(reply_ptr[8])
+							| (static_cast<std::uint32_t>(reply_ptr[9]) << 8u)
+							| (static_cast<std::uint32_t>(reply_ptr[10]) << 16u)
+							| (static_cast<std::uint32_t>(reply_ptr[11]) << 24u);
+						if (total >= kWireHeaderBytes && total <= reply_bytes)
+							raw_reply_slice.assign(reply_ptr, reply_ptr + total);
 					}
 					got_reply = true;
 					break;

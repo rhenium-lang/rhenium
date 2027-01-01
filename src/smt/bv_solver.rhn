@@ -1360,28 +1360,32 @@ u32 solve_bv_inner(
     u32[] cnf_lits,
     u8[] model_assign,
     u8[] reply,
+    out bool need_full,
     out status.Fuel fuel
 )
 requires reply.len >= 64
-modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, live, node_sat_var, roots, cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, live, node_sat_var, roots, cl_off, cl_len, cnf_lits, model_assign, reply, need_full, fuel
 {
+    need_full = false;
     if (qv.var_count > 4096 || qv.node_count > 16_384 || qv.premise_count > 8192
         || usize(qv.var_count) > var_spans.len || usize(qv.node_count) > node_spans.len
         || node_spans.len != node_bool_lit.len || bit_pool.len > 4_194_304
         || aig_nodes.len < 16 || aig_nodes.len > 131_072
         || live.len != aig_nodes.len || node_sat_var.len != aig_nodes.len
-        || hash_tab.len != 262_144
+        || hash_tab.len < 16 || hash_tab.len > 262_144
+        || (hash_tab.len & (hash_tab.len - 1)) != 0
         || roots.len > 65_536 || usize(qv.premise_count) + 1 > roots.len
         || cl_off.len != cl_len.len || cl_off.len > 1_048_576
-        || cnf_lits.len > 4_194_304 || model_assign.len < 131_072) {
+        || cnf_lits.len > 4_194_304 || model_assign.len < aig_nodes.len) {
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_INTERNAL_INVARIANT, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
 
-    const u32 ht_mask = 262_143;
-    for (usize i = 0; i < 262_144; i++)
-    invariant i <= 262_144
-    decreases 262_144 - i
+    const usize ht_len = hash_tab.len;
+    const u32 ht_mask = u32(ht_len - 1);
+    for (usize i = 0; i < ht_len; i++)
+    invariant i <= ht_len
+    decreases ht_len - i
     {
         hash_tab[i] = bv_aig.AIG_EMPTY_SLOT;
     }
@@ -1405,6 +1409,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         const u32 w = sr.kind == status.SORT_BOOL ? 1 : (sr.param0 <= 128 && sr.param0 > 0 ? sr.param0 : 1);
         const BvSpan sp = alloc_bv(bit_pool, bit_used, w, oom);
         if (oom) {
+            need_full = true;
             wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
             return status.TRANSPORT_OK;
         }
@@ -1418,6 +1423,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         }
         var_spans[usize(vi)] = sp;
         if (aig_st.overflow) {
+            need_full = true;
             wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
             return status.TRANSPORT_OK;
         }
@@ -1440,6 +1446,9 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
                 bit_pool, bit_used, aig_nodes, hash_tab, ht_mask, aig_st,
                 roots, root_count, div_cache, div_cache_used, oom
             )) {
+            if (oom || aig_st.overflow) {
+                need_full = true;
+            }
             const u32 rcode = (oom || aig_st.overflow) ? status.REASON_WORKSPACE_EXHAUSTED : status.REASON_UNSUPPORTED_OP;
             wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, rcode, fuel.used, 0, 0, 0, 0, 0, 64);
             return status.TRANSPORT_OK;
@@ -1457,6 +1466,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
             return status.TRANSPORT_MALFORMED_QUERY;
         }
         if (usize(root_count) >= roots.len) {
+            need_full = true;
             wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
             return status.TRANSPORT_OK;
         }
@@ -1464,6 +1474,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         root_count += 1;
     }
     if (qv.goal_node >= qv.node_count || usize(root_count) >= roots.len) {
+        need_full = true;
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
@@ -1479,10 +1490,12 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
             live, node_sat_var, cl_off, cl_len, cnf_lits,
             sat_num_vars, sat_n_cl, sat_n_lits
         )) {
+        need_full = true;
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
     if (usize(sat_num_vars) > model_assign.len) {
+        need_full = true;
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
@@ -1660,7 +1673,56 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
     return status.TRANSPORT_OK;
 }
 
-/// Public QF_BV entrypoint: allocates bounded fallible arenas and invokes `solve_bv_inner`.
+u32 solve_bv_with_caps(
+    const u8[] query,
+    const wire.QueryView qv,
+    usize r_cap,
+    usize aig_cap,
+    usize ht_cap,
+    usize bit_cap,
+    usize cl_cap,
+    usize lit_cap,
+    u8[] reply,
+    out bool need_full,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+requires qv.var_count <= 4096 && qv.node_count <= 16_384 && qv.premise_count <= 8192
+requires r_cap >= 1 && r_cap <= 16_384
+requires aig_cap >= 16 && aig_cap <= 131_072
+requires ht_cap >= 16 && ht_cap <= 262_144
+requires bit_cap >= 64 && bit_cap <= 524_288
+requires cl_cap >= 64 && cl_cap <= 393_216
+requires lit_cap >= 192 && lit_cap <= 1_179_648
+modifies reply, need_full, fuel
+{
+    need_full = false;
+    const usize v_cap = qv.var_count > 0 ? usize(qv.var_count) : 1;
+    const usize n_cap = usize(qv.node_count);
+
+    BvSpan[v_cap] var_spans else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    BvSpan[n_cap] node_spans else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[n_cap] node_bool_lit else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[bit_cap] bit_pool else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    bv_aig.AigNode[aig_cap] aig_nodes else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[ht_cap] hash_tab else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[aig_cap] live else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[aig_cap] node_sat_var else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[r_cap] roots else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[cl_cap] cl_off else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[cl_cap] cl_len else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u32[lit_cap] cnf_lits else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+    u8[aig_cap] model_assign else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
+
+    return solve_bv_inner(
+        query, qv, var_spans, node_spans, node_bool_lit, bit_pool,
+        aig_nodes, hash_tab, live, node_sat_var, roots,
+        cl_off, cl_len, cnf_lits, model_assign, reply, need_full, fuel
+    );
+}
+
+/// Public QF_BV entrypoint: 3-tier adaptive arena sizing (~240 KiB fast path + 13 MiB full fallback).
+/// Escalates ONLY on BV bit-blasting/AIG/CNF arena exhaustion (never re-runs CDCL on CDCL limits).
 pub u32 solve_bv_query(
     const u8[] query,
     const wire.QueryView qv,
@@ -1675,32 +1737,34 @@ modifies reply, fuel
         return status.TRANSPORT_OK;
     }
 
-    const usize v_cap = qv.var_count > 0 ? usize(qv.var_count) : 1;
-    const usize n_cap = usize(qv.node_count);
-    const usize r_cap = usize(qv.premise_count) + 4096;
-    const usize aig_cap = 131_072;
-    const usize bit_cap = 524_288;
-    const usize cl_cap = 393_216;
-    const usize lit_cap = 1_179_648;
+    if (qv.node_count <= 256) {
+        const status.Fuel saved_fuel = fuel;
+        bool need_full = false;
+        const usize r1 = usize(qv.premise_count) + 512;
+        const u32 rc1 = solve_bv_with_caps(
+            query, qv, r1, 2048, 4096, 8192, 8192, 24_576, reply, need_full, fuel
+        );
+        if (rc1 != status.TRANSPORT_OK || !need_full) {
+            return rc1;
+        }
+        fuel = saved_fuel;
+    }
+    if (qv.node_count <= 1024) {
+        const status.Fuel saved_fuel = fuel;
+        bool need_full = false;
+        const usize r2 = usize(qv.premise_count) + 1024;
+        const u32 rc2 = solve_bv_with_caps(
+            query, qv, r2, 16_384, 32_768, 65_536, 65_536, 196_608, reply, need_full, fuel
+        );
+        if (rc2 != status.TRANSPORT_OK || !need_full) {
+            return rc2;
+        }
+        fuel = saved_fuel;
+    }
 
-    BvSpan[v_cap] var_spans else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    BvSpan[n_cap] node_spans else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[n_cap] node_bool_lit else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[bit_cap] bit_pool else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    bv_aig.AigNode[aig_cap] aig_nodes else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    const usize ht_cap = 262_144;
-    u32[ht_cap] hash_tab else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u8[aig_cap] live else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[aig_cap] node_sat_var else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[r_cap] roots else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[cl_cap] cl_off else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[cl_cap] cl_len else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u32[lit_cap] cnf_lits else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-    u8[aig_cap] model_assign else { wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64); return status.TRANSPORT_OK; };
-
-    return solve_bv_inner(
-        query, qv, var_spans, node_spans, node_bool_lit, bit_pool,
-        aig_nodes, hash_tab, live, node_sat_var, roots,
-        cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+    bool dummy_full = false;
+    const usize r_full = usize(qv.premise_count) + 4096;
+    return solve_bv_with_caps(
+        query, qv, r_full, 131_072, 262_144, 524_288, 393_216, 1_179_648, reply, dummy_full, fuel
     );
 }

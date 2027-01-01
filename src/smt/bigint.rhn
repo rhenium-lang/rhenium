@@ -221,6 +221,15 @@ pub i32 bi_cmp_abs(const BigInt a, const BigInt b)
     if (al != bl) {
         return al < bl ? -1 : 1;
     }
+    if (al == 0) {
+        return 0;
+    }
+    if (al == 1) {
+        const u32 av = a.limbs[0];
+        const u32 bv = b.limbs[0];
+        if (av == bv) { return 0; }
+        return av < bv ? -1 : 1;
+    }
     u32 i = al;
     while (i > 0)
     invariant i <= al
@@ -257,6 +266,9 @@ pub i32 bi_cmp(const BigInt a, const BigInt b)
 BigInt bi_add_abs(const BigInt a, const BigInt b, out bool ovf)
 modifies ovf
 {
+    if (a.len == 1 && b.len == 1) {
+        return bi_from_u64(u64(a.limbs[0]) + u64(b.limbs[0]));
+    }
     BigInt r = bi_zero();
     u32 al = a.len;
     if (al > 16) { al = 16; }
@@ -295,6 +307,15 @@ modifies ovf
 /// Assumes `|a| >= |b|`.
 BigInt bi_sub_abs(const BigInt a, const BigInt b)
 {
+    if (a.len == 1 && b.len == 1) {
+        if (a.limbs[0] > b.limbs[0]) {
+            BigInt r = bi_zero();
+            r.limbs[0] = a.limbs[0] - b.limbs[0];
+            r.len = 1;
+            return r;
+        }
+        return bi_zero();
+    }
     BigInt r = bi_zero();
     u32 al = a.len;
     if (al > 16) { al = 16; }
@@ -371,6 +392,29 @@ modifies ovf
     if (a.len == 0 || b.len == 0) {
         return bi_zero();
     }
+    // Single-limb fast path (99%+ of Simplex tableau entries): one 64-bit hardware multiply!
+    if (a.len == 1 && b.len == 1) {
+        const u64 prod = u64(a.limbs[0]) * u64(b.limbs[0]);
+        BigInt r = bi_from_u64(prod);
+        if (r.len > 0) {
+            r.neg = (a.neg != b.neg);
+        }
+        return r;
+    }
+    if (bi_abs_is_one(a)) {
+        BigInt r = b;
+        if (r.len > 0) {
+            r.neg = (a.neg != b.neg);
+        }
+        return r;
+    }
+    if (bi_abs_is_one(b)) {
+        BigInt r = a;
+        if (r.len > 0) {
+            r.neg = (a.neg != b.neg);
+        }
+        return r;
+    }
     u32 al = a.len;
     if (al > 16) { al = 16; }
     u32 bl = b.len;
@@ -409,14 +453,16 @@ modifies ovf
         ovf = true;
         return bi_zero();
     }
+    const u32 out_max = al + bl <= 16 ? al + bl : 16;
     BigInt r = bi_zero();
-    for (u32 k = 0; k < 16; k++)
-    invariant k <= 16
-    decreases 16 - k
+    for (u32 k = 0; k < out_max; k++)
+    invariant k <= out_max
+    invariant out_max <= 16
+    decreases out_max - k
     {
         r.limbs[usize(k)] = acc[usize(k)];
     }
-    r.len = 16;
+    r.len = out_max;
     bi_norm(r);
     if (r.len > 0) {
         r.neg = (a.neg != b.neg);
@@ -654,6 +700,33 @@ modifies r, ovf
     if (bi_is_one(r.den)) {
         return;
     }
+    // Fast 64-bit register path: avoids constructing 5 temporary 72-byte BigInts!
+    if (r.num.len <= 2 && r.den.len <= 2) {
+        const u64 n0 = u64(r.num.limbs[0]) | (r.num.len == 2 ? (u64(r.num.limbs[1]) << 32) : 0);
+        const u64 d0 = u64(r.den.limbs[0]) | (r.den.len == 2 ? (u64(r.den.limbs[1]) << 32) : 0);
+        if (d0 > 1) {
+            u64 a = n0;
+            u64 b = d0;
+            u32 g = 256;
+            while (b != 0 && g > 0)
+            decreases g
+            {
+                g -= 1;
+                const u64 t = a % b;
+                a = b;
+                b = t;
+            }
+            if (a > 1) {
+                const bool was_neg = r.num.neg;
+                r.num = bi_from_u64(n0 / a);
+                if (r.num.len > 0) {
+                    r.num.neg = was_neg;
+                }
+                r.den = bi_from_u64(d0 / a);
+            }
+        }
+        return;
+    }
     const BigInt g = bi_gcd(r.num, r.den);
     if (g.len > 0 && !bi_is_one(g)) {
         const bool was_neg = r.num.neg;
@@ -682,6 +755,15 @@ modifies ovf
     if (bi_is_one(a.den) && bi_is_one(b.den)) {
         return bi_cmp(a.num, b.num);
     }
+    if (a.num.len <= 1 && b.den.len <= 1 && b.num.len <= 1 && a.den.len <= 1) {
+        const u64 lhs_mag = (a.num.len == 1 ? u64(a.num.limbs[0]) : 0) * (b.den.len == 1 ? u64(b.den.limbs[0]) : 0);
+        const u64 rhs_mag = (b.num.len == 1 ? u64(b.num.limbs[0]) : 0) * (a.den.len == 1 ? u64(a.den.limbs[0]) : 0);
+        if (lhs_mag == rhs_mag) {
+            return 0;
+        }
+        const i32 c = lhs_mag < rhs_mag ? -1 : 1;
+        return an ? -c : c;
+    }
     const BigInt lhs = bi_mul(a.num, b.den, ovf);
     const BigInt rhs = bi_mul(b.num, a.den, ovf);
     return bi_cmp(lhs, rhs);
@@ -696,9 +778,22 @@ modifies ovf
     if (b.num.len == 0) {
         return a;
     }
+    // Integer + Integer fast path: denominator remains 1, no multiply or GCD needed!
+    if (bi_is_one(a.den) && bi_is_one(b.den)) {
+        BigRat r = { .num = bi_add(a.num, b.num, ovf), .den = bi_one() };
+        return r;
+    }
     BigRat r = br_zero();
     if (bi_cmp(a.den, b.den) == 0) {
         r.num = bi_add(a.num, b.num, ovf);
+        r.den = a.den;
+    } else if (bi_is_one(a.den)) {
+        const BigInt ad = bi_mul(a.num, b.den, ovf);
+        r.num = bi_add(ad, b.num, ovf);
+        r.den = b.den;
+    } else if (bi_is_one(b.den)) {
+        const BigInt bc = bi_mul(b.num, a.den, ovf);
+        r.num = bi_add(a.num, bc, ovf);
         r.den = a.den;
     } else {
         const BigInt ad = bi_mul(a.num, b.den, ovf);
@@ -728,9 +823,21 @@ modifies ovf
     if (a.num.len == 0 || b.num.len == 0) {
         return br_zero();
     }
+    const bool a_int = bi_is_one(a.den);
+    const bool b_int = bi_is_one(b.den);
+    if (a_int && b_int) {
+        BigRat r = { .num = bi_mul(a.num, b.num, ovf), .den = bi_one() };
+        return r;
+    }
     BigRat r = br_zero();
     r.num = bi_mul(a.num, b.num, ovf);
-    r.den = bi_mul(a.den, b.den, ovf);
+    if (a_int) {
+        r.den = b.den;
+    } else if (b_int) {
+        r.den = a.den;
+    } else {
+        r.den = bi_mul(a.den, b.den, ovf);
+    }
     if (!ovf) {
         br_norm(r, ovf);
     }

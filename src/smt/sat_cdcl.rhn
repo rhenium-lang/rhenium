@@ -14,6 +14,8 @@ import smt.wire;
 pub const u32 NO_CLAUSE = 0xFFFF_FFFF;
 pub const u32 NO_WATCH = 0xFFFF_FFFF;
 pub const u32 NO_POS = 0xFFFF_FFFF;
+const u32 WATCH_BINARY_BIT = 0x8000_0000;
+const u32 WATCH_CID_MASK = 0x7FFF_FFFF;
 
 pub const u8 ASSIGN_UNDEF = 0;
 pub const u8 ASSIGN_TRUE = 1;
@@ -298,7 +300,7 @@ modifies watch_head, watches, watch_used
     return true;
 }
 
-u32 find_watch_replacement(const SatVar[] vars, const u32[] cl_lits, u32 off, u32 len)
+u32 find_watch_replacement(const u8[] lit_val_tab, const u32[] cl_lits, u32 off, u32 len)
 requires len >= 2
 requires cl_lits.len <= 16_777_216
 requires off <= 16_777_216
@@ -310,7 +312,8 @@ requires usize(off) + usize(len) <= cl_lits.len
     decreases len - k
     {
         const u32 cand = cl_lits[usize(off) + usize(k)];
-        if (lit_val(vars, cand) != ASSIGN_FALSE) {
+        const u8 cval = usize(cand) < lit_val_tab.len ? lit_val_tab[usize(cand)] : ASSIGN_UNDEF;
+        if (cval != ASSIGN_FALSE) {
             return k;
         }
     }
@@ -327,6 +330,7 @@ u32 propagate_one_lit(
     u32[] watch_head,
     SatWatch[] watches,
     SatVar[] vars,
+    u8[] lit_val_tab,
     u32[] trail,
     out u32 trail_len
 )
@@ -335,7 +339,7 @@ requires vars.len <= 262_144
 requires cl_lits.len <= 16_777_216
 requires usize(trail_len) <= vars.len
 ensures usize(trail_len) <= vars.len
-modifies cl_lits, watch_head, watches, vars, trail, trail_len
+modifies cl_lits, watch_head, watches, vars, lit_val_tab, trail, trail_len
 {
     if (usize(p) >= watch_head.len) {
         return NO_CLAUSE;
@@ -355,12 +359,37 @@ modifies cl_lits, watch_head, watches, vars, trail, trail_len
         }
         const u32 next_wi = watches[usize(cur_wi)].next;
         const u32 blocker = watches[usize(cur_wi)].blocker;
-        if (lit_val(vars, blocker) == ASSIGN_TRUE) {
+        const u8 bval = usize(blocker) < lit_val_tab.len ? lit_val_tab[usize(blocker)] : ASSIGN_UNDEF;
+        if (bval == ASSIGN_TRUE) {
             prev_wi = cur_wi;
             cur_wi = next_wi;
             continue;
         }
-        const u32 cid = watches[usize(cur_wi)].cid;
+        const u32 raw_cid = watches[usize(cur_wi)].cid;
+        // Binary-clause direct fast path (~2/3 of AIG/Tseitin CNF): resolves directly from
+        // `watches[cur_wi].blocker` + `lit_val_tab` without touching `clauses[]` or `cl_lits[]`!
+        if ((raw_cid & WATCH_BINARY_BIT) != 0) {
+            const u32 bcid = raw_cid & WATCH_CID_MASK;
+            prev_wi = cur_wi;
+            cur_wi = next_wi;
+            if (bval == ASSIGN_FALSE) {
+                return bcid;
+            }
+            const u32 fv = blocker >> 1;
+            const u32 blocker_neg = blocker ^ 1;
+            if (usize(fv) < vars.len && usize(trail_len) < vars.len
+                && usize(blocker) < lit_val_tab.len && usize(blocker_neg) < lit_val_tab.len) {
+                vars[usize(fv)].assign = (blocker & 1) == 0 ? ASSIGN_TRUE : ASSIGN_FALSE;
+                vars[usize(fv)].level = dec_level;
+                vars[usize(fv)].reason = bcid;
+                lit_val_tab[usize(blocker)] = ASSIGN_TRUE;
+                lit_val_tab[usize(blocker_neg)] = ASSIGN_FALSE;
+                trail[usize(trail_len)] = blocker;
+                trail_len += 1;
+            }
+            continue;
+        }
+        const u32 cid = raw_cid;
         if (cid >= num_clauses || usize(cid) >= clauses.len
             || (clauses[usize(cid)].flags & CL_FLAG_DELETED) != 0) {
             if (prev_wi == NO_WATCH) {
@@ -386,7 +415,7 @@ modifies cl_lits, watch_head, watches, vars, trail, trail_len
             cl_lits[usize(off) + 1] = false_lit;
         }
         const u32 first = cl_lits[usize(off)];
-        const u8 first_val = lit_val(vars, first);
+        const u8 first_val = usize(first) < lit_val_tab.len ? lit_val_tab[usize(first)] : ASSIGN_UNDEF;
         if (first_val == ASSIGN_TRUE) {
             watches[usize(cur_wi)].blocker = first;
             prev_wi = cur_wi;
@@ -394,7 +423,7 @@ modifies cl_lits, watch_head, watches, vars, trail, trail_len
             continue;
         }
 
-        const u32 rep = find_watch_replacement(vars, cl_lits, off, len);
+        const u32 rep = find_watch_replacement(lit_val_tab, cl_lits, off, len);
         if (rep >= 2 && rep < len) {
             const u32 cand = cl_lits[usize(off) + usize(rep)];
             cl_lits[usize(off) + 1] = cand;
@@ -422,10 +451,14 @@ modifies cl_lits, watch_head, watches, vars, trail, trail_len
             return cid;
         }
         const u32 fv = first >> 1;
-        if (usize(fv) < vars.len && usize(trail_len) < vars.len) {
+        const u32 first_neg = first ^ 1;
+        if (usize(fv) < vars.len && usize(trail_len) < vars.len
+            && usize(first) < lit_val_tab.len && usize(first_neg) < lit_val_tab.len) {
             vars[usize(fv)].assign = (first & 1) == 0 ? ASSIGN_TRUE : ASSIGN_FALSE;
             vars[usize(fv)].level = dec_level;
             vars[usize(fv)].reason = cid;
+            lit_val_tab[usize(first)] = ASSIGN_TRUE;
+            lit_val_tab[usize(first_neg)] = ASSIGN_FALSE;
             trail[usize(trail_len)] = first;
             trail_len += 1;
         }
@@ -442,6 +475,7 @@ u32 bcp_propagate(
     u32[] watch_head,
     SatWatch[] watches,
     SatVar[] vars,
+    u8[] lit_val_tab,
     u32[] trail,
     out u32 trail_len,
     out u32 qhead,
@@ -454,8 +488,9 @@ requires cl_lits.len <= 16_777_216
 requires usize(trail_len) <= vars.len
 requires qhead <= trail_len
 ensures usize(trail_len) <= vars.len
+ensures usize(trail_len) <= trail.len
 ensures qhead <= trail_len
-modifies cl_lits, watch_head, watches, vars, trail, trail_len, qhead, propagations, fuel
+modifies cl_lits, watch_head, watches, vars, lit_val_tab, trail, trail_len, qhead, propagations, fuel
 {
     while (qhead < trail_len)
     invariant usize(trail_len) <= vars.len
@@ -477,7 +512,7 @@ modifies cl_lits, watch_head, watches, vars, trail, trail_len, qhead, propagatio
         const u32 confl = propagate_one_lit(
             p, dec_level, num_clauses, watch_used,
             clauses, cl_lits, watch_head, watches,
-            vars, trail, trail_len
+            vars, lit_val_tab, trail, trail_len
         );
         if (qhead > trail_len) {
             qhead = trail_len;
@@ -749,6 +784,7 @@ void unwind_trail(
     const u32[] trail,
     out u32 trail_len,
     SatVar[] vars,
+    u8[] lit_val_tab,
     u32[] heap,
     out u32 heap_size
 )
@@ -759,7 +795,7 @@ requires usize(trail_len) <= vars.len
 requires usize(heap_size) <= vars.len
 ensures usize(trail_len) <= vars.len
 ensures usize(heap_size) <= vars.len
-modifies trail_len, vars, heap, heap_size
+modifies trail_len, vars, lit_val_tab, heap, heap_size
 {
     while (trail_len > target_trail)
     invariant usize(trail_len) <= vars.len
@@ -773,6 +809,11 @@ modifies trail_len, vars, heap, heap_size
             vars[usize(uv)].phase = (ulit & 1) == 0 ? 1 : 0;
             vars[usize(uv)].assign = ASSIGN_UNDEF;
             vars[usize(uv)].reason = NO_CLAUSE;
+            const u32 ulit_neg = ulit ^ 1;
+            if (usize(ulit) < lit_val_tab.len && usize(ulit_neg) < lit_val_tab.len) {
+                lit_val_tab[usize(ulit)] = ASSIGN_UNDEF;
+                lit_val_tab[usize(ulit_neg)] = ASSIGN_UNDEF;
+            }
             heap_insert(heap, vars, heap_size, uv);
         }
     }
@@ -974,6 +1015,7 @@ SolveStats cdcl_search_loop(
     u32[] watch_head,
     SatWatch[] watches,
     SatVar[] vars,
+    u8[] lit_val_tab,
     u32[] trail,
     u32[] trail_lim,
     u32[] heap,
@@ -990,7 +1032,7 @@ SolveStats cdcl_search_loop(
 )
 requires rw.cap == reply.len
 ensures rw.cap == reply.len
-modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, learnt_buf, hints_rev, pf_steps, pf_lits, pf_hints, model_assign, reply, rw, fuel
+modifies clauses, cl_lits, watch_head, watches, vars, lit_val_tab, trail, trail_lim, heap, learnt_buf, hints_rev, pf_steps, pf_lits, pf_hints, model_assign, reply, rw, fuel
 {
     SolveStats st = {
         .verdict = SAT_RESULT_UNKNOWN,
@@ -1009,6 +1051,7 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
         || in_lits_used > 2_097_152 || usize(num_vars) != vars.len
         || vars.len != trail.len || vars.len != heap.len || vars.len != learnt_buf.len
         || trail_lim.len != vars.len + 1 || watch_head.len != vars.len * 2
+        || lit_val_tab.len != watch_head.len
         || usize(in_clause_count) > in_cl_off.len || in_cl_off.len != in_cl_len.len
         || usize(in_clause_count) > clauses.len || clauses.len > 1_048_576
         || cl_lits.len > 16_777_216 || watches.len > 8_388_608
@@ -1025,24 +1068,20 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
     decreases wh_len - i
     {
         watch_head[i] = NO_WATCH;
+        lit_val_tab[i] = ASSIGN_UNDEF;
     }
-    u32 heap_size = 0;
     for (u32 v = 0; v < num_vars; v++)
     invariant v <= num_vars
-    invariant usize(heap_size) == usize(v)
-    invariant usize(heap_size) <= vars.len
     decreases num_vars - v
     {
         vars[usize(v)].act = 0;
         vars[usize(v)].level = 0;
         vars[usize(v)].reason = NO_CLAUSE;
-        vars[usize(v)].heap_pos = v;
+        vars[usize(v)].heap_pos = NO_POS;
         vars[usize(v)].lbd_stamp = 0;
         vars[usize(v)].assign = ASSIGN_UNDEF;
         vars[usize(v)].phase = 0;
         vars[usize(v)].seen = 0;
-        heap[usize(v)] = v;
-        heap_size += 1;
     }
 
     u32 num_clauses = 0;
@@ -1056,6 +1095,7 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
     u32 pf_hints_used = 0;
     u32 lbd_gen = 1;
     u64 var_inc = 65536;
+    u32 heap_size = 0;
 
     bool initial_unsat = false;
     u32 initial_confl_cid = NO_CLAUSE;
@@ -1105,16 +1145,20 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
                 initial_confl_cid = NO_CLAUSE;
             } else if (len == 1) {
                 const u32 u = cl_lits[usize(dst_off)];
-                const u8 uv = lit_val(vars, u);
+                const u8 uv = usize(u) < lit_val_tab.len ? lit_val_tab[usize(u)] : ASSIGN_UNDEF;
                 if (uv == ASSIGN_FALSE) {
                     initial_unsat = true;
                     initial_confl_cid = ci;
                 } else if (uv == ASSIGN_UNDEF) {
                     const u32 v = u >> 1;
-                    if (usize(v) < vars.len && usize(trail_len) < vars.len) {
+                    const u32 u_neg = u ^ 1;
+                    if (usize(v) < vars.len && usize(trail_len) < vars.len
+                        && usize(u) < lit_val_tab.len && usize(u_neg) < lit_val_tab.len) {
                         vars[usize(v)].assign = (u & 1) == 0 ? ASSIGN_TRUE : ASSIGN_FALSE;
                         vars[usize(v)].level = 0;
                         vars[usize(v)].reason = ci;
+                        lit_val_tab[usize(u)] = ASSIGN_TRUE;
+                        lit_val_tab[usize(u_neg)] = ASSIGN_FALSE;
                         trail[usize(trail_len)] = u;
                         trail_len += 1;
                     }
@@ -1122,8 +1166,9 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
             } else {
                 const u32 l0 = cl_lits[usize(dst_off)];
                 const u32 l1 = cl_lits[usize(dst_off) + 1];
-                if (!add_watch(watch_head, watches, watch_used, l0 ^ 1, ci, l1)
-                    || !add_watch(watch_head, watches, watch_used, l1 ^ 1, ci, l0)) {
+                const u32 w_cid = len == 2 ? (ci | WATCH_BINARY_BIT) : ci;
+                if (!add_watch(watch_head, watches, watch_used, l0 ^ 1, w_cid, l1)
+                    || !add_watch(watch_head, watches, watch_used, l1 ^ 1, w_cid, l0)) {
                     st.reason = status.REASON_WORKSPACE_EXHAUSTED;
                     return st;
                 }
@@ -1161,6 +1206,63 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
         return st;
     }
 
+    // Run level-0 unit propagation BEFORE populating the VSIDS heap so already-fixed
+    // level-0 variables never enter the heap (and unit-UNSAT queries skip heap setup!).
+    const u32 l0_confl = bcp_propagate(
+        0, num_clauses, watch_used,
+        clauses, cl_lits, watch_head, watches,
+        vars, lit_val_tab, trail, trail_len, qhead, st.propagations, fuel
+    );
+    if (fuel.remaining == 0 && l0_confl == NO_CLAUSE && qhead < trail_len) {
+        st.reason = status.REASON_RESOURCE_LIMIT;
+        return st;
+    }
+    if (l0_confl != NO_CLAUSE) {
+        if (st.conflicts < 0xFFFF_FFFF) {
+            st.conflicts += 1;
+        }
+        u32 hcnt = 0;
+        hints_rev[0] = l0_confl + 1;
+        hcnt = 1;
+        mark_clause_vars(clauses, cl_lits, l0_confl, NO_POS, vars, false);
+        collect_l0_dep_hints(clauses, cl_lits, num_clauses, trail, trail_len, vars, hints_rev, hcnt);
+        u32 emit_hcnt = 0;
+        if (usize(hcnt) < hints_rev.len) {
+            emit_hcnt = hcnt;
+        }
+        if (!record_rup_add(
+                pf_steps, pf_lits, pf_hints,
+                pf_steps_used, pf_lits_used, pf_hints_used,
+                num_clauses + 1, learnt_buf, 0, hints_rev, emit_hcnt
+            )) {
+            st.reason = status.REASON_WORKSPACE_EXHAUSTED;
+            return st;
+        }
+        if (!serialize_rup_proof(
+                reply, rw, vc_hash, num_vars, in_clause_count,
+                clauses, cl_lits, pf_steps, pf_lits, pf_hints, pf_steps_used
+            )) {
+            st.reason = status.REASON_REPLY_BUFFER_EXHAUSTED;
+            return st;
+        }
+        st.verdict = SAT_RESULT_UNSAT;
+        st.proof_steps = pf_steps_used;
+        return st;
+    }
+
+    for (u32 v = 0; v < num_vars; v++)
+    invariant v <= num_vars
+    invariant heap_size <= num_vars
+    invariant usize(heap_size) <= vars.len
+    decreases num_vars - v
+    {
+        if (vars[usize(v)].assign == ASSIGN_UNDEF && heap_size < num_vars) {
+            vars[usize(v)].heap_pos = heap_size;
+            heap[usize(heap_size)] = v;
+            heap_size += 1;
+        }
+    }
+
     u32 restart_idx = 0;
     u64 confl_until_restart = luby_seq(0) * 64;
     u64 confl_since_restart = 0;
@@ -1190,7 +1292,7 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
         const u32 confl_cid = bcp_propagate(
             dec_level, num_clauses, watch_used,
             clauses, cl_lits, watch_head, watches,
-            vars, trail, trail_len, qhead, st.propagations, fuel
+            vars, lit_val_tab, trail, trail_len, qhead, st.propagations, fuel
         );
         if (fuel.remaining == 0 && confl_cid == NO_CLAUSE && qhead < trail_len) {
             st.reason = status.REASON_RESOURCE_LIMIT;
@@ -1258,7 +1360,7 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
             }
 
             if (usize(cinfo.bt_level) <= vars.len) {
-                unwind_trail(trail_lim[usize(cinfo.bt_level)], trail, trail_len, vars, heap, heap_size);
+                unwind_trail(trail_lim[usize(cinfo.bt_level)], trail, trail_len, vars, lit_val_tab, heap, heap_size);
                 qhead = trail_len;
                 dec_level = cinfo.bt_level;
             }
@@ -1302,8 +1404,9 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
             if (cinfo.learnt_len >= 2) {
                 const u32 wl0 = learnt_buf[0];
                 const u32 wl1 = learnt_buf[1];
-                if (!add_watch(watch_head, watches, watch_used, wl0 ^ 1, new_cid, wl1)
-                    || !add_watch(watch_head, watches, watch_used, wl1 ^ 1, new_cid, wl0)) {
+                const u32 w_cid = cinfo.learnt_len == 2 ? (new_cid | WATCH_BINARY_BIT) : new_cid;
+                if (!add_watch(watch_head, watches, watch_used, wl0 ^ 1, w_cid, wl1)
+                    || !add_watch(watch_head, watches, watch_used, wl1 ^ 1, w_cid, wl0)) {
                     st.reason = status.REASON_WORKSPACE_EXHAUSTED;
                     return st;
                 }
@@ -1311,10 +1414,14 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
 
             const u32 uip_lit = learnt_buf[0];
             const u32 uip_v = uip_lit >> 1;
-            if (usize(uip_v) < vars.len && usize(trail_len) < vars.len) {
+            const u32 uip_neg = uip_lit ^ 1;
+            if (usize(uip_v) < vars.len && usize(trail_len) < vars.len
+                && usize(uip_lit) < lit_val_tab.len && usize(uip_neg) < lit_val_tab.len) {
                 vars[usize(uip_v)].assign = (uip_lit & 1) == 0 ? ASSIGN_TRUE : ASSIGN_FALSE;
                 vars[usize(uip_v)].level = dec_level;
                 vars[usize(uip_v)].reason = new_cid;
+                lit_val_tab[usize(uip_lit)] = ASSIGN_TRUE;
+                lit_val_tab[usize(uip_neg)] = ASSIGN_FALSE;
                 trail[usize(trail_len)] = uip_lit;
                 trail_len += 1;
             }
@@ -1330,7 +1437,7 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
             if (st.restarts < 0xFFFF_FFFF) {
                 st.restarts += 1;
             }
-            unwind_trail(trail_lim[0], trail, trail_len, vars, heap, heap_size);
+            unwind_trail(trail_lim[0], trail, trail_len, vars, lit_val_tab, heap, heap_size);
             qhead = trail_len;
             dec_level = 0;
             continue;
@@ -1362,6 +1469,11 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
         vars[usize(next_v)].assign = pol_true ? ASSIGN_TRUE : ASSIGN_FALSE;
         vars[usize(next_v)].level = dec_level;
         vars[usize(next_v)].reason = NO_CLAUSE;
+        const u32 dec_neg = dec_lit ^ 1;
+        if (usize(dec_lit) < lit_val_tab.len && usize(dec_neg) < lit_val_tab.len) {
+            lit_val_tab[usize(dec_lit)] = ASSIGN_TRUE;
+            lit_val_tab[usize(dec_neg)] = ASSIGN_FALSE;
+        }
         trail[usize(trail_len)] = dec_lit;
         trail_len += 1;
     }
@@ -1370,7 +1482,81 @@ modifies clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, le
     return st;
 }
 
-/// Public CDCL entry point: allocates compact fallible arenas and invokes `cdcl_search_loop`.
+SolveStats cdcl_solve_with_caps(
+    u32 num_vars,
+    const u32[] in_cl_off,
+    const u32[] in_cl_len,
+    u32 in_clause_count,
+    const u32[] in_lits,
+    u32 in_lits_used,
+    usize extra_clauses,
+    usize extra_lits,
+    usize max_pf_steps,
+    usize max_pf_lits,
+    usize max_pf_hints,
+    u8[] model_assign,
+    u8[] reply,
+    out wire.ReplyWriter rw,
+    u64 vc_hash,
+    out status.Fuel fuel
+)
+requires rw.cap == reply.len
+requires num_vars >= 1 && num_vars <= 131_072
+requires in_clause_count <= 262_144
+requires in_lits_used <= 2_097_152
+requires extra_clauses <= 65_536
+requires extra_lits <= 524_288
+requires max_pf_steps >= 1 && max_pf_steps <= 65_536
+requires max_pf_lits >= 1 && max_pf_lits <= 524_288
+requires max_pf_hints >= 1 && max_pf_hints <= 1_048_576
+requires usize(in_clause_count) <= in_cl_off.len
+requires in_cl_off.len == in_cl_len.len
+requires usize(in_lits_used) <= in_lits.len
+requires usize(num_vars) <= model_assign.len
+ensures rw.cap == reply.len
+modifies model_assign, reply, rw, fuel
+{
+    SolveStats oom = {
+        .verdict = SAT_RESULT_UNKNOWN,
+        .reason = status.REASON_WORKSPACE_EXHAUSTED,
+        .decisions = 0,
+        .conflicts = 0,
+        .propagations = 0,
+        .restarts = 0,
+        .learnts = 0,
+        .proof_steps = 0,
+        .init_clause_count = in_clause_count,
+    };
+
+    const usize nv = usize(num_vars);
+    const usize nl = nv * 2;
+    const usize max_clauses = usize(in_clause_count) + extra_clauses;
+    const usize max_lits = usize(in_lits_used) + extra_lits;
+    const usize max_watches = max_clauses * 2 + 128;
+
+    SatClause[max_clauses] clauses else { return oom; };
+    u32[max_lits] cl_lits else { return oom; };
+    u32[nl] watch_head else { return oom; };
+    SatWatch[max_watches] watches else { return oom; };
+    SatVar[nv] vars else { return oom; };
+    u8[nl] lit_val_tab else { return oom; };
+    u32[nv] trail else { return oom; };
+    u32[nv + 1] trail_lim else { return oom; };
+    u32[nv] heap else { return oom; };
+    u32[nv] learnt_buf else { return oom; };
+    u32[nv + 256] hints_rev else { return oom; };
+    RupStepRec[max_pf_steps] pf_steps else { return oom; };
+    u32[max_pf_lits] pf_lits else { return oom; };
+    u32[max_pf_hints] pf_hints else { return oom; };
+
+    return cdcl_search_loop(
+        num_vars, in_cl_off, in_cl_len, in_clause_count, in_lits, in_lits_used,
+        clauses, cl_lits, watch_head, watches, vars, lit_val_tab, trail, trail_lim, heap, learnt_buf, hints_rev,
+        pf_steps, pf_lits, pf_hints, model_assign, reply, rw, vc_hash, fuel
+    );
+}
+
+/// Public CDCL entry point: uses 2-tier adaptive arena sizing (compact fast path + full fallback).
 pub SolveStats cdcl_solve(
     u32 num_vars,
     const u32[] in_cl_off,
@@ -1408,32 +1594,35 @@ modifies model_assign, reply, rw, fuel
         return oom;
     }
 
-    const usize nv = usize(num_vars);
-    const usize nl = nv * 2;
-    const usize max_clauses = usize(in_clause_count) + 32_768;
-    const usize max_lits = usize(in_lits_used) + 262_144;
-    const usize max_watches = max_clauses * 2 + 1024;
-    const usize max_pf_steps = 32_768;
-    const usize max_pf_lits = 262_144;
-    const usize max_pf_hints = 524_288;
+    // Tier 1: compact arenas sized proportionally to small/medium inputs (~30-160 KiB instead
+    // of 6.1 MiB). Larger CNF formulas (> 2048 clauses) go straight to Tier 2 so hard BV proofs
+    // never burn solve time in Tier 1 before escalating.
+    if (in_clause_count <= 2048 && in_lits_used <= 16_384) {
+        const status.Fuel saved_fuel = fuel;
+        const usize saved_pos = rw.pos;
+        const bool saved_ovf = rw.overflow;
+        const usize e_cl = usize(in_clause_count) * 2 + 256;
+        const usize t1_cl = e_cl <= 2048 ? e_cl : 2048;
+        const usize e_lt = usize(in_lits_used) * 2 + 1024;
+        const usize t1_lt = e_lt <= 16_384 ? e_lt : 16_384;
+        const usize t1_ht = t1_lt * 2 <= 32_768 ? t1_lt * 2 : 32_768;
+        const SolveStats s1 = cdcl_solve_with_caps(
+            num_vars, in_cl_off, in_cl_len, in_clause_count, in_lits, in_lits_used,
+            t1_cl, t1_lt, t1_cl, t1_lt, t1_ht,
+            model_assign, reply, rw, vc_hash, fuel
+        );
+        if (s1.verdict != SAT_RESULT_UNKNOWN || s1.reason != status.REASON_WORKSPACE_EXHAUSTED) {
+            return s1;
+        }
+        fuel = saved_fuel;
+        rw.pos = saved_pos;
+        rw.overflow = saved_ovf;
+    }
 
-    SatClause[max_clauses] clauses else { return oom; };
-    u32[max_lits] cl_lits else { return oom; };
-    u32[nl] watch_head else { return oom; };
-    SatWatch[max_watches] watches else { return oom; };
-    SatVar[nv] vars else { return oom; };
-    u32[nv] trail else { return oom; };
-    u32[nv + 1] trail_lim else { return oom; };
-    u32[nv] heap else { return oom; };
-    u32[nv] learnt_buf else { return oom; };
-    u32[nv + 256] hints_rev else { return oom; };
-    RupStepRec[max_pf_steps] pf_steps else { return oom; };
-    u32[max_pf_lits] pf_lits else { return oom; };
-    u32[max_pf_hints] pf_hints else { return oom; };
-
-    return cdcl_search_loop(
+    // Tier 2: full capacity fallback (exact original limits).
+    return cdcl_solve_with_caps(
         num_vars, in_cl_off, in_cl_len, in_clause_count, in_lits, in_lits_used,
-        clauses, cl_lits, watch_head, watches, vars, trail, trail_lim, heap, learnt_buf, hints_rev,
-        pf_steps, pf_lits, pf_hints, model_assign, reply, rw, vc_hash, fuel
+        32_768, 262_144, 32_768, 262_144, 524_288,
+        model_assign, reply, rw, vc_hash, fuel
     );
 }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -160,6 +161,11 @@ namespace Rhenium
 			Int128 lower = 0;
 			Int128 upper = 0;
 
+			bool operator==(const Interval& other) const
+			{
+				return known == other.known && lower == other.lower && upper == other.upper;
+			}
+
 			static Interval Unknown() { return {}; }
 			static Interval Exact(Int128 value) { return Interval{true, value, value}; }
 		};
@@ -184,6 +190,14 @@ namespace Rhenium
 			bool IsExact() const
 			{
 				return !empty && finite && has_lower && has_upper && lower == upper;
+			}
+
+			bool operator==(const FloatRange& other) const
+			{
+				return empty == other.empty && not_nan == other.not_nan && finite == other.finite
+				    && has_lower == other.has_lower && has_upper == other.has_upper
+				    && (!has_lower || lower == other.lower)
+				    && (!has_upper || upper == other.upper);
 			}
 
 			static FloatRange Unknown() { return {}; }
@@ -478,6 +492,12 @@ namespace Rhenium
 			bool          known   = false;
 			std::uint64_t modulus = 1;
 			std::uint64_t residue = 0;
+
+			bool operator==(const Congruence& other) const
+			{
+				return known == other.known && modulus == other.modulus
+				    && residue == other.residue;
+			}
 
 			static Congruence Unknown() { return {}; }
 			static Congruence Exact(std::uint64_t value)
@@ -1174,6 +1194,184 @@ namespace Rhenium
 				values.insert(position, value);
 		}
 
+		// Compile-time mutation-tracked wrapper around SmallVector: exposes only
+		// read-only iterators/accessors directly so every mutation is statically
+		// guaranteed to bump `m_version` via the shared monotonic counter.
+		template<typename T, std::size_t Capacity>
+		class TrackedSmallVector
+		{
+		public:
+			explicit TrackedSmallVector(std::uint64_t& counter)
+				: m_counter(&counter)
+			{}
+			TrackedSmallVector(const TrackedSmallVector&)            = default;
+			TrackedSmallVector& operator=(const TrackedSmallVector&) = default;
+			TrackedSmallVector(TrackedSmallVector&&) noexcept        = default;
+			TrackedSmallVector& operator=(TrackedSmallVector&&) noexcept = default;
+
+			const T*      begin() const { return m_data.begin(); }
+			const T*      end() const { return m_data.end(); }
+			const T*      cbegin() const { return m_data.begin(); }
+			const T*      cend() const { return m_data.end(); }
+			const T*      data() const { return m_data.data(); }
+			bool          empty() const { return m_data.empty(); }
+			std::size_t   size() const { return m_data.size(); }
+			const T&      operator[](std::size_t index) const { return m_data[index]; }
+			const T&      front() const { return m_data.front(); }
+			const T&      back() const { return m_data.back(); }
+			std::uint64_t Version() const { return m_version; }
+
+			void reserve(std::size_t n) { m_data.reserve(n); }
+
+			void push_back(const T& value)
+			{
+				m_data.push_back(value);
+				Bump();
+			}
+
+			void push_back(T&& value)
+			{
+				m_data.push_back(std::move(value));
+				Bump();
+			}
+
+			template<typename... Args>
+			void emplace_back(Args&&... args)
+			{
+				m_data.emplace_back(std::forward<Args>(args)...);
+				Bump();
+			}
+
+			void clear()
+			{
+				if (!m_data.empty())
+				{
+					m_data.clear();
+					Bump();
+				}
+			}
+
+			bool InsertSortedUnique(const T& value)
+			{
+				const auto position = std::lower_bound(m_data.begin(), m_data.end(), value);
+				if (position == m_data.end() || *position != value)
+				{
+					m_data.insert(position, value);
+					Bump();
+					return true;
+				}
+				return false;
+			}
+
+			bool EraseSorted(const T& value)
+			{
+				const auto position = std::lower_bound(m_data.begin(), m_data.end(), value);
+				if (position != m_data.end() && *position == value)
+				{
+					m_data.erase(position);
+					Bump();
+					return true;
+				}
+				return false;
+			}
+
+			template<typename Pred>
+			bool EraseIf(Pred&& pred)
+			{
+				if (m_data.empty())
+					return false;
+				const std::size_t before = m_data.size();
+				m_data.erase(
+					std::remove_if(m_data.begin(), m_data.end(), std::forward<Pred>(pred)),
+					m_data.end()
+				);
+				if (m_data.size() != before)
+				{
+					Bump();
+					return true;
+				}
+				return false;
+			}
+
+			void SortUnique()
+			{
+				if (m_data.size() <= 1)
+					return;
+				bool strictly_sorted = true;
+				for (std::size_t i = 1; i < m_data.size(); ++i)
+					if (!(m_data[i - 1] < m_data[i]))
+					{
+						strictly_sorted = false;
+						break;
+					}
+				if (strictly_sorted)
+					return;
+				if (!std::is_sorted(m_data.begin(), m_data.end()))
+					std::sort(m_data.begin(), m_data.end());
+				m_data.erase(std::unique(m_data.begin(), m_data.end()), m_data.end());
+				Bump();
+			}
+
+			void IntersectSorted(const TrackedSmallVector& right)
+			{
+				if (m_counter == right.m_counter && m_version == right.m_version)
+					return;
+				if (m_data.empty())
+					return;
+				const std::size_t before      = m_data.size();
+				std::size_t       left_index  = 0;
+				std::size_t       right_index = 0;
+				std::size_t       output      = 0;
+				while (left_index < m_data.size() && right_index < right.m_data.size())
+				{
+					if (m_data[left_index] < right.m_data[right_index])
+						++left_index;
+					else if (right.m_data[right_index] < m_data[left_index])
+						++right_index;
+					else
+					{
+						m_data[output++] = m_data[left_index++];
+						++right_index;
+					}
+				}
+				if (output != before)
+				{
+					m_data.erase(m_data.begin() + static_cast<std::ptrdiff_t>(output), m_data.end());
+					Bump();
+				}
+			}
+
+			void ReplaceWith(SmallVector<T, Capacity>&& replacement)
+			{
+				if (m_data.empty() && replacement.empty())
+					return;
+				m_data = std::move(replacement);
+				Bump();
+			}
+
+		private:
+			void Bump() { m_version = m_counter ? ++(*m_counter) : (m_version + 1u); }
+
+			SmallVector<T, Capacity> m_data;
+			std::uint64_t*           m_counter = nullptr;
+			std::uint64_t            m_version = 0;
+		};
+
+		template<typename T, std::size_t Capacity>
+		void InsertSortedUnique(TrackedSmallVector<T, Capacity>& values, const T& value)
+		{
+			(void)values.InsertSortedUnique(value);
+		}
+
+		template<typename T, std::size_t Capacity>
+		void IntersectSorted(
+			TrackedSmallVector<T, Capacity>&       left,
+			const TrackedSmallVector<T, Capacity>& right
+		)
+		{
+			left.IntersectSorted(right);
+		}
+
 		struct AffineCoefficient
 		{
 			TermId       term        = InvalidTerm;
@@ -1276,18 +1474,21 @@ namespace Rhenium
 		template<typename T, std::size_t ChunkSize = 64, std::size_t ChunksPerPage = 32>
 		class ChunkArena
 		{
-		private:
-			struct Chunk
-			{
-				std::array<std::optional<T>, ChunkSize> values{};
-				std::uint64_t owner = 0;
-			};
+			static_assert(ChunkSize <= 64, "ChunkArena bitmask supports up to 64 slots per chunk");
 
 		public:
+			struct Chunk
+			{
+				std::array<T, ChunkSize> values{};
+				std::uint64_t            present = 0;
+				std::uint64_t            owner   = 0;
+			};
+
 			using Index = std::uint32_t;
 			static constexpr Index InvalidIndex = std::numeric_limits<Index>::max();
 
 			std::uint64_t NewOwner() { return ++m_next_owner; }
+			std::uint64_t NextVersion() { return ++m_next_version; }
 
 			Index Allocate(std::uint64_t owner)
 			{
@@ -1301,8 +1502,8 @@ namespace Rhenium
 				}
 				const Index index = static_cast<Index>(m_size++);
 				Chunk& chunk = At(index);
-				chunk.values.fill(std::nullopt);
-				chunk.owner = owner;
+				chunk.present = 0;
+				chunk.owner   = owner;
 				m_peak_size = std::max(m_peak_size, m_size);
 				return index;
 			}
@@ -1312,8 +1513,11 @@ namespace Rhenium
 				const Index result = Allocate(owner);
 				if (result != InvalidIndex)
 				{
-					At(result).values = At(source).values;
-					At(result).owner  = owner;
+					const Chunk& src = At(source);
+					Chunk&       dst = At(result);
+					dst.values       = src.values;
+					dst.present      = src.present;
+					dst.owner        = owner;
 				}
 				return result;
 			}
@@ -1337,19 +1541,19 @@ namespace Rhenium
 
 		private:
 			std::vector<std::unique_ptr<Chunk[]>> m_pages;
-			std::size_t                           m_size       = 0;
-			std::size_t                           m_peak_size  = 0;
-			std::uint64_t                        m_next_owner = 0;
+			std::size_t                           m_size         = 0;
+			std::size_t                           m_peak_size    = 0;
+			std::uint64_t                         m_next_owner   = 0;
+			std::uint64_t                         m_next_version = 0;
 		};
 
 		template<typename T, std::size_t ChunkSize = 64>
 		class CowTable
 		{
-		private:
+		public:
 			using Arena = ChunkArena<T, ChunkSize>;
 			using Index = typename Arena::Index;
 
-		public:
 			CowTable() = delete;
 			explicit CowTable(Arena& arena)
 				: m_arena(&arena)
@@ -1371,16 +1575,25 @@ namespace Rhenium
 				const std::size_t slot  = id % ChunkSize;
 				if (chunk >= m_chunks.size() || m_chunks[chunk] == Arena::InvalidIndex)
 					return nullptr;
-				const auto& value = m_arena->At(m_chunks[chunk]).values[slot];
-				return value ? &*value : nullptr;
+				const auto& c = m_arena->At(m_chunks[chunk]);
+				if ((c.present & (std::uint64_t{1} << slot)) == 0)
+					return nullptr;
+				return &c.values[slot];
 			}
 
 			void Set(TermId id, T value)
 			{
 				if (!m_arena)
 					return;
-				const std::size_t chunk = id / ChunkSize;
-				const std::size_t slot  = id % ChunkSize;
+				const std::size_t   chunk = id / ChunkSize;
+				const std::size_t   slot  = id % ChunkSize;
+				const std::uint64_t bit   = std::uint64_t{1} << slot;
+				if (chunk < m_chunks.size() && m_chunks[chunk] != Arena::InvalidIndex)
+				{
+					const auto& existing = m_arena->At(m_chunks[chunk]);
+					if ((existing.present & bit) != 0 && existing.values[slot] == value)
+						return;
+				}
 				if (chunk >= m_chunks.size())
 					m_chunks.resize(chunk + 1, Arena::InvalidIndex);
 				Index& index = m_chunks[chunk];
@@ -1389,22 +1602,56 @@ namespace Rhenium
 				else if (m_arena->At(index).owner != m_owner)
 					index = m_arena->Clone(index, m_owner);
 				if (index != Arena::InvalidIndex)
-					m_arena->At(index).values[slot] = std::move(value);
+				{
+					auto& c        = m_arena->At(index);
+					c.values[slot] = std::move(value);
+					c.present |= bit;
+				}
+				m_version = m_arena->NextVersion();
 			}
 
 			void Erase(TermId id)
 			{
-				const std::size_t chunk = id / ChunkSize;
-				const std::size_t slot  = id % ChunkSize;
+				const std::size_t   chunk = id / ChunkSize;
+				const std::size_t   slot  = id % ChunkSize;
+				const std::uint64_t bit   = std::uint64_t{1} << slot;
 				if (!m_arena || chunk >= m_chunks.size()
 				    || m_chunks[chunk] == Arena::InvalidIndex
-				    || !m_arena->At(m_chunks[chunk]).values[slot])
+				    || (m_arena->At(m_chunks[chunk]).present & bit) == 0)
 					return;
 				Index& index = m_chunks[chunk];
 				if (m_arena->At(index).owner != m_owner)
 					index = m_arena->Clone(index, m_owner);
 				if (index != Arena::InvalidIndex)
-					m_arena->At(index).values[slot].reset();
+					m_arena->At(index).present &= ~bit;
+				m_version = m_arena->NextVersion();
+			}
+
+			std::uint64_t Version() const { return m_version; }
+
+			bool Empty() const
+			{
+				for (Index idx: m_chunks)
+					if (idx != Arena::InvalidIndex && m_arena->At(idx).present != 0)
+						return false;
+				return true;
+			}
+
+			std::size_t ChunkCount() const { return m_chunks.size(); }
+			const Arena* ArenaPtr() const { return m_arena; }
+			Index ChunkIndex(std::size_t chunk) const
+			{
+				return chunk < m_chunks.size() ? m_chunks[chunk] : Arena::InvalidIndex;
+			}
+			std::uint64_t ChunkMask(std::size_t chunk) const
+			{
+				if (chunk >= m_chunks.size() || m_chunks[chunk] == Arena::InvalidIndex)
+					return 0;
+				return m_arena->At(m_chunks[chunk]).present;
+			}
+			const std::array<T, ChunkSize>& ChunkValues(Index idx) const
+			{
+				return m_arena->At(idx).values;
 			}
 
 			SmallVector<TermId, 64> Keys() const
@@ -1412,11 +1659,17 @@ namespace Rhenium
 				SmallVector<TermId, 64> result;
 				for (std::size_t chunk = 0; chunk < m_chunks.size(); ++chunk)
 				{
-					if (m_chunks[chunk] == Arena::InvalidIndex)
+					const Index idx = m_chunks[chunk];
+					if (idx == Arena::InvalidIndex)
 						continue;
-					for (std::size_t slot = 0; slot < ChunkSize; ++slot)
-						if (m_arena->At(m_chunks[chunk]).values[slot])
-							result.push_back(static_cast<TermId>(chunk * ChunkSize + slot));
+					std::uint64_t mask = m_arena->At(idx).present;
+					const TermId  base = static_cast<TermId>(chunk * ChunkSize);
+					while (mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						result.push_back(base + slot);
+						mask &= (mask - 1);
+					}
 				}
 				return result;
 			}
@@ -1426,20 +1679,84 @@ namespace Rhenium
 			{
 				for (std::size_t chunk = 0; chunk < m_chunks.size(); ++chunk)
 				{
-					if (m_chunks[chunk] == Arena::InvalidIndex)
+					const Index idx = m_chunks[chunk];
+					if (idx == Arena::InvalidIndex)
 						continue;
-					const auto& values = m_arena->At(m_chunks[chunk]).values;
-					for (std::size_t slot = 0; slot < ChunkSize; ++slot)
-						if (values[slot])
-							fn(static_cast<TermId>(chunk * ChunkSize + slot), *values[slot]);
+					const auto&   c    = m_arena->At(idx);
+					std::uint64_t mask = c.present;
+					const TermId  base = static_cast<TermId>(chunk * ChunkSize);
+					while (mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						fn(base + slot, c.values[slot]);
+						mask &= (mask - 1);
+					}
+				}
+			}
+
+			template<typename Fn>
+			bool ForEachUntil(Fn&& fn) const
+			{
+				for (std::size_t chunk = 0; chunk < m_chunks.size(); ++chunk)
+				{
+					const Index idx = m_chunks[chunk];
+					if (idx == Arena::InvalidIndex)
+						continue;
+					const auto&   c    = m_arena->At(idx);
+					std::uint64_t mask = c.present;
+					const TermId  base = static_cast<TermId>(chunk * ChunkSize);
+					while (mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						if (fn(base + slot, c.values[slot]))
+							return true;
+						mask &= (mask - 1);
+					}
+				}
+				return false;
+			}
+
+			template<typename Pred>
+			void EraseIf(Pred&& pred)
+			{
+				if (!m_arena)
+					return;
+				for (std::size_t chunk = 0; chunk < m_chunks.size(); ++chunk)
+				{
+					const Index idx = m_chunks[chunk];
+					if (idx == Arena::InvalidIndex)
+						continue;
+					const auto&   c    = m_arena->At(idx);
+					std::uint64_t mask = c.present;
+					if (mask == 0)
+						continue;
+					std::uint64_t erase_mask = 0;
+					const TermId  base       = static_cast<TermId>(chunk * ChunkSize);
+					while (mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						if (pred(base + slot, c.values[slot]))
+							erase_mask |= (std::uint64_t{1} << slot);
+						mask &= (mask - 1);
+					}
+					if (erase_mask != 0)
+					{
+						Index& mut_idx = m_chunks[chunk];
+						if (m_arena->At(mut_idx).owner != m_owner)
+							mut_idx = m_arena->Clone(mut_idx, m_owner);
+						if (mut_idx != Arena::InvalidIndex)
+							m_arena->At(mut_idx).present &= ~erase_mask;
+						m_version = m_arena->NextVersion();
+					}
 				}
 			}
 
 		private:
 			void CopyFrom(const CowTable& other)
 			{
-				m_arena  = other.m_arena;
-				m_chunks = other.m_chunks;
+				m_arena   = other.m_arena;
+				m_chunks  = other.m_chunks;
+				m_version = other.m_version;
 				if (m_arena)
 				{
 					// Neither side may retain the chunk owner's epoch after sharing.
@@ -1450,9 +1767,10 @@ namespace Rhenium
 				}
 			}
 
-			Arena*             m_arena = nullptr;
-			std::vector<Index> m_chunks;
-			mutable std::uint64_t m_owner = 0;
+			Arena*                m_arena   = nullptr;
+			std::vector<Index>    m_chunks;
+			mutable std::uint64_t m_owner   = 0;
+			std::uint64_t         m_version = 0;
 		};
 
 		enum class TermOperation : std::uint8_t
@@ -1613,7 +1931,15 @@ namespace Rhenium
 				FunctionId    function;
 				PlaceId       place;
 				std::uint32_t generation = 0;
+				std::uint64_t place_bit  = 0;
 			};
+
+			static std::uint64_t PlaceBit(FunctionId function, PlaceId place)
+			{
+				const std::uint32_t h =
+					(function.value * 2654435761u) ^ (place.value * 40503u);
+				return std::uint64_t{1} << (h & 63u);
+			}
 
 			explicit TermArena(const VerificationModule& module)
 				: m_module(module)
@@ -1631,7 +1957,8 @@ namespace Rhenium
 				m_substitution_terms.resize(value_count, InvalidTerm);
 				m_substitution_generations.resize(value_count, 0);
 				m_terms.push_back(Term{});
-				m_stable_terms.push_back(false);
+				m_term_flags.push_back(kFlagAtomicAffine);
+				m_term_place_masks.push_back(0u);
 				Rehash(2 * (1 + value_count + place_count));
 			}
 
@@ -1659,12 +1986,57 @@ namespace Rhenium
 					return InvalidTerm;
 				const TermId id = static_cast<TermId>(m_terms.size());
 				m_terms.push_back(term);
-				m_stable_terms.push_back(
-					term.operation != TermOperation::Invalid
-					&& term.operation != TermOperation::Opaque
-					&& (term.left == InvalidTerm || m_stable_terms[term.left])
-					&& (term.right == InvalidTerm || m_stable_terms[term.right])
-				);
+				const std::uint8_t left_flags =
+					term.left != InvalidTerm ? m_term_flags[term.left] : kFlagStable;
+				const std::uint8_t right_flags =
+					term.right != InvalidTerm ? m_term_flags[term.right] : kFlagStable;
+				std::uint8_t flags = 0;
+				if (term.operation != TermOperation::Invalid
+				    && term.operation != TermOperation::Opaque
+				    && (left_flags & kFlagStable) != 0 && (right_flags & kFlagStable) != 0)
+					flags |= kFlagStable;
+				if (term.operation == TermOperation::SpecCall
+				    || term.operation == TermOperation::Element
+				    || (left_flags & kFlagReadsMemory) != 0
+				    || (right_flags & kFlagReadsMemory) != 0)
+				{
+					flags |= kFlagReadsMemory;
+					m_any_memory_read = true;
+				}
+				if (term.operation == TermOperation::Conditional
+				    || (left_flags & kFlagHasConditional) != 0
+				    || (right_flags & kFlagHasConditional) != 0)
+					flags |= kFlagHasConditional;
+				if (term.operation != TermOperation::Constant
+				    && term.operation != TermOperation::Add
+				    && term.operation != TermOperation::Subtract
+				    && term.operation != TermOperation::Multiply
+				    && term.operation != TermOperation::Negate
+				    && term.operation != TermOperation::ShiftLeft
+				    && term.operation != TermOperation::Convert)
+					flags |= kFlagAtomicAffine;
+				if ((left_flags & kFlagHasConstDivide) != 0
+				    || (right_flags & kFlagHasConstDivide) != 0)
+					flags |= kFlagHasConstDivide;
+				else if (term.operation == TermOperation::Divide && term.right != InvalidTerm)
+				{
+					const Term& rhs = m_terms[term.right];
+					if (rhs.operation == TermOperation::Constant && !rhs.is_negative
+					    && rhs.value != 0)
+						flags |= kFlagHasConstDivide;
+				}
+				m_term_flags.push_back(flags);
+				std::uint64_t pmask = 0;
+				if (term.operation == TermOperation::Place)
+					pmask = PlaceBit(term.function, term.place);
+				else
+				{
+					if (term.left != InvalidTerm)
+						pmask |= m_term_place_masks[term.left];
+					if (term.right != InvalidTerm)
+						pmask |= m_term_place_masks[term.right];
+				}
+				m_term_place_masks.push_back(pmask);
 				m_term_buckets[bucket] = id;
 				return id;
 			}
@@ -1740,11 +2112,20 @@ namespace Rhenium
 					m_dependency_generations.resize(m_terms.size(), 0);
 					m_dependency_results.resize(m_terms.size(), false);
 				}
-				return DependencyQuery{function, place, m_dependency_generation};
+				return DependencyQuery{
+					function,
+					place,
+					m_dependency_generation,
+					PlaceBit(function, place),
+				};
 			}
 
 			bool DependsOn(TermId id, const DependencyQuery& query) const
 			{
+				if (id == InvalidTerm || id >= m_term_place_masks.size())
+					return false;
+				if ((m_term_place_masks[id] & query.place_bit) == 0)
+					return false;
 				const Term* term = Get(id);
 				if (!term)
 					return false;
@@ -1855,7 +2236,34 @@ namespace Rhenium
 
 			bool IsStableExpression(TermId id) const
 			{
-				return id != InvalidTerm && id < m_stable_terms.size() && m_stable_terms[id];
+				return id != InvalidTerm && id < m_term_flags.size()
+				    && (m_term_flags[id] & kFlagStable) != 0;
+			}
+
+			bool HasAnyMemoryRead() const { return m_any_memory_read; }
+
+			bool ReadsMemory(TermId id) const
+			{
+				return id != InvalidTerm && id < m_term_flags.size()
+				    && (m_term_flags[id] & kFlagReadsMemory) != 0;
+			}
+
+			bool ContainsConditional(TermId id) const
+			{
+				return id != InvalidTerm && id < m_term_flags.size()
+				    && (m_term_flags[id] & kFlagHasConditional) != 0;
+			}
+
+			bool IsAtomicForAffine(TermId id) const
+			{
+				return id == InvalidTerm || id >= m_term_flags.size()
+				    || (m_term_flags[id] & kFlagAtomicAffine) != 0;
+			}
+
+			bool HasConstDivide(TermId id) const
+			{
+				return id != InvalidTerm && id < m_term_flags.size()
+				    && (m_term_flags[id] & kFlagHasConstDivide) != 0;
 			}
 
 		private:
@@ -2507,10 +2915,18 @@ namespace Rhenium
 				return memo;
 			}
 
-			const VerificationModule& m_module;
+			static constexpr std::uint8_t kFlagStable         = 1u << 0;
+			static constexpr std::uint8_t kFlagReadsMemory    = 1u << 1;
+			static constexpr std::uint8_t kFlagHasConditional = 1u << 2;
+			static constexpr std::uint8_t kFlagAtomicAffine   = 1u << 3;
+			static constexpr std::uint8_t kFlagHasConstDivide = 1u << 4;
+
+			const VerificationModule&  m_module;
 			std::deque<Term>           m_terms;
 			std::vector<TermId>        m_term_buckets;
-			std::vector<bool>          m_stable_terms;
+			std::vector<std::uint8_t>  m_term_flags;
+			std::vector<std::uint64_t> m_term_place_masks;
+			bool                       m_any_memory_read = false;
 			std::vector<std::size_t>   m_value_offsets;
 			std::vector<TermId>        m_value_terms;
 			std::vector<TermId>        m_substitution_terms;
@@ -2529,6 +2945,7 @@ namespace Rhenium
 			ChunkArena<TermId>        terms;
 			ChunkArena<std::uint64_t> lengths;
 			ChunkArena<std::uint8_t>  flags;
+			std::uint64_t             vec_version = 0;
 
 			void Reset()
 			{
@@ -2553,6 +2970,69 @@ namespace Rhenium
 			}
 		};
 
+		struct FactsQueryStamp
+		{
+			std::uint64_t intervals        = 0;
+			std::uint64_t float_ranges     = 0;
+			std::uint64_t congruences      = 0;
+			std::uint64_t region_intervals = 0;
+			std::uint64_t value_sources    = 0;
+			std::uint64_t aliases          = 0;
+			std::uint64_t at_most_length   = 0;
+			std::uint64_t less_than_length = 0;
+			std::uint64_t less_equal       = 0;
+			std::uint64_t less_than        = 0;
+			std::uint64_t minimum_lengths  = 0;
+			std::uint64_t length_intervals = 0;
+			std::uint64_t length_sources   = 0;
+			std::uint64_t nonzero          = 0;
+			std::uint64_t not_equal_const  = 0;
+			std::uint64_t not_equal        = 0;
+			std::uint64_t element_facts    = 0;
+			std::uint64_t forall_facts     = 0;
+			std::uint64_t disjunctions     = 0;
+
+			bool operator==(const FactsQueryStamp& o) const
+			{
+				return intervals == o.intervals && float_ranges == o.float_ranges
+				    && congruences == o.congruences && region_intervals == o.region_intervals
+				    && value_sources == o.value_sources && aliases == o.aliases
+				    && at_most_length == o.at_most_length
+				    && less_than_length == o.less_than_length && less_equal == o.less_equal
+				    && less_than == o.less_than && minimum_lengths == o.minimum_lengths
+				    && length_intervals == o.length_intervals && length_sources == o.length_sources
+				    && nonzero == o.nonzero && not_equal_const == o.not_equal_const
+				    && not_equal == o.not_equal && element_facts == o.element_facts
+				    && forall_facts == o.forall_facts && disjunctions == o.disjunctions;
+			}
+			bool operator!=(const FactsQueryStamp& o) const { return !(*this == o); }
+		};
+
+		struct FactsReduceStamp
+		{
+			std::uint64_t intervals        = 0;
+			std::uint64_t congruences      = 0;
+			std::uint64_t aliases          = 0;
+			std::uint64_t value_sources    = 0;
+			std::uint64_t less_equal       = 0;
+			std::uint64_t less_than        = 0;
+			std::uint64_t nonzero          = 0;
+			std::uint64_t not_equal_const  = 0;
+			std::uint64_t minimum_lengths  = 0;
+			std::uint64_t length_intervals = 0;
+			std::uint64_t length_sources   = 0;
+
+			bool operator==(const FactsReduceStamp& o) const
+			{
+				return intervals == o.intervals && congruences == o.congruences
+				    && aliases == o.aliases && value_sources == o.value_sources
+				    && less_equal == o.less_equal && less_than == o.less_than
+				    && nonzero == o.nonzero && not_equal_const == o.not_equal_const
+				    && minimum_lengths == o.minimum_lengths
+				    && length_intervals == o.length_intervals && length_sources == o.length_sources;
+			}
+		};
+
 		struct Facts
 		{
 			explicit Facts(FactStorage& storage)
@@ -2565,10 +3045,60 @@ namespace Rhenium
 				, live_places(storage.flags)
 				, at_most_length(storage.terms)
 				, less_than_length(storage.terms)
+				, less_equal(storage.vec_version)
+				, less_than(storage.vec_version)
 				, minimum_lengths(storage.lengths)
 				, length_intervals(storage.intervals)
 				, length_sources(storage.terms)
+				, nonzero(storage.vec_version)
+				, not_equal_const(storage.vec_version)
+				, not_equal(storage.vec_version)
+				, element_facts(storage.vec_version)
+				, forall_facts(storage.vec_version)
+				, disjunctions(storage.vec_version)
 			{}
+
+			FactsQueryStamp QueryStamp() const
+			{
+				return FactsQueryStamp{
+					intervals.Version(),
+					float_ranges.Version(),
+					congruences.Version(),
+					region_intervals.Version(),
+					value_sources.Version(),
+					aliases.Version(),
+					at_most_length.Version(),
+					less_than_length.Version(),
+					less_equal.Version(),
+					less_than.Version(),
+					minimum_lengths.Version(),
+					length_intervals.Version(),
+					length_sources.Version(),
+					nonzero.Version(),
+					not_equal_const.Version(),
+					not_equal.Version(),
+					element_facts.Version(),
+					forall_facts.Version(),
+					disjunctions.Version(),
+				};
+			}
+
+			FactsReduceStamp ReduceStamp() const
+			{
+				return FactsReduceStamp{
+					intervals.Version(),
+					congruences.Version(),
+					aliases.Version(),
+					value_sources.Version(),
+					less_equal.Version(),
+					less_than.Version(),
+					nonzero.Version(),
+					not_equal_const.Version(),
+					minimum_lengths.Version(),
+					length_intervals.Version(),
+					length_sources.Version(),
+				};
+			}
 
 			CowTable<Interval>      intervals;
 			CowTable<FloatRange>    float_ranges;
@@ -2589,14 +3119,14 @@ namespace Rhenium
 			CowTable<std::uint8_t>  live_places;
 			CowTable<TermId>        at_most_length;
 			CowTable<TermId>        less_than_length;
-			SmallVector<std::pair<TermId, TermId>, 32> less_equal;
-			SmallVector<std::pair<TermId, TermId>, 16> less_than;
+			TrackedSmallVector<std::pair<TermId, TermId>, 32> less_equal;
+			TrackedSmallVector<std::pair<TermId, TermId>, 16> less_than;
 			CowTable<std::uint64_t> minimum_lengths;
 			CowTable<Interval>      length_intervals;
 			CowTable<TermId>        length_sources;
-			SmallVector<TermId, 32> nonzero;
-			SmallVector<std::pair<TermId, Int128>, 16> not_equal_const;
-			SmallVector<std::pair<TermId, TermId>, 8>  not_equal;
+			TrackedSmallVector<TermId, 32> nonzero;
+			TrackedSmallVector<std::pair<TermId, Int128>, 16> not_equal_const;
+			TrackedSmallVector<std::pair<TermId, TermId>, 8>  not_equal;
 			struct RecurrenceUpdate
 			{
 				TermId       term  = InvalidTerm;
@@ -2621,7 +3151,7 @@ namespace Rhenium
 					    && value == other.value && region == other.region;
 				}
 			};
-			SmallVector<ElementFact, 16> element_facts;
+			TrackedSmallVector<ElementFact, 16> element_facts;
 			struct ForallFact
 			{
 				TermId     lo        = InvalidTerm;
@@ -2638,18 +3168,16 @@ namespace Rhenium
 					    && inclusive == other.inclusive;
 				}
 			};
-			SmallVector<ForallFact, 8> forall_facts;
+			TrackedSmallVector<ForallFact, 8> forall_facts;
 			// Guarded disjunctions (`lhs || rhs`) assumed from `ensures`/`requires`; discharged
 			// when one side becomes provably false along a branch.
-			SmallVector<std::pair<TermId, TermId>, 8> disjunctions;
+			TrackedSmallVector<std::pair<TermId, TermId>, 8> disjunctions;
 			SmallVector<RecurrenceUpdate, 16> recurrence_updates;
-		};
-
-		struct ProofQueryCache
-		{
-			std::uint32_t                         generation = 0;
-			std::unordered_map<TermId, KnownBits> known_bits;
-			std::unordered_set<TermId>            known_bits_active;
+			bool                              has_reduced_stamp   = false;
+			FactsReduceStamp                  last_reduced_stamp;
+			std::uint64_t                     last_iv_to_cong_ver = std::numeric_limits<std::uint64_t>::max();
+			std::uint64_t                     last_cong_to_iv_ver = std::numeric_limits<std::uint64_t>::max();
+			std::uint64_t                     last_cong_iv_ver    = std::numeric_limits<std::uint64_t>::max();
 		};
 
 		struct ProofIntervalCacheEntry
@@ -2666,6 +3194,163 @@ namespace Rhenium
 			std::uint8_t state  = 0;
 			bool         result = false;
 		};
+
+		struct ProofCongruenceCacheEntry
+		{
+			Congruence    value;
+			std::uint32_t generation = 0;
+			std::uint8_t  state      = 0;
+		};
+
+		struct ProofAffineCacheEntry
+		{
+			AffineExpression expr;
+			std::uint64_t    coeff_hash = 0;
+			std::uint8_t     state      = 0;
+		};
+
+		struct QueryEdgeHashEntry
+		{
+			std::uint64_t coeff_hash  = 0;
+			std::uint32_t edge_index  = 0;
+			std::uint32_t affine_slot = 0;
+
+			bool operator<(const QueryEdgeHashEntry& other) const
+			{
+				return coeff_hash < other.coeff_hash
+				    || (coeff_hash == other.coeff_hash && edge_index < other.edge_index);
+			}
+		};
+
+		struct QueryRelDiffEntry
+		{
+			std::uint64_t    coeff_hash = 0;
+			std::uint32_t    edge_index = 0;
+			AffineExpression diff;
+		};
+
+		// Per-Facts isolated cache frame. Nested queries on a different `Facts`
+		// (e.g. `EvaluateFloatTerm` on `Conditional` `then_facts`/`else_facts`)
+		// push a fresh frame onto a pointer-stable `std::deque<QueryFrame>`, leaving
+		// every outer iterator, relation slot, interval/congruence table, and edge
+		// index completely untouched.
+		struct QueryFrame
+		{
+			std::vector<ProofIntervalCacheEntry>   intervals;
+			std::vector<ProofCongruenceCacheEntry> congruences;
+			std::vector<ProofRelationCacheEntry>   relations;
+			std::vector<std::uint32_t>             rel_buckets;
+			std::uint32_t                          edge_index_gen         = 0;
+			bool                                   has_const_divide_eq    = false;
+			std::vector<QueryEdgeHashEntry>        le_entries;
+			std::vector<QueryEdgeHashEntry>        lt_entries;
+			std::vector<std::uint32_t>             spec_le_edges;
+			std::vector<std::uint32_t>             wrap_le_edges;
+			std::vector<std::uint32_t>             wrap_lt_edges;
+			std::vector<std::uint32_t>             invalid_le_edges;
+			std::vector<std::uint32_t>             invalid_lt_edges;
+			std::vector<std::uint64_t>             lt_gaps;
+			std::uint32_t                          lt_gaps_gen            = 0;
+			std::uint32_t                          rel_diff_gen           = 0;
+			std::vector<QueryRelDiffEntry>         le_diffs;
+			std::vector<QueryRelDiffEntry>         lt_diffs;
+			std::uint32_t                          query_generation       = 0;
+			std::uint32_t                          affine_generation      = 0;
+			bool                                   cached_query_valid     = false;
+			FactsQueryStamp                        cached_query_stamp;
+			int                                    cached_unfold_depth    = 0;
+			bool                                   cached_checking_contra = false;
+			bool                                   cached_affine_valid    = false;
+			bool                                   affine_used_quick_iv   = false;
+			std::uint64_t                          cached_affine_aliases  = 0;
+			std::uint64_t                          cached_affine_le       = 0;
+			std::uint64_t                          cached_affine_lt       = 0;
+			std::uint64_t                          cached_affine_iv       = 0;
+			std::uint64_t                          cached_affine_vs       = 0;
+			std::uint64_t                          cached_affine_len_iv   = 0;
+			std::uint64_t                          cached_affine_len_src  = 0;
+			std::uint64_t                          cached_affine_min_len  = 0;
+		};
+
+		struct ProofQueryCache
+		{
+			std::uint32_t                         generation        = 0;
+			std::uint32_t                         affine_generation = 0;
+			std::uint32_t*                        depth_ptr         = nullptr;
+			std::uint32_t*                        cycle_hits_ptr    = nullptr;
+			QueryFrame**                          active_frame_ptr  = nullptr;
+			QueryFrame*                           prev_frame        = nullptr;
+			std::deque<QueryFrame>*               nested_frames_ptr = nullptr;
+			std::unordered_map<TermId, KnownBits> known_bits;
+			std::unordered_set<TermId>            known_bits_active;
+
+			ProofQueryCache(
+				std::uint32_t           gen,
+				std::uint32_t           af_gen,
+				std::uint32_t*          depth,
+				std::uint32_t*          cycle_hits,
+				QueryFrame**            active_frame,
+				QueryFrame*             previous_frame,
+				std::deque<QueryFrame>* nested_frames
+			)
+				: generation(gen)
+				, affine_generation(af_gen)
+				, depth_ptr(depth)
+				, cycle_hits_ptr(cycle_hits)
+				, active_frame_ptr(active_frame)
+				, prev_frame(previous_frame)
+				, nested_frames_ptr(nested_frames)
+			{}
+			ProofQueryCache(const ProofQueryCache&)            = delete;
+			ProofQueryCache& operator=(const ProofQueryCache&) = delete;
+			ProofQueryCache(ProofQueryCache&& other) noexcept
+				: generation(other.generation)
+				, affine_generation(other.affine_generation)
+				, depth_ptr(other.depth_ptr)
+				, cycle_hits_ptr(other.cycle_hits_ptr)
+				, active_frame_ptr(other.active_frame_ptr)
+				, prev_frame(other.prev_frame)
+				, nested_frames_ptr(other.nested_frames_ptr)
+				, known_bits(std::move(other.known_bits))
+				, known_bits_active(std::move(other.known_bits_active))
+			{
+				other.depth_ptr         = nullptr;
+				other.cycle_hits_ptr    = nullptr;
+				other.active_frame_ptr  = nullptr;
+				other.prev_frame        = nullptr;
+				other.nested_frames_ptr = nullptr;
+			}
+			~ProofQueryCache()
+			{
+				if (prev_frame != nullptr && active_frame_ptr != nullptr
+				    && nested_frames_ptr != nullptr && !nested_frames_ptr->empty())
+				{
+					*active_frame_ptr = prev_frame;
+					nested_frames_ptr->pop_back();
+				}
+				if (depth_ptr && --(*depth_ptr) == 0 && cycle_hits_ptr && *cycle_hits_ptr != 0)
+				{
+					*cycle_hits_ptr = 0;
+					if (active_frame_ptr && *active_frame_ptr)
+						(*active_frame_ptr)->cached_query_valid = false;
+				}
+			}
+		};
+
+		std::uint64_t HashAffineCoefficients(const AffineExpression& expr)
+		{
+			std::uint64_t h = 14695981039346656037ULL;
+			h ^= expr.coefficients.size();
+			h *= 1099511628211ULL;
+			for (const AffineCoefficient& c: expr.coefficients)
+			{
+				h ^= c.term;
+				h *= 1099511628211ULL;
+				h ^= static_cast<std::uint64_t>(c.coefficient);
+				h *= 1099511628211ULL;
+			}
+			return h;
+		}
 
 		struct GuardedResultCase
 		{
@@ -2758,8 +3443,8 @@ namespace Rhenium
 				std::size_t term_capacity = 1;
 				for (const VerificationFunction& function: module.functions)
 					term_capacity += function.values.size() + function.places.size();
-				m_query_intervals.reserve(term_capacity);
-				m_query_relations.reserve(term_capacity);
+				m_root_frame.intervals.reserve(term_capacity);
+				m_root_frame.relations.reserve(term_capacity);
 			}
 
 			IRProver(const IRProver& tpl, ProofCache* cache)
@@ -2775,9 +3460,14 @@ namespace Rhenium
 				, m_bool_type(tpl.m_bool_type)
 			{
 				const std::size_t cap = std::max<std::size_t>(m_terms.Size(), 64u);
-				m_query_intervals.reserve(cap);
-				m_query_relations.reserve(cap);
+				m_root_frame.intervals.reserve(cap);
+				m_root_frame.relations.reserve(cap);
 			}
+
+			IRProver(const IRProver&)            = delete;
+			IRProver& operator=(const IRProver&) = delete;
+			IRProver(IRProver&&)                 = delete;
+			IRProver& operator=(IRProver&&)      = delete;
 
 			void                         PrepareCalledSummaries();
 			const auto&                  Statistics() const { return m_result.statistics; }
@@ -2798,7 +3488,8 @@ namespace Rhenium
 			const VerificationType* Type(VerificationTypeId id) const;
 			const VerificationType* Type(TermId term) const { return m_terms.Type(term); }
 			SourceSpan Span(OriginId origin) const;
-			ProofQueryCache BeginProofQuery() const;
+			ProofQueryCache BeginProofQuery(const Facts& facts) const;
+			void            InvalidateQueryCaches() const;
 			OriginId ValueOrigin(const VerificationFunction& function, ValueId value) const;
 			bool OriginIs(OriginId origin, OriginKind kind) const;
 			TermId OperandTerm(
@@ -2828,6 +3519,54 @@ namespace Rhenium
 			) const;
 			bool ContainsFloatPredicate(TermId term, int depth = 0) const;
 			Congruence EvaluateCongruence(TermId term, const Facts& facts) const;
+			Congruence EvaluateCongruence(
+				TermId           term,
+				const Facts&     facts,
+				ProofQueryCache* cache
+			) const;
+			Congruence EvaluateCongruenceImpl(
+				TermId           term,
+				const Facts&     facts,
+				ProofQueryCache* cache,
+				std::uint32_t    cong_gen
+			) const;
+			std::uint32_t GetTermAffineSlot(
+				TermId           term,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
+			const ProofAffineCacheEntry& GetTermAffine(
+				TermId           term,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
+			void EnsureQueryEdgeIndex(const Facts& facts, ProofQueryCache& cache) const;
+			void EnsureQueryRelDiffIndex(const Facts& facts, ProofQueryCache& cache) const;
+			std::uint64_t CachedStrictGap(
+				std::uint32_t    edge_index,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
+			bool AddAffineTermCached(
+				AffineExpression& expression,
+				TermId            term,
+				std::int64_t      multiplier,
+				const Facts&      facts,
+				ProofQueryCache&  cache
+			) const;
+			AffineExpression NormalizeAffineCached(
+				TermId           left,
+				TermId           right,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
+			AffineExpression NormalizeAffineWithEqualitiesCached(
+				TermId           left,
+				TermId           right,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
+			std::size_t LookupOrInsertRelationCache(TermId left, TermId right, bool& hit, bool& cached_val) const;
 			KnownBits EvaluateKnownBits(
 				TermId           term,
 				const Facts&     facts,
@@ -2843,9 +3582,10 @@ namespace Rhenium
 				ProofQueryCache& cache
 			) const;
 			bool ProvesTermLessEqualWithoutEvaluation(
-				TermId       left,
-				TermId       right,
-				const Facts& facts
+				TermId           left,
+				TermId           right,
+				const Facts&     facts,
+				ProofQueryCache* cache = nullptr
 			) const;
 			bool ProvesTermAtMostLength(TermId term, TermId sequence, const Facts& facts) const;
 			bool ProvesTermAtMostLength(
@@ -2855,10 +3595,20 @@ namespace Rhenium
 				ProofQueryCache& cache
 			) const;
 			bool ProvesTermBelowLength(TermId index, TermId sequence, const Facts& facts) const;
+			bool ProvesTermBelowLength(
+				TermId           index,
+				TermId           sequence,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
 			TermId CanonicalAlias(TermId term, const Facts& facts) const;
 			void   ReparentAliases(Facts& facts, TermId target) const;
 			void   MaterializeAlias(Facts& facts, TermId alias) const;
-			bool   IsKnownNonzero(TermId term, const Facts& facts) const;
+			bool   IsKnownNonzero(
+				TermId           term,
+				const Facts&     facts,
+				ProofQueryCache* cache = nullptr
+			) const;
 			bool   IsKnownNotEqualConst(TermId term, Int128 value, const Facts& facts) const;
 			bool ProveCondition(TermId condition, const Facts& facts) const;
 			std::string ImpossibleConditionDetail(TermId condition, const Facts& facts) const;
@@ -2870,30 +3620,10 @@ namespace Rhenium
 				TermOperation operation,
 				Facts&        facts
 			) const;
-			bool AddAffineTerm(
-				AffineExpression& expression,
-				TermId            term,
-				std::int64_t      multiplier,
-				const Facts*      facts = nullptr
-			) const;
-			AffineExpression NormalizeAffine(
-				TermId       left,
-				TermId       right,
-				const Facts* facts = nullptr
-			) const;
-			AffineExpression NormalizeAffineWithEqualities(
-				TermId       left,
-				TermId       right,
-				const Facts& facts
-			) const;
 			ScaledQuotient ParseScaledQuotient(
 				TermId                   term,
 				const Facts&             facts,
 				SmallVector<TermId, 16>& visited
-			) const;
-			Interval EvaluateAffineExpression(
-				const AffineExpression& expression,
-				const Facts&            facts
 			) const;
 			Interval EvaluateAffineExpression(
 				const AffineExpression& expression,
@@ -3043,6 +3773,12 @@ namespace Rhenium
 				ProofQueryCache& cache
 			) const;
 			bool ProveStrictLess(TermId left, TermId right, const Facts& facts) const;
+			bool ProveStrictLess(
+				TermId           left,
+				TermId           right,
+				const Facts&     facts,
+				ProofQueryCache& cache
+			) const;
 			bool ProveConditionFalse(TermId condition, const Facts& facts) const;
 			void DischargeDisjunctions(Facts& facts) const;
 			Substitution BuildCallSubstitution(
@@ -3242,8 +3978,45 @@ namespace Rhenium
 				return it->second[region.value];
 			}
 
-			bool TermHasSpecCallTouchingRegion(TermId term_id, RegionId region) const
+			static void RequireQueryInvariant(bool condition)
 			{
+				assert(condition);
+				if (!condition)
+					std::abort();
+			}
+
+			bool TermReadsRegion(TermId term_id, RegionId region) const
+			{
+				if (!m_terms.ReadsMemory(term_id))
+					return false;
+				if (!region)
+					return true;
+				auto elem_seq_touches_region = [&](TermId seq_id) -> bool
+				{
+					const Term* seq = m_terms.Get(seq_id);
+					if (!seq)
+						return true;
+					// Immutable string / byte-string / lookup-table literals cannot be written.
+					if (seq->operation == TermOperation::Sequence)
+					{
+						if (seq->left == InvalidTerm)
+							return false;
+						seq = m_terms.Get(seq->left);
+					}
+					if (seq && seq->operation == TermOperation::Place
+					    && InRange(seq->function, m_module.functions.size()))
+					{
+						const VerificationFunction& fn = m_module.functions[seq->function.value];
+						if (InRange(seq->place, fn.places.size()))
+						{
+							const RegionId seq_region = fn.places[seq->place.value].region;
+							if (seq_region)
+								return seq_region == region;
+						}
+					}
+					// Sequence base could not be resolved to a specific region: fail closed.
+					return true;
+				};
 				std::array<TermId, 128> stack{};
 				std::size_t             sp = 0;
 				stack[sp++]                = term_id;
@@ -3253,10 +4026,26 @@ namespace Rhenium
 					const Term*  t      = m_terms.Get(cur_id);
 					if (!t)
 						continue;
+					if (t->operation == TermOperation::Element)
+					{
+						if (elem_seq_touches_region(t->left))
+							return true;
+						if (t->left != InvalidTerm && m_terms.ReadsMemory(t->left))
+						{
+							if (sp >= stack.size())
+								return true;
+							stack[sp++] = t->left;
+						}
+						if (t->right != InvalidTerm && m_terms.ReadsMemory(t->right))
+						{
+							if (sp >= stack.size())
+								return true;
+							stack[sp++] = t->right;
+						}
+						continue;
+					}
 					if (t->operation == TermOperation::SpecCall)
 					{
-						if (!region)
-							return true;
 						SmallVector<TermId, 8> args;
 						if (!m_terms.UnpackSpecCall(cur_id, args))
 							return true;
@@ -3275,109 +4064,131 @@ namespace Rhenium
 								{
 									const VerificationFunction& fn =
 										m_module.functions[at->function.value];
-									if (InRange(at->place, fn.places.size())
-									    && fn.places[at->place.value].region == region)
-										return true;
-								}
-								if (at->operation == TermOperation::Sequence
-								    || at->operation == TermOperation::Element)
-								{
-									const Term* st = m_terms.Get(at->left);
-									if (st && st->operation == TermOperation::Place
-									    && InRange(st->function, m_module.functions.size()))
+									if (InRange(at->place, fn.places.size()))
 									{
-										const VerificationFunction& fn =
-											m_module.functions[st->function.value];
-										if (InRange(st->place, fn.places.size())
-										    && fn.places[st->place.value].region == region)
+										const RegionId pl_region =
+											fn.places[at->place.value].region;
+										if (pl_region == region)
 											return true;
+										if (!pl_region)
+										{
+											const VerificationType* ty = Type(at->type);
+											if (ty
+											    && (ty->kind == VerificationTypeKind::Slice
+											        || ty->kind == VerificationTypeKind::Array
+											        || ty->kind == VerificationTypeKind::Pointer))
+												return true;
+										}
 									}
 								}
-								if (at->left != InvalidTerm && asp < astack.size())
+								else if (at->operation == TermOperation::Element)
+								{
+									if (elem_seq_touches_region(at->left))
+										return true;
+								}
+								else if (at->operation == TermOperation::Sequence)
+								{
+									if (at->left != InvalidTerm
+									    && elem_seq_touches_region(at->left))
+										return true;
+								}
+								else if (at->operation == TermOperation::Opaque)
+								{
+									const VerificationType* ty = Type(at->type);
+									if (ty
+									    && (ty->kind == VerificationTypeKind::Slice
+									        || ty->kind == VerificationTypeKind::Array
+									        || ty->kind == VerificationTypeKind::Pointer))
+										return true;
+								}
+								if (at->left != InvalidTerm)
+								{
+									if (asp >= astack.size())
+										return true;
 									astack[asp++] = at->left;
-								if (at->right != InvalidTerm && asp < astack.size())
+								}
+								if (at->right != InvalidTerm)
+								{
+									if (asp >= astack.size())
+										return true;
 									astack[asp++] = at->right;
+								}
 							}
 						}
 						continue;
 					}
-					if (t->left != InvalidTerm && sp < stack.size())
+					if (t->left != InvalidTerm && m_terms.ReadsMemory(t->left))
+					{
+						if (sp >= stack.size())
+							return true;
 						stack[sp++] = t->left;
-					if (t->right != InvalidTerm && sp < stack.size())
+					}
+					if (t->right != InvalidTerm && m_terms.ReadsMemory(t->right))
+					{
+						if (sp >= stack.size())
+							return true;
 						stack[sp++] = t->right;
+					}
 				}
 				return false;
 			}
 
-			void InvalidateSpecCallsForRegion(RegionId region, Facts& facts) const
+			void InvalidateMemoryFactsForRegion(RegionId region, Facts& facts) const
 			{
+				if (!m_terms.HasAnyMemoryRead())
+					return;
 				auto depends = [&](TermId term)
-				{ return TermHasSpecCallTouchingRegion(term, region); };
-				for (TermId term: facts.intervals.Keys())
-					if (depends(term))
-						facts.intervals.Erase(term);
-				for (TermId term: facts.float_ranges.Keys())
-					if (depends(term))
-						facts.float_ranges.Erase(term);
-				for (TermId term: facts.congruences.Keys())
-					if (depends(term))
-						facts.congruences.Erase(term);
-				for (TermId term: facts.value_sources.Keys())
-				{
-					const TermId* src = facts.value_sources.Get(term);
-					if (depends(term) || (src && depends(*src)))
-						facts.value_sources.Erase(term);
-				}
-				for (TermId term: facts.aliases.Keys())
-				{
-					const TermId* root = facts.aliases.Get(term);
-					if (depends(term) || (root && depends(*root)))
-						facts.aliases.Erase(term);
-				}
-				for (auto rel = facts.less_equal.begin(); rel != facts.less_equal.end();)
-					if (depends(rel->first) || depends(rel->second))
-						rel = facts.less_equal.erase(rel);
-					else
-						++rel;
-				for (auto rel = facts.less_than.begin(); rel != facts.less_than.end();)
-					if (depends(rel->first) || depends(rel->second))
-						rel = facts.less_than.erase(rel);
-					else
-						++rel;
-				for (auto nz = facts.nonzero.begin(); nz != facts.nonzero.end();)
-					if (depends(*nz))
-						nz = facts.nonzero.erase(nz);
-					else
-						++nz;
-				for (auto ne = facts.not_equal_const.begin(); ne != facts.not_equal_const.end();)
-					if (depends(ne->first))
-						ne = facts.not_equal_const.erase(ne);
-					else
-						++ne;
-				for (auto ne = facts.not_equal.begin(); ne != facts.not_equal.end();)
-					if (depends(ne->first) || depends(ne->second))
-						ne = facts.not_equal.erase(ne);
-					else
-						++ne;
-				for (auto dj = facts.disjunctions.begin(); dj != facts.disjunctions.end();)
-					if (depends(dj->first) || depends(dj->second))
-						dj = facts.disjunctions.erase(dj);
-					else
-						++dj;
-				for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
-					if (depends(ef->value) || depends(ef->index))
-						ef = facts.element_facts.erase(ef);
-					else
-						++ef;
-				for (TermId term: facts.length_intervals.Keys())
-					if (depends(term))
-						facts.length_intervals.Erase(term);
-				for (TermId term: facts.length_sources.Keys())
-				{
-					const TermId* src = facts.length_sources.Get(term);
-					if (depends(term) || (src && depends(*src)))
-						facts.length_sources.Erase(term);
-				}
+				{ return TermReadsRegion(term, region); };
+				facts.intervals.EraseIf([&](TermId term, const Interval&) { return depends(term); });
+				facts.float_ranges.EraseIf(
+					[&](TermId term, const FloatRange&) { return depends(term); }
+				);
+				facts.congruences.EraseIf(
+					[&](TermId term, const Congruence&) { return depends(term); }
+				);
+				facts.value_sources.EraseIf(
+					[&](TermId term, TermId src) { return depends(term) || depends(src); }
+				);
+				facts.aliases.EraseIf(
+					[&](TermId term, TermId root) { return depends(term) || depends(root); }
+				);
+				facts.less_than_length.EraseIf(
+					[&](TermId term, TermId seq) { return depends(term) || depends(seq); }
+				);
+				facts.at_most_length.EraseIf(
+					[&](TermId term, TermId seq) { return depends(term) || depends(seq); }
+				);
+				facts.minimum_lengths.EraseIf(
+					[&](TermId term, std::uint64_t) { return depends(term); }
+				);
+				facts.less_equal.EraseIf(
+					[&](const auto& rel) { return depends(rel.first) || depends(rel.second); }
+				);
+				facts.less_than.EraseIf(
+					[&](const auto& rel) { return depends(rel.first) || depends(rel.second); }
+				);
+				facts.nonzero.EraseIf(depends);
+				facts.not_equal_const.EraseIf([&](const auto& ne) { return depends(ne.first); });
+				facts.not_equal.EraseIf(
+					[&](const auto& ne) { return depends(ne.first) || depends(ne.second); }
+				);
+				facts.disjunctions.EraseIf(
+					[&](const auto& dj) { return depends(dj.first) || depends(dj.second); }
+				);
+				facts.element_facts.EraseIf(
+					[&](const Facts::ElementFact& ef)
+					{ return depends(ef.value) || depends(ef.index); }
+				);
+				facts.forall_facts.EraseIf(
+					[&](const Facts::ForallFact& ff)
+					{ return depends(ff.lo) || depends(ff.hi); }
+				);
+				facts.length_intervals.EraseIf(
+					[&](TermId term, const Interval&) { return depends(term); }
+				);
+				facts.length_sources.EraseIf(
+					[&](TermId term, TermId src) { return depends(term) || depends(src); }
+				);
 			}
 
 			void InvalidateSingleRegion(RegionId region, Facts& facts) const
@@ -3385,29 +4196,26 @@ namespace Rhenium
 				if (!region)
 					return;
 				facts.region_intervals.Erase(region.value);
-				for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
-					if (ef->region == region)
-						ef = facts.element_facts.erase(ef);
-					else
-						++ef;
-				for (auto ff = facts.forall_facts.begin(); ff != facts.forall_facts.end();)
-				{
-					bool reads_region = false;
-					(void)ForallBodyReadsRegionOnlyAtVar(
-						ff->body,
-						ff->owner,
-						ff->var_place,
-						region,
-						InvalidTerm,
-						facts,
-						reads_region
-					);
-					if (reads_region)
-						ff = facts.forall_facts.erase(ff);
-					else
-						++ff;
-				}
-				InvalidateSpecCallsForRegion(region, facts);
+				facts.element_facts.EraseIf(
+					[&](const Facts::ElementFact& ef) { return ef.region == region; }
+				);
+				facts.forall_facts.EraseIf(
+					[&](const Facts::ForallFact& ff)
+					{
+						bool reads_region = false;
+						(void)ForallBodyReadsRegionOnlyAtVar(
+							ff.body,
+							ff.owner,
+							ff.var_place,
+							region,
+							InvalidTerm,
+							facts,
+							reads_region
+						);
+						return reads_region;
+					}
+				);
+				InvalidateMemoryFactsForRegion(region, facts);
 			}
 
 			void InvalidateRegionAndAliases(
@@ -3456,7 +4264,7 @@ namespace Rhenium
 					ReparentAliases(facts, target);
 					ForgetPlace(facts, m_terms.BeginDependencyQuery(function.id, escaped));
 				}
-				InvalidateSpecCallsForRegion(RegionId::Invalid(), facts);
+				InvalidateMemoryFactsForRegion(RegionId::Invalid(), facts);
 			}
 
 			void Obligation(
@@ -3486,14 +4294,22 @@ namespace Rhenium
 			mutable std::unordered_map<SpecEvalKey, std::optional<Int128>, SpecEvalKeyHash>
 			                             m_spec_eval_cache;
 			VerificationTypeId           m_bool_type;
-			mutable std::vector<ProofIntervalCacheEntry> m_query_intervals;
-			mutable std::vector<ProofRelationCacheEntry> m_query_relations;
-			mutable std::uint32_t                        m_query_generation         = 0;
-			mutable bool                                 m_discharging_disjunctions = false;
-			mutable bool                                 m_checking_contradiction   = false;
-			mutable bool                                 m_building_summary         = false;
-			mutable int                                  m_unfold_depth             = 0;
-			mutable int                                  m_forall_depth             = 0;
+			mutable QueryFrame                        m_root_frame;
+			mutable std::deque<QueryFrame>            m_nested_frames;
+			mutable QueryFrame*                       m_frame                  = &m_root_frame;
+			mutable std::uint32_t                     m_next_query_gen         = 0;
+			mutable std::uint32_t                     m_next_affine_gen        = 0;
+			mutable std::uint32_t                     m_cong_generation        = 0;
+			mutable std::vector<std::uint32_t>        m_query_affine_gen;
+			mutable std::vector<std::uint32_t>        m_query_affine_slot;
+			mutable std::deque<ProofAffineCacheEntry> m_query_affine_pool;
+			mutable std::uint32_t                     m_active_query_depth     = 0;
+			mutable std::uint32_t                     m_query_cycle_hits       = 0;
+			mutable bool                              m_discharging_disjunctions = false;
+			mutable bool                              m_checking_contradiction   = false;
+			mutable bool                              m_building_summary         = false;
+			mutable int                               m_unfold_depth             = 0;
+			mutable int                               m_forall_depth             = 0;
 		};
 
 		const VerificationType* IRProver::Type(VerificationTypeId id) const
@@ -3507,18 +4323,165 @@ namespace Rhenium
 			                                                : SourceSpan{};
 		}
 
-		ProofQueryCache IRProver::BeginProofQuery() const
+		void IRProver::InvalidateQueryCaches() const
 		{
-			if (++m_query_generation == 0)
+			RequireQueryInvariant(m_active_query_depth == 0);
+			RequireQueryInvariant(m_nested_frames.empty());
+			m_frame                         = &m_root_frame;
+			m_root_frame.cached_query_valid = false;
+			m_root_frame.cached_affine_valid = false;
+			m_root_frame.affine_used_quick_iv = false;
+			m_root_frame.edge_index_gen     = 0;
+			m_root_frame.rel_diff_gen       = 0;
+			m_root_frame.lt_gaps_gen        = 0;
+			m_root_frame.relations.clear();
+			m_root_frame.rel_buckets.clear();
+			m_query_affine_pool.clear();
+		}
+
+		ProofQueryCache IRProver::BeginProofQuery(const Facts& facts) const
+		{
+			const FactsQueryStamp stamp = facts.QueryStamp();
+
+			auto allocate_query_gen = [&]() -> std::uint32_t
 			{
-				for (ProofIntervalCacheEntry& entry: m_query_intervals)
-					entry.generation = 0;
-				m_query_generation = 1;
+				m_next_query_gen = (m_next_query_gen + 1u) & 0x7fffffffu;
+				if (m_next_query_gen == 0)
+				{
+					auto reset_frame_gens = [](QueryFrame& frame)
+					{
+						for (ProofIntervalCacheEntry& entry: frame.intervals)
+							entry.generation = 0;
+						for (ProofCongruenceCacheEntry& entry: frame.congruences)
+							if ((entry.generation & 0x80000000u) == 0)
+								entry.generation = 0;
+					};
+					reset_frame_gens(m_root_frame);
+					for (QueryFrame& frame: m_nested_frames)
+						reset_frame_gens(frame);
+					m_next_query_gen = 1;
+				}
+				return m_next_query_gen;
+			};
+
+			auto allocate_affine_gen = [&]() -> std::uint32_t
+			{
+				m_next_affine_gen = (m_next_affine_gen + 1u) & 0x7fffffffu;
+				if (m_next_affine_gen == 0)
+				{
+					std::fill(m_query_affine_gen.begin(), m_query_affine_gen.end(), 0);
+					m_next_affine_gen = 1;
+				}
+				return m_next_affine_gen;
+			};
+
+			const bool query_match =
+				m_frame->cached_query_valid && m_frame->cached_query_stamp == stamp
+				&& m_frame->cached_unfold_depth == m_unfold_depth
+				&& m_frame->cached_checking_contra == m_checking_contradiction;
+
+			// When nested (`m_active_query_depth > 0`), always compare ALL 8 affine fields
+			// so a nested query with different intervals never shares an affine generation
+			// with the outer frame (preventing P1-1 false→true quick_interval pollution).
+			const bool strict_affine_fields =
+				m_frame->cached_affine_iv == stamp.intervals
+				&& m_frame->cached_affine_vs == stamp.value_sources
+				&& m_frame->cached_affine_len_iv == stamp.length_intervals
+				&& m_frame->cached_affine_len_src == stamp.length_sources
+				&& m_frame->cached_affine_min_len == stamp.minimum_lengths;
+			const bool affine_match =
+				m_frame->cached_affine_valid && m_frame->cached_affine_aliases == stamp.aliases
+				&& m_frame->cached_affine_le == stamp.less_equal
+				&& m_frame->cached_affine_lt == stamp.less_than
+				&& ((m_active_query_depth == 0 && !m_frame->affine_used_quick_iv)
+				    || strict_affine_fields);
+
+			QueryFrame* prev_frame = nullptr;
+			if (m_active_query_depth > 0 && (!query_match || !affine_match))
+			{
+				// Push an isolated nested frame onto the pointer-stable deque so the outer
+				// query's relations, iterators, intervals, congruences, and edge indices
+				// remain completely untouched.
+				prev_frame = m_frame;
+				m_nested_frames.emplace_back();
+				m_frame = &m_nested_frames.back();
+
+				m_frame->affine_generation      = allocate_affine_gen();
+				m_frame->cached_affine_valid    = true;
+				m_frame->affine_used_quick_iv   = false;
+				m_frame->cached_affine_aliases  = stamp.aliases;
+				m_frame->cached_affine_le       = stamp.less_equal;
+				m_frame->cached_affine_lt       = stamp.less_than;
+				m_frame->cached_affine_iv       = stamp.intervals;
+				m_frame->cached_affine_vs       = stamp.value_sources;
+				m_frame->cached_affine_len_iv   = stamp.length_intervals;
+				m_frame->cached_affine_len_src  = stamp.length_sources;
+				m_frame->cached_affine_min_len  = stamp.minimum_lengths;
+
+				m_frame->query_generation       = allocate_query_gen();
+				m_frame->cached_query_valid     = true;
+				m_frame->cached_query_stamp     = stamp;
+				m_frame->cached_unfold_depth    = m_unfold_depth;
+				m_frame->cached_checking_contra = m_checking_contradiction;
 			}
-			if (m_query_intervals.size() < m_terms.Size())
-				m_query_intervals.resize(m_terms.Size());
-			m_query_relations.clear();
-			return ProofQueryCache{m_query_generation, {}, {}};
+			else
+			{
+				if (!affine_match)
+				{
+					m_frame->affine_generation = allocate_affine_gen();
+					if (m_active_query_depth == 0)
+						m_query_affine_pool.clear();
+					m_frame->affine_used_quick_iv  = false;
+					m_frame->edge_index_gen        = 0;
+					m_frame->rel_diff_gen          = 0;
+					m_frame->cached_affine_valid   = true;
+					m_frame->cached_affine_aliases = stamp.aliases;
+					m_frame->cached_affine_le      = stamp.less_equal;
+					m_frame->cached_affine_lt      = stamp.less_than;
+					m_frame->cached_affine_iv      = stamp.intervals;
+					m_frame->cached_affine_vs      = stamp.value_sources;
+					m_frame->cached_affine_len_iv  = stamp.length_intervals;
+					m_frame->cached_affine_len_src = stamp.length_sources;
+					m_frame->cached_affine_min_len = stamp.minimum_lengths;
+				}
+				else if (m_active_query_depth == 0)
+				{
+					// Refresh interval/length stamps on a depth-0 reuse with
+					// `!affine_used_quick_iv`, so nested queries on the exact same
+					// `facts` satisfy `strict_affine_fields` without pushing a frame.
+					m_frame->cached_affine_iv      = stamp.intervals;
+					m_frame->cached_affine_vs      = stamp.value_sources;
+					m_frame->cached_affine_len_iv  = stamp.length_intervals;
+					m_frame->cached_affine_len_src = stamp.length_sources;
+					m_frame->cached_affine_min_len = stamp.minimum_lengths;
+				}
+				if (!query_match)
+				{
+					m_frame->query_generation = allocate_query_gen();
+					m_frame->relations.clear();
+					m_frame->rel_buckets.clear();
+					m_frame->lt_gaps_gen            = 0;
+					m_frame->cached_query_valid     = true;
+					m_frame->cached_query_stamp     = stamp;
+					m_frame->cached_unfold_depth    = m_unfold_depth;
+					m_frame->cached_checking_contra = m_checking_contradiction;
+				}
+			}
+
+			if (m_frame->intervals.size() < m_terms.Size())
+				m_frame->intervals.resize(m_terms.Size());
+			if (m_active_query_depth == 0)
+				m_query_cycle_hits = 0;
+			++m_active_query_depth;
+			return ProofQueryCache{
+				m_frame->query_generation,
+				m_frame->affine_generation,
+				&m_active_query_depth,
+				&m_query_cycle_hits,
+				&m_frame,
+				prev_frame,
+				&m_nested_frames,
+			};
 		}
 
 		OriginId IRProver::ValueOrigin(
@@ -3689,10 +4652,75 @@ namespace Rhenium
 
 		Congruence IRProver::EvaluateCongruence(TermId term_id, const Facts& facts) const
 		{
+			ProofQueryCache cache = BeginProofQuery(facts);
+			return EvaluateCongruence(term_id, facts, &cache);
+		}
+
+		Congruence IRProver::EvaluateCongruence(
+			TermId           term_id,
+			const Facts&     facts,
+			ProofQueryCache* cache
+		) const
+		{
+			std::uint32_t cong_gen = 0;
+			if (cache != nullptr)
+			{
+				RequireQueryInvariant(m_frame->query_generation == cache->generation);
+				cong_gen = cache->generation;
+			}
+			else
+			{
+				m_cong_generation = (m_cong_generation + 1u) & 0x7fffffffu;
+				if (m_cong_generation == 0)
+				{
+					auto reset_standalone = [](QueryFrame& frame)
+					{
+						for (ProofCongruenceCacheEntry& e: frame.congruences)
+							if ((e.generation & 0x80000000u) != 0)
+								e.generation = 0;
+					};
+					reset_standalone(m_root_frame);
+					for (QueryFrame& frame: m_nested_frames)
+						reset_standalone(frame);
+					m_cong_generation = 1;
+				}
+				// Use high bit so standalone congruence generations never collide with
+				// `ProofQueryCache::generation` (masked to lower 31 bits).
+				cong_gen = m_cong_generation | 0x80000000u;
+			}
+			return EvaluateCongruenceImpl(term_id, facts, cache, cong_gen);
+		}
+
+		Congruence IRProver::EvaluateCongruenceImpl(
+			TermId           term_id,
+			const Facts&     facts,
+			ProofQueryCache* cache,
+			std::uint32_t    cong_gen
+		) const
+		{
 			term_id = CanonicalAlias(term_id, facts);
 			const Term* term = m_terms.Get(term_id);
 			if (!term)
 				return Congruence::Unknown();
+			if (term_id >= m_frame->congruences.size())
+				m_frame->congruences.resize(m_terms.Size());
+			{
+				ProofCongruenceCacheEntry& entry = m_frame->congruences[term_id];
+				if (entry.generation == cong_gen)
+				{
+					if (entry.state == 2)
+						return entry.value;
+					if (entry.state == 1)
+					{
+						++m_query_cycle_hits;
+						return Congruence::Unknown();
+					}
+				}
+				entry.generation = cong_gen;
+				entry.state      = 1;
+			}
+			const Congruence computed = [&]() -> Congruence
+			{
 			if (const Congruence* known = facts.congruences.Get(term_id))
 				if (known->known)
 					return *known;
@@ -3702,7 +4730,7 @@ namespace Rhenium
 					return Congruence::Exact(static_cast<std::uint64_t>(interval->lower));
 			if (const TermId* source = facts.value_sources.Get(term_id))
 				if (*source != term_id)
-					return EvaluateCongruence(*source, facts);
+					return EvaluateCongruenceImpl(*source, facts, cache, cong_gen);
 			if (term->operation == TermOperation::Constant)
 				return term->is_negative ? Congruence::Unknown() : Congruence::Exact(term->value);
 			if (term->operation == TermOperation::Convert)
@@ -3713,12 +4741,13 @@ namespace Rhenium
 					return Congruence::Unknown();
 				if (dst_ty->kind == VerificationTypeKind::Bool)
 					return src_ty->kind == VerificationTypeKind::Bool
-					         ? EvaluateCongruence(term->left, facts)
+					         ? EvaluateCongruenceImpl(term->left, facts, cache, cong_gen)
 					         : Congruence::Unknown();
 				if (dst_ty->kind != VerificationTypeKind::Integer
 				    && dst_ty->kind != VerificationTypeKind::Enum)
 					return Congruence::Unknown();
-				const Congruence src_cg = EvaluateCongruence(term->left, facts);
+				const Congruence src_cg =
+					EvaluateCongruenceImpl(term->left, facts, cache, cong_gen);
 				if (!src_cg.known)
 					return Congruence::Unknown();
 				if (term->is_wrapping)
@@ -3753,12 +4782,20 @@ namespace Rhenium
 				// Do not recursively evaluate the guard here. Interval evaluation
 				// already selects a decidable arm with its generation-stamped cache;
 				// re-entering it from a relation's congruence query can form a cycle.
+				const Congruence left_c =
+					EvaluateCongruenceImpl(choice->left, facts, cache, cong_gen);
+				if (!left_c.known)
+					return Congruence::Unknown();
 				return JoinCongruences(
-					EvaluateCongruence(choice->left, facts),
-					EvaluateCongruence(choice->right, facts)
+					left_c,
+					EvaluateCongruenceImpl(choice->right, facts, cache, cong_gen)
 				);
 			}
 			if (term->is_wrapping)
+				return Congruence::Unknown();
+			if (term->operation != TermOperation::Add && term->operation != TermOperation::Subtract
+			    && term->operation != TermOperation::Multiply
+			    && term->operation != TermOperation::Remainder)
 				return Congruence::Unknown();
 
 			auto add_modulo = [](std::uint64_t left, std::uint64_t right, std::uint64_t modulus)
@@ -3813,14 +4850,25 @@ namespace Rhenium
 				return Congruence{true, modulus, residue};
 			};
 
-			const Congruence left = EvaluateCongruence(term->left, facts);
-			const Congruence right = EvaluateCongruence(term->right, facts);
 			switch (term->operation)
 			{
-				case TermOperation::Add: return combine(left, right, false);
-				case TermOperation::Subtract: return combine(left, right, true);
+				case TermOperation::Add:
+				case TermOperation::Subtract:
+					{
+						const Congruence left =
+							EvaluateCongruenceImpl(term->left, facts, cache, cong_gen);
+						if (!left.known)
+							return Congruence::Unknown();
+						const Congruence right =
+							EvaluateCongruenceImpl(term->right, facts, cache, cong_gen);
+						return combine(left, right, term->operation == TermOperation::Subtract);
+					}
 				case TermOperation::Multiply:
 					{
+						const Congruence left =
+							EvaluateCongruenceImpl(term->left, facts, cache, cong_gen);
+						const Congruence right =
+							EvaluateCongruenceImpl(term->right, facts, cache, cong_gen);
 						const Congruence* variable = nullptr;
 						const Congruence* factor   = nullptr;
 						if (left.known && left.modulus == 0)
@@ -3869,22 +4917,41 @@ namespace Rhenium
 						};
 					}
 				case TermOperation::Remainder:
-					if (right.known && right.modulus == 0 && right.residue != 0 && left.known
-					    && (left.modulus == 0 || left.modulus % right.residue == 0))
 					{
-						const std::uint64_t     rem = left.residue % right.residue;
-						const VerificationType* lty = Type(term->left);
-						if (!lty || !lty->is_signed || rem == 0)
-							return Congruence::Exact(rem);
-						// Signed `%` truncates toward zero (e.g. (-1) % 4 == -1 != 3),
-						// so non-zero Euclidean residue is only exact when left >= 0.
-						const Interval liv = EvaluateTerm(term->left, facts);
-						if (liv.known && liv.lower >= 0)
-							return Congruence::Exact(rem);
+						const Congruence right =
+							EvaluateCongruenceImpl(term->right, facts, cache, cong_gen);
+						if (!right.known || right.modulus != 0 || right.residue == 0)
+							return Congruence::Unknown();
+						const Congruence left =
+							EvaluateCongruenceImpl(term->left, facts, cache, cong_gen);
+						if (left.known
+						    && (left.modulus == 0 || left.modulus % right.residue == 0))
+						{
+							const std::uint64_t     rem = left.residue % right.residue;
+							const VerificationType* lty = Type(term->left);
+							if (!lty || !lty->is_signed || rem == 0)
+								return Congruence::Exact(rem);
+							// Signed `%` truncates toward zero (e.g. (-1) % 4 == -1 != 3),
+							// so non-zero Euclidean residue is only exact when left >= 0.
+							const Interval liv = cache != nullptr
+							                       ? EvaluateTerm(term->left, facts, *cache)
+							                       : EvaluateTerm(term->left, facts);
+							if (liv.known && liv.lower >= 0)
+								return Congruence::Exact(rem);
+						}
+						return Congruence::Unknown();
 					}
-					return Congruence::Unknown();
 				default: return Congruence::Unknown();
 			}
+			}();
+			if (term_id < m_frame->congruences.size())
+			{
+				ProofCongruenceCacheEntry& entry = m_frame->congruences[term_id];
+				entry.value      = computed;
+				entry.generation = cong_gen;
+				entry.state      = 2;
+			}
+			return computed;
 		}
 
 		KnownBits IRProver::EvaluateKnownBits(
@@ -3903,7 +4970,10 @@ namespace Rhenium
 				    it != cache->known_bits.end())
 					return it->second;
 				if (!cache->known_bits_active.insert(term_id).second)
+				{
+					++m_query_cycle_hits;
 					return {};
+				}
 			}
 			auto finish = [&](KnownBits r) -> KnownBits
 			{
@@ -3930,7 +5000,7 @@ namespace Rhenium
 				if (const Interval* known = facts.intervals.Get(term_id))
 					interval = IntersectIntervals(interval, *known);
 				KnownBits result = BitsFromInterval(interval, width);
-				const Congruence congruence = EvaluateCongruence(term_id, facts);
+				const Congruence congruence = EvaluateCongruence(term_id, facts, cache);
 				if (congruence.known && congruence.modulus == 0)
 					return BitsFromInterval(
 						Interval::Exact(static_cast<Int128>(congruence.residue & mask)),
@@ -4042,7 +5112,7 @@ namespace Rhenium
 
 		Interval IRProver::EvaluateTerm(TermId term_id, const Facts& facts) const
 		{
-			ProofQueryCache cache = BeginProofQuery();
+			ProofQueryCache cache = BeginProofQuery(facts);
 			return EvaluateTerm(term_id, facts, cache);
 		}
 
@@ -4052,15 +5122,19 @@ namespace Rhenium
 			ProofQueryCache& cache
 		) const
 		{
-			if (term_id >= m_query_intervals.size() && term_id < m_terms.Size())
-				m_query_intervals.resize(m_terms.Size());
-			if (term_id < m_query_intervals.size())
+			RequireQueryInvariant(m_frame->query_generation == cache.generation);
+			if (term_id >= m_frame->intervals.size() && term_id < m_terms.Size())
+				m_frame->intervals.resize(m_terms.Size());
+			if (term_id < m_frame->intervals.size())
 			{
-				ProofIntervalCacheEntry& entry = m_query_intervals[term_id];
+				ProofIntervalCacheEntry& entry = m_frame->intervals[term_id];
 				if (entry.generation == cache.generation && entry.state == 2)
 					return entry.value;
 				if (entry.generation == cache.generation && entry.state == 1)
+				{
+					++m_query_cycle_hits;
 					return Interval::Unknown();
+				}
 				entry.generation = cache.generation;
 				entry.state      = 1;
 			}
@@ -4176,10 +5250,9 @@ namespace Rhenium
 						facts,
 						cache
 					));
-				return fit_domain(JoinIntervals(
-					EvaluateTerm(choice->left, facts, cache),
-					EvaluateTerm(choice->right, facts, cache)
-				));
+				const Interval left_arm  = EvaluateTerm(choice->left, facts, cache);
+				const Interval right_arm = EvaluateTerm(choice->right, facts, cache);
+				return fit_domain(JoinIntervals(left_arm, right_arm));
 			}
 			if (term->operation == TermOperation::SpecCall)
 			{
@@ -4310,30 +5383,88 @@ namespace Rhenium
 				        || term->operation == TermOperation::ShiftRight
 				  ? IntervalFromBits(EvaluateKnownBits(term_id, facts, &cache))
 				  : Interval::Unknown();
-			const bool needs_order =
-				term->operation == TermOperation::Subtract
-				|| term->operation == TermOperation::Less
-				|| term->operation == TermOperation::LessEqual
-				|| term->operation == TermOperation::Greater
-				|| term->operation == TermOperation::GreaterEqual
-				|| term->operation == TermOperation::Equal
-				|| term->operation == TermOperation::NotEqual;
-			const bool left_le_right =
-				needs_order && ProvesTermLessEqual(term->left, term->right, facts, cache);
-			const bool right_le_left =
-				needs_order && ProvesTermLessEqual(term->right, term->left, facts, cache);
-			if (term->operation == TermOperation::Less && right_le_left)
-				return Interval::Exact(0);
-			if (term->operation == TermOperation::LessEqual && left_le_right)
-				return Interval::Exact(1);
-			if (term->operation == TermOperation::Greater && left_le_right)
-				return Interval::Exact(0);
-			if (term->operation == TermOperation::GreaterEqual && right_le_left)
-				return Interval::Exact(1);
-			if (term->operation == TermOperation::Equal && left_le_right && right_le_left)
-				return Interval::Exact(1);
-			if (term->operation == TermOperation::NotEqual && left_le_right && right_le_left)
-				return Interval::Exact(0);
+			if (term->operation == TermOperation::Less)
+			{
+				if (left.known && right.known)
+				{
+					if (left.lower >= right.upper)
+						return Interval::Exact(0);
+					if (left.upper < right.lower)
+						return Interval::Exact(1);
+				}
+				if (ProvesTermLessEqual(term->right, term->left, facts, cache))
+					return Interval::Exact(0);
+				return left.known && right.known ? Interval{true, 0, 1} : fit_domain(bit_interval);
+			}
+			if (term->operation == TermOperation::LessEqual)
+			{
+				if (left.known && right.known)
+				{
+					if (left.upper <= right.lower)
+						return Interval::Exact(1);
+					if (left.lower > right.upper)
+						return Interval::Exact(0);
+				}
+				if (ProvesTermLessEqual(term->left, term->right, facts, cache))
+					return Interval::Exact(1);
+				return left.known && right.known ? Interval{true, 0, 1} : fit_domain(bit_interval);
+			}
+			if (term->operation == TermOperation::Greater)
+			{
+				if (left.known && right.known)
+				{
+					if (left.upper <= right.lower)
+						return Interval::Exact(0);
+					if (left.lower > right.upper)
+						return Interval::Exact(1);
+				}
+				if (ProvesTermLessEqual(term->left, term->right, facts, cache))
+					return Interval::Exact(0);
+				return left.known && right.known ? Interval{true, 0, 1} : fit_domain(bit_interval);
+			}
+			if (term->operation == TermOperation::GreaterEqual)
+			{
+				if (left.known && right.known)
+				{
+					if (left.lower >= right.upper)
+						return Interval::Exact(1);
+					if (left.upper < right.lower)
+						return Interval::Exact(0);
+				}
+				if (ProvesTermLessEqual(term->right, term->left, facts, cache))
+					return Interval::Exact(1);
+				return left.known && right.known ? Interval{true, 0, 1} : fit_domain(bit_interval);
+			}
+			if (term->operation == TermOperation::Equal)
+			{
+				if (left.known && right.known)
+				{
+					if (left.lower == left.upper && right.lower == right.upper
+					    && left.lower == right.lower)
+						return Interval::Exact(1);
+					if (left.upper < right.lower || right.upper < left.lower)
+						return Interval::Exact(0);
+				}
+				if (ProvesTermLessEqual(term->left, term->right, facts, cache)
+				    && ProvesTermLessEqual(term->right, term->left, facts, cache))
+					return Interval::Exact(1);
+				return left.known && right.known ? Interval{true, 0, 1} : fit_domain(bit_interval);
+			}
+			if (term->operation == TermOperation::NotEqual)
+			{
+				if (left.known && right.known)
+				{
+					if (left.upper < right.lower || right.upper < left.lower)
+						return Interval::Exact(1);
+					if (left.lower == left.upper && right.lower == right.upper
+					    && left.lower == right.lower)
+						return Interval::Exact(0);
+				}
+				if (ProvesTermLessEqual(term->left, term->right, facts, cache)
+				    && ProvesTermLessEqual(term->right, term->left, facts, cache))
+					return Interval::Exact(0);
+				return left.known && right.known ? Interval{true, 0, 1} : fit_domain(bit_interval);
+			}
 			if (!left.known || !right.known)
 				return fit_domain(bit_interval);
 			switch (term->operation)
@@ -4354,9 +5485,9 @@ namespace Rhenium
 							return Interval::Unknown();
 						Int128 lower = *lo;
 						Int128 upper = *hi;
-						if (right_le_left && lower < 0)
+						if (lower < 0 && ProvesTermLessEqual(term->right, term->left, facts, cache))
 							lower = 0;
-						if (left_le_right && upper > 0)
+						if (upper > 0 && ProvesTermLessEqual(term->left, term->right, facts, cache))
 							upper = 0;
 						return lower <= upper ? fit_domain(Interval{true, lower, upper})
 						                      : Interval::Unknown();
@@ -4396,7 +5527,7 @@ namespace Rhenium
 						};
 						if (right.lower > 0 || right.upper < 0)
 							return fit_domain(divide_nonempty(right.lower, right.upper));
-						if (IsKnownNonzero(term->right, facts))
+						if (IsKnownNonzero(term->right, facts, &cache))
 						{
 							Interval result_iv = Interval::Unknown();
 							if (right.lower < 0)
@@ -4423,7 +5554,8 @@ namespace Rhenium
 						}
 						if (left.lower >= 0 && right.lower > 0)
 						{
-							if (const Congruence congruence = EvaluateCongruence(term_id, facts);
+							if (const Congruence congruence =
+							        EvaluateCongruence(term_id, facts, &cache);
 							    congruence.known && congruence.modulus == 0)
 								return fit_domain(
 									Interval::Exact(static_cast<Int128>(congruence.residue))
@@ -4432,7 +5564,8 @@ namespace Rhenium
 								Interval{true, 0, std::min(left.upper, right.upper - 1)}
 							);
 						}
-						if (right.lower > 0 || right.upper < 0 || IsKnownNonzero(term->right, facts))
+						if (right.lower > 0 || right.upper < 0
+						    || IsKnownNonzero(term->right, facts, &cache))
 						{
 							const auto neg_rlo = Neg128(right.lower);
 							const auto neg_rhi = Neg128(right.upper);
@@ -4556,42 +5689,13 @@ namespace Rhenium
 						}
 						return fit_domain(IntersectIntervals(unmasked, bit_interval));
 					}
-				case TermOperation::Less:
-					if (left.upper < right.lower) return Interval::Exact(1);
-					if (left.lower >= right.upper) return Interval::Exact(0);
-					return Interval{true, 0, 1};
-				case TermOperation::LessEqual:
-					if (left.upper <= right.lower) return Interval::Exact(1);
-					if (left.lower > right.upper) return Interval::Exact(0);
-					return Interval{true, 0, 1};
-				case TermOperation::Greater:
-					if (left.lower > right.upper) return Interval::Exact(1);
-					if (left.upper <= right.lower) return Interval::Exact(0);
-					return Interval{true, 0, 1};
-				case TermOperation::GreaterEqual:
-					if (left.lower >= right.upper) return Interval::Exact(1);
-					if (left.upper < right.lower) return Interval::Exact(0);
-					return Interval{true, 0, 1};
-				case TermOperation::Equal:
-					if (left.lower == left.upper && right.lower == right.upper
-					    && left.lower == right.lower)
-						return Interval::Exact(1);
-					if (left.upper < right.lower || right.upper < left.lower)
-						return Interval::Exact(0);
-					return Interval{true, 0, 1};
-				case TermOperation::NotEqual:
-					if (left.upper < right.lower || right.upper < left.lower)
-						return Interval::Exact(1);
-					if (left.lower == left.upper && right.lower == right.upper
-					    && left.lower == right.lower)
-						return Interval::Exact(0);
-					return Interval{true, 0, 1};
 				default: return Interval::Unknown();
 			}
 			}();
-			if (term_id < m_query_intervals.size())
+			RequireQueryInvariant(m_frame->query_generation == cache.generation);
+			if (term_id < m_frame->intervals.size())
 			{
-				ProofIntervalCacheEntry& entry = m_query_intervals[term_id];
+				ProofIntervalCacheEntry& entry = m_frame->intervals[term_id];
 				entry.value      = result;
 				entry.generation = cache.generation;
 				entry.state      = 2;
@@ -4599,9 +5703,794 @@ namespace Rhenium
 			return result;
 		}
 
+		std::size_t IRProver::LookupOrInsertRelationCache(
+			TermId left,
+			TermId right,
+			bool&  hit,
+			bool&  cached_val
+		) const
+		{
+			auto rel_hash = [](TermId l, TermId r) -> std::size_t
+			{
+				std::uint64_t x = (static_cast<std::uint64_t>(l) << 32) | r;
+				x ^= x >> 30;
+				x *= 0xbf58476d1ce4e5b9ULL;
+				x ^= x >> 27;
+				x *= 0x94d049bb133111ebULL;
+				x ^= x >> 31;
+				return static_cast<std::size_t>(x);
+			};
+			auto& relations   = m_frame->relations;
+			auto& rel_buckets = m_frame->rel_buckets;
+			if (rel_buckets.empty())
+			{
+				for (std::size_t i = 0; i < relations.size(); ++i)
+				{
+					ProofRelationCacheEntry& relation = relations[i];
+					if (relation.left == left && relation.right == right)
+					{
+						if (relation.state == 0)
+						{
+							relation.state = 1;
+							hit            = false;
+							return i;
+						}
+						hit = true;
+						if (relation.state == 1)
+						{
+							++m_query_cycle_hits;
+							cached_val = false;
+						}
+						else
+							cached_val = relation.result;
+						return i;
+					}
+				}
+				hit = false;
+				const std::size_t idx = relations.size();
+				relations.push_back(ProofRelationCacheEntry{left, right, 1, false});
+				if (relations.size() >= 16)
+				{
+					rel_buckets.assign(64, 0u);
+					const std::size_t mask = rel_buckets.size() - 1;
+					for (std::size_t i = 0; i < relations.size(); ++i)
+					{
+						std::size_t b =
+							rel_hash(relations[i].left, relations[i].right) & mask;
+						while (rel_buckets[b] != 0)
+							b = (b + 1) & mask;
+						rel_buckets[b] = static_cast<std::uint32_t>(i + 1);
+					}
+				}
+				return idx;
+			}
+			if ((relations.size() + 1) * 10 >= rel_buckets.size() * 7)
+			{
+				std::vector<std::uint32_t> grown(rel_buckets.size() * 2, 0u);
+				const std::size_t          mask = grown.size() - 1;
+				for (std::size_t i = 0; i < relations.size(); ++i)
+				{
+					std::size_t b =
+						rel_hash(relations[i].left, relations[i].right) & mask;
+					while (grown[b] != 0)
+						b = (b + 1) & mask;
+					grown[b] = static_cast<std::uint32_t>(i + 1);
+				}
+				rel_buckets.swap(grown);
+			}
+			const std::size_t mask = rel_buckets.size() - 1;
+			std::size_t       b    = rel_hash(left, right) & mask;
+			for (;;)
+			{
+				const std::uint32_t slot = rel_buckets[b];
+				if (slot == 0)
+					break;
+				ProofRelationCacheEntry& relation = relations[slot - 1];
+				if (relation.left == left && relation.right == right)
+				{
+					if (relation.state == 0)
+					{
+						relation.state = 1;
+						hit            = false;
+						return slot - 1;
+					}
+					hit = true;
+					if (relation.state == 1)
+					{
+						++m_query_cycle_hits;
+						cached_val = false;
+					}
+					else
+						cached_val = relation.result;
+					return slot - 1;
+				}
+				b = (b + 1) & mask;
+			}
+			hit = false;
+			const std::size_t idx = relations.size();
+			relations.push_back(ProofRelationCacheEntry{left, right, 1, false});
+			rel_buckets[b] = static_cast<std::uint32_t>(idx + 1);
+			return idx;
+		}
+
+		std::uint32_t IRProver::GetTermAffineSlot(
+			TermId           raw_id,
+			const Facts&     facts,
+			ProofQueryCache& cache
+		) const
+		{
+			RequireQueryInvariant(m_frame->affine_generation == cache.affine_generation);
+			constexpr std::uint32_t kInvalidSlot = std::numeric_limits<std::uint32_t>::max();
+			if (raw_id == InvalidTerm)
+				return kInvalidSlot;
+			const TermId term_id = CanonicalAlias(raw_id, facts);
+			if (term_id >= m_terms.Size())
+				return kInvalidSlot;
+			if (m_query_affine_gen.size() < m_terms.Size())
+			{
+				m_query_affine_gen.resize(m_terms.Size(), 0u);
+				m_query_affine_slot.resize(m_terms.Size(), 0u);
+			}
+			if (m_query_affine_gen[term_id] == cache.affine_generation)
+			{
+				const std::uint32_t slot = m_query_affine_slot[term_id];
+				if (slot < m_query_affine_pool.size())
+				{
+					if (m_query_affine_pool[slot].state == 2)
+						return slot;
+					++m_query_cycle_hits;
+					return kInvalidSlot;
+				}
+			}
+			const std::uint32_t slot = static_cast<std::uint32_t>(m_query_affine_pool.size());
+			m_query_affine_pool.emplace_back();
+			m_query_affine_pool[slot].state = 1;
+			m_query_affine_gen[term_id]     = cache.affine_generation;
+			m_query_affine_slot[term_id]    = slot;
+
+			AffineExpression expr;
+			const Term*      term = m_terms.Get(term_id);
+			if (!term)
+			{
+				expr.valid = false;
+			}
+			else
+			{
+				const Term t = *term;
+				bool       as_leaf = true;
+				switch (t.operation)
+				{
+					case TermOperation::Constant:
+						expr.constant = WideSigned{
+							WideUnsigned::From(t.value),
+							t.is_negative && t.value != 0,
+						};
+						as_leaf = false;
+						break;
+					case TermOperation::Convert:
+						{
+							if (t.is_wrapping)
+								break;
+							const VerificationType* dst_ty = Type(term_id);
+							const VerificationType* src_ty = Type(t.left);
+							if (!dst_ty || !src_ty)
+								break;
+							if (dst_ty->kind == VerificationTypeKind::Bool
+							    && src_ty->kind != VerificationTypeKind::Bool)
+								break;
+							const bool dst_is_int =
+								dst_ty->kind == VerificationTypeKind::Integer
+								|| dst_ty->kind == VerificationTypeKind::Enum;
+							const bool src_is_int =
+								src_ty->kind == VerificationTypeKind::Integer
+								|| src_ty->kind == VerificationTypeKind::Enum
+								|| src_ty->kind == VerificationTypeKind::Bool;
+							if (!dst_is_int || !src_is_int)
+								break;
+							const Interval src_dom = DeclaredInterval(*src_ty);
+							const Interval dst_dom = DeclaredInterval(*dst_ty);
+							const bool     widening_exact =
+								src_dom.known && dst_dom.known && src_dom.lower >= dst_dom.lower
+								&& src_dom.upper <= dst_dom.upper;
+							if (!widening_exact)
+							{
+								if (!m_frame->affine_used_quick_iv)
+								{
+									m_frame->affine_used_quick_iv  = true;
+									m_frame->cached_affine_iv      = facts.intervals.Version();
+									m_frame->cached_affine_vs      = facts.value_sources.Version();
+									m_frame->cached_affine_len_iv  = facts.length_intervals.Version();
+									m_frame->cached_affine_len_src = facts.length_sources.Version();
+									m_frame->cached_affine_min_len = facts.minimum_lengths.Version();
+								}
+								auto quick_interval =
+									[&](auto&& self, TermId tid, int depth) -> Interval
+								{
+									if (depth > 6 || tid == InvalidTerm)
+										return Interval::Unknown();
+									const TermId canon = CanonicalAlias(tid, facts);
+									Interval     iv    = Interval::Unknown();
+									auto         tighten = [&](const Interval& other)
+									{
+										if (!other.known)
+											return;
+										iv = iv.known ? IntersectIntervals(iv, other) : other;
+									};
+									if (const VerificationType* ty = Type(canon))
+										tighten(DeclaredInterval(*ty));
+									if (const Interval* known = facts.intervals.Get(canon))
+										tighten(*known);
+									if (canon != tid)
+									{
+										if (const Interval* known = facts.intervals.Get(tid))
+											tighten(*known);
+									}
+									if (const TermId* src = facts.value_sources.Get(canon);
+									    src && *src != canon)
+										tighten(self(self, *src, depth + 1));
+									if (const Term* tn = m_terms.Get(canon))
+									{
+										if (tn->operation == TermOperation::Constant)
+											tighten(Interval::Exact(ConstantTermValue(*tn)));
+										else if (tn->operation == TermOperation::Length)
+											tighten(EvaluateLength(tn->left, facts));
+										else if (!tn->is_wrapping
+										         && (tn->operation == TermOperation::Add
+										             || tn->operation == TermOperation::Subtract))
+										{
+											const Interval a = self(self, tn->left, depth + 1);
+											const Interval b = self(self, tn->right, depth + 1);
+											if (a.known && b.known)
+											{
+												if (tn->operation == TermOperation::Add)
+												{
+													const auto lo = Add128(a.lower, b.lower);
+													const auto hi = Add128(a.upper, b.upper);
+													if (lo && hi)
+														tighten(Interval{true, *lo, *hi});
+												}
+												else
+												{
+													const auto lo = Sub128(a.lower, b.upper);
+													const auto hi = Sub128(a.upper, b.lower);
+													if (lo && hi)
+														tighten(Interval{true, *lo, *hi});
+												}
+											}
+										}
+									}
+									if (depth <= 2)
+									{
+										SmallVector<std::pair<TermId, bool>, 24> work;
+										SmallVector<TermId, 24>                  seen;
+										work.push_back({canon, false});
+										seen.push_back(canon);
+										while (!work.empty() && seen.size() < 24)
+										{
+											const TermId cur           = work.back().first;
+											const bool   strict_so_far = work.back().second;
+											work.pop_back();
+											auto apply_upper = [&](const Interval& uiv, bool strict)
+											{
+												if (!uiv.known)
+													return;
+												Int128 hi = uiv.upper;
+												if (strict)
+												{
+													const auto dec = Sub128(hi, 1);
+													if (!dec)
+														return;
+													hi = *dec;
+												}
+												const Int128 lo = iv.known ? iv.lower : kInt128Min;
+												if (lo <= hi)
+													tighten(Interval{true, lo, hi});
+											};
+											if (cur != canon)
+											{
+												if (const Interval* k = facts.intervals.Get(cur))
+													apply_upper(*k, strict_so_far);
+												if (const Term* ct = m_terms.Get(cur))
+												{
+													if (ct->operation == TermOperation::Constant)
+														apply_upper(
+															Interval::Exact(ConstantTermValue(*ct)),
+															strict_so_far
+														);
+													else if (ct->operation == TermOperation::Length)
+														apply_upper(
+															EvaluateLength(ct->left, facts),
+															strict_so_far
+														);
+												}
+											}
+											auto enqueue = [&](TermId raw_next, bool edge_strict)
+											{
+												const TermId next = CanonicalAlias(raw_next, facts);
+												if (seen.size() < 24
+												    && std::find(seen.begin(), seen.end(), next)
+												           == seen.end())
+												{
+													seen.push_back(next);
+													work.push_back(
+														{next, strict_so_far || edge_strict}
+													);
+												}
+											};
+											if (const TermId* src = facts.value_sources.Get(cur);
+											    src && *src != cur)
+												enqueue(*src, false);
+											for (auto it = std::lower_bound(
+													 facts.less_equal.begin(),
+													 facts.less_equal.end(),
+													 std::pair<TermId, TermId>{cur, InvalidTerm}
+												 );
+											     it != facts.less_equal.end() && it->first == cur;
+											     ++it)
+												enqueue(it->second, false);
+											for (auto it = std::lower_bound(
+													 facts.less_than.begin(),
+													 facts.less_than.end(),
+													 std::pair<TermId, TermId>{cur, InvalidTerm}
+												 );
+											     it != facts.less_than.end() && it->first == cur;
+											     ++it)
+												enqueue(it->second, true);
+										}
+									}
+									return iv;
+								};
+								const Interval src_iv = quick_interval(quick_interval, t.left, 0);
+								if (!src_iv.known || !FitsType(src_iv.lower, *dst_ty)
+								    || !FitsType(src_iv.upper, *dst_ty))
+									break;
+							}
+							expr    = GetTermAffine(t.left, facts, cache).expr;
+							as_leaf = false;
+							break;
+						}
+					case TermOperation::Negate:
+						if (!t.is_wrapping)
+						{
+							const auto& sub = GetTermAffine(t.left, facts, cache);
+							if (!sub.expr.valid || !AddSignedScaledAffine(expr, sub.expr, -1))
+								expr.valid = false;
+							as_leaf = false;
+						}
+						break;
+					case TermOperation::Add:
+						if (!t.is_wrapping)
+						{
+							const auto& l = GetTermAffine(t.left, facts, cache);
+							const auto& r = GetTermAffine(t.right, facts, cache);
+							if (!l.expr.valid || !r.expr.valid)
+								expr.valid = false;
+							else
+							{
+								expr = l.expr;
+								if (!AddSignedScaledAffine(expr, r.expr, 1))
+									expr.valid = false;
+							}
+							as_leaf = false;
+						}
+						break;
+					case TermOperation::Subtract:
+						if (!t.is_wrapping)
+						{
+							const auto& l = GetTermAffine(t.left, facts, cache);
+							const auto& r = GetTermAffine(t.right, facts, cache);
+							if (!l.expr.valid || !r.expr.valid)
+								expr.valid = false;
+							else
+							{
+								expr = l.expr;
+								if (!AddSignedScaledAffine(expr, r.expr, -1))
+									expr.valid = false;
+							}
+							as_leaf = false;
+						}
+						break;
+					case TermOperation::Multiply:
+						if (!t.is_wrapping)
+						{
+							const Term* lt = m_terms.Get(t.left);
+							const Term* rt = m_terms.Get(t.right);
+							const Term* factor =
+								lt && lt->operation == TermOperation::Constant
+									? lt
+									: (rt && rt->operation == TermOperation::Constant ? rt
+									                                                  : nullptr);
+							const TermId operand = factor == lt ? t.right : t.left;
+							if (factor
+							    && factor->value
+							           <= static_cast<std::uint64_t>(
+										   std::numeric_limits<std::int64_t>::max()
+									   ))
+							{
+								const std::int64_t mag = static_cast<std::int64_t>(factor->value);
+								const std::int64_t scaled = factor->is_negative ? -mag : mag;
+								if (scaled != 0)
+								{
+									const auto& sub = GetTermAffine(operand, facts, cache);
+									if (!sub.expr.valid)
+									{
+										expr.valid = false;
+										as_leaf    = false;
+									}
+									else if (AddSignedScaledAffine(expr, sub.expr, scaled))
+									{
+										as_leaf = false;
+									}
+									else
+									{
+										expr    = AffineExpression{};
+										as_leaf = true;
+									}
+								}
+								else
+								{
+									as_leaf = false;
+								}
+							}
+						}
+						break;
+					case TermOperation::ShiftLeft:
+						if (!t.is_wrapping)
+						{
+							const Term* amount = m_terms.Get(t.right);
+							if (amount && amount->operation == TermOperation::Constant
+							    && !amount->is_negative && amount->value < 63)
+							{
+								const std::int64_t scaled =
+									static_cast<std::int64_t>(std::uint64_t{1} << amount->value);
+								const auto& sub = GetTermAffine(t.left, facts, cache);
+								if (!sub.expr.valid)
+								{
+									expr.valid = false;
+									as_leaf    = false;
+								}
+								else if (AddSignedScaledAffine(expr, sub.expr, scaled))
+								{
+									as_leaf = false;
+								}
+								else
+								{
+									expr    = AffineExpression{};
+									as_leaf = true;
+								}
+							}
+						}
+						break;
+					default: break;
+				}
+				if (as_leaf)
+					expr.coefficients.push_back(AffineCoefficient{term_id, 1});
+			}
+			ProofAffineCacheEntry& out = m_query_affine_pool[slot];
+			out.coeff_hash             = expr.valid ? HashAffineCoefficients(expr) : 0;
+			out.expr                   = std::move(expr);
+			out.state                  = 2;
+			return slot;
+		}
+
+		const ProofAffineCacheEntry& IRProver::GetTermAffine(
+			TermId           raw_id,
+			const Facts&     facts,
+			ProofQueryCache& cache
+		) const
+		{
+			static const ProofAffineCacheEntry kInvalidEntry{
+				AffineExpression{{}, {}, false},
+				0,
+				2,
+			};
+			const std::uint32_t slot = GetTermAffineSlot(raw_id, facts, cache);
+			return slot == std::numeric_limits<std::uint32_t>::max() ? kInvalidEntry
+			                                                         : m_query_affine_pool[slot];
+		}
+
+		bool IRProver::AddAffineTermCached(
+			AffineExpression& expression,
+			TermId            term,
+			std::int64_t      multiplier,
+			const Facts&      facts,
+			ProofQueryCache&  cache
+		) const
+		{
+			if (!expression.valid || multiplier == 0)
+				return expression.valid;
+			if (multiplier == std::numeric_limits<std::int64_t>::min())
+				return expression.valid = false;
+			const TermId canon = CanonicalAlias(term, facts);
+			if (m_terms.IsAtomicForAffine(canon))
+			{
+				expression.valid = MergeAffineCoefficient(expression, canon, multiplier);
+				return expression.valid;
+			}
+			const auto& entry = GetTermAffine(canon, facts, cache);
+			if (!entry.expr.valid)
+				return expression.valid = false;
+			return AddSignedScaledAffine(expression, entry.expr, multiplier);
+		}
+
+		AffineExpression IRProver::NormalizeAffineCached(
+			TermId           left,
+			TermId           right,
+			const Facts&     facts,
+			ProofQueryCache& cache
+		) const
+		{
+			const TermId cl = CanonicalAlias(left, facts);
+			const TermId cr = CanonicalAlias(right, facts);
+			if (cl == cr)
+				return AffineExpression{};
+			if (m_terms.IsAtomicForAffine(cl) && m_terms.IsAtomicForAffine(cr))
+			{
+				AffineExpression expression;
+				if (cl < cr)
+				{
+					expression.coefficients.push_back(AffineCoefficient{cl, 1});
+					expression.coefficients.push_back(AffineCoefficient{cr, -1});
+				}
+				else
+				{
+					expression.coefficients.push_back(AffineCoefficient{cr, -1});
+					expression.coefficients.push_back(AffineCoefficient{cl, 1});
+				}
+				return expression;
+			}
+			const auto&      al = GetTermAffine(cl, facts, cache);
+			const auto&      ar = GetTermAffine(cr, facts, cache);
+			AffineExpression expression;
+			if (!al.expr.valid || !ar.expr.valid)
+			{
+				expression.valid = false;
+				return expression;
+			}
+			expression = al.expr;
+			if (!AddSignedScaledAffine(expression, ar.expr, -1))
+				expression.valid = false;
+			return expression;
+		}
+
+		AffineExpression IRProver::NormalizeAffineWithEqualitiesCached(
+			TermId           left,
+			TermId           right,
+			const Facts&     facts,
+			ProofQueryCache& cache
+		) const
+		{
+			AffineExpression expression = NormalizeAffineCached(left, right, facts, cache);
+			if (!expression.valid || expression.coefficients.empty())
+				return expression;
+			SmallVector<TermId, 16> eliminated;
+			for (std::size_t substitution = 0;
+			     substitution < 16 && !expression.coefficients.empty();
+			     ++substitution)
+			{
+				bool changed = false;
+				for (std::size_t coefficient_index = expression.coefficients.size();
+				     coefficient_index > 0;
+				     --coefficient_index)
+				{
+					const AffineCoefficient coefficient =
+						expression.coefficients[coefficient_index - 1];
+					if (std::find(eliminated.begin(), eliminated.end(), coefficient.term)
+					    != eliminated.end())
+						continue;
+					const auto first_equality = std::lower_bound(
+						facts.less_equal.begin(),
+						facts.less_equal.end(),
+						std::pair<TermId, TermId>{coefficient.term, InvalidTerm}
+					);
+					for (auto equality = first_equality;
+					     equality != facts.less_equal.end() && equality->first == coefficient.term;
+					     ++equality)
+					{
+						const std::pair<TermId, TermId> reverse{equality->second, equality->first};
+						if (!std::binary_search(
+							   facts.less_equal.begin(),
+							   facts.less_equal.end(),
+							   reverse
+						   ))
+							continue;
+						AffineExpression equation =
+							NormalizeAffineCached(equality->first, equality->second, facts, cache);
+						if (!equation.valid)
+							continue;
+						const auto pivot = std::lower_bound(
+							equation.coefficients.begin(),
+							equation.coefficients.end(),
+							coefficient.term,
+							[](const AffineCoefficient& item, TermId term)
+							{ return item.term < term; }
+						);
+						if (pivot == equation.coefficients.end() || pivot->term != coefficient.term
+						    || AbsoluteCoefficient(pivot->coefficient) != 1)
+							continue;
+						bool reintroduces_eliminated = false;
+						for (const AffineCoefficient& item: equation.coefficients)
+							if (item.term != coefficient.term
+							    && std::find(eliminated.begin(), eliminated.end(), item.term)
+							           != eliminated.end())
+							{
+								reintroduces_eliminated = true;
+								break;
+							}
+						if (reintroduces_eliminated
+						    || coefficient.coefficient == std::numeric_limits<std::int64_t>::min())
+							continue;
+						const std::int64_t scale = pivot->coefficient == 1
+						                                 ? -coefficient.coefficient
+						                                 : coefficient.coefficient;
+						if (!AddSignedScaledAffine(expression, equation, scale))
+							return expression;
+						eliminated.push_back(coefficient.term);
+						changed = true;
+						break;
+					}
+					if (changed)
+						break;
+				}
+				if (!changed)
+					break;
+			}
+			return expression;
+		}
+
+		void IRProver::EnsureQueryEdgeIndex(const Facts& facts, ProofQueryCache& cache) const
+		{
+			RequireQueryInvariant(m_frame->affine_generation == cache.affine_generation);
+			if (m_frame->edge_index_gen == cache.affine_generation)
+				return;
+			m_frame->edge_index_gen      = cache.affine_generation;
+			m_frame->has_const_divide_eq = false;
+			m_frame->le_entries.clear();
+			m_frame->lt_entries.clear();
+			m_frame->spec_le_edges.clear();
+			m_frame->wrap_le_edges.clear();
+			m_frame->wrap_lt_edges.clear();
+			m_frame->invalid_le_edges.clear();
+			m_frame->invalid_lt_edges.clear();
+
+			constexpr std::uint32_t kInvalidSlot = std::numeric_limits<std::uint32_t>::max();
+			m_frame->le_entries.reserve(facts.less_equal.size());
+			for (std::uint32_t i = 0; i < facts.less_equal.size(); ++i)
+			{
+				const auto&  rel = facts.less_equal[i];
+				const TermId lhs = CanonicalAlias(rel.first, facts);
+				if (!m_frame->has_const_divide_eq
+				    && (m_terms.HasConstDivide(rel.first) || m_terms.HasConstDivide(rel.second)
+				        || m_terms.HasConstDivide(lhs)
+				        || m_terms.HasConstDivide(CanonicalAlias(rel.second, facts))))
+					m_frame->has_const_divide_eq = true;
+				const Term* ln = m_terms.Get(lhs);
+				if (ln)
+				{
+					if (ln->operation == TermOperation::SpecCall)
+						m_frame->spec_le_edges.push_back(i);
+					else if (ln->is_wrapping
+					         && (ln->operation == TermOperation::Add
+					             || ln->operation == TermOperation::Subtract))
+						m_frame->wrap_le_edges.push_back(i);
+				}
+				const std::uint32_t slot = GetTermAffineSlot(lhs, facts, cache);
+				if (slot != kInvalidSlot && m_query_affine_pool[slot].expr.valid)
+					m_frame->le_entries.push_back(
+						QueryEdgeHashEntry{m_query_affine_pool[slot].coeff_hash, i, slot}
+					);
+				else
+					m_frame->invalid_le_edges.push_back(i);
+			}
+			std::sort(m_frame->le_entries.begin(), m_frame->le_entries.end());
+
+			m_frame->lt_entries.reserve(facts.less_than.size());
+			for (std::uint32_t i = 0; i < facts.less_than.size(); ++i)
+			{
+				const TermId lhs = CanonicalAlias(facts.less_than[i].first, facts);
+				const Term*  ln  = m_terms.Get(lhs);
+				if (ln && ln->is_wrapping
+				    && (ln->operation == TermOperation::Add
+				        || ln->operation == TermOperation::Subtract))
+					m_frame->wrap_lt_edges.push_back(i);
+				const std::uint32_t slot = GetTermAffineSlot(lhs, facts, cache);
+				if (slot != kInvalidSlot && m_query_affine_pool[slot].expr.valid)
+					m_frame->lt_entries.push_back(
+						QueryEdgeHashEntry{m_query_affine_pool[slot].coeff_hash, i, slot}
+					);
+				else
+					m_frame->invalid_lt_edges.push_back(i);
+			}
+			std::sort(m_frame->lt_entries.begin(), m_frame->lt_entries.end());
+		}
+
+		std::uint64_t IRProver::CachedStrictGap(
+			std::uint32_t    edge_index,
+			const Facts&     facts,
+			ProofQueryCache& cache
+		) const
+		{
+			RequireQueryInvariant(m_frame->query_generation == cache.generation);
+			if (m_frame->lt_gaps_gen != cache.generation)
+			{
+				m_frame->lt_gaps.assign(facts.less_than.size(), 0u);
+				m_frame->lt_gaps_gen = cache.generation;
+			}
+			if (edge_index < m_frame->lt_gaps.size() && m_frame->lt_gaps[edge_index] != 0)
+				return m_frame->lt_gaps[edge_index];
+			const auto&      relation = facts.less_than[edge_index];
+			const Congruence first_c  = EvaluateCongruence(relation.first, facts, &cache);
+			std::uint64_t    gap      = 1;
+			if (first_c.known && (first_c.modulus == 0 || first_c.modulus > 1))
+			{
+				const Congruence second_c = EvaluateCongruence(relation.second, facts, &cache);
+				gap                       = CommonCongruenceGap(first_c, second_c);
+			}
+			RequireQueryInvariant(m_frame->query_generation == cache.generation);
+			if (edge_index < m_frame->lt_gaps.size())
+				m_frame->lt_gaps[edge_index] = gap;
+			return gap;
+		}
+
+		void IRProver::EnsureQueryRelDiffIndex(const Facts& facts, ProofQueryCache& cache) const
+		{
+			RequireQueryInvariant(m_frame->affine_generation == cache.affine_generation);
+			if (m_frame->rel_diff_gen == cache.affine_generation)
+				return;
+			m_frame->rel_diff_gen = cache.affine_generation;
+			m_frame->le_diffs.clear();
+			m_frame->lt_diffs.clear();
+			m_frame->le_diffs.reserve(facts.less_equal.size());
+			for (std::uint32_t i = 0; i < facts.less_equal.size(); ++i)
+			{
+				const auto& rel = facts.less_equal[i];
+				if (m_terms.IsAtomicForAffine(rel.first) && m_terms.IsAtomicForAffine(rel.second))
+					continue;
+				AffineExpression rel_diff =
+					NormalizeAffineCached(rel.first, rel.second, facts, cache);
+				if (rel_diff.valid && !rel_diff.coefficients.empty())
+				{
+					const std::uint64_t h = HashAffineCoefficients(rel_diff);
+					m_frame->le_diffs.push_back(QueryRelDiffEntry{h, i, std::move(rel_diff)});
+				}
+			}
+			std::sort(
+				m_frame->le_diffs.begin(),
+				m_frame->le_diffs.end(),
+				[](const QueryRelDiffEntry& a, const QueryRelDiffEntry& b)
+				{
+					return a.coeff_hash < b.coeff_hash
+					    || (a.coeff_hash == b.coeff_hash && a.edge_index < b.edge_index);
+				}
+			);
+			m_frame->lt_diffs.reserve(facts.less_than.size());
+			for (std::uint32_t i = 0; i < facts.less_than.size(); ++i)
+			{
+				const auto& rel = facts.less_than[i];
+				if (m_terms.IsAtomicForAffine(rel.first) && m_terms.IsAtomicForAffine(rel.second))
+					continue;
+				AffineExpression rel_diff =
+					NormalizeAffineCached(rel.first, rel.second, facts, cache);
+				if (rel_diff.valid && !rel_diff.coefficients.empty())
+				{
+					const std::uint64_t h = HashAffineCoefficients(rel_diff);
+					m_frame->lt_diffs.push_back(QueryRelDiffEntry{h, i, std::move(rel_diff)});
+				}
+			}
+			std::sort(
+				m_frame->lt_diffs.begin(),
+				m_frame->lt_diffs.end(),
+				[](const QueryRelDiffEntry& a, const QueryRelDiffEntry& b)
+				{
+					return a.coeff_hash < b.coeff_hash
+					    || (a.coeff_hash == b.coeff_hash && a.edge_index < b.edge_index);
+				}
+			);
+		}
+
 		bool IRProver::ProvesTermLessEqual(TermId left, TermId right, const Facts& facts) const
 		{
-			ProofQueryCache cache = BeginProofQuery();
+			ProofQueryCache cache = BeginProofQuery(facts);
 			return ProvesTermLessEqual(left, right, facts, cache);
 		}
 
@@ -4612,21 +6501,32 @@ namespace Rhenium
 			ProofQueryCache& cache
 		) const
 		{
+			RequireQueryInvariant(m_frame->query_generation == cache.generation);
 			if (left == InvalidTerm || right == InvalidTerm)
 				return false;
 			left  = UnwrapValuePreservingConvert(left, facts, cache);
 			right = UnwrapValuePreservingConvert(right, facts, cache);
 			if (left == right)
 				return true;
-			for (const ProofRelationCacheEntry& relation: m_query_relations)
-				if (relation.left == left && relation.right == right)
-					return relation.state == 2 && relation.result;
-			const std::size_t cache_index = m_query_relations.size();
-			m_query_relations.push_back(
-				ProofRelationCacheEntry{left, right, 1, false}
-			);
+			bool              rel_hit    = false;
+			bool              rel_cached = false;
+			const std::size_t cache_index =
+				LookupOrInsertRelationCache(left, right, rel_hit, rel_cached);
+			if (rel_hit)
+				return rel_cached;
 			const bool result = [&]()
 			{
+			if (std::binary_search(
+					facts.less_equal.begin(),
+					facts.less_equal.end(),
+					std::pair<TermId, TermId>{left, right}
+				)
+			    || std::binary_search(
+					   facts.less_than.begin(),
+					   facts.less_than.end(),
+					   std::pair<TermId, TermId>{left, right}
+				   ))
+				return true;
 			const Term* left_node  = m_terms.Get(left);
 			const Term* right_node = m_terms.Get(right);
 			if (left_node && right_node
@@ -4639,147 +6539,159 @@ namespace Rhenium
 			if (right_node && right_node->operation == TermOperation::Length)
 				if (ProvesTermAtMostLength(left, right_node->left, facts, cache))
 					return true;
+			const Interval left_value  = EvaluateTerm(left, facts, cache);
+			const Interval right_value = EvaluateTerm(right, facts, cache);
+			if (left_value.known && right_value.known && left_value.upper <= right_value.lower)
+				return true;
+
+			auto same_affine_base_le = [](const ProofAffineCacheEntry& a,
+			                              const ProofAffineCacheEntry& b,
+			                              std::uint64_t                bonus) -> bool
+			{
+				if (!a.expr.valid || !b.expr.valid || a.coeff_hash != b.coeff_hash
+				    || a.expr.coefficients.size() != b.expr.coefficients.size()
+				    || !std::equal(
+						   a.expr.coefficients.begin(),
+						   a.expr.coefficients.end(),
+						   b.expr.coefficients.begin()
+					   ))
+					return false;
+				WideSigned rhs = b.expr.constant;
+				if (bonus != 0 && !AddWideSigned(rhs, WideSigned{WideUnsigned::From(bonus), false}))
+					return false;
+				return WideSignedLessEqual(a.expr.constant, rhs);
+			};
+
 			struct AffineTerm
 			{
 				TermId        base   = InvalidTerm;
 				int           sign   = 0;
 				std::uint64_t offset = 0;
 			};
+			auto is_wrapping_add_sub = [&](TermId id) -> bool
+			{
+				const Term* t = m_terms.Get(id);
+				return t && t->is_wrapping
+				    && (t->operation == TermOperation::Add
+				        || t->operation == TermOperation::Subtract);
+			};
 			auto wrapping_operation_is_exact = [&](const Term& term)
 			{
 				if (!term.is_wrapping)
 					return true;
-				const Interval left_value  = EvaluateTerm(term.left, facts, cache);
-				const Interval right_value = EvaluateTerm(term.right, facts, cache);
-				if (!left_value.known || !right_value.known)
+				const Interval lv = EvaluateTerm(term.left, facts, cache);
+				const Interval rv = EvaluateTerm(term.right, facts, cache);
+				if (!lv.known || !rv.known)
 					return false;
 				const VerificationType* type = Type(term.type);
 				if (!type)
 					return false;
 				if (term.operation == TermOperation::Subtract)
 				{
-					const auto lo = Sub128(left_value.lower, right_value.upper);
-					const auto hi = Sub128(left_value.upper, right_value.lower);
+					const auto lo = Sub128(lv.lower, rv.upper);
+					const auto hi = Sub128(lv.upper, rv.lower);
 					return lo && hi && FitsType(*lo, *type) && FitsType(*hi, *type);
 				}
 				if (term.operation != TermOperation::Add)
 					return false;
-				const auto lo = Add128(left_value.lower, right_value.lower);
-				const auto hi = Add128(left_value.upper, right_value.upper);
+				const auto lo = Add128(lv.lower, rv.lower);
+				const auto hi = Add128(lv.upper, rv.upper);
 				return lo && hi && FitsType(*lo, *type) && FitsType(*hi, *type);
 			};
 			auto split_offset = [&](TermId id)
 			{
 				id = CanonicalAlias(id, facts);
-				AffineTerm result{id, 0, 0};
+				AffineTerm res{id, 0, 0};
 				const Term* term = m_terms.Get(id);
 				if (!term || !wrapping_operation_is_exact(*term)
 				    || (term->operation != TermOperation::Add
 				        && term->operation != TermOperation::Subtract))
-					return result;
+					return res;
 				const Term* offset = m_terms.Get(term->right);
 				if (!offset || offset->operation != TermOperation::Constant)
-					return result;
-				result.base   = CanonicalAlias(term->left, facts);
-				result.offset = offset->value;
+					return res;
+				res.base            = CanonicalAlias(term->left, facts);
+				res.offset          = offset->value;
 				const bool positive = (term->operation == TermOperation::Add) != offset->is_negative;
-				result.sign         = result.offset == 0 ? 0 : (positive ? 1 : -1);
-				return result;
+				res.sign            = res.offset == 0 ? 0 : (positive ? 1 : -1);
+				return res;
 			};
-			auto is_atomic_for_affine = [&](TermId id)
+			auto split_same_base_le = [&](TermId        candidate_left,
+			                              TermId        candidate_right,
+			                              std::uint64_t bonus) -> bool
 			{
-				const Term* t = m_terms.Get(id);
-				if (!t)
-					return true;
-				switch (t->operation)
-				{
-					case TermOperation::Constant:
-					case TermOperation::Add:
-					case TermOperation::Subtract:
-					case TermOperation::Multiply:
-					case TermOperation::Negate:
-					case TermOperation::ShiftLeft:
-					case TermOperation::Convert: return false;
-					default: return true;
-				}
-			};
-			auto same_base_less_equal = [&](
-				TermId        candidate_left,
-				TermId        candidate_right,
-				std::uint64_t bonus = 0
-			)
-			{
-				if (candidate_left == candidate_right)
-					return true;
-				if (is_atomic_for_affine(candidate_left) && is_atomic_for_affine(candidate_right))
-					return false;
 				const AffineTerm lhs = split_offset(candidate_left);
 				const AffineTerm rhs = split_offset(candidate_right);
-				if (lhs.base == rhs.base)
-				{
-					if (lhs.sign < rhs.sign)
-						return true;
-					if (lhs.sign > rhs.sign)
-						return false;
-					if (bonus == 0)
-						return lhs.sign < 0 ? lhs.offset >= rhs.offset : lhs.offset <= rhs.offset;
-					if (lhs.sign < 0)
-					{
-						if (rhs.offset <= std::numeric_limits<std::uint64_t>::max() - bonus)
-							return lhs.offset >= rhs.offset + bonus;
-					}
-					else
-					{
-						if (lhs.offset <= std::numeric_limits<std::uint64_t>::max() - bonus)
-							return lhs.offset + bonus <= rhs.offset;
-					}
-				}
-				if (lhs.base != rhs.base && is_atomic_for_affine(lhs.base)
-				    && is_atomic_for_affine(rhs.base))
+				if (lhs.base != rhs.base)
 					return false;
-				AffineExpression difference =
-					NormalizeAffine(candidate_left, candidate_right, &facts);
-				if (difference.valid && bonus != 0
-				    && !AddWideSigned(
-					   difference.constant,
-					   WideSigned{WideUnsigned::From(bonus), true}
-				   ))
-					difference.valid = false;
-				return difference.valid && difference.coefficients.empty()
-				    && (difference.constant.negative || difference.constant.magnitude.IsZero());
-			};
-			auto strict_gap = [&](const std::pair<TermId, TermId>& relation)
-			{
-				const Congruence first_congruence =
-					EvaluateCongruence(relation.first, facts);
-				const Congruence second_congruence =
-					EvaluateCongruence(relation.second, facts);
-				return CommonCongruenceGap(first_congruence, second_congruence);
+				if (lhs.sign < rhs.sign)
+					return true;
+				if (lhs.sign > rhs.sign)
+					return false;
+				if (bonus == 0)
+					return lhs.sign < 0 ? lhs.offset >= rhs.offset : lhs.offset <= rhs.offset;
+				if (lhs.sign < 0)
+					return rhs.offset <= std::numeric_limits<std::uint64_t>::max() - bonus
+					    && lhs.offset >= rhs.offset + bonus;
+				return lhs.offset <= std::numeric_limits<std::uint64_t>::max() - bonus
+				    && lhs.offset + bonus <= rhs.offset;
 			};
 
-			const Interval left_value  = EvaluateTerm(left, facts, cache);
-			const Interval right_value = EvaluateTerm(right, facts, cache);
-			if (left_value.known && right_value.known && left_value.upper <= right_value.lower)
+			const auto& af_left  = GetTermAffine(left, facts, cache);
+			const auto& af_right = GetTermAffine(right, facts, cache);
+			if (same_affine_base_le(af_left, af_right, 0))
 				return true;
-			for (const auto& relation: facts.less_than)
+			if ((is_wrapping_add_sub(left) || is_wrapping_add_sub(right))
+			    && split_same_base_le(left, right, 0))
+				return true;
+
+			EnsureQueryEdgeIndex(facts, cache);
+
+			// Check direct offset shift against matching `facts.less_than` edges in O(log E).
+			if (af_left.expr.valid && af_right.expr.valid && !m_frame->lt_entries.empty())
 			{
-				if ((left != relation.first && is_atomic_for_affine(left)
-				     && is_atomic_for_affine(relation.first))
-				    || (right != relation.second && is_atomic_for_affine(right)
-				        && is_atomic_for_affine(relation.second)))
-					continue;
-				const AffineExpression left_offset = NormalizeAffine(left, relation.first, &facts);
-				AffineExpression right_offset = NormalizeAffine(right, relation.second, &facts);
-				if (!left_offset.valid || !right_offset.valid
-				    || !left_offset.coefficients.empty() || !right_offset.coefficients.empty()
-				    || !AddWideSigned(
-					   right_offset.constant,
-					   WideSigned{WideUnsigned::From(strict_gap(relation)), false}
-				   ))
-					continue;
-				if (WideSignedLessEqual(left_offset.constant, right_offset.constant))
-					return true;
+				auto it = std::lower_bound(
+					m_frame->lt_entries.begin(),
+					m_frame->lt_entries.end(),
+					QueryEdgeHashEntry{af_left.coeff_hash, 0u, 0u}
+				);
+				for (; it != m_frame->lt_entries.end() && it->coeff_hash == af_left.coeff_hash; ++it)
+				{
+					const auto& relation = facts.less_than[it->edge_index];
+					const auto& af_rf    = m_query_affine_pool[it->affine_slot];
+					const auto& af_rs    = GetTermAffine(relation.second, facts, cache);
+					if (!af_rf.expr.valid || !af_rs.expr.valid
+					    || af_rs.coeff_hash != af_right.coeff_hash
+					    || af_rf.expr.coefficients.size() != af_left.expr.coefficients.size()
+					    || af_rs.expr.coefficients.size() != af_right.expr.coefficients.size()
+					    || !std::equal(
+							   af_rf.expr.coefficients.begin(),
+							   af_rf.expr.coefficients.end(),
+							   af_left.expr.coefficients.begin()
+						   )
+					    || !std::equal(
+							   af_rs.expr.coefficients.begin(),
+							   af_rs.expr.coefficients.end(),
+							   af_right.expr.coefficients.begin()
+						   ))
+						continue;
+					WideSigned left_off  = af_left.expr.constant;
+					WideSigned neg_rf    = af_rf.expr.constant;
+					neg_rf.negative      = !neg_rf.magnitude.IsZero() && !neg_rf.negative;
+					WideSigned right_off = af_right.expr.constant;
+					WideSigned neg_rs    = af_rs.expr.constant;
+					neg_rs.negative      = !neg_rs.magnitude.IsZero() && !neg_rs.negative;
+					if (!AddWideSigned(left_off, neg_rf) || !AddWideSigned(right_off, neg_rs))
+						continue;
+					if (WideSignedLessEqual(left_off, right_off))
+						return true;
+					const std::uint64_t gap = CachedStrictGap(it->edge_index, facts, cache);
+					if (AddWideSigned(right_off, WideSigned{WideUnsigned::From(gap), false})
+					    && WideSignedLessEqual(left_off, right_off))
+						return true;
+				}
 			}
+
 			SmallVector<TermId, 32> pending;
 			SmallVector<TermId, 32> visited;
 			pending.push_back(left);
@@ -4788,13 +6700,20 @@ namespace Rhenium
 				right_term_ptr
 				&& (right_term_ptr->operation == TermOperation::SpecCall
 				    || right_term_ptr->operation == TermOperation::Element);
+			const bool right_is_wrap = is_wrapping_add_sub(right);
 			while (!pending.empty() && visited.size() < 64)
 			{
 				const TermId current = CanonicalAlias(pending.back(), facts);
 				pending.pop_back();
 				if (std::find(visited.begin(), visited.end(), current) != visited.end())
 					continue;
-				if (same_base_less_equal(current, right))
+				if (current == right)
+					return true;
+				const auto& af_cur = GetTermAffine(current, facts, cache);
+				if (same_affine_base_le(af_cur, af_right, 0))
+					return true;
+				const bool cur_is_wrap = is_wrapping_add_sub(current);
+				if ((cur_is_wrap || right_is_wrap) && split_same_base_le(current, right, 0))
 					return true;
 				const Term* cur_node = m_terms.Get(current);
 				if (right_is_spec_or_elem && cur_node
@@ -4802,35 +6721,122 @@ namespace Rhenium
 				    && TermsCongruent(current, right, facts, cache, 1))
 					return true;
 				visited.push_back(current);
-				const bool cur_is_spec =
-					cur_node && cur_node->operation == TermOperation::SpecCall;
-				for (const auto& relation: facts.less_equal)
+
+				auto push_next = [&](TermId raw_next)
 				{
-					bool matched = same_base_less_equal(current, relation.first);
-					if (!matched && cur_is_spec)
+					const TermId next = CanonicalAlias(raw_next, facts);
+					if (std::find(visited.begin(), visited.end(), next) == visited.end())
+						pending.push_back(next);
+				};
+
+				// 1. Indexed `facts.less_equal` edges matching `af_cur.coeff_hash` (ascending edge order).
+				if (af_cur.expr.valid && !m_frame->le_entries.empty())
+				{
+					auto it = std::lower_bound(
+						m_frame->le_entries.begin(),
+						m_frame->le_entries.end(),
+						QueryEdgeHashEntry{af_cur.coeff_hash, 0u, 0u}
+					);
+					for (; it != m_frame->le_entries.end() && it->coeff_hash == af_cur.coeff_hash;
+					     ++it)
 					{
-						const Term* rel_first = m_terms.Get(relation.first);
-						matched = rel_first && rel_first->operation == TermOperation::SpecCall
-						       && rel_first->function == cur_node->function
-						       && TermsCongruent(current, relation.first, facts, cache, 1);
+						const auto& af_rel = m_query_affine_pool[it->affine_slot];
+						if (same_affine_base_le(af_cur, af_rel, 0))
+							push_next(facts.less_equal[it->edge_index].second);
 					}
-					if (!matched)
-						continue;
-					const TermId next = CanonicalAlias(relation.second, facts);
-					if (std::find(visited.begin(), visited.end(), next) == visited.end())
-						pending.push_back(next);
 				}
-				for (const auto& relation: facts.less_than)
+				else if (!af_cur.expr.valid)
 				{
-					if (!same_base_less_equal(
-							current,
-							relation.first,
-							strict_gap(relation)
-						))
-						continue;
-					const TermId next = CanonicalAlias(relation.second, facts);
-					if (std::find(visited.begin(), visited.end(), next) == visited.end())
-						pending.push_back(next);
+					for (std::uint32_t idx: m_frame->invalid_le_edges)
+						if (CanonicalAlias(facts.less_equal[idx].first, facts) == current)
+							push_next(facts.less_equal[idx].second);
+				}
+				if (cur_node && cur_node->operation == TermOperation::SpecCall
+				    && !m_frame->spec_le_edges.empty())
+				{
+					for (std::uint32_t idx: m_frame->spec_le_edges)
+					{
+						const auto& rel       = facts.less_equal[idx];
+						const Term* rel_first = m_terms.Get(CanonicalAlias(rel.first, facts));
+						if (rel_first && rel_first->function == cur_node->function
+						    && TermsCongruent(current, rel.first, facts, cache, 1))
+							push_next(rel.second);
+					}
+				}
+				if (cur_is_wrap)
+				{
+					for (const auto& rel: facts.less_equal)
+						if (split_same_base_le(current, rel.first, 0))
+							push_next(rel.second);
+				}
+				else if (!m_frame->wrap_le_edges.empty())
+				{
+					for (std::uint32_t idx: m_frame->wrap_le_edges)
+						if (split_same_base_le(current, facts.less_equal[idx].first, 0))
+							push_next(facts.less_equal[idx].second);
+				}
+
+				// 2. Indexed `facts.less_than` edges matching `af_cur.coeff_hash` (lazy strict_gap!).
+				if (af_cur.expr.valid && !m_frame->lt_entries.empty())
+				{
+					auto it = std::lower_bound(
+						m_frame->lt_entries.begin(),
+						m_frame->lt_entries.end(),
+						QueryEdgeHashEntry{af_cur.coeff_hash, 0u, 0u}
+					);
+					for (; it != m_frame->lt_entries.end() && it->coeff_hash == af_cur.coeff_hash;
+					     ++it)
+					{
+						const auto& af_rel = m_query_affine_pool[it->affine_slot];
+						if (!af_rel.expr.valid
+						    || af_cur.expr.coefficients.size() != af_rel.expr.coefficients.size()
+						    || !std::equal(
+								   af_cur.expr.coefficients.begin(),
+								   af_cur.expr.coefficients.end(),
+								   af_rel.expr.coefficients.begin()
+							   ))
+							continue;
+						if (WideSignedLessEqual(af_cur.expr.constant, af_rel.expr.constant))
+						{
+							push_next(facts.less_than[it->edge_index].second);
+							continue;
+						}
+						const std::uint64_t gap = CachedStrictGap(it->edge_index, facts, cache);
+						WideSigned          rhs = af_rel.expr.constant;
+						if (AddWideSigned(rhs, WideSigned{WideUnsigned::From(gap), false})
+						    && WideSignedLessEqual(af_cur.expr.constant, rhs))
+							push_next(facts.less_than[it->edge_index].second);
+					}
+				}
+				else if (!af_cur.expr.valid)
+				{
+					for (std::uint32_t idx: m_frame->invalid_lt_edges)
+						if (CanonicalAlias(facts.less_than[idx].first, facts) == current)
+							push_next(facts.less_than[idx].second);
+				}
+				if (cur_is_wrap)
+				{
+					for (std::uint32_t idx = 0; idx < facts.less_than.size(); ++idx)
+					{
+						const auto& rel = facts.less_than[idx];
+						if (split_same_base_le(current, rel.first, 0)
+						    || split_same_base_le(
+								   current, rel.first, CachedStrictGap(idx, facts, cache)
+							   ))
+							push_next(rel.second);
+					}
+				}
+				else if (!m_frame->wrap_lt_edges.empty())
+				{
+					for (std::uint32_t idx: m_frame->wrap_lt_edges)
+					{
+						const auto& rel = facts.less_than[idx];
+						if (split_same_base_le(current, rel.first, 0)
+						    || split_same_base_le(
+								   current, rel.first, CachedStrictGap(idx, facts, cache)
+							   ))
+							push_next(rel.second);
+					}
 				}
 			}
 			{
@@ -4847,6 +6853,9 @@ namespace Rhenium
 						return true;
 				}
 			}
+			if (m_frame->has_const_divide_eq || !facts.aliases.Empty()
+			    || m_terms.HasConstDivide(left) || m_terms.HasConstDivide(right))
+			{
 			SmallVector<TermId, 16> left_visited;
 			SmallVector<TermId, 16> right_visited;
 			const ScaledQuotient left_quotient =
@@ -4907,52 +6916,67 @@ namespace Rhenium
 						return true;
 				}
 			}
-			const AffineExpression raw_diff = NormalizeAffine(left, right, &facts);
+			}
+			const AffineExpression raw_diff = NormalizeAffineCached(left, right, facts, cache);
 			auto match_rel_affine = [&](const AffineExpression& candidate) -> bool
 			{
 				if (!candidate.valid || candidate.coefficients.empty())
 					return false;
-				for (const auto& rel: facts.less_equal)
+				EnsureQueryRelDiffIndex(facts, cache);
+				const std::uint64_t h = HashAffineCoefficients(candidate);
+				if (!m_frame->le_diffs.empty())
 				{
-					if (is_atomic_for_affine(rel.first) && is_atomic_for_affine(rel.second))
-						continue;
-					const AffineExpression rel_diff =
-						NormalizeAffine(rel.first, rel.second, &facts);
-					if (rel_diff.valid
-					    && rel_diff.coefficients.size() == candidate.coefficients.size()
-					    && std::equal(
-							   rel_diff.coefficients.begin(),
-							   rel_diff.coefficients.end(),
-							   candidate.coefficients.begin()
-						   )
-					    && WideSignedLessEqual(candidate.constant, rel_diff.constant))
-						return true;
+					auto it = std::lower_bound(
+						m_frame->le_diffs.begin(),
+						m_frame->le_diffs.end(),
+						h,
+						[](const QueryRelDiffEntry& e, std::uint64_t target)
+						{ return e.coeff_hash < target; }
+					);
+					for (; it != m_frame->le_diffs.end() && it->coeff_hash == h; ++it)
+					{
+						const AffineExpression& rel_diff = it->diff;
+						if (rel_diff.coefficients.size() == candidate.coefficients.size()
+						    && std::equal(
+								   rel_diff.coefficients.begin(),
+								   rel_diff.coefficients.end(),
+								   candidate.coefficients.begin()
+							   )
+						    && WideSignedLessEqual(candidate.constant, rel_diff.constant))
+							return true;
+					}
 				}
-				for (const auto& rel: facts.less_than)
+				if (!m_frame->lt_diffs.empty())
 				{
-					if (is_atomic_for_affine(rel.first) && is_atomic_for_affine(rel.second))
-						continue;
-					AffineExpression rel_diff = NormalizeAffine(rel.first, rel.second, &facts);
-					if (!rel_diff.valid
-					    || rel_diff.coefficients.size() != candidate.coefficients.size()
-					    || !std::equal(
-							   rel_diff.coefficients.begin(),
-							   rel_diff.coefficients.end(),
-							   candidate.coefficients.begin()
-						   ))
-						continue;
-					if (AddWideSigned(
-							rel_diff.constant,
-							WideSigned{WideUnsigned::From(1), false}
-						)
-					    && WideSignedLessEqual(candidate.constant, rel_diff.constant))
-						return true;
+					auto it = std::lower_bound(
+						m_frame->lt_diffs.begin(),
+						m_frame->lt_diffs.end(),
+						h,
+						[](const QueryRelDiffEntry& e, std::uint64_t target)
+						{ return e.coeff_hash < target; }
+					);
+					for (; it != m_frame->lt_diffs.end() && it->coeff_hash == h; ++it)
+					{
+						const AffineExpression& rel_diff = it->diff;
+						if (rel_diff.coefficients.size() != candidate.coefficients.size()
+						    || !std::equal(
+								   rel_diff.coefficients.begin(),
+								   rel_diff.coefficients.end(),
+								   candidate.coefficients.begin()
+							   ))
+							continue;
+						WideSigned tightened = rel_diff.constant;
+						if (AddWideSigned(tightened, WideSigned{WideUnsigned::From(1), false})
+						    && WideSignedLessEqual(candidate.constant, tightened))
+							return true;
+					}
 				}
 				return false;
 			};
 			if (match_rel_affine(raw_diff))
 				return true;
-			const AffineExpression diff = NormalizeAffineWithEqualities(left, right, facts);
+			const AffineExpression diff =
+				NormalizeAffineWithEqualitiesCached(left, right, facts, cache);
 			if (diff.valid)
 			{
 				if (diff.coefficients.empty()
@@ -5032,9 +7056,10 @@ namespace Rhenium
 			{
 				if (node == left)
 					continue;
-				if (is_atomic_for_affine(node) && is_atomic_for_affine(right))
+				if (m_terms.IsAtomicForAffine(node) && m_terms.IsAtomicForAffine(right))
 					continue;
-				const AffineExpression node_diff = NormalizeAffine(node, right, &facts);
+				const AffineExpression node_diff =
+					NormalizeAffineCached(node, right, facts, cache);
 				if (!node_diff.valid || node_diff.coefficients.size() != 2
 				    || (!node_diff.constant.negative && !node_diff.constant.magnitude.IsZero()))
 					continue;
@@ -5059,10 +7084,11 @@ namespace Rhenium
 			}
 			return false;
 			}();
-			if (cache_index < m_query_relations.size())
+			RequireQueryInvariant(m_frame->query_generation == cache.generation);
+			if (cache_index < m_frame->relations.size())
 			{
-				m_query_relations[cache_index].result = result;
-				m_query_relations[cache_index].state  = 2;
+				m_frame->relations[cache_index].result = result;
+				m_frame->relations[cache_index].state  = 2;
 			}
 			return result;
 		}
@@ -5073,7 +7099,7 @@ namespace Rhenium
 			const Facts& facts
 		) const
 		{
-			ProofQueryCache cache = BeginProofQuery();
+			ProofQueryCache cache = BeginProofQuery(facts);
 			return ProvesTermAtMostLength(term, sequence, facts, cache);
 		}
 
@@ -5104,16 +7130,18 @@ namespace Rhenium
 					return true;
 			auto proves_bound = [&](TermId bounded)
 			{
-				return ProvesTermLessEqualWithoutEvaluation(term, bounded, facts);
+				return ProvesTermLessEqualWithoutEvaluation(term, bounded, facts, &cache);
 			};
-			for (TermId bounded: facts.at_most_length.Keys())
-				if (const TermId* length = facts.at_most_length.Get(bounded))
-					if (CanonicalAlias(*length, facts) == sequence && proves_bound(bounded))
-						return true;
-			for (TermId bounded: facts.less_than_length.Keys())
-				if (const TermId* length = facts.less_than_length.Get(bounded))
-					if (CanonicalAlias(*length, facts) == sequence && proves_bound(bounded))
-						return true;
+			if (facts.at_most_length.ForEachUntil(
+					[&](TermId bounded, TermId length)
+					{ return CanonicalAlias(length, facts) == sequence && proves_bound(bounded); }
+				))
+				return true;
+			if (facts.less_than_length.ForEachUntil(
+					[&](TermId bounded, TermId length)
+					{ return CanonicalAlias(length, facts) == sequence && proves_bound(bounded); }
+				))
+				return true;
 			for (const auto& bound: facts.less_equal)
 				if (is_sequence_length(bound.second) && proves_bound(bound.first))
 					return true;
@@ -5134,14 +7162,26 @@ namespace Rhenium
 		}
 
 		bool IRProver::ProvesTermLessEqualWithoutEvaluation(
-			TermId       left,
-			TermId       right,
-			const Facts& facts
+			TermId           left,
+			TermId           right,
+			const Facts&     facts,
+			ProofQueryCache* cache
 		) const
 		{
 			left  = CanonicalAlias(left, facts);
 			right = CanonicalAlias(right, facts);
 			if (left == right)
+				return true;
+			if (std::binary_search(
+					facts.less_equal.begin(),
+					facts.less_equal.end(),
+					std::pair<TermId, TermId>{left, right}
+				)
+			    || std::binary_search(
+					   facts.less_than.begin(),
+					   facts.less_than.end(),
+					   std::pair<TermId, TermId>{left, right}
+				   ))
 				return true;
 			SmallVector<TermId, 32> pending;
 			SmallVector<TermId, 32> visited;
@@ -5172,15 +7212,32 @@ namespace Rhenium
 				     ++it)
 					pending.push_back(CanonicalAlias(it->second, facts));
 			}
-			const AffineExpression difference = NormalizeAffineWithEqualities(left, right, facts);
+			const AffineExpression difference =
+				cache ? NormalizeAffineWithEqualitiesCached(left, right, facts, *cache)
+				      : [&]()
+			{
+				ProofQueryCache local_cache = BeginProofQuery(facts);
+				return NormalizeAffineWithEqualitiesCached(left, right, facts, local_cache);
+			}();
 			return difference.valid && difference.coefficients.empty()
 			    && (difference.constant.negative || difference.constant.magnitude.IsZero());
 		}
 
 		bool IRProver::ProvesTermBelowLength(
-			TermId index,
-			TermId sequence,
+			TermId       index,
+			TermId       sequence,
 			const Facts& facts
+		) const
+		{
+			ProofQueryCache cache = BeginProofQuery(facts);
+			return ProvesTermBelowLength(index, sequence, facts, cache);
+		}
+
+		bool IRProver::ProvesTermBelowLength(
+			TermId           index,
+			TermId           sequence,
+			const Facts&     facts,
+			ProofQueryCache& cache
 		) const
 		{
 			if (index == InvalidTerm || sequence == InvalidTerm)
@@ -5190,39 +7247,54 @@ namespace Rhenium
 			if (const TermId* direct = facts.less_than_length.Get(index))
 				if (CanonicalAlias(*direct, facts) == sequence)
 					return true;
-			for (TermId bounded: facts.less_than_length.Keys())
-				if (const TermId* length = facts.less_than_length.Get(bounded))
-					if (CanonicalAlias(*length, facts) == sequence
-					    && ProvesTermLessEqual(index, bounded, facts))
-						return true;
-			if (const Term* index_term = m_terms.Get(index))
+			if (facts.less_than_length.ForEachUntil(
+					[&](TermId bounded, TermId length)
+					{
+						return CanonicalAlias(length, facts) == sequence
+						    && ProvesTermLessEqual(index, bounded, facts, cache);
+					}
+				))
+				return true;
+			if (!facts.at_most_length.Empty())
 			{
-				const Term index_copy = *index_term;
-				const TermId one = m_terms.Intern(Term{
-					TermOperation::Constant,
-					InvalidTerm,
-					InvalidTerm,
-					index_copy.type,
-					index_copy.function,
-					PlaceId::Invalid(),
-					1,
-					false,
-				});
-				const TermId successor = m_terms.Intern(Term{
-					TermOperation::Add,
-					index,
-					one,
-					index_copy.type,
-					index_copy.function,
-					PlaceId::Invalid(),
-					0,
-					false,
-				});
-				for (TermId bounded: facts.at_most_length.Keys())
-					if (const TermId* length = facts.at_most_length.Get(bounded))
-						if (CanonicalAlias(*length, facts) == sequence
-						    && ProvesTermLessEqual(successor, bounded, facts))
-							return true;
+				SmallVector<TermId, 8> matching_bounds;
+				facts.at_most_length.ForEach(
+					[&](TermId bounded, TermId length)
+					{
+						if (CanonicalAlias(length, facts) == sequence)
+							matching_bounds.push_back(bounded);
+					}
+				);
+				if (!matching_bounds.empty())
+				{
+					if (const Term* index_term = m_terms.Get(index))
+					{
+						const Term   index_copy = *index_term;
+						const TermId one        = m_terms.Intern(Term{
+                            TermOperation::Constant,
+                            InvalidTerm,
+                            InvalidTerm,
+                            index_copy.type,
+                            index_copy.function,
+                            PlaceId::Invalid(),
+                            1,
+                            false,
+                        });
+						const TermId successor  = m_terms.Intern(Term{
+                            TermOperation::Add,
+                            index,
+                            one,
+                            index_copy.type,
+                            index_copy.function,
+                            PlaceId::Invalid(),
+                            0,
+                            false,
+                        });
+						for (TermId bounded: matching_bounds)
+							if (ProvesTermLessEqual(successor, bounded, facts, cache))
+								return true;
+					}
+				}
 			}
 			auto is_sequence_length = [&](TermId term_id)
 			{
@@ -5247,20 +7319,20 @@ namespace Rhenium
 				if (is_sequence_length(strict.second))
 				{
 					const AffineExpression offset =
-						NormalizeAffineWithEqualities(index, strict.first, facts);
-					const Congruence lower = EvaluateCongruence(strict.first, facts);
-					const Congruence upper = EvaluateCongruence(strict.second, facts);
+						NormalizeAffineWithEqualitiesCached(index, strict.first, facts, cache);
 					if (offset.valid && offset.coefficients.empty() && !offset.constant.negative
 					    && offset.constant.magnitude.high == 0)
 					{
+						const Congruence lower = EvaluateCongruence(strict.first, facts, &cache);
+						const Congruence upper = EvaluateCongruence(strict.second, facts, &cache);
 						const std::uint64_t gap = CommonCongruenceGap(lower, upper);
 						if (gap > 1 && offset.constant.magnitude.low < gap)
 							return true;
 					}
 				}
-				if (!ProvesTermLessEqualWithoutEvaluation(index, strict.first, facts))
+				if (!ProvesTermLessEqualWithoutEvaluation(index, strict.first, facts, &cache))
 					continue;
-				if (ProvesTermAtMostLength(strict.second, sequence, facts))
+				if (ProvesTermAtMostLength(strict.second, sequence, facts, cache))
 					return true;
 				if (is_sequence_length(strict.second))
 					return true;
@@ -5269,11 +7341,12 @@ namespace Rhenium
 					    && ProvesTermLessEqualWithoutEvaluation(
 						   strict.second,
 						   bound.first,
-						   facts
+						   facts,
+						   &cache
 					   ))
 						return true;
 			}
-			const Interval index_value = EvaluateTerm(index, facts);
+			const Interval index_value = EvaluateTerm(index, facts, cache);
 			const Interval length      = EvaluateLength(sequence, facts);
 			if (index_value.known && index_value.lower >= 0 && length.known
 			    && index_value.upper < length.lower)
@@ -5285,7 +7358,7 @@ namespace Rhenium
 					(index_value.known && index_value.lower >= 0)
 					|| (idx_type && idx_type->kind == VerificationTypeKind::Integer
 					    && !idx_type->is_signed);
-				if (nonneg && ProveStrictLess(index, *length_source, facts))
+				if (nonneg && ProveStrictLess(index, *length_source, facts, cache))
 					return true;
 			}
 			const std::uint64_t* minimum = facts.minimum_lengths.Get(sequence);
@@ -5310,10 +7383,15 @@ namespace Rhenium
 			);
 		}
 
-		bool IRProver::IsKnownNonzero(TermId term, const Facts& facts) const
+		bool IRProver::IsKnownNonzero(
+			TermId           term,
+			const Facts&     facts,
+			ProofQueryCache* cache
+		) const
 		{
 			term = CanonicalAlias(term, facts);
-			const Interval value = EvaluateTerm(term, facts);
+			const Interval value = cache != nullptr ? EvaluateTerm(term, facts, *cache)
+			                                        : EvaluateTerm(term, facts);
 			if ((value.known && (value.lower > 0 || value.upper < 0))
 			    || std::binary_search(facts.nonzero.begin(), facts.nonzero.end(), term)
 			    || std::binary_search(
@@ -5324,14 +7402,21 @@ namespace Rhenium
 				return true;
 			const Term* node = m_terms.Get(term);
 			if (node && node->operation == TermOperation::Negate)
-				return IsKnownNonzero(node->left, facts);
+				return IsKnownNonzero(node->left, facts, cache);
 			if (node && node->operation == TermOperation::Subtract)
+			{
+				auto proves_le = [&](TermId l, TermId r)
+				{
+					return cache != nullptr ? ProvesTermLessEqual(l, r, facts, *cache)
+					                        : ProvesTermLessEqual(l, r, facts);
+				};
 				for (const auto& relation: facts.less_than)
-					if ((ProvesTermLessEqual(node->right, relation.first, facts)
-					     && ProvesTermLessEqual(relation.second, node->left, facts))
-					    || (ProvesTermLessEqual(node->left, relation.first, facts)
-					        && ProvesTermLessEqual(relation.second, node->right, facts)))
+					if ((proves_le(node->right, relation.first)
+					     && proves_le(relation.second, node->left))
+					    || (proves_le(node->left, relation.first)
+					        && proves_le(relation.second, node->right)))
 						return true;
+			}
 			return false;
 		}
 
@@ -5669,16 +7754,20 @@ namespace Rhenium
 							RefineTrue(term->left, then_facts);
 							Facts else_facts = facts;
 							RefineFalse(term->left, else_facts);
-							computed = JoinFloatRanges(
-								EvaluateFloatTerm(choice->left, then_facts, depth + 1),
-								EvaluateFloatTerm(choice->right, else_facts, depth + 1)
-							);
+							const FloatRange then_range =
+								EvaluateFloatTerm(choice->left, then_facts, depth + 1);
+							const FloatRange else_range =
+								EvaluateFloatTerm(choice->right, else_facts, depth + 1);
+							computed = JoinFloatRanges(then_range, else_range);
 						}
 						else
-							computed = JoinFloatRanges(
-								EvaluateFloatTerm(choice->left, facts, depth + 1),
-								EvaluateFloatTerm(choice->right, facts, depth + 1)
-							);
+						{
+							const FloatRange left_range =
+								EvaluateFloatTerm(choice->left, facts, depth + 1);
+							const FloatRange right_range =
+								EvaluateFloatTerm(choice->right, facts, depth + 1);
+							computed = JoinFloatRanges(left_range, right_range);
+						}
 						break;
 					}
 				default: break;
@@ -6088,7 +8177,7 @@ namespace Rhenium
 
 		TermId IRProver::UnwrapValuePreservingConvert(TermId term, const Facts& facts) const
 		{
-			ProofQueryCache cache = BeginProofQuery();
+			ProofQueryCache cache = BeginProofQuery(facts);
 			return UnwrapValuePreservingConvert(term, facts, cache);
 		}
 
@@ -6118,7 +8207,17 @@ namespace Rhenium
 
 		bool IRProver::ProveStrictLess(TermId left, TermId right, const Facts& facts) const
 		{
-			ProofQueryCache cache = BeginProofQuery();
+			ProofQueryCache cache = BeginProofQuery(facts);
+			return ProveStrictLess(left, right, facts, cache);
+		}
+
+		bool IRProver::ProveStrictLess(
+			TermId           left,
+			TermId           right,
+			const Facts&     facts,
+			ProofQueryCache& cache
+		) const
+		{
 			left  = UnwrapValuePreservingConvert(left, facts, cache);
 			right = UnwrapValuePreservingConvert(right, facts, cache);
 			if (left == InvalidTerm || right == InvalidTerm || left == right)
@@ -6135,71 +8234,68 @@ namespace Rhenium
 				return true;
 			const Term* right_node = m_terms.Get(right);
 			if (right_node && right_node->operation == TermOperation::Length)
-				if (ProvesTermBelowLength(left, right_node->left, facts))
+				if (ProvesTermBelowLength(left, right_node->left, facts, cache))
 					return true;
-			auto is_atomic_term = [&](TermId id)
-			{
-				const Term* t = m_terms.Get(id);
-				if (!t)
-					return true;
-				switch (t->operation)
-				{
-					case TermOperation::Constant:
-					case TermOperation::Add:
-					case TermOperation::Subtract:
-					case TermOperation::Multiply:
-					case TermOperation::Negate:
-					case TermOperation::ShiftLeft:
-					case TermOperation::Convert: return false;
-					default: return true;
-				}
-			};
 			auto match_strict_affine = [&](const AffineExpression& candidate) -> bool
 			{
 				if (!candidate.valid || candidate.coefficients.empty())
 					return false;
-				for (const auto& rel: facts.less_than)
+				EnsureQueryRelDiffIndex(facts, cache);
+				const std::uint64_t h = HashAffineCoefficients(candidate);
+				if (!m_frame->lt_diffs.empty())
 				{
-					if (is_atomic_term(rel.first) && is_atomic_term(rel.second))
-						continue;
-					const AffineExpression rel_diff =
-						NormalizeAffine(rel.first, rel.second, &facts);
-					if (rel_diff.valid
-					    && rel_diff.coefficients.size() == candidate.coefficients.size()
-					    && std::equal(
-							   rel_diff.coefficients.begin(),
-							   rel_diff.coefficients.end(),
-							   candidate.coefficients.begin()
-						   )
-					    && WideSignedLessEqual(candidate.constant, rel_diff.constant))
-						return true;
+					auto it = std::lower_bound(
+						m_frame->lt_diffs.begin(),
+						m_frame->lt_diffs.end(),
+						h,
+						[](const QueryRelDiffEntry& e, std::uint64_t target)
+						{ return e.coeff_hash < target; }
+					);
+					for (; it != m_frame->lt_diffs.end() && it->coeff_hash == h; ++it)
+					{
+						const AffineExpression& rel_diff = it->diff;
+						if (rel_diff.coefficients.size() == candidate.coefficients.size()
+						    && std::equal(
+								   rel_diff.coefficients.begin(),
+								   rel_diff.coefficients.end(),
+								   candidate.coefficients.begin()
+							   )
+						    && WideSignedLessEqual(candidate.constant, rel_diff.constant))
+							return true;
+					}
 				}
-				for (const auto& rel: facts.less_equal)
+				if (!m_frame->le_diffs.empty())
 				{
-					if (is_atomic_term(rel.first) && is_atomic_term(rel.second))
-						continue;
-					AffineExpression rel_diff = NormalizeAffine(rel.first, rel.second, &facts);
-					if (!rel_diff.valid
-					    || rel_diff.coefficients.size() != candidate.coefficients.size()
-					    || !std::equal(
-							   rel_diff.coefficients.begin(),
-							   rel_diff.coefficients.end(),
-							   candidate.coefficients.begin()
-						   ))
-						continue;
-					if (AddWideSigned(
-							rel_diff.constant,
-							WideSigned{WideUnsigned::From(1), true}
-						)
-					    && WideSignedLessEqual(candidate.constant, rel_diff.constant))
-						return true;
+					auto it = std::lower_bound(
+						m_frame->le_diffs.begin(),
+						m_frame->le_diffs.end(),
+						h,
+						[](const QueryRelDiffEntry& e, std::uint64_t target)
+						{ return e.coeff_hash < target; }
+					);
+					for (; it != m_frame->le_diffs.end() && it->coeff_hash == h; ++it)
+					{
+						const AffineExpression& rel_diff = it->diff;
+						if (rel_diff.coefficients.size() != candidate.coefficients.size()
+						    || !std::equal(
+								   rel_diff.coefficients.begin(),
+								   rel_diff.coefficients.end(),
+								   candidate.coefficients.begin()
+							   ))
+							continue;
+						WideSigned tightened = rel_diff.constant;
+						if (AddWideSigned(tightened, WideSigned{WideUnsigned::From(1), true})
+						    && WideSignedLessEqual(candidate.constant, tightened))
+							return true;
+					}
 				}
 				return false;
 			};
-			const AffineExpression raw_diff = NormalizeAffine(left, right, &facts);
+			const AffineExpression raw_diff = NormalizeAffineCached(left, right, facts, cache);
 			if (match_strict_affine(raw_diff))
 				return true;
-			const AffineExpression diff = NormalizeAffineWithEqualities(left, right, facts);
+			const AffineExpression diff =
+				NormalizeAffineWithEqualitiesCached(left, right, facts, cache);
 			if (diff.valid)
 			{
 				const Interval diff_iv = EvaluateAffineExpression(diff, facts, cache);
@@ -6721,29 +8817,17 @@ namespace Rhenium
 					return;
 				if (bound.lower == 0)
 				{
-					const auto known =
-						std::lower_bound(facts.nonzero.begin(), facts.nonzero.end(), target);
-					if ((op == TermOperation::NotEqual || op == TermOperation::Less
-					     || op == TermOperation::Greater)
-					    && (known == facts.nonzero.end() || *known != target))
-						facts.nonzero.insert(known, target);
-					else if (op == TermOperation::Equal && known != facts.nonzero.end()
-					         && *known == target)
-						facts.nonzero.erase(known);
+					if (op == TermOperation::NotEqual || op == TermOperation::Less
+					    || op == TermOperation::Greater)
+						InsertSortedUnique(facts.nonzero, target);
+					else if (op == TermOperation::Equal)
+						facts.nonzero.EraseSorted(target);
 				}
 				const std::pair<TermId, Int128> diseq{target, bound.lower};
 				if (op == TermOperation::NotEqual)
 					InsertSortedUnique(facts.not_equal_const, diseq);
 				else if (op == TermOperation::Equal)
-				{
-					const auto found = std::lower_bound(
-						facts.not_equal_const.begin(),
-						facts.not_equal_const.end(),
-						diseq
-					);
-					if (found != facts.not_equal_const.end() && *found == diseq)
-						facts.not_equal_const.erase(found);
-				}
+					facts.not_equal_const.EraseSorted(diseq);
 			};
 			update_nonzero_and_diseq(left, right_value, operation);
 			update_nonzero_and_diseq(right, left_initial, flip_operation(operation));
@@ -6968,375 +9052,6 @@ namespace Rhenium
 			ReduceFacts(facts);
 		}
 
-		bool IRProver::AddAffineTerm(
-			AffineExpression& expression,
-			TermId            term_id,
-			std::int64_t      multiplier,
-			const Facts*      facts
-		) const
-		{
-			if (!expression.valid || multiplier == 0)
-				return expression.valid;
-			if (facts)
-				term_id = CanonicalAlias(term_id, *facts);
-			const Term* term = m_terms.Get(term_id);
-			if (!term)
-				return expression.valid = false;
-			auto scale_multiplier = [&](std::uint64_t scale, bool negative_scale, std::int64_t& scaled)
-			{
-				if (scale == 0)
-				{
-					scaled = 0;
-					return true;
-				}
-				const std::uint64_t magnitude = AbsoluteCoefficient(multiplier);
-				if (scale > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-				    || magnitude
-				           > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-				                 / scale)
-					return false;
-				const std::int64_t product = static_cast<std::int64_t>(magnitude * scale);
-				const bool negative = (multiplier < 0) != negative_scale;
-				scaled = negative ? -product : product;
-				return true;
-			};
-			auto add_constant = [&](std::uint64_t value, bool negative_value)
-			{
-				WideUnsigned product;
-				if (!MultiplyWide(WideUnsigned::From(value), AbsoluteCoefficient(multiplier), product))
-					return false;
-				return AddWideSigned(
-					expression.constant,
-					WideSigned{product, (multiplier < 0) != negative_value}
-				);
-			};
-
-			switch (term->operation)
-			{
-				case TermOperation::Constant:
-					expression.valid = add_constant(term->value, term->is_negative);
-					return expression.valid;
-				case TermOperation::Convert:
-					{
-						if (term->is_wrapping)
-							break;
-						const VerificationType* dst_ty = Type(term_id);
-						const VerificationType* src_ty = Type(term->left);
-						if (!dst_ty || !src_ty)
-							break;
-						if (dst_ty->kind == VerificationTypeKind::Bool
-						    && src_ty->kind != VerificationTypeKind::Bool)
-							break;
-						const bool dst_is_int =
-							dst_ty->kind == VerificationTypeKind::Integer
-							|| dst_ty->kind == VerificationTypeKind::Enum;
-						const bool src_is_int =
-							src_ty->kind == VerificationTypeKind::Integer
-							|| src_ty->kind == VerificationTypeKind::Enum
-							|| src_ty->kind == VerificationTypeKind::Bool;
-						if (!dst_is_int || !src_is_int)
-							break;
-						const Interval src_dom = DeclaredInterval(*src_ty);
-						const Interval dst_dom = DeclaredInterval(*dst_ty);
-						const bool     widening_exact =
-							src_dom.known && dst_dom.known && src_dom.lower >= dst_dom.lower
-							&& src_dom.upper <= dst_dom.upper;
-						if (!widening_exact)
-						{
-							if (!facts)
-								break;
-							// Pure read-only bounded interval lookup (never touches
-							// m_query_generation / m_query_relations or recurses into
-							// AddAffineTerm) so narrowing conversions like `u32(i)` and
-							// `u32(i + 1)` with relational bounds `i < end <= n <= 131072`
-							// still verify while unsound narrowing conversions stay blocked.
-							auto quick_interval = [&](auto&& self, TermId tid, int depth) -> Interval
-							{
-								if (depth > 6 || tid == InvalidTerm)
-									return Interval::Unknown();
-								const TermId canon = CanonicalAlias(tid, *facts);
-								Interval     iv    = Interval::Unknown();
-								auto         tighten = [&](const Interval& other)
-								{
-									if (!other.known)
-										return;
-									iv = iv.known ? IntersectIntervals(iv, other) : other;
-								};
-								if (const VerificationType* ty = Type(canon))
-									tighten(DeclaredInterval(*ty));
-								if (const Interval* known = facts->intervals.Get(canon))
-									tighten(*known);
-								if (canon != tid)
-								{
-									if (const Interval* known = facts->intervals.Get(tid))
-										tighten(*known);
-								}
-								if (const TermId* src = facts->value_sources.Get(canon);
-								    src && *src != canon)
-									tighten(self(self, *src, depth + 1));
-								if (const Term* t = m_terms.Get(canon))
-								{
-									if (t->operation == TermOperation::Constant)
-										tighten(Interval::Exact(ConstantTermValue(*t)));
-									else if (t->operation == TermOperation::Length)
-										tighten(EvaluateLength(t->left, *facts));
-									else if (!t->is_wrapping
-									         && (t->operation == TermOperation::Add
-									             || t->operation == TermOperation::Subtract))
-									{
-										const Interval a = self(self, t->left, depth + 1);
-										const Interval b = self(self, t->right, depth + 1);
-										if (a.known && b.known)
-										{
-											if (t->operation == TermOperation::Add)
-											{
-												const auto lo = Add128(a.lower, b.lower);
-												const auto hi = Add128(a.upper, b.upper);
-												if (lo && hi)
-													tighten(Interval{true, *lo, *hi});
-											}
-											else
-											{
-												const auto lo = Sub128(a.lower, b.upper);
-												const auto hi = Sub128(a.upper, b.lower);
-												if (lo && hi)
-													tighten(Interval{true, *lo, *hi});
-											}
-										}
-									}
-								}
-								if (depth <= 2)
-								{
-									SmallVector<std::pair<TermId, bool>, 24> work;
-									SmallVector<TermId, 24>                  seen;
-									work.push_back({canon, false});
-									seen.push_back(canon);
-									while (!work.empty() && seen.size() < 24)
-									{
-										const TermId cur           = work.back().first;
-										const bool   strict_so_far = work.back().second;
-										work.pop_back();
-										auto apply_upper = [&](const Interval& uiv, bool strict)
-										{
-											if (!uiv.known)
-												return;
-											Int128 hi = uiv.upper;
-											if (strict)
-											{
-												const auto dec = Sub128(hi, 1);
-												if (!dec)
-													return;
-												hi = *dec;
-											}
-											const Int128 lo = iv.known ? iv.lower : kInt128Min;
-											if (lo <= hi)
-												tighten(Interval{true, lo, hi});
-										};
-										if (cur != canon)
-										{
-											if (const Interval* k = facts->intervals.Get(cur))
-												apply_upper(*k, strict_so_far);
-											if (const Term* ct = m_terms.Get(cur))
-											{
-												if (ct->operation == TermOperation::Constant)
-													apply_upper(
-														Interval::Exact(ConstantTermValue(*ct)),
-														strict_so_far
-													);
-												else if (ct->operation == TermOperation::Length)
-													apply_upper(
-														EvaluateLength(ct->left, *facts),
-														strict_so_far
-													);
-											}
-										}
-										auto enqueue = [&](TermId raw_next, bool edge_strict)
-										{
-											const TermId next = CanonicalAlias(raw_next, *facts);
-											if (seen.size() < 24
-											    && std::find(seen.begin(), seen.end(), next)
-											           == seen.end())
-											{
-												seen.push_back(next);
-												work.push_back(
-													{next, strict_so_far || edge_strict}
-												);
-											}
-										};
-										if (const TermId* src = facts->value_sources.Get(cur);
-										    src && *src != cur)
-											enqueue(*src, false);
-										for (auto it = std::lower_bound(
-												 facts->less_equal.begin(),
-												 facts->less_equal.end(),
-												 std::pair<TermId, TermId>{cur, InvalidTerm}
-											 );
-										     it != facts->less_equal.end() && it->first == cur;
-										     ++it)
-											enqueue(it->second, false);
-										for (auto it = std::lower_bound(
-												 facts->less_than.begin(),
-												 facts->less_than.end(),
-												 std::pair<TermId, TermId>{cur, InvalidTerm}
-											 );
-										     it != facts->less_than.end() && it->first == cur;
-										     ++it)
-											enqueue(it->second, true);
-									}
-								}
-								return iv;
-							};
-							const Interval src_iv = quick_interval(quick_interval, term->left, 0);
-							if (!src_iv.known || !FitsType(src_iv.lower, *dst_ty)
-							    || !FitsType(src_iv.upper, *dst_ty))
-								break;
-						}
-						return AddAffineTerm(expression, term->left, multiplier, facts);
-					}
-				case TermOperation::Negate:
-					if (!term->is_wrapping && multiplier != std::numeric_limits<std::int64_t>::min())
-						return AddAffineTerm(expression, term->left, -multiplier, facts);
-					break;
-				case TermOperation::Add:
-					if (!term->is_wrapping)
-						return AddAffineTerm(expression, term->left, multiplier, facts)
-						    && AddAffineTerm(expression, term->right, multiplier, facts);
-					break;
-				case TermOperation::Subtract:
-					if (!term->is_wrapping && multiplier != std::numeric_limits<std::int64_t>::min())
-						return AddAffineTerm(expression, term->left, multiplier, facts)
-						    && AddAffineTerm(expression, term->right, -multiplier, facts);
-					break;
-				case TermOperation::Multiply:
-					if (!term->is_wrapping)
-					{
-						const Term* left  = m_terms.Get(term->left);
-						const Term* right = m_terms.Get(term->right);
-						const Term* factor = left && left->operation == TermOperation::Constant
-						                       ? left
-						                       : right && right->operation == TermOperation::Constant
-						                           ? right
-						                           : nullptr;
-						const TermId operand = factor == left ? term->right : term->left;
-						std::int64_t scaled = 0;
-						if (factor && scale_multiplier(factor->value, factor->is_negative, scaled))
-							return AddAffineTerm(expression, operand, scaled, facts);
-					}
-					break;
-				case TermOperation::ShiftLeft:
-					if (!term->is_wrapping)
-					{
-						const Term* amount = m_terms.Get(term->right);
-						std::int64_t scaled = 0;
-						if (amount && amount->operation == TermOperation::Constant
-						    && !amount->is_negative && amount->value < 63
-						    && scale_multiplier(std::uint64_t{1} << amount->value, false, scaled))
-							return AddAffineTerm(expression, term->left, scaled, facts);
-					}
-					break;
-				default: break;
-			}
-
-			expression.valid = MergeAffineCoefficient(expression, term_id, multiplier);
-			return expression.valid;
-		}
-
-		AffineExpression IRProver::NormalizeAffine(
-			TermId       left,
-			TermId       right,
-			const Facts* facts
-		) const
-		{
-			AffineExpression expression;
-			if (!AddAffineTerm(expression, left, 1, facts)
-			    || !AddAffineTerm(expression, right, -1, facts))
-				expression.valid = false;
-			return expression;
-		}
-
-		AffineExpression IRProver::NormalizeAffineWithEqualities(
-			TermId       left,
-			TermId       right,
-			const Facts& facts
-		) const
-		{
-			AffineExpression expression = NormalizeAffine(left, right, &facts);
-			if (!expression.valid || expression.coefficients.empty())
-				return expression;
-			SmallVector<TermId, 16> eliminated;
-			for (std::size_t substitution = 0;
-			     substitution < 16 && !expression.coefficients.empty();
-			     ++substitution)
-			{
-				bool changed = false;
-				for (std::size_t coefficient_index = expression.coefficients.size();
-				     coefficient_index > 0;
-				     --coefficient_index)
-				{
-					const AffineCoefficient coefficient =
-						expression.coefficients[coefficient_index - 1];
-					if (std::find(eliminated.begin(), eliminated.end(), coefficient.term)
-					    != eliminated.end())
-						continue;
-					const auto first_equality = std::lower_bound(
-						facts.less_equal.begin(),
-						facts.less_equal.end(),
-						std::pair<TermId, TermId>{coefficient.term, InvalidTerm}
-					);
-					for (auto equality = first_equality;
-					     equality != facts.less_equal.end() && equality->first == coefficient.term;
-					     ++equality)
-					{
-						const std::pair<TermId, TermId> reverse{equality->second, equality->first};
-						if (!std::binary_search(
-							   facts.less_equal.begin(),
-							   facts.less_equal.end(),
-							   reverse
-						   ))
-							continue;
-						AffineExpression equation =
-							NormalizeAffine(equality->first, equality->second, &facts);
-						if (!equation.valid)
-							continue;
-						const auto pivot = std::lower_bound(
-							equation.coefficients.begin(),
-							equation.coefficients.end(),
-							coefficient.term,
-							[](const AffineCoefficient& item, TermId term)
-							{ return item.term < term; }
-						);
-						if (pivot == equation.coefficients.end() || pivot->term != coefficient.term
-						    || AbsoluteCoefficient(pivot->coefficient) != 1)
-							continue;
-						bool reintroduces_eliminated = false;
-						for (const AffineCoefficient& item: equation.coefficients)
-							if (item.term != coefficient.term
-							    && std::find(eliminated.begin(), eliminated.end(), item.term)
-							           != eliminated.end())
-							{
-								reintroduces_eliminated = true;
-								break;
-							}
-						if (reintroduces_eliminated)
-							continue;
-						const std::int64_t scale = pivot->coefficient == 1
-						                                 ? -coefficient.coefficient
-						                                 : coefficient.coefficient;
-						if (!AddSignedScaledAffine(expression, equation, scale))
-							return expression;
-						eliminated.push_back(coefficient.term);
-						changed = true;
-						break;
-					}
-					if (changed)
-						break;
-				}
-				if (!changed)
-					break;
-			}
-			return expression;
-		}
-
 		ScaledQuotient IRProver::ParseScaledQuotient(
 			TermId                   term_id,
 			const Facts&             facts,
@@ -7446,15 +9161,6 @@ namespace Rhenium
 					return result;
 			}
 			return {};
-		}
-
-		Interval IRProver::EvaluateAffineExpression(
-			const AffineExpression& expression,
-			const Facts&            facts
-		) const
-		{
-			ProofQueryCache cache = BeginProofQuery();
-			return EvaluateAffineExpression(expression, facts, cache);
 		}
 
 		Interval IRProver::EvaluateAffineExpression(
@@ -7585,8 +9291,10 @@ namespace Rhenium
 		{
 			constexpr std::size_t MaximumConstraints = 128;
 			constexpr std::size_t MaximumTermsPerConstraint = 12;
-			SmallVector<AffineExpression, 128>              constraints;
-			std::unordered_map<std::uint64_t, SmallVector<std::size_t, 4>> constraint_buckets;
+			constexpr std::size_t BucketCount = 256;
+			SmallVector<AffineExpression, 128>     constraints;
+			std::array<std::uint64_t, BucketCount> bucket_hashes{};
+			std::array<std::uint16_t, BucketCount> bucket_indices{};  // 0 = empty, idx + 1 otherwise
 			auto hash_affine = [](const AffineExpression& expr) -> std::uint64_t
 			{
 				std::uint64_t h = 14695981039346656037ULL;
@@ -7626,32 +9334,48 @@ namespace Rhenium
 				    || expression.coefficients.size() > MaximumTermsPerConstraint
 				    || constraints.size() >= MaximumConstraints)
 					return false;
-				const std::uint64_t h      = hash_affine(expression);
-				auto&               bucket = constraint_buckets[h];
-				for (std::size_t idx: bucket)
-					if (constraints[idx] == expression)
+				const std::uint64_t h    = hash_affine(expression);
+				std::size_t         slot = static_cast<std::size_t>(h) & (BucketCount - 1);
+				for (;;)
+				{
+					const std::uint16_t entry = bucket_indices[slot];
+					if (entry == 0)
+						break;
+					if (bucket_hashes[slot] == h && constraints[entry - 1] == expression)
 						return false;
-				bucket.push_back(constraints.size());
+					slot = (slot + 1) & (BucketCount - 1);
+				}
+				const std::size_t idx = constraints.size();
+				bucket_hashes[slot]   = h;
+				bucket_indices[slot]  = static_cast<std::uint16_t>(idx + 1);
 				constraints.push_back(std::move(expression));
 				return true;
 			};
 
-			for (const auto& relation: facts.less_equal)
+			// Build initial constraints with a single read-only ProofQueryCache (facts is
+			// unmodified during constraint extraction!).
 			{
-				if (std::binary_search(facts.less_than.begin(), facts.less_than.end(), relation))
-					continue;
-				add_constraint(NormalizeAffine(relation.first, relation.second, &facts));
-			}
-			for (const auto& relation: facts.less_than)
-			{
-				AffineExpression constraint = NormalizeAffine(relation.first, relation.second, &facts);
-				if (constraint.valid
-				    && !AddWideSigned(
-					   constraint.constant,
-					   WideSigned{WideUnsigned::From(1), false}
-				   ))
-					constraint.valid = false;
-				add_constraint(std::move(constraint));
+				ProofQueryCache build_cache = BeginProofQuery(facts);
+				for (const auto& relation: facts.less_equal)
+				{
+					if (std::binary_search(facts.less_than.begin(), facts.less_than.end(), relation))
+						continue;
+					add_constraint(
+						NormalizeAffineCached(relation.first, relation.second, facts, build_cache)
+					);
+				}
+				for (const auto& relation: facts.less_than)
+				{
+					AffineExpression constraint =
+						NormalizeAffineCached(relation.first, relation.second, facts, build_cache);
+					if (constraint.valid
+					    && !AddWideSigned(
+						   constraint.constant,
+						   WideSigned{WideUnsigned::From(1), false}
+					   ))
+						constraint.valid = false;
+					add_constraint(std::move(constraint));
+				}
 			}
 
 			// Bounded Fourier-Motzkin steps provide both difference-constraint
@@ -7708,74 +9432,124 @@ namespace Rhenium
 					break;
 			}
 
-			auto interval_for = [&](TermId term)
+			if (constraints.empty())
+				return;
+
+			// Cache initial intervals for the unique canonical variables appearing in
+			// `constraints` so `lower_without` does O(1) array lookups instead of
+			// calling `EvaluateTerm` / `CanonicalAlias` on every inner-loop visit.
+			// Only update the cache (and recompute compound terms if any exist) when
+			// a variable interval actually tightens.
+			SmallVector<TermId, 64>       var_terms;
+			SmallVector<Interval, 64>     var_intervals;
+			SmallVector<std::uint8_t, 64> var_is_compound;
+			bool                      has_compound_var = false;
+			auto compute_interval_for = [&](TermId canon) -> Interval
 			{
-				term = CanonicalAlias(term, facts);
-				if (const Interval* interval = facts.intervals.Get(term))
+				if (const Interval* interval = facts.intervals.Get(canon))
 					if (interval->known)
 						return *interval;
-				const Term* expression = m_terms.Get(term);
+				const Term* expression = m_terms.Get(canon);
 				if (expression && expression->operation != TermOperation::Place
 				    && expression->operation != TermOperation::Opaque)
 				{
-					const Interval evaluated = EvaluateTerm(term, facts);
+					const Interval evaluated = EvaluateTerm(canon, facts);
 					if (evaluated.known)
 						return evaluated;
 				}
-				const VerificationType* type = Type(term);
+				const VerificationType* type = Type(canon);
 				return type ? DeclaredInterval(*type) : Interval::Unknown();
 			};
-			auto lower_without = [&](const AffineExpression& expression, TermId omitted)
+			auto find_or_add_var = [&](TermId raw) -> std::uint32_t
 			{
-				WideSigned lower = expression.constant;
-				for (const AffineCoefficient& coefficient: expression.coefficients)
-				{
-					if (coefficient.term == omitted)
-						continue;
-					const Interval interval = interval_for(coefficient.term);
-					if (!interval.known)
-						return std::optional<WideSigned>{};
-					const Int128     endpoint    = coefficient.coefficient < 0 ? interval.upper
-					                                                           : interval.lower;
-					const WideSigned endpoint_ws = WideSignedFromInt128(endpoint);
-					WideUnsigned     product;
-					if (!MultiplyWide(
-						   endpoint_ws.magnitude,
-						   AbsoluteCoefficient(coefficient.coefficient),
-						   product
-					   )
-					    || !AddWideSigned(
-						   lower,
-						   WideSigned{
-							   product,
-							   endpoint_ws.negative != (coefficient.coefficient < 0),
-						   }
-					   ))
-						return std::optional<WideSigned>{};
-				}
-				return std::optional<WideSigned>{lower};
+				const TermId canon = CanonicalAlias(raw, facts);
+				for (std::uint32_t i = 0; i < var_terms.size(); ++i)
+					if (var_terms[i] == canon)
+						return i;
+				const std::uint32_t idx = static_cast<std::uint32_t>(var_terms.size());
+				var_terms.push_back(canon);
+				const Term* expression = m_terms.Get(canon);
+				const bool  compound   = expression
+				                      && expression->operation != TermOperation::Place
+				                      && expression->operation != TermOperation::Opaque;
+				var_is_compound.push_back(compound);
+				if (compound)
+					has_compound_var = true;
+				var_intervals.push_back(compute_interval_for(canon));
+				return idx;
 			};
+
+			// Map each constraint's coefficients to dense var indices once.
+			struct DenseConstraint
+			{
+				SmallVector<std::pair<std::uint32_t, std::int64_t>, 8> terms;
+				WideSigned                                             constant;
+			};
+			SmallVector<DenseConstraint, 128> dense_constraints;
+			dense_constraints.reserve(constraints.size());
+			for (const AffineExpression& c: constraints)
+			{
+				DenseConstraint dc;
+				dc.constant = c.constant;
+				for (const AffineCoefficient& coeff: c.coefficients)
+					dc.terms.emplace_back(find_or_add_var(coeff.term), coeff.coefficient);
+				dense_constraints.push_back(std::move(dc));
+			}
 
 			for (std::size_t iteration = 0; iteration < 4; ++iteration)
 			{
 				bool changed = false;
-				for (const AffineExpression& constraint: constraints)
-					for (const AffineCoefficient& coefficient: constraint.coefficients)
+				for (const DenseConstraint& constraint: dense_constraints)
+					for (std::size_t ti = 0; ti < constraint.terms.size(); ++ti)
 					{
-						const TermId target  = CanonicalAlias(coefficient.term, facts);
-						Interval     current = interval_for(target);
+						const std::uint32_t var_idx = constraint.terms[ti].first;
+						const std::int64_t  coeff   = constraint.terms[ti].second;
+						Interval            current = var_intervals[var_idx];
 						if (!current.known)
 							continue;
-						const std::optional<WideSigned> rest =
-							lower_without(constraint, coefficient.term);
-						if (!rest)
+						WideSigned lower = constraint.constant;
+						bool       ok    = true;
+						for (std::size_t oi = 0; oi < constraint.terms.size(); ++oi)
+						{
+							if (oi == ti)
+								continue;
+							const std::uint32_t other_var   = constraint.terms[oi].first;
+							const std::int64_t  other_coeff = constraint.terms[oi].second;
+							const Interval&     interval    = var_intervals[other_var];
+							if (!interval.known)
+							{
+								ok = false;
+								break;
+							}
+							const Int128     endpoint    = other_coeff < 0 ? interval.upper
+							                                               : interval.lower;
+							const WideSigned endpoint_ws = WideSignedFromInt128(endpoint);
+							WideUnsigned     product;
+							if (!MultiplyWide(
+								   endpoint_ws.magnitude,
+								   AbsoluteCoefficient(other_coeff),
+								   product
+							   )
+							    || !AddWideSigned(
+								   lower,
+								   WideSigned{
+									   product,
+									   endpoint_ws.negative != (other_coeff < 0),
+								   }
+							   ))
+							{
+								ok = false;
+								break;
+							}
+						}
+						if (!ok)
 							continue;
-						const std::optional<Int128> rest_value = WideSignedToInt128(*rest);
+						const std::optional<Int128> rest_value = WideSignedToInt128(lower);
 						if (!rest_value)
 							continue;
-						const Int128 divisor =
-							static_cast<Int128>(AbsoluteCoefficient(coefficient.coefficient));
-						if (coefficient.coefficient > 0)
+						const Int128 divisor = static_cast<Int128>(AbsoluteCoefficient(coeff));
+						bool         updated = false;
+						if (coeff > 0)
 						{
 							const std::optional<Int128> neg_rest = Neg128(*rest_value);
 							if (!neg_rest)
@@ -7784,18 +9558,28 @@ namespace Rhenium
 							if (bound < current.upper && current.lower <= bound)
 							{
 								current.upper = bound;
-								facts.intervals.Set(target, current);
-								changed = true;
+								updated       = true;
 							}
 						}
-						else if (coefficient.coefficient < 0)
+						else if (coeff < 0)
 						{
 							const Int128 bound = CeilDiv128(*rest_value, divisor);
 							if (bound > current.lower && bound <= current.upper)
 							{
 								current.lower = bound;
-								facts.intervals.Set(target, current);
-								changed = true;
+								updated       = true;
+							}
+						}
+						if (updated)
+						{
+							facts.intervals.Set(var_terms[var_idx], current);
+							var_intervals[var_idx] = current;
+							changed                = true;
+							if (has_compound_var)
+							{
+								for (std::uint32_t ci = 0; ci < var_terms.size(); ++ci)
+									if (var_is_compound[ci])
+										var_intervals[ci] = compute_interval_for(var_terms[ci]);
 							}
 						}
 					}
@@ -7806,20 +9590,16 @@ namespace Rhenium
 
 		void IRProver::ReduceFacts(Facts& facts) const
 		{
+			if (facts.has_reduced_stamp && facts.last_reduced_stamp == facts.ReduceStamp())
+				return;
 			// Facts are sets.  Loop fixed points revisit the same stores and guards;
 			// retaining duplicate relations makes every later graph query scan an
 			// ever-growing vector even though the abstract state has not changed.
 			// Keep the compact representation canonical at every reduction boundary.
-			auto canonicalize = [](auto& values)
-			{
-				if (!std::is_sorted(values.begin(), values.end()))
-					std::sort(values.begin(), values.end());
-				values.erase(std::unique(values.begin(), values.end()), values.end());
-			};
-			canonicalize(facts.less_equal);
-			canonicalize(facts.less_than);
-			canonicalize(facts.nonzero);
-			canonicalize(facts.not_equal_const);
+			facts.less_equal.SortUnique();
+			facts.less_than.SortUnique();
+			facts.nonzero.SortUnique();
+			facts.not_equal_const.SortUnique();
 
 			if (!facts.less_equal.empty())
 			{
@@ -7869,66 +9649,79 @@ namespace Rhenium
 				}
 				while (changed);
 			}
-			for (TermId term: facts.intervals.Keys())
-				if (const Interval* interval = facts.intervals.Get(term))
-				{
-					if (interval->known && interval->lower == interval->upper
-					    && FitsNonnegativeU64(interval->lower))
-						facts.congruences.Set(
-							term,
-							Congruence::Exact(static_cast<std::uint64_t>(interval->lower))
-						);
-					if (interval->known && (interval->lower > 0 || interval->upper < 0))
-						InsertSortedUnique(facts.nonzero, term);
-				}
-			for (TermId term: facts.congruences.Keys())
+			if (facts.intervals.Version() != facts.last_iv_to_cong_ver)
 			{
-				const Congruence* congruence = facts.congruences.Get(term);
-				if (!congruence || !congruence->known)
-					continue;
-				Interval interval = facts.intervals.Get(term) ? *facts.intervals.Get(term)
-				                                              : Interval::Unknown();
-				if (!interval.known)
-					if (const VerificationType* type = Type(term))
-						interval = DeclaredInterval(*type);
-				if (!interval.known)
-					continue;
-				if (congruence->modulus == 0)
-				{
-					const Int128 residue = static_cast<Int128>(congruence->residue);
-					if (residue >= interval.lower && residue <= interval.upper)
-						facts.intervals.Set(term, Interval::Exact(residue));
-					continue;
-				}
-				if (!FitsNonnegativeU64(interval.lower) || !FitsNonnegativeU64(interval.upper))
-					continue;
-				const std::uint64_t iv_lower        = static_cast<std::uint64_t>(interval.lower);
-				const std::uint64_t iv_upper        = static_cast<std::uint64_t>(interval.upper);
-				const std::uint64_t modulus         = congruence->modulus;
-				const std::uint64_t residue         = congruence->residue % modulus;
-				const std::uint64_t lower_remainder = iv_lower % modulus;
-				const std::uint64_t raise           = lower_remainder <= residue
-				                                        ? residue - lower_remainder
-				                                        : modulus - (lower_remainder - residue);
-				const std::uint64_t upper_remainder = iv_upper % modulus;
-				if (iv_lower > std::numeric_limits<std::uint64_t>::max() - raise)
-					continue;
-				const std::uint64_t lower    = iv_lower + raise;
-				const std::uint64_t lower_by = upper_remainder >= residue
-				                                 ? upper_remainder - residue
-				                                 : modulus - (residue - upper_remainder);
-				if (iv_upper < lower_by)
-					continue;
-				const std::uint64_t upper = iv_upper - lower_by;
-				if (lower <= upper)
-				{
-					facts.intervals.Set(
-						term,
-						Interval{true, static_cast<Int128>(lower), static_cast<Int128>(upper)}
-					);
-					if (lower > 0)
-						InsertSortedUnique(facts.nonzero, term);
-				}
+				facts.intervals.ForEach(
+					[&](TermId term, const Interval& interval)
+					{
+						if (interval.known && interval.lower == interval.upper
+						    && FitsNonnegativeU64(interval.lower))
+							facts.congruences.Set(
+								term,
+								Congruence::Exact(static_cast<std::uint64_t>(interval.lower))
+							);
+						if (interval.known && (interval.lower > 0 || interval.upper < 0))
+							InsertSortedUnique(facts.nonzero, term);
+					}
+				);
+				facts.last_iv_to_cong_ver = facts.intervals.Version();
+			}
+			const std::uint64_t iv_after_step2 = facts.intervals.Version();
+			if (facts.congruences.Version() != facts.last_cong_to_iv_ver
+			    || facts.intervals.Version() != facts.last_cong_iv_ver)
+			{
+				facts.congruences.ForEach(
+					[&](TermId term, const Congruence& congruence)
+					{
+						if (!congruence.known)
+							return;
+						Interval interval = facts.intervals.Get(term) ? *facts.intervals.Get(term)
+						                                              : Interval::Unknown();
+						if (!interval.known)
+							if (const VerificationType* type = Type(term))
+								interval = DeclaredInterval(*type);
+						if (!interval.known)
+							return;
+						if (congruence.modulus == 0)
+						{
+							const Int128 residue = static_cast<Int128>(congruence.residue);
+							if (residue >= interval.lower && residue <= interval.upper)
+								facts.intervals.Set(term, Interval::Exact(residue));
+							return;
+						}
+						if (!FitsNonnegativeU64(interval.lower) || !FitsNonnegativeU64(interval.upper))
+							return;
+						const std::uint64_t iv_lower        = static_cast<std::uint64_t>(interval.lower);
+						const std::uint64_t iv_upper        = static_cast<std::uint64_t>(interval.upper);
+						const std::uint64_t modulus         = congruence.modulus;
+						const std::uint64_t residue         = congruence.residue % modulus;
+						const std::uint64_t lower_remainder = iv_lower % modulus;
+						const std::uint64_t raise           = lower_remainder <= residue
+						                                        ? residue - lower_remainder
+						                                        : modulus - (lower_remainder - residue);
+						const std::uint64_t upper_remainder = iv_upper % modulus;
+						if (iv_lower > std::numeric_limits<std::uint64_t>::max() - raise)
+							return;
+						const std::uint64_t lower    = iv_lower + raise;
+						const std::uint64_t lower_by = upper_remainder >= residue
+						                                 ? upper_remainder - residue
+						                                 : modulus - (residue - upper_remainder);
+						if (iv_upper < lower_by)
+							return;
+						const std::uint64_t upper = iv_upper - lower_by;
+						if (lower <= upper)
+						{
+							facts.intervals.Set(
+								term,
+								Interval{true, static_cast<Int128>(lower), static_cast<Int128>(upper)}
+							);
+							if (lower > 0)
+								InsertSortedUnique(facts.nonzero, term);
+						}
+					}
+				);
+				facts.last_cong_to_iv_ver = facts.congruences.Version();
+				facts.last_cong_iv_ver    = facts.intervals.Version();
 			}
 			// Eager closure is deliberately a small-domain fast path.  Once a block
 			// carries more relations than the affine solver's own 32-constraint
@@ -7936,15 +9729,34 @@ namespace Rhenium
 			// both expensive and dependent on insertion order.  Local proof queries
 			// still use the complete relation graph; later phases may invoke a
 			// demand-driven solver for a specific obligation.
-			const std::size_t affine_relation_count =
+			const std::uint64_t iv_before_tighten = facts.intervals.Version();
+			const std::size_t   affine_relation_count =
 				facts.less_equal.size() + facts.less_than.size();
 			if (affine_relation_count >= 2 && affine_relation_count <= 64)
 			{
 				TightenAffineFacts(facts);
-				for (TermId term: facts.intervals.Keys())
-					if (const Interval* interval = facts.intervals.Get(term))
-						if (interval->known && (interval->lower > 0 || interval->upper < 0))
-							InsertSortedUnique(facts.nonzero, term);
+				if (facts.intervals.Version() != iv_before_tighten)
+				{
+					facts.intervals.ForEach(
+						[&](TermId term, const Interval& interval)
+						{
+							if (interval.known && (interval.lower > 0 || interval.upper < 0))
+								InsertSortedUnique(facts.nonzero, term);
+						}
+					);
+				}
+			}
+			// Only mark reduced if neither the congruence->interval pass nor
+			// TightenAffineFacts produced new intervals that a follow-up reduction
+			// pass could propagate further through `less_equal` or congruences.
+			if (facts.intervals.Version() == iv_after_step2)
+			{
+				facts.last_reduced_stamp = facts.ReduceStamp();
+				facts.has_reduced_stamp  = true;
+			}
+			else
+			{
+				facts.has_reduced_stamp = false;
 			}
 		}
 
@@ -7978,37 +9790,53 @@ namespace Rhenium
 					joined_updates.push_back(Facts::RecurrenceUpdate{term, 0, false});
 			}
 			left.recurrence_updates = std::move(joined_updates);
+			const bool same_arena   = (left.intervals.ArenaPtr() == right.intervals.ArenaPtr());
+			if (same_arena && left.QueryStamp() == right.QueryStamp()
+			    && left.live_places.Version() == right.live_places.Version())
+			{
+				ReduceFacts(left);
+				return left;
+			}
 			SmallVector<std::pair<TermId, TermId>, 32> common_length_bounds;
-			for (TermId index: left.less_than_length.Keys())
-				if (const TermId* sequence = left.less_than_length.Get(index))
-				{
-					if (const TermId* direct = right.less_than_length.Get(index);
-					    direct && *direct == *sequence)
-						continue;
-					if (ProvesTermBelowLength(index, *sequence, right))
-						InsertSortedUnique(
-							common_length_bounds,
-							std::pair<TermId, TermId>{index, *sequence}
-						);
-				}
-			for (TermId index: right.less_than_length.Keys())
-				if (const TermId* sequence = right.less_than_length.Get(index))
-				{
-					if (const TermId* direct = left.less_than_length.Get(index);
-					    direct && *direct == *sequence)
-						continue;
-					const std::pair<TermId, TermId> relation{index, *sequence};
-					if (ProvesTermBelowLength(index, *sequence, left))
-						InsertSortedUnique(common_length_bounds, relation);
-				}
+			if (!same_arena || left.less_than_length.Version() != right.less_than_length.Version())
+			{
+				left.less_than_length.ForEach(
+					[&](TermId index, TermId sequence)
+					{
+						if (const TermId* direct = right.less_than_length.Get(index);
+						    direct && *direct == sequence)
+							return;
+						if (ProvesTermBelowLength(index, sequence, right))
+							InsertSortedUnique(
+								common_length_bounds,
+								std::pair<TermId, TermId>{index, sequence}
+							);
+					}
+				);
+				right.less_than_length.ForEach(
+					[&](TermId index, TermId sequence)
+					{
+						if (const TermId* direct = left.less_than_length.Get(index);
+						    direct && *direct == sequence)
+							return;
+						const std::pair<TermId, TermId> relation{index, sequence};
+						if (ProvesTermBelowLength(index, sequence, left))
+							InsertSortedUnique(common_length_bounds, relation);
+					}
+				);
+			}
 			// Materialize aliases on `left` that disagree with `right` so their
 			// inherited bounds join cleanly with `right` without losing precision.
-			for (TermId alias: left.aliases.Keys())
+			if (!left.aliases.Empty()
+			    && (!same_arena || left.aliases.Version() != right.aliases.Version()))
 			{
-				const TermId* first  = left.aliases.Get(alias);
-				const TermId* second = right.aliases.Get(alias);
-				if (!first || !second || *first != *second)
-					MaterializeAlias(left, alias);
+				for (TermId alias: left.aliases.Keys())
+				{
+					const TermId* first  = left.aliases.Get(alias);
+					const TermId* second = right.aliases.Get(alias);
+					if (!first || !second || *first != *second)
+						MaterializeAlias(left, alias);
+				}
 			}
 			// Preserve `term <= seq.len` across merges BEFORE `left.intervals` is mutated
 			// in-place (otherwise evaluating `term` in `left` sees the already-joined interval
@@ -8033,39 +9861,54 @@ namespace Rhenium
 						return true;
 					return false;
 				};
-				for (TermId term: left.less_than_length.Keys())
-					if (const TermId* first = left.less_than_length.Get(term);
-					    first && holds_at_most_len_in(term, *first, right))
-						joined_at_most_len.emplace_back(term, CanonicalAlias(*first, left));
-				for (TermId term: left.at_most_length.Keys())
-					if (const TermId* first = left.at_most_length.Get(term);
-					    first && holds_at_most_len_in(term, *first, right))
-						joined_at_most_len.emplace_back(term, CanonicalAlias(*first, left));
-				for (TermId term: right.less_than_length.Keys())
-					if (const TermId* second = right.less_than_length.Get(term);
-					    second && holds_at_most_len_in(term, *second, left))
-						joined_at_most_len.emplace_back(term, CanonicalAlias(*second, right));
-				for (TermId term: right.at_most_length.Keys())
-					if (const TermId* second = right.at_most_length.Get(term);
-					    second && holds_at_most_len_in(term, *second, left))
-						joined_at_most_len.emplace_back(term, CanonicalAlias(*second, right));
-				for (TermId alias: right.aliases.Keys())
+				left.less_than_length.ForEach(
+					[&](TermId term, TermId first)
+					{
+						if (holds_at_most_len_in(term, first, right))
+							joined_at_most_len.emplace_back(term, CanonicalAlias(first, left));
+					}
+				);
+				left.at_most_length.ForEach(
+					[&](TermId term, TermId first)
+					{
+						if (holds_at_most_len_in(term, first, right))
+							joined_at_most_len.emplace_back(term, CanonicalAlias(first, left));
+					}
+				);
+				right.less_than_length.ForEach(
+					[&](TermId term, TermId second)
+					{
+						if (holds_at_most_len_in(term, second, left))
+							joined_at_most_len.emplace_back(term, CanonicalAlias(second, right));
+					}
+				);
+				right.at_most_length.ForEach(
+					[&](TermId term, TermId second)
+					{
+						if (holds_at_most_len_in(term, second, left))
+							joined_at_most_len.emplace_back(term, CanonicalAlias(second, right));
+					}
+				);
+				if (!right.aliases.Empty())
 				{
-					const TermId* root = right.aliases.Get(alias);
-					if (!root)
-						continue;
-					if (const TermId* lt = right.less_than_length.Get(*root);
-					    lt && holds_at_most_len_in(alias, *lt, left))
-						joined_at_most_len.emplace_back(alias, CanonicalAlias(*lt, right));
-					else if (const TermId* le = right.at_most_length.Get(*root);
-					         le && holds_at_most_len_in(alias, *le, left))
-						joined_at_most_len.emplace_back(alias, CanonicalAlias(*le, right));
+					right.aliases.ForEach(
+						[&](TermId alias, TermId root)
+						{
+							if (const TermId* lt = right.less_than_length.Get(root);
+							    lt && holds_at_most_len_in(alias, *lt, left))
+								joined_at_most_len.emplace_back(alias, CanonicalAlias(*lt, right));
+							else if (const TermId* le = right.at_most_length.Get(root);
+							         le && holds_at_most_len_in(alias, *le, left))
+								joined_at_most_len.emplace_back(alias, CanonicalAlias(*le, right));
+						}
+					);
 				}
 			}
 			// Preserve `a <= b` across merges when one branch holds it relationally and the
 			// other branch proves it via a constant endpoint (e.g. `if (x >= pos) x = 0;` =>
 			// `x <= pos`), and joining intervals alone would lose the ordering.
 			std::vector<std::pair<TermId, TermId>> joined_less_equal;
+			if (!same_arena || left.less_equal.Version() != right.less_equal.Version())
 			{
 				auto is_atomic_term = [&](TermId tid) -> bool
 				{
@@ -8135,85 +9978,170 @@ namespace Rhenium
 					}
 				}
 			}
-			for (TermId place: right.live_places.Keys())
-				left.live_places.Set(place, 1);
+			const bool right_no_aliases = right.aliases.Empty();
+			{
+				const std::size_t rn = right.live_places.ChunkCount();
+				for (std::size_t c = 0; c < rn; ++c)
+				{
+					const auto ri = right.live_places.ChunkIndex(c);
+					if (ri == CowTable<std::uint8_t>::Arena::InvalidIndex)
+						continue;
+					if (same_arena && left.live_places.ChunkIndex(c) == ri)
+						continue;
+					std::uint64_t missing = right.live_places.ChunkMask(c) & ~left.live_places.ChunkMask(c);
+					const TermId  base    = static_cast<TermId>(c * 64u);
+					while (missing != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(missing));
+						left.live_places.Set(base + slot, 1);
+						missing &= (missing - 1);
+					}
+				}
+			}
 
-			for (TermId term: left.intervals.Keys())
+			auto join_cow_skip_same = [&](auto& ltab, const auto& rtab, auto&& on_term)
 			{
-				const Interval* first  = left.intervals.Get(term);
-				const TermId    r_term = CanonicalAlias(term, right);
-				const Interval* second = right.intervals.Get(r_term);
-				if (!first || !first->known || !second || !second->known)
-					left.intervals.Erase(term);
-				else
-					left.intervals.Set(term, JoinIntervals(*first, *second));
-			}
-			for (TermId term: left.float_ranges.Keys())
-			{
-				const FloatRange* first  = left.float_ranges.Get(term);
-				const TermId      r_term = CanonicalAlias(term, right);
-				const FloatRange* second = right.float_ranges.Get(r_term);
-				if (!first || !first->Known() || !second || !second->Known())
-					left.float_ranges.Erase(term);
-				else
+				const std::size_t ln = ltab.ChunkCount();
+				for (std::size_t c = 0; c < ln; ++c)
 				{
-					const FloatRange joined = JoinFloatRanges(*first, *second);
-					if (joined.Known())
-						left.float_ranges.Set(term, joined);
+					const auto li = ltab.ChunkIndex(c);
+					if (li == std::decay_t<decltype(ltab)>::Arena::InvalidIndex)
+						continue;
+					if (right_no_aliases && same_arena && li == rtab.ChunkIndex(c))
+						continue;
+					std::uint64_t mask = ltab.ChunkMask(c);
+					const TermId  base = static_cast<TermId>(c * 64u);
+					while (mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						on_term(base + slot);
+						mask &= (mask - 1);
+					}
+				}
+			};
+			join_cow_skip_same(
+				left.intervals,
+				right.intervals,
+				[&](TermId term)
+				{
+					const Interval* first  = left.intervals.Get(term);
+					const TermId    r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const Interval* second = right.intervals.Get(r_term);
+					if (!first || !first->known || !second || !second->known)
+						left.intervals.Erase(term);
 					else
-						left.float_ranges.Erase(term);
+						left.intervals.Set(term, JoinIntervals(*first, *second));
 				}
-			}
-			for (TermId term: left.congruences.Keys())
-			{
-				const Congruence* first  = left.congruences.Get(term);
-				const Congruence* second = right.congruences.Get(CanonicalAlias(term, right));
-				if (!first || !second)
+			);
+			join_cow_skip_same(
+				left.float_ranges,
+				right.float_ranges,
+				[&](TermId term)
 				{
-					left.congruences.Erase(term);
-					continue;
+					const FloatRange* first  = left.float_ranges.Get(term);
+					const TermId      r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const FloatRange* second = right.float_ranges.Get(r_term);
+					if (!first || !first->Known() || !second || !second->Known())
+						left.float_ranges.Erase(term);
+					else
+					{
+						const FloatRange joined = JoinFloatRanges(*first, *second);
+						if (joined.Known())
+							left.float_ranges.Set(term, joined);
+						else
+							left.float_ranges.Erase(term);
+					}
 				}
-				const Congruence joined = JoinCongruences(*first, *second);
-				if (joined.known)
-					left.congruences.Set(term, joined);
-				else
-					left.congruences.Erase(term);
-			}
-			for (TermId region: left.region_intervals.Keys())
+			);
+			join_cow_skip_same(
+				left.congruences,
+				right.congruences,
+				[&](TermId term)
+				{
+					const Congruence* first  = left.congruences.Get(term);
+					const TermId      r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const Congruence* second = right.congruences.Get(r_term);
+					if (!first || !second)
+					{
+						left.congruences.Erase(term);
+						return;
+					}
+					const Congruence joined = JoinCongruences(*first, *second);
+					if (joined.known)
+						left.congruences.Set(term, joined);
+					else
+						left.congruences.Erase(term);
+				}
+			);
 			{
-				const Interval* first  = left.region_intervals.Get(region);
-				const Interval* second = right.region_intervals.Get(region);
-				if (!first || !first->known || !second || !second->known)
-					left.region_intervals.Erase(region);
-				else
-					left.region_intervals.Set(region, JoinIntervals(*first, *second));
+				const std::size_t ln = left.region_intervals.ChunkCount();
+				for (std::size_t c = 0; c < ln; ++c)
+				{
+					const auto li = left.region_intervals.ChunkIndex(c);
+					if (li == CowTable<Interval>::Arena::InvalidIndex)
+						continue;
+					if (same_arena && li == right.region_intervals.ChunkIndex(c))
+						continue;
+					std::uint64_t mask = left.region_intervals.ChunkMask(c);
+					const TermId  base = static_cast<TermId>(c * 64u);
+					while (mask != 0)
+					{
+						const unsigned  slot   = static_cast<unsigned>(__builtin_ctzll(mask));
+						const TermId    region = base + slot;
+						const Interval* first  = left.region_intervals.Get(region);
+						const Interval* second = right.region_intervals.Get(region);
+						if (!first || !first->known || !second || !second->known)
+							left.region_intervals.Erase(region);
+						else
+							left.region_intervals.Set(region, JoinIntervals(*first, *second));
+						mask &= (mask - 1);
+					}
+				}
 			}
-			for (TermId term: left.value_sources.Keys())
-			{
-				const TermId* first  = left.value_sources.Get(term);
-				const TermId* second = right.value_sources.Get(CanonicalAlias(term, right));
-				if (!first || !second || *first != *second)
-					left.value_sources.Erase(term);
-			}
-			for (TermId term: left.less_than_length.Keys())
-			{
-				const TermId* first  = left.less_than_length.Get(term);
-				const TermId* second = right.less_than_length.Get(CanonicalAlias(term, right));
-				if (!first || !second
-				    || CanonicalAlias(*first, left) != CanonicalAlias(*second, right))
-					left.less_than_length.Erase(term);
-			}
-			for (TermId term: left.at_most_length.Keys())
-			{
-				const TermId* first  = left.at_most_length.Get(term);
-				const TermId* second = right.at_most_length.Get(CanonicalAlias(term, right));
-				if (!first || !second
-				    || CanonicalAlias(*first, left) != CanonicalAlias(*second, right))
-					left.at_most_length.Erase(term);
-			}
+			join_cow_skip_same(
+				left.value_sources,
+				right.value_sources,
+				[&](TermId term)
+				{
+					const TermId* first  = left.value_sources.Get(term);
+					const TermId  r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const TermId* second = right.value_sources.Get(r_term);
+					if (!first || !second || *first != *second)
+						left.value_sources.Erase(term);
+				}
+			);
+			const bool left_no_aliases = left.aliases.Empty();
+			join_cow_skip_same(
+				left.less_than_length,
+				right.less_than_length,
+				[&](TermId term)
+				{
+					const TermId* first  = left.less_than_length.Get(term);
+					const TermId  r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const TermId* second = right.less_than_length.Get(r_term);
+					if (!first || !second
+					    || (left_no_aliases ? *first : CanonicalAlias(*first, left))
+					           != (right_no_aliases ? *second : CanonicalAlias(*second, right)))
+						left.less_than_length.Erase(term);
+				}
+			);
+			join_cow_skip_same(
+				left.at_most_length,
+				right.at_most_length,
+				[&](TermId term)
+				{
+					const TermId* first  = left.at_most_length.Get(term);
+					const TermId  r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const TermId* second = right.at_most_length.Get(r_term);
+					if (!first || !second
+					    || (left_no_aliases ? *first : CanonicalAlias(*first, left))
+					           != (right_no_aliases ? *second : CanonicalAlias(*second, right)))
+						left.at_most_length.Erase(term);
+				}
+			);
 			for (const auto& [term, seq]: joined_at_most_len)
 				left.at_most_length.Set(term, seq);
-			if (right.aliases.Keys().empty())
+			if (right_no_aliases)
 			{
 				IntersectSorted(left.less_equal, right.less_equal);
 				IntersectSorted(left.less_than, right.less_than);
@@ -8223,138 +10151,167 @@ namespace Rhenium
 			}
 			else
 			{
-				for (auto it = left.less_equal.begin(); it != left.less_equal.end();)
-				{
-					const TermId r_first  = CanonicalAlias(it->first, right);
-					const TermId r_second = CanonicalAlias(it->second, right);
-					if (r_first == r_second
-					    || std::binary_search(
-							   right.less_equal.begin(),
-							   right.less_equal.end(),
-							   std::pair<TermId, TermId>{r_first, r_second}
-						   ))
-						++it;
-					else
-						it = left.less_equal.erase(it);
-				}
-				for (auto it = left.less_than.begin(); it != left.less_than.end();)
-				{
-					const TermId r_first  = CanonicalAlias(it->first, right);
-					const TermId r_second = CanonicalAlias(it->second, right);
-					if (std::binary_search(
+				left.less_equal.EraseIf(
+					[&](const auto& rel)
+					{
+						const TermId r_first  = CanonicalAlias(rel.first, right);
+						const TermId r_second = CanonicalAlias(rel.second, right);
+						return r_first != r_second
+						    && !std::binary_search(
+								   right.less_equal.begin(),
+								   right.less_equal.end(),
+								   std::pair<TermId, TermId>{r_first, r_second}
+							   );
+					}
+				);
+				left.less_than.EraseIf(
+					[&](const auto& rel)
+					{
+						const TermId r_first  = CanonicalAlias(rel.first, right);
+						const TermId r_second = CanonicalAlias(rel.second, right);
+						return !std::binary_search(
 							right.less_than.begin(),
 							right.less_than.end(),
 							std::pair<TermId, TermId>{r_first, r_second}
-						))
-						++it;
-					else
-						it = left.less_than.erase(it);
-				}
-				for (auto it = left.nonzero.begin(); it != left.nonzero.end();)
-				{
-					const TermId r_term = CanonicalAlias(*it, right);
-					if (std::binary_search(right.nonzero.begin(), right.nonzero.end(), r_term))
-						++it;
-					else
-						it = left.nonzero.erase(it);
-				}
-				for (auto it = left.not_equal_const.begin(); it != left.not_equal_const.end();)
-				{
-					const TermId r_term = CanonicalAlias(it->first, right);
-					if (std::binary_search(
+						);
+					}
+				);
+				left.nonzero.EraseIf(
+					[&](TermId term)
+					{
+						const TermId r_term = CanonicalAlias(term, right);
+						return !std::binary_search(
+							right.nonzero.begin(),
+							right.nonzero.end(),
+							r_term
+						);
+					}
+				);
+				left.not_equal_const.EraseIf(
+					[&](const auto& entry)
+					{
+						const TermId r_term = CanonicalAlias(entry.first, right);
+						return !std::binary_search(
 							right.not_equal_const.begin(),
 							right.not_equal_const.end(),
-							std::pair<TermId, Int128>{r_term, it->second}
-						))
-						++it;
-					else
-						it = left.not_equal_const.erase(it);
-				}
-				for (auto it = left.not_equal.begin(); it != left.not_equal.end();)
-				{
-					const TermId a = CanonicalAlias(it->first, right);
-					const TermId b = CanonicalAlias(it->second, right);
-					const auto   p = std::pair<TermId, TermId>{std::min(a, b), std::max(a, b)};
-					if (std::binary_search(right.not_equal.begin(), right.not_equal.end(), p))
-						++it;
-					else
-						it = left.not_equal.erase(it);
-				}
+							std::pair<TermId, Int128>{r_term, entry.second}
+						);
+					}
+				);
+				left.not_equal.EraseIf(
+					[&](const auto& entry)
+					{
+						const TermId a = CanonicalAlias(entry.first, right);
+						const TermId b = CanonicalAlias(entry.second, right);
+						const auto   p = std::pair<TermId, TermId>{std::min(a, b), std::max(a, b)};
+						return !std::binary_search(
+							right.not_equal.begin(),
+							right.not_equal.end(),
+							p
+						);
+					}
+				);
 			}
 			for (const auto& [a, b]: joined_less_equal)
 				InsertSortedUnique(left.less_equal, std::pair<TermId, TermId>{a, b});
-			for (TermId term: left.minimum_lengths.Keys())
-			{
-				const std::uint64_t* first  = left.minimum_lengths.Get(term);
-				const std::uint64_t* second = right.minimum_lengths.Get(CanonicalAlias(term, right));
-				if (!first || !second)
-					left.minimum_lengths.Erase(term);
-				else
-					left.minimum_lengths.Set(term, std::min(*first, *second));
-			}
-			for (TermId term: left.length_intervals.Keys())
-			{
-				const Interval* first  = left.length_intervals.Get(term);
-				const Interval* second = right.length_intervals.Get(CanonicalAlias(term, right));
-				if (!first || !first->known || !second || !second->known)
-					left.length_intervals.Erase(term);
-				else
-					left.length_intervals.Set(term, JoinIntervals(*first, *second));
-			}
-			for (TermId term: left.length_sources.Keys())
-			{
-				const TermId* first  = left.length_sources.Get(term);
-				const TermId* second = right.length_sources.Get(CanonicalAlias(term, right));
-				if (!first || !second || *first != *second)
-					left.length_sources.Erase(term);
-			}
+			join_cow_skip_same(
+				left.minimum_lengths,
+				right.minimum_lengths,
+				[&](TermId term)
+				{
+					const std::uint64_t* first  = left.minimum_lengths.Get(term);
+					const TermId         r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const std::uint64_t* second = right.minimum_lengths.Get(r_term);
+					if (!first || !second)
+						left.minimum_lengths.Erase(term);
+					else
+						left.minimum_lengths.Set(term, std::min(*first, *second));
+				}
+			);
+			join_cow_skip_same(
+				left.length_intervals,
+				right.length_intervals,
+				[&](TermId term)
+				{
+					const Interval* first  = left.length_intervals.Get(term);
+					const TermId    r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const Interval* second = right.length_intervals.Get(r_term);
+					if (!first || !first->known || !second || !second->known)
+						left.length_intervals.Erase(term);
+					else
+						left.length_intervals.Set(term, JoinIntervals(*first, *second));
+				}
+			);
+			join_cow_skip_same(
+				left.length_sources,
+				right.length_sources,
+				[&](TermId term)
+				{
+					const TermId* first  = left.length_sources.Get(term);
+					const TermId  r_term = right_no_aliases ? term : CanonicalAlias(term, right);
+					const TermId* second = right.length_sources.Get(r_term);
+					if (!first || !second || *first != *second)
+						left.length_sources.Erase(term);
+				}
+			);
 			for (const auto& relation: common_length_bounds)
 				left.less_than_length.Set(relation.first, relation.second);
-			for (auto it = left.element_facts.begin(); it != left.element_facts.end();)
-			{
-				const TermId r_seq = CanonicalAlias(it->sequence, right);
-				const TermId r_idx = CanonicalAlias(it->index, right);
-				const TermId r_val = CanonicalAlias(it->value, right);
-				const bool   found = std::any_of(
-                    right.element_facts.begin(),
-                    right.element_facts.end(),
-                    [&](const Facts::ElementFact& other)
-                    {
-                        return CanonicalAlias(other.sequence, right) == r_seq
-                            && CanonicalAlias(other.index, right) == r_idx
-                            && CanonicalAlias(other.value, right) == r_val
-                            && other.region == it->region;
-                    }
-                );
-				if (found)
-					++it;
-				else
-					it = left.element_facts.erase(it);
-			}
-			for (auto it = left.forall_facts.begin(); it != left.forall_facts.end();)
-			{
-				const bool found = std::any_of(
-					right.forall_facts.begin(),
-					right.forall_facts.end(),
-					[&](const Facts::ForallFact& other)
-					{
-						return CanonicalAlias(other.lo, right) == CanonicalAlias(it->lo, right)
-						    && CanonicalAlias(other.hi, right) == CanonicalAlias(it->hi, right)
-						    && other.body == it->body && other.owner == it->owner
-						    && other.var_place == it->var_place
-						    && other.inclusive == it->inclusive;
-					}
-				);
-				if (found)
-					++it;
-				else
-					it = left.forall_facts.erase(it);
-			}
-			for (auto it = left.disjunctions.begin(); it != left.disjunctions.end();)
-				if (std::binary_search(right.disjunctions.begin(), right.disjunctions.end(), *it))
-					++it;
-				else
-					it = left.disjunctions.erase(it);
+			left.element_facts.EraseIf(
+				[&](const Facts::ElementFact& ef)
+				{
+					const TermId r_seq = right_no_aliases ? ef.sequence : CanonicalAlias(ef.sequence, right);
+					const TermId r_idx = right_no_aliases ? ef.index : CanonicalAlias(ef.index, right);
+					const TermId r_val = right_no_aliases ? ef.value : CanonicalAlias(ef.value, right);
+					return !std::any_of(
+						right.element_facts.begin(),
+						right.element_facts.end(),
+						[&](const Facts::ElementFact& other)
+						{
+							return (right_no_aliases ? other.sequence
+							                         : CanonicalAlias(other.sequence, right))
+							           == r_seq
+							    && (right_no_aliases ? other.index
+							                         : CanonicalAlias(other.index, right))
+							           == r_idx
+							    && (right_no_aliases ? other.value
+							                         : CanonicalAlias(other.value, right))
+							           == r_val
+							    && other.region == ef.region;
+						}
+					);
+				}
+			);
+			left.forall_facts.EraseIf(
+				[&](const Facts::ForallFact& ff)
+				{
+					const TermId r_lo = right_no_aliases ? ff.lo : CanonicalAlias(ff.lo, right);
+					const TermId r_hi = right_no_aliases ? ff.hi : CanonicalAlias(ff.hi, right);
+					return !std::any_of(
+						right.forall_facts.begin(),
+						right.forall_facts.end(),
+						[&](const Facts::ForallFact& other)
+						{
+							return (right_no_aliases ? other.lo : CanonicalAlias(other.lo, right))
+							           == r_lo
+							    && (right_no_aliases ? other.hi : CanonicalAlias(other.hi, right))
+							           == r_hi
+							    && other.body == ff.body && other.owner == ff.owner
+							    && other.var_place == ff.var_place
+							    && other.inclusive == ff.inclusive;
+						}
+					);
+				}
+			);
+			left.disjunctions.EraseIf(
+				[&](const auto& dj)
+				{
+					return !std::binary_search(
+						right.disjunctions.begin(),
+						right.disjunctions.end(),
+						dj
+					);
+				}
+			);
 			ReduceFacts(left);
 			return left;
 		}
@@ -8362,14 +10319,31 @@ namespace Rhenium
 		template<typename T, typename Equal>
 		bool TablesEqual(const CowTable<T>& left, const CowTable<T>& right, Equal equal)
 		{
-			const auto left_keys  = left.Keys();
-			const auto right_keys = right.Keys();
-			if (left_keys.size() != right_keys.size()
-			    || !std::equal(left_keys.begin(), left_keys.end(), right_keys.begin()))
-				return false;
-			for (TermId key: left_keys)
-				if (!equal(*left.Get(key), *right.Get(key)))
+			const bool same_arena = (left.ArenaPtr() == right.ArenaPtr());
+			if (same_arena && left.Version() == right.Version())
+				return true;
+			const std::size_t n = std::max(left.ChunkCount(), right.ChunkCount());
+			for (std::size_t c = 0; c < n; ++c)
+			{
+				const auto li = left.ChunkIndex(c);
+				const auto ri = right.ChunkIndex(c);
+				if (same_arena && li == ri)
+					continue;
+				const std::uint64_t lm = left.ChunkMask(c);
+				const std::uint64_t rm = right.ChunkMask(c);
+				if (lm != rm)
 					return false;
+				if (lm == 0)
+					continue;
+				const auto& lv = left.ChunkValues(li);
+				const auto& rv = right.ChunkValues(ri);
+				for (std::uint64_t m = lm; m != 0; m &= (m - 1))
+				{
+					const unsigned slot = static_cast<unsigned>(__builtin_ctzll(m));
+					if (!equal(lv[slot], rv[slot]))
+						return false;
+				}
+			}
 			return true;
 		}
 
@@ -8442,66 +10416,110 @@ namespace Rhenium
 		Facts IRProver::WidenFacts(const Facts& previous, Facts next) const
 		{
 			next = JoinFacts(previous, std::move(next));
-			for (TermId term: previous.intervals.Keys())
+			auto widen_interval_table = [](const auto& prev_table, auto& next_table)
 			{
-				const Interval* old_interval = previous.intervals.Get(term);
-				const Interval* current      = next.intervals.Get(term);
-				if (old_interval && current
-				    && (current->lower < old_interval->lower || current->upper > old_interval->upper))
-					next.intervals.Erase(term);
-			}
-			for (TermId term: previous.float_ranges.Keys())
-			{
-				const FloatRange* old_fr  = previous.float_ranges.Get(term);
-				const FloatRange* current = next.float_ranges.Get(term);
-				if (!old_fr || !current)
-					continue;
-				FloatRange widened = *current;
-				bool       changed = false;
-				if (old_fr->has_lower && widened.has_lower && widened.lower < old_fr->lower)
+				const std::size_t shared_chunks =
+					std::min(prev_table.ChunkCount(), next_table.ChunkCount());
+				for (std::size_t chunk = 0; chunk < shared_chunks; ++chunk)
 				{
-					widened.has_lower = false;
-					widened.lower     = 0.0;
-					widened.finite    = false;
-					changed           = true;
+					const auto prev_idx = prev_table.ChunkIndex(chunk);
+					const auto next_idx = next_table.ChunkIndex(chunk);
+					if (prev_idx == next_idx || prev_idx == ChunkArena<Interval>::InvalidIndex
+					    || next_idx == ChunkArena<Interval>::InvalidIndex)
+						continue;
+					std::uint64_t mask = prev_table.ChunkMask(chunk) & next_table.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&  prev_vals = prev_table.ChunkValues(prev_idx);
+					const auto&  next_vals = next_table.ChunkValues(next_idx);
+					const TermId base      = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned  slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						const Interval& old_iv = prev_vals[slot];
+						const Interval& cur_iv = next_vals[slot];
+						if (cur_iv.lower < old_iv.lower || cur_iv.upper > old_iv.upper)
+							next_table.Erase(base + slot);
+						mask &= (mask - 1);
+					}
 				}
-				if (old_fr->has_upper && widened.has_upper && widened.upper > old_fr->upper)
+			};
+			widen_interval_table(previous.intervals, next.intervals);
+			{
+				const std::size_t shared_chunks =
+					std::min(previous.float_ranges.ChunkCount(), next.float_ranges.ChunkCount());
+				for (std::size_t chunk = 0; chunk < shared_chunks; ++chunk)
 				{
-					widened.has_upper = false;
-					widened.upper     = 0.0;
-					widened.finite    = false;
-					changed           = true;
+					const auto prev_idx = previous.float_ranges.ChunkIndex(chunk);
+					const auto next_idx = next.float_ranges.ChunkIndex(chunk);
+					if (prev_idx == next_idx || prev_idx == ChunkArena<FloatRange>::InvalidIndex
+					    || next_idx == ChunkArena<FloatRange>::InvalidIndex)
+						continue;
+					std::uint64_t mask =
+						previous.float_ranges.ChunkMask(chunk) & next.float_ranges.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&  prev_vals = previous.float_ranges.ChunkValues(prev_idx);
+					const auto&  next_vals = next.float_ranges.ChunkValues(next_idx);
+					const TermId base      = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned    slot    = static_cast<unsigned>(__builtin_ctzll(mask));
+						const FloatRange& old_fr  = prev_vals[slot];
+						FloatRange        widened = next_vals[slot];
+						bool              changed = false;
+						if (old_fr.has_lower && widened.has_lower && widened.lower < old_fr.lower)
+						{
+							widened.has_lower = false;
+							widened.lower     = 0.0;
+							widened.finite    = false;
+							changed           = true;
+						}
+						if (old_fr.has_upper && widened.has_upper && widened.upper > old_fr.upper)
+						{
+							widened.has_upper = false;
+							widened.upper     = 0.0;
+							widened.finite    = false;
+							changed           = true;
+						}
+						if (changed)
+						{
+							if (widened.Known())
+								next.float_ranges.Set(base + slot, widened);
+							else
+								next.float_ranges.Erase(base + slot);
+						}
+						mask &= (mask - 1);
+					}
 				}
-				if (changed)
+			}
+			widen_interval_table(previous.region_intervals, next.region_intervals);
+			widen_interval_table(previous.length_intervals, next.length_intervals);
+			{
+				const std::size_t shared_chunks =
+					std::min(previous.minimum_lengths.ChunkCount(), next.minimum_lengths.ChunkCount());
+				for (std::size_t chunk = 0; chunk < shared_chunks; ++chunk)
 				{
-					if (widened.Known())
-						next.float_ranges.Set(term, widened);
-					else
-						next.float_ranges.Erase(term);
+					const auto prev_idx = previous.minimum_lengths.ChunkIndex(chunk);
+					const auto next_idx = next.minimum_lengths.ChunkIndex(chunk);
+					if (prev_idx == next_idx || prev_idx == ChunkArena<std::uint64_t>::InvalidIndex
+					    || next_idx == ChunkArena<std::uint64_t>::InvalidIndex)
+						continue;
+					std::uint64_t mask = previous.minimum_lengths.ChunkMask(chunk)
+					                   & next.minimum_lengths.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&  prev_vals = previous.minimum_lengths.ChunkValues(prev_idx);
+					const auto&  next_vals = next.minimum_lengths.ChunkValues(next_idx);
+					const TermId base      = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(mask));
+						if (next_vals[slot] < prev_vals[slot])
+							next.minimum_lengths.Erase(base + slot);
+						mask &= (mask - 1);
+					}
 				}
-			}
-			for (TermId region: previous.region_intervals.Keys())
-			{
-				const Interval* old_interval = previous.region_intervals.Get(region);
-				const Interval* current      = next.region_intervals.Get(region);
-				if (old_interval && current
-				    && (current->lower < old_interval->lower || current->upper > old_interval->upper))
-					next.region_intervals.Erase(region);
-			}
-			for (TermId term: previous.length_intervals.Keys())
-			{
-				const Interval* old_interval = previous.length_intervals.Get(term);
-				const Interval* current      = next.length_intervals.Get(term);
-				if (old_interval && current
-				    && (current->lower < old_interval->lower || current->upper > old_interval->upper))
-					next.length_intervals.Erase(term);
-			}
-			for (TermId term: previous.minimum_lengths.Keys())
-			{
-				const std::uint64_t* old_minimum = previous.minimum_lengths.Get(term);
-				const std::uint64_t* current     = next.minimum_lengths.Get(term);
-				if (old_minimum && current && *current < *old_minimum)
-					next.minimum_lengths.Erase(term);
 			}
 			ReduceFacts(next);
 			return next;
@@ -8510,103 +10528,246 @@ namespace Rhenium
 		Facts IRProver::NarrowFacts(const Facts& previous, Facts next) const
 		{
 			Facts result = previous;
-			for (TermId term: next.intervals.Keys())
+			auto narrow_interval_table =
+				[](const auto& prev_table, const auto& next_table, auto& dst_table)
 			{
-				const Interval* candidate = next.intervals.Get(term);
-				const Interval* old       = previous.intervals.Get(term);
-				if (candidate && candidate->known)
-					result.intervals.Set(
-						term,
-						old && old->known ? IntersectIntervals(*old, *candidate) : *candidate
-					);
-			}
-			for (TermId term: next.float_ranges.Keys())
-			{
-				const FloatRange* candidate = next.float_ranges.Get(term);
-				const FloatRange* old       = previous.float_ranges.Get(term);
-				if (candidate && candidate->Known())
-					result.float_ranges.Set(
-						term,
-						old && old->Known() ? IntersectFloatRanges(*old, *candidate) : *candidate
-					);
-			}
-			for (TermId term: next.congruences.Keys())
-			{
-				const Congruence* candidate = next.congruences.Get(term);
-				const Congruence* old       = previous.congruences.Get(term);
-				if (!candidate || !candidate->known || (old && old->known && old->modulus == 0))
-					continue;
-				if (!old || !old->known || candidate->modulus == 0)
-					result.congruences.Set(term, *candidate);
-				else if (candidate->modulus > 1 && old->modulus > 1
-				         && candidate->modulus % old->modulus == 0
-				         && candidate->residue % old->modulus == old->residue % old->modulus)
-					result.congruences.Set(term, *candidate);
-			}
-			for (TermId region: next.region_intervals.Keys())
-			{
-				const Interval* candidate = next.region_intervals.Get(region);
-				const Interval* old       = previous.region_intervals.Get(region);
-				if (candidate && candidate->known)
-					result.region_intervals.Set(
-						region,
-						old && old->known ? IntersectIntervals(*old, *candidate) : *candidate
-					);
-			}
-			for (TermId place: next.live_places.Keys())
-				result.live_places.Set(place, 1);
-			for (TermId term: next.value_sources.Keys())
-				if (!result.value_sources.Get(term))
-					if (const TermId* source = next.value_sources.Get(term))
-						result.value_sources.Set(term, *source);
-			for (TermId term: next.aliases.Keys())
-				if (!result.aliases.Get(term))
-					if (const TermId* root = next.aliases.Get(term))
-						if (*root != term && !result.aliases.Get(*root))
+				const std::size_t chunks = next_table.ChunkCount();
+				for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+				{
+					const auto next_idx = next_table.ChunkIndex(chunk);
+					if (next_idx == ChunkArena<Interval>::InvalidIndex)
+						continue;
+					const auto prev_idx = prev_table.ChunkIndex(chunk);
+					if (prev_idx == next_idx)
+						continue;
+					std::uint64_t mask = next_table.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&         next_vals = next_table.ChunkValues(next_idx);
+					const std::uint64_t prev_mask =
+						prev_idx != ChunkArena<Interval>::InvalidIndex
+							? prev_table.ChunkMask(chunk)
+							: 0;
+					const auto* prev_vals = prev_idx != ChunkArena<Interval>::InvalidIndex
+					                          ? &prev_table.ChunkValues(prev_idx)
+					                          : nullptr;
+					const TermId base = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned  slot      = static_cast<unsigned>(__builtin_ctzll(mask));
+						const Interval& candidate = next_vals[slot];
+						if (candidate.known)
 						{
-							bool has_children = false;
-							for (TermId other: result.aliases.Keys())
-								if (const TermId* other_root = result.aliases.Get(other);
-								    other_root && *other_root == term)
-								{
-									has_children = true;
-									break;
-								}
-							if (!has_children)
-								result.aliases.Set(term, *root);
+							const bool has_old =
+								prev_vals != nullptr && (prev_mask & (std::uint64_t{1} << slot)) != 0
+								&& (*prev_vals)[slot].known;
+							dst_table.Set(
+								base + slot,
+								has_old ? IntersectIntervals((*prev_vals)[slot], candidate)
+								        : candidate
+							);
 						}
+						mask &= (mask - 1);
+					}
+				}
+			};
+			narrow_interval_table(previous.intervals, next.intervals, result.intervals);
+			{
+				const std::size_t chunks = next.float_ranges.ChunkCount();
+				for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+				{
+					const auto next_idx = next.float_ranges.ChunkIndex(chunk);
+					if (next_idx == ChunkArena<FloatRange>::InvalidIndex)
+						continue;
+					const auto prev_idx = previous.float_ranges.ChunkIndex(chunk);
+					if (prev_idx == next_idx)
+						continue;
+					std::uint64_t mask = next.float_ranges.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&         next_vals = next.float_ranges.ChunkValues(next_idx);
+					const std::uint64_t prev_mask =
+						prev_idx != ChunkArena<FloatRange>::InvalidIndex
+							? previous.float_ranges.ChunkMask(chunk)
+							: 0;
+					const auto* prev_vals = prev_idx != ChunkArena<FloatRange>::InvalidIndex
+					                          ? &previous.float_ranges.ChunkValues(prev_idx)
+					                          : nullptr;
+					const TermId base = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned    slot      = static_cast<unsigned>(__builtin_ctzll(mask));
+						const FloatRange& candidate = next_vals[slot];
+						if (candidate.Known())
+						{
+							const bool has_old =
+								prev_vals != nullptr && (prev_mask & (std::uint64_t{1} << slot)) != 0
+								&& (*prev_vals)[slot].Known();
+							result.float_ranges.Set(
+								base + slot,
+								has_old ? IntersectFloatRanges((*prev_vals)[slot], candidate)
+								        : candidate
+							);
+						}
+						mask &= (mask - 1);
+					}
+				}
+			}
+			{
+				const std::size_t chunks = next.congruences.ChunkCount();
+				for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+				{
+					const auto next_idx = next.congruences.ChunkIndex(chunk);
+					if (next_idx == ChunkArena<Congruence>::InvalidIndex)
+						continue;
+					const auto prev_idx = previous.congruences.ChunkIndex(chunk);
+					if (prev_idx == next_idx)
+						continue;
+					std::uint64_t mask = next.congruences.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&         next_vals = next.congruences.ChunkValues(next_idx);
+					const std::uint64_t prev_mask =
+						prev_idx != ChunkArena<Congruence>::InvalidIndex
+							? previous.congruences.ChunkMask(chunk)
+							: 0;
+					const auto* prev_vals = prev_idx != ChunkArena<Congruence>::InvalidIndex
+					                          ? &previous.congruences.ChunkValues(prev_idx)
+					                          : nullptr;
+					const TermId base = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned    slot      = static_cast<unsigned>(__builtin_ctzll(mask));
+						const Congruence& candidate = next_vals[slot];
+						const Congruence* old =
+							(prev_vals != nullptr && (prev_mask & (std::uint64_t{1} << slot)) != 0)
+								? &(*prev_vals)[slot]
+								: nullptr;
+						if (candidate.known && !(old && old->known && old->modulus == 0))
+						{
+							if (!old || !old->known || candidate.modulus == 0)
+								result.congruences.Set(base + slot, candidate);
+							else if (candidate.modulus > 1 && old->modulus > 1
+							         && candidate.modulus % old->modulus == 0
+							         && candidate.residue % old->modulus
+							                == old->residue % old->modulus)
+								result.congruences.Set(base + slot, candidate);
+						}
+						mask &= (mask - 1);
+					}
+				}
+			}
+			narrow_interval_table(
+				previous.region_intervals,
+				next.region_intervals,
+				result.region_intervals
+			);
+			{
+				const std::size_t chunks = next.live_places.ChunkCount();
+				for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+				{
+					const auto next_idx = next.live_places.ChunkIndex(chunk);
+					if (next_idx == ChunkArena<std::uint8_t>::InvalidIndex
+					    || next_idx == result.live_places.ChunkIndex(chunk))
+						continue;
+					std::uint64_t add_mask =
+						next.live_places.ChunkMask(chunk) & ~result.live_places.ChunkMask(chunk);
+					const TermId base = static_cast<TermId>(chunk * 64);
+					while (add_mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(add_mask));
+						result.live_places.Set(base + slot, 1);
+						add_mask &= (add_mask - 1);
+					}
+				}
+			}
+			auto fill_missing_term_table = [](const auto& src_table, auto& dst_table)
+			{
+				const std::size_t chunks = src_table.ChunkCount();
+				for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+				{
+					const auto src_idx = src_table.ChunkIndex(chunk);
+					if (src_idx == ChunkArena<TermId>::InvalidIndex
+					    || src_idx == dst_table.ChunkIndex(chunk))
+						continue;
+					std::uint64_t add_mask =
+						src_table.ChunkMask(chunk) & ~dst_table.ChunkMask(chunk);
+					if (add_mask == 0)
+						continue;
+					const auto&  src_vals = src_table.ChunkValues(src_idx);
+					const TermId base     = static_cast<TermId>(chunk * 64);
+					while (add_mask != 0)
+					{
+						const unsigned slot = static_cast<unsigned>(__builtin_ctzll(add_mask));
+						dst_table.Set(base + slot, src_vals[slot]);
+						add_mask &= (add_mask - 1);
+					}
+				}
+			};
+			fill_missing_term_table(next.value_sources, result.value_sources);
+			if (!next.aliases.Empty())
+			{
+				next.aliases.ForEach(
+					[&](TermId term, TermId root)
+					{
+						if (!result.aliases.Get(term) && root != term && !result.aliases.Get(root))
+						{
+							const bool has_children = result.aliases.ForEachUntil(
+								[&](TermId, TermId other_root) { return other_root == term; }
+							);
+							if (!has_children)
+								result.aliases.Set(term, root);
+						}
+					}
+				);
+			}
 			for (const auto& relation: next.less_equal)
 				InsertSortedUnique(result.less_equal, relation);
 			for (const auto& relation: next.less_than)
 				InsertSortedUnique(result.less_than, relation);
-			for (TermId term: next.less_than_length.Keys())
-				if (!result.less_than_length.Get(term))
-					if (const TermId* sequence = next.less_than_length.Get(term))
-						result.less_than_length.Set(term, *sequence);
-			for (TermId term: next.at_most_length.Keys())
-				if (!result.at_most_length.Get(term))
-					if (const TermId* sequence = next.at_most_length.Get(term))
-						result.at_most_length.Set(term, *sequence);
-			for (TermId term: next.minimum_lengths.Keys())
-				if (const std::uint64_t* candidate = next.minimum_lengths.Get(term))
-				{
-					const std::uint64_t* old = previous.minimum_lengths.Get(term);
-					result.minimum_lengths.Set(term, old ? std::max(*old, *candidate) : *candidate);
-				}
-			for (TermId term: next.length_intervals.Keys())
+			fill_missing_term_table(next.less_than_length, result.less_than_length);
+			fill_missing_term_table(next.at_most_length, result.at_most_length);
 			{
-				const Interval* candidate = next.length_intervals.Get(term);
-				const Interval* old       = previous.length_intervals.Get(term);
-				if (candidate && candidate->known)
-					result.length_intervals.Set(
-						term,
-						old && old->known ? IntersectIntervals(*old, *candidate) : *candidate
-					);
+				const std::size_t chunks = next.minimum_lengths.ChunkCount();
+				for (std::size_t chunk = 0; chunk < chunks; ++chunk)
+				{
+					const auto next_idx = next.minimum_lengths.ChunkIndex(chunk);
+					if (next_idx == ChunkArena<std::uint64_t>::InvalidIndex
+					    || next_idx == previous.minimum_lengths.ChunkIndex(chunk))
+						continue;
+					std::uint64_t mask = next.minimum_lengths.ChunkMask(chunk);
+					if (mask == 0)
+						continue;
+					const auto&         next_vals = next.minimum_lengths.ChunkValues(next_idx);
+					const auto          prev_idx  = previous.minimum_lengths.ChunkIndex(chunk);
+					const std::uint64_t prev_mask =
+						prev_idx != ChunkArena<std::uint64_t>::InvalidIndex
+							? previous.minimum_lengths.ChunkMask(chunk)
+							: 0;
+					const auto* prev_vals = prev_idx != ChunkArena<std::uint64_t>::InvalidIndex
+					                          ? &previous.minimum_lengths.ChunkValues(prev_idx)
+					                          : nullptr;
+					const TermId base = static_cast<TermId>(chunk * 64);
+					while (mask != 0)
+					{
+						const unsigned      slot      = static_cast<unsigned>(__builtin_ctzll(mask));
+						const std::uint64_t candidate = next_vals[slot];
+						const bool          has_old =
+							prev_vals != nullptr && (prev_mask & (std::uint64_t{1} << slot)) != 0;
+						result.minimum_lengths.Set(
+							base + slot,
+							has_old ? std::max((*prev_vals)[slot], candidate) : candidate
+						);
+						mask &= (mask - 1);
+					}
+				}
 			}
-			for (TermId term: next.length_sources.Keys())
-				if (!result.length_sources.Get(term))
-					if (const TermId* source = next.length_sources.Get(term))
-						result.length_sources.Set(term, *source);
+			narrow_interval_table(
+				previous.length_intervals,
+				next.length_intervals,
+				result.length_intervals
+			);
+			fill_missing_term_table(next.length_sources, result.length_sources);
 			for (TermId term: next.nonzero)
 				InsertSortedUnique(result.nonzero, term);
 			for (const auto& entry: next.not_equal_const)
@@ -8621,95 +10782,61 @@ namespace Rhenium
 		) const
 		{
 			auto depends = [&](TermId term) { return m_terms.DependsOn(term, dependency); };
-			for (TermId term: facts.intervals.Keys())
-				if (depends(term))
-					facts.intervals.Erase(term);
-			for (TermId term: facts.float_ranges.Keys())
-				if (depends(term))
-					facts.float_ranges.Erase(term);
-			for (TermId term: facts.congruences.Keys())
-				if (depends(term))
-					facts.congruences.Erase(term);
-			for (TermId term: facts.value_sources.Keys())
-			{
-				const TermId* source = facts.value_sources.Get(term);
-				if (depends(term) || (source && depends(*source)))
-					facts.value_sources.Erase(term);
-			}
-			for (TermId term: facts.aliases.Keys())
-			{
-				const TermId* root = facts.aliases.Get(term);
-				if (depends(term) || (root && depends(*root)))
-					facts.aliases.Erase(term);
-			}
-			for (TermId term: facts.less_than_length.Keys())
-			{
-				const TermId* sequence = facts.less_than_length.Get(term);
-				if (depends(term) || (sequence && depends(*sequence)))
-					facts.less_than_length.Erase(term);
-			}
-			for (TermId term: facts.at_most_length.Keys())
-			{
-				const TermId* sequence = facts.at_most_length.Get(term);
-				if (depends(term) || (sequence && depends(*sequence)))
-					facts.at_most_length.Erase(term);
-			}
-			for (auto relation = facts.less_equal.begin(); relation != facts.less_equal.end();)
-				if (depends(relation->first) || depends(relation->second))
-					relation = facts.less_equal.erase(relation);
-				else
-					++relation;
-			for (auto relation = facts.less_than.begin(); relation != facts.less_than.end();)
-				if (depends(relation->first) || depends(relation->second))
-					relation = facts.less_than.erase(relation);
-				else
-					++relation;
-			for (TermId term: facts.minimum_lengths.Keys())
-				if (depends(term))
-					facts.minimum_lengths.Erase(term);
-			for (TermId term: facts.length_intervals.Keys())
-				if (depends(term))
-					facts.length_intervals.Erase(term);
-			for (TermId term: facts.length_sources.Keys())
-			{
-				const TermId* source = facts.length_sources.Get(term);
-				if (depends(term) || (source && depends(*source)))
-					facts.length_sources.Erase(term);
-			}
-			for (auto nonzero = facts.nonzero.begin(); nonzero != facts.nonzero.end();)
-				if (depends(*nonzero))
-					nonzero = facts.nonzero.erase(nonzero);
-				else
-					++nonzero;
-			for (auto entry = facts.not_equal_const.begin(); entry != facts.not_equal_const.end();)
-				if (depends(entry->first))
-					entry = facts.not_equal_const.erase(entry);
-				else
-					++entry;
-			for (auto entry = facts.not_equal.begin(); entry != facts.not_equal.end();)
-				if (depends(entry->first) || depends(entry->second))
-					entry = facts.not_equal.erase(entry);
-				else
-					++entry;
-			for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
-				if (depends(ef->sequence) || depends(ef->index) || depends(ef->value))
-					ef = facts.element_facts.erase(ef);
-				else
-					++ef;
-			for (auto ff = facts.forall_facts.begin(); ff != facts.forall_facts.end();)
-			{
-				const bool bound_shadowed =
-					ff->owner == dependency.function && ff->var_place == dependency.place;
-				if (depends(ff->lo) || depends(ff->hi) || (!bound_shadowed && depends(ff->body)))
-					ff = facts.forall_facts.erase(ff);
-				else
-					++ff;
-			}
-			for (auto dj = facts.disjunctions.begin(); dj != facts.disjunctions.end();)
-				if (depends(dj->first) || depends(dj->second))
-					dj = facts.disjunctions.erase(dj);
-				else
-					++dj;
+			facts.intervals.EraseIf([&](TermId term, const Interval&) { return depends(term); });
+			facts.float_ranges.EraseIf(
+				[&](TermId term, const FloatRange&) { return depends(term); }
+			);
+			facts.congruences.EraseIf(
+				[&](TermId term, const Congruence&) { return depends(term); }
+			);
+			facts.value_sources.EraseIf(
+				[&](TermId term, TermId source) { return depends(term) || depends(source); }
+			);
+			facts.aliases.EraseIf(
+				[&](TermId term, TermId root) { return depends(term) || depends(root); }
+			);
+			facts.less_than_length.EraseIf(
+				[&](TermId term, TermId sequence) { return depends(term) || depends(sequence); }
+			);
+			facts.at_most_length.EraseIf(
+				[&](TermId term, TermId sequence) { return depends(term) || depends(sequence); }
+			);
+			facts.less_equal.EraseIf(
+				[&](const auto& rel) { return depends(rel.first) || depends(rel.second); }
+			);
+			facts.less_than.EraseIf(
+				[&](const auto& rel) { return depends(rel.first) || depends(rel.second); }
+			);
+			facts.minimum_lengths.EraseIf(
+				[&](TermId term, std::uint64_t) { return depends(term); }
+			);
+			facts.length_intervals.EraseIf(
+				[&](TermId term, const Interval&) { return depends(term); }
+			);
+			facts.length_sources.EraseIf(
+				[&](TermId term, TermId source) { return depends(term) || depends(source); }
+			);
+			facts.nonzero.EraseIf(depends);
+			facts.not_equal_const.EraseIf([&](const auto& entry) { return depends(entry.first); });
+			facts.not_equal.EraseIf(
+				[&](const auto& entry) { return depends(entry.first) || depends(entry.second); }
+			);
+			facts.element_facts.EraseIf(
+				[&](const Facts::ElementFact& ef)
+				{ return depends(ef.sequence) || depends(ef.index) || depends(ef.value); }
+			);
+			facts.forall_facts.EraseIf(
+				[&](const Facts::ForallFact& ff)
+				{
+					const bool bound_shadowed =
+						ff.owner == dependency.function && ff.var_place == dependency.place;
+					return depends(ff.lo) || depends(ff.hi)
+					    || (!bound_shadowed && depends(ff.body));
+				}
+			);
+			facts.disjunctions.EraseIf(
+				[&](const auto& dj) { return depends(dj.first) || depends(dj.second); }
+			);
 		}
 
 		Interval ConstElementRangeInterval(const VerificationRegion& region)
@@ -14369,7 +16496,7 @@ namespace Rhenium
 
 		bool IRProver::TermsCongruent(TermId left, TermId right, const Facts& facts) const
 		{
-			ProofQueryCache cache = BeginProofQuery();
+			ProofQueryCache cache = BeginProofQuery(facts);
 			return TermsCongruent(left, right, facts, cache, 0);
 		}
 
@@ -14387,7 +16514,7 @@ namespace Rhenium
 			right = UnwrapValuePreservingConvert(CanonicalAlias(right, facts), facts, cache);
 			if (left == right)
 				return true;
-			const AffineExpression fast_diff = NormalizeAffine(left, right, &facts);
+			const AffineExpression fast_diff = NormalizeAffineCached(left, right, facts, cache);
 			if (fast_diff.valid && fast_diff.coefficients.empty()
 			    && fast_diff.constant.magnitude.IsZero())
 				return true;
@@ -14409,7 +16536,7 @@ namespace Rhenium
 						if (TermsCongruent(la[i], ra[i], facts, cache, depth + 1))
 							continue;
 						const AffineExpression arg_diff =
-							NormalizeAffineWithEqualities(la[i], ra[i], facts);
+							NormalizeAffineWithEqualitiesCached(la[i], ra[i], facts, cache);
 						if (arg_diff.valid && arg_diff.coefficients.empty()
 						    && arg_diff.constant.magnitude.IsZero())
 							continue;
@@ -14428,7 +16555,8 @@ namespace Rhenium
 				    && TermsCongruent(ln->right, rn->right, facts, cache, depth + 1);
 			if (depth == 0)
 			{
-				const AffineExpression eq_diff = NormalizeAffineWithEqualities(left, right, facts);
+				const AffineExpression eq_diff =
+					NormalizeAffineWithEqualitiesCached(left, right, facts, cache);
 				if (eq_diff.valid && eq_diff.coefficients.empty()
 				    && eq_diff.constant.magnitude.IsZero())
 					return true;
@@ -14493,7 +16621,7 @@ namespace Rhenium
 			if (m_checking_contradiction)
 				return false;
 			m_checking_contradiction = true;
-			ProofQueryCache cache    = BeginProofQuery();
+			ProofQueryCache cache    = BeginProofQuery(facts);
 			bool            contradictory = false;
 			for (const auto& strict: facts.less_than)
 			{
@@ -14638,12 +16766,18 @@ namespace Rhenium
 				const TermId ef_val = CanonicalAlias(ef.value, facts);
 				if (ef_val == result_term)
 					continue;
-				const AffineExpression diff =
-					NormalizeAffineWithEqualities(unwrapped_idx, ef_idx, facts);
-				if (ef_idx == unwrapped_idx
-				    || (diff.valid && diff.coefficients.empty() && diff.constant.magnitude.IsZero())
-				    || (ProvesTermLessEqual(unwrapped_idx, ef_idx, facts)
-				        && ProvesTermLessEqual(ef_idx, unwrapped_idx, facts)))
+				bool idx_eq = (ef_idx == unwrapped_idx);
+				if (!idx_eq)
+				{
+					ProofQueryCache eq_cache = BeginProofQuery(facts);
+					const AffineExpression diff =
+						NormalizeAffineWithEqualitiesCached(unwrapped_idx, ef_idx, facts, eq_cache);
+					idx_eq = (diff.valid && diff.coefficients.empty()
+					          && diff.constant.magnitude.IsZero())
+					      || (ProvesTermLessEqual(unwrapped_idx, ef_idx, facts, eq_cache)
+					          && ProvesTermLessEqual(ef_idx, unwrapped_idx, facts, eq_cache));
+				}
+				if (idx_eq)
 				{
 					const TermId simp_val = SimplifyTerm(ef_val, facts);
 					const TermId bound_val =
@@ -14748,13 +16882,22 @@ namespace Rhenium
 				{
 					const TermId ef_idx = UnwrapValuePreservingConvert(ef.index, case_facts);
 					const TermId sk_unw = UnwrapValuePreservingConvert(sk, case_facts);
-					const AffineExpression diff =
-						NormalizeAffineWithEqualities(sk_unw, ef_idx, case_facts);
-					if (ef_idx == sk_unw
-					    || (diff.valid && diff.coefficients.empty()
-					        && diff.constant.magnitude.IsZero())
-					    || (ProvesTermLessEqual(sk_unw, ef_idx, case_facts)
-					        && ProvesTermLessEqual(ef_idx, sk_unw, case_facts)))
+					bool         idx_eq = (ef_idx == sk_unw);
+					if (!idx_eq)
+					{
+						ProofQueryCache eq_cache = BeginProofQuery(case_facts);
+						const AffineExpression diff = NormalizeAffineWithEqualitiesCached(
+							sk_unw,
+							ef_idx,
+							case_facts,
+							eq_cache
+						);
+						idx_eq = (diff.valid && diff.coefficients.empty()
+						          && diff.constant.magnitude.IsZero())
+						      || (ProvesTermLessEqual(sk_unw, ef_idx, case_facts, eq_cache)
+						          && ProvesTermLessEqual(ef_idx, sk_unw, case_facts, eq_cache));
+					}
+					if (idx_eq)
 					{
 						const VerificationType* seq_type = Type(ef.sequence);
 						const VerificationTypeId elem_type =
@@ -15174,7 +17317,7 @@ namespace Rhenium
 				{
 					SmallVector<TermId, 8> args;
 					if (!m_terms.UnpackSpecCall(cur_id, args)
-					    || TermHasSpecCallTouchingRegion(cur_id, region))
+					    || TermReadsRegion(cur_id, region))
 					{
 						reads_region = true;
 						return false;
@@ -15388,7 +17531,7 @@ namespace Rhenium
 					}
 				}
 			}
-			facts.forall_facts = std::move(updated);
+			facts.forall_facts.ReplaceWith(std::move(updated));
 		}
 
 		void IRProver::ProcessInstruction(
@@ -16415,24 +18558,36 @@ namespace Rhenium
 						reachable_upper_bounds(left_term);
 					const SmallVector<TermId, 64> right_reachable =
 						reachable_upper_bounds(right_term);
+					ProofQueryCache try_cache    = BeginProofQuery(facts);
+					const TermId    canon_left   = CanonicalAlias(left_term, facts);
+					const TermId    canon_right  = CanonicalAlias(right_term, facts);
+					const bool      left_atomic  = m_terms.IsAtomicForAffine(canon_left);
+					const bool      right_atomic = m_terms.IsAtomicForAffine(canon_right);
 					auto try_bound = [&](TermId                         operand,
+					                     TermId                         canon_op,
+					                     bool                           op_atomic,
 					                     TermId                         other,
 					                     const SmallVector<TermId, 64>& reachable,
 					                     const auto&                    relation,
 					                     bool                           strict)
 					{
-						if (std::find(
-								reachable.begin(),
-								reachable.end(),
-								CanonicalAlias(relation.first, facts)
-							)
+						const TermId canon_rf = CanonicalAlias(relation.first, facts);
+						if (std::find(reachable.begin(), reachable.end(), canon_rf)
 						    == reachable.end())
 						{
-							const AffineExpression difference =
-								NormalizeAffine(operand, relation.first, &facts);
-							if (!difference.valid || !difference.coefficients.empty()
-							    || (!difference.constant.negative
-							        && !difference.constant.magnitude.IsZero()))
+							if (op_atomic && m_terms.IsAtomicForAffine(canon_rf))
+								return;
+							const auto& af_op = GetTermAffine(canon_op, facts, try_cache);
+							const auto& af_rf = GetTermAffine(canon_rf, facts, try_cache);
+							if (!af_op.expr.valid || !af_rf.expr.valid
+							    || af_op.coeff_hash != af_rf.coeff_hash
+							    || af_op.expr.coefficients.size() != af_rf.expr.coefficients.size()
+							    || !std::equal(
+									   af_op.expr.coefficients.begin(),
+									   af_op.expr.coefficients.end(),
+									   af_rf.expr.coefficients.begin()
+								   )
+							    || !WideSignedLessEqual(af_op.expr.constant, af_rf.expr.constant))
 								return;
 						}
 						TermId selected_bound = InvalidTerm;
@@ -16440,8 +18595,8 @@ namespace Rhenium
 						auto   consider_bound = [&](TermId bound)
 						{
 							AffineExpression inclusive;
-							if (!AddAffineTerm(inclusive, other, 1, &facts)
-							    || !AddAffineTerm(inclusive, bound, 1, &facts))
+							if (!AddAffineTermCached(inclusive, other, 1, facts, try_cache)
+							    || !AddAffineTermCached(inclusive, bound, 1, facts, try_cache))
 								return;
 							if (strict
 							    && !AddWideSigned(
@@ -16449,7 +18604,8 @@ namespace Rhenium
 									WideSigned{WideUnsigned::From(1), true}
 								))
 								return;
-							const Interval upper = EvaluateAffineExpression(inclusive, facts);
+							const Interval upper =
+								EvaluateAffineExpression(inclusive, facts, try_cache);
 							if (!upper.known || !FitsType(upper.upper, *type)
 							    || (selected_bound != InvalidTerm && upper.upper >= selected_upper))
 								return;
@@ -16493,7 +18649,8 @@ namespace Rhenium
 						);
 						{
 							AffineExpression simplified;
-							if (AddAffineTerm(simplified, sum, 1, &facts) && simplified.valid
+							if (AddAffineTermCached(simplified, sum, 1, facts, try_cache)
+							    && simplified.valid
 							    && simplified.constant.magnitude.IsZero()
 							    && simplified.coefficients.size() == 1
 							    && simplified.coefficients[0].coefficient == 1)
@@ -16547,16 +18704,17 @@ namespace Rhenium
 						if (!relational_successor || selected_upper < relational_upper_value)
 							relational_upper_value = selected_upper;
 						relational_successor = relational_upper != InvalidTerm;
+						(void)operand;
 					};
 					for (const auto& relation: facts.less_than)
 					{
-						try_bound(left_term, right_term, left_reachable, relation, true);
-						try_bound(right_term, left_term, right_reachable, relation, true);
+						try_bound(left_term, canon_left, left_atomic, right_term, left_reachable, relation, true);
+						try_bound(right_term, canon_right, right_atomic, left_term, right_reachable, relation, true);
 					}
 					for (const auto& relation: facts.less_equal)
 					{
-						try_bound(left_term, right_term, left_reachable, relation, false);
-						try_bound(right_term, left_term, right_reachable, relation, false);
+						try_bound(left_term, canon_left, left_atomic, right_term, left_reachable, relation, false);
+						try_bound(right_term, canon_right, right_atomic, left_term, right_reachable, relation, false);
 					}
 					}
 				}
@@ -16577,14 +18735,19 @@ namespace Rhenium
 						0,
 						false,
 					});
+					ProofQueryCache sum_cache = BeginProofQuery(facts);
 					for (const auto& rel: facts.less_equal)
 					{
-						const AffineExpression diff =
-							NormalizeAffineWithEqualities(sum_term, rel.first, facts);
+						const AffineExpression diff = NormalizeAffineWithEqualitiesCached(
+							sum_term,
+							rel.first,
+							facts,
+							sum_cache
+						);
 						if (!diff.valid || !diff.coefficients.empty()
 						    || (!diff.constant.negative && !diff.constant.magnitude.IsZero()))
 							continue;
-						const Interval rhs_iv = EvaluateTerm(rel.second, facts);
+						const Interval rhs_iv = EvaluateTerm(rel.second, facts, sum_cache);
 						bool           rhs_fits =
 							rhs_iv.known && FitsType(rhs_iv.lower, *type)
 							&& FitsType(rhs_iv.upper, *type);
@@ -16609,7 +18772,7 @@ namespace Rhenium
 										static_cast<std::uint64_t>(type_max),
 										false,
 									});
-									if (ProvesTermLessEqual(rel.second, max_term, facts))
+									if (ProvesTermLessEqual(rel.second, max_term, facts, sum_cache))
 										rhs_fits = true;
 								}
 							}
@@ -16800,23 +18963,35 @@ namespace Rhenium
 							facts
 						);
 					proved = proved || smt_out.proved;
-					auto describe = [](const Interval& interval)
+					std::string message;
+					std::string detail;
+					if (!proved)
 					{
-						if (!interval.known)
-							return std::string("unknown");
-						if (interval.lower == interval.upper)
-							return FormatInt128(interval.lower);
-						return FormatInt128(interval.lower) + ".." + FormatInt128(interval.upper);
-					};
-					const std::string detail = instruction.is_augmented_assignment
-					                         ? "ordinary augmented arithmetic must fit its declared type; "
-					                           "establish a bound or use `wrapping { ... }`; inferred operand "
-					                           "ranges are " + describe(left_iv) + " and "
-					                               + describe(amount)
-					                         : "ordinary arithmetic must fit its declared type; establish a "
-					                           "bound with `requires` or a terminating `if`, or use `wrapping { "
-					                           "... }` for intentional modulo arithmetic; inferred operand ranges "
-					                           "are " + describe(left_iv) + " and " + describe(amount);
+						auto describe = [](const Interval& interval)
+						{
+							if (!interval.known)
+								return std::string("unknown");
+							if (interval.lower == interval.upper)
+								return FormatInt128(interval.lower);
+							return FormatInt128(interval.lower) + ".." + FormatInt128(interval.upper);
+						};
+						message = "cannot establish that `"
+						        + std::string(
+									  instruction.is_augmented_assignment
+										  ? augmented_operation_name()
+										  : operation_name()
+								  )
+						        + "` does not overflow";
+						detail = instruction.is_augmented_assignment
+						           ? "ordinary augmented arithmetic must fit its declared type; "
+						             "establish a bound or use `wrapping { ... }`; inferred operand "
+						             "ranges are " + describe(left_iv) + " and "
+						                 + describe(amount)
+						           : "ordinary arithmetic must fit its declared type; establish a "
+						             "bound with `requires` or a terminating `if`, or use `wrapping { "
+						             "... }` for intentional modulo arithmetic; inferred operand ranges "
+						             "are " + describe(left_iv) + " and " + describe(amount);
+					}
 					ProofWitness pw;
 					if (AttachSmtProof(pw, smt_out))
 					{
@@ -16839,13 +19014,8 @@ namespace Rhenium
 						VerificationObligationKind::ArithmeticFits,
 						instruction.origin,
 						proved,
-						"cannot establish that `"
-							+ std::string(
-								instruction.is_augmented_assignment ? augmented_operation_name()
-								                                    : operation_name()
-							)
-							+ "` does not overflow",
-						detail,
+						std::move(message),
+						std::move(detail),
 						std::move(smt_out.counterexample),
 						std::move(pw)
 					);
@@ -17237,16 +19407,24 @@ namespace Rhenium
 					{
 						pw.rule_name = "type_widening";
 					}
-					const std::string name = target && target->name
-					                         ? std::string(m_module.String(target->name))
-					                         : "destination type";
+					std::string conv_msg;
+					std::string conv_detail;
+					if (!proved)
+					{
+						const std::string name = target && target->name
+						                           ? std::string(m_module.String(target->name))
+						                           : "destination type";
+						conv_msg    = "cannot establish that conversion to `" + name
+						           + "` preserves the value";
+						conv_detail = "ordinary conversions may not truncate or change signedness "
+						              "outside `wrapping { ... }`";
+					}
 					Obligation(
 						VerificationObligationKind::ConversionPreservesValue,
 						instruction.origin,
 						proved,
-						"cannot establish that conversion to `" + name + "` preserves the value",
-						"ordinary conversions may not truncate or change signedness outside `wrapping "
-						"{ ... }`",
+						std::move(conv_msg),
+						std::move(conv_detail),
 						std::move(conv_smt.counterexample),
 						std::move(pw)
 					);
@@ -17822,12 +20000,17 @@ namespace Rhenium
 								matched_value = CanonicalAlias(ef.value, facts);
 								break;
 							}
-							const AffineExpression diff =
-								NormalizeAffineWithEqualities(unwrapped_index, ef_idx, facts);
+							ProofQueryCache eq_cache = BeginProofQuery(facts);
+							const AffineExpression diff = NormalizeAffineWithEqualitiesCached(
+								unwrapped_index,
+								ef_idx,
+								facts,
+								eq_cache
+							);
 							if ((diff.valid && diff.coefficients.empty()
 							     && diff.constant.magnitude.IsZero())
-							    || (ProvesTermLessEqual(unwrapped_index, ef_idx, facts)
-							        && ProvesTermLessEqual(ef_idx, unwrapped_index, facts)))
+							    || (ProvesTermLessEqual(unwrapped_index, ef_idx, facts, eq_cache)
+							        && ProvesTermLessEqual(ef_idx, unwrapped_index, facts, eq_cache)))
 							{
 								matched_value = CanonicalAlias(ef.value, facts);
 								break;
@@ -18033,10 +20216,18 @@ namespace Rhenium
 						}
 					}
 
-					TermId   diff_term = InvalidTerm;
-					Interval len_iv    = Interval::Unknown();
-					const AffineExpression diff_affine =
-						NormalizeAffineWithEqualities(end_usize, start_usize, facts);
+					TermId           diff_term = InvalidTerm;
+					Interval         len_iv    = Interval::Unknown();
+					AffineExpression diff_affine;
+					{
+						ProofQueryCache diff_cache = BeginProofQuery(facts);
+						diff_affine = NormalizeAffineWithEqualitiesCached(
+							end_usize,
+							start_usize,
+							facts,
+							diff_cache
+						);
+					}
 					if (diff_affine.valid && diff_affine.coefficients.empty()
 					    && !diff_affine.constant.negative
 					    && diff_affine.constant.magnitude.high == 0)
@@ -18306,22 +20497,29 @@ namespace Rhenium
 							}
 						}
 					}
-					for (auto ef = facts.element_facts.begin(); ef != facts.element_facts.end();)
+					if (!facts.element_facts.empty())
 					{
-						if (ef->region != instruction.region)
+						SmallVector<Facts::ElementFact, 16> kept_elements;
+						bool                                removed_any = false;
+						for (const Facts::ElementFact& ef: facts.element_facts)
 						{
-							++ef;
-							continue;
+							if (ef.region != instruction.region)
+							{
+								kept_elements.push_back(ef);
+								continue;
+							}
+							const bool provably_distinct =
+								written_seq != InvalidTerm && written_index != InvalidTerm
+								&& ef.sequence == written_seq
+								&& (ProveStrictLess(ef.index, written_index, facts)
+								    || ProveStrictLess(written_index, ef.index, facts));
+							if (provably_distinct)
+								kept_elements.push_back(ef);
+							else
+								removed_any = true;
 						}
-						const bool provably_distinct =
-							written_seq != InvalidTerm && written_index != InvalidTerm
-							&& ef->sequence == written_seq
-							&& (ProveStrictLess(ef->index, written_index, facts)
-							    || ProveStrictLess(written_index, ef->index, facts));
-						if (provably_distinct)
-							++ef;
-						else
-							ef = facts.element_facts.erase(ef);
+						if (removed_any)
+							facts.element_facts.ReplaceWith(std::move(kept_elements));
 					}
 					UpdateForallsOnElementStore(
 						function,
@@ -18333,10 +20531,10 @@ namespace Rhenium
 					{
 						const auto& aliases = MayAliasRegions(function, instruction.region);
 						if (aliases.empty())
-							InvalidateSpecCallsForRegion(instruction.region, facts);
+							InvalidateMemoryFactsForRegion(instruction.region, facts);
 						else
 							for (RegionId alias_reg: aliases)
-								InvalidateSpecCallsForRegion(alias_reg, facts);
+								InvalidateMemoryFactsForRegion(alias_reg, facts);
 					}
 					const TermId source = CanonicalAlias(OperandTerm(function, instruction, 1), facts);
 					if (written_seq != InvalidTerm && written_index != InvalidTerm
@@ -18839,13 +21037,13 @@ namespace Rhenium
 									TermId ub = resolve_bound(rel.second);
 									if (m_terms.DependsOn(ub, dependency))
 									{
-										AffineExpression simplified;
-										if (AddAffineTerm(simplified, ub, 1, &facts)
-										    && simplified.valid
-										    && simplified.constant.magnitude.IsZero()
-										    && simplified.coefficients.size() == 1
-										    && simplified.coefficients[0].coefficient == 1)
-											ub = resolve_bound(simplified.coefficients[0].term);
+										ProofQueryCache  ub_cache = BeginProofQuery(facts);
+										const auto&      af_ub = GetTermAffine(ub, facts, ub_cache);
+										if (af_ub.expr.valid
+										    && af_ub.expr.constant.magnitude.IsZero()
+										    && af_ub.expr.coefficients.size() == 1
+										    && af_ub.expr.coefficients[0].coefficient == 1)
+											ub = resolve_bound(af_ub.expr.coefficients[0].term);
 									}
 									if (m_terms.IsStableExpression(ub)
 									    && !m_terms.DependsOn(ub, dependency)
@@ -18922,26 +21120,37 @@ namespace Rhenium
 					}
 				}
 				std::optional<TermId> preserved_length;
-				for (TermId bounded: facts.less_than_length.Keys())
-					if (const TermId* sequence = facts.less_than_length.Get(bounded))
-						if (!m_terms.DependsOn(*sequence, dependency)
-						    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
-							preserved_length = CanonicalAlias(*sequence, facts);
 				std::optional<TermId> preserved_at_most_length;
 				source_node = m_terms.Get(source);
 				if (source_node && source_node->operation == TermOperation::Length
 				    && !m_terms.DependsOn(source_node->left, dependency))
 					preserved_at_most_length = CanonicalAlias(source_node->left, facts);
-				for (TermId bounded: facts.at_most_length.Keys())
-					if (const TermId* sequence = facts.at_most_length.Get(bounded))
-						if (!m_terms.DependsOn(*sequence, dependency)
-						    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
-							preserved_at_most_length = CanonicalAlias(*sequence, facts);
-				for (TermId bounded: facts.less_than_length.Keys())
-					if (const TermId* sequence = facts.less_than_length.Get(bounded))
-						if (!m_terms.DependsOn(*sequence, dependency)
-						    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
-							preserved_at_most_length = CanonicalAlias(*sequence, facts);
+				if (!facts.at_most_length.Empty())
+				{
+					facts.at_most_length.ForEach(
+						[&](TermId bounded, TermId sequence)
+						{
+							if (!m_terms.DependsOn(sequence, dependency)
+							    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
+								preserved_at_most_length = CanonicalAlias(sequence, facts);
+						}
+					);
+				}
+				if (!facts.less_than_length.Empty())
+				{
+					facts.less_than_length.ForEach(
+						[&](TermId bounded, TermId sequence)
+						{
+							if (!m_terms.DependsOn(sequence, dependency)
+							    && ProvesTermLessEqualWithoutEvaluation(source, bounded, facts))
+							{
+								const TermId canon_seq   = CanonicalAlias(sequence, facts);
+								preserved_length         = canon_seq;
+								preserved_at_most_length = canon_seq;
+							}
+						}
+					);
+				}
 				const VerificationType* target_type = Type(target);
 				const bool              is_slice_store =
 					target_type && target_type->kind == VerificationTypeKind::Slice;
@@ -19286,30 +21495,7 @@ namespace Rhenium
 						facts.not_equal_const,
 						std::pair<TermId, Int128>{target, excluded}
 					);
-				std::array<TermId, BoundedTermRewrite::Capacity> pending_terms{};
-				std::array<TermId, BoundedTermRewrite::Capacity> seen_terms{};
-				std::size_t pending_count = 0;
-				std::size_t seen_count = 0;
-				bool contains_conditional = false;
-				auto enqueue = [&](TermId term)
-				{
-					if (term == InvalidTerm || seen_count >= seen_terms.size()
-					    || std::find(seen_terms.begin(), seen_terms.begin() + seen_count, term)
-					           != seen_terms.begin() + seen_count)
-						return;
-					seen_terms[seen_count++]       = term;
-					pending_terms[pending_count++] = term;
-				};
-				enqueue(symbolic_source);
-				while (pending_count != 0 && !contains_conditional)
-				{
-					const Term* term = m_terms.Get(pending_terms[--pending_count]);
-					if (!term)
-						continue;
-					contains_conditional = term->operation == TermOperation::Conditional;
-					enqueue(term->left);
-					enqueue(term->right);
-				}
+				const bool contains_conditional = m_terms.ContainsConditional(symbolic_source);
 				const TermId equality_source =
 					contains_conditional ? symbolic_source : rewritten_canonical_source;
 				const Term* eq_source_node = m_terms.Get(equality_source);
@@ -19453,9 +21639,13 @@ namespace Rhenium
 						VerificationObligationKind::EnsuresClause,
 						instruction.origin,
 						ensures_proved,
-						"cannot establish `ensures` postcondition on this return path",
-						"postcondition declared at line "
-							+ std::to_string(Span(instruction.origin).begin.line),
+						ensures_proved
+							? std::string()
+							: std::string("cannot establish `ensures` postcondition on this return path"),
+						ensures_proved
+							? std::string()
+							: ("postcondition declared at line "
+							   + std::to_string(Span(instruction.origin).begin.line)),
 						std::move(smt_out.counterexample),
 						std::move(pw)
 					);
@@ -20957,6 +23147,7 @@ namespace Rhenium
 				if (needed[fi])
 				{
 					m_fact_storage.Reset();
+					InvalidateQueryCaches();
 					(void)GetFunctionSummary(m_module.functions[fi]);
 				}
 			}
@@ -20968,6 +23159,7 @@ namespace Rhenium
 			m_result.checked   = true;
 			m_result.supported = true;
 			m_fact_storage.Reset();
+			InvalidateQueryCaches();
 			AnalyzeFunction(m_module.functions[function_index], true);
 			m_result.statistics.functions_reproved = m_result.cancelled ? 0 : 1;
 			m_result.statistics.terms_interned     = m_terms.Size();

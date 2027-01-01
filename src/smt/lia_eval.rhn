@@ -966,27 +966,32 @@ u32 solve_int_via_bv_inner(
     u32[] cnf_lits,
     u8[] model_assign,
     u8[] reply,
+    out bool need_full,
     out status.Fuel fuel
 )
 requires w >= 1 && w <= 128
 requires reply.len >= 64
-modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, live, node_sat_var, roots, cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, live, node_sat_var, roots, cl_off, cl_len, cnf_lits, model_assign, reply, need_full, fuel
 {
+    need_full = false;
     if (qv.var_count > 64 || qv.node_count > 512 || qv.premise_count > 512
         || usize(qv.var_count) > lp_vars.len || usize(qv.var_count) > var_spans.len
         || usize(qv.node_count) > node_spans.len || node_spans.len != node_bool_lit.len
         || bit_pool.len > 4_194_304 || aig_nodes.len < 16 || aig_nodes.len > 131_072
         || live.len != aig_nodes.len || node_sat_var.len != aig_nodes.len
-        || hash_tab.len != 262_144 || roots.len < 1024 || roots.len > 65_536
+        || hash_tab.len < 16 || hash_tab.len > 262_144
+        || (hash_tab.len & (hash_tab.len - 1)) != 0
+        || roots.len < 1024 || roots.len > 65_536
         || cl_off.len != cl_len.len || cl_off.len > 1_048_576
-        || cnf_lits.len > 4_194_304 || model_assign.len < 131_072) {
+        || cnf_lits.len > 4_194_304 || model_assign.len < aig_nodes.len) {
         return status.VERDICT_UNKNOWN;
     }
 
-    const u32 ht_mask = 262_143;
-    for (usize i = 0; i < 262_144; i++)
-    invariant i <= 262_144
-    decreases 262_144 - i
+    const usize ht_len = hash_tab.len;
+    const u32 ht_mask = u32(ht_len - 1);
+    for (usize i = 0; i < ht_len; i++)
+    invariant i <= ht_len
+    decreases ht_len - i
     {
         hash_tab[i] = bv_aig.AIG_EMPTY_SLOT;
     }
@@ -1008,7 +1013,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         const wire.SortRec sr = wire.get_sort(query, qv, vr.sort_id);
         const u32 vw = sr.kind == status.SORT_BOOL ? 1 : w;
         const bv_solver.BvSpan sp = bv_solver.alloc_bv(bit_pool, bit_used, vw, oom);
-        if (oom) { return status.VERDICT_UNKNOWN; }
+        if (oom) { need_full = true; return status.VERDICT_UNKNOWN; }
         for (u32 b = 0; b < vw; b++)
         invariant b <= vw
         invariant usize(aig_st.node_count) <= aig_nodes.len
@@ -1020,7 +1025,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         if (sr.kind == status.SORT_INT) {
             const bv_solver.BvSpan lo_sp = make_const_bv(bit_pool, bit_used, w, lp_vars[usize(vi)].lo, oom);
             const bv_solver.BvSpan hi_sp = make_const_bv(bit_pool, bit_used, w, lp_vars[usize(vi)].hi, oom);
-            if (oom || usize(root_count) + 2 > roots.len) { return status.VERDICT_UNKNOWN; }
+            if (oom || usize(root_count) + 2 > roots.len) { need_full = true; return status.VERDICT_UNKNOWN; }
             const u32 ge_lo = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, sp, lo_sp, use_signed) ^ 1;
             const u32 le_hi = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, hi_sp, sp, use_signed) ^ 1;
             const u32 rb = root_count;
@@ -1028,7 +1033,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
             roots[usize(rb) + 1] = le_hi;
             root_count = rb + 2;
         }
-        if (aig_st.overflow) { return status.VERDICT_UNKNOWN; }
+        if (aig_st.overflow) { need_full = true; return status.VERDICT_UNKNOWN; }
     }
 
     u32[32] iv_div_nodes;
@@ -1070,7 +1075,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
             const u32 c0 = wire.get_arg(query, qv, nr.arg_begin);
             if (c0 >= ni) { return status.VERDICT_UNKNOWN; }
             const bv_solver.BvSpan dst = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
-            if (oom) { return status.VERDICT_UNKNOWN; }
+            if (oom) { need_full = true; return status.VERDICT_UNKNOWN; }
             bv_solver.bv_neg_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], dst);
             node_spans[usize(ni)] = dst;
         } else if (op == status.OP_ITE && nr.arg_count == 3) {
@@ -1083,7 +1088,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
                 node_bool_lit[usize(ni)] = bv_aig.aig_ite(aig_nodes, hash_tab, ht_mask, aig_st, cond, node_bool_lit[usize(ct)], node_bool_lit[usize(ce)]);
             } else {
                 const bv_solver.BvSpan dst = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
-                if (oom) { return status.VERDICT_UNKNOWN; }
+                if (oom) { need_full = true; return status.VERDICT_UNKNOWN; }
                 for (u32 b = 0; b < w; b++)
                 invariant b <= w
                 invariant usize(aig_st.node_count) <= aig_nodes.len
@@ -1127,7 +1132,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
                 node_bool_lit[usize(ni)] = bv_solver.bv_lt_core(aig_nodes, hash_tab, ht_mask, aig_st, bit_pool, node_spans[usize(c0)], node_spans[usize(c1)], use_signed) ^ 1;
             } else {
                 const bv_solver.BvSpan dst = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
-                if (oom) { return status.VERDICT_UNKNOWN; }
+                if (oom) { need_full = true; return status.VERDICT_UNKNOWN; }
                 const bv_solver.BvSpan a = node_spans[usize(c0)];
                 const bv_solver.BvSpan b = node_spans[usize(c1)];
                 if (op == status.OP_INT_ADD || op == status.OP_INT_SUB) {
@@ -1158,7 +1163,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
                 } else if (op == status.OP_INT_DIV_TRUNC || op == status.OP_INT_MOD_TRUNC) {
                     const bv_solver.BvSpan qsp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
                     const bv_solver.BvSpan rsp = bv_solver.alloc_bv(bit_pool, bit_used, w, oom);
-                    if (oom) { return status.VERDICT_UNKNOWN; }
+                    if (oom) { need_full = true; return status.VERDICT_UNKNOWN; }
                     bool used_fresh = false;
                     bv_solver.BvSpan raw_uq = qsp;
                     bv_solver.BvSpan raw_ur = rsp;
@@ -1175,7 +1180,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
                         iv_div_cnt += 1;
                     }
                     node_spans[usize(ni)] = (op == status.OP_INT_DIV_TRUNC) ? qsp : rsp;
-                    if (oom || aig_st.overflow) { return status.VERDICT_UNKNOWN; }
+                    if (oom || aig_st.overflow) { need_full = true; return status.VERDICT_UNKNOWN; }
                     continue;
                 } else {
                     return status.VERDICT_UNKNOWN;
@@ -1185,7 +1190,7 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
         } else {
             return status.VERDICT_UNKNOWN;
         }
-        if (oom || aig_st.overflow) { return status.VERDICT_UNKNOWN; }
+        if (oom || aig_st.overflow) { need_full = true; return status.VERDICT_UNKNOWN; }
     }
 
     for (u32 pi = 0; pi < qv.premise_count; pi++)
@@ -1194,11 +1199,17 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
     decreases qv.premise_count - pi
     {
         const u32 pn = wire.get_premise(query, qv, pi);
-        if (pn >= qv.node_count || usize(root_count) >= roots.len) { return status.VERDICT_UNKNOWN; }
+        if (pn >= qv.node_count || usize(root_count) >= roots.len) {
+            need_full = pn < qv.node_count;
+            return status.VERDICT_UNKNOWN;
+        }
         roots[usize(root_count)] = node_bool_lit[usize(pn)];
         root_count += 1;
     }
-    if (qv.goal_node >= qv.node_count || usize(root_count) >= roots.len) { return status.VERDICT_UNKNOWN; }
+    if (qv.goal_node >= qv.node_count || usize(root_count) >= roots.len) {
+        need_full = qv.goal_node < qv.node_count;
+        return status.VERDICT_UNKNOWN;
+    }
     roots[usize(root_count)] = node_bool_lit[usize(qv.goal_node)] ^ 1;
     root_count += 1;
 
@@ -1206,9 +1217,11 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
     u32 sat_nc = 0;
     u32 sat_nl = 0;
     if (!bv_aig.aig_lower_to_cnf(aig_nodes, aig_st.node_count, roots, root_count, live, node_sat_var, cl_off, cl_len, cnf_lits, sat_nv, sat_nc, sat_nl)) {
+        need_full = true;
         return status.VERDICT_UNKNOWN;
     }
     if (usize(sat_nv) > model_assign.len) {
+        need_full = true;
         return status.VERDICT_UNKNOWN;
     }
 
@@ -1387,7 +1400,63 @@ modifies var_spans, node_spans, node_bool_lit, bit_pool, aig_nodes, hash_tab, li
             return status.VERDICT_SAT;
         }
     }
+    if (st.verdict == sat_cdcl.SAT_RESULT_UNKNOWN && st.reason == status.REASON_REPLY_BUFFER_EXHAUSTED) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_REPLY_BUFFER_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 262_144);
+        return status.VERDICT_UNKNOWN;
+    }
     return status.VERDICT_UNKNOWN;
+}
+
+u32 try_solve_int_via_bv_with_caps(
+    const u8[] query,
+    const wire.QueryView qv,
+    const lia_simplex.LpVar[] lp_vars,
+    u32 safe_w,
+    bool use_signed,
+    usize aig_cap,
+    usize ht_cap,
+    usize bit_cap,
+    usize cl_cap,
+    usize lit_cap,
+    u8[] reply,
+    out bool need_full,
+    out status.Fuel fuel
+)
+requires safe_w >= 1 && safe_w <= 128
+requires qv.var_count <= 64 && qv.node_count >= 1 && qv.node_count <= 512 && qv.premise_count <= 512
+requires aig_cap >= 16 && aig_cap <= 131_072
+requires ht_cap >= 16 && ht_cap <= 262_144
+requires bit_cap >= 64 && bit_cap <= 262_144
+requires cl_cap >= 64 && cl_cap <= 262_144
+requires lit_cap >= 192 && lit_cap <= 786_432
+requires reply.len >= 64
+modifies reply, need_full, fuel
+{
+    need_full = false;
+    const usize v_cap = qv.var_count > 0 ? usize(qv.var_count) : 1;
+    const usize n_cap = usize(qv.node_count);
+    const usize r_cap = usize(qv.premise_count) + 1024;
+
+    bv_solver.BvSpan[v_cap] var_spans else { return status.VERDICT_UNKNOWN; };
+    bv_solver.BvSpan[n_cap] node_spans else { return status.VERDICT_UNKNOWN; };
+    u32[n_cap] node_bool_lit else { return status.VERDICT_UNKNOWN; };
+    u32[bit_cap] bit_pool else { return status.VERDICT_UNKNOWN; };
+    bv_aig.AigNode[aig_cap] aig_nodes else { return status.VERDICT_UNKNOWN; };
+    u32[ht_cap] hash_tab else { return status.VERDICT_UNKNOWN; };
+    u8[aig_cap] live else { return status.VERDICT_UNKNOWN; };
+    u32[aig_cap] node_sat_var else { return status.VERDICT_UNKNOWN; };
+    u32[r_cap] roots else { return status.VERDICT_UNKNOWN; };
+    u32[cl_cap] cl_off else { return status.VERDICT_UNKNOWN; };
+    u32[cl_cap] cl_len else { return status.VERDICT_UNKNOWN; };
+    u32[lit_cap] cnf_lits else { return status.VERDICT_UNKNOWN; };
+    u8[aig_cap] model_assign else { return status.VERDICT_UNKNOWN; };
+
+    return solve_int_via_bv_inner(
+        query, qv, lp_vars, safe_w, use_signed,
+        var_spans, node_spans, node_bool_lit, bit_pool,
+        aig_nodes, hash_tab, live, node_sat_var, roots,
+        cl_off, cl_len, cnf_lits, model_assign, reply, need_full, fuel
+    );
 }
 
 /// Public wrapper: attempts exact wrap-free Bounded-Int -> QF_BV bit-blasting!
@@ -1418,32 +1487,20 @@ modifies reply, fuel
         return status.VERDICT_UNKNOWN;
     }
 
-    const usize v_cap = qv.var_count > 0 ? usize(qv.var_count) : 1;
-    const usize r_cap = usize(qv.premise_count) + 1024;
-    const usize aig_cap = 131_072;
-    const usize bit_cap = 262_144;
-    const usize ht_cap = 262_144;
-    const usize cl_cap = 262_144;
-    const usize lit_cap = 786_432;
-
-    bv_solver.BvSpan[v_cap] var_spans else { return status.VERDICT_UNKNOWN; };
-    bv_solver.BvSpan[n_cap] node_spans else { return status.VERDICT_UNKNOWN; };
-    u32[n_cap] node_bool_lit else { return status.VERDICT_UNKNOWN; };
-    u32[bit_cap] bit_pool else { return status.VERDICT_UNKNOWN; };
-    bv_aig.AigNode[aig_cap] aig_nodes else { return status.VERDICT_UNKNOWN; };
-    u32[ht_cap] hash_tab else { return status.VERDICT_UNKNOWN; };
-    u8[aig_cap] live else { return status.VERDICT_UNKNOWN; };
-    u32[aig_cap] node_sat_var else { return status.VERDICT_UNKNOWN; };
-    u32[r_cap] roots else { return status.VERDICT_UNKNOWN; };
-    u32[cl_cap] cl_off else { return status.VERDICT_UNKNOWN; };
-    u32[cl_cap] cl_len else { return status.VERDICT_UNKNOWN; };
-    u32[lit_cap] cnf_lits else { return status.VERDICT_UNKNOWN; };
-    u8[aig_cap] model_assign else { return status.VERDICT_UNKNOWN; };
-
-    return solve_int_via_bv_inner(
+    const status.Fuel saved_fuel = fuel;
+    bool need_full = false;
+    const u32 v1 = try_solve_int_via_bv_with_caps(
         query, qv, lp_vars, safe_w, use_signed,
-        var_spans, node_spans, node_bool_lit, bit_pool,
-        aig_nodes, hash_tab, live, node_sat_var, roots,
-        cl_off, cl_len, cnf_lits, model_assign, reply, fuel
+        4096, 8192, 16_384, 16_384, 49_152, reply, need_full, fuel
+    );
+    if (!need_full) {
+        return v1;
+    }
+    fuel = saved_fuel;
+
+    bool dummy_full = false;
+    return try_solve_int_via_bv_with_caps(
+        query, qv, lp_vars, safe_w, use_signed,
+        131_072, 262_144, 262_144, 262_144, 786_432, reply, dummy_full, fuel
     );
 }

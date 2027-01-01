@@ -643,6 +643,7 @@ u32 extract_simplex_farkas(
     const u32[] nonbasic_var,
     const u32[] basic_var,
     const bigint.BigRat[] tab,
+    u32 tab_stride,
     u32 n_nb,
     u32 pivot_row,
     bool violated_lower,
@@ -650,7 +651,8 @@ u32 extract_simplex_farkas(
     ProofNode[] pnodes,
     FarkasMult[] mults
 )
-requires n_nb <= MAX_LP_VARS
+requires tab_stride >= 1 && tab_stride <= MAX_LP_VARS
+requires n_nb <= tab_stride
 requires usize(n_nb) <= nonbasic_var.len
 requires usize(pivot_row) < basic_var.len
 modifies pm, pnodes, mults
@@ -682,7 +684,10 @@ modifies pm, pnodes, mults
     wvals[0] = bigint.br_one();
     wcnt = 1;
 
-    const usize row_base = usize(pivot_row) * usize(MAX_LP_VARS);
+    if (pivot_row >= MAX_LP_ROWS) {
+        return NO_NODE;
+    }
+    const usize row_base = usize(pivot_row) * usize(tab_stride);
     for (u32 j = 0; j < n_nb; j++)
     invariant j <= n_nb
     invariant wcnt <= 98
@@ -825,8 +830,9 @@ modifies pm, pnodes, mults
     return nid;
 }
 
-/// Execute one Dual Simplex pivot rewriting `val[]` and `tab[]` in place.
+/// Execute one Dual Simplex pivot rewriting `val[]` and `tab[]` in place (sparse pivot row).
 bool simplex_do_pivot(
+    u32 tab_stride,
     u32 n_nb,
     u32 n_b,
     u32 pivot_row,
@@ -839,26 +845,30 @@ bool simplex_do_pivot(
     bigint.BigRat[] tab,
     bigint.BigRat[] val
 )
-requires n_nb <= MAX_LP_VARS
+requires tab_stride >= 1 && tab_stride <= MAX_LP_VARS
+requires n_nb <= tab_stride
 requires n_b <= MAX_LP_ROWS
 requires pivot_row < n_b
 requires pivot_col < n_nb
 requires usize(n_nb) <= nonbasic_var.len
 requires usize(n_b) <= basic_var.len
-requires tab.len >= 12288
-requires lo_rat.len >= 224
-requires hi_rat.len >= 224
-requires val.len >= 224
+requires usize(n_nb) + usize(n_b) <= val.len
+requires usize(n_nb) + usize(n_b) <= lo_rat.len
+requires usize(n_nb) + usize(n_b) <= hi_rat.len
 modifies nonbasic_var, basic_var, tab, val
 {
     bool ovf = false;
+    const u32 total_v = n_nb + n_b;
     const u32 bv = basic_var[usize(pivot_row)];
     const u32 nb = nonbasic_var[usize(pivot_col)];
-    if (bv >= MAX_LP_TOTAL || nb >= MAX_LP_TOTAL) {
+    if (bv >= total_v || nb >= total_v) {
+        return false;
+    }
+    const usize p_off = usize(pivot_row) * usize(tab_stride);
+    if (p_off + usize(n_nb) > tab.len) {
         return false;
     }
     const bigint.BigRat target = violated_lower ? lo_rat[usize(bv)] : hi_rat[usize(bv)];
-    const usize p_off = usize(pivot_row) * usize(MAX_LP_VARS);
     const bigint.BigRat a_rc = tab[p_off + usize(pivot_col)];
     const bigint.BigRat diff = bigint.br_sub(target, val[usize(bv)], ovf);
     const bigint.BigRat theta = bigint.br_div(diff, a_rc, ovf);
@@ -876,10 +886,14 @@ modifies nonbasic_var, basic_var, tab, val
         if (i == pivot_row) {
             continue;
         }
-        const bigint.BigRat c = tab[usize(i) * usize(MAX_LP_VARS) + usize(pivot_col)];
+        const usize r_off = usize(i) * usize(tab_stride);
+        if (r_off + usize(n_nb) > tab.len) {
+            return false;
+        }
+        const bigint.BigRat c = tab[r_off + usize(pivot_col)];
         if (!bigint.br_is_zero(c)) {
             const u32 bi = basic_var[usize(i)];
-            if (bi < MAX_LP_TOTAL) {
+            if (bi < total_v) {
                 const bigint.BigRat delta = bigint.br_mul(c, theta, ovf);
                 val[usize(bi)] = bigint.br_add(val[usize(bi)], delta, ovf);
             }
@@ -891,8 +905,12 @@ modifies nonbasic_var, basic_var, tab, val
 
     const bigint.BigRat inv_a = bigint.br_div(bigint.br_one(), a_rc, ovf);
     tab[p_off + usize(pivot_col)] = inv_a;
+    // Scale pivot row and record its nonzero columns so elimination skips all zero entries!
+    u32[96] nz_cols;
+    u32 nz_cnt = 0;
     for (u32 j = 0; j < n_nb; j++)
     invariant j <= n_nb
+    invariant nz_cnt <= 96
     decreases n_nb - j
     {
         if (j == pivot_col) {
@@ -901,6 +919,10 @@ modifies nonbasic_var, basic_var, tab, val
         const bigint.BigRat cur = tab[p_off + usize(j)];
         if (!bigint.br_is_zero(cur)) {
             tab[p_off + usize(j)] = bigint.br_mul(bigint.br_neg(cur), inv_a, ovf);
+            if (nz_cnt < 96) {
+                nz_cols[usize(nz_cnt)] = j;
+                nz_cnt += 1;
+            }
         }
     }
     if (ovf) {
@@ -914,21 +936,23 @@ modifies nonbasic_var, basic_var, tab, val
         if (i == pivot_row) {
             continue;
         }
-        const usize r_off = usize(i) * usize(MAX_LP_VARS);
+        const usize r_off = usize(i) * usize(tab_stride);
+        if (r_off + usize(n_nb) > tab.len) {
+            return false;
+        }
         const bigint.BigRat factor = tab[r_off + usize(pivot_col)];
         if (bigint.br_is_zero(factor)) {
             continue;
         }
         tab[r_off + usize(pivot_col)] = bigint.br_mul(factor, inv_a, ovf);
-        for (u32 j = 0; j < n_nb; j++)
-        invariant j <= n_nb
-        decreases n_nb - j
+        for (u32 k = 0; k < nz_cnt; k++)
+        invariant k <= nz_cnt
+        invariant nz_cnt <= 96
+        decreases nz_cnt - k
         {
-            if (j == pivot_col) {
-                continue;
-            }
-            const bigint.BigRat prj = tab[p_off + usize(j)];
-            if (!bigint.br_is_zero(prj)) {
+            const u32 j = nz_cols[usize(k)];
+            if (j < n_nb) {
+                const bigint.BigRat prj = tab[p_off + usize(j)];
                 const bigint.BigRat prod = bigint.br_mul(factor, prj, ovf);
                 tab[r_off + usize(j)] = bigint.br_add(tab[r_off + usize(j)], prod, ovf);
             }
@@ -950,6 +974,7 @@ pub SimplexOut run_simplex(
     const LpRow[] rows,
     const LpTerm[] terms,
     bigint.BigRat[] tab,
+    u32 tab_stride,
     bigint.BigRat[] val,
     bigint.BigRat[] lo_rat,
     bigint.BigRat[] hi_rat,
@@ -963,15 +988,7 @@ pub SimplexOut run_simplex(
     FarkasMult[] mults,
     out status.Fuel fuel
 )
-requires tab.len >= 12288
-requires val.len >= 224
-requires lo_rat.len >= 224
-requires hi_rat.len >= 224
-requires has_lo.len >= 224
-requires has_hi.len >= 224
-requires nonbasic_var.len >= 96
-requires basic_var.len >= 128
-requires out_vals.len >= 96
+requires tab_stride >= 1 && tab_stride <= MAX_LP_VARS
 modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, pm, pnodes, mults, fuel
 {
     SimplexOut res = { .verdict = SIMPLEX_UNKNOWN, .proof_node = NO_NODE };
@@ -983,16 +1000,24 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
         res.proof_node = record_early_farkas(m, pm, pnodes, mults);
         return res;
     }
-    if (m.num_vars > MAX_LP_VARS || m.row_count > MAX_LP_ROWS
-        || usize(m.num_vars) > vars.len || usize(m.row_count) > rows.len) {
+    if (m.num_vars > tab_stride || m.num_vars > MAX_LP_VARS || m.row_count > MAX_LP_ROWS
+        || usize(m.num_vars) > vars.len || usize(m.row_count) > rows.len
+        || usize(m.num_vars) > nonbasic_var.len || usize(m.row_count) > basic_var.len
+        || usize(m.num_vars) > out_vals.len) {
         return res;
     }
 
     const u32 n_nb = m.num_vars;
     const u32 n_b = m.row_count;
     const u32 total_v = n_nb + n_b;
+    if (usize(total_v) > val.len || usize(total_v) > lo_rat.len || usize(total_v) > hi_rat.len
+        || usize(total_v) > has_lo.len || usize(total_v) > has_hi.len
+        || usize(n_b) * usize(tab_stride) > tab.len) {
+        return res;
+    }
     const u64 pivot_cost = 1 + (u64(n_b) * u64(n_nb)) / 4;
     bool ovf = false;
+    const bigint.BigRat zero_r = bigint.br_zero();
 
     for (u32 k = 0; k < total_v; k++)
     invariant k <= total_v
@@ -1000,9 +1025,9 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
     {
         has_lo[usize(k)] = 0;
         has_hi[usize(k)] = 0;
-        lo_rat[usize(k)] = bigint.br_zero();
-        hi_rat[usize(k)] = bigint.br_zero();
-        val[usize(k)] = bigint.br_zero();
+        lo_rat[usize(k)] = zero_r;
+        hi_rat[usize(k)] = zero_r;
+        val[usize(k)] = zero_r;
     }
 
     for (u32 j = 0; j < n_nb; j++)
@@ -1032,9 +1057,34 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
             }
             return res;
         }
+        // Clamp initial nonbasic assignment toward 0 inside [lo, hi].
+        bigint.BigRat v = zero_r;
+        if (has_lo[usize(j)] != 0 && bigint.br_cmp(v, lo_rat[usize(j)], ovf) < 0) {
+            v = lo_rat[usize(j)];
+        }
+        if (has_hi[usize(j)] != 0 && bigint.br_cmp(v, hi_rat[usize(j)], ovf) > 0) {
+            v = hi_rat[usize(j)];
+        }
+        if (ovf) {
+            return res;
+        }
+        val[usize(j)] = v;
         nonbasic_var[usize(j)] = j;
     }
 
+    // Fast path: zero linear rows -> box-only system is already satisfied!
+    if (n_b == 0) {
+        for (u32 v = 0; v < n_nb; v++)
+        invariant v <= n_nb
+        decreases n_nb - v
+        {
+            out_vals[usize(v)] = val[usize(v)];
+        }
+        res.verdict = SIMPLEX_SAT;
+        return res;
+    }
+
+    // Fused tableau load + sparse initial basic-variable evaluation O(nnz)!
     for (u32 i = 0; i < n_b; i++)
     invariant i <= n_b
     decreases n_b - i
@@ -1043,13 +1093,17 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
         basic_var[usize(i)] = bv;
         has_hi[usize(bv)] = 1;
         hi_rat[usize(bv)] = bigint.br_from_int(rows[usize(i)].rhs);
-        const usize r_off = usize(i) * usize(MAX_LP_VARS);
+        const usize r_off = usize(i) * usize(tab_stride);
+        if (r_off + usize(n_nb) > tab.len) {
+            return res;
+        }
         for (u32 j = 0; j < n_nb; j++)
         invariant j <= n_nb
         decreases n_nb - j
         {
-            tab[r_off + usize(j)] = bigint.br_zero();
+            tab[r_off + usize(j)] = zero_r;
         }
+        bigint.BigRat sum = zero_r;
         const u32 toff = rows[usize(i)].term_off;
         const u32 tlen = rows[usize(i)].term_len;
         if (toff <= 65_536 && tlen <= 128 && usize(toff) + usize(tlen) <= terms.len) {
@@ -1059,45 +1113,19 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
             {
                 const u32 vid = terms[usize(toff) + usize(k)].var_id;
                 if (vid < n_nb) {
-                    tab[r_off + usize(vid)] = bigint.br_from_int(terms[usize(toff) + usize(k)].coeff);
+                    const bigint.BigRat c_rat = bigint.br_from_int(terms[usize(toff) + usize(k)].coeff);
+                    tab[r_off + usize(vid)] = c_rat;
+                    if (!bigint.br_is_zero(c_rat) && !bigint.br_is_zero(val[usize(vid)])) {
+                        const bigint.BigRat prod = bigint.br_mul(c_rat, val[usize(vid)], ovf);
+                        sum = bigint.br_add(sum, prod, ovf);
+                        if (ovf) {
+                            return res;
+                        }
+                    }
                 }
             }
         }
-    }
-
-    // Initial assignment: clamp nonbasic variables toward 0 inside [lo, hi].
-    for (u32 j = 0; j < n_nb; j++)
-    invariant j <= n_nb
-    decreases n_nb - j
-    {
-        bigint.BigRat v = bigint.br_zero();
-        if (has_lo[usize(j)] != 0 && bigint.br_cmp(v, lo_rat[usize(j)], ovf) < 0) {
-            v = lo_rat[usize(j)];
-        }
-        if (has_hi[usize(j)] != 0 && bigint.br_cmp(v, hi_rat[usize(j)], ovf) > 0) {
-            v = hi_rat[usize(j)];
-        }
-        val[usize(j)] = v;
-    }
-    for (u32 i = 0; i < n_b; i++)
-    invariant i <= n_b
-    decreases n_b - i
-    {
-        bigint.BigRat sum = bigint.br_zero();
-        const usize r_off = usize(i) * usize(MAX_LP_VARS);
-        for (u32 j = 0; j < n_nb; j++)
-        invariant j <= n_nb
-        decreases n_nb - j
-        {
-            if (!bigint.br_is_zero(tab[r_off + usize(j)]) && !bigint.br_is_zero(val[usize(j)])) {
-                const bigint.BigRat prod = bigint.br_mul(tab[r_off + usize(j)], val[usize(j)], ovf);
-                sum = bigint.br_add(sum, prod, ovf);
-            }
-            if (ovf) {
-                return res;
-            }
-        }
-        val[usize(n_nb + i)] = sum;
+        val[usize(bv)] = sum;
     }
 
     u64 iters = fuel.remaining;
@@ -1147,7 +1175,10 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
         // Bland's rule: pick entering nonbasic variable with smallest variable ID.
         u32 pivot_col = n_nb;
         u32 best_nbid = 0xFFFF_FFFF;
-        const usize r_off = usize(pivot_row) * usize(MAX_LP_VARS);
+        const usize r_off = usize(pivot_row) * usize(tab_stride);
+        if (r_off + usize(n_nb) > tab.len) {
+            return res;
+        }
         for (u32 j = 0; j < n_nb; j++)
         invariant j <= n_nb
         invariant pivot_col <= n_nb
@@ -1188,7 +1219,7 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
         if (pivot_col >= n_nb) {
             res.verdict = SIMPLEX_UNSAT;
             res.proof_node = extract_simplex_farkas(
-                m, vars, rows, nonbasic_var, basic_var, tab,
+                m, vars, rows, nonbasic_var, basic_var, tab, tab_stride,
                 n_nb, pivot_row, violated_lower, pm, pnodes, mults
             );
             return res;
@@ -1204,7 +1235,7 @@ modifies tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_
         }
 
         if (!simplex_do_pivot(
-                n_nb, n_b, pivot_row, pivot_col, violated_lower,
+                tab_stride, n_nb, n_b, pivot_row, pivot_col, violated_lower,
                 lo_rat, hi_rat, nonbasic_var, basic_var, tab, val
             )) {
             return res;

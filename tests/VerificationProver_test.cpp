@@ -1,5 +1,6 @@
 #include "ModuleInterface.h"
 #include "Parser.h"
+#include "ProofKernel.h"
 #include "Semantics.h"
 #include "VerificationIR.h"
 #include "VerificationProver.h"
@@ -4423,6 +4424,786 @@ u128 wide_shifts() {
 			ASSERT_FALSE(HasErrors(ok_wide_shifts.semantics.diagnostics));
 			ASSERT_TRUE(ok_wide_shifts.proof.checked);
 			EXPECT_TRUE(ok_wide_shifts.proof.complete) << ProofMessages(ok_wide_shifts);
+		}
+	}
+
+	TEST(RheniumVerificationProver, LoopBackEdgeInvalidatesStaleIntervalRelationAndCongruence)
+	{
+		// Negative: variable modified on loop back-edge must NOT retain stale 1st-iteration value.
+		{
+			ProvedSource stale_iv = Prove(R"rhn(
+void bad_stale_loop_val(usize n) {
+    u64 x = 0;
+    for (usize i = 0; i < n; i++)
+    decreases n - i
+    {
+        assert x == 0;
+        x = 5;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(stale_iv.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(stale_iv.semantics.diagnostics));
+			ASSERT_TRUE(stale_iv.proof.checked);
+			EXPECT_FALSE(stale_iv.proof.complete);
+		}
+
+		// Negative: relation `a <= b` true on 1st iteration but broken on back-edge MUST be rejected.
+		{
+			ProvedSource stale_rel = Prove(R"rhn(
+void bad_stale_relation(usize n)
+requires n <= 100
+{
+    u64 a = 0;
+    u64 b = 1;
+    for (usize i = 0; i < n; i++)
+    invariant a <= 200
+    invariant b <= 200
+    decreases n - i
+    {
+        assert a <= b;
+        a = a + 2;
+        b = b + 1;
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(stale_rel.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(stale_rel.semantics.diagnostics));
+			ASSERT_TRUE(stale_rel.proof.checked);
+			EXPECT_FALSE(stale_rel.proof.complete);
+		}
+
+		// Negative: congruence parity broken on back-edge MUST NOT keep stale `x % 2 == 0` / strict gap.
+		{
+			ProvedSource stale_cong = Prove(R"rhn(
+void bad_stale_congruence(const u8[] buf, bool flip)
+requires buf.len % 4 == 0
+{
+    usize i = 0;
+    while (i < buf.len)
+    invariant i <= buf.len
+    decreases buf.len - i
+    {
+        u8 v = buf[i + 3];
+        _ = v;
+        if (flip) {
+            i = i + 1;
+        } else if (i + 4 <= buf.len) {
+            i = i + 4;
+        } else {
+            i = buf.len;
+        }
+    }
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(stale_cong.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(stale_cong.semantics.diagnostics));
+			ASSERT_TRUE(stale_cong.proof.checked);
+			EXPECT_FALSE(stale_cong.proof.complete);
+		}
+
+		// Positive: preserved 4-byte congruence stride proves modulo-4 slot & in-bounds access.
+		{
+			ProvedSource good_stride = Prove(R"rhn(
+u8 good_stride_loop(const u8[] buf)
+requires buf.len <= 1024
+{
+    u8[1] slot;
+    u8 acc = 0;
+    usize i = 0;
+    while (i + 4 <= buf.len)
+    invariant i <= buf.len
+    invariant i % 4 == 0
+    decreases buf.len - i
+    {
+        slot[i % 4] = buf[i];
+        wrapping {
+            acc = acc + buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3];
+        }
+        i = i + 4;
+    }
+    return acc;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(good_stride.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(good_stride.semantics.diagnostics));
+			ASSERT_TRUE(good_stride.proof.checked);
+			EXPECT_TRUE(good_stride.proof.complete) << ProofMessages(good_stride);
+		}
+	}
+
+	TEST(RheniumVerificationProver, BranchJoinSoundnessAcrossMultiChunkCowTables)
+	{
+		// Build a module with >70 distinct local variables spanning multiple 64-slot CowTable chunks.
+		// Chunk 0 variables stay untouched across `if/else` (testing shared-chunk fast-skip),
+		// while a late variable in chunk 1 diverges across branches (must join soundly!).
+		auto make_multi_chunk_source = [](const std::string& assertion)
+		{
+			std::string src = "u64 multi_chunk(bool cond, const u8[] arr)\n"
+			                  "requires arr.len == 50\n"
+			                  "{\n";
+			for (int i = 0; i < 72; ++i)
+				src += "    u64 v" + std::to_string(i) + " = " + std::to_string(i + 1) + ";\n";
+			src += "    u64 x = 1;\n"
+			       "    if (cond) {\n"
+			       "        x = 2;\n"
+			       "        v70 = 4;\n"
+			       "    } else {\n"
+			       "        x = 100;\n"
+			       "        v70 = 8;\n"
+			       "    }\n"
+			       "    " + assertion + "\n"
+			       "    return v0 + v70 + x + u64(arr[0]);\n"
+			       "}\n";
+			return src;
+		};
+
+		// Negative: diverged `x` in [2, 100] must NOT satisfy `x <= 50` or `arr[usize(x)]`.
+		{
+			ProvedSource bad_bound = Prove(make_multi_chunk_source("assert x <= 50;"));
+			ASSERT_FALSE(HasErrors(bad_bound.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_bound.semantics.diagnostics));
+			ASSERT_TRUE(bad_bound.proof.checked);
+			EXPECT_FALSE(bad_bound.proof.complete);
+
+			ProvedSource bad_idx = Prove(make_multi_chunk_source("u8 b = arr[usize(x)]; _ = b;"));
+			ASSERT_FALSE(HasErrors(bad_idx.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_idx.semantics.diagnostics));
+			ASSERT_TRUE(bad_idx.proof.checked);
+			EXPECT_FALSE(bad_idx.proof.complete);
+		}
+
+		// Negative: relational ordering holding on only one branch MUST NOT survive join.
+		{
+			ProvedSource bad_rel_join = Prove(R"rhn(
+void bad_rel_join(bool cond, u64 a, u64 b) {
+    u64 x = a;
+    u64 y = b;
+    if (cond) {
+        if (x > y) {
+            u64 t = x;
+            x = y;
+            y = t;
+        }
+    }
+    assert x <= y;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_rel_join.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_rel_join.semantics.diagnostics));
+			ASSERT_TRUE(bad_rel_join.proof.checked);
+			EXPECT_FALSE(bad_rel_join.proof.complete);
+		}
+
+		// Positive: untouched chunk-0 var `v0 == 1`, diverged chunk-1 `v70` in [4, 8] & even,
+		// and `x` in [2, 100] all join soundly.
+		{
+			ProvedSource ok_join = Prove(make_multi_chunk_source(
+				"assert v0 == 1 && v70 >= 4 && v70 <= 8 && v70 % 2 == 0 && x >= 2 && x <= 100;"
+			));
+			ASSERT_FALSE(HasErrors(ok_join.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_join.semantics.diagnostics));
+			ASSERT_TRUE(ok_join.proof.checked);
+			EXPECT_TRUE(ok_join.proof.complete) << ProofMessages(ok_join);
+		}
+	}
+
+	TEST(RheniumVerificationProver, AliasingSliceMutationAndSpecCallInvalidation)
+	{
+		// Negative (NO spec functions in module): mutating `a[i]` MUST invalidate stale `a[j]`
+		// when `i` and `j` may alias (exercises m_any_spec_call == false path + element_facts).
+		{
+			ProvedSource bad_alias = Prove(R"rhn(
+void bad_slice_alias(u64[] a, usize i, usize j)
+requires i < a.len && j < a.len
+requires a[j] == 0
+{
+    a[i] = 99;
+    assert a[j] == 0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_alias.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_alias.semantics.diagnostics));
+			ASSERT_TRUE(bad_alias.proof.checked);
+			EXPECT_FALSE(bad_alias.proof.complete);
+		}
+
+		// Positive: when `i != j` is proved, mutating `a[i]` preserves `a[j] == 0`.
+		{
+			ProvedSource ok_distinct = Prove(R"rhn(
+void ok_slice_distinct(u64[] a, usize i, usize j)
+requires i < a.len && j < a.len && i < j
+requires a[j] == 0
+{
+    a[i] = 99;
+    assert a[j] == 0;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_distinct.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_distinct.semantics.diagnostics));
+			ASSERT_TRUE(ok_distinct.proof.checked);
+			EXPECT_TRUE(ok_distinct.proof.complete) << ProofMessages(ok_distinct);
+		}
+
+		// Negative (WITH spec function): mutating slice `a[0]` MUST invalidate cached `SpecCall`
+		// fact about `first_elem(a)` (exercises kFlagHasSpecCall / m_any_spec_call == true!).
+		{
+			ProvedSource bad_spec = Prove(R"rhn(
+spec u64 first_elem(const u64[] a)
+requires a.len >= 1
+{
+    return a[0];
+}
+
+void bad_spec_invalidation(u64[] a)
+requires a.len >= 1
+requires first_elem(a) == 7
+{
+    a[0] = 42;
+    assert first_elem(a) == 7;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_spec.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_spec.semantics.diagnostics));
+			ASSERT_TRUE(bad_spec.proof.checked);
+			EXPECT_FALSE(bad_spec.proof.complete);
+		}
+	}
+
+	TEST(RheniumVerificationProver, DependsOnBloomFilterCollisionStress)
+	{
+		// Create 80 distinct local variables (guaranteed hash collisions mod 64 in TermArena's
+		// 64-bit place-dependency bloom filter!). Mutating `p_k` MUST invalidate compound facts
+		// referencing `p_k` (zero false negatives) while preserving facts on every other variable.
+		std::string base = "u64 bloom_stress(u64 unknown_val) {\n";
+		for (int i = 0; i < 80; ++i)
+			base += "    u64 p" + std::to_string(i) + " = 10;\n";
+		base += "    u64 s5 = p5 + 1;\n"
+		        "    u64 s69 = p69 + 1;\n"
+		        "    assert s5 == 11 && s69 == 11;\n"
+		        "    p5 = unknown_val;\n";
+
+		// Negative: after mutating `p5`, asserting `p5 == 10` MUST fail.
+		{
+			ProvedSource bad = Prove(base + "    assert p5 == 10;\n    return s69;\n}\n");
+			ASSERT_FALSE(HasErrors(bad.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad.semantics.diagnostics));
+			ASSERT_TRUE(bad.proof.checked);
+			EXPECT_FALSE(bad.proof.complete);
+		}
+
+		// Positive: every non-mutated variable (including mod-64 colliding `p69`) keeps its fact!
+		{
+			ProvedSource ok = Prove(
+				base + "    assert p0 == 10 && p69 == 10 && p79 == 10 && s69 == 11;\n"
+				       "    return p69 + s69;\n}\n"
+			);
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+			ASSERT_TRUE(ok.proof.checked);
+			EXPECT_TRUE(ok.proof.complete) << ProofMessages(ok);
+		}
+	}
+
+	TEST(RheniumVerificationProver, IntegerBoundaryNarrowingConvertWrappingAndDiamondDag)
+	{
+		// Negative integer boundary checks: INT64_MAX+1, INT64_MIN negation/underflow,
+		// UINT64_MAX+1, usize underflow, shift overflow, div-by-zero, rem-by-zero.
+		const std::vector<std::string> must_reject = {
+			"i64 f(i64 x) { return x + 1i64; }\n",
+			"i64 f(i64 x) { return -x; }\n",
+			"i64 f(i64 x) requires x <= 0i64 { return x - 1i64; }\n",
+			"u64 f(u64 x) { return x + 1u64; }\n",
+			"usize f(usize x) { return x - 1usize; }\n",
+			"u64 f(u32 s) requires s <= 64u32 { return 1u64 << s; }\n",
+			"i64 f(u32 s) requires s <= 63u32 { return 1i64 << s; }\n",
+			"u64 f(u64 a, u64 d) { return a / d; }\n",
+			"u64 f(u64 a, u64 d) { return a % d; }\n",
+			// Wrapping add MUST NOT be treated as exact affine `u32(a) + 1`.
+			R"rhn(
+void bad_wrapping_affine(u8 a) {
+    u8 x = 0u8;
+    wrapping { x = a + 1u8; }
+    assert u32(x) == u32(a) + 1u32;
+}
+)rhn",
+			// Narrowing convert after mutation: `u8(x)` when `x` may be 300 MUST NOT unwrap to `x`.
+			R"rhn(
+void bad_narrowing_after_mutate(bool big) {
+    u64 x = 100u64;
+    u8 a = u8(x);
+    assert u64(a) == x;
+    if (big) { x = 300u64; }
+    u8 b = 0u8;
+    wrapping { b = u8(x); }
+    assert u64(b) == x;
+}
+)rhn",
+		};
+		for (std::size_t idx = 0; idx < must_reject.size(); ++idx)
+		{
+			ProvedSource res = Prove(must_reject[idx]);
+			ASSERT_FALSE(HasErrors(res.parsed.diagnostics)) << "case " << idx;
+			ASSERT_FALSE(HasErrors(res.semantics.diagnostics)) << "case " << idx;
+			ASSERT_TRUE(res.proof.checked) << "case " << idx;
+			EXPECT_FALSE(res.proof.complete) << "case " << idx << " unexpectedly proved!";
+		}
+
+		// Positive: guarded boundaries, narrowing convert after interval refinement,
+		// scaled quotient comparison (kFlagHasConstDivide), and deep diamond DAG affine terms.
+		{
+			ProvedSource ok = Prove(R"rhn(
+u64 guarded_boundaries(i64 si, u64 ui, usize us, u32 sh, u64 d)
+requires si < 9223372036854775807i64 && si > -9223372036854775807i64
+requires ui < 18446744073709551615u64
+requires us > 0usize
+requires sh < 64u32
+requires d > 0u64
+{
+    i64 s1 = si + 1i64;
+    i64 s2 = -si;
+    u64 u1 = ui + 1u64;
+    usize u2 = us - 1usize;
+    u64 sh1 = 1u64 << sh;
+    u64 q = ui / d;
+    u64 r = ui % d;
+    _ = s1;
+    _ = s2;
+    _ = u2;
+    _ = sh1;
+    _ = q;
+    _ = r;
+    if (ui <= 200u64) {
+        u8 narrow = u8(ui);
+        assert u64(narrow) == ui;
+    }
+    return u1;
+}
+
+void scaled_quotient_order(u64 a, u64 b)
+requires a <= b && b <= 1000000u64
+{
+    u64 qa = (a / 4u64) * 4u64;
+    u64 qb = (b / 4u64) * 4u64;
+    assert qa <= qb;
+}
+
+u64 diamond_dag_affine(u64 x)
+requires x <= 1000u64
+{
+    u64 t1 = x + x;
+    u64 t2 = t1 + t1;
+    u64 t3 = t2 + t2;
+    u64 t4 = t3 + t3;
+    u64 t5 = t4 + t4;
+    u64 t6 = t5 + t5;
+    u64 t7 = t6 + t6;
+    u64 t8 = t7 + t7;
+    u64 t9 = t8 + t8;
+    u64 t10 = t9 + t9;
+    u64 t11 = t10 + t10;
+    u64 t12 = t11 + t11;
+    assert t12 <= 4096000u64;
+    assert t12 == t11 + t11;
+    return t12;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok.semantics.diagnostics));
+			ASSERT_TRUE(ok.proof.checked);
+			EXPECT_TRUE(ok.proof.complete) << ProofMessages(ok);
+		}
+	}
+
+	TEST(RheniumVerificationProver, MinimalTcbCertificateDeterminismAcrossRunsAndThreads)
+	{
+		const std::string src = R"rhn(
+u64 sum_pairs(const u8[] data)
+requires data.len <= 1024
+{
+    u64 total = 0;
+    usize i = 0;
+    while (i + 2 <= data.len)
+    invariant i <= data.len
+    invariant total <= u64(i) * 255u64
+    decreases data.len - i
+    {
+        u64 d0 = u64(data[i]);
+        u64 d1 = u64(data[i + 1]);
+        i = i + 2;
+        total = total + d0 + d1;
+    }
+    return total;
+}
+
+u64 clamp_range(u64 x, u64 lo, u64 hi)
+requires lo <= hi
+ensures result >= lo && result <= hi
+{
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+u8 bounded_lookup(const u8[] tbl, u64 key)
+requires tbl.len >= 16 && tbl.len <= 256
+{
+    u64 idx = key & 15u64;
+    return tbl[usize(idx)];
+}
+
+u64 mixed_branch_join(bool flag, u64 a)
+requires a <= 100u64
+ensures result <= 200u64
+{
+    u64 r = a;
+    if (flag) {
+        r = r + 50u64;
+    } else {
+        r = r + 100u64;
+    }
+    return r;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_TRUE(parsed.module);
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics));
+		VerificationBuildResult ir = BuildVerificationIR(*parsed.module, sem);
+		ASSERT_TRUE(ir.diagnostics.empty());
+
+		auto run_strict = [&](unsigned threads) -> std::vector<std::uint8_t>
+		{
+			ProofOptions opts;
+			opts.strict_kernel = true;
+			opts.max_threads   = threads;
+			VerificationProofResult pr = ProveVerificationIR(ir.module, opts);
+			EXPECT_TRUE(pr.checked);
+			EXPECT_TRUE(pr.supported);
+			EXPECT_TRUE(pr.complete);
+			EXPECT_EQ(pr.unresolved_count, 0u);
+			KernelVerifyOptions kopts;
+			kopts.strict_kernel = true;
+			KernelVerifyResult kr = VerifyProofCertificate(ir.module, pr.certificate, kopts);
+			EXPECT_EQ(kr.rejected_obligations, 0u);
+			EXPECT_EQ(kr.domain_step_present, 0u);
+			EXPECT_GT(kr.elementary_verified, 0u);
+			return SerializeProofCertificate(pr.certificate);
+		};
+
+		const std::vector<std::uint8_t> cert_1a = run_strict(1);
+		const std::vector<std::uint8_t> cert_1b = run_strict(1);
+		const std::vector<std::uint8_t> cert_4  = run_strict(4);
+		ASSERT_FALSE(cert_1a.empty());
+		EXPECT_EQ(cert_1a, cert_1b) << "Repeated single-thread runs produced different .rhcert bytes!";
+		EXPECT_EQ(cert_1a, cert_4) << "Single-thread vs 4-thread runs produced different .rhcert bytes!";
+	}
+
+	TEST(RheniumVerificationProver, NestedFloatConditionalQueryFrameIsolationAndSpecLengthInvalidation)
+	{
+		// Regression: length bounds keyed by a SpecCall
+		// (`less_than_length`, `at_most_length`, `minimum_lengths`) MUST be invalidated
+		// when the underlying slice region is mutated.
+		{
+			ProvedSource bad_spec_len = Prove(R"rhn(
+spec usize first_idx(const usize[] a)
+requires a.len >= 1
+{
+    return a[0];
+}
+
+void bad_spec_length_stale(usize[] a, const u8[] b, usize n)
+requires a.len >= 1
+requires first_idx(a) < b.len
+{
+    a[0] = n;
+    assert first_idx(a) < b.len;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_spec_len.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_spec_len.semantics.diagnostics));
+			ASSERT_TRUE(bad_spec_len.proof.checked);
+			EXPECT_FALSE(bad_spec_len.proof.complete);
+		}
+
+		// Regression: evaluating a branching
+		// float helper (`TermOperation::Conditional` inside `EvaluateFloatTerm`, which
+		// builds refined `then_facts`/`else_facts` and enters nested `BeginProofQuery`
+		// frames while an outer `ProofQueryCache` is live!) MUST NOT corrupt outer
+		// relation caches, edge indices, or allow false subtraction/ordering proofs!
+		{
+			ProvedSource bad_nested_float = Prove(R"rhn(
+float64 pick_float(u64 a, u64 b)
+requires a <= 1000 && b <= 1000
+{
+    if (a < b) {
+        return 0.0;
+    } else {
+        return float64(a - b);
+    }
+}
+
+u64 bad_after_float_cond(u64 a, u64 b)
+requires a <= 1000 && b <= 1000
+{
+    float64 f = pick_float(a, b);
+    bool cmp = f < float64(a);
+    u64 pick = cmp ? 1u64 : 2u64;
+    assert pick <= 5u64;
+    // `a >= b` holds ONLY inside the `else` arm of `pick_float`, NOT here!
+    return a - b;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_nested_float.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_nested_float.semantics.diagnostics));
+			ASSERT_TRUE(bad_nested_float.proof.checked);
+			EXPECT_FALSE(bad_nested_float.proof.complete);
+		}
+
+		// Positive companion: with `a >= b` guarded, both `pick_float` and `a - b` prove cleanly.
+		{
+			ProvedSource ok_nested_float = Prove(R"rhn(
+float64 pick_float_ok(u64 a, u64 b)
+requires a <= 1000 && b <= 1000
+{
+    if (a < b) {
+        return 0.0;
+    } else {
+        return float64(a - b);
+    }
+}
+
+u64 ok_after_float_cond(u64 a, u64 b)
+requires a <= 1000 && b <= 1000 && a >= b
+{
+    float64 f = pick_float_ok(a, b);
+    bool cmp = f < 1001.0;
+    u64 pick = cmp ? 1u64 : 2u64;
+    assert pick <= 5u64;
+    return a - b;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_nested_float.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_nested_float.semantics.diagnostics));
+			ASSERT_TRUE(ok_nested_float.proof.checked);
+			EXPECT_TRUE(ok_nested_float.proof.complete) << ProofMessages(ok_nested_float);
+		}
+
+		// Regression: congruence-tightened interval MUST
+		// still propagate across a single `less_equal` edge on subsequent reductions.
+		{
+			ProvedSource ok_cong_prop = Prove(R"rhn(
+void cong_propagates_le(u64 x, u64 y)
+requires x >= 1 && x <= 10 && x % 4 == 0 && x <= y
+{
+    assert y >= 4;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_cong_prop.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_cong_prop.semantics.diagnostics));
+			ASSERT_TRUE(ok_cong_prop.proof.checked);
+			EXPECT_TRUE(ok_cong_prop.proof.complete) << ProofMessages(ok_cong_prop);
+		}
+	}
+
+	TEST(RheniumVerificationProver, MemoryFactAndForallBoundInvalidationOnWrites)
+	{
+		auto has_unproved_kind = [](const VerificationProofResult& proof,
+		                            VerificationObligationKind     kind) -> bool
+		{
+			for (const VerificationObligationOutcome& o: proof.outcomes)
+				if (o.kind == kind && !o.proved)
+					return true;
+			return false;
+		};
+
+		// Regression (direct store path):
+		// `ensures a[0] < 10` stores `Element(a, 0)` facts in `intervals`; a subsequent
+		// write `a[0] = 250` MUST invalidate those facts so `needs_small(a)` fails on
+		// `RequiresClause`.
+		{
+			ProvedSource bad_store = Prove(R"rhn(
+void set_small(u8[] a)
+requires a.len == 1
+ensures a[0] < 10
+{ a[0] = 5; }
+
+u8 needs_small(u8[] a)
+requires a.len == 1
+requires a[0] < 10
+{ return a[0]; }
+
+u8 bad(u8[] a)
+requires a.len == 1
+{
+    set_small(a);
+    a[0] = 250;
+    return needs_small(a);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_store.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_store.semantics.diagnostics));
+			ASSERT_TRUE(bad_store.proof.checked);
+			EXPECT_FALSE(bad_store.proof.complete);
+			EXPECT_TRUE(has_unproved_kind(
+				bad_store.proof,
+				VerificationObligationKind::RequiresClause
+			));
+		}
+
+		// Regression (call WriteRegion effect path):
+		// a second callee that writes `a` MUST invalidate `Element(a, 0)` facts learned
+		// from `set_small(a)` so `needs_small(a)` fails on `RequiresClause`.
+		{
+			ProvedSource bad_call = Prove(R"rhn(
+void set_small(u8[] a)
+requires a.len == 1
+ensures a[0] < 10
+{ a[0] = 5; }
+
+void set_large(u8[] a)
+requires a.len == 1
+{ a[0] = 250; }
+
+u8 needs_small(u8[] a)
+requires a.len == 1
+requires a[0] < 10
+{ return a[0]; }
+
+u8 bad_call(u8[] a)
+requires a.len == 1
+{
+    set_small(a);
+    set_large(a);
+    return needs_small(a);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_call.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_call.semantics.diagnostics));
+			ASSERT_TRUE(bad_call.proof.checked);
+			EXPECT_FALSE(bad_call.proof.complete);
+			EXPECT_TRUE(has_unproved_kind(
+				bad_call.proof,
+				VerificationObligationKind::RequiresClause
+			));
+		}
+
+		// Positive control for P0-A: without any intervening write to `a`,
+		// `ensures a[0] < 10` proves `needs_small(a)` completely.
+		{
+			ProvedSource ok_no_write = Prove(R"rhn(
+void set_small(u8[] a)
+requires a.len == 1
+ensures a[0] < 10
+{ a[0] = 5; }
+
+u8 needs_small(u8[] a)
+requires a.len == 1
+requires a[0] < 10
+{ return a[0]; }
+
+u8 ok_call(u8[] a)
+requires a.len == 1
+{
+    set_small(a);
+    return needs_small(a);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_no_write.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_no_write.semantics.diagnostics));
+			ASSERT_TRUE(ok_no_write.proof.checked);
+			EXPECT_TRUE(ok_no_write.proof.complete) << ProofMessages(ok_no_write);
+		}
+
+		// Positive non-aliasing control for P0-A: writing a `noalias` slice `b`
+		// preserves `Element(a, 0)` facts learned from `set_small(a)`.
+		{
+			ProvedSource ok_disjoint = Prove(R"rhn(
+void set_small(u8[] a)
+requires a.len == 1
+ensures a[0] < 10
+{ a[0] = 5; }
+
+u8 needs_small(u8[] a)
+requires a.len == 1
+requires a[0] < 10
+{ return a[0]; }
+
+u8 ok_disjoint(noalias u8[] a, noalias u8[] b)
+requires a.len == 1 && b.len == 1
+{
+    set_small(a);
+    b[0] = 250;
+    return needs_small(a);
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_disjoint.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_disjoint.semantics.diagnostics));
+			ASSERT_TRUE(ok_disjoint.proof.checked);
+			EXPECT_TRUE(ok_disjoint.proof.complete) << ProofMessages(ok_disjoint);
+		}
+
+		// Regression (SpecCall in forall bound):
+		// mutating `a[0]` changes `first_idx(a)`, so `forall (i in 0..first_idx(a)) i < k`
+		// MUST be invalidated and fail!
+		{
+			ProvedSource bad_bound_spec = Prove(R"rhn(
+spec usize first_idx(const usize[] a)
+requires a.len >= 1
+{ return a[0]; }
+
+void bad_bound(usize[] a, usize n, usize k)
+requires a.len >= 1
+requires forall (usize i in 0..first_idx(a)) i < k
+{
+    a[0] = n;
+    assert forall (usize i in 0..first_idx(a)) i < k;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_bound_spec.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_bound_spec.semantics.diagnostics));
+			ASSERT_TRUE(bad_bound_spec.proof.checked);
+			EXPECT_FALSE(bad_bound_spec.proof.complete);
+		}
+
+		// Regression (Element in forall bound):
+		// mutating `a[0]` changes `a[0]`, so `forall (i in 0..a[0]) i < k` MUST fail!
+		{
+			ProvedSource bad_bound_elem = Prove(R"rhn(
+void bad_bound_elem(usize[] a, usize n, usize k)
+requires a.len >= 1
+requires forall (usize i in 0..a[0]) i < k
+{
+    a[0] = n;
+    assert forall (usize i in 0..a[0]) i < k;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(bad_bound_elem.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(bad_bound_elem.semantics.diagnostics));
+			ASSERT_TRUE(bad_bound_elem.proof.checked);
+			EXPECT_FALSE(bad_bound_elem.proof.complete);
+		}
+
+		// Positive control for P0-B: without writing `a`, the `forall` with `first_idx(a)`
+		// upper bound still proves cleanly.
+		{
+			ProvedSource ok_bound_spec = Prove(R"rhn(
+spec usize first_idx(const usize[] a)
+requires a.len >= 1
+{ return a[0]; }
+
+void ok_bound(const usize[] a, usize k)
+requires a.len >= 1
+requires forall (usize i in 0..first_idx(a)) i < k
+{
+    assert forall (usize i in 0..first_idx(a)) i < k;
+}
+)rhn");
+			ASSERT_FALSE(HasErrors(ok_bound_spec.parsed.diagnostics));
+			ASSERT_FALSE(HasErrors(ok_bound_spec.semantics.diagnostics));
+			ASSERT_TRUE(ok_bound_spec.proof.checked);
+			EXPECT_TRUE(ok_bound_spec.proof.complete) << ProofMessages(ok_bound_spec);
 		}
 	}
 }  // namespace

@@ -57,6 +57,319 @@ namespace Rhenium
 				HashByte(h, static_cast<std::uint8_t>((v >> (i * 8u)) & 0xffu));
 		}
 
+		// High-throughput FIPS 180-4 SHA-256 (bit-exact with Rhenium::Sha256).
+		// Under `-Oz` (WASM kernel), delegates to Rhenium::Sha256 to preserve tiny code size.
+#if !defined(__OPTIMIZE_SIZE__)
+		static constexpr std::uint32_t kSha256RoundK[64] = {
+			0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+			0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+			0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+			0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+			0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+			0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+			0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+			0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+			0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+			0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+			0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+		};
+
+		static inline std::uint32_t ShaRotr32(std::uint32_t x, unsigned n) noexcept
+		{
+			return (x >> n) | (x << (32u - n));
+		}
+
+		static inline std::uint32_t ShaLoadBe32(const std::uint8_t* p) noexcept
+		{
+			std::uint32_t v = 0;
+			std::memcpy(&v, p, 4u);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+			return __builtin_bswap32(v);
+#else
+			return (static_cast<std::uint32_t>(p[0]) << 24u)
+			     | (static_cast<std::uint32_t>(p[1]) << 16u)
+			     | (static_cast<std::uint32_t>(p[2]) << 8u)
+			     | static_cast<std::uint32_t>(p[3]);
+#endif
+		}
+
+#define RHN_SHA256_ROUND(a, b, c, d, e, f, g, hh, kw)                                          \
+	do                                                                                         \
+	{                                                                                          \
+		const std::uint32_t _s1 = ShaRotr32((e), 6) ^ ShaRotr32((e), 11) ^ ShaRotr32((e), 25); \
+		const std::uint32_t _ch = ((e) & (f)) ^ ((~(e)) & (g));                                \
+		const std::uint32_t _t1 = (hh) + _s1 + _ch + (kw);                                     \
+		const std::uint32_t _s0 = ShaRotr32((a), 2) ^ ShaRotr32((a), 13) ^ ShaRotr32((a), 22); \
+		const std::uint32_t _mj = ((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c));                     \
+		(d) += _t1;                                                                            \
+		(hh) = _t1 + _s0 + _mj;                                                                \
+	} while (0)
+
+#define RHN_SHA256_WSTEP(j)                                                                 \
+	(w[(j) & 15u] += (ShaRotr32(w[((j) + 1u) & 15u], 7) ^ ShaRotr32(w[((j) + 1u) & 15u], 18) \
+	                  ^ (w[((j) + 1u) & 15u] >> 3))                                          \
+	               + w[((j) + 9u) & 15u]                                                     \
+	               + (ShaRotr32(w[((j) + 14u) & 15u], 17) ^ ShaRotr32(w[((j) + 14u) & 15u], 19) \
+	                  ^ (w[((j) + 14u) & 15u] >> 10)))
+
+#define RHN_SHA256_R8_INIT(r)                                                               \
+	RHN_SHA256_ROUND(a, b, c, d, e, f, g, hh, kSha256RoundK[(r) + 0u] + w[(r) + 0u]);       \
+	RHN_SHA256_ROUND(hh, a, b, c, d, e, f, g, kSha256RoundK[(r) + 1u] + w[(r) + 1u]);       \
+	RHN_SHA256_ROUND(g, hh, a, b, c, d, e, f, kSha256RoundK[(r) + 2u] + w[(r) + 2u]);       \
+	RHN_SHA256_ROUND(f, g, hh, a, b, c, d, e, kSha256RoundK[(r) + 3u] + w[(r) + 3u]);       \
+	RHN_SHA256_ROUND(e, f, g, hh, a, b, c, d, kSha256RoundK[(r) + 4u] + w[(r) + 4u]);       \
+	RHN_SHA256_ROUND(d, e, f, g, hh, a, b, c, kSha256RoundK[(r) + 5u] + w[(r) + 5u]);       \
+	RHN_SHA256_ROUND(c, d, e, f, g, hh, a, b, kSha256RoundK[(r) + 6u] + w[(r) + 6u]);       \
+	RHN_SHA256_ROUND(b, c, d, e, f, g, hh, a, kSha256RoundK[(r) + 7u] + w[(r) + 7u])
+
+#define RHN_SHA256_R8_EXT(r)                                                                \
+	RHN_SHA256_ROUND(a, b, c, d, e, f, g, hh, kSha256RoundK[(r) + 0u] + RHN_SHA256_WSTEP((r) + 0u)); \
+	RHN_SHA256_ROUND(hh, a, b, c, d, e, f, g, kSha256RoundK[(r) + 1u] + RHN_SHA256_WSTEP((r) + 1u)); \
+	RHN_SHA256_ROUND(g, hh, a, b, c, d, e, f, kSha256RoundK[(r) + 2u] + RHN_SHA256_WSTEP((r) + 2u)); \
+	RHN_SHA256_ROUND(f, g, hh, a, b, c, d, e, kSha256RoundK[(r) + 3u] + RHN_SHA256_WSTEP((r) + 3u)); \
+	RHN_SHA256_ROUND(e, f, g, hh, a, b, c, d, kSha256RoundK[(r) + 4u] + RHN_SHA256_WSTEP((r) + 4u)); \
+	RHN_SHA256_ROUND(d, e, f, g, hh, a, b, c, kSha256RoundK[(r) + 5u] + RHN_SHA256_WSTEP((r) + 5u)); \
+	RHN_SHA256_ROUND(c, d, e, f, g, hh, a, b, kSha256RoundK[(r) + 6u] + RHN_SHA256_WSTEP((r) + 6u)); \
+	RHN_SHA256_ROUND(b, c, d, e, f, g, hh, a, kSha256RoundK[(r) + 7u] + RHN_SHA256_WSTEP((r) + 7u))
+
+#define RHN_SHA256_BLOCKS_BODY()                                                            \
+	std::uint32_t h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3];                               \
+	std::uint32_t h4 = h[4], h5 = h[5], h6 = h[6], h7 = h[7];                               \
+	for (std::size_t bi = 0u; bi < n_blocks; ++bi)                                          \
+	{                                                                                       \
+		const std::uint8_t* const blk = data + bi * 64u;                                    \
+		std::uint32_t             w[16];                                                    \
+		for (unsigned i = 0u; i < 16u; ++i)                                                 \
+			w[i] = ShaLoadBe32(blk + i * 4u);                                               \
+		std::uint32_t a = h0, b = h1, c = h2, d = h3;                                       \
+		std::uint32_t e = h4, f = h5, g = h6, hh = h7;                                      \
+		RHN_SHA256_R8_INIT(0u);                                                             \
+		RHN_SHA256_R8_INIT(8u);                                                             \
+		RHN_SHA256_R8_EXT(16u);                                                             \
+		RHN_SHA256_R8_EXT(24u);                                                             \
+		RHN_SHA256_R8_EXT(32u);                                                             \
+		RHN_SHA256_R8_EXT(40u);                                                             \
+		RHN_SHA256_R8_EXT(48u);                                                             \
+		RHN_SHA256_R8_EXT(56u);                                                             \
+		h0 += a;                                                                            \
+		h1 += b;                                                                            \
+		h2 += c;                                                                            \
+		h3 += d;                                                                            \
+		h4 += e;                                                                            \
+		h5 += f;                                                                            \
+		h6 += g;                                                                            \
+		h7 += hh;                                                                           \
+	}                                                                                       \
+	h[0] = h0;                                                                              \
+	h[1] = h1;                                                                              \
+	h[2] = h2;                                                                              \
+	h[3] = h3;                                                                              \
+	h[4] = h4;                                                                              \
+	h[5] = h5;                                                                              \
+	h[6] = h6;                                                                              \
+	h[7] = h7
+
+		void KernelSha256BlocksScalar(
+			std::uint32_t       h[8],
+			const std::uint8_t* data,
+			std::size_t         n_blocks
+		) noexcept
+		{
+			RHN_SHA256_BLOCKS_BODY();
+		}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+		__attribute__((target("bmi,bmi2"))) void KernelSha256BlocksBmi2(
+			std::uint32_t       h[8],
+			const std::uint8_t* data,
+			std::size_t         n_blocks
+		) noexcept
+		{
+			RHN_SHA256_BLOCKS_BODY();
+		}
+#endif
+
+#undef RHN_SHA256_BLOCKS_BODY
+#undef RHN_SHA256_R8_EXT
+#undef RHN_SHA256_R8_INIT
+#undef RHN_SHA256_WSTEP
+#undef RHN_SHA256_ROUND
+#endif
+
+		std::array<std::uint8_t, 32> KernelSha256(const std::uint8_t* data, std::size_t size)
+		{
+#if defined(__OPTIMIZE_SIZE__)
+			return Sha256(data, size);
+#else
+			std::uint32_t h[8] = {
+				0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+				0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+			};
+			auto compress = [&](const std::uint8_t* p, std::size_t n_blocks) noexcept
+			{
+				if (n_blocks == 0u)
+					return;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+				static const bool kUseBmi2 =
+					__builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2");
+				if (kUseBmi2)
+				{
+					KernelSha256BlocksBmi2(h, p, n_blocks);
+					return;
+				}
+#endif
+				KernelSha256BlocksScalar(h, p, n_blocks);
+			};
+
+			const std::size_t full_blocks = size / 64u;
+			compress(data, full_blocks);
+
+			std::uint8_t      tail[128] = {};
+			const std::size_t rem       = size - full_blocks * 64u;
+			if (rem > 0u)
+				std::memcpy(tail, data + full_blocks * 64u, rem);
+			tail[rem]                     = 0x80u;
+			const std::size_t tail_blocks = rem < 56u ? 1u : 2u;
+			const std::size_t total_len   = tail_blocks * 64u;
+			const std::uint64_t bit_len   = static_cast<std::uint64_t>(size) * 8u;
+			for (unsigned i = 0u; i < 8u; ++i)
+				tail[total_len - 1u - i] = static_cast<std::uint8_t>((bit_len >> (i * 8u)) & 0xffu);
+			compress(tail, tail_blocks);
+
+			std::array<std::uint8_t, 32> out{};
+			for (unsigned i = 0u; i < 8u; ++i)
+			{
+				out[i * 4u + 0u] = static_cast<std::uint8_t>((h[i] >> 24u) & 0xffu);
+				out[i * 4u + 1u] = static_cast<std::uint8_t>((h[i] >> 16u) & 0xffu);
+				out[i * 4u + 2u] = static_cast<std::uint8_t>((h[i] >> 8u) & 0xffu);
+				out[i * 4u + 3u] = static_cast<std::uint8_t>(h[i] & 0xffu);
+			}
+			return out;
+#endif
+		}
+
+		// Contiguous sorted vector-backed map eliminating per-entry heap-node churn
+		// in `IrProvenanceAnalyzer::IrState` (single memcpy on state copy, O(|a|+|b|) merge join).
+		template <typename K, typename V>
+		class FlatSortedMap
+		{
+		public:
+			using value_type     = std::pair<K, V>;
+			using iterator       = typename std::vector<value_type>::iterator;
+			using const_iterator = typename std::vector<value_type>::const_iterator;
+
+			bool           empty() const noexcept { return m_data.empty(); }
+			std::size_t    size() const noexcept { return m_data.size(); }
+			void           clear() noexcept { m_data.clear(); }
+			void           reserve(std::size_t n) { m_data.reserve(n); }
+			iterator       begin() noexcept { return m_data.begin(); }
+			iterator       end() noexcept { return m_data.end(); }
+			const_iterator begin() const noexcept { return m_data.begin(); }
+			const_iterator end() const noexcept { return m_data.end(); }
+
+			const_iterator find(K key) const noexcept
+			{
+				const value_type* const p  = m_data.data();
+				std::size_t             lo = 0u;
+				std::size_t             hi = m_data.size();
+				while (lo < hi)
+				{
+					const std::size_t mid = lo + ((hi - lo) >> 1u);
+					if (p[mid].first < key)
+						lo = mid + 1u;
+					else
+						hi = mid;
+				}
+				if (lo < m_data.size() && p[lo].first == key)
+					return m_data.begin() + static_cast<std::ptrdiff_t>(lo);
+				return m_data.end();
+			}
+
+			iterator find(K key) noexcept
+			{
+				const const_iterator cit = static_cast<const FlatSortedMap*>(this)->find(key);
+				return m_data.begin() + (cit - m_data.cbegin());
+			}
+
+			std::size_t count(K key) const noexcept { return find(key) != end() ? 1u : 0u; }
+
+			V& operator[](K key)
+			{
+				if (!m_data.empty())
+				{
+					if (m_data.back().first == key)
+						return m_data.back().second;
+					if (m_data.back().first < key)
+					{
+						m_data.emplace_back(key, V{});
+						return m_data.back().second;
+					}
+				}
+				const value_type* const p  = m_data.data();
+				std::size_t             lo = 0u;
+				std::size_t             hi = m_data.size();
+				while (lo < hi)
+				{
+					const std::size_t mid = lo + ((hi - lo) >> 1u);
+					if (p[mid].first < key)
+						lo = mid + 1u;
+					else
+						hi = mid;
+				}
+				if (lo < m_data.size() && m_data[lo].first == key)
+					return m_data[lo].second;
+				auto it = m_data.emplace(
+					m_data.begin() + static_cast<std::ptrdiff_t>(lo), key, V{}
+				);
+				return it->second;
+			}
+
+			void append_sorted(K key, const V& val) { m_data.emplace_back(key, val); }
+
+			std::pair<iterator, bool> emplace(K key, const V& val)
+			{
+				if (!m_data.empty() && m_data.back().first < key)
+				{
+					m_data.emplace_back(key, val);
+					return {m_data.end() - 1, true};
+				}
+				const value_type* const p  = m_data.data();
+				std::size_t             lo = 0u;
+				std::size_t             hi = m_data.size();
+				while (lo < hi)
+				{
+					const std::size_t mid = lo + ((hi - lo) >> 1u);
+					if (p[mid].first < key)
+						lo = mid + 1u;
+					else
+						hi = mid;
+				}
+				if (lo < m_data.size() && m_data[lo].first == key)
+					return {m_data.begin() + static_cast<std::ptrdiff_t>(lo), false};
+				auto it = m_data.emplace(
+					m_data.begin() + static_cast<std::ptrdiff_t>(lo), key, val
+				);
+				return {it, true};
+			}
+
+			std::size_t erase(K key)
+			{
+				auto it = find(key);
+				if (it == m_data.end())
+					return 0u;
+				m_data.erase(it);
+				return 1u;
+			}
+
+			iterator erase(iterator it) { return m_data.erase(it); }
+
+			bool operator==(const FlatSortedMap& o) const { return m_data == o.m_data; }
+			bool operator!=(const FlatSortedMap& o) const { return m_data != o.m_data; }
+
+		private:
+			std::vector<value_type> m_data;
+		};
+
 		inline bool CheckedAdd128(KernelInt128 a, KernelInt128 b, KernelInt128& out) noexcept
 		{
 			return !__builtin_add_overflow(a, b, &out);
@@ -1680,6 +1993,101 @@ namespace Rhenium
 			}
 		};
 
+		class FlatObligationKeySet
+		{
+		public:
+			void Reserve(std::size_t expected)
+			{
+				std::size_t cap = 16u;
+				while (cap < (std::size_t{1} << 24) && cap * 7u < expected * 10u + 10u)
+					cap <<= 1u;
+				if (cap > m_slots.size())
+					Rehash(cap);
+			}
+
+			bool Contains(const ObligationKey& key) const noexcept
+			{
+				if (m_slots.empty())
+					return false;
+				const std::size_t mask = m_slots.size() - 1u;
+				std::size_t       pos  = HashKey(key) & mask;
+				for (;;)
+				{
+					const Slot& s = m_slots[pos];
+					if (!s.occupied)
+						return false;
+					if (s.key == key)
+						return true;
+					pos = (pos + 1u) & mask;
+				}
+			}
+
+			bool Insert(const ObligationKey& key)
+			{
+				if (m_slots.empty())
+					Rehash(16u);
+				else if ((m_size + 1u) * 10u >= m_slots.size() * 7u)
+					Rehash(m_slots.size() << 1u);
+				const std::size_t mask = m_slots.size() - 1u;
+				std::size_t       pos  = HashKey(key) & mask;
+				for (;;)
+				{
+					Slot& s = m_slots[pos];
+					if (!s.occupied)
+					{
+						s.occupied = true;
+						s.key      = key;
+						++m_size;
+						return true;
+					}
+					if (s.key == key)
+						return false;
+					pos = (pos + 1u) & mask;
+				}
+			}
+
+		private:
+			struct Slot
+			{
+				ObligationKey key;
+				bool          occupied = false;
+			};
+
+			static inline std::size_t HashKey(const ObligationKey& k) noexcept
+			{
+				auto mix = [](std::uint64_t x) noexcept -> std::uint64_t
+				{
+					x += 0x9e3779b97f4a7c15ULL;
+					x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+					x = (x ^ (x >> 27u)) * 0x94d049bb133111ebULL;
+					return x ^ (x >> 31u);
+				};
+				std::uint64_t h = mix((static_cast<std::uint64_t>(k.fn) << 32u) | k.inst);
+				h               = mix(h ^ static_cast<std::uint64_t>(k.clause_index));
+				h               = mix(h ^ static_cast<std::uint64_t>(k.kind));
+				return static_cast<std::size_t>(h);
+			}
+
+			void Rehash(std::size_t new_cap)
+			{
+				std::vector<Slot> next(new_cap);
+				const std::size_t mask = new_cap - 1u;
+				for (const Slot& s: m_slots)
+				{
+					if (!s.occupied)
+						continue;
+					std::size_t pos = HashKey(s.key) & mask;
+					while (next[pos].occupied)
+						pos = (pos + 1u) & mask;
+					next[pos] = s;
+				}
+				m_slots.swap(next);
+			}
+
+			std::vector<Slot> m_slots;
+			std::size_t       m_size = 0u;
+		};
+
 		std::vector<bool> ComputeReachableBlocks(const VerificationFunction& fn)
 		{
 			std::vector<bool> reachable(fn.blocks.size(), false);
@@ -1719,17 +2127,30 @@ namespace Rhenium
 		class ByteWriter
 		{
 		public:
+			void Reserve(std::size_t n) { m_buf.reserve(n); }
 			void U8(std::uint8_t v) { m_buf.push_back(v); }
 			void Bool(bool v) { U8(v ? 1u : 0u); }
 			void U32(std::uint32_t v)
 			{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				const std::size_t off = m_buf.size();
+				m_buf.resize(off + 4u);
+				std::memcpy(m_buf.data() + off, &v, 4u);
+#else
 				for (unsigned i = 0; i < 4; ++i)
 					U8(static_cast<std::uint8_t>((v >> (i * 8u)) & 0xffu));
+#endif
 			}
 			void U64(std::uint64_t v)
 			{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				const std::size_t off = m_buf.size();
+				m_buf.resize(off + 8u);
+				std::memcpy(m_buf.data() + off, &v, 8u);
+#else
 				for (unsigned i = 0; i < 8; ++i)
 					U8(static_cast<std::uint8_t>((v >> (i * 8u)) & 0xffu));
+#endif
 			}
 			void Bytes32(const std::array<std::uint8_t, 32>& bytes)
 			{
@@ -1737,9 +2158,11 @@ namespace Rhenium
 			}
 			void I128(KernelInt128 v)
 			{
-				const KernelUInt128 u = static_cast<KernelUInt128>(v);
-				U64(static_cast<std::uint64_t>(u));
-				U64(static_cast<std::uint64_t>(u >> 64u));
+				const KernelUInt128 u  = static_cast<KernelUInt128>(v);
+				const std::uint64_t lo = static_cast<std::uint64_t>(u);
+				const std::uint64_t hi = static_cast<std::uint64_t>(u >> 64u);
+				U64(lo);
+				U64(hi);
 			}
 			void Double(double d)
 			{
@@ -1785,37 +2208,80 @@ namespace Rhenium
 				: m_data(data), m_size(size)
 			{
 			}
-			bool Ok() const { return !m_error; }
-			bool AtEnd() const { return m_pos == m_size; }
+			bool Ok() const noexcept { return !m_error; }
+			bool AtEnd() const noexcept { return m_pos == m_size; }
 
-			std::uint8_t U8()
+			static inline std::uint32_t LoadU32Unchecked(const std::uint8_t* p) noexcept
 			{
-				if (m_pos + 1 > m_size)
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				std::uint32_t v = 0;
+				std::memcpy(&v, p, 4u);
+				return v;
+#else
+				return static_cast<std::uint32_t>(p[0])
+				     | (static_cast<std::uint32_t>(p[1]) << 8u)
+				     | (static_cast<std::uint32_t>(p[2]) << 16u)
+				     | (static_cast<std::uint32_t>(p[3]) << 24u);
+#endif
+			}
+
+			static inline std::uint64_t LoadU64Unchecked(const std::uint8_t* p) noexcept
+			{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				std::uint64_t v = 0;
+				std::memcpy(&v, p, 8u);
+				return v;
+#else
+				return static_cast<std::uint64_t>(LoadU32Unchecked(p))
+				     | (static_cast<std::uint64_t>(LoadU32Unchecked(p + 4u)) << 32u);
+#endif
+			}
+
+			static inline KernelInt128 LoadI128Unchecked(const std::uint8_t* p) noexcept
+			{
+				const std::uint64_t lo = LoadU64Unchecked(p);
+				const std::uint64_t hi = LoadU64Unchecked(p + 8u);
+				return static_cast<KernelInt128>(
+					static_cast<KernelUInt128>(lo) | (static_cast<KernelUInt128>(hi) << 64u)
+				);
+			}
+
+			std::uint8_t U8() noexcept
+			{
+				if (__builtin_expect(m_error || m_size - m_pos < 1u, 0))
 				{
 					m_error = true;
 					return 0;
 				}
 				return m_data[m_pos++];
 			}
-			bool Bool() { return U8() != 0; }
-			std::uint32_t U32()
+			bool Bool() noexcept { return U8() != 0; }
+			std::uint32_t U32() noexcept
 			{
-				std::uint32_t v = 0;
-				for (unsigned i = 0; i < 4; ++i)
-					v |= static_cast<std::uint32_t>(U8()) << (i * 8u);
+				if (__builtin_expect(m_error || m_size - m_pos < 4u, 0))
+				{
+					m_error = true;
+					return 0;
+				}
+				const std::uint32_t v = LoadU32Unchecked(m_data + m_pos);
+				m_pos += 4u;
 				return v;
 			}
-			std::uint64_t U64()
+			std::uint64_t U64() noexcept
 			{
-				std::uint64_t v = 0;
-				for (unsigned i = 0; i < 8; ++i)
-					v |= static_cast<std::uint64_t>(U8()) << (i * 8u);
+				if (__builtin_expect(m_error || m_size - m_pos < 8u, 0))
+				{
+					m_error = true;
+					return 0;
+				}
+				const std::uint64_t v = LoadU64Unchecked(m_data + m_pos);
+				m_pos += 8u;
 				return v;
 			}
-			std::array<std::uint8_t, 32> Bytes32()
+			std::array<std::uint8_t, 32> Bytes32() noexcept
 			{
 				std::array<std::uint8_t, 32> out{};
-				if (m_error || 32u > m_size - m_pos)
+				if (__builtin_expect(m_error || 32u > m_size - m_pos, 0))
 				{
 					m_error = true;
 					return out;
@@ -1824,15 +2290,18 @@ namespace Rhenium
 				m_pos += 32u;
 				return out;
 			}
-			KernelInt128 I128()
+			KernelInt128 I128() noexcept
 			{
-				const std::uint64_t lo = U64();
-				const std::uint64_t hi = U64();
-				return static_cast<KernelInt128>(
-					static_cast<KernelUInt128>(lo) | (static_cast<KernelUInt128>(hi) << 64u)
-				);
+				if (__builtin_expect(m_error || m_size - m_pos < 16u, 0))
+				{
+					m_error = true;
+					return 0;
+				}
+				const KernelInt128 v = LoadI128Unchecked(m_data + m_pos);
+				m_pos += 16u;
+				return v;
 			}
-			double Double()
+			double Double() noexcept
 			{
 				const std::uint64_t bits = U64();
 				double              d    = 0.0;
@@ -1842,7 +2311,7 @@ namespace Rhenium
 			std::string String()
 			{
 				const std::uint32_t len = U32();
-				if (m_error || len > m_size - m_pos)
+				if (__builtin_expect(m_error || len > m_size - m_pos, 0))
 				{
 					m_error = true;
 					return {};
@@ -1851,34 +2320,106 @@ namespace Rhenium
 				m_pos += len;
 				return out;
 			}
-			SourceSpan Span()
+			SourceSpan Span() noexcept
 			{
 				SourceSpan sp;
-				sp.begin.offset = static_cast<std::size_t>(U64());
-				sp.begin.line   = U32();
-				sp.begin.column = U32();
-				sp.end.offset   = static_cast<std::size_t>(U64());
-				sp.end.line     = U32();
-				sp.end.column   = U32();
+				if (__builtin_expect(m_error || m_size - m_pos < 32u, 0))
+				{
+					m_error = true;
+					return sp;
+				}
+				const std::uint8_t* const p = m_data + m_pos;
+				sp.begin.offset             = static_cast<std::size_t>(LoadU64Unchecked(p + 0u));
+				sp.begin.line               = LoadU32Unchecked(p + 8u);
+				sp.begin.column             = LoadU32Unchecked(p + 12u);
+				sp.end.offset               = static_cast<std::size_t>(LoadU64Unchecked(p + 16u));
+				sp.end.line                 = LoadU32Unchecked(p + 24u);
+				sp.end.column               = LoadU32Unchecked(p + 28u);
+				m_pos += 32u;
 				return sp;
+			}
+			void ReadU32Vec(std::uint32_t n, std::vector<std::uint32_t>& out)
+			{
+				const std::size_t need = static_cast<std::size_t>(n) * 4u;
+				if (__builtin_expect(m_error || need > m_size - m_pos, 0))
+				{
+					m_error = true;
+					return;
+				}
+				out.resize(n);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if (need > 0u)
+					std::memcpy(out.data(), m_data + m_pos, need);
+#else
+				const std::uint8_t* p = m_data + m_pos;
+				for (std::uint32_t i = 0; i < n; ++i, p += 4u)
+					out[i] = LoadU32Unchecked(p);
+#endif
+				m_pos += need;
+			}
+			void ReadU64Vec(std::uint32_t n, std::vector<std::uint64_t>& out)
+			{
+				const std::size_t need = static_cast<std::size_t>(n) * 8u;
+				if (__builtin_expect(m_error || need > m_size - m_pos, 0))
+				{
+					m_error = true;
+					return;
+				}
+				out.resize(n);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+				if (need > 0u)
+					std::memcpy(out.data(), m_data + m_pos, need);
+#else
+				const std::uint8_t* p = m_data + m_pos;
+				for (std::uint32_t i = 0; i < n; ++i, p += 8u)
+					out[i] = LoadU64Unchecked(p);
+#endif
+				m_pos += need;
+			}
+			void ReadTermPairs(
+				std::uint32_t                                        n,
+				std::vector<std::pair<std::uint32_t, KernelInt128>>& out
+			)
+			{
+				const std::size_t need = static_cast<std::size_t>(n) * 20u;
+				if (__builtin_expect(m_error || need > m_size - m_pos, 0))
+				{
+					m_error = true;
+					return;
+				}
+				out.resize(n);
+				const std::uint8_t* p = m_data + m_pos;
+				for (std::uint32_t i = 0; i < n; ++i, p += 20u)
+				{
+					out[i].first  = LoadU32Unchecked(p);
+					out[i].second = LoadI128Unchecked(p + 4u);
+				}
+				m_pos += need;
 			}
 			KernelLinearConstraint Constraint()
 			{
 				KernelLinearConstraint c;
 				const std::uint32_t    n = U32();
-				if (m_error || n > 1024)
+				if (__builtin_expect(m_error || n > 1024u, 0))
 				{
 					m_error = true;
 					return c;
 				}
-				c.terms.reserve(n);
-				for (std::uint32_t i = 0; i < n; ++i)
+				const std::size_t need = static_cast<std::size_t>(n) * 20u + 16u;
+				if (__builtin_expect(need > m_size - m_pos, 0))
 				{
-					const std::uint32_t v     = U32();
-					const KernelInt128  coeff = I128();
-					c.terms.emplace_back(v, coeff);
+					m_error = true;
+					return c;
 				}
-				c.rhs = I128();
+				c.terms.resize(n);
+				const std::uint8_t* p = m_data + m_pos;
+				for (std::uint32_t i = 0; i < n; ++i, p += 20u)
+				{
+					c.terms[i].first  = LoadU32Unchecked(p);
+					c.terms[i].second = LoadI128Unchecked(p + 4u);
+				}
+				c.rhs = LoadI128Unchecked(p);
+				m_pos += need;
 				return c;
 			}
 
@@ -2304,24 +2845,43 @@ namespace Rhenium
 			}
 		}
 
-		bool LinearConstraintImpliedBySingleTerms(
-			const KernelLinearConstraint&                 target,
+		bool LinearConstraintImpliedBySingleRaw(
+			const std::pair<std::uint32_t, KernelInt128>* tt,
+			std::size_t                                   target_len,
+			KernelInt128                                  target_rhs,
 			const std::pair<std::uint32_t, KernelInt128>* premise_terms,
 			std::size_t                                   premise_len,
 			KernelInt128                                  premise_rhs
-		)
+		) noexcept
 		{
-			if (target.terms.size() != premise_len)
+			if (target_len != premise_len)
 				return false;
-			if (target.terms.empty())
-				return target.rhs >= premise_rhs;
+			if (premise_len == 0u)
+				return target_rhs >= premise_rhs;
+			if (tt[0].first != premise_terms[0].first)
+				return false;
+			if (premise_len >= 2u
+			    && tt[premise_len - 1u].first != premise_terms[premise_len - 1u].first)
+				return false;
+			const KernelInt128 tc0 = tt[0].second;
+			const KernelInt128 pc0 = premise_terms[0].second;
+			if (tc0 == pc0 && tc0 != 0)
+			{
+				for (std::size_t i = 1u; i < premise_len; ++i)
+				{
+					if (tt[i].first != premise_terms[i].first
+					    || tt[i].second != premise_terms[i].second || tt[i].second == 0)
+						return false;
+				}
+				return target_rhs >= premise_rhs;
+			}
 			KernelInt128 scale_num = 0;
 			KernelInt128 scale_den = 0;
-			for (std::size_t i = 0; i < target.terms.size(); ++i)
+			for (std::size_t i = 0; i < premise_len; ++i)
 			{
-				if (target.terms[i].first != premise_terms[i].first)
+				if (tt[i].first != premise_terms[i].first)
 					return false;
-				const KernelInt128 tc = target.terms[i].second;
+				const KernelInt128 tc = tt[i].second;
 				const KernelInt128 pc = premise_terms[i].second;
 				if ((tc < 0) != (pc < 0))
 					return false;
@@ -2349,10 +2909,23 @@ namespace Rhenium
 			}
 			KernelInt128 lhs_r = 0;
 			KernelInt128 rhs_r = 0;
-			if (!CheckedMul128(target.rhs, scale_den, lhs_r)
+			if (!CheckedMul128(target_rhs, scale_den, lhs_r)
 			    || !CheckedMul128(premise_rhs, scale_num, rhs_r))
 				return false;
 			return lhs_r >= rhs_r;
+		}
+
+		bool LinearConstraintImpliedBySingleTerms(
+			const KernelLinearConstraint&                 target,
+			const std::pair<std::uint32_t, KernelInt128>* premise_terms,
+			std::size_t                                   premise_len,
+			KernelInt128                                  premise_rhs
+		)
+		{
+			return LinearConstraintImpliedBySingleRaw(
+				target.terms.data(), target.terms.size(), target.rhs, premise_terms, premise_len,
+				premise_rhs
+			);
 		}
 
 		bool LinearConstraintImpliedBySingle(
@@ -2417,48 +2990,59 @@ namespace Rhenium
 
 			struct IrState
 			{
-				bool                                            reachable     = false;
-				bool                                            contradictory = false;
-				std::unordered_map<std::uint32_t, OptInterval>  val_iv;
-				std::unordered_map<std::uint32_t, OptInterval>  place_iv;
-				std::unordered_map<std::uint32_t, OptInterval>  val_len_iv;
-				std::unordered_map<std::uint32_t, OptInterval>  place_len_iv;
-				std::unordered_map<std::uint32_t, OptInterval>  region_elem_iv;
-				std::unordered_map<std::uint32_t, IrFloatBounds> val_float;
-				std::unordered_map<std::uint32_t, IrFloatBounds> place_float;
-				std::unordered_map<std::uint32_t, std::uint32_t> val_place_alias;
-				std::unordered_map<std::uint32_t, std::uint32_t> val_len_of_val;
-				std::unordered_map<std::uint32_t, std::uint32_t> val_len_of_place;
-				std::unordered_map<std::uint32_t, std::uint32_t> place_alias;
-				std::unordered_map<std::uint32_t, std::uint32_t> place_len_alias;
-				std::unordered_map<std::uint32_t, std::uint32_t> val_saved_place;
-				std::vector<KernelLinearConstraint>             linear_facts;
+				bool                                             reachable     = false;
+				bool                                             contradictory = false;
+				FlatSortedMap<std::uint32_t, OptInterval>        val_iv;
+				FlatSortedMap<std::uint32_t, OptInterval>        place_iv;
+				FlatSortedMap<std::uint32_t, OptInterval>        val_len_iv;
+				FlatSortedMap<std::uint32_t, OptInterval>        place_len_iv;
+				FlatSortedMap<std::uint32_t, OptInterval>        region_elem_iv;
+				FlatSortedMap<std::uint32_t, IrFloatBounds>      val_float;
+				FlatSortedMap<std::uint32_t, IrFloatBounds>      place_float;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      val_place_alias;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      val_len_of_val;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      val_len_of_place;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      place_alias;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      place_len_alias;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      val_saved_place;
+				struct LinearFactMeta
+				{
+					std::uint64_t var_mask   = 0u;
+					std::uint64_t terms_hash = 0u;
+					std::uint32_t first_var  = 0u;
+					std::uint32_t last_var   = 0u;
+					std::uint32_t len        = 0u;
+					std::uint32_t sign_flags = 0u;
+				};
+				std::vector<KernelLinearConstraint>              linear_facts;
+				std::vector<LinearFactMeta>                      linear_fact_meta;
+				std::uint64_t                                    linear_facts_epoch = 0u;
 				std::vector<std::pair<
 					std::vector<KernelLinearConstraint>,
 					std::vector<KernelLinearConstraint>>>
-				                                                disj_facts;
-				std::vector<std::pair<std::uint32_t, bool>>     raw_assumptions;
-				bool                                            has_unmodeled_assumption = false;
+				                                                 disj_facts;
+				std::vector<std::pair<std::uint32_t, bool>>      raw_assumptions;
+				bool                                             has_unmodeled_assumption = false;
 				struct StateDisj
 				{
-					std::unordered_map<std::uint32_t, OptInterval>      place_iv_a;
-					std::unordered_map<std::uint32_t, OptInterval>      place_iv_b;
+					FlatSortedMap<std::uint32_t, OptInterval>           place_iv_a;
+					FlatSortedMap<std::uint32_t, OptInterval>           place_iv_b;
 					std::vector<std::pair<std::uint32_t, KernelInt128>> excl_a;
 					std::vector<std::pair<std::uint32_t, KernelInt128>> excl_b;
 					std::vector<KernelLinearConstraint>                 lin_a;
 					std::vector<KernelLinearConstraint>                 lin_b;
 				};
-				std::vector<StateDisj>                          state_disjs;
+				std::vector<StateDisj>                           state_disjs;
 				// Element-fact cache for constant-index loads `(place_id << 32 | idx) -> iv`,
 				// invalidated on any write to the region.
-				std::unordered_map<std::uint64_t, OptInterval>  const_elem_iv;
-				std::unordered_map<std::uint32_t, std::uint64_t> val_elem_key;
+				FlatSortedMap<std::uint64_t, OptInterval>        const_elem_iv;
+				FlatSortedMap<std::uint32_t, std::uint64_t>      val_elem_key;
 				// Exact constant-step congruence tracking `place_id -> (modulus, residue)`
 				// (e.g. `i = 0; i += 2` => `i % 2 == 0`).
-				std::unordered_map<std::uint32_t, std::pair<KernelInt128, KernelInt128>> place_mod;
+				FlatSortedMap<std::uint32_t, std::pair<KernelInt128, KernelInt128>> place_mod;
 				// Non-place IR atom congruences `atom_id -> (modulus, residue)` from
 				// verified `x % d == r` guards (e.g. `source.len % 4 == 0`).
-				std::unordered_map<std::uint32_t, std::pair<KernelInt128, KernelInt128>> atom_mod;
+				FlatSortedMap<std::uint32_t, std::pair<KernelInt128, KernelInt128>> atom_mod;
 				// Tracked pure `((arg + bias) / d) * m` helper return relations so a later
 				// `arg % d == 0` guard can soundly sharpen `d * ret == m * arg`.
 				struct ScaledDivRel
@@ -2491,7 +3075,7 @@ namespace Rhenium
 				std::vector<GuardedElemEq> guarded_elem_eqs;
 				// Symbolic pure `SpecCall` tracking (`ValueId -> canonical SpecTerm atom`,
 				// and active `SpecTerm` atoms whose argument places remain unmodified).
-				std::unordered_map<std::uint32_t, std::uint32_t> val_spec_atom;
+				FlatSortedMap<std::uint32_t, std::uint32_t>      val_spec_atom;
 				std::vector<std::uint32_t>                       spec_atoms;
 				// Versioned array state & quantified invariants directly on VerificationIR:
 				// - `array_ver[seq_place]` is a collision-free 64-bit tag:
@@ -2503,7 +3087,7 @@ namespace Rhenium
 				// - `elem_writes` records McCarthy read-over-write transitions `old_ver -> new_ver`.
 				// - `forall_facts` records assumed `spec.forall` invariants anchored to
 				//   `snap_array_ver` and optional bijective affine `place_subst`.
-				std::unordered_map<std::uint32_t, std::uint64_t>     array_ver;
+				FlatSortedMap<std::uint32_t, std::uint64_t>          array_ver;
 				std::set<std::pair<std::uint32_t, std::uint64_t>>    zero_init_vers;
 				struct ElemWrite
 				{
@@ -2530,8 +3114,8 @@ namespace Rhenium
 					LinearForm                                       lo_lf;
 					LinearForm                                       hi_lf;
 					bool                                             inclusive = false;
-					std::unordered_map<std::uint32_t, std::uint64_t> snap_array_ver;
-					std::unordered_map<std::uint32_t, LinearForm>    place_subst;
+					FlatSortedMap<std::uint32_t, std::uint64_t>   snap_array_ver;
+					std::unordered_map<std::uint32_t, LinearForm> place_subst;
 					bool operator==(const IrForallFact& o) const
 					{
 						if (forall_inst != o.forall_inst || var_place != o.var_place
@@ -2620,6 +3204,47 @@ namespace Rhenium
 				Build(needed_insts);
 			}
 
+			static IrState::LinearFactMeta MakeLinearFactMeta(
+				const KernelLinearConstraint& c
+			) noexcept
+			{
+				IrState::LinearFactMeta m;
+				const std::size_t       n = c.terms.size();
+				m.len                     = static_cast<std::uint32_t>(n);
+				if (n == 0u)
+					return m;
+				m.first_var     = c.terms[0].first;
+				m.last_var      = c.terms[n - 1u].first;
+				std::uint64_t h = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(n);
+				bool          has_p1 = false;
+				bool          has_m1 = false;
+				for (std::size_t i = 0u; i < n; ++i)
+				{
+					const std::uint32_t v = c.terms[i].first;
+					const KernelInt128  k = c.terms[i].second;
+					m.var_mask |= (std::uint64_t{1} << (v & 63u));
+					if (k == 1)
+						has_p1 = true;
+					else if (k == -1)
+						has_m1 = true;
+					const KernelUInt128 ku  = static_cast<KernelUInt128>(k);
+					const std::uint64_t klo = static_cast<std::uint64_t>(ku);
+					const std::uint64_t khi = static_cast<std::uint64_t>(ku >> 64u);
+					h ^= static_cast<std::uint64_t>(v) * 0xbf58476d1ce4e5b9ULL;
+					h  = (h ^ (h >> 30u)) * 0x94d049bb133111ebULL;
+					h ^= klo;
+					h  = (h ^ (h >> 27u)) * 0x94d049bb133111ebULL;
+					h ^= khi;
+					h  = (h ^ (h >> 31u)) * 0xbf58476d1ce4e5b9ULL;
+				}
+				m.terms_hash = h;
+				if (n == 2u && has_p1 && has_m1)
+					m.sign_flags |= 1u;
+				else if (n == 3u && has_p1 && has_m1)
+					m.sign_flags |= 2u;
+				return m;
+			}
+
 			const IrState* PreInstState(std::uint32_t inst_idx) const
 			{
 				const auto it = m_pre_inst.find(inst_idx);
@@ -2657,7 +3282,9 @@ namespace Rhenium
 					out = KernelDeclaredInterval(m_module, val.type);
 				// Sound 1-step linear-fact bound tightening for linear expressions (e.g.
 				// `i + j` when `i + j - w <= -1` is in `st.linear_facts`).
-				if (depth == 0 && out.known && !st.linear_facts.empty() && val.definition.IsValid()
+				// Skip point intervals (`out.lo == out.hi`): no fact can tighten an exact constant!
+				if (depth == 0 && out.known && out.lo < out.hi && !st.linear_facts.empty()
+				    && val.definition.IsValid()
 				    && val.definition.value < m_fn.instructions.size())
 				{
 					const VerificationOperation op =
@@ -2674,12 +3301,50 @@ namespace Rhenium
 					    || op == VerificationOperation::Load)
 					{
 						const LinearForm lf = ExtractLinearFormConst(v, st);
-						if (lf.valid && !lf.terms.empty() && lf.terms.size() <= 4)
+						if (lf.valid && !lf.terms.empty() && lf.terms.size() <= 4u)
 						{
-							KernelLinearConstraint norm_lf;
-							norm_lf.terms = lf.terms;
-							norm_lf       = NormalizeLinearConstraint(norm_lf);
-							if (!norm_lf.terms.empty())
+							// Stack-normalize `lf.terms` (<= 4 terms, zero heap allocation!).
+							std::pair<std::uint32_t, KernelInt128> norm_buf[4];
+							std::size_t                            norm_len = 0u;
+							bool                                   norm_ok  = true;
+							for (const auto& [tv, tc]: lf.terms)
+							{
+								if (tc == 0)
+									continue;
+								norm_buf[norm_len++] = {tv, tc};
+							}
+							for (std::size_t i = 1u; i < norm_len; ++i)
+							{
+								const auto  key = norm_buf[i];
+								std::size_t j   = i;
+								while (j > 0u && norm_buf[j - 1u].first > key.first)
+								{
+									norm_buf[j] = norm_buf[j - 1u];
+									--j;
+								}
+								norm_buf[j] = key;
+							}
+							std::size_t wlen = 0u;
+							for (std::size_t i = 0u; i < norm_len;)
+							{
+								const std::uint32_t key = norm_buf[i].first;
+								KernelInt128        sum = norm_buf[i].second;
+								++i;
+								while (i < norm_len && norm_buf[i].first == key)
+								{
+									if (!CheckedAdd128(sum, norm_buf[i].second, sum))
+									{
+										norm_ok = false;
+										break;
+									}
+									++i;
+								}
+								if (!norm_ok)
+									break;
+								if (sum != 0)
+									norm_buf[wlen++] = {key, sum};
+							}
+							if (norm_ok && wlen > 0u)
 							{
 								auto get_aiv = [&](std::uint32_t aid) -> OptInterval
 								{
@@ -2707,96 +3372,127 @@ namespace Rhenium
 										default: return OptInterval::Unknown();
 									}
 								};
-								auto try_sign = [&](KernelInt128 sign)
+								const std::uint32_t v0      = norm_buf[0].first;
+								const std::uint32_t v_last  = norm_buf[wlen - 1u].first;
+								const KernelInt128  c0      = norm_buf[0].second;
+								KernelInt128        neg_c0  = 0;
+								const bool          has_neg = CheckedNeg128(c0, neg_c0);
+								std::uint64_t       need_mask = 0u;
+								for (std::size_t ni = 0u; ni < wlen; ++ni)
+									need_mask |= (std::uint64_t{1} << (norm_buf[ni].first & 63u));
+
+								// Single fused pass over `st.linear_facts` for both `sign = +1` and `-1`,
+								// pre-filtered in L1 cache via contiguous `linear_fact_meta`.
+								const std::size_t                    nf   = st.linear_facts.size();
+								const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
+								for (std::size_t fi = 0u; fi < nf; ++fi)
 								{
-									// For each `c` in `st.linear_facts`:
-									// sign * lf.terms = c.terms - rem  =>
-									// sign * lf.terms <= c.rhs - min(rem)
-									for (const KernelLinearConstraint& c: st.linear_facts)
+									const IrState::LinearFactMeta& fm = meta[fi];
+									if (fm.len < wlen || fm.len > 6u || fm.first_var > v0
+									    || fm.last_var < v_last
+									    || (fm.var_mask & need_mask) != need_mask)
+										continue;
+									const KernelLinearConstraint& c    = st.linear_facts[fi];
+									const std::size_t             clen = c.terms.size();
+									// Quick anchor check on `norm_buf[0]` determines `sign` in 1 scan
+									// (sorted `c.terms` allows early break once `first > v0`).
+									const auto* const ct   = c.terms.data();
+									int               sign = 0;
+									for (std::size_t ci = 0u; ci < clen; ++ci)
 									{
-										if (c.terms.size() < norm_lf.terms.size()
-										    || c.terms.size() > 6)
-											continue;
-										// Check that every term in `norm_lf` appears in `c` with
-										// matching sign so we don't waste work on unrelated facts.
-										bool shares_all = true;
-										for (const auto& [vid, coeff]: norm_lf.terms)
+										const std::uint32_t cf = ct[ci].first;
+										if (cf >= v0)
 										{
-											KernelInt128 target_c = 0;
-											if (!CheckedMul128(sign, coeff, target_c))
+											if (cf == v0)
 											{
-												shares_all = false;
-												break;
+												if (ct[ci].second == c0)
+													sign = 1;
+												else if (has_neg && ct[ci].second == neg_c0)
+													sign = -1;
 											}
-											bool found = false;
-											for (const auto& [cv, cc]: c.terms)
-												if (cv == vid && cc == target_c)
-												{
-													found = true;
-													break;
-												}
-											if (!found)
-											{
-												shares_all = false;
-												break;
-											}
-										}
-										if (!shares_all)
-											continue;
-										KernelInt128 rem_min = 0;
-										bool         rem_ok  = true;
-										for (const auto& [cv, cc]: c.terms)
-										{
-											bool matched = false;
-											for (const auto& [vid, coeff]: norm_lf.terms)
-												if (vid == cv)
-												{
-													matched = true;
-													break;
-												}
-											if (matched)
-												continue;
-											const OptInterval aiv = get_aiv(cv);
-											if (!aiv.known)
-											{
-												rem_ok = false;
-												break;
-											}
-											const KernelInt128 ep = cc > 0 ? aiv.lo : aiv.hi;
-											KernelInt128       p  = 0;
-											if (!CheckedMul128(cc, ep, p)
-											    || !CheckedAdd128(rem_min, p, rem_min))
-											{
-												rem_ok = false;
-												break;
-											}
-										}
-										if (!rem_ok)
-											continue;
-										KernelInt128 rhs_bound = 0;
-										if (!CheckedSub128(c.rhs, rem_min, rhs_bound))
-											continue;
-										if (sign > 0)
-										{
-											KernelInt128 hi = 0;
-											if (CheckedAdd128(rhs_bound, lf.constant, hi)
-											    && hi < out.hi)
-												out.hi = std::max(out.lo, hi);
-										}
-										else
-										{
-											// -lf.terms <= rhs_bound => lf.terms >= -rhs_bound
-											KernelInt128 neg_b = 0;
-											KernelInt128 lo    = 0;
-											if (CheckedNeg128(rhs_bound, neg_b)
-											    && CheckedAdd128(neg_b, lf.constant, lo)
-											    && lo > out.lo)
-												out.lo = std::min(out.hi, lo);
+											break;
 										}
 									}
-								};
-								try_sign(1);
-								try_sign(-1);
+									if (sign == 0)
+										continue;
+									bool shares_all = true;
+									for (std::size_t ni = 1u; ni < wlen; ++ni)
+									{
+										const std::uint32_t vid = norm_buf[ni].first;
+										KernelInt128        target_c = norm_buf[ni].second;
+										if (sign < 0 && !CheckedNeg128(target_c, target_c))
+										{
+											shares_all = false;
+											break;
+										}
+										bool found = false;
+										for (std::size_t ci = 0u; ci < clen; ++ci)
+											if (c.terms[ci].first == vid
+											    && c.terms[ci].second == target_c)
+											{
+												found = true;
+												break;
+											}
+										if (!found)
+										{
+											shares_all = false;
+											break;
+										}
+									}
+									if (!shares_all)
+										continue;
+									KernelInt128 rem_min = 0;
+									bool         rem_ok  = true;
+									for (std::size_t ci = 0u; ci < clen; ++ci)
+									{
+										const std::uint32_t cv = c.terms[ci].first;
+										bool                matched = false;
+										for (std::size_t ni = 0u; ni < wlen; ++ni)
+											if (norm_buf[ni].first == cv)
+											{
+												matched = true;
+												break;
+											}
+										if (matched)
+											continue;
+										const OptInterval aiv = get_aiv(cv);
+										if (!aiv.known)
+										{
+											rem_ok = false;
+											break;
+										}
+										const KernelInt128 cc = c.terms[ci].second;
+										const KernelInt128 ep = cc > 0 ? aiv.lo : aiv.hi;
+										KernelInt128       p  = 0;
+										if (!CheckedMul128(cc, ep, p)
+										    || !CheckedAdd128(rem_min, p, rem_min))
+										{
+											rem_ok = false;
+											break;
+										}
+									}
+									if (!rem_ok)
+										continue;
+									KernelInt128 rhs_bound = 0;
+									if (!CheckedSub128(c.rhs, rem_min, rhs_bound))
+										continue;
+									if (sign > 0)
+									{
+										KernelInt128 hi = 0;
+										if (CheckedAdd128(rhs_bound, lf.constant, hi) && hi < out.hi)
+											out.hi = std::max(out.lo, hi);
+									}
+									else
+									{
+										KernelInt128 neg_b = 0;
+										KernelInt128 lo    = 0;
+										if (CheckedNeg128(rhs_bound, neg_b)
+										    && CheckedAdd128(neg_b, lf.constant, lo) && lo > out.lo)
+											out.lo = std::min(out.hi, lo);
+									}
+									if (out.lo == out.hi)
+										break;
+								}
 							}
 						}
 					}
@@ -2926,8 +3622,9 @@ namespace Rhenium
 			}
 
 			bool IsLinearConEntailedByIr(
-				const KernelLinearConstraint& raw_target,
-				const IrState&                st
+				const KernelLinearConstraint&              raw_target,
+				const IrState&                             st,
+				FlatSortedMap<std::uint32_t, OptInterval>* iv_cache = nullptr
 			) const
 			{
 				KernelLinearConstraint        owned_target;
@@ -2941,6 +3638,17 @@ namespace Rhenium
 				if (target.terms.empty())
 					return target.rhs >= 0;
 				const bool target_sorted = IsStrictlySortedNonZero(target.terms);
+				FlatSortedMap<std::uint32_t, OptInterval>  local_iv_cache;
+				FlatSortedMap<std::uint32_t, OptInterval>& active_iv_cache =
+					iv_cache ? *iv_cache : local_iv_cache;
+				auto get_atom_iv_cached = [&](std::uint32_t aid) -> OptInterval
+				{
+					if (auto it = active_iv_cache.find(aid); it != active_iv_cache.end())
+						return it->second;
+					const OptInterval iv = EvalAtomIvConst(aid, st);
+					active_iv_cache[aid] = iv;
+					return iv;
+				};
 				auto expr_max = [&](const std::pair<std::uint32_t, KernelInt128>* terms,
 				                    std::size_t                                   len,
 				                    KernelInt128&                                 out_hi) -> bool
@@ -2952,7 +3660,7 @@ namespace Rhenium
 						const KernelInt128  c   = terms[idx].second;
 						if (c == 0)
 							continue;
-						const OptInterval iv = EvalAtomIvConst(aid, st);
+						const OptInterval iv = get_atom_iv_cached(aid);
 						if (!iv.known)
 							return false;
 						const KernelInt128 ep = c > 0 ? iv.hi : iv.lo;
@@ -2969,11 +3677,31 @@ namespace Rhenium
 					    && direct_hi <= target.rhs)
 						return true;
 				}
+				const std::size_t                    tlen  = target.terms.size();
+				const std::uint32_t                  t0    = target.terms[0].first;
+				const std::uint32_t                  tlast = target.terms[tlen - 1u].first;
+				std::uint64_t                        tmask = 0u;
+				for (std::size_t i = 0u; i < tlen; ++i)
+					tmask |= (std::uint64_t{1} << (target.terms[i].first & 63u));
+				const std::size_t                    nf   = st.linear_facts.size();
+				const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
 				// Check single fact implication AND `target = lf + rem` where `lf.rhs + max(rem) <= target.rhs`.
-				for (const KernelLinearConstraint& lf: st.linear_facts)
+				for (std::size_t fi = 0u; fi < nf; ++fi)
 				{
-					if (LinearConstraintImpliedBySingle(target, lf))
+					const IrState::LinearFactMeta& fm = meta[fi];
+					if (fm.len == tlen && fm.first_var == t0 && fm.last_var == tlast
+					    && fm.var_mask == tmask
+					    && LinearConstraintImpliedBySingle(target, st.linear_facts[fi]))
 						return true;
+					// Residual `rem = target - lf` has `<= 3` terms ONLY if `|tlen - fm.len| <= 3`
+					// and (when `tlen + fm.len > 3`) `target` and `lf` share at least one atom.
+					if (tlen > fm.len + 3u || fm.len > tlen + 3u)
+						continue;
+					if (tlen + fm.len > 3u
+					    && ((tmask & fm.var_mask) == 0u || fm.first_var > tlast
+					        || fm.last_var < t0))
+						continue;
+					const KernelLinearConstraint& lf = st.linear_facts[fi];
 					if (target_sorted && IsStrictlySortedNonZero(lf.terms))
 					{
 						std::pair<std::uint32_t, KernelInt128> rem_buf[4];
@@ -3082,12 +3810,14 @@ namespace Rhenium
 				// `off + cnt <= len` + `i < cnt` => `off + i < len`).
 				if (target.terms.size() <= 3)
 				{
-					const std::size_t lim = std::min<std::size_t>(st.linear_facts.size(), 64u);
+					const std::size_t lim = std::min<std::size_t>(nf, 64u);
 					for (std::size_t a = 0; a < lim; ++a)
 					{
-						const auto& f1 = st.linear_facts[a];
-						if (f1.terms.size() < 2 || f1.terms.size() > 3)
+						const IrState::LinearFactMeta& m1 = meta[a];
+						if (m1.len < 2u || m1.len > 3u || (m1.var_mask & tmask) == 0u
+						    || m1.first_var > tlast || m1.last_var < t0)
 							continue;
+						const auto& f1 = st.linear_facts[a];
 						// Quick filter: f1 must share at least one atom with target.
 						bool shares = false;
 						for (const auto& [v, _]: target.terms)
@@ -3105,7 +3835,8 @@ namespace Rhenium
 							continue;
 						const bool f1_sorted = target_sorted && IsStrictlySortedNonZero(f1.terms);
 						std::pair<std::uint32_t, KernelInt128> need_cancel[3];
-						std::size_t                            need_len = 0;
+						std::size_t                            need_len    = 0;
+						std::uint64_t                          need_mask   = 0u;
 						bool                                   f1_possible = true;
 						if (f1_sorted)
 						{
@@ -3127,6 +3858,7 @@ namespace Rhenium
 										break;
 									}
 									need_cancel[need_len++] = {fv, neg_fc};
+									need_mask |= (std::uint64_t{1} << (fv & 63u));
 								}
 							}
 						}
@@ -3136,9 +3868,12 @@ namespace Rhenium
 						{
 							if (b == a)
 								continue;
-							const auto& f2 = st.linear_facts[b];
-							if (f2.terms.size() < 2 || f2.terms.size() > 3)
+							const IrState::LinearFactMeta& m2 = meta[b];
+							if (m2.len < 2u || m2.len > 3u)
 								continue;
+							if (f1_sorted && (m2.var_mask & need_mask) != need_mask)
+								continue;
+							const auto& f2 = st.linear_facts[b];
 							KernelInt128 srhs = 0;
 							if (!CheckedAdd128(f1.rhs, f2.rhs, srhs))
 								continue;
@@ -3256,17 +3991,21 @@ namespace Rhenium
 							KernelInt128  w;
 						};
 						std::vector<DiffEdge> edges;
-						edges.reserve(st.linear_facts.size());
-						for (const auto& f: st.linear_facts)
+						edges.reserve(nf);
+						for (std::size_t fi = 0u; fi < nf; ++fi)
 						{
-							if (f.terms.size() == 2)
+							const std::uint32_t sf = meta[fi].sign_flags;
+							if ((sf & 3u) == 0u)
+								continue;
+							const auto& f = st.linear_facts[fi];
+							if ((sf & 1u) != 0u)
 							{
 								if (f.terms[0].second == 1 && f.terms[1].second == -1)
 									edges.push_back(DiffEdge{f.terms[0].first, f.terms[1].first, f.rhs});
 								else if (f.terms[0].second == -1 && f.terms[1].second == 1)
 									edges.push_back(DiffEdge{f.terms[1].first, f.terms[0].first, f.rhs});
 							}
-							else if (f.terms.size() == 3)
+							else
 							{
 								for (int drop = 0; drop < 3; ++drop)
 								{
@@ -3287,7 +4026,7 @@ namespace Rhenium
 									else
 										continue;
 									const OptInterval wiv =
-										EvalAtomIvConst(f.terms[drop].first, st);
+										get_atom_iv_cached(f.terms[drop].first);
 									if (!wiv.known)
 										continue;
 									const KernelInt128 c3 = f.terms[drop].second;
@@ -3300,30 +4039,91 @@ namespace Rhenium
 								}
 							}
 						}
+						auto run_bellman_ford = [&]() -> bool
+						{
+							if (edges.empty())
+								return false;
+							FlatSortedMap<std::uint32_t, KernelInt128> dist;
+							dist.reserve(16u);
+							dist[*src_a] = 0;
+							for (unsigned hop = 0; hop < 8; ++hop)
+							{
+								bool updated = false;
+								for (const DiffEdge& e: edges)
+								{
+									auto it = dist.find(e.u);
+									if (it == dist.end())
+										continue;
+									KernelInt128 cand = 0;
+									if (!CheckedAdd128(it->second, e.w, cand))
+										continue;
+									auto dit = dist.find(e.v);
+									if (dit == dist.end() || cand < dit->second)
+									{
+										dist[e.v] = cand;
+										updated   = true;
+										if (e.v == *dst_a && cand <= target.rhs)
+											return true;
+									}
+								}
+								if (!updated)
+									break;
+							}
+							return false;
+						};
+						// Fast path: check direct 2-term/projected edges before O(|tri|^2)
+						// 3-term + 3-term cancellation!
+						if (run_bellman_ford())
+							return true;
 						// Also add 2-term difference edges produced by exact 3-term + 3-term
 						// cancellation (e.g. `(v1 - end + pos <= 0) + (end - pos - chunk <= 0)`
 						// => `v1 - chunk <= 0`).
+						const std::size_t edges_before_tri = edges.size();
 						{
-							std::vector<const KernelLinearConstraint*> tri;
-							for (const auto& f: st.linear_facts)
-								if (f.terms.size() == 3 && tri.size() < 48)
-									tri.push_back(&f);
+							struct TriRef
+							{
+								const KernelLinearConstraint* f        = nullptr;
+								std::uint64_t                 pos_mask = 0u;
+								std::uint64_t                 neg_mask = 0u;
+							};
+							std::vector<TriRef> tri;
+							tri.reserve(24u);
+							for (std::size_t fi = 0u; fi < nf && tri.size() < 48u; ++fi)
+							{
+								if (meta[fi].len == 3u)
+								{
+									const auto& f = st.linear_facts[fi];
+									TriRef tr{&f, 0u, 0u};
+									for (const auto& [v, cc]: f.terms)
+									{
+										if (cc > 0)
+											tr.pos_mask |= (std::uint64_t{1} << (v & 63u));
+										else if (cc < 0)
+											tr.neg_mask |= (std::uint64_t{1} << (v & 63u));
+									}
+									tri.push_back(tr);
+								}
+							}
 							for (std::size_t i = 0; i < tri.size(); ++i)
 								for (std::size_t j = i + 1; j < tri.size(); ++j)
 								{
-									KernelInt128 srhs = 0;
-									if (!CheckedAdd128(tri[i]->rhs, tri[j]->rhs, srhs))
+									if (((tri[i].pos_mask & tri[j].neg_mask)
+									     | (tri[i].neg_mask & tri[j].pos_mask))
+									    == 0u)
 										continue;
-									if (IsStrictlySortedNonZero(tri[i]->terms)
-									    && IsStrictlySortedNonZero(tri[j]->terms))
+									KernelInt128 srhs = 0;
+									if (!CheckedAdd128(tri[i].f->rhs, tri[j].f->rhs, srhs))
+										continue;
+									if (IsStrictlySortedNonZero(tri[i].f->terms)
+									    && IsStrictlySortedNonZero(tri[j].f->terms))
 									{
 										std::pair<std::uint32_t, KernelInt128> sum_buf[3];
 										std::size_t                            sum_len = 0;
 										std::size_t                            i1      = 0;
 										std::size_t                            i2      = 0;
 										bool                                   ok_s    = true;
-										const auto&                            t1 = tri[i]->terms;
-										const auto&                            t2 = tri[j]->terms;
+										const auto&                            t1 = tri[i].f->terms;
+										const auto&                            t2 = tri[j].f->terms;
 										while (i1 < t1.size() || i2 < t2.size())
 										{
 											if (i2 == t2.size()
@@ -3382,11 +4182,11 @@ namespace Rhenium
 									}
 									KernelLinearConstraint sum;
 									sum.rhs   = srhs;
-									sum.terms = tri[i]->terms;
+									sum.terms = tri[i].f->terms;
 									sum.terms.insert(
 										sum.terms.end(),
-										tri[j]->terms.begin(),
-										tri[j]->terms.end());
+										tri[j].f->terms.begin(),
+										tri[j].f->terms.end());
 									sum = NormalizeLinearConstraint(sum);
 									if (sum.terms.size() == 2)
 									{
@@ -3399,31 +4199,8 @@ namespace Rhenium
 									}
 								}
 						}
-						std::unordered_map<std::uint32_t, KernelInt128> dist;
-						dist[*src_a] = 0;
-						for (unsigned hop = 0; hop < 8; ++hop)
-						{
-							bool updated = false;
-							for (const DiffEdge& e: edges)
-							{
-								auto it = dist.find(e.u);
-								if (it == dist.end())
-									continue;
-								KernelInt128 cand = 0;
-								if (!CheckedAdd128(it->second, e.w, cand))
-									continue;
-								auto dit = dist.find(e.v);
-								if (dit == dist.end() || cand < dit->second)
-								{
-									dist[e.v] = cand;
-									updated = true;
-									if (e.v == *dst_a && cand <= target.rhs)
-										return true;
-								}
-							}
-							if (!updated)
-								break;
-						}
+						if (edges.size() > edges_before_tri && run_bellman_ford())
+							return true;
 					}
 				}
 				return false;
@@ -5500,9 +6277,12 @@ namespace Rhenium
 				};
 
 				// 1) Instantiate every active `IrForallFact` in `st_work.forall_facts` at `sk_lf`.
+				std::optional<AtomEntailmentCtx> work_entail_ctx;
+				std::uint64_t                    work_entail_epoch = ~0ULL;
 				const auto ff_snap = st_work.forall_facts;
 				for (const auto& ff: ff_snap)
 				{
+					work_entail_ctx.reset();
 					ForallBodyPred fb = EvalForallBodyToAtoms(
 						ff.forall_inst, sk_lf, ff.snap_array_ver, ff.place_subst, st_work);
 					if (!fb.valid)
@@ -5518,8 +6298,10 @@ namespace Rhenium
 					if (!MakeDiffLe(ff.lo_lf, sk_lf, 0, c_lo)
 					    || !MakeDiffLe(sk_lf, ff.hi_lf, ff.inclusive ? 0 : -1, c_hi))
 						continue;
-					const bool known_lo = AtomLinearEntailed(st_work, c_lo);
-					const bool known_hi = AtomLinearEntailed(st_work, c_hi);
+					const bool known_lo = AtomLinearEntailedCached(
+						st_work, c_lo, work_entail_ctx, work_entail_epoch);
+					const bool known_hi = AtomLinearEntailedCached(
+						st_work, c_hi, work_entail_ctx, work_entail_epoch);
 
 					// Check array-version compatibility across EVERY array element access in `fb`!
 					// If `fb` touches multiple array accesses, every referenced array must still
@@ -5578,9 +6360,12 @@ namespace Rhenium
 										continue;
 									KernelLinearConstraint lt_w, gt_w;
 									if ((MakeDiffLe(sk_lf, ew.idx_lf, -1, lt_w)
-									     && AtomLinearEntailed(st_work, lt_w))
+									     && AtomLinearEntailedCached(
+												st_work, lt_w, work_entail_ctx, work_entail_epoch))
 									    || (MakeDiffLe(ew.idx_lf, sk_lf, -1, gt_w)
-									        && AtomLinearEntailed(st_work, gt_w)))
+									        && AtomLinearEntailedCached(
+												   st_work, gt_w, work_entail_ctx,
+												   work_entail_epoch)))
 									{
 										AddLinearFact(
 											st_work,
@@ -5597,10 +6382,14 @@ namespace Rhenium
 									// `sk != ew.idx_lf` hold?
 									KernelLinearConstraint above_w, below_w;
 									if ((MakeDiffLe(ew.idx_lf, ff.lo_lf, -1, above_w)
-									     && AtomLinearEntailed(st_work, above_w))
+									     && AtomLinearEntailedCached(
+												st_work, above_w, work_entail_ctx,
+												work_entail_epoch))
 									    || (MakeDiffLe(
 												ff.hi_lf, ew.idx_lf, ff.inclusive ? -1 : 0, below_w)
-									        && AtomLinearEntailed(st_work, below_w)))
+									        && AtomLinearEntailedCached(
+												   st_work, below_w, work_entail_ctx,
+												   work_entail_epoch)))
 									{
 										ver_under = true;
 										break;
@@ -5794,14 +6583,16 @@ namespace Rhenium
 						if (MakeDiffLe(elf, zero_lf, 0, z1) && MakeDiffLe(zero_lf, elf, 0, z2))
 						{
 							if (MakeDiffLe(ew.idx_lf, sk_lf, 0, ge_idx)
-							    && AtomLinearEntailed(st_work, ge_idx)
+							    && AtomLinearEntailedCached(
+									   st_work, ge_idx, work_entail_ctx, work_entail_epoch)
 							    && MakeDiffLe(sk_lf, ew.idx_lf, 0, le_idx))
 								D_atom.push_back(
 									{{NormalizeLinearConstraint(le_idx)},
 									 {NormalizeLinearConstraint(z1),
 									  NormalizeLinearConstraint(z2)}});
 							else if (MakeDiffLe(sk_lf, ew.idx_lf, 0, le_idx)
-							         && AtomLinearEntailed(st_work, le_idx)
+							         && AtomLinearEntailedCached(
+											st_work, le_idx, work_entail_ctx, work_entail_epoch)
 							         && MakeDiffLe(ew.idx_lf, sk_lf, 0, ge_idx))
 								D_atom.push_back(
 									{{NormalizeLinearConstraint(ge_idx)},
@@ -5829,8 +6620,10 @@ namespace Rhenium
 							KernelLinearConstraint c1, c2;
 							if (!MakeDiffLe(k1.args[a], k2.args[a], 0, c1)
 							    || !MakeDiffLe(k2.args[a], k1.args[a], 0, c2)
-							    || !AtomLinearEntailed(st_work, c1)
-							    || !AtomLinearEntailed(st_work, c2))
+							    || !AtomLinearEntailedCached(
+									   st_work, c1, work_entail_ctx, work_entail_epoch)
+							    || !AtomLinearEntailedCached(
+									   st_work, c2, work_entail_ctx, work_entail_epoch))
 							{
 								diff_idx = static_cast<int>(a);
 								++diff_cnt;
@@ -6231,7 +7024,9 @@ namespace Rhenium
 					return out;
 				};
 
-				// Memoized `AtomLinearEntailed(st_work, c)` (sound since `st_work` is fixed).
+				// Memoized `AtomLinearEntailed(st_work, c)` with precomputed UF, diff-graph,
+				// and 2-round closed constraint pool (sound since `st_work` is fixed).
+				AtomEntailmentCtx entailed_ctx(*this, st_work);
 				struct ConHash
 				{
 					std::size_t operator()(const KernelLinearConstraint& c) const noexcept
@@ -6267,7 +7062,7 @@ namespace Rhenium
 					auto                         it = entailed_cache.find(nc);
 					if (it != entailed_cache.end())
 						return it->second;
-					const bool ok = AtomLinearEntailed(st_work, nc);
+					const bool ok = entailed_ctx.Entails(nc);
 					entailed_cache.emplace(nc, ok);
 					return ok;
 				};
@@ -8428,7 +9223,7 @@ namespace Rhenium
 							}
 						}
 						auto arm_contradicted =
-							[&](const std::unordered_map<std::uint32_t, OptInterval>& arm_iv,
+							[&](const FlatSortedMap<std::uint32_t, OptInterval>&       arm_iv,
 							    const std::vector<std::pair<std::uint32_t, KernelInt128>>& arm_excl)
 							-> bool
 						{
@@ -8565,6 +9360,8 @@ namespace Rhenium
 					}
 				}
 
+				std::optional<AtomEntailmentCtx> st_entail_ctx;
+				std::uint64_t                    st_entail_epoch = ~0ULL;
 				for (std::uint32_t cid: used_base)
 				{
 					if (cid >= w.farkas.base_constraints.size())
@@ -8623,7 +9420,9 @@ namespace Rhenium
 								}
 								ac.terms.emplace_back(*aid, k);
 							}
-							if (mapped && AtomLinearEntailed(st, ac))
+							if (mapped
+							    && AtomLinearEntailedCached(
+									   st, ac, st_entail_ctx, st_entail_epoch))
 								continue;
 						}
 						// Sound existential witnessing for remaining unbound `Aux` variables
@@ -8710,7 +9509,9 @@ namespace Rhenium
 													break;
 												}
 											}
-											if (ready && !AtomLinearEntailed(st, ac))
+											if (ready
+											    && !AtomLinearEntailedCached(
+													   st, ac, st_entail_ctx, st_entail_epoch))
 												return false;
 										}
 										return true;
@@ -9455,11 +10256,11 @@ namespace Rhenium
 			};
 
 			ForallBodyPred EvalForallBodyToAtoms(
-				std::uint32_t                                           forall_inst_idx,
-				const LinearForm&                                       idx_lf,
-				const std::unordered_map<std::uint32_t, std::uint64_t>& snap_array_ver,
-				const std::unordered_map<std::uint32_t, LinearForm>&    place_subst,
-				IrState&                                                st
+				std::uint32_t                                        forall_inst_idx,
+				const LinearForm&                                    idx_lf,
+				const FlatSortedMap<std::uint32_t, std::uint64_t>&   snap_array_ver,
+				const std::unordered_map<std::uint32_t, LinearForm>& place_subst,
+				IrState&                                             st
 			) const
 			{
 				ForallBodyPred res;
@@ -10315,10 +11116,13 @@ namespace Rhenium
 				{
 					const auto& fn = m_module.functions[m_spec_terms[ak.id].callee_fn];
 					OptInterval iv = KernelDeclaredInterval(m_module, fn.return_type);
-					for (const auto& lc: st.linear_facts)
+					const std::size_t                    nf   = st.linear_facts.size();
+					const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
+					for (std::size_t fi = 0u; fi < nf; ++fi)
 					{
-						if (lc.terms.size() == 1 && lc.terms[0].first == aid)
+						if (meta[fi].len == 1u && meta[fi].first_var == aid)
 						{
+							const auto& lc = st.linear_facts[fi];
 							bool dummy = false;
 							if (lc.terms[0].second == 1)
 								iv = IntersectOptIv(
@@ -10342,10 +11146,13 @@ namespace Rhenium
 							iv = KernelDeclaredInterval(
 								m_module, m_module.types[stid.value].element);
 					}
-					for (const auto& lc: st.linear_facts)
+					const std::size_t                    nf   = st.linear_facts.size();
+					const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
+					for (std::size_t fi = 0u; fi < nf; ++fi)
 					{
-						if (lc.terms.size() == 1 && lc.terms[0].first == aid)
+						if (meta[fi].len == 1u && meta[fi].first_var == aid)
 						{
+							const auto& lc = st.linear_facts[fi];
 							bool dummy = false;
 							if (lc.terms[0].second == 1)
 								iv = IntersectOptIv(
@@ -10383,10 +11190,13 @@ namespace Rhenium
 					const OptInterval eiv = eval_lf(ik.else_lf);
 					OptInterval       iv =
 						(tiv.known && eiv.known) ? JoinOptIv(tiv, eiv) : OptInterval::Unknown();
-					for (const auto& lc: st.linear_facts)
+					const std::size_t                    nf   = st.linear_facts.size();
+					const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
+					for (std::size_t fi = 0u; fi < nf; ++fi)
 					{
-						if (lc.terms.size() == 1 && lc.terms[0].first == aid)
+						if (meta[fi].len == 1u && meta[fi].first_var == aid)
 						{
+							const auto& lc = st.linear_facts[fi];
 							bool dummy = false;
 							if (lc.terms[0].second == 1)
 								iv = IntersectOptIv(
@@ -10401,135 +11211,812 @@ namespace Rhenium
 				return OptInterval::Unknown();
 			}
 
-			bool AtomLinearEntailed(
-				const IrState&                st,
-				const KernelLinearConstraint& raw_target
+			// Reusable entailment closure context for a fixed `IrState`.
+			// Lazily builds UF-collapsed linear facts (Level 0), compact difference graph
+			// (Level 1), and 2-round positive linear combination pool with 64-bit sign bloom
+			// masks and (len, first_var) bucket indexing (Level 2) so repeated queries against
+			// the same `IrState` avoid rebuilding the closure on every call.
+			struct AtomEntailmentCtx
+			{
+				struct DiffEdge
+				{
+					std::uint32_t u = 0u;
+					std::uint32_t v = 0u;
+					KernelInt128  w = 0;
+				};
+				struct PoolEntry
+				{
+					KernelLinearConstraint con;
+					std::uint64_t          pos_mask = 0u;
+					std::uint64_t          neg_mask = 0u;
+				};
+
+				const IrProvenanceAnalyzer&                 analyzer;
+				const IrState&                              st;
+				bool                                        has_uf        = false;
+				bool                                        contradictory = false;
+				bool                                        diff_built    = false;
+				bool                                        pool_built    = false;
+				FlatSortedMap<std::uint32_t, std::uint32_t>         uf_rep;
+				FlatSortedMap<std::uint32_t, OptInterval>           rep_iv_cache;
+				mutable FlatSortedMap<std::uint32_t, OptInterval>   atom_iv_memo;
+				std::vector<KernelLinearConstraint>                 remapped_facts;
+
+				// Level 1: dense local difference graph (local node 0 == synthetic zero).
+				FlatSortedMap<std::uint32_t, std::uint32_t> diff_atom_to_node;
+				std::uint32_t                               diff_num_nodes = 1u;
+				std::vector<DiffEdge>                       diff_edges;
+
+				// Level 2: 2-round positive-combination pool (<= 256) + bucket index + 4-term cache.
+				std::vector<PoolEntry>              pool;
+				std::array<std::int16_t, 128>       pool_head{};
+				std::array<std::int16_t, 256>       pool_next{};
+				std::vector<KernelLinearConstraint> pool4;
+
+				static inline std::uint32_t BucketIdx(
+					std::size_t   len,
+					std::uint32_t first_var,
+					std::uint32_t last_var
+				) noexcept
+				{
+					const std::uint32_t h =
+						(static_cast<std::uint32_t>(len) * 2654435761u)
+						^ (first_var * 2246822519u) ^ (last_var * 3266489917u);
+					return (h ^ (h >> 16u)) & 127u;
+				}
+
+				static PoolEntry MakePoolEntry(KernelLinearConstraint c)
+				{
+					PoolEntry pe;
+					pe.con = std::move(c);
+					for (const auto& [u, cu]: pe.con.terms)
+					{
+						if (cu > 0 && cu <= 16)
+							pe.pos_mask |= (std::uint64_t{1} << (u & 63u));
+						else if (cu < 0 && cu >= -16)
+							pe.neg_mask |= (std::uint64_t{1} << (u & 63u));
+					}
+					return pe;
+				}
+
+				static bool TryCombineSorted(
+					const KernelLinearConstraint&                          a,
+					const KernelLinearConstraint&                          b,
+					std::array<std::pair<std::uint32_t, KernelInt128>, 4>& out_terms,
+					std::size_t&                                           out_len,
+					KernelInt128&                                          out_rhs
+				) noexcept
+				{
+					const auto* const at = a.terms.data();
+					const std::size_t an = a.terms.size();
+					const auto* const bt = b.terms.data();
+					const std::size_t bn = b.terms.size();
+					KernelInt128      m1 = 0;
+					KernelInt128      m2 = 0;
+					std::size_t       ia = 0u;
+					std::size_t       ib = 0u;
+					while (ia < an && ib < bn)
+					{
+						const std::uint32_t u = at[ia].first;
+						const std::uint32_t v = bt[ib].first;
+						if (u < v)
+							++ia;
+						else if (v < u)
+							++ib;
+						else
+						{
+							const KernelInt128 cu = at[ia].second;
+							const KernelInt128 cv = bt[ib].second;
+							if (cu < -16 || cu > 16 || cv < -16 || cv > 16)
+							{
+								++ia;
+								++ib;
+								continue;
+							}
+							if ((cu > 0 && cv < 0) || (cu < 0 && cv > 0))
+							{
+								const KernelInt128 au = cu > 0 ? cu : -cu;
+								const KernelInt128 av = cv > 0 ? cv : -cv;
+								KernelInt128       x  = au;
+								KernelInt128       y  = av;
+								while (y != 0)
+								{
+									const KernelInt128 r = x % y;
+									x                    = y;
+									y                    = r;
+								}
+								m1 = av / x;
+								m2 = au / x;
+								break;
+							}
+							++ia;
+							++ib;
+						}
+					}
+					if (m1 <= 0 || m2 <= 0)
+						return false;
+					KernelInt128 r1 = 0;
+					KernelInt128 r2 = 0;
+					if (!CheckedMul128(a.rhs, m1, r1) || !CheckedMul128(b.rhs, m2, r2)
+					    || !CheckedAdd128(r1, r2, out_rhs))
+						return false;
+					out_len = 0u;
+					ia      = 0u;
+					ib      = 0u;
+					while (ia < an || ib < bn)
+					{
+						std::uint32_t var = 0u;
+						KernelInt128  val = 0;
+						if (ib == bn || (ia < an && at[ia].first < bt[ib].first))
+						{
+							var = at[ia].first;
+							if (!CheckedMul128(at[ia].second, m1, val))
+								return false;
+							++ia;
+						}
+						else if (ia == an || bt[ib].first < at[ia].first)
+						{
+							var = bt[ib].first;
+							if (!CheckedMul128(bt[ib].second, m2, val))
+								return false;
+							++ib;
+						}
+						else
+						{
+							var = at[ia].first;
+							KernelInt128 s1 = 0;
+							KernelInt128 s2 = 0;
+							if (!CheckedMul128(at[ia].second, m1, s1)
+							    || !CheckedMul128(bt[ib].second, m2, s2)
+							    || !CheckedAdd128(s1, s2, val))
+								return false;
+							++ia;
+							++ib;
+						}
+						if (val != 0)
+						{
+							if (out_len == 4u)
+								return false;
+							out_terms[out_len++] = {var, val};
+						}
+					}
+					return true;
+				}
+
+				AtomEntailmentCtx(const IrProvenanceAnalyzer& a, const IrState& s)
+					: analyzer(a), st(s)
+				{
+					pool_head.fill(-1);
+					pool_next.fill(-1);
+
+					// 0) Exact equality Union-Find (`a - b <= 0 && b - a <= 0` => `rep(a) == rep(b)`).
+					std::vector<std::uint64_t> le_pairs;
+					const std::size_t          nf_init = st.linear_facts.size();
+					le_pairs.reserve(nf_init);
+					for (std::size_t fi = 0u; fi < nf_init; ++fi)
+					{
+						if ((st.linear_fact_meta[fi].sign_flags & 1u) == 0u)
+							continue;
+						const auto& lf = st.linear_facts[fi];
+						if (lf.rhs <= 0)
+						{
+							if (lf.terms[0].second == 1 && lf.terms[1].second == -1)
+								le_pairs.push_back(
+									(static_cast<std::uint64_t>(lf.terms[0].first) << 32u)
+									| lf.terms[1].first
+								);
+							else if (lf.terms[0].second == -1 && lf.terms[1].second == 1)
+								le_pairs.push_back(
+									(static_cast<std::uint64_t>(lf.terms[1].first) << 32u)
+									| lf.terms[0].first
+								);
+						}
+					}
+					if (le_pairs.size() >= 2u)
+					{
+						std::sort(le_pairs.begin(), le_pairs.end());
+						le_pairs.erase(
+							std::unique(le_pairs.begin(), le_pairs.end()), le_pairs.end()
+						);
+						auto uf_find_mut = [&](std::uint32_t x) -> std::uint32_t
+						{
+							std::uint32_t r = x;
+							while (true)
+							{
+								auto it = uf_rep.find(r);
+								if (it == uf_rep.end() || it->second == r)
+									break;
+								r = it->second;
+							}
+							std::uint32_t cur = x;
+							while (cur != r)
+							{
+								auto          it  = uf_rep.find(cur);
+								std::uint32_t nxt = it->second;
+								it->second        = r;
+								cur               = nxt;
+							}
+							return r;
+						};
+						for (std::uint64_t p: le_pairs)
+						{
+							const std::uint32_t a_id = static_cast<std::uint32_t>(p >> 32u);
+							const std::uint32_t b_id = static_cast<std::uint32_t>(p & 0xFFFFFFFFu);
+							if (a_id >= b_id)
+								continue;
+							const std::uint64_t rev =
+								(static_cast<std::uint64_t>(b_id) << 32u) | a_id;
+							if (std::binary_search(le_pairs.begin(), le_pairs.end(), rev))
+							{
+								const std::uint32_t ra = uf_find_mut(a_id);
+								const std::uint32_t rb = uf_find_mut(b_id);
+								if (ra != rb)
+									uf_rep[ra] = rb;
+							}
+						}
+						if (!uf_rep.empty())
+						{
+							has_uf = true;
+							for (auto& [aid, parent]: uf_rep)
+								parent = uf_find_mut(aid);
+							for (const auto& [aid, rep]: uf_rep)
+							{
+								const OptInterval iv = analyzer.EvalAtomIv(aid, st);
+								if (!iv.known)
+									continue;
+								auto it = rep_iv_cache.find(rep);
+								if (it == rep_iv_cache.end())
+									rep_iv_cache[rep] = iv;
+								else
+								{
+									bool dummy = false;
+									it->second = IntersectOptIv(it->second, iv, dummy);
+								}
+							}
+							for (auto& [rep, iv]: rep_iv_cache)
+							{
+								const OptInterval riv = analyzer.EvalAtomIv(rep, st);
+								if (riv.known)
+								{
+									bool dummy = false;
+									iv         = IntersectOptIv(iv, riv, dummy);
+								}
+							}
+						}
+					}
+					remapped_facts.reserve(st.linear_facts.size());
+					for (const auto& raw_lf: st.linear_facts)
+					{
+						KernelLinearConstraint lf = RemapCon(raw_lf);
+						if (lf.terms.empty())
+						{
+							if (lf.rhs < 0)
+								contradictory = true;
+							continue;
+						}
+						remapped_facts.push_back(std::move(lf));
+					}
+				}
+
+				inline std::uint32_t UfFind(std::uint32_t x) const noexcept
+				{
+					if (!has_uf)
+						return x;
+					auto it = uf_rep.find(x);
+					return it != uf_rep.end() ? it->second : x;
+				}
+
+				KernelLinearConstraint RemapCon(const KernelLinearConstraint& in) const
+				{
+					if (!has_uf)
+						return IsStrictlySortedNonZero(in.terms) ? in
+						                                         : NormalizeLinearConstraint(in);
+					KernelLinearConstraint out;
+					out.rhs = in.rhs;
+					out.terms.reserve(in.terms.size());
+					for (const auto& [aid, c]: in.terms)
+						out.terms.emplace_back(UfFind(aid), c);
+					return NormalizeLinearConstraint(out);
+				}
+
+				OptInterval EvalRepIv(std::uint32_t rep) const
+				{
+					if (has_uf)
+					{
+						if (auto it = rep_iv_cache.find(rep); it != rep_iv_cache.end())
+							return it->second;
+					}
+					if (auto it = atom_iv_memo.find(rep); it != atom_iv_memo.end())
+						return it->second;
+					const OptInterval iv = analyzer.EvalAtomIv(rep, st);
+					atom_iv_memo[rep]    = iv;
+					return iv;
+				}
+
+				bool IvEntails(
+					const std::pair<std::uint32_t, KernelInt128>* terms,
+					std::size_t                                   len,
+					KernelInt128                                  rhs
+				) const
+				{
+					KernelInt128 upper = 0;
+					for (std::size_t i = 0u; i < len; ++i)
+					{
+						const OptInterval iv = EvalRepIv(terms[i].first);
+						if (!iv.known)
+							return false;
+						const KernelInt128 c  = terms[i].second;
+						const KernelInt128 ep = c > 0 ? iv.hi : iv.lo;
+						KernelInt128       p  = 0;
+						if (!CheckedMul128(c, ep, p) || !CheckedAdd128(upper, p, upper))
+							return false;
+					}
+					return upper <= rhs;
+				}
+
+				bool PoolImpliesTerms(
+					const std::pair<std::uint32_t, KernelInt128>* terms,
+					std::size_t                                   len,
+					KernelInt128                                  rhs
+				) const
+				{
+					if (len == 0u)
+						return rhs >= 0;
+					const std::uint32_t f0 = terms[0].first;
+					const std::uint32_t fl = terms[len - 1u].first;
+					const std::uint32_t b  = BucketIdx(len, f0, fl);
+					for (std::int16_t idx = pool_head[b]; idx >= 0; idx = pool_next[idx])
+					{
+						const KernelLinearConstraint& ex = pool[static_cast<std::size_t>(idx)].con;
+						if (ex.terms.size() != len || ex.terms[0].first != f0
+						    || ex.terms[len - 1u].first != fl)
+							continue;
+						if (LinearConstraintImpliedBySingleRaw(
+								terms, len, rhs, ex.terms.data(), len, ex.rhs
+							))
+							return true;
+					}
+					return false;
+				}
+
+				bool PoolImplies(const KernelLinearConstraint& target) const
+				{
+					if (target.terms.empty())
+						return target.rhs >= 0;
+					const std::size_t   len = target.terms.size();
+					const std::uint32_t f0  = target.terms[0].first;
+					const std::uint32_t fl  = target.terms[len - 1u].first;
+					const std::uint32_t b   = BucketIdx(len, f0, fl);
+					for (std::int16_t idx = pool_head[b]; idx >= 0; idx = pool_next[idx])
+					{
+						const KernelLinearConstraint& ex = pool[static_cast<std::size_t>(idx)].con;
+						if (ex.terms.size() == len && ex.terms[0].first == f0
+						    && ex.terms[len - 1u].first == fl
+						    && LinearConstraintImpliedBySingle(target, ex))
+							return true;
+					}
+					return false;
+				}
+
+				void PushPoolEntry(KernelLinearConstraint c)
+				{
+					if (c.terms.empty() || pool.size() >= 256u)
+						return;
+					const std::size_t   idx = pool.size();
+					const std::size_t   len = c.terms.size();
+					const std::uint32_t b =
+						BucketIdx(len, c.terms[0].first, c.terms[len - 1u].first);
+					pool_next[idx] = pool_head[b];
+					pool_head[b]   = static_cast<std::int16_t>(idx);
+					pool.push_back(MakePoolEntry(std::move(c)));
+				}
+
+				void EnsureDiffBuilt()
+				{
+					if (diff_built)
+						return;
+					diff_built     = true;
+					diff_num_nodes = 1u;
+					auto get_node  = [&](std::uint32_t atom) -> std::uint32_t
+					{
+						auto it = diff_atom_to_node.find(atom);
+						if (it != diff_atom_to_node.end())
+							return it->second;
+						const std::uint32_t id   = diff_num_nodes++;
+						diff_atom_to_node[atom]  = id;
+						return id;
+					};
+					diff_edges.reserve(remapped_facts.size() * 2u);
+					for (const auto& lf: remapped_facts)
+					{
+						if (lf.terms.size() == 1u)
+						{
+							if (lf.terms[0].second == 1)
+								diff_edges.push_back({get_node(lf.terms[0].first), 0u, lf.rhs});
+							else if (lf.terms[0].second == -1)
+								diff_edges.push_back({0u, get_node(lf.terms[0].first), lf.rhs});
+						}
+						else if (lf.terms.size() == 2u)
+						{
+							if (lf.terms[0].second == 1 && lf.terms[1].second == -1)
+								diff_edges.push_back(
+									{get_node(lf.terms[0].first), get_node(lf.terms[1].first),
+									 lf.rhs}
+								);
+							else if (lf.terms[0].second == -1 && lf.terms[1].second == 1)
+								diff_edges.push_back(
+									{get_node(lf.terms[1].first), get_node(lf.terms[0].first),
+									 lf.rhs}
+								);
+						}
+					}
+					for (const auto& [atom, nd]: diff_atom_to_node)
+					{
+						const OptInterval iv = EvalRepIv(atom);
+						if (!iv.known)
+							continue;
+						if (iv.hi < kI128Max)
+							diff_edges.push_back({nd, 0u, iv.hi});
+						if (iv.lo > kI128Min)
+							diff_edges.push_back({0u, nd, -iv.lo});
+					}
+				}
+
+				bool CheckDiffGraph(const KernelLinearConstraint& target)
+				{
+					if (target.terms.size() > 2u)
+						return false;
+					bool          has_src  = false;
+					bool          has_dst  = false;
+					std::uint32_t src_atom = 0u;
+					std::uint32_t dst_atom = 0u;
+					if (target.terms.size() == 1u)
+					{
+						if (target.terms[0].second == 1)
+						{
+							has_src  = true;
+							src_atom = target.terms[0].first;
+						}
+						else if (target.terms[0].second == -1)
+						{
+							has_dst  = true;
+							dst_atom = target.terms[0].first;
+						}
+						else
+							return false;
+					}
+					else
+					{
+						if (target.terms[0].second == 1 && target.terms[1].second == -1)
+						{
+							has_src  = true;
+							has_dst  = true;
+							src_atom = target.terms[0].first;
+							dst_atom = target.terms[1].first;
+						}
+						else if (target.terms[0].second == -1 && target.terms[1].second == 1)
+						{
+							has_src  = true;
+							has_dst  = true;
+							src_atom = target.terms[1].first;
+							dst_atom = target.terms[0].first;
+						}
+						else
+							return false;
+					}
+
+					EnsureDiffBuilt();
+					std::uint32_t             n_nodes = diff_num_nodes;
+					std::array<DiffEdge, 4>   extra_edges{};
+					std::size_t               n_extra  = 0u;
+					std::uint32_t             src_node = 0u;
+					std::uint32_t             dst_node = 0u;
+					auto resolve_endpoint = [&](bool has_a, std::uint32_t atom) -> std::uint32_t
+					{
+						if (!has_a)
+							return 0u;
+						auto it = diff_atom_to_node.find(atom);
+						if (it != diff_atom_to_node.end())
+							return it->second;
+						const std::uint32_t id = n_nodes++;
+						const OptInterval   iv = EvalRepIv(atom);
+						if (iv.known)
+						{
+							if (iv.hi < kI128Max)
+								extra_edges[n_extra++] = {id, 0u, iv.hi};
+							if (iv.lo > kI128Min)
+								extra_edges[n_extra++] = {0u, id, -iv.lo};
+						}
+						return id;
+					};
+					src_node = resolve_endpoint(has_src, src_atom);
+					if (has_dst && has_src && dst_atom == src_atom)
+						dst_node = src_node;
+					else
+						dst_node = resolve_endpoint(has_dst, dst_atom);
+
+					std::vector<KernelInt128> dist(n_nodes, 0);
+					std::vector<std::uint8_t> has_dist(n_nodes, 0u);
+					has_dist[src_node] = 1u;
+					dist[src_node]     = 0;
+					const std::size_t max_it = std::min<std::size_t>(n_nodes, 32u);
+					for (std::size_t it = 0u; it < max_it; ++it)
+					{
+						bool relaxed = false;
+						auto relax_edge = [&](const DiffEdge& e)
+						{
+							if (!has_dist[e.u])
+								return;
+							KernelInt128 nw = 0;
+							if (!CheckedAdd128(dist[e.u], e.w, nw))
+								return;
+							if (!has_dist[e.v] || nw < dist[e.v])
+							{
+								has_dist[e.v] = 1u;
+								dist[e.v]     = nw;
+								relaxed       = true;
+							}
+						};
+						for (const DiffEdge& e: diff_edges)
+							relax_edge(e);
+						for (std::size_t ei = 0u; ei < n_extra; ++ei)
+							relax_edge(extra_edges[ei]);
+						if (!relaxed)
+							break;
+					}
+					if (dist[src_node] < 0)
+						return true;
+					return has_dist[dst_node] && dist[dst_node] <= target.rhs;
+				}
+
+				void EnsurePoolBuilt()
+				{
+					if (pool_built)
+						return;
+					pool_built = true;
+					pool.reserve(std::min<std::size_t>(remapped_facts.size() * 2u + 16u, 256u));
+					for (const auto& c: remapped_facts)
+					{
+						if (c.terms.empty() || pool.size() >= 192u)
+							continue;
+						if (!PoolImplies(c))
+							PushPoolEntry(c);
+					}
+					std::vector<std::uint32_t> touched;
+					touched.reserve(pool.size() * 2u);
+					for (const auto& pe: pool)
+						for (const auto& [aid, c]: pe.con.terms)
+							touched.push_back(aid);
+					std::sort(touched.begin(), touched.end());
+					touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+					for (std::uint32_t aid: touched)
+					{
+						const OptInterval iv = EvalRepIv(aid);
+						if (!iv.known || pool.size() >= 224u)
+							continue;
+						if (iv.lo > kI128Min)
+						{
+							KernelLinearConstraint lo_c{{{aid, -1}}, -iv.lo};
+							if (!PoolImplies(lo_c))
+								PushPoolEntry(std::move(lo_c));
+						}
+						if (iv.hi < kI128Max && pool.size() < 224u)
+						{
+							KernelLinearConstraint hi_c{{{aid, 1}}, iv.hi};
+							if (!PoolImplies(hi_c))
+								PushPoolEntry(std::move(hi_c));
+						}
+					}
+
+					std::size_t prev_n = 0u;
+					for (int round = 0; round < 2 && !contradictory; ++round)
+					{
+						const std::size_t n = pool.size();
+						for (std::size_t i = 0u; i < n && pool.size() < 256u; ++i)
+						{
+							const std::size_t j_start =
+								(round == 0) ? (i + 1u) : std::max(i + 1u, prev_n);
+							const std::uint64_t ipos = pool[i].pos_mask;
+							const std::uint64_t ineg = pool[i].neg_mask;
+							if ((ipos | ineg) == 0u)
+								continue;
+							for (std::size_t j = j_start; j < n && pool.size() < 256u; ++j)
+							{
+								if (((ipos & pool[j].neg_mask) | (ineg & pool[j].pos_mask)) == 0u)
+									continue;
+								std::array<std::pair<std::uint32_t, KernelInt128>, 4> out_terms;
+								std::size_t  out_len = 0u;
+								KernelInt128 out_rhs = 0;
+								if (!TryCombineSorted(
+										pool[i].con, pool[j].con, out_terms, out_len, out_rhs
+									))
+									continue;
+								if (out_len == 0u)
+								{
+									if (out_rhs < 0)
+									{
+										contradictory = true;
+										return;
+									}
+									continue;
+								}
+								if (out_len == 1u
+								    && (out_terms[0].second >= 2 || out_terms[0].second <= -2)
+								    && out_terms[0].second != kI128Min)
+								{
+									const KernelInt128 c = out_terms[0].second;
+									const KernelInt128 d = c > 0 ? c : -c;
+									KernelInt128       q = 0;
+									if (FloorDiv128(out_rhs, d, q))
+									{
+										out_terms[0].second = c / d;
+										out_rhs             = q;
+									}
+								}
+								if (out_len <= 3u)
+								{
+									if (!PoolImpliesTerms(out_terms.data(), out_len, out_rhs))
+									{
+										KernelLinearConstraint sum;
+										sum.rhs = out_rhs;
+										sum.terms.assign(
+											out_terms.data(), out_terms.data() + out_len
+										);
+										PushPoolEntry(std::move(sum));
+									}
+								}
+								else if (pool4.size() < 512u)
+								{
+									KernelLinearConstraint sum;
+									sum.rhs = out_rhs;
+									sum.terms.assign(out_terms.data(), out_terms.data() + out_len);
+									pool4.push_back(std::move(sum));
+								}
+							}
+						}
+						prev_n = n;
+					}
+				}
+
+				bool Entails(const KernelLinearConstraint& orig_target)
+				{
+					if (orig_target.terms.empty())
+						return orig_target.rhs >= 0;
+					if (contradictory)
+						return true;
+					const KernelLinearConstraint target = RemapCon(orig_target);
+					if (target.terms.empty())
+						return target.rhs >= 0;
+					// 1) Interval upper-bound check over UF-collapsed IR atoms.
+					if (IvEntails(target.terms.data(), target.terms.size(), target.rhs))
+						return true;
+					// 2) Direct single-premise match in remapped facts.
+					if (pool_built)
+					{
+						if (PoolImplies(target))
+							return true;
+					}
+					else
+					{
+						const std::size_t   tlen = target.terms.size();
+						const std::uint32_t t0   = target.terms[0].first;
+						const std::uint32_t tl   = target.terms[tlen - 1u].first;
+						for (const auto& lf: remapped_facts)
+							if (lf.terms.size() == tlen && lf.terms[0].first == t0
+							    && lf.terms[tlen - 1u].first == tl
+							    && LinearConstraintImpliedBySingle(target, lf))
+								return true;
+					}
+					// 2b) Exact shortest-path difference-graph closure.
+					if (target.terms.size() <= 2u && CheckDiffGraph(target))
+						return true;
+					// 3) 2-round positive-combination pool + residual check.
+					EnsurePoolBuilt();
+					if (contradictory)
+						return true;
+					if (PoolImplies(target))
+						return true;
+					if (target.terms.size() == 4u)
+					{
+						const std::uint32_t t0 = target.terms[0].first;
+						for (const auto& c4: pool4)
+							if (c4.terms[0].first == t0
+							    && LinearConstraintImpliedBySingle(target, c4))
+								return true;
+					}
+					// Residual-sum check: `lf` in pool and `rem = target - lf` (<= 3 terms)
+					// implied by intervals or a single fact in `pool`.
+					const auto* const tt = target.terms.data();
+					const std::size_t tn = target.terms.size();
+					for (const auto& pe: pool)
+					{
+						const KernelLinearConstraint& lf = pe.con;
+						KernelInt128 rem_rhs             = 0;
+						if (!CheckedSub128(target.rhs, lf.rhs, rem_rhs))
+							continue;
+						std::array<std::pair<std::uint32_t, KernelInt128>, 3> rem_terms;
+						std::size_t       rn   = 0u;
+						const auto* const lt   = lf.terms.data();
+						const std::size_t ln   = lf.terms.size();
+						std::size_t       it_t = 0u;
+						std::size_t       it_l = 0u;
+						bool              ok   = true;
+						while (it_t < tn || it_l < ln)
+						{
+							std::uint32_t var = 0u;
+							KernelInt128  val = 0;
+							if (it_l == ln || (it_t < tn && tt[it_t].first < lt[it_l].first))
+							{
+								var = tt[it_t].first;
+								val = tt[it_t].second;
+								++it_t;
+							}
+							else if (it_t == tn || lt[it_l].first < tt[it_t].first)
+							{
+								var = lt[it_l].first;
+								if (!CheckedNeg128(lt[it_l].second, val))
+								{
+									ok = false;
+									break;
+								}
+								++it_l;
+							}
+							else
+							{
+								var = tt[it_t].first;
+								if (!CheckedSub128(tt[it_t].second, lt[it_l].second, val))
+								{
+									ok = false;
+									break;
+								}
+								++it_t;
+								++it_l;
+							}
+							if (val != 0)
+							{
+								if (rn == 3u)
+								{
+									ok = false;
+									break;
+								}
+								rem_terms[rn++] = {var, val};
+							}
+						}
+						if (!ok)
+							continue;
+						if (rn == 0u)
+						{
+							if (rem_rhs >= 0)
+								return true;
+							continue;
+						}
+						if (IvEntails(rem_terms.data(), rn, rem_rhs)
+						    || PoolImpliesTerms(rem_terms.data(), rn, rem_rhs))
+							return true;
+					}
+					return false;
+				}
+			};
+
+			bool AtomLinearEntailedCached(
+				const IrState&                    st,
+				const KernelLinearConstraint&     raw_target,
+				std::optional<AtomEntailmentCtx>& opt_ctx,
+				std::uint64_t&                    ctx_epoch
 			) const
 			{
 				const KernelLinearConstraint orig_target = NormalizeLinearConstraint(raw_target);
 				if (orig_target.terms.empty())
 					return orig_target.rhs >= 0;
-
-				// 0) Exact equality Union-Find (`a - b <= 0 && b - a <= 0` => `rep(a) == rep(b)`):
-				//    collapses arbitrary-length equality chains (e.g. `Val(287) == Elem ==
-				//    cb(row, sel, cap) == cb(n, sel, cap) == cb(n, k, cap) == Val(11)`) in O(N)!
-				std::unordered_map<std::uint32_t, std::uint32_t> uf_parent;
-				auto uf_find = [&](std::uint32_t x) -> std::uint32_t
-				{
-					std::uint32_t r = x;
-					while (true)
-					{
-						auto it = uf_parent.find(r);
-						if (it == uf_parent.end() || it->second == r)
-							break;
-						r = it->second;
-					}
-					std::uint32_t cur = x;
-					while (cur != r)
-					{
-						std::uint32_t nxt = uf_parent[cur];
-						uf_parent[cur]    = r;
-						cur               = nxt;
-					}
-					return r;
-				};
-				{
-					std::unordered_set<std::uint64_t> le_pairs;
-					for (const auto& lf: st.linear_facts)
-					{
-						if (lf.terms.size() == 2 && lf.rhs <= 0)
-						{
-							if (lf.terms[0].second == 1 && lf.terms[1].second == -1)
-							{
-								const std::uint32_t a = lf.terms[0].first;
-								const std::uint32_t b = lf.terms[1].first;
-								if (le_pairs.count(
-										(static_cast<std::uint64_t>(b) << 32) | a)
-								    != 0)
-								{
-									const std::uint32_t ra = uf_find(a);
-									const std::uint32_t rb = uf_find(b);
-									if (ra != rb)
-										uf_parent[ra] = rb;
-								}
-								else
-									le_pairs.insert((static_cast<std::uint64_t>(a) << 32) | b);
-							}
-							else if (lf.terms[0].second == -1 && lf.terms[1].second == 1)
-							{
-								const std::uint32_t a = lf.terms[1].first;
-								const std::uint32_t b = lf.terms[0].first;
-								if (le_pairs.count(
-										(static_cast<std::uint64_t>(b) << 32) | a)
-								    != 0)
-								{
-									const std::uint32_t ra = uf_find(a);
-									const std::uint32_t rb = uf_find(b);
-									if (ra != rb)
-										uf_parent[ra] = rb;
-								}
-								else
-									le_pairs.insert((static_cast<std::uint64_t>(a) << 32) | b);
-							}
-						}
-					}
-				}
-				auto remap_con = [&](const KernelLinearConstraint& in) -> KernelLinearConstraint
-				{
-					if (uf_parent.empty())
-						return in;
-					KernelLinearConstraint out;
-					out.rhs = in.rhs;
-					out.terms.reserve(in.terms.size());
-					for (const auto& [aid, c]: in.terms)
-						out.terms.emplace_back(uf_find(aid), c);
-					return NormalizeLinearConstraint(out);
-				};
-				std::unordered_map<std::uint32_t, OptInterval> rep_iv_cache;
-				if (!uf_parent.empty())
-				{
-					for (const auto& [aid, _]: uf_parent)
-					{
-						const std::uint32_t rep = uf_find(aid);
-						const OptInterval   iv  = EvalAtomIv(aid, st);
-						if (!iv.known)
-							continue;
-						auto it = rep_iv_cache.find(rep);
-						if (it == rep_iv_cache.end())
-							rep_iv_cache[rep] = iv;
-						else
-						{
-							bool dummy = false;
-							it->second = IntersectOptIv(it->second, iv, dummy);
-						}
-					}
-					for (auto& [rep, iv]: rep_iv_cache)
-					{
-						const OptInterval riv = EvalAtomIv(rep, st);
-						if (riv.known)
-						{
-							bool dummy = false;
-							iv         = IntersectOptIv(iv, riv, dummy);
-						}
-					}
-				}
-				auto eval_rep_iv = [&](std::uint32_t rep) -> OptInterval
-				{
-					if (auto it = rep_iv_cache.find(rep); it != rep_iv_cache.end())
-						return it->second;
-					return EvalAtomIv(rep, st);
-				};
-
-				const KernelLinearConstraint target = remap_con(orig_target);
-				if (target.terms.empty())
-					return target.rhs >= 0;
-				// 1) Interval upper-bound check over canonical IR atoms.
+				if (opt_ctx && ctx_epoch == st.linear_facts_epoch)
+					return opt_ctx->Entails(orig_target);
+				// Fast path BEFORE constructing UF/pool: direct interval check + direct premise match.
 				{
 					KernelInt128 upper = 0;
 					bool         ok    = true;
-					for (const auto& [aid, c]: target.terms)
+					for (const auto& [aid, c]: orig_target.terms)
 					{
-						const OptInterval iv = eval_rep_iv(aid);
+						const OptInterval iv = EvalAtomIv(aid, st);
 						if (!iv.known)
 						{
 							ok = false;
@@ -10543,330 +12030,44 @@ namespace Rhenium
 							break;
 						}
 					}
-					if (ok && upper <= target.rhs)
+					if (ok && upper <= orig_target.rhs)
 						return true;
 				}
-				// 2) Direct single-premise match in `st.linear_facts`.
-				for (const auto& raw_lf: st.linear_facts)
+				if (st.linear_facts.empty())
+					return false;
 				{
-					const KernelLinearConstraint lf = remap_con(raw_lf);
-					if (lf.terms.empty() && lf.rhs < 0)
-						return true;
-					if (LinearConstraintImpliedBySingle(target, lf))
-						return true;
-				}
-				// 2b) Exact shortest-path difference-graph closure over unit-coeff 1-term & 2-term
-				//     inequalities (`u - v <= c`, `u <= c`, `-u <= c`) in `st.linear_facts` +
-				//     `eval_rep_iv`.
-				if (target.terms.size() <= 2)
-				{
-					bool          unit_target = true;
-					std::uint32_t src_node    = 0;  // 0 = synthetic zero node
-					std::uint32_t dst_node    = 0;
-					if (target.terms.size() == 1)
+					const std::size_t                    tlen  = orig_target.terms.size();
+					const std::uint32_t                  t0    = orig_target.terms[0].first;
+					const std::uint32_t                  tlast = orig_target.terms[tlen - 1u].first;
+					std::uint64_t                        tmask = 0u;
+					for (const auto& [aid, _]: orig_target.terms)
+						tmask |= (std::uint64_t{1} << (aid & 63u));
+					const std::size_t                    nf   = st.linear_facts.size();
+					const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
+					for (std::size_t fi = 0u; fi < nf; ++fi)
 					{
-						if (target.terms[0].second == 1)
-						{
-							src_node = target.terms[0].first + 1;
-							dst_node = 0;  // u - 0 <= rhs
-						}
-						else if (target.terms[0].second == -1)
-						{
-							src_node = 0;
-							dst_node = target.terms[0].first + 1;  // 0 - u <= rhs
-						}
-						else
-							unit_target = false;
-					}
-					else if (target.terms.size() == 2)
-					{
-						if (target.terms[0].second == 1 && target.terms[1].second == -1)
-						{
-							src_node = target.terms[0].first + 1;
-							dst_node = target.terms[1].first + 1;
-						}
-						else if (target.terms[0].second == -1 && target.terms[1].second == 1)
-						{
-							src_node = target.terms[1].first + 1;
-							dst_node = target.terms[0].first + 1;
-						}
-						else
-							unit_target = false;
-					}
-					if (unit_target)
-					{
-						struct DiffEdge
-						{
-							std::uint32_t u;
-							std::uint32_t v;
-							KernelInt128  w;  // u - v <= w
-						};
-						std::vector<DiffEdge>             edges;
-						std::unordered_set<std::uint32_t> nodes{0, src_node, dst_node};
-						for (const auto& raw_lf: st.linear_facts)
-						{
-							const KernelLinearConstraint lf = remap_con(raw_lf);
-							if (lf.terms.size() == 1)
-							{
-								const std::uint32_t n = lf.terms[0].first + 1;
-								nodes.insert(n);
-								if (lf.terms[0].second == 1)
-									edges.push_back({n, 0, lf.rhs});
-								else if (lf.terms[0].second == -1)
-									edges.push_back({0, n, lf.rhs});
-							}
-							else if (lf.terms.size() == 2)
-							{
-								const std::uint32_t n0 = lf.terms[0].first + 1;
-								const std::uint32_t n1 = lf.terms[1].first + 1;
-								if (lf.terms[0].second == 1 && lf.terms[1].second == -1)
-								{
-									nodes.insert(n0);
-									nodes.insert(n1);
-									edges.push_back({n0, n1, lf.rhs});
-								}
-								else if (lf.terms[0].second == -1 && lf.terms[1].second == 1)
-								{
-									nodes.insert(n0);
-									nodes.insert(n1);
-									edges.push_back({n1, n0, lf.rhs});
-								}
-							}
-						}
-						for (std::uint32_t nd: nodes)
-						{
-							if (nd == 0)
-								continue;
-							const OptInterval iv = eval_rep_iv(nd - 1);
-							if (!iv.known)
-								continue;
-							if (iv.hi < kI128Max)
-								edges.push_back({nd, 0, iv.hi});
-							if (iv.lo > kI128Min)
-								edges.push_back({0, nd, -iv.lo});
-						}
-						std::unordered_map<std::uint32_t, KernelInt128> dist;
-						dist[src_node] = 0;
-						const std::size_t max_it = std::min<std::size_t>(nodes.size(), 32u);
-						for (std::size_t it = 0; it < max_it; ++it)
-						{
-							bool relaxed = false;
-							for (const auto& e: edges)
-							{
-								auto iu = dist.find(e.u);
-								if (iu == dist.end())
-									continue;
-								KernelInt128 nw = 0;
-								if (!CheckedAdd128(iu->second, e.w, nw))
-									continue;
-								auto iv = dist.find(e.v);
-								if (iv == dist.end() || nw < iv->second)
-								{
-									dist[e.v] = nw;
-									relaxed   = true;
-								}
-							}
-							if (!relaxed)
-								break;
-						}
-						if (dist[src_node] < 0)
+						const IrState::LinearFactMeta& fm = meta[fi];
+						if (fm.len == 0u && st.linear_facts[fi].rhs < 0)
 							return true;
-						if (auto it = dist.find(dst_node);
-						    it != dist.end() && it->second <= target.rhs)
+						if (fm.len == tlen && fm.first_var == t0 && fm.last_var == tlast
+						    && fm.var_mask == tmask
+						    && LinearConstraintImpliedBySingle(orig_target, st.linear_facts[fi]))
 							return true;
 					}
 				}
-				// 3) Build bounded 1-step & 2-step positive combinations from UF-collapsed facts.
-				std::vector<KernelLinearConstraint> pool;
-				pool.reserve(std::min<std::size_t>(st.linear_facts.size() * 2 + 16, 256));
-				for (const auto& raw_lf: st.linear_facts)
-				{
-					const KernelLinearConstraint c = remap_con(raw_lf);
-					if (c.terms.empty())
-						continue;
-					bool dup = false;
-					for (const auto& ex: pool)
-						if (LinearConstraintImpliedBySingle(c, ex))
-						{
-							dup = true;
-							break;
-						}
-					if (!dup && pool.size() < 192)
-						pool.push_back(c);
-				}
-				std::unordered_set<std::uint32_t> touched;
-				for (const auto& [aid, c]: target.terms)
-					touched.insert(aid);
-				for (const auto& lf: pool)
-					for (const auto& [aid, c]: lf.terms)
-						touched.insert(aid);
-				for (std::uint32_t aid: touched)
-				{
-					const OptInterval iv = eval_rep_iv(aid);
-					if (!iv.known || pool.size() >= 224)
-						continue;
-					if (iv.lo > kI128Min)
-						pool.push_back(KernelLinearConstraint{{{aid, -1}}, -iv.lo});
-					if (iv.hi < kI128Max)
-						pool.push_back(KernelLinearConstraint{{{aid, 1}}, iv.hi});
-				}
-				// 2b) Residual-sum check: if `lf` holds and `rem = target - lf` holds (by
-				//     interval bounds or a single fact in `pool`), then `lf + rem => target`.
-				{
-					auto rem_entailed = [&](const KernelLinearConstraint& rem) -> bool
-					{
-						if (rem.terms.empty())
-							return rem.rhs >= 0;
-						KernelInt128 hi_sum = 0;
-						bool         iv_ok  = true;
-						for (const auto& [aid, c]: rem.terms)
-						{
-							const OptInterval iv = eval_rep_iv(aid);
-							if (!iv.known)
-							{
-								iv_ok = false;
-								break;
-							}
-							const KernelInt128 pick = (c > 0) ? iv.hi : iv.lo;
-							KernelInt128       prod = 0;
-							if (!CheckedMul128(c, pick, prod)
-							    || !CheckedAdd128(hi_sum, prod, hi_sum))
-							{
-								iv_ok = false;
-								break;
-							}
-						}
-						if (iv_ok && hi_sum <= rem.rhs)
-							return true;
-						for (const auto& ex: pool)
-							if (LinearConstraintImpliedBySingle(rem, ex))
-								return true;
-						return false;
-					};
-					for (const auto& lf: pool)
-					{
-						KernelInt128 rem_rhs = 0;
-						if (!CheckedSub128(target.rhs, lf.rhs, rem_rhs))
-							continue;
-						KernelLinearConstraint rem;
-						rem.rhs = rem_rhs;
-						rem.terms.reserve(target.terms.size() + lf.terms.size());
-						bool ok = true;
-						for (const auto& [aid, c]: target.terms)
-							rem.terms.emplace_back(aid, c);
-						for (const auto& [aid, c]: lf.terms)
-						{
-							KernelInt128 nc = 0;
-							if (!CheckedNeg128(c, nc))
-							{
-								ok = false;
-								break;
-							}
-							rem.terms.emplace_back(aid, nc);
-						}
-						if (!ok)
-							continue;
-						rem = NormalizeLinearConstraint(rem);
-						if (rem.terms.size() <= 3 && rem_entailed(rem))
-							return true;
-					}
-				}
-				auto try_combine = [&](const KernelLinearConstraint& a,
-				                       const KernelLinearConstraint& b,
-				                       KernelLinearConstraint&       out) -> bool
-				{
-					KernelInt128 m1 = 0;
-					KernelInt128 m2 = 0;
-					for (const auto& [u, cu]: a.terms)
-					{
-						for (const auto& [v, cv]: b.terms)
-						{
-							if (u == v && ((cu > 0 && cv < 0) || (cu < 0 && cv > 0)))
-							{
-								const KernelInt128 au = cu > 0 ? cu : -cu;
-								const KernelInt128 av = cv > 0 ? cv : -cv;
-								if (au <= 16 && av <= 16)
-								{
-									KernelInt128 x = au, y = av;
-									while (y != 0)
-									{
-										const KernelInt128 r = x % y;
-										x                    = y;
-										y                    = r;
-									}
-									m1 = av / x;
-									m2 = au / x;
-									break;
-								}
-							}
-						}
-						if (m1 > 0)
-							break;
-					}
-					if (m1 <= 0 || m2 <= 0)
-						return false;
-					out.terms.clear();
-					out.terms.reserve(a.terms.size() + b.terms.size());
-					for (const auto& [u, cu]: a.terms)
-					{
-						KernelInt128 sc = 0;
-						if (!CheckedMul128(cu, m1, sc))
-							return false;
-						out.terms.emplace_back(u, sc);
-					}
-					for (const auto& [v, cv]: b.terms)
-					{
-						KernelInt128 sc = 0;
-						if (!CheckedMul128(cv, m2, sc))
-							return false;
-						out.terms.emplace_back(v, sc);
-					}
-					KernelInt128 r1 = 0, r2 = 0;
-					if (!CheckedMul128(a.rhs, m1, r1) || !CheckedMul128(b.rhs, m2, r2)
-					    || !CheckedAdd128(r1, r2, out.rhs))
-						return false;
-					out = NormalizeLinearConstraint(out);
-					return out.terms.size() <= 4;
-				};
-				for (int round = 0; round < 2; ++round)
-				{
-					const std::size_t n = pool.size();
-					for (std::size_t i = 0; i < n && pool.size() < 256; ++i)
-					{
-						for (std::size_t j = i + 1; j < n && pool.size() < 256; ++j)
-						{
-							KernelLinearConstraint sum;
-							if (!try_combine(pool[i], pool[j], sum))
-								continue;
-							if (sum.terms.empty() && sum.rhs < 0)
-								return true;
-							if (sum.terms.size() == 1
-							    && (sum.terms[0].second >= 2 || sum.terms[0].second <= -2))
-							{
-								const KernelInt128 c = sum.terms[0].second;
-								const KernelInt128 d = c > 0 ? c : -c;
-								const KernelInt128 q =
-									(sum.rhs >= 0) ? (sum.rhs / d) : -((-sum.rhs + d - 1) / d);
-								sum = KernelLinearConstraint{{{sum.terms[0].first, c / d}}, q};
-							}
-							if (LinearConstraintImpliedBySingle(target, sum))
-								return true;
-							if (sum.terms.size() <= 3)
-							{
-								bool dup = false;
-								for (const auto& ex: pool)
-									if (LinearConstraintImpliedBySingle(sum, ex))
-									{
-										dup = true;
-										break;
-									}
-								if (!dup)
-									pool.push_back(std::move(sum));
-							}
-						}
-					}
-				}
-				return false;
+				opt_ctx.emplace(*this, st);
+				ctx_epoch = st.linear_facts_epoch;
+				return opt_ctx->Entails(orig_target);
+			}
+
+			bool AtomLinearEntailed(
+				const IrState&                st,
+				const KernelLinearConstraint& raw_target
+			) const
+			{
+				std::optional<AtomEntailmentCtx> local_ctx;
+				std::uint64_t                    local_epoch = ~0ULL;
+				return AtomLinearEntailedCached(st, raw_target, local_ctx, local_epoch);
 			}
 
 			void UnfoldSpecTerm(
@@ -11045,6 +12246,8 @@ namespace Rhenium
 				//    Soundness: NEVER apply `EnsuresClause` or unfold a `spec` function unless
 				//    EVERY `Assume` in `callee` occurs in `callee.entry` AND is independently
 				//    entailed by `st`!
+				std::optional<AtomEntailmentCtx> unfold_ctx;
+				std::uint64_t                    unfold_epoch = ~0ULL;
 				auto eval_ccond = [&](const auto&                           self,
 				                      ValueId                               cond,
 				                      std::vector<KernelLinearConstraint>&  out_t,
@@ -11095,14 +12298,15 @@ namespace Rhenium
 								if (!lt.empty() && !rt.empty())
 								{
 									auto arm_entails_all =
-										[&](const std::vector<KernelLinearConstraint>& arm_lin,
-										    const std::unordered_map<std::uint32_t, OptInterval>*
-										                                               arm_piv,
-										    const std::vector<KernelLinearConstraint>& req) -> bool
+										[&](const std::vector<KernelLinearConstraint>&     arm_lin,
+										    const FlatSortedMap<std::uint32_t, OptInterval>*
+										                                                   arm_piv,
+										    const std::vector<KernelLinearConstraint>&     req) -> bool
 									{
 										for (const auto& rc: req)
 										{
-											bool ok = AtomLinearEntailed(st, rc);
+											bool ok = AtomLinearEntailedCached(
+												st, rc, unfold_ctx, unfold_epoch);
 											if (!ok)
 											{
 												for (const auto& lc: arm_lin)
@@ -11181,14 +12385,18 @@ namespace Rhenium
 								if (!MakeDiffLe(l, r, 0, c1) || !MakeDiffLe(r, l, 0, c2))
 									return 0;
 								out_t = {c1, c2};
-								const bool t1 = AtomLinearEntailed(st, c1);
-								const bool t2 = AtomLinearEntailed(st, c2);
+								const bool t1 =
+									AtomLinearEntailedCached(st, c1, unfold_ctx, unfold_epoch);
+								const bool t2 =
+									AtomLinearEntailedCached(st, c2, unfold_ctx, unfold_epoch);
 								if (t1 && t2)
 									return 1;
 								KernelLinearConstraint lt, gt;
-								if (MakeDiffLe(l, r, -1, lt) && AtomLinearEntailed(st, lt))
+								if (MakeDiffLe(l, r, -1, lt)
+								    && AtomLinearEntailedCached(st, lt, unfold_ctx, unfold_epoch))
 									return -1;
-								if (MakeDiffLe(r, l, -1, gt) && AtomLinearEntailed(st, gt))
+								if (MakeDiffLe(r, l, -1, gt)
+								    && AtomLinearEntailedCached(st, gt, unfold_ctx, unfold_epoch))
 									return -1;
 								return 0;
 							}
@@ -11198,11 +12406,14 @@ namespace Rhenium
 								if (!MakeDiffLe(l, r, 0, c1) || !MakeDiffLe(r, l, 0, c2))
 									return 0;
 								out_f = {c1, c2};
-								if (AtomLinearEntailed(st, c1) && AtomLinearEntailed(st, c2))
+								if (AtomLinearEntailedCached(st, c1, unfold_ctx, unfold_epoch)
+								    && AtomLinearEntailedCached(st, c2, unfold_ctx, unfold_epoch))
 									return -1;
-								if (MakeDiffLe(l, r, -1, lt) && AtomLinearEntailed(st, lt))
+								if (MakeDiffLe(l, r, -1, lt)
+								    && AtomLinearEntailedCached(st, lt, unfold_ctx, unfold_epoch))
 									return 1;
-								if (MakeDiffLe(r, l, -1, gt) && AtomLinearEntailed(st, gt))
+								if (MakeDiffLe(r, l, -1, gt)
+								    && AtomLinearEntailedCached(st, gt, unfold_ctx, unfold_epoch))
 									return 1;
 								return 0;
 							}
@@ -11211,9 +12422,9 @@ namespace Rhenium
 								return 0;
 							out_t = {c1};
 							out_f = {c2};
-							if (AtomLinearEntailed(st, c1))
+							if (AtomLinearEntailedCached(st, c1, unfold_ctx, unfold_epoch))
 								return 1;
-							if (AtomLinearEntailed(st, c2))
+							if (AtomLinearEntailedCached(st, c2, unfold_ctx, unfold_epoch))
 								return -1;
 							return 0;
 						case VerificationOperation::LessEqual:
@@ -11221,9 +12432,9 @@ namespace Rhenium
 								return 0;
 							out_t = {c1};
 							out_f = {c2};
-							if (AtomLinearEntailed(st, c1))
+							if (AtomLinearEntailedCached(st, c1, unfold_ctx, unfold_epoch))
 								return 1;
-							if (AtomLinearEntailed(st, c2))
+							if (AtomLinearEntailedCached(st, c2, unfold_ctx, unfold_epoch))
 								return -1;
 							return 0;
 						case VerificationOperation::Greater:
@@ -11231,9 +12442,9 @@ namespace Rhenium
 								return 0;
 							out_t = {c1};
 							out_f = {c2};
-							if (AtomLinearEntailed(st, c1))
+							if (AtomLinearEntailedCached(st, c1, unfold_ctx, unfold_epoch))
 								return 1;
-							if (AtomLinearEntailed(st, c2))
+							if (AtomLinearEntailedCached(st, c2, unfold_ctx, unfold_epoch))
 								return -1;
 							return 0;
 						case VerificationOperation::GreaterEqual:
@@ -11241,9 +12452,9 @@ namespace Rhenium
 								return 0;
 							out_t = {c1};
 							out_f = {c2};
-							if (AtomLinearEntailed(st, c1))
+							if (AtomLinearEntailedCached(st, c1, unfold_ctx, unfold_epoch))
 								return 1;
-							if (AtomLinearEntailed(st, c2))
+							if (AtomLinearEntailedCached(st, c2, unfold_ctx, unfold_epoch))
 								return -1;
 							return 0;
 						default: return 0;
@@ -11572,13 +12783,16 @@ namespace Rhenium
 				const std::size_t n = st.spec_atoms.size();
 				if (n < 2)
 					return;
+				std::optional<AtomEntailmentCtx> cong_ctx;
+				std::uint64_t                    cong_epoch = ~0ULL;
 				auto lfs_equal = [&](const LinearForm& a, const LinearForm& b) -> bool
 				{
 					if (LinearFormEqual(a, b))
 						return true;
 					KernelLinearConstraint c1, c2;
 					return MakeDiffLe(a, b, 0, c1) && MakeDiffLe(b, a, 0, c2)
-					    && AtomLinearEntailed(st, c1) && AtomLinearEntailed(st, c2);
+					    && AtomLinearEntailedCached(st, c1, cong_ctx, cong_epoch)
+					    && AtomLinearEntailedCached(st, c2, cong_ctx, cong_epoch);
 				};
 				for (std::size_t i = 0; i < n; ++i)
 				{
@@ -11933,18 +13147,34 @@ namespace Rhenium
 				std::vector<PureEvalVal> places(fn.places.size());
 				std::uint32_t            cur_blk  = fn.entry.value;
 				std::uint32_t            prev_blk = ~0u;
-				auto                     wrap_int = [](KernelInt128 v, std::uint32_t bw,
-                                   bool is_signed) -> PureEvalVal
+				auto wrap_int = [](KernelUInt128 u, std::uint32_t bw,
+				                   bool is_signed) -> PureEvalVal
 				{
-					if (bw == 0 || bw > 128)
+					// Only integer types whose entire value range fits in signed `KernelInt128`
+					// (`i1..i128`, `u1..u127`) can be faithfully wrapped into `PureEvalVal::iv`.
+					// `u128` (`bw == 128 && !is_signed`) fails closed (`Invalid`) so values
+					// >= 2^127 can never alias negative `KernelInt128` numbers.
+					if (!HasCompactIntBounds(bw, is_signed))
 						return {};
-					KernelUInt128 u = static_cast<KernelUInt128>(v);
-					if (bw < 128)
-						u &= (KernelUInt128{1} << bw) - 1u;
-					KernelInt128 res = static_cast<KernelInt128>(u);
-					if (is_signed && bw < 128 && (u & (KernelUInt128{1} << (bw - 1u))) != 0)
-						res = static_cast<KernelInt128>(u | (~KernelUInt128{0} << bw));
-					return PureEvalVal{PureEvalVal::Kind::Int, res, 0.0, 0};
+					if (bw == 128)
+					{
+						KernelInt128 res = 0;
+						if ((u >> 127u) == 0u)
+							res = static_cast<KernelInt128>(u);
+						else if (u == (KernelUInt128{1} << 127u))
+							res = kI128Min;
+						else
+							res = -static_cast<KernelInt128>(KernelUInt128{0} - u);
+						return PureEvalVal{PureEvalVal::Kind::Int, res, 0.0, 0};
+					}
+					u &= (KernelUInt128{1} << bw) - 1u;
+					if (is_signed && (u & (KernelUInt128{1} << (bw - 1u))) != 0u)
+					{
+						const KernelUInt128 mag = (KernelUInt128{1} << bw) - u;
+						return PureEvalVal{
+							PureEvalVal::Kind::Int, -static_cast<KernelInt128>(mag), 0.0, 0};
+					}
+					return PureEvalVal{PureEvalVal::Kind::Int, static_cast<KernelInt128>(u), 0.0, 0};
 				};
 				auto eval_ieee_bin = [](VerificationOperation op, double a, double b,
 				                        std::uint32_t bw) -> PureEvalVal
@@ -12091,7 +13321,13 @@ namespace Rhenium
 									         || rty->kind == VerificationTypeKind::Enum)
 									{
 										if (inst.in_wrapping)
-											out = wrap_int(s.iv, rty->bit_width, rty->is_signed);
+										{
+											out = wrap_int(
+												static_cast<KernelUInt128>(s.iv), rty->bit_width,
+												rty->is_signed);
+											if (out.kind == PureEvalVal::Kind::Invalid)
+												return {};
+										}
 										else if (FitsIntType(s.iv, rty->bit_width, rty->is_signed))
 											out = s;
 										else
@@ -12283,11 +13519,13 @@ namespace Rhenium
 										out = PureEvalVal{PureEvalVal::Kind::Int, r, 0.0, 0};
 									}
 									else
+									{
 										out = wrap_int(
-											static_cast<KernelInt128>(
-												KernelUInt128{0}
-												- static_cast<KernelUInt128>(a.iv)),
+											KernelUInt128{0} - static_cast<KernelUInt128>(a.iv),
 											rty->bit_width, rty->is_signed);
+										if (out.kind == PureEvalVal::Kind::Invalid)
+											return {};
+									}
 									break;
 								}
 							case VerificationOperation::CheckedAdd:
@@ -12338,9 +13576,9 @@ namespace Rhenium
 											ur = ua - ub;
 										else
 											ur = ua * ub;
-										out = wrap_int(
-											static_cast<KernelInt128>(ur), rty->bit_width,
-											rty->is_signed);
+										out = wrap_int(ur, rty->bit_width, rty->is_signed);
+										if (out.kind == PureEvalVal::Kind::Invalid)
+											return {};
 									}
 									break;
 								}
@@ -12350,9 +13588,12 @@ namespace Rhenium
 									const PureEvalVal a = gop(0);
 									const PureEvalVal b = gop(1);
 									if (a.kind != PureEvalVal::Kind::Int
-									    || b.kind != PureEvalVal::Kind::Int || b.iv == 0 || !rty)
+									    || b.kind != PureEvalVal::Kind::Int || b.iv == 0 || !rty
+									    || !HasCompactIntBounds(rty->bit_width, rty->is_signed))
 										return {};
-									if (rty->is_signed && HasCompactIntBounds(rty->bit_width, true)
+									if (!rty->is_signed && (a.iv < 0 || b.iv < 0))
+										return {};
+									if (rty->is_signed
 									    && a.iv == TypeMin128(rty->bit_width, true) && b.iv == -1)
 										return {};
 									const KernelInt128 r =
@@ -12380,9 +13621,9 @@ namespace Rhenium
 										ur = ua | ub;
 									else
 										ur = ua ^ ub;
-									out = wrap_int(
-										static_cast<KernelInt128>(ur), rty->bit_width,
-										rty->is_signed);
+									out = wrap_int(ur, rty->bit_width, rty->is_signed);
+									if (out.kind == PureEvalVal::Kind::Invalid)
+										return {};
 									break;
 								}
 							case VerificationOperation::Equal:
@@ -12816,16 +14057,28 @@ namespace Rhenium
 						st.contradictory = true;
 					return;
 				}
-				for (auto& existing: st.linear_facts)
-					if (existing.terms == c.terms)
+				const IrState::LinearFactMeta        cm   = MakeLinearFactMeta(c);
+				const std::size_t                    nf   = st.linear_facts.size();
+				const IrState::LinearFactMeta* const meta = st.linear_fact_meta.data();
+				for (std::size_t i = 0u; i < nf; ++i)
+				{
+					const IrState::LinearFactMeta& em = meta[i];
+					if (em.terms_hash == cm.terms_hash && em.len == cm.len
+					    && em.first_var == cm.first_var && st.linear_facts[i].terms == c.terms)
 					{
-						if (c.rhs < existing.rhs)
-							existing.rhs = c.rhs;
+						if (c.rhs < st.linear_facts[i].rhs)
+						{
+							st.linear_facts[i].rhs = c.rhs;
+							++st.linear_facts_epoch;
+						}
 						return;
 					}
-				if (st.linear_facts.size() >= 512)
+				}
+				if (nf >= 512u)
 					return;
 				st.linear_facts.push_back(c);
+				st.linear_fact_meta.push_back(cm);
+				++st.linear_facts_epoch;
 			}
 
 			void PropagateLinearBounds(IrState& st) const
@@ -12848,73 +14101,143 @@ namespace Rhenium
 						default: return OptInterval::Unknown();
 					}
 				};
-				auto tighten_atom_iv = [&](std::uint32_t aid, OptInterval iv)
+				auto tighten_atom_iv = [&](std::uint32_t aid, OptInterval cur, OptInterval iv) -> bool
 				{
 					if (aid >= m_atoms.size() || !iv.known)
-						return;
-					const AtomKey& ak = m_atoms[aid];
+						return false;
+					const OptInterval next = IntersectOptIv(cur, iv, st.contradictory);
+					if (st.contradictory)
+						return true;
+					const bool tighter = !cur.known || next.lo > cur.lo || next.hi < cur.hi;
+					const AtomKey& ak  = m_atoms[aid];
+					auto write_if_missing_or_wider =
+						[&](FlatSortedMap<std::uint32_t, OptInterval>& m,
+						    std::uint32_t                              id) -> bool
+					{
+						auto it = m.find(id);
+						if (it == m.end() || !it->second.known)
+						{
+							m[id] = next;
+							return true;
+						}
+						if (next.lo > it->second.lo || next.hi < it->second.hi)
+						{
+							it->second = next;
+							return true;
+						}
+						return false;
+					};
 					switch (ak.kind)
 					{
 						case KernelIrVarKind::Value:
 							{
-								const OptInterval cur = EvalValIv(ValueId::FromIndex(ak.id), st);
-								st.val_iv[ak.id]      = IntersectOptIv(cur, iv, st.contradictory);
+								write_if_missing_or_wider(st.val_iv, ak.id);
+								bool alias_tighter = false;
 								if (auto pit = st.val_place_alias.find(ak.id);
 								    pit != st.val_place_alias.end())
 								{
 									const OptInterval pcur =
 										EvalPlaceIv(PlaceId::FromIndex(pit->second), st);
-									st.place_iv[pit->second] =
+									const OptInterval pnext =
 										IntersectOptIv(pcur, iv, st.contradictory);
+									if (st.contradictory || !pcur.known || pnext.lo > pcur.lo
+									    || pnext.hi < pcur.hi)
+									{
+										st.place_iv[pit->second] = pnext;
+										alias_tighter            = true;
+									}
 								}
-								break;
+								return tighter || alias_tighter || st.contradictory;
 							}
 						case KernelIrVarKind::Place:
-							{
-								const OptInterval cur =
-									EvalPlaceIv(PlaceId::FromIndex(ak.id), st);
-								st.place_iv[ak.id] = IntersectOptIv(cur, iv, st.contradictory);
-								break;
-							}
+							write_if_missing_or_wider(st.place_iv, ak.id);
+							return tighter;
 						case KernelIrVarKind::ValueLength:
-							{
-								const OptInterval cur = EvalLenIv(ValueId::FromIndex(ak.id), st);
-								st.val_len_iv[ak.id]  = IntersectOptIv(cur, iv, st.contradictory);
-								break;
-							}
+							write_if_missing_or_wider(st.val_len_iv, ak.id);
+							return tighter;
 						case KernelIrVarKind::PlaceLength:
-							{
-								const OptInterval cur =
-									EvalPlaceLenIv(PlaceId::FromIndex(ak.id), st);
-								st.place_len_iv[ak.id] = IntersectOptIv(cur, iv, st.contradictory);
-								break;
-							}
-						default: break;
+							write_if_missing_or_wider(st.place_len_iv, ak.id);
+							return tighter;
+						default: return false;
 					}
 				};
 
-				auto apply_linear_bound_constraint = [&](const KernelLinearConstraint& c)
+				auto stored_missing_or_wider = [&](std::uint32_t aid, OptInterval iv) -> bool
 				{
-					if (c.terms.empty() || c.terms.size() > 4)
-						return;
-					for (std::size_t j = 0; j < c.terms.size() && !st.contradictory; ++j)
+					if (aid >= m_atoms.size() || !iv.known)
+						return false;
+					const AtomKey& ak = m_atoms[aid];
+					auto check = [&](const FlatSortedMap<std::uint32_t, OptInterval>& m,
+					                 std::uint32_t                                    id) -> bool
 					{
+						auto it = m.find(id);
+						return it == m.end() || !it->second.known || iv.lo > it->second.lo
+						    || iv.hi < it->second.hi;
+					};
+					switch (ak.kind)
+					{
+						case KernelIrVarKind::Value:
+							if (check(st.val_iv, ak.id))
+								return true;
+							if (auto pit = st.val_place_alias.find(ak.id);
+							    pit != st.val_place_alias.end() && check(st.place_iv, pit->second))
+								return true;
+							return false;
+						case KernelIrVarKind::Place: return check(st.place_iv, ak.id);
+						case KernelIrVarKind::ValueLength: return check(st.val_len_iv, ak.id);
+						case KernelIrVarKind::PlaceLength: return check(st.place_len_iv, ak.id);
+						default: return false;
+					}
+				};
+
+				auto apply_linear_bound_constraint = [&](const KernelLinearConstraint& c) -> bool
+				{
+					const std::size_t n = c.terms.size();
+					if (n == 0u || n > 4u)
+						return false;
+					OptInterval  ivs[4];
+					KernelInt128 term_min[4];
+					bool         min_ok[4] = {};
+					std::size_t  bad_cnt   = 0u;
+					auto refresh_terms = [&]()
+					{
+						bad_cnt = 0u;
+						for (std::size_t i = 0u; i < n; ++i)
+						{
+							ivs[i]    = get_atom_iv(c.terms[i].first);
+							min_ok[i] = false;
+							if (!ivs[i].known)
+							{
+								++bad_cnt;
+								continue;
+							}
+							const KernelInt128 ci = c.terms[i].second;
+							const KernelInt128 ep = ci > 0 ? ivs[i].lo : ivs[i].hi;
+							if (CheckedMul128(ci, ep, term_min[i]))
+								min_ok[i] = true;
+							else
+								++bad_cnt;
+						}
+					};
+					refresh_terms();
+					if (bad_cnt > 1u)
+						return false;
+					bool changed = false;
+					for (std::size_t j = 0u; j < n && !st.contradictory; ++j)
+					{
+						if (bad_cnt > 1u)
+							break;
+						if (bad_cnt == 1u && min_ok[j])
+							continue;
+						if (!ivs[j].known)
+							continue;
 						KernelInt128 other_min = 0;
 						bool         ok        = true;
-						for (std::size_t i = 0; i < c.terms.size(); ++i)
+						for (std::size_t i = 0u; i < n; ++i)
 						{
 							if (i == j)
 								continue;
-							const OptInterval iv = get_atom_iv(c.terms[i].first);
-							if (!iv.known)
-							{
-								ok = false;
-								break;
-							}
-							const KernelInt128 ep = c.terms[i].second > 0 ? iv.lo : iv.hi;
-							KernelInt128       p  = 0;
-							if (!CheckedMul128(c.terms[i].second, ep, p)
-							    || !CheckedAdd128(other_min, p, other_min))
+							if (!min_ok[i] || !CheckedAdd128(other_min, term_min[i], other_min))
 							{
 								ok = false;
 								break;
@@ -12925,17 +14248,25 @@ namespace Rhenium
 						KernelInt128 bound = 0;
 						if (!CheckedSub128(c.rhs, other_min, bound))
 							continue;
-						const KernelInt128 cj = c.terms[j].second;
+						const KernelInt128 cj  = c.terms[j].second;
+						const OptInterval  cur = ivs[j];
 						if (cj > 0)
 						{
 							KernelInt128 hi = 0;
 							if (FloorDiv128(bound, cj, hi))
 							{
-								const OptInterval cur = get_atom_iv(c.terms[j].first);
-								if (cur.known)
-									tighten_atom_iv(
-										c.terms[j].first,
-										OptInterval::Range(cur.lo, std::min(cur.hi, hi)));
+								const OptInterval next_iv =
+									OptInterval::Range(cur.lo, std::min(cur.hi, hi));
+								if (hi < cur.hi
+								    || stored_missing_or_wider(c.terms[j].first, next_iv))
+								{
+									if (tighten_atom_iv(c.terms[j].first, cur, next_iv))
+									{
+										changed = true;
+										if (!st.contradictory)
+											refresh_terms();
+									}
+								}
 							}
 						}
 						else if (cj < 0 && cj != kI128Min && bound != kI128Min)
@@ -12943,20 +14274,32 @@ namespace Rhenium
 							KernelInt128 lo = 0;
 							if (CeilDiv128(-bound, -cj, lo))
 							{
-								const OptInterval cur = get_atom_iv(c.terms[j].first);
-								if (cur.known)
-									tighten_atom_iv(
-										c.terms[j].first,
-										OptInterval::Range(std::max(cur.lo, lo), cur.hi));
+								const OptInterval next_iv =
+									OptInterval::Range(std::max(cur.lo, lo), cur.hi);
+								if (lo > cur.lo
+								    || stored_missing_or_wider(c.terms[j].first, next_iv))
+								{
+									if (tighten_atom_iv(c.terms[j].first, cur, next_iv))
+									{
+										changed = true;
+										if (!st.contradictory)
+											refresh_terms();
+									}
+								}
 							}
 						}
 					}
+					return changed;
 				};
 
 				for (int pass = 0; pass < 2 && !st.contradictory; ++pass)
 				{
+					bool any_changed = false;
 					for (const KernelLinearConstraint& c: st.linear_facts)
-						apply_linear_bound_constraint(c);
+						if (apply_linear_bound_constraint(c))
+							any_changed = true;
+					if (!any_changed)
+						break;
 				}
 				// Fast sound 2-step Fourier-Motzkin pair elimination on compact linear-fact
 				// sets (`<= 24` constraints): eliminates intermediate variables in chains such as
@@ -13172,42 +14515,68 @@ namespace Rhenium
 				out.has_unmodeled_assumption =
 					a.has_unmodeled_assumption || b.has_unmodeled_assumption;
 
-				auto join_iv_map = [&](const std::unordered_map<std::uint32_t, OptInterval>& ma,
-				                       const std::unordered_map<std::uint32_t, OptInterval>& mb,
-				                       std::unordered_map<std::uint32_t, OptInterval>&       mo)
+				auto join_iv_map = [&](const FlatSortedMap<std::uint32_t, OptInterval>& ma,
+				                       const FlatSortedMap<std::uint32_t, OptInterval>& mb,
+				                       FlatSortedMap<std::uint32_t, OptInterval>&       mo)
 				{
-					for (const auto& [k, va]: ma)
+					mo.reserve(std::min(ma.size(), mb.size()));
+					auto ia = ma.begin();
+					auto ib = mb.begin();
+					while (ia != ma.end() && ib != mb.end())
 					{
-						auto it = mb.find(k);
-						if (it == mb.end() || !va.known || !it->second.known)
-							continue;
-						if (widen && (it->second.lo < va.lo || it->second.hi > va.hi))
-							continue;
-						mo[k] = JoinOptIv(va, it->second);
+						if (ia->first < ib->first)
+							++ia;
+						else if (ib->first < ia->first)
+							++ib;
+						else
+						{
+							if (ia->second.known && ib->second.known
+							    && !(widen
+							         && (ib->second.lo < ia->second.lo
+							             || ib->second.hi > ia->second.hi)))
+								mo.append_sorted(ia->first, JoinOptIv(ia->second, ib->second));
+							++ia;
+							++ib;
+						}
 					}
 				};
 				join_iv_map(a.val_iv, b.val_iv, out.val_iv);
-				for (const auto& [k, va]: a.place_iv)
 				{
-					auto it = b.place_iv.find(k);
-					if (it == b.place_iv.end() || !va.known || !it->second.known)
-						continue;
-					const OptInterval& vb = it->second;
-					if (!widen || (vb.lo >= va.lo && vb.hi <= va.hi))
+					out.place_iv.reserve(std::min(a.place_iv.size(), b.place_iv.size()));
+					auto ia = a.place_iv.begin();
+					auto ib = b.place_iv.begin();
+					while (ia != a.place_iv.end() && ib != b.place_iv.end())
 					{
-						out.place_iv[k] = JoinOptIv(va, vb);
-						continue;
-					}
-					if (!drop_relational && k < m_fn.places.size())
-					{
-						const OptInterval decl =
-							KernelDeclaredInterval(m_module, m_fn.places[k].type);
-						if (decl.known)
+						if (ia->first < ib->first)
+							++ia;
+						else if (ib->first < ia->first)
+							++ib;
+						else
 						{
-							const KernelInt128 lo = vb.lo < va.lo ? decl.lo : va.lo;
-							const KernelInt128 hi = vb.hi > va.hi ? decl.hi : va.hi;
-							if (lo <= hi && (lo > decl.lo || hi < decl.hi))
-								out.place_iv[k] = OptInterval::Range(lo, hi);
+							const std::uint32_t k  = ia->first;
+							const OptInterval&  va = ia->second;
+							const OptInterval&  vb = ib->second;
+							if (va.known && vb.known)
+							{
+								if (!widen || (vb.lo >= va.lo && vb.hi <= va.hi))
+									out.place_iv.append_sorted(k, JoinOptIv(va, vb));
+								else if (!drop_relational && k < m_fn.places.size())
+								{
+									const OptInterval decl =
+										KernelDeclaredInterval(m_module, m_fn.places[k].type);
+									if (decl.known)
+									{
+										const KernelInt128 lo = vb.lo < va.lo ? decl.lo : va.lo;
+										const KernelInt128 hi = vb.hi > va.hi ? decl.hi : va.hi;
+										if (lo <= hi && (lo > decl.lo || hi < decl.hi))
+											out.place_iv.append_sorted(
+												k, OptInterval::Range(lo, hi)
+											);
+									}
+								}
+							}
+							++ia;
+							++ib;
 						}
 					}
 				}
@@ -13215,42 +14584,69 @@ namespace Rhenium
 				join_iv_map(a.place_len_iv, b.place_len_iv, out.place_len_iv);
 				join_iv_map(a.region_elem_iv, b.region_elem_iv, out.region_elem_iv);
 
-				auto join_f_map = [&](const std::unordered_map<std::uint32_t, IrFloatBounds>& ma,
-				                      const std::unordered_map<std::uint32_t, IrFloatBounds>& mb,
-				                      std::unordered_map<std::uint32_t, IrFloatBounds>&       mo)
+				auto join_f_map = [&](const FlatSortedMap<std::uint32_t, IrFloatBounds>& ma,
+				                      const FlatSortedMap<std::uint32_t, IrFloatBounds>& mb,
+				                      FlatSortedMap<std::uint32_t, IrFloatBounds>&       mo)
 				{
-					for (const auto& [k, fa]: ma)
+					mo.reserve(std::min(ma.size(), mb.size()));
+					auto ia = ma.begin();
+					auto ib = mb.begin();
+					while (ia != ma.end() && ib != mb.end())
 					{
-						auto it = mb.find(k);
-						if (it == mb.end())
-							continue;
-						if (widen
-						    && ((fa.has_lo && (!it->second.has_lo || it->second.lo < fa.lo))
-						        || (fa.has_hi && (!it->second.has_hi || it->second.hi > fa.hi))))
+						if (ia->first < ib->first)
+							++ia;
+						else if (ib->first < ia->first)
+							++ib;
+						else
 						{
-							if (fa.finite && it->second.finite)
+							const IrFloatBounds& fa = ia->second;
+							const IrFloatBounds& fb = ib->second;
+							if (widen
+							    && ((fa.has_lo && (!fb.has_lo || fb.lo < fa.lo))
+							        || (fa.has_hi && (!fb.has_hi || fb.hi > fa.hi))))
 							{
-								IrFloatBounds fin_only;
-								fin_only.finite = true;
-								mo[k]           = fin_only;
+								if (fa.finite && fb.finite)
+								{
+									IrFloatBounds fin_only;
+									fin_only.finite = true;
+									mo.append_sorted(ia->first, fin_only);
+								}
 							}
-							continue;
+							else
+							{
+								const IrFloatBounds jf = JoinFloatBounds(fa, fb);
+								if (jf.finite || jf.has_lo || jf.has_hi)
+									mo.append_sorted(ia->first, jf);
+							}
+							++ia;
+							++ib;
 						}
-						const IrFloatBounds jf = JoinFloatBounds(fa, it->second);
-						if (jf.finite || jf.has_lo || jf.has_hi)
-							mo[k] = jf;
 					}
 				};
 				join_f_map(a.val_float, b.val_float, out.val_float);
 				join_f_map(a.place_float, b.place_float, out.place_float);
 
-				auto join_u32_map = [&](const std::unordered_map<std::uint32_t, std::uint32_t>& ma,
-				                        const std::unordered_map<std::uint32_t, std::uint32_t>& mb,
-				                        std::unordered_map<std::uint32_t, std::uint32_t>&       mo)
+				auto join_u32_map = [&](const FlatSortedMap<std::uint32_t, std::uint32_t>& ma,
+				                        const FlatSortedMap<std::uint32_t, std::uint32_t>& mb,
+				                        FlatSortedMap<std::uint32_t, std::uint32_t>&       mo)
 				{
-					for (const auto& [k, va]: ma)
-						if (auto it = mb.find(k); it != mb.end() && it->second == va)
-							mo[k] = va;
+					mo.reserve(std::min(ma.size(), mb.size()));
+					auto ia = ma.begin();
+					auto ib = mb.begin();
+					while (ia != ma.end() && ib != mb.end())
+					{
+						if (ia->first < ib->first)
+							++ia;
+						else if (ib->first < ia->first)
+							++ib;
+						else
+						{
+							if (ia->second == ib->second)
+								mo.append_sorted(ia->first, ia->second);
+							++ia;
+							++ib;
+						}
+					}
 				};
 				join_u32_map(a.val_place_alias, b.val_place_alias, out.val_place_alias);
 				join_u32_map(a.val_len_of_val, b.val_len_of_val, out.val_len_of_val);
@@ -13260,23 +14656,44 @@ namespace Rhenium
 				join_u32_map(a.val_saved_place, b.val_saved_place, out.val_saved_place);
 
 				{
-					std::unordered_set<std::uint32_t> arr_keys;
-					for (const auto& [p, _]: a.array_ver)
-						arr_keys.insert(p);
-					for (const auto& [p, _]: b.array_ver)
-						arr_keys.insert(p);
-					for (std::uint32_t p: arr_keys)
+					out.array_ver.reserve(a.array_ver.size() + b.array_ver.size());
+					auto ia = a.array_ver.begin();
+					auto ib = b.array_ver.begin();
+					while (ia != a.array_ver.end() || ib != b.array_ver.end())
 					{
-						const auto          ia = a.array_ver.find(p);
-						const auto          ib = b.array_ver.find(p);
-						const std::uint64_t va = ia != a.array_ver.end() ? ia->second : 0ULL;
-						const std::uint64_t vb = ib != b.array_ver.end() ? ib->second : 0ULL;
-						if (va == vb)
-							out.array_ver[p] = va;
+						std::uint32_t p  = 0u;
+						std::uint64_t va = 0ULL;
+						std::uint64_t vb = 0ULL;
+						if (ib == b.array_ver.end()
+						    || (ia != a.array_ver.end() && ia->first < ib->first))
+						{
+							p  = ia->first;
+							va = ia->second;
+							++ia;
+						}
+						else if (ia == a.array_ver.end() || ib->first < ia->first)
+						{
+							p  = ib->first;
+							vb = ib->second;
+							++ib;
+						}
 						else
-							out.array_ver[p] = 0x4000000000000000ULL
-							                 | (static_cast<std::uint64_t>(merge_tag) << 30)
-							                 | static_cast<std::uint64_t>(p);
+						{
+							p  = ia->first;
+							va = ia->second;
+							vb = ib->second;
+							++ia;
+							++ib;
+						}
+						if (va == vb)
+							out.array_ver.append_sorted(p, va);
+						else
+							out.array_ver.append_sorted(
+								p,
+								0x4000000000000000ULL
+									| (static_cast<std::uint64_t>(merge_tag) << 30)
+									| static_cast<std::uint64_t>(p)
+							);
 					}
 				}
 
@@ -13286,13 +14703,23 @@ namespace Rhenium
 					// intersection of `linear_facts` (`a ∩ b`) is strictly shrinking and
 					// finite-height, while preserving immutable entry `requires` equalities
 					// (e.g. `num_vars == vars.len`, `trail.len == vars.len`) across big loops.
-					for (const auto& la: a.linear_facts)
-						for (const auto& lb: b.linear_facts)
-							if (LinearConstraintEqual(la, lb))
+					const std::size_t                    na = a.linear_facts.size();
+					const std::size_t                    nb = b.linear_facts.size();
+					const IrState::LinearFactMeta* const ma = a.linear_fact_meta.data();
+					const IrState::LinearFactMeta* const mb = b.linear_fact_meta.data();
+					for (std::size_t i = 0u; i < na; ++i)
+					{
+						const auto& m_i = ma[i];
+						const auto& la  = a.linear_facts[i];
+						for (std::size_t j = 0u; j < nb; ++j)
+							if (mb[j].terms_hash == m_i.terms_hash && mb[j].len == m_i.len
+							    && mb[j].first_var == m_i.first_var
+							    && LinearConstraintEqual(la, b.linear_facts[j]))
 							{
 								AddLinearFact(out, la);
 								break;
 							}
+					}
 					return out;
 				}
 
@@ -13333,33 +14760,44 @@ namespace Rhenium
 					res = NormalizeLinearConstraint(res);
 					return changed;
 				};
-				auto match_in_facts = [&](const KernelLinearConstraint& target,
-				                          const IrState&                other,
-				                          KernelInt128&                 out_rhs) -> bool
+				FlatSortedMap<std::uint32_t, OptInterval> iv_cache_a;
+				FlatSortedMap<std::uint32_t, OptInterval> iv_cache_b;
+				auto match_in_facts = [&](const KernelLinearConstraint&              target,
+				                          const IrState::LinearFactMeta&             tmeta,
+				                          const IrState&                             other,
+				                          FlatSortedMap<std::uint32_t, OptInterval>& other_iv_cache,
+				                          KernelInt128&                              out_rhs) -> bool
 				{
-					bool found = false;
-					for (const auto& ob: other.linear_facts)
-						if (ob.terms == target.terms)
+					bool                                 found = false;
+					const std::size_t                    no    = other.linear_facts.size();
+					const IrState::LinearFactMeta* const mo    = other.linear_fact_meta.data();
+					for (std::size_t j = 0u; j < no; ++j)
+						if (mo[j].terms_hash == tmeta.terms_hash && mo[j].len == tmeta.len
+						    && mo[j].first_var == tmeta.first_var
+						    && other.linear_facts[j].terms == target.terms)
 						{
-							if (!found || ob.rhs < out_rhs)
-								out_rhs = ob.rhs;
+							if (!found || other.linear_facts[j].rhs < out_rhs)
+								out_rhs = other.linear_facts[j].rhs;
 							found = true;
 						}
 					if (found)
 					{
 						if (out_rhs > target.rhs && !widen && target.terms.size() <= 2
-						    && IsLinearConEntailedByIr(target, other))
+						    && IsLinearConEntailedByIr(target, other, &other_iv_cache))
 							out_rhs = target.rhs;
 						return true;
 					}
 					KernelLinearConstraint can;
 					if (canon_constraint_in(target, other, can) && !can.terms.empty())
 					{
-						for (const auto& ob: other.linear_facts)
-							if (ob.terms == can.terms)
+						const IrState::LinearFactMeta cmeta = MakeLinearFactMeta(can);
+						for (std::size_t j = 0u; j < no; ++j)
+							if (mo[j].terms_hash == cmeta.terms_hash && mo[j].len == cmeta.len
+							    && mo[j].first_var == cmeta.first_var
+							    && other.linear_facts[j].terms == can.terms)
 							{
-								if (!found || ob.rhs < out_rhs)
-									out_rhs = ob.rhs;
+								if (!found || other.linear_facts[j].rhs < out_rhs)
+									out_rhs = other.linear_facts[j].rhs;
 								found = true;
 							}
 					}
@@ -13373,7 +14811,14 @@ namespace Rhenium
 						bool         ok = true;
 						for (const auto& [aid, c]: target.terms)
 						{
-							const OptInterval iv = EvalAtomIvConst(aid, other);
+							OptInterval iv;
+							if (auto it = other_iv_cache.find(aid); it != other_iv_cache.end())
+								iv = it->second;
+							else
+							{
+								iv                  = EvalAtomIvConst(aid, other);
+								other_iv_cache[aid] = iv;
+							}
 							if (!iv.known)
 							{
 								ok = false;
@@ -13393,17 +14838,18 @@ namespace Rhenium
 							found   = true;
 						}
 					}
-					if (!found && !widen && IsLinearConEntailedByIr(target, other))
+					if (!found && !widen && IsLinearConEntailedByIr(target, other, &other_iv_cache))
 					{
 						out_rhs = target.rhs;
 						found   = true;
 					}
 					return found;
 				};
-				for (const auto& la: a.linear_facts)
+				for (std::size_t i = 0u; i < a.linear_facts.size(); ++i)
 				{
+					const auto&  la        = a.linear_facts[i];
 					KernelInt128 min_b_rhs = 0;
-					if (!match_in_facts(la, b, min_b_rhs))
+					if (!match_in_facts(la, a.linear_fact_meta[i], b, iv_cache_b, min_b_rhs))
 						continue;
 					if (widen && min_b_rhs > la.rhs)
 						continue;
@@ -13413,10 +14859,11 @@ namespace Rhenium
 				}
 				if (!widen)
 				{
-					for (const auto& lb: b.linear_facts)
+					for (std::size_t i = 0u; i < b.linear_facts.size(); ++i)
 					{
+						const auto&  lb        = b.linear_facts[i];
 						KernelInt128 min_a_rhs = 0;
-						if (!match_in_facts(lb, a, min_a_rhs))
+						if (!match_in_facts(lb, b.linear_fact_meta[i], a, iv_cache_a, min_a_rhs))
 							continue;
 						KernelLinearConstraint joined = lb;
 						joined.rhs                    = std::max(lb.rhs, min_a_rhs);
@@ -13427,7 +14874,9 @@ namespace Rhenium
 					// aliased branch `alias == root`, so substituting `root -> alias` in any
 					// linear fact of that branch is sound, and joining with `other` preserves
 					// the merged bound `alias - hints.len <= 0`!
-					auto join_aliased_facts = [&](const IrState& src_st, const IrState& other_st)
+					auto join_aliased_facts = [&](const IrState&                             src_st,
+					                              const IrState&                             other_st,
+					                              FlatSortedMap<std::uint32_t, OptInterval>& other_cache)
 					{
 						for (const auto& [alias_p, _]: src_st.place_alias)
 						{
@@ -13438,10 +14887,15 @@ namespace Rhenium
 								InternAtom(AtomKey{KernelIrVarKind::Place, root_p});
 							const std::uint32_t alias_aid =
 								InternAtom(AtomKey{KernelIrVarKind::Place, alias_p});
-							for (const auto& lf: src_st.linear_facts)
+							const std::uint64_t root_bit =
+								std::uint64_t{1} << (root_aid & 63u);
+							for (std::size_t fi = 0u; fi < src_st.linear_facts.size(); ++fi)
 							{
-								bool has_root  = false;
-								bool has_alias = false;
+								if ((src_st.linear_fact_meta[fi].var_mask & root_bit) == 0u)
+									continue;
+								const auto& lf        = src_st.linear_facts[fi];
+								bool        has_root  = false;
+								bool        has_alias = false;
 								for (const auto& [aid, _c]: lf.terms)
 								{
 									if (aid == root_aid)
@@ -13455,17 +14909,18 @@ namespace Rhenium
 								for (auto& [aid, _c]: sub.terms)
 									if (aid == root_aid)
 										aid = alias_aid;
-								sub = NormalizeLinearConstraint(sub);
-								KernelInt128 other_rhs = 0;
-								if (!match_in_facts(sub, other_st, other_rhs))
+								sub                                 = NormalizeLinearConstraint(sub);
+								const IrState::LinearFactMeta smeta = MakeLinearFactMeta(sub);
+								KernelInt128                  other_rhs = 0;
+								if (!match_in_facts(sub, smeta, other_st, other_cache, other_rhs))
 									continue;
 								sub.rhs = std::max(sub.rhs, other_rhs);
 								AddLinearFact(out, sub);
 							}
 						}
 					};
-					join_aliased_facts(a, b);
-					join_aliased_facts(b, a);
+					join_aliased_facts(a, b, iv_cache_b);
+					join_aliased_facts(b, a, iv_cache_a);
 					// Preserve `Place(p) <= Place(q)` when a branch assigns distinct exact
 					// constants to `p` correlated with a branch-split interval on `q`
 					// (e.g. `m = 2; if (max_len >= 10) m = 10;` => `m <= max_len`) and joining
@@ -14146,9 +15601,32 @@ namespace Rhenium
 							return true;
 					return false;
 				};
-				st.linear_facts.erase(
-					std::remove_if(st.linear_facts.begin(), st.linear_facts.end(), mentions),
-					st.linear_facts.end());
+				const std::uint64_t kill_mask =
+					(p_aid ? (std::uint64_t{1} << (*p_aid & 63u)) : 0u)
+					| (pl_aid ? (std::uint64_t{1} << (*pl_aid & 63u)) : 0u);
+				if (kill_mask != 0u)
+				{
+					const std::size_t nf = st.linear_facts.size();
+					std::size_t       w  = 0u;
+					for (std::size_t r = 0u; r < nf; ++r)
+					{
+						if ((st.linear_fact_meta[r].var_mask & kill_mask) != 0u
+						    && mentions(st.linear_facts[r]))
+							continue;
+						if (w != r)
+						{
+							st.linear_facts[w]     = std::move(st.linear_facts[r]);
+							st.linear_fact_meta[w] = st.linear_fact_meta[r];
+						}
+						++w;
+					}
+					if (w != nf)
+					{
+						st.linear_facts.resize(w);
+						st.linear_fact_meta.resize(w);
+						++st.linear_facts_epoch;
+					}
+				}
 				if (p_aid || pl_aid)
 				{
 					st.scaled_div_rels.erase(
@@ -14371,7 +15849,7 @@ namespace Rhenium
 				if ((st.state_disjs.empty() && st.disj_facts.empty()) || st.contradictory)
 					return;
 				auto arm_consistent =
-					[&](const std::unordered_map<std::uint32_t, OptInterval>&      arm,
+					[&](const FlatSortedMap<std::uint32_t, OptInterval>&           arm,
 					    const std::vector<std::pair<std::uint32_t, KernelInt128>>& arm_excl) -> bool
 				{
 					for (const auto& [pid, aiv]: arm)
@@ -14393,8 +15871,8 @@ namespace Rhenium
 					}
 					return true;
 				};
-				auto apply_arm = [&](const std::unordered_map<std::uint32_t, OptInterval>& arm,
-				                     const std::vector<KernelLinearConstraint>&            arm_lin)
+				auto apply_arm = [&](const FlatSortedMap<std::uint32_t, OptInterval>& arm,
+				                     const std::vector<KernelLinearConstraint>&       arm_lin)
 				{
 					for (const auto& [pid, aiv]: arm)
 					{
@@ -16819,7 +18297,10 @@ namespace Rhenium
 								st.val_float[inst.result.value] = f0;
 							if (auto ait = st.val_place_alias.find(v0.value);
 							    ait != st.val_place_alias.end())
-								st.val_place_alias[inst.result.value] = ait->second;
+							{
+								const std::uint32_t alias_p = ait->second;
+								st.val_place_alias[inst.result.value] = alias_p;
+							}
 						}
 						break;
 					case VerificationOperation::Member:
@@ -20481,8 +21962,8 @@ namespace Rhenium
 					if (!check_iv_map(sub.const_elem_iv, sup.const_elem_iv, no_fb))
 						return false;
 					auto check_f_map =
-						[&](const std::unordered_map<std::uint32_t, IrFloatBounds>& m_sub,
-						    const std::unordered_map<std::uint32_t, IrFloatBounds>& m_sup) -> bool
+						[&](const FlatSortedMap<std::uint32_t, IrFloatBounds>& m_sub,
+						    const FlatSortedMap<std::uint32_t, IrFloatBounds>& m_sup) -> bool
 					{
 						for (const auto& [k, sf]: m_sup)
 						{
@@ -20581,26 +22062,37 @@ namespace Rhenium
 						}
 						return NormalizeLinearConstraint(out);
 					};
-					for (const auto& c: sup.linear_facts)
+					FlatSortedMap<std::uint32_t, OptInterval> iv_cache_sub;
+					const std::size_t                         n_sub    = sub.linear_facts.size();
+					const IrState::LinearFactMeta* const      sub_meta = sub.linear_fact_meta.data();
+					for (std::size_t ci = 0u; ci < sup.linear_facts.size(); ++ci)
 					{
-						bool found = false;
-						for (const auto& sc: sub.linear_facts)
-							if (LinearConstraintEqual(c, sc))
+						const auto&                    c  = sup.linear_facts[ci];
+						const IrState::LinearFactMeta& cm = sup.linear_fact_meta[ci];
+						bool                           found = false;
+						for (std::size_t si = 0u; si < n_sub; ++si)
+							if (sub_meta[si].terms_hash == cm.terms_hash && sub_meta[si].len == cm.len
+							    && sub_meta[si].first_var == cm.first_var
+							    && LinearConstraintEqual(c, sub.linear_facts[si]))
 							{
 								found = true;
 								break;
 							}
 						if (!found)
 						{
-							const KernelLinearConstraint can = canon_in_sub(c);
-							for (const auto& sc: sub.linear_facts)
-								if (LinearConstraintEqual(can, sc))
+							const KernelLinearConstraint  can  = canon_in_sub(c);
+							const IrState::LinearFactMeta canm = MakeLinearFactMeta(can);
+							for (std::size_t si = 0u; si < n_sub; ++si)
+								if (sub_meta[si].terms_hash == canm.terms_hash
+								    && sub_meta[si].len == canm.len
+								    && sub_meta[si].first_var == canm.first_var
+								    && LinearConstraintEqual(can, sub.linear_facts[si]))
 								{
 									found = true;
 									break;
 								}
-							if (!found && !IsLinearConEntailedByIr(c, sub)
-							    && !IsLinearConEntailedByIr(can, sub))
+							if (!found && !IsLinearConEntailedByIr(c, sub, &iv_cache_sub)
+							    && !IsLinearConEntailedByIr(can, sub, &iv_cache_sub))
 								return false;
 						}
 					}
@@ -20635,8 +22127,9 @@ namespace Rhenium
 								if (arm.empty())
 									return false;
 								for (const auto& c: arm)
-									if (!IsLinearConEntailedByIr(c, sub)
-									    && !IsLinearConEntailedByIr(canon_in_sub(c), sub))
+									if (!IsLinearConEntailedByIr(c, sub, &iv_cache_sub)
+									    && !IsLinearConEntailedByIr(
+											   canon_in_sub(c), sub, &iv_cache_sub))
 										return false;
 								return true;
 							};
@@ -24148,6 +25641,38 @@ namespace Rhenium
 			}
 		};
 
+		bool VerifyFarkasCertificateWithScratch(
+			const KernelFarkasCertificate&    certificate,
+			std::vector<ActiveConstraintRef>& active,
+			FarkasVerifyScratch&              scratch,
+			std::string&                      error_out
+		)
+		{
+			if (certificate.nodes.empty())
+			{
+				error_out = "Farkas certificate has no proof nodes";
+				return false;
+			}
+			active.clear();
+			const std::size_t need = certificate.base_constraints.size() + 128u;
+			if (active.capacity() < need)
+				active.reserve(need);
+			for (const KernelLinearConstraint& c: certificate.base_constraints)
+				active.push_back(ActiveConstraintRef{c.terms.data(), c.terms.size(), c.rhs});
+			std::size_t steps_remaining        = 4096;
+			std::size_t coeff_visits_remaining = 8u * 1024u * 1024u;
+			return VerifyFarkasNode(
+				certificate,
+				certificate.root,
+				active,
+				0,
+				steps_remaining,
+				coeff_visits_remaining,
+				scratch,
+				error_out
+			);
+		}
+
 		KernelVerifyResult VerifyObligationsImpl(
 			const VerificationModule*  module,
 			const ProofCertificate&    certificate,
@@ -24235,10 +25760,10 @@ namespace Rhenium
 				return raw;
 			};
 
-			std::unordered_map<ObligationKey, std::uint32_t, ObligationKeyHash> verified_counts;
-			std::unordered_map<ObligationKey, std::uint32_t, ObligationKeyHash> seen_counts;
-			verified_counts.reserve(certificate.obligations.size());
-			seen_counts.reserve(certificate.obligations.size());
+			FlatObligationKeySet seen_keys;
+			seen_keys.Reserve(certificate.obligations.size());
+			std::vector<ActiveConstraintRef> farkas_active;
+			FarkasVerifyScratch              farkas_scratch;
 
 			for (const ObligationCertificate& ob: certificate.obligations)
 			{
@@ -24308,7 +25833,7 @@ namespace Rhenium
 						static_cast<std::uint8_t>(ob.kind),
 						ob.clause_index,
 					};
-					if (seen_counts.count(dup_key) != 0)
+					if (seen_keys.Contains(dup_key))
 					{
 						err      = "duplicate certificate entry for obligation clause";
 						ir_valid = false;
@@ -24425,7 +25950,9 @@ namespace Rhenium
 						if (options.strict_kernel && ob.witness.farkas.vc_hash == 0)
 							err = "strict kernel mode requires non-zero vc_hash on Farkas witness";
 						else
-							ok = VerifyFarkasCertificate(ob.witness.farkas, err);
+							ok = VerifyFarkasCertificateWithScratch(
+								ob.witness.farkas, farkas_active, farkas_scratch, err
+							);
 						if (ok && module && analyzer && ir_inst && ir_st)
 							ok = analyzer->VerifyFarkasProvenance(
 								*ir_inst, ob.kind, ob.clause_index, ob.witness, *ir_st, err);
@@ -24550,12 +26077,12 @@ namespace Rhenium
 				}
 				if (ob.function_id.IsValid() && ob.instruction_id.IsValid())
 				{
-					++seen_counts[ObligationKey{
+					seen_keys.Insert(ObligationKey{
 						ob.function_id.value,
 						ob.instruction_id.value,
 						static_cast<std::uint8_t>(ob.kind),
 						ob.clause_index,
-					}];
+					});
 				}
 				if (!ok)
 				{
@@ -24566,15 +26093,6 @@ namespace Rhenium
 							+ VerificationObligationKindName(ob.kind) + "` certificate",
 						std::move(err)
 					);
-				}
-				else if (ob.function_id.IsValid() && ob.instruction_id.IsValid())
-				{
-					++verified_counts[ObligationKey{
-						ob.function_id.value,
-						ob.instruction_id.value,
-						static_cast<std::uint8_t>(ob.kind),
-						ob.clause_index,
-					}];
 				}
 			}
 
@@ -24597,7 +26115,7 @@ namespace Rhenium
 							static_cast<std::uint8_t>(kind),
 							ci,
 						};
-						if (seen_counts.count(key) != 0)
+						if (seen_keys.Contains(key))
 							++covered;
 					}
 					if (covered < min_count)
@@ -25169,7 +26687,7 @@ namespace Rhenium
 				w.Bool(edge.case_upper_negative);
 			}
 		}
-		return Sha256(w.Data().data(), w.Data().size());
+		return KernelSha256(w.Data().data(), w.Data().size());
 	}
 
 	bool VerifyFarkasCertificate(
@@ -25177,28 +26695,9 @@ namespace Rhenium
 		std::string&                   error_out
 	)
 	{
-		if (certificate.nodes.empty())
-		{
-			error_out = "Farkas certificate has no proof nodes";
-			return false;
-		}
 		std::vector<ActiveConstraintRef> active;
-		active.reserve(certificate.base_constraints.size() + 128u);
-		for (const KernelLinearConstraint& c: certificate.base_constraints)
-			active.push_back(ActiveConstraintRef{c.terms.data(), c.terms.size(), c.rhs});
-		std::size_t         steps_remaining        = 4096;
-		std::size_t         coeff_visits_remaining = 8u * 1024u * 1024u;
-		FarkasVerifyScratch scratch;
-		return VerifyFarkasNode(
-			certificate,
-			certificate.root,
-			active,
-			0,
-			steps_remaining,
-			coeff_visits_remaining,
-			scratch,
-			error_out
-		);
+		FarkasVerifyScratch              scratch;
+		return VerifyFarkasCertificateWithScratch(certificate, active, scratch, error_out);
 	}
 
 	bool VerifyFarkasCertificateBound(
@@ -26280,7 +27779,7 @@ namespace Rhenium
 			}
 		}
 
-		const auto digest = Sha256(w.Data().data(), w.Data().size());
+		const auto digest = KernelSha256(w.Data().data(), w.Data().size());
 		for (std::uint8_t b: digest)
 			w.U8(b);
 		return w.Take();
@@ -26302,7 +27801,7 @@ namespace Rhenium
 			error_out = "invalid proof certificate magic header (expected `RCRT`)";
 			return std::nullopt;
 		}
-		const auto expected_digest = Sha256(data, size - 32);
+		const auto expected_digest = KernelSha256(data, size - 32);
 		if (std::memcmp(expected_digest.data(), data + size - 32, 32) != 0)
 		{
 			error_out = "proof certificate checksum mismatch (file corrupted or tampered)";
@@ -26432,13 +27931,7 @@ namespace Rhenium
 											error_out = "invalid Farkas multiplier count";
 											return std::nullopt;
 										}
-										node.farkas.multipliers.reserve(mn);
-										for (std::uint32_t j = 0; j < mn; ++j)
-										{
-											const std::uint32_t cid = r.U32();
-											const KernelInt128  lam = r.I128();
-											node.farkas.multipliers.emplace_back(cid, lam);
-										}
+										r.ReadTermPairs(mn, node.farkas.multipliers);
 										break;
 									}
 								case KernelProofNode::Kind::IntBoundSplit:
@@ -26530,9 +28023,7 @@ namespace Rhenium
 							error_out = "invalid enum case count in certificate";
 							return std::nullopt;
 						}
-						pw.enum_cases.reserve(cn);
-						for (std::uint32_t k = 0; k < cn; ++k)
-							pw.enum_cases.push_back(r.U64());
+						r.ReadU64Vec(cn, pw.enum_cases);
 						break;
 					}
 				case ProofWitnessKind::RupProof:
@@ -26557,9 +28048,7 @@ namespace Rhenium
 								error_out = "invalid RUP clause literal count in certificate";
 								return std::nullopt;
 							}
-							c.lits.reserve(ln);
-							for (std::uint32_t j = 0; j < ln; ++j)
-								c.lits.push_back(r.U32());
+							r.ReadU32Vec(ln, c.lits);
 							rc.initial_clauses.push_back(std::move(c));
 						}
 						const std::uint32_t st_n = r.U32();
@@ -26580,18 +28069,14 @@ namespace Rhenium
 								error_out = "invalid RUP step literal count in certificate";
 								return std::nullopt;
 							}
-							s.lits.reserve(ln);
-							for (std::uint32_t j = 0; j < ln; ++j)
-								s.lits.push_back(r.U32());
+							r.ReadU32Vec(ln, s.lits);
 							const std::uint32_t hn = r.U32();
 							if (!r.Ok() || hn > 65536u)
 							{
 								error_out = "invalid RUP step hint count in certificate";
 								return std::nullopt;
 							}
-							s.hints.reserve(hn);
-							for (std::uint32_t j = 0; j < hn; ++j)
-								s.hints.push_back(r.U32());
+							r.ReadU32Vec(hn, s.hints);
 							rc.steps.push_back(std::move(s));
 						}
 						pw.has_ir_bindings = r.Bool();
@@ -26772,7 +28257,10 @@ namespace Rhenium
 			return std::nullopt;
 		}
 		std::vector<std::uint8_t> bytes;
-		char                      buf[4096];
+		const auto                fsize = fs::file_size(path, ec);
+		if (!ec && fsize > 0u && fsize <= (512ull << 20))
+			bytes.reserve(static_cast<std::size_t>(fsize));
+		char buf[65536];
 		while (in.read(buf, sizeof(buf)) || in.gcount() > 0)
 		{
 			bytes.insert(

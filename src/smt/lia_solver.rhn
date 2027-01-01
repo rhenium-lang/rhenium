@@ -1259,6 +1259,7 @@ BranchOut solve_int_linear(
     lia_simplex.AuditCon[] audit_cons,
     lia_simplex.AuditTerm[] audit_terms,
     bigint.BigRat[] tab,
+    u32 tab_stride,
     bigint.BigRat[] val,
     bigint.BigRat[] lo_rat,
     bigint.BigRat[] hi_rat,
@@ -1279,15 +1280,7 @@ BranchOut solve_int_linear(
     u64[] ev_ihi,
     out status.Fuel fuel
 )
-requires tab.len >= 12288
-requires val.len >= 224
-requires lo_rat.len >= 224
-requires hi_rat.len >= 224
-requires has_lo.len >= 224
-requires has_hi.len >= 224
-requires nonbasic_var.len >= 96
-requires basic_var.len >= 128
-requires out_vals.len >= 96
+requires tab_stride >= 1 && tab_stride <= lia_simplex.MAX_LP_VARS
 requires usize(qv.var_count) <= env_lo.len
 requires env_lo.len == env_hi.len
 requires usize(qv.node_count) <= ev_ok.len
@@ -1301,7 +1294,7 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
     BranchOut res = { .verdict = status.VERDICT_UNKNOWN, .proof_node = lia_simplex.NO_NODE };
     const lia_simplex.SimplexOut sr = lia_simplex.run_simplex(
         lp_meta, lp_vars, lp_rows, lp_terms,
-        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
         pm, pnodes, mults, fuel
     );
     if (sr.verdict == lia_simplex.SIMPLEX_UNKNOWN) {
@@ -1317,10 +1310,13 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
     u32 frac_var = lia_simplex.NO_NODE;
     u32 nvars = lp_meta.num_vars;
     if (nvars > lia_simplex.MAX_LP_VARS) { nvars = lia_simplex.MAX_LP_VARS; }
+    if (usize(nvars) > out_vals.len) {
+        return res;
+    }
     u32 vi_rev = nvars;
     while (vi_rev > 0)
     invariant vi_rev <= nvars
-    invariant nvars <= lia_simplex.MAX_LP_VARS
+    invariant usize(nvars) <= out_vals.len
     decreases vi_rev
     {
         vi_rev -= 1;
@@ -1331,6 +1327,9 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
     }
 
     if (frac_var == lia_simplex.NO_NODE) {
+        if (usize(qv.var_count) > out_vals.len) {
+            return res;
+        }
         for (u32 v = 0; v < qv.var_count; v++)
         invariant v <= qv.var_count
         decreases qv.var_count - v
@@ -1354,7 +1353,7 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
         return res;
     }
 
-    if (depth_rem == 0 || fuel.remaining == 0 || frac_var >= 96) {
+    if (depth_rem == 0 || fuel.remaining == 0 || frac_var >= 96 || usize(frac_var) >= out_vals.len) {
         return res;
     }
     fuel.remaining -= 1;
@@ -1372,7 +1371,7 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
     lia_simplex.lp_push_upper(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, frac_var, fl);
     const BranchOut lres = solve_int_linear(
         query, qv, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
-        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
         pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
     );
     lia_simplex.lp_restore(lp_meta, lp_vars, undo_log, cp);
@@ -1383,7 +1382,7 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
     lia_simplex.lp_push_lower(lp_meta, lp_vars, undo_log, audit_cons, audit_terms, frac_var, cl);
     const BranchOut rres = solve_int_linear(
         query, qv, depth_rem - 1, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
-        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
         pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
     );
     lia_simplex.lp_restore(lp_meta, lp_vars, undo_log, cp);
@@ -1537,6 +1536,7 @@ BranchOut solve_branch_tree(
     DivCacheRec[] div_cache,
     MulCacheRec[] mul_cache,
     bigint.BigRat[] tab,
+    u32 tab_stride,
     bigint.BigRat[] val,
     bigint.BigRat[] lo_rat,
     bigint.BigRat[] hi_rat,
@@ -1560,15 +1560,7 @@ BranchOut solve_branch_tree(
     u64[] ev_ihi,
     out status.Fuel fuel
 )
-requires tab.len >= 12288
-requires val.len >= 224
-requires lo_rat.len >= 224
-requires hi_rat.len >= 224
-requires has_lo.len >= 224
-requires has_hi.len >= 224
-requires nonbasic_var.len >= 96
-requires basic_var.len >= 128
-requires out_vals.len >= 96
+requires tab_stride >= 1 && tab_stride <= lia_simplex.MAX_LP_VARS
 requires usize(qv.var_count) <= env_lo.len
 requires env_lo.len == env_hi.len
 requires usize(qv.node_count) <= ev_ok.len
@@ -1597,7 +1589,7 @@ modifies split_budget, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons
         if (!bs.has_unmodeled_goal && goal_complete) {
             const lia_simplex.SimplexOut pre = lia_simplex.run_simplex(
                 lp_meta, lp_vars, lp_rows, lp_terms,
-                tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+                tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
                 pm, pnodes, mults, fuel
             );
             if (pre.verdict == lia_simplex.SIMPLEX_UNSAT) {
@@ -1663,7 +1655,7 @@ modifies split_budget, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons
             query, qv, goal_complete, split_depth_rem - 1, split_budget,
             lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             bs, splits, split_cons, split_terms, div_cache, mul_cache,
-            tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+            tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
             pm, disjs, disj_cons, disj_terms, pnodes, mults,
             env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
         );
@@ -1693,7 +1685,7 @@ modifies split_budget, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons
             query, qv, goal_complete, split_depth_rem - 1, split_budget,
             lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             bs, splits, split_cons, split_terms, div_cache, mul_cache,
-            tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+            tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
             pm, disjs, disj_cons, disj_terms, pnodes, mults,
             env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
         );
@@ -1745,7 +1737,7 @@ modifies split_budget, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons
 
     const BranchOut leaf = solve_int_linear(
         query, qv, 24, lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
-        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
         pm, pnodes, mults, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
     );
     if (leaf.verdict == status.VERDICT_SAT) {
@@ -1782,8 +1774,8 @@ modifies lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms
     decreases orig_rows - ri
     {
         if (lp_meta.overflow || lp_meta.unsat_early || added_cuts >= 8
-            || lp_meta.num_vars >= lia_simplex.MAX_LP_VARS - 2
-            || lp_meta.row_count >= lia_simplex.MAX_LP_ROWS - 4
+            || lp_vars.len < 2 || usize(lp_meta.num_vars) >= lp_vars.len - 2
+            || lp_rows.len < 4 || usize(lp_meta.row_count) >= lp_rows.len - 4
             || usize(ri) >= lp_rows.len) {
             break;
         }
@@ -1880,6 +1872,7 @@ u32 solve_lia_inner(
     DivCacheRec[] div_cache,
     MulCacheRec[] mul_cache,
     bigint.BigRat[] tab,
+    u32 tab_stride,
     bigint.BigRat[] val,
     bigint.BigRat[] lo_rat,
     bigint.BigRat[] hi_rat,
@@ -1901,20 +1894,25 @@ u32 solve_lia_inner(
     u8[] ev_bv,
     u64[] ev_ilo,
     u64[] ev_ihi,
+    bool allow_fallback,
+    out bool need_full_arena,
     u8[] reply,
     out status.Fuel fuel
 )
+requires tab_stride >= 1 && tab_stride <= lia_simplex.MAX_LP_VARS
 requires reply.len >= 64
-modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, split_cons, split_terms, div_cache, mul_cache, tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, disjs, disj_cons, disj_terms, pnodes, mults, boxes, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, reply, fuel
+modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, split_cons, split_terms, div_cache, mul_cache, tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals, disjs, disj_cons, disj_terms, pnodes, mults, boxes, env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, need_full_arena, reply, fuel
 {
-    if (qv.var_count > lia_simplex.MAX_LP_VARS || qv.node_count > 4096
+    need_full_arena = false;
+    if (qv.var_count > tab_stride || qv.var_count > lia_simplex.MAX_LP_VARS || qv.node_count > 4096
         || usize(qv.var_count) > lp_vars.len || usize(qv.var_count) > env_lo.len
         || env_lo.len != env_hi.len || usize(qv.node_count) > ev_ok.len
         || ev_ok.len != ev_is_b.len || ev_ok.len != ev_bv.len
-        || ev_ok.len != ev_ilo.len || ev_ok.len != ev_ihi.len
-        || tab.len < 12288 || val.len < 224 || lo_rat.len < 224 || hi_rat.len < 224
-        || has_lo.len < 224 || has_hi.len < 224 || nonbasic_var.len < 96
-        || basic_var.len < 128 || out_vals.len < 96) {
+        || ev_ok.len != ev_ilo.len || ev_ok.len != ev_ihi.len) {
+        if (!allow_fallback) {
+            need_full_arena = true;
+            return status.TRANSPORT_OK;
+        }
         wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
         return status.TRANSPORT_OK;
     }
@@ -1987,7 +1985,7 @@ modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, 
             query, qv, goal_linear, 24, split_budget,
             lp_meta, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
             bs, splits, split_cons, split_terms, div_cache, mul_cache,
-            tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+            tab, tab_stride, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
             pm, disjs, disj_cons, disj_terms, pnodes, mults,
             env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, fuel
         );
@@ -2054,11 +2052,23 @@ modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, 
         }
     }
 
+    // Compact Tier-1 hit any capacity limit or failed to decide: escalate cleanly to full Tier-2!
+    if (!allow_fallback) {
+        if (lp_meta.overflow || bs.overflow || pm.overflow || fuel.remaining > 0) {
+            need_full_arena = true;
+            return status.TRANSPORT_OK;
+        }
+    }
+
     // 2. Fallback A: Exact wrap-free Bounded-Int -> QF_BV Bit-Blasting Bridge!
     //    Handles arbitrary-width bitwise (`&`, `|`, `^`, `<<`, `>>`) + bounded NIA with verified RUP proofs!
     if (bs.saw_bitwise || bs.has_unmodeled_goal || bs.has_nia_relax || !goal_linear) {
         const u32 bv_v = lia_eval.try_solve_int_via_bv(query, qv, lp_vars, reply, fuel);
         if (bv_v == status.VERDICT_UNSAT || bv_v == status.VERDICT_SAT) {
+            return status.TRANSPORT_OK;
+        }
+        if (wire.read_u32_le(reply, 12) == status.VERDICT_UNKNOWN
+            && wire.read_u32_le(reply, 16) == status.REASON_REPLY_BUFFER_EXHAUSTED) {
             return status.TRANSPORT_OK;
         }
     }
@@ -2081,38 +2091,52 @@ modifies lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms, splits, 
     return status.TRANSPORT_OK;
 }
 
-/// Public QF_LIA / QF_NIA entrypoint: allocates bounded fallible arenas cleanly outside loops!
-pub u32 solve_lia_query(
+u32 solve_lia_with_caps(
     const u8[] query,
     const wire.QueryView qv,
+    u32 v_cap_u32,
+    u32 r_cap_u32,
+    usize term_cap,
+    usize undo_cap,
+    usize aud_cap,
+    usize aud_t_cap,
+    usize sp_cap,
+    usize sp_c_cap,
+    usize sp_t_cap,
+    usize disj_cap,
+    usize disj_c_cap,
+    usize disj_t_cap,
+    usize node_cap,
+    usize mult_cap,
+    bool allow_fallback,
+    out bool need_full_arena,
     u8[] reply,
     out status.Fuel fuel
 )
+requires v_cap_u32 >= 1 && v_cap_u32 <= lia_simplex.MAX_LP_VARS
+requires r_cap_u32 >= 1 && r_cap_u32 <= lia_simplex.MAX_LP_ROWS
+requires term_cap >= 1 && term_cap <= 4096
+requires undo_cap >= 1 && undo_cap <= 4096
+requires aud_cap >= 1 && aud_cap <= 1024
+requires aud_t_cap >= 1 && aud_t_cap <= 8192
+requires sp_cap >= 1 && sp_cap <= 128
+requires sp_c_cap >= 1 && sp_c_cap <= 512
+requires sp_t_cap >= 1 && sp_t_cap <= 4096
+requires disj_cap >= 1 && disj_cap <= 256
+requires disj_c_cap >= 1 && disj_c_cap <= 2048
+requires disj_t_cap >= 1 && disj_t_cap <= 8192
+requires node_cap >= 1 && node_cap <= 1024
+requires mult_cap >= 1 && mult_cap <= 8192
+requires qv.var_count <= lia_simplex.MAX_LP_VARS && qv.node_count <= 4096
 requires reply.len >= 64
-modifies reply, fuel
+modifies need_full_arena, reply, fuel
 {
-    if (qv.var_count > lia_simplex.MAX_LP_VARS || qv.node_count > 4096) {
-        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
-        return status.TRANSPORT_OK;
-    }
-
-    const usize v_cap = usize(lia_simplex.MAX_LP_VARS);
-    const usize r_cap = usize(lia_simplex.MAX_LP_ROWS);
-    const usize tot_cap = usize(lia_simplex.MAX_LP_TOTAL);
-    const usize tab_cap = 12_288;
-    const usize term_cap = 4096;
-    const usize undo_cap = 4096;
-    const usize aud_cap = 1024;
-    const usize aud_t_cap = 8192;
-    const usize sp_cap = 128;
-    const usize sp_c_cap = 512;
-    const usize sp_t_cap = 4096;
+    need_full_arena = false;
+    const usize v_cap = usize(v_cap_u32);
+    const usize r_cap = usize(r_cap_u32);
+    const usize tot_cap = v_cap + r_cap;
+    const usize tab_cap = r_cap * v_cap;
     const usize cache_cap = 32;
-    const usize disj_cap = 256;
-    const usize disj_c_cap = 2048;
-    const usize disj_t_cap = 8192;
-    const usize node_cap = 1024;
-    const usize mult_cap = 8192;
     const usize box_cap = 64;
     const usize n_cap = qv.node_count > 0 ? usize(qv.node_count) : 1;
 
@@ -2153,8 +2177,46 @@ modifies reply, fuel
     return solve_lia_inner(
         query, qv, lp_vars, lp_rows, lp_terms, undo_log, audit_cons, audit_terms,
         splits, split_cons, split_terms, div_cache, mul_cache,
-        tab, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
+        tab, v_cap_u32, val, lo_rat, hi_rat, has_lo, has_hi, nonbasic_var, basic_var, out_vals,
         disjs, disj_cons, disj_terms, pnodes, mults, boxes,
-        env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, reply, fuel
+        env_lo, env_hi, ev_ok, ev_is_b, ev_bv, ev_ilo, ev_ihi, allow_fallback, need_full_arena, reply, fuel
+    );
+}
+
+/// Public QF_LIA / QF_NIA entrypoint: 2-tier adaptive arena sizing (~220 KiB fast path + 3.8 MiB full fallback).
+pub u32 solve_lia_query(
+    const u8[] query,
+    const wire.QueryView qv,
+    u8[] reply,
+    out status.Fuel fuel
+)
+requires reply.len >= 64
+modifies reply, fuel
+{
+    if (qv.var_count > lia_simplex.MAX_LP_VARS || qv.node_count > 4096) {
+        wire.write_reply_header(reply, 64, status.VERDICT_UNKNOWN, status.REASON_WORKSPACE_EXHAUSTED, fuel.used, 0, 0, 0, 0, 0, 64);
+        return status.TRANSPORT_OK;
+    }
+
+    // Tier 1: compact arenas (~220 KiB instead of 3.8 MiB!) for common queries.
+    if (qv.var_count <= 20 && qv.node_count <= 256) {
+        const status.Fuel saved_fuel = fuel;
+        bool need_full = false;
+        const u32 rc1 = solve_lia_with_caps(
+            query, qv, 24, 32, 512, 512, 256, 1024, 32, 128, 512, 64, 256, 1024, 256, 1024,
+            false, need_full, reply, fuel
+        );
+        if (!need_full) {
+            return rc1;
+        }
+        fuel = saved_fuel;
+    }
+
+    // Tier 2: full capacity fallback (exact original 96 x 128 limits + BV/probing fallbacks).
+    bool dummy_full = false;
+    return solve_lia_with_caps(
+        query, qv, lia_simplex.MAX_LP_VARS, lia_simplex.MAX_LP_ROWS,
+        4096, 4096, 1024, 8192, 128, 512, 4096, 256, 2048, 8192, 1024, 8192,
+        true, dummy_full, reply, fuel
     );
 }

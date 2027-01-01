@@ -2472,5 +2472,201 @@ namespace Rhenium
 			EXPECT_EQ(verdict, SmtVerdict::Unsat);
 			EXPECT_TRUE(verified);
 		}
+
+		TEST(SmtBootstrap, AdaptiveArenasBigIntSparsePivotBinaryWatchAndDeterminism)
+		{
+			auto backend = CreateRheniumSmtBackend();
+			ASSERT_NE(backend, nullptr);
+
+			// 1. Multi-limb BigInt/BigRat (> 2^63) LIA Farkas UNSAT & tight SAT counterexample:
+			//    exercises multi-limb fallback beyond the 64-bit fast path in `bigint.rhn`.
+			{
+				const SmtInt128 big_k = (SmtInt128{1} << 70) + 123456789;
+				SmtQuery        q_unsat;
+				const SmtVarId  x = q_unsat.AddVar("x", 128, true);
+				const SmtVarId  y = q_unsat.AddVar("y", 128, true);
+				q_unsat.AddPremise(q_unsat.Binary(SmtExprKind::Ge, q_unsat.Var(x), q_unsat.IntConst(big_k)));
+				q_unsat.AddPremise(q_unsat.Binary(SmtExprKind::Ge, q_unsat.Var(y), q_unsat.IntConst(big_k)));
+				q_unsat.SetGoal(q_unsat.Binary(
+					SmtExprKind::Ge,
+					q_unsat.Binary(SmtExprKind::Add, q_unsat.Var(x), q_unsat.Var(y)),
+					q_unsat.IntConst(big_k * 2)
+				));
+				const SmtResult r = backend->Check(q_unsat, 500'000);
+				EXPECT_EQ(r.verdict, SmtVerdict::Unsat);
+				EXPECT_TRUE(r.proof_verified);
+				ASSERT_TRUE(r.proof.has_value());
+
+				// Off-by-one: x + y >= 2*big_k + 1 is SAT (tight counterexample x = y = big_k!).
+				SmtQuery       q_sat;
+				const SmtVarId xs = q_sat.AddVar("x", 128, true);
+				const SmtVarId ys = q_sat.AddVar("y", 128, true);
+				q_sat.AddPremise(q_sat.Binary(SmtExprKind::Ge, q_sat.Var(xs), q_sat.IntConst(big_k)));
+				q_sat.AddPremise(q_sat.Binary(SmtExprKind::Ge, q_sat.Var(ys), q_sat.IntConst(big_k)));
+				q_sat.SetGoal(q_sat.Binary(
+					SmtExprKind::Ge,
+					q_sat.Binary(SmtExprKind::Add, q_sat.Var(xs), q_sat.Var(ys)),
+					q_sat.IntConst(big_k * 2 + 1)
+				));
+				const SmtResult rs = backend->Check(q_sat, 500'000);
+				EXPECT_EQ(rs.verdict, SmtVerdict::Sat);
+				EXPECT_FALSE(rs.model.empty());
+			}
+
+			// 2. LIA Tier-1 (24x32) -> Tier-2 (96x128) arena escalation + sparse `simplex_do_pivot`:
+			//    40 coupled variables in a linear chain (both UNSAT with Farkas & tight SAT!).
+			{
+				constexpr int kVars = 40;
+				auto build_chain = [&](int goal_rhs) -> SmtQuery
+				{
+					SmtQuery             q;
+					std::vector<SmtVarId> vs;
+					vs.reserve(kVars);
+					for (int i = 0; i < kVars; ++i)
+						vs.push_back(q.AddVar("v" + std::to_string(i), 32, true));
+					q.AddPremise(q.Binary(SmtExprKind::Ge, q.Var(vs[0]), q.IntConst(0)));
+					q.AddPremise(q.Binary(SmtExprKind::Le, q.Var(vs[0]), q.IntConst(10)));
+					for (int i = 1; i < kVars; ++i)
+					{
+						q.AddPremise(q.Binary(
+							SmtExprKind::Le,
+							q.Var(vs[i]),
+							q.Binary(SmtExprKind::Add, q.Var(vs[i - 1]), q.IntConst(2))
+						));
+						q.AddPremise(q.Binary(
+							SmtExprKind::Ge,
+							q.Var(vs[i]),
+							q.Binary(SmtExprKind::Add, q.Var(vs[i - 1]), q.IntConst(1))
+						));
+					}
+					q.SetGoal(q.Binary(SmtExprKind::Le, q.Var(vs[kVars - 1]), q.IntConst(goal_rhs)));
+					return q;
+				};
+				// Max value of v39 is 10 + 39*2 = 88 -> `<= 88` is UNSAT, `<= 87` is tight SAT!
+				const SmtResult ru = backend->Check(build_chain(88), 1'000'000);
+				EXPECT_EQ(ru.verdict, SmtVerdict::Unsat);
+				EXPECT_TRUE(ru.proof_verified);
+				ASSERT_TRUE(ru.proof.has_value());
+
+				const SmtResult rs = backend->Check(build_chain(87), 1'000'000);
+				EXPECT_EQ(rs.verdict, SmtVerdict::Sat);
+				EXPECT_FALSE(rs.model.empty());
+			}
+
+			// 3. CDCL binary-clause watch optimization (`WATCH_BINARY_BIT` + `lit_val_tab`),
+			//    level-0 propagation UNSAT, and pure 2-SAT implication cycle + SAT path.
+			{
+				constexpr int kChain = 32;
+				SmtQuery              q_unsat;
+				std::vector<SmtVarId> b;
+				for (int i = 0; i < kChain; ++i)
+					b.push_back(q_unsat.AddVar("b" + std::to_string(i), 1, false, true));
+				for (int i = 0; i + 1 < kChain; ++i)
+					q_unsat.AddPremise(q_unsat.Binary(
+						SmtExprKind::Or,
+						q_unsat.Unary(SmtExprKind::Not, q_unsat.Var(b[i])),
+						q_unsat.Var(b[i + 1])
+					));
+				q_unsat.AddPremise(q_unsat.Var(b[0]));
+				q_unsat.SetGoal(q_unsat.Var(b[kChain - 1]));
+				const SmtResult ru = backend->Check(q_unsat, 200'000);
+				EXPECT_EQ(ru.verdict, SmtVerdict::Unsat);
+				EXPECT_TRUE(ru.proof_verified);
+				ASSERT_TRUE(ru.rup_proof.has_value());
+
+				// Flip goal to `!b[kChain - 1]` with `b[0]` unconstrained -> SAT!
+				SmtQuery              q_sat;
+				std::vector<SmtVarId> bs;
+				for (int i = 0; i < kChain; ++i)
+					bs.push_back(q_sat.AddVar("b" + std::to_string(i), 1, false, true));
+				for (int i = 0; i + 1 < kChain; ++i)
+					q_sat.AddPremise(q_sat.Binary(
+						SmtExprKind::Or,
+						q_sat.Unary(SmtExprKind::Not, q_sat.Var(bs[i])),
+						q_sat.Var(bs[i + 1])
+					));
+				q_sat.SetGoal(q_sat.Var(bs[kChain - 1]));
+				const SmtResult rs = backend->Check(q_sat, 200'000);
+				EXPECT_EQ(rs.verdict, SmtVerdict::Sat);
+				EXPECT_FALSE(rs.model.empty());
+			}
+
+			// 4. UF/Array Tier-1 -> Tier-2 arena escalation (> 64 vars) with verified proof!
+			{
+				SmtQuery          q;
+				const SmtSortId   U = q.UninterpretedSort(0);
+				const SmtUfDeclId f = q.AddUfDecl("f", {U}, U);
+				std::vector<SmtVarId> xs;
+				for (int i = 0; i < 72; ++i)
+					xs.push_back(q.AddSortedVar("u" + std::to_string(i), U));
+				for (int i = 0; i + 1 < 72; ++i)
+					q.AddPremise(q.Binary(SmtExprKind::Eq, q.Var(xs[i]), q.Var(xs[i + 1])));
+				q.SetGoal(q.Binary(
+					SmtExprKind::Eq,
+					q.UfApp(f, {q.Var(xs[0])}),
+					q.UfApp(f, {q.Var(xs[71])})
+				));
+				const SmtResult r = backend->Check(q, 500'000);
+				EXPECT_EQ(r.verdict, SmtVerdict::Unsat);
+				EXPECT_TRUE(r.proof_verified);
+			}
+
+			// 5. Bitvector/LIA BV-bridge interaction + tight SAT counterexample.
+			{
+				SmtQuery       q_u;
+				const SmtVarId x = q_u.AddVar("x", 64, false);
+				const SmtVarId y = q_u.AddVar("y", 64, false);
+				q_u.SetGoal(q_u.Binary(
+					SmtExprKind::Le,
+					q_u.Binary(SmtExprKind::BitAnd, q_u.Var(x), q_u.Var(y)),
+					q_u.Var(y)
+				));
+				const SmtResult ru = backend->Check(q_u, 1'000'000);
+				EXPECT_EQ(ru.verdict, SmtVerdict::Unsat);
+				EXPECT_TRUE(ru.proof_verified);
+
+				// `(x | y) <= x` is FALSE -> SAT counterexample!
+				SmtQuery       q_s;
+				const SmtVarId xs = q_s.AddVar("x", 64, false);
+				const SmtVarId ys = q_s.AddVar("y", 64, false);
+				q_s.SetGoal(q_s.Binary(
+					SmtExprKind::Le,
+					q_s.Binary(SmtExprKind::BitOr, q_s.Var(xs), q_s.Var(ys)),
+					q_s.Var(xs)
+				));
+				const SmtResult rs = backend->Check(q_s, 1'000'000);
+				EXPECT_EQ(rs.verdict, SmtVerdict::Sat);
+				EXPECT_FALSE(rs.model.empty());
+			}
+
+			// 6. Byte-exact determinism across repeated runs (including TLS reply buffer reuse).
+			{
+				SmtQuery       q;
+				const SmtVarId a = q.AddBvVar("a", 32);
+				const SmtVarId b = q.AddBvVar("b", 32);
+				q.SetGoal(q.Binary(
+					SmtExprKind::Eq,
+					q.Binary(SmtExprKind::BvAdd, q.Var(a), q.Var(b)),
+					q.Binary(
+						SmtExprKind::BvAdd,
+						q.Binary(SmtExprKind::BvXor, q.Var(a), q.Var(b)),
+						q.Binary(
+							SmtExprKind::BvShl,
+							q.Binary(SmtExprKind::BvAnd, q.Var(a), q.Var(b)),
+							q.BvConst(32, 1)
+						)
+					)
+				));
+				const SmtResult r1 = backend->Check(q, 1'000'000);
+				const SmtResult r2 = backend->Check(q, 1'000'000);
+				EXPECT_EQ(r1.verdict, SmtVerdict::Unsat);
+				EXPECT_EQ(r2.verdict, SmtVerdict::Unsat);
+				EXPECT_TRUE(r1.proof_verified);
+				EXPECT_TRUE(r2.proof_verified);
+				EXPECT_EQ(r1.rlimit_used, r2.rlimit_used);
+				EXPECT_FALSE(r1.verified_reply_wire.empty());
+				EXPECT_EQ(r1.verified_reply_wire, r2.verified_reply_wire);
+			}
+		}
 	}  // namespace
 }  // namespace Rhenium

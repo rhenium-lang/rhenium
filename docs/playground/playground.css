@@ -341,17 +341,20 @@ kbd {
 /* LSP hover popover */
 .hover {
   position: absolute; z-index: 5; pointer-events: none;
-  max-width: min(560px, calc(100% - 16px)); max-height: 260px; overflow: hidden;
+  max-width: min(560px, calc(100% - 16px)); max-height: 320px; overflow: hidden;
   background: var(--paper-hi); border: 1px solid var(--ink); border-left: 3px solid var(--cobalt);
   padding: 8px 12px 9px;
   font: 400 13px/1.45 var(--sans); color: var(--ink);
 }
-.hover::before {
-  content: "LSP · textDocument/hover"; display: block; margin-bottom: 5px;
-  font: 400 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--ink-3);
+.hover pre {
+  font: 400 12.5px/1.5 var(--mono);
+  white-space: pre;
+  overflow-x: auto;
+  overflow-wrap: normal;
+  margin: 0;
 }
-.hover pre, .lspbar pre { font: 400 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 2px 0; }
-.hover p { margin: 4px 0 0; color: var(--ink-2); }
+.lspbar pre { font: 400 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 2px 0; }
+.hover p { margin: 6px 0 0; color: var(--ink-2); overflow-wrap: break-word; }
 .hover code { font-size: 12.5px; }
 .hover hr { border: 0; border-top: 1px solid var(--hair); margin: 6px 0; }
 

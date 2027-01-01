@@ -1,9 +1,8 @@
 /* Rhenium landing — interactive engine.
  * Vanilla ES2020, zero dependencies, one same-origin fetch (assets/landing-lsp.jsonl).
  *   · rhenium-lsp hover cards, error-squiggle diagnostics and quick fixes on every Rhenium listing
- *   · WebAudio precision synth (muted by default, explicit toggle, degrades if unavailable)
  *   · Bezier patch-cable engine (code tokens → instruments)
- *   · Exhibits 01–05, TERMINAL | AGENT switchers, WCAG 2.2.2 pauseable hero loop, <dialog> launch film
+ *   · Exhibits 01–05, TERMINAL | AGENT switchers, muted hero loop, <dialog> launch film
  * Every number, diagnostic, byte and instruction shown comes from the real toolchain; the moving
  * parts (tape, oscilloscope, packet) animate those facts.
  */
@@ -95,140 +94,6 @@
   function whenVisible(el, cb) {
     if (!("IntersectionObserver" in window)) { cb(true); return; }
     new IntersectionObserver(es => cb(Boolean(es[0] && es[0].isIntersecting)), { threshold: 0.05 }).observe(el);
-  }
-
-  /* ═════════ WebAudio precision sound engine (muted by default) ═════════ */
-  const Sound = (() => {
-    let ctx = null, master = null, noiseBuf = null, on = false;
-    const AC = window.AudioContext || window.webkitAudioContext;
-
-    function ensure() {
-      if (ctx) return true;
-      if (!AC) return false;
-      try {
-        ctx = new AC();
-        master = ctx.createGain();
-        master.gain.value = 0.42;
-        master.connect(ctx.destination);
-        noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.6), ctx.sampleRate);
-        const d = noiseBuf.getChannelData(0);
-        for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-        return true;
-      } catch {
-        ctx = null;
-        return false;
-      }
-    }
-    const live = () => on && ctx && ctx.state !== "closed";
-
-    function noise(t, dur, { type = "bandpass", freq = 1800, q = 1.2, gain = 0.5, sweepTo = 0 } = {}) {
-      const src = ctx.createBufferSource();
-      src.buffer = noiseBuf;
-      const f = ctx.createBiquadFilter();
-      f.type = type;
-      f.frequency.setValueAtTime(freq, t);
-      if (sweepTo) f.frequency.exponentialRampToValueAtTime(sweepTo, t + dur);
-      f.Q.value = q;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(gain, t);
-      g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
-      src.connect(f); f.connect(g); g.connect(master);
-      src.start(t, Math.random() * 0.3);
-      src.stop(t + dur + 0.02);
-    }
-    function tone(t, dur, { type = "sine", freq = 440, to = 0, gain = 0.3, attack = 0.002 } = {}) {
-      const o = ctx.createOscillator();
-      o.type = type;
-      o.frequency.setValueAtTime(freq, t);
-      if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(gain, t + attack);
-      g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
-      o.connect(g); g.connect(master);
-      o.start(t);
-      o.stop(t + dur + 0.02);
-    }
-    const play = fn => (...a) => { if (!live()) return; try { fn(ctx.currentTime + 0.005, ...a); } catch { /* audio is optional */ } };
-
-    const api = {
-      available: Boolean(AC),
-      isOn: () => on,
-      toggle() {
-        if (!on) {
-          if (!ensure()) return false;
-          if (ctx.state === "suspended") ctx.resume().catch(() => {});
-          on = true;
-          api.relay();
-        } else {
-          on = false;
-        }
-        return on;
-      },
-      /* odometer drum detent: filtered noise tick + woody resonance */
-      click: play((t, delay = 0, pitch = 1) => {
-        noise(t + delay, 0.022, { type: "highpass", freq: 2600, q: 0.7, gain: 0.22 });
-        tone(t + delay, 0.05, { type: "triangle", freq: 920 * pitch, to: 420 * pitch, gain: 0.11 });
-      }),
-      /* crisp relay snap */
-      relay: play(t => {
-        noise(t, 0.016, { type: "highpass", freq: 3800, gain: 0.32 });
-        tone(t, 0.035, { type: "square", freq: 1500, to: 380, gain: 0.07 });
-        noise(t + 0.034, 0.02, { type: "bandpass", freq: 2200, q: 3, gain: 0.14 });
-      }),
-      /* fault short-circuit buzz */
-      buzz: play(t => {
-        tone(t, 0.3, { type: "sawtooth", freq: 58, gain: 0.26, attack: 0.004 });
-        tone(t, 0.3, { type: "square", freq: 116.5, gain: 0.07, attack: 0.004 });
-        noise(t, 0.28, { type: "bandpass", freq: 3400, q: 0.8, gain: 0.16 });
-      }),
-      /* oscilloscope probe ping — pitch carries the measured iteration count */
-      ping: play((t, iters = 16) => {
-        tone(t, 0.11, { type: "sine", freq: 300 * Math.pow(2, iters / 8), gain: 0.14 });
-      }),
-      /* heavy pneumatic latch */
-      clunk: play(t => {
-        tone(t, 0.2, { type: "sine", freq: 150, to: 48, gain: 0.55, attack: 0.003 });
-        noise(t, 0.07, { type: "lowpass", freq: 900, gain: 0.35 });
-        noise(t + 0.06, 0.16, { type: "bandpass", freq: 5200, q: 0.6, gain: 0.05, sweepTo: 1200 });
-        tone(t + 0.02, 0.28, { type: "triangle", freq: 412, gain: 0.05 });
-      }),
-      /* blast-door slam */
-      slam: play(t => {
-        tone(t, 0.42, { type: "sine", freq: 92, to: 30, gain: 0.75, attack: 0.002 });
-        noise(t, 0.2, { type: "lowpass", freq: 520, gain: 0.6 });
-        tone(t + 0.01, 0.5, { type: "square", freq: 233, to: 220, gain: 0.035 });
-        noise(t + 0.12, 0.3, { type: "bandpass", freq: 1400, q: 4, gain: 0.07 });
-      }),
-      /* PCB jumper snap */
-      snap: play((t, up = false) => {
-        noise(t, 0.012, { type: "highpass", freq: 5200, gain: 0.3 });
-        tone(t, 0.045, { type: "triangle", freq: up ? 1250 : 1900, to: up ? 2100 : 980, gain: 0.12 });
-      }),
-      chime: play(t => {
-        tone(t, 0.5, { type: "sine", freq: 784, gain: 0.12 });
-        tone(t + 0.09, 0.6, { type: "sine", freq: 1174.7, gain: 0.1 });
-      }),
-    };
-    return api;
-  })();
-
-  function initSoundToggle() {
-    const btn = $("[data-sound-toggle]");
-    if (!btn) return;
-    const label = $("[data-sound-label]", btn) || btn;
-    if (!Sound.available) {
-      btn.disabled = true;
-      label.textContent = "N/A";
-      btn.title = "WebAudio is not available in this browser.";
-      return;
-    }
-    btn.addEventListener("click", () => {
-      const on = Sound.toggle();
-      btn.setAttribute("aria-pressed", String(on));
-      label.textContent = on ? "On" : "Off";
-      announce(on ? "Instrument sounds on" : "Instrument sounds off");
-    });
   }
 
   /* ═════════ tiny syntax highlighter (Rhenium + C) ═════════
@@ -569,7 +434,6 @@
         if (window.console && console.warn) console.warn("[rhenium] quick fix failed:", err);
         return;
       }
-      if (!res || !res.sounded) Sound.clunk();
       if (res && res.say) announce(res.say);
       /* the fix usually re-renders the listing: keep keyboard focus inside it */
       if (hadFocus && code) {
@@ -826,7 +690,6 @@
         mode = btn.dataset.instTab;
         try { localStorage.setItem("rhn.installMode", mode); } catch { /* optional */ }
         renderAll();
-        Sound.relay();
         announce(mode === "agent" ? "Switched to coding agent prompt" : "Switched to terminal build command");
       }));
       const copyBtn = $("[data-inst-copy]", box);
@@ -835,22 +698,15 @@
     renderAll();
   }
 
-  /* ═════════ hero proof-to-assembly loop (pauseable, reduced-motion & Save-Data aware) + 60s film modal ═════════ */
+  /* ═════════ hero proof-to-assembly loop (reduced-motion & Save-Data aware) + 60s film modal ═════════ */
   function initFilmPlayer() {
     const heroVideo = $("video[data-hero-loop]");
-    const loopBtn = $("[data-loop-toggle]");
     const saveData = Boolean(navigator.connection && navigator.connection.saveData);
-    let userPaused = reduced() || saveData;
+    const skipLoop = reduced() || saveData;
     let inView = true;
     const modal = $("[data-film-modal]");
     const modalVideo = modal ? $("[data-modal-video]", modal) : null;
 
-    function syncLoopBtn() {
-      if (!loopBtn) return;
-      loopBtn.setAttribute("aria-pressed", String(userPaused));
-      loopBtn.textContent = userPaused ? "Play" : "Pause";
-      loopBtn.setAttribute("aria-label", userPaused ? "Play background loop" : "Pause background loop");
-    }
     function ensureSources() {
       if (!heroVideo || heroVideo.dataset.loaded) return;
       heroVideo.dataset.loaded = "1";
@@ -859,7 +715,7 @@
     }
     function updateLoop() {
       if (!heroVideo) return;
-      if (userPaused || !inView || (modal && modal.open)) heroVideo.pause();
+      if (skipLoop || !inView || (modal && modal.open)) heroVideo.pause();
       else {
         ensureSources();
         const p = heroVideo.play();
@@ -869,15 +725,6 @@
     if (heroVideo) {
       updateLoop();
       whenVisible(heroVideo, v => { inView = v; updateLoop(); });
-    }
-    if (loopBtn) {
-      syncLoopBtn();
-      loopBtn.addEventListener("click", () => {
-        userPaused = !userPaused;
-        syncLoopBtn();
-        updateLoop();
-        announce(userPaused ? "Background loop paused" : "Background loop playing");
-      });
     }
     if (!modal || !modalVideo) return;
 
@@ -1084,8 +931,8 @@
       const far = off > 16n && !wrapped;
       const p = posOf(off);
 
-      const turned = odoOff.set(hex16(off), animate) + odoSum.set(hex16(sum), animate);
-      if (animate) for (let i = 0; i < Math.min(turned, 7); i++) Sound.click(i * 0.028, 1 + i * 0.04);
+      odoOff.set(hex16(off), animate);
+      odoSum.set(hex16(sum), animate);
       odoSum.el.classList.toggle("wrapped", wrapped);
       decEl.innerHTML = `= ${off.toString()}${off === CE ? " (2<sup>64</sup> − 4)" : ""}`;
       range.value = String(sliderOf(off));
@@ -1143,7 +990,7 @@
 
       if (fault && (!wasFault || animate)) {
         const badCell = mode === 1 ? 4 : p;
-        setTimeout(() => { sparks(((badCell + 4.5) / 24) * 100); shake(); Sound.buzz(); }, animate && !reduced() ? 430 : 0);
+        setTimeout(() => { sparks(((badCell + 4.5) / 24) * 100); shake(); }, animate && !reduced() ? 430 : 0);
       }
       wasFault = fault;
 
@@ -1172,7 +1019,7 @@
           ? `<b class="bad">Call site rejected.</b> A Rhenium caller passing <code>off = ${next.toString()}</code> can't prove <code>off &lt;= pkt.len - 4</code>, so that caller doesn't compile. The jaws never reach the red zone — there is no run time at which this could go wrong.`
           : `In the solver's counterexample <code>pkt.len = 4</code>, so the contract admits only <code>off = 0</code>. The bug is in the body, not the offset.`;
         next = lim;
-        if (bounce) { shake(); Sound.relay(); }
+        if (bounce) shake();
       }
       if (next === off && !note) return;
       off = next;
@@ -1255,7 +1102,6 @@
         ghostTimer = setTimeout(() => { const g = $("[data-ghost]", dieEl); if (g) g.classList.add("gone"); }, reduced() ? 0 : 500);
         unplugTimer = setTimeout(() => {
           cables.set("rsi", { from: anc("pkt"), to: sock("rsi"), cls: "", loose: true, ...io });
-          Sound.snap(true);
         }, reduced() ? 0 : 900);
       } else {
         cables.remove("req");
@@ -1281,10 +1127,7 @@
       /* step 2's counterexample pins off = 0, so the offset controls are parked */
       range.disabled = stepBtn.disabled = mode === 1;
       renderBench(Boolean(user));
-      if (user) {
-        if (mode === 2) Sound.clunk(); else Sound.relay();
-        announce(cfg.say);
-      }
+      if (user) announce(cfg.say);
     }
 
     /* quick fixes offered by the diagnostic hover cards */
@@ -1294,7 +1137,7 @@
       try { benchEl.scrollIntoView({ block: "nearest", behavior: reduced() ? "auto" : "smooth" }); } catch { /* optional */ }
       return { say: "Odometer snapped to 2 to the 64th minus 4. The guard passes and the read lands outside the slice." };
     });
-    Lsp.action("x1.fix", () => { setMode(2, true); return { sounded: true }; });
+    Lsp.action("x1.fix", () => { setMode(2, true); });
 
     tabs.forEach(t => t.addEventListener("click", () => setMode(t.dataset.x1Mode, true)));
     if (copyBtn) copyBtn.addEventListener("click", () => copyText(rawCode(MODES[mode].lines), copyBtn, "Copy .rhn"));
@@ -1406,7 +1249,7 @@
     }
 
     /* run one real comparison and plot the iteration count it reports */
-    function probe(k, quiet) {
+    function probe(k) {
       const b = candidate(k);
       const res = (mode === "ct" ? tagEqualFixedWork : tagEqualEarlyExit)(tagA, b);
       hist.push({ it: res.iters, k });
@@ -1414,7 +1257,6 @@
       probes++;
       showCandidate(b, k);
       if (readEl) readEl.textContent = `k = ${k} · ${res.iters} iteration${res.iters === 1 ? "" : "s"}`;
-      if (!quiet) Sound.ping(res.iters);
       paint();
       return res;
     }
@@ -1429,7 +1271,7 @@
     function prefill() {
       clearTrace();
       buildTags();
-      for (let k = 0; k < PROBES; k++) probe(k, true);
+      for (let k = 0; k < PROBES; k++) probe(k);
       summary();
     }
     async function runAll() {
@@ -1443,7 +1285,7 @@
       announce(mode === "ct" ? "Probing the ct_select version" : "Probing the early-exit version");
       for (let k = 0; k < PROBES; k++) {
         if (my !== runId) return;
-        const res = probe(k, false);
+        const res = probe(k);
         setVerdict(mode === "ct"
           ? `Prefix matches ${k} byte${k === 1 ? "" : "s"} → ${res.iters} iterations executed, like every other probe.`
           : `Prefix matches ${k} byte${k === 1 ? "" : "s"} → ${res.iters} iteration${res.iters === 1 ? "" : "s"} executed${k < 16 ? " (<i>k</i> + 1)" : " (full match)"}.`, mode === "ct" ? "good" : "bad");
@@ -1454,12 +1296,11 @@
       runBtn.setAttribute("aria-disabled", "false");
       runBtn.textContent = "▶ Run Again";
       summary();
-      if (mode === "ct") { Sound.chime(); announce("All seventeen probes executed sixteen iterations."); }
-      else { Sound.relay(); announce("Iterations executed rose from one to sixteen as the matching prefix grew."); }
+      announce(mode === "ct" ? "All seventeen probes executed sixteen iterations." : "Iterations executed rose from one to sixteen as the matching prefix grew.");
     }
     function probeOne(k) {
       if (running) return;
-      const res = probe(k, false);
+      const res = probe(k);
       setVerdict(mode === "ct"
         ? `Candidate first differs at byte ${k} → ${res.iters} iterations executed, the same as every other probe.`
         : `Candidate first differs at byte ${k}: prefix matches ${k} byte${k === 1 ? "" : "s"} → ${res.iters} iteration${res.iters === 1 ? "" : "s"} executed.`, mode === "ct" ? "good" : "bad");
@@ -1586,17 +1427,16 @@
       if (cmdEl) cmdEl.textContent = ct ? "rheniumc --check crypto/mac.rhn && rheniumc -O2 --target=x86_64-unknown-linux-gnu --emit-obj=ct.o crypto/mac.rhn" : "rheniumc --check crypto/mac.rhn";
       if (user) {
         thunk(stampEl, ct ? "PROVED · exit 0" : "REJECTED · exit 1", ct ? "ok" : "err");
-        if (ct) Sound.clunk(); else Sound.relay();
         announce(ct ? "Proved: ten-instruction comparison with no conditional branches" : "Rejected: cannot branch on secret condition in if");
       }
       prefill();
       cables.schedule();
     }
 
-    Lsp.action("x2.fix", () => { setMode("ct", true); return { sounded: true }; });
+    Lsp.action("x2.fix", () => { setMode("ct", true); });
     tabs.forEach(t => t.addEventListener("click", () => setMode(t.dataset.x2Mode, true)));
     if (runBtn) runBtn.addEventListener("click", runAll);
-    if (randBtn) randBtn.addEventListener("click", () => { tagA = randomTag(); prefill(); Sound.click(); announce("New tag generated"); });
+    if (randBtn) randBtn.addEventListener("click", () => { tagA = randomTag(); prefill(); announce("New tag generated"); });
     secretEl.addEventListener("click", ev => {
       const b = ev.target.closest ? ev.target.closest("button.tb") : null;
       if (b) probeOne(Number(b.dataset.i));
@@ -1796,9 +1636,6 @@
         if (my !== runId) return;
         const [kind, text] = res.g[i];
         setGate(i, kind, text);
-        if (kind === "pass") Sound.clunk();
-        else if (kind === "fail") Sound.slam();
-        else Sound.relay();
         if (kind !== "pass") stopped = true;
         else await wait(300);
       }
@@ -1806,7 +1643,6 @@
       if (replayBtn) replayBtn.setAttribute("aria-disabled", "false");
       thunk(stampEl, res.stamp[0], res.stamp[1]);
       showDiag(res);
-      if (res.stamp[1] === "ok") Sound.chime();
       announce(res.say);
     }
 
@@ -1822,7 +1658,6 @@
       if (!hb) return;
       const o = Number(hb.dataset.off);
       if (mut.has(o)) mut.delete(o); else mut.add(o);
-      Sound.snap(mut.has(o));
       renderHex();
       arm();
       const again = $(`button.hb[data-off="${o}"]`, root);
@@ -1832,7 +1667,6 @@
     if (resealBtn) resealBtn.addEventListener("click", () => {
       reseal = !reseal;
       if (reseal) Array.from(mut).forEach(o => { if (inStrip(o, "sum")) mut.delete(o); });
-      Sound.relay();
       renderHex();
       arm();
       announce(`Reseal SHA-256 ${reseal ? "on" : "off"}. Press Replay Proof.`);
@@ -1954,7 +1788,7 @@
     const exportBtn = $('[data-pin="export"]', boardEl), checkedBtn = $('[data-pin="checked"]', boardEl), railEl = $("[data-rail]", boardEl);
     const cmdFor = () => { const m = MODES[mode]; return `rheniumc -O2${m.flags}${TARGETS[host].flag} --emit-header=${m.stem}.h --emit-obj=${m.obj} ${m.src} && nm -u ${m.obj}`; };
 
-    function renderBoard(user) {
+    function renderBoard() {
       const m = MODES[mode], T = TARGETS[host], mcu = host === "mcu", checked = mode === "checked";
       pcb.classList.toggle("checked", checked);
       pcb.classList.toggle("has-wires", m.pins.length > 0);
@@ -1985,13 +1819,11 @@
         : `libc<small>${m.pins.length ? "Resolved by your normal link line." : "Not needed by this object."}</small>`;
       $("[data-gap]", boardEl).textContent = m.pins.length ? "" : "0 undefined symbols · no copper";
       const ids = [];
-      m.pins.forEach((p, i) => {
+      m.pins.forEach(p => {
         ids.push("w-" + p);
         cables.set("w-" + p, { from: () => $(`.ppin[data-pin="${p}"]`, pinsEl), to: () => $(`.sock[data-sock="${p}"]`, railEl), cls: "c-copper", fromSide: "b", toSide: "t" });
-        if (user) Sound.snap(i % 2 === 0);
       });
       cables.keep(ids);
-      if (user && !m.pins.length) Sound.clunk();
     }
 
     function renderNm() {
@@ -2042,7 +1874,7 @@
 
     function firePacket(ok) {
       shield.className = "shield";
-      if (!packet || typeof packet.animate !== "function" || reduced()) { shield.classList.add(ok ? "ok" : "err"); if (ok) Sound.clunk(); else Sound.buzz(); return; }
+      if (!packet || typeof packet.animate !== "function" || reduced()) { shield.classList.add(ok ? "ok" : "err"); return; }
       clearTimeout(pktAnim);
       /* the bus runs left→right on wide boards and top→bottom once the board stacks */
       const prop = window.matchMedia && window.matchMedia("(max-width: 900px)").matches ? "top" : "left";
@@ -2050,15 +1882,15 @@
       packet.animate(kf("0%", "50%"), { duration: 300, easing: "ease-in" });
       pktAnim = setTimeout(() => {
         shield.classList.add(ok ? "ok" : "err");
-        if (ok) { Sound.clunk(); packet.animate(kf("50%", "100%"), { duration: 280, easing: "ease-out" }); }
-        else { Sound.buzz(); packet.animate(kf("50%", "8%", 0), { duration: 420, easing: "ease-out" }); }
+        if (ok) packet.animate(kf("50%", "100%"), { duration: 280, easing: "ease-out" });
+        else packet.animate(kf("50%", "8%", 0), { duration: 420, easing: "ease-out" });
       }, 290);
     }
 
-    function renderAll(user) {
+    function renderAll() {
       setPressed(modeBtns, b => b.dataset.x4Mode === mode);
       setPressed(hostBtns, b => b.dataset.x4Host === host);
-      renderBoard(user);
+      renderBoard();
       renderCode2();
       renderInject();
     }
@@ -2068,13 +1900,12 @@
       mode = b.dataset.x4Mode;
       selPin = null;
       fault = null;
-      renderAll(true);
+      renderAll();
       announce(`${b.textContent.trim()}: ${MODES[mode].nm[1] ? "zero undefined symbols" : "undefined symbols " + MODES[mode].pins.join(", ")}`);
     }));
     hostBtns.forEach(b => b.addEventListener("click", () => {
       host = b.dataset.x4Host;
-      Sound.relay();
-      renderAll(false);
+      renderAll();
       announce(host === "mcu" ? "Target: bare-metal aarch64-none-elf. Build command, code size and ABI updated." : "Target: hosted x86-64 C or C++ executable. Build command, code size and ABI updated.");
     }));
     fileBtns.forEach(b => b.addEventListener("click", () => { file = b.dataset.x4File; renderCode2(); announce(`Showing ${b.textContent}`); }));
@@ -2083,8 +1914,7 @@
       if (!pin) return;
       const id = pin.dataset.pin;
       selPin = selPin === id ? null : id;
-      Sound.snap(Boolean(selPin));
-      renderBoard(false);
+      renderBoard();
       renderCode2();
       const again = $(`[data-pin="${id}"]`, boardEl);
       if (again) again.focus();
@@ -2104,7 +1934,7 @@
       announce(`${f.label}: status ${STATUS[f.code]}, ${f.code}`);
     });
 
-    renderAll(false);
+    renderAll();
     return root;
   }
 
@@ -2304,7 +2134,6 @@
       setPressed(tabs, b => b.dataset.x5Tab === tab);
       renderCtl();
       renderBody();
-      Sound.relay();
       announce(`Showing ${t.textContent.trim()}. ${tab === "libs" ? "Higher is faster." : "Lower is faster."}`);
     }));
     ctl.addEventListener("click", ev => {
@@ -2323,7 +2152,6 @@
         setPressed($$("[data-x5-lib]", ctl), x => x.dataset.x5Lib === lib);
         announce(`Showing ${b.textContent}`);
       } else return;
-      Sound.click();
       renderBody();
     });
     /* selecting a row only moves the highlight and swaps the trace: the chart is not redrawn */
@@ -2331,7 +2159,6 @@
       const r = ev.target.closest ? ev.target.closest("[data-pick]") : null;
       if (!r || r.dataset.pick === pick) return;
       pick = r.dataset.pick;
-      Sound.snap(true);
       $$("[data-pick]", body).forEach(row => {
         const on = row.dataset.pick === pick;
         row.classList.toggle("is-sel", on);
@@ -2351,7 +2178,7 @@
    * instrument (.is-live) once its own init has succeeded. One failure never blanks the page.
    */
   try { Lsp.bind(); Lsp.load(); } catch (err) { if (window.console && console.warn) console.warn("[rhenium] rhenium-lsp hovers disabled:", err); }
-  [initSoundToggle, initInstallSwitchers, initFilmPlayer].forEach(fn => {
+  [initInstallSwitchers, initFilmPlayer].forEach(fn => {
     try { fn(); } catch (err) { if (window.console && console.warn) console.warn("[rhenium] " + fn.name + " disabled:", err); }
   });
   [["[data-x1]", initExhibit01], ["[data-x2]", initExhibit02], ["[data-x3]", initExhibit03], ["[data-x4]", initExhibit04], ["[data-x5]", initExhibit05]].forEach(([sel, fn]) => {

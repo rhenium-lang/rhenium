@@ -1857,7 +1857,9 @@
 
   function mdToLine(md) {
     const fence = /```[^\n]*\n([\s\S]*?)```/.exec(md);
-    const sig = fence ? fence[1].trim().replace(/\s*\n\s*/g, ' ') : '';
+    const sig = fence
+      ? fence[1].trim().replace(/\s*\n\s*/g, ' ').replace(/\(\s+/g, '(').replace(/\s+\)/g, ')')
+      : '';
     const rest = md.replace(/```[\s\S]*?```/g, ' ').replace(/[`*_]/g, '').replace(/^-{3,}$/gm, ' ').replace(/\s+/g, ' ').trim();
     return sig && rest ? sig + ' — ' + rest : sig || rest;
   }

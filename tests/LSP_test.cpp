@@ -2184,4 +2184,181 @@ ensures result <= 200
 		EXPECT_TRUE(bad_ver_out.IsArray());
 		EXPECT_TRUE(bad_ver_out.Empty());
 	}
+
+	TEST(RheniumLsp, RichSemanticHoverBuiltinLenAndColumnBudgetedSignatures)
+	{
+		Rhenium::LspSession session;
+		Initialize(session);
+		const std::string source = R"rhn(module demo.hover_rich;
+
+const u32 MOD_ADLER = 65521;
+
+struct Frame {
+    u32 tag;
+}
+
+pub u32 read_be32(const u8[] pkt, usize off)
+requires pkt.len >= 4
+requires off <= pkt.len - 4
+ensures result <= u32.max
+{
+    const u32 b0 = u32(pkt[off]);
+    u8[8] fixed_buf;
+    usize n = fixed_buf.len;
+    wrapping {
+        return b0 + u32(n & 0xff);
+    }
+}
+
+pub void seal_packet(
+    noalias const secret u8[] key,
+    const u8[] nonce,
+    const u8[] aad,
+    const secret u8[] plaintext,
+    noalias u8[] ciphertext,
+    noalias u8[] tag
+)
+requires key.len == 32 && nonce.len == 12 && aad.len <= 67_108_864 && plaintext.len <= 67_108_864
+requires ciphertext.len == plaintext.len && tag.len == 16
+ensures ciphertext.len == plaintext.len || tag.len == 16
+{
+    for (usize i = 0; i < ciphertext.len; i++)
+    invariant i <= ciphertext.len
+    decreases ciphertext.len - i {
+        ciphertext[i] = declassify(plaintext[i]);
+    }
+}
+
+spec u32 pure_double(u32 x) requires x <= 100 { return x + x; }
+lemma trivial_bound(u32 x) requires x <= 10 ensures x <= 20 {}
+)rhn";
+		const std::string uri = Rhenium::LspPathToUri("/tmp/rich-hover.rhn");
+		Open(session, uri, source);
+
+		auto hover_at = [&](int id, std::string_view needle, std::size_t within = 0) -> std::string
+		{
+			const auto msgs = Send(
+				session,
+				{
+					{"jsonrpc",  "2.0"                               },
+					{     "id",									id},
+					{ "method",                  "textDocument/hover"},
+					{ "params",
+			         {{"textDocument", {{"uri", uri}}},
+                     {"position", Position(source, needle, within)}} }
+            }
+			);
+			const json* resp = Response(msgs, id);
+			if (!resp || (*resp)["result"].IsNull())
+				return {};
+			return (*resp)["result"]["contents"]["value"].Get<std::string>();
+		};
+
+		// 1. Built-in `.len` hover on read-only slice, mutable slice, and fixed array `T[N]`.
+		{
+			const std::string h = hover_at(101, "pkt.len >= 4", 4);
+			EXPECT_NE(h.find("(slice property) pkt.len: usize"), std::string::npos) << h;
+			EXPECT_NE(h.find("read-only slice"), std::string::npos) << h;
+			EXPECT_NE(h.find("statically proved `< len`"), std::string::npos) << h;
+		}
+		{
+			const std::string h = hover_at(102, "ciphertext.len;", 11);
+			EXPECT_NE(h.find("(slice property) ciphertext.len: usize"), std::string::npos) << h;
+			EXPECT_NE(h.find("mutable non-aliasing slice"), std::string::npos) << h;
+		}
+		{
+			const std::string h = hover_at(103, "fixed_buf.len;", 10);
+			EXPECT_NE(h.find("(array property) fixed_buf.len: usize"), std::string::npos) << h;
+			EXPECT_NE(h.find("Compile-time constant element count (`8`)"), std::string::npos) << h;
+		}
+
+		// 2. Rich semantic parameter hover: role, scope, type semantics, and enclosing contracts.
+		{
+			const std::string h = hover_at(104, "pkt[off]", 4);
+			EXPECT_NE(h.find("(parameter) usize off"), std::string::npos) << h;
+			EXPECT_NE(h.find("Parameter of `read_be32`"), std::string::npos) << h;
+			EXPECT_NE(h.find("Unsigned 64-bit pointer-width integer"), std::string::npos) << h;
+			EXPECT_NE(h.find("overflow is statically checked unless inside `wrapping`"), std::string::npos) << h;
+			EXPECT_NE(h.find("Precondition: `off <= pkt.len - 4`"), std::string::npos) << h;
+		}
+		{
+			const std::string h = hover_at(105, "noalias const secret u8[] key", 26);
+			EXPECT_NE(h.find("(parameter) noalias const secret u8[] key"), std::string::npos) << h;
+			EXPECT_NE(h.find("Parameter of `seal_packet`"), std::string::npos) << h;
+			EXPECT_NE(h.find("Constant-time tainted (`secret`)"), std::string::npos) << h;
+			EXPECT_NE(h.find("key.len == 32"), std::string::npos) << h;
+		}
+
+		// 3. Rich local, const local, module constant, and struct field hovers.
+		{
+			const std::string h = hover_at(106, "const u32 b0", 10);
+			EXPECT_NE(h.find("(const local) const u32 b0"), std::string::npos) << h;
+			EXPECT_NE(h.find("Immutable local variable in `read_be32`"), std::string::npos) << h;
+			EXPECT_NE(h.find("Unsigned 32-bit integer"), std::string::npos) << h;
+		}
+		{
+			const std::string h = hover_at(107, "MOD_ADLER = 65521", 1);
+			EXPECT_NE(h.find("(constant) const u32 MOD_ADLER"), std::string::npos) << h;
+			EXPECT_NE(h.find("Module constant."), std::string::npos) << h;
+		}
+		{
+			const std::string h = hover_at(108, "u32 tag;", 4);
+			EXPECT_NE(h.find("(field) u32 Frame.tag"), std::string::npos) << h;
+			EXPECT_NE(h.find("Field of `struct Frame`"), std::string::npos) << h;
+		}
+
+		// 4. Builtin integer types & verification keywords (`secret`, `requires`, `ensures`,
+		//    `invariant`, `decreases`, `wrapping`, `spec`, `lemma`).
+		{
+			const std::string h = hover_at(109, "usize off", 1);
+			EXPECT_NE(h.find("Unsigned 64-bit pointer-width integer"), std::string::npos) << h;
+		}
+		for (const auto& [kw_id, needle, expected]: std::vector<std::tuple<int, std::string_view, std::string_view>>{
+				 {110, "secret u8[] key", "Constant-time taint qualifier"},
+				 {111, "requires pkt.len", "precondition"},
+				 {112, "ensures result <=", "postcondition"},
+				 {113, "invariant i <=", "Loop or struct invariant"},
+				 {114, "decreases ciphertext.len", "Termination measure"},
+				 {115, "wrapping {", "modular wraparound"},
+				 {116, "spec u32 pure_double", "specification function"},
+				 {117, "lemma trivial_bound", "Verified proof lemma"},
+			 })
+		{
+			const std::string h = hover_at(kw_id, needle, 1);
+			EXPECT_NE(h.find(expected), std::string::npos) << "keyword=" << needle << " hover=" << h;
+		}
+
+		// 5. Column-budgeted function signature formatting (<= 56 cols per signature line).
+		{
+			const std::string h = hover_at(118, "seal_packet(", 1);
+			const std::size_t fence_start = h.find("```rhenium\n");
+			ASSERT_NE(fence_start, std::string::npos) << h;
+			const std::size_t body_start = fence_start + 11u;
+			const std::size_t fence_end  = h.find("\n```", body_start);
+			ASSERT_NE(fence_end, std::string::npos) << h;
+			const std::string sig = h.substr(body_start, fence_end - body_start);
+			EXPECT_NE(sig.find("pub void seal_packet(\n    noalias const secret u8[] key,"), std::string::npos) << sig;
+			EXPECT_NE(sig.find("\n)\n    requires "), std::string::npos) << sig;
+			std::size_t pos = 0;
+			while (pos <= sig.size())
+			{
+				const std::size_t nl   = sig.find('\n', pos);
+				const std::string line =
+					nl == std::string::npos ? sig.substr(pos) : sig.substr(pos, nl - pos);
+				EXPECT_LE(line.size(), 56u) << "Signature line exceeded 56 cols:\n" << sig;
+				if (nl == std::string::npos)
+					break;
+				pos = nl + 1u;
+			}
+		}
+
+		// Short function header (<= 56 cols) stays on 1 line with 4-space indented contracts.
+		{
+			const std::string h = hover_at(119, "read_be32(", 1);
+			EXPECT_NE(
+				h.find("pub u32 read_be32(const u8[] pkt, usize off)\n    requires pkt.len >= 4"),
+				std::string::npos
+			) << h;
+		}
+	}
 }  // namespace

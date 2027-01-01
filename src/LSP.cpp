@@ -390,6 +390,769 @@ namespace
 		return result;
 	}
 
+	constexpr std::size_t kHoverMaxCols = 56u;
+
+	bool IsHoverIdentChar(char c)
+	{
+		const unsigned char uc = static_cast<unsigned char>(c);
+		return std::isalnum(uc) != 0 || c == '_';
+	}
+
+	std::string TrimHoverView(std::string_view sv)
+	{
+		std::size_t start = 0;
+		while (start < sv.size()
+		       && (sv[start] == ' ' || sv[start] == '\t' || sv[start] == '\r' || sv[start] == '\n'))
+			++start;
+		std::size_t end = sv.size();
+		while (end > start
+		       && (sv[end - 1] == ' ' || sv[end - 1] == '\t' || sv[end - 1] == '\r'
+		           || sv[end - 1] == '\n'))
+			--end;
+		return std::string(sv.substr(start, end - start));
+	}
+
+	std::vector<std::string> SplitHoverTopLevel(std::string_view text, char sep)
+	{
+		std::vector<std::string> parts;
+		int                      paren_depth   = 0;
+		int                      bracket_depth = 0;
+		int                      brace_depth   = 0;
+		bool                     in_str        = false;
+		bool                     in_char       = false;
+		std::size_t              start         = 0;
+		for (std::size_t i = 0; i < text.size(); ++i)
+		{
+			const char c = text[i];
+			if (in_str)
+			{
+				if (c == '\\' && i + 1 < text.size())
+					++i;
+				else if (c == '"')
+					in_str = false;
+				continue;
+			}
+			if (in_char)
+			{
+				if (c == '\\' && i + 1 < text.size())
+					++i;
+				else if (c == '\'')
+					in_char = false;
+				continue;
+			}
+			if (c == '"')
+				in_str = true;
+			else if (c == '\'')
+				in_char = true;
+			else if (c == '(')
+				++paren_depth;
+			else if (c == ')' && paren_depth > 0)
+				--paren_depth;
+			else if (c == '[')
+				++bracket_depth;
+			else if (c == ']' && bracket_depth > 0)
+				--bracket_depth;
+			else if (c == '{')
+				++brace_depth;
+			else if (c == '}' && brace_depth > 0)
+				--brace_depth;
+			else if (c == sep && paren_depth == 0 && bracket_depth == 0 && brace_depth == 0)
+			{
+				std::string part = TrimHoverView(text.substr(start, i - start));
+				if (!part.empty())
+					parts.push_back(std::move(part));
+				start = i + 1;
+			}
+		}
+		std::string tail = TrimHoverView(text.substr(start));
+		if (!tail.empty())
+			parts.push_back(std::move(tail));
+		return parts;
+	}
+
+	// Find a top-level break point in `line` (after `min_pos`) matching one of `ops`
+	// (e.g. " && ", " || "). Prefers the rightmost candidate with `pos <= limit`; falls back
+	// to the earliest candidate if none fits before `limit`.
+	std::optional<std::pair<std::size_t, std::size_t>> FindHoverClauseBreak(
+		std::string_view                           line,
+		std::size_t                                min_pos,
+		std::size_t                                limit,
+		const std::initializer_list<std::string_view>& ops
+	)
+	{
+		int                                         paren_depth   = 0;
+		int                                         bracket_depth = 0;
+		int                                         brace_depth   = 0;
+		bool                                        in_str        = false;
+		bool                                        in_char       = false;
+		std::optional<std::pair<std::size_t, std::size_t>> best_fit;
+		std::optional<std::pair<std::size_t, std::size_t>> first_any;
+
+		for (std::size_t i = 0; i < line.size(); ++i)
+		{
+			const char c = line[i];
+			if (in_str)
+			{
+				if (c == '\\' && i + 1 < line.size())
+					++i;
+				else if (c == '"')
+					in_str = false;
+				continue;
+			}
+			if (in_char)
+			{
+				if (c == '\\' && i + 1 < line.size())
+					++i;
+				else if (c == '\'')
+					in_char = false;
+				continue;
+			}
+			if (c == '"')
+			{
+				in_str = true;
+				continue;
+			}
+			if (c == '\'')
+			{
+				in_char = true;
+				continue;
+			}
+			if (c == '(')
+			{
+				++paren_depth;
+				continue;
+			}
+			if (c == ')' && paren_depth > 0)
+			{
+				--paren_depth;
+				continue;
+			}
+			if (c == '[')
+			{
+				++bracket_depth;
+				continue;
+			}
+			if (c == ']' && bracket_depth > 0)
+			{
+				--bracket_depth;
+				continue;
+			}
+			if (c == '{')
+			{
+				++brace_depth;
+				continue;
+			}
+			if (c == '}' && brace_depth > 0)
+			{
+				--brace_depth;
+				continue;
+			}
+			if (paren_depth != 0 || bracket_depth != 0 || brace_depth != 0 || i < min_pos)
+				continue;
+			for (const std::string_view op: ops)
+			{
+				if (i + op.size() <= line.size() && line.substr(i, op.size()) == op)
+				{
+					if (!first_any)
+						first_any = {i, op.size()};
+					if (i <= limit)
+						best_fit = {i, op.size()};
+					break;
+				}
+			}
+		}
+		return best_fit ? best_fit : first_any;
+	}
+
+	std::string WrapHoverClauseLine(
+		std::string_view indent,
+		std::string_view clause,
+		std::size_t      max_cols
+	)
+	{
+		const std::string cont_indent(indent.size() + 4u, ' ');
+		std::string       current = std::string(indent) + std::string(clause);
+		if (current.size() <= max_cols)
+			return current;
+
+		std::string out;
+		std::size_t guard = 0;
+		while (current.size() > max_cols && guard < 32u)
+		{
+			++guard;
+			const std::size_t min_pos =
+				(out.empty() ? indent.size() : cont_indent.size()) + 4u;
+			auto brk = FindHoverClauseBreak(current, min_pos, max_cols, {" && ", " || "});
+			if (!brk)
+				brk = FindHoverClauseBreak(
+					current, min_pos, max_cols, {" <= ", " >= ", " == ", " != ", " < ", " > "}
+				);
+			if (brk)
+			{
+				const std::size_t split_at = brk->first;
+				const std::string head     = TrimHoverView(
+                    std::string_view(current).substr(0, split_at)
+                );
+				const std::string rest = TrimHoverView(
+					std::string_view(current).substr(split_at + 1u)
+				);
+				if (head.empty() || rest.empty())
+					break;
+				const std::string line_prefix =
+					out.empty() ? std::string(indent) : cont_indent;
+				if (!out.empty())
+					out += '\n';
+				out += line_prefix + head;
+				current = cont_indent + rest;
+				continue;
+			}
+			// Fallback for long comma-separated frame lists (`reads a, b, c`).
+			auto comma = FindHoverClauseBreak(current, min_pos, max_cols, {", "});
+			if (comma)
+			{
+				const std::size_t split_at = comma->first + 1u;
+				const std::string head     = TrimHoverView(
+                    std::string_view(current).substr(0, split_at)
+                );
+				const std::string rest = TrimHoverView(
+					std::string_view(current).substr(split_at)
+				);
+				if (head.empty() || rest.empty())
+					break;
+				const std::string line_prefix =
+					out.empty() ? std::string(indent) : cont_indent;
+				if (!out.empty())
+					out += '\n';
+				out += line_prefix + head;
+				current = cont_indent + rest;
+				continue;
+			}
+			break;
+		}
+		if (!out.empty())
+			out += '\n';
+		out += current;
+		return out;
+	}
+
+	std::optional<std::pair<std::size_t, std::size_t>> FindFunctionSignatureParens(
+		std::string_view line0
+	)
+	{
+		if (line0.empty())
+			return std::nullopt;
+		static constexpr std::string_view kNonFnPrefixes[] = {
+			"struct ", "union ", "enum ", "module ", "(", "const ", "type ", "label ",
+		};
+		for (const std::string_view prefix: kNonFnPrefixes)
+			if (line0.size() >= prefix.size() && line0.substr(0, prefix.size()) == prefix)
+				return std::nullopt;
+
+		std::size_t scan = 0;
+		// Skip optional `target_feature("...")` attribute parentheses before the function name.
+		if (const std::size_t tf = line0.find("target_feature(\""); tf != std::string_view::npos)
+		{
+			const std::size_t close_tf = line0.find("\")", tf + 16u);
+			if (close_tf != std::string_view::npos)
+				scan = close_tf + 2u;
+		}
+		std::size_t lparen = std::string_view::npos;
+		for (std::size_t i = scan; i < line0.size(); ++i)
+		{
+			if (line0[i] == '(' && i > 0 && IsHoverIdentChar(line0[i - 1]))
+			{
+				lparen = i;
+				break;
+			}
+		}
+		if (lparen == std::string_view::npos)
+			return std::nullopt;
+		int  depth   = 0;
+		bool in_str  = false;
+		bool in_char = false;
+		for (std::size_t i = lparen; i < line0.size(); ++i)
+		{
+			const char c = line0[i];
+			if (in_str)
+			{
+				if (c == '\\' && i + 1 < line0.size())
+					++i;
+				else if (c == '"')
+					in_str = false;
+				continue;
+			}
+			if (in_char)
+			{
+				if (c == '\\' && i + 1 < line0.size())
+					++i;
+				else if (c == '\'')
+					in_char = false;
+				continue;
+			}
+			if (c == '"')
+				in_str = true;
+			else if (c == '\'')
+				in_char = true;
+			else if (c == '(')
+				++depth;
+			else if (c == ')')
+			{
+				--depth;
+				if (depth == 0)
+					return std::make_pair(lparen, i);
+			}
+		}
+		return std::nullopt;
+	}
+
+	std::string FormatSignatureTextForHover(
+		std::string_view raw,
+		std::size_t      max_cols = kHoverMaxCols
+	)
+	{
+		if (raw.empty())
+			return {};
+		std::vector<std::string_view> lines;
+		std::size_t                   pos = 0;
+		while (pos <= raw.size())
+		{
+			const std::size_t nl = raw.find('\n', pos);
+			if (nl == std::string_view::npos)
+			{
+				lines.push_back(raw.substr(pos));
+				break;
+			}
+			lines.push_back(raw.substr(pos, nl - pos));
+			pos = nl + 1u;
+		}
+		if (lines.empty())
+			return {};
+		const std::string_view line0  = lines[0];
+		const auto             parens = FindFunctionSignatureParens(line0);
+		if (!parens)
+			return std::string(raw);
+
+		std::string out;
+		if (line0.size() <= max_cols)
+		{
+			out.assign(line0.data(), line0.size());
+		}
+		else
+		{
+			std::string            head  = TrimHoverView(line0.substr(0, parens->first));
+			const std::string_view inner =
+				line0.substr(parens->first + 1u, parens->second - parens->first - 1u);
+			const std::string_view tail = line0.substr(parens->second + 1u);
+
+			if (head.size() + 1u > max_cols)
+			{
+				const std::size_t tf = head.find("target_feature(\"");
+				if (tf != std::string::npos)
+				{
+					const std::size_t close_tf = head.find("\")", tf + 16u);
+					if (close_tf != std::string::npos && close_tf + 2u < head.size())
+					{
+						const std::string attr_line =
+							TrimHoverView(std::string_view(head).substr(0, close_tf + 2u));
+						const std::string rest_head =
+							TrimHoverView(std::string_view(head).substr(close_tf + 2u));
+						if (!attr_line.empty() && !rest_head.empty())
+							head = attr_line + "\n" + rest_head;
+					}
+				}
+			}
+
+			const std::vector<std::string> params = SplitHoverTopLevel(inner, ',');
+			if (params.empty())
+			{
+				out = head + "()" + std::string(tail);
+			}
+			else
+			{
+				out = head + "(\n";
+				for (std::size_t i = 0; i < params.size(); ++i)
+				{
+					out += "    " + params[i];
+					if (i + 1u < params.size())
+						out += ',';
+					out += '\n';
+				}
+				out += ")" + std::string(tail);
+			}
+		}
+
+		for (std::size_t i = 1; i < lines.size(); ++i)
+		{
+			const std::string clause = TrimHoverView(lines[i]);
+			if (clause.empty())
+				continue;
+			out += '\n';
+			out += WrapHoverClauseLine("    ", clause, max_cols);
+		}
+		return out;
+	}
+
+	bool ExprMentionsIdentifier(const Expr* expr, std::string_view name)
+	{
+		if (expr == nullptr || name.empty())
+			return false;
+		if (expr->kind == Expr::Kind::Name && expr->text == name)
+			return true;
+		if (ExprMentionsIdentifier(expr->first.get(), name))
+			return true;
+		if (ExprMentionsIdentifier(expr->second.get(), name))
+			return true;
+		if (!(expr->kind == Expr::Kind::Forall && expr->text == name))
+			if (ExprMentionsIdentifier(expr->third.get(), name))
+				return true;
+		for (const auto& arg: expr->arguments)
+			if (ExprMentionsIdentifier(arg.get(), name))
+				return true;
+		for (const auto& item: expr->initializers)
+			if (ExprMentionsIdentifier(item.value.get(), name))
+				return true;
+		return false;
+	}
+
+	bool TypeContainsSecret(const Type& type)
+	{
+		if (type.is_secret)
+			return true;
+		if (type.element)
+			return TypeContainsSecret(*type.element);
+		return false;
+	}
+
+	std::string FormatUnsignedRange(std::uint32_t bits)
+	{
+		switch (bits)
+		{
+			case 8: return "0 .. 255";
+			case 16: return "0 .. 65,535";
+			case 32: return "0 .. 4,294,967,295";
+			case 64: return "0 .. 2^64-1";
+			case 128: return "0 .. 2^128-1";
+			default: return "0 .. 2^" + std::to_string(bits) + "-1";
+		}
+	}
+
+	std::string FormatSignedRange(std::uint32_t bits)
+	{
+		switch (bits)
+		{
+			case 8: return "-128 .. 127";
+			case 16: return "-32,768 .. 32,767";
+			case 32: return "-2,147,483,648 .. 2,147,483,647";
+			case 64: return "-2^63 .. 2^63-1";
+			case 128: return "-2^127 .. 2^127-1";
+			default:
+				return bits > 1u
+				         ? "-2^" + std::to_string(bits - 1u) + " .. 2^" + std::to_string(bits - 1u)
+				               + "-1"
+				         : "-1 .. 0";
+		}
+	}
+
+	std::string DescribeIntegerSemantics(std::string_view name, std::uint32_t bits, bool is_signed)
+	{
+		if (name == "usize")
+			return "Unsigned 64-bit pointer-width integer (`0 .. 2^64-1`); overflow is statically "
+			       "checked unless inside `wrapping`.";
+		if (name == "isize")
+			return "Signed 64-bit pointer-width integer (`-2^63 .. 2^63-1`); overflow is statically "
+			       "checked unless inside `wrapping`.";
+		if (is_signed)
+			return "Signed " + std::to_string(bits) + "-bit integer (`" + FormatSignedRange(bits)
+			     + "`); overflow is statically checked unless inside `wrapping`.";
+		return "Unsigned " + std::to_string(bits) + "-bit integer (`" + FormatUnsignedRange(bits)
+		     + "`); overflow is statically checked unless inside `wrapping`.";
+	}
+
+	std::string DescribeTypeSemantics(const Type& type, bool is_noalias = false)
+	{
+		std::string desc;
+		switch (type.kind)
+		{
+			case Type::Kind::Integer:
+				desc = DescribeIntegerSemantics(type.name, type.bit_width, type.is_signed);
+				break;
+			case Type::Kind::Bool:
+				desc = "Boolean value (`true` or `false`, 1 byte).";
+				break;
+			case Type::Kind::Float:
+				desc = "IEEE 754 binary" + std::to_string(type.bit_width)
+				     + " floating-point value.";
+				break;
+			case Type::Kind::Slice:
+				{
+					const std::string elem =
+						type.element ? type.element->ToString() : std::string("<unknown>");
+					if (type.is_const)
+						desc = "Immutable slice view of `" + elem
+						     + "` (pointer + `usize` length); every index is statically proved in "
+						       "bounds.";
+					else
+						desc = std::string("Mutable")
+						     + (is_noalias ? " non-aliasing (`noalias`)" : "") + " slice view of `"
+						     + elem
+						     + "` (pointer + `usize` length); every index is statically proved in "
+						       "bounds.";
+					break;
+				}
+			case Type::Kind::Array:
+				{
+					const std::string elem =
+						type.element ? type.element->ToString() : std::string("<unknown>");
+					desc = "Fixed-size array of " + std::to_string(type.array_length) + " `" + elem
+					     + "` elements; every index is statically proved `< "
+					     + std::to_string(type.array_length) + "`.";
+					break;
+				}
+			case Type::Kind::DynamicArray:
+				{
+					const std::string elem =
+						type.element ? type.element->ToString() : std::string("<unknown>");
+					desc = "Runtime-extent array of `" + elem
+					     + "` elements; every index is statically proved in bounds.";
+					break;
+				}
+			case Type::Kind::Vector:
+				{
+					const std::string elem =
+						type.element ? type.element->ToString() : std::string("<unknown>");
+					const std::uint64_t total_bits =
+						type.element ? type.array_length * type.element->bit_width : 0u;
+					desc = "Portable "
+					     + (total_bits > 0u ? std::to_string(total_bits) + "-bit " : std::string{})
+					     + "SIMD vector of " + std::to_string(type.array_length) + " `" + elem
+					     + "` lanes.";
+					break;
+				}
+			case Type::Kind::VectorMask:
+				desc = "Portable " + std::to_string(type.array_length)
+				     + "-lane SIMD boolean predicate mask.";
+				break;
+			case Type::Kind::Pointer:
+				{
+					const std::string elem =
+						type.element ? type.element->ToString() : std::string("<unknown>");
+					desc = std::string(type.is_const ? "Read-only" : "Mutable")
+					     + " raw pointer to `" + elem + "` (dereference requires `unsafe`).";
+					break;
+				}
+			case Type::Kind::Struct:
+				desc = "Value of `struct " + type.name + "`.";
+				break;
+			case Type::Kind::Union:
+				desc = "Value of tagged `union " + type.name + "`.";
+				break;
+			case Type::Kind::Enum:
+				desc = "Value of `enum " + type.name + "`.";
+				break;
+			default: break;
+		}
+		if (TypeContainsSecret(type))
+		{
+			if (!desc.empty())
+				desc += ' ';
+			desc += "Constant-time tainted (`secret`): branching, indexing, division, and "
+			        "variable-time operations on this value are rejected at compile time.";
+		}
+		if (!type.refinement.empty())
+		{
+			if (!desc.empty())
+				desc += ' ';
+			desc += "Refinement type `" + type.refinement + "`.";
+		}
+		return desc;
+	}
+
+	std::optional<Type> TypeFromSyntaxFallback(const TypeSyntax& syn)
+	{
+		Type out;
+		switch (syn.kind)
+		{
+			case TypeSyntax::Kind::Named:
+				if (syn.name == "bool")
+					out = Type::Bool();
+				else if (syn.name == "void")
+					out = Type::Void();
+				else if (syn.name == "usize")
+					out = Type::Integer(64, false, "usize");
+				else if (syn.name == "isize")
+					out = Type::Integer(64, true, "isize");
+				else if (syn.name == "float16")
+					out = Type::Float(16);
+				else if (syn.name == "float32")
+					out = Type::Float(32);
+				else if (syn.name == "float64")
+					out = Type::Float(64);
+				else if (syn.name == "float128")
+					out = Type::Float(128);
+				else if (const auto vec = Type::ParseBuiltinVectorTypeName(syn.name))
+					out = *vec;
+				else if (syn.name.size() >= 2u && (syn.name[0] == 'u' || syn.name[0] == 'i'))
+				{
+					const bool digits = std::all_of(
+						syn.name.begin() + 1,
+						syn.name.end(),
+						[](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }
+					);
+					if (!digits)
+						return std::nullopt;
+					std::uint32_t w = 0;
+					for (std::size_t i = 1; i < syn.name.size(); ++i)
+					{
+						w = w * 10u + static_cast<std::uint32_t>(syn.name[i] - '0');
+						if (w > 128u)
+							return std::nullopt;
+					}
+					if (w == 0u)
+						return std::nullopt;
+					out = Type::Integer(w, syn.name[0] == 'i', syn.name);
+				}
+				else
+					return std::nullopt;
+				break;
+			case TypeSyntax::Kind::Slice:
+				{
+					if (!syn.element)
+						return std::nullopt;
+					auto elem = TypeFromSyntaxFallback(*syn.element);
+					if (!elem)
+						return std::nullopt;
+					if (syn.is_secret)
+						elem->is_secret = true;
+					out = Type::Slice(*elem, syn.is_const);
+					break;
+				}
+			case TypeSyntax::Kind::Array:
+				{
+					if (!syn.element)
+						return std::nullopt;
+					auto elem = TypeFromSyntaxFallback(*syn.element);
+					if (!elem)
+						return std::nullopt;
+					if (syn.is_secret)
+						elem->is_secret = true;
+					out = syn.array_length_expr ? Type::DynamicArray(*elem)
+					                            : Type::Array(*elem, syn.array_length);
+					break;
+				}
+			case TypeSyntax::Kind::Pointer:
+				{
+					if (!syn.element)
+						return std::nullopt;
+					auto elem = TypeFromSyntaxFallback(*syn.element);
+					if (!elem)
+						return std::nullopt;
+					if (syn.is_secret)
+						elem->is_secret = true;
+					out = Type::Pointer(*elem, syn.is_const);
+					break;
+				}
+		}
+		if (syn.is_secret && out.kind != Type::Kind::Slice && out.kind != Type::Kind::Array
+		    && out.kind != Type::Kind::Pointer)
+			out.is_secret = true;
+		if (syn.is_const && out.kind != Type::Kind::Slice && out.kind != Type::Kind::Pointer)
+			out.is_const = true;
+		return out;
+	}
+
+	std::string RenderMemberReceiverName(const Expr& expr, std::string_view fallback)
+	{
+		if (expr.kind == Expr::Kind::Name && !expr.text.empty())
+			return expr.text;
+		if (expr.kind == Expr::Kind::Member && expr.first && expr.first->kind == Expr::Kind::Name
+		    && !expr.first->text.empty() && !expr.text.empty())
+			return expr.first->text + "." + expr.text;
+		return std::string(fallback);
+	}
+
+	std::string CombineHoverDocs(std::string_view user_doc, std::string_view semantic_doc)
+	{
+		if (user_doc.empty())
+			return std::string(semantic_doc);
+		if (semantic_doc.empty())
+			return std::string(user_doc);
+		return std::string(user_doc) + "\n\n" + std::string(semantic_doc);
+	}
+
+	struct KeywordHoverDoc
+	{
+		std::string_view signature;
+		std::string_view documentation;
+	};
+
+	std::optional<KeywordHoverDoc> KeywordHoverNamed(std::string_view name)
+	{
+		static constexpr std::pair<std::string_view, KeywordHoverDoc> kKeywords[] = {
+			{"secret",
+			 {"(qualifier) secret",
+			  "Constant-time taint qualifier. Branches, memory indices, division, and variable-time "
+			  "shift counts depending on `secret` values are rejected at compile time; release "
+			  "explicitly with `declassify(...)`."}},
+			{"requires",
+			 {"(contract) requires <expr>",
+			  "Function precondition statically checked at every call site and assumed while "
+			  "proving the function body."}},
+			{"ensures",
+			 {"(contract) ensures <expr>",
+			  "Function postcondition proved on every return path (with the return value bound as "
+			  "`result`) and assumed by callers."}},
+			{"invariant",
+			 {"(contract) invariant <expr>",
+			  "Loop or struct invariant proved on entry and preserved across every iteration or "
+			  "mutation."}},
+			{"decreases",
+			 {"(contract) decreases <expr>",
+			  "Termination measure proved non-negative and strictly decreasing on every loop "
+			  "iteration or recursive call."}},
+			{"wrapping",
+			 {"(block) wrapping { ... }",
+			  "Opts into intentional two's-complement modular wraparound for integer arithmetic "
+			  "inside the block."}},
+			{"pure",
+			 {"(qualifier) pure",
+			  "Marks a function free of observable side effects so it may participate in "
+			  "specifications and proofs."}},
+			{"spec",
+			 {"(declaration) spec",
+			  "Compile-time specification function used in contracts and proofs; erased before "
+			  "codegen with zero runtime cost."}},
+			{"lemma",
+			 {"(declaration) lemma",
+			  "Verified proof lemma used to supply reusable mathematical facts to the prover; "
+			  "erased before codegen."}},
+			{"noalias",
+			 {"(qualifier) noalias",
+			  "Guarantees a slice or pointer parameter does not overlap any other mutable slice or "
+			  "pointer parameter."}},
+			{"out",
+			 {"(qualifier) out",
+			  "Pass-by-mutable-reference parameter; assignments to it are visible to the caller."}},
+			{"reads",
+			 {"(contract) reads <expr>",
+			  "Frame clause declaring which memory locations a function may read."}},
+			{"modifies",
+			 {"(contract) modifies <expr>",
+			  "Frame clause declaring which memory locations a function may mutate."}},
+			{"assert",
+			 {"(statement) assert <expr>",
+			  "Static proof assertion discharged by the compiler at compile time with zero runtime "
+			  "check."}},
+			{"unsafe",
+			 {"(qualifier) unsafe",
+			  "Marks raw-pointer operations or FFI calls whose memory safety lies outside static "
+			  "proof discharge."}},
+		};
+		for (const auto& [kw, doc]: kKeywords)
+			if (kw == name)
+				return doc;
+		return std::nullopt;
+	}
+
 	// These limits bound only the extra completion work. Normal document parsing
 	// remains authoritative and has no new acceptance or size restriction.
 	constexpr std::size_t kRecoverySourceBytes = 1024u * 1024u;
@@ -577,7 +1340,10 @@ namespace
 	{
 		std::string             name;
 		std::string             detail;
+		std::string             hover_signature;
+		std::string             hover_semantic_doc;
 		std::string             type_name;
+		std::optional<Type>     semantic_type;
 		std::string             canonical_decl;  // e.g. `get`, `S.field`, `E.Case` when `pub`
 		SourceSpan              name_span;
 		SourceSpan              full_span;
@@ -590,6 +1356,13 @@ namespace
 		bool                    is_foreign_export = false;
 		bool                    declaration_first = false;
 		bool                    renameable        = true;
+	};
+
+	struct BuiltinMemberOccurrence
+	{
+		SourceSpan  span;
+		std::string signature;
+		std::string documentation;
 	};
 
 	struct ExternalOccurrence
@@ -735,6 +1508,34 @@ namespace
 		const std::vector<ExternalOccurrence>& ExternalOccurrences() const
 		{
 			return m_external_occurrences;
+		}
+
+		std::optional<BuiltinMemberOccurrence> ResolveBuiltinMemberAt(std::size_t offset) const
+		{
+			const BuiltinMemberOccurrence* best = nullptr;
+			for (const BuiltinMemberOccurrence& occ: m_builtin_member_occurrences)
+			{
+				if (!ContainsOffset(occ.span, offset))
+					continue;
+				if (best == nullptr
+				    || occ.span.end.offset - occ.span.begin.offset
+				           < best->span.end.offset - best->span.begin.offset)
+					best = &occ;
+			}
+			if (best == nullptr && offset > 0)
+			{
+				for (const BuiltinMemberOccurrence& occ: m_builtin_member_occurrences)
+					if (ContainsOffset(occ.span, offset - 1))
+					{
+						if (best == nullptr
+						    || occ.span.end.offset - occ.span.begin.offset
+						           < best->span.end.offset - best->span.begin.offset)
+							best = &occ;
+					}
+			}
+			if (!best)
+				return std::nullopt;
+			return *best;
 		}
 
 		bool RenameWouldCapture(const IndexedSymbol& symbol, std::string_view new_name) const
@@ -925,29 +1726,47 @@ namespace
 				);
 		}
 
+		void AddBuiltinMemberRef(
+			const SourceSpan& span,
+			std::string       signature,
+			std::string       documentation
+		)
+		{
+			if (span.end.offset > span.begin.offset && !signature.empty())
+				m_builtin_member_occurrences.push_back(
+					BuiltinMemberOccurrence{span, std::move(signature), std::move(documentation)}
+				);
+		}
+
 		std::size_t AddLocal(
-			std::string       name,
-			std::string       detail,
-			const SourceSpan& name_span,
-			const SourceSpan& full_span,
-			int               kind,
-			bool              declaration_first,
-			bool              renameable       = true,
-			bool              add_decl_occ     = true,
-			std::string       type_name        = {}
+			std::string         name,
+			std::string         detail,
+			const SourceSpan&   name_span,
+			const SourceSpan&   full_span,
+			int                 kind,
+			bool                declaration_first,
+			bool                renameable         = true,
+			bool                add_decl_occ       = true,
+			std::string         type_name          = {},
+			std::string         hover_signature    = {},
+			std::string         hover_semantic_doc = {},
+			std::optional<Type> semantic_type      = std::nullopt
 		)
 		{
 			IndexedSymbol symbol;
-			symbol.name              = std::move(name);
-			symbol.detail            = std::move(detail);
-			symbol.type_name         = std::move(type_name);
-			symbol.name_span         = name_span;
-			symbol.full_span         = full_span;
-			symbol.scope_span        = m_scope_spans.empty() ? m_module.span : m_scope_spans.back();
-			symbol.kind              = kind;
-			symbol.declaration_first = declaration_first;
-			symbol.renameable        = renameable;
-			const std::size_t id     = AddSymbol(std::move(symbol), add_decl_occ);
+			symbol.name               = std::move(name);
+			symbol.detail             = std::move(detail);
+			symbol.hover_signature    = std::move(hover_signature);
+			symbol.hover_semantic_doc = std::move(hover_semantic_doc);
+			symbol.type_name          = std::move(type_name);
+			symbol.semantic_type      = std::move(semantic_type);
+			symbol.name_span          = name_span;
+			symbol.full_span          = full_span;
+			symbol.scope_span         = m_scope_spans.empty() ? m_module.span : m_scope_spans.back();
+			symbol.kind               = kind;
+			symbol.declaration_first  = declaration_first;
+			symbol.renameable         = renameable;
+			const std::size_t id      = AddSymbol(std::move(symbol), add_decl_occ);
 			if (!m_scopes.empty())
 				m_scopes.back().try_emplace(m_symbols[id].name, id);
 			return id;
@@ -966,6 +1785,14 @@ namespace
 					const FunctionDecl& function = *declaration->function;
 					symbol.name                  = function.name;
 					symbol.detail                = RenderFunction(function);
+					symbol.hover_signature =
+						FormatSignatureTextForHover(symbol.detail, kHoverMaxCols);
+					if (function.is_spec)
+						symbol.hover_semantic_doc =
+							"Compile-time specification function (erased before codegen).";
+					else if (function.is_lemma)
+						symbol.hover_semantic_doc =
+							"Verified proof lemma (erased before codegen).";
 					symbol.name_span             = function.name_span;
 					symbol.full_span             = function.span;
 					symbol.kind                  = 12;
@@ -981,6 +1808,10 @@ namespace
 					symbol.name                 = enumeration.name;
 					symbol.detail =
 						"enum " + enumeration.name + ": " + RenderType(enumeration.underlying_type);
+					symbol.hover_signature = symbol.detail;
+					symbol.hover_semantic_doc =
+						"Enumeration with " + std::to_string(enumeration.cases.size())
+						+ (enumeration.cases.size() == 1u ? " case." : " cases.");
 					symbol.name_span = enumeration.name_span;
 					symbol.full_span = enumeration.span;
 					symbol.kind      = 10;
@@ -997,6 +1828,14 @@ namespace
 					    found != m_semantics.structs.end() && found->second.layout_valid)
 						symbol.detail += " (size " + std::to_string(found->second.size)
 						               + ", align " + std::to_string(found->second.align) + ")";
+					symbol.hover_signature = symbol.detail;
+					symbol.hover_semantic_doc =
+						"Struct type with " + std::to_string(structure.fields.size())
+						+ (structure.fields.size() == 1u ? " field." : " fields.");
+					if (const auto found = m_semantics.structs.find(structure.name);
+					    found != m_semantics.structs.end() && found->second.contains_secret)
+						symbol.hover_semantic_doc +=
+							" Contains `secret` fields (constant-time enforced).";
 					symbol.name_span = structure.name_span;
 					symbol.full_span = structure.span;
 					symbol.kind      = 23;
@@ -1013,6 +1852,10 @@ namespace
 					    found != m_semantics.unions.end() && found->second.layout_valid)
 						symbol.detail += " (size " + std::to_string(found->second.size)
 						               + ", align " + std::to_string(found->second.align) + ")";
+					symbol.hover_signature = symbol.detail;
+					symbol.hover_semantic_doc =
+						"Tagged union with " + std::to_string(tagged.variants.size())
+						+ (tagged.variants.size() == 1u ? " variant." : " variants.");
 					symbol.name_span = tagged.name_span;
 					symbol.full_span = tagged.span;
 					symbol.kind      = 10;
@@ -1028,6 +1871,12 @@ namespace
 					                + (alias.is_must_use ? "must_use " : "") + "type " + alias.name
 					                + " = " + RenderType(alias.base_type)
 					                + (alias.predicate ? " where ..." : "");
+					symbol.hover_signature = symbol.detail;
+					if (const auto ait = m_semantics.type_aliases.find(alias.name);
+					    ait != m_semantics.type_aliases.end() && !ait->second.base_type.IsError())
+						symbol.hover_semantic_doc =
+							(alias.predicate ? "Refinement type alias. " : "Type alias. ")
+							+ DescribeTypeSemantics(ait->second.base_type);
 					symbol.name_span = alias.name_span;
 					symbol.full_span = alias.span;
 					symbol.kind      = 23;
@@ -1040,6 +1889,21 @@ namespace
 					const GlobalDecl& global = *declaration->global;
 					symbol.name              = global.name;
 					symbol.detail    = "const " + RenderType(global.type) + " " + global.name;
+					symbol.hover_signature = "(constant) " + symbol.detail;
+					std::optional<Type> gtype;
+					if (const auto git = m_semantics.globals.find(global.name);
+					    git != m_semantics.globals.end() && !git->second.type.IsError())
+						gtype = git->second.type;
+					else
+						gtype = TypeFromSyntaxFallback(global.type);
+					symbol.semantic_type = gtype;
+					symbol.hover_semantic_doc = "Module constant.";
+					if (gtype)
+					{
+						const std::string tdesc = DescribeTypeSemantics(*gtype);
+						if (!tdesc.empty())
+							symbol.hover_semantic_doc += " " + tdesc;
+					}
 					symbol.name_span = global.name_span;
 					symbol.full_span = global.span;
 					symbol.kind      = 14;
@@ -1061,9 +1925,11 @@ namespace
 					for (const EnumCase& item: enumeration.cases)
 					{
 						IndexedSymbol symbol;
-						symbol.name          = item.name;
-						symbol.detail        = enumeration.name + "." + item.name;
-						symbol.name_span     = item.name_span;
+						symbol.name               = item.name;
+						symbol.detail             = enumeration.name + "." + item.name;
+						symbol.hover_signature    = "(variant) " + symbol.detail;
+						symbol.hover_semantic_doc = "Case of `enum " + enumeration.name + "`.";
+						symbol.name_span          = item.name_span;
 						symbol.full_span     = item.span;
 						symbol.scope_span    = enumeration.span;
 						symbol.doc           = item.doc;
@@ -1085,6 +1951,7 @@ namespace
 					for (const auto& inv: structure.invariants)
 						if (inv)
 							inv_spans.push_back(inv->span);
+					const auto struct_sym_it = m_semantics.structs.find(structure.name);
 					for (const StructField& field: structure.fields)
 					{
 						IndexedSymbol field_symbol;
@@ -1092,6 +1959,26 @@ namespace
 						field_symbol.detail =
 							std::string(field.is_const && !field.type.is_const ? "const " : "")
 							+ RenderType(field.type) + " " + structure.name + "." + field.name;
+						field_symbol.hover_signature = "(field) " + field_symbol.detail;
+						std::optional<Type> ftype;
+						if (struct_sym_it != m_semantics.structs.end())
+						{
+							if (const auto fi = struct_sym_it->second.field_indices.find(field.name);
+							    fi != struct_sym_it->second.field_indices.end()
+							    && fi->second < struct_sym_it->second.fields.size())
+								ftype = struct_sym_it->second.fields[fi->second].type;
+						}
+						if (!ftype)
+							ftype = TypeFromSyntaxFallback(field.type);
+						field_symbol.semantic_type = ftype;
+						field_symbol.hover_semantic_doc =
+							"Field of `struct " + structure.name + "`.";
+						if (ftype)
+						{
+							const std::string tdesc = DescribeTypeSemantics(*ftype);
+							if (!tdesc.empty())
+								field_symbol.hover_semantic_doc += " " + tdesc;
+						}
 						field_symbol.name_span       = field.name_span;
 						field_symbol.full_span       = field.span;
 						field_symbol.scope_span      = structure.span;
@@ -1114,7 +2001,9 @@ namespace
 						var_symbol.name       = variant.name;
 						var_symbol.detail     = RenderType(variant.type) + " " + tagged.name + "."
 						                      + variant.name;
-						var_symbol.name_span  = variant.name_span;
+						var_symbol.hover_signature    = "(variant) " + var_symbol.detail;
+						var_symbol.hover_semantic_doc = "Variant of `union " + tagged.name + "`.";
+						var_symbol.name_span          = variant.name_span;
 						var_symbol.full_span  = variant.span;
 						var_symbol.scope_span = tagged.span;
 						var_symbol.doc        = variant.doc;
@@ -1200,6 +2089,7 @@ namespace
 			const SourceSpan scope = recovery ? recovery->Scope(function.span, function.body.get())
 				: function.span;
 			PushScope(scope, nullptr);
+			m_current_function = function.name;
 			m_function_labels.clear();
 			const auto fn_sym_it = m_semantics.functions.find(function.name);
 			for (std::size_t p_idx = 0; p_idx < function.parameters.size(); ++p_idx)
@@ -1214,17 +2104,69 @@ namespace
 				if (parameter.is_consume)
 					detail += "consume ";
 				detail += RenderType(parameter.type) + " " + parameter.name;
-				std::string p_type_name;
+				std::string         p_type_name;
+				std::optional<Type> p_sem_type;
 				if (fn_sym_it != m_semantics.functions.end()
 				    && p_idx < fn_sym_it->second.parameters.size())
 				{
 					const Type& pt = fn_sym_it->second.parameters[p_idx].type;
+					if (!pt.IsError())
+						p_sem_type = pt;
 					if (pt.kind == Type::Kind::Struct)
 						p_type_name = pt.name;
 					else if (pt.kind == Type::Kind::Pointer && pt.element
 					         && pt.element->kind == Type::Kind::Struct)
 						p_type_name = pt.element->name;
 				}
+				if (!p_sem_type)
+					p_sem_type = TypeFromSyntaxFallback(parameter.type);
+
+				std::string p_doc;
+				if (parameter.out)
+					p_doc = "Mutable out-parameter of `" + function.name + "`.";
+				else if (parameter.is_consume)
+					p_doc = "Consumed parameter of `" + function.name + "`.";
+				else
+					p_doc = "Parameter of `" + function.name + "`.";
+				if (p_sem_type)
+				{
+					const std::string tdesc = DescribeTypeSemantics(*p_sem_type, parameter.noalias);
+					if (!tdesc.empty())
+						p_doc += " " + tdesc;
+				}
+				std::vector<std::string> req_clauses;
+				for (const auto& c: function.contracts)
+					if (c && ExprMentionsIdentifier(c.get(), parameter.name))
+						req_clauses.push_back("`" + RenderExtentExpression(*c) + "`");
+				std::vector<std::string> ens_clauses;
+				for (const auto& e: function.ensures)
+					if (e && ExprMentionsIdentifier(e.get(), parameter.name))
+						ens_clauses.push_back("`" + RenderExtentExpression(*e) + "`");
+				if (!req_clauses.empty())
+				{
+					p_doc += "\n\n";
+					p_doc += req_clauses.size() == 1u ? "Precondition: " : "Preconditions: ";
+					for (std::size_t ci = 0; ci < req_clauses.size(); ++ci)
+					{
+						if (ci > 0u)
+							p_doc += ", ";
+						p_doc += req_clauses[ci];
+					}
+					p_doc += '.';
+				}
+				if (!ens_clauses.empty())
+				{
+					p_doc += "\n\n";
+					p_doc += ens_clauses.size() == 1u ? "Postcondition: " : "Postconditions: ";
+					for (std::size_t ci = 0; ci < ens_clauses.size(); ++ci)
+					{
+						if (ci > 0u)
+							p_doc += ", ";
+						p_doc += ens_clauses[ci];
+					}
+					p_doc += '.';
+				}
+				const std::string p_hover_sig = "(parameter) " + detail;
 				AddLocal(
 					parameter.name,
 					std::move(detail),
@@ -1234,7 +2176,10 @@ namespace
 					false,
 					true,
 					true,
-					std::move(p_type_name)
+					std::move(p_type_name),
+					p_hover_sig,
+					std::move(p_doc),
+					std::move(p_sem_type)
 				);
 			}
 			for (const auto& contract: function.contracts)
@@ -1248,16 +2193,36 @@ namespace
 			{
 				PushScope(scope, nullptr);
 				if (function.return_type.name != "void")
+				{
+					std::optional<Type> rtype;
+					if (fn_sym_it != m_semantics.functions.end()
+					    && !fn_sym_it->second.return_type.IsError())
+						rtype = fn_sym_it->second.return_type;
+					else
+						rtype = TypeFromSyntaxFallback(function.return_type);
+					const std::string rdetail = RenderType(function.return_type) + " result";
+					std::string       rdoc    = "Return value of `" + function.name + "` in postcondition.";
+					if (rtype)
+					{
+						const std::string tdesc = DescribeTypeSemantics(*rtype);
+						if (!tdesc.empty())
+							rdoc += " " + tdesc;
+					}
 					AddLocal(
 						"result",
-						RenderType(function.return_type) + " result",
+						rdetail,
 						function.return_type.span,
 						function.span,
 						13,
 						false,
 						false,
-						false
+						false,
+						{},
+						"(postcondition) " + rdetail,
+						std::move(rdoc),
+						std::move(rtype)
 					);
+				}
 				for (const auto& ensure: function.ensures)
 					WalkExpression(ensure.get());
 				PopScope();
@@ -1265,6 +2230,7 @@ namespace
 			CollectLabels(function.body.get(), scope);
 			WalkStatement(function.body.get(), recovery);
 			m_function_labels.clear();
+			m_current_function.clear();
 			PopScope();
 		}
 
@@ -1348,13 +2314,15 @@ namespace
 						WalkType(statement->type);
 						WalkExpression(statement->array_extent.get());
 						WalkExpression(statement->expression.get());
-						std::string type  = RenderLocalType(*statement);
-						std::string v_type_name;
-						auto        known = m_semantics.statement_types.find(statement);
+						std::string         type = RenderLocalType(*statement);
+						std::string         v_type_name;
+						std::optional<Type> v_sem_type;
+						auto                known = m_semantics.statement_types.find(statement);
 						if (!statement->array_extent && known != m_semantics.statement_types.end()
 						    && !known->second.IsError())
 						{
-							type = known->second.ToString();
+							type       = known->second.ToString();
+							v_sem_type = known->second;
 							if (known->second.kind == Type::Kind::Struct)
 								v_type_name = known->second.name;
 							else if (known->second.kind == Type::Kind::Pointer
@@ -1362,17 +2330,45 @@ namespace
 							         && known->second.element->kind == Type::Kind::Struct)
 								v_type_name = known->second.element->name;
 						}
+						if (!v_sem_type)
+						{
+							if (known != m_semantics.statement_types.end()
+							    && !known->second.IsError())
+								v_sem_type = known->second;
+							else
+								v_sem_type = TypeFromSyntaxFallback(statement->type);
+						}
+						const bool type_already_const = type.rfind("const ", 0) == 0;
+						const std::string detail =
+							std::string(statement->is_const && !type_already_const ? "const " : "")
+							+ type + " " + statement->name;
+						const std::string hover_sig =
+							std::string(statement->is_const ? "(const local) " : "(local) ")
+							+ detail;
+						std::string v_doc = statement->is_const ? "Immutable local variable"
+						                                        : "Local variable";
+						if (!m_current_function.empty())
+							v_doc += " in `" + m_current_function + "`";
+						v_doc += '.';
+						if (v_sem_type)
+						{
+							const std::string tdesc = DescribeTypeSemantics(*v_sem_type);
+							if (!tdesc.empty())
+								v_doc += " " + tdesc;
+						}
 						AddLocal(
 							statement->name,
-							std::string(statement->is_const ? "const " : "") + type + " "
-								+ statement->name,
+							detail,
 							statement->name_span,
 							statement->span,
 							statement->is_const ? 14 : 13,
 							true,
 							true,
 							true,
-							std::move(v_type_name)
+							std::move(v_type_name),
+							hover_sig,
+							std::move(v_doc),
+							std::move(v_sem_type)
 						);
 						if (statement->else_branch)
 							WalkStatement(statement->else_branch.get(), recovery);
@@ -1402,14 +2398,34 @@ namespace
 					PushScope(
 						statement->then_branch ? statement->then_branch->span : statement->span, recovery
 					);
-					AddLocal(
-						statement->name,
-						RenderType(statement->type) + " " + statement->name,
-						statement->name_span,
-						statement->span,
-						13,
-						false
-					);
+					{
+						const std::string rdetail = RenderType(statement->type) + " " + statement->name;
+						std::optional<Type> rtype = TypeFromSyntaxFallback(statement->type);
+						std::string rdoc = "Loop variable";
+						if (!m_current_function.empty())
+							rdoc += " in `" + m_current_function + "`";
+						rdoc += '.';
+						if (rtype)
+						{
+							const std::string tdesc = DescribeTypeSemantics(*rtype);
+							if (!tdesc.empty())
+								rdoc += " " + tdesc;
+						}
+						AddLocal(
+							statement->name,
+							rdetail,
+							statement->name_span,
+							statement->span,
+							13,
+							false,
+							true,
+							true,
+							{},
+							"(local) " + rdetail,
+							std::move(rdoc),
+							std::move(rtype)
+						);
+					}
 					WalkStatement(statement->then_branch.get(), recovery);
 					PopScope();
 					break;
@@ -1752,6 +2768,135 @@ namespace
 				}
 				if (!matched_local)
 				{
+					std::optional<Type> recv_type;
+					if (base != nullptr && !base->type.IsError())
+						recv_type = base->type;
+					else if (expression->first->kind == Expr::Kind::Name)
+					{
+						if (const auto sym_id = Lookup(expression->first->text))
+							recv_type = m_symbols[*sym_id].semantic_type;
+					}
+					if (recv_type)
+					{
+						const Type& rt = *recv_type;
+						if (rt.kind == Type::Kind::Slice
+						    && (expression->text == "len" || expression->text == "ptr"))
+						{
+							const std::string recv =
+								RenderMemberReceiverName(*expression->first, "slice");
+							const std::string slice_str = rt.ToString();
+							if (expression->text == "len")
+							{
+								const std::string kind_desc =
+									rt.is_const ? "read-only slice" : "mutable non-aliasing slice";
+								AddBuiltinMemberRef(
+									member_span,
+									"(slice property) " + recv + ".len: usize",
+									"Element count of " + kind_desc + " `" + slice_str
+										+ "` (non-negative `usize`, `0 .. 2^64-1`; every index "
+										  "access is statically proved `< len`)."
+								);
+								matched_local = true;
+							}
+							else if (rt.element)
+							{
+								const std::string ptr_ty =
+									Type::Pointer(*rt.element, rt.is_const).ToString();
+								AddBuiltinMemberRef(
+									member_span,
+									"(slice property) " + recv + ".ptr: " + ptr_ty,
+									"Raw base pointer of slice `" + slice_str
+										+ "` (unsafe escape hatch for C/FFI interop)."
+								);
+								matched_local = true;
+							}
+						}
+						else if (rt.kind == Type::Kind::Array
+						         && (expression->text == "len" || expression->text == "ptr"))
+						{
+							const std::string recv =
+								RenderMemberReceiverName(*expression->first, "array");
+							const std::string arr_str = rt.ToString();
+							if (expression->text == "len")
+							{
+								AddBuiltinMemberRef(
+									member_span,
+									"(array property) " + recv + ".len: usize",
+									"Compile-time constant element count (`"
+										+ std::to_string(rt.array_length) + "`) of fixed array `"
+										+ arr_str + "`."
+								);
+								matched_local = true;
+							}
+							else if (rt.element)
+							{
+								const std::string ptr_ty =
+									Type::Pointer(*rt.element, rt.is_const).ToString();
+								AddBuiltinMemberRef(
+									member_span,
+									"(array property) " + recv + ".ptr: " + ptr_ty,
+									"Raw base pointer to element 0 of fixed array `" + arr_str
+										+ "` (unsafe escape hatch for C/FFI interop)."
+								);
+								matched_local = true;
+							}
+						}
+						else if (rt.kind == Type::Kind::DynamicArray
+						         && (expression->text == "len" || expression->text == "ptr"))
+						{
+							const std::string recv =
+								RenderMemberReceiverName(*expression->first, "array");
+							const std::string arr_str = rt.ToString();
+							if (expression->text == "len")
+							{
+								AddBuiltinMemberRef(
+									member_span,
+									"(array property) " + recv + ".len: usize",
+									"Runtime element count of dynamically sized array `" + arr_str
+										+ "` (every index access is statically proved `< len`)."
+								);
+								matched_local = true;
+							}
+							else if (rt.element)
+							{
+								const std::string ptr_ty =
+									Type::Pointer(*rt.element, rt.is_const).ToString();
+								AddBuiltinMemberRef(
+									member_span,
+									"(array property) " + recv + ".ptr: " + ptr_ty,
+									"Raw base pointer to element 0 of dynamically sized array `"
+										+ arr_str + "`."
+								);
+								matched_local = true;
+							}
+						}
+					}
+					else if (expression->first->kind == Expr::Kind::Name
+					         && (expression->text == "min" || expression->text == "max"))
+					{
+						if (const auto int_ty = TypeFromSyntaxFallback(
+								TypeSyntax::Named(expression->first->text, expression->first->span)
+							);
+						    int_ty && int_ty->kind == Type::Kind::Integer)
+						{
+							const bool is_max = expression->text == "max";
+							AddBuiltinMemberRef(
+								member_span,
+								"(type constant) " + expression->first->text + "."
+									+ expression->text + ": " + expression->first->text,
+								std::string(is_max ? "Maximum" : "Minimum")
+									+ " representable value of `" + expression->first->text
+									+ "` (range `"
+									+ (int_ty->is_signed ? FormatSignedRange(int_ty->bit_width)
+							                             : FormatUnsignedRange(int_ty->bit_width))
+									+ "`)."
+							);
+							matched_local = true;
+						}
+					}
+				}
+				if (!matched_local)
+				{
 					// Qualified external module symbol: `<alias>.<sym>` or `<alias>.<Type>.<case>`.
 					if (expression->first->kind == Expr::Kind::Name
 					    && !Lookup(expression->first->text)
@@ -1786,6 +2931,8 @@ namespace
 		std::vector<IndexedSymbol>                                m_symbols;
 		std::vector<Occurrence>                                   m_occurrences;
 		std::vector<ExternalOccurrence>                           m_external_occurrences;
+		std::vector<BuiltinMemberOccurrence>                      m_builtin_member_occurrences;
+		std::string                                               m_current_function;
 		std::unordered_map<std::string, std::size_t>              m_top_level;
 		std::unordered_map<std::string, std::size_t>              m_enum_cases;
 		std::unordered_map<std::string, std::size_t>              m_struct_fields;
@@ -4135,8 +5282,11 @@ namespace
 			}
 			if (symbol != nullptr)
 			{
-				const std::string doc = NormalizeDocumentation(document->text, symbol->doc);
-				const std::string value = FormatHoverMarkdown(symbol->detail, doc);
+				const std::string user_doc = NormalizeDocumentation(document->text, symbol->doc);
+				const std::string doc = CombineHoverDocs(user_doc, symbol->hover_semantic_doc);
+				const std::string& sig =
+					!symbol->hover_signature.empty() ? symbol->hover_signature : symbol->detail;
+				const std::string value = FormatHoverMarkdown(sig, doc);
 				SendResult(
 					id,
 					{
@@ -4149,8 +5299,10 @@ namespace
 			const std::size_t offset = document->Offset(params.At("position"));
 			if (const auto ext = ResolveExternalAt(*document, offset); ext && ext->target)
 			{
+				const std::string sig =
+					FormatSignatureTextForHover(ext->target->detail, kHoverMaxCols);
 				const std::string value =
-					FormatHoverMarkdown(ext->target->detail, ext->target->documentation);
+					FormatHoverMarkdown(sig, ext->target->documentation);
 				SendResult(
 					id,
 					{
@@ -4159,6 +5311,22 @@ namespace
 					}
 				);
 				return;
+			}
+			if (document->symbols)
+			{
+				if (const auto member = document->symbols->ResolveBuiltinMemberAt(offset))
+				{
+					const std::string value =
+						FormatHoverMarkdown(member->signature, member->documentation);
+					SendResult(
+						id,
+						{
+							{"contents", {{"kind", "markdown"}, {"value", value}}},
+							{   "range",                document->Range(member->span)}
+						}
+					);
+					return;
+				}
 			}
 			std::optional<Token> token  = TokenAt(*document, offset);
 			if (token)
@@ -4181,14 +5349,44 @@ namespace
 				}
 				if (const auto builtin = BuiltinNamed(token->text))
 				{
-					const std::string value =
-						FormatHoverMarkdown(builtin->signature, builtin->documentation);
+					const std::string sig =
+						FormatSignatureTextForHover(builtin->signature, kHoverMaxCols);
+					std::string doc(builtin->documentation);
+					if (token->text == "usize")
+						doc = DescribeIntegerSemantics("usize", 64, false);
+					else if (token->text == "isize")
+						doc = DescribeIntegerSemantics("isize", 64, true);
+					else if (token->text.size() >= 2u
+					         && (token->text[0] == 'u' || token->text[0] == 'i'))
+					{
+						if (const auto int_ty = TypeFromSyntaxFallback(
+								TypeSyntax::Named(token->text, token->span)
+							);
+						    int_ty && int_ty->kind == Type::Kind::Integer)
+							doc = DescribeIntegerSemantics(
+								int_ty->name, int_ty->bit_width, int_ty->is_signed
+							);
+					}
+					const std::string value = FormatHoverMarkdown(sig, doc);
 					SendResult(
 						id,
 						{
 							{"contents", {{"kind", "markdown"}, {"value", value}}},
 							{   "range",             document->Range(token->span)}
                     }
+					);
+					return;
+				}
+				if (const auto kw = KeywordHoverNamed(token->text))
+				{
+					const std::string value =
+						FormatHoverMarkdown(kw->signature, kw->documentation);
+					SendResult(
+						id,
+						{
+							{"contents", {{"kind", "markdown"}, {"value", value}}},
+							{   "range",             document->Range(token->span)}
+						}
 					);
 					return;
 				}

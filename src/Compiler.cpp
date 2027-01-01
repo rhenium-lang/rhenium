@@ -414,7 +414,7 @@ namespace Rhenium
 						diagnostics,
 						"target `" + options.target_triple
 							+ "` uses an unsupported object format `" + parsed.format + "`",
-						"supported object formats are ELF, COFF, and Mach-O"
+						"supported object formats are ELF, COFF, Mach-O, and Wasm (wasm64)"
 					);
 					return false;
 				}
@@ -425,7 +425,7 @@ namespace Rhenium
 						"target `" + options.target_triple
 							+ "` does not use 64-bit pointers or is not a supported 64-bit target",
 						"the current usize/isize model supports only lowercase 64-bit x86_64, "
-						"AArch64, and RISC-V 64 targets"
+						"AArch64, RISC-V 64, and wasm64 targets"
 					);
 					return false;
 				}
@@ -778,6 +778,13 @@ namespace Rhenium
 		check_options.cfg_flags          = options.cfg_flags;
 		SemanticModel semantics =
 			TypeChecker().Check(*parsed.module, loaded_interfaces, check_options);
+		if (!HasErrors(semantics.diagnostics))
+		{
+			if (!options.target_triple.empty())
+				(void)ValidateSemanticModelForTarget(
+					semantics, options.target_triple, semantics.diagnostics
+				);
+		}
 		if (!HasErrors(semantics.diagnostics))
 		{
 			ProofOptions proof_options = options.proof_options;

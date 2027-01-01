@@ -213,6 +213,8 @@ details.note > p { margin-top: 6px; }
 .repro { font: 400 12px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink-3); }
 .repro code { display: block; margin-top: 5px; font-size: 13px; letter-spacing: 0; text-transform: none; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; background: none; padding: 0; }
 .repro code::before { content: "$ "; color: var(--verm-lbl); }
+.repro-live a { display: block; width: fit-content; max-width: 100%; margin-top: 5px; font: 500 13px/1.5 var(--mono); letter-spacing: 0; text-transform: none; color: var(--cobalt-ink); }
+.repro-live a:hover { color: var(--ink); }
 .foot-note strong { color: var(--ink); }
 .fallback { margin-top: 24px; font-size: 14.5px; color: var(--ink-2); }
 .fallback ol, .fallback ul { display: grid; gap: 10px; margin-top: 8px; padding-left: 1.3em; }
@@ -726,6 +728,7 @@ button.prow:hover { background: rgba(20, 23, 28, .035); }
   .file-bar .lsp-status:not(.is-on) { display: none; }
 }
 @media (max-width: 480px) {
+  .il-long { display: none; }
   .lsp-st-x { display: none; }
   .lsp-pop { font-size: 12px; }
   .lsp-sec { padding-inline: 12px; }

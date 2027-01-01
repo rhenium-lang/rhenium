@@ -5,7 +5,9 @@ on:
     branches: [main]
     paths:
       - "docs/landing/**"
+      - "docs/playground/**"
       - "docs/site/**"
+      - "wasm/**"
       - "spec/builtins.def"
       - "tools/gen_builtins.cpp"
       - "tools/rhenium_doctest.cpp"
@@ -16,6 +18,7 @@ on:
       - "libs/json/**"
       - "runtime/**"
       - "examples/chacha20_poly1305.rhn"
+      - "examples/gcd.rhn"
       - "Makefile"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
@@ -55,7 +58,19 @@ jobs:
           echo "RHENIUM_CC=clang-20" >> "$GITHUB_ENV"
           echo "RHENIUM_AR=llvm-ar-20" >> "$GITHUB_ENV"
 
-      - name: Build rheniumc, rhenium-doc, rhenium-doctest, site, and verify 100% of doctests
+      - name: Setup Emscripten SDK (cached) for in-browser Playground Wasm
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: "6.0.13"
+          actions-cache-folder: "emsdk-cache"
+
+      - name: Cache Emscripten sysroot libraries (wasm64 LTO + exnref)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.EMSDK }}/upstream/emscripten/cache
+          key: emsdk-sysroot-6.0.13-wasm64-exnref-${{ runner.os }}
+
+      - name: Build host rheniumc and Wasm Playground sandbox + isolated kernel
         run: |
           make -j"$(nproc)" \
             CXX=clang++-20 \
@@ -63,6 +78,18 @@ jobs:
             AR=llvm-ar-20 \
             LLVM_CONFIG=llvm-config-20 \
             ENABLE_C_IMPORT=0 \
+            build/bin/rheniumc
+          ./wasm/build_wasm.sh build/wasm
+
+      - name: Build rhenium-doc, rhenium-doctest, site (+ /playground/), and verify 100% of doctests
+        run: |
+          make -j"$(nproc)" \
+            CXX=clang++-20 \
+            CC=clang-20 \
+            AR=llvm-ar-20 \
+            LLVM_CONFIG=llvm-config-20 \
+            ENABLE_C_IMPORT=0 \
+            PLAYGROUND_WASM_DIR="$PWD/build/wasm/dist" \
             docs
 
       - name: Add CNAME, .nojekyll, 404.html, robots.txt, and sitemap.xml
@@ -86,6 +113,8 @@ jobs:
                 printf '  <url><loc>https://rhenium-lang.org/</loc></url>\n'
               elif [ "$rel" = "docs/index.html" ]; then
                 printf '  <url><loc>https://rhenium-lang.org/docs/</loc></url>\n'
+              elif [ "$rel" = "playground/index.html" ]; then
+                printf '  <url><loc>https://rhenium-lang.org/playground/</loc></url>\n'
               else
                 printf '  <url><loc>https://rhenium-lang.org/%s</loc></url>\n' "$rel"
               fi

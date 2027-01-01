@@ -2,7 +2,7 @@
 
 **Prove the bounds. Drop the checks.**
 
-[rhenium-lang.org](https://rhenium-lang.org) · [Docs](https://rhenium-lang.org/docs/) · [Benchmarks](https://github.com/rhenium-lang/benchmarks) · [Libraries](https://github.com/rhenium-lang/libs) · [60s Launch Film](https://rhenium-lang.org/assets/media/rhenium-launch-60s.mp4) · [Releases](https://github.com/rhenium-lang/rhenium/releases) · [llms.txt](https://rhenium-lang.org/llms.txt)
+[rhenium-lang.org](https://rhenium-lang.org) · [Playground](https://rhenium-lang.org/playground/) · [Docs](https://rhenium-lang.org/docs/) · [Benchmarks](https://github.com/rhenium-lang/benchmarks) · [Libraries](https://github.com/rhenium-lang/libs) · [60s Launch Film](https://rhenium-lang.org/assets/media/rhenium-launch-60s.mp4) · [Releases](https://github.com/rhenium-lang/rhenium/releases) · [llms.txt](https://rhenium-lang.org/llms.txt)
 
 Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds, every contract holds, and no integer overflows, the code doesn't compile—printing a concrete counterexample when available. Links straight into C and C++ with **zero runtime bounds checks** and **no runtime library**, plus offline-verifiable proof certificates.
 
@@ -72,6 +72,8 @@ Break one line and the build stops:
 Measured on an Intel Xeon Silver 4110 at `x86-64-v3` with the Clang/LLVM 21.1.3 backend and OpenSSL 3.5.9. Ratios read Rhenium vs rival; above 1× means Rhenium is faster. `zlib` and `lz4` run the Silesia-12 corpus (202.1 MiB). Raw runs, scripts, and the scalar C-parity suite are in [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
 
 ## Quick start
+
+**Try it in your browser:** the [Playground](https://rhenium-lang.org/playground/) runs the `rheniumc` frontend, SMT solver, and isolated proof kernel in WebAssembly—break a proof, inspect a counterexample, fix it, and replay its certificate with nothing to install (verification only; build locally for native codegen).
 
 You need Linux or macOS on Apple Silicon, GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files. No Python. No Z3 or cvc5 to install. GoogleTest is needed only for `make check`; `libclang` only for `rhenium-c-import`.
 

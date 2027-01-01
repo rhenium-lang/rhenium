@@ -266,6 +266,14 @@ body {
   border-bottom-color: var(--rhn-accent);
 }
 
+.rhn-nav-sep {
+  align-self: center;
+  width: 1px;
+  height: 18px;
+  background: var(--rhn-border);
+  flex-shrink: 0;
+}
+
 .rhn-nav-spacer { flex: 1 1 auto; }
 
 .rhn-search-trigger {
@@ -288,7 +296,7 @@ body {
   color: var(--rhn-ink);
 }
 
-.rhn-search-label { flex: 1 1 auto; text-align: left; }
+.rhn-search-label { flex: 1 1 auto; text-align: left; white-space: nowrap; }
 
 .rhn-search-trigger kbd {
   padding: 2px 5px;
@@ -297,6 +305,7 @@ body {
   background: var(--rhn-canvas);
   color: var(--rhn-muted);
   font: 400 0.75rem/1.2 var(--rhn-mono);
+  white-space: nowrap;
 }
 
 .rhn-icon-btn {
@@ -996,6 +1005,13 @@ dialog.rhn-drawer {
 
 .rhn-drawer-tabs a:hover { background: var(--rhn-surface); }
 
+.rhn-drawer-sep {
+  display: block;
+  height: 1px;
+  margin: 6px 0;
+  background: var(--rhn-border);
+}
+
 /* Static Precomputed LSP Hover Symbols & Popover */
 .rhn-sym {
   border-radius: 2px;
@@ -1483,6 +1499,17 @@ dialog.rhn-drawer {
   .rhn-layout { grid-template-columns: 260px minmax(0, 820px); }
   .rhn-toc { display: none; }
   .rhn-inline-toc { display: block; }
+}
+
+@media (max-width: 1120px) {
+  .rhn-nav-inner { gap: 14px; }
+  .rhn-tabs { gap: 14px; margin-left: 4px; }
+  .rhn-search-trigger { width: 212px; }
+}
+
+@media (max-width: 1040px) {
+  .rhn-search-trigger { width: 150px; }
+  .rhn-search-trigger kbd { display: none; }
 }
 
 @media (max-width: 959.98px) {

@@ -203,6 +203,13 @@ namespace Rhenium
 		name = nullptr;
 				RHENIUM_LLVM_OPTIONAL_RISCV_FUNCTIONS(RHENIUM_LOAD_OPTIONAL_RISCV_FUNCTION)
 #undef RHENIUM_LOAD_OPTIONAL_RISCV_FUNCTION
+#define RHENIUM_LOAD_OPTIONAL_WEBASSEMBLY_FUNCTION(name)                                          \
+	if (!ResolveFunction(library, #name, name, optional_error))                                   \
+		name = nullptr;
+				RHENIUM_LLVM_OPTIONAL_WEBASSEMBLY_FUNCTIONS(                                      \
+					RHENIUM_LOAD_OPTIONAL_WEBASSEMBLY_FUNCTION                                    \
+				)
+#undef RHENIUM_LOAD_OPTIONAL_WEBASSEMBLY_FUNCTION
 				m_library = library;
 				return;
 			}
@@ -242,6 +249,15 @@ namespace Rhenium
 		    && LLVMInitializeRISCVAsmParser != nullptr;
 	}
 
+	bool DynamicLLVMApi::HasWebAssemblyTarget() const
+	{
+		return LLVMInitializeWebAssemblyTargetInfo != nullptr
+		    && LLVMInitializeWebAssemblyTarget != nullptr
+		    && LLVMInitializeWebAssemblyTargetMC != nullptr
+		    && LLVMInitializeWebAssemblyAsmPrinter != nullptr
+		    && LLVMInitializeWebAssemblyAsmParser != nullptr;
+	}
+
 	void DynamicLLVMApi::InitializeTargets()
 	{
 		std::call_once(
@@ -265,6 +281,14 @@ namespace Rhenium
 					LLVMInitializeRISCVTargetMC();
 					LLVMInitializeRISCVAsmPrinter();
 					LLVMInitializeRISCVAsmParser();
+				}
+				if (HasWebAssemblyTarget())
+				{
+					LLVMInitializeWebAssemblyTargetInfo();
+					LLVMInitializeWebAssemblyTarget();
+					LLVMInitializeWebAssemblyTargetMC();
+					LLVMInitializeWebAssemblyAsmPrinter();
+					LLVMInitializeWebAssemblyAsmParser();
 				}
 			}
 		);

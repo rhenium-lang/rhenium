@@ -7,7 +7,9 @@
 #include <type_traits>
 #include <utility>
 
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+#define RHENIUM_SINGLE_THREADED_WASM 1
+#elif defined(__unix__) || defined(__APPLE__)
 #include <climits>
 #include <pthread.h>
 #include <unistd.h>
@@ -33,7 +35,14 @@ namespace Rhenium
 			typename = std::enable_if_t<!std::is_same_v<std::decay_t<Fn>, SizedThread>>>
 		explicit SizedThread(Fn&& fn, std::size_t stack_bytes = kWorkerThreadStackBytes)
 		{
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(RHENIUM_SINGLE_THREADED_WASM)
+			(void)fn;
+			(void)stack_bytes;
+			throw std::system_error(
+				std::make_error_code(std::errc::operation_not_supported),
+				"SizedThread unavailable in single-threaded WebAssembly"
+			);
+#elif defined(__unix__) || defined(__APPLE__)
 			using DecayFn = std::decay_t<Fn>;
 			struct Payload
 			{
@@ -107,7 +116,9 @@ namespace Rhenium
 
 		SizedThread(SizedThread&& other) noexcept
 		{
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(RHENIUM_SINGLE_THREADED_WASM)
+			(void)other;
+#elif defined(__unix__) || defined(__APPLE__)
 			m_handle         = other.m_handle;
 			m_joinable       = other.m_joinable;
 			other.m_joinable = false;
@@ -122,7 +133,9 @@ namespace Rhenium
 				return *this;
 			if (joinable())
 				std::terminate();
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(RHENIUM_SINGLE_THREADED_WASM)
+			(void)other;
+#elif defined(__unix__) || defined(__APPLE__)
 			m_handle         = other.m_handle;
 			m_joinable       = other.m_joinable;
 			other.m_joinable = false;
@@ -134,7 +147,9 @@ namespace Rhenium
 
 		bool joinable() const noexcept
 		{
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(RHENIUM_SINGLE_THREADED_WASM)
+			return false;
+#elif defined(__unix__) || defined(__APPLE__)
 			return m_joinable;
 #else
 			return m_thread.joinable();
@@ -143,7 +158,12 @@ namespace Rhenium
 
 		void join()
 		{
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(RHENIUM_SINGLE_THREADED_WASM)
+			throw std::system_error(
+				std::make_error_code(std::errc::invalid_argument),
+				"SizedThread::join"
+			);
+#elif defined(__unix__) || defined(__APPLE__)
 			if (!m_joinable)
 				throw std::system_error(
 					std::make_error_code(std::errc::invalid_argument),
@@ -159,7 +179,8 @@ namespace Rhenium
 		}
 
 	private:
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(RHENIUM_SINGLE_THREADED_WASM)
+#elif defined(__unix__) || defined(__APPLE__)
 		pthread_t m_handle{};
 		bool      m_joinable = false;
 #else

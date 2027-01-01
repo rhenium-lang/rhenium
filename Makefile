@@ -274,6 +274,7 @@ LIBCLANG_RPATH    := $(if $(and $(filter 1,$(STATIC_LLVM)),$(filter darwin,$(HOS
 # of Homebrew dylibs and Homebrew libc++/libunwind/rpath flags never leak into the binary.
 LLVM_STATIC_CPPFLAGS :=
 LLVM_STATIC_RISCV_CPPFLAGS :=
+LLVM_STATIC_WASM_CPPFLAGS :=
 LLVM_STATIC_CXXFLAGS :=
 LLVM_STATIC_LDFLAGS  :=
 LLVM_STATIC_LIBFILES :=
@@ -294,6 +295,13 @@ ifeq ($(STATIC_LLVM),1)
         ifeq ($(_LLVM_RISCV_OK),1)
           _LLVM_STATIC_COMPONENTS += riscv
           LLVM_STATIC_RISCV_CPPFLAGS := -DRHENIUM_LLVM_HAS_RISCV
+        endif
+      endif
+      ifneq ($(filter WebAssembly,$(_LLVM_TARGETS_BUILT)),)
+        _LLVM_WASM_OK := $(strip $(shell out="$$("$(LLVM_CONFIG)" --link-static --libfiles core target passes scalaropts x86 aarch64 webassembly 2>/dev/null)" && [ -n "$$out" ] && { ok=1; for f in $$out; do [ -r "$$f" ] || { ok=0; break; }; done; [ "$$ok" = "1" ]; } && echo 1))
+        ifeq ($(_LLVM_WASM_OK),1)
+          _LLVM_STATIC_COMPONENTS += webassembly
+          LLVM_STATIC_WASM_CPPFLAGS := -DRHENIUM_LLVM_HAS_WEBASSEMBLY
         endif
       endif
       _LLVM_LD_RAW  := $(strip $(shell out="$$("$(LLVM_CONFIG)" --ldflags 2>/dev/null)" && printf '%s __OK__' "$$out"))
@@ -335,7 +343,7 @@ ifeq ($(STATIC_LLVM),1)
       endif
     endif
   endif
-  LLVM_STATIC_CPPFLAGS := -DRHENIUM_STATIC_LLVM $(LLVM_STATIC_RISCV_CPPFLAGS)
+  LLVM_STATIC_CPPFLAGS := -DRHENIUM_STATIC_LLVM $(LLVM_STATIC_RISCV_CPPFLAGS) $(LLVM_STATIC_WASM_CPPFLAGS)
   LLVM_STATIC_CXXFLAGS := -ffunction-sections -fdata-sections
   LLVM_CODEGEN_LDFLAGS := $(LLVM_STATIC_LDFLAGS) $(GC_SECTIONS_LDFLAGS)
   LLVM_CODEGEN_LDLIBS  := $(LLVM_STATIC_LIBFILES) $(LLVM_STATIC_SYSLIBS)
@@ -1541,6 +1549,7 @@ docs: $(RHENIUMC_BIN) $(RDOC_BIN) $(DOCTEST_BIN) $(LSP_BIN) $(LSP_ANNOTATE_BIN) 
 		RHENIUM_LSP_ANNOTATE="$(abspath $(LSP_ANNOTATE_BIN))" \
 		STD_IFACE_DIR="$(abspath $(STD_IFACE_DIR))" \
 		JSON_IFACE_DIR="$(abspath $(JSON_IFACE_DIR))" \
+		PLAYGROUND_WASM_DIR="$(PLAYGROUND_WASM_DIR)" \
 		RHENIUM_SMT_SOLVER=rhenium \
 		RHENIUM_PROOF_CACHE= \
 		./tools/rhenium-doc/build_site.sh "$(abspath $(DOCS_OUT_DIR))"

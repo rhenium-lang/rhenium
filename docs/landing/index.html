@@ -36,6 +36,7 @@
       <span class="brand-ver">v0.1</span>
     </a>
     <nav class="topnav" aria-label="Primary">
+      <a class="nav-hide-sm" href="playground/">Playground</a>
       <a href="docs/">Docs</a>
       <a class="nav-hide-sm" href="#benchmarks">Benchmarks</a>
       <a class="nav-hide-sm" href="https://github.com/rhenium-lang/libs" rel="noopener">Libs ↗</a>
@@ -90,6 +91,7 @@
           </div>
           <p class="install-meta">v0.1, pre-stable · Linux &amp; macOS Apple Silicon · sequential &amp; SIMD</p>
           <div class="install-links">
+            <a class="go" href="playground/">Playground<span class="il-long"> · no install</span> →</a>
             <a class="go" href="docs/getting-started/installation.html#building-from-source-with-gnu-make">Build guide →</a>
             <a href="https://github.com/rhenium-lang/rhenium" rel="noopener">Source ↗</a>
           </div>
@@ -198,6 +200,7 @@ requires off &lt;= pkt.len - 4
 
       <div class="ex-foot">
         <p class="repro">Reproduce <code data-x1-cmd>rheniumc --check net/frame.rhn &amp;&amp; rheniumc -O2 --target=x86_64-unknown-linux-gnu --emit-obj=frame.o net/frame.rhn</code></p>
+        <p class="repro repro-live">In your browser <a class="go" href="playground/?example=read_be32&amp;state=buggy">Break this proof in the Playground →</a></p>
       </div>
     </div>
   </section>
@@ -297,6 +300,7 @@ requires a.len == 16 &amp;&amp; b.len == 16
 
       <div class="ex-foot">
         <p class="repro">Reproduce <code data-x2-cmd>rheniumc --check crypto/mac.rhn</code></p>
+        <p class="repro repro-live">In your browser <a class="go" href="playground/?example=secret_mac">Branch on a secret in the Playground →</a></p>
         <p class="foot-note">Enforced on source and IR; CPU microarchitecture sits outside any compiler's model.</p>
       </div>
     </div>
@@ -327,7 +331,7 @@ requires a.len == 16 &amp;&amp; b.len == 16
       </div>
 
       <div class="ex-stage" data-x3-stage>
-        <p class="vault-file"><span class="doc-ico" aria-hidden="true"></span><code>examples/gcd.rhcert</code> · 190 B · RCRT v5 · proves <code>gcd</code> never divides by zero · <span data-x3-irline>ir_hash = sha256:98bb0dc9…20d01d69</span></p>
+        <p class="vault-file"><span class="doc-ico" aria-hidden="true"></span><code>examples/gcd.rhcert</code> · 190 B · proves <code>gcd</code> never divides by zero · <span data-x3-irline>ir_hash = sha256:98bb0dc9…20d01d69</span></p>
         <div class="vault">
           <div class="gate" data-gate="1">
             <p class="gate-k">Gate 1 · Integrity</p>
@@ -381,6 +385,7 @@ requires a.len == 16 &amp;&amp; b.len == 16
       <div class="ex-foot">
         <p class="repro">Reproduce gates 1–2 <code>./build/bin/rheniumc --check --emit-certificate=gcd.rhcert examples/gcd.rhn &amp;&amp; ./build/bin/rhenium-verify-cert gcd.rhcert</code></p>
         <p class="repro">Reproduce gate 3 (module binding) <code>make test-proof_kernel_test</code></p>
+        <p class="repro repro-live">In your browser <a class="go" href="playground/?example=gcd&amp;tab=cert">Issue a certificate and tamper with it →</a></p>
       </div>
     </div>
   </section>
@@ -647,6 +652,7 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
           </div>
           <p class="install-meta">v0.1, pre-stable · Linux &amp; macOS Apple Silicon · sequential &amp; SIMD</p>
           <div class="install-links">
+            <a class="go" href="playground/">Playground<span class="il-long"> · no install</span> →</a>
             <a class="go" href="docs/getting-started/installation.html#building-from-source-with-gnu-make">Build guide →</a>
             <a href="https://github.com/rhenium-lang/rhenium" rel="noopener">Source ↗</a>
           </div>
@@ -659,10 +665,10 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
       </div>
 
       <ul class="exits">
+        <li><a href="playground/"><span class="exit-t">Playground →</span><span class="exit-d">The real frontend, solver, and proof kernel in your browser. Nothing to install.</span></a></li>
         <li><a href="docs/"><span class="exit-t">Documentation →</span><span class="exit-d">Tutorials, core concepts, and the full language reference.</span></a></li>
         <li><a href="https://github.com/rhenium-lang/benchmarks" rel="noopener"><span class="exit-t">Benchmarks ↗</span><span class="exit-d">Every result, including where C wins, with scripts to reproduce them.</span></a></li>
         <li><a href="docs/concepts/02-proof-kernel-and-tcb.html"><span class="exit-t">Trust model →</span><span class="exit-d">What is proved, what is re-checked offline, and what you still trust.</span></a></li>
-        <li><a href="https://github.com/rhenium-lang/rhenium" rel="noopener"><span class="exit-t">GitHub ↗</span><span class="exit-d">Source code and issue tracker.</span></a></li>
       </ul>
     </div>
   </section>
@@ -671,7 +677,7 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
 <footer class="site-footer">
   <div class="shell footer-inner">
     <span>Rhenium v0.1 · Apache-2.0 / MIT · Named for rhenium (element 75; the pure metal melts near 3,186 °C).</span>
-    <span><a href="docs/">Docs</a> · <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a> · <a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></span>
+    <span><a href="playground/">Playground</a> · <a href="docs/">Docs</a> · <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a> · <a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></span>
   </div>
 </footer>
 

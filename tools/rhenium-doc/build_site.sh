@@ -10,11 +10,44 @@ set -euo pipefail
 #
 # Optional:
 #   STD_IFACE_DIR / JSON_IFACE_DIR  Reuse prebuilt `.rhi` interfaces (`make docs`).
+#   PLAYGROUND_WASM_DIR             Stage `/playground/` with prebuilt `.wasm`/`.js` artifacts.
+#   --playground-dir <dir>          CLI alias for PLAYGROUND_WASM_DIR.
 #   SKIP_LSP_ANNOTATE=1             Explicitly skip static LSP hover annotation pass.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 RHENIUM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
-OUT_ROOT="${1:-$RHENIUM_ROOT/docs/generated}"
+PLAYGROUND_WASM_DIR="${PLAYGROUND_WASM_DIR:-}"
+OUT_ROOT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --playground-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --playground-dir requires a directory argument" >&2
+        exit 2
+      fi
+      PLAYGROUND_WASM_DIR="$2"
+      shift 2
+      ;;
+    --playground-dir=*)
+      PLAYGROUND_WASM_DIR="${1#--playground-dir=}"
+      shift
+      ;;
+    -*)
+      echo "ERROR: unknown option '$1'" >&2
+      exit 2
+      ;;
+    *)
+      if [[ -n "$OUT_ROOT" ]]; then
+        echo "ERROR: unexpected extra positional argument '$1'" >&2
+        exit 2
+      fi
+      OUT_ROOT="$1"
+      shift
+      ;;
+  esac
+done
+OUT_ROOT="${OUT_ROOT:-$RHENIUM_ROOT/docs/generated}"
 
 # Canonicalize a path even if its leaf directory does not exist yet (zero Python).
 canon_path() {
@@ -58,6 +91,7 @@ fi
 for protected in \
   "$RHENIUM_ROOT/docs/site" \
   "$RHENIUM_ROOT/docs/landing" \
+  "$RHENIUM_ROOT/docs/playground" \
   "$RHENIUM_ROOT/spec" \
   "$RHENIUM_ROOT/src" \
   "$RHENIUM_ROOT/std" \
@@ -259,11 +293,89 @@ if [[ -d "$SCRIPT_DIR/theme/og" ]]; then
   cp -a "$SCRIPT_DIR/theme/og/." "$SITE_DIR/assets/og/"
 fi
 
-# Emit a fresh verifiable .rhcert v5 artifact directly from examples/gcd.rhn for download!
+# Emit a fresh verifiable .rhcert artifact directly from examples/gcd.rhn for download!
 "$RHENIUMC" --check --minimal-tcb \
   --emit-certificate="$SITE_DIR/assets/artifacts/gcd.rhcert" \
   "$RHENIUM_ROOT/examples/gcd.rhn"
 chmod 0644 "$SITE_DIR/assets/artifacts/gcd.rhcert"
+
+# 5b. Optionally mount the live Wasm Playground at `/playground/` when prebuilt Wasm
+# artifacts are supplied via PLAYGROUND_WASM_DIR / --playground-dir (zero checked-in binaries).
+if [[ -n "$PLAYGROUND_WASM_DIR" ]]; then
+  PLAYGROUND_SRC="$RHENIUM_ROOT/docs/playground"
+  if [[ ! -f "$PLAYGROUND_SRC/index.html" || ! -f "$PLAYGROUND_SRC/playground.js" ]]; then
+    echo "ERROR: missing playground sources under '$PLAYGROUND_SRC'" >&2
+    exit 1
+  fi
+  for wasm_art in rhenium_sandbox.js rhenium_sandbox.wasm rhenium_kernel.js rhenium_kernel.wasm; do
+    if [[ ! -f "$PLAYGROUND_WASM_DIR/$wasm_art" ]]; then
+      echo "ERROR: missing playground Wasm artifact '$PLAYGROUND_WASM_DIR/$wasm_art'" >&2
+      exit 1
+    fi
+  done
+
+  # Verify zero-drift source parity between playground presets, landing snippets, and examples/gcd.rhn (zero Python).
+  extract_playground_preset() {
+    local preset="$1" field="$2"
+    awk -v preset="$preset" -v field="$field" '
+      $0 ~ "id: \x27" preset "\x27," { in_p = 1; next }
+      in_p && $0 ~ "^      " field ": \\[" { in_a = 1; has_prev = 0; next }
+      in_a && $0 ~ "^      \\]\\.join" { exit }
+      in_a {
+        line = $0
+        sub(/^[[:space:]]*\x27/, "", line)
+        sub(/\x27,[[:space:]]*$/, "", line)
+        if (has_prev) print prev
+        prev = line
+        has_prev = 1
+      }
+    ' "$PLAYGROUND_SRC/playground.js"
+  }
+  extract_landing_snippet() {
+    local id="$1"
+    awk -v id="$id" '
+      index($0, "\"id\":\"" id "\"") > 0 {
+        i = index($0, "\"code\":\"")
+        if (i == 0) exit 1
+        s = substr($0, i + 8)
+        sub(/"\}$/, "", s)
+        gsub(/\\n/, "\n", s)
+        gsub(/\\"/, "\"", s)
+        print s
+        exit
+      }
+    ' "$LANDING_SRC/snippets.jsonl"
+  }
+  PARITY_DIR="$STAGE_DIR/playground-parity"
+  mkdir -p "$PARITY_DIR"
+  check_preset_parity() {
+    local label="$1" preset="$2" field="$3" ref_file="$4"
+    local got_file="$PARITY_DIR/${preset}_${field}.got"
+    extract_playground_preset "$preset" "$field" > "$got_file"
+    if ! diff -u "$ref_file" "$got_file" >&2; then
+      echo "ERROR: playground preset '$preset.$field' drifted from $label" >&2
+      exit 1
+    fi
+  }
+  if [[ -f "$LANDING_SRC/snippets.jsonl" ]]; then
+    for pair in "x1_0:read_be32:buggy" "x1_2:read_be32:fixed" "x2_early:secret_mac:buggy" "x2_ct:secret_mac:fixed"; do
+      IFS=: read -r sid pid fld <<< "$pair"
+      extract_landing_snippet "$sid" > "$PARITY_DIR/$sid.ref"
+      check_preset_parity "snippets.jsonl:$sid" "$pid" "$fld" "$PARITY_DIR/$sid.ref"
+    done
+  fi
+  check_preset_parity "examples/gcd.rhn" "gcd" "source" "$RHENIUM_ROOT/examples/gcd.rhn"
+
+  mkdir -p "$SITE_DIR/playground/wasm"
+  for pg_file in index.html playground.css playground.js sandbox-worker.js kernel-worker.js; do
+    cp "$PLAYGROUND_SRC/$pg_file" "$SITE_DIR/playground/$pg_file"
+    chmod 0644 "$SITE_DIR/playground/$pg_file"
+  done
+  for wasm_art in rhenium_sandbox.js rhenium_sandbox.wasm rhenium_kernel.js rhenium_kernel.wasm; do
+    cp "$PLAYGROUND_WASM_DIR/$wasm_art" "$SITE_DIR/playground/wasm/$wasm_art"
+    chmod 0644 "$SITE_DIR/playground/wasm/$wasm_art"
+  done
+fi
 
 # 6. Mirror llms.txt (rewriting doc slugs under `docs/`) and llms-full.txt to site root
 if [[ -f "$DOCS_OUT/llms.txt" ]]; then

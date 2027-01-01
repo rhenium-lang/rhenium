@@ -1285,6 +1285,17 @@ modifies shell_buf
                 b"Reference",
                 active_tab == 3 && idx != 0
             );
+            if (site_base.len > 0) {
+                corebuf.put_slice(
+                    shell_buf,
+                    w,
+                    b"<span class=\"rhn-nav-sep\" aria-hidden=\"true\"></span>\n<a class=\"rhn-tab-play\" href=\""
+                );
+                if (!span.slice_eq(root_mem[0..root_len], b"./")) {
+                    corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                }
+                corebuf.put_slice(shell_buf, w, b"../playground/\">Playground</a>\n");
+            }
             corebuf.put_slice(shell_buf, w, b"</nav>\n<div class=\"rhn-nav-spacer\"></div>\n");
             corebuf.put_slice(
                 shell_buf,
@@ -1592,6 +1603,21 @@ modifies shell_buf
                     b"reference/builtins-scalar.html",
                     b"Reference"
                 );
+                if (site_base.len > 0) {
+                    corebuf.put_slice(
+                        shell_buf,
+                        w,
+                        b"<span class=\"rhn-drawer-sep\" aria-hidden=\"true\"></span><a class=\"rhn-drawer-play\" href=\""
+                    );
+                    if (!span.slice_eq(root_mem[0..root_len], b"./")) {
+                        corebuf.put_slice(shell_buf, w, root_mem[0..root_len]);
+                    }
+                    corebuf.put_slice(
+                        shell_buf,
+                        w,
+                        b"../playground/\">Playground \xe2\x86\x92</a>"
+                    );
+                }
                 corebuf.put_slice(shell_buf, w, b"</div><div data-drawer-nav></div></dialog>\n</body>\n</html>\n");
                 ok = flush_writer(f, shell_buf, w);
             }
@@ -2040,7 +2066,7 @@ requires site_base.len <= 128
                                     if (ok) {
                                         match io.write_all(
                                             lf,
-                                            b"# Rhenium Programming Language Documentation\n\n> Statically verified systems language for C and C++ libraries: compile-time bounds,\n> arithmetic, and contract proofs, zero compiler-inserted bounds checks, no Rhenium runtime library,\n> and offline-checkable proof certificates.\n\n"
+                                            b"# Rhenium Programming Language Documentation\n\n> Statically verified systems language for C and C++ libraries: compile-time bounds,\n> arithmetic, and contract proofs, zero runtime bounds checks, no runtime library,\n> and offline-checkable proof certificates.\n\n- [Playground](https://rhenium-lang.org/playground/): Live in-browser verification sandbox (rheniumc frontend, self-hosted SMT solver, rhenium-lsp hovers, and isolated WebAssembly proof kernel; proofs only, no native codegen).\n\n"
                                         ) {
                                             .ok => {
                                             }

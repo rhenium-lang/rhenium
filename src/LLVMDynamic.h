@@ -252,6 +252,13 @@
 	X(LLVMInitializeRISCVAsmPrinter)                                                               \
 	X(LLVMInitializeRISCVAsmParser)
 
+#define RHENIUM_LLVM_OPTIONAL_WEBASSEMBLY_FUNCTIONS(X)                                             \
+	X(LLVMInitializeWebAssemblyTargetInfo)                                                         \
+	X(LLVMInitializeWebAssemblyTarget)                                                             \
+	X(LLVMInitializeWebAssemblyTargetMC)                                                           \
+	X(LLVMInitializeWebAssemblyAsmPrinter)                                                         \
+	X(LLVMInitializeWebAssemblyAsmParser)
+
 namespace Rhenium
 {
 	class DynamicLLVMApi
@@ -261,6 +268,7 @@ namespace Rhenium
 		bool IsLoaded() const;
 		void InitializeTargets();
 		bool HasRISCVTarget() const;
+		bool HasWebAssemblyTarget() const;
 		void RegisterFatalErrorHandler(LLVMFatalErrorHandler handler);
 		void ClearFatalErrorHandler();
 
@@ -279,6 +287,14 @@ namespace Rhenium
 #endif
 		RHENIUM_LLVM_OPTIONAL_RISCV_FUNCTIONS(RHENIUM_DECLARE_RISCV_FUNCTION)
 #undef RHENIUM_DECLARE_RISCV_FUNCTION
+
+#if defined(RHENIUM_STATIC_LLVM) && defined(RHENIUM_LLVM_HAS_WEBASSEMBLY)
+#define RHENIUM_DECLARE_WEBASSEMBLY_FUNCTION(name) void (*name)(void) = &::name;
+#else
+#define RHENIUM_DECLARE_WEBASSEMBLY_FUNCTION(name) void (*name)(void) = nullptr;
+#endif
+		RHENIUM_LLVM_OPTIONAL_WEBASSEMBLY_FUNCTIONS(RHENIUM_DECLARE_WEBASSEMBLY_FUNCTION)
+#undef RHENIUM_DECLARE_WEBASSEMBLY_FUNCTION
 
 	private:
 #ifndef RHENIUM_STATIC_LLVM

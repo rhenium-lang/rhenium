@@ -146,6 +146,12 @@ namespace Rhenium
 			return arch == "riscv64";
 		}
 
+		bool IsWasm64Triple(std::string_view triple)
+		{
+			const std::string arch = TripleArchLower(triple);
+			return arch == "wasm64";
+		}
+
 		bool IsWindowsTriple(std::string_view triple)
 		{
 			const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(triple);
@@ -541,10 +547,18 @@ namespace Rhenium
 			const bool is_x86      = IsX86Triple(triple);
 			const bool is_arm64    = IsAArch64Triple(triple);
 			const bool is_rv64     = IsRISCV64Triple(triple);
+			const bool is_wasm64   = IsWasm64Triple(triple);
 			const bool pre_llvm_21 = llvm_major > 0 && llvm_major < 21u;
 
 			if (!req_cpu.empty() && req_cpu != "generic" && req_cpu != "native")
 			{
+				if (is_wasm64)
+				{
+					out_error = "CPU `" + std::string(req_cpu)
+					          + "` is not supported for 64-bit WebAssembly target `"
+					          + std::string(triple) + "` (use `generic`)";
+					return false;
+				}
 				if (is_x86)
 				{
 					if (InSortedTable(kX8632OnlyCpus, req_cpu))
@@ -709,6 +723,8 @@ namespace Rhenium
 						recognized = !name.empty() && InSortedTable(kRiscV64KnownFeatures, name)
 						          && !(pre_llvm_21
 						               && InSortedTable(kRiscV64FeaturesLlvm21Only, name));
+					else if (is_wasm64)
+						recognized = false;
 
 					if (recognized)
 					{
@@ -1126,7 +1142,20 @@ namespace Rhenium
 				return;
 			}
 
-			// 3. PE/COFF relocatable object (AMD64 = 0x8664, ARM64 = 0xAA64)
+			// 3. WebAssembly 64-bit relocatable object (`\0asm` version 1)
+			if (size >= 8u && bytes[0] == 0x00u && bytes[1] == 0x61u && bytes[2] == 0x73u
+			    && bytes[3] == 0x6du && bytes[4] == 0x01u && bytes[5] == 0x00u
+			    && bytes[6] == 0x00u && bytes[7] == 0x00u)
+			{
+				if (IsWasm64Triple(normalized_triple))
+				{
+					out_format = "wasm";
+					out_abi    = "wasm64-lp64";
+				}
+				return;
+			}
+
+			// 4. PE/COFF relocatable object (AMD64 = 0x8664, ARM64 = 0xAA64)
 			const std::uint16_t coff_machine = static_cast<std::uint16_t>(
 				bytes[0] | (static_cast<std::uint16_t>(bytes[1]) << 8u)
 			);
@@ -1626,6 +1655,8 @@ namespace Rhenium
 						);
 						return false;
 					}
+				if (!ValidateSemanticModelForTarget(m_semantics, m_triple, m_diagnostics))
+					return false;
 				return true;
 			}
 
@@ -1721,7 +1752,7 @@ namespace Rhenium
 							SourceSpan{},
 							"target `" + m_options.target_triple
 								+ "` uses an unsupported object format `" + raw_parsed.format + "`",
-							"supported object formats are ELF, COFF, and Mach-O"
+							"supported object formats are ELF, COFF, Mach-O, and Wasm (wasm64)"
 						);
 						result.diagnostics = m_diagnostics;
 						return false;
@@ -1734,7 +1765,7 @@ namespace Rhenium
 								+ "` does not use 64-bit pointers or is not a supported 64-bit "
 								  "target",
 							"the current usize/isize model supports only lowercase 64-bit x86_64, "
-							"AArch64, and RISC-V 64 targets"
+							"AArch64, RISC-V 64, and wasm64 targets"
 						);
 						result.diagnostics = m_diagnostics;
 						return false;
@@ -1840,7 +1871,7 @@ namespace Rhenium
 						resolved_cpu.c_str(),
 						resolved_features.c_str(),
 						codegen_opt_level,
-						LLVMRelocPIC,
+						IsWasm64Triple(m_triple) ? LLVMRelocStatic : LLVMRelocPIC,
 						LLVMCodeModelDefault
 					)
 				);
@@ -14446,10 +14477,12 @@ namespace Rhenium
 
 		const bool supported_arch = (out.arch == "x86_64" || out.arch == "x86_64h"
 		                             || out.arch == "aarch64" || out.arch == "aarch64_be"
-		                             || out.arch == "riscv64");
+		                             || out.arch == "riscv64" || out.arch == "wasm64");
 
 		auto parse_known_os = [](std::string_view p) -> std::string_view
 		{
+			if (p == "emscripten")
+				return "emscripten";
 			if (MatchesPrefixWithOptionalVersion(p, "linux"))
 				return "linux";
 			if (MatchesPrefixWithOptionalVersion(p, "windows")
@@ -14621,8 +14654,9 @@ namespace Rhenium
 			}
 
 			// Unsupported object formats (check `xcoff` before `coff`).
-			if (EndsWith(p, "wasm") || EndsWith(p, "xcoff") || EndsWith(p, "spirv")
-			    || EndsWith(p, "goff") || EndsWith(p, "dxcontainer"))
+			if (EndsWith(p, "xcoff") || EndsWith(p, "spirv")
+			    || EndsWith(p, "goff") || EndsWith(p, "dxcontainer")
+			    || (EndsWith(p, "wasm") && !(out.arch == "wasm64" && p == "wasm")))
 			{
 				out.unsupported_format = true;
 				out.format.assign(p);
@@ -14630,7 +14664,8 @@ namespace Rhenium
 			}
 
 			// Standalone object format token.
-			if (p == "elf" || p == "coff" || p == "macho")
+			if (p == "elf" || p == "coff" || p == "macho"
+			    || (out.arch == "wasm64" && p == "wasm"))
 			{
 				if (!out.format.empty() && out.format != p)
 					return out;
@@ -14813,7 +14848,9 @@ namespace Rhenium
 
 		if (out.format.empty())
 		{
-			if (out.arch == "riscv64" || out.arch == "aarch64_be")
+			if (out.arch == "wasm64")
+				out.format = "wasm";
+			else if (out.arch == "riscv64" || out.arch == "aarch64_be")
 				out.format = "elf";
 			else if (out.os == "darwin" || out.os == "ios" || out.os == "tvos"
 			         || out.os == "watchos" || out.os == "xros")
@@ -14828,6 +14865,23 @@ namespace Rhenium
 		// (e.g. `riscv64-*-macho`, `riscv64-*-uefi`, `x86_64-unknown-uefi-elf`,
 		// `x86_64-unknown-linux-coff`, `x86_64-unknown-linux-macho`) fail closed before
 		// proving or LLVM MC setup.
+		if (out.arch == "wasm64")
+		{
+			if (out.format != "wasm"
+			    || (out.os != "emscripten" && out.os != "none"))
+			{
+				out.unsupported_format = true;
+				return out;
+			}
+			if (!out.abi.empty())
+				return out;
+		}
+		if (out.os == "emscripten" && out.arch != "wasm64")
+		{
+			if (supported_arch)
+				out.unsupported_format = true;
+			return out;
+		}
 		if ((out.arch == "riscv64" || out.arch == "aarch64_be")
 		    && (out.format != "elf" || out.os == "uefi"))
 		{
@@ -14901,6 +14955,116 @@ namespace Rhenium
 				});
 			}
 		}
+		return true;
+	}
+
+	namespace
+	{
+		bool TypeContainsFloat128(
+			const Type&                      type,
+			const SemanticModel&             semantics,
+			std::unordered_set<std::string>& visited
+		)
+		{
+			switch (type.kind)
+			{
+				case Type::Kind::Float: return type.bit_width == 128;
+				case Type::Kind::Array:
+				case Type::Kind::Slice:
+				case Type::Kind::DynamicArray:
+				case Type::Kind::Pointer:
+				case Type::Kind::Vector:
+					return type.element
+					    && TypeContainsFloat128(*type.element, semantics, visited);
+				case Type::Kind::Struct:
+					if (!visited.insert("S:" + type.name).second)
+						return false;
+					if (const auto it = semantics.structs.find(type.name);
+					    it != semantics.structs.end())
+					{
+						for (const auto& f: it->second.fields)
+							if (TypeContainsFloat128(f.type, semantics, visited))
+								return true;
+					}
+					return false;
+				case Type::Kind::Union:
+					if (!visited.insert("U:" + type.name).second)
+						return false;
+					if (const auto it = semantics.unions.find(type.name);
+					    it != semantics.unions.end())
+					{
+						for (const auto& v: it->second.variants)
+							if (TypeContainsFloat128(v.type, semantics, visited))
+								return true;
+					}
+					return false;
+				default: return false;
+			}
+		}
+	}  // namespace
+
+	bool ValidateSemanticModelForTarget(
+		const SemanticModel&     semantics,
+		std::string_view         triple,
+		std::vector<Diagnostic>& diagnostics
+	)
+	{
+		if (triple.empty())
+			return true;
+		const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(triple, true);
+		if (!(parsed.valid && parsed.arch == "wasm64" && parsed.os == "emscripten"))
+			return true;
+
+		// Emscripten wasm64 DataLayout sets `f128:64` (8-byte alignment), whereas
+		// Rhenium's semantic aggregate layout models `float128` as 16-byte aligned.
+		// Fail closed across every semantic type table (locals, structs, unions,
+		// aliases, globals, function signatures, and expressions).
+		std::unordered_set<std::string> visited;
+		auto                            has_f128 = [&](const Type& ty) -> bool
+		{
+			visited.clear();
+			return TypeContainsFloat128(ty, semantics, visited);
+		};
+		auto reject = [&]() -> bool
+		{
+			diagnostics.push_back(Diagnostic{
+				DiagnosticSeverity::Error,
+				DiagnosticPhase::CodeGenerator,
+				SourceSpan{},
+				"`float128` is not yet supported on `" + std::string(triple) + "`",
+				"Emscripten wasm64 uses 8-byte `f128` ABI alignment (`f128:64`)",
+			});
+			return false;
+		};
+
+		for (const auto& [name, sym]: semantics.structs)
+			for (const auto& f: sym.fields)
+				if (has_f128(f.type))
+					return reject();
+		for (const auto& [name, sym]: semantics.unions)
+			for (const auto& v: sym.variants)
+				if (has_f128(v.type))
+					return reject();
+		for (const auto& [name, sym]: semantics.type_aliases)
+			if (has_f128(sym.base_type) || has_f128(sym.resolved_type))
+				return reject();
+		for (const auto& [name, sym]: semantics.globals)
+			if (has_f128(sym.type))
+				return reject();
+		for (const auto& [name, sym]: semantics.functions)
+		{
+			if (has_f128(sym.return_type))
+				return reject();
+			for (const auto& p: sym.parameters)
+				if (has_f128(p.type))
+					return reject();
+		}
+		for (const auto& [stmt_ptr, ty]: semantics.statement_types)
+			if (has_f128(ty))
+				return reject();
+		for (const auto& [expr_ptr, info]: semantics.expressions)
+			if (has_f128(info.type))
+				return reject();
 		return true;
 	}
 
@@ -15023,7 +15187,7 @@ namespace Rhenium
 			res.resolved_cpu.c_str(),
 			res.resolved_features.c_str(),
 			LLVMCodeGenLevelDefault,
-			LLVMRelocPIC,
+			IsWasm64Triple(res.normalized_triple) ? LLVMRelocStatic : LLVMRelocPIC,
 			LLVMCodeModelDefault
 		));
 		if (tm)

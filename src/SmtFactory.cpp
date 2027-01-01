@@ -28,6 +28,9 @@ namespace Rhenium
 			return nullptr;
 		if (spec == "rhenium" || spec == "builtin")
 			return CreateRheniumSmtBackend();
+#if defined(__EMSCRIPTEN__)
+		return nullptr;
+#else
 		if (spec == "z3")
 			return CreateExternalSmtLibBackend("z3", {"-in"});
 		if (spec == "cvc5")
@@ -35,5 +38,6 @@ namespace Rhenium
 		if (spec == "bitwuzla")
 			return CreateExternalSmtLibBackend("bitwuzla", {"--produce-models"});
 		return CreateExternalSmtLibBackend(std::move(spec), {});
+#endif
 	}
 }  // namespace Rhenium

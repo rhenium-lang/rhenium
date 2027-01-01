@@ -163,6 +163,14 @@ namespace Rhenium
 		std::vector<Diagnostic>& diagnostics
 	);
 
+	// Validates target-specific type/layout restrictions (such as `float128` on
+	// `wasm64-unknown-emscripten`) before interface, certificate, or codegen emission.
+	bool ValidateSemanticModelForTarget(
+		const SemanticModel&     semantics,
+		std::string_view         triple,
+		std::vector<Diagnostic>& diagnostics
+	);
+
 	// Cached, read-only LLVM target probe normalizing the triple, checking pointer width,
 	// and extracting the authoritative object format and ABI (e.g. RV64 ELF `e_flags`,
 	// COFF `win64`, Mach-O `aapcs64-darwin`) directly from LLVM without writing to disk.

@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rhenium Playground — live browser prover</title>
+<meta name="description" content="Run the real Rhenium frontend, self-hosted SMT solver, and isolated proof kernel in WebAssembly. Break a proof, inspect a counterexample, fix it, and replay its certificate in your browser.">
+<link rel="canonical" href="https://rhenium-lang.org/playground/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Rhenium">
+<meta property="og:url" content="https://rhenium-lang.org/playground/">
+<meta property="og:title" content="Rhenium Playground — live browser prover">
+<meta property="og:description" content="Run the real Rhenium frontend, self-hosted SMT solver, and isolated proof kernel in WebAssembly. Break a proof, inspect a counterexample, fix it, and replay its certificate in your browser.">
+<meta property="og:image" content="https://rhenium-lang.org/assets/og/og-launch.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#f5f2eb">
+<link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png">
+<link rel="preload" href="../assets/fonts/ibm-plex-mono-400.woff" as="font" type="font/woff" crossorigin>
+<link rel="preload" href="../assets/fonts/ibm-plex-sans-400.woff" as="font" type="font/woff" crossorigin>
+<link rel="stylesheet" href="./playground.css">
+</head>
+<body>
+<a class="skip" href="#editor-input">Skip to editor</a>
+
+<header class="topbar" id="topbar">
+  <div class="shell topbar-inner">
+    <a class="brand" href="../" aria-label="Rhenium home">
+      <svg class="brand-mark" viewBox="0 0 34 34" width="34" height="34" aria-hidden="true">
+        <rect x="1" y="1" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <text x="4.5" y="10.5" font-size="6.5" font-family="IBM Plex Mono, monospace" fill="currentColor">75</text>
+        <text x="17" y="26" font-size="16" font-weight="600" text-anchor="middle" font-family="IBM Plex Sans, sans-serif" fill="currentColor">Re</text>
+        <circle class="brand-spark" cx="28" cy="6" r="2.2"/>
+      </svg>
+      <span class="brand-name">Rhenium</span>
+      <span class="brand-ver">v0.1</span>
+    </a>
+    <nav class="topnav" aria-label="Primary">
+      <a class="nav-active nav-hide-sm" href="./" aria-current="page"><span class="nav-dia" aria-hidden="true"></span>Playground</a>
+      <a href="../docs/">Docs</a>
+      <a class="nav-hide-sm" href="../#benchmarks">Benchmarks</a>
+      <a class="nav-hide-sm" href="https://github.com/rhenium-lang/libs" rel="noopener">Libs ↗</a>
+      <span class="wasm-status" id="wasm-ready" data-ready-state="booting" role="status" aria-live="polite" title="In-browser WebAssembly sandbox and isolated proof kernel status">
+        <span class="wasm-led" aria-hidden="true"></span><span class="wasm-lbl" id="wasm-ready-text">Loading Wasm…</span>
+      </span>
+      <a class="nav-cta" href="https://github.com/rhenium-lang/rhenium" rel="noopener">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main class="sheet" id="sheet">
+
+  <div class="rule" aria-hidden="true"></div>
+  <div class="titleblock">
+    <span class="tb-l">PLAYGROUND // LIVE</span>
+    <span class="tb-r">FIG. 06 · LIVE PROOF BENCH</span>
+  </div>
+
+  <section class="head" aria-labelledby="h1">
+    <h1 id="h1">Break the proof.<br>Then fix it<span class="spark-dot">.</span></h1>
+    <div class="head-r">
+      <p class="thesis">The real <code class="nb">rheniumc</code> frontend, the SMT solver, and the proof kernel, compiled to WebAssembly. Every verdict, counterexample, and certificate byte is computed in this tab. Nothing is sent to a server.</p>
+      <p class="note">Proofs only—no LLVM IR or machine code is emitted here (for the three instructions, see <a href="../#proof-to-assembly">FIG. 01 →</a>). Timings are your browser's, not a benchmark.</p>
+    </div>
+  </section>
+
+  <noscript>
+    <p class="nojs">This instrument needs JavaScript and WebAssembly. Nothing on this page is computed without them, so no result is shown.</p>
+  </noscript>
+
+  <!-- ───────────── preset + action bar ───────────── -->
+  <div class="rule" aria-hidden="true"></div>
+  <div class="bar" id="preset-bar">
+    <div class="presets" role="group" aria-label="Example programs">
+      <button type="button" class="tab" data-preset="read_be32" aria-pressed="true"><span class="dia" aria-hidden="true"></span>read_be32</button>
+      <button type="button" class="tab" data-preset="secret_mac" aria-pressed="false"><span class="dia" aria-hidden="true"></span>tag_equal</button>
+      <button type="button" class="tab" data-preset="binary_search" aria-pressed="false"><span class="dia" aria-hidden="true"></span>binary_search</button>
+      <button type="button" class="tab" data-preset="gcd" aria-pressed="false"><span class="dia" aria-hidden="true"></span>gcd</button>
+      <button type="button" class="tab" data-preset="adler32" aria-pressed="false"><span class="dia" aria-hidden="true"></span>adler32</button>
+    </div>
+    <div class="keys">
+      <button type="button" class="btn btn-fix" id="btn-apply-fix" data-apply-fix hidden>Apply Fix</button>
+      <button type="button" class="btn" id="btn-restore-bug" data-restore-bug hidden>Restore Bug</button>
+      <button type="button" class="btn" id="btn-format" data-btn-format title="Run rhenium-fmt on the listing">Format <span class="key-sub">(rhenium-fmt)</span></button>
+      <button type="button" class="btn btn-primary" id="btn-check" data-btn-check title="Verify now (Ctrl+Enter)">Verify <kbd>Ctrl+Enter</kbd></button>
+    </div>
+  </div>
+  <p class="preset-note" id="preset-note" aria-live="polite"></p>
+
+  <!-- ───────────── workbench ───────────── -->
+  <div class="bench" id="bench">
+
+    <!-- left: listing -->
+    <section class="pane pane-src" aria-labelledby="src-title">
+      <div class="pane-head">
+        <h2 class="lbl" id="src-title">Listing · <span id="file-name">frame.rhn</span></h2>
+        <span class="lbl lbl-r" id="cursor-pos" aria-hidden="true">L1:C1</span>
+      </div>
+
+      <div class="listing" id="listing">
+        <div class="gutter" aria-hidden="true"><div class="gutter-in" id="editor-gutter"></div></div>
+        <div class="code" id="editor-code">
+          <pre class="backdrop" id="editor-backdrop" aria-hidden="true"><code id="editor-highlight"></code></pre>
+          <textarea id="editor-input" class="input" spellcheck="false" autocomplete="off" autocapitalize="off"
+                    autocorrect="off" wrap="off" translate="no"
+                    aria-label="Rhenium source, editable. Tab indents; press Escape then Tab to leave the editor."
+                    aria-describedby="editor-help lsp-hover-bar"></textarea>
+          <div class="hover" id="lsp-hover-pop" role="tooltip" hidden></div>
+        </div>
+      </div>
+
+      <div class="lspbar" id="lsp-hover-bar" data-lsp-state="idle">
+        <span class="lspbar-tag">LSP · hover</span>
+        <span class="lspbar-pos" id="lsp-hover-pos"></span>
+        <span class="lspbar-text" id="lsp-hover-text">waiting for rhenium-lsp…</span>
+      </div>
+      <p class="help" id="editor-help">
+        <span><kbd>Tab</kbd> indents · <kbd>Esc</kbd> then <kbd>Tab</kbd> leaves the editor · <kbd>Ctrl+Enter</kbd> verifies</span>
+        <span id="format-status" role="status" aria-live="polite"></span>
+      </p>
+    </section>
+
+    <!-- right: instruments -->
+    <section class="pane pane-out" aria-label="Instruments">
+      <div class="tabs" id="instrument-tabs" role="tablist" aria-label="Instrument">
+        <button type="button" class="tab" role="tab" id="tab-proof" data-tab="proof" aria-selected="true" aria-controls="panel-proof"><span class="dia" aria-hidden="true"></span>Proof</button>
+        <button type="button" class="tab" role="tab" id="tab-cert" data-tab="cert" aria-selected="false" aria-controls="panel-cert" tabindex="-1"><span class="dia" aria-hidden="true"></span>Certificate</button>
+        <button type="button" class="tab" role="tab" id="tab-ir" data-tab="ir" aria-selected="false" aria-controls="panel-ir" tabindex="-1"><span class="dia" aria-hidden="true"></span>VerificationIR</button>
+      </div>
+
+      <!-- ── tab 1: proof & diagnostics ── -->
+      <div class="panel" role="tabpanel" id="panel-proof" data-panel="proof" aria-labelledby="tab-proof" tabindex="0">
+        <div class="verdict">
+          <div class="stamp" id="status-stamp" data-status-stamp data-state="booting" role="status" aria-live="polite">LOADING WASM...</div>
+          <div class="verdict-meta">
+            <p class="verdict-line" id="status-line">Starting the sandbox worker.</p>
+            <button type="button" class="btn btn-retry" data-retry-wasm hidden>Retry Wasm Load</button>
+          </div>
+        </div>
+
+        <h3 class="lbl sub">Diagnostics <span class="lbl-count" id="diag-count"></span></h3>
+        <div id="diagnostics-panel" class="diags" data-diag-count="0">
+          <p class="empty">No result yet.</p>
+        </div>
+
+        <h3 class="lbl sub">--explain-proof <span class="lbl-count" id="explain-count"></span></h3>
+        <div id="explain-panel" class="explain" data-explain-status="none">
+          <p class="empty">No proof breakdown yet.</p>
+        </div>
+
+        <details class="note-details" id="explain-details">
+          <summary>Exact CLI <code class="nb">--explain-proof</code> text</summary>
+          <pre class="plain" id="explain-text" tabindex="0">(no output yet)</pre>
+        </details>
+
+        <p class="repro"><span class="repro-k">REPRODUCE</span> <code id="repro-proof">rheniumc --check --explain-proof frame.rhn</code></p>
+      </div>
+
+      <!-- ── tab 2: certificate ── -->
+      <div class="panel" role="tabpanel" id="panel-cert" data-panel="cert" aria-labelledby="tab-cert" tabindex="0" hidden>
+        <div class="verdict verdict-cert">
+          <div class="stamp stamp-sm" id="cert-verdict" data-cert-verdict data-state="idle" role="status" aria-live="polite">NO CERTIFICATE</div>
+          <div class="verdict-meta">
+            <p class="verdict-line" id="cert-line">A certificate is issued when a check proves.</p>
+            <p class="stale-banner" id="cert-stale" data-cert-stale="false" hidden>Held certificate is from a previous listing — press Verify to re-issue, or run Gate 3 to test rejection.</p>
+          </div>
+        </div>
+
+        <h3 class="lbl sub">3-gate verification pipeline</h3>
+        <ol class="gates" id="gates">
+          <li class="gate" data-gate="1" data-gate-state="idle">
+            <span class="gate-mark" aria-hidden="true">—</span>
+            <div class="gate-body">
+              <p class="gate-name"><b>Gate 1 · Integrity</b> <span class="gate-how">RCRT header + SHA-256 footer</span></p>
+              <p class="gate-detail" data-gate-detail>Not run.</p>
+            </div>
+            <span class="gate-state" data-gate-word>IDLE</span>
+          </li>
+          <li class="gate" data-gate="2" data-gate-state="idle">
+            <span class="gate-mark" aria-hidden="true">—</span>
+            <div class="gate-body">
+              <p class="gate-name"><b>Gate 2 · Witness</b> <span class="gate-how">rhenium_kernel.wasm · isolated Worker · zero shared memory with the prover</span></p>
+              <p class="gate-detail" data-gate-detail>Not run.</p>
+            </div>
+            <span class="gate-state" data-gate-word>IDLE</span>
+          </li>
+          <li class="gate" data-gate="3" data-gate-state="idle">
+            <span class="gate-mark" aria-hidden="true">—</span>
+            <div class="gate-body">
+              <p class="gate-name"><b>Gate 3 · Module</b> <span class="gate-how">VerificationIR SHA-256 + full obligation coverage</span></p>
+              <p class="gate-detail" data-gate-detail>Not run.</p>
+            </div>
+            <span class="gate-state" data-gate-word>IDLE</span>
+          </li>
+        </ol>
+
+        <h3 class="lbl sub">Tamper lab <span class="lbl-count" id="tamper-state" data-tamper-state="none"></span></h3>
+        <div class="keys keys-lab" role="group" aria-label="Tamper lab">
+          <button type="button" class="btn" data-tamper-reset disabled>Original</button>
+          <button type="button" class="btn" data-tamper-byte disabled>1. Flip raw byte</button>
+          <button type="button" class="btn" data-tamper-math disabled>2. Forge witness + reseal</button>
+          <button type="button" class="btn" data-replay-source disabled>3. Replay against edited source</button>
+        </div>
+        <p class="lab-note" id="tamper-note" aria-live="polite">Issue a certificate first: load a preset that proves, or press Verify.</p>
+
+        <h3 class="lbl sub">Certificate bytes</h3>
+        <dl class="meta" id="cert-meta">
+          <div><dt>length</dt><dd id="cert-bytes">—</dd></div>
+          <div><dt>sha-256</dt><dd id="cert-sha" class="hash">—</dd></div>
+          <div><dt>ir_hash</dt><dd id="cert-irhash" class="hash">—</dd></div>
+          <div><dt>issued for</dt><dd id="cert-issued">—</dd></div>
+        </dl>
+        <div class="scope-body" id="cert-scope">
+          <span class="screw s1" aria-hidden="true"></span><span class="screw s2" aria-hidden="true"></span>
+          <span class="screw s3" aria-hidden="true"></span><span class="screw s4" aria-hidden="true"></span>
+          <div class="scope-cap"><span>HEX · OFFSET / BYTES / ASCII</span><span id="cert-hex-note"></span></div>
+          <pre class="hex" id="cert-hex" tabindex="0" aria-label="Certificate bytes, hexadecimal" data-cert-len="0">no certificate held</pre>
+        </div>
+        <div class="keys keys-lab">
+          <button type="button" class="btn" id="btn-cert-download" data-cert-download disabled>Download .rhcert</button>
+          <button type="button" class="btn" id="btn-cert-adopt" data-cert-adopt hidden>Re-issue From Editor</button>
+        </div>
+
+        <p class="repro"><span class="repro-k">REPRODUCE</span> <code id="repro-cert">rheniumc --check --emit-certificate=frame.rhcert frame.rhn &amp;&amp; rhenium-verify-cert frame.rhcert</code></p>
+      </div>
+
+      <!-- ── tab 3: VerificationIR ── -->
+      <div class="panel" role="tabpanel" id="panel-ir" data-panel="ir" aria-labelledby="tab-ir" tabindex="0" hidden>
+        <h3 class="ir-title">VerificationIR — what the prover reasons about</h3>
+        <p class="note">Proofs only: no LLVM IR or machine code is emitted in WebAssembly. Run <code class="nb">rheniumc -O2 --emit-ir</code> locally for native codegen.</p>
+        <div class="ir-head">
+          <span class="lbl" id="ir-counts" data-ir-bytes="0" data-ir-lines="0">0 lines · 0 bytes</span>
+          <span class="ir-keys">
+            <span class="lbl" id="ir-copy-status" role="status" aria-live="polite"></span>
+            <button type="button" class="btn" id="btn-ir-copy" data-ir-copy disabled>Copy</button>
+          </span>
+        </div>
+        <pre class="plain ir" id="ir-output" tabindex="0" aria-label="VerificationIR listing">(no VerificationIR yet)</pre>
+      </div>
+    </section>
+  </div>
+
+  <!-- ───────────── telemetry strip ───────────── -->
+  <div class="rule" aria-hidden="true"></div>
+  <div class="titleblock">
+    <span class="tb-l">TELEMETRY // MEASURED IN THIS TAB</span>
+    <span class="tb-r">COMPUTED IN BROWSER WASM · ZERO SERVER · SINGLE-THREADED · --SMT-RLIMIT=250000</span>
+  </div>
+  <dl class="telemetry" id="telemetry">
+    <div><dt>cold init · sandbox</dt><dd id="tm-init-sandbox" data-tm="init-sandbox">—</dd></div>
+    <div><dt>cold init · kernel</dt><dd id="tm-init-kernel" data-tm="init-kernel">—</dd></div>
+    <div><dt>last check</dt><dd id="tm-check" data-tm="check">—</dd></div>
+    <div><dt>smt · queries / proved / counterexamples</dt><dd id="tm-smt" data-tm="smt">—</dd></div>
+    <div><dt>rhenium_sandbox .wasm + .js</dt><dd id="tm-size-sandbox" data-tm="size-sandbox">—</dd></div>
+    <div><dt>rhenium_kernel .wasm + .js</dt><dd id="tm-size-kernel" data-tm="size-kernel">—</dd></div>
+  </dl>
+  <p class="foot">Artifact sizes are read from this page's own network responses. Two Workers, two Wasm instances:
+    the proof kernel never shares memory with the prover that wrote the certificate.</p>
+</main>
+
+<footer class="site-footer">
+  <div class="shell footer-inner">
+    <span>Rhenium v0.1 · Apache-2.0 / MIT · Named for rhenium (element 75; the pure metal melts near 3,186 °C).</span>
+    <span><a href="../">Overview</a> · <a href="../docs/">Docs</a> · <a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></span>
+  </div>
+</footer>
+
+<script src="./playground.js" defer></script>
+</body>
+</html>

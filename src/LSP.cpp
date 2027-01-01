@@ -3434,6 +3434,9 @@ namespace
 								staged_options.cfg_flags[entry.key] = entry.value.AsBool();
 					if (init.Contains("maxThreads") && init.At("maxThreads").IsUInt64())
 						staged_options.max_threads = init.At("maxThreads").AsSizeT();
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+					staged_options.max_threads = 1;
+#endif
 				}
 			}
 
@@ -3746,10 +3749,14 @@ namespace
 
 			auto effective_threads = [&]() -> std::size_t
 			{
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+				return 1u;
+#else
 				if (m_options.max_threads > 0)
 					return m_options.max_threads;
 				const unsigned hw = std::thread::hardware_concurrency();
 				return hw > 1 ? std::min<std::size_t>(hw, 4u) : 1u;
+#endif
 			};
 			if (!m_async_proving)
 			{

@@ -9576,6 +9576,7 @@ namespace Rhenium
 				for (TermId leaf: relevant_leaves)
 					if (expanded_leaves.insert(leaf).second)
 						to_expand.push_back(leaf);
+				std::sort(to_expand.begin(), to_expand.end());
 
 				for (TermId leaf: to_expand)
 				{
@@ -22450,6 +22451,7 @@ namespace Rhenium
 		}
 
 		std::size_t worker_count = 1;
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
 		if (uncached_slots.size() >= 4 && options.max_threads != 1)
 		{
 			if (options.max_threads > 1)
@@ -22461,6 +22463,7 @@ namespace Rhenium
 				worker_count          = std::min<std::size_t>(cap, uncached_slots.size());
 			}
 		}
+#endif
 
 		// Schedule largest functions first (LPT) so heavy loop-rich functions start at t=0
 		// instead of creating a long single-thread tail at the end of parallel verification.

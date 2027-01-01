@@ -1936,4 +1936,97 @@ requires n > 0 && n <= 128
 			}
 		}
 	}
+
+	TEST(FreestandingTargetTest, Wasm64TargetAndFloat128Gate)
+	{
+		TempDirectory     temp;
+		const std::string ok_src =
+			"module wasm_ok;\n"
+			"export c u32 add_checked(u32 a, u32 b) requires a <= 1000 && b <= 1000 { return a + b; }\n";
+
+		// 1. Positive: wasm64-unknown-emscripten and wasm64-unknown-unknown emit valid Wasm
+		//    relocatable objects (`\0asm`), `wasm64-lp64` ABI metadata, and `.rhi` interfaces
+		//    whenever the loaded LLVM runtime has the WebAssembly target built in.
+		const TargetProbeResult wasm_probe = ProbeTargetConfig("wasm64-unknown-emscripten");
+		if (wasm_probe.llvm_available && wasm_probe.target_supported)
+		{
+			EXPECT_EQ(wasm_probe.pointer_size_bytes, 8u);
+			EXPECT_EQ(wasm_probe.object_format, "wasm");
+			EXPECT_EQ(wasm_probe.target_abi, "wasm64-lp64");
+
+			for (const char* triple: {"wasm64-unknown-emscripten", "wasm64-unknown-unknown"})
+			{
+				const fs::path obj_path   = temp.Path() / (std::string(triple) + ".o");
+				const fs::path iface_path = temp.Path() / (std::string(triple) + ".rhi");
+				CompileOptions opts;
+				opts.input_name      = "wasm_ok.rhn";
+				opts.target_triple   = triple;
+				opts.opt_level       = OptLevel::O2;
+				opts.object_path     = obj_path.string();
+				opts.interface_path  = iface_path.string();
+				opts.explain_codegen = true;
+				opts.link            = false;
+				const CompileResult res = Compiler().Compile(ok_src, opts);
+				ASSERT_FALSE(HasErrors(res.diagnostics)) << triple;
+				ASSERT_TRUE(res.object_emitted) << triple;
+				ASSERT_TRUE(res.interface_emitted) << triple;
+				ASSERT_TRUE(res.codegen_report.has_value());
+				EXPECT_EQ(res.codegen_report->target_abi, "wasm64-lp64") << triple;
+				const auto obj_bytes = ReadBinaryFile(obj_path);
+				ASSERT_GE(obj_bytes.size(), 8u);
+				EXPECT_EQ(obj_bytes[0], 0x00u);
+				EXPECT_EQ(obj_bytes[1], static_cast<std::uint8_t>('a'));
+				EXPECT_EQ(obj_bytes[2], static_cast<std::uint8_t>('s'));
+				EXPECT_EQ(obj_bytes[3], static_cast<std::uint8_t>('m'));
+			}
+		}
+
+		// 2. Negative: wasm32 and invalid wasm64 OS/format combinations fail closed.
+		for (const char* bad_triple: {
+				 "wasm32-unknown-emscripten",
+				 "wasm32-unknown-unknown",
+				 "wasm64-unknown-linux-gnu",
+				 "wasm64-unknown-emscripten-elf",
+			 })
+		{
+			CompileOptions opts;
+			opts.input_name    = "wasm_bad.rhn";
+			opts.target_triple = bad_triple;
+			opts.check_only    = true;
+			const CompileResult res = Compiler().Compile(ok_src, opts);
+			EXPECT_TRUE(HasErrors(res.diagnostics)) << bad_triple;
+		}
+
+		// 3. Negative: `float128` MUST fail closed on `wasm64-unknown-emscripten` across locals
+		//    (including local arrays), structs, unions, type aliases, globals, and parameters,
+		//    BEFORE emitting `.rhi` interfaces, `.rhcert` certificates, or LLVM IR.
+		for (const char* f128_src: {
+				 "module f1; pub u64 f() { float128[2] x; return 1; }\n",
+				 "module f2; struct S { float128 a; } pub u64 f() { return 1; }\n",
+				 "module f3; union U { float128 a; u64 b; } pub u64 f() { return 1; }\n",
+				 "module f4; type Q = float128; pub u64 f() { return 1; }\n",
+				 "module f5; pub float128 id(float128 x) { return x; }\n",
+			 })
+		{
+			const fs::path obj_path   = temp.Path() / "f128_bad.o";
+			const fs::path iface_path = temp.Path() / "f128_bad.rhi";
+			const fs::path cert_path  = temp.Path() / "f128_bad.rhcert";
+			fs::remove(obj_path);
+			fs::remove(iface_path);
+			fs::remove(cert_path);
+			CompileOptions opts;
+			opts.input_name       = "f128_bad.rhn";
+			opts.target_triple    = "wasm64-unknown-emscripten";
+			opts.opt_level        = OptLevel::O0;
+			opts.object_path      = obj_path.string();
+			opts.interface_path   = iface_path.string();
+			opts.certificate_path = cert_path.string();
+			opts.link             = false;
+			const CompileResult res = Compiler().Compile(f128_src, opts);
+			EXPECT_TRUE(HasErrors(res.diagnostics)) << f128_src;
+			EXPECT_FALSE(res.object_emitted) << f128_src;
+			EXPECT_FALSE(res.interface_emitted) << f128_src;
+			EXPECT_FALSE(res.certificate_emitted) << f128_src;
+		}
+	}
 }  // namespace

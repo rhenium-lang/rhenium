@@ -2572,4 +2572,942 @@ export c u8 narrow_kernel(u8 a, i8 b, bool flag) {
 			EXPECT_NE(call_line.find("i1 zeroext %flag"), std::string::npos) << call_line;
 		}
 	}
+
+	TEST(RheniumLLVMCodeGenerator, EmitsBranchWeightsNoinlineColdNounrollTargetHasSimd32NeonAndCt128Barrier)
+	{
+		// 1. Direct `!prof` branch weights (`likely`, `unlikely`, negation, short-circuit `&&`/`||`),
+		//    `cold` + `noinline`, `nounroll` on `while` (including `continue`) and `for`,
+		//    `simd_mismatch_u8x32` with `min-legal-vector-width=256` + `inbounds`, and `ct_select` 128-bit barrier.
+		{
+			const std::string src = R"rhn(
+module codegen.accel;
+
+cold u32 slow_err(u32 x)
+requires x <= 1000
+{
+    return x + 1;
+}
+
+noinline u32 scan32(const u8[] a, const u8[] b)
+requires a.len >= 32
+requires b.len >= 32
+requires a.len <= 100000
+requires b.len <= 100000
+ensures result <= 32
+{
+    usize i = 0;
+    nounroll while (i + 32 <= a.len && i + 32 <= b.len)
+    invariant i <= a.len
+    invariant i <= b.len
+    {
+        const u32 m = simd_mismatch_u8x32(a, i, b, i);
+        if (likely(m < 32)) {
+            return m;
+        }
+        i += 32;
+        if (unlikely(i == 64)) {
+            continue;
+        }
+    }
+    return 0;
+}
+
+pub u32 hints_and_loops(const u8[] a, const u8[] b, u32 x, u32 y)
+requires a.len >= 32
+requires b.len >= 32
+requires a.len <= 100000
+requires b.len <= 100000
+requires x <= 1000
+requires y <= 1000
+{
+    if (unlikely(x > 900 || y > 900)) {
+        return slow_err(x);
+    }
+    u32 acc = 0;
+    if (likely(x < 500 && y < 500)) {
+        acc = x + y;
+    }
+    nounroll for (u32 k = 0; likely(k < 4); k += 1)
+    invariant k <= 4
+    invariant acc <= 2000 + k
+    {
+        acc += 1;
+    }
+    return acc + scan32(a, b);
+}
+
+pub u128 ct128_sel(secret bool c, secret u128 a, secret u128 b)
+{
+    return declassify(ct_select(c, a, b));
+}
+
+pub u8x16 safe_vload(const u8[] a)
+requires a.len >= 16
+{
+    return vload(u8x16, a, 0);
+}
+
+pub unsafe u8x16 unsafe_vload(const u8[] a)
+requires a.len >= 16
+{
+    return vload(u8x16, a, 0);
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+
+			// Unoptimized IR checks exact emitted metadata, attributes, and intrinsics.
+			LLVMCodegenOptions opts = UnoptimizedOptions();
+			opts.target_triple      = "x86_64-unknown-linux-gnu";
+			opts.cpu                = "x86-64-v3";
+			LLVMCodegenResult r     = LLVMCodeGenerator().Generate(*parsed.module, sem, opts);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+
+			EXPECT_NE(r.llvm_ir.find("!\"branch_weights\", i32 2000, i32 1"), std::string::npos)
+				<< r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("!\"branch_weights\", i32 1, i32 2000"), std::string::npos)
+				<< r.llvm_ir;
+			// Compound `likely(a && b)` and `unlikely(a || b)` lower directly to weighted
+			// short-circuit control-flow branches without materializing `phi i1` trampolines.
+			EXPECT_NE(r.llvm_ir.find("and.rhs"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("or.rhs"), std::string::npos) << r.llvm_ir;
+			EXPECT_EQ(r.llvm_ir.find("logic.end"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("!\"llvm.loop.unroll.disable\""), std::string::npos)
+				<< r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("!llvm.loop"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("cold"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("noinline"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("\"min-legal-vector-width\"=\"256\""), std::string::npos)
+				<< r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("@llvm.cttz.i32"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("asm sideeffect \"\", \"=r,0\"(i64"), std::string::npos)
+				<< r.llvm_ir;
+			// Safe vload uses `inbounds`; raw-pointer unsafe_vload does NOT.
+			const std::size_t safe_pos   = r.llvm_ir.find("safe_vload");
+			const std::size_t unsafe_pos = r.llvm_ir.find("unsafe_vload");
+			ASSERT_NE(safe_pos, std::string::npos);
+			ASSERT_NE(unsafe_pos, std::string::npos);
+			const std::string safe_body = r.llvm_ir.substr(safe_pos, unsafe_pos - safe_pos);
+			const std::string unsafe_body = r.llvm_ir.substr(unsafe_pos);
+			EXPECT_NE(safe_body.find("getelementptr inbounds i8"), std::string::npos) << safe_body;
+			EXPECT_EQ(unsafe_body.find("getelementptr inbounds i8"), std::string::npos)
+				<< unsafe_body;
+
+			// AArch64 NEON `shrn` nibble-pack lowering for `simd_mismatch_u8x32`.
+			LLVMCodegenOptions arm_opts = UnoptimizedOptions();
+			arm_opts.target_triple      = "aarch64-unknown-linux-gnu";
+			arm_opts.cpu                = "generic";
+			LLVMCodegenResult arm_r     = LLVMCodeGenerator().Generate(*parsed.module, sem, arm_opts);
+			ASSERT_FALSE(HasErrors(arm_r.diagnostics));
+			EXPECT_NE(arm_r.llvm_ir.find("trunc <8 x i16>"), std::string::npos) << arm_r.llvm_ir;
+			EXPECT_NE(arm_r.llvm_ir.find("@llvm.cttz.i64"), std::string::npos) << arm_r.llvm_ir;
+		}
+
+		// 2. `target_has("avx2")` statically elides the dead arm BEFORE LLVM IR emission
+		//    with zero runtime CPUID helper on both `x86-64` and `x86-64-v3`.
+		{
+			const std::string src = R"rhn(
+module codegen.target_has_test;
+
+target_feature("avx2") u32 avx2_kernel(u32 x)
+requires x <= 1000
+{
+    return x + 42;
+}
+
+pub u32 choose(u32 x)
+requires x <= 1000
+{
+    if (target_has("avx2")) {
+        return avx2_kernel(x);
+    }
+    return x + 7;
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+
+			LLVMCodegenOptions v1 = UnoptimizedOptions();
+			v1.target_triple      = "x86_64-unknown-linux-gnu";
+			v1.cpu                = "x86-64";
+			LLVMCodegenResult r1  = LLVMCodeGenerator().Generate(*parsed.module, sem, v1);
+			ASSERT_FALSE(HasErrors(r1.diagnostics));
+			EXPECT_EQ(r1.llvm_ir.find("__rhenium_cpu_features"), std::string::npos) << r1.llvm_ir;
+			EXPECT_EQ(r1.llvm_ir.find("call i32 @avx2_kernel"), std::string::npos) << r1.llvm_ir;
+
+			LLVMCodegenOptions v3 = UnoptimizedOptions();
+			v3.target_triple      = "x86_64-unknown-linux-gnu";
+			v3.cpu                = "x86-64-v3";
+			LLVMCodegenResult r3  = LLVMCodeGenerator().Generate(*parsed.module, sem, v3);
+			ASSERT_FALSE(HasErrors(r3.diagnostics));
+			EXPECT_EQ(r3.llvm_ir.find("__rhenium_cpu_features"), std::string::npos) << r3.llvm_ir;
+			EXPECT_NE(r3.llvm_ir.find("call i32 @avx2_kernel"), std::string::npos) << r3.llvm_ir;
+		}
+
+		// 3. Audit regressions:
+		//    - Secret `simd_mismatch_u8x32` on x86-64 (no BMI) uses nonzero sentinel + cttz.i64(..., true)
+		//      and on AArch64 uses inline-asm CT barrier (zero secret-dependent branches across LLVM 19-22).
+		//    - Side-effecting LHS in `while (advance(x) || true)` is NEVER skipped by `TryEvalStaticTargetBool`.
+		//    - Dead `target_has("avx2")` in `&&` value context and `while (target_has("avx2"))` is elided.
+		//    - `--checked-exports` unwraps `likely(...)` in `requires` cleanly.
+		{
+			const std::string audit_src = R"rhn(
+module codegen.audit_reg;
+
+target_feature("avx2") bool avx2_pred(u32 x)
+requires x <= 1000
+{
+    return x > 0;
+}
+
+bool advance(out u32 x)
+requires x <= 1000
+ensures x <= 1000
+{
+    if (x > 0) {
+        x -= 1;
+    }
+    return false;
+}
+
+pub secret u32 secret_mm32(const secret u8[] a, const u8[] b)
+requires a.len >= 32
+requires b.len >= 32
+{
+    return simd_mismatch_u8x32(a, 0, b, 0);
+}
+
+pub u32 loop_lhs_side_effect(u32 n)
+requires n <= 1000
+{
+    u32 x = n;
+    while (advance(x) || true)
+    invariant x <= 1000
+    {
+        if (x == 0) {
+            break;
+        }
+    }
+    return x;
+}
+
+pub bool short_circuit_and_dead_while(u32 x)
+requires x <= 1000
+{
+    while (target_has("avx2")) {
+        if (target_has("avx2") && avx2_pred(x)) {
+            break;
+        }
+    }
+    return target_has("avx2") && avx2_pred(x);
+}
+
+export c u32 checked_with_likely(u32 x)
+requires likely(x <= 100)
+{
+    return x + 1;
+}
+)rhn";
+			ParseResult parsed = Parser(audit_src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics));
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+
+			LLVMCodegenOptions x86_opts = UnoptimizedOptions();
+			x86_opts.target_triple      = "x86_64-unknown-linux-gnu";
+			x86_opts.cpu                = "x86-64";
+			x86_opts.checked_exports    = true;
+			LLVMCodegenResult rx = LLVMCodeGenerator().Generate(*parsed.module, sem, x86_opts);
+			ASSERT_FALSE(HasErrors(rx.diagnostics));
+
+			// Secret 32B mismatch on x86-64 without BMI uses nonzero sentinel + cttz.i64(true).
+			EXPECT_NE(rx.llvm_ir.find("or i64 %simd.m64, 4294967296"), std::string::npos)
+				<< rx.llvm_ir;
+			EXPECT_NE(rx.llvm_ir.find("@llvm.cttz.i64(i64 %simd.m64.nz, i1 true)"), std::string::npos)
+				<< rx.llvm_ir;
+			// `while (advance(x) || true)` MUST still call `advance`.
+			EXPECT_NE(rx.llvm_ir.find("call zeroext i1 @advance("), std::string::npos)
+				<< rx.llvm_ir;
+			// Dead `target_has("avx2")` calls in both `while` and value-context `&&` are elided.
+			EXPECT_EQ(rx.llvm_ir.find("call zeroext i1 @avx2_pred("), std::string::npos)
+				<< rx.llvm_ir;
+			// Checked-export wrapper succeeds with `requires likely(x <= 100)`.
+			EXPECT_NE(rx.llvm_ir.find("@checked_with_likely_checked("), std::string::npos)
+				<< rx.llvm_ir;
+
+			// Secret 32B mismatch on AArch64 uses inline-asm CT barrier.
+			LLVMCodegenOptions arm_opts = UnoptimizedOptions();
+			arm_opts.target_triple      = "aarch64-unknown-linux-gnu";
+			arm_opts.cpu                = "generic";
+			LLVMCodegenResult ra = LLVMCodeGenerator().Generate(*parsed.module, sem, arm_opts);
+			ASSERT_FALSE(HasErrors(ra.diagnostics));
+			EXPECT_NE(ra.llvm_ir.find("asm sideeffect \"\", \"=r,0\"(i32"), std::string::npos)
+				<< ra.llvm_ir;
+		}
+
+		// 4. Round-2 soundness regressions:
+		//    - `if (setit(i) || true)`, `(setit(i) || true) ? ...`, and `if (a[0] == 0 || true)`
+		//      MUST NOT fold to `comptime_bool` or skip LHS side effects / bounds obligations!
+		//    - A user type alias named `likely` MUST retain its refinement & truncation checks
+		//      in both VerificationIR and LLVMCodeGenerator (never treated as branch hint).
+		{
+			for (const char* must_fail_proof: {
+					 "module reg.oob_if;\n"
+					 "bool setit(out usize i) ensures i == 1000000 ensures result == false { i = 1000000; return false; }\n"
+					 "pub u8 f(const u8[] a) requires a.len == 4 { usize i = 0; if (setit(i) || true) { return a[i]; } return 0; }\n",
+					 "module reg.oob_cond;\n"
+					 "bool setit(out usize i) ensures i == 1000000 ensures result == false { i = 1000000; return false; }\n"
+					 "pub u8 f(const u8[] a) requires a.len == 4 { usize i = 0; const u32 v = (setit(i) || true) ? 1 : 2; return v > 0 ? a[i] : 0; }\n",
+					 "module reg.oob_lhs;\n"
+					 "pub bool f(const u8[] a) { if (a[0] == 0 || true) { return true; } return false; }\n",
+					 "module reg.alias_likely_bad;\n"
+					 "type likely = u8 where 1..=12;\n"
+					 "pub u8 f(u32 x) { return likely(x); }\n",
+				 })
+			{
+				ParseResult p = Parser(std::string_view(must_fail_proof)).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics)) << must_fail_proof;
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics)) << must_fail_proof;
+				Prover().Prove(*p.module, s);
+				EXPECT_FALSE(s.proof_complete) << must_fail_proof;
+			}
+
+			// Valid conversion through `type likely = u8 where 1..=12;` MUST prove AND emit `trunc i32 to i8`.
+			const std::string alias_ok_src = R"rhn(
+module reg.alias_likely_ok;
+type likely = u8 where 1..=12;
+pub u8 narrow_month(u32 x)
+requires x >= 1
+requires x <= 12
+{
+    return likely(x);
+}
+)rhn";
+			ParseResult p = Parser(alias_ok_src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics));
+			Prover().Prove(*p.module, s);
+			ASSERT_TRUE(s.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*p.module, s, o);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			EXPECT_NE(r.llvm_ir.find("trunc i32 "), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find(" to i8"), std::string::npos) << r.llvm_ir;
+		}
+
+		// 5. Round-3 regressions:
+		//    - Struct sharing a builtin name (`struct cpu_has`, `struct simd_mismatch_u8x16`)
+		//      must agree across Semantics, VerificationIR, and LLVMCodeGenerator (keeping
+		//      SIMD bounds checks and builtin lowering intact!).
+		{
+			const std::string struct_bad_bounds = R"rhn(
+module reg.struct_simd_bad;
+struct simd_mismatch_u8x16 { u32 v; }
+pub u32 bad(const u8[] a, const u8[] b) {
+    return simd_mismatch_u8x16(a, 0, b, 0);
+}
+)rhn";
+			ParseResult bp = Parser(struct_bad_bounds).ParseModule();
+			ASSERT_FALSE(HasErrors(bp.diagnostics));
+			SemanticModel bs = TypeChecker().Check(*bp.module);
+			ASSERT_FALSE(HasErrors(bs.diagnostics));
+			Prover().Prove(*bp.module, bs);
+			EXPECT_FALSE(bs.proof_complete);
+
+			const std::string struct_ok = R"rhn(
+module reg.struct_builtin_ok;
+struct cpu_has { u32 v; }
+struct simd_mismatch_u8x16 { u32 v; }
+pub u32 ok(const u8[] a, const u8[] b)
+requires a.len >= 16
+requires b.len >= 16
+{
+    if (cpu_has("avx2")) {
+        return simd_mismatch_u8x16(a, 0, b, 0);
+    }
+    return 0;
+}
+)rhn";
+			ParseResult gp = Parser(struct_ok).ParseModule();
+			ASSERT_FALSE(HasErrors(gp.diagnostics));
+			SemanticModel gs = TypeChecker().Check(*gp.module);
+			ASSERT_FALSE(HasErrors(gs.diagnostics));
+			Prover().Prove(*gp.module, gs);
+			ASSERT_TRUE(gs.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			o.cpu                = "x86-64";
+			LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*gp.module, gs, o);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			EXPECT_NE(r.llvm_ir.find("@__rhenium_cpu_features"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("@llvm.cttz.i16"), std::string::npos) << r.llvm_ir;
+		}
+
+		// 6. Static codegen edge-case regressions:
+		//    - Local `type cfg = bool;` shadowing `cfg(x)` must NOT fold to constant `false` in
+		//      VerificationIR or LLVMCodeGenerator (must evaluate `x` and fail `assert !cfg(x)`).
+		//    - Shadowing user function `simd_mismatch_u8x32` must NOT bump
+		//      `"min-legal-vector-width"` to `"256"`.
+		//    - `while (target_has("avx2") && ...)` and `for (...; target_has("avx2") && ...; ...)`
+		//      propagate guaranteed target features into the loop body and prune on `x86-64`.
+		{
+			const std::string cfg_shadow_bad = R"rhn(
+module reg.cfg_shadow_bad;
+type cfg = bool;
+pub bool bad(bool x) {
+    assert !cfg(x);
+    return cfg(x);
+}
+)rhn";
+			ParseResult cbp = Parser(cfg_shadow_bad).ParseModule();
+			ASSERT_FALSE(HasErrors(cbp.diagnostics));
+			SemanticModel cbs = TypeChecker().Check(*cbp.module);
+			ASSERT_FALSE(HasErrors(cbs.diagnostics));
+			Prover().Prove(*cbp.module, cbs);
+			EXPECT_FALSE(cbs.proof_complete);
+
+			const std::string cfg_shadow_ok = R"rhn(
+module reg.cfg_shadow_ok;
+type cfg = bool;
+pub bool id_cfg(bool x) {
+    return cfg(x);
+}
+)rhn";
+			ParseResult cop = Parser(cfg_shadow_ok).ParseModule();
+			ASSERT_FALSE(HasErrors(cop.diagnostics));
+			SemanticModel cos = TypeChecker().Check(*cop.module);
+			ASSERT_FALSE(HasErrors(cos.diagnostics));
+			Prover().Prove(*cop.module, cos);
+			ASSERT_TRUE(cos.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			o.cpu                = "x86-64";
+			LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*cop.module, cos, o);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			EXPECT_EQ(r.llvm_ir.find("ret i1 false"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("ret i1 %"), std::string::npos) << r.llvm_ir;
+		}
+		{
+			const std::string simd_shadow = R"rhn(
+module reg.simd_shadow_width;
+u32 simd_mismatch_u8x32(u32 x) {
+    return x;
+}
+pub u32 call_shadow(u32 x) {
+    return simd_mismatch_u8x32(x);
+}
+)rhn";
+			ParseResult sp = Parser(simd_shadow).ParseModule();
+			ASSERT_FALSE(HasErrors(sp.diagnostics));
+			SemanticModel ss = TypeChecker().Check(*sp.module);
+			ASSERT_FALSE(HasErrors(ss.diagnostics));
+			Prover().Prove(*sp.module, ss);
+			ASSERT_TRUE(ss.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			o.cpu                = "x86-64";
+			LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*sp.module, ss, o);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			EXPECT_EQ(r.llvm_ir.find("\"min-legal-vector-width\"=\"256\""), std::string::npos)
+				<< r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("\"min-legal-vector-width\"=\"0\""), std::string::npos)
+				<< r.llvm_ir;
+		}
+		{
+			const std::string loop_guard_src = R"rhn(
+module reg.loop_target_guard;
+target_feature("avx2") u32 avx2_step(u32 x)
+{
+    wrapping { return x + 1; }
+}
+pub u32 loop_guard(u32 n)
+requires n <= 16
+{
+    u32 acc = 0;
+    u32 i = 0;
+    while (target_has("avx2") && i < n)
+    invariant i <= n
+    decreases n - i
+    {
+        acc = avx2_step(acc);
+        i = i + 1;
+    }
+    for (u32 j = 0; target_has("avx2") && j < n; j = j + 1)
+    invariant j <= n
+    decreases n - j
+    {
+        acc = avx2_step(acc);
+    }
+    return acc;
+}
+)rhn";
+			ParseResult lp = Parser(loop_guard_src).ParseModule();
+			ASSERT_FALSE(HasErrors(lp.diagnostics));
+			SemanticModel ls = TypeChecker().Check(*lp.module);
+			ASSERT_FALSE(HasErrors(ls.diagnostics)) << ls.diagnostics.front().message;
+			Prover().Prove(*lp.module, ls);
+			ASSERT_TRUE(ls.proof_complete)
+				<< (ls.diagnostics.empty() ? std::string{} : ls.diagnostics.front().message);
+
+			LLVMCodegenOptions base_o = UnoptimizedOptions();
+			base_o.target_triple      = "x86_64-unknown-linux-gnu";
+			base_o.cpu                = "x86-64";
+			LLVMCodegenResult rb      = LLVMCodeGenerator().Generate(*lp.module, ls, base_o);
+			ASSERT_FALSE(HasErrors(rb.diagnostics));
+			const std::size_t fn_pos = rb.llvm_ir.find("define i32 @__rhn_");
+			ASSERT_NE(fn_pos, std::string::npos) << rb.llvm_ir;
+			// On baseline x86-64, both guarded loops are statically false -> no call to `avx2_step`.
+			EXPECT_EQ(rb.llvm_ir.find("call i32 @avx2_step("), std::string::npos) << rb.llvm_ir;
+
+			LLVMCodegenOptions v3_o = UnoptimizedOptions();
+			v3_o.target_triple      = "x86_64-unknown-linux-gnu";
+			v3_o.cpu                = "x86-64-v3";
+			LLVMCodegenResult rv    = LLVMCodeGenerator().Generate(*lp.module, ls, v3_o);
+			ASSERT_FALSE(HasErrors(rv.diagnostics));
+			EXPECT_NE(rv.llvm_ir.find("call i32 @avx2_step("), std::string::npos) << rv.llvm_ir;
+		}
+	}
+
+	TEST(RheniumLLVMCodeGenerator, TailSliceCursorLowersToPointerEndAndHoistedLimitSafely)
+	{
+		// 1. Dual tail-slice cursors (LZ4/Zlib streaming pattern) lower to `{cur_ptr, end_ptr}`
+		//    with hoisted wraparound-safe `limit_ptr`, pointer-only loop PHI, and zero `ptrtoint`
+		//    inside the loop body.
+		{
+			const std::string src = R"rhn(
+module tail_slice.lz4_pat;
+
+const usize kInMargin = 32;
+const usize kOutMargin = 64;
+
+export c usize copy_chunks(noalias const u8[] src, noalias u8[] dst, usize op_in)
+requires op_in <= dst.len
+{
+    const u8[] sp = src;
+    u8[] dp = dst[op_in..dst.len];
+    usize op = op_in;
+    while (likely(sp.len >= kInMargin))
+    invariant op <= dst.len
+    decreases dst.len - op
+    {
+        if (unlikely(dp.len < kOutMargin)) {
+            break;
+        }
+        const u8 b = sp[0];
+        dp[0] = b;
+        sp = sp[1..sp.len];
+        dp = dp[1..dp.len];
+        dp[0] = sp[0];
+        sp = sp[1..sp.len];
+        dp = dp[1..dp.len];
+        if (dst.len - op >= 2) {
+            op = op + 2;
+        } else {
+            break;
+        }
+    }
+    return sp.len <= src.len ? src.len - sp.len : src.len;
+}
+)rhn";
+			ParseResult p = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics)) << s.diagnostics.front().message;
+			Prover().Prove(*p.module, s);
+			ASSERT_TRUE(s.proof_complete)
+				<< (s.diagnostics.empty() ? std::string{} : s.diagnostics.front().message);
+
+			LLVMCodegenOptions o0 = UnoptimizedOptions();
+			o0.target_triple      = "x86_64-unknown-linux-gnu";
+			o0.cpu                = "x86-64-v3";
+			LLVMCodegenResult r0  = LLVMCodeGenerator().Generate(*p.module, s, o0);
+			ASSERT_FALSE(HasErrors(r0.diagnostics));
+			EXPECT_NE(r0.llvm_ir.find("tail.has_k"), std::string::npos) << r0.llvm_ir;
+			EXPECT_NE(r0.llvm_ir.find("tail.limit"), std::string::npos) << r0.llvm_ir;
+			EXPECT_NE(r0.llvm_ir.find("tail.next"), std::string::npos) << r0.llvm_ir;
+			EXPECT_NE(r0.llvm_ir.find("icmp ult ptr"), std::string::npos) << r0.llvm_ir;
+			EXPECT_NE(r0.llvm_ir.find("icmp uge ptr"), std::string::npos) << r0.llvm_ir;
+
+			for (const char* triple: {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"})
+			{
+				LLVMCodegenOptions o3;
+				o3.target_triple      = triple;
+				o3.cpu                = std::string(triple).find("x86") != std::string::npos
+				                            ? "x86-64-v3"
+				                            : "generic";
+				o3.optimize           = true;
+				o3.opt_level          = OptLevel::O3;
+				o3.verify_translation = true;
+				LLVMCodegenResult r3  = LLVMCodeGenerator().Generate(*p.module, s, o3);
+				ASSERT_FALSE(HasErrors(r3.diagnostics)) << triple;
+				ASSERT_TRUE(r3.translation_validation.has_value());
+				EXPECT_TRUE(r3.translation_validation->ok) << triple;
+				// Hot loop carries pointer PHIs and pointer comparisons (no `{ptr, i64}` insertvalue).
+				EXPECT_NE(r3.llvm_ir.find("phi ptr"), std::string::npos) << triple << "\n" << r3.llvm_ir;
+				EXPECT_EQ(r3.llvm_ir.find("insertvalue { ptr, i64 }"), std::string::npos)
+					<< triple << "\n" << r3.llvm_ir;
+			}
+		}
+
+		// 2. Conservative disqualification cases MUST NOT emit `tail.limit` / `tail.next`:
+		//    - `out` parameter mutating `sp`
+		//    - non-tail reassignment `sp = src`
+		//    - `unsafe` block in function
+		//    - `goto` / label in function
+		//    - `-g` debug info enabled
+		{
+			const std::string disq_src = R"rhn(
+module tail_slice.disq;
+
+void reset_slice(out const u8[] s, const u8[] other) {
+    s = other;
+}
+
+export c usize disq_out(const u8[] src) {
+    const u8[] sp = src;
+    if (sp.len >= 4) {
+        sp = sp[1..sp.len];
+    }
+    reset_slice(sp, src);
+    return sp.len;
+}
+
+export c usize disq_reassign(const u8[] src) {
+    const u8[] sp = src;
+    if (sp.len >= 4) {
+        sp = sp[1..sp.len];
+    }
+    sp = src;
+    return sp.len;
+}
+
+export c usize disq_unsafe(const u8[] src) {
+    const u8[] sp = src;
+    if (sp.len >= 4) {
+        sp = sp[1..sp.len];
+    }
+    unsafe {
+        const u8* p = raw_ptr(sp);
+        if (p == null) { return 0; }
+    }
+    return sp.len;
+}
+
+export c usize disq_goto(const u8[] src) {
+    const u8[] sp = src;
+    if (sp.len >= 4) {
+        sp = sp[1..sp.len];
+        goto done;
+    }
+done:
+    return sp.len;
+}
+)rhn";
+			ParseResult p = Parser(disq_src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics)) << s.diagnostics.front().message;
+			Prover().Prove(*p.module, s);
+			ASSERT_TRUE(s.proof_complete);
+
+			LLVMCodegenOptions o0 = UnoptimizedOptions();
+			o0.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult r0  = LLVMCodeGenerator().Generate(*p.module, s, o0);
+			ASSERT_FALSE(HasErrors(r0.diagnostics));
+			EXPECT_EQ(r0.llvm_ir.find("tail.limit"), std::string::npos) << r0.llvm_ir;
+			EXPECT_EQ(r0.llvm_ir.find("tail.next"), std::string::npos) << r0.llvm_ir;
+		}
+		{
+			const std::string dbg_src = R"rhn(
+module tail_slice.dbg;
+export c usize step_dbg(const u8[] src) {
+    const u8[] sp = src;
+    if (sp.len >= 4) { sp = sp[1..sp.len]; }
+    return sp.len;
+}
+)rhn";
+			ParseResult p = Parser(dbg_src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics));
+			Prover().Prove(*p.module, s);
+			ASSERT_TRUE(s.proof_complete);
+
+			LLVMCodegenOptions od = UnoptimizedOptions();
+			od.target_triple      = "x86_64-unknown-linux-gnu";
+			od.debug_info         = true;
+			LLVMCodegenResult rd  = LLVMCodeGenerator().Generate(*p.module, s, od);
+			ASSERT_FALSE(HasErrors(rd.diagnostics));
+			EXPECT_EQ(rd.llvm_ir.find("tail.limit"), std::string::npos) << rd.llvm_ir;
+			EXPECT_EQ(rd.llvm_ir.find("tail.next"), std::string::npos) << rd.llvm_ir;
+		}
+
+		// 3. Round-5 regressions (Drop 8):
+		//    - `type ctz32 = u32;` must NOT be treated as CountTrailingZeros in VerificationIR
+		//      (must reject `u8(ctz32(x))` without `x <= 255`, and lower to `trunc` when proved).
+		//    - `Sparse(1)` unsuffixed integer literal must NOT bypass enum membership proof!
+		//    - `defer` in function disqualifies tail-slice cursor lowering (zero stack corruption).
+		//    - Local `const usize kLocalMargin = 24;` optimizes to hoisted `tail.limit`.
+		{
+			const std::string ctz_bad = R"rhn(
+module reg.ctz_alias_bad;
+type ctz32 = u32;
+pub u8 bad(u32 x) {
+    return u8(ctz32(x));
+}
+)rhn";
+			ParseResult p = Parser(ctz_bad).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics));
+			Prover().Prove(*p.module, s);
+			EXPECT_FALSE(s.proof_complete);
+
+			const std::string ctz_ok = R"rhn(
+module reg.ctz_alias_ok;
+type ctz32 = u32;
+pub u8 ok(u32 x) requires x <= 255 {
+    return u8(ctz32(x));
+}
+)rhn";
+			ParseResult p2 = Parser(ctz_ok).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			SemanticModel s2 = TypeChecker().Check(*p2.module);
+			ASSERT_FALSE(HasErrors(s2.diagnostics));
+			Prover().Prove(*p2.module, s2);
+			ASSERT_TRUE(s2.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult r2 = LLVMCodeGenerator().Generate(*p2.module, s2, o);
+			ASSERT_FALSE(HasErrors(r2.diagnostics));
+			EXPECT_EQ(r2.llvm_ir.find("@llvm.cttz.i32"), std::string::npos) << r2.llvm_ir;
+			EXPECT_NE(r2.llvm_ir.find("trunc i32 "), std::string::npos) << r2.llvm_ir;
+		}
+		{
+			const std::string sparse_bad = R"rhn(
+module reg.sparse_lit_bad;
+pub enum Sparse : u32 { A = 0, B = 100000 }
+pub Sparse bad() { return Sparse(1); }
+)rhn";
+			ParseResult p = Parser(sparse_bad).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics)) << s.diagnostics.front().message;
+			Prover().Prove(*p.module, s);
+			EXPECT_FALSE(s.proof_complete);
+
+			const std::string sparse_ok = R"rhn(
+module reg.sparse_lit_ok;
+pub enum Sparse : u32 { A = 0, B = 100000 }
+pub Sparse ok_a() { return Sparse(0); }
+pub Sparse ok_b() { return Sparse(100000); }
+)rhn";
+			ParseResult p2 = Parser(sparse_ok).ParseModule();
+			ASSERT_FALSE(HasErrors(p2.diagnostics));
+			SemanticModel s2 = TypeChecker().Check(*p2.module);
+			ASSERT_FALSE(HasErrors(s2.diagnostics));
+			Prover().Prove(*p2.module, s2);
+			EXPECT_TRUE(s2.proof_complete);
+		}
+		{
+			const std::string defer_disq = R"rhn(
+module reg.defer_tail_disq;
+export c usize with_defer(const u8[] src, const u8[] other, out usize out_len) {
+    const u8[] sp = src;
+    defer {
+        out_len = sp.len;
+    }
+    {
+        const u8[] sp = other;
+        if (sp.len >= 4) {
+            sp = sp[1..sp.len];
+        }
+        return sp.len;
+    }
+}
+)rhn";
+			ParseResult p = Parser(defer_disq).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics));
+			Prover().Prove(*p.module, s);
+			ASSERT_TRUE(s.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*p.module, s, o);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			EXPECT_EQ(r.llvm_ir.find("tail.limit"), std::string::npos) << r.llvm_ir;
+			EXPECT_EQ(r.llvm_ir.find("tail.next"), std::string::npos) << r.llvm_ir;
+		}
+		{
+			const std::string local_const_src = R"rhn(
+module reg.local_const_tail;
+export c usize local_thresh(const u8[] src) {
+    const usize kLocalMargin = 24;
+    const u8[] sp = src;
+    if (sp.len >= kLocalMargin) {
+        sp = sp[4..sp.len];
+    }
+    return sp.len;
+}
+)rhn";
+			ParseResult p = Parser(local_const_src).ParseModule();
+			ASSERT_FALSE(HasErrors(p.diagnostics));
+			SemanticModel s = TypeChecker().Check(*p.module);
+			ASSERT_FALSE(HasErrors(s.diagnostics));
+			Prover().Prove(*p.module, s);
+			ASSERT_TRUE(s.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult r  = LLVMCodeGenerator().Generate(*p.module, s, o);
+			ASSERT_FALSE(HasErrors(r.diagnostics));
+			EXPECT_NE(r.llvm_ir.find("tail.has_k"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("tail.limit"), std::string::npos) << r.llvm_ir;
+			EXPECT_NE(r.llvm_ir.find("icmp ult ptr"), std::string::npos) << r.llvm_ir;
+		}
+		{
+			// Shadowing a hosted I/O name (`type println = u8;`) must enforce conversion bounds
+			// in VerificationIR (not emit hosted-IO Call) and lower to `trunc` in LLVM IR.
+			const std::string io_bad = R"rhn(
+module reg.io_alias_bad;
+type println = u8;
+pub u8 bad(u32 x) {
+    return println(x);
+}
+)rhn";
+			ParseResult bp = Parser(io_bad).ParseModule();
+			ASSERT_FALSE(HasErrors(bp.diagnostics));
+			SemanticModel bs = TypeChecker().Check(*bp.module);
+			ASSERT_FALSE(HasErrors(bs.diagnostics));
+			Prover().Prove(*bp.module, bs);
+			EXPECT_FALSE(bs.proof_complete);
+
+			const std::string io_ok = R"rhn(
+module reg.io_alias_ok;
+type println = u8;
+pub u8 ok(u32 x) requires x <= 255 {
+    return println(x);
+}
+)rhn";
+			ParseResult gp = Parser(io_ok).ParseModule();
+			ASSERT_FALSE(HasErrors(gp.diagnostics));
+			SemanticModel gs = TypeChecker().Check(*gp.module);
+			ASSERT_FALSE(HasErrors(gs.diagnostics));
+			Prover().Prove(*gp.module, gs);
+			ASSERT_TRUE(gs.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult gr = LLVMCodeGenerator().Generate(*gp.module, gs, o);
+			ASSERT_FALSE(HasErrors(gr.diagnostics));
+			EXPECT_EQ(gr.llvm_ir.find("@write"), std::string::npos) << gr.llvm_ir;
+			EXPECT_NE(gr.llvm_ir.find("trunc i32 "), std::string::npos) << gr.llvm_ir;
+		}
+		{
+			// Combined branch-hint, tail-slice, and SIMD regressions:
+			// 1. Contextual enum literal `const Sparse s = 1;` must be rejected at type-checking!
+			const std::string bad_ctx_enum = R"rhn(
+module reg.bad_ctx_enum;
+pub enum Sparse : u32 { A = 0, B = 100000 }
+pub Sparse bad() {
+    const Sparse s = 1;
+    return Sparse(s);
+}
+)rhn";
+			ParseResult ep = Parser(bad_ctx_enum).ParseModule();
+			ASSERT_FALSE(HasErrors(ep.diagnostics));
+			SemanticModel es = TypeChecker().Check(*ep.module);
+			EXPECT_TRUE(HasErrors(es.diagnostics));
+
+			// 1b. Signed `i128` enum negative case `-1` must NOT match unsigned `UINT64_MAX`!
+			const std::string bad_i128_enum = R"rhn(
+module reg.bad_i128_enum;
+pub enum E128 : i128 { Neg = -1, Zero = 0 }
+pub E128 bad() {
+    const E128 s = 18446744073709551615;
+    return E128(s);
+}
+)rhn";
+			ParseResult ep128 = Parser(bad_i128_enum).ParseModule();
+			ASSERT_FALSE(HasErrors(ep128.diagnostics));
+			SemanticModel es128 = TypeChecker().Check(*ep128.module);
+			EXPECT_TRUE(HasErrors(es128.diagnostics));
+
+			// 2. User function `println` shadows hosted I/O cleanly (calls user fn, not @write).
+			const std::string fn_println = R"rhn(
+module reg.user_println;
+u32 println(u32 x) { return x; }
+pub u32 run(u32 x) { return println(x); }
+)rhn";
+			ParseResult pp = Parser(fn_println).ParseModule();
+			ASSERT_FALSE(HasErrors(pp.diagnostics));
+			SemanticModel ps = TypeChecker().Check(*pp.module);
+			ASSERT_FALSE(HasErrors(ps.diagnostics)) << ps.diagnostics.front().message;
+			Prover().Prove(*pp.module, ps);
+			ASSERT_TRUE(ps.proof_complete);
+			LLVMCodegenOptions o = UnoptimizedOptions();
+			o.target_triple      = "x86_64-unknown-linux-gnu";
+			LLVMCodegenResult pr = LLVMCodeGenerator().Generate(*pp.module, ps, o);
+			ASSERT_FALSE(HasErrors(pr.diagnostics));
+			EXPECT_EQ(pr.llvm_ir.find("@write"), std::string::npos) << pr.llvm_ir;
+			EXPECT_NE(pr.llvm_ir.find("call i32 @println("), std::string::npos) << pr.llvm_ir;
+
+			// 3. Vector alias conversion `type V = u8x16; V(v)`, secret bool alias `B(secret_u32)`,
+			//    loop feature expansion (`avx2` implies `avx`), and secret `simd_mismatch_u8x16`
+			//    nonzero sentinel (`cttz.i32(..., i1 true)`).
+			const std::string combo = R"rhn(
+module reg.codegen_combo;
+type V = u8x16;
+type B = bool;
+target_feature("avx") u32 avx_only(u32 x) { return x; }
+pub u8x16 vec_id(u8x16 v) { return V(v); }
+pub secret bool to_sec_bool(secret u32 x) { return B(x); }
+pub u32 loop_implies_avx(u32 n)
+requires n <= 8
+{
+    u32 acc = 0;
+    u32 i = 0;
+    while (target_has("avx2") && i < n)
+    invariant i <= n
+    decreases n - i
+    {
+        acc = avx_only(acc);
+        i = i + 1;
+    }
+    return acc;
+}
+pub secret u32 sec_mismatch16(const secret u8[] a, const secret u8[] b)
+requires a.len >= 16
+requires b.len >= 16
+{
+    return simd_mismatch_u8x16(a, 0, b, 0);
+}
+)rhn";
+			ParseResult cp = Parser(combo).ParseModule();
+			ASSERT_FALSE(HasErrors(cp.diagnostics));
+			SemanticModel cs = TypeChecker().Check(*cp.module);
+			ASSERT_FALSE(HasErrors(cs.diagnostics)) << cs.diagnostics.front().message;
+			Prover().Prove(*cp.module, cs);
+			ASSERT_TRUE(cs.proof_complete);
+			LLVMCodegenResult cr = LLVMCodeGenerator().Generate(*cp.module, cs, o);
+			ASSERT_FALSE(HasErrors(cr.diagnostics));
+			EXPECT_EQ(cr.llvm_ir.find("vec.splat"), std::string::npos) << cr.llvm_ir;
+			EXPECT_NE(cr.llvm_ir.find("icmp ne i32 "), std::string::npos) << cr.llvm_ir;
+			EXPECT_NE(cr.llvm_ir.find("@llvm.cttz.i32(i32 %simd.mask32.nz, i1 true)"),
+			          std::string::npos)
+				<< cr.llvm_ir;
+		}
+	}
 }  // namespace

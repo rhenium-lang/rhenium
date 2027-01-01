@@ -782,6 +782,77 @@ pub u32 dispatch_example(u32 x)
 example_end
 
 [[builtin]]
+id = TargetHas
+name = target_has
+kind = intrinsic
+category = crypto_dispatch
+signature = bool target_has(string feature_list)
+pure = true
+unsafe = false
+obligations = Argument must be a string literal of known CPU features (e.g. `"avx2"`, `"bmi2"`, `"neon"`). Both branches are verified identically across targets.
+secret = Always returns public `bool`.
+x86_64 = compile-time target feature constant (dead branch elided; zero CPUID)
+aarch64 = compile-time target feature constant (dead branch elided; zero HWCAP)
+summary = Compile-time target ISA feature query (`--mcpu`/`--mattr`/enclosing `target_feature`); verifies both branches portably and folds without runtime CPUID.
+example_begin check
+target_feature("avx2") u32 avx2_static(u32 x) { return x; }
+
+pub u32 static_dispatch_example(u32 x)
+{
+    if (target_has("avx2")) {
+        return avx2_static(x);
+    }
+    return x;
+}
+example_end
+
+[[builtin]]
+id = Likely
+name = likely
+kind = intrinsic
+category = crypto_dispatch
+signature = bool likely(bool cond)
+pure = true
+unsafe = false
+obligations = Condition must be public `bool` (rejects `secret bool` to preserve constant-time codegen).
+secret = Rejects `secret bool`.
+x86_64 = identity returning `cond` with `!prof` branch weight hint (`2000:1`)
+aarch64 = identity returning `cond` with `!prof` branch weight hint (`2000:1`)
+summary = Branch-prediction hint returning `cond` unchanged while annotating enclosing conditional branches so LLVM keeps the true path hot and straight-line.
+example_begin check
+pub u32 hot_path_example(u32 x)
+{
+    if (likely(x < 100)) {
+        return x;
+    }
+    return 100;
+}
+example_end
+
+[[builtin]]
+id = Unlikely
+name = unlikely
+kind = intrinsic
+category = crypto_dispatch
+signature = bool unlikely(bool cond)
+pure = true
+unsafe = false
+obligations = Condition must be public `bool` (rejects `secret bool` to preserve constant-time codegen).
+secret = Rejects `secret bool`.
+x86_64 = identity returning `cond` with `!prof` branch weight hint (`1:2000`)
+aarch64 = identity returning `cond` with `!prof` branch weight hint (`1:2000`)
+summary = Branch-prediction hint returning `cond` unchanged while annotating enclosing conditional branches so LLVM moves the true path cold out of line.
+example_begin check
+pub u32 cold_path_example(u32 x)
+{
+    if (unlikely(x > 100)) {
+        return 100;
+    }
+    return x;
+}
+example_end
+
+[[builtin]]
 id = Cfg
 name = cfg
 kind = intrinsic
@@ -1548,8 +1619,31 @@ unsafe = false
 obligations = a_off + 16 <= a.len && b_off + 16 <= b.len (prover knows `result <= 16`)
 secret = Offsets must be public; secret byte slices yield `secret u32`.
 x86_64 = movdqu + pcmpeqb + pmovmskb + tzcnt
-aarch64 = ld1 + cmeq + bitmask + rbit/clz
+aarch64 = ld1 + cmeq + shrn nibble-pack + rbit/clz
 summary = Portable 16-byte SIMD compare returning the first differing byte index in `0..=16` (`16` if equal), used in DEFLATE match extension.
+
+[[builtin]]
+id = SimdMismatchU8x32
+name = simd_mismatch_u8x32
+kind = intrinsic
+category = simd_reductions
+signature = u32 simd_mismatch_u8x32(const u8[] a, usize a_off, const u8[] b, usize b_off)
+pure = true
+unsafe = false
+obligations = a_off + 32 <= a.len && b_off + 32 <= b.len (prover knows `result <= 32`)
+secret = Offsets must be public; secret byte slices yield `secret u32`.
+x86_64 = vmovdqu + vpcmpeqb + vpmovmskb + tzcnt (AVX2) / 2x SSE2
+aarch64 = 2x ld1 + cmeq + shrn nibble-pack + rbit/clz
+summary = Portable 32-byte SIMD compare returning the first differing byte index in `0..=32` (`32` if equal), used in DEFLATE and LZ4 match extension.
+example_begin check
+pub u32 mismatch32_example(const u8[] a, const u8[] b)
+requires a.len >= 32
+requires b.len >= 32
+ensures result <= 32
+{
+    return simd_mismatch_u8x32(a, 0, b, 0);
+}
+example_end
 
 # ============================================================================
 # 10. Hosted Standard I/O Functions

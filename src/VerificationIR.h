@@ -345,6 +345,7 @@ namespace Rhenium
 		StructInvariant,
 		RefinementCheck,
 		Discard,
+		SimdMismatch32,
 	};
 
 	enum class VerificationInvariantRole : std::uint8_t

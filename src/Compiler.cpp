@@ -837,6 +837,21 @@ namespace Rhenium
 			);
 		}
 
+		if (options.certificate_path && options.proof_options.strict_kernel
+		    && semantics.proof_certificate.obligations.empty())
+		{
+			result.diagnostics.push_back(
+				Diagnostic{
+					DiagnosticSeverity::Error,
+					DiagnosticPhase::Prover,
+					SourceSpan{},
+					"cannot emit standalone strict proof certificate for a module with zero proof obligations",
+					"standalone strict verification rejects empty certificates without a VerificationModule; pass `--allow-prover-steps` to emit a zero-obligation certificate",
+				}
+			);
+			return result;
+		}
+
 		if (options.interface_path)
 		{
 			std::unordered_set<std::string> direct_names;

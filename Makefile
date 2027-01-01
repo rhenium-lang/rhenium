@@ -879,11 +879,11 @@ endef
 
 # Stage 1: solver-free seed compiles src/smt/*.rhn -> librhenium_smt.a + rhenium_smt.h
 $(eval $(call DEFINE_SMT_STAGE_META,stage1,librhenium_smt.a))
-$(foreach m,$(SMT_MODULES),$(eval $(call DEFINE_SMT_MODULE,stage1,$(m),$(STAGE0_BIN),none,)))
+$(foreach m,$(SMT_MODULES),$(eval $(call DEFINE_SMT_MODULE,stage1,$(m),$(STAGE0_BIN),none,--allow-prover-steps)))
 
 # Stage 2: final rheniumc recompiles src/smt/*.rhn with --smt-solver=none (fixed-point check)
 $(eval $(call DEFINE_SMT_STAGE_META,stage2,librhenium_smt_stage2.a))
-$(foreach m,$(SMT_MODULES),$(eval $(call DEFINE_SMT_MODULE,stage2,$(m),$(RHENIUMC_BIN),none,)))
+$(foreach m,$(SMT_MODULES),$(eval $(call DEFINE_SMT_MODULE,stage2,$(m),$(RHENIUMC_BIN),none,--allow-prover-steps)))
 
 # Stage 4: final rheniumc self-verifies src/smt/*.rhn with --smt-solver=rhenium --minimal-tcb --verify-translation
 $(eval $(call DEFINE_SMT_STAGE_META,stage4,librhenium_smt_stage4.a))

@@ -180,6 +180,7 @@ namespace Rhenium
 		}
 
 		void ExtractGuaranteedCpuFeatures(
+			const SemanticModel&      model,
 			const Expr*               expr,
 			bool                      polarity,
 			std::vector<std::string>& out
@@ -189,25 +190,33 @@ namespace Rhenium
 				return;
 			if (expr->kind == Expr::Kind::Unary && expr->text == "!" && expr->first)
 			{
-				ExtractGuaranteedCpuFeatures(expr->first.get(), !polarity, out);
+				ExtractGuaranteedCpuFeatures(model, expr->first.get(), !polarity, out);
 				return;
 			}
 			if (expr->kind == Expr::Kind::Binary && expr->first && expr->second)
 			{
 				if (polarity && expr->text == "&&")
 				{
-					ExtractGuaranteedCpuFeatures(expr->first.get(), true, out);
-					ExtractGuaranteedCpuFeatures(expr->second.get(), true, out);
+					ExtractGuaranteedCpuFeatures(model, expr->first.get(), true, out);
+					ExtractGuaranteedCpuFeatures(model, expr->second.get(), true, out);
 				}
 				else if (!polarity && expr->text == "||")
 				{
-					ExtractGuaranteedCpuFeatures(expr->first.get(), false, out);
-					ExtractGuaranteedCpuFeatures(expr->second.get(), false, out);
+					ExtractGuaranteedCpuFeatures(model, expr->first.get(), false, out);
+					ExtractGuaranteedCpuFeatures(model, expr->second.get(), false, out);
 				}
 				return;
 			}
-			if (polarity && expr->kind == Expr::Kind::Call && expr->first
-			    && expr->first->kind == Expr::Kind::Name && expr->first->text == "cpu_has"
+			if ((IsUnshadowedBuiltinCall(model, expr, "likely")
+			     || IsUnshadowedBuiltinCall(model, expr, "unlikely"))
+			    && expr->arguments.size() == 1 && expr->arguments[0])
+			{
+				ExtractGuaranteedCpuFeatures(model, expr->arguments[0].get(), polarity, out);
+				return;
+			}
+			if (polarity
+			    && (IsUnshadowedBuiltinCall(model, expr, "cpu_has")
+			        || IsUnshadowedBuiltinCall(model, expr, "target_has"))
 			    && expr->arguments.size() == 1 && expr->arguments[0]
 			    && expr->arguments[0]->kind == Expr::Kind::String)
 			{
@@ -2251,7 +2260,7 @@ namespace Rhenium
 										next_is_valid = true;
 									}
 								}
-								else if (lit_expr.integer_value > maximum)
+								else if (lit_expr.integer_value > static_cast<std::uint64_t>(signed_max))
 								{
 									next_is_valid = false;
 								}
@@ -6945,8 +6954,8 @@ namespace Rhenium
 					const auto before_features = m_active_target_features;
 					std::vector<std::string> then_features;
 					std::vector<std::string> else_features;
-					ExtractGuaranteedCpuFeatures(statement.condition.get(), true, then_features);
-					ExtractGuaranteedCpuFeatures(statement.condition.get(), false, else_features);
+					ExtractGuaranteedCpuFeatures(m_model, statement.condition.get(), true, then_features);
+					ExtractGuaranteedCpuFeatures(m_model, statement.condition.get(), false, else_features);
 					if (!then_features.empty())
 					{
 						for (const std::string& f: then_features)
@@ -7090,6 +7099,21 @@ namespace Rhenium
 					const auto entry_states   = m_linear_states;
 					const bool entry_term     = m_linear_terminated;
 					const auto entry_features = m_active_target_features;
+					{
+						std::vector<std::string> loop_features;
+						ExtractGuaranteedCpuFeatures(
+							m_model,
+							statement.condition.get(),
+							true,
+							loop_features
+						);
+						if (!loop_features.empty())
+						{
+							for (const std::string& f: loop_features)
+								m_active_target_features.insert(f);
+							ExpandTargetFeatureSet(m_active_target_features);
+						}
+					}
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
@@ -7312,6 +7336,22 @@ namespace Rhenium
 					const auto entry_states   = m_linear_states;
 					const bool entry_term     = m_linear_terminated;
 					const auto entry_features = m_active_target_features;
+					if (statement.condition)
+					{
+						std::vector<std::string> loop_features;
+						ExtractGuaranteedCpuFeatures(
+							m_model,
+							statement.condition.get(),
+							true,
+							loop_features
+						);
+						if (!loop_features.empty())
+						{
+							for (const std::string& f: loop_features)
+								m_active_target_features.insert(f);
+							ExpandTargetFeatureSet(m_active_target_features);
+						}
+					}
 					m_loop_scope_depths.push_back(CurrentScopeDepth());
 					m_loop_entry_states.push_back(entry_states);
 					m_loop_break_states.emplace_back();
@@ -8035,6 +8075,50 @@ namespace Rhenium
 								);
 								result.interval = Interval{};
 							}
+							else if (result.type.kind == Type::Kind::Enum)
+							{
+								const auto en_it      = m_model.enums.find(result.type.name);
+								bool       found_case = false;
+								if (en_it != m_model.enums.end())
+								{
+									const bool signed_enum =
+										en_it->second.type.element
+										&& en_it->second.type.element->is_signed;
+									const Int128 lit_val =
+										static_cast<Int128>(expression.integer_value);
+									for (const auto& [cname, cval]: en_it->second.cases)
+									{
+										(void)cname;
+										const Int128 case_val =
+											signed_enum
+												? (cval >= (std::uint64_t{1} << 63)
+												       ? (static_cast<Int128>(
+															  cval - (std::uint64_t{1} << 63)
+														  )
+												          - static_cast<Int128>(
+															  std::uint64_t{1} << 63
+														  ))
+												       : static_cast<Int128>(cval))
+												: static_cast<Int128>(cval);
+										if (case_val == lit_val)
+										{
+											found_case = true;
+											break;
+										}
+									}
+								}
+								if (!found_case)
+								{
+									AddError(
+										expression.span,
+										"integer literal `" + expression.text
+											+ "` is not a declared case of enum `"
+											+ result.type.name + "`"
+									);
+									result.type     = Type::Error();
+									result.interval = Interval{};
+								}
+							}
 						}
 					}
 					else
@@ -8606,8 +8690,8 @@ namespace Rhenium
 					const auto               before_linear  = m_linear_states;
 					std::vector<std::string> then_features;
 					std::vector<std::string> else_features;
-					ExtractGuaranteedCpuFeatures(expression.first.get(), true, then_features);
-					ExtractGuaranteedCpuFeatures(expression.first.get(), false, else_features);
+					ExtractGuaranteedCpuFeatures(m_model, expression.first.get(), true, then_features);
+					ExtractGuaranteedCpuFeatures(m_model, expression.first.get(), false, else_features);
 					if (!then_features.empty())
 					{
 						for (const std::string& f: then_features)
@@ -10246,22 +10330,25 @@ namespace Rhenium
 				return result;
 			}
 
-			if (name == "cpu_has")
+			if (name == "cpu_has" || name == "target_has")
 			{
+				const bool is_static = (name == "target_has");
 				if (m_contract_depth != 0 || m_in_lemma
 				    || (m_current_function && m_current_function->is_spec))
 					AddError(
 						expression.span,
-						"`cpu_has(...)` cannot be used inside contracts, `spec`, or `lemma`",
-						"CPU feature detection depends on the runtime host CPU"
+						"`" + name + "(...)` cannot be used inside contracts, `spec`, or `lemma`",
+						is_static ? "target ISA feature queries are code-generation dispatch hooks"
+						          : "CPU feature detection depends on the runtime host CPU"
 					);
 				if (expression.arguments.size() != 1
 				    || expression.arguments[0]->kind != Expr::Kind::String)
 				{
 					AddError(
 						expression.span,
-						"`cpu_has` requires a single string literal feature list",
-						"example: `cpu_has(\"avx2\")` or `cpu_has(\"pclmul,sse4.1\")`"
+						"`" + name + "` requires a single string literal feature list",
+						"example: `" + name + "(\"avx2\")` or `" + name
+							+ "(\"pclmul,sse4.1\")`"
 					);
 					result.type = Type::Error();
 					return result;
@@ -10274,8 +10361,52 @@ namespace Rhenium
 					result.type = Type::Error();
 					return result;
 				}
-				result.type     = Type::Bool();
-				result.interval = Interval{true, 0, 1};
+				result.type            = Type::Bool();
+				result.interval        = Interval{true, 0, 1};
+				result.is_builtin_call = true;
+				return result;
+			}
+
+			if (name == "likely" || name == "unlikely")
+			{
+				if (expression.arguments.size() != 1)
+				{
+					AddError(expression.span, "`" + name + "` requires a single `bool` condition");
+					result.type = Type::Error();
+					return result;
+				}
+				const Type     bool_ty = Type::Bool();
+				ExpressionInfo arg     = CheckExpression(*expression.arguments[0], &bool_ty);
+				if (arg.type.IsError())
+				{
+					result.type = Type::Error();
+					return result;
+				}
+				if (arg.type.is_secret)
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` cannot be applied to a `secret` condition",
+						"branch weights can cause the backend to emit a conditional branch "
+						"instead of constant-time code"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (arg.type != Type::Bool())
+				{
+					AddError(
+						expression.arguments[0]->span,
+						"`" + name + "` requires a `bool` argument",
+						"got `" + arg.type.ToString() + "`"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				result.type            = Type::Bool();
+				result.interval        = arg.interval;
+				result.comptime_bool   = arg.comptime_bool;
+				result.is_builtin_call = true;
 				return result;
 			}
 
@@ -10372,15 +10503,17 @@ namespace Rhenium
 				return result;
 			}
 		}
-		if (allow_builtin_intrinsic && name == "simd_mismatch_u8x16")
+		if (allow_builtin_intrinsic
+		    && (name == "simd_mismatch_u8x16" || name == "simd_mismatch_u8x32"))
 		{
+			const bool is_32    = (name == "simd_mismatch_u8x32");
 			const Type idx_type = Type::Integer(64, false, "usize");
 			if (expression.arguments.size() != 4)
 			{
 				AddError(
 					expression.span,
-					"`simd_mismatch_u8x16` requires `(const u8[] a, usize a_off, const u8[] b, "
-					"usize b_off)`"
+					"`" + name
+						+ "` requires `(const u8[] a, usize a_off, const u8[] b, usize b_off)`"
 				);
 				result.type = Type::Error();
 				return result;
@@ -10404,7 +10537,7 @@ namespace Rhenium
 			{
 				AddError(
 					expression.arguments[0]->span,
-					"`simd_mismatch_u8x16` requires a `u8` slice or array as its first argument",
+					"`" + name + "` requires a `u8` slice or array as its first argument",
 					"got " + a_seq.type.ToString()
 				);
 				result.type = Type::Error();
@@ -10414,7 +10547,7 @@ namespace Rhenium
 			{
 				AddError(
 					expression.arguments[2]->span,
-					"`simd_mismatch_u8x16` requires a `u8` slice or array as its third argument",
+					"`" + name + "` requires a `u8` slice or array as its third argument",
 					"got " + b_seq.type.ToString()
 				);
 				result.type = Type::Error();
@@ -10424,13 +10557,13 @@ namespace Rhenium
 					*expression.arguments[1],
 					a_off,
 					idx_type,
-					"`simd_mismatch_u8x16` offset"
+					"`" + name + "` offset"
 				)
 			    || !MakeAssignable(
 					*expression.arguments[3],
 					b_off,
 					idx_type,
-					"`simd_mismatch_u8x16` offset"
+					"`" + name + "` offset"
 				))
 			{
 				result.type = Type::Error();
@@ -10463,7 +10596,9 @@ namespace Rhenium
 			const bool is_sec =
 				a_seq.type.is_secret || (a_seq.type.element && a_seq.type.element->is_secret)
 				|| b_seq.type.is_secret || (b_seq.type.element && b_seq.type.element->is_secret);
-			result.type = Type::Integer(32, false, "u32").WithSecret(is_sec);
+			result.type            = Type::Integer(32, false, "u32").WithSecret(is_sec);
+			result.interval        = Interval{true, 0, static_cast<std::uint64_t>(is_32 ? 32 : 16)};
+			result.is_builtin_call = true;
 			return result;
 		}
 		if (allow_builtin_intrinsic && name == "cfg")
@@ -10499,9 +10634,10 @@ namespace Rhenium
 			arg_info.type          = Type::Array(Type::Integer(8, false, "u8"), decoded.bytes.size());
 			arg_info.type.is_const = true;
 			m_model.expressions[expression.arguments[0].get()] = arg_info;
-			result.type          = Type::Bool();
-			result.comptime_bool = val;
-			result.interval      = Interval::Exact(val ? 1 : 0);
+			result.type            = Type::Bool();
+			result.comptime_bool   = val;
+			result.interval        = Interval::Exact(val ? 1 : 0);
+			result.is_builtin_call = true;
 			return result;
 		}
 		// =====================================================================
@@ -11530,10 +11666,15 @@ namespace Rhenium
 			if (source.type.kind == Type::Kind::UntypedInteger
 			    && (target.IsConcreteInteger() || target.kind == Type::Kind::Enum))
 			{
+				const Type specialize_target =
+					(target.kind == Type::Kind::Enum && target.element
+					 && expression.arguments[0]->kind == Expr::Kind::Integer)
+						? *target.element
+						: target;
 				if (!MakeAssignable(
 						*expression.arguments[0],
 						source,
-						target,
+						specialize_target,
 						"explicit integer conversion"
 					))
 				{
@@ -11672,6 +11813,7 @@ namespace Rhenium
 					}
 				}
 			}
+			result.is_type_conversion = true;
 			return result;
 		}
 		if (m_wrapping_depth != 0)
@@ -11681,7 +11823,7 @@ namespace Rhenium
 				"evaluate the call before entering `wrapping`; explicit type conversions remain "
 				"available inside the block"
 			);
-		if (IsHostedIOFunction(name))
+		if (allow_builtin_intrinsic && IsHostedIOFunction(name))
 		{
 			if (m_contract_depth != 0 || m_in_lemma)
 				AddError(
@@ -12646,6 +12788,7 @@ namespace Rhenium
 				const auto               before_linear  = m_linear_states;
 				std::vector<std::string> extra;
 				ExtractGuaranteedCpuFeatures(
+					m_model,
 					expression.first.get(),
 					expression.text == "&&",
 					extra
@@ -12776,21 +12919,21 @@ namespace Rhenium
 			result.type = Type::Bool().WithSecret(left.type.is_secret || right.type.is_secret);
 			if (expression.text == "&&")
 			{
-				if ((left.comptime_bool && !*left.comptime_bool)
-				    || (right.comptime_bool && !*right.comptime_bool))
+				// Only fold `a && b` when the left operand itself is compile-time known:
+				// a runtime left operand may carry side effects or proof obligations
+				// (e.g. `setit(i) && false` or `a[0] == 0 && false`) that must not be skipped.
+				if (left.comptime_bool && !*left.comptime_bool)
 					result.comptime_bool = false;
-				else if (left.comptime_bool && *left.comptime_bool && right.comptime_bool
-				         && *right.comptime_bool)
-					result.comptime_bool = true;
+				else if (left.comptime_bool && *left.comptime_bool && right.comptime_bool)
+					result.comptime_bool = *right.comptime_bool;
 			}
 			else
 			{
-				if ((left.comptime_bool && *left.comptime_bool)
-				    || (right.comptime_bool && *right.comptime_bool))
+				// Symmetrically, never fold `a || true` unless `a` is compile-time known.
+				if (left.comptime_bool && *left.comptime_bool)
 					result.comptime_bool = true;
-				else if (left.comptime_bool && !*left.comptime_bool && right.comptime_bool
-				         && !*right.comptime_bool)
-					result.comptime_bool = false;
+				else if (left.comptime_bool && !*left.comptime_bool && right.comptime_bool)
+					result.comptime_bool = *right.comptime_bool;
 			}
 			if (result.comptime_bool)
 				result.interval = Interval::Exact(*result.comptime_bool ? 1 : 0);
@@ -13436,6 +13579,7 @@ namespace Rhenium
 						{
 							result.interval        = initializer->interval;
 							result.signed_constant = initializer->signed_constant;
+							result.comptime_bool   = initializer->comptime_bool;
 						}
 					}
 					return result;
@@ -13967,6 +14111,46 @@ namespace Rhenium
 					);
 					valid = false;
 				}
+				else if (target.kind == Type::Kind::Enum)
+				{
+					const auto en_it      = m_model.enums.find(target.name);
+					bool       found_case = false;
+					if (en_it != m_model.enums.end())
+					{
+						const bool signed_enum =
+							en_it->second.type.element && en_it->second.type.element->is_signed;
+						const Int128 lit_val = static_cast<Int128>(expression.integer_value);
+						for (const auto& [cname, cval]: en_it->second.cases)
+						{
+							(void)cname;
+							const Int128 case_val =
+								signed_enum
+									? (cval >= (std::uint64_t{1} << 63)
+									       ? (static_cast<Int128>(
+												  cval - (std::uint64_t{1} << 63)
+											  )
+									          - static_cast<Int128>(
+												  std::uint64_t{1} << 63
+											  ))
+									       : static_cast<Int128>(cval))
+									: static_cast<Int128>(cval);
+							if (case_val == lit_val)
+							{
+								found_case = true;
+								break;
+							}
+						}
+					}
+					if (!found_case)
+					{
+						AddError(
+							expression.span,
+							"integer literal `" + expression.text
+								+ "` is not a declared case of enum `" + target.name + "`"
+						);
+						valid = false;
+					}
+				}
 				break;
 			case Expr::Kind::Unary:
 				if (target.kind == Type::Kind::Enum)
@@ -14225,7 +14409,8 @@ namespace Rhenium
 				    && expression.arguments.size() == 1)
 				{
 					const std::string& name = expression.first->text;
-					if (name == "cfg" && info && info->comptime_bool.has_value())
+					if (IsUnshadowedBuiltinCall(m_model, &expression, "cfg") && info
+					    && info->comptime_bool.has_value())
 						return true;
 					if (IsIntegerTypeName(name) || name == "bool"
 					    || m_model.enums.count(name) != 0)

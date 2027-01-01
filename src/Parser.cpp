@@ -256,11 +256,44 @@ namespace Rhenium
 		bool                     is_pub         = false;
 		bool                     is_must_use    = false;
 		bool                     is_inline      = false;
+		bool                     is_noinline    = false;
+		bool                     is_cold        = false;
 		bool                     is_extern      = false;
 		bool                     is_unsafe      = false;
 		bool                     is_spec        = false;
 		bool                     is_lemma       = false;
 		std::vector<std::string> target_features;
+		auto is_contextual_func_modifier = [&](std::string_view keyword) -> bool
+		{
+			if (!Check(TokenKind::Identifier) || Current().text != keyword)
+				return false;
+			Lexer       lookahead = m_lexer;
+			const Token t1        = lookahead.Next();
+			switch (t1.kind)
+			{
+				case TokenKind::KwPub:
+				case TokenKind::KwMustUse:
+				case TokenKind::KwExport:
+				case TokenKind::KwInline:
+				case TokenKind::KwExtern:
+				case TokenKind::KwUnsafe:
+				case TokenKind::KwSpec:
+				case TokenKind::KwLemma:
+				case TokenKind::KwTargetFeature:
+				case TokenKind::KwConst:
+				case TokenKind::KwSecret:
+				case TokenKind::KwEnum:
+				case TokenKind::KwConsume:
+				case TokenKind::KwStruct:
+				case TokenKind::KwUnion:
+				case TokenKind::KwType: return true;
+				case TokenKind::Identifier:
+					// `cold foo(` treats `cold` as the return type of `foo`;
+					// `cold u32 foo(` or `cold u8[] foo(` treats `cold` as a modifier.
+					return lookahead.Next().kind != TokenKind::LeftParen;
+				default: return false;
+			}
+		};
 		bool                     consumed_modifier;
 		do
 		{
@@ -297,6 +330,22 @@ namespace Rhenium
 			else if (Match(TokenKind::KwInline))
 			{
 				is_inline         = true;
+				consumed_modifier = true;
+			}
+			else if (is_contextual_func_modifier("noinline"))
+			{
+				const Token kw = Advance();
+				if (is_noinline)
+					Error(kw, "duplicate `noinline` modifier");
+				is_noinline       = true;
+				consumed_modifier = true;
+			}
+			else if (is_contextual_func_modifier("cold"))
+			{
+				const Token kw = Advance();
+				if (is_cold)
+					Error(kw, "duplicate `cold` modifier");
+				is_cold           = true;
 				consumed_modifier = true;
 			}
 			else if (Match(TokenKind::KwExtern))
@@ -380,12 +429,12 @@ namespace Rhenium
 				Error(Previous(), "a declaration cannot be both `spec` and `lemma`");
 			if (is_must_use)
 				Error(Previous(), "`must_use` cannot be applied to a `lemma`");
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || !target_features.empty())
+			if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+			    || is_extern || is_unsafe || !target_features.empty())
 				Error(
 					Previous(),
-					"`lemma` cannot be combined with `export`, `inline`, `extern`, `unsafe`, or "
-					"`target_feature`"
+					"`lemma` cannot be combined with `export`, `inline`, `noinline`, `cold`, "
+					"`extern`, `unsafe`, or `target_feature`"
 				);
 			std::optional<Token> name =
 				Expect(TokenKind::Identifier, "expected lemma name after `lemma`");
@@ -395,6 +444,8 @@ namespace Rhenium
 			return ParseFunctionDeclaration(
 				ExportLinkage::None,
 				is_pub,
+				false,
+				false,
 				false,
 				false,
 				false,
@@ -410,15 +461,15 @@ namespace Rhenium
 
 		if (Match(TokenKind::KwEnum))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec || !target_features.empty())
+			if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+			    || is_extern || is_unsafe || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to an enum");
 			return ParseEnumDeclaration(is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwConsume))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec || !target_features.empty())
+			if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+			    || is_extern || is_unsafe || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a struct");
 			if (!Match(TokenKind::KwStruct))
 			{
@@ -429,22 +480,22 @@ namespace Rhenium
 		}
 		if (Match(TokenKind::KwStruct))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_unsafe || is_spec
-			    || !target_features.empty())
+			if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+			    || is_unsafe || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a struct");
 			return ParseStructDeclaration(false, is_extern, is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwUnion))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec || !target_features.empty())
+			if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+			    || is_extern || is_unsafe || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a union");
 			return ParseUnionDeclaration(is_pub, is_must_use, decl_begin);
 		}
 		if (Match(TokenKind::KwType))
 		{
-			if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-			    || is_spec || !target_features.empty())
+			if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+			    || is_extern || is_unsafe || is_spec || !target_features.empty())
 				Error(Previous(), "function modifiers cannot be applied to a `type` declaration");
 			return ParseTypeAliasDeclaration(is_pub, is_must_use, decl_begin);
 		}
@@ -471,19 +522,25 @@ namespace Rhenium
 			{
 				if (leading_const)
 					ApplyLeadingConst(type);
+				if (is_inline && is_noinline)
+					Error(*name, "`inline` and `noinline` cannot be combined");
+				if (is_inline && is_cold)
+					Error(*name, "`inline` and `cold` cannot be combined");
 				if (is_spec
-				    && (export_linkage != ExportLinkage::None || is_inline || is_extern
-				        || is_unsafe || !target_features.empty()))
+				    && (export_linkage != ExportLinkage::None || is_inline || is_noinline
+				        || is_cold || is_extern || is_unsafe || !target_features.empty()))
 					Error(
 						*name,
-						"`spec` cannot be combined with `export`, `inline`, `extern`, `unsafe`, or "
-						"`target_feature`"
+						"`spec` cannot be combined with `export`, `inline`, `noinline`, `cold`, "
+						"`extern`, `unsafe`, or `target_feature`"
 					);
 				return ParseFunctionDeclaration(
 					export_linkage,
 					is_pub,
 					is_must_use,
 					is_inline,
+					is_noinline,
+					is_cold,
 					is_extern,
 					is_unsafe,
 					is_spec,
@@ -497,8 +554,8 @@ namespace Rhenium
 
 			if (leading_const)
 			{
-				if (export_linkage != ExportLinkage::None || is_inline || is_extern || is_unsafe
-				    || is_spec || is_must_use || !target_features.empty())
+				if (export_linkage != ExportLinkage::None || is_inline || is_noinline || is_cold
+				    || is_extern || is_unsafe || is_spec || is_must_use || !target_features.empty())
 					Error(*name, "function modifiers cannot be applied to a global constant");
 				return ParseGlobalDeclaration(is_pub, begin, std::move(type), *name);
 			}
@@ -507,7 +564,8 @@ namespace Rhenium
 			return nullptr;
 		}
 		if (is_pub || is_must_use || export_linkage != ExportLinkage::None || is_inline
-		    || is_extern || is_unsafe || is_spec || !target_features.empty())
+		    || is_noinline || is_cold || is_extern || is_unsafe || is_spec
+		    || !target_features.empty())
 		{
 			Error(Current(), "declaration modifier must be followed by a declaration");
 			return nullptr;
@@ -794,6 +852,8 @@ namespace Rhenium
 		bool                     is_pub,
 		bool                     is_must_use,
 		bool                     is_inline,
+		bool                     is_noinline,
+		bool                     is_cold,
 		bool                     is_extern,
 		bool                     is_unsafe,
 		bool                     is_spec,
@@ -809,6 +869,8 @@ namespace Rhenium
 		function->is_must_use     = is_must_use;
 		function->export_linkage  = export_linkage;
 		function->is_inline       = is_inline;
+		function->is_noinline     = is_noinline;
+		function->is_cold         = is_cold;
 		function->is_extern       = is_extern;
 		function->is_unsafe       = is_unsafe;
 		function->is_spec         = is_spec;
@@ -1215,6 +1277,29 @@ namespace Rhenium
 			return ParseVariableStatement(false);
 		if (Match(TokenKind::KwIf))
 			return ParseIfStatement();
+		if (Check(TokenKind::Identifier) && Current().text == "nounroll")
+		{
+			Lexer       lookahead = m_lexer;
+			const Token next      = lookahead.Next();
+			if (next.kind == TokenKind::KwWhile || next.kind == TokenKind::KwFor)
+			{
+				const SourceSpan      prefix_begin = Advance().span;
+				std::unique_ptr<Stmt> loop;
+				if (Match(TokenKind::KwWhile))
+					loop = ParseWhileStatement();
+				else
+				{
+					Advance();  // consume `for`
+					loop = ParseForStatement();
+				}
+				if (loop)
+				{
+					loop->no_unroll = true;
+					loop->span      = SourceSpan::Join(prefix_begin, loop->span);
+				}
+				return loop;
+			}
+		}
 		if (Match(TokenKind::KwWhile))
 			return ParseWhileStatement();
 		if (Match(TokenKind::KwFor))

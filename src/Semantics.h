@@ -138,9 +138,11 @@ namespace Rhenium
 		SignedConstant signed_constant;
 		const void*         symbol        = nullptr;
 		std::optional<bool> comptime_bool = std::nullopt;
-		bool                is_wrapping   = false;
-		bool                is_lvalue     = false;
-		bool                is_mutable    = false;
+		bool                is_wrapping     = false;
+		bool                is_lvalue          = false;
+		bool                is_mutable         = false;
+		bool                is_builtin_call    = false;
+		bool                is_type_conversion = false;
 	};
 
 	struct ParameterSymbol
@@ -345,6 +347,19 @@ namespace Rhenium
 		const ExpressionInfo* Get(const Expr* expression) const;
 		ExpressionInfo*       Get(const Expr* expression);
 	};
+
+	inline bool IsUnshadowedBuiltinCall(
+		const SemanticModel& model,
+		const Expr*          expr,
+		std::string_view     builtin_name
+	)
+	{
+		if (!expr || expr->kind != Expr::Kind::Call || !expr->first
+		    || expr->first->kind != Expr::Kind::Name || expr->first->text != builtin_name)
+			return false;
+		const ExpressionInfo* info = model.Get(expr);
+		return info && info->is_builtin_call;
+	}
 
 	class TypeChecker
 	{

@@ -67,6 +67,8 @@ namespace Rhenium
 			bool                     is_pub,
 			bool                     is_must_use,
 			bool                     is_inline,
+			bool                     is_noinline,
+			bool                     is_cold,
 			bool                     is_extern,
 			bool                     is_unsafe,
 			bool                     is_spec,

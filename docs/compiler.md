@@ -279,7 +279,7 @@ allocate maps or per-substitution strings.
 See [foreign-exports.md](foreign-exports.md) for the supported ABI types and
 caller obligations.
 
-The driver loads imported `.rhi` v6 module interfaces from `-I` /
+The driver loads imported `.rhi` v7 module interfaces from `-I` /
 `--module-path`, verifies target-triple compatibility and SHA-256 dependency
 hashes, and propagates any recorded `-l<lib>` link libraries and companion C
 shim objects automatically to the native linker. See
@@ -298,9 +298,15 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--emit-obj` / `--emit-obj=PATH`: emit an object without linking;
 - `--emit-interface` / `--emit-interface=PATH`: emit a binary `.rhi` interface;
 - `--emit-certificate` / `--emit-certificate=PATH`: emit a binary `.rhcert`
-  proof certificate verifiable offline by `rhenium-verify-cert`;
-- `--minimal-tcb` (legacy alias `--strict-kernel`): require 100% elementary kernel-verified witnesses (reject
-  all fallback `DomainStep`s);
+  proof certificate verifiable offline by `rhenium-verify-cert` (defaults to
+  100% kernel-only `--minimal-tcb` witnesses unless `--allow-prover-steps` is
+  also passed);
+- `--minimal-tcb` (legacy alias `--strict-kernel`): require 100% elementary
+  kernel-verified witnesses (reject all fallback `DomainStep`s; enabled by
+  default when emitting a certificate, and default in `rhenium-verify-cert`);
+- `--allow-prover-steps`: opt in to prover-trusted `DomainStep` witnesses when
+  emitting (`rheniumc`) or inspecting partial (`rhenium-verify-cert`)
+  certificates;
 - `--emit-header` / `--emit-header=PATH`: generate a C/C++ declaration header;
 - `--checked-exports`: emit defensive `<sym>_checked(...)` C-boundary wrappers
   (and declarations in `--emit-header`) validating nullability, alignment,

@@ -2555,4 +2555,76 @@ pub u32 bad_leak(secret u32 x, u32 m) { return pext32(x, m); }
 		EXPECT_FALSE(HasErrors(leak.parse_result.diagnostics));
 		EXPECT_TRUE(HasErrors(leak.semantics.diagnostics));
 	}
+
+	TEST(RheniumSemantics, TypeChecksLikelyUnlikelyTargetHasAndSimdMismatch32)
+	{
+		// 1. `likely` / `unlikely` unwrap cleanly for `cpu_has` and `target_has` feature guards
+		//    and propagate `comptime_bool` / `bool`.
+		CheckedSource ok = Check(R"rhn(
+target_feature("avx2") u32 avx2_fn(u32 x) { return x; }
+
+pub u32 dispatch(const u8[] a, const u8[] b, u32 x)
+requires a.len >= 32
+requires b.len >= 32
+{
+    if (likely(target_has("avx2"))) {
+        return avx2_fn(x);
+    }
+    if (unlikely(cpu_has("avx2"))) {
+        return avx2_fn(x);
+    }
+    return simd_mismatch_u8x32(a, 0, b, 0);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(ok.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(ok.semantics.diagnostics));
+
+		// 2. `likely` / `unlikely` MUST reject `secret bool` and non-`bool` arguments.
+		for (const char* bad: {
+				 "pub u32 f(secret bool c) { return likely(c) ? 1 : 0; }",
+				 "pub u32 f(secret bool c) { return unlikely(c) ? 1 : 0; }",
+				 "pub u32 f(u32 x) { return likely(x) ? 1 : 0; }",
+				 "pub u32 f(u32 x) { return unlikely(x) ? 1 : 0; }",
+				 "pub bool f() { return target_has(\"bogus_isa_xyz\"); }",
+				 "spec bool s() { return target_has(\"avx2\"); }",
+				 "pub u32 f(const u16[] a, const u8[] b) { return simd_mismatch_u8x32(a, 0, b, 0); }",
+				 "pub u32 f(const secret u8[] a, const u8[] b) { return simd_mismatch_u8x32(a, 0, b, 0); }",
+			 })
+		{
+			CheckedSource checked = Check(bad);
+			EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics)) << bad;
+			EXPECT_TRUE(HasErrors(checked.semantics.diagnostics)) << bad;
+		}
+
+		// 3. `simd_mismatch_u8x32` propagates `secret` cleanly when returning `secret u32`.
+		CheckedSource sec_ok = Check(R"rhn(
+pub secret u32 sec_cmp(const secret u8[] a, const u8[] b)
+requires a.len >= 32
+requires b.len >= 32
+{
+    return simd_mismatch_u8x32(a, 0, b, 0);
+}
+)rhn");
+		EXPECT_FALSE(HasErrors(sec_ok.parse_result.diagnostics));
+		EXPECT_FALSE(HasErrors(sec_ok.semantics.diagnostics));
+
+		// 4. User-defined functions shadowing `likely`, `unlikely`, `target_has`, or `cpu_has`
+		//    MUST NEVER unlock `target_feature(...)` calls!
+		for (const char* shadow_bad: {
+				 "target_feature(\"avx2\") u32 k(u32 x) { return x; }\n"
+				 "bool likely(bool c) { return true; }\n"
+				 "pub u32 f(u32 x) { if (likely(cpu_has(\"avx2\"))) { return k(x); } return x; }\n",
+				 "target_feature(\"avx2\") u32 k(u32 x) { return x; }\n"
+				 "bool target_has(const u8[] s) { return true; }\n"
+				 "pub u32 f(u32 x) { if (target_has(\"avx2\")) { return k(x); } return x; }\n",
+				 "target_feature(\"avx2\") u32 k(u32 x) { return x; }\n"
+				 "bool cpu_has(const u8[] s) { return true; }\n"
+				 "pub u32 f(u32 x) { if (cpu_has(\"avx2\")) { return k(x); } return x; }\n",
+			 })
+		{
+			CheckedSource checked = Check(shadow_bad);
+			EXPECT_FALSE(HasErrors(checked.parse_result.diagnostics)) << shadow_bad;
+			EXPECT_TRUE(HasErrors(checked.semantics.diagnostics)) << shadow_bad;
+		}
+	}
 }  // namespace

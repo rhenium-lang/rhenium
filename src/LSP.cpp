@@ -320,6 +320,10 @@ namespace
 			result += "must_use ";
 		if (function.is_inline)
 			result += "inline ";
+		if (function.is_noinline)
+			result += "noinline ";
+		if (function.is_cold)
+			result += "cold ";
 		if (function.is_extern)
 			result += "extern ";
 		if (function.is_unsafe)

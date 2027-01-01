@@ -229,6 +229,7 @@
 	X(LLVMStructTypeInContext)                                                                     \
 	X(LLVMTargetMachineEmitToFile)                                                                 \
 	X(LLVMTargetMachineEmitToMemoryBuffer)                                                         \
+	X(LLVMTemporaryMDNode)                                                                         \
 	X(LLVMTypeOf)                                                                                  \
 	X(LLVMValueAsMetadata)                                                                         \
 	X(LLVMVectorType)                                                                              \

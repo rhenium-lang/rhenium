@@ -1675,20 +1675,30 @@ namespace Rhenium
 			struct Value
 			{
 				Type         type;
-				LLVMValueRef value   = nullptr;
-				LLVMValueRef address = nullptr;
-				LLVMValueRef length  = nullptr;
+				LLVMValueRef value        = nullptr;
+				LLVMValueRef address      = nullptr;
+				LLVMValueRef length       = nullptr;
+				LLVMValueRef tail_end_ptr = nullptr;
 			};
 
 			struct Local
 			{
-				Type         type;
-				LLVMValueRef address          = nullptr;
-				LLVMValueRef pointer          = nullptr;
-				LLVMValueRef length           = nullptr;
-				bool         is_const         = false;
-				bool         is_range_element = false;
-				std::string  range_global_key;
+				Type                                            type;
+				LLVMValueRef                                    address          = nullptr;
+				LLVMValueRef                                    pointer          = nullptr;
+				LLVMValueRef                                    length           = nullptr;
+				const void*                                     symbol           = nullptr;
+				bool                                            is_const         = false;
+				bool                                            is_range_element = false;
+				std::string                                     range_global_key;
+				std::optional<std::uint64_t>                    const_u64_value;
+				bool                                            is_tail_slice   = false;
+				const void*                                     tail_symbol     = nullptr;
+				LLVMValueRef                                    tail_init_ptr   = nullptr;
+				LLVMValueRef                                    tail_init_len   = nullptr;
+				LLVMValueRef                                    tail_end_ptr    = nullptr;
+				LLVMValueRef                                    tail_init_store = nullptr;
+				std::unordered_map<std::uint64_t, LLVMValueRef> tail_limits;
 			};
 
 			struct ConstArrayRangeInfo
@@ -1727,7 +1737,27 @@ namespace Rhenium
 			{
 				LLVMBasicBlockRef block       = nullptr;
 				std::size_t       scope_depth = 0;
+				LLVMMetadataRef   loop_md     = nullptr;
 			};
+
+			enum class BranchHint : std::uint8_t
+			{
+				None,
+				Likely,
+				Unlikely,
+			};
+
+			static constexpr std::uint32_t kBranchWeightHot  = 2000;
+			static constexpr std::uint32_t kBranchWeightCold = 1;
+
+			static BranchHint FlipBranchHint(BranchHint hint)
+			{
+				if (hint == BranchHint::Likely)
+					return BranchHint::Unlikely;
+				if (hint == BranchHint::Unlikely)
+					return BranchHint::Likely;
+				return BranchHint::None;
+			}
 
 			bool ConfigureTarget(LLVMCodegenResult& result)
 			{
@@ -2743,6 +2773,308 @@ namespace Rhenium
 				LLVMValueRef masked =
 					LLVM().LLVMBuildAnd(m_builder.get(), mask, req, "cpu.masked");
 				return LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntEQ, masked, req, "cpu.has");
+			}
+
+			bool EvalTargetHasLiteral(std::string_view raw_literal) const
+			{
+				const DecodedByteLiteral decoded = DecodeByteLiteral(raw_literal);
+				const std::string        text(decoded.bytes.begin(), decoded.bytes.end());
+				std::vector<std::string> feats;
+				std::size_t              pos = 0;
+				while (pos <= text.size())
+				{
+					const std::size_t comma = text.find(',', pos);
+					const std::size_t end   = comma == std::string::npos ? text.size() : comma;
+					std::size_t       lo    = pos;
+					std::size_t       hi    = end;
+					while (lo < hi && (text[lo] == ' ' || text[lo] == '\t'))
+						++lo;
+					while (hi > lo && (text[hi - 1] == ' ' || text[hi - 1] == '\t'))
+						--hi;
+					if (hi > lo)
+						feats.push_back(text.substr(lo, hi - lo));
+					if (comma == std::string::npos)
+						break;
+					pos = comma + 1;
+				}
+				if (feats.empty())
+					return false;
+				for (const std::string& f: feats)
+				{
+					if (!FeatureBelongsToTarget(f) || !HasTargetFeature(f))
+						return false;
+				}
+				return true;
+			}
+
+			bool IsBuiltinCallExpr(const Expr* expr, std::string_view builtin_name) const
+			{
+				return IsUnshadowedBuiltinCall(m_semantics, expr, builtin_name);
+			}
+
+			bool IsHintCall(const Expr* expr, std::string_view hint_name) const
+			{
+				return IsBuiltinCallExpr(expr, hint_name) && expr->arguments.size() == 1
+				    && expr->arguments[0] != nullptr;
+			}
+
+			const Expr* UnwrapBranchHints(const Expr* expr) const
+			{
+				while (IsHintCall(expr, "likely") || IsHintCall(expr, "unlikely"))
+					expr = expr->arguments[0].get();
+				return expr;
+			}
+
+			std::optional<bool> TryEvalStaticTargetBool(const Expr* expr) const
+			{
+				if (!expr)
+					return std::nullopt;
+				expr = UnwrapBranchHints(expr);
+				if (!expr)
+					return std::nullopt;
+				if (expr->kind == Expr::Kind::Bool)
+					return expr->bool_value;
+				if (expr->kind == Expr::Kind::Name
+				    || (expr->kind == Expr::Kind::Member
+				        && m_semantics.resolved_globals.count(expr) != 0))
+				{
+					if (const ExpressionInfo* info = m_semantics.Get(expr);
+					    info && info->comptime_bool.has_value())
+						return *info->comptime_bool;
+					return std::nullopt;
+				}
+				if (IsBuiltinCallExpr(expr, "cfg") && expr->arguments.size() == 1)
+				{
+					if (const ExpressionInfo* info = m_semantics.Get(expr);
+					    info && info->comptime_bool.has_value())
+						return *info->comptime_bool;
+					return std::nullopt;
+				}
+				if (IsBuiltinCallExpr(expr, "target_has") && expr->arguments.size() == 1
+				    && expr->arguments[0] && expr->arguments[0]->kind == Expr::Kind::String)
+				{
+					return EvalTargetHasLiteral(expr->arguments[0]->text);
+				}
+				if (expr->kind == Expr::Kind::Unary && expr->text == "!" && expr->first)
+				{
+					if (const auto inner = TryEvalStaticTargetBool(expr->first.get()))
+						return !*inner;
+					return std::nullopt;
+				}
+				if (expr->kind == Expr::Kind::Binary && expr->first && expr->second)
+				{
+					// Only short-circuit when the left operand is itself a pure static boolean;
+					// never skip a runtime left operand that may have side effects.
+					if (expr->text == "&&")
+					{
+						if (const auto lhs = TryEvalStaticTargetBool(expr->first.get()))
+						{
+							if (!*lhs)
+								return false;
+							return TryEvalStaticTargetBool(expr->second.get());
+						}
+					}
+					else if (expr->text == "||")
+					{
+						if (const auto lhs = TryEvalStaticTargetBool(expr->first.get()))
+						{
+							if (*lhs)
+								return true;
+							return TryEvalStaticTargetBool(expr->second.get());
+						}
+					}
+					return std::nullopt;
+				}
+				if (expr->kind == Expr::Kind::Conditional && expr->first && expr->second
+				    && expr->third)
+				{
+					if (const auto cond = TryEvalStaticTargetBool(expr->first.get()))
+						return TryEvalStaticTargetBool(*cond ? expr->second.get() : expr->third.get());
+					return std::nullopt;
+				}
+				return std::nullopt;
+			}
+
+			BranchHint ExtractExprBranchHint(const Expr* expr) const
+			{
+				if (!expr)
+					return BranchHint::None;
+				if (const ExpressionInfo* info = m_semantics.Get(expr);
+				    info && info->type.is_secret)
+					return BranchHint::None;
+				if (IsHintCall(expr, "likely"))
+					return BranchHint::Likely;
+				if (IsHintCall(expr, "unlikely"))
+					return BranchHint::Unlikely;
+				if (expr->kind == Expr::Kind::Unary && expr->text == "!" && expr->first)
+					return FlipBranchHint(ExtractExprBranchHint(expr->first.get()));
+				return BranchHint::None;
+			}
+
+			void AttachBranchWeights(
+				LLVMValueRef  br_inst,
+				std::uint32_t true_weight,
+				std::uint32_t false_weight
+			)
+			{
+				if (!br_inst || !LLVM().LLVMIsAInstruction(br_inst))
+					return;
+				LLVMTypeRef     i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVMMetadataRef ops[3] = {
+					LLVM().LLVMMDStringInContext2(m_context.get(), "branch_weights", 14),
+					LLVM().LLVMValueAsMetadata(LLVM().LLVMConstInt(i32_ty, true_weight, false)),
+					LLVM().LLVMValueAsMetadata(LLVM().LLVMConstInt(i32_ty, false_weight, false)),
+				};
+				LLVMMetadataRef md = LLVM().LLVMMDNodeInContext2(m_context.get(), ops, 3);
+				const unsigned  prof_kind =
+					LLVM().LLVMGetMDKindIDInContext(m_context.get(), "prof", 4);
+				LLVM().LLVMSetMetadata(
+					br_inst,
+					prof_kind,
+					LLVM().LLVMMetadataAsValue(m_context.get(), md)
+				);
+			}
+
+			void ApplyBranchHint(LLVMValueRef br_inst, BranchHint hint)
+			{
+				if (hint == BranchHint::Likely)
+					AttachBranchWeights(br_inst, kBranchWeightHot, kBranchWeightCold);
+				else if (hint == BranchHint::Unlikely)
+					AttachBranchWeights(br_inst, kBranchWeightCold, kBranchWeightHot);
+			}
+
+			LLVMMetadataRef CreateNoUnrollLoopMetadata()
+			{
+				LLVMMetadataRef temp = LLVM().LLVMTemporaryMDNode(m_context.get(), nullptr, 0);
+				LLVMMetadataRef disable_str = LLVM().LLVMMDStringInContext2(
+					m_context.get(),
+					"llvm.loop.unroll.disable",
+					24
+				);
+				LLVMMetadataRef disable_node =
+					LLVM().LLVMMDNodeInContext2(m_context.get(), &disable_str, 1);
+				LLVMMetadataRef ops[2]  = {temp, disable_node};
+				LLVMMetadataRef loop_id = LLVM().LLVMMDNodeInContext2(m_context.get(), ops, 2);
+				LLVM().LLVMMetadataReplaceAllUsesWith(temp, loop_id);
+				return loop_id;
+			}
+
+			void AttachLoopMetadata(LLVMValueRef br_inst, LLVMMetadataRef loop_md)
+			{
+				if (!br_inst || !loop_md || !LLVM().LLVMIsAInstruction(br_inst))
+					return;
+				const unsigned loop_kind =
+					LLVM().LLVMGetMDKindIDInContext(m_context.get(), "llvm.loop", 9);
+				LLVM().LLVMSetMetadata(
+					br_inst,
+					loop_kind,
+					LLVM().LLVMMetadataAsValue(m_context.get(), loop_md)
+				);
+			}
+
+			bool CanUseInboundsSeqGep(const Expr* seq_expr, const Type& seq_type) const
+			{
+				return !m_current_function_has_unsafe && seq_type.kind != Type::Kind::Pointer
+				    && !InvolvesRawPointerDereference(seq_expr);
+			}
+
+			LLVMValueRef EmitSimdMismatch16Core(
+				LLVMValueRef va,
+				LLVMValueRef vb,
+				bool         is_secret = false
+			)
+			{
+				const bool is_big_endian =
+					m_target_data && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian;
+				LLVMTypeRef i1ty  = LLVM().LLVMInt1TypeInContext(m_context.get());
+				LLVMTypeRef i32ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVMValueRef neq =
+					LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntNE, va, vb, "simd.neq");
+				if (IsAArch64Target() && !is_big_endian)
+				{
+					// NEON nibble-pack: sext <16 x i1> -> <16 x i8> (0xFF per mismatch),
+					// bitcast to <8 x i16>, logical shift right by 4, truncate to <8 x i8>
+					// (lowers to a single `shrn`), bitcast to i64, then `cttz(word) >> 2`.
+					LLVMTypeRef i8ty   = LLVM().LLVMInt8TypeInContext(m_context.get());
+					LLVMTypeRef i16ty  = LLVM().LLVMIntTypeInContext(m_context.get(), 16);
+					LLVMTypeRef i64ty  = LLVM().LLVMInt64TypeInContext(m_context.get());
+					LLVMTypeRef v16i8  = LLVM().LLVMVectorType(i8ty, 16);
+					LLVMTypeRef v8i16  = LLVM().LLVMVectorType(i16ty, 8);
+					LLVMTypeRef v8i8   = LLVM().LLVMVectorType(i8ty, 8);
+					LLVMValueRef m8    = LLVM().LLVMBuildSExt(m_builder.get(), neq, v16i8, "simd.m8");
+					LLVMValueRef m16   = LLVM().LLVMBuildBitCast(m_builder.get(), m8, v8i16, "simd.m16");
+					LLVMValueRef sh4   = EmitVecSplat(LLVM().LLVMConstInt(i16ty, 4, false), 8, "simd.sh4");
+					LLVMValueRef shr   = LLVM().LLVMBuildLShr(m_builder.get(), m16, sh4, "simd.shr");
+					LLVMValueRef pack8 = LLVM().LLVMBuildTrunc(m_builder.get(), shr, v8i8, "simd.shrn");
+					LLVMValueRef word  = LLVM().LLVMBuildBitCast(m_builder.get(), pack8, i64ty, "simd.w64");
+					LLVMValueRef ctz64 = EmitIntrinsicCall(
+						"llvm.cttz.i64",
+						i64ty,
+						{i64ty, i1ty},
+						{word, LLVM().LLVMConstInt(i1ty, 0, false)},
+						"simd.ctz64"
+					);
+					LLVMValueRef idx64 = LLVM().LLVMBuildLShr(
+						m_builder.get(),
+						ctz64,
+						LLVM().LLVMConstInt(i64ty, 2, false),
+						"simd.idx64"
+					);
+					return LLVM().LLVMBuildTrunc(m_builder.get(), idx64, i32ty, "simd.mismatch");
+				}
+				LLVMTypeRef  i16ty = LLVM().LLVMIntTypeInContext(m_context.get(), 16);
+				LLVMValueRef mask  = LLVM().LLVMBuildBitCast(m_builder.get(), neq, i16ty, "simd.mask");
+				if (is_secret)
+				{
+					// Embed a guaranteed-nonzero sentinel bit at position 16 (LE) or bit 15
+					// after shifting mask into upper 16 bits (BE), so `cttz.i32`/`ctlz.i32`
+					// with `is_zero_poison = true` never emits a zero-check branch even on
+					// x86-64 without BMI (`bsf` alone is branch-free).
+					LLVMValueRef mask32 =
+						LLVM().LLVMBuildZExt(m_builder.get(), mask, i32ty, "simd.mask32");
+					LLVMValueRef guarded = nullptr;
+					const char*  intr    = is_big_endian ? "llvm.ctlz.i32" : "llvm.cttz.i32";
+					if (is_big_endian)
+					{
+						LLVMValueRef shifted = LLVM().LLVMBuildShl(
+							m_builder.get(),
+							mask32,
+							LLVM().LLVMConstInt(i32ty, 16, false),
+							"simd.mask32.hi"
+						);
+						guarded = LLVM().LLVMBuildOr(
+							m_builder.get(),
+							shifted,
+							LLVM().LLVMConstInt(i32ty, std::uint64_t{1} << 15, false),
+							"simd.mask32.nz"
+						);
+					}
+					else
+					{
+						guarded = LLVM().LLVMBuildOr(
+							m_builder.get(),
+							mask32,
+							LLVM().LLVMConstInt(i32ty, std::uint64_t{1} << 16, false),
+							"simd.mask32.nz"
+						);
+					}
+					return EmitIntrinsicCall(
+						intr,
+						i32ty,
+						{i32ty, i1ty},
+						{guarded, LLVM().LLVMConstInt(i1ty, 1, false)},
+						is_big_endian ? "simd.clz32.ct" : "simd.ctz32.ct"
+					);
+				}
+				const char*  intrinsic_name = is_big_endian ? "llvm.ctlz.i16" : "llvm.cttz.i16";
+				LLVMValueRef cnt16          = EmitIntrinsicCall(
+                    intrinsic_name,
+                    i16ty,
+                    {i16ty, i1ty},
+                    {mask, LLVM().LLVMConstInt(i1ty, 0, false)},
+                    is_big_endian ? "simd.clz16" : "simd.ctz16"
+                );
+				return LLVM().LLVMBuildZExt(m_builder.get(), cnt16, i32ty, "simd.mismatch");
 			}
 
 			LLVMValueRef EmitVecSplat(LLVMValueRef scalar, unsigned lanes, const char* name)
@@ -4461,6 +4793,12 @@ namespace Rhenium
 								return;
 							if (const ExpressionInfo* ei = m_semantics.Get(e))
 								scan_type_vec(scan_type_vec, ei->type);
+							if (IsUnshadowedBuiltinCall(m_semantics, e, "simd_mismatch_u8x32")
+							    && 256u > max_vec_bits)
+								max_vec_bits = 256u;
+							else if (IsUnshadowedBuiltinCall(m_semantics, e, "simd_mismatch_u8x16")
+							         && 128u > max_vec_bits)
+								max_vec_bits = 128u;
 							self(self, e->first.get());
 							self(self, e->second.get());
 							self(self, e->third.get());
@@ -4661,7 +4999,11 @@ namespace Rhenium
 							);
 						if (!symbol.is_imported)
 						{
-							if (requires_extra_features)
+							if (function.is_cold || function.is_noinline)
+							{
+								AddAttribute(value, LLVMAttributeFunctionIndex, "noinline");
+							}
+							else if (requires_extra_features)
 							{
 								// Preserve `noinline` whenever the function requires ISA
 								// features not enabled in the baseline target so LLVM never
@@ -4677,10 +5019,15 @@ namespace Rhenium
 							}
 						}
 					}
-					else if (!symbol.is_imported && function.is_inline)
+					else if (!symbol.is_imported)
 					{
-						AddAttribute(value, LLVMAttributeFunctionIndex, "alwaysinline");
+						if (function.is_cold || function.is_noinline)
+							AddAttribute(value, LLVMAttributeFunctionIndex, "noinline");
+						else if (function.is_inline)
+							AddAttribute(value, LLVMAttributeFunctionIndex, "alwaysinline");
 					}
+					if (function.is_cold)
+						AddAttribute(value, LLVMAttributeFunctionIndex, "cold");
 				};
 				for (const auto& iface: m_semantics.imported_modules)
 					if (iface && iface->module)
@@ -4832,6 +5179,199 @@ namespace Rhenium
 				return false;
 			}
 
+			bool IsTailSliceSelfAssign(const Stmt& stmt, const void* sym) const
+			{
+				if (stmt.kind != Stmt::Kind::Assignment || stmt.operation != "="
+				    || !stmt.condition || !stmt.expression)
+					return false;
+				if (stmt.condition->kind != Expr::Kind::Name)
+					return false;
+				const ExpressionInfo* lhs_info = m_semantics.Get(stmt.condition.get());
+				if (!lhs_info || lhs_info->symbol != sym)
+					return false;
+				const Expr& rhs = *stmt.expression;
+				if (rhs.kind != Expr::Kind::Index || !rhs.first
+				    || rhs.first->kind != Expr::Kind::Name || !rhs.second
+				    || rhs.second->kind != Expr::Kind::Range || rhs.second->text != ".."
+				    || !rhs.second->first || !rhs.second->second)
+					return false;
+				const ExpressionInfo* base_info = m_semantics.Get(rhs.first.get());
+				if (!base_info || base_info->symbol != sym)
+					return false;
+				const Expr& hi = *rhs.second->second;
+				if (hi.kind != Expr::Kind::Member || hi.text != "len" || !hi.first
+				    || hi.first->kind != Expr::Kind::Name)
+					return false;
+				const ExpressionInfo* hi_base_info = m_semantics.Get(hi.first.get());
+				return hi_base_info && hi_base_info->symbol == sym;
+			}
+
+			void AnalyzeTailSliceCursors(
+				const Stmt*                      body,
+				std::unordered_set<const void*>& out_tail_vars
+			) const
+			{
+				out_tail_vars.clear();
+				if (!body || m_di_builder || m_current_function_has_unsafe)
+					return;
+				LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+				if (LLVM().LLVMABISizeOfType(m_target_data.get(), ptr_ty) != 8)
+					return;
+
+				bool                                          has_goto_or_label = false;
+				std::unordered_set<const void*>               candidates;
+				std::unordered_set<const void*>               disqualified;
+				std::unordered_map<const void*, std::size_t>  tail_updates;
+
+				auto scan_expr = [&](auto&& self, const Expr* e) -> void
+				{
+					if (!e)
+						return;
+					if (e->kind == Expr::Kind::Unary && e->text == "&" && e->first)
+					{
+						if (const void* root = CallArgRootSymbol(e->first.get()))
+							disqualified.insert(root);
+					}
+					else if (e->kind == Expr::Kind::Call)
+					{
+						const auto rc = m_semantics.resolved_calls.find(e);
+						if (rc != m_semantics.resolved_calls.end())
+						{
+							const auto fit = m_semantics.functions.find(rc->second);
+							if (fit != m_semantics.functions.end())
+							{
+								const std::size_t n = std::min(
+									e->arguments.size(),
+									fit->second.parameters.size()
+								);
+								for (std::size_t i = 0; i < n; ++i)
+								{
+									if (fit->second.parameters[i].out)
+									{
+										if (const void* root =
+										        CallArgRootSymbol(e->arguments[i].get()))
+											disqualified.insert(root);
+									}
+								}
+							}
+							else
+							{
+								for (const auto& arg: e->arguments)
+									if (const void* root = CallArgRootSymbol(arg.get()))
+										disqualified.insert(root);
+							}
+						}
+						else
+						{
+							const ExpressionInfo* ci = m_semantics.Get(e);
+							if (!ci || (!ci->is_builtin_call && !ci->is_type_conversion))
+							{
+								// Conservatively allow known read-only builtins (vload/vstore/
+								// load_le*/store_le*/prefetch_*/raw_ptr/declassify/ct_select/
+								// simd_mismatch_*); disqualify any other unresolved call.
+								const bool known_non_out_builtin =
+									e->first && e->first->kind == Expr::Kind::Name
+									&& (IsHostedIOFunction(e->first->text)
+									    || e->first->text == "vload"
+									    || e->first->text == "vload_bytes"
+									    || e->first->text == "vload_partial"
+									    || e->first->text == "vstore"
+									    || e->first->text == "vstore_bytes"
+									    || e->first->text == "vstore_partial"
+									    || e->first->text == "load_le16"
+									    || e->first->text == "load_le32"
+									    || e->first->text == "load_le64"
+									    || e->first->text == "load_be16"
+									    || e->first->text == "load_be32"
+									    || e->first->text == "load_be64"
+									    || e->first->text == "store_le16"
+									    || e->first->text == "store_le32"
+									    || e->first->text == "store_le64"
+									    || e->first->text == "store_be16"
+									    || e->first->text == "store_be32"
+									    || e->first->text == "store_be64"
+									    || e->first->text == "prefetch_read"
+									    || e->first->text == "prefetch_write"
+									    || e->first->text == "raw_ptr"
+									    || e->first->text == "declassify"
+									    || e->first->text == "ct_select");
+								if (!known_non_out_builtin)
+									for (const auto& arg: e->arguments)
+										if (const void* root = CallArgRootSymbol(arg.get()))
+											disqualified.insert(root);
+							}
+						}
+					}
+					self(self, e->first.get());
+					self(self, e->second.get());
+					self(self, e->third.get());
+					for (const auto& a: e->arguments)
+						self(self, a.get());
+					for (const auto& it: e->initializers)
+						self(self, it.value.get());
+				};
+
+				auto scan_stmt = [&](auto&& self, const Stmt* s) -> void
+				{
+					if (!s)
+						return;
+					if (s->kind == Stmt::Kind::Goto || s->kind == Stmt::Kind::Label
+					    || s->kind == Stmt::Kind::Defer)
+					{
+						has_goto_or_label = true;
+						return;
+					}
+					if (s->kind == Stmt::Kind::Variable && !s->is_const && s->expression
+					    && !s->array_extent)
+					{
+						const Type ty = ResolveStatementType(*s);
+						if (ty.kind == Type::Kind::Slice && ty.element
+						    && ty.element->kind == Type::Kind::Integer
+						    && ty.element->bit_width == 8 && !ty.is_secret
+						    && !ty.element->is_secret)
+							candidates.insert(static_cast<const void*>(s));
+					}
+					if (s->kind == Stmt::Kind::Assignment && s->condition)
+					{
+						if (s->condition->kind != Expr::Kind::Index)
+						{
+							if (const void* root = CallArgRootSymbol(s->condition.get()))
+							{
+								if (IsTailSliceSelfAssign(*s, root))
+									++tail_updates[root];
+								else
+									disqualified.insert(root);
+							}
+						}
+					}
+					scan_expr(scan_expr, s->array_extent.get());
+					scan_expr(scan_expr, s->expression.get());
+					scan_expr(scan_expr, s->condition.get());
+					scan_expr(scan_expr, s->decreases.get());
+					for (const auto& inv: s->invariants)
+						scan_expr(scan_expr, inv.get());
+					for (const auto& pat: s->patterns)
+						scan_expr(scan_expr, pat.get());
+					self(self, s->initializer.get());
+					self(self, s->iteration.get());
+					self(self, s->then_branch.get());
+					self(self, s->else_branch.get());
+					for (const auto& c: s->statements)
+						self(self, c.get());
+					for (const auto& a: s->arms)
+						self(self, a.get());
+				};
+
+				scan_stmt(scan_stmt, body);
+				if (has_goto_or_label)
+					return;
+				for (const void* sym: candidates)
+				{
+					if (disqualified.count(sym) == 0 && tail_updates[sym] >= 1)
+						out_tail_vars.insert(sym);
+				}
+			}
+
 			struct CountedAscendingCForInfo
 			{
 				const void* iv_symbol  = nullptr;
@@ -4861,9 +5401,11 @@ namespace Rhenium
 				const Type& iv_type = type_it->second;
 
 				// Condition must be `i < limit` or `limit > i` on the same concrete integer type.
-				const Expr& cond = *statement.condition;
-				if (cond.kind != Expr::Kind::Binary || !cond.first || !cond.second)
+				const Expr* cond_ptr = UnwrapBranchHints(statement.condition.get());
+				if (!cond_ptr || cond_ptr->kind != Expr::Kind::Binary || !cond_ptr->first
+				    || !cond_ptr->second)
 					return std::nullopt;
+				const Expr& cond = *cond_ptr;
 				const Expr* iv_cond_expr = nullptr;
 				const Expr* limit_expr   = nullptr;
 				if (cond.text == "<")
@@ -5726,7 +6268,9 @@ namespace Rhenium
 						LLVMBasicBlockRef next_bb = LLVM().LLVMAppendBasicBlockInContext(
 							m_context.get(), wrapper_fn, next_name
 						);
-						LLVM().LLVMBuildCondBr(m_builder.get(), ok_cond, next_bb, fail_bb);
+						LLVMValueRef br =
+							LLVM().LLVMBuildCondBr(m_builder.get(), ok_cond, next_bb, fail_bb);
+						AttachBranchWeights(br, kBranchWeightHot, kBranchWeightCold);
 						LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), next_bb);
 					};
 
@@ -7348,6 +7892,13 @@ namespace Rhenium
 								}
 							case Expr::Kind::Call:
 								{
+									// Unwrap pure branch hints (`likely`/`unlikely`) in contracts.
+									if ((IsUnshadowedBuiltinCall(m_semantics, &expr, "likely")
+									     || IsUnshadowedBuiltinCall(m_semantics, &expr, "unlikely"))
+									    && expr.arguments.size() == 1 && expr.arguments[0])
+									{
+										return eval_expr(*expr.arguments[0], expected_ty, env);
+									}
 									// Support ONLY explicit scalar/enum/refinement type
 									// conversions (e.g., `usize(w) * usize(h) <= dst.len`).
 									// Fail closed on ALL builtins (`popcnt32`, `ctz32`, ...)
@@ -8485,6 +9036,7 @@ namespace Rhenium
 				m_scopes.clear();
 				m_local_var_symbols.clear();
 				m_escaped_local_symbols.clear();
+				m_tail_slice_vars.clear();
 				m_break_targets.clear();
 				m_continue_targets.clear();
 				m_label_blocks.clear();
@@ -8520,6 +9072,7 @@ namespace Rhenium
 					m_local_var_symbols,
 					m_escaped_local_symbols
 				);
+				AnalyzeTailSliceCursors(function.body.get(), m_tail_slice_vars);
 				if (function.body && function.body->kind == Stmt::Kind::Block)
 					for (const auto& statement: function.body->statements)
 						if (statement->kind == Stmt::Kind::Label)
@@ -8667,6 +9220,7 @@ namespace Rhenium
 							}
 						}
 					}
+					local.symbol = parameter.symbol;
 					m_scopes.back().locals.emplace(parameter.name, local);
 				}
 
@@ -8858,7 +9412,9 @@ namespace Rhenium
 					m_current_function,
 					"allocation.ready"
 				);
-				LLVM().LLVMBuildCondBr(m_builder.get(), available, success, failure);
+				LLVMValueRef alloc_br =
+					LLVM().LLVMBuildCondBr(m_builder.get(), available, success, failure);
+				AttachBranchWeights(alloc_br, kBranchWeightHot, kBranchWeightCold);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), failure);
 				if (statement.else_branch)
 				{
@@ -8992,12 +9548,58 @@ namespace Rhenium
 										);
 									}
 								}
+								dyn.symbol                             = static_cast<const void*>(&statement);
 								m_scopes.back().locals[statement.name] = dyn;
 								break;
 							}
+							const void* var_sym = static_cast<const void*>(&statement);
+							if (m_tail_slice_vars.count(var_sym) != 0 && statement.expression)
+							{
+								Value        initializer = EmitExpression(*statement.expression);
+								LLVMValueRef init_ptr    = SequencePointer(initializer);
+								LLVMValueRef init_len    = SequenceLength(initializer);
+								if (init_ptr && init_len)
+								{
+									LLVMTypeRef i8_ty =
+										LLVM().LLVMInt8TypeInContext(m_context.get());
+									Local local;
+									local.type            = type;
+									local.symbol          = var_sym;
+									local.is_const        = false;
+									local.is_tail_slice   = true;
+									local.tail_symbol     = var_sym;
+									local.address         = CreateAlloca(
+                                        Type::Pointer(*type.element, type.is_const),
+                                        statement.name + ".ptr"
+                                    );
+									local.tail_init_ptr   = init_ptr;
+									local.tail_init_len   = init_len;
+									local.tail_end_ptr    = LLVM().LLVMBuildInBoundsGEP2(
+                                        m_builder.get(),
+                                        i8_ty,
+                                        init_ptr,
+                                        &init_len,
+                                        1,
+                                        (statement.name + ".end").c_str()
+                                    );
+									local.tail_init_store = LLVM().LLVMBuildStore(
+										m_builder.get(),
+										init_ptr,
+										local.address
+									);
+									m_scopes.back().locals[statement.name] = std::move(local);
+									break;
+								}
+							}
 							Local local;
 							local.type     = type;
+							local.symbol   = var_sym;
 							local.is_const = statement.is_const;
+							if (statement.is_const && statement.expression
+							    && type.IsConcreteInteger() && !type.is_signed && !type.is_secret
+							    && type.bit_width == 64)
+								local.const_u64_value =
+									TryEvalPureUnsignedConst(statement.expression.get());
 							local.address  = CreateAlloca(type, statement.name);
 							EmitDebugLocalDeclare(statement.name, type, local.address, statement.span);
 							if (statement.expression)
@@ -9040,6 +9642,60 @@ namespace Rhenium
 								if (statement.expression)
 									EmitExpression(*statement.expression);
 								break;
+							}
+							if (statement.condition && statement.condition->kind == Expr::Kind::Name)
+							{
+								const ExpressionInfo* lhs_ei =
+									m_semantics.Get(statement.condition.get());
+								const Local* tail_local = LookupLocal(
+									statement.condition->text,
+									lhs_ei ? lhs_ei->symbol : nullptr
+								);
+								if (tail_local && tail_local->is_tail_slice && tail_local->address
+								    && IsTailSliceSelfAssign(statement, tail_local->tail_symbol))
+								{
+									Value step_val =
+										EmitExpression(*statement.expression->second->first);
+									LLVMTypeRef usize_ty =
+										LLVM().LLVMInt64TypeInContext(m_context.get());
+									LLVMValueRef step_i64 = step_val.value;
+									if (step_i64
+									    && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(step_i64))
+									           == LLVMIntegerTypeKind
+									    && LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(step_i64))
+									           != 64)
+										step_i64 = LLVM().LLVMBuildIntCast2(
+											m_builder.get(),
+											step_i64,
+											usize_ty,
+											false,
+											"tail.step"
+										);
+									LLVMTypeRef ptr_ty =
+										LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+									LLVMTypeRef i8_ty =
+										LLVM().LLVMInt8TypeInContext(m_context.get());
+									LLVMValueRef cur_ptr = LLVM().LLVMBuildLoad2(
+										m_builder.get(),
+										ptr_ty,
+										tail_local->address,
+										"tail.cur"
+									);
+									LLVMValueRef next_ptr = LLVM().LLVMBuildInBoundsGEP2(
+										m_builder.get(),
+										i8_ty,
+										cur_ptr,
+										&step_i64,
+										1,
+										"tail.next"
+									);
+									LLVM().LLVMBuildStore(
+										m_builder.get(),
+										next_ptr,
+										tail_local->address
+									);
+									break;
+								}
 							}
 							if (statement.condition && statement.condition->kind == Expr::Kind::Index
 							    && statement.condition->first && statement.condition->second)
@@ -9287,7 +9943,12 @@ namespace Rhenium
 						if (!m_continue_targets.empty())
 						{
 							EmitCleanupsToDepth(m_continue_targets.back().scope_depth);
-							LLVM().LLVMBuildBr(m_builder.get(), m_continue_targets.back().block);
+							LLVMValueRef cont_br = LLVM().LLVMBuildBr(
+								m_builder.get(),
+								m_continue_targets.back().block
+							);
+							if (m_continue_targets.back().loop_md)
+								AttachLoopMetadata(cont_br, m_continue_targets.back().loop_md);
 						}
 						break;
 					case Stmt::Kind::Goto:
@@ -9459,10 +10120,9 @@ namespace Rhenium
 
 			void EmitIf(const Stmt& statement)
 			{
-				if (const ExpressionInfo* cond_info = m_semantics.Get(statement.condition.get());
-				    cond_info && cond_info->comptime_bool.has_value())
+				if (const auto static_cond = TryEvalStaticTargetBool(statement.condition.get()))
 				{
-					if (*cond_info->comptime_bool)
+					if (*static_cond)
 					{
 						if (statement.then_branch)
 							EmitStatement(*statement.then_branch);
@@ -9473,7 +10133,6 @@ namespace Rhenium
 					}
 					return;
 				}
-				Value             condition  = EmitExpression(*statement.condition);
 				LLVMBasicBlockRef then_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
@@ -9489,7 +10148,7 @@ namespace Rhenium
 					m_current_function,
 					"if.end"
 				);
-				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
+				EmitBranchOnBool(*statement.condition, then_block, else_block, BranchHint::None);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
 				if (statement.then_branch)
 					EmitStatement(*statement.then_branch);
@@ -9505,6 +10164,9 @@ namespace Rhenium
 
 			void EmitWhile(const Stmt& statement)
 			{
+				if (const auto static_cond = TryEvalStaticTargetBool(statement.condition.get());
+				    static_cond && !*static_cond)
+					return;
 				LLVMBasicBlockRef condition_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
@@ -9520,19 +10182,26 @@ namespace Rhenium
 					m_current_function,
 					"while.end"
 				);
+				LLVMMetadataRef loop_md =
+					statement.no_unroll ? CreateNoUnrollLoopMetadata() : nullptr;
 				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
-				Value condition = EmitExpression(*statement.condition);
-				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, body_block, end_block);
+				EmitBranchOnBool(*statement.condition, body_block, end_block, BranchHint::None);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
-				m_break_targets.push_back(BranchTarget{end_block, m_scopes.size()});
-				m_continue_targets.push_back(BranchTarget{condition_block, m_scopes.size()});
+				m_break_targets.push_back(BranchTarget{end_block, m_scopes.size(), nullptr});
+				m_continue_targets.push_back(
+					BranchTarget{condition_block, m_scopes.size(), loop_md}
+				);
 				if (statement.then_branch)
 					EmitStatement(*statement.then_branch);
 				m_continue_targets.pop_back();
 				m_break_targets.pop_back();
 				if (!IsTerminated(m_builder.get()))
-					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				{
+					LLVMValueRef latch_br = LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+					if (loop_md)
+						AttachLoopMetadata(latch_br, loop_md);
+				}
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 			}
 
@@ -9623,15 +10292,14 @@ namespace Rhenium
 					range_global_key = statement.expression->text;
 				const std::size_t outer_scope_depth = m_scopes.size();
 				PushScope(statement.then_branch ? statement.then_branch->span : statement.span);
-				m_scopes.back().locals[statement.name] = Local{
-					element_type,
-					element_address,
-					nullptr,
-					nullptr,
-					true,
-					allow_inbounds,
-					std::move(range_global_key)
-				};
+				Local range_local;
+				range_local.type             = element_type;
+				range_local.address          = element_address;
+				range_local.symbol           = static_cast<const void*>(&statement);
+				range_local.is_const         = true;
+				range_local.is_range_element = allow_inbounds;
+				range_local.range_global_key = std::move(range_global_key);
+				m_scopes.back().locals[statement.name] = std::move(range_local);
 				EmitDebugLocalDeclare(statement.name, element_type, element_address, statement.span);
 				m_break_targets.push_back(BranchTarget{end_block, outer_scope_depth});
 				m_continue_targets.push_back(BranchTarget{latch_block, outer_scope_depth});
@@ -9654,6 +10322,8 @@ namespace Rhenium
 				if (LLVM().LLVMIsAInstruction(next))
 					LLVM().LLVMSetNUW(next, 1);
 				LLVM().LLVMBuildStore(m_builder.get(), next, index_address);
+				LLVMMetadataRef loop_md =
+					statement.no_unroll ? CreateNoUnrollLoopMetadata() : nullptr;
 				if (use_guarded)
 				{
 					LLVMValueRef latch_test = LLVM().LLVMBuildICmp(
@@ -9663,11 +10333,20 @@ namespace Rhenium
 						length,
 						"for.latch.test"
 					);
-					LLVM().LLVMBuildCondBr(m_builder.get(), latch_test, body_block, end_block);
+					LLVMValueRef latch_br = LLVM().LLVMBuildCondBr(
+						m_builder.get(),
+						latch_test,
+						body_block,
+						end_block
+					);
+					if (loop_md)
+						AttachLoopMetadata(latch_br, loop_md);
 				}
 				else
 				{
-					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+					LLVMValueRef latch_br = LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+					if (loop_md)
+						AttachLoopMetadata(latch_br, loop_md);
 				}
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 			}
@@ -9677,6 +10356,16 @@ namespace Rhenium
 				PushScope(statement.span);
 				if (statement.initializer)
 					EmitStatement(*statement.initializer);
+				if (statement.condition && !StatementContainsLabel(statement.then_branch.get())
+				    && !StatementContainsLabel(statement.iteration.get()))
+				{
+					if (const auto static_cond = TryEvalStaticTargetBool(statement.condition.get());
+					    static_cond.has_value() && !*static_cond)
+					{
+						PopScope();
+						return;
+					}
+				}
 				const std::size_t loop_scope_depth = m_scopes.size();
 
 				// For a unit-stride ascending counted loop `for (T i = start; i < limit; i += 1)`
@@ -9719,6 +10408,10 @@ namespace Rhenium
 								m_current_function,
 								"cfor.end"
 							);
+							const BranchHint cond_hint =
+								ExtractExprBranchHint(statement.condition.get());
+							LLVMMetadataRef loop_md =
+								statement.no_unroll ? CreateNoUnrollLoopMetadata() : nullptr;
 							LLVMValueRef init_cond = LLVM().LLVMBuildICmp(
 								m_builder.get(),
 								counted->iv_type.is_signed ? LLVMIntSLT : LLVMIntULT,
@@ -9726,12 +10419,13 @@ namespace Rhenium
 								limit_val,
 								"cfor.init.lt"
 							);
-							LLVM().LLVMBuildCondBr(
+							LLVMValueRef init_br = LLVM().LLVMBuildCondBr(
 								m_builder.get(),
 								init_cond,
 								body_block,
 								end_block
 							);
+							ApplyBranchHint(init_br, cond_hint);
 
 							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), body_block);
 							m_break_targets.push_back(BranchTarget{end_block, loop_scope_depth});
@@ -9762,12 +10456,15 @@ namespace Rhenium
 									limit_val,
 									"cfor.latch.ne"
 								);
-								LLVM().LLVMBuildCondBr(
+								LLVMValueRef latch_br = LLVM().LLVMBuildCondBr(
 									m_builder.get(),
 									latch_cond,
 									body_block,
 									end_block
 								);
+								ApplyBranchHint(latch_br, cond_hint);
+								if (loop_md)
+									AttachLoopMetadata(latch_br, loop_md);
 							}
 
 							LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
@@ -9797,12 +10494,13 @@ namespace Rhenium
 					m_current_function,
 					"cfor.end"
 				);
+				LLVMMetadataRef loop_md =
+					statement.no_unroll ? CreateNoUnrollLoopMetadata() : nullptr;
 				LLVM().LLVMBuildBr(m_builder.get(), condition_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), condition_block);
 				if (statement.condition)
 				{
-					Value condition = EmitExpression(*statement.condition);
-					LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, body_block, end_block);
+					EmitBranchOnBool(*statement.condition, body_block, end_block, BranchHint::None);
 				}
 				else
 					LLVM().LLVMBuildBr(m_builder.get(), body_block);
@@ -9821,7 +10519,11 @@ namespace Rhenium
 				if (statement.iteration)
 					EmitStatement(*statement.iteration);
 				if (!IsTerminated(m_builder.get()))
-					LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+				{
+					LLVMValueRef latch_br = LLVM().LLVMBuildBr(m_builder.get(), condition_block);
+					if (loop_md)
+						AttachLoopMetadata(latch_br, loop_md);
+				}
 
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), end_block);
 				PopScope();
@@ -9921,6 +10623,7 @@ namespace Rhenium
 							Local local;
 							local.type     = arm_info->payload_type;
 							local.address  = binding_addr;
+							local.symbol   = arm_info->binding_symbol;
 							local.is_const = true;
 							m_scopes.back().locals[arm_info->binding_name] = local;
 							EmitDebugLocalDeclare(
@@ -10294,9 +10997,26 @@ namespace Rhenium
 			{
 				Value result;
 				result.type        = type;
-				const Local* local = LookupLocal(expression.text);
+				const ExpressionInfo* name_info = m_semantics.Get(&expression);
+				const Local*          local =
+					LookupLocal(expression.text, name_info ? name_info->symbol : nullptr);
 				if (local)
 				{
+					if (type.kind == Type::Kind::Slice && local->is_tail_slice && local->address)
+					{
+						LLVMTypeRef ptr_ty =
+							LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+						result.value = LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							ptr_ty,
+							local->address,
+							expression.text.c_str()
+						);
+						result.address      = nullptr;
+						result.length       = nullptr;
+						result.tail_end_ptr = local->tail_end_ptr;
+						return result;
+					}
 					result.address = local->address;
 					if (type.kind == Type::Kind::Slice)
 					{
@@ -10757,10 +11477,250 @@ namespace Rhenium
 				return result;
 			}
 
+			std::optional<std::uint64_t> TryEvalPureUnsignedConst(const Expr* expr) const
+			{
+				if (!expr)
+					return std::nullopt;
+				const ExpressionInfo* info = m_semantics.Get(expr);
+				if (!info || info->type.is_secret || info->signed_constant.known)
+					return std::nullopt;
+				if (expr->kind == Expr::Kind::Name)
+				{
+					if (const Local* loc = LookupLocal(expr->text, info->symbol))
+					{
+						if (!loc->is_const)
+							return std::nullopt;
+						if (loc->const_u64_value.has_value())
+							return loc->const_u64_value;
+						if (info->interval.known && info->interval.lower == info->interval.upper)
+							return info->interval.lower;
+						return std::nullopt;
+					}
+					if (m_semantics.globals.count(expr->text) != 0 && info->interval.known
+					    && info->interval.lower == info->interval.upper)
+						return info->interval.lower;
+					return std::nullopt;
+				}
+				if (!info->interval.known || info->interval.lower != info->interval.upper)
+					return std::nullopt;
+				if (expr->kind == Expr::Kind::Integer)
+					return info->interval.lower;
+				if (expr->kind == Expr::Kind::Member
+				    && m_semantics.resolved_globals.count(expr) != 0)
+					return info->interval.lower;
+				return std::nullopt;
+			}
+
+			Local* MatchTailSliceLenExpr(const Expr* expr)
+			{
+				if (!expr || expr->kind != Expr::Kind::Member || expr->text != "len"
+				    || !expr->first || expr->first->kind != Expr::Kind::Name)
+					return nullptr;
+				const ExpressionInfo* ei = m_semantics.Get(expr->first.get());
+				Local* local = LookupLocalMut(expr->first->text, ei ? ei->symbol : nullptr);
+				if (!local || !local->is_tail_slice || !local->address || !local->tail_end_ptr)
+					return nullptr;
+				if (!ei || ei->symbol != local->tail_symbol)
+					return nullptr;
+				return local;
+			}
+
+			LLVMValueRef GetOrCreateTailSliceLimit(Local& local, std::uint64_t k)
+			{
+				if (k <= 1)
+					return local.tail_end_ptr;
+				if (const auto it = local.tail_limits.find(k); it != local.tail_limits.end())
+					return it->second;
+				LLVMBasicBlockRef saved_bb = LLVM().LLVMGetInsertBlock(m_builder.get());
+				LLVM().LLVMPositionBuilderBefore(m_builder.get(), local.tail_init_store);
+				LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef  i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+				LLVMValueRef k_val  = LLVM().LLVMConstInt(i64_ty, k, false);
+				LLVMValueRef km1    = LLVM().LLVMConstInt(i64_ty, k - 1, false);
+				LLVMValueRef zero   = LLVM().LLVMConstInt(i64_ty, 0, false);
+				LLVMValueRef has_k  = LLVM().LLVMBuildICmp(
+					m_builder.get(),
+					LLVMIntUGE,
+					local.tail_init_len,
+					k_val,
+					"tail.has_k"
+				);
+				LLVMValueRef off_ok = LLVM().LLVMBuildSub(
+					m_builder.get(),
+					local.tail_init_len,
+					km1,
+					"tail.lim_off"
+				);
+				LLVMValueRef lim_off = LLVM().LLVMBuildSelect(
+					m_builder.get(),
+					has_k,
+					off_ok,
+					zero,
+					"tail.lim_sel"
+				);
+				LLVMValueRef lim_ptr = LLVM().LLVMBuildInBoundsGEP2(
+					m_builder.get(),
+					i8_ty,
+					local.tail_init_ptr,
+					&lim_off,
+					1,
+					"tail.limit"
+				);
+				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), saved_bb);
+				local.tail_limits.emplace(k, lim_ptr);
+				return lim_ptr;
+			}
+
+			std::optional<Value> TryEmitTailSliceLenCompare(
+				const Expr& expression,
+				const Type& type
+			)
+			{
+				if (type != Type::Bool() || !expression.first || !expression.second)
+					return std::nullopt;
+				const std::string& raw_op = expression.text;
+				if (raw_op != "==" && raw_op != "!=" && raw_op != "<" && raw_op != "<="
+				    && raw_op != ">" && raw_op != ">=")
+					return std::nullopt;
+				const ExpressionInfo* li = m_semantics.Get(expression.first.get());
+				const ExpressionInfo* ri = m_semantics.Get(expression.second.get());
+				if (!li || !ri || li->type.is_secret || ri->type.is_secret
+				    || !li->type.IsConcreteInteger() || !ri->type.IsConcreteInteger()
+				    || li->type.is_signed || ri->type.is_signed || li->type.bit_width != 64
+				    || ri->type.bit_width != 64)
+					return std::nullopt;
+
+				Local*                       local = nullptr;
+				std::optional<std::uint64_t> c_opt;
+				std::string                  op = raw_op;
+				if ((local = MatchTailSliceLenExpr(expression.first.get())) != nullptr)
+				{
+					c_opt = TryEvalPureUnsignedConst(expression.second.get());
+				}
+				else if ((local = MatchTailSliceLenExpr(expression.second.get())) != nullptr)
+				{
+					c_opt = TryEvalPureUnsignedConst(expression.first.get());
+					if (op == "<")
+						op = ">";
+					else if (op == "<=")
+						op = ">=";
+					else if (op == ">")
+						op = "<";
+					else if (op == ">=")
+						op = "<=";
+				}
+				if (!local || !c_opt.has_value())
+					return std::nullopt;
+
+				const std::uint64_t c = *c_opt;
+				LLVMTypeRef         i1_ty = LLVM().LLVMInt1TypeInContext(m_context.get());
+				LLVMTypeRef         ptr_ty =
+					LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+				auto emit_cur = [&]() -> LLVMValueRef
+				{
+					return LLVM().LLVMBuildLoad2(
+						m_builder.get(),
+						ptr_ty,
+						local->address,
+						"tail.cur"
+					);
+				};
+
+				LLVMValueRef cmp = nullptr;
+				if (op == "==" && c == 0)
+					cmp = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntEQ,
+						emit_cur(),
+						local->tail_end_ptr,
+						"tail.empty"
+					);
+				else if (op == "!=" && c == 0)
+					cmp = LLVM().LLVMBuildICmp(
+						m_builder.get(),
+						LLVMIntNE,
+						emit_cur(),
+						local->tail_end_ptr,
+						"tail.nonempty"
+					);
+				else if (op == ">=")
+				{
+					if (c == 0)
+						cmp = LLVM().LLVMConstInt(i1_ty, 1, false);
+					else
+					{
+						LLVMValueRef lim = GetOrCreateTailSliceLimit(*local, c);
+						cmp              = LLVM().LLVMBuildICmp(
+                            m_builder.get(),
+                            LLVMIntULT,
+                            emit_cur(),
+                            lim,
+                            "tail.ge"
+                        );
+					}
+				}
+				else if (op == ">")
+				{
+					if (c == std::numeric_limits<std::uint64_t>::max())
+						cmp = LLVM().LLVMConstInt(i1_ty, 0, false);
+					else
+					{
+						LLVMValueRef lim = GetOrCreateTailSliceLimit(*local, c + 1);
+						cmp              = LLVM().LLVMBuildICmp(
+                            m_builder.get(),
+                            LLVMIntULT,
+                            emit_cur(),
+                            lim,
+                            "tail.gt"
+                        );
+					}
+				}
+				else if (op == "<")
+				{
+					if (c == 0)
+						cmp = LLVM().LLVMConstInt(i1_ty, 0, false);
+					else
+					{
+						LLVMValueRef lim = GetOrCreateTailSliceLimit(*local, c);
+						cmp              = LLVM().LLVMBuildICmp(
+                            m_builder.get(),
+                            LLVMIntUGE,
+                            emit_cur(),
+                            lim,
+                            "tail.lt"
+                        );
+					}
+				}
+				else if (op == "<=")
+				{
+					if (c == std::numeric_limits<std::uint64_t>::max())
+						cmp = LLVM().LLVMConstInt(i1_ty, 1, false);
+					else
+					{
+						LLVMValueRef lim = GetOrCreateTailSliceLimit(*local, c + 1);
+						cmp              = LLVM().LLVMBuildICmp(
+                            m_builder.get(),
+                            LLVMIntUGE,
+                            emit_cur(),
+                            lim,
+                            "tail.le"
+                        );
+					}
+				}
+				if (!cmp)
+					return std::nullopt;
+				Value result;
+				result.type  = type;
+				result.value = cmp;
+				return result;
+			}
+
 			Value EmitBinary(const Expr& expression, const Type& type)
 			{
 				if (expression.text == "&&" || expression.text == "||")
 					return EmitShortCircuit(expression);
+				if (auto tail_cmp = TryEmitTailSliceLenCompare(expression, type))
+					return *tail_cmp;
 				Value left  = EmitExpression(*expression.first);
 				Value right = EmitExpression(*expression.second);
 				Value result;
@@ -11435,9 +12395,136 @@ namespace Rhenium
 				return nullptr;
 			}
 
-			Value EmitShortCircuit(const Expr& expression)
+			void EmitBranchOnBool(
+				const Expr&       expr,
+				LLVMBasicBlockRef true_bb,
+				LLVMBasicBlockRef false_bb,
+				BranchHint        inherited_hint
+			)
 			{
-				Value             left      = EmitExpression(*expression.first);
+				if (const auto static_cond = TryEvalStaticTargetBool(&expr))
+				{
+					LLVM().LLVMBuildBr(m_builder.get(), *static_cond ? true_bb : false_bb);
+					return;
+				}
+				BranchHint effective = ExtractExprBranchHint(&expr);
+				if (effective == BranchHint::None)
+					effective = inherited_hint;
+				if (const ExpressionInfo* info = m_semantics.Get(&expr);
+				    info && info->type.is_secret)
+					effective = BranchHint::None;
+				if (IsHintCall(&expr, "likely") || IsHintCall(&expr, "unlikely"))
+				{
+					EmitBranchOnBool(*expr.arguments[0], true_bb, false_bb, effective);
+					return;
+				}
+				if (expr.kind == Expr::Kind::Unary && expr.text == "!" && expr.first)
+				{
+					EmitBranchOnBool(*expr.first, false_bb, true_bb, FlipBranchHint(effective));
+					return;
+				}
+				if (expr.kind == Expr::Kind::Binary && expr.first && expr.second
+				    && (expr.text == "&&" || expr.text == "||"))
+				{
+					const bool is_and = (expr.text == "&&");
+					if (const auto lhs_static = TryEvalStaticTargetBool(expr.first.get()))
+					{
+						if (is_and && !*lhs_static)
+						{
+							LLVM().LLVMBuildBr(m_builder.get(), false_bb);
+							return;
+						}
+						if (!is_and && *lhs_static)
+						{
+							LLVM().LLVMBuildBr(m_builder.get(), true_bb);
+							return;
+						}
+						EmitBranchOnBool(*expr.second, true_bb, false_bb, effective);
+						return;
+					}
+					LLVMBasicBlockRef rhs_bb = LLVM().LLVMAppendBasicBlockInContext(
+						m_context.get(),
+						m_current_function,
+						is_and ? "and.rhs" : "or.rhs"
+					);
+					BranchHint lhs_hint = BranchHint::None;
+					if (is_and && effective == BranchHint::Likely)
+						lhs_hint = BranchHint::Likely;
+					else if (!is_and && effective == BranchHint::Unlikely)
+						lhs_hint = BranchHint::Unlikely;
+					if (is_and)
+						EmitBranchOnBool(*expr.first, rhs_bb, false_bb, lhs_hint);
+					else
+						EmitBranchOnBool(*expr.first, true_bb, rhs_bb, lhs_hint);
+					LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), rhs_bb);
+					EmitBranchOnBool(*expr.second, true_bb, false_bb, effective);
+					return;
+				}
+				Value        cond = EmitExpression(expr);
+				LLVMValueRef br =
+					LLVM().LLVMBuildCondBr(m_builder.get(), cond.value, true_bb, false_bb);
+				ApplyBranchHint(br, effective);
+			}
+
+			Value EmitBoolCondition(const Expr& expr, BranchHint inherited_hint)
+			{
+				BranchHint effective = ExtractExprBranchHint(&expr);
+				if (effective == BranchHint::None)
+					effective = inherited_hint;
+				if (const ExpressionInfo* info = m_semantics.Get(&expr);
+				    info && info->type.is_secret)
+					effective = BranchHint::None;
+				if (IsHintCall(&expr, "likely") || IsHintCall(&expr, "unlikely"))
+					return EmitBoolCondition(*expr.arguments[0], effective);
+				if (expr.kind == Expr::Kind::Unary && expr.text == "!" && expr.first)
+				{
+					Value inner = EmitBoolCondition(*expr.first, FlipBranchHint(effective));
+					return Value{
+						inner.type,
+						LLVM().LLVMBuildNot(m_builder.get(), inner.value, "not"),
+						nullptr,
+						nullptr,
+						nullptr,
+					};
+				}
+				if (expr.kind == Expr::Kind::Binary && expr.first && expr.second
+				    && (expr.text == "&&" || expr.text == "||"))
+					return EmitShortCircuit(expr, effective);
+				return EmitExpression(expr);
+			}
+
+			Value EmitShortCircuit(const Expr& expression, BranchHint hint = BranchHint::None)
+			{
+				const bool is_and = expression.text == "&&";
+				if (const auto lhs_static = TryEvalStaticTargetBool(expression.first.get()))
+				{
+					if (is_and && !*lhs_static)
+						return Value{
+							Type::Bool(),
+							LLVM().LLVMConstInt(LLVM().LLVMInt1TypeInContext(m_context.get()), 0, false),
+							nullptr,
+							nullptr,
+							nullptr,
+						};
+					if (!is_and && *lhs_static)
+						return Value{
+							Type::Bool(),
+							LLVM().LLVMConstInt(LLVM().LLVMInt1TypeInContext(m_context.get()), 1, false),
+							nullptr,
+							nullptr,
+							nullptr,
+						};
+					return EmitBoolCondition(*expression.second, hint);
+				}
+				BranchHint child_hint = BranchHint::None;
+				if (is_and && hint == BranchHint::Likely)
+					child_hint = BranchHint::Likely;
+				else if (!is_and && hint == BranchHint::Unlikely)
+					child_hint = BranchHint::Unlikely;
+				BranchHint left_hint = ExtractExprBranchHint(expression.first.get());
+				if (left_hint == BranchHint::None)
+					left_hint = child_hint;
+				Value             left      = EmitBoolCondition(*expression.first, left_hint);
 				LLVMBasicBlockRef origin    = LLVM().LLVMGetInsertBlock(m_builder.get());
 				LLVMBasicBlockRef rhs_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
@@ -11449,13 +12536,17 @@ namespace Rhenium
 					m_current_function,
 					"logic.end"
 				);
-				const bool is_and = expression.text == "&&";
+				LLVMValueRef br = nullptr;
 				if (is_and)
-					LLVM().LLVMBuildCondBr(m_builder.get(), left.value, rhs_block, merge_block);
+					br = LLVM().LLVMBuildCondBr(m_builder.get(), left.value, rhs_block, merge_block);
 				else
-					LLVM().LLVMBuildCondBr(m_builder.get(), left.value, merge_block, rhs_block);
+					br = LLVM().LLVMBuildCondBr(m_builder.get(), left.value, merge_block, rhs_block);
+				ApplyBranchHint(br, left_hint);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), rhs_block);
-				Value             right   = EmitExpression(*expression.second);
+				BranchHint right_hint = ExtractExprBranchHint(expression.second.get());
+				if (right_hint == BranchHint::None)
+					right_hint = child_hint;
+				Value             right   = EmitBoolCondition(*expression.second, right_hint);
 				LLVMBasicBlockRef rhs_end = LLVM().LLVMGetInsertBlock(m_builder.get());
 				LLVM().LLVMBuildBr(m_builder.get(), merge_block);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), merge_block);
@@ -11472,19 +12563,15 @@ namespace Rhenium
 				LLVMValueRef      values[] = {shortcut, right.value};
 				LLVMBasicBlockRef blocks[] = {origin, rhs_end};
 				LLVM().LLVMAddIncoming(phi, values, blocks, 2);
-				return Value{Type::Bool(), phi, nullptr, nullptr};
+				return Value{Type::Bool(), phi, nullptr, nullptr, nullptr};
 			}
 
 			Value EmitConditional(const Expr& expression, const Type& type)
 			{
-				if (const ExpressionInfo* cond_info = m_semantics.Get(expression.first.get());
-				    cond_info && cond_info->comptime_bool.has_value())
+				if (const auto static_cond = TryEvalStaticTargetBool(expression.first.get()))
 				{
-					return EmitExpression(
-						*cond_info->comptime_bool ? *expression.second : *expression.third
-					);
+					return EmitExpression(*static_cond ? *expression.second : *expression.third);
 				}
-				Value             condition  = EmitExpression(*expression.first);
 				LLVMBasicBlockRef then_block = LLVM().LLVMAppendBasicBlockInContext(
 					m_context.get(),
 					m_current_function,
@@ -11500,7 +12587,7 @@ namespace Rhenium
 					m_current_function,
 					"select.end"
 				);
-				LLVM().LLVMBuildCondBr(m_builder.get(), condition.value, then_block, else_block);
+				EmitBranchOnBool(*expression.first, then_block, else_block, BranchHint::None);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
 				Value             then_value = EmitExpression(*expression.second);
 				LLVMValueRef      then_val =
@@ -11518,7 +12605,7 @@ namespace Rhenium
 				LLVMValueRef      values[] = {then_val, else_val};
 				LLVMBasicBlockRef blocks[] = {then_end, else_end};
 				LLVM().LLVMAddIncoming(phi, values, blocks, 2);
-				return Value{type, phi, nullptr, nullptr};
+				return Value{type, phi, nullptr, nullptr, nullptr};
 			}
 
 			Value EmitCall(const Expr& expression, const Type& type)
@@ -11541,12 +12628,27 @@ namespace Rhenium
 						);
 					return result;
 				}
-				const std::string name = resolved_call != m_semantics.resolved_calls.end()
-				                           ? resolved_call->second
-				                           : expression.first->text;
-				if (resolved_call == m_semantics.resolved_calls.end() && IsHostedIOFunction(name))
+				const bool            is_resolved_fn = resolved_call != m_semantics.resolved_calls.end();
+				const ExpressionInfo* call_info      = m_semantics.Get(&expression);
+				const bool            is_builtin     = call_info && call_info->is_builtin_call;
+				const bool            is_type_conv   = call_info && call_info->is_type_conversion;
+				const bool            is_member_conv =
+					!is_resolved_fn && !is_builtin
+					&& (!expression.first || expression.first->kind != Expr::Kind::Name);
+				const bool            is_local_type_conv =
+					!is_resolved_fn && !is_builtin && !is_member_conv
+					&& (is_type_conv
+					    || m_semantics.type_aliases.count(expression.first->text) != 0
+					    || m_semantics.enums.count(expression.first->text) != 0);
+				const std::string name =
+					is_resolved_fn
+						? resolved_call->second
+						: ((!is_member_conv && !is_local_type_conv) ? expression.first->text
+						                                            : std::string{});
+				if (!is_resolved_fn && !is_member_conv && !is_local_type_conv
+				    && IsHostedIOFunction(name))
 					return EmitHostedIOCall(expression, type);
-				if (m_semantics.functions.count(name) == 0)
+				if (!is_resolved_fn || m_semantics.functions.count(name) == 0)
 				{
 					auto emit_bswap = [&](LLVMValueRef val, std::uint32_t bits) -> LLVMValueRef
 					{
@@ -11998,28 +13100,29 @@ namespace Rhenium
 						{
 							// Constant-time branchless mask with inline-asm optimizer barrier so
 							// LLVM `-O2` cannot turn a secret select back into a branch (`je`).
-							LLVMTypeRef  ity  = LowerType(type);
-							LLVMValueRef mask = LLVM().LLVMBuildSExt(
-								m_builder.get(),
-								cond.value,
-								ity,
-								"ct.mask"
-							);
+							LLVMTypeRef  ity = LowerType(type);
+							LLVMValueRef mask = nullptr;
 							if (type.bit_width <= 64)
 							{
-								LLVMTypeRef  ptys[1]  = {ity};
-								LLVMTypeRef  asm_fty  = LLVM().LLVMFunctionType(ity, ptys, 1, 0);
-								LLVMValueRef barrier  = LLVM().LLVMGetInlineAsm(
-                                    asm_fty,
-                                    "",
-                                    0,
-                                    "=r,0",
-                                    4,
-                                    1,  // has_side_effects = true (opaque barrier!)
-                                    0,
-                                    LLVMInlineAsmDialectATT,
-                                    0
-                                );
+								mask = LLVM().LLVMBuildSExt(
+									m_builder.get(),
+									cond.value,
+									ity,
+									"ct.mask"
+								);
+								LLVMTypeRef  ptys[1] = {ity};
+								LLVMTypeRef  asm_fty = LLVM().LLVMFunctionType(ity, ptys, 1, 0);
+								LLVMValueRef barrier = LLVM().LLVMGetInlineAsm(
+									asm_fty,
+									"",
+									0,
+									"=r,0",
+									4,
+									1,  // has_side_effects = true (opaque barrier!)
+									0,
+									LLVMInlineAsmDialectATT,
+									0
+								);
 								LLVMValueRef args[1] = {mask};
 								mask = LLVM().LLVMBuildCall2(
 									m_builder.get(),
@@ -12028,6 +13131,44 @@ namespace Rhenium
 									args,
 									1,
 									"ct.mask.barrier"
+								);
+							}
+							else
+							{
+								LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+								LLVMValueRef mask64 = LLVM().LLVMBuildSExt(
+									m_builder.get(),
+									cond.value,
+									i64_ty,
+									"ct.mask64"
+								);
+								LLVMTypeRef  ptys[1] = {i64_ty};
+								LLVMTypeRef  asm_fty = LLVM().LLVMFunctionType(i64_ty, ptys, 1, 0);
+								LLVMValueRef barrier = LLVM().LLVMGetInlineAsm(
+									asm_fty,
+									"",
+									0,
+									"=r,0",
+									4,
+									1,  // has_side_effects = true (opaque barrier!)
+									0,
+									LLVMInlineAsmDialectATT,
+									0
+								);
+								LLVMValueRef args[1] = {mask64};
+								mask64 = LLVM().LLVMBuildCall2(
+									m_builder.get(),
+									asm_fty,
+									barrier,
+									args,
+									1,
+									"ct.mask64.barrier"
+								);
+								mask = LLVM().LLVMBuildSExt(
+									m_builder.get(),
+									mask64,
+									ity,
+									"ct.mask"
 								);
 							}
 							LLVMValueRef inv = LLVM().LLVMBuildNot(m_builder.get(), mask, "ct.inv");
@@ -12162,10 +13303,28 @@ namespace Rhenium
 						inner.type  = type;
 						return inner;
 					}
-					if (name == "cpu_has" && expression.arguments.size() == 1
+					if ((IsUnshadowedBuiltinCall(m_semantics, &expression, "likely")
+					     || IsUnshadowedBuiltinCall(m_semantics, &expression, "unlikely"))
+					    && expression.arguments.size() == 1)
+					{
+						return EmitExpression(*expression.arguments[0]);
+					}
+					if (IsUnshadowedBuiltinCall(m_semantics, &expression, "cpu_has")
+					    && expression.arguments.size() == 1
 					    && expression.arguments[0]->kind == Expr::Kind::String)
 					{
 						result.value = EmitCpuHasCall(expression.arguments[0]->text);
+						return result;
+					}
+					if (IsUnshadowedBuiltinCall(m_semantics, &expression, "target_has")
+					    && expression.arguments.size() == 1
+					    && expression.arguments[0]->kind == Expr::Kind::String)
+					{
+						result.value = LLVM().LLVMConstInt(
+							LLVM().LLVMInt1TypeInContext(m_context.get()),
+							EvalTargetHasLiteral(expression.arguments[0]->text) ? 1 : 0,
+							false
+						);
 						return result;
 					}
 					if ((name == "prefetch_read" || name == "prefetch_write")
@@ -12201,73 +13360,263 @@ namespace Rhenium
 						);
 						return result;
 					}
-					if (name == "simd_mismatch_u8x16" && expression.arguments.size() == 4)
+					if ((IsUnshadowedBuiltinCall(m_semantics, &expression, "simd_mismatch_u8x16")
+					     || IsUnshadowedBuiltinCall(m_semantics, &expression, "simd_mismatch_u8x32"))
+					    && expression.arguments.size() == 4)
 					{
+						const bool   is_32 = (name == "simd_mismatch_u8x32");
 						Value        a_seq = EmitExpression(*expression.arguments[0]);
 						Value        a_off = EmitExpression(*expression.arguments[1]);
 						Value        b_seq = EmitExpression(*expression.arguments[2]);
 						Value        b_off = EmitExpression(*expression.arguments[3]);
 						LLVMTypeRef  i8ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMTypeRef  v16i8 = LLVM().LLVMVectorType(i8ty, 16);
 						LLVMValueRef a_idx = to_i64_index(a_off);
 						LLVMValueRef b_idx = to_i64_index(b_off);
-						LLVMValueRef a_ptr = LLVM().LLVMBuildGEP2(
-							m_builder.get(),
-							i8ty,
-							SequencePointer(a_seq),
-							&a_idx,
-							1,
-							"simd.a.ptr"
-						);
-						LLVMValueRef b_ptr = LLVM().LLVMBuildGEP2(
-							m_builder.get(),
-							i8ty,
-							SequencePointer(b_seq),
-							&b_idx,
-							1,
-							"simd.b.ptr"
-						);
-						LLVMValueRef va =
-							LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, a_ptr, "simd.va");
-						LLVM().LLVMSetAlignment(va, 1);
-						LLVMValueRef vb =
-							LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, b_ptr, "simd.vb");
-						LLVM().LLVMSetAlignment(vb, 1);
-						LLVMValueRef neq =
-							LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntNE, va, vb, "simd.neq");
-						LLVMTypeRef  i16ty = LLVM().LLVMIntTypeInContext(m_context.get(), 16);
-						LLVMValueRef mask =
-							LLVM().LLVMBuildBitCast(m_builder.get(), neq, i16ty, "simd.mask");
-						LLVMTypeRef  i1ty    = LLVM().LLVMInt1TypeInContext(m_context.get());
-						LLVMTypeRef  ptys[2] = {i16ty, i1ty};
-						LLVMTypeRef  fty     = LLVM().LLVMFunctionType(i16ty, ptys, 2, 0);
-						const bool   is_big_endian =
+						const bool   a_ib =
+							CanUseInboundsSeqGep(expression.arguments[0].get(), a_seq.type);
+						const bool   b_ib =
+							CanUseInboundsSeqGep(expression.arguments[2].get(), b_seq.type);
+						LLVMValueRef a_ptr =
+							a_ib ? LLVM().LLVMBuildInBoundsGEP2(
+								       m_builder.get(),
+								       i8ty,
+								       SequencePointer(a_seq),
+								       &a_idx,
+								       1,
+								       "simd.a.ptr"
+								   )
+							     : LLVM().LLVMBuildGEP2(
+								       m_builder.get(),
+								       i8ty,
+								       SequencePointer(a_seq),
+								       &a_idx,
+								       1,
+								       "simd.a.ptr"
+								   );
+						LLVMValueRef b_ptr =
+							b_ib ? LLVM().LLVMBuildInBoundsGEP2(
+								       m_builder.get(),
+								       i8ty,
+								       SequencePointer(b_seq),
+								       &b_idx,
+								       1,
+								       "simd.b.ptr"
+								   )
+							     : LLVM().LLVMBuildGEP2(
+								       m_builder.get(),
+								       i8ty,
+								       SequencePointer(b_seq),
+								       &b_idx,
+								       1,
+								       "simd.b.ptr"
+								   );
+						if (!is_32)
+						{
+							LLVMTypeRef  v16i8 = LLVM().LLVMVectorType(i8ty, 16);
+							LLVMValueRef va =
+								LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, a_ptr, "simd.va");
+							LLVM().LLVMSetAlignment(va, 1);
+							LLVMValueRef vb =
+								LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, b_ptr, "simd.vb");
+							LLVM().LLVMSetAlignment(vb, 1);
+							result.value = EmitSimdMismatch16Core(va, vb, type.is_secret);
+							return result;
+						}
+						const bool is_big_endian =
 							m_target_data
 							&& LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian;
-						const char*  intrinsic_name =
-							is_big_endian ? "llvm.ctlz.i16" : "llvm.cttz.i16";
-						LLVMValueRef fn =
-							LLVM().LLVMGetNamedFunction(m_module.get(), intrinsic_name);
-						if (!fn)
-							fn = LLVM().LLVMAddFunction(m_module.get(), intrinsic_name, fty);
-						LLVMValueRef args[2] = {mask, LLVM().LLVMConstInt(i1ty, 0, false)};
-						LLVMValueRef cnt16   = LLVM().LLVMBuildCall2(
-                            m_builder.get(),
-                            fty,
-                            fn,
-                            args,
-                            2,
-                            is_big_endian ? "simd.clz16" : "simd.ctz16"
-                        );
-						result.value = LLVM().LLVMBuildZExt(
-							m_builder.get(),
-							cnt16,
-							LLVM().LLVMIntTypeInContext(m_context.get(), 32),
-							"simd.mismatch"
+						if (IsAArch64Target() && !is_big_endian)
+						{
+							LLVMTypeRef  v16i8 = LLVM().LLVMVectorType(i8ty, 16);
+							LLVMTypeRef  i64ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+							LLVMTypeRef  i32ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+							LLVMValueRef va0 =
+								LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, a_ptr, "simd.va0");
+							LLVM().LLVMSetAlignment(va0, 1);
+							LLVMValueRef vb0 =
+								LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, b_ptr, "simd.vb0");
+							LLVM().LLVMSetAlignment(vb0, 1);
+							LLVMValueRef c0  = EmitSimdMismatch16Core(va0, vb0);
+							LLVMValueRef off16 = LLVM().LLVMConstInt(i64ty, 16, false);
+							LLVMValueRef a_hi  = a_ib
+							                       ? LLVM().LLVMBuildInBoundsGEP2(
+														 m_builder.get(),
+														 i8ty,
+														 a_ptr,
+														 &off16,
+														 1,
+														 "simd.a.hi"
+													 )
+							                       : LLVM().LLVMBuildGEP2(
+														 m_builder.get(),
+														 i8ty,
+														 a_ptr,
+														 &off16,
+														 1,
+														 "simd.a.hi"
+													 );
+							LLVMValueRef b_hi  = b_ib
+							                       ? LLVM().LLVMBuildInBoundsGEP2(
+														 m_builder.get(),
+														 i8ty,
+														 b_ptr,
+														 &off16,
+														 1,
+														 "simd.b.hi"
+													 )
+							                       : LLVM().LLVMBuildGEP2(
+														 m_builder.get(),
+														 i8ty,
+														 b_ptr,
+														 &off16,
+														 1,
+														 "simd.b.hi"
+													 );
+							LLVMValueRef va1 =
+								LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, a_hi, "simd.va1");
+							LLVM().LLVMSetAlignment(va1, 1);
+							LLVMValueRef vb1 =
+								LLVM().LLVMBuildLoad2(m_builder.get(), v16i8, b_hi, "simd.vb1");
+							LLVM().LLVMSetAlignment(vb1, 1);
+							LLVMValueRef c1 = EmitSimdMismatch16Core(va1, vb1);
+							LLVMValueRef c16 = LLVM().LLVMConstInt(i32ty, 16, false);
+							LLVMValueRef eq16 =
+								LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntEQ, c0, c16, "simd.eq16");
+							LLVMValueRef hi_idx =
+								LLVM().LLVMBuildAdd(m_builder.get(), c1, c16, "simd.hi.idx");
+							if (type.is_secret)
+							{
+								LLVMValueRef mask =
+									LLVM().LLVMBuildSExt(m_builder.get(), eq16, i32ty, "simd.ct.m");
+								LLVMTypeRef  ptys[1] = {i32ty};
+								LLVMTypeRef  asm_fty = LLVM().LLVMFunctionType(i32ty, ptys, 1, 0);
+								LLVMValueRef barrier = LLVM().LLVMGetInlineAsm(
+									asm_fty,
+									"",
+									0,
+									"=r,0",
+									4,
+									1,
+									0,
+									LLVMInlineAsmDialectATT,
+									0
+								);
+								LLVMValueRef args[1] = {mask};
+								mask = LLVM().LLVMBuildCall2(
+									m_builder.get(),
+									asm_fty,
+									barrier,
+									args,
+									1,
+									"simd.ct.mb"
+								);
+								LLVMValueRef inv =
+									LLVM().LLVMBuildNot(m_builder.get(), mask, "simd.ct.inv");
+								result.value = LLVM().LLVMBuildOr(
+									m_builder.get(),
+									LLVM().LLVMBuildAnd(m_builder.get(), hi_idx, mask, "simd.ct.h"),
+									LLVM().LLVMBuildAnd(m_builder.get(), c0, inv, "simd.ct.l"),
+									"simd.mismatch32"
+								);
+							}
+							else
+							{
+								result.value = LLVM().LLVMBuildSelect(
+									m_builder.get(),
+									eq16,
+									hi_idx,
+									c0,
+									"simd.mismatch32"
+								);
+							}
+							return result;
+						}
+						LLVMTypeRef  v32i8 = LLVM().LLVMVectorType(i8ty, 32);
+						LLVMTypeRef  i32ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						LLVMTypeRef  i1ty  = LLVM().LLVMInt1TypeInContext(m_context.get());
+						LLVMValueRef va =
+							LLVM().LLVMBuildLoad2(m_builder.get(), v32i8, a_ptr, "simd.va32");
+						LLVM().LLVMSetAlignment(va, 1);
+						LLVMValueRef vb =
+							LLVM().LLVMBuildLoad2(m_builder.get(), v32i8, b_ptr, "simd.vb32");
+						LLVM().LLVMSetAlignment(vb, 1);
+						LLVMValueRef neq =
+							LLVM().LLVMBuildICmp(m_builder.get(), LLVMIntNE, va, vb, "simd.neq32");
+						LLVMValueRef mask =
+							LLVM().LLVMBuildBitCast(m_builder.get(), neq, i32ty, "simd.mask32");
+						if (type.is_secret)
+						{
+							// Constant-time lowering across all LLVM versions (including LLVM 19
+							// on x86-64 without BMI, where `cttz.i32(..., false)` can emit a
+							// zero-check `je` branch): embed a guaranteed-nonzero sentinel bit
+							// in `i64` and use `is_zero_poison = true` (`bsfq`/`tzcntq`, 0 branches).
+							LLVMTypeRef  i64ty  = LLVM().LLVMInt64TypeInContext(m_context.get());
+							LLVMValueRef mask64 = LLVM().LLVMBuildZExt(
+								m_builder.get(),
+								mask,
+								i64ty,
+								"simd.m64"
+							);
+							LLVMValueRef cnt64 = nullptr;
+							if (is_big_endian)
+							{
+								LLVMValueRef hi = LLVM().LLVMBuildShl(
+									m_builder.get(),
+									mask64,
+									LLVM().LLVMConstInt(i64ty, 32, false),
+									"simd.m64.hi"
+								);
+								LLVMValueRef sent = LLVM().LLVMBuildOr(
+									m_builder.get(),
+									hi,
+									LLVM().LLVMConstInt(i64ty, std::uint64_t{1} << 31, false),
+									"simd.m64.nz"
+								);
+								cnt64 = EmitIntrinsicCall(
+									"llvm.ctlz.i64",
+									i64ty,
+									{i64ty, i1ty},
+									{sent, LLVM().LLVMConstInt(i1ty, 1, false)},
+									"simd.clz64.ct"
+								);
+							}
+							else
+							{
+								LLVMValueRef sent = LLVM().LLVMBuildOr(
+									m_builder.get(),
+									mask64,
+									LLVM().LLVMConstInt(i64ty, std::uint64_t{1} << 32, false),
+									"simd.m64.nz"
+								);
+								cnt64 = EmitIntrinsicCall(
+									"llvm.cttz.i64",
+									i64ty,
+									{i64ty, i1ty},
+									{sent, LLVM().LLVMConstInt(i1ty, 1, false)},
+									"simd.ctz64.ct"
+								);
+							}
+							result.value = LLVM().LLVMBuildTrunc(
+								m_builder.get(),
+								cnt64,
+								i32ty,
+								"simd.mismatch32"
+							);
+							return result;
+						}
+						const char* intrinsic_name =
+							is_big_endian ? "llvm.ctlz.i32" : "llvm.cttz.i32";
+						result.value = EmitIntrinsicCall(
+							intrinsic_name,
+							i32ty,
+							{i32ty, i1ty},
+							{mask, LLVM().LLVMConstInt(i1ty, 0, false)},
+							is_big_endian ? "simd.clz32" : "simd.ctz32"
 						);
 						return result;
 					}
-					if (name == "cfg" && expression.arguments.size() == 1)
+					if (IsUnshadowedBuiltinCall(m_semantics, &expression, "cfg")
+					    && expression.arguments.size() == 1)
 					{
 						const ExpressionInfo* info = m_semantics.Get(&expression);
 						const bool            val  = info && info->comptime_bool.value_or(false);
@@ -12292,14 +13641,26 @@ namespace Rhenium
 						LLVMTypeRef  step_ty    = is_bytes
 						                            ? LLVM().LLVMInt8TypeInContext(m_context.get())
 						                            : LowerType(*type.element);
-						LLVMValueRef ptr = LLVM().LLVMBuildGEP2(
-							m_builder.get(),
-							step_ty,
-							SequencePointer(seq),
-							&idx,
-							1,
-							"vload.ptr"
-						);
+						const bool use_inbounds =
+							!is_partial
+							&& CanUseInboundsSeqGep(expression.arguments[1].get(), seq.type);
+						LLVMValueRef ptr =
+							use_inbounds ? LLVM().LLVMBuildInBoundsGEP2(
+								               m_builder.get(),
+								               step_ty,
+								               SequencePointer(seq),
+								               &idx,
+								               1,
+								               "vload.ptr"
+								           )
+							             : LLVM().LLVMBuildGEP2(
+								               m_builder.get(),
+								               step_ty,
+								               SequencePointer(seq),
+								               &idx,
+								               1,
+								               "vload.ptr"
+								           );
 						LLVMTypeRef vec_ty = LowerType(type);
 						if (is_partial && expression.arguments.size() == 4)
 						{
@@ -12390,14 +13751,26 @@ namespace Rhenium
 						LLVMTypeRef  step_ty = is_bytes
 						                         ? LLVM().LLVMInt8TypeInContext(m_context.get())
 						                         : LowerType(*vec.type.element);
-						LLVMValueRef ptr = LLVM().LLVMBuildGEP2(
-							m_builder.get(),
-							step_ty,
-							SequencePointer(seq),
-							&idx,
-							1,
-							"vstore.ptr"
-						);
+						const bool use_inbounds =
+							!is_partial
+							&& CanUseInboundsSeqGep(expression.arguments[0].get(), seq.type);
+						LLVMValueRef ptr =
+							use_inbounds ? LLVM().LLVMBuildInBoundsGEP2(
+								               m_builder.get(),
+								               step_ty,
+								               SequencePointer(seq),
+								               &idx,
+								               1,
+								               "vstore.ptr"
+								           )
+							             : LLVM().LLVMBuildGEP2(
+								               m_builder.get(),
+								               step_ty,
+								               SequencePointer(seq),
+								               &idx,
+								               1,
+								               "vstore.ptr"
+								           );
 						LLVMTypeRef  vec_ty = LowerType(vec.type);
 						LLVMValueRef val    = vec.value;
 						if (is_bytes && vec.type.IsIntegerVector()
@@ -13616,7 +14989,8 @@ namespace Rhenium
 						result.value = SequencePointer(source);
 						return result;
 					}
-					if (type.IsVector() || type.IsVectorMask())
+					if ((type.IsVector() || type.IsVectorMask())
+					    && !(source.type.IsVector() || source.type.IsVectorMask()))
 					{
 						LLVMTypeRef  vec_ty = LowerType(type);
 						LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
@@ -13652,7 +15026,7 @@ namespace Rhenium
 						return result;
 					}
 					if (!type.IsConcreteFloat() && !type.IsConcreteInteger()
-					    && type.kind != Type::Kind::Enum && type != Type::Bool())
+					    && type.kind != Type::Kind::Enum && type.WithoutSecret() != Type::Bool())
 					{
 						source.type = type;
 						return source;
@@ -13704,7 +15078,8 @@ namespace Rhenium
 																	   "unsigned.to.float"
 																   );
 					}
-					else if (type == Type::Bool() && source.type != Type::Bool())
+					else if (type.WithoutSecret() == Type::Bool()
+					         && source.type.WithoutSecret() != Type::Bool())
 					{
 						result.value = LLVM().LLVMBuildICmp(
 							m_builder.get(),
@@ -13714,7 +15089,8 @@ namespace Rhenium
 							"to.bool"
 						);
 					}
-					else if (source.type == Type::Bool() && type != Type::Bool())
+					else if (source.type.WithoutSecret() == Type::Bool()
+					         && type.WithoutSecret() != Type::Bool())
 					{
 						result.value = LLVM().LLVMBuildZExt(
 							m_builder.get(),
@@ -14061,7 +15437,9 @@ namespace Rhenium
 			{
 				if (expression.kind == Expr::Kind::Name)
 				{
-					const Local* local = LookupLocal(expression.text);
+					const ExpressionInfo* name_info = m_semantics.Get(&expression);
+					const Local*          local =
+						LookupLocal(expression.text, name_info ? name_info->symbol : nullptr);
 					if (local)
 						return local->address;
 					const auto global = m_globals.find(expression.text);
@@ -14252,6 +15630,30 @@ namespace Rhenium
 				{
 					if (sequence.length)
 						return sequence.length;
+					if (sequence.tail_end_ptr && sequence.value)
+					{
+						LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+						LLVMValueRef end_i  = LLVM().LLVMBuildPtrToInt(
+                            m_builder.get(),
+                            sequence.tail_end_ptr,
+                            i64_ty,
+                            "tail.end.i"
+                        );
+						LLVMValueRef cur_i = LLVM().LLVMBuildPtrToInt(
+							m_builder.get(),
+							sequence.value,
+							i64_ty,
+							"tail.cur.i"
+						);
+						LLVMValueRef diff = LLVM().LLVMBuildSub(
+							m_builder.get(),
+							end_i,
+							cur_i,
+							"tail.len"
+						);
+						LLVM().LLVMSetNUW(diff, 1);
+						return diff;
+					}
 					if (sequence.value
 					    && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(sequence.value))
 					           == LLVMStructTypeKind)
@@ -14330,8 +15732,39 @@ namespace Rhenium
 					SetDebugLocation(popped_span);
 			}
 
-			const Local* LookupLocal(const std::string& name) const
+			Local* LookupLocalMut(const std::string& name, const void* symbol = nullptr)
 			{
+				if (symbol != nullptr)
+				{
+					for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
+					{
+						const auto found = scope->locals.find(name);
+						if (found != scope->locals.end() && found->second.symbol == symbol)
+							return &found->second;
+					}
+					return nullptr;
+				}
+				for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
+				{
+					const auto found = scope->locals.find(name);
+					if (found != scope->locals.end())
+						return &found->second;
+				}
+				return nullptr;
+			}
+
+			const Local* LookupLocal(const std::string& name, const void* symbol = nullptr) const
+			{
+				if (symbol != nullptr)
+				{
+					for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
+					{
+						const auto found = scope->locals.find(name);
+						if (found != scope->locals.end() && found->second.symbol == symbol)
+							return &found->second;
+					}
+					return nullptr;
+				}
 				for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
 				{
 					const auto found = scope->locals.find(name);
@@ -14389,6 +15822,7 @@ namespace Rhenium
 			std::vector<Scope>                                 m_scopes;
 			std::unordered_set<const void*>                    m_local_var_symbols;
 			std::unordered_set<const void*>                    m_escaped_local_symbols;
+			std::unordered_set<const void*>                    m_tail_slice_vars;
 			std::vector<BranchTarget>                          m_break_targets;
 			std::vector<BranchTarget>                          m_continue_targets;
 			std::unordered_map<std::string, LLVMBasicBlockRef> m_label_blocks;

@@ -173,6 +173,7 @@ namespace Rhenium
 		std::vector<std::unique_ptr<Stmt>> statements;
 		std::vector<std::unique_ptr<Expr>> patterns;
 		std::vector<std::unique_ptr<Stmt>> arms;
+		bool                               no_unroll  = false;
 		mutable bool                       exhaustive = false;
 
 		Stmt() = default;
@@ -223,6 +224,8 @@ namespace Rhenium
 		bool                               is_pub         = false;
 		bool                               is_must_use    = false;
 		bool                               is_inline      = false;
+		bool                               is_noinline    = false;
+		bool                               is_cold        = false;
 		bool                               is_extern      = false;
 		bool                               is_unsafe      = false;
 		bool                               is_spec        = false;

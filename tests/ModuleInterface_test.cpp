@@ -1,5 +1,6 @@
 #include "ModuleInterface.h"
 #include "Parser.h"
+#include "VerificationProver.h"
 #include "Semantics.h"
 
 #include <gtest/gtest.h>
@@ -385,6 +386,14 @@ ensures result == bump_spec(x)
 			EXPECT_NE(error.find("version 5"), std::string::npos);
 		}
 		{
+			std::vector<std::uint8_t> old_v6 = emitted.bytes;
+			old_v6[4]                        = 6;
+			EXPECT_FALSE(
+				DeserializeModuleInterface(old_v6.data(), old_v6.size(), error).has_value()
+			);
+			EXPECT_NE(error.find("version 6"), std::string::npos);
+		}
+		{
 			std::vector<std::uint8_t> bad_ver = emitted.bytes;
 			bad_ver[4]                        = 99;
 			EXPECT_FALSE(
@@ -751,6 +760,120 @@ pub u32 g() { return __rhn_3smt6status__SOLVER_VERSION(); }
 			ASSERT_TRUE(HasErrors(sem.diagnostics));
 			EXPECT_NE(sem.diagnostics.front().message.find("__rhn_3smt6status__SOLVER_VERSION"),
 			          std::string::npos);
+		}
+	}
+
+	TEST(RheniumModuleInterface, RoundTripsNoinlineAndColdFunctionModifiers)
+	{
+		const std::string src = R"rhn(
+module demo.attrs;
+
+pub noinline u32 hot_engine(u32 x) { return x; }
+pub cold u32 cold_handler(u32 x) { return x; }
+pub cold noinline u32 cold_noinline_fn(u32 x) { return x; }
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		const InterfaceEmitResult emitted = SerializeModuleInterface(*parsed.module);
+		ASSERT_TRUE(emitted.error.empty()) << emitted.error;
+
+		std::string err;
+		auto        loaded =
+			DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+		ASSERT_TRUE(loaded.has_value()) << err;
+		ASSERT_EQ(loaded->module->declarations.size(), 3u);
+
+		const auto& f0 = *loaded->module->declarations[0]->function;
+		EXPECT_EQ(f0.name, "hot_engine");
+		EXPECT_TRUE(f0.is_noinline);
+		EXPECT_FALSE(f0.is_cold);
+
+		const auto& f1 = *loaded->module->declarations[1]->function;
+		EXPECT_EQ(f1.name, "cold_handler");
+		EXPECT_FALSE(f1.is_noinline);
+		EXPECT_TRUE(f1.is_cold);
+
+		const auto& f2 = *loaded->module->declarations[2]->function;
+		EXPECT_EQ(f2.name, "cold_noinline_fn");
+		EXPECT_TRUE(f2.is_noinline);
+		EXPECT_TRUE(f2.is_cold);
+	}
+
+	TEST(RheniumModuleInterface, ImportedTypeAliasShadowingTargetHasOrCpuHasRetainsInvariantProof)
+	{
+		for (const char* alias_name: {"target_has", "cpu_has"})
+		{
+			SCOPED_TRACE(alias_name);
+			const std::string lib_src =
+				"module m;\n"
+				"pub type " + std::string(alias_name) + " = u8;\n"
+				"pub struct S {\n"
+				"    u8 x;\n"
+				"    invariant " + std::string(alias_name) + "(x) < 5;\n"
+				"}\n"
+				"pub u8 read(S s, const u8[] a)\n"
+				"requires a.len >= 5\n"
+				"{\n"
+				"    return a[usize(s.x)];\n"
+				"}\n";
+			ParseResult lib_p = Parser(lib_src).ParseModule();
+			ASSERT_FALSE(HasErrors(lib_p.diagnostics));
+			SemanticModel lib_s = TypeChecker().Check(*lib_p.module);
+			ASSERT_FALSE(HasErrors(lib_s.diagnostics));
+			Prover().Prove(*lib_p.module, lib_s);
+			ASSERT_TRUE(lib_s.proof_complete);
+
+			const InterfaceEmitResult emitted = SerializeModuleInterface(*lib_p.module);
+			ASSERT_TRUE(emitted.error.empty()) << emitted.error;
+
+			auto load_imports = [&]()
+			{
+				std::string err;
+				auto        loaded =
+					DeserializeModuleInterface(emitted.bytes.data(), emitted.bytes.size(), err);
+				EXPECT_TRUE(loaded.has_value()) << err;
+				auto imp   = std::make_shared<LoadedModuleInterface>(std::move(*loaded));
+				imp->alias = "m";
+				return std::vector<std::shared_ptr<LoadedModuleInterface>>{std::move(imp)};
+			};
+
+			// Out-of-range x=200 MUST FAIL the imported struct invariant proof!
+			const std::string bad_consumer = R"rhn(
+import m;
+pub u8 f(const u8[] a)
+requires a.len >= 5
+{
+    m.S s = m.S { .x = 200 };
+    return m.read(s, a);
+}
+)rhn";
+			{
+				ParseResult cp = Parser(bad_consumer).ParseModule();
+				ASSERT_FALSE(HasErrors(cp.diagnostics));
+				SemanticModel cs = TypeChecker().Check(*cp.module, load_imports());
+				ASSERT_FALSE(HasErrors(cs.diagnostics));
+				Prover().Prove(*cp.module, cs);
+				EXPECT_FALSE(cs.proof_complete) << alias_name;
+			}
+
+			// In-range x=3 MUST PROVE cleanly!
+			const std::string ok_consumer = R"rhn(
+import m;
+pub u8 f(const u8[] a)
+requires a.len >= 5
+{
+    m.S s = m.S { .x = 3 };
+    return m.read(s, a);
+}
+)rhn";
+			{
+				ParseResult cp = Parser(ok_consumer).ParseModule();
+				ASSERT_FALSE(HasErrors(cp.diagnostics));
+				SemanticModel cs = TypeChecker().Check(*cp.module, load_imports());
+				ASSERT_FALSE(HasErrors(cs.diagnostics));
+				Prover().Prove(*cp.module, cs);
+				EXPECT_TRUE(cs.proof_complete) << alias_name;
+			}
 		}
 	}
 }  // namespace

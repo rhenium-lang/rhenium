@@ -236,4 +236,150 @@ i32 main() {
 			EXPECT_GT(res.translation_validation->functions_checked, 0u);
 		}
 	}
+
+	TEST(RheniumTranslationValidationCodegen, ValidatesBranchHintsNounrollColdNoinlineTargetHasAndSimdMismatch32)
+	{
+		const std::string src = R"rhn(
+module tv.accel;
+
+cold u32 slow_err(u32 x)
+requires x <= 1000
+{
+    return x + 1;
+}
+
+noinline u32 cmp32_loop(const u8[] a, const u8[] b)
+requires a.len >= 32
+requires b.len >= 32
+requires a.len <= 10000
+requires b.len <= 10000
+ensures result <= 32
+{
+    usize i = 0;
+    nounroll while (i + 32 <= a.len && i + 32 <= b.len)
+    invariant i <= a.len
+    invariant i <= b.len
+    {
+        const u32 m = simd_mismatch_u8x32(a, i, b, i);
+        if (likely(m < 32)) {
+            return m;
+        }
+        i += 32;
+    }
+    return 0;
+}
+
+target_feature("avx2") u32 avx2_add(u32 x)
+requires x <= 1000
+{
+    return x + 2;
+}
+
+pub u32 scalar_branch_hint_formal(u32 x)
+requires x <= 1000
+{
+    if (likely(x < 500)) {
+        return x + 1;
+    }
+    return x + 2;
+}
+
+pub export c u32 dispatch_all(const u8[] a, const u8[] b, u32 x)
+requires a.len >= 32
+requires b.len >= 32
+requires a.len <= 10000
+requires b.len <= 10000
+requires x <= 1000
+{
+    if (unlikely(x > 900 || x == 0)) {
+        return slow_err(x);
+    }
+    if (target_has("avx2")) {
+        return avx2_add(x) + cmp32_loop(a, b);
+    }
+    return scalar_branch_hint_formal(x) + cmp32_loop(a, b);
+}
+
+pub export c usize tail_cursor_tv(noalias const u8[] src, noalias u8[] dst)
+requires dst.len >= src.len
+{
+    const u8[] sp = src;
+    u8[] dp = dst;
+    usize done = 0;
+    while (likely(sp.len >= 16 && dp.len >= 16))
+    invariant done <= src.len
+    decreases src.len - done
+    {
+        dp[0] = sp[0];
+        sp = sp[1..sp.len];
+        dp = dp[1..dp.len];
+        if (src.len - done >= 1) {
+            done = done + 1;
+        } else {
+            break;
+        }
+    }
+    return sp.len <= src.len ? src.len - sp.len : src.len;
+}
+)rhn";
+
+		for (const char* cpu: {"x86-64", "x86-64-v3"})
+		{
+			SCOPED_TRACE(cpu);
+			CompileOptions opts;
+			opts.input_name                 = "tv_accel.rhn";
+			opts.optimize                   = true;
+			opts.opt_level                  = OptLevel::O3;
+			opts.link                       = false;
+			opts.target_triple              = "x86_64-unknown-linux-gnu";
+			opts.cpu                        = cpu;
+			opts.verify_translation         = true;
+			opts.proof_options.strict_kernel = true;
+
+			const CompileResult res = Compiler().Compile(src, opts);
+			for (const Diagnostic& d: res.diagnostics)
+				EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+					<< cpu << ": " << d.message << " | " << d.detail;
+			ASSERT_TRUE(res.translation_validation.has_value());
+			EXPECT_TRUE(res.translation_validation->ok);
+			EXPECT_GE(res.translation_validation->functions_checked, 2u);
+		}
+
+		// Also verify `--require-formal-tv` on pure scalar function with `!prof` branch weights
+		// and `target_has` dead-arm elision.
+		{
+			const std::string formal_src = R"rhn(
+module tv.formal_hints;
+
+pub u32 formal_hinted(u32 x)
+requires x <= 1000
+{
+    if (likely(x < 500)) {
+        return target_has("avx2") ? (x + 1) : (x + 2);
+    }
+    return x + 3;
+}
+)rhn";
+			for (const char* cpu: {"x86-64", "x86-64-v3"})
+			{
+				CompileOptions opts;
+				opts.input_name                           = "tv_formal_hints.rhn";
+				opts.optimize                             = true;
+				opts.opt_level                            = OptLevel::O3;
+				opts.link                                 = false;
+				opts.target_triple                        = "x86_64-unknown-linux-gnu";
+				opts.cpu                                  = cpu;
+				opts.verify_translation                   = true;
+				opts.translation_validation.require_formal = true;
+
+				const CompileResult res = Compiler().Compile(formal_src, opts);
+				for (const Diagnostic& d: res.diagnostics)
+					EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+						<< cpu << ": " << d.message << " | " << d.detail;
+				ASSERT_TRUE(res.translation_validation.has_value());
+				EXPECT_TRUE(res.translation_validation->ok);
+				EXPECT_EQ(res.translation_validation->structurally_verified, 0u);
+			}
+		}
+	}
 }  // namespace

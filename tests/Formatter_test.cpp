@@ -836,4 +836,30 @@ const u32[16] tbl = { 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 1000
 			EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
 		}
 	}
+
+	TEST(RheniumFormatter, FormatsNoinlineColdAndNounrollIdempotently)
+	{
+		const std::string src =
+			"module demo.hints;\n\n"
+			"pub cold noinline u32 slow_scan(const u8[] xs)\n"
+			"{\n"
+			"    u32 acc = 0;\n"
+			"    nounroll while (acc < 10) {\n"
+			"        acc += 1;\n"
+			"    }\n"
+			"    nounroll for (usize i = 0; i < xs.len; i += 1) {\n"
+			"        acc += u32(xs[i]);\n"
+			"    }\n"
+			"    return acc;\n"
+			"}\n";
+		ParseResult p1 = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(p1.diagnostics));
+		const std::string f1 = Formatter().Format(src, *p1.module);
+		EXPECT_NE(f1.find("pub cold noinline u32 slow_scan("), std::string::npos) << f1;
+		EXPECT_NE(f1.find("nounroll while ("), std::string::npos) << f1;
+		EXPECT_NE(f1.find("nounroll for ("), std::string::npos) << f1;
+		ParseResult p2 = Parser(f1).ParseModule();
+		ASSERT_FALSE(HasErrors(p2.diagnostics));
+		EXPECT_EQ(Formatter().Format(f1, *p2.module), f1);
+	}
 }  // namespace

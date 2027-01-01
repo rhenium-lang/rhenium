@@ -20,7 +20,7 @@ namespace Rhenium
 	namespace
 	{
 		constexpr std::uint8_t  kMagic[4]     = {'R', 'H', 'I', '\0'};
-		constexpr std::uint32_t kFormatVer    = 6;
+		constexpr std::uint32_t kFormatVer    = 7;
 		constexpr std::uint32_t kNativeAbiVer = 2;  // v2: `__rhn_` module symbol mangling
 		constexpr std::size_t   kMaxDepth     = 128;
 		constexpr std::uint32_t kMaxVecItems  = 65536;
@@ -848,6 +848,8 @@ namespace Rhenium
 						payload.Bool(f.is_pub);
 						payload.Bool(f.is_must_use);
 						payload.Bool(f.is_inline);
+						payload.Bool(f.is_noinline);
+						payload.Bool(f.is_cold);
 						payload.Bool(f.is_extern);
 						payload.Bool(f.is_unsafe);
 						payload.Bool(f.is_spec);
@@ -1191,6 +1193,8 @@ namespace Rhenium
 						f->is_pub         = reader.Bool();
 						f->is_must_use    = reader.Bool();
 						f->is_inline      = reader.Bool();
+						f->is_noinline    = reader.Bool();
+						f->is_cold        = reader.Bool();
 						f->is_extern      = reader.Bool();
 						f->is_unsafe      = reader.Bool();
 						f->is_spec        = reader.Bool();

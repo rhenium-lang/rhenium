@@ -586,6 +586,7 @@ namespace Rhenium
 				case VerificationOperation::CpuHas: return "cpu.has";
 				case VerificationOperation::Declassify: return "secret.declassify";
 				case VerificationOperation::SimdMismatch16: return "simd.mismatch16";
+				case VerificationOperation::SimdMismatch32: return "simd.mismatch32";
 				case VerificationOperation::VectorSplat: return "vec.splat";
 				case VerificationOperation::VectorConstruct: return "vec.construct";
 				case VerificationOperation::VectorExtract: return "vec.extract";
@@ -2786,7 +2787,8 @@ namespace Rhenium
 					const std::string& raw = expression->first->text;
 					const bool         known_pure =
 						IsBuiltinTypeConversionName(raw) || IsBuiltinPureIntrinsicName(raw)
-						|| raw == "cpu_has" || raw == "cfg" || raw == "declassify"
+						|| raw == "cpu_has" || raw == "target_has" || raw == "likely"
+						|| raw == "unlikely" || raw == "cfg" || raw == "declassify"
 						|| raw == "ct_select" || m_model.enums.count(raw) != 0
 						|| m_model.type_aliases.count(raw) != 0;
 					if (!known_pure)
@@ -4668,18 +4670,23 @@ namespace Rhenium
 
 		ValueId FunctionBuilder::LowerCall(const Expr& expression, OriginId origin)
 		{
-			const ExpressionInfo* info = m_model.Get(&expression);
-			const auto* declaration = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
-					const bool skip_first_type_arg =
-						!declaration && expression.first && expression.first->kind == Expr::Kind::Name
-						&& (expression.first->text == "vload"
-						    || expression.first->text == "vload_bytes"
-						    || expression.first->text == "vload_partial"
-						    || expression.first->text == "vcast"
-						    || expression.first->text == "vbitcast"
-						    || expression.first->text == "vmask_first"
-						    || expression.first->text == "vmask_from_bits"
-						    || expression.first->text == "cpu_has");
+			const ExpressionInfo* info         = m_model.Get(&expression);
+			const auto*           declaration  = info ? static_cast<const FunctionDecl*>(info->symbol) : nullptr;
+			const bool            is_type_conv = info && info->is_type_conversion;
+			const bool            skip_first_type_arg =
+				!declaration && !is_type_conv && expression.first
+				&& expression.first->kind == Expr::Kind::Name
+				&& (expression.first->text == "vload"
+				    || expression.first->text == "vload_bytes"
+				    || expression.first->text == "vload_partial"
+				    || expression.first->text == "vcast"
+				    || expression.first->text == "vbitcast"
+				    || expression.first->text == "vmask_first"
+				    || expression.first->text == "vmask_from_bits"
+				    || (expression.arguments.size() == 1 && expression.arguments[0]
+				        && expression.arguments[0]->kind == Expr::Kind::String
+				        && (IsUnshadowedBuiltinCall(m_model, &expression, "cpu_has")
+				            || IsUnshadowedBuiltinCall(m_model, &expression, "target_has"))));
 			std::vector<ValueId> arguments;
 			arguments.reserve(expression.arguments.size());
 			for (std::size_t ai = 0; ai < expression.arguments.size(); ++ai)
@@ -4692,7 +4699,7 @@ namespace Rhenium
 
 			if (!declaration)
 			{
-				if (expression.first && expression.first->kind == Expr::Kind::Name)
+				if (!is_type_conv && expression.first && expression.first->kind == Expr::Kind::Name)
 				{
 					const std::string& fn_name = expression.first->text;
 					if (arguments.size() == 1)
@@ -4785,7 +4792,8 @@ namespace Rhenium
 								arguments.data(),
 								1
 							);
-						if (fn_name == "cfg" && info && info->comptime_bool.has_value())
+						if (IsUnshadowedBuiltinCall(m_model, &expression, "cfg") && info
+						    && info->comptime_bool.has_value())
 						{
 							const InstructionId bc = Emit(
 								VerificationOperation::BoolConstant,
@@ -5139,7 +5147,14 @@ namespace Rhenium
 							arguments.data(),
 							1
 						);
-					if (fn_name == "cpu_has" && arguments.size() == 1)
+					if ((IsUnshadowedBuiltinCall(m_model, &expression, "likely")
+					     || IsUnshadowedBuiltinCall(m_model, &expression, "unlikely"))
+					    && arguments.size() == 1)
+						return arguments[0];
+					if ((IsUnshadowedBuiltinCall(m_model, &expression, "cpu_has")
+					     || IsUnshadowedBuiltinCall(m_model, &expression, "target_has"))
+					    && arguments.size() == 1 && expression.arguments[0]
+					    && expression.arguments[0]->kind == Expr::Kind::String)
 						return EmitValue(
 							VerificationOperation::CpuHas,
 							TypeFor(Type::Bool()),
@@ -5192,16 +5207,19 @@ namespace Rhenium
 						);
 						return ValueId::Invalid();
 					}
-					if (fn_name == "simd_mismatch_u8x16" && arguments.size() == 4)
+					if ((IsUnshadowedBuiltinCall(m_model, &expression, "simd_mismatch_u8x16")
+					     || IsUnshadowedBuiltinCall(m_model, &expression, "simd_mismatch_u8x32"))
+					    && arguments.size() == 4)
 					{
+						const bool          is_32    = (fn_name == "simd_mismatch_u8x32");
 						const Type          usize_ty = Type::Integer(64, false, "usize");
 						const Type          slice_ty = Type::Slice(Type::Integer(8, false, "u8"), true);
 						const InstructionId w_const =
 							Emit(VerificationOperation::IntegerConstant, TypeFor(usize_ty), origin);
-						m_function.instructions[w_const.value].immediate = 16;
-						const ValueId w16 = m_function.instructions[w_const.value].result;
+						m_function.instructions[w_const.value].immediate = is_32 ? 32 : 16;
+						const ValueId w_bytes = m_function.instructions[w_const.value].result;
 
-						const ValueId a_add[2] = {arguments[1], w16};
+						const ValueId a_add[2] = {arguments[1], w_bytes};
 						const InstructionId a_end_inst = Emit(
 							VerificationOperation::CheckedAdd,
 							TypeFor(usize_ty),
@@ -5223,7 +5241,7 @@ namespace Rhenium
 							RegionForExpression(*expression.arguments[0], origin);
 						m_function.instructions[a_sub.value].region = reg_a;
 
-						const ValueId b_add[2] = {arguments[3], w16};
+						const ValueId b_add[2] = {arguments[3], w_bytes};
 						const InstructionId b_end_inst = Emit(
 							VerificationOperation::CheckedAdd,
 							TypeFor(usize_ty),
@@ -5246,7 +5264,8 @@ namespace Rhenium
 						m_function.instructions[b_sub.value].region = reg_b;
 
 						const InstructionId cmp = Emit(
-							VerificationOperation::SimdMismatch16,
+							is_32 ? VerificationOperation::SimdMismatch32
+							      : VerificationOperation::SimdMismatch16,
 							TypeFor(expression),
 							origin,
 							arguments.data(),
@@ -5598,6 +5617,14 @@ namespace Rhenium
 				const ExpressionInfo* src_info =
 					!expression.arguments.empty() ? m_model.Get(expression.arguments[0].get())
 					                              : nullptr;
+				const bool arg0_is_int_lit =
+					!expression.arguments.empty() && expression.arguments[0]
+					&& expression.arguments[0]->kind == Expr::Kind::Integer;
+				const bool same_enum_identity =
+					result_info && src_info && arguments.size() == 1 && !arg0_is_int_lit
+					&& result_info->type.kind == Type::Kind::Enum
+					&& src_info->type.kind == Type::Kind::Enum
+					&& result_info->type.name == src_info->type.name;
 				ValueId converted = ValueId::Invalid();
 				if (result_info && result_info->type.IsConcreteInteger() && src_info
 				    && src_info->type.IsConcreteFloat())
@@ -5612,7 +5639,9 @@ namespace Rhenium
 					converted = m_function.instructions[conversion.value].result;
 				}
 				else if (result_info
-				         && (result_info->type.IsVector() || result_info->type.IsVectorMask()))
+				         && (result_info->type.IsVector() || result_info->type.IsVectorMask())
+				         && !(src_info
+				              && (src_info->type.IsVector() || src_info->type.IsVectorMask())))
 				{
 					const InstructionId splat = Emit(
 						VerificationOperation::VectorSplat,
@@ -5623,11 +5652,15 @@ namespace Rhenium
 					);
 					converted = m_function.instructions[splat.value].result;
 				}
+				else if (same_enum_identity)
+				{
+					converted = arguments[0];
+				}
 				else if (result_info
 				         && (result_info->type.IsConcreteFloat()
 				             || result_info->type.IsConcreteInteger()
 				             || result_info->type.kind == Type::Kind::Enum
-				             || result_info->type == Type::Bool()))
+				             || result_info->type.WithoutSecret() == Type::Bool()))
 				{
 					const VerificationOperation operation =
 						result_info->type.IsConcreteFloat()
@@ -6150,7 +6183,9 @@ namespace Rhenium
 									call_info->interval.lower;
 							return m_function.instructions[instruction.value].result;
 						}
-						if (expression.first && expression.first->kind == Expr::Kind::Name
+						if ((!call_info || !call_info->is_type_conversion)
+						    && m_model.resolved_calls.count(&expression) == 0 && expression.first
+						    && expression.first->kind == Expr::Kind::Name
 						    && IsHostedIOFunction(expression.first->text))
 						{
 							std::vector<ValueId> arguments;

@@ -1,4 +1,5 @@
 #include "CompilerCLI.h"
+#include "ProofKernel.h"
 
 #include <gtest/gtest.h>
 #include <poll.h>
@@ -20,7 +21,11 @@ namespace fs = std::filesystem;
 
 namespace
 {
+	using Rhenium::KernelVerifyOptions;
+	using Rhenium::KernelVerifyResult;
+	using Rhenium::ReadProofCertificateFile;
 	using Rhenium::RunCompilerCLI;
+	using Rhenium::VerifyStandaloneCertificate;
 
 	class TempDirectory
 	{
@@ -2730,6 +2735,597 @@ i32 main() {
 			EXPECT_TRUE(is_valid_single_json_doc(err.str())) << err.str();
 			EXPECT_NE(err.str().find("\"explain_proof_units\":["), std::string::npos);
 			EXPECT_NE(err.str().find("\"explain_codegen_units\":["), std::string::npos);
+		}
+	}
+
+	TEST(CompilerCLI, EmitCertificateDefaultsToMinimalTcbUnlessAllowProverSteps)
+	{
+		TempDirectory  temp;
+		const fs::path ok_src   = temp.Path() / "ok_cert_default.rhn";
+		const fs::path ok_cert  = temp.Path() / "ok_cert_default.rhcert";
+		const fs::path dom_src  = temp.Path() / "dom_cert_default.rhn";
+		const fs::path dom_cert = temp.Path() / "dom_cert_default.rhcert";
+
+		WriteFile(ok_src, R"rhn(
+module cli.default_strict;
+
+pub u32 bounded(u32 a, u32 b)
+requires a <= 10
+requires b <= 20
+ensures result <= 30
+{
+    return a + b;
+}
+)rhn");
+
+		WriteFile(dom_src, R"rhn(
+module cli.default_dom;
+
+void quantifier_proof() {
+    assert forall (u32 k in 0..4) k < 4;
+}
+)rhn");
+
+		// 1. `--help` advertises `--allow-prover-steps` and `--minimal-tcb` (not `--strict-kernel`).
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(RunCompilerCLI({"--help"}, in, out, err), 0);
+			EXPECT_NE(out.str().find("--minimal-tcb"), std::string::npos) << out.str();
+			EXPECT_NE(out.str().find("--allow-prover-steps"), std::string::npos) << out.str();
+			EXPECT_EQ(out.str().find("--strict-kernel"), std::string::npos) << out.str();
+		}
+
+		// 2. `--emit-certificate=PATH` without `--minimal-tcb` produces a 0-domain_step cert.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--emit-certificate=" + ok_cert.string(), ok_src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(ok_cert));
+			std::string load_err;
+			const auto  cert = ReadProofCertificateFile(ok_cert.string(), load_err);
+			ASSERT_TRUE(cert.has_value()) << load_err;
+			KernelVerifyOptions strict_opts;
+			strict_opts.strict_kernel = true;
+			const KernelVerifyResult vr = VerifyStandaloneCertificate(*cert, strict_opts);
+			EXPECT_TRUE(vr.ok);
+			EXPECT_EQ(vr.domain_step_present, 0u);
+		}
+
+		// 3. Plain `--check --smt-solver=none` (no `--emit-certificate`) still succeeds.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "--smt-solver=none", dom_src.string()}, in, out, err),
+				0
+			) << err.str();
+		}
+
+		// 4. `--emit-certificate=PATH --smt-solver=none` fails by default because DomainStep
+		//    is rejected unless `--allow-prover-steps` is passed.
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--smt-solver=none",
+						"--emit-certificate=" + dom_cert.string(),
+						dom_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_NE(err.str().find("strict kernel mode rejects"), std::string::npos) << err.str();
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--smt-solver=none",
+						"--allow-prover-steps",
+						"--emit-certificate=" + dom_cert.string(),
+						dom_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(dom_cert));
+		}
+
+		// 5. Contradictory `--minimal-tcb` / `--strict-kernel` + `--allow-prover-steps` fails (exit 2).
+		for (const char* strict_flag: {"--minimal-tcb", "--strict-kernel"})
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--check", strict_flag, "--allow-prover-steps", ok_src.string()},
+					in,
+					out,
+					err
+				),
+				2
+			) << strict_flag;
+			EXPECT_NE(err.str().find("cannot be combined"), std::string::npos) << err.str();
+		}
+
+		// 6. Same-enum identity conversion (`Sparse(e)`) must emit a certificate verifiable by
+		//    standalone default strict `rhenium-verify-cert` (0 DomainStep, 0 ConstantEval).
+		{
+			const fs::path enum_src  = temp.Path() / "same_enum.rhn";
+			const fs::path enum_cert = temp.Path() / "same_enum.rhcert";
+			WriteFile(enum_src, R"rhn(
+module cli.same_enum;
+
+pub enum Sparse : u32 {
+    A = 0,
+    B = 100000,
+}
+
+pub u32 tag_plus(Sparse e, u32 n)
+requires n < 10
+{
+    const Sparse s = Sparse(e);
+    return u32(s) == 0 ? (n + 1) : n;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--check", "--emit-certificate=" + enum_cert.string(), enum_src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			ASSERT_TRUE(fs::exists(enum_cert));
+			out.str("");
+			err.str("");
+			EXPECT_EQ(Rhenium::RunVerifyCertCLI({enum_cert.string()}, out, err), 0) << err.str();
+			std::string load_err;
+			const auto  cert = ReadProofCertificateFile(enum_cert.string(), load_err);
+			ASSERT_TRUE(cert.has_value()) << load_err;
+			KernelVerifyOptions strict_opts;
+			strict_opts.strict_kernel = true;
+			const KernelVerifyResult vr = VerifyStandaloneCertificate(*cert, strict_opts);
+			EXPECT_TRUE(vr.ok);
+			EXPECT_EQ(vr.domain_step_present, 0u);
+			EXPECT_EQ(vr.constant_verified, 0u);
+		}
+
+		// 7. Imported type alias `m.target_has(x)` with colliding local function `target_has(x)`,
+		//    plus ordinary imported `m.kEnable` `comptime_bool` pruning in LLVM IR.
+		{
+			const fs::path ifaces   = temp.Path() / "m_ifaces";
+			fs::create_directories(ifaces);
+			const fs::path mod_src  = temp.Path() / "m_mod.rhn";
+			const fs::path mod_obj  = temp.Path() / "m_mod.o";
+			const fs::path mod_rhi  = ifaces / "m_mod.rhi";
+			const fs::path app_src  = temp.Path() / "m_app.rhn";
+			const fs::path app_ir   = temp.Path() / "m_app.ll";
+			const fs::path app_bin  = temp.Path() / "m_app_bin";
+			const fs::path flag_src = temp.Path() / "m_flag.rhn";
+			const fs::path flag_ir  = temp.Path() / "m_flag.ll";
+
+			WriteFile(mod_src, R"rhn(
+module m_mod;
+
+pub type target_has = u8;
+pub const bool kEnable = true;
+)rhn");
+			WriteFile(app_src, R"rhn(
+module m_app;
+import m_mod as m;
+
+u8 target_has(u8 x) {
+    return 99;
+}
+
+u8 convert_via_alias(u32 x)
+requires x <= 255
+{
+    return m.target_has(x);
+}
+
+i32 main() {
+    const u8 v = convert_via_alias(42);
+    return v == 42 ? 0 : 1;
+}
+)rhn");
+			WriteFile(flag_src, R"rhn(
+module m_flag;
+import m_mod as m;
+
+target_feature("avx2") u8 avx2_only(u8 x) {
+    return x;
+}
+
+pub u8 dispatch_via_imported_const(u8 x) {
+    if (m.kEnable && target_has("avx2")) {
+        return avx2_only(x);
+    }
+    return x;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"--mcpu=x86-64",
+						"--emit-obj=" + mod_obj.string(),
+						"--emit-interface=" + mod_rhi.string(),
+						mod_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+
+			err.str("");
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"-O0",
+						"--mcpu=x86-64",
+						"-I",
+						ifaces.string(),
+						"--emit-ir=" + app_ir.string(),
+						app_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			{
+				std::ifstream     ir_in(app_ir);
+				std::ostringstream ir_buf;
+				ir_buf << ir_in.rdbuf();
+				const std::string ir = ir_buf.str();
+				// `m.target_has(x)` MUST NOT call local `@target_has`!
+				EXPECT_EQ(ir.find("call zeroext i8 @target_has("), std::string::npos) << ir;
+			}
+
+			// Ordinary imported `m.kEnable` must propagate `comptime_bool` so
+			// `m.kEnable && target_has("avx2")` folds & prunes `@avx2_only` on `x86-64`!
+			err.str("");
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"-O0",
+						"--mcpu=x86-64",
+						"-I",
+						ifaces.string(),
+						"--emit-obj=" + (temp.Path() / "m_flag.o").string(),
+						"--emit-ir=" + flag_ir.string(),
+						flag_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			{
+				std::ifstream     ir_in(flag_ir);
+				std::ostringstream ir_buf;
+				ir_buf << ir_in.rdbuf();
+				const std::string ir = ir_buf.str();
+				EXPECT_EQ(ir.find("call zeroext i8 @avx2_only("), std::string::npos) << ir;
+			}
+
+			// Also link & execute: must return exit 0 (`v == 42`, NOT `99`).
+			err.str("");
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{
+						"-O2",
+						"--mcpu=x86-64",
+						"-I",
+						ifaces.string(),
+						"-o",
+						app_bin.string(),
+						app_src.string(),
+						mod_obj.string(),
+					},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			EXPECT_EQ(RunCommand({app_bin.string()}), 0);
+		}
+
+		// 8. End-to-end runtime verification of `{ptr, end}` tail-slice cursors on empty (0),
+		//    below-threshold (15 < 16), exact-boundary (16 == 16), above-threshold (17, 64),
+		//    swapped comparisons, `== 0`/`!= 0`, multi-step updates, and nested-scope shadowing.
+		{
+			const fs::path tail_src = temp.Path() / "tail_cursor_rt.rhn";
+			const fs::path tail_bin = temp.Path() / "tail_cursor_rt";
+			WriteFile(tail_src, R"rhn(
+module cli.tail_cursor_rt;
+
+const usize kMin = 16;
+
+usize scan_sum(const u8[] src, u8[] dst, out u64 sum_out)
+requires dst.len >= src.len
+{
+    const u8[] sp = src;
+    u8[] dp = dst[0..dst.len];
+    u64 acc = 0;
+    usize steps = 0;
+    while (likely(sp.len >= kMin && kMin <= dp.len))
+    invariant steps <= src.len
+    decreases src.len - steps
+    {
+        // Exercise multiple updates in one iteration + nested-scope shadowing of `sp`.
+        {
+            const u8[] sp = dst;
+            if (sp.len < kMin) {
+                sum_out = 999999;
+                return 0;
+            }
+        }
+        const u8 b0 = sp[0];
+        dp[0] = b0;
+        sp = sp[1..sp.len];
+        dp = dp[1..dp.len];
+        const u8 b1 = sp[0];
+        dp[0] = b1;
+        sp = sp[1..sp.len];
+        dp = dp[1..dp.len];
+        wrapping { acc = acc + u64(b0) + u64(b1); }
+        if (src.len - steps >= 2) {
+            steps = steps + 2;
+        } else {
+            break;
+        }
+    }
+    if (sp.len > 0 && dp.len != 0 && 0 < sp.len && sp.len <= 15) {
+        dp[0] = sp[0];
+        wrapping { acc = acc + u64(sp[0]); }
+        sp = sp[1..sp.len];
+        dp = dp[1..dp.len];
+    }
+    sum_out = acc;
+    return sp.len <= src.len ? src.len - sp.len : src.len;
+}
+
+i32 main() {
+    u8[64] in_buf;
+    u8[64] out_buf;
+    for (usize i = 0; i < 64; i = i + 1)
+    invariant i <= 64
+    decreases 64 - i
+    {
+        in_buf[i] = u8(i + 1);
+    }
+
+    // Case A: empty slice (`len == 0`) — must not underflow `limit_ptr`.
+    u64 s0 = 123;
+    const usize n0 = scan_sum(in_buf[0..0], out_buf[0..0], s0);
+    if (n0 != 0 || s0 != 0) { return 1; }
+
+    // Case B: `len == 15 < 16` — main loop skipped, tail takes 1 byte (`in_buf[0] == 1`).
+    u64 s15 = 0;
+    const usize n15 = scan_sum(in_buf[0..15], out_buf[0..15], s15);
+    if (n15 != 1 || s15 != 1 || out_buf[0] != 1) { return 2; }
+
+    // Case C: `len == 16 == kMin` — main loop runs once (2 bytes: 1+2=3), tail takes 1 byte (3) -> 3 bytes, sum 6.
+    u64 s16 = 0;
+    const usize n16 = scan_sum(in_buf[0..16], out_buf[0..16], s16);
+    if (n16 != 3 || s16 != 6 || out_buf[0] != 1 || out_buf[1] != 2 || out_buf[2] != 3) { return 3; }
+
+    // Case D: `len == 64` — main loop runs 25 times (50 bytes -> rem 14), tail takes 1 byte -> 51 bytes!
+    // Sum 1..51 = 51 * 52 / 2 = 1326.
+    u64 s64 = 0;
+    const usize n64 = scan_sum(in_buf[0..64], out_buf[0..64], s64);
+    if (n64 != 51 || s64 != 1326 || out_buf[50] != 51) { return 4; }
+
+    return 0;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"-O3", "--mcpu=x86-64-v3", "-o", tail_bin.string(), tail_src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+			EXPECT_EQ(RunCommand({tail_bin.string()}), 0);
+		}
+
+		// 9. Round-5 regressions:
+		//    - Identity-only zero-obligation module rejected by default strict `--emit-certificate`
+		//      (preventing creation of a cert that default `rhenium-verify-cert` would reject),
+		//      while `--allow-prover-steps` emits + verifies cleanly on both tools.
+		//    - Outer `defer` reading `sp.len` + early `return` inside inner scope shadowing `sp`
+		//      resolves the exact outer `sp` at runtime.
+		{
+			const fs::path id_src  = temp.Path() / "id_only.rhn";
+			const fs::path id_cert = temp.Path() / "id_only.rhcert";
+			WriteFile(id_src, "module cli.id_only;\npub u32 id(u32 x) { return x; }\n");
+			{
+				std::istringstream in;
+				std::ostringstream out;
+				std::ostringstream err;
+				EXPECT_EQ(
+					RunCompilerCLI(
+						{"--check", "--emit-certificate=" + id_cert.string(), id_src.string()},
+						in,
+						out,
+						err
+					),
+					1
+				);
+				EXPECT_NE(err.str().find("zero proof obligations"), std::string::npos) << err.str();
+				EXPECT_FALSE(fs::exists(id_cert));
+			}
+			{
+				std::istringstream in;
+				std::ostringstream out;
+				std::ostringstream err;
+				ASSERT_EQ(
+					RunCompilerCLI(
+						{
+							"--check",
+							"--allow-prover-steps",
+							"--emit-certificate=" + id_cert.string(),
+							id_src.string(),
+						},
+						in,
+						out,
+						err
+					),
+					0
+				) << err.str();
+				ASSERT_TRUE(fs::exists(id_cert));
+				out.str("");
+				err.str("");
+				EXPECT_EQ(
+					Rhenium::RunVerifyCertCLI({"--allow-prover-steps", id_cert.string()}, out, err),
+					0
+				) << err.str();
+			}
+
+			const fs::path defer_src = temp.Path() / "defer_shadow_rt.rhn";
+			const fs::path defer_bin = temp.Path() / "defer_shadow_rt";
+			WriteFile(defer_src, R"rhn(
+module cli.defer_shadow_rt;
+
+const usize IDX = 3;
+
+union Box {
+    usize A;
+    u8 B;
+};
+
+usize probe_defer(const u8[] outer_s, const u8[] inner_s, out usize outer_seen) {
+    const u8[] sp = outer_s;
+    defer {
+        outer_seen = sp.len;
+    }
+    {
+        const u8[] sp = inner_s;
+        if (sp.len >= 4) {
+            sp = sp[1..sp.len];
+        }
+        return sp.len;
+    }
+}
+
+void probe_global_defer(const u8[] a, usize n, out u8 o)
+requires a.len >= 4
+{
+    o = 0;
+    defer {
+        o = a[IDX];
+    }
+    {
+        usize IDX = n;
+        if (IDX > 100) {
+            return;
+        }
+    }
+}
+
+void probe_match_defer(Box b, const u8[] a, usize n, out u8 o)
+requires a.len >= 4
+{
+    o = 0;
+    match b {
+        .A(x) => {
+            if (x < a.len) {
+                defer {
+                    o = a[x];
+                }
+                {
+                    usize x = n;
+                    if (x > 100) {
+                        return;
+                    }
+                }
+            }
+        }
+        .B(v) => {
+            o = v;
+        }
+    }
+}
+
+i32 main() {
+    u8[20] a;
+    u8[10] b;
+    for (usize i = 0; i < 20; i = i + 1)
+    invariant i <= 20
+    decreases 20 - i
+    {
+        a[i] = u8(i + 10);
+    }
+    usize seen = 0;
+    const usize ret = probe_defer(a[0..20], b[0..10], seen);
+    if (ret != 9 || seen != 20) { return 1; }
+
+    u8 g_out = 0;
+    probe_global_defer(a[0..4], 99999, g_out);
+    if (g_out != 13) { return 2; }
+
+    u8 m_out = 0;
+    const Box bx = Box.A(2);
+    probe_match_defer(bx, a[0..4], 99999, m_out);
+    if (m_out != 12) { return 3; }
+
+    return 0;
+}
+)rhn");
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI({"-O2", "-o", defer_bin.string(), defer_src.string()}, in, out, err),
+				0
+			) << err.str();
+			EXPECT_EQ(RunCommand({defer_bin.string()}), 0);
 		}
 	}
 }  // namespace

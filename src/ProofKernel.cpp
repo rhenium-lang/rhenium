@@ -1479,6 +1479,76 @@ namespace Rhenium
 			return true;
 		}
 
+		bool KernelEnumValueMatchesCases(
+			KernelInt128         value,
+			std::uint32_t        target_bit_width,
+			bool                 target_is_signed,
+			bool                 in_wrapping,
+			const std::uint64_t* cases,
+			std::size_t          case_count,
+			std::string&         error_out
+		)
+		{
+			if (target_bit_width == 0 || target_bit_width > 128)
+			{
+				error_out = "enum witness has invalid target bit width";
+				return false;
+			}
+			auto fits_target = [&](KernelInt128 v) -> bool
+			{
+				if (target_bit_width == 128)
+					return target_is_signed || v >= 0;
+				return FitsIntType(v, target_bit_width, target_is_signed);
+			};
+
+			KernelInt128 candidate = value;
+			if (!in_wrapping)
+			{
+				if (!fits_target(value))
+				{
+					error_out = "enum witness value outside target enum underlying range";
+					return false;
+				}
+			}
+			else if (target_bit_width == 128)
+			{
+				// For `u128`, any negative `KernelInt128` wraps to `2^128 + value >= 2^127`,
+				// which exceeds every declared `uint64_t` enum case value.
+				if (!target_is_signed && value < 0)
+				{
+					error_out = "wrapping u128 enum witness value is not a declared case";
+					return false;
+				}
+			}
+			else
+			{
+				const KernelUInt128 mask     = (KernelUInt128{1} << target_bit_width) - 1u;
+				const KernelUInt128 low      = static_cast<KernelUInt128>(value) & mask;
+				const KernelUInt128 sign_bit = KernelUInt128{1} << (target_bit_width - 1u);
+				if (target_is_signed && (low & sign_bit) != 0)
+					candidate = static_cast<KernelInt128>(low - sign_bit)
+					          - static_cast<KernelInt128>(sign_bit);
+				else
+					candidate = static_cast<KernelInt128>(low);
+			}
+
+			for (std::size_t i = 0; i < case_count; ++i)
+			{
+				const std::uint64_t cv       = cases[i];
+				const KernelInt128  case_val =
+					target_is_signed
+						? (cv >= (std::uint64_t{1} << 63)
+						       ? (static_cast<KernelInt128>(cv - (std::uint64_t{1} << 63))
+						          - static_cast<KernelInt128>(std::uint64_t{1} << 63))
+						       : static_cast<KernelInt128>(cv))
+						: static_cast<KernelInt128>(cv);
+				if (fits_target(case_val) && case_val == candidate)
+					return true;
+			}
+			error_out = "enum witness value is not a declared case";
+			return false;
+		}
+
 		bool VerifyEnumWitness(
 			const VerificationModule* module,
 			const ProofWitness&       w,
@@ -1490,15 +1560,32 @@ namespace Rhenium
 				error_out = "enum witness has inverted endpoints";
 				return false;
 			}
-			const std::vector<std::uint64_t>* cases_ptr = &w.enum_cases;
+			const std::vector<std::uint64_t>* cases_ptr        = &w.enum_cases;
 			std::vector<std::uint64_t>        ir_cases;
-			if (module && w.enum_type.IsValid())
+			std::uint32_t                     target_bit_width = w.target_bit_width;
+			bool                              target_is_signed = w.target_is_signed;
+			if (module)
 			{
+				if (!w.enum_type.IsValid() || w.enum_type.value >= module->types.size()
+				    || module->types[w.enum_type.value].kind != VerificationTypeKind::Enum)
+				{
+					error_out = "enum witness references invalid enum type in VerificationIR";
+					return false;
+				}
+				const VerificationType& ety = module->types[w.enum_type.value];
+				if (w.target_bit_width != ety.bit_width || w.target_is_signed != ety.is_signed)
+				{
+					error_out = "enum witness underlying integer type does not match VerificationIR";
+					return false;
+				}
+				target_bit_width = ety.bit_width;
+				target_is_signed = ety.is_signed;
 				for (const VerificationEnum& e: module->enums)
 				{
 					if (e.type != w.enum_type)
 						continue;
-					if (e.first_case + e.case_count <= module->enum_case_values.size())
+					if (e.first_case <= module->enum_case_values.size()
+					    && e.case_count <= module->enum_case_values.size() - e.first_case)
 						ir_cases.assign(
 							module->enum_case_values.begin() + e.first_case,
 							module->enum_case_values.begin() + e.first_case + e.case_count
@@ -1517,6 +1604,11 @@ namespace Rhenium
 				error_out = "enum witness has empty allowed case set";
 				return false;
 			}
+			if (target_bit_width == 0 || target_bit_width > 128)
+			{
+				error_out = "enum witness has invalid target bit width";
+				return false;
+			}
 			KernelInt128 span = 0;
 			if (!CheckedSub128(w.enum_interval.hi, w.enum_interval.lo, span) || span < 0
 			    || span > 1024)
@@ -1524,24 +1616,18 @@ namespace Rhenium
 				error_out = "enum witness value interval too wide for kernel verification";
 				return false;
 			}
-			const std::uint64_t mask =
-				(w.enum_wrapping && w.target_bit_width > 0 && w.target_bit_width < 64)
-					? ((std::uint64_t{1} << w.target_bit_width) - 1u)
-					: kU64Max;
 			for (KernelInt128 v = w.enum_interval.lo;; ++v)
 			{
-				if (!w.enum_wrapping && (v < 0 || static_cast<KernelUInt128>(v) > kU64Max))
-				{
-					error_out = "enum witness value outside non-negative u64 range";
+				if (!KernelEnumValueMatchesCases(
+						v,
+						target_bit_width,
+						target_is_signed,
+						w.enum_wrapping,
+						cases_ptr->data(),
+						cases_ptr->size(),
+						error_out
+					))
 					return false;
-				}
-				const std::uint64_t candidate = static_cast<std::uint64_t>(v) & mask;
-				if (std::find(cases_ptr->begin(), cases_ptr->end(), candidate) == cases_ptr->end())
-				{
-					error_out = "enum witness value " + std::to_string(candidate)
-					          + " is not a declared case";
-					return false;
-				}
 				if (v == w.enum_interval.hi)
 					break;
 			}
@@ -4708,20 +4794,26 @@ namespace Rhenium
 						if (iv.known && iv.lo == iv.hi)
 						{
 							const VerificationType& dst_t = m_module.types[inst.type.value];
-							if (inst.in_wrapping
-							    || (iv.lo >= 0 && static_cast<KernelUInt128>(iv.lo) <= kU64Max))
+							if (dst_t.kind == VerificationTypeKind::Enum)
 							{
-								std::uint64_t cand = static_cast<std::uint64_t>(iv.lo);
-								if (inst.in_wrapping && dst_t.bit_width > 0
-								    && dst_t.bit_width < 64)
-									cand &= (std::uint64_t{1} << dst_t.bit_width) - 1u;
 								for (const VerificationEnum& e: m_module.enums)
 									if (e.type == inst.type
-									    && e.first_case + e.case_count
-									           <= m_module.enum_case_values.size())
-										for (std::uint32_t k = 0; k < e.case_count; ++k)
-											if (m_module.enum_case_values[e.first_case + k] == cand)
-												return true;
+									    && e.first_case <= m_module.enum_case_values.size()
+									    && e.case_count
+									           <= m_module.enum_case_values.size() - e.first_case)
+									{
+										std::string match_err;
+										if (KernelEnumValueMatchesCases(
+												iv.lo,
+												dst_t.bit_width,
+												dst_t.is_signed,
+												inst.in_wrapping,
+												m_module.enum_case_values.data() + e.first_case,
+												e.case_count,
+												match_err
+											))
+											return true;
+									}
 							}
 						}
 					}
@@ -14938,6 +15030,13 @@ namespace Rhenium
 									default: break;
 								}
 							}
+							else if (eff == VerificationOperation::Equal)
+							{
+								if (ri.known)
+									TightenValAndAlias(lv, ri, st);
+								if (li.known)
+									TightenValAndAlias(rv, li, st);
+							}
 							const LinearForm lf = ExtractLinearForm(lv, st, true);
 							const LinearForm rf = ExtractLinearForm(rv, st, true);
 							if (lf.valid && rf.valid)
@@ -17191,6 +17290,9 @@ namespace Rhenium
 						break;
 					case VerificationOperation::SimdMismatch16:
 						set_res_iv(OptInterval::Range(0, 16));
+						break;
+					case VerificationOperation::SimdMismatch32:
+						set_res_iv(OptInterval::Range(0, 32));
 						break;
 					case VerificationOperation::VectorWidenLo:
 					case VerificationOperation::VectorWidenHi:
@@ -24403,6 +24505,10 @@ namespace Rhenium
 						         && ob.witness.enum_type != ir_inst->type)
 							err = "enum membership witness target type does not match "
 							      "VerificationIR instruction";
+						else if (module && ir_inst
+						         && ob.witness.enum_wrapping != ir_inst->in_wrapping)
+							err = "enum membership witness wrapping mode does not match "
+							      "VerificationIR instruction";
 						else
 							ok = VerifyEnumWitness(module, ob.witness, err);
 						if (ok && module && analyzer && ir_inst && ir_st)
@@ -26103,11 +26209,17 @@ namespace Rhenium
 					w.Bool(pw.target_is_signed);
 					break;
 				case ProofWitnessKind::EnumMembership:
+					// Mandatory discriminator bit `0x80` separates the signedness-aware flags
+					// layout (`0x80..0x83`) unambiguously from legacy Boolean encodings (`0x00`/`0x01`).
 					w.U32(pw.enum_type.value);
 					w.I128(pw.enum_interval.lo);
 					w.I128(pw.enum_interval.hi);
 					w.U32(pw.target_bit_width);
-					w.Bool(pw.enum_wrapping);
+					w.U8(static_cast<std::uint8_t>(
+						std::uint8_t{0x80u}
+						| (pw.enum_wrapping ? std::uint8_t{1u} : std::uint8_t{0u})
+						| (pw.target_is_signed ? std::uint8_t{2u} : std::uint8_t{0u})
+					));
 					w.U32(static_cast<std::uint32_t>(pw.enum_cases.size()));
 					for (std::uint64_t cv: pw.enum_cases)
 						w.U64(cv);
@@ -26384,11 +26496,19 @@ namespace Rhenium
 					break;
 				case ProofWitnessKind::EnumMembership:
 					{
-						pw.enum_type.value   = r.U32();
-						pw.enum_interval.lo  = r.I128();
-						pw.enum_interval.hi  = r.I128();
-						pw.target_bit_width  = r.U32();
-						pw.enum_wrapping     = r.Bool();
+						pw.enum_type.value            = r.U32();
+						pw.enum_interval.lo           = r.I128();
+						pw.enum_interval.hi           = r.I128();
+						pw.target_bit_width           = r.U32();
+						const std::uint8_t enum_flags = r.U8();
+						if (!r.Ok() || (enum_flags & std::uint8_t{0x80u}) == 0u
+						    || (enum_flags & ~std::uint8_t{0x83u}) != 0u)
+						{
+							error_out = "legacy or invalid enum witness flags in certificate";
+							return std::nullopt;
+						}
+						pw.enum_wrapping    = (enum_flags & std::uint8_t{1u}) != 0u;
+						pw.target_is_signed = (enum_flags & std::uint8_t{2u}) != 0u;
 						const std::uint32_t cn = r.U32();
 						if (!r.Ok() || cn > 65536)
 						{
@@ -26632,8 +26752,11 @@ namespace Rhenium
 	)
 	{
 		KernelVerifyOptions options;
-		bool                print_summary = true;
-		std::string         cert_path;
+		options.strict_kernel = true;
+		bool        strict_explicit    = false;
+		bool        allow_prover_steps = false;
+		bool        print_summary      = true;
+		std::string cert_path;
 
 		for (const std::string& arg: arguments)
 		{
@@ -26644,14 +26767,20 @@ namespace Rhenium
 					<< "Independently verify a Rhenium binary proof certificate using only\n"
 					<< "the standalone proof-checking kernel (zero prover/SMT/LLVM deps).\n\n"
 					<< "Options:\n"
-					<< "  -h, --help     Show this help\n"
-					<< "  --minimal-tcb  Reject non-elementary domain-step witnesses (minimal TCB)\n"
-					<< "  --quiet        Suppress summary output on success\n";
+					<< "  -h, --help            Show this help\n"
+					<< "  --minimal-tcb         Require 100% kernel-verified witnesses (default)\n"
+					<< "  --allow-prover-steps  Allow prover-trusted DomainStep witnesses (VERIFIED-PARTIAL)\n"
+					<< "  --quiet               Suppress summary output on success\n";
 				return 0;
 			}
-			if (arg == "--minimal-tcb" || arg == "--strict")
+			if (arg == "--minimal-tcb" || arg == "--strict-kernel" || arg == "--strict")
 			{
-				options.strict_kernel = true;
+				strict_explicit = true;
+				continue;
+			}
+			if (arg == "--allow-prover-steps")
+			{
+				allow_prover_steps = true;
 				continue;
 			}
 			if (arg == "--quiet")
@@ -26671,6 +26800,15 @@ namespace Rhenium
 			}
 			cert_path = arg;
 		}
+
+		if (strict_explicit && allow_prover_steps)
+		{
+			standard_error
+				<< "rhenium-verify-cert: --minimal-tcb cannot be combined with "
+				   "--allow-prover-steps\n";
+			return 2;
+		}
+		options.strict_kernel = !allow_prover_steps;
 
 		if (cert_path.empty())
 		{

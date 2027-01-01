@@ -36,9 +36,10 @@ namespace Rhenium
 				   << "      --emit-obj=PATH       Emit an object to PATH without linking\n"
 				   << "      --emit-interface      Emit a binary `.rhi` module interface\n"
 				   << "      --emit-interface=PATH Emit a binary `.rhi` module interface to PATH\n"
-				   << "      --emit-certificate    Emit a verifiable `.rhcert` proof certificate\n"
-				   << "      --emit-certificate=PATH Emit a `.rhcert` proof certificate to PATH\n"
-				   << "      --minimal-tcb         Require 100% elementary kernel-verified witnesses (minimal TCB)\n"
+				   << "      --emit-certificate    Emit a kernel-only `.rhcert` proof certificate (minimal TCB)\n"
+				   << "      --emit-certificate=PATH Emit a kernel-only `.rhcert` proof certificate to PATH\n"
+				   << "      --minimal-tcb         Require 100% elementary kernel-verified witnesses (default with --emit-certificate)\n"
+				   << "      --allow-prover-steps  Allow prover-trusted DomainStep witnesses in emitted `.rhcert` certificates\n"
 				   << "      --emit-header         Emit a C/C++ header beside the input\n"
 				   << "      --emit-header=PATH    Emit a C/C++ header to PATH\n"
 				   << "      --checked-exports     Emit `<sym>_checked` C-boundary wrappers validating contracts & overlap\n"
@@ -140,14 +141,16 @@ namespace Rhenium
 		{
 			CompileOptions           options;
 			std::vector<std::string> rhn_inputs;
-			bool                     print_ir         = false;
-			bool                     emit_object      = false;
-			bool                     emit_header      = false;
-			bool                     emit_interface   = false;
-			bool                     emit_certificate = false;
-			bool                     library_mode     = false;
-			bool                     output_given     = false;
-			bool                     options_active   = true;
+			bool                     print_ir               = false;
+			bool                     emit_object            = false;
+			bool                     emit_header            = false;
+			bool                     emit_interface         = false;
+			bool                     emit_certificate       = false;
+			bool                     strict_kernel_explicit = false;
+			bool                     allow_prover_steps     = false;
+			bool                     library_mode           = false;
+			bool                     output_given           = false;
+			bool                     options_active         = true;
 		if (const char* env_cache = std::getenv("RHENIUM_PROOF_CACHE");
 		    env_cache && env_cache[0] != '\0')
 		{
@@ -522,7 +525,12 @@ namespace Rhenium
 			}
 			if (options_active && (argument == "--minimal-tcb" || argument == "--strict-kernel"))
 			{
-				options.proof_options.strict_kernel = true;
+				strict_kernel_explicit = true;
+				continue;
+			}
+			if (options_active && argument == "--allow-prover-steps")
+			{
+				allow_prover_steps = true;
 				continue;
 			}
 			if (options_active && argument == "--emit-header")
@@ -735,6 +743,14 @@ namespace Rhenium
 				<< "rheniumc: cannot combine JSON output mode with explicit `=text` output\n";
 			return 2;
 		}
+		if (strict_kernel_explicit && allow_prover_steps)
+		{
+			standard_error
+				<< "rheniumc: --minimal-tcb cannot be combined with --allow-prover-steps\n";
+			return 2;
+		}
+		if (strict_kernel_explicit || (emit_certificate && !allow_prover_steps))
+			options.proof_options.strict_kernel = true;
 
 		if (rhn_inputs.empty())
 		{

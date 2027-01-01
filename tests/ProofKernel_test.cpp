@@ -2405,16 +2405,19 @@ void quantifier_proof() {
 }
 )rhn");
 
-		// 1. `--help` documents `--minimal-tcb` as the primary flag (not `--strict`).
+		// 1. `--help` documents `--minimal-tcb` and `--allow-prover-steps` (not `--strict`).
 		{
 			std::ostringstream out;
 			std::ostringstream err;
 			ASSERT_EQ(RunVerifyCertCLI({"--help"}, out, err), 0);
 			EXPECT_NE(out.str().find("--minimal-tcb"), std::string::npos) << out.str();
+			EXPECT_NE(out.str().find("--allow-prover-steps"), std::string::npos) << out.str();
 			EXPECT_EQ(out.str().find("--strict"), std::string::npos) << out.str();
 		}
 
-		// 2. Emit kernel-only `.rhcert` with `rheniumc --minimal-tcb` and verify via `rhenium-verify-cert`.
+		// 2. Emit kernel-only `.rhcert` with `rheniumc --emit-certificate=...` (no `--minimal-tcb`
+		//    required: strict kernel-only mode is automatic when emitting certificates!) and
+		//    verify via `rhenium-verify-cert` (default, `--minimal-tcb`, `--strict-kernel`, `--strict`).
 		{
 			std::istringstream in;
 			std::ostringstream out;
@@ -2423,7 +2426,6 @@ void quantifier_proof() {
 				RunCompilerCLI(
 					{
 						"--check",
-						"--minimal-tcb",
 						"--emit-certificate=" + ok_cert.string(),
 						ok_src.string(),
 					},
@@ -2439,6 +2441,7 @@ void quantifier_proof() {
 		for (const std::vector<std::string>& args: std::vector<std::vector<std::string>>{
 		         {ok_cert.string()},
 		         {"--minimal-tcb", ok_cert.string()},
+		         {"--strict-kernel", ok_cert.string()},
 		         {"--strict", ok_cert.string()},
 		     })
 		{
@@ -2451,9 +2454,33 @@ void quantifier_proof() {
 			) << out.str();
 		}
 
-		// 3. Emit default-mode `.rhcert` containing DomainStep obligations:
-		//    - default `rhenium-verify-cert` exits 0 and prints prover-trusted step count
-		//    - `--minimal-tcb` and legacy `--strict` exit 1 and print REJECTED
+		// 3. Emit a partial `.rhcert` containing DomainStep obligations via
+		//    `--smt-solver=none --allow-prover-steps`:
+		//    - `--smt-solver=none --emit-certificate=...` WITHOUT `--allow-prover-steps` MUST fail
+		//    - default `rhenium-verify-cert` (and `--minimal-tcb`/`--strict-kernel`/`--strict`)
+		//      exits 1 and prints REJECTED
+		//    - `rhenium-verify-cert --allow-prover-steps` exits 0 and prints VERIFIED-PARTIAL
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{
+						"--check",
+						"--smt-solver=none",
+						"--emit-certificate=" + dom_cert.string(),
+						dom_src.string(),
+					},
+					in,
+					out,
+					err
+				),
+				1
+			);
+			EXPECT_NE(err.str().find("strict kernel mode rejects"), std::string::npos) << err.str();
+		}
+
 		{
 			std::istringstream in;
 			std::ostringstream out;
@@ -2462,6 +2489,8 @@ void quantifier_proof() {
 				RunCompilerCLI(
 					{
 						"--check",
+						"--smt-solver=none",
+						"--allow-prover-steps",
 						"--emit-certificate=" + dom_cert.string(),
 						dom_src.string(),
 					},
@@ -2474,10 +2503,26 @@ void quantifier_proof() {
 			ASSERT_TRUE(fs::exists(dom_cert));
 		}
 
+		for (const std::vector<std::string>& args: std::vector<std::vector<std::string>>{
+		         {dom_cert.string()},
+		         {"--minimal-tcb", dom_cert.string()},
+		         {"--strict-kernel", dom_cert.string()},
+		         {"--strict", dom_cert.string()},
+		     })
 		{
 			std::ostringstream out;
 			std::ostringstream err;
-			ASSERT_EQ(RunVerifyCertCLI({dom_cert.string()}, out, err), 0) << err.str();
+			EXPECT_EQ(RunVerifyCertCLI(args, out, err), 1);
+			EXPECT_NE(out.str().find("status: REJECTED\n"), std::string::npos) << out.str();
+			EXPECT_NE(err.str().find("strict kernel mode rejects"), std::string::npos) << err.str();
+		}
+
+		{
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunVerifyCertCLI({"--allow-prover-steps", dom_cert.string()}, out, err), 0
+			) << err.str();
 			EXPECT_NE(
 				out.str().find("status: VERIFIED-PARTIAL (prover-trusted: "),
 				std::string::npos
@@ -2488,15 +2533,30 @@ void quantifier_proof() {
 			EXPECT_EQ(out.str().find("kernel-only"), std::string::npos) << out.str();
 		}
 
-		for (const char* flag: {"--minimal-tcb", "--strict"})
+		// 4. Contradictory strict + `--allow-prover-steps` flags fail with exit code 2 on both tools.
 		{
 			std::ostringstream out;
 			std::ostringstream err;
-			EXPECT_EQ(RunVerifyCertCLI({flag, dom_cert.string()}, out, err), 1) << flag;
-			EXPECT_NE(out.str().find("status: REJECTED\n"), std::string::npos)
-				<< flag << ": " << out.str();
-			EXPECT_NE(err.str().find("strict kernel mode rejects"), std::string::npos)
-				<< flag << ": " << err.str();
+			EXPECT_EQ(
+				RunVerifyCertCLI({"--minimal-tcb", "--allow-prover-steps", ok_cert.string()}, out, err),
+				2
+			);
+			EXPECT_NE(err.str().find("cannot be combined"), std::string::npos) << err.str();
+		}
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI(
+					{"--check", "--minimal-tcb", "--allow-prover-steps", ok_src.string()},
+					in,
+					out,
+					err
+				),
+				2
+			);
+			EXPECT_NE(err.str().find("cannot be combined"), std::string::npos) << err.str();
 		}
 	}
 
@@ -3927,5 +3987,395 @@ requires forall (usize i in 2..4) a[usize(bool(i))] == 7
 				);
 			}
 		}
+	}
+
+	TEST(RheniumProofKernel, Wide128EnumConversionSoundnessAndForgedWitnesses)
+	{
+			constexpr KernelInt128 kU64Max128 =
+				static_cast<KernelInt128>(std::numeric_limits<std::uint64_t>::max());
+			constexpr KernelInt128 kTwoPow64 = kU64Max128 + 1;
+
+			auto check_must_fail_and_forged_kernel = [](const char*        label,
+			                                            const std::string& src,
+			                                            KernelInt128       forged_val,
+			                                            std::uint32_t      forged_bits,
+			                                            bool               forged_signed,
+			                                            bool               forged_wrapping,
+			                                            std::vector<std::uint64_t> forged_cases)
+			{
+				ParseResult p = Parser(src).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics)) << label;
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics)) << label;
+				VerificationBuildResult ir = BuildVerificationIR(*p.module, s);
+				ASSERT_FALSE(HasErrors(ir.diagnostics)) << label;
+
+				ProofOptions po;
+				po.strict_kernel = false;
+				VerificationProofResult pr = ProveVerificationIR(ir.module, po);
+				EXPECT_FALSE(pr.complete) << label << " unexpectedly proved!";
+				EXPECT_TRUE(HasErrors(pr.diagnostics)) << label << " missing proof error!";
+
+				// Locate the enum Convert instruction in VerificationIR and try forging BOTH
+				// EnumMembership and ConstantEval certificates against VerifyProofCertificate.
+				FunctionId         fn_id;
+				BlockId            bb_id;
+				InstructionId      inst_id;
+				VerificationTypeId enum_tid;
+				for (std::size_t fi = 0; fi < ir.module.functions.size(); ++fi)
+				{
+					const VerificationFunction& fn = ir.module.functions[fi];
+					for (std::size_t bi = 0; bi < fn.blocks.size(); ++bi)
+					{
+						const VerificationBlock& bb = fn.blocks[bi];
+						if (!bb.first_instruction.IsValid() || !bb.last_instruction.IsValid())
+							continue;
+						for (std::uint32_t ii = bb.first_instruction.value;
+						     ii <= bb.last_instruction.value && ii < fn.instructions.size();
+						     ++ii)
+						{
+							const VerificationInstruction& ins = fn.instructions[ii];
+							if (ins.operation == VerificationOperation::Convert
+							    && ins.type.IsValid() && ins.type.value < ir.module.types.size()
+							    && ir.module.types[ins.type.value].kind
+							           == VerificationTypeKind::Enum)
+							{
+								fn_id    = FunctionId::FromIndex(static_cast<std::uint32_t>(fi));
+								bb_id    = BlockId::FromIndex(static_cast<std::uint32_t>(bi));
+								inst_id  = InstructionId::FromIndex(ii);
+								enum_tid = ins.type;
+							}
+						}
+					}
+				}
+				ASSERT_TRUE(inst_id.IsValid()) << label;
+
+				// 1. Forged EnumMembership witness on VerificationModule -> MUST be rejected!
+				{
+					ProofCertificate forged;
+					forged.ir_hash     = ComputeVerificationIRHash(ir.module);
+					forged.module_name = std::string(ir.module.String(ir.module.name));
+					ObligationCertificate ob;
+					ob.function_id              = fn_id;
+					ob.block_id                 = bb_id;
+					ob.instruction_id           = inst_id;
+					ob.kind                     = VerificationObligationKind::ConversionProducesValidEnum;
+					ob.witness.kind             = ProofWitnessKind::EnumMembership;
+					ob.witness.enum_type        = enum_tid;
+					ob.witness.enum_interval    = {forged_val, forged_val};
+					ob.witness.target_bit_width = forged_bits;
+					ob.witness.target_is_signed = forged_signed;
+					ob.witness.enum_wrapping    = forged_wrapping;
+					ob.witness.enum_cases       = forged_cases;
+					forged.obligations.push_back(ob);
+
+					KernelVerifyOptions kopt;
+					kopt.strict_kernel     = true;
+					kopt.check_ir_coverage = false;
+					EXPECT_FALSE(VerifyProofCertificate(ir.module, forged, kopt).ok)
+						<< label << " forged EnumMembership accepted by module kernel!";
+					EXPECT_FALSE(VerifyStandaloneCertificate(forged, kopt).ok)
+						<< label << " forged EnumMembership accepted by standalone kernel!";
+
+					// Also reject after binary `.rhcert` serialization round-trip!
+					const auto bytes = SerializeProofCertificate(forged);
+					std::string derr;
+					auto decoded = DeserializeProofCertificate(bytes.data(), bytes.size(), derr);
+					ASSERT_TRUE(decoded.has_value()) << label << ": " << derr;
+					EXPECT_FALSE(VerifyStandaloneCertificate(*decoded, kopt).ok)
+						<< label << " forged EnumMembership accepted after .rhcert round-trip!";
+				}
+
+				// 2. Forged ConstantEval witness on VerificationModule -> MUST be rejected!
+				{
+					ProofCertificate forged;
+					forged.ir_hash     = ComputeVerificationIRHash(ir.module);
+					forged.module_name = std::string(ir.module.String(ir.module.name));
+					ObligationCertificate ob;
+					ob.function_id            = fn_id;
+					ob.block_id               = bb_id;
+					ob.instruction_id         = inst_id;
+					ob.kind                   = VerificationObligationKind::ConversionProducesValidEnum;
+					ob.witness.kind           = ProofWitnessKind::ConstantEval;
+					ob.witness.constant_holds = true;
+					forged.obligations.push_back(ob);
+
+					KernelVerifyOptions kopt;
+					kopt.strict_kernel     = true;
+					kopt.check_ir_coverage = false;
+					EXPECT_FALSE(VerifyProofCertificate(ir.module, forged, kopt).ok)
+						<< label << " forged ConstantEval accepted by module kernel!";
+				}
+			};
+
+			// Must-fail A1: signed i128 enum, UINT64_MAX must NOT collide with Neg = -1 (non-wrapping).
+			check_must_fail_and_forged_kernel(
+				"i128_u64max_nonwrapping",
+				R"rhn(
+module enum128_a1;
+pub enum E : i128 { Neg = -1, Zero = 0 }
+pub E f(i128 x) requires x == 18446744073709551615 { return E(x); }
+)rhn",
+				kU64Max128,
+				128,
+				true,
+				false,
+				{static_cast<std::uint64_t>(-1), 0u}
+			);
+
+			// Must-fail A2: signed i128 enum, UINT64_MAX must NOT collide with Neg = -1 (wrapping).
+			check_must_fail_and_forged_kernel(
+				"i128_u64max_wrapping",
+				R"rhn(
+module enum128_a2;
+pub enum E : i128 { Neg = -1, Zero = 0 }
+pub E f(i128 x) requires x == 18446744073709551615 { wrapping { return E(x); } }
+)rhn",
+				kU64Max128,
+				128,
+				true,
+				true,
+				{static_cast<std::uint64_t>(-1), 0u}
+			);
+
+			// Must-fail B: u128 enum inside wrapping, 2^64 must NOT truncate to 0 and match Zero.
+			check_must_fail_and_forged_kernel(
+				"u128_2pow64_wrapping",
+				R"rhn(
+module enum128_b;
+pub enum W : u128 { Zero = 0, One = 1 }
+pub W f() {
+    const u128 big = u128(18446744073709551615u64) + 1;
+    wrapping { return W(big); }
+}
+)rhn",
+				kTwoPow64,
+				128,
+				false,
+				true,
+				{0u, 1u}
+			);
+
+			// Must-fail standalone: negative value wrapping into u128 enum (`2^128 - 1`) cannot match.
+			{
+				ProofCertificate forged;
+				ObligationCertificate ob;
+				ob.kind                     = VerificationObligationKind::ConversionProducesValidEnum;
+				ob.witness.kind             = ProofWitnessKind::EnumMembership;
+				ob.witness.enum_interval    = {-1, -1};
+				ob.witness.target_bit_width = 128;
+				ob.witness.target_is_signed = false;
+				ob.witness.enum_wrapping    = true;
+				ob.witness.enum_cases       = {0u, 1u, std::numeric_limits<std::uint64_t>::max()};
+				forged.obligations.push_back(ob);
+				KernelVerifyOptions kopt;
+				kopt.strict_kernel = true;
+				EXPECT_FALSE(VerifyStandaloneCertificate(forged, kopt).ok);
+			}
+
+			// Valid variable conversions MUST succeed and round-trip cleanly through `.rhcert`!
+			auto check_valid_enum_conv = [](const char*        label,
+			                                const std::string& src,
+			                                bool               strict_mode)
+			{
+				ParseResult p = Parser(src).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics)) << label;
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics)) << label;
+				VerificationBuildResult ir = BuildVerificationIR(*p.module, s);
+				ASSERT_FALSE(HasErrors(ir.diagnostics)) << label;
+
+				ProofOptions po;
+				po.strict_kernel = strict_mode;
+				VerificationProofResult pr = ProveVerificationIR(ir.module, po);
+				for (const Diagnostic& d: pr.diagnostics)
+					EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+						<< label << ": " << d.message << ": " << d.detail;
+				ASSERT_TRUE(pr.complete) << label;
+				ASSERT_TRUE(pr.kernel_result.ok) << label;
+				EXPECT_GT(pr.kernel_result.enum_verified, 0u) << label;
+
+				const auto bytes = SerializeProofCertificate(pr.certificate);
+				std::string derr;
+				auto decoded = DeserializeProofCertificate(bytes.data(), bytes.size(), derr);
+				ASSERT_TRUE(decoded.has_value()) << label << ": " << derr;
+
+				KernelVerifyOptions kopt;
+				kopt.strict_kernel = strict_mode;
+				EXPECT_TRUE(VerifyProofCertificate(ir.module, *decoded, kopt).ok) << label;
+				EXPECT_TRUE(VerifyStandaloneCertificate(*decoded, kopt).ok) << label;
+
+				// Mutating target_is_signed, target_bit_width, or enum_wrapping in the
+				// certificate MUST be rejected by VerifyProofCertificate!
+				for (int field = 0; field < 3; ++field)
+				{
+					ProofCertificate tampered = *decoded;
+					bool             mutated  = false;
+					for (ObligationCertificate& ob: tampered.obligations)
+					{
+						if (ob.witness.kind != ProofWitnessKind::EnumMembership)
+							continue;
+						if (field == 0)
+							ob.witness.target_is_signed = !ob.witness.target_is_signed;
+						else if (field == 1)
+							ob.witness.target_bit_width =
+								ob.witness.target_bit_width == 64 ? 32 : 64;
+						else
+							ob.witness.enum_wrapping = !ob.witness.enum_wrapping;
+						mutated = true;
+					}
+					ASSERT_TRUE(mutated) << label;
+					EXPECT_FALSE(VerifyProofCertificate(ir.module, tampered, kopt).ok)
+						<< label << " tampered field=" << field << " unexpectedly accepted!";
+				}
+			};
+
+			// Valid signed i128 variable conversion `E(-1)` and unsigned u128 `W(1)`.
+			check_valid_enum_conv(
+				"valid_i128_neg1",
+				R"rhn(
+module enum128_ok1;
+pub enum E : i128 { Neg = -1, Zero = 0 }
+pub E f(i128 x) requires x == -1 { return E(x); }
+)rhn",
+				false
+			);
+			check_valid_enum_conv(
+				"valid_u128_one",
+				R"rhn(
+module enum128_ok2;
+pub enum W : u128 { Zero = 0, One = 1 }
+pub W f(u128 x) requires x == 1 { return W(x); }
+)rhn",
+				false
+			);
+			// Valid signed i8 non-wrapping `E8(-1)` and wrapping `E8(255u32)` under `--minimal-tcb`!
+			check_valid_enum_conv(
+				"valid_i8_neg1_strict",
+				R"rhn(
+module enum8_ok1;
+pub enum E8 : i8 { Neg = -1, Zero = 0 }
+pub E8 f(i8 x) requires x == -1 { return E8(x); }
+)rhn",
+				true
+			);
+			check_valid_enum_conv(
+				"valid_i8_wrap255_strict",
+				R"rhn(
+module enum8_ok2;
+pub enum E8 : i8 { Neg = -1, Zero = 0 }
+pub E8 f(u32 x) requires x == 255 { wrapping { return E8(x); } }
+)rhn",
+				true
+			);
+			// Must-fail signed i8 wrapping `254 -> -2` (not a declared case).
+			{
+				const std::string bad_wrap = R"rhn(
+module enum8_bad_wrap;
+pub enum E8 : i8 { Neg = -1, Zero = 0 }
+pub E8 f(u32 x) requires x == 254 { wrapping { return E8(x); } }
+)rhn";
+				ParseResult p = Parser(bad_wrap).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				ASSERT_FALSE(HasErrors(s.diagnostics));
+				ProofOptions po;
+				po.strict_kernel = false;
+				Prover().Prove(*p.module, s, po);
+				EXPECT_TRUE(HasErrors(s.diagnostics));
+				EXPECT_FALSE(s.proof_complete);
+			}
+
+			// Legacy Boolean enum_flags (`0x00`/`0x01`), reserved flag bits (`0x04`/`0x84`/`0xff`),
+			// and truncated enum flags MUST all be unconditionally rejected on deserialization!
+			{
+				ProofCertificate cert;
+				ObligationCertificate ob;
+				ob.kind                     = VerificationObligationKind::ConversionProducesValidEnum;
+				ob.witness.kind             = ProofWitnessKind::EnumMembership;
+				ob.witness.enum_interval    = {0, 0};
+				ob.witness.target_bit_width = 128;
+				ob.witness.target_is_signed = true;
+				ob.witness.enum_wrapping    = false;
+				ob.witness.enum_cases       = {static_cast<std::uint64_t>(-1), 0u};
+				cert.obligations.push_back(ob);
+
+				const std::vector<std::uint8_t> good = SerializeProofCertificate(cert);
+				ASSERT_GT(good.size(), 64u);
+				// Locate the `enum_flags` byte right before `case_count` (2) + 2*8-byte cases + 32-byte digest.
+				const std::size_t flags_off = good.size() - 32u - 16u - 4u - 1u;
+				ASSERT_EQ(good[flags_off], std::uint8_t{0x82u});
+
+				for (std::uint8_t bad_flag:
+				     {std::uint8_t{0x00u}, std::uint8_t{0x01u}, std::uint8_t{0x02u},
+				      std::uint8_t{0x04u}, std::uint8_t{0x84u}, std::uint8_t{0xffu}})
+				{
+					std::vector<std::uint8_t> mutated = good;
+					mutated[flags_off]                = bad_flag;
+					// Recompute trailing SHA-256 digest so deserialization reaches the flags check.
+					const auto digest = Sha256(mutated.data(), mutated.size() - 32u);
+					std::memcpy(mutated.data() + mutated.size() - 32u, digest.data(), 32u);
+					std::string err;
+					EXPECT_FALSE(
+						DeserializeProofCertificate(mutated.data(), mutated.size(), err).has_value()
+					) << "bad_flag=" << static_cast<unsigned>(bad_flag);
+				}
+
+				// Truncated before enum_flags -> rejected!
+				{
+					std::vector<std::uint8_t> trunc(good.begin(), good.begin() + flags_off);
+					trunc.resize(trunc.size() + 32u, 0u);
+					const auto digest = Sha256(trunc.data(), trunc.size() - 32u);
+					std::memcpy(trunc.data() + trunc.size() - 32u, digest.data(), 32u);
+					std::string err;
+					EXPECT_FALSE(
+						DeserializeProofCertificate(trunc.data(), trunc.size(), err).has_value()
+					);
+				}
+			}
+
+			// Signed/unsigned boundary declarations & contextual literal checks:
+			// - `enum E : i128 { Big = 9223372036854775808 }` (> INT64_MAX) MUST be rejected!
+			// - Boundary valid declarations (`INT64_MIN`, `INT64_MAX`, `UINT64_MAX`) & contextual
+			//   literal checks MUST match exactly without sign/truncation collisions!
+			{
+				const std::string bad_i128_decl = R"rhn(
+module enum128_bad_decl;
+pub enum E : i128 { Big = 9223372036854775808 }
+)rhn";
+				ParseResult p = Parser(bad_i128_decl).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				EXPECT_TRUE(HasErrors(s.diagnostics));
+			}
+			{
+				const std::string bad_ctx_lit_both = R"rhn(
+module enum128_ctx_lit;
+pub enum E : i128 { Neg = -1, MaxPos = 9223372036854775807 }
+pub E direct_bad() { return 18446744073709551615; }
+pub E ternary_bad(bool b) { return b ? E.Neg : 18446744073709551615; }
+)rhn";
+				ParseResult p = Parser(bad_ctx_lit_both).ParseModule();
+				ASSERT_FALSE(HasErrors(p.diagnostics));
+				SemanticModel s = TypeChecker().Check(*p.module);
+				EXPECT_TRUE(HasErrors(s.diagnostics));
+				std::size_t err_count = 0;
+				for (const Diagnostic& d: s.diagnostics)
+					if (d.severity == DiagnosticSeverity::Error)
+						++err_count;
+				EXPECT_GE(err_count, 2u);
+			}
+			{
+				const std::string boundary_ok = R"rhn(
+module enum128_boundary_ok;
+pub enum ES : i128 { Min = -9223372036854775808, Max = 9223372036854775807 }
+pub enum EU : u128 { Zero = 0, Max64 = 18446744073709551615 }
+pub ES f1(i128 x) requires x == 9223372036854775807 { return ES(x); }
+pub ES f2(i128 x) requires x == -9223372036854775808 { return ES(x); }
+pub EU f3(u128 x) requires x == 18446744073709551615 { return EU(x); }
+pub EU f4() { return 18446744073709551615; }
+)rhn";
+				check_valid_enum_conv("boundary_i128_u128_ok", boundary_ok, false);
+			}
 	}
 }  // namespace

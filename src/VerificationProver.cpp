@@ -774,6 +774,75 @@ namespace Rhenium
 			return value >= minimum && value <= maximum;
 		}
 
+		bool EnumValueMatchesCases(
+			Int128                            value,
+			std::uint32_t                     target_bit_width,
+			bool                              target_is_signed,
+			bool                              in_wrapping,
+			const std::vector<std::uint64_t>& cases
+		)
+		{
+			if (target_bit_width == 0 || target_bit_width > 128)
+				return false;
+			auto fits_target = [&](Int128 v) -> bool
+			{
+				if (target_is_signed)
+				{
+					if (target_bit_width == 128)
+						return true;
+					const Int128 tmin =
+						-static_cast<Int128>(UInt128{1} << (target_bit_width - 1u));
+					const Int128 tmax =
+						static_cast<Int128>((UInt128{1} << (target_bit_width - 1u)) - 1u);
+					return v >= tmin && v <= tmax;
+				}
+				if (v < 0)
+					return false;
+				if (target_bit_width == 128)
+					return true;
+				return static_cast<UInt128>(v) <= ((UInt128{1} << target_bit_width) - 1u);
+			};
+
+			Int128 candidate = value;
+			if (!in_wrapping)
+			{
+				if (!fits_target(value))
+					return false;
+			}
+			else if (target_bit_width == 128)
+			{
+				// For `u128`, any negative `Int128` wraps to `2^128 + value >= 2^127`,
+				// which exceeds every declared `uint64_t` enum case value.
+				if (!target_is_signed && value < 0)
+					return false;
+			}
+			else
+			{
+				const UInt128 mask     = (UInt128{1} << target_bit_width) - 1u;
+				const UInt128 low      = static_cast<UInt128>(value) & mask;
+				const UInt128 sign_bit = UInt128{1} << (target_bit_width - 1u);
+				if (target_is_signed && (low & sign_bit) != 0)
+					candidate =
+						static_cast<Int128>(low - sign_bit) - static_cast<Int128>(sign_bit);
+				else
+					candidate = static_cast<Int128>(low);
+			}
+
+			for (std::uint64_t cv: cases)
+			{
+				const Int128 case_val =
+					target_is_signed
+						? (cv >= (std::uint64_t{1} << 63)
+						       ? (static_cast<Int128>(cv - (std::uint64_t{1} << 63))
+						          - static_cast<Int128>(std::uint64_t{1} << 63))
+						       : static_cast<Int128>(cv))
+						: static_cast<Int128>(cv);
+				if (fits_target(case_val) && case_val == candidate)
+					return true;
+			}
+			return false;
+		}
+
 		Interval DeclaredInterval(const VerificationType& type)
 		{
 			if (!HasCompactDomain(type))
@@ -1997,6 +2066,7 @@ namespace Rhenium
 					case VerificationOperation::Prefetch:
 					case VerificationOperation::CpuHas:
 					case VerificationOperation::SimdMismatch16:
+					case VerificationOperation::SimdMismatch32:
 					case VerificationOperation::VectorSplat:
 					case VerificationOperation::VectorConstruct:
 					case VerificationOperation::VectorExtract:
@@ -12237,6 +12307,7 @@ namespace Rhenium
 					case VerificationOperation::ByteSwap:
 					case VerificationOperation::BitReverse:
 					case VerificationOperation::SimdMismatch16:
+					case VerificationOperation::SimdMismatch32:
 					case VerificationOperation::RangeHasNext:
 					case VerificationOperation::RangeElement:
 					case VerificationOperation::LookupTable: return;
@@ -17203,14 +17274,15 @@ namespace Rhenium
 						     ++index)
 							cases.push_back(m_module.enum_case_values[index]);
 					}
-					if (!proved && value.known && value.lower == value.upper
-					    && (instruction.in_wrapping || FitsNonnegativeU64(value.lower)))
+					if (!proved && value.known && value.lower == value.upper)
 					{
-						std::uint64_t candidate = static_cast<std::uint64_t>(value.lower);
-						if (instruction.in_wrapping && target->bit_width < 64)
-							candidate &= UnsignedMaximum(target->bit_width);
-						for (std::uint64_t cv: cases)
-							proved = proved || cv == candidate;
+						proved = EnumValueMatchesCases(
+							value.lower,
+							target->bit_width,
+							target->is_signed,
+							instruction.in_wrapping,
+							cases
+						);
 					}
 					if (emit)
 					{
@@ -17227,6 +17299,7 @@ namespace Rhenium
 							pw.enum_interval    = KernelInterval{value.lower, value.upper};
 							pw.enum_cases       = std::move(cases);
 							pw.target_bit_width = target->bit_width;
+							pw.target_is_signed = target->is_signed;
 							pw.enum_wrapping    = instruction.in_wrapping;
 						}
 						else
@@ -17514,12 +17587,17 @@ namespace Rhenium
 				}
 				return;
 			}
-			if (instruction.operation == VerificationOperation::SimdMismatch16)
+			if (instruction.operation == VerificationOperation::SimdMismatch16
+			    || instruction.operation == VerificationOperation::SimdMismatch32)
 			{
 				if (instruction.result)
 					facts.intervals.Set(
 						m_terms.ForValue(function.id, instruction.result),
-						Interval{true, 0, 16}
+						Interval{
+							true,
+							0,
+							instruction.operation == VerificationOperation::SimdMismatch32 ? 32 : 16
+						}
 					);
 				return;
 			}

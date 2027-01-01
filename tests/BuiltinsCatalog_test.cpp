@@ -215,7 +215,7 @@ namespace
 		ASSERT_FALSE(def_path.empty());
 		const std::string            def_text = ReadWholeFile(def_path);
 		const std::vector<DefRecord> records  = ParseBuiltinsDef(def_text);
-		ASSERT_EQ(records.size(), 140u);
+		ASSERT_EQ(records.size(), 144u);
 
 		std::unordered_set<std::string> ids;
 		std::unordered_set<std::string> names;
@@ -252,8 +252,8 @@ namespace
 				FAIL() << "unexpected kind: " << kind;
 		}
 
-		EXPECT_EQ(n_intr, 99u);
-		EXPECT_EQ(n_pure, 78u);
+		EXPECT_EQ(n_intr, 103u);
+		EXPECT_EQ(n_pure, 82u);
 		EXPECT_EQ(n_unsafe, 1u);
 		EXPECT_EQ(n_io, 4u);
 		EXPECT_EQ(n_type, 33u);

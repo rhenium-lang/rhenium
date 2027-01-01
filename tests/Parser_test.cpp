@@ -783,4 +783,87 @@ void g() modifies; stack_limit 64 {}
 			EXPECT_TRUE(HasErrors(bad_match.result.diagnostics));
 		}
 	}
+
+	TEST(RheniumParser, ParsesContextualNoinlineColdAndNounrollWithoutKeywordCollisions)
+	{
+		// 1. Contextual `noinline`, `cold`, and `nounroll` parse cleanly onto AST flags.
+		{
+			Parsed ok = Parse(R"rhn(
+noinline u32 engine_a(u32 n) {
+    u32 s = 0;
+    nounroll while (s < n) {
+        s += 1;
+    }
+    return s;
+}
+
+cold u32 slow_err(const u8[] xs) {
+    u32 acc = 0;
+    nounroll for (u8 b in xs) {
+        acc += u32(b);
+    }
+    nounroll for (usize i = 0; i < xs.len; i += 1) {
+        acc += u32(xs[i]);
+    }
+    return acc;
+}
+
+pub cold noinline u32 combined_mod(u32 x) { return x; }
+)rhn");
+			ASSERT_FALSE(HasErrors(ok.result.diagnostics));
+			ASSERT_EQ(ok.result.module->declarations.size(), 3u);
+			const auto& f0 = *ok.result.module->declarations[0]->function;
+			EXPECT_TRUE(f0.is_noinline);
+			EXPECT_FALSE(f0.is_cold);
+			ASSERT_EQ(f0.body->statements.size(), 3u);
+			EXPECT_TRUE(f0.body->statements[1]->no_unroll);
+
+			const auto& f1 = *ok.result.module->declarations[1]->function;
+			EXPECT_FALSE(f1.is_noinline);
+			EXPECT_TRUE(f1.is_cold);
+			ASSERT_EQ(f1.body->statements.size(), 4u);
+			EXPECT_TRUE(f1.body->statements[1]->no_unroll);
+			EXPECT_TRUE(f1.body->statements[2]->no_unroll);
+
+			const auto& f2 = *ok.result.module->declarations[2]->function;
+			EXPECT_TRUE(f2.is_pub);
+			EXPECT_TRUE(f2.is_cold);
+			EXPECT_TRUE(f2.is_noinline);
+		}
+
+		// 2. Contextual modifiers NEVER break existing identifiers named `cold`, `noinline`,
+		//    or `nounroll` (types, return types, variables, or function calls).
+		{
+			Parsed compat = Parse(R"rhn(
+struct cold { u32 v; }
+struct noinline { u32 v; }
+
+cold make_cold(u32 x) { return cold { .v = x }; }
+noinline make_noinline(u32 x) { return noinline { .v = x }; }
+u32 nounroll(u32 x) { return x; }
+u32 use_names(u32 x) {
+    u32 cold = x;
+    u32 noinline = cold + 1;
+    return nounroll(noinline);
+}
+)rhn");
+			EXPECT_FALSE(HasErrors(compat.result.diagnostics));
+		}
+
+		// 3. Invalid modifier combinations are rejected cleanly.
+		for (const char* bad: {
+				 "inline noinline u32 f() { return 1; }\n",
+				 "inline cold u32 f() { return 1; }\n",
+				 "noinline noinline u32 f() { return 1; }\n",
+				 "cold cold u32 f() { return 1; }\n",
+				 "cold struct S { u32 x; }\n",
+				 "noinline enum E { A }\n",
+				 "cold lemma l() {}\n",
+				 "noinline spec u32 s() { return 1; }\n",
+			 })
+		{
+			Parsed p = Parse(bad);
+			EXPECT_TRUE(HasErrors(p.result.diagnostics)) << bad;
+		}
+	}
 }  // namespace

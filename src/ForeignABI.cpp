@@ -308,7 +308,52 @@ namespace Rhenium
 			Pointer,
 		};
 
-		bool ForeignTypesEqual(const Type& a, const Type& b, bool darwin_lp64)
+		std::string UpperMacroComponent(std::string_view text)
+		{
+			std::string out;
+			out.reserve(text.size());
+			for (char ch: text)
+			{
+				if (ch == '.')
+					out.push_back('_');
+				else
+					out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+			}
+			return out;
+		}
+
+		bool IsValidModuleIdentifierPath(std::string_view path)
+		{
+			if (path.empty())
+				return false;
+			std::size_t begin = 0;
+			while (begin <= path.size())
+			{
+				const std::size_t      dot = path.find('.', begin);
+				const std::string_view seg =
+					dot == std::string_view::npos ? path.substr(begin)
+					                              : path.substr(begin, dot - begin);
+				if (seg.empty()
+				    || (std::isalpha(static_cast<unsigned char>(seg.front())) == 0
+				        && seg.front() != '_'))
+					return false;
+				for (char ch: seg.substr(1))
+					if (std::isalnum(static_cast<unsigned char>(ch)) == 0 && ch != '_')
+						return false;
+				if (dot == std::string_view::npos)
+					break;
+				begin = dot + 1;
+			}
+			return true;
+		}
+
+		bool ForeignTypesEqual(
+			const Type&          a,
+			const Type&          b,
+			bool                 darwin_lp64,
+			const SemanticModel* semantics,
+			std::string_view     context_module
+		)
 		{
 			if (a.kind != b.kind)
 				return false;
@@ -319,25 +364,31 @@ namespace Rhenium
 				case Type::Kind::Integer:
 					return IntegerEncoding(a, darwin_lp64) == IntegerEncoding(b, darwin_lp64);
 				case Type::Kind::Float: return a.bit_width == b.bit_width;
-				case Type::Kind::Enum:
-				case Type::Kind::Struct: return a.name == b.name;
+				case Type::Kind::Enum: return a.name == b.name;
+				case Type::Kind::Struct:
+					return ForeignStructName(a.name, semantics, context_module)
+					    == ForeignStructName(b.name, semantics, context_module);
 				case Type::Kind::Pointer:
 					if (a.is_const != b.is_const)
 						return false;
 					if (!a.element || !b.element)
 						return a.element == b.element;
-					return ForeignTypesEqual(*a.element, *b.element, darwin_lp64);
+					return ForeignTypesEqual(
+						*a.element, *b.element, darwin_lp64, semantics, context_module
+					);
 				default: return a == b;
 			}
 		}
 
 		struct Substitution
 		{
-			SubstitutionKind kind            = SubstitutionKind::Namespace;
-			std::size_t      namespace_depth = 0;
-			const Type*      type            = nullptr;
-			bool             pointee_const   = false;
-			bool             darwin_lp64     = false;
+			SubstitutionKind     kind            = SubstitutionKind::Namespace;
+			std::size_t          namespace_depth = 0;
+			const Type*          type            = nullptr;
+			bool                 pointee_const   = false;
+			bool                 darwin_lp64     = false;
+			const SemanticModel* semantics       = nullptr;
+			std::string_view     context_module  = {};
 
 			bool operator==(const Substitution& other) const
 			{
@@ -346,7 +397,9 @@ namespace Rhenium
 					return false;
 				if (type == nullptr || other.type == nullptr)
 					return type == other.type;
-				return ForeignTypesEqual(*type, *other.type, darwin_lp64);
+				return ForeignTypesEqual(
+					*type, *other.type, darwin_lp64, semantics, context_module
+				);
 			}
 		};
 
@@ -354,12 +407,15 @@ namespace Rhenium
 		{
 		public:
 			ItaniumMangler(
-				std::string_view module_name,
-				std::string_view function_name,
-				bool             darwin_lp64 = false
+				std::string_view     module_name,
+				std::string_view     function_name,
+				bool                 darwin_lp64 = false,
+				const SemanticModel* semantics   = nullptr
 			)
-				: m_parts(SplitModule(module_name))
+				: m_module_name(module_name)
+				, m_parts(SplitModule(module_name))
 				, m_darwin_lp64(darwin_lp64)
+				, m_semantics(semantics)
 			{
 				m_output.reserve(module_name.size() + function_name.size() + 48);
 				m_output = "_Z";
@@ -378,6 +434,8 @@ namespace Rhenium
 								nullptr,
 								false,
 								m_darwin_lp64,
+								m_semantics,
+								m_module_name,
 							}
 						);
 					}
@@ -442,11 +500,23 @@ namespace Rhenium
 
 			void EncodeEnum(const Type& type)
 			{
-				const Substitution key{SubstitutionKind::Enum, 0, &type, false, m_darwin_lp64};
+				const Substitution key{
+					SubstitutionKind::Enum,
+					0,
+					&type,
+					false,
+					m_darwin_lp64,
+					m_semantics,
+					m_module_name,
+				};
 				if (EmitSubstitution(key))
 					return;
+				const std::string encoded_name =
+					type.kind == Type::Kind::Struct
+						? ForeignStructName(type.name, m_semantics, m_module_name)
+						: type.name;
 				if (m_parts.size == 0)
-					AppendLengthName(m_output, type.name);
+					AppendLengthName(m_output, encoded_name);
 				else
 				{
 					m_output += 'N';
@@ -457,11 +527,13 @@ namespace Rhenium
 								nullptr,
 								false,
 								m_darwin_lp64,
+								m_semantics,
+								m_module_name,
 							}
 						))
 						for (std::size_t index = 0; index < m_parts.size; ++index)
 							AppendLengthName(m_output, m_parts.values[index]);
-					AppendLengthName(m_output, type.name);
+					AppendLengthName(m_output, encoded_name);
 					m_output += 'E';
 				}
 				AddSubstitution(key);
@@ -470,7 +542,13 @@ namespace Rhenium
 			void EncodeQualified(const Type& type)
 			{
 				const Substitution key{
-					SubstitutionKind::Qualified, 0, &type, false, m_darwin_lp64
+					SubstitutionKind::Qualified,
+					0,
+					&type,
+					false,
+					m_darwin_lp64,
+					m_semantics,
+					m_module_name,
 				};
 				if (EmitSubstitution(key))
 					return;
@@ -482,7 +560,13 @@ namespace Rhenium
 			void EncodePointer(const Type& pointee, bool pointee_const)
 			{
 				const Substitution key{
-					SubstitutionKind::Pointer, 0, &pointee, pointee_const, m_darwin_lp64
+					SubstitutionKind::Pointer,
+					0,
+					&pointee,
+					pointee_const,
+					m_darwin_lp64,
+					m_semantics,
+					m_module_name,
 				};
 				if (EmitSubstitution(key))
 					return;
@@ -517,8 +601,10 @@ namespace Rhenium
 			}
 
 			std::string               m_output;
+			std::string_view          m_module_name;
 			ModuleParts               m_parts;
 			bool                      m_darwin_lp64 = false;
+			const SemanticModel*      m_semantics   = nullptr;
 			std::vector<Substitution> m_substitutions;
 		};
 
@@ -527,7 +613,8 @@ namespace Rhenium
 			bool                                   qual_const,
 			std::string                            declarator,
 			bool                                   cxx,
-			const std::unordered_set<std::string>* elaborate_structs = nullptr
+			const std::unordered_set<std::string>* elaborate_structs = nullptr,
+			const SemanticModel*                   semantics         = nullptr
 		)
 		{
 			if (type.kind == Type::Kind::Pointer)
@@ -546,7 +633,8 @@ namespace Rhenium
 						type.is_const,
 						std::move(next),
 						cxx,
-						elaborate_structs
+						elaborate_structs,
+						semantics
 					);
 				return std::string(type.is_const ? "const void" : "void") + next;
 			}
@@ -558,7 +646,8 @@ namespace Rhenium
 					qual_const,
 					std::move(next),
 					cxx,
-					elaborate_structs
+					elaborate_structs,
+					semantics
 				);
 			}
 			std::string base;
@@ -597,17 +686,21 @@ namespace Rhenium
 							qual_const,
 							std::move(declarator),
 							false,
-							elaborate_structs
+							elaborate_structs,
+							semantics
 						);
 					else
 						base = "uint32_t";
 					break;
 				case Type::Kind::Struct:
-					if (elaborate_structs && elaborate_structs->count(type.name) != 0)
-						base = "struct " + type.name;
-					else
-						base = type.name;
-					break;
+					{
+						const std::string cname = ForeignStructName(type.name, semantics);
+						if (elaborate_structs && elaborate_structs->count(cname) != 0)
+							base = "struct " + cname;
+						else
+							base = cname;
+						break;
+					}
 				default: base = "void"; break;
 			}
 			if (qual_const)
@@ -619,15 +712,27 @@ namespace Rhenium
 			return base + " " + declarator;
 		}
 
-		std::string RenderType(const Type& type, bool cxx)
+		std::string RenderType(
+			const Type&          type,
+			bool                 cxx,
+			const SemanticModel* semantics = nullptr
+		)
 		{
-			return RenderDeclarator(type, false, {}, cxx);
+			return RenderDeclarator(type, false, {}, cxx, nullptr, semantics);
 		}
 
 		bool NameCollidesWithType(const SemanticModel& semantics, std::string_view candidate)
 		{
 			const std::string key(candidate);
-			return semantics.structs.count(key) != 0 || semantics.enums.count(key) != 0;
+			if (semantics.structs.count(key) != 0 || semantics.enums.count(key) != 0)
+				return true;
+			for (const auto& [sname, ssym]: semantics.structs)
+			{
+				(void)ssym;
+				if (ForeignStructName(sname, &semantics) == candidate)
+					return true;
+			}
+			return false;
 		}
 
 		bool HasParameterName(
@@ -767,24 +872,33 @@ namespace Rhenium
 		std::string RenderFieldDeclaration(
 			const StructFieldSymbol&               field,
 			bool                                   cxx,
-			const std::unordered_set<std::string>& elaborate_structs
+			const std::unordered_set<std::string>& elaborate_structs,
+			const SemanticModel&                   semantics
 		)
 		{
-			return RenderDeclarator(field.type, false, field.name, cxx, &elaborate_structs) + ";";
+			return RenderDeclarator(
+				       field.type, false, field.name, cxx, &elaborate_structs, &semantics
+			       )
+			     + ";";
 		}
 
 		bool TypeReferencesStructViaPointer(
-			const Type&                  type,
-			const std::string&           target_name,
-			bool                         behind_pointer
+			const Type&          type,
+			const std::string&   target_c_name,
+			bool                 behind_pointer,
+			const SemanticModel& semantics
 		)
 		{
 			if (type.kind == Type::Kind::Struct)
-				return behind_pointer && type.name == target_name;
+				return behind_pointer && ForeignStructName(type.name, &semantics) == target_c_name;
 			if (type.kind == Type::Kind::Pointer && type.element)
-				return TypeReferencesStructViaPointer(*type.element, target_name, true);
+				return TypeReferencesStructViaPointer(
+					*type.element, target_c_name, true, semantics
+				);
 			if (type.element)
-				return TypeReferencesStructViaPointer(*type.element, target_name, behind_pointer);
+				return TypeReferencesStructViaPointer(
+					*type.element, target_c_name, behind_pointer, semantics
+				);
 			return false;
 		}
 
@@ -801,7 +915,7 @@ namespace Rhenium
 			for (const auto& [function_name, function]: semantics.functions)
 			{
 				(void)function_name;
-				if (function.export_linkage != linkage)
+				if (function.is_imported || function.export_linkage != linkage)
 					continue;
 				DiscoverAllReachableStructs(function.return_type, semantics, discovered, seen);
 				for (const ParameterSymbol& parameter: function.parameters)
@@ -813,16 +927,29 @@ namespace Rhenium
 			std::unordered_set<std::string> sorted_seen;
 			for (const std::string& name: discovered)
 				EmitStructTopoOrder(name, semantics, order, sorted_seen);
+			// Deduplicate by rendered foreign C/C++ struct name (e.g. same module imported
+			// under two aliases).
+			std::vector<std::string>        dedup_order;
+			std::unordered_set<std::string> dedup_c_names;
+			for (const std::string& name: order)
+			{
+				const std::string cname = ForeignStructName(name, &semantics);
+				if (dedup_c_names.insert(cname).second)
+					dedup_order.push_back(name);
+			}
+			order = std::move(dedup_order);
+
 			// Emit forward declarations for structs that are referenced through pointers
 			// before (or within) their own definition (e.g. `struct Node { Node* next; }`).
 			std::unordered_set<std::string> defined_so_far;
 			if (already_emitted)
 				defined_so_far = *already_emitted;
-			std::vector<std::string> forward_needed;
-			std::unordered_set<std::string> forward_seen;
+			std::vector<std::pair<std::string, bool>> forward_needed;
+			std::unordered_set<std::string>           forward_seen;
 			for (const std::string& struct_name: order)
 			{
-				if (already_emitted && already_emitted->count(struct_name) != 0)
+				const std::string cname = ForeignStructName(struct_name, &semantics);
+				if (already_emitted && already_emitted->count(cname) != 0)
 					continue;
 				const auto found = semantics.structs.find(struct_name);
 				if (found == semantics.structs.end())
@@ -831,29 +958,48 @@ namespace Rhenium
 				{
 					for (const std::string& cand: order)
 					{
-						if (defined_so_far.count(cand) != 0 || forward_seen.count(cand) != 0)
+						const std::string cand_cname = ForeignStructName(cand, &semantics);
+						if (defined_so_far.count(cand_cname) != 0
+						    || forward_seen.count(cand_cname) != 0)
 							continue;
-						if (TypeReferencesStructViaPointer(field.type, cand, false))
+						if (TypeReferencesStructViaPointer(field.type, cand_cname, false, semantics))
 						{
-							forward_seen.insert(cand);
-							forward_needed.push_back(cand);
+							const auto cand_it = semantics.structs.find(cand);
+							const bool cand_imported =
+								cand_it != semantics.structs.end() && cand_it->second.is_imported;
+							forward_seen.insert(cand_cname);
+							forward_needed.emplace_back(cand_cname, cand_imported);
 						}
 					}
 				}
-				defined_so_far.insert(struct_name);
+				defined_so_far.insert(cname);
 			}
-			for (const std::string& fwd: forward_needed)
+			for (const auto& [fwd, is_imp]: forward_needed)
 			{
 				if (cxx)
 					output += "struct " + fwd + ";\n";
+				else if (is_imp)
+				{
+					const std::string guard = "RHN_STRUCT_FWD_" + fwd;
+					output += "#ifndef " + guard + "\n#define " + guard + "\n";
+					output += "typedef struct " + fwd + " " + fwd + ";\n";
+					output += "#endif\n";
+				}
 				else
 					output += "typedef struct " + fwd + " " + fwd + ";\n";
 			}
 			if (!forward_needed.empty())
 				output += "\n";
+			std::unordered_set<std::string> all_c_struct_names;
+			for (const auto& [sname, ssym]: semantics.structs)
+			{
+				(void)ssym;
+				all_c_struct_names.insert(ForeignStructName(sname, &semantics));
+			}
 			for (const std::string& struct_name: order)
 			{
-				if (already_emitted && !already_emitted->insert(struct_name).second)
+				const std::string cname = ForeignStructName(struct_name, &semantics);
+				if (already_emitted && !already_emitted->insert(cname).second)
 					continue;
 				const auto found = semantics.structs.find(struct_name);
 				if (found == semantics.structs.end())
@@ -862,19 +1008,31 @@ namespace Rhenium
 				// in this record so earlier field names never hide a later field's type in C++.
 				std::unordered_set<std::string> shadowed_structs;
 				for (const StructFieldSymbol& field: found->second.fields)
-					if (semantics.structs.count(field.name) != 0)
+					if (all_c_struct_names.count(field.name) != 0)
 						shadowed_structs.insert(field.name);
-				const bool already_typedefd = !cxx && forward_seen.count(struct_name) != 0;
+				const bool already_typedefd = !cxx && forward_seen.count(cname) != 0;
+				const bool guard_imported   = !cxx && found->second.is_imported;
+				std::string guard_macro;
+				if (guard_imported)
+				{
+					guard_macro = "RHN_STRUCT_DEFINED_" + cname;
+					output += "#ifndef " + guard_macro + "\n#define " + guard_macro + "\n";
+				}
 				if (cxx || already_typedefd)
-					output += "struct " + struct_name + " {\n";
+					output += "struct " + cname + " {\n";
 				else
-					output += "typedef struct " + struct_name + " {\n";
+					output += "typedef struct " + cname + " {\n";
 				for (const StructFieldSymbol& field: found->second.fields)
-					output += "    " + RenderFieldDeclaration(field, cxx, shadowed_structs) + "\n";
+					output += "    "
+					        + RenderFieldDeclaration(field, cxx, shadowed_structs, semantics)
+					        + "\n";
 				if (cxx || already_typedefd)
-					output += "};\n\n";
+					output += "};\n";
 				else
-					output += "} " + struct_name + ";\n\n";
+					output += "} " + cname + ";\n";
+				if (guard_imported)
+					output += "#endif\n";
+				output += "\n";
 			}
 		}
 
@@ -902,8 +1060,8 @@ namespace Rhenium
 			bool                  cxx
 		)
 		{
-			output     += RenderType(function.return_type, cxx) + " " + function.name + "(";
-			bool first  = true;
+			output += RenderType(function.return_type, cxx, &semantics) + " " + function.name + "(";
+			bool first = true;
 			for (std::size_t index = 0; index < function.parameters.size(); ++index)
 			{
 				const ParameterSymbol& parameter = function.parameters[index];
@@ -918,16 +1076,23 @@ namespace Rhenium
 				if (parameter.out)
 				{
 					Type ptr = Type::Pointer(parameter.type, false);
-					append_decl(RenderDeclarator(ptr, false, name, cxx));
+					append_decl(RenderDeclarator(ptr, false, name, cxx, nullptr, &semantics));
+				}
+				else if (parameter.is_const && parameter.type.kind == Type::Kind::Struct)
+				{
+					Type ptr = Type::Pointer(parameter.type, true);
+					append_decl(RenderDeclarator(ptr, false, name, cxx, nullptr, &semantics));
 				}
 				else if (parameter.type.kind == Type::Kind::Slice && parameter.type.element)
 				{
 					Type ptr = Type::Pointer(*parameter.type.element, parameter.type.is_const);
-					append_decl(RenderDeclarator(ptr, false, name, cxx));
+					append_decl(RenderDeclarator(ptr, false, name, cxx, nullptr, &semantics));
 					append_decl("size_t " + SliceLengthName(function, index, name, semantics));
 				}
 				else
-					append_decl(RenderDeclarator(parameter.type, false, name, cxx));
+					append_decl(
+						RenderDeclarator(parameter.type, false, name, cxx, nullptr, &semantics)
+					);
 			}
 			if (first)
 				output += "void";
@@ -987,16 +1152,23 @@ namespace Rhenium
 				if (parameter.out)
 				{
 					Type ptr = Type::Pointer(parameter.type, false);
-					append_decl(RenderDeclarator(ptr, false, name, false));
+					append_decl(RenderDeclarator(ptr, false, name, false, nullptr, &semantics));
+				}
+				else if (parameter.is_const && parameter.type.kind == Type::Kind::Struct)
+				{
+					Type ptr = Type::Pointer(parameter.type, true);
+					append_decl(RenderDeclarator(ptr, false, name, false, nullptr, &semantics));
 				}
 				else if (parameter.type.kind == Type::Kind::Slice && parameter.type.element)
 				{
 					Type ptr = Type::Pointer(*parameter.type.element, parameter.type.is_const);
-					append_decl(RenderDeclarator(ptr, false, name, false));
+					append_decl(RenderDeclarator(ptr, false, name, false, nullptr, &semantics));
 					append_decl("size_t " + SliceLengthName(function, index, name, semantics));
 				}
 				else
-					append_decl(RenderDeclarator(parameter.type, false, name, false));
+					append_decl(
+						RenderDeclarator(parameter.type, false, name, false, nullptr, &semantics)
+					);
 			}
 			if (function.return_type.kind != Type::Kind::Void)
 			{
@@ -1004,7 +1176,12 @@ namespace Rhenium
 					output += ", ";
 				Type out_ptr = Type::Pointer(function.return_type, false);
 				output += RenderDeclarator(
-					out_ptr, false, CheckedOutResultName(function, semantics), false
+					out_ptr,
+					false,
+					CheckedOutResultName(function, semantics),
+					false,
+					nullptr,
+					&semantics
 				);
 				first = false;
 			}
@@ -1133,12 +1310,8 @@ namespace Rhenium
 				case Type::Kind::Struct:
 					if (!behind_pointer)
 					{
-						reason = "exported structs must be passed via slice, `out`, or pointer";
-						return false;
-					}
-					if (!IsForeignIdentifier(type.name))
-					{
-						reason = "struct `" + type.name + "` is not a valid C/C++ identifier";
+						reason = "exported structs must be passed via slice, `out`, `const` "
+						         "parameter, or pointer";
 						return false;
 					}
 					if (semantics != nullptr)
@@ -1147,6 +1320,26 @@ namespace Rhenium
 						if (found == semantics->structs.end() || !found->second.layout_valid)
 						{
 							reason = "struct `" + type.name + "` has no valid layout";
+							return false;
+						}
+						if (found->second.is_imported)
+						{
+							const std::string base_name =
+								found->second.declaration && !found->second.declaration->name.empty()
+									? found->second.declaration->name
+									: std::string{};
+							if (!IsValidModuleIdentifierPath(found->second.origin_module)
+							    || !IsForeignIdentifier(base_name)
+							    || !IsForeignIdentifier(ForeignStructName(type.name, semantics)))
+							{
+								reason = "imported struct `" + type.name
+								       + "` has no valid C/C++ foreign identifier";
+								return false;
+							}
+						}
+						else if (!IsForeignIdentifier(type.name))
+						{
+							reason = "struct `" + type.name + "` is not a valid C/C++ identifier";
 							return false;
 						}
 						if (found->second.is_consume)
@@ -1179,6 +1372,11 @@ namespace Rhenium
 								))
 								return false;
 						}
+					}
+					else if (!IsForeignIdentifier(type.name))
+					{
+						reason = "struct `" + type.name + "` is not a valid C/C++ identifier";
+						return false;
 					}
 					return true;
 				case Type::Kind::Pointer:
@@ -1245,7 +1443,541 @@ namespace Rhenium
 				return std::to_string(raw) + "ULL";
 			return std::to_string(raw);
 		}
+
+		struct EvalScalarConst
+		{
+			bool          known       = false;
+			bool          is_bool     = false;
+			bool          bool_value  = false;
+			bool          is_signed   = false;
+			std::int64_t  signed_val  = 0;
+			std::uint64_t unsigned_val = 0;
+		};
+
+		bool TryEvalConstExpr(
+			const Expr*                      expr,
+			const SemanticModel&             semantics,
+			std::unordered_set<const Expr*>& visiting,
+			std::size_t                      depth,
+			EvalScalarConst&                 out
+		)
+		{
+			if (!expr || depth > 64 || !visiting.insert(expr).second)
+				return false;
+			struct EraseGuard
+			{
+				std::unordered_set<const Expr*>& set;
+				const Expr*                      key;
+				~EraseGuard() { set.erase(key); }
+			} guard{visiting, expr};
+
+			const ExpressionInfo* info = semantics.Get(expr);
+			if (info)
+			{
+				if (info->type.kind == Type::Kind::Bool && info->comptime_bool.has_value())
+				{
+					out.known      = true;
+					out.is_bool    = true;
+					out.bool_value = *info->comptime_bool;
+					return true;
+				}
+				if (info->signed_constant.known)
+				{
+					out.known      = true;
+					out.is_signed  = true;
+					out.signed_val = info->signed_constant.value;
+					if (info->signed_constant.value >= 0)
+						out.unsigned_val = static_cast<std::uint64_t>(info->signed_constant.value);
+					return true;
+				}
+				if (info->interval.known && info->interval.lower == info->interval.upper)
+				{
+					out.known        = true;
+					out.is_signed    = false;
+					out.unsigned_val = info->interval.lower;
+					if (info->interval.lower <= static_cast<std::uint64_t>(INT64_MAX))
+						out.signed_val = static_cast<std::int64_t>(info->interval.lower);
+					return true;
+				}
+			}
+			switch (expr->kind)
+			{
+				case Expr::Kind::Bool:
+					out.known      = true;
+					out.is_bool    = true;
+					out.bool_value = expr->bool_value;
+					return true;
+				case Expr::Kind::Integer:
+					out.known        = true;
+					out.is_signed    = false;
+					out.unsigned_val = expr->integer_value;
+					if (expr->integer_value <= static_cast<std::uint64_t>(INT64_MAX))
+						out.signed_val = static_cast<std::int64_t>(expr->integer_value);
+					return true;
+				case Expr::Kind::Name:
+					{
+						const auto rit = semantics.resolved_globals.find(expr);
+						if (rit == semantics.resolved_globals.end())
+							return false;
+						const auto git = semantics.globals.find(rit->second);
+						if (git != semantics.globals.end() && git->second.declaration
+						    && git->second.declaration->value)
+							return TryEvalConstExpr(
+								git->second.declaration->value.get(),
+								semantics,
+								visiting,
+								depth + 1,
+								out
+							);
+						return false;
+					}
+				case Expr::Kind::Member:
+					{
+						if (const auto rit = semantics.resolved_globals.find(expr);
+						    rit != semantics.resolved_globals.end())
+						{
+							const auto git = semantics.globals.find(rit->second);
+							if (git != semantics.globals.end() && git->second.declaration
+							    && git->second.declaration->value)
+								return TryEvalConstExpr(
+									git->second.declaration->value.get(),
+									semantics,
+									visiting,
+									depth + 1,
+									out
+								);
+							return false;
+						}
+						if (expr->first && expr->first->kind == Expr::Kind::Name)
+						{
+							if (const auto eit = semantics.enums.find(expr->first->text);
+							    eit != semantics.enums.end())
+							{
+								const auto cit = eit->second.cases.find(expr->text);
+								if (cit != eit->second.cases.end())
+								{
+									out.known        = true;
+									out.unsigned_val = cit->second;
+									out.signed_val   = static_cast<std::int64_t>(cit->second);
+									out.is_signed =
+										eit->second.type.element
+										&& eit->second.type.element->is_signed;
+									return true;
+								}
+							}
+						}
+						return false;
+					}
+				case Expr::Kind::Unary:
+					{
+						EvalScalarConst sub;
+						if (!TryEvalConstExpr(expr->first.get(), semantics, visiting, depth + 1, sub))
+							return false;
+						if (expr->text == "+")
+						{
+							out = sub;
+							return true;
+						}
+						if (expr->text == "!" && sub.is_bool)
+						{
+							out.known      = true;
+							out.is_bool    = true;
+							out.bool_value = !sub.bool_value;
+							return true;
+						}
+						if (expr->text == "-" && !sub.is_bool)
+						{
+							if (!sub.is_signed
+							    && sub.unsigned_val == static_cast<std::uint64_t>(INT64_MAX) + 1u)
+							{
+								out.known      = true;
+								out.is_signed  = true;
+								out.signed_val = INT64_MIN;
+								return true;
+							}
+							if (sub.is_signed && sub.signed_val == INT64_MIN)
+								return false;
+							const std::int64_t sv = sub.is_signed
+							                          ? sub.signed_val
+							                          : static_cast<std::int64_t>(sub.unsigned_val);
+							out.known      = true;
+							out.is_signed  = true;
+							out.signed_val = -sv;
+							if (out.signed_val >= 0)
+								out.unsigned_val = static_cast<std::uint64_t>(out.signed_val);
+							return true;
+						}
+						if (expr->text == "~" && !sub.is_bool && info && info->type.IsConcreteInteger())
+						{
+							const std::uint64_t mask =
+								info->type.bit_width >= 64
+									? ~std::uint64_t{0}
+									: ((std::uint64_t{1} << info->type.bit_width) - 1u);
+							const std::uint64_t raw =
+								(~(sub.is_signed ? static_cast<std::uint64_t>(sub.signed_val)
+							                     : sub.unsigned_val))
+								& mask;
+							out.known        = true;
+							out.is_signed    = info->type.is_signed;
+							out.unsigned_val = raw;
+							if (info->type.is_signed)
+							{
+								if (info->type.bit_width == 8)
+									out.signed_val = static_cast<std::int8_t>(raw);
+								else if (info->type.bit_width == 16)
+									out.signed_val = static_cast<std::int16_t>(raw);
+								else if (info->type.bit_width == 32)
+									out.signed_val = static_cast<std::int32_t>(raw);
+								else
+									out.signed_val = static_cast<std::int64_t>(raw);
+							}
+							return true;
+						}
+						return false;
+					}
+				case Expr::Kind::Binary:
+					{
+						EvalScalarConst lhs;
+						EvalScalarConst rhs;
+						if (!TryEvalConstExpr(expr->first.get(), semantics, visiting, depth + 1, lhs)
+						    || !TryEvalConstExpr(
+								expr->second.get(), semantics, visiting, depth + 1, rhs
+							))
+							return false;
+						if (lhs.is_bool || rhs.is_bool)
+							return false;
+						const bool use_signed = (info && info->type.IsConcreteInteger())
+						                          ? info->type.is_signed
+						                          : (lhs.is_signed || rhs.is_signed);
+						const std::uint64_t lu =
+							lhs.is_signed ? static_cast<std::uint64_t>(lhs.signed_val)
+							              : lhs.unsigned_val;
+						const std::uint64_t ru =
+							rhs.is_signed ? static_cast<std::uint64_t>(rhs.signed_val)
+							              : rhs.unsigned_val;
+						__extension__ using WideInt128 = __int128;
+						const WideInt128 ls =
+							lhs.is_signed ? static_cast<WideInt128>(lhs.signed_val)
+							              : static_cast<WideInt128>(lhs.unsigned_val);
+						const WideInt128 rs =
+							rhs.is_signed ? static_cast<WideInt128>(rhs.signed_val)
+							              : static_cast<WideInt128>(rhs.unsigned_val);
+						if (expr->text == "|")
+						{
+							out.known        = true;
+							out.is_signed    = use_signed;
+							out.unsigned_val = lu | ru;
+							out.signed_val   = static_cast<std::int64_t>(out.unsigned_val);
+							return true;
+						}
+						if (expr->text == "&")
+						{
+							out.known        = true;
+							out.is_signed    = use_signed;
+							out.unsigned_val = lu & ru;
+							out.signed_val   = static_cast<std::int64_t>(out.unsigned_val);
+							return true;
+						}
+						if (expr->text == "^")
+						{
+							out.known        = true;
+							out.is_signed    = use_signed;
+							out.unsigned_val = lu ^ ru;
+							out.signed_val   = static_cast<std::int64_t>(out.unsigned_val);
+							return true;
+						}
+						if (expr->text == "<<")
+						{
+							const std::uint32_t bw =
+								(info && info->type.IsConcreteInteger()
+								 && info->type.bit_width >= 8 && info->type.bit_width <= 64)
+									? info->type.bit_width
+									: 64u;
+							if (rhs.is_signed && rhs.signed_val < 0)
+								return false;
+							if (ru >= bw)
+								return false;
+							if (use_signed)
+							{
+								if (ls < 0)
+									return false;
+								const WideInt128 shifted = ls << ru;
+								const WideInt128 smax =
+									(WideInt128{1} << (bw - 1u)) - 1;
+								if (shifted > smax)
+									return false;
+								out.known        = true;
+								out.is_signed    = true;
+								out.signed_val   = static_cast<std::int64_t>(shifted);
+								out.unsigned_val = static_cast<std::uint64_t>(shifted);
+								return true;
+							}
+							if (bw < 64u)
+							{
+								const WideInt128 shifted = static_cast<WideInt128>(lu) << ru;
+								if (shifted >= (WideInt128{1} << bw))
+									return false;
+								out.known        = true;
+								out.is_signed    = false;
+								out.unsigned_val = static_cast<std::uint64_t>(shifted);
+								if (out.unsigned_val <= static_cast<std::uint64_t>(INT64_MAX))
+									out.signed_val = static_cast<std::int64_t>(out.unsigned_val);
+								return true;
+							}
+							if (ru > 0u && lu > (UINT64_MAX >> ru))
+								return false;
+							out.known        = true;
+							out.is_signed    = false;
+							out.unsigned_val = lu << ru;
+							if (out.unsigned_val <= static_cast<std::uint64_t>(INT64_MAX))
+								out.signed_val = static_cast<std::int64_t>(out.unsigned_val);
+							return true;
+						}
+						if (expr->text == ">>")
+						{
+							const std::uint32_t bw =
+								(info && info->type.IsConcreteInteger()
+								 && info->type.bit_width >= 8 && info->type.bit_width <= 64)
+									? info->type.bit_width
+									: 64u;
+							if ((rhs.is_signed && rhs.signed_val < 0) || ru >= bw)
+								return false;
+							out.known     = true;
+							out.is_signed = use_signed;
+							if (use_signed)
+							{
+								out.signed_val   = lhs.signed_val >> ru;
+								out.unsigned_val = static_cast<std::uint64_t>(out.signed_val);
+							}
+							else
+							{
+								out.unsigned_val = lu >> ru;
+								out.signed_val   = static_cast<std::int64_t>(out.unsigned_val);
+							}
+							return true;
+						}
+						if (expr->text == "+" || expr->text == "-" || expr->text == "*"
+						    || ((expr->text == "/" || expr->text == "%") && rs != 0))
+						{
+							WideInt128 res = 0;
+							if (expr->text == "+")
+								res = ls + rs;
+							else if (expr->text == "-")
+								res = ls - rs;
+							else if (expr->text == "*")
+								res = ls * rs;
+							else if (expr->text == "/")
+								res = ls / rs;
+							else
+								res = ls % rs;
+							if (use_signed)
+							{
+								if (res < static_cast<WideInt128>(INT64_MIN)
+								    || res > static_cast<WideInt128>(INT64_MAX))
+									return false;
+								out.known      = true;
+								out.is_signed  = true;
+								out.signed_val = static_cast<std::int64_t>(res);
+								if (res >= 0)
+									out.unsigned_val = static_cast<std::uint64_t>(res);
+								return true;
+							}
+							if (res < 0 || res > static_cast<WideInt128>(UINT64_MAX))
+								return false;
+							out.known        = true;
+							out.is_signed    = false;
+							out.unsigned_val = static_cast<std::uint64_t>(res);
+							if (out.unsigned_val <= static_cast<std::uint64_t>(INT64_MAX))
+								out.signed_val = static_cast<std::int64_t>(out.unsigned_val);
+							return true;
+						}
+						return false;
+					}
+				case Expr::Kind::Call:
+					{
+						// Only evaluate explicit scalar/enum type conversions (NEVER function calls).
+						if (semantics.resolved_calls.count(expr) != 0)
+							return false;
+						if (expr->arguments.size() != 1 || !info)
+							return false;
+						const Type* target_ty = &info->type;
+						if (target_ty->kind == Type::Kind::Enum && target_ty->element)
+							target_ty = target_ty->element.get();
+						if (!target_ty->IsConcreteInteger()
+						    || (target_ty->bit_width != 8 && target_ty->bit_width != 16
+						        && target_ty->bit_width != 32 && target_ty->bit_width != 64))
+							return false;
+						EvalScalarConst arg_val;
+						if (!TryEvalConstExpr(
+								expr->arguments[0].get(), semantics, visiting, depth + 1, arg_val
+							)
+						    || !arg_val.known || arg_val.is_bool)
+							return false;
+						__extension__ using WideInt128 = __int128;
+						const WideInt128 v =
+							arg_val.is_signed ? static_cast<WideInt128>(arg_val.signed_val)
+							                  : static_cast<WideInt128>(arg_val.unsigned_val);
+						if (target_ty->is_signed)
+						{
+							const WideInt128 smin =
+								-(WideInt128{1} << (target_ty->bit_width - 1u));
+							const WideInt128 smax =
+								(WideInt128{1} << (target_ty->bit_width - 1u)) - 1;
+							if (v < smin || v > smax)
+								return false;
+							out.known      = true;
+							out.is_signed  = true;
+							out.signed_val = static_cast<std::int64_t>(v);
+							if (v >= 0)
+								out.unsigned_val = static_cast<std::uint64_t>(v);
+							return true;
+						}
+						const WideInt128 umax =
+							target_ty->bit_width == 64
+								? static_cast<WideInt128>(UINT64_MAX)
+								: ((WideInt128{1} << target_ty->bit_width) - 1);
+						if (v < 0 || v > umax)
+							return false;
+						out.known        = true;
+						out.is_signed    = false;
+						out.unsigned_val = static_cast<std::uint64_t>(v);
+						if (out.unsigned_val <= static_cast<std::uint64_t>(INT64_MAX))
+							out.signed_val = static_cast<std::int64_t>(out.unsigned_val);
+						return true;
+					}
+				default: return false;
+			}
+		}
+
+		std::string FormatSignedConstantMacro(std::int64_t val, std::uint32_t bit_width)
+		{
+			auto fmt_macro = [](const char* name, std::int64_t v) -> std::string
+			{
+				if (v < 0)
+				{
+					const std::uint64_t mag = static_cast<std::uint64_t>(-(v + 1)) + 1u;
+					return "(-" + std::string(name) + "(" + std::to_string(mag) + "))";
+				}
+				return std::string(name) + "(" + std::to_string(v) + ")";
+			};
+			if (bit_width == 8)
+				return val == INT8_MIN ? "(-INT8_C(127) - 1)" : fmt_macro("INT8_C", val);
+			if (bit_width == 16)
+				return val == INT16_MIN ? "(-INT16_C(32767) - 1)" : fmt_macro("INT16_C", val);
+			if (bit_width == 32)
+				return val == INT32_MIN ? "(-INT32_C(2147483647) - 1)" : fmt_macro("INT32_C", val);
+			return val == INT64_MIN ? "(-INT64_C(9223372036854775807) - 1)"
+			                        : fmt_macro("INT64_C", val);
+		}
+
+		std::string FormatUnsignedConstantMacro(std::uint64_t val, std::uint32_t bit_width)
+		{
+			if (bit_width == 8)
+				return "UINT8_C(" + std::to_string(val) + ")";
+			if (bit_width == 16)
+				return "UINT16_C(" + std::to_string(val) + ")";
+			if (bit_width == 32)
+				return "UINT32_C(" + std::to_string(val) + ")";
+			return "UINT64_C(" + std::to_string(val) + ")";
+		}
+
+		bool FormatScalarGlobalConstant(
+			const GlobalDecl&    decl,
+			const GlobalSymbol&  sym,
+			const SemanticModel& semantics,
+			std::string&         out_c_expr
+		)
+		{
+			if (sym.type.is_secret)
+				return false;
+			const Type* eff = &sym.type;
+			if (eff->kind == Type::Kind::Enum && eff->element)
+				eff = eff->element.get();
+			if (eff->kind != Type::Kind::Bool
+			    && !(eff->kind == Type::Kind::Integer
+			         && (eff->bit_width == 8 || eff->bit_width == 16 || eff->bit_width == 32
+			             || eff->bit_width == 64)))
+				return false;
+
+			std::unordered_set<const Expr*> visiting;
+			EvalScalarConst                 val;
+			if (!TryEvalConstExpr(decl.value.get(), semantics, visiting, 0, val) || !val.known)
+				return false;
+
+			if (eff->kind == Type::Kind::Bool)
+			{
+				if (!val.is_bool)
+					return false;
+				out_c_expr = val.bool_value ? "true" : "false";
+				return true;
+			}
+			if (eff->is_signed)
+			{
+				const std::int64_t sv =
+					val.is_signed ? val.signed_val : static_cast<std::int64_t>(val.unsigned_val);
+				const std::string base = FormatSignedConstantMacro(sv, eff->bit_width);
+				if (eff->name == "isize")
+					out_c_expr = "((ptrdiff_t)" + base + ")";
+				else
+					out_c_expr = base;
+				return true;
+			}
+			const std::uint64_t uv =
+				val.is_signed ? static_cast<std::uint64_t>(val.signed_val) : val.unsigned_val;
+			const std::string base = FormatUnsignedConstantMacro(uv, eff->bit_width);
+			if (eff->name == "usize")
+				out_c_expr = "((size_t)" + base + ")";
+			else
+				out_c_expr = base;
+			return true;
+		}
 	}  // namespace
+
+	std::string ForeignStructName(
+		const std::string&   struct_key,
+		const SemanticModel* semantics,
+		std::string_view     context_module
+	)
+	{
+		if (semantics != nullptr)
+		{
+			const auto sit = semantics->structs.find(struct_key);
+			if (sit != semantics->structs.end() && sit->second.is_imported)
+			{
+				std::string base_name;
+				if (sit->second.declaration && !sit->second.declaration->name.empty())
+					base_name = sit->second.declaration->name;
+				else
+				{
+					const std::size_t dot = struct_key.find_last_of('.');
+					base_name =
+						dot == std::string::npos ? struct_key : struct_key.substr(dot + 1);
+				}
+				const std::string& origin = sit->second.origin_module;
+				if (!context_module.empty() && origin == context_module && !base_name.empty())
+					return base_name;
+				if (!origin.empty() && !base_name.empty())
+				{
+					// Unambiguous length-prefixed encoding: every module component and struct
+					// name starts with an identifier character (never a digit), so
+					// `rhn_<len1><seg1>...<lenN><BaseName>` is 100% injective across all
+					// module paths (e.g. `a.b_c.D` -> `rhn_1a3b_c1D` vs `a_b.c.D` ->
+					// `rhn_3a_b1c1D`) and never introduces reserved `__`.
+					const ModuleParts parts = SplitModule(origin);
+					std::string       encoded = "rhn_";
+					for (std::size_t i = 0; i < parts.size; ++i)
+					{
+						encoded += std::to_string(parts.values[i].size());
+						encoded.append(parts.values[i].data(), parts.values[i].size());
+					}
+					encoded += std::to_string(base_name.size());
+					encoded += base_name;
+					return encoded;
+				}
+			}
+		}
+		return struct_key;
+	}
 
 	bool IsForeignIdentifier(std::string_view name)
 	{
@@ -1286,18 +2018,26 @@ namespace Rhenium
 	std::string ForeignSymbolName(
 		std::string_view      module_name,
 		const FunctionSymbol& function,
-		std::string_view      target_triple
+		std::string_view      target_triple,
+		const SemanticModel*  semantics
 	)
 	{
 		if (function.export_linkage != ExportLinkage::Cxx)
 			return function.name;
-		ItaniumMangler mangler(module_name, function.name, IsDarwinLp64Target(target_triple));
-		bool           has_parameters = false;
+		ItaniumMangler mangler(
+			module_name, function.name, IsDarwinLp64Target(target_triple), semantics
+		);
+		bool has_parameters = false;
 		for (const ParameterSymbol& parameter: function.parameters)
 		{
 			if (parameter.out)
 			{
 				mangler.PointerParameter(parameter.type, false);
+				has_parameters = true;
+			}
+			else if (parameter.is_const && parameter.type.kind == Type::Kind::Struct)
+			{
+				mangler.PointerParameter(parameter.type, true);
 				has_parameters = true;
 			}
 			else if (parameter.type.kind == Type::Kind::Slice && parameter.type.element)
@@ -1324,9 +2064,38 @@ namespace Rhenium
 		std::string output;
 		output +=
 			"#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n";
-		output += "/* Foreign callers must satisfy every Rhenium requires, noalias, out, and "
-				  "refinement type predicate contract (including all readable refined elements); "
-				  "violations are undefined behavior. */\n\n";
+		output += "/* Foreign callers must satisfy every Rhenium requires, noalias, out, "
+				  "struct invariant (const Struct* parameters must be non-null aligned pointers "
+				  "to initialized structs, and must not overlap mutable/output parameters in "
+				  "_checked wrappers), and refinement type predicate contract (including all "
+				  "readable refined elements); violations are undefined behavior. */\n\n";
+
+		// Emit module-prefixed `#define` macros for all public non-secret scalar constants.
+		{
+			const std::string mod_prefix =
+				module.name.empty() ? std::string("RHN_")
+				                    : ("RHN_" + UpperMacroComponent(module.name) + "_");
+			bool emitted_any_const = false;
+			for (const auto& declaration: module.declarations)
+			{
+				if (declaration->kind != Decl::Kind::Global || !declaration->global
+				    || !declaration->global->is_pub)
+					continue;
+				const GlobalDecl& gdecl = *declaration->global;
+				if (!IsForeignIdentifier(gdecl.name))
+					continue;
+				const auto git = semantics.globals.find(gdecl.name);
+				if (git == semantics.globals.end() || git->second.is_imported)
+					continue;
+				std::string c_expr;
+				if (!FormatScalarGlobalConstant(gdecl, git->second, semantics, c_expr))
+					continue;
+				output += "#define " + mod_prefix + gdecl.name + " " + c_expr + "\n";
+				emitted_any_const = true;
+			}
+			if (emitted_any_const)
+				output += "\n";
+		}
 		bool has_c_exports = false;
 		for (const auto& declaration: module.declarations)
 			if (declaration->function && declaration->function->export_linkage == ExportLinkage::C)
@@ -1475,6 +2244,7 @@ namespace Rhenium
 			OpenNamespaces(output, parts);
 			if (parts.size != 0)
 				output += '\n';
+			std::unordered_set<std::string> cxx_emitted_enums;
 			for (const auto& declaration: module.declarations)
 			{
 				if (!declaration->enumeration)
@@ -1493,8 +2263,9 @@ namespace Rhenium
 						reason
 					))
 					continue;
+				cxx_emitted_enums.insert(enumeration->second.name);
 				output += "enum class " + enumeration->second.name + " : "
-				        + RenderType(*enumeration->second.type.element, true) + " {\n";
+				        + RenderType(*enumeration->second.type.element, true, &semantics) + " {\n";
 				for (const EnumCase& item: declaration->enumeration->cases)
 				{
 					const auto value = enumeration->second.cases.find(item.name);
@@ -1507,6 +2278,47 @@ namespace Rhenium
 						        + ",\n";
 				}
 				output += "};\n\n";
+			}
+			{
+				bool emitted_cxx_const = false;
+				for (const auto& declaration: module.declarations)
+				{
+					if (declaration->kind != Decl::Kind::Global || !declaration->global
+					    || !declaration->global->is_pub)
+						continue;
+					const GlobalDecl& gdecl = *declaration->global;
+					if (!IsForeignIdentifier(gdecl.name)
+					    || NameCollidesWithType(semantics, gdecl.name)
+					    || semantics.functions.count(gdecl.name) != 0)
+						continue;
+					const auto git = semantics.globals.find(gdecl.name);
+					if (git == semantics.globals.end() || git->second.is_imported)
+						continue;
+					std::string c_expr;
+					if (!FormatScalarGlobalConstant(gdecl, git->second, semantics, c_expr))
+						continue;
+					if (git->second.type.kind == Type::Kind::Enum)
+					{
+						if (cxx_emitted_enums.count(git->second.type.name) == 0)
+							continue;
+						output += "#ifndef " + gdecl.name + "\n";
+						output += "static constexpr " + git->second.type.name + " " + gdecl.name
+						        + " = static_cast<" + git->second.type.name + ">(" + c_expr
+						        + ");\n";
+						output += "#endif\n";
+					}
+					else
+					{
+						output += "#ifndef " + gdecl.name + "\n";
+						output += "static constexpr "
+						        + RenderType(git->second.type, true, &semantics) + " "
+						        + gdecl.name + " = " + c_expr + ";\n";
+						output += "#endif\n";
+					}
+					emitted_cxx_const = true;
+				}
+				if (emitted_cxx_const)
+					output += "\n";
 			}
 			AppendStructDefinitions(
 				output,

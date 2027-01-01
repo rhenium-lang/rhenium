@@ -39,6 +39,7 @@ namespace Rhenium
 		Token                Advance();
 		std::optional<Token> Expect(TokenKind kind, std::string_view message);
 		void Error(const Token& token, std::string_view message, std::string detail = {});
+		bool ReportNestingLimitExceeded(const Token& token);
 		void SynchronizeDeclaration();
 
 		std::unique_ptr<Decl> ParseDeclaration();
@@ -124,8 +125,11 @@ namespace Rhenium
 		Lexer                   m_lexer;
 		Token                   m_current;
 		Token                   m_previous;
-		std::size_t             m_consumed_tokens      = 0;
-		bool                    m_allow_struct_literal = true;
+		std::size_t             m_consumed_tokens        = 0;
+		std::size_t             m_nesting_depth          = 0;
+		std::size_t             m_last_expr_height       = 0;
+		bool                    m_nesting_error_reported = false;
+		bool                    m_allow_struct_literal   = true;
 		SourceSpan              m_last_paren_outer_span;
 		SourceSpan              m_last_paren_inner_span;
 		std::vector<Diagnostic> m_diagnostics;

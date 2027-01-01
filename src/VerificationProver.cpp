@@ -3470,6 +3470,7 @@ namespace Rhenium
 			IRProver& operator=(IRProver&&)      = delete;
 
 			void                         PrepareCalledSummaries();
+			bool                         WasCancelled() const { return m_result.cancelled; }
 			const auto&                  Statistics() const { return m_result.statistics; }
 			VerificationProofResult      RunOne(std::size_t function_index);
 
@@ -4566,23 +4567,85 @@ namespace Rhenium
 					extra_neq.emplace_back(alias, entry.second);
 			for (const auto& entry: extra_neq)
 				InsertSortedUnique(facts.not_equal_const, entry);
+			// Substitute `root -> alias` inside pure arithmetic/length sub-terms so
+			// compound inequalities like `n + 1 <= dst.len - wp` survive when `base = wp`
+			// is materialized right before `wp` is overwritten (`wp = base + n + 1`).
+			auto substitute_root = [&](const auto& self, TermId tid, int depth) -> TermId
+			{
+				if (tid == root)
+					return alias;
+				if (depth >= 4)
+					return tid;
+				const Term* node = m_terms.Get(tid);
+				if (!node)
+					return tid;
+				switch (node->operation)
+				{
+					case TermOperation::Add:
+					case TermOperation::Subtract:
+					case TermOperation::Multiply:
+					case TermOperation::Divide:
+					case TermOperation::Remainder:
+					case TermOperation::Convert:
+					case TermOperation::Negate:
+					case TermOperation::Length:
+						{
+							const Term   copy  = *node;
+							const TermId nl    = copy.left != InvalidTerm
+							                       ? self(self, copy.left, depth + 1)
+							                       : InvalidTerm;
+							const TermId nr    = copy.right != InvalidTerm
+							                       ? self(self, copy.right, depth + 1)
+							                       : InvalidTerm;
+							if (nl == copy.left && nr == copy.right)
+								return tid;
+							Term rebuilt  = copy;
+							rebuilt.left  = nl;
+							rebuilt.right = nr;
+							return m_terms.Intern(rebuilt);
+						}
+					default: return tid;
+				}
+			};
 			SmallVector<std::pair<TermId, TermId>, 16> extra_le;
+			std::size_t                                compound_le = 0;
 			for (const auto& rel: facts.less_equal)
 			{
 				if (rel.first == root && rel.second != root && rel.second != alias)
 					extra_le.emplace_back(alias, rel.second);
 				else if (rel.second == root && rel.first != root && rel.first != alias)
 					extra_le.emplace_back(rel.first, alias);
+				else if (compound_le < 32)
+				{
+					const TermId nf = substitute_root(substitute_root, rel.first, 0);
+					const TermId ns = substitute_root(substitute_root, rel.second, 0);
+					if ((nf != rel.first || ns != rel.second) && nf != ns)
+					{
+						extra_le.emplace_back(nf, ns);
+						++compound_le;
+					}
+				}
 			}
 			for (const auto& rel: extra_le)
 				InsertSortedUnique(facts.less_equal, rel);
 			SmallVector<std::pair<TermId, TermId>, 16> extra_lt;
+			std::size_t                                compound_lt = 0;
 			for (const auto& rel: facts.less_than)
 			{
 				if (rel.first == root && rel.second != root && rel.second != alias)
 					extra_lt.emplace_back(alias, rel.second);
 				else if (rel.second == root && rel.first != root && rel.first != alias)
 					extra_lt.emplace_back(rel.first, alias);
+				else if (compound_lt < 32)
+				{
+					const TermId nf = substitute_root(substitute_root, rel.first, 0);
+					const TermId ns = substitute_root(substitute_root, rel.second, 0);
+					if ((nf != rel.first || ns != rel.second) && nf != ns)
+					{
+						extra_lt.emplace_back(nf, ns);
+						++compound_lt;
+					}
+				}
 			}
 			for (const auto& rel: extra_lt)
 				InsertSortedUnique(facts.less_than, rel);
@@ -14968,6 +15031,17 @@ namespace Rhenium
 			}
 			state = 1;
 			std::vector<BlockInput> inputs = ComputeBlockInputs(function);
+			if (m_result.cancelled)
+			{
+				state = 0;
+				static const FunctionSummary unsupported = []
+				{
+					FunctionSummary result;
+					result.supported = false;
+					return result;
+				}();
+				return unsupported;
+			}
 			m_function_summaries[function.id.value] =
 				ComputeFunctionSummary(function, inputs);
 			state = 2;
@@ -21967,6 +22041,12 @@ namespace Rhenium
 			for (InstructionId instruction = block.first_instruction; instruction;
 			     instruction = function.instructions[instruction.value].next)
 			{
+				if (m_options.cancel_flag
+				    && m_options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					m_result.cancelled = true;
+					return result;
+				}
 				m_current_inst = instruction;
 				ProcessInstruction(function, function.instructions[instruction.value], facts, emit);
 				if (instruction == stop_after)
@@ -22192,6 +22272,12 @@ namespace Rhenium
 			bool inferred_recurrence = false;
 			while (!work.empty() && transfers++ < maximum_transfers)
 			{
+				if (m_options.cancel_flag
+				    && m_options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					m_result.cancelled = true;
+					return inputs;
+				}
 				std::pop_heap(work.begin(), work.end(), work_greater);
 				const BlockId block = work.back().second;
 				work.pop_back();
@@ -22472,6 +22558,12 @@ namespace Rhenium
 				std::vector<bool>                          input_dirty(block_count, true);
 				for (std::size_t round = 0; round < 16; ++round)
 				{
+					if (m_options.cancel_flag
+					    && m_options.cancel_flag->load(std::memory_order_relaxed))
+					{
+						m_result.cancelled = true;
+						return inputs;
+					}
 					std::vector<std::optional<Facts>> candidates = fixed_entry_candidates;
 					for (std::uint32_t block_index: rpo_order)
 					{
@@ -22573,6 +22665,12 @@ namespace Rhenium
 			if (owns_summary)
 				m_function_summary_states[function.id.value] = 1;
 			std::vector<BlockInput> inputs = ComputeBlockInputs(function);
+			if (m_result.cancelled)
+			{
+				if (owns_summary)
+					m_function_summary_states[function.id.value] = 0;
+				return;
+			}
 			if (owns_summary)
 			{
 				m_function_summaries[function.id.value] =
@@ -23144,11 +23242,19 @@ namespace Rhenium
 			}
 			for (std::size_t fi = 0; fi < m_module.functions.size(); ++fi)
 			{
+				if (m_options.cancel_flag
+				    && m_options.cancel_flag->load(std::memory_order_relaxed))
+				{
+					m_result.cancelled = true;
+					return;
+				}
 				if (needed[fi])
 				{
 					m_fact_storage.Reset();
 					InvalidateQueryCaches();
 					(void)GetFunctionSummary(m_module.functions[fi]);
+					if (m_result.cancelled)
+						return;
 				}
 			}
 		}
@@ -24892,6 +24998,15 @@ namespace Rhenium
 		{
 			base_prover.emplace(module, options, active_cache);
 			base_prover->PrepareCalledSummaries();
+			if (base_prover->WasCancelled()
+			    || (options.cancel_flag
+			        && options.cancel_flag->load(std::memory_order_relaxed)))
+			{
+				VerificationProofResult cancelled_res;
+				cancelled_res.checked   = true;
+				cancelled_res.cancelled = true;
+				return cancelled_res;
+			}
 		}
 
 		std::atomic<std::size_t> next_task{0};

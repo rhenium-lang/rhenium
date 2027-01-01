@@ -557,6 +557,8 @@ namespace Rhenium
 			bool        through_view          = false,
 			bool        is_store_into_storage = false
 		);
+		void           RecordSliceOriginFlow(const void* dst_root, const Expr* source_expr);
+		void           PoisonSliceOrigin(const void* dst_root);
 		void           RecordFrameAccess(
 			const Expr*       target_expr,
 			const SourceSpan& span,
@@ -605,7 +607,9 @@ namespace Rhenium
 			const Expr&                                                          call,
 			const FunctionSymbol&                                                function,
 			const std::unordered_map<const void*, std::unordered_set<const void*>>*
-				override_origins = nullptr
+				override_origins = nullptr,
+			const std::unordered_map<const void*, std::unordered_set<const void*>>*
+				override_slice_origins = nullptr
 		);
 		void ValidateBackedgeDisjointness();
 		void ValidateLinearGotos();
@@ -631,6 +635,7 @@ namespace Rhenium
 		std::unordered_map<const void*, std::uint32_t>         m_var_min_pointee_order;
 		std::vector<LifetimeEdge>                              m_lifetime_edges;
 		std::vector<OriginEdge>                                m_origin_edges;
+		std::vector<OriginEdge>                                m_slice_origin_edges;
 		std::vector<FrameAccess>                               m_frame_accesses;
 		std::vector<DisjointCallRecord>                        m_disjoint_calls;
 		std::unordered_set<const Expr*>                        m_reported_disjoint_calls;
@@ -665,10 +670,13 @@ namespace Rhenium
 		std::unordered_set<const void*>                        m_allowed_modifies;
 		std::unordered_set<const void*>                        m_allowed_reads;
 		std::unordered_map<const void*, std::unordered_set<const void*>> m_view_param_origins;
+		std::unordered_map<const void*, std::unordered_set<const void*>> m_slice_origins;
 		std::unordered_set<const void*>                        m_view_container_symbols;
 		std::unordered_set<const void*>                        m_address_taken_symbols;
 		std::unordered_set<std::string>                        m_active_target_features;
 		std::unordered_set<std::string>                        m_base_target_features;
+		std::size_t                                            m_check_depth             = 0;
+		bool                                                   m_depth_error_reported    = false;
 		bool                                                   m_enforce_modifies        = false;
 		bool                                                   m_enforce_reads           = false;
 		bool                                                   m_in_plain_assign_target  = false;

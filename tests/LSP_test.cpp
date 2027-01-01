@@ -2361,4 +2361,59 @@ lemma trivial_bound(u32 x) requires x <= 10 ensures x <= 20 {}
 			) << h;
 		}
 	}
+
+	TEST(RheniumLSP, CooperativeCancellationAbortsInFlightProofQuickly)
+	{
+		// Build a multi-function module with several loops and cancel it mid-flight on
+		// shutdown so `CancelAllPendingProofs` returns promptly instead of blocking.
+		std::string heavy = "module cancel_test;\n";
+		for (int k = 0; k < 24; ++k)
+		{
+			heavy += "pub u32 loop_" + std::to_string(k)
+			       + "(const u8[] buf) requires buf.len <= 1024 {\n"
+			         "    u32 acc = 0;\n"
+			         "    usize i = 0;\n"
+			         "    while (i < buf.len) invariant i <= buf.len && acc <= u32(i) * 255 "
+			         "decreases buf.len - i {\n"
+			         "        acc = acc + u32(buf[i]);\n"
+			         "        i = i + 1;\n"
+			         "    }\n"
+			         "    return acc;\n"
+			         "}\n";
+		}
+		std::string input;
+		auto        push_msg = [&](const std::string& body)
+		{
+			input += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+		};
+		push_msg(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+		push_msg(R"({"jsonrpc":"2.0","method":"initialized","params":{}})");
+		// Escape `heavy` as a JSON string.
+		std::string escaped;
+		for (char c: heavy)
+		{
+			if (c == '\n')
+				escaped += "\\n";
+			else if (c == '"')
+				escaped += "\\\"";
+			else if (c == '\\')
+				escaped += "\\\\";
+			else
+				escaped.push_back(c);
+		}
+		push_msg(
+			R"({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///cancel_test.rhn","languageId":"rhenium","version":1,"text":")"
+			+ escaped + R"("}}})"
+		);
+		push_msg(R"({"jsonrpc":"2.0","id":2,"method":"shutdown","params":{}})");
+		push_msg(R"({"jsonrpc":"2.0","method":"exit","params":{}})");
+
+		std::istringstream  in(input);
+		std::ostringstream  out;
+		Rhenium::LspOptions opts;
+		opts.max_threads = 1;
+		const int rc     = Rhenium::RunLspServer(in, out, opts);
+		EXPECT_EQ(rc, 0);
+		EXPECT_NE(out.str().find(R"("id":2)"), std::string::npos);
+	}
 }  // namespace

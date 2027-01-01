@@ -31,6 +31,21 @@ namespace Rhenium
 				type.is_const = true;
 		}
 
+		constexpr std::size_t kMaxParseNestingDepth = 256;
+
+		struct NestingGuard
+		{
+			std::size_t& depth;
+
+			explicit NestingGuard(std::size_t& depth_ref)
+				: depth(depth_ref)
+			{
+				++depth;
+			}
+
+			~NestingGuard() { --depth; }
+		};
+
 		struct StructLiteralGuard
 		{
 			bool& flag;
@@ -101,6 +116,20 @@ namespace Rhenium
 				std::move(detail),
 			}
 		);
+	}
+
+	bool Parser::ReportNestingLimitExceeded(const Token& token)
+	{
+		if (!m_nesting_error_reported)
+		{
+			m_nesting_error_reported = true;
+			Error(
+				token,
+				"nesting depth exceeds compiler limit of " + std::to_string(kMaxParseNestingDepth),
+				"simplify deeply nested expressions, types, or blocks"
+			);
+		}
+		return false;
 	}
 
 	void Parser::SynchronizeDeclaration()
@@ -1008,6 +1037,12 @@ namespace Rhenium
 		bool                   leading_secret
 	)
 	{
+		NestingGuard depth_guard(m_nesting_depth);
+		if (m_nesting_depth > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Current());
+			return TypeSyntax::Named("<error>", Current().span);
+		}
 		while (Check(TokenKind::KwConst) || Check(TokenKind::KwSecret))
 		{
 			if (Match(TokenKind::KwConst))
@@ -1031,10 +1066,14 @@ namespace Rhenium
 		}
 		TypeSyntax type = TypeSyntax::Named(type_name, type_span);
 		type.is_secret  = leading_secret;
-		bool pending_const      = leading_const;
-		bool saw_runtime_extent = false;
+		bool        pending_const      = leading_const;
+		bool        saw_runtime_extent = false;
+		std::size_t suffix_depth       = 0;
 		while (Check(TokenKind::Star) || Check(TokenKind::LeftBracket))
 		{
+			const bool depth_exceeded = (m_nesting_depth + ++suffix_depth > kMaxParseNestingDepth);
+			if (depth_exceeded)
+				ReportNestingLimitExceeded(Current());
 			if (saw_runtime_extent)
 				Error(
 					Current(),
@@ -1043,6 +1082,8 @@ namespace Rhenium
 				);
 			if (Match(TokenKind::Star))
 			{
+				if (depth_exceeded)
+					continue;
 				TypeSyntax pointer;
 				pointer.kind     = TypeSyntax::Kind::Pointer;
 				pointer.is_const = pending_const;
@@ -1058,6 +1099,8 @@ namespace Rhenium
 			TypeSyntax       sequence;
 			if (Match(TokenKind::RightBracket))
 			{
+				if (depth_exceeded)
+					continue;
 				sequence.kind     = TypeSyntax::Kind::Slice;
 				sequence.is_const = pending_const;
 				pending_const     = false;
@@ -1125,6 +1168,8 @@ namespace Rhenium
 				}
 			}
 			sequence.kind    = TypeSyntax::Kind::Array;
+			if (depth_exceeded)
+				continue;
 			sequence.element = std::make_unique<TypeSyntax>(std::move(type));
 			sequence.span    = SourceSpan::Join(sequence.element->span, close ? close->span : open);
 			type             = std::move(sequence);
@@ -1169,6 +1214,14 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseBlock()
 	{
+		NestingGuard depth_guard(m_nesting_depth);
+		if (m_nesting_depth > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Current());
+			auto empty = std::make_unique<Stmt>(Stmt::Kind::Block);
+			empty->span = Current().span;
+			return empty;
+		}
 		std::optional<Token> open  = Expect(TokenKind::LeftBrace, "expected `{` to start a block");
 		auto                 block = std::make_unique<Stmt>(Stmt::Kind::Block);
 		block->span.begin          = open ? open->span.begin : Current().span.begin;
@@ -1391,6 +1444,12 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseIfStatement()
 	{
+		NestingGuard depth_guard(m_nesting_depth);
+		if (m_nesting_depth > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Current());
+			return nullptr;
+		}
 		const SourceSpan begin     = Previous().span;
 		auto             statement = std::make_unique<Stmt>(Stmt::Kind::If);
 		{
@@ -1413,7 +1472,9 @@ namespace Rhenium
 		}
 		statement->span = SourceSpan::Join(
 			begin,
-			statement->else_branch ? statement->else_branch->span : statement->then_branch->span
+			statement->else_branch
+				? statement->else_branch->span
+				: (statement->then_branch ? statement->then_branch->span : begin)
 		);
 		return statement;
 	}
@@ -1661,6 +1722,12 @@ namespace Rhenium
 
 	std::unique_ptr<Stmt> Parser::ParseDeferStatement()
 	{
+		NestingGuard depth_guard(m_nesting_depth);
+		if (m_nesting_depth > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Current());
+			return nullptr;
+		}
 		const SourceSpan begin  = Previous().span;
 		auto             result = std::make_unique<Stmt>(Stmt::Kind::Defer);
 		result->then_branch     = Check(TokenKind::LeftBrace) ? ParseBlock() : ParseStatement();
@@ -1735,33 +1802,64 @@ namespace Rhenium
 		return statement;
 	}
 
-	std::unique_ptr<Expr> Parser::ParseExpression() { return ParseConditional(); }
+	std::unique_ptr<Expr> Parser::ParseExpression()
+	{
+		NestingGuard depth_guard(m_nesting_depth);
+		if (m_nesting_depth > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Current());
+			m_last_expr_height = 0;
+			return nullptr;
+		}
+		return ParseConditional();
+	}
 
 	std::unique_ptr<Expr> Parser::ParseConditional()
 	{
-		auto condition = ParseBinary(1);
+		auto              condition = ParseBinary(1);
+		const std::size_t cond_h    = condition ? m_last_expr_height : 0;
 		if (!condition || !Match(TokenKind::Question))
 		{
+			m_last_expr_height = cond_h;
+			return condition;
+		}
+		NestingGuard depth_guard(m_nesting_depth);
+		if (m_nesting_depth > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Previous());
+			m_last_expr_height = cond_h;
 			return condition;
 		}
 		auto expression        = std::make_unique<Expr>();
 		expression->kind       = Expr::Kind::Conditional;
 		expression->span.begin = condition->span.begin;
 		expression->first      = std::move(condition);
+		std::size_t second_h   = 0;
 		{
 			StructLiteralGuard guard(m_allow_struct_literal, true);
 			expression->second = ParseExpression();
+			second_h           = expression->second ? m_last_expr_height : 0;
 		}
 		Expect(TokenKind::Colon, "expected `:` in conditional expression");
-		expression->third = ParseConditional();
+		expression->third          = ParseConditional();
+		const std::size_t third_h  = expression->third ? m_last_expr_height : 0;
 		expression->span.end =
 			expression->third ? expression->third->span.end : Previous().span.end;
+		const std::size_t height = 1 + std::max({cond_h, second_h, third_h});
+		if (height > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(Previous());
+			m_last_expr_height = cond_h;
+			return std::move(expression->first);
+		}
+		m_last_expr_height = height;
 		return expression;
 	}
 
 	std::unique_ptr<Expr> Parser::ParseBinary(int minimum_precedence)
 	{
-		auto left = ParseUnary();
+		auto        left   = ParseUnary();
+		std::size_t left_h = left ? m_last_expr_height : 0;
 		while (left)
 		{
 			const int precedence = BinaryPrecedence(Current().kind);
@@ -1769,12 +1867,21 @@ namespace Rhenium
 			{
 				break;
 			}
-			const Token operation = Advance();
-			auto        right     = ParseBinary(precedence + 1);
+			const Token       operation = Advance();
+			auto              right     = ParseBinary(precedence + 1);
+			const std::size_t right_h   = right ? m_last_expr_height : 0;
 			if (!right)
 			{
-				Error(Current(), "expected expression after binary operator");
+				if (left_h < kMaxParseNestingDepth)
+					Error(Current(), "expected expression after binary operator");
+				m_last_expr_height = left_h;
 				return left;
+			}
+			const std::size_t height = 1 + std::max(left_h, right_h);
+			if (height > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(operation);
+				continue;
 			}
 			auto expression = std::make_unique<Expr>(
 				Expr::Kind::Binary,
@@ -1783,8 +1890,10 @@ namespace Rhenium
 			expression->text   = operation.text;
 			expression->first  = std::move(left);
 			expression->second = std::move(right);
+			left_h             = height;
 			left               = std::move(expression);
 		}
+		m_last_expr_height = left_h;
 		return left;
 	}
 
@@ -1792,6 +1901,13 @@ namespace Rhenium
 	{
 		if (Check(TokenKind::PlusPlus) || Check(TokenKind::MinusMinus))
 		{
+			NestingGuard depth_guard(m_nesting_depth);
+			if (m_nesting_depth > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(Current());
+				m_last_expr_height = 0;
+				return nullptr;
+			}
 			const Token operation = Advance();
 			Error(
 				operation,
@@ -1803,14 +1919,30 @@ namespace Rhenium
 		if (Check(TokenKind::Plus) || Check(TokenKind::Minus) || Check(TokenKind::Bang)
 		    || Check(TokenKind::Tilde) || Check(TokenKind::Ampersand) || Check(TokenKind::Star))
 		{
-			const Token operation  = Advance();
-			auto        operand    = ParseUnary();
-			auto        expression = std::make_unique<Expr>();
-			expression->kind       = Expr::Kind::Unary;
-			expression->text       = operation.text;
+			NestingGuard depth_guard(m_nesting_depth);
+			if (m_nesting_depth > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(Current());
+				m_last_expr_height = 0;
+				return nullptr;
+			}
+			const Token       operation = Advance();
+			auto              operand   = ParseUnary();
+			const std::size_t operand_h = operand ? m_last_expr_height : 0;
+			const std::size_t height    = 1 + operand_h;
+			if (height > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(operation);
+				m_last_expr_height = operand_h;
+				return operand;
+			}
+			auto expression  = std::make_unique<Expr>();
+			expression->kind = Expr::Kind::Unary;
+			expression->text = operation.text;
 			expression->span =
 				operand ? SourceSpan::Join(operation.span, operand->span) : operation.span;
-			expression->first = std::move(operand);
+			expression->first  = std::move(operand);
+			m_last_expr_height = height;
 			return expression;
 		}
 		return ParsePostfix();
@@ -1818,67 +1950,105 @@ namespace Rhenium
 
 	std::unique_ptr<Expr> Parser::ParsePostfix()
 	{
-		auto expression = ParsePrimary();
+		auto        expression = ParsePrimary();
+		std::size_t expr_h     = expression ? m_last_expr_height : 0;
 		while (expression)
 		{
 			if (Match(TokenKind::LeftParen))
 			{
-				auto call        = std::make_unique<Expr>();
-				call->kind       = Expr::Kind::Call;
-				call->span.begin = expression->span.begin;
-				call->first      = std::move(expression);
+				const Token lparen   = Previous();
+				std::size_t max_h    = expr_h;
+				auto        call     = std::make_unique<Expr>();
+				call->kind           = Expr::Kind::Call;
+				call->span.begin     = expression->span.begin;
 				if (!Check(TokenKind::RightParen))
 				{
 					StructLiteralGuard guard(m_allow_struct_literal, true);
 					do
 					{
-						call->arguments.push_back(ParseExpression());
+						auto arg = ParseExpression();
+						max_h    = std::max(max_h, arg ? m_last_expr_height : std::size_t{0});
+						call->arguments.push_back(std::move(arg));
 					}
 					while (Match(TokenKind::Comma) && !Check(TokenKind::RightParen));
 				}
 				std::optional<Token> close =
 					Expect(TokenKind::RightParen, "expected `)` after call arguments");
-				call->span.end = close ? close->span.end : Previous().span.end;
-				expression     = std::move(call);
+				call->span.end           = close ? close->span.end : Previous().span.end;
+				const std::size_t height = 1 + max_h;
+				if (height > kMaxParseNestingDepth)
+				{
+					ReportNestingLimitExceeded(lparen);
+					continue;
+				}
+				call->first = std::move(expression);
+				expr_h      = height;
+				expression  = std::move(call);
 				continue;
 			}
 			if (Match(TokenKind::LeftBracket))
 			{
+				const Token           lbracket = Previous();
 				std::unique_ptr<Expr> index;
+				std::size_t           index_h = 0;
 				{
 					StructLiteralGuard guard(m_allow_struct_literal, true);
 					auto               first_index = ParseExpression();
+					index_h                        = first_index ? m_last_expr_height : 0;
 					index                          = std::move(first_index);
 					if (Match(TokenKind::DotDot) || Match(TokenKind::DotDotEqual))
 					{
-						const Token operation = Previous();
-						auto        range     = std::make_unique<Expr>();
-						range->kind           = Expr::Kind::Range;
-						range->text           = operation.text;
-						range->first          = std::move(index);
-						range->second         = ParseExpression();
-						range->span           = SourceSpan::Join(
-                            range->first ? range->first->span : operation.span,
-                            range->second ? range->second->span : operation.span
-                        );
-						index = std::move(range);
+						const Token       operation = Previous();
+						auto              second    = ParseExpression();
+						const std::size_t second_h  = second ? m_last_expr_height : 0;
+						const std::size_t range_h   = 1 + std::max(index_h, second_h);
+						if (range_h > kMaxParseNestingDepth)
+							ReportNestingLimitExceeded(operation);
+						else
+						{
+							auto range    = std::make_unique<Expr>();
+							range->kind   = Expr::Kind::Range;
+							range->text   = operation.text;
+							range->first  = std::move(index);
+							range->second = std::move(second);
+							range->span   = SourceSpan::Join(
+                                range->first ? range->first->span : operation.span,
+                                range->second ? range->second->span : operation.span
+                            );
+							index_h = range_h;
+							index   = std::move(range);
+						}
 					}
 				}
 				std::optional<Token> close =
 					Expect(TokenKind::RightBracket, "expected `]` after index");
+				const std::size_t height = 1 + std::max(expr_h, index_h);
+				if (height > kMaxParseNestingDepth)
+				{
+					ReportNestingLimitExceeded(lbracket);
+					continue;
+				}
 				auto indexed        = std::make_unique<Expr>();
 				indexed->kind       = Expr::Kind::Index;
 				indexed->span.begin = expression->span.begin;
 				indexed->span.end   = close ? close->span.end : Previous().span.end;
 				indexed->first      = std::move(expression);
 				indexed->second     = std::move(index);
+				expr_h              = height;
 				expression          = std::move(indexed);
 				continue;
 			}
 			if (Match(TokenKind::Dot))
 			{
+				const Token          dot = Previous();
 				std::optional<Token> member_name =
 					Expect(TokenKind::Identifier, "expected member name after `.`");
+				const std::size_t height = 1 + expr_h;
+				if (height > kMaxParseNestingDepth)
+				{
+					ReportNestingLimitExceeded(dot);
+					continue;
+				}
 				auto member       = std::make_unique<Expr>();
 				member->kind      = Expr::Kind::Member;
 				member->span      = SourceSpan::Join(
@@ -1888,11 +2058,13 @@ namespace Rhenium
 				member->name_span = member_name ? member_name->span : Previous().span;
 				member->text      = member_name ? member_name->text : "<error>";
 				member->first     = std::move(expression);
+				expr_h            = height;
 				expression        = std::move(member);
 				continue;
 			}
 			break;
 		}
+		m_last_expr_height = expr_h;
 		return expression;
 	}
 
@@ -1923,9 +2095,12 @@ namespace Rhenium
 			expression->text      = var ? std::string(var->text) : "<error>";
 			expression->name_span = var ? var->span : Current().span;
 			Expect(TokenKind::KwIn, "expected `in` in `forall` binder");
+			std::size_t first_h  = 0;
+			std::size_t second_h = 0;
 			{
 				StructLiteralGuard guard(m_allow_struct_literal, true);
 				expression->first = ParseExpression();
+				first_h           = expression->first ? m_last_expr_height : 0;
 				if (Match(TokenKind::DotDotEqual))
 					expression->bool_value = true;
 				else
@@ -1934,13 +2109,23 @@ namespace Rhenium
 					expression->bool_value = false;
 				}
 				expression->second = ParseExpression();
+				second_h           = expression->second ? m_last_expr_height : 0;
 			}
 			Expect(TokenKind::RightParen, "expected `)` after `forall` binder");
-			expression->third = ParseExpression();
-			expression->span  = SourceSpan::Join(
+			expression->third         = ParseExpression();
+			const std::size_t third_h = expression->third ? m_last_expr_height : 0;
+			expression->span          = SourceSpan::Join(
                 kw.span,
                 expression->third ? expression->third->span : Previous().span
             );
+			const std::size_t height = 1 + std::max({first_h, second_h, third_h});
+			if (height > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(kw);
+				m_last_expr_height = 0;
+				return nullptr;
+			}
+			m_last_expr_height = height;
 			return expression;
 		}
 		if (Match(TokenKind::KwOld))
@@ -1949,12 +2134,22 @@ namespace Rhenium
 			auto        expression = std::make_unique<Expr>(Expr::Kind::Old, op.span);
 			expression->text       = op.text;
 			Expect(TokenKind::LeftParen, "expected `(` after `old`");
+			std::size_t inner_h = 0;
 			{
 				StructLiteralGuard guard(m_allow_struct_literal, true);
 				expression->first = ParseExpression();
+				inner_h           = expression->first ? m_last_expr_height : 0;
 			}
 			std::optional<Token> close = Expect(TokenKind::RightParen, "expected `)` after `old`");
 			expression->span = SourceSpan::Join(op.span, close ? close->span : Previous().span);
+			const std::size_t height = 1 + inner_h;
+			if (height > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(op);
+				m_last_expr_height = inner_h;
+				return std::move(expression->first);
+			}
+			m_last_expr_height = height;
 			return expression;
 		}
 		if (Match(TokenKind::KwSizeof) || Match(TokenKind::KwAlignof))
@@ -1973,7 +2168,8 @@ namespace Rhenium
 				TokenKind::RightParen,
 				"expected `)` after type in `" + std::string(op.text) + "`"
 			);
-			expression->span = SourceSpan::Join(op.span, close ? close->span : Previous().span);
+			expression->span   = SourceSpan::Join(op.span, close ? close->span : Previous().span);
+			m_last_expr_height = 1;
 			return expression;
 		}
 		const Token token = Current();
@@ -2000,6 +2196,7 @@ namespace Rhenium
 					shorthand->text      = name ? name->text : "<error>";
 					shorthand->span      = SourceSpan::Join(begin, name ? name->span : Previous().span);
 					shorthand->name_span = name ? name->span : Previous().span;
+					m_last_expr_height   = 1;
 					return shorthand;
 				}
 				if (Match(TokenKind::LeftParen))
@@ -2024,6 +2221,7 @@ namespace Rhenium
 				if (!AtEnd() && !Check(TokenKind::RightBrace) && !Check(TokenKind::Semicolon)
 				    && !Check(TokenKind::RightParen) && !Check(TokenKind::RightBracket))
 					Advance();
+				m_last_expr_height = 0;
 				return nullptr;
 		}
 		Advance();
@@ -2038,6 +2236,7 @@ namespace Rhenium
 			expression->integer_value         = parsed.value;
 			expression->integer_suffix_offset = static_cast<std::uint32_t>(parsed.numeric_length);
 		}
+		m_last_expr_height = 1;
 		return expression;
 	}
 
@@ -2050,6 +2249,7 @@ namespace Rhenium
 		literal->type_operand = std::move(explicit_type);
 		Expect(TokenKind::LeftBrace, "expected `{` to start compound literal");
 		StructLiteralGuard guard(m_allow_struct_literal, true);
+		std::size_t        max_h = 0;
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
 			Expr::InitializerItem item;
@@ -2069,6 +2269,7 @@ namespace Rhenium
 				}
 			}
 			item.value    = ParseExpression();
+			max_h         = std::max(max_h, item.value ? m_last_expr_height : std::size_t{0});
 			item.span.end = item.value ? item.value->span.end : Previous().span.end;
 			literal->initializers.push_back(std::move(item));
 			if (!Match(TokenKind::Comma))
@@ -2076,54 +2277,89 @@ namespace Rhenium
 		}
 		std::optional<Token> close =
 			Expect(TokenKind::RightBrace, "expected `}` after compound literal");
-		literal->span = SourceSpan::Join(begin, close ? close->span : Previous().span);
+		literal->span            = SourceSpan::Join(begin, close ? close->span : Previous().span);
+		const std::size_t height = 1 + max_h;
+		if (height > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(close ? *close : Previous());
+			m_last_expr_height = 0;
+			return nullptr;
+		}
+		m_last_expr_height = height;
 		return literal;
 	}
 
 	std::unique_ptr<Expr> Parser::ParsePatternExpression()
 	{
-		auto expression = ParseExpression();
+		auto              expression = ParseExpression();
+		const std::size_t expr_h     = expression ? m_last_expr_height : 0;
 		if (expression && (Match(TokenKind::DotDot) || Match(TokenKind::DotDotEqual)))
 		{
-			const Token operation = Previous();
-			auto        range     = std::make_unique<Expr>(Expr::Kind::Range, expression->span);
-			range->text           = operation.text;
-			range->first          = std::move(expression);
-			range->second         = ParseExpression();
+			const Token       operation = Previous();
+			auto              second    = ParseExpression();
+			const std::size_t second_h  = second ? m_last_expr_height : 0;
+			const std::size_t height    = 1 + std::max(expr_h, second_h);
+			if (height > kMaxParseNestingDepth)
+			{
+				ReportNestingLimitExceeded(operation);
+				m_last_expr_height = expr_h;
+				return expression;
+			}
+			auto range    = std::make_unique<Expr>(Expr::Kind::Range, expression->span);
+			range->text   = operation.text;
+			range->first  = std::move(expression);
+			range->second = std::move(second);
 			if (range->second)
 				range->span = SourceSpan::Join(range->first->span, range->second->span);
+			m_last_expr_height = height;
 			return range;
 		}
+		m_last_expr_height = expr_h;
 		return expression;
 	}
 
 	std::unique_ptr<Expr> Parser::ParseLutExpression()
 	{
-		const SourceSpan begin = Previous().span;
+		const Token      kw    = Previous();
+		const SourceSpan begin = kw.span;
 		auto             table = std::make_unique<Expr>(Expr::Kind::Lut, begin);
 		Expect(TokenKind::LeftParen, "expected `(` after `lut`");
 		Expect(TokenKind::KwDefault, "expected `default` in lookup-table literal");
 		Expect(TokenKind::Equal, "expected `=` after lookup-table default");
-		table->first = ParseExpression();
+		table->first      = ParseExpression();
+		std::size_t max_h = table->first ? m_last_expr_height : 0;
 		Expect(TokenKind::RightParen, "expected `)` after lookup-table default");
 		if (!Expect(TokenKind::LeftBrace, "expected `{` before lookup-table entries"))
 		{
-			table->span = SourceSpan::Join(begin, Previous().span);
+			table->span        = SourceSpan::Join(begin, Previous().span);
+			m_last_expr_height = std::min(1 + max_h, kMaxParseNestingDepth);
 			return table;
 		}
 		while (!AtEnd() && !Check(TokenKind::RightBrace))
 		{
 			const std::size_t before = m_consumed_tokens;
-			table->arguments.push_back(ParsePatternExpression());
+			auto              pat    = ParsePatternExpression();
+			max_h                    = std::max(max_h, pat ? m_last_expr_height : std::size_t{0});
+			table->arguments.push_back(std::move(pat));
 			Expect(TokenKind::FatArrow, "expected `=>` in lookup-table entry");
-			table->arguments.push_back(ParsePatternExpression());
+			auto val = ParsePatternExpression();
+			max_h    = std::max(max_h, val ? m_last_expr_height : std::size_t{0});
+			table->arguments.push_back(std::move(val));
 			Expect(TokenKind::Semicolon, "expected `;` after lookup-table entry");
 			if (m_consumed_tokens == before)
 				Advance();
 		}
 		std::optional<Token> close =
 			Expect(TokenKind::RightBrace, "expected `}` after lookup table");
-		table->span = SourceSpan::Join(begin, close ? close->span : Previous().span);
+		table->span              = SourceSpan::Join(begin, close ? close->span : Previous().span);
+		const std::size_t height = 1 + max_h;
+		if (height > kMaxParseNestingDepth)
+		{
+			ReportNestingLimitExceeded(kw);
+			m_last_expr_height = 0;
+			return nullptr;
+		}
+		m_last_expr_height = height;
 		return table;
 	}
 

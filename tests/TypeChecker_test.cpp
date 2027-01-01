@@ -3192,4 +3192,287 @@ u32 f(ByteOff[] xs) requires xs.len > 0 {
 )rhn");
 		EXPECT_TRUE(HasErrors(bad_mut_slice_alias_cast.model.diagnostics));
 	}
+
+	TEST(RheniumTypeChecker, RejectsExcessiveNestingDepthWithoutCrashing)
+	{
+		std::vector<std::string> pathological;
+		{
+			std::string s = "module p1; pub u32 f(u32 x) { return x";
+			for (int i = 0; i < 2000; ++i)
+				s += " + x";
+			s += "; }";
+			pathological.push_back(std::move(s));
+		}
+		{
+			std::string s = "module p2; struct S { u32 x; } pub u32 f(S s) { return s";
+			for (int i = 0; i < 2000; ++i)
+				s += ".x";
+			s += "; }";
+			pathological.push_back(std::move(s));
+		}
+		{
+			std::string s = "module p3; pub u32 g(u32 x) { return x; } pub u32 f(u32 x) { return ";
+			for (int i = 0; i < 2000; ++i)
+				s += "g(";
+			s += "x";
+			for (int i = 0; i < 2000; ++i)
+				s += ")";
+			s += "; }";
+			pathological.push_back(std::move(s));
+		}
+		{
+			std::string s = "module p4; pub bool f(bool a) { return a";
+			for (int i = 0; i < 2000; ++i)
+				s += " && a";
+			s += "; }";
+			pathological.push_back(std::move(s));
+		}
+		{
+			std::string s = "module p5; pub void f(";
+			s += "u8";
+			for (int i = 0; i < 2000; ++i)
+				s += "*";
+			s += " p) {}";
+			pathological.push_back(std::move(s));
+		}
+		{
+			std::string s = "module p6; pub u32 f(u32 x) { if (x == 0) { return 0; }";
+			for (int i = 1; i < 1500; ++i)
+				s += " else if (x == " + std::to_string(i) + ") { return 1; }";
+			s += " else { return 2; } }";
+			pathological.push_back(std::move(s));
+		}
+		{
+			std::string s = "module p7; pub void f() { ";
+			for (int i = 0; i < 1500; ++i)
+				s += "defer ";
+			s += "{} }";
+			pathological.push_back(std::move(s));
+		}
+		{
+			// P1-7 regression: interleaved parens + member + binary chains must be bounded by
+			// true AST height (<= 256), never multiplying to O(256^2) tree depth.
+			std::string s = "module p8; struct S { u32 a; } pub u32 f(S x) { return ";
+			for (int i = 0; i < 120; ++i)
+				s += "(";
+			s += "x";
+			for (int i = 0; i < 120; ++i)
+			{
+				for (int j = 0; j < 20; ++j)
+					s += ".a";
+				for (int j = 0; j < 20; ++j)
+					s += "+1";
+				s += ")";
+			}
+			s += "; }";
+			pathological.push_back(std::move(s));
+		}
+		for (const std::string& src: pathological)
+		{
+			Checked c = TypeCheck(src);
+			EXPECT_TRUE(HasErrors(c.parsed.diagnostics) || HasErrors(c.model.diagnostics));
+		}
+	}
+
+	TEST(RheniumTypeChecker, LocalSubSliceBindingsPreserveNoaliasProvenanceSoundly)
+	{
+		// Positive cases: provably disjoint local sub-slice bindings succeed.
+		const std::vector<std::string> valid_cases = {
+			// Sub-slices of enclosing `noalias` parameters.
+			R"rhn(
+void copy2(noalias const u8[] a, noalias u8[] b) {}
+pub void ok_noalias_params(noalias const u8[] src, noalias u8[] dst)
+requires src.len >= 4 && dst.len >= 4
+{
+    const u8[] s = src[1..4];
+    u8[] d = dst[0..4];
+    copy2(s, d);
+}
+)rhn",
+			// Local sub-slice binding paired with fresh local stack array.
+			R"rhn(
+void copy2(noalias const u8[] a, noalias u8[] b) {}
+pub u8 ok_param_and_local_arr(const u8[] data) requires data.len >= 4 {
+    const u8[] sub = data[1..4];
+    u8[4] local_buf = {0, 0, 0, 0};
+    copy2(sub, local_buf[0..4]);
+    return local_buf[0];
+}
+)rhn",
+			// Local sub-slice binding paired with `out` scalar.
+			R"rhn(
+void fill_out(noalias const u8[] src, out usize n) { n = src.len; }
+pub usize ok_subslice_and_out(const u8[] data) requires data.len >= 4 {
+    const u8[] sub = data[0..4];
+    usize n = 0;
+    fill_out(sub, n);
+    return n;
+}
+)rhn",
+			// Chained sub-slices of distinct local arrays.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void ok_two_local_arrays() {
+    u8[8] a = {0, 0, 0, 0, 0, 0, 0, 0};
+    u8[8] b = {0, 0, 0, 0, 0, 0, 0, 0};
+    u8[] sa = a[0..6];
+    u8[] sa2 = sa[1..4];
+    u8[] sb = b[0..4];
+    take2(sa2, sb);
+}
+)rhn",
+		};
+		for (const std::string& src: valid_cases)
+		{
+			Checked c = TypeCheck(src);
+			ASSERT_FALSE(HasErrors(c.parsed.diagnostics)) << src;
+			EXPECT_FALSE(HasErrors(c.model.diagnostics))
+				<< (c.model.diagnostics.empty() ? "" : c.model.diagnostics.front().message)
+				<< "\n" << src;
+		}
+
+		// Adversarial negative cases: MUST ALL STILL BE REJECTED!
+		const std::vector<std::string> invalid_cases = {
+			// Two sub-slices from the same parameter root.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void bad_same_root(u8[] x) requires x.len >= 8 {
+    u8[] a = x[0..6];
+    u8[] b = x[4..8];
+    take2(a, b);
+}
+)rhn",
+			// Two sub-slices from the same local array.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void bad_same_local() {
+    u8[8] a = {0, 0, 0, 0, 0, 0, 0, 0};
+    u8[] sa = a[0..4];
+    u8[] sb = a[2..6];
+    take2(sa, sb);
+}
+)rhn",
+			// Reassigned local sub-slice aliasing destination.
+			R"rhn(
+void take2(noalias const u8[] a, noalias u8[] b) {}
+pub void bad_reassigned(noalias const u8[] src, noalias u8[] dst)
+requires src.len >= 4 && dst.len >= 4
+{
+    const u8[] sub = src[0..4];
+    sub = dst[0..4];
+    take2(sub, dst);
+}
+)rhn",
+			// Conditional reassignment in loop backedge.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void bad_loop_backedge(noalias u8[] x, noalias u8[] y) {
+    u8[] cur = x;
+    usize i = 0;
+    while (i < 2) decreases 2 - i {
+        take2(cur, y);
+        cur = y;
+        i = i + 1;
+    }
+}
+)rhn",
+			// Defer call observes subsequent reassignment.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void bad_defer_reassign(noalias u8[] x, noalias u8[] y) {
+    u8[] cur = x;
+    defer { take2(cur, y); }
+    cur = y;
+}
+)rhn",
+			// Ternary merges an aliasing branch.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void bad_ternary(noalias u8[] x, noalias u8[] y, bool c) {
+    u8[] s = c ? x : y;
+    take2(s, y);
+}
+)rhn",
+			// Non-noalias borrowed parameters remain rejected even via local bindings.
+			R"rhn(
+void take2(noalias const u8[] a, noalias u8[] b) {}
+pub void bad_non_noalias_params(const u8[] x, u8[] y)
+requires x.len >= 4 && y.len >= 4
+{
+    const u8[] sx = x[0..4];
+    u8[] sy = y[0..4];
+    take2(sx, sy);
+}
+)rhn",
+			// Address-taken local slice poisons provenance fail-closed.
+			R"rhn(
+void take2(noalias const u8[] a, noalias u8[] b) {}
+pub void bad_addr_taken(noalias const u8[] src, noalias u8[] dst)
+requires src.len >= 4 && dst.len >= 4
+{
+    const u8[] sub = src[0..4];
+    unsafe {
+        const u8[]* p = &sub;
+        *p = dst[0..4];
+    }
+    take2(sub, dst);
+}
+)rhn",
+			// `const Struct` parameter with inline array is borrowed, so it cannot alias a
+			// non-noalias mutable slice parameter.
+			R"rhn(
+struct BufHolder { u8[8] buf; }
+void take2(noalias const u8[] a, noalias u8[] b) {}
+pub void bad_const_struct_alias(const BufHolder h, u8[] dst) requires dst.len >= 4 {
+    const u8[] sub = h.buf[0..4];
+    take2(sub, dst);
+}
+)rhn",
+			// P0-1 regression: `defer` inside a block that exits via backward `goto` BEFORE
+			// scope exit runs on the jump, so `take2(cur, y)` aliases on the second pass.
+			R"rhn(
+void take2(noalias u8[] a, noalias u8[] b) {}
+pub void bad_defer_backward_goto(noalias u8[] x, noalias u8[] y, bool c) {
+    u8[] cur = x;
+    u32 n = 0;
+    bool go = c;
+    again:
+    take2(cur, y);
+    if (n == 0) {
+        defer { cur = y; }
+        if (go) { go = false; goto again; }
+        n = 2;
+    }
+}
+)rhn",
+			// P0-2 regression: reassigning an `out` slice parameter (`o = b"lit"`) cannot erase
+			// the unknown caller-supplied value `o` held on entry when read earlier into `s`.
+			R"rhn(
+void take2(noalias const u8[] a, noalias u8[] b) {}
+void bad_out_slice_reassign(out const u8[] o, u8[] z) {
+    const u8[] s = o;
+    o = b"lit";
+    take2(s, z);
+}
+pub void caller(u8[] z) {
+    const u8[] v = z;
+    bad_out_slice_reassign(v, z);
+}
+)rhn",
+			// P0-2 corollary: passing an `out` slice parameter's value directly to a non-`out`
+			// `noalias` parameter must fail closed (`out` only guarantees the slot, not contents).
+			R"rhn(
+void take2(noalias const u8[] a, noalias u8[] b) {}
+void bad_out_slice_direct(out const u8[] o, u8[] z) {
+    take2(o, z);
+}
+)rhn",
+		};
+		for (const std::string& src: invalid_cases)
+		{
+			Checked c = TypeCheck(src);
+			ASSERT_FALSE(HasErrors(c.parsed.diagnostics)) << src;
+			EXPECT_TRUE(HasErrors(c.model.diagnostics)) << "Expected alias rejection:\n" << src;
+		}
+	}
 }  // namespace

@@ -10,6 +10,12 @@ namespace Rhenium
 {
 	bool IsForeignIdentifier(std::string_view name);
 
+	std::string ForeignStructName(
+		const std::string&   struct_key,
+		const SemanticModel* semantics      = nullptr,
+		std::string_view     context_module = {}
+	);
+
 	bool IsForeignABIType(
 		const Type&          type,
 		bool                 allow_void,
@@ -23,7 +29,8 @@ namespace Rhenium
 	std::string ForeignSymbolName(
 		std::string_view      module_name,
 		const FunctionSymbol& function,
-		std::string_view      target_triple = {}
+		std::string_view      target_triple = {},
+		const SemanticModel*  semantics     = nullptr
 	);
 
 	std::string GenerateForeignHeader(

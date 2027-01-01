@@ -1,10 +1,13 @@
 #include "ForeignABI.h"
+#include "ModuleInterface.h"
 #include "Parser.h"
 #include "Semantics.h"
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -456,5 +459,318 @@ export c u32 collide_name(u32 out_result) {
 			),
 			std::string::npos
 		) << checked_hdr;
+	}
+
+	TEST(RheniumForeignABI, EmitsModulePrefixedPubConstMacrosAndCxxConstexpr)
+	{
+		const std::string src = R"rhn(
+module demo.consts;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_INVALID = -1;
+pub const i32 MIN_I32 = -2147483648;
+pub const i64 MIN_I64 = -9223372036854775807 - 1;
+pub const u32 FLAG_A = 1u32 << 0;
+pub const u32 FLAG_B = 1u32 << 4;
+pub const u32 FLAG_ALL = FLAG_A | FLAG_B;
+pub const u64 MAX_U64 = 18446744073709551615u64;
+pub const usize BUF_SIZE = 4096;
+pub const isize NEG_OFF = -16;
+pub const bool STRICT_DEFAULT = true;
+const u32 PRIVATE_ONLY = 99;
+pub const secret u32 SECRET_KEY = 42;
+pub const u8[4] TABLE = {1, 2, 3, 4};
+
+export c i32 ping(u32 flags) { return (flags & FLAG_ALL) == 0 ? ERR_OK : ERR_INVALID; }
+export c++ i32 ping_cxx(u32 flags) { return (flags & FLAG_ALL) == 0 ? ERR_OK : ERR_INVALID; }
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+
+		const std::string hdr = GenerateForeignHeader(*parsed.module, sem, false);
+		EXPECT_NE(hdr.find("#define RHN_DEMO_CONSTS_ERR_OK INT32_C(0)"), std::string::npos) << hdr;
+		EXPECT_NE(hdr.find("#define RHN_DEMO_CONSTS_ERR_INVALID (-INT32_C(1))"), std::string::npos)
+			<< hdr;
+		EXPECT_NE(
+			hdr.find("#define RHN_DEMO_CONSTS_MIN_I32 (-INT32_C(2147483647) - 1)"),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(
+			hdr.find("#define RHN_DEMO_CONSTS_MIN_I64 (-INT64_C(9223372036854775807) - 1)"),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(hdr.find("#define RHN_DEMO_CONSTS_FLAG_ALL UINT32_C(17)"), std::string::npos)
+			<< hdr;
+		EXPECT_NE(
+			hdr.find("#define RHN_DEMO_CONSTS_MAX_U64 UINT64_C(18446744073709551615)"),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(
+			hdr.find("#define RHN_DEMO_CONSTS_BUF_SIZE ((size_t)UINT64_C(4096))"),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(
+			hdr.find("#define RHN_DEMO_CONSTS_NEG_OFF ((ptrdiff_t)(-INT64_C(16)))"),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(hdr.find("#define RHN_DEMO_CONSTS_STRICT_DEFAULT true"), std::string::npos)
+			<< hdr;
+		EXPECT_EQ(hdr.find("PRIVATE_ONLY"), std::string::npos) << hdr;
+		EXPECT_EQ(hdr.find("SECRET_KEY"), std::string::npos) << hdr;
+		EXPECT_EQ(hdr.find("TABLE"), std::string::npos) << hdr;
+		// C++ namespace constexpr constants also emitted for `export c++` modules.
+		EXPECT_NE(
+			hdr.find("static constexpr int32_t ERR_INVALID = (-INT32_C(1));"), std::string::npos
+		) << hdr;
+		EXPECT_NE(
+			hdr.find("static constexpr uint32_t FLAG_ALL = UINT32_C(17);"), std::string::npos
+		) << hdr;
+	}
+
+	TEST(RheniumForeignABI, SupportsConstStructParametersInCAndCxxExports)
+	{
+		const std::string src = R"rhn(
+module cfg.api;
+
+pub struct PipeConfig {
+    u32 limit;
+    u32 flags;
+}
+
+export c u32 read_limit(const PipeConfig cfg) {
+    return cfg.limit;
+}
+
+export c++ u32 read_flags(const PipeConfig cfg) {
+    return cfg.flags;
+}
+)rhn";
+		ParseResult parsed = Parser(src).ParseModule();
+		ASSERT_FALSE(HasErrors(parsed.diagnostics));
+		SemanticModel sem = TypeChecker().Check(*parsed.module);
+		ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+
+		const std::string hdr = GenerateForeignHeader(*parsed.module, sem, true);
+		EXPECT_NE(hdr.find("uint32_t read_limit(const PipeConfig* cfg);"), std::string::npos)
+			<< hdr;
+		EXPECT_NE(
+			hdr.find(
+				"rhenium_checked_status_t read_limit_checked(const PipeConfig* cfg, uint32_t* out_result);"
+			),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(hdr.find("uint32_t read_flags(const PipeConfig* cfg);"), std::string::npos)
+			<< hdr;
+		EXPECT_EQ(
+			ForeignSymbolName(parsed.module->name, sem.functions.at("read_flags"), {}, &sem),
+			"_ZN3cfg3api10read_flagsEPKNS0_10PipeConfigE"
+		);
+
+		// Non-const by-value struct parameter remains rejected.
+		ParseResult bad = Parser(R"rhn(
+struct PipeConfig { u32 limit; }
+export c u32 bad_mut(PipeConfig cfg) { return cfg.limit; }
+)rhn")
+		                      .ParseModule();
+		ASSERT_FALSE(HasErrors(bad.diagnostics));
+		SemanticModel bad_sem = TypeChecker().Check(*bad.module);
+		EXPECT_TRUE(HasErrors(bad_sem.diagnostics));
+	}
+
+	TEST(RheniumForeignABI, SupportsImportedStructsAcrossCAndCxxExports)
+	{
+		const std::string dep_src = R"rhn(
+module dep.core;
+
+pub struct State {
+    u32 count;
+    u64 acc;
+}
+)rhn";
+		ParseResult dep_parsed = Parser(dep_src).ParseModule();
+		ASSERT_FALSE(HasErrors(dep_parsed.diagnostics));
+		SemanticModel dep_sem = TypeChecker().Check(*dep_parsed.module);
+		ASSERT_FALSE(HasErrors(dep_sem.diagnostics));
+		InterfaceEmitResult emitted = SerializeModuleInterface(*dep_parsed.module);
+		ASSERT_TRUE(emitted.error.empty()) << emitted.error;
+		std::string derr;
+		auto        loaded = DeserializeModuleInterface(
+            emitted.bytes.data(), emitted.bytes.size(), derr
+        );
+		ASSERT_TRUE(loaded.has_value()) << derr;
+		std::vector<std::shared_ptr<LoadedModuleInterface>> ifaces{
+			std::make_shared<LoadedModuleInterface>(std::move(*loaded))
+		};
+
+		const std::string api_src = R"rhn(
+module app.bridge;
+import dep.core as d;
+
+pub struct Wrapper {
+    d.State inner;
+    u32 tag;
+}
+
+export c u32 read_state(const d.State st, out d.State dst, out Wrapper w) {
+    dst.count = st.count;
+    dst.acc = st.acc;
+    w.inner = st;
+    w.tag = 1;
+    return st.count;
+}
+
+export c++ u32 read_state_cxx(const d.State st) {
+    return st.count;
+}
+)rhn";
+		ParseResult api_parsed = Parser(api_src).ParseModule();
+		ASSERT_FALSE(HasErrors(api_parsed.diagnostics));
+		SemanticModel api_sem = TypeChecker().Check(*api_parsed.module, ifaces);
+		ASSERT_FALSE(HasErrors(api_sem.diagnostics)) << api_sem.diagnostics.front().message;
+
+		const std::string hdr = GenerateForeignHeader(*api_parsed.module, api_sem, true);
+		EXPECT_NE(hdr.find("#ifndef RHN_STRUCT_DEFINED_rhn_3dep4core5State"), std::string::npos)
+			<< hdr;
+		EXPECT_NE(hdr.find("typedef struct rhn_3dep4core5State {"), std::string::npos) << hdr;
+		EXPECT_NE(hdr.find("    rhn_3dep4core5State inner;"), std::string::npos) << hdr;
+		EXPECT_NE(
+			hdr.find(
+				"uint32_t read_state(const rhn_3dep4core5State* st, rhn_3dep4core5State* dst, Wrapper* w);"
+			),
+			std::string::npos
+		) << hdr;
+		EXPECT_NE(
+			hdr.find("uint32_t read_state_cxx(const rhn_3dep4core5State* st);"),
+			std::string::npos
+		) << hdr;
+		// Emitted exactly once in the header even when referenced across multiple signatures and
+		// struct fields.
+		const std::size_t first_pos = hdr.find("typedef struct rhn_3dep4core5State {");
+		ASSERT_NE(first_pos, std::string::npos);
+		EXPECT_EQ(hdr.find("typedef struct rhn_3dep4core5State {", first_pos + 1), std::string::npos)
+			<< hdr;
+
+		// A second independent module importing `dep.core` under a different alias produces the
+		// exact same canonical struct name and `#ifndef` guard so both headers can be included
+		// together in one C11/C++20 translation unit.
+		const std::string api2_src = R"rhn(
+module app.consumer;
+import dep.core as core_alias;
+export c u64 get_acc(const core_alias.State st) { return st.acc; }
+)rhn";
+		ParseResult api2_parsed = Parser(api2_src).ParseModule();
+		ASSERT_FALSE(HasErrors(api2_parsed.diagnostics));
+		SemanticModel api2_sem = TypeChecker().Check(*api2_parsed.module, ifaces);
+		ASSERT_FALSE(HasErrors(api2_sem.diagnostics)) << api2_sem.diagnostics.front().message;
+		const std::string hdr2 = GenerateForeignHeader(*api2_parsed.module, api2_sem, true);
+		EXPECT_NE(hdr2.find("#ifndef RHN_STRUCT_DEFINED_rhn_3dep4core5State"), std::string::npos)
+			<< hdr2;
+		EXPECT_NE(hdr2.find("uint64_t get_acc(const rhn_3dep4core5State* st);"), std::string::npos)
+			<< hdr2;
+
+		// Collision between local struct literally named `rhn_3dep4core5State` and imported
+		// `dep.core.State` is cleanly rejected.
+		const std::string clash_src = R"rhn(
+module app.clash;
+import dep.core as d;
+pub struct rhn_3dep4core5State { u32 other; }
+export c void bad(const d.State a, const rhn_3dep4core5State b) { _ = a; _ = b; }
+)rhn";
+		ParseResult clash_parsed = Parser(clash_src).ParseModule();
+		ASSERT_FALSE(HasErrors(clash_parsed.diagnostics));
+		SemanticModel clash_sem = TypeChecker().Check(*clash_parsed.module, ifaces);
+		EXPECT_TRUE(HasErrors(clash_sem.diagnostics));
+	}
+
+	TEST(RheniumForeignABI, AuditRegressionsGuardsDisambiguationManglingConstScopeAndCxxMacros)
+	{
+		// P1-2 (case-sensitive include guards) & P1-3 (injective module encoding):
+		// `a.b_c.Bar`, `a.b_c.BAR`, and `a_b.c.Bar` must all receive distinct C struct names and
+		// distinct `#ifndef` include guards.
+		auto make_iface = [](const std::string& src) -> std::shared_ptr<LoadedModuleInterface>
+		{
+			ParseResult pr = Parser(src).ParseModule();
+			EXPECT_FALSE(HasErrors(pr.diagnostics));
+			SemanticModel sm = TypeChecker().Check(*pr.module);
+			EXPECT_FALSE(HasErrors(sm.diagnostics));
+			InterfaceEmitResult em = SerializeModuleInterface(*pr.module);
+			EXPECT_TRUE(em.error.empty()) << em.error;
+			std::string derr;
+			auto        loaded = DeserializeModuleInterface(em.bytes.data(), em.bytes.size(), derr);
+			EXPECT_TRUE(loaded.has_value()) << derr;
+			return std::make_shared<LoadedModuleInterface>(std::move(*loaded));
+		};
+
+		auto iface_abc = make_iface(R"rhn(
+module a.b_c;
+pub struct Bar { u32 x; }
+pub struct BAR { u64 y; }
+pub const i32 A = 1 | 2;
+pub const i32 B = A | 4;
+pub export c++ u32 read_bar(const Bar b) { return b.x; }
+)rhn");
+		auto iface_ab_c = make_iface(R"rhn(
+module a_b.c;
+pub struct Bar { u16 z; }
+)rhn");
+
+		std::vector<std::shared_ptr<LoadedModuleInterface>> ifaces{iface_abc, iface_ab_c};
+		const std::string consumer_src = R"rhn(
+module app.check;
+import a.b_c as m1;
+import a_b.c as m2;
+
+// P1-5: local `A` must NOT shadow `m1.A` when evaluating `m1.B` for `X`!
+pub const i32 A = 16;
+pub const i32 X = m1.B;
+// P1-6: POSIX macro name in `export c++` module must be `#ifndef`-guarded.
+pub const i32 EINVAL = 22;
+
+export c u64 use_all(const m1.Bar b1, const m1.BAR b2, const m2.Bar b3) {
+    return u64(b1.x) + b2.y + u64(b3.z);
+}
+export c++ u32 use_cxx(const m1.Bar b1) {
+    return m1.read_bar(b1);
+}
+)rhn";
+		ParseResult c_parsed = Parser(consumer_src).ParseModule();
+		ASSERT_FALSE(HasErrors(c_parsed.diagnostics));
+		SemanticModel c_sem = TypeChecker().Check(*c_parsed.module, ifaces);
+		ASSERT_FALSE(HasErrors(c_sem.diagnostics)) << c_sem.diagnostics.front().message;
+
+		const std::string hdr = GenerateForeignHeader(*c_parsed.module, c_sem, false);
+		// P1-2 & P1-3: 3 completely distinct struct names & case-preserving guards.
+		EXPECT_NE(hdr.find("#ifndef RHN_STRUCT_DEFINED_rhn_1a3b_c3Bar"), std::string::npos) << hdr;
+		EXPECT_NE(hdr.find("#ifndef RHN_STRUCT_DEFINED_rhn_1a3b_c3BAR"), std::string::npos) << hdr;
+		EXPECT_NE(hdr.find("#ifndef RHN_STRUCT_DEFINED_rhn_3a_b1c3Bar"), std::string::npos) << hdr;
+		// P1-5: `X = m1.B = (1 | 2) | 4 = 7`, NOT `16 | 4 = 20`!
+		EXPECT_NE(hdr.find("#define RHN_APP_CHECK_X INT32_C(7)"), std::string::npos) << hdr;
+		// P1-6: `#ifndef EINVAL` guards the C++ `static constexpr`.
+		EXPECT_NE(
+			hdr.find("#ifndef EINVAL\nstatic constexpr int32_t EINVAL = INT32_C(22);\n#endif"),
+			std::string::npos
+		) << hdr;
+
+		// P1-4: producer and importer MUST compute the exact same Itanium C++ mangled symbol
+		// for `a.b_c.read_bar(const Bar)`.
+		ParseResult p_parsed = Parser(R"rhn(
+module a.b_c;
+pub struct Bar { u32 x; }
+pub export c++ u32 read_bar(const Bar b) { return b.x; }
+)rhn")
+		                           .ParseModule();
+		ASSERT_FALSE(HasErrors(p_parsed.diagnostics));
+		SemanticModel p_sem = TypeChecker().Check(*p_parsed.module);
+		ASSERT_FALSE(HasErrors(p_sem.diagnostics));
+
+		const std::string producer_sym = ForeignSymbolName(
+			"a.b_c", p_sem.functions.at("read_bar"), {}, &p_sem
+		);
+		const std::string importer_sym = ForeignSymbolName(
+			"a.b_c", c_sem.functions.at("m1.read_bar"), {}, &c_sem
+		);
+		EXPECT_EQ(producer_sym, importer_sym);
 	}
 }  // namespace

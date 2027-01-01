@@ -10644,8 +10644,8 @@ namespace Rhenium
 				if (sk.callee_fn >= m_module.functions.size())
 					return;
 				const auto& callee = m_module.functions[sk.callee_fn];
-				if (callee.is_imported || callee.is_extern || !callee.entry.IsValid()
-				    || callee.entry.value >= callee.blocks.size())
+				if ((!callee.is_spec && callee.is_imported) || callee.is_extern
+				    || !callee.entry.IsValid() || callee.entry.value >= callee.blocks.size())
 					return;
 				// Reject functions with side effects (only pure spec functions).
 				for (const auto& ef: callee.effects)
@@ -11053,9 +11053,9 @@ namespace Rhenium
 				if (!fid.IsValid() || fid.value >= m_module.functions.size())
 					return false;
 				const VerificationFunction& fn = m_module.functions[fid.value];
-				if (fn.is_imported || fn.is_extern || !fn.is_contract_pure || !fn.entry.IsValid()
-				    || fn.entry.value >= fn.blocks.size() || fn.blocks.size() > 16
-				    || !fn.address_taken_places.empty())
+				if ((!fn.is_spec && fn.is_imported) || fn.is_extern || !fn.is_contract_pure
+				    || !fn.entry.IsValid() || fn.entry.value >= fn.blocks.size()
+				    || fn.blocks.size() > 16 || !fn.address_taken_places.empty())
 					return false;
 				for (const VerificationInstruction& ins: fn.instructions)
 				{
@@ -12996,7 +12996,7 @@ namespace Rhenium
 				if (auto it = m_pure_fn_cache.find(fid.value); it != m_pure_fn_cache.end())
 					return it->second;
 				const VerificationFunction& fn = m_module.functions[fid.value];
-				if (fn.is_imported || fn.is_extern || !fn.entry.IsValid()
+				if ((!fn.is_spec && fn.is_imported) || fn.is_extern || !fn.entry.IsValid()
 				    || !fn.address_taken_places.empty())
 				{
 					m_pure_fn_cache[fid.value] = false;
@@ -17433,6 +17433,25 @@ namespace Rhenium
 							}
 							for (const auto& [dst_pi, src_pi]: child_eq_pairs)
 							{
+								const std::uint32_t src_cp = CanonicalPlace(src_pi, st);
+								if (src_cp != dst_pi && src_cp != inst.place.value)
+									st.place_alias[dst_pi] = src_cp;
+								if (dst_pi < m_fn.places.size())
+								{
+									const VerificationTypeId cptid = m_fn.places[dst_pi].type;
+									if (cptid.IsValid() && cptid.value < m_module.types.size()
+									    && (m_module.types[cptid.value].kind
+									            == VerificationTypeKind::Slice
+									        || m_module.types[cptid.value].kind
+									               == VerificationTypeKind::Array
+									        || m_module.types[cptid.value].kind
+									               == VerificationTypeKind::DynamicArray))
+									{
+										const std::uint32_t src_clp = CanonicalPlaceLen(src_pi, st);
+										if (src_clp != dst_pi && src_clp != inst.place.value)
+											st.place_len_alias[dst_pi] = src_clp;
+									}
+								}
 								const std::uint32_t d_aid =
 									InternAtom(AtomKey{KernelIrVarKind::Place, dst_pi});
 								const std::uint32_t s_aid =
@@ -18133,6 +18152,42 @@ namespace Rhenium
 							}
 							if (lv.known)
 								st.val_len_iv[inst.result.value] = lv;
+							// Sound sub-slice upper bound: `SubSliceInBounds` (`0 <= start <= end <= base.len`)
+							// is verified before transferring `SubSlice`, so `subslice.len <= base.len`.
+							{
+								const std::uint32_t vlen_aid = InternAtom(
+									AtomKey{KernelIrVarKind::ValueLength, inst.result.value});
+								const ValueId base_v = op(0);
+								if (base_v.IsValid())
+								{
+									if (auto ait = st.val_place_alias.find(base_v.value);
+									    ait != st.val_place_alias.end())
+									{
+										const std::uint32_t bp = ait->second;
+										const std::uint32_t bcp = CanonicalPlaceLen(bp, st);
+										const std::uint32_t bp_aid = InternAtom(
+											AtomKey{KernelIrVarKind::PlaceLength, bp});
+										AddLinearFact(
+											st,
+											KernelLinearConstraint{{{vlen_aid, 1}, {bp_aid, -1}}, 0});
+										if (bcp != bp)
+										{
+											const std::uint32_t bcp_aid = InternAtom(
+												AtomKey{KernelIrVarKind::PlaceLength, bcp});
+											AddLinearFact(
+												st,
+												KernelLinearConstraint{
+													{{vlen_aid, 1}, {bcp_aid, -1}}, 0});
+										}
+									}
+									if (auto base_vl_aid = FindAtom(
+											AtomKey{KernelIrVarKind::ValueLength, base_v.value}))
+										AddLinearFact(
+											st,
+											KernelLinearConstraint{
+												{{vlen_aid, 1}, {*base_vl_aid, -1}}, 0});
+								}
+							}
 							// Sound exact sub-slice length identity: `subslice.len == end - start`.
 							const LinearForm slf_i = ExtractLinearForm(op(1), st, true);
 							const LinearForm elf_i = ExtractLinearForm(op(2), st, true);
@@ -20357,10 +20412,10 @@ namespace Rhenium
 			)
 			{
 				const auto param_map = BuildCalleeParamMap(callee, call_inst);
-				// For same-module non-opaque pure helper functions (including `spec`),
-				// evaluate single-block or 2-branch pure return summaries directly — ONLY when
-				// `callee` has no memory/observable side effects and no parameter/place mutations
-				// or conditional `Assume`s in the summarized blocks!
+				// For same-module non-opaque pure helper functions and imported `pub spec`
+				// functions, evaluate single-block or 2-branch pure return summaries directly —
+				// ONLY when `callee` has no memory/observable side effects and no
+				// parameter/place mutations or conditional `Assume`s in the summarized blocks!
 				auto callee_is_pure_summary_eligible = [&]() -> bool
 				{
 					for (const auto& ef: callee.effects)
@@ -20412,7 +20467,8 @@ namespace Rhenium
 					}
 					return true;
 				};
-				if ((!callee.has_explicit_ensures || callee.is_spec) && !callee.is_imported
+				if ((!callee.has_explicit_ensures || callee.is_spec)
+				    && (!callee.is_imported || callee.is_spec)
 				    && !callee.is_extern && callee.entry.IsValid()
 				    && callee.entry.value < callee.blocks.size() && call_inst.result.IsValid()
 				    && callee_is_pure_summary_eligible()

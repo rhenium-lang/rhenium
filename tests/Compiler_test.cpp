@@ -3120,4 +3120,305 @@ requires b > 0
 			EXPECT_TRUE(saw_feat_warn);
 		}
 	}
+
+	TEST(RheniumCompiler, ImportedSpecFunctionProvesUnderMinimalTcb)
+	{
+		const std::string dir_tmpl = "/tmp/rhenium-impspec-XXXXXX";
+		std::vector<char> buf(dir_tmpl.begin(), dir_tmpl.end());
+		buf.push_back('\0');
+		char* dir_raw = mkdtemp(buf.data());
+		ASSERT_NE(dir_raw, nullptr);
+		const std::string dir(dir_raw);
+
+		CompileOptions dep_opts;
+		dep_opts.input_name                  = dir + "/dep.rhn";
+		dep_opts.interface_path              = dir + "/spec_tcb.dep.rhi";
+		dep_opts.object_path                 = dir + "/dep.o";
+		dep_opts.link                        = false;
+		dep_opts.proof_options.strict_kernel = true;
+		const CompileResult dep_res = Compiler().Compile(
+			R"rhn(
+module spec_tcb.dep;
+pub spec u32 next_val(u32 x) requires x < 100 { return x + 1; }
+)rhn",
+			dep_opts
+		);
+		ASSERT_FALSE(HasErrors(dep_res.diagnostics)) << dep_res.diagnostics.front().message;
+		ASSERT_TRUE(dep_res.interface_emitted);
+
+		CompileOptions cli_opts;
+		cli_opts.input_name                  = dir + "/cli.rhn";
+		cli_opts.module_paths.push_back(dir);
+		cli_opts.certificate_path            = dir + "/cli.rhcert";
+		cli_opts.object_path                 = dir + "/cli.o";
+		cli_opts.link                        = false;
+		cli_opts.proof_options.strict_kernel = true;
+		cli_opts.explain_proof               = true;
+		const CompileResult cli_res = Compiler().Compile(
+			R"rhn(
+module spec_tcb.cli;
+import spec_tcb.dep as d;
+pub u32 ok(u32 x)
+requires x < 10
+ensures result == d.next_val(x)
+{
+    return x + 1;
+}
+)rhn",
+			cli_opts
+		);
+		EXPECT_FALSE(HasErrors(cli_res.diagnostics))
+			<< (cli_res.diagnostics.empty() ? "" : cli_res.diagnostics.front().message);
+		ASSERT_TRUE(cli_res.proof_report.has_value());
+		EXPECT_TRUE(cli_res.proof_report->minimal_tcb_passed);
+		EXPECT_EQ(cli_res.proof_report->prover_trusted_steps, 0u);
+		EXPECT_EQ(cli_res.proof_report->rejected_obligations, 0u);
+
+		std::remove((dir + "/dep.o").c_str());
+		std::remove((dir + "/spec_tcb.dep.rhi").c_str());
+		std::remove((dir + "/spec_tcb.dep.rhidoc").c_str());
+		std::remove((dir + "/cli.o").c_str());
+		std::remove((dir + "/cli.rhcert").c_str());
+		rmdir(dir.c_str());
+	}
+
+	TEST(RheniumCompiler, ExportCConstStructImportedStructAndPubConstEndToEnd)
+	{
+		const std::string dir_tmpl = "/tmp/rhenium-cabi-ux-XXXXXX";
+		std::vector<char> buf(dir_tmpl.begin(), dir_tmpl.end());
+		buf.push_back('\0');
+		char* dir_raw = mkdtemp(buf.data());
+		ASSERT_NE(dir_raw, nullptr);
+		const std::string dir(dir_raw);
+
+		CompileOptions dep_opts;
+		dep_opts.input_name                  = dir + "/dep.rhn";
+		dep_opts.interface_path              = dir + "/cabi_ux.dep.rhi";
+		dep_opts.object_path                 = dir + "/dep.o";
+		dep_opts.link                        = false;
+		dep_opts.proof_options.strict_kernel = true;
+		const CompileResult dep_res = Compiler().Compile(
+			R"rhn(
+module cabi_ux.dep;
+pub struct BoxCfg {
+    u32 limit;
+    u32 offset;
+    invariant limit <= 1000 && offset <= limit;
+}
+pub export c++ u32 dep_read_limit(const BoxCfg c)
+ensures result <= 1000
+{
+    return c.limit;
+}
+)rhn",
+			dep_opts
+		);
+		ASSERT_FALSE(HasErrors(dep_res.diagnostics)) << dep_res.diagnostics.front().message;
+
+		CompileOptions api_opts;
+		api_opts.input_name                  = dir + "/api.rhn";
+		api_opts.module_paths.push_back(dir);
+		api_opts.object_path                 = dir + "/api.o";
+		api_opts.header_path                 = dir + "/api.h";
+		api_opts.link                        = false;
+		api_opts.checked_exports             = true;
+		api_opts.verify_translation          = true;
+		api_opts.proof_options.strict_kernel = true;
+		const CompileResult api_res = Compiler().Compile(
+			R"rhn(
+module cabi_ux.api;
+import cabi_ux.dep as d;
+
+pub const i32 ERR_OK = 0;
+pub const i32 ERR_BAD = -1;
+pub const u32 MAGIC = 0x1234u32;
+pub const i32 EINVAL = 22;
+
+export c u32 add_two_cfgs(const d.BoxCfg a, const d.BoxCfg b) {
+    return d.dep_read_limit(a) + b.offset;
+}
+
+export c i32 copy_cfg(const d.BoxCfg src, out d.BoxCfg dst) {
+    dst = d.BoxCfg { .limit = src.limit, .offset = src.offset };
+    return ERR_OK;
+}
+
+// P1-1 regression: unchecked `export c` snapshots `const Struct` on entry so mutating
+// an overlapping C buffer `buf` cannot corrupt `c.offset` mid-body.
+export c u8 write_then_read_offset(const d.BoxCfg c, u8[] buf)
+requires usize(c.offset) < buf.len && buf.len >= 8
+{
+    buf[0] = 0xFF;
+    buf[1] = 0xFF;
+    buf[2] = 0xFF;
+    buf[3] = 0xFF;
+    buf[4] = 0xFF;
+    buf[5] = 0xFF;
+    buf[6] = 0xFF;
+    buf[7] = 0xFF;
+    return buf[usize(c.offset)];
+}
+
+export c++ u32 cxx_read_offset(const d.BoxCfg c) {
+    return c.offset;
+}
+)rhn",
+			api_opts
+		);
+		ASSERT_FALSE(HasErrors(api_res.diagnostics)) << api_res.diagnostics.front().message;
+		ASSERT_TRUE(api_res.object_emitted);
+		ASSERT_TRUE(api_res.header_emitted);
+
+		const std::string c_src = dir + "/driver.c";
+		{
+			std::ofstream out(c_src);
+			out << "#include \"api.h\"\n"
+			    << "int main(void) {\n"
+			    << "    if (RHN_CABI_UX_API_ERR_OK != 0) return 1;\n"
+			    << "    if (RHN_CABI_UX_API_ERR_BAD != -1) return 2;\n"
+			    << "    if (RHN_CABI_UX_API_MAGIC != 0x1234u) return 3;\n"
+			    << "    rhn_7cabi_ux3dep6BoxCfg cfg = { 100u, 25u };\n"
+			    << "    rhn_7cabi_ux3dep6BoxCfg dst = { 0u, 0u };\n"
+			    << "    uint32_t sum = 0;\n"
+			    << "    /* Two read-only const Struct params MAY alias the same object! */\n"
+			    << "    if (add_two_cfgs_checked(&cfg, &cfg, &sum) != RHENIUM_CHECKED_OK) return 4;\n"
+			    << "    if (sum != 125u) return 5;\n"
+			    << "    /* Null const Struct pointer rejected cleanly. */\n"
+			    << "    if (add_two_cfgs_checked(NULL, &cfg, &sum) != RHENIUM_CHECKED_ERR_NULL_POINTER) return 6;\n"
+			    << "    /* Invariant violation in const Struct rejected cleanly. */\n"
+			    << "    rhn_7cabi_ux3dep6BoxCfg bad_inv = { 100u, 200u };\n"
+			    << "    if (add_two_cfgs_checked(&bad_inv, &cfg, &sum) != RHENIUM_CHECKED_ERR_REFINEMENT) return 7;\n"
+			    << "    /* Overlap between const Struct and out Struct rejected cleanly. */\n"
+			    << "    int32_t rc = -99;\n"
+			    << "    if (copy_cfg_checked(&cfg, &cfg, &rc) != RHENIUM_CHECKED_ERR_OVERLAP) return 8;\n"
+			    << "    /* Disjoint copy succeeds. */\n"
+			    << "    if (copy_cfg_checked(&cfg, &dst, &rc) != RHENIUM_CHECKED_OK) return 9;\n"
+			    << "    if (rc != RHN_CABI_UX_API_ERR_OK || dst.limit != 100u || dst.offset != 25u) return 10;\n"
+			    << "    /* P1-1: Unchecked call with overlapping const Struct and mutable buffer\n"
+			    << "       must still use entry snapshot of c.offset (0), not overwritten 0xFFFFFFFF! */\n"
+			    << "    rhn_7cabi_ux3dep6BoxCfg overlap_cfg = { 8u, 0u };\n"
+			    << "    if (write_then_read_offset(&overlap_cfg, (uint8_t*)&overlap_cfg, sizeof(overlap_cfg)) != 0xFFu) return 11;\n"
+			    << "    return 0;\n"
+			    << "}\n";
+		}
+		const std::string exe = dir + "/driver";
+		// Link BOTH dep.o and api.o to verify P1-4 cross-module `export c++` symbol parity!
+		const std::string cmd =
+			"clang -std=c11 -Wall -Wextra -Werror -Wpedantic -I" + dir + " " + c_src + " "
+			+ dir + "/api.o " + dir + "/dep.o -o " + exe;
+		ASSERT_EQ(std::system(cmd.c_str()), 0) << cmd;
+		EXPECT_EQ(RunExecutable(exe), 0);
+
+		// Also verify C++20 strict compilation even AFTER `#include <cerrno>` & `<cstdio>` (P1-6).
+		const std::string cxx_cmd =
+			"clang++ -std=c++20 -Wall -Wextra -Werror -Wpedantic -x c++ -fsyntax-only -I"
+			+ dir
+			+ " - <<'EOF'\n#include <cerrno>\n#include <cstdio>\n#include \"api.h\"\n#include \"api.h\"\nEOF";
+		EXPECT_EQ(std::system(cxx_cmd.c_str()), 0);
+
+		std::remove(exe.c_str());
+		std::remove(c_src.c_str());
+		std::remove((dir + "/api.h").c_str());
+		std::remove((dir + "/api.o").c_str());
+		std::remove((dir + "/dep.o").c_str());
+		std::remove((dir + "/cabi_ux.dep.rhi").c_str());
+		std::remove((dir + "/cabi_ux.dep.rhidoc").c_str());
+		rmdir(dir.c_str());
+	}
+
+	TEST(RheniumCompiler, MinimalTcbFarkasTernarySubsliceStructAssignAndAliasedCompoundLoopBounds)
+	{
+		// Regression tests for P0 `--minimal-tcb` Farkas certificate grounding bugs and
+		// P1 compound-term alias materialization across loop updates:
+		// 1. Ternary sub-slice bound `const usize n = (raw_n <= buf.len) ? raw_n : buf.len`
+		//    passed to two calls (`buf[0..n]`) under `--minimal-tcb`.
+		// 2. Whole-struct assignment `info = tmp;` after setting a bounded field `tmp.len`
+		//    checked against `ensures usize(info.len) <= src.len - off` under `--minimal-tcb`.
+		// 3. Compound inequality `dst.len - wp >= n + 1` surviving `const usize base = wp;`
+		//    materialization before `wp = base + n + 1;` inside a loop under `--minimal-tcb`.
+		const std::vector<std::pair<std::string, std::string>> cases = {
+			{"farkas_ternary_subslice", R"rhn(
+module repro.farkas_subslice;
+u64 sink1(const u8[] s) { return u64(s.len); }
+u64 sink2(const u8[] s) { return u64(s.len); }
+pub u64 repro(const u8[] buf, usize raw_n)
+requires buf.len <= 1048576
+{
+    const usize n = (raw_n <= buf.len) ? raw_n : buf.len;
+    const u64 a = sink1(buf[0..n]);
+    const u64 b = sink2(buf[0..n]);
+    wrapping { return a + b; }
+}
+)rhn"},
+			{"farkas_struct_assign_ensures", R"rhn(
+module repro.farkas_struct_ensures;
+pub struct Info {
+    u32 len;
+    u8 flag;
+}
+pub i32 parse(const u8[] src, usize off, out Info info)
+requires src.len <= 1048576
+requires off <= src.len
+ensures usize(info.len) <= src.len - off
+modifies info
+{
+    info.len = 0u32;
+    info.flag = 0u8;
+    if (src.len - off < 4) { return -1; }
+    Info tmp;
+    tmp.len = 0u32;
+    tmp.flag = src[off];
+    usize p = off + 4;
+    if (tmp.flag != 0u8) {
+        while (p < src.len && src[p] != 0u8)
+        invariant p >= off + 4 && p <= src.len
+        decreases src.len - p {
+            p += 1;
+        }
+        if (p >= src.len) { return -1; }
+        p += 1;
+    }
+    tmp.len = u32(p - off);
+    info = tmp;
+    return 0;
+}
+)rhn"},
+			{"aliased_compound_loop_bound", R"rhn(
+module repro.slice_len;
+pub usize copy_two(noalias u8[] dst, usize n)
+requires dst.len <= 1024
+modifies dst
+{
+    usize wp = 0;
+    for (usize step = 0; step < 4; step++)
+    invariant step <= 4
+    invariant wp <= dst.len
+    decreases 4 - step {
+        if (n > 10 || dst.len - wp < n + 1) { return wp; }
+        const usize base = wp;
+        for (usize i = 0; i < n; i++)
+        invariant i <= n
+        decreases n - i {
+            dst[base + i] = 0u8;
+        }
+        dst[base + n] = 1u8;
+        wp = base + n + 1;
+    }
+    return wp;
+}
+)rhn"},
+		};
+		for (const auto& [name, src]: cases)
+		{
+			CompileOptions opts;
+			opts.input_name                  = name + ".rhn";
+			opts.check_only                  = true;
+			opts.proof_options.strict_kernel = true;
+			const CompileResult res          = Compiler().Compile(src, opts);
+			EXPECT_FALSE(HasErrors(res.diagnostics))
+				<< name << ": "
+				<< (res.diagnostics.empty() ? "" : res.diagnostics.front().message)
+				<< " | " << (res.diagnostics.empty() ? "" : res.diagnostics.front().detail);
+		}
+	}
 }  // namespace

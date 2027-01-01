@@ -606,6 +606,127 @@ namespace Rhenium
 			return operation == "<<" || operation == ">>";
 		}
 
+		constexpr std::size_t kMaxCheckNestingDepth = 512;
+		const char            kUnknownSliceOrigin   = 0;
+		const char            kLiteralSliceOrigin   = 0;
+
+		struct CheckDepthGuard
+		{
+			std::size_t& depth;
+
+			explicit CheckDepthGuard(std::size_t& depth_ref)
+				: depth(depth_ref)
+			{
+				++depth;
+			}
+
+			~CheckDepthGuard() { --depth; }
+		};
+
+		void CollectExactSliceOrigins(
+			const Expr*                      expr,
+			const SemanticModel&             model,
+			std::unordered_set<const void*>& out,
+			std::size_t                      depth = 0
+		)
+		{
+			if (!expr || depth > 64)
+			{
+				out.insert(&kUnknownSliceOrigin);
+				return;
+			}
+			switch (expr->kind)
+			{
+				case Expr::Kind::ByteString:
+				case Expr::Kind::String:
+					out.insert(&kLiteralSliceOrigin);
+					return;
+				case Expr::Kind::Conditional:
+					CollectExactSliceOrigins(expr->second.get(), model, out, depth + 1);
+					CollectExactSliceOrigins(expr->third.get(), model, out, depth + 1);
+					return;
+				case Expr::Kind::Index:
+					{
+						if (!expr->first || !expr->second)
+						{
+							out.insert(&kUnknownSliceOrigin);
+							return;
+						}
+						const ExpressionInfo* base_info = model.Get(expr->first.get());
+						const ExpressionInfo* res_info  = model.Get(expr);
+						const bool            is_subslice =
+							expr->second->kind == Expr::Kind::Range
+							|| (res_info && res_info->type.kind == Type::Kind::Slice
+							    && base_info
+							    && (base_info->type.kind == Type::Kind::Slice
+							        || base_info->type.kind == Type::Kind::Array
+							        || base_info->type.kind == Type::Kind::DynamicArray)
+							    && base_info->type.element
+							    && base_info->type.element->kind != Type::Kind::Slice
+							    && base_info->type.element->kind != Type::Kind::Pointer);
+						if (is_subslice && base_info
+						    && (base_info->type.kind == Type::Kind::Slice
+						        || base_info->type.kind == Type::Kind::Array
+						        || base_info->type.kind == Type::Kind::DynamicArray))
+						{
+							CollectExactSliceOrigins(expr->first.get(), model, out, depth + 1);
+							return;
+						}
+						out.insert(&kUnknownSliceOrigin);
+						return;
+					}
+				case Expr::Kind::Member:
+					{
+						if (!expr->first)
+						{
+							out.insert(&kUnknownSliceOrigin);
+							return;
+						}
+						const ExpressionInfo* base_info = model.Get(expr->first.get());
+						const ExpressionInfo* res_info  = model.Get(expr);
+						if (base_info && base_info->type.kind != Type::Kind::Pointer && res_info
+						    && (res_info->type.kind == Type::Kind::Array
+						        || res_info->type.kind == Type::Kind::DynamicArray
+						        || res_info->type.kind == Type::Kind::Struct))
+						{
+							CollectExactSliceOrigins(expr->first.get(), model, out, depth + 1);
+							return;
+						}
+						out.insert(&kUnknownSliceOrigin);
+						return;
+					}
+				case Expr::Kind::Name:
+					{
+						const ExpressionInfo* info = model.Get(expr);
+						if (!info || !info->symbol)
+						{
+							out.insert(&kUnknownSliceOrigin);
+							return;
+						}
+						if (info->type.kind == Type::Kind::Pointer)
+						{
+							out.insert(&kUnknownSliceOrigin);
+							return;
+						}
+						const auto git = model.globals.find(expr->text);
+						if (git != model.globals.end() && git->second.symbol == info->symbol)
+						{
+							if (git->second.type.kind == Type::Kind::Array
+							    || git->second.type.kind == Type::Kind::Struct)
+								out.insert(info->symbol);
+							else
+								out.insert(&kUnknownSliceOrigin);
+							return;
+						}
+						out.insert(info->symbol);
+						return;
+					}
+				default:
+					out.insert(&kUnknownSliceOrigin);
+					return;
+			}
+		}
+
 		void ExpandFrameOriginSymbols(
 			const void*                                                            sym,
 			const std::unordered_map<const void*, std::unordered_set<const void*>>& origins,
@@ -1751,6 +1872,20 @@ namespace Rhenium
 
 	Type TypeChecker::ResolveType(const TypeSyntax& syntax)
 	{
+		CheckDepthGuard depth_guard(m_check_depth);
+		if (m_check_depth > kMaxCheckNestingDepth)
+		{
+			if (!m_depth_error_reported)
+			{
+				m_depth_error_reported = true;
+				AddError(
+					syntax.span,
+					"type nesting depth exceeds compiler limit of "
+						+ std::to_string(kMaxCheckNestingDepth)
+				);
+			}
+			return Type::Error();
+		}
 		auto apply_secret = [&](Type resolved) -> Type
 		{
 			if (!syntax.is_secret || resolved.IsError())
@@ -3209,6 +3344,9 @@ namespace Rhenium
 					for (std::size_t index = 0; index < symbol.parameters.size(); ++index)
 					{
 						const ParameterSymbol& parameter = symbol.parameters[index];
+						const bool             behind_ptr =
+							parameter.out
+							|| (parameter.is_const && parameter.type.kind == Type::Kind::Struct);
 						reason.clear();
 						if (!IsForeignABIType(
 								parameter.type,
@@ -3217,7 +3355,7 @@ namespace Rhenium
 								function.export_linkage,
 								reason,
 								&m_model,
-								parameter.out
+								behind_ptr
 							))
 							AddError(
 								function.parameters[index].type.span,
@@ -3241,7 +3379,7 @@ namespace Rhenium
 					}
 				}
 				if (function.export_linkage != ExportLinkage::None)
-					symbol.link_name = ForeignSymbolName(origin_module, symbol);
+					symbol.link_name = ForeignSymbolName(origin_module, symbol, {}, &m_model);
 				else if (symbol.is_pub && function.name != "main" && !function.is_spec
 				         && !function.is_lemma && !function.is_extern)
 					symbol.link_name = MangleModuleSymbol(origin_module, function.name);
@@ -3254,6 +3392,68 @@ namespace Rhenium
 						"duplicate function declaration `" + function.name + "`"
 					);
 				}
+			}
+		}
+
+		// Detect foreign C/C++ struct name collisions across local and imported structs
+		// reachable from exported signatures (e.g. a local struct literally named
+		// `rhn_3foo3Bar` colliding with imported `foo.Bar`, or colliding with a local enum
+		// or exported function name).
+		if (!is_imported)
+		{
+			std::unordered_map<std::string, std::string> cname_to_origin_key;
+			std::unordered_set<std::string>              visited_keys;
+			auto walk = [&](auto&& self, const Type& ty, SourceSpan span) -> void
+			{
+				if (ty.kind == Type::Kind::Struct && visited_keys.insert(ty.name).second)
+				{
+					const std::string cname = ForeignStructName(ty.name, &m_model);
+					const auto        sit   = m_model.structs.find(ty.name);
+					const std::string canon_id =
+						(sit != m_model.structs.end() && sit->second.is_imported)
+							? (sit->second.origin_module + "::"
+							   + (sit->second.declaration ? sit->second.declaration->name
+							                              : ty.name))
+							: ("<local>::" + ty.name);
+					auto [it, inserted] = cname_to_origin_key.emplace(cname, canon_id);
+					if (!inserted && it->second != canon_id)
+						AddError(
+							span,
+							"exported struct `" + ty.name + "` maps to foreign C/C++ name `"
+								+ cname + "`, which collides with another exported struct"
+						);
+					if (const auto eit = m_model.enums.find(cname);
+					    eit != m_model.enums.end() && !eit->second.is_imported)
+						AddError(
+							span,
+							"exported struct `" + ty.name + "` maps to foreign C/C++ name `"
+								+ cname + "`, which collides with enum `" + cname + "`"
+						);
+					if (const auto fit = m_model.functions.find(cname);
+					    fit != m_model.functions.end() && !fit->second.is_imported
+					    && fit->second.export_linkage != ExportLinkage::None)
+						AddError(
+							span,
+							"exported struct `" + ty.name + "` maps to foreign C/C++ name `"
+								+ cname + "`, which collides with exported function `" + cname
+								+ "`"
+						);
+					if (sit != m_model.structs.end())
+						for (const StructFieldSymbol& f: sit->second.fields)
+							self(self, f.type, span);
+				}
+				if (ty.element)
+					self(self, *ty.element, span);
+			};
+			for (const auto& [fname, fsym]: m_model.functions)
+			{
+				(void)fname;
+				if (fsym.is_imported || fsym.export_linkage == ExportLinkage::None
+				    || !fsym.declaration)
+					continue;
+				walk(walk, fsym.return_type, fsym.declaration->return_type.span);
+				for (std::size_t pi = 0; pi < fsym.parameters.size(); ++pi)
+					walk(walk, fsym.parameters[pi].type, fsym.declaration->parameters[pi].span);
 			}
 		}
 
@@ -3291,11 +3491,13 @@ namespace Rhenium
 						);
 				}
 				std::unordered_set<std::string> c_structs;
+				std::unordered_set<std::string> seen_struct_keys;
 				auto                            collect_c_structs =
 					[&](auto&& self, const Type& ty) -> void
 				{
-					if (ty.kind == Type::Kind::Struct && c_structs.insert(ty.name).second)
+					if (ty.kind == Type::Kind::Struct && seen_struct_keys.insert(ty.name).second)
 					{
+						c_structs.insert(ForeignStructName(ty.name, &m_model));
 						if (const auto sit = m_model.structs.find(ty.name);
 						    sit != m_model.structs.end())
 							for (const StructFieldSymbol& f: sit->second.fields)
@@ -5142,6 +5344,42 @@ namespace Rhenium
 		}
 	}
 
+	void TypeChecker::RecordSliceOriginFlow(const void* dst_root, const Expr* source_expr)
+	{
+		if (!dst_root)
+			return;
+		const std::uint32_t             defer_depth = m_defer_depth > 0 ? m_defer_scope_depth : 0u;
+		const bool                      from_defer  = m_defer_depth > 0;
+		std::unordered_set<const void*> origins;
+		if (!source_expr)
+			origins.insert(&kUnknownSliceOrigin);
+		else
+			CollectExactSliceOrigins(source_expr, m_model, origins);
+		if (origins.empty())
+			origins.insert(&kUnknownSliceOrigin);
+		auto& slot = m_slice_origins[dst_root];
+		for (const void* src: origins)
+		{
+			if (!src || src == dst_root)
+				continue;
+			slot.insert(src);
+			m_slice_origin_edges.push_back(
+				OriginEdge{dst_root, src, m_stmt_order, from_defer, false, defer_depth}
+			);
+		}
+	}
+
+	void TypeChecker::PoisonSliceOrigin(const void* dst_root)
+	{
+		if (!dst_root)
+			return;
+		const std::uint32_t defer_depth = m_defer_depth > 0 ? m_defer_scope_depth : 0u;
+		m_slice_origins[dst_root].insert(&kUnknownSliceOrigin);
+		m_slice_origin_edges.push_back(
+			OriginEdge{dst_root, &kUnknownSliceOrigin, m_stmt_order, true, false, defer_depth}
+		);
+	}
+
 	void TypeChecker::RecordFrameAccess(
 		const Expr*       target_expr,
 		const SourceSpan& span,
@@ -5600,7 +5838,8 @@ namespace Rhenium
 
 	void TypeChecker::ValidateBackedgeDisjointness()
 	{
-		if (!m_current_function || m_disjoint_calls.empty() || m_origin_edges.empty())
+		if (!m_current_function || m_disjoint_calls.empty()
+		    || (m_origin_edges.empty() && m_slice_origin_edges.empty()))
 			return;
 		bool has_defer_call = false;
 		for (const DisjointCallRecord& dc: m_disjoint_calls)
@@ -5612,6 +5851,12 @@ namespace Rhenium
 		bool has_storage_edge = false;
 		for (const OriginEdge& edge: m_origin_edges)
 			if (edge.is_store_through || edge.is_store_into_storage)
+			{
+				has_storage_edge = true;
+				break;
+			}
+		for (const OriginEdge& edge: m_slice_origin_edges)
+			if (edge.is_store_into_storage)
 			{
 				has_storage_edge = true;
 				break;
@@ -5686,7 +5931,11 @@ namespace Rhenium
 							changed = true;
 				}
 			}
-			CheckCallDisjointness(*rec.call, *rec.function, &closed);
+			std::unordered_map<const void*, std::unordered_set<const void*>> closed_slice;
+			for (const OriginEdge& edge: m_slice_origin_edges)
+				if (reaches(edge.order, rec.order))
+					closed_slice[edge.dst].insert(edge.src);
+			CheckCallDisjointness(*rec.call, *rec.function, &closed, &closed_slice);
 		}
 	}
 
@@ -5966,11 +6215,13 @@ namespace Rhenium
 		m_allowed_modifies.clear();
 		m_allowed_reads.clear();
 		m_view_param_origins.clear();
+		m_slice_origins.clear();
 		m_view_container_symbols.clear();
 		m_address_taken_symbols.clear();
 		m_var_decl_order.clear();
 		m_local_arrays.clear();
 		m_origin_edges.clear();
+		m_slice_origin_edges.clear();
 		m_frame_accesses.clear();
 		m_disjoint_calls.clear();
 		m_reported_disjoint_calls.clear();
@@ -6287,6 +6538,20 @@ namespace Rhenium
 
 	void TypeChecker::CheckStatement(const Stmt& statement)
 	{
+		CheckDepthGuard depth_guard(m_check_depth);
+		if (m_check_depth > kMaxCheckNestingDepth)
+		{
+			if (!m_depth_error_reported)
+			{
+				m_depth_error_reported = true;
+				AddError(
+					statement.span,
+					"statement nesting depth exceeds compiler limit of "
+						+ std::to_string(kMaxCheckNestingDepth)
+				);
+			}
+			return;
+		}
 		++m_stmt_order;
 		switch (statement.kind)
 		{
@@ -6455,6 +6720,8 @@ namespace Rhenium
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (statement.expression && TypeContainsSliceOrPointer(type))
 						RecordOriginFlow(&statement, statement.expression.get());
+					if (type.kind == Type::Kind::Slice)
+						RecordSliceOriginFlow(&statement, statement.expression.get());
 					if (TypeContainsConsume(type))
 						RegisterLinearBinding(
 							&statement,
@@ -6807,6 +7074,10 @@ namespace Rhenium
 									is_storage_mutation
 								);
 							}
+							if (target.type.kind == Type::Kind::Slice && !through_view
+							    && direct_root && statement.condition
+							    && statement.condition->kind == Expr::Kind::Name)
+								RecordSliceOriginFlow(direct_root, statement.expression.get());
 						}
 						if (TypeContainsConsume(target.type))
 						{
@@ -7220,6 +7491,8 @@ namespace Rhenium
 						RecordViewFlow(&statement, *statement.expression, statement.span, false);
 					if (TypeContainsSliceOrPointer(loop_type))
 						RecordOriginFlow(&statement, statement.expression.get());
+					if (loop_type.kind == Type::Kind::Slice)
+						PoisonSliceOrigin(&statement);
 					if (m_scopes.back().count(statement.name) != 0)
 						AddError(
 							statement.span,
@@ -7593,6 +7866,8 @@ namespace Rhenium
 									);
 								if (TypeContainsSliceOrPointer(variant.type))
 									RecordOriginFlow(binding_expr, statement.expression.get());
+								if (variant.type.kind == Type::Kind::Slice)
+									PoisonSliceOrigin(binding_expr);
 								if (TypeContainsConsume(variant.type))
 									RegisterLinearBinding(
 										binding_expr,
@@ -8037,6 +8312,22 @@ namespace Rhenium
 
 	ExpressionInfo TypeChecker::CheckExpression(const Expr& expression, const Type* expected)
 	{
+		CheckDepthGuard depth_guard(m_check_depth);
+		if (m_check_depth > kMaxCheckNestingDepth)
+		{
+			if (!m_depth_error_reported)
+			{
+				m_depth_error_reported = true;
+				AddError(
+					expression.span,
+					"expression nesting depth exceeds compiler limit of "
+						+ std::to_string(kMaxCheckNestingDepth)
+				);
+			}
+			ExpressionInfo err;
+			err.type = Type::Error();
+			return err;
+		}
 		ExpressionInfo result;
 		switch (expression.kind)
 		{
@@ -8549,7 +8840,10 @@ namespace Rhenium
 							);
 						if (expression.first)
 							if (const void* addr_root = RegionRoot(expression.first.get(), m_model))
+							{
 								m_address_taken_symbols.insert(addr_root);
+								PoisonSliceOrigin(addr_root);
+							}
 						result.type = Type::Pointer(operand.type, !operand.is_mutable);
 					}
 					else if (expression.text == "*")
@@ -12265,6 +12559,8 @@ namespace Rhenium
 			const bool dst_has_slice = TypeContainsSliceThroughPointers(parameter.type);
 			const bool through_view  = !parameter.out;
 			const void* direct = RegionRoot(expression.arguments[index].get(), m_model);
+			if (parameter.out && parameter.type.kind == Type::Kind::Slice && direct)
+				PoisonSliceOrigin(direct);
 			const bool arg_through_view =
 				through_view || !direct
 				|| IsTargetThroughSliceOrPointer(expression.arguments[index].get(), m_model);
@@ -12341,10 +12637,14 @@ namespace Rhenium
 	void TypeChecker::CheckCallDisjointness(
 		const Expr&                                                          call,
 		const FunctionSymbol&                                                function,
-		const std::unordered_map<const void*, std::unordered_set<const void*>>* override_origins
+		const std::unordered_map<const void*, std::unordered_set<const void*>>* override_origins,
+		const std::unordered_map<const void*, std::unordered_set<const void*>>*
+			override_slice_origins
 	)
 	{
 		const auto& active_origins = override_origins ? *override_origins : m_view_param_origins;
+		const auto& active_slice_origins =
+			override_slice_origins ? *override_slice_origins : m_slice_origins;
 		enum class OriginKind
 		{
 			Unknown,
@@ -12520,8 +12820,23 @@ namespace Rhenium
 								false,
 								arg_is_slice
 							};
+						// For an `out` slice/pointer parameter read as a value (not passed as
+						// an `out` slot), the `out` contract covers only the parameter slot,
+						// NOT the pointee buffer it holds on entry — fail closed.
+						if (parameter.out && !is_out_param
+						    && TypeContainsSliceOrPointer(parameter.type))
+							return Origin{
+								OriginKind::Unknown,
+								nullptr,
+								false,
+								false,
+								false,
+								arg_is_slice
+							};
 						const bool borrowed =
-							parameter.out || TypeContainsSliceOrPointer(parameter.type);
+							parameter.out
+							|| (parameter.is_const && parameter.type.kind == Type::Kind::Struct)
+							|| TypeContainsSliceOrPointer(parameter.type);
 						const bool unaliased_slot =
 							is_out_param && !borrowed && is_direct_member_chain(argument)
 							&& !chain_derefs_pointer(argument)
@@ -12531,7 +12846,7 @@ namespace Rhenium
 							borrowed ? OriginKind::Borrowed : OriginKind::Local,
 							root,
 							parameter.noalias,
-							parameter.out,
+							parameter.out && !TypeContainsSliceOrPointer(parameter.type),
 							unaliased_slot,
 							arg_is_slice
 						};
@@ -12555,6 +12870,10 @@ namespace Rhenium
 		{
 			if (!sym)
 				return Origin{OriginKind::Unknown, nullptr, false, false, false, true};
+			if (sym == &kLiteralSliceOrigin)
+				return Origin{OriginKind::ImmutableLiteral, sym, false, false, false, true};
+			if (sym == &kUnknownSliceOrigin)
+				return Origin{OriginKind::Unknown, nullptr, false, false, false, true};
 			for (const auto& [gname, global]: m_model.globals)
 				if (global.symbol == sym)
 					return Origin{OriginKind::Global, sym, false, false, false, true};
@@ -12562,13 +12881,19 @@ namespace Rhenium
 				for (const ParameterSymbol& parameter: m_current_function->parameters)
 					if (parameter.symbol == sym)
 					{
+						// `out` slice/pointer parameters carry an unknown caller buffer on
+						// entry; `contract_out` describes only the slot, never pointee contents.
+						if (parameter.out && TypeContainsSliceOrPointer(parameter.type))
+							return Origin{OriginKind::Unknown, nullptr, false, false, false, true};
 						const bool borrowed =
-							parameter.out || TypeContainsSliceOrPointer(parameter.type);
+							parameter.out
+							|| (parameter.is_const && parameter.type.kind == Type::Kind::Struct)
+							|| TypeContainsSliceOrPointer(parameter.type);
 						return Origin{
 							borrowed ? OriginKind::Borrowed : OriginKind::Local,
 							sym,
 							parameter.noalias,
-							parameter.out,
+							parameter.out && !TypeContainsSliceOrPointer(parameter.type),
 							false,
 							true
 						};
@@ -12675,6 +13000,119 @@ namespace Rhenium
 					out
 				);
 				return;
+			}
+			if (!is_out_param && info && info->type.kind == Type::Kind::Slice)
+			{
+				// Check if `arg` is a local slice variable (or sub-slice chain thereof, e.g.
+				// `sub` or `sub[a..b]`). Expand its tracked exact origins fail-closed so
+				// binding `const u8[] sub = src[a..b];` preserves `src`'s provenance while
+				// any unknown/reassigned/address-taken/loop-aliased slice stays `Unknown`.
+				const Expr* base_expr     = &arg;
+				bool        pure_subslice = true;
+				while (base_expr && base_expr->kind == Expr::Kind::Index)
+				{
+					const ExpressionInfo* fi =
+						base_expr->first ? m_model.Get(base_expr->first.get()) : nullptr;
+					const bool step_is_subslice =
+						base_expr->second && base_expr->second->kind == Expr::Kind::Range && fi
+						&& fi->type.kind == Type::Kind::Slice;
+					if (!step_is_subslice)
+					{
+						pure_subslice = false;
+						break;
+					}
+					base_expr = base_expr->first.get();
+				}
+				if (pure_subslice && base_expr && base_expr->kind == Expr::Kind::Name)
+				{
+					const ExpressionInfo* binfo = m_model.Get(base_expr);
+					const void*           bsym  = binfo ? binfo->symbol : nullptr;
+					bool                  is_param_or_global = false;
+					if (bsym && m_current_function)
+						for (const ParameterSymbol& p: m_current_function->parameters)
+							if (p.symbol == bsym)
+								is_param_or_global = true;
+					if (bsym && !is_param_or_global)
+						if (const auto git = m_model.globals.find(base_expr->text);
+						    git != m_model.globals.end() && git->second.symbol == bsym)
+							is_param_or_global = true;
+					if (bsym && !is_param_or_global && binfo->type.kind == Type::Kind::Slice)
+					{
+						std::unordered_set<const void*> leaves;
+						std::unordered_set<const void*> visited;
+						bool                            unknown = false;
+						auto expand = [&](auto&& rec, const void* sym) -> void
+						{
+							if (!sym || sym == &kUnknownSliceOrigin
+							    || m_address_taken_symbols.count(sym) != 0)
+							{
+								unknown = true;
+								return;
+							}
+							if (!visited.insert(sym).second)
+								return;
+							if (m_current_function)
+							{
+								for (const ParameterSymbol& p: m_current_function->parameters)
+								{
+									if (p.symbol != sym)
+										continue;
+									// An `out` slice/pointer parameter holds an unknown caller
+									// value on entry; a later reassignment (`o = b"lit"`) cannot
+									// erase an earlier read (`s = o`).
+									if (p.out && TypeContainsSliceOrPointer(p.type))
+									{
+										unknown = true;
+										return;
+									}
+									// Non-`out` parameter always retains its entry root `sym`,
+									// plus any slice origins assigned to it in the body.
+									leaves.insert(sym);
+									if (const auto pit = active_slice_origins.find(sym);
+									    pit != active_slice_origins.end())
+									{
+										if (pit->second.empty())
+										{
+											unknown = true;
+											return;
+										}
+										for (const void* parent: pit->second)
+											rec(rec, parent);
+									}
+									return;
+								}
+							}
+							const auto it = active_slice_origins.find(sym);
+							if (it != active_slice_origins.end())
+							{
+								if (it->second.empty())
+								{
+									unknown = true;
+									return;
+								}
+								for (const void* parent: it->second)
+									rec(rec, parent);
+								return;
+							}
+							if (sym == bsym)
+							{
+								// Unrecorded local slice variable: fail closed.
+								unknown = true;
+								return;
+							}
+							leaves.insert(sym);
+						};
+						expand(expand, bsym);
+						if (unknown || leaves.empty())
+							out.push_back(
+								Origin{OriginKind::Unknown, nullptr, false, false, false, true}
+							);
+						else
+							for (const void* leaf: leaves)
+								out.push_back(origin_for_symbol(leaf));
+						return;
+					}
+				}
 			}
 			out.push_back(
 				origin_for(arg, is_out_param, param_is_const_view, allow_const_view_slot)
@@ -15321,12 +15759,34 @@ namespace Rhenium
 					dc.order             = m_stmt_order;
 					dc.defer_scope_depth = 0;
 				}
+			// Preserve deferred origin edges at their original registration order (so
+			// backward `goto`s exiting this scope before its end still observe the defer's
+			// assignments) AND append a scope-exit copy at `m_stmt_order` for code after
+			// the scope.
+			std::vector<OriginEdge> exit_origin_edges;
 			for (OriginEdge& oe: m_origin_edges)
 				if (oe.defer_scope_depth == exiting_depth)
 				{
-					oe.order             = m_stmt_order;
 					oe.defer_scope_depth = 0;
+					OriginEdge at_exit   = oe;
+					at_exit.order        = m_stmt_order;
+					exit_origin_edges.push_back(at_exit);
 				}
+			m_origin_edges.insert(
+				m_origin_edges.end(), exit_origin_edges.begin(), exit_origin_edges.end()
+			);
+			std::vector<OriginEdge> exit_slice_edges;
+			for (OriginEdge& oe: m_slice_origin_edges)
+				if (oe.defer_scope_depth == exiting_depth)
+				{
+					oe.defer_scope_depth = 0;
+					OriginEdge at_exit   = oe;
+					at_exit.order        = m_stmt_order;
+					exit_slice_edges.push_back(at_exit);
+				}
+			m_slice_origin_edges.insert(
+				m_slice_origin_edges.end(), exit_slice_edges.begin(), exit_slice_edges.end()
+			);
 			m_scopes.pop_back();
 		}
 	}

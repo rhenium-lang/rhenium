@@ -1679,7 +1679,7 @@ namespace Rhenium
 					const std::string_view origin =
 						symbol.origin_module.empty() ? std::string_view(m_ast.name)
 						                             : std::string_view(symbol.origin_module);
-					return ForeignSymbolName(origin, symbol, m_triple);
+					return ForeignSymbolName(origin, symbol, m_triple, &m_semantics);
 				}
 				return symbol.link_name;
 			}
@@ -4537,8 +4537,7 @@ namespace Rhenium
 			) const
 			{
 				return !parameter.out && parameter.is_const
-				    && parameter.type.kind == Type::Kind::Struct
-				    && symbol.export_linkage == ExportLinkage::None && !symbol.is_extern;
+				    && parameter.type.kind == Type::Kind::Struct && !symbol.is_extern;
 			}
 
 			bool PassParamByPointer(
@@ -6133,7 +6132,7 @@ namespace Rhenium
 					std::vector<LLVMTypeRef> wrapper_param_tys;
 					for (const ParameterSymbol& parameter: symbol.parameters)
 					{
-						if (parameter.out)
+						if (parameter.out || PassStructByConstPointer(symbol, parameter))
 							wrapper_param_tys.push_back(ptr_ty);
 						else if (parameter.type.kind == Type::Kind::Slice)
 						{
@@ -6171,7 +6170,8 @@ namespace Rhenium
 							LLVM().LLVMSetValueName2(
 								arg, parameter.name.c_str(), parameter.name.size()
 							);
-							if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+							if (!parameter.out && !PassStructByConstPointer(symbol, parameter)
+							    && parameter.type.kind != Type::Kind::Slice)
 								if (const char* ext = ExtensionAttribute(parameter.type))
 									AddAttribute(wrapper_fn, idx + 1, ext);
 							++idx;
@@ -6302,7 +6302,7 @@ namespace Rhenium
 						{
 							CheckedParamVal cp;
 							cp.sym = &parameter;
-							if (parameter.out)
+							if (parameter.out || PassStructByConstPointer(symbol, parameter))
 							{
 								cp.ptr = LLVM().LLVMGetParam(wrapper_fn, idx++);
 								kernel_args.push_back(cp.ptr);
@@ -6463,6 +6463,16 @@ namespace Rhenium
 							);
 							const std::uint64_t out_al = checked_type_align(cp.sym->type);
 							register_fixed_ptr_region(cp.ptr, out_sz, out_al, true, true);
+						}
+						else if (PassStructByConstPointer(symbol, *cp.sym))
+						{
+							const std::uint64_t cfg_sz = LLVM().LLVMABISizeOfType(
+								m_target_data.get(), LowerType(cp.sym->type)
+							);
+							const std::uint64_t cfg_al = checked_type_align(cp.sym->type);
+							register_fixed_ptr_region(
+								cp.ptr, cfg_sz, cfg_al, false, cp.sym->noalias
+							);
 						}
 					}
 
@@ -6657,6 +6667,7 @@ namespace Rhenium
 						for (const CheckedParamVal& cp: checked_params)
 						{
 							if (cp.sym->out || cp.sym->noalias
+							    || PassStructByConstPointer(symbol, *cp.sym)
 							    || (cp.sym->type.kind == Type::Kind::Slice
 							        && !cp.sym->type.is_const))
 								has_exclusive_mem = true;
@@ -6669,8 +6680,9 @@ namespace Rhenium
 							fail_unsupported(
 								function.span,
 								"cannot mix raw pointer parameter or field with mutable, "
-								"`noalias`, or `out` parameters in `--checked-exports` because "
-								"raw pointer extent cannot be overlap-checked"
+								"`noalias`, `out`, or `const` struct parameters in "
+								"`--checked-exports` because raw pointer extent cannot be "
+								"overlap-checked"
 							);
 						}
 					}
@@ -7160,7 +7172,8 @@ namespace Rhenium
 												);
 												return {Type::Error(), nullptr};
 											}
-											if (pit->second.sym->out)
+											if (pit->second.sym->out
+											    || PassStructByConstPointer(symbol, *pit->second.sym))
 											{
 												LLVMValueRef loaded = emit_checked_mem_load(
 													pit->second.ptr,
@@ -8163,7 +8176,7 @@ namespace Rhenium
 					{
 						if (contract_error)
 							break;
-						if (cp.sym->out)
+						if (cp.sym->out || PassStructByConstPointer(symbol, *cp.sym))
 						{
 							std::unordered_set<std::string> seen;
 							if (type_needs_elem_check(
@@ -8177,8 +8190,11 @@ namespace Rhenium
 								{
 									fail_unsupported(
 										function.span,
-										"cannot emit runtime entry check on `secret` `out` "
-										"parameter `"
+										std::string(
+											cp.sym->out
+												? "cannot emit runtime entry check on `secret` `out` parameter `"
+												: "cannot emit runtime entry check on `secret` `const` struct parameter `"
+										)
 											+ cp.sym->name + "` in `--checked-exports`"
 									);
 									break;
@@ -9120,7 +9136,24 @@ namespace Rhenium
 					}
 					else if (PassStructByConstPointer(*m_current_symbol, parameter))
 					{
-						local.address  = LLVM().LLVMGetParam(m_current_function, llvm_index++);
+						LLVMValueRef ptr = LLVM().LLVMGetParam(m_current_function, llvm_index++);
+						if (m_current_symbol->export_linkage != ExportLinkage::None)
+						{
+							// Foreign callers of unchecked `export c`/`export c++` functions may
+							// alias a `const Struct*` with a mutable buffer parameter; copy into
+							// a private stack slot on entry so value semantics and proof
+							// invariants remain sound throughout the function body.
+							LLVMValueRef val = LLVM().LLVMBuildLoad2(
+								m_builder.get(),
+								LowerType(parameter.type),
+								ptr,
+								parameter.name.c_str()
+							);
+							local.address = CreateAlloca(parameter.type, parameter.name);
+							LLVM().LLVMBuildStore(m_builder.get(), val, local.address);
+						}
+						else
+							local.address = ptr;
 						local.is_const = true;
 					}
 					else if (PassParamByPointer(*m_current_symbol, parameter))

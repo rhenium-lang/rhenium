@@ -7,9 +7,9 @@ section: Get Started
 
 **Prove the bounds. Drop the checks.**
 
-Rhenium is a statically verified systems language for memory-critical C and C++ components—parsers, codecs, and cryptographic kernels. The compiler proves that every slice and array access is in bounds, no integer overflows outside `wrapping { ... }`, and every Rhenium call site satisfies your contracts. If it cannot prove a safety condition, compilation stops—showing a concrete failing input when available. What compiles links directly into C and C++ with zero compiler-inserted bounds checks and no Rhenium runtime library.
+Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds, every contract holds, and no integer overflows, the code doesn't compile—printing a concrete failing input when available. What compiles links straight into C and C++ with zero runtime bounds checks and no runtime library.
 
-You opt out only where you say so: `wrapping { ... }` allows modular arithmetic, and `unsafe { ... }` quarantines raw pointers and foreign C calls.
+Explicit opt-outs when you want them: `wrapping { ... }` for modular arithmetic, and `unsafe { ... }` for raw pointers and foreign C calls.
 
 <!-- rhn:hero-demo -->
 
@@ -158,19 +158,19 @@ Building from source requires Linux (x86-64 or AArch64), GNU Make, a C++17/C11 c
 ./build/bin/rheniumc -O2 -g --no-abort-alloc --verify-translation \
   -o /tmp/rhenium-base64 examples/base64_codec.rhn && /tmp/rhenium-base64
 
-# Export and independently verify a minimal-TCB proof certificate
-./build/bin/rheniumc --check --minimal-tcb --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn
-./build/bin/rhenium-verify-cert --minimal-tcb /tmp/gcd.rhcert
+# Export a proof certificate and replay it offline with the standalone checker
+./build/bin/rheniumc --check --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn
+./build/bin/rhenium-verify-cert /tmp/gcd.rhcert
 
 # Format source canonically
 ./build/bin/rhenium-fmt --in-place examples/gcd.rhn
 ```
 
-Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from the trusted computing base by requiring elementary witnesses checked by the standalone proof kernel.
+Compilation fails if any required obligation remains unproved. The exported certificate carries elementary witnesses that the standalone proof kernel re-checks offline, so proof search sits outside the trusted computing base.
 
 ## Where to Go Next
 
-- **[Installation & Building](getting-started/installation.html)** — Install a prebuilt release or build from source.
+- **[Installation & Building](getting-started/installation.html)** — Build the compiler and tools from source with zero Python.
 - **[Your First Verified Program](getting-started/first-project.html)** — Build a verified ring buffer and call it from C.
 - **[Tutorials](tutorials/01-exact-types-and-contracts.html)** — Six hands-on lessons from exact integers to portable SIMD and constant-time crypto.
 - **[Concepts](concepts/01-prover-and-obligations.html)** — How the prover works, what it guarantees, and what you still have to trust.
@@ -184,7 +184,7 @@ All benchmark code, raw runs, and caveats live in two companion repositories: **
 
 ### Matched kernels vs. Clang `-O2`
 
-Measured single-threaded on Intel Xeon Silver 4110 (`-mcpu=x86-64`, 64-byte aligned, pinned logical CPU 11, 36 balanced blocks) against Clang 21.1.3 `-O2` sharing the exact same `/usr/lib64/libLLVM.so.21.1`. All six verified kernels pass `--minimal-tcb` and emit **0 compiler-inserted bounds checks and 0 traps**. Values `< 1.000×` mean Rhenium took less time than Clang:
+Measured single-threaded on Intel Xeon Silver 4110 (`-mcpu=x86-64`, 64-byte aligned, pinned logical CPU 11, 36 balanced blocks) against Clang 21.1.3 `-O2` sharing the exact same `/usr/lib64/libLLVM.so.21.1`. All six verified kernels are proved offline and emit **0 bounds checks and 0 traps**. Values `< 1.000×` mean Rhenium took less time than Clang:
 
 | Kernel | Dataset | Clang `-O2` | Rhenium `-O2` | Elapsed Rhn / Clang (< 1.000× faster) [95% CI] |
 | --- | --- | ---: | ---: | ---: |

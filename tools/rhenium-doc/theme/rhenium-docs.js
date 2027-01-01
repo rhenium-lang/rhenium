@@ -751,9 +751,9 @@
           [11, '    <span class="tok-kw">return</span> (b0 &lt;&lt; <span class="tok-num">24</span>) | (b1 &lt;&lt; <span class="tok-num">16</span>) | (b2 &lt;&lt; <span class="tok-num">8</span>) | b3;'],
           [12, '}']
         ],
-        cmd: "rheniumc --check --minimal-tcb net/frame.rhn && rheniumc -O2 --emit-obj=frame.o net/frame.rhn",
+        cmd: "rheniumc --check net/frame.rhn && rheniumc -O2 --emit-obj=frame.o net/frame.rhn",
         pill: ["PROVED · exit 0", "ok"],
-        out: `<div class="rhn-wb-cmd">$ <strong>rheniumc --check --minimal-tcb</strong> net/frame.rhn <span style="color:#4cc38a">&rarr; exit 0</span></div>
+        out: `<div class="rhn-wb-cmd">$ <strong>rheniumc --check</strong> net/frame.rhn <span style="color:#4cc38a">&rarr; exit 0</span></div>
           <div class="rhn-wb-cells"><span>Proved in bounds:</span><span class="rhn-wb-cell ok">+0</span><span class="rhn-wb-cell ok">+1</span><span class="rhn-wb-cell ok">+2</span><span class="rhn-wb-cell ok">+3</span></div>
           <div class="rhn-wb-asm"><div class="rhn-wb-asm-hdr"><span>read_be32 · x86-64 -O2</span><span style="color:#4cc38a;font-weight:700">3 insns · 6 bytes</span></div>
           <div><span class="cm">0:</span> <span class="op">mov</span>   <span class="rg">eax</span>, DWORD PTR [<span class="rg">rdi</span>+<span class="rg">rdx</span>*1] <span class="cm">; 8b 04 17</span></div>
@@ -778,9 +778,9 @@
           [11, '    <span class="tok-kw">return</span> (b0 &lt;&lt; <span class="tok-num">24</span>) | (b1 &lt;&lt; <span class="tok-num">16</span>) | (b2 &lt;&lt; <span class="tok-num">8</span>) | b3;'],
           [12, '}']
         ],
-        cmd: "rheniumc --check --minimal-tcb net/frame.rhn",
+        cmd: "rheniumc --check net/frame.rhn",
         pill: ["SAFETY PROVED · WRONG VALUE", "warn"],
-        out: `<div class="rhn-wb-cmd">$ <strong>rheniumc --check --minimal-tcb</strong> net/frame.rhn <span style="color:#ffcf73">&rarr; exit 0</span></div>
+        out: `<div class="rhn-wb-cmd">$ <strong>rheniumc --check</strong> net/frame.rhn <span style="color:#ffcf73">&rarr; exit 0</span></div>
           <div class="rhn-wb-cells"><span>Reads:</span><span class="rhn-wb-cell ok">+0</span><span class="rhn-wb-cell ok">+1</span><span class="rhn-wb-cell dup">+2&times;2</span><span class="rhn-wb-cell" style="opacity:0.4">+3</span></div>
           <div class="rhn-wb-warn"><strong>What this proof establishes:</strong> <code>pkt[off + 2]</code> is in bounds and overflow-free, so safety verification accepts it even though byte 2 is repeated. Functional value correctness requires an explicit <code>ensures</code> contract or unit tests.</div>`
       }
@@ -894,9 +894,9 @@
           [12, '    <span class="tok-kw">return</span> <span class="tok-fn">declassify</span>(eq);'],
           [13, '}']
         ],
-        cmd: "rheniumc --check --minimal-tcb crypto/mac.rhn && rheniumc -O2 --emit-obj=mac.o crypto/mac.rhn",
+        cmd: "rheniumc --check crypto/mac.rhn && rheniumc -O2 --emit-obj=mac.o crypto/mac.rhn",
         pill: ["PROVED · exit 0", "ok"],
-        out: `<div class="rhn-wb-cmd">$ <strong>rheniumc --check --minimal-tcb</strong> crypto/mac.rhn <span style="color:#4cc38a">&rarr; exit 0</span></div>
+        out: `<div class="rhn-wb-cmd">$ <strong>rheniumc --check</strong> crypto/mac.rhn <span style="color:#4cc38a">&rarr; exit 0</span></div>
           <div class="rhn-wb-asm"><div class="rhn-wb-asm-hdr"><span>ct_equal · excerpt (x86-64 -O2)</span><span style="color:#4cc38a;font-weight:700">No secret branch</span></div>
           <div><span class="cm">50:</span>  <span class="op">pxor</span> <span class="rg">xmm4</span>, <span class="rg">xmm2</span> <span class="cm">; vectorized diff</span></div>
           <div><span class="cm">54:</span>  <span class="op">por</span>  <span class="rg">xmm0</span>, <span class="rg">xmm4</span></div>

@@ -1728,7 +1728,7 @@ modifies dst, cur
     buf.buf_put_slice(
         dst,
         cur,
-        b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">net/frame.rhn · PROVED (--minimal-tcb)</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>"
+        b"<div class=\"rhn-code\"><div class=\"rhn-code-bar\"><span class=\"rhn-lang\">net/frame.rhn · PROVED</span><button class=\"rhn-copy\" type=\"button\" data-copy aria-live=\"polite\">Copy</button></div><pre><code>"
     );
     highlight.highlight_rhenium_html(
         dst,

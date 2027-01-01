@@ -237,6 +237,13 @@ mkdir -p "$SITE_DIR/assets/og" "$SITE_DIR/assets/fonts" "$SITE_DIR/assets/media"
 cp "$LANDING_SRC/index.html" "$SITE_DIR/index.html"
 cp "$LANDING_SRC/landing.css" "$SITE_DIR/assets/landing.css"
 cp "$LANDING_SRC/landing.js" "$SITE_DIR/assets/landing.js"
+if [[ "$SKIP_LSP_ANNOTATE" != "1" && -f "$LANDING_SRC/snippets.jsonl" ]]; then
+  "$RHENIUM_LSP_ANNOTATE" \
+    --lsp "$RHENIUM_LSP" \
+    --doctests "$LANDING_SRC/snippets.jsonl" \
+    --out "$SITE_DIR/assets/landing-lsp.jsonl"
+  chmod 0644 "$SITE_DIR/assets/landing-lsp.jsonl"
+fi
 if [[ -d "$LANDING_SRC/fonts" ]]; then
   cp -a "$LANDING_SRC/fonts/." "$SITE_DIR/assets/fonts/"
 fi

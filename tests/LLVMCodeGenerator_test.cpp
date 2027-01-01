@@ -954,11 +954,34 @@ requires dst.len >= 32
 		EXPECT_NE(generated.llvm_ir.find("load i64, ptr"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("align 1"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("<16 x i8>"), std::string::npos);
-		EXPECT_NE(generated.llvm_ir.find("llvm.cttz.i16"), std::string::npos);
+		// Little-endian AArch64 lowers simd_mismatch_u8x16 via NEON nibble-pack
+		// (`simd.shrn` + `llvm.cttz.i64` >> 2); x86-64/other LE targets use `llvm.cttz.i16`.
+		const bool has_cttz16 = generated.llvm_ir.find("llvm.cttz.i16") != std::string::npos;
+		const bool has_neon_mismatch =
+			generated.llvm_ir.find("simd.shrn") != std::string::npos
+			&& generated.llvm_ir.find("llvm.cttz.i64") != std::string::npos;
+		EXPECT_TRUE(has_cttz16 || has_neon_mismatch) << generated.llvm_ir;
 		EXPECT_NE(generated.llvm_ir.find("llvm.cttz.i64"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("llvm.ctlz.i32"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("llvm.bswap.i64"), std::string::npos);
 		EXPECT_NE(generated.llvm_ir.find("llvm.bitreverse.i32"), std::string::npos);
+
+		// Verify both explicit x86-64 and AArch64 unoptimized mismatch lowerings regardless of host.
+		LLVMCodegenOptions x86_unopt = UnoptimizedOptions();
+		x86_unopt.target_triple      = "x86_64-unknown-linux-gnu";
+		LLVMCodegenResult x86_res =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, x86_unopt);
+		ASSERT_FALSE(HasErrors(x86_res.diagnostics)) << x86_res.diagnostics.front().detail;
+		EXPECT_NE(x86_res.llvm_ir.find("llvm.cttz.i16"), std::string::npos);
+
+		LLVMCodegenOptions arm64_unopt = UnoptimizedOptions();
+		arm64_unopt.target_triple      = "aarch64-unknown-linux-gnu";
+		LLVMCodegenResult arm64_unopt_res =
+			LLVMCodeGenerator().Generate(*parsed.module, semantics, arm64_unopt);
+		ASSERT_FALSE(HasErrors(arm64_unopt_res.diagnostics))
+			<< arm64_unopt_res.diagnostics.front().detail;
+		EXPECT_NE(arm64_unopt_res.llvm_ir.find("simd.shrn"), std::string::npos);
+		EXPECT_NE(arm64_unopt_res.llvm_ir.find("llvm.cttz.i64"), std::string::npos);
 
 		// 2. Verify optimized native codegen + AArch64 NEON cross-target codegen!
 		LLVMCodegenOptions opt_native;

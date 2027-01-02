@@ -1,7 +1,7 @@
 # Rhenium Documentation Site Manifest
 # Columns (tab-separated): section	slug	title	input_spec	kind	excerpt
 Get Started	index	Rhenium Programming Language	index.md	md	Statically verified systems language for C and C++ libraries: compile-time bounds, overflow, and contract proofs with zero compiler-inserted bounds checks and no Rhenium runtime library.
-Get Started	getting-started/installation	Installation & Building	getting-started/installation.md	md	Prebuilt release archives and zero-Python source builds across Linux, macOS, and Windows.
+Get Started	getting-started/installation	Installation & Building	getting-started/installation.md	md	Install prebuilt Rhenium packages on Linux (shell, APT, DNF), macOS (Homebrew, .pkg), and Windows (PowerShell, .msi, Scoop), or build from source with zero Python.
 Get Started	getting-started/libraries	Using Rhenium Libraries	getting-started/libraries.md	md	Vendor verified source folders (stb and Dear ImGui style) into Make, CMake, Ninja, Meson, Bazel, or Buck2 with no package manager and no runtime library.
 Get Started	getting-started/first-project	Your First Verified Program	getting-started/first-project.md	md	Write, prove, certify, and export a two-module verified ring-buffer library with .rhi interfaces and a generated C header.
 Tutorials	tutorials/01-exact-types-and-contracts	1. Exact Types and Contracts	tutorials/01-exact-types-and-contracts.md	md	Master exact-width integers, contextual literals, checked vs. wrapping arithmetic, slices, requires, and loop invariants.

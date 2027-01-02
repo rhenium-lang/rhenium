@@ -73,22 +73,29 @@
 
       <div class="install" data-install-box>
         <div class="install-head">
-          <div class="switch" role="group" aria-label="Setup mode">
-            <button class="sw" type="button" aria-pressed="true" data-inst-tab="terminal">Terminal</button>
+          <div class="switch js-only" role="group" aria-label="Install method">
+            <button class="sw" type="button" aria-pressed="true" data-inst-tab="shell">Shell</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="brew"><span class="sw-x">Home</span>brew</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="apt">APT</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="dnf">DNF</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="windows">Windows</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="source">Source</button>
             <button class="sw" type="button" aria-pressed="false" data-inst-tab="agent">Agent</button>
           </div>
-          <p class="install-meta">v0.1, pre-stable · Linux, macOS &amp; Windows · sequential &amp; SIMD</p>
           <div class="install-links">
             <a class="go" href="playground/">Playground<span class="il-long"> · no install</span> →</a>
-            <a class="go" href="docs/getting-started/installation.html#building-from-source-with-gnu-make">Build guide →</a>
-            <a href="https://github.com/rhenium-lang/rhenium" rel="noopener">Source ↗</a>
+            <a class="go" href="docs/getting-started/installation.html">All installs →</a>
           </div>
         </div>
         <div class="install-body">
-          <pre class="install-cmd"><span class="install-prompt" data-inst-prompt>$</span><code data-inst-code>git clone https://github.com/rhenium-lang/rhenium &amp;&amp; cd rhenium &amp;&amp; make -j"$(nproc 2&gt;/dev/null || sysctl -n hw.ncpu)" &amp;&amp; ./build/bin/rheniumc --check examples/gcd.rhn</code></pre>
+          <pre class="install-cmd" data-inst-cmd><code class="ic" data-p="$">curl -fsSL https://rhenium-lang.org/install.sh | sh</code></pre>
           <button class="txt-btn js-only" type="button" data-inst-copy>Copy</button>
         </div>
-        <p class="nojs install-alt"><strong>Agent prompt:</strong> Clone https://github.com/rhenium-lang/rhenium, read .agents/skills/rhenium/SKILL.md, build the compiler, and verify examples/gcd.rhn.</p>
+        <p class="install-note">
+          <span data-inst-note>Linux x86-64 &amp; AArch64 (glibc 2.28+) · macOS 15+ Apple Silicon · no sudo · SHA-256 verified · <a href="https://rhenium-lang.org/install.sh">Read install.sh →</a></span>
+          <span class="install-ver il-long">v0.1.0 · pre-stable</span>
+        </p>
+        <p class="nojs install-alt">Windows PowerShell: <code>irm https://rhenium-lang.org/install.ps1 | iex</code> · Homebrew, APT, DNF, <code>.pkg</code>, <code>.msi</code>, and source builds are in the <a href="docs/getting-started/installation.html">install guide</a>.</p>
       </div>
 
       <!-- Four guarantees: open architectural columns -->
@@ -590,22 +597,29 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
 
       <div class="install" data-install-box>
         <div class="install-head">
-          <div class="switch" role="group" aria-label="Setup mode">
-            <button class="sw" type="button" aria-pressed="true" data-inst-tab="terminal">Terminal</button>
+          <div class="switch js-only" role="group" aria-label="Install method">
+            <button class="sw" type="button" aria-pressed="true" data-inst-tab="shell">Shell</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="brew"><span class="sw-x">Home</span>brew</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="apt">APT</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="dnf">DNF</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="windows">Windows</button>
+            <button class="sw" type="button" aria-pressed="false" data-inst-tab="source">Source</button>
             <button class="sw" type="button" aria-pressed="false" data-inst-tab="agent">Agent</button>
           </div>
-          <p class="install-meta">v0.1, pre-stable · Linux, macOS &amp; Windows · sequential &amp; SIMD</p>
           <div class="install-links">
             <a class="go" href="playground/">Playground<span class="il-long"> · no install</span> →</a>
-            <a class="go" href="docs/getting-started/installation.html#building-from-source-with-gnu-make">Build guide →</a>
-            <a href="https://github.com/rhenium-lang/rhenium" rel="noopener">Source ↗</a>
+            <a class="go" href="docs/getting-started/installation.html">All installs →</a>
           </div>
         </div>
         <div class="install-body">
-          <pre class="install-cmd"><span class="install-prompt" data-inst-prompt>$</span><code data-inst-code>git clone https://github.com/rhenium-lang/rhenium &amp;&amp; cd rhenium &amp;&amp; make -j"$(nproc 2&gt;/dev/null || sysctl -n hw.ncpu)" &amp;&amp; ./build/bin/rheniumc --check examples/gcd.rhn</code></pre>
+          <pre class="install-cmd" data-inst-cmd><code class="ic" data-p="$">curl -fsSL https://rhenium-lang.org/install.sh | sh</code></pre>
           <button class="txt-btn js-only" type="button" data-inst-copy>Copy</button>
         </div>
-        <p class="nojs install-alt"><strong>Agent prompt:</strong> Clone https://github.com/rhenium-lang/rhenium, read .agents/skills/rhenium/SKILL.md, build the compiler, and verify examples/gcd.rhn.</p>
+        <p class="install-note">
+          <span data-inst-note>Linux x86-64 &amp; AArch64 (glibc 2.28+) · macOS 15+ Apple Silicon · no sudo · SHA-256 verified · <a href="https://rhenium-lang.org/install.sh">Read install.sh →</a></span>
+          <span class="install-ver il-long">v0.1.0 · pre-stable</span>
+        </p>
+        <p class="nojs install-alt">Windows PowerShell: <code>irm https://rhenium-lang.org/install.ps1 | iex</code> · Homebrew, APT, DNF, <code>.pkg</code>, <code>.msi</code>, and source builds are in the <a href="docs/getting-started/installation.html">install guide</a>.</p>
       </div>
 
       <ul class="exits">

@@ -16,7 +16,7 @@
 Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds, every contract holds, and no integer overflows, the code doesn't compile—and the compiler prints a concrete counterexample when it has one. Use Rhenium for the small, exposed parts of a C or C++ system and keep the rest of your codebase: verified modules link straight into C and C++ with **zero runtime bounds checks**, **no runtime library**, and offline-verifiable proof certificates.
 
 > [!NOTE]
-> **v0.1 · pre-stable.** Targets Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`), plus bare-metal ELF targets. Sequential code and portable SIMD ship today; structured concurrency and GPU targets are planned post-v0.1.
+> **v0.1.0 · pre-stable.** Targets Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`), plus bare-metal ELF targets. Sequential code and portable SIMD ship today; structured concurrency and GPU targets are planned post-v0.1.
 
 ## Parse a framed record, compare its tag
 
@@ -106,33 +106,64 @@ Libraries are distributed as auditable source folders (`stb` and [Dear ImGui](ht
 
 **Try it in your browser:** the [Playground](https://rhenium-lang.org/playground/) runs the `rheniumc` frontend, built-in SMT solver, and isolated proof kernel in WebAssembly—break a proof, inspect a counterexample, fix it, and replay its certificate with nothing to install (verification only; install or build locally for native codegen).
 
-**Prebuilt archives:** release builds for Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/rhenium-lang/rhenium/releases) with SHA-256 checksums.
+### Install prebuilt binaries
 
-**Build from source:** requires GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files. No Python, no Z3, and no cvc5 to install. GoogleTest is needed only for `make check`; `libclang` only for `rhenium-c-import`.
+All packages ship `rheniumc`, `rhenium-verify-cert`, `rhenium-fmt`, `rhenium-lsp`, `rhenium-doc`, and `rhenium-c-import` with static LLVM (`STATIC_LLVM=1`—no host `libLLVM`, no Python, no Z3). Checksummed `.tar.xz`, `.zip`, `.pkg`, and `.msi` downloads are also on [GitHub Releases](https://github.com/rhenium-lang/rhenium/releases).
 
-| Platform | Support |
+| Platform | Command |
 | --- | --- |
-| Linux `x86_64` / `aarch64` | Native host & target (GNU Make, Clang/GCC, LLVM 19–22) |
-| macOS 15+ Apple Silicon (`arm64`) | Native host & target (Xcode CLT + LLVM 19–22) |
-| Windows `x86_64` | Native toolchain via MSYS2 CLANG64 / MinGW64 + LLVM; see [docs/building.md](docs/building.md) |
-| Bare metal (`aarch64-none-elf`, `riscv64-unknown-elf`, `x86_64-unknown-none-elf`) | Cross-compiled freestanding `.o` objects via `--target` |
+| **Linux** (`glibc 2.28+`, `x86_64`/`aarch64`) & **macOS 15+ Apple Silicon** | `curl -fsSL https://rhenium-lang.org/install.sh \| sh` |
+| **Homebrew** (macOS 15+ Apple Silicon & Linuxbrew) | `brew install rhenium-lang/tap/rhenium` |
+| **Windows `x86_64`** (PowerShell; `.msi` & Scoop in [Installation](https://rhenium-lang.org/docs/getting-started/installation.html)) | `irm https://rhenium-lang.org/install.ps1 \| iex` |
+
+**Debian / Ubuntu** (signed APT repository, `amd64`/`arm64`):
 
 ```bash
-# Build the toolchain
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://packages.rhenium-lang.org/rhenium.gpg -o /etc/apt/keyrings/rhenium.asc
+sudo chmod 0644 /etc/apt/keyrings/rhenium.asc
+echo "deb [signed-by=/etc/apt/keyrings/rhenium.asc] https://packages.rhenium-lang.org/apt stable main" | sudo tee /etc/apt/sources.list.d/rhenium.list >/dev/null
+sudo apt-get update && sudo apt-get install -y rhenium
+```
+
+**Fedora / RHEL / Rocky / AlmaLinux** (signed DNF repository, `x86_64`/`aarch64`):
+
+```bash
+sudo curl -fsSL https://packages.rhenium-lang.org/rpm/rhenium.repo -o /etc/yum.repos.d/rhenium.repo
+sudo dnf install -y rhenium
+```
+
+Then verify a standalone program, compile it, and replay its proof certificate offline (no repository checkout required; verification, `--emit-obj`, and `rhenium-verify-cert` are self-contained, while linking a standalone executable with `-o` requires a system C compiler such as `clang`/`cc`/`gcc` or Xcode Command Line Tools on macOS; see [Installation](https://rhenium-lang.org/docs/getting-started/installation.html#verify-your-installation) for the PowerShell equivalent on Windows):
+
+```bash
+cat <<'EOF' > /tmp/hello.rhn
+module hello;
+
+pub u32 clamped_add(u32 a, u32 b)
+requires a <= 1000 && b <= 1000
+ensures result == a + b
+{
+    return a + b;
+}
+
+pub i32 main() {
+    return clamped_add(20, 22) == 42 ? 0 : 1;
+}
+EOF
+
+rheniumc --version
+rheniumc --check /tmp/hello.rhn
+rheniumc -O2 /tmp/hello.rhn -o /tmp/hello && /tmp/hello
+rheniumc --check --emit-certificate=/tmp/hello.rhcert /tmp/hello.rhn && rhenium-verify-cert /tmp/hello.rhcert
+```
+
+### Build from source
+
+Requires GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files on Linux (`x86_64`/`aarch64`), macOS 15+ Apple Silicon, or Windows (`x86_64` via MSYS2 CLANG64 / MinGW64). No Python, no Z3, and no cvc5 to install. GoogleTest is needed only for `make check`; `libclang` only for `rhenium-c-import`. See [docs/building.md](docs/building.md).
+
+```bash
 make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
-
-# Prove an example without emitting code
 ./build/bin/rheniumc --check examples/base64_codec.rhn
-
-# Compile and run it
-./build/bin/rheniumc -O2 examples/base64_codec.rhn -o /tmp/rhenium-base64 && /tmp/rhenium-base64
-
-# Export a proof certificate and replay it offline with the standalone checker
-./build/bin/rheniumc --check --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn
-./build/bin/rhenium-verify-cert /tmp/gcd.rhcert
-
-# Format
-./build/bin/rhenium-fmt --in-place examples/gcd.rhn
 ```
 
 ### Into C, C++, and bare metal

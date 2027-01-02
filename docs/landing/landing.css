@@ -154,16 +154,22 @@ html:not(.js) .js-only { display: none !important; }
 .aperture-glass video, .aperture-glass img { width: 100%; height: 100%; object-fit: cover; }
 
 /* install strip */
-.install { margin-top: clamp(22px, 2.6vw, 36px); border-top: 1px solid var(--ink); border-bottom: 1px solid var(--hair-2); padding: 6px 0 14px; }
-.install-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 24px; }
-.install-meta { font: 400 12px var(--mono); color: var(--ink-3); flex: 1 1 260px; min-width: 0; }
+.install { margin-top: clamp(22px, 2.6vw, 36px); border-top: 1px solid var(--ink); border-bottom: 1px solid var(--hair-2); padding: 6px 0 12px; }
+.install-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 24px; }
 .install-links { display: flex; flex-wrap: wrap; gap: 6px 20px; font: 500 12.5px var(--mono); }
 .install-links a { color: var(--ink); white-space: nowrap; }
 .install-links .go { color: var(--cobalt-ink); }
 .install-body { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-top: 10px; }
 .install-cmd { flex: 1; min-width: 0; font-size: clamp(12.5px, 1.02vw, 14.5px); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid var(--verm); padding: 3px 0 3px 14px; }
-.install-cmd code { font-size: 1em; }
-.install-prompt { color: var(--verm-lbl); margin-right: .7em; user-select: none; }
+/* one block per command; the prompt is CSS generated content so it is never selected or copied */
+.install-cmd .ic { display: block; position: relative; padding-left: 1.65em; font-size: 1em; }
+.install-cmd .ic::before { content: attr(data-p); position: absolute; left: 0; color: var(--verm-lbl); }
+.install-cmd .ic[data-p="PS>"] { padding-left: 3.05em; }
+.install-cmd.is-stack { font-size: 11.25px; line-height: 1.45; }
+.install-cmd.is-stack .ic { padding-left: 1.45em; }
+.install-note { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; margin-top: 8px; padding-left: 17px; font: 400 12px/1.5 var(--mono); color: var(--ink-3); }
+.install-note a { font-weight: 500; white-space: nowrap; }
+.install-ver { white-space: nowrap; }
 .install-alt { margin-top: 10px; font-size: 14px; color: var(--ink-2); }
 
 /* four guarantees: lettered, so 01–05 belong to the exhibits alone */
@@ -709,6 +715,7 @@ button.prow:hover { background: rgba(20, 23, 28, .035); }
 }
 @media (max-width: 480px) {
   .il-long { display: none; }
+  .sw-x { display: none; }
   .lsp-st-x { display: none; }
   .lsp-pop { font-size: 12px; }
   .lsp-sec { padding-inline: 12px; }
@@ -726,6 +733,7 @@ button.prow:hover { background: rgba(20, 23, 28, .035); }
   .pills .btn:nth-child(n+4) { grid-column: span 3; }
 }
 @media (max-width: 1040px) {
+  .install-links .il-long { display: none; }
   .pillars, .exits { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 28px; }
   .pillars li:nth-child(odd), .exits li:nth-child(odd) { border-left: 0; padding-left: 0; }
   .exits li:nth-child(odd) a { padding-left: 0; }
@@ -801,7 +809,12 @@ button.prow:hover { background: rgba(20, 23, 28, .035); }
   .pillars, .exits { grid-template-columns: minmax(0, 1fr); }
   .pillars li, .exits li { border-left: 0; padding-left: 0; border-top: 1px solid var(--hair-2); padding-top: 16px; }
   .exits a { padding-left: 0; }
+  .install-links { order: -1; width: 100%; padding: 4px 0 2px; }
+  .install-head .switch { width: 100%; }
+  .install-head .sw { flex: 1 1 auto; }
   .install-body { flex-direction: column; gap: 6px; }
+  .install-body .txt-btn { align-self: flex-start; min-width: 88px; min-height: 44px; text-align: left; }
+  .install-note { padding-left: 0; }
   .rule-fig { display: none; }
   .code { font-size: 12px; }
   .ln { width: 1.5em; margin-right: 8px; }
@@ -839,6 +852,8 @@ button.prow:hover { background: rgba(20, 23, 28, .035); }
   .brand-ver { display: none; }
   .brand { font-size: 16px; gap: 8px; }
   .topnav { gap: 10px; font-size: 13px; }
+  .install-head .sw { font-size: 11.5px; padding: 9px 8px 8px 22px; }
+  .install-head .sw::before { left: 7px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

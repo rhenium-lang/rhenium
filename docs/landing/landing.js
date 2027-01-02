@@ -660,40 +660,136 @@
     }
   }
 
-  /* ═════════ TERMINAL | AGENT install switchers (synced, Terminal default) ═════════ */
+  /* ═════════ install switchers: Shell | Homebrew | APT | DNF | Windows | Source | Agent (synced) ═════════ */
   function initInstallSwitchers() {
-    const COMMANDS = {
-      terminal: { prompt: "$", text: 'git clone https://github.com/rhenium-lang/rhenium && cd rhenium && make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" && ./build/bin/rheniumc --check examples/gcd.rhn' },
-      agent: { prompt: "›", text: "Clone https://github.com/rhenium-lang/rhenium, read .agents/skills/rhenium/SKILL.md, build the compiler, and verify examples/gcd.rhn." },
-    };
     const boxes = $$("[data-install-box]");
     if (!boxes.length) return;
-    boxes.forEach(b => b.classList.add("is-live"));
-    let mode = "terminal";
+
+    const DOC = "docs/getting-started/installation.html";
+    const SH = "curl -fsSL https://rhenium-lang.org/install.sh | sh";
+    const PS = "irm https://rhenium-lang.org/install.ps1 | iex";
+    const ua = navigator.userAgent || "";
+    const rawPlat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || ua;
+    const isTouchMac = /mac/i.test(rawPlat) && navigator.maxTouchPoints > 1;
+    const isMobile = Boolean(
+      (navigator.userAgentData && navigator.userAgentData.mobile)
+      || isTouchMac
+      || /android|iphone|ipad|ipod|cros/i.test(ua + " " + rawPlat)
+    );
+    const onWindows = !isMobile && /^win|windows/i.test(rawPlat);
+    const onMac = !isMobile && /^mac|darwin/i.test(rawPlat);
+
+    const TABS = {
+      shell: {
+        p: "$",
+        lines: [SH],
+        note: "Linux x86-64 & AArch64 (glibc 2.28+) · macOS 15+ Apple Silicon · no sudo · SHA-256 verified",
+        link: ["Read install.sh →", "https://rhenium-lang.org/install.sh"],
+        say: "Shell installer for Linux and macOS",
+      },
+      brew: {
+        p: "$",
+        lines: ["brew install rhenium-lang/tap/rhenium"],
+        note: "macOS 15+ Apple Silicon · Linuxbrew",
+        link: ["or .pkg & .tar.xz →", DOC + "#macos"],
+        say: "Homebrew",
+      },
+      apt: {
+        p: "$",
+        lines: [
+          "sudo install -d -m 0755 /etc/apt/keyrings",
+          "sudo curl -fsSL https://packages.rhenium-lang.org/rhenium.gpg -o /etc/apt/keyrings/rhenium.asc && sudo chmod 0644 /etc/apt/keyrings/rhenium.asc",
+          'echo "deb [signed-by=/etc/apt/keyrings/rhenium.asc] https://packages.rhenium-lang.org/apt stable main" | sudo tee /etc/apt/sources.list.d/rhenium.list >/dev/null',
+          "sudo apt-get update && sudo apt-get install -y rhenium",
+        ],
+        note: "Debian & Ubuntu · signed APT repo · amd64 & arm64",
+        link: ["Key details & direct .deb →", DOC + "#debian-and-ubuntu"],
+        say: "Debian and Ubuntu APT repository, four commands",
+      },
+      dnf: {
+        p: "$",
+        lines: [
+          "sudo curl -fsSL https://packages.rhenium-lang.org/rpm/rhenium.repo -o /etc/yum.repos.d/rhenium.repo",
+          "sudo dnf install -y rhenium",
+        ],
+        note: "Fedora · RHEL · Rocky · AlmaLinux · signed DNF repo · x86_64 & aarch64",
+        link: ["Key details & direct .rpm →", DOC + "#fedora-rhel-rocky-almalinux"],
+        say: "Fedora and RHEL family DNF repository, two commands",
+      },
+      windows: {
+        p: "PS>",
+        lines: [PS],
+        note: "PowerShell · Windows 10 1903+ & 11 x86-64 · no UAC · SHA-256 verified",
+        link: ["or .msi · Scoop · .zip →", DOC + "#windows"],
+        say: "Windows PowerShell installer",
+      },
+      source: {
+        p: "$",
+        lines: ['git clone https://github.com/rhenium-lang/rhenium && cd rhenium && make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" && ./build/bin/rheniumc --check examples/gcd.rhn'],
+        note: "GNU Make · C++17 compiler · LLVM 19–22 · no Python, no Z3",
+        link: ["Build guide →", DOC + "#building-from-source-with-gnu-make"],
+        say: "Build from source",
+      },
+      agent: {
+        p: "›",
+        lines: [
+          "Install Rhenium by running `" + (onWindows ? PS : SH) + "`. "
+          + (onWindows
+            ? "Open a new shell if `rheniumc` is not yet on PATH (`%LOCALAPPDATA%\\Rhenium\\bin`). "
+            : "Ensure `$HOME/.local/bin` is on PATH. ")
+          + "Read https://rhenium-lang.org/llms.txt, then write a bounds-proved function and verify it with `rheniumc --check`.",
+        ],
+        note: "Paste into your coding agent · installs a release, no compiler build",
+        link: ["What it reads: llms.txt →", "llms.txt"],
+        say: "Coding agent prompt",
+      },
+    };
+
+    /* explicit saved choice > OS auto-detection > static Shell default; never write storage on init */
+    let tab = onWindows ? "windows" : onMac ? "brew" : "shell";
     try {
-      const saved = localStorage.getItem("rhn.installMode");
-      if (saved === "agent" || saved === "terminal") mode = saved;
+      const saved = localStorage.getItem("rhn.installTab");
+      if (saved && Object.prototype.hasOwnProperty.call(TABS, saved)) tab = saved;
+      else if (localStorage.getItem("rhn.installMode") === "agent") tab = "agent";
     } catch { /* storage is optional */ }
 
     function renderAll() {
-      const cfg = COMMANDS[mode];
+      const cfg = TABS[tab];
       boxes.forEach(box => {
-        setPressed($$("[data-inst-tab]", box), b => b.dataset.instTab === mode);
-        const p = $("[data-inst-prompt]", box), c = $("[data-inst-code]", box);
-        if (p) p.textContent = cfg.prompt;
-        if (c) c.textContent = cfg.text;
+        setPressed($$("[data-inst-tab]", box), b => b.dataset.instTab === tab);
+        const cmd = $("[data-inst-cmd]", box), note = $("[data-inst-note]", box);
+        if (cmd) {
+          cmd.classList.toggle("is-stack", cfg.lines.length > 2);
+          cmd.replaceChildren(...cfg.lines.map(line => {
+            const c = document.createElement("code");
+            c.className = "ic";
+            c.dataset.p = cfg.p;
+            c.textContent = line;
+            return c;
+          }));
+        }
+        if (note) {
+          const a = document.createElement("a");
+          a.href = cfg.link[1];
+          a.textContent = cfg.link[0];
+          note.replaceChildren(cfg.note + " · ", a);
+        }
       });
     }
+
     boxes.forEach(box => {
+      box.classList.add("is-live");
       $$("[data-inst-tab]", box).forEach(btn => btn.addEventListener("click", () => {
-        if (mode === btn.dataset.instTab) return;
-        mode = btn.dataset.instTab;
-        try { localStorage.setItem("rhn.installMode", mode); } catch { /* optional */ }
+        const next = btn.dataset.instTab;
+        if (!Object.prototype.hasOwnProperty.call(TABS, next)) return;
+        try { localStorage.setItem("rhn.installTab", next); } catch { /* optional */ }
+        if (tab === next) return;
+        tab = next;
         renderAll();
-        announce(mode === "agent" ? "Switched to coding agent prompt" : "Switched to terminal build command");
+        announce("Showing: " + TABS[tab].say);
       }));
       const copyBtn = $("[data-inst-copy]", box);
-      if (copyBtn) copyBtn.addEventListener("click", () => copyText(COMMANDS[mode].text, copyBtn, "Copy"));
+      if (copyBtn) copyBtn.addEventListener("click", () => copyText(TABS[tab].lines.join("\n"), copyBtn, "Copy"));
     });
     renderAll();
   }

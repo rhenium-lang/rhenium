@@ -12,7 +12,7 @@ Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove e
 `wrapping { ... }` opts into modular integer arithmetic; `unsafe { ... }` allows raw pointers and foreign C calls.
 
 > [!NOTE]
-> **v0.1 · pre-stable.** Targets Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`), plus bare-metal ELF targets. Sequential code and portable SIMD ship today; structured concurrency and GPU targets are planned post-v0.1.
+> **v0.1.0 · pre-stable.** Targets Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`), plus bare-metal ELF targets. Sequential code and portable SIMD ship today; structured concurrency and GPU targets are planned post-v0.1.
 
 <!-- rhn:hero-demo -->
 
@@ -214,24 +214,45 @@ Details: [Verification Pipeline & Prover](concepts/01-prover-and-obligations.htm
 
 **Try it in your browser:** the [Playground](../playground/) runs the `rheniumc` frontend, built-in SMT solver, and isolated proof kernel in WebAssembly—break a proof, inspect a counterexample, fix it, and replay its certificate with nothing to install (verification only; install or build locally for native codegen).
 
-**Build from source** on Linux (`x86_64`, `aarch64`), macOS Apple Silicon, or Windows (`x86_64` via MSYS2 CLANG64 / MinGW64) with GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files—no external SMT solver and no Python (prebuilt release archives are also published on [GitHub Releases](https://github.com/rhenium-lang/rhenium/releases); see [Installation & Building](getting-started/installation.html)):
+**Install prebuilt binaries** on Linux (`glibc 2.28+`, `x86_64`/`aarch64`), macOS 15+ Apple Silicon, or Windows `x86_64`—no host LLVM setup, no external SMT solver, and no Python:
 
 ```bash
-# Build the toolchain
-make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+# Linux (x86_64 / aarch64) & macOS 15+ Apple Silicon (no sudo)
+curl -fsSL https://rhenium-lang.org/install.sh | sh
 
-# Prove an example without emitting machine code
-./build/bin/rheniumc --check examples/gcd.rhn
+# macOS Apple Silicon & Linuxbrew
+brew install rhenium-lang/tap/rhenium
+```
 
-# Compile and run it
-./build/bin/rheniumc -O2 examples/gcd.rhn -o /tmp/rhenium-gcd && /tmp/rhenium-gcd
+On Windows PowerShell, run `irm https://rhenium-lang.org/install.ps1 | iex` (or download the `.msi` installer). Signed APT (`packages.rhenium-lang.org/apt`) and DNF (`packages.rhenium-lang.org/rpm/rhenium.repo`) repositories, the macOS `.pkg` installer, Scoop, checksummed `.tar.xz`/`.zip` archives, and source builds are in [Installation & Building](getting-started/installation.html).
+
+Verify a standalone program, compile it, and replay its proof certificate offline (no repository checkout required; verification, `--emit-obj`, and `rhenium-verify-cert` are self-contained, while linking a standalone executable with `-o` requires a system C compiler such as `clang`/`cc`/`gcc` or Xcode Command Line Tools on macOS):
+
+```bash
+cat <<'EOF' > /tmp/hello.rhn
+module hello;
+
+pub u32 clamped_add(u32 a, u32 b)
+requires a <= 1000 && b <= 1000
+ensures result == a + b
+{
+    return a + b;
+}
+
+pub i32 main() {
+    return clamped_add(20, 22) == 42 ? 0 : 1;
+}
+EOF
+
+# Prove without emitting machine code
+rheniumc --check /tmp/hello.rhn
+
+# Compile and run
+rheniumc -O2 /tmp/hello.rhn -o /tmp/hello && /tmp/hello
 
 # Export a proof certificate and replay it offline with the standalone checker
-./build/bin/rheniumc --check --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn
-./build/bin/rhenium-verify-cert /tmp/gcd.rhcert
-
-# Format source canonically
-./build/bin/rhenium-fmt --in-place examples/gcd.rhn
+rheniumc --check --emit-certificate=/tmp/hello.rhcert /tmp/hello.rhn
+rhenium-verify-cert /tmp/hello.rhcert
 ```
 
 Compilation fails if any required obligation remains unproved. The exported certificate carries elementary witnesses that the standalone proof kernel re-checks offline, keeping proof search outside the [trusted computing base](concepts/02-proof-kernel-and-tcb.html).
@@ -259,7 +280,7 @@ You don't need to install an external solver; Rhenium includes its own in-proces
 ## Where to go next
 
 - **[Playground](../playground/)** — Break a proof, inspect a counterexample, and replay a certificate in WebAssembly.
-- **[Installation & Building](getting-started/installation.html)** — Prebuilt archives and zero-Python source builds across Linux, macOS, and Windows.
+- **[Installation & Building](getting-started/installation.html)** — Native installers (shell, Homebrew, APT, DNF, PowerShell, `.msi`, `.pkg`) and zero-Python source builds across Linux, macOS, and Windows.
 - **[Using Rhenium Libraries](getting-started/libraries.html)** — Vendor verified source folders (`stb` / Dear ImGui style) into Make, CMake, Ninja, Meson, Bazel, or Buck2.
 - **[Your First Verified Program](getting-started/first-project.html)** — Build a verified ring buffer and call it from C.
 - **[Tutorials](tutorials/01-exact-types-and-contracts.html)** — Six hands-on lessons from exact integers to portable SIMD, constant-time crypto, and C porting.

@@ -66,17 +66,17 @@ Break one line and the build stops:
 | Change `msg.len - 18` to `msg.len - 2` | `vload_bytes(u8x16, msg, 2 + n)`: `error[proof]: cannot establish that this sub-slice range is in bounds` (`n = 1, msg.len = 18`) |
 | Remove `declassify(...)` | ``error[type]: cannot branch on `secret` condition in `if` `` |
 
-## 45 libraries. 111,482 proof obligations. No runtime library.
+## 45 libraries. 113,153 proof obligations. No runtime library.
 
-[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **111,482 verification obligations** (bounds, integer overflow, shifts, division, and contracts) re-checked offline by the standalone proof kernel—proof search is not trusted (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
+[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **113,153 verification obligations** (bounds, integer overflow, shifts, division, and contracts) re-checked offline by the standalone proof kernel—proof search is not trusted (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
 
 Ten benchmarked libraries race widely shipped C and C++ implementations on the same machine, showing both leads and trails:
 
 | Library | Baseline | Rhenium leads or ties | Baseline leads |
 | --- | --- | --- | --- |
-| `decimal.f64` | `-O3 fast_float` | 4/4 · **1.33–2.56×** (1.78× gmean) | — |
-| `lz4` | `-O3 liblz4` | 4/4 · **1.05–1.11×** (block & frame) | — |
-| `json.pull` | `simdjson` | 4/5 raw · **1.07–2.07×** · 5/5 unescaped · **1.10–2.03×** | 0.88× raw on `twitter.json` |
+| `decimal.f64` | `-O3 fast_float` | 4/4 · **1.20–2.66×** | — |
+| `lz4` | `-O3 liblz4` | 4/4 · **1.00–1.09×** (block & frame; 417 MiB/s frame compression) | — |
+| `json.pull` | `simdjson` | 4/5 · **1.05–2.41×** (`canada.json` 2.41× · `canada_bbox` 1.85× · `gsoc-2018` 1.19× · `citm_catalog` 1.05×) | 0.98× raw on `twitter.json` (1,665 MiB/s) |
 | `zlib` v2 | `-O3 libdeflate` | deflate L1 **1.25×** · L6 **1.06×** · inflate tied **1.00×** | — |
 | `flac` | `libFLAC` | 9/9 · **1.10–1.50×** | — |
 | `webp` (VP8L) | `libwebp` | 6/6 · **1.00–1.33×** (ties 1, leads 5) | — |

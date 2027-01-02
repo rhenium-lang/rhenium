@@ -248,7 +248,7 @@ Across raw `export c` entry points, foreign C callers must satisfy every declare
 
 ## Libraries and benchmarks
 
-[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders; **111,482 verification obligations** re-checked offline, `0 unsafe`, `0 traps`, `43/45` zero heap allocation). Libraries are distributed as auditable source folders you copy into your own project and compile with your existing build system—no package manager and no second build system. See [Using Rhenium Libraries](getting-started/libraries.html).
+[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders; **113,153 verification obligations** re-checked offline, `0 unsafe`, `0 traps`, `43/45` zero heap allocation). Libraries are distributed as auditable source folders you copy into your own project and compile with your existing build system—no package manager and no second build system. See [Using Rhenium Libraries](getting-started/libraries.html).
 
 Matched C kernels, competitive codec suites (`decimal`, `lz4`, `zlib`, `json_pull`, `flac`, `webp`, `vorbis`, `jpeg`, `mp3`, `crypto`), raw runs, compressed-size deltas, and known trails live in [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
 

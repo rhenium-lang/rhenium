@@ -470,7 +470,7 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
       <div class="ex-head">
         <h2 class="ex-title" id="x5-h">C speed is the floor.<br>Proofs push past it.</h2>
         <div class="ex-lede">
-          <p class="thesis">45 verified libraries across 74 modules—111,482 obligations, 0 <code>unsafe</code>, 0 traps. Ten race widely shipped C and C++ implementations (<code>fast_float</code>, <code>liblz4</code>, <code>simdjson</code>, <code>libdeflate</code>, <code>libFLAC</code>, <code>libwebp</code>, <code>libvorbisfile</code>, <code>libjpeg-turbo</code>, <code>libmpg123</code>, and OpenSSL 3.5.9)—leads, ties, and trails alike. Plus matched kernels against Clang <code>-O2</code>.</p>
+          <p class="thesis">45 verified libraries across 74 modules—113,153 obligations, 0 <code>unsafe</code>, 0 traps. Ten race widely shipped C and C++ implementations (<code>fast_float</code>, <code>liblz4</code>, <code>simdjson</code>, <code>libdeflate</code>, <code>libFLAC</code>, <code>libwebp</code>, <code>libvorbisfile</code>, <code>libjpeg-turbo</code>, <code>libmpg123</code>, and OpenSSL 3.5.9)—leads, ties, and trails alike. Plus matched kernels against Clang <code>-O2</code>.</p>
           <p class="links"><a href="https://github.com/rhenium-lang/benchmarks" rel="noopener">Methodology &amp; raw data ↗</a><a href="docs/getting-started/libraries.html">All 45 libraries →</a><a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></p>
         </div>
       </div>
@@ -489,13 +489,13 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
 
         <div class="nojs fallback">
           <p class="fallback-h">Verified libraries (rhenium-lang/libs) — throughput vs baseline on x86-64-v3 (higher is faster)</p>
-          <p>45 verified libraries · 74 modules · 111,482 proof obligations verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap allocation.</p>
+          <p>45 verified libraries · 74 modules · 113,153 proof obligations verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap allocation.</p>
           <table class="plain">
             <thead><tr><th scope="col">Library</th><th scope="col">Baseline</th><th scope="col">Rhenium leads or ties</th><th scope="col">Baseline leads</th></tr></thead>
             <tbody>
-              <tr><td>decimal.f64</td><td>-O3 fast_float</td><td>4/4 · 1.33–2.56× (1.78× gmean)</td><td>—</td></tr>
-              <tr><td>lz4</td><td>-O3 liblz4</td><td>4/4 · 1.05–1.11× (block &amp; frame)</td><td>—</td></tr>
-              <tr><td>json.pull</td><td>simdjson</td><td>4/5 raw · 1.07–2.07× · 5/5 unescaped · 1.10–2.03×</td><td>0.88× raw on twitter.json</td></tr>
+              <tr><td>decimal.f64</td><td>-O3 fast_float</td><td>4/4 · 1.20–2.66×</td><td>—</td></tr>
+              <tr><td>lz4</td><td>-O3 liblz4</td><td>4/4 · 1.00–1.09× (block &amp; frame; 417 MiB/s frame compression)</td><td>—</td></tr>
+              <tr><td>json.pull</td><td>simdjson</td><td>4/5 · 1.05–2.41× (canada.json 2.41× · canada_bbox 1.85× · gsoc-2018 1.19× · citm_catalog 1.05×)</td><td>0.98× raw on twitter.json (1,665 MiB/s)</td></tr>
               <tr><td>zlib v2</td><td>-O3 libdeflate</td><td>L1 1.25× · L6 1.06× · inflate tied 1.00× (2.85× / 3.53× sys_zlib)</td><td>—</td></tr>
               <tr><td>flac</td><td>libFLAC</td><td>9/9 · 1.10–1.50×</td><td>—</td></tr>
               <tr><td>webp (VP8L)</td><td>libwebp</td><td>6/6 · 1.00–1.33× (ties 1, leads 5)</td><td>—</td></tr>

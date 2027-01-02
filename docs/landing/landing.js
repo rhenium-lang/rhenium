@@ -1952,17 +1952,18 @@
     const TARGETS = { sse2: "x86-64 (SSE2)", avx2: "AVX2", skx: "Skylake-AVX512" };
     const LIBS = [
       { id: "decimal", name: "decimal.f64", ob: "1,039 obligations · 4/4 vs -O3 fast_float", rows: [
-        { w: "4-corpus geometric mean", rival: "-O3 fast_float", x: 1.78, abs: "4/4 sweep · range 1.33×–2.56×" },
-        { w: "Top corpus", rival: "-O3 fast_float", x: 2.56, abs: "bit-exact IEEE-754" },
-        { w: "Tightest corpus", rival: "-O3 fast_float", x: 1.33, abs: "all 4 corpora > 1.3×" } ] },
+        { w: "Top corpus", rival: "-O3 fast_float", x: 2.66, abs: "bit-exact IEEE-754 · range 1.20×–2.66×" },
+        { w: "Tightest corpus", rival: "-O3 fast_float", x: 1.20, abs: "all 4 corpora ≥ 1.2×" } ] },
       { id: "lz4", name: "lz4", ob: "1,789 obligations · 4/4 vs -O3 liblz4 · Silesia-12", rows: [
-        { w: "Block & frame (upper)", rival: "-O3 liblz4", x: 1.11, abs: "4/4 block & frame compress/decompress" },
-        { w: "Block & frame (lower)", rival: "-O3 liblz4", x: 1.05, abs: "range 1.05×–1.11×" } ] },
+        { w: "Block & frame (upper)", rival: "-O3 liblz4", x: 1.09, abs: "4/4 block & frame · 417 MiB/s frame compression" },
+        { w: "Block & frame (lower)", rival: "-O3 liblz4", x: 1.00, abs: "range 1.00×–1.09×" } ] },
       { id: "json", name: "json.pull", ob: "1,893 obligations · vs simdjson Haswell AVX2", rows: [
-        { w: "Raw parse (4/5 corpora)", rival: "simdjson raw", x: 2.07, abs: "range 1.07×–2.07× across 4/5" },
-        { w: "Unescaped (5/5 corpora)", rival: "simdjson unescaped", x: 2.03, abs: "range 1.10×–2.03× across 5/5" },
-        { w: "twitter.json (raw)", rival: "simdjson raw", x: 0.88, abs: "validates escapes, surrogates & UTF-8" } ] },
-      { id: "zlib", name: "zlib v2", ob: "10,219 obligations across zlib suite · Silesia-12, 202.1 MiB", rows: [
+        { w: "canada.json (raw)", rival: "simdjson raw", x: 2.41, abs: "4/5 sweep · range 1.05×–2.41×" },
+        { w: "canada_bbox", rival: "simdjson", x: 1.85, abs: "end-to-end bounding-box scan" },
+        { w: "gsoc-2018 (raw)", rival: "simdjson raw", x: 1.19, abs: "full token scan" },
+        { w: "citm_catalog (raw)", rival: "simdjson raw", x: 1.05, abs: "full token scan" },
+        { w: "twitter.json (raw)", rival: "simdjson raw", x: 0.98, abs: "1,665 MiB/s · validates escapes, surrogates & UTF-8" } ] },
+      { id: "zlib", name: "zlib v2", ob: "11,890 obligations across zlib suite · Silesia-12, 202.1 MiB", rows: [
         { w: "Deflate v2 L1", rival: "-O3 libdeflate", x: 1.25, abs: "172 MiB/s" },
         { w: "Deflate v2 L6", rival: "-O3 libdeflate", x: 1.06, abs: "69.5 MiB/s · size +0.34%" },
         { w: "Inflate v2", rival: "-O3 libdeflate", x: 1.00, abs: "682 MiB/s · tied at 1.00×" },
@@ -2056,10 +2057,10 @@
       const groups = LIBS.filter(g => lib === "all" || g.id === lib);
       body.innerHTML = `<p class="bench-lead">45 verified libraries across 74 modules, every obligation re-checked offline by the standalone proof kernel. Ten race widely shipped C and C++ implementations—leads, ties, and trails on the same chart.</p>
         <div class="certstrip">
-          <p class="cert-big">111,482<small>proof obligations verified offline</small></p>
+          <p class="cert-big">113,153<small>proof obligations verified offline</small></p>
           <div class="cert-sum">
             <p class="cert-line"><b>45 libraries · 74 modules</b> · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap alloc</p>
-            <ul class="cert-libs"><li><b>decimal</b> 1,039</li><li><b>lz4</b> 1,789</li><li><b>json_pull</b> 1,893</li><li><b>zlib</b> 10,219</li><li><b>flac</b> 7,099</li><li><b>webp</b> 12,812</li><li><b>vorbis</b> 5,983</li><li><b>jpeg</b> 12,304</li><li><b>mp3</b> 5,054</li><li><b>crypto</b> 6,813</li><li><b>+ 35 more</b> <span>(catalog in Docs)</span></li></ul>
+            <ul class="cert-libs"><li><b>decimal</b> 1,039</li><li><b>lz4</b> 1,789</li><li><b>json_pull</b> 1,893</li><li><b>zlib</b> 11,890</li><li><b>flac</b> 7,099</li><li><b>webp</b> 12,812</li><li><b>vorbis</b> 5,983</li><li><b>jpeg</b> 12,304</li><li><b>mp3</b> 5,054</li><li><b>crypto</b> 6,813</li><li><b>+ 35 more</b> <span>(catalog in Docs)</span></li></ul>
           </div>
         </div>
         <p class="dir">Higher is faster (throughput vs baseline) <span class="dir-a" aria-hidden="true">→</span></p> <span class="pill">Log scale</span>

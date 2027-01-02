@@ -21,6 +21,9 @@ on:
       - "examples/gcd.rhn"
       - "scripts/install.sh"
       - "scripts/install.ps1"
+      - "LICENSE-APACHE"
+      - "LICENSE-MIT"
+      - "THIRD_PARTY_NOTICES.md"
       - "Makefile"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
@@ -117,6 +120,8 @@ jobs:
                 printf '  <url><loc>https://rhenium-lang.org/docs/</loc></url>\n'
               elif [ "$rel" = "playground/index.html" ]; then
                 printf '  <url><loc>https://rhenium-lang.org/playground/</loc></url>\n'
+              elif [ "$rel" = "licenses/index.html" ]; then
+                printf '  <url><loc>https://rhenium-lang.org/licenses/</loc></url>\n'
               else
                 printf '  <url><loc>https://rhenium-lang.org/%s</loc></url>\n' "$rel"
               fi

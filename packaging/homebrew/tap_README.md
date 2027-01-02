@@ -57,7 +57,7 @@ rheniumc -O2 safe_add.rhn -o safe_add && ./safe_add
 
 ## Supported Platforms
 
-Prebuilt `STATIC_LLVM=1` archives (statically linked LLVM 20 and built-in verified SMT solver; no external LLVM or Z3/cvc5 installation required; macOS arm64 binaries are signed with Apple Developer ID and notarized):
+Prebuilt `STATIC_LLVM=1` archives (statically linked LLVM — LLVM 20 on macOS arm64, LLVM 22 on Linux — and built-in verified SMT solver; no external LLVM or Z3/cvc5 installation required; macOS arm64 binaries are signed with Apple Developer ID and notarized):
 
 | Platform | Architecture | Minimum OS | Status |
 | --- | --- | --- | --- |
@@ -90,4 +90,4 @@ License and notice files (`LICENSE-APACHE`, `LICENSE-MIT`, `THIRD_PARTY_NOTICES.
 
 ## License
 
-Dual-licensed under [Apache-2.0](https://github.com/rhenium-lang/rhenium/blob/main/LICENSE-APACHE) or [MIT](https://github.com/rhenium-lang/rhenium/blob/main/LICENSE-MIT), at your option.
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Installed binary packages include `LICENSE-APACHE`, `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `$(brew --prefix rhenium)/share/doc/rhenium`.

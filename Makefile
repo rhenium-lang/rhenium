@@ -1777,8 +1777,9 @@ define DO_INSTALL_PREFIX_SH
 	stddir="$${destdir}$${prefix}/share/rhenium/std"; \
 	stdifacedir="$${stddir}/ifaces"; \
 	runtimedir="$${destdir}$${prefix}/share/rhenium/runtime"; \
-	examplesdir="$${destdir}$${prefix}/share/doc/rhenium/examples"; \
-	mkdir -p "$$bindir" "$$libdir" "$$stddir/core" "$$stdifacedir" "$$runtimedir" "$$examplesdir"; \
+	docdir="$${destdir}$${prefix}/share/doc/rhenium"; \
+	examplesdir="$${docdir}/examples"; \
+	mkdir -p "$$bindir" "$$libdir" "$$stddir/core" "$$stdifacedir" "$$runtimedir" "$$docdir" "$$examplesdir"; \
 	for bin in $(INSTALL_BINS); do \
 		"$(INSTALL)" $(INSTALLFLAGS) -m 0755 "$$bin" "$$bindir/$${bin##*/}"; \
 	done; \
@@ -1804,6 +1805,10 @@ define DO_INSTALL_PREFIX_SH
 	for f in examples/*.rhn examples/README.md; do \
 		[ -f "$$f" ] || continue; \
 		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$examplesdir/$${f##*/}"; \
+	done; \
+	for f in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md; do \
+		[ -f "$$f" ] || continue; \
+		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$docdir/$$f"; \
 	done
 endef
 
@@ -1828,6 +1833,9 @@ verify-install: all
 	test -f "$$tmp_prefix/lib/rhenium/librhenium_os_runtime.a"; \
 	test -f "$$tmp_prefix/share/rhenium/std/core/fmt.rhn"; \
 	test -f "$$tmp_prefix/share/doc/rhenium/examples/binary_search.rhn"; \
+	test -f "$$tmp_prefix/share/doc/rhenium/LICENSE-APACHE"; \
+	test -f "$$tmp_prefix/share/doc/rhenium/LICENSE-MIT"; \
+	test -f "$$tmp_prefix/share/doc/rhenium/THIRD_PARTY_NOTICES.md"; \
 	printf '%s\n' \
 		'module standalone_std_smoke;' \
 		'import std.core.fmt;' \
@@ -1872,6 +1880,7 @@ uninstall:
 	for f in std/core/*.rhn; do [ -f "$$f" ] && rm -f "$$stddir/core/$${f##*/}"; done; \
 	rm -f "$$runtimedir/rhenium_os.c" "$$runtimedir/rhenium_os.h"; \
 	for f in examples/*.rhn examples/README.md; do [ -f "$$f" ] && rm -f "$$examplesdir/$${f##*/}"; done; \
+	for f in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md; do rm -f "$${destdir}$${prefix}/share/doc/rhenium/$$f"; done; \
 	rmdir "$$stdifacedir" "$$stddir/core" "$$stddir" "$$runtimedir" "$${destdir}$${prefix}/share/rhenium" \
 		"$$examplesdir" "$${destdir}$${prefix}/share/doc/rhenium" "$$libdir" 2>/dev/null || true
 

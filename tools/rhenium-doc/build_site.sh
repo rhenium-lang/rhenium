@@ -378,6 +378,113 @@ if [[ -n "$PLAYGROUND_WASM_DIR" ]]; then
   done
 fi
 
+# 5c. Publish top-level licenses and third-party notices at `/licenses/`
+mkdir -p "$SITE_DIR/licenses"
+for lic_file in LICENSE-APACHE LICENSE-MIT; do
+  if [[ -f "$RHENIUM_ROOT/$lic_file" ]]; then
+    cp "$RHENIUM_ROOT/$lic_file" "$SITE_DIR/licenses/$lic_file"
+    cp "$RHENIUM_ROOT/$lic_file" "$SITE_DIR/licenses/${lic_file}.txt"
+    chmod 0644 "$SITE_DIR/licenses/$lic_file" "$SITE_DIR/licenses/${lic_file}.txt"
+  fi
+done
+if [[ -f "$RHENIUM_ROOT/THIRD_PARTY_NOTICES.md" ]]; then
+  sed \
+    -e 's|(docs/landing/fonts/OFL\.txt)|(/assets/fonts/OFL.txt)|g' \
+    -e 's|(tools/rhenium-doc/theme/katex/LICENSE)|(/docs/assets/katex/LICENSE)|g' \
+    -e 's|(tools/rhenium-doc/theme/katex/fonts/OFL\.txt)|(/docs/assets/katex/fonts/OFL.txt)|g' \
+    "$RHENIUM_ROOT/THIRD_PARTY_NOTICES.md" > "$SITE_DIR/licenses/THIRD_PARTY_NOTICES.md"
+  cp "$SITE_DIR/licenses/THIRD_PARTY_NOTICES.md" "$SITE_DIR/licenses/THIRD_PARTY_NOTICES.txt"
+  chmod 0644 "$SITE_DIR/licenses/THIRD_PARTY_NOTICES.md" "$SITE_DIR/licenses/THIRD_PARTY_NOTICES.txt"
+  if [[ -n "$PLAYGROUND_WASM_DIR" ]]; then
+    cp "$SITE_DIR/licenses/THIRD_PARTY_NOTICES.txt" "$SITE_DIR/playground/wasm/THIRD_PARTY_NOTICES.txt"
+    chmod 0644 "$SITE_DIR/playground/wasm/THIRD_PARTY_NOTICES.txt"
+  fi
+fi
+{
+  cat <<'EOF'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Licenses &amp; Third-Party Notices — Rhenium</title>
+<meta name="description" content="Rhenium dual license (Apache-2.0 OR MIT) and third-party copyright and license notices for rhenium-lang.org and prebuilt release binaries.">
+<link rel="canonical" href="https://rhenium-lang.org/licenses/">
+<link rel="icon" type="image/svg+xml" href="../assets/favicon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png">
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; background: #f5f2eb; color: #1a1917; font: 16px/1.6 system-ui, -apple-system, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 3rem 1.5rem 4rem; }
+  header { border-bottom: 1px solid #d9d3c7; padding-bottom: 1rem; margin-bottom: 2rem; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 1rem; }
+  header a { color: #1a1917; text-decoration: none; font-weight: 600; }
+  nav { display: flex; gap: 1rem; font-size: 0.95rem; }
+  nav a { font-weight: 400; color: #4a4741; }
+  nav a:hover, a:hover { color: #c43d25; }
+  h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 0.75rem; }
+  h2 { font-size: 1.2rem; margin: 2rem 0 0.6rem; border-top: 1px solid #e4dfd4; padding-top: 1.25rem; }
+  ul { padding-left: 1.25rem; }
+  li { margin: 0.4rem 0; }
+  a { color: #9c2b17; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+  footer { margin-top: 3rem; padding-top: 1.25rem; border-top: 1px solid #d9d3c7; font-size: 0.9rem; color: #5a564f; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <a href="../">Rhenium</a>
+    <nav aria-label="Primary">
+      <a href="../">Overview</a>
+EOF
+  if [[ -n "$PLAYGROUND_WASM_DIR" ]]; then
+    printf '      <a href="../playground/">Playground</a>\n'
+  fi
+  cat <<'EOF'
+      <a href="../docs/">Docs</a>
+      <a href="https://github.com/rhenium-lang/rhenium" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <h1>Licenses &amp; Third-Party Notices</h1>
+  <p>Rhenium is dual-licensed under the <strong>Apache License, Version 2.0</strong> or the <strong>MIT License</strong>, at your option.</p>
+
+  <h2>Rhenium Licenses</h2>
+  <ul>
+    <li><a href="./LICENSE-APACHE.txt">Apache License, Version 2.0 (<code>LICENSE-APACHE</code>)</a></li>
+    <li><a href="./LICENSE-MIT.txt">MIT License (<code>LICENSE-MIT</code>)</a></li>
+    <li><a href="./THIRD_PARTY_NOTICES.txt">Complete Third-Party Notices (<code>THIRD_PARTY_NOTICES.md</code>)</a></li>
+  </ul>
+
+  <h2>Website &amp; Documentation Assets</h2>
+  <ul>
+    <li><strong>IBM Plex Sans &amp; IBM Plex Mono</strong> (unmodified v6.4.0 WOFF fonts, SIL Open Font License 1.1) — <a href="../assets/fonts/OFL.txt"><code>/assets/fonts/OFL.txt</code></a></li>
+    <li><strong>KaTeX 0.16.45</strong> (JavaScript &amp; CSS, MIT License) — <a href="../docs/assets/katex/LICENSE"><code>/docs/assets/katex/LICENSE</code></a></li>
+    <li><strong>KaTeX Fonts</strong> (unmodified v0.16.45 WOFF2 fonts, SIL Open Font License 1.1) — <a href="../docs/assets/katex/fonts/OFL.txt"><code>/docs/assets/katex/fonts/OFL.txt</code></a></li>
+  </ul>
+EOF
+  if [[ -n "$PLAYGROUND_WASM_DIR" ]]; then
+    cat <<'EOF'
+
+  <h2>Browser Playground WebAssembly Runtime</h2>
+  <p>The <a href="../playground/">Playground</a> executes <code>rhenium_sandbox.wasm</code> and <code>rhenium_kernel.wasm</code> locally in your browser, compiled with Emscripten and linking Emscripten runtime glue (MIT / NCSA), <code>musl</code> libc (MIT), and LLVM runtime libraries (Apache-2.0 WITH LLVM-exception). Full verbatim notices are published in <a href="./THIRD_PARTY_NOTICES.txt"><code>THIRD_PARTY_NOTICES.txt</code></a> and <a href="../playground/wasm/THIRD_PARTY_NOTICES.txt"><code>/playground/wasm/THIRD_PARTY_NOTICES.txt</code></a>.</p>
+EOF
+  fi
+  cat <<'EOF'
+
+  <h2>Prebuilt Release Binaries</h2>
+  <p>Prebuilt binaries statically link LLVM and Zstandard on Linux, macOS Apple Silicon, and Windows; Linux and Windows packages also statically link zlib and platform C/C++ runtime libraries (macOS links the system <code>libz</code> and <code>libc++</code>). Every release archive and installer includes <code>LICENSE-APACHE</code>, <code>LICENSE-MIT</code>, and <a href="./THIRD_PARTY_NOTICES.txt"><code>THIRD_PARTY_NOTICES.md</code></a>.</p>
+
+  <footer>
+    Copyright &copy; 2026 Stanislav Pidhorskyi and Rhenium contributors.
+  </footer>
+</main>
+</body>
+</html>
+EOF
+} > "$SITE_DIR/licenses/index.html"
+chmod 0644 "$SITE_DIR/licenses/index.html"
+
 # 6. Mirror llms.txt (rewriting doc slugs under `docs/`) and llms-full.txt to site root
 if [[ -f "$DOCS_OUT/llms.txt" ]]; then
   sed -E 's|\(([^):/][^)]*\.md)\)|(docs/\1)|g' "$DOCS_OUT/llms.txt" > "$SITE_DIR/llms.txt"

@@ -215,6 +215,8 @@ linux_aarch64_sha="$(lookup_sha256 "$linux_aarch64_file" required)"
 
 render_formula() {
   cat <<EOF
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
 class Rhenium < Formula
   desc "Statically verified systems language for C and C++ libraries"
   homepage "https://rhenium-lang.org"
@@ -390,6 +392,7 @@ EOF
     end
     assert_predicate bin/"rhenium-lsp", :executable?
     assert_predicate bin/"rhenium-doc", :executable?
+    assert_path_exists doc/"THIRD_PARTY_NOTICES.md"
     assert_match "Usage: rhenium-c-import", shell_output("#{bin}/rhenium-c-import --help")
   end
 end

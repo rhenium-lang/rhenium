@@ -327,7 +327,7 @@ PackageName: Rhenium Toolchain
 PackageUrl: https://rhenium-lang.org/
 License: Apache-2.0 OR MIT
 LicenseUrl: https://github.com/${REPO}/blob/${TAG}/LICENSE-APACHE
-Copyright: Copyright (c) 2026 Stanislav Pidhorskyi
+Copyright: Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
 ShortDescription: Verified systems programming language and toolchain with compile-time proofs.
 Description: >-
   Rhenium is a systems programming language and compiler toolchain that proves
@@ -349,6 +349,8 @@ ReleaseNotesUrl: https://github.com/${REPO}/releases/tag/${TAG}
 Documentations:
   - DocumentLabel: Documentation
     DocumentUrl: https://rhenium-lang.org/docs/
+  - DocumentLabel: Third-Party Notices
+    DocumentUrl: https://github.com/${REPO}/blob/${TAG}/THIRD_PARTY_NOTICES.md
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0
 EOF

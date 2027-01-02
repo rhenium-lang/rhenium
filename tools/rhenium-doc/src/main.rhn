@@ -619,6 +619,28 @@ bool copy_all_theme_assets(noalias const u8[] theme_dir, noalias const u8[] out_
     if (!copy_katex_font(theme_dir, out_site, b"KaTeX_Typewriter-Regular.woff2", scratch)) {
         return false;
     }
+    if (
+        !copy_optional_theme_asset(
+            theme_dir,
+            out_site,
+            b"/katex/LICENSE",
+            b"/assets/katex/LICENSE",
+            scratch
+        )
+    ) {
+        return false;
+    }
+    if (
+        !copy_optional_theme_asset(
+            theme_dir,
+            out_site,
+            b"/katex/fonts/OFL.txt",
+            b"/assets/katex/fonts/OFL.txt",
+            scratch
+        )
+    ) {
+        return false;
+    }
     if (!copy_optional_theme_asset(theme_dir, out_site, b"/favicon.svg", b"/assets/favicon.svg", scratch)) {
         return false;
     }

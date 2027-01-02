@@ -568,7 +568,9 @@ To uninstall later, inspect installed files with:
 EOF
 
 {
-  printf 'Rhenium is dual-licensed under Apache-2.0 OR MIT, at your option.\n\n'
+  printf 'Rhenium is dual-licensed under Apache-2.0 OR MIT, at your option.\n'
+  printf 'This distribution also includes statically linked third-party software (LLVM and Zstandard). Full third-party copyright and license notices are installed in:\n'
+  printf '  %s/share/doc/rhenium/THIRD_PARTY_NOTICES.md\n\n' "$install_prefix"
   if [ -f "$stage_prefix/share/doc/rhenium/LICENSE-MIT" ]; then
     cat "$stage_prefix/share/doc/rhenium/LICENSE-MIT"
     printf '\n---\n\n'

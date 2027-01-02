@@ -219,10 +219,19 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: rhenium
 Upstream-Contact: Rhenium Maintainers <packages@rhenium-lang.org>
 Source: https://github.com/rhenium-lang/rhenium
+Comment:
+ This binary package distributes statically linked toolchain binaries
+ (STATIC_LLVM=1) that incorporate LLVM (Apache-2.0 with LLVM-exception and
+ legacy NCSA, plus embedded LLVMSupport BSD-3-Clause, BSD-2-Clause, and
+ Unicode-DFS-2015 components), Zstandard (BSD-3-Clause), zlib (Zlib), and
+ GCC runtime libraries (libstdc++/libgcc under GPL-3.0-or-later with
+ GCC-exception-3.1, compiled with Clang). Complete verbatim third-party
+ notices and license texts are installed in:
+   /usr/share/doc/rhenium/THIRD_PARTY_NOTICES.md
 
 Files: *
 Copyright: 2026 Stanislav Pidhorskyi and Rhenium contributors
-License: Apache-2.0 or MIT
+License: Apache-2.0 or Expat
  Full license texts are installed in /usr/share/doc/rhenium/LICENSE-APACHE
  and /usr/share/doc/rhenium/LICENSE-MIT.
 EOF

@@ -617,6 +617,33 @@ jobs:
             fi
           done
 
+      - name: Audit Windows static link inputs (winpthreads / libxml2)
+        run: |
+          echo "Normalized Windows LLVM --system-libs:"
+          sh packaging/windows/windows-static-llvm-flags.sh \
+            --libdir "$(llvm-config --libdir | tr -d '\r')" -- \
+            $(llvm-config --link-static --system-libs core target passes scalaropts x86 aarch64 riscv | tr -d '\r')
+          echo "=== Static symbol probe on build/bin/rheniumc.exe ==="
+          command -v llvm-nm >/dev/null 2>&1 || { echo "ERROR: llvm-nm not found" >&2; exit 1; }
+          symfile="$(mktemp)"
+          trap 'rm -f "$symfile"' EXIT
+          llvm-nm build/bin/rheniumc.exe > "$symfile"
+          if [ ! -s "$symfile" ]; then
+            echo "ERROR: llvm-nm returned no symbols for build/bin/rheniumc.exe" >&2
+            exit 1
+          fi
+          if grep -Eqi 'pthread_create|winpthread' "$symfile"; then
+            echo "Detected winpthreads symbols in rheniumc.exe (covered in THIRD_PARTY_NOTICES.md)"
+          else
+            echo "No winpthreads symbols detected in rheniumc.exe"
+          fi
+          if grep -Eqi 'xmlReadMemory|xmlParseMemory|xmlFreeDoc|xmlInitParser|xmlParseDocument' "$symfile"; then
+            echo "ERROR: libxml2 symbols detected in rheniumc.exe; add libxml2 MIT notice to THIRD_PARTY_NOTICES.md" >&2
+            exit 1
+          else
+            echo "No queried libxml2 symbols (xmlReadMemory/xmlParseMemory/xmlFreeDoc/xmlInitParser/xmlParseDocument) found in rheniumc.exe"
+          fi
+
       - name: Setup .NET 8 SDK for WiX v5 MSI build
         uses: actions/setup-dotnet@v4
         with:

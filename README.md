@@ -6,7 +6,7 @@
 
 Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds, every contract holds, and no integer overflows, the code doesn't compile—printing a concrete counterexample when available. Links straight into C and C++ with **zero runtime bounds checks** and **no runtime library**, plus offline-verifiable proof certificates.
 
-`v0.1 · pre-stable · Linux & macOS Apple Silicon · sequential & portable SIMD (structured concurrency and GPU targets planned post-v0.1).`
+`v0.1 · pre-stable · Linux, macOS Apple Silicon & Windows x86-64 · sequential & portable SIMD (structured concurrency and GPU targets planned post-v0.1).`
 
 ## Parse a framed record, compare its tag
 
@@ -148,4 +148,13 @@ Rhenium builds from source with no prebuilt binary blobs and no network access. 
 
 ## License
 
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. See [GOVERNANCE.md](GOVERNANCE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Rhenium is dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Rhenium is dual-licensed under Apache-2.0 OR MIT, without additional terms.
+
+See [GOVERNANCE.md](GOVERNANCE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for governance and third-party copyright and license notices.

@@ -247,8 +247,31 @@ pool_dir = os.path.join(apt_root, "pool", component, "r", "rhenium")
 dist_dir = os.path.join(apt_root, "dists", suite)
 arches = ("amd64", "arm64")
 
-def read_deb_control(deb_path):
-    # Parse ar archive directly in pure Python so this works with zero dpkg tools
+def open_deb_tar(name, data, deb_path):
+    if name.endswith(".xz"):
+        mode = "r:xz"
+    elif name.endswith(".gz"):
+        mode = "r:gz"
+    elif name.endswith(".zst"):
+        proc = subprocess.run(["zstd", "-dc"], input=data, check=True, capture_output=True)
+        data = proc.stdout
+        mode = "r:"
+    elif name.endswith(".tar"):
+        mode = "r:"
+    else:
+        raise RuntimeError(f"unsupported archive member {name} in {deb_path}")
+    return tarfile.open(fileobj=io.BytesIO(data), mode=mode)
+
+def read_deb_control_and_verify_licenses(deb_path):
+    # Parse ar archive directly in pure Python so this works with zero dpkg tools.
+    # Also verify mandatory license and third-party notice files are packaged.
+    ctrl_text = None
+    required_docs = {
+        "usr/share/doc/rhenium/LICENSE-APACHE",
+        "usr/share/doc/rhenium/LICENSE-MIT",
+        "usr/share/doc/rhenium/THIRD_PARTY_NOTICES.md",
+    }
+    found_docs = set()
     with open(deb_path, "rb") as f:
         magic = f.read(8)
         if magic != b"!<arch>\n":
@@ -265,24 +288,25 @@ def read_deb_control(deb_path):
             if size % 2 == 1:
                 f.read(1)
             if name.startswith("control.tar"):
-                if name.endswith(".xz"):
-                    mode = "r:xz"
-                elif name.endswith(".gz"):
-                    mode = "r:gz"
-                elif name.endswith(".zst"):
-                    proc = subprocess.run(["zstd", "-dc"], input=data, check=True, capture_output=True)
-                    data = proc.stdout
-                    mode = "r:"
-                elif name == "control.tar":
-                    mode = "r:"
-                else:
-                    raise RuntimeError(f"unsupported control archive {name} in {deb_path}")
-                with tarfile.open(fileobj=io.BytesIO(data), mode=mode) as tf:
+                with open_deb_tar(name, data, deb_path) as tf:
                     for member in tf.getmembers():
                         if member.name in ("control", "./control"):
-                            return tf.extractfile(member).read().decode("utf-8")
-                raise RuntimeError(f"control file missing inside {name} of {deb_path}")
-    raise RuntimeError(f"control.tar.* member missing in {deb_path}")
+                            ctrl_text = tf.extractfile(member).read().decode("utf-8")
+                            break
+            elif name.startswith("data.tar"):
+                with open_deb_tar(name, data, deb_path) as tf:
+                    for member in tf.getmembers():
+                        norm = member.name.lstrip("./")
+                        if norm in required_docs and member.size > 0:
+                            found_docs.add(norm)
+    if ctrl_text is None:
+        raise RuntimeError(f"control file missing inside {deb_path}")
+    missing_docs = sorted(required_docs - found_docs)
+    if missing_docs:
+        raise RuntimeError(
+            f"mandatory license/notice file(s) missing inside {deb_path}: {', '.join(missing_docs)}"
+        )
+    return ctrl_text
 
 def hash_file(path):
     h_md5 = hashlib.md5()
@@ -310,7 +334,7 @@ if os.path.isdir(pool_dir):
         full = os.path.join(pool_dir, fname)
         if not os.path.isfile(full):
             continue
-        ctrl = read_deb_control(full).strip("\n")
+        ctrl = read_deb_control_and_verify_licenses(full).strip("\n")
         arch = None
         for line in ctrl.splitlines():
             if line.startswith("Architecture:"):
@@ -418,6 +442,13 @@ if [ -s "$RPM_MANIFEST" ]; then
         exit 1
         ;;
     esac
+    rpm_files="$(rpm -qpl "$rpm_src" 2>/dev/null || true)"
+    for req_lic in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
+      if ! printf '%s\n' "$rpm_files" | grep -Fxq "/usr/share/licenses/rhenium/${req_lic}"; then
+        printf 'ERROR: mandatory %%license file /usr/share/licenses/rhenium/%s missing inside %s\n' "$req_lic" "$rpm_src" >&2
+        exit 1
+      fi
+    done
     rpm_dst="${RPM_ROOT}/${rpm_arch}/$(basename -- "$rpm_src")"
     if [ -f "$rpm_dst" ] && [ "$ALLOW_OVERWRITE" -eq 0 ]; then
       src_hdr="$(rpm -qp --qf '%{SHA256HEADER}' "$rpm_src" 2>/dev/null || true)"
@@ -522,6 +553,9 @@ sudo apt-get update &amp;&amp; sudo apt-get install -y rhenium</code></pre>
   <h2>Fedora / RHEL / Rocky / AlmaLinux (DNF / YUM)</h2>
   <pre><code>sudo curl -fsSL ${BASE_URL}/rpm/rhenium.repo -o /etc/yum.repos.d/rhenium.repo
 sudo dnf install -y rhenium</code></pre>
+
+  <h2>Licensing</h2>
+  <p>Rhenium is dual-licensed under <strong>Apache-2.0 OR MIT</strong> (<a href="https://github.com/rhenium-lang/rhenium">source repository</a>). Installed Linux packages include <code>LICENSE-APACHE</code>, <code>LICENSE-MIT</code>, and full third-party notices for statically linked components in <code>/usr/share/doc/rhenium/THIRD_PARTY_NOTICES.md</code> (and <code>/usr/share/licenses/rhenium/THIRD_PARTY_NOTICES.md</code> on RPM systems). See also <a href="https://rhenium-lang.org/licenses/">rhenium-lang.org/licenses/</a>.</p>
 </body>
 </html>
 EOF

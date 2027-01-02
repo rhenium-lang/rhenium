@@ -31,9 +31,14 @@ Name:           rhenium
 Version:        %{rhenium_version}
 Release:        %{rhenium_release}
 Summary:        Statically verified systems programming language toolchain
-License:        Apache-2.0 OR MIT
+License:        (Apache-2.0 OR MIT) AND Apache-2.0 WITH LLVM-exception AND NCSA AND BSD-3-Clause AND BSD-2-Clause AND Zlib AND Unicode-DFS-2015 AND GPL-3.0-or-later WITH GCC-exception-3.1
 URL:            https://rhenium-lang.org
 Packager:       Rhenium Maintainers <packages@rhenium-lang.org>
+
+Provides:       bundled(llvm)
+Provides:       bundled(zstd)
+Provides:       bundled(zlib)
+Provides:       bundled(libstdc++)
 
 # Universal core glibc requirement satisfied by Fedora, RHEL/Rocky/Alma 8+, and openSUSE
 Requires:       libc.so.6(GLIBC_%{rhenium_min_glibc})(64bit)
@@ -125,13 +130,13 @@ if [ -d "%{rhenium_src_dir}/examples" ]; then
   done
 fi
 
-for doc in README.md GOVERNANCE.md THIRD_PARTY_NOTICES.md; do
+for doc in README.md GOVERNANCE.md; do
   if [ -f "%{rhenium_src_dir}/${doc}" ]; then
     install -m 0644 "%{rhenium_src_dir}/${doc}" "%{buildroot}%{_docdir}/rhenium/${doc}"
   fi
 done
 
-for lic in LICENSE-APACHE LICENSE-MIT; do
+for lic in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
   if [ -f "%{rhenium_src_dir}/${lic}" ]; then
     install -m 0644 "%{rhenium_src_dir}/${lic}" "%{buildroot}%{_licensedir}/rhenium/${lic}"
     install -m 0644 "%{rhenium_src_dir}/${lic}" "%{buildroot}%{_docdir}/rhenium/${lic}"
@@ -165,6 +170,7 @@ done
 %dir %{_licensedir}/rhenium
 %license %{_licensedir}/rhenium/LICENSE-APACHE
 %license %{_licensedir}/rhenium/LICENSE-MIT
+%license %{_licensedir}/rhenium/THIRD_PARTY_NOTICES.md
 
 %changelog
 * Fri Jan 01 2027 Rhenium Maintainers <packages@rhenium-lang.org> - 0.1.0-1

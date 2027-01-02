@@ -267,9 +267,15 @@ else
   override ENABLE_C_IMPORT := $(strip $(ENABLE_C_IMPORT))
 endif
 
-# Never pass `-isystem /usr/include` (breaks GCC `#include_next <stdlib.h>`)
-LLVM_CPPFLAGS     := $(if $(filter-out /usr/include,$(LLVM_INCDIR)),-isystem $(LLVM_INCDIR))
-LIBCLANG_CPPFLAGS := $(if $(filter-out /usr/include,$(LIBCLANG_INCDIR)),-isystem $(LIBCLANG_INCDIR))
+# Never pass `-isystem` for a C standard library include directory (such as
+# `/usr/include` on Linux or `/clang64/include` / `D:/.../clang64/include` on
+# MSYS2 CLANG64): placing the C header directory ahead of `c++/v1` or `libstdc++`
+# breaks `#include_next <stdlib.h>` / `<string.h>`.
+ISYSTEM_IF_NON_SYS  = $(if $(and $(strip $(1)),$(if $(wildcard $(strip $(1))/stdio.h),,1)),-isystem $(strip $(1)))
+ISYSTEM_FROM_CFLAGS = $(foreach f,$(1),$(if $(filter -I%,$(f)),$(call ISYSTEM_IF_NON_SYS,$(patsubst -I%,%,$(f))),$(f)))
+
+LLVM_CPPFLAGS     := $(call ISYSTEM_IF_NON_SYS,$(LLVM_INCDIR))
+LIBCLANG_CPPFLAGS := $(call ISYSTEM_IF_NON_SYS,$(LIBCLANG_INCDIR))
 LLVM_RPATH        := $(if $(strip $(LLVM_LIBDIR)),$(call RPATH_FLAG,$(LLVM_LIBDIR)))
 LIBCLANG_RPATH    := $(if $(and $(filter 1,$(STATIC_LLVM)),$(filter darwin,$(HOST_OS))),,$(if $(strip $(LIBCLANG_LIBDIR)),$(call RPATH_FLAG,$(LIBCLANG_LIBDIR)),$(LLVM_RPATH)))
 
@@ -1268,7 +1274,7 @@ ifeq ($(NEED_GTEST),1)
         done))
       ifneq ($(GTEST_PREFIX_LIB),)
         GTEST_MODE     := prefix
-        GTEST_CPPFLAGS := $(if $(filter-out /usr/include,$(GTEST_DIR)/include),-isystem $(GTEST_DIR)/include)
+        GTEST_CPPFLAGS := $(call ISYSTEM_IF_NON_SYS,$(GTEST_DIR)/include)
         GTEST_LDFLAGS  := -L$(GTEST_PREFIX_LIB) $(if $(filter-out /usr/lib /usr/lib64,$(GTEST_PREFIX_LIB)),$(call RPATH_FLAG,$(GTEST_PREFIX_LIB)))
         GTEST_LDLIBS   := -lgtest_main -lgtest
       else
@@ -1283,7 +1289,7 @@ ifeq ($(NEED_GTEST),1)
   else ifeq ($(shell pkg-config --exists gtest_main 2>/dev/null && echo 1),1)
     GTEST_MODE     := pkgconfig
     GTEST_RAW_CF   := $(shell pkg-config --cflags gtest_main 2>/dev/null)
-    GTEST_CPPFLAGS := $(patsubst -I%,-isystem %,$(filter-out -I/usr/include,$(GTEST_RAW_CF)))
+    GTEST_CPPFLAGS := $(call ISYSTEM_FROM_CFLAGS,$(GTEST_RAW_CF))
     GTEST_LDLIBS   := $(shell pkg-config --libs gtest_main 2>/dev/null)
   else ifneq ($(wildcard /usr/src/googletest/googletest/src/gtest-all.cc),)
     GTEST_MODE     := source
@@ -1305,7 +1311,7 @@ ifeq ($(NEED_GTEST),1)
     ifneq ($(GTEST_SYS_INC),)
       ifneq ($(GTEST_SYS_LIB),)
         GTEST_MODE     := system
-        GTEST_CPPFLAGS := $(if $(filter-out /usr/include,$(GTEST_SYS_INC)),-isystem $(GTEST_SYS_INC))
+        GTEST_CPPFLAGS := $(call ISYSTEM_IF_NON_SYS,$(GTEST_SYS_INC))
         GTEST_LDFLAGS  := -L$(GTEST_SYS_LIB) $(if $(filter-out /usr/lib /usr/lib64,$(GTEST_SYS_LIB)),$(call RPATH_FLAG,$(GTEST_SYS_LIB)))
         GTEST_LDLIBS   := -lgtest_main -lgtest
       endif
@@ -1618,7 +1624,7 @@ ifeq ($(NEED_BENCHMARK),1)
         done))
       ifneq ($(BENCH_PREFIX_LIB),)
         BENCHMARK_MODE     := prefix
-        BENCHMARK_CPPFLAGS := $(if $(filter-out /usr/include,$(BENCHMARK_DIR)/include),-isystem $(BENCHMARK_DIR)/include)
+        BENCHMARK_CPPFLAGS := $(call ISYSTEM_IF_NON_SYS,$(BENCHMARK_DIR)/include)
         BENCHMARK_LDFLAGS  := -L$(BENCH_PREFIX_LIB) $(if $(filter-out /usr/lib /usr/lib64,$(BENCH_PREFIX_LIB)),$(call RPATH_FLAG,$(BENCH_PREFIX_LIB)))
         BENCHMARK_LDLIBS   := -lbenchmark_main -lbenchmark
       else
@@ -1630,12 +1636,12 @@ ifeq ($(NEED_BENCHMARK),1)
   else ifeq ($(shell pkg-config --exists benchmark_main 2>/dev/null && echo 1),1)
     BENCHMARK_MODE     := pkgconfig
     BENCH_RAW_CF       := $(shell pkg-config --cflags benchmark_main 2>/dev/null)
-    BENCHMARK_CPPFLAGS := $(patsubst -I%,-isystem %,$(filter-out -I/usr/include,$(BENCH_RAW_CF)))
+    BENCHMARK_CPPFLAGS := $(call ISYSTEM_FROM_CFLAGS,$(BENCH_RAW_CF))
     BENCHMARK_LDLIBS   := $(shell pkg-config --libs benchmark_main 2>/dev/null)
   else ifeq ($(shell pkg-config --exists benchmark 2>/dev/null && echo 1),1)
     BENCHMARK_MODE     := pkgconfig
     BENCH_RAW_CF       := $(shell pkg-config --cflags benchmark 2>/dev/null)
-    BENCHMARK_CPPFLAGS := $(patsubst -I%,-isystem %,$(filter-out -I/usr/include,$(BENCH_RAW_CF)))
+    BENCHMARK_CPPFLAGS := $(call ISYSTEM_FROM_CFLAGS,$(BENCH_RAW_CF))
     BENCHMARK_LDLIBS   := -lbenchmark_main $(shell pkg-config --libs benchmark 2>/dev/null)
   else ifneq ($(wildcard /usr/include/benchmark/benchmark.h),)
     BENCHMARK_MODE     := system

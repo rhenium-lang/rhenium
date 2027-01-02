@@ -316,8 +316,13 @@ namespace Rhenium
 			unsigned
 		);
 		using GEPSetNoWrapFlagsFn = void (*)(LLVMValueRef, unsigned);
+#ifdef RHENIUM_STATIC_LLVM
+		BuildGEPWithNoWrapFlagsFn LLVMBuildGEPWithNoWrapFlags = &::LLVMBuildGEPWithNoWrapFlags;
+		GEPSetNoWrapFlagsFn       LLVMGEPSetNoWrapFlags       = &::LLVMGEPSetNoWrapFlags;
+#else
 		BuildGEPWithNoWrapFlagsFn LLVMBuildGEPWithNoWrapFlags = nullptr;
 		GEPSetNoWrapFlagsFn       LLVMGEPSetNoWrapFlags       = nullptr;
+#endif
 
 	private:
 #ifndef RHENIUM_STATIC_LLVM

@@ -3020,9 +3020,10 @@ requires b > 0
 		// 3. Multi-unit `CompileFiles` MUST preserve per-unit source attribution for warnings
 		//    and errors (both when both units succeed and when a later unit fails).
 		{
-			const std::string p1 = TemporaryPath() + "_w1.rhn";
-			const std::string p2 = TemporaryPath() + "_w2.rhn";
-			const std::string p3 = TemporaryPath() + "_w3_fail.rhn";
+			const std::string p1             = TemporaryPath() + "_w1.rhn";
+			const std::string p2             = TemporaryPath() + "_w2.rhn";
+			const std::string p3             = TemporaryPath() + "_w3_fail.rhn";
+			const std::string bad_cache_file = TemporaryPath() + "_not_a_dir";
 			{
 				std::ofstream f(p1, std::ios::binary);
 				f << "module warn_u1;\npub u32 f(u32 x) requires x < 10 { return x + 1; }\n";
@@ -3035,10 +3036,16 @@ requires b > 0
 				std::ofstream f(p3, std::ios::binary);
 				f << "module warn_u3;\nimport warn_u1;\npub u32 h(u32 x) { return x + 1; }\n";
 			}
+			{
+				// A regular file as a parent path guarantees ENOTDIR even when tests run as root
+				// inside a container (e.g. manylinux release builds).
+				std::ofstream f(bad_cache_file, std::ios::binary);
+				f << "not a directory\n";
+			}
 			CompileOptions mf_opts;
 			mf_opts.check_only                       = true;
 			mf_opts.link                             = false;
-			mf_opts.proof_options.function_cache_dir = "/nonexistent/rhenium_cache_dir_xyz";
+			mf_opts.proof_options.function_cache_dir = bad_cache_file + "/sub";
 			const CompileResult mf_res               = Compiler().CompileFiles({p1, p2}, mf_opts);
 			EXPECT_FALSE(HasErrors(mf_res.diagnostics));
 			bool saw_p1_warn = false;
@@ -3071,6 +3078,7 @@ requires b > 0
 			std::remove(p1.c_str());
 			std::remove(p2.c_str());
 			std::remove(p3.c_str());
+			std::remove(bad_cache_file.c_str());
 		}
 
 		// 4. Library callers with unrecognized `--mattr` features MUST receive a structured

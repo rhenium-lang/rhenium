@@ -295,7 +295,7 @@
           if (-not (Test-Path -LiteralPath (Join-Path $installBin 'rheniumc.exe'))) {
             throw "MSI did not install rheniumc.exe into $installBin"
           }
-          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'std\core\span.rhn'))) {
+          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'std\ifaces\std.fmt.rhi'))) {
             throw "MSI did not install std/ into $installRoot\std"
           }
           $userPath = (Get-ItemProperty -Path 'HKCU:\Environment' -Name Path).Path

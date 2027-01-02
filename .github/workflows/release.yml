@@ -534,6 +534,7 @@ jobs:
           update: true
           install: >-
             make
+            diffutils
             mingw-w64-clang-x86_64-clang
             mingw-w64-clang-x86_64-llvm
             mingw-w64-clang-x86_64-lld

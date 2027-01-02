@@ -4,7 +4,9 @@
 module examples.tlv_packet;
 /// Wire frame discriminator byte.
 enum FrameKind: u8 {
-    header, data, checksum,
+    header,
+    data,
+    checksum,
 }
 
 /// Validated 4-byte TLV header; the invariant enforces protocol version 1 everywhere.

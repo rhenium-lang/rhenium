@@ -15,7 +15,10 @@ const u8[256] inverse = lut(default = invalid) {
 };
 /// Error classification for strict RFC 4648 Base64 decoding.
 enum DecodeError: u8 {
-    none, invalid_byte, invalid_padding, noncanonical_tail,
+    none,
+    invalid_byte,
+    invalid_padding,
+    noncanonical_tail,
 }
 
 /// Returns the exact Base64 encoded length in bytes for a `count`-byte input.
@@ -167,7 +170,9 @@ bool bytes_equal(const u8[] left, const u8[] right) {
 
 /// Result status for `verify_decode_alloc`, which uses fallible runtime-sized allocation.
 enum AllocCheckStatus: u8 {
-    ok, out_of_memory, mismatch,
+    ok,
+    out_of_memory,
+    mismatch,
 }
 
 /// Decodes `encoded` into a fallible runtime-sized buffer (`--no-abort-alloc` clean)

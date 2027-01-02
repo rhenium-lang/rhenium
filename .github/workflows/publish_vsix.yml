@@ -20,8 +20,10 @@ concurrency:
 
 jobs:
   publish-vsix:
-    name: Publish rhenium VSIX to Open VSX (and VS Code Marketplace if configured)
+    name: Publish rhenium VSIX to Open VSX and Visual Studio Marketplace
+    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Resolve release tag and version
         id: meta
@@ -35,22 +37,20 @@ jobs:
             echo "ERROR: release tag could not be determined" >&2
             exit 1
           fi
-          case "$TAG" in
-            v[0-9]*) VER="${TAG#v}" ;;
-            *)
-              echo "ERROR: release tag '$TAG' must start with 'v' followed by a version number" >&2
-              exit 1
-              ;;
-          esac
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: release tag '$TAG' must match vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Node.js 22
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Download and verify VSIX checksum from GitHub Release
+      - name: Download VSIX from GitHub Release and verify its SHA-256 checksum
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -78,7 +78,10 @@ jobs:
           RELEASE_VER: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          npx --yes ovsx publish --trusted-publishing "dist/rhenium-${RELEASE_VER}.vsix"
+          npx --yes ovsx@1.5.1 publish \
+            --trusted-publishing \
+            --skip-duplicate \
+            "dist/rhenium-${RELEASE_VER}.vsix"
 
       - name: Publish to Visual Studio Marketplace (if VSCE_PAT is configured)
         env:
@@ -89,7 +92,7 @@ jobs:
           if [ -n "$VSCE_PAT" ]; then
             npx --yes @vscode/vsce@3.3.2 publish \
               --packagePath "dist/rhenium-${RELEASE_VER}.vsix" \
-              -p "$VSCE_PAT"
+              --skip-duplicate
           else
-            echo "::notice::VSCE_PAT not configured; skipping VS Code Marketplace upload (Open VSX published)."
+            echo "::notice::VSCE_PAT not configured; skipping Visual Studio Marketplace upload (Open VSX published)."
           fi

@@ -6,7 +6,8 @@
 module interop.math;
 /// Enum exported across C and C++ boundaries (`uint8_t` in the C ABI; `enum class Mode` in C++).
 enum Mode: u8 {
-    off, on,
+    off,
+    on,
 }
 
 /// Wrapping 32-bit unsigned addition exported with C linkage.

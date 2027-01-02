@@ -673,13 +673,14 @@ export c++ u64 add(u32 left, u32 right) {
 }
 ```
 
-Bare `export` remains a compatibility alias for `export c`. C linkage preserves
+Bare `export` is shorthand for `export c`. C linkage preserves
 the source symbol. C++ linkage uses the GCC/Clang Itanium ABI and maps a module
 such as `interop.math` to the nested namespace `interop::math`. The compiler
 can emit a joint C/C++ header and build static or shared libraries; see
 [C and C++ exports](foreign-exports.md). Foreign callers of `export c` and
-`export c++` functions must pass defined scalar arguments and initialize
-pointed-to storage for any `out` parameter that the callee reads before writing.
+`export c++` functions must not pass uninitialized scalar values and must
+initialize the storage behind every `out` parameter.
+
 `inline` requests aggressive inlining, `noinline` suppresses inlining, `cold`
 marks an unlikely path, and `nounroll` disables both loop unrolling and
 auto-vectorization on a loop without changing semantics.
@@ -873,10 +874,11 @@ It does not inspect object representation or type-pun through a union.
 Rhenium provides first-class verified primitives for portable vectorization,
 low-level bit/carry/CLMUL arithmetic, runtime ISA multi-versioning, and
 constant-time cryptography—all usable outside `unsafe { ... }` blocks and
-lowering to native x86-64 (SSE2/SSSE3/AVX2/AVX-512/PCLMULQDQ/BMI2),
-AArch64 (NEON/PMULL/SHA2/RBIT), and RISC-V (RV64) hardware instructions
-(floating-point builtins without a baseline hardware instruction, such as
-`vfma` without FMA, may lower to standard `libm` calls like `fmaf`):
+lowering to native x86-64 (SSE2/SSSE3/AVX2/AVX-512/PCLMULQDQ/BMI2) and
+AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions, with portable scalar and
+vector expansions on other LLVM targets such as RISC-V RV64 (floating-point
+builtins without a baseline hardware instruction, such as `vfma` without FMA,
+may lower to standard `libm` calls like `fmaf`):
 
 - **Fixed-width SIMD vectors and masks**: `{u8,i8}x{8,16,32,64}`,
   `{u16,i16}x{4,8,16,32}`, `{u32,i32,f32}x{2,4,8,16}`, `{u64,i64,f64}x{2,4,8}`,
@@ -1007,7 +1009,8 @@ dynamic formatting model. Formatting arguments and placeholders are outside
 the current standard-library surface. See
 [Standard library and hosted I/O](standard-library.md).
 
-Foreign callers that violate exported `noalias` or `out`-disjointness promises
+Foreign callers that violate exported `noalias` or `out`-disjointness promises,
+or that pass uninitialized scalar arguments or uninitialized `out` storage,
 are outside safe-language semantics; Rhenium-to-Rhenium calls are checked.
 Escaped dead views, unproved out-of-bounds accesses, raw-pointer accesses
 without an approved boundary, and all other unresolved safe-language
@@ -1055,8 +1058,8 @@ Implemented and tested end to end:
   mandatory proof diagnostics;
 - `.len`, enum/union shorthand, `bits[A..B]`, verified portable wide/bit/SIMD
   intrinsics (`load_le*`, `store_le*`, `ctz*`, `clz*`, `bswap*`,
-  `bitreverse32`, `simd_mismatch_u8x16`), compile-time `cfg("NAME")` flags, and
-  compile-time `lut` arrays;
+  `bitreverse*`, `pext*`, `pdep*`, `bzhi*`, `simd_mismatch_u8x16`),
+  compile-time `cfg("NAME")` flags, and compile-time `lut` arrays;
 - hosted stdout/stderr byte writes and newline-appending `print`/`eprint`;
 - LLVM IR verification, `-O2` optimization pipeline, target CPU/feature
   selection (`--mcpu`, `--mattr`), DWARF debug info (`-g`), object emission,

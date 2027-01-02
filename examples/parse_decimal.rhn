@@ -3,7 +3,10 @@
 module examples.parse_decimal;
 /// Error status returned by `parse_decimal`.
 enum ParseError: u8 {
-    none, empty, invalid_byte, overflow,
+    none,
+    empty,
+    invalid_byte,
+    overflow,
 }
 
 /// Parses an ASCII base-10 integer into `value` without risking arithmetic overflow.

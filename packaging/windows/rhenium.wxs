@@ -52,9 +52,11 @@
             Message="A per-user installation of [ProductName] already exists at [EXISTING_USER_INSTALLDIR]. Uninstall it first before installing per-machine (ALLUSERS=1)." />
 
     <SetDirectory Id="INSTALLFOLDER"
+                  Action="SetUserInstallFolder"
                   Value="[EXISTING_USER_INSTALLDIR]"
                   Condition="NOT Installed AND NOT (ALLUSERS = 1) AND EXISTING_USER_INSTALLDIR" />
     <SetDirectory Id="INSTALLFOLDER"
+                  Action="SetMachineInstallFolder"
                   Value="[EXISTING_MACHINE_INSTALLDIR]"
                   Condition="NOT Installed AND ALLUSERS = 1 AND EXISTING_MACHINE_INSTALLDIR" />
 

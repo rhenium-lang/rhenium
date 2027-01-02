@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Portable RPM specification for Rhenium prebuilt manylinux_2_28 binaries.
 # Designed for clean installation across Fedora 38-44, RHEL/Rocky/AlmaLinux 8/9/10,

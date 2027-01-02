@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Portable Linux (manylinux_2_28, glibc <= 2.28) release build pipeline for Rhenium.
 #

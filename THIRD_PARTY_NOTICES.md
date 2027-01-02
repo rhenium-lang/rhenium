@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Rhenium is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)).
+Rhenium is dual-licensed under **Apache-2.0 OR MIT** (`Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors`; see [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE-MIT](LICENSE-MIT)).
 
 The compiler, verifier, built-in SMT solver (`src/smt/`), standard library (`std/`), JSON library (`libs/json/`), language server (`rhenium-lsp`), formatter (`rhenium-fmt`), and documentation generator (`rhenium-doc`) contain no vendored third-party C or C++ source files in this repository.
 

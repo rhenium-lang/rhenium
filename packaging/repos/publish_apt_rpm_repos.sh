@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Publish GPG-signed static APT and DNF/YUM repositories for Rhenium.
 #

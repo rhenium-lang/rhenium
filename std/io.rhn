@@ -5,7 +5,19 @@
 module std.io;
 /// Portable I/O error classification mapped from POSIX `errno` or Win32 `GetLastError()`.
 pub enum IoError: u8 {
-    invalid_arg = 1, not_found = 2, permission_denied = 3, already_exists = 4, not_directory = 5, is_directory = 6, name_too_long = 7, bad_handle = 8, buffer_too_small = 9, no_space = 10, resource_exhausted = 11, unsupported = 12, io_error = 13,
+    invalid_arg = 1,
+    not_found = 2,
+    permission_denied = 3,
+    already_exists = 4,
+    not_directory = 5,
+    is_directory = 6,
+    name_too_long = 7,
+    bad_handle = 8,
+    buffer_too_small = 9,
+    no_space = 10,
+    resource_exhausted = 11,
+    unsupported = 12,
+    io_error = 13,
 }
 
 /// Linear file handle enforcing cooperative single-owner cleanup via `close(file)`.

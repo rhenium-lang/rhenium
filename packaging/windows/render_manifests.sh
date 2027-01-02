@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 #
 # Render Scoop (`rhenium.json`) and WinGet multi-file manifests (schema 1.9.0)
@@ -327,7 +327,7 @@ PackageName: Rhenium Toolchain
 PackageUrl: https://rhenium-lang.org/
 License: Apache-2.0 OR MIT
 LicenseUrl: https://github.com/${REPO}/blob/${TAG}/LICENSE-APACHE
-Copyright: Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+Copyright: Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 ShortDescription: Verified systems programming language and toolchain with compile-time proofs.
 Description: >-
   Rhenium is a systems programming language and compiler toolchain that proves

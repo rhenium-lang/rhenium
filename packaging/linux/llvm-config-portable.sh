@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Portable Linux llvm-config wrapper for self-contained STATIC_LLVM=1 builds.
 #

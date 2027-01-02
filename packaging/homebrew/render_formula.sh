@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Render Formula/rhenium.rb for rhenium-lang/homebrew-tap from a release version
 # and its SHA256SUMS.txt manifest.
@@ -216,7 +216,7 @@ linux_aarch64_sha="$(lookup_sha256 "$linux_aarch64_file" required)"
 render_formula() {
   cat <<EOF
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 class Rhenium < Formula
   desc "Statically verified systems language for C and C++ libraries"
   homepage "https://rhenium-lang.org"

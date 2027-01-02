@@ -1,0 +1,95 @@
+name: Publish VS Code Extension (.vsix)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-vsix-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-vsix:
+    name: Publish rhenium VSIX to Open VSX (and VS Code Marketplace if configured)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release tag and version
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "ERROR: release tag could not be determined" >&2
+            exit 1
+          fi
+          case "$TAG" in
+            v[0-9]*) VER="${TAG#v}" ;;
+            *)
+              echo "ERROR: release tag '$TAG' must start with 'v' followed by a version number" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download and verify VSIX checksum from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VSIX="rhenium-${RELEASE_VER}.vsix"
+          gh release download "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist \
+            --pattern "$VSIX" \
+            --pattern "SHA256SUMS.txt"
+          test -s "dist/$VSIX"
+          test -s "dist/SHA256SUMS.txt"
+          (
+            cd dist
+            awk -v f="$VSIX" '$2 == f || $2 == ("*" f) { print }' SHA256SUMS.txt > vsix.sha256
+            test -s vsix.sha256
+            sha256sum -c vsix.sha256
+          )
+
+      - name: Publish to Open VSX Registry (Trusted Publishing)
+        env:
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          npx --yes ovsx publish --trusted-publishing "dist/rhenium-${RELEASE_VER}.vsix"
+
+      - name: Publish to Visual Studio Marketplace (if VSCE_PAT is configured)
+        env:
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VSCE_PAT" ]; then
+            npx --yes @vscode/vsce@3.3.2 publish \
+              --packagePath "dist/rhenium-${RELEASE_VER}.vsix" \
+              -p "$VSCE_PAT"
+          else
+            echo "::notice::VSCE_PAT not configured; skipping VS Code Marketplace upload (Open VSX published)."
+          fi

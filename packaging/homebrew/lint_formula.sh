@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Strict offline validator and Homebrew style/audit linter for Formula/rhenium.rb.
 # Portable across POSIX sh (dash/bash/BSD sh) and awk (mawk 1.3.4 / gawk / BSD awk).

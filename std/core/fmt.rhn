@@ -4,7 +4,9 @@ module std.core.fmt;
 import std.core.buf;
 /// Error codes returned by decimal and hexadecimal integer parsers.
 pub enum ParseError: u8 {
-    empty = 1, invalid_char = 2, overflow = 3,
+    empty = 1,
+    invalid_char = 2,
+    overflow = 3,
 }
 
 /// Non-discardable result of parsing an unsigned 64-bit integer.

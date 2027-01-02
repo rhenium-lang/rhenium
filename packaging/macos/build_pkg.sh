@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Build a macOS Apple Silicon (.pkg) product archive for Rhenium using
 # `pkgbuild` + `productbuild`, with first-class Developer ID code signing,

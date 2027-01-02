@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Generate multi-resolution Windows .ico from Rhenium's Direction A mark.
 

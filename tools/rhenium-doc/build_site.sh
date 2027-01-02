@@ -476,7 +476,7 @@ EOF
   <p>Prebuilt binaries statically link LLVM and Zstandard on Linux, macOS Apple Silicon, and Windows; Linux and Windows packages also statically link zlib and platform C/C++ runtime libraries (macOS links the system <code>libz</code> and <code>libc++</code>). Every release archive and installer includes <code>LICENSE-APACHE</code>, <code>LICENSE-MIT</code>, and <a href="./THIRD_PARTY_NOTICES.txt"><code>THIRD_PARTY_NOTICES.md</code></a>.</p>
 
   <footer>
-    Copyright &copy; 2026 Stanislav Pidhorskyi and Rhenium contributors.
+    Copyright &copy; 2026-2027 Stanislav Pidhorskyi and Rhenium contributors.
   </footer>
 </main>
 </body>

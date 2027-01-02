@@ -837,6 +837,39 @@ namespace Rhenium
 			return offsets;
 		}
 
+		std::vector<std::size_t> CollectEnumBraces(
+			const std::vector<Token>& tokens,
+			const Module&             module
+		)
+		{
+			std::vector<std::size_t> offsets;
+			for (const auto& declaration: module.declarations)
+			{
+				if (!declaration->enumeration)
+					continue;
+				const SourceSpan& span = declaration->enumeration->span;
+				auto it = std::lower_bound(
+					tokens.begin(),
+					tokens.end(),
+					span.begin.offset,
+					[](const Token& tok, std::size_t offset)
+					{
+						return tok.span.begin.offset < offset;
+					}
+				);
+				for (; it != tokens.end() && it->span.begin.offset < span.end.offset; ++it)
+				{
+					if (it->kind == TokenKind::LeftBrace)
+					{
+						offsets.push_back(it->span.begin.offset);
+						break;
+					}
+				}
+			}
+			std::sort(offsets.begin(), offsets.end());
+			return offsets;
+		}
+
 		const FunctionDecl* ConsumeFunctionBody(
 			const Module& module,
 			std::size_t&  declaration_index,
@@ -931,9 +964,11 @@ namespace Rhenium
 		const std::vector<ParenMetrics> paren_metrics       = ComputeParenMetrics(tokens);
 		const std::vector<SourceSpan>   type_spans          = MergeTypeSpans(CollectTypeSpans(module));
 		const std::vector<std::size_t>  label_colons        = CollectLabelColons(module);
+		const std::vector<std::size_t>  enum_braces         = CollectEnumBraces(tokens, module);
 		const InlineBraces              inline_braces       = CollectInlineBraces(source, tokens, max_line_length, module);
 		std::vector<bool>               brace_is_inline;
 		std::vector<bool>               brace_is_multiline_init;
+		std::vector<bool>               brace_is_enum;
 		std::size_t                     type_span_cursor    = 0;
 		TokenKind                       previous            = TokenKind::End;
 		bool                            previous_in_type    = false;
@@ -999,6 +1034,8 @@ namespace Rhenium
 					brace_is_inline.pop_back();
 				if (!brace_is_multiline_init.empty())
 					brace_is_multiline_init.pop_back();
+				if (!brace_is_enum.empty())
+					brace_is_enum.pop_back();
 				if (is_inline)
 				{
 					if (previous != TokenKind::LeftBrace)
@@ -1037,6 +1074,7 @@ namespace Rhenium
 						writer.Space();
 					brace_is_inline.push_back(true);
 					brace_is_multiline_init.push_back(false);
+					brace_is_enum.push_back(false);
 					previous              = token.kind;
 					previous_inline_brace = true;
 					previous_in_type      = false;
@@ -1069,8 +1107,14 @@ namespace Rhenium
 					writer.NewLine();
 				writer.IncreaseIndent();
 				++brace_depth;
+				const bool is_enum = std::binary_search(
+					enum_braces.begin(),
+					enum_braces.end(),
+					token.span.begin.offset
+				);
 				brace_is_inline.push_back(false);
 				brace_is_multiline_init.push_back(is_multiline_init);
+				brace_is_enum.push_back(is_enum);
 				previous              = token.kind;
 				previous_inline_brace = false;
 				previous_in_type      = false;
@@ -1141,6 +1185,20 @@ namespace Rhenium
 						writer.SetContinuationIndent(capped_cont(wrapped_depth));
 					else
 						writer.NewLine(false, capped_cont(wrapped_depth));
+				}
+				else if (!brace_is_enum.empty() && brace_is_enum.back() && parentheses.empty())
+				{
+					if (tok_index + 1 >= tokens.size()
+					    || !EmitSameLineTrailingComment(
+							writer,
+							tokens[tok_index + 1].leading_trivia,
+							tokens[tok_index + 1].kind == TokenKind::End
+						))
+					{
+						if (tok_index + 1 < tokens.size()
+						    && tokens[tok_index + 1].kind != TokenKind::RightBrace)
+							writer.NewLine();
+					}
 				}
 				else if (!brace_is_multiline_init.empty() && brace_is_multiline_init.back()
 				         && tok_index + 1 < tokens.size()

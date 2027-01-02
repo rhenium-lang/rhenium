@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Build a native Debian/Ubuntu .deb package for Rhenium (amd64 or arm64).
 #
@@ -230,7 +230,7 @@ Comment:
    /usr/share/doc/rhenium/THIRD_PARTY_NOTICES.md
 
 Files: *
-Copyright: 2026 Stanislav Pidhorskyi and Rhenium contributors
+Copyright: 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 License: Apache-2.0 or Expat
  Full license texts are installed in /usr/share/doc/rhenium/LICENSE-APACHE
  and /usr/share/doc/rhenium/LICENSE-MIT.

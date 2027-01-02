@@ -5,7 +5,13 @@
 module std.os;
 /// Portable OS query error codes.
 pub enum OsError: u8 {
-    invalid_arg = 1, out_of_range = 2, not_found = 3, buffer_too_small = 4, invalid_encoding = 5, not_initialized = 6, system_error = 7,
+    invalid_arg = 1,
+    out_of_range = 2,
+    not_found = 3,
+    buffer_too_small = 4,
+    invalid_encoding = 5,
+    not_initialized = 6,
+    system_error = 7,
 }
 
 /// Non-discardable status returned by `std.os` operations.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-# Copyright (c) 2026 Stanislav Pidhorskyi and Rhenium contributors
+# Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors
 #
 # Turnkey macOS signing, notarization, `.pkg` packaging, and Homebrew tap
 # automation snippets for `rhenium-lang/rhenium`.

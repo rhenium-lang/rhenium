@@ -1704,13 +1704,20 @@ namespace Rhenium
 				bool                                            is_range_element = false;
 				std::string                                     range_global_key;
 				std::optional<std::uint64_t>                    const_u64_value;
-				bool                                            is_tail_slice   = false;
-				const void*                                     tail_symbol     = nullptr;
-				LLVMValueRef                                    tail_init_ptr   = nullptr;
-				LLVMValueRef                                    tail_init_len   = nullptr;
-				LLVMValueRef                                    tail_end_ptr    = nullptr;
-				LLVMValueRef                                    tail_init_store = nullptr;
+				const Expr*                                     const_init_expr        = nullptr;
+				bool                                            const_init_in_wrapping = false;
+				bool                                            is_tail_slice          = false;
+				const void*                                     tail_symbol            = nullptr;
+				LLVMValueRef                                    tail_init_ptr          = nullptr;
+				LLVMValueRef                                    tail_init_len          = nullptr;
+				LLVMValueRef                                    tail_end_ptr           = nullptr;
+				LLVMValueRef                                    tail_init_store        = nullptr;
 				std::unordered_map<std::uint64_t, LLVMValueRef> tail_limits;
+				bool                                            is_index_cursor        = false;
+				bool                                            index_cursor_is_const  = false;
+				const void*                                     index_cursor_slice_sym = nullptr;
+				LLVMValueRef                                    index_cursor_base_ptr  = nullptr;
+				LLVMValueRef                                    index_cursor_len       = nullptr;
 			};
 
 			struct ConstArrayRangeInfo
@@ -2957,6 +2964,10 @@ namespace Rhenium
 
 			LLVMMetadataRef CreateNoUnrollLoopMetadata()
 			{
+				// `nounroll` keeps hot tail/scalar/scatter loops compact and unexpanded:
+				// disable both loop unrolling and loop auto-vectorization (prevents LLVM
+				// from hoisting scatter-loop vector constants into caller prologues and
+				// spilling them across hot calls). SLP and loop-idiom remain unaffected.
 				LLVMMetadataRef temp = LLVM().LLVMTemporaryMDNode(m_context.get(), nullptr, 0);
 				LLVMMetadataRef disable_str = LLVM().LLVMMDStringInContext2(
 					m_context.get(),
@@ -2965,10 +2976,59 @@ namespace Rhenium
 				);
 				LLVMMetadataRef disable_node =
 					LLVM().LLVMMDNodeInContext2(m_context.get(), &disable_str, 1);
-				LLVMMetadataRef ops[2]  = {temp, disable_node};
-				LLVMMetadataRef loop_id = LLVM().LLVMMDNodeInContext2(m_context.get(), ops, 2);
+				LLVMTypeRef     i1_ty       = LLVM().LLVMInt1TypeInContext(m_context.get());
+				LLVMMetadataRef vec_ops[2]  = {
+                    LLVM().LLVMMDStringInContext2(
+                        m_context.get(), "llvm.loop.vectorize.enable", 26
+                    ),
+                    LLVM().LLVMValueAsMetadata(LLVM().LLVMConstInt(i1_ty, 0, false)),
+                };
+				LLVMMetadataRef vec_node =
+					LLVM().LLVMMDNodeInContext2(m_context.get(), vec_ops, 2);
+				LLVMMetadataRef ops[3]  = {temp, disable_node, vec_node};
+				LLVMMetadataRef loop_id = LLVM().LLVMMDNodeInContext2(m_context.get(), ops, 3);
 				LLVM().LLVMMetadataReplaceAllUsesWith(temp, loop_id);
 				return loop_id;
+			}
+
+			LLVMValueRef BuildInBoundsNUWGEP2(
+				LLVMTypeRef   elem_ty,
+				LLVMValueRef  base_ptr,
+				LLVMValueRef* indices,
+				unsigned      num_indices,
+				const char*   name,
+				bool          allow_nuw = true
+			)
+			{
+				// Soundness gate for `inbounds nuw`: safe non-unsafe function, non-zero ABI
+				// element size, caller guarantees unsigned non-negative index zero-extended
+				// to pointer index width and bounds-proved access/endpoint.
+				constexpr unsigned kGEPFlagInBoundsNUW = (1u << 0) | (1u << 2);
+				const bool         use_nuw =
+					allow_nuw && !m_current_function_has_unsafe && elem_ty != nullptr
+					&& LLVM().LLVMABISizeOfType(m_target_data.get(), elem_ty) > 0;
+				if (use_nuw && LLVM().LLVMBuildGEPWithNoWrapFlags != nullptr)
+					return LLVM().LLVMBuildGEPWithNoWrapFlags(
+						m_builder.get(),
+						elem_ty,
+						base_ptr,
+						indices,
+						num_indices,
+						name,
+						kGEPFlagInBoundsNUW
+					);
+				LLVMValueRef gep = LLVM().LLVMBuildInBoundsGEP2(
+					m_builder.get(),
+					elem_ty,
+					base_ptr,
+					indices,
+					num_indices,
+					name
+				);
+				if (use_nuw && LLVM().LLVMGEPSetNoWrapFlags != nullptr && gep != nullptr
+				    && LLVM().LLVMIsAInstruction(gep) != nullptr)
+					LLVM().LLVMGEPSetNoWrapFlags(gep, kGEPFlagInBoundsNUW);
+				return gep;
 			}
 
 			void AttachLoopMetadata(LLVMValueRef br_inst, LLVMMetadataRef loop_md)
@@ -3445,6 +3505,66 @@ namespace Rhenium
 				return slice;
 			}
 
+			void AddValueAttribute(
+				LLVMValueRef  function,
+				unsigned      index,
+				const char*   name,
+				std::uint64_t val
+			)
+			{
+				const unsigned kind = LLVM().LLVMGetEnumAttributeKindForName(
+					name,
+					std::char_traits<char>::length(name)
+				);
+				if (kind != 0)
+					LLVM().LLVMAddAttributeAtIndex(
+						function,
+						index,
+						LLVM().LLVMCreateEnumAttribute(m_context.get(), kind, val)
+					);
+			}
+
+			void AddCallValueAttribute(
+				LLVMValueRef  call,
+				unsigned      index,
+				const char*   name,
+				std::uint64_t val
+			)
+			{
+				const unsigned kind = LLVM().LLVMGetEnumAttributeKindForName(
+					name,
+					std::char_traits<char>::length(name)
+				);
+				if (kind != 0)
+					LLVM().LLVMAddCallSiteAttribute(
+						call,
+						index,
+						LLVM().LLVMCreateEnumAttribute(m_context.get(), kind, val)
+					);
+			}
+
+			void AddCapturesNoneAttribute(LLVMValueRef function, unsigned index)
+			{
+				// LLVM 21+ replaced `nocapture` with `captures(none)` (`captures` enum val 0).
+				const unsigned cap_kind = LLVM().LLVMGetEnumAttributeKindForName("captures", 8);
+				if (cap_kind != 0)
+				{
+					LLVM().LLVMAddAttributeAtIndex(
+						function,
+						index,
+						LLVM().LLVMCreateEnumAttribute(m_context.get(), cap_kind, 0)
+					);
+					return;
+				}
+				const unsigned nocap_kind = LLVM().LLVMGetEnumAttributeKindForName("nocapture", 9);
+				if (nocap_kind != 0)
+					LLVM().LLVMAddAttributeAtIndex(
+						function,
+						index,
+						LLVM().LLVMCreateEnumAttribute(m_context.get(), nocap_kind, 0)
+					);
+			}
+
 			void AddAttribute(LLVMValueRef function, unsigned index, const char* name)
 			{
 				const unsigned kind = LLVM().LLVMGetEnumAttributeKindForName(
@@ -3700,6 +3820,7 @@ namespace Rhenium
 							LLVM().LLVMSetLinkage(value, LLVMExternalLinkage);
 						}
 						m_globals.emplace(key, value);
+						m_const_globals.insert(key);
 						if (initializer)
 							m_global_initializers.emplace(key, initializer);
 						if (global.value)
@@ -3749,6 +3870,7 @@ namespace Rhenium
 					if (!global.is_pub)
 						LLVM().LLVMSetLinkage(value, LLVMInternalLinkage);
 					m_globals.emplace(global.name, value);
+					m_const_globals.insert(global.name);
 					m_global_initializers.emplace(global.name, initializer);
 					if (auto bits = EvaluateConstantBits(*global.value, symbol->second.type))
 						m_global_int_values.emplace(global.name, *bits);
@@ -4689,6 +4811,18 @@ namespace Rhenium
 						LLVM().LLVMSetValueName2(sret_param, "__sret", 6);
 						AddAttribute(value, llvm_index + 1, "noalias");
 						AddAttribute(value, llvm_index + 1, "nonnull");
+						LLVMTypeRef         sret_ll_ty = LowerType(symbol.return_type);
+						const std::uint64_t sret_sz =
+							LLVM().LLVMABISizeOfType(m_target_data.get(), sret_ll_ty);
+						const std::uint64_t sret_al =
+							LLVM().LLVMABIAlignmentOfType(m_target_data.get(), sret_ll_ty);
+						if (sret_sz > 0)
+						{
+							AddValueAttribute(value, llvm_index + 1, "dereferenceable", sret_sz);
+							if (sret_al > 1)
+								AddValueAttribute(value, llvm_index + 1, "align", sret_al);
+							AddAttribute(value, llvm_index + 1, "writable");
+						}
 						++llvm_index;
 					}
 					for (std::size_t param_index = 0; param_index < symbol.parameters.size();
@@ -4703,14 +4837,55 @@ namespace Rhenium
 						);
 						if (parameter.noalias)
 							AddAttribute(value, llvm_index + 1, "noalias");
+						if (parameter.out && !function.is_extern)
+						{
+							LLVMTypeRef         out_ll_ty = LowerType(parameter.type);
+							const std::uint64_t out_sz =
+								LLVM().LLVMABISizeOfType(m_target_data.get(), out_ll_ty);
+							const std::uint64_t out_al =
+								LLVM().LLVMABIAlignmentOfType(m_target_data.get(), out_ll_ty);
+							if (out_sz > 0)
+							{
+								AddAttribute(value, llvm_index + 1, "nonnull");
+								if (!symbol.is_unsafe)
+								{
+									AddValueAttribute(
+										value, llvm_index + 1, "dereferenceable", out_sz
+									);
+									if (out_al > 1)
+										AddValueAttribute(value, llvm_index + 1, "align", out_al);
+								}
+							}
+						}
 						if (PassParamByPointer(symbol, parameter))
 						{
 							AddAttribute(value, llvm_index + 1, "readonly");
 							AddAttribute(value, llvm_index + 1, "nonnull");
+							LLVMTypeRef         p_ll_ty = LowerType(parameter.type);
+							const std::uint64_t p_sz =
+								LLVM().LLVMABISizeOfType(m_target_data.get(), p_ll_ty);
+							const std::uint64_t p_al =
+								LLVM().LLVMABIAlignmentOfType(m_target_data.get(), p_ll_ty);
+							if (p_sz > 0 && !symbol.is_unsafe)
+							{
+								AddValueAttribute(value, llvm_index + 1, "dereferenceable", p_sz);
+								if (p_al > 1)
+									AddValueAttribute(value, llvm_index + 1, "align", p_al);
+							}
 						}
 						else if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
+						{
 							if (const char* extension = ExtensionAttribute(parameter.type))
 								AddAttribute(value, llvm_index + 1, extension);
+							// Safe non-extern Rhenium functions (including `export c` / `export c++`
+							// entrypoints) follow the Clang-compatible by-value scalar argument ABI
+							// contract: callers must pass defined scalar values (no `undef`/`poison`).
+							if (!function.is_extern && !symbol.is_unsafe
+							    && (parameter.type.IsInteger() || parameter.type.IsFloat()
+							        || parameter.type.kind == Type::Kind::Bool
+							        || parameter.type.kind == Type::Kind::Enum))
+								AddAttribute(value, llvm_index + 1, "noundef");
+						}
 						if (!parameter.out && parameter.type.kind == Type::Kind::Slice
 						    && parameter.type.is_const)
 							AddAttribute(value, llvm_index + 1, "readonly");
@@ -4733,6 +4908,21 @@ namespace Rhenium
 							AddAttribute(value, LLVMAttributeFunctionIndex, "minsize");
 						if (IsX86Target() && IsBareMetalTarget())
 							AddAttribute(value, LLVMAttributeFunctionIndex, "noredzone");
+						// Prevent LLVM's LoopIdiomRecognize / MemCpyOpt from synthesizing
+						// undeclared external libc `memcpy`/`memmove` PLT calls out of verified
+						// copy loops (preserves freestanding / zero-dependency `check-symbols`
+						// libraries like `libs/jpeg`, while LoopVectorize still emits inline
+						// SIMD loops).
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							value,
+							"no-builtin-memcpy",
+							""
+						);
+						LLVM().LLVMAddTargetDependentFunctionAttr(
+							value,
+							"no-builtin-memmove",
+							""
+						);
 					}
 					if (!symbol.is_imported && !function.is_extern && !m_resolved_cpu.empty()
 					    && m_resolved_cpu != "generic")
@@ -5332,6 +5522,8 @@ namespace Rhenium
 						has_goto_or_label = true;
 						return;
 					}
+					if (s->kind == Stmt::Kind::Assert)
+						return;  // Proof-only statement; erased at codegen.
 					if (s->kind == Stmt::Kind::Variable && !s->is_const && s->expression
 					    && !s->array_extent)
 					{
@@ -5380,6 +5572,983 @@ namespace Rhenium
 				{
 					if (disqualified.count(sym) == 0 && tail_updates[sym] >= 1)
 						out_tail_vars.insert(sym);
+				}
+			}
+
+			// Proof-backed slice-index pointer-cursor lowering.
+			// Promotes a non-escaped `usize` cursor `cur` (and immutable `const usize`
+			// derived locals `op = cur + d`, `out0 = op + k`, etc.) that exclusively
+			// indexes a single mutable `u8[]` slice parameter `S` into a direct `ptr`
+			// cursor `%dp = gep i8, %S.ptr, cur`, eliminating `%S.ptr` and `%S.len`
+			// register pressure inside hot loops.
+			//
+			// Soundness invariants:
+			//   - All cursor initialization and updates use plain `gep i8` (no `inbounds`,
+			//     no `nuw`), giving exact 64-bit modular arithmetic for all 2^64 bit patterns.
+			//   - Fallback integer reads emit `sub i64 (ptrtoint %dp), (ptrtoint %S.ptr)`
+			//     (no `nuw`/`nsw`), recovering the exact original `u64` unconditionally.
+			//   - Element addressing `S[cur + k]` uses `inbounds nuw` only outside `wrapping`
+			//     blocks (where verifier proved `cur + k` non-overflowing & in-bounds, so
+			//     `0 <= cur <= cur + k <= S.len`); `S[cur - d]` always uses plain `gep i8`
+			//     (no `inbounds`) so out-of-range intermediate `cur` can never produce poison.
+			//   - Pointer comparison `cur <= lim` / `cur < lim` (`icmp ule/ult ptr`) is
+			//     emitted only inside `while` loop conditions whose kernel-verified
+			//     `invariant` explicitly proves `cur <= S.len` and whose `lim` is syntactically
+			//     proved `0 <= lim <= S.len` and invariant across the loop.
+			//   - C-style `for` loop initializer variables are excluded so counted-loop
+			//     integer induction lowering never reads a pointer cursor slot as `i64`.
+			void AnalyzeSliceIndexCursors(const FunctionDecl& function)
+			{
+				m_index_cursor_vars.clear();
+				m_index_cursor_ptr_cmps.clear();
+				const Stmt* body = function.body.get();
+				if (!body || !m_current_symbol || m_di_builder || m_current_function_has_unsafe
+				    || !m_semantics.proof_complete)
+					return;
+				LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+				if (LLVM().LLVMABISizeOfType(m_target_data.get(), ptr_ty) != 8)
+					return;
+
+				// Restrict pointer-cursor promotion to mutable `u8[]` output slice
+				// parameters (`!p.type.is_const`): read-only `const u8[]` streaming
+				// readers already have `AnalyzeTailSliceCursors` (`sp = sp[step..sp.len]`),
+				// while short `const u8[]` byte-scanning loops (`while (p < win.len)`)
+				// rely on integer SCEV trip counts for LLVM loop unrolling. Mutable
+				// `u8[]` output buffers (e.g. LZ77/DEFLATE decoders needing backward
+				// lookback `dst[out0 - dist]`) cannot use tail-slices and benefit directly
+				// from eliminating `dst.ptr` + `dst.len` register pressure.
+				std::unordered_set<const void*> mutable_u8_slice_params;
+				std::unordered_set<const void*> immutable_usize_params;
+				std::unordered_set<const void*> out_param_syms;
+				for (const ParameterSymbol& p: m_current_symbol->parameters)
+				{
+					if (p.out && p.symbol)
+						out_param_syms.insert(p.symbol);
+					if (!p.out && !p.type.is_const && p.symbol
+					    && p.type.kind == Type::Kind::Slice && p.type.element
+					    && p.type.element->kind == Type::Kind::Integer
+					    && p.type.element->bit_width == 8 && !p.type.is_secret
+					    && !p.type.element->is_secret)
+						mutable_u8_slice_params.insert(p.symbol);
+					else if (!p.out && p.symbol && p.type.kind == Type::Kind::Integer
+					         && !p.type.is_signed && p.type.bit_width == 64 && !p.type.is_secret)
+						immutable_usize_params.insert(p.symbol);
+				}
+				if (mutable_u8_slice_params.empty())
+					return;
+
+				bool                            has_goto_or_label = false;
+				std::unordered_set<const void*> disqualified;
+				std::unordered_set<const void*> disqualified_slices;
+				std::unordered_set<const void*> mutable_usize_vars;
+				std::unordered_map<const void*, const Stmt*> var_decls;
+				std::unordered_map<const void*, std::vector<const Stmt*>> var_assigns;
+				std::unordered_set<const void*> updated_in_loop;
+				std::unordered_set<const void*> has_non_cursor_assign;
+				std::unordered_set<const void*> cast_to_narrow_int;
+				std::unordered_set<const Expr*> allowed_cursor_sub_exprs;
+				std::unordered_set<const void*> used_in_loop_int_arith;
+
+				// Track which `const usize d = base (+|-) delta` locals derive from which base.
+				struct DerivedCandidate
+				{
+					const void* sym      = nullptr;
+					const void* base_sym = nullptr;
+				};
+				std::vector<DerivedCandidate> derived_candidates;
+
+				// Track `S[idx]` / `load_le*(S, idx)` / `vload*(..., S, idx)` accesses:
+				// maps index root symbol -> set of slice/array symbols indexed by it.
+				struct SliceAccessSite
+				{
+					const void* slice_sym = nullptr;
+					const Expr* idx_expr  = nullptr;
+					bool        in_loop   = false;
+				};
+				std::vector<SliceAccessSite> slice_accesses;
+				std::vector<const Stmt*>     while_stmts;
+
+				auto is_usize_type = [](const Type& t) -> bool
+				{
+					return t.kind == Type::Kind::Integer && !t.is_signed && t.bit_width == 64
+					    && !t.is_secret;
+				};
+
+				auto is_builtin_hint = [&](const Expr* e) -> bool
+				{
+					return e && e->kind == Expr::Kind::Call && e->first
+					    && e->first->kind == Expr::Kind::Name
+					    && m_semantics.resolved_calls.count(e) == 0
+					    && m_semantics.Get(e->first.get()) == nullptr
+					    && (e->first->text == "likely" || e->first->text == "unlikely")
+					    && e->arguments.size() == 1;
+				};
+
+				auto unwrap_likely = [&](const Expr* e) -> const Expr*
+				{
+					while (is_builtin_hint(e))
+						e = e->arguments[0].get();
+					return e;
+				};
+
+				auto expr_symbol = [&](const Expr* e) -> const void*
+				{
+					if (!e || e->kind != Expr::Kind::Name)
+						return nullptr;
+					const ExpressionInfo* ei = m_semantics.Get(e);
+					return ei ? ei->symbol : nullptr;
+				};
+
+				// Extracts root cursor symbol from `cur`, `cur + k`, `k + cur`, or `cur - d`.
+				auto extract_cursor_base = [&](const Expr* e,
+				                               const std::unordered_set<const void*>& pool)
+					-> const void*
+				{
+					if (!e)
+						return nullptr;
+					if (const void* s = expr_symbol(e); s && pool.count(s) != 0)
+						return s;
+					if (e->kind == Expr::Kind::Binary
+					    && (e->text == "+" || e->text == "-") && e->first && e->second)
+					{
+						if (const void* ls = expr_symbol(e->first.get());
+						    ls && pool.count(ls) != 0)
+							return ls;
+						if (e->text == "+")
+							if (const void* rs = expr_symbol(e->second.get());
+							    rs && pool.count(rs) != 0)
+								return rs;
+					}
+					return nullptr;
+				};
+
+				auto record_slice_access = [&](const Expr* seq_e,
+				                               const Expr* idx_e,
+				                               bool        in_loop)
+				{
+					if (!seq_e || !idx_e)
+						return;
+					if (idx_e->kind == Expr::Kind::Binary && idx_e->text == "-")
+						allowed_cursor_sub_exprs.insert(idx_e);
+					const void* ssym = nullptr;
+					if (seq_e->kind == Expr::Kind::Name)
+						ssym = expr_symbol(seq_e);
+					slice_accesses.push_back(SliceAccessSite{ssym, idx_e, in_loop});
+				};
+
+				auto scan_expr = [&](auto&& self, const Expr* e, bool in_loop) -> void
+				{
+					if (!e)
+						return;
+					if (e->kind == Expr::Kind::Unary && e->text == "&" && e->first)
+					{
+						if (const void* root = CallArgRootSymbol(e->first.get()))
+						{
+							disqualified.insert(root);
+							disqualified_slices.insert(root);
+						}
+					}
+					else if (e->kind == Expr::Kind::Index && e->first && e->second
+					         && e->second->kind != Expr::Kind::Range)
+					{
+						record_slice_access(e->first.get(), e->second.get(), in_loop);
+					}
+					else if (e->kind == Expr::Kind::Binary && in_loop)
+					{
+						if (e->text == "*" || e->text == "/" || e->text == "%" || e->text == "&"
+						    || e->text == "|" || e->text == "^" || e->text == "<<"
+						    || e->text == ">>")
+						{
+							if (const void* ls = expr_symbol(e->first.get()))
+								used_in_loop_int_arith.insert(ls);
+							if (const void* rs = expr_symbol(e->second.get()))
+								used_in_loop_int_arith.insert(rs);
+						}
+						else if (e->text == "-" && allowed_cursor_sub_exprs.count(e) == 0)
+						{
+							if (const void* ls = expr_symbol(e->first.get()))
+								used_in_loop_int_arith.insert(ls);
+							if (const void* rs = expr_symbol(e->second.get()))
+								used_in_loop_int_arith.insert(rs);
+						}
+					}
+					else if (e->kind == Expr::Kind::Call)
+					{
+						const ExpressionInfo* ci = m_semantics.Get(e);
+						if (ci && ci->is_type_conversion && ci->type.IsConcreteInteger()
+						    && ci->type.bit_width < 64 && e->arguments.size() == 1)
+						{
+							if (const void* rs = CallArgRootSymbol(e->arguments[0].get()))
+								cast_to_narrow_int.insert(rs);
+						}
+						const auto rc = m_semantics.resolved_calls.find(e);
+						if (rc != m_semantics.resolved_calls.end())
+						{
+							const auto fit = m_semantics.functions.find(rc->second);
+							if (fit != m_semantics.functions.end())
+							{
+								const bool callee_is_inline =
+									fit->second.declaration
+									&& fit->second.declaration->is_inline;
+								const std::size_t n = std::min(
+									e->arguments.size(),
+									fit->second.parameters.size()
+								);
+								for (std::size_t i = 0; i < n; ++i)
+								{
+									if (fit->second.parameters[i].out)
+									{
+										if (const void* root =
+										        CallArgRootSymbol(e->arguments[i].get()))
+										{
+											disqualified.insert(root);
+											disqualified_slices.insert(root);
+										}
+									}
+									else if (in_loop && !callee_is_inline)
+									{
+										if (const void* root =
+										        CallArgRootSymbol(e->arguments[i].get()))
+											disqualified.insert(root);
+									}
+								}
+							}
+							else
+							{
+								for (const auto& arg: e->arguments)
+									if (const void* root = CallArgRootSymbol(arg.get()))
+									{
+										disqualified.insert(root);
+										disqualified_slices.insert(root);
+									}
+							}
+						}
+						else if (e->first && e->first->kind == Expr::Kind::Name)
+						{
+							const std::string& nm = e->first->text;
+							const bool is_direct_builtin =
+								(m_semantics.Get(e->first.get()) == nullptr);
+							if (is_direct_builtin
+							    && (nm == "load_le16" || nm == "load_le32" || nm == "load_le64"
+							        || nm == "load_be16" || nm == "load_be32" || nm == "load_be64"
+							        || nm == "store_le16" || nm == "store_le32"
+							        || nm == "store_le64" || nm == "store_be16"
+							        || nm == "store_be32" || nm == "store_be64"
+							        || nm == "prefetch_read" || nm == "prefetch_write"
+							        || nm == "vstore" || nm == "vstore_bytes"
+							        || nm == "vstore_stream" || nm == "vstore_partial")
+							    && e->arguments.size() >= 2)
+								record_slice_access(
+									e->arguments[0].get(), e->arguments[1].get(), in_loop
+								);
+							else if (is_direct_builtin
+							         && (nm == "vload" || nm == "vload_bytes"
+							             || nm == "vload_partial")
+							         && e->arguments.size() >= 3)
+								record_slice_access(
+									e->arguments[1].get(), e->arguments[2].get(), in_loop
+								);
+							else if (is_direct_builtin
+							         && (nm == "simd_mismatch_u8x16"
+							             || nm == "simd_mismatch_u8x32")
+							         && e->arguments.size() == 4)
+							{
+								record_slice_access(
+									e->arguments[0].get(), e->arguments[1].get(), in_loop
+								);
+								record_slice_access(
+									e->arguments[2].get(), e->arguments[3].get(), in_loop
+								);
+							}
+							else if (!ci || !ci->is_type_conversion)
+							{
+								const bool known_non_out =
+									is_direct_builtin && IsKnownNonMutatingBuiltin(nm);
+								if (!known_non_out)
+									for (const auto& arg: e->arguments)
+										if (const void* root = CallArgRootSymbol(arg.get()))
+										{
+											disqualified.insert(root);
+											disqualified_slices.insert(root);
+										}
+							}
+						}
+						else if (!ci || !ci->is_type_conversion)
+						{
+							for (const auto& arg: e->arguments)
+								if (const void* root = CallArgRootSymbol(arg.get()))
+								{
+									disqualified.insert(root);
+									disqualified_slices.insert(root);
+								}
+						}
+					}
+					self(self, e->first.get(), in_loop);
+					self(self, e->second.get(), in_loop);
+					self(self, e->third.get(), in_loop);
+					for (const auto& a: e->arguments)
+						self(self, a.get(), in_loop);
+					for (const auto& it: e->initializers)
+						self(self, it.value.get(), in_loop);
+				};
+
+				auto scan_stmt = [&](auto&& self, const Stmt* s, bool in_loop) -> void
+				{
+					if (!s)
+						return;
+					if (s->kind == Stmt::Kind::Goto || s->kind == Stmt::Kind::Label
+					    || s->kind == Stmt::Kind::Defer)
+					{
+						has_goto_or_label = true;
+						return;
+					}
+					if (s->kind == Stmt::Kind::Assert)
+						return;  // Proof-only statement; erased at codegen.
+					if (s->kind == Stmt::Kind::While)
+						while_stmts.push_back(s);
+					if (s->kind == Stmt::Kind::CFor && s->initializer
+					    && s->initializer->kind == Stmt::Kind::Variable)
+					{
+						// Never promote a `for` loop initializer variable into a pointer cursor
+						// because counted-loop integer induction lowering reads its slot as `i64`.
+						disqualified.insert(static_cast<const void*>(s->initializer.get()));
+					}
+					if (s->kind == Stmt::Kind::Variable && !s->array_extent && s->expression)
+					{
+						const void* sym = static_cast<const void*>(s);
+						var_decls[sym]  = s;
+						const Type ty   = ResolveStatementType(*s);
+						if (is_usize_type(ty))
+						{
+							if (!s->is_const)
+								mutable_usize_vars.insert(sym);
+							else
+							{
+								// Record potential derived const cursor (`const usize op = base + d`).
+								const Expr* init = s->expression.get();
+								const void* bsym = expr_symbol(init);
+								if (!bsym && init->kind == Expr::Kind::Binary
+								    && (init->text == "+" || init->text == "-") && init->first
+								    && init->second)
+								{
+									bsym = expr_symbol(init->first.get());
+									if (!bsym && init->text == "+")
+										bsym = expr_symbol(init->second.get());
+									if (bsym && init->text == "-")
+										allowed_cursor_sub_exprs.insert(init);
+								}
+								if (bsym)
+									derived_candidates.push_back(DerivedCandidate{sym, bsym});
+							}
+						}
+					}
+					if (s->kind == Stmt::Kind::Return && s->expression
+					    && (in_loop || function.is_inline))
+					{
+						if (const void* root = CallArgRootSymbol(s->expression.get()))
+							disqualified.insert(root);
+					}
+					if (s->kind == Stmt::Kind::Assignment && s->condition)
+					{
+						if (s->condition->kind == Expr::Kind::Name)
+						{
+							if (const void* lhs = expr_symbol(s->condition.get()))
+							{
+								if (in_loop && out_param_syms.count(lhs) != 0 && s->expression)
+									if (const void* rhs_r = CallArgRootSymbol(s->expression.get()))
+										disqualified.insert(rhs_r);
+								if (mutable_u8_slice_params.count(lhs) != 0)
+									mutable_u8_slice_params.erase(lhs);
+								var_assigns[lhs].push_back(s);
+								if (in_loop)
+									updated_in_loop.insert(lhs);
+								if (s->operation != "=" && s->operation != "+="
+								    && s->operation != "-=" && s->operation != "++"
+								    && s->operation != "--")
+									has_non_cursor_assign.insert(lhs);
+							}
+						}
+						else if (s->condition->kind != Expr::Kind::Index)
+						{
+							if (const void* root = CallArgRootSymbol(s->condition.get()))
+								disqualified.insert(root);
+						}
+					}
+					const bool child_in_loop =
+						in_loop || s->kind == Stmt::Kind::While || s->kind == Stmt::Kind::CFor
+						|| s->kind == Stmt::Kind::RangeFor;
+					scan_expr(scan_expr, s->array_extent.get(), in_loop);
+					scan_expr(scan_expr, s->expression.get(), in_loop);
+					scan_expr(scan_expr, s->condition.get(), in_loop);
+					scan_expr(scan_expr, s->decreases.get(), in_loop);
+					for (const auto& pat: s->patterns)
+						scan_expr(scan_expr, pat.get(), in_loop);
+					self(self, s->initializer.get(), in_loop);
+					self(self, s->iteration.get(), child_in_loop);
+					self(self, s->then_branch.get(), child_in_loop);
+					self(self, s->else_branch.get(), in_loop);
+					for (const auto& c: s->statements)
+						self(self, c.get(), in_loop);
+					for (const auto& a: s->arms)
+						self(self, a.get(), in_loop);
+				};
+
+				scan_stmt(scan_stmt, body, false);
+				for (const void* dq: disqualified_slices)
+					mutable_u8_slice_params.erase(dq);
+				if (has_goto_or_label || mutable_u8_slice_params.empty()
+				    || (mutable_usize_vars.empty() && immutable_usize_params.empty()))
+					return;
+
+				// Build transitive closure of derived const locals rooted at each mutable
+				// local or immutable `usize` parameter cursor candidate.
+				std::unordered_map<const void*, const void*> derived_root;
+				std::unordered_set<const void*>              param_roots;
+				for (const void* m: mutable_usize_vars)
+					if (disqualified.count(m) == 0 && has_non_cursor_assign.count(m) == 0
+					    && updated_in_loop.count(m) != 0 && cast_to_narrow_int.count(m) == 0
+					    && used_in_loop_int_arith.count(m) == 0)
+						derived_root[m] = m;
+				for (const void* p: immutable_usize_params)
+					if (disqualified.count(p) == 0 && var_assigns.count(p) == 0
+					    && cast_to_narrow_int.count(p) == 0
+					    && used_in_loop_int_arith.count(p) == 0)
+					{
+						derived_root[p] = p;
+						param_roots.insert(p);
+					}
+
+				bool d_changed = true;
+				while (d_changed)
+				{
+					d_changed = false;
+					for (const DerivedCandidate& dc: derived_candidates)
+					{
+						if (derived_root.count(dc.sym) != 0)
+							continue;
+						if (const auto it = derived_root.find(dc.base_sym);
+						    it != derived_root.end())
+						{
+							// If a derived `const` local (e.g. `const usize iter_ip = ip`) is
+							// passed to a non-inline call inside a loop or used in loop integer
+							// arithmetic, propagate disqualification up to its root cursor so
+							// we don't force `ptrtoint - ptrtoint` inside the hot loop!
+							if (disqualified.count(dc.sym) != 0
+							    || cast_to_narrow_int.count(dc.sym) != 0
+							    || used_in_loop_int_arith.count(dc.sym) != 0)
+							{
+								disqualified.insert(it->second);
+								continue;
+							}
+							derived_root[dc.sym] = it->second;
+							d_changed            = true;
+						}
+					}
+				}
+				// Drop any root (and its derived locals) disqualified by propagation above.
+				for (auto it = derived_root.begin(); it != derived_root.end();)
+				{
+					if (disqualified.count(it->second) != 0)
+						it = derived_root.erase(it);
+					else
+						++it;
+				}
+
+				std::unordered_set<const void*> cursor_pool;
+				for (const auto& [sym, root]: derived_root)
+					cursor_pool.insert(sym);
+
+				// Map each root cursor -> set of slices/arrays it (or its derived locals)
+				// indexes, AND track whether any immutable slice param is indexed by an unrelated
+				// non-cursor expression.
+				std::unordered_map<const void*, std::unordered_set<const void*>> root_indexed_slices;
+				std::unordered_map<const void*, std::size_t> root_access_count;
+				std::unordered_set<const void*> root_indexed_non_param;
+				std::unordered_set<const void*> slice_has_non_cursor_loop_idx;
+				std::unordered_set<const void*> slice_has_any_non_cursor_idx;
+				for (const SliceAccessSite& acc: slice_accesses)
+				{
+					const void* base = extract_cursor_base(acc.idx_expr, cursor_pool);
+					if (base)
+					{
+						const void* root = derived_root.at(base);
+						if (acc.slice_sym && mutable_u8_slice_params.count(acc.slice_sym) != 0)
+						{
+							root_indexed_slices[root].insert(acc.slice_sym);
+							++root_access_count[root];
+						}
+						else
+							root_indexed_non_param.insert(root);
+					}
+					else if (acc.slice_sym
+					         && mutable_u8_slice_params.count(acc.slice_sym) != 0)
+					{
+						slice_has_any_non_cursor_idx.insert(acc.slice_sym);
+						if (acc.in_loop)
+							slice_has_non_cursor_loop_idx.insert(acc.slice_sym);
+					}
+				}
+
+				// Helper: checks if `e` is `S.len` for `slice_sym`.
+				auto is_slice_len = [&](const Expr* e, const void* slice_sym) -> bool
+				{
+					if (!e || e->kind != Expr::Kind::Member || e->text != "len" || !e->first)
+						return false;
+					return expr_symbol(e->first.get()) == slice_sym;
+				};
+
+				// Helper: checks if `e` is a verified invariant conjunct proving `cur <= S.len`
+				// (either `cur <= S.len`, `cur < S.len`, `cur + K <= S.len`, or reversed).
+				auto invariant_proves_cur_le_len = [&](const Stmt& w,
+				                                       const void* cur_sym,
+				                                       const void* slice_sym) -> bool
+				{
+					auto check_conj = [&](auto&& self, const Expr* e) -> bool
+					{
+						e = unwrap_likely(e);
+						if (!e)
+							return false;
+						if (e->kind == Expr::Kind::Binary && e->text == "&&")
+							return self(self, e->first.get()) || self(self, e->second.get());
+						if (e->kind != Expr::Kind::Binary || !e->first || !e->second)
+							return false;
+						auto match_le = [&](const Expr* lo, const Expr* hi) -> bool
+						{
+							if (!is_slice_len(hi, slice_sym))
+								return false;
+							if (expr_symbol(lo) == cur_sym)
+								return true;
+							// Checked unsigned `cur + K <= S.len` (outside wrapping).
+							if (lo->kind == Expr::Kind::Binary && lo->text == "+" && lo->first
+							    && lo->second)
+							{
+								const ExpressionInfo* loi = m_semantics.Get(lo);
+								if (loi && is_usize_type(loi->type))
+									return expr_symbol(lo->first.get()) == cur_sym
+									    || expr_symbol(lo->second.get()) == cur_sym;
+							}
+							return false;
+						};
+						if (e->text == "<=" || e->text == "<")
+							return match_le(e->first.get(), e->second.get());
+						if (e->text == ">=" || e->text == ">")
+							return match_le(e->second.get(), e->first.get());
+						return false;
+					};
+					for (const auto& inv: w.invariants)
+						if (check_conj(check_conj, inv.get()))
+							return true;
+					return false;
+				};
+
+				// Select cursors that exclusively index a single immutable `u8[]` slice
+				// parameter `S`:
+				//   - Mutable local cursors require at least one `while` loop with a
+				//     kernel-verified invariant `cur <= S.len` (and no unrelated loop idx).
+				//   - Immutable `usize` parameter cursors (e.g. `copy_match_fast48_v2(dst, out0)`)
+				//     require >= 2 accesses to `S` and NO non-cursor accesses to `S`, so
+				//     `S.ptr` becomes 100% dead after the single entry `gep i8` (and cancels
+				//     cleanly with caller pointer cursors after inlining!).
+				std::unordered_map<const void*, const void*> selected_root_slice;
+				for (const auto& [root, slices]: root_indexed_slices)
+				{
+					if (slices.size() != 1 || root_indexed_non_param.count(root) != 0)
+						continue;
+					const void* ssym = *slices.begin();
+					if (param_roots.count(root) != 0)
+					{
+						if (slice_has_any_non_cursor_idx.count(ssym) != 0
+						    || root_access_count[root] < 2)
+							continue;
+						selected_root_slice[root] = ssym;
+						continue;
+					}
+					if (slice_has_non_cursor_loop_idx.count(ssym) != 0)
+						continue;
+					bool has_verified_while = false;
+					for (const Stmt* w: while_stmts)
+						if (invariant_proves_cur_le_len(*w, root, ssym))
+						{
+							has_verified_while = true;
+							break;
+						}
+					if (!has_verified_while)
+						continue;
+					selected_root_slice[root] = ssym;
+				}
+				if (selected_root_slice.empty())
+					return;
+
+				for (const auto& [root, ssym]: selected_root_slice)
+					m_index_cursor_vars[root] =
+						IndexCursorInfo{ssym, param_roots.count(root) != 0};
+				for (const auto& [sym, root]: derived_root)
+				{
+					if (sym == root)
+						continue;
+					if (const auto it = selected_root_slice.find(root);
+					    it != selected_root_slice.end())
+						m_index_cursor_vars[sym] = IndexCursorInfo{it->second, true};
+				}
+
+				// Now identify `while` condition comparisons `cur <= lim` / `cur < lim` that are
+				// 100% mathematically proved safe for `icmp ule/ult ptr %dp, %dp_lim`.
+				auto expr_is_pure = [&](auto&& self, const Expr* e) -> bool
+				{
+					if (!e)
+						return true;
+					if (e->kind == Expr::Kind::Call)
+					{
+						const ExpressionInfo* ci = m_semantics.Get(e);
+						if (!is_builtin_hint(e) && (!ci || !ci->is_type_conversion))
+							return false;
+					}
+					if (!self(self, e->first.get()) || !self(self, e->second.get())
+					    || !self(self, e->third.get()))
+						return false;
+					for (const auto& a: e->arguments)
+						if (!self(self, a.get()))
+							return false;
+					for (const auto& it: e->initializers)
+						if (!self(self, it.value.get()))
+							return false;
+					return true;
+				};
+
+				auto stmt_modifies_sym = [&](const Stmt* root_stmt, const void* target_sym) -> bool
+				{
+					bool modified = false;
+					auto walk     = [&](auto&& self, const Stmt* s) -> void
+					{
+						if (!s || modified)
+							return;
+						if (s->kind == Stmt::Kind::Assignment && s->condition
+						    && expr_symbol(s->condition.get()) == target_sym)
+						{
+							modified = true;
+							return;
+						}
+						self(self, s->initializer.get());
+						self(self, s->iteration.get());
+						self(self, s->then_branch.get());
+						self(self, s->else_branch.get());
+						for (const auto& c: s->statements)
+							self(self, c.get());
+						for (const auto& a: s->arms)
+							self(self, a.get());
+					};
+					walk(walk, root_stmt);
+					return modified;
+				};
+
+				// Syntactically prove that two atoms denote the exact same immutable scalar
+				// value (integer literal, unmutated non-escaped local/param, or `const`
+				// global — never a mutable global or mutated/escaped binding).
+				auto expr_same_pure_atom = [&](const Expr* a, const Expr* b) -> bool
+				{
+					if (!a || !b)
+						return false;
+					if (a->kind == Expr::Kind::Integer && b->kind == Expr::Kind::Integer)
+						return a->integer_value == b->integer_value;
+					const void* sa = expr_symbol(a);
+					const void* sb = expr_symbol(b);
+					if (!sa || !sb || sa != sb || disqualified.count(sa) != 0
+					    || var_assigns.count(sa) != 0
+					    || m_mutated_local_symbols.count(sa) != 0)
+						return false;
+					// Must be a local variable, non-out parameter, or immutable const global.
+					if (m_local_var_symbols.count(sa) != 0)
+						return true;
+					if (m_current_symbol)
+						for (const ParameterSymbol& p: m_current_symbol->parameters)
+							if (p.symbol == sa)
+								return !p.out;
+					if (const auto rg = m_semantics.resolved_globals.find(a);
+					    rg != m_semantics.resolved_globals.end())
+						return m_const_globals.count(rg->second) != 0;
+					return m_const_globals.count(a->text) != 0;
+				};
+
+				// Collect all guarded downward-clamp assignments `if (... && L > C) { L = C; }`
+				// whose entire condition is pure (no calls that could mutate `L` or `C`).
+				std::unordered_set<const Stmt*> downward_clamp_assigns;
+				auto collect_clamps = [&](auto&& self, const Stmt* s, bool in_wrapping) -> void
+				{
+					if (!s)
+						return;
+					if (s->kind == Stmt::Kind::Wrapping)
+					{
+						self(self, s->then_branch.get(), true);
+						for (const auto& c: s->statements)
+							self(self, c.get(), true);
+						return;
+					}
+					if (!in_wrapping && s->kind == Stmt::Kind::If && s->condition && s->then_branch
+					    && !s->else_branch && expr_is_pure(expr_is_pure, s->condition.get()))
+					{
+						const Stmt* assign = s->then_branch.get();
+						if (assign->kind == Stmt::Kind::Block && assign->statements.size() == 1)
+							assign = assign->statements[0].get();
+						if (assign && assign->kind == Stmt::Kind::Assignment
+						    && assign->operation == "=" && assign->condition
+						    && assign->expression)
+						{
+							const void* lsym = expr_symbol(assign->condition.get());
+							const Expr* c_rhs = assign->expression.get();
+							auto cond_proves_l_ge_c = [&](auto&& rec, const Expr* ce) -> bool
+							{
+								ce = unwrap_likely(ce);
+								if (!ce)
+									return false;
+								if (ce->kind == Expr::Kind::Binary && ce->text == "&&")
+									return rec(rec, ce->first.get())
+									    || rec(rec, ce->second.get());
+								if (ce->kind != Expr::Kind::Binary || !ce->first || !ce->second)
+									return false;
+								if (ce->text == ">" || ce->text == ">=")
+									return expr_symbol(ce->first.get()) == lsym
+									    && expr_same_pure_atom(ce->second.get(), c_rhs);
+								if (ce->text == "<" || ce->text == "<=")
+									return expr_symbol(ce->second.get()) == lsym
+									    && expr_same_pure_atom(ce->first.get(), c_rhs);
+								return false;
+							};
+							if (lsym && cond_proves_l_ge_c(cond_proves_l_ge_c, s->condition.get()))
+								downward_clamp_assigns.insert(assign);
+						}
+					}
+					self(self, s->initializer.get(), in_wrapping);
+					self(self, s->iteration.get(), in_wrapping);
+					self(self, s->then_branch.get(), in_wrapping);
+					self(self, s->else_branch.get(), in_wrapping);
+					for (const auto& c: s->statements)
+						self(self, c.get(), in_wrapping);
+					for (const auto& a: s->arms)
+						self(self, a.get(), in_wrapping);
+				};
+				collect_clamps(collect_clamps, body, false);
+
+				// Track which variable declarations and while loops are inside `wrapping`.
+				std::unordered_set<const Stmt*> stmts_in_wrapping;
+				auto mark_wrapping = [&](auto&& self, const Stmt* s, bool in_w) -> void
+				{
+					if (!s)
+						return;
+					if (in_w)
+						stmts_in_wrapping.insert(s);
+					const bool next_w = in_w || s->kind == Stmt::Kind::Wrapping;
+					self(self, s->initializer.get(), next_w);
+					self(self, s->iteration.get(), next_w);
+					self(self, s->then_branch.get(), next_w);
+					self(self, s->else_branch.get(), next_w);
+					for (const auto& c: s->statements)
+						self(self, c.get(), next_w);
+					for (const auto& a: s->arms)
+						self(self, a.get(), next_w);
+				};
+				mark_wrapping(mark_wrapping, body, false);
+
+				auto expr_bounded_by_slice_len =
+					[&](auto&& self, const Expr* e, const void* slice_sym, int depth) -> bool
+				{
+					if (!e || depth > 4)
+						return false;
+					if (is_slice_len(e, slice_sym))
+						return true;
+					// Checked unsigned subtraction `S.len - X` (outside wrapping): `0 <= S.len - X <= S.len`.
+					if (e->kind == Expr::Kind::Binary && e->text == "-" && e->first && e->second)
+					{
+						const ExpressionInfo* ei = m_semantics.Get(e);
+						if (ei && is_usize_type(ei->type)
+						    && is_slice_len(e->first.get(), slice_sym))
+							return true;
+					}
+					// Ternary minimum: `a < b ? a : b` / `a <= b ? a : b` / `a > b ? b : a` / `a >= b ? b : a`
+					// where `a` (or `b`) is bounded by `S.len` -> `min(a, b) <= a <= S.len`!
+					if (e->kind == Expr::Kind::Conditional && e->first && e->second && e->third
+					    && e->first->kind == Expr::Kind::Binary && e->first->first
+					    && e->first->second)
+					{
+						const Expr* c  = e->first.get();
+						const Expr* t  = e->second.get();
+						const Expr* f  = e->third.get();
+						const bool  is_min =
+							((c->text == "<" || c->text == "<=")
+							 && expr_same_pure_atom(c->first.get(), t)
+							 && expr_same_pure_atom(c->second.get(), f))
+							|| ((c->text == ">" || c->text == ">=")
+							    && expr_same_pure_atom(c->first.get(), f)
+							    && expr_same_pure_atom(c->second.get(), t));
+						if (is_min
+						    && (self(self, t, slice_sym, depth + 1)
+						        || self(self, f, slice_sym, depth + 1)))
+							return true;
+					}
+					// Non-address-taken local `usize` variable initialized `<= S.len` and only
+					// ever assigned downward clamps (`if (... && L > C) L = C;`).
+					if (const void* lsym = expr_symbol(e))
+					{
+						if (disqualified.count(lsym) != 0)
+							return false;
+						const auto dit = var_decls.find(lsym);
+						if (dit == var_decls.end() || !dit->second->expression
+						    || stmts_in_wrapping.count(dit->second) != 0)
+							return false;
+						const Type ty = ResolveStatementType(*dit->second);
+						if (!is_usize_type(ty))
+							return false;
+						if (!self(self, dit->second->expression.get(), slice_sym, depth + 1))
+							return false;
+						if (const auto ait = var_assigns.find(lsym); ait != var_assigns.end())
+						{
+							for (const Stmt* as: ait->second)
+							{
+								if (stmts_in_wrapping.count(as) != 0)
+									return false;
+								if (downward_clamp_assigns.count(as) != 0)
+									continue;
+								if (as->operation == "=" && as->expression
+								    && self(self, as->expression.get(), slice_sym, depth + 1))
+									continue;
+								return false;
+							}
+						}
+						return true;
+					}
+					return false;
+				};
+
+				std::unordered_set<const void*> roots_with_ptr_cmp;
+				std::unordered_set<const void*> roots_with_unconverted_loop_cmp;
+				for (const Stmt* w: while_stmts)
+				{
+					if (!w->condition)
+						continue;
+					// Track every root cursor mentioned inside this `while` condition.
+					std::unordered_set<const void*> cond_roots;
+					auto find_cond_roots = [&](auto&& self, const Expr* e) -> void
+					{
+						if (!e)
+							return;
+						if (const void* s = expr_symbol(e);
+						    s && selected_root_slice.count(s) != 0 && param_roots.count(s) == 0)
+							cond_roots.insert(s);
+						self(self, e->first.get());
+						self(self, e->second.get());
+						self(self, e->third.get());
+						for (const auto& a: e->arguments)
+							self(self, a.get());
+					};
+					find_cond_roots(find_cond_roots, w->condition.get());
+
+					std::unordered_set<const Expr*> converted_in_this_while;
+					if (stmts_in_wrapping.count(w) == 0
+					    && expr_is_pure(expr_is_pure, w->condition.get()))
+					{
+						auto scan_while_cond = [&](auto&& self, const Expr* ce) -> void
+						{
+							ce = unwrap_likely(ce);
+							if (!ce)
+								return;
+							if (ce->kind == Expr::Kind::Binary && ce->text == "&&")
+							{
+								self(self, ce->first.get());
+								self(self, ce->second.get());
+								return;
+							}
+							if (ce->kind != Expr::Kind::Binary || !ce->first || !ce->second)
+								return;
+							if (ce->text != "<" && ce->text != "<=" && ce->text != ">"
+							    && ce->text != ">=")
+								return;
+							const Expr* cur_side = nullptr;
+							const Expr* lim_side = nullptr;
+							if (const void* ls = expr_symbol(ce->first.get());
+							    ls && selected_root_slice.count(ls) != 0)
+							{
+								cur_side = ce->first.get();
+								lim_side = ce->second.get();
+							}
+							else if (const void* rs = expr_symbol(ce->second.get());
+							         rs && selected_root_slice.count(rs) != 0)
+							{
+								cur_side = ce->second.get();
+								lim_side = ce->first.get();
+							}
+							if (!cur_side || !lim_side)
+								return;
+							const void* cur_sym = expr_symbol(cur_side);
+							const void* ssym    = selected_root_slice.at(cur_sym);
+							if (!invariant_proves_cur_le_len(*w, cur_sym, ssym))
+								return;
+							if (!expr_bounded_by_slice_len(
+									expr_bounded_by_slice_len, lim_side, ssym, 0
+								))
+								return;
+							// Require `lim_side` not mutated inside the loop so LICM hoists `%dp_lim`.
+							if (const void* lim_sym = expr_symbol(lim_side);
+							    lim_sym && stmt_modifies_sym(w->then_branch.get(), lim_sym))
+								return;
+							m_index_cursor_ptr_cmps[ce] = ssym;
+							converted_in_this_while.insert(ce);
+							roots_with_ptr_cmp.insert(cur_sym);
+						};
+						scan_while_cond(scan_while_cond, w->condition.get());
+					}
+
+					// If a mutable cursor appears in a `while` condition outside any converted
+					// pointer comparison (e.g. `while (p < win.len && p < start + 18)`), the loop
+					// header would force `ptrtoint - ptrtoint` every iteration and break SCEV
+					// unrolling; reject that cursor.
+					auto check_unconverted = [&](auto&& self, const Expr* e) -> void
+					{
+						if (!e || converted_in_this_while.count(e) != 0)
+							return;
+						if (const void* s = expr_symbol(e);
+						    s && cond_roots.count(s) != 0)
+						{
+							roots_with_unconverted_loop_cmp.insert(s);
+							return;
+						}
+						self(self, e->first.get());
+						self(self, e->second.get());
+						self(self, e->third.get());
+						for (const auto& a: e->arguments)
+							self(self, a.get());
+					};
+					check_unconverted(check_unconverted, w->condition.get());
+				}
+
+				// Prune any mutable cursor whose loop condition did not cleanly convert to
+				// pointer comparisons (eliminates `ptrtoint - ptrtoint` inside hot loops).
+				std::unordered_set<const void*> pruned_roots;
+				for (const auto& [root, ssym]: selected_root_slice)
+				{
+					if (param_roots.count(root) != 0)
+						continue;
+					if (roots_with_ptr_cmp.count(root) == 0
+					    || roots_with_unconverted_loop_cmp.count(root) != 0)
+						pruned_roots.insert(root);
+				}
+				if (!pruned_roots.empty())
+				{
+					for (const void* pr: pruned_roots)
+						m_index_cursor_vars.erase(pr);
+					for (const auto& [sym, root]: derived_root)
+						if (pruned_roots.count(root) != 0)
+							m_index_cursor_vars.erase(sym);
+					for (auto it = m_index_cursor_ptr_cmps.begin();
+					     it != m_index_cursor_ptr_cmps.end();)
+					{
+						const Expr* ce = it->first;
+						const void* ls = expr_symbol(ce->first.get());
+						const void* rs = expr_symbol(ce->second.get());
+						if ((ls && pruned_roots.count(ls) != 0)
+						    || (rs && pruned_roots.count(rs) != 0))
+							it = m_index_cursor_ptr_cmps.erase(it);
+						else
+							++it;
+					}
 				}
 			}
 
@@ -5608,18 +6777,182 @@ namespace Rhenium
 				return CountedAscendingCForInfo{iv_symbol, limit_expr, iv_type};
 			}
 
+			bool TypeContainsPointerOrSlice(const Type& type) const
+			{
+				std::unordered_set<std::string> visited;
+				auto walk = [&](const auto& self, const Type& t) -> bool
+				{
+					if (t.kind == Type::Kind::Slice || t.kind == Type::Kind::Pointer
+					    || t.kind == Type::Kind::DynamicArray || t.kind == Type::Kind::Error)
+						return true;
+					if (t.element && self(self, *t.element))
+						return true;
+					if (t.kind == Type::Kind::Struct && visited.insert("S:" + t.name).second)
+					{
+						const auto it = m_semantics.structs.find(t.name);
+						if (it == m_semantics.structs.end())
+							return true;
+						for (const StructFieldSymbol& f: it->second.fields)
+							if (self(self, f.type))
+								return true;
+					}
+					if (t.kind == Type::Kind::Union && visited.insert("U:" + t.name).second)
+					{
+						const auto it = m_semantics.unions.find(t.name);
+						if (it == m_semantics.unions.end())
+							return true;
+						for (const UnionVariantSymbol& v: it->second.variants)
+							if (self(self, v.type))
+								return true;
+					}
+					return false;
+				};
+				return walk(walk, type);
+			}
+
+			bool TargetSupportsPreserveMost() const
+			{
+				// Explicit allowlist verified on LLVM 21: x86_64 and aarch64 on Linux/Darwin.
+				// Never enable on Win64/UEFI/i686/RISC-V/Wasm/bare-metal.
+				if (IsBareMetalTarget())
+					return false;
+				const CanonicalTargetTriple parsed = ParseCanonicalTargetTriple(m_triple, true);
+				if (!parsed.valid)
+					return false;
+				const bool arch_ok =
+					(parsed.arch == "x86_64" || parsed.arch == "aarch64" || parsed.arch == "arm64");
+				const bool os_ok = (parsed.os == "linux" || IsDarwinOs(parsed.os));
+				return arch_ok && os_ok;
+			}
+
+			bool FunctionEligibleForPreserveMost(const FunctionSymbol& symbol) const
+			{
+				if (!symbol.declaration || symbol.is_imported || symbol.is_pub
+				    || symbol.export_linkage != ExportLinkage::None
+				    || symbol.declaration->is_extern || symbol.declaration->name == "main"
+				    || !symbol.declaration->is_cold || ReturnBySretPointer(symbol))
+					return false;
+				// Return type: void, bool, or scalar integer <= 64 bits (single GPR).
+				const Type& rt = symbol.return_type;
+				if (rt.kind != Type::Kind::Void && rt.WithoutSecret() != Type::Bool()
+				    && !(rt.IsConcreteInteger() && rt.bit_width <= 64))
+					return false;
+				// Count ABI argument registers conservatively (i128 = 2 regs, slice = 2 regs).
+				// Both x86-64 and AArch64 `preserve_mostcc` support register + stack scalar/ptr
+				// args cleanly while still preserving caller-saved GPRs across cold calls.
+				constexpr unsigned max_regs = 24u;
+				unsigned           reg_cnt  = 0;
+				for (const ParameterSymbol& p: symbol.parameters)
+				{
+					if (p.out || PassParamByPointer(symbol, p))
+						reg_cnt += 1;
+					else if (p.type.kind == Type::Kind::Slice)
+						reg_cnt += 2;
+					else if (p.type.kind == Type::Kind::Pointer
+					         || p.type.WithoutSecret() == Type::Bool()
+					         || p.type.kind == Type::Kind::Enum)
+						reg_cnt += 1;
+					else if (p.type.IsConcreteInteger())
+						reg_cnt += (p.type.bit_width > 64) ? 2u : 1u;
+					else
+						return false;  // Exclude by-value structs/arrays/floats/vectors.
+				}
+				return reg_cnt <= max_regs;
+			}
+
+			static std::vector<std::string> CanonicalTargetFeatures(const FunctionDecl& fn)
+			{
+				std::vector<std::string> out = fn.target_features;
+				std::sort(out.begin(), out.end());
+				out.erase(std::unique(out.begin(), out.end()), out.end());
+				return out;
+			}
+
+			static bool IsKnownTerminatingBuiltin(std::string_view name)
+			{
+				static const std::unordered_set<std::string_view> kBuiltins = {
+					"addc_u32",       "addc_u64",       "bitreverse32",   "bitreverse64",
+					"bswap16",        "bswap32",        "bswap64",        "bzhi32",
+					"bzhi64",         "ceil",           "cfg",            "clmul_u64",
+					"clmul_u64x2",    "clz32",          "clz64",          "copysign",
+					"cpu_has",        "ct_select",      "ctz32",          "ctz64",
+					"declassify",     "fabs",           "finite",         "floor",
+					"fma",            "is_finite",      "is_inf",         "is_nan",
+					"likely",         "load_be16",      "load_be32",      "load_be64",
+					"load_le16",      "load_le32",      "load_le64",      "maxnum",
+					"minnum",         "mul_wide_i64",   "mul_wide_u32",   "mul_wide_u64",
+					"pdep32",         "pdep64",         "pext32",         "pext64",
+					"popcnt32",       "popcnt64",       "prefetch_read",  "prefetch_write",
+					"raw_ptr",        "rotl32",         "rotl64",         "rotr32",
+					"rotr64",         "round",          "simd_mismatch_u8x16",
+					"simd_mismatch_u8x32", "smulh_i64", "sqrt",           "store_be16",
+					"store_be32",     "store_be64",     "store_le16",     "store_le32",
+					"store_le64",     "subb_u32",       "subb_u64",       "target_has",
+					"trunc",          "umulh_u64",      "unlikely",       "vabs",
+					"vabs_diff",      "vadd_sat",       "vaes_dec",       "vaes_dec_last",
+					"vaes_enc",       "vaes_enc_last",  "vaes_imc",       "vall",
+					"vany",           "vavg",           "vavg_round",     "vbitcast",
+					"vcast",          "vdot_i16",       "vdot_u8_i8",     "vdot_u8_u8",
+					"vfma",           "vhmax",          "vhmin",          "vhsum",
+					"vhsum_wide",     "vload",          "vload_bytes",    "vload_partial",
+					"vmask_first",    "vmask_from_bits","vmax",           "vmin",
+					"vmovemask",      "vnarrow_sat",    "vnarrow_trunc",  "vpmull_u64",
+					"vpshufb",        "vsad",           "vselect",        "vsha256_msg1",
+					"vsha256_msg2",   "vsha256_rnds2",  "vshift_lanes_left",
+					"vshift_lanes_right", "vshuffle",   "vstore",         "vstore_bytes",
+					"vstore_partial", "vstore_stream",  "vsub_sat",       "vunzip_hi",
+					"vunzip_lo",      "vwiden_hi",      "vwiden_lo",      "vzip_hi",
+					"vzip_lo",
+				};
+				return kBuiltins.count(name) != 0;
+			}
+
+			// Direct builtins proven never to write through an argument lvalue via `EmitAddress`
+			// (excludes the 8 lvalue-output builtins `addc_*`, `subb_*`, `mul_wide_*`, `clmul_u64`
+			// and fails closed for any unknown/future builtin).
+			static bool IsKnownNonMutatingBuiltin(std::string_view name)
+			{
+				if (name == "addc_u32" || name == "addc_u64" || name == "subb_u32"
+				    || name == "subb_u64" || name == "mul_wide_u32" || name == "mul_wide_u64"
+				    || name == "mul_wide_i64" || name == "clmul_u64")
+					return false;
+				return IsKnownTerminatingBuiltin(name) || IsHostedIOFunction(name)
+				    || Type::ParseBuiltinVectorTypeName(name).has_value();
+			}
+
 			void ApplyVerifiedFunctionAttributes()
 			{
+				m_fn_writes_mutable_global.clear();
+				struct InternalCallSite
+				{
+					std::string caller;
+					std::string callee;
+					const Expr* call_expr = nullptr;
+				};
 				struct FnInfo
 				{
-					const FunctionDecl*      decl   = nullptr;
-					const FunctionSymbol*    symbol = nullptr;
-					LLVMValueRef             fn     = nullptr;
-					std::vector<std::string> local_callees;
-					bool                     direct_nounwind   = true;
-					bool                     direct_willreturn = true;
+					const FunctionDecl*             decl   = nullptr;
+					const FunctionSymbol*           symbol = nullptr;
+					LLVMValueRef                    fn     = nullptr;
+					std::vector<std::string>        local_callees;
+					std::unordered_set<const void*> local_vars;
+					std::unordered_set<const void*> escaped;
+					std::unordered_set<const void*> mutated_params;
+					bool                            direct_nounwind          = true;
+					bool                            direct_willreturn        = true;
+					bool                            direct_no_escape         = true;
+					bool                            direct_writes_mut_global = false;
+					bool                            direct_reads_mut_global  = false;
+					bool                            has_unsafe               = false;
+					std::vector<std::string>        canonical_features;
 				};
 				std::unordered_map<std::string, FnInfo> infos;
+				std::unordered_set<std::string>         address_taken_fns;
+				std::unordered_set<std::string>         tail_called_fns;
+				std::vector<InternalCallSite>           internal_call_sites;
+				std::unordered_map<std::string, std::vector<std::vector<std::string>>>
+					caller_feature_sets;
+
 				for (const auto& declaration: m_ast.declarations)
 				{
 					if (declaration->kind != Decl::Kind::Function || !declaration->function
@@ -5632,71 +6965,272 @@ namespace Rhenium
 					if (sym_it == m_semantics.functions.end() || val_it == m_functions.end())
 						continue;
 					FnInfo fi;
-					fi.decl   = &fn_decl;
-					fi.symbol = &sym_it->second;
-					fi.fn     = val_it->second;
+					fi.decl               = &fn_decl;
+					fi.symbol             = &sym_it->second;
+					fi.fn                 = val_it->second;
+					fi.canonical_features = CanonicalTargetFeatures(fn_decl);
 					if (fi.symbol->is_unsafe || !fn_decl.body)
-						fi.direct_willreturn = false;
-					std::unordered_set<const void*> local_vars;
-					std::unordered_set<const void*> escaped;
-					CollectEscapedSymbolsInBody(fn_decl.body.get(), local_vars, escaped);
+					{
+						fi.direct_willreturn        = false;
+						fi.direct_no_escape         = false;
+						fi.direct_writes_mut_global = true;
+						fi.direct_reads_mut_global  = true;
+						fi.has_unsafe               = true;
+					}
+					// `captures(none)` soundness gate: return type and writable parameters must
+					// not transitively contain any slice, pointer, or dynamic array that could
+					// receive a pointer derived from another parameter.
+					if (TypeContainsPointerOrSlice(fi.symbol->return_type))
+						fi.direct_no_escape = false;
+					for (const ParameterSymbol& p: fi.symbol->parameters)
+					{
+						if (p.out && TypeContainsPointerOrSlice(p.type))
+							fi.direct_no_escape = false;
+						else if (!p.out && (p.type.kind == Type::Kind::Slice
+						                    || p.type.kind == Type::Kind::Pointer)
+						         && !p.type.is_const && p.type.element
+						         && TypeContainsPointerOrSlice(*p.type.element))
+							fi.direct_no_escape = false;
+					}
 
-					auto scan_expr = [&](auto&& self, const Expr* e) -> void
+					CollectEscapedSymbolsInBody(fn_decl.body.get(), fi.local_vars, fi.escaped);
+					const auto& local_vars = fi.local_vars;
+					const auto& escaped    = fi.escaped;
+
+					auto is_mutable_global_root = [&](const Expr* target) -> bool
+					{
+						const Expr* cur = target;
+						while (cur)
+						{
+							if (cur->kind == Expr::Kind::Member && cur->first)
+								cur = cur->first.get();
+							else if (cur->kind == Expr::Kind::Index && cur->first)
+								cur = cur->first.get();
+							else if (cur->kind == Expr::Kind::Unary && cur->text == "*" && cur->first)
+								return true;  // Dereference may write a mutable global.
+							else
+								break;
+						}
+						if (!cur)
+							return false;
+						if (const auto rg = m_semantics.resolved_globals.find(cur);
+						    rg != m_semantics.resolved_globals.end())
+						{
+							return m_const_globals.count(rg->second) == 0;
+						}
+						if (cur->kind == Expr::Kind::Name)
+						{
+							const ExpressionInfo* ei = m_semantics.Get(cur);
+							if (ei && ei->symbol && local_vars.count(ei->symbol) == 0)
+							{
+								const auto git = m_semantics.globals.find(cur->text);
+								if (git != m_semantics.globals.end()
+								    && git->second.symbol == ei->symbol
+								    && m_const_globals.count(cur->text) == 0)
+									return true;
+							}
+						}
+						return false;
+					};
+
+					auto scan_expr = [&](auto&& self, const Expr* e, bool is_call_callee) -> void
 					{
 						if (!e)
 							return;
+						if (!is_call_callee && e->kind == Expr::Kind::Name)
+						{
+							const ExpressionInfo* ei = m_semantics.Get(e);
+							if (ei && ei->symbol && m_semantics.functions.count(e->text) != 0
+							    && local_vars.count(ei->symbol) == 0)
+								address_taken_fns.insert(e->text);
+							if (is_mutable_global_root(e))
+								fi.direct_reads_mut_global = true;
+						}
+						if (e->kind == Expr::Kind::Member && is_mutable_global_root(e))
+							fi.direct_reads_mut_global = true;
 						if (e->kind == Expr::Kind::Call)
 						{
-							const auto rc = m_semantics.resolved_calls.find(e);
+							const auto            rc   = m_semantics.resolved_calls.find(e);
+							const ExpressionInfo* ci   = m_semantics.Get(e);
 							const std::string callee_name =
 								rc != m_semantics.resolved_calls.end()
 									? rc->second
 									: (e->first ? e->first->text : std::string{});
-							if (rc == m_semantics.resolved_calls.end()
-							    && IsHostedIOFunction(callee_name))
+							bool is_union_ctor = false;
+							if (ci && ci->type.kind == Type::Kind::Union && ci->interval.known
+							    && e->arguments.size() == 1
+							    && rc == m_semantics.resolved_calls.end() && e->first
+							    && m_semantics.Get(e->first.get()) == nullptr)
+							{
+								const auto uit = m_semantics.unions.find(ci->type.name);
+								if (uit != m_semantics.unions.end()
+								    && ci->interval.lower < uit->second.variants.size())
+								{
+									const std::string& vname =
+										uit->second
+											.variants[static_cast<std::size_t>(ci->interval.lower)]
+											.name;
+									if (e->first->kind == Expr::Kind::EnumShorthand
+									    && e->first->text == vname)
+									{
+										is_union_ctor = true;
+									}
+									else if (e->first->kind == Expr::Kind::Member
+									         && e->first->first
+									         && m_semantics.Get(e->first->first.get()) == nullptr
+									         && e->first->first->kind == Expr::Kind::Name
+									         && e->first->first->text == ci->type.name
+									         && e->first->text == vname)
+									{
+										is_union_ctor = true;
+									}
+								}
+							}
+							const bool is_direct_hosted_io =
+								rc == m_semantics.resolved_calls.end() && ci != nullptr
+								&& e->first && e->first->kind == Expr::Kind::Name
+								&& m_semantics.Get(e->first.get()) == nullptr
+								&& IsHostedIOFunction(callee_name);
+							if (is_direct_hosted_io)
 							{
 								fi.direct_nounwind   = false;
 								fi.direct_willreturn = false;
+								fi.direct_no_escape  = false;
 							}
 							else if (const auto cit = m_semantics.functions.find(callee_name);
-							         cit != m_semantics.functions.end())
+							         cit != m_semantics.functions.end()
+							         && rc != m_semantics.resolved_calls.end())
 							{
+								// Track any parameter passed as `out` (to extern, imported, or
+								// local callees) so mutated params never keep incoming origin.
+								const std::size_t na = std::min(
+									e->arguments.size(), cit->second.parameters.size()
+								);
+								for (std::size_t ai = 0; ai < na; ++ai)
+									if (cit->second.parameters[ai].out)
+										if (const void* r =
+										        CallArgRootSymbol(e->arguments[ai].get()))
+											fi.mutated_params.insert(r);
 								if (cit->second.is_extern || cit->second.is_imported)
 								{
-									fi.direct_nounwind   = false;
-									fi.direct_willreturn = false;
+									fi.direct_nounwind          = false;
+									fi.direct_willreturn        = false;
+									fi.direct_no_escape         = false;
+									fi.direct_writes_mut_global = true;
+									fi.direct_reads_mut_global  = true;
 								}
 								else if (!cit->second.is_spec && !cit->second.is_lemma)
 								{
 									fi.local_callees.push_back(callee_name);
+									caller_feature_sets[callee_name].push_back(
+										fi.canonical_features
+									);
+									if (!cit->second.is_pub
+									    && cit->second.export_linkage == ExportLinkage::None
+									    && callee_name != "main")
+									{
+										internal_call_sites.push_back(InternalCallSite{
+											fn_decl.name,
+											callee_name,
+											e,
+										});
+									}
 								}
 							}
+							else if (!is_union_ctor)
+							{
+								// Fail closed on unknown/indirect calls; require positive semantic
+								// confirmation (`ci != nullptr` and callee `Name` not bound to a
+								// value symbol) alongside explicit allowlist membership.
+								const bool is_semantic_direct_builtin =
+									ci != nullptr && e->first
+									&& e->first->kind == Expr::Kind::Name
+									&& m_semantics.Get(e->first.get()) == nullptr;
+								const bool known_safe_builtin =
+									((ci && ci->is_type_conversion)
+									 || (is_semantic_direct_builtin
+									     && IsKnownTerminatingBuiltin(callee_name))
+									 || (is_semantic_direct_builtin
+									     && Type::ParseBuiltinVectorTypeName(callee_name)
+									            .has_value()))
+									&& callee_name != "abort" && callee_name != "trap"
+									&& callee_name != "exit";
+								if (!known_safe_builtin)
+								{
+									fi.direct_nounwind          = false;
+									fi.direct_willreturn        = false;
+									fi.direct_no_escape         = false;
+									fi.direct_writes_mut_global = true;
+									fi.direct_reads_mut_global  = true;
+								}
+								if (callee_name == "raw_ptr")
+									fi.direct_no_escape = false;
+							}
+							self(self, e->first.get(), rc != m_semantics.resolved_calls.end());
+							self(self, e->second.get(), false);
+							self(self, e->third.get(), false);
+							for (const auto& a: e->arguments)
+								self(self, a.get(), false);
+							for (const auto& it: e->initializers)
+								self(self, it.value.get(), false);
+							return;
 						}
-						self(self, e->first.get());
-						self(self, e->second.get());
-						self(self, e->third.get());
+						self(self, e->first.get(), false);
+						self(self, e->second.get(), false);
+						self(self, e->third.get(), false);
 						for (const auto& a: e->arguments)
-							self(self, a.get());
+							self(self, a.get(), false);
 						for (const auto& it: e->initializers)
-							self(self, it.value.get());
+							self(self, it.value.get(), false);
 					};
 					auto scan_stmt = [&](auto&& self, const Stmt* s) -> void
 					{
 						if (!s)
 							return;
-						if (s->kind == Stmt::Kind::Goto || s->kind == Stmt::Kind::Label
-						    || s->kind == Stmt::Kind::Unsafe)
+						if (s->kind == Stmt::Kind::Unsafe)
+						{
+							fi.has_unsafe               = true;
+							fi.direct_willreturn        = false;
+							fi.direct_no_escape         = false;
+							fi.direct_writes_mut_global = true;
+							fi.direct_reads_mut_global  = true;
+						}
+						// Detect tail-call position (`return callee(...)`) in non-inline callers:
+						// never convert a tail-called cold helper to `preserve_mostcc` because
+						// LLVM cannot tail-call `preserve_mostcc` from a `ccc` caller.
+						if (!fn_decl.is_inline && s->kind == Stmt::Kind::Return && s->expression
+						    && s->expression->kind == Expr::Kind::Call)
+						{
+							if (const auto rc = m_semantics.resolved_calls.find(s->expression.get());
+							    rc != m_semantics.resolved_calls.end())
+								tail_called_fns.insert(rc->second);
+						}
+						if (s->kind == Stmt::Kind::Goto || s->kind == Stmt::Kind::Label)
 							fi.direct_willreturn = false;
 						if (s->kind == Stmt::Kind::Variable && s->array_extent && !s->else_branch)
 							fi.direct_willreturn = false;  // Aborting allocation may call @abort.
-						if (s->kind == Stmt::Kind::While)
+						if (s->kind == Stmt::Kind::Assignment && s->condition)
+						{
+							if (const void* lhs_root = CallArgRootSymbol(s->condition.get()))
+								fi.mutated_params.insert(lhs_root);
+							if (is_mutable_global_root(s->condition.get()))
+							{
+								fi.direct_writes_mut_global = true;
+								fi.direct_no_escape         = false;
+							}
+						}
+						// Kernel-proved termination: `While` and `CFor` with a verified
+						// `decreases` measure terminate on every backedge (including `continue`).
+						const bool has_proved_decreases =
+							s->decreases != nullptr && m_semantics.proof_complete;
+						if (s->kind == Stmt::Kind::While && !has_proved_decreases)
 							fi.direct_willreturn = false;
-						if (s->kind == Stmt::Kind::CFor
+						if (s->kind == Stmt::Kind::CFor && !has_proved_decreases
 						    && !AnalyzeCountedAscendingCFor(*s, escaped, fi.symbol).has_value())
 							fi.direct_willreturn = false;
-						scan_expr(scan_expr, s->array_extent.get());
-						scan_expr(scan_expr, s->expression.get());
-						scan_expr(scan_expr, s->condition.get());
+						scan_expr(scan_expr, s->array_extent.get(), false);
+						scan_expr(scan_expr, s->expression.get(), false);
+						scan_expr(scan_expr, s->condition.get(), false);
 						self(self, s->initializer.get());
 						self(self, s->iteration.get());
 						self(self, s->then_branch.get());
@@ -5707,6 +7241,47 @@ namespace Rhenium
 							self(self, a.get());
 					};
 					scan_stmt(scan_stmt, fn_decl.body.get());
+					// Also detect trailing tail-call statements in non-inline `void` functions so
+					// `preserve_mostcc` never blocks tail-call lowering at real function exits
+					// (skip `inline` functions, whose bodies are inlined mid-loop into callers).
+					if (!fn_decl.is_inline && fi.symbol->return_type.kind == Type::Kind::Void
+					    && fn_decl.body)
+					{
+						auto mark_void_tail = [&](auto&& self, const Stmt* s) -> void
+						{
+							if (!s)
+								return;
+							if (s->kind == Stmt::Kind::Block)
+							{
+								for (auto it = s->statements.rbegin();
+								     it != s->statements.rend();
+								     ++it)
+								{
+									const Stmt* st = it->get();
+									if (!st || st->kind == Stmt::Kind::Assert)
+										continue;
+									self(self, st);
+									break;
+								}
+								return;
+							}
+							if (s->kind == Stmt::Kind::If)
+							{
+								self(self, s->then_branch.get());
+								self(self, s->else_branch.get());
+								return;
+							}
+							if (s->kind == Stmt::Kind::Expression && s->expression
+							    && s->expression->kind == Expr::Kind::Call)
+							{
+								if (const auto rc =
+								        m_semantics.resolved_calls.find(s->expression.get());
+								    rc != m_semantics.resolved_calls.end())
+									tail_called_fns.insert(rc->second);
+							}
+						};
+						mark_void_tail(mark_void_tail, fn_decl.body.get());
+					}
 					infos.emplace(fn_decl.name, std::move(fi));
 				}
 
@@ -5744,10 +7319,19 @@ namespace Rhenium
 				// Monotone fixed-point propagation over local callees.
 				std::unordered_map<std::string, bool> is_nounwind;
 				std::unordered_map<std::string, bool> is_willreturn;
+				std::unordered_map<std::string, bool> is_no_escape;
+				std::unordered_map<std::string, bool> writes_mut_global;
+				std::unordered_map<std::string, bool> touches_mut_global;
+				std::unordered_map<std::string, bool> reaches_unsafe;
 				for (const auto& [name, fi]: infos)
 				{
-					is_nounwind[name]   = fi.direct_nounwind;
-					is_willreturn[name] = fi.direct_willreturn;
+					is_nounwind[name]        = fi.direct_nounwind;
+					is_willreturn[name]      = fi.direct_willreturn;
+					is_no_escape[name]       = fi.direct_no_escape;
+					writes_mut_global[name]  = fi.direct_writes_mut_global;
+					touches_mut_global[name] =
+						fi.direct_writes_mut_global || fi.direct_reads_mut_global;
+					reaches_unsafe[name]     = fi.has_unsafe;
 				}
 				bool changed = true;
 				while (changed)
@@ -5770,6 +7354,26 @@ namespace Rhenium
 									is_willreturn[name] = false;
 									changed             = true;
 								}
+								if (is_no_escape[name])
+								{
+									is_no_escape[name] = false;
+									changed            = true;
+								}
+								if (!writes_mut_global[name])
+								{
+									writes_mut_global[name] = true;
+									changed                 = true;
+								}
+								if (!touches_mut_global[name])
+								{
+									touches_mut_global[name] = true;
+									changed                  = true;
+								}
+								if (!reaches_unsafe[name])
+								{
+									reaches_unsafe[name] = true;
+									changed              = true;
+								}
 								continue;
 							}
 							if (is_nounwind[name] && !is_nounwind[callee])
@@ -5782,12 +7386,330 @@ namespace Rhenium
 								is_willreturn[name] = false;
 								changed             = true;
 							}
+							if (is_no_escape[name] && !is_no_escape[callee])
+							{
+								is_no_escape[name] = false;
+								changed            = true;
+							}
+							if (!writes_mut_global[name] && writes_mut_global[callee])
+							{
+								writes_mut_global[name] = true;
+								changed                 = true;
+							}
+							if (!touches_mut_global[name] && touches_mut_global[callee])
+							{
+								touches_mut_global[name] = true;
+								changed                  = true;
+							}
+							if (!reaches_unsafe[name] && reaches_unsafe[callee])
+							{
+								reaches_unsafe[name] = true;
+								changed              = true;
+							}
 						}
 					}
 				}
 
+				// Full-signature pointee-reachability check for sound `out` `noalias`,
+				// whole-module internal `noalias` propagation, and `captures(none)`.
+				auto param_pointee_has_nested_view = [&](const ParameterSymbol& p) -> bool
+				{
+					if (!p.out && p.type.kind == Type::Kind::Slice)
+						return !p.type.element || TypeContainsPointerOrSlice(*p.type.element);
+					return TypeContainsPointerOrSlice(p.type);
+				};
+				auto fn_has_nested_view_param = [&](const FnInfo& fi) -> bool
+				{
+					for (const ParameterSymbol& p: fi.symbol->parameters)
+						if (param_pointee_has_nested_view(p))
+							return true;
+					return false;
+				};
+				auto fn_allows_out_noalias = [&](const std::string& name, const FnInfo& fi) -> bool
+				{
+					if (fi.symbol->is_unsafe || reaches_unsafe[name] || touches_mut_global[name])
+						return false;
+					if (fn_has_nested_view_param(fi))
+						return false;
+					// On unchecked `export c`/`export c++` functions, `EmitFunction` explicitly
+					// permits foreign callers to alias `const Struct*` with mutable params (and
+					// copies `const Struct*` on entry), so skip `out` `noalias` there if any
+					// `const Struct*` param exists.
+					for (const ParameterSymbol& p: fi.symbol->parameters)
+					{
+						if (fi.symbol->export_linkage != ExportLinkage::None
+						    && PassStructByConstPointer(*fi.symbol, p))
+							return false;
+					}
+					return true;
+				};
+
+				// Track proved `noalias` parameter sets per function (`param_index` in `symbol.parameters`).
+				std::unordered_map<std::string, std::vector<bool>> param_noalias;
 				for (const auto& [name, fi]: infos)
 				{
+					const std::size_t n = fi.symbol->parameters.size();
+					std::vector<bool> na(n, false);
+					const bool        out_ok = fn_allows_out_noalias(name, fi);
+					// Every parameter (including non-const by-value structs/unions) must
+					// have flat pointee types; otherwise a by-value struct carrying a slice
+					// or pointer view could alias another memory parameter.
+					const bool        is_internal_safe =
+						!fi.symbol->is_imported && !fi.symbol->is_pub
+						&& fi.symbol->export_linkage == ExportLinkage::None
+						&& !fi.decl->is_extern && name != "main"
+						&& address_taken_fns.count(name) == 0 && !fi.symbol->is_unsafe
+						&& !reaches_unsafe[name] && !touches_mut_global[name]
+						&& !fn_has_nested_view_param(fi);
+					for (std::size_t i = 0; i < n; ++i)
+					{
+						const ParameterSymbol& p = fi.symbol->parameters[i];
+						const bool             is_mem =
+							p.out || PassParamByPointer(*fi.symbol, p)
+							|| p.type.kind == Type::Kind::Slice;
+						if (!is_mem)
+							continue;
+						if (p.noalias)
+							na[i] = true;
+						else if (p.out && out_ok)
+							na[i] = true;
+						else if (is_internal_safe)
+							na[i] = true;  // Optimistic start for greatest fixed point.
+					}
+					param_noalias.emplace(name, std::move(na));
+				}
+
+				// Count call sites per internal function; functions with 0 call sites stay false.
+				std::unordered_map<std::string, std::size_t> internal_call_count;
+				for (const InternalCallSite& cs: internal_call_sites)
+					++internal_call_count[cs.callee];
+
+				// Greatest fixed point: strip propagated `noalias` on any internal param if
+				// any call site fails to prove disjointness against any conflicting memory arg.
+				struct ArgOrigin
+				{
+					enum class Kind
+					{
+						Unknown,
+						UnescapedLocal,
+						CallerParam,
+						ConstGlobal,
+					};
+					Kind        kind        = Kind::Unknown;
+					const void* local_sym   = nullptr;
+					std::size_t param_index = 0;
+					std::string global_name;
+				};
+				auto classify_arg_origin = [&](const FnInfo&          caller_fi,
+				                               const Expr*            arg_expr,
+				                               const ParameterSymbol& callee_param) -> ArgOrigin
+				{
+					if (!arg_expr || param_pointee_has_nested_view(callee_param))
+						return {};
+					// Unwrap subslice (`s[a..b]`) / member / array index if no pointer deref.
+					const Expr* cur = arg_expr;
+					while (cur)
+					{
+						if (cur->kind == Expr::Kind::Unary && cur->text == "*")
+							return {};
+						if (cur->kind == Expr::Kind::Index && cur->first)
+						{
+							const ExpressionInfo* bi = m_semantics.Get(cur->first.get());
+							if (!bi
+							    || (bi->type.kind != Type::Kind::Array
+							        && bi->type.kind != Type::Kind::Slice))
+								return {};
+							cur = cur->first.get();
+							continue;
+						}
+						if (cur->kind == Expr::Kind::Member && cur->first)
+						{
+							const ExpressionInfo* bi = m_semantics.Get(cur->first.get());
+							if (!bi || bi->type.kind != Type::Kind::Struct)
+								return {};
+							cur = cur->first.get();
+							continue;
+						}
+						break;
+					}
+					if (!cur || cur->kind != Expr::Kind::Name)
+						return {};
+					const ExpressionInfo* ei = m_semantics.Get(cur);
+					if (!ei || !ei->symbol)
+						return {};
+					// Check caller formal parameters first (must not have been rebound/mutated/escaped).
+					for (std::size_t pi = 0; pi < caller_fi.symbol->parameters.size(); ++pi)
+					{
+						const ParameterSymbol& cp = caller_fi.symbol->parameters[pi];
+						if (cp.symbol == ei->symbol)
+						{
+							if (param_pointee_has_nested_view(cp)
+							    || (cp.type.kind == Type::Kind::Slice
+							        && (caller_fi.mutated_params.count(cp.symbol) != 0
+							            || caller_fi.escaped.count(cp.symbol) != 0)))
+								return {};
+							return ArgOrigin{ArgOrigin::Kind::CallerParam, nullptr, pi, {}};
+						}
+					}
+					// Unescaped local stack object in caller (must own its backing storage —
+					// never a local `Slice`/`Pointer` view whose pointee aliases another buffer).
+					if (caller_fi.local_vars.count(ei->symbol) != 0
+					    && caller_fi.escaped.count(ei->symbol) == 0
+					    && !TypeContainsPointerOrSlice(ei->type))
+						return ArgOrigin{ArgOrigin::Kind::UnescapedLocal, ei->symbol, 0, {}};
+					// Immutable `const` global with flat storage.
+					if (const auto rg = m_semantics.resolved_globals.find(cur);
+					    rg != m_semantics.resolved_globals.end())
+					{
+						const auto git = m_semantics.globals.find(rg->second);
+						if (git != m_semantics.globals.end()
+						    && m_const_globals.count(rg->second) != 0
+						    && !TypeContainsPointerOrSlice(git->second.type))
+							return ArgOrigin{ArgOrigin::Kind::ConstGlobal, nullptr, 0, rg->second};
+					}
+					if (const auto git = m_semantics.globals.find(cur->text);
+					    git != m_semantics.globals.end() && git->second.symbol == ei->symbol
+					    && m_const_globals.count(cur->text) != 0
+					    && !TypeContainsPointerOrSlice(git->second.type))
+						return ArgOrigin{ArgOrigin::Kind::ConstGlobal, nullptr, 0, cur->text};
+					return {};
+				};
+
+				auto origins_disjoint = [&](const ArgOrigin& a,
+				                            const ArgOrigin& b,
+				                            const std::string& caller_name) -> bool
+				{
+					if (a.kind == ArgOrigin::Kind::Unknown || b.kind == ArgOrigin::Kind::Unknown)
+						return false;
+					if (a.kind == ArgOrigin::Kind::UnescapedLocal
+					    && b.kind == ArgOrigin::Kind::UnescapedLocal)
+						return a.local_sym != b.local_sym;
+					if (a.kind == ArgOrigin::Kind::UnescapedLocal
+					    || b.kind == ArgOrigin::Kind::UnescapedLocal)
+						return true;  // Unescaped local cannot alias caller param or global.
+					if (a.kind == ArgOrigin::Kind::ConstGlobal
+					    && b.kind == ArgOrigin::Kind::ConstGlobal)
+						return a.global_name != b.global_name;
+					if (a.kind == ArgOrigin::Kind::ConstGlobal
+					    || b.kind == ArgOrigin::Kind::ConstGlobal)
+						return true;  // Immutable global cannot overlap any mutable param.
+					// Both CallerParam: disjoint iff different params AND at least one is noalias.
+					if (a.param_index == b.param_index)
+						return false;
+					const auto it = param_noalias.find(caller_name);
+					if (it == param_noalias.end())
+						return false;
+					return (a.param_index < it->second.size() && it->second[a.param_index])
+					    || (b.param_index < it->second.size() && it->second[b.param_index]);
+				};
+
+				// Strip internal functions that have 0 call sites (except explicit `p.noalias`/`out_ok`).
+				for (const auto& [name, fi]: infos)
+				{
+					const bool is_internal_cand =
+						!fi.symbol->is_imported && !fi.symbol->is_pub
+						&& fi.symbol->export_linkage == ExportLinkage::None
+						&& !fi.decl->is_extern && name != "main";
+					if (!is_internal_cand || internal_call_count[name] > 0)
+						continue;
+					const bool out_ok = fn_allows_out_noalias(name, fi);
+					auto&      na     = param_noalias[name];
+					for (std::size_t i = 0; i < fi.symbol->parameters.size(); ++i)
+					{
+						const ParameterSymbol& p = fi.symbol->parameters[i];
+						if (!p.noalias && !(p.out && out_ok))
+							na[i] = false;
+					}
+				}
+
+				bool na_changed = true;
+				while (na_changed)
+				{
+					na_changed = false;
+					for (const InternalCallSite& cs: internal_call_sites)
+					{
+						const auto callee_it = infos.find(cs.callee);
+						if (callee_it == infos.end())
+							continue;
+						const FnInfo&     callee_fi = callee_it->second;
+						auto&             callee_na = param_noalias[cs.callee];
+						const std::size_t n         = callee_fi.symbol->parameters.size();
+						const bool        out_ok    = fn_allows_out_noalias(cs.callee, callee_fi);
+						const auto        caller_it = infos.find(cs.caller);
+						// Fail-closed: strip all propagated `noalias` if a call site cannot be analyzed.
+						if (caller_it == infos.end() || !cs.call_expr
+						    || cs.call_expr->arguments.size() != n)
+						{
+							for (std::size_t i = 0; i < n; ++i)
+							{
+								const ParameterSymbol& pi = callee_fi.symbol->parameters[i];
+								if (callee_na[i] && !pi.noalias && !(pi.out && out_ok))
+								{
+									callee_na[i] = false;
+									na_changed   = true;
+								}
+							}
+							continue;
+						}
+						const FnInfo&          caller_fi = caller_it->second;
+						std::vector<ArgOrigin> origins(n);
+						std::vector<bool>      is_mem(n, false);
+						std::vector<bool>      is_mut(n, false);
+						for (std::size_t i = 0; i < n; ++i)
+						{
+							const ParameterSymbol& p = callee_fi.symbol->parameters[i];
+							is_mem[i] = p.out || PassParamByPointer(*callee_fi.symbol, p)
+							         || p.type.kind == Type::Kind::Slice;
+							if (!is_mem[i])
+								continue;
+							is_mut[i] = p.out
+							         || (p.type.kind == Type::Kind::Slice && !p.type.is_const);
+							origins[i] = classify_arg_origin(
+								caller_fi, cs.call_expr->arguments[i].get(), p
+							);
+						}
+						for (std::size_t i = 0; i < n; ++i)
+						{
+							if (!callee_na[i])
+								continue;
+							const ParameterSymbol& pi = callee_fi.symbol->parameters[i];
+							if (pi.noalias || (pi.out && out_ok))
+								continue;  // Statically guaranteed by language rules.
+							bool ok = true;
+							for (std::size_t j = 0; j < n; ++j)
+							{
+								if (i == j || !is_mem[j])
+									continue;
+								// LLVM LangRef `noalias`: conflict exists only when at least one
+								// side can modify memory during the call.
+								if (!is_mut[i] && !is_mut[j])
+									continue;
+								if (!origins_disjoint(origins[i], origins[j], cs.caller))
+								{
+									ok = false;
+									break;
+								}
+							}
+							if (!ok)
+							{
+								callee_na[i] = false;
+								na_changed   = true;
+							}
+						}
+					}
+				}
+
+				const bool allow_preserve_most =
+					!m_options.has_max_stack_budget && TargetSupportsPreserveMost();
+				constexpr unsigned kPreserveMostCallConv = 14;  // LLVMPreserveMostCallConv
+
+				for (const auto& [name, fi]: infos)
+				{
+					// Conservatively treat any transitive reference to a mutable global
+					// (including `out g.f`, mutable slice `g.buf`, and store builtins) as a
+					// potential mutable-global write for call-site `const Struct` snapshots.
+					if (touches_mut_global[name])
+						m_fn_writes_mutable_global.insert(name);
 					if (is_nounwind[name])
 						AddAttribute(fi.fn, LLVMAttributeFunctionIndex, "nounwind");
 					if (is_willreturn[name])
@@ -5795,7 +7717,46 @@ namespace Rhenium
 						AddAttribute(fi.fn, LLVMAttributeFunctionIndex, "willreturn");
 						AddAttribute(fi.fn, LLVMAttributeFunctionIndex, "mustprogress");
 					}
+					{
+						const auto& na             = param_noalias[name];
+						const bool  flat_no_escape = is_no_escape[name] && !fn_has_nested_view_param(fi);
+						unsigned    llvm_index     = ReturnBySretPointer(*fi.symbol) ? 1u : 0u;
+						for (std::size_t i = 0; i < fi.symbol->parameters.size(); ++i)
+						{
+							const ParameterSymbol& p = fi.symbol->parameters[i];
+							if (i < na.size() && na[i])
+								AddAttribute(fi.fn, llvm_index + 1, "noalias");
+							if (flat_no_escape
+							    && (p.out || PassParamByPointer(*fi.symbol, p)
+							        || p.type.kind == Type::Kind::Slice))
+								AddCapturesNoneAttribute(fi.fn, llvm_index + 1);
+							llvm_index +=
+								(p.type.kind == Type::Kind::Slice && !p.out) ? 2u : 1u;
+						}
+					}
+					if (allow_preserve_most && address_taken_fns.count(name) == 0
+					    && tail_called_fns.count(name) == 0
+					    && FunctionEligibleForPreserveMost(*fi.symbol))
+					{
+						bool features_match = true;
+						if (const auto cf_it = caller_feature_sets.find(name);
+						    cf_it != caller_feature_sets.end())
+						{
+							for (const auto& cf: cf_it->second)
+								if (cf != fi.canonical_features)
+								{
+									features_match = false;
+									break;
+								}
+						}
+						if (features_match)
+							LLVM().LLVMSetFunctionCallConv(fi.fn, kPreserveMostCallConv);
+					}
 				}
+				// Mark extern/imported functions conservatively as writing mutable globals.
+				for (const auto& [name, sym]: m_semantics.functions)
+					if (sym.is_extern || sym.is_imported)
+						m_fn_writes_mutable_global.insert(name);
 			}
 
 			// Unsinks constant-step loop induction updates that SimplifyCFG's common-instruction
@@ -9064,7 +11025,10 @@ namespace Rhenium
 				m_scopes.clear();
 				m_local_var_symbols.clear();
 				m_escaped_local_symbols.clear();
+				m_mutated_local_symbols.clear();
 				m_tail_slice_vars.clear();
+				m_index_cursor_vars.clear();
+				m_index_cursor_ptr_cmps.clear();
 				m_break_targets.clear();
 				m_continue_targets.clear();
 				m_label_blocks.clear();
@@ -9100,7 +11064,108 @@ namespace Rhenium
 					m_local_var_symbols,
 					m_escaped_local_symbols
 				);
+				// Collect every local or parameter symbol mutated anywhere in the function body
+				// (direct assignment, `out` argument, or escaped address).
+				m_mutated_local_symbols = m_escaped_local_symbols;
+				if (function.body)
+				{
+					auto collect_mut_expr = [&](auto&& self, const Expr* e) -> void
+					{
+						if (!e)
+							return;
+						if (e->kind == Expr::Kind::Call)
+						{
+							const auto rc = m_semantics.resolved_calls.find(e);
+							const auto fit = (rc != m_semantics.resolved_calls.end())
+							                   ? m_semantics.functions.find(rc->second)
+							                   : m_semantics.functions.end();
+							if (fit != m_semantics.functions.end())
+							{
+								const std::size_t n = std::min(
+									e->arguments.size(), fit->second.parameters.size()
+								);
+								for (std::size_t i = 0; i < n; ++i)
+									if (fit->second.parameters[i].out)
+										if (const void* r =
+										        CallArgRootSymbol(e->arguments[i].get()))
+											m_mutated_local_symbols.insert(r);
+							}
+							else if (rc != m_semantics.resolved_calls.end())
+							{
+								for (const auto& a: e->arguments)
+									if (const void* r = CallArgRootSymbol(a.get()))
+										m_mutated_local_symbols.insert(r);
+							}
+							else
+							{
+								// Fail closed for builtins / unresolved calls (e.g. `mul_wide_u32`,
+								// `addc_u32/u64`, `subb_u32/u64`, `clmul_u64` write through lvalue
+								// arguments via `EmitAddress`): treat every argument root as
+								// mutated unless the call is a pure type conversion or a direct
+								// known non-lvalue-output builtin (for store builtins, still mark
+								// argument 0 as mutated in case it targets a local fixed array).
+								const ExpressionInfo* ci = m_semantics.Get(e);
+								if (!ci || !ci->is_type_conversion)
+								{
+									const bool is_direct_non_mut =
+										e->first && e->first->kind == Expr::Kind::Name
+										&& m_semantics.Get(e->first.get()) == nullptr
+										&& IsKnownNonMutatingBuiltin(e->first->text);
+									if (is_direct_non_mut)
+									{
+										const std::string& nm = e->first->text;
+										if ((nm == "store_le16" || nm == "store_le32"
+										     || nm == "store_le64" || nm == "store_be16"
+										     || nm == "store_be32" || nm == "store_be64"
+										     || nm == "vstore" || nm == "vstore_bytes"
+										     || nm == "vstore_stream" || nm == "vstore_partial")
+										    && !e->arguments.empty())
+										{
+											if (const void* r =
+											        CallArgRootSymbol(e->arguments[0].get()))
+												m_mutated_local_symbols.insert(r);
+										}
+									}
+									else
+									{
+										for (const auto& a: e->arguments)
+											if (const void* r = CallArgRootSymbol(a.get()))
+												m_mutated_local_symbols.insert(r);
+									}
+								}
+							}
+						}
+						self(self, e->first.get());
+						self(self, e->second.get());
+						self(self, e->third.get());
+						for (const auto& a: e->arguments)
+							self(self, a.get());
+						for (const auto& it: e->initializers)
+							self(self, it.value.get());
+					};
+					auto collect_mut_stmt = [&](auto&& self, const Stmt* s) -> void
+					{
+						if (!s)
+							return;
+						if (s->kind == Stmt::Kind::Assignment && s->condition)
+							if (const void* r = CallArgRootSymbol(s->condition.get()))
+								m_mutated_local_symbols.insert(r);
+						collect_mut_expr(collect_mut_expr, s->array_extent.get());
+						collect_mut_expr(collect_mut_expr, s->expression.get());
+						collect_mut_expr(collect_mut_expr, s->condition.get());
+						self(self, s->initializer.get());
+						self(self, s->iteration.get());
+						self(self, s->then_branch.get());
+						self(self, s->else_branch.get());
+						for (const auto& sub: s->statements)
+							self(self, sub.get());
+						for (const auto& arm: s->arms)
+							self(self, arm.get());
+					};
+					collect_mut_stmt(collect_mut_stmt, function.body.get());
+				}
 				AnalyzeTailSliceCursors(function.body.get(), m_tail_slice_vars);
+				AnalyzeSliceIndexCursors(function);
 				if (function.body && function.body->kind == Stmt::Kind::Block)
 					for (const auto& statement: function.body->statements)
 						if (statement->kind == Stmt::Kind::Label)
@@ -9267,6 +11332,51 @@ namespace Rhenium
 					}
 					local.symbol = parameter.symbol;
 					m_scopes.back().locals.emplace(parameter.name, local);
+				}
+
+				// Promote selected immutable `usize` parameter cursors to direct `gep i8`
+				// pointers relative to their paired `u8[]` slice parameter.
+				if (!m_index_cursor_vars.empty())
+				{
+					LLVMTypeRef i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+					LLVMTypeRef i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+					for (const ParameterSymbol& parameter: m_current_symbol->parameters)
+					{
+						if (parameter.out || !parameter.symbol)
+							continue;
+						const auto ic_it = m_index_cursor_vars.find(parameter.symbol);
+						if (ic_it == m_index_cursor_vars.end())
+							continue;
+						const Local* slice_local = LookupLocalBySymbol(ic_it->second.slice_sym);
+						auto         param_it    = m_scopes.back().locals.find(parameter.name);
+						if (!slice_local || !slice_local->pointer || !slice_local->length
+						    || param_it == m_scopes.back().locals.end()
+						    || !param_it->second.address)
+							continue;
+						LLVMValueRef p_val = LLVM().LLVMBuildLoad2(
+							m_builder.get(),
+							i64_ty,
+							param_it->second.address,
+							(parameter.name + ".init").c_str()
+						);
+						LLVMValueRef dp = LLVM().LLVMBuildGEP2(
+							m_builder.get(),
+							i8_ty,
+							slice_local->pointer,
+							&p_val,
+							1,
+							(parameter.name + ".dp").c_str()
+						);
+						Local& pl                 = param_it->second;
+						pl.is_const               = true;
+						pl.is_index_cursor        = true;
+						pl.index_cursor_is_const  = true;
+						pl.index_cursor_slice_sym = ic_it->second.slice_sym;
+						pl.index_cursor_base_ptr  = slice_local->pointer;
+						pl.index_cursor_len       = slice_local->length;
+						pl.pointer                = dp;
+						pl.address                = nullptr;
+					}
 				}
 
 				if (function.body)
@@ -9542,10 +11652,20 @@ namespace Rhenium
 				{
 					case Stmt::Kind::Block:
 						PushScope(statement.span);
-						for (const auto& child: statement.statements)
+						for (std::size_t si = 0; si < statement.statements.size(); ++si)
 						{
+							const auto& child = statement.statements[si];
 							if (IsTerminated(m_builder.get()) && child->kind != Stmt::Kind::Label)
 								continue;
+							if (si + 1 < statement.statements.size() && child
+							    && statement.statements[si + 1]
+							    && TryEmitPairedU32Store64(
+									*child, *statement.statements[si + 1]
+								))
+							{
+								++si;
+								continue;
+							}
 							EmitStatement(*child);
 						}
 						PopScope();
@@ -9619,8 +11739,7 @@ namespace Rhenium
                                     );
 									local.tail_init_ptr   = init_ptr;
 									local.tail_init_len   = init_len;
-									local.tail_end_ptr    = LLVM().LLVMBuildInBoundsGEP2(
-                                        m_builder.get(),
+									local.tail_end_ptr    = BuildInBoundsNUWGEP2(
                                         i8_ty,
                                         init_ptr,
                                         &init_len,
@@ -9636,10 +11755,71 @@ namespace Rhenium
 									break;
 								}
 							}
+							if (const auto ic_it = m_index_cursor_vars.find(var_sym);
+							    ic_it != m_index_cursor_vars.end() && statement.expression)
+							{
+								const Local* slice_local =
+									LookupLocalBySymbol(ic_it->second.slice_sym);
+								if (slice_local && slice_local->pointer && slice_local->length)
+								{
+									LLVMTypeRef i8_ty =
+										LLVM().LLVMInt8TypeInContext(m_context.get());
+									LLVMValueRef dp = TryEmitIndexCursorPtrExpr(
+										*statement.expression, ic_it->second.slice_sym
+									);
+									if (!dp)
+									{
+										Value init_v = EmitExpression(*statement.expression);
+										LLVMValueRef init_i64 =
+											MaterializeValue(init_v, type, statement.expression->span);
+										if (init_i64)
+											dp = LLVM().LLVMBuildGEP2(
+												m_builder.get(),
+												i8_ty,
+												slice_local->pointer,
+												&init_i64,
+												1,
+												(statement.name + ".dp.init").c_str()
+											);
+									}
+									if (dp)
+									{
+										Local local;
+										local.type                   = type;
+										local.symbol                 = var_sym;
+										local.is_const               = statement.is_const;
+										local.is_index_cursor        = true;
+										local.index_cursor_is_const  = ic_it->second.is_const_derived;
+										local.index_cursor_slice_sym = ic_it->second.slice_sym;
+										local.index_cursor_base_ptr  = slice_local->pointer;
+										local.index_cursor_len       = slice_local->length;
+										if (ic_it->second.is_const_derived)
+										{
+											local.pointer = dp;
+											local.address = nullptr;
+										}
+										else
+										{
+											local.address = CreateAlloca(
+												Type::Pointer(Type::Integer(8, false, "u8"), false),
+												statement.name + ".dp"
+											);
+											LLVM().LLVMBuildStore(m_builder.get(), dp, local.address);
+										}
+										m_scopes.back().locals[statement.name] = std::move(local);
+										break;
+									}
+								}
+							}
 							Local local;
 							local.type     = type;
 							local.symbol   = var_sym;
 							local.is_const = statement.is_const;
+							if (statement.is_const && statement.expression)
+							{
+								local.const_init_expr        = statement.expression.get();
+								local.const_init_in_wrapping = (m_wrapping_depth != 0);
+							}
 							if (statement.is_const && statement.expression
 							    && type.IsConcreteInteger() && !type.is_signed && !type.is_secret
 							    && type.bit_width == 64)
@@ -9726,8 +11906,7 @@ namespace Rhenium
 										tail_local->address,
 										"tail.cur"
 									);
-									LLVMValueRef next_ptr = LLVM().LLVMBuildInBoundsGEP2(
-										m_builder.get(),
+									LLVMValueRef next_ptr = BuildInBoundsNUWGEP2(
 										i8_ty,
 										cur_ptr,
 										&step_i64,
@@ -9740,6 +11919,108 @@ namespace Rhenium
 										tail_local->address
 									);
 									break;
+								}
+								if (tail_local && tail_local->is_index_cursor
+								    && !tail_local->index_cursor_is_const && tail_local->address)
+								{
+									LLVMTypeRef ptr_ty =
+										LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+									LLVMTypeRef i8_ty =
+										LLVM().LLVMInt8TypeInContext(m_context.get());
+									LLVMTypeRef i64_ty =
+										LLVM().LLVMInt64TypeInContext(m_context.get());
+									LLVMValueRef next_dp = nullptr;
+									if (statement.operation == "=" && statement.expression)
+									{
+										next_dp = TryEmitIndexCursorPtrExpr(
+											*statement.expression,
+											tail_local->index_cursor_slice_sym
+										);
+										if (!next_dp)
+										{
+											Value rhs_v = EmitExpression(*statement.expression);
+											LLVMValueRef rhs_i64 = MaterializeValue(
+												rhs_v,
+												tail_local->type,
+												statement.expression->span
+											);
+											if (rhs_i64)
+												next_dp = LLVM().LLVMBuildGEP2(
+													m_builder.get(),
+													i8_ty,
+													tail_local->index_cursor_base_ptr,
+													&rhs_i64,
+													1,
+													"idxcur.set"
+												);
+										}
+									}
+									else if (statement.operation == "++"
+									         || statement.operation == "--")
+									{
+										LLVMValueRef cur_dp = LLVM().LLVMBuildLoad2(
+											m_builder.get(),
+											ptr_ty,
+											tail_local->address,
+											"idxcur.cur"
+										);
+										LLVMValueRef step = LLVM().LLVMConstInt(
+											i64_ty,
+											statement.operation == "++"
+												? std::uint64_t{1}
+												: ~std::uint64_t{0},
+											false
+										);
+										next_dp = LLVM().LLVMBuildGEP2(
+											m_builder.get(),
+											i8_ty,
+											cur_dp,
+											&step,
+											1,
+											"idxcur.step"
+										);
+									}
+									else if ((statement.operation == "+="
+									          || statement.operation == "-=")
+									         && statement.expression)
+									{
+										LLVMValueRef cur_dp = LLVM().LLVMBuildLoad2(
+											m_builder.get(),
+											ptr_ty,
+											tail_local->address,
+											"idxcur.cur"
+										);
+										Value rhs_v = EmitExpression(*statement.expression);
+										LLVMValueRef step = MaterializeValue(
+											rhs_v,
+											tail_local->type,
+											statement.expression->span
+										);
+										if (step)
+										{
+											if (statement.operation == "-=")
+												step = LLVM().LLVMBuildNeg(
+													m_builder.get(), step, "idxcur.neg"
+												);
+											next_dp = LLVM().LLVMBuildGEP2(
+												m_builder.get(),
+												i8_ty,
+												cur_dp,
+												&step,
+												1,
+												"idxcur.adv"
+											);
+										}
+									}
+									if (next_dp)
+									{
+										LLVM().LLVMBuildStore(
+											m_builder.get(),
+											next_dp,
+											tail_local->address
+										);
+										break;
+									}
 								}
 							}
 							if (statement.condition && statement.condition->kind == Expr::Kind::Index
@@ -10163,6 +12444,115 @@ namespace Rhenium
 				return nullptr;
 			}
 
+			bool ExprContainsExplicitBranchHint(const Expr* expr) const
+			{
+				if (!expr)
+					return false;
+				if (IsHintCall(expr, "likely") || IsHintCall(expr, "unlikely"))
+					return true;
+				if (ExprContainsExplicitBranchHint(expr->first.get())
+				    || ExprContainsExplicitBranchHint(expr->second.get())
+				    || ExprContainsExplicitBranchHint(expr->third.get()))
+					return true;
+				for (const auto& a: expr->arguments)
+					if (ExprContainsExplicitBranchHint(a.get()))
+						return true;
+				return false;
+			}
+
+			bool ExprUnconditionallyCallsCold(const Expr* expr) const
+			{
+				if (!expr)
+					return false;
+				if (expr->kind == Expr::Kind::Binary
+				    && (expr->text == "&&" || expr->text == "||"))
+					return ExprUnconditionallyCallsCold(expr->first.get());
+				if (expr->kind == Expr::Kind::Conditional)
+					return ExprUnconditionallyCallsCold(expr->first.get());
+				if (expr->kind == Expr::Kind::Call)
+				{
+					if (const auto rc = m_semantics.resolved_calls.find(expr);
+					    rc != m_semantics.resolved_calls.end())
+					{
+						const auto fit = m_semantics.functions.find(rc->second);
+						if (fit != m_semantics.functions.end() && fit->second.declaration
+						    && fit->second.declaration->is_cold)
+							return true;
+					}
+					for (const auto& a: expr->arguments)
+						if (ExprUnconditionallyCallsCold(a.get()))
+							return true;
+					return false;
+				}
+				if (ExprUnconditionallyCallsCold(expr->first.get())
+				    || ExprUnconditionallyCallsCold(expr->second.get())
+				    || ExprUnconditionallyCallsCold(expr->third.get()))
+					return true;
+				for (const auto& it: expr->initializers)
+					if (ExprUnconditionallyCallsCold(it.value.get()))
+						return true;
+				return false;
+			}
+
+			bool StmtUnconditionallyCallsCold(const Stmt* stmt) const
+			{
+				if (!stmt)
+					return false;
+				switch (stmt->kind)
+				{
+					case Stmt::Kind::Block:
+						for (const auto& child: stmt->statements)
+						{
+							if (!child)
+								continue;
+							if (StmtUnconditionallyCallsCold(child.get()))
+								return true;
+							// Stop at any control-flow branch, loop, or jump so we only match
+							// straight-line unconditional cold calls.
+							if (child->kind == Stmt::Kind::If || child->kind == Stmt::Kind::While
+							    || child->kind == Stmt::Kind::CFor
+							    || child->kind == Stmt::Kind::RangeFor
+							    || child->kind == Stmt::Kind::Match
+							    || child->kind == Stmt::Kind::Return
+							    || child->kind == Stmt::Kind::Break
+							    || child->kind == Stmt::Kind::Continue
+							    || child->kind == Stmt::Kind::Goto)
+								return false;
+						}
+						return false;
+					case Stmt::Kind::Expression:
+					case Stmt::Kind::Return:
+						return ExprUnconditionallyCallsCold(stmt->expression.get());
+					case Stmt::Kind::Variable:
+						return ExprUnconditionallyCallsCold(stmt->expression.get());
+					case Stmt::Kind::Assignment:
+						return ExprUnconditionallyCallsCold(stmt->condition.get())
+						    || ExprUnconditionallyCallsCold(stmt->expression.get());
+					default: return false;
+				}
+			}
+
+			bool StmtUnconditionallyExitsLoop(const Stmt* stmt) const
+			{
+				if (!stmt)
+					return false;
+				switch (stmt->kind)
+				{
+					case Stmt::Kind::Break:
+					case Stmt::Kind::Return: return true;
+					case Stmt::Kind::Block:
+						for (const auto& child: stmt->statements)
+							if (StmtUnconditionallyExitsLoop(child.get()))
+								return true;
+						return false;
+					case Stmt::Kind::If:
+						return stmt->then_branch && stmt->else_branch
+						    && StmtUnconditionallyExitsLoop(stmt->then_branch.get())
+						    && StmtUnconditionallyExitsLoop(stmt->else_branch.get());
+					default: return false;
+				}
+			}
+
 			void EmitIf(const Stmt& statement)
 			{
 				if (const auto static_cond = TryEvalStaticTargetBool(statement.condition.get()))
@@ -10193,7 +12583,19 @@ namespace Rhenium
 					m_current_function,
 					"if.end"
 				);
-				EmitBranchOnBool(*statement.condition, then_block, else_block, BranchHint::None);
+				BranchHint auto_hint = BranchHint::None;
+				const ExpressionInfo* cond_info = m_semantics.Get(statement.condition.get());
+				if ((!cond_info || !cond_info->type.is_secret)
+				    && !ExprContainsExplicitBranchHint(statement.condition.get()))
+				{
+					const bool then_cold =
+						StmtUnconditionallyCallsCold(statement.then_branch.get());
+					const bool else_cold =
+						StmtUnconditionallyCallsCold(statement.else_branch.get());
+					if (then_cold != else_cold)
+						auto_hint = then_cold ? BranchHint::Unlikely : BranchHint::Likely;
+				}
+				EmitBranchOnBool(*statement.condition, then_block, else_block, auto_hint);
 				LLVM().LLVMPositionBuilderAtEnd(m_builder.get(), then_block);
 				if (statement.then_branch)
 					EmitStatement(*statement.then_branch);
@@ -10313,8 +12715,7 @@ namespace Rhenium
 				const bool   allow_inbounds = !InvolvesRawPointerDereference(statement.expression.get());
 				LLVMValueRef element_address =
 					allow_inbounds
-						? LLVM().LLVMBuildInBoundsGEP2(
-							  m_builder.get(),
+						? BuildInBoundsNUWGEP2(
 							  LowerType(element_type),
 							  pointer,
 							  &index,
@@ -10426,7 +12827,7 @@ namespace Rhenium
 				    ))
 				{
 					if (const Local* iv_local = LookupLocal(statement.initializer->name);
-					    iv_local && iv_local->address)
+					    iv_local && iv_local->address && !iv_local->is_index_cursor)
 					{
 						LLVMTypeRef  iv_llvm_ty = LowerType(counted->iv_type);
 						LLVMValueRef start_val  = LLVM().LLVMBuildLoad2(
@@ -10934,13 +13335,13 @@ namespace Rhenium
 								                         && !InvolvesRawPointerDereference(
 															 expression.first.get()
 														 ))
-								                          ? LLVM().LLVMBuildInBoundsGEP2(
-																m_builder.get(),
+								                          ? BuildInBoundsNUWGEP2(
 																LowerType(*result.type.element),
 																base_ptr,
 																&start_i64,
 																1,
-																"subslice.ptr"
+																"subslice.ptr",
+																!start_val.type.is_signed
 															)
 								                          : LLVM().LLVMBuildGEP2(
 																m_builder.get(),
@@ -11060,6 +13461,35 @@ namespace Rhenium
 						result.address      = nullptr;
 						result.length       = nullptr;
 						result.tail_end_ptr = local->tail_end_ptr;
+						return result;
+					}
+					if (local->is_index_cursor && local->index_cursor_base_ptr)
+					{
+						LLVMTypeRef ptr_ty =
+							LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+						LLVMTypeRef i64_ty =
+							LLVM().LLVMInt64TypeInContext(m_context.get());
+						LLVMValueRef dp = local->index_cursor_is_const
+						                    ? local->pointer
+						                    : LLVM().LLVMBuildLoad2(
+												  m_builder.get(),
+												  ptr_ty,
+												  local->address,
+												  (expression.text + ".dp").c_str()
+											  );
+						LLVMValueRef dp_i = LLVM().LLVMBuildPtrToInt(
+							m_builder.get(), dp, i64_ty, "idxcur.p2i"
+						);
+						LLVMValueRef base_i = LLVM().LLVMBuildPtrToInt(
+							m_builder.get(),
+							local->index_cursor_base_ptr,
+							i64_ty,
+							"idxcur.base.i"
+						);
+						result.value = LLVM().LLVMBuildSub(
+							m_builder.get(), dp_i, base_i, "idxcur.idx"
+						);
+						result.address = nullptr;
 						return result;
 					}
 					result.address = local->address;
@@ -11603,8 +14033,7 @@ namespace Rhenium
 					zero,
 					"tail.lim_sel"
 				);
-				LLVMValueRef lim_ptr = LLVM().LLVMBuildInBoundsGEP2(
-					m_builder.get(),
+				LLVMValueRef lim_ptr = BuildInBoundsNUWGEP2(
 					i8_ty,
 					local.tail_init_ptr,
 					&lim_off,
@@ -11760,12 +14189,874 @@ namespace Rhenium
 				return result;
 			}
 
+			// D7: Proof-backed packed `u16` halfword load peephole:
+			//   `(arr[idx] >> ((k & 1) << 4)) & 0xffff`
+			// where `arr` is a verified `u32[]`/`u32[N]` (4-byte aligned, non-raw-pointer,
+			// non-secret, non-unsafe) and `k` is unsigned -> endian-aware `inbounds nuw`
+			// `load i16 align 2` + `zext i32`. When `idx` (or its immutable `const usize`
+			// initializer) decomposes as `base + usize((k >> 1) & M)` for the exact same
+			// immutable symbol `k`, emits `gep i32 %arr, zext64(base)` + `gep i16, (k & (2M+1))`
+			// so LLVM hoists the bucket base pointer and emits a single `movzwl (%base,%k,2)`.
+			std::optional<Value> TryEmitPackedU16Load(
+				const Expr& expression,
+				const Type& type
+			)
+			{
+				if (expression.text != "&" || m_current_function_has_unsafe
+				    || m_wrapping_depth != 0
+				    || !type.IsConcreteInteger() || type.is_signed || type.bit_width != 32
+				    || type.is_secret || !expression.first || !expression.second)
+					return std::nullopt;
+
+				auto is_const_u64 = [&](const Expr* e, std::uint64_t expected) -> bool
+				{
+					auto v = TryEvalPureUnsignedConst(e);
+					return v.has_value() && *v == expected;
+				};
+				const Expr* shift_expr = nullptr;
+				if (is_const_u64(expression.second.get(), 0xffffu))
+					shift_expr = expression.first.get();
+				else if (is_const_u64(expression.first.get(), 0xffffu))
+					shift_expr = expression.second.get();
+				else
+					return std::nullopt;
+
+				if (!shift_expr || shift_expr->kind != Expr::Kind::Binary
+				    || shift_expr->text != ">>" || !shift_expr->first || !shift_expr->second)
+					return std::nullopt;
+
+				// LHS of `>>` must be `arr[idx]` where `arr` is a safe `u32[]` or `u32[N]`.
+				const Expr* idx_expr = shift_expr->first.get();
+				if (idx_expr->kind != Expr::Kind::Index || !idx_expr->first || !idx_expr->second)
+					return std::nullopt;
+				if (InvolvesRawPointerDereference(idx_expr->first.get()))
+					return std::nullopt;
+				const ExpressionInfo* arr_info = m_semantics.Get(idx_expr->first.get());
+				if (!arr_info
+				    || (arr_info->type.kind != Type::Kind::Slice
+				        && arr_info->type.kind != Type::Kind::Array)
+				    || !arr_info->type.element || !arr_info->type.element->IsConcreteInteger()
+				    || arr_info->type.element->is_signed
+				    || arr_info->type.element->bit_width != 32
+				    || arr_info->type.is_secret || arr_info->type.element->is_secret)
+					return std::nullopt;
+				const ExpressionInfo* slot_idx_info = m_semantics.Get(idx_expr->second.get());
+				if (!slot_idx_info || !slot_idx_info->type.IsConcreteInteger()
+				    || slot_idx_info->type.is_signed || slot_idx_info->type.is_secret
+				    || slot_idx_info->type.bit_width > 64)
+					return std::nullopt;
+
+				// RHS of `>>` must be `(k & 1) << 4` or `(k & 1) * 16` where `k` is unsigned.
+				const Expr* sh_amt = shift_expr->second.get();
+				const Expr* bit0_expr = nullptr;
+				if (sh_amt->kind == Expr::Kind::Binary && sh_amt->text == "<<"
+				    && is_const_u64(sh_amt->second.get(), 4u))
+					bit0_expr = sh_amt->first.get();
+				else if (sh_amt->kind == Expr::Kind::Binary && sh_amt->text == "*")
+				{
+					if (is_const_u64(sh_amt->second.get(), 16u))
+						bit0_expr = sh_amt->first.get();
+					else if (is_const_u64(sh_amt->first.get(), 16u))
+						bit0_expr = sh_amt->second.get();
+				}
+				if (!bit0_expr || bit0_expr->kind != Expr::Kind::Binary
+				    || bit0_expr->text != "&" || !bit0_expr->first || !bit0_expr->second)
+					return std::nullopt;
+				const Expr* k_expr = nullptr;
+				if (is_const_u64(bit0_expr->second.get(), 1u))
+					k_expr = bit0_expr->first.get();
+				else if (is_const_u64(bit0_expr->first.get(), 1u))
+					k_expr = bit0_expr->second.get();
+				else
+					return std::nullopt;
+				const ExpressionInfo* k_info = m_semantics.Get(k_expr);
+				if (!k_info || !k_info->type.IsConcreteInteger() || k_info->type.is_signed
+				    || k_info->type.is_secret || k_info->type.bit_width > 64)
+					return std::nullopt;
+
+				auto unwrap_unsigned_widening_cast = [&](const Expr* e) -> const Expr*
+				{
+					while (e && e->kind == Expr::Kind::Call && e->arguments.size() == 1)
+					{
+						const ExpressionInfo* ci = m_semantics.Get(e);
+						const ExpressionInfo* ai = m_semantics.Get(e->arguments[0].get());
+						if (!ci || !ai || !ci->is_type_conversion
+						    || !ci->type.IsConcreteInteger() || ci->type.is_signed
+						    || !ai->type.IsConcreteInteger() || ai->type.is_signed
+						    || ci->type.bit_width < ai->type.bit_width)
+							break;
+						e = e->arguments[0].get();
+					}
+					return e;
+				};
+				auto expr_has_no_calls = [&](auto&& self, const Expr* e) -> bool
+				{
+					if (!e)
+						return true;
+					if (e->kind == Expr::Kind::Call)
+					{
+						const ExpressionInfo* ci = m_semantics.Get(e);
+						if (!ci || !ci->is_type_conversion)
+							return false;
+					}
+					if (!self(self, e->first.get()) || !self(self, e->second.get())
+					    || !self(self, e->third.get()))
+						return false;
+					for (const auto& a: e->arguments)
+						if (!self(self, a.get()))
+							return false;
+					for (const auto& it: e->initializers)
+						if (!self(self, it.value.get()))
+							return false;
+					return true;
+				};
+				// Preserve exact left-to-right evaluation order: never move the `arr[idx]`
+				// memory load across a potentially side-effecting shift operand `k_expr`
+				// (or index expression).
+				if (!expr_has_no_calls(expr_has_no_calls, k_expr)
+				    || !expr_has_no_calls(expr_has_no_calls, idx_expr->second.get()))
+					return std::nullopt;
+
+				const bool is_be =
+					m_target_data && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian;
+				LLVMTypeRef i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVMTypeRef i16_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 16);
+
+				auto to_u64 = [&](LLVMValueRef v, const char* nm) -> LLVMValueRef
+				{
+					if (LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(v)) == 64)
+						return v;
+					return LLVM().LLVMBuildZExt(m_builder.get(), v, i64_ty, nm);
+				};
+
+				// Re-emitting a `const` local's initializer at a later use site is only
+				// sound when every leaf is a pure immutable scalar (const local, unmutated
+				// non-out parameter, or const global) with zero memory reads or traps.
+				auto is_immutable_pure_scalar_expr = [&](auto&& self, const Expr* e) -> bool
+				{
+					if (!e)
+						return false;
+					if (e->kind == Expr::Kind::Integer)
+						return true;
+					if (e->kind == Expr::Kind::Name)
+					{
+						const ExpressionInfo* ei = m_semantics.Get(e);
+						if (!ei || !ei->symbol || !ei->type.IsConcreteInteger()
+						    || ei->type.is_secret)
+							return false;
+						if (const Local* l = LookupLocal(e->text, ei->symbol))
+						{
+							if (l->is_const)
+								return true;
+							if (m_current_symbol)
+								for (const ParameterSymbol& p: m_current_symbol->parameters)
+									if (p.symbol == ei->symbol)
+										return !p.out
+										    && m_mutated_local_symbols.count(p.symbol) == 0;
+							return false;
+						}
+						if (const auto rg = m_semantics.resolved_globals.find(e);
+						    rg != m_semantics.resolved_globals.end())
+							return m_const_globals.count(rg->second) != 0;
+						return m_const_globals.count(e->text) != 0;
+					}
+					if (e->kind == Expr::Kind::Unary
+					    && (e->text == "+" || e->text == "-" || e->text == "~"))
+						return self(self, e->first.get());
+					if (e->kind == Expr::Kind::Binary
+					    && (e->text == "+" || e->text == "-" || e->text == "*"
+					        || e->text == "&" || e->text == "|" || e->text == "^"
+					        || e->text == "<<" || e->text == ">>"))
+						return self(self, e->first.get()) && self(self, e->second.get());
+					if (e->kind == Expr::Kind::Call && e->arguments.size() == 1)
+					{
+						const ExpressionInfo* ci = m_semantics.Get(e);
+						if (ci && ci->is_type_conversion && ci->type.IsConcreteInteger()
+						    && !ci->type.is_secret)
+							return self(self, e->arguments[0].get());
+					}
+					return false;
+				};
+
+				// Try to match `slot_idx == base + usize((k >> 1) & M)` (tracing only through
+				// an immutable `const` local declared outside `wrapping` whose base expression
+				// is pure and immutable, and requiring `k` to be an immutable local binding).
+				const Expr*   base_expr          = nullptr;
+				std::uint64_t mask_m             = 0;
+				bool          matched_decomposed = false;
+				if (k_expr->kind == Expr::Kind::Name && k_info->symbol != nullptr)
+				{
+					const Local* k_local = LookupLocal(k_expr->text, k_info->symbol);
+					if (k_local && k_local->is_const)
+					{
+						const Expr* slot_src            = idx_expr->second.get();
+						bool        expanded_const_init = false;
+						if (slot_src->kind == Expr::Kind::Name)
+						{
+							const Local* sl = LookupLocal(slot_src->text, slot_idx_info->symbol);
+							if (sl && sl->is_const && sl->const_init_expr
+							    && !sl->const_init_in_wrapping
+							    && expr_has_no_calls(expr_has_no_calls, sl->const_init_expr))
+							{
+								slot_src            = sl->const_init_expr;
+								expanded_const_init = true;
+							}
+						}
+						auto base_ok = [&](const Expr* be) -> bool
+						{
+							return expanded_const_init
+								? is_immutable_pure_scalar_expr(is_immutable_pure_scalar_expr, be)
+								: expr_has_no_calls(expr_has_no_calls, be);
+						};
+						auto match_half_shift = [&](const Expr* term,
+						                            std::uint64_t& m_out) -> bool
+						{
+							term = unwrap_unsigned_widening_cast(term);
+							if (!term || term->kind != Expr::Kind::Binary)
+								return false;
+							const Expr* shr_e = nullptr;
+							if (term->text == "&")
+							{
+								if (auto mv = TryEvalPureUnsignedConst(term->second.get()))
+								{
+									m_out = *mv;
+									shr_e = term->first.get();
+								}
+								else if (auto mv2 = TryEvalPureUnsignedConst(term->first.get()))
+								{
+									m_out = *mv2;
+									shr_e = term->second.get();
+								}
+								else
+									return false;
+							}
+							else if (term->text == ">>")
+							{
+								const std::uint32_t kw = k_info->type.bit_width;
+								m_out = (kw >= 64) ? (~std::uint64_t{0} >> 1)
+								                   : ((std::uint64_t{1} << (kw - 1)) - 1u);
+								shr_e = term;
+							}
+							else
+								return false;
+							shr_e = unwrap_unsigned_widening_cast(shr_e);
+							if (!shr_e || shr_e->kind != Expr::Kind::Binary || shr_e->text != ">>"
+							    || !is_const_u64(shr_e->second.get(), 1u))
+								return false;
+							const Expr* k2 = unwrap_unsigned_widening_cast(shr_e->first.get());
+							if (!k2 || k2->kind != Expr::Kind::Name)
+								return false;
+							const ExpressionInfo* k2_info = m_semantics.Get(k2);
+							return k2_info && k2_info->symbol == k_info->symbol;
+						};
+
+						std::uint64_t m_val = 0;
+						if (slot_src->kind == Expr::Kind::Binary && slot_src->text == "+")
+						{
+							if (match_half_shift(slot_src->second.get(), m_val)
+							    && base_ok(slot_src->first.get()))
+							{
+								const ExpressionInfo* bi = m_semantics.Get(slot_src->first.get());
+								if (bi && bi->type.IsConcreteInteger() && !bi->type.is_signed
+								    && !bi->type.is_secret && bi->type.bit_width <= 64
+								    && m_val < (std::uint64_t{1} << 62))
+								{
+									base_expr          = slot_src->first.get();
+									mask_m             = m_val;
+									matched_decomposed = true;
+								}
+							}
+							else if (match_half_shift(slot_src->first.get(), m_val)
+							         && base_ok(slot_src->second.get()))
+							{
+								const ExpressionInfo* bi = m_semantics.Get(slot_src->second.get());
+								if (bi && bi->type.IsConcreteInteger() && !bi->type.is_signed
+								    && !bi->type.is_secret && bi->type.bit_width <= 64
+								    && m_val < (std::uint64_t{1} << 62))
+								{
+									base_expr          = slot_src->second.get();
+									mask_m             = m_val;
+									matched_decomposed = true;
+								}
+							}
+						}
+					}
+				}
+
+				// Emit array base pointer cleanly (preserves normal evaluation order).
+				Value        seq     = EmitExpression(*idx_expr->first);
+				LLVMValueRef arr_ptr = SequencePointer(seq);
+				if (!arr_ptr)
+					return std::nullopt;
+
+				LLVMValueRef elem_ptr = nullptr;
+				if (matched_decomposed)
+				{
+					Value        base_v   = EmitExpression(*base_expr);
+					Value        k_v      = EmitExpression(*k_expr);
+					LLVMValueRef base64   = to_u64(base_v.value, "packed16.base64");
+					LLVMValueRef base_ptr = BuildInBoundsNUWGEP2(
+						i32_ty, arr_ptr, &base64, 1, "packed16.base"
+					);
+					LLVMValueRef k64    = to_u64(k_v.value, "packed16.k64");
+					const std::uint64_t m16 = (mask_m << 1) | 1u;
+					LLVMValueRef idx16  = LLVM().LLVMBuildAnd(
+                        m_builder.get(),
+                        k64,
+                        LLVM().LLVMConstInt(i64_ty, m16, false),
+                        "packed16.idx"
+                    );
+					if (is_be)
+						idx16 = LLVM().LLVMBuildXor(
+							m_builder.get(),
+							idx16,
+							LLVM().LLVMConstInt(i64_ty, 1u, false),
+							"packed16.be"
+						);
+					elem_ptr = BuildInBoundsNUWGEP2(
+						i16_ty, base_ptr, &idx16, 1, "packed16.ptr"
+					);
+				}
+				else
+				{
+					Value        idx_v = EmitExpression(*idx_expr->second);
+					Value        k_v   = EmitExpression(*k_expr);
+					LLVMValueRef idx64 = to_u64(idx_v.value, "packed16.slot64");
+					LLVMValueRef shl   = LLVM().LLVMBuildShl(
+                        m_builder.get(),
+                        idx64,
+                        LLVM().LLVMConstInt(i64_ty, 1u, false),
+                        "packed16.shl"
+                    );
+					if (LLVM().LLVMIsAInstruction(shl))
+						LLVM().LLVMSetNUW(shl, 1);
+					LLVMValueRef h64 = LLVM().LLVMBuildAnd(
+						m_builder.get(),
+						to_u64(k_v.value, "packed16.k64"),
+						LLVM().LLVMConstInt(i64_ty, 1u, false),
+						"packed16.half"
+					);
+					if (is_be)
+						h64 = LLVM().LLVMBuildXor(
+							m_builder.get(),
+							h64,
+							LLVM().LLVMConstInt(i64_ty, 1u, false),
+							"packed16.be"
+						);
+					LLVMValueRef idx16 =
+						LLVM().LLVMBuildOr(m_builder.get(), shl, h64, "packed16.idx");
+					elem_ptr = BuildInBoundsNUWGEP2(
+						i16_ty, arr_ptr, &idx16, 1, "packed16.ptr"
+					);
+				}
+
+				LLVMValueRef ld16 =
+					LLVM().LLVMBuildLoad2(m_builder.get(), i16_ty, elem_ptr, "packed16.ld");
+				LLVM().LLVMSetAlignment(ld16, 2);
+				Value result;
+				result.type  = type;
+				result.value = LLVM().LLVMBuildZExt(m_builder.get(), ld16, i32_ty, "packed16.u32");
+				return result;
+			}
+
+			// Helper: matches `o + 1` or `1 + o` where `o` is a pure named unsigned local/param.
+			const void* MatchPureIndexPlusOne(const Expr* expr, const Expr*& base_name_out) const
+			{
+				if (!expr || expr->kind != Expr::Kind::Binary || expr->text != "+"
+				    || !expr->first || !expr->second)
+					return nullptr;
+				auto is_one = [&](const Expr* e)
+				{
+					auto v = TryEvalPureUnsignedConst(e);
+					return v.has_value() && *v == 1u;
+				};
+				const Expr* cand = nullptr;
+				if (is_one(expr->second.get()))
+					cand = expr->first.get();
+				else if (is_one(expr->first.get()))
+					cand = expr->second.get();
+				else
+					return nullptr;
+				if (!cand || cand->kind != Expr::Kind::Name)
+					return nullptr;
+				const ExpressionInfo* ci = m_semantics.Get(cand);
+				if (!ci || !ci->symbol || !ci->type.IsConcreteInteger() || ci->type.is_signed
+				    || ci->type.is_secret || ci->type.bit_width > 64)
+					return nullptr;
+				base_name_out = cand;
+				return ci->symbol;
+			}
+
+			// Paired adjacent `u32` load fusion (little-endian):
+			//   `u64(arr[o]) | (u64(arr[o + 1]) << 32u64)`
+			// where `arr` is a verified `u32[]`/`u32[N]` (4-byte aligned, non-raw-ptr,
+			// non-secret, non-unsafe) and `o` is the exact same pure named index -> single
+			// `load i64 align 4` (`movq (%arr, %o, 4)`).
+			std::optional<Value> TryEmitPairedU32Load64(
+				const Expr& expression,
+				const Type& type
+			)
+			{
+				if (expression.text != "|" || m_current_function_has_unsafe
+				    || m_wrapping_depth != 0
+				    || !type.IsConcreteInteger() || type.is_signed || type.bit_width != 64
+				    || type.is_secret || !expression.first || !expression.second)
+					return std::nullopt;
+				if (m_target_data && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+					return std::nullopt;
+
+				auto match_u64_cast_of_u32_idx = [&](const Expr* e,
+				                                     const Expr*& arr_out,
+				                                     const Expr*& idx_out) -> bool
+				{
+					if (!e || e->kind != Expr::Kind::Call || e->arguments.size() != 1)
+						return false;
+					const ExpressionInfo* ci = m_semantics.Get(e);
+					if (!ci || !ci->is_type_conversion || !ci->type.IsConcreteInteger()
+					    || ci->type.is_signed || ci->type.bit_width != 64 || ci->type.is_secret)
+						return false;
+					const Expr* inner = e->arguments[0].get();
+					if (!inner || inner->kind != Expr::Kind::Index || !inner->first
+					    || !inner->second || InvolvesRawPointerDereference(inner->first.get()))
+						return false;
+					const ExpressionInfo* ai = m_semantics.Get(inner->first.get());
+					if (!ai
+					    || (ai->type.kind != Type::Kind::Slice
+					        && ai->type.kind != Type::Kind::Array)
+					    || !ai->type.element || !ai->type.element->IsConcreteInteger()
+					    || ai->type.element->is_signed || ai->type.element->bit_width != 32
+					    || ai->type.is_secret || ai->type.element->is_secret)
+						return false;
+					if (inner->first->kind != Expr::Kind::Name)
+						return false;
+					arr_out = inner->first.get();
+					idx_out = inner->second.get();
+					return true;
+				};
+
+				auto try_pair = [&](const Expr* lo_side, const Expr* hi_side) -> std::optional<Value>
+				{
+					if (!hi_side || hi_side->kind != Expr::Kind::Binary || hi_side->text != "<<"
+					    || !hi_side->first || !hi_side->second)
+						return std::nullopt;
+					auto sh = TryEvalPureUnsignedConst(hi_side->second.get());
+					if (!sh.has_value() || *sh != 32u)
+						return std::nullopt;
+					const Expr* lo_arr = nullptr;
+					const Expr* lo_idx = nullptr;
+					const Expr* hi_arr = nullptr;
+					const Expr* hi_idx = nullptr;
+					if (!match_u64_cast_of_u32_idx(lo_side, lo_arr, lo_idx)
+					    || !match_u64_cast_of_u32_idx(hi_side->first.get(), hi_arr, hi_idx))
+						return std::nullopt;
+					const ExpressionInfo* lai = m_semantics.Get(lo_arr);
+					const ExpressionInfo* hai = m_semantics.Get(hi_arr);
+					if (!lai || !hai || !lai->symbol || lai->symbol != hai->symbol)
+						return std::nullopt;
+					if (lo_idx->kind != Expr::Kind::Name)
+						return std::nullopt;
+					const ExpressionInfo* lii = m_semantics.Get(lo_idx);
+					const Expr*           hi_base = nullptr;
+					const void*           hi_sym  = MatchPureIndexPlusOne(hi_idx, hi_base);
+					if (!lii || !lii->symbol || !hi_sym || lii->symbol != hi_sym)
+						return std::nullopt;
+					Value        seq     = EmitExpression(*lo_arr);
+					LLVMValueRef arr_ptr = SequencePointer(seq);
+					if (!arr_ptr)
+						return std::nullopt;
+					Value        iv     = EmitExpression(*lo_idx);
+					LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+					LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+					LLVMValueRef idx64  = iv.value;
+					if (LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(idx64)) != 64)
+						idx64 = LLVM().LLVMBuildZExt(m_builder.get(), idx64, i64_ty, "u32pair.i64");
+					LLVMValueRef base_ptr =
+						BuildInBoundsNUWGEP2(i32_ty, arr_ptr, &idx64, 1, "u32pair.ld.ptr");
+					LLVMValueRef ld64 =
+						LLVM().LLVMBuildLoad2(m_builder.get(), i64_ty, base_ptr, "u32pair.ld64");
+					LLVM().LLVMSetAlignment(ld64, 4);
+					Value res;
+					res.type  = type;
+					res.value = ld64;
+					return res;
+				};
+
+				if (auto r = try_pair(expression.first.get(), expression.second.get()))
+					return r;
+				return try_pair(expression.second.get(), expression.first.get());
+			}
+
+			// Paired adjacent `u32` store fusion (little-endian):
+			//   `arr[o] = u32(v [& 0xffffffffu64]); arr[o + 1] = u32(v >> 32u64);`
+			// (in either order) where `arr` is a verified `u32[]`/`u32[N]` and `o`, `v` are
+			// non-escaped pure named locals/params -> single `store i64 align 4` (`movq`).
+			bool TryEmitPairedU32Store64(const Stmt& s0, const Stmt& s1)
+			{
+				if (m_current_function_has_unsafe || m_wrapping_depth != 0
+				    || s0.kind != Stmt::Kind::Assignment
+				    || s1.kind != Stmt::Kind::Assignment || s0.operation != "="
+				    || s1.operation != "=" || !s0.condition || !s0.expression || !s1.condition
+				    || !s1.expression)
+					return false;
+				if (m_target_data && LLVM().LLVMByteOrder(m_target_data.get()) == LLVMBigEndian)
+					return false;
+
+				auto is_unaliased_local_or_val_param = [&](const void* sym) -> bool
+				{
+					if (!sym || m_escaped_local_symbols.count(sym) != 0)
+						return false;
+					if (m_current_symbol)
+						for (const ParameterSymbol& p: m_current_symbol->parameters)
+							if (p.symbol == sym)
+								return !p.out;
+					return m_local_var_symbols.count(sym) != 0;
+				};
+
+				struct SplitStore
+				{
+					const Expr* arr      = nullptr;
+					const void* arr_sym  = nullptr;
+					const Expr* idx      = nullptr;
+					const Expr* val_name = nullptr;
+					const void* val_sym  = nullptr;
+					bool        is_hi    = false;
+				};
+
+				auto parse_split_store = [&](const Stmt& st, SplitStore& out) -> bool
+				{
+					const Expr* lhs = st.condition.get();
+					const Expr* rhs = st.expression.get();
+					if (!lhs || lhs->kind != Expr::Kind::Index || !lhs->first || !lhs->second
+					    || lhs->first->kind != Expr::Kind::Name
+					    || InvolvesRawPointerDereference(lhs->first.get()))
+						return false;
+					const ExpressionInfo* ai = m_semantics.Get(lhs->first.get());
+					if (!ai || !ai->symbol
+					    || (ai->type.kind != Type::Kind::Slice
+					        && ai->type.kind != Type::Kind::Array)
+					    || !ai->type.element || !ai->type.element->IsConcreteInteger()
+					    || ai->type.element->is_signed || ai->type.element->bit_width != 32
+					    || ai->type.is_secret || ai->type.element->is_secret)
+						return false;
+					if (!rhs || rhs->kind != Expr::Kind::Call || rhs->arguments.size() != 1)
+						return false;
+					const ExpressionInfo* ci = m_semantics.Get(rhs);
+					if (!ci || !ci->is_type_conversion || !ci->type.IsConcreteInteger()
+					    || ci->type.is_signed || ci->type.bit_width != 32 || ci->type.is_secret)
+						return false;
+					const Expr* arg = rhs->arguments[0].get();
+					if (!arg)
+						return false;
+					const Expr* v_expr = nullptr;
+					bool        hi     = false;
+					if (arg->kind == Expr::Kind::Name)
+					{
+						v_expr = arg;
+						hi     = false;
+					}
+					else if (arg->kind == Expr::Kind::Binary && arg->text == "&" && arg->first
+					         && arg->second)
+					{
+						auto m0 = TryEvalPureUnsignedConst(arg->second.get());
+						auto m1 = TryEvalPureUnsignedConst(arg->first.get());
+						if (m0.has_value() && *m0 == 0xffff'ffffu && arg->first->kind == Expr::Kind::Name)
+							v_expr = arg->first.get();
+						else if (m1.has_value() && *m1 == 0xffff'ffffu
+						         && arg->second->kind == Expr::Kind::Name)
+							v_expr = arg->second.get();
+						else
+							return false;
+						hi = false;
+					}
+					else if (arg->kind == Expr::Kind::Binary && arg->text == ">>" && arg->first
+					         && arg->second && arg->first->kind == Expr::Kind::Name)
+					{
+						auto sh = TryEvalPureUnsignedConst(arg->second.get());
+						if (!sh.has_value() || *sh != 32u)
+							return false;
+						v_expr = arg->first.get();
+						hi     = true;
+					}
+					else
+						return false;
+					const ExpressionInfo* vi = m_semantics.Get(v_expr);
+					if (!vi || !vi->symbol || !vi->type.IsConcreteInteger() || vi->type.is_signed
+					    || vi->type.bit_width != 64 || vi->type.is_secret
+					    || !is_unaliased_local_or_val_param(vi->symbol))
+						return false;
+					out.arr      = lhs->first.get();
+					out.arr_sym  = ai->symbol;
+					out.idx      = lhs->second.get();
+					out.val_name = v_expr;
+					out.val_sym  = vi->symbol;
+					out.is_hi    = hi;
+					return true;
+				};
+
+				SplitStore a, b;
+				if (!parse_split_store(s0, a) || !parse_split_store(s1, b))
+					return false;
+				if (a.arr_sym != b.arr_sym || a.val_sym != b.val_sym || a.is_hi == b.is_hi)
+					return false;
+				const SplitStore& lo = a.is_hi ? b : a;
+				const SplitStore& hi = a.is_hi ? a : b;
+				if (lo.idx->kind != Expr::Kind::Name)
+					return false;
+				const ExpressionInfo* lii = m_semantics.Get(lo.idx);
+				const Expr*           hi_base = nullptr;
+				const void*           hi_sym  = MatchPureIndexPlusOne(hi.idx, hi_base);
+				if (!lii || !lii->symbol || !hi_sym || lii->symbol != hi_sym
+				    || !is_unaliased_local_or_val_param(lii->symbol))
+					return false;
+
+				Value        seq     = EmitExpression(*lo.arr);
+				LLVMValueRef arr_ptr = SequencePointer(seq);
+				if (!arr_ptr)
+					return false;
+				Value        iv     = EmitExpression(*lo.idx);
+				Value        vv     = EmitExpression(*lo.val_name);
+				LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef  i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+				LLVMValueRef idx64  = iv.value;
+				if (LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(idx64)) != 64)
+					idx64 = LLVM().LLVMBuildZExt(m_builder.get(), idx64, i64_ty, "u32pair.i64");
+				LLVMValueRef base_ptr =
+					BuildInBoundsNUWGEP2(i32_ty, arr_ptr, &idx64, 1, "u32pair.st.ptr");
+				LLVMValueRef st = LLVM().LLVMBuildStore(m_builder.get(), vv.value, base_ptr);
+				LLVM().LLVMSetAlignment(st, 4);
+				return true;
+			}
+
+			LLVMValueRef LoadIndexCursorPtr(const Local& local)
+			{
+				if (local.index_cursor_is_const)
+					return local.pointer;
+				LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
+				return LLVM().LLVMBuildLoad2(
+					m_builder.get(), ptr_ty, local.address, "idxcur.dp"
+				);
+			}
+
+			const Local* LookupIndexCursorLocal(
+				const Expr* expr,
+				const void* required_slice_sym
+			) const
+			{
+				if (!expr || expr->kind != Expr::Kind::Name)
+					return nullptr;
+				const ExpressionInfo* ei = m_semantics.Get(expr);
+				if (!ei || !ei->symbol)
+					return nullptr;
+				const Local* local = LookupLocal(expr->text, ei->symbol);
+				if (!local || !local->is_index_cursor
+				    || local->index_cursor_slice_sym != required_slice_sym)
+					return nullptr;
+				return local;
+			}
+
+			// Emits a plain modular `gep i8` (NO `inbounds`, NO `nuw`) for `cur`,
+			// `cur + delta`, `delta + cur`, or `cur - delta` relative to `slice_sym`.
+			LLVMValueRef TryEmitIndexCursorPtrExpr(const Expr& expr, const void* slice_sym)
+			{
+				if (const Local* direct = LookupIndexCursorLocal(&expr, slice_sym))
+					return LoadIndexCursorPtr(*direct);
+				if (expr.kind != Expr::Kind::Binary
+				    || (expr.text != "+" && expr.text != "-") || !expr.first || !expr.second)
+					return nullptr;
+				LLVMTypeRef i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+				LLVMTypeRef i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				auto to_i64 = [&](Value v) -> LLVMValueRef
+				{
+					LLVMValueRef val = v.value;
+					if (val && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(val)) == LLVMIntegerTypeKind
+					    && LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(val)) != 64)
+						val = LLVM().LLVMBuildIntCast2(
+							m_builder.get(), val, i64_ty, v.type.is_signed, "idxcur.off"
+						);
+					return val;
+				};
+				if (const Local* lhs = LookupIndexCursorLocal(expr.first.get(), slice_sym))
+				{
+					LLVMValueRef dp    = LoadIndexCursorPtr(*lhs);
+					LLVMValueRef delta = to_i64(EmitExpression(*expr.second));
+					if (!delta)
+						return nullptr;
+					if (expr.text == "-")
+						delta = LLVM().LLVMBuildNeg(m_builder.get(), delta, "idxcur.neg");
+					return LLVM().LLVMBuildGEP2(
+						m_builder.get(), i8_ty, dp, &delta, 1, "idxcur.derived"
+					);
+				}
+				if (expr.text == "+")
+				{
+					if (const Local* rhs = LookupIndexCursorLocal(expr.second.get(), slice_sym))
+					{
+						LLVMValueRef delta = to_i64(EmitExpression(*expr.first));
+						LLVMValueRef dp    = LoadIndexCursorPtr(*rhs);
+						if (!delta)
+							return nullptr;
+						return LLVM().LLVMBuildGEP2(
+							m_builder.get(), i8_ty, dp, &delta, 1, "idxcur.derived"
+						);
+					}
+				}
+				return nullptr;
+			}
+
+			// Emits an element pointer directly from a D10 slice-index cursor for `S[idx]`:
+			//   - `S[cur]`     -> `%dp` directly (0 GEPs)
+			//   - `S[cur + k]` -> `inbounds nuw gep i8 %dp, k` when `allow_inbounds && m_wrapping_depth == 0`
+			//                     (verifier proved non-overflowing `cur + k < S.len`, so `0 <= cur <= cur + k <= S.len`),
+			//                     else plain `gep i8`
+			//   - `S[cur - d]` -> ALWAYS plain `gep i8 %dp, -d` (NO `inbounds`, closing wrap/OOB-cursor corner case).
+			LLVMValueRef TryEmitIndexCursorElementPtr(
+				const Expr* slice_expr,
+				const Expr* idx_expr,
+				bool        allow_inbounds,
+				const char* name
+			)
+			{
+				if (!slice_expr || !idx_expr || slice_expr->kind != Expr::Kind::Name
+				    || m_index_cursor_vars.empty())
+					return nullptr;
+				const ExpressionInfo* si = m_semantics.Get(slice_expr);
+				if (!si || !si->symbol || si->type.kind != Type::Kind::Slice || !si->type.element
+				    || si->type.element->kind != Type::Kind::Integer
+				    || si->type.element->bit_width != 8)
+					return nullptr;
+				const void* slice_sym = si->symbol;
+				if (const Local* direct = LookupIndexCursorLocal(idx_expr, slice_sym))
+					return LoadIndexCursorPtr(*direct);
+				if (idx_expr->kind != Expr::Kind::Binary
+				    || (idx_expr->text != "+" && idx_expr->text != "-") || !idx_expr->first
+				    || !idx_expr->second)
+					return nullptr;
+				LLVMTypeRef i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+				LLVMTypeRef i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				auto to_i64 = [&](const Value& v) -> LLVMValueRef
+				{
+					LLVMValueRef val = v.value;
+					if (val && LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(val)) == LLVMIntegerTypeKind
+					    && LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(val)) != 64)
+						val = LLVM().LLVMBuildIntCast2(
+							m_builder.get(), val, i64_ty, v.type.is_signed, "idxcur.off"
+						);
+					return val;
+				};
+				if (const Local* lhs = LookupIndexCursorLocal(idx_expr->first.get(), slice_sym))
+				{
+					LLVMValueRef dp    = LoadIndexCursorPtr(*lhs);
+					Value        off_v = EmitExpression(*idx_expr->second);
+					LLVMValueRef delta = to_i64(off_v);
+					if (!delta)
+						return nullptr;
+					if (idx_expr->text == "+")
+					{
+						if (allow_inbounds && m_wrapping_depth == 0 && !off_v.type.is_signed)
+							return BuildInBoundsNUWGEP2(i8_ty, dp, &delta, 1, name, true);
+						return LLVM().LLVMBuildGEP2(m_builder.get(), i8_ty, dp, &delta, 1, name);
+					}
+					LLVMValueRef neg_delta =
+						LLVM().LLVMBuildNeg(m_builder.get(), delta, "idxcur.neg");
+					return LLVM().LLVMBuildGEP2(m_builder.get(), i8_ty, dp, &neg_delta, 1, name);
+				}
+				if (idx_expr->text == "+")
+				{
+					if (const Local* rhs =
+					        LookupIndexCursorLocal(idx_expr->second.get(), slice_sym))
+					{
+						Value        off_v = EmitExpression(*idx_expr->first);
+						LLVMValueRef delta = to_i64(off_v);
+						LLVMValueRef dp    = LoadIndexCursorPtr(*rhs);
+						if (!delta)
+							return nullptr;
+						if (allow_inbounds && m_wrapping_depth == 0 && !off_v.type.is_signed)
+							return BuildInBoundsNUWGEP2(i8_ty, dp, &delta, 1, name, true);
+						return LLVM().LLVMBuildGEP2(m_builder.get(), i8_ty, dp, &delta, 1, name);
+					}
+				}
+				return nullptr;
+			}
+
+			std::optional<Value> TryEmitIndexCursorCompare(
+				const Expr& expression,
+				const Type& type
+			)
+			{
+				if (type != Type::Bool() || !expression.first || !expression.second)
+					return std::nullopt;
+				const auto cmp_it = m_index_cursor_ptr_cmps.find(&expression);
+				if (cmp_it == m_index_cursor_ptr_cmps.end())
+					return std::nullopt;
+				const void*  slice_sym = cmp_it->second;
+				const Local* cur_local = nullptr;
+				const Expr*  lim_expr  = nullptr;
+				std::string  op        = expression.text;
+				if ((cur_local = LookupIndexCursorLocal(expression.first.get(), slice_sym))
+				    != nullptr)
+					lim_expr = expression.second.get();
+				else if ((cur_local = LookupIndexCursorLocal(expression.second.get(), slice_sym))
+				         != nullptr)
+				{
+					lim_expr = expression.first.get();
+					if (op == "<")
+						op = ">";
+					else if (op == "<=")
+						op = ">=";
+					else if (op == ">")
+						op = "<";
+					else if (op == ">=")
+						op = "<=";
+				}
+				if (!cur_local || !lim_expr || !cur_local->index_cursor_base_ptr)
+					return std::nullopt;
+				LLVMValueRef dp     = LoadIndexCursorPtr(*cur_local);
+				Value        lim_v  = EmitExpression(*lim_expr);
+				LLVMTypeRef  i64_ty = LLVM().LLVMInt64TypeInContext(m_context.get());
+				LLVMTypeRef  i8_ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
+				LLVMValueRef lim64  = lim_v.value;
+				if (!lim64)
+					return std::nullopt;
+				if (LLVM().LLVMGetTypeKind(LLVM().LLVMTypeOf(lim64)) == LLVMIntegerTypeKind
+				    && LLVM().LLVMGetIntTypeWidth(LLVM().LLVMTypeOf(lim64)) != 64)
+					lim64 = LLVM().LLVMBuildIntCast2(
+						m_builder.get(), lim64, i64_ty, false, "idxcur.lim64"
+					);
+				LLVMValueRef dp_lim = BuildInBoundsNUWGEP2(
+					i8_ty, cur_local->index_cursor_base_ptr, &lim64, 1, "idxcur.lim", true
+				);
+				LLVMIntPredicate pred = LLVMIntULT;
+				if (op == "<")
+					pred = LLVMIntULT;
+				else if (op == "<=")
+					pred = LLVMIntULE;
+				else if (op == ">")
+					pred = LLVMIntUGT;
+				else if (op == ">=")
+					pred = LLVMIntUGE;
+				else
+					return std::nullopt;
+				Value res;
+				res.type  = type;
+				res.value = LLVM().LLVMBuildICmp(
+					m_builder.get(), pred, dp, dp_lim, "idxcur.cmp"
+				);
+				return res;
+			}
+
 			Value EmitBinary(const Expr& expression, const Type& type)
 			{
 				if (expression.text == "&&" || expression.text == "||")
 					return EmitShortCircuit(expression);
 				if (auto tail_cmp = TryEmitTailSliceLenCompare(expression, type))
 					return *tail_cmp;
+				if (auto idx_cmp = TryEmitIndexCursorCompare(expression, type))
+					return *idx_cmp;
+				if (auto packed16 = TryEmitPackedU16Load(expression, type))
+					return *packed16;
+				if (auto paired64 = TryEmitPairedU32Load64(expression, type))
+					return *paired64;
 				Value left  = EmitExpression(*expression.first);
 				Value right = EmitExpression(*expression.second);
 				Value result;
@@ -12756,31 +16047,40 @@ namespace Rhenium
 							(name == "load_le64" || name == "load_be64") ? 64
 							: (name == "load_le32" || name == "load_be32") ? 32
 							                                               : 16;
-						Value        seq  = EmitExpression(*expression.arguments[0]);
-						Value        off  = EmitExpression(*expression.arguments[1]);
-						LLVMValueRef base = SequencePointer(seq);
-						LLVMValueRef idx  = to_i64_index(off);
-						LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef gep  = (seq.type.kind != Type::Kind::Pointer
-						                     && !InvolvesRawPointerDereference(
-												 expression.arguments[0].get()
-											 ))
-						                      ? LLVM().LLVMBuildInBoundsGEP2(
-													m_builder.get(),
-													i8ty,
-													base,
-													&idx,
-													1,
-													"load.wide.ptr"
-												)
-						                      : LLVM().LLVMBuildGEP2(
-													m_builder.get(),
-													i8ty,
-													base,
-													&idx,
-													1,
-													"load.wide.ptr"
-												);
+						LLVMValueRef gep = TryEmitIndexCursorElementPtr(
+							expression.arguments[0].get(),
+							expression.arguments[1].get(),
+							!InvolvesRawPointerDereference(expression.arguments[0].get()),
+							"load.wide.ptr"
+						);
+						if (!gep)
+						{
+							Value        seq  = EmitExpression(*expression.arguments[0]);
+							Value        off  = EmitExpression(*expression.arguments[1]);
+							LLVMValueRef base = SequencePointer(seq);
+							LLVMValueRef idx  = to_i64_index(off);
+							LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+							gep               = (seq.type.kind != Type::Kind::Pointer
+							                     && !InvolvesRawPointerDereference(
+													 expression.arguments[0].get()
+												 ))
+							                      ? BuildInBoundsNUWGEP2(
+														i8ty,
+														base,
+														&idx,
+														1,
+														"load.wide.ptr",
+														!off.type.is_signed
+													)
+							                      : LLVM().LLVMBuildGEP2(
+														m_builder.get(),
+														i8ty,
+														base,
+														&idx,
+														1,
+														"load.wide.ptr"
+													);
+						}
 						LLVMTypeRef  ity = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
 						LLVMValueRef ld =
 							LLVM().LLVMBuildLoad2(m_builder.get(), ity, gep, "load.wide");
@@ -12803,32 +16103,46 @@ namespace Rhenium
 							(name == "store_le64" || name == "store_be64") ? 64
 							: (name == "store_le32" || name == "store_be32") ? 32
 							                                                 : 16;
-						Value        seq  = EmitExpression(*expression.arguments[0]);
-						Value        off  = EmitExpression(*expression.arguments[1]);
-						Value        val  = EmitExpression(*expression.arguments[2]);
-						LLVMValueRef base = SequencePointer(seq);
-						LLVMValueRef idx  = to_i64_index(off);
-						LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef gep  = (seq.type.kind != Type::Kind::Pointer
-						                     && !InvolvesRawPointerDereference(
-												 expression.arguments[0].get()
-											 ))
-						                      ? LLVM().LLVMBuildInBoundsGEP2(
-													m_builder.get(),
-													i8ty,
-													base,
-													&idx,
-													1,
-													"store.wide.ptr"
-												)
-						                      : LLVM().LLVMBuildGEP2(
-													m_builder.get(),
-													i8ty,
-													base,
-													&idx,
-													1,
-													"store.wide.ptr"
-												);
+						LLVMValueRef gep = TryEmitIndexCursorElementPtr(
+							expression.arguments[0].get(),
+							expression.arguments[1].get(),
+							!InvolvesRawPointerDereference(expression.arguments[0].get()),
+							"store.wide.ptr"
+						);
+						Value val;
+						if (gep)
+						{
+							val = EmitExpression(*expression.arguments[2]);
+						}
+						else
+						{
+							Value        seq  = EmitExpression(*expression.arguments[0]);
+							Value        off  = EmitExpression(*expression.arguments[1]);
+							val               = EmitExpression(*expression.arguments[2]);
+							LLVMValueRef base = SequencePointer(seq);
+							LLVMValueRef idx  = to_i64_index(off);
+							LLVMTypeRef  i8ty = LLVM().LLVMInt8TypeInContext(m_context.get());
+							gep               = (seq.type.kind != Type::Kind::Pointer
+							                     && !InvolvesRawPointerDereference(
+													 expression.arguments[0].get()
+												 ))
+							                      ? BuildInBoundsNUWGEP2(
+														i8ty,
+														base,
+														&idx,
+														1,
+														"store.wide.ptr",
+														!off.type.is_signed
+													)
+							                      : LLVM().LLVMBuildGEP2(
+														m_builder.get(),
+														i8ty,
+														base,
+														&idx,
+														1,
+														"store.wide.ptr"
+													);
+						}
 						LLVMValueRef stored_val = val.value;
 						const bool   target_be =
 							m_target_data
@@ -12994,6 +16308,76 @@ namespace Rhenium
 						}
 						// Portable exact constant-time software helper (emitted once per module).
 						result.value = EmitPortablePextPdepCall(is_pext, bits, x.value, mask.value);
+						return result;
+					}
+					if ((name == "bzhi32" || name == "bzhi64") && expression.arguments.size() == 2)
+					{
+						const std::uint32_t bits = (name == "bzhi64") ? 64 : 32;
+						Value               x    = EmitExpression(*expression.arguments[0]);
+						Value               idx  = EmitExpression(*expression.arguments[1]);
+						LLVMTypeRef         ity  = LLVM().LLVMIntTypeInContext(m_context.get(), bits);
+						// Constant index folds directly to a plain `and` mask (avoids `mov + bzhi`).
+						if (idx.value && LLVM().LLVMIsAConstantInt(idx.value) != nullptr)
+						{
+							const std::uint64_t n =
+								LLVM().LLVMConstIntGetZExtValue(idx.value) & 0xffu;
+							if (n >= bits)
+							{
+								result.value = x.value;
+								return result;
+							}
+							const std::uint64_t m =
+								(n == 0) ? 0u : ((std::uint64_t{1} << n) - 1u);
+							result.value = LLVM().LLVMBuildAnd(
+								m_builder.get(),
+								x.value,
+								LLVM().LLVMConstInt(ity, m, false),
+								"bzhi.const"
+							);
+							return result;
+						}
+						if (IsX86Target() && HasTargetFeature("bmi2"))
+						{
+							const std::string iname =
+								std::string("llvm.x86.bmi.bzhi.") + std::to_string(bits);
+							result.value = EmitIntrinsicCall(
+								iname,
+								ity,
+								{ity, ity},
+								{x.value, idx.value},
+								name.c_str()
+							);
+							return result;
+						}
+						// Portable total branchless lowering:
+						//   ((idx & 255) >= W) ? x : (x & ((1 << (idx & (W - 1))) - 1))
+						LLVMValueRef low8 = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							idx.value,
+							LLVM().LLVMConstInt(ity, 255u, false),
+							"bzhi.low8"
+						);
+						LLVMValueRef ge_w = LLVM().LLVMBuildICmp(
+							m_builder.get(),
+							LLVMIntUGE,
+							low8,
+							LLVM().LLVMConstInt(ity, bits, false),
+							"bzhi.ge"
+						);
+						LLVMValueRef sh = LLVM().LLVMBuildAnd(
+							m_builder.get(),
+							idx.value,
+							LLVM().LLVMConstInt(ity, bits - 1u, false),
+							"bzhi.sh"
+						);
+						LLVMValueRef one  = LLVM().LLVMConstInt(ity, 1u, false);
+						LLVMValueRef pow2 = LLVM().LLVMBuildShl(m_builder.get(), one, sh, "bzhi.pow2");
+						LLVMValueRef m    = LLVM().LLVMBuildSub(m_builder.get(), pow2, one, "bzhi.mask");
+						LLVMValueRef masked =
+							LLVM().LLVMBuildAnd(m_builder.get(), x.value, m, "bzhi.and");
+						result.value = LLVM().LLVMBuildSelect(
+							m_builder.get(), ge_w, x.value, masked, name.c_str()
+						);
 						return result;
 					}
 					if (name == "clmul_u64" && expression.arguments.size() == 3)
@@ -13375,20 +16759,39 @@ namespace Rhenium
 					if ((name == "prefetch_read" || name == "prefetch_write")
 					    && expression.arguments.size() == 2)
 					{
-						Value        seq    = EmitExpression(*expression.arguments[0]);
-						Value        off    = EmitExpression(*expression.arguments[1]);
-						LLVMValueRef idx    = to_i64_index(off);
-						LLVMTypeRef  el_ty  = seq.type.element
-						                        ? LowerType(*seq.type.element)
-						                        : LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef ptr    = LLVM().LLVMBuildGEP2(
-                            m_builder.get(),
-                            el_ty,
-                            SequencePointer(seq),
-                            &idx,
-                            1,
-                            "prefetch.ptr"
-                        );
+						LLVMValueRef ptr = TryEmitIndexCursorElementPtr(
+							expression.arguments[0].get(),
+							expression.arguments[1].get(),
+							!InvolvesRawPointerDereference(expression.arguments[0].get()),
+							"prefetch.ptr"
+						);
+						if (!ptr)
+						{
+							Value        seq   = EmitExpression(*expression.arguments[0]);
+							Value        off   = EmitExpression(*expression.arguments[1]);
+							LLVMValueRef idx   = to_i64_index(off);
+							LLVMTypeRef  el_ty = seq.type.element
+							                       ? LowerType(*seq.type.element)
+							                       : LLVM().LLVMInt8TypeInContext(m_context.get());
+							const bool use_ib =
+								CanUseInboundsSeqGep(expression.arguments[0].get(), seq.type);
+							ptr = use_ib ? BuildInBoundsNUWGEP2(
+								               el_ty,
+								               SequencePointer(seq),
+								               &idx,
+								               1,
+								               "prefetch.ptr",
+								               !off.type.is_signed
+								           )
+							             : LLVM().LLVMBuildGEP2(
+								               m_builder.get(),
+								               el_ty,
+								               SequencePointer(seq),
+								               &idx,
+								               1,
+								               "prefetch.ptr"
+								           );
+						}
 						LLVMTypeRef ptr_ty = LLVM().LLVMPointerTypeInContext(m_context.get(), 0);
 						LLVMTypeRef i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
 						EmitIntrinsicCall(
@@ -13410,51 +16813,71 @@ namespace Rhenium
 					    && expression.arguments.size() == 4)
 					{
 						const bool   is_32 = (name == "simd_mismatch_u8x32");
-						Value        a_seq = EmitExpression(*expression.arguments[0]);
-						Value        a_off = EmitExpression(*expression.arguments[1]);
-						Value        b_seq = EmitExpression(*expression.arguments[2]);
-						Value        b_off = EmitExpression(*expression.arguments[3]);
 						LLVMTypeRef  i8ty  = LLVM().LLVMInt8TypeInContext(m_context.get());
-						LLVMValueRef a_idx = to_i64_index(a_off);
-						LLVMValueRef b_idx = to_i64_index(b_off);
-						const bool   a_ib =
-							CanUseInboundsSeqGep(expression.arguments[0].get(), a_seq.type);
-						const bool   b_ib =
-							CanUseInboundsSeqGep(expression.arguments[2].get(), b_seq.type);
-						LLVMValueRef a_ptr =
-							a_ib ? LLVM().LLVMBuildInBoundsGEP2(
-								       m_builder.get(),
-								       i8ty,
-								       SequencePointer(a_seq),
-								       &a_idx,
-								       1,
-								       "simd.a.ptr"
-								   )
-							     : LLVM().LLVMBuildGEP2(
-								       m_builder.get(),
-								       i8ty,
-								       SequencePointer(a_seq),
-								       &a_idx,
-								       1,
-								       "simd.a.ptr"
-								   );
-						LLVMValueRef b_ptr =
-							b_ib ? LLVM().LLVMBuildInBoundsGEP2(
-								       m_builder.get(),
-								       i8ty,
-								       SequencePointer(b_seq),
-								       &b_idx,
-								       1,
-								       "simd.b.ptr"
-								   )
-							     : LLVM().LLVMBuildGEP2(
-								       m_builder.get(),
-								       i8ty,
-								       SequencePointer(b_seq),
-								       &b_idx,
-								       1,
-								       "simd.b.ptr"
-								   );
+						bool         a_ib =
+							!InvolvesRawPointerDereference(expression.arguments[0].get());
+						LLVMValueRef a_ptr = TryEmitIndexCursorElementPtr(
+							expression.arguments[0].get(),
+							expression.arguments[1].get(),
+							a_ib,
+							"simd.a.ptr"
+						);
+						if (!a_ptr)
+						{
+							Value        a_seq = EmitExpression(*expression.arguments[0]);
+							Value        a_off = EmitExpression(*expression.arguments[1]);
+							LLVMValueRef a_idx = to_i64_index(a_off);
+							a_ib =
+								CanUseInboundsSeqGep(expression.arguments[0].get(), a_seq.type);
+							a_ptr = a_ib ? BuildInBoundsNUWGEP2(
+								               i8ty,
+								               SequencePointer(a_seq),
+								               &a_idx,
+								               1,
+								               "simd.a.ptr",
+								               !a_off.type.is_signed
+								           )
+							             : LLVM().LLVMBuildGEP2(
+								               m_builder.get(),
+								               i8ty,
+								               SequencePointer(a_seq),
+								               &a_idx,
+								               1,
+								               "simd.a.ptr"
+								           );
+						}
+						bool b_ib =
+							!InvolvesRawPointerDereference(expression.arguments[2].get());
+						LLVMValueRef b_ptr = TryEmitIndexCursorElementPtr(
+							expression.arguments[2].get(),
+							expression.arguments[3].get(),
+							b_ib,
+							"simd.b.ptr"
+						);
+						if (!b_ptr)
+						{
+							Value        b_seq = EmitExpression(*expression.arguments[2]);
+							Value        b_off = EmitExpression(*expression.arguments[3]);
+							LLVMValueRef b_idx = to_i64_index(b_off);
+							b_ib =
+								CanUseInboundsSeqGep(expression.arguments[2].get(), b_seq.type);
+							b_ptr = b_ib ? BuildInBoundsNUWGEP2(
+								               i8ty,
+								               SequencePointer(b_seq),
+								               &b_idx,
+								               1,
+								               "simd.b.ptr",
+								               !b_off.type.is_signed
+								           )
+							             : LLVM().LLVMBuildGEP2(
+								               m_builder.get(),
+								               i8ty,
+								               SequencePointer(b_seq),
+								               &b_idx,
+								               1,
+								               "simd.b.ptr"
+								           );
+						}
 						if (!is_32)
 						{
 							LLVMTypeRef  v16i8 = LLVM().LLVMVectorType(i8ty, 16);
@@ -13484,8 +16907,7 @@ namespace Rhenium
 							LLVMValueRef c0  = EmitSimdMismatch16Core(va0, vb0);
 							LLVMValueRef off16 = LLVM().LLVMConstInt(i64ty, 16, false);
 							LLVMValueRef a_hi  = a_ib
-							                       ? LLVM().LLVMBuildInBoundsGEP2(
-														 m_builder.get(),
+							                       ? BuildInBoundsNUWGEP2(
 														 i8ty,
 														 a_ptr,
 														 &off16,
@@ -13501,8 +16923,7 @@ namespace Rhenium
 														 "simd.a.hi"
 													 );
 							LLVMValueRef b_hi  = b_ib
-							                       ? LLVM().LLVMBuildInBoundsGEP2(
-														 m_builder.get(),
+							                       ? BuildInBoundsNUWGEP2(
 														 i8ty,
 														 b_ptr,
 														 &off16,
@@ -13680,32 +17101,50 @@ namespace Rhenium
 					{
 						const bool   is_bytes   = (name == "vload_bytes");
 						const bool   is_partial = (name == "vload_partial");
-						Value        seq        = EmitExpression(*expression.arguments[1]);
-						Value        off        = EmitExpression(*expression.arguments[2]);
-						LLVMValueRef idx        = to_i64_index(off);
-						LLVMTypeRef  step_ty    = is_bytes
-						                            ? LLVM().LLVMInt8TypeInContext(m_context.get())
-						                            : LowerType(*type.element);
-						const bool use_inbounds =
-							!is_partial
-							&& CanUseInboundsSeqGep(expression.arguments[1].get(), seq.type);
+						const bool   byte_step =
+							is_bytes
+							|| (type.element && type.element->kind == Type::Kind::Integer
+							    && type.element->bit_width == 8);
 						LLVMValueRef ptr =
-							use_inbounds ? LLVM().LLVMBuildInBoundsGEP2(
-								               m_builder.get(),
-								               step_ty,
-								               SequencePointer(seq),
-								               &idx,
-								               1,
-								               "vload.ptr"
-								           )
-							             : LLVM().LLVMBuildGEP2(
-								               m_builder.get(),
-								               step_ty,
-								               SequencePointer(seq),
-								               &idx,
-								               1,
-								               "vload.ptr"
-								           );
+							byte_step
+								? TryEmitIndexCursorElementPtr(
+									  expression.arguments[1].get(),
+									  expression.arguments[2].get(),
+									  !is_partial
+										  && !InvolvesRawPointerDereference(
+											  expression.arguments[1].get()
+										  ),
+									  "vload.ptr"
+								  )
+								: nullptr;
+						if (!ptr)
+						{
+							Value        seq     = EmitExpression(*expression.arguments[1]);
+							Value        off     = EmitExpression(*expression.arguments[2]);
+							LLVMValueRef idx     = to_i64_index(off);
+							LLVMTypeRef  step_ty = is_bytes
+							                         ? LLVM().LLVMInt8TypeInContext(m_context.get())
+							                         : LowerType(*type.element);
+							const bool use_inbounds =
+								!is_partial
+								&& CanUseInboundsSeqGep(expression.arguments[1].get(), seq.type);
+							ptr = use_inbounds ? BuildInBoundsNUWGEP2(
+								                     step_ty,
+								                     SequencePointer(seq),
+								                     &idx,
+								                     1,
+								                     "vload.ptr",
+								                     !off.type.is_signed
+								                 )
+							                   : LLVM().LLVMBuildGEP2(
+								                     m_builder.get(),
+								                     step_ty,
+								                     SequencePointer(seq),
+								                     &idx,
+								                     1,
+								                     "vload.ptr"
+								                 );
+						}
 						LLVMTypeRef vec_ty = LowerType(type);
 						if (is_partial && expression.arguments.size() == 4)
 						{
@@ -13784,38 +17223,66 @@ namespace Rhenium
 						const bool   is_bytes   = (name == "vstore_bytes");
 						const bool   is_stream  = (name == "vstore_stream");
 						const bool   is_partial = (name == "vstore_partial");
-						Value        seq        = EmitExpression(*expression.arguments[0]);
-						Value        off        = EmitExpression(*expression.arguments[1]);
-						std::optional<Value> cnt_val;
-						if (is_partial && expression.arguments.size() == 4)
-							cnt_val = EmitExpression(*expression.arguments[2]);
-						Value        vec        = EmitExpression(
-                            *expression.arguments[is_partial ? 3 : 2]
-                        );
-						LLVMValueRef idx     = to_i64_index(off);
-						LLVMTypeRef  step_ty = is_bytes
-						                         ? LLVM().LLVMInt8TypeInContext(m_context.get())
-						                         : LowerType(*vec.type.element);
-						const bool use_inbounds =
-							!is_partial
-							&& CanUseInboundsSeqGep(expression.arguments[0].get(), seq.type);
+						const ExpressionInfo* vec_ei =
+							m_semantics.Get(expression.arguments[is_partial ? 3 : 2].get());
+						const bool byte_step =
+							is_bytes
+							|| (vec_ei && vec_ei->type.element
+							    && vec_ei->type.element->kind == Type::Kind::Integer
+							    && vec_ei->type.element->bit_width == 8);
 						LLVMValueRef ptr =
-							use_inbounds ? LLVM().LLVMBuildInBoundsGEP2(
-								               m_builder.get(),
-								               step_ty,
-								               SequencePointer(seq),
-								               &idx,
-								               1,
-								               "vstore.ptr"
-								           )
-							             : LLVM().LLVMBuildGEP2(
-								               m_builder.get(),
-								               step_ty,
-								               SequencePointer(seq),
-								               &idx,
-								               1,
-								               "vstore.ptr"
-								           );
+							byte_step
+								? TryEmitIndexCursorElementPtr(
+									  expression.arguments[0].get(),
+									  expression.arguments[1].get(),
+									  !is_partial
+										  && !InvolvesRawPointerDereference(
+											  expression.arguments[0].get()
+										  ),
+									  "vstore.ptr"
+								  )
+								: nullptr;
+						std::optional<Value> cnt_val;
+						Value                vec;
+						if (ptr)
+						{
+							if (is_partial && expression.arguments.size() == 4)
+								cnt_val = EmitExpression(*expression.arguments[2]);
+							vec = EmitExpression(*expression.arguments[is_partial ? 3 : 2]);
+						}
+						else
+						{
+							Value        seq = EmitExpression(*expression.arguments[0]);
+							Value        off = EmitExpression(*expression.arguments[1]);
+							if (is_partial && expression.arguments.size() == 4)
+								cnt_val = EmitExpression(*expression.arguments[2]);
+							vec                  = EmitExpression(
+                                *expression.arguments[is_partial ? 3 : 2]
+                            );
+							LLVMValueRef idx     = to_i64_index(off);
+							LLVMTypeRef  step_ty = is_bytes
+							                         ? LLVM().LLVMInt8TypeInContext(m_context.get())
+							                         : LowerType(*vec.type.element);
+							const bool use_inbounds =
+								!is_partial
+								&& CanUseInboundsSeqGep(expression.arguments[0].get(), seq.type);
+							ptr = use_inbounds ? BuildInBoundsNUWGEP2(
+								                     step_ty,
+								                     SequencePointer(seq),
+								                     &idx,
+								                     1,
+								                     "vstore.ptr",
+								                     !off.type.is_signed
+								                 )
+							                   : LLVM().LLVMBuildGEP2(
+								                     m_builder.get(),
+								                     step_ty,
+								                     SequencePointer(seq),
+								                     &idx,
+								                     1,
+								                     "vstore.ptr"
+								                 );
+						}
 						LLVMTypeRef  vec_ty = LowerType(vec.type);
 						LLVMValueRef val    = vec.value;
 						if (is_bytes && vec.type.IsIntegerVector()
@@ -14331,17 +17798,92 @@ namespace Rhenium
 					}
 					if (name == "vshuffle" && expression.arguments.size() >= 4)
 					{
-						Value                     a      = EmitExpression(*expression.arguments[0]);
-						Value                     b      = EmitExpression(*expression.arguments[1]);
-						LLVMTypeRef               i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
-						std::vector<LLVMValueRef> idxs;
-						idxs.reserve(expression.arguments.size() - 2);
+						const std::size_t lanes = expression.arguments.size() - 2;
+						LLVMTypeRef       i32_ty = LLVM().LLVMIntTypeInContext(m_context.get(), 32);
+						std::vector<std::uint64_t> mask_vals;
+						mask_vals.reserve(lanes);
+						std::size_t b_use_count = 0;
+						std::size_t b_dst_lane  = 0;
 						for (std::size_t i = 2; i < expression.arguments.size(); ++i)
 						{
 							const ExpressionInfo* ii = m_semantics.Get(expression.arguments[i].get());
 							const std::uint64_t   k  = (ii && ii->interval.known) ? ii->interval.lower : 0;
-							idxs.push_back(LLVM().LLVMConstInt(i32_ty, k, false));
+							mask_vals.push_back(k);
+							if (k >= lanes)
+							{
+								++b_use_count;
+								b_dst_lane = i - 2;
+							}
 						}
+						// D6: When `b` is a non-constant splat `T(scalar)` and exactly one
+						// output lane selects from `b`, lower to `shufflevector(a, poison, ...)`
+						// + `insertelement(shuf, scalar, dst_lane)` -> `vpslldq + vpinsrb/w`
+						// instead of `vmovd + vpslldq + vpshufb + vpor` (saves a vector reg!).
+						const Expr*           b_arg  = expression.arguments[1].get();
+						const ExpressionInfo* b_info = m_semantics.Get(b_arg);
+						const std::uint32_t   elem_bits =
+							(type.IsVector() && type.element) ? type.element->bit_width : 0u;
+						const std::uint64_t   total_bits =
+							static_cast<std::uint64_t>(lanes) * elem_bits;
+						const ExpressionInfo* b_scalar_arg_info =
+							(b_arg->kind == Expr::Kind::Call && b_arg->arguments.size() == 1)
+								? m_semantics.Get(b_arg->arguments[0].get())
+								: nullptr;
+						const bool b_is_vec_splat =
+							b_arg->kind == Expr::Kind::Call && b_arg->arguments.size() == 1
+							&& b_info && b_info->type.WithoutSecret() == type.WithoutSecret()
+							&& b_scalar_arg_info && type.element
+							&& b_scalar_arg_info->type.WithoutSecret()
+							       == type.element->WithoutSecret()
+							&& m_semantics.resolved_calls.count(b_arg) == 0
+							&& ((b_info->is_type_conversion)
+							    || (b_arg->first && b_arg->first->kind == Expr::Kind::Name
+							        && Type::ParseBuiltinVectorTypeName(b_arg->first->text)
+							               .has_value()));
+						const bool splat_insert_profitable =
+							b_use_count == 1 && type.IsVector() && type.element && b_is_vec_splat
+							&& !TryEvalPureUnsignedConst(b_arg->arguments[0].get()).has_value()
+							&& (elem_bits >= 16 || !IsX86Target() || HasTargetFeature("sse4.1"))
+							&& !(IsAArch64Target() && total_bits > 128);
+						if (splat_insert_profitable)
+						{
+							Value a          = EmitExpression(*expression.arguments[0]);
+							Value scalar_src = EmitExpression(*b_arg->arguments[0]);
+							LLVMValueRef scalar_val = MaterializeValue(
+								scalar_src, *type.element, b_arg->arguments[0]->span
+							);
+							LLVMTypeRef               vec_ty = LowerType(type);
+							std::vector<LLVMValueRef> idxs;
+							idxs.reserve(lanes);
+							for (std::size_t lane = 0; lane < lanes; ++lane)
+							{
+								if (lane == b_dst_lane)
+									idxs.push_back(LLVM().LLVMGetUndef(i32_ty));
+								else
+									idxs.push_back(LLVM().LLVMConstInt(i32_ty, mask_vals[lane], false));
+							}
+							LLVMValueRef shuf = LLVM().LLVMBuildShuffleVector(
+								m_builder.get(),
+								a.value,
+								LLVM().LLVMGetPoison(vec_ty),
+								LLVM().LLVMConstVector(idxs.data(), static_cast<unsigned>(idxs.size())),
+								"vshuffle.shift"
+							);
+							result.value = LLVM().LLVMBuildInsertElement(
+								m_builder.get(),
+								shuf,
+								scalar_val,
+								LLVM().LLVMConstInt(i32_ty, b_dst_lane, false),
+								"vshuffle.ins"
+							);
+							return result;
+						}
+						Value                     a = EmitExpression(*expression.arguments[0]);
+						Value                     b = EmitExpression(*expression.arguments[1]);
+						std::vector<LLVMValueRef> idxs;
+						idxs.reserve(lanes);
+						for (std::uint64_t k: mask_vals)
+							idxs.push_back(LLVM().LLVMConstInt(i32_ty, k, false));
 						result.value = LLVM().LLVMBuildShuffleVector(
 							m_builder.get(),
 							a.value,
@@ -15176,6 +18718,17 @@ namespace Rhenium
 						else
 							has_unknown_mutated = true;
 					}
+					else if ((mp.type.kind == Type::Kind::Slice
+					          || mp.type.kind == Type::Kind::Pointer)
+					             ? (!mp.type.element
+					                || TypeContainsPointerOrSlice(*mp.type.element))
+					             : TypeContainsPointerOrSlice(mp.type))
+					{
+						// A by-value aggregate or `const` slice/pointer whose elements contain
+						// nested slice/pointer views can reach and mutate memory outside its own
+						// stack copy; force snapshot safety while keeping flat `const T[]` fast.
+						has_unknown_mutated = true;
+					}
 				}
 				const bool                use_sret  = ReturnBySretPointer(symbol);
 				LLVMValueRef              sret_slot = nullptr;
@@ -15277,14 +18830,19 @@ namespace Rhenium
 							&& arg_info != nullptr && !arg_info->is_mutable
 							&& !arg_through_view_or_ptr
 							&& arg_expr.kind == Expr::Kind::Name
-							&& m_globals.count(arg_expr.text) != 0;
+							&& m_globals.count(arg_expr.text) != 0
+							&& m_const_globals.count(arg_expr.text) != 0;
 						const bool is_mutable_global =
 							arg_expr.kind == Expr::Kind::Name
 							&& m_globals.count(arg_expr.text) != 0
 							&& (!arg_info || arg_info->is_mutable);
+						const bool callee_may_write_globals =
+							m_fn_writes_mutable_global.count(name) != 0;
 						const bool may_alias_mutated =
 							has_unknown_mutated || later_arg_may_mutate
 							|| is_mutable_global
+							|| (callee_may_write_globals && !is_unescaped_local
+							    && !is_immutable_global)
 							|| (arg_root
 							    && std::find(
 									   mutated_roots.begin(),
@@ -15323,14 +18881,19 @@ namespace Rhenium
 						));
 					}
 				}
+				LLVMValueRef callee_fn = m_functions.at(name);
 				LLVMValueRef call_inst = LLVM().LLVMBuildCall2(
 					m_builder.get(),
 					m_function_types.at(name),
-					m_functions.at(name),
+					callee_fn,
 					arguments.data(),
 					arguments.size(),
 					(use_sret || type.kind == Type::Kind::Void) ? "" : "call"
 				);
+				// Sync call-site calling convention with callee (mandatory for `preserve_mostcc`).
+				if (const unsigned callee_cc = LLVM().LLVMGetFunctionCallConv(callee_fn);
+				    callee_cc != 0)
+					LLVM().LLVMSetInstructionCallConv(call_inst, callee_cc);
 				if (!use_sret)
 					if (const char* extension = ExtensionAttribute(symbol.return_type))
 						AddCallAttribute(call_inst, LLVMAttributeReturnIndex, extension);
@@ -15339,14 +18902,61 @@ namespace Rhenium
 				{
 					AddCallAttribute(call_inst, llvm_index + 1, "noalias");
 					AddCallAttribute(call_inst, llvm_index + 1, "nonnull");
+					LLVMTypeRef         sret_ll_ty = LowerType(symbol.return_type);
+					const std::uint64_t sret_sz =
+						LLVM().LLVMABISizeOfType(m_target_data.get(), sret_ll_ty);
+					const std::uint64_t sret_al =
+						LLVM().LLVMABIAlignmentOfType(m_target_data.get(), sret_ll_ty);
+					if (sret_sz > 0)
+					{
+						AddCallValueAttribute(call_inst, llvm_index + 1, "dereferenceable", sret_sz);
+						if (sret_al > 1)
+							AddCallValueAttribute(call_inst, llvm_index + 1, "align", sret_al);
+						AddCallAttribute(call_inst, llvm_index + 1, "writable");
+					}
 					++llvm_index;
 				}
 				for (const ParameterSymbol& parameter: symbol.parameters)
 				{
+					if (parameter.out && !symbol.is_extern)
+					{
+						LLVMTypeRef         out_ll_ty = LowerType(parameter.type);
+						const std::uint64_t out_sz =
+							LLVM().LLVMABISizeOfType(m_target_data.get(), out_ll_ty);
+						const std::uint64_t out_al =
+							LLVM().LLVMABIAlignmentOfType(m_target_data.get(), out_ll_ty);
+						if (out_sz > 0)
+						{
+							AddCallAttribute(call_inst, llvm_index + 1, "nonnull");
+							if (!symbol.is_unsafe)
+							{
+								AddCallValueAttribute(
+									call_inst, llvm_index + 1, "dereferenceable", out_sz
+								);
+								if (out_al > 1)
+									AddCallValueAttribute(
+										call_inst, llvm_index + 1, "align", out_al
+									);
+							}
+						}
+					}
 					if (PassParamByPointer(symbol, parameter))
 					{
 						AddCallAttribute(call_inst, llvm_index + 1, "readonly");
 						AddCallAttribute(call_inst, llvm_index + 1, "nonnull");
+						LLVMTypeRef         p_ll_ty = LowerType(parameter.type);
+						const std::uint64_t p_sz =
+							LLVM().LLVMABISizeOfType(m_target_data.get(), p_ll_ty);
+						const std::uint64_t p_al =
+							LLVM().LLVMABIAlignmentOfType(m_target_data.get(), p_ll_ty);
+						if (p_sz > 0 && !symbol.is_unsafe)
+						{
+							AddCallValueAttribute(
+								call_inst, llvm_index + 1, "dereferenceable", p_sz
+							);
+							if (p_al > 1)
+								AddCallValueAttribute(call_inst, llvm_index + 1, "align", p_al);
+						}
 					}
 					else if (!parameter.out && parameter.type.kind != Type::Kind::Slice)
 						if (const char* extension = ExtensionAttribute(parameter.type))
@@ -15486,7 +19096,7 @@ namespace Rhenium
 					const Local*          local =
 						LookupLocal(expression.text, name_info ? name_info->symbol : nullptr);
 					if (local)
-						return local->address;
+						return local->is_index_cursor ? nullptr : local->address;
 					const auto global = m_globals.find(expression.text);
 					return global == m_globals.end() ? nullptr : global->second;
 				}
@@ -15524,6 +19134,14 @@ namespace Rhenium
 				}
 				if (expression.kind != Expr::Kind::Index)
 					return nullptr;
+				const bool allow_inbounds = !InvolvesRawPointerDereference(expression.first.get());
+				if (LLVMValueRef cursor_ptr = TryEmitIndexCursorElementPtr(
+						expression.first.get(),
+						expression.second.get(),
+						allow_inbounds,
+						"index.address"
+					))
+					return cursor_ptr;
 				Value sequence = EmitExpression(*expression.first);
 				Value index    = EmitExpression(*expression.second);
 				if (!sequence.type.element)
@@ -15540,7 +19158,6 @@ namespace Rhenium
 						false,
 						"index.usize"
 					);
-				const bool allow_inbounds = !InvolvesRawPointerDereference(expression.first.get());
 				if (sequence.type.kind == Type::Kind::Array)
 				{
 					LLVMValueRef array_address = sequence.address;
@@ -15558,13 +19175,13 @@ namespace Rhenium
 					);
 					LLVMValueRef indices[] = {zero, index_value};
 					return allow_inbounds
-					         ? LLVM().LLVMBuildInBoundsGEP2(
-								   m_builder.get(),
+					         ? BuildInBoundsNUWGEP2(
 								   LowerType(sequence.type),
 								   array_address,
 								   indices,
 								   2,
-								   "index.address"
+								   "index.address",
+								   !index.type.is_signed
 							   )
 					         : LLVM().LLVMBuildGEP2(
 								   m_builder.get(),
@@ -15579,13 +19196,13 @@ namespace Rhenium
 				if (allow_inbounds
 				    && (sequence.type.kind == Type::Kind::Slice
 				        || sequence.type.kind == Type::Kind::DynamicArray))
-					return LLVM().LLVMBuildInBoundsGEP2(
-						m_builder.get(),
+					return BuildInBoundsNUWGEP2(
 						LowerType(*sequence.type.element),
 						pointer,
 						&index_value,
 						1,
-						"index.address"
+						"index.address",
+						!index.type.is_signed
 					);
 				return LLVM().LLVMBuildGEP2(
 					m_builder.get(),
@@ -15798,6 +19415,17 @@ namespace Rhenium
 				return nullptr;
 			}
 
+			const Local* LookupLocalBySymbol(const void* symbol) const
+			{
+				if (!symbol)
+					return nullptr;
+				for (auto scope = m_scopes.rbegin(); scope != m_scopes.rend(); ++scope)
+					for (const auto& [k, v]: scope->locals)
+						if (v.symbol == symbol)
+							return &v;
+				return nullptr;
+			}
+
 			const Local* LookupLocal(const std::string& name, const void* symbol = nullptr) const
 			{
 				if (symbol != nullptr)
@@ -15856,6 +19484,7 @@ namespace Rhenium
 			std::string                                        m_resolved_features;
 			std::vector<Diagnostic>                            m_diagnostics;
 			std::unordered_map<std::string, LLVMValueRef>        m_globals;
+			std::unordered_set<std::string>                      m_const_globals;
 			std::unordered_map<std::string, LLVMValueRef>        m_global_initializers;
 			std::unordered_map<std::string, std::uint64_t>       m_global_int_values;
 			std::unordered_map<std::string, ConstArrayRangeInfo> m_const_array_info;
@@ -15867,7 +19496,17 @@ namespace Rhenium
 			std::vector<Scope>                                 m_scopes;
 			std::unordered_set<const void*>                    m_local_var_symbols;
 			std::unordered_set<const void*>                    m_escaped_local_symbols;
+			std::unordered_set<const void*>                    m_mutated_local_symbols;
+			struct IndexCursorInfo
+			{
+				const void* slice_sym        = nullptr;
+				bool        is_const_derived = false;
+			};
+
 			std::unordered_set<const void*>                    m_tail_slice_vars;
+			std::unordered_map<const void*, IndexCursorInfo>   m_index_cursor_vars;
+			std::unordered_map<const Expr*, const void*>       m_index_cursor_ptr_cmps;
+			std::unordered_set<std::string>                    m_fn_writes_mutable_global;
 			std::vector<BranchTarget>                          m_break_targets;
 			std::vector<BranchTarget>                          m_continue_targets;
 			std::unordered_map<std::string, LLVMBasicBlockRef> m_label_blocks;

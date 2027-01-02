@@ -382,4 +382,208 @@ requires x <= 1000
 			}
 		}
 	}
+
+	TEST(RheniumTranslationValidationCodegen, ValidatesWave2BzhiNoAliasPreserveMostAndIndexCursorEndToEnd)
+	{
+		const std::string src = R"rhn(
+module tv.wave2;
+
+cold noinline u32 cold_fallback(u32 x)
+requires x <= 1000
+{
+    return x + 19;
+}
+
+inline void copy_window(u8[] dst, usize out0, usize dist, usize n)
+requires dst.len <= 1048576
+requires out0 <= dst.len
+requires dist >= 1 && dist <= out0
+requires n <= 32 && out0 + n <= dst.len
+modifies dst
+{
+    const usize src0 = out0 - dist;
+    usize k = 0;
+    nounroll while (k < n)
+    invariant k <= n
+    decreases n - k
+    {
+        dst[out0 + k] = dst[src0 + k];
+        k += 1;
+    }
+}
+
+pub export c u32 wave2_pipeline(
+    noalias const u32[] src,
+    noalias u32[] dst32,
+    noalias u8[] dst,
+    u32 x,
+    u32 n_bits,
+    out u64 pair_out
+)
+requires src.len >= 4 && dst32.len >= 4
+requires dst.len >= 128 && dst.len <= 1048576
+requires x <= 500
+modifies dst32, dst, pair_out
+{
+    u32 acc = 0;
+    if (unlikely(x == 499u32)) {
+        acc = cold_fallback(x);
+    }
+    const usize o = 0;
+    const u64 p = u64(src[o]) | (u64(src[o + 1]) << 32u64);
+    dst32[o] = u32(p & 0xffffffffu64);
+    dst32[o + 1] = u32(p >> 32u64);
+    pair_out = p;
+
+    const u32 masked = bzhi32(x, n_bits) + bzhi32(x, n_bits & 15u32);
+    const u64 masked64 = bzhi64(u64(x), u64(n_bits));
+
+    dst[0] = 7u8;
+    dst[1] = 8u8;
+    usize cur = 2;
+    usize lim = dst.len - 40;
+    if (lim > 512) {
+        lim = 512;
+    }
+    while (cur <= lim)
+    invariant cur >= 2 && cur <= dst.len
+    decreases dst.len - cur
+    {
+        dst[cur] = dst[cur - 1];
+        const usize op = cur + 1;
+        copy_window(dst, op, 1, 4);
+        cur = op + 4;
+    }
+    wrapping {
+        return acc + masked + u32(masked64) + u32(cur);
+    }
+}
+)rhn";
+		struct TvTarget
+		{
+			const char* triple;
+			const char* cpu;
+		};
+		for (const TvTarget target: {
+				 TvTarget{"x86_64-unknown-linux-gnu", "x86-64"},
+				 TvTarget{"x86_64-unknown-linux-gnu", "x86-64-v3"},
+				 TvTarget{"aarch64-unknown-linux-gnu", "generic"},
+			 })
+		{
+			SCOPED_TRACE(std::string(target.triple) + "/" + target.cpu);
+			CompileOptions opts;
+			opts.input_name                  = "tv_wave2.rhn";
+			opts.optimize                    = true;
+			opts.opt_level                   = OptLevel::O3;
+			opts.link                        = false;
+			opts.target_triple               = target.triple;
+			opts.cpu                         = target.cpu;
+			opts.verify_translation          = true;
+			opts.proof_options.strict_kernel = true;
+
+			const CompileResult res = Compiler().Compile(src, opts);
+			for (const Diagnostic& d: res.diagnostics)
+				EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+					<< target.triple << "/" << target.cpu << ": " << d.message << " | "
+					<< d.detail;
+			ASSERT_TRUE(res.translation_validation.has_value());
+			EXPECT_TRUE(res.translation_validation->ok);
+			EXPECT_GE(res.translation_validation->functions_checked, 1u);
+			bool saw_pipeline = false;
+			for (const FunctionValidationReport& rep: res.translation_validation->reports)
+			{
+				if (rep.name == "@wave2_pipeline")
+				{
+					saw_pipeline = true;
+					EXPECT_TRUE(rep.passed);
+				}
+			}
+			EXPECT_TRUE(saw_pipeline)
+				<< target.triple << "/" << target.cpu << ": @wave2_pipeline missing from TV report";
+		}
+
+		// Formal SMT translation validation of scalar `bzhi32` across x86-64, x86-64-v3
+		// (BMI2 `@llvm.x86.bmi.bzhi.32`), and aarch64 (portable fallback), plus formal
+		// BMI2 `bzhi64` on x86-64-v3 and differential validation of portable `bzhi64` on
+		// x86-64 / aarch64.
+		const std::string formal_bzhi32_src = R"rhn(
+module tv.wave2_formal32;
+
+pub u32 formal_bzhi32(u32 x, u32 idx)
+{
+    return bzhi32(x, idx);
+}
+)rhn";
+		for (const TvTarget target: {
+				 TvTarget{"x86_64-unknown-linux-gnu", "x86-64"},
+				 TvTarget{"x86_64-unknown-linux-gnu", "x86-64-v3"},
+				 TvTarget{"aarch64-unknown-linux-gnu", "generic"},
+			 })
+		{
+			SCOPED_TRACE(std::string(target.triple) + "/" + target.cpu);
+			CompileOptions opts;
+			opts.input_name                            = "tv_wave2_formal32.rhn";
+			opts.optimize                              = true;
+			opts.opt_level                             = OptLevel::O3;
+			opts.link                                  = false;
+			opts.target_triple                         = target.triple;
+			opts.cpu                                   = target.cpu;
+			opts.verify_translation                    = true;
+			opts.translation_validation.require_formal = true;
+
+			const CompileResult res = Compiler().Compile(formal_bzhi32_src, opts);
+			for (const Diagnostic& d: res.diagnostics)
+				EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+					<< target.triple << "/" << target.cpu << ": " << d.message << " | "
+					<< d.detail;
+			ASSERT_TRUE(res.translation_validation.has_value());
+			EXPECT_TRUE(res.translation_validation->ok);
+			EXPECT_EQ(res.translation_validation->formally_verified, 1u);
+			EXPECT_EQ(res.translation_validation->structurally_verified, 0u);
+		}
+
+		const std::string formal_bzhi64_src = R"rhn(
+module tv.wave2_formal64;
+
+pub u64 formal_bzhi64(u32 x, u32 idx, u64 y, u64 idx64)
+{
+    return u64(bzhi32(x, idx)) ^ bzhi64(y, idx64);
+}
+)rhn";
+		for (const TvTarget target: {
+				 TvTarget{"x86_64-unknown-linux-gnu", "x86-64"},
+				 TvTarget{"x86_64-unknown-linux-gnu", "x86-64-v3"},
+				 TvTarget{"aarch64-unknown-linux-gnu", "generic"},
+			 })
+		{
+			SCOPED_TRACE(std::string(target.triple) + "/" + target.cpu);
+			const bool     is_bmi2 = (std::string(target.cpu) == "x86-64-v3");
+			CompileOptions opts;
+			opts.input_name                            = "tv_wave2_formal64.rhn";
+			opts.optimize                              = true;
+			opts.opt_level                             = OptLevel::O3;
+			opts.link                                  = false;
+			opts.target_triple                         = target.triple;
+			opts.cpu                                   = target.cpu;
+			opts.verify_translation                    = true;
+			opts.translation_validation.require_formal = is_bmi2;
+
+			const CompileResult res = Compiler().Compile(formal_bzhi64_src, opts);
+			for (const Diagnostic& d: res.diagnostics)
+				EXPECT_NE(d.severity, DiagnosticSeverity::Error)
+					<< target.triple << "/" << target.cpu << ": " << d.message << " | "
+					<< d.detail;
+			ASSERT_TRUE(res.translation_validation.has_value());
+			EXPECT_TRUE(res.translation_validation->ok);
+			if (is_bmi2)
+				EXPECT_EQ(res.translation_validation->formally_verified, 1u);
+			else
+				EXPECT_EQ(
+					res.translation_validation->formally_verified
+						+ res.translation_validation->differentially_verified,
+					1u
+				);
+			EXPECT_EQ(res.translation_validation->structurally_verified, 0u);
+		}
+	}
 }  // namespace

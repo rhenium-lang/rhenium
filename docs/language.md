@@ -677,8 +677,12 @@ Bare `export` remains a compatibility alias for `export c`. C linkage preserves
 the source symbol. C++ linkage uses the GCC/Clang Itanium ABI and maps a module
 such as `interop.math` to the nested namespace `interop::math`. The compiler
 can emit a joint C/C++ header and build static or shared libraries; see
-[C and C++ exports](foreign-exports.md). `inline` requests aggressive inlining
-but does not change semantics.
+[C and C++ exports](foreign-exports.md). Foreign callers of `export c` and
+`export c++` functions must pass defined scalar arguments and initialize
+pointed-to storage for any `out` parameter that the callee reads before writing.
+`inline` requests aggressive inlining, `noinline` suppresses inlining, `cold`
+marks an unlikely path, and `nounroll` disables both loop unrolling and
+auto-vectorization on a loop without changing semantics.
 
 ## 9. Contracts and proofs
 
@@ -897,7 +901,8 @@ and AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions:
     `mul_wide_u32/u64/i64`, `umulh_u64`, `smulh_i64`.
   - Bit manipulation & GF(2): `rotl32/64`, `rotr32/64`, `ctz32/64`, `clz32/64`,
     `popcnt32/64`, `bswap16/32/64`, `bitreverse32/64`, `pext32/64`, `pdep32/64`,
-    `clmul_u64`, `clmul_u64x2`.
+    `bzhi32/64` (clears bits at positions `>= (idx & 0xff)`, returning the input
+    unchanged when `(idx & 0xff) >= width`), `clmul_u64`, `clmul_u64x2`.
   - Unaligned endian memory, constant-time select & cache hints:
     `load_le16/32/64`, `store_le16/32/64`, `load_be16/32/64`, `store_be16/32/64`,
     `ct_select`, `prefetch_read`, `prefetch_write`.
@@ -918,10 +923,13 @@ and AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions:
   integer vectors, masks, enums, structs, unions, arrays, or slice elements
   with `secret` statically rejects secret-dependent branches (`if`, `while`,
   `for`, `match`, `?:`, `&&`, `||`), secret memory/lane indices, `/` and `%`,
-  secret shift/rotate counts, `secret` masks to `pext32/64` and `pdep32/64`
-  (variable-latency on AMD Zen 1/2 microarchitectures; public masks with
-  `secret` source values remain allowed), and implicit conversion to public
-  types. Use bitwise `&`/`|` on `secret bool`, branchless masked `ct_select`
+  and secret shift/rotate counts. The compiler also rejects `secret` masks for
+  `pext32/64` and `pdep32/64`, which have variable latency on AMD Zen 1 and
+  Zen 2, and `secret` bit indices for `bzhi32/64`, whose portable
+  implementations may select on the index. These operations accept `secret`
+  source values when the mask or index is public. Implicit conversion from a
+  `secret` type to a public type is prohibited. Use bitwise `&`/`|` on
+  `secret bool`, branchless masked `ct_select`
   (protected by an LLVM inline-asm optimizer barrier), `vselect`, `vpshufb`,
   and explicit `declassify(...)` at intentional public outputs.
 

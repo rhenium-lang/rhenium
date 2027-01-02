@@ -231,6 +231,13 @@ namespace Rhenium
 					RHENIUM_LOAD_OPTIONAL_WEBASSEMBLY_FUNCTION                                    \
 				)
 #undef RHENIUM_LOAD_OPTIONAL_WEBASSEMBLY_FUNCTION
+#define RHENIUM_LOAD_OPTIONAL_GEP_NOWRAP_FUNCTION(name)                                           \
+	if (!ResolveFunction(library, #name, name, optional_error))                                   \
+		name = nullptr;
+				RHENIUM_LLVM_OPTIONAL_GEP_NOWRAP_FUNCTIONS(                                       \
+					RHENIUM_LOAD_OPTIONAL_GEP_NOWRAP_FUNCTION                                     \
+				)
+#undef RHENIUM_LOAD_OPTIONAL_GEP_NOWRAP_FUNCTION
 				m_library = library;
 				return;
 			}

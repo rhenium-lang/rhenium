@@ -154,6 +154,7 @@
 	X(LLVMGetFirstFunction)                                                                        \
 	X(LLVMGetFirstInstruction)                                                                     \
 	X(LLVMGetFirstUse)                                                                             \
+	X(LLVMGetFunctionCallConv)                                                                     \
 	X(LLVMGetHostCPUFeatures)                                                                      \
 	X(LLVMGetHostCPUName)                                                                          \
 	X(LLVMGetIncomingBlock)                                                                        \
@@ -177,6 +178,7 @@
 	X(LLVMGetNumSuccessors)                                                                        \
 	X(LLVMGetOperand)                                                                              \
 	X(LLVMGetParam)                                                                                \
+	X(LLVMGetPoison)                                                                               \
 	X(LLVMGetSuccessor)                                                                            \
 	X(LLVMGetTargetFromTriple)                                                                     \
 	X(LLVMGetTargetName)                                                                           \
@@ -213,8 +215,10 @@
 	X(LLVMSetAlignment)                                                                            \
 	X(LLVMSetCurrentDebugLocation2)                                                                \
 	X(LLVMSetDataLayout)                                                                           \
+	X(LLVMSetFunctionCallConv)                                                                     \
 	X(LLVMSetGlobalConstant)                                                                       \
 	X(LLVMSetInitializer)                                                                          \
+	X(LLVMSetInstructionCallConv)                                                                  \
 	X(LLVMSetLinkage)                                                                              \
 	X(LLVMSetMetadata)                                                                             \
 	X(LLVMSetNSW)                                                                                  \
@@ -260,6 +264,11 @@
 	X(LLVMInitializeWebAssemblyAsmPrinter)                                                         \
 	X(LLVMInitializeWebAssemblyAsmParser)
 
+// LLVM 20+ / 21+ optional GEP no-wrap flag C API functions (`LLVMGEPFlagInBounds = 1`, `NUW = 4`).
+#define RHENIUM_LLVM_OPTIONAL_GEP_NOWRAP_FUNCTIONS(X)                                              \
+	X(LLVMBuildGEPWithNoWrapFlags)                                                                 \
+	X(LLVMGEPSetNoWrapFlags)
+
 namespace Rhenium
 {
 	class DynamicLLVMApi
@@ -296,6 +305,19 @@ namespace Rhenium
 #endif
 		RHENIUM_LLVM_OPTIONAL_WEBASSEMBLY_FUNCTIONS(RHENIUM_DECLARE_WEBASSEMBLY_FUNCTION)
 #undef RHENIUM_DECLARE_WEBASSEMBLY_FUNCTION
+
+		using BuildGEPWithNoWrapFlagsFn = LLVMValueRef (*)(
+			LLVMBuilderRef,
+			LLVMTypeRef,
+			LLVMValueRef,
+			LLVMValueRef*,
+			unsigned,
+			const char*,
+			unsigned
+		);
+		using GEPSetNoWrapFlagsFn = void (*)(LLVMValueRef, unsigned);
+		BuildGEPWithNoWrapFlagsFn LLVMBuildGEPWithNoWrapFlags = nullptr;
+		GEPSetNoWrapFlagsFn       LLVMGEPSetNoWrapFlags       = nullptr;
 
 	private:
 #ifndef RHENIUM_STATIC_LLVM

@@ -89,9 +89,10 @@ namespace Rhenium
 		std::string                  features;
 		bool                         optimize = true;
 		std::optional<OptLevel>      opt_level;
-		bool                         debug_info         = false;
-		bool                         checked_exports    = false;
-		bool                         verify_translation = false;
+		bool                         debug_info           = false;
+		bool                         checked_exports      = false;
+		bool                         has_max_stack_budget = false;
+		bool                         verify_translation   = false;
 		TranslationValidationOptions translation_validation;
 		bool                         explain_codegen = false;
 

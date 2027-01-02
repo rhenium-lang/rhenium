@@ -10384,12 +10384,14 @@ namespace Rhenium
 			}
 
 			if (name == "umulh_u64" || name == "smulh_i64" || name == "pext32" || name == "pext64"
-			    || name == "pdep32" || name == "pdep64")
+			    || name == "pdep32" || name == "pdep64" || name == "bzhi32" || name == "bzhi64")
 			{
 				const bool is_signed    = (name == "smulh_i64");
 				const bool is_pext_pdep = (name == "pext32" || name == "pext64"
 				                           || name == "pdep32" || name == "pdep64");
-				const bool is32         = (name == "pext32" || name == "pdep32");
+				const bool is_bzhi      = (name == "bzhi32" || name == "bzhi64");
+				const bool is32         = (name == "pext32" || name == "pdep32"
+				                           || name == "bzhi32");
 				const Type ty = Type::Integer(
 					is32 ? 32 : 64,
 					is_signed,
@@ -10416,6 +10418,17 @@ namespace Rhenium
 						"hardware BMI2 `pext`/`pdep` has mask-dependent variable latency on AMD "
 						"Zen 1/2 microarchitectures; pass a public mask or use constant-time bit "
 						"manipulation"
+					);
+					result.type = Type::Error();
+					return result;
+				}
+				if (is_bzhi && b.type.is_secret)
+				{
+					AddError(
+						expression.arguments[1]->span,
+						"`" + name + "` bit index cannot be `secret`",
+						"portable fallback lowering may select on the bit index; pass a public "
+						"index or use constant-time masking (`ct_select`)"
 					);
 					result.type = Type::Error();
 					return result;

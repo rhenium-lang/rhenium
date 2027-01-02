@@ -273,11 +273,12 @@ export c++ u32 identity(u32 value) { return value; }
 
 		LLVMCodegenResult generated = LLVMCodeGenerator().Generate(*parsed.module, semantics, {});
 		ASSERT_FALSE(HasErrors(generated.diagnostics));
-		EXPECT_NE(generated.llvm_ir.find("define i32 @c_identity(i32"), std::string::npos);
+		EXPECT_NE(generated.llvm_ir.find("define noundef i32 @c_identity(i32 noundef"), std::string::npos)
+			<< generated.llvm_ir;
 		EXPECT_NE(
-			generated.llvm_ir.find("define i32 @_ZN7example4math8identityEj(i32"),
+			generated.llvm_ir.find("define noundef i32 @_ZN7example4math8identityEj(i32 noundef"),
 			std::string::npos
-		);
+		) << generated.llvm_ir;
 		EXPECT_EQ(generated.llvm_ir.find("define internal i32 @c_identity"), std::string::npos);
 	}
 
@@ -907,11 +908,16 @@ requires idx < 512
 			LLVMCodeGenerator().Generate(*parsed.module, semantics, opts);
 		ASSERT_FALSE(HasErrors(generated.diagnostics)) << generated.diagnostics.front().detail;
 
-		// `lookup_table` must receive `const BigTable` as a `ptr nonnull readonly`, never by value!
-		EXPECT_NE(generated.llvm_ir.find("define internal i32 @lookup_table(ptr nonnull readonly %tbl"), std::string::npos)
+		// `lookup_table` must receive `const BigTable` as a `ptr noalias nonnull readonly` with
+		// ABI alignment & dereferenceable size, never by value!
+		EXPECT_NE(
+			generated.llvm_ir.find("define internal i32 @lookup_table(ptr noalias nonnull readonly align 4"),
+			std::string::npos
+		) << generated.llvm_ir;
+		EXPECT_NE(generated.llvm_ir.find("dereferenceable(1028) %tbl"), std::string::npos)
 			<< generated.llvm_ir;
 		// Non-aliased call `lookup_table(t, idx)` must NOT emit a temp copy alloca for `t`!
-		EXPECT_NE(generated.llvm_ir.find("call i32 @lookup_table(ptr nonnull readonly %t"), std::string::npos)
+		EXPECT_NE(generated.llvm_ir.find("call i32 @lookup_table(ptr nonnull readonly align 4 dereferenceable(1028) %t"), std::string::npos)
 			<< generated.llvm_ir;
 		// Aliased call `swap_with_copy(t, t)` MUST materialize a temp copy so `dst.tag = 999`
 		// cannot clobber `src.tag`!
@@ -1315,9 +1321,9 @@ export c i16 call_ext(i8 x) {
 		x64.optimize      = true;
 		LLVMCodegenResult gen_x64 = LLVMCodeGenerator().Generate(*parsed.module, sem, x64);
 		ASSERT_FALSE(HasErrors(gen_x64.diagnostics)) << gen_x64.diagnostics.front().detail;
-		EXPECT_NE(gen_x64.llvm_ir.find("define signext i8 @widen_signed("), std::string::npos)
+		EXPECT_NE(gen_x64.llvm_ir.find("define noundef signext i8 @widen_signed("), std::string::npos)
 			<< gen_x64.llvm_ir;
-		EXPECT_NE(gen_x64.llvm_ir.find("define zeroext i8 @widen_unsigned("), std::string::npos)
+		EXPECT_NE(gen_x64.llvm_ir.find("define noundef zeroext i8 @widen_unsigned("), std::string::npos)
 			<< gen_x64.llvm_ir;
 		EXPECT_NE(gen_x64.llvm_ir.find("declare signext i8 @ext_neg(i8 signext)"), std::string::npos)
 			<< gen_x64.llvm_ir;
@@ -1538,12 +1544,24 @@ export c void calls_extern() {
 		LLVMCodegenResult gen0 = LLVMCodeGenerator().Generate(*parsed.module, sem, o0);
 		ASSERT_FALSE(HasErrors(gen0.diagnostics)) << gen0.diagnostics.front().detail;
 
-		// No unsound dereferenceable or frame-derived readonly/writeonly on non-const slices.
-		EXPECT_EQ(gen0.llvm_ir.find("dereferenceable("), std::string::npos) << gen0.llvm_ir;
-		EXPECT_NE(
-			gen0.llvm_ir.find("define void @copy_framed(ptr noalias %src, i64 %src.len, ptr noalias %dst"),
-			std::string::npos
-		) << gen0.llvm_ir;
+		// No unsound dereferenceable or frame-derived readonly/writeonly on non-const slices;
+		// fixed-size `out` params (`mutate_limit`, `out_param_limit_loop`) legitimately carry
+		// `nonnull align N dereferenceable(N)`.
+		const std::string copy_fn = extract_fn(gen0.llvm_ir, "define void @copy_framed(");
+		ASSERT_FALSE(copy_fn.empty());
+		EXPECT_EQ(copy_fn.find("dereferenceable("), std::string::npos) << copy_fn;
+		EXPECT_EQ(copy_fn.find("readonly"), std::string::npos) << copy_fn;
+		EXPECT_EQ(copy_fn.find("writeonly"), std::string::npos) << copy_fn;
+			EXPECT_NE(copy_fn.find("ptr noalias"), std::string::npos) << copy_fn;
+			{
+				const auto        sig_end  = copy_fn.find('\n');
+				const std::string sig      = copy_fn.substr(0, sig_end);
+				const auto        first_na = sig.find("ptr noalias");
+				ASSERT_NE(first_na, std::string::npos) << sig;
+				EXPECT_NE(sig.find("ptr noalias", first_na + 11), std::string::npos) << sig;
+				EXPECT_NE(sig.find(" %src,"), std::string::npos) << sig;
+				EXPECT_NE(sig.find(" %dst,"), std::string::npos) << sig;
+			}
 
 		// Valid counted loop rotates; mutated-IV, out-param limit, side-effect step, wrapped cast
 		// step, and u128 shift step all stay unrotated (`cfor.cond:`).
@@ -1551,7 +1569,10 @@ export c void calls_extern() {
 		ASSERT_FALSE(sum4_fn.empty());
 		EXPECT_NE(sum4_fn.find("cfor.init.lt"), std::string::npos) << sum4_fn;
 		EXPECT_NE(sum4_fn.find("cfor.latch.ne"), std::string::npos) << sum4_fn;
-		EXPECT_NE(sum4_fn.find("getelementptr inbounds i8, ptr %buf"), std::string::npos);
+		EXPECT_TRUE(
+			sum4_fn.find("getelementptr inbounds nuw i8, ptr %buf") != std::string::npos
+			|| sum4_fn.find("getelementptr inbounds i8, ptr %buf") != std::string::npos
+		) << sum4_fn;
 
 		for (const char* non_rotated: {
 		         "define i32 @mutated_iv_loop(",
@@ -2715,9 +2736,15 @@ requires a.len >= 16
 			ASSERT_NE(safe_pos, std::string::npos);
 			ASSERT_NE(unsafe_pos, std::string::npos);
 			const std::string safe_body = r.llvm_ir.substr(safe_pos, unsafe_pos - safe_pos);
-			const std::string unsafe_body = r.llvm_ir.substr(unsafe_pos);
-			EXPECT_NE(safe_body.find("getelementptr inbounds i8"), std::string::npos) << safe_body;
-			EXPECT_EQ(unsafe_body.find("getelementptr inbounds i8"), std::string::npos)
+			const std::size_t unsafe_end  = r.llvm_ir.find("\n}\n", unsafe_pos);
+			const std::string unsafe_body = unsafe_end == std::string::npos
+				? r.llvm_ir.substr(unsafe_pos)
+				: r.llvm_ir.substr(unsafe_pos, unsafe_end - unsafe_pos + 3);
+			EXPECT_TRUE(
+				safe_body.find("getelementptr inbounds nuw i8") != std::string::npos
+				|| safe_body.find("getelementptr inbounds i8") != std::string::npos
+			) << safe_body;
+			EXPECT_EQ(unsafe_body.find("getelementptr inbounds"), std::string::npos)
 				<< unsafe_body;
 
 			// AArch64 NEON `shrn` nibble-pack lowering for `simd_mismatch_u8x32`.
@@ -3532,5 +3559,724 @@ requires b.len >= 16
 			          std::string::npos)
 				<< cr.llvm_ir;
 		}
+	}
+
+	TEST(RheniumLLVMCodeGenerator, Wave2SoundCodegenLoweringsAndNegativeGates)
+	{
+			// 1. Positive tests for D1 (preserve_mostcc + tail-call exclusion), D2a (cold call
+			//    branch weights), D3 (decreases -> willreturn+mustprogress), D4 (inbounds nuw),
+			//    D5c (sound out + internal noalias), D6 (vshuffle splat-insert), D7 (packed u16),
+			//    D8 (bzhi32/64 + narrow idx), D9 (nounroll -> vectorize.enable=false), paired
+			//    u32 load/store, and D10/D10b (pointer cursor + B2 plain gep on `cur - d`).
+			const std::string src = R"rhn(
+module reg.wave2_pos;
+
+pub struct FlatOut { u64 a; u64 b; }
+
+cold noinline u32 cold_non_tail(u32 x)
+requires x <= 1000
+{
+    return x + 7;
+}
+
+cold noinline u32 cold_tail_helper(u32 x)
+requires x <= 1000
+{
+    return x + 13;
+}
+
+inline void copy_back(u8[] dst, usize out0, usize dist, usize n)
+requires dst.len <= 1048576
+requires out0 <= dst.len
+requires dist >= 1 && dist <= out0
+requires n <= 64 && out0 + n <= dst.len
+modifies dst
+{
+    const usize src0 = out0 - dist;
+    usize k = 0;
+    nounroll while (k < n)
+    invariant k <= n
+    decreases n - k
+    {
+        dst[out0 + k] = dst[src0 + k];
+        k += 1;
+    }
+}
+
+void internal_disjoint_helper(const u32[] src, u32[] dst, out FlatOut fo)
+requires src.len >= 4 && dst.len >= 4
+modifies dst, fo
+{
+    const usize o = 0;
+    const u64 pair = u64(src[o]) | (u64(src[o + 1]) << 32u64);
+    dst[o] = u32(pair & 0xffffffffu64);
+    dst[o + 1] = u32(pair >> 32u64);
+    fo.a = pair;
+    fo.b = u64(src[2]);
+}
+
+pub u32 run_all(
+    noalias const u32[] src,
+    noalias u32[] dst32,
+    noalias u8[] out_buf,
+    u32 x,
+    u32 n_bits,
+    u32 narrow_bits,
+    u8 tag,
+    u8x16 vec_in,
+    out FlatOut fo,
+    out u8x16 vec_out,
+    out usize cur_out
+)
+requires src.len >= 8 && dst32.len >= 8
+requires out_buf.len >= 128 && out_buf.len <= 1048576
+requires x <= 500
+requires narrow_bits <= 15u32
+modifies dst32, out_buf, fo, vec_out, cur_out
+{
+    if (x == 499u32) {
+        return cold_tail_helper(x);
+    }
+    u32 acc = 0;
+    if (x == 498u32) {
+        acc = cold_non_tail(x);
+    }
+    internal_disjoint_helper(src, dst32, fo);
+    // D7 packed u16 load.
+    const u32 k = x & 7u32;
+    const u32 half = (src[usize(k >> 1u32)] >> ((k & 1u32) << 4u32)) & 0xffffu32;
+    // D8 bzhi32/bzhi64 (including narrow_bits <= 15 that exercises dead-branch guard!).
+    const u32 b1 = bzhi32(x, n_bits);
+    const u32 b2 = bzhi32(x, narrow_bits);
+    const u64 b3 = bzhi64(u64(x), u64(n_bits));
+    // D6 vshuffle single-lane splat-insert.
+    vec_out = vshuffle(vec_in, u8x16(tag), 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+    // D10 mutable u8[] pointer cursor with verified invariant + backward lookback `cur - d`.
+    usize cur = 4;
+    usize lim = out_buf.len - 64;
+    if (lim > 1024) {
+        lim = 1024;
+    }
+    out_buf[0] = 1u8;
+    out_buf[1] = 2u8;
+    out_buf[2] = 3u8;
+    out_buf[3] = 4u8;
+    while (cur <= lim)
+    invariant cur >= 4 && cur <= out_buf.len
+    decreases out_buf.len - cur
+    {
+        out_buf[cur] = out_buf[cur - 2];
+        const usize op = cur + 1;
+        copy_back(out_buf, op, 2, 4);
+        cur = op + 4;
+    }
+    cur_out = cur;
+    wrapping {
+        return acc + half + b1 + b2 + u32(b3);
+    }
+}
+)rhn";
+			ParseResult parsed = Parser(src).ParseModule();
+			ASSERT_FALSE(HasErrors(parsed.diagnostics));
+			SemanticModel sem = TypeChecker().Check(*parsed.module);
+			ASSERT_FALSE(HasErrors(sem.diagnostics)) << sem.diagnostics.front().message;
+			Prover().Prove(*parsed.module, sem);
+			ASSERT_TRUE(sem.proof_complete);
+
+			// Unoptimized x86-64-v3 IR checks.
+			LLVMCodegenOptions v3 = UnoptimizedOptions();
+			v3.target_triple      = "x86_64-unknown-linux-gnu";
+			v3.cpu                = "x86-64-v3";
+			LLVMCodegenResult r_v3 = LLVMCodeGenerator().Generate(*parsed.module, sem, v3);
+			ASSERT_FALSE(HasErrors(r_v3.diagnostics)) << r_v3.diagnostics.front().detail;
+
+			// D1: non-tail cold helper gets `preserve_mostcc`; tail-called helper does NOT!
+			EXPECT_NE(r_v3.llvm_ir.find("define internal preserve_mostcc i32 @cold_non_tail("),
+			          std::string::npos)
+				<< r_v3.llvm_ir;
+			EXPECT_EQ(r_v3.llvm_ir.find("preserve_mostcc i32 @cold_tail_helper("),
+			          std::string::npos)
+				<< r_v3.llvm_ir;
+			// D2a: cold call arm branch weights.
+			EXPECT_NE(r_v3.llvm_ir.find("!\"branch_weights\""), std::string::npos);
+			// D3: willreturn + mustprogress.
+			EXPECT_NE(r_v3.llvm_ir.find("willreturn"), std::string::npos);
+			EXPECT_NE(r_v3.llvm_ir.find("mustprogress"), std::string::npos);
+			// D4: inbounds nuw GEPs.
+			EXPECT_NE(r_v3.llvm_ir.find("getelementptr inbounds nuw"), std::string::npos);
+			// D5c: sound noalias on internal helper's slices + `out` param (NO `writable` on `out`!).
+			EXPECT_NE(r_v3.llvm_ir.find("define internal void @internal_disjoint_helper(ptr noalias"),
+			          std::string::npos)
+				<< r_v3.llvm_ir;
+			EXPECT_NE(r_v3.llvm_ir.find("ptr noalias nonnull align 8 captures(none) dereferenceable(16) %fo"),
+			          std::string::npos)
+				<< r_v3.llvm_ir;
+			EXPECT_EQ(r_v3.llvm_ir.find("writable %fo"), std::string::npos);
+			// D6: vshuffle splat-insert -> `vshuffle.ins` (not just splat constructor).
+			EXPECT_NE(r_v3.llvm_ir.find("%vshuffle.ins = insertelement <16 x i8>"),
+			          std::string::npos)
+				<< r_v3.llvm_ir;
+			// D7: packed u16 load (both generic and decomposed `base + ((k >> 1) & M)`).
+			EXPECT_NE(r_v3.llvm_ir.find("load i16, ptr %packed16.ptr, align 2"),
+			          std::string::npos);
+			// Paired u32 load & store fusion (scoped to `%u32pair.ld.ptr` / `%u32pair.st.ptr`).
+			EXPECT_NE(r_v3.llvm_ir.find("load i64, ptr %u32pair.ld.ptr, align 4"),
+			          std::string::npos);
+			EXPECT_NE(r_v3.llvm_ir.find(", ptr %u32pair.st.ptr, align 4"),
+			          std::string::npos);
+			// D8: BMI2 bzhi intrinsic on x86-64-v3.
+			EXPECT_NE(r_v3.llvm_ir.find("@llvm.x86.bmi.bzhi.32("), std::string::npos);
+			EXPECT_NE(r_v3.llvm_ir.find("@llvm.x86.bmi.bzhi.64("), std::string::npos);
+			// D9: nounroll disables vectorization too.
+			EXPECT_NE(r_v3.llvm_ir.find("!\"llvm.loop.vectorize.enable\", i1 false"),
+			          std::string::npos);
+			// D10 + B2: pointer cursor cmp emitted, and negative lookback `cur - 2` uses plain
+			// `getelementptr i8, ptr %idxcur.dp..., i64 -2` (NO `inbounds` or `nuw`).
+			EXPECT_NE(r_v3.llvm_ir.find("%idxcur.lim = getelementptr inbounds nuw i8"),
+			          std::string::npos);
+			EXPECT_NE(r_v3.llvm_ir.find("icmp ule ptr %idxcur.dp"), std::string::npos);
+			{
+				const auto lb_pos = r_v3.llvm_ir.find(", i64 -2\n");
+				ASSERT_NE(lb_pos, std::string::npos) << r_v3.llvm_ir;
+				const auto line_start = r_v3.llvm_ir.rfind('\n', lb_pos);
+				const std::string lb_line =
+					r_v3.llvm_ir.substr(line_start + 1, lb_pos - line_start + 7);
+				EXPECT_NE(lb_line.find("= getelementptr i8, ptr %idxcur.dp"), std::string::npos)
+					<< lb_line;
+				EXPECT_EQ(lb_line.find("inbounds"), std::string::npos) << lb_line;
+				EXPECT_EQ(lb_line.find("nuw"), std::string::npos) << lb_line;
+			}
+
+			// D10b: immutable parameter cursor promotion in `copy_back` (`%out0.dp`).
+			{
+				const auto cb_pos = r_v3.llvm_ir.find("define internal void @copy_back(");
+				ASSERT_NE(cb_pos, std::string::npos);
+				const auto        cb_end = r_v3.llvm_ir.find("\n}\n", cb_pos);
+				const std::string cb_ir  = r_v3.llvm_ir.substr(cb_pos, cb_end - cb_pos + 3);
+				EXPECT_NE(cb_ir.find("%out0.dp = getelementptr i8, ptr %dst"), std::string::npos)
+					<< cb_ir;
+			}
+			// Positive D7 decomposition test (`slot = b + usize((k >> 1) & 7)` -> `%packed16.base`).
+			const std::string decomp_src = R"rhn(
+module reg.wave2_packed16_decomp;
+pub u32 load_bucket_half(const u32[] arr, usize b, u32 k_in)
+requires arr.len >= 32 && b <= 16
+{
+    const u32 k = k_in & 15u32;
+    const usize slot = b + usize((k >> 1u32) & 7u32);
+    return (arr[slot] >> ((k & 1u32) << 4u32)) & 65535u32;
+}
+)rhn";
+			ParseResult dp = Parser(decomp_src).ParseModule();
+			ASSERT_FALSE(HasErrors(dp.diagnostics));
+			SemanticModel ds = TypeChecker().Check(*dp.module);
+			ASSERT_FALSE(HasErrors(ds.diagnostics)) << ds.diagnostics.front().message;
+			Prover().Prove(*dp.module, ds);
+			ASSERT_TRUE(ds.proof_complete);
+			LLVMCodegenResult dr = LLVMCodeGenerator().Generate(*dp.module, ds, v3);
+			ASSERT_FALSE(HasErrors(dr.diagnostics)) << dr.diagnostics.front().detail;
+			EXPECT_NE(dr.llvm_ir.find("%packed16.base = getelementptr inbounds nuw i32"),
+			          std::string::npos)
+				<< dr.llvm_ir;
+			EXPECT_NE(dr.llvm_ir.find("load i16, ptr %packed16.ptr, align 2"),
+			          std::string::npos);
+
+			// D8 baseline x86-64: MUST NOT emit BMI2 intrinsic!
+			LLVMCodegenOptions x64 = UnoptimizedOptions();
+			x64.target_triple      = "x86_64-unknown-linux-gnu";
+			x64.cpu                = "x86-64";
+			LLVMCodegenResult r_x64 = LLVMCodeGenerator().Generate(*parsed.module, sem, x64);
+			ASSERT_FALSE(HasErrors(r_x64.diagnostics)) << r_x64.diagnostics.front().detail;
+			EXPECT_EQ(r_x64.llvm_ir.find("@llvm.x86.bmi.bzhi"), std::string::npos);
+
+			// P1-4: aarch64-unknown-linux-gnu coverage (preserve_mostcc, D10 cursor,
+			// portable bzhi, no-builtin-memcpy/memmove, and vshuffle 256-bit gate).
+			LLVMCodegenOptions a64 = UnoptimizedOptions();
+			a64.target_triple      = "aarch64-unknown-linux-gnu";
+			a64.cpu                = "generic";
+			LLVMCodegenResult r_a64 = LLVMCodeGenerator().Generate(*parsed.module, sem, a64);
+			ASSERT_FALSE(HasErrors(r_a64.diagnostics)) << r_a64.diagnostics.front().detail;
+			EXPECT_NE(r_a64.llvm_ir.find("define internal preserve_mostcc i32 @cold_non_tail("),
+			          std::string::npos)
+				<< r_a64.llvm_ir;
+			EXPECT_NE(r_a64.llvm_ir.find("call preserve_mostcc i32 @cold_non_tail("),
+			          std::string::npos);
+			EXPECT_NE(r_a64.llvm_ir.find("%idxcur.lim = getelementptr inbounds nuw i8"),
+			          std::string::npos);
+			EXPECT_NE(r_a64.llvm_ir.find("icmp ule ptr %idxcur.dp"), std::string::npos);
+			EXPECT_EQ(r_a64.llvm_ir.find("@llvm.x86.bmi.bzhi"), std::string::npos);
+			EXPECT_NE(r_a64.llvm_ir.find("\"no-builtin-memcpy\""), std::string::npos);
+			EXPECT_NE(r_a64.llvm_ir.find("\"no-builtin-memmove\""), std::string::npos);
+
+			// Verify 256-bit `vshuffle` splat-insert stays plain `shufflevector` on aarch64
+			// (`total_bits > 128` gate), while firing on x86-64-v3 (`vshuffle.ins`)!
+			const std::string a64_vshuf_src = R"rhn(
+module reg.wave2_a64_vshuf;
+pub u8x32 shift_insert32(u8x32 v, u8 b)
+{
+    return vshuffle(v, u8x32(b), 32, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+                    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+}
+)rhn";
+			ParseResult avp = Parser(a64_vshuf_src).ParseModule();
+			ASSERT_FALSE(HasErrors(avp.diagnostics));
+			SemanticModel avs = TypeChecker().Check(*avp.module);
+			ASSERT_FALSE(HasErrors(avs.diagnostics)) << avs.diagnostics.front().message;
+			Prover().Prove(*avp.module, avs);
+			ASSERT_TRUE(avs.proof_complete);
+			LLVMCodegenResult avr = LLVMCodeGenerator().Generate(*avp.module, avs, a64);
+			ASSERT_FALSE(HasErrors(avr.diagnostics)) << avr.diagnostics.front().detail;
+			EXPECT_EQ(avr.llvm_ir.find("vshuffle.ins"), std::string::npos);
+			EXPECT_NE(avr.llvm_ir.find("shufflevector <32 x i8>"), std::string::npos);
+			LLVMCodegenResult avr_v3 = LLVMCodeGenerator().Generate(*avp.module, avs, v3);
+			ASSERT_FALSE(HasErrors(avr_v3.diagnostics)) << avr_v3.diagnostics.front().detail;
+			EXPECT_NE(avr_v3.llvm_ir.find("%vshuffle.ins = insertelement <32 x i8>"),
+			          std::string::npos)
+				<< avr_v3.llvm_ir;
+
+			// D1 with max_stack_bytes budget: MUST NOT emit `preserve_mostcc`!
+			LLVMCodegenOptions stk = v3;
+			stk.has_max_stack_budget = true;
+			LLVMCodegenResult r_stk  = LLVMCodeGenerator().Generate(*parsed.module, sem, stk);
+			ASSERT_FALSE(HasErrors(r_stk.diagnostics));
+			EXPECT_EQ(r_stk.llvm_ir.find("preserve_mostcc"), std::string::npos);
+
+			// 2. Negative soundness gates:
+			//    (a) `out StructWithSlice` MUST NOT get `noalias` (self-aliasing risk).
+			//    (b) Local slice views aliasing same buffer passed to internal helper MUST NOT
+			//        get `noalias`.
+			//    (c) `export c` with `const Struct*` + `out u64` MUST NOT put `noalias` on `out`.
+			//    (d) Non-const by-value struct carrying a slice (`ViewHolder w`) MUST strip
+			//        propagated `noalias` and `captures(none)` on internal helpers (P0-4).
+			//    (e) Paired u32 load/store inside `wrapping` MUST NOT fuse (P0-1).
+			//    (f) Packed u16 load with mutated `base` or inside `wrapping` MUST NOT
+			//        re-evaluate `base` or emit `packed16.ptr` (P0-2, P0-3).
+			//    (g) Counted `for` loop IV with nested `while` MUST NOT become an index
+			//        cursor, and `while` without `invariant cur <= dst.len` MUST NOT emit
+			//        `icmp ult ptr %idxcur.dp` (P0-5).
+			//    (h) Transitive extern/mutable-global callee MUST snapshot `const BigCfg`
+			//        parameter before call (P0-6).
+			const std::string neg_src = R"rhn(
+module reg.wave2_neg;
+
+extern unsafe void ext_mutate();
+
+pub struct ViewHolder { u8[] view; u8[8] inner; }
+pub struct BigCfg { u64 a; u64 b; u64 c; u64 d; }
+
+pub void mutate_holder(out ViewHolder h)
+modifies h
+{
+    h.inner[0] = 42u8;
+}
+
+void alias_helper(u8[] a, u8[] b)
+requires a.len >= 4 && b.len >= 4
+modifies a, b
+{
+    a[0] = b[0];
+}
+
+pub void call_aliasing_views(u8[] buf)
+requires buf.len >= 8
+modifies buf
+{
+    u8[] s1 = buf[0..4];
+    u8[] s2 = buf[2..6];
+    alias_helper(s1, s2);
+}
+
+void byval_view_helper(u8[] dst, ViewHolder w)
+requires dst.len >= 4 && w.view.len >= 4
+modifies dst
+{
+    dst[0] = w.view[0];
+}
+
+pub void call_byval_view(u8[] buf)
+requires buf.len >= 8
+modifies buf
+{
+    ViewHolder w = { .view = buf[0..4], .inner = { 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8 } };
+    byval_view_helper(buf[0..4], w);
+}
+
+export c void export_cfg_out(const BigCfg cfg, out u64 res)
+requires cfg.a <= 1000 && cfg.b <= 1000
+modifies res
+{
+    res = cfg.a + cfg.b;
+}
+
+pub u64 wrapping_pair_load(const u32[] arr, u8 o)
+requires arr.len >= 256
+{
+    wrapping {
+        return u64(arr[o]) | (u64(arr[o + 1u8]) << 32u64);
+    }
+}
+
+pub void wrapping_pair_store(u32[] arr, u8 o, u64 v)
+requires arr.len >= 256
+modifies arr
+{
+    wrapping {
+        arr[o] = u32(v);
+        arr[o + 1u8] = u32(v >> 32u64);
+    }
+}
+
+pub u32 packed_u16_mutated_base(const u32[] arr, u32 k_in)
+requires arr.len >= 32
+{
+    const u32 k = k_in & 15u32;
+    usize b = 0;
+    const usize slot = b + usize((k >> 1u32) & 7u32);
+    b = 16;
+    assert b == 16;
+    return (arr[slot] >> ((k & 1u32) << 4u32)) & 65535u32;
+}
+
+pub u32 packed_u16_wrapping(const u32[] arr, u32 k_in, u8 b)
+requires arr.len >= 256
+{
+    const u32 k = k_in & 15u32;
+    wrapping {
+        const u8 slot = b + u8((k >> 1u32) & 7u32);
+        return (arr[slot] >> ((k & 1u32) << 4u32)) & 65535u32;
+    }
+}
+
+pub void for_iv_with_nested_while(u8[] dst, usize n)
+requires dst.len >= 16 && n <= 8
+modifies dst
+{
+    for (usize i = 0; i < n; i += 1)
+    decreases n - i
+    {
+        usize k = 0;
+        while (i < dst.len && k < 2)
+        invariant i <= dst.len && k <= 2
+        decreases 2 - k
+        {
+            dst[i] = u8(k);
+            k += 1;
+        }
+    }
+}
+
+pub void while_missing_invariant(u8[] dst)
+requires dst.len >= 8
+modifies dst
+{
+    usize p = 0;
+    while (p < dst.len)
+    decreases dst.len - p
+    {
+        dst[p] = 7u8;
+        p += 1;
+    }
+}
+
+u32 replace_word(u32[] arr)
+requires arr.len >= 1
+modifies arr
+{
+    arr[0] = 0x33334444u32;
+    return 0u32;
+}
+
+pub u32 packed_u16_side_effect_k(u32[] arr, usize i)
+requires arr.len >= 1 && i == 0
+modifies arr
+{
+    return (arr[i] >> ((replace_word(arr) & 1u32) << 4u32)) & 65535u32;
+}
+
+pub u32 packed_u16_builtin_mutated_base(const u32[] arr, u32 k_in, u32 b, u32 x, u32 y)
+requires arr.len >= 64 && b <= 16
+{
+    const u32 k = k_in & 15u32;
+    const usize slot = usize(b) + usize((k >> 1u32) & 7u32);
+    const u32 lo = mul_wide_u32(x, y, b);
+    const u32 half = (arr[slot] >> ((k & 1u32) << 4u32)) & 65535u32;
+    return half ^ lo;
+}
+
+type V4Alias = u32x4;
+pub u32x4 vshuffle_vector_alias_conv(u32x4 a, u32x4 b)
+{
+    return vshuffle(a, V4Alias(b), 7, 0, 1, 2);
+}
+
+bool bump_cap(out usize cap)
+modifies cap
+{
+    cap = 1024;
+    return true;
+}
+
+pub void impure_clamp_cond(u8[] dst)
+requires dst.len >= 64
+modifies dst
+{
+    usize cap = 16;
+    usize lim = dst.len;
+    if (lim > cap && bump_cap(cap)) {
+        lim = cap;
+    }
+    usize cur = 0;
+    while (cur < lim && cur < dst.len)
+    invariant cur <= dst.len
+    decreases dst.len - cur
+    {
+        dst[cur] = 0u8;
+        cur += 1;
+    }
+}
+
+pub void impure_literal_clamp_cond(u8[] dst)
+requires dst.len >= 64
+modifies dst
+{
+    usize sink = 0;
+    usize lim = dst.len;
+    if (lim > 32 && bump_cap(sink)) {
+        lim = 32;
+    }
+    usize cur = 0;
+    while (cur < lim && cur < dst.len)
+    invariant cur <= dst.len
+    decreases dst.len - cur
+    {
+        dst[cur] = 0u8;
+        cur += 1;
+    }
+}
+
+pub u64 d10_builtin_mutated_lim(u8[] dst, u64 x, u64 y)
+requires dst.len >= 64
+modifies dst
+{
+    u64 lim = dst.len;
+    const u64 lo = mul_wide_u64(x, y, lim);
+    usize cur = 0;
+    while (cur < lim && cur < dst.len)
+    invariant cur <= dst.len
+    decreases dst.len - cur
+    {
+        dst[cur] = 0u8;
+        cur += 1;
+    }
+    return lo;
+}
+
+void transitively_touches_extern()
+{
+    unsafe {
+        ext_mutate();
+    }
+}
+
+u64 reader_calls_extern(const BigCfg c)
+{
+    transitively_touches_extern();
+    return c.a;
+}
+
+pub u64 caller_passes_param_to_mutating_callee(const BigCfg c)
+{
+    return reader_calls_extern(c);
+}
+
+inline void copy_with_vec_splat(u8[] dst, usize out0, usize dist, usize n)
+requires dst.len <= 1048576 && out0 <= dst.len && dist >= 1 && dist <= out0 && n >= 1 && n <= 256 && out0 + n + 16 <= dst.len
+modifies dst
+{
+    const usize match_start = out0 - dist;
+    assert match_start + 16 <= dst.len;
+    assert out0 + 16 <= dst.len;
+    if (dist == 1) {
+        const u8x16 v = u8x16(dst[match_start]);
+        vstore(dst, out0, v);
+    } else {
+        vstore(dst, out0, vload(u8x16, dst, match_start));
+    }
+}
+
+pub usize caller_uses_copy_with_vec_splat(u8[] dst, usize n)
+requires dst.len >= 64 && dst.len <= 1048576 && n <= dst.len - 32
+modifies dst
+{
+    dst[0] = 7u8;
+    usize cur = 1;
+    while (cur < n)
+    invariant cur >= 1 && cur <= dst.len
+    decreases dst.len - cur
+    {
+        copy_with_vec_splat(dst, cur, 1, 1);
+        cur += 1;
+    }
+    return cur;
+}
+)rhn";
+			ParseResult np = Parser(neg_src).ParseModule();
+			ASSERT_FALSE(HasErrors(np.diagnostics));
+			SemanticModel ns = TypeChecker().Check(*np.module);
+			ASSERT_FALSE(HasErrors(ns.diagnostics)) << ns.diagnostics.front().message;
+			Prover().Prove(*np.module, ns);
+			ASSERT_TRUE(ns.proof_complete);
+			LLVMCodegenResult nr = LLVMCodeGenerator().Generate(*np.module, ns, v3);
+			ASSERT_FALSE(HasErrors(nr.diagnostics)) << nr.diagnostics.front().detail;
+
+			auto fn_ir_slice = [&](const std::string& sig_substr) -> std::string
+			{
+				const auto pos = nr.llvm_ir.find(sig_substr);
+				if (pos == std::string::npos)
+					return {};
+				const auto end = nr.llvm_ir.find("\n}\n", pos);
+				return end == std::string::npos ? nr.llvm_ir.substr(pos)
+				                                : nr.llvm_ir.substr(pos, end - pos + 3);
+			};
+
+			// (a) `mutate_holder` takes `out ViewHolder` (contains slice) -> NO `noalias` on `%h`.
+			const auto mh_pos = nr.llvm_ir.find("__rhn_3reg9wave2_neg__mutate_holder(");
+			ASSERT_NE(mh_pos, std::string::npos);
+			const auto mh_end = nr.llvm_ir.find('\n', mh_pos);
+			EXPECT_EQ(nr.llvm_ir.substr(mh_pos, mh_end - mh_pos).find("noalias"),
+			          std::string::npos)
+				<< nr.llvm_ir.substr(mh_pos, mh_end - mh_pos);
+			// (b) `alias_helper` called with overlapping local slice views -> NO `noalias`.
+			const auto ah_pos = nr.llvm_ir.find("define internal void @alias_helper(");
+			ASSERT_NE(ah_pos, std::string::npos);
+			const auto ah_end = nr.llvm_ir.find('\n', ah_pos);
+			EXPECT_EQ(nr.llvm_ir.substr(ah_pos, ah_end - ah_pos).find("noalias"),
+			          std::string::npos)
+				<< nr.llvm_ir.substr(ah_pos, ah_end - ah_pos);
+			// (c) `export_cfg_out` takes `const BigCfg*` + `out u64` -> NO `noalias` on `%res`.
+			const auto ec_pos = nr.llvm_ir.find("define void @export_cfg_out(");
+			ASSERT_NE(ec_pos, std::string::npos);
+			const auto ec_end = nr.llvm_ir.find('\n', ec_pos);
+			EXPECT_EQ(nr.llvm_ir.substr(ec_pos, ec_end - ec_pos).find("noalias"),
+			          std::string::npos)
+				<< nr.llvm_ir.substr(ec_pos, ec_end - ec_pos);
+			// (d) P0-4: `byval_view_helper` takes by-value `ViewHolder` -> NO `noalias` or `captures(none)`.
+			const auto bv_pos = nr.llvm_ir.find("define internal void @byval_view_helper(");
+			ASSERT_NE(bv_pos, std::string::npos);
+			const auto bv_end = nr.llvm_ir.find('\n', bv_pos);
+			EXPECT_EQ(nr.llvm_ir.substr(bv_pos, bv_end - bv_pos).find("noalias"),
+			          std::string::npos)
+				<< nr.llvm_ir.substr(bv_pos, bv_end - bv_pos);
+			EXPECT_EQ(nr.llvm_ir.substr(bv_pos, bv_end - bv_pos).find("captures(none)"),
+			          std::string::npos)
+				<< nr.llvm_ir.substr(bv_pos, bv_end - bv_pos);
+			// (e) P0-1: wrapping paired u32 load/store MUST NOT fuse.
+			const std::string wpl = fn_ir_slice("__rhn_3reg9wave2_neg__wrapping_pair_load(");
+			ASSERT_FALSE(wpl.empty());
+			EXPECT_EQ(wpl.find("u32pair.ld.ptr"), std::string::npos) << wpl;
+			const std::string wps = fn_ir_slice("__rhn_3reg9wave2_neg__wrapping_pair_store(");
+			ASSERT_FALSE(wps.empty());
+			EXPECT_EQ(wps.find("u32pair.st.ptr"), std::string::npos) << wps;
+			// (f) P0-2 / P0-3: mutated base MUST NOT emit `packed16.base`; wrapping MUST NOT emit `packed16.ptr`.
+			const std::string pmb = fn_ir_slice("__rhn_3reg9wave2_neg__packed_u16_mutated_base(");
+			ASSERT_FALSE(pmb.empty());
+			EXPECT_EQ(pmb.find("packed16.base"), std::string::npos) << pmb;
+			const std::string pwr = fn_ir_slice("__rhn_3reg9wave2_neg__packed_u16_wrapping(");
+			ASSERT_FALSE(pwr.empty());
+			EXPECT_EQ(pwr.find("packed16.ptr"), std::string::npos) << pwr;
+			// (g) P0-5: `for` IV `i` MUST NOT become `%i.dp`; missing invariant MUST NOT emit `icmp ult ptr`.
+			const std::string fiv = fn_ir_slice("__rhn_3reg9wave2_neg__for_iv_with_nested_while(");
+			ASSERT_FALSE(fiv.empty());
+			EXPECT_EQ(fiv.find("%i.dp"), std::string::npos) << fiv;
+			const std::string wmi = fn_ir_slice("__rhn_3reg9wave2_neg__while_missing_invariant(");
+			ASSERT_FALSE(wmi.empty());
+			EXPECT_EQ(wmi.find("icmp ult ptr %idxcur.dp"), std::string::npos) << wmi;
+			EXPECT_EQ(wmi.find("icmp ule ptr %idxcur.dp"), std::string::npos) << wmi;
+			// (h) P0-6: transitive extern callee MUST snapshot-copy `const BigCfg` param before call.
+			const std::string cpm =
+				fn_ir_slice("__rhn_3reg9wave2_neg__caller_passes_param_to_mutating_callee(");
+			ASSERT_FALSE(cpm.empty());
+			EXPECT_NE(cpm.find("const.struct.arg"), std::string::npos) << cpm;
+			// (i) Packed u16 with side-effecting `k` MUST NOT emit `packed16.ptr` (preserves eval order).
+			const std::string pse = fn_ir_slice("__rhn_3reg9wave2_neg__packed_u16_side_effect_k(");
+			ASSERT_FALSE(pse.empty());
+			EXPECT_EQ(pse.find("packed16.ptr"), std::string::npos) << pse;
+			// (j) Packed u16 with `mul_wide_u32` mutating param `b` MUST NOT emit `packed16.base`.
+			const std::string pbm =
+				fn_ir_slice("__rhn_3reg9wave2_neg__packed_u16_builtin_mutated_base(");
+			ASSERT_FALSE(pbm.empty());
+			EXPECT_EQ(pbm.find("packed16.base"), std::string::npos) << pbm;
+			// (k) `vshuffle(a, V4Alias(b), ...)` vector-alias conversion MUST NOT emit `vshuffle.ins`.
+			const std::string vac = fn_ir_slice("__rhn_3reg9wave2_neg__vshuffle_vector_alias_conv(");
+			ASSERT_FALSE(vac.empty());
+			EXPECT_EQ(vac.find("vshuffle.ins"), std::string::npos) << vac;
+			EXPECT_NE(vac.find("shufflevector <4 x i32>"), std::string::npos) << vac;
+			// (l) Impure clamp conditions and builtin-mutated limits MUST NOT emit `%idxcur.lim`.
+			const std::string icc = fn_ir_slice("__rhn_3reg9wave2_neg__impure_clamp_cond(");
+			ASSERT_FALSE(icc.empty());
+			EXPECT_EQ(icc.find("%idxcur.lim"), std::string::npos) << icc;
+			const std::string ilc = fn_ir_slice("__rhn_3reg9wave2_neg__impure_literal_clamp_cond(");
+			ASSERT_FALSE(ilc.empty());
+			EXPECT_EQ(ilc.find("%idxcur.lim"), std::string::npos) << ilc;
+			const std::string bml = fn_ir_slice("__rhn_3reg9wave2_neg__d10_builtin_mutated_lim(");
+			ASSERT_FALSE(bml.empty());
+			EXPECT_EQ(bml.find("%idxcur.lim"), std::string::npos) << bml;
+			// (m) Pure vector splat `u8x16(dst[match_start])` MUST NOT disqualify `dst` from D10b
+			// parameter-cursor promotion in `inline` helpers!
+			const std::string cws = fn_ir_slice("define internal void @copy_with_vec_splat(");
+			ASSERT_FALSE(cws.empty());
+			EXPECT_NE(cws.find("%out0.dp = getelementptr i8"), std::string::npos) << cws;
+
+			// 3. Negative gate: `bzhi32` MUST reject `secret` index operand!
+			const std::string sec_bzhi = R"rhn(
+module reg.wave2_sec_bzhi;
+pub secret u32 bad_bzhi(u32 x, secret u32 idx) {
+    return bzhi32(x, idx);
+}
+)rhn";
+			ParseResult sp = Parser(sec_bzhi).ParseModule();
+			ASSERT_FALSE(HasErrors(sp.diagnostics));
+			SemanticModel ss = TypeChecker().Check(*sp.module);
+			EXPECT_TRUE(HasErrors(ss.diagnostics));
+
+			// 4. Negative gate: `extern` declarations and `unsafe` functions MUST NOT
+			//    receive `noundef` on scalar parameters (while safe functions do).
+			const std::string nd_neg_src = R"rhn(
+module reg.wave2_noundef_neg;
+extern u32 ext_scalar(u32 x);
+export c unsafe u32 unsafe_scalar(u32 x) {
+    return ext_scalar(x);
+}
+export c u32 safe_scalar(u32 x) {
+    return x;
+}
+)rhn";
+			ParseResult ndp = Parser(nd_neg_src).ParseModule();
+			ASSERT_FALSE(HasErrors(ndp.diagnostics));
+			SemanticModel nds = TypeChecker().Check(*ndp.module);
+			ASSERT_FALSE(HasErrors(nds.diagnostics)) << nds.diagnostics.front().message;
+			Prover().Prove(*ndp.module, nds);
+			ASSERT_TRUE(nds.proof_complete);
+			LLVMCodegenOptions nd_opts = v3;
+			nd_opts.optimize           = false;
+			LLVMCodegenResult ndr      = LLVMCodeGenerator().Generate(*ndp.module, nds, nd_opts);
+			ASSERT_FALSE(HasErrors(ndr.diagnostics)) << ndr.diagnostics.front().detail;
+			auto decl_line = [&](const std::string& needle) -> std::string
+			{
+				const auto p = ndr.llvm_ir.find(needle);
+				if (p == std::string::npos)
+					return {};
+				const auto e = ndr.llvm_ir.find('\n', p);
+				return e == std::string::npos ? ndr.llvm_ir.substr(p) : ndr.llvm_ir.substr(p, e - p);
+			};
+			const std::string ext_ln  = decl_line("declare i32 @ext_scalar(");
+			const std::string uns_ln  = decl_line("define i32 @unsafe_scalar(");
+			const std::string safe_ln = decl_line("define i32 @safe_scalar(");
+			ASSERT_FALSE(ext_ln.empty()) << ndr.llvm_ir;
+			ASSERT_FALSE(uns_ln.empty()) << ndr.llvm_ir;
+			ASSERT_FALSE(safe_ln.empty()) << ndr.llvm_ir;
+			EXPECT_EQ(ext_ln.find("noundef"), std::string::npos) << ext_ln;
+			EXPECT_EQ(uns_ln.find("noundef"), std::string::npos) << uns_ln;
+			EXPECT_NE(safe_ln.find("i32 noundef %x"), std::string::npos) << safe_ln;
 	}
 }  // namespace

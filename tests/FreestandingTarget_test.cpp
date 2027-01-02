@@ -391,7 +391,7 @@ export c u64 ct_select_u64(secret bool cond, secret u64 a, secret u64 b) {
 			const std::string ct_def      = find_define_line("ct_select_u64");
 			EXPECT_NE(read_be_def.find("signext "), std::string::npos) << read_be_def;
 			EXPECT_NE(adler_def.find("signext "), std::string::npos) << adler_def;
-			EXPECT_NE(ct_def.find("i1 zeroext %cond"), std::string::npos) << ct_def;
+			EXPECT_NE(ct_def.find("i1 noundef zeroext %cond"), std::string::npos) << ct_def;
 		}
 		if (target_triple == "x86_64-unknown-none-elf")
 		{
@@ -1674,6 +1674,7 @@ requires n > 0 && n <= 128
 				ASSERT_TRUE(res.codegen_report.has_value());
 				EXPECT_EQ(res.codegen_report->target_abi, tc.expected_abi) << tc.triple;
 				const bool has_signext = res.llvm_ir.find("i8 signext") != std::string::npos
+				                      || res.llvm_ir.find("i8 noundef signext") != std::string::npos
 				                      || res.llvm_ir.find("signext i8") != std::string::npos;
 				EXPECT_EQ(has_signext, tc.expect_signext) << tc.triple << "\n" << res.llvm_ir;
 			}

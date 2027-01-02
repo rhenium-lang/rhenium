@@ -609,7 +609,10 @@ i32 main() {
 		unoptimized.link           = false;
 		const CompileResult unopt  = Compiler().Compile(source, unoptimized);
 		EXPECT_NE(unopt.llvm_ir.find("call ptr @calloc(i64"), std::string::npos);
-		EXPECT_NE(unopt.llvm_ir.find("getelementptr inbounds [4 x i8]"), std::string::npos);
+		EXPECT_TRUE(
+			unopt.llvm_ir.find("getelementptr inbounds nuw [4 x i8]") != std::string::npos
+			|| unopt.llvm_ir.find("getelementptr inbounds [4 x i8]") != std::string::npos
+		) << unopt.llvm_ir;
 		EXPECT_EQ(RunExecutable(output), 11);
 		std::remove(output.c_str());
 	}

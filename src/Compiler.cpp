@@ -1526,6 +1526,7 @@ namespace Rhenium
 		codegen_options.opt_level     = options.opt_level;
 		codegen_options.debug_info             = options.debug_info;
 		codegen_options.checked_exports        = options.checked_exports;
+		codegen_options.has_max_stack_budget   = options.max_stack_bytes.has_value();
 		codegen_options.verify_translation     = options.verify_translation;
 		codegen_options.translation_validation = options.translation_validation;
 		codegen_options.explain_codegen        = options.explain_codegen;

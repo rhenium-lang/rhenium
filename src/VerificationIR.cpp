@@ -5131,6 +5131,109 @@ namespace Rhenium
 							arguments.data(),
 							2
 						);
+					if ((fn_name == "bzhi32" || fn_name == "bzhi64") && arguments.size() == 2)
+					{
+						// Exact total hardware semantics of BMI2 `bzhi`:
+						//   ((idx & 255) >= W) ? val : (val & ((1 << (idx & (W - 1))) - 1))
+						// Lowered purely to elementary BV ops so zero new proof-kernel steps
+						// are required and exact bit-width bounds flow to the prover.
+						const std::uint64_t width      = (fn_name == "bzhi64") ? 64u : 32u;
+						const VerificationTypeId vty   = TypeFor(expression);
+						const VerificationTypeId bty   = TypeFor(Type::Bool());
+						auto emit_const = [&](std::uint64_t imm) -> ValueId
+						{
+							const InstructionId cid =
+								Emit(VerificationOperation::IntegerConstant, vty, origin);
+							m_function.instructions[cid.value].immediate = imm;
+							return m_function.instructions[cid.value].result;
+						};
+						const ValueId val_v      = arguments[0];
+						const ValueId idx_v      = arguments[1];
+						const ValueId c255       = emit_const(255u);
+						const ValueId low8_ops[2] = {idx_v, c255};
+						const ValueId low8       =
+							EmitValue(VerificationOperation::BitAnd, vty, origin, low8_ops, 2);
+						const ValueId cw         = emit_const(width);
+						const ValueId cmp_ops[2] = {low8, cw};
+						const ValueId ge_w       = EmitValue(
+							VerificationOperation::GreaterEqual,
+							bty,
+							origin,
+							cmp_ops,
+							2
+						);
+
+						const BlockId branch_block = m_current;
+						const BlockId pass_block   = NewBlock("bzhi.pass", origin);
+						const BlockId mask_block   = NewBlock("bzhi.mask", origin);
+						const BlockId merge_block  = NewBlock("bzhi.merge", origin);
+						// Compiler-synthesized semantic dispatch for total `bzhi`: never emit
+						// user-facing dead-branch diagnostics when `idx` has a narrow range.
+						TerminateBranch(
+							ge_w,
+							pass_block,
+							mask_block,
+							origin,
+							false
+						);
+
+						SetCurrent(pass_block);
+						TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+
+						SetCurrent(mask_block);
+						const ValueId cw_m1        = emit_const(width - 1u);
+						const ValueId sh_mask_ops[2] = {idx_v, cw_m1};
+						const ValueId sh_amt       = EmitValue(
+							VerificationOperation::BitAnd,
+							vty,
+							origin,
+							sh_mask_ops,
+							2
+						);
+						const ValueId c1           = emit_const(1u);
+						const ValueId shl_ops[2]   = {c1, sh_amt};
+						++m_wrapping_depth;
+						const ValueId pow2         = EmitValue(
+							VerificationOperation::WrappingShiftLeft,
+							vty,
+							origin,
+							shl_ops,
+							2
+						);
+						const ValueId sub_ops[2]   = {pow2, c1};
+						const ValueId mask         = EmitValue(
+							VerificationOperation::WrappingSubtract,
+							vty,
+							origin,
+							sub_ops,
+							2
+						);
+						--m_wrapping_depth;
+						const ValueId and_ops[2]   = {val_v, mask};
+						const ValueId masked       = EmitValue(
+							VerificationOperation::BitAnd,
+							vty,
+							origin,
+							and_ops,
+							2
+						);
+						TerminateJump(merge_block, VerificationEdgeKind::Normal, origin);
+
+						SetCurrent(merge_block);
+						const VerificationPhiInput inputs[2] = {
+							{pass_block, val_v},
+							{mask_block, masked},
+						};
+						const ValueId phi = EmitPhi(vty, origin, inputs, 2);
+						if (InRange(phi, m_function.values.size())
+						    && InRange(
+								m_function.values[phi.value].definition,
+								m_function.instructions.size()
+							))
+							m_function.instructions[m_function.values[phi.value].definition.value]
+								.sub_block = branch_block;
+						return phi;
+					}
 					if (fn_name == "clmul_u64x2" && arguments.size() == 3)
 						return EmitValue(
 							VerificationOperation::CarrylessMul,

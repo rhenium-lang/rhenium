@@ -43,13 +43,23 @@ namespace Rhenium
 			HMODULE library = nullptr;
 			if (path.find_first_of("\\/") != std::string::npos)
 			{
+				// Win32 LoadLibraryExA requires backslashes for LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+				// and LOAD_WITH_ALTERED_SEARCH_PATH to resolve sibling DLL dependencies.
+				std::string win_path = path;
+				for (char& ch: win_path)
+				{
+					if (ch == '/')
+						ch = '\\';
+				}
 				library = LoadLibraryExA(
-					path.c_str(),
+					win_path.c_str(),
 					nullptr,
 					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
 				);
 				if (library == nullptr)
-					library = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+					library = LoadLibraryExA(
+						win_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH
+					);
 			}
 			else
 			{

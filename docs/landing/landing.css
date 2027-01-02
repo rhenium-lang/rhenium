@@ -572,6 +572,10 @@ button.hb:hover { border-color: var(--ink); background: var(--paper-hi); transfo
 .axis-t { grid-column: 2; position: relative; height: 100%; }
 .axis-t span { position: absolute; bottom: 4px; transform: translateX(-50%); white-space: nowrap; }
 .axis-t span.ref { color: var(--ink); font-weight: 500; }
+.ptier { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; margin-top: 28px; padding: 7px 10px; background: var(--paper-2); border-top: 2px solid var(--ink); border-bottom: 1px solid var(--hair-2); }
+.ptier.is-first { margin-top: 14px; }
+.ptier span { font: 500 11.5px var(--mono); letter-spacing: .09em; text-transform: uppercase; color: var(--ink); }
+.ptier small { font: 400 11.5px var(--mono); color: var(--ink-3); }
 .pgroup { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 22px; padding-bottom: 4px; border-bottom: 1px solid var(--ink); }
 .pgroup b { font-weight: 600; font-size: 16px; }
 .pgroup span { font: 400 12px var(--mono); color: var(--ink-3); }

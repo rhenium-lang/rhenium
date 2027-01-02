@@ -66,26 +66,33 @@ Break one line and the build stops:
 | Change `msg.len - 18` to `msg.len - 2` | `vload_bytes(u8x16, msg, 2 + n)`: `error[proof]: cannot establish that this sub-slice range is in bounds` (`n = 1, msg.len = 18`) |
 | Remove `declassify(...)` | ``error[type]: cannot branch on `secret` condition in `if` `` |
 
-## 45 libraries. 113,153 proof obligations. No runtime library.
+## 45 libraries. 117,462 proof obligations. No runtime library.
 
-[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **113,153 verification obligations** (bounds, integer overflow, shifts, division, and contracts) re-checked offline by the standalone proof kernel—proof search is not trusted (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
+[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **117,462 verification obligations** (bounds, integer overflow, shifts, division, and contracts) re-checked offline by the standalone proof kernel—proof search is not trusted (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
 
-Ten benchmarked libraries race widely shipped C and C++ implementations on the same machine, showing both leads and trails:
+Ten verified library suites are benchmarked against widely shipped implementations on the same machine—seven against compiled C/C++ libraries and three against hand-written assembly—showing leads, ties, and trails alike (ratios are throughput: Rhenium / baseline; above `1×` means Rhenium is faster; for the four macro codecs, only primary results clearing 95% CIs and the ~2–3% A/A noise floor are bolded; secondary comparisons and other suites report median ratios):
 
-| Library | Baseline | Rhenium leads or ties | Baseline leads |
+### Against C / C++ libraries (7 suites)
+
+| Library | Baseline | Rhenium leads or parity | Baseline leads |
 | --- | --- | --- | --- |
-| `decimal.f64` | `-O3 fast_float` | 4/4 · **1.20–2.66×** | — |
-| `lz4` | `-O3 liblz4` | 4/4 · **1.00–1.09×** (block & frame; 417 MiB/s frame compression) | — |
-| `json.pull` | `simdjson` | 4/5 · **1.05–2.41×** (`canada.json` 2.41× · `canada_bbox` 1.85× · `gsoc-2018` 1.19× · `citm_catalog` 1.05×) | 0.98× raw on `twitter.json` (1,665 MiB/s) |
-| `zlib` v2 | `-O3 libdeflate` | deflate L1 **1.25×** · L6 **1.06×** · inflate tied **1.00×** | — |
-| `flac` | `libFLAC` | 9/9 · **1.10–1.50×** | — |
-| `webp` (VP8L) | `libwebp` | 6/6 · **1.00–1.33×** (ties 1, leads 5) | — |
-| `vorbis` | `libvorbisfile` | 6/6 · **1.17–1.27×** | — |
-| `jpeg` | `libjpeg-turbo` | **1.01×** on 1080p 4:4:4 | 0.98× 4:2:0 box · 0.83× fancy upsampling |
-| `mp3` | `libmpg123` (AVX asm) | **1.03×** at 320k | 0.84–0.91× at 128k / VBR2 |
-| `crypto` (`secret`) | OpenSSL 3.5.9 asm | **3.87×** ChaCha20-Poly1305 (64 B) · **1.19×** SHA-256 (64 B) | 0.69× ChaCha20-Poly1305 (1 MiB) · 0.62× SHA-256 (1 MiB) |
+| `decimal.f64` | `-O3 fast_float_stream` | 4/4 · **1.26–2.67×** (`1.19–2.48×` `fast_float_tight` · `7.78–9.72×` `glibc strtod`) | — |
+| `zlib` v2 | `-O3 libdeflate` | deflate L1 **1.23×** (`174.8 MiB/s`, `+6.52%` size) · L6 **1.07×** (`71.2 MiB/s`, `+0.34%` size) · inflate 1.00× (`681.6 MiB/s`) | — |
+| `lz4` | `-O3 liblz4` | block compress **1.11×** (`+0.61%` size) · frame compress **1.08×** (`+0.75%` size) · frame decomp 1.03× | 0.98× block decomp |
+| `json.pull` | `simdjson` | 3/4 raw + bbox · `canada.json` **2.34×** · `canada_bbox` **1.88×** · `gsoc` **1.10×** (`1.78×` unesc) · `citm` 1.04× (`1.15×` unesc) | 0.95× raw on `twitter.json` (`1.23×` unesc) |
+| `flac` | `libFLAC` | 9/9 · **1.10–1.50×** (+ RFC 9639 encoder) | — |
+| `webp` (VP8L) | `libwebp` | 6/6 · 1.00× tie, 5 leads up to **1.33×** (+ `ANIM` & lossy `VP8` encoder) | — |
+| `vorbis` | `libvorbisfile` | 6/6 · **1.17–1.27×** (+ Floor 0) | — |
 
-Measured on an Intel Xeon Silver 4110 at `x86-64-v3` with LLVM 21.1 on a pinned single core (ABBA-interleaved, 8 blocks). Ratios are throughput (Rhenium / baseline; above `1×` means Rhenium is faster). Against system `zlib`, `zlib` v2 runs at `2.85×` inflate (`682 MiB/s`) and `3.53×` deflate L6 (`69.5 MiB/s`, `+0.34%` size vs `libdeflate`). In `webp`, the out-of-bounds Huffman table write behind CVE-2023-4863 does not compile because every table write is proved in bounds. In `crypto`, BLAKE3 reaches `5.77×` against `-O3` scalar C (not hand-written AVX2 assembly); `crypto` has not had an independent third-party cryptographic audit. Full methodology, compressed-size deltas, SHA-256 output parity gates, confidence intervals, and raw runs live in [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
+### Against hand-written assembly (3 suites)
+
+| Library | Baseline | Rhenium leads or parity | Baseline leads |
+| --- | --- | --- | --- |
+| `mp3` | `libmpg123` (AVX asm) | 6/6 · **1.64–1.88×** (`128k` 1.78×/1.72× · `VBR2` 1.88×/1.81× · `320k` 1.69×/1.64×; `nm -u` empty) | — |
+| `crypto` (`secret`, unaudited) | OpenSSL 3.5.9 asm | ChaCha20-Poly1305 seal **2.87×** / open **1.68×** (64 B) · seal **1.25×** / open **1.21×** (1 KiB) · seal 1.05× / open 1.04× (1 MiB, `2,035 MiB/s`); SHA-256 **1.25×** (64 B) · 1.00× (1 KiB) | 0.94× SHA-256 (1 MiB, `342.9 MiB/s`) |
+| `jpeg` | `libjpeg-turbo` (NASM SIMD asm) | 1.01× on 1080p 4:4:4 · 0.98× 4:2:0 box (near parity) | 0.83× 4:2:0 fancy upsampling |
+
+Measured on an Intel Xeon Silver 4110 with LLVM 21.1 on a pinned single core. `decimal`, `zlib` v2, `lz4`, and `json.pull` run 8-block ABBA at `x86-64-v3` (full methodology, 95% CIs, compressed-size deltas, SHA-256 parity gates, and `x86-64` runs live in [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks)); against system `zlib`, `zlib` v2 reaches `2.85×` inflate (`681.6 MiB/s`) and `3.64×` speed with `-0.70%` size at deflate L6. `mp3` runs `--mcpu=generic` with runtime-dispatched AVX2+FMA+BMI2 kernels (`1,287–1,904×` real-time, 3-round × 11-iteration medians). `crypto` runs 9-trial ABBA medians at `--mcpu=x86-64-v3` (256-bit EVEX + AVX2/BMI2) against OpenSSL 3.5.9's native 256-bit assembly using the faster OpenSSL call path for each primitive: reused-key `EVP_CIPHER_CTX` for ChaCha20-Poly1305 (seal `6.63×` / `2.06×` / `1.07×` and open `3.83×` / `2.04×` / `1.05×` vs standard `EVP`; `open` at `64 KiB` is `0.99×` reused-key) and `EVP` for SHA-256 (`1.38×` at 64 B, `1.02×` at 1 KiB vs legacy `SHA256()`; `0.93×` at `16 KiB`); with runtime-dispatched 512-bit AVX-512 (`--mcpu=generic`), 1 MiB ChaCha20-Poly1305 reaches `1.38×` seal (`2,743 MiB/s`) and `1.49×` open (`2,632 MiB/s`), and SHA-256 is `0.92×`. `crypto` has not had an independent third-party cryptographic audit. In `webp`, the out-of-bounds Huffman table write behind CVE-2023-4863 does not compile because every table write is proved in bounds. Media (`flac`, `webp`, `vorbis`, `mp3`, `jpeg`) and `crypto` harnesses live in their library folders under [rhenium-lang/libs](https://github.com/rhenium-lang/libs).
 
 ### All 45 verified libraries
 

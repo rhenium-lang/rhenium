@@ -2046,39 +2046,55 @@
         } },
     ];
     const TARGETS = { sse2: "x86-64 (SSE2)", avx2: "AVX2", skx: "Skylake-AVX512" };
+    const TIERS = {
+      cc: { title: "Tier 01 · Against C / C++ libraries", sub: "7 suites · compiled same-LLVM -O3 & system C/C++ baselines" },
+      asm: { title: "Tier 02 · Against hand-written assembly", sub: "3 suites · libmpg123 AVX · OpenSSL 3.5.9 asm · libjpeg-turbo NASM SIMD" },
+    };
     const LIBS = [
-      { id: "decimal", name: "decimal.f64", ob: "1,039 obligations · 4/4 vs -O3 fast_float", rows: [
-        { w: "Top corpus", rival: "-O3 fast_float", x: 2.66, abs: "bit-exact IEEE-754 · range 1.20×–2.66×" },
-        { w: "Tightest corpus", rival: "-O3 fast_float", x: 1.20, abs: "all 4 corpora ≥ 1.2×" } ] },
-      { id: "lz4", name: "lz4", ob: "1,789 obligations · 4/4 vs -O3 liblz4 · Silesia-12", rows: [
-        { w: "Block & frame (upper)", rival: "-O3 liblz4", x: 1.09, abs: "4/4 block & frame · 417 MiB/s frame compression" },
-        { w: "Block & frame (lower)", rival: "-O3 liblz4", x: 1.00, abs: "range 1.00×–1.09×" } ] },
-      { id: "json", name: "json.pull", ob: "1,893 obligations · vs simdjson Haswell AVX2", rows: [
-        { w: "canada.json (raw)", rival: "simdjson raw", x: 2.41, abs: "4/5 sweep · range 1.05×–2.41×" },
-        { w: "canada_bbox", rival: "simdjson", x: 1.85, abs: "end-to-end bounding-box scan" },
-        { w: "gsoc-2018 (raw)", rival: "simdjson raw", x: 1.19, abs: "full token scan" },
-        { w: "citm_catalog (raw)", rival: "simdjson raw", x: 1.05, abs: "full token scan" },
-        { w: "twitter.json (raw)", rival: "simdjson raw", x: 0.98, abs: "1,665 MiB/s · validates escapes, surrogates & UTF-8" } ] },
-      { id: "zlib", name: "zlib v2", ob: "11,890 obligations across zlib suite · Silesia-12, 202.1 MiB", rows: [
-        { w: "Deflate v2 L1", rival: "-O3 libdeflate", x: 1.25, abs: "172 MiB/s" },
-        { w: "Deflate v2 L6", rival: "-O3 libdeflate", x: 1.06, abs: "69.5 MiB/s · size +0.34%" },
-        { w: "Inflate v2", rival: "-O3 libdeflate", x: 1.00, abs: "682 MiB/s · tied at 1.00×" },
-        { w: "Deflate v2 L6", rival: "sys_zlib", x: 3.53, abs: "69.5 MiB/s" },
-        { w: "Inflate v2", rival: "sys_zlib", x: 2.85, abs: "682 MiB/s" } ] },
-      { id: "media", name: "Media (5)", ob: "43,252 obligations · flac · webp · vorbis · jpeg · mp3", rows: [
-        { w: "flac (9/9 tracks)", rival: "libFLAC", x: 1.50, abs: "range 1.10×–1.50× · + RFC 9639 encoder" },
-        { w: "webp VP8L (6/6)", rival: "libwebp", x: 1.33, abs: "range 1.00×–1.33× (ties 1, leads 5)" },
-        { w: "vorbis (6/6 tracks)", rival: "libvorbisfile", x: 1.27, abs: "range 1.17×–1.27× · Floor 0 & 1" },
-        { w: "mp3 (320k)", rival: "libmpg123 (AVX asm)", x: 1.03, abs: "320 kbps" },
-        { w: "mp3 (128k / VBR2)", rival: "libmpg123 (AVX asm)", x: 0.84, abs: "range 0.84×–0.91×" },
-        { w: "jpeg (1080p 4:4:4)", rival: "libjpeg-turbo", x: 1.01, abs: "bit-exact JDCT_ISLOW" },
-        { w: "jpeg (4:2:0 box)", rival: "libjpeg-turbo", x: 0.98, abs: "0.83× fancy upsampling" } ] },
-      { id: "crypto", name: "crypto", ob: "6,813 obligations · secret-typed · unaudited", rows: [
-        { w: "ChaCha20-Poly1305 (64 B)", rival: "OpenSSL 3.5.9 asm", x: 3.87, abs: "64-byte AEAD message" },
-        { w: "ChaCha20-Poly1305 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.69, abs: "1 MiB stream vs hand-tuned asm" },
-        { w: "BLAKE3 (1 MiB)", rival: "-O3 scalar C", x: 5.77, abs: "vs scalar C (not AVX2 asm)" },
-        { w: "SHA-256 (64 B)", rival: "OpenSSL 3.5.9 asm", x: 1.19, abs: "64-byte message" },
-        { w: "SHA-256 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.62, abs: "1 MiB stream vs OpenSSL asm" } ] },
+      { id: "decimal", tier: "cc", name: "decimal.f64", ob: "1,039 obligations · 4/4 vs -O3 fast_float_stream", rows: [
+        { w: "long_40_80d", rival: "-O3 fast_float_stream", x: 2.67, abs: "62.7 vs 167.6 ns · 7.78× glibc" },
+        { w: "sci_mixed", rival: "-O3 fast_float_stream", x: 1.61, abs: "34.8 vs 55.9 ns · 9.06× glibc" },
+        { w: "mesh_6dec", rival: "-O3 fast_float_stream", x: 1.56, abs: "17.8 vs 27.6 ns · 8.59× glibc" },
+        { w: "canada_coords", rival: "-O3 fast_float_stream", x: 1.26, abs: "19.5 vs 24.5 ns · 9.72× glibc" } ] },
+      { id: "zlib", tier: "cc", name: "zlib v2", ob: "11,890 obligations across zlib suite · Silesia-12, 202.1 MiB", rows: [
+        { w: "Deflate v2 L1", rival: "-O3 libdeflate", x: 1.23, abs: "174.8 MiB/s · size +6.52%" },
+        { w: "Deflate v2 L6", rival: "-O3 libdeflate", x: 1.07, abs: "71.2 MiB/s · size +0.34%" },
+        { w: "Inflate v2", rival: "-O3 libdeflate", x: 1.00, abs: "681.6 vs 683.1 MiB/s" },
+        { w: "Deflate v2 L6", rival: "sys_zlib", x: 3.64, abs: "71.2 MiB/s · -0.70% size" },
+        { w: "Inflate v2", rival: "sys_zlib", x: 2.85, abs: "681.6 MiB/s" } ] },
+      { id: "lz4", tier: "cc", name: "lz4", ob: "1,789 obligations · vs -O3 liblz4 · Silesia-12", rows: [
+        { w: "Block compress", rival: "-O3 liblz4", x: 1.11, abs: "487.2 MiB/s · size +0.61%" },
+        { w: "Frame compress", rival: "-O3 liblz4", x: 1.08, abs: "422.8 MiB/s · size +0.75%" },
+        { w: "Frame decompress", rival: "-O3 liblz4", x: 1.03, stat: "near", abs: "1,843.9 vs 1,784.1 MiB/s" },
+        { w: "Block decompress", rival: "-O3 liblz4", x: 0.98, abs: "2,833.8 vs 2,888.8 MiB/s" } ] },
+      { id: "json", tier: "cc", name: "json.pull", ob: "1,893 obligations · vs simdjson Haswell AVX2", rows: [
+        { w: "canada.json (raw)", rival: "simdjson raw", x: 2.34, abs: "1,188.6 MiB/s · 2.32× unesc" },
+        { w: "canada_bbox", rival: "simdjson bbox", x: 1.88, abs: "1,164.3 MiB/s · 7-field GeoJSON" },
+        { w: "gsoc-2018 (raw)", rival: "simdjson raw", x: 1.10, abs: "4,196.9 MiB/s · 1.78× unesc" },
+        { w: "citm_catalog (raw)", rival: "simdjson raw", x: 1.04, stat: "near", abs: "1,862.8 MiB/s · 1.15× unesc" },
+        { w: "twitter.json (raw)", rival: "simdjson raw", x: 0.95, abs: "1,654.7 MiB/s · 1.23× unesc" } ] },
+      { id: "media_cc", tier: "cc", name: "Media (C/C++)", ob: "25,894 obligations · flac · webp · vorbis", rows: [
+        { w: "flac (9/9 · top)", rival: "libFLAC", x: 1.50, abs: "range 1.10×–1.50× · + RFC 9639 enc" },
+        { w: "flac (9/9 · floor)", rival: "libFLAC", x: 1.10, abs: "9/9 tracks lead" },
+        { w: "webp VP8L (6/6 · top)", rival: "libwebp", x: 1.33, abs: "range 1.00×–1.33× · + ANIM & VP8" },
+        { w: "webp VP8L (6/6 · floor)", rival: "libwebp", x: 1.00, abs: "ties 1, leads 5 · OOB write rejected" },
+        { w: "vorbis (6/6 · top)", rival: "libvorbisfile", x: 1.27, abs: "range 1.17×–1.27× · Floor 0 & 1" },
+        { w: "vorbis (6/6 · floor)", rival: "libvorbisfile", x: 1.17, abs: "6/6 tracks lead" } ] },
+      { id: "mp3", tier: "asm", name: "mp3", ob: "7,670 obligations · 6/6 vs libmpg123 AVX asm · nm -u empty", rows: [
+        { w: "48 kHz VBR2 (f32)", rival: "libmpg123 (AVX asm)", x: 1.88, abs: "1,386× RT · pcm16 1.81×" },
+        { w: "44.1 kHz 128k CBR (f32)", rival: "libmpg123 (AVX asm)", x: 1.78, abs: "1,904× RT · pcm16 1.72×" },
+        { w: "44.1 kHz 320k CBR (pcm16)", rival: "libmpg123 (AVX asm)", x: 1.64, abs: "1,287× RT · f32 1.69× · floor" } ] },
+      { id: "crypto", tier: "asm", name: "crypto", ob: "8,506 obligations · secret-typed · unaudited · 256-bit x86-64-v3 vs OpenSSL 3.5.9 asm", rows: [
+        { w: "ChaCha20-Poly1305 seal (64 B)", rival: "OpenSSL 3.5.9 asm", x: 2.87, abs: "open 1.68× · reused-key EVP" },
+        { w: "ChaCha20-Poly1305 seal (1 KiB)", rival: "OpenSSL 3.5.9 asm", x: 1.25, abs: "open 1.21× · reused-key EVP" },
+        { w: "ChaCha20-Poly1305 seal (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 1.05, stat: "near", abs: "open 1.04× · 1.38× AVX-512" },
+        { w: "SHA-256 (64 B)", rival: "OpenSSL 3.5.9 asm", x: 1.25, abs: "EVP · 1.38× legacy SHA256()" },
+        { w: "SHA-256 (1 KiB)", rival: "OpenSSL 3.5.9 asm", x: 1.00, abs: "EVP · 1.02× legacy SHA256()" },
+        { w: "SHA-256 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.94, abs: "342.9 MiB/s · 0.92× generic" } ] },
+      { id: "jpeg", tier: "asm", name: "jpeg", ob: "12,304 obligations · vs libjpeg-turbo NASM SIMD asm · nm -u empty", rows: [
+        { w: "1080p 4:4:4", rival: "libjpeg-turbo (NASM SIMD asm)", x: 1.01, stat: "near", abs: "bit-exact JDCT_ISLOW" },
+        { w: "4:2:0 box upsampling", rival: "libjpeg-turbo (NASM SIMD asm)", x: 0.98, stat: "near", abs: "bit-exact JDCT_ISLOW" },
+        { w: "4:2:0 fancy upsampling", rival: "libjpeg-turbo (NASM SIMD asm)", x: 0.83, abs: "baseline NASM SIMD leads" } ] },
     ];
 
     let tab = "libs", all10 = false, target = "avx2", pick = "weekly_hist", lib = "all";
@@ -2148,36 +2164,45 @@
     }
 
     function renderLibs() {
-      const lo = Math.log(0.45), hi = Math.log(7), p = v => ((Math.log(v) - lo) / (hi - lo)) * 100;
+      const lo = Math.log(0.65), hi = Math.log(4.2), p = v => ((Math.log(v) - lo) / (hi - lo)) * 100;
       const one = p(1);
       const groups = LIBS.filter(g => lib === "all" || g.id === lib);
-      body.innerHTML = `<p class="bench-lead">45 verified libraries across 74 modules, every obligation re-checked offline by the standalone proof kernel. Ten race widely shipped C and C++ implementations—leads, ties, and trails on the same chart.</p>
+      let prevTier = null;
+      const plotRows = groups.map(g => {
+        const isFirst = prevTier === null;
+        const tierHdr = (lib === "all" && g.tier !== prevTier)
+          ? `<div class="ptier${isFirst ? " is-first" : ""}"><span>${TIERS[g.tier].title}</span><small>${TIERS[g.tier].sub}</small></div>`
+          : "";
+        prevTier = g.tier;
+        return tierHdr + `<div class="pgroup"><b>${g.name}</b><span>${g.ob}</span></div>` + g.rows.map(r => {
+          const tied = Math.abs(r.x - 1) < 0.005, near = r.stat === "near", lead = !near && r.x > 1.004, x = p(r.x);
+          const cls = lead ? "m-fast" : (tied || near) ? "" : "m-slow";
+          const tag = lead ? "Rhenium leads" : tied ? "tied" : near ? "near parity" : "baseline leads";
+          const barW = tied ? 0.5 : Math.abs(x - one);
+          const barL = tied ? one - 0.25 : (r.x >= 1 ? one : x);
+          return rowHtml({
+            name: r.w, sub: "vs " + r.rival, cls,
+            marks: `<i class="refl" style="left:${pct(one)}%"></i><i class="bar${r.x >= 1 || tied ? "" : " neg"}" data-w="${pct(barW)}" style="left:${pct(barL)}%;width:0"></i>`,
+            val: `${r.x.toFixed(2)}× <span class="tag">${tag}</span>`, small: r.abs,
+            title: `${g.name} ${r.w}: ${r.x.toFixed(2)}× vs ${r.rival} (${r.abs})`,
+          });
+        }).join("");
+      }).join("");
+      body.innerHTML = `<p class="bench-lead">45 verified libraries across 74 modules, every obligation re-checked offline by the standalone proof kernel. Seven benchmarked against compiled C/C++ libraries and three against hand-written assembly—leads, ties, and trails on the same chart.</p>
         <div class="certstrip">
-          <p class="cert-big">113,153<small>proof obligations verified offline</small></p>
+          <p class="cert-big">117,462<small>proof obligations verified offline</small></p>
           <div class="cert-sum">
             <p class="cert-line"><b>45 libraries · 74 modules</b> · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap alloc</p>
-            <ul class="cert-libs"><li><b>decimal</b> 1,039</li><li><b>lz4</b> 1,789</li><li><b>json_pull</b> 1,893</li><li><b>zlib</b> 11,890</li><li><b>flac</b> 7,099</li><li><b>webp</b> 12,812</li><li><b>vorbis</b> 5,983</li><li><b>jpeg</b> 12,304</li><li><b>mp3</b> 5,054</li><li><b>crypto</b> 6,813</li><li><b>+ 35 more</b> <span>(catalog in Docs)</span></li></ul>
+            <ul class="cert-libs"><li><b>decimal</b> 1,039</li><li><b>lz4</b> 1,789</li><li><b>json_pull</b> 1,893</li><li><b>zlib</b> 11,890</li><li><b>flac</b> 7,099</li><li><b>webp</b> 12,812</li><li><b>vorbis</b> 5,983</li><li><b>jpeg</b> 12,304</li><li><b>mp3</b> 7,670</li><li><b>crypto</b> 8,506</li><li><b>+ 35 more</b> <span>(catalog in Docs)</span></li></ul>
           </div>
         </div>
         <p class="dir">Higher is faster (throughput vs baseline) <span class="dir-a" aria-hidden="true">→</span></p> <span class="pill">Log scale</span>
         <div class="plot" aria-label="Verified libraries, throughput versus baseline, log scale, higher is faster">
-          ${axisHtml([[p(0.5), "0.5×"], [one, "1× baseline", "ref"], [p(2), "2×"], [p(4), "4×"], [p(6), "6×"]])}
-          ${groups.map(g => `<div class="pgroup"><b>${g.name}</b><span>${g.ob}</span></div>` + g.rows.map(r => {
-            const tied = Math.abs(r.x - 1) < 0.005, lead = r.x > 1.004, x = p(r.x);
-            const cls = lead ? "m-fast" : tied ? "" : "m-slow";
-            const tag = lead ? "Rhenium leads" : tied ? "tied" : "baseline leads";
-            const barW = tied ? 0.5 : Math.abs(x - one);
-            const barL = tied ? one - 0.25 : (lead ? one : x);
-            return rowHtml({
-              name: r.w, sub: "vs " + r.rival, cls,
-              marks: `<i class="refl" style="left:${pct(one)}%"></i><i class="bar${lead || tied ? "" : " neg"}" data-w="${pct(barW)}" style="left:${pct(barL)}%;width:0"></i>`,
-              val: `${r.x.toFixed(2)}× <span class="tag">${tag}</span>`, small: r.abs,
-              title: `${g.name} ${r.w}: ${r.x.toFixed(2)}× vs ${r.rival} (${r.abs})`,
-            });
-          }).join("")).join("")}
+          ${axisHtml([[p(0.7), "0.7×"], [one, "1× base", "ref"], [p(1.5), "1.5×"], [p(2), "2×"], [p(3), "3×"], [p(4), "4×"]])}
+          ${plotRows}
         </div>
-        <div class="legend"><span><i class="l-fast"></i>verified Rhenium leads</span><span><i class="l-slow"></i>baseline leads</span><span><i class="l-ref"></i>1× = baseline · log scale</span></div>
-        <p class="caveat">Measured on Intel Xeon Silver 4110 at x86-64-v3 with LLVM 21.1 on a pinned single core (ABBA-interleaved, 8 blocks). Raw runs, SHA-256 parity gates, compressed-size deltas, and confidence intervals live in rhenium-lang/benchmarks. <code>crypto</code> has not had an independent third-party audit.</p>`;
+        <div class="legend"><span><i class="l-fast"></i>verified Rhenium leads</span><span><i></i>tied / near parity</span><span><i class="l-slow"></i>baseline leads</span><span><i class="l-ref"></i>1× = baseline · log scale</span></div>
+        <p class="caveat">Measured on Intel Xeon Silver 4110 with LLVM 21.1 on a pinned single core. For the four macro codecs (<code>decimal</code>, <code>zlib</code> v2, <code>lz4</code>, <code>json.pull</code>), bars plot 8-block ABBA ratios at <code>x86-64-v3</code>; primary lead labels follow the 95% CIs and ~2–3% A/A noise floor in <code>rhenium-lang/benchmarks</code>, while secondary <code>sys_zlib</code> bars plot median ratios. Media suites (<code>flac</code>, <code>webp</code>, <code>vorbis</code>, <code>mp3</code>, <code>jpeg</code>) and <code>crypto</code> live in <code>rhenium-lang/libs</code> and plot reported median ratios (small un-CI'd margins marked near parity): <code>mp3</code> runs <code>--mcpu=generic</code> (runtime AVX2+FMA+BMI2, 3×11 medians); <code>crypto</code> runs 9-trial ABBA medians at 256-bit <code>x86-64-v3</code> against OpenSSL 3.5.9's faster native 256-bit path per primitive (reused-key EVP for ChaCha20-Poly1305: seal 2.87×/1.25×/1.05×, open 1.68×/1.21×/1.04×, open 0.99× at 64 KiB; EVP for SHA-256: 1.25×/1.00×/0.94×, 0.93× at 16 KiB; under <code>--mcpu=generic</code> with runtime AVX-512, 1 MiB ChaCha20-Poly1305 reaches 1.38× seal / 1.49× open). <code>crypto</code> has not had an independent third-party cryptographic audit.</p>`;
     }
 
     function renderCtl() {

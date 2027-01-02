@@ -477,8 +477,8 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
       <div class="ex-head">
         <h2 class="ex-title" id="x5-h">C speed is the floor.<br>Proofs push past it.</h2>
         <div class="ex-lede">
-          <p class="thesis">45 verified libraries across 74 modules—113,153 obligations, 0 <code>unsafe</code>, 0 traps. Ten race widely shipped C and C++ implementations (<code>fast_float</code>, <code>liblz4</code>, <code>simdjson</code>, <code>libdeflate</code>, <code>libFLAC</code>, <code>libwebp</code>, <code>libvorbisfile</code>, <code>libjpeg-turbo</code>, <code>libmpg123</code>, and OpenSSL 3.5.9)—leads, ties, and trails alike. Plus matched kernels against Clang <code>-O2</code>.</p>
-          <p class="links"><a href="https://github.com/rhenium-lang/benchmarks" rel="noopener">Methodology &amp; raw data ↗</a><a href="docs/getting-started/libraries.html">All 45 libraries →</a><a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></p>
+          <p class="thesis">45 verified libraries across 74 modules—117,462 obligations, 0 <code>unsafe</code>, 0 traps. Seven benchmarked against compiled C/C++ libraries (<code>fast_float</code>, <code>libdeflate</code>, <code>liblz4</code>, <code>simdjson</code>, <code>libFLAC</code>, <code>libwebp</code>, <code>libvorbisfile</code>) and three against hand-written assembly (<code>libmpg123</code>, OpenSSL 3.5.9, <code>libjpeg-turbo</code>)—leads, ties, and trails alike. Plus matched kernels against Clang <code>-O2</code>.</p>
+          <p class="links"><a href="https://github.com/rhenium-lang/benchmarks" rel="noopener">Codec &amp; kernel benchmarks ↗</a><a href="docs/getting-started/libraries.html">All 45 libraries →</a><a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></p>
         </div>
       </div>
 
@@ -495,23 +495,31 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
         <div class="bench js-only" data-x5-body></div>
 
         <div class="nojs fallback">
-          <p class="fallback-h">Verified libraries (rhenium-lang/libs) — throughput vs baseline on x86-64-v3 (higher is faster)</p>
-          <p>45 verified libraries · 74 modules · 113,153 proof obligations verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap allocation.</p>
+          <p class="fallback-h">Verified libraries (rhenium-lang/libs) — throughput vs baseline (higher is faster)</p>
+          <p>45 verified libraries · 74 modules · 117,462 proof obligations verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap allocation.</p>
+          <p class="fallback-h">Tier 01 · Against C / C++ libraries (7 suites)</p>
           <table class="plain">
-            <thead><tr><th scope="col">Library</th><th scope="col">Baseline</th><th scope="col">Rhenium leads or ties</th><th scope="col">Baseline leads</th></tr></thead>
+            <thead><tr><th scope="col">Library</th><th scope="col">Baseline</th><th scope="col">Rhenium leads or parity</th><th scope="col">Baseline leads</th></tr></thead>
             <tbody>
-              <tr><td>decimal.f64</td><td>-O3 fast_float</td><td>4/4 · 1.20–2.66×</td><td>—</td></tr>
-              <tr><td>lz4</td><td>-O3 liblz4</td><td>4/4 · 1.00–1.09× (block &amp; frame; 417 MiB/s frame compression)</td><td>—</td></tr>
-              <tr><td>json.pull</td><td>simdjson</td><td>4/5 · 1.05–2.41× (canada.json 2.41× · canada_bbox 1.85× · gsoc-2018 1.19× · citm_catalog 1.05×)</td><td>0.98× raw on twitter.json (1,665 MiB/s)</td></tr>
-              <tr><td>zlib v2</td><td>-O3 libdeflate</td><td>L1 1.25× · L6 1.06× · inflate tied 1.00× (2.85× / 3.53× sys_zlib)</td><td>—</td></tr>
+              <tr><td>decimal.f64</td><td>-O3 fast_float_stream</td><td>4/4 · 1.26–2.67× (1.19–2.48× fast_float_tight · 7.78–9.72× glibc strtod)</td><td>—</td></tr>
+              <tr><td>zlib v2</td><td>-O3 libdeflate</td><td>L1 1.23× (+6.52% size) · L6 1.07× (+0.34% size) · inflate 1.00× (vs sys_zlib: 2.85× inflate · 3.64× deflate L6, -0.70% size)</td><td>—</td></tr>
+              <tr><td>lz4</td><td>-O3 liblz4</td><td>block comp 1.11× (+0.61% size) · frame comp 1.08× (+0.75% size) · frame decomp 1.03× (near parity)</td><td>0.98× block decomp</td></tr>
+              <tr><td>json.pull</td><td>simdjson</td><td>3/4 raw + bbox · canada 2.34× · bbox 1.88× · gsoc 1.10× (1.78× unesc) · citm 1.04× (near parity, 1.15× unesc)</td><td>0.95× raw on twitter.json (1.23× unesc)</td></tr>
               <tr><td>flac</td><td>libFLAC</td><td>9/9 · 1.10–1.50×</td><td>—</td></tr>
               <tr><td>webp (VP8L)</td><td>libwebp</td><td>6/6 · 1.00–1.33× (ties 1, leads 5)</td><td>—</td></tr>
               <tr><td>vorbis</td><td>libvorbisfile</td><td>6/6 · 1.17–1.27×</td><td>—</td></tr>
-              <tr><td>jpeg</td><td>libjpeg-turbo</td><td>1.01× on 1080p 4:4:4</td><td>0.98× 4:2:0 box · 0.83× fancy</td></tr>
-              <tr><td>mp3</td><td>libmpg123 (AVX asm)</td><td>1.03× at 320k</td><td>0.84–0.91× at 128k / VBR2</td></tr>
-              <tr><td>crypto (secret)</td><td>OpenSSL 3.5.9 asm</td><td>3.87× ChaCha20-Poly1305 (64 B) · 1.19× SHA-256 (64 B) · BLAKE3 5.77× scalar C</td><td>0.69× ChaCha20-Poly1305 (1 MiB) · 0.62× SHA-256 (1 MiB)</td></tr>
             </tbody>
           </table>
+          <p class="fallback-h">Tier 02 · Against hand-written assembly (3 suites)</p>
+          <table class="plain">
+            <thead><tr><th scope="col">Library</th><th scope="col">Baseline</th><th scope="col">Rhenium leads or parity</th><th scope="col">Baseline leads</th></tr></thead>
+            <tbody>
+              <tr><td>mp3</td><td>libmpg123 (AVX asm)</td><td>6/6 · 1.64–1.88× (128k 1.78×/1.72× · VBR2 1.88×/1.81× · 320k 1.69×/1.64×; nm -u empty)</td><td>—</td></tr>
+              <tr><td>crypto (secret, unaudited)</td><td>OpenSSL 3.5.9 asm</td><td>ChaCha20-Poly1305 seal 2.87× / open 1.68× (64 B) · seal 1.25× / open 1.21× (1 KiB) · seal 1.05× / open 1.04× (1 MiB, near parity; 1.38× seal / 1.49× open AVX-512); SHA-256 1.25× (64 B) · 1.00× (1 KiB) vs EVP</td><td>0.94× SHA-256 (1 MiB)</td></tr>
+              <tr><td>jpeg</td><td>libjpeg-turbo (NASM SIMD asm)</td><td>1.01× on 1080p 4:4:4 · 0.98× 4:2:0 box (near parity)</td><td>0.83× 4:2:0 fancy</td></tr>
+            </tbody>
+          </table>
+          <p>Measured on Intel Xeon Silver 4110 with LLVM 21.1 on a pinned single core. Macro codecs (<code>decimal</code>, <code>zlib</code> v2, <code>lz4</code>, <code>json.pull</code>) run 8-block ABBA with 95% CIs and a ~2–3% A/A noise floor at <code>x86-64-v3</code> in <code>rhenium-lang/benchmarks</code>. Media and <code>crypto</code> harnesses live in <code>rhenium-lang/libs</code> and report median ratios (<code>mp3</code>: 3×11 medians under <code>--mcpu=generic</code>; <code>crypto</code>: 9-trial ABBA medians at 256-bit <code>x86-64-v3</code> against OpenSSL 3.5.9 reused-key EVP for ChaCha20-Poly1305 and EVP for SHA-256). <code>crypto</code> has not had an independent third-party cryptographic audit.</p>
         </div>
       </div>
 

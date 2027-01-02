@@ -5,7 +5,7 @@ section: Get Started
 
 # Using Rhenium Libraries
 
-[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **113,153 verification obligations** re-checked offline by the standalone proof kernel (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
+[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **117,462 verification obligations** re-checked offline by the standalone proof kernel (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
 
 Rhenium libraries are distributed as source folders in the spirit of `stb` and [Dear ImGui](https://github.com/ocornut/imgui): copy or submodule the folders you need straight into your repository, compile them with `rheniumc` from the build system you already use, and link the resulting `.o` or `.a` into your C or C++ project.
 

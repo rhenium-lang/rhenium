@@ -372,10 +372,10 @@ EOF
            "--emit-obj=#{testpath}/safe_add.o",
            testpath/"safe_add.rhn"
     assert_path_exists testpath/"safe_add.o"
-    if (pkgshare/"std/ifaces/std.core.fmt.rhi").exist?
+    if (pkgshare/"std/ifaces/std.fmt.rhi").exist?
       (testpath/"std_smoke.rhn").write <<~RHENIUM
         module homebrew_std_smoke;
-        import std.core.fmt;
+        import std.fmt;
 
         pub u64 parse_or_zero(const u8[] s) {
             match fmt.parse_u64(s) {

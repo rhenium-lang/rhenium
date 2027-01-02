@@ -187,21 +187,21 @@ if [[ -n "${JSON_IFACE_DIR:-}" ]]; then
   IFACE_ARGS+=(-I "$JSON_IFACE_DIR")
 fi
 
-# Layer 1: std.core.*
-emit_dep_module "std.core.span" "std_core_span.docir" "$RHENIUM_ROOT/std/core/span.rhn" "${IFACE_ARGS[@]}"
-emit_dep_module "std.core.buf"  "std_core_buf.docir"  "$RHENIUM_ROOT/std/core/buf.rhn"  "${IFACE_ARGS[@]}"
-emit_dep_module "std.core.fmt"  "std_core_fmt.docir"  "$RHENIUM_ROOT/std/core/fmt.rhn"  "${IFACE_ARGS[@]}"
-emit_dep_module "std.core.utf8" "std_core_utf8.docir" "$RHENIUM_ROOT/std/core/utf8.rhn" "${IFACE_ARGS[@]}"
+# Freestanding std.* modules
+emit_dep_module "std.span" "std_span.docir" "$RHENIUM_ROOT/std/span.rhn" "${IFACE_ARGS[@]}"
+emit_dep_module "std.buf"  "std_buf.docir"  "$RHENIUM_ROOT/std/buf.rhn"  "${IFACE_ARGS[@]}"
+emit_dep_module "std.fmt"  "std_fmt.docir"  "$RHENIUM_ROOT/std/fmt.rhn"  "${IFACE_ARGS[@]}"
+emit_dep_module "std.utf8" "std_utf8.docir" "$RHENIUM_ROOT/std/utf8.rhn" "${IFACE_ARGS[@]}"
 
 "$RHENIUMC" --check "${IFACE_ARGS[@]}" \
-  --emit-doc-ir="$DOC_IR_DIR/std_core_ascii.docir" \
-  "$RHENIUM_ROOT/std/core/ascii.rhn"
+  --emit-doc-ir="$DOC_IR_DIR/std_ascii.docir" \
+  "$RHENIUM_ROOT/std/ascii.rhn"
 
 "$RHENIUMC" --check "${IFACE_ARGS[@]}" \
-  --emit-doc-ir="$DOC_IR_DIR/std_core_math.docir" \
-  "$RHENIUM_ROOT/std/core/math.rhn"
+  --emit-doc-ir="$DOC_IR_DIR/std_math.docir" \
+  "$RHENIUM_ROOT/std/math.rhn"
 
-# Layer 2: std.io, std.os
+# Hosted std.* modules: std.io, std.os
 "$RHENIUMC" --check "${IFACE_ARGS[@]}" \
   --emit-doc-ir="$DOC_IR_DIR/std_io.docir" \
   "$RHENIUM_ROOT/std/io.rhn"
@@ -528,7 +528,7 @@ write_redirect "$SITE_DIR/getting-started/index.html" "docs/getting-started/inst
 write_redirect "$SITE_DIR/tutorials/index.html" "docs/tutorials/01-exact-types-and-contracts.html"
 write_redirect "$SITE_DIR/concepts/index.html" "docs/concepts/01-prover-and-obligations.html"
 write_redirect "$SITE_DIR/reference/index.html" "docs/reference/builtins-scalar.html"
-write_redirect "$SITE_DIR/api/index.html" "docs/api/std_core_span.html"
+write_redirect "$SITE_DIR/api/index.html" "docs/api/std_span.html"
 
 if [[ -f "$RHENIUM_ROOT/docs/site/404.html" ]]; then
   cp "$RHENIUM_ROOT/docs/site/404.html" "$SITE_DIR/404.html"

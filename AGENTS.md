@@ -7,7 +7,7 @@ Contributor and AI-agent operating contract for `github.com/rhenium-lang/rhenium
 - `src/` — C++17 compiler, prover, proof kernel, formatter, LSP, and C importer (sources and colocated internal headers)
 - `src/smt/` — 12-module verified Rhenium Tier-2 SMT solver (`smt.*`)
 - `spec/` — `grammar.md` (canonical EBNF) and `builtins.def` (builtin metadata catalog)
-- `std/` — Layered verified standard library: Layer 1 `std.core.*` (zero OS/alloc) and Layer 2 `std.io`, `std.os`
+- `std/` — Verified standard library (`std.*`): 6 freestanding modules (`std.{ascii,buf,fmt,math,span,utf8}` in `librhenium_std_core.a`) and 2 opt-in hosted modules (`std.io`, `std.os` in `librhenium_std_hosted.a`)
 - `libs/json/` — Verified RFC 8259 JSON library (`json.{string,number,codec}`)
 - `runtime/` — Opt-in portable C11 POSIX/Win32 OS shim (`rhenium_os.c`, `rhenium_os.h`)
 - `tools/` — Build-time `gen_builtins.cpp`, zero-Python `rhenium_doctest.cpp`, 100%-Rhenium `rhenium-doc/`, and `vscode-rhenium/`
@@ -54,6 +54,6 @@ Pass `WERROR=1` to promote C/C++ warnings to errors. Copy `config.mk.example` to
    - **Stage 2 (`rheniumc`, `std/`, `libs/json/`, tools):** Links `librhenium_smt.a`, builds verified `std.*`, `libs/json/*`, `rhenium-lsp`, `rhenium-doc`, and `rhenium-doctest`. `make verify-fixed-point` asserts bit-exact Stage-1 == Stage-2 solver artifacts.
    - **Stage 4 (`make verify-certs`):** Recompiles `src/smt/*.rhn` with `rheniumc --smt-solver=rhenium --strict-kernel --verify-translation`, checks Stage-1 == Stage-4 parity, and verifies all 23 `.rhcert` v4 certificates (12 SMT + 8 `std.*` + 3 `libs/json/*`) with standalone `rhenium-verify-cert --strict`.
 2. **Proof-kernel TCB isolation (`librhenium_proof_kernel.a`):** `src/ProofKernel.cpp` and `src/ProofKernel.h` may depend ONLY on `src/Source.{h,cpp}` and header-only `src/VerificationIR.h` — never on `VerificationProver`, `SmtSolver`, `Parser`, `Semantics`, `Json`, or LLVM.
-3. **Layered standard library boundary:** `std.core.*` and `libs/json/*` must remain pure, zero-`unsafe`, zero-allocation, and independent of `std.io`, `std.os`, and `runtime/rhenium_os.c`.
+3. **Freestanding standard library boundary:** The six freestanding `std.*` modules (`std.{ascii,buf,fmt,math,span,utf8}`) and `libs/json/*` must remain pure, zero-`unsafe`, zero-allocation, and independent of `std.io`, `std.os`, and `runtime/rhenium_os.c`.
 4. **Build-time generated builtins table:** `BuiltinsCatalog.inc` is never committed to Git. Edit `spec/builtins.def`; the build runs host `tools/gen_builtins.cpp` to generate `$(BUILD_DIR)/generated/BuiltinsCatalog.inc` automatically. `rhenium-doc` is strictly a read-only documentation generator.
 5. **Formatting and tests:** Format modified `.rhn` files with `./build/bin/rhenium-fmt --in-place` and modified C++ files per `.clang-format`. Add both positive and negative (compile-fail / rejection) regression tests for soundness, prover, or kernel changes.

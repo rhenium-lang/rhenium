@@ -19,12 +19,12 @@ Concepts	concepts/06-translation-validation	LLVM Translation Validation	concepts
 Builtins Reference	reference/builtins-scalar	Scalar, Memory & Crypto Intrinsics	scalar_all	builtins	All scalar memory/endian, wide arithmetic, bit manipulation, carryless multiply, constant-time, CPU dispatch, and float intrinsics.
 Builtins Reference	reference/builtins-simd	Portable SIMD Intrinsics	simd_all	builtins	All portable SIMD memory, arithmetic, comparison, blend, shuffle, horizontal reduction, and dot-product vector intrinsics.
 Builtins Reference	reference/builtins-types-io	Builtin Types & Hosted I/O	types_io	builtins	Exact-width integer types, SIMD vector types, C ABI compatibility types, hosted I/O primitives, and runtime intrinsics.
-API Reference	api/std_core_span	std.core.span	std_core_span.docir	api	Pure byte-slice utilities, verified byte spans, and constant-time slice comparison.
-API Reference	api/std_core_buf	std.core.buf	std_core_buf.docir	api	Bounded, atomic, sticky-failure byte writers and checked little/big-endian readers.
-API Reference	api/std_core_fmt	std.core.fmt	std_core_fmt.docir	api	Allocation-free integer formatting into std.core.buf.Writer and strict ASCII integer parsing.
-API Reference	api/std_core_ascii	std.core.ascii	std_core_ascii.docir	api	Pure ASCII byte classification, case folding, and range trimming utilities.
-API Reference	api/std_core_utf8	std.core.utf8	std_core_utf8.docir	api	Strict RFC 3629 UTF-8 validation and scalar-value decoding with zero allocation.
-API Reference	api/std_core_math	std.core.math	std_core_math.docir	api	Pure integer bounds, power-of-two alignment, checked arithmetic, and saturating arithmetic helpers.
+API Reference	api/std_span	std.span	std_span.docir	api	Pure byte-slice utilities, verified byte spans, and constant-time slice comparison.
+API Reference	api/std_buf	std.buf	std_buf.docir	api	Bounded, atomic, sticky-failure byte writers and checked little/big-endian readers.
+API Reference	api/std_fmt	std.fmt	std_fmt.docir	api	Allocation-free integer formatting into std.buf.Writer and strict ASCII integer parsing.
+API Reference	api/std_ascii	std.ascii	std_ascii.docir	api	Pure ASCII byte classification, case folding, and range trimming utilities.
+API Reference	api/std_utf8	std.utf8	std_utf8.docir	api	Strict RFC 3629 UTF-8 validation and scalar-value decoding with zero allocation.
+API Reference	api/std_math	std.math	std_math.docir	api	Pure integer bounds, power-of-two alignment, checked arithmetic, and saturating arithmetic helpers.
 API Reference	api/std_io	std.io	std_io.docir	api	Linear-handle file and standard-stream I/O backed by the opt-in C11 POSIX OS shim (experimental Win32 MinGW64 cross-compile).
 API Reference	api/std_os	std.os	std_os.docir	api	Process argument, environment variable, and monotonic-clock queries over the opt-in C11 POSIX OS shim (experimental Win32 MinGW64 cross-compile).
 API Reference	api/json_string	json.string	json_string.docir	api	Verified RFC 8259 JSON string scanning, unescaping, UTF-16 surrogate decoding, and UTF-8 escaping.

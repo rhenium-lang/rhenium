@@ -3,8 +3,8 @@
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
 module json.string;
 
-import std.core.buf;
-import std.core.utf8;
+import std.buf;
+import std.utf8;
 
 const u32 ERR_OK = 0;
 const u32 ERR_UNEXPECTED_EOF = 2;

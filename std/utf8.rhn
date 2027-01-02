@@ -1,7 +1,7 @@
 //! Strict RFC 3629 UTF-8 validation and scalar-value decoding.
 //! Rejects overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`), values above `U+10FFFF`,
 //! and truncated sequences. Zero `unsafe`, zero OS dependencies, and zero allocation.
-module std.core.utf8;
+module std.utf8;
 usize decode_step(const u8[] s, usize pos, out u32 cp)
 requires pos <= s.len
 ensures result >= pos

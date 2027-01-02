@@ -1,6 +1,6 @@
 //! Pure integer bounds, alignment, checked arithmetic, and saturating arithmetic helpers.
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
-module std.core.math;
+module std.math;
 /// Returns the smaller of `a` and `b`.
 pub u32 min_u32(u32 a, u32 b)
 ensures result <= a

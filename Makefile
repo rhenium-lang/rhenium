@@ -598,7 +598,7 @@ SMT_BACKEND_SRCS := src/SmtFactory.cpp src/SmtBackendRhenium.cpp src/SmtSolver.c
 SMT_BACKEND_OBJS := $(patsubst src/%.cpp,$(OBJ_SRC_DIR)/%.o,$(SMT_BACKEND_SRCS))
 SMT_BACKEND_LIB  := $(LIB_DIR)/librhenium_smt_backend.a
 
-# 7. Layered standard library (`std.core.*`, `std.io`, `std.os`) + opt-in C11 OS runtime shim
+# 7. Standard library (`std.*`: freestanding + opt-in hosted) + opt-in C11 OS runtime shim
 STD_CORE_LIB     := $(LIB_DIR)/librhenium_std_core.a
 STD_HOSTED_LIB   := $(LIB_DIR)/librhenium_std_hosted.a
 OS_RUNTIME_OBJ   := $(OBJ_SRC_DIR)/rhenium_os.o
@@ -941,28 +941,30 @@ $(C_IMPORT_BIN): $(OBJ_SRC_DIR)/rhenium-c-import-main.o $(C_IMPORTER_LIBS) $(WIN
 	$(Q)$(CXX) $(BASE_LDFLAGS) $(LIBCLANG_RPATH) $^ $(DL_LIBS) -o "$@"
 
 # -------------------------------------------------------------------------
-# LAYERED STANDARD LIBRARY (`std.core.*` + `std.io` + `std.os`)
+# STANDARD LIBRARY (`std.*`: 6 freestanding modules + 2 opt-in hosted modules)
 # All 8 modules verified with `--smt-solver=rhenium --minimal-tcb --verify-translation`.
+# Archives stay explicitly split (`librhenium_std_core.a`, `librhenium_std_hosted.a`,
+# `librhenium_os_runtime.a`) so freestanding targets never link OS code.
 # -------------------------------------------------------------------------
 STD_CORE_MODULES   := span ascii math utf8 buf fmt
 STD_HOSTED_MODULES := io os
 STD_ALL_MODULES    := $(STD_CORE_MODULES) $(STD_HOSTED_MODULES)
 
-STD_SRC_span  := std/core/span.rhn
-STD_SRC_ascii := std/core/ascii.rhn
-STD_SRC_math  := std/core/math.rhn
-STD_SRC_utf8  := std/core/utf8.rhn
-STD_SRC_buf   := std/core/buf.rhn
-STD_SRC_fmt   := std/core/fmt.rhn
+STD_SRC_span  := std/span.rhn
+STD_SRC_ascii := std/ascii.rhn
+STD_SRC_math  := std/math.rhn
+STD_SRC_utf8  := std/utf8.rhn
+STD_SRC_buf   := std/buf.rhn
+STD_SRC_fmt   := std/fmt.rhn
 STD_SRC_io    := std/io.rhn
 STD_SRC_os    := std/os.rhn
 
-STD_MOD_span  := std.core.span
-STD_MOD_ascii := std.core.ascii
-STD_MOD_math  := std.core.math
-STD_MOD_utf8  := std.core.utf8
-STD_MOD_buf   := std.core.buf
-STD_MOD_fmt   := std.core.fmt
+STD_MOD_span  := std.span
+STD_MOD_ascii := std.ascii
+STD_MOD_math  := std.math
+STD_MOD_utf8  := std.utf8
+STD_MOD_buf   := std.buf
+STD_MOD_fmt   := std.fmt
 STD_MOD_io    := std.io
 STD_MOD_os    := std.os
 
@@ -1097,9 +1099,9 @@ RDOC_DEPS_extract     := buf highlight markdown
 RDOC_DEPS_site        := buf annotations builtins extract highlight markdown
 RDOC_DEPS_main        := buf annotations site
 
-RDOC_EXTRA_DEPS_buf         := $(JSON_DIR)/json.string.stamp $(STD_DIR)/std.core.ascii.stamp $(STD_DIR)/std.core.buf.stamp $(STD_DIR)/std.core.fmt.stamp $(STD_DIR)/std.core.span.stamp
-RDOC_EXTRA_DEPS_annotations := $(JSON_DIR)/json.string.stamp $(STD_DIR)/std.core.buf.stamp $(STD_DIR)/std.core.span.stamp
-RDOC_EXTRA_DEPS_main        := $(STD_DIR)/std.core.ascii.stamp $(STD_DIR)/std.core.buf.stamp $(STD_DIR)/std.core.fmt.stamp $(STD_DIR)/std.core.span.stamp $(STD_DIR)/std.core.utf8.stamp $(STD_DIR)/std.io.stamp $(STD_DIR)/std.os.stamp
+RDOC_EXTRA_DEPS_buf         := $(JSON_DIR)/json.string.stamp $(STD_DIR)/std.ascii.stamp $(STD_DIR)/std.buf.stamp $(STD_DIR)/std.fmt.stamp $(STD_DIR)/std.span.stamp
+RDOC_EXTRA_DEPS_annotations := $(JSON_DIR)/json.string.stamp $(STD_DIR)/std.buf.stamp $(STD_DIR)/std.span.stamp
+RDOC_EXTRA_DEPS_main        := $(STD_DIR)/std.ascii.stamp $(STD_DIR)/std.buf.stamp $(STD_DIR)/std.fmt.stamp $(STD_DIR)/std.span.stamp $(STD_DIR)/std.utf8.stamp $(STD_DIR)/std.io.stamp $(STD_DIR)/std.os.stamp
 
 RDOC_STAMPS := $(foreach m,$(RDOC_MODULES),$(RDOC_DIR)/rdoc.$(m).stamp)
 RDOC_OBJS   := $(foreach m,$(RDOC_MODULES),$(RDOC_DIR)/rdoc.$(m).o)
@@ -1533,7 +1535,7 @@ verify-certs: \
   $(VERIFY_CERT_BIN) \
   $(SMT_stage1_STAMPS) $(SMT_stage1_HEADER) $(SMT_stage1_ARCHIVE) \
   $(SMT_stage4_STAMPS) $(SMT_stage4_HEADER) $(SMT_stage4_ARCHIVE) \
-  $(STD_STAMPS) $(JSON_STAMPS)
+  $(STD_STAMPS) $(STD_CORE_LIB) $(JSON_STAMPS)
 	$(Q)set -eu; count=0; \
 	expected=$$(( $(SMT_MODULE_COUNT) * 2 + 1 )); \
 	for m in $(SMT_MODULES); do \
@@ -1560,7 +1562,13 @@ verify-certs: \
 	done; \
 	test "$$certs" -eq "$(ALL_CERT_COUNT)" || { echo "CERT COUNT ERROR: $$certs != $(ALL_CERT_COUNT)" >&2; exit 1; }; \
 	printf '  PASS    rhenium-verify-cert (%s/%s .rhcert certificates: %s SMT + %s std + %s json)\n' \
-		"$$certs" "$(ALL_CERT_COUNT)" "$(SMT_MODULE_COUNT)" "$(words $(STD_ALL_MODULES))" "$(words $(JSON_MODULES))"
+		"$$certs" "$(ALL_CERT_COUNT)" "$(SMT_MODULE_COUNT)" "$(words $(STD_ALL_MODULES))" "$(words $(JSON_MODULES))"; \
+	bad_syms="$$(nm -u "$(STD_CORE_LIB)" 2>/dev/null | awk '/^[[:space:]]*U[[:space:]]+/ { sym = $$2; if (sym !~ /^_?(memcpy|memset|memmove|memcmp|bcmp|__rhn_3std(3buf|4span|5ascii|4math|4utf8|3fmt)__.*)$$/ ) print sym }' | sort -u)"; \
+	if [ -n "$$bad_syms" ]; then \
+		printf 'ERROR: freestanding %s has unexpected external/hosted symbol(s):\n%s\n' "$(STD_CORE_LIB)" "$$bad_syms" >&2; \
+		exit 1; \
+	fi; \
+	printf '  PASS    Freestanding %s symbol audit (0 OS/hosted symbols)\n' "$(notdir $(STD_CORE_LIB))"
 
 # -------------------------------------------------------------------------
 # Documentation Site, Doctests & VS Code Extension Tests
@@ -1779,7 +1787,7 @@ define DO_INSTALL_PREFIX_SH
 	runtimedir="$${destdir}$${prefix}/share/rhenium/runtime"; \
 	docdir="$${destdir}$${prefix}/share/doc/rhenium"; \
 	examplesdir="$${docdir}/examples"; \
-	mkdir -p "$$bindir" "$$libdir" "$$stddir/core" "$$stdifacedir" "$$runtimedir" "$$docdir" "$$examplesdir"; \
+	mkdir -p "$$bindir" "$$libdir" "$$stddir" "$$stdifacedir" "$$runtimedir" "$$docdir" "$$examplesdir"; \
 	for bin in $(INSTALL_BINS); do \
 		"$(INSTALL)" $(INSTALLFLAGS) -m 0755 "$$bin" "$$bindir/$${bin##*/}"; \
 	done; \
@@ -1793,10 +1801,6 @@ define DO_INSTALL_PREFIX_SH
 	for f in std/*.rhn; do \
 		[ -f "$$f" ] || continue; \
 		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$stddir/$${f##*/}"; \
-	done; \
-	for f in std/core/*.rhn; do \
-		[ -f "$$f" ] || continue; \
-		"$(INSTALL)" $(INSTALLFLAGS) -m 0644 "$$f" "$$stddir/core/$${f##*/}"; \
 	done; \
 	for f in runtime/rhenium_os.c runtime/rhenium_os.h; do \
 		[ -f "$$f" ] || continue; \
@@ -1827,18 +1831,20 @@ verify-install: all
 	prefix="$$tmp_prefix"; destdir=""; \
 	$(DO_INSTALL_PREFIX_SH); \
 	test -x "$$tmp_prefix/bin/rheniumc$(EXE)"; \
-	test -f "$$tmp_prefix/share/rhenium/std/ifaces/std.core.fmt.rhi"; \
+	test -f "$$tmp_prefix/share/rhenium/std/ifaces/std.fmt.rhi"; \
+	test ! -e "$$tmp_prefix/share/rhenium/std/ifaces/std.core.fmt.rhi"; \
 	test -f "$$tmp_prefix/lib/rhenium/librhenium_std_core.a"; \
 	test -f "$$tmp_prefix/lib/rhenium/librhenium_std_hosted.a"; \
 	test -f "$$tmp_prefix/lib/rhenium/librhenium_os_runtime.a"; \
-	test -f "$$tmp_prefix/share/rhenium/std/core/fmt.rhn"; \
+	test -f "$$tmp_prefix/share/rhenium/std/fmt.rhn"; \
+	test ! -d "$$tmp_prefix/share/rhenium/std/core"; \
 	test -f "$$tmp_prefix/share/doc/rhenium/examples/binary_search.rhn"; \
 	test -f "$$tmp_prefix/share/doc/rhenium/LICENSE-APACHE"; \
 	test -f "$$tmp_prefix/share/doc/rhenium/LICENSE-MIT"; \
 	test -f "$$tmp_prefix/share/doc/rhenium/THIRD_PARTY_NOTICES.md"; \
 	printf '%s\n' \
 		'module standalone_std_smoke;' \
-		'import std.core.fmt;' \
+		'import std.fmt;' \
 		'pub u64 parse_or_zero(const u8[] s) {' \
 		'    match fmt.parse_u64(s) {' \
 		'        .ok(v) => {' \
@@ -1851,7 +1857,15 @@ verify-install: all
 		'}' > "$$tmp_work/hello_fmt.rhn"; \
 	( cd "$$tmp_work" && env -u RHENIUM_MODULE_PATH "$$tmp_prefix/bin/rheniumc$(EXE)" --check "$$tmp_work/hello_fmt.rhn" ); \
 	( cd "$$tmp_work" && env -u RHENIUM_MODULE_PATH PATH="$$tmp_prefix/bin:$$PATH" rheniumc$(EXE) --check "$$tmp_work/hello_fmt.rhn" ); \
-	printf '  PASS    Standalone prefix install & zero--I import std.core.fmt smoke test\n'
+	printf '%s\n' \
+		'module standalone_stale_std_core;' \
+		'import std.core.fmt;' \
+		'pub u64 f() { return 0; }' > "$$tmp_work/stale_std_core.rhn"; \
+	if ( cd "$$tmp_work" && env -u RHENIUM_MODULE_PATH "$$tmp_prefix/bin/rheniumc$(EXE)" --check "$$tmp_work/stale_std_core.rhn" >/dev/null 2>&1 ); then \
+		printf 'ERROR: stale import std.core.fmt unexpectedly succeeded\n' >&2; \
+		exit 1; \
+	fi; \
+	printf '  PASS    Standalone prefix install & zero--I import std.fmt smoke test\n'
 
 uninstall:
 	$(Q)set -eu; \
@@ -1877,11 +1891,10 @@ uninstall:
 		rm -f "$$stdifacedir/$$m.rhi" "$$stdifacedir/$$m.rhidoc"; \
 	done; \
 	for f in std/*.rhn; do [ -f "$$f" ] && rm -f "$$stddir/$${f##*/}"; done; \
-	for f in std/core/*.rhn; do [ -f "$$f" ] && rm -f "$$stddir/core/$${f##*/}"; done; \
 	rm -f "$$runtimedir/rhenium_os.c" "$$runtimedir/rhenium_os.h"; \
 	for f in examples/*.rhn examples/README.md; do [ -f "$$f" ] && rm -f "$$examplesdir/$${f##*/}"; done; \
 	for f in LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md; do rm -f "$${destdir}$${prefix}/share/doc/rhenium/$$f"; done; \
-	rmdir "$$stdifacedir" "$$stddir/core" "$$stddir" "$$runtimedir" "$${destdir}$${prefix}/share/rhenium" \
+	rmdir "$$stdifacedir" "$$stddir" "$$runtimedir" "$${destdir}$${prefix}/share/rhenium" \
 		"$$examplesdir" "$${destdir}$${prefix}/share/doc/rhenium" "$$libdir" 2>/dev/null || true
 
 clean:

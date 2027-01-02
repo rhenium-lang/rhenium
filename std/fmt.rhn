@@ -1,7 +1,7 @@
-//! Allocation-free integer formatting into `std.core.buf.Writer` and strict ASCII integer parsing.
+//! Allocation-free integer formatting into `std.buf.Writer` and strict ASCII integer parsing.
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
-module std.core.fmt;
-import std.core.buf;
+module std.fmt;
+import std.buf;
 /// Error codes returned by decimal and hexadecimal integer parsers.
 pub enum ParseError: u8 {
     empty = 1,

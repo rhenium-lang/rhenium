@@ -1,7 +1,7 @@
 //! Bounded, atomic, sticky-failure byte writers and checked little/big-endian readers.
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
-module std.core.buf;
-import std.core.span;
+module std.buf;
+import std.span;
 /// Bounded output cursor over a caller-owned `u8[]` buffer.
 ///
 /// All `put_*` operations are atomic and sticky: if `overflow` is already set

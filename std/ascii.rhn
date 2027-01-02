@@ -1,6 +1,6 @@
 //! Pure ASCII character classification, case folding, and trimming utilities.
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
-module std.core.ascii;
+module std.ascii;
 /// Returns `true` iff `c` is an ASCII decimal digit (`'0'..'9'`).
 pub bool is_digit(u8 c) {
     return c >= b'0' && c <= b'9';

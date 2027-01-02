@@ -1,6 +1,6 @@
 //! Pure byte-slice utilities, verified byte spans, and constant-time comparison.
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
-module std.core.span;
+module std.span;
 /// Unchecked half-open byte range `[start, end)` suitable for storage in
 /// runtime-sized arrays where element types cannot carry struct invariants.
 pub struct RawSpan {

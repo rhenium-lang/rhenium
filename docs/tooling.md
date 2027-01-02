@@ -19,7 +19,7 @@ non-circular four-phase bootstrap:
    when GNU `ar` or `llvm-ar` supports `D`) and `rhenium_smt.h`.
 3. **Phase 3 — Full Toolchain & Fixed-Point Parity (`make`, `make verify-fixed-point`):**
    `rheniumc` links `librhenium_smt.a`, then compiles the 8 verified
-   standard-library modules (`std.core.*`, `std.io`, `std.os`), the 3 verified
+   standard-library modules (`std.{ascii,buf,fmt,math,span,utf8}`, `std.io`, `std.os`), the 3 verified
    RFC 8259 JSON modules (`libs/json/*`), 100%-Rhenium `rhenium-doc` (plus
    opt-in C11 `runtime/rhenium_os.c`), and the C++17 parallel doctest runner
    `rhenium-doctest`. `rhenium-lsp` links `Rhenium::JsonValue`

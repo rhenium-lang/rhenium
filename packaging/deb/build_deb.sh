@@ -153,7 +153,7 @@ STAGE="${TMP_DIR}/pkg"
 mkdir -p -- \
   "${STAGE}/DEBIAN" \
   "${STAGE}/usr/bin" \
-  "${STAGE}/usr/share/rhenium/std/core" \
+  "${STAGE}/usr/share/rhenium/std" \
   "${STAGE}/usr/share/rhenium/runtime" \
   "${STAGE}/usr/share/doc/rhenium/examples"
 
@@ -167,10 +167,6 @@ if [ -d "${REPO_ROOT}/std" ]; then
   for f in "${REPO_ROOT}/std/"*.rhn; do
     [ -f "$f" ] || continue
     install -m 0644 -- "$f" "${STAGE}/usr/share/rhenium/std/$(basename -- "$f")"
-  done
-  for f in "${REPO_ROOT}/std/core/"*.rhn; do
-    [ -f "$f" ] || continue
-    install -m 0644 -- "$f" "${STAGE}/usr/share/rhenium/std/core/$(basename -- "$f")"
   done
 fi
 

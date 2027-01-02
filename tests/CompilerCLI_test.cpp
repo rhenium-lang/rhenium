@@ -3328,4 +3328,70 @@ i32 main() {
 			EXPECT_EQ(RunCommand({defer_bin.string()}), 0);
 		}
 	}
+
+	TEST(RheniumCompilerCLI, RejectsRemovedStdCoreImportWhenFlatStdIsAvailable)
+	{
+		TempDirectory temp;
+		const fs::path ifaces_dir = temp.Path() / "ifaces";
+		fs::create_directories(ifaces_dir);
+		const fs::path fmt_src = temp.Path() / "fmt.rhn";
+		WriteFile(
+			fmt_src,
+			"module std.fmt;\n"
+			"pub u64 identity_u64(u64 x) { return x; }\n"
+		);
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			ASSERT_EQ(
+				RunCompilerCLI(
+					{"--emit-obj=" + (temp.Path() / "std.fmt.o").string(),
+					 "--emit-interface=" + (ifaces_dir / "std.fmt.rhi").string(),
+					 fmt_src.string()},
+					in,
+					out,
+					err
+				),
+				0
+			) << err.str();
+		}
+
+		// Positive: flat `import std.fmt;` resolves cleanly.
+		const fs::path ok_src = temp.Path() / "use_flat_std.rhn";
+		WriteFile(
+			ok_src,
+			"module user_ok;\n"
+			"import std.fmt;\n"
+			"pub u64 run(u64 x) { return fmt.identity_u64(x); }\n"
+		);
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_EQ(
+				RunCompilerCLI({"--check", "-I", ifaces_dir.string(), ok_src.string()}, in, out, err),
+				0
+			) << err.str();
+		}
+
+		// Negative: legacy `import std.core.fmt;` must fail cleanly when only flat `std.*` exists.
+		const fs::path bad_src = temp.Path() / "use_removed_std_core.rhn";
+		WriteFile(
+			bad_src,
+			"module user_bad;\n"
+			"import std.core.fmt;\n"
+			"pub u64 run(u64 x) { return fmt.identity_u64(x); }\n"
+		);
+		{
+			std::istringstream in;
+			std::ostringstream out;
+			std::ostringstream err;
+			EXPECT_NE(
+				RunCompilerCLI({"--check", "-I", ifaces_dir.string(), bad_src.string()}, in, out, err),
+				0
+			);
+			EXPECT_NE(err.str().find("cannot find module interface"), std::string::npos) << err.str();
+		}
+	}
 }  // namespace

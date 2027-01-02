@@ -1,11 +1,11 @@
 //! Bounded zero-`unsafe` buffer, escaping, linear tag-guard, and range utilities for `rhenium-doc`.
-//! Built on top of `std.core.span`, `std.core.buf`, `std.core.fmt`, and `std.core.ascii`.
+//! Built on top of `std.span`, `std.buf`, `std.fmt`, and `std.ascii`.
 module rdoc.buf;
 import json.string as jstr;
-import std.core.ascii;
-import std.core.buf as corebuf;
-import std.core.fmt;
-import std.core.span;
+import std.ascii;
+import std.buf as corebuf;
+import std.fmt;
+import std.span;
 /// Invariant-free half-open byte range `[start, end)` suitable for runtime-sized heap arenas.
 pub type RawSpan = span.RawSpan;
 /// Verified half-open byte range `[start, end)` with statically enforced ordering invariant.
@@ -192,12 +192,12 @@ modifies dst, cur
     corebuf.put_u8(dst, cur, 62);
 }
 
-/// Exact byte-slice equality helper backed by `std.core.span.slice_eq`.
+/// Exact byte-slice equality helper backed by `std.span.slice_eq`.
 pub bool slice_eq(const u8[] a, const u8[] b) {
     return span.slice_eq(a, b);
 }
 
-/// Returns true iff `hay` starts with `prefix` (backed by `std.core.span.slice_starts_with`).
+/// Returns true iff `hay` starts with `prefix` (backed by `std.span.slice_starts_with`).
 pub bool slice_starts_with(const u8[] hay, const u8[] prefix) {
     return span.slice_starts_with(hay, prefix);
 }

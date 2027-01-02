@@ -63,7 +63,7 @@ example programs.
 %install
 rm -rf %{buildroot}
 install -d -m 0755 %{buildroot}%{_bindir}
-install -d -m 0755 %{buildroot}%{_datadir}/rhenium/std/core
+install -d -m 0755 %{buildroot}%{_datadir}/rhenium/std
 install -d -m 0755 %{buildroot}%{_datadir}/rhenium/runtime
 install -d -m 0755 %{buildroot}%{_docdir}/rhenium/examples
 install -d -m 0755 %{buildroot}%{_licensedir}/rhenium
@@ -76,10 +76,6 @@ if [ -d "%{rhenium_src_dir}/std" ]; then
   for f in "%{rhenium_src_dir}/std/"*.rhn; do
     [ -f "$f" ] || continue
     install -m 0644 "$f" "%{buildroot}%{_datadir}/rhenium/std/$(basename "$f")"
-  done
-  for f in "%{rhenium_src_dir}/std/core/"*.rhn; do
-    [ -f "$f" ] || continue
-    install -m 0644 "$f" "%{buildroot}%{_datadir}/rhenium/std/core/$(basename "$f")"
   done
 fi
 
@@ -153,9 +149,7 @@ done
 %{_bindir}/rhenium-c-import
 %dir %{_datadir}/rhenium
 %dir %{_datadir}/rhenium/std
-%dir %{_datadir}/rhenium/std/core
 %{_datadir}/rhenium/std/*.rhn
-%{_datadir}/rhenium/std/core/*.rhn
 %dir %{_datadir}/rhenium/runtime
 %{_datadir}/rhenium/runtime/rhenium_os.c
 %{_datadir}/rhenium/runtime/rhenium_os.h

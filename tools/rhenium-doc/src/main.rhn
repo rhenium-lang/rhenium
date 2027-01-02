@@ -1,4 +1,4 @@
-//! Pure Rhenium CLI driver for `rhenium-doc`, powered by `std.core.*`, `std.io`, and `std.os`.
+//! Pure Rhenium CLI driver for `rhenium-doc`, powered by `std.*` (`std.ascii`, `std.buf`, `std.fmt`, `std.span`, `std.utf8`, `std.io`, `std.os`).
 //!
 //! Read-only documentation generator handling argument parsing, manifest validation,
 //! theme/KaTeX asset copying, streaming `searchindex.json`/`llms.txt`/`llms-full.txt`/
@@ -7,11 +7,11 @@ module rdoc.main;
 import rdoc.annotations;
 import rdoc.buf;
 import rdoc.site;
-import std.core.ascii;
-import std.core.buf as corebuf;
-import std.core.fmt;
-import std.core.span;
-import std.core.utf8;
+import std.ascii;
+import std.buf as corebuf;
+import std.fmt;
+import std.span;
+import std.utf8;
 import std.io;
 import std.os;
 const usize kMaxPath = 2048;

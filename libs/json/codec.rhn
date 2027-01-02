@@ -4,7 +4,7 @@ module json.codec;
 
 import json.number as jnum;
 import json.string as jstr;
-import std.core.buf;
+import std.buf;
 
 /// Canonical 24-byte flat-tape JSON token (`sizeof == 24`, zero padding).
 pub struct JsonToken {

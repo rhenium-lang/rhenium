@@ -3,8 +3,8 @@
 //! Zero `unsafe`, zero OS dependencies, and zero allocation.
 module json.number;
 
-import std.core.buf;
-import std.core.fmt;
+import std.buf;
+import std.fmt;
 
 const u32 TOK_INT = 2;
 const u32 TOK_UINT = 3;

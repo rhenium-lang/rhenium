@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Portable build script for `rhenium-doc` (100% Rhenium source over `std.core.*`, `std.io`, `std.os`
+# Portable build script for `rhenium-doc` (100% Rhenium source over `std.*`
 # + opt-in portable C11 POSIX/Win32 OS shim `runtime/rhenium_os.c`).
 # Usage:
 #   RHENIUMC=/path/to/rheniumc ./build_rhenium_doc.sh [OUT_DIR] [--target TRIPLE] [--cc CC] [--cflag FLAG]...
@@ -55,14 +55,14 @@ done
 
 mkdir -p "$OUT_DIR"
 
-# 1. Build Layer 1 (`std.core.*`) and Layer 2 (`std.io`, `std.os`) standard library modules
+# 1. Build freestanding (`std.{span,ascii,math,buf,fmt,utf8}`) and hosted (`std.{io,os}`) standard library modules
 for pair in \
-  "std.core.span:core/span.rhn" \
-  "std.core.ascii:core/ascii.rhn" \
-  "std.core.math:core/math.rhn" \
-  "std.core.buf:core/buf.rhn" \
-  "std.core.fmt:core/fmt.rhn" \
-  "std.core.utf8:core/utf8.rhn" \
+  "std.span:span.rhn" \
+  "std.ascii:ascii.rhn" \
+  "std.math:math.rhn" \
+  "std.buf:buf.rhn" \
+  "std.fmt:fmt.rhn" \
+  "std.utf8:utf8.rhn" \
   "std.io:io.rhn" \
   "std.os:os.rhn"
 do
@@ -120,12 +120,12 @@ done
   "$OUT_DIR/rdoc.highlight.o" \
   "$OUT_DIR/rdoc.buf.o" \
   "$OUT_DIR/json.string.o" \
-  "$OUT_DIR/std.core.span.o" \
-  "$OUT_DIR/std.core.ascii.o" \
-  "$OUT_DIR/std.core.math.o" \
-  "$OUT_DIR/std.core.buf.o" \
-  "$OUT_DIR/std.core.fmt.o" \
-  "$OUT_DIR/std.core.utf8.o" \
+  "$OUT_DIR/std.span.o" \
+  "$OUT_DIR/std.ascii.o" \
+  "$OUT_DIR/std.math.o" \
+  "$OUT_DIR/std.buf.o" \
+  "$OUT_DIR/std.fmt.o" \
+  "$OUT_DIR/std.utf8.o" \
   "$OUT_DIR/std.io.o" \
   "$OUT_DIR/std.os.o" \
   "$OUT_DIR/rhenium_os.o" \

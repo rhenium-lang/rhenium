@@ -21,8 +21,9 @@ home:
   target-stamped `.rhi` C bindings, and the standalone `rhenium-c-import` tool.
 - [`smt-solver.md`](smt-solver.md) documents the built-in verified Rhenium SMT
   solver, four-phase bootstrap, and TCB boundaries.
-- [`standard-library.md`](standard-library.md) defines the layered standard
-  library (`std.core.*`, `std.io`, `std.os`) and hosted byte-output functions.
+- [`standard-library.md`](standard-library.md) defines the verified standard
+  library (`std.{ascii,buf,fmt,math,span,utf8}`, `std.io`, `std.os`) and hosted
+  byte-output functions.
 - [`formatter.md`](formatter.md) defines formatting behavior and its CLI.
 - [`lsp.md`](lsp.md) documents the JSON-RPC language server and its exact
   capabilities.

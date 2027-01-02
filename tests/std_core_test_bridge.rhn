@@ -1,13 +1,13 @@
-//! Verified C-ABI test bridge exercising every public function in `std.core.*`
+//! Verified C-ABI test bridge exercising every public function in freestanding `std.*` (`std.ascii`, `std.buf`, `std.fmt`, `std.math`, `std.span`, `std.utf8`)
 //! across real `.rhi` module interfaces under `--strict-kernel --no-abort-alloc`.
 module tests.std_core_bridge;
-import std.core.ascii;
-import std.core.buf;
-import std.core.fmt;
-import std.core.math;
-import std.core.span;
-import std.core.utf8;
-/* --- std.core.span --- */
+import std.ascii;
+import std.buf;
+import std.fmt;
+import std.math;
+import std.span;
+import std.utf8;
+/* --- std.span --- */
 export c bool t_span_valid(usize start, usize end, usize limit) {
     const span.RawSpan rs = { .start = start, .end = end };
     return span.span_valid(rs, limit);
@@ -69,7 +69,7 @@ export c bool t_ct_eq(const u8[] a, const u8[] b) {
     return declassify(span.ct_eq(a, b));
 }
 
-/* --- std.core.buf --- */
+/* --- std.buf --- */
 export c bool t_buf_roundtrip(
     u8[] storage,
     u8 b8,
@@ -179,7 +179,7 @@ export c bool t_buf_atomic_sticky_overflow(u8[] dst, out usize pos_out, out bool
     return true;
 }
 
-/* --- std.core.fmt --- */
+/* --- std.fmt --- */
 export c bool t_fmt_u64_dec(u64 val, u8[] dst, out usize out_len) {
     out_len = 0;
     buf.Writer w = { .pos = 0, .cap = 0, .overflow = false };
@@ -259,7 +259,7 @@ export c u8 t_parse_u64_hex(const u8[] s, out u64 out_val) {
     }
 }
 
-/* --- std.core.ascii --- */
+/* --- std.ascii --- */
 export c u32 t_ascii_flags(u8 c) {
     u32 bits = 0;
     if (ascii.is_digit(c)) {
@@ -309,7 +309,7 @@ export c void t_ascii_trim_range(const u8[] src, usize begin, usize end, out usi
     }
 }
 
-/* --- std.core.utf8 --- */
+/* --- std.utf8 --- */
 export c bool t_utf8_validate(const u8[] s) {
     return utf8.validate(s);
 }
@@ -323,7 +323,7 @@ export c bool t_utf8_next(const u8[] s, usize pos, out u32 cp, out usize next) {
     return utf8.next_codepoint(s, pos, cp, next);
 }
 
-/* --- std.core.math --- */
+/* --- std.math --- */
 export c u32 t_min_u32(u32 a, u32 b) {
     return math.min_u32(a, b);
 }

@@ -76,29 +76,29 @@ for m in "${SMT_MODULES[@]}"; do
     fi
 done
 
-echo "=== [2/5] Compiling 6 std/core/*.rhn + 3 libs/json/*.rhn modules ==="
+echo "=== [2/5] Compiling 6 freestanding std/*.rhn + 3 libs/json/*.rhn modules ==="
 declare -A STD_SRC=(
-    [span]=std/core/span.rhn
-    [ascii]=std/core/ascii.rhn
-    [math]=std/core/math.rhn
-    [utf8]=std/core/utf8.rhn
-    [buf]=std/core/buf.rhn
-    [fmt]=std/core/fmt.rhn
+    [span]=std/span.rhn
+    [ascii]=std/ascii.rhn
+    [math]=std/math.rhn
+    [utf8]=std/utf8.rhn
+    [buf]=std/buf.rhn
+    [fmt]=std/fmt.rhn
 )
 for m in span ascii math utf8 buf fmt; do
-    ll="$OUT_DIR/std/std.core.$m.ll"
+    ll="$OUT_DIR/std/std.$m.ll"
     RHN_LLS+=("$ll")
     RHENIUM_PROOF_CACHE= "$RHENIUMC" -O2 \
         --target=wasm64-unknown-emscripten \
         --smt-solver=rhenium --no-abort-alloc --minimal-tcb \
         -I "$OUT_DIR/std/ifaces" \
         --emit-ir="$ll" \
-        --emit-obj="$OUT_DIR/std/std.core.$m.ref.o" \
-        --emit-interface="$OUT_DIR/std/ifaces/std.core.$m.rhi" \
-        --emit-certificate="$OUT_DIR/std/std.core.$m.rhcert" \
+        --emit-obj="$OUT_DIR/std/std.$m.ref.o" \
+        --emit-interface="$OUT_DIR/std/ifaces/std.$m.rhi" \
+        --emit-certificate="$OUT_DIR/std/std.$m.rhcert" \
         "$ROOT/${STD_SRC[$m]}"
     if [[ "$EMIT_REF_OBJ" != "1" ]]; then
-        rm -f "$OUT_DIR/std/std.core.$m.ref.o"
+        rm -f "$OUT_DIR/std/std.$m.ref.o"
     fi
 done
 

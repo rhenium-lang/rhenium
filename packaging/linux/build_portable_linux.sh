@@ -289,7 +289,7 @@ trap 'exit 143' TERM
 STAGE="${STAGE_PARENT}/${PKG}"
 mkdir -p -- \
   "${STAGE}/bin" \
-  "${STAGE}/share/rhenium/std/core" \
+  "${STAGE}/share/rhenium/std" \
   "${STAGE}/share/rhenium/runtime" \
   "${STAGE}/share/doc/rhenium/examples"
 
@@ -367,7 +367,7 @@ env RHENIUM_LLVM_LIBRARY="/nonexistent/libLLVM.so" sh -eu -c '
   # Verify installed std/ interfaces are discovered automatically with zero -I flags
   printf "%s\n" \
     "module portable_std_smoke;" \
-    "import std.core.fmt;" \
+    "import std.fmt;" \
     "pub u64 parse_or_zero(const u8[] s) {" \
     "    match fmt.parse_u64(s) {" \
     "        .ok(v) => {" \

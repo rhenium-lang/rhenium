@@ -1,14 +1,31 @@
 # Standard library and hosted I/O
 
-Rhenium's standard surface is organized into a small predeclared prelude and two
-explicitly layered library tiers:
+Rhenium's standard library provides eight verified modules under a flat `std.*`
+namespace, packaged in three static archives across a freestanding and a hosted
+tier, plus a small predeclared byte-output prelude:
 
-- **Layer 1 (`std.core.*`)**: pure, zero-`unsafe`, zero-OS, zero-allocation
-  Rhenium modules usable in freestanding, embedded, kernel, and `--no-abort-alloc`
-  programs.
-- **Layer 2 (`std.io`, `std.os`)**: a minimal linear-handle OS boundary backed
-  by an opt-in C11 POSIX/Win32 runtime shim (`runtime/rhenium_os.c`). Programs
-  that do not import `std.io` or `std.os` carry zero dependency on `librhenium_os_runtime.a`.
+- **Freestanding (`std.ascii`, `std.buf`, `std.fmt`, `std.math`, `std.span`,
+  `std.utf8`)**: pure, zero-`unsafe`, zero-OS, zero-allocation Rhenium modules
+  packaged in `librhenium_std_core.a` for bare-metal, embedded, kernel, and
+  `--no-abort-alloc` programs (bulk byte copies and fills may reference
+  `memcpy`/`memset`/`memmove`, as in `-ffreestanding` C).
+- **Hosted (`std.io`, `std.os`)**: a minimal linear-handle OS boundary packaged
+  in `librhenium_std_hosted.a` and backed by an opt-in C11 runtime shim
+  (`runtime/rhenium_os.c`, archived as `librhenium_os_runtime.a`; POSIX and
+  experimental Win32 MinGW64). Programs that do not import `std.io` or `std.os`
+  carry zero dependency on either hosted archive.
+
+| Module | Source | Archive | Environment | Allocation | `unsafe` |
+| --- | --- | --- | --- | --- | --- |
+| `std.ascii` | `std/ascii.rhn` | `librhenium_std_core.a` | Freestanding | None | None |
+| `std.buf` | `std/buf.rhn` | `librhenium_std_core.a` | Freestanding | None | None |
+| `std.fmt` | `std/fmt.rhn` | `librhenium_std_core.a` | Freestanding | None | None |
+| `std.math` | `std/math.rhn` | `librhenium_std_core.a` | Freestanding | None | None |
+| `std.span` | `std/span.rhn` | `librhenium_std_core.a` | Freestanding | None | None |
+| `std.utf8` | `std/utf8.rhn` | `librhenium_std_core.a` | Freestanding | None | None |
+| `std.io` | `std/io.rhn` | `librhenium_std_hosted.a` + `librhenium_os_runtime.a` | Hosted (POSIX; experimental Win32 MinGW64) | None in Rhenium code; Win32 shim may heap-allocate for path conversion | Internal FFI shim calls |
+| `std.os` | `std/os.rhn` | `librhenium_std_hosted.a` + `librhenium_os_runtime.a` | Hosted (POSIX; experimental Win32 MinGW64) | None in Rhenium code; Win32 shim may heap-allocate for path conversion | Internal FFI shim calls; public `unsafe` `init_args`/`init_wargs` |
+| Predeclared prelude (`print`, `eprint`, `write_stdout`, `write_stderr`) | Built in | None (direct POSIX `write`) | Hosted (POSIX) | None | None |
 
 Every `std.*` module is compiled with `--no-abort-alloc --emit-certificate=... --verify-translation`
 and verified offline by `rhenium-verify-cert` (enforcing kernel-only witnesses by default).
@@ -53,9 +70,9 @@ runtime-sized array lowering.
 
 ---
 
-## Layer 1: `std.core.*` (pure, zero-`unsafe`, zero-OS, zero-allocation)
+## Freestanding modules (pure, zero-`unsafe`, zero-OS, zero-allocation)
 
-### `std.core.span` (`std/core/span.rhn`)
+### `std.span` (`std/span.rhn`)
 
 Byte-range types, slice operations, and constant-time comparison:
 
@@ -77,7 +94,7 @@ Byte-range types, slice operations, and constant-time comparison:
   callers must explicitly `declassify(...)` at output boundaries. Slice lengths
   are public; mismatched lengths return `false` immediately.
 
-### `std.core.buf` (`std/core/buf.rhn`)
+### `std.buf` (`std/buf.rhn`)
 
 Bounded, atomic, sticky-failure output writers and checked little/big-endian
 input readers over caller-owned buffers:
@@ -89,10 +106,10 @@ input readers over caller-owned buffers:
   - **Atomic sticky-failure behavior**: once `w.overflow` is `true`, or when
     fewer bytes than needed remain in `w.cap - w.pos`, `w.overflow` is set to
     `true` and neither `w.pos` nor `dst` is modified; subsequent writes are
-    no-ops. The `.rhi` interface statically proves `w.pos <= w.cap`,
-    `w.cap == dst.len`, and `w.pos >= old(w.pos)` across calls; the sticky
-    `overflow` and untouched-byte properties are verified by exhaustive runtime
-    tests (`std_core_test`).
+    no-ops. The compiler statically proves `w.pos <= w.cap`,
+    `w.cap == dst.len`, and `w.pos >= old(w.pos)` across calls (exported in the
+    `.rhi` contract); the sticky `overflow` and untouched-byte properties are
+    verified by the standard-library runtime test suite (`std_core_test`).
 - `Reader { usize pos; usize len; invariant pos <= len; }`
   - `reader_init(usize len, out Reader r)`, `reader_remaining(Reader r) -> usize`
   - `must_use bool` operations: `take_u8`, `take_u16_le/be`, `take_u32_le/be`,
@@ -100,9 +117,9 @@ input readers over caller-owned buffers:
     (`ensures out_span.end <= src.len`). Failure leaves `r.pos` unchanged and
     writes zero / `[0, 0)`.
 
-### `std.core.fmt` (`std/core/fmt.rhn`)
+### `std.fmt` (`std/fmt.rhn`)
 
-Allocation-free integer formatting into `std.core.buf.Writer` and strict ASCII
+Allocation-free integer formatting into `std.buf.Writer` and strict ASCII
 integer parsing:
 
 - Formatting (atomic with respect to `Writer.overflow`):
@@ -114,10 +131,10 @@ integer parsing:
     bare `-`, whitespace, and separators), `parse_u64_hex` (accepts `[0-9a-fA-F]+`,
     no `0x` prefix).
 
-Shortest round-tripping floating-point formatting (`put_f64`) remains a planned
-addition built on an audited allocation-free Ryu conversion core.
+`std.fmt` covers integer formatting and parsing only; the standard library does
+not provide floating-point formatting or parsing.
 
-### `std.core.ascii` (`std/core/ascii.rhn`)
+### `std.ascii` (`std/ascii.rhn`)
 
 ASCII-only byte classification, case folding, and whitespace trimming:
 
@@ -126,7 +143,7 @@ ASCII-only byte classification, case folding, and whitespace trimming:
 - `to_lower`, `to_upper`, `eq_ignore_case`
 - `trim_range(const u8[] src, usize begin, usize end, out usize out_lo, out usize out_hi)`
 
-### `std.core.utf8` (`std/core/utf8.rhn`)
+### `std.utf8` (`std/utf8.rhn`)
 
 Strict RFC 3629 UTF-8 validation and scalar-value decoding:
 
@@ -138,7 +155,7 @@ Rejects overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`), code points
 above `U+10FFFF`, and truncated sequences. Accepts embedded NUL, BOM, and
 Unicode noncharacters; path-level NUL rejection belongs at `std.io`/`std.os`.
 
-### `std.core.math` (`std/core/math.rhn`)
+### `std.math` (`std/math.rhn`)
 
 - `min_*`, `max_*`, `clamp_*` (`requires lo <= hi`) for `u32`, `u64`, `usize`, `i32`, `i64`
 - `must_use bool align_up_usize(usize val, usize align, out usize out_val)` (rejects zero, non-powers-of-two, and overflow)
@@ -147,11 +164,12 @@ Unicode noncharacters; path-level NUL rejection belongs at `std.io`/`std.os`.
 
 ---
 
-## Layer 2: `std.io` and `std.os` (opt-in OS boundary)
+## Hosted modules: `std.io` and `std.os` (opt-in OS boundary)
 
-Layer 2 pairs two verified Rhenium modules (`std/io.rhn`, `std/os.rhn`) with a
-portable C11 shim (`runtime/rhenium_os.c`, compiled with
-`-std=c11 -Wall -Wextra -Wpedantic -Werror` on POSIX and Win32).
+The hosted tier pairs two verified Rhenium modules (`std/io.rhn`, `std/os.rhn`)
+with a C11 shim (`runtime/rhenium_os.c`, compiled with
+`-std=c11 -Wall -Wextra -Wpedantic -Werror` on POSIX and experimental Win32
+MinGW64).
 
 ### `std.io` (`std/io.rhn`)
 
@@ -211,7 +229,7 @@ qualified constructor (`OpenResult.ok(f)`) rather than shorthand `.ok(f)`.
 
 With GNU Make (`Makefile`):
 
-- Core-only programs link `build/lib/librhenium_std_core.a` (interfaces in
+- Freestanding programs link `build/lib/librhenium_std_core.a` (interfaces in
   `build/std/ifaces/`) with no OS runtime dependency.
 - Hosted programs additionally link `build/lib/librhenium_std_hosted.a` and
   `build/lib/librhenium_os_runtime.a` (`runtime/rhenium_os.c`).

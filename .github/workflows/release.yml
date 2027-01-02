@@ -219,7 +219,7 @@ jobs:
             fi
             echo "  LC_BUILD_VERSION minos=$minos (OK <= 15.0)"
           done
-          test -f "$STAGE/share/rhenium/std/ifaces/std.core.fmt.rhi"
+          test -f "$STAGE/share/rhenium/std/ifaces/std.fmt.rhi"
           test -f "$STAGE/lib/rhenium/librhenium_std_core.a"
           cp LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md GOVERNANCE.md README.md "$STAGE/share/doc/rhenium/"
 
@@ -251,7 +251,7 @@ jobs:
               test -s "$SMOKE/binary_search_rv64.o"
               printf "%s\n" \
                 "module macos_std_smoke;" \
-                "import std.core.fmt;" \
+                "import std.fmt;" \
                 "pub u64 parse_or_zero(const u8[] s) {" \
                 "    match fmt.parse_u64(s) {" \
                 "        .ok(v) => {" \
@@ -700,7 +700,7 @@ jobs:
               # Verify installed std/ interfaces are discovered automatically with zero -I flags.
               Set-Content -LiteralPath "$smoke\std_smoke.rhn" -Encoding Ascii -Value @(
                 'module win_std_smoke;',
-                'import std.core.fmt;',
+                'import std.fmt;',
                 'pub u64 parse_or_zero(const u8[] s) {',
                 '    match fmt.parse_u64(s) {',
                 '        .ok(v) => {',
@@ -715,7 +715,7 @@ jobs:
               Push-Location $smoke
               try {
                 & "$binDir\rheniumc.exe" --check "$smoke\std_smoke.rhn"
-                if ($LASTEXITCODE -ne 0) { throw 'rheniumc zero--I import std.core.fmt check failed' }
+                if ($LASTEXITCODE -ne 0) { throw 'rheniumc zero--I import std.fmt check failed' }
               } finally {
                 Pop-Location
               }
@@ -842,8 +842,8 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $installBin 'rheniumc.exe'))) {
             throw "MSI did not install rheniumc.exe into $installBin"
           }
-          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'std\ifaces\std.core.fmt.rhi'))) {
-            throw "MSI did not install std\ifaces\std.core.fmt.rhi into $installRoot\std\ifaces"
+          if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'std\ifaces\std.fmt.rhi'))) {
+            throw "MSI did not install std\ifaces\std.fmt.rhi into $installRoot\std\ifaces"
           }
           if (-not (Test-Path -LiteralPath (Join-Path $installRoot 'lib\rhenium\librhenium_std_core.a'))) {
             throw "MSI did not install librhenium_std_core.a into $installRoot\lib\rhenium"

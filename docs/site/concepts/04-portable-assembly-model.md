@@ -61,7 +61,7 @@ Rhenium has no garbage collector, unwinder, scheduler, or language support libra
 | Language / Library Feature Used | Linux x86-64 `nm -u` | Linux AArch64 `nm -u` | Notes |
 | --- | --- | --- | --- |
 | Pure arithmetic, slices, portable SIMD (`u8x16`), `secret`, `export c` | *(empty — 0 symbols)* | *(empty — 0 symbols)* | 100% freestanding native objects |
-| Bulk byte copy / fill (`std.core.span`, `std.core.buf`) | `memcpy`, `memset` (`memmove`) | `memcpy`, `memset` (`memmove`) | Standard freestanding LLVM builtins (same as `-ffreestanding` C) |
+| Bulk byte copy / fill (`std.span`, `std.buf`) | `memcpy`, `memset` (`memmove`) | `memcpy`, `memset` (`memmove`) | Standard freestanding LLVM builtins (same as `-ffreestanding` C) |
 | `float16` arithmetic | `__extendhfsf2`, `__truncsfhf2` | *(empty — 0 symbols)* | Compiler-rt / libgcc soft-half helpers on generic x86-64 |
 | `float128` arithmetic & 128-bit division | `__addtf3`, `__multf3`, `__udivti3` | `__addtf3`, `__multf3`, `__udivti3` | Standard compiler-rt / libgcc helpers |
 | Float math without generic HW instruction (`floor`, `round`, `vfma`) | `floor`, `round`, `fmaf` | *(empty for `floor`)* | `libm` calls on generic SSE2 (`frintm` is native on AArch64) |

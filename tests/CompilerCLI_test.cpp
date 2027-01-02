@@ -91,6 +91,24 @@ namespace
 		if (access(pinned.c_str(), X_OK) == 0)
 			return pinned;
 #endif
+		if (const char* env = std::getenv(cxx ? "RHENIUM_CXX" : "RHENIUM_CC");
+		    env != nullptr && env[0] != '\0' && access(env, X_OK) == 0)
+			return env;
+		if (cxx)
+		{
+			if (const char* cc = std::getenv("RHENIUM_CC"); cc != nullptr && cc[0] != '\0')
+			{
+				const std::string cc_str(cc);
+				if (cc_str.size() >= 5 && cc_str.compare(cc_str.size() - 5, 5, "clang") == 0)
+				{
+					const std::string sibling = cc_str + "++";
+					if (access(sibling.c_str(), X_OK) == 0)
+						return sibling;
+				}
+			}
+			if (access("/usr/bin/clang++", X_OK) == 0)
+				return "/usr/bin/clang++";
+		}
 		const char* const system = cxx ? "/usr/bin/g++" : "/usr/bin/cc";
 		return access(system, X_OK) == 0 ? system : cxx ? "c++" : "cc";
 	}
@@ -2654,10 +2672,18 @@ i32 main() {
 						"pub u64 f2(u64 x){return x;}\n"
 						"pub u64 f3(u64 x){return x;}\n"
 					);
-					const fs::path    err_file = temp.Path() / "ulimit_v_json.err";
-					const std::string shell_cmd =
-						"(ulimit -c 0; ulimit -s 8192; ulimit -v 57344; exec '"
-						+ std::string(rheniumc_bin) + "' --check --diagnostics=json '"
+					std::error_code   sz_ec;
+					const auto        bin_bytes = fs::file_size(rheniumc_bin, sz_ec);
+					const std::uint64_t bin_kib =
+						sz_ec ? 0u : static_cast<std::uint64_t>((bin_bytes + 1023u) / 1024u);
+					// Static-LLVM binaries map ~60-120 MiB of ELF segments before main();
+					// keep ~56 MiB headroom above the binary image so worker thread stacks
+					// still hit ENOMEM and exercise graceful serial fallback.
+					const std::uint64_t vmem_kib = (bin_kib > 16384u) ? (bin_kib + 57344u) : 57344u;
+					const fs::path      err_file = temp.Path() / "ulimit_v_json.err";
+					const std::string   shell_cmd =
+						"(ulimit -c 0; ulimit -s 8192; ulimit -v " + std::to_string(vmem_kib)
+						+ "; exec '" + std::string(rheniumc_bin) + "' --check --diagnostics=json '"
 						+ multi_fn_src.string() + "') >/dev/null 2>'" + err_file.string() + "'";
 					const int         st   = std::system(shell_cmd.c_str());
 					const int         rc5  = WIFEXITED(st) ? WEXITSTATUS(st) : -1;

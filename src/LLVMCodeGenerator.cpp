@@ -12,6 +12,11 @@
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
+#if defined(__has_include)
+#if __has_include(<llvm/Config/llvm-config.h>)
+#include <llvm/Config/llvm-config.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -7929,7 +7934,11 @@ namespace Rhenium
 									break;
 								}
 								const LLVMOpcode top = LLVM().LLVMGetInstructionOpcode(term);
+#if defined(LLVM_VERSION_MAJOR) && LLVM_VERSION_MAJOR >= 23
+								if (top != LLVMUncondBr && top != LLVMCondBr && top != LLVMSwitch)
+#else
 								if (top != LLVMBr && top != LLVMSwitch)
+#endif
 								{
 									ok = false;
 									break;

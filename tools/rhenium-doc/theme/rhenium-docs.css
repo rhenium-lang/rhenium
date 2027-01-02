@@ -753,6 +753,33 @@ thead th {
   margin-inline: auto;
 }
 
+@media (max-width: 640px) {
+  .rhn-diagram svg {
+    min-width: 620px;
+  }
+  .rhn-article h1,
+  .rhn-article h2,
+  .rhn-article h3 {
+    overflow-wrap: break-word;
+  }
+  .rhn-article :not(pre) > code {
+    overflow-wrap: anywhere;
+  }
+  .rhn-article table :not(pre) > code {
+    overflow-wrap: break-word;
+  }
+  .rhn-article .katex-display {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .rhn-sym-card,
+  .rhn-sym-sig {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
 /* Structured API & Builtin Reference Cards */
 .rhn-api {
   margin-block: 32px 40px;

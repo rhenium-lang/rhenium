@@ -98,9 +98,10 @@ See [proofs.md](proofs.md) for the current fact domain and obligations.
 ## LLVM backend
 
 `rhenium_codegen` uses the LLVM C API (LLVM 19–22). LLVM headers are resolved
-by `Makefile` (`LLVM_CONFIG` / `LLVM_INCDIR`); the executable resolves the shared
-library at runtime. Set `RHENIUM_LLVM_LIBRARY` to an exact library path when a
-non-default installation is required.
+by `Makefile` (`LLVM_CONFIG` / `LLVM_INCDIR`). Under default source builds
+(`STATIC_LLVM=0`), the executable loads the shared `libLLVM` library at runtime
+(set `RHENIUM_LLVM_LIBRARY` to an exact path when a non-default installation is
+required); release builds use `STATIC_LLVM=1` to link LLVM statically.
 
 The backend:
 
@@ -145,7 +146,7 @@ The backend:
 - verifies the module with LLVM, runs LLVM's `default<O2>` middle-end pass
   pipeline when optimization is enabled, re-verifies, and—when
   `--verify-translation` is enabled—validates pre-opt against post-`-O2` IR via
-  `:rhenium_translation_validator` (structural safety invariants, formal
+  the built-in translation validator (`TranslationValidator.cpp`, checking structural safety invariants, formal
   Alive2 poison/UB SMT refinement checks, exact 1..128-bit differential
   interpretation, or optional external `alive-tv`) before emitting an object.
 
@@ -156,11 +157,9 @@ without extra flags.
 `float128` arithmetic remains LLVM `fp128` all the way through object emission.
 LLVM may select target instructions or compiler-runtime helper calls, and the
 native compiler driver supplies those helpers while linking. Rhenium does not
-currently carry a parallel software binary128 implementation. If a future
-freestanding target lacks compatible helpers, the repository's `quad`
-implementation is a candidate source to copy and adapt into that target
-runtime; it must not become a compiler-side C++ dependency or a second set of
-constant-folding semantics.
+currently carry a parallel software binary128 implementation. A freestanding target without platform compiler-rt/libgcc `fp128` helpers must
+supply those standard binary128 helper symbols in its own runtime rather than
+relying on compiler-side software emulation.
 
 Runtime array ownership is represented in the backend's lexical scope stack,
 separately from ordinary scalar locals. `return`, `break`, `continue`, and
@@ -188,8 +187,8 @@ target; object-only cross compilation does not invoke a host linker.
 Because Rhenium compiles verified modules directly to relocatable native objects
 without a garbage collector, unwinder, or language support library, pure kernels
 using integer arithmetic, slices, endian/bit builtins, integer SIMD operations,
-and `secret` constant-time primitives (such as `read_be32`, `adler32`,
-`binary_search`, and `ct_select`) cross-compile to freestanding 64-bit ELF
+and `secret` constant-time primitives (such as example kernels `read_be32`, `adler32`, `binary_search`, and the
+`ct_select` builtin) cross-compile to freestanding 64-bit ELF
 targets with zero undefined external symbols (`nm -u` empty):
 
 - `aarch64-none-elf` (AAPCS64, 64-bit ARM bare-metal ELF)
@@ -204,15 +203,15 @@ targets with zero undefined external symbols (`nm -u` empty):
   for interrupt-safe kernel/firmware stacks)
 
 Pair `--target=<triple>` with `--no-abort-alloc`, `--max-stack-bytes=<N>`,
-`--minimal-tcb`, `--emit-obj`, `--emit-header`, and `--emit-certificate` to
-produce auditable firmware objects:
+`--emit-obj`, `--emit-header`, and `--emit-certificate` (kernel-only elementary
+witnesses by default) to produce auditable firmware objects:
 
 ```bash
 rheniumc -O2 --target=aarch64-none-elf \
-  --no-abort-alloc --max-stack-bytes=256 --minimal-tcb \
+  --no-abort-alloc --max-stack-bytes=256 \
   --emit-obj=kernels.o --emit-header=kernels.h --emit-certificate=kernels.rhcert \
   kernels.rhn
-rhenium-verify-cert --minimal-tcb kernels.rhcert
+rhenium-verify-cert kernels.rhcert
 ```
 
 Note the scope of each guarantee:
@@ -260,9 +259,10 @@ remains true only for successful executable output.
 For executable or shared output, the driver writes a private temporary PIC
 object, launches a C compiler driver with `posix_spawnp`, waits for it, reports
 a driver diagnostic on failure, and removes the object. Shared output adds
-`-shared`. `RHENIUM_CC` overrides the linker driver. Otherwise the pinned
-system Clang is preferred, followed by `/usr/bin/clang` and then `clang` on
-`PATH`.
+`-shared`. `RHENIUM_CC` overrides the linker driver. Otherwise the driver checks a
+compile-time pinned `clang` (when configured), followed by `/usr/bin/clang`,
+`clang`, `/usr/bin/cc`, `cc`, `/usr/bin/gcc`, and `gcc` on Unix (on Windows:
+`clang`, `gcc`, then `cc` on `PATH`).
 
 Static-library output invokes `llvm-ar rcs` (or `RHENIUM_AR`) on the private
 object. It builds a temporary archive beside the destination and renames it
@@ -298,17 +298,15 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--emit-obj` / `--emit-obj=PATH`: emit an object without linking;
 - `--emit-interface` / `--emit-interface=PATH`: emit a binary `.rhi` interface;
 - `--emit-certificate` / `--emit-certificate=PATH`: emit a binary `.rhcert`
-  proof certificate verifiable offline by `rhenium-verify-cert` (defaults to
-  100% kernel-only `--minimal-tcb` witnesses unless `--allow-prover-steps` is
-  also passed);
-- `--minimal-tcb` (legacy alias `--strict-kernel`): require 100% elementary
-  kernel-verified witnesses (reject all fallback `DomainStep`s; enabled by
-  default when emitting a certificate, and default in `rhenium-verify-cert`);
+  proof certificate verifiable offline by `rhenium-verify-cert` (enforces
+  100% elementary kernel-verified witnesses by default unless
+  `--allow-prover-steps` is also passed; compatibility aliases `--minimal-tcb`
+  and `--strict-kernel` remain accepted);
 - `--allow-prover-steps`: opt in to prover-trusted `DomainStep` witnesses when
   emitting (`rheniumc`) or inspecting partial (`rhenium-verify-cert`)
   certificates;
 - `--emit-header` / `--emit-header=PATH`: generate a C/C++ declaration header;
-- `--checked-exports`: emit defensive `<sym>_checked(...)` C-boundary wrappers
+- `--checked-exports`: emit guarded `<sym>_checked(...)` C-boundary wrappers
   (and declarations in `--emit-header`) validating nullability, alignment,
   slice size/address overflow, pairwise overlap, type refinements/enums/bools/invariants,
   and `requires` clauses before calling each proved `export c` kernel;
@@ -330,13 +328,13 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
   `float_to_int`, `enum`, `requires`, `ensures`, `assert`, `invariant`,
   `decreases`), frontend `secret` type-presence status, witness tier breakdown
   (`interval`, `farkas`, `rup`, `float`, `enum`, `const`, `domain_step`, plus
-  Tier-2 SMT activity and function cache hit/miss), `--minimal-tcb` status,
+  Tier-2 SMT activity and function cache hit/miss), kernel-only verification status,
   proof eligibility (`codegen_eligible`) vs. actual codegen completion
   (`codegen_succeeded`), and post-codegen confirmation of
   `0 compiler-inserted runtime bounds checks` in proved kernel bodies
   (`kernel_runtime_bounds_checks: 0` when codegen succeeds, `null` in
   `--check` or on failure, noting `--checked-exports` C-boundary wrappers
-  separately when enabled); works with `--check`, `--emit-obj`, `--minimal-tcb`,
+  separately when enabled); works with `--check`, `--emit-obj`, `--emit-certificate`,
   and `--proof-cache-dir` without affecting emitted objects or proof soundness;
 - `--explain-codegen[=text|json]`: print a read-only per-function post-opt LLVM
   IR summary to stderr showing optimization level, target triple, effective ABI
@@ -363,7 +361,10 @@ rheniumc [OPTIONS] INPUT.rhn [MORE.rhn|OBJ.o|LIB.a ...]
 - `--no-abort-alloc`: forbid bare infallible `T[n] buf;` runtime arrays;
 - `--max-stack-bytes=N`: enforce static call-graph worst-case stack budget;
 - `--verify-translation` / `--translation-validator=builtin|alive-tv`: run
-  Alive2-style pre-opt vs post-`-O2` LLVM IR translation validation;
+  Alive2-style pre-opt vs post-`-O2` LLVM IR translation validation (pair with
+  `--require-formal-tv` to forbid structural-only fallback or
+  `--require-exact-formal-tv` to require exact formal `QF_BV`/`QF_AUFBV`
+  refinement for every function);
 - `-g`, `--debug-info`: emit DWARF debug information;
 - `-O0` / `-O2`: select backend optimization.
 

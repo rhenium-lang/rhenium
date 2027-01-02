@@ -11,7 +11,7 @@ Rhenium gives you **portable, bounds-proved SIMD types** (`u8x16`, `u8x32`, `u32
 
 ## Portable 128-Bit Vector Operations
 
-All 128-bit vector types compile cleanly to SSE2 on x86-64 and NEON on AArch64 without requiring special CPU feature guards. Every `vload_bytes` and `vstore_bytes` call carries a compile-time bounds obligation checking that `off + sizeof(Vec) <= slice.len`:
+All 128-bit vector types compile cleanly to baseline SSE2 on x86-64 and NEON on AArch64 without requiring special CPU feature guards for baseline operations (`vpshufb` uses SSSE3 on x86-64). Every `vload_bytes` and `vstore_bytes` call carries a compile-time bounds obligation checking that `off + sizeof(Vec) <= slice.len`:
 
 ```rhenium check
 module tut.simd_portable;
@@ -50,7 +50,7 @@ requires buf.len <= 16_777_216
 ```
 
 > [!NOTE]
-> Vector arithmetic in Rhenium follows the same rule as scalar arithmetic: lane-wise `+`, `-`, `*` inside a `wrapping { ... }` block use modular lane wraparound (`paddb`, `psubb`, `vadd.i8`), while `vadd_sat` and `vsub_sat` emit hardware saturating arithmetic (`paddusb`, `uqadd`).
+> Vector arithmetic in Rhenium follows the same rule as scalar arithmetic: lane-wise `+`, `-`, `*` inside a `wrapping { ... }` block use modular lane wraparound (`paddb`, `psubb`, `add v.16b`), while `vadd_sat` and `vsub_sat` emit hardware saturating arithmetic (`paddusb`, `uqadd`).
 
 ## Lane Shuffles, Masks, and Horizontal Reductions
 

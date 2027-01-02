@@ -1,6 +1,6 @@
 # Rhenium language specification
 
-Status: implemented language reference for Rhenium 0.2.
+Status: implemented language reference for Rhenium v0.1.
 
 This document describes the syntax and semantics accepted by `rheniumc`.
 
@@ -812,8 +812,8 @@ import core.util as u;     // binds explicit alias `u`
 ```
 
 - Top-level declarations are module-private by default. Prefixing a function,
-  `spec`, `lemma`, `struct`, `consume struct`, `union`, `enum`, or `const`
-  global with `pub` exports it into the module's binary `.rhi` interface
+  `spec`, `lemma`, `type`, `struct`, `consume struct`, `union`, `enum`, or
+  `const` global with `pub` exports it into the module's binary `.rhi` interface
   (orthogonal to foreign `export c` / `export c++`). Public signatures cannot
   expose private types.
 - Imported types and symbols are referenced qualified as `alias.Type`,
@@ -873,8 +873,10 @@ It does not inspect object representation or type-pun through a union.
 Rhenium provides first-class verified primitives for portable vectorization,
 low-level bit/carry/CLMUL arithmetic, runtime ISA multi-versioning, and
 constant-time cryptography—all usable outside `unsafe { ... }` blocks and
-lowering directly to native x86-64 (SSE2/SSSE3/AVX2/AVX-512/PCLMULQDQ/BMI2)
-and AArch64 (NEON/PMULL/SHA2/RBIT) hardware instructions:
+lowering to native x86-64 (SSE2/SSSE3/AVX2/AVX-512/PCLMULQDQ/BMI2),
+AArch64 (NEON/PMULL/SHA2/RBIT), and RISC-V (RV64) hardware instructions
+(floating-point builtins without a baseline hardware instruction, such as
+`vfma` without FMA, may lower to standard `libm` calls like `fmaf`):
 
 - **Fixed-width SIMD vectors and masks**: `{u8,i8}x{8,16,32,64}`,
   `{u16,i16}x{4,8,16,32}`, `{u32,i32,f32}x{2,4,8,16}`, `{u64,i64,f64}x{2,4,8}`,
@@ -1034,8 +1036,10 @@ Implemented and tested end to end:
   budgets (`stack_limit N` and `--max-stack-bytes=N`), local/returned/aggregate
   slices, half-open sub-slices (`seq[start..end]`) with lexical lifetime/escape
   proofs, `noalias`, `out`, and linear `consume` parameters;
-- explicit `unsafe { ... }` blocks quarantining raw pointers (`*p`, `p[i]`,
-  `&x`, `raw_ptr`, `null`) and `extern unsafe` C calls, paired with standalone
+- explicit `unsafe { ... }` blocks quarantining raw pointer operations (`*p`,
+  `p[i]`, `&x`, `raw_ptr`, pointer arithmetic) and `extern unsafe` C calls
+  (raw pointer types `T*` and comparisons with `null` remain permitted outside
+  `unsafe`), paired with standalone
   `rhenium-c-import` target-stamped `.rhi` bindings;
 - local mutable and `const` declarations, contextual and typed compound
   literals (`{ .x = 1 }` / `Point{ ... }`), all augmented assignments,

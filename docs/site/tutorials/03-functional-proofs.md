@@ -119,11 +119,11 @@ ensures forall (usize k in 0 .. dst.len) dst[k] == src[k]
 
 ## Emitting and Checking `.rhcert` Proof Certificates
 
-Compilation fails if any required obligation remains unproved; passing `--minimal-tcb` removes the prover from your trusted computing base by requiring elementary `ProofKernel` witnesses for every obligation (modules that rely on quantified or `spec`-heavy proofs stay in default mode, while arithmetic and bounds modules such as `examples/gcd.rhn` certify directly under `--minimal-tcb`):
+Compilation fails if any required obligation remains unproved. Emitting a `.rhcert` certificate enforces kernel-only elementary witnesses by default, removing proof search from your trusted computing base (modules whose proofs rely on prover-trusted `DomainStep` witnesses require `--allow-prover-steps` for partial certificates):
 
 ```bash
-rheniumc --check --minimal-tcb --emit-certificate=proof.rhcert examples/gcd.rhn
-rhenium-verify-cert --minimal-tcb proof.rhcert
+rheniumc --check --emit-certificate=proof.rhcert examples/gcd.rhn
+rhenium-verify-cert proof.rhcert
 ```
 
-In `--minimal-tcb` mode, every proof obligation must produce an elementary witness checked by Rhenium's isolated `ProofKernel` (using Farkas linear-programming certificates and interval/congruence checks). See **[Proof Kernel & TCB Boundaries](../concepts/02-proof-kernel-and-tcb.html)** for the full mathematical formulation.
+Every proof obligation in the exported certificate carries an elementary witness checked offline by Rhenium's isolated `ProofKernel` (using Farkas linear-programming certificates, RUP proofs, and interval/congruence checks). See **[Proof Kernel & TCB Boundaries](../concepts/02-proof-kernel-and-tcb.html)** for the full mathematical formulation.

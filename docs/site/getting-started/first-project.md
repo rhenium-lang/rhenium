@@ -155,4 +155,4 @@ rheniumc --check \
   ringbuf.rhn
 ```
 
-Unchanged verification conditions reuse cached results, keeping incremental verification fast even on multi-thousand-line codecs.
+Unchanged verification conditions reuse cached SMT verdicts (`--proof-cache=PATH`). For per-function incremental caching across entire builds, pass `--proof-cache-dir=DIR` (`.rhfn` cache files keyed by canonical function IR, callee contracts, and compiler options).

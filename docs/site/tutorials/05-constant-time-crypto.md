@@ -7,7 +7,7 @@ section: Tutorials
 
 Timing side channels turn mathematically strong ciphers into broken implementations: a single secret-dependent branch, cache-line table lookup, variable-time division, or compiler-inserted `cmov`-to-branch optimization can leak key bits across cores or over a network.
 
-Rhenium enforces constant-time discipline **in the type system and IR**: qualifying a type with `secret` statically forbids every operation that leaks information through control flow, memory addresses, or data-dependent instruction latency.
+Rhenium enforces constant-time discipline **in the source type system and LLVM IR**: qualifying a type with `secret` statically forbids secret-dependent control flow, memory indexing, shifts, and division (backend instruction selection and CPU microarchitecture remain outside this model).
 
 ## What `secret` Permits and Forbids
 
@@ -16,7 +16,7 @@ Rhenium enforces constant-time discipline **in the type system and IR**: qualify
 | Bitwise ops (`&`, `|`, `^`, `~`), shifts/rotations with public counts | Allowed | Constant-latency ALU instructions |
 | Add/sub/mul, `mul_wide_u64`, `addc_u64`, `subb_u64` | Allowed | Constant-time on modern 64-bit x86-64 / AArch64 cores (older 32-bit/embedded cores may have variable-latency multipliers) |
 | SIMD lane arithmetic & `vshuffle` (`secret u32x4`, `secret u32x8`) | Allowed | Fixed-lane vector ops |
-| Branchless `ct_select(cond, a, b)` | Allowed | Lowers via opaque barrier preventing LLVM branch folding |
+| Branchless `ct_select(cond, a, b)` | Allowed | Lowers via opaque barrier preventing LLVM IR branch folding (scalars up to 64 bits, `bool`, and SIMD masks; wider scalars use bitwise masking) |
 | `if (s)`, `while (s)`, `s ? a : b`, `match (s)` | **Rejected** | Secret-dependent control flow |
 | `arr[s]`, `s_buf[secret_idx]` | **Rejected** | Secret-dependent cache-line access |
 | `a / s`, `a % s`, `a << s`, `a >> s` | **Rejected** | Variable-latency divider / secret shift |
@@ -29,7 +29,7 @@ To compare two 16-byte authentication tags without leaking the first differing b
 ```rhenium check
 module tut.ct_mac;
 
-/// Return `true` iff `expected` and `actual` match, without timing leaks.
+/// Return `true` iff `expected` and `actual` match without secret-dependent branches.
 pub bool ct_verify_tag16(const secret u8[] expected, const u8[] actual)
 requires expected.len == 16
 requires actual.len == 16

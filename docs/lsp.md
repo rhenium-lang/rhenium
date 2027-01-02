@@ -12,9 +12,8 @@ rhenium-lsp
 
 The repo-local [VS Code extension](../tools/vscode-rhenium/README.md)
 connects this protocol surface to `.rhn` documents and prefers the server
-installed on `PATH` (or configured via `rhenium.serverPath`). Building
-that target does not install it; see [tooling.md](tooling.md) for install and
-same-version reinstall commands.
+installed on `PATH` (or configured via `rhenium.serverPath`). Building `rhenium-lsp` does not install it into your `PATH`; see
+[building.md](building.md) for `make install` commands.
 
 The executable speaks framed LSP messages on stdin/stdout. Logs and protocol
 payloads are never mixed.
@@ -34,7 +33,8 @@ The server advertises only handlers it implements:
 - completion, with `.` as a trigger character.
 
 It does not advertise incremental edits, code actions, semantic tokens, or
-workspace-wide indexing.
+background workspace-wide indexing (cross-file module imports are resolved on
+demand from `.rhi` interfaces and sibling `.rhn` files).
 
 ## Document analysis
 
@@ -119,9 +119,10 @@ and each message is limited to 2048 bytes.
 
 ## Symbols and navigation
 
-The symbol index records functions, globals, enums and enum cases, parameters,
-local bindings, range-`for` variables, C-style `for` initializer bindings, and
-function-local labels. Declaration
+The symbol index records functions, structs and fields, unions and variants,
+enums and enum cases, type aliases, globals, parameters, local bindings,
+range-`for` variables, C-style `for` initializer bindings, `///` doc comments,
+and function-local labels. Declaration
 name spans are stored separately from whole declarations, allowing document
 symbols, selections, hover ranges, definition locations, and rename
 preparation to underline the identifier itself. A `goto` reference resolves to
@@ -132,9 +133,11 @@ parameter or local identity used elsewhere.
 
 Resolution follows lexical scope and declaration order. References and rename
 are tied to the resolved symbol identity, so two equal spellings in different
-scopes are not conflated. Current definition/reference/rename operations are
-same-document operations; rename returns one `WorkspaceEdit` entry for that
-document. Invalid identifiers and hosted/type builtins cannot be renamed.
+scopes are not conflated. Hover and Go-to-Definition resolve both local declarations and imported
+`.rhi`/`.rhidoc`/sibling `.rhn` symbols; references and public-symbol rename
+resolve within the active document and across open caller documents (closed
+workspace files on disk are not indexed; rename returns a `WorkspaceEdit`
+covering all affected open documents). Invalid identifiers and hosted/type builtins cannot be renamed.
 
 Hover reports exact declarations and types for source symbols. It also covers
 the canonical hosted functions, `bool`, `void`, `usize`, `isize`,

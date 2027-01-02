@@ -10,7 +10,7 @@ documented separately in [C and C++ exports](foreign-exports.md).
 
 The C frontend runs once when a binding `.rhi` interface is generated, never
 during ordinary `.rhn` compilation or `rhenium-lsp` updates. `rhenium-c-import`
-loads `libclang.so` dynamically via `dlopen`, keeping `rheniumc` and
+loads `libclang` (`libclang.so` on Linux, `libclang.dylib` on macOS) dynamically via `dlopen`, keeping `rheniumc` and
 `rhenium-lsp` free of any `libclang` dependency:
 
 ```text
@@ -22,7 +22,7 @@ c_api spec + headers + allowlist + target triple + sysroot + defines
                     +-----------+-----------+
                     |                       |
                     v                       v
-      target-stamped .rhi v2         optional companion C shim
+      target-stamped .rhi v7         optional companion C shim
    (opaque structs, extern unsafe,     object (--shim-obj) and
     enums, aliases, link metadata)        -l<lib> metadata
                     |
@@ -134,6 +134,6 @@ end to end with POSIX `opendir` / `readdir` / `closedir`:
 
 ## References
 
-- [Clang LibTooling](https://releases.llvm.org/20.1.0/tools/clang/docs/LibTooling.html)
+- [Clang `libclang` C API](https://clang.llvm.org/doxygen/group__CINDEX.html)
 - [Linux `readdir(3)`](https://man7.org/linux/man-pages/man3/readdir.3.html)
 - [Microsoft x64 calling convention](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)

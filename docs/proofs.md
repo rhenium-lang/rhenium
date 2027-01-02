@@ -281,8 +281,9 @@ the enclosing condition. For example, `value < 0` is rejected when `value` has
 type `u32`; its declared range begins at zero. Contradictions with facts from an
 enclosing branch are rejected in the same way.
 
-The prover has no special fact-introduction statement. Runtime facts arise from
-the same branches that govern execution.
+Ordinary branch conditions introduce runtime path facts automatically; when a
+proof needs an intermediate step or inductive helper, use `assert` checkpoints
+and `lemma` declarations (each proved statically, emitting zero runtime code).
 
 The same relational state proves unsigned subtraction after an early exit:
 
@@ -329,7 +330,7 @@ most `floor(n / 2)`. For `u32`, `selected` is therefore at most
 On a 64-bit target, the corresponding `u32` array byte extent also fits
 `usize`; a narrower target must prove its separate allocation-size obligation.
 
-Phase 2 derives this relation generically. The helper summary contributes
+Tier 1 derives this relation generically. The helper summary contributes
 `selected <= k` and `selected <= n - k`; affine normalization combines them
 with the checked relation for `n - k`, the contract `k <= n`, and the declared
 `u32` domain. `selected + 1`, the nonzero captured array length,
@@ -407,7 +408,7 @@ strings, and AST addresses do not participate. Calls through `out`, wrapping
 subtraction, increasing assignments, and unrecognized writes invalidate the
 dependent terms conservatively.
 
-For one static backedge, Phase 2 also records uniform checked constant-step
+For one static backedge, Tier 1 also records uniform checked constant-step
 updates. Two unsigned cursors that both start at zero and advance by fixed
 positive amounts on every path gain a scaled affine equality, exact quotient
 forms, and modular spacing. This proves the `3:4` encode and `4:3` decode cursor
@@ -421,8 +422,8 @@ The recurrence recognizer is deliberately conservative. Multiple backedges,
 conditional or unequal updates, wrapping updates, nonzero starting points, and
 nonlinear recurrences are not inferred. The ordinary proof can still succeed
 from condition/contract facts or an explicit additional `invariant`; otherwise
-the obligation fails closed. Phase 3 is a fallback for harder verification
-conditions, not a prerequisite for the Phase 2 recurrence fast path.
+the obligation fails closed. Tier 2 SMT is a fallback for harder verification
+conditions, not a prerequisite for the Tier 1 recurrence fast path.
 
 A loop condition is negated only on its normal condition-false exit. Every
 `break` records the facts on that exact edge, and the post-loop state joins the
@@ -461,8 +462,9 @@ permission to emit IR or an object.
 
 ## No general borrow checker
 
-Rhenium does not impose affine types, lifetime parameters, or Rust-style
-mutation rules on ordinary slices. At every safe-language call, however, each
+Rhenium does not impose lifetime parameters or Rust-style borrow rules on
+ordinary slices (linear `consume struct` handles are opt-in for resources that
+must be finalized exactly once). At every safe-language call, however, each
 `noalias` argument must have a statically disjoint origin from every other
 memory argument. Distinct local owners, distinct globals, and disjointness
 propagated from an enclosing `noalias` parameter are accepted; repeated or
@@ -520,11 +522,13 @@ default `20000`, never wall-clock timeouts).
 
 Supported `--smt-solver` backends:
 
-- `builtin` (default): zero-dependency exact arbitrary-precision `QF_LIA` solver
-  combining Dutertre–de Moura Simplex, Branch-and-Bound integer splitting,
-  DPLL(T) disjunctive case splitting, positive-constant `div`/`mod` encoding,
-  sound small-domain exhaustive verification, and concrete counterexample
-  probing/polishing.
+- `auto` (default): uses `RHENIUM_SMT_SOLVER` when set, otherwise `rhenium`.
+- `rhenium`: built-in zero-dependency in-process SMT solver written in verified
+  Rhenium (`src/smt/*.rhn`), covering CDCL SAT, `QF_BV` (1..128-bit), `QF_LIA`,
+  restricted `QF_NIA`, `QF_UF`, `QF_AUFBV`, `QF_AUFLIA`, and bounded
+  `ForallRange` quantifiers—with every `UNSAT` refutation checked by
+  `SmtProofChecker` and every `SAT` counterexample evaluated by
+  `EvaluateSmtQueryModel`.
 - `z3`, `cvc5`, `bitwuzla`, or an explicit executable path: external SMT-LIB2
   process driver enforcing `:rlimit` and parsing `(get-model)` assignments.
 - `none`: disables Tier-2 fallback so only Tier-1 abstract interpretation runs.
@@ -544,7 +548,7 @@ setting `RHENIUM_PROOF_CACHE=DIR`; passing a directory path to
 `RHENIUM_PROOF_CACHE=` empty disables disk caching) enables the persistent
 content-addressed per-function proof cache (`.rhfn` files keyed by the full
 SHA-256 of canonical per-function `VerificationIR`, transitive callee
-contracts, compiler version, proof options, `--minimal-tcb`, and target
+contracts, compiler version, proof options, kernel-checking mode, and target
 triple). Only elementary proofs (`domain_step=0`) are persisted to `.rhfn`;
 every cache hit is replayed live through `VerifyProofCertificate` against the
 current module and preserves full `--emit-certificate` output (failing closed
@@ -554,8 +558,8 @@ are never cached.
 ## Isolated proof-certificate checking kernel
 
 Every completed proof emits a structured certificate verified by an isolated
-checking kernel (`:rhenium_proof_kernel`, depending only on `:rhenium_source`
-and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
+checking kernel (`ProofKernel.cpp` / `librhenium_proof_kernel.a`, depending
+only on `Source.cpp` and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
 `SmtSolver`, `Parser`, `Semantics`, or LLVM). Before code generation begins,
 `VerifyProofCertificate` independently verifies:
 
@@ -566,21 +570,24 @@ and header-only `VerificationIR.h` with zero dependency on `VerificationProver`,
   `requires_clause` on calls to contracted callees and `raw_pointer_safety`
   outside `unsafe`) so the prover cannot silently omit an obligation;
 - witness-to-IR operation and target-type consistency checks;
-- exact 128-bit Farkas linear combinations, Branch-and-Bound integer splits,
-  DPLL(T) disjunction proof trees, and active-constraint-entailed small-domain
-  refutations extracted from `SmtSolver`;
+- checked 128-bit Farkas linear combinations (with exact 320-bit signed
+  two's-complement `WideInt320` accumulators for small-domain checks),
+  Branch-and-Bound integer splits, DPLL(T) disjunction proof trees, RUP SAT
+  refutations, and active-constraint-entailed small-domain refutations
+  (query-bound SMT refutations inside `SmtProofChecker` additionally use
+  512-bit checked `CheckBigInt` arithmetic);
 - exact 128-bit interval arithmetic, outward-rounded binary32/binary64 IEEE
   float-to-int rounding bounds, enum case membership, and constant-evaluation
   witnesses.
 
 Any obligation discharged solely by Tier-1 abstract interpretation without an
-elementary witness is recorded transparently as a named `DomainStep`. Passing
-`--emit-certificate[=PATH]` (or `--minimal-tcb`, legacy alias `--strict-kernel`)
-causes the prover to synthesize elementary Farkas/RUP/interval witnesses and
-instructs the kernel to reject any remaining `DomainStep` (pass
-`--allow-prover-steps` to opt out). `--emit-certificate[=PATH]` writes a
-SHA-256-authenticated binary `.rhcert` file (`"RCRT"` v1 + 32-byte SHA-256
-`ir_hash` + 32-byte SHA-256 trailer) that can be audited offline by the
+elementary witness is recorded transparently as a named `DomainStep`. Passing `--emit-certificate[=PATH]` causes the prover to synthesize elementary
+Farkas/RUP/interval witnesses and instructs the kernel to reject any remaining
+`DomainStep` by default (pass `--allow-prover-steps` to allow prover-trusted
+steps; `--minimal-tcb` and `--strict-kernel` remain accepted compatibility
+aliases). `--emit-certificate[=PATH]` writes a SHA-256 integrity-checked binary
+`.rhcert` file (`"RCRT"` v1 + 32-byte SHA-256 `ir_hash` + 32-byte unkeyed
+SHA-256 trailer) that can be audited offline by the
 standalone `rhenium-verify-cert FILE.rhcert` binary, which requires kernel-only
 witnesses by default (`domain_step=0`, printing
 `VERIFIED (kernel-only, 0 prover-trusted steps)`). Passing
@@ -588,28 +595,34 @@ witnesses by default (`domain_step=0`, printing
 `DomainStep` witnesses and prints
 `VERIFIED-PARTIAL (prover-trusted: N abstract-interpretation steps)`.
 
-**TCB boundary note:** `:rhenium_proof_kernel` independently verifies IR hash
-integrity, reachable obligation coverage, and the mathematical validity of
-every emitted witness (Farkas trees, intervals, float bounds, enum cases). It
-does not yet re-derive abstract-interpretation facts or VC premises from
-`VerificationIR` from scratch, so `VerificationIR` lowering and prover premise
-extraction remain part of the compiler TCB alongside the kernel. Similarly,
-built-in `--verify-translation` formally proves scalar arithmetic via SMT and
-tests scalar loops via differential execution while applying structural safety
-audits to memory/pointer/call functions (pass `--require-formal-tv` to forbid
-structural-only fallbacks or `--translation-validator=alive-tv` for full memory
-refinement).
+**TCB boundary note:** During kernel-only module-bound certificate verification
+(`--emit-certificate` without `--allow-prover-steps`), `ProofKernel`
+independently verifies IR hash integrity, reachable obligation coverage,
+operand bounds, control-flow path assumptions, witness provenance, and the
+mathematical validity of every emitted witness (Farkas trees, RUP proofs,
+intervals, float bounds, enum cases)—removing proof search and prover premise
+extraction from the TCB (plain builds and `--allow-prover-steps` runs still
+accept `DomainStep` records and keep `VerificationProver` inside the TCB). Frontend parsing, type/alias/`secret` checking,
+`VerificationIR` lowering, `ProofKernel` (28,467 LOC), `SmtProofChecker`
+(7,961 LOC), and LLVM remain inside the TCB. Built-in `--verify-translation`
+performs formal `QF_BV` and `QF_AUFBV` refinement checking (including
+byte-addressed memory operations on supported loop-free functions) alongside
+bounded differential execution and structural/ABI checks on loop-bearing
+functions (pass `--require-formal-tv` to forbid structural-only fallback,
+`--require-exact-formal-tv` to forbid differential fallback as well, or
+`--translation-validator=alive-tv` for external Alive2 cross-checking).
 
 ## Current limitations
 
 The prover remains bounded and auditable. Signed and unsigned 128-bit interval
-endpoints cover the full `i64.min..=u64.max` range, while truly wider integer
+endpoints cover the full `i64.min..=u64.max` range, while wider integer
 magnitudes beyond 64-bit source literals are handled conservatively. The
-built-in Tier-2 backend decides linear integer arithmetic (`QF_LIA`),
-positive-constant division/remainder, and small finite domains, while general
-nonlinear polynomial arithmetic (e.g., `x * y` with two unbounded variables) or
-uninterpreted array theories remain conservative unless discharged via explicit
-`assert` checkpoints, `lemma` calls, or an external SMT-LIB2 solver.
+built-in Tier-2 solver covers `QF_BV` (1..128-bit), `QF_LIA`, restricted
+`QF_NIA`, `QF_UF`, `QF_AUFBV`, `QF_AUFLIA`, and bounded `ForallRange`
+quantifiers under a deterministic step limit (`--smt-rlimit`), while general
+unbounded nonlinear polynomial arithmetic or complex quantified properties
+remain conservative unless decomposed via explicit `assert` checkpoints,
+`lemma` calls, or an external SMT-LIB2 solver.
 Failure to solve is a compile error, never permission to insert a hidden
 runtime check or unchecked LLVM operation.
 

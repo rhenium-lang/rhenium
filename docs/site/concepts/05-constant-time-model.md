@@ -45,11 +45,11 @@ A well-known pitfall in C cryptography is that LLVM's middle-end optimizer (`Sim
 Rhenium prevents middle-end branch re-introduction at the LLVM IR boundary:
 
 - **`ct_select(cond, a, b)`** sign-extends the `secret bool` condition to a full-width integer mask (`sext i1` to `iN`, or `i8` for `secret bool`), passes that mask through an opaque inline-assembly barrier (`asm sideeffect "", "=r,0"`) for scalar widths up to 64 bits, `bool`, and vector masks (wider scalar integers `> 64` bits use bitwise masking without the scalar inline-asm barrier), and blends the operands with bitwise `(a & mask) | (b & ~mask)`. Because the barrier makes the mask opaque to LLVM's IR optimizer, `SimplifyCFG` and `InstCombine` cannot fold `ct_select` back into a secret-dependent branch, and `--verify-translation` asserts that these inline-assembly barriers are preserved across `-O2`.
-- All `secret` vectors (`secret u32x4`, `secret u32x8`, `secret u32x16`) keep lane-level vector operations intact across `-O2`.
+- All `secret` vectors (`secret u32x4`, `secret u32x8`, `secret u32x16`) lower to lane-level vector IR operations rather than scalar secret-dependent branches (still inspect emitted machine assembly for production cryptography).
 
 ## Auditing `declassify(...)` Boundaries
 
-Because every transition from `Secret` back to `Public` must be spelled `declassify(...)`, security review of a cryptographic module reduces to inspecting the exact list of `declassify` sites:
+Because every transition from `Secret` back to `Public` must be spelled `declassify(...)`, source-level information-flow review can focus directly on the exact list of `declassify` sites (alongside inspecting generated assembly for target-specific backend/microarchitectural behavior):
 
 - **Ciphertext output**: public by definition after encryption with a fresh nonce.
 - **Authentication tag output**: public wire value emitted at the end of `aead_seal`.

@@ -9,7 +9,7 @@ Rhenium eliminates the C integer promotion rules and undefined behavior that mak
 
 ## Exact-Width Integers and Contextual Literals
 
-Rhenium provides signed and unsigned integers of exact bit width: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `usize`, `isize`, plus arbitrary exact widths `uN` (`u1`..`u65535`) and `iN` (`i2`..`i65535`)—for example, `u6` holds `0..=63` and safely indexes a `T[64]` table without any bounds check.
+Rhenium provides signed and unsigned integers of exact bit width: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `usize`, `isize`, plus arbitrary exact widths `uN` (`u1`..`u65535`) and `iN` (`i1`..`i65535`)—for example, `u6` holds `0..=63` and safely indexes a `T[64]` table without any bounds check.
 
 Integer literals are **contextually typed**: they take the type required by their surrounding expression and are rejected at compile time if they do not fit. There are no silent integer promotions and no implicit narrowing conversions.
 
@@ -28,7 +28,7 @@ const u8[64] kBase64Alphabet =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub u8 base64_digit(u6 idx) {
-    // `u6` has range 0..=63, so `kBase64Alphabet[idx]` is proved in-bounds by the type system alone (Tier 0).
+    // `u6` carries range 0..=63, which lets the prover discharge `kBase64Alphabet[idx]` without any runtime bounds check.
     return kBase64Alphabet[usize(idx)];
 }
 ```

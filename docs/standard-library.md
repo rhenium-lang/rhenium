@@ -8,10 +8,10 @@ explicitly layered library tiers:
   programs.
 - **Layer 2 (`std.io`, `std.os`)**: a minimal linear-handle OS boundary backed
   by an opt-in C11 POSIX/Win32 runtime shim (`runtime/rhenium_os.c`). Programs
-  that do not import `std.io` or `std.os` carry zero dependency on `librhenium_os`.
+  that do not import `std.io` or `std.os` carry zero dependency on `librhenium_os_runtime.a`.
 
-Every `std.*` module is compiled with `--minimal-tcb --no-abort-alloc --verify-translation`
-and verified offline by `rhenium-verify-cert --minimal-tcb`.
+Every `std.*` module is compiled with `--no-abort-alloc --emit-certificate=... --verify-translation`
+and verified offline by `rhenium-verify-cert` (enforcing kernel-only witnesses by default).
 
 ---
 
@@ -229,17 +229,17 @@ i32 run() {
     }
     u8[1024] path_buf;
     usize plen = 0;
-    match os.arg_copy(1, path_buf, plen) {
+    match (os.arg_copy(1, path_buf, plen)) {
         .err(_) => { return 2; }
         .ok => {}
     }
-    const usize cap = 65_536;
+    usize cap = 65_536;
     u8[cap] data else { return 1; };
     usize n = 0;
-    match io.read_file_into(path_buf[0..plen], data, n) {
+    match (io.read_file_into(path_buf[0..plen], data, n)) {
         .err(_) => { return 1; }
         .ok => {
-            match io.write_stdout_all(data[0..n]) {
+            match (io.write_stdout_all(data[0..n])) {
                 .ok => { return 0; }
                 .err(_) => { return 1; }
             }

@@ -67,7 +67,8 @@ It normalizes:
   atomic tokens;
 - one space after commas and colons where they are not line-broken;
 - braces and semicolon-terminated statements onto stable lines;
-- every function `requires` clause onto its own line, with the function body
+- every function contract clause (`requires`, `ensures`, `modifies`, `reads`,
+  `decreases`, `stack_limit`) onto its own line, with the function body
   brace on the line after the final contract;
 - C-style `for` separators within one header, wrapping the clauses only when
   the configured line length requires it;
@@ -90,7 +91,7 @@ cannot replace malformed input with a partial rendering.
 
 ## Library and LSP use
 
-`rhenium_fmtter` exposes:
+The formatter library (`Formatter.h`) exposes:
 
 ```cpp
 std::string Formatter::Format(

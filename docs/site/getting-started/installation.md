@@ -16,9 +16,9 @@ Rhenium ships its compiler, verifier, formatter, language server, C header impor
 | `rhenium-doc` | Verified-Rhenium static HTML, Agent Markdown, and `llms.txt` documentation generator |
 | `rhenium-c-import` | C header importer (`libclang`) generating target-stamped `.rhi` bindings |
 
-## Prebuilt Release Archives (Linux x86-64 / AArch64, macOS arm64)
+## Prebuilt Release Archives (Linux x86-64 / AArch64, macOS arm64, Windows x86-64)
 
-Official release archives are built with `STATIC_LLVM=1` so `rheniumc` is self-contained and does not require a matching host `libLLVM` package (or Homebrew LLVM on macOS 15+ Apple Silicon; `rhenium-c-import` loads `libclang` lazily at runtime from Xcode Command Line Tools or Homebrew LLVM). Download the latest archive for your platform (`linux-x86_64`, `linux-aarch64`, or `macos-arm64`) from [GitHub Releases](https://github.com/rhenium-lang/rhenium/releases):
+Official release archives are built with `STATIC_LLVM=1` so `rheniumc` is self-contained and does not require a matching host `libLLVM` package (or Homebrew LLVM on macOS 15+ Apple Silicon; `rhenium-c-import` loads `libclang` lazily at runtime from Xcode Command Line Tools or Homebrew LLVM). Download the latest archive for your platform (`linux-x86_64`, `linux-aarch64`, `macos-arm64`, or `windows-x86_64`) from [GitHub Releases](https://github.com/rhenium-lang/rhenium/releases):
 
 ```bash
 # Linux x86-64 (use linux-aarch64 or macos-arm64 on ARM64)
@@ -32,7 +32,7 @@ rhenium-fmt --help
 
 ### Prerequisites
 
-- **OS:** Linux x86-64, Linux AArch64, or macOS arm64 (Windows MinGW64 and freestanding 64-bit ELF targets `aarch64-none-elf`, `riscv64-unknown-elf`, `x86_64-unknown-none-elf` are supported cross-compilation targets)
+- **OS:** Linux x86-64, Linux AArch64, macOS 15+ arm64, or Windows x86-64 (MSYS2 `CLANG64` / MinGW64). Freestanding 64-bit ELF targets (`aarch64-none-elf`, `riscv64-unknown-elf`, `x86_64-unknown-none-elf`) are supported cross-compilation targets.
 - **Toolchain:** GNU Make >= 3.81, C++17 compiler (`clang++` or `g++`), C11 compiler (`clang` or `cc`), and `llvm-ar` (or GNU `ar`)
 - **LLVM:** LLVM 19–22 development headers (`llvm-c/*.h`) and `libLLVM` (`libclang` headers optional, needed only for `rhenium-c-import`). Source builds default to `STATIC_LLVM=0` (`dlopen`ing system `libLLVM`; set `RHENIUM_LLVM_LIBRARY=/path/to/libLLVM.so` if it lives in a non-standard directory) and also support `STATIC_LLVM=1` where static LLVM archives are installed.
 - **No external SMT solver and no Python for `make`, `make check`, and `make docs`:** Rhenium's built-in SMT solver (`src/smt/`), standard library (`std/`), JSON library (`libs/json/`), and documentation generator (`rhenium-doc`) are written in verified Rhenium, while `tools/gen_builtins.cpp`, `rhenium-doctest`, and `rhenium-lsp-annotate` are plain C++17. GoogleTest is needed only for `make check` (auto-detected from system packages or `/usr/src/googletest`, or fetched via `./scripts/fetch-gtest.sh`).
@@ -46,7 +46,7 @@ cd rhenium
 # Runs the non-circular bootstrap (seed compiler -> built-in SMT solver -> full toolchain + std + libs/json + rhenium-doc)
 make -j"$(nproc)"
 
-# Run all unit/integration tests, fixed-point parity, 23 strict certificates, docs + doctests, and extension tests
+# Run all unit/integration tests, fixed-point parity, 23 kernel-only certificates, docs + doctests, and extension tests
 make check -j"$(nproc)"
 
 # Optional: install binaries into /usr/local/bin (or PREFIX=~/.local)

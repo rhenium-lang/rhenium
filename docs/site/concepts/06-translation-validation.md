@@ -5,15 +5,15 @@ section: Concepts
 
 # LLVM Translation Validation
 
-Proving source code safe in `VerificationIR` is necessary, but not sufficient if an aggressive LLVM `-O2` optimization pass miscompiles the lowered IR. Rather than giving up LLVM's x86-64 and AArch64 code generation—or writing a separate unoptimized backend—Rhenium validates LLVM's `default<O2>` transformation directly via **translation validation** (`--verify-translation`).
+Proving source code safe in `VerificationIR` is necessary, but not sufficient if an aggressive LLVM `-O2` optimization pass miscompiles the lowered IR. Rather than giving up LLVM's x86-64, AArch64, and RISC-V code generation—or writing a separate unoptimized backend—Rhenium validates LLVM's `default<O2>` transformation directly via **translation validation** (`--verify-translation`).
 
 ## Refinement Semantics ($\text{src} \sqsubseteq \text{tgt}$)
 
 Let $P_{\text{pre}}$ be the LLVM IR emitted from verified Rhenium before running `LLVMRunPasses("default<O2>")`, and let $P_{\text{post}}$ be the optimized LLVM IR immediately afterward.
 
-Optimization is sound iff $P_{\text{post}}$ **refines** $P_{\text{pre}}$ on every input state $x$ where $P_{\text{pre}}(x)$ avoids immediate undefined behavior:
+Optimization is sound iff $P_{\text{post}}$ **refines** $P_{\text{pre}}$ on every input state $x$ where $P_{\text{pre}}(x)$ avoids immediate undefined behavior—preserving both return values and observable post-state memory:
 
-$$P_{\text{pre}} \sqsubseteq P_{\text{post}} \;\iff\; \forall x.\; \Big(\neg\text{UB}(P_{\text{pre}}, x) \implies \neg\text{UB}(P_{\text{post}}, x) \;\land\; \big(\text{Def}(P_{\text{pre}}, x) \implies \text{Def}(P_{\text{post}}, x) \land \text{Val}(P_{\text{post}}, x) = \text{Val}(P_{\text{pre}}, x)\big)\Big)$$
+$$P_{\text{pre}} \sqsubseteq P_{\text{post}} \;\iff\; \forall x.\; \Big(\neg\text{UB}(P_{\text{pre}}, x) \implies \neg\text{UB}(P_{\text{post}}, x) \;\land\; \text{MemRefines}(P_{\text{pre}}, P_{\text{post}}, x) \;\land\; \big(\text{Def}(P_{\text{pre}}, x) \implies \text{Def}(P_{\text{post}}, x) \land \text{Val}(P_{\text{post}}, x) = \text{Val}(P_{\text{pre}}, x)\big)\Big)$$
 
 Under Alive2-compatible LLVM poison semantics, the optimizer may refine `poison` into a concrete value, but it must **never**:
 
@@ -54,9 +54,9 @@ rheniumc -O2 --verify-translation --translation-validator=alive-tv --require-for
   --emit-obj=kernel.o kernel.rhn
 ```
 
-## Defense in Depth: Grammar Fuzzing + Cross-Arch Parity
+## Layered Verification: Grammar Fuzzing + Cross-Arch Parity
 
-Translation validation pairs with Rhenium's multi-feature differential fuzzer (`tests/fuzz/rhenium_fuzz.py`), which generates random proved programs across structs, unions, slices, `wrapping`, SIMD, `secret`, `consume`, and `defer`, and asserts:
+Outside the zero-Python `make`, `make check`, and `make docs` build and test pipeline, translation validation pairs with an optional standalone differential grammar fuzzer (`tests/fuzz/rhenium_fuzz.py`) that generates random proved programs across structs, unions, slices, `wrapping`, SIMD, `secret`, `consume`, and `defer`, and asserts:
 
 1. **Zero sanitizer traps**: compiles and runs under `-O0` with ASan + runtime UB trap assertions.
 2. **Optimization parity**: `-O0` output equals `-O2 --verify-translation` output bit-for-bit.

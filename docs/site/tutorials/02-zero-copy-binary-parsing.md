@@ -14,7 +14,7 @@ Binary network protocols and file formats are a classic source of buffer over-re
 
 ## Defining Wire Errors and Structural Invariants
 
-A `must_use` tagged union forces every caller to inspect the parse outcome—discarding an error return is a compile-time error:
+A `must_use` tagged union rejects accidental ignored returns—callers must inspect the parse outcome or explicitly discard it with `_ = expr;`:
 
 ```rhenium check
 module tut.wire_types;
@@ -208,4 +208,4 @@ pub void leaky(bool bail) {
 ```
 
 > [!IMPORTANT]
-> For runtime-sized temporary buffers inside parsers, compile with `--no-abort-alloc` and use fallible heap arrays `u8[n] buf else { return .err(.out_of_memory); };`. The compiler automatically emits cleanup on every exit path and forbids implicit abort-on-OOM allocations.
+> For runtime-sized temporary buffers inside parsers, compile with `--no-abort-alloc` and use fallible heap arrays `u8[n] buf else { return .err(.out_of_memory); };` (adding an `out_of_memory` variant to your error enum). The compiler automatically emits cleanup on every exit path and forbids implicit abort-on-OOM allocations.

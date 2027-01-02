@@ -10,9 +10,9 @@ home:
 - [`../spec/grammar.md`](../spec/grammar.md) is the parser-facing EBNF.
 - [`proofs.md`](proofs.md) describes the type checker/prover boundary and the
   facts the current prover can establish.
-- [`prover-architecture.md`](prover-architecture.md) audits the current prover
-  and defines the staged architecture for relational, interprocedural,
-  solver-backed, and theorem-level reasoning.
+- [`prover-architecture.md`](prover-architecture.md) documents the implemented
+  four-tier prover architecture, VerificationIR, abstract domains, built-in
+  SMT solver integration, and isolated proof-checking kernel.
 - [`compiler.md`](compiler.md) describes the compilation pipeline, public C++
   API, LLVM boundary, object emission, and linking.
 - [`foreign-exports.md`](foreign-exports.md) defines implemented C/C++ export
@@ -28,7 +28,8 @@ home:
   capabilities.
 - [`../tools/vscode-rhenium/README.md`](../tools/vscode-rhenium/README.md)
   documents the `.rhn` VS Code extension.
-- [`tooling.md`](tooling.md) lists build, test, run, and package targets.
+- [`tooling.md`](tooling.md) lists build, bootstrap, verification, test, and
+  documentation targets.
 - [`../examples/README.md`](../examples/README.md) indexes the
   executable example corpus.
 

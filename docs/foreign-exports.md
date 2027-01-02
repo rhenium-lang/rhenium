@@ -90,9 +90,9 @@ condition. These are compile-time facts for Rhenium callers and do not become
 hidden checks in an exported function. The generated header records that rule,
 but C and C++ type systems cannot prove it.
 
-## Defensive C-boundary wrappers (`--checked-exports`)
+## Guarded C-boundary wrappers (`--checked-exports`)
 
-Pass `--checked-exports` to `rheniumc` to generate a defensive C-callable
+Pass `--checked-exports` to `rheniumc` to generate a guarded C-callable
 wrapper `<sym>_checked(...)` alongside each `export c` symbol (and matching
 declarations plus `rhenium_checked_status_t` in `--emit-header`). Each wrapper
 takes the same parameters as `<sym>` (plus a trailing `out_result` pointer for
@@ -151,7 +151,7 @@ rheniumc \
   examples/foreign_exports.rhn
 ```
 
-`--shared-library` defaults to `lib<source-stem>.so`. It invokes the native
+`--shared-library` defaults to `lib<source-stem>.so` on Linux (pass `-o lib<name>.dylib` on macOS or `-o <name>.dll` on Windows). It invokes the native
 compiler driver with `-shared`; `RHENIUM_CC` overrides that driver. Object-only
 output and a library mode are mutually exclusive. Header and library artifacts
 are written only after parsing, type checking, and proof all succeed.

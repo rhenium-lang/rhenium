@@ -9,7 +9,7 @@ Rhenium is designed to drop cleanly into existing C and C++ codebases—and to m
 
 ## Exporting Verified Rhenium to C and C++
 
-Mark entrypoints `export c` (C linkage) or `export c++` (Itanium C++ name mangling) and pass `--emit-header=PATH` to generate an exact, compile-ready header file.
+Mark entrypoints `export c` (C linkage, all targets) or `export c++` (Itanium C++ name mangling on 64-bit LP64 Linux targets) and pass `--emit-header=PATH` to generate an exact, compile-ready header file.
 
 Slices flatten cleanly at the C ABI boundary (`const T[]` to `(const T* ptr, size_t len)` and mutable `T[]` to `(T* ptr, size_t len)`), and `noalias` documents a pointer-disjointness contract that foreign C callers must uphold:
 
@@ -43,9 +43,9 @@ rheniumc -O2 --static-library \
 ```
 
 > [!IMPORTANT]
-> Keep `export c` entrypoints **precondition-free** (`requires`-free) whenever possible. Validate raw foreign lengths at the C boundary (returning a negative error code on invalid inputs) and then call internal contract-rich `pub` functions—that way, even an unverified C caller cannot violate a Rhenium precondition.
+> Keep `export c` entrypoints **precondition-free** (`requires`-free) whenever possible—or pass `--checked-exports` for companion guarded C wrappers. Validate raw foreign lengths at the C boundary and call internal contract-rich `pub` functions; note that foreign C callers still remain responsible for valid readable/writable backing storage and `noalias` non-overlap.
 
-## Calling Foreign C Functions (`extern "C"` & `rhenium-c-import`)
+## Calling Foreign C Functions (`extern unsafe` & `rhenium-c-import`)
 
 When Rhenium code needs to call an existing C library, write a compact `.capi` allowlist specification and compile it into a target-stamped `.rhi` interface with `rhenium-c-import`, quarantining foreign calls inside explicit `unsafe { ... }` blocks.
 
@@ -70,7 +70,7 @@ Then import `c.zlib` with `-I build` and call its imported foreign C functions i
 
 ## C-to-Rhenium Translation Checklist
 
-Porting real C libraries (`zlib` and `libpng` in [github.com/rhenium-lang/libs](https://github.com/rhenium-lang/libs), `zlib-scalar` in [github.com/rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks), JSON parsers, and cryptographic primitives) into verified Rhenium modules established a repeatable set of transformations:
+Porting real C libraries (`zlib` and `png` among the 45 verified libraries in [github.com/rhenium-lang/libs](https://github.com/rhenium-lang/libs), `zlib-scalar` in [github.com/rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks), JSON parsers, and cryptographic primitives) into verified Rhenium modules established a repeatable set of transformations:
 
 1. **Replace raw `(ptr, len)` pointers with `const T[]` / `T[]` slices** and mark output buffers `noalias` so LLVM matches C `restrict` auto-vectorization (on `export c`, remember C callers must uphold `noalias` disjointness).
 2. **Use `out Struct` for stateful C context pointers** (like `z_stream*` or `PngInfo*`) and pass large read-only lookup structs by `const` parameter on internal Rhenium calls (passed by immutable reference internally, avoiding stack copies; `export c` follows standard platform C ABI).

@@ -698,65 +698,30 @@
     renderAll();
   }
 
-  /* ═════════ hero proof-to-assembly loop (reduced-motion & Save-Data aware) + 60s film modal ═════════ */
-  function initFilmPlayer() {
+  /* ═════════ hero proof-to-assembly loop (reduced-motion & Save-Data aware) ═════════ */
+  function initHeroLoop() {
     const heroVideo = $("video[data-hero-loop]");
+    if (!heroVideo) return;
     const saveData = Boolean(navigator.connection && navigator.connection.saveData);
     const skipLoop = reduced() || saveData;
     let inView = true;
-    const modal = $("[data-film-modal]");
-    const modalVideo = modal ? $("[data-modal-video]", modal) : null;
 
     function ensureSources() {
-      if (!heroVideo || heroVideo.dataset.loaded) return;
+      if (heroVideo.dataset.loaded) return;
       heroVideo.dataset.loaded = "1";
       $$("source[data-src]", heroVideo).forEach(s => { s.src = s.dataset.src; });
       heroVideo.load();
     }
     function updateLoop() {
-      if (!heroVideo) return;
-      if (skipLoop || !inView || (modal && modal.open)) heroVideo.pause();
+      if (skipLoop || !inView) heroVideo.pause();
       else {
         ensureSources();
         const p = heroVideo.play();
         if (p && p.catch) p.catch(() => {});
       }
     }
-    if (heroVideo) {
-      updateLoop();
-      whenVisible(heroVideo, v => { inView = v; updateLoop(); });
-    }
-    if (!modal || !modalVideo) return;
-
-    const FILM = "assets/media/rhenium-launch-60s.mp4";
-    function playFilm() {
-      if (modalVideo.getAttribute("src") !== FILM) {
-        modalVideo.src = FILM;
-        modalVideo.load();
-      }
-      const p = modalVideo.play();
-      if (p && p.catch) p.catch(() => {});
-    }
-    function closeFilm() {
-      modalVideo.pause();
-      if (modal.open) modal.close();
-      updateLoop();
-    }
-    $$("[data-open-film]").forEach(el => el.addEventListener("click", ev => {
-      if (typeof modal.showModal !== "function") return; /* plain link fallback */
-      ev.preventDefault();
-      if (heroVideo) heroVideo.pause();
-      modal.showModal();
-      playFilm();
-    }));
-    const closeBtn = $("[data-film-close]", modal);
-    if (closeBtn) closeBtn.addEventListener("click", closeFilm);
-    modal.addEventListener("close", () => { modalVideo.pause(); updateLoop(); });
-    modal.addEventListener("click", ev => {
-      if (ev.target !== modal) return;
-      const r = modal.getBoundingClientRect();
-      if (ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom) closeFilm();
-    });
+    updateLoop();
+    whenVisible(heroVideo, v => { inView = v; updateLoop(); });
   }
 
   /* ═════════ EXHIBIT 01 — 64-bit wraparound odometer & live memory tape ═════════ */
@@ -1986,35 +1951,37 @@
     ];
     const TARGETS = { sse2: "x86-64 (SSE2)", avx2: "AVX2", skx: "Skylake-AVX512" };
     const LIBS = [
-      { id: "decimal", name: "decimal.f64", ob: "905 obligations · bit-exact IEEE-754", rows: [
-        { w: "long_40_80d", rival: "-O3 fast_float", x: 2.06, abs: "82.20 vs 169.24 ns/float" },
-        { w: "sci_mixed", rival: "-O3 fast_float", x: 1.16, abs: "48.52 vs 56.30 ns/float" },
-        { w: "mesh_6dec", rival: "-O3 fast_float", x: 1.12, abs: "24.23 vs 27.05 ns/float" },
-        { w: "canada_coords (tight)", rival: "-O3 fast_float", x: 1.01, abs: "23.78 vs 23.93 ns/float" },
-        { w: "canada_coords (stream)", rival: "-O3 fast_float", x: 0.97, abs: "24.72 vs 23.93 ns/float" },
-        { w: "canada_coords (tight)", rival: "glibc strtod", x: 7.93, abs: "23.78 vs 188.63 ns/float" } ] },
-      { id: "json", name: "json.pull", ob: "850 obligations · vs simdjson Haswell AVX2", rows: [
-        { w: "canada.json", rival: "simdjson_raw", x: 1.15, abs: "488.9 vs 426.8 MiB/s" },
-        { w: "gsoc-2018.json", rival: "simdjson_unescaped", x: 1.33, abs: "2,924.5 vs 2,204.3 MiB/s" },
-        { w: "gsoc-2018.json", rival: "simdjson_raw", x: 0.83, abs: "2,924.5 vs 3,529.4 MiB/s" },
-        { w: "canada_bbox", rival: "simdjson_bbox", x: 0.94, abs: "561.6 vs 595.6 MiB/s" } ] },
-      { id: "zlib", name: "zlib v2", ob: "6,829 obligations across zlib suite · Silesia-12, 202.1 MiB", rows: [
-        { w: "Deflate v2 L1", rival: "-O3 libdeflate", x: 1.05, abs: "147.8 vs 140.7 MiB/s · size +7.76%" },
-        { w: "Deflate v2 L6", rival: "sys_zlib", x: 2.36, abs: "46.8 vs 19.8 MiB/s · size +0.66%" },
-        { w: "Deflate v2 L6", rival: "-O3 libdeflate", x: 0.68, abs: "46.8 vs 69.0 MiB/s · size +1.72%" },
-        { w: "Inflate v2", rival: "sys_zlib", x: 1.84, abs: "443.9 vs 240.8 MiB/s" },
-        { w: "Inflate v2", rival: "-O3 libdeflate", x: 0.62, abs: "443.9 vs 713.9 MiB/s" } ] },
-      { id: "crypto", name: "crypto", ob: "3,958 obligations · secret-typed · runtime AVX-512 dispatch", rows: [
-        { w: "ChaCha20-Poly1305 (64 B)", rival: "OpenSSL 3.5.9", x: 3.87, abs: "205.3 vs 53.1 MiB/s" },
-        { w: "ChaCha20-Poly1305 (1 KiB)", rival: "OpenSSL 3.5.9", x: 1.86, abs: "957.8 vs 515.8 MiB/s" },
-        { w: "ChaCha20-Poly1305 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.69, abs: "1,077.9 vs 1,571.9 MiB/s" },
-        { w: "BLAKE3 (1 MiB)", rival: "-O3 scalar C", x: 5.77, abs: "2,082.7 vs 361.2 MiB/s" },
-        { w: "SHA-256 (64 B)", rival: "OpenSSL 3.5.9", x: 1.19, abs: "87.5 vs 73.3 MiB/s" },
-        { w: "SHA-256 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.62, abs: "183.3 vs 298.0 MiB/s" } ] },
-      { id: "lz4", name: "lz4", ob: "1,165 obligations · Silesia-12, 202.1 MiB", rows: [
-        { w: "Frame decompress", rival: "-O3 liblz4", x: 0.83, abs: "1,513.7 vs 1,819.3 MiB/s" },
-        { w: "Frame compress", rival: "-O3 liblz4", x: 0.77, abs: "291.8 vs 380.1 MiB/s · size +1.32%" },
-        { w: "Block decompress", rival: "-O3 liblz4", x: 0.73, abs: "2,195.3 vs 2,990.1 MiB/s" } ] },
+      { id: "decimal", name: "decimal.f64", ob: "1,039 obligations · 4/4 vs -O3 fast_float", rows: [
+        { w: "4-corpus geometric mean", rival: "-O3 fast_float", x: 1.78, abs: "4/4 sweep · range 1.33×–2.56×" },
+        { w: "Top corpus", rival: "-O3 fast_float", x: 2.56, abs: "bit-exact IEEE-754" },
+        { w: "Tightest corpus", rival: "-O3 fast_float", x: 1.33, abs: "all 4 corpora > 1.3×" } ] },
+      { id: "lz4", name: "lz4", ob: "1,789 obligations · 4/4 vs -O3 liblz4 · Silesia-12", rows: [
+        { w: "Block & frame (upper)", rival: "-O3 liblz4", x: 1.11, abs: "4/4 block & frame compress/decompress" },
+        { w: "Block & frame (lower)", rival: "-O3 liblz4", x: 1.05, abs: "range 1.05×–1.11×" } ] },
+      { id: "json", name: "json.pull", ob: "1,893 obligations · vs simdjson Haswell AVX2", rows: [
+        { w: "Raw parse (4/5 corpora)", rival: "simdjson raw", x: 2.07, abs: "range 1.07×–2.07× across 4/5" },
+        { w: "Unescaped (5/5 corpora)", rival: "simdjson unescaped", x: 2.03, abs: "range 1.10×–2.03× across 5/5" },
+        { w: "twitter.json (raw)", rival: "simdjson raw", x: 0.88, abs: "validates escapes, surrogates & UTF-8" } ] },
+      { id: "zlib", name: "zlib v2", ob: "10,219 obligations across zlib suite · Silesia-12, 202.1 MiB", rows: [
+        { w: "Deflate v2 L1", rival: "-O3 libdeflate", x: 1.25, abs: "172 MiB/s" },
+        { w: "Deflate v2 L6", rival: "-O3 libdeflate", x: 1.06, abs: "69.5 MiB/s · size +0.34%" },
+        { w: "Inflate v2", rival: "-O3 libdeflate", x: 1.00, abs: "682 MiB/s · tied at 1.00×" },
+        { w: "Deflate v2 L6", rival: "sys_zlib", x: 3.53, abs: "69.5 MiB/s" },
+        { w: "Inflate v2", rival: "sys_zlib", x: 2.85, abs: "682 MiB/s" } ] },
+      { id: "media", name: "Media (5)", ob: "43,252 obligations · flac · webp · vorbis · jpeg · mp3", rows: [
+        { w: "flac (9/9 tracks)", rival: "libFLAC", x: 1.50, abs: "range 1.10×–1.50× · + RFC 9639 encoder" },
+        { w: "webp VP8L (6/6)", rival: "libwebp", x: 1.33, abs: "range 1.00×–1.33× (ties 1, leads 5)" },
+        { w: "vorbis (6/6 tracks)", rival: "libvorbisfile", x: 1.27, abs: "range 1.17×–1.27× · Floor 0 & 1" },
+        { w: "mp3 (320k)", rival: "libmpg123 (AVX asm)", x: 1.03, abs: "320 kbps" },
+        { w: "mp3 (128k / VBR2)", rival: "libmpg123 (AVX asm)", x: 0.84, abs: "range 0.84×–0.91×" },
+        { w: "jpeg (1080p 4:4:4)", rival: "libjpeg-turbo", x: 1.01, abs: "bit-exact JDCT_ISLOW" },
+        { w: "jpeg (4:2:0 box)", rival: "libjpeg-turbo", x: 0.98, abs: "0.83× fancy upsampling" } ] },
+      { id: "crypto", name: "crypto", ob: "6,813 obligations · secret-typed · unaudited", rows: [
+        { w: "ChaCha20-Poly1305 (64 B)", rival: "OpenSSL 3.5.9 asm", x: 3.87, abs: "64-byte AEAD message" },
+        { w: "ChaCha20-Poly1305 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.69, abs: "1 MiB stream vs hand-tuned asm" },
+        { w: "BLAKE3 (1 MiB)", rival: "-O3 scalar C", x: 5.77, abs: "vs scalar C (not AVX2 asm)" },
+        { w: "SHA-256 (64 B)", rival: "OpenSSL 3.5.9 asm", x: 1.19, abs: "64-byte message" },
+        { w: "SHA-256 (1 MiB)", rival: "OpenSSL 3.5.9 asm", x: 0.62, abs: "1 MiB stream vs OpenSSL asm" } ] },
     ];
 
     let tab = "libs", all10 = false, target = "avx2", pick = "weekly_hist", lib = "all";
@@ -2084,32 +2051,36 @@
     }
 
     function renderLibs() {
-      const lo = Math.log(0.4), hi = Math.log(9), p = v => ((Math.log(v) - lo) / (hi - lo)) * 100;
+      const lo = Math.log(0.45), hi = Math.log(7), p = v => ((Math.log(v) - lo) / (hi - lo)) * 100;
       const one = p(1);
       const groups = LIBS.filter(g => lib === "all" || g.id === lib);
-      body.innerHTML = `<p class="bench-lead">Six libraries written in pure Rhenium, every obligation replayed by the offline kernel. Five race the C and C++ people ship—wins and rival leads on the same chart.</p>
+      body.innerHTML = `<p class="bench-lead">45 verified libraries across 74 modules, every obligation re-checked offline by the standalone proof kernel. Ten race widely shipped C and C++ implementations—leads, ties, and trails on the same chart.</p>
         <div class="certstrip">
-          <p class="cert-big">16,183<small>proofs verified offline</small></p>
+          <p class="cert-big">111,482<small>proof obligations verified offline</small></p>
           <div class="cert-sum">
-            <p class="cert-line"><b>6 libraries · 14/14 modules</b> · 16,183 proofs verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps</p>
-            <ul class="cert-libs"><li><b>decimal.f64</b> 905</li><li><b>json.pull</b> 850</li><li><b>zlib</b> 6,829</li><li><b>crypto</b> 3,958</li><li><b>lz4</b> 1,165</li><li><b>png</b> 2,476 <span>(certified)</span></li></ul>
+            <p class="cert-line"><b>45 libraries · 74 modules</b> · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap alloc</p>
+            <ul class="cert-libs"><li><b>decimal</b> 1,039</li><li><b>lz4</b> 1,789</li><li><b>json_pull</b> 1,893</li><li><b>zlib</b> 10,219</li><li><b>flac</b> 7,099</li><li><b>webp</b> 12,812</li><li><b>vorbis</b> 5,983</li><li><b>jpeg</b> 12,304</li><li><b>mp3</b> 5,054</li><li><b>crypto</b> 6,813</li><li><b>+ 35 more</b> <span>(catalog in Docs)</span></li></ul>
           </div>
         </div>
-        <p class="dir">Higher is faster (speedup vs rival) <span class="dir-a" aria-hidden="true">→</span></p> <span class="pill">Log scale</span>
-        <div class="plot" aria-label="Verified libraries, speedup versus rival, log scale, higher is faster">
-          ${axisHtml([[p(0.5), "0.5×"], [one, "1× rival", "ref"], [p(2), "2×"], [p(4), "4×"], [p(8), "8×"]])}
+        <p class="dir">Higher is faster (throughput vs baseline) <span class="dir-a" aria-hidden="true">→</span></p> <span class="pill">Log scale</span>
+        <div class="plot" aria-label="Verified libraries, throughput versus baseline, log scale, higher is faster">
+          ${axisHtml([[p(0.5), "0.5×"], [one, "1× baseline", "ref"], [p(2), "2×"], [p(4), "4×"], [p(6), "6×"]])}
           ${groups.map(g => `<div class="pgroup"><b>${g.name}</b><span>${g.ob}</span></div>` + g.rows.map(r => {
-            const lead = r.x >= 1, x = p(r.x);
+            const tied = Math.abs(r.x - 1) < 0.005, lead = r.x > 1.004, x = p(r.x);
+            const cls = lead ? "m-fast" : tied ? "" : "m-slow";
+            const tag = lead ? "Rhenium leads" : tied ? "tied" : "baseline leads";
+            const barW = tied ? 0.5 : Math.abs(x - one);
+            const barL = tied ? one - 0.25 : (lead ? one : x);
             return rowHtml({
-              name: r.w, sub: "vs " + r.rival, cls: lead ? "m-fast" : "m-slow",
-              marks: `<i class="refl" style="left:${pct(one)}%"></i><i class="bar${lead ? "" : " neg"}" data-w="${pct(Math.abs(x - one))}" style="left:${pct(lead ? one : x)}%;width:0"></i>`,
-              val: `${r.x.toFixed(2)}× <span class="tag">${lead ? "Rhenium leads" : "rival leads"}</span>`, small: r.abs,
-              title: `${g.name} ${r.w}: ${r.x.toFixed(2)}× the speed of ${r.rival} (${r.abs}; Rhenium first)`,
+              name: r.w, sub: "vs " + r.rival, cls,
+              marks: `<i class="refl" style="left:${pct(one)}%"></i><i class="bar${lead || tied ? "" : " neg"}" data-w="${pct(barW)}" style="left:${pct(barL)}%;width:0"></i>`,
+              val: `${r.x.toFixed(2)}× <span class="tag">${tag}</span>`, small: r.abs,
+              title: `${g.name} ${r.w}: ${r.x.toFixed(2)}× vs ${r.rival} (${r.abs})`,
             });
           }).join("")).join("")}
         </div>
-        <div class="legend"><span><i class="l-fast"></i>verified Rhenium is faster</span><span><i class="l-slow"></i>rival is faster</span><span><i class="l-ref"></i>1× = rival · log scale</span></div>
-        <p class="caveat">Measured on Intel Xeon Silver 4110 (x86-64-v3, pinned core, Clang/LLVM 21.1.3 backend, OpenSSL 3.5.9). Numbers read "Rhenium vs rival"; log scale.</p>`;
+        <div class="legend"><span><i class="l-fast"></i>verified Rhenium leads</span><span><i class="l-slow"></i>baseline leads</span><span><i class="l-ref"></i>1× = baseline · log scale</span></div>
+        <p class="caveat">Measured on Intel Xeon Silver 4110 at x86-64-v3 with LLVM 21.1 on a pinned single core (ABBA-interleaved, 8 blocks). Raw runs, SHA-256 parity gates, compressed-size deltas, and confidence intervals live in rhenium-lang/benchmarks. <code>crypto</code> has not had an independent third-party audit.</p>`;
     }
 
     function renderCtl() {
@@ -2178,7 +2149,7 @@
    * instrument (.is-live) once its own init has succeeded. One failure never blanks the page.
    */
   try { Lsp.bind(); Lsp.load(); } catch (err) { if (window.console && console.warn) console.warn("[rhenium] rhenium-lsp hovers disabled:", err); }
-  [initInstallSwitchers, initFilmPlayer].forEach(fn => {
+  [initInstallSwitchers, initHeroLoop].forEach(fn => {
     try { fn(); } catch (err) { if (window.console && console.warn) console.warn("[rhenium] " + fn.name + " disabled:", err); }
   });
   [["[data-x1]", initExhibit01], ["[data-x2]", initExhibit02], ["[data-x3]", initExhibit03], ["[data-x4]", initExhibit04], ["[data-x5]", initExhibit05]].forEach(([sel, fn]) => {

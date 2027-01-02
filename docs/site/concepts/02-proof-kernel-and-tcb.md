@@ -5,25 +5,25 @@ section: Concepts
 
 # Proof Kernel & TCB Boundaries
 
-A large verifier or SMT solver can itself contain soundness defects. Rhenium narrows its Trusted Computing Base (TCB) by separating **proof search** (Tier-1 abstract interpretation and the built-in Tier-2 SMT solver) from two isolated C++17 checkers—`ProofKernel.cpp` (~25.9k LOC) and `SmtProofChecker.cpp` (~8.0k LOC)—that are independent of LLVM, the parser, and SMT search heuristics.
+A large verifier or SMT solver can itself contain soundness defects. Rhenium narrows its Trusted Computing Base (TCB) by separating **proof search** (Tier-1 abstract interpretation and the built-in Tier-2 SMT solver) from two isolated C++17 checkers—`ProofKernel.cpp` (~28.5k LOC) and `SmtProofChecker.cpp` (~8.0k LOC)—that are independent of LLVM, the parser, and SMT search heuristics.
 
 Compilation fails if any required obligation remains unproved; emitting a `.rhcert` certificate (`--emit-certificate`) removes the prover from the TCB by default by requiring elementary `ProofKernel` witnesses for every obligation.
 
 ## Architecture Split: `ProofKernel` vs. `SmtProofChecker`
 
-- **`ProofKernel` (`ProofKernel.o` + `Source.o`):** Compiled into `librhenium_proof_kernel.a` and the standalone `rhenium-verify-cert` binary, with zero LLVM, parser, prover, or SMT dependencies. During certificate emission (or with `--minimal-tcb`), `ProofKernel` validates elementary witnesses against `VerificationIR`; offline, `rhenium-verify-cert` replays serialized `.rhcert` certificates and enforces kernel-only witnesses by default.
+- **`ProofKernel` (`ProofKernel.o` + `Source.o`):** Compiled into `librhenium_proof_kernel.a` and the standalone `rhenium-verify-cert` binary, with zero LLVM, parser, prover, or SMT dependencies. `ProofKernel` runs module-bound verification against `VerificationIR` on completed proofs: plain builds accept prover-trusted `DomainStep` records, while `--emit-certificate` rejects `DomainStep` by default (pass `--allow-prover-steps` to opt in). Offline, `rhenium-verify-cert` replays serialized `.rhcert` certificates and enforces kernel-only witnesses by default.
 - **`SmtProofChecker` (inside `rheniumc`):** Always active inside `rheniumc`'s SMT verification layer whenever the built-in solver returns `UNSAT`, checking every refutation directly against the original typed `SmtQuery` before the prover accepts it.
 
 ## Trusted Computing Base (TCB) Boundaries
 
-| Component | Default Mode | `--minimal-tcb` + `--verify-translation` |
+| Component | Plain Build (No Certificate) | `--emit-certificate` + `--verify-translation` |
 | --- | :---: | :---: |
 | Parser, Type, Alias & `secret` Checker | Inside TCB | Inside TCB |
 | `VerificationIR` Lowering | Inside TCB | Inside TCB |
-| `VerificationProver` Tier-1 & `DomainStep` proofs | Inside TCB | **Outside TCB**: `DomainStep` rejected; `ProofKernel` independently derives IR operand bounds, path assumptions, and witness provenance |
+| `VerificationProver` Tier-1 & `DomainStep` proofs | Inside TCB | **Outside TCB**: `DomainStep` rejected by default; `ProofKernel` independently derives IR operand bounds, path assumptions, and witness provenance |
 | Built-In SMT Solver (`src/smt/*.rhn`) | **Outside TCB** for `UNSAT`/`SAT` verdicts (`SmtProofChecker` + `EvaluateSmtQueryModel` active) | **Outside TCB** (`SmtProofChecker` + `EvaluateSmtQueryModel` active) |
 | `SmtProofChecker` (~8.0k LOC) | **Inside TCB** (checks built-in SMT `UNSAT` proofs) | **Inside TCB** |
-| `ProofKernel` (~25.9k LOC) | Optional (`--emit-certificate`) | **Inside TCB** (mandatory module-bound checking) |
+| `ProofKernel` (~28.5k LOC) | Runs permissively (`DomainStep` accepted); prover remains in TCB | **Inside TCB** (mandatory kernel-only module-bound checking) |
 | LLVM `-O2` Optimizer | Inside TCB | Formally validated on acyclic/supported functions; differential + structural fallback on loops unless `--require-exact-formal-tv` |
 | LLVM Machine Codegen & Assembler | Inside TCB | Inside TCB |
 
@@ -61,7 +61,7 @@ A `.rhcert` binary certificate is emitted **bit-deterministically** across runs 
 
 1. Schema version (`1`), module name, and full 256-bit SHA-256 `ir_hash` binding the canonical `VerificationIR` (covering instructions, operands, control-flow structure, and value type/definition metadata).
 2. Per-function obligation records uniquely keyed by `(fn, inst, kind, clause_index)`—preventing duplicate proofs of one `requires` clause from satisfying coverage for distinct clauses.
-3. Witness payloads (`Interval`, `FarkasTree`, `RupProof`, `FloatInterval`, `EnumMembership`, `ConstantEval`, or non-elementary `DomainStep`).
+3. Witness payloads (`Interval`, `FarkasTree`, `RupProof`, `FloatInterval`, `EnumMembership`, module-bound `ConstantEval`, or non-elementary `DomainStep`).
 
 ```bash
 # Module-bound kernel-only verification (re-derives IR bounds, path assumptions, and witness provenance)
@@ -72,6 +72,6 @@ rhenium-verify-cert build/mod.rhcert
 ```
 
 > [!NOTE]
-> **Module-bound verification vs. standalone replay:** During compilation with `--emit-certificate` (or `--minimal-tcb`), `ProofKernel` has full access to `VerificationIR` and independently validates operand bounds, control-flow reachability, SSA-versioned places, inductive loop invariants, witness provenance, and complete IR obligation coverage across every function. Standalone `rhenium-verify-cert` reads only the serialized `.rhcert` file (not `VerificationIR`): it checks binary integrity, schema format, unique per-key coverage within the certificate, and elementary witness replay while rejecting `DomainStep`, `ConstantEval`, and empty certificates by default, but cannot re-derive IR-to-witness coverage without `VerificationIR`.
+> **Module-bound verification vs. standalone replay:** During compilation with `--emit-certificate`, `ProofKernel` has full access to `VerificationIR` and independently validates operand bounds, control-flow reachability, SSA-versioned places, inductive loop invariants, witness provenance, and complete IR obligation coverage across every function. Standalone `rhenium-verify-cert` reads only the serialized `.rhcert` file (not `VerificationIR`): it checks binary integrity, schema format, unique per-key coverage within the certificate, and elementary witness replay while rejecting `DomainStep`, `ConstantEval` (which requires `VerificationIR` context), and empty certificates by default, but cannot re-derive IR-to-witness coverage without `VerificationIR`.
 >
-> Across the 12 built-in SMT solver modules (`10,165` obligations): the seed-compiler and fixed-point builds (`--smt-solver=none`) pass 12/12 in default mode (`5,611` `DomainStep` obligations), whereas the final minimal-TCB self-verification build (`--smt-solver=rhenium --minimal-tcb --verify-translation`) passes **12/12** module-bound verification and **12/12** standalone `--minimal-tcb` replay (`4,554` interval + `5,611` Farkas witnesses, `0` `DomainStep`).
+> Across the 12 built-in SMT solver modules (`10,505` obligations): the solver-free seed-compiler and fixed-point builds (`--smt-solver=none --allow-prover-steps`) produce `4,631` interval and `5,874` `DomainStep` obligations (0/12 under default replay, 12/12 with `--allow-prover-steps`), whereas the final self-verification build (`--smt-solver=rhenium --emit-certificate=... --verify-translation`) passes **12/12** module-bound kernel-only verification and **12/12** default standalone `rhenium-verify-cert` replay (`4,631` interval + `5,874` Farkas witnesses, `0` `DomainStep`).

@@ -38,7 +38,7 @@
       <a class="nav-hide-sm" href="playground/">Playground</a>
       <a href="docs/">Docs</a>
       <a class="nav-hide-sm" href="#benchmarks">Benchmarks</a>
-      <a class="nav-hide-sm" href="https://github.com/rhenium-lang/libs" rel="noopener">Libs ↗</a>
+      <a class="nav-hide-sm" href="docs/getting-started/libraries.html">Libraries</a>
       <a class="nav-cta" href="https://github.com/rhenium-lang/rhenium" rel="noopener">GitHub ↗</a>
     </nav>
   </div>
@@ -57,7 +57,7 @@
           <p class="hero-sub">Links straight into C and C++—with <a href="#proof-to-assembly">zero runtime bounds checks</a> and <a href="#c-interop">no runtime library</a>. <a class="hero-go" href="#proof-to-assembly">See the three instructions →</a></p>
         </div>
 
-        <figure class="aperture" aria-label="Proof to assembly: hero loop and launch film">
+        <figure class="aperture" aria-label="Proof to assembly: hero loop">
           <div class="aperture-plate">
             <i class="bolt b1" aria-hidden="true"></i><i class="bolt b2" aria-hidden="true"></i><i class="bolt b3" aria-hidden="true"></i><i class="bolt b4" aria-hidden="true"></i>
             <div class="aperture-glass">
@@ -68,20 +68,16 @@
               </video>
             </div>
           </div>
-          <figcaption class="aperture-cap">
-            <a class="txt-btn" href="assets/media/rhenium-launch-60s.mp4" data-open-film="launch">▶ Watch 60s film</a>
-          </figcaption>
         </figure>
       </div>
 
-      <!-- TERMINAL | AGENT switcher -->
       <div class="install" data-install-box>
         <div class="install-head">
           <div class="switch" role="group" aria-label="Setup mode">
             <button class="sw" type="button" aria-pressed="true" data-inst-tab="terminal">Terminal</button>
             <button class="sw" type="button" aria-pressed="false" data-inst-tab="agent">Agent</button>
           </div>
-          <p class="install-meta">v0.1, pre-stable · Linux &amp; macOS Apple Silicon · sequential &amp; SIMD</p>
+          <p class="install-meta">v0.1, pre-stable · Linux, macOS &amp; Windows · sequential &amp; SIMD</p>
           <div class="install-links">
             <a class="go" href="playground/">Playground<span class="il-long"> · no install</span> →</a>
             <a class="go" href="docs/getting-started/installation.html#building-from-source-with-gnu-make">Build guide →</a>
@@ -306,7 +302,7 @@ requires a.len == 16 &amp;&amp; b.len == 16
         <h2 class="ex-title" id="x3-h">Don't trust the prover. Replay the proof.</h2>
         <div class="ex-lede">
           <p class="thesis">Export a proof certificate and replay it offline. A standalone kernel re-derives every witness from scratch—proof search sits outside the trusted base. Tamper with the real 190-byte <code>gcd.rhcert</code> below and hit Replay.</p>
-          <p class="note">Standalone checker links neither LLVM nor the SMT solver. The frontend, LLVM, and the ~34.7k-LOC proof checkers remain trusted — <a href="docs/concepts/02-proof-kernel-and-tcb.html">read the Trust Model →</a></p>
+          <p class="note">Standalone checker links neither LLVM nor the SMT solver. The frontend, LLVM, and the ~36.4k-LOC proof checkers remain trusted — <a href="docs/concepts/02-proof-kernel-and-tcb.html">read the Trust Model →</a></p>
           <p class="links"><a href="assets/artifacts/gcd.rhcert" download>gcd.rhcert (190 B) ↓</a></p>
         </div>
       </div>
@@ -474,8 +470,8 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
       <div class="ex-head">
         <h2 class="ex-title" id="x5-h">C speed is the floor.<br>Proofs push past it.</h2>
         <div class="ex-lede">
-          <p class="thesis">Six verified libraries—16,183 obligations, 0 <code>unsafe</code>, 0 traps. Five go head-to-head against <code>fast_float</code>, <code>simdjson</code>, <code>libdeflate</code>, <code>liblz4</code>, and OpenSSL 3.5.9—wins and rival leads alike. Plus matched kernels against Clang <code>-O2</code> and kernels where proved ranges unlock faster codegen.</p>
-          <p class="links"><a href="https://github.com/rhenium-lang/benchmarks" rel="noopener">Methodology &amp; raw data ↗</a><a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a><a href="docs/#performance">Full tables →</a></p>
+          <p class="thesis">45 verified libraries across 74 modules—111,482 obligations, 0 <code>unsafe</code>, 0 traps. Ten race widely shipped C and C++ implementations (<code>fast_float</code>, <code>liblz4</code>, <code>simdjson</code>, <code>libdeflate</code>, <code>libFLAC</code>, <code>libwebp</code>, <code>libvorbisfile</code>, <code>libjpeg-turbo</code>, <code>libmpg123</code>, and OpenSSL 3.5.9)—leads, ties, and trails alike. Plus matched kernels against Clang <code>-O2</code>.</p>
+          <p class="links"><a href="https://github.com/rhenium-lang/benchmarks" rel="noopener">Methodology &amp; raw data ↗</a><a href="docs/getting-started/libraries.html">All 45 libraries →</a><a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></p>
         </div>
       </div>
 
@@ -492,68 +488,24 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
         <div class="bench js-only" data-x5-body></div>
 
         <div class="nojs fallback">
-          <p class="fallback-h">Verified libraries (rhenium-lang/libs) — speedup vs rival on x86-64-v3 (higher is faster)</p>
-          <p>6 libraries · 14/14 modules · 16,183 proofs verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps: decimal.f64 905 · json.pull 850 · zlib 6,829 · crypto 3,958 · lz4 1,165 · png 2,476 (certified).</p>
+          <p class="fallback-h">Verified libraries (rhenium-lang/libs) — throughput vs baseline on x86-64-v3 (higher is faster)</p>
+          <p>45 verified libraries · 74 modules · 111,482 proof obligations verified offline · 0 <code>unsafe</code> · 0 traps · 0 prover-trusted steps · 43/45 zero heap allocation.</p>
           <table class="plain">
-            <thead><tr><th scope="col">Library · workload</th><th scope="col">Rhenium</th><th scope="col">Rival</th><th scope="col">Speedup</th></tr></thead>
+            <thead><tr><th scope="col">Library</th><th scope="col">Baseline</th><th scope="col">Rhenium leads or ties</th><th scope="col">Baseline leads</th></tr></thead>
             <tbody>
-              <tr><td>decimal.f64 · long_40_80d</td><td>82.20 ns/float</td><td>-O3 fast_float 169.24 ns/float</td><td>2.06×</td></tr>
-              <tr><td>decimal.f64 · sci_mixed</td><td>48.52 ns/float</td><td>-O3 fast_float 56.30 ns/float</td><td>1.16×</td></tr>
-              <tr><td>decimal.f64 · mesh_6dec</td><td>24.23 ns/float</td><td>-O3 fast_float 27.05 ns/float</td><td>1.12×</td></tr>
-              <tr><td>decimal.f64 · canada_coords (tight)</td><td>23.78 ns/float</td><td>-O3 fast_float 23.93 ns/float</td><td>1.01×</td></tr>
-              <tr><td>decimal.f64 · canada_coords (stream)</td><td>24.72 ns/float</td><td>-O3 fast_float 23.93 ns/float</td><td>0.97× (rival leads)</td></tr>
-              <tr><td>decimal.f64 · canada_coords (tight)</td><td>23.78 ns/float</td><td>glibc strtod 188.63 ns/float</td><td>7.93×</td></tr>
-              <tr><td>json.pull · canada.json</td><td>488.9 MiB/s</td><td>simdjson_raw 426.8 MiB/s</td><td>1.15×</td></tr>
-              <tr><td>json.pull · gsoc-2018.json</td><td>2,924.5 MiB/s</td><td>simdjson_unescaped 2,204.3 MiB/s</td><td>1.33×</td></tr>
-              <tr><td>json.pull · gsoc-2018.json</td><td>2,924.5 MiB/s</td><td>simdjson_raw 3,529.4 MiB/s</td><td>0.83× (rival leads)</td></tr>
-              <tr><td>json.pull · canada_bbox</td><td>561.6 MiB/s</td><td>simdjson_bbox 595.6 MiB/s</td><td>0.94× (rival leads)</td></tr>
-              <tr><td>zlib v2 · Deflate v2 L1</td><td>147.8 MiB/s</td><td>-O3 libdeflate 140.7 MiB/s</td><td>1.05× · size +7.76%</td></tr>
-              <tr><td>zlib v2 · Deflate v2 L6</td><td>46.8 MiB/s</td><td>sys_zlib 19.8 MiB/s</td><td>2.36× · size +0.66%</td></tr>
-              <tr><td>zlib v2 · Deflate v2 L6</td><td>46.8 MiB/s</td><td>-O3 libdeflate 69.0 MiB/s</td><td>0.68× (rival leads) · size +1.72%</td></tr>
-              <tr><td>zlib v2 · Inflate v2</td><td>443.9 MiB/s</td><td>sys_zlib 240.8 MiB/s</td><td>1.84×</td></tr>
-              <tr><td>zlib v2 · Inflate v2</td><td>443.9 MiB/s</td><td>-O3 libdeflate 713.9 MiB/s</td><td>0.62× (rival leads)</td></tr>
-              <tr><td>crypto · ChaCha20-Poly1305 (64 B)</td><td>205.3 MiB/s</td><td>OpenSSL 3.5.9 53.1 MiB/s</td><td>3.87×</td></tr>
-              <tr><td>crypto · ChaCha20-Poly1305 (1 KiB)</td><td>957.8 MiB/s</td><td>OpenSSL 3.5.9 515.8 MiB/s</td><td>1.86×</td></tr>
-              <tr><td>crypto · ChaCha20-Poly1305 (1 MiB)</td><td>1,077.9 MiB/s</td><td>OpenSSL 3.5.9 asm 1,571.9 MiB/s</td><td>0.69× (rival leads)</td></tr>
-              <tr><td>crypto · BLAKE3 (1 MiB)</td><td>2,082.7 MiB/s</td><td>-O3 scalar C 361.2 MiB/s</td><td>5.77×</td></tr>
-              <tr><td>crypto · SHA-256 (64 B)</td><td>87.5 MiB/s</td><td>OpenSSL 3.5.9 73.3 MiB/s</td><td>1.19×</td></tr>
-              <tr><td>crypto · SHA-256 (1 MiB)</td><td>183.3 MiB/s</td><td>OpenSSL 3.5.9 asm 298.0 MiB/s</td><td>0.62× (rival leads)</td></tr>
-              <tr><td>lz4 · Frame decompress</td><td>1,513.7 MiB/s</td><td>-O3 liblz4 1,819.3 MiB/s</td><td>0.83× (rival leads)</td></tr>
-              <tr><td>lz4 · Frame compress</td><td>291.8 MiB/s</td><td>-O3 liblz4 380.1 MiB/s</td><td>0.77× (rival leads) · size +1.32%</td></tr>
-              <tr><td>lz4 · Block decompress</td><td>2,195.3 MiB/s</td><td>-O3 liblz4 2,990.1 MiB/s</td><td>0.73× (rival leads)</td></tr>
+              <tr><td>decimal.f64</td><td>-O3 fast_float</td><td>4/4 · 1.33–2.56× (1.78× gmean)</td><td>—</td></tr>
+              <tr><td>lz4</td><td>-O3 liblz4</td><td>4/4 · 1.05–1.11× (block &amp; frame)</td><td>—</td></tr>
+              <tr><td>json.pull</td><td>simdjson</td><td>4/5 raw · 1.07–2.07× · 5/5 unescaped · 1.10–2.03×</td><td>0.88× raw on twitter.json</td></tr>
+              <tr><td>zlib v2</td><td>-O3 libdeflate</td><td>L1 1.25× · L6 1.06× · inflate tied 1.00× (2.85× / 3.53× sys_zlib)</td><td>—</td></tr>
+              <tr><td>flac</td><td>libFLAC</td><td>9/9 · 1.10–1.50×</td><td>—</td></tr>
+              <tr><td>webp (VP8L)</td><td>libwebp</td><td>6/6 · 1.00–1.33× (ties 1, leads 5)</td><td>—</td></tr>
+              <tr><td>vorbis</td><td>libvorbisfile</td><td>6/6 · 1.17–1.27×</td><td>—</td></tr>
+              <tr><td>jpeg</td><td>libjpeg-turbo</td><td>1.01× on 1080p 4:4:4</td><td>0.98× 4:2:0 box · 0.83× fancy</td></tr>
+              <tr><td>mp3</td><td>libmpg123 (AVX asm)</td><td>1.03× at 320k</td><td>0.84–0.91× at 128k / VBR2</td></tr>
+              <tr><td>crypto (secret)</td><td>OpenSSL 3.5.9 asm</td><td>3.87× ChaCha20-Poly1305 (64 B) · 1.19× SHA-256 (64 B) · BLAKE3 5.77× scalar C</td><td>0.69× ChaCha20-Poly1305 (1 MiB) · 0.62× SHA-256 (1 MiB)</td></tr>
             </tbody>
           </table>
-          <p>Measured on Intel Xeon Silver 4110 (x86-64-v3, pinned core, Clang/LLVM 21.1.3 backend, OpenSSL 3.5.9).</p>
-
-          <p class="fallback-h">Matched kernels — elapsed time vs Clang 21.1.3 -O2 (lower is faster)</p>
-          <table class="plain">
-            <thead><tr><th scope="col">Kernel</th><th scope="col">Ratio</th><th scope="col">95% CI</th></tr></thead>
-            <tbody>
-              <tr><td>base64_decode</td><td>0.892×</td><td>[0.887, 0.894] · 10.8% less time via verified <code>add nuw</code> induction. Rewrite both C guards as <code>sp &lt; limit</code> and Clang matches.</td></tr>
-              <tr><td>crc32_scalar</td><td>1.000×</td><td>[0.980, 1.011]</td></tr>
-              <tr><td>adler32_scalar</td><td>1.000×</td><td>[0.993, 1.014]</td></tr>
-              <tr><td>utf8_validate (ASCII)</td><td>1.002×</td><td>[0.998, 1.005]</td></tr>
-              <tr><td>binary_search (2K)</td><td>1.003×</td><td>[0.992, 1.014]</td></tr>
-              <tr><td>png_paeth (grad)</td><td>1.003×</td><td>[0.996, 1.010]</td></tr>
-              <tr><td>utf8_validate (mixed)</td><td>0.986×</td><td>[0.984, 0.999]</td></tr>
-              <tr><td>binary_search (50K)</td><td>0.998×</td><td>[0.982, 1.020]</td></tr>
-              <tr><td>binary_search (8M)</td><td>0.999×</td><td>[0.994, 1.002]</td></tr>
-              <tr><td>png_paeth (rand)</td><td>1.001×</td><td>[0.991, 1.007]</td></tr>
-            </tbody>
-          </table>
-          <p>A/A control range 0.989×–1.006× (Clang timed against itself). Skylake-AVX512: 0.897×–1.008×. 0 bounds checks.</p>
-
-          <p class="fallback-h">Where proofs help — elapsed time vs C -O2 (lower is faster; validation scans excluded)</p>
-          <table class="plain">
-            <thead><tr><th scope="col">Kernel</th><th scope="col">x86-64 (SSE2)</th><th scope="col">AVX2</th><th scope="col">Skylake-AVX512</th><th scope="col">C reference</th></tr></thead>
-            <tbody>
-              <tr><td>weekly_hist (a / 7)</td><td>0.536×</td><td>0.519×</td><td>0.554×</td><td>tuned C 0.535 / 0.518 / 0.553× · validation scan 0.728 / 0.736 / 1.349 ns/row, excluded</td></tr>
-              <tr><td>x8_block_tu (vs. defensive separate-TU C, <code>-fno-lto</code>)</td><td>0.753×</td><td>0.762×</td><td>0.711×</td><td>unchecked C 0.606 / 0.617 / 0.641× (faster)</td></tr>
-              <tr><td>hdr10_gain (10×5-bit)</td><td>0.737×</td><td>0.775×</td><td>0.759×</td><td>tuned C 0.735 / 0.769 / 0.758×</td></tr>
-              <tr><td>vertex_div12 (off / 12)</td><td>0.998×</td><td>0.880×</td><td>0.903×</td><td>unchecked C 0.999 / 0.881 / 0.901×</td></tr>
-              <tr><td>avg12_u16</td><td>1.056× (95% CI [0.991, 1.155], spans parity)</td><td>0.996×</td><td>0.990×</td><td>SSE2: <code>!range</code> narrowing misses <code>pavgw</code></td></tr>
-            </tbody>
-          </table>        </div>
+        </div>
       </div>
 
       <div class="ex-foot">
@@ -603,7 +555,7 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
           </tr>
           <tr>
             <th scope="row">Independent audit</th>
-            <td class="col-rhn" data-col="Rhenium">Proof certificates replay offline in a standalone checker. The frontend, LLVM, and the ~34.7k-LOC proof checkers stay trusted.</td>
+            <td class="col-rhn" data-col="Rhenium">Proof certificates replay offline in a standalone checker. The frontend, LLVM, and the ~36.4k-LOC proof checkers stay trusted.</td>
             <td data-col="Unchecked C / C++">No proof artifact.</td>
             <td data-col="Rust">No exported proof; compiler frontend and LLVM are trusted.</td>
             <td data-col="Wuffs">Readable generated C; trusts the Wuffs compiler and the C compiler.</td>
@@ -642,7 +594,7 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
             <button class="sw" type="button" aria-pressed="true" data-inst-tab="terminal">Terminal</button>
             <button class="sw" type="button" aria-pressed="false" data-inst-tab="agent">Agent</button>
           </div>
-          <p class="install-meta">v0.1, pre-stable · Linux &amp; macOS Apple Silicon · sequential &amp; SIMD</p>
+          <p class="install-meta">v0.1, pre-stable · Linux, macOS &amp; Windows · sequential &amp; SIMD</p>
           <div class="install-links">
             <a class="go" href="playground/">Playground<span class="il-long"> · no install</span> →</a>
             <a class="go" href="docs/getting-started/installation.html#building-from-source-with-gnu-make">Build guide →</a>
@@ -669,20 +621,9 @@ uint32_t read_be32_c(const uint8_t* pkt, size_t pkt_len, size_t off);
 <footer class="site-footer">
   <div class="shell footer-inner">
     <span>Rhenium v0.1 · <a href="licenses/">Apache-2.0 / MIT</a> · Named for rhenium (element 75; the pure metal melts near 3,186 °C).</span>
-    <span><a href="playground/">Playground</a> · <a href="docs/">Docs</a> · <a href="licenses/">Licenses</a> · <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a> · <a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></span>
+    <span><a href="playground/">Playground</a> · <a href="docs/">Docs</a> · <a href="docs/getting-started/libraries.html">Libraries</a> · <a href="licenses/">Licenses</a> · <a href="llms.txt">llms.txt</a> · <a href="llms-full.txt">llms-full.txt</a> · <a href="https://github.com/rhenium-lang/libs" rel="noopener">rhenium-lang/libs ↗</a></span>
   </div>
 </footer>
-
-<!-- Film modal -->
-<dialog class="film-modal" data-film-modal aria-label="Rhenium 60-second launch film">
-  <div class="modal-bar">
-    <p class="modal-title">RHENIUM · 60s LAUNCH FILM</p>
-    <button class="txt-btn modal-close" type="button" data-film-close autofocus>Close (Esc)</button>
-  </div>
-  <div class="modal-video-wrap">
-    <video data-modal-video controls playsinline preload="none" poster="assets/media/rhenium_launch_poster.jpg" src="assets/media/rhenium-launch-60s.mp4"></video>
-  </div>
-</dialog>
 
 <div class="sr-only" aria-live="polite" data-live-announce></div>
 </body>

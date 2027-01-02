@@ -26,11 +26,11 @@ This covers the vast majority of C-style systems code (codecs, parsers, network 
 Rhenium tracks mutability on both bindings and slice views:
 
 - A `const T[N]` array or `const T[]` view can never be passed where a mutable `T[]` slice is expected—preventing `.rodata` write faults and silent const mutation.
-- Marking slice parameters `noalias` asserts that no two `noalias` slice arguments at a call site overlap in memory (and an immutable string/byte literal `b"..."` never aliases any mutable buffer).
+- Marking a slice parameter `noalias` (or `out`) asserts that it does not overlap any other memory argument at the call site—including unannotated or `const` slice arguments (only immutable literals such as `b"..."` are treated as non-aliasing).
 
-At every **internal Rhenium call site**, the compiler statically proves origin disjointness:
+At every **internal Rhenium call site**, the compiler statically proves pairwise origin disjointness:
 
-$$\forall i \ne j.\; \text{noalias}(p_i) \land \text{mutable}(p_i \lor p_j) \implies \text{Origin}(a_i) \cap \text{Origin}(a_j) = \emptyset$$
+$$\forall i \ne j.\; (\text{noalias}(p_i) \lor \text{out}(p_i)) \implies \text{Origin}(a_i) \cap \text{Origin}(a_j) = \emptyset$$
 
 When the prover discharges disjointness, LLVM receives exact `noalias` and `readonly` parameter attributes—unlocking vectorization and load hoisting equivalent to C `restrict`. On **`export c` / `export c++` boundaries**, `noalias` is a contract on the foreign C/C++ caller: just like C `restrict`, the Rhenium compiler cannot inspect separate C translation units, so callers across the FFI boundary must uphold disjointness themselves.
 
@@ -91,4 +91,4 @@ Under `--no-abort-alloc`, every runtime-sized array declaration **must** supply 
 
 ## Explicit `unsafe` Quarantine
 
-Raw pointers (`T*`), pointer arithmetic, and `extern "C"` calls are allowed only inside an explicit `unsafe { ... }` block. Pure modules across `src/smt/`, `std.core.*`, `libs/json/`, `examples/chacha20_poly1305.rhn`, and the rendering core of `tools/rhenium-doc/` contain **zero `unsafe` blocks**, keeping auditing focused strictly on the FFI boundaries in `std.io`, `std.os`, and `tools/rhenium-doc/src/main.rhn`.
+Raw pointer dereferences and indexing (`*p`, `p[i]`), pointer arithmetic, address-of (`&x`), `raw_ptr`, and `extern unsafe` C calls are allowed only inside an explicit `unsafe { ... }` block (raw pointer types `T*` may be named in signatures and compared against `null` outside `unsafe`). Pure modules across `src/smt/`, `std.core.*`, `libs/json/`, `examples/chacha20_poly1305.rhn`, and the rendering core of `tools/rhenium-doc/` contain **zero `unsafe` blocks**, keeping auditing focused strictly on the FFI boundaries in `std.io`, `std.os`, and `tools/rhenium-doc/src/main.rhn`.

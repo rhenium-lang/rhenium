@@ -1,12 +1,22 @@
-# Rhenium
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rhenium-wordmark-dark.svg">
+  <img src="docs/assets/rhenium-wordmark-light.svg" alt="Rhenium" width="340">
+</picture>
 
 **Prove the bounds. Drop the checks.**
 
-[rhenium-lang.org](https://rhenium-lang.org) · [Playground](https://rhenium-lang.org/playground/) · [Docs](https://rhenium-lang.org/docs/) · [Benchmarks](https://github.com/rhenium-lang/benchmarks) · [Libraries](https://github.com/rhenium-lang/libs) · [60s Launch Film](https://rhenium-lang.org/assets/media/rhenium-launch-60s.mp4) · [Releases](https://github.com/rhenium-lang/rhenium/releases) · [llms.txt](https://rhenium-lang.org/llms.txt)
+[rhenium-lang.org](https://rhenium-lang.org) · [Playground](https://rhenium-lang.org/playground/) · [Docs](https://rhenium-lang.org/docs/) · [Libraries](https://github.com/rhenium-lang/libs) · [Benchmarks](https://github.com/rhenium-lang/benchmarks) · [Releases](https://github.com/rhenium-lang/rhenium/releases) · [llms.txt](https://rhenium-lang.org/llms.txt)
 
-Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds, every contract holds, and no integer overflows, the code doesn't compile—printing a concrete counterexample when available. Links straight into C and C++ with **zero runtime bounds checks** and **no runtime library**, plus offline-verifiable proof certificates.
+</div>
 
-`v0.1 · pre-stable · Linux, macOS Apple Silicon & Windows x86-64 · sequential & portable SIMD (structured concurrency and GPU targets planned post-v0.1).`
+<!-- GITHUB_VIDEO_ASSET_URL -->
+
+Write your parsers, codecs, and crypto in Rhenium. If the compiler can't prove every index is in bounds, every contract holds, and no integer overflows, the code doesn't compile—and the compiler prints a concrete counterexample when it has one. Use Rhenium for the small, exposed parts of a C or C++ system and keep the rest of your codebase: verified modules link straight into C and C++ with **zero runtime bounds checks**, **no runtime library**, and offline-verifiable proof certificates.
+
+> [!NOTE]
+> **v0.1 · pre-stable.** Targets Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`), plus bare-metal ELF targets. Sequential code and portable SIMD ship today; structured concurrency and GPU targets are planned post-v0.1.
 
 ## Parse a framed record, compare its tag
 
@@ -46,7 +56,7 @@ requires expected_tag.len == 16
 }
 ```
 
-`rheniumc -O2 --emit-obj` turns `open_record` into **83 bytes** of x86-64 machine code with **0** undefined symbols (`nm -u` prints nothing).
+`rheniumc -O2 --emit-obj` turns `open_record` into **83 bytes** of x86-64 machine code with **0** undefined symbols (`nm -u` prints nothing). Pass `--emit-header --checked-exports` to generate a C/C++ header with an optional guarded entry point that validates foreign C caller preconditions at the boundary.
 
 Break one line and the build stops:
 
@@ -56,26 +66,56 @@ Break one line and the build stops:
 | Change `msg.len - 18` to `msg.len - 2` | `vload_bytes(u8x16, msg, 2 + n)`: `error[proof]: cannot establish that this sub-slice range is in bounds` (`n = 1, msg.len = 18`) |
 | Remove `declassify(...)` | ``error[type]: cannot branch on `secret` condition in `if` `` |
 
-## Six libraries. 16,183 proofs. Zero runtime.
+## 45 libraries. 111,482 proof obligations. No runtime library.
 
-[rhenium-lang/libs](https://github.com/rhenium-lang/libs) is six libraries in 14 modules, written in Rhenium: **16,183 proofs verified offline**, `0 unsafe`, `0 traps`, `0 prover-trusted steps`. Five of them race the C and C++ that people ship. The table lists the wins and the losses.
+[rhenium-lang/libs](https://github.com/rhenium-lang/libs) ships **45 verified libraries** across **74 modules** (37 self-contained, 8 importing 1–2 sibling folders): **111,482 verification obligations** (bounds, integer overflow, shifts, division, and contracts) re-checked offline by the standalone proof kernel—proof search is not trusted (`0 unsafe`, `0 traps`, `0` prover-trusted steps). 43 of 45 libraries have zero heap-allocator dependencies; only `zlib.deflate` v1 and `png.codec` use fallible `calloc`/`free`.
 
-| Library | Proofs | Rhenium leads | Rival leads |
-| --- | ---: | --- | --- |
-| `decimal.f64` | 905 | **2.06×** `fast_float` on `long_40_80d` (`82.20` vs `169.24 ns/float`) · 1.16× `sci_mixed` · 1.12× `mesh_6dec` · 7.93× `glibc strtod` on `canada_coords` | 0.97× vs `fast_float` on `canada_coords` stream (`24.72` vs `23.93 ns/float`); tight loop is 1.01× vs `fast_float` stream |
-| `json.pull` | 850 | **1.15×** `simdjson_raw` on `canada.json` (`488.9 MiB/s`) · **1.33×** `simdjson_unescaped` on `gsoc-2018.json` (`2,924.5 MiB/s`) | 0.83× vs `simdjson_raw` on `gsoc-2018.json` · 0.94× on `canada_bbox` |
-| `zlib` v2 | 6,829 (whole zlib suite) | **1.05×** `-O3 libdeflate` at L1 (`147.8 MiB/s`, `+7.76%` size) · **2.36×** `sys_zlib` at L6 (`46.8 MiB/s`) · **1.84×** `sys_zlib` inflate (`443.9 MiB/s`) | 0.68× vs `libdeflate` at L6 · 0.62× vs `libdeflate` inflate |
-| `crypto` (`secret`-typed) | 3,958 | **3.87×** OpenSSL 3.5.9 on 64 B ChaCha20-Poly1305 (`205.3 MiB/s`) · **1.86×** at 1 KiB (`957.8 MiB/s`) · BLAKE3 at `2,083 MiB/s`, **5.77×** `-O3` scalar C (`361.2 MiB/s`; Rhenium reaches `2,392 MiB/s` on `generic`) · 1.19× OpenSSL on 64 B SHA-256 | 0.69× vs OpenSSL asm on 1 MiB ChaCha20-Poly1305 · 0.62× on 1 MiB SHA-256 |
-| `lz4` | 1,165 | None. | Frame decompress `1,514 MiB/s` (0.83× `-O3 liblz4`) · block decompress `2,195 MiB/s` (0.73×) · frame compress `292 MiB/s` (0.77×, `+1.32%` size) |
-| `png` | 2,476 | Certified, not raced: 15 color/depth modes, Adam7 interlacing, AVX2 filters. | — |
+Ten benchmarked libraries race widely shipped C and C++ implementations on the same machine, showing both leads and trails:
 
-Measured on an Intel Xeon Silver 4110 at `x86-64-v3` with the Clang/LLVM 21.1.3 backend and OpenSSL 3.5.9. Ratios read Rhenium vs rival; above 1× means Rhenium is faster. `zlib` and `lz4` run the Silesia-12 corpus (202.1 MiB). Raw runs, scripts, and the scalar C-parity suite are in [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
+| Library | Baseline | Rhenium leads or ties | Baseline leads |
+| --- | --- | --- | --- |
+| `decimal.f64` | `-O3 fast_float` | 4/4 · **1.33–2.56×** (1.78× gmean) | — |
+| `lz4` | `-O3 liblz4` | 4/4 · **1.05–1.11×** (block & frame) | — |
+| `json.pull` | `simdjson` | 4/5 raw · **1.07–2.07×** · 5/5 unescaped · **1.10–2.03×** | 0.88× raw on `twitter.json` |
+| `zlib` v2 | `-O3 libdeflate` | deflate L1 **1.25×** · L6 **1.06×** · inflate tied **1.00×** | — |
+| `flac` | `libFLAC` | 9/9 · **1.10–1.50×** | — |
+| `webp` (VP8L) | `libwebp` | 6/6 · **1.00–1.33×** (ties 1, leads 5) | — |
+| `vorbis` | `libvorbisfile` | 6/6 · **1.17–1.27×** | — |
+| `jpeg` | `libjpeg-turbo` | **1.01×** on 1080p 4:4:4 | 0.98× 4:2:0 box · 0.83× fancy upsampling |
+| `mp3` | `libmpg123` (AVX asm) | **1.03×** at 320k | 0.84–0.91× at 128k / VBR2 |
+| `crypto` (`secret`) | OpenSSL 3.5.9 asm | **3.87×** ChaCha20-Poly1305 (64 B) · **1.19×** SHA-256 (64 B) | 0.69× ChaCha20-Poly1305 (1 MiB) · 0.62× SHA-256 (1 MiB) |
+
+Measured on an Intel Xeon Silver 4110 at `x86-64-v3` with LLVM 21.1 on a pinned single core (ABBA-interleaved, 8 blocks). Ratios are throughput (Rhenium / baseline; above `1×` means Rhenium is faster). Against system `zlib`, `zlib` v2 runs at `2.85×` inflate (`682 MiB/s`) and `3.53×` deflate L6 (`69.5 MiB/s`, `+0.34%` size vs `libdeflate`). In `webp`, the out-of-bounds Huffman table write behind CVE-2023-4863 does not compile because every table write is proved in bounds. In `crypto`, BLAKE3 reaches `5.77×` against `-O3` scalar C (not hand-written AVX2 assembly); `crypto` has not had an independent third-party cryptographic audit. Full methodology, compressed-size deltas, SHA-256 output parity gates, confidence intervals, and raw runs live in [rhenium-lang/benchmarks](https://github.com/rhenium-lang/benchmarks).
+
+### All 45 verified libraries
+
+Libraries are distributed as auditable source folders (`stb` and [Dear ImGui](https://github.com/ocornut/imgui) style)—copy what you need and build with Make, CMake, Ninja, Meson, Bazel, or Buck2, with no package manager and no second build system. See [Using Rhenium Libraries](https://rhenium-lang.org/docs/getting-started/libraries.html).
+
+| Area | Libraries |
+| --- | --- |
+| Compression & archives | [`zlib`](https://github.com/rhenium-lang/libs/tree/main/zlib) · [`lz4`](https://github.com/rhenium-lang/libs/tree/main/lz4) · [`snappy`](https://github.com/rhenium-lang/libs/tree/main/snappy) · [`bdelta`](https://github.com/rhenium-lang/libs/tree/main/bdelta) · [`archive`](https://github.com/rhenium-lang/libs/tree/main/archive) · [`zip`](https://github.com/rhenium-lang/libs/tree/main/zip) |
+| Image codecs | [`png`](https://github.com/rhenium-lang/libs/tree/main/png) · [`jpeg`](https://github.com/rhenium-lang/libs/tree/main/jpeg) (8/12-bit, CMYK, arithmetic, streaming) · [`webp`](https://github.com/rhenium-lang/libs/tree/main/webp) (VP8L, VP8, ANIM) · [`qoi`](https://github.com/rhenium-lang/libs/tree/main/qoi) · [`gif`](https://github.com/rhenium-lang/libs/tree/main/gif) · [`bmp`](https://github.com/rhenium-lang/libs/tree/main/bmp) |
+| Audio codecs | [`flac`](https://github.com/rhenium-lang/libs/tree/main/flac) (RFC 9639 decode & encode) · [`vorbis`](https://github.com/rhenium-lang/libs/tree/main/vorbis) (Floor 0 & 1) · [`mp3`](https://github.com/rhenium-lang/libs/tree/main/mp3) · [`ogg`](https://github.com/rhenium-lang/libs/tree/main/ogg) · [`wav`](https://github.com/rhenium-lang/libs/tree/main/wav) |
+| Crypto, PKI & hashing | [`crypto`](https://github.com/rhenium-lang/libs/tree/main/crypto) (ChaCha20-Poly1305, AES-GCM, SHA-256/512, BLAKE3, X25519, Ed25519) · [`asn1`](https://github.com/rhenium-lang/libs/tree/main/asn1) (DER, X.509) · [`hash`](https://github.com/rhenium-lang/libs/tree/main/hash) (CRC-32C, xxHash64, SipHash) |
+| Data formats | [`json`](https://github.com/rhenium-lang/libs/tree/main/json) (SIMD flat tape & serializer) · [`json_pull`](https://github.com/rhenium-lang/libs/tree/main/json_pull) · [`cbor`](https://github.com/rhenium-lang/libs/tree/main/cbor) · [`protobuf`](https://github.com/rhenium-lang/libs/tree/main/protobuf) · [`msgpack`](https://github.com/rhenium-lang/libs/tree/main/msgpack) · [`toml`](https://github.com/rhenium-lang/libs/tree/main/toml) · [`csv`](https://github.com/rhenium-lang/libs/tree/main/csv) · [`ini`](https://github.com/rhenium-lang/libs/tree/main/ini) |
+| Networking & web | [`net`](https://github.com/rhenium-lang/libs/tree/main/net) · [`dns`](https://github.com/rhenium-lang/libs/tree/main/dns) · [`http1`](https://github.com/rhenium-lang/libs/tree/main/http1) · [`hpack`](https://github.com/rhenium-lang/libs/tree/main/hpack) · [`websocket`](https://github.com/rhenium-lang/libs/tree/main/websocket) · [`uri`](https://github.com/rhenium-lang/libs/tree/main/uri) |
+| Text, numbers & IDs | [`decimal`](https://github.com/rhenium-lang/libs/tree/main/decimal) · [`utf8`](https://github.com/rhenium-lang/libs/tree/main/utf8) · [`regex`](https://github.com/rhenium-lang/libs/tree/main/regex) · [`base`](https://github.com/rhenium-lang/libs/tree/main/base) · [`bech32`](https://github.com/rhenium-lang/libs/tree/main/bech32) · [`time`](https://github.com/rhenium-lang/libs/tree/main/time) · [`uuid`](https://github.com/rhenium-lang/libs/tree/main/uuid) · [`semver`](https://github.com/rhenium-lang/libs/tree/main/semver) |
+| Binary formats & structures | [`elf`](https://github.com/rhenium-lang/libs/tree/main/elf) · [`wasm_bin`](https://github.com/rhenium-lang/libs/tree/main/wasm_bin) · [`collections`](https://github.com/rhenium-lang/libs/tree/main/collections) |
 
 ## Quick start
 
-**Try it in your browser:** the [Playground](https://rhenium-lang.org/playground/) runs the `rheniumc` frontend, SMT solver, and isolated proof kernel in WebAssembly—break a proof, inspect a counterexample, fix it, and replay its certificate with nothing to install (verification only; build locally for native codegen).
+**Try it in your browser:** the [Playground](https://rhenium-lang.org/playground/) runs the `rheniumc` frontend, built-in SMT solver, and isolated proof kernel in WebAssembly—break a proof, inspect a counterexample, fix it, and replay its certificate with nothing to install (verification only; install or build locally for native codegen).
 
-You need Linux or macOS on Apple Silicon, GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files. No Python. No Z3 or cvc5 to install. GoogleTest is needed only for `make check`; `libclang` only for `rhenium-c-import`.
+**Prebuilt archives:** release builds for Linux (`x86_64`, `aarch64`), macOS Apple Silicon, and Windows (`x86_64`) are published on [GitHub Releases](https://github.com/rhenium-lang/rhenium/releases) with SHA-256 checksums.
+
+**Build from source:** requires GNU Make, a C++17/C11 compiler, and LLVM 19–22 development files. No Python, no Z3, and no cvc5 to install. GoogleTest is needed only for `make check`; `libclang` only for `rhenium-c-import`.
+
+| Platform | Support |
+| --- | --- |
+| Linux `x86_64` / `aarch64` | Native host & target (GNU Make, Clang/GCC, LLVM 19–22) |
+| macOS 15+ Apple Silicon (`arm64`) | Native host & target (Xcode CLT + LLVM 19–22) |
+| Windows `x86_64` | Native toolchain via MSYS2 CLANG64 / MinGW64 + LLVM; see [docs/building.md](docs/building.md) |
+| Bare metal (`aarch64-none-elf`, `riscv64-unknown-elf`, `x86_64-unknown-none-elf`) | Cross-compiled freestanding `.o` objects via `--target` |
 
 ```bash
 # Build the toolchain
@@ -88,7 +128,8 @@ make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 ./build/bin/rheniumc -O2 examples/base64_codec.rhn -o /tmp/rhenium-base64 && /tmp/rhenium-base64
 
 # Export a proof certificate and replay it offline with the standalone checker
-./build/bin/rheniumc --check --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn && ./build/bin/rhenium-verify-cert /tmp/gcd.rhcert
+./build/bin/rheniumc --check --emit-certificate=/tmp/gcd.rhcert examples/gcd.rhn
+./build/bin/rhenium-verify-cert /tmp/gcd.rhcert
 
 # Format
 ./build/bin/rhenium-fmt --in-place examples/gcd.rhn
@@ -96,65 +137,52 @@ make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
 
 ### Into C, C++, and bare metal
 
-| Tool or flag | What it does |
+| Flag | What it does |
 | --- | --- |
-| `--emit-obj` + `--emit-header` | An ordinary object file and the C/C++ header that declares its exports. |
-| `--target=aarch64-none-elf`, `--target=riscv64-unknown-elf` | Bare-metal objects from the same source. |
-| `--checked-exports` | Adds a guarded entry point per export that validates the C boundary and returns a status code. The raw export stays callable. |
-| `--proof-cache-dir` | Incremental verification across builds. |
-| `--explain-proof` | Proof inspection. |
-| `rhenium-lsp` | Hovers and diagnostics in your editor. See [docs/lsp.md](docs/lsp.md). |
-
-## No runtime library
-
-No garbage collector, no unwinder, no scheduler, no language support library to link. `open_record`, `read_be32_c`, `sha256`, and `chacha20_poly1305` each compile to an object with zero undefined symbols.
-
-Platform symbols appear only when you ask for the feature that needs them:
-
-- Runtime-sized arrays (`T[n]`) call `calloc` and `free`, plus `abort` unless you write an `else` handler. `--no-abort-alloc` makes the handler mandatory.
-- Predeclared `print` and `write_*` call POSIX `write`.
-- `cpu_has` uses `getauxval` on Linux AArch64.
-- `std.io` and `std.os` opt into a small C11 shim, `runtime/rhenium_os.c`.
-- LLVM may emit standard helpers such as `memset` and `memcpy`.
-
-Executables built with `rheniumc -o` link the normal platform CRT, `libc`, and `libm`. Use `--emit-obj` for freestanding objects. The full [object-symbol table](docs/site/concepts/04-portable-assembly-model.md) lists every case.
+| `--emit-obj` + `--emit-header` | Emits an ordinary object file and the C/C++ header declaring its exports. |
+| `--checked-exports` | Adds a guarded C entry point per export that validates preconditions at the boundary and returns a status code. Raw exports stay callable. |
+| `--target=aarch64-none-elf`, `riscv64-unknown-elf`, `x86_64-unknown-none-elf` | Emits freestanding bare-metal objects from the same source. |
+| `--proof-cache-dir` | Reuses per-function verification results incrementally across builds. |
+| `--explain-proof` / `--explain-codegen` | Prints per-function obligations, witness tiers, and emitted LLVM facts / object symbols. |
 
 ## Trust model
 
 **Proved at compile time.** Every slice and array index is in bounds. Integers do not overflow outside `wrapping { ... }`. Shift widths, divisors, and float-to-integer conversions are valid. References do not outlive their data. Linear `consume` handles are consumed. Your `requires`, `ensures`, `invariant`, and `decreases` contracts hold. Raw pointers and foreign C calls are allowed only inside `unsafe { ... }`. One unproved obligation fails the build.
 
-**Re-checked offline.** Export a certificate and a standalone checker re-derives every witness from scratch. Proof search is not trusted. The checkers are `ProofKernel.cpp` (~26.7k LOC) and `SmtProofChecker.cpp` (~8.0k LOC), ~34.7k LOC of C++17 that link neither LLVM nor the solver.
+**Re-checked offline.** Export a certificate and a standalone checker re-derives every witness from scratch. Proof search is not trusted. The checkers are `ProofKernel.cpp` (28,467 LOC) and `SmtProofChecker.cpp` (7,961 LOC)—36,428 LOC of C++17 that link neither LLVM nor the solver.
 
-**Still trusted.** The parser, the type/alias/`secret` checker, `VerificationIR` lowering, those ~34.7k LOC of proof checkers, and LLVM. `--verify-translation` adds structural-safety and loop-free SMT refinement checks on LLVM's optimizer.
+**Still trusted.** The parser, the type/alias/`secret` checker, `VerificationIR` lowering, those 36,428 LOC of proof checkers, and LLVM. `--verify-translation` adds structural-safety and loop-free SMT refinement checks on LLVM's optimizer.
 
-**Not covered.** Behavior your contracts don't state. Foreign C callers that violate an exported `requires` or `noalias` contract, which is undefined behavior across `export c`. CPU microarchitectural timing channels beyond the source and IR `secret` discipline.
+**Not covered.** Functional properties your contracts do not state. Foreign C callers that violate an exported `requires` or `noalias` contract across raw `export c` (undefined behavior). Passing `--checked-exports` adds a guarded entry point that checks null pointers, length caps, alignment, and value preconditions at runtime; valid backing storage and non-overlapping, non-concurrent `noalias` buffers remain the foreign C caller's responsibility. Machine-code and CPU microarchitectural timing channels beyond the source and IR `secret` discipline.
 
 Details: [Proof Kernel & TCB Boundaries](docs/site/concepts/02-proof-kernel-and-tcb.md).
 
-## Built-in solver
+## Toolchain
 
-The SMT solver in `src/smt/` is written in Rhenium and verified for memory and bounds safety like any other Rhenium code. There is nothing external to install. Across 1,700 differential queries (`QF_BV`, `QF_LIA`, `QF_NIA`, `QF_AUFBV`, `QF_AUFLIA` + `ForallRange`) it disagreed with Z3, Bitwuzla, and cvc5 **0** times: 1,690 decided, 10 fail-closed `unknown`.
+**No runtime library.** No garbage collector, no unwinder, no scheduler, no language support library to link. Pure slice, SIMD, and crypto modules compile to objects with zero undefined symbols (`nm -u` empty). Platform symbols appear only when requested: runtime-sized arrays (`T[n]`) call `calloc`/`free` (plus `abort` unless an `else` handler is written; `--no-abort-alloc` makes the handler mandatory), `print`/`write_*` call `write`, `cpu_has` uses `getauxval` on Linux AArch64, `std.io`/`std.os` opt into `runtime/rhenium_os.c`, and LLVM may emit standard helpers like `memcpy`/`memset`. Full [object-symbol table](docs/site/concepts/04-portable-assembly-model.md).
 
-## Bootstrap
+**Built-in solver.** The SMT solver in `src/smt/` is written in Rhenium and verified for memory and bounds safety like any other Rhenium code. Across 1,700 differential queries (`QF_BV`, `QF_LIA`, `QF_NIA`, `QF_AUFBV`, `QF_AUFLIA` + `ForallRange`) it disagreed with Z3, Bitwuzla, and cvc5 **0** times: 1,690 decided, 10 fail-closed `unknown`.
 
-Rhenium builds from source with no prebuilt binary blobs and no network access. A solver-free C++17 seed compiler proves and builds the solver (`src/smt/*.rhn`). The finished toolchain then rebuilds it and confirms byte-for-byte identical artifacts (`make verify-fixed-point`, `make verify-certs`). The solver, standard library, JSON library, and documentation generator are written in Rhenium. The compiler frontend, prover, and proof checkers are C++17.
-
-[docs/building.md](docs/building.md) covers prerequisites, `STATIC_LLVM=0` vs `STATIC_LLVM=1`, and reproducing the bootstrap.
+**Bootstrap.** Builds from source with no prebuilt binary blobs and no network access. A solver-free C++17 seed compiler proves and builds the solver (`src/smt/*.rhn`), and the finished toolchain rebuilds it byte-for-byte identically (`make verify-fixed-point`, `make verify-certs`). See [docs/building.md](docs/building.md).
 
 ## Documentation
 
-- [Website](https://rhenium-lang.org) · [Documentation](https://rhenium-lang.org/docs/) · [Language reference](docs/language.md) · [Grammar](spec/grammar.md) · [Builtin catalog (`spec/builtins.def`, 140 entries)](spec/builtins.def)
-- [Building & bootstrap](docs/building.md) · [Proofs](docs/proofs.md) · [SMT architecture](docs/smt-solver.md) · [C/C++ exports](docs/foreign-exports.md) · [C API import](docs/c-interop.md) · [LSP](docs/lsp.md)
+- [Website](https://rhenium-lang.org) · [Documentation](https://rhenium-lang.org/docs/) · [Language reference](docs/language.md) · [Grammar](spec/grammar.md) · [Builtin catalog (`spec/builtins.def`, 144 entries)](spec/builtins.def)
+- [Building & bootstrap](docs/building.md) · [Proofs](docs/proofs.md) · [SMT architecture](docs/smt-solver.md) · [C/C++ exports](docs/foreign-exports.md) · [C API import](docs/c-interop.md) · [Editor setup (`rhenium-lsp`)](docs/lsp.md) · [llms.txt](https://rhenium-lang.org/llms.txt)
+
+## Contributing and security
+
+See [GOVERNANCE.md](GOVERNANCE.md) for project governance and contribution guidelines. Report bugs in [GitHub Issues](https://github.com/rhenium-lang/rhenium/issues) and report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/rhenium-lang/rhenium/security/advisories).
 
 ## License
+
+Copyright (c) 2026-2027 Stanislav Pidhorskyi and Rhenium contributors.
 
 Rhenium is dual-licensed under either of:
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))
 
-at your option.
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Rhenium is dual-licensed under Apache-2.0 OR MIT, without additional terms.
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Rhenium is dual-licensed under Apache-2.0 OR MIT, without additional terms.
-
-See [GOVERNANCE.md](GOVERNANCE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for governance and third-party copyright and license notices.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [rhenium-lang.org/licenses](https://rhenium-lang.org/licenses/) for third-party copyright and license notices.

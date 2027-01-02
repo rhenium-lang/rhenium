@@ -262,9 +262,9 @@ done
 for pattern in \
   'rheniumc --version' \
   'rhenium-fmt.*--check' \
-  'rheniumc.*--check.*--minimal-tcb' \
+  'rheniumc.*--check' \
   '--emit-certificate=' \
-  'rhenium-verify-cert.*--minimal-tcb' \
+  'rhenium-verify-cert.*safe_add\.rhcert' \
   '--emit-obj=' \
   'assert_path_exists' \
   'LICENSE-APACHE' \

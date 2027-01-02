@@ -14,6 +14,10 @@ EMXX="$(command -v "$EMXX" 2>/dev/null || true)"
 EH_FLAGS="${EH_FLAGS:--fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0}"
 CXX_OPT="${CXX_OPT:--Oz}"
 SMT_OPT="${SMT_OPT:--O2}"
+# Emit unoptimized IR from host `rheniumc` and let Emscripten's own LLVM run
+# `$SMT_OPT -flto` so host-LLVM inliner metadata (e.g. LLVM 20 `!alias.scope`
+# domains) never clashes with a newer Emscripten LLVM IR verifier.
+RHN_IR_OPT="${RHN_IR_OPT:--O0}"
 SMT_STRICT="${SMT_STRICT:-1}"
 EMIT_REF_OBJ="${EMIT_REF_OBJ:-0}"
 EMIT_COMPRESSED="${EMIT_COMPRESSED:-0}"
@@ -62,7 +66,7 @@ for m in "${SMT_MODULES[@]}"; do
     fi
     ll="$OUT_DIR/smt/smt.$m.ll"
     RHN_LLS+=("$ll")
-    RHENIUM_PROOF_CACHE= "$SMT_COMPILER" -O2 \
+    RHENIUM_PROOF_CACHE= "$SMT_COMPILER" "$RHN_IR_OPT" \
         --target=wasm64-unknown-emscripten \
         "${SMT_FLAGS[@]}" \
         -I "$OUT_DIR/smt/ifaces" \
@@ -88,7 +92,7 @@ declare -A STD_SRC=(
 for m in span ascii math utf8 buf fmt; do
     ll="$OUT_DIR/std/std.$m.ll"
     RHN_LLS+=("$ll")
-    RHENIUM_PROOF_CACHE= "$RHENIUMC" -O2 \
+    RHENIUM_PROOF_CACHE= "$RHENIUMC" "$RHN_IR_OPT" \
         --target=wasm64-unknown-emscripten \
         --smt-solver=rhenium --no-abort-alloc --minimal-tcb \
         -I "$OUT_DIR/std/ifaces" \
@@ -109,7 +113,7 @@ for m in string number codec; do
     fi
     ll="$OUT_DIR/json/json.$m.ll"
     RHN_LLS+=("$ll")
-    RHENIUM_PROOF_CACHE= "$RHENIUMC" -O2 \
+    RHENIUM_PROOF_CACHE= "$RHENIUMC" "$RHN_IR_OPT" \
         --target=wasm64-unknown-emscripten \
         --smt-solver=rhenium --no-abort-alloc --minimal-tcb \
         -I "$OUT_DIR/std/ifaces" -I "$OUT_DIR/json/ifaces" \

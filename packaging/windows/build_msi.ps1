@@ -262,33 +262,64 @@ if ($LASTEXITCODE -ne 0) {
     throw "wix msi validate failed with exit code $LASTEXITCODE"
 }
 
-# Strictly extract generated MSI ProductCode for WinGet manifest automation.
-$installer = $null
-$db = $null
-$view = $null
-$record = $null
-try {
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $db = $installer.GetType().InvokeMember(
-        'OpenDatabase', 'InvokeMethod', $null, $installer, @($msiPath, 0)
-    )
-    $view = $db.GetType().InvokeMember(
-        'OpenView', 'InvokeMethod', $null, $db, @('SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''')
-    )
-    $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
-    $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
-    if (-not $record) {
-        throw "Failed to read ProductCode from built MSI: $msiPath"
-    }
-    $productCode = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
-    $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
-} finally {
-    foreach ($comObj in @($record, $view, $db, $installer)) {
-        if ($null -ne $comObj) {
-            try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($comObj) } catch {}
+# Strictly extract generated MSI ProductCode for WinGet manifest automation via Win32 msi.dll.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class RheniumMsiProbe {
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiOpenDatabaseW(string szDatabasePath, IntPtr szPersist, out uint phDatabase);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiDatabaseOpenViewW(uint hDatabase, string szQuery, out uint phView);
+
+    [DllImport("msi.dll")]
+    private static extern uint MsiViewExecute(uint hView, uint hRecord);
+
+    [DllImport("msi.dll")]
+    private static extern uint MsiViewFetch(uint hView, out uint phRecord);
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MsiRecordGetStringW(uint hRecord, uint iField, StringBuilder szValueBuf, ref uint pcchValueBuf);
+
+    [DllImport("msi.dll")]
+    private static extern uint MsiViewClose(uint hView);
+
+    [DllImport("msi.dll")]
+    private static extern uint MsiCloseHandle(uint hAny);
+
+    public static string ReadProductCode(string msiPath) {
+        uint hDb = 0, hView = 0, hRec = 0;
+        try {
+            uint rc = MsiOpenDatabaseW(msiPath, IntPtr.Zero, out hDb);
+            if (rc != 0) throw new InvalidOperationException("MsiOpenDatabaseW failed: " + rc);
+            rc = MsiDatabaseOpenViewW(hDb, "SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", out hView);
+            if (rc != 0) throw new InvalidOperationException("MsiDatabaseOpenViewW failed: " + rc);
+            rc = MsiViewExecute(hView, 0);
+            if (rc != 0) throw new InvalidOperationException("MsiViewExecute failed: " + rc);
+            rc = MsiViewFetch(hView, out hRec);
+            if (rc != 0) throw new InvalidOperationException("MsiViewFetch failed: " + rc);
+            uint cap = 256;
+            var sb = new StringBuilder((int)cap);
+            rc = MsiRecordGetStringW(hRec, 1, sb, ref cap);
+            if (rc == 234) {
+                cap += 1;
+                sb = new StringBuilder((int)cap);
+                rc = MsiRecordGetStringW(hRec, 1, sb, ref cap);
+            }
+            if (rc != 0) throw new InvalidOperationException("MsiRecordGetStringW failed: " + rc);
+            return sb.ToString();
+        } finally {
+            if (hRec != 0) MsiCloseHandle(hRec);
+            if (hView != 0) { MsiViewClose(hView); MsiCloseHandle(hView); }
+            if (hDb != 0) MsiCloseHandle(hDb);
         }
     }
 }
+'@
+$productCode = [RheniumMsiProbe]::ReadProductCode($msiPath)
 if ($productCode -notmatch '^\{[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\}$') {
     throw "Unexpected ProductCode format in MSI: '$productCode'"
 }
